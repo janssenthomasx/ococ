@@ -142,4 +142,5 @@ members = [
     "ai_executor",
     "provider3_wire",
     "protocol",
+    "release",
 ]

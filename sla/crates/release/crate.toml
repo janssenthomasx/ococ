@@ -1,0 +1,4 @@
+name = "release"
+deps = ["str_util", "json"]
+entry = "src/release.sla"
+oracle = "lib/release.ml"

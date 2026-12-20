@@ -1,0 +1,1600 @@
+// Release -- SLA port of lib/release.ml (release packaging /
+// install / upgrade-channel shapes: channel/version, updater
+// URL, install target detection, npm package naming, pack
+// shapes, install layout, cross-compile target matrix,
+// download progress, code-signing shapes, distribution
+// channels).
+//
+// The OCaml module is pure decisions only (no publishing, no
+// downloads), so every function is ported for real: there are
+// no host/IO/thread/callback stubs in this crate. Json values
+// are lib/json.ml's Json.t via the json crate JsonT face
+// (field order preserved, Number keeps source text).
+//
+// Representation mappings (behavior identical):
+//   - string -> Str (str_util, GAPS.md G1); (string * string)
+//     lists -> Vec<RelPair>; string lists -> Vec<Str>.
+//   - OCaml optional arguments / option results -> explicit
+//     Option parameters/results; result -> Result.
+//   - Module-level string/list constants -> zero-argument
+//     functions (rel_latest_metadata_url, rel_node_targets,
+//     ...), the established crate convention.
+//   - Printf formats are reproduced byte-exactly by hand
+//     (rel_pad3 for %3d, rel_hex2_upper for %02X).
+//   - Raising paths: progress_bar with negative bytes reaches
+//     List.init with a negative count in OCaml
+//     (Invalid_argument); rel_repeat traps panic(9901) there
+//     (GAPS.md G3 pattern) instead of fabricating a bar.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct RelPair {
+    key: Str,
+    value: Str,
+}
+
+fn rel_pair(key: Str, value: Str) -> RelPair {
+    return RelPair { key: key, value: value };
+}
+
+fn rel_lit(s: string) -> Str { return str_from_string(s); }
+
+// ---- byte-string helpers (OCaml String surface) ----
+
+fn rel_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rel_ends_with(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    let off: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rel_is_trim_byte(b: i64) -> bool {
+    // OCaml String.trim set: space, \012, \n, \r, \t.
+    return b == 32 || b == 12 || b == 10 || b == 13 || b == 9;
+}
+
+fn rel_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && rel_is_trim_byte(str_byte(s, lo)) { lo = lo + 1; }
+    let hi: u64 = s.len;
+    while hi > lo && rel_is_trim_byte(str_byte(s, hi - 1)) { hi = hi - 1; }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn rel_is_alnum_byte(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57);
+}
+
+fn rel_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rel_uppercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 97 && b <= 122 { out.push((b - 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.index_opt / index_from_opt for one byte; -1 for None.
+fn rel_index_byte_from(s: Str, from: u64, byte: i64) -> i64 {
+    return str_find_byte(s, from, byte);
+}
+
+// String.split_on_char: empty fields preserved, "" -> [""].
+fn rel_split_on_char(sep: i64, s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn rel_join(sep: Str, parts: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rel_mem_str(needle: Str, haystack: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(haystack) {
+        if str_equal(haystack[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn rel_str_list(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn rel_repeat(s: Str, n: i64) -> Str {
+    if n < 0 { panic(9901); };
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Printf %3d (width 3, space padded; wider values unpadded).
+fn rel_pad3(n: i64) -> Str {
+    let digits: Str = rel_lit(format("{}", n));
+    if digits.len >= 3 { return digits; };
+    return str_cat(rel_repeat(rel_lit(" "), 3 - (digits.len as i64)), digits);
+}
+
+// Printf %02X for a byte value.
+fn rel_hex2_upper(b: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let hi: i64 = b >> 4;
+    let lo: i64 = b & 15;
+    if hi < 10 { out.push((48 + hi) as u8); } else { out.push((55 + hi) as u8); };
+    if lo < 10 { out.push((48 + lo) as u8); } else { out.push((55 + lo) as u8); };
+    return str_from_vec(out);
+}
+
+fn rel_cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn rel_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+// ---- channel / version (packages/script/src/index.ts) ----
+
+// [^a-zA-Z0-9._-] -> "-"
+fn rel_sanitize_channel(channel: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < channel.len {
+        let b: i64 = str_byte(channel, i);
+        if rel_is_alnum_byte(b) || b == 46 || b == 95 || b == 45 {
+            out.push(b as u8);
+        } else {
+            out.push(45);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// CHANNEL: explicit env wins; a non-preview OPENCODE_VERSION
+// means "latest"; otherwise the git branch (sanitized,
+// "branch-" prefixed when it does not start alphanumeric);
+// detached HEAD -> "detached".
+fn rel_channel_of(env_channel: Option<Str>, env_version: Option<Str>, branch: Str) -> Str {
+    let use_env: bool = match env_channel {
+        Some(channel) => { channel.len != 0 },
+        None => { false }
+    };
+    if use_env {
+        return match env_channel { Some(channel) => { channel }, None => { str_empty() } };
+    };
+    let latest: bool = match env_version {
+        Some(version) => { version.len != 0 && !rel_starts_with(version, rel_lit("0.0.0-")) },
+        None => { false }
+    };
+    if latest { return rel_lit("latest"); };
+    let trimmed: Str = rel_trim(branch);
+    if trimmed.len == 0 { return rel_lit("detached"); };
+    let channel: Str = rel_sanitize_channel(trimmed);
+    if channel.len != 0 && rel_is_alnum_byte(str_byte(channel, 0)) {
+        return channel;
+    };
+    return str_cat(rel_lit("branch-"), channel);
+}
+
+fn rel_is_preview(channel: Str) -> bool {
+    return !str_equal(channel, rel_lit("latest"));
+}
+
+// previewBuildNumber: GITHUB_RUN_NUMBER (+ ".attempt" when
+// > 1), else the UTC timestamp YYYYMMDDHHMM from now_iso.
+fn rel_preview_build_number(run_number: Option<Str>, run_attempt: Option<Str>, now_iso: Str) -> Str {
+    let has_run: bool = match run_number {
+        Some(run) => { run.len != 0 },
+        None => { false }
+    };
+    if has_run {
+        let run: Str = match run_number { Some(r) => { r }, None => { str_empty() } };
+        let has_attempt: bool = match run_attempt {
+            Some(attempt) => { attempt.len != 0 && !str_equal(attempt, rel_lit("1")) },
+            None => { false }
+        };
+        if has_attempt {
+            let attempt: Str = match run_attempt { Some(a) => { a }, None => { str_empty() } };
+            return rel_cat3(run, rel_lit("."), attempt);
+        };
+        return run;
+    };
+    let head: Str = now_iso;
+    if now_iso.len >= 16 { head = str_sub(now_iso, 0, 16); };
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < head.len {
+        let b: i64 = str_byte(head, i);
+        if b != 45 && b != 58 && b != 84 { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// VERSION: explicit env wins; latest-channel builds require
+// it; preview builds are 0.0.0-<channel>-<build>.
+fn rel_version_of(env_version: Option<Str>, channel: Str, build_number: Str) -> Result<Str, Str> {
+    let has_env: bool = match env_version {
+        Some(version) => { version.len != 0 },
+        None => { false }
+    };
+    if has_env {
+        return match env_version { Some(v) => { Ok(v) }, None => { Err(str_empty()) } };
+    };
+    if !rel_is_preview(channel) {
+        return Err(rel_lit("OPENCODE_VERSION is required for latest-channel builds"));
+    };
+    return Ok(rel_cat3(rel_cat3(rel_lit("0.0.0-"), channel, rel_lit("-")), build_number, str_empty()));
+}
+
+// script/release.ts version input: major|minor|patch, or an
+// explicit semver (default "patch" upstream).
+enum RelReleaseInput {
+    Bump(Str),
+    Explicit(Str),
+}
+
+fn rel_is_digits(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rel_release_input_dotted_ok(input: Str) -> bool {
+    let parts: Vec<Str> = rel_split_on_char(46, input);
+    if len(parts) < 4 { return false; };
+    if !rel_is_digits(parts[0]) || !rel_is_digits(parts[1]) || !rel_is_digits(parts[2]) {
+        return false;
+    };
+    let i: i64 = 3;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 { return false; };
+        let j: u64 = 0;
+        while j < part.len {
+            let b: i64 = str_byte(part, j);
+            if !rel_is_alnum_byte(b) && b != 45 { return false; };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rel_release_input_of(input: Str) -> Option<RelReleaseInput> {
+    if str_equal(input, rel_lit("major")) || str_equal(input, rel_lit("minor"))
+        || str_equal(input, rel_lit("patch")) {
+        return Some(RelReleaseInput::Bump(input));
+    };
+    let dash: i64 = rel_index_byte_from(input, 0, 45);
+    let core: Str = input;
+    let rest: Option<Str> = None;
+    if dash >= 0 {
+        core = str_sub(input, 0, dash as u64);
+        rest = Some(str_sub(input, dash as u64, input.len - (dash as u64)));
+    };
+    let core_parts: Vec<Str> = rel_split_on_char(46, core);
+    let core_ok: bool = len(core_parts) == 3 && rel_is_digits(core_parts[0])
+        && rel_is_digits(core_parts[1]) && rel_is_digits(core_parts[2]);
+    let rest_ok: bool = match rest {
+        None => { true },
+        Some(r) => { rel_release_rest_ok(r) }
+    };
+    if (core_ok && rest_ok) || rel_release_input_dotted_ok(input) {
+        return Some(RelReleaseInput::Explicit(input));
+    };
+    return None;
+}
+
+fn rel_release_rest_ok(r: Str) -> bool {
+    if r.len <= 1 { return false; };
+    let i: u64 = 1;
+    while i < r.len {
+        let b: i64 = str_byte(r, i);
+        if !rel_is_alnum_byte(b) && b != 46 && b != 45 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- upgrade channel (services/updater.ts) ----
+
+fn rel_encode_uri_component(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        // unreserved plus ! ~ * ' ( )
+        if rel_is_alnum_byte(b) || b == 45 || b == 95 || b == 46 || b == 33
+            || b == 126 || b == 42 || b == 39 || b == 40 || b == 41 {
+            out = str_cat(out, str_sub(s, i, 1));
+        } else {
+            out = str_cat(out, str_cat(rel_lit("%"), rel_hex2_upper(b)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rel_update_url(channel: Str, artifact: Str, current: Str, brew: bool, brew_core: bool) -> Str {
+    if brew_core {
+        return rel_lit("https://formulae.brew.sh/api/formula/opencode.json");
+    };
+    let distribution: Str = rel_lit("npm");
+    if brew { distribution = rel_lit("homebrew"); };
+    let out: Str = rel_lit("https://opencode.ai/update/api/");
+    out = str_cat(out, rel_encode_uri_component(rel_sanitize_channel(channel)));
+    out = str_cat(out, rel_lit("/"));
+    out = str_cat(out, rel_encode_uri_component(artifact));
+    out = str_cat(out, rel_lit("/"));
+    out = str_cat(out, distribution);
+    out = str_cat(out, rel_lit("?current="));
+    out = str_cat(out, rel_encode_uri_component(current));
+    return out;
+}
+
+fn rel_latest_metadata_url() -> Str {
+    return rel_lit("https://opencode.ai/update/api/latest/cli/npm");
+}
+
+// ---- install target detection (root install script) ----
+
+struct RelProbe {
+    uname_s: Str,
+    uname_m: Str,
+    rosetta: bool,
+    processor_identifier: Str,
+    avx2: bool,
+    cpu_flags: Str,
+    darwin_avx1: Option<Str>,
+    alpine: bool,
+    ldd_musl: bool,
+}
+
+fn rel_os_of_uname(uname_s: Str) -> Str {
+    if rel_starts_with(uname_s, rel_lit("Darwin")) { return rel_lit("darwin"); };
+    if rel_starts_with(uname_s, rel_lit("Linux")) { return rel_lit("linux"); };
+    if rel_starts_with(uname_s, rel_lit("MINGW")) || rel_starts_with(uname_s, rel_lit("MSYS"))
+        || rel_starts_with(uname_s, rel_lit("CYGWIN")) {
+        return rel_lit("windows");
+    };
+    return rel_lowercase_ascii(uname_s);
+}
+
+fn rel_arch_of_uname(uname_m: Str) -> Str {
+    if str_equal(uname_m, rel_lit("aarch64")) { return rel_lit("arm64"); };
+    if str_equal(uname_m, rel_lit("x86_64")) { return rel_lit("x64"); };
+    return uname_m;
+}
+
+fn rel_supported_combos() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("linux-x64"));
+    out.push(rel_lit("linux-arm64"));
+    out.push(rel_lit("darwin-x64"));
+    out.push(rel_lit("darwin-arm64"));
+    out.push(rel_lit("windows-x64"));
+    out.push(rel_lit("windows-arm64"));
+    return out;
+}
+
+// Bun cannot start without SSE4.2/POPCNT (linux) or AVX
+// (darwin); returns the missing-feature description.
+fn rel_missing_cpu(os: Str, arch: Str, probe: RelProbe) -> Option<Str> {
+    if !str_equal(arch, rel_lit("x64")) { return None; };
+    if str_equal(os, rel_lit("linux")) {
+        let flags: Vec<Str> = rel_split_on_char(32, probe.cpu_flags);
+        if probe.cpu_flags.len != 0
+            && (!rel_mem_str(rel_lit("sse4_2"), flags) || !rel_mem_str(rel_lit("popcnt"), flags)) {
+            return Some(rel_lit("SSE4.2 and POPCNT (Intel Nehalem, AMD Bulldozer or newer)"));
+        };
+        return None;
+    };
+    if str_equal(os, rel_lit("darwin")) {
+        let avx1_zero: bool = match probe.darwin_avx1 {
+            Some(v) => { str_equal(v, rel_lit("0")) },
+            None => { false }
+        };
+        if avx1_zero { return Some(rel_lit("AVX (Intel Sandy Bridge or newer)")); };
+    };
+    return None;
+}
+
+enum RelTargetResult {
+    Target(Str),
+    Unsupported(Str),
+    UnsupportedCpu(Str),
+}
+
+fn rel_target_of_probe(probe: RelProbe) -> RelTargetResult {
+    let os: Str = rel_os_of_uname(probe.uname_s);
+    let arch: Str = rel_arch_of_uname(probe.uname_m);
+    if str_equal(os, rel_lit("darwin")) && str_equal(arch, rel_lit("x64")) && probe.rosetta {
+        arch = rel_lit("arm64");
+    };
+    // Git Bash/MSYS2 report x86_64 under emulation on Windows
+    // ARM64; the host CPU shows in the uname -s suffix /
+    // PROCESSOR_IDENTIFIER.
+    if str_equal(os, rel_lit("windows")) && str_equal(arch, rel_lit("x64"))
+        && (rel_ends_with(probe.uname_s, rel_lit("-ARM64"))
+            || rel_starts_with(probe.processor_identifier, rel_lit("ARM"))) {
+        arch = rel_lit("arm64");
+    };
+    if !rel_mem_str(rel_cat3(os, rel_lit("-"), arch), rel_supported_combos()) {
+        return RelTargetResult::Unsupported(
+            rel_cat3(rel_cat3(rel_lit("Unsupported OS/Arch: "), os, rel_lit("/")), arch, str_empty()));
+    };
+    let missing: Option<Str> = rel_missing_cpu(os, arch, probe);
+    let has_missing: bool = match missing { Some(m) => { true }, None => { false } };
+    if has_missing {
+        return match missing {
+            Some(m) => { RelTargetResult::UnsupportedCpu(m) },
+            None => { RelTargetResult::UnsupportedCpu(str_empty()) }
+        };
+    };
+    let is_musl: bool = str_equal(os, rel_lit("linux")) && (probe.alpine || probe.ldd_musl);
+    let needs_baseline: bool = str_equal(arch, rel_lit("x64")) && !probe.avx2;
+    let target: Str = rel_cat3(os, rel_lit("-"), arch);
+    if needs_baseline { target = str_cat(target, rel_lit("-baseline")); };
+    if is_musl { target = str_cat(target, rel_lit("-musl")); };
+    return RelTargetResult::Target(target);
+}
+
+// ---- npm registry / package naming (install script) ----
+
+fn rel_default_npm_registry() -> Str {
+    return rel_lit("https://registry.npmjs.org");
+}
+
+struct RelRegistry {
+    registry: Str,
+    warning: Option<Str>,
+}
+
+// resolve_npm_registry: trailing slashes stripped, only
+// http(s) honored.
+fn rel_resolve_npm_registry(configured: Option<Str>) -> RelRegistry {
+    let has: bool = match configured { Some(v) => { true }, None => { false } };
+    if !has {
+        return RelRegistry { registry: rel_default_npm_registry(), warning: None };
+    };
+    let raw: Str = match configured { Some(v) => { v }, None => { str_empty() } };
+    let stripped: Str = raw;
+    while rel_ends_with(stripped, rel_lit("/")) {
+        stripped = str_sub(stripped, 0, stripped.len - 1);
+    }
+    if rel_starts_with(stripped, rel_lit("http://"))
+        || rel_starts_with(stripped, rel_lit("https://")) {
+        return RelRegistry { registry: stripped, warning: None };
+    };
+    if stripped.len == 0 {
+        return RelRegistry { registry: rel_default_npm_registry(), warning: None };
+    };
+    return RelRegistry {
+        registry: rel_default_npm_registry(),
+        warning: Some(rel_cat3(
+            rel_lit("Warning: Ignoring invalid npm registry '"), stripped, rel_lit("'"))),
+    };
+}
+
+struct RelLatestMetadata {
+    version: Str,
+    scope: Str,
+}
+
+// Latest metadata {version, package}; scope is the package
+// name minus the trailing "/cli". Field scan is the original
+// naive "\"name\":\"" needle search (no JSON parsing).
+fn rel_metadata_field(text: Str, name: Str) -> Option<Str> {
+    let needle: Str = rel_cat3(rel_lit("\""), name, rel_lit("\":\""));
+    let found_at: i64 = -1;
+    let i: u64 = 0;
+    while i + needle.len <= text.len && found_at < 0 {
+        if str_equal(str_sub(text, i, needle.len), needle) {
+            found_at = i as i64;
+        };
+        i = i + 1;
+    }
+    if found_at < 0 { return None; };
+    let start: u64 = (found_at as u64) + needle.len;
+    let stop: i64 = rel_index_byte_from(text, start, 34);
+    if stop < 0 { return None; };
+    return Some(str_sub(text, start, (stop as u64) - start));
+}
+
+fn rel_parse_latest_metadata(text: Str) -> Option<RelLatestMetadata> {
+    let version: Option<Str> = rel_metadata_field(text, rel_lit("version"));
+    let package: Option<Str> = rel_metadata_field(text, rel_lit("package"));
+    let version_ok: bool = match version { Some(v) => { v.len != 0 }, None => { false } };
+    let package_ok: bool = match package { Some(p) => { p.len != 0 }, None => { false } };
+    if !version_ok || !package_ok { return None; };
+    let v: Str = match version { Some(x) => { x }, None => { str_empty() } };
+    let p: Str = match package { Some(x) => { x }, None => { str_empty() } };
+    let scope: Str = p;
+    if rel_ends_with(p, rel_lit("/cli")) {
+        scope = str_sub(p, 0, p.len - 4);
+    };
+    return Some(RelLatestMetadata { version: v, scope: scope });
+}
+
+fn rel_package_name(scope: Str, target: Str) -> Str {
+    return rel_cat3(scope, rel_lit("/cli-"), target);
+}
+
+fn rel_legacy_package_name(target: Str) -> Str {
+    return str_cat(rel_lit("@opencode-ai/cli-"), target);
+}
+
+fn rel_tarball_filename(target: Str, version: Str) -> Str {
+    return rel_cat3(rel_cat3(rel_lit("cli-"), target, rel_lit("-")), version, rel_lit(".tgz"));
+}
+
+fn rel_tarball_url(registry: Str, package_name: Str, target: Str, version: Str) -> Str {
+    let out: Str = str_cat(registry, rel_lit("/"));
+    out = str_cat(out, package_name);
+    out = str_cat(out, rel_lit("/-/"));
+    out = str_cat(out, rel_tarball_filename(target, version));
+    return out;
+}
+
+// Registry existence probe: the scope slash is %2f-encoded
+// (first slash only).
+fn rel_registry_probe_url(registry: Str, package_name: Str, version: Str) -> Str {
+    let slash: i64 = rel_index_byte_from(package_name, 0, 47);
+    let encoded: Str = package_name;
+    if slash >= 0 {
+        encoded = rel_cat3(
+            str_sub(package_name, 0, slash as u64),
+            rel_lit("%2f"),
+            str_sub(package_name, (slash as u64) + 1, package_name.len - (slash as u64) - 1));
+    };
+    let out: Str = str_cat(registry, rel_lit("/"));
+    out = str_cat(out, encoded);
+    out = str_cat(out, rel_lit("/"));
+    out = str_cat(out, version);
+    return out;
+}
+
+fn rel_version_unavailable_message(version: Str, target: Str, package_name: Str) -> Str {
+    let out: Str = str_cat(rel_lit("Error: Version "), version);
+    out = str_cat(out, rel_lit(" is not available for "));
+    out = str_cat(out, target);
+    out = str_cat(out, rel_lit("\nAvailable versions: https://www.npmjs.com/package/"));
+    out = str_cat(out, package_name);
+    out = str_cat(out, rel_lit("?activeTab=versions"));
+    return out;
+}
+
+// ---- pack shapes (packages/cli/script/pack.ts) ----
+
+fn rel_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+
+fn rel_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: rel_lit(key), value: value };
+}
+
+fn rel_jpush(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(rel_jfield(key, value));
+    return fields;
+}
+
+// Wrapper package.json (@opencode/cli). Field assembly is
+// split into <=3-push stages (GAPS.md G9: each Vec<JsonTField>
+// push inlines ~1400 instructions of deep-copy machinery).
+fn rel_bin_exe_path(command: Str) -> Str {
+    return rel_cat3(rel_lit("./bin/"), command, rel_lit(".exe"));
+}
+
+fn rel_wrapper_bin_fields(command: Str, legacy_command: Option<Str>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: command, value: rel_jstr(rel_bin_exe_path(command)) });
+    let has_legacy: bool = match legacy_command { Some(l) => { true }, None => { false } };
+    if has_legacy {
+        let legacy: Str = match legacy_command { Some(l) => { l }, None => { str_empty() } };
+        fields.push(JsonTField { key: legacy, value: rel_jstr(rel_bin_exe_path(command)) });
+    };
+    return fields;
+}
+
+fn rel_wrapper_fields_a(
+    name: Str, command: Str, legacy_command: Option<Str>, binary: Str
+) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = rel_jpush(fields, "name", rel_jstr(name));
+    fields = rel_jpush(fields, "bin",
+        JsonT::JObject(rel_wrapper_bin_fields(command, legacy_command)));
+    if !str_equal(command, binary) {
+        fields = rel_jpush(fields, "opencodeSourceBinary", rel_jstr(binary));
+    };
+    return fields;
+}
+
+fn rel_wrapper_scripts() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    return JsonT::JObject(rel_jpush(fields, "postinstall",
+        rel_jstr(rel_lit("node ./postinstall.mjs"))));
+}
+
+fn rel_wrapper_fields_b(fields: Vec<JsonTField>, version: Str, license: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = rel_jpush(fields, "scripts", rel_wrapper_scripts());
+    out = rel_jpush(out, "version", rel_jstr(version));
+    out = rel_jpush(out, "license", rel_jstr(license));
+    return out;
+}
+
+fn rel_wrapper_repository() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let out: Vec<JsonTField> = rel_jpush(fields, "type", rel_jstr(rel_lit("git")));
+    return JsonT::JObject(rel_jpush(out, "url",
+        rel_jstr(rel_lit("git+https://github.com/anomalyco/opencode.git"))));
+}
+
+fn rel_jstr_array2(a: Str, b: Str) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(rel_jstr(a));
+    items.push(rel_jstr(b));
+    return JsonT::JArray(items);
+}
+
+fn rel_jstr_array3(a: Str, b: Str, c: Str) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(rel_jstr(a));
+    items.push(rel_jstr(b));
+    items.push(rel_jstr(c));
+    return JsonT::JArray(items);
+}
+
+fn rel_wrapper_fields_c(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = rel_jpush(fields, "repository", rel_wrapper_repository());
+    out = rel_jpush(out, "os",
+        rel_jstr_array3(rel_lit("darwin"), rel_lit("linux"), rel_lit("win32")));
+    return out;
+}
+
+fn rel_optional_dependencies(binaries: Vec<RelPair>) -> JsonT {
+    let deps: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(binaries) {
+        deps.push(JsonTField { key: binaries[i].key, value: rel_jstr(binaries[i].value) });
+        i = i + 1;
+    }
+    return JsonT::JObject(deps);
+}
+
+fn rel_wrapper_fields_d(fields: Vec<JsonTField>, binaries: Vec<RelPair>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = rel_jpush(fields, "cpu",
+        rel_jstr_array2(rel_lit("arm64"), rel_lit("x64")));
+    out = rel_jpush(out, "optionalDependencies", rel_optional_dependencies(binaries));
+    return out;
+}
+
+fn rel_wrapper_package_json(
+    name: Str, command: Str, legacy_command: Option<Str>, binary: Str,
+    version: Str, license: Str, binaries: Vec<RelPair>
+) -> JsonT {
+    let fields: Vec<JsonTField> = rel_wrapper_fields_a(name, command, legacy_command, binary);
+    fields = rel_wrapper_fields_b(fields, version, license);
+    fields = rel_wrapper_fields_c(fields);
+    fields = rel_wrapper_fields_d(fields, binaries);
+    return JsonT::JObject(fields);
+}
+
+// Binary package.json (@opencode/cli-<target>).
+fn rel_binary_fields_a(target: Str, version: Str, license: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let out: Vec<JsonTField> = rel_jpush(fields, "name",
+        rel_jstr(str_cat(rel_lit("@opencode/cli-"), target)));
+    out = rel_jpush(out, "version", rel_jstr(version));
+    out = rel_jpush(out, "license", rel_jstr(license));
+    return out;
+}
+
+fn rel_binary_bin(target: Str) -> JsonT {
+    let executable: Str = rel_lit("opencode");
+    if rel_starts_with(target, rel_lit("windows-")) {
+        executable = rel_lit("opencode.exe");
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    return JsonT::JObject(rel_jpush(fields, "opencode",
+        rel_jstr(str_cat(rel_lit("./bin/"), executable))));
+}
+
+fn rel_binary_fields_b(fields: Vec<JsonTField>, target: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = rel_jpush(fields, "bin", rel_binary_bin(target));
+    let files: Vec<JsonT> = Vec::new();
+    files.push(rel_jstr(rel_lit("bin")));
+    out = rel_jpush(out, "files", JsonT::JArray(files));
+    return out;
+}
+
+fn rel_binary_package_json(target: Str, version: Str, license: Str) -> JsonT {
+    return JsonT::JObject(
+        rel_binary_fields_b(rel_binary_fields_a(target, version, license), target));
+}
+
+// pack() tarball name: pkg.name without @, slash -> dash.
+fn rel_pack_tarball_name(name: Str, version: Str) -> Str {
+    let stripped: Str = name;
+    if rel_starts_with(name, rel_lit("@")) {
+        stripped = str_sub(name, 1, name.len - 1);
+    };
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < stripped.len {
+        let b: i64 = str_byte(stripped, i);
+        if b == 47 { out.push(45); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return rel_cat3(str_from_vec(out), rel_lit("-"), str_cat(version, rel_lit(".tgz")));
+}
+
+fn rel_archive_filename(binary: Str, target: Str) -> Str {
+    let extension: Str = rel_lit("zip");
+    if rel_starts_with(target, rel_lit("linux-")) { extension = rel_lit("tar.gz"); };
+    return rel_cat3(rel_cat3(binary, rel_lit("-"), target), rel_lit("."), extension);
+}
+
+fn rel_archives_target(node_distribution: bool, target: Str) -> bool {
+    return node_distribution || rel_starts_with(target, rel_lit("linux-"));
+}
+
+fn rel_node_targets() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("darwin-arm64"));
+    out.push(rel_lit("linux-arm64"));
+    out.push(rel_lit("linux-x64"));
+    out.push(rel_lit("windows-arm64"));
+    out.push(rel_lit("windows-x64"));
+    return out;
+}
+
+// String.compare order (byte lexicographic, shorter first on
+// a common prefix) for List.sort_uniq.
+fn rel_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x - y; };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return -1; };
+    return 1;
+}
+
+fn rel_sorted_uniq(values: Vec<Str>) -> Vec<Str> {
+    // Insertion sort + dedup (small lists; same result as
+    // List.sort_uniq String.compare).
+    let sorted: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        let v: Str = values[i];
+        let next: Vec<Str> = Vec::new();
+        let placed: bool = false;
+        let j: i64 = 0;
+        while j < len(sorted) {
+            if !placed && rel_str_compare(v, sorted[j]) < 0 {
+                next.push(v);
+                placed = true;
+            };
+            next.push(sorted[j]);
+            j = j + 1;
+        }
+        if !placed { next.push(v); };
+        sorted = next;
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(sorted) {
+        if k == 0 || !str_equal(sorted[k], sorted[k - 1]) {
+            out.push(sorted[k]);
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+// packDistribution version agreement checks, verbatim errors.
+fn rel_check_binary_versions(name: Str, expected: Str, binaries: Vec<RelPair>) -> Result<Str, Str> {
+    let versions_in: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(binaries) {
+        versions_in.push(binaries[i].value);
+        i = i + 1;
+    }
+    let versions: Vec<Str> = rel_sorted_uniq(versions_in);
+    if len(versions) == 0 {
+        return Err(str_cat(rel_lit("No binary packages found for "), name));
+    };
+    if len(versions) == 1 {
+        if str_equal(versions[0], expected) { return Ok(versions[0]); };
+        let out: Str = str_cat(rel_lit("Expected "), expected);
+        out = str_cat(out, rel_lit(", got "));
+        out = str_cat(out, versions[0]);
+        out = str_cat(out, rel_lit(" for "));
+        out = str_cat(out, name);
+        return Err(out);
+    };
+    return Err(str_cat(rel_lit("Binary package versions do not match for "), name));
+}
+
+// ---- install layout (install script) ----
+
+fn rel_install_dir(home: Str) -> Str {
+    return str_cat(home, rel_lit("/.opencode/bin"));
+}
+
+fn rel_installed_binary_name(os: Str) -> Str {
+    if str_equal(os, rel_lit("windows")) { return rel_lit("opencode.exe"); };
+    return rel_lit("opencode");
+}
+
+fn rel_legacy_shim_name(os: Str) -> Str {
+    if str_equal(os, rel_lit("windows")) { return rel_lit("opencode2.cmd"); };
+    return rel_lit("opencode2");
+}
+
+fn rel_legacy_shim_content(os: Str) -> Str {
+    if str_equal(os, rel_lit("windows")) {
+        return rel_lit("@echo off\n\"%~dp0opencode.exe\" %*\nexit /b %errorlevel%\n");
+    };
+    return rel_lit("#!/bin/sh\nexec \"$(dirname \"$0\")/opencode\" \"$@\"\n");
+}
+
+// Shell config candidates per shell, in probe order.
+fn rel_shell_config_files(home: Str, xdg_config_home: Str, zdotdir: Option<Str>, shell: Str) -> Vec<Str> {
+    let zd: Str = home;
+    let has_zd: bool = match zdotdir { Some(d) => { true }, None => { false } };
+    if has_zd {
+        zd = match zdotdir { Some(d) => { d }, None => { home } };
+    };
+    let out: Vec<Str> = Vec::new();
+    if str_equal(shell, rel_lit("fish")) {
+        out.push(str_cat(home, rel_lit("/.config/fish/config.fish")));
+        return out;
+    };
+    if str_equal(shell, rel_lit("zsh")) {
+        out.push(str_cat(zd, rel_lit("/.zshrc")));
+        out.push(str_cat(zd, rel_lit("/.zshenv")));
+        out.push(str_cat(xdg_config_home, rel_lit("/zsh/.zshrc")));
+        out.push(str_cat(xdg_config_home, rel_lit("/zsh/.zshenv")));
+        return out;
+    };
+    if str_equal(shell, rel_lit("bash")) {
+        out.push(str_cat(home, rel_lit("/.bashrc")));
+        out.push(str_cat(home, rel_lit("/.bash_profile")));
+        out.push(str_cat(home, rel_lit("/.profile")));
+        out.push(str_cat(xdg_config_home, rel_lit("/bash/.bashrc")));
+        out.push(str_cat(xdg_config_home, rel_lit("/bash/.bash_profile")));
+        return out;
+    };
+    if str_equal(shell, rel_lit("ash")) || str_equal(shell, rel_lit("sh")) {
+        out.push(str_cat(home, rel_lit("/.ashrc")));
+        out.push(str_cat(home, rel_lit("/.profile")));
+        out.push(rel_lit("/etc/profile"));
+        return out;
+    };
+    out.push(str_cat(home, rel_lit("/.bashrc")));
+    out.push(str_cat(home, rel_lit("/.bash_profile")));
+    out.push(str_cat(xdg_config_home, rel_lit("/bash/.bashrc")));
+    out.push(str_cat(xdg_config_home, rel_lit("/bash/.bash_profile")));
+    return out;
+}
+
+// A new Mac has no ~/.zshrc: create the shell's main config.
+fn rel_new_config_file(home: Str, zdotdir: Option<Str>, shell: Str) -> Option<Str> {
+    if str_equal(shell, rel_lit("zsh")) {
+        let zd: Str = home;
+        let has_zd: bool = match zdotdir { Some(d) => { true }, None => { false } };
+        if has_zd { zd = match zdotdir { Some(d) => { d }, None => { home } }; };
+        return Some(str_cat(zd, rel_lit("/.zshrc")));
+    };
+    if str_equal(shell, rel_lit("fish")) {
+        return Some(str_cat(home, rel_lit("/.config/fish/config.fish")));
+    };
+    return None;
+}
+
+fn rel_path_command(shell: Str, install_dir: Str) -> Option<Str> {
+    if str_equal(shell, rel_lit("fish")) {
+        return Some(str_cat(rel_lit("fish_add_path "), install_dir));
+    };
+    if str_equal(shell, rel_lit("zsh")) || str_equal(shell, rel_lit("bash"))
+        || str_equal(shell, rel_lit("ash")) || str_equal(shell, rel_lit("sh")) {
+        return Some(rel_cat3(rel_lit("export PATH="), install_dir, rel_lit(":$PATH")));
+    };
+    return None;
+}
+
+// ---- cross-compile target matrix (cli script/build.ts) ----
+
+struct RelBuildTarget {
+    os: Str,
+    arch: Str,
+    musl: bool,
+    baseline: bool,
+}
+
+fn rel_build_target(os: string, arch: string, musl: bool, baseline: bool) -> RelBuildTarget {
+    return RelBuildTarget { os: rel_lit(os), arch: rel_lit(arch), musl: musl, baseline: baseline };
+}
+
+fn rel_all_build_targets() -> Vec<RelBuildTarget> {
+    let out: Vec<RelBuildTarget> = Vec::new();
+    out.push(rel_build_target("linux", "arm64", false, false));
+    out.push(rel_build_target("linux", "x64", false, false));
+    out.push(rel_build_target("linux", "x64", false, true));
+    out.push(rel_build_target("linux", "arm64", true, false));
+    out.push(rel_build_target("linux", "x64", true, false));
+    out.push(rel_build_target("linux", "x64", true, true));
+    out.push(rel_build_target("darwin", "arm64", false, false));
+    out.push(rel_build_target("darwin", "x64", false, false));
+    out.push(rel_build_target("darwin", "x64", false, true));
+    out.push(rel_build_target("win32", "arm64", false, false));
+    out.push(rel_build_target("win32", "x64", false, false));
+    out.push(rel_build_target("win32", "x64", false, true));
+    return out;
+}
+
+// targetName: <binary>-<os>-<arch>[-baseline][-musl]
+fn rel_build_target_name(binary: Str, target: RelBuildTarget) -> Str {
+    let os_name: Str = target.os;
+    if str_equal(target.os, rel_lit("win32")) { os_name = rel_lit("windows"); };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(binary);
+    parts.push(os_name);
+    parts.push(target.arch);
+    if target.baseline { parts.push(rel_lit("baseline")); };
+    if target.musl { parts.push(rel_lit("musl")); };
+    return rel_join(rel_lit("-"), parts);
+}
+
+fn rel_build_target_suffix(target: RelBuildTarget) -> Str {
+    let name: Str = rel_build_target_name(rel_lit("opencode"), target);
+    return str_sub(name, 9, name.len - 9);
+}
+
+fn rel_bun_compile_target(target: RelBuildTarget) -> Str {
+    return rel_build_target_name(rel_lit("bun"), target);
+}
+
+// Selection: explicit --target filters by name (unknown is
+// the verbatim error); --single keeps the host os/arch, never
+// musl, baseline only with --baseline; otherwise every target.
+fn rel_select_build_targets(
+    requested: Option<Str>, single: bool, baseline_flag: bool,
+    host_os: Str, host_arch: Str
+) -> Result<Vec<RelBuildTarget>, Str> {
+    let has_requested: bool = match requested { Some(r) => { true }, None => { false } };
+    let all: Vec<RelBuildTarget> = rel_all_build_targets();
+    if has_requested {
+        let wanted: Str = match requested { Some(r) => { r }, None => { str_empty() } };
+        let matches: Vec<RelBuildTarget> = Vec::new();
+        let i: i64 = 0;
+        while i < len(all) {
+            if str_equal(rel_build_target_name(rel_lit("opencode"), all[i]),
+                         str_cat(rel_lit("opencode-"), wanted)) {
+                matches.push(all[i]);
+            };
+            i = i + 1;
+        }
+        if len(matches) == 0 {
+            return Err(str_cat(rel_lit("Unknown build target: "), wanted));
+        };
+        return Ok(matches);
+    };
+    if !single { return Ok(all); };
+    let out: Vec<RelBuildTarget> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        let target: RelBuildTarget = all[i];
+        if str_equal(target.os, host_os) && str_equal(target.arch, host_arch)
+            && !target.musl
+            && (str_equal(target.arch, rel_lit("arm64")) || target.baseline == baseline_flag) {
+            out.push(target);
+        };
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+// GNU-style triple an OCaml cross toolchain would target.
+fn rel_cross_triple(target: RelBuildTarget) -> Str {
+    let cpu: Str = rel_lit("x86_64");
+    if str_equal(target.arch, rel_lit("arm64")) { cpu = rel_lit("aarch64"); };
+    if str_equal(target.os, rel_lit("linux")) {
+        let libc: Str = rel_lit("gnu");
+        if target.musl { libc = rel_lit("musl"); };
+        return rel_cat3(cpu, rel_lit("-linux-"), libc);
+    };
+    if str_equal(target.os, rel_lit("darwin")) {
+        return str_cat(cpu, rel_lit("-apple-darwin"));
+    };
+    if str_equal(target.os, rel_lit("win32")) {
+        return str_cat(cpu, rel_lit("-w64-mingw32"));
+    };
+    return rel_cat3(cpu, rel_lit("-"), target.os);
+}
+
+fn rel_parcel_watcher_package(target: RelBuildTarget) -> Str {
+    let suffix: Str = str_empty();
+    if str_equal(target.os, rel_lit("linux")) {
+        if target.musl { suffix = rel_lit("-musl"); } else { suffix = rel_lit("-glibc"); };
+    };
+    let out: Str = str_cat(rel_lit("@parcel/watcher-"), target.os);
+    out = str_cat(out, rel_lit("-"));
+    out = str_cat(out, target.arch);
+    out = str_cat(out, suffix);
+    return out;
+}
+
+fn rel_iroh_binding_package(target: RelBuildTarget) -> Option<Str> {
+    if str_equal(target.os, rel_lit("darwin")) && str_equal(target.arch, rel_lit("x64")) {
+        return None;
+    };
+    let suffix: Str = str_empty();
+    if str_equal(target.os, rel_lit("linux")) {
+        if target.musl { suffix = rel_lit("-musl"); } else { suffix = rel_lit("-gnu"); };
+    } else if str_equal(target.os, rel_lit("win32")) {
+        suffix = rel_lit("-msvc");
+    };
+    let out: Str = str_cat(rel_lit("@number0/iroh-"), target.os);
+    out = str_cat(out, rel_lit("-"));
+    out = str_cat(out, target.arch);
+    out = str_cat(out, suffix);
+    return Some(out);
+}
+
+// ---- install download progress (root install script) ----
+
+fn rel_progress_percent(bytes: i64, length: i64) -> Option<i64> {
+    if length <= 0 { return None; };
+    let percent: i64 = bytes * 100 / length;
+    if percent > 100 { percent = 100; };
+    return Some(percent);
+}
+
+// Width 50, filled / empty blocks, percent clamped to 100,
+// nothing when the length is unknown.
+fn rel_progress_bar(bytes: i64, length: i64) -> Option<Str> {
+    let percent_opt: Option<i64> = rel_progress_percent(bytes, length);
+    let has: bool = match percent_opt { Some(p) => { true }, None => { false } };
+    if !has { return None; };
+    let percent: i64 = match percent_opt { Some(p) => { p }, None => { 0 } };
+    let width: i64 = 50;
+    let on: i64 = percent * width / 100;
+    let out: Str = rel_repeat(rel_lit("■"), on);
+    out = str_cat(out, rel_repeat(rel_lit("･"), width - on));
+    out = str_cat(out, rel_lit(" "));
+    out = str_cat(out, rel_pad3(percent));
+    out = str_cat(out, rel_lit("%"));
+    return Some(out);
+}
+
+fn rel_use_custom_progress(os: Str, stderr_tty: bool) -> bool {
+    return !str_equal(os, rel_lit("windows")) && stderr_tty;
+}
+
+fn rel_download_fallback_argv(url: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("curl"));
+    out.push(rel_lit("-f"));
+    out.push(rel_lit("-#"));
+    out.push(rel_lit("-L"));
+    out.push(rel_lit("--connect-timeout"));
+    out.push(rel_lit("10"));
+    out.push(url);
+    return out;
+}
+
+// ---- code signing shapes (.github/release) ----
+
+fn rel_macos_sign_targets() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("darwin-arm64"));
+    out.push(rel_lit("darwin-x64"));
+    out.push(rel_lit("darwin-x64-baseline"));
+    return out;
+}
+
+// identity: first "Developer ID Application: ..." from
+// security find-identity output.
+fn rel_developer_id_identity(find_identity_output: Str) -> Option<Str> {
+    let prefix: Str = rel_lit("\"Developer ID Application:");
+    let lines: Vec<Str> = rel_split_on_char(10, find_identity_output);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        let found_at: i64 = -1;
+        let j: u64 = 0;
+        while j + prefix.len <= line.len && found_at < 0 {
+            if str_equal(str_sub(line, j, prefix.len), prefix) {
+                found_at = j as i64;
+            };
+            j = j + 1;
+        }
+        if found_at >= 0 {
+            let start: u64 = (found_at as u64) + 1;
+            let stop: i64 = rel_index_byte_from(line, start, 34);
+            if stop >= 0 {
+                return Some(str_sub(line, start, (stop as u64) - start));
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn rel_codesign_argv(dry_run: bool, identity: Str, entitlements_path: Str, binary: Str) -> Vec<Str> {
+    let sign_identity: Str = identity;
+    let timestamp: Str = rel_lit("--timestamp");
+    if dry_run {
+        sign_identity = rel_lit("-");
+        timestamp = rel_lit("--timestamp=none");
+    };
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("codesign"));
+    out.push(rel_lit("--force"));
+    out.push(timestamp);
+    out.push(rel_lit("--options"));
+    out.push(rel_lit("runtime"));
+    out.push(rel_lit("--entitlements"));
+    out.push(entitlements_path);
+    out.push(rel_lit("--sign"));
+    out.push(sign_identity);
+    out.push(binary);
+    return out;
+}
+
+fn rel_codesign_verify_argv(binary: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("codesign"));
+    out.push(rel_lit("--verify"));
+    out.push(rel_lit("--strict"));
+    out.push(rel_lit("--verbose=2"));
+    out.push(binary);
+    return out;
+}
+
+fn rel_notary_submit_argv(archive: Str, key_path: Str, key_id: Str, issuer_id: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("xcrun"));
+    out.push(rel_lit("notarytool"));
+    out.push(rel_lit("submit"));
+    out.push(archive);
+    out.push(rel_lit("--key"));
+    out.push(key_path);
+    out.push(rel_lit("--key-id"));
+    out.push(key_id);
+    out.push(rel_lit("--issuer"));
+    out.push(issuer_id);
+    out.push(rel_lit("--wait"));
+    return out;
+}
+
+fn rel_stapler_argv(action: Str, target: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("xcrun"));
+    out.push(rel_lit("stapler"));
+    out.push(action);
+    out.push(target);
+    return out;
+}
+
+fn rel_windows_publisher() -> Str {
+    return rel_lit("Anomaly Innovations, Inc https://anoma.ly/");
+}
+
+fn rel_authenticode_error(path: Str, status: Str, has_timestamp: bool) -> Option<Str> {
+    if !str_equal(status, rel_lit("Valid")) {
+        let out: Str = str_cat(rel_lit("Invalid Authenticode signature on "), path);
+        out = str_cat(out, rel_lit(": "));
+        out = str_cat(out, status);
+        return Some(out);
+    };
+    if !has_timestamp {
+        return Some(str_cat(rel_lit("Missing RFC 3161 timestamp on "), path));
+    };
+    return None;
+}
+
+// ---- distribution channels (publish-*.sh) ----
+
+fn rel_cli_distributions() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("npm"));
+    out.push(rel_lit("opencode"));
+    out.push(rel_lit("homebrew"));
+    out.push(rel_lit("aur"));
+    return out;
+}
+
+fn rel_files_base_url(version: Str) -> Str {
+    return str_cat(rel_lit("https://opencode.ai/files/bin/"), version);
+}
+
+fn rel_publish_fields_a(channel: Str, name: Str, distribution: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let out: Vec<JsonTField> = rel_jpush(fields, "channel", rel_jstr(channel));
+    out = rel_jpush(out, "name", rel_jstr(name));
+    out = rel_jpush(out, "distribution", rel_jstr(distribution));
+    return out;
+}
+
+fn rel_publish_fields_b(
+    fields: Vec<JsonTField>, version: Str, metadata: JsonT
+) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = rel_jpush(fields, "version", rel_jstr(version));
+    out = rel_jpush(out, "metadata", metadata);
+    return out;
+}
+
+fn rel_publish_update_body(
+    channel: Str, name: Str, distribution: Str, version: Str, metadata: JsonT
+) -> JsonT {
+    return JsonT::JObject(rel_publish_fields_b(
+        rel_publish_fields_a(channel, name, distribution), version, metadata));
+}
+
+fn rel_publish_update_url() -> Str {
+    return rel_lit("https://opencode.ai/update/api/publish");
+}
+
+fn rel_homebrew_tap_repo() -> Str {
+    return rel_lit("git@github.com:anomalyco/homebrew-tap.git");
+}
+
+fn rel_homebrew_formula_path() -> Str { return rel_lit("opencode-v2.rb"); }
+
+fn rel_homebrew_commit_message(version: Str) -> Str {
+    return str_cat(rel_lit("chore: update opencode-v2 to "), version);
+}
+
+fn rel_homebrew_metadata() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = rel_jpush(fields, "package", rel_jstr(rel_lit("anomalyco/tap/opencode-v2")));
+    return JsonT::JObject(fields);
+}
+
+fn rel_aur_pkgver(version: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < version.len {
+        let b: i64 = str_byte(version, i);
+        if b == 45 { out.push(46); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rel_aur_repo() -> Str {
+    return rel_lit("ssh://aur@aur.archlinux.org/opencode-beta.git");
+}
+
+fn rel_aur_metadata() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = rel_jpush(fields, "package", rel_jstr(rel_lit("opencode-beta")));
+    return JsonT::JObject(fields);
+}
+
+fn rel_docker_image_ref(version: Str) -> Str {
+    return str_cat(rel_lit("ghcr.io/anomalyco/opencode:"), version);
+}
+
+fn rel_docker_copy_argv(version: Str, image_tar: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rel_lit("skopeo"));
+    out.push(rel_lit("copy"));
+    out.push(rel_lit("--all"));
+    out.push(str_cat(rel_lit("oci-archive:"), image_tar));
+    out.push(str_cat(rel_lit("docker://"), rel_docker_image_ref(version)));
+    return out;
+}
+
+// Dry run gate shared by the publish scripts.
+fn rel_dry_run_of_env(value: Option<Str>) -> bool {
+    return match value {
+        Some(v) => { str_equal(v, rel_lit("true")) },
+        None => { false }
+    };
+}
+
+// ---- verbatim templates (extracted from lib/release.ml) ----
+
+fn rel_cli_entitlements_plist() -> Str {
+    let out: Str = str_empty();
+    out = str_cat(out, rel_lit("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+    out = str_cat(out, rel_lit("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"));
+    out = str_cat(out, rel_lit("<plist version=\"1.0\">\n"));
+    out = str_cat(out, rel_lit("<dict>\n"));
+    out = str_cat(out, rel_lit("    <key>com.apple.security.cs.allow-jit</key>\n"));
+    out = str_cat(out, rel_lit("    <true/>\n"));
+    out = str_cat(out, rel_lit("    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>\n"));
+    out = str_cat(out, rel_lit("    <true/>\n"));
+    out = str_cat(out, rel_lit("    <key>com.apple.security.cs.disable-executable-page-protection</key>\n"));
+    out = str_cat(out, rel_lit("    <true/>\n"));
+    out = str_cat(out, rel_lit("    <key>com.apple.security.cs.allow-dyld-environment-variables</key>\n"));
+    out = str_cat(out, rel_lit("    <true/>\n"));
+    out = str_cat(out, rel_lit("    <key>com.apple.security.cs.disable-library-validation</key>\n"));
+    out = str_cat(out, rel_lit("    <true/>\n"));
+    out = str_cat(out, rel_lit("</dict>\n"));
+    out = str_cat(out, rel_lit("</plist>\n"));
+    return out;
+}
+
+fn rel_homebrew_formula_body(version: Str, base: Str, sha256_darwin_arm64: Str, sha256_darwin_x64_baseline: Str, sha256_linux_arm64: Str, sha256_linux_x64_baseline: Str) -> Str {
+    let out: Str = str_empty();
+    out = str_cat(out, rel_lit("# typed: false\n"));
+    out = str_cat(out, rel_lit("# frozen_string_literal: true\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("class OpencodeV2 < Formula\n"));
+    out = str_cat(out, rel_lit("  desc \"OpenCode V2 - the AI coding agent for the terminal\"\n"));
+    out = str_cat(out, rel_lit("  homepage \"https://github.com/anomalyco/opencode\"\n"));
+    out = str_cat(out, rel_lit("  version \""));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit("\"\n"));
+    out = str_cat(out, rel_lit("  license \"MIT\"\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("  depends_on \"ripgrep\"\n"));
+    out = str_cat(out, rel_lit("  conflicts_with \"opencode\", because: \"both install an opencode binary\"\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("  on_macos do\n"));
+    out = str_cat(out, rel_lit("    if Hardware::CPU.arm?\n"));
+    out = str_cat(out, rel_lit("      url \""));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-darwin-arm64.zip\"\n"));
+    out = str_cat(out, rel_lit("      sha256 \""));
+    out = str_cat(out, sha256_darwin_arm64);
+    out = str_cat(out, rel_lit("\"\n"));
+    out = str_cat(out, rel_lit("    else\n"));
+    out = str_cat(out, rel_lit("      url \""));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-darwin-x64-baseline.zip\"\n"));
+    out = str_cat(out, rel_lit("      sha256 \""));
+    out = str_cat(out, sha256_darwin_x64_baseline);
+    out = str_cat(out, rel_lit("\"\n"));
+    out = str_cat(out, rel_lit("    end\n"));
+    out = str_cat(out, rel_lit("  end\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("  on_linux do\n"));
+    out = str_cat(out, rel_lit("    if Hardware::CPU.arm?\n"));
+    out = str_cat(out, rel_lit("      url \""));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-linux-arm64.tar.gz\"\n"));
+    out = str_cat(out, rel_lit("      sha256 \""));
+    out = str_cat(out, sha256_linux_arm64);
+    out = str_cat(out, rel_lit("\"\n"));
+    out = str_cat(out, rel_lit("    else\n"));
+    out = str_cat(out, rel_lit("      url \""));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-linux-x64-baseline.tar.gz\"\n"));
+    out = str_cat(out, rel_lit("      sha256 \""));
+    out = str_cat(out, sha256_linux_x64_baseline);
+    out = str_cat(out, rel_lit("\"\n"));
+    out = str_cat(out, rel_lit("    end\n"));
+    out = str_cat(out, rel_lit("  end\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("  def install\n"));
+    out = str_cat(out, rel_lit("    bin.install \"opencode\"\n"));
+    out = str_cat(out, rel_lit("  end\n"));
+    out = str_cat(out, rel_lit("end\n"));
+    return out;
+}
+
+fn rel_homebrew_formula(
+    version: Str, sha256_darwin_arm64: Str, sha256_darwin_x64_baseline: Str,
+    sha256_linux_arm64: Str, sha256_linux_x64_baseline: Str
+) -> Str {
+    return rel_homebrew_formula_body(version, rel_files_base_url(version),
+        sha256_darwin_arm64, sha256_darwin_x64_baseline,
+        sha256_linux_arm64, sha256_linux_x64_baseline);
+}
+
+fn rel_aur_pkgbuild_body(pkgver: Str, version: Str, sha256_license: Str, sha256_shim: Str, sha256_x64: Str, sha256_arm64: Str) -> Str {
+    let out: Str = str_empty();
+    out = str_cat(out, rel_lit("# Maintainer: Dax <mail@thdxr.com>\n"));
+    out = str_cat(out, rel_lit("pkgname=opencode-beta\n"));
+    out = str_cat(out, rel_lit("pkgver="));
+    out = str_cat(out, pkgver);
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("pkgrel=1\n"));
+    out = str_cat(out, rel_lit("pkgdesc='OpenCode beta - the AI coding agent for the terminal'\n"));
+    out = str_cat(out, rel_lit("url='https://github.com/anomalyco/opencode'\n"));
+    out = str_cat(out, rel_lit("arch=('x86_64' 'aarch64')\n"));
+    out = str_cat(out, rel_lit("license=('MIT')\n"));
+    out = str_cat(out, rel_lit("depends=('glibc' 'gcc-libs' 'ripgrep')\n"));
+    out = str_cat(out, rel_lit("provides=('opencode' 'opencode2')\n"));
+    out = str_cat(out, rel_lit("conflicts=('opencode' 'opencode2')\n"));
+    out = str_cat(out, rel_lit("options=('!strip' '!debug')\n"));
+    out = str_cat(out, rel_lit("source=('LICENSE' 'opencode2')\n"));
+    out = str_cat(out, rel_lit("sha256sums=('"));
+    out = str_cat(out, sha256_license);
+    out = str_cat(out, rel_lit("' '"));
+    out = str_cat(out, sha256_shim);
+    out = str_cat(out, rel_lit("')\n"));
+    out = str_cat(out, rel_lit("source_x86_64=('opencode-beta-"));
+    out = str_cat(out, pkgver);
+    out = str_cat(out, rel_lit("-x86_64.tgz::https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-"));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit(".tgz')\n"));
+    out = str_cat(out, rel_lit("sha256sums_x86_64=('"));
+    out = str_cat(out, sha256_x64);
+    out = str_cat(out, rel_lit("')\n"));
+    out = str_cat(out, rel_lit("source_aarch64=('opencode-beta-"));
+    out = str_cat(out, pkgver);
+    out = str_cat(out, rel_lit("-aarch64.tgz::https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-"));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit(".tgz')\n"));
+    out = str_cat(out, rel_lit("sha256sums_aarch64=('"));
+    out = str_cat(out, sha256_arm64);
+    out = str_cat(out, rel_lit("')\n"));
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_lit("package() {\n"));
+    out = str_cat(out, rel_lit("  install -Dm755 \"$srcdir/package/bin/opencode\" \"$pkgdir/usr/bin/opencode\"\n"));
+    out = str_cat(out, rel_lit("  install -Dm755 \"$srcdir/opencode2\" \"$pkgdir/usr/bin/opencode2\"\n"));
+    out = str_cat(out, rel_lit("  install -Dm644 \"$srcdir/LICENSE\" \"$pkgdir/usr/share/licenses/$pkgname/LICENSE\"\n"));
+    out = str_cat(out, rel_lit("}\n"));
+    return out;
+}
+
+fn rel_aur_pkgbuild(
+    version: Str, sha256_license: Str, sha256_shim: Str,
+    sha256_x64: Str, sha256_arm64: Str
+) -> Str {
+    return rel_aur_pkgbuild_body(rel_aur_pkgver(version), version,
+        sha256_license, sha256_shim, sha256_x64, sha256_arm64);
+}
+
+fn rel_aur_srcinfo(
+    version: Str, sha256_license: Str, sha256_shim: Str,
+    sha256_x64: Str, sha256_arm64: Str
+) -> Str {
+    let pkgver: Str = rel_aur_pkgver(version);
+    let t: Str = rel_lit("\t");
+    let out: Str = rel_lit("pkgbase = opencode-beta\n");
+    out = str_cat(out, str_cat(t, rel_lit("pkgdesc = OpenCode beta - the AI coding agent for the terminal\n")));
+    out = str_cat(out, rel_cat3(t, rel_lit("pkgver = "), str_cat(pkgver, rel_lit("\n"))));
+    out = str_cat(out, str_cat(t, rel_lit("pkgrel = 1\n")));
+    out = str_cat(out, str_cat(t, rel_lit("url = https://github.com/anomalyco/opencode\n")));
+    out = str_cat(out, str_cat(t, rel_lit("arch = x86_64\n")));
+    out = str_cat(out, str_cat(t, rel_lit("arch = aarch64\n")));
+    out = str_cat(out, str_cat(t, rel_lit("license = MIT\n")));
+    out = str_cat(out, str_cat(t, rel_lit("depends = glibc\n")));
+    out = str_cat(out, str_cat(t, rel_lit("depends = gcc-libs\n")));
+    out = str_cat(out, str_cat(t, rel_lit("depends = ripgrep\n")));
+    out = str_cat(out, str_cat(t, rel_lit("provides = opencode\n")));
+    out = str_cat(out, str_cat(t, rel_lit("provides = opencode2\n")));
+    out = str_cat(out, str_cat(t, rel_lit("conflicts = opencode\n")));
+    out = str_cat(out, str_cat(t, rel_lit("conflicts = opencode2\n")));
+    out = str_cat(out, str_cat(t, rel_lit("options = !strip\n")));
+    out = str_cat(out, str_cat(t, rel_lit("options = !debug\n")));
+    out = str_cat(out, str_cat(t, rel_lit("source = LICENSE\n")));
+    out = str_cat(out, str_cat(t, rel_lit("source = opencode2\n")));
+    out = str_cat(out, rel_cat3(t, rel_lit("sha256sums = "), str_cat(sha256_license, rel_lit("\n"))));
+    out = str_cat(out, rel_cat3(t, rel_lit("sha256sums = "), str_cat(sha256_shim, rel_lit("\n"))));
+    out = str_cat(out, str_cat(t, rel_lit("source_x86_64 = opencode-beta-")));
+    out = str_cat(out, pkgver);
+    out = str_cat(out, rel_lit("-x86_64.tgz::https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-"));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit(".tgz\n"));
+    out = str_cat(out, rel_cat3(t, rel_lit("sha256sums_x86_64 = "), str_cat(sha256_x64, rel_lit("\n"))));
+    out = str_cat(out, str_cat(t, rel_lit("source_aarch64 = opencode-beta-")));
+    out = str_cat(out, pkgver);
+    out = str_cat(out, rel_lit("-aarch64.tgz::https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-"));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit(".tgz\n"));
+    out = str_cat(out, rel_cat3(t, rel_lit("sha256sums_aarch64 = "), str_cat(sha256_arm64, rel_lit("\n"))));
+    out = str_cat(out, rel_lit("\npkgname = opencode-beta\n"));
+    return out;
+}
+
+// WinGet (render-winget.sh): Anomaly.OpenCode manifests,
+// schema 1.12.0, uppercase sha256.
+fn rel_winget_header(kind: Str, version: Str) -> Str {
+    let out: Str = str_cat(
+        rel_lit("# yaml-language-server: $schema=https://aka.ms/winget-manifest."), kind);
+    out = str_cat(out, rel_lit(".1.12.0.schema.json\n\nPackageIdentifier: Anomaly.OpenCode\nPackageVersion: "));
+    out = str_cat(out, version);
+    out = str_cat(out, rel_lit("\n"));
+    return out;
+}
+
+fn rel_winget_footer(kind: Str) -> Str {
+    return rel_cat3(rel_lit("ManifestType: "), kind, rel_lit("\nManifestVersion: 1.12.0\n"));
+}
+
+fn rel_winget_installer_body(
+    version: Str, release_date: Str, sha256_x64_baseline: Str, sha256_arm64: Str
+) -> Str {
+    let base: Str = rel_files_base_url(version);
+    let out: Str = rel_winget_header(rel_lit("installer"), version);
+    out = str_cat(out, rel_lit("InstallerType: zip\nNestedInstallerType: portable\nNestedInstallerFiles:\n- RelativeFilePath: opencode.exe\n  PortableCommandAlias: opencode\nCommands:\n- opencode\nInstallers:\n- Architecture: x64\n  InstallerUrl: "));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-windows-x64-baseline.zip\n  InstallerSha256: "));
+    out = str_cat(out, rel_uppercase_ascii(sha256_x64_baseline));
+    out = str_cat(out, rel_lit("\n- Architecture: arm64\n  InstallerUrl: "));
+    out = str_cat(out, base);
+    out = str_cat(out, rel_lit("/opencode-windows-arm64.zip\n  InstallerSha256: "));
+    out = str_cat(out, rel_uppercase_ascii(sha256_arm64));
+    out = str_cat(out, rel_lit("\nReleaseDate: "));
+    out = str_cat(out, release_date);
+    out = str_cat(out, rel_lit("\n"));
+    out = str_cat(out, rel_winget_footer(rel_lit("installer")));
+    return out;
+}
+
+fn rel_winget_locale_body(version: Str) -> Str {
+    let out: Str = rel_winget_header(rel_lit("defaultLocale"), version);
+    out = str_cat(out, rel_lit("PackageLocale: en-US\nPublisher: OpenCode\nPublisherUrl: https://anoma.ly/\nPublisherSupportUrl: https://github.com/anomalyco/opencode/issues\nPrivacyUrl: https://opencode.ai/legal/privacy-policy\nPackageName: OpenCode CLI\nPackageUrl: https://opencode.ai/\nLicense: MIT\nLicenseUrl: https://github.com/anomalyco/opencode/blob/HEAD/LICENSE\nShortDescription: The open source AI coding agent for the terminal.\nMoniker: opencode\nTags:\n- ai\n- coding-agent\n- developer-tools\nDocumentations:\n- DocumentLabel: Docs\n  DocumentUrl: https://opencode.ai/docs\n"));
+    out = str_cat(out, rel_winget_footer(rel_lit("defaultLocale")));
+    return out;
+}
+
+fn rel_winget_manifests(
+    version: Str, release_date: Str, sha256_x64_baseline: Str, sha256_arm64: Str
+) -> Vec<RelPair> {
+    let out: Vec<RelPair> = Vec::new();
+    let version_body: Str = rel_winget_header(rel_lit("version"), version);
+    version_body = str_cat(version_body, rel_lit("DefaultLocale: en-US\n"));
+    version_body = str_cat(version_body, rel_winget_footer(rel_lit("version")));
+    out.push(rel_pair(rel_lit("Anomaly.OpenCode/Anomaly.OpenCode.yaml"), version_body));
+    out.push(rel_pair(
+        rel_lit("Anomaly.OpenCode/Anomaly.OpenCode.installer.yaml"),
+        rel_winget_installer_body(version, release_date, sha256_x64_baseline, sha256_arm64)));
+    out.push(rel_pair(
+        rel_lit("Anomaly.OpenCode/Anomaly.OpenCode.locale.en-US.yaml"),
+        rel_winget_locale_body(version)));
+    return out;
+}
