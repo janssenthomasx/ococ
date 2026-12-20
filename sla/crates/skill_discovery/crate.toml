@@ -1,0 +1,4 @@
+name = "skill_discovery"
+deps = ["str_util", "json", "float_bits_util", "filename_util", "global_paths"]
+entry = "src/skill_discovery.sla"
+oracle = "lib/skill_discovery.ml (+ lib/json.ml, lib/global_paths.ml verbatim; verbatim-surface Instructions and Http_engine stubs)"

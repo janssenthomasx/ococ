@@ -1,0 +1,2115 @@
+// Skill_discovery -- SLA port of lib/skill_discovery.ml (remote
+// skill discovery: pull(url) fetches <base>index.json, downloads
+// each skill's files into <cache>/skills/<sha1(base)>/<name>,
+// returns the roots that contain SKILL.md or <name>.md).
+//
+// Ported surface, behavior-equivalent to the OCaml original,
+// bug-for-bug (see the module header in lib/skill_discovery.ml):
+//   - index fetch/parse failure returns [] without consulting
+//     the cache; a skill with an unsafe name, no manifest file,
+//     or any unsafe/cross-origin file is skipped whole with no
+//     file requests issued for it.
+//   - no version, or version matching .opencode-version: fill
+//     in missing files in place (existing files never refresh,
+//     stale files stay, one non-manifest failure is tolerated).
+//   - version changed: download into a staging directory and
+//     swap atomically only when every file and the manifest
+//     are present; any failure keeps the old cache untouched.
+//   - HTTP failures (including non-2xx) retry twice with
+//     exponential backoff, then are swallowed with a log line.
+//   - pull_memoized caches non-empty results per URL.
+//
+// Injected host surface (modeled as data, same facts on both
+// sides of the differential; see GAPS.md batch Q entries):
+//   - fetch (the OCaml `fetch` parameter): a script table
+//     keyed by exact URL with a per-URL response sequence
+//     (retries consume successive entries); an unscripted or
+//     exhausted URL is a transport failure (None). Every call
+//     is recorded in state.events.
+//   - Http_engine.request (the default http_fetch transport):
+//     a script table keyed by exact URL with a per-URL outcome
+//     sequence (Error, or Ok with raw bytes + process status);
+//     every call (method, url, headers, body, redirects and
+//     the curl argv built for a fixed config path) is recorded.
+//   - filesystem: an injected directory tree (SdEntry rows:
+//     canonical absolute path, kind file/dir/symlink, content,
+//     link target). Unix/Sys operations resolve paths against
+//     the tree with kernel-style symlink substitution; the
+//     oracle runs the same scenarios on a real fixture tree.
+//   - Global_paths.current: SdConfig.paths (cache + log are
+//     the fields this module reads); the cwd (Sys.getcwd in
+//     Config_discovery.normalize) is SdConfig.cwd.
+//   - Random.float / Random.int / Unix.getpid / Unix.sleepf:
+//     injected float-bit and int sequences, SdConfig.pid, and
+//     recorded SLEEP events carrying the exact duration bits
+//     delay * (0.5 + rand). The OCaml PRNG sequence itself is
+//     not replicated; retry sequencing, delay progression and
+//     float arithmetic are differential-verified.
+//   - pull_cache Hashtbl + pull_mutex: SdState.memo, an
+//     assoc table with replace semantics; the mutex is a
+//     no-op single-threaded (G69 pattern).
+//
+// Dependency mirrors (only the surface this module touches):
+//   - Global_paths: gp_join / gp_join_all / gp_collapse and
+//     the GlobalPaths record from the global_paths crate;
+//     mkdir_p is re-expressed over the injected tree with the
+//     original's recursion and error swallowing.
+//   - Json: jsonm_parse + json_find + json_as_string from the
+//     json crate (Json.parse/find/as_string; as_array is a
+//     local JArray match, as in the OCaml original).
+//   - Http_engine: exit_code and split_head ported verbatim
+//     (1xx and proxy-CONNECT skipping, header parsing,
+//     int_of_string_opt status reads); request is the script
+//     surface above. http_fetch's curl argv is built exactly
+//     as the original builds it.
+//   - Instructions: is_safe_segment, is_safe_relative_path
+//     (with decode_uri_component, has_url_scheme and
+//     is_win32_absolute) and contains_directory ported
+//     verbatim; contains_directory's normalize is
+//     Config_discovery.normalize (cwd-explicit, gp_collapse).
+//   - Digest.string is MD5: sd_md5_hex is a pure-SLA RFC 1321
+//     MD5 (push_crypto SHA-256 precedent), so sha1_hex returns
+//     the 32-char MD5 hex exactly as the original does.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../global_paths/src/global_paths.sla"
+
+fn sd_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// ---- small string helpers (OCaml String surface) ----
+
+fn sd_i64_str(n: i64) -> Str {
+    if n == 0 { return sd_lit("0"); };
+    let digits_alpha: Str = sd_lit("0123456789");
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let out: Str = sd_lit("");
+    while v > 0 {
+        out = str_cat(str_sub(digits_alpha, v % 10, 1), out);
+        v = v / 10;
+    }
+    if neg { out = str_cat(sd_lit("-"), out); };
+    return out;
+}
+
+// String.lowercase_ascii.
+fn sd_lowercase(s: Str) -> Str {
+    let lower_alpha: Str = sd_lit("abcdefghijklmnopqrstuvwxyz");
+    let out: Str = sd_lit("");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out = str_cat(out, str_sub(lower_alpha, (b - 65) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.trim: strips ' ', '\t', '\n', '\012' (form feed),
+// '\r' from both ends.
+fn sd_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+}
+
+fn sd_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && sd_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && sd_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// String.index_opt.
+fn sd_index_opt(s: Str, byte: i64) -> Option<u64> {
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte { return Some(i); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// String.rindex_opt.
+fn sd_rindex_opt(s: Str, byte: i64) -> Option<u64> {
+    let found: Option<u64> = None;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte { found = Some(i); };
+        i = i + 1;
+    }
+    return found;
+}
+
+// First index >= from where needle occurs in hay, or -1.
+fn sd_find_sub(hay: Str, needle: Str, from: i64) -> i64 {
+    if needle.len == 0 { return from; };
+    let i: i64 = from;
+    let limit: i64 = (hay.len as i64) - (needle.len as i64);
+    while i <= limit {
+        let ok: bool = true;
+        let j: u64 = 0;
+        while j < needle.len && ok {
+            if str_byte(hay, (i as u64) + j) != str_byte(needle, j) { ok = false; };
+            j = j + 1;
+        }
+        if ok { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sd_contains_sub(hay: Str, needle: Str) -> bool {
+    return sd_find_sub(hay, needle, 0) >= 0;
+}
+
+fn sd_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores after a first digit (trailing underscores parse,
+// a leading underscore fails), 63-bit overflow fails.
+fn sd_digit_value(b: i64, base: i64) -> i64 {
+    let v: i64 = 0 - 1;
+    if b >= 48 && b <= 57 { v = b - 48; };
+    if b >= 97 && b <= 102 { v = b - 87; };
+    if b >= 65 && b <= 70 { v = b - 55; };
+    if v < 0 || v >= base { return 0 - 1; };
+    return v;
+}
+
+fn sd_int_of_string_opt(s: Str) -> Option<i64> {
+    if s.len == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let first: i64 = str_byte(s, 0);
+    if first == 43 || first == 45 {
+        neg = first == 45;
+        i = 1;
+        if i >= s.len { return None; };
+    };
+    let base: i64 = 10;
+    if i + 1 < s.len && str_byte(s, i) == 48 {
+        let p: i64 = str_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= s.len { return None; };
+    if sd_digit_value(str_byte(s, i), base) < 0 { return None; };
+    let limit: i64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: i64 = 0;
+    let overflow: bool = false;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = sd_digit_value(b, base);
+            if d < 0 { return None; };
+            if !overflow {
+                if acc > (limit - d) / base { overflow = true; };
+                if !overflow { acc = acc * base + d; };
+            };
+            i = i + 1;
+        };
+    }
+    if overflow { return None; };
+    if neg { return Some(0 - acc); };
+    return Some(acc);
+}
+
+// ---- Digest.string (MD5) + hex ----
+
+fn sd_md5_k(i: i64) -> i64 {
+    if i == 0 { return 3614090360; };
+    if i == 1 { return 3905402710; };
+    if i == 2 { return 606105819; };
+    if i == 3 { return 3250441966; };
+    if i == 4 { return 4118548399; };
+    if i == 5 { return 1200080426; };
+    if i == 6 { return 2821735955; };
+    if i == 7 { return 4249261313; };
+    if i == 8 { return 1770035416; };
+    if i == 9 { return 2336552879; };
+    if i == 10 { return 4294925233; };
+    if i == 11 { return 2304563134; };
+    if i == 12 { return 1804603682; };
+    if i == 13 { return 4254626195; };
+    if i == 14 { return 2792965006; };
+    if i == 15 { return 1236535329; };
+    if i == 16 { return 4129170786; };
+    if i == 17 { return 3225465664; };
+    if i == 18 { return 643717713; };
+    if i == 19 { return 3921069994; };
+    if i == 20 { return 3593408605; };
+    if i == 21 { return 38016083; };
+    if i == 22 { return 3634488961; };
+    if i == 23 { return 3889429448; };
+    if i == 24 { return 568446438; };
+    if i == 25 { return 3275163606; };
+    if i == 26 { return 4107603335; };
+    if i == 27 { return 1163531501; };
+    if i == 28 { return 2850285829; };
+    if i == 29 { return 4243563512; };
+    if i == 30 { return 1735328473; };
+    if i == 31 { return 2368359562; };
+    if i == 32 { return 4294588738; };
+    if i == 33 { return 2272392833; };
+    if i == 34 { return 1839030562; };
+    if i == 35 { return 4259657740; };
+    if i == 36 { return 2763975236; };
+    if i == 37 { return 1272893353; };
+    if i == 38 { return 4139469664; };
+    if i == 39 { return 3200236656; };
+    if i == 40 { return 681279174; };
+    if i == 41 { return 3936430074; };
+    if i == 42 { return 3572445317; };
+    if i == 43 { return 76029189; };
+    if i == 44 { return 3654602809; };
+    if i == 45 { return 3873151461; };
+    if i == 46 { return 530742520; };
+    if i == 47 { return 3299628645; };
+    if i == 48 { return 4096336452; };
+    if i == 49 { return 1126891415; };
+    if i == 50 { return 2878612391; };
+    if i == 51 { return 4237533241; };
+    if i == 52 { return 1700485571; };
+    if i == 53 { return 2399980690; };
+    if i == 54 { return 4293915773; };
+    if i == 55 { return 2240044497; };
+    if i == 56 { return 1873313359; };
+    if i == 57 { return 4264355552; };
+    if i == 58 { return 2734768916; };
+    if i == 59 { return 1309151649; };
+    if i == 60 { return 4149444226; };
+    if i == 61 { return 3174756917; };
+    if i == 62 { return 718787259; };
+    return 3951481745;
+}
+
+fn sd_md5_s(i: i64) -> i64 {
+    let r: i64 = i / 16;
+    let m: i64 = i % 4;
+    if r == 0 {
+        if m == 0 { return 7; };
+        if m == 1 { return 12; };
+        if m == 2 { return 17; };
+        return 22;
+    };
+    if r == 1 {
+        if m == 0 { return 5; };
+        if m == 1 { return 9; };
+        if m == 2 { return 14; };
+        return 20;
+    };
+    if r == 2 {
+        if m == 0 { return 4; };
+        if m == 1 { return 11; };
+        if m == 2 { return 16; };
+        return 23;
+    };
+    if m == 0 { return 6; };
+    if m == 1 { return 10; };
+    if m == 2 { return 15; };
+    return 21;
+}
+
+fn sd_md5_f(i: i64, x: i64, y: i64, z: i64) -> i64 {
+    let mask: i64 = 4294967295;
+    if i < 16 { return ((x & y) | ((x ^ mask) & z)) & mask; };
+    if i < 32 { return ((x & z) | (y & (z ^ mask))) & mask; };
+    if i < 48 { return (x ^ y ^ z) & mask; };
+    return (y ^ (x | (z ^ mask))) & mask;
+}
+
+fn sd_md5_g(i: i64) -> i64 {
+    if i < 16 { return i; };
+    if i < 32 { return (5 * i + 1) % 16; };
+    if i < 48 { return (3 * i + 5) % 16; };
+    return (7 * i) % 16;
+}
+
+fn sd_rotl32(x: i64, n: i64) -> i64 {
+    let mask: i64 = 4294967295;
+    let v: i64 = x & mask;
+    return ((v << n) | (v >> (32 - n))) & mask;
+}
+
+fn sd_md5_word(bytes: &Vec<i64>, block: i64, j: i64) -> i64 {
+    let at: i64 = block * 64 + j * 4;
+    let w: i64 = bytes[at];
+    w = w | (bytes[at + 1] << 8);
+    w = w | (bytes[at + 2] << 16);
+    w = w | (bytes[at + 3] << 24);
+    return w & 4294967295;
+}
+
+struct SdMd5State {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn sd_md5_block(st: SdMd5State, bytes: &Vec<i64>, block: i64) -> SdMd5State {
+    let mask: i64 = 4294967295;
+    let a: i64 = st.a;
+    let b: i64 = st.b;
+    let c: i64 = st.c;
+    let d: i64 = st.d;
+    let i: i64 = 0;
+    while i < 64 {
+        let f: i64 = sd_md5_f(i, b, c, d);
+        let sum: i64 = (a + f + sd_md5_k(i) + sd_md5_word(bytes, block, sd_md5_g(i))) & mask;
+        let tmp: i64 = d;
+        d = c;
+        c = b;
+        b = (b + sd_rotl32(sum, sd_md5_s(i))) & mask;
+        a = tmp;
+        i = i + 1;
+    }
+    return SdMd5State {
+        a: (st.a + a) & mask,
+        b: (st.b + b) & mask,
+        c: (st.c + c) & mask,
+        d: (st.d + d) & mask,
+    };
+}
+
+fn sd_md5_padded(text: Str) -> Vec<i64> {
+    let bytes: Vec<i64> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        bytes.push(str_byte(text, i));
+        i = i + 1;
+    }
+    let bitlen: u64 = text.len * 8;
+    bytes.push(128);
+    while len(bytes) % 64 != 56 {
+        bytes.push(0);
+    }
+    let k: i64 = 0;
+    while k < 8 {
+        bytes.push(((bitlen >> ((k * 8) as u64)) & 255) as i64);
+        k = k + 1;
+    }
+    return bytes;
+}
+
+// Digest.string: the raw 16-byte MD5 digest.
+fn sd_md5_raw(text: Str) -> Str {
+    let bytes: Vec<i64> = sd_md5_padded(text);
+    let st: SdMd5State = SdMd5State { a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878 };
+    let blocks: i64 = len(bytes) / 64;
+    let blk: i64 = 0;
+    while blk < blocks {
+        st = sd_md5_block(st, &bytes, blk);
+        blk = blk + 1;
+    }
+    let out: Str = sd_lit("");
+    out = str_cat(out, sd_md5_word_bytes(st.a));
+    out = str_cat(out, sd_md5_word_bytes(st.b));
+    out = str_cat(out, sd_md5_word_bytes(st.c));
+    out = str_cat(out, sd_md5_word_bytes(st.d));
+    return out;
+}
+
+fn sd_byte_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn sd_md5_word_bytes(w: i64) -> Str {
+    let out: Str = sd_lit("");
+    out = str_cat(out, sd_byte_str(w & 255));
+    out = str_cat(out, sd_byte_str((w >> 8) & 255));
+    out = str_cat(out, sd_byte_str((w >> 16) & 255));
+    out = str_cat(out, sd_byte_str((w >> 24) & 255));
+    return out;
+}
+
+fn sd_hex2_lower(b: i64) -> Str {
+    let alpha: Str = sd_lit("0123456789abcdef");
+    let out: Str = str_sub(alpha, ((b >> 4) & 15) as u64, 1);
+    return str_cat(out, str_sub(alpha, (b & 15) as u64, 1));
+}
+
+fn sd_hex2_upper(b: i64) -> Str {
+    let alpha: Str = sd_lit("0123456789ABCDEF");
+    let out: Str = str_sub(alpha, ((b >> 4) & 15) as u64, 1);
+    return str_cat(out, str_sub(alpha, (b & 15) as u64, 1));
+}
+
+// sha1_hex: Digest.string hexed with %02x (MD5, 32 chars).
+fn sd_sha1_hex(text: Str) -> Str {
+    let digest: Str = sd_md5_raw(text);
+    let out: Str = sd_lit("");
+    let i: u64 = 0;
+    while i < digest.len {
+        out = str_cat(out, sd_hex2_lower(str_byte(digest, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- origin / encode_uri_component ----
+
+// URL origin (scheme://host[:port], lowercased scheme/host)
+// for the cross-origin file check; None when the URL does not
+// parse.
+fn sd_origin(url: Str) -> Option<Str> {
+    return match sd_index_opt(url, 58) {
+        None => { None },
+        Some(colon) => {
+            let scheme: Str = sd_lowercase(str_sub(url, 0, colon));
+            let rest: Str = str_sub(url, colon + 1, url.len - colon - 1);
+            if rest.len < 2 || !str_equal(str_sub(rest, 0, 2), sd_lit("//")) {
+                None
+            } else {
+                let authority_full: Str = str_sub(rest, 2, rest.len - 2);
+                let stop: u64 = authority_full.len;
+                stop = sd_origin_stop(authority_full, 47, stop);
+                stop = sd_origin_stop(authority_full, 63, stop);
+                stop = sd_origin_stop(authority_full, 35, stop);
+                let authority: Str = str_sub(authority_full, 0, stop);
+                let authority2: Str = match sd_rindex_opt(authority, 64) {
+                    Some(at) => { str_sub(authority, at + 1, authority.len - at - 1) },
+                    None => { authority }
+                };
+                if authority2.len == 0 {
+                    None
+                } else {
+                    Some(str_cat(str_cat(scheme, sd_lit("://")), sd_lowercase(authority2)))
+                }
+            }
+        }
+    };
+}
+
+fn sd_origin_stop(authority: Str, byte: i64, stop: u64) -> u64 {
+    return match sd_index_opt(authority, byte) {
+        Some(idx) => {
+            if idx < stop { idx } else { stop }
+        },
+        None => { stop }
+    };
+}
+
+fn sd_unreserved(b: i64) -> bool {
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 45 || b == 95 || b == 46 || b == 126
+        || b == 33 || b == 42 || b == 39 || b == 40 || b == 41;
+}
+
+fn sd_encode_uri_component(value: Str) -> Str {
+    let out: Str = sd_lit("");
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if sd_unreserved(b) {
+            out = str_cat(out, str_sub(value, i, 1));
+        } else {
+            out = str_cat(out, sd_lit("%"));
+            out = str_cat(out, sd_hex2_upper(b));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- Instructions mirrors (lib/instructions.ml surface) ----
+
+fn sd_is_safe_segment(value: Str) -> bool {
+    if value.len == 0 { return false; };
+    if str_equal(value, sd_lit(".")) { return false; };
+    if str_equal(value, sd_lit("..")) { return false; };
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 47 || b == 92 || b == 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sd_hex_value(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return 0 - 1;
+}
+
+// decodeURIComponent: a malformed [%] escape is unsafe (None).
+fn sd_decode_uri_component(value: Str) -> Option<Str> {
+    let out: Str = sd_lit("");
+    let i: u64 = 0;
+    while i < value.len {
+        if str_byte(value, i) == 37 {
+            if i + 2 >= value.len { return None; };
+            let hi: i64 = sd_hex_value(str_byte(value, i + 1));
+            let lo: i64 = sd_hex_value(str_byte(value, i + 2));
+            if hi < 0 || lo < 0 { return None; };
+            out = str_cat(out, sd_byte_str(hi * 16 + lo));
+            i = i + 3;
+        } else {
+            out = str_cat(out, str_sub(value, i, 1));
+            i = i + 1;
+        };
+    }
+    return Some(out);
+}
+
+fn sd_is_alpha(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+}
+
+// URL.canParse: any [scheme:] prefix parses as an absolute URL.
+fn sd_has_url_scheme(value: Str) -> bool {
+    return match sd_index_opt(value, 58) {
+        Some(colon) => {
+            if colon == 0 { return false; };
+            let scheme: Str = str_sub(value, 0, colon);
+            if !sd_is_alpha(str_byte(scheme, 0)) { return false; };
+            let ok: bool = true;
+            let i: u64 = 0;
+            while i < scheme.len && ok {
+                let b: i64 = str_byte(scheme, i);
+                if !(sd_is_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+                    ok = false;
+                };
+                i = i + 1;
+            }
+            ok
+        },
+        None => { false }
+    };
+}
+
+// path.win32.isAbsolute for the spelling without a backslash.
+fn sd_is_win32_absolute(value: Str) -> bool {
+    if value.len < 3 { return false; };
+    return str_byte(value, 1) == 58 && str_byte(value, 2) == 47
+        && sd_is_alpha(str_byte(value, 0));
+}
+
+fn sd_is_safe_relative_path(value: Str) -> bool {
+    if value.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 92 || b == 0 || b == 63 || b == 35 { return false; };
+        i = i + 1;
+    }
+    if sd_has_url_scheme(value) { return false; };
+    if sd_is_win32_absolute(value) { return false; };
+    if str_byte(value, 0) == 47 { return false; };
+    let segments: Vec<Str> = str_split_on_char(47, value);
+    let j: i64 = 0;
+    while j < len(segments) {
+        let ok: bool = match sd_decode_uri_component(segments[j]) {
+            Some(decoded) => { sd_is_safe_segment(decoded) },
+            None => { false }
+        };
+        if !ok { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+// Config_discovery.normalize with the cwd explicit.
+fn sd_normalize_from(cwd: Str, path: Str) -> Str {
+    let absolute: Str = path;
+    if !gp_is_absolute(path) {
+        absolute = gp_join(cwd, path);
+    };
+    return gp_collapse(absolute);
+}
+
+fn sd_contains_directory(cwd: Str, parent: Str, child: Str) -> bool {
+    let p: Str = sd_normalize_from(cwd, parent);
+    let c: Str = sd_normalize_from(cwd, child);
+    if str_equal(c, p) { return true; };
+    if c.len <= p.len { return false; };
+    return str_equal(str_sub(c, 0, p.len + 1), str_cat(p, sd_lit("/")));
+}
+
+// ---- Http_engine mirrors (lib/http_engine.ml surface) ----
+
+struct SdHeader {
+    name: Str,
+    value: Str,
+}
+
+// Unix.process_status: kind 0 = WEXITED, 1 = WSIGNALED,
+// 2 = WSTOPPED.
+struct SdProcStatus {
+    kind: i64,
+    code: i64,
+}
+
+fn sd_exit_code(status: SdProcStatus) -> i64 {
+    if status.kind == 0 { return status.code; };
+    return 128 + status.code;
+}
+
+struct SdHead {
+    status: i64,
+    headers: Vec<SdHeader>,
+    body: Str,
+}
+
+struct SdHeadEnd {
+    index: u64,
+    sep: u64,
+}
+
+fn sd_find_header_end(raw: Str) -> Option<SdHeadEnd> {
+    let i: u64 = 0;
+    while true {
+        if i + 4 <= raw.len
+            && str_equal(str_sub(raw, i, 4), sd_crlfcrlf()) {
+            return Some(SdHeadEnd { index: i, sep: 4 });
+        };
+        if i + 2 <= raw.len
+            && str_equal(str_sub(raw, i, 2), sd_lflf()) {
+            return Some(SdHeadEnd { index: i, sep: 2 });
+        };
+        if i >= raw.len { return None; };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sd_crlfcrlf() -> Str {
+    let out: Str = sd_byte_str(13);
+    out = str_cat(out, sd_byte_str(10));
+    out = str_cat(out, sd_byte_str(13));
+    out = str_cat(out, sd_byte_str(10));
+    return out;
+}
+
+fn sd_lflf() -> Str {
+    let out: Str = sd_byte_str(10);
+    return str_cat(out, sd_byte_str(10));
+}
+
+fn sd_parse_head_headers(lines: &Vec<Str>, from: i64) -> Vec<SdHeader> {
+    let out: Vec<SdHeader> = Vec::new();
+    let i: i64 = from;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        match sd_index_opt(line, 58) {
+            Some(at) => {
+                let name: Str = sd_lowercase(sd_trim(str_sub(line, 0, at)));
+                let value: Str = sd_trim(str_sub(line, at + 1, line.len - at - 1));
+                out.push(SdHeader { name: name, value: value });
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// split_head: skip interim 1xx and proxy CONNECT header
+// blocks. Bug-for-bug note: in lib/http_engine.ml the
+// find_header_end helper closes over split_head's outer [raw],
+// so the skip loop re-slices each successive body with the
+// FIRST block's (index, sep) instead of searching the new
+// body. When the interim and final head lengths agree the
+// result is the intended one; when they differ the head is
+// truncated/extended mid-headers and the body starts at the
+// first block's offset; when the remaining body is shorter
+// than index + sep the OCaml original raises
+// Invalid_argument("String.sub / Bytes.sub"), modeled here
+// as kind 2 (raised) and delivered by sd_http_fetch as a
+// panic (G3: SLA panics carry no message). The differential
+// probes the non-crashing arms; the crash arm kills the
+// oracle process and is excluded by caliber.
+// kind: 0 = None, 1 = Some(head), 2 = raised.
+struct SdHeadOutcome {
+    kind: i64,
+    head: SdHead,
+}
+
+fn sd_head_none() -> SdHeadOutcome {
+    return SdHeadOutcome {
+        kind: 0,
+        head: SdHead { status: 0, headers: Vec::new(), body: sd_lit("") },
+    };
+}
+
+fn sd_head_raised() -> SdHeadOutcome {
+    return SdHeadOutcome {
+        kind: 2,
+        head: SdHead { status: 0, headers: Vec::new(), body: sd_lit("") },
+    };
+}
+
+fn sd_split_head(raw_in: Str) -> SdHeadOutcome {
+    let end: SdHeadEnd = match sd_find_header_end(raw_in) {
+        Some(e) => { e },
+        None => { return sd_head_none(); }
+    };
+    let raw: Str = raw_in;
+    while true {
+        if end.index > raw.len || end.index + end.sep > raw.len {
+            return sd_head_raised();
+        };
+        let head: Str = str_sub(raw, 0, end.index);
+        let body: Str = str_sub(raw, end.index + end.sep, raw.len - end.index - end.sep);
+        let raw_lines: Vec<Str> = str_split_on_char(10, head);
+        let lines: Vec<Str> = Vec::new();
+        let li: i64 = 0;
+        while li < len(raw_lines) {
+            lines.push(sd_trim(raw_lines[li]));
+            li = li + 1;
+        }
+        if len(lines) == 0 { return sd_head_none(); };
+        let status_line: Str = lines[0];
+        let parts: Vec<Str> = str_split_on_char(32, status_line);
+        if len(parts) < 2 { return sd_head_none(); };
+        let code: i64 = match sd_int_of_string_opt(parts[1]) {
+            Some(c) => { c },
+            None => { return sd_head_none(); }
+        };
+        if code >= 100 && code < 200 {
+            raw = body;
+        } else if code == 200
+            && sd_contains_sub(sd_lowercase(status_line), sd_lit("connection established")) {
+            raw = body;
+        } else {
+            return SdHeadOutcome {
+                kind: 1,
+                head: SdHead {
+                    status: code,
+                    headers: sd_parse_head_headers(&lines, 1),
+                    body: body,
+                },
+            };
+        };
+    }
+    return sd_head_none();
+}
+
+// ---- injected host state ----
+
+struct SdResp {
+    status: i64,
+    body: Str,
+}
+
+struct SdFetchRule {
+    url: Str,
+    responses: Vec<Option<SdResp>>,
+}
+
+struct SdHttpCollected {
+    raw: Str,
+    status: SdProcStatus,
+}
+
+enum SdHttpOutcome {
+    Err(Str),
+    Ok(SdHttpCollected),
+}
+
+struct SdHttpRule {
+    url: Str,
+    outcomes: Vec<SdHttpOutcome>,
+}
+
+struct SdMemoEntry {
+    url: Str,
+    dirs: Vec<Str>,
+}
+
+// One injected filesystem entry. path is the canonical absolute
+// path (no "." / ".." / empty components, intermediate
+// components are directories). kind: 0 = file, 1 = dir,
+// 2 = symlink (target is the raw link target text).
+struct SdEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    target: Str,
+}
+
+struct SdConfig {
+    paths: GlobalPaths,
+    cwd: Str,
+    pid: i64,
+}
+
+struct SdFs {
+    entries: Vec<SdEntry>,
+}
+
+struct SdState {
+    fs: SdFs,
+    fetch_rules: Vec<SdFetchRule>,
+    fetch_cursors: Vec<i64>,
+    http_rules: Vec<SdHttpRule>,
+    http_cursors: Vec<i64>,
+    events: Vec<Str>,
+    rand_float_bits: Vec<u64>,
+    rand_float_cursor: i64,
+    rand_ints: Vec<i64>,
+    rand_int_cursor: i64,
+    memo: Vec<SdMemoEntry>,
+}
+
+fn sd_make_state() -> SdState {
+    return SdState {
+        fs: SdFs { entries: Vec::new() },
+        fetch_rules: Vec::new(),
+        fetch_cursors: Vec::new(),
+        http_rules: Vec::new(),
+        http_cursors: Vec::new(),
+        events: Vec::new(),
+        rand_float_bits: Vec::new(),
+        rand_float_cursor: 0,
+        rand_ints: Vec::new(),
+        rand_int_cursor: 0,
+        memo: Vec::new(),
+    };
+}
+
+struct SdBoolOut {
+    state: SdState,
+    ok: bool,
+}
+
+struct SdFsBoolOut {
+    fs: SdFs,
+    ok: bool,
+}
+
+struct SdFetchOut {
+    state: SdState,
+    resp: Option<SdResp>,
+}
+
+struct SdBodyOut {
+    state: SdState,
+    body: Option<Str>,
+}
+
+struct SdPullOut {
+    state: SdState,
+    roots: Vec<Str>,
+}
+
+// ---- injected filesystem (Unix/Sys surface over SdEntry) ----
+
+fn sd_fs_lookup(fs: &SdFs, canon: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(fs.entries[i].path, canon) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Parent of a canonical path: "/fix/a" -> "/fix", "/fix" -> "/".
+fn sd_parent_of(canon: Str) -> Str {
+    let slash: i64 = 0 - 1;
+    let i: u64 = 0;
+    while i < canon.len {
+        if str_byte(canon, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash <= 0 { return sd_lit("/"); };
+    return str_sub(canon, 0, slash as u64);
+}
+
+fn sd_child_canon(parent: Str, name: Str) -> Str {
+    if str_equal(parent, sd_lit("/")) {
+        return str_cat(sd_lit("/"), name);
+    };
+    return str_cat(str_cat(parent, sd_lit("/")), name);
+}
+
+fn sd_basename_of(canon: Str) -> Str {
+    let slash: i64 = 0 - 1;
+    let i: u64 = 0;
+    while i < canon.len {
+        if str_byte(canon, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash < 0 { return canon; };
+    return str_sub(canon, (slash + 1) as u64, canon.len - (slash as u64) - 1);
+}
+
+// status: 0 = found, 1 = missing, 2 = notdir, 3 = loop.
+// kind: 0 = file, 1 = dir (a found final component is never a
+// symlink: links are substituted during the walk).
+struct SdResolve {
+    status: i64,
+    canon: Str,
+    kind: i64,
+    index: i64,
+    final_missing: bool,
+}
+
+fn sd_abs_comps(config: &SdConfig, path: Str) -> Vec<Str> {
+    let absolute: Str = path;
+    if !gp_is_absolute(path) {
+        absolute = gp_join(config.cwd, path);
+    };
+    return str_split_on_char(47, absolute);
+}
+
+fn sd_rest_is_final(comps: &Vec<Str>, from: i64) -> bool {
+    let i: i64 = from;
+    while i < len(comps) {
+        let c: Str = comps[i];
+        if c.len != 0 && !str_equal(c, sd_lit(".")) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Kernel-style path walk: components resolve left to right,
+// symlink targets substitute in place (relative targets
+// resolve against the link's directory), ".." pops the
+// resolved prefix. More than 40 substitutions is ELOOP.
+fn sd_resolve_follow(config: &SdConfig, fs: &SdFs, path: Str) -> SdResolve {
+    let comps: Vec<Str> = sd_abs_comps(config, path);
+    let cur: Str = sd_lit("");
+    let i: i64 = 0;
+    let links: i64 = 0;
+    while i < len(comps) {
+        let comp: Str = comps[i];
+        if comp.len == 0 || str_equal(comp, sd_lit(".")) {
+            i = i + 1;
+        } else if str_equal(comp, sd_lit("..")) {
+            if cur.len > 0 { cur = sd_parent_of(cur); };
+            if str_equal(cur, sd_lit("/")) { cur = sd_lit(""); };
+            i = i + 1;
+        } else {
+            let cand: Str = sd_child_canon_root(cur, comp);
+            let idx: i64 = sd_fs_lookup(fs, cand);
+            if idx < 0 {
+                return SdResolve {
+                    status: 1,
+                    canon: cand,
+                    kind: 0,
+                    index: 0 - 1,
+                    final_missing: sd_rest_is_final(&comps, i + 1),
+                };
+            };
+            let entry: SdEntry = fs.entries[idx];
+            if entry.kind == 2 {
+                links = links + 1;
+                if links > 40 {
+                    return SdResolve { status: 3, canon: cand, kind: 0, index: idx, final_missing: false };
+                };
+                comps = sd_substitute_link(entry.target, &comps, i + 1);
+                if gp_is_absolute(entry.target) { cur = sd_lit(""); };
+                i = 0;
+            } else if entry.kind == 0 {
+                if sd_rest_is_final(&comps, i + 1) {
+                    return SdResolve { status: 0, canon: cand, kind: 0, index: idx, final_missing: false };
+                };
+                return SdResolve { status: 2, canon: cand, kind: 0, index: idx, final_missing: false };
+            } else {
+                cur = cand;
+                i = i + 1;
+            };
+        };
+    }
+    let canon: Str = cur;
+    if canon.len == 0 { canon = sd_lit("/"); };
+    return SdResolve {
+        status: 0,
+        canon: canon,
+        kind: 1,
+        index: sd_fs_lookup(fs, canon),
+        final_missing: false,
+    };
+}
+
+fn sd_child_canon_root(cur: Str, comp: Str) -> Str {
+    if cur.len == 0 {
+        return str_cat(sd_lit("/"), comp);
+    };
+    return str_cat(str_cat(cur, sd_lit("/")), comp);
+}
+
+fn sd_substitute_link(target: Str, comps: &Vec<Str>, from: i64) -> Vec<Str> {
+    let out: Vec<Str> = str_split_on_char(47, target);
+    let i: i64 = from;
+    while i < len(comps) {
+        out.push(comps[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// status: 0 = parent dir resolved, 1 = missing, 2 = notdir,
+// 3 = loop, 4 = final component is "", "." or "..".
+struct SdParent {
+    status: i64,
+    parent: Str,
+    name: Str,
+}
+
+fn sd_resolve_parent(config: &SdConfig, fs: &SdFs, path: Str) -> SdParent {
+    let end: u64 = path.len;
+    while end > 1 && str_byte(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    let trimmed: Str = str_sub(path, 0, end);
+    let slash: i64 = 0 - 1;
+    let i: u64 = 0;
+    while i < trimmed.len {
+        if str_byte(trimmed, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    let dirpart: Str = sd_lit(".");
+    let name: Str = trimmed;
+    if slash == 0 {
+        dirpart = sd_lit("/");
+        name = str_sub(trimmed, 1, trimmed.len - 1);
+    } else if slash > 0 {
+        dirpart = str_sub(trimmed, 0, slash as u64);
+        name = str_sub(trimmed, (slash + 1) as u64, trimmed.len - (slash as u64) - 1);
+    };
+    if name.len == 0 || str_equal(name, sd_lit(".")) || str_equal(name, sd_lit("..")) {
+        return SdParent { status: 4, parent: sd_lit(""), name: name };
+    };
+    let r: SdResolve = sd_resolve_follow(config, fs, dirpart);
+    if r.status == 0 {
+        if r.kind == 1 {
+            return SdParent { status: 0, parent: r.canon, name: name };
+        };
+        return SdParent { status: 2, parent: sd_lit(""), name: name };
+    };
+    return SdParent { status: r.status, parent: sd_lit(""), name: name };
+}
+
+// Sys.file_exists (stat-follow; Sys_error -> false).
+fn sd_exists(config: &SdConfig, fs: &SdFs, path: Str) -> bool {
+    let r: SdResolve = sd_resolve_follow(config, fs, path);
+    return r.status == 0;
+}
+
+// read_file_opt: open_in_bin + really_input_string, with
+// Sys_error / End_of_file -> None. A directory read fails the
+// same way (EISDIR on read).
+fn sd_read_opt(config: &SdConfig, fs: &SdFs, path: Str) -> Option<Str> {
+    let r: SdResolve = sd_resolve_follow(config, fs, path);
+    if r.status == 0 && r.kind == 0 {
+        return Some(fs.entries[r.index].content);
+    };
+    return None;
+}
+
+// Unix.lstat kind: Some(0 file / 1 dir / 2 link), None on error.
+fn sd_lstat_kind(config: &SdConfig, fs: &SdFs, path: Str) -> Option<i64> {
+    let p: SdParent = sd_resolve_parent(config, fs, path);
+    if p.status == 4 {
+        let r: SdResolve = sd_resolve_follow(config, fs, path);
+        if r.status == 0 { return Some(r.kind); };
+        return None;
+    };
+    if p.status != 0 { return None; };
+    let idx: i64 = sd_fs_lookup(fs, sd_child_canon(p.parent, p.name));
+    if idx < 0 { return None; };
+    return Some(fs.entries[idx].kind);
+}
+
+// Sys.readdir: entry names of a directory (stat-follow), None
+// on Sys_error. Order is entry-table order; remove_tree's
+// result does not depend on it.
+fn sd_readdir(config: &SdConfig, fs: &SdFs, path: Str) -> Option<Vec<Str>> {
+    let r: SdResolve = sd_resolve_follow(config, fs, path);
+    if r.status != 0 || r.kind != 1 { return None; };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(sd_parent_of(fs.entries[i].path), r.canon) {
+            out.push(sd_basename_of(fs.entries[i].path));
+        };
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn sd_fs_remove_at(fs: SdFs, at: i64) -> SdFs {
+    let i: i64 = at;
+    while i + 1 < len(fs.entries) {
+        fs.entries[i] = fs.entries[i + 1];
+        i = i + 1;
+    }
+    let dropped: SdEntry = fs.entries.pop().unwrap();
+    return fs;
+}
+
+fn sd_fs_set_content(fs: SdFs, at: i64, content: Str) -> SdFs {
+    let e: SdEntry = fs.entries[at];
+    fs.entries[at] = SdEntry { path: e.path, kind: e.kind, content: content, target: e.target };
+    return fs;
+}
+
+fn sd_fs_parent_dir_ok(fs: &SdFs, canon: Str) -> bool {
+    let pc: Str = sd_parent_of(canon);
+    if str_equal(pc, sd_lit("/")) { return true; };
+    let pidx: i64 = sd_fs_lookup(fs, pc);
+    return pidx >= 0 && fs.entries[pidx].kind == 1;
+}
+
+fn sd_fs_create(fs: SdFs, canon: Str, content: Str) -> SdFs {
+    fs.entries.push(SdEntry { path: canon, kind: 0, content: content, target: sd_lit("") });
+    return fs;
+}
+
+// open_out_bin write (create/truncate) and the append form
+// share one body; failure is the Sys_error the OCaml
+// write_file / open_out_gen raises.
+fn sd_fs_write_mode(
+    config: &SdConfig,
+    fs: SdFs,
+    path: Str,
+    body: Str,
+    append: bool
+) -> SdFsBoolOut {
+    let r: SdResolve = sd_resolve_follow(config, &fs, path);
+    if r.status == 0 {
+        if r.kind == 0 {
+            let content: Str = body;
+            if append { content = str_cat(fs.entries[r.index].content, body); };
+            return SdFsBoolOut { fs: sd_fs_set_content(fs, r.index, content), ok: true };
+        };
+        return SdFsBoolOut { fs: fs, ok: false };
+    };
+    if r.status == 1 && r.final_missing && sd_fs_parent_dir_ok(&fs, r.canon) {
+        return SdFsBoolOut { fs: sd_fs_create(fs, r.canon, body), ok: true };
+    };
+    return SdFsBoolOut { fs: fs, ok: false };
+}
+
+fn sd_fs_write(config: &SdConfig, fs: SdFs, path: Str, body: Str) -> SdFsBoolOut {
+    return sd_fs_write_mode(config, fs, path, body, false);
+}
+
+// open_out_gen [Open_append; Open_creat] write.
+fn sd_fs_append(config: &SdConfig, fs: SdFs, path: Str, text: Str) -> SdFsBoolOut {
+    return sd_fs_write_mode(config, fs, path, text, true);
+}
+
+// Unix.mkdir: fails when the final component exists in any
+// form (including a dangling symlink) or the parent is not a
+// directory.
+fn sd_mkdir_single(config: &SdConfig, fs: SdFs, path: Str) -> SdFsBoolOut {
+    let p: SdParent = sd_resolve_parent(config, &fs, path);
+    if p.status != 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let child: Str = sd_child_canon(p.parent, p.name);
+    if sd_fs_lookup(&fs, child) >= 0 {
+        return SdFsBoolOut { fs: fs, ok: false };
+    };
+    fs.entries.push(SdEntry { path: child, kind: 1, content: sd_lit(""), target: sd_lit("") });
+    return SdFsBoolOut { fs: fs, ok: true };
+}
+
+// Global_paths.mkdir_p over the injected tree: same recursion,
+// same swallowed mkdir errors.
+fn sd_mkdir_p(config: &SdConfig, fs: SdFs, dir: Str) -> SdFs {
+    if dir.len == 0 || str_equal(dir, sd_lit("/")) || str_equal(dir, sd_lit(".")) {
+        return fs;
+    };
+    if sd_exists(config, &fs, dir) { return fs; };
+    fs = sd_mkdir_p(config, fs, filename_dirname(dir));
+    let out: SdFsBoolOut = sd_mkdir_single(config, fs, dir);
+    return out.fs;
+}
+
+// write_file: mkdir_p (dirname) then open_out_bin; ok=false
+// is the raised Sys_error / Unix_error.
+fn sd_write_file(config: &SdConfig, fs: SdFs, path: Str, body: Str) -> SdFsBoolOut {
+    fs = sd_mkdir_p(config, fs, filename_dirname(path));
+    return sd_fs_write(config, fs, path, body);
+}
+
+fn sd_has_children(fs: &SdFs, canon: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(sd_parent_of(fs.entries[i].path), canon) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Unix.rmdir.
+fn sd_rmdir(config: &SdConfig, fs: SdFs, path: Str) -> SdFsBoolOut {
+    let p: SdParent = sd_resolve_parent(config, &fs, path);
+    if p.status != 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let child: Str = sd_child_canon(p.parent, p.name);
+    let idx: i64 = sd_fs_lookup(&fs, child);
+    if idx < 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    if fs.entries[idx].kind != 1 { return SdFsBoolOut { fs: fs, ok: false }; };
+    if sd_has_children(&fs, child) { return SdFsBoolOut { fs: fs, ok: false }; };
+    return SdFsBoolOut { fs: sd_fs_remove_at(fs, idx), ok: true };
+}
+
+// Unix.unlink.
+fn sd_unlink(config: &SdConfig, fs: SdFs, path: Str) -> SdFsBoolOut {
+    let p: SdParent = sd_resolve_parent(config, &fs, path);
+    if p.status != 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let child: Str = sd_child_canon(p.parent, p.name);
+    let idx: i64 = sd_fs_lookup(&fs, child);
+    if idx < 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    if fs.entries[idx].kind == 1 { return SdFsBoolOut { fs: fs, ok: false }; };
+    return SdFsBoolOut { fs: sd_fs_remove_at(fs, idx), ok: true };
+}
+
+// Unix.rename: replaces an existing file/link target, or an
+// existing empty directory target for a directory source;
+// directory onto file/link and file onto directory fail.
+fn sd_rename(config: &SdConfig, fs: SdFs, from_path: Str, to_path: Str) -> SdFsBoolOut {
+    let pf: SdParent = sd_resolve_parent(config, &fs, from_path);
+    if pf.status != 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let f_canon: Str = sd_child_canon(pf.parent, pf.name);
+    let f_idx: i64 = sd_fs_lookup(&fs, f_canon);
+    if f_idx < 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let f_kind: i64 = fs.entries[f_idx].kind;
+    let pt: SdParent = sd_resolve_parent(config, &fs, to_path);
+    if pt.status != 0 { return SdFsBoolOut { fs: fs, ok: false }; };
+    let t_canon: Str = sd_child_canon(pt.parent, pt.name);
+    if str_equal(f_canon, t_canon) { return SdFsBoolOut { fs: fs, ok: true }; };
+    if f_kind == 1 && sd_starts_with(t_canon, str_cat(f_canon, sd_lit("/"))) {
+        return SdFsBoolOut { fs: fs, ok: false };
+    };
+    let t_idx: i64 = sd_fs_lookup(&fs, t_canon);
+    if t_idx >= 0 {
+        let t_kind: i64 = fs.entries[t_idx].kind;
+        if f_kind == 1 {
+            if t_kind != 1 { return SdFsBoolOut { fs: fs, ok: false }; };
+            if sd_has_children(&fs, t_canon) { return SdFsBoolOut { fs: fs, ok: false }; };
+        } else {
+            if t_kind == 1 { return SdFsBoolOut { fs: fs, ok: false }; };
+        };
+        fs = sd_fs_remove_at(fs, t_idx);
+    };
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        let e: SdEntry = fs.entries[i];
+        if str_equal(e.path, f_canon) {
+            fs.entries[i] = SdEntry { path: t_canon, kind: e.kind, content: e.content, target: e.target };
+        } else if sd_starts_with(e.path, str_cat(f_canon, sd_lit("/"))) {
+            let suffix: Str = str_sub(e.path, f_canon.len, e.path.len - f_canon.len);
+            fs.entries[i] = SdEntry {
+                path: str_cat(t_canon, suffix),
+                kind: e.kind,
+                content: e.content,
+                target: e.target,
+            };
+        };
+        i = i + 1;
+    }
+    return SdFsBoolOut { fs: fs, ok: true };
+}
+
+// remove_tree: lstat-driven recursion, every error swallowed.
+fn sd_remove_tree(config: &SdConfig, fs: SdFs, path: Str) -> SdFs {
+    let kind: Option<i64> = sd_lstat_kind(config, &fs, path);
+    return match kind {
+        None => { fs },
+        Some(k) => {
+            if k == 1 {
+                let children: Option<Vec<Str>> = sd_readdir(config, &fs, path);
+                match children {
+                    Some(names) => {
+                        let i: i64 = 0;
+                        while i < len(names) {
+                            fs = sd_remove_tree(config, fs, gp_join(path, names[i]));
+                            i = i + 1;
+                        }
+                    },
+                    None => {}
+                }
+                let out: SdFsBoolOut = sd_rmdir(config, fs, path);
+                out.fs
+            } else {
+                let out: SdFsBoolOut = sd_unlink(config, fs, path);
+                out.fs
+            }
+        }
+    };
+}
+
+// ---- log_error / event recording ----
+
+fn sd_log_error(config: &SdConfig, fs: SdFs, message: Str) -> SdFs {
+    fs = sd_mkdir_p(config, fs, config.paths.log);
+    let log_file: Str = gp_join(config.paths.log, sd_lit("opencode.log"));
+    let text: Str = str_cat(str_cat(sd_lit("ERROR "), message), sd_byte_str(10));
+    let out: SdFsBoolOut = sd_fs_append(config, fs, log_file, text);
+    return out.fs;
+}
+
+fn sd_headers_str(headers: &Vec<SdHeader>) -> Str {
+    if len(headers) == 0 { return sd_lit("-"); };
+    let out: Str = sd_lit("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, sd_lit(",")); };
+        out = str_cat(out, headers[i].name);
+        out = str_cat(out, sd_lit("="));
+        out = str_cat(out, headers[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_hex16(n: u64) -> Str {
+    let alpha: Str = sd_lit("0123456789abcdef");
+    let out: Str = sd_lit("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        out = str_cat(out, str_sub(alpha, d, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn sd_join_strs(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sd_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- scripted fetch (the OCaml `fetch` parameter) ----
+
+fn sd_fetch_rule_index(state: &SdState, url: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.fetch_rules) {
+        if str_equal(state.fetch_rules[i].url, url) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sd_fetch_event(url: Str, headers: &Vec<SdHeader>) -> Str {
+    let event: Str = str_cat(str_cat(sd_lit("FETCH "), url), sd_lit(" h="));
+    return str_cat(event, sd_headers_str(headers));
+}
+
+fn sd_fetch_resp_at(state: &SdState, idx: i64, cursor: i64) -> Option<SdResp> {
+    if cursor >= len(state.fetch_rules[idx].responses) { return None; };
+    return state.fetch_rules[idx].responses[cursor];
+}
+
+fn sd_fetch(state: SdState, url: Str, headers: &Vec<SdHeader>) -> SdFetchOut {
+    state.events.push(sd_fetch_event(url, headers));
+    let idx: i64 = sd_fetch_rule_index(&state, url);
+    if idx < 0 { return SdFetchOut { state: state, resp: None }; };
+    let cursor: i64 = state.fetch_cursors[idx];
+    state.fetch_cursors[idx] = cursor + 1;
+    let resp: Option<SdResp> = sd_fetch_resp_at(&state, idx, cursor);
+    return SdFetchOut { state: state, resp: resp };
+}
+
+// ---- Http_engine.request script + http_fetch ----
+
+fn sd_http_rule_index(state: &SdState, url: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.http_rules) {
+        if str_equal(state.http_rules[i].url, url) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct SdHttpOut {
+    state: SdState,
+    outcome: SdHttpOutcome,
+}
+
+fn sd_http_event(
+    method: Str,
+    url: Str,
+    headers: &Vec<SdHeader>,
+    body: Option<Str>,
+    redirects: i64,
+    argv: &Vec<Str>
+) -> Str {
+    let event: Str = str_cat(str_cat(sd_lit("HTTP "), method), sd_lit(" "));
+    event = str_cat(event, url);
+    event = str_cat(event, sd_lit(" h="));
+    event = str_cat(event, sd_headers_str(headers));
+    event = str_cat(event, sd_lit(" body="));
+    event = str_cat(event, match body {
+        Some(b) => { b },
+        None => { sd_lit("-") }
+    });
+    event = str_cat(event, sd_lit(" redir="));
+    event = str_cat(event, sd_i64_str(redirects));
+    event = str_cat(event, sd_lit(" argv="));
+    return str_cat(event, sd_join_strs(argv, sd_lit(",")));
+}
+
+fn sd_http_outcome_at(state: &SdState, idx: i64, cursor: i64, url: Str) -> SdHttpOutcome {
+    if cursor >= len(state.http_rules[idx].outcomes) {
+        return SdHttpOutcome::Err(str_cat(sd_lit("unscripted url: "), url));
+    };
+    return state.http_rules[idx].outcomes[cursor];
+}
+
+fn sd_http_request(
+    state: SdState,
+    method: Str,
+    url: Str,
+    headers: &Vec<SdHeader>,
+    body: Option<Str>,
+    redirects: i64,
+    argv: &Vec<Str>
+) -> SdHttpOut {
+    state.events.push(sd_http_event(method, url, headers, body, redirects, argv));
+    let idx: i64 = sd_http_rule_index(&state, url);
+    if idx < 0 {
+        return SdHttpOut {
+            state: state,
+            outcome: SdHttpOutcome::Err(str_cat(sd_lit("unscripted url: "), url)),
+        };
+    };
+    let cursor: i64 = state.http_cursors[idx];
+    state.http_cursors[idx] = cursor + 1;
+    let outcome: SdHttpOutcome = sd_http_outcome_at(&state, idx, cursor, url);
+    return SdHttpOut { state: state, outcome: outcome };
+}
+
+fn sd_curl_argv(config: Str, url: Str) -> Vec<Str> {
+    let argv: Vec<Str> = Vec::new();
+    argv.push(sd_lit("curl"));
+    argv.push(sd_lit("-q"));
+    argv.push(sd_lit("-sS"));
+    argv.push(sd_lit("-i"));
+    argv.push(sd_lit("-L"));
+    argv.push(sd_lit("--max-redirs"));
+    argv.push(sd_lit("20"));
+    argv.push(sd_lit("-K"));
+    argv.push(config);
+    argv.push(sd_lit("--"));
+    argv.push(url);
+    return argv;
+}
+
+// http_fetch: Http_engine.request GET, exit_code gate,
+// split_head. The curl config path is the fixed host fact
+// "CFG" on both sides of the differential.
+fn sd_http_collected_resp(collected: SdHttpCollected) -> Option<SdResp> {
+    if sd_exit_code(collected.status) != 0 { return None; };
+    let outcome: SdHeadOutcome = sd_split_head(collected.raw);
+    if outcome.kind == 2 {
+        // The OCaml original raises Invalid_argument here;
+        // SLA panics carry no message (G3).
+        panic(9101);
+    };
+    if outcome.kind == 1 {
+        return Some(SdResp { status: outcome.head.status, body: outcome.head.body });
+    };
+    return None;
+}
+
+fn sd_http_fetch(state: SdState, url: Str, headers: &Vec<SdHeader>) -> SdFetchOut {
+    let argv: Vec<Str> = sd_curl_argv(sd_lit("CFG"), url);
+    let out: SdHttpOut = sd_http_request(state, sd_lit("GET"), url, headers, None, 20, &argv);
+    let resp: Option<SdResp> = match out.outcome {
+        SdHttpOutcome::Err(_) => { None },
+        SdHttpOutcome::Ok(collected) => { sd_http_collected_resp(collected) }
+    };
+    return SdFetchOut { state: out.state, resp: resp };
+}
+
+// ---- Random / sleep host facts ----
+
+struct SdFloatOut {
+    state: SdState,
+    bits: u64,
+}
+
+fn sd_rand_float(state: SdState) -> SdFloatOut {
+    let cursor: i64 = state.rand_float_cursor;
+    state.rand_float_cursor = cursor + 1;
+    if cursor >= len(state.rand_float_bits) {
+        return SdFloatOut { state: state, bits: f64_to_bits(0.0) };
+    };
+    let bits: u64 = state.rand_float_bits[cursor];
+    return SdFloatOut { state: state, bits: bits };
+}
+
+struct SdIntOut {
+    state: SdState,
+    value: i64,
+}
+
+fn sd_rand_int(state: SdState) -> SdIntOut {
+    let cursor: i64 = state.rand_int_cursor;
+    state.rand_int_cursor = cursor + 1;
+    if cursor >= len(state.rand_ints) {
+        return SdIntOut { state: state, value: 0 };
+    };
+    let value: i64 = state.rand_ints[cursor];
+    return SdIntOut { state: state, value: value };
+}
+
+// fetch_ok: 2 retries, exponential 200ms jittered, on
+// transport errors and non-2xx responses. fetch_kind 0 is the
+// scripted `fetch` parameter, 1 is http_fetch.
+fn sd_fetch_attempt(state: SdState, fetch_kind: i64, url: Str, headers: &Vec<SdHeader>) -> SdFetchOut {
+    if fetch_kind == 0 {
+        return sd_fetch(state, url, headers);
+    };
+    return sd_http_fetch(state, url, headers);
+}
+
+fn sd_resp_ok_body(resp: &Option<SdResp>) -> Option<Str> {
+    return match resp {
+        Some(r) => {
+            if r.status >= 200 && r.status < 300 { Some(r.body) } else { None }
+        },
+        None => { None }
+    };
+}
+
+fn sd_record_sleep(state: SdState, delay: f64) -> SdState {
+    let rf: SdFloatOut = sd_rand_float(state);
+    state = rf.state;
+    let duration: f64 = delay * (0.5 + f64_from_bits(rf.bits));
+    let event: Str = str_cat(sd_lit("SLEEP "), sd_hex16(f64_to_bits(duration)));
+    state.events.push(event);
+    return state;
+}
+
+fn sd_fetch_ok(state: SdState, fetch_kind: i64, url: Str, headers: &Vec<SdHeader>) -> SdBodyOut {
+    let retries_left: i64 = 2;
+    let delay: f64 = 0.2;
+    let result: Option<Str> = None;
+    let done: bool = false;
+    while !done {
+        let out: SdFetchOut = sd_fetch_attempt(state, fetch_kind, url, headers);
+        let ok_body: Option<Str> = sd_resp_ok_body(&out.resp);
+        state = out.state;
+        match ok_body {
+            Some(body) => {
+                result = Some(body);
+                done = true;
+            },
+            None => {
+                if retries_left <= 0 {
+                    done = true;
+                } else {
+                    state = sd_record_sleep(state, delay);
+                    retries_left = retries_left - 1;
+                    delay = delay * 2.0;
+                };
+            }
+        }
+    }
+    return SdBodyOut { state: state, body: result };
+}
+
+// ---- decode_index ----
+
+struct SdIndexSkill {
+    name: Str,
+    version: Option<Str>,
+    files: Vec<Str>,
+}
+
+fn sd_json_as_array(value: &JsonT) -> Option<Vec<JsonT>> {
+    return match value {
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            Some(json_t_clone_items(&its))
+        },
+        _ => { None }
+    };
+}
+
+fn sd_decode_files(item: &JsonT) -> Option<Vec<Str>> {
+    let files_json: Option<JsonT> = json_find(sd_lit("files"), item);
+    let items: Vec<JsonT> = match files_json {
+        Some(v) => {
+            match sd_json_as_array(&v) {
+                Some(arr) => { arr },
+                None => { return None; }
+            }
+        },
+        None => { return None; }
+    };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match json_as_string(&items[i]) {
+            Some(f) => { out.push(f); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn sd_decode_skill(item: &JsonT) -> Option<SdIndexSkill> {
+    let name: Str = match json_find(sd_lit("name"), item) {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(n) => { n },
+                None => { return None; }
+            }
+        },
+        None => { return None; }
+    };
+    let version: Option<Str> = match json_find(sd_lit("version"), item) {
+        None => { None },
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(s) => { Some(s) },
+                None => { return None; }
+            }
+        }
+    };
+    let files: Vec<Str> = match sd_decode_files(item) {
+        Some(fs) => { fs },
+        None => { return None; }
+    };
+    return Some(SdIndexSkill { name: name, version: version, files: files });
+}
+
+// Schema decode: any type mismatch fails the whole index.
+fn sd_decode_index(body: Str) -> Option<Vec<SdIndexSkill>> {
+    let json: JsonT = match jsonm_parse(body) {
+        Some(j) => { j },
+        None => { return None; }
+    };
+    let items: Vec<JsonT> = match json_find(sd_lit("skills"), &json) {
+        Some(v) => {
+            match sd_json_as_array(&v) {
+                Some(arr) => { arr },
+                None => { return None; }
+            }
+        },
+        None => { return None; }
+    };
+    let out: Vec<SdIndexSkill> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match sd_decode_skill(&items[i]) {
+            Some(skill) => { out.push(skill); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+// ---- download ----
+
+fn sd_download_failed(config: &SdConfig, state: SdState, url: Str) -> SdBoolOut {
+    let msg: Str = str_cat(sd_lit("failed to download skill file url="), url);
+    state.fs = sd_log_error(config, state.fs, msg);
+    return SdBoolOut { state: state, ok: false };
+}
+
+fn sd_download_fetched(
+    config: &SdConfig,
+    state: SdState,
+    url: Str,
+    destination: Str,
+    body: Option<Str>
+) -> SdBoolOut {
+    let ok: bool = false;
+    match body {
+        Some(text) => {
+            let w: SdFsBoolOut = sd_write_file(config, state.fs, destination, text);
+            ok = w.ok;
+            state.fs = w.fs;
+        },
+        None => {}
+    }
+    if ok { return SdBoolOut { state: state, ok: true }; };
+    return sd_download_failed(config, state, url);
+}
+
+fn sd_download(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    url: Str,
+    destination: Str
+) -> SdBoolOut {
+    if sd_exists(config, &state.fs, destination) {
+        return SdBoolOut { state: state, ok: true };
+    };
+    let headers: Vec<SdHeader> = Vec::new();
+    let out: SdBodyOut = sd_fetch_ok(state, fetch_kind, url, &headers);
+    return sd_download_fetched(config, out.state, url, destination, out.body);
+}
+
+// ---- pull ----
+
+struct SdFilePlan {
+    file: Str,
+    resource: Str,
+    destination: Str,
+}
+
+fn sd_str_mem(list: &Vec<Str>, item: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], item) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sd_destination_of(root: Str, file: Str) -> Str {
+    let parts: Vec<Str> = str_split_on_char(47, file);
+    let dest: Str = root;
+    let i: i64 = 0;
+    while i < len(parts) {
+        dest = gp_join(dest, parts[i]);
+        i = i + 1;
+    }
+    return dest;
+}
+
+// Whole-skill validation before any file request.
+fn sd_validate_files(
+    config: &SdConfig,
+    root: Str,
+    skill_url: Str,
+    base_origin: Str,
+    files: &Vec<Str>
+) -> Option<Vec<SdFilePlan>> {
+    let plans: Vec<SdFilePlan> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        let file: Str = files[i];
+        if !sd_is_safe_relative_path(file) { return None; };
+        let resource: Str = str_cat(skill_url, file);
+        let resource_origin_ok: bool = match sd_origin(resource) {
+            Some(o) => { str_equal(o, base_origin) },
+            None => { false }
+        };
+        if !resource_origin_ok { return None; };
+        let destination: Str = sd_destination_of(root, file);
+        if str_equal(destination, root) { return None; };
+        if !sd_contains_directory(config.cwd, root, destination) { return None; };
+        plans.push(SdFilePlan { file: file, resource: resource, destination: destination });
+        i = i + 1;
+    }
+    return Some(plans);
+}
+
+fn sd_download_inplace(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    plans: &Vec<SdFilePlan>
+) -> SdState {
+    let i: i64 = 0;
+    while i < len(plans) {
+        let out: SdBoolOut = sd_download(config, state, fetch_kind, plans[i].resource, plans[i].destination);
+        state = out.state;
+        i = i + 1;
+    }
+    return state;
+}
+
+struct SdSkillOut {
+    state: SdState,
+    root: Option<Str>,
+}
+
+// Version changed: download everything into a staging
+// directory and swap it in only when every file and the
+// manifest are present; any failure keeps the old cache
+// untouched. Staging is removed on every path.
+fn sd_refresh_versioned(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    root: Str,
+    name: Str,
+    version: Str,
+    plans: &Vec<SdFilePlan>
+) -> SdState {
+    let ri: SdIntOut = sd_rand_int(state);
+    state = ri.state;
+    let token: Str = str_cat(str_cat(sd_i64_str(config.pid), sd_lit("-")), sd_i64_str(ri.value));
+    let staging: Str = str_cat(str_cat(root, sd_lit(".tmp-")), token);
+    let backup: Str = str_cat(str_cat(root, sd_lit(".old-")), token);
+    let all_ok: bool = true;
+    let i: i64 = 0;
+    while i < len(plans) {
+        let dest: Str = sd_destination_of(staging, plans[i].file);
+        let out: SdBoolOut = sd_download(config, state, fetch_kind, plans[i].resource, dest);
+        state = out.state;
+        if !out.ok { all_ok = false; };
+        i = i + 1;
+    }
+    let manifest: bool = sd_exists(config, &state.fs, gp_join(staging, sd_lit("SKILL.md")))
+        || sd_exists(config, &state.fs, gp_join(staging, str_cat(name, sd_lit(".md"))));
+    let failed: bool = false;
+    if all_ok && manifest {
+        let w: SdFsBoolOut = sd_write_file(
+            config, state.fs, gp_join(staging, sd_lit(".opencode-version")), version);
+        let wok: bool = w.ok;
+        state.fs = w.fs;
+        if !wok {
+            failed = true;
+        } else {
+            let cached: bool = sd_exists(config, &state.fs, root);
+            if cached {
+                let r1: SdFsBoolOut = sd_rename(config, state.fs, root, backup);
+                let r1ok: bool = r1.ok;
+                state.fs = r1.fs;
+                if !r1ok { failed = true; };
+            };
+            if !failed {
+                let r2: SdFsBoolOut = sd_rename(config, state.fs, staging, root);
+                let r2ok: bool = r2.ok;
+                state.fs = r2.fs;
+                if !r2ok {
+                    if cached {
+                        let r3: SdFsBoolOut = sd_rename(config, state.fs, backup, root);
+                        state.fs = r3.fs;
+                    };
+                    failed = true;
+                } else if cached {
+                    state.fs = sd_remove_tree(config, state.fs, backup);
+                };
+            };
+        };
+    };
+    if failed {
+        let msg: Str = str_cat(sd_lit("failed to refresh skill skill="), name);
+        state.fs = sd_log_error(config, state.fs, msg);
+    };
+    state.fs = sd_remove_tree(config, state.fs, staging);
+    return state;
+}
+
+struct SdSkillPlan {
+    root: Str,
+    plans: Vec<SdFilePlan>,
+}
+
+fn sd_skill_plan(
+    config: &SdConfig,
+    base: Str,
+    base_origin: Str,
+    source_root: Str,
+    skill: &SdIndexSkill
+) -> Option<SdSkillPlan> {
+    if !sd_is_safe_segment(skill.name) { return None; };
+    let has_manifest: bool = sd_str_mem(&skill.files, sd_lit("SKILL.md"))
+        || sd_str_mem(&skill.files, str_cat(skill.name, sd_lit(".md")));
+    if !has_manifest { return None; };
+    let root: Str = gp_join(source_root, skill.name);
+    let skill_url: Str = str_cat(str_cat(base, sd_encode_uri_component(skill.name)), sd_lit("/"));
+    return match sd_validate_files(config, root, skill_url, base_origin, &skill.files) {
+        Some(ps) => { Some(SdSkillPlan { root: root, plans: ps }) },
+        None => { None }
+    };
+}
+
+fn sd_skill_inplace(config: &SdConfig, state: &SdState, root: Str, skill: &SdIndexSkill) -> bool {
+    return match skill.version {
+        None => { true },
+        Some(v) => {
+            let version_file: Str = gp_join(root, sd_lit(".opencode-version"));
+            match sd_read_opt(config, &state.fs, version_file) {
+                Some(cur) => { str_equal(cur, v) },
+                None => { false }
+            }
+        }
+    };
+}
+
+fn sd_skill_finish(config: &SdConfig, state: SdState, root: Str, name: Str) -> SdSkillOut {
+    let present: bool = sd_exists(config, &state.fs, gp_join(root, sd_lit("SKILL.md")))
+        || sd_exists(config, &state.fs, gp_join(root, str_cat(name, sd_lit(".md"))));
+    let root_opt: Option<Str> = None;
+    if present { root_opt = Some(root); };
+    return SdSkillOut { state: state, root: root_opt };
+}
+
+fn sd_skill_apply(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    skill: &SdIndexSkill,
+    plan: &SdSkillPlan
+) -> SdSkillOut {
+    if sd_skill_inplace(config, &state, plan.root, skill) {
+        state = sd_download_inplace(config, state, fetch_kind, &plan.plans);
+    } else {
+        let version: Str = match skill.version {
+            Some(v) => { v },
+            None => { sd_lit("") }
+        };
+        state = sd_refresh_versioned(config, state, fetch_kind, plan.root, skill.name, version, &plan.plans);
+    };
+    return sd_skill_finish(config, state, plan.root, skill.name);
+}
+
+fn sd_pull_skill(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    base: Str,
+    base_origin: Str,
+    source_root: Str,
+    skill: &SdIndexSkill
+) -> SdSkillOut {
+    return match sd_skill_plan(config, base, base_origin, source_root, skill) {
+        Some(plan) => { sd_skill_apply(config, state, fetch_kind, skill, &plan) },
+        None => { SdSkillOut { state: state, root: None } }
+    };
+}
+
+struct SdIndexOut {
+    state: SdState,
+    skills: Option<Vec<SdIndexSkill>>,
+}
+
+fn sd_pull_index(state: SdState, fetch_kind: i64, index_url: Str) -> SdIndexOut {
+    let headers: Vec<SdHeader> = Vec::new();
+    headers.push(SdHeader { name: sd_lit("Accept"), value: sd_lit("application/json") });
+    let fetched: SdBodyOut = sd_fetch_ok(state, fetch_kind, index_url, &headers);
+    let skills: Option<Vec<SdIndexSkill>> = match fetched.body {
+        Some(body) => { sd_decode_index(body) },
+        None => { None }
+    };
+    return SdIndexOut { state: fetched.state, skills: skills };
+}
+
+fn sd_pull_fail(config: &SdConfig, state: SdState, index_url: Str) -> SdPullOut {
+    let msg: Str = str_cat(sd_lit("failed to fetch skill index url="), index_url);
+    state.fs = sd_log_error(config, state.fs, msg);
+    return SdPullOut { state: state, roots: Vec::new() };
+}
+
+fn sd_pull_skills(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    base: Str,
+    base_origin: Str,
+    source_root: Str,
+    skills: &Vec<SdIndexSkill>
+) -> SdPullOut {
+    let roots: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skills) {
+        let out: SdSkillOut = sd_pull_skill(config, state, fetch_kind, base, base_origin, source_root, &skills[i]);
+        state = out.state;
+        match out.root {
+            Some(r) => { roots.push(r); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return SdPullOut { state: state, roots: roots };
+}
+
+fn sd_source_root(config: &SdConfig, cache: Option<Str>, base: Str) -> Str {
+    let cache_dir: Str = match cache {
+        Some(c) => { c },
+        None => { config.paths.cache }
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(sd_lit("skills"));
+    parts.push(sd_sha1_hex(base));
+    return gp_join_all(cache_dir, parts);
+}
+
+// pull: fetch_kind 0 = the scripted `fetch` parameter, 1 =
+// http_fetch; cache None = Global_paths.current cache.
+fn sd_pull(
+    config: &SdConfig,
+    state: SdState,
+    fetch_kind: i64,
+    cache: Option<Str>,
+    url: Str
+) -> SdPullOut {
+    let base: Str = url;
+    let needs_slash: bool = url.len == 0 || str_byte(url, url.len - 1) != 47;
+    if needs_slash { base = str_cat(url, sd_lit("/")); };
+    let base_origin: Str = match sd_origin(base) {
+        Some(o) => { o },
+        None => {
+            return sd_pull_fail(config, state, str_cat(base, sd_lit("index.json")));
+        }
+    };
+    let index_url: Str = str_cat(base, sd_lit("index.json"));
+    let idx: SdIndexOut = sd_pull_index(state, fetch_kind, index_url);
+    return match idx.skills {
+        Some(skills) => {
+            let source_root: Str = sd_source_root(config, cache, base);
+            sd_pull_skills(config, idx.state, fetch_kind, base, base_origin, source_root, &skills)
+        },
+        None => { sd_pull_fail(config, idx.state, index_url) }
+    };
+}
+
+// pull_memoized: a URL source that loaded completely is not
+// re-pulled until the sources change; one that returned no
+// directories is retried on the next load. The mutex is a
+// no-op in the single-threaded port (G69 pattern).
+fn sd_pull_memoized(config: &SdConfig, state: SdState, url: Str) -> SdPullOut {
+    let i: i64 = 0;
+    while i < len(state.memo) {
+        if str_equal(state.memo[i].url, url) {
+            let dirs: Vec<Str> = Vec::new();
+            let j: i64 = 0;
+            while j < len(state.memo[i].dirs) {
+                dirs.push(state.memo[i].dirs[j]);
+                j = j + 1;
+            }
+            return SdPullOut { state: state, roots: dirs };
+        };
+        i = i + 1;
+    }
+    let out: SdPullOut = sd_pull(config, state, 1, None, url);
+    state = out.state;
+    if len(out.roots) > 0 {
+        let dirs: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(out.roots) {
+            dirs.push(out.roots[j]);
+            j = j + 1;
+        }
+        state.memo.push(SdMemoEntry { url: url, dirs: dirs });
+    };
+    return SdPullOut { state: state, roots: out.roots };
+}
