@@ -1,0 +1,1475 @@
+// Differential harness for the sqrequest crate. Mirrors
+// sqrequest_oracle.ml line for line. The oracle runs the
+// real module on a fixture tree under $WORK (normalized
+// to /w, toolchain bin to /tc/bin); here the same fixture
+// is injected as SqState facts: SqFsEntry rows are what
+// Unix.stat answers for each path, SqDirEntry rows are
+// Sys.readdir listings keyed by the exact directory
+// string the algorithm passes.
+@import "../src/sqrequest.sla"
+
+fn hs(s: string) -> Str {
+    return sq_s(s);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out = str_cat(out, sq_char_str(b));
+        } else if b == 92 {
+            out = str_cat(out, hs("\\\\"));
+        } else {
+            let u: Vec<u8> = Vec::new();
+            u.push(92 as u8);
+            u.push(120 as u8);
+            u.push(sq_hex_digit(b >> 4));
+            u.push(sq_hex_digit(b & 15));
+            out = str_cat(out, str_from_vec(u));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_opt_esc(o: SqOptStr) -> Str {
+    if o.has { return h_esc(o.value); };
+    return hs("-");
+}
+
+fn h_join_esc(v: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, h_esc(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_octal(v: i64) -> Str {
+    if v == 0 { return hs("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let n: i64 = v;
+    while n > 0 {
+        digits.push((48 + (n & 7)) as u8);
+        n = n >> 3;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_bytes3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn h_bytes4(a: i64, b: i64, c: i64, d: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    v.push(c as u8);
+    v.push(d as u8);
+    return str_from_vec(v);
+}
+
+// ---- state builders ----
+
+fn h_state() -> SqState {
+    let st: SqState = SqState {
+        files: Vec::new(),
+        dirs: Vec::new(),
+        debug: false,
+        log_lines: Vec::new(),
+        env_transport_has: false,
+        env_transport: str_empty(),
+        env_sqrequest_has: false,
+        env_sqrequest: str_empty(),
+        env_path_has: false,
+        env_path: str_empty(),
+        proc_exe_has: true,
+        proc_exe: hs("/w/oracle"),
+        executable_name: hs("/w/oracle"),
+        argv0: hs("/w/oracle"),
+        cwd: hs("/w/cwd"),
+        last_searched: Vec::new(),
+        last_path_dirs: Vec::new(),
+        last_nonexecutable: Vec::new(),
+        has_cache: false,
+        cache_key: str_empty(),
+        cache_has_path: false,
+        cache_path: str_empty(),
+        has_last_engine: false,
+        last_engine: SqEngine::SqEngineCurl,
+    };
+    return st;
+}
+
+fn h_add_file(st: SqState, path: Str, kind: i64, perm: i64, chmod_fails: bool) -> SqState {
+    st.files.push(SqFsEntry { path: path, kind: kind, perm: perm, chmod_fails: chmod_fails });
+    return st;
+}
+
+fn h_add_dir(st: SqState, dir: Str, entries: Vec<Str>) -> SqState {
+    st.dirs.push(SqDirEntry { dir: dir, has_listing: true, entries: entries });
+    return st;
+}
+
+fn h_w_dir(st: SqState, extra: Vec<Str>) -> SqState {
+    let es: Vec<Str> = Vec::new();
+    es.push(hs("oracle"));
+    es.push(hs("fix"));
+    es.push(hs("cwd"));
+    es.push(hs("xdg"));
+    let i: i64 = 0;
+    while i < len(extra) {
+        es.push(extra[i]);
+        i = i + 1;
+    }
+    return h_add_dir(st, hs("/w"), es);
+}
+
+fn h_cwd_dir(st: SqState, entries: Vec<Str>) -> SqState {
+    return h_add_dir(st, hs("/w/cwd"), entries);
+}
+
+fn h_dot_dir(st: SqState, entries: Vec<Str>) -> SqState {
+    return h_add_dir(st, hs("."), entries);
+}
+
+fn h_set_path(st: SqState, v: Str) -> SqState {
+    st.env_path_has = true;
+    st.env_path = v;
+    return st;
+}
+
+fn h_set_sq(st: SqState, v: Str) -> SqState {
+    st.env_sqrequest_has = true;
+    st.env_sqrequest = v;
+    return st;
+}
+
+fn h_set_tr(st: SqState, v: Str) -> SqState {
+    st.env_transport_has = true;
+    st.env_transport = v;
+    return st;
+}
+
+fn h_set_debug(st: SqState, b: bool) -> SqState {
+    st.debug = b;
+    return st;
+}
+
+fn h_chmod_fact(st: SqState, path: Str, perm: i64) -> SqState {
+    let idx: i64 = sq_entry_index(&st, path);
+    if idx >= 0 {
+        let e: SqFsEntry = st.files[idx];
+        e.perm = perm;
+        st.files[idx] = e;
+    };
+    return st;
+}
+
+fn h_basename(path: Str) -> Str {
+    let idx: i64 = -1;
+    let i: u64 = 0;
+    while i < path.len {
+        if str_byte(path, i) == 47 { idx = i as i64; };
+        i = i + 1;
+    }
+    if idx < 0 { return path; };
+    return str_sub(path, (idx + 1) as u64, path.len - (idx + 1) as u64);
+}
+
+fn h_remove_fact(st: SqState, path: Str) -> SqState {
+    let kept: Vec<SqFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(st.files) {
+        if !str_equal(st.files[i].path, path) {
+            kept.push(st.files[i]);
+        };
+        i = i + 1;
+    }
+    st.files = kept;
+    let d: Str = sq_dirname(path);
+    let base: Str = h_basename(path);
+    let di: i64 = sq_dir_index(&st, d);
+    if di >= 0 {
+        let kept_e: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(st.dirs[di].entries) {
+            if !str_equal(st.dirs[di].entries[j], base) {
+                kept_e.push(st.dirs[di].entries[j]);
+            };
+            j = j + 1;
+        }
+        let de: SqDirEntry = st.dirs[di];
+        de.entries = kept_e;
+        st.dirs[di] = de;
+    };
+    return st;
+}
+
+// ---- scenario printers ----
+
+fn h_print_find(r: SqStateOpt) -> SqState {
+    let out: Str = hs("find|");
+    if r.has { out = str_cat(out, h_esc(r.path)); } else { out = str_cat(out, hs("-")); };
+    h_line(out);
+    return r.state;
+}
+
+fn h_print_state(st: &SqState) {
+    let out: Str = str_cat(hs("searched|"), sq_i64_str(len(st.last_searched)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&st.last_searched));
+    h_line(out);
+    out = str_cat(hs("pathdirs|"), sq_i64_str(len(st.last_path_dirs)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&st.last_path_dirs));
+    h_line(out);
+    out = str_cat(hs("nonexec|"), sq_i64_str(len(st.last_nonexecutable)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&st.last_nonexecutable));
+    h_line(out);
+    out = hs("cache|");
+    if st.has_cache {
+        out = str_cat(out, hs("1|"));
+        out = str_cat(out, h_esc(st.cache_key));
+        out = str_cat(out, hs("|"));
+        if st.cache_has_path {
+            out = str_cat(out, h_esc(st.cache_path));
+        } else {
+            out = str_cat(out, hs("-"));
+        };
+    } else {
+        out = str_cat(out, hs("0|-|-"));
+    };
+    h_line(out);
+}
+
+fn h_engine_repr(e: SqEngine) -> Str {
+    return match e {
+        SqEngine::SqEngineSqrequest(p) => { str_cat(hs("sqrequest:"), h_esc(p)) },
+        SqEngine::SqEngineCurl => { hs("curl") }
+    };
+}
+
+fn h_print_resolve(r: SqStateEngine, curl_path: Str) -> SqState {
+    let out: Str = str_cat(hs("resolve|"), h_esc(curl_path));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_engine_repr(r.engine));
+    h_line(out);
+    return r.state;
+}
+
+fn h_print_lasteng(st: &SqState) {
+    let out: Str = hs("lasteng|");
+    if st.has_last_engine {
+        out = str_cat(out, h_engine_repr(st.last_engine));
+    } else {
+        out = str_cat(out, hs("none"));
+    };
+    h_line(out);
+}
+
+fn h_print_msg(st: &SqState) {
+    h_line(str_cat(hs("msg|"), h_esc(sq_missing_message(st))));
+}
+
+fn h_print_log(st: &SqState) {
+    h_line(str_cat(hs("log|"), sq_i64_str(len(st.log_lines))));
+    let i: i64 = 0;
+    while i < len(st.log_lines) {
+        h_line(str_cat(hs("logline|"), h_esc(st.log_lines[i])));
+        i = i + 1;
+    }
+}
+
+fn h_print_perm(st: &SqState, tag: Str, path: Str) {
+    let out: Str = str_cat(str_cat(hs("perm|"), tag), hs("|"));
+    let idx: i64 = sq_entry_index(st, path);
+    if idx >= 0 {
+        out = str_cat(out, h_octal(st.files[idx].perm));
+    } else {
+        out = str_cat(out, hs("-"));
+    };
+    h_line(out);
+}
+
+fn h_print_sdirs(st: &SqState) {
+    let dirs: Vec<Str> = sq_search_dirs(st);
+    let out: Str = str_cat(hs("sdirs|"), sq_i64_str(len(dirs)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&dirs));
+    h_line(out);
+}
+
+// ---- pure cases ----
+
+fn h_mode_case(has: bool, v: Str) {
+    let out: Str = hs("mode|");
+    if has { out = str_cat(out, h_esc(v)); } else { out = str_cat(out, hs("-")); };
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, sq_mode_name(sq_mode_of_string(has, v)));
+    h_line(out);
+}
+
+fn h_modes() {
+    h_mode_case(false, hs(""));
+    h_mode_case(true, hs(""));
+    h_mode_case(true, hs("sqrequest"));
+    h_mode_case(true, hs("SQREQUEST"));
+    h_mode_case(true, hs(" curl "));
+    h_mode_case(true, hs("\tcurl\n"));
+    h_mode_case(true, hs("bun"));
+    h_mode_case(true, hs("auto"));
+    h_mode_case(true, hs("sqrequestx"));
+    h_mode_case(true, hs("curlx"));
+    h_mode_case(true, str_cat(str_cat(sq_char_str(12), hs("curl")), sq_char_str(12)));
+    h_mode_case(true, hs("SqReQuEsT"));
+    h_mode_case(true, str_cat(str_cat(sq_char_str(11), hs("curl")), sq_char_str(11)));
+    h_mode_case(true, hs("sqrequest "));
+    h_mode_case(true, hs(" curl"));
+    h_mode_case(true, hs("CURL"));
+    h_mode_case(true, hs("curl\r\n"));
+}
+
+fn h_pdirs_case(has: bool, v: Str) {
+    let dirs: Vec<Str> = sq_path_dirs_of(has, v);
+    let out: Str = hs("pdirs|");
+    if has { out = str_cat(out, h_esc(v)); } else { out = str_cat(out, hs("-")); };
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, sq_i64_str(len(dirs)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&dirs));
+    h_line(out);
+}
+
+fn h_pdirs() {
+    h_pdirs_case(false, hs(""));
+    h_pdirs_case(true, hs(""));
+    h_pdirs_case(true, hs(":"));
+    h_pdirs_case(true, hs("a::b:"));
+    h_pdirs_case(true, hs("::"));
+    h_pdirs_case(true, hs("/a:/b"));
+    h_pdirs_case(true, hs("a"));
+    h_pdirs_case(true, hs(":/a:"));
+    h_pdirs_case(true, hs("a:b:c"));
+    let names: Vec<Str> = sq_candidate_names();
+    h_line(str_cat(hs("candnames|"), h_join_esc(&names)));
+}
+
+fn h_norm_case(v: Str) {
+    let out: Str = str_cat(hs("norm|"), h_esc(v));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(sq_normalize_absolute(v)));
+    h_line(out);
+}
+
+fn h_norms() {
+    h_norm_case(hs(""));
+    h_norm_case(hs("/"));
+    h_norm_case(hs("/a/b"));
+    h_norm_case(hs("/a//b///c"));
+    h_norm_case(hs("/a/./b"));
+    h_norm_case(hs("/a/../b"));
+    h_norm_case(hs("/../.."));
+    h_norm_case(hs("/a/../../b"));
+    h_norm_case(hs("a/b"));
+    h_norm_case(hs("/a/b/"));
+    h_norm_case(hs("/."));
+    h_norm_case(hs("/.."));
+    h_norm_case(hs("/a/.../b"));
+    h_norm_case(hs("//"));
+    h_norm_case(hs("/a/b/c/../../.."));
+    h_norm_case(hs("/a/b/c/../.."));
+    h_norm_case(hs("a/./b/../c"));
+    h_norm_case(hs("/x/../../.."));
+    h_norm_case(hs("/a//..//b"));
+    h_norm_case(hs("/a/b/c/d/e"));
+}
+
+fn h_stripd_case(v: Str) {
+    let out: Str = str_cat(hs("stripd|"), h_esc(v));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(sq_strip_deleted_suffix(v)));
+    h_line(out);
+}
+
+fn h_stripds() {
+    h_stripd_case(hs("/a/b (deleted)"));
+    h_stripd_case(hs("/a/b"));
+    h_stripd_case(hs(" (deleted)"));
+    h_stripd_case(hs("x (deleted)"));
+    h_stripd_case(hs("/a (deleted) (deleted)"));
+    h_stripd_case(hs("/a/b (deleted)x"));
+    h_stripd_case(hs(""));
+    h_stripd_case(hs("/ (deleted)"));
+    h_stripd_case(hs("a (deleted)"));
+}
+
+fn h_prefix_case(p: Str, v: Str) {
+    let out: Str = str_cat(hs("prefix|"), h_esc(p));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(v));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, sq_bool_str(sq_has_prefix(p, v)));
+    h_line(out);
+}
+
+fn h_prefixes() {
+    h_prefix_case(hs("sqrequest-"), hs("sqrequest-linux-x64"));
+    h_prefix_case(hs("sqrequest-"), hs("sqrequest"));
+    h_prefix_case(hs(""), hs("abc"));
+    h_prefix_case(hs("abc"), hs("ab"));
+    h_prefix_case(hs("abc"), hs("abc"));
+    h_prefix_case(hs("abc"), hs("abcd"));
+    h_prefix_case(hs("a"), hs(""));
+}
+
+fn h_concat_case(d: Str, n: Str) {
+    let out: Str = str_cat(hs("concat|"), h_esc(d));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(n));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(sq_concat(d, n)));
+    h_line(out);
+}
+
+fn h_dirname_case(v: Str) {
+    let out: Str = str_cat(hs("dirname|"), h_esc(v));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(sq_dirname(v)));
+    h_line(out);
+}
+
+fn h_path_helpers() {
+    h_concat_case(hs(""), hs("b"));
+    h_concat_case(hs("."), hs("b"));
+    h_concat_case(hs("a/"), hs("b"));
+    h_concat_case(hs("/"), hs("b"));
+    h_concat_case(hs("a"), hs("/b"));
+    h_concat_case(hs("a"), hs(""));
+    h_concat_case(hs("a//"), hs("b"));
+    h_concat_case(hs(""), hs(""));
+    h_concat_case(hs("/w"), hs("sqrequest"));
+    h_concat_case(hs("."), hs("sqrequest"));
+    h_dirname_case(hs("a"));
+    h_dirname_case(hs("/a"));
+    h_dirname_case(hs("a/b"));
+    h_dirname_case(hs("a/b/"));
+    h_dirname_case(hs("/"));
+    h_dirname_case(hs(""));
+    h_dirname_case(hs("a//b"));
+    h_dirname_case(hs("//a"));
+    h_dirname_case(hs("a/"));
+    h_dirname_case(hs("///"));
+    h_dirname_case(hs("a//"));
+    h_dirname_case(hs("/w/oracle"));
+    h_dirname_case(hs("occ"));
+    h_dirname_case(hs("./occ"));
+    h_dirname_case(hs("../occ"));
+    h_dirname_case(hs("a/b/c"));
+    let rels: Vec<Str> = Vec::new();
+    rels.push(hs(""));
+    rels.push(hs("/"));
+    rels.push(hs("a"));
+    rels.push(hs("/a"));
+    rels.push(hs("./a"));
+    rels.push(hs("../a"));
+    let i: i64 = 0;
+    while i < len(rels) {
+        let out: Str = str_cat(hs("isrel|"), h_esc(rels[i]));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, sq_bool_str(sq_is_relative(rels[i])));
+        h_line(out);
+        i = i + 1;
+    }
+}
+
+fn h_exedir_state() -> SqState {
+    let st: SqState = h_state();
+    st = h_add_file(st, hs("/w/fix/p1/occ"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/p2/occ"), 1, 420, false);
+    st = h_add_file(st, hs("./occ"), 1, 420, false);
+    st = h_add_file(st, hs("relbin/occ"), 1, 420, false);
+    return st;
+}
+
+fn h_exedir_case(st: &SqState, tag: Str, path_has: bool, path: Str, name: Str) {
+    let r: SqOptStr = sq_exe_dir_of(st, hs("/w/cwd"), path_has, path, name);
+    let out: Str = str_cat(str_cat(hs("exedir|"), tag), hs("|"));
+    out = str_cat(out, h_opt_esc(r));
+    h_line(out);
+}
+
+fn h_exedirs() {
+    let st: SqState = h_exedir_state();
+    h_exedir_case(&st, hs("e1"), true, hs("/w/fix/p1"), hs(""));
+    h_exedir_case(&st, hs("e2"), true, hs("/w/fix/p1"), hs("/a/b/occ"));
+    h_exedir_case(&st, hs("e3"), true, hs("/w/fix/p1"), hs("/"));
+    h_exedir_case(&st, hs("e4"), true, hs("/w/fix/p2:/w/fix/p1"), hs("occ"));
+    h_exedir_case(&st, hs("e5"), true, hs("/w/fix/nope:/w/fix/p1"), hs("occ"));
+    h_exedir_case(&st, hs("e6"), false, hs(""), hs("occ"));
+    h_exedir_case(&st, hs("e7"), true, hs(""), hs("occ"));
+    h_exedir_case(&st, hs("e8"), true, hs("relbin"), hs("occ"));
+    h_exedir_case(&st, hs("e9"), true, hs("/w/fix/p1"), hs("sub/occ"));
+    h_exedir_case(&st, hs("e10"), true, hs("/w/fix/p1"), hs("../occ"));
+    h_exedir_case(&st, hs("e11"), true, hs("/w/fix/p1"), hs("a//b/occ"));
+    h_exedir_case(&st, hs("e12"), true, hs("/w/fix/p1"), hs("/occ"));
+    h_exedir_case(&st, hs("e13"), true, hs("/w/fix/p1"), hs("occ/"));
+    h_exedir_case(&st, hs("e14"), true, hs("/w/fix/p1"), hs("./occ"));
+    h_exedir_case(&st, hs("e15"), true, hs("/w/fix/p1/"), hs("occ"));
+    h_exedir_case(&st, hs("e16"), true, hs("/w/fix/nope"), hs("occ"));
+    h_exedir_case(&st, hs("e17"), true, hs(":/w/fix/p1"), hs("occ"));
+    h_exedir_case(&st, hs("e18"), true, hs("/w/fix/p1"), hs("/a/../b/occ"));
+}
+
+fn h_exedirs_case(st: &SqState, tag: Str, proc_has: bool, proc_exe: Str, exe: Str, argv0: Str, path_has: bool, path: Str) {
+    let dirs: Vec<Str> = sq_exe_dirs_of(st, proc_has, proc_exe, exe, argv0, hs("/w/cwd"), path_has, path);
+    let out: Str = str_cat(str_cat(hs("exedirs|"), tag), hs("|"));
+    out = str_cat(out, sq_i64_str(len(dirs)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&dirs));
+    h_line(out);
+}
+
+fn h_exedirs_all() {
+    let st: SqState = h_exedir_state();
+    h_exedirs_case(&st, hs("x1"), true, hs("/w/real/occ (deleted)"), hs("/w/link/occ"), hs("/w/link/occ"), false, hs(""));
+    h_exedirs_case(&st, hs("x2"), false, hs(""), hs("occ"), hs("occ"), true, hs("/w/fix/p1"));
+    h_exedirs_case(&st, hs("x3"), true, hs("/w/real/occ"), hs(""), hs(""), false, hs(""));
+    h_exedirs_case(&st, hs("x4"), true, hs("occ"), hs("occ"), hs("nope"), true, hs("/w/fix/p2:/w/fix/p1"));
+    h_exedirs_case(&st, hs("x5"), true, hs("/w/real/occ (deleted) (deleted)"), hs("/w/real/occ"), hs("/w/real/occ"), false, hs(""));
+    h_exedirs_case(&st, hs("x6"), false, hs(""), hs(""), hs(""), false, hs(""));
+}
+
+fn h_cands_case(tag: Str, dirs: Vec<Str>) {
+    let cands: Vec<Str> = sq_candidates_of(&dirs);
+    let out: Str = str_cat(str_cat(hs("cands|"), tag), hs("|"));
+    out = str_cat(out, sq_i64_str(len(cands)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_join_esc(&cands));
+    h_line(out);
+}
+
+fn h_cands() {
+    let d0: Vec<Str> = Vec::new();
+    h_cands_case(hs("c1"), d0);
+    let d1: Vec<Str> = Vec::new();
+    d1.push(hs("/a"));
+    h_cands_case(hs("c2"), d1);
+    let d2: Vec<Str> = Vec::new();
+    d2.push(hs("/a"));
+    d2.push(hs("/b/"));
+    h_cands_case(hs("c3"), d2);
+    let d3: Vec<Str> = Vec::new();
+    d3.push(hs("."));
+    h_cands_case(hs("c4"), d3);
+}
+
+fn h_str_vec2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_missmsg_case(tag: Str, searched: Vec<Str>, path_dirs: Vec<Str>, nonexec: Vec<Str>) {
+    let out: Str = str_cat(str_cat(hs("missmsg|"), tag), hs("|"));
+    out = str_cat(out, h_esc(sq_missing_message_of(&searched, &path_dirs, &nonexec)));
+    h_line(out);
+}
+
+fn h_missmsgs() {
+    let e: Vec<Str> = Vec::new();
+    h_missmsg_case(hs("m1"), e, e, e);
+    h_missmsg_case(hs("m2"), h_str_vec2(hs("/a/sqrequest"), hs("/b/sqrequest")), e, e);
+    h_missmsg_case(hs("m3"), e, h_str_vec2(hs("/p1"), hs(".")), e);
+    let n1: Vec<Str> = Vec::new();
+    n1.push(hs("/x/sqrequest"));
+    h_missmsg_case(hs("m4"), e, e, n1);
+    let s1: Vec<Str> = Vec::new();
+    s1.push(hs("/a/sqrequest"));
+    h_missmsg_case(hs("m5"), s1, h_str_vec2(hs("/p1"), hs("/p2")), h_str_vec2(hs("/n1"), hs("/n2")));
+    h_line(str_cat(hs("engname|sq|"), sq_engine_name(SqEngine::SqEngineSqrequest(hs("/x/y")))));
+    h_line(str_cat(hs("engname|curl|"), sq_engine_name(SqEngine::SqEngineCurl)));
+}
+
+// ---- codec cases ----
+
+fn h_jesc_case(v: Str) {
+    let out: Str = str_cat(hs("jesc|"), h_esc(v));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(sq_json_escape(v)));
+    h_line(out);
+}
+
+fn h_jescs() {
+    h_jesc_case(hs(""));
+    h_jesc_case(hs("abc"));
+    h_jesc_case(hs("a\"b"));
+    h_jesc_case(hs("a\\b"));
+    h_jesc_case(hs("a\nb\rc\td"));
+    h_jesc_case(h_bytes4(0, 1, 31, 127));
+    h_jesc_case(h_bytes4(99, 97, 102, 195));
+    h_jesc_case(hs("a/b"));
+    h_jesc_case(h_bytes3(8, 11, 12));
+}
+
+fn h_header(name: Str, value: Str) -> SqHeader {
+    return SqHeader { name: name, value: value };
+}
+
+fn h_hjson_case(tag: Str, headers: Vec<SqHeader>) {
+    let out: Str = str_cat(str_cat(hs("hjson|"), tag), hs("|"));
+    out = str_cat(out, h_esc(sq_headers_json(&headers)));
+    h_line(out);
+}
+
+fn h_hjsons() {
+    let h1: Vec<SqHeader> = Vec::new();
+    h_hjson_case(hs("h1"), h1);
+    let h2: Vec<SqHeader> = Vec::new();
+    h2.push(h_header(hs("a"), hs("")));
+    h_hjson_case(hs("h2"), h2);
+    let h3: Vec<SqHeader> = Vec::new();
+    h3.push(h_header(hs("a"), hs("b")));
+    h3.push(h_header(hs("c"), hs("")));
+    h3.push(h_header(hs("d"), hs("e")));
+    h_hjson_case(hs("h3"), h3);
+    let h4: Vec<SqHeader> = Vec::new();
+    h4.push(h_header(hs("x\"y"), hs("v\\1")));
+    h_hjson_case(hs("h4"), h4);
+    let h5: Vec<SqHeader> = Vec::new();
+    h5.push(h_header(hs(""), hs("v")));
+    h_hjson_case(hs("h5"), h5);
+}
+
+fn h_rframe_case(tag: Str, id: i64, url: Str, method: Str, headers: Vec<SqHeader>, body: Str) {
+    let out: Str = str_cat(str_cat(hs("rframe|"), tag), hs("|"));
+    out = str_cat(out, h_esc(sq_request_frame(id, url, method, &headers, body)));
+    h_line(out);
+}
+
+fn h_rframes() {
+    let h1: Vec<SqHeader> = Vec::new();
+    h1.push(h_header(hs("accept"), hs("text/html")));
+    h1.push(h_header(hs("x-empty"), hs("")));
+    h_rframe_case(hs("r1"), 1, hs("https://example.com/x?q=1"), hs("GET"), h1, hs(""));
+    let h0: Vec<SqHeader> = Vec::new();
+    h_rframe_case(hs("r2"), 0, hs("https://a.b/\"q\""), hs("POST"), h0, hs("hello\nworld"));
+    let h3: Vec<SqHeader> = Vec::new();
+    h3.push(h_header(hs("a"), hs("b")));
+    h3.push(h_header(hs("a"), hs("c")));
+    h_rframe_case(hs("r3"), -3, hs(""), hs(""), h3, h_bytes3(0, 255, 65));
+    let h4: Vec<SqHeader> = Vec::new();
+    h4.push(h_header(hs("x\ty"), hs("v\n1")));
+    h_rframe_case(hs("r4"), 4611686018427387903, str_cat(hs("https://e/"), h_bytes3(195, 169, 47)), hs("PUT"), h4, hs("x"));
+    let h5: Vec<SqHeader> = Vec::new();
+    h5.push(h_header(hs("only-empty"), hs("")));
+    h_rframe_case(hs("r5"), 42, hs("u"), hs("DELETE"), h5, hs(""));
+    let ids: Vec<i64> = Vec::new();
+    ids.push(0);
+    ids.push(7);
+    ids.push(-1);
+    let i: i64 = 0;
+    while i < len(ids) {
+        let out: Str = str_cat(hs("cframe|"), sq_i64_str(ids[i]));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, h_esc(sq_cancel_frame(ids[i])));
+        h_line(out);
+        i = i + 1;
+    }
+}
+
+fn h_frame_repr(f: SqFrame) -> Str {
+    if f.kind == 0 { return hs("none"); };
+    if f.kind == 1 {
+        let out: Str = str_cat(hs("head|"), sq_i64_str(f.id));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, sq_i64_str(f.status));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, sq_i64_str(len(f.headers)));
+        out = str_cat(out, hs("|"));
+        let i: i64 = 0;
+        while i < len(f.headers) {
+            if i > 0 { out = str_cat(out, hs(",")); };
+            out = str_cat(out, h_esc(f.headers[i].name));
+            out = str_cat(out, hs("="));
+            out = str_cat(out, h_esc(f.headers[i].value));
+            i = i + 1;
+        }
+        return out;
+    };
+    if f.kind == 2 {
+        let out: Str = str_cat(hs("chunk|"), sq_i64_str(f.id));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, sq_i64_str(f.len));
+        return out;
+    };
+    if f.kind == 3 {
+        return str_cat(hs("end|"), sq_i64_str(f.id));
+    };
+    let out: Str = str_cat(hs("error|"), sq_i64_str(f.id));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, h_esc(f.message));
+    out = str_cat(out, hs("|"));
+    if f.has_code {
+        out = str_cat(out, h_esc(f.code));
+    } else {
+        out = str_cat(out, hs("-"));
+    };
+    return out;
+}
+
+fn h_frame_case(tag: Str, line: Str) {
+    let out: Str = str_cat(str_cat(hs("frame|"), tag), hs("|"));
+    out = str_cat(out, h_frame_repr(sq_parse_response_frame(line)));
+    h_line(out);
+}
+
+fn h_frames() {
+    h_frame_case(hs("f1"), hs("{\"id\":3,\"type\":\"head\",\"status\":200,\"headers\":[[\"content-type\",\"text/plain\"],[\"x-a\",\"1\"],[\"x-a\",\"2\"]]}"));
+    h_frame_case(hs("f2"), hs("{\"id\":4,\"type\":\"head\",\"status\":404,\"headers\":{\"a\":\"b\",\"c\":\"d\",\"n\":5}}"));
+    h_frame_case(hs("f3"), hs("{\"id\":5,\"type\":\"head\",\"status\":301}"));
+    h_frame_case(hs("f4"), hs("{\"id\":6,\"type\":\"head\",\"status\":200,\"headers\":\"nope\"}"));
+    h_frame_case(hs("f5"), hs("{\"id\":7,\"type\":\"head\",\"status\":200,\"headers\":[[\"k\"],[\"k\",\"v\",\"x\"],[1,2],\"str\",[\"ok\",\"v\"],[[\"nested\"],\"v\"]]}"));
+    h_frame_case(hs("f6"), hs("{\"id\":3,\"type\":\"chunk\",\"len\":128}"));
+    h_frame_case(hs("f7"), hs("{\"id\":3,\"type\":\"chunk\"}"));
+    h_frame_case(hs("f8"), hs("{\"id\":9,\"type\":\"end\"}"));
+    h_frame_case(hs("f9"), hs("{\"id\":2,\"type\":\"error\",\"message\":\"boom\",\"code\":\"E_CONN\"}"));
+    h_frame_case(hs("f10"), hs("{\"id\":2,\"type\":\"error\",\"message\":\"boom\"}"));
+    h_frame_case(hs("f11"), hs("{\"id\":2,\"type\":\"error\",\"message\":\"m\",\"code\":42}"));
+    h_frame_case(hs("f12"), hs("{\"id\":2,\"type\":\"error\"}"));
+    h_frame_case(hs("f13"), hs("{\"id\":1,\"type\":\"ping\"}"));
+    h_frame_case(hs("f14"), hs("{\"id\":1}"));
+    h_frame_case(hs("f15"), hs("{\"id\":1,\"type\":5}"));
+    h_frame_case(hs("f16"), hs("{\"type\":\"end\"}"));
+    h_frame_case(hs("f17"), hs("{\"id\":1.5,\"type\":\"end\"}"));
+    h_frame_case(hs("f18"), hs("{\"id\":1e3,\"type\":\"end\"}"));
+    h_frame_case(hs("f19"), hs("{\"id\":-7,\"type\":\"chunk\",\"len\":-2}"));
+    h_frame_case(hs("f20"), hs("{\"id\":99999999999999999999999,\"type\":\"end\"}"));
+    h_frame_case(hs("f21"), hs("{\"id\":4611686018427387903,\"type\":\"end\"}"));
+    h_frame_case(hs("f22"), hs("{\"id\":4611686018427387904,\"type\":\"end\"}"));
+    h_frame_case(hs("f23"), hs("{\"id\":-4611686018427387904,\"type\":\"end\"}"));
+    h_frame_case(hs("f24"), hs("{\"id\":1,\"type\":\"head\",\"status\":\"200\"}"));
+    h_frame_case(hs("f25"), hs("[1,2]"));
+    h_frame_case(hs("f26"), hs("\"head\""));
+    h_frame_case(hs("f27"), hs("{bad"));
+    h_frame_case(hs("f28"), hs("{\"id\":1,\"type\":\"end\"} extra"));
+    h_frame_case(hs("f29"), hs("{\"id\":1,\"type\":\"end\"} // hi"));
+    h_frame_case(hs("f30"), hs("{\"id\":1,\"type\":\"end\",}"));
+    h_frame_case(hs("f31"), hs("{\"id\":1,\"id\":2,\"type\":\"end\"}"));
+    h_frame_case(hs("f32"), hs("{\"id\":1,\"type\":\"end\",\"type\":\"chunk\",\"len\":5}"));
+    h_frame_case(hs("f33"), hs(""));
+    h_frame_case(hs("f34"), hs("  {\"id\":8,\"type\":\"end\"}  "));
+    h_frame_case(hs("f35"), hs("{\"id\":1,\"type\":\"head\",\"status\":200.0,\"headers\":[]}"));
+    h_frame_case(hs("f36"), hs("{\"id\":1,\"type\":\"chunk\",\"len\":\"12\"}"));
+    h_frame_case(hs("f37"), hs("{\"id\":1,\"type\":\"error\",\"message\":\"a\\nb\\t\\\"q\\\" \\\\ \\u00e9\"}"));
+    h_frame_case(hs("f38"), hs("{\"id\":1,\"type\":\"head\",\"status\":200,\"headers\":{\"a\":\"1\",\"a\":\"2\"}}"));
+    h_frame_case(hs("f39"), hs("{\"id\":-0,\"type\":\"end\"}"));
+    h_frame_case(hs("f40"), hs("{\"id\":1,\"type\":\"HEAD\"}"));
+    h_frame_case(hs("f41"), hs("{\"id\":1,\"type\":\"head\",\"status\":200,\"headers\":[[\"a\",\"\"],[\"\",\"v\"]]}"));
+    h_frame_case(hs("f42"), hs("{\"id\":1,\"type\":\"error\",\"message\":\"\",\"code\":\"\"}"));
+}
+
+fn h_intopt_case(v: Str) {
+    let r: SqOptI64 = sq_int_of_string_opt(v);
+    let out: Str = str_cat(hs("intopt|"), h_esc(v));
+    out = str_cat(out, hs("|"));
+    if r.has { out = str_cat(out, sq_i64_str(r.value)); } else { out = str_cat(out, hs("none")); };
+    h_line(out);
+}
+
+fn h_intopts() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hs("0"));
+    cases.push(hs("+5"));
+    cases.push(hs("-5"));
+    cases.push(hs(" 5"));
+    cases.push(hs("5 "));
+    cases.push(hs("0x1f"));
+    cases.push(hs("0X1F"));
+    cases.push(hs("0o17"));
+    cases.push(hs("0b101"));
+    cases.push(hs("1_000"));
+    cases.push(hs("1_"));
+    cases.push(hs("_1"));
+    cases.push(hs("0x_1f"));
+    cases.push(hs("0x1_f"));
+    cases.push(hs("4611686018427387903"));
+    cases.push(hs("4611686018427387904"));
+    cases.push(hs("-4611686018427387904"));
+    cases.push(hs("-4611686018427387905"));
+    cases.push(hs("0x3fffffffffffffff"));
+    cases.push(hs("0x4000000000000000"));
+    cases.push(hs("0x7fffffffffffffff"));
+    cases.push(hs("-0x7fffffffffffffff"));
+    cases.push(hs("0x8000000000000000"));
+    cases.push(hs("0xffffffffffffffff"));
+    cases.push(hs("00"));
+    cases.push(hs("0x"));
+    cases.push(hs("+0x10"));
+    cases.push(hs("-0b1"));
+    cases.push(hs("1e3"));
+    cases.push(hs("5.0"));
+    cases.push(hs(""));
+    cases.push(hs("+"));
+    cases.push(hs("0o8"));
+    cases.push(hs("0b2"));
+    cases.push(hs("1__2"));
+    cases.push(hs("-0"));
+    cases.push(hs("9223372036854775807"));
+    cases.push(hs("-0x4000000000000001"));
+    cases.push(hs("0o777777777777777777777"));
+    cases.push(hs("00000000000000000000000001"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_intopt_case(cases[i]);
+        i = i + 1;
+    }
+}
+
+// ---- FS unit cases ----
+
+fn h_fs_case(st: &SqState, tag: Str, path: Str) {
+    let out: Str = str_cat(str_cat(hs("fs|"), tag), hs("|"));
+    out = str_cat(out, sq_bool_str(sq_is_regular_file(st, path)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, sq_bool_str(sq_executable(st, path)));
+    out = str_cat(out, hs("|"));
+    out = str_cat(out, sq_bool_str(sq_file_exists(st, path)));
+    h_line(out);
+}
+
+fn h_unit_state_a(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/fix/unit/u_exec"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_noexec"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_dir"), 2, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_link_exec"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_link_noexec"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_fifo"), 3, 420, false);
+    return st;
+}
+
+fn h_unit_state() -> SqState {
+    let st: SqState = h_unit_state_a(h_state());
+    st = h_add_file(st, hs("/w/fix/unit/u_tme1"), 1, 416, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_link_tme"), 1, 384, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_tme3"), 1, 448, false);
+    st = h_add_file(st, hs("/w/fix/unit/u_tme4"), 1, 292, false);
+    st = h_add_file(st, hs("/proc/self/cmdline"), 1, 292, true);
+    return st;
+}
+
+fn h_fs_units() {
+    let st: SqState = h_unit_state();
+    h_fs_case(&st, hs("exec"), hs("/w/fix/unit/u_exec"));
+    h_fs_case(&st, hs("noexec"), hs("/w/fix/unit/u_noexec"));
+    h_fs_case(&st, hs("dir"), hs("/w/fix/unit/u_dir"));
+    h_fs_case(&st, hs("link_exec"), hs("/w/fix/unit/u_link_exec"));
+    h_fs_case(&st, hs("link_noexec"), hs("/w/fix/unit/u_link_noexec"));
+    h_fs_case(&st, hs("dangling"), hs("/w/fix/unit/u_dangling"));
+    h_fs_case(&st, hs("fifo"), hs("/w/fix/unit/u_fifo"));
+    h_fs_case(&st, hs("missing"), hs("/w/fix/unit/nope"));
+    h_fs_case(&st, hs("proc"), hs("/proc/self/cmdline"));
+}
+
+fn h_tme_case(st: SqState, tag: Str, path: Str) -> SqState {
+    let r: SqStateBool = sq_try_make_executable(st, path);
+    st = r.state;
+    let out: Str = str_cat(str_cat(hs("tme|"), tag), hs("|"));
+    out = str_cat(out, sq_bool_str(r.value));
+    out = str_cat(out, hs("|"));
+    let idx: i64 = sq_entry_index(&st, path);
+    if idx >= 0 {
+        out = str_cat(out, h_octal(st.files[idx].perm));
+    } else {
+        out = str_cat(out, hs("-"));
+    };
+    h_line(out);
+    return st;
+}
+
+fn h_tme_units_a(st: SqState) -> SqState {
+    st = h_tme_case(st, hs("t1"), hs("/w/fix/unit/u_exec"));
+    st = h_tme_case(st, hs("t2"), hs("/w/fix/unit/u_tme1"));
+    st = h_tme_case(st, hs("t3"), hs("/w/fix/unit/nope"));
+    st = h_tme_case(st, hs("t4"), hs("/w/fix/unit/u_dir"));
+    st = h_tme_case(st, hs("t5"), hs("/proc/self/cmdline"));
+    return st;
+}
+
+fn h_tme_units() {
+    let st: SqState = h_tme_units_a(h_unit_state());
+    st = h_tme_case(st, hs("t6"), hs("/w/fix/unit/u_link_tme"));
+    st = h_tme_case(st, hs("t7"), hs("/w/fix/unit/u_tme3"));
+    st = h_tme_case(st, hs("t8"), hs("/w/fix/unit/u_tme4"));
+    st = h_tme_case(st, hs("t9"), hs("/w/fix/unit/u_fifo"));
+    st = h_tme_case(st, hs("t10"), hs("/w/fix/unit/u_dangling"));
+}
+
+fn h_dir_state_a(st: SqState) -> SqState {
+    let e0: Vec<Str> = Vec::new();
+    st = h_add_dir(st, hs("/w/fix/unit/d_empty"), e0);
+    st = h_add_file(st, hs("/w/fix/unit/d_hit/sqrequest"), 1, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_hit"), e1);
+    st = h_add_file(st, hs("/w/fix/unit/d_order/sqrequest-linux-x64"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_order/sqrequest-zzz"), 1, 493, false);
+    let e2: Vec<Str> = Vec::new();
+    e2.push(hs("sqrequest-zzz"));
+    e2.push(hs("sqrequest-linux-x64"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_order"), e2);
+    return st;
+}
+
+fn h_dir_state_a2(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/fix/unit/d_sweep/sqrequest-aaa"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_sweep/sqrequest-bbb"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_sweep/sqrequest-ccc"), 1, 493, false);
+    let e3: Vec<Str> = Vec::new();
+    e3.push(hs("sqrequest-ccc"));
+    e3.push(hs("sqrequest-aaa"));
+    e3.push(hs("sqrequest-bbb"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_sweep"), e3);
+    st = h_add_file(st, hs("/w/fix/unit/d_exe/sqrequest.exe"), 1, 493, false);
+    let e4: Vec<Str> = Vec::new();
+    e4.push(hs("sqrequest.exe"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_exe"), e4);
+    return st;
+}
+
+fn h_dir_state_a3(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/fix/unit/d_namedir/sqrequest"), 2, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_namedir/sqrequest-linux-arm64"), 1, 493, false);
+    let e5: Vec<Str> = Vec::new();
+    e5.push(hs("sqrequest"));
+    e5.push(hs("sqrequest-linux-arm64"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_namedir"), e5);
+    return st;
+}
+
+fn h_dir_state_b(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/fix/unit/d_dash/sqrequest-"), 1, 493, false);
+    let e6: Vec<Str> = Vec::new();
+    e6.push(hs("sqrequest-"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_dash"), e6);
+    st = h_add_file(st, hs("/w/fix/unit/d_nexonly/sqrequest"), 1, 420, false);
+    let e7: Vec<Str> = Vec::new();
+    e7.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_nexonly"), e7);
+    st = h_add_file(st, hs("/w/fix/unit/d_nexsweep/sqrequest-zzz"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_nexsweep/sqrequest-aaa"), 1, 384, false);
+    let e8: Vec<Str> = Vec::new();
+    e8.push(hs("sqrequest-zzz"));
+    e8.push(hs("sqrequest-aaa"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_nexsweep"), e8);
+    return st;
+}
+
+fn h_dir_state_c(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/fix/unit/d_file"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_armfirst/sqrequest-linux-arm64"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/unit/d_armfirst/sqrequest-linux-x64"), 1, 493, false);
+    let e9: Vec<Str> = Vec::new();
+    e9.push(hs("sqrequest-linux-arm64"));
+    e9.push(hs("sqrequest-linux-x64"));
+    st = h_add_dir(st, hs("/w/fix/unit/d_armfirst"), e9);
+    st = h_add_file(st, hs("/w/fix/unit/p1/sqrequest-aaa"), 1, 493, false);
+    let e10: Vec<Str> = Vec::new();
+    e10.push(hs("sqrequest-aaa"));
+    st = h_add_dir(st, hs("/w/fix/unit/p1"), e10);
+    st = h_add_file(st, hs("/w/fix/unit/p2/sqrequest"), 1, 493, false);
+    let e11: Vec<Str> = Vec::new();
+    e11.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/unit/p2"), e11);
+    return st;
+}
+
+fn h_dir_state() -> SqState {
+    let st: SqState = h_dir_state_c(h_dir_state_b(h_dir_state_a3(h_dir_state_a2(h_dir_state_a(h_state())))));
+    st = h_add_file(st, hs("./sqrequest"), 1, 493, false);
+    let e12: Vec<Str> = Vec::new();
+    e12.push(hs("sqrequest"));
+    st = h_dot_dir(st, e12);
+    return st;
+}
+
+fn h_finddir_case(st: &SqState, tag: Str, dir: Str) {
+    let out: Str = str_cat(str_cat(hs("finddir|"), tag), hs("|"));
+    out = str_cat(out, h_opt_esc(sq_find_in_dir(st, dir)));
+    h_line(out);
+    out = str_cat(str_cat(hs("findnex|"), tag), hs("|"));
+    out = str_cat(out, h_opt_esc(sq_find_nonexec_in_dir(st, dir)));
+    h_line(out);
+}
+
+fn h_findpath_case(st: SqState, tag: Str, path_has: bool, path: Str) -> SqState {
+    st.env_path_has = path_has;
+    st.env_path = path;
+    let out: Str = str_cat(str_cat(hs("findpath|"), tag), hs("|"));
+    out = str_cat(out, h_opt_esc(sq_find_in_path(&st)));
+    h_line(out);
+    return st;
+}
+
+fn h_dir_units() {
+    let st: SqState = h_dir_state();
+    h_finddir_case(&st, hs("empty"), hs("/w/fix/unit/d_empty"));
+    h_finddir_case(&st, hs("hit"), hs("/w/fix/unit/d_hit"));
+    h_finddir_case(&st, hs("order"), hs("/w/fix/unit/d_order"));
+    h_finddir_case(&st, hs("sweep"), hs("/w/fix/unit/d_sweep"));
+    h_finddir_case(&st, hs("exe"), hs("/w/fix/unit/d_exe"));
+    h_finddir_case(&st, hs("namedir"), hs("/w/fix/unit/d_namedir"));
+    h_finddir_case(&st, hs("dash"), hs("/w/fix/unit/d_dash"));
+    h_finddir_case(&st, hs("nexonly"), hs("/w/fix/unit/d_nexonly"));
+    h_finddir_case(&st, hs("nexsweep"), hs("/w/fix/unit/d_nexsweep"));
+    h_finddir_case(&st, hs("missing"), hs("/w/fix/unit/d_missing"));
+    h_finddir_case(&st, hs("file"), hs("/w/fix/unit/d_file"));
+    h_finddir_case(&st, hs("armfirst"), hs("/w/fix/unit/d_armfirst"));
+    h_finddir_case(&st, hs("trailslash"), hs("/w/fix/unit/d_hit/"));
+    st = h_dir_units_c(h_dir_units_b(st));
+}
+
+fn h_dir_units_b(st: SqState) -> SqState {
+    st = h_findpath_case(st, hs("fp1"), true, hs("/w/fix/unit/p2:/w/fix/unit/p1"));
+    st = h_findpath_case(st, hs("fp2"), true, hs("/w/fix/unit/p1:/w/fix/unit/p2"));
+    st = h_findpath_case(st, hs("fp3"), false, hs(""));
+    st = h_findpath_case(st, hs("fp4"), true, hs(""));
+    return st;
+}
+
+fn h_dir_units_c(st: SqState) -> SqState {
+    st = h_findpath_case(st, hs("fp5"), true, hs("/w/fix/unit/p2/"));
+    st = h_findpath_case(st, hs("fp6"), true, hs("/w/fix/unit/d_missing:/w/fix/unit/p2"));
+    st = h_add_file(st, hs("relbin/sqrequest"), 1, 493, false);
+    let e13: Vec<Str> = Vec::new();
+    e13.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("relbin"), e13);
+    st = h_findpath_case(st, hs("fp7"), true, hs("relbin"));
+    st = h_findpath_case(st, hs("fp8"), true, hs("/w/fix/unit/d_file:/w/fix/unit/p2"));
+    return st;
+}
+
+// ---- stateful scenarios ----
+
+fn h_add_dir_entry(st: SqState, dir: Str, name: Str) -> SqState {
+    let di: i64 = sq_dir_index(&st, dir);
+    if di >= 0 {
+        let de: SqDirEntry = st.dirs[di];
+        sq_push_str(&de.entries, name);
+        st.dirs[di] = de;
+    };
+    return st;
+}
+
+fn h_scen_base() -> SqState {
+    let st: SqState = h_state();
+    let e0: Vec<Str> = Vec::new();
+    st = h_w_dir(st, e0);
+    let e1: Vec<Str> = Vec::new();
+    st = h_cwd_dir(st, e1);
+    let e2: Vec<Str> = Vec::new();
+    st = h_dot_dir(st, e2);
+    return st;
+}
+
+fn h_scen_c1_a() -> SqState {
+    let st: SqState = h_scen_base();
+    st = h_set_path(st, hs("/w/fix/p1:/w/fix/p2"));
+    h_print_sdirs(&st);
+    h_print_msg(&st);
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_msg(&st);
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_lasteng(&st);
+    return st;
+}
+
+fn h_scen_c1_b(st: SqState) -> SqState {
+    st = h_set_tr(st, hs("curl"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_state(&st);
+    st = h_set_tr(st, hs("sqrequest"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_state(&st);
+    st = h_set_tr(st, hs("bun"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    st = h_set_tr(st, hs("sqrequest"));
+    st = h_print_resolve(sq_resolve(st, hs("/usr/bin/curl")), hs("/usr/bin/curl"));
+    h_print_log(&st);
+    return st;
+}
+
+fn h_scen_c1() {
+    let st: SqState = h_scen_c1_b(h_scen_c1_a());
+}
+
+fn h_scen_c2() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_lasteng(&st);
+}
+
+fn h_scen_c3() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest-linux-x64"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest-linux-x64"), 1, 420, false);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c3"), hs("/w/sqrequest-linux-x64"));
+    h_print_state(&st);
+    h_print_msg(&st);
+    h_print_log(&st);
+}
+
+fn h_scen_c4() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/p1/sqrequest-aaa"), 1, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest-aaa"));
+    st = h_add_dir(st, hs("/w/fix/p1"), e1);
+    st = h_add_file(st, hs("/w/fix/p2/sqrequest"), 1, 493, false);
+    let e2: Vec<Str> = Vec::new();
+    e2.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/p2"), e2);
+    st = h_set_path(st, hs("/w/fix/p1:/w/fix/p2"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_lasteng(&st);
+}
+
+fn h_scen_c5() {
+    let st: SqState = h_state();
+    let e0: Vec<Str> = Vec::new();
+    st = h_w_dir(st, e0);
+    st = h_add_file(st, hs("./sqrequest"), 1, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest"));
+    st = h_dot_dir(st, e1);
+    let e2: Vec<Str> = Vec::new();
+    e2.push(hs("sqrequest"));
+    st = h_cwd_dir(st, e2);
+    let e3: Vec<Str> = Vec::new();
+    st = h_add_dir(st, hs("/w/fix/p1"), e3);
+    st = h_set_path(st, hs(":/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+}
+
+fn h_scen_c6() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/env/sq"), 1, 493, false);
+    st = h_set_sq(st, hs("/w/fix/env/sq"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_log(&st);
+}
+
+fn h_scen_c7() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/env/sq"), 1, 384, false);
+    st = h_set_sq(st, hs("/w/fix/env/sq"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c7"), hs("/w/fix/env/sq"));
+    h_print_state(&st);
+}
+
+fn h_scen_c8() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_set_sq(st, hs("/w/fix/nope/sq"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+}
+
+fn h_scen_c9() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/envdir"), 2, 493, false);
+    st = h_set_sq(st, hs("/w/fix/envdir"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_msg(&st);
+}
+
+fn h_scen_c10() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/proc/self/cmdline"), 1, 292, true);
+    st = h_set_sq(st, hs("/proc/self/cmdline"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_msg(&st);
+    h_print_log(&st);
+}
+
+fn h_scen_c11() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/p1/sqrequest"), 1, 420, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/p1"), e1);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c11"), hs("/w/fix/p1/sqrequest"));
+    h_print_state(&st);
+}
+
+fn h_scen_c12() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest-linux-x64"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest-linux-x64"), 1, 420, false);
+    st = h_add_file(st, hs("/w/fix/p1/sqrequest"), 1, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest"));
+    st = h_add_dir(st, hs("/w/fix/p1"), e1);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c12"), hs("/w/sqrequest-linux-x64"));
+    h_print_state(&st);
+}
+
+fn h_scen_c13_a() -> SqState {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st = h_chmod_fact(st, hs("/w/sqrequest"), 420);
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c13"), hs("/w/sqrequest"));
+    h_print_state(&st);
+    st = h_remove_fact(st, hs("/w/sqrequest"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    return st;
+}
+
+fn h_scen_c13_b(st: SqState) -> SqState {
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_add_dir_entry(st, hs("/w"), hs("sqrequest"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st = h_set_path(st, hs("/w/fix/p2"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    return st;
+}
+
+fn h_scen_c13() {
+    let st: SqState = h_scen_c13_b(h_scen_c13_a());
+}
+
+fn h_scen_c14() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/env/sq"), 1, 493, false);
+    st = h_add_file(st, hs("/w/fix/env/sq2"), 1, 493, false);
+    st = h_set_sq(st, hs("/w/fix/env/sq"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st = h_set_sq(st, hs("/w/fix/env/sq2"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    st.env_sqrequest_has = false;
+    st.env_sqrequest = str_empty();
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+}
+
+fn h_scen_c15_a() -> SqState {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 1, 493, false);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_set_tr(st, hs("sqrequest"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_state(&st);
+    st = h_set_tr(st, hs("curl"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    h_print_state(&st);
+    return st;
+}
+
+fn h_scen_c15_b(st: SqState) -> SqState {
+    st.env_transport_has = false;
+    st.env_transport = str_empty();
+    st = h_print_resolve(sq_resolve(st, hs("/opt/curl")), hs("/opt/curl"));
+    st = h_print_resolve(sq_resolve(st, hs("")), hs(""));
+    h_print_lasteng(&st);
+    h_print_log(&st);
+    return st;
+}
+
+fn h_scen_c15() {
+    let st: SqState = h_scen_c15_b(h_scen_c15_a());
+}
+
+fn h_scen_c16() {
+    let st: SqState = h_scen_base();
+    st = h_set_path(st, hs("/w/fix/p1"));
+    h_print_msg(&st);
+    st = h_print_find(sq_find(st));
+    h_print_msg(&st);
+}
+
+fn h_scen_c17() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/p1/sqrequest-zzz"), 2, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest-zzz"));
+    st = h_add_dir(st, hs("/w/fix/p1"), e1);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_log(&st);
+}
+
+fn h_scen_c17b() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/proc/self/cmdline"), 1, 292, true);
+    st = h_add_file(st, hs("/w/fix/p1/sqrequest-zzz"), 2, 493, false);
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("sqrequest-zzz"));
+    st = h_add_dir(st, hs("/w/fix/p1"), e1);
+    st = h_set_sq(st, hs("/proc/self/cmdline"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+    h_print_msg(&st);
+    h_print_log(&st);
+}
+
+fn h_scen_c18() {
+    let st: SqState = h_state();
+    let extra: Vec<Str> = Vec::new();
+    extra.push(hs("sqrequest"));
+    extra.push(hs("sqrequest-linux-arm64"));
+    st = h_w_dir(st, extra);
+    st = h_add_file(st, hs("/w/sqrequest"), 2, 493, false);
+    st = h_add_file(st, hs("/w/sqrequest-linux-arm64"), 1, 493, false);
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_print_find(sq_find(st));
+    h_print_state(&st);
+}
+
+fn h_scen_c19() {
+    let st: SqState = h_scen_base();
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    st = h_set_tr(st, hs("curl"));
+    st = h_print_resolve(sq_resolve(st, hs("curl")), hs("curl"));
+    st = h_print_resolve(sq_resolve(st, hs("/usr/bin/curl")), hs("/usr/bin/curl"));
+    h_print_log(&st);
+}
+
+fn h_scen_c20() {
+    let st: SqState = h_scen_base();
+    st = h_add_file(st, hs("/w/fix/env/sq"), 1, 493, false);
+    st = h_set_sq(st, hs("/w/fix/env/sq"));
+    st = h_set_path(st, hs("/w/fix/p1"));
+    st = h_set_debug(st, true);
+    st = h_print_find(sq_find(st));
+    st = h_chmod_fact(st, hs("/w/fix/env/sq"), 420);
+    st = h_print_find(sq_find(st));
+    h_print_perm(&st, hs("c20"), hs("/w/fix/env/sq"));
+    h_print_state(&st);
+    h_print_log(&st);
+}
+
+fn main() {
+    h_modes();
+    h_pdirs();
+    h_norms();
+    h_stripds();
+    h_prefixes();
+    h_path_helpers();
+    h_exedirs();
+    h_exedirs_all();
+    h_cands();
+    h_missmsgs();
+    h_jescs();
+    h_hjsons();
+    h_rframes();
+    h_frames();
+    h_intopts();
+    h_fs_units();
+    h_tme_units();
+    h_dir_units();
+    h_scen_c1();
+    h_scen_c2();
+    h_scen_c3();
+    h_scen_c4();
+    h_scen_c5();
+    h_scen_c6();
+    h_scen_c7();
+    h_scen_c8();
+    h_scen_c9();
+    h_scen_c10();
+    h_scen_c11();
+    h_scen_c12();
+    h_scen_c13();
+    h_scen_c14();
+    h_scen_c15();
+    h_scen_c16();
+    h_scen_c17();
+    h_scen_c17b();
+    h_scen_c18();
+    h_scen_c19();
+    h_scen_c20();
+}

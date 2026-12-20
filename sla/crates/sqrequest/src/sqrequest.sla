@@ -1,0 +1,1260 @@
+// Sqrequest -- SLA port of lib/sqrequest.ml (transport
+// engine selection, sqrequest discovery, host-mode frame
+// codec; the TLS/HTTP program itself is not in this module).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS.md G1).
+//   - mode -> SqMode enum; engine -> SqEngine enum;
+//     response_frame -> SqFrame struct (kind tag + payload
+//     fields; header list -> Vec<SqHeader>).
+//   - Host surfaces are explicit SqState inputs, threaded
+//     through every call (the module-level refs
+//     last_searched / last_path_dirs / last_nonexecutable /
+//     find_cache / last_engine become SqState fields):
+//       * Unix.stat / Unix.access results -> SqFsEntry fact
+//         table (one entry per path stat would answer for,
+//         carrying the stat-followed kind and perm bits;
+//         executable = regular && perm & 0o111 != 0, the
+//         root access(X_OK) rule the differential runs
+//         under). Paths stat cannot answer for have no
+//         entry. Sys.file_exists = entry present.
+//       * Sys.readdir -> SqDirEntry listings keyed by the
+//         exact directory string the algorithm passes;
+//         has_listing=false models the Sys_error branch
+//         (missing dir / not a directory).
+//       * Unix.chmod -> perm |= 0o111 on the fact entry;
+//         chmod_fails=true models the Unix_error branch
+//         (verified against /proc/self/cmdline, where the
+//         real chmod raises EPERM).
+//       * Sys.getenv_opt OPENCODE_TRANSPORT /
+//         OPENCODE_SQREQUEST / PATH, Unix.readlink
+//         /proc/self/exe, Sys.executable_name, Sys.argv.(0),
+//         Sys.getcwd -> has_* + payload state fields.
+//       * Debug_log.enabled/logf -> debug flag + log_lines
+//         capture of the message bodies (the differential
+//         reads the real log file and compares bodies).
+//       * find_cache_mutex -> no-op: the differential is
+//         single-threaded, where lock/unlock around the
+//         cache read/write is unobservable.
+//   - Json.parse -> jsonm_parse (json crate, the
+//     differential-verified port of lib/json.ml parse,
+//     including duplicate-key dedup).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+enum SqMode {
+    SqModeAuto,
+    SqModeSqrequestOnly,
+    SqModeCurlOnly,
+}
+
+enum SqEngine {
+    SqEngineSqrequest(Str),
+    SqEngineCurl,
+}
+
+struct SqHeader {
+    name: Str,
+    value: Str,
+}
+
+struct SqFrame {
+    kind: i64,
+    id: i64,
+    status: i64,
+    headers: Vec<SqHeader>,
+    len: i64,
+    message: Str,
+    has_code: bool,
+    code: Str,
+}
+
+struct SqOptStr {
+    has: bool,
+    value: Str,
+}
+
+struct SqOptI64 {
+    has: bool,
+    value: i64,
+}
+
+// kind codes mirror the Unix.file_kind classes the
+// original distinguishes: 1 = S_REG, 2 = S_DIR, 3 = other.
+struct SqFsEntry {
+    path: Str,
+    kind: i64,
+    perm: i64,
+    chmod_fails: bool,
+}
+
+struct SqDirEntry {
+    dir: Str,
+    has_listing: bool,
+    entries: Vec<Str>,
+}
+
+struct SqState {
+    files: Vec<SqFsEntry>,
+    dirs: Vec<SqDirEntry>,
+    debug: bool,
+    log_lines: Vec<Str>,
+    env_transport_has: bool,
+    env_transport: Str,
+    env_sqrequest_has: bool,
+    env_sqrequest: Str,
+    env_path_has: bool,
+    env_path: Str,
+    proc_exe_has: bool,
+    proc_exe: Str,
+    executable_name: Str,
+    argv0: Str,
+    cwd: Str,
+    last_searched: Vec<Str>,
+    last_path_dirs: Vec<Str>,
+    last_nonexecutable: Vec<Str>,
+    has_cache: bool,
+    cache_key: Str,
+    cache_has_path: bool,
+    cache_path: Str,
+    has_last_engine: bool,
+    last_engine: SqEngine,
+}
+
+struct SqStateBool {
+    state: SqState,
+    value: bool,
+}
+
+struct SqStateOpt {
+    state: SqState,
+    has: bool,
+    path: Str,
+}
+
+struct SqStateEngine {
+    state: SqState,
+    engine: SqEngine,
+}
+
+fn sq_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sq_i64_str(v: i64) -> Str {
+    if v == 0 { return sq_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg {
+        mag = ((0 - (v + 1)) as u64) + 1;
+    } else {
+        mag = v as u64;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while mag > 0 {
+        digits.push((48 + ((mag % 10) as i64)) as u8);
+        mag = mag / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sq_bool_str(b: bool) -> Str {
+    if b { return sq_s("true"); };
+    return sq_s("false");
+}
+
+fn sq_push_str(v: &Vec<Str>, s: Str) {
+    v.push(s);
+}
+
+fn sq_str_vec_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sq_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.split_on_char: every separator splits, empty
+// segments kept; "" -> [""].
+fn sq_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= s.len {
+        if i == s.len || str_byte(s, i) == byte {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.trim: strips space, tab, newline, carriage
+// return and form feed (0x0c) at both ends.
+fn sq_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn sq_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && sq_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && sq_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn sq_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sq_mode_of_string(has: bool, value: Str) -> SqMode {
+    if !has { return SqMode::SqModeAuto; };
+    let v: Str = sq_lowercase_ascii(sq_trim(value));
+    if str_equal(v, sq_s("sqrequest")) { return SqMode::SqModeSqrequestOnly; };
+    if str_equal(v, sq_s("curl")) { return SqMode::SqModeCurlOnly; };
+    return SqMode::SqModeAuto;
+}
+
+fn sq_mode(st: &SqState) -> SqMode {
+    return sq_mode_of_string(st.env_transport_has, st.env_transport);
+}
+
+fn sq_mode_name(m: SqMode) -> Str {
+    return match m {
+        SqMode::SqModeAuto => { sq_s("auto") },
+        SqMode::SqModeSqrequestOnly => { sq_s("sqrequest") },
+        SqMode::SqModeCurlOnly => { sq_s("curl") }
+    };
+}
+
+fn sq_mode_is(m: SqMode, code: i64) -> bool {
+    return match m {
+        SqMode::SqModeAuto => { code == 0 },
+        SqMode::SqModeSqrequestOnly => { code == 1 },
+        SqMode::SqModeCurlOnly => { code == 2 }
+    };
+}
+
+fn sq_path_dirs_of(has: bool, path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if !has { return out; };
+    let parts: Vec<Str> = sq_split_char(path, 58);
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].len == 0 {
+            out.push(sq_s("."));
+        } else {
+            out.push(parts[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_candidate_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sq_s("sqrequest"));
+    out.push(sq_s("sqrequest-linux-x64"));
+    out.push(sq_s("sqrequest-linux-arm64"));
+    out.push(sq_s("sqrequest-darwin-x64"));
+    out.push(sq_s("sqrequest-darwin-arm64"));
+    out.push(sq_s("sqrequest.exe"));
+    return out;
+}
+
+fn sq_has_prefix(prefix: Str, value: Str) -> bool {
+    if value.len < prefix.len { return false; };
+    return str_equal(str_sub(value, 0, prefix.len), prefix);
+}
+
+// Filename.concat (Unix, OCaml 4.14): empty dir yields the
+// name; a dir ending in '/' concatenates directly; else a
+// '/' is inserted. No absoluteness check on the name.
+fn sq_concat(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 {
+        return str_cat(dir, name);
+    };
+    return str_cat(str_cat(dir, sq_s("/")), name);
+}
+
+// Filename.dirname (Unix, OCaml 4.14): skip trailing
+// slashes, find the last slash, then skip slashes again
+// so "a//b" yields "a" and "//a" yields "/".
+fn sq_dirname_skip(name: Str, p: i64) -> i64 {
+    while p > 0 && str_byte(name, p as u64) == 47 {
+        p = p - 1;
+    }
+    return p;
+}
+
+fn sq_dirname(name: Str) -> Str {
+    let p: i64 = sq_dirname_skip(name, (name.len as i64) - 1);
+    while p >= 0 && str_byte(name, p as u64) != 47 {
+        p = p - 1;
+    }
+    if p < 0 { return sq_s("."); };
+    let q: i64 = sq_dirname_skip(name, p);
+    return str_sub(name, 0, (q + 1) as u64);
+}
+
+fn sq_is_relative(name: Str) -> bool {
+    if name.len == 0 { return true; };
+    return str_byte(name, 0) != 47;
+}
+
+fn sq_normalize_absolute(path: Str) -> Str {
+    let parts: Vec<Str> = sq_split_char(path, 47);
+    let acc: Vec<Str> = Vec::new();
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, sq_s(".")) {
+            // dropped
+        } else if str_equal(part, sq_s("..")) {
+            if n > 0 { n = n - 1; };
+        } else {
+            if n < len(acc) { acc[n] = part; } else { acc.push(part); };
+            n = n + 1;
+        };
+        i = i + 1;
+    }
+    let out: Str = sq_s("/");
+    let j: i64 = 0;
+    while j < n {
+        if j > 0 { out = str_cat(out, sq_s("/")); };
+        out = str_cat(out, acc[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn sq_strip_deleted_suffix(path: Str) -> Str {
+    let suffix: Str = sq_s(" (deleted)");
+    if path.len > suffix.len
+        && str_equal(str_sub(path, path.len - suffix.len, suffix.len), suffix) {
+        return str_sub(path, 0, path.len - suffix.len);
+    };
+    return path;
+}
+
+// String.compare: unsigned-byte lexicographic order.
+fn sq_str_compare(a: Str, b: Str) -> i64 {
+    let i: u64 = 0;
+    while i < a.len && i < b.len {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x - y; };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return -1; };
+    return 1;
+}
+
+fn sq_sort_strs(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && sq_str_compare(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+// ---- host fact accessors ----
+
+fn sq_entry_index(st: &SqState, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(st.files) {
+        if str_equal(st.files[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sq_is_regular_file(st: &SqState, path: Str) -> bool {
+    let idx: i64 = sq_entry_index(st, path);
+    if idx < 0 { return false; };
+    return st.files[idx].kind == 1;
+}
+
+fn sq_file_exists(st: &SqState, path: Str) -> bool {
+    return sq_entry_index(st, path) >= 0;
+}
+
+fn sq_executable(st: &SqState, path: Str) -> bool {
+    let idx: i64 = sq_entry_index(st, path);
+    if idx < 0 { return false; };
+    if st.files[idx].kind != 1 { return false; };
+    return (st.files[idx].perm & 73) != 0;
+}
+
+fn sq_chmod_entry(st: SqState, idx: i64) -> SqState {
+    let e: SqFsEntry = st.files[idx];
+    e.perm = e.perm | 73;
+    st.files[idx] = e;
+    return st;
+}
+
+fn sq_try_make_executable(st: SqState, path: Str) -> SqStateBool {
+    if sq_executable(&st, path) {
+        return SqStateBool { state: st, value: true };
+    };
+    let idx: i64 = sq_entry_index(&st, path);
+    if idx < 0 || st.files[idx].kind != 1 {
+        return SqStateBool { state: st, value: false };
+    };
+    if st.files[idx].chmod_fails {
+        return SqStateBool { state: st, value: false };
+    };
+    st = sq_chmod_entry(st, idx);
+    let ok: bool = sq_executable(&st, path);
+    return SqStateBool { state: st, value: ok };
+}
+
+fn sq_dir_index(st: &SqState, dir: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(st.dirs) {
+        if str_equal(st.dirs[i].dir, dir) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sq_opt_none() -> SqOptStr {
+    return SqOptStr { has: false, value: str_empty() };
+}
+
+fn sq_opt_some(v: Str) -> SqOptStr {
+    return SqOptStr { has: true, value: v };
+}
+
+// List.find_map over candidate_names with the executable
+// probe, then the sorted sqrequest-* readdir sweep.
+fn sq_find_in_dir(st: &SqState, dir: Str) -> SqOptStr {
+    let names: Vec<Str> = sq_candidate_names();
+    let i: i64 = 0;
+    while i < len(names) {
+        let candidate: Str = sq_concat(dir, names[i]);
+        if sq_executable(st, candidate) { return sq_opt_some(candidate); };
+        i = i + 1;
+    }
+    let di: i64 = sq_dir_index(st, dir);
+    if di < 0 || !st.dirs[di].has_listing { return sq_opt_none(); };
+    let entries: Vec<Str> = st.dirs[di].entries;
+    sq_sort_strs(&entries);
+    let j: i64 = 0;
+    while j < len(entries) {
+        if sq_has_prefix(sq_s("sqrequest-"), entries[j]) {
+            let candidate: Str = sq_concat(dir, entries[j]);
+            if sq_executable(st, candidate) { return sq_opt_some(candidate); };
+        };
+        j = j + 1;
+    }
+    return sq_opt_none();
+}
+
+fn sq_find_nonexec_in_dir(st: &SqState, dir: Str) -> SqOptStr {
+    let names: Vec<Str> = sq_candidate_names();
+    let i: i64 = 0;
+    while i < len(names) {
+        let candidate: Str = sq_concat(dir, names[i]);
+        if sq_is_regular_file(st, candidate) && !sq_executable(st, candidate) {
+            return sq_opt_some(candidate);
+        };
+        i = i + 1;
+    }
+    let di: i64 = sq_dir_index(st, dir);
+    if di < 0 || !st.dirs[di].has_listing { return sq_opt_none(); };
+    let entries: Vec<Str> = st.dirs[di].entries;
+    sq_sort_strs(&entries);
+    let j: i64 = 0;
+    while j < len(entries) {
+        if sq_has_prefix(sq_s("sqrequest-"), entries[j]) {
+            let candidate: Str = sq_concat(dir, entries[j]);
+            if sq_is_regular_file(st, candidate) && !sq_executable(st, candidate) {
+                return sq_opt_some(candidate);
+            };
+        };
+        j = j + 1;
+    }
+    return sq_opt_none();
+}
+
+fn sq_find_in_path(st: &SqState) -> SqOptStr {
+    let dirs: Vec<Str> = sq_path_dirs_of(st.env_path_has, st.env_path);
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let r: SqOptStr = sq_find_in_dir(st, dirs[i]);
+        if r.has { return r; };
+        i = i + 1;
+    }
+    return sq_opt_none();
+}
+
+// ---- executable directory resolution ----
+
+fn sq_exe_dir_of(st: &SqState, cwd: Str, path_has: bool, path: Str, name: Str) -> SqOptStr {
+    if name.len == 0 { return sq_opt_none(); };
+    if !sq_is_relative(name) {
+        return sq_opt_some(sq_normalize_absolute(sq_dirname(name)));
+    };
+    if str_contains_byte(name, 47) {
+        return sq_opt_some(sq_normalize_absolute(sq_dirname(sq_concat(cwd, name))));
+    };
+    let dirs: Vec<Str> = sq_path_dirs_of(path_has, path);
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let candidate: Str = sq_concat(dirs[i], name);
+        if sq_is_regular_file(st, candidate) {
+            let base: Str = dirs[i];
+            if sq_is_relative(dirs[i]) { base = sq_concat(cwd, dirs[i]); };
+            return sq_opt_some(sq_normalize_absolute(base));
+        };
+        i = i + 1;
+    }
+    return sq_opt_none();
+}
+
+fn sq_exe_dirs_of(st: &SqState, proc_has: bool, proc_exe: Str, executable_name: Str, argv0: Str, cwd: Str, path_has: bool, path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let names: Vec<Str> = Vec::new();
+    let has_flags: Vec<bool> = Vec::new();
+    if proc_has {
+        names.push(sq_strip_deleted_suffix(proc_exe));
+        has_flags.push(true);
+    } else {
+        names.push(str_empty());
+        has_flags.push(false);
+    };
+    names.push(executable_name);
+    has_flags.push(true);
+    names.push(argv0);
+    has_flags.push(true);
+    let i: i64 = 0;
+    while i < len(names) {
+        if has_flags[i] {
+            let r: SqOptStr = sq_exe_dir_of(st, cwd, path_has, path, names[i]);
+            if r.has && !sq_str_vec_mem(&out, r.value) {
+                out.push(r.value);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_search_dirs(st: &SqState) -> Vec<Str> {
+    return sq_exe_dirs_of(st, st.proc_exe_has, st.proc_exe, st.executable_name, st.argv0, st.cwd, st.env_path_has, st.env_path);
+}
+
+fn sq_candidates_of(dirs: &Vec<Str>) -> Vec<Str> {
+    let names: Vec<Str> = sq_candidate_names();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let j: i64 = 0;
+        while j < len(names) {
+            out.push(sq_concat(dirs[i], names[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_missing_message_of(searched: &Vec<Str>, path_dirs: &Vec<Str>, nonexecutable: &Vec<Str>) -> Str {
+    let out: Str = sq_s("sqrequest not found: free models need the bundled sqrequest program (the free gateway rejects curl with a free usage limit).");
+    if len(searched) > 0 {
+        out = str_cat(out, sq_s(" Searched: "));
+        out = str_cat(out, sq_join(searched, sq_s(", ")));
+        out = str_cat(out, sq_s("."));
+    };
+    if len(path_dirs) > 0 {
+        out = str_cat(out, sq_s(" Also searched PATH directories for sqrequest candidates: "));
+        out = str_cat(out, sq_join(path_dirs, sq_s(":")));
+        out = str_cat(out, sq_s("."));
+    };
+    if len(nonexecutable) > 0 {
+        out = str_cat(out, sq_s(" Found but not executable: "));
+        out = str_cat(out, sq_join(nonexecutable, sq_s(", ")));
+        out = str_cat(out, sq_s(" (run chmod +x on it)."));
+    };
+    out = str_cat(out, sq_s(" Download sqrequest-linux-x64 from the same GitHub release and put it next to the opencode executable (keeping that name is fine), or set OPENCODE_SQREQUEST=/path/to/sqrequest. Set OPENCODE_TRANSPORT=curl to force curl anyway."));
+    return out;
+}
+
+fn sq_searched_for_message(st: &SqState) -> Vec<Str> {
+    if len(st.last_searched) > 0 { return st.last_searched; };
+    let dirs: Vec<Str> = sq_search_dirs(st);
+    return sq_candidates_of(&dirs);
+}
+
+fn sq_missing_message(st: &SqState) -> Str {
+    let searched: Vec<Str> = sq_searched_for_message(st);
+    return sq_missing_message_of(&searched, &st.last_path_dirs, &st.last_nonexecutable);
+}
+
+// ---- discovery ----
+
+fn sq_log(st: SqState, line: Str) -> SqState {
+    if st.debug {
+        sq_push_str(&st.log_lines, line);
+    };
+    return st;
+}
+
+fn sq_note_nonexec(st: SqState, path: Str) -> SqState {
+    if !sq_str_vec_mem(&st.last_nonexecutable, path) {
+        sq_push_str(&st.last_nonexecutable, path);
+    };
+    return st;
+}
+
+fn sq_env_log_line(st: &SqState) -> Str {
+    if st.env_sqrequest_has && st.env_sqrequest.len > 0 {
+        let line: Str = str_cat(sq_s("sqrequest discovery: OPENCODE_SQREQUEST="), st.env_sqrequest);
+        line = str_cat(line, sq_s(" executable="));
+        line = str_cat(line, sq_bool_str(sq_executable(st, st.env_sqrequest)));
+        return line;
+    };
+    return sq_s("sqrequest discovery: OPENCODE_SQREQUEST unset");
+}
+
+fn sq_env_attempt(st: SqState, path: Str) -> SqStateOpt {
+    if sq_executable(&st, path) {
+        return SqStateOpt { state: st, has: true, path: path };
+    };
+    let r: SqStateBool = sq_try_make_executable(st, path);
+    st = r.state;
+    if r.value {
+        return SqStateOpt { state: st, has: true, path: path };
+    };
+    if sq_is_regular_file(&st, path) {
+        st = sq_note_nonexec(st, path);
+    };
+    return SqStateOpt { state: st, has: false, path: str_empty() };
+}
+
+fn sq_find_uncached_env(st: SqState) -> SqStateOpt {
+    if st.debug {
+        st = sq_log(st, sq_env_log_line(&st));
+    };
+    if st.env_sqrequest_has && st.env_sqrequest.len > 0 {
+        return sq_env_attempt(st, st.env_sqrequest);
+    };
+    return SqStateOpt { state: st, has: false, path: str_empty() };
+}
+
+fn sq_find_uncached_log_candidates(st: SqState) -> SqState {
+    let i: i64 = 0;
+    while i < len(st.last_searched) {
+        let candidate: Str = st.last_searched[i];
+        let line: Str = str_cat(sq_s("sqrequest candidate "), candidate);
+        line = str_cat(line, sq_s(" exists="));
+        line = str_cat(line, sq_bool_str(sq_file_exists(&st, candidate)));
+        line = str_cat(line, sq_s(" executable="));
+        line = str_cat(line, sq_bool_str(sq_executable(&st, candidate)));
+        st = sq_log(st, line);
+        i = i + 1;
+    }
+    return st;
+}
+
+fn sq_find_uncached_chmod_pass(st: SqState, dirs: &Vec<Str>, path_dirs: &Vec<Str>) -> SqStateOpt {
+    let nonexec_candidates: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let r: SqOptStr = sq_find_nonexec_in_dir(&st, dirs[i]);
+        if r.has { nonexec_candidates.push(r.value); };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(path_dirs) {
+        let r: SqOptStr = sq_find_nonexec_in_dir(&st, path_dirs[j]);
+        if r.has { nonexec_candidates.push(r.value); };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(nonexec_candidates) {
+        st = sq_note_nonexec(st, nonexec_candidates[k]);
+        k = k + 1;
+    }
+    return sq_chmod_try_all(st, &nonexec_candidates);
+}
+
+fn sq_chmod_try_all(st: SqState, candidates: &Vec<Str>) -> SqStateOpt {
+    let m: i64 = 0;
+    while m < len(candidates) {
+        let r: SqStateBool = sq_try_make_executable(st, candidates[m]);
+        st = r.state;
+        if r.value {
+            if st.debug {
+                st = sq_log(st, str_cat(str_cat(sq_s("sqrequest discovery: selected "), candidates[m]), sq_s(" (chmod +x)")));
+            };
+            return SqStateOpt { state: st, has: true, path: candidates[m] };
+        };
+        m = m + 1;
+    }
+    if st.debug {
+        st = sq_log(st, sq_s("sqrequest discovery: not found (env, exe dir candidates, PATH all missed)"));
+    };
+    return SqStateOpt { state: st, has: false, path: str_empty() };
+}
+
+fn sq_find_setup(st: SqState, dirs: &Vec<Str>, path_dirs: Vec<Str>) -> SqState {
+    st.last_searched = sq_candidates_of(dirs);
+    st.last_path_dirs = path_dirs;
+    let empty: Vec<Str> = Vec::new();
+    st.last_nonexecutable = empty;
+    return st;
+}
+
+fn sq_find_first_pass(st: &SqState, dirs: &Vec<Str>) -> SqOptStr {
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let r: SqOptStr = sq_find_in_dir(st, dirs[i]);
+        if r.has { return r; };
+        i = i + 1;
+    }
+    return sq_find_in_path(st);
+}
+
+fn sq_found_env(st: SqState, path: Str) -> SqStateOpt {
+    if st.debug {
+        st = sq_log(st, str_cat(str_cat(sq_s("sqrequest discovery: selected "), path), sq_s(" (env)")));
+    };
+    return SqStateOpt { state: st, has: true, path: path };
+}
+
+fn sq_found_plain(st: SqState, path: Str) -> SqStateOpt {
+    if st.debug {
+        st = sq_log(st, str_cat(sq_s("sqrequest discovery: selected "), path));
+    };
+    return SqStateOpt { state: st, has: true, path: path };
+}
+
+fn sq_find_uncached(st: SqState) -> SqStateOpt {
+    let dirs: Vec<Str> = sq_search_dirs(&st);
+    let path_dirs: Vec<Str> = sq_path_dirs_of(st.env_path_has, st.env_path);
+    st = sq_find_setup(st, &dirs, path_dirs);
+    let env_r: SqStateOpt = sq_find_uncached_env(st);
+    st = env_r.state;
+    if env_r.has {
+        return sq_found_env(st, env_r.path);
+    };
+    if st.debug {
+        st = sq_find_uncached_log_candidates(st);
+    };
+    let found: SqOptStr = sq_find_first_pass(&st, &dirs);
+    if found.has {
+        return sq_found_plain(st, found.value);
+    };
+    return sq_find_uncached_chmod_pass(st, &dirs, &path_dirs);
+}
+
+fn sq_nul_str() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(0 as u8);
+    return str_from_vec(v);
+}
+
+fn sq_find_key(st: &SqState) -> Str {
+    let a: Str = str_empty();
+    if st.env_sqrequest_has { a = st.env_sqrequest; };
+    let b: Str = str_empty();
+    if st.env_path_has { b = st.env_path; };
+    let key: Str = str_cat(a, sq_nul_str());
+    key = str_cat(key, b);
+    key = str_cat(key, sq_nul_str());
+    key = str_cat(key, st.argv0);
+    return key;
+}
+
+fn sq_find(st: SqState) -> SqStateOpt {
+    let key: Str = sq_find_key(&st);
+    if st.has_cache && st.cache_has_path && str_equal(st.cache_key, key)
+        && sq_executable(&st, st.cache_path) {
+        let cached_path: Str = st.cache_path;
+        return SqStateOpt { state: st, has: true, path: cached_path };
+    };
+    let r: SqStateOpt = sq_find_uncached(st);
+    st = r.state;
+    st.has_cache = true;
+    st.cache_key = key;
+    st.cache_has_path = r.has;
+    st.cache_path = r.path;
+    return SqStateOpt { state: st, has: r.has, path: r.path };
+}
+
+fn sq_engine_name(e: SqEngine) -> Str {
+    return match e {
+        SqEngine::SqEngineSqrequest(p) => { sq_s("sqrequest") },
+        SqEngine::SqEngineCurl => { sq_s("curl") }
+    };
+}
+
+fn sq_engine_curl(st: SqState) -> SqStateEngine {
+    return SqStateEngine { state: st, engine: SqEngine::SqEngineCurl };
+}
+
+fn sq_engine_sq(st: SqState, path: Str) -> SqStateEngine {
+    return SqStateEngine { state: st, engine: SqEngine::SqEngineSqrequest(path) };
+}
+
+fn sq_resolve_pick(st: SqState, curl_path: Str) -> SqStateEngine {
+    if !str_equal(curl_path, sq_s("curl")) {
+        return sq_engine_curl(st);
+    };
+    let m: SqMode = sq_mode(&st);
+    if sq_mode_is(m, 2) {
+        return sq_engine_curl(st);
+    };
+    let r: SqStateOpt = sq_find(st);
+    st = r.state;
+    if r.has {
+        return sq_engine_sq(st, r.path);
+    };
+    if sq_mode_is(m, 1) {
+        return sq_engine_sq(st, sq_s("sqrequest"));
+    };
+    return sq_engine_curl(st);
+}
+
+fn sq_resolve_log_suffix(st: &SqState, curl_path: Str, engine: SqEngine) -> Str {
+    return match engine {
+        SqEngine::SqEngineSqrequest(p) => { str_cat(sq_s(" sqrequest="), p) },
+        SqEngine::SqEngineCurl => {
+            if !str_equal(curl_path, sq_s("curl")) {
+                sq_s(" reason=custom curl_path pins curl")
+            } else if sq_mode_is(sq_mode(st), 2) {
+                sq_s(" reason=OPENCODE_TRANSPORT=curl")
+            } else {
+                sq_s(" reason=sqrequest not found, curl fallback")
+            }
+        }
+    };
+}
+
+fn sq_resolve(st: SqState, curl_path: Str) -> SqStateEngine {
+    let r: SqStateEngine = sq_resolve_pick(st, curl_path);
+    st = r.state;
+    st.has_last_engine = true;
+    st.last_engine = r.engine;
+    if st.debug {
+        let line: Str = str_cat(sq_s("transport selected="), sq_engine_name(r.engine));
+        line = str_cat(line, sq_s(" mode="));
+        line = str_cat(line, sq_mode_name(sq_mode(&st)));
+        line = str_cat(line, sq_s(" curl_path="));
+        line = str_cat(line, curl_path);
+        line = str_cat(line, sq_resolve_log_suffix(&st, curl_path, r.engine));
+        st = sq_log(st, line);
+    };
+    return SqStateEngine { state: st, engine: r.engine };
+}
+
+// ---- host-mode frame codec (pure) ----
+
+fn sq_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn sq_char_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn sq_json_escape(value: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < value.len {
+        let c: i64 = str_byte(value, i);
+        if c == 34 {
+            out = str_cat(out, sq_s("\\\""));
+        } else if c == 92 {
+            out = str_cat(out, sq_s("\\\\"));
+        } else if c == 10 {
+            out = str_cat(out, sq_s("\\n"));
+        } else if c == 13 {
+            out = str_cat(out, sq_s("\\r"));
+        } else if c == 9 {
+            out = str_cat(out, sq_s("\\t"));
+        } else if c < 32 {
+            let u: Vec<u8> = Vec::new();
+            u.push(92 as u8);
+            u.push(117 as u8);
+            u.push(48 as u8);
+            u.push(48 as u8);
+            u.push(sq_hex_digit(c >> 4));
+            u.push(sq_hex_digit(c & 15));
+            out = str_cat(out, str_from_vec(u));
+        } else {
+            out = str_cat(out, sq_char_str(c));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_headers_json(headers: &Vec<SqHeader>) -> Str {
+    let out: Str = str_empty();
+    let first: bool = true;
+    let i: i64 = 0;
+    while i < len(headers) {
+        if headers[i].value.len > 0 {
+            if !first { out = str_cat(out, sq_s(",")); };
+            out = str_cat(out, sq_s("\""));
+            out = str_cat(out, sq_json_escape(headers[i].name));
+            out = str_cat(out, sq_s("\":\""));
+            out = str_cat(out, sq_json_escape(headers[i].value));
+            out = str_cat(out, sq_s("\""));
+            first = false;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_request_frame(id: i64, url: Str, method: Str, headers: &Vec<SqHeader>, body: Str) -> Str {
+    let out: Str = sq_s("{\"id\":");
+    out = str_cat(out, sq_i64_str(id));
+    out = str_cat(out, sq_s(",\"url\":\""));
+    out = str_cat(out, sq_json_escape(url));
+    out = str_cat(out, sq_s("\",\"method\":\""));
+    out = str_cat(out, sq_json_escape(method));
+    out = str_cat(out, sq_s("\",\"headers\":{"));
+    out = str_cat(out, sq_headers_json(headers));
+    out = str_cat(out, sq_s("},\"body_len\":"));
+    out = str_cat(out, sq_i64_str(body.len as i64));
+    out = str_cat(out, sq_s("}\n"));
+    out = str_cat(out, body);
+    return out;
+}
+
+fn sq_cancel_frame(id: i64) -> Str {
+    let out: Str = sq_s("{\"id\":");
+    out = str_cat(out, sq_i64_str(id));
+    out = str_cat(out, sq_s(",\"cancel\":true}\n"));
+    return out;
+}
+
+// int_of_string_opt (OCaml 4.14, 63-bit int): optional
+// sign; 0x/0o/0b bases; underscores allowed after the
+// first digit (including trailing); decimal overflow
+// against max_int/min_int rejects; non-decimal
+// magnitudes up to 2^63-1 wrap into the 63-bit signed
+// range.
+fn sq_digit_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 122 { return c - 87; };
+    if c >= 65 && c <= 90 { return c - 55; };
+    return -1;
+}
+
+struct SqIntScan {
+    neg: bool,
+    base: u64,
+    pos: u64,
+    ok: bool,
+}
+
+fn sq_int_scan_prefix(s: Str) -> SqIntScan {
+    let neg: bool = false;
+    let pos: u64 = 0;
+    if s.len > 0 && str_byte(s, 0) == 43 {
+        pos = 1;
+    } else if s.len > 0 && str_byte(s, 0) == 45 {
+        neg = true;
+        pos = 1;
+    };
+    let base: u64 = 10;
+    if pos + 1 < s.len && str_byte(s, pos) == 48 {
+        let c: i64 = str_byte(s, pos + 1);
+        if c == 120 || c == 88 {
+            base = 16;
+            pos = pos + 2;
+        } else if c == 111 || c == 79 {
+            base = 8;
+            pos = pos + 2;
+        } else if c == 98 || c == 66 {
+            base = 2;
+            pos = pos + 2;
+        };
+    };
+    return SqIntScan { neg: neg, base: base, pos: pos, ok: true };
+}
+
+fn sq_int_finish_decimal(neg: bool, mag: u64) -> SqOptI64 {
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    if mag > limit {
+        return SqOptI64 { has: false, value: 0 };
+    };
+    if neg {
+        return SqOptI64 { has: true, value: 0 - (mag as i64) };
+    };
+    return SqOptI64 { has: true, value: mag as i64 };
+}
+
+fn sq_two63() -> u64 {
+    return 4611686018427387904 * 2;
+}
+
+fn sq_int_finish_wrapped(neg: bool, mag: u64) -> SqOptI64 {
+    if mag > 9223372036854775807 {
+        return SqOptI64 { has: false, value: 0 };
+    };
+    let r: u64 = mag;
+    if neg && mag > 0 {
+        r = sq_two63() - mag;
+    };
+    if r < 4611686018427387904 {
+        return SqOptI64 { has: true, value: r as i64 };
+    };
+    return SqOptI64 { has: true, value: 0 - ((sq_two63() - r) as i64) };
+}
+
+fn sq_int_of_string_opt(s: Str) -> SqOptI64 {
+    let scan: SqIntScan = sq_int_scan_prefix(s);
+    let pos: u64 = scan.pos;
+    if pos >= s.len {
+        return SqOptI64 { has: false, value: 0 };
+    };
+    let first: i64 = sq_digit_val(str_byte(s, pos));
+    if first < 0 || (first as u64) >= scan.base {
+        return SqOptI64 { has: false, value: 0 };
+    };
+    let mag: u64 = 0;
+    let overflow: bool = false;
+    let i: u64 = pos;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = sq_digit_val(c);
+            if d < 0 || (d as u64) >= scan.base {
+                return SqOptI64 { has: false, value: 0 };
+            };
+            if !overflow {
+                if mag > (18446744073709551615 - (d as u64)) / scan.base {
+                    overflow = true;
+                } else {
+                    mag = mag * scan.base + (d as u64);
+                };
+            };
+            i = i + 1;
+        };
+    }
+    if overflow {
+        return SqOptI64 { has: false, value: 0 };
+    };
+    if scan.base == 10 {
+        return sq_int_finish_decimal(scan.neg, mag);
+    };
+    return sq_int_finish_wrapped(scan.neg, mag);
+}
+
+fn sq_frame_none() -> SqFrame {
+    let headers: Vec<SqHeader> = Vec::new();
+    return SqFrame {
+        kind: 0,
+        id: 0,
+        status: 0,
+        headers: headers,
+        len: 0,
+        message: str_empty(),
+        has_code: false,
+        code: str_empty(),
+    };
+}
+
+fn sq_frame_int_field(fields: &Vec<JsonTField>, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return match fields[i].value {
+                JsonT::JNumber(n) => {
+                    let r: SqOptI64 = sq_int_of_string_opt(n);
+                    if r.has { r.value } else { 0 }
+                },
+                _ => { 0 }
+            };
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn sq_frame_string_field(fields: &Vec<JsonTField>, name: Str) -> SqOptStr {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return match fields[i].value {
+                JsonT::JString(s) => { sq_opt_some(s) },
+                _ => { sq_opt_none() }
+            };
+        };
+        i = i + 1;
+    }
+    return sq_opt_none();
+}
+
+fn sq_frame_headers_from_array(pairs: &Vec<JsonT>) -> Vec<SqHeader> {
+    let out: Vec<SqHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let pair: Vec<JsonT> = match pairs[i] {
+            JsonT::JArray(items) => { items },
+            _ => { Vec::new() }
+        };
+        if len(pair) == 2 {
+            let name: SqOptStr = match pair[0] {
+                JsonT::JString(s) => { sq_opt_some(s) },
+                _ => { sq_opt_none() }
+            };
+            let value: SqOptStr = match pair[1] {
+                JsonT::JString(s) => { sq_opt_some(s) },
+                _ => { sq_opt_none() }
+            };
+            if name.has && value.has {
+                out.push(SqHeader { name: name.value, value: value.value });
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_frame_headers_from_object(pairs: &Vec<JsonTField>) -> Vec<SqHeader> {
+    let out: Vec<SqHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let value: SqOptStr = match pairs[i].value {
+            JsonT::JString(s) => { sq_opt_some(s) },
+            _ => { sq_opt_none() }
+        };
+        if value.has {
+            out.push(SqHeader { name: pairs[i].key, value: value.value });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sq_frame_headers(fields: &Vec<JsonTField>) -> Vec<SqHeader> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sq_s("headers")) {
+            return match fields[i].value {
+                JsonT::JArray(pairs) => { sq_frame_headers_from_array(&pairs) },
+                JsonT::JObject(pairs) => { sq_frame_headers_from_object(&pairs) },
+                _ => { Vec::new() }
+            };
+        };
+        i = i + 1;
+    }
+    let out: Vec<SqHeader> = Vec::new();
+    return out;
+}
+
+struct SqParsedObject {
+    is_object: bool,
+    fields: Vec<JsonTField>,
+}
+
+fn sq_parsed_object(parsed: Option<JsonT>) -> SqParsedObject {
+    return match parsed {
+        Option::Some(v) => {
+            match v {
+                JsonT::JObject(fs) => { SqParsedObject { is_object: true, fields: fs } },
+                _ => { SqParsedObject { is_object: false, fields: Vec::new() } }
+            }
+        },
+        Option::None => { SqParsedObject { is_object: false, fields: Vec::new() } }
+    };
+}
+
+fn sq_parse_response_frame(line: Str) -> SqFrame {
+    let obj: SqParsedObject = sq_parsed_object(jsonm_parse(line));
+    if !obj.is_object { return sq_frame_none(); };
+    let fields: Vec<JsonTField> = obj.fields;
+    let id: i64 = sq_frame_int_field(&fields, sq_s("id"));
+    let ty: SqOptStr = sq_frame_string_field(&fields, sq_s("type"));
+    if !ty.has { return sq_frame_none(); };
+    if str_equal(ty.value, sq_s("head")) {
+        let f: SqFrame = sq_frame_none();
+        f.kind = 1;
+        f.id = id;
+        f.status = sq_frame_int_field(&fields, sq_s("status"));
+        f.headers = sq_frame_headers(&fields);
+        return f;
+    };
+    if str_equal(ty.value, sq_s("chunk")) {
+        let f: SqFrame = sq_frame_none();
+        f.kind = 2;
+        f.id = id;
+        f.len = sq_frame_int_field(&fields, sq_s("len"));
+        return f;
+    };
+    if str_equal(ty.value, sq_s("end")) {
+        let f: SqFrame = sq_frame_none();
+        f.kind = 3;
+        f.id = id;
+        return f;
+    };
+    if str_equal(ty.value, sq_s("error")) {
+        let f: SqFrame = sq_frame_none();
+        f.kind = 4;
+        f.id = id;
+        let msg: SqOptStr = sq_frame_string_field(&fields, sq_s("message"));
+        if msg.has { f.message = msg.value; };
+        let code: SqOptStr = sq_frame_string_field(&fields, sq_s("code"));
+        f.has_code = code.has;
+        f.code = code.value;
+        return f;
+    };
+    return sq_frame_none();
+}

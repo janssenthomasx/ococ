@@ -133,4 +133,5 @@ members = [
     "tool_cd_classify",
     "server_sse",
     "ai_freeform",
+    "sqrequest",
 ]
