@@ -229,4 +229,5 @@ members = [
     "provider_transport",
     "tui_notty",
     "tui_dialog",
+    "service",
 ]

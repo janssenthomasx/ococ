@@ -1,0 +1,2200 @@
+// Differential harness for service: mirrors
+// service_oracle.ml (real lib/service.ml against the scripted
+// Host world) case for case against SvcWorld.
+@import "../src/service.sla";
+
+fn h_print(label: Str, value: Str) {
+    str_println(svc_cat3(label, svc_s("="), svc_esc(value)));
+}
+
+fn p(label: string, value: Str) {
+    h_print(svc_s(label), value);
+}
+
+fn pi(label: string, value: i64) {
+    p(label, svc_int_str(value));
+}
+
+fn pi_s(label: Str, value: i64) {
+    h_print(label, svc_int_str(value));
+}
+
+fn pb(label: string, value: bool) {
+    p(label, svc_bool_str(value));
+}
+
+fn pn(prefix: string, i: i64, value: Str) {
+    h_print(svc_cat(svc_s(prefix), svc_int_str(i)), value);
+}
+
+fn show_opt(v: Option<Str>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(x) => { return svc_cat(svc_s("some:"), x); }
+    };
+}
+
+fn show_opt_int(v: Option<i64>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(x) => { return svc_cat(svc_s("some:"), svc_int_str(x)); }
+    };
+}
+
+fn show_opt_bool(v: Option<bool>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(x) => { return svc_cat(svc_s("some:"), svc_bool_str(x)); }
+    };
+}
+
+fn show_strs(xs: Vec<Str>) -> Str {
+    let out: Str = svc_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, svc_s("|")); };
+        out = str_cat(out, xs[i]);
+        i = i + 1;
+    }
+    return str_cat(out, svc_s("]"));
+}
+
+fn show_opt_strs(v: Option<Vec<Str>>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(xs) => { return svc_cat(svc_s("some:"), show_strs(xs)); }
+    };
+}
+
+fn show_pairs(xs: Vec<SvcPair>) -> Str {
+    let out: Str = svc_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, svc_s(";")); };
+        out = str_cat(out, xs[i].k);
+        out = str_cat(out, svc_s("="));
+        out = str_cat(out, xs[i].v);
+        i = i + 1;
+    }
+    return str_cat(out, svc_s("]"));
+}
+
+fn show_opt_pairs(v: Option<Vec<SvcPair>>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(xs) => { return svc_cat(svc_s("some:"), show_pairs(xs)); }
+    };
+}
+
+fn show_config(c: SvcConfig) -> Str {
+    let out: Str = svc_s("disabled=");
+    out = str_cat(out, show_opt_bool(c.disabled));
+    out = str_cat(out, svc_s(" route="));
+    out = str_cat(out, show_opt(c.remote_route));
+    out = str_cat(out, svc_s(" accepted="));
+    out = str_cat(out, svc_bool_str(c.remote_accepted));
+    out = str_cat(out, svc_s(" hostname="));
+    out = str_cat(out, show_opt(c.hostname));
+    out = str_cat(out, svc_s(" port="));
+    out = str_cat(out, show_opt_int(c.port));
+    out = str_cat(out, svc_s(" password="));
+    out = str_cat(out, show_opt(c.password));
+    out = str_cat(out, svc_s(" cors="));
+    out = str_cat(out, show_opt_strs(c.cors));
+    out = str_cat(out, svc_s(" env="));
+    out = str_cat(out, show_opt_pairs(c.env));
+    return out;
+}
+
+fn show_config_json_result(r: SvcConfigJsonRes) -> Str {
+    if r.ok {
+        return svc_cat3(svc_cat(svc_s("ok:"), show_config(r.config)), svc_s(" legacy="), show_opt_bool(r.legacy));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn show_config_result(r: SvcConfigRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), show_config(r.config));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn show_str_result(r: SvcStrRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), r.value);
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn show_unit_result(r: SvcUnitRes) -> Str {
+    if r.ok { return svc_s("ok:unit"); };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn show_info(i: SvcInfo) -> Str {
+    let out: Str = svc_s("id=");
+    out = str_cat(out, show_opt(i.id));
+    out = str_cat(out, svc_s(" version="));
+    out = str_cat(out, show_opt(i.version));
+    out = str_cat(out, svc_s(" url="));
+    out = str_cat(out, i.url);
+    out = str_cat(out, svc_s(" pid="));
+    out = str_cat(out, svc_int_str(i.pid));
+    out = str_cat(out, svc_s(" password="));
+    out = str_cat(out, show_opt(i.password));
+    return out;
+}
+
+fn show_info_opt(v: Option<SvcInfo>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(i) => { return svc_cat(svc_s("some:"), show_info(i)); }
+    };
+}
+
+fn show_endpoint(e: SvcEndpoint) -> Str {
+    return svc_cat3(svc_cat(svc_s("url="), e.url), svc_s(" password="), show_opt(e.password));
+}
+
+fn show_endpoint_opt(v: Option<SvcEndpoint>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(e) => { return svc_cat(svc_s("some:"), show_endpoint(e)); }
+    };
+}
+
+fn show_state(state: i64) -> Str {
+    if state == 0 { return svc_s("ready"); };
+    if state == 2 { return svc_s("failed"); };
+    return svc_s("waiting");
+}
+
+fn show_probed(f: SvcProbed) -> Str {
+    let out: Str = svc_s("info=[");
+    out = str_cat(out, show_info(f.info));
+    out = str_cat(out, svc_s("] endpoint=["));
+    out = str_cat(out, show_endpoint(f.endpoint));
+    out = str_cat(out, svc_s("] version="));
+    out = str_cat(out, show_opt(f.version));
+    out = str_cat(out, svc_s(" state="));
+    out = str_cat(out, show_state(f.state));
+    out = str_cat(out, svc_s(" compatible="));
+    out = str_cat(out, svc_bool_str(f.compatible));
+    return out;
+}
+
+fn show_probed_opt(v: Option<SvcProbed>) -> Str {
+    match v {
+        None => { return svc_s("none"); },
+        Some(f) => { return svc_cat(svc_s("some:"), show_probed(f)); }
+    };
+}
+
+fn show_decision(d: SvcDecision) -> Str {
+    if d.kind == 0 { return svc_s("reuse"); };
+    if d.kind == 1 { return svc_s("wait"); };
+    if d.kind == 2 { return svc_s("replace-handoff"); };
+    if d.kind == 3 { return svc_s("replace-clear"); };
+    return svc_cat(svc_s("fail:"), d.message);
+}
+
+fn show_endpoint_result(r: SvcEndpointRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), show_endpoint(r.endpoint));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn h_guard(w: &SvcWorld, label: string, shown: Str) {
+    if w.sbools[0] {
+        p(label, svc_cat(svc_s("raise:"), w.sstrs[0]));
+        svc_clear_raise(w);
+    } else {
+        p(label, shown);
+    };
+}
+
+fn svc_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = svc_min_i(svc_len(a), svc_len(b));
+    let i: i64 = 0;
+    while i < n {
+        if svc_byte(a, i) != svc_byte(b, i) {
+            return svc_byte(a, i) - svc_byte(b, i);
+        };
+        i = i + 1;
+    }
+    return svc_len(a) - svc_len(b);
+}
+
+fn dump(w: &SvcWorld, label: string) {
+    let base: Str = svc_s(label);
+    pi_s(svc_cat(base, svc_s(".logcount")), len(w.sfields[0]));
+    let i: i64 = 0;
+    while i < len(w.sfields[0]) {
+        h_print(svc_cat3(base, svc_s(".log"), svc_int_str(i)), w.sfields[0][i]);
+        i = i + 1;
+    }
+    let idxs: Vec<i64> = Vec::new();
+    i = 0;
+    while i < len(w.sfields[1]) {
+        if w.ifields[0][i] >= 0 {
+            idxs.push(i);
+        };
+        i = i + 1;
+    }
+    let a: i64 = 0;
+    while a < len(idxs) {
+        let b: i64 = a + 1;
+        while b < len(idxs) {
+            if svc_str_cmp(w.sfields[1][idxs[b]], w.sfields[1][idxs[a]]) < 0 || (svc_str_cmp(w.sfields[1][idxs[b]], w.sfields[1][idxs[a]]) == 0 && idxs[b] > idxs[a]) {
+                let tmp: i64 = idxs[a];
+                idxs[a] = idxs[b];
+                idxs[b] = tmp;
+            };
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    pi_s(svc_cat(base, svc_s(".fscount")), len(idxs));
+    i = 0;
+    while i < len(idxs) {
+        let e: i64 = idxs[i];
+        let line: Str = w.sfields[1][e];
+        line = str_cat(line, svc_s(" kind="));
+        line = str_cat(line, svc_int_str(w.ifields[0][e]));
+        line = str_cat(line, svc_s(" mode="));
+        line = str_cat(line, svc_oct3(w.ifields[1][e]));
+        line = str_cat(line, svc_s(" "));
+        line = str_cat(line, svc_int_str(svc_len(w.sfields[2][e])));
+        line = str_cat(line, svc_s(":"));
+        line = str_cat(line, svc_esc(w.sfields[2][e]));
+        h_print(svc_cat3(base, svc_s(".fs"), svc_int_str(i)), line);
+        i = i + 1;
+    }
+    pi_s(svc_cat(base, svc_s(".clock")), w.scalars[0]);
+}
+
+fn h_reset(w: &SvcWorld, seed: i64) {
+    svc_w_reset(&w, seed, 4242, svc_s("/state"), svc_s("/config"));
+    svc_w_add_dir(&w, svc_s("/state"));
+    svc_w_add_dir(&w, svc_s("/config"));
+}
+
+fn h_paths() -> SvcPaths {
+    return SvcPaths { state: svc_s("/state"), config: svc_s("/config") };
+}
+
+fn h_timing_fast() -> SvcTiming {
+    return SvcTiming {
+        poll_interval_ms: 5, request_timeout_ms: 100, spawn_delay_ms: 50,
+        max_spawn_delay_ms: 400, promise_timeout_ms: 2000,
+        stop_poll_interval_ms: 10, stop_poll_attempts: 5,
+    };
+}
+
+fn h_info(id: Option<Str>, version: Option<Str>, password: Option<Str>, url: string, pid: i64) -> SvcInfo {
+    return SvcInfo { id: id, version: version, url: svc_s(url), pid: pid, password: password };
+}
+
+fn h_some(s: string) -> Option<Str> {
+    return Some(svc_s(s));
+}
+
+fn h_info_json(id: Option<Str>, version: Option<Str>, password: Option<Str>, url: string, pid: i64) -> Str {
+    return json_t_to_string(svc_info_to_json(h_info(id, version, password, url, pid)));
+}
+
+fn h_api_info_body(version: string, pid: i64) -> Str {
+    let out: Str = svc_s("{\"version\":\"");
+    out = str_cat(out, svc_s(version));
+    out = str_cat(out, svc_s("\",\"pid\":"));
+    out = str_cat(out, svc_int_str(pid));
+    out = str_cat(out, svc_s("}"));
+    return out;
+}
+
+fn h_raw_response(status: i64, body: Str) -> Str {
+    let out: Str = svc_s("HTTP/1.1 ");
+    out = str_cat(out, svc_int_str(status));
+    out = str_cat(out, svc_s(" X\r\ncontent-type: application/json\r\n\r\n"));
+    out = str_cat(out, body);
+    return out;
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(svc_s(a));
+    return out;
+}
+
+
+fn h_cmd_standalone() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(svc_s("opencode"));
+    v.push(svc_s("serve"));
+    return v;
+}
+
+fn h_cmd_service() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(svc_s("opencode"));
+    v.push(svc_s("serve"));
+    v.push(svc_s("--service"));
+    return v;
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = h_strs1(a);
+    out.push(svc_s(b));
+    return out;
+}
+
+fn h_pair(k: string, v: string) -> SvcPair {
+    return SvcPair { k: svc_s(k), v: svc_s(v) };
+}
+
+fn h_pairs1(k: string, v: string) -> Vec<SvcPair> {
+    let out: Vec<SvcPair> = Vec::new();
+    out.push(h_pair(k, v));
+    return out;
+}
+
+fn main() {
+    main_a();
+    main_d();
+    main_e();
+    main_h();
+    main_j();
+    main_l();
+    main_o();
+    main_p();
+    main_q();
+    main_q2();
+    main_w();
+    main_y();
+    main_z();
+    main_z1();
+    main_z2();
+}
+
+fn main_a() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 1);
+    pb("a.startswith1", svc_starts_with(svc_s("ab"), svc_s("abc")));
+    pb("a.startswith2", svc_starts_with(svc_s("abc"), svc_s("ab")));
+    pb("a.startswith3", svc_starts_with(svc_s(""), svc_s("x")));
+    pb("a.startswith4", svc_starts_with(svc_s(""), svc_s("")));
+    pb("a.endswith1", svc_ends_with(svc_s("bc"), svc_s("abc")));
+    pb("a.endswith2", svc_ends_with(svc_s("abc"), svc_s("bc")));
+    pb("a.endswith3", svc_ends_with(svc_s(""), svc_s("x")));
+    p("a.trim1", svc_trim(svc_s("  hi\t")));
+    p("a.trim2", svc_trim(svc_s("\t hi \r")));
+    p("a.trim3", svc_trim(svc_s("\n hi \n")));
+    p("a.trim4", svc_trim(svc_s("   ")));
+    p("a.trim5", svc_trim(svc_s("")));
+    p("a.trim6", svc_trim(svc_s("a b")));
+    p("a.trim7", svc_trim(svc_s("\r\rx\r")));
+    dump(&w, "a");
+
+    h_reset(&w, 1);
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("/state/a/b/c"));
+    h_guard(&w, "a.mkdir1", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("/state/a/b/c"));
+    h_guard(&w, "a.mkdir2", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s(""));
+    h_guard(&w, "a.mkdir3", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("."));
+    h_guard(&w, "a.mkdir4", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("/"));
+    h_guard(&w, "a.mkdir5", svc_s("unit"));
+    svc_w_add_file(&w, svc_s("/state/file.txt"), svc_s("data"), 420);
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("/state/file.txt/sub"));
+    h_guard(&w, "a.mkdir6", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("relative/path"));
+    h_guard(&w, "a.mkdir7", svc_s("unit"));
+    svc_w_add_fs_error(&w, svc_s("mkdir"), svc_s("/state/denied"), svc_s("EACCES"));
+    svc_clear_raise(&w);
+    svc_mkdir_p(&w, svc_s("/state/denied"));
+    h_guard(&w, "a.mkdir8", svc_s("unit"));
+    p("a.read1", show_opt(svc_read_file(&w, svc_s("/state/file.txt"))));
+    p("a.read2", show_opt(svc_read_file(&w, svc_s("/state/missing"))));
+    p("a.read3", show_opt(svc_read_file(&w, svc_s("/state"))));
+    svc_w_add_fs_error(&w, svc_s("read"), svc_s("/state/file.txt"), svc_s("EACCES"));
+    p("a.read4", show_opt(svc_read_file(&w, svc_s("/state/file.txt"))));
+    svc_clear_raise(&w);
+    svc_write_file_atomic(&w, svc_s("/state/x/y.txt"), svc_s("hello"));
+    h_guard(&w, "a.write1", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_write_file_atomic(&w, svc_s("/state/x/y.txt"), svc_s("second"));
+    h_guard(&w, "a.write2", svc_s("unit"));
+    svc_w_add_fs_error(&w, svc_s("openfile"), svc_s("/state/x/y.txt.4242.tmp"), svc_s("ENOSPC"));
+    svc_clear_raise(&w);
+    svc_write_file_atomic(&w, svc_s("/state/x/y.txt"), svc_s("third"));
+    h_guard(&w, "a.write3", svc_s("unit"));
+    svc_w_add_fs_error(&w, svc_s("rename"), svc_s("/state/x/y.txt.4242.tmp"), svc_s("EACCES"));
+    svc_clear_raise(&w);
+    svc_write_file_atomic(&w, svc_s("/state/x/y.txt"), svc_s("fourth"));
+    h_guard(&w, "a.write4", svc_s("unit"));
+    svc_w_add_fs_error(&w, svc_s("fchmod"), svc_s("/state/x/y.txt.4242.tmp"), svc_s("EPERM"));
+    svc_clear_raise(&w);
+    svc_write_file_atomic(&w, svc_s("/state/x/y.txt"), svc_s("fifth"));
+    h_guard(&w, "a.write5", svc_s("unit"));
+    dump(&w, "a2");
+
+    h_reset(&w, 1);
+    let b64_cases: Vec<Str> = Vec::new();
+    b64_cases.push(svc_s(""));
+    b64_cases.push(svc_s("f"));
+    b64_cases.push(svc_s("fo"));
+    b64_cases.push(svc_s("foo"));
+    b64_cases.push(svc_s("foob"));
+    b64_cases.push(svc_s("fooba"));
+    b64_cases.push(svc_s("foobar"));
+    b64_cases.push(svc_bytes3(255, 254, 253));
+    b64_cases.push(svc_bytes3(0, 1, 2));
+    b64_cases.push(svc_s("opencode:pw"));
+    let bi: i64 = 0;
+    while bi < len(b64_cases) {
+        pn("b.b64.", bi, svc_base64_encode(b64_cases[bi]));
+        pn("b.b64url.", bi, svc_base64url_encode(b64_cases[bi]));
+        bi = bi + 1;
+    }
+    let all_bytes: Str = svc_all_bytes();
+    p("b.b64.all", svc_base64_encode(all_bytes));
+    p("b.b64url.all", svc_base64url_encode(all_bytes));
+    p("b.password1", svc_random_password(&w));
+    p("b.route1", svc_random_route(&w));
+    p("b.uuid1", svc_random_uuid(&w));
+    p("b.password2", svc_random_password(&w));
+    dump(&w, "b");
+    h_reset(&w, 200);
+    p("b.uuid2", svc_random_uuid(&w));
+    p("b.route2", svc_random_route(&w));
+    p("b.password3", svc_random_password(&w));
+    dump(&w, "b2");
+    let sha_cases: Vec<Str> = Vec::new();
+    sha_cases.push(svc_s(""));
+    sha_cases.push(svc_s("abc"));
+    sha_cases.push(svc_s("local"));
+    sha_cases.push(svc_s("latest"));
+    sha_cases.push(svc_s("feat/x"));
+    sha_cases.push(svc_repeat(97, 55));
+    sha_cases.push(svc_repeat(97, 56));
+    sha_cases.push(svc_repeat(97, 64));
+    sha_cases.push(svc_repeat(97, 119));
+    sha_cases.push(svc_repeat(97, 120));
+    sha_cases.push(svc_repeat(97, 128));
+    sha_cases.push(svc_s("The quick brown fox jumps over the lazy dog"));
+    let si: i64 = 0;
+    while si < len(sha_cases) {
+        pn("b.sha1.", si, svc_sha1_hex(sha_cases[si]));
+        si = si + 1;
+    }
+
+    let channels: Vec<Str> = Vec::new();
+    channels.push(svc_s("latest"));
+    channels.push(svc_s("dev"));
+    channels.push(svc_s("beta"));
+    channels.push(svc_s("next"));
+    channels.push(svc_s("local"));
+    channels.push(svc_s(""));
+    channels.push(svc_s("feat/x"));
+    channels.push(svc_s("a b.c_d-e"));
+    channels.push(svc_s("UPPER"));
+    channels.push(svc_s("v1.2.3"));
+    channels.push(svc_s("a/b/c"));
+    channels.push(svc_cat(svc_s("caf"), svc_bytes2(195, 169)));
+    channels.push(svc_s("x"));
+    let ci: i64 = 0;
+    while ci < len(channels) {
+        pn("c.filename.", ci, svc_filename(channels[ci]));
+        pn("c.legacy.", ci, show_opt(svc_legacy_filename(channels[ci])));
+        pi_s(svc_cat(svc_s("c.port."), svc_int_str(ci)), svc_channel_port(channels[ci]));
+        pi_s(svc_cat(svc_s("c.defport."), svc_int_str(ci)), svc_default_port(channels[ci], svc_s("linux")));
+        pi_s(svc_cat(svc_s("c.winport."), svc_int_str(ci)), svc_default_port(channels[ci], svc_s("win32")));
+        ci = ci + 1;
+    }
+    p("c.filename.default", svc_filename(svc_default_channel()));
+    p("c.regfile", svc_registration_file(h_paths(), svc_default_channel()));
+    p("c.regfile.beta", svc_registration_file(h_paths(), svc_s("beta")));
+    p("c.cfgfile", svc_config_file(h_paths(), svc_s("feat/x")));
+    p("c.default_channel", svc_default_channel());
+    dump(&w, "c");
+}
+
+fn main_d() {
+    let w: SvcWorld = svc_w_make();
+    let full_config: SvcConfig = SvcConfig {
+        disabled: Some(true), remote_route: Some(svc_s("abc123")), remote_accepted: true,
+        hostname: Some(svc_s("0.0.0.0")), port: Some(8080), password: Some(svc_s("secret")),
+        cors: Some(h_strs2("https://a.example", "http://b.example:3000")),
+        env: Some(h_pairs2("K1", "V1", "K2", "V 2")),
+    };
+    p("d.tojson.full", json_t_to_string(svc_config_to_json(full_config)));
+    p("d.tojson.full.pretty", json_t_to_string_pretty(svc_config_to_json(full_config)));
+    p("d.tojson.empty", json_t_to_string(svc_config_to_json(svc_empty_config())));
+    let accepted_only: SvcConfig = svc_empty_config();
+    accepted_only.remote_accepted = true;
+    p("d.tojson.accepted_only", json_t_to_string(svc_config_to_json(accepted_only)));
+    let empty_lists: SvcConfig = svc_empty_config();
+    empty_lists.cors = Some(Vec::new());
+    empty_lists.env = Some(Vec::new());
+    p("d.tojson.empty_lists", json_t_to_string(svc_config_to_json(empty_lists)));
+    p("d.keys", show_strs(svc_config_keys()));
+    let cfg_cases: Vec<Str> = Vec::new();
+    cfg_cases.push(svc_s("{}"));
+    cfg_cases.push(svc_s("{\"disabled\":true}"));
+    cfg_cases.push(svc_s("{\"disabled\":\"yes\"}"));
+    cfg_cases.push(svc_s("{\"disabled\":null}"));
+    cfg_cases.push(svc_s("{\"remoteAccepted\":true}"));
+    cfg_cases.push(svc_s("{\"remoteAccepted\":false}"));
+    cfg_cases.push(svc_s("{\"remoteAccepted\":\"true\"}"));
+    cfg_cases.push(svc_s("{\"hostname\":\"h\"}"));
+    cfg_cases.push(svc_s("{\"hostname\":5}"));
+    cfg_cases.push(svc_s("{\"password\":\"pw\"}"));
+    cfg_cases.push(svc_s("{\"password\":true}"));
+    cfg_cases.push(svc_s("{\"port\":1}"));
+    cfg_cases.push(svc_s("{\"port\":65535}"));
+    cfg_cases.push(svc_s("{\"port\":0}"));
+    cfg_cases.push(svc_s("{\"port\":65536}"));
+    cfg_cases.push(svc_s("{\"port\":-1}"));
+    cfg_cases.push(svc_s("{\"port\":1.5}"));
+    cfg_cases.push(svc_s("{\"port\":\"12\"}"));
+    cfg_cases.push(svc_s("{\"port\":1e2}"));
+    cfg_cases.push(svc_s("{\"port\":true}"));
+    cfg_cases.push(svc_s("{\"port\":9007199254740993}"));
+    cfg_cases.push(svc_s("{\"cors\":[]}"));
+    cfg_cases.push(svc_s("{\"cors\":[\"a\",\"b\"]}"));
+    cfg_cases.push(svc_s("{\"cors\":[\"a\",5]}"));
+    cfg_cases.push(svc_s("{\"cors\":\"a\"}"));
+    cfg_cases.push(svc_s("{\"env\":{}}"));
+    cfg_cases.push(svc_s("{\"env\":{\"A\":\"1\",\"B\":\"2\"}}"));
+    cfg_cases.push(svc_s("{\"env\":{\"A\":5}}"));
+    cfg_cases.push(svc_s("{\"env\":[]}"));
+    cfg_cases.push(svc_s("{\"remote\":true}"));
+    cfg_cases.push(svc_s("{\"remote\":false}"));
+    cfg_cases.push(svc_s("{\"remote\":{\"route\":\"r1\"}}"));
+    cfg_cases.push(svc_s("{\"remote\":{}}"));
+    cfg_cases.push(svc_s("{\"remote\":{\"route\":5}}"));
+    cfg_cases.push(svc_s("{\"remote\":\"x\"}"));
+    cfg_cases.push(svc_s("{\"remote\":null}"));
+    cfg_cases.push(svc_s("{\"unknown\":[1,2],\"port\":80}"));
+    cfg_cases.push(svc_s("{\"port\":80,\"port\":81}"));
+    cfg_cases.push(svc_s("[]"));
+    cfg_cases.push(svc_s("5"));
+    cfg_cases.push(svc_s("\"str\""));
+    cfg_cases.push(svc_s("null"));
+    cfg_cases.push(svc_s("{\"disabled\":true,\"remote\":{\"route\":\"r\"},\"hostname\":\"h\",\"port\":9,\"password\":\"p\",\"cors\":[\"c\"],\"env\":{\"E\":\"v\"}}"));
+    cfg_cases.push(svc_s("{\"remoteAccepted\":true,\"remote\":true}"));
+    let di: i64 = 0;
+    while di < len(cfg_cases) {
+        pn("d.ofjson.", di, show_config_json_result(h_parse_config(cfg_cases[di])));
+        di = di + 1;
+    }
+    p("d.roundtrip", show_config_json_result(svc_config_of_json(svc_config_to_json(full_config))));
+    p("d.roundtrip.empty", show_config_json_result(svc_config_of_json(svc_config_to_json(svc_empty_config()))));
+
+}
+
+fn main_e() {
+    let w: SvcWorld = svc_w_make();
+    let full_config: SvcConfig = SvcConfig {
+        disabled: Some(true), remote_route: Some(svc_s("abc123")), remote_accepted: true,
+        hostname: Some(svc_s("0.0.0.0")), port: Some(8080), password: Some(svc_s("secret")),
+        cors: Some(h_strs2("https://a.example", "http://b.example:3000")),
+        env: Some(h_pairs2("K1", "V1", "K2", "V 2")),
+    };
+    h_reset(&w, 7);
+    p("e.read.missing", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_clear_raise(&w);
+    svc_write_config(&w, h_paths(), svc_default_channel(), full_config);
+    h_guard(&w, "e.write", svc_s("unit"));
+    p("e.read.back", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("not json {"), 384);
+    p("e.read.badjson", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s(""), 384);
+    p("e.read.empty", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{"), 384);
+    p("e.read.brace", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"a\":}"), 384);
+    p("e.read.novalue", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"a\" 1}"), 384);
+    p("e.read.nocolon", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("tru"), 384);
+    p("e.read.tru", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("\"abc"), 384);
+    p("e.read.untermstr", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("01"), 384);
+    p("e.read.leadingzero", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"a\":\"b\\q\"}"), 384);
+    p("e.read.badescape", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_cat3(svc_s("{\"a\":\"b"), svc_byte_str(1), svc_s("\"}")), 384);
+    p("e.read.ctrl", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("/* comment"), 384);
+    p("e.read.untermcomment", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":80,}"), 384);
+    p("e.read.trailingcomma", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("// c\n{\"port\":81} /* x */"), 384);
+    p("e.read.comments", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":\"x\"}"), 384);
+    p("e.read.badfield", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("[1,2]"), 384);
+    p("e.read.array", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"remote\":true,\"port\":90}"), 384);
+    p("e.read.legacy_true", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    p("e.read.legacy_true.again", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"remote\":false}"), 384);
+    p("e.read.legacy_false", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_cat3(svc_repeat(91, 513), svc_s("1"), svc_repeat(93, 513)), 384);
+    p("e.read.deep", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_cat3(svc_repeat(91, 512), svc_s("1"), svc_repeat(93, 512)), 384);
+    p("e.read.deep512", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_cat(svc_bytes3(239, 187, 191), svc_s("{\"port\":82}")), 384);
+    p("e.read.bom", show_config_result(svc_read_config(&w, h_paths(), svc_default_channel())));
+    svc_w_add_file(&w, svc_s("/config/service-beta.json"), svc_s("{\"port\":83}"), 384);
+    p("e.read.beta", show_config_result(svc_read_config(&w, h_paths(), svc_s("beta"))));
+    p("e.readfile.direct", show_config_result(svc_read_config_file(&w, svc_s("/config/service.json"))));
+    svc_clear_raise(&w);
+    svc_write_config_file(&w, svc_s("/config/direct.json"), full_config);
+    h_guard(&w, "e.writefile.direct", svc_s("unit"));
+    dump(&w, "e");
+
+    p("e.proccess_env.none", show_pairs(svc_process_env(svc_empty_config())));
+    let env_cfg: SvcConfig = svc_empty_config();
+    let env_pairs: Vec<SvcPair> = Vec::new();
+    env_pairs.push(h_pair("XDG_STATE_HOME", "/x"));
+    env_pairs.push(h_pair("A", "1"));
+    env_pairs.push(h_pair("XDG_STATE_HOME", "/y"));
+    env_cfg.env = Some(env_pairs);
+    p("e.process_env.filter", show_pairs(svc_process_env(env_cfg)));
+    h_reset(&w, 11);
+    p("e.password.gen", show_str_result(svc_config_password(&w, h_paths(), svc_default_channel(), None)));
+    p("e.password.again", show_str_result(svc_config_password(&w, h_paths(), svc_default_channel(), None)));
+    p("e.password.set", show_str_result(svc_config_password(&w, h_paths(), svc_default_channel(), Some(svc_s("chosen")))));
+    p("e.password.read", show_str_result(svc_config_password(&w, h_paths(), svc_default_channel(), None)));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":\"bad\"}"), 384);
+    p("e.password.badcfg", show_str_result(svc_config_password(&w, h_paths(), svc_default_channel(), None)));
+    dump(&w, "e2");
+
+    let info1: SvcInfo = h_info(h_some("id-1"), h_some("1.2.3"), h_some("pw"), "http://127.0.0.1:4096", 777);
+    let info2: SvcInfo = h_info(None, None, None, "http://127.0.0.1:4096", 777);
+    p("g.info.json1", json_t_to_string(svc_info_to_json(info1)));
+    p("g.info.json2", json_t_to_string(svc_info_to_json(info2)));
+    let info_cases: Vec<Str> = Vec::new();
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":5}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":0}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":-3}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":5.0}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":5.5}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\",\"pid\":\"5\"}"));
+    info_cases.push(svc_s("{\"pid\":5}"));
+    info_cases.push(svc_s("{\"url\":\"http://h:1\"}"));
+    info_cases.push(svc_s("{\"url\":5,\"pid\":5}"));
+    info_cases.push(svc_s("{\"id\":\"i\",\"version\":\"v\",\"url\":\"u\",\"pid\":9,\"password\":\"p\",\"extra\":true}"));
+    info_cases.push(svc_s("{\"id\":5,\"version\":true,\"url\":\"u\",\"pid\":9,\"password\":null}"));
+    info_cases.push(svc_s("[]"));
+    info_cases.push(svc_s("\"x\""));
+    info_cases.push(svc_s("{\"url\":\"u\",\"pid\":9007199254740993}"));
+    let gi: i64 = 0;
+    while gi < len(info_cases) {
+        pn("g.info.ofjson.", gi, show_info_opt(h_parse_info(info_cases[gi])));
+        gi = gi + 1;
+    }
+    p("g.endpoint", show_endpoint(svc_endpoint_of_info(info1)));
+    pb("g.same1", svc_same_info(info1, info1));
+    let info1_other_pw: SvcInfo = info1;
+    info1_other_pw.password = Some(svc_s("other"));
+    pb("g.same2", svc_same_info(info1, info1_other_pw));
+    let info1_pid: SvcInfo = info1;
+    info1_pid.pid = 778;
+    pb("g.same3", svc_same_info(info1, info1_pid));
+    let info1_noid: SvcInfo = info1;
+    info1_noid.id = None;
+    pb("g.same4", svc_same_info(info1, info1_noid));
+    pb("g.owns1", svc_owns_info(info1, info1));
+    pb("g.owns2", svc_owns_info(info1, info1_other_pw));
+    let info1_nopw: SvcInfo = info1;
+    info1_nopw.password = None;
+    pb("g.owns3", svc_owns_info(info1, info1_nopw));
+    p("g.auth.none", show_pairs(svc_auth_headers(SvcEndpoint { url: svc_s("u"), password: None })));
+    p("g.auth.some", show_pairs(svc_auth_headers(SvcEndpoint { url: svc_s("u"), password: Some(svc_s("pw")) })));
+    p("g.auth.unicode", show_pairs(svc_auth_headers(SvcEndpoint { url: svc_s("u"), password: Some(svc_cat(svc_s("p"), svc_cat(svc_bytes2(195, 164), svc_s("ss")))) })));
+    h_reset(&w, 3);
+    p("g.readinfo.missing", show_info_opt(svc_read_info(&w, svc_s("/state/service.json"))));
+    svc_w_add_file(&w, svc_s("/state/service.json"), svc_s("garbage"), 384);
+    p("g.readinfo.corrupt", show_info_opt(svc_read_info(&w, svc_s("/state/service.json"))));
+    svc_w_add_file(&w, svc_s("/state/service.json"), svc_s("{\"url\":\"u\",\"pid\":0}"), 384);
+    p("g.readinfo.badpid", show_info_opt(svc_read_info(&w, svc_s("/state/service.json"))));
+    svc_clear_raise(&w);
+    svc_write_info(&w, svc_s("/state/service.json"), info1);
+    h_guard(&w, "g.writeinfo.id", svc_s("unit"));
+    p("g.readinfo.back", show_info_opt(svc_read_info(&w, svc_s("/state/service.json"))));
+    svc_clear_raise(&w);
+    svc_write_info(&w, svc_s("/state/service.json"), info2);
+    h_guard(&w, "g.writeinfo.noid", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_write_info(&w, svc_s("/state/deep/dir/service.json"), info1);
+    h_guard(&w, "g.writeinfo.nested", svc_s("unit"));
+    svc_w_add_fs_error(&w, svc_s("openfile"), svc_s("/state/service.json.id-1.tmp"), svc_s("EACCES"));
+    svc_clear_raise(&w);
+    svc_write_info(&w, svc_s("/state/service.json"), info1);
+    h_guard(&w, "g.writeinfo.fail", svc_s("unit"));
+    dump(&w, "g");
+}
+
+fn main_h() {
+    let w: SvcWorld = svc_w_make();
+    let url_cases: Vec<Str> = Vec::new();
+    url_cases.push(svc_s("http://127.0.0.1:4096"));
+    url_cases.push(svc_s("http://127.0.0.1:4096/api"));
+    url_cases.push(svc_s("http://localhost"));
+    url_cases.push(svc_s("http://localhost:80/"));
+    url_cases.push(svc_s("http://[::1]:8080/x"));
+    url_cases.push(svc_s("http://[::1]"));
+    url_cases.push(svc_s("http://[::1]x"));
+    url_cases.push(svc_s("http://[::1"));
+    url_cases.push(svc_s("https://example.com"));
+    url_cases.push(svc_s("HTTP://example.com"));
+    url_cases.push(svc_s("http://"));
+    url_cases.push(svc_s("http://:80"));
+    url_cases.push(svc_s("http://h:0"));
+    url_cases.push(svc_s("http://h:65536"));
+    url_cases.push(svc_s("http://h:65535"));
+    url_cases.push(svc_s("http://h:abc"));
+    url_cases.push(svc_s("http://h:"));
+    url_cases.push(svc_s("http://u@h:80/"));
+    url_cases.push(svc_s("http://h:80:90"));
+    url_cases.push(svc_s("http://h/path:80"));
+    url_cases.push(svc_s("ftp://h"));
+    url_cases.push(svc_s("http://h:00080"));
+    url_cases.push(svc_s("http://h:+80"));
+    url_cases.push(svc_s("http://h:0x50"));
+    let hi: i64 = 0;
+    while hi < len(url_cases) {
+        let parsed_url: SvcHttpUrl = svc_parse_http_url(url_cases[hi]);
+        let shown: Str = svc_s("none");
+        if parsed_url.has {
+            shown = svc_s("some:");
+            shown = str_cat(shown, parsed_url.host);
+            shown = str_cat(shown, svc_s("|"));
+            shown = str_cat(shown, svc_int_str(parsed_url.port));
+            shown = str_cat(shown, svc_s("|"));
+            shown = str_cat(shown, parsed_url.path);
+        };
+        pn("h.parse.", hi, shown);
+        hi = hi + 1;
+    }
+
+    h_reset(&w, 5);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("{\"ok\":true}")), 3, false);
+    p("h.get.ok", show_http(svc_http_get(&w, 2000, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4097, h_raw_response(404, svc_s("nope")), 4096, false);
+    p("h.get.404", show_http(svc_http_get(&w, 500, svc_s("http://127.0.0.1:4097/base"), h_pairs1("authorization", "Basic eA=="), svc_s("/api/info"))));
+    p("h.get.down", show_http(svc_http_get(&w, 300, svc_s("http://127.0.0.1:4999"), Vec::new(), svc_s("/api/info"))));
+    p("h.get.dns", show_http(svc_http_get(&w, 300, svc_s("http://no-such-host.invalid:80"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 1, svc_s("ECONNREFUSED"), svc_s(""), 4096, false);
+    p("h.get.connect_timeout", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 3, svc_s("ECONNRESET"), svc_s(""), 4096, false);
+    p("h.get.connect_raise", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 4, svc_s("ECONNREFUSED"), h_raw_response(201, svc_s("made")), 2, false);
+    p("h.get.immediate", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), svc_s("garbage-no-status"), 4096, false);
+    p("h.get.garbage", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), svc_s(""), 4096, false);
+    p("h.get.empty", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), svc_s("HTTP/1.1 200 OK\n\nbody-no-crlf"), 4096, false);
+    p("h.get.lfonly", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), svc_s("HTTP/1.1 abc X\r\n\r\nbody"), 4096, false);
+    p("h.get.badcode", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), svc_s("HTTP/1.1 200"), 4096, false);
+    p("h.get.nolf", show_http(svc_http_get(&w, 250, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_sock(&w, 0, svc_s("ECONNREFUSED"), h_raw_response(200, svc_s("partial")), 3, true);
+    p("h.get.stall", show_http(svc_http_get(&w, 120, svc_s("http://127.0.0.1:4096"), Vec::new(), svc_s("/api/info"))));
+    p("h.get.badurl", show_http(svc_http_get(&w, 100, svc_s("gopher://x"), Vec::new(), svc_s("/api/info"))));
+    dump(&w, "h");
+
+    h_reset(&w, 5);
+    svc_w_push_https_ok(&w, h_raw_response(200, svc_s("{\"v\":1}")));
+    p("h.https.ok", show_http(svc_http_get(&w, 2000, svc_s("https://example.com"), h_pairs1("x-a", "1"), svc_s("/api/info"))));
+    svc_w_push_https_ok(&w, svc_s("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nbody"));
+    svc_clear_raise(&w);
+    let https_interim: SvcHttpRes = svc_http_get(&w, 1500, svc_s("https://example.com/"), Vec::new(), svc_s("/api/info"));
+    h_guard(&w, "h.https.interim", show_http(https_interim));
+    svc_w_push_https_ok(&w, svc_cat3(svc_s("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nx-pad: "), svc_repeat(120, 30), svc_s("\r\n\r\nBODY")));
+    svc_clear_raise(&w);
+    let https_interim_long: SvcHttpRes = svc_http_get(&w, 1500, svc_s("https://example.com/"), Vec::new(), svc_s("/api/info"));
+    h_guard(&w, "h.https.interim_long", show_http(https_interim_long));
+    svc_w_push_https_ok(&w, svc_s("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 404 X\r\n\r\nnf"));
+    svc_clear_raise(&w);
+    let https_connect: SvcHttpRes = svc_http_get(&w, 999, svc_s("https://example.com"), Vec::new(), svc_s("/api/info"));
+    h_guard(&w, "h.https.connect", show_http(https_connect));
+    svc_w_push_https_ok(&w, svc_cat3(svc_s("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 404 X\r\nx-pad: "), svc_repeat(121, 40), svc_s("\r\n\r\nNF")));
+    svc_clear_raise(&w);
+    let https_connect_long: SvcHttpRes = svc_http_get(&w, 999, svc_s("https://example.com"), Vec::new(), svc_s("/api/info"));
+    h_guard(&w, "h.https.connect_long", show_http(https_connect_long));
+    svc_w_push_https_err(&w, svc_s("boom"));
+    p("h.https.err", show_http(svc_http_get(&w, 0, svc_s("https://example.com"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_https_ok(&w, svc_s("no head at all"));
+    p("h.https.nohead", show_http(svc_http_get(&w, 100, svc_s("https://example.com"), Vec::new(), svc_s("/api/info"))));
+    svc_w_push_https_ok(&w, svc_s("HTTP/1.1 200 OK\nx-a: b\n\nlfbody"));
+    p("h.https.lf", show_http(svc_http_get(&w, 100, svc_s("https://example.com"), Vec::new(), svc_s("/api/info"))));
+    dump(&w, "h2");
+
+    h_reset(&w, 9);
+}
+
+fn main_j() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 13);
+    let probe_info: SvcInfo = h_info(h_some("i1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.probe.ready", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(201, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.probe.201", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(301, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.probe.301", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(500, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.probe.500", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(199, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.probe.199", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(404, svc_s("not here")), 4096, false);
+    p("j.probe.404", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("2.0", 777)), 4096, false);
+    p("j.probe.version_mismatch", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    let probe_noversion: SvcInfo = probe_info;
+    probe_noversion.version = None;
+    p("j.probe.version_none_info", show_probed_opt(svc_probe(&w, 2000, probe_noversion)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 778)), 4096, false);
+    p("j.probe.pid_mismatch", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 0)), 4096, false);
+    let probe_pid0: SvcInfo = probe_info;
+    probe_pid0.pid = 0;
+    p("j.probe.pid0", show_probed_opt(svc_probe(&w, 2000, probe_pid0)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("{\"version\":\"1.0\",\"pid\":-1}")), 4096, false);
+    p("j.probe.pidneg", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("{\"version\":\"1.0\",\"pid\":777.0}")), 4096, false);
+    p("j.probe.pidfloat", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("{\"pid\":777}")), 4096, false);
+    p("j.probe.noversion", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("{\"version\":\"1.0\"}")), 4096, false);
+    p("j.probe.nopid", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, svc_s("not json")), 4096, false);
+    p("j.probe.badjson", show_probed_opt(svc_probe(&w, 2000, probe_info)));
+    let probe_down: SvcInfo = probe_info;
+    probe_down.url = svc_s("http://127.0.0.1:4999");
+    p("j.probe.down", show_probed_opt(svc_probe(&w, 2000, probe_down)));
+    pb("j.matches.none", svc_matches_version(Some(svc_s("1.0")), None));
+    pb("j.matches.eq", svc_matches_version(Some(svc_s("1.0")), Some(svc_s("1.0"))));
+    pb("j.matches.ne", svc_matches_version(Some(svc_s("1.0")), Some(svc_s("2.0"))));
+    pb("j.matches.noversion", svc_matches_version(None, Some(svc_s("1.0"))));
+    dump(&w, "j");
+
+    h_reset(&w, 9);
+    let reg_text: Str = h_info_json(h_some("i1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), reg_text, 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.discover.ok", show_endpoint_opt(svc_discover(&w, None, None)));
+    p("j.discover.version_ok", show_endpoint_opt(svc_discover(&w, None, Some(svc_s("1.0")))));
+    p("j.discover.version_bad", show_endpoint_opt(svc_discover(&w, None, Some(svc_s("2.0")))));
+    p("j.incumbent.ok", show_incumbent(svc_incumbent(&w, None, None, svc_s("http://127.0.0.1:4096"))));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(301, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.discover.waiting", show_endpoint_opt(svc_discover(&w, None, None)));
+    p("j.incumbent.waiting", show_incumbent(svc_incumbent(&w, None, None, svc_s("http://127.0.0.1:4096"))));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(500, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.incumbent.failed", show_incumbent(svc_incumbent(&w, None, None, svc_s("http://127.0.0.1:4096"))));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(404, svc_s("x")), 4096, false);
+    p("j.incumbent.incompatible", show_incumbent(svc_incumbent(&w, None, None, svc_s("http://127.0.0.1:4096"))));
+    p("j.incumbent.other_url", show_incumbent(svc_incumbent(&w, None, None, svc_s("http://127.0.0.1:4999"))));
+    svc_w_add_file(&w, svc_s("/custom/reg.json"), reg_text, 384);
+    svc_w_add_dir(&w, svc_s("/custom"));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("j.discover.file", show_endpoint_opt(svc_discover(&w, Some(svc_s("/custom/reg.json")), None)));
+    p("j.discover.missing_file", show_endpoint_opt(svc_discover(&w, Some(svc_s("/custom/nope.json")), None)));
+    dump(&w, "j2");
+
+    p("j.decide.reuse", show_decision(svc_decide(h_probed(probe_info, 0, true, Some(svc_s("1.0"))), None)));
+    p("j.decide.wait", show_decision(svc_decide(h_probed(probe_info, 1, true, Some(svc_s("1.0"))), None)));
+    p("j.decide.failed", show_decision(svc_decide(h_probed(probe_info, 2, true, Some(svc_s("1.0"))), None)));
+    p("j.decide.incompatible", show_decision(svc_decide(h_probed(probe_info, 0, false, Some(svc_s("1.0"))), None)));
+    p("j.decide.mismatch_ready", show_decision(svc_decide(h_probed(probe_info, 0, true, Some(svc_s("1.0"))), Some(svc_s("2.0")))));
+    p("j.decide.mismatch_waiting", show_decision(svc_decide(h_probed(probe_info, 1, true, Some(svc_s("1.0"))), Some(svc_s("2.0")))));
+    p("j.decide.mismatch_failed", show_decision(svc_decide(h_probed(probe_info, 2, true, Some(svc_s("1.0"))), Some(svc_s("2.0")))));
+    p("j.decide.mismatch_incompatible", show_decision(svc_decide(h_probed(probe_info, 0, false, Some(svc_s("1.0"))), Some(svc_s("2.0")))));
+    p("j.decide.noversion_required", show_decision(svc_decide(h_probed(probe_info, 0, true, None), Some(svc_s("2.0")))));
+}
+
+fn main_l() {
+    let w: SvcWorld = svc_w_make();
+    pi("l.deadline", 10000);
+    pi("l.flush", 1500);
+    let timing0: SvcTiming = svc_default_timing();
+    pi("l.timing.poll", timing0.poll_interval_ms);
+    pi("l.timing.request", timing0.request_timeout_ms);
+    pi("l.timing.spawn", timing0.spawn_delay_ms);
+    pi("l.timing.maxspawn", timing0.max_spawn_delay_ms);
+    pi("l.timing.promise", timing0.promise_timeout_ms);
+    pi("l.timing.stoppoll", timing0.stop_poll_interval_ms);
+    pi("l.timing.stopattempts", timing0.stop_poll_attempts);
+    h_reset(&w, 13);
+    svc_clear_raise(&w);
+    svc_sleep_ms(&w, 0);
+    h_guard(&w, "l.sleep0", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_sleep_ms(&w, 0 - 5);
+    h_guard(&w, "l.sleepneg", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_sleep_ms(&w, 10);
+    h_guard(&w, "l.sleep10", svc_s("unit"));
+    svc_w_add_external(&w, 6001, 0, 0, false);
+    pb("l.running.external", svc_process_running(&w, 6001));
+    pb("l.running.missing", svc_process_running(&w, 6999));
+    svc_w_add_external(&w, 6002, 0, 0, true);
+    pb("l.running.eperm", svc_process_running(&w, 6002));
+    svc_clear_raise(&w);
+    svc_signal(&w, 6001, svc_sigterm());
+    h_guard(&w, "l.signal", svc_s("unit"));
+    pb("l.running.after_term", svc_process_running(&w, 6001));
+    pb("l.running.after_term2", svc_process_running(&w, 6001));
+    svc_clear_raise(&w);
+    svc_signal(&w, 6999, svc_sigkill());
+    h_guard(&w, "l.signal.missing", svc_s("unit"));
+    pb("l.wait_stopped.dead", svc_wait_stopped(&w, h_timing_fast(), 6001));
+    svc_w_add_external(&w, 6003, 2, 0, false);
+    svc_clear_raise(&w);
+    svc_signal(&w, 6003, svc_sigterm());
+    h_guard(&w, "l.signal3", svc_s("unit"));
+    pb("l.wait_stopped.polls", svc_wait_stopped(&w, h_timing_fast(), 6003));
+    svc_w_add_external(&w, 6004, 0 - 1, 0 - 1, false);
+    pb("l.wait_stopped.timeout", svc_wait_stopped(&w, h_timing_fast(), 6004));
+    let timing_zero: SvcTiming = h_timing_fast();
+    timing_zero.stop_poll_attempts = 0;
+    pb("l.wait_stopped.zero_attempts", svc_wait_stopped(&w, timing_zero, 6004));
+    dump(&w, "l");
+
+    h_reset(&w, 13);
+    svc_w_set_env_list(&w, h_strs2("PATH=/bin", "HOME=/home"));
+    let child_spawn: SvcSpawnRes = svc_spawn_contender(&w, h_strs2("srv", "--flag"), h_pairs1("A", "1"));
+    if !child_spawn.ok {
+        p("l.child.spawn", svc_cat(svc_s("err:"), child_spawn.err));
+    } else {
+        let child: SvcContender = child_spawn.contender;
+        pi("l.child.pid", child.pid);
+        pb("l.child.running", svc_process_running(&w, child.pid));
+        svc_clear_raise(&w);
+        svc_signal(&w, child.pid, svc_sigterm());
+        h_guard(&w, "l.child.term", svc_s("unit"));
+        pb("l.child.running2", svc_process_running(&w, child.pid));
+        pb("l.child.running3", svc_process_running(&w, child.pid));
+    };
+    dump(&w, "l2");
+
+    h_reset(&w, 17);
+    let term_info: SvcInfo = h_info(h_some("t1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 6001);
+    svc_w_add_external(&w, 6001, 0, 0, false);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("t1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 6001), 384);
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info);
+    h_guard(&w, "l.terminate.ok", svc_s("unit"));
+    p("l.terminate.file_after", show_info_opt(svc_read_info(&w, svc_s("/state/service-local.json"))));
+    svc_w_add_external(&w, 6002, 2, 0, false);
+    let term_info2: SvcInfo = term_info;
+    term_info2.pid = 6002;
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info2)), 384);
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info2);
+    h_guard(&w, "l.terminate.polls", svc_s("unit"));
+    svc_w_add_external(&w, 6003, 0 - 1, 0, false);
+    let term_info3: SvcInfo = term_info;
+    term_info3.pid = 6003;
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info3)), 384);
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info3);
+    h_guard(&w, "l.terminate.kill", svc_s("unit"));
+    svc_w_add_external(&w, 6004, 0 - 1, 0 - 1, false);
+    let term_info4: SvcInfo = term_info;
+    term_info4.pid = 6004;
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info4)), 384);
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info4);
+    h_guard(&w, "l.terminate.immortal", svc_s("unit"));
+    p("l.terminate.immortal.file", show_info_opt(svc_read_info(&w, svc_s("/state/service-local.json"))));
+    svc_w_add_external(&w, 6005, 3, 0, false);
+    let term_info5: SvcInfo = term_info;
+    term_info5.pid = 6005;
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info5)), 384);
+    let term_info5b: SvcInfo = term_info5;
+    term_info5b.pid = 6006;
+    term_info5b.id = Some(svc_s("t2"));
+    svc_w_schedule_write(&w, 25, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info5b)));
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info5);
+    h_guard(&w, "l.terminate.replaced", svc_s("unit"));
+    p("l.terminate.replaced.file", show_info_opt(svc_read_info(&w, svc_s("/state/service-local.json"))));
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/service-local.json"), term_info);
+    h_guard(&w, "l.terminate.mismatch", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_terminate(&w, h_timing_fast(), svc_s("/state/nope.json"), term_info);
+    h_guard(&w, "l.terminate.missing", svc_s("unit"));
+    svc_w_add_external(&w, 6006, 0, 0, false);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), json_t_to_string(svc_info_to_json(term_info5b)), 384);
+    svc_clear_raise(&w);
+    svc_stop(&w, None, h_timing_fast());
+    h_guard(&w, "l.stop", svc_s("unit"));
+    svc_clear_raise(&w);
+    svc_stop(&w, None, h_timing_fast());
+    h_guard(&w, "l.stop.again", svc_s("unit"));
+    dump(&w, "l3");
+    h_reset(&w, 19);
+    p("n.spawn.empty", show_spawn_result(svc_spawn_contender(&w, Vec::new(), Vec::new())));
+    svc_w_set_env_list(&w, h_strs4("PATH=/bin", "A=old", "NOEQUALS", "B=keep"));
+    let script1: SvcSpawnScript = svc_spawn_default();
+    script1.exit_kind = 1;
+    script1.exit_code = 3;
+    script1.exit_polls = 1;
+    script1.stderr_text = svc_s("  boom happened \r");
+    svc_w_push_spawn(&w, script1);
+    let spawn1: SvcSpawnRes = svc_spawn_contender(&w, h_strs2("srv", "x"), h_pairs2("A", "new", "C", "3"));
+    if !spawn1.ok {
+        p("n.spawn1", svc_cat(svc_s("err:"), spawn1.err));
+    } else {
+        let c1: SvcContender = spawn1.contender;
+        pi("n.spawn1.pid", c1.pid);
+        p("n.spawn1.stderr_file", c1.stderr_file);
+        pb("n.spawn1.finished1", svc_contender_finished(&w, &c1));
+        p("n.spawn1.failure1", show_opt(svc_contender_failure(&w, c1)));
+        pb("n.spawn1.finished2", svc_contender_finished(&w, &c1));
+        p("n.spawn1.failure2", show_opt(svc_contender_failure(&w, c1)));
+        pb("n.spawn1.finished3", svc_contender_finished(&w, &c1));
+    };
+    let script2: SvcSpawnScript = svc_spawn_default();
+    script2.exit_kind = 2;
+    script2.exit_code = svc_sigsegv();
+    script2.exit_polls = 0;
+    script2.stderr_text = svc_s("");
+    svc_w_push_spawn(&w, script2);
+    let spawn2: SvcSpawnRes = svc_spawn_contender(&w, h_strs1("srv"), Vec::new());
+    if !spawn2.ok {
+        p("n.spawn2", svc_cat(svc_s("err:"), spawn2.err));
+    } else {
+        let c2: SvcContender = spawn2.contender;
+        pb("n.spawn2.finished", svc_contender_finished(&w, &c2));
+        p("n.spawn2.failure", show_opt(svc_contender_failure(&w, c2)));
+    };
+    let script3: SvcSpawnScript = svc_spawn_default();
+    script3.exit_kind = 1;
+    script3.exit_code = 0;
+    script3.exit_polls = 0;
+    script3.stderr_text = svc_s("ignored");
+    svc_w_push_spawn(&w, script3);
+    let spawn3: SvcSpawnRes = svc_spawn_contender(&w, h_strs1("srv"), Vec::new());
+    if !spawn3.ok {
+        p("n.spawn3", svc_cat(svc_s("err:"), spawn3.err));
+    } else {
+        let c3: SvcContender = spawn3.contender;
+        pb("n.spawn3.finished", svc_contender_finished(&w, &c3));
+        p("n.spawn3.failure", show_opt(svc_contender_failure(&w, c3)));
+    };
+    let script4: SvcSpawnScript = svc_spawn_default();
+    script4.exit_kind = 1;
+    script4.exit_code = 1;
+    script4.exit_polls = 0;
+    script4.stderr_text = svc_cat(svc_repeat(120, 9000), svc_s("END"));
+    svc_w_push_spawn(&w, script4);
+    let spawn4: SvcSpawnRes = svc_spawn_contender(&w, h_strs1("srv"), Vec::new());
+    if !spawn4.ok {
+        p("n.spawn4", svc_cat(svc_s("err:"), spawn4.err));
+    } else {
+        let c4: SvcContender = spawn4.contender;
+        pb("n.spawn4.finished", svc_contender_finished(&w, &c4));
+        p("n.spawn4.failure", show_opt(svc_contender_failure(&w, c4)));
+    };
+    let script5: SvcSpawnScript = svc_spawn_default();
+    script5.exit_kind = 2;
+    script5.exit_code = 42;
+    script5.exit_polls = 0;
+    svc_w_push_spawn(&w, script5);
+    let spawn5: SvcSpawnRes = svc_spawn_contender(&w, h_strs1("srv"), Vec::new());
+    if !spawn5.ok {
+        p("n.spawn5", svc_cat(svc_s("err:"), spawn5.err));
+    } else {
+        let c5: SvcContender = spawn5.contender;
+        pb("n.spawn5.finished", svc_contender_finished(&w, &c5));
+        p("n.spawn5.failure", show_opt(svc_contender_failure(&w, c5)));
+    };
+    let script6: SvcSpawnScript = svc_spawn_default();
+    script6.fail_err = svc_s("EACCES");
+    svc_w_push_spawn(&w, script6);
+    p("n.spawn.fail", show_spawn_result(svc_spawn_contender(&w, h_strs1("srv"), Vec::new())));
+    svc_w_add_fs_error(&w, svc_s("temp_file"), svc_s(""), svc_s("ENOSPC"));
+    svc_clear_raise(&w);
+    let spawn7: SvcSpawnRes = svc_spawn_contender(&w, h_strs1("srv"), Vec::new());
+    h_guard(&w, "n.spawn.tempfail", show_spawn_result(spawn7));
+    p("n.signame.kill", svc_signal_name(svc_sigkill()));
+    p("n.signame.term", svc_signal_name(svc_sigterm()));
+    p("n.signame.ill", svc_signal_name(svc_sigill()));
+    p("n.signame.segv", svc_signal_name(svc_sigsegv()));
+    p("n.signame.abrt", svc_signal_name(svc_sigabrt()));
+    p("n.signame.other", svc_signal_name(42));
+    p("n.signame.neg", svc_signal_name(0 - 99));
+    dump(&w, "n");
+}
+
+fn main_o() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 23);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("o.ensure.reuse", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    p("o.status.url", svc_status(&w, None));
+    dump(&w, "o1");
+    h_reset(&w, 23);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(301, h_api_info_body("1.0", 777)), 4096, false);
+    svc_w_schedule_server(&w, 30, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)));
+    p("o.ensure.waiting", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o2");
+    h_reset(&w, 23);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(500, h_api_info_body("1.0", 777)), 4096, false);
+    p("o.ensure.failed", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), false, h_timing_fast())));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(404, svc_s("x")), 4096, false);
+    p("o.ensure.incompatible", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), false, h_timing_fast())));
+    dump(&w, "o3");
+    h_reset(&w, 23);
+    svc_w_push_spawn(&w, h_reg_script(5000, svc_s("1.0"), 40));
+    p("o.ensure.spawn", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o4");
+    h_reset(&w, 23);
+    let fail_script: SvcSpawnScript = svc_spawn_default();
+    fail_script.exit_kind = 1;
+    fail_script.exit_code = 2;
+    fail_script.exit_polls = 0;
+    fail_script.stderr_text = svc_s("cannot bind");
+    svc_w_push_spawn(&w, fail_script);
+    p("o.ensure.spawn_fail", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), false, h_timing_fast())));
+    dump(&w, "o5");
+    h_reset(&w, 23);
+    let exit0_script: SvcSpawnScript = svc_spawn_default();
+    exit0_script.exit_kind = 1;
+    exit0_script.exit_code = 0;
+    exit0_script.exit_polls = 0;
+    svc_w_push_spawn(&w, exit0_script);
+    svc_w_push_spawn(&w, h_reg_script(5001, svc_s("1.0"), 20));
+    p("o.ensure.respawn", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o6");
+    h_reset(&w, 23);
+    svc_w_add_external(&w, 777, 0, 0, false);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    svc_w_push_spawn(&w, h_reg_script(5000, svc_s("2.0"), 10));
+    p("o.ensure.replace", show_endpoint_result(svc_ensure(&w, None, Some(svc_s("2.0")), h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o7");
+    h_reset(&w, 23);
+    svc_w_add_external(&w, 777, 0, 0, false);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(301, h_api_info_body("1.0", 777)), 4096, false);
+    svc_w_push_spawn(&w, h_reg_script(5000, svc_s("2.0"), 10));
+    p("o.ensure.replace_waiting", show_endpoint_result(svc_ensure(&w, None, Some(svc_s("2.0")), h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o8");
+    h_reset(&w, 23);
+    svc_w_push_spawn(&w, svc_spawn_default());
+    svc_w_push_spawn(&w, svc_spawn_default());
+    let timeout_timing: SvcTiming = h_timing_fast();
+    timeout_timing.promise_timeout_ms = 300;
+    p("o.ensure.timeout", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, timeout_timing)));
+    dump(&w, "o9");
+    h_reset(&w, 23);
+    let died_script: SvcSpawnScript = svc_spawn_default();
+    died_script.exit_kind = 1;
+    died_script.exit_code = 5;
+    died_script.exit_polls = 0;
+    died_script.stderr_text = svc_s("first died");
+    svc_w_push_spawn(&w, died_script);
+    svc_w_push_spawn(&w, svc_spawn_default());
+    let timeout_timing2: SvcTiming = h_timing_fast();
+    timeout_timing2.promise_timeout_ms = 400;
+    timeout_timing2.spawn_delay_ms = 20;
+    p("o.ensure.timeout_failure", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), false, timeout_timing2)));
+    dump(&w, "o10");
+    h_reset(&w, 23);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_ensure_reg(777, svc_s("1.0")), 384);
+    svc_w_push_spawn(&w, h_reg_script(5000, svc_s("1.0"), 30));
+    p("o.ensure.stale_reg", show_endpoint_result(svc_ensure(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o11");
+    h_reset(&w, 23);
+    p("o.ensure.badcommand", show_endpoint_result(svc_ensure(&w, None, None, Vec::new(), Vec::new(), false, h_timing_fast())));
+    dump(&w, "o12");
+    h_reset(&w, 23);
+    p("o.status.stopped", svc_status(&w, None));
+    svc_w_push_spawn(&w, h_reg_script(5000, svc_s("1.0"), 10));
+    p("o.start", show_endpoint_result(svc_start(&w, None, None, h_cmd_service(), Vec::new(), false, h_timing_fast())));
+    svc_w_push_spawn(&w, h_reg_script(5001, svc_s("1.0"), 10));
+    p("o.restart", show_endpoint_result(svc_restart(&w, None, None, h_cmd_service(), Vec::new(), true, h_timing_fast())));
+    dump(&w, "o13");
+}
+
+fn main_p() {
+    let w: SvcWorld = svc_w_make();
+let full_config: SvcConfig = SvcConfig {
+        disabled: Some(true), remote_route: Some(svc_s("abc123")), remote_accepted: true,
+        hostname: Some(svc_s("0.0.0.0")), port: Some(8080), password: Some(svc_s("secret")),
+        cors: Some(h_strs2("https://a.example", "http://b.example:3000")),
+        env: Some(h_pairs2("K1", "V1", "K2", "V 2")),
+    };
+        h_reset(&w, 29);
+    p("p.key.ok", show_str_result(svc_config_key(svc_s("port"))));
+    p("p.key.bad", show_str_result(svc_config_key(svc_s("nope"))));
+    p("p.key.empty", show_str_result(svc_config_key(svc_s(""))));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_cat(json_t_to_string_pretty(svc_config_to_json(full_config)), svc_s("\n")), 384);
+    p("p.get.all", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), None, None)));
+    p("p.get.disabled", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("disabled")), None)));
+    p("p.get.remote", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("remote")), None)));
+    p("p.get.hostname", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("hostname")), None)));
+    p("p.get.port", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("port")), None)));
+    p("p.get.password", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("password")), None)));
+    p("p.get.cors", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("cors")), None)));
+    p("p.get.env", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("env")), None)));
+    p("p.get.env.named", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("env")), Some(svc_s("K2")))));
+    p("p.get.env.missing", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("env")), Some(svc_s("ZZ")))));
+    p("p.get.unknown", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("nope")), None)));
+    p("p.get.usage", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("port")), Some(svc_s("x")))));
+    dump(&w, "p1");
+    h_reset(&w, 29);
+    p("p.get.empty.all", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), None, None)));
+    p("p.get.empty.disabled", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("disabled")), None)));
+    p("p.get.empty.remote", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("remote")), None)));
+    p("p.get.empty.hostname", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("hostname")), None)));
+    p("p.get.empty.port", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("port")), None)));
+    p("p.get.empty.cors", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("cors")), None)));
+    p("p.get.empty.env", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("env")), None)));
+    p("p.get.password.gen", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("password")), None)));
+    p("p.get.password.gen2", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("password")), None)));
+    dump(&w, "p2");
+
+    h_reset(&w, 31);
+    p("p.set.disabled.false", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("disabled"), svc_s("false"), None)));
+    p("p.set.disabled.true", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("disabled"), svc_s("true"), None)));
+    p("p.set.disabled.bad", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("disabled"), svc_s("yes"), None)));
+    p("p.set.remote.true", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("remote"), svc_s("true"), None)));
+    p("p.get.remote.after", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("remote")), None)));
+    p("p.set.remote.true2", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("remote"), svc_s("true"), None)));
+    p("p.set.remote.false", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("remote"), svc_s("false"), None)));
+    p("p.set.remote.bad", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("remote"), svc_s("1"), None)));
+    p("p.set.hostname", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("hostname"), svc_s("0.0.0.0"), None)));
+    p("p.set.port", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("8080"), None)));
+    p("p.set.port.hex", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("0x10"), None)));
+    p("p.set.port.plus", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("+80"), None)));
+    p("p.set.port.space", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s(" 80"), None)));
+    p("p.set.port.zero", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("0"), None)));
+    p("p.set.port.big", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("65536"), None)));
+    p("p.set.port.alpha", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("abc"), None)));
+    p("p.set.port.underscore", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("8_0"), None)));
+    p("p.set.password", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("password"), svc_s("newpw"), None)));
+    p("p.set.env", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("env"), svc_s("MYKEY"), Some(svc_s("myval")))));
+    p("p.set.env2", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("env"), svc_s("OTHER"), Some(svc_s("x")))));
+    p("p.set.env.overwrite", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("env"), svc_s("MYKEY"), Some(svc_s("changed")))));
+    p("p.get.env.after", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), Some(svc_s("env")), None)));
+    p("p.set.env.nonested", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("env"), svc_s("K"), None)));
+    p("p.set.port.nested", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("80"), Some(svc_s("x")))));
+    p("p.set.cors", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("cors"), svc_s("https://a.example, http://b.example:3000"), None)));
+    p("p.set.cors.bad", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("cors"), svc_s("https://a.example/"), None)));
+    p("p.set.cors.empty", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("cors"), svc_s(""), None)));
+    p("p.set.unknown", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("nope"), svc_s("x"), None)));
+    p("p.unset.env", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("env"), Some(svc_s("OTHER")))));
+    p("p.unset.env.last", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("env"), Some(svc_s("MYKEY")))));
+    p("p.unset.env.noname", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("env"), None)));
+    p("p.unset.port", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("port"), None)));
+    p("p.unset.disabled", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("disabled"), None)));
+    p("p.unset.remote", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("remote"), None)));
+    p("p.unset.hostname", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("hostname"), None)));
+    p("p.unset.password", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("password"), None)));
+    p("p.unset.cors", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("cors"), None)));
+    p("p.unset.unknown", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("nope"), None)));
+    p("p.unset.usage", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("port"), Some(svc_s("x")))));
+    p("p.get.all.after", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), None, None)));
+    dump(&w, "p3");
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":\"bad\"}"), 384);
+    p("p.set.badcfg", show_unit_result(svc_service_set(&w, h_paths(), svc_default_channel(), true, svc_s("port"), svc_s("80"), None)));
+    p("p.get.badcfg", show_str_result(svc_service_get(&w, h_paths(), svc_default_channel(), None, None)));
+    p("p.unset.badcfg", show_unit_result(svc_service_unset(&w, h_paths(), svc_default_channel(), true, svc_s("port"), None)));
+    dump(&w, "p4");
+}
+
+fn main_q_cors() {
+    let cors_cases: Vec<Str> = Vec::new();
+    cors_cases.push(svc_s("http://example.com"));
+    cors_cases.push(svc_s("https://example.com"));
+    cors_cases.push(svc_s("http://example.com:8080"));
+    cors_cases.push(svc_s("http://example.com:80"));
+    cors_cases.push(svc_s("https://example.com:443"));
+    cors_cases.push(svc_s("https://example.com:80"));
+    cors_cases.push(svc_s("http://example.com/"));
+    cors_cases.push(svc_s("http://example.com/path"));
+    cors_cases.push(svc_s("http://example.com?q=1"));
+    cors_cases.push(svc_s("http://example.com#frag"));
+    cors_cases.push(svc_s("http://user@example.com"));
+    cors_cases.push(svc_s("ftp://example.com"));
+    cors_cases.push(svc_s("example.com"));
+    cors_cases.push(svc_s("http://"));
+    cors_cases.push(svc_s("http://EXAMPLE.com"));
+    cors_cases.push(svc_s("http://ex ample.com"));
+    cors_cases.push(svc_s("http://[::1]"));
+    cors_cases.push(svc_s("http://[::1]:8080"));
+    cors_cases.push(svc_s("http://[::1]:80"));
+    cors_cases.push(svc_s("http://[::1]x"));
+    cors_cases.push(svc_s("http://[::1"));
+    cors_cases.push(svc_s("http://example.com:0"));
+    cors_cases.push(svc_s("http://example.com:65536"));
+    cors_cases.push(svc_s("http://example.com:65535"));
+    cors_cases.push(svc_s("http://example.com:080"));
+    cors_cases.push(svc_s("http://example.com:+80"));
+    cors_cases.push(svc_s("http://example.com:80x"));
+    cors_cases.push(svc_s("http://-bad-.com"));
+    cors_cases.push(svc_s("http://a_b.com"));
+    cors_cases.push(svc_s("https://sub.domain.example.co.uk"));
+    cors_cases.push(svc_s("http://localhost:3000"));
+    cors_cases.push(svc_s(""));
+    cors_cases.push(svc_s("http://example.com:8080 "));
+    let qi: i64 = 0;
+    while qi < len(cors_cases) {
+        pn("q.cors.", qi, svc_bool_str(svc_valid_cors_origin(cors_cases[qi])));
+        qi = qi + 1;
+    }
+
+}
+
+fn main_q() {
+    let w: SvcWorld = svc_w_make();
+    main_q_cors();
+    let opencode_cases: Vec<Str> = Vec::new();
+    opencode_cases.push(svc_s("https://opencode.ai"));
+    opencode_cases.push(svc_s("https://app.opencode.ai"));
+    opencode_cases.push(svc_s("https://a.b.opencode.ai"));
+    opencode_cases.push(svc_s("https://evilopencode.ai"));
+    opencode_cases.push(svc_s("https://opencode.ai.evil.com"));
+    opencode_cases.push(svc_s("http://opencode.ai"));
+    opencode_cases.push(svc_s("https://opencode.ai:443"));
+    opencode_cases.push(svc_s("https://APP.opencode.ai"));
+    opencode_cases.push(svc_s("https://opencode.ai/"));
+    opencode_cases.push(svc_s("https://.opencode.ai"));
+    opencode_cases.push(svc_s("https://opencode.ai."));
+    let ri: i64 = 0;
+    while ri < len(opencode_cases) {
+        pn("r.opencode.", ri, svc_bool_str(svc_is_opencode_origin(opencode_cases[ri])));
+        ri = ri + 1;
+    }
+    pb("r.allowed.none", svc_is_allowed_cors_origin(Vec::new(), None));
+    let allowed_cases: Vec<Str> = Vec::new();
+    allowed_cases.push(svc_s("http://localhost:3000"));
+    allowed_cases.push(svc_s("http://localhost"));
+    allowed_cases.push(svc_s("http://127.0.0.1:8080"));
+    allowed_cases.push(svc_s("http://127.0.0.1"));
+    allowed_cases.push(svc_s("oc://renderer"));
+    allowed_cases.push(svc_s("oc://renderer/index.html"));
+    allowed_cases.push(svc_s("tauri://localhost"));
+    allowed_cases.push(svc_s("http://tauri.localhost"));
+    allowed_cases.push(svc_s("https://tauri.localhost"));
+    allowed_cases.push(svc_s("https://app.opencode.ai"));
+    allowed_cases.push(svc_s("https://example.com"));
+    allowed_cases.push(svc_s("http://localhost:3000/path"));
+    ri = 0;
+    while ri < len(allowed_cases) {
+        pn("r.allowed.", ri, svc_bool_str(svc_is_allowed_cors_origin(Vec::new(), Some(allowed_cases[ri]))));
+        ri = ri + 1;
+    }
+    pb("r.allowed.list", svc_is_allowed_cors_origin(h_strs1("https://example.com"), Some(svc_s("https://example.com"))));
+    pb("r.allowed.list.miss", svc_is_allowed_cors_origin(h_strs1("https://example.com"), Some(svc_s("https://other.com"))));
+    pb("r.req.none", svc_is_allowed_request_origin(Vec::new(), None, Some(svc_s("h"))));
+    pb("r.req.samehost", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("http://example.com:8080")), Some(svc_s("example.com:8080"))));
+    pb("r.req.samehost.path", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("http://example.com/x")), Some(svc_s("example.com"))));
+    pb("r.req.diffhost", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("http://example.com")), Some(svc_s("other.com"))));
+    pb("r.req.nohost", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("http://example.com")), None));
+    pb("r.req.localhost", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("http://localhost:3000")), Some(svc_s("api.example.com"))));
+    pb("r.req.noscheme", svc_is_allowed_request_origin(Vec::new(), Some(svc_s("example.com")), Some(svc_s("example.com"))));
+    pb("r.req.corslist", svc_is_allowed_request_origin(h_strs1("https://example.com"), Some(svc_s("https://example.com")), Some(svc_s("api.example.com"))));
+
+}
+
+fn main_q2() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 37);
+    h_set_interfaces1(&w);
+    p("s.urls.plain", show_strs(svc_connection_urls(&w, svc_s("http://127.0.0.1:4096"), None)));
+    p("s.urls.v4", show_strs(svc_connection_urls(&w, svc_s("http://0.0.0.0:4096"), None)));
+    p("s.urls.v4.suffix", show_strs(svc_connection_urls(&w, svc_s("http://0.0.0.0:4096/api/"), None)));
+    p("s.urls.v6", show_strs(svc_connection_urls(&w, svc_s("http://[::]:4096"), None)));
+    p("s.urls.v6.bare", show_strs(svc_connection_urls(&w, svc_s("http://:::4096"), None)));
+    p("s.urls.requested", show_strs(svc_connection_urls(&w, svc_s("http://127.0.0.1:4096"), Some(svc_s("0.0.0.0")))));
+    p("s.urls.requested.v6", show_strs(svc_connection_urls(&w, svc_s("http://127.0.0.1:4096"), Some(svc_s("[::]")))));
+    p("s.urls.requested.host", show_strs(svc_connection_urls(&w, svc_s("http://0.0.0.0:4096"), Some(svc_s("example.com")))));
+    p("s.urls.noscheme", show_strs(svc_connection_urls(&w, svc_s("0.0.0.0:4096"), None)));
+    h_set_interfaces_empty(&w);
+    p("s.urls.noifaces", show_strs(svc_connection_urls(&w, svc_s("http://0.0.0.0:4096"), None)));
+    h_set_interfaces_error(&w);
+    p("s.urls.iface_error", show_strs(svc_connection_urls(&w, svc_s("http://0.0.0.0:4096"), None)));
+    dump(&w, "s");
+
+    let pathname_cases: Vec<Str> = Vec::new();
+    pathname_cases.push(svc_s("/api/info"));
+    pathname_cases.push(svc_s("http://h:4096/api/info"));
+    pathname_cases.push(svc_s("http://h:4096/api/info?x=1"));
+    pathname_cases.push(svc_s("http://h:4096/api/info#frag"));
+    pathname_cases.push(svc_s("http://h:4096/api/info;param"));
+    pathname_cases.push(svc_s("http://h:4096"));
+    pathname_cases.push(svc_s("http://h:4096/"));
+    pathname_cases.push(svc_s("/a//b///c"));
+    pathname_cases.push(svc_s("/%61pi/info"));
+    pathname_cases.push(svc_s("/a%2fb"));
+    pathname_cases.push(svc_s("/a%zz"));
+    pathname_cases.push(svc_s("/a%4"));
+    pathname_cases.push(svc_s("/a%"));
+    pathname_cases.push(svc_s("/a%41b"));
+    pathname_cases.push(svc_s("relative/path"));
+    pathname_cases.push(svc_s(""));
+    pathname_cases.push(svc_s("http://h/a%3Fb"));
+    pathname_cases.push(svc_s("/a;b/c?d#e"));
+    pathname_cases.push(svc_s("//double/slash"));
+    pathname_cases.push(svc_s("https://h:443/x/y?z"));
+    let ti: i64 = 0;
+    while ti < len(pathname_cases) {
+        pn("t.pathname.", ti, svc_request_pathname(pathname_cases[ti]));
+        ti = ti + 1;
+    }
+
+    pb("u.none", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), Vec::new()));
+    pb("u.same_origin", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs1("sec-fetch-site", "same-origin")));
+    pb("u.cross_nonapi", svc_request_site_rejected(Vec::new(), svc_s("http://h/index.html"), h_pairs1("sec-fetch-site", "cross-site")));
+    pb("u.cross_api_navigate", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.cross_api_noorigin", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs1("sec-fetch-site", "cross-site")));
+    pb("u.cross_api_bad_origin", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs3("sec-fetch-site", "cross-site", "origin", "https://evil.com", "host", "h")));
+    pb("u.cross_api_same_host", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs3("sec-fetch-site", "cross-site", "origin", "http://h", "host", "h")));
+    pb("u.cross_api_localhost_origin", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs3("sec-fetch-site", "cross-site", "origin", "http://localhost:3000", "host", "h")));
+    pb("u.samesite_api", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs3("sec-fetch-site", "same-site", "origin", "https://evil.com", "host", "h")));
+    pb("u.artifact_view", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/experimental/artifacts/abc/view"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.artifact_view_sub", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/experimental/artifacts/abc/view/x"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.artifact_viewx", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/experimental/artifacts/abc/viewx"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.artifact_noid", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/experimental/artifacts//view"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.api_exact", svc_request_site_rejected(Vec::new(), svc_s("http://h/api"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.apix", svc_request_site_rejected(Vec::new(), svc_s("http://h/apix"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.uppercase", svc_request_site_rejected(Vec::new(), svc_s("http://h/API/INFO"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate")));
+    pb("u.cors_list", svc_request_site_rejected(h_strs1("https://ok.com"), svc_s("http://h/api/info"), h_pairs3("sec-fetch-site", "cross-site", "origin", "https://ok.com", "host", "h")));
+    pb("u.navigate_no_site", svc_request_site_rejected(Vec::new(), svc_s("http://h/api/info"), h_pairs1("sec-fetch-mode", "navigate")));
+
+    h_reset(&w, 41);
+    p("v.options.allowed", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("OPTIONS"), h_pairs2("origin", "https://ok.com", "access-control-request-headers", "x-a, x-b")), svc_s("r1"), Vec::new())));
+    p("v.options.allowed.noheaders", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("OPTIONS"), h_pairs1("origin", "http://localhost:3000")), svc_s("r1"), Vec::new())));
+    p("v.options.disallowed", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("OPTIONS"), h_pairs1("origin", "https://evil.com")), svc_s("r1"), Vec::new())));
+    svc_w_push_handler(&w, 200, h_pairs1("x-app", "1"), svc_s("hello"));
+    p("v.options.noorigin", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("OPTIONS"), Vec::new()), svc_s("r1"), h_pairs1("id", "9"))));
+    svc_w_push_handler(&w, 200, h_pairs1("x-app", "1"), svc_s("hello"));
+    p("v.get.allowed", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("GET"), h_pairs1("origin", "https://ok.com")), svc_s("r2"), Vec::new())));
+    svc_w_push_handler(&w, 404, Vec::new(), svc_s("nf"));
+    p("v.get.disallowed", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("GET"), h_pairs1("origin", "https://evil.com")), svc_s("r2"), Vec::new())));
+    svc_w_push_handler_none(&w);
+    p("v.get.handler_none", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("GET"), h_pairs1("origin", "https://ok.com")), svc_s("r2"), Vec::new())));
+    svc_w_push_handler(&w, 200, Vec::new(), svc_s("x"));
+    p("v.get.noorigin", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("GET"), Vec::new()), svc_s("r2"), Vec::new())));
+    p("v.options.upper_origin_header", show_response(svc_cors_handler(&w, h_strs1("https://ok.com"), h_mk_req(svc_s("OPTIONS"), h_pairs1("Origin", "https://ok.com")), svc_s("r1"), Vec::new())));
+    dump(&w, "v");
+}
+
+fn main_w() {
+    let w: SvcWorld = svc_w_make();
+    p("w.validate.ok", show_unit_result(svc_validate_serve_options(svc_default_serve_options())));
+    let wopts_both: SvcServeOptions = svc_default_serve_options();
+    wopts_both.service = true;
+    wopts_both.stdio = true;
+    p("w.validate.both", show_unit_result(svc_validate_serve_options(wopts_both)));
+    let wopts_neg: SvcServeOptions = svc_default_serve_options();
+    wopts_neg.port = Some(0 - 1);
+    p("w.validate.port.neg", show_unit_result(svc_validate_serve_options(wopts_neg)));
+    let wopts_big: SvcServeOptions = svc_default_serve_options();
+    wopts_big.port = Some(65536);
+    p("w.validate.port.big", show_unit_result(svc_validate_serve_options(wopts_big)));
+    let wopts_zero: SvcServeOptions = svc_default_serve_options();
+    wopts_zero.port = Some(0);
+    p("w.validate.port.zero", show_unit_result(svc_validate_serve_options(wopts_zero)));
+    let wopts_max: SvcServeOptions = svc_default_serve_options();
+    wopts_max.port = Some(65535);
+    p("w.validate.port.max", show_unit_result(svc_validate_serve_options(wopts_max)));
+    let wopts_corsempty: SvcServeOptions = svc_default_serve_options();
+    wopts_corsempty.cors = h_strs2("https://a.com", "");
+    p("w.validate.cors.empty", show_unit_result(svc_validate_serve_options(wopts_corsempty)));
+    let wopts_bothport: SvcServeOptions = svc_default_serve_options();
+    wopts_bothport.service = true;
+    wopts_bothport.stdio = true;
+    wopts_bothport.port = Some(99999);
+    p("w.validate.both_and_port", show_unit_result(svc_validate_serve_options(wopts_bothport)));
+    let decode_cases: Vec<Str> = Vec::new();
+    decode_cases.push(svc_s("{}"));
+    decode_cases.push(svc_s("{\"port\":4096}"));
+    decode_cases.push(svc_s("{\"port\":0}"));
+    decode_cases.push(svc_s("{\"port\":65536}"));
+    decode_cases.push(svc_s("{\"port\":-1}"));
+    decode_cases.push(svc_s("{\"port\":1.5}"));
+    decode_cases.push(svc_s("{\"cors\":[\"a\",\"b\"]}"));
+    decode_cases.push(svc_s("{\"cors\":[\"a\",1]}"));
+    decode_cases.push(svc_s("{\"cors\":\"a\"}"));
+    decode_cases.push(svc_s("{\"app\":{\"name\":\"n\",\"version\":\"v\",\"channel\":\"c\"}}"));
+    decode_cases.push(svc_s("{\"app\":{\"name\":5}}"));
+    decode_cases.push(svc_s("{\"app\":\"x\"}"));
+    decode_cases.push(svc_s("{\"events\":{\"persist\":true}}"));
+    decode_cases.push(svc_s("{\"events\":{\"persist\":\"yes\"}}"));
+    decode_cases.push(svc_s("{\"events\":5}"));
+    decode_cases.push(svc_s("5"));
+    decode_cases.push(svc_s("\"str\""));
+    decode_cases.push(svc_s("[]"));
+    decode_cases.push(svc_s("{\"port\":70000,\"cors\":[1]}"));
+    let wdi: i64 = 0;
+    while wdi < len(decode_cases) {
+        pn("w.decode.", wdi, show_server_options_result(h_decode(decode_cases[wdi])));
+        wdi = wdi + 1;
+    }
+    p("w.mode.default", h_mode_name(svc_serve_mode(svc_default_serve_options())));
+    let wopts_service: SvcServeOptions = svc_default_serve_options();
+    wopts_service.service = true;
+    p("w.mode.service", h_mode_name(svc_serve_mode(wopts_service)));
+    let wopts_stdio: SvcServeOptions = svc_default_serve_options();
+    wopts_stdio.stdio = true;
+    p("w.mode.stdio", h_mode_name(svc_serve_mode(wopts_stdio)));
+    h_reset(&w, 43);
+    p("w.envpw.none", show_opt(svc_env_password(&w)));
+    svc_w_set_env(&w, h_pairs1("OPENCODE_PASSWORD", "a"));
+    p("w.envpw.main", show_opt(svc_env_password(&w)));
+    svc_w_set_env(&w, h_pairs1("OPENCODE_SERVER_PASSWORD", "b"));
+    p("w.envpw.server", show_opt(svc_env_password(&w)));
+    svc_w_set_env(&w, h_pairs2("OPENCODE_PASSWORD", "a", "OPENCODE_SERVER_PASSWORD", "b"));
+    p("w.envpw.both", show_opt(svc_env_password(&w)));
+    svc_w_set_env(&w, h_pairs2("OPENCODE_PASSWORD", "", "OPENCODE_SERVER_PASSWORD", "b"));
+    p("w.envpw.empty_main", show_opt(svc_env_password(&w)));
+    svc_w_set_env(&w, h_pairs2("OPENCODE_PASSWORD", "", "OPENCODE_SERVER_PASSWORD", ""));
+    p("w.envpw.empty_both", show_opt(svc_env_password(&w)));
+
+    h_reset(&w, 43);
+    p("w.resolve.default", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), svc_default_serve_options())));
+    svc_w_set_env(&w, h_pairs1("OPENCODE_PASSWORD", "envpw"));
+    p("w.resolve.default.envpw", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), svc_default_serve_options())));
+    let wopts_custom: SvcServeOptions = svc_default_serve_options();
+    wopts_custom.hostname = Some(svc_s("0.0.0.0"));
+    wopts_custom.port = Some(1234);
+    wopts_custom.cors = h_strs1("https://x.com");
+    p("w.resolve.default.opts", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_custom)));
+    p("w.resolve.stdio", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_stdio)));
+    p("w.resolve.invalid", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_both)));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"hostname\":\"cfghost\",\"port\":5555,\"password\":\"cfgpw\",\"cors\":[\"https://cfg.com\"]}"), 384);
+    p("w.resolve.service.cfg", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_service)));
+    let wopts_override: SvcServeOptions = svc_default_serve_options();
+    wopts_override.service = true;
+    wopts_override.hostname = Some(svc_s("opthost"));
+    wopts_override.port = Some(6666);
+    wopts_override.cors = h_strs1("https://opt.com");
+    p("w.resolve.service.override", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_override)));
+    p("w.resolve.service.beta", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_s("beta"), wopts_service)));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{}"), 384);
+    p("w.resolve.service.defaults", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_service)));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"password\":\"\"}"), 384);
+    p("w.resolve.service.emptypw", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_service)));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":\"bad\"}"), 384);
+    p("w.resolve.service.badcfg", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), wopts_service)));
+    p("w.resolve.default.badcfg_ignored", show_resolved_result(svc_resolve_serve(&w, h_paths(), svc_default_channel(), svc_default_serve_options())));
+    dump(&w, "w");
+    p("w.service_url.v4", svc_service_url(svc_s("127.0.0.1"), 4096));
+    p("w.service_url.v6", svc_service_url(svc_s("::1"), 4096));
+    p("w.service_url.v6bracket", svc_service_url(svc_s("[::1]"), 4096));
+    p("w.service_url.host", svc_service_url(svc_s("example.com"), 80));
+
+}
+
+fn main_y() {
+    let w: SvcWorld = svc_w_make();
+    let wopts_service: SvcServeOptions = svc_default_serve_options();
+    wopts_service.service = true;
+    let wopts_both: SvcServeOptions = svc_default_serve_options();
+    wopts_both.service = true;
+    wopts_both.stdio = true;
+    h_reset(&w, 47);
+    let resolved_explicit: SvcResolved = SvcResolved { mode: 0, hostname: svc_s("127.0.0.1"), port: Some(4096), cors: Vec::new(), password: svc_s("pw"), environment_password: false };
+    svc_clear_raise(&w);
+    let listen1: i64 = svc_listen_serve(&w, resolved_explicit);
+    h_guard(&w, "y.listen.explicit", svc_cat(svc_s("fd"), svc_int_str(listen1)));
+    svc_w_push_listen(&w, 1, svc_s("EADDRINUSE"), 0 - 1);
+    svc_clear_raise(&w);
+    let listen2: i64 = svc_listen_serve(&w, resolved_explicit);
+    h_guard(&w, "y.listen.busy", svc_cat(svc_s("fd"), svc_int_str(listen2)));
+    svc_w_push_listen(&w, 1, svc_s("EADDRINUSE"), 0 - 1);
+    svc_w_push_listen(&w, 1, svc_s("EADDRINUSE"), 0 - 1);
+    let resolved_scan: SvcResolved = resolved_explicit;
+    resolved_scan.port = None;
+    svc_clear_raise(&w);
+    let listen3: i64 = svc_listen_serve(&w, resolved_scan);
+    h_guard(&w, "y.listen.scan", svc_cat(svc_s("fd"), svc_int_str(listen3)));
+    svc_w_push_listen(&w, 2, svc_s("EADDRINUSE"), 0 - 1);
+    svc_clear_raise(&w);
+    let listen4: i64 = svc_listen_serve(&w, resolved_explicit);
+    h_guard(&w, "y.listen.resolvefail", svc_cat(svc_s("fd"), svc_int_str(listen4)));
+    dump(&w, "y1");
+
+    h_reset(&w, 47);
+    w.scalars[7] = 2;
+    p("y.run.default", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), svc_default_serve_options())));
+    dump(&w, "y2");
+    h_reset(&w, 47);
+    svc_w_set_env(&w, h_pairs1("OPENCODE_PASSWORD", "envpw"));
+    w.scalars[7] = 0;
+    svc_w_push_accept(&w, svc_s("GET"), svc_s("/api/info"), h_pairs1("origin", "https://ok.com"), svc_s(""), svc_s("info"), Vec::new());
+    svc_w_push_handler(&w, 200, h_pairs1("content-type", "application/json"), svc_s("{\"ok\":true}"));
+    let yopts_accept: SvcServeOptions = svc_default_serve_options();
+    yopts_accept.cors = h_strs1("https://ok.com");
+    yopts_accept.port = Some(4096);
+    p("y.run.default.accept", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), yopts_accept)));
+    dump(&w, "y3");
+    h_reset(&w, 47);
+    w.scalars[7] = 1;
+    let yopts_stdio: SvcServeOptions = svc_default_serve_options();
+    yopts_stdio.stdio = true;
+    yopts_stdio.port = Some(0);
+    p("y.run.stdio", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), yopts_stdio)));
+    dump(&w, "y4");
+    h_reset(&w, 47);
+    w.scalars[7] = 25;
+    p("y.run.service", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("9.9"), wopts_service)));
+    dump(&w, "y5");
+    h_reset(&w, 47);
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"password\":\"cfgpw\"}"), 384);
+    w.scalars[7] = 1;
+    p("y.run.service.cfgpw", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("9.9"), wopts_service)));
+    dump(&w, "y6");
+    h_reset(&w, 47);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("old"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:49375", 777), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 49375, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("y.run.service.incumbent", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("9.9"), wopts_service)));
+    dump(&w, "y7");
+    h_reset(&w, 47);
+    w.scalars[7] = 100;
+    svc_w_schedule_write(&w, 6000, svc_s("/state/service-local.json"), h_info_json(h_some("new"), h_some("2.0"), h_some("pw2"), "http://127.0.0.1:49375", 888));
+    p("y.run.service.replaced", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("9.9"), wopts_service)));
+    dump(&w, "y8");
+    h_reset(&w, 47);
+    svc_w_push_listen(&w, 1, svc_s("EADDRINUSE"), 0 - 1);
+    let yopts_port: SvcServeOptions = svc_default_serve_options();
+    yopts_port.port = Some(4096);
+    p("y.run.listen_err", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), yopts_port)));
+    svc_w_push_listen(&w, 2, svc_s("EADDRINUSE"), 0 - 1);
+    svc_clear_raise(&w);
+    let run_resolvefail: SvcUnitRes = svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), yopts_port);
+    h_guard(&w, "y.run.resolvefail", show_unit_result(run_resolvefail));
+    p("y.run.badcfg", show_unit_result(svc_run_serve(&w, h_paths(), svc_default_channel(), svc_s("1.0"), wopts_both)));
+    dump(&w, "y9");
+}
+
+fn main_z() {
+    let w: SvcWorld = svc_w_make();
+    let loopback_cases: Vec<Str> = Vec::new();
+    loopback_cases.push(svc_s("localhost"));
+    loopback_cases.push(svc_s("localhost."));
+    loopback_cases.push(svc_s("x.localhost"));
+    loopback_cases.push(svc_s("a.b.localhost"));
+    loopback_cases.push(svc_s("::1"));
+    loopback_cases.push(svc_s("[::1]"));
+    loopback_cases.push(svc_s("127.0.0.1"));
+    loopback_cases.push(svc_s("127.5.6.7"));
+    loopback_cases.push(svc_s("127."));
+    loopback_cases.push(svc_s("LOCALHOST"));
+    loopback_cases.push(svc_s("localhost.."));
+    loopback_cases.push(svc_s("example.com"));
+    loopback_cases.push(svc_s("128.0.0.1"));
+    loopback_cases.push(svc_s("xlocalhost"));
+    loopback_cases.push(svc_s("localhostx"));
+    loopback_cases.push(svc_s(""));
+    let zi: i64 = 0;
+    while zi < len(loopback_cases) {
+        pn("z.loopback.", zi, svc_bool_str(svc_is_loopback(loopback_cases[zi])));
+        zi = zi + 1;
+    }
+    let parse_url_cases: Vec<Str> = Vec::new();
+    parse_url_cases.push(svc_s("http://example.com"));
+    parse_url_cases.push(svc_s("http://example.com/"));
+    parse_url_cases.push(svc_s("http://example.com///"));
+    parse_url_cases.push(svc_s("https://example.com:8443/path"));
+    parse_url_cases.push(svc_s("http://example.com/path?x=1"));
+    parse_url_cases.push(svc_s("http://example.com/path#frag"));
+    parse_url_cases.push(svc_s("http://user@example.com"));
+    parse_url_cases.push(svc_s("ftp://example.com"));
+    parse_url_cases.push(svc_s("example.com"));
+    parse_url_cases.push(svc_s("http://"));
+    parse_url_cases.push(svc_s("http:///path"));
+    parse_url_cases.push(svc_s("http://example.com:80"));
+    parse_url_cases.push(svc_s("HTTP://example.com"));
+    parse_url_cases.push(svc_s("http://[::1]:4096"));
+    parse_url_cases.push(svc_s(""));
+    parse_url_cases.push(svc_s("http://example.com/a/b/"));
+    zi = 0;
+    while zi < len(parse_url_cases) {
+        pn("z.parse_url.", zi, show_str_result(svc_parse_server_url(parse_url_cases[zi])));
+        zi = zi + 1;
+    }
+    let infer_cases: Vec<Str> = Vec::new();
+    infer_cases.push(svc_s("http://example.com"));
+    infer_cases.push(svc_s("https://example.com/path"));
+    infer_cases.push(svc_s("ftp://example.com"));
+    infer_cases.push(svc_s("http://"));
+    infer_cases.push(svc_s("example.com"));
+    infer_cases.push(svc_s("example.com:8443"));
+    infer_cases.push(svc_s("example.com/path"));
+    infer_cases.push(svc_s("localhost"));
+    infer_cases.push(svc_s("localhost:4096"));
+    infer_cases.push(svc_s("127.0.0.1:4096"));
+    infer_cases.push(svc_s("[::1]:4096"));
+    infer_cases.push(svc_s("[::1]"));
+    infer_cases.push(svc_s("sub.localhost:3000/x"));
+    infer_cases.push(svc_s(""));
+    infer_cases.push(svc_s("/path"));
+    infer_cases.push(svc_s("example.com?x=1"));
+    infer_cases.push(svc_s("a://b"));
+    infer_cases.push(svc_s("example.com:abc"));
+    zi = 0;
+    while zi < len(infer_cases) {
+        pn("z.infer.", zi, show_str_result(svc_infer_server_url(infer_cases[zi])));
+        zi = zi + 1;
+    }
+
+    h_reset(&w, 53);
+    svc_w_set_env_list(&w, h_strs3("PATH=/bin", "OPENCODE_PASSWORD=old", "HOME=/home"));
+    let sa_script1: SvcSpawnScript = svc_spawn_default();
+    sa_script1.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:5001\"}\n");
+    svc_w_push_spawn(&w, sa_script1);
+    let sa1: SvcStandaloneRes = svc_start_standalone(&w, h_cmd_standalone());
+    if !sa1.ok {
+        p("aa.start.ok", svc_cat(svc_s("err:"), sa1.err));
+    } else {
+        p("aa.start.ok", svc_cat(svc_s("ok:"), show_endpoint(sa1.standalone.endpoint)));
+        pi("aa.start.pid", sa1.standalone.pid);
+        svc_clear_raise(&w);
+        svc_stop_standalone(&w, sa1.standalone);
+        h_guard(&w, "aa.stop", svc_s("unit"));
+    };
+    dump(&w, "aa1");
+    h_reset(&w, 53);
+    svc_w_set_env(&w, h_pairs1("OPENCODE_PRINT_LOGS", "1"));
+    let sa_script2: SvcSpawnScript = svc_spawn_default();
+    sa_script2.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:5002\"}\n");
+    svc_w_push_spawn(&w, sa_script2);
+    let sa2: SvcStandaloneRes = svc_start_standalone(&w, h_strs3("opencode", "serve", "--extra"));
+    if !sa2.ok {
+        p("aa.start.logs", svc_cat(svc_s("err:"), sa2.err));
+    } else {
+        p("aa.start.logs", svc_cat(svc_s("ok:"), show_endpoint(sa2.standalone.endpoint)));
+        svc_w_push_spawn(&w, svc_spawn_default());
+        svc_clear_raise(&w);
+        svc_stop_standalone(&w, sa2.standalone);
+        h_guard(&w, "aa.stop.kill", svc_s("unit"));
+    };
+    dump(&w, "aa2");
+}
+
+fn main_z1() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 53);
+    p("aa.start.empty", show_standalone_result(svc_start_standalone(&w, Vec::new())));
+    let sa_script3: SvcSpawnScript = svc_spawn_default();
+    sa_script3.stdout_text = svc_s("garbage\n");
+    svc_w_push_spawn(&w, sa_script3);
+    p("aa.start.garbage", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    let sa_script4: SvcSpawnScript = svc_spawn_default();
+    sa_script4.stdout_text = svc_s("{\"nope\":1}\n");
+    svc_w_push_spawn(&w, sa_script4);
+    p("aa.start.nourl", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    let sa_script5: SvcSpawnScript = svc_spawn_default();
+    sa_script5.stdout_text = svc_s("{\"url\":5}\n");
+    svc_w_push_spawn(&w, sa_script5);
+    p("aa.start.urlnum", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    let sa_script6: SvcSpawnScript = svc_spawn_default();
+    sa_script6.exit_kind = 1;
+    sa_script6.exit_code = 1;
+    sa_script6.exit_polls = 0;
+    sa_script6.stdout_text = svc_s("");
+    svc_w_push_spawn(&w, sa_script6);
+    p("aa.start.eof", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    svc_w_push_spawn(&w, svc_spawn_default());
+    p("aa.start.stall", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    let sa_script7: SvcSpawnScript = svc_spawn_default();
+    sa_script7.fail_err = svc_s("ENOENT");
+    svc_w_push_spawn(&w, sa_script7);
+    p("aa.start.spawnfail", show_standalone_result(svc_start_standalone(&w, h_cmd_standalone())));
+    dump(&w, "aa3");
+    h_reset(&w, 53);
+    let sa_script8: SvcSpawnScript = svc_spawn_default();
+    sa_script8.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:5003\"}\n");
+    sa_script8.term_polls = 0 - 1;
+    sa_script8.kill_polls = 0;
+    svc_w_push_spawn(&w, sa_script8);
+    let sa8: SvcStandaloneRes = svc_start_standalone(&w, h_cmd_standalone());
+    if !sa8.ok {
+        p("aa.start.killpath", svc_cat(svc_s("err:"), sa8.err));
+    } else {
+        p("aa.start.killpath", svc_cat(svc_s("ok:"), show_endpoint(sa8.standalone.endpoint)));
+        svc_clear_raise(&w);
+        svc_stop_standalone(&w, sa8.standalone);
+        h_guard(&w, "aa.stop.killpath", svc_s("unit"));
+    };
+    dump(&w, "aa4");
+
+    p("ab.endpoint.explicit", show_endpoint(svc_connection_endpoint(SvcConnection { kind: 0, endpoint: SvcEndpoint { url: svc_s("u"), password: Some(svc_s("p")) }, pid: 0, stdin_fd: 0 })));
+}
+
+fn main_z2() {
+    let w: SvcWorld = svc_w_make();
+    h_reset(&w, 59);
+    p("ab.both", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://x")), true, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(200, svc_s("{\"version\":\"3.0\",\"pid\":1}")), 4096, false);
+    svc_w_add_host(&w, svc_s("srv.example"));
+    p("ab.explicit.ok", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_env(&w, h_pairs1("OPENCODE_PASSWORD", "pw9"));
+    p("ab.explicit.auth", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(200, svc_s("{\"pid\":1}")), 4096, false);
+    p("ab.explicit.noversion", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(200, svc_s("junk")), 4096, false);
+    p("ab.explicit.badjson", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(200, svc_s("{\"version\":5}")), 4096, false);
+    p("ab.explicit.versionnum", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(401, svc_s("{\"name\":\"Unauthorized\",\"data\":{\"message\":\"bad password\"}}")), 4096, false);
+    p("ab.explicit.401named", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(401, svc_s("{}")), 4096, false);
+    p("ab.explicit.401bare", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(401, svc_s("{\"name\":\"X\"}")), 4096, false);
+    p("ab.explicit.401partial", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(401, svc_s("plain text")), 4096, false);
+    p("ab.explicit.401text", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(500, svc_s("oops")), 4096, false);
+    p("ab.explicit.500", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("srv.example"), 8443, h_raw_response(301, svc_s("redir")), 4096, false);
+    p("ab.explicit.301", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:8443")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    p("ab.explicit.down", show_connection_result(svc_resolve_connection(&w, h_paths(), Some(svc_s("http://srv.example:9999")), false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    dump(&w, "ab1");
+
+    h_reset(&w, 59);
+    let ab_script1: SvcSpawnScript = svc_spawn_default();
+    ab_script1.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:6001\"}\n");
+    svc_w_push_spawn(&w, ab_script1);
+    p("ab.standalone.flag", show_connection_result(svc_resolve_connection(&w, h_paths(), None, true, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"disabled\":true}"), 384);
+    let ab_script2: SvcSpawnScript = svc_spawn_default();
+    ab_script2.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:6002\"}\n");
+    svc_w_push_spawn(&w, ab_script2);
+    p("ab.disabled", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"disabled\":false}"), 384);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("m1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("ab.noautostart.discover", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, false, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(500, h_api_info_body("1.0", 777)), 4096, false);
+    let ab_script3: SvcSpawnScript = svc_spawn_default();
+    ab_script3.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:6003\"}\n");
+    svc_w_push_spawn(&w, ab_script3);
+    p("ab.noautostart.standalone", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, false, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    dump(&w, "ab2");
+
+    h_reset(&w, 59);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("m1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("ab.mismatch.error.ok", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 2, Some(svc_s("1.0")), None, h_cmd_service(), h_cmd_standalone())));
+    p("ab.mismatch.error.bad", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 2, Some(svc_s("2.0")), None, h_cmd_service(), h_cmd_standalone())));
+    p("ab.mismatch.ignore", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 0, Some(svc_s("2.0")), None, h_cmd_service(), h_cmd_standalone())));
+    dump(&w, "ab3");
+    h_reset(&w, 59);
+    svc_w_add_external(&w, 777, 0, 0, false);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("m1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    let ab_script4: SvcSpawnScript = svc_spawn_default();
+    ab_script4.reg_delay = 10;
+    ab_script4.reg_file = svc_s("/state/service-local.json");
+    ab_script4.reg_text = h_info_json(h_some("m2"), h_some("2.0"), h_some("pw"), "http://127.0.0.1:4096", 5000);
+    ab_script4.srv_host = svc_s("127.0.0.1");
+    ab_script4.srv_port = 4096;
+    ab_script4.srv_raw = h_raw_response(200, h_api_info_body("2.0", 5000));
+    svc_w_push_spawn(&w, ab_script4);
+    p("ab.mismatch.replace", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 1, Some(svc_s("2.0")), None, h_cmd_service(), h_cmd_standalone())));
+    dump(&w, "ab4");
+    h_reset(&w, 59);
+    svc_w_add_file(&w, svc_s("/config/service-local.json"), svc_s("{\"port\":\"bad\"}"), 384);
+    svc_w_add_file(&w, svc_s("/state/service-local.json"), h_info_json(h_some("m1"), h_some("1.0"), h_some("pw"), "http://127.0.0.1:4096", 777), 384);
+    svc_w_set_server(&w, svc_s("127.0.0.1"), 4096, h_raw_response(200, h_api_info_body("1.0", 777)), 4096, false);
+    p("ab.badcfg.ensure", show_connection_result(svc_resolve_connection(&w, h_paths(), None, false, true, 2, None, None, h_cmd_service(), h_cmd_standalone())));
+    dump(&w, "ab5");
+    h_reset(&w, 59);
+    let ab_script5: SvcSpawnScript = svc_spawn_default();
+    ab_script5.stdout_text = svc_s("{\"url\":\"http://127.0.0.1:6004\"}\n");
+    svc_w_push_spawn(&w, ab_script5);
+    p("ab.standalone.command", show_connection_result(svc_resolve_connection(&w, h_paths(), None, true, true, 2, None, None, h_strs1("serve"), h_strs1("myserve"))));
+    p("ab.standalone.fail", show_connection_result(svc_resolve_connection(&w, h_paths(), None, true, true, 2, None, None, h_cmd_service(), Vec::new())));
+    dump(&w, "ab6");
+}
+
+fn svc_bytes3(a: i64, b: i64, c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(a as u8);
+    out.push(b as u8);
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn svc_all_bytes() -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        out.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn svc_repeat(byte: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_pairs2(k1: string, v1: string, k2: string, v2: string) -> Vec<SvcPair> {
+    let out: Vec<SvcPair> = Vec::new();
+    out.push(h_pair(k1, v1));
+    out.push(h_pair(k2, v2));
+    return out;
+}
+
+fn h_parse_config(s: Str) -> SvcConfigJsonRes {
+    let parsed: SvcJsonParseRes = svc_json_parse(s);
+    if !parsed.ok {
+        return SvcConfigJsonRes { ok: false, config: svc_empty_config(), legacy: None, err: svc_cat(svc_s("parse:"), parsed.err) };
+    };
+    return svc_config_of_json(parsed.value);
+}
+
+fn h_parse_info(s: Str) -> Option<SvcInfo> {
+    let parsed: SvcJsonParseRes = svc_json_parse(s);
+    if !parsed.ok { return None; };
+    return svc_info_of_json(parsed.value);
+}
+
+fn svc_bytes2(a: i64, b: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(a as u8);
+    out.push(b as u8);
+    return str_from_vec(out);
+}
+
+fn show_http(r: SvcHttpRes) -> Str {
+    if !r.has { return svc_s("none"); };
+    let out: Str = svc_s("some:");
+    out = str_cat(out, svc_int_str(r.status));
+    out = str_cat(out, svc_s(":"));
+    out = str_cat(out, r.body);
+    return out;
+}
+
+fn show_incumbent(r: SvcIncumbentRes) -> Str {
+    if !r.has { return svc_s("none"); };
+    let out: Str = svc_cat(svc_s("some:"), show_endpoint(r.endpoint));
+    out = str_cat(out, svc_s(" state="));
+    out = str_cat(out, show_state(r.state));
+    return out;
+}
+
+fn h_probed(info: SvcInfo, state: i64, compatible: bool, version: Option<Str>) -> SvcProbed {
+    return SvcProbed { info: info, endpoint: svc_endpoint_of_info(info), version: version, state: state, compatible: compatible };
+}
+
+fn show_spawn_result(r: SvcSpawnRes) -> Str {
+    if r.ok { return svc_s("ok"); };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn h_strs4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(svc_s(a));
+    out.push(svc_s(b));
+    out.push(svc_s(c));
+    out.push(svc_s(d));
+    return out;
+}
+
+fn h_ensure_reg(pid: i64, version: Str) -> Str {
+    return h_info_json(h_some("e1"), Some(version), h_some("pw"), "http://127.0.0.1:4096", pid);
+}
+
+fn h_reg_script(pid: i64, version: Str, delay: i64) -> SvcSpawnScript {
+    let s: SvcSpawnScript = svc_spawn_default();
+    s.reg_delay = delay;
+    s.reg_file = svc_s("/state/service-local.json");
+    s.reg_text = h_ensure_reg(pid, svc_cat(version, svc_s("")));
+    s.srv_host = svc_s("127.0.0.1");
+    s.srv_port = 4096;
+    s.srv_raw = h_raw_response(200, h_api_info_body_str(version, pid));
+    return s;
+}
+
+fn h_api_info_body_str(version: Str, pid: i64) -> Str {
+    let out: Str = svc_s("{\"version\":\"");
+    out = str_cat(out, version);
+    out = str_cat(out, svc_s("\",\"pid\":"));
+    out = str_cat(out, svc_int_str(pid));
+    out = str_cat(out, svc_s("}"));
+    return out;
+}
+
+fn h_pairs3(k1: string, v1: string, k2: string, v2: string, k3: string, v3: string) -> Vec<SvcPair> {
+    let out: Vec<SvcPair> = h_pairs2(k1, v1, k2, v2);
+    out.push(h_pair(k3, v3));
+    return out;
+}
+
+fn h_mk_req(method_: Str, headers: Vec<SvcPair>) -> SvcRequest {
+    return SvcRequest { method_: method_, path: svc_s("/api/info"), query: Vec::new(), headers: headers, body: svc_s("") };
+}
+
+fn show_response(r: Option<SvcResponse>) -> Str {
+    match r {
+        None => { return svc_s("none"); },
+        Some(resp) => {
+            let out: Str = svc_s("some:");
+            out = str_cat(out, svc_int_str(resp.status));
+            out = str_cat(out, svc_s(" headers="));
+            out = str_cat(out, show_pairs(resp.headers));
+            out = str_cat(out, svc_s(" body="));
+            out = str_cat(out, resp.body);
+            return out;
+        }
+    };
+}
+
+fn h_iface(w: &SvcWorld, addr: string, family: string, internal: bool) {
+    w.sfields[23].push(svc_s(addr));
+    w.sfields[24].push(svc_s(family));
+    w.bfields[8].push(internal);
+}
+
+fn h_set_interfaces1(w: &SvcWorld) {
+    h_iface(&w, "192.168.1.10", "IPv4", false);
+    h_iface(&w, "fe80::1", "IPv6", false);
+    h_iface(&w, "127.0.0.1", "IPv4", true);
+    h_iface(&w, "10.0.0.5", "IPv4", false);
+    h_iface(&w, "192.168.1.10", "IPv4", false);
+}
+
+fn h_set_interfaces_empty(w: &SvcWorld) {
+    w.sfields[23] = Vec::new();
+    w.sfields[24] = Vec::new();
+    w.bfields[8] = Vec::new();
+}
+
+fn h_set_interfaces_error(w: &SvcWorld) {
+    w.sbools[1] = true;
+}
+
+fn h_decode(s: Str) -> SvcServerOptionsRes {
+    let parsed: SvcJsonParseRes = svc_json_parse(s);
+    if !parsed.ok {
+        return SvcServerOptionsRes {
+            ok: false,
+            options: SvcServerOptions { port: None, cors: None, app_name: None, app_version: None, app_channel: None, events_persist: None },
+            err: svc_cat(svc_s("parse:"), parsed.err),
+        };
+    };
+    return svc_decode_server_options(parsed.value);
+}
+
+fn show_server_options(o: SvcServerOptions) -> Str {
+    let out: Str = svc_s("port=");
+    out = str_cat(out, show_opt_int(o.port));
+    out = str_cat(out, svc_s(" cors="));
+    out = str_cat(out, show_opt_strs(o.cors));
+    out = str_cat(out, svc_s(" app="));
+    out = str_cat(out, show_opt(o.app_name));
+    out = str_cat(out, svc_s("/"));
+    out = str_cat(out, show_opt(o.app_version));
+    out = str_cat(out, svc_s("/"));
+    out = str_cat(out, show_opt(o.app_channel));
+    out = str_cat(out, svc_s(" persist="));
+    out = str_cat(out, show_opt_bool(o.events_persist));
+    return out;
+}
+
+fn show_server_options_result(r: SvcServerOptionsRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), show_server_options(r.options));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn h_mode_name(mode: i64) -> Str {
+    if mode == 1 { return svc_s("service"); };
+    if mode == 2 { return svc_s("stdio"); };
+    return svc_s("default");
+}
+
+fn show_resolved(r: SvcResolved) -> Str {
+    let out: Str = svc_s("mode=");
+    out = str_cat(out, h_mode_name(r.mode));
+    out = str_cat(out, svc_s(" hostname="));
+    out = str_cat(out, r.hostname);
+    out = str_cat(out, svc_s(" port="));
+    out = str_cat(out, show_opt_int(r.port));
+    out = str_cat(out, svc_s(" cors="));
+    out = str_cat(out, show_strs(r.cors));
+    out = str_cat(out, svc_s(" password="));
+    out = str_cat(out, r.password);
+    out = str_cat(out, svc_s(" envpw="));
+    out = str_cat(out, svc_bool_str(r.environment_password));
+    return out;
+}
+
+fn show_resolved_result(r: SvcResolvedRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), show_resolved(r.resolved));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn show_connection(c: SvcConnection) -> Str {
+    if c.kind == 0 {
+        return svc_cat(svc_s("explicit:"), show_endpoint(c.endpoint));
+    };
+    if c.kind == 1 {
+        let out: Str = svc_cat(svc_s("standalone:"), show_endpoint(c.endpoint));
+        out = str_cat(out, svc_s(" pid="));
+        out = str_cat(out, svc_int_str(c.pid));
+        return out;
+    };
+    return svc_cat(svc_s("managed:"), show_endpoint(c.endpoint));
+}
+
+fn show_connection_result(r: SvcConnectionRes) -> Str {
+    if r.ok {
+        return svc_cat(svc_s("ok:"), show_connection(r.connection));
+    };
+    return svc_cat(svc_s("err:"), r.err);
+}
+
+fn h_strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(svc_s(a));
+    out.push(svc_s(b));
+    out.push(svc_s(c));
+    return out;
+}
+
+fn show_standalone_result(r: SvcStandaloneRes) -> Str {
+    if r.ok { return svc_s("ok"); };
+    return svc_cat(svc_s("err:"), r.err);
+}
