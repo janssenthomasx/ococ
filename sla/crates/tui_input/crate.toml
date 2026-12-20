@@ -1,0 +1,4 @@
+name = "tui_input"
+deps = ["str_util", "float_bits_util"]
+entry = "src/tui_input.sla"
+oracle = "tests/tui_input_oracle.ml (real lib/tui_input.ml + real lib/fuzzy.ml + real lib/fuzzy_accents.ml over verbatim tui_util stub face)"
