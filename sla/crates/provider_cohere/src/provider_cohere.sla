@@ -1,0 +1,4692 @@
+// Provider_cohere -- SLA port of lib/provider_cohere.ml (Cohere
+// native v2 Chat protocol adapter + compatibility endpoint + native
+// /v2/embed). Behavior-equivalent port; see sla/GAPS.md G188-G191
+// for the mirrored dependency surfaces (Provider_openai error
+// classification incl. the Provider_error regex engine, Turn
+// events/usage, Stream JSON + SSE framing, Ai_core Media).
+//
+// Float payloads travel as f64 bit patterns in i64/u64 fields
+// (G6); Message.json is the `message` crate Json enum
+// (Null/Bool/Int/Float(bits)/Text/Arr/Obj).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+@import "../../generation/src/generation.sla"
+@import "../../json/src/json.sla"
+
+fn pc_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+struct PcOptStr {
+    has: bool,
+    value: Str,
+}
+
+struct PcOptI {
+    has: bool,
+    value: i64,
+}
+
+struct PcOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn pc_opt_str_none() -> PcOptStr {
+    return PcOptStr { has: false, value: pc_s("") };
+}
+
+fn pc_opt_str_some(v: Str) -> PcOptStr {
+    return PcOptStr { has: true, value: v };
+}
+
+fn pc_opt_i_none() -> PcOptI {
+    return PcOptI { has: false, value: 0 };
+}
+
+fn pc_opt_f_none() -> PcOptF {
+    return PcOptF { has: false, bits: 0 };
+}
+
+// ---------- Message.json helpers (Provider_openai face) ----------
+
+fn pc_pc_json_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pc_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_pc_json_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(pc_json_clone_field(&fields[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_json_clone_field(f: &JsonField) -> JsonField {
+    let key: Str = f.key;
+    let value: Json = pc_json_clone(&f.value);
+    return JsonField { key: key, value: value };
+}
+
+fn pc_json_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(v) => { Json::Int(v) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let its: Vec<Json> = items;
+            Json::Arr(pc_pc_json_items(&its))
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            Json::Obj(pc_pc_json_fields(&fs))
+        }
+    };
+}
+
+// Tags: 0 Null, 1 Bool, 2 Int, 3 Float, 4 Text, 5 Arr, 6 Obj.
+fn pc_json_tag(j: &Json) -> i64 {
+    let t: i64 = 0;
+    match j {
+        Json::Null => { t = 0; },
+        Json::Bool(_) => { t = 1; },
+        Json::Int(_) => { t = 2; },
+        Json::Float(_) => { t = 3; },
+        Json::Text(_) => { t = 4; },
+        Json::Arr(_) => { t = 5; },
+        Json::Obj(_) => { t = 6; }
+    };
+    return t;
+}
+
+fn pc_json_bool(j: &Json) -> bool {
+    let v: bool = false;
+    match j {
+        Json::Bool(b) => { v = b; },
+        _ => { v = false; }
+    };
+    return v;
+}
+
+fn pc_json_int(j: &Json) -> i64 {
+    let v: i64 = 0;
+    match j {
+        Json::Int(x) => { v = x; },
+        _ => { v = 0; }
+    };
+    return v;
+}
+
+fn pc_json_float_bits(j: &Json) -> u64 {
+    let v: u64 = 0;
+    match j {
+        Json::Float(bits) => { v = bits; },
+        _ => { v = 0; }
+    };
+    return v;
+}
+
+fn pc_json_text(j: &Json) -> Str {
+    let v: Str = pc_s("");
+    match j {
+        Json::Text(s) => { v = s; },
+        _ => { v = pc_s(""); }
+    };
+    return v;
+}
+
+fn pc_json_items(j: &Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    match j {
+        Json::Arr(items) => { v = items; },
+        _ => { v = Vec::new(); }
+    };
+    return v;
+}
+
+fn pc_json_fields(j: &Json) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    match j {
+        Json::Obj(fields) => { v = fields; },
+        _ => { v = Vec::new(); }
+    };
+    return v;
+}
+
+fn pc_json_is_obj(j: &Json) -> bool {
+    return pc_json_tag(j) == 6;
+}
+
+fn pc_json_is_arr(j: &Json) -> bool {
+    return pc_json_tag(j) == 5;
+}
+
+// Provider_openai.field: first association wins.
+fn pc_field_idx(j: &Json, name: Str) -> i64 {
+    if pc_json_tag(j) != 6 { return 0 - 1; };
+    let fields: Vec<JsonField> = pc_json_fields(j);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pc_field_clone(j: &Json, name: Str) -> Json {
+    let idx: i64 = pc_field_idx(j, name);
+    if idx < 0 { return Json::Null; };
+    let fields: Vec<JsonField> = pc_json_fields(j);
+    return pc_json_clone(&fields[idx].value);
+}
+
+fn pc_field_has(j: &Json, name: Str) -> bool {
+    return pc_field_idx(j, name) >= 0;
+}
+
+fn pc_string_field(j: &Json, name: Str) -> PcOptStr {
+    let idx: i64 = pc_field_idx(j, name);
+    if idx < 0 { return pc_opt_str_none(); };
+    let fields: Vec<JsonField> = pc_json_fields(j);
+    if pc_json_tag(&fields[idx].value) != 4 { return pc_opt_str_none(); };
+    return pc_opt_str_some(pc_json_text(&fields[idx].value));
+}
+
+fn pc_float_field(j: &Json, name: Str) -> PcOptF {
+    let idx: i64 = pc_field_idx(j, name);
+    if idx < 0 { return pc_opt_f_none(); };
+    let fields: Vec<JsonField> = pc_json_fields(j);
+    let tag: i64 = pc_json_tag(&fields[idx].value);
+    if tag == 2 {
+        return PcOptF { has: true, bits: f64_to_bits(pc_json_int(&fields[idx].value) as f64) };
+    };
+    if tag == 3 {
+        return PcOptF { has: true, bits: pc_json_float_bits(&fields[idx].value) };
+    };
+    return pc_opt_f_none();
+}
+
+fn pc_int_of_float_bits(bits: u64) -> i64 {
+    // OCaml int_of_float truncates toward zero; out-of-range is
+    // platform-defined in the original and avoided by the
+    // differential. Clamp to the OCaml int range.
+    let f: f64 = f64_from_bits(bits);
+    if f != f { return 0; };
+    if f >= 4611686018427387904.0 { return 4611686018427387903; };
+    if f <= 0.0 - 4611686018427387904.0 { return 0 - 4611686018427387904; };
+    return f as i64;
+}
+
+fn pc_int_field(j: &Json, name: Str) -> PcOptI {
+    let idx: i64 = pc_field_idx(j, name);
+    if idx < 0 { return pc_opt_i_none(); };
+    let fields: Vec<JsonField> = pc_json_fields(j);
+    let tag: i64 = pc_json_tag(&fields[idx].value);
+    if tag == 2 {
+        return PcOptI { has: true, value: pc_json_int(&fields[idx].value) };
+    };
+    if tag == 3 {
+        return PcOptI { has: true, value: pc_int_of_float_bits(pc_json_float_bits(&fields[idx].value)) };
+    };
+    return pc_opt_i_none();
+}
+
+fn pc_jf_str(fields: &Vec<JsonField>, key: string, value: Str) {
+    let k: Str = pc_s(key);
+    fields.push(JsonField { key: k, value: Json::Text(value) });
+}
+
+fn pc_jf_bool(fields: &Vec<JsonField>, key: string, value: bool) {
+    let k: Str = pc_s(key);
+    fields.push(JsonField { key: k, value: Json::Bool(value) });
+}
+
+fn pc_jf_int(fields: &Vec<JsonField>, key: string, value: i64) {
+    let k: Str = pc_s(key);
+    fields.push(JsonField { key: k, value: Json::Int(value) });
+}
+
+fn pc_jf_json(fields: &Vec<JsonField>, key: string, value: Json) {
+    let k: Str = pc_s(key);
+    fields.push(JsonField { key: k, value: value });
+}
+
+fn pc_jf_clone(fields: &Vec<JsonField>, key: string, value: &Json) {
+    let k: Str = pc_s(key);
+    let v: Json = pc_json_clone(value);
+    fields.push(JsonField { key: k, value: v });
+}
+
+fn pc_obj1(k1: string, v1: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_json(&fields, k1, v1);
+    return Json::Obj(fields);
+}
+
+fn pc_obj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_json(&fields, k1, v1);
+    pc_jf_json(&fields, k2, v2);
+    return Json::Obj(fields);
+}
+
+fn pc_obj3(k1: string, v1: Json, k2: string, v2: Json, k3: string, v3: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_json(&fields, k1, v1);
+    pc_jf_json(&fields, k2, v2);
+    pc_jf_json(&fields, k3, v3);
+    return Json::Obj(fields);
+}
+
+// ---------- float formatting (Provider_openai.json_to_string) ----------
+
+fn pc_f_is_integer(bits: u64) -> bool {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        return frac == 0;
+    };
+    if exp_field == 0 {
+        return frac == 0;
+    };
+    let e: i64 = (exp_field as i64) - 1075;
+    if e >= 0 { return true; };
+    if e < 0 - 52 { return false; };
+    let m: u64 = frac | 4503599627370496;
+    let mask: u64 = (1 << ((0 - e) as u64)) - 1;
+    return (m & mask) == 0;
+}
+
+// Exact %.1f: round-half-even of |f| * 10 rendered as decimal
+// digits (bignum by repeated doubling), then insert the point.
+fn pc_digits_double(digits: &Vec<i64>) {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < len(digits) {
+        let v: i64 = digits[i] * 2 + carry;
+        digits[i] = v % 10;
+        carry = v / 10;
+        i = i + 1;
+    }
+    if carry > 0 { digits.push(carry); };
+}
+
+fn pc_format_f1(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac != 0 {
+            if neg { return pc_s("-nan"); };
+            return pc_s("nan");
+        };
+        if neg { return pc_s("-inf"); };
+        return pc_s("inf");
+    };
+    let f: f64 = f64_from_bits(bits);
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let parts: GnParts = gn_f64_parts(a);
+    // scaled = round_half_even(m * 2^e * 10) = round(m * 5 * 2^(e+1))
+    let m5: u64 = parts.m * 5;
+    let sh: i64 = parts.e + 1;
+    let digits: Vec<i64> = Vec::new();
+    if sh >= 0 {
+        // integer = m5 << sh
+        let v: u64 = m5;
+        if v == 0 { digits.push(0); };
+        while v > 0 {
+            digits.push((v % 10) as i64);
+            v = v / 10;
+        }
+        let i: i64 = 0;
+        while i < sh {
+            pc_digits_double(&digits);
+            i = i + 1;
+        }
+    } else {
+        // round(m5 / 2^(-sh)) half-even; m5 < 2^56, fits u64 math
+        let s: i64 = 0 - sh;
+        let q: u64 = 0;
+        if s < 64 {
+            q = m5 >> (s as u64);
+            let dropped: u64 = m5 & ((1 << (s as u64)) - 1);
+            let halfway: u64 = 1 << ((s - 1) as u64);
+            if dropped > halfway || (dropped == halfway && (q & 1) == 1) {
+                q = q + 1;
+            };
+        };
+        let v: u64 = q;
+        if v == 0 { digits.push(0); };
+        while v > 0 {
+            digits.push((v % 10) as i64);
+            v = v / 10;
+        }
+    };
+    // digits little-endian; render with one fractional digit
+    let out: Str = pc_s("");
+    if neg { out = str_cat(out, pc_s("-")); };
+    if len(digits) == 1 {
+        out = str_cat(out, pc_s("0."));
+        out = str_cat(out, pc_digit_str(digits[0]));
+        return out;
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 1 {
+        out = str_cat(out, pc_digit_str(digits[i]));
+        i = i - 1;
+    }
+    out = str_cat(out, pc_s("."));
+    out = str_cat(out, pc_digit_str(digits[0]));
+    return out;
+}
+
+fn pc_digit_str(d: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push((48 + d) as u8);
+    return str_from_vec(b);
+}
+
+fn pc_format_float_json(bits: u64) -> Str {
+    if pc_f_is_integer(bits) {
+        return pc_format_f1(bits);
+    };
+    return gn_format_g(f64_from_bits(bits));
+}
+
+// Json.to_string string quoting (lib/json.ml escape_into).
+fn pc_json_quote(s: Str) -> Str {
+    let out: Str = pc_s("\"");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out = str_cat(out, pc_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, pc_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, pc_s("\\n")); }
+        else if c == 13 { out = str_cat(out, pc_s("\\r")); }
+        else if c == 9 { out = str_cat(out, pc_s("\\t")); }
+        else if c == 8 { out = str_cat(out, pc_s("\\b")); }
+        else if c == 12 { out = str_cat(out, pc_s("\\f")); }
+        else if c < 32 {
+            out = str_cat(out, pc_s("\\u00"));
+            out = str_cat(out, pc_hex2(c));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    out = str_cat(out, pc_s("\""));
+    return out;
+}
+
+fn pc_hex2(c: i64) -> Str {
+    let hex: Str = pc_s("0123456789abcdef");
+    let out: Str = str_sub(hex, (c / 16) as u64, 1);
+    out = str_cat(out, str_sub(hex, (c % 16) as u64, 1));
+    return out;
+}
+
+fn pc_json_to_string(j: &Json) -> Str {
+    let out: Str = pc_s("");
+    let tag: i64 = pc_json_tag(j);
+    if tag == 0 { out = pc_s("null"); }
+    else if tag == 1 {
+        if pc_json_bool(j) { out = pc_s("true"); } else { out = pc_s("false"); };
+    }
+    else if tag == 2 { out = gn_i64_str(pc_json_int(j)); }
+    else if tag == 3 { out = pc_format_float_json(pc_json_float_bits(j)); }
+    else if tag == 4 { out = pc_json_quote(pc_json_text(j)); }
+    else if tag == 5 {
+        out = pc_s("[");
+        let items: Vec<Json> = pc_json_items(j);
+        let i: i64 = 0;
+        while i < len(items) {
+            if i > 0 { out = str_cat(out, pc_s(",")); };
+            out = str_cat(out, pc_json_item_string(&items[i]));
+            i = i + 1;
+        }
+        out = str_cat(out, pc_s("]"));
+    } else {
+        out = pc_s("{");
+        let fields: Vec<JsonField> = pc_json_fields(j);
+        let i: i64 = 0;
+        while i < len(fields) {
+            if i > 0 { out = str_cat(out, pc_s(",")); };
+            out = str_cat(out, pc_field_string(&fields[i]));
+            i = i + 1;
+        }
+        out = str_cat(out, pc_s("}"));
+    };
+    return out;
+}
+
+fn pc_json_item_string(j: &Json) -> Str {
+    return pc_json_to_string(j);
+}
+
+fn pc_field_string(f: &JsonField) -> Str {
+    let out: Str = pc_json_quote(f.key);
+    out = str_cat(out, pc_s(":"));
+    out = str_cat(out, pc_json_to_string(&f.value));
+    return out;
+}
+
+// ---------- string helpers ----------
+
+fn pc_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn pc_lowercase(s: Str) -> Str {
+    let out: Str = pc_s("");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = pc_lower(str_byte(s, i));
+        out = str_cat(out, str_sub(pc_s("x"), 0, 0));
+        out = pc_push_byte(out, c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_push_byte(s: Str, c: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(c as u8);
+    return str_cat(s, str_from_vec(b));
+}
+
+fn pc_contains_sub(haystack: Str, needle: Str) -> bool {
+    let lh: u64 = haystack.len;
+    let ln: u64 = needle.len;
+    if ln == 0 { return true; };
+    if ln > lh { return false; };
+    let i: u64 = 0;
+    while i + ln <= lh {
+        if str_equal(str_sub(haystack, i, ln), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Provider_openai.contains_ci
+fn pc_contains_ci(haystack: Str, needle: Str) -> bool {
+    return pc_contains_sub(pc_lowercase(haystack), pc_lowercase(needle));
+}
+
+fn pc_starts_with(prefix: Str, s: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn pc_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+// ---------- Provider_error mini regex engine (mirror) ----------
+//
+// Arena AST. Kinds: 0 Empty, 1 Char, 2 Any, 3 Class, 4 Seq,
+// 5 Alt, 6 Rep, 7 Group, 8 Capture, 9 Start, 10 End,
+// 11 Word_boundary, 12 Lookahead, 13 Lookbehind.
+// Class items: 0 char-eq (lower), 1 range [lo,hi] (lower),
+// 2 digit, 3 space, 4 word, 5 not-digit, 6 not-space,
+// 7 not-word, 8 char-eq-or-dash (range fallback).
+
+struct PcClassItem {
+    kind: i64,
+    lo: i64,
+    hi: i64,
+}
+
+struct PcRe {
+    kind: i64,
+    ch: i64,
+    lo: i64,
+    hi: i64,
+    neg: bool,
+    items: Vec<i64>,
+    class_items: Vec<PcClassItem>,
+}
+
+struct PcReParser {
+    src: Str,
+    i: i64,
+    nodes: Vec<PcRe>,
+}
+
+fn pc_re_new_node(p: &PcReParser, kind: i64) -> i64 {
+    let idx: i64 = len(p.nodes);
+    let items: Vec<i64> = Vec::new();
+    let class_items: Vec<PcClassItem> = Vec::new();
+    p.nodes.push(PcRe { kind: kind, ch: 0, lo: 0, hi: 0 - 1, neg: false, items: items, class_items: class_items });
+    return idx;
+}
+
+fn pc_re_peek(p: &PcReParser) -> i64 {
+    if p.i < (p.src.len as i64) {
+        return str_byte(p.src, p.i as u64);
+    };
+    return 0 - 1;
+}
+
+fn pc_re_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn pc_re_is_word(c: i64) -> bool {
+    return pc_re_is_digit(c) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+fn pc_re_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11;
+}
+
+fn pc_re_parse(src: Str) -> Vec<PcRe> {
+    let p: PcReParser = PcReParser { src: src, i: 0, nodes: Vec::new() };
+    let root: i64 = pc_re_alt(&p);
+    // nodes[0] is not the root in general; move root to index 0 by
+    // wrapping: rebuild with root first is unnecessary -- callers
+    // use pc_re_parse_root. Keep nodes as built and remember root
+    // via a trailing marker node appended at the end.
+    let marker: i64 = pc_re_new_node(&p, 0);
+    p.nodes[marker].items.push(root);
+    return p.nodes;
+}
+
+fn pc_re_root(nodes: &Vec<PcRe>) -> i64 {
+    return nodes[len(nodes) - 1].items[0];
+}
+
+fn pc_re_alt(p: &PcReParser) -> i64 {
+    let first: i64 = pc_re_seq(p);
+    if pc_re_peek(p) == 124 {
+        p.i = p.i + 1;
+        let alt: i64 = pc_re_new_node(p, 5);
+        p.nodes[alt].items.push(first);
+        pc_re_alt_rest(p, alt);
+        return alt;
+    };
+    return first;
+}
+
+fn pc_re_alt_rest(p: &PcReParser, alt: i64) {
+    let item: i64 = pc_re_seq(p);
+    p.nodes[alt].items.push(item);
+    if pc_re_peek(p) == 124 {
+        p.i = p.i + 1;
+        pc_re_alt_rest(p, alt);
+    };
+}
+
+fn pc_re_seq(p: &PcReParser) -> i64 {
+    let seq: i64 = pc_re_new_node(p, 4);
+    let go_on: bool = true;
+    while go_on {
+        let c: i64 = pc_re_peek(p);
+        if c < 0 || c == 124 || c == 41 {
+            go_on = false;
+        } else {
+            let item: i64 = pc_re_quantified(p);
+            p.nodes[seq].items.push(item);
+        };
+    }
+    return seq;
+}
+
+fn pc_re_maybe_lazy(p: &PcReParser) {
+    if pc_re_peek(p) == 63 {
+        p.i = p.i + 1;
+    };
+}
+
+fn pc_re_quantified(p: &PcReParser) -> i64 {
+    let atom: i64 = pc_re_atom(p);
+    let c: i64 = pc_re_peek(p);
+    if c == 42 {
+        p.i = p.i + 1;
+        pc_re_maybe_lazy(p);
+        return pc_re_rep(p, atom, 0, 0 - 1);
+    };
+    if c == 43 {
+        p.i = p.i + 1;
+        pc_re_maybe_lazy(p);
+        return pc_re_rep(p, atom, 1, 0 - 1);
+    };
+    if c == 63 {
+        p.i = p.i + 1;
+        pc_re_maybe_lazy(p);
+        return pc_re_rep(p, atom, 0, 1);
+    };
+    if c == 123 {
+        return pc_re_brace(p, atom);
+    };
+    return atom;
+}
+
+fn pc_re_rep(p: &PcReParser, atom: i64, lo: i64, hi: i64) -> i64 {
+    let rep: i64 = pc_re_new_node(p, 6);
+    p.nodes[rep].lo = lo;
+    p.nodes[rep].hi = hi;
+    p.nodes[rep].items.push(atom);
+    return rep;
+}
+
+fn pc_re_num(p: &PcReParser) -> PcOptI {
+    let v: i64 = 0;
+    let any: bool = false;
+    while pc_re_is_digit(pc_re_peek(p)) {
+        v = v * 10 + (pc_re_peek(p) - 48);
+        any = true;
+        p.i = p.i + 1;
+    }
+    if any { return PcOptI { has: true, value: v }; };
+    return pc_opt_i_none();
+}
+
+fn pc_re_brace(p: &PcReParser, atom: i64) -> i64 {
+    let save: i64 = p.i;
+    p.i = p.i + 1;
+    let lo: PcOptI = pc_re_num(p);
+    if !lo.has {
+        p.i = save;
+        return atom;
+    };
+    let c: i64 = pc_re_peek(p);
+    if c == 125 {
+        p.i = p.i + 1;
+        pc_re_maybe_lazy(p);
+        return pc_re_rep(p, atom, lo.value, lo.value);
+    };
+    if c == 44 {
+        p.i = p.i + 1;
+        if pc_re_peek(p) == 125 {
+            p.i = p.i + 1;
+            pc_re_maybe_lazy(p);
+            return pc_re_rep(p, atom, lo.value, 0 - 1);
+        };
+        let hi: PcOptI = pc_re_num(p);
+        if hi.has && pc_re_peek(p) == 125 {
+            p.i = p.i + 1;
+            pc_re_maybe_lazy(p);
+            return pc_re_rep(p, atom, lo.value, hi.value);
+        };
+        p.i = save;
+        return atom;
+    };
+    p.i = save;
+    return atom;
+}
+
+fn pc_re_atom(p: &PcReParser) -> i64 {
+    let c: i64 = pc_re_peek(p);
+    if c < 0 {
+        return pc_re_new_node(p, 0);
+    };
+    if c == 40 {
+        return pc_re_group(p);
+    };
+    if c == 91 {
+        return pc_re_class(p);
+    };
+    if c == 46 {
+        p.i = p.i + 1;
+        return pc_re_new_node(p, 2);
+    };
+    if c == 94 {
+        p.i = p.i + 1;
+        return pc_re_new_node(p, 9);
+    };
+    if c == 36 {
+        p.i = p.i + 1;
+        return pc_re_new_node(p, 10);
+    };
+    if c == 92 {
+        p.i = p.i + 1;
+        return pc_re_escape(p);
+    };
+    p.i = p.i + 1;
+    let node: i64 = pc_re_new_node(p, 1);
+    p.nodes[node].ch = pc_lower(c);
+    return node;
+}
+
+fn pc_re_group(p: &PcReParser) -> i64 {
+    p.i = p.i + 1;
+    let n: i64 = p.src.len as i64;
+    if p.i + 1 < n && str_byte(p.src, p.i as u64) == 63 {
+        p.i = p.i + 1;
+        let g: i64 = str_byte(p.src, p.i as u64);
+        if g == 58 {
+            p.i = p.i + 1;
+            let inner: i64 = pc_re_alt(p);
+            pc_re_expect(p, 41);
+            let node: i64 = pc_re_new_node(p, 7);
+            p.nodes[node].items.push(inner);
+            return node;
+        };
+        if g == 61 {
+            p.i = p.i + 1;
+            let inner: i64 = pc_re_alt(p);
+            pc_re_expect(p, 41);
+            let node: i64 = pc_re_new_node(p, 12);
+            p.nodes[node].neg = true;
+            p.nodes[node].items.push(inner);
+            return node;
+        };
+        if g == 33 {
+            p.i = p.i + 1;
+            let inner: i64 = pc_re_alt(p);
+            pc_re_expect(p, 41);
+            let node: i64 = pc_re_new_node(p, 12);
+            p.nodes[node].neg = false;
+            p.nodes[node].items.push(inner);
+            return node;
+        };
+        if g == 60 {
+            p.i = p.i + 1;
+            let positive: bool = str_byte(p.src, p.i as u64) == 61;
+            p.i = p.i + 1;
+            let inner: i64 = pc_re_alt(p);
+            pc_re_expect(p, 41);
+            let node: i64 = pc_re_new_node(p, 13);
+            p.nodes[node].neg = positive;
+            p.nodes[node].items.push(inner);
+            return node;
+        };
+        // unsupported group in the original (failwith); patterns
+        // in the tables never reach this. Treat as empty.
+        return pc_re_new_node(p, 0);
+    };
+    let inner: i64 = pc_re_alt(p);
+    pc_re_expect(p, 41);
+    let node: i64 = pc_re_new_node(p, 8);
+    p.nodes[node].items.push(inner);
+    return node;
+}
+
+fn pc_re_expect(p: &PcReParser, c: i64) {
+    if pc_re_peek(p) == c {
+        p.i = p.i + 1;
+    };
+}
+
+fn pc_re_escape(p: &PcReParser) -> i64 {
+    let c: i64 = pc_re_peek(p);
+    if c < 0 {
+        let node: i64 = pc_re_new_node(p, 1);
+        p.nodes[node].ch = 92;
+        return node;
+    };
+    p.i = p.i + 1;
+    if c == 100 { return pc_re_class_escape(p, 2); };
+    if c == 68 { return pc_re_class_escape(p, 5); };
+    if c == 115 { return pc_re_class_escape(p, 3); };
+    if c == 83 { return pc_re_class_escape(p, 6); };
+    if c == 119 { return pc_re_class_escape(p, 4); };
+    if c == 87 { return pc_re_class_escape(p, 7); };
+    if c == 98 { return pc_re_new_node(p, 11); };
+    let node: i64 = pc_re_new_node(p, 1);
+    if c == 110 { p.nodes[node].ch = 10; }
+    else if c == 114 { p.nodes[node].ch = 13; }
+    else if c == 116 { p.nodes[node].ch = 9; }
+    else { p.nodes[node].ch = pc_lower(c); };
+    return node;
+}
+
+fn pc_re_class_escape(p: &PcReParser, item_kind: i64) -> i64 {
+    let node: i64 = pc_re_new_node(p, 3);
+    p.nodes[node].class_items.push(PcClassItem { kind: item_kind, lo: 0, hi: 0 });
+    return node;
+}
+
+// read_char: returns PcOptI (char) or none when a class escape
+// pushed a predicate into `node`.
+fn pc_re_class_read_char(p: &PcReParser, node: i64) -> PcOptI {
+    let c: i64 = pc_re_peek(p);
+    if c == 92 {
+        p.i = p.i + 1;
+        let e: i64 = pc_re_peek(p);
+        if e == 100 || e == 115 || e == 119 || e == 68 || e == 83 || e == 87 {
+            p.i = p.i + 1;
+            let kind: i64 = 2;
+            if e == 115 || e == 83 { kind = 3; };
+            if e == 119 || e == 87 { kind = 4; };
+            if e >= 65 && e <= 90 { kind = kind + 3; };
+            p.nodes[node].class_items.push(PcClassItem { kind: kind, lo: 0, hi: 0 });
+            return pc_opt_i_none();
+        };
+        if e < 0 { return pc_opt_i_none(); };
+        p.i = p.i + 1;
+        let ch: i64 = pc_lower(e);
+        if e == 110 { ch = 10; };
+        if e == 114 { ch = 13; };
+        if e == 116 { ch = 9; };
+        if e == 98 { ch = 8; };
+        if e == 102 { ch = 12; };
+        if e == 118 { ch = 11; };
+        if e == 48 { ch = 0; };
+        return PcOptI { has: true, value: ch };
+    };
+    if c < 0 { return pc_opt_i_none(); };
+    p.i = p.i + 1;
+    return PcOptI { has: true, value: pc_lower(c) };
+}
+
+fn pc_re_class(p: &PcReParser) -> i64 {
+    p.i = p.i + 1;
+    let node: i64 = pc_re_new_node(p, 3);
+    if pc_re_peek(p) == 94 {
+        p.i = p.i + 1;
+        p.nodes[node].neg = true;
+    };
+    let first: bool = true;
+    let go_on: bool = true;
+    while go_on {
+        let c: i64 = pc_re_peek(p);
+        if c == 93 && !first {
+            go_on = false;
+        } else if c < 0 {
+            go_on = false;
+        } else {
+            first = false;
+            let lo: PcOptI = pc_re_class_read_char(p, node);
+            if lo.has {
+                pc_re_class_item(p, node, lo.value);
+            };
+        };
+    }
+    pc_re_expect(p, 93);
+    return node;
+}
+
+fn pc_re_class_item(p: &PcReParser, node: i64, lo: i64) {
+    let n: i64 = p.src.len as i64;
+    if pc_re_peek(p) == 45 && p.i + 1 < n && str_byte(p.src, (p.i + 1) as u64) != 93 {
+        p.i = p.i + 1;
+        let hi: PcOptI = pc_re_class_read_char(p, node);
+        if hi.has {
+            p.nodes[node].class_items.push(PcClassItem { kind: 1, lo: lo, hi: hi.value });
+        } else {
+            p.nodes[node].class_items.push(PcClassItem { kind: 8, lo: lo, hi: 0 });
+        };
+    } else {
+        p.nodes[node].class_items.push(PcClassItem { kind: 0, lo: lo, hi: 0 });
+    };
+}
+
+// Matcher with explicit continuation frames.
+// Frame kinds: 0 node, 1 rep-continue, 2 capture-end.
+struct PcReFrame {
+    kind: i64,
+    node: i64,
+    count: i64,
+    start: i64,
+}
+
+struct PcReMatch {
+    has: bool,
+    end: i64,
+    caps: Vec<i64>,
+}
+
+fn pc_re_no_match() -> PcReMatch {
+    let caps: Vec<i64> = Vec::new();
+    return PcReMatch { has: false, end: 0, caps: caps };
+}
+
+fn pc_re_class_item_matches(item: &PcClassItem, c: i64) -> bool {
+    let r: bool = false;
+    if item.kind == 0 { r = pc_lower(c) == item.lo; }
+    else if item.kind == 1 {
+        let lc: i64 = pc_lower(c);
+        r = lc >= item.lo && lc <= item.hi;
+    }
+    else if item.kind == 2 { r = pc_re_is_digit(c); }
+    else if item.kind == 3 { r = pc_re_is_space(c); }
+    else if item.kind == 4 { r = pc_re_is_word(c); }
+    else if item.kind == 5 { r = !pc_re_is_digit(c); }
+    else if item.kind == 6 { r = !pc_re_is_space(c); }
+    else if item.kind == 7 { r = !pc_re_is_word(c); }
+    else { r = pc_lower(c) == item.lo || c == 45; };
+    return r;
+}
+
+fn pc_re_class_matches(node: &PcRe, c: i64) -> bool {
+    let any: bool = false;
+    let i: i64 = 0;
+    while i < len(node.class_items) {
+        if pc_re_class_item_matches(&node.class_items[i], c) {
+            any = true;
+        };
+        i = i + 1;
+    }
+    return any != node.neg;
+}
+
+fn pc_re_frames_copy(frames: &Vec<PcReFrame>) -> Vec<PcReFrame> {
+    let out: Vec<PcReFrame> = Vec::new();
+    let i: i64 = 0;
+    while i < len(frames) {
+        out.push(PcReFrame { kind: frames[i].kind, node: frames[i].node, count: frames[i].count, start: frames[i].start });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_re_caps_copy(caps: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(caps) {
+        out.push(caps[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_re_prepend_nodes(nodes: &Vec<i64>, rest: &Vec<PcReFrame>) -> Vec<PcReFrame> {
+    let out: Vec<PcReFrame> = Vec::new();
+    let i: i64 = 0;
+    while i < len(nodes) {
+        out.push(PcReFrame { kind: 0, node: nodes[i], count: 0, start: 0 });
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(rest) {
+        out.push(PcReFrame { kind: rest[j].kind, node: rest[j].node, count: rest[j].count, start: rest[j].start });
+        j = j + 1;
+    }
+    return out;
+}
+
+fn pc_re_prepend_one(node: i64, rest: &Vec<PcReFrame>) -> Vec<PcReFrame> {
+    let out: Vec<PcReFrame> = Vec::new();
+    out.push(PcReFrame { kind: 0, node: node, count: 0, start: 0 });
+    let j: i64 = 0;
+    while j < len(rest) {
+        out.push(PcReFrame { kind: rest[j].kind, node: rest[j].node, count: rest[j].count, start: rest[j].start });
+        j = j + 1;
+    }
+    return out;
+}
+
+fn pc_re_tail(frames: &Vec<PcReFrame>) -> Vec<PcReFrame> {
+    let out: Vec<PcReFrame> = Vec::new();
+    let i: i64 = 1;
+    while i < len(frames) {
+        out.push(PcReFrame { kind: frames[i].kind, node: frames[i].node, count: frames[i].count, start: frames[i].start });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_re_run(nodes: &Vec<PcRe>, s: Str, frames: Vec<PcReFrame>, pos: i64, caps: Vec<i64>) -> PcReMatch {
+    if len(frames) == 0 {
+        return PcReMatch { has: true, end: pos, caps: caps };
+    };
+    let frame: PcReFrame = frames[0];
+    let rest: Vec<PcReFrame> = pc_re_tail(&frames);
+    if frame.kind == 3 {
+        if pos == frame.count {
+            return PcReMatch { has: true, end: pos, caps: caps };
+        };
+        return pc_re_no_match();
+    };
+    if frame.kind == 2 {
+        let next_caps: Vec<i64> = pc_re_caps_copy(&caps);
+        next_caps.push(frame.start);
+        next_caps.push(pos);
+        return pc_re_run(nodes, s, rest, pos, next_caps);
+    };
+    if frame.kind == 1 {
+        if pos == frame.start {
+            return pc_re_no_match();
+        };
+        return pc_re_rep_decide(nodes, s, frame.node, frame.count, rest, pos, caps);
+    };
+    return pc_re_run_node(nodes, s, frame.node, rest, pos, caps);
+}
+
+fn pc_re_rep_decide(nodes: &Vec<PcRe>, s: Str, node: i64, count: i64, rest: Vec<PcReFrame>, pos: i64, caps: Vec<i64>) -> PcReMatch {
+    let rep: &PcRe = &nodes[node];
+    let lo: i64 = rep.lo;
+    let hi: i64 = rep.hi;
+    let inner: i64 = rep.items[0];
+    if hi < 0 || count < hi {
+        let next_frames: Vec<PcReFrame> = Vec::new();
+        next_frames.push(PcReFrame { kind: 0, node: inner, count: 0, start: 0 });
+        next_frames.push(PcReFrame { kind: 1, node: node, count: count + 1, start: pos });
+        let j: i64 = 0;
+        while j < len(rest) {
+            next_frames.push(PcReFrame { kind: rest[j].kind, node: rest[j].node, count: rest[j].count, start: rest[j].start });
+            j = j + 1;
+        }
+        let hit: PcReMatch = pc_re_run(nodes, s, next_frames, pos, pc_re_caps_copy(&caps));
+        if hit.has { return hit; };
+    };
+    if count >= lo {
+        return pc_re_run(nodes, s, rest, pos, caps);
+    };
+    return pc_re_no_match();
+}
+
+fn pc_re_run_node(nodes: &Vec<PcRe>, s: Str, node_idx: i64, rest: Vec<PcReFrame>, pos: i64, caps: Vec<i64>) -> PcReMatch {
+    let node: &PcRe = &nodes[node_idx];
+    let n: i64 = s.len as i64;
+    if node.kind == 0 {
+        return pc_re_run(nodes, s, rest, pos, caps);
+    };
+    if node.kind == 1 {
+        if pos < n && pc_lower(str_byte(s, pos as u64)) == node.ch {
+            return pc_re_run(nodes, s, rest, pos + 1, caps);
+        };
+        return pc_re_no_match();
+    };
+    if node.kind == 2 {
+        if pos < n {
+            let c: i64 = str_byte(s, pos as u64);
+            if c != 10 && c != 13 {
+                return pc_re_run(nodes, s, rest, pos + 1, caps);
+            };
+        };
+        return pc_re_no_match();
+    };
+    if node.kind == 3 {
+        if pos < n && pc_re_class_matches(node, str_byte(s, pos as u64)) {
+            return pc_re_run(nodes, s, rest, pos + 1, caps);
+        };
+        return pc_re_no_match();
+    };
+    if node.kind == 4 {
+        let items: Vec<i64> = node.items;
+        return pc_re_run(nodes, s, pc_re_prepend_nodes(&items, &rest), pos, caps);
+    };
+    if node.kind == 5 {
+        return pc_re_run_alt(nodes, s, node_idx, 0, rest, pos, caps);
+    };
+    if node.kind == 6 {
+        return pc_re_rep_decide(nodes, s, node_idx, 0, rest, pos, caps);
+    };
+    if node.kind == 7 {
+        return pc_re_run(nodes, s, pc_re_prepend_one(node.items[0], &rest), pos, caps);
+    };
+    if node.kind == 8 {
+        let next_frames: Vec<PcReFrame> = Vec::new();
+        next_frames.push(PcReFrame { kind: 0, node: node.items[0], count: 0, start: 0 });
+        next_frames.push(PcReFrame { kind: 2, node: 0, count: 0, start: pos });
+        let j: i64 = 0;
+        while j < len(rest) {
+            next_frames.push(PcReFrame { kind: rest[j].kind, node: rest[j].node, count: rest[j].count, start: rest[j].start });
+            j = j + 1;
+        }
+        return pc_re_run(nodes, s, next_frames, pos, caps);
+    };
+    if node.kind == 9 {
+        if pos == 0 { return pc_re_run(nodes, s, rest, pos, caps); };
+        return pc_re_no_match();
+    };
+    if node.kind == 10 {
+        if pos == n || (pos == n - 1 && str_byte(s, pos as u64) == 10) {
+            return pc_re_run(nodes, s, rest, pos, caps);
+        };
+        return pc_re_no_match();
+    };
+    if node.kind == 11 {
+        let before: bool = pos > 0 && pc_re_is_word(str_byte(s, (pos - 1) as u64));
+        let after: bool = pos < n && pc_re_is_word(str_byte(s, pos as u64));
+        if before != after { return pc_re_run(nodes, s, rest, pos, caps); };
+        return pc_re_no_match();
+    };
+    if node.kind == 12 {
+        let hit: PcReMatch = pc_re_match_at(nodes, s, node.items[0], pos);
+        if hit.has == node.neg {
+            return pc_re_run(nodes, s, rest, pos, caps);
+        };
+        return pc_re_no_match();
+    };
+    // Lookbehind
+    let found: bool = pc_re_lookbehind(nodes, s, node.items[0], pos, 0);
+    if found == node.neg {
+        return pc_re_run(nodes, s, rest, pos, caps);
+    };
+    return pc_re_no_match();
+}
+
+fn pc_re_run_alt(nodes: &Vec<PcRe>, s: Str, node_idx: i64, opt: i64, rest: Vec<PcReFrame>, pos: i64, caps: Vec<i64>) -> PcReMatch {
+    let node: &PcRe = &nodes[node_idx];
+    if opt >= len(node.items) {
+        return pc_re_no_match();
+    };
+    let hit: PcReMatch = pc_re_run(nodes, s, pc_re_prepend_one(node.items[opt], &rest), pos, pc_re_caps_copy(&caps));
+    if hit.has { return hit; };
+    return pc_re_run_alt(nodes, s, node_idx, opt + 1, rest, pos, caps);
+}
+
+fn pc_re_lookbehind(nodes: &Vec<PcRe>, s: Str, inner: i64, pos: i64, start: i64) -> bool {
+    if start > pos { return false; };
+    let hit: PcReMatch = pc_re_match_at_end(nodes, s, inner, start, pos);
+    if hit.has { return true; };
+    return pc_re_lookbehind(nodes, s, inner, pos, start + 1);
+}
+
+fn pc_re_match_at(nodes: &Vec<PcRe>, s: Str, node_idx: i64, pos: i64) -> PcReMatch {
+    let frames: Vec<PcReFrame> = Vec::new();
+    frames.push(PcReFrame { kind: 0, node: node_idx, count: 0, start: 0 });
+    let caps: Vec<i64> = Vec::new();
+    return pc_re_run(nodes, s, frames, pos, caps);
+}
+
+// Match inner at start requiring end == want_end (lookbehind).
+fn pc_re_match_at_end(nodes: &Vec<PcRe>, s: Str, node_idx: i64, start: i64, want_end: i64) -> PcReMatch {
+    let frames: Vec<PcReFrame> = Vec::new();
+    frames.push(PcReFrame { kind: 0, node: node_idx, count: 0, start: 0 });
+    frames.push(PcReFrame { kind: 3, node: 0, count: want_end, start: 0 });
+    let caps: Vec<i64> = Vec::new();
+    return pc_re_run(nodes, s, frames, start, caps);
+}
+
+fn pc_re_test(pattern: Str, s: Str) -> bool {
+    let nodes: Vec<PcRe> = pc_re_parse(pattern);
+    let root: i64 = pc_re_root(&nodes);
+    let n: i64 = s.len as i64;
+    let pos: i64 = 0;
+    while pos <= n {
+        let hit: PcReMatch = pc_re_match_at(&nodes, s, root, pos);
+        if hit.has { return true; };
+        pos = pos + 1;
+    }
+    return false;
+}
+
+struct PcReCaps {
+    has: bool,
+    caps: Vec<Str>,
+}
+
+fn pc_re_exec_captures(pattern: Str, s: Str) -> PcReCaps {
+    let nodes: Vec<PcRe> = pc_re_parse(pattern);
+    let root: i64 = pc_re_root(&nodes);
+    let n: i64 = s.len as i64;
+    let pos: i64 = 0;
+    while pos <= n {
+        let hit: PcReMatch = pc_re_match_at(&nodes, s, root, pos);
+        if hit.has {
+            let caps: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i + 1 < len(hit.caps) {
+                caps.push(str_sub(s, hit.caps[i] as u64, (hit.caps[i + 1] - hit.caps[i]) as u64));
+                i = i + 2;
+            }
+            return PcReCaps { has: true, caps: caps };
+        };
+        pos = pos + 1;
+    }
+    let caps: Vec<Str> = Vec::new();
+    return PcReCaps { has: false, caps: caps };
+}
+
+// ---------- Provider_error pattern tables (verbatim) ----------
+
+fn pc_pat_push(v: &Vec<Str>, s: string) {
+    v.push(pc_s(s));
+}
+
+fn pc_overflow_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pc_pat_push(&v, "prompt is too long");
+    pc_pat_push(&v, "input is too long for (?:the )?(?:requested|selected) model");
+    pc_pat_push(&v, "too large for the model'?s configured input limit");
+    pc_pat_push(&v, "input tokens exceeds? the model'?s? context limit");
+    pc_pat_push(&v, "exceeded this model context window limit");
+    pc_pat_push(&v, "exceeds the context window");
+    pc_pat_push(&v, "exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))");
+    pc_pat_push(&v, "input token count.*exceeds the maximum");
+    pc_pat_push(&v, "number of input tokens exceeds maximum length");
+    pc_pat_push(&v, "tokens in request more than max tokens allowed");
+    pc_pat_push(&v, "maximum prompt length is \\d+");
+    pc_pat_push(&v, "reduce the length of the messages");
+    pc_pat_push(&v, "requested input length \\d+ exceeds maximum input length");
+    pc_pat_push(&v, "maximum context length is \\d+ tokens");
+    pc_pat_push(&v, "exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?");
+    pc_pat_push(&v, "input(?: \\(\\d+ tokens\\))? is longer than the model'?s context length");
+    pc_pat_push(&v, "exceeds the limit of \\d+");
+    return v;
+}
+
+fn pc_overflow_patterns2() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pc_pat_push(&v, "exceeds the available context size");
+    pc_pat_push(&v, "greater than the context length");
+    pc_pat_push(&v, "`inputs` tokens \\+ `max_new_tokens` must be <= \\d+");
+    pc_pat_push(&v, "context window exceeds limit");
+    pc_pat_push(&v, "context window exceeded");
+    pc_pat_push(&v, "exceeded model token limit");
+    pc_pat_push(&v, "context[_ ]length[_ ]exceeded");
+    pc_pat_push(&v, "context length is only \\d+ tokens");
+    pc_pat_push(&v, "input length.*exceeds.*context length");
+    pc_pat_push(&v, "prompt (?:too long|exceeds max length|超长)");
+    pc_pat_push(&v, "too large for model with \\d+ maximum context length");
+    pc_pat_push(&v, "prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?");
+    pc_pat_push(&v, "model_context_window_exceeded");
+    pc_pat_push(&v, "range of input length should be");
+    pc_pat_push(&v, "too many tokens");
+    pc_pat_push(&v, "token limit exceeded");
+    return v;
+}
+
+fn pc_payload_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pc_pat_push(&v, "request entity too large");
+    pc_pat_push(&v, "payload too large");
+    pc_pat_push(&v, "request too large");
+    pc_pat_push(&v, "\\bdecoded body exceeds \\d+ bytes\\b");
+    pc_pat_push(&v, "\\brequest bodies must be at most \\d+(?:\\.\\d+)?\\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\\b");
+    pc_pat_push(&v, "\\bmessage size \\(\\d+ bytes\\) exceeds [\\d.]+\\s*mb limit\\b");
+    pc_pat_push(&v, "\\brequest body(?: is)? too large\\b");
+    pc_pat_push(&v, "\\brequest size exceeds the limit of\\b");
+    pc_pat_push(&v, "\\bexceeds the body size limit\\b");
+    pc_pat_push(&v, "\\brequest exceeds the maximum (?:size|number of bytes)\\b");
+    pc_pat_push(&v, "\\buse a smaller request size\\b");
+    return v;
+}
+
+fn pc_media_limit_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pc_pat_push(&v, "\\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))");
+    pc_pat_push(&v, "\\btoo much media\\b");
+    pc_pat_push(&v, "\\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\\b");
+    pc_pat_push(&v, "\\brequest contains \\d+ (?:images?|pdfs?|videos?|audios?),?\\s*exceeding (?:the )?(?:max(?:imum)?|limit)\\b");
+    pc_pat_push(&v, "\\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\\bexceeds?\\b.{0,25}\\b(?:max(?:imum)?|limit)\\b");
+    pc_pat_push(&v, "\\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))");
+    pc_pat_push(&v, "\\bat most \\d+ (?:new )?(?:image|pdf|video|audio)(?:s|\\(s\\))?\\b(?!\\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))");
+    pc_pat_push(&v, "\\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\\b");
+    pc_pat_push(&v, "\\ba request may include (?:one|\\d+) (?:images?|pdfs?|videos?|audios?)\\b");
+    return v;
+}
+
+fn pc_overflow_exclusions() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pc_pat_push(&v, "^(throttling error|service unavailable):");
+    pc_pat_push(&v, "rate limit");
+    pc_pat_push(&v, "too many requests");
+    pc_pat_push(&v, "\\brequest size exceeds the limit of\\b");
+    pc_pat_push(&v, "\\brequest bodies must be at most\\b");
+    pc_pat_push(&v, "max[_ ]tokens must be less than");
+    pc_pat_push(&v, "too many tokens(?: per day)?, please wait");
+    return v;
+}
+
+fn pc_any_re(patterns: Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(patterns) {
+        if pc_re_test(patterns[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_is_context_overflow_message(message: Str) -> bool {
+    if pc_any_re(pc_overflow_exclusions(), message) { return false; };
+    if pc_any_re(pc_overflow_patterns(), message) { return true; };
+    if pc_any_re(pc_overflow_patterns2(), message) { return true; };
+    return pc_re_test(pc_s("^4(?:00|13)\\s*(status code)?\\s*\\(no body\\)"), message);
+}
+
+fn pc_is_payload_too_large(message: Str) -> bool {
+    return pc_any_re(pc_payload_patterns(), message);
+}
+
+fn pc_is_media_limit(message: Str) -> bool {
+    return pc_any_re(pc_media_limit_patterns(), message);
+}
+
+fn pc_str_in(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_code_table(kind: i64) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    if kind == 0 {
+        pc_pat_push(&v, "too_many_images");
+        pc_pat_push(&v, "too_many_videos");
+        pc_pat_push(&v, "too_many_pdfs");
+        pc_pat_push(&v, "too_many_audios");
+    } else if kind == 1 {
+        pc_pat_push(&v, "insufficient_quota");
+        pc_pat_push(&v, "usage_not_included");
+        pc_pat_push(&v, "billing_error");
+        pc_pat_push(&v, "gousagelimiterror");
+        pc_pat_push(&v, "budgetlimiterror");
+        pc_pat_push(&v, "freeusagelimiterror");
+        pc_pat_push(&v, "freelimitgoactiveerror");
+        pc_pat_push(&v, "creditlimitexceeded");
+    } else if kind == 2 {
+        pc_pat_push(&v, "authentication_error");
+        pc_pat_push(&v, "permission_error");
+        pc_pat_push(&v, "permission_denied");
+        pc_pat_push(&v, "api_key_invalid");
+    } else if kind == 3 {
+        pc_pat_push(&v, "api_error");
+        pc_pat_push(&v, "internal_error");
+        pc_pat_push(&v, "internalserverexception");
+        pc_pat_push(&v, "modelstreamerrorexception");
+        pc_pat_push(&v, "overloaded_error");
+        pc_pat_push(&v, "server_error");
+        pc_pat_push(&v, "server_is_overloaded");
+        pc_pat_push(&v, "slow_down");
+        pc_pat_push(&v, "serviceunavailableexception");
+    } else if kind == 4 {
+        pc_pat_push(&v, "model_not_found");
+        pc_pat_push(&v, "invalid_prompt");
+        pc_pat_push(&v, "invalid_request");
+        pc_pat_push(&v, "invalid_request_error");
+        pc_pat_push(&v, "validationexception");
+    } else {
+        pc_pat_push(&v, "content_filter");
+        pc_pat_push(&v, "content_moderation");
+        pc_pat_push(&v, "responsibleaipolicyviolation");
+        pc_pat_push(&v, "content_policy_violation");
+        pc_pat_push(&v, "image_content_policy_violation");
+        pc_pat_push(&v, "cyber_policy");
+        pc_pat_push(&v, "refusal");
+        pc_pat_push(&v, "datainspectionfailed");
+        pc_pat_push(&v, "moderation_blocked");
+        pc_pat_push(&v, "imagine:content-moderated");
+        pc_pat_push(&v, "safety");
+        pc_pat_push(&v, "prohibited_content");
+        pc_pat_push(&v, "blocklist");
+        pc_pat_push(&v, "image_safety");
+        pc_pat_push(&v, "content_blocked");
+        pc_pat_push(&v, "sensitive_words_detected");
+    };
+    return v;
+}
+
+// ---------- lib Json.parse mirror (JSONC) -> JsonT ----------
+
+struct PcJp {
+    input: Str,
+    pos: i64,
+    failed: bool,
+}
+
+struct PcOptJsonT {
+    has: bool,
+    json: JsonT,
+}
+
+fn pc_jp_fail() -> PcOptJsonT {
+    return PcOptJsonT { has: false, json: JsonT::JNull };
+}
+
+fn pc_jp_peek(p: &PcJp) -> i64 {
+    if p.pos < (p.input.len as i64) {
+        return str_byte(p.input, p.pos as u64);
+    };
+    return 0 - 1;
+}
+
+fn pc_jp_skip(p: &PcJp) {
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let n: i64 = p.input.len as i64;
+        if p.pos == 0 && n >= 3
+            && str_byte(p.input, 0) == 239
+            && str_byte(p.input, 1) == 187
+            && str_byte(p.input, 2) == 191 {
+            p.pos = 3;
+        } else {
+            let c: i64 = pc_jp_peek(p);
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                p.pos = p.pos + 1;
+            } else if c == 47 && p.pos + 1 < n && str_byte(p.input, (p.pos + 1) as u64) == 47 {
+                while p.pos < n && str_byte(p.input, p.pos as u64) != 10 {
+                    p.pos = p.pos + 1;
+                }
+            } else if c == 47 && p.pos + 1 < n && str_byte(p.input, (p.pos + 1) as u64) == 42 {
+                p.pos = p.pos + 2;
+                let closed: bool = false;
+                while !closed && !p.failed {
+                    if p.pos + 1 >= n {
+                        p.failed = true;
+                    } else if str_byte(p.input, p.pos as u64) == 42 && str_byte(p.input, (p.pos + 1) as u64) == 47 {
+                        p.pos = p.pos + 2;
+                        closed = true;
+                    } else {
+                        p.pos = p.pos + 1;
+                    };
+                }
+            } else {
+                go_on = false;
+            };
+        };
+    }
+}
+
+fn pc_jp_utf8(out: Str, code: i64) -> Str {
+    let r: Str = out;
+    if code < 128 {
+        r = pc_push_byte(r, code);
+    } else if code < 2048 {
+        r = pc_push_byte(r, 192 | (code >> 6));
+        r = pc_push_byte(r, 128 | (code & 63));
+    } else if code < 65536 {
+        r = pc_push_byte(r, 224 | (code >> 12));
+        r = pc_push_byte(r, 128 | ((code >> 6) & 63));
+        r = pc_push_byte(r, 128 | (code & 63));
+    } else {
+        r = pc_push_byte(r, 240 | (code >> 18));
+        r = pc_push_byte(r, 128 | ((code >> 12) & 63));
+        r = pc_push_byte(r, 128 | ((code >> 6) & 63));
+        r = pc_push_byte(r, 128 | (code & 63));
+    };
+    return r;
+}
+
+fn pc_jp_hex4(p: &PcJp) -> i64 {
+    let n: i64 = p.input.len as i64;
+    if p.pos + 4 > n {
+        p.failed = true;
+        return 0;
+    };
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 && !p.failed {
+        let c: i64 = str_byte(p.input, (p.pos + i) as u64);
+        let d: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        else if c >= 97 && c <= 102 { d = c - 97 + 10; }
+        else if c >= 65 && c <= 70 { d = c - 65 + 10; };
+        if d < 0 {
+            p.failed = true;
+        } else {
+            v = v * 16 + d;
+        };
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return v;
+}
+
+fn pc_jp_string(p: &PcJp) -> Str {
+    // assumes peek == '"'
+    p.pos = p.pos + 1;
+    let out: Str = pc_s("");
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let n: i64 = p.input.len as i64;
+        let start: i64 = p.pos;
+        while p.pos < n {
+            let c: i64 = str_byte(p.input, p.pos as u64);
+            if c == 34 || c == 92 || c < 32 {
+                p.pos = p.pos;
+                break;
+            };
+            p.pos = p.pos + 1;
+        }
+        if p.pos > start {
+            out = str_cat(out, str_sub(p.input, start as u64, (p.pos - start) as u64));
+        };
+        if p.pos >= n {
+            p.failed = true;
+            go_on = false;
+        } else {
+            let c: i64 = str_byte(p.input, p.pos as u64);
+            if c == 34 {
+                p.pos = p.pos + 1;
+                go_on = false;
+            } else if c == 92 {
+                out = pc_jp_escape(p, out);
+                if p.failed { go_on = false; };
+            } else {
+                p.failed = true;
+                go_on = false;
+            };
+        };
+    }
+    return out;
+}
+
+fn pc_jp_escape(p: &PcJp, out: Str) -> Str {
+    let n: i64 = p.input.len as i64;
+    p.pos = p.pos + 1;
+    if p.pos >= n {
+        p.failed = true;
+        return out;
+    };
+    let esc: i64 = str_byte(p.input, p.pos as u64);
+    p.pos = p.pos + 1;
+    let r: Str = out;
+    if esc == 34 { r = pc_push_byte(r, 34); }
+    else if esc == 92 { r = pc_push_byte(r, 92); }
+    else if esc == 47 { r = pc_push_byte(r, 47); }
+    else if esc == 98 { r = pc_push_byte(r, 8); }
+    else if esc == 102 { r = pc_push_byte(r, 12); }
+    else if esc == 110 { r = pc_push_byte(r, 10); }
+    else if esc == 114 { r = pc_push_byte(r, 13); }
+    else if esc == 116 { r = pc_push_byte(r, 9); }
+    else if esc == 117 {
+        r = pc_jp_unicode(p, r);
+    } else {
+        p.failed = true;
+    };
+    return r;
+}
+
+fn pc_jp_unicode(p: &PcJp, out: Str) -> Str {
+    let n: i64 = p.input.len as i64;
+    let code: i64 = pc_jp_hex4(p);
+    if p.failed { return out; };
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 1 < n && str_byte(p.input, p.pos as u64) == 92 && str_byte(p.input, (p.pos + 1) as u64) == 117 {
+            p.pos = p.pos + 2;
+            let low: i64 = pc_jp_hex4(p);
+            if p.failed { return out; };
+            if low >= 56320 && low <= 57343 {
+                return pc_jp_utf8(out, 65536 + ((code - 55296) << 10) + (low - 56320));
+            };
+            return pc_jp_utf8(out, 65533);
+        };
+        return pc_jp_utf8(out, 65533);
+    };
+    if code >= 56320 && code <= 57343 {
+        return pc_jp_utf8(out, 65533);
+    };
+    return pc_jp_utf8(out, code);
+}
+
+fn pc_jp_number(p: &PcJp) -> Str {
+    let n: i64 = p.input.len as i64;
+    let start: i64 = p.pos;
+    if pc_jp_peek(p) == 45 { p.pos = p.pos + 1; };
+    if p.pos >= n {
+        p.failed = true;
+        return pc_s("");
+    };
+    let c: i64 = str_byte(p.input, p.pos as u64);
+    if c == 48 {
+        p.pos = p.pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while p.pos < n && pc_re_is_digit(str_byte(p.input, p.pos as u64)) {
+            p.pos = p.pos + 1;
+        }
+    } else {
+        p.failed = true;
+        return pc_s("");
+    };
+    if pc_jp_peek(p) == 46 {
+        p.pos = p.pos + 1;
+        if !(p.pos < n && pc_re_is_digit(str_byte(p.input, p.pos as u64))) {
+            p.failed = true;
+            return pc_s("");
+        };
+        while p.pos < n && pc_re_is_digit(str_byte(p.input, p.pos as u64)) {
+            p.pos = p.pos + 1;
+        }
+    };
+    let e: i64 = pc_jp_peek(p);
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1;
+        let sgn: i64 = pc_jp_peek(p);
+        if sgn == 43 || sgn == 45 { p.pos = p.pos + 1; };
+        if !(p.pos < n && pc_re_is_digit(str_byte(p.input, p.pos as u64))) {
+            p.failed = true;
+            return pc_s("");
+        };
+        while p.pos < n && pc_re_is_digit(str_byte(p.input, p.pos as u64)) {
+            p.pos = p.pos + 1;
+        }
+    };
+    return str_sub(p.input, start as u64, (p.pos - start) as u64);
+}
+
+fn pc_jp_literal(p: &PcJp, word: Str) -> bool {
+    let n: i64 = p.input.len as i64;
+    let wl: i64 = word.len as i64;
+    if p.pos + wl <= n && str_equal(str_sub(p.input, p.pos as u64, wl as u64), word) {
+        p.pos = p.pos + wl;
+        return true;
+    };
+    p.failed = true;
+    return false;
+}
+
+fn pc_jp_value(p: &PcJp, depth: i64) -> JsonT {
+    if depth > 512 {
+        p.failed = true;
+        return JsonT::JNull;
+    };
+    pc_jp_skip(p);
+    if p.failed { return JsonT::JNull; };
+    let c: i64 = pc_jp_peek(p);
+    if c < 0 {
+        p.failed = true;
+        return JsonT::JNull;
+    };
+    if c == 123 { return pc_jp_object(p, depth); };
+    if c == 91 { return pc_jp_array(p, depth); };
+    if c == 34 {
+        let s: Str = pc_jp_string(p);
+        return JsonT::JString(s);
+    };
+    if c == 116 {
+        pc_jp_literal(p, pc_s("true"));
+        return JsonT::JBool(true);
+    };
+    if c == 102 {
+        pc_jp_literal(p, pc_s("false"));
+        return JsonT::JBool(false);
+    };
+    if c == 110 {
+        pc_jp_literal(p, pc_s("null"));
+        return JsonT::JNull;
+    };
+    if c == 45 || pc_re_is_digit(c) {
+        let raw: Str = pc_jp_number(p);
+        return JsonT::JNumber(raw);
+    };
+    p.failed = true;
+    return JsonT::JNull;
+}
+
+fn pc_jp_array(p: &PcJp, depth: i64) -> JsonT {
+    p.pos = p.pos + 1;
+    pc_jp_skip(p);
+    let items: Vec<JsonT> = Vec::new();
+    if pc_jp_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        return JsonT::JArray(items);
+    };
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let v: JsonT = pc_jp_value(p, depth + 1);
+        if p.failed { go_on = false; }
+        else {
+            items.push(v);
+            pc_jp_skip(p);
+            let c: i64 = pc_jp_peek(p);
+            if c == 44 {
+                p.pos = p.pos + 1;
+                pc_jp_skip(p);
+                if pc_jp_peek(p) == 93 {
+                    p.pos = p.pos + 1;
+                    go_on = false;
+                };
+            } else if c == 93 {
+                p.pos = p.pos + 1;
+                go_on = false;
+            } else {
+                p.failed = true;
+                go_on = false;
+            };
+        };
+    }
+    return JsonT::JArray(items);
+}
+
+fn pc_jp_dedup(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let idx: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j].key, fields[i].key) { idx = j; };
+            j = j + 1;
+        }
+        if idx >= 0 {
+            out[idx].value = json_t_clone(&fields[i].value);
+        } else {
+            out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_jp_object(p: &PcJp, depth: i64) -> JsonT {
+    p.pos = p.pos + 1;
+    pc_jp_skip(p);
+    let fields: Vec<JsonTField> = Vec::new();
+    if pc_jp_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        return JsonT::JObject(fields);
+    };
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        pc_jp_skip(p);
+        if pc_jp_peek(p) != 34 {
+            p.failed = true;
+            go_on = false;
+        } else {
+            let key: Str = pc_jp_string(p);
+            if p.failed { go_on = false; }
+            else {
+                pc_jp_skip(p);
+                if pc_jp_peek(p) != 58 {
+                    p.failed = true;
+                    go_on = false;
+                } else {
+                    p.pos = p.pos + 1;
+                    let v: JsonT = pc_jp_value(p, depth + 1);
+                    if p.failed { go_on = false; }
+                    else {
+                        fields.push(JsonTField { key: key, value: v });
+                        pc_jp_skip(p);
+                        let c: i64 = pc_jp_peek(p);
+                        if c == 44 {
+                            p.pos = p.pos + 1;
+                            pc_jp_skip(p);
+                            if pc_jp_peek(p) == 125 {
+                                p.pos = p.pos + 1;
+                                go_on = false;
+                            };
+                        } else if c == 125 {
+                            p.pos = p.pos + 1;
+                            go_on = false;
+                        } else {
+                            p.failed = true;
+                            go_on = false;
+                        };
+                    };
+                };
+            };
+        };
+    }
+    if p.failed { return JsonT::JNull; };
+    return JsonT::JObject(pc_jp_dedup(&fields));
+}
+
+fn pc_json_of_string(s: Str) -> PcOptJsonT {
+    let p: PcJp = PcJp { input: s, pos: 0, failed: false };
+    let v: JsonT = pc_jp_value(&p, 0);
+    if p.failed { return pc_jp_fail(); };
+    pc_jp_skip(&p);
+    if p.failed { return pc_jp_fail(); };
+    if p.pos != (s.len as i64) { return pc_jp_fail(); };
+    return PcOptJsonT { has: true, json: v };
+}
+
+// JsonT accessors (lib Json.find: first match; parse dedups).
+fn pc_jt_tag(j: &JsonT) -> i64 {
+    let t: i64 = 0;
+    match j {
+        JsonT::JNull => { t = 0; },
+        JsonT::JBool(_) => { t = 1; },
+        JsonT::JNumber(_) => { t = 2; },
+        JsonT::JString(_) => { t = 3; },
+        JsonT::JArray(_) => { t = 4; },
+        JsonT::JObject(_) => { t = 5; }
+    };
+    return t;
+}
+
+fn pc_jt_fields(j: &JsonT) -> Vec<JsonTField> {
+    let v: Vec<JsonTField> = Vec::new();
+    match j {
+        JsonT::JObject(fields) => { v = fields; },
+        _ => { v = Vec::new(); }
+    };
+    return v;
+}
+
+fn pc_jt_items(j: &JsonT) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new();
+    match j {
+        JsonT::JArray(items) => { v = items; },
+        _ => { v = Vec::new(); }
+    };
+    return v;
+}
+
+fn pc_jt_string(j: &JsonT) -> Str {
+    let v: Str = pc_s("");
+    match j {
+        JsonT::JString(s) => { v = s; },
+        _ => { v = pc_s(""); }
+    };
+    return v;
+}
+
+fn pc_jt_find(j: &JsonT, key: Str) -> PcOptJsonT {
+    if pc_jt_tag(j) != 5 { return pc_jp_fail(); };
+    let fields: Vec<JsonTField> = pc_jt_fields(j);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return PcOptJsonT { has: true, json: json_t_clone(&fields[i].value) };
+        };
+        i = i + 1;
+    }
+    return pc_jp_fail();
+}
+
+fn pc_jt_string_field(j: &JsonT, key: Str) -> PcOptStr {
+    let v: PcOptJsonT = pc_jt_find(j, key);
+    if !v.has { return pc_opt_str_none(); };
+    if pc_jt_tag(&v.json) != 3 { return pc_opt_str_none(); };
+    return pc_opt_str_some(pc_jt_string(&v.json));
+}
+
+// ---------- provider-codes ----------
+
+fn pc_aws_error_type(value: PcOptStr, out: &Vec<Str>) {
+    if !value.has { return; };
+    let v: Str = value.value;
+    let no_suffix: Str = v;
+    let colon: i64 = pc_index_of(v, 58);
+    if colon >= 0 {
+        no_suffix = str_sub(v, 0, colon as u64);
+    };
+    let name: Str = no_suffix;
+    let hash: i64 = pc_index_of(no_suffix, 35);
+    if hash >= 0 {
+        name = str_sub(no_suffix, (hash + 1) as u64, ((no_suffix.len as i64) - hash - 1) as u64);
+    };
+    out.push(name);
+}
+
+fn pc_error_root(json: &JsonT) -> PcOptJsonT {
+    if pc_jt_tag(json) == 5 {
+        return PcOptJsonT { has: true, json: json_t_clone(json) };
+    };
+    if pc_jt_tag(json) == 4 {
+        let items: Vec<JsonT> = pc_jt_items(json);
+        if len(items) == 1 && pc_jt_tag(&items[0]) == 5 {
+            let err: PcOptJsonT = pc_jt_find(&items[0], pc_s("error"));
+            if err.has && pc_jt_tag(&err.json) == 5 {
+                return PcOptJsonT { has: true, json: json_t_clone(&items[0]) };
+            };
+        };
+    };
+    return pc_jp_fail();
+}
+
+fn pc_jt_sub_object(parent: &PcOptJsonT, key: Str) -> PcOptJsonT {
+    if !parent.has { return pc_jp_fail(); };
+    let v: PcOptJsonT = pc_jt_find(&parent.json, key);
+    if v.has && pc_jt_tag(&v.json) == 5 { return v; };
+    return pc_jp_fail();
+}
+
+fn pc_codes_push_field(out: &Vec<Str>, parent: &PcOptJsonT, key: string) {
+    if !parent.has { return; };
+    let v: PcOptStr = pc_jt_string_field(&parent.json, pc_s(key));
+    if v.has { out.push(v.value); };
+}
+
+fn pc_provider_codes(value: &PcOptJsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if !value.has { return out; };
+    let decoded: PcOptJsonT = PcOptJsonT { has: true, json: json_t_clone(&value.json) };
+    if pc_jt_tag(&value.json) == 3 {
+        decoded = pc_json_of_string(pc_jt_string(&value.json));
+    };
+    if !decoded.has { return out; };
+    let root: PcOptJsonT = pc_error_root(&decoded.json);
+    if !root.has { return out; };
+    pc_provider_codes_root(&root, &out);
+    return out;
+}
+
+fn pc_provider_codes_root(root: &PcOptJsonT, out: &Vec<Str>) {
+    let error: PcOptJsonT = pc_jt_sub_object(root, pc_s("error"));
+    let inner: PcOptJsonT = pc_jt_sub_object(&error, pc_s("innererror"));
+    let metadata: PcOptJsonT = pc_jt_sub_object(&error, pc_s("metadata"));
+    let response: PcOptJsonT = pc_jt_sub_object(root, pc_s("response"));
+    let response_error: PcOptJsonT = pc_jt_sub_object(&response, pc_s("error"));
+    let exception_: PcOptJsonT = pc_jt_sub_object(root, pc_s("exception"));
+    pc_codes_push_field(out, root, "code");
+    pc_aws_error_type(pc_jt_string_field(&root.json, pc_s("__type")), out);
+    pc_aws_error_type(pc_jt_string_field(&root.json, pc_s("code")), out);
+    pc_codes_push_field(out, root, "error_type");
+    pc_codes_push_field(out, &error, "code");
+    pc_codes_push_field(out, &error, "type");
+    pc_codes_push_field(out, &error, "status");
+    pc_codes_push_field(out, &error, "error_type");
+    pc_provider_codes_details(&error, out);
+    pc_codes_push_field(out, &inner, "code");
+    pc_codes_push_field(out, &metadata, "error_type");
+    pc_codes_push_field(out, &response_error, "code");
+    pc_codes_push_field(out, &response, "error_type");
+    pc_codes_push_field(out, &exception_, "type");
+}
+
+fn pc_provider_codes_details(error: &PcOptJsonT, out: &Vec<Str>) {
+    if !error.has { return; };
+    let details: PcOptJsonT = pc_jt_find(&error.json, pc_s("details"));
+    if !details.has || pc_jt_tag(&details.json) != 4 { return; };
+    let items: Vec<JsonT> = pc_jt_items(&details.json);
+    let i: i64 = 0;
+    while i < len(items) {
+        let reason: PcOptStr = pc_jt_string_field(&items[i], pc_s("reason"));
+        if reason.has { out.push(reason.value); };
+        i = i + 1;
+    }
+}
+
+struct PcHeader {
+    key: Str,
+    value: Str,
+}
+
+struct PcHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<PcHeader>,
+}
+
+struct PcOptHttp {
+    has: bool,
+    http: PcHttp,
+}
+
+fn pc_http_none() -> PcOptHttp {
+    let headers: Vec<PcHeader> = Vec::new();
+    return PcOptHttp { has: false, http: PcHttp { url: pc_s(""), status: 0, headers: headers } };
+}
+
+fn pc_http_header(http: &PcOptHttp, key: Str) -> PcOptStr {
+    if !http.has { return pc_opt_str_none(); };
+    let i: i64 = 0;
+    while i < len(http.http.headers) {
+        if str_equal(http.http.headers[i].key, key) {
+            return pc_opt_str_some(http.http.headers[i].value);
+        };
+        i = i + 1;
+    }
+    return pc_opt_str_none();
+}
+
+fn pc_reported_code(body: PcOptStr, http: &PcOptHttp) -> PcOptStr {
+    let codes: Vec<Str> = Vec::new();
+    if body.has {
+        let v: PcOptJsonT = PcOptJsonT { has: true, json: JsonT::JString(body.value) };
+        let from_body: Vec<Str> = pc_provider_codes(&v);
+        let i: i64 = 0;
+        while i < len(from_body) {
+            codes.push(from_body[i]);
+            i = i + 1;
+        }
+    };
+    pc_aws_error_type(pc_http_header(http, pc_s("x-amzn-errortype")), &codes);
+    if len(codes) > 0 { return pc_opt_str_some(codes[0]); };
+    return pc_opt_str_none();
+}
+
+// ---------- error + classify ----------
+
+struct PcError {
+    message: Str,
+    problem: Str,
+    has_status: bool,
+    status: i64,
+    has_code: bool,
+    code: Str,
+    has_retry: bool,
+    retry_after_ms: i64,
+    has_body: bool,
+    body: Str,
+    http: PcOptHttp,
+    has_cause: bool,
+    cause: Str,
+}
+
+fn pc_error_blank() -> PcError {
+    return PcError {
+        message: pc_s(""),
+        problem: pc_s(""),
+        has_status: false,
+        status: 0,
+        has_code: false,
+        code: pc_s(""),
+        has_retry: false,
+        retry_after_ms: 0,
+        has_body: false,
+        body: pc_s(""),
+        http: pc_http_none(),
+        has_cause: false,
+        cause: pc_s(""),
+    };
+}
+
+fn pc_invalid_request(message: Str) -> PcError {
+    let e: PcError = pc_error_blank();
+    e.message = message;
+    e.problem = pc_s("invalid-request");
+    return e;
+}
+
+fn pc_invalid_output(message: Str) -> PcError {
+    let e: PcError = pc_error_blank();
+    e.message = message;
+    e.problem = pc_s("invalid-output");
+    return e;
+}
+
+fn pc_framing_error(message: Str) -> PcError {
+    return pc_invalid_output(message);
+}
+
+struct PcReason {
+    tag: Str,
+    has_code: bool,
+    code: Str,
+    has_retry: bool,
+    retry_after_ms: i64,
+    has_problem: bool,
+    problem: Str,
+}
+
+struct PcClassifyInput {
+    message: Str,
+    has_status: bool,
+    status: i64,
+    has_raw_body: bool,
+    raw_body: Str,
+    http: PcOptHttp,
+    has_retry: bool,
+    retry_after_ms: i64,
+}
+
+fn pc_reason_details(input: &PcClassifyInput, tag: string) -> PcReason {
+    let body: PcOptStr = pc_opt_str_none();
+    if input.has_raw_body { body = pc_opt_str_some(input.raw_body); };
+    let code: PcOptStr = pc_reported_code(body, &input.http);
+    return PcReason {
+        tag: pc_s(tag),
+        has_code: code.has,
+        code: code.value,
+        has_retry: false,
+        retry_after_ms: 0,
+        has_problem: false,
+        problem: pc_s(""),
+    };
+}
+
+fn pc_reason_with_retry(input: &PcClassifyInput, tag: string) -> PcReason {
+    let r: PcReason = pc_reason_details(input, tag);
+    r.has_retry = input.has_retry;
+    r.retry_after_ms = input.retry_after_ms;
+    return r;
+}
+
+fn pc_reason_provider(input: &PcClassifyInput, problem: string) -> PcReason {
+    let r: PcReason = pc_reason_with_retry(input, "Provider");
+    r.has_problem = true;
+    r.problem = pc_s(problem);
+    return r;
+}
+
+fn pc_codes_collect(input: &PcClassifyInput) -> Vec<Str> {
+    let codes: Vec<Str> = Vec::new();
+    let body: Str = pc_s("");
+    if input.has_raw_body { body = input.raw_body; };
+    let v1: PcOptJsonT = PcOptJsonT { has: true, json: JsonT::JString(body) };
+    pc_codes_append(&codes, pc_provider_codes(&v1));
+    let v2: PcOptJsonT = PcOptJsonT { has: true, json: JsonT::JString(input.message) };
+    pc_codes_append(&codes, pc_provider_codes(&v2));
+    let caps: PcReCaps = pc_re_exec_captures(pc_s("^[^:\\n]+: \\[([A-Za-z0-9_.-]+)\\]"), input.message);
+    if caps.has {
+        pc_codes_append(&codes, caps.caps);
+    };
+    pc_aws_error_type(pc_http_header(&input.http, pc_s("x-amzn-errortype")), &codes);
+    let lowered: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(codes) {
+        lowered.push(pc_lowercase(codes[i]));
+        i = i + 1;
+    }
+    return lowered;
+}
+
+fn pc_codes_append(out: &Vec<Str>, src: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn pc_codes_has(codes: &Vec<Str>, code: string) -> bool {
+    return pc_str_in(codes, pc_s(code));
+}
+
+fn pc_codes_any_in(codes: &Vec<Str>, kind: i64) -> bool {
+    let table: Vec<Str> = pc_code_table(kind);
+    let i: i64 = 0;
+    while i < len(codes) {
+        if pc_str_in(&table, codes[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_classify_text(input: &PcClassifyInput) -> Str {
+    let body: Str = pc_s("");
+    if input.has_raw_body { body = input.raw_body; };
+    let msg_empty: bool = input.message.len == 0;
+    let body_empty: bool = body.len == 0;
+    if msg_empty && body_empty { return pc_s(""); };
+    if msg_empty { return body; };
+    if body_empty { return input.message; };
+    return str_cat(str_cat(input.message, pc_s("\n")), body);
+}
+
+fn pc_classify_failure(input: &PcClassifyInput) -> PcReason {
+    let codes: Vec<Str> = pc_codes_collect(input);
+    let text: Str = pc_classify_text(input);
+    let throttling: bool = pc_codes_has(&codes, "throttlingexception");
+    let media_status: bool = !input.has_status || input.status == 400 || input.status == 413 || input.status == 422;
+    if media_status && !throttling
+        && (pc_codes_any_in(&codes, 0) || pc_is_media_limit(text)) {
+        return pc_reason_details(input, "MediaLimit");
+    };
+    if !(input.has_status && input.status == 429) && !throttling
+        && (pc_codes_has(&codes, "request_too_large") || pc_codes_has(&codes, "user_request_timeout") || pc_is_payload_too_large(text)) {
+        return pc_reason_details(input, "PayloadTooLarge");
+    };
+    let client_scoped: bool = !input.has_status || (input.status >= 400 && input.status < 500);
+    if client_scoped
+        && (pc_codes_has(&codes, "context_length_exceeded") || pc_codes_has(&codes, "model_context_window_exceeded")
+            || (!(input.has_status && input.status == 429) && !throttling && pc_is_context_overflow_message(text))) {
+        return pc_reason_details(input, "ContextOverflow");
+    };
+    if input.has_status && input.status == 413 {
+        return pc_reason_details(input, "PayloadTooLarge");
+    };
+    if client_scoped && !(input.has_status && input.status == 429)
+        && pc_re_test(pc_s("invalid \\W?signature\\W? in \\W?thinking\\W? block"), input.message) {
+        return pc_reason_details(input, "InvalidReasoning");
+    };
+    if pc_codes_any_in(&codes, 5)
+        || (client_scoped && pc_re_test(pc_s("violating our usage policy|blocked by content filtering policy|content[-_\\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use|contains sensitive content"), input.message)) {
+        return pc_reason_details(input, "ContentFilter");
+    };
+    return pc_classify_failure2(input, &codes, text, client_scoped);
+}
+
+fn pc_classify_failure2(input: &PcClassifyInput, codes: &Vec<Str>, text: Str, client_scoped: bool) -> PcReason {
+    if (input.has_status && input.status == 402) || pc_codes_any_in(codes, 1)
+        || (input.has_status && input.status == 429 && pc_re_test(pc_s("insufficient[-_\\s]?(?:quota|balance)|(?<!token_)quota[-_\\s]?exceeded|budget exceeded|usage limit|(?<!rate[-_\\s]?)limit exhausted|package has expired|plan does not yet include"), text)) {
+        return pc_reason_with_retry(input, "QuotaExceeded");
+    };
+    if (input.has_status && (input.status == 401 || input.status == 403)) || pc_codes_any_in(codes, 2)
+        || (input.has_status && input.status == 400 && pc_re_test(pc_s("incorrect api key provided"), text)) {
+        return pc_reason_details(input, "Authentication");
+    };
+    if (input.has_status && input.status == 429)
+        || pc_codes_rate_limit(codes)
+        || pc_re_test(pc_s("rate increased too quickly|rate[-_\\s]?limit|too[_\\s]?many[_\\s]?requests"), text) {
+        return pc_reason_with_retry(input, "RateLimit");
+    };
+    if pc_classify_provider_arm(input, codes, text) {
+        return pc_reason_provider(input, "internal");
+    };
+    if pc_codes_any_in(codes, 4) {
+        return pc_reason_details(input, "InvalidRequest");
+    };
+    if input.has_status && input.status >= 400 && input.status < 500 {
+        return pc_reason_details(input, "InvalidRequest");
+    };
+    let r: PcReason = pc_reason_details(input, "Provider");
+    r.has_problem = true;
+    r.problem = pc_s("unknown");
+    return r;
+}
+
+fn pc_codes_rate_limit(codes: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(codes) {
+        if pc_contains_sub(codes[i], pc_s("rate_limit"))
+            || str_equal(codes[i], pc_s("too_many_requests"))
+            || str_equal(codes[i], pc_s("throttlingexception")) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_classify_provider_arm(input: &PcClassifyInput, codes: &Vec<Str>, text: Str) -> bool {
+    if input.has_status && (input.status == 408 || input.status == 409 || input.status >= 500) {
+        return true;
+    };
+    let low_status: bool = !input.has_status || input.status < 400;
+    if !low_status { return false; };
+    if !pc_codes_any_in(codes, 4)
+        && pc_re_test(pc_s("\\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\\s]?unavailable|(?:server|internal)[-_\\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\\b"), text) {
+        return true;
+    };
+    let table: Vec<Str> = pc_code_table(3);
+    let i: i64 = 0;
+    while i < len(codes) {
+        if pc_str_in(&table, codes[i])
+            || pc_contains_sub(codes[i], pc_s("exhausted"))
+            || pc_contains_sub(codes[i], pc_s("unavailable")) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_problem_of_reason(reason: &PcReason) -> Str {
+    let t: Str = reason.tag;
+    if str_equal(t, pc_s("ContextOverflow")) { return pc_s("context-overflow"); };
+    if str_equal(t, pc_s("PayloadTooLarge")) { return pc_s("payload-too-large"); };
+    if str_equal(t, pc_s("MediaLimit")) { return pc_s("media-limit"); };
+    if str_equal(t, pc_s("InvalidReasoning")) { return pc_s("invalid-reasoning"); };
+    if str_equal(t, pc_s("InvalidRequest")) { return pc_s("invalid-request"); };
+    if str_equal(t, pc_s("Authentication")) { return pc_s("auth"); };
+    if str_equal(t, pc_s("ContentFilter")) { return pc_s("content-policy"); };
+    if str_equal(t, pc_s("QuotaExceeded")) { return pc_s("quota"); };
+    if str_equal(t, pc_s("RateLimit")) { return pc_s("rate-limit"); };
+    if str_equal(t, pc_s("Provider")) {
+        if reason.has_problem { return reason.problem; };
+        return pc_s("unknown");
+    };
+    if str_equal(t, pc_s("InvalidOutput")) { return pc_s("invalid-output"); };
+    if str_equal(t, pc_s("Unsupported")) { return pc_s("unsupported"); };
+    if str_equal(t, pc_s("ProviderConfiguration")) { return pc_s("configuration"); };
+    return pc_s("unknown");
+}
+
+// Provider_openai.classify with the argument shape provider_cohere
+// uses (message/status/code; no raw body, headers, url or retry).
+fn pc_po_classify(message: Str, has_status: bool, status: i64, has_code: bool, code: Str) -> PcError {
+    let input: PcClassifyInput = PcClassifyInput {
+        message: message,
+        has_status: has_status,
+        status: status,
+        has_raw_body: false,
+        raw_body: pc_s(""),
+        http: pc_http_none(),
+        has_retry: false,
+        retry_after_ms: 0,
+    };
+    let reason: PcReason = pc_classify_failure(&input);
+    let e: PcError = pc_error_blank();
+    e.message = message;
+    e.problem = pc_problem_of_reason(&reason);
+    e.has_status = has_status;
+    e.status = status;
+    if reason.has_code {
+        e.has_code = true;
+        e.code = reason.code;
+    } else {
+        e.has_code = has_code;
+        e.code = code;
+    };
+    e.has_retry = reason.has_retry;
+    e.retry_after_ms = reason.retry_after_ms;
+    return e;
+}
+
+// Provider_cohere.classify
+fn pc_classify(message: Str, has_status: bool, status: i64, has_code: bool, code: Str) -> PcError {
+    let too_many: bool = pc_contains_ci(message, pc_s("too many tokens"));
+    let max_less: bool = pc_contains_ci(message, pc_s("max tokens must be less than"))
+        || pc_contains_ci(message, pc_s("max_tokens must be less than"));
+    if too_many && !max_less && !(has_status && status == 429) {
+        let e: PcError = pc_error_blank();
+        e.message = message;
+        e.problem = pc_s("context-overflow");
+        e.has_status = has_status;
+        e.status = status;
+        e.has_code = has_code;
+        e.code = code;
+        return e;
+    };
+    return pc_po_classify(message, has_status, status, has_code, code);
+}
+
+fn pc_retryable(problem: Str) -> bool {
+    return str_equal(problem, pc_s("rate-limit"))
+        || str_equal(problem, pc_s("internal"))
+        || str_equal(problem, pc_s("incomplete-stream"))
+        || str_equal(problem, pc_s("unknown"));
+}
+
+// ---------- Stream.Json.parse_opt mirror ----------
+
+struct PcSp {
+    input: Str,
+    pos: i64,
+    failed: bool,
+}
+
+struct PcOptJson {
+    has: bool,
+    json: Json,
+}
+
+fn pc_sp_fail() -> PcOptJson {
+    return PcOptJson { has: false, json: Json::Null };
+}
+
+fn pc_sp_peek(p: &PcSp) -> i64 {
+    if p.pos < (p.input.len as i64) {
+        return str_byte(p.input, p.pos as u64);
+    };
+    return 0 - 1;
+}
+
+fn pc_sp_skip_ws(p: &PcSp) {
+    let go_on: bool = true;
+    while go_on {
+        let c: i64 = pc_sp_peek(p);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p.pos = p.pos + 1;
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn pc_sp_expect(p: &PcSp, c: i64) {
+    pc_sp_skip_ws(p);
+    if pc_sp_peek(p) == c {
+        p.pos = p.pos + 1;
+    } else {
+        p.failed = true;
+    };
+}
+
+fn pc_sp_value(p: &PcSp) -> Json {
+    pc_sp_skip_ws(p);
+    let c: i64 = pc_sp_peek(p);
+    if c == 123 { return pc_sp_object(p); };
+    if c == 91 { return pc_sp_array(p); };
+    if c == 34 {
+        let s: Str = pc_sp_string(p);
+        return Json::Text(s);
+    };
+    if c == 116 {
+        pc_sp_literal(p, pc_s("true"));
+        return Json::Bool(true);
+    };
+    if c == 102 {
+        pc_sp_literal(p, pc_s("false"));
+        return Json::Bool(false);
+    };
+    if c == 110 {
+        pc_sp_literal(p, pc_s("null"));
+        return Json::Null;
+    };
+    if c == 45 || pc_re_is_digit(c) {
+        return pc_sp_number(p);
+    };
+    p.failed = true;
+    return Json::Null;
+}
+
+fn pc_sp_literal(p: &PcSp, word: Str) {
+    let n: i64 = p.input.len as i64;
+    let wl: i64 = word.len as i64;
+    if p.pos + wl <= n && str_equal(str_sub(p.input, p.pos as u64, wl as u64), word) {
+        p.pos = p.pos + wl;
+    } else {
+        p.failed = true;
+    };
+}
+
+fn pc_sp_object(p: &PcSp) -> Json {
+    p.pos = p.pos + 1;
+    pc_sp_skip_ws(p);
+    let fields: Vec<JsonField> = Vec::new();
+    if pc_sp_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        return Json::Obj(fields);
+    };
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let key_json: Json = pc_sp_value(p);
+        if p.failed { go_on = false; }
+        else if pc_json_tag(&key_json) != 4 {
+            p.failed = true;
+            go_on = false;
+        } else {
+            let key: Str = pc_json_text(&key_json);
+            pc_sp_expect(p, 58);
+            if p.failed { go_on = false; }
+            else {
+                let v: Json = pc_sp_value(p);
+                if p.failed { go_on = false; }
+                else {
+                    fields.push(JsonField { key: key, value: v });
+                    pc_sp_skip_ws(p);
+                    let c: i64 = pc_sp_peek(p);
+                    if c == 44 {
+                        p.pos = p.pos + 1;
+                    } else if c == 125 {
+                        p.pos = p.pos + 1;
+                        go_on = false;
+                    } else {
+                        p.failed = true;
+                        go_on = false;
+                    };
+                };
+            };
+        };
+    }
+    return Json::Obj(fields);
+}
+
+fn pc_sp_array(p: &PcSp) -> Json {
+    p.pos = p.pos + 1;
+    pc_sp_skip_ws(p);
+    let items: Vec<Json> = Vec::new();
+    if pc_sp_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        return Json::Arr(items);
+    };
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let v: Json = pc_sp_value(p);
+        if p.failed { go_on = false; }
+        else {
+            items.push(v);
+            pc_sp_skip_ws(p);
+            let c: i64 = pc_sp_peek(p);
+            if c == 44 {
+                p.pos = p.pos + 1;
+            } else if c == 93 {
+                p.pos = p.pos + 1;
+                go_on = false;
+            } else {
+                p.failed = true;
+                go_on = false;
+            };
+        };
+    }
+    return Json::Arr(items);
+}
+
+fn pc_sp_string(p: &PcSp) -> Str {
+    p.pos = p.pos + 1;
+    let out: Str = pc_s("");
+    let go_on: bool = true;
+    while go_on && !p.failed {
+        let c: i64 = pc_sp_peek(p);
+        if c < 0 {
+            p.failed = true;
+            go_on = false;
+        } else if c == 34 {
+            p.pos = p.pos + 1;
+            go_on = false;
+        } else if c == 92 {
+            out = pc_sp_escape(p, out);
+            if p.failed { go_on = false; };
+        } else {
+            out = pc_push_byte(out, c);
+            p.pos = p.pos + 1;
+        };
+    }
+    return out;
+}
+
+fn pc_sp_escape(p: &PcSp, out: Str) -> Str {
+    p.pos = p.pos + 1;
+    let c: i64 = pc_sp_peek(p);
+    let r: Str = out;
+    if c == 34 { r = pc_push_byte(r, 34); }
+    else if c == 92 { r = pc_push_byte(r, 92); }
+    else if c == 47 { r = pc_push_byte(r, 47); }
+    else if c == 98 { r = pc_push_byte(r, 8); }
+    else if c == 102 { r = pc_push_byte(r, 12); }
+    else if c == 110 { r = pc_push_byte(r, 10); }
+    else if c == 114 { r = pc_push_byte(r, 13); }
+    else if c == 116 { r = pc_push_byte(r, 9); }
+    else if c == 117 {
+        // pos is at 'u'; the original requires pos + 4 < len
+        let n: i64 = p.input.len as i64;
+        if p.pos + 4 < n {
+            r = pc_sp_unicode(p, r);
+        } else {
+            p.failed = true;
+        };
+        return r;
+    } else {
+        p.failed = true;
+        return r;
+    };
+    p.pos = p.pos + 1;
+    return r;
+}
+
+fn pc_sp_hex4_at(p: &PcSp, at: i64) -> PcOptI {
+    // int_of_string ("0x" ^ hex): Failure on bad digits
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let c: i64 = str_byte(p.input, (at + i) as u64);
+        let d: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { d = c - 48; }
+        else if c >= 97 && c <= 102 { d = c - 97 + 10; }
+        else if c >= 65 && c <= 70 { d = c - 65 + 10; }
+        else if c == 95 && i > 0 { d = 0 - 2; };
+        if d == 0 - 2 {
+            // underscore inside int_of_string hex: allowed after
+            // the first digit; value unchanged
+        } else if d < 0 {
+            return pc_opt_i_none();
+        } else {
+            v = v * 16 + d;
+        };
+        i = i + 1;
+    }
+    return PcOptI { has: true, value: v };
+}
+
+fn pc_sp_unicode(p: &PcSp, out: Str) -> Str {
+    let n: i64 = p.input.len as i64;
+    let hex: PcOptI = pc_sp_hex4_at(p, p.pos + 1);
+    if !hex.has {
+        p.failed = true;
+        return out;
+    };
+    let code: i64 = hex.value;
+    p.pos = p.pos + 4;
+    let r: Str = out;
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 6 < n
+            && str_byte(p.input, (p.pos + 1) as u64) == 92
+            && str_byte(p.input, (p.pos + 2) as u64) == 117 {
+            let low: PcOptI = pc_sp_hex4_at(p, p.pos + 3);
+            if !low.has {
+                p.failed = true;
+                return out;
+            };
+            if low.value >= 56320 && low.value <= 57343 {
+                p.pos = p.pos + 6;
+                r = pc_jp_utf8(r, 65536 + ((code - 55296) << 10) + (low.value - 56320));
+            } else {
+                r = pc_jp_utf8(r, 65533);
+            };
+        } else {
+            r = pc_jp_utf8(r, 65533);
+        };
+    } else if code >= 56320 && code <= 57343 {
+        r = pc_jp_utf8(r, 65533);
+    } else {
+        r = pc_jp_utf8(r, code);
+    };
+    p.pos = p.pos + 1;
+    return r;
+}
+
+fn pc_int_of_string_opt(s: Str) -> PcOptI {
+    let n: i64 = s.len as i64;
+    if n == 0 { return pc_opt_i_none(); };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let c0: i64 = str_byte(s, 0);
+    if c0 == 43 || c0 == 45 {
+        neg = c0 == 45;
+        i = 1;
+    };
+    if i >= n { return pc_opt_i_none(); };
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let mag: u64 = 0;
+    let digits: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(s, i as u64);
+        if pc_re_is_digit(c) {
+            mag = mag * 10 + ((c - 48) as u64);
+            if mag > limit { return pc_opt_i_none(); };
+            digits = digits + 1;
+        } else if c == 95 && digits > 0 {
+            // underscore after first digit
+        } else {
+            return pc_opt_i_none();
+        };
+        i = i + 1;
+    }
+    if digits == 0 { return pc_opt_i_none(); };
+    let v: i64 = mag as i64;
+    if neg { v = 0 - v; };
+    return PcOptI { has: true, value: v };
+}
+
+fn pc_sp_number(p: &PcSp) -> Json {
+    let n: i64 = p.input.len as i64;
+    let start: i64 = p.pos;
+    while p.pos < n {
+        let c: i64 = str_byte(p.input, p.pos as u64);
+        if pc_re_is_digit(c) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            p.pos = p.pos + 1;
+        } else {
+            break;
+        };
+    }
+    let text: Str = str_sub(p.input, start as u64, (p.pos - start) as u64);
+    let iv: PcOptI = pc_int_of_string_opt(text);
+    if iv.has { return Json::Int(iv.value); };
+    let fv: GnParse = gn_float_bits_of_string(text);
+    if fv.ok { return Json::Float(fv.bits); };
+    p.failed = true;
+    return Json::Null;
+}
+
+fn pc_stream_parse_opt(input: Str) -> PcOptJson {
+    let p: PcSp = PcSp { input: input, pos: 0, failed: false };
+    let v: Json = pc_sp_value(&p);
+    if p.failed { return pc_sp_fail(); };
+    pc_sp_skip_ws(&p);
+    if p.pos != (input.len as i64) { return pc_sp_fail(); };
+    return PcOptJson { has: true, json: v };
+}
+
+// ---------- SSE framing (Stream.parse_all defaults) ----------
+
+struct PcSse {
+    ok: bool,
+    payloads: Vec<Str>,
+    error: Str,
+}
+
+fn pc_mentions_quoted(payload: Str, literals: &Vec<Str>) -> bool {
+    let n: i64 = payload.len as i64;
+    let i: i64 = str_find_byte(payload, 0, 34);
+    while i >= 0 {
+        let j: i64 = 0;
+        while j < len(literals) {
+            let lit: Str = literals[j];
+            let m: i64 = lit.len as i64;
+            if i + m <= n && str_equal(str_sub(payload, i as u64, m as u64), lit) {
+                return true;
+            };
+            j = j + 1;
+        }
+        if i + 1 > n { return false; };
+        i = str_find_byte(payload, (i + 1) as u64, 34);
+    }
+    return false;
+}
+
+fn pc_json_string_field_opt(json: &Json, name: Str) -> PcOptStr {
+    return pc_string_field(json, name);
+}
+
+fn pc_default_terminal(payload: Str) -> bool {
+    if str_equal(payload, pc_s("[DONE]")) { return true; };
+    let literals: Vec<Str> = Vec::new();
+    pc_pat_push(&literals, "\"error\"");
+    pc_pat_push(&literals, "\"response.completed\"");
+    pc_pat_push(&literals, "\"response.incomplete\"");
+    pc_pat_push(&literals, "\"response.failed\"");
+    pc_pat_push(&literals, "\"message-end\"");
+    pc_pat_push(&literals, "\"interaction.completed\"");
+    if !pc_mentions_quoted(payload, &literals) { return false; };
+    let parsed: PcOptJson = pc_stream_parse_opt(payload);
+    if !parsed.has { return false; };
+    let type_: PcOptStr = pc_json_string_field_opt(&parsed.json, pc_s("type"));
+    if type_.has {
+        if str_equal(type_.value, pc_s("error"))
+            || str_equal(type_.value, pc_s("response.completed"))
+            || str_equal(type_.value, pc_s("response.incomplete"))
+            || str_equal(type_.value, pc_s("response.failed"))
+            || str_equal(type_.value, pc_s("message-end")) {
+            return true;
+        };
+    };
+    let event_type: PcOptStr = pc_json_string_field_opt(&parsed.json, pc_s("event_type"));
+    if event_type.has && str_equal(event_type.value, pc_s("interaction.completed")) {
+        let status: PcOptStr = pc_opt_str_none();
+        let interaction: Json = pc_field_clone(&parsed.json, pc_s("interaction"));
+        if pc_field_has(&parsed.json, pc_s("interaction")) {
+            status = pc_json_string_field_opt(&interaction, pc_s("status"));
+        };
+        if !(status.has && str_equal(status.value, pc_s("requires_continuation"))) {
+            return true;
+        };
+    };
+    return false;
+}
+
+struct PcSseState {
+    data_lines: Vec<Str>,
+    data_bytes: i64,
+    event_name: Str,
+    stopped: bool,
+    payloads: Vec<Str>,
+    failed: bool,
+    error: Str,
+}
+
+fn pc_sse_dispatch(st: &PcSseState) {
+    let lines: Vec<Str> = st.data_lines;
+    let name: Str = st.event_name;
+    st.data_lines = Vec::new();
+    st.data_bytes = 0;
+    st.event_name = pc_s("message");
+    if len(lines) == 0 { return; };
+    let data: Str = pc_s("");
+    let i: i64 = 0;
+    while i < len(lines) {
+        if i > 0 { data = str_cat(data, pc_s("\n")); };
+        data = str_cat(data, lines[i]);
+        i = i + 1;
+    }
+    if data.len == 0 { return; };
+    if str_equal(data, pc_s("null")) { return; };
+    if str_equal(data, pc_s(": keepalive")) { return; };
+    if str_equal(data, pc_s("[DONE]")) { return; };
+    st.payloads.push(data);
+    if pc_default_terminal(data) {
+        st.stopped = true;
+    };
+}
+
+fn pc_sse_add_data(st: &PcSseState, value: Str) {
+    st.data_bytes = st.data_bytes + (value.len as i64) + 1;
+    if st.data_bytes > 67108864 {
+        st.failed = true;
+        st.error = pc_s("SSE event exceeds 67108864 bytes");
+        return;
+    };
+    st.data_lines.push(value);
+}
+
+fn pc_sse_handle_line(st: &PcSseState, line: Str) {
+    if line.len == 0 {
+        pc_sse_dispatch(st);
+        return;
+    };
+    if str_byte(line, 0) == 58 { return; };
+    let colon: i64 = pc_index_of(line, 58);
+    if colon < 0 {
+        if str_equal(line, pc_s("data")) {
+            pc_sse_add_data(st, pc_s(""));
+        } else if str_equal(line, pc_s("event")) {
+            st.event_name = pc_s("");
+        };
+        return;
+    };
+    let field: Str = str_sub(line, 0, colon as u64);
+    let rest: Str = str_sub(line, (colon + 1) as u64, ((line.len as i64) - colon - 1) as u64);
+    let value: Str = rest;
+    if rest.len > 0 && str_byte(rest, 0) == 32 {
+        value = str_sub(rest, 1, rest.len - 1);
+    };
+    if str_equal(field, pc_s("data")) {
+        pc_sse_add_data(st, value);
+    } else if str_equal(field, pc_s("event")) {
+        st.event_name = value;
+    };
+}
+
+fn pc_sse_parse_all(body: Str) -> PcSse {
+    let st: PcSseState = PcSseState {
+        data_lines: Vec::new(),
+        data_bytes: 0,
+        event_name: pc_s("message"),
+        stopped: false,
+        payloads: Vec::new(),
+        failed: false,
+        error: pc_s(""),
+    };
+    let text: Str = body;
+    let n: i64 = text.len as i64;
+    if n < 3 {
+        // possible BOM prefix held; nothing is fed
+        let is_prefix: bool = true;
+        if n >= 1 && str_byte(text, 0) != 239 { is_prefix = false; };
+        if n >= 2 && str_byte(text, 1) != 187 { is_prefix = false; };
+        if is_prefix {
+            return PcSse { ok: true, payloads: st.payloads, error: pc_s("") };
+        };
+    } else if str_byte(text, 0) == 239 && str_byte(text, 1) == 187 && str_byte(text, 2) == 191 {
+        text = str_sub(text, 3, (n - 3) as u64);
+        n = text.len as i64;
+    };
+    pc_sse_lines(&st, text, n);
+    if st.failed {
+        return PcSse { ok: false, payloads: st.payloads, error: st.error };
+    };
+    return PcSse { ok: true, payloads: st.payloads, error: pc_s("") };
+}
+
+fn pc_sse_lines(st: &PcSseState, text: Str, n: i64) {
+    let pos: i64 = 0;
+    let go_on: bool = true;
+    while go_on && !st.failed {
+        if st.stopped {
+            go_on = false;
+        } else {
+            let cr: i64 = str_find_byte(text, pos as u64, 13);
+            let lf: i64 = str_find_byte(text, pos as u64, 10);
+            let term: i64 = 0 - 1;
+            if cr >= 0 && lf >= 0 {
+                if cr < lf { term = cr; } else { term = lf; };
+            } else if cr >= 0 {
+                term = cr;
+            } else if lf >= 0 {
+                term = lf;
+            };
+            if term < 0 {
+                pc_sse_check_line(st, n - pos);
+                go_on = false;
+            } else if str_byte(text, term as u64) == 13 && term + 1 == n {
+                pc_sse_check_line(st, term - pos);
+                go_on = false;
+            } else {
+                let term_len: i64 = 1;
+                if str_byte(text, term as u64) == 13 && term + 1 < n && str_byte(text, (term + 1) as u64) == 10 {
+                    term_len = 2;
+                };
+                pc_sse_check_line(st, term - pos);
+                if !st.failed {
+                    let line: Str = str_sub(text, pos as u64, (term - pos) as u64);
+                    pos = term + term_len;
+                    pc_sse_handle_line(st, line);
+                };
+            };
+        };
+    }
+}
+
+fn pc_sse_check_line(st: &PcSseState, line_length: i64) {
+    if line_length > 67108864 {
+        st.failed = true;
+        st.error = pc_s("SSE line exceeds 67108864 bytes");
+    };
+}
+
+// ---------- Turn mirrors ----------
+
+struct PcUsage {
+    context: PcOptF,
+    input: PcOptF,
+    output: PcOptF,
+    non_cached: PcOptF,
+    cache_read: PcOptF,
+    cache_write: PcOptF,
+    reasoning: PcOptF,
+    total: PcOptF,
+    cost_usd: PcOptF,
+    cost_source: PcOptStr,
+}
+
+fn pc_empty_usage() -> PcUsage {
+    return PcUsage {
+        context: pc_opt_f_none(),
+        input: pc_opt_f_none(),
+        output: pc_opt_f_none(),
+        non_cached: pc_opt_f_none(),
+        cache_read: pc_opt_f_none(),
+        cache_write: pc_opt_f_none(),
+        reasoning: pc_opt_f_none(),
+        total: pc_opt_f_none(),
+        cost_usd: pc_opt_f_none(),
+        cost_source: pc_opt_str_none(),
+    };
+}
+
+struct PcOptUsage {
+    has: bool,
+    usage: PcUsage,
+}
+
+struct PcFinish {
+    reason: i64,
+    detail: PcOptStr,
+    raw: PcOptStr,
+}
+
+struct PcNative {
+    has: bool,
+    fields: Vec<JsonField>,
+}
+
+fn pc_native_none() -> PcNative {
+    let fields: Vec<JsonField> = Vec::new();
+    return PcNative { has: false, fields: fields };
+}
+
+// Event kinds: 0 Text_start, 1 Text_delta, 2 Text_end,
+// 3 Reasoning_start, 4 Reasoning_delta, 5 Reasoning_end,
+// 6 Tool_input_start, 7 Tool_input_delta, 8 Tool_input_end,
+// 9 Tool_input_error, 10 Tool_call, 11 Finish, 12 Raw.
+struct PcEvent {
+    kind: i64,
+    id: Str,
+    text: Str,
+    has_text: bool,
+    name: Str,
+    namespace: PcOptStr,
+    provider_executed: PcOptI,
+    input: Json,
+    raw: Str,
+    finish: PcFinish,
+    usage: PcOptUsage,
+    native: PcNative,
+}
+
+fn pc_event_blank(kind: i64) -> PcEvent {
+    return PcEvent {
+        kind: kind,
+        id: pc_s(""),
+        text: pc_s(""),
+        has_text: false,
+        name: pc_s(""),
+        namespace: pc_opt_str_none(),
+        provider_executed: pc_opt_i_none(),
+        input: Json::Null,
+        raw: pc_s(""),
+        finish: PcFinish { reason: 5, detail: pc_opt_str_none(), raw: pc_opt_str_none() },
+        usage: PcOptUsage { has: false, usage: pc_empty_usage() },
+        native: pc_native_none(),
+    };
+}
+
+fn pc_push_event(events: &Vec<PcEvent>, ev: PcEvent) {
+    events.push(ev);
+}
+
+struct PcEventsResult {
+    ok: bool,
+    events: Vec<PcEvent>,
+    error: PcError,
+}
+
+fn pc_events_ok(events: Vec<PcEvent>) -> PcEventsResult {
+    return PcEventsResult { ok: true, events: events, error: pc_error_blank() };
+}
+
+fn pc_events_err(error: PcError) -> PcEventsResult {
+    let events: Vec<PcEvent> = Vec::new();
+    return PcEventsResult { ok: false, events: events, error: error };
+}
+
+fn pc_events_assign(out: &PcEventsResult, events: Vec<PcEvent>) {
+    out.ok = true;
+    out.events = events;
+}
+
+fn pc_events_assign_err(out: &PcEventsResult, error: PcError) {
+    out.ok = false;
+    out.error = error;
+}
+
+fn pc_events_blank() -> PcEventsResult {
+    let events: Vec<PcEvent> = Vec::new();
+    return PcEventsResult { ok: false, events: events, error: pc_error_blank() };
+}
+
+fn pc_raw_of_payload(payload: Str) -> PcEvent {
+    let ev: PcEvent = pc_event_blank(12);
+    let parsed: PcOptJson = pc_stream_parse_opt(payload);
+    if parsed.has {
+        ev.input = parsed.json;
+    } else {
+        ev.input = Json::Text(payload);
+    };
+    return ev;
+}
+
+fn pc_event_copy(ev: &PcEvent) -> PcEvent {
+    let out: PcEvent = pc_event_blank(ev.kind);
+    out.id = ev.id;
+    out.text = ev.text;
+    out.has_text = ev.has_text;
+    out.name = ev.name;
+    out.namespace = ev.namespace;
+    out.provider_executed = ev.provider_executed;
+    out.input = pc_json_clone(&ev.input);
+    out.raw = ev.raw;
+    out.finish = PcFinish { reason: ev.finish.reason, detail: ev.finish.detail, raw: ev.finish.raw };
+    out.usage = ev.usage;
+    out.native = pc_native_copy(&ev.native);
+    return out;
+}
+
+fn pc_native_copy(n: &PcNative) -> PcNative {
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(n.fields) {
+        fields.push(pc_json_clone_field(&n.fields[i]));
+        i = i + 1;
+    }
+    return PcNative { has: n.has, fields: fields };
+}
+
+fn pc_push_event_copy(events: &Vec<PcEvent>, ev: &PcEvent) {
+    events.push(pc_event_copy(ev));
+}
+
+fn pc_with_raw_build(payload: Str, src: &Vec<PcEvent>, out: &Vec<PcEvent>) {
+    out.push(pc_raw_of_payload(payload));
+    let i: i64 = 0;
+    while i < len(src) {
+        pc_push_event_copy(out, &src[i]);
+        i = i + 1;
+    }
+}
+
+fn pc_with_raw(include_raw: bool, payload: Str, result: &PcEventsResult) {
+    if result.ok && include_raw {
+        let events: Vec<PcEvent> = Vec::new();
+        pc_with_raw_build(payload, &result.events, &events);
+        result.events = events;
+    };
+}
+
+// ---------- Cohere core types ----------
+
+struct PcTool {
+    name: Str,
+    description: Str,
+    input_schema: Json,
+    has_native: bool,
+    native: Json,
+}
+
+struct PcMedia {
+    media_type: Str,
+    url: PcOptStr,
+    data_url: PcOptStr,
+}
+
+// Part kinds: 0 Text, 1 Thinking, 2 Tool_plan, 3 Tool_call, 4 Media.
+struct PcPart {
+    kind: i64,
+    text: Str,
+    id: Str,
+    name: Str,
+    input: Json,
+    media: PcMedia,
+}
+
+fn pc_media_blank() -> PcMedia {
+    return PcMedia { media_type: pc_s(""), url: pc_opt_str_none(), data_url: pc_opt_str_none() };
+}
+
+fn pc_part_blank(kind: i64) -> PcPart {
+    return PcPart { kind: kind, text: pc_s(""), id: pc_s(""), name: pc_s(""), input: Json::Null, media: pc_media_blank() };
+}
+
+// Tool content kinds: 0 Tool_text, 1 Tool_file.
+struct PcToolContent {
+    kind: i64,
+    text: Str,
+    mime: Str,
+    uri: Str,
+}
+
+// Tool result kinds: 0 Text, 1 Json, 2 Content.
+struct PcToolResult {
+    kind: i64,
+    text: Str,
+    json: Json,
+    items: Vec<PcToolContent>,
+}
+
+fn pc_tool_result_blank() -> PcToolResult {
+    let items: Vec<PcToolContent> = Vec::new();
+    return PcToolResult { kind: 0, text: pc_s(""), json: Json::Null, items: items };
+}
+
+// Message kinds: 0 System_update, 1 User, 2 Assistant, 3 Tool_result.
+struct PcMessage {
+    kind: i64,
+    text: Str,
+    parts: Vec<PcPart>,
+    id: Str,
+    name: Str,
+    result: PcToolResult,
+}
+
+fn pc_opt_str_copy(o: &PcOptStr) -> PcOptStr {
+    if o.has { return pc_opt_str_some(pc_str_copy(o.value)); };
+    return pc_opt_str_none();
+}
+
+fn pc_str_copy(s: Str) -> Str {
+    return str_sub(s, 0, s.len);
+}
+
+fn pc_media_copy(m: &PcMedia) -> PcMedia {
+    let out: PcMedia = pc_media_blank();
+    out.media_type = pc_str_copy(m.media_type);
+    out.url = pc_opt_str_copy(&m.url);
+    out.data_url = pc_opt_str_copy(&m.data_url);
+    return out;
+}
+
+fn pc_part_copy(p: &PcPart) -> PcPart {
+    let out: PcPart = pc_part_blank(p.kind);
+    out.text = pc_str_copy(p.text);
+    out.id = pc_str_copy(p.id);
+    out.name = pc_str_copy(p.name);
+    out.input = pc_json_clone(&p.input);
+    out.media = pc_media_copy(&p.media);
+    return out;
+}
+
+fn pc_push_part_copy(parts: &Vec<PcPart>, p: &PcPart) {
+    parts.push(pc_part_copy(p));
+}
+
+fn pc_parts_copy(parts: &Vec<PcPart>) -> Vec<PcPart> {
+    let out: Vec<PcPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        pc_push_part_copy(&out, &parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_tool_content_copy(c: &PcToolContent) -> PcToolContent {
+    return PcToolContent { kind: c.kind, text: pc_str_copy(c.text), mime: pc_str_copy(c.mime), uri: pc_str_copy(c.uri) };
+}
+
+fn pc_push_content_copy(items: &Vec<PcToolContent>, c: &PcToolContent) {
+    items.push(pc_tool_content_copy(c));
+}
+
+fn pc_tool_result_copy(r: &PcToolResult) -> PcToolResult {
+    let out: PcToolResult = pc_tool_result_blank();
+    out.kind = r.kind;
+    out.text = pc_str_copy(r.text);
+    out.json = pc_json_clone(&r.json);
+    let i: i64 = 0;
+    while i < len(r.items) {
+        pc_push_content_copy(&out.items, &r.items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_message_blank(kind: i64) -> PcMessage {
+    let parts: Vec<PcPart> = Vec::new();
+    return PcMessage { kind: kind, text: pc_s(""), parts: parts, id: pc_s(""), name: pc_s(""), result: pc_tool_result_blank() };
+}
+
+// Tool choice kinds: 0 none, 1 Auto, 2 None_choice, 3 Required, 4 Function.
+struct PcToolChoice {
+    kind: i64,
+    name: Str,
+}
+
+struct PcThinking {
+    thinking_type: PcOptStr,
+    token_budget: PcOptI,
+}
+
+struct PcRequestCore {
+    provider: Str,
+    model: Str,
+    system: Vec<Str>,
+    messages: Vec<PcMessage>,
+}
+
+struct PcRequestTools {
+    tools: Vec<PcTool>,
+    tool_choice: PcToolChoice,
+}
+
+struct PcRequestOpts {
+    max_tokens: PcOptI,
+    temperature: PcOptF,
+    top_p: PcOptF,
+    top_k: PcOptI,
+    frequency_penalty: PcOptF,
+    presence_penalty: PcOptF,
+    seed: PcOptI,
+    has_stop: bool,
+    stop: Vec<Str>,
+    has_thinking: bool,
+    thinking: PcThinking,
+    native: Vec<JsonField>,
+}
+
+fn pc_tool_choice_blank() -> PcToolChoice {
+    return PcToolChoice { kind: 0, name: pc_s("") };
+}
+
+fn pc_thinking_blank() -> PcThinking {
+    return PcThinking { thinking_type: pc_opt_str_none(), token_budget: pc_opt_i_none() };
+}
+
+fn pc_empty_messages() -> Vec<PcMessage> {
+    let v: Vec<PcMessage> = Vec::new();
+    return v;
+}
+
+fn pc_empty_tools() -> Vec<PcTool> {
+    let v: Vec<PcTool> = Vec::new();
+    return v;
+}
+
+fn pc_empty_strs() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn pc_empty_fields() -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    return v;
+}
+
+fn pc_request_core_blank() -> PcRequestCore {
+    return PcRequestCore {
+        provider: pc_s(""),
+        model: pc_s(""),
+        system: pc_empty_strs(),
+        messages: pc_empty_messages(),
+    };
+}
+
+fn pc_request_tools_blank() -> PcRequestTools {
+    return PcRequestTools {
+        tools: pc_empty_tools(),
+        tool_choice: pc_tool_choice_blank(),
+    };
+}
+
+fn pc_request_opts_blank() -> PcRequestOpts {
+    return PcRequestOpts {
+        max_tokens: pc_opt_i_none(),
+        temperature: pc_opt_f_none(),
+        top_p: pc_opt_f_none(),
+        top_k: pc_opt_i_none(),
+        frequency_penalty: pc_opt_f_none(),
+        presence_penalty: pc_opt_f_none(),
+        seed: pc_opt_i_none(),
+        has_stop: false,
+        stop: pc_empty_strs(),
+        has_thinking: false,
+        thinking: pc_thinking_blank(),
+        native: pc_empty_fields(),
+    };
+}
+
+fn pc_default_core(provider: Str, model: Str, messages: Vec<PcMessage>) -> PcRequestCore {
+    let core: PcRequestCore = pc_request_core_blank();
+    core.provider = provider;
+    core.model = model;
+    core.messages = messages;
+    return core;
+}
+
+struct PcJsonResult {
+    ok: bool,
+    json: Json,
+    error: PcError,
+}
+
+fn pc_json_ok(json: Json) -> PcJsonResult {
+    return PcJsonResult { ok: true, json: json, error: pc_error_blank() };
+}
+
+fn pc_json_err(error: PcError) -> PcJsonResult {
+    return PcJsonResult { ok: false, json: Json::Null, error: error };
+}
+
+struct PcOptJsonResult {
+    ok: bool,
+    has: bool,
+    json: Json,
+    error: PcError,
+}
+
+// ---------- request lowering ----------
+
+fn pc_unsupported_content(role: Str, allowed: Vec<Str>) -> PcError {
+    let formatted: Str = pc_format_allowed(&allowed);
+    let msg: Str = str_cat(pc_s("Cohere Chat "), role);
+    msg = str_cat(msg, pc_s(" messages only support "));
+    msg = str_cat(msg, formatted);
+    msg = str_cat(msg, pc_s(" content for now"));
+    return pc_invalid_request(msg);
+}
+
+fn pc_format_allowed(allowed: &Vec<Str>) -> Str {
+    if len(allowed) == 0 { return pc_s(""); };
+    if len(allowed) == 1 { return allowed[0]; };
+    if len(allowed) == 2 {
+        return str_cat(str_cat(allowed[0], pc_s(" and ")), allowed[1]);
+    };
+    return pc_format_allowed_many(allowed, 0);
+}
+
+fn pc_format_allowed_many(allowed: &Vec<Str>, i: i64) -> Str {
+    if i == len(allowed) - 1 {
+        return str_cat(pc_s("and "), allowed[i]);
+    };
+    let out: Str = str_cat(allowed[i], pc_s(", "));
+    out = str_cat(out, pc_format_allowed_many(allowed, i + 1));
+    return out;
+}
+
+fn pc_fit_thinking_budget(budget: i64, max_tokens: PcOptI) -> i64 {
+    if !max_tokens.has { return budget; };
+    let bf: f64 = budget as f64;
+    let mf: f64 = max_tokens.value as f64;
+    if bf <= mf / 2.0 { return budget; };
+    let half: i64 = max_tokens.value / 2;
+    if half < 1 { return 1; };
+    return half;
+}
+
+fn pc_escape_system_update_text(text: Str) -> Str {
+    let out: Str = pc_s("");
+    let i: u64 = 0;
+    while i < text.len {
+        let c: i64 = str_byte(text, i);
+        if c == 38 { out = str_cat(out, pc_s("&amp;")); }
+        else if c == 60 { out = str_cat(out, pc_s("&lt;")); }
+        else if c == 62 { out = str_cat(out, pc_s("&gt;")); }
+        else { out = pc_push_byte(out, c); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_wrap_system_update(text: Str) -> Str {
+    let out: Str = str_cat(pc_s("<system-update>\n"), pc_escape_system_update_text(text));
+    out = str_cat(out, pc_s("\n</system-update>"));
+    return out;
+}
+
+fn pc_media_kind(media_type: Str) -> Str {
+    let idx: i64 = pc_index_of(media_type, 47);
+    if idx >= 0 {
+        return str_sub(media_type, 0, idx as u64);
+    };
+    return media_type;
+}
+
+fn pc_lower_media(media: &PcMedia) -> PcJsonResult {
+    if !str_equal(pc_media_kind(media.media_type), pc_s("image")) {
+        let msg: Str = str_cat(pc_s("Cohere Chat does not support media type "), media.media_type);
+        return pc_json_err(pc_invalid_request(msg));
+    };
+    let url: PcOptStr = media.url;
+    if !url.has { url = media.data_url; };
+    if url.has {
+        let inner: Json = pc_obj1("url", Json::Text(url.value));
+        return pc_json_ok(pc_obj2("type", Json::Text(pc_s("image_url")), "image_url", inner));
+    };
+    return pc_json_err(pc_invalid_request(pc_s("Cohere Chat requires inline media (bytes or base64); ref sources must be materialized first")));
+}
+
+fn pc_media_of_tool_file(mime: Str, uri: Str) -> PcMedia {
+    let m: PcMedia = pc_media_blank();
+    m.media_type = mime;
+    if pc_starts_with(pc_s("data:"), uri) {
+        m.data_url = pc_opt_str_some(uri);
+    } else if pc_contains_ci(uri, pc_s("://")) {
+        m.url = pc_opt_str_some(uri);
+    } else {
+        let du: Str = str_cat(pc_s("data:"), mime);
+        du = str_cat(du, pc_s(";base64,"));
+        du = str_cat(du, uri);
+        m.data_url = pc_opt_str_some(du);
+    };
+    return m;
+}
+
+// Ai_core.Media mirror: source kinds 0 Bytes, 1 Base64, 2 Url, 3 Ref.
+struct PcAsset {
+    source_kind: i64,
+    data: Str,
+    url: Str,
+    media_type: Str,
+}
+
+fn pc_base64_encode(data: Str) -> Str {
+    let alphabet: Str = pc_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = data.len as i64;
+    let out: Str = pc_s("");
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = str_byte(data, i as u64);
+        let b: i64 = 0;
+        if i + 1 < n { b = str_byte(data, (i + 1) as u64); };
+        let c: i64 = 0;
+        if i + 2 < n { c = str_byte(data, (i + 2) as u64); };
+        out = pc_push_byte(out, str_byte(alphabet, (a >> 2) as u64));
+        out = pc_push_byte(out, str_byte(alphabet, (((a & 3) << 4) | (b >> 4)) as u64));
+        if i + 1 < n {
+            out = pc_push_byte(out, str_byte(alphabet, (((b & 15) << 2) | (c >> 6)) as u64));
+        } else {
+            out = pc_push_byte(out, 61);
+        };
+        if i + 2 < n {
+            out = pc_push_byte(out, str_byte(alphabet, (c & 63) as u64));
+        } else {
+            out = pc_push_byte(out, 61);
+        };
+        i = i + 3;
+    }
+    return out;
+}
+
+struct PcInline {
+    has: bool,
+    media_type: Str,
+    encoded: Str,
+    data_url: Str,
+}
+
+fn pc_media_inline(asset: &PcAsset) -> PcInline {
+    let r: PcInline = PcInline { has: false, media_type: pc_s(""), encoded: pc_s(""), data_url: pc_s("") };
+    if asset.source_kind == 0 {
+        let mt: Str = pc_lowercase(asset.media_type);
+        let encoded: Str = pc_base64_encode(asset.data);
+        r.has = true;
+        r.media_type = mt;
+        r.encoded = encoded;
+        r.data_url = pc_data_url(mt, encoded);
+        return r;
+    };
+    if asset.source_kind == 1 {
+        let mt: Str = pc_lowercase(asset.media_type);
+        r.has = true;
+        r.media_type = mt;
+        r.encoded = asset.data;
+        r.data_url = pc_data_url(mt, asset.data);
+        return r;
+    };
+    return r;
+}
+
+fn pc_data_url(media_type: Str, encoded: Str) -> Str {
+    let out: Str = str_cat(pc_s("data:"), media_type);
+    out = str_cat(out, pc_s(";base64,"));
+    out = str_cat(out, encoded);
+    return out;
+}
+
+fn pc_media_of_asset(asset: &PcAsset) -> PcMedia {
+    let m: PcMedia = pc_media_blank();
+    m.media_type = asset.media_type;
+    if asset.source_kind == 2 {
+        m.url = pc_opt_str_some(asset.url);
+        return m;
+    };
+    if asset.source_kind == 3 {
+        return m;
+    };
+    let inl: PcInline = pc_media_inline(asset);
+    if inl.has {
+        m.data_url = pc_opt_str_some(inl.data_url);
+    };
+    return m;
+}
+
+// Canonical part kinds: 0 Text, 1 Media.
+struct PcCanonicalPart {
+    kind: i64,
+    text: Str,
+    asset: PcAsset,
+}
+
+fn pc_part_of_canonical(part: &PcCanonicalPart) -> PcPart {
+    if part.kind == 0 {
+        let p: PcPart = pc_part_blank(0);
+        p.text = part.text;
+        return p;
+    };
+    let p: PcPart = pc_part_blank(4);
+    p.media = pc_media_of_asset(&part.asset);
+    return p;
+}
+
+fn pc_of_canonical(parts: &Vec<PcCanonicalPart>, message_kind: i64) -> PcMessage {
+    let m: PcMessage = pc_message_blank(message_kind);
+    let i: i64 = 0;
+    while i < len(parts) {
+        m.parts.push(pc_part_of_canonical(&parts[i]));
+        i = i + 1;
+    }
+    return m;
+}
+
+fn pc_lower_tool_content(item: &PcToolContent) -> PcJsonResult {
+    if item.kind == 0 {
+        return pc_json_ok(pc_obj2("type", Json::Text(pc_s("text")), "text", Json::Text(item.text)));
+    };
+    let media: PcMedia = pc_media_of_tool_file(item.mime, item.uri);
+    return pc_lower_media(&media);
+}
+
+struct PcJsonListResult {
+    ok: bool,
+    items: Vec<Json>,
+    error: PcError,
+}
+
+fn pc_lower_tool_contents(items: &Vec<PcToolContent>) -> PcJsonListResult {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let r: PcJsonResult = pc_lower_tool_content(&items[i]);
+        if !r.ok {
+            return PcJsonListResult { ok: false, items: out, error: r.error };
+        };
+        out.push(r.json);
+        i = i + 1;
+    }
+    return PcJsonListResult { ok: true, items: out, error: pc_error_blank() };
+}
+
+fn pc_tool_result_text(result: &PcToolResult) -> Str {
+    if result.kind == 0 { return result.text; };
+    return pc_json_to_string(&result.json);
+}
+
+fn pc_lower_message(message: &PcMessage) -> PcJsonResult {
+    if message.kind == 0 {
+        return pc_json_ok(pc_obj2("role", Json::Text(pc_s("user")), "content", Json::Text(pc_wrap_system_update(message.text))));
+    };
+    if message.kind == 3 {
+        return pc_lower_tool_result(message);
+    };
+    return pc_lower_parts_message(message);
+}
+
+fn pc_lower_tool_result(message: &PcMessage) -> PcJsonResult {
+    let result: &PcToolResult = &message.result;
+    if result.kind == 2 {
+        let has_file: bool = false;
+        let i: i64 = 0;
+        while i < len(result.items) {
+            if result.items[i].kind == 1 { has_file = true; };
+            i = i + 1;
+        }
+        if has_file {
+            let lowered: PcJsonListResult = pc_lower_tool_contents(&result.items);
+            if !lowered.ok { return pc_json_err(lowered.error); };
+            return pc_json_ok(pc_obj3("role", Json::Text(pc_s("tool")), "content", Json::Arr(lowered.items), "tool_call_id", Json::Text(message.id)));
+        };
+        let text: Str = pc_s("");
+        let j: i64 = 0;
+        while j < len(result.items) {
+            if result.items[j].kind == 0 {
+                text = str_cat(text, result.items[j].text);
+            };
+            j = j + 1;
+        }
+        return pc_json_ok(pc_obj3("role", Json::Text(pc_s("tool")), "content", Json::Text(text), "tool_call_id", Json::Text(message.id)));
+    };
+    let text: Str = pc_tool_result_text(result);
+    return pc_json_ok(pc_obj3("role", Json::Text(pc_s("tool")), "content", Json::Text(text), "tool_call_id", Json::Text(message.id)));
+}
+
+struct PcLowerAcc {
+    content: Vec<Json>,
+    calls: Vec<Json>,
+    plans: Vec<Str>,
+    failed: bool,
+    error: PcError,
+}
+
+fn pc_lower_parts_message(message: &PcMessage) -> PcJsonResult {
+    let role: Str = pc_s("assistant");
+    if message.kind == 1 { role = pc_s("user"); };
+    let acc: PcLowerAcc = PcLowerAcc { content: Vec::new(), calls: Vec::new(), plans: Vec::new(), failed: false, error: pc_error_blank() };
+    let i: i64 = 0;
+    while i < len(message.parts) && !acc.failed {
+        pc_lower_part(&acc, role, &message.parts[i]);
+        i = i + 1;
+    }
+    if acc.failed { return pc_json_err(acc.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_str(&fields, "role", role);
+    if len(acc.content) > 0 {
+        pc_jf_json(&fields, "content", Json::Arr(acc.content));
+    };
+    if len(acc.calls) > 0 {
+        pc_jf_json(&fields, "tool_calls", Json::Arr(acc.calls));
+    };
+    if len(acc.plans) > 0 {
+        let plan: Str = pc_s("");
+        let j: i64 = 0;
+        while j < len(acc.plans) {
+            plan = str_cat(plan, acc.plans[j]);
+            j = j + 1;
+        }
+        pc_jf_str(&fields, "tool_plan", plan);
+    };
+    return pc_json_ok(Json::Obj(fields));
+}
+
+fn pc_lower_part(acc: &PcLowerAcc, role: Str, part: &PcPart) {
+    let is_user: bool = str_equal(role, pc_s("user"));
+    if part.kind == 0 {
+        acc.content.push(pc_obj2("type", Json::Text(pc_s("text")), "text", Json::Text(part.text)));
+        return;
+    };
+    if !is_user && part.kind == 1 {
+        acc.content.push(pc_obj2("type", Json::Text(pc_s("thinking")), "thinking", Json::Text(part.text)));
+        return;
+    };
+    if !is_user && part.kind == 2 {
+        acc.plans.push(part.text);
+        return;
+    };
+    if !is_user && part.kind == 3 {
+        let args: Str = pc_json_to_string(&part.input);
+        let func: Json = pc_obj2("name", Json::Text(part.name), "arguments", Json::Text(args));
+        acc.calls.push(pc_obj3("id", Json::Text(part.id), "type", Json::Text(pc_s("function")), "function", func));
+        return;
+    };
+    if is_user && part.kind == 4 {
+        let r: PcJsonResult = pc_lower_media(&part.media);
+        if r.ok {
+            acc.content.push(r.json);
+        } else {
+            acc.failed = true;
+            acc.error = r.error;
+        };
+        return;
+    };
+    let allowed: Vec<Str> = Vec::new();
+    if is_user {
+        allowed.push(pc_s("text"));
+        allowed.push(pc_s("media"));
+    } else {
+        allowed.push(pc_s("text"));
+        allowed.push(pc_s("reasoning"));
+        allowed.push(pc_s("tool-call"));
+    };
+    acc.failed = true;
+    acc.error = pc_unsupported_content(role, allowed);
+}
+
+fn pc_lower_messages(messages: &Vec<PcMessage>) -> PcJsonListResult {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let r: PcJsonResult = pc_lower_message(&messages[i]);
+        if !r.ok {
+            return PcJsonListResult { ok: false, items: out, error: r.error };
+        };
+        out.push(r.json);
+        i = i + 1;
+    }
+    return PcJsonListResult { ok: true, items: out, error: pc_error_blank() };
+}
+
+fn pc_lower_thinking(opts: &PcRequestOpts) -> PcOptJsonResult {
+    if !opts.has_thinking {
+        return PcOptJsonResult { ok: true, has: false, json: Json::Null, error: pc_error_blank() };
+    };
+    let thinking: &PcThinking = &opts.thinking;
+    let type_ok: bool = !thinking.thinking_type.has
+        || str_equal(thinking.thinking_type.value, pc_s("enabled"))
+        || str_equal(thinking.thinking_type.value, pc_s("disabled"));
+    if !type_ok {
+        let msg: Str = str_cat(pc_s("Cohere Chat thinking type must be enabled or disabled, got "), thinking.thinking_type.value);
+        return PcOptJsonResult { ok: false, has: false, json: Json::Null, error: pc_invalid_request(msg) };
+    };
+    if thinking.token_budget.has && thinking.token_budget.value <= 0 {
+        return PcOptJsonResult { ok: false, has: false, json: Json::Null, error: pc_invalid_request(pc_s("Cohere Chat thinking tokenBudget must be a positive integer")) };
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    let type_: Str = pc_s("enabled");
+    if thinking.thinking_type.has { type_ = thinking.thinking_type.value; };
+    pc_jf_str(&fields, "type", type_);
+    if thinking.token_budget.has {
+        pc_jf_int(&fields, "token_budget", pc_fit_thinking_budget(thinking.token_budget.value, opts.max_tokens));
+    };
+    return PcOptJsonResult { ok: true, has: true, json: Json::Obj(fields), error: pc_error_blank() };
+}
+
+struct PcToolsResult {
+    ok: bool,
+    tools: Vec<PcTool>,
+    error: PcError,
+}
+
+fn pc_push_tool_copy(tools: &Vec<PcTool>, t: &PcTool) {
+    tools.push(pc_tool_copy(t));
+}
+
+fn pc_body_tools(toolspart: &PcRequestTools, out: &PcToolsResult) {
+    let selected: PcOptStr = pc_opt_str_none();
+    if toolspart.tool_choice.kind == 4 {
+        selected = pc_opt_str_some(toolspart.tool_choice.name);
+    };
+    let i: i64 = 0;
+    while i < len(toolspart.tools) {
+        if !selected.has || str_equal(toolspart.tools[i].name, selected.value) {
+            pc_push_tool_copy(&out.tools, &toolspart.tools[i]);
+        };
+        i = i + 1;
+    }
+    if selected.has && len(out.tools) == 0 {
+        out.ok = false;
+        out.error = pc_invalid_request(pc_s("Cohere Chat tool choice must name an available tool"));
+        return;
+    };
+    let j: i64 = 0;
+    while j < len(out.tools) {
+        if out.tools[j].has_native {
+            out.ok = false;
+            out.error = pc_invalid_request(pc_s("Cohere Chat does not support provider-defined tools"));
+            return;
+        };
+        j = j + 1;
+    }
+    out.ok = true;
+}
+
+fn pc_body(core: &PcRequestCore, toolspart: &PcRequestTools, opts: &PcRequestOpts) -> PcJsonResult {
+    let tools_result: PcToolsResult = PcToolsResult { ok: false, tools: Vec::new(), error: pc_error_blank() };
+    pc_body_tools(toolspart, &tools_result);
+    if !tools_result.ok { return pc_json_err(tools_result.error); };
+    let thinking: PcOptJsonResult = pc_lower_thinking(opts);
+    if !thinking.ok { return pc_json_err(thinking.error); };
+    let lowered: PcJsonListResult = pc_lower_messages(&core.messages);
+    if !lowered.ok { return pc_json_err(lowered.error); };
+    return pc_body_fields(core, toolspart, opts, &tools_result.tools, &thinking, lowered.items);
+}
+
+fn pc_tool_copy(t: &PcTool) -> PcTool {
+    return PcTool {
+        name: t.name,
+        description: t.description,
+        input_schema: pc_json_clone(&t.input_schema),
+        has_native: t.has_native,
+        native: pc_json_clone(&t.native),
+    };
+}
+
+fn pc_push_json(items: &Vec<Json>, j: &Json) {
+    items.push(pc_json_clone(j));
+}
+
+fn pc_body_system_messages(core: &PcRequestCore, out: &Vec<Json>) {
+    if len(core.system) == 1 {
+        out.push(pc_obj2("role", Json::Text(pc_s("system")), "content", Json::Text(core.system[0])));
+    } else if len(core.system) > 1 {
+        let parts: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(core.system) {
+            parts.push(pc_obj2("type", Json::Text(pc_s("text")), "text", Json::Text(core.system[i])));
+            i = i + 1;
+        }
+        out.push(pc_obj2("role", Json::Text(pc_s("system")), "content", Json::Arr(parts)));
+    };
+}
+
+fn pc_body_fields(core: &PcRequestCore, toolspart: &PcRequestTools, opts: &PcRequestOpts, tools: &Vec<PcTool>, thinking: &PcOptJsonResult, lowered: Vec<Json>) -> PcJsonResult {
+    let messages: Vec<Json> = Vec::new();
+    pc_body_system_messages(core, &messages);
+    let j: i64 = 0;
+    while j < len(lowered) {
+        pc_push_json(&messages, &lowered[j]);
+        j = j + 1;
+    }
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_str(&fields, "model", core.model);
+    pc_jf_json(&fields, "messages", Json::Arr(messages));
+    pc_jf_bool(&fields, "stream", true);
+    if len(tools) > 0 {
+        pc_body_tools_field(&fields, tools);
+    };
+    pc_body_tail(&fields, toolspart, opts, thinking);
+    return pc_json_ok(Json::Obj(fields));
+}
+
+fn pc_body_tools_field(fields: &Vec<JsonField>, tools: &Vec<PcTool>) {
+    let tool_jsons: Vec<Json> = Vec::new();
+    let k: i64 = 0;
+    while k < len(tools) {
+        tool_jsons.push(pc_tool_json(&tools[k]));
+        k = k + 1;
+    }
+    pc_jf_json(fields, "tools", Json::Arr(tool_jsons));
+}
+
+fn pc_tool_json(t: &PcTool) -> Json {
+    let func_fields: Vec<JsonField> = Vec::new();
+    pc_jf_str(&func_fields, "name", t.name);
+    pc_jf_str(&func_fields, "description", t.description);
+    pc_jf_clone(&func_fields, "parameters", &t.input_schema);
+    return pc_obj2("type", Json::Text(pc_s("function")), "function", Json::Obj(func_fields));
+}
+
+fn pc_body_tail(fields: &Vec<JsonField>, toolspart: &PcRequestTools, opts: &PcRequestOpts, thinking: &PcOptJsonResult) {
+    if toolspart.tool_choice.kind == 2 {
+        pc_jf_str(fields, "tool_choice", pc_s("NONE"));
+    } else if toolspart.tool_choice.kind == 3 || toolspart.tool_choice.kind == 4 {
+        pc_jf_str(fields, "tool_choice", pc_s("REQUIRED"));
+    };
+    if thinking.has {
+        pc_jf_clone(fields, "thinking", &thinking.json);
+    };
+    if opts.max_tokens.has {
+        pc_jf_int(fields, "max_tokens", opts.max_tokens.value);
+    };
+    if opts.temperature.has {
+        pc_jf_json(fields, "temperature", Json::Float(opts.temperature.bits));
+    };
+    if opts.top_p.has {
+        pc_jf_json(fields, "p", Json::Float(opts.top_p.bits));
+    };
+    if opts.top_k.has {
+        pc_jf_int(fields, "k", opts.top_k.value);
+    };
+    if opts.seed.has {
+        pc_jf_int(fields, "seed", opts.seed.value);
+    };
+    if opts.has_stop {
+        let stops: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(opts.stop) {
+            stops.push(Json::Text(opts.stop[i]));
+            i = i + 1;
+        }
+        pc_jf_json(fields, "stop_sequences", Json::Arr(stops));
+    };
+    if opts.frequency_penalty.has {
+        pc_jf_json(fields, "frequency_penalty", Json::Float(opts.frequency_penalty.bits));
+    };
+    if opts.presence_penalty.has {
+        pc_jf_json(fields, "presence_penalty", Json::Float(opts.presence_penalty.bits));
+    };
+    pc_body_passthrough(fields, opts);
+}
+
+fn pc_body_passthrough(fields: &Vec<JsonField>, opts: &PcRequestOpts) {
+    let base_len: i64 = len(fields);
+    let i: i64 = 0;
+    while i < len(opts.native) {
+        let name: Str = opts.native[i].key;
+        if !str_equal(name, pc_s("thinking")) && !pc_fields_has(fields, base_len, name) {
+            fields.push(pc_json_clone_field(&opts.native[i]));
+        };
+        i = i + 1;
+    }
+}
+
+fn pc_fields_has(fields: &Vec<JsonField>, upto: i64, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < upto {
+        if str_equal(fields[i].key, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_compatibility_body(body_json: &Json) -> Json {
+    if pc_json_tag(body_json) != 6 {
+        return pc_json_clone(body_json);
+    };
+    let src: Vec<JsonField> = pc_json_fields(body_json);
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        pc_compat_field(&fields, &src[i]);
+        i = i + 1;
+    }
+    return Json::Obj(fields);
+}
+
+fn pc_compat_field(fields: &Vec<JsonField>, f: &JsonField) {
+    if str_equal(f.key, pc_s("max_completion_tokens")) {
+        fields.push(JsonField { key: pc_s("max_tokens"), value: pc_json_clone(&f.value) });
+    } else if str_equal(f.key, pc_s("store"))
+        || str_equal(f.key, pc_s("parallel_tool_calls"))
+        || str_equal(f.key, pc_s("prompt_cache_key")) {
+        // dropped
+    } else {
+        fields.push(pc_json_clone_field(f));
+    };
+}
+
+// ---------- HTTP error + finish/usage ----------
+
+fn pc_error_of_http(status: i64, body: Str) -> PcError {
+    let json: PcOptJson = pc_stream_parse_opt(body);
+    let message: PcOptStr = pc_opt_str_none();
+    let code: PcOptStr = pc_opt_str_none();
+    if json.has {
+        message = pc_http_message(&json.json);
+        code = pc_http_code(&json.json);
+    };
+    let final_message: Str = body;
+    if message.has { final_message = message.value; };
+    return pc_classify(final_message, true, status, code.has, code.value);
+}
+
+fn pc_http_message(json: &Json) -> PcOptStr {
+    let m: PcOptStr = pc_string_field(json, pc_s("message"));
+    if m.has && m.value.len > 0 { return m; };
+    if pc_field_has(json, pc_s("error")) {
+        let err: Json = pc_field_clone(json, pc_s("error"));
+        return pc_string_field(&err, pc_s("message"));
+    };
+    return pc_opt_str_none();
+}
+
+fn pc_http_code(json: &Json) -> PcOptStr {
+    let c: PcOptStr = pc_string_field(json, pc_s("error_type"));
+    if c.has { return c; };
+    if pc_field_has(json, pc_s("error")) {
+        let err: Json = pc_field_clone(json, pc_s("error"));
+        return pc_string_field(&err, pc_s("error_type"));
+    };
+    return pc_opt_str_none();
+}
+
+// Finish reasons: 0 Stop, 1 Length, 2 Tool_calls, 3 Content_filter,
+// 4 Error, 5 Unknown.
+fn pc_map_finish_reason(raw: Str) -> i64 {
+    if str_equal(raw, pc_s("COMPLETE")) || str_equal(raw, pc_s("STOP_SEQUENCE")) { return 0; };
+    if str_equal(raw, pc_s("MAX_TOKENS")) { return 1; };
+    if str_equal(raw, pc_s("TOOL_CALL")) { return 2; };
+    if str_equal(raw, pc_s("ERROR")) || str_equal(raw, pc_s("TIMEOUT")) { return 4; };
+    return 5;
+}
+
+fn pc_subtract_tokens(total: PcOptF, subtrahend: PcOptF) -> PcOptF {
+    if !total.has { return pc_opt_f_none(); };
+    if !subtrahend.has { return total; };
+    let diff: f64 = f64_from_bits(total.bits) - f64_from_bits(subtrahend.bits);
+    if diff < 0.0 { diff = 0.0; };
+    return PcOptF { has: true, bits: f64_to_bits(diff) };
+}
+
+fn pc_map_usage(usage_json: &PcOptJson) -> PcOptUsage {
+    let none: PcOptUsage = PcOptUsage { has: false, usage: pc_empty_usage() };
+    if !usage_json.has { return none; };
+    if pc_json_tag(&usage_json.json) == 0 { return none; };
+    let usage: &Json = &usage_json.json;
+    let tokens: Json = Json::Obj(Vec::new());
+    if pc_field_has(usage, pc_s("tokens")) {
+        tokens = pc_field_clone(usage, pc_s("tokens"));
+    };
+    let input: PcOptF = pc_float_field(&tokens, pc_s("input_tokens"));
+    let output: PcOptF = pc_float_field(&tokens, pc_s("output_tokens"));
+    let cached: PcOptF = pc_float_field(usage, pc_s("cached_tokens"));
+    let u: PcUsage = pc_empty_usage();
+    u.input = input;
+    u.output = output;
+    u.non_cached = pc_subtract_tokens(input, cached);
+    u.cache_read = cached;
+    u.reasoning = pc_float_field(&tokens, pc_s("reasoning_tokens"));
+    if input.has || output.has {
+        let total: f64 = 0.0;
+        if input.has { total = total + f64_from_bits(input.bits); };
+        if output.has { total = total + f64_from_bits(output.bits); };
+        u.total = PcOptF { has: true, bits: f64_to_bits(total) };
+    };
+    return PcOptUsage { has: true, usage: u };
+}
+
+// ---------- stream parser ----------
+
+struct PcToolState {
+    index: i64,
+    id: Str,
+    name: Str,
+    input: Str,
+}
+
+struct PcParser {
+    include_raw: bool,
+    started: bool,
+    text_open: Vec<Str>,
+    reasoning_open: Vec<Str>,
+    tools: Vec<PcToolState>,
+    tool_order: Vec<i64>,
+    finished: bool,
+}
+
+fn pc_create_parser(include_raw: bool) -> PcParser {
+    return PcParser {
+        include_raw: include_raw,
+        started: false,
+        text_open: Vec::new(),
+        reasoning_open: Vec::new(),
+        tools: Vec::new(),
+        tool_order: Vec::new(),
+        finished: false,
+    };
+}
+
+fn pc_tool_plan_native() -> PcNative {
+    let fields: Vec<JsonField> = Vec::new();
+    let inner: Json = pc_obj1("toolPlan", Json::Bool(true));
+    pc_jf_json(&fields, "cohere", inner);
+    return PcNative { has: true, fields: fields };
+}
+
+fn pc_id_in(ids: &Vec<Str>, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(ids) {
+        if str_equal(ids[i], id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pc_ids_remove(ids: &Vec<Str>, id: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        if !str_equal(ids[i], id) { out.push(ids[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_open_text(parser: &PcParser, events: &Vec<PcEvent>, id: Str) {
+    if !pc_id_in(&parser.text_open, id) {
+        parser.started = true;
+        parser.text_open.push(id);
+        let ev: PcEvent = pc_event_blank(0);
+        ev.id = id;
+        pc_push_event(&events, ev);
+    };
+}
+
+fn pc_open_reasoning(parser: &PcParser, events: &Vec<PcEvent>, id: Str, native: PcNative) {
+    if !pc_id_in(&parser.reasoning_open, id) {
+        parser.started = true;
+        parser.reasoning_open.push(id);
+        let ev: PcEvent = pc_event_blank(3);
+        ev.id = id;
+        ev.native = native;
+        pc_push_event(&events, ev);
+    };
+}
+
+fn pc_close_text(parser: &PcParser, events: &Vec<PcEvent>, id: Str) {
+    if pc_id_in(&parser.text_open, id) {
+        parser.text_open = pc_ids_remove(&parser.text_open, id);
+        let ev: PcEvent = pc_event_blank(2);
+        ev.id = id;
+        pc_push_event(&events, ev);
+    };
+}
+
+fn pc_close_reasoning(parser: &PcParser, events: &Vec<PcEvent>, id: Str) {
+    if pc_id_in(&parser.reasoning_open, id) {
+        parser.reasoning_open = pc_ids_remove(&parser.reasoning_open, id);
+        let ev: PcEvent = pc_event_blank(5);
+        ev.id = id;
+        pc_push_event(&events, ev);
+    };
+}
+
+fn pc_tool_find(parser: &PcParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(parser.tools) {
+        if parser.tools[i].index == index { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pc_tool_state_copy(t: &PcToolState) -> PcToolState {
+    return PcToolState { index: t.index, id: t.id, name: t.name, input: t.input };
+}
+
+fn pc_push_tool_state(tools: &Vec<PcToolState>, t: &PcToolState) {
+    tools.push(pc_tool_state_copy(t));
+}
+
+fn pc_finish_tool_remove(parser: &PcParser, index: i64) -> PcToolState {
+    let at: i64 = pc_tool_find(parser, index);
+    let tool: PcToolState = PcToolState { index: 0 - 1, id: pc_s(""), name: pc_s(""), input: pc_s("") };
+    if at < 0 { return tool; };
+    tool = pc_tool_state_copy(&parser.tools[at]);
+    let remaining: Vec<PcToolState> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parser.tools) {
+        if i != at {
+            pc_push_tool_state(&remaining, &parser.tools[i]);
+        };
+        i = i + 1;
+    }
+    parser.tools = remaining;
+    let order: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(parser.tool_order) {
+        if parser.tool_order[j] != index { order.push(parser.tool_order[j]); };
+        j = j + 1;
+    }
+    parser.tool_order = order;
+    return tool;
+}
+
+fn pc_finish_tool(parser: &PcParser, events: &Vec<PcEvent>, index: i64) {
+    let tool: PcToolState = pc_finish_tool_remove(parser, index);
+    if tool.index < 0 { return; };
+    let end_ev: PcEvent = pc_event_blank(8);
+    end_ev.id = tool.id;
+    end_ev.name = tool.name;
+    pc_push_event(&events, end_ev);
+    pc_finish_tool_result(&tool, events);
+}
+
+fn pc_finish_tool_result(tool: &PcToolState, events: &Vec<PcEvent>) {
+    let raw: Str = tool.input;
+    let to_parse: Str = raw;
+    if raw.len == 0 { to_parse = pc_s("{}"); };
+    let parsed: PcOptJson = pc_stream_parse_opt(to_parse);
+    if parsed.has {
+        let ev: PcEvent = pc_event_blank(10);
+        ev.id = tool.id;
+        ev.name = tool.name;
+        ev.input = parsed.json;
+        pc_push_event(&events, ev);
+    } else {
+        let ev: PcEvent = pc_event_blank(9);
+        ev.id = tool.id;
+        ev.name = tool.name;
+        ev.raw = raw;
+        pc_push_event(&events, ev);
+    };
+}
+
+fn pc_delta_message(json: &Json) -> PcOptJson {
+    if !pc_field_has(json, pc_s("delta")) { return pc_sp_fail(); };
+    let delta: Json = pc_field_clone(json, pc_s("delta"));
+    if !pc_field_has(&delta, pc_s("message")) { return pc_sp_fail(); };
+    return PcOptJson { has: true, json: pc_field_clone(&delta, pc_s("message")) };
+}
+
+fn pc_invalid_event(out: &PcEventsResult) {
+    pc_events_assign_err(out, pc_invalid_output(pc_s("Invalid cohere-chat stream event")));
+}
+
+fn pc_step_inner(parser: &PcParser, payload: Str, out: &PcEventsResult) {
+    let parsed: PcOptJson = pc_stream_parse_opt(payload);
+    if !parsed.has {
+        pc_invalid_event(out);
+        return;
+    };
+    let json: &Json = &parsed.json;
+    let type_: PcOptStr = pc_string_field(json, pc_s("type"));
+    if !type_.has {
+        pc_invalid_event(out);
+        return;
+    };
+    pc_step_dispatch(parser, json, type_.value, out);
+}
+
+fn pc_step_dispatch(parser: &PcParser, json: &Json, t: Str, out: &PcEventsResult) {
+    if str_equal(t, pc_s("message-start")) {
+        parser.started = true;
+        let events: Vec<PcEvent> = Vec::new();
+        pc_events_assign(out, events);
+        return;
+    };
+    if str_equal(t, pc_s("content-start")) {
+        pc_step_content(parser, json, true, out);
+        return;
+    };
+    if str_equal(t, pc_s("content-delta")) {
+        pc_step_content(parser, json, false, out);
+        return;
+    };
+    if str_equal(t, pc_s("content-end")) {
+        pc_step_content_end(parser, json, out);
+        return;
+    };
+    if str_equal(t, pc_s("tool-plan-delta")) {
+        pc_step_tool_plan(parser, json, out);
+        return;
+    };
+    if str_equal(t, pc_s("tool-call-start")) || str_equal(t, pc_s("tool-call-delta")) {
+        pc_step_tool_call(parser, json, out);
+        return;
+    };
+    if str_equal(t, pc_s("tool-call-end")) {
+        pc_step_tool_call_end(parser, json, out);
+        return;
+    };
+    if str_equal(t, pc_s("message-end")) {
+        pc_step_message_end(parser, json, out);
+        return;
+    };
+    let events: Vec<PcEvent> = Vec::new();
+    pc_events_assign(out, events);
+}
+
+fn pc_step_content(parser: &PcParser, json: &Json, is_start: bool, out: &PcEventsResult) {
+    let index: PcOptI = pc_int_field(json, pc_s("index"));
+    let message: PcOptJson = pc_delta_message(json);
+    if !index.has || !message.has { pc_invalid_event(out); return; };
+    if !pc_field_has(&message.json, pc_s("content")) { pc_invalid_event(out);
+        return; };
+    let content: Json = pc_field_clone(&message.json, pc_s("content"));
+    let text: PcOptStr = pc_string_field(&content, pc_s("text"));
+    let thinking: PcOptStr = pc_string_field(&content, pc_s("thinking"));
+    if (pc_field_has(&content, pc_s("text")) && !text.has)
+        || (pc_field_has(&content, pc_s("thinking")) && !thinking.has) {
+        pc_invalid_event(out);
+        return;
+    };
+    let events: Vec<PcEvent> = Vec::new();
+    if is_start {
+        pc_events_assign(out, events);
+    return;
+    };
+    let id: Str = gn_i64_str(index.value);
+    if thinking.has {
+        pc_open_reasoning(parser, &events, id, pc_native_none());
+        let ev: PcEvent = pc_event_blank(4);
+        ev.id = id;
+        ev.text = thinking.value;
+        ev.has_text = true;
+        pc_push_event(&events, ev);
+    } else {
+        pc_open_text(parser, &events, id);
+        let ev: PcEvent = pc_event_blank(1);
+        ev.id = id;
+        ev.text = pc_s("");
+        if text.has { ev.text = text.value; };
+        ev.has_text = true;
+        pc_push_event(&events, ev);
+    };
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_step_content_end(parser: &PcParser, json: &Json, out: &PcEventsResult) {
+    let index: PcOptI = pc_int_field(json, pc_s("index"));
+    if !index.has { pc_invalid_event(out);
+        return; };
+    let events: Vec<PcEvent> = Vec::new();
+    let id: Str = gn_i64_str(index.value);
+    pc_close_reasoning(parser, &events, id);
+    pc_close_text(parser, &events, id);
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_step_tool_plan(parser: &PcParser, json: &Json, out: &PcEventsResult) {
+    let message: PcOptJson = pc_delta_message(json);
+    if !message.has { pc_invalid_event(out);
+        return; };
+    let plan: PcOptStr = pc_string_field(&message.json, pc_s("tool_plan"));
+    if !plan.has { pc_invalid_event(out);
+        return; };
+    let events: Vec<PcEvent> = Vec::new();
+    pc_open_reasoning(parser, &events, pc_s("tool-plan"), pc_tool_plan_native());
+    let ev: PcEvent = pc_event_blank(4);
+    ev.id = pc_s("tool-plan");
+    ev.text = plan.value;
+    ev.has_text = true;
+    ev.native = pc_tool_plan_native();
+    pc_push_event(&events, ev);
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_step_tool_call(parser: &PcParser, json: &Json, out: &PcEventsResult) {
+    let index: PcOptI = pc_int_field(json, pc_s("index"));
+    let message: PcOptJson = pc_delta_message(json);
+    if !index.has || !message.has { pc_invalid_event(out); return; };
+    if !pc_field_has(&message.json, pc_s("tool_calls")) { pc_invalid_event(out);
+        return; };
+    let call: Json = pc_field_clone(&message.json, pc_s("tool_calls"));
+    let function_json: Json = Json::Obj(Vec::new());
+    if pc_field_has(&call, pc_s("function")) {
+        function_json = pc_field_clone(&call, pc_s("function"));
+    };
+    let at: i64 = pc_tool_find(parser, index.value);
+    let id: PcOptStr = pc_opt_str_none();
+    let name: PcOptStr = pc_opt_str_none();
+    if at >= 0 {
+        id = pc_opt_str_some(parser.tools[at].id);
+        name = pc_opt_str_some(parser.tools[at].name);
+    } else {
+        id = pc_string_field(&call, pc_s("id"));
+        name = pc_string_field(&function_json, pc_s("name"));
+    };
+    if !id.has || !name.has {
+        pc_events_assign_err(out, pc_invalid_output(pc_s("Cohere tool call is missing id or name")));
+        return;
+    };
+    let arguments: Str = pc_s("");
+    let args_field: PcOptStr = pc_string_field(&function_json, pc_s("arguments"));
+    if args_field.has { arguments = args_field.value; };
+    let events: Vec<PcEvent> = Vec::new();
+    let slot: i64 = at;
+    if slot < 0 {
+        parser.tools.push(PcToolState { index: index.value, id: id.value, name: name.value, input: pc_s("") });
+        parser.tool_order.push(index.value);
+        slot = len(parser.tools) - 1;
+        let ev: PcEvent = pc_event_blank(6);
+        ev.id = id.value;
+        ev.name = name.value;
+        pc_push_event(&events, ev);
+    };
+    parser.tools[slot].input = str_cat(parser.tools[slot].input, arguments);
+    if arguments.len > 0 {
+        let ev: PcEvent = pc_event_blank(7);
+        ev.id = id.value;
+        ev.name = name.value;
+        ev.text = arguments;
+        ev.has_text = true;
+        pc_push_event(&events, ev);
+    };
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_step_tool_call_end(parser: &PcParser, json: &Json, out: &PcEventsResult) {
+    let index: PcOptI = pc_int_field(json, pc_s("index"));
+    if !index.has { pc_invalid_event(out);
+        return; };
+    let events: Vec<PcEvent> = Vec::new();
+    pc_finish_tool(parser, &events, index.value);
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_step_message_end(parser: &PcParser, json: &Json, out: &PcEventsResult) {
+    if !pc_field_has(json, pc_s("delta")) { pc_invalid_event(out);
+        return; };
+    let delta: Json = pc_field_clone(json, pc_s("delta"));
+    let raw: PcOptStr = pc_string_field(&delta, pc_s("finish_reason"));
+    if !raw.has { pc_invalid_event(out);
+        return; };
+    let reason: i64 = pc_map_finish_reason(raw.value);
+    if reason == 4 {
+        let e: PcError = pc_error_blank();
+        e.message = str_cat(pc_s("Cohere Chat stopped with "), raw.value);
+        if str_equal(raw.value, pc_s("TIMEOUT")) {
+            e.problem = pc_s("internal");
+        } else {
+            e.problem = pc_s("unknown");
+        };
+        pc_events_assign_err(out, e);
+        return;
+    };
+    let events: Vec<PcEvent> = Vec::new();
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parser.tool_order) {
+        order.push(parser.tool_order[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(order) {
+        pc_finish_tool(parser, &events, order[j]);
+        j = j + 1;
+    }
+    pc_close_all(parser, &events);
+    let usage_json: PcOptJson = pc_sp_fail();
+    if pc_field_has(&delta, pc_s("usage")) {
+        usage_json = PcOptJson { has: true, json: pc_field_clone(&delta, pc_s("usage")) };
+    };
+    let ev: PcEvent = pc_event_blank(11);
+    ev.finish = PcFinish { reason: reason, detail: pc_opt_str_none(), raw: pc_opt_str_some(raw.value) };
+    ev.usage = pc_map_usage(&usage_json);
+    if usage_json.has {
+        let fields: Vec<JsonField> = Vec::new();
+        pc_jf_clone(&fields, "cohere", &usage_json.json);
+        ev.native = PcNative { has: true, fields: fields };
+    };
+    pc_push_event(&events, ev);
+    parser.finished = true;
+    parser.started = false;
+    pc_events_assign(out, events);
+    return;
+}
+
+fn pc_close_all(parser: &PcParser, events: &Vec<PcEvent>) {
+    let reasoning: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parser.reasoning_open) {
+        reasoning.push(parser.reasoning_open[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(reasoning) {
+        pc_close_reasoning(parser, events, reasoning[j]);
+        j = j + 1;
+    }
+    let texts: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(parser.text_open) {
+        texts.push(parser.text_open[k]);
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < len(texts) {
+        pc_close_text(parser, events, texts[m]);
+        m = m + 1;
+    }
+}
+
+fn pc_finish_events(parser: &PcParser) -> PcEventsResult {
+    if parser.finished {
+        let events: Vec<PcEvent> = Vec::new();
+        return pc_events_ok(events);
+    };
+    let e: PcError = pc_error_blank();
+    e.message = pc_s("The provider response ended unexpectedly.");
+    e.problem = pc_s("incomplete-stream");
+    return pc_events_err(e);
+}
+
+fn pc_step(parser: &PcParser, payload: Str) -> PcEventsResult {
+    let result: PcEventsResult = pc_events_blank();
+    pc_step_inner(parser, payload, &result);
+    pc_with_raw(parser.include_raw, payload, &result);
+    return result;
+}
+
+fn pc_parse_sse_append(acc: &Vec<PcEvent>, events: &Vec<PcEvent>) {
+    let j: i64 = 0;
+    while j < len(events) {
+        pc_push_event_copy(acc, &events[j]);
+        j = j + 1;
+    }
+}
+
+fn pc_parse_sse_loop(parser: &PcParser, payloads: &Vec<Str>, acc: &Vec<PcEvent>, out: &PcEventsResult) {
+    let i: i64 = 0;
+    while i < len(payloads) {
+        let r: PcEventsResult = pc_step(parser, payloads[i]);
+        if !r.ok {
+            pc_events_assign_err(out, r.error);
+            return;
+        };
+        pc_parse_sse_append(acc, &r.events);
+        i = i + 1;
+    }
+    let fin: PcEventsResult = pc_finish_events(parser);
+    if !fin.ok {
+        pc_events_assign_err(out, fin.error);
+        return;
+    };
+    pc_parse_sse_append(acc, &fin.events);
+    out.ok = true;
+}
+
+fn pc_parse_sse(body: Str, include_raw: bool) -> PcEventsResult {
+    let parser: PcParser = pc_create_parser(include_raw);
+    let sse: PcSse = pc_sse_parse_all(body);
+    if !sse.ok {
+        return pc_events_err(pc_framing_error(sse.error));
+    };
+    let acc: Vec<PcEvent> = Vec::new();
+    let out: PcEventsResult = pc_events_blank();
+    pc_parse_sse_loop(&parser, &sse.payloads, &acc, &out);
+    if !out.ok { return out; };
+    out.events = acc;
+    return out;
+}
+
+// ---------- embed ----------
+
+struct PcEmbedRequest {
+    model: Str,
+    texts: Vec<Str>,
+    images: Vec<Str>,
+    input_type: PcOptStr,
+    embedding_types: Vec<Str>,
+    truncate: PcOptStr,
+    output_dimension: PcOptI,
+    native: Vec<JsonField>,
+}
+
+fn pc_embed_input_type(input_type: PcOptStr) -> PcOptStr {
+    if input_type.has && str_equal(input_type.value, pc_s("query")) {
+        return pc_opt_str_some(pc_s("search_query"));
+    };
+    if input_type.has && str_equal(input_type.value, pc_s("document")) {
+        return pc_opt_str_some(pc_s("search_document"));
+    };
+    return input_type;
+}
+
+fn pc_str_array(values: &Vec<Str>) -> Json {
+    let items: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        items.push(Json::Text(values[i]));
+        i = i + 1;
+    }
+    return Json::Arr(items);
+}
+
+fn pc_embed_body(request: &PcEmbedRequest) -> PcJsonResult {
+    if len(request.texts) == 0 && len(request.images) == 0 {
+        return pc_json_err(pc_invalid_request(pc_s("Cohere Embed requires texts or images")));
+    };
+    if request.truncate.has
+        && !str_equal(request.truncate.value, pc_s("NONE"))
+        && !str_equal(request.truncate.value, pc_s("START"))
+        && !str_equal(request.truncate.value, pc_s("END")) {
+        return pc_json_err(pc_invalid_request(pc_s("Cohere Embed truncate must be NONE, START or END")));
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pc_jf_str(&fields, "model", request.model);
+    if len(request.texts) > 0 {
+        pc_jf_json(&fields, "texts", pc_str_array(&request.texts));
+    };
+    if len(request.images) > 0 {
+        pc_jf_json(&fields, "images", pc_str_array(&request.images));
+    };
+    let input_type: PcOptStr = pc_embed_input_type(request.input_type);
+    if input_type.has {
+        pc_jf_str(&fields, "input_type", input_type.value);
+    };
+    pc_jf_json(&fields, "embedding_types", pc_str_array(&request.embedding_types));
+    if request.truncate.has {
+        pc_jf_str(&fields, "truncate", request.truncate.value);
+    };
+    if request.output_dimension.has {
+        pc_jf_int(&fields, "output_dimension", request.output_dimension.value);
+    };
+    let base_len: i64 = len(fields);
+    let i: i64 = 0;
+    while i < len(request.native) {
+        if !pc_fields_has(&fields, base_len, request.native[i].key) {
+            fields.push(pc_json_clone_field(&request.native[i]));
+        };
+        i = i + 1;
+    }
+    return pc_json_ok(Json::Obj(fields));
+}
+
+struct PcFloatVec {
+    values: Vec<u64>,
+}
+
+struct PcEmbedResult {
+    ok: bool,
+    id: PcOptStr,
+    embeddings: Vec<PcFloatVec>,
+    input_tokens: PcOptF,
+    error: PcError,
+}
+
+fn pc_embed_floats(j: &Json) -> PcFloatVec {
+    let values: Vec<u64> = Vec::new();
+    if pc_json_tag(j) == 5 {
+        let items: Vec<Json> = pc_json_items(j);
+        let i: i64 = 0;
+        while i < len(items) {
+            let tag: i64 = pc_json_tag(&items[i]);
+            if tag == 2 {
+                values.push(f64_to_bits(pc_json_int(&items[i]) as f64));
+            } else if tag == 3 {
+                values.push(pc_json_float_bits(&items[i]));
+            };
+            i = i + 1;
+        }
+    };
+    return PcFloatVec { values: values };
+}
+
+fn pc_embed_vectors(items: &Vec<Json>) -> Vec<PcFloatVec> {
+    let out: Vec<PcFloatVec> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pc_embed_floats(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_decode_embed(body: &Json) -> PcEmbedResult {
+    let embeddings: Vec<PcFloatVec> = Vec::new();
+    let has_vectors: bool = false;
+    if pc_field_has(body, pc_s("embeddings")) {
+        let emb: Json = pc_field_clone(body, pc_s("embeddings"));
+        if pc_field_has(&emb, pc_s("float")) {
+            let fl: Json = pc_field_clone(&emb, pc_s("float"));
+            if pc_json_tag(&fl) == 5 {
+                let fl_items: Vec<Json> = pc_json_items(&fl);
+                embeddings = pc_embed_vectors(&fl_items);
+                has_vectors = true;
+            };
+        };
+        if !has_vectors && pc_json_tag(&emb) == 5 {
+            let emb_items: Vec<Json> = pc_json_items(&emb);
+            embeddings = pc_embed_vectors(&emb_items);
+            has_vectors = true;
+        };
+    };
+    if !has_vectors {
+        return PcEmbedResult { ok: false, id: pc_opt_str_none(), embeddings: embeddings, input_tokens: pc_opt_f_none(), error: pc_invalid_output(pc_s("Cohere Embed returned no embeddings")) };
+    };
+    let input_tokens: PcOptF = pc_opt_f_none();
+    if pc_field_has(body, pc_s("meta")) {
+        let meta: Json = pc_field_clone(body, pc_s("meta"));
+        if pc_field_has(&meta, pc_s("billed_units")) {
+            let billed: Json = pc_field_clone(&meta, pc_s("billed_units"));
+            input_tokens = pc_float_field(&billed, pc_s("input_tokens"));
+        };
+    };
+    return PcEmbedResult {
+        ok: true,
+        id: pc_string_field(body, pc_s("id")),
+        embeddings: embeddings,
+        input_tokens: input_tokens,
+        error: pc_error_blank(),
+    };
+}

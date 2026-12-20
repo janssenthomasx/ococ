@@ -178,4 +178,5 @@ members = [
     "codemode_ocaml",
     "variant",
     "server_seed",
+    "provider_cohere",
 ]
