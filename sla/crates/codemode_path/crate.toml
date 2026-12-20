@@ -1,0 +1,4 @@
+name = "codemode_path"
+deps = ["str_util", "message"]
+entry = "src/codemode_path.sla"
+oracle = "lib/codemode_path.ml"

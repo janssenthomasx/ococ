@@ -1,0 +1,978 @@
+// codemode/path.ts: the `path` extension global. The original
+// spreads Node's path module (13 functions + sep/delimiter) with
+// posix/win32 sub-flavours, overriding resolve/relative to resolve
+// from the session's working directory (sub-flavours from their
+// own root). This is the pure-function port for the OCaml surface:
+// Path.join ["a"; "b"], Path.relative ("a", "c"), Path.parse "x",
+// Path.sep, Path.posix.join [...], Path.win32.join [...].
+//
+// SLA port of lib/codemode_path.ml. Flavor: 0 = Posix, 1 = Win32.
+// Message values are the message crate's Json enum; (json, string)
+// result is CpResult.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+
+enum CpResult {
+    Ok(Json),
+    Err(Str),
+}
+
+struct CpRoot {
+    root: Str,
+    rest: Str,
+}
+
+fn cp_sep(flavor: i64) -> Str {
+    if flavor == 0 { return str_from_string("/"); };
+    return str_from_string("\\");
+}
+
+fn cp_delimiter(flavor: i64) -> Str {
+    if flavor == 0 { return str_from_string(":"); };
+    return str_from_string(";");
+}
+
+fn cp_is_sep(flavor: i64, c: i64) -> bool {
+    if flavor == 0 { return c == 47; };
+    return c == 47 || c == 92;
+}
+
+fn cp_is_drive_letter(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
+
+fn cp_sub(s: Str, start: u64, count: u64) -> Str {
+    return str_sub(s, start, count);
+}
+
+fn cp_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+fn cp_index_from(s: Str, from: u64, byte: i64) -> i64 {
+    return str_find_byte(s, from, byte);
+}
+
+fn cp_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Split off the root: returns (root, rest). Posix root is "/" or
+// "". Win32 roots: "C:\" (drive absolute), "C:" (drive relative),
+// "\\server\share\" (UNC), "\" (current-drive absolute), "".
+fn cp_split_root(flavor: i64, path: Str) -> CpRoot {
+    if flavor == 0 {
+        if path.len > 0 && str_byte(path, 0) == 47 {
+            return CpRoot { root: str_from_string("/"), rest: cp_sub(path, 1, path.len - 1) };
+        };
+        return CpRoot { root: str_empty(), rest: path };
+    };
+    let len: u64 = path.len;
+    if len >= 2 && cp_is_drive_letter(str_byte(path, 0)) && str_byte(path, 1) == 58 {
+        if len >= 3 && cp_is_sep(flavor, str_byte(path, 2)) {
+            return CpRoot { root: str_cat(cp_sub(path, 0, 2), str_from_string("\\")), rest: cp_sub(path, 3, len - 3) };
+        };
+        return CpRoot { root: cp_sub(path, 0, 2), rest: cp_sub(path, 2, len - 2) };
+    };
+    if len >= 2 && cp_is_sep(flavor, str_byte(path, 0)) && cp_is_sep(flavor, str_byte(path, 1)) {
+        // UNC: \\server\share\rest
+        let rest: Str = cp_sub(path, 2, len - 2);
+        let i: i64 = cp_index_of(rest, 92);
+        if i < 0 {
+            let i2: i64 = cp_index_of(rest, 47);
+            if i2 < 0 {
+                return CpRoot { root: str_cat(str_cat(str_from_string("\\\\"), rest), str_from_string("\\")), rest: str_empty() };
+            };
+            let server: Str = cp_sub(rest, 0, i2 as u64);
+            let after: Str = cp_sub(rest, (i2 + 1) as u64, rest.len - (i2 as u64) - 1);
+            let j: i64 = cp_index_of(after, 92);
+            if j >= 0 {
+                let root: Str = str_cat(str_from_string("\\\\"), server);
+                root = str_cat(root, str_from_string("\\"));
+                root = str_cat(root, cp_sub(after, 0, j as u64));
+                root = str_cat(root, str_from_string("\\"));
+                return CpRoot { root: root, rest: cp_sub(after, (j + 1) as u64, after.len - (j as u64) - 1) };
+            };
+            let root2: Str = str_cat(str_from_string("\\\\"), server);
+            root2 = str_cat(root2, str_from_string("\\"));
+            root2 = str_cat(root2, after);
+            root2 = str_cat(root2, str_from_string("\\"));
+            return CpRoot { root: root2, rest: str_empty() };
+        };
+        let server: Str = cp_sub(rest, 0, i as u64);
+        let after: Str = cp_sub(rest, (i + 1) as u64, rest.len - (i as u64) - 1);
+        let ja: i64 = cp_index_of(after, 92);
+        let jb: i64 = cp_index_of(after, 47);
+        let j: i64 = -1;
+        if ja >= 0 && jb >= 0 { if ja < jb { j = ja; } else { j = jb; }; };
+        if ja >= 0 && jb < 0 { j = ja; };
+        if ja < 0 && jb >= 0 { j = jb; };
+        if j >= 0 {
+            let root: Str = str_cat(str_from_string("\\\\"), server);
+            root = str_cat(root, str_from_string("\\"));
+            root = str_cat(root, cp_sub(after, 0, j as u64));
+            root = str_cat(root, str_from_string("\\"));
+            return CpRoot { root: root, rest: cp_sub(after, (j + 1) as u64, after.len - (j as u64) - 1) };
+        };
+        let root3: Str = str_cat(str_from_string("\\\\"), server);
+        root3 = str_cat(root3, str_from_string("\\"));
+        root3 = str_cat(root3, after);
+        root3 = str_cat(root3, str_from_string("\\"));
+        return CpRoot { root: root3, rest: str_empty() };
+    };
+    if len >= 1 && cp_is_sep(flavor, str_byte(path, 0)) {
+        return CpRoot { root: str_from_string("\\"), rest: cp_sub(path, 1, len - 1) };
+    };
+    return CpRoot { root: str_empty(), rest: path };
+}
+
+fn cp_segments(flavor: i64, rest: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let cur: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < rest.len {
+        let c: i64 = str_byte(rest, i);
+        if cp_is_sep(flavor, c) {
+            if len(cur) > 0 { parts.push(str_from_vec(cur)); };
+            cur = Vec::new();
+        } else {
+            cur.push(c as u8);
+        };
+        i = i + 1;
+    }
+    if len(cur) > 0 { parts.push(str_from_vec(cur)); };
+    return parts;
+}
+
+fn cp_root_is_absolute(flavor: i64, root: Str) -> bool {
+    if flavor == 0 { return str_equal(root, str_from_string("/")); };
+    if str_equal(root, str_from_string("\\")) { return true; };
+    if root.len >= 3 && str_byte(root, 1) == 58 { return true; };
+    if root.len >= 2 && str_byte(root, 0) == 92 && str_byte(root, 1) == 92 { return true; };
+    return false;
+}
+
+fn cp_is_absolute(flavor: i64, path: Str) -> bool {
+    let r: CpRoot = cp_split_root(flavor, path);
+    return cp_root_is_absolute(flavor, r.root);
+}
+
+fn cp_concat_sep(flavor: i64, parts: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let n: i64 = len(parts);
+    while i < n {
+        if i > 0 { out = str_cat(out, cp_sep(flavor)); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Node normalize: resolve . and .. segment-wise; .. past an
+// absolute root is dropped, past a relative start is kept.
+// Trailing separator is preserved (except it never doubles).
+fn cp_normalize(flavor: i64, path: Str) -> Str {
+    if path.len == 0 { return str_from_string("."); };
+    let r: CpRoot = cp_split_root(flavor, path);
+    let root: Str = r.root;
+    let absolute: bool = cp_root_is_absolute(flavor, root);
+    let trailing: bool = path.len > 0 && cp_is_sep(flavor, str_byte(path, path.len - 1));
+    let segs: Vec<Str> = cp_segments(flavor, r.rest);
+    // stack with explicit count; index writes only (G42/G43).
+    let stack: Vec<Str> = Vec::new();
+    let n: i64 = 0;
+    let i: i64 = 0;
+    let sn: i64 = len(segs);
+    while i < sn {
+        let seg: Str = segs[i];
+        if str_equal(seg, str_from_string(".")) {
+            // skip
+        } else if str_equal(seg, str_from_string("..")) {
+            if n > 0 && str_equal(stack[n - 1], str_from_string("..")) {
+                if n < len(stack) { stack[n] = str_from_string(".."); } else { stack.push(str_from_string("..")); };
+                n = n + 1;
+            } else if n > 0 {
+                n = n - 1;
+            } else if !absolute {
+                if n < len(stack) { stack[n] = str_from_string(".."); } else { stack.push(str_from_string("..")); };
+                n = n + 1;
+            };
+        } else {
+            if n < len(stack) { stack[n] = seg; } else { stack.push(seg); };
+            n = n + 1;
+        };
+        i = i + 1;
+    }
+    let body: Str = cp_concat_n(flavor, stack, n);
+    let joined: Str = body;
+    if root.len > 0 {
+        if body.len == 0 {
+            joined = root;
+        } else {
+            joined = str_cat(root, body);
+        };
+    };
+    if joined.len == 0 { joined = str_from_string("."); };
+    if trailing && !str_equal(joined, str_from_string(".")) && !cp_is_sep(flavor, str_byte(joined, joined.len - 1)) {
+        return str_cat(joined, cp_sep(flavor));
+    };
+    if trailing && str_equal(path, str_from_string("./")) { return str_from_string("./"); };
+    return joined;
+}
+
+fn cp_concat_n(flavor: i64, parts: Vec<Str>, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        if i > 0 { out = str_cat(out, cp_sep(flavor)); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cp_join(flavor: i64, parts: Vec<Str>) -> Str {
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = len(parts);
+    while i < n {
+        if parts[i].len > 0 { kept.push(parts[i]); };
+        i = i + 1;
+    }
+    if len(kept) == 0 { return str_from_string("."); };
+    return cp_normalize(flavor, cp_concat_sep(flavor, kept));
+}
+
+// Node resolve with [base] as the working directory (path.ts
+// workingContext / sub-flavour root). Later absolute segments
+// reset; a win32 drive-relative segment resolves against the
+// base when the drive matches.
+fn cp_resolve(flavor: i64, base: Str, parts: Vec<Str>) -> Str {
+    let acc: Str = base;
+    let i: i64 = 0;
+    let n: i64 = len(parts);
+    while i < n {
+        let part: Str = parts[i];
+        if part.len > 0 {
+            let r: CpRoot = cp_split_root(flavor, part);
+            let root: Str = r.root;
+            if cp_root_is_absolute(flavor, root) {
+                // win32 "\a" keeps the base drive
+                let p: Str = part;
+                if flavor == 1 && str_equal(root, str_from_string("\\")) && acc.len >= 2 && str_byte(acc, 1) == 58 {
+                    p = str_cat(cp_sub(acc, 0, 2), part);
+                };
+                acc = p;
+            } else if flavor == 1 && root.len == 2 && str_byte(root, 1) == 58 {
+                // drive-relative: same drive resolves under acc,
+                // another drive resolves from that drive's root
+                if acc.len >= 2 && cp_lower_byte(str_byte(acc, 0)) == cp_lower_byte(str_byte(root, 0)) && str_byte(acc, 1) == 58 {
+                    let pre: Str = acc;
+                    if !cp_is_sep(flavor, str_byte(acc, acc.len - 1)) { pre = str_cat(acc, cp_sep(flavor)); };
+                    acc = str_cat(pre, cp_sub(part, 2, part.len - 2));
+                } else {
+                    acc = str_cat(str_cat(root, str_from_string("\\")), cp_sub(part, 2, part.len - 2));
+                };
+            } else {
+                if acc.len == 0 || cp_is_sep(flavor, str_byte(acc, acc.len - 1)) {
+                    acc = str_cat(acc, part);
+                } else {
+                    acc = str_cat(str_cat(acc, cp_sep(flavor)), part);
+                };
+            };
+        };
+        i = i + 1;
+    }
+    let resolved: Str = cp_normalize(flavor, acc);
+    // resolve strips the trailing separator (except the root)
+    let rlen: u64 = resolved.len;
+    if rlen > 1 && cp_is_sep(flavor, str_byte(resolved, rlen - 1)) && !(rlen == 3 && str_byte(resolved, 1) == 58) {
+        return cp_sub(resolved, 0, rlen - 1);
+    };
+    return resolved;
+}
+
+fn cp_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn cp_relative(flavor: i64, base: Str, from: Str, to_: Str) -> Str {
+    let f: Str = cp_resolve(flavor, base, cp_one(from));
+    let t: Str = cp_resolve(flavor, base, cp_one(to_));
+    if str_equal(f, t) { return str_empty(); };
+    let fr: CpRoot = cp_split_root(flavor, f);
+    let tr: CpRoot = cp_split_root(flavor, t);
+    if flavor == 1 && !str_equal(cp_lowercase(fr.root), cp_lowercase(tr.root)) {
+        return t;
+    };
+    let from_parts: Vec<Str> = cp_segments(flavor, fr.rest);
+    let to_parts: Vec<Str> = cp_segments(flavor, tr.rest);
+    let shared: i64 = 0;
+    let fn_: i64 = len(from_parts);
+    let tn: i64 = len(to_parts);
+    while shared < fn_ && shared < tn && cp_seg_eq(flavor, from_parts[shared], to_parts[shared]) {
+        shared = shared + 1;
+    }
+    let out: Str = str_empty();
+    let first: bool = true;
+    let k: i64 = 0;
+    while k < fn_ - shared {
+        if !first { out = str_cat(out, cp_sep(flavor)); };
+        out = str_cat(out, str_from_string(".."));
+        first = false;
+        k = k + 1;
+    }
+    let m: i64 = shared;
+    while m < tn {
+        if !first { out = str_cat(out, cp_sep(flavor)); };
+        out = str_cat(out, to_parts[m]);
+        first = false;
+        m = m + 1;
+    }
+    return out;
+}
+
+fn cp_one(s: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(s);
+    return v;
+}
+
+fn cp_seg_eq(flavor: i64, a: Str, b: Str) -> bool {
+    if flavor == 1 { return str_equal(cp_lowercase(a), cp_lowercase(b)); };
+    return str_equal(a, b);
+}
+
+fn cp_basename(flavor: i64, path: Str) -> Str {
+    let r: CpRoot = cp_split_root(flavor, path);
+    let parts: Vec<Str> = cp_segments(flavor, r.rest);
+    let n: i64 = len(parts);
+    if n == 0 { return str_empty(); };
+    return parts[n - 1];
+}
+
+fn cp_basename_suffix(flavor: i64, path: Str, suffix: Str) -> Str {
+    let base: Str = cp_basename(flavor, path);
+    if suffix.len > 0 && !str_equal(suffix, base) && base.len > suffix.len && str_equal(cp_sub(base, base.len - suffix.len, suffix.len), suffix) {
+        return cp_sub(base, 0, base.len - suffix.len);
+    };
+    return base;
+}
+
+fn cp_dirname(flavor: i64, path: Str) -> Str {
+    let r: CpRoot = cp_split_root(flavor, path);
+    let root: Str = r.root;
+    let parts: Vec<Str> = cp_segments(flavor, r.rest);
+    let n: i64 = len(parts);
+    if n == 0 {
+        if root.len == 0 { return str_from_string("."); };
+        return root;
+    };
+    let parent: Str = cp_concat_n(flavor, parts, n - 1);
+    if root.len == 0 {
+        if parent.len == 0 { return str_from_string("."); };
+        return parent;
+    };
+    if parent.len == 0 { return root; };
+    return str_cat(root, parent);
+}
+
+fn cp_extname(flavor: i64, path: Str) -> Str {
+    let base: Str = cp_basename(flavor, path);
+    let i: i64 = cp_rindex_of(base, 46);
+    if i <= 0 { return str_empty(); };
+    return cp_sub(base, i as u64, base.len - (i as u64));
+}
+
+fn cp_rindex_of(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    while i >= 0 {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn cp_parse(flavor: i64, path: Str) -> Json {
+    let r: CpRoot = cp_split_root(flavor, path);
+    let root: Str = r.root;
+    let base: Str = cp_basename(flavor, path);
+    let ext: Str = cp_extname(flavor, path);
+    let name: Str = base;
+    if ext.len > 0 { name = cp_sub(base, 0, base.len - ext.len); };
+    let dir: Str = cp_dirname(flavor, path);
+    if base.len == 0 && root.len > 0 { dir = root; };
+    let sep_byte: i64 = 47;
+    if flavor == 1 { sep_byte = 92; };
+    if str_equal(dir, str_from_string(".")) && root.len == 0 && cp_index_of(path, sep_byte) < 0 {
+        dir = str_empty();
+    };
+    return Json::Obj(cp_parse_fields(root, dir, base, ext, name));
+}
+
+fn cp_text_field(key: string, value: Str) -> JsonField {
+    return JsonField { key: str_from_string(key), value: Json::Text(value) };
+}
+
+fn cp_push_text_field(fields: Vec<JsonField>, key: string, value: Str) -> Vec<JsonField> {
+    fields.push(cp_text_field(key, value));
+    return fields;
+}
+
+fn cp_parse_fields(root: Str, dir: Str, base: Str, ext: Str, name: Str) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = cp_push_text_field(fields, "root", root);
+    fields = cp_push_text_field(fields, "dir", dir);
+    fields = cp_push_text_field(fields, "base", base);
+    fields = cp_push_text_field(fields, "ext", ext);
+    fields = cp_push_text_field(fields, "name", name);
+    return fields;
+}
+
+fn cp_format_get(fields: Vec<JsonField>, name: string) -> Str {
+    let name_s: Str = str_from_string(name);
+    let i: i64 = 0;
+    let n: i64 = len(fields);
+    while i < n {
+        if str_equal(fields[i].key, name_s) {
+            return match fields[i].value {
+                Json::Text(s) => { s },
+                _ => { str_empty() }
+            };
+        };
+        i = i + 1;
+    }
+    return str_empty();
+}
+
+fn cp_format(flavor: i64, fields: Vec<JsonField>) -> Str {
+    let dir: Str = cp_format_get(fields, "dir");
+    let root: Str = cp_format_get(fields, "root");
+    let base: Str = cp_format_get(fields, "base");
+    if base.len == 0 {
+        base = str_cat(cp_format_get(fields, "name"), cp_format_get(fields, "ext"));
+    };
+    if dir.len == 0 { return str_cat(root, base); };
+    if base.len == 0 { return dir; };
+    if cp_is_sep(flavor, str_byte(dir, dir.len - 1)) { return str_cat(dir, base); };
+    return str_cat(str_cat(dir, cp_sep(flavor)), base);
+}
+
+fn cp_to_namespaced(flavor: i64, path: Str) -> Str {
+    if flavor == 0 { return path; };
+    let resolved: Str = cp_resolve(flavor, str_from_string("\\"), cp_one(path));
+    if resolved.len >= 2 && str_byte(resolved, 1) == 58 {
+        return str_cat(str_from_string("\\\\?\\"), resolved);
+    };
+    if resolved.len >= 2 && str_byte(resolved, 0) == 92 && str_byte(resolved, 1) == 92 {
+        return str_cat(str_from_string("\\\\?\\UNC\\"), cp_sub(resolved, 2, resolved.len - 2));
+    };
+    return resolved;
+}
+
+// Node matchesGlob subset: ** crosses separators, * and ? do
+// not, {a,b} alternates, [..] character classes.
+struct CpGlob {
+    flavor: i64,
+    path: Str,
+    pattern: Str,
+}
+
+fn cp_matches_glob(flavor: i64, path: Str, pattern: Str) -> bool {
+    let p: Str = path;
+    let pat: Str = pattern;
+    if flavor == 1 {
+        p = cp_slash_to_backslash(p);
+        pat = cp_slash_to_backslash(pat);
+    };
+    let memo: Vec<i64> = Vec::new();
+    let total: u64 = (pat.len + 1) * (p.len + 1);
+    let i: u64 = 0;
+    while i < total { memo.push(-1); i = i + 1; };
+    let g: CpGlob = CpGlob { flavor: flavor, path: p, pattern: pat };
+    return cp_glob_go(g, memo, 0, 0);
+}
+
+fn cp_slash_to_backslash(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 47 { out.push(92 as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn cp_glob_go(g: CpGlob, memo: Vec<i64>, pi: u64, si: u64) -> bool {
+    let idx: u64 = pi * (g.path.len + 1) + si;
+    let seen: i64 = memo[idx as i64];
+    if seen >= 0 { return seen == 1; };
+    let result: bool = cp_glob_compute(g, memo, pi, si);
+    memo[idx as i64] = if result { 1 } else { 0 };
+    return result;
+}
+
+fn cp_glob_compute(g: CpGlob, memo: Vec<i64>, pi: u64, si: u64) -> bool {
+    let plen: u64 = g.pattern.len;
+    let slen: u64 = g.path.len;
+    let sep_c: i64 = 47;
+    if g.flavor == 1 { sep_c = 92; };
+    if pi >= plen { return si >= slen; };
+    let pc: i64 = str_byte(g.pattern, pi);
+    if pc == 42 {
+        if pi + 1 < plen && str_byte(g.pattern, pi + 1) == 42 {
+            // ** : any run, including separators; "**/" also
+            // matches zero directories
+            let rest: u64 = pi + 2;
+            if rest < plen && str_byte(g.pattern, rest) == sep_c { rest = rest + 1; };
+            if cp_glob_go(g, memo, pi + 2, si) { return true; };
+            let k: u64 = si;
+            while k <= slen {
+                if cp_glob_go(g, memo, rest, k) { return true; };
+                k = k + 1;
+            }
+            return false;
+        };
+        let k: u64 = si;
+        while true {
+            if cp_glob_go(g, memo, pi + 1, k) { return true; };
+            if k < slen && str_byte(g.path, k) != sep_c {
+                k = k + 1;
+            } else {
+                return false;
+            };
+        }
+        return false;
+    };
+    if pc == 63 {
+        return si < slen && str_byte(g.path, si) != sep_c && cp_glob_go(g, memo, pi + 1, si + 1);
+    };
+    if pc == 123 {
+        let close: i64 = cp_index_from(g.pattern, pi, 125);
+        if close < 0 {
+            return si < slen && str_byte(g.path, si) == 123 && cp_glob_go(g, memo, pi + 1, si + 1);
+        };
+        let inner: Str = cp_sub(g.pattern, pi + 1, (close as u64) - pi - 1);
+        let suffix: Str = cp_sub(g.pattern, (close as u64) + 1, plen - (close as u64) - 1);
+        let rest_path: Str = cp_sub(g.path, si, slen - si);
+        // split inner on ','
+        let start: u64 = 0;
+        let i: u64 = 0;
+        while i <= inner.len {
+            if i == inner.len || str_byte(inner, i) == 44 {
+                let alt: Str = cp_sub(inner, start, i - start);
+                if cp_matches_glob(g.flavor, rest_path, str_cat(alt, suffix)) { return true; };
+                start = i + 1;
+            };
+            i = i + 1;
+        }
+        return false;
+    };
+    if pc == 91 {
+        let close: i64 = -1;
+        let i: u64 = pi + 1;
+        if i < plen && (str_byte(g.pattern, i) == 33 || str_byte(g.pattern, i) == 94) { i = i + 1; };
+        if i < plen && str_byte(g.pattern, i) == 93 { i = i + 1; };
+        while i < plen && close < 0 {
+            if str_byte(g.pattern, i) == 93 { close = i as i64; } else { i = i + 1; };
+        }
+        if close < 0 {
+            return si < slen && str_byte(g.path, si) == 91 && cp_glob_go(g, memo, pi + 1, si + 1);
+        };
+        if si >= slen || str_byte(g.path, si) == sep_c { return false; };
+        let negate: bool = str_byte(g.pattern, pi + 1) == 33 || str_byte(g.pattern, pi + 1) == 94;
+        let start: u64 = pi + 1;
+        if negate { start = pi + 2; };
+        let sc: i64 = str_byte(g.path, si);
+        let in_class: bool = false;
+        let k: u64 = start;
+        while k < (close as u64) {
+            if k + 2 < (close as u64) && str_byte(g.pattern, k + 1) == 45 {
+                if sc >= str_byte(g.pattern, k) && sc <= str_byte(g.pattern, k + 2) { in_class = true; };
+                k = k + 3;
+            } else {
+                if sc == str_byte(g.pattern, k) { in_class = true; };
+                k = k + 1;
+            };
+        }
+        return (in_class != negate) && cp_glob_go(g, memo, (close as u64) + 1, si + 1);
+    };
+    if pc == 92 && g.flavor == 0 && pi + 1 < plen {
+        return si < slen && str_byte(g.path, si) == str_byte(g.pattern, pi + 1) && cp_glob_go(g, memo, pi + 2, si + 1);
+    };
+    return si < slen && str_byte(g.path, si) == pc && cp_glob_go(g, memo, pi + 1, si + 1);
+}
+
+fn cp_type_error(name: string, expected: string, got: Str) -> CpResult {
+    let msg: Str = str_from_string("The \"");
+    msg = str_cat(msg, str_from_string(name));
+    msg = str_cat(msg, str_from_string("\" argument must be of type "));
+    msg = str_cat(msg, str_from_string(expected));
+    msg = str_cat(msg, str_from_string(", got "));
+    msg = str_cat(msg, got);
+    return CpResult::Err(msg);
+}
+
+fn cp_json_type(j: Json) -> Str {
+    return match j {
+        Json::Text(_) => { str_from_string("string") },
+        Json::Int(_) => { str_from_string("number") },
+        Json::Float(_) => { str_from_string("number") },
+        Json::Bool(_) => { str_from_string("boolean") },
+        Json::Null => { str_from_string("null") },
+        Json::Arr(_) => { str_from_string("array") },
+        Json::Obj(_) => { str_from_string("object") }
+    };
+}
+
+fn cp_as_string(name: string, j: Json) -> CpResult {
+    return match j {
+        Json::Text(s) => { CpResult::Ok(Json::Text(s)) },
+        _ => { cp_type_error(name, "string", cp_json_type(j)) }
+    };
+}
+
+// as_string for a named index like paths[2]; returns Ok(Text) or
+// the type error.
+fn cp_as_string_at(name: Str, j: Json) -> CpResult {
+    return match j {
+        Json::Text(s) => { CpResult::Ok(Json::Text(s)) },
+        _ => {
+            let msg: Str = str_from_string("The \"");
+            msg = str_cat(msg, name);
+            msg = str_cat(msg, str_from_string("\" argument must be of type string, got "));
+            msg = str_cat(msg, cp_json_type(j));
+            CpResult::Err(msg)
+        }
+    };
+}
+
+fn cp_parts_name(name: Str, index: i64) -> Str {
+    let out: Str = str_cat(name, str_from_string("["));
+    out = str_cat(out, str_from_string(format("{}", index)));
+    out = str_cat(out, str_from_string("]"));
+    return out;
+}
+
+fn cp_is_err(r: CpResult) -> bool {
+    return match r {
+        CpResult::Err(_) => { true },
+        CpResult::Ok(_) => { false }
+    };
+}
+
+fn cp_err_of(r: CpResult) -> Str {
+    return match r {
+        CpResult::Err(e) => { e },
+        CpResult::Ok(_) => { str_empty() }
+    };
+}
+
+fn cp_text_of(r: CpResult) -> Str {
+    return match r {
+        CpResult::Ok(j) => {
+            match j {
+                Json::Text(s) => { s },
+                _ => { str_empty() }
+            }
+        },
+        CpResult::Err(_) => { str_empty() }
+    };
+}
+
+fn cp_as_parts_arr(name_s: Str, items: Vec<Json>) -> CpResult {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = len(items);
+    let failed: CpResult = CpResult::Ok(Json::Null);
+    let has_failed: bool = false;
+    while i < n && !has_failed {
+        let r: CpResult = cp_as_string_at(cp_parts_name(name_s, i), items[i]);
+        if cp_is_err(r) {
+            failed = CpResult::Err(cp_err_of(r));
+            has_failed = true;
+        } else {
+            parts.push(cp_text_of(r));
+        };
+        i = i + 1;
+    }
+    if has_failed { return failed; };
+    return CpResult::Ok(Json::Arr(cp_strs_to_json(parts)));
+}
+
+fn cp_as_parts(name: string, j: Json) -> CpResult {
+    let name_s: Str = str_from_string(name);
+    return match j {
+        Json::Arr(items) => { cp_as_parts_arr(name_s, items) },
+        Json::Text(s) => { CpResult::Ok(Json::Arr(cp_strs_to_json(cp_one(s)))) },
+        _ => {
+            let msg: Str = str_from_string("The \"");
+            msg = str_cat(msg, name_s);
+            msg = str_cat(msg, str_from_string("\" argument must be of type array of strings, got "));
+            msg = str_cat(msg, cp_json_type(j));
+            CpResult::Err(msg)
+        }
+    };
+}
+
+fn cp_push_text_json(out: Vec<Json>, s: Str) -> Vec<Json> {
+    out.push(Json::Text(s));
+    return out;
+}
+
+fn cp_strs_to_json(parts: Vec<Str>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = len(parts);
+    while i < n {
+        out = cp_push_text_json(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cp_json_to_strs(items: Vec<Json>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = len(items);
+    while i < n {
+        match items[i] {
+            Json::Text(s) => { out.push(s); },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cp_parts_of(r: CpResult) -> Vec<Str> {
+    return match r {
+        CpResult::Ok(j) => {
+            match j {
+                Json::Arr(items) => { cp_json_to_strs(items) },
+                _ => { cp_one(str_empty()) }
+            }
+        },
+        CpResult::Err(_) => { cp_one(str_empty()) }
+    };
+}
+
+// Dispatch one Path.<fn> call. [base] is the directory
+// resolve/relative resolve from (session working directory for
+// the top flavour, the flavour root for posix/win32).
+fn cp_call_join_resolve(flavor: i64, base: Str, is_join: bool, arg: Json) -> CpResult {
+    let r: CpResult = cp_as_parts("paths", arg);
+    if cp_is_err(r) { return CpResult::Err(cp_err_of(r)); };
+    if is_join { return CpResult::Ok(Json::Text(cp_join(flavor, cp_parts_of(r)))); };
+    return CpResult::Ok(Json::Text(cp_resolve(flavor, base, cp_parts_of(r))));
+}
+
+// which: 0 normalize, 1 isAbsolute, 2 dirname
+fn cp_call_str1a(flavor: i64, which: i64, arg: Json) -> CpResult {
+    let r: CpResult = cp_as_string("path", arg);
+    if cp_is_err(r) { return CpResult::Err(cp_err_of(r)); };
+    let p: Str = cp_text_of(r);
+    if which == 0 { return CpResult::Ok(Json::Text(cp_normalize(flavor, p))); };
+    if which == 1 { return CpResult::Ok(Json::Bool(cp_is_absolute(flavor, p))); };
+    return CpResult::Ok(Json::Text(cp_dirname(flavor, p)));
+}
+
+// which: 3 extname, 4 toNamespacedPath, 5 parse
+fn cp_call_str1b(flavor: i64, which: i64, arg: Json) -> CpResult {
+    let r: CpResult = cp_as_string("path", arg);
+    if cp_is_err(r) { return CpResult::Err(cp_err_of(r)); };
+    let p: Str = cp_text_of(r);
+    if which == 3 { return CpResult::Ok(Json::Text(cp_extname(flavor, p))); };
+    if which == 4 { return CpResult::Ok(Json::Text(cp_to_namespaced(flavor, p))); };
+    return CpResult::Ok(cp_parse(flavor, p));
+}
+
+fn cp_pair_items(arg: Json) -> Vec<Json> {
+    return match arg {
+        Json::Arr(v) => { v },
+        _ => { Vec::new() }
+    };
+}
+
+fn cp_is_pair(arg: Json) -> bool {
+    return match arg {
+        Json::Arr(items) => { len(items) == 2 },
+        _ => { false }
+    };
+}
+
+fn cp_call_basename(flavor: i64, arg: Json) -> CpResult {
+    if cp_is_pair(arg) {
+        let items: Vec<Json> = cp_pair_items(arg);
+        let r1: CpResult = cp_as_string("path", items[0]);
+        if cp_is_err(r1) { return CpResult::Err(cp_err_of(r1)); };
+        let r2: CpResult = cp_as_string("suffix", items[1]);
+        if cp_is_err(r2) { return CpResult::Err(cp_err_of(r2)); };
+        return CpResult::Ok(Json::Text(cp_basename_suffix(flavor, cp_text_of(r1), cp_text_of(r2))));
+    };
+    let r: CpResult = cp_as_string("path", arg);
+    if cp_is_err(r) { return CpResult::Err(cp_err_of(r)); };
+    return CpResult::Ok(Json::Text(cp_basename(flavor, cp_text_of(r))));
+}
+
+fn cp_call_relative(flavor: i64, base: Str, arg: Json) -> CpResult {
+    if !cp_is_pair(arg) { return cp_type_error("relative", "tuple (from, to)", cp_json_type(arg)); };
+    let items: Vec<Json> = cp_pair_items(arg);
+    let r1: CpResult = cp_as_string("from", items[0]);
+    if cp_is_err(r1) { return CpResult::Err(cp_err_of(r1)); };
+    let r2: CpResult = cp_as_string("to", items[1]);
+    if cp_is_err(r2) { return CpResult::Err(cp_err_of(r2)); };
+    return CpResult::Ok(Json::Text(cp_relative(flavor, base, cp_text_of(r1), cp_text_of(r2))));
+}
+
+fn cp_call_glob(flavor: i64, arg: Json) -> CpResult {
+    if !cp_is_pair(arg) { return cp_type_error("matchesGlob", "tuple (path, pattern)", cp_json_type(arg)); };
+    let items: Vec<Json> = cp_pair_items(arg);
+    let r1: CpResult = cp_as_string("path", items[0]);
+    if cp_is_err(r1) { return CpResult::Err(cp_err_of(r1)); };
+    let r2: CpResult = cp_as_string("pattern", items[1]);
+    if cp_is_err(r2) { return CpResult::Err(cp_err_of(r2)); };
+    return CpResult::Ok(Json::Bool(cp_matches_glob(flavor, cp_text_of(r1), cp_text_of(r2))));
+}
+
+fn cp_call_format(flavor: i64, arg: Json) -> CpResult {
+    return match arg {
+        Json::Obj(fields) => { CpResult::Ok(Json::Text(cp_format(flavor, fields))) },
+        _ => { cp_type_error("pathObject", "object", cp_json_type(arg)) }
+    };
+}
+
+fn cp_name_eq(fn_name: Str, lit: string) -> bool {
+    return str_equal(fn_name, str_from_string(lit));
+}
+
+fn cp_call_const(flavor: i64, which: i64) -> CpResult {
+    if which == 0 { return CpResult::Ok(Json::Text(cp_sep(flavor))); };
+    return CpResult::Ok(Json::Text(cp_delimiter(flavor)));
+}
+
+fn cp_call_a(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "sep") { return Some(cp_call_const(flavor, 0)); };
+    if cp_name_eq(fn_name, "delimiter") { return Some(cp_call_const(flavor, 1)); };
+    return None;
+}
+
+fn cp_call_b(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "join") { return Some(cp_call_join_resolve(flavor, base, true, arg)); };
+    if cp_name_eq(fn_name, "resolve") { return Some(cp_call_join_resolve(flavor, base, false, arg)); };
+    return None;
+}
+
+fn cp_call_c(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "normalize") { return Some(cp_call_str1a(flavor, 0, arg)); };
+    if cp_name_eq(fn_name, "isAbsolute") { return Some(cp_call_str1a(flavor, 1, arg)); };
+    return None;
+}
+
+fn cp_call_d(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "dirname") { return Some(cp_call_str1a(flavor, 2, arg)); };
+    if cp_name_eq(fn_name, "extname") { return Some(cp_call_str1b(flavor, 3, arg)); };
+    return None;
+}
+
+fn cp_call_e(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "toNamespacedPath") { return Some(cp_call_str1b(flavor, 4, arg)); };
+    if cp_name_eq(fn_name, "_makeLong") { return Some(cp_call_str1b(flavor, 4, arg)); };
+    return None;
+}
+
+fn cp_call_f(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "parse") { return Some(cp_call_str1b(flavor, 5, arg)); };
+    if cp_name_eq(fn_name, "basename") { return Some(cp_call_basename(flavor, arg)); };
+    return None;
+}
+
+fn cp_call_g(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "relative") { return Some(cp_call_relative(flavor, base, arg)); };
+    if cp_name_eq(fn_name, "matchesGlob") { return Some(cp_call_glob(flavor, arg)); };
+    return None;
+}
+
+fn cp_call_h(flavor: i64, base: Str, fn_name: Str, arg: Json) -> Option<CpResult> {
+    if cp_name_eq(fn_name, "format") { return Some(cp_call_format(flavor, arg)); };
+    return None;
+}
+
+fn cp_stage_a(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_a(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_b(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_b(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_b(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_c(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_c(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_c(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_d(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_d(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_d(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_e(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_e(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_e(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_f(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_f(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_f(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_g(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_g(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_g(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { cp_stage_h(flavor, base, fn_name, arg) }
+    };
+}
+
+fn cp_stage_h(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    let r: Option<CpResult> = cp_call_h(flavor, base, fn_name, arg);
+    return match r {
+        Some(x) => { x },
+        None => { CpResult::Err(str_cat(str_from_string("unbound value Path."), fn_name)) }
+    };
+}
+
+fn cp_call(flavor: i64, base: Str, fn_name: Str, arg: Json) -> CpResult {
+    return cp_stage_a(flavor, base, fn_name, arg);
+}

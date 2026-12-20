@@ -1,0 +1,300 @@
+// Differential harness for the codemode_path crate. Mirrors
+// codemode_path_oracle.ml line for line over the same vectors.
+@import "../src/codemode_path.sla"
+
+fn render(j: Json) -> Str {
+    return match j {
+        Json::Null => { str_from_string("null") },
+        Json::Bool(b) => { if b { str_from_string("true") } else { str_from_string("false") } },
+        Json::Int(i) => { str_cat(str_from_string("i:"), str_from_string(format("{}", i))) },
+        Json::Float(_) => { str_from_string("f") },
+        Json::Text(s) => { str_cat(str_cat(str_from_string("["), s), str_from_string("]")) },
+        Json::Arr(items) => { render_arr(items) },
+        Json::Obj(fields) => { render_obj(fields) }
+    };
+}
+
+fn render_arr(items: Vec<Json>) -> Str {
+    let out: Str = str_from_string("[");
+    let i: i64 = 0;
+    let n: i64 = len(items);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, render(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("]"));
+}
+
+fn render_obj(fields: Vec<JsonField>) -> Str {
+    let out: Str = str_from_string("{");
+    let i: i64 = 0;
+    let n: i64 = len(fields);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, fields[i].key);
+        out = str_cat(out, str_from_string("="));
+        out = str_cat(out, render(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("}"));
+}
+
+fn res(r: CpResult) -> Str {
+    return match r {
+        CpResult::Ok(v) => { render(v) },
+        CpResult::Err(e) => { str_cat(str_from_string("ERR "), e) }
+    };
+}
+
+fn bool_str(v: bool) -> Str {
+    if v { return str_from_string("true"); };
+    return str_from_string("false");
+}
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    l = str_cat(l, value);
+    str_println(l);
+}
+
+fn line_b(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" ["));
+    l = str_cat(l, value);
+    l = str_cat(l, str_from_string("]"));
+    str_println(l);
+}
+
+fn s(x: string) -> Json { return Json::Text(str_from_string(x)); }
+fn fld(k: string, v: string) -> JsonField { return JsonField { key: str_from_string(k), value: Json::Text(str_from_string(v)) }; }
+
+fn parts0() -> Vec<Str> { return Vec::new(); }
+fn parts1(a: string) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(str_from_string(a)); return v; }
+fn parts2(a: string, b: string) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(str_from_string(a)); v.push(str_from_string(b)); return v; }
+fn parts3(a: string, b: string, c: string) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(str_from_string(a)); v.push(str_from_string(b)); v.push(str_from_string(c)); return v; }
+
+fn arr1(a: Json) -> Json { let v: Vec<Json> = Vec::new(); v.push(a); return Json::Arr(v); }
+fn arr2(a: Json, b: Json) -> Json { let v: Vec<Json> = Vec::new(); v.push(a); v.push(b); return Json::Arr(v); }
+fn arr3(a: Json, b: Json, c: Json) -> Json { let v: Vec<Json> = Vec::new(); v.push(a); v.push(b); v.push(c); return Json::Arr(v); }
+fn obj0() -> Json { return Json::Obj(Vec::new()); }
+fn obj2(a: JsonField, b: JsonField) -> Json { let v: Vec<JsonField> = Vec::new(); v.push(a); v.push(b); return Json::Obj(v); }
+
+fn fields0() -> Vec<JsonField> { return Vec::new(); }
+fn fields1(a: JsonField) -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); v.push(a); return v; }
+fn fields2(a: JsonField, b: JsonField) -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); v.push(a); v.push(b); return v; }
+fn fields3(a: JsonField, b: JsonField, c: JsonField) -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn fields4(a: JsonField, b: JsonField, c: JsonField, d: JsonField) -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); return v; }
+
+fn norm(name: string, fl: i64, p: string) { line_b(name, cp_normalize(fl, str_from_string(p))); }
+fn joinp(name: string, fl: i64, parts: Vec<Str>) { line_b(name, cp_join(fl, parts)); }
+fn resv(name: string, fl: i64, base: string, parts: Vec<Str>) { line_b(name, cp_resolve(fl, str_from_string(base), parts)); }
+fn rel(name: string, fl: i64, base: string, f: string, t: string) { line_b(name, cp_relative(fl, str_from_string(base), str_from_string(f), str_from_string(t))); }
+fn abs(name: string, fl: i64, p: string) { line(name, bool_str(cp_is_absolute(fl, str_from_string(p)))); }
+fn basep(name: string, fl: i64, p: string) { line_b(name, cp_basename(fl, str_from_string(p))); }
+fn bases(name: string, fl: i64, p: string, sfx: string) { line_b(name, cp_basename_suffix(fl, str_from_string(p), str_from_string(sfx))); }
+fn dir(name: string, fl: i64, p: string) { line_b(name, cp_dirname(fl, str_from_string(p))); }
+fn ext(name: string, fl: i64, p: string) { line_b(name, cp_extname(fl, str_from_string(p))); }
+fn parsep(name: string, fl: i64, p: string) { line(name, render(cp_parse(fl, str_from_string(p)))); }
+fn fmt(name: string, fl: i64, fields: Vec<JsonField>) { line_b(name, cp_format(fl, fields)); }
+fn ns(name: string, fl: i64, p: string) { line_b(name, cp_to_namespaced(fl, str_from_string(p))); }
+fn glob(name: string, fl: i64, p: string, pat: string) { line(name, bool_str(cp_matches_glob(fl, str_from_string(p), str_from_string(pat)))); }
+fn callp(name: string, fl: i64, base: string, fnn: string, arg: Json) { line(name, res(cp_call(fl, str_from_string(base), str_from_string(fnn), arg))); }
+
+fn main() {
+    norm("pn1", 0, "/a/b/../c");
+    norm("pn2", 0, "a/./b//c/");
+    norm("pn3", 0, "");
+    norm("pn4", 0, "/");
+    norm("pn5", 0, "..");
+    norm("pn6", 0, "../..");
+    norm("pn7", 0, "/..");
+    norm("pn8", 0, "a/../../b");
+    norm("pn9", 0, "./");
+    norm("pn10", 0, ".");
+    norm("pn11", 0, "a/b/");
+    norm("pn12", 0, "//a///b");
+    norm("pn13", 0, "a/b/../../../c");
+    norm("pn14", 0, "..a/..b");
+    norm("pn15", 0, "a//");
+    norm("wn1", 1, "C:\\a\\b\\..\\c");
+    norm("wn2", 1, "C:a\\b");
+    norm("wn3", 1, "\\a\\b");
+    norm("wn4", 1, "\\\\server\\share\\a\\..\\b");
+    norm("wn5", 1, "\\\\server\\share");
+    norm("wn6", 1, "\\\\server");
+    norm("wn7", 1, "a/b\\c");
+    norm("wn8", 1, "C:/a/b");
+    norm("wn9", 1, "..\\..");
+    norm("wn10", 1, "C:\\");
+    norm("wn11", 1, "");
+    norm("wn12", 1, "\\\\srv/share\\x");
+    norm("wn13", 1, "\\\\srv\\share/x");
+    norm("wn14", 1, "//srv/share/x");
+    norm("wn15", 1, "c:\\A\\B\\");
+    norm("wn16", 1, "1:\\a");
+    joinp("pj1", 0, parts2( "a", "b" ));
+    joinp("pj2", 0, parts2( "/a", "b" ));
+    joinp("pj3", 0, parts2( "a", "/b" ));
+    joinp("pj4", 0, parts0());
+    joinp("pj5", 0, parts2( "", "" ));
+    joinp("pj6", 0, parts2( "a/", "/b/" ));
+    joinp("wj1", 1, parts2( "C:\\a", "b" ));
+    joinp("wj2", 1, parts2( "a", "b" ));
+    joinp("wj3", 1, parts2( "\\\\srv\\sh", "x" ));
+    resv("pr1", 0, "/base", parts2( "a", "b" ));
+    resv("pr2", 0, "/base", parts2( "/x", "y" ));
+    resv("pr3", 0, "/base", parts0());
+    resv("pr4", 0, "/base", parts1( "" ));
+    resv("pr5", 0, "rel", parts1( "a" ));
+    resv("pr6", 0, "/base/", parts1( "a/" ));
+    resv("pr7", 0, "/", parts1( "a" ));
+    resv("wr1", 1, "C:\\base", parts1( "a" ));
+    resv("wr2", 1, "C:\\base", parts1( "\\x" ));
+    resv("wr3", 1, "C:\\base", parts1( "D:\\x" ));
+    resv("wr4", 1, "C:\\base", parts1( "c:rel" ));
+    resv("wr5", 1, "C:\\base", parts1( "D:rel" ));
+    resv("wr6", 1, "C:\\base", parts1( "\\\\srv\\sh\\x" ));
+    resv("wr7", 1, "\\", parts1( "a" ));
+    resv("wr8", 1, "C:\\base\\", parts1( "a\\" ));
+    rel("prel1", 0, "/base", "a/b", "a/c");
+    rel("prel2", 0, "/base", "/x/y", "/x/z/w");
+    rel("prel3", 0, "/base", "a", "a");
+    rel("prel4", 0, "/base", "/a/b/c", "/d");
+    rel("prel5", 0, "/base", "/", "/a");
+    rel("wrel1", 1, "C:\\base", "C:\\a\\b", "C:\\a\\c");
+    rel("wrel2", 1, "C:\\base", "C:\\a", "D:\\a");
+    rel("wrel3", 1, "C:\\base", "c:\\A\\B", "C:\\a\\c");
+    rel("wrel4", 1, "C:\\base", "\\\\srv\\sh\\a", "\\\\srv\\sh\\b");
+    abs("pa1", 0, "/a");
+    abs("pa2", 0, "a");
+    abs("pa3", 0, "");
+    abs("wa1", 1, "C:\\a");
+    abs("wa2", 1, "C:a");
+    abs("wa3", 1, "\\a");
+    abs("wa4", 1, "\\\\srv\\sh");
+    abs("wa5", 1, "a");
+    abs("wa6", 1, "/a");
+    basep("pb1", 0, "/a/b/c.txt");
+    basep("pb2", 0, "/a/b/");
+    basep("pb3", 0, "/");
+    basep("pb4", 0, "");
+    basep("pb5", 0, "a");
+    bases("pbs1", 0, "/a/b/c.txt", ".txt");
+    bases("pbs2", 0, "/a/b/c.txt", "c.txt");
+    bases("pbs3", 0, "/a/b/c.txt", ".md");
+    bases("pbs4", 0, "/a/b/c.txt", "");
+    bases("pbs5", 0, "/a/.txt", ".txt");
+    basep("wb1", 1, "C:\\a\\b.txt");
+    basep("wb2", 1, "\\\\srv\\sh\\f.txt");
+    dir("pd1", 0, "/a/b/c");
+    dir("pd2", 0, "/a");
+    dir("pd3", 0, "/");
+    dir("pd4", 0, "a");
+    dir("pd5", 0, "");
+    dir("pd6", 0, "a/b");
+    dir("pd7", 0, "/a/b/");
+    dir("wd1", 1, "C:\\a\\b");
+    dir("wd2", 1, "C:\\a");
+    dir("wd3", 1, "C:a");
+    dir("wd4", 1, "\\\\srv\\sh\\a");
+    dir("wd5", 1, "\\a");
+    ext("pe1", 0, "a.txt");
+    ext("pe2", 0, "a.tar.gz");
+    ext("pe3", 0, ".hidden");
+    ext("pe4", 0, "a.");
+    ext("pe5", 0, "a");
+    ext("pe6", 0, "/x.y/z");
+    ext("we1", 1, "C:\\a\\b.TXT");
+    parsep("pp1", 0, "/a/b/c.txt");
+    parsep("pp2", 0, "c.txt");
+    parsep("pp3", 0, "/c.txt");
+    parsep("pp4", 0, "/");
+    parsep("pp5", 0, "");
+    parsep("pp6", 0, "a/b");
+    parsep("pp7", 0, ".hidden");
+    parsep("wp1", 1, "C:\\a\\b.txt");
+    parsep("wp2", 1, "\\\\srv\\sh\\b.txt");
+    parsep("wp3", 1, "b.txt");
+    parsep("wp4", 1, "C:b.txt");
+    fmt("pf1", 0, fields2(fld("dir", "/a/b"), fld("base", "c.txt")));
+    fmt("pf2", 0, fields3(fld("root", "/"), fld("name", "c"), fld("ext", ".txt")));
+    fmt("pf3", 0, fields2(fld("dir", "/a/b/"), fld("base", "c")));
+    fmt("pf4", 0, fields0());
+    fmt("pf5", 0, fields1(fld("dir", "/a")));
+    fmt("pf6", 0, fields4(fld("base", ""), fld("name", "n"), fld("ext", ".e"), fld("dir", "d")));
+    fmt("wf1", 1, fields2(fld("dir", "C:\\a"), fld("base", "b")));
+    fmt("wf2", 1, fields2(fld("root", "C:\\"), fld("base", "b")));
+    ns("ns1", 0, "/a/b");
+    ns("ns2", 1, "C:\\a\\b");
+    ns("ns3", 1, "\\\\srv\\sh\\x");
+    ns("ns4", 1, "rel\\path");
+    ns("ns5", 1, "\\abs");
+    glob("g1", 0, "a/b/c.txt", "*.txt");
+    glob("g2", 0, "a/b/c.txt", "**/*.txt");
+    glob("g3", 0, "c.txt", "**/*.txt");
+    glob("g4", 0, "a/b", "a/*");
+    glob("g5", 0, "a/b/c", "a/*");
+    glob("g6", 0, "a/b/c", "a/**");
+    glob("g7", 0, "abc", "a?c");
+    glob("g8", 0, "a/c", "a?c");
+    glob("g9", 0, "file.md", "*.{md,txt}");
+    glob("g10", 0, "file.txt", "*.{md,txt}");
+    glob("g11", 0, "file.png", "*.{md,txt}");
+    glob("g12", 0, "a1", "[a-z][0-9]");
+    glob("g13", 0, "A1", "[a-z][0-9]");
+    glob("g14", 0, "b", "[!a]");
+    glob("g15", 0, "a", "[!a]");
+    glob("g16", 0, "]", "[]a]");
+    glob("g17", 0, "a", "[]a]");
+    glob("g18", 0, "a*b", "a\\*b");
+    glob("g19", 0, "axb", "a\\*b");
+    glob("g20", 0, "a/b", "a**b");
+    glob("g21", 0, "ab", "a**b");
+    glob("g22", 0, "src/x/y.ts", "src/**/*.ts");
+    glob("g23", 0, "src/y.ts", "src/**/*.ts");
+    glob("g24", 0, "a", "{a,b}");
+    glob("g25", 0, "c", "{a,b}");
+    glob("g26", 0, "a{b", "a{b");
+    glob("g27", 0, "a[b", "a[b");
+    glob("g28", 0, "", "");
+    glob("g29", 0, "a", "");
+    glob("g30", 0, "", "*");
+    glob("g31", 0, "x", "[^x]");
+    glob("g32", 0, "y", "[^x]");
+    glob("g33", 0, "ab", "a[b-]");
+    glob("g34", 0, "a-", "a[b-]");
+    glob("gw1", 1, "a\\b\\c.txt", "**\\*.txt");
+    glob("gw2", 1, "a/b/c.txt", "**/*.txt");
+    glob("gw3", 1, "a\\b", "a/*");
+    glob("gw4", 1, "a\\b", "a\\*");
+    callp("c_sep", 0, "/base", "sep", Json::Null);
+    callp("c_sep_w", 1, "C:\\base", "sep", Json::Null);
+    callp("c_delim", 1, "C:\\base", "delimiter", Json::Null);
+    callp("c_join", 0, "/base", "join", arr2(s("a"), s("b")));
+    callp("c_join_str", 0, "/base", "join", (s("a")));
+    callp("c_join_bad", 0, "/base", "join", arr2(s("a"), Json::Int(3)));
+    callp("c_join_num", 0, "/base", "join", (Json::Int(3)));
+    callp("c_resolve", 0, "/base", "resolve", arr1(s("a")));
+    callp("c_norm", 0, "/base", "normalize", (s("a/../b")));
+    callp("c_norm_bad", 0, "/base", "normalize", (Json::Bool(true)));
+    callp("c_abs", 0, "/base", "isAbsolute", (s("/a")));
+    callp("c_dir", 0, "/base", "dirname", (s("/a/b")));
+    callp("c_ext", 0, "/base", "extname", (s("a.txt")));
+    callp("c_base1", 0, "/base", "basename", (s("/a/b.txt")));
+    callp("c_base2", 0, "/base", "basename", arr2(s("/a/b.txt"), s(".txt")));
+    callp("c_base3", 0, "/base", "basename", arr3(s("/a/b.txt"), s(".txt"), s("x")));
+    callp("c_base_bad", 0, "/base", "basename", arr2(Json::Int(1), s(".txt")));
+    callp("c_rel", 0, "/base", "relative", arr2(s("a"), s("b/c")));
+    callp("c_rel_bad", 0, "/base", "relative", (s("a")));
+    callp("c_rel_bad2", 0, "/base", "relative", arr1(s("a")));
+    callp("c_parse", 0, "/base", "parse", (s("/a/b.txt")));
+    callp("c_format", 0, "/base", "format", obj2(fld("dir", "/a"), fld("base", "b")));
+    callp("c_format_bad", 0, "/base", "format", (s("x")));
+    callp("c_ns", 1, "C:\\base", "toNamespacedPath", (s("C:\\a")));
+    callp("c_makelong", 1, "C:\\base", "_makeLong", (s("C:\\a")));
+    callp("c_glob", 0, "/base", "matchesGlob", arr2(s("a.txt"), s("*.txt")));
+    callp("c_glob_bad", 0, "/base", "matchesGlob", arr1(s("a.txt")));
+    callp("c_unknown", 0, "/base", "frobnicate", Json::Null);
+    callp("c_float", 0, "/base", "normalize", (json_float(1.5)));
+    callp("c_null", 0, "/base", "normalize", Json::Null);
+    callp("c_obj", 0, "/base", "normalize", obj0());}
