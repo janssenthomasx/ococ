@@ -1,0 +1,22 @@
+@import "../src/pty.sla"
+fn main() {
+    let r: PtJsonParse = pt_json_parse(pt_lit("{\"a\": [1, 2.5, \"x\"], \"b\": null}"));
+    if r.ok { str_println(pt_json_to_string(&r.value)); } else { str_println(pt_json_error_to_string(r.err)); };
+    let r2: PtJsonParse = pt_json_parse(pt_lit("{bad"));
+    if r2.ok { str_println(pt_lit("ok")); } else { str_println(pt_json_error_to_string(r2.err)); };
+    str_println(pt_i64s(pt_int_of_float(1e20)));
+    str_println(pt_i64s(pt_int_of_float(pt_float_round(2.5))));
+    str_println(pt_i64s(pt_int_of_float(pt_float_round(0.49999999999999994))));
+    let jn1: JsonT = JsonT::JNumber(pt_lit("9007199254740990.5"));
+    let v: Option<i64> = pt_json_as_int(&jn1);
+    str_println(match v { Some(n) => { pt_i64s(n) }, None => { pt_lit("none") } });
+    let jn2: JsonT = JsonT::JNumber(pt_lit("1e-999"));
+    let v2: Option<i64> = pt_json_as_int(&jn2);
+    str_println(match v2 { Some(n) => { pt_i64s(n) }, None => { pt_lit("none") } });
+    let jn3: JsonT = JsonT::JNumber(pt_lit("5e-324"));
+    let v3: Option<i64> = pt_json_as_int(&jn3);
+    str_println(match v3 { Some(n) => { pt_i64s(n) }, None => { pt_lit("none") } });
+    str_println(pt_fn_basename(pt_lit("/a/b/")));
+    str_println(pt_trim(pt_lit("  sleep\n")));
+    str_println(pt_exn_to_string(pt_exn_unix(pt_lit("ENOENT"), pt_lit("open"), pt_lit("f"))));
+}

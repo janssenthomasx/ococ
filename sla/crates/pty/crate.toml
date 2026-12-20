@@ -1,0 +1,4 @@
+name = "pty"
+deps = ["str_util", "float_bits_util", "json", "websocket", "shell_select", "filename_util", "global_paths", "env_util"]
+entry = "src/pty.sla"
+oracle = "lib/pty.ml (+ real json/shell_select/which_util/global_paths/websocket/project_id; stub faces for tool_bash/message/machine_link/http_server; scripted C pty host)"

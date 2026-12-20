@@ -1,0 +1,2152 @@
+// Differential harness for the SLA port of lib/pty.ml.
+// Mirrors pty_oracle.ml scenario by scenario; canonical
+// printing matches the oracle (uuid/token/pid numbering by
+// first sight, time fields collapsed, byte strings escaped).
+@import "../src/pty.sla"
+
+// ---------- canonical printing ----------
+
+struct CanonState {
+    uuid_keys: Vec<Str>,
+    token_keys: Vec<Str>,
+    pid_keys: Vec<i64>,
+}
+
+fn canon_new() -> CanonState {
+    return CanonState { uuid_keys: Vec::new(), token_keys: Vec::new(), pid_keys: Vec::new() };
+}
+
+fn canon_reset(cs: &CanonState) {
+    cs.uuid_keys = Vec::new();
+    cs.token_keys = Vec::new();
+    cs.pid_keys = Vec::new();
+}
+
+fn canon_label_str(keys: &Vec<Str>, prefix: Str, key: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(keys) {
+        if str_equal(keys[i], key) { return pt_cat2(prefix, pt_i64s(i + 1)); };
+        i = i + 1;
+    }
+    keys.push(key);
+    return pt_cat2(prefix, pt_i64s(len(keys)));
+}
+
+fn canon_label_pid(keys: &Vec<i64>, pid: i64) -> Str {
+    let i: i64 = 0;
+    while i < len(keys) {
+        if keys[i] == pid { return pt_cat2(pt_lit("PID"), pt_i64s(i + 1)); };
+        i = i + 1;
+    }
+    keys.push(pid);
+    return pt_cat2(pt_lit("PID"), pt_i64s(len(keys)));
+}
+
+fn canon_is_hex(c: i64) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+}
+
+fn canon_is_uuid_at(s: Str, i: i64) -> bool {
+    if i + 36 > s.len as i64 { return false; };
+    if str_byte(s, (i + 8) as u64) != 45 { return false; };
+    if str_byte(s, (i + 13) as u64) != 45 { return false; };
+    if str_byte(s, (i + 18) as u64) != 45 { return false; };
+    if str_byte(s, (i + 23) as u64) != 45 { return false; };
+    let j: i64 = 0;
+    while j < 36 {
+        if j != 8 && j != 13 && j != 18 && j != 23 && !canon_is_hex(str_byte(s, (i + j) as u64)) {
+            return false;
+        };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn canon_is_token_at(s: Str, i: i64) -> bool {
+    if i + 64 > s.len as i64 { return false; };
+    let j: i64 = 0;
+    while j < 64 {
+        if !canon_is_hex(str_byte(s, (i + j) as u64)) { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn canon_pids(cs: &CanonState, s: Str) -> Str {
+    let out: Str = str_empty();
+    let len: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < len {
+        if i + 6 <= len && str_equal(str_sub(s, i as u64, 6), pt_lit("\"pid\":")) {
+            out = pt_cat2(out, pt_lit("\"pid\":\""));
+            let j: i64 = i + 6;
+            while j < len && str_byte(s, j as u64) >= 48 && str_byte(s, j as u64) <= 57 {
+                j = j + 1;
+            }
+            if j == i + 6 {
+                out = pt_cat2(out, pt_lit("?"));
+            } else {
+                let digits: Str = str_sub(s, (i + 6) as u64, (j - i - 6) as u64);
+                let pid: i64 = match pt_int_of_string_opt(digits) { Some(n) => { n }, None => { 0 } };
+                out = pt_cat2(out, canon_label_pid(&cs.pid_keys, pid));
+            };
+            out = pt_cat2(out, pt_lit("\""));
+            i = j;
+        } else if i + 4 <= len && str_equal(str_sub(s, i as u64, 4), pt_lit("pid=")) {
+            out = pt_cat2(out, pt_lit("pid="));
+            let j: i64 = i + 4;
+            while j < len && str_byte(s, j as u64) >= 48 && str_byte(s, j as u64) <= 57 {
+                j = j + 1;
+            }
+            if j == i + 4 {
+                out = pt_cat2(out, pt_lit("?"));
+            } else {
+                let digits: Str = str_sub(s, (i + 4) as u64, (j - i - 4) as u64);
+                let pid: i64 = match pt_int_of_string_opt(digits) { Some(n) => { n }, None => { 0 } };
+                out = pt_cat2(out, canon_label_pid(&cs.pid_keys, pid));
+            };
+            i = j;
+        } else {
+            out = pt_cat2(out, pt_byte1(str_byte(s, i as u64)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn canon_uuids_tokens(cs: &CanonState, s: Str) -> Str {
+    let out: Str = str_empty();
+    let len: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < len {
+        if canon_is_uuid_at(s, i) {
+            out = pt_cat2(out, canon_label_str(&cs.uuid_keys, pt_lit("UUID"), str_sub(s, i as u64, 36)));
+            i = i + 36;
+        } else if canon_is_token_at(s, i) {
+            out = pt_cat2(out, canon_label_str(&cs.token_keys, pt_lit("TOKEN"), str_sub(s, i as u64, 64)));
+            i = i + 64;
+        } else {
+            out = pt_cat2(out, pt_byte1(str_byte(s, i as u64)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn canon_tail_zero(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let n: i64 = s.len as i64;
+    while i < n {
+        if i + 7 <= n && str_equal(str_sub(s, i as u64, 7), pt_lit("\"tail\":")) {
+            out = pt_cat2(out, pt_lit("\"tail\":0"));
+            i = i + 7;
+            while i < n && str_byte(s, i as u64) >= 48 && str_byte(s, i as u64) <= 57 { i = i + 1; }
+        } else {
+            out = pt_cat2(out, pt_byte1(str_byte(s, i as u64)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn canon_find_sub(s: Str, sub: Str, from: i64) -> i64 {
+    let n: i64 = s.len as i64;
+    let m: i64 = sub.len as i64;
+    let i: i64 = from;
+    while i + m <= n {
+        if str_equal(str_sub(s, i as u64, m as u64), sub) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn canon_added_fg(s: Str) -> Str {
+    if canon_find_sub(s, pt_lit("persistent-pty.added"), 0) < 0 { return s; };
+    let key: Str = pt_lit("\"foregroundProcess\":\"");
+    let at: i64 = canon_find_sub(s, key, 0);
+    if at < 0 { return s; };
+    let start: i64 = at + key.len as i64;
+    let end_: i64 = canon_find_sub(s, pt_byte1(34), start);
+    if end_ < 0 { return s; };
+    return pt_cat5(str_sub(s, 0, start as u64), pt_lit("ocamlrun\\n"), str_sub(s, end_ as u64, s.len - end_ as u64), pt_lit(""), pt_lit(""));
+}
+
+fn canon(cs: &CanonState, s: Str) -> Str {
+    return canon_added_fg(canon_tail_zero(canon_uuids_tokens(cs, canon_pids(cs, s))));
+}
+
+fn escape(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 92 {
+            out = pt_cat2(out, pt_lit("\\\\"));
+        } else if c >= 32 && c <= 126 {
+            out = pt_cat2(out, pt_byte1(c));
+        } else {
+            out = pt_cat5(out, pt_lit("\\x"), pt_byte1(pt_hex_digit((c >> 4) as u64) as i64), pt_byte1(pt_hex_digit((c & 15) as u64) as i64), pt_lit(""));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn canon_time_value(key: Str, value: &JsonT) -> Option<JsonT> {
+    if str_equal(key, pt_lit("started_at")) || str_equal(key, pt_lit("startedAt")) {
+        return Some(JsonT::JNumber(pt_lit("0")));
+    };
+    if str_equal(key, pt_lit("exited_at")) || str_equal(key, pt_lit("exitedAt")) {
+        let is_null: bool = match value { JsonT::JNull => { true }, _ => { false } };
+        if is_null { return Some(JsonT::JNull); };
+        return Some(JsonT::JNumber(pt_lit("1")));
+    };
+    if str_equal(key, pt_lit("expires_at")) || str_equal(key, pt_lit("expiresAt")) {
+        return Some(JsonT::JNumber(pt_lit("2")));
+    };
+    return None;
+}
+
+fn canon_output_value(value: &JsonT) -> JsonT {
+    return match value {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, pt_lit("tail")) {
+                    out.push(JsonTField { key: fields[i].key, value: JsonT::JNumber(pt_lit("0")) });
+                } else {
+                    out.push(JsonTField { key: fields[i].key, value: canon_json_go(&fields[i].value) });
+                };
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { canon_json_go(value) }
+    };
+}
+
+fn canon_json_field(out: &Vec<JsonTField>, key: Str, value: &JsonT) {
+    if str_equal(key, pt_lit("output")) {
+        out.push(JsonTField { key: key, value: canon_output_value(value) });
+        return;
+    };
+    match canon_time_value(key, value) {
+        Some(v) => { out.push(JsonTField { key: key, value: v }); },
+        None => { out.push(JsonTField { key: key, value: canon_json_go(value) }); }
+    };
+}
+
+fn canon_json_object(fields: &Vec<JsonTField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        canon_json_field(&out, fields[i].key, &fields[i].value);
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn canon_json_array(items: &Vec<JsonT>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(canon_json_go(&items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn canon_json_go(j: &JsonT) -> JsonT {
+    return canon_json_value(j);
+}
+
+fn canon_json_value(j: &JsonT) -> JsonT {
+    return match j {
+        JsonT::JObject(fields) => { canon_json_object(&fields) },
+        JsonT::JArray(items) => { canon_json_array(&items) },
+        _ => { json_t_clone(j) }
+    };
+}
+
+fn json_line(cs: &CanonState, j: &JsonT) -> Str {
+    let cj: JsonT = canon_json_value(j);
+    return canon(cs, pt_json_to_string(&cj));
+}
+
+fn print_line(cs: &CanonState, s: Str) {
+    str_println(canon(cs, s));
+}
+
+fn print_json(cs: &CanonState, j: &JsonT) {
+    str_println(pt_cat2(pt_lit("J "), json_line(cs, j)));
+}
+
+fn section(name: Str) {
+    str_println(pt_cat2(pt_lit("== "), name));
+}
+
+fn bool_s(b: bool) -> Str {
+    if b { return pt_lit("true"); };
+    return pt_lit("false");
+}
+
+// ---------- callback bookkeeping ----------
+
+struct CbInfo {
+    cb: i64,
+    tag: Str,
+    kind: i64,
+    seen: i64,
+}
+
+fn make_cb(w: &PtWorld, cbs: &Vec<CbInfo>, tag: Str, kind: i64, raise_at: i64) -> i64 {
+    let cb: i64 = pt_cb_new(w, raise_at);
+    cbs.push(CbInfo { cb: cb, tag: tag, kind: kind, seen: 0 });
+    return cb;
+}
+
+fn flush_events(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>) {
+    // collect unseen entries across cbs, print in global seq order
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cbs) {
+        let cb: i64 = cbs[i].cb;
+        let j: i64 = cbs[i].seen;
+        while j < len(w.e2[0].a1b[0].proc.cbs[cb].log) {
+            order.push(w.e2[0].a1b[0].proc.cbs[cb].seqs[j] * 1000000 + i * 1000 + j);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let a: i64 = 0;
+    while a < len(order) {
+        let b: i64 = a + 1;
+        while b < len(order) {
+            if order[b] < order[a] {
+                let tmp: i64 = order[a];
+                order[a] = order[b];
+                order[b] = tmp;
+            };
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    a = 0;
+    while a < len(order) {
+        let packed: i64 = order[a];
+        let ci: i64 = (packed / 1000) % 1000;
+        let j: i64 = packed % 1000;
+        let entry: Str = w.e2[0].a1b[0].proc.cbs[cbs[ci].cb].log[j];
+        if cbs[ci].kind == 1 {
+            str_println(canon(cs, pt_cat5(pt_lit("CB "), cbs[ci].tag, pt_lit(" data "), escape(entry), pt_lit(""))));
+        } else if cbs[ci].kind == 2 {
+            if !str_equal(entry, pt_lit("foreground:none")) {
+                str_println(canon(cs, pt_cat5(pt_lit("CB "), cbs[ci].tag, pt_lit(" "), escape(entry), pt_lit(""))));
+            };
+        } else {
+            str_println(canon(cs, pt_cat5(pt_lit("CB "), cbs[ci].tag, pt_lit(" "), entry, pt_lit(""))));
+        };
+        a = a + 1;
+    }
+    i = 0;
+    while i < len(cbs) {
+        cbs[i].seen = len(w.e2[0].a1b[0].proc.cbs[cbs[i].cb].log);
+        i = i + 1;
+    }
+}
+
+// ---------- spawn / resize / input logs ----------
+
+struct LogSeen {
+    spawn: i64,
+    resize_counts: Vec<i64>,
+}
+
+fn flush_spawn_log(w: &PtWorld, cs: &CanonState, seen: &LogSeen) {
+    let i: i64 = seen.spawn;
+    while i < len(w.e2[0].a1b[0].proc.spawn_log) {
+        let e: PtSpawnLog = w.e2[0].a1b[0].proc.spawn_log[i];
+        if e.spawner == 0 || e.spawner == 1 {
+            let argv_s: Str = pt_join_strs(e.argv, pt_byte1(31));
+            let env_s: Str = pt_join_strs(e.env, pt_byte1(31));
+            if e.failed {
+                str_println(canon(cs, pt_cat5(
+                    pt_cat5(pt_lit("SPAWNFAIL cols="), pt_i64s(e.cols), pt_lit(" rows="), pt_i64s(e.rows), pt_cat2(pt_lit(" cwd="), e.cwd)),
+                    pt_lit(" argv="), argv_s, pt_lit(" env="), pt_cat3(env_s, pt_lit(" err="), e.err)
+                )));
+            } else {
+                str_println(canon(cs, pt_cat5(
+                    pt_cat5(pt_lit("SPAWN pid="), pt_i64s(e.pid), pt_lit(" cols="), pt_i64s(e.cols), pt_cat3(pt_lit(" rows="), pt_i64s(e.rows), pt_cat2(pt_lit(" cwd="), e.cwd))),
+                    pt_lit(" argv="), argv_s, pt_lit(" env="), env_s
+                )));
+            };
+        };
+        i = i + 1;
+    }
+    seen.spawn = len(w.e2[0].a1b[0].proc.spawn_log);
+}
+
+fn flush_resize_log(w: &PtWorld, cs: &CanonState, seen: &LogSeen) {
+    while len(seen.resize_counts) < len(w.e2[0].a1b[0].proc.rts) {
+        seen.resize_counts.push(0);
+    }
+    let i: i64 = 0;
+    while i < len(w.e2[0].a1b[0].proc.rts) {
+        let entries: Vec<Str> = pt_log_lines(w.e2[0].a1b[0].proc.rts[i].resize_log);
+        let j: i64 = seen.resize_counts[i];
+        while j < len(entries) {
+            str_println(canon(cs, pt_cat5(pt_lit("RESIZE pid="), pt_i64s(w.e2[0].a1b[0].proc.rts[i].pid), pt_lit(" "), entries[j], pt_lit(""))));
+            j = j + 1;
+        }
+        seen.resize_counts[i] = len(entries);
+        i = i + 1;
+    }
+}
+
+fn flush_input_log(w: &PtWorld, cs: &CanonState, pid: i64) {
+    let i: i64 = 0;
+    while i < len(w.e2[0].a1b[0].proc.rts) {
+        if w.e2[0].a1b[0].proc.rts[i].pid == pid {
+            let log: Str = w.e2[0].a1b[0].proc.rts[i].input_log;
+            if log.len == 0 {
+                str_println(canon(cs, pt_cat3(pt_lit("INPUT pid="), pt_i64s(pid), pt_lit(" <none>"))));
+            } else {
+                str_println(canon(cs, pt_cat5(pt_lit("INPUT pid="), pt_i64s(pid), pt_lit(" "), escape(log), pt_lit(""))));
+            };
+            return;
+        };
+        i = i + 1;
+    }
+    str_println(canon(cs, pt_cat3(pt_lit("INPUT pid="), pt_i64s(pid), pt_lit(" <none>"))));
+}
+
+// ---------- script registration ----------
+
+fn script_argv(argv: Vec<Str>, steps: Vec<PtProcStep>, spawn_err: Str, w: &PtWorld) {
+    pt_world_script_add(w, pt_script_key(argv), steps, spawn_err);
+}
+
+fn steps1(a: PtProcStep) -> Vec<PtProcStep> {
+    let v: Vec<PtProcStep> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn steps2(a: PtProcStep, b: PtProcStep) -> Vec<PtProcStep> {
+    let v: Vec<PtProcStep> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn steps3(a: PtProcStep, b: PtProcStep, c: PtProcStep) -> Vec<PtProcStep> {
+    let v: Vec<PtProcStep> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn steps4(a: PtProcStep, b: PtProcStep, c: PtProcStep, d: PtProcStep) -> Vec<PtProcStep> {
+    let v: Vec<PtProcStep> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return v;
+}
+
+fn steps5(a: PtProcStep, b: PtProcStep, c: PtProcStep, d: PtProcStep, e: PtProcStep) -> Vec<PtProcStep> {
+    let v: Vec<PtProcStep> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    return v;
+}
+
+fn argv1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn argv2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn argv3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn argv4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return v;
+}
+
+fn pairs0() -> Vec<PtPair> { return Vec::new(); }
+
+fn pairs1(k: Str, v: Str) -> Vec<PtPair> {
+    let out: Vec<PtPair> = Vec::new();
+    out.push(PtPair { key: k, value: v });
+    return out;
+}
+
+fn pairs2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<PtPair> {
+    let out: Vec<PtPair> = Vec::new();
+    out.push(PtPair { key: k1, value: v1 });
+    out.push(PtPair { key: k2, value: v2 });
+    return out;
+}
+
+fn print_pers_result(w: &PtWorld, cs: &CanonState, tag: Str, r: PpCreateRes) {
+    if r.exn.kind != 0 {
+        print_line(cs, pt_cat3(tag, pt_lit(" exn "), pt_exn_to_string(r.exn)));
+        return;
+    };
+    if r.ok {
+        print_line(cs, pt_cat2(tag, pt_lit(" ok")));
+        print_json(cs, &r.info);
+        return;
+    };
+    if r.err_kind == 1 {
+        print_line(cs, pt_cat5(tag, pt_lit(" invalid_cwd "), r.err_cwd, pt_lit(" "), r.err_msg));
+        return;
+    };
+    print_line(cs, pt_cat3(tag, pt_lit(" unavailable "), r.err_msg));
+}
+
+fn print_pipe_result(cs: &CanonState, tag: Str, r: PpPipeRes) {
+    if r.exn.kind != 0 {
+        print_line(cs, pt_cat3(tag, pt_lit(" exn "), pt_exn_to_string(r.exn)));
+        return;
+    };
+    if r.ok {
+        print_line(cs, pt_cat2(tag, pt_lit(" ok")));
+        print_json(cs, &r.value);
+        return;
+    };
+    if r.err_kind == 1 {
+        print_line(cs, pt_cat3(tag, pt_lit(" request "), r.err_msg));
+        return;
+    };
+    print_line(cs, pt_cat3(tag, pt_lit(" unavailable "), r.err_msg));
+}
+
+fn print_pipe_unit_result(cs: &CanonState, tag: Str, r: PpPipeRes) {
+    if r.exn.kind != 0 {
+        print_line(cs, pt_cat3(tag, pt_lit(" exn "), pt_exn_to_string(r.exn)));
+        return;
+    };
+    if r.ok {
+        print_line(cs, pt_cat2(tag, pt_lit(" ok")));
+        return;
+    };
+    if r.err_kind == 1 {
+        print_line(cs, pt_cat3(tag, pt_lit(" request "), r.err_msg));
+        return;
+    };
+    print_line(cs, pt_cat3(tag, pt_lit(" unavailable "), r.err_msg));
+}
+
+fn pers_input(command: Option<Str>, args: Vec<Str>, cwd: Option<Str>, title: Str, env: Vec<PtPair>, cols: Option<i64>, rows: Option<i64>) -> PpCreateInput {
+    return PpCreateInput { command: command, args: args, cwd: cwd, title: title, env: env, cols: cols, rows: rows };
+}
+
+fn pipe_input(program: Str, args: Vec<Str>, cwd: Str, env: Vec<PtPair>, group_id: Str, output_path: Str, metadata: JsonT) -> PpPipeCreateInput {
+    let full_env: Vec<PtPair> = Vec::new();
+    full_env.push(PtPair { key: pt_lit("CAML_LD_LIBRARY_PATH"), value: pt_lit("$WORK:/home/hatch/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs:/home/hatch/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml") });
+    full_env.push(PtPair { key: pt_lit("PATH"), value: pt_lit("/home/hatch/workspace/toolchain-ocaml-4.14.1/root/usr/bin:/usr/bin:/bin") });
+    let i: i64 = 0;
+    while i < len(env) {
+        full_env.push(env[i]);
+        i = i + 1;
+    }
+    return PpPipeCreateInput { program: program, args: args, cwd: cwd, env: full_env, group_id: group_id, output_path: output_path, metadata: metadata };
+}
+
+fn settle_top(w: &PtWorld, reg: i64) {
+    pt_settle(w);
+    pt_poll(w, reg);
+    pt_settle(w);
+}
+
+fn settle_pers(w: &PtWorld, preg: i64) {
+    pt_settle(w);
+    pp_poll(w, preg);
+    pt_settle(w);
+}
+
+fn print_pers_list(w: &PtWorld, cs: &CanonState, preg: i64, session: Option<Str>) {
+    let r: PpJsonListRes = pp_list(w, preg, session);
+    let i: i64 = 0;
+    while i < len(r.items) {
+        print_json(cs, &r.items[i]);
+        i = i + 1;
+    }
+}
+
+fn print_pipes(w: &PtWorld, cs: &CanonState, preg: i64, err_tag: Str) {
+    let r: PpPipeListRes = pp_list_pipes(w, preg);
+    if !r.ok {
+        print_line(cs, err_tag);
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(r.items) {
+        print_json(cs, &r.items[i]);
+        i = i + 1;
+    }
+}
+
+// ---------- scenarios A: pure functions ----------
+
+fn scenario_a(w: &PtWorld, cs: &CanonState) {
+    section(pt_lit("A-pure"));
+    let names: Vec<Str> = Vec::new();
+    names.push(pt_lit("bash"));
+    names.push(pt_lit("/usr/bin/BASH.EXE"));
+    names.push(pt_cat3(pt_lit("C:"), pt_byte1(92), pt_cat3(pt_lit("x"), pt_byte1(92), pt_lit("Zsh.exe"))));
+    names.push(pt_lit("sh"));
+    names.push(str_empty());
+    names.push(pt_lit("fish"));
+    names.push(pt_lit("/opt/ksh"));
+    names.push(pt_lit("nu"));
+    names.push(pt_lit("powershell.exe"));
+    names.push(pt_lit("dash"));
+    let i: i64 = 0;
+    while i < len(names) {
+        print_line(cs, pt_cat5(pt_lit("shell_name "), escape(names[i]), pt_lit(" -> "), pt_shell_name(names[i]), pt_cat2(pt_lit(" login="), bool_s(pt_login_shell(names[i])))));
+        i = i + 1;
+    }
+    let samples: Vec<Str> = Vec::new();
+    samples.push(pt_lit("abc"));
+    samples.push(pt_cat5(pt_lit("h"), pt_byte1(195), pt_byte1(169), pt_lit("llo"), pt_lit("")));
+    samples.push(pt_cat3(pt_byte1(195), pt_byte1(40), pt_lit("")));
+    samples.push(pt_cat5(pt_byte1(224), pt_byte1(128), pt_byte1(128), pt_lit(""), pt_lit("")));
+    samples.push(pt_cat5(pt_byte1(237), pt_byte1(160), pt_byte1(128), pt_lit(""), pt_lit("")));
+    samples.push(pt_cat5(pt_byte1(244), pt_byte1(144), pt_byte1(128), pt_byte1(128), pt_lit("")));
+    samples.push(pt_cat5(pt_byte1(240), pt_byte1(159), pt_byte1(152), pt_byte1(128), pt_lit("")));
+    samples.push(pt_byte1(194));
+    samples.push(pt_byte1(128));
+    samples.push(str_empty());
+    i = 0;
+    while i < len(samples) {
+        let dec: Str = match pt_decode_input(samples[i]) { Some(_) => { pt_lit("some") }, None => { pt_lit("none") } };
+        print_line(cs, pt_cat5(pt_lit("utf8 "), escape(samples[i]), pt_lit(" -> "), bool_s(pt_valid_utf8(samples[i])), pt_cat2(pt_lit(" decode="), dec)));
+        i = i + 1;
+    }
+    let sizes: Vec<i64> = Vec::new();
+    sizes.push(0);
+    sizes.push(5);
+    sizes.push(65536);
+    sizes.push(65537);
+    sizes.push(131072);
+    i = 0;
+    while i < len(sizes) {
+        let data: Str = pt_make_str(sizes[i], 120);
+        let chunks: Vec<Str> = pt_chunks(data);
+        let lens: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(chunks) {
+            lens.push(pt_i64s(chunks[j].len as i64));
+            j = j + 1;
+        }
+        print_line(cs, pt_cat5(pt_lit("chunks "), pt_i64s(sizes[i]), pt_lit(" -> "), pt_i64s(len(chunks)), pt_cat3(pt_lit(" ["), pt_join_strs(lens, pt_lit(",")), pt_lit("]"))));
+        i = i + 1;
+    }
+    print_line(cs, pt_cat3(pt_lit("meta 0 -> "), escape(pt_meta_frame(0)), pt_lit("")));
+    print_line(cs, pt_cat3(pt_lit("meta 12345 -> "), escape(pt_meta_frame(12345)), pt_lit("")));
+    let store: i64 = pt_ticket_make(w, 60.0);
+    let scope: PtTicketScope = pt_ticket_scope(w, pt_lit("pty_1"), None, None);
+    let issued: PtTicketIssue = pt_ticket_issue(w, store, scope);
+    print_line(cs, pt_cat2(pt_lit("ticket issue expires_in="), pt_i64s(issued.expires_in)));
+    let tj: JsonT = pt_ticket_json(issued);
+    print_json(cs, &tj);
+    print_line(cs, pt_cat5(pt_lit("ticket consume="), bool_s(pt_ticket_consume(w, store, scope, issued.ticket)), pt_lit(" again="), bool_s(pt_ticket_consume(w, store, scope, issued.ticket)), pt_lit("")));
+    let issued2: PtTicketIssue = pt_ticket_issue(w, store, scope);
+    print_line(cs, pt_cat2(pt_lit("ticket wrong-scope="), bool_s(pt_ticket_consume(w, store, pt_ticket_scope(w, pt_lit("pty_2"), None, None), issued2.ticket))));
+    print_line(cs, pt_cat2(pt_lit("ticket dir-scope="), bool_s(pt_ticket_consume(w, store, pt_ticket_scope(w, pt_lit("pty_1"), Some(pt_lit("/d")), None), issued2.ticket))));
+    ttl_case(w, cs, scope, 0.4, pt_lit("0.4"));
+    ttl_case(w, cs, scope, 0.5, pt_lit("0.5"));
+    ttl_case(w, cs, scope, 2.5, pt_lit("2.5"));
+    ttl_case(w, cs, scope, 59.5, pt_lit("59.5"));
+    ttl_case(w, cs, scope, 0.0, pt_lit("0"));
+    let exp_store: i64 = pt_ticket_make(w, 0.05);
+    let exp_issued: PtTicketIssue = pt_ticket_issue(w, exp_store, scope);
+    w.clock_ms = w.clock_ms + 120;
+    print_line(cs, pt_cat2(pt_lit("ticket expired="), bool_s(pt_ticket_consume(w, exp_store, scope, exp_issued.ticket))));
+    let cap_store: i64 = pt_ticket_make(w, 0.01);
+    let first: PtTicketIssue = pt_ticket_issue(w, cap_store, scope);
+    w.clock_ms = w.clock_ms + 50;
+    let n: i64 = 0;
+    while n < 9999 {
+        pt_ticket_issue(w, cap_store, scope);
+        n = n + 1;
+    }
+    let fresh: PtTicketIssue = pt_ticket_issue(w, cap_store, scope);
+    print_line(cs, pt_cat5(pt_lit("ticket capacity first="), bool_s(pt_ticket_consume(w, cap_store, scope, first.ticket)), pt_lit(" fresh="), bool_s(pt_ticket_consume(w, cap_store, scope, fresh.ticket)), pt_lit("")));
+}
+
+fn ttl_case(w: &PtWorld, cs: &CanonState, scope: PtTicketScope, ttl: f64, name: Str) {
+    let s: i64 = pt_ticket_make(w, ttl);
+    let e: PtTicketIssue = pt_ticket_issue(w, s, scope);
+    print_line(cs, pt_cat5(pt_lit("ticket ttl "), name, pt_lit(" expires_in="), pt_i64s(e.expires_in), pt_lit("")));
+}
+
+// ---------- scenarios B: top-level registry ----------
+
+fn top_input(command: Option<Str>, args: Vec<Str>, cwd: Option<Str>, title: Option<Str>, env: Vec<PtPair>) -> PtCreateInput {
+    return PtCreateInput { command: command, args: args, cwd: cwd, title: title, env: env };
+}
+
+fn print_top_create(cs: &CanonState, tag: Str, r: PtCreateRes) {
+    if r.exn.kind != 0 {
+        print_line(cs, pt_cat3(tag, pt_lit(" exn "), pt_exn_to_string(r.exn)));
+        return;
+    };
+    if r.ok {
+        print_line(cs, pt_cat2(tag, pt_lit(" ok")));
+        let j: JsonT = pt_info_json(&r.info);
+        print_json(cs, &j);
+        return;
+    };
+    print_line(cs, pt_cat3(tag, pt_lit(" error "), r.error));
+}
+
+fn scenario_b(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("B-top"));
+    let workdir: Str = pt_lit("$WORK/work");
+    pt_world_fs_dir(w, pt_lit("$WORK/work/a"));
+    script_argv(argv2(pt_lit("/usr/bin/bash"), pt_lit("-l")), steps2(pt_step_emit(pt_cat2(pt_lit("hello"), pt_byte1(10))), pt_step_exit(0)), str_empty(), w);
+    script_argv(argv2(pt_lit("/bin/sh"), pt_lit("-l")), steps4(pt_step_emit(pt_lit("sh-out")), pt_step_wait_ack(), pt_step_wait_ack(), pt_step_exit(3)), str_empty(), w);
+    script_argv(argv1(pt_lit("/nope/x")), steps1(pt_step_hang()), pt_lit("ENOENT"), w);
+    script_argv(argv1(pt_lit("/nope/y")), steps1(pt_step_hang()), pt_lit("EACCES"), w);
+    script_argv(argv1(pt_lit("/bin/sig")), steps1(pt_step_signal(-4)), str_empty(), w);
+    script_argv(argv1(pt_lit("/bin/sigterm")), steps1(pt_step_signal(-11)), str_empty(), w);
+    script_argv(argv1(pt_lit("/bin/ech")), steps3(pt_step_emit(pt_lit("x")), pt_step_wait_ack(), pt_step_exit(5)), str_empty(), w);
+    script_argv(argv1(pt_lit("/bin/noread")), steps2(pt_step_noread(), pt_step_exit(0)), str_empty(), w);
+    // B1
+    let reg_cb: i64 = make_cb(w, cbs, pt_lit("reg"), 0, -1);
+    let reg: i64 = pt_make_registry(w, reg_cb, workdir);
+    let r1: PtCreateRes = pt_create(w, reg, top_input(None, Vec::new(), None, None, pairs0()));
+    print_top_create(cs, pt_lit("B1 create"), r1);
+    settle_top(w, reg);
+    flush_events(w, cs, cbs);
+    flush_spawn_log(w, cs, seen);
+    let list1: PtInfoListRes = pt_list(w, reg);
+    let i: i64 = 0;
+    while i < len(list1.infos) {
+        let j: JsonT = pt_info_json(&list1.infos[i]);
+        print_json(cs, &j);
+        i = i + 1;
+    }
+    // B2
+    let reg2_cb: i64 = make_cb(w, cbs, pt_lit("reg2"), 0, -1);
+    let reg2: i64 = pt_make_registry(w, reg2_cb, workdir);
+    let r2: PtCreateRes = pt_create(w, reg2, top_input(Some(pt_lit("/bin/sh")), Vec::new(), Some(pt_lit("$WORK/work/a")), Some(pt_lit("My Term")), pairs2(pt_lit("FOO"), pt_lit("bar"), pt_lit("TERM"), pt_lit("vt100"))));
+    if r2.ok {
+        let j2: JsonT = pt_info_json(&r2.info);
+        print_json(cs, &j2);
+    } else {
+        print_line(cs, pt_cat2(pt_lit("B2 create error "), r2.error));
+    };
+    let info2_id: Str = r2.info.id;
+    let info2_pid: i64 = r2.info.pid;
+    let att2_cb: i64 = make_cb(w, cbs, pt_lit("att2"), 1, -1);
+    let att2_end: i64 = make_cb(w, cbs, pt_lit("att2"), 0, -1);
+    let att2: PtAttachRes = pt_attach(w, reg2, info2_id, None, att2_cb, att2_end);
+    if att2.ok {
+        print_line(cs, pt_cat5(pt_lit("B2 attach replay="), escape(att2.attachment.replay), pt_lit(" cursor="), pt_i64s(att2.attachment.cursor), pt_lit("")));
+        pt_attachment_activate(w, att2.attachment);
+        let wr: PtBoolRes = pt_write(w, reg2, info2_id, pt_lit("i"));
+        print_line(cs, pt_cat2(pt_lit("B2 write="), bool_s(wr.value)));
+        settle_top(w, reg2);
+        let wr2: PtBoolRes = pt_write(w, reg2, info2_id, pt_lit("j"));
+        print_line(cs, pt_cat2(pt_lit("B2 write2="), bool_s(wr2.value)));
+        settle_top(w, reg2);
+        flush_events(w, cs, cbs);
+        flush_input_log(w, cs, info2_pid);
+        let upd: PtInfoRes = pt_update(w, reg2, info2_id, Some(pt_lit("Renamed")), Some(PtSize { cols: 100, rows: 40 }));
+        if upd.found {
+            let j: JsonT = pt_info_json(&upd.info);
+            print_json(cs, &j);
+        } else {
+            print_line(cs, pt_lit("B2 update none"));
+        };
+        flush_resize_log(w, cs, seen);
+        let rm: PtBoolRes = pt_remove(w, reg2, info2_id);
+        print_line(cs, pt_cat2(pt_lit("B2 remove="), bool_s(rm.value)));
+        let rm2: PtBoolRes = pt_remove(w, reg2, info2_id);
+        print_line(cs, pt_cat2(pt_lit("B2 remove2="), bool_s(rm2.value)));
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_lit("B2 attach error"));
+    };
+    flush_spawn_log(w, cs, seen);
+    // B3
+    script_argv(argv1(pt_lit("/bin/cur")), steps4(pt_step_emit(pt_lit("0123456789")), pt_step_wait_ack(), pt_step_emit(pt_lit("ABCDEF")), pt_step_exit(0)), str_empty(), w);
+    let reg3_cb: i64 = make_cb(w, cbs, pt_lit("reg3"), 0, -1);
+    let reg3: i64 = pt_make_registry(w, reg3_cb, workdir);
+    let r3: PtCreateRes = pt_create(w, reg3, top_input(Some(pt_lit("/bin/cur")), Vec::new(), None, None, pairs0()));
+    let info3_id: Str = r3.info.id;
+    let info3_pid: i64 = r3.info.pid;
+    settle_top(w, reg3);
+    flush_events(w, cs, cbs);
+    let att_a: PtAttachRes = b3_attach(w, cs, cbs, reg3, info3_id, pt_lit("a"), Some(4));
+    let att_b: PtAttachRes = b3_attach(w, cs, cbs, reg3, info3_id, pt_lit("b"), Some(-1));
+    b3_attach(w, cs, cbs, reg3, info3_id, pt_lit("c"), Some(999));
+    let att_d: PtAttachRes = b3_attach(w, cs, cbs, reg3, info3_id, pt_lit("d"), Some(-5));
+    pt_write(w, reg3, info3_id, pt_lit("x"));
+    settle_top(w, reg3);
+    if att_a.ok { pt_attachment_activate(w, att_a.attachment); };
+    if att_b.ok { pt_attachment_detach(w, att_b.attachment); };
+    if att_d.ok { pt_attachment_activate(w, att_d.attachment); };
+    flush_events(w, cs, cbs);
+    flush_input_log(w, cs, info3_pid);
+    // B4
+    script_argv(argv1(pt_lit("/bin/raise")), steps4(pt_step_emit(pt_lit("one")), pt_step_wait_ack(), pt_step_emit(pt_lit("two")), pt_step_exit(0)), str_empty(), w);
+    let reg4_cb: i64 = make_cb(w, cbs, pt_lit("reg4"), 0, -1);
+    let reg4: i64 = pt_make_registry(w, reg4_cb, workdir);
+    let r4: PtCreateRes = pt_create(w, reg4, top_input(Some(pt_lit("/bin/raise")), Vec::new(), None, None, pairs0()));
+    let raise_cb: i64 = make_cb(w, cbs, pt_lit("raise"), 1, 0);
+    let raise_end: i64 = make_cb(w, cbs, pt_lit("raise"), 0, -1);
+    let att4: PtAttachRes = pt_attach(w, reg4, r4.info.id, None, raise_cb, raise_end);
+    if att4.ok {
+        pt_attachment_activate(w, att4.attachment);
+        pt_write(w, reg4, r4.info.id, pt_lit("x"));
+        settle_top(w, reg4);
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_lit("B4 attach error"));
+    };
+    // B5
+    let reg5_cb: i64 = make_cb(w, cbs, pt_lit("reg5"), 0, -1);
+    let reg5: i64 = pt_make_registry(w, reg5_cb, workdir);
+    let r5a: PtCreateRes = pt_create(w, reg5, top_input(Some(pt_lit("/nope/x")), Vec::new(), None, None, pairs0()));
+    if r5a.ok { print_line(cs, pt_lit("B5 ok")); } else { print_line(cs, pt_cat2(pt_lit("B5 error "), r5a.error)); };
+    let r5b: PtCreateRes = pt_create(w, reg5, top_input(Some(pt_lit("/nope/y")), Vec::new(), None, None, pairs0()));
+    if r5b.ok { print_line(cs, pt_lit("B5 ok")); } else { print_line(cs, pt_cat2(pt_lit("B5 error "), r5b.error)); };
+    flush_spawn_log(w, cs, seen);
+    let reg5b_cb: i64 = make_cb(w, cbs, pt_lit("reg5b"), 0, 0);
+    let reg5b: i64 = pt_make_registry(w, reg5b_cb, workdir);
+    let r5c: PtCreateRes = pt_create(w, reg5b, top_input(Some(pt_lit("/bin/cur")), Vec::new(), None, None, pairs0()));
+    if r5c.exn.kind != 0 {
+        print_line(cs, pt_cat2(pt_lit("R exn "), pt_exn_to_string(r5c.exn)));
+    } else if !r5c.ok {
+        print_line(cs, pt_cat2(pt_lit("B5b error "), r5c.error));
+    } else {
+        print_line(cs, pt_lit("R ok"));
+    };
+    let list5b: PtInfoListRes = pt_list(w, reg5b);
+    print_line(cs, pt_cat2(pt_lit("B5b sessions="), pt_i64s(len(list5b.infos))));
+    flush_events(w, cs, cbs);
+    // B6
+    let reg6_cb: i64 = make_cb(w, cbs, pt_lit("reg6"), 0, -1);
+    let reg6: i64 = pt_make_registry(w, reg6_cb, workdir);
+    b6_case(w, cs, reg6, pt_lit("/bin/sig"));
+    b6_case(w, cs, reg6, pt_lit("/bin/sigterm"));
+    flush_events(w, cs, cbs);
+    // B7
+    let reg7_cb: i64 = make_cb(w, cbs, pt_lit("reg7"), 0, -1);
+    let reg7: i64 = pt_make_registry(w, reg7_cb, workdir);
+    let r7: PtCreateRes = pt_create(w, reg7, top_input(Some(pt_lit("/bin/ech")), Vec::new(), None, None, pairs0()));
+    if r7.ok {
+        settle_top(w, reg7);
+        pt_write(w, reg7, r7.info.id, pt_lit("x"));
+        pt_rt_external_wait(w, pt_session_rt(w, reg7, r7.info.id));
+        settle_top(w, reg7);
+        let g7: PtInfoRes = pt_get(w, reg7, r7.info.id);
+        if g7.found {
+            let j: JsonT = pt_info_json(&g7.info);
+            print_json(cs, &j);
+        } else {
+            print_line(cs, pt_lit("B7 get none"));
+        };
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_cat2(pt_lit("B7 error "), r7.error));
+    };
+    // B8
+    let big_steps: Vec<PtProcStep> = Vec::new();
+    big_steps.push(pt_step_emit(pt_make_str(2100000, 121)));
+    big_steps.push(pt_step_wait_ack());
+    big_steps.push(pt_step_exit(0));
+    script_argv(argv1(pt_lit("/bin/big")), big_steps, str_empty(), w);
+    let reg8_cb: i64 = make_cb(w, cbs, pt_lit("reg8"), 0, -1);
+    let reg8: i64 = pt_make_registry(w, reg8_cb, workdir);
+    let r8: PtCreateRes = pt_create(w, reg8, top_input(Some(pt_lit("/bin/big")), Vec::new(), None, None, pairs0()));
+    if r8.ok {
+        settle_top(w, reg8);
+        let big_cb: i64 = make_cb(w, cbs, pt_lit("big"), 1, -1);
+        let big_end: i64 = make_cb(w, cbs, pt_lit("big"), 0, -1);
+        let att8: PtAttachRes = pt_attach(w, reg8, r8.info.id, None, big_cb, big_end);
+        if att8.ok {
+            print_line(cs, pt_cat5(pt_lit("B8 replay-len="), pt_i64s(att8.attachment.replay.len as i64), pt_lit(" cursor="), pt_i64s(att8.attachment.cursor), pt_lit("")));
+        } else if att8.err_kind == 2 {
+            print_line(cs, pt_lit("B8 exited"));
+        } else {
+            print_line(cs, pt_lit("B8 not_found"));
+        };
+    } else {
+        print_line(cs, pt_cat2(pt_lit("B8 error "), r8.error));
+    };
+    // B9
+    script_argv(argv1(pt_lit("/bin/quick")), steps1(pt_step_exit(0)), str_empty(), w);
+    let reg9_cb: i64 = make_cb(w, cbs, pt_lit("reg9"), 0, -1);
+    let reg9: i64 = pt_make_registry(w, reg9_cb, workdir);
+    let n: i64 = 0;
+    while n < 27 {
+        pt_create(w, reg9, top_input(Some(pt_lit("/bin/quick")), Vec::new(), None, None, pairs0()));
+        settle_top(w, reg9);
+        n = n + 1;
+    }
+    let list9: PtInfoListRes = pt_list(w, reg9);
+    print_line(cs, pt_cat2(pt_lit("B9 sessions="), pt_i64s(len(list9.infos))));
+    flush_events(w, cs, cbs);
+    // B10
+    let reg10_cb: i64 = make_cb(w, cbs, pt_lit("reg10"), 0, -1);
+    let reg10: i64 = pt_make_registry(w, reg10_cb, workdir);
+    let r10: PtCreateRes = pt_create(w, reg10, top_input(Some(pt_lit("/bin/noread")), Vec::new(), None, None, pairs0()));
+    if r10.ok {
+        let wr10: PtBoolRes = pt_write(w, reg10, r10.info.id, pt_make_str(300000, 122));
+        print_line(cs, pt_cat2(pt_lit("B10 write="), bool_s(wr10.value)));
+        settle_top(w, reg10);
+        flush_input_log(w, cs, r10.info.pid);
+        let g10: PtInfoRes = pt_get(w, reg10, r10.info.id);
+        if g10.found {
+            let j: JsonT = pt_info_json(&g10.info);
+            print_json(cs, &j);
+        } else {
+            print_line(cs, pt_lit("B10 get none"));
+        };
+    } else {
+        print_line(cs, pt_cat2(pt_lit("B10 error "), r10.error));
+    };
+    // B11
+    let reg11_cb: i64 = make_cb(w, cbs, pt_lit("reg11"), 0, -1);
+    let reg11: i64 = pt_make_registry(w, reg11_cb, workdir);
+    let upd11: PtInfoRes = pt_update(w, reg11, pt_lit("pty_nope"), Some(pt_lit("x")), None);
+    let rm11: PtBoolRes = pt_remove(w, reg11, pt_lit("pty_nope"));
+    let wr11: PtBoolRes = pt_write(w, reg11, pt_lit("pty_nope"), pt_lit("x"));
+    let gt11: PtInfoRes = pt_get(w, reg11, pt_lit("pty_nope"));
+    print_line(cs, pt_cat5(pt_lit("B11 update="), bool_s(upd11.found), pt_lit(" remove="), bool_s(rm11.value), pt_cat5(pt_lit(" write="), bool_s(wr11.value), pt_lit(" get="), bool_s(gt11.found), pt_lit(""))));
+    let r11: PtCreateRes = pt_create(w, reg11, top_input(Some(pt_lit("/bin/quick")), Vec::new(), None, None, pairs0()));
+    if r11.ok {
+        settle_top(w, reg11);
+        let wr11b: PtBoolRes = pt_write(w, reg11, r11.info.id, pt_lit("x"));
+        print_line(cs, pt_cat2(pt_lit("B11 write-exited="), bool_s(wr11b.value)));
+        let b11_cb: i64 = make_cb(w, cbs, pt_lit("b11"), 1, -1);
+        let b11_end: i64 = make_cb(w, cbs, pt_lit("b11"), 0, -1);
+        let att11: PtAttachRes = pt_attach(w, reg11, r11.info.id, None, b11_cb, b11_end);
+        if att11.err_kind == 2 {
+            print_line(cs, pt_lit("B11 attach exited"));
+        } else {
+            print_line(cs, pt_lit("B11 attach other"));
+        };
+        flush_resize_log(w, cs, seen);
+    } else {
+        print_line(cs, pt_cat2(pt_lit("B11 error "), r11.error));
+    };
+    pt_shutdown(w, reg);
+    pt_shutdown(w, reg2);
+    pt_shutdown(w, reg3);
+    pt_shutdown(w, reg4);
+    pt_shutdown(w, reg6);
+    pt_shutdown(w, reg10);
+    pt_shutdown(w, reg11);
+}
+
+fn b3_attach(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, reg: i64, id: Str, tag: Str, cursor: Option<i64>) -> PtAttachRes {
+    let cb: i64 = make_cb(w, cbs, tag, 1, -1);
+    let cb_end: i64 = make_cb(w, cbs, tag, 0, -1);
+    let att: PtAttachRes = pt_attach(w, reg, id, cursor, cb, cb_end);
+    if att.exn.kind != 0 {
+        print_line(cs, pt_cat5(pt_lit("B3 "), tag, pt_lit(" exn "), pt_exn_to_string(att.exn), pt_lit("")));
+        return att;
+    };
+    if att.ok {
+        print_line(cs, pt_cat5(pt_lit("B3 "), tag, pt_lit(" replay="), escape(att.attachment.replay), pt_cat2(pt_lit(" cursor="), pt_i64s(att.attachment.cursor))));
+        return att;
+    };
+    if att.err_kind == 1 {
+        print_line(cs, pt_cat3(pt_lit("B3 "), tag, pt_lit(" not_found")));
+        return att;
+    };
+    print_line(cs, pt_cat3(pt_lit("B3 "), tag, pt_lit(" exited")));
+    return att;
+}
+
+fn b6_case(w: &PtWorld, cs: &CanonState, reg: i64, command: Str) {
+    let r: PtCreateRes = pt_create(w, reg, top_input(Some(command), Vec::new(), None, None, pairs0()));
+    if !r.ok {
+        print_line(cs, pt_cat2(pt_lit("B6 error "), r.error));
+        return;
+    };
+    settle_top(w, reg);
+    let g: PtInfoRes = pt_get(w, reg, r.info.id);
+    if g.found {
+        let j: JsonT = pt_info_json(&g.info);
+        print_json(cs, &j);
+    } else {
+        print_line(cs, pt_lit("B6 get none"));
+    };
+}
+
+fn pt_session_rt(w: &PtWorld, reg: i64, id: Str) -> i64 {
+    let s: i64 = pt_find_session(w, reg, id);
+    if s < 0 { return -1; };
+    return w.e3[0].a2a[0].top.sessions[s].proc.rt;
+}
+
+// ---------- scenarios C: Persistent local ----------
+
+fn print_attach_fields(cs: &CanonState, tag: Str, att: PpAttachment) {
+    print_line(cs, pt_cat5(
+        pt_cat3(tag, pt_lit(" role="), pp_role_string(att.role)),
+        pt_lit(" gen="), pt_i64s(att.generation), pt_lit(" req="), pt_cat5(pt_i64s(att.replay_requested), pt_lit(" avail="), pt_i64s(att.replay_available), pt_lit(" end="), pt_cat5(pt_i64s(att.replay_end), pt_lit(" trunc="), bool_s(att.replay_truncated), pt_lit(" replay="), escape(att.replay_data)))
+    ));
+}
+
+fn scenario_c(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("C-persistent-local"));
+    script_argv(argv2(pt_lit("/usr/bin/bash"), pt_lit("-l")), steps5(
+        pt_step_emit(pt_cat5(pt_lit("line1"), pt_byte1(10), pt_lit("line2"), pt_byte1(13), pt_cat2(pt_lit("OVER"), pt_byte1(10)))),
+        pt_step_emit(pt_cat5(pt_byte1(27), pt_lit("[31mred"), pt_byte1(27), pt_cat2(pt_lit("[0m"), pt_byte1(10)), pt_lit(""))),
+        pt_step_emit(pt_cat5(pt_byte1(27), pt_lit("]0;My Title"), pt_byte1(7), pt_lit(""), pt_lit(""))),
+        pt_step_emit(pt_cat5(pt_lit("tab"), pt_byte1(9), pt_lit("here"), pt_byte1(8), pt_cat2(pt_lit("X"), pt_byte1(10)))),
+        pt_step_emit(pt_cat5(pt_lit("h"), pt_byte1(195), pt_byte1(169), pt_cat2(pt_lit("llo"), pt_byte1(10)), pt_lit("")))
+    ), str_empty(), w);
+    let bash_steps: Vec<PtProcStep> = Vec::new();
+    bash_steps.push(pt_step_emit(pt_cat5(pt_lit("line1"), pt_byte1(10), pt_lit("line2"), pt_byte1(13), pt_cat2(pt_lit("OVER"), pt_byte1(10)))));
+    bash_steps.push(pt_step_emit(pt_cat5(pt_byte1(27), pt_lit("[31mred"), pt_byte1(27), pt_cat2(pt_lit("[0m"), pt_byte1(10)), pt_lit(""))));
+    bash_steps.push(pt_step_emit(pt_cat5(pt_byte1(27), pt_lit("]0;My Title"), pt_byte1(7), pt_lit(""), pt_lit(""))));
+    bash_steps.push(pt_step_emit(pt_cat5(pt_lit("tab"), pt_byte1(9), pt_lit("here"), pt_byte1(8), pt_cat2(pt_lit("X"), pt_byte1(10)))));
+    bash_steps.push(pt_step_emit(pt_cat5(pt_lit("h"), pt_byte1(195), pt_byte1(169), pt_cat2(pt_lit("llo"), pt_byte1(10)), pt_lit(""))));
+    bash_steps.push(pt_step_wait_ack());
+    bash_steps.push(pt_step_exit(0));
+    pt_world_script_add(w, pt_script_key(argv2(pt_lit("/usr/bin/bash"), pt_lit("-l"))), bash_steps, str_empty());
+    script_argv(argv1(pt_lit("/bin/pers")), steps5(pt_step_emit(pt_lit("hello")), pt_step_wait_ack(), pt_step_emit(pt_lit("world")), pt_step_wait_ack(), pt_step_exit(7)), str_empty(), w);
+    script_argv(argv1(pt_lit("/bin/fg")), steps2(pt_step_fg(pt_lit("sleep")), pt_step_hang()), str_empty(), w);
+    script_argv(argv1(pt_lit("/bin/fgtrue")), steps2(pt_step_fg(pt_lit("cat")), pt_step_hang()), str_empty(), w);
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("preg"), 0, -1);
+    let preg: i64 = pp_make_local(w, preg_cb);
+    let c1a: PpCreateRes = pp_create(w, preg, pt_lit("s1"), pers_input(None, Vec::new(), Some(pt_lit("a")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("C1 rel"), c1a);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    flush_spawn_log(w, cs, seen);
+    let c1b: PpCreateRes = pp_create(w, preg, pt_lit("s1"), pers_input(None, Vec::new(), Some(pt_lit("$WORK/work/nope")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("C1 badcwd"), c1b);
+    let c1c: PpCreateRes = pp_create(w, preg, pt_lit("s2"), pers_input(Some(pt_lit("/bin/pers")), Vec::new(), None, str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("C1 root"), c1c);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    let snap: PpJsonRes = pp_snapshot(w, preg, pt_lit("pty_persistent_1"));
+    if snap.found { print_json(cs, &snap.value); } else { print_line(cs, pt_lit("C2 snapshot none")); };
+    let rd: PpJsonRes = pp_read(w, preg, pt_lit("s1"), None);
+    if rd.found { print_json(cs, &rd.value); } else { print_line(cs, pt_lit("C2 read none")); };
+    let rd2: PpJsonRes = pp_read(w, preg, pt_lit("s1"), Some(2));
+    if rd2.found { print_json(cs, &rd2.value); } else { print_line(cs, pt_lit("C2 read2 none")); };
+    let rd3: PpJsonRes = pp_read(w, preg, pt_lit("nope"), None);
+    if rd3.found { print_line(cs, pt_lit("C2 read3 some")); } else { print_line(cs, pt_lit("C2 read3 none")); };
+    print_pers_list(w, cs, preg, Some(pt_lit("s1")));
+    // C4
+    let c1_cb: i64 = make_cb(w, cbs, pt_lit("c1"), 2, -1);
+    let c1_end: i64 = make_cb(w, cbs, pt_lit("c1"), 0, -1);
+    let att1: PpAttachRes = pp_attach(w, preg, pt_lit("pty_persistent_2"), 0, pt_lit("c1"), 0, false, c1_cb, c1_end);
+    if att1.ok {
+        print_attach_fields(cs, pt_lit("C4 attach"), att1.attachment);
+        let att1_idx: i64 = pp_last_attachment(w);
+        pp_attachment_activate(w, att1_idx);
+        let rz: PtBoolRes = pp_resize(w, preg, pt_lit("pty_persistent_2"), 100, 40, Some(pt_lit("c1")));
+        print_line(cs, pt_cat2(pt_lit("C4 resize="), bool_s(rz.value)));
+        settle_pers(w, preg);
+        let rz2: PtBoolRes = pp_resize(w, preg, pt_lit("pty_persistent_2"), 100, 40, Some(pt_lit("c1")));
+        print_line(cs, pt_cat2(pt_lit("C4 resize-same="), bool_s(rz2.value)));
+        let ct: PtBoolRes = pp_control(w, preg, pt_lit("pty_persistent_2"), pt_lit("o1"), 50, 20);
+        print_line(cs, pt_cat2(pt_lit("C4 control-obs="), bool_s(ct.value)));
+        let inp_o: PtBoolRes = pp_input(w, preg, pt_lit("pty_persistent_2"), pt_lit("o1"), 50, 20, pt_lit("z"));
+        print_line(cs, pt_cat2(pt_lit("C4 input-obs="), bool_s(inp_o.value)));
+        let inp: PtBoolRes = pp_input(w, preg, pt_lit("pty_persistent_2"), pt_lit("c1"), 100, 40, pt_lit("x"));
+        print_line(cs, pt_cat2(pt_lit("C4 input="), bool_s(inp.value)));
+        settle_pers(w, preg);
+        flush_events(w, cs, cbs);
+        let rn: PpJsonRes = pp_rename(w, preg, pt_lit("pty_persistent_2"), Some(pt_lit("User Title")));
+        if rn.found { print_json(cs, &rn.value); } else { print_line(cs, pt_lit("C4 rename none")); };
+        let rn2: PpJsonRes = pp_rename(w, preg, pt_lit("pty_persistent_2"), None);
+        if rn2.found { print_json(cs, &rn2.value); } else { print_line(cs, pt_lit("C4 rename2 none")); };
+        let rn3: PpJsonRes = pp_rename(w, preg, pt_lit("pty_persistent_99"), Some(pt_lit("x")));
+        print_line(cs, pt_cat2(pt_lit("C4 rename-missing="), bool_s(rn3.found)));
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_lit("C4 attach error"));
+    };
+    // C5
+    let o1_cb: i64 = make_cb(w, cbs, pt_lit("o1"), 2, -1);
+    let o1_end: i64 = make_cb(w, cbs, pt_lit("o1"), 0, -1);
+    let att_o: PpAttachRes = pp_attach(w, preg, pt_lit("pty_persistent_2"), 0, pt_lit("o1"), 1, false, o1_cb, o1_end);
+    if att_o.ok {
+        print_line(cs, pt_cat5(pt_lit("C5 second role="), pp_role_string(att_o.attachment.role), pt_lit(" gen="), pt_i64s(att_o.attachment.generation), pt_lit("")));
+        pp_attachment_activate(w, pp_last_attachment(w));
+    } else {
+        print_line(cs, pt_lit("C5 attach error"));
+    };
+    let t1_cb: i64 = make_cb(w, cbs, pt_lit("t1"), 2, -1);
+    let t1_end: i64 = make_cb(w, cbs, pt_lit("t1"), 0, -1);
+    let att_t: PpAttachRes = pp_attach(w, preg, pt_lit("pty_persistent_2"), 0, pt_lit("t1"), 0, true, t1_cb, t1_end);
+    if att_t.ok {
+        print_line(cs, pt_cat5(pt_lit("C5 takeover role="), pp_role_string(att_t.attachment.role), pt_lit(" gen="), pt_i64s(att_t.attachment.generation), pt_lit("")));
+        pp_attachment_activate(w, pp_last_attachment(w));
+    } else {
+        print_line(cs, pt_lit("C5 takeover error"));
+    };
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    pp_input(w, preg, pt_lit("pty_persistent_2"), pt_lit("t1"), 100, 40, pt_lit("y"));
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    let g5: PpJsonRes = pp_get(w, preg, pt_lit("pty_persistent_2"));
+    if g5.found { print_json(cs, &g5.value); } else { print_line(cs, pt_lit("C5 get none")); };
+    // C6
+    let c6a: PpCreateRes = pp_create(w, preg, pt_lit("s3"), pers_input(Some(pt_lit("/bin/fg")), Vec::new(), None, str_empty(), pairs0(), None, None));
+    print_line(cs, pt_cat2(pt_lit("C6 fg "), if c6a.ok { pt_lit("ok") } else { pt_lit("error") }));
+    settle_pers(w, preg);
+    let g6: PpJsonRes = pp_get(w, preg, pt_lit("pty_persistent_3"));
+    if g6.found { print_json(cs, &g6.value); } else { print_line(cs, pt_lit("C6 get none")); };
+    flush_events(w, cs, cbs);
+    let c6b: PpCreateRes = pp_create(w, preg, pt_lit("s3"), pers_input(Some(pt_lit("/bin/fgtrue")), Vec::new(), None, str_empty(), pairs0(), None, None));
+    print_line(cs, pt_cat2(pt_lit("C6 fgtrue "), if c6b.ok { pt_lit("ok") } else { pt_lit("error") }));
+    settle_pers(w, preg);
+    let g6b: PpJsonRes = pp_get(w, preg, pt_lit("pty_persistent_4"));
+    if g6b.found { print_json(cs, &g6b.value); } else { print_line(cs, pt_lit("C6 get4 none")); };
+    flush_events(w, cs, cbs);
+    // C3
+    let many_steps: Vec<PtProcStep> = Vec::new();
+    let block: i64 = 0;
+    while block < 40 {
+        let text: Str = str_empty();
+        let li: i64 = 0;
+        while li < 260 {
+            text = pt_cat5(text, pt_lit("l"), pt_i64s(block * 260 + li), pt_byte1(10), pt_lit(""));
+            li = li + 1;
+        }
+        many_steps.push(pt_step_emit(text));
+        block = block + 1;
+    }
+    many_steps.push(pt_step_exit(0));
+    script_argv(argv1(pt_lit("/bin/many")), many_steps, str_empty(), w);
+    let c3: PpCreateRes = pp_create(w, preg, pt_lit("s4"), pers_input(Some(pt_lit("/bin/many")), Vec::new(), None, str_empty(), pairs0(), None, Some(20000)));
+    print_line(cs, pt_cat2(pt_lit("C3 many "), if c3.ok { pt_lit("ok") } else { pt_lit("error") }));
+    settle_pers(w, preg);
+    let snap3: PpJsonRes = pp_snapshot(w, preg, pt_lit("pty_persistent_5"));
+    if snap3.found {
+        let text: Str = match pp_jstr(&snap3.value, "text") { Some(s) => { s }, None => { str_empty() } };
+        let lines: Vec<Str> = str_split_on_char(10, text);
+        print_line(cs, pt_cat5(pt_lit("C3 lines="), pt_i64s(len(lines)), pt_lit(" first="), lines[0], pt_cat2(pt_lit(" last="), lines[len(lines) - 1])));
+    } else {
+        print_line(cs, pt_lit("C3 snapshot none"));
+    };
+    // C7
+    pp_remove_session(w, preg, pt_lit("s3"));
+    settle_pers(w, preg);
+    print_pers_list(w, cs, preg, None);
+    flush_events(w, cs, cbs);
+    let rm7: PtBoolRes = pp_remove(w, preg, pt_lit("pty_persistent_5"));
+    print_line(cs, pt_cat2(pt_lit("C7 remove="), bool_s(rm7.value)));
+    let rm7b: PtBoolRes = pp_remove(w, preg, pt_lit("pty_persistent_5"));
+    print_line(cs, pt_cat2(pt_lit("C7 remove2="), bool_s(rm7b.value)));
+    flush_events(w, cs, cbs);
+    pp_shutdown(w, preg);
+    let after: PpJsonListRes = pp_list(w, preg, None);
+    print_line(cs, pt_cat2(pt_lit("C7 after-shutdown="), pt_i64s(len(after.items))));
+    flush_events(w, cs, cbs);
+    flush_spawn_log(w, cs, seen);
+    flush_resize_log(w, cs, seen);
+}
+
+// ---------- scenarios D: pipe local ----------
+
+fn pipe_steps_d1() -> Vec<PpPipeStep> {
+    let v: Vec<PpPipeStep> = Vec::new();
+    v.push(pp_pipe_step(pt_cat2(pt_lit("one"), pt_byte1(10)), 0, 0));
+    v.push(pp_pipe_step(str_empty(), 0, 0));
+    v.push(pp_pipe_step(pt_cat5(pt_lit("two"), pt_byte1(10), pt_lit("three"), pt_byte1(10), pt_lit("")), 1, 7));
+    return v;
+}
+
+fn scenario_d(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("D-pipe-local"));
+    let workdir: Str = pt_lit("$WORK/work");
+    let prog: Str = pt_lit("$WORK/build/oracle");
+    pt_world_exec_add(w, prog);
+    pt_world_exec_add(w, pt_lit("$WORK/bin/pipeprog"));
+    pt_world_realpath_add(w, pt_lit("$WORK/bin/pipeprog"), prog);
+    let dreg_cb: i64 = make_cb(w, cbs, pt_lit("dreg"), 0, -1);
+    let preg: i64 = pp_make_local(w, dreg_cb);
+    let d1_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d1/script.txt"), pt_lit("$WORK/pipe-d1"));
+    pp_register_pipe_script(w, prog, d1_args, pipe_steps_d1());
+    let d1: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d1_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d1/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D1 create"), d1);
+    pp_poll_pipes(w, preg);
+    print_pipes(w, cs, preg, pt_lit("D1 list error"));
+    let d1w: PpPipeRes = pp_wait_pipe(w, preg, 1);
+    print_pipe_result(cs, pt_lit("D1 wait"), d1w);
+    // D2
+    let d2a: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, Vec::new(), pt_lit("relative"), pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d2/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D2 relcwd"), d2a);
+    pt_world_fs_symlink(w, pt_lit("$WORK/work/d2link.txt"), pt_lit("$WORK/work/d1/out.txt"));
+    let d2b: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, Vec::new(), workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d2link.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D2 symlink"), d2b);
+    let d2c: PpPipeRes = pp_create_pipe(w, preg, pipe_input(pt_lit("/nope/prog"), Vec::new(), workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d2/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D2 missing"), d2c);
+    let d2_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d2/script.txt"), pt_lit("$WORK/pipe-d2"));
+    let d2_steps: Vec<PpPipeStep> = Vec::new();
+    d2_steps.push(pp_pipe_step(str_empty(), 1, 0));
+    pp_register_pipe_script(w, pt_lit("pipeprog"), d2_args, d2_steps);
+    let d2d: PpPipeRes = pp_create_pipe(w, preg, pipe_input(pt_lit("pipeprog"), d2_args, workdir, pairs1(pt_lit("PATH"), pt_lit("$WORK/bin:/usr/bin:/bin")), pt_lit("g1"), pt_lit("$WORK/work/deep/nested/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D2 path"), d2d);
+    let d2w: PpPipeRes = pp_wait_pipe(w, preg, 2);
+    print_pipe_result(cs, pt_lit("D2 wait2"), d2w);
+    scenario_d2(w, cs, cbs, seen, preg, prog, workdir);
+}
+
+fn scenario_d2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, prog: Str, workdir: Str) {
+    // D3
+    let hang_steps: Vec<PpPipeStep> = Vec::new();
+    let hi: i64 = 0;
+    while hi < 12 { hang_steps.push(pp_pipe_step(str_empty(), 0, 0)); hi = hi + 1; }
+    let d3_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d3/script.txt"), pt_lit("$WORK/pipe-d3"));
+    pp_register_pipe_script(w, prog, d3_args, hang_steps);
+    let d3: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d3_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d3/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D3 create"), d3);
+    print_pipe_unit_result(cs, pt_lit("D3 sigterm"), pp_signal_pipe(w, preg, 3, pt_lit("SIGTERM")));
+    print_pipe_result(cs, pt_lit("D3 wait"), pp_wait_pipe(w, preg, 3));
+    let d4_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d4/script.txt"), pt_lit("$WORK/pipe-d4"));
+    let hang_steps2: Vec<PpPipeStep> = Vec::new();
+    let hi2: i64 = 0;
+    while hi2 < 12 { hang_steps2.push(pp_pipe_step(str_empty(), 0, 0)); hi2 = hi2 + 1; }
+    pp_register_pipe_script(w, prog, d4_args, hang_steps2);
+    let d3b: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d4_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d4/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D3 create2"), d3b);
+    print_pipe_unit_result(cs, pt_lit("D3 sigusr1"), pp_signal_pipe(w, preg, 4, pt_lit("SIGUSR1")));
+    print_pipe_result(cs, pt_lit("D3 wait2"), pp_wait_pipe(w, preg, 4));
+    print_pipe_unit_result(cs, pt_lit("D3 sigfoo"), pp_signal_pipe(w, preg, 4, pt_lit("SIGFOO")));
+    print_pipe_unit_result(cs, pt_lit("D3 signone"), pp_signal_pipe(w, preg, 99, pt_lit("SIGTERM")));
+    // D4
+    let d5_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d5/script.txt"), pt_lit("$WORK/pipe-d5"));
+    let hang_steps3: Vec<PpPipeStep> = Vec::new();
+    let hi3: i64 = 0;
+    while hi3 < 12 { hang_steps3.push(pp_pipe_step(str_empty(), 0, 0)); hi3 = hi3 + 1; }
+    pp_register_pipe_script(w, prog, d5_args, hang_steps3);
+    let d4: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d5_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d5/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D4 create"), d4);
+    let meta_fields: Vec<JsonTField> = Vec::new();
+    meta_fields.push(pt_fld("k", pt_jstr(pt_lit("v"))));
+    print_pipe_unit_result(cs, pt_lit("D4 meta"), pp_set_pipe_metadata(w, preg, 5, JsonT::JObject(meta_fields)));
+    print_pipes(w, cs, preg, pt_lit("D4 list error"));
+    print_pipe_unit_result(cs, pt_lit("D4 meta-none"), pp_set_pipe_metadata(w, preg, 99, JsonT::JNull));
+    print_pipe_unit_result(cs, pt_lit("D4 terminate"), pp_terminate_pipe(w, preg, 5));
+    print_pipe_result(cs, pt_lit("D4 wait"), pp_wait_pipe(w, preg, 5));
+    print_pipe_unit_result(cs, pt_lit("D4 terminate-none"), pp_terminate_pipe(w, preg, 99));
+    // D5
+    let d6_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d6/script.txt"), pt_lit("$WORK/pipe-d6"));
+    let d6_steps: Vec<PpPipeStep> = Vec::new();
+    d6_steps.push(pp_pipe_step(str_empty(), 0, 0));
+    d6_steps.push(pp_pipe_step(str_empty(), 1, 3));
+    pp_register_pipe_script(w, prog, d6_args, d6_steps);
+    let d5: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d6_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d6/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D5 create"), d5);
+    pp_poll_pipes(w, preg);
+    pp_poll_pipes(w, preg);
+    print_pipes(w, cs, preg, pt_lit("D5 list error"));
+    // D6
+    let d7_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-d7/script.txt"), pt_lit("$WORK/pipe-d7"));
+    let d7_steps: Vec<PpPipeStep> = Vec::new();
+    d7_steps.push(pp_pipe_step(str_empty(), 0, 0));
+    d7_steps.push(pp_pipe_step(str_empty(), 0, 0));
+    d7_steps.push(pp_pipe_step(str_empty(), 1, 0));
+    pp_register_pipe_script(w, prog, d7_args, d7_steps);
+    let d6: PpPipeRes = pp_create_pipe(w, preg, pipe_input(prog, d7_args, workdir, pairs0(), pt_lit("g1"), pt_lit("$WORK/work/d7/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("D6 create"), d6);
+    pt_fs_remove(w, pt_lit("$WORK/work/d7/out.txt"));
+    pt_world_fs_remove_dir(w, pt_lit("$WORK/work/d7"));
+    pp_poll_pipes(w, preg);
+    print_pipes(w, cs, preg, pt_lit("D6 list error"));
+    pp_poll_pipes(w, preg);
+    pp_shutdown(w, preg);
+}
+
+// ---------- scenarios E: daemon_handle direct ----------
+
+fn jstr_of(j: JsonT) -> Str {
+    let v: JsonT = j;
+    return pt_json_to_string(&v);
+}
+
+fn req_json(op: Str, id: i64) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(pt_fld("op", pt_jstr(op)));
+    f.push(pt_fld("id", pt_jnum(id)));
+    return JsonT::JObject(f);
+}
+
+fn req_fields(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn flds1(k: Str, v: JsonT) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(JsonTField { key: k, value: v });
+    return f;
+}
+
+fn daemon_idx_for(w: &PtWorld, root: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.e7[0].b1d[0].dmn1a.daemons) {
+        if str_equal(w.e7[0].b1d[0].dmn1a.daemons[i].directory, root) || pt_starts_with(w.e7[0].b1d[0].dmn1a.daemons[i].directory, pt_cat2(root, pt_lit("/"))) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn daemon_raw_text(w: &PtWorld, cs: &CanonState, daemon: i64, conn: i64, tag: Str, text: Str) {
+    let parsed: PtJsonParse = pt_json_parse(text);
+    daemon_raw(w, cs, daemon, conn, tag, parsed.value);
+}
+
+fn daemon_raw_go(w: &PtWorld, cs: &CanonState, daemon: i64, conn: i64, tag: Str, request: JsonT) {
+    if daemon == -999999 {
+        daemon_raw(w, cs, daemon, conn, tag, request);
+        return;
+    };
+    daemon_raw(w, cs, daemon, conn, tag, request);
+}
+
+fn daemon_raw(w: &PtWorld, cs: &CanonState, daemon: i64, conn: i64, tag: Str, request: JsonT) {
+    let req: JsonT = request;
+    let res: PpHandleRes = pp_daemon_handle_inner(w, daemon, conn, &req);
+    if !res.ok {
+        print_line(cs, pt_cat3(tag, pt_lit(" exn "), pt_exn_to_string(res.exn)));
+        return;
+    };
+    if res.reply_found {
+        print_json(cs, &res.reply);
+        return;
+    };
+    print_line(cs, pt_cat2(tag, pt_lit(" closed")));
+}
+
+fn conn_new_server(w: &PtWorld, daemon: i64) -> i64 {
+    let conn: i64 = pp_conn_new(w, -1, daemon, -1);
+    w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].serve_open = true;
+    return conn;
+}
+
+fn scenario_e(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("E-daemon-handle"));
+    script_argv(argv1(pt_lit("/bin/e1")), steps4(pt_step_emit(pt_lit("e-out")), pt_step_wait_ack(), pt_step_emit(pt_lit("e-two")), pt_step_exit(9)), str_empty(), w);
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("ereg"), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_lit("$WORK/rtE")), None, true);
+    let e1: PpCreateRes = pp_create(w, preg, pt_lit("es"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("E create"), e1);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    let daemon: i64 = daemon_idx_for(w, pt_lit("$WORK/rtE"));
+    scenario_e1b(w, cs, cbs, seen, preg, daemon);
+}
+
+fn scenario_e1b(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, daemon: i64) {
+    let conn: i64 = conn_new_server(w, daemon);
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E ping"), pt_lit("{\"op\":\"ping\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E list"), pt_lit("{\"op\":\"list\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E list-pty"), pt_lit("{\"op\":\"list\",\"mode\":\"pty\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E list-pipe"), pt_lit("{\"op\":\"list\",\"mode\":\"pipe\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E list-bogus"), pt_lit("{\"op\":\"list\",\"mode\":\"bogus\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E get"), pt_lit("{\"op\":\"get\",\"id\":1}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E get99"), pt_lit("{\"op\":\"get\",\"id\":99}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E create-badcwd"), pt_lit("{\"op\":\"create_pty\",\"program\":\"/bin/e1\",\"args\":[],\"cwd\":\"$WORK/work/nope\",\"title\":\"\",\"group_id\":\"es\",\"env\":{},\"cols\":80,\"rows\":24}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E create-spawnfail"), pt_lit("{\"op\":\"create_pty\",\"program\":\"/nope/x\",\"args\":[],\"cwd\":\"$WORK/work\",\"title\":\"\",\"group_id\":\"es\",\"env\":{},\"cols\":80,\"rows\":24}"));
+    scenario_e2(w, cs, cbs, seen, preg, daemon, conn);
+}
+
+fn scenario_e2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, daemon: i64, conn: i64) {
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E pipe-relcwd"), pt_lit("{\"op\":\"create_pipe\",\"program\":\"$WORK/build/oracle\",\"args\":[],\"cwd\":\"relative\",\"env\":{},\"group_id\":\"es\",\"output_path\":\"$WORK/work/e/out.txt\"}"));
+    let epipe_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-e1/script.txt"), pt_lit("$WORK/pipe-e1"));
+    let epipe_steps: Vec<PpPipeStep> = Vec::new();
+    epipe_steps.push(pp_pipe_step(str_empty(), 0, 0));
+    epipe_steps.push(pp_pipe_step(pt_cat2(pt_lit("pipe-out"), pt_byte1(10)), 1, 4));
+    pp_register_pipe_script(w, pt_lit("$WORK/build/oracle"), epipe_args, epipe_steps);
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E pipe-create"), pt_lit("{\"op\":\"create_pipe\",\"program\":\"$WORK/build/oracle\",\"args\":[\"pipe-child\",\"$WORK/pipe-e1/script.txt\",\"$WORK/pipe-e1\"],\"cwd\":\"$WORK/work\",\"env\":{},\"group_id\":\"es\",\"output_path\":\"$WORK/work/e/out.txt\",\"metadata\":{\"m\":\"1\"}}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E resize"), pt_lit("{\"op\":\"resize\",\"id\":1,\"cols\":90,\"rows\":30}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E resize99"), pt_lit("{\"op\":\"resize\",\"id\":99}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E rename99"), pt_lit("{\"op\":\"rename\",\"id\":99,\"title\":\"x\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E rename"), pt_lit("{\"op\":\"rename\",\"id\":1,\"title\":\"E Title\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E snapshot"), pt_lit("{\"op\":\"snapshot\",\"id\":1}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E snapshot99"), pt_lit("{\"op\":\"snapshot\",\"id\":99}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E read"), pt_lit("{\"op\":\"read_rows\",\"id\":1}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E read1"), pt_lit("{\"op\":\"read_rows\",\"id\":1,\"rows\":1}"));
+    scenario_e3(w, cs, cbs, seen, preg, daemon, conn);
+}
+
+fn e_print_frame(w: &PtWorld, cs: &CanonState, conn: i64, tag: Str) {
+    let rx: Str = w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].out_rx;
+    if rx.len < 4 {
+        print_line(cs, pt_cat3(pt_lit("E "), tag, pt_lit(" closed")));
+        return;
+    };
+    let flen: i64 = (str_byte(rx, 0) << 24) | (str_byte(rx, 1) << 16) | (str_byte(rx, 2) << 8) | str_byte(rx, 3);
+    if rx.len as i64 < 4 + flen {
+        print_line(cs, pt_cat3(pt_lit("E "), tag, pt_lit(" closed")));
+        return;
+    };
+    let payload: Str = str_sub(rx, 4, flen as u64);
+    w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].out_rx = str_sub(rx, (4 + flen) as u64, rx.len - (4 + flen) as u64);
+    if payload.len >= 17 && str_byte(payload, 0) == 0 {
+        print_line(cs, pt_cat5(pt_lit("E "), tag, pt_cat2(pt_lit(" output "), pt_i64s(pp_u64_at(payload, 1))), pt_cat2(pt_lit(" "), pt_i64s(pp_u64_at(payload, 9))), pt_cat2(pt_lit(" "), escape(str_sub(payload, 17, payload.len - 17)))));
+        return;
+    };
+    print_line(cs, pt_cat3(pt_lit("E "), tag, pt_cat2(pt_lit(" "), escape(payload))));
+}
+
+fn scenario_e3(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, daemon: i64, conn: i64) {
+    let wait_conn: i64 = conn_new_server(w, daemon);
+    let wait_req: JsonT = pt_json_parse(pt_lit("{\"op\":\"wait\",\"id\":2}")).value;
+    let wait_res: PpHandleRes = pp_daemon_handle_inner(w, daemon, wait_conn, &wait_req);
+    if wait_res.reply_found {
+        print_json(cs, &wait_res.reply);
+    } else {
+        let preg_d: i64 = w.e7[0].b1d[0].dmn1a.daemons[daemon].preg;
+        pp_poll_pipes(w, preg_d);
+        pp_daemon_tick(w, daemon);
+        let rx: Str = w.r2b[0].e8[0].b1c[0].dmn1b.conns[wait_conn].out_rx;
+        if rx.len >= 4 {
+            let payload: Str = str_sub(rx, 4, rx.len - 4);
+            let parsed: PtJsonParse = pt_json_parse(payload);
+            if parsed.ok { print_json(cs, &parsed.value); } else { print_line(cs, pt_lit("E wait bad")); };
+        } else {
+            print_line(cs, pt_lit("E wait closed"));
+        };
+    };
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E wait99"), pt_lit("{\"op\":\"wait\",\"id\":99}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E wait2"), pt_lit("{\"op\":\"wait\",\"id\":2}"));
+    let sub_conn: i64 = conn_new_server(w, daemon);
+    let sub_req: JsonT = pt_json_parse(pt_lit("{\"op\":\"subscribe\",\"id\":1,\"offset\":0,\"attachment_id\":\"sub1\",\"role\":\"controller\",\"takeover\":false}")).value;
+    let sub_res: PpHandleRes = pp_daemon_handle_inner(w, daemon, sub_conn, &sub_req);
+    if sub_res.reply_found { print_json(cs, &sub_res.reply); } else {
+        let srx: Str = w.r2b[0].e8[0].b1c[0].dmn1b.conns[sub_conn].out_rx;
+        if srx.len >= 4 {
+            let sflen: i64 = (str_byte(srx, 0) << 24) | (str_byte(srx, 1) << 16) | (str_byte(srx, 2) << 8) | str_byte(srx, 3);
+            let spayload: Str = str_sub(srx, 4, sflen as u64);
+            w.r2b[0].e8[0].b1c[0].dmn1b.conns[sub_conn].out_rx = str_sub(srx, (4 + sflen) as u64, srx.len - (4 + sflen) as u64);
+            let sparsed: PtJsonParse = pt_json_parse(spayload);
+            if sparsed.ok { print_json(cs, &sparsed.value); } else { print_line(cs, pt_lit("E subscribe closed")); };
+        } else {
+            print_line(cs, pt_lit("E subscribe closed"));
+        };
+    };
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E input"), pt_lit("{\"op\":\"input\",\"id\":1,\"attachment_id\":\"sub1\",\"cols\":90,\"rows\":30,\"data_base64\":\"eA==\"}"));
+    settle_pers(w, preg);
+    e_print_frame(w, cs, sub_conn, pt_lit("frame1"));
+    e_print_frame(w, cs, sub_conn, pt_lit("frame2"));
+    scenario_e4(w, cs, cbs, seen, preg, daemon, conn);
+}
+
+fn scenario_e4(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, daemon: i64, conn: i64) {
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E bogus"), pt_lit("{\"op\":\"bogus_op\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E handoff"), pt_lit("{\"op\":\"prepare_handoff\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E signal"), pt_lit("{\"op\":\"signal\",\"id\":2,\"signal\":\"SIGTERM\"}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E metadata"), pt_lit("{\"op\":\"set_metadata\",\"id\":2,\"metadata\":{\"a\":1}}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E terminate2"), pt_lit("{\"op\":\"terminate\",\"id\":2}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E terminate1"), pt_lit("{\"op\":\"terminate\",\"id\":1}"));
+    daemon_raw_text(w, cs, daemon, conn, pt_lit("E terminate99"), pt_lit("{\"op\":\"terminate\",\"id\":99}"));
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    print_line(cs, pt_cat2(pt_lit("E service-dir $WORK/"), w.e7[0].b1d[0].dmn1a.daemons[daemon].directory));
+    pp_shutdown(w, preg);
+    settle_pers(w, preg);
+    let svc: Str = filename_concat(w.e7[0].b1d[0].dmn1a.daemons[daemon].directory, pt_lit("service.json"));
+    print_line(cs, pt_cat2(pt_lit("E after-shutdown service="), if pt_fs_exists(w, svc) { pt_lit("true") } else { pt_lit("false") }));
+}
+
+fn pp_u64_at(s: Str, off: i64) -> i64 {
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < 8 {
+        v = (v << 8) | str_byte(s, (off + i) as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+// ---------- scenarios F: serve_connection ----------
+
+fn envelope(token: Str, request: JsonT) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(pt_fld("token", pt_jstr(token)));
+    f.push(pt_fld("request", request));
+    return JsonT::JObject(f);
+}
+
+fn serve_send(w: &PtWorld, daemon: i64, conn: i64, payload: Str) {
+    let framed: Str = pp_encode_frame(payload).value;
+    w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].rx = pt_cat2(w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].rx, framed);
+    pp_daemon_serve_step(w, daemon, conn);
+}
+
+fn serve_read_reply(w: &PtWorld, cs: &CanonState, conn: i64) {
+    let rx: Str = w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].out_rx;
+    if rx.len < 4 {
+        print_line(cs, pt_lit("F closed"));
+        return;
+    };
+    let flen: i64 = (str_byte(rx, 0) << 24) | (str_byte(rx, 1) << 16) | (str_byte(rx, 2) << 8) | str_byte(rx, 3);
+    if rx.len as i64 < 4 + flen {
+        print_line(cs, pt_lit("F closed"));
+        return;
+    };
+    let payload: Str = str_sub(rx, 4, flen as u64);
+    w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].out_rx = str_sub(rx, (4 + flen) as u64, rx.len - (4 + flen) as u64);
+    let parsed: PtJsonParse = pt_json_parse(payload);
+    if parsed.ok { print_json(cs, &parsed.value); } else { print_line(cs, pt_lit("F bad")); };
+}
+
+fn scenario_f(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("F-serve"));
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("freg"), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_lit("$WORK/rtF")), None, true);
+    let f1: PpCreateRes = pp_create(w, preg, pt_lit("fs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_line(cs, pt_cat2(pt_lit("F create "), if f1.ok { pt_lit("ok") } else { pt_lit("error") }));
+    settle_pers(w, preg);
+    let fg1: PpJsonRes = pp_get(w, preg, pt_lit("pty_persistent_1"));
+    if fg1.found { print_json(cs, &fg1.value); } else { print_line(cs, pt_lit("F get none")); };
+    let daemon: i64 = daemon_idx_for(w, pt_lit("$WORK/rtF"));
+    let token: Str = w.e7[0].b1d[0].dmn1a.daemons[daemon].token;
+    let instance: Str = w.e7[0].b1d[0].dmn1a.daemons[daemon].instance_id;
+    // bad token
+    let c1: i64 = conn_new_server(w, daemon);
+    serve_send(w, daemon, c1, pt_lit("{\"token\":\"wrong-token\",\"request\":{\"op\":\"ping\"}}"));
+    serve_read_reply(w, cs, c1);
+    print_line(cs, pt_cat2(pt_lit("F badtoken "), if w.r2b[0].e8[0].b1c[0].dmn1b.conns[c1].serve_open { pt_lit("open") } else { pt_lit("closed") }));
+    // bad json
+    let c2: i64 = conn_new_server(w, daemon);
+    serve_send(w, daemon, c2, pt_lit("not json"));
+    serve_read_reply(w, cs, c2);
+    // missing request
+    let c3: i64 = conn_new_server(w, daemon);
+    serve_send(w, daemon, c3, pt_cat3(pt_lit("{\"token\":\""), token, pt_lit("\"}")));
+    serve_read_reply(w, cs, c3);
+    // own wrong instance
+    let c4: i64 = conn_new_server(w, daemon);
+    serve_send(w, daemon, c4, pt_cat3(pt_lit("{\"token\":\""), token, pt_lit("\",\"request\":{\"op\":\"own\",\"instance_id\":\"wrong-instance\"}}")));
+    serve_read_reply(w, cs, c4);
+    // own without ticket
+    let c5: i64 = conn_new_server(w, daemon);
+    serve_send(w, daemon, c5, pt_cat5(pt_lit("{\"token\":\""), token, pt_lit("\",\"request\":{\"op\":\"own\",\"instance_id\":\""), instance, pt_lit("\"}}")));
+    serve_read_reply(w, cs, c5);
+    scenario_f2(w, cs, cbs, seen, preg, daemon, token, instance);
+}
+
+fn scenario_f2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64, daemon: i64, token: Str, instance: Str) {
+    let ho: PpJsonRes = pp_handoff(w, preg);
+    if ho.found {
+        let ticket: Str = match pp_jstr(&ho.value, "ticket") { Some(s) => { s }, None => { str_empty() } };
+        let expires_set: bool = match pp_jint(&ho.value, "expiresAt") { Some(_) => { true }, None => { false } };
+        print_line(cs, pt_cat5(pt_lit("F handoff ticket="), ticket, pt_lit(" expires="), if expires_set { pt_lit("set") } else { pt_lit("unset") }, pt_lit("")));
+        let c7: i64 = conn_new_server(w, daemon);
+        serve_send(w, daemon, c7, pt_cat5(pt_cat5(pt_lit("{\"token\":\""), token, pt_lit("\",\"request\":{\"op\":\"own\",\"instance_id\":\""), instance, pt_lit("\",\"ticket\":\"")), ticket, pt_lit("\"}}"), pt_lit(""), pt_lit("")));
+        serve_read_reply(w, cs, c7);
+        serve_send(w, daemon, c7, pt_cat3(pt_lit("{\"token\":\""), token, pt_lit("\",\"request\":{\"op\":\"ping\"}}")));
+        serve_read_reply(w, cs, c7);
+        w.r2b[0].e8[0].b1c[0].dmn1b.conns[c7].peer_closed = true;
+        pp_daemon_serve_step(w, daemon, c7);
+    } else {
+        print_line(cs, pt_lit("F handoff none"));
+    };
+    settle_pers(w, preg);
+    let svc: Str = filename_concat(w.e7[0].b1d[0].dmn1a.daemons[daemon].directory, pt_lit("service.json"));
+    print_line(cs, pt_cat2(pt_lit("F service-after-owner-loss="), bool_s(pt_fs_exists(w, svc))));
+    settle_pers(w, preg);
+    print_line(cs, pt_cat2(pt_lit("F service-settled="), bool_s(pt_fs_exists(w, svc))));
+    // oversized frame header
+    let preg2_cb: i64 = make_cb(w, cbs, pt_lit("freg2"), 0, -1);
+    let preg2: i64 = pp_make(w, preg2_cb, Some(pt_lit("$WORK/rtF")), None, true);
+    let f2: PpCreateRes = pp_create(w, preg2, pt_lit("fs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_line(cs, pt_cat2(pt_lit("F create2 "), if f2.ok { pt_lit("ok") } else { pt_lit("error") }));
+    settle_pers(w, preg2);
+    let fg2: PpJsonRes = pp_get(w, preg2, pt_lit("pty_persistent_1"));
+    if fg2.found { print_json(cs, &fg2.value); } else { print_line(cs, pt_lit("F get2 none")); };
+    let daemon2: i64 = daemon_idx_for(w, pt_lit("$WORK/rtF"));
+    let c8: i64 = conn_new_server(w, daemon2);
+    let big_header: Str = pt_cat5(pt_byte1(1), pt_byte1(0), pt_byte1(0), pt_byte1(1), pt_lit(""));
+    w.r2b[0].e8[0].b1c[0].dmn1b.conns[c8].rx = big_header;
+    pp_daemon_serve_step(w, daemon2, c8);
+    print_line(cs, pt_cat2(pt_lit("F bigframe "), if w.r2b[0].e8[0].b1c[0].dmn1b.conns[c8].serve_open { pt_lit("open") } else { pt_lit("closed") }));
+    pp_shutdown(w, preg2);
+    settle_pers(w, preg2);
+    flush_events(w, cs, cbs);
+}
+
+// ---------- scenarios G: transport ----------
+
+fn handoff_json(directory: Str, instance: Str, ticket: Str, expires: i64) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(pt_fld("directory", pt_jstr(directory)));
+    f.push(pt_fld("instanceID", pt_jstr(instance)));
+    f.push(pt_fld("ticket", pt_jstr(ticket)));
+    f.push(pt_fld("expiresAt", pt_jnum(expires)));
+    return JsonT::JObject(f);
+}
+
+fn frame_of(payload: Str) -> Str {
+    return pp_encode_frame(payload).value;
+}
+
+fn daemon_error_str(exn: PtExn) -> Str {
+    if exn.kind == 1 {
+        if exn.has_num {
+            return pt_cat5(pt_lit("Daemon_error("), exn.s1, pt_lit(", "), exn.s2, pt_cat3(pt_lit(", pid="), pt_i64s(exn.num), pt_lit(")")));
+        };
+        return pt_cat5(pt_lit("Daemon_error("), exn.s1, pt_lit(", "), exn.s2, pt_lit(")"));
+    };
+    return pt_exn_to_string(exn);
+}
+
+fn g_service_text(tag: Str, protocol: i64) -> Str {
+    return pt_cat5(pt_lit("{\"instance_id\":\"inst-1\",\"pid\":4242,\"protocol\":"), pt_i64s(protocol), pt_lit(",\"socket\":\"$WORK/rtG-"), tag, pt_lit("/socket\",\"token\":\"tok-1\",\"features\":[\"f1\",3]}"));
+}
+
+fn raw_case(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, tag: Str, service_text: Str, replies: Vec<Str>, on_connect: Str, close_on_connect: bool, close_after: bool) {
+    let root: Str = pt_cat2(pt_lit("$WORK/rtG-"), tag);
+    let dir: Str = filename_concat(root, pt_lit("11111111-2222-4333-8444-555555555555"));
+    pt_world_fs_dir(w, root);
+    pt_world_fs_dir(w, dir);
+    pt_world_fs_file(w, filename_concat(dir, pt_lit("service.json")), service_text);
+    pp_register_raw_ep(w, PpRawEp { path: filename_concat(dir, pt_lit("socket")), on_connect: on_connect, close_on_connect: close_on_connect, replies: replies, close_after_replies: close_after });
+    let cb: i64 = make_cb(w, cbs, pt_cat2(pt_lit("g"), tag), 0, -1);
+    let preg: i64 = pp_make(w, cb, Some(root), Some(handoff_json(dir, pt_lit("inst-1"), pt_lit("tkt"), w.clock_ms + 60000)), true);
+    let r: PpJsonListRes = pp_list(w, preg, None);
+    print_line(cs, pt_cat5(pt_lit("G "), tag, pt_lit(" list="), pt_i64s(len(r.items)), pt_lit("")));
+    pp_shutdown(w, preg);
+}
+
+fn g_pong(instance: Str) -> Str {
+    return pt_cat3(pt_lit("{\"type\":\"pong\",\"instance_id\":\""), instance, pt_lit("\",\"pid\":4242,\"protocol\":9,\"features\":[]}"));
+}
+
+fn spawn_case(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, tag: Str, script: PpDaemonScript) {
+    let binary: Str = pt_cat2(pt_lit("$WORK/bin/fake-"), tag);
+    pt_world_exec_add(w, binary);
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), binary);
+    pp_register_daemon_script(w, script);
+    let preg_cb: i64 = make_cb(w, cbs, pt_cat2(pt_lit("gs"), tag), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_cat2(pt_lit("$WORK/rtGS-"), tag)), None, true);
+    let r: PpCreateRes = pp_create(w, preg, pt_lit("gs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_cat2(pt_lit("G spawn "), tag), r);
+    settle_pers(w, preg);
+    print_pers_list(w, cs, preg, None);
+    pp_shutdown(w, preg);
+    settle_pers(w, preg);
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), str_empty());
+}
+
+fn scenario_g(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("G-transport"));
+    let pong: Str = frame_of(g_pong(pt_lit("inst-1")));
+    raw_case(w, cs, cbs, pt_lit("badjson"), pt_lit("not json"), Vec::new(), str_empty(), false, false);
+    raw_case(w, cs, cbs, pt_lit("missing"), pt_lit("{\"instance_id\":\"inst-1\"}"), Vec::new(), str_empty(), false, false);
+    raw_case(w, cs, cbs, pt_lit("proto8"), g_service_text(pt_lit("proto8"), 8), Vec::new(), str_empty(), false, false);
+    let mismatch: Vec<Str> = Vec::new();
+    mismatch.push(frame_of(g_pong(pt_lit("other"))));
+    raw_case(w, cs, cbs, pt_lit("pingmismatch"), g_service_text(pt_lit("pingmismatch"), 9), mismatch, str_empty(), false, true);
+    raw_case(w, cs, cbs, pt_lit("pingclose"), g_service_text(pt_lit("pingclose"), 9), Vec::new(), str_empty(), true, false);
+    let trunc: Str = pt_cat5(pt_byte1(0), pt_byte1(0), pt_byte1(0), pt_byte1(16), pt_lit("abc"));
+    raw_case(w, cs, cbs, pt_lit("pingtrunc"), g_service_text(pt_lit("pingtrunc"), 9), Vec::new(), trunc, true, false);
+    let big_header: Str = pt_cat5(pt_byte1(1), pt_byte1(0), pt_byte1(0), pt_byte1(1), pt_lit(""));
+    raw_case(w, cs, cbs, pt_lit("pingbig"), g_service_text(pt_lit("pingbig"), 9), Vec::new(), big_header, true, false);
+    let pingbad: Vec<Str> = Vec::new();
+    pingbad.push(frame_of(pt_lit("garbage")));
+    raw_case(w, cs, cbs, pt_lit("pingbadjson"), g_service_text(pt_lit("pingbadjson"), 9), pingbad, str_empty(), false, true);
+    scenario_g1b(w, cs, cbs, seen, pong);
+}
+
+fn scenario_g1b(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, pong: Str) {
+    let ownnope: Vec<Str> = Vec::new();
+    ownnope.push(pong);
+    ownnope.push(frame_of(pt_lit("{\"type\":\"nope\"}")));
+    raw_case(w, cs, cbs, pt_lit("ownnope"), g_service_text(pt_lit("ownnope"), 9), ownnope, str_empty(), false, true);
+    let ownauth: Vec<Str> = Vec::new();
+    ownauth.push(pong);
+    ownauth.push(frame_of(pt_lit("{\"type\":\"error\",\"message\":\"authentication failed\"}")));
+    raw_case(w, cs, cbs, pt_lit("ownauth"), g_service_text(pt_lit("ownauth"), 9), ownauth, str_empty(), false, true);
+    let ownok: Vec<Str> = Vec::new();
+    ownok.push(pong);
+    ownok.push(frame_of(pt_lit("{\"type\":\"owned\"}")));
+    raw_case(w, cs, cbs, pt_lit("ownok"), g_service_text(pt_lit("ownok"), 9), ownok, str_empty(), false, false);
+    scenario_g2(w, cs, cbs, seen);
+}
+
+fn scenario_g2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    let proto8_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-proto8"));
+    proto8_script.service_json = pt_lit("{\"instance_id\":\"%INSTANCE%\",\"pid\":%PID%,\"protocol\":8,\"socket\":\"%SOCKET%\",\"token\":\"%TOKEN%\",\"features\":[]}");
+    spawn_case(w, cs, cbs, seen, pt_lit("proto8"), proto8_script);
+    let badjson_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-badjson"));
+    badjson_script.service_json = pt_lit("not json");
+    spawn_case(w, cs, cbs, seen, pt_lit("badjson"), badjson_script);
+    let missing_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-missing"));
+    missing_script.service_json = pt_lit("{\"instance_id\":\"x\"}");
+    spawn_case(w, cs, cbs, seen, pt_lit("missing"), missing_script);
+    let exitfast_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-exitfast"));
+    exitfast_script.kind = 3;
+    spawn_case(w, cs, cbs, seen, pt_lit("exitfast"), exitfast_script);
+    scenario_g2b(w, cs, cbs, seen);
+}
+
+fn scenario_g2b(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    let mismatch_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-pingmismatch"));
+    mismatch_script.fake_ops.push(PpFakeOp { op: pt_lit("ping"), mode: 0, reply: g_pong(pt_lit("other")), frames: str_empty(), frames_count: 0 });
+    spawn_case(w, cs, cbs, seen, pt_lit("pingmismatch"), mismatch_script);
+    let fakecreate_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-fakecreate"));
+    fakecreate_script.fake_processes.push(pt_lit("{\"id\":5,\"mode\":\"pty\",\"group_id\":\"gs\",\"cwd\":\"/x\",\"program\":\"/bin/fake\",\"pid\":424242,\"lifecycle\":\"running\",\"size\":{\"cols\":80,\"rows\":24},\"title\":\"Fake\",\"foreground_process\":null,\"metadata\":null}"));
+    fakecreate_script.fake_processes.push(pt_lit("{\"id\":6,\"mode\":\"pipe\",\"group_id\":\"gs\",\"cwd\":\"/x\",\"program\":\"/bin/fakepipe\",\"pid\":424242,\"lifecycle\":\"running\",\"size\":{\"cols\":80,\"rows\":24},\"title\":\"\",\"foreground_process\":null,\"metadata\":null}"));
+    spawn_case(w, cs, cbs, seen, pt_lit("fakecreate"), fakecreate_script);
+    let ignore_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-shutdownignore"));
+    ignore_script.fake_ignore_shutdown = true;
+    ignore_script.fake_ops.push(PpFakeOp { op: pt_lit("create_pty"), mode: 0, reply: pt_lit("{\"type\":\"created\",\"process\":{\"id\":1,\"mode\":\"pty\",\"group_id\":\"gs1\",\"cwd\":\"$WORK/work\",\"program\":\"/bin/epers\",\"pid\":424242,\"lifecycle\":\"running\",\"size\":{\"cols\":80,\"rows\":24},\"title\":\"Fake\",\"foreground_process\":null,\"metadata\":null}}"), frames: str_empty(), frames_count: 0 });
+    spawn_case(w, cs, cbs, seen, pt_lit("shutdownignore"), ignore_script);
+    scenario_g3(w, cs, cbs, seen);
+}
+
+fn scenario_g3(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), pt_lit("/nonexistent/opencode-pty"));
+    let sf_cb: i64 = make_cb(w, cbs, pt_lit("gfail"), 0, -1);
+    let sf_preg: i64 = pp_make(w, sf_cb, Some(pt_lit("$WORK/rtGS-spawnfail")), None, true);
+    let sf_r: PpCreateRes = pp_create(w, sf_preg, pt_lit("gs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("G spawnfail"), sf_r);
+    let sf_pipe: PpPipeRes = pp_create_pipe(w, sf_preg, pipe_input(pt_lit("/bin/e1"), Vec::new(), pt_lit("$WORK/work"), pairs0(), pt_lit("gs"), pt_lit("$WORK/work/g/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("G spawnfail-pipe"), sf_pipe);
+    pp_shutdown(w, sf_preg);
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), str_empty());
+    pt_world_exec_add(w, pt_lit("$WORK/bin/opencode-pty"));
+    let path_script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/opencode-pty"));
+    path_script.comm = pt_lit("oracle");
+    pp_register_daemon_script(w, path_script);
+    pt_world_env_set(w, pt_lit("PATH"), pt_lit("$WORK/bin:/usr/bin:/bin"));
+    let path_cb: i64 = make_cb(w, cbs, pt_lit("gpath"), 0, -1);
+    let path_preg: i64 = pp_make(w, path_cb, Some(pt_lit("$WORK/rtGS-path")), None, true);
+    let path_r: PpCreateRes = pp_create(w, path_preg, pt_lit("gs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("G path"), path_r);
+    settle_pers(w, path_preg);
+    pp_shutdown(w, path_preg);
+    settle_pers(w, path_preg);
+    pt_world_env_set(w, pt_lit("PATH"), pt_lit("/usr/bin:/bin"));
+    flush_events(w, cs, cbs);
+}
+
+// ---------- scenarios H: daemon-backed ----------
+
+fn scenario_h(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("H-daemon-backed"));
+    let hsteps: Vec<PtProcStep> = Vec::new();
+    hsteps.push(pt_step_emit(pt_lit("h-out")));
+    hsteps.push(pt_step_wait_ack());
+    hsteps.push(pt_step_fg(pt_lit("/usr/bin/sleep")));
+    hsteps.push(pt_step_emit(pt_cat5(pt_byte1(27), pt_lit("]2;H Title"), pt_byte1(7), pt_lit(""), pt_lit(""))));
+    hsteps.push(pt_step_wait_ack());
+    hsteps.push(pt_step_exit(11));
+    script_argv(argv1(pt_lit("/bin/h1")), hsteps, str_empty(), w);
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("hreg"), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_lit("$WORK/rtH")), None, true);
+    let h1: PpCreateRes = pp_create(w, preg, pt_lit("hs"), pers_input(Some(pt_lit("/bin/h1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("H create"), h1);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    scenario_h2(w, cs, cbs, seen, preg);
+}
+
+fn scenario_h2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64) {
+    let att_cb: i64 = make_cb(w, cbs, pt_lit("h1"), 2, -1);
+    let att: PpAttachRes = pp_attach(w, preg, pt_lit("pty_persistent_1"), 0, pt_lit("h1"), 0, false, att_cb, att_cb);
+    if !att.ok {
+        print_line(cs, pt_lit("H attach error"));
+        scenario_h3(w, cs, cbs, seen, preg);
+        return;
+    };
+    let a: PpAttachment = att.attachment;
+    print_line(cs, pt_cat5(pt_cat5(pt_lit("H attach role="), pp_role_string(a.role), pt_lit(" gen="), pt_i64s(a.generation), pt_lit("")), pt_cat3(pt_lit(" req="), pt_i64s(a.replay_requested), pt_lit("")), pt_cat3(pt_lit(" avail="), pt_i64s(a.replay_available), pt_lit("")), pt_cat3(pt_lit(" end="), pt_i64s(a.replay_end), pt_lit("")), pt_cat3(pt_lit(" trunc="), bool_s(a.replay_truncated), pt_cat2(pt_lit(" replay="), escape(a.replay_data)))));
+    let ainfo: JsonT = pp_attachment_info(&a);
+    print_json(cs, &ainfo);
+    let att_idx: i64 = pp_last_attachment(w);
+    pp_attachment_activate(w, att_idx);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    print_line(cs, pt_cat2(pt_lit("H resize="), bool_s(pp_resize(w, preg, pt_lit("pty_persistent_1"), 120, 50, Some(pt_lit("h1"))).value)));
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    print_line(cs, pt_cat2(pt_lit("H input="), bool_s(pp_input(w, preg, pt_lit("pty_persistent_1"), pt_lit("h1"), 120, 50, pt_lit("x")).value)));
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    let snap: PpJsonRes = pp_snapshot(w, preg, pt_lit("pty_persistent_1"));
+    if snap.found { print_json(cs, &snap.value); } else { print_line(cs, pt_lit("H snapshot none")); };
+    let rd: PpJsonRes = pp_read(w, preg, pt_lit("hs"), None);
+    if rd.found { print_json(cs, &rd.value); } else { print_line(cs, pt_lit("H read none")); };
+    print_line(cs, pt_cat2(pt_lit("H input2="), bool_s(pp_input(w, preg, pt_lit("pty_persistent_1"), pt_lit("h1"), 120, 50, pt_lit("y")).value)));
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    let lst: PpJsonListRes = pp_list(w, preg, None);
+    print_line(cs, pt_cat2(pt_lit("H list="), pt_i64s(len(lst.items))));
+    scenario_h3(w, cs, cbs, seen, preg);
+}
+
+fn scenario_h3(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg: i64) {
+    let hpipe_args: Vec<Str> = argv3(pt_lit("pipe-child"), pt_lit("$WORK/pipe-h1/script.txt"), pt_lit("$WORK/pipe-h1"));
+    let hpipe_steps: Vec<PpPipeStep> = Vec::new();
+    hpipe_steps.push(pp_pipe_step(pt_cat2(pt_lit("hp-out"), pt_byte1(10)), 0, 0));
+    hpipe_steps.push(pp_pipe_step(str_empty(), 1, 6));
+    pp_register_pipe_script(w, pt_lit("$WORK/build/oracle"), hpipe_args, hpipe_steps);
+    let hp: PpPipeRes = pp_create_pipe(w, preg, pipe_input(pt_lit("$WORK/build/oracle"), hpipe_args, pt_lit("$WORK/work"), pairs0(), pt_lit("hs"), pt_lit("$WORK/work/h/out.txt"), JsonT::JObject(Vec::new())));
+    print_pipe_result(cs, pt_lit("H pipe-create"), hp);
+    let meta_fields: Vec<JsonTField> = Vec::new();
+    meta_fields.push(pt_fld("k", pt_jstr(pt_lit("v"))));
+    print_pipe_unit_result(cs, pt_lit("H pipe-meta"), pp_set_pipe_metadata(w, preg, 2, JsonT::JObject(meta_fields)));
+    print_pipe_unit_result(cs, pt_lit("H pipe-sigfoo"), pp_signal_pipe(w, preg, 2, pt_lit("SIGFOO")));
+    let daemon: i64 = daemon_idx_for(w, pt_lit("$WORK/rtH"));
+    let preg_d: i64 = w.e7[0].b1d[0].dmn1a.daemons[daemon].preg;
+    pp_poll_pipes(w, preg_d);
+    pp_poll_pipes(w, preg_d);
+    print_pipe_result(cs, pt_lit("H pipe-wait"), pp_wait_pipe(w, preg, 2));
+    print_pipes(w, cs, preg, pt_lit("H pipes error"));
+    print_line(cs, pt_cat2(pt_lit("H resize-missing="), bool_s(pp_resize(w, preg, pt_lit("pty_persistent_99"), 80, 24, None).value)));
+    print_line(cs, pt_cat2(pt_lit("H get-missing="), bool_s(pp_get(w, preg, pt_lit("pty_persistent_99")).found)));
+    print_line(cs, pt_cat2(pt_lit("H get-badid="), bool_s(pp_get(w, preg, pt_lit("bogus")).found)));
+    print_line(cs, pt_cat2(pt_lit("H snapshot-missing="), bool_s(pp_snapshot(w, preg, pt_lit("pty_persistent_99")).found)));
+    print_line(cs, pt_cat2(pt_lit("H rename-missing="), bool_s(pp_rename(w, preg, pt_lit("pty_persistent_99"), Some(pt_lit("x"))).found)));
+    print_line(cs, pt_cat2(pt_lit("H remove-missing="), bool_s(pp_remove(w, preg, pt_lit("pty_persistent_99")).value)));
+    let hx_cb: i64 = make_cb(w, cbs, pt_lit("hx"), 2, -1);
+    let hx: PpAttachRes = pp_attach(w, preg, pt_lit("pty_persistent_99"), 0, pt_lit("hx"), 1, false, hx_cb, hx_cb);
+    if hx.ok { print_line(cs, pt_lit("H attach-missing other")); } else { print_line(cs, pt_lit("H attach-missing not_found")); };
+    pp_shutdown(w, preg);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    scenario_h4(w, cs, cbs, seen);
+}
+
+fn scenario_h4(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    let big: Str = pt_cat5(pt_byte1(0), pt_make_str(7, 0), pt_byte1(64), pt_make_str(7, 0), pt_cat2(pt_byte1(5), pt_lit("abc")));
+    let frames: Vec<Str> = Vec::new();
+    frames.push(big);
+    frames.push(pt_lit("{\"type\":\"resized\",\"cols\":90,\"rows\":30,\"generation\":4,\"checkpoint_base64\":\"Y2hr\"}"));
+    frames.push(pt_lit("{\"type\":\"controller_changed\",\"attachment_id\":\"other\",\"generation\":5}"));
+    frames.push(pt_lit("{\"type\":\"title_changed\",\"title\":\"New Title\"}"));
+    frames.push(pt_lit("{\"type\":\"foreground_process_changed\",\"process\":\"sleep\\n\"}"));
+    frames.push(pt_lit("{\"type\":\"exited\",\"exit_code\":42,\"final_offset\":5}"));
+    let script: PpDaemonScript = pp_daemon_script_blank(pt_lit("$WORK/bin/fake-subscribe"));
+    script.fake_ops.push(PpFakeOp { op: pt_lit("subscribe"), mode: 1, reply: pt_lit("{\"type\":\"attached\",\"process\":{\"id\":1,\"mode\":\"pty\",\"group_id\":\"hs\",\"cwd\":\"$WORK/work\",\"program\":\"/bin/h1\",\"pid\":424242,\"lifecycle\":\"running\",\"size\":{\"cols\":80,\"rows\":24},\"title\":\"F\",\"foreground_process\":null,\"metadata\":null},\"role\":\"controller\",\"generation\":3,\"requested_offset\":0,\"available_offset\":0,\"end_offset\":5,\"truncated\":false,\"replay_base64\":\"cmVwbGF5IQ==\"}"), frames: pp_frames_encode(frames), frames_count: 6 });
+    pt_world_exec_add(w, pt_lit("$WORK/bin/fake-subscribe"));
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), pt_lit("$WORK/bin/fake-subscribe"));
+    pp_register_daemon_script(w, script);
+    let preg2_cb: i64 = make_cb(w, cbs, pt_lit("hreg2"), 0, -1);
+    let preg2: i64 = pp_make(w, preg2_cb, Some(pt_lit("$WORK/rtH2")), None, true);
+    let fc: PpCreateRes = pp_create(w, preg2, pt_lit("hs"), pers_input(Some(pt_lit("/bin/h1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("H fake-create"), fc);
+    settle_pers(w, preg2);
+    let hf_cb: i64 = make_cb(w, cbs, pt_lit("hf"), 2, -1);
+    let att: PpAttachRes = pp_attach(w, preg2, pt_lit("pty_persistent_1"), 0, pt_lit("hf"), 0, false, hf_cb, hf_cb);
+    if att.ok {
+        let a: PpAttachment = att.attachment;
+        print_line(cs, pt_cat5(pt_cat5(pt_lit("H fake-attach role="), pp_role_string(a.role), pt_lit(" gen="), pt_i64s(a.generation), pt_lit("")), pt_cat3(pt_lit(" req="), pt_i64s(a.replay_requested), pt_lit("")), pt_cat3(pt_lit(" avail="), pt_i64s(a.replay_available), pt_lit("")), pt_cat3(pt_lit(" end="), pt_i64s(a.replay_end), pt_lit("")), pt_cat3(pt_lit(" trunc="), bool_s(a.replay_truncated), pt_cat2(pt_lit(" replay="), escape(a.replay_data)))));
+        pp_attachment_activate(w, pp_last_attachment(w));
+        settle_pers(w, preg2);
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_lit("H fake-attach error"));
+    };
+    pp_shutdown(w, preg2);
+    settle_pers(w, preg2);
+    pt_world_env_set(w, pt_lit("OPENCODE_PTY_BIN"), str_empty());
+    flush_events(w, cs, cbs);
+}
+
+// ---------- scenarios I: handoff ----------
+
+fn scenario_i(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("I-handoff"));
+    script_argv(argv1(pt_lit("/bin/i1")), steps3(pt_step_emit(pt_lit("i-out")), pt_step_wait_ack(), pt_step_exit(0)), str_empty(), w);
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("ireg"), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_lit("$WORK/rtI")), None, true);
+    let i1: PpCreateRes = pp_create(w, preg, pt_lit("is"), pers_input(Some(pt_lit("/bin/i1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("I create"), i1);
+    settle_pers(w, preg);
+    let ho: PpJsonRes = pp_handoff(w, preg);
+    if !ho.found {
+        print_line(cs, pt_lit("I handoff none"));
+        return;
+    };
+    print_line(cs, pt_cat2(pt_lit("I handoff prepared="), bool_s(pp_handoff_prepared(w, preg))));
+    print_json(cs, &ho.value);
+    let ho_json: JsonT = json_t_clone(&ho.value);
+    pp_detach_daemon(w, preg);
+    let preg2_cb: i64 = make_cb(w, cbs, pt_lit("ireg2"), 0, -1);
+    let preg2: i64 = pp_make(w, preg2_cb, Some(pt_lit("$WORK/rtI")), Some(ho_json), true);
+    settle_pers(w, preg2);
+    print_pers_list(w, cs, preg2, None);
+    scenario_i2(w, cs, cbs, seen, preg2);
+}
+
+fn scenario_i2(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg2: i64) {
+    let att_cb: i64 = make_cb(w, cbs, pt_lit("i1"), 2, -1);
+    let att: PpAttachRes = pp_attach(w, preg2, pt_lit("pty_persistent_1"), 0, pt_lit("i1"), 0, false, att_cb, att_cb);
+    if att.ok {
+        print_line(cs, pt_cat5(pt_lit("I attach replay="), escape(att.attachment.replay_data), pt_lit(" end="), pt_i64s(att.attachment.replay_end), pt_lit("")));
+        pp_attachment_activate(w, pp_last_attachment(w));
+        pp_input(w, preg2, pt_lit("pty_persistent_1"), pt_lit("i1"), 80, 24, pt_lit("x"));
+        settle_pers(w, preg2);
+        flush_events(w, cs, cbs);
+    } else {
+        print_line(cs, pt_lit("I attach error"));
+    };
+    let preg3_cb: i64 = make_cb(w, cbs, pt_lit("ireg3"), 0, -1);
+    let preg3: i64 = pp_make(w, preg3_cb, Some(pt_lit("$WORK/rtI")), Some(handoff_json(pt_lit("$WORK/rtI/x"), pt_lit("inst"), pt_lit("tkt"), 1)), true);
+    let lst3: PpJsonListRes = pp_list(w, preg3, None);
+    print_line(cs, pt_cat2(pt_lit("I expired list="), pt_i64s(len(lst3.items))));
+    let ec: PpCreateRes = pp_create(w, preg3, pt_lit("is"), pers_input(Some(pt_lit("/bin/i1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("I expired-create"), ec);
+    settle_pers(w, preg3);
+    scenario_i3(w, cs, cbs, seen, preg2, preg3);
+}
+
+fn scenario_i3(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen, preg2: i64, preg3: i64) {
+    let ho2: PpJsonRes = pp_handoff(w, preg3);
+    let ho2_dir: Str = match pp_jstr(&ho2.value, "directory") { Some(s) => { s }, None => { str_empty() } };
+    let ho2_tkt: Str = match pp_jstr(&ho2.value, "ticket") { Some(s) => { s }, None => { str_empty() } };
+    let ho2_exp: i64 = match pp_jint(&ho2.value, "expiresAt") { Some(n) => { n }, None => { 0 } };
+    pp_detach_daemon(w, preg3);
+    let preg4_cb: i64 = make_cb(w, cbs, pt_lit("ireg4"), 0, -1);
+    let preg4: i64 = pp_make(w, preg4_cb, Some(pt_lit("$WORK/rtI")), Some(handoff_json(ho2_dir, pt_lit("changed-instance"), ho2_tkt, ho2_exp)), true);
+    let lst4: PpJsonListRes = pp_list(w, preg4, None);
+    print_line(cs, pt_cat2(pt_lit("I changed list="), pt_i64s(len(lst4.items))));
+    let ho3: PpJsonRes = pp_handoff(w, preg2);
+    let ho3_dir: Str = match pp_jstr(&ho3.value, "directory") { Some(s) => { s }, None => { str_empty() } };
+    let ho3_inst: Str = match pp_jstr(&ho3.value, "instanceID") { Some(s) => { s }, None => { str_empty() } };
+    let ho3_exp: i64 = match pp_jint(&ho3.value, "expiresAt") { Some(n) => { n }, None => { 0 } };
+    pp_detach_daemon(w, preg2);
+    pt_settle(w);
+    let preg5_cb: i64 = make_cb(w, cbs, pt_lit("ireg5"), 0, -1);
+    let preg5: i64 = pp_make(w, preg5_cb, Some(pt_lit("$WORK/rtI")), Some(handoff_json(ho3_dir, ho3_inst, pt_lit("wrong-ticket"), ho3_exp)), true);
+    let lst5: PpJsonListRes = pp_list(w, preg5, None);
+    print_line(cs, pt_cat2(pt_lit("I wrongticket list="), pt_i64s(len(lst5.items))));
+    let ho5: PpJsonRes = pp_handoff(w, preg5);
+    print_line(cs, pt_cat2(pt_lit("I handoff-detached="), bool_s(ho5.found)));
+    pp_shutdown(w, preg4);
+    pp_shutdown(w, preg5);
+    settle_pers(w, preg4);
+    flush_events(w, cs, cbs);
+}
+
+// ---------- scenarios J: daemon_main ----------
+
+fn scenario_j(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    section(pt_lit("J-daemon-main"));
+    print_line(cs, pt_cat2(pt_lit("J empty="), pt_i64s(pp_daemon_main(w, Vec::new()).value)));
+    print_line(cs, pt_cat2(pt_lit("J daemon-only="), pt_i64s(pp_daemon_main(w, argv1(pt_lit("daemon"))).value)));
+    print_line(cs, pt_cat2(pt_lit("J root-only="), pt_i64s(pp_daemon_main(w, argv3(pt_lit("daemon"), pt_lit("--runtime-dir"), pt_lit("$WORK"))).value)));
+    print_line(cs, pt_cat2(pt_lit("J dangling="), pt_i64s(pp_daemon_main(w, argv3(pt_lit("daemon"), pt_lit("--runtime-dir"), pt_lit("$WORK/rtJ2"))).value)));
+    pt_world_fs_dir(w, pt_lit("$WORK/rtJ"));
+    pt_world_fs_file(w, pt_lit("$WORK/rtJ/blocker"), pt_lit("x"));
+    let bind_argv: Vec<Str> = Vec::new();
+    bind_argv.push(pt_lit("daemon"));
+    bind_argv.push(pt_lit("--runtime-dir"));
+    bind_argv.push(pt_lit("$WORK/rtJ/blocker"));
+    bind_argv.push(pt_lit("--name"));
+    bind_argv.push(pt_lit("n1"));
+    let bind_res: PtI64Res = pp_daemon_main(w, bind_argv);
+    if bind_res.ok {
+        print_line(cs, pt_lit("J bind ok"));
+    } else {
+        print_line(cs, pt_cat2(pt_lit("J bind exn "), pt_exn_to_string(bind_res.exn)));
+    };
+    let j_argv: Vec<Str> = Vec::new();
+    j_argv.push(pt_lit("daemon"));
+    j_argv.push(pt_lit("--runtime-dir"));
+    j_argv.push(pt_lit("$WORK/rtJ2"));
+    j_argv.push(pt_lit("--name"));
+    j_argv.push(pt_lit("jn"));
+    pp_daemon_main(w, j_argv);
+    let svc_read: PtStrRes = pt_fs_read(w, pt_lit("$WORK/rtJ2/jn/service.json"));
+    if svc_read.ok {
+        let parsed: PtJsonParse = pt_json_parse(svc_read.value);
+        if parsed.ok {
+            let keys: Vec<Str> = Vec::new();
+            let fields: Vec<JsonTField> = match parsed.value { JsonT::JObject(fs) => { fs }, _ => { Vec::new() } };
+            let ki: i64 = 0;
+            while ki < len(fields) {
+                keys.push(fields[ki].key);
+                ki = ki + 1;
+            }
+            let feat: Str = match pt_jfind(&parsed.value, "features") {
+                Some(fv) => { match fv { JsonT::JArray(items) => { if len(items) == 0 { pt_lit("empty") } else { pt_lit("other") } }, _ => { pt_lit("other") } } },
+                None => { pt_lit("other") }
+            };
+            print_line(cs, pt_cat5(pt_lit("J service keys="), pt_join_strs(keys, pt_lit(",")), pt_lit(" protocol="), match pp_jint(&parsed.value, "protocol") { Some(n) => { pt_i64s(n) }, None => { pt_lit("-1") } }, pt_cat2(pt_lit(" features="), feat)));
+            print_line(cs, pt_cat2(pt_lit("J socket="), bool_s(pt_fs_exists(w, pt_lit("$WORK/rtJ2/jn/socket")))));
+        } else {
+            print_line(cs, pt_lit("J service badjson"));
+        };
+    } else {
+        print_line(cs, pt_lit("J service missing"));
+    };
+    let daemon: i64 = daemon_idx_for(w, pt_lit("$WORK/rtJ2/jn"));
+    let conn: i64 = conn_new_server(w, daemon);
+    let jreq: JsonT = pt_json_parse(pt_lit("{\"op\":\"shutdown\"}")).value;
+    let jres: PpHandleRes = pp_daemon_handle_inner(w, daemon, conn, &jreq);
+    if jres.reply_found { print_json(cs, &jres.reply); } else {
+        let jrx: Str = w.r2b[0].e8[0].b1c[0].dmn1b.conns[conn].out_rx;
+        if jrx.len >= 4 {
+            let jflen: i64 = (str_byte(jrx, 0) << 24) | (str_byte(jrx, 1) << 16) | (str_byte(jrx, 2) << 8) | str_byte(jrx, 3);
+            let jparsed: PtJsonParse = pt_json_parse(str_sub(jrx, 4, jflen as u64));
+            if jparsed.ok { print_json(cs, &jparsed.value); } else { print_line(cs, pt_lit("J shutdown closed")); };
+        } else {
+            print_line(cs, pt_lit("J shutdown closed"));
+        };
+    };
+    print_line(cs, pt_lit("J daemon-exit 0"));
+}
+
+fn scenario_basename(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    canon_reset(cs);
+    section(pt_lit("G-basename"));
+    w.exe_name = pt_lit("$WORK/build/main.exe");
+    let preg_cb: i64 = make_cb(w, cbs, pt_lit("breg"), 0, -1);
+    let preg: i64 = pp_make(w, preg_cb, Some(pt_lit("$WORK/rtBase")), None, true);
+    let r: PpCreateRes = pp_create(w, preg, pt_lit("bs"), pers_input(Some(pt_lit("/bin/e1")), Vec::new(), Some(pt_lit("$WORK/work")), str_empty(), pairs0(), None, None));
+    print_pers_result(w, cs, pt_lit("G basename create"), r);
+    settle_pers(w, preg);
+    print_pers_list(w, cs, preg, None);
+    pp_shutdown(w, preg);
+    settle_pers(w, preg);
+    flush_events(w, cs, cbs);
+    w.exe_name = pt_lit("$WORK/build/oracle.bc");
+}
+
+// ---------- main ----------
+
+fn run(w0: PtWorld) {
+    if w0.pid_next == -999999 { run(w0); return; };
+    run_all(&w0);
+}
+
+fn run_guard(w: &PtWorld) {
+    if w.pid_next == -999998 { run_all(w); };
+    if w.pid_next == -999997 {
+        let a: Vec<PtE1> = mk_e1(0);
+        let b: Vec<PtE2> = mk_e2(0);
+        let c: Vec<PtE3> = mk_e3(0);
+        let d: Vec<PtE4> = mk_e4(0);
+        let e: Vec<PtR1> = mk_r1(0);
+        let g: Vec<PtE7> = mk_e7(0);
+        let h: Vec<PtR2b> = mk_r2b(0);
+        str_println(pt_i64s(len(a) + len(b) + len(c) + len(d) + len(e) + len(g) + len(h)));
+    };
+}
+
+fn mk_e1(n: i64) -> Vec<PtE1> { if n > 999999 { return mk_e1(n); }; return Vec::new(); }
+fn mk_e2(n: i64) -> Vec<PtE2> { if n > 999999 { return mk_e2(n); }; return Vec::new(); }
+fn mk_e3(n: i64) -> Vec<PtE3> { if n > 999999 { return mk_e3(n); }; return Vec::new(); }
+fn mk_e4(n: i64) -> Vec<PtE4> { if n > 999999 { return mk_e4(n); }; return Vec::new(); }
+fn mk_r1(n: i64) -> Vec<PtR1> { if n > 999999 { return mk_r1(n); }; return Vec::new(); }
+fn mk_e7(n: i64) -> Vec<PtE7> { if n > 999999 { return mk_e7(n); }; return Vec::new(); }
+fn mk_r2b(n: i64) -> Vec<PtR2b> { if n > 999999 { return mk_r2b(n); }; return Vec::new(); }
+
+fn run_all(w: &PtWorld) {
+    run_guard(w);
+    w.cwd = pt_lit("$WORK/work");
+    w.exe_name = pt_lit("$WORK/build/oracle.bc");
+    w.passwd_home = pt_lit("/root");
+    pt_world_init(w);
+    pt_world_setup_default(w);
+    let cs: CanonState = canon_new();
+    let cbs: Vec<CbInfo> = Vec::new();
+    let seen: LogSeen = LogSeen { spawn: 0, resize_counts: Vec::new() };
+    run_head(w, &cs, &cbs, &seen);
+    run_mid(w, &cs, &cbs, &seen);
+    run_tail(w, &cs, &cbs, &seen);
+}
+
+fn run_head(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    scenario_a(w, cs);
+    scenario_b(w, cs, cbs, seen);
+    scenario_c(w, cs, cbs, seen);
+    scenario_d(w, cs, cbs, seen);
+}
+
+fn run_mid(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    scenario_e(w, cs, cbs, seen);
+    scenario_f(w, cs, cbs, seen);
+    scenario_g(w, cs, cbs, seen);
+    scenario_h(w, cs, cbs, seen);
+}
+
+fn run_tail(w: &PtWorld, cs: &CanonState, cbs: &Vec<CbInfo>, seen: &LogSeen) {
+    scenario_i(w, cs, cbs, seen);
+    scenario_j(w, cs, cbs, seen);
+    scenario_basename(w, cs, cbs, seen);
+    section(pt_lit("stderr"));
+    let lines: Vec<Str> = w.e1[0].a1a[0].host.stderr_log;
+    let i: i64 = 0;
+    while i < len(lines) {
+        str_println(canon_stderr(lines[i]));
+        i = i + 1;
+    }
+    section(pt_lit("done"));
+}
+
+fn canon_stderr(s: Str) -> Str {
+    let out: Str = str_empty();
+    let len: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < len {
+        if canon_is_uuid_at(s, i) {
+            out = pt_cat2(out, pt_lit("UUID"));
+            i = i + 36;
+        } else {
+            out = pt_cat2(out, pt_byte1(str_byte(s, i as u64)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn main() {
+    let w: PtWorld = PtWorld {
+        clock_ms: 1700000000000,
+        rand_state: 88172645463325252,
+        id_counter: 0,
+        pid_next: 5000,
+        fd_next: 10,
+        cwd: str_empty(),
+        exe_name: str_empty(),
+        passwd_home: str_empty(),
+        conn_next: 1,
+        cb_seq: 0,
+        e1: mk_e1(0), e2: mk_e2(0), e3: mk_e3(0), e4: mk_e4(0),
+        r1: mk_r1(0), e7: mk_e7(0), r2b: mk_r2b(0)
+    };
+    run(w);
+}

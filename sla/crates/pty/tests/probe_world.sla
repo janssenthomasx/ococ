@@ -1,0 +1,50 @@
+@import "../src/pty.sla"
+
+fn probe_run(w: &PtWorld) {
+    pt_world_init(w);
+    pt_world_setup_default(w);
+    str_println(pt_i64s(w.clock_ms));
+    let reg: i64 = pt_make_registry(w, -1, pt_lit("$WORK/work"));
+    let inp: PtCreateInput = PtCreateInput { command: None, args: Vec::new(), cwd: None, title: None, env: Vec::new() };
+    let r: PtCreateRes = pt_create(w, reg, inp);
+    if r.ok {
+        str_println(r.info.id);
+        str_println(r.info.title);
+        str_println(r.info.command);
+    } else {
+        str_println(pt_lit("create-failed"));
+        str_println(r.error);
+        str_println(pt_exn_to_string(r.exn));
+    };
+    pt_settle(w);
+    let list: PtInfoListRes = pt_list(w, reg);
+    str_println(pt_i64s(len(list.infos)));
+    if len(list.infos) > 0 {
+        let j: JsonT = pt_info_json(&list.infos[0]);
+        str_println(pt_json_to_string(&j));
+    };
+    str_println(pt_lit("done"));
+}
+
+fn main() {
+    let w: PtWorld = PtWorld {
+        clock_ms: 1700000000000,
+        rand_state: 88172645463325252,
+        id_counter: 0,
+        pid_next: 5000,
+        fd_next: 10,
+        cwd: pt_lit("$WORK"),
+        exe_name: pt_lit("$WORK/build/oracle.bc"),
+        passwd_home: pt_lit("/root"),
+        conn_next: 1,
+        e1: Vec::new(),
+        e2: Vec::new(),
+        e3: Vec::new(),
+        e4: Vec::new(),
+        r1: Vec::new(),
+        e6b: Vec::new(),
+        e7: Vec::new(),
+        r2b: Vec::new()
+    };
+    probe_run(&w);
+}
