@@ -1,0 +1,1704 @@
+// Tool_grep -- SLA port of lib/tool_grep.ml (the grep tool:
+// ripgrep delegation, --json row parsing, long-line preview,
+// model-content rendering, execute orchestration).
+//
+// Host faces modelled as injected facts (after tool_glob's
+// TgHost, G79): ripgrep discovery as TgrHost.rg, the rg
+// subprocess outcome as rg_code/rg_stderr/rg_timed_out/
+// rg_lines (raw stdout split lines, empties kept; the
+// port applies run_rg's post-processing: drop empty lines,
+// Tool_bash.utf8_lossy via tg_utf8_lossy, 8KiB stderr cap),
+// Unix.stat path typing as path_kind, File_access
+// external-directory resolution as TgExternal, the
+// authorize callback as deny_at (List.for_all
+// short-circuits; the trace records each request checked).
+// HOME comes in as Option<Str> (G26). TODO(G86): wire
+// TgrHost to the real host layer once it is ported.
+//
+// The local JSON reader mirrors the original's recursive
+// descent exactly, including float_of_string acceptance
+// (exact bignum rounding after generation) and
+// int_of_float's 63-bit wrap (probed: trunc toward zero,
+// |f| >= 2^63 / NaN / inf -> 0, [2^62, 2^63) wraps to
+// negative). hex4 mirrors int_of_string "0x...." with
+// underscores allowed after the first digit.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tool_glob/src/tool_glob.sla"
+
+fn tgr_lit(s: string) -> Str { return str_from_string(s); }
+
+fn tgr_s(s: string) -> Str { return str_from_string(s); }
+
+fn tgr_name() -> Str { return tgr_lit("grep"); }
+fn tgr_id() -> Str { return tgr_lit("opencode.tool.grep"); }
+fn tgr_description() -> Str {
+    return tgr_lit("Search file contents using ripgrep's regular expression syntax or literal text matching. Use it to locate specific code, symbols, or text patterns, and narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews.");
+}
+fn tgr_max_submatches() -> i64 { return 100; }
+fn tgr_max_line_chars() -> i64 { return 2000; }
+fn tgr_max_output_bytes() -> i64 { return 51200; }
+
+struct TgrInput {
+    pattern: Str,
+    has_path: bool,
+    path: Str,
+    has_include: bool,
+    include_: Str,
+    literal: i64,        // -1 None, 0 Some false, 1 Some true
+    case_sensitive: i64, // -1 None, 0 Some false, 1 Some true
+    has_limit: bool,
+    limit: i64,
+}
+
+struct TgrSubmatch {
+    text: Str,
+    start: i64,
+    end_: i64,
+}
+
+struct TgrMatch {
+    entry_path: Str,
+    entry_type: Str,
+    line: i64,
+    offset: i64,
+    text: Str,
+    submatches: Vec<TgrSubmatch>,
+}
+
+struct TgrResult {
+    matches: Vec<TgrMatch>,
+    truncated: bool,
+    count: i64,
+    content: Str,
+}
+
+fn tgr_search_path(input: &TgrInput) -> Str {
+    if input.has_path { return input.path; };
+    return tgr_lit(".");
+}
+
+fn tgr_meta_base(input: &TgrInput) -> Vec<JsonTField> {
+    let metadata: Vec<JsonTField> = Vec::new();
+    metadata.push(JsonTField { key: tgr_lit("root"), value: JsonT::JString(tgr_lit(".")) });
+    if input.has_path {
+        metadata.push(JsonTField { key: tgr_lit("path"), value: JsonT::JString(input.path) });
+    };
+    if input.has_include {
+        metadata.push(JsonTField { key: tgr_lit("include"), value: JsonT::JString(input.include_) });
+    };
+    return metadata;
+}
+
+fn tgr_meta_tail(metadata: Vec<JsonTField>, input: &TgrInput) -> Vec<JsonTField> {
+    if input.literal >= 0 {
+        metadata.push(JsonTField { key: tgr_lit("literal"), value: JsonT::JBool(input.literal == 1) });
+    };
+    if input.case_sensitive >= 0 {
+        metadata.push(JsonTField { key: tgr_lit("caseSensitive"), value: JsonT::JBool(input.case_sensitive == 1) });
+    };
+    if input.has_limit {
+        metadata.push(JsonTField { key: tgr_lit("limit"), value: JsonT::JNumber(tg_i64_s(input.limit)) });
+    };
+    return metadata;
+}
+
+fn tgr_grep_req(input: &TgrInput) -> TgPermReq {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(input.pattern);
+    let save: Vec<Str> = Vec::new();
+    save.push(tgr_lit("*"));
+    let metadata: Vec<JsonTField> = tgr_meta_tail(tgr_meta_base(input), input);
+    return TgPermReq {
+        action: tgr_name(),
+        resources: resources,
+        has_save: true,
+        save: save,
+        metadata: metadata,
+    };
+}
+
+fn tgr_permission_requests(external: TgExternal, input: &TgrInput) -> Vec<TgPermReq> {
+    let requests: Vec<TgPermReq> = Vec::new();
+    if external.has {
+        requests.push(tg_external_req(external));
+    };
+    requests.push(tgr_grep_req(input));
+    return requests;
+}
+
+// ---------- minimal JSON reader for ripgrep --json rows ----------
+
+enum TgrJson {
+    Null,
+    Bool(bool),
+    Number(u64),
+    Text(Str),
+    Arr(Vec<TgrJson>),
+    Obj(Vec<TgrField>),
+}
+
+struct TgrField {
+    key: Str,
+    value: TgrJson,
+}
+
+struct TgrRes {
+    ok: bool,
+    value: TgrJson,
+}
+
+struct TgrStrRes {
+    ok: bool,
+    value: Str,
+}
+
+fn tgr_fail_res() -> TgrRes {
+    return TgrRes { ok: false, value: TgrJson::Null };
+}
+
+fn tgr_res_of(value: TgrJson) -> TgrRes {
+    return TgrRes { ok: true, value: value };
+}
+
+fn tgr_peek(text: Str, pos: &Vec<i64>) -> i64 {
+    if pos[0] < text.len as i64 { return str_byte(text, pos[0] as u64); };
+    return -1;
+}
+
+fn tgr_skip_ws(text: Str, pos: &Vec<i64>) {
+    let n: i64 = text.len as i64;
+    let running: bool = true;
+    while running && pos[0] < n {
+        let c: i64 = str_byte(text, pos[0] as u64);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos[0] = pos[0] + 1;
+        } else {
+            running = false;
+        };
+    }
+}
+
+fn tgr_expect(text: Str, pos: &Vec<i64>, word: Str, value: TgrJson) -> TgrRes {
+    let n: i64 = text.len as i64;
+    if pos[0] + word.len as i64 <= n
+        && str_equal(str_sub(text, pos[0] as u64, word.len), word) {
+        pos[0] = pos[0] + word.len as i64;
+        return TgrRes { ok: true, value: value };
+    };
+    return tgr_fail_res();
+}
+
+fn tgr_utf8_push(out: &Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        let b0: i64 = 192 + code / 64;
+        let b1: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+    } else if code < 65536 {
+        let b0: i64 = 224 + code / 4096;
+        let b1: i64 = 128 + (code / 64) % 64;
+        let b2: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+        out.push(b2 as u8);
+    } else {
+        let b0: i64 = 240 + code / 262144;
+        let b1: i64 = 128 + (code / 4096) % 64;
+        let b2: i64 = 128 + (code / 64) % 64;
+        let b3: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+        out.push(b2 as u8);
+        out.push(b3 as u8);
+    };
+}
+
+fn tgr_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+// int_of_string ("0x" ^ 4 chars): first char must be a hex
+// digit; underscores allowed after it. Returns -1 on failure.
+fn tgr_hex4(text: Str, pos: &Vec<i64>) -> i64 {
+    let n: i64 = text.len as i64;
+    if pos[0] + 4 > n { return -1; };
+    let first: i64 = tgr_hex_digit(str_byte(text, pos[0] as u64));
+    if first < 0 { return -1; };
+    let value: i64 = first;
+    let i: i64 = 1;
+    while i < 4 {
+        let c: i64 = str_byte(text, (pos[0] + i) as u64);
+        if c != 95 {
+            let d: i64 = tgr_hex_digit(c);
+            if d < 0 { return -1; };
+            value = value * 16 + d;
+        };
+        i = i + 1;
+    }
+    pos[0] = pos[0] + 4;
+    return value;
+}
+
+fn tgr_parse_string(text: Str, pos: &Vec<i64>) -> TgrStrRes {
+    let n: i64 = text.len as i64;
+    if tgr_peek(text, pos) != 34 {
+        return TgrStrRes { ok: false, value: tgr_lit("") };
+    };
+    pos[0] = pos[0] + 1;
+    let out: Vec<u8> = Vec::new();
+    let failed: bool = false;
+    let done: bool = false;
+    while !done && !failed {
+        if pos[0] >= n {
+            failed = true;
+        } else {
+            let c: i64 = str_byte(text, pos[0] as u64);
+            if c == 34 {
+                pos[0] = pos[0] + 1;
+                done = true;
+            } else if c == 92 {
+                pos[0] = pos[0] + 1;
+                if pos[0] >= n {
+                    failed = true;
+                } else {
+                    let e: i64 = str_byte(text, pos[0] as u64);
+                    if e == 34 { out.push(34 as u8); }
+                    else if e == 92 { out.push(92 as u8); }
+                    else if e == 47 { out.push(47 as u8); }
+                    else if e == 98 { out.push(8 as u8); }
+                    else if e == 102 { out.push(12 as u8); }
+                    else if e == 110 { out.push(10 as u8); }
+                    else if e == 114 { out.push(13 as u8); }
+                    else if e == 116 { out.push(9 as u8); }
+                    else if e == 117 {
+                        pos[0] = pos[0] + 1;
+                        let code: i64 = tgr_hex4(text, pos);
+                        if code < 0 {
+                            failed = true;
+                        } else if code >= 55296 && code <= 56319 {
+                            if pos[0] + 6 <= n
+                                && str_byte(text, pos[0] as u64) == 92
+                                && str_byte(text, (pos[0] + 1) as u64) == 117 {
+                                pos[0] = pos[0] + 2;
+                                let low: i64 = tgr_hex4(text, pos);
+                                if low < 0 {
+                                    failed = true;
+                                } else {
+                                    tgr_utf8_push(&out, 65536 + (code - 55296) * 1024 + (low - 56320));
+                                    pos[0] = pos[0] - 1;
+                                };
+                            } else {
+                                tgr_utf8_push(&out, 65533);
+                            };
+                            pos[0] = pos[0] - 1;
+                        } else {
+                            tgr_utf8_push(&out, code);
+                            pos[0] = pos[0] - 1;
+                        };
+                    } else {
+                        failed = true;
+                    };
+                    pos[0] = pos[0] + 1;
+                };
+            } else {
+                out.push(c as u8);
+                pos[0] = pos[0] + 1;
+            };
+        };
+    }
+    if failed { return TgrStrRes { ok: false, value: tgr_lit("") }; };
+    return TgrStrRes { ok: true, value: str_from_vec(out) };
+}
+
+fn tgr_parse_number(text: Str, pos: &Vec<i64>) -> TgrRes {
+    let n: i64 = text.len as i64;
+    let start: i64 = pos[0];
+    let scanning: bool = true;
+    while scanning && pos[0] < n {
+        let c: i64 = str_byte(text, pos[0] as u64);
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            pos[0] = pos[0] + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    if start == pos[0] { return tgr_fail_res(); };
+    let parsed: TgrParseF = tgr_float_of_string(str_sub(text, start as u64, (pos[0] - start) as u64));
+    if !parsed.ok { return tgr_fail_res(); };
+    return TgrRes { ok: true, value: TgrJson::Number(parsed.bits) };
+}
+
+fn tgr_parse_literal(text: Str, pos: &Vec<i64>, c: i64) -> TgrRes {
+    if c == 116 { return tgr_expect(text, pos, tgr_lit("true"), TgrJson::Bool(true)); };
+    if c == 102 { return tgr_expect(text, pos, tgr_lit("false"), TgrJson::Bool(false)); };
+    return tgr_expect(text, pos, tgr_lit("null"), TgrJson::Null);
+}
+
+fn tgr_parse_value(text: Str, pos: &Vec<i64>) -> TgrRes {
+    tgr_skip_ws(text, pos);
+    let c: i64 = tgr_peek(text, pos);
+    if c < 0 { return tgr_fail_res(); };
+    if c == 123 { return tgr_parse_object(text, pos); };
+    if c == 91 { return tgr_parse_array(text, pos); };
+    if c == 34 {
+        let s: TgrStrRes = tgr_parse_string(text, pos);
+        if !s.ok { return tgr_fail_res(); };
+        return tgr_res_of(TgrJson::Text(s.value));
+    };
+    if c == 116 || c == 102 || c == 110 { return tgr_parse_literal(text, pos, c); };
+    return tgr_parse_number(text, pos);
+}
+
+fn tgr_parse_object(text: Str, pos: &Vec<i64>) -> TgrRes {
+    pos[0] = pos[0] + 1;
+    tgr_skip_ws(text, pos);
+    if tgr_peek(text, pos) == 125 {
+        pos[0] = pos[0] + 1;
+        return tgr_res_of(TgrJson::Obj(Vec::new()));
+    };
+    let fields: Vec<TgrField> = Vec::new();
+    let failed: bool = false;
+    let done: bool = false;
+    while !done && !failed {
+        tgr_skip_ws(text, pos);
+        let key: TgrStrRes = tgr_parse_string(text, pos);
+        if !key.ok {
+            failed = true;
+        } else {
+            tgr_skip_ws(text, pos);
+            if tgr_peek(text, pos) != 58 {
+                failed = true;
+            } else {
+                pos[0] = pos[0] + 1;
+                let item: TgrRes = tgr_parse_value(text, pos);
+                if !item.ok {
+                    failed = true;
+                } else {
+                    fields.push(TgrField { key: key.value, value: item.value });
+                    tgr_skip_ws(text, pos);
+                    let c: i64 = tgr_peek(text, pos);
+                    if c == 44 {
+                        pos[0] = pos[0] + 1;
+                    } else if c == 125 {
+                        pos[0] = pos[0] + 1;
+                        done = true;
+                    } else {
+                        failed = true;
+                    };
+                };
+            };
+        };
+    }
+    if failed { return tgr_fail_res(); };
+    return tgr_res_of(TgrJson::Obj(fields));
+}
+
+fn tgr_parse_array(text: Str, pos: &Vec<i64>) -> TgrRes {
+    pos[0] = pos[0] + 1;
+    tgr_skip_ws(text, pos);
+    if tgr_peek(text, pos) == 93 {
+        pos[0] = pos[0] + 1;
+        return tgr_res_of(TgrJson::Arr(Vec::new()));
+    };
+    let items: Vec<TgrJson> = Vec::new();
+    let failed: bool = false;
+    let done: bool = false;
+    while !done && !failed {
+        let item: TgrRes = tgr_parse_value(text, pos);
+        if !item.ok {
+            failed = true;
+        } else {
+            items.push(item.value);
+            tgr_skip_ws(text, pos);
+            let c: i64 = tgr_peek(text, pos);
+            if c == 44 {
+                pos[0] = pos[0] + 1;
+            } else if c == 93 {
+                pos[0] = pos[0] + 1;
+                done = true;
+            } else {
+                failed = true;
+            };
+        };
+    }
+    if failed { return tgr_fail_res(); };
+    return tgr_res_of(TgrJson::Arr(items));
+}
+
+fn tgr_parse_json(text: Str) -> Option<TgrJson> {
+    let pos: Vec<i64> = Vec::new();
+    pos.push(0);
+    let parsed: TgrRes = tgr_parse_value(text, &pos);
+    if !parsed.ok { return None; };
+    tgr_skip_ws(text, &pos);
+    if pos[0] == text.len as i64 { return Some(parsed.value); };
+    return None;
+}
+
+fn tgr_field(name: Str, json: &TgrJson) -> Option<TgrJson> {
+    return match json {
+        TgrJson::Obj(fields) => { tgr_field_in(&fields, name) },
+        _ => { None }
+    };
+}
+
+fn tgr_field_in(fields: &Vec<TgrField>, name: Str) -> Option<TgrJson> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return Some(tgr_json_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tgr_json_clone_items(items: &Vec<TgrJson>) -> Vec<TgrJson> {
+    let out: Vec<TgrJson> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tgr_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgr_json_clone_fields(fields: &Vec<TgrField>) -> Vec<TgrField> {
+    let out: Vec<TgrField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(TgrField { key: fields[i].key, value: tgr_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgr_json_clone(j: &TgrJson) -> TgrJson {
+    return match j {
+        TgrJson::Null => { TgrJson::Null },
+        TgrJson::Bool(b) => { TgrJson::Bool(b) },
+        TgrJson::Number(bits) => { TgrJson::Number(bits) },
+        TgrJson::Text(s) => { TgrJson::Text(s) },
+        TgrJson::Arr(items) => { TgrJson::Arr(tgr_json_clone_items(&items)) },
+        TgrJson::Obj(fields) => { TgrJson::Obj(tgr_json_clone_fields(&fields)) }
+    };
+}
+
+fn tgr_as_string(json: &TgrJson) -> Option<Str> {
+    return match json {
+        TgrJson::Text(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+// OCaml int_of_float: trunc toward zero, wrapped to 63-bit
+// signed; NaN / infinities / |f| >= 2^63 -> 0.
+fn tgr_int_of_float(bits: u64) -> i64 {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return 0; };
+    let f: f64 = f64_from_bits(bits);
+    if f == 0.0 { return 0; };
+    let neg: bool = (bits >> 63) == 1;
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    if a >= 9223372036854775808.0 { return 0; };
+    let parts: TgrParts = tgr_f64_parts(a);
+    let mag: u64 = 0;
+    if parts.e >= 0 {
+        mag = parts.m << (parts.e as u64);
+    } else {
+        mag = parts.m >> ((0 - parts.e) as u64);
+    };
+    let t: i64 = mag as i64;
+    if neg { t = 0 - t; };
+    if t >= 4611686018427387904 { return t - 9223372036854775807 - 1; };
+    if t < 0 - 4611686018427387904 { return t + 9223372036854775807 + 1; };
+    return t;
+}
+
+fn tgr_as_int(json: &TgrJson) -> Option<i64> {
+    return match json {
+        TgrJson::Number(bits) => { Some(tgr_int_of_float(bits)) },
+        _ => { None }
+    };
+}
+
+fn tgr_field_int(data: &TgrJson, name: Str) -> i64 {
+    return match tgr_field(name, data) {
+        Some(v) => {
+            match tgr_as_int(&v) {
+                Some(n) => { n },
+                None => { 0 }
+            }
+        },
+        None => { 0 }
+    };
+}
+
+fn tgr_b64_value(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; };
+    if c >= 97 && c <= 122 { return c - 71; };
+    if c >= 48 && c <= 57 { return c + 4; };
+    if c == 43 { return 62; };
+    if c == 47 { return 63; };
+    return -1;
+}
+
+fn tgr_base64_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        let v: i64 = tgr_b64_value(str_byte(text, i));
+        if v >= 0 {
+            acc = acc * 64 + v;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                let b: i64 = (acc >> (bits as u64)) & 255;
+                out.push(b as u8);
+            };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tgr_raw_text(data: &TgrJson) -> Str {
+    match tgr_field(tgr_lit("text"), data) {
+        Some(v) => {
+            match v {
+                TgrJson::Text(s) => { return s; },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    match tgr_field(tgr_lit("bytes"), data) {
+        Some(v) => {
+            match v {
+                TgrJson::Text(s) => { return tg_utf8_lossy(tgr_base64_decode(s)); },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return tgr_lit("");
+}
+
+// ---------- long-line preview ----------
+
+struct TgrPoint {
+    offset: i64,
+    len: i64,
+    units: i64,
+}
+
+fn tgr_codepoints(text: Str) -> Vec<TgrPoint> {
+    let out: Vec<TgrPoint> = Vec::new();
+    let n: i64 = text.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(text, i as u64);
+        let l: i64 = 4;
+        if c < 128 { l = 1; }
+        else if c < 224 { l = 2; }
+        else if c < 240 { l = 3; };
+        if l > n - i { l = n - i; };
+        let units: i64 = 1;
+        if l == 4 { units = 2; };
+        out.push(TgrPoint { offset: i, len: l, units: units });
+        i = i + l;
+    }
+    return out;
+}
+
+fn tgr_utf16_length(text: Str) -> i64 {
+    let points: Vec<TgrPoint> = tgr_codepoints(text);
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < len(points) {
+        total = total + points[i].units;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn tgr_byte_at_unit(points: &Vec<TgrPoint>, text_len: i64, unit: i64, snap_forward: bool) -> i64 {
+    let units: i64 = 0;
+    let i: i64 = 0;
+    while i < len(points) {
+        if unit < units + points[i].units {
+            if unit == units { return points[i].offset; };
+            if snap_forward { return points[i].offset + points[i].len; };
+            return points[i].offset;
+        };
+        units = units + points[i].units;
+        i = i + 1;
+    }
+    return text_len;
+}
+
+fn tgr_preview(text: Str, match_byte: i64) -> Str {
+    let max_chars: i64 = tgr_max_line_chars();
+    let total: i64 = tgr_utf16_length(text);
+    if total <= max_chars { return text; };
+    let points: Vec<TgrPoint> = tgr_codepoints(text);
+    let at: i64 = 0;
+    let i: i64 = 0;
+    while i < len(points) {
+        if points[i].offset + points[i].len <= match_byte {
+            at = at + points[i].units;
+        };
+        i = i + 1;
+    }
+    let start: i64 = at - max_chars / 2;
+    if start > total - max_chars { start = total - max_chars; };
+    if start < 0 { start = 0; };
+    let from: i64 = tgr_byte_at_unit(&points, text.len as i64, start, true);
+    let upto: i64 = tgr_byte_at_unit(&points, text.len as i64, start + max_chars, false);
+    let out: Str = tgr_lit("");
+    if start > 0 { out = str_cat(out, tgr_lit("...")); };
+    let span: i64 = upto - from;
+    if span < 0 { span = 0; };
+    out = str_cat(out, str_sub(text, from as u64, span as u64));
+    if total - start > max_chars { out = str_cat(out, tgr_lit("...")); };
+    return out;
+}
+
+// ---------- match parsing ----------
+
+fn tgr_field_or_null(data: &TgrJson, name: Str) -> TgrJson {
+    return match tgr_field(name, data) {
+        Some(v) => { v },
+        None => { TgrJson::Null }
+    };
+}
+
+fn tgr_submatches_of(data: &TgrJson) -> Vec<TgrSubmatch> {
+    let out: Vec<TgrSubmatch> = Vec::new();
+    match tgr_field(tgr_lit("submatches"), data) {
+        Some(v) => {
+            match v {
+                TgrJson::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) && i < tgr_max_submatches() {
+                        let m: TgrJson = tgr_field_or_null(&items[i], tgr_lit("match"));
+                        out.push(TgrSubmatch {
+                            text: tgr_raw_text(&m),
+                            start: tgr_field_int(&items[i], tgr_lit("start")),
+                            end_: tgr_field_int(&items[i], tgr_lit("end")),
+                        });
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return out;
+}
+
+fn tgr_parse_match(cwd: Str, search_cwd: Str, line: Str) -> Option<TgrMatch> {
+    return match tgr_parse_json(line) {
+        Some(json) => {
+            let is_match: bool = match tgr_field(tgr_lit("type"), &json) {
+                Some(v) => {
+                    match v {
+                        TgrJson::Text(s) => { str_equal(s, tgr_lit("match")) },
+                        _ => { false }
+                    }
+                },
+                None => { false }
+            };
+            if !is_match { None }
+            else {
+                match tgr_field(tgr_lit("data"), &json) {
+                    Some(data) => {
+                        let path_json: TgrJson = tgr_field_or_null(&data, tgr_lit("path"));
+                        let path: Str = tg_normalize_entry_path(tgr_raw_text(&path_json));
+                        let submatches: Vec<TgrSubmatch> = tgr_submatches_of(&data);
+                        let first_start: i64 = 0;
+                        if len(submatches) > 0 { first_start = submatches[0].start; };
+                        let lines_json: TgrJson = tgr_field_or_null(&data, tgr_lit("lines"));
+                        Some(TgrMatch {
+                            entry_path: tg_relative_to(cwd, tg_normalize(str_cat(str_cat(search_cwd, tgr_lit("/")), path))),
+                            entry_type: tgr_lit("file"),
+                            line: tgr_field_int(&data, tgr_lit("line_number")),
+                            offset: tgr_field_int(&data, tgr_lit("absolute_offset")),
+                            text: tgr_preview(tgr_raw_text(&lines_json), first_start),
+                            submatches: submatches,
+                        })
+                    },
+                    None => { None }
+                }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn tgr_is_match_line(line: Str) -> bool {
+    return match tgr_parse_json(line) {
+        Some(json) => {
+            match tgr_field(tgr_lit("type"), &json) {
+                Some(v) => {
+                    match v {
+                        TgrJson::Text(s) => { str_equal(s, tgr_lit("match")) },
+                        _ => { false }
+                    }
+                },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+// ---------- model content ----------
+
+fn tgr_note(m: &TgrMatch) -> Str {
+    let count: i64 = len(m.submatches);
+    if count < 2 || tgr_utf16_length(m.text) <= tgr_max_line_chars() {
+        return tgr_lit("");
+    };
+    let shown: Str = tg_i64_s(count);
+    if count >= tgr_max_submatches() { shown = str_cat(shown, tgr_lit("+")); };
+    let out: Str = str_cat(tgr_lit(" ("), shown);
+    out = str_cat(out, tgr_lit(" matches, showing the first)"));
+    return out;
+}
+
+fn tgr_notice(shown: i64) -> Str {
+    let out: Str = tgr_lit("(Results are truncated: showing first ");
+    out = str_cat(out, tg_i64_s(shown));
+    out = str_cat(out, tgr_lit(" results. Consider using a more specific path or pattern.)"));
+    return out;
+}
+
+struct TgrRender {
+    content: Str,
+    cut: bool,
+}
+
+fn tgr_render(max_bytes: i64, matches: &Vec<TgrMatch>, truncated: bool) -> TgrRender {
+    let header: Str = tgr_lit("No matches found");
+    if len(matches) > 0 {
+        header = str_cat(tgr_lit("Found "), tg_i64_s(len(matches)));
+        header = str_cat(header, tgr_lit(" matches"));
+    };
+    let budget: i64 = max_bytes - (tgr_lit("\n\n").len as i64 + tgr_notice(len(matches)).len as i64);
+    let lines: Vec<Str> = Vec::new();
+    lines.push(header);
+    let bytes: i64 = header.len as i64;
+    let current: Str = tgr_lit("");
+    let shown: i64 = 0;
+    let i: i64 = 0;
+    let stopped: bool = false;
+    while i < len(matches) && !stopped {
+        let heading: Vec<Str> = Vec::new();
+        if !str_equal(current, matches[i].entry_path) {
+            if current.len > 0 { heading.push(tgr_lit("")); };
+            heading.push(str_cat(matches[i].entry_path, tgr_lit(":")));
+        };
+        let line_text: Str = tgr_lit("  Line ");
+        line_text = str_cat(line_text, tg_i64_s(matches[i].line));
+        line_text = str_cat(line_text, tgr_note(&matches[i]));
+        line_text = str_cat(line_text, tgr_lit(": "));
+        line_text = str_cat(line_text, matches[i].text);
+        let size: i64 = line_text.len as i64 + 1;
+        let h: i64 = 0;
+        while h < len(heading) {
+            size = size + heading[h].len as i64 + 1;
+            h = h + 1;
+        }
+        if bytes + size > budget {
+            stopped = true;
+        } else {
+            bytes = bytes + size;
+            current = matches[i].entry_path;
+            shown = shown + 1;
+            let h2: i64 = 0;
+            while h2 < len(heading) {
+                lines.push(heading[h2]);
+                h2 = h2 + 1;
+            }
+            lines.push(line_text);
+            i = i + 1;
+        };
+    }
+    let cut: bool = truncated || shown < len(matches);
+    if cut {
+        lines.push(tgr_lit(""));
+        lines.push(tgr_notice(shown));
+    };
+    return TgrRender { content: tg_join(&lines, tgr_lit("\n")), cut: cut };
+}
+
+fn tgr_to_model_content(max_bytes: i64, matches: &Vec<TgrMatch>, truncated: bool) -> Str {
+    return tgr_render(max_bytes, matches, truncated).content;
+}
+
+// ---------- execute ----------
+
+fn tgr_contains_sub(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > haystack.len { return false; };
+    let i: u64 = 0;
+    let found: bool = false;
+    while i + needle.len <= haystack.len && !found {
+        if str_equal(str_sub(haystack, i, needle.len), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+struct TgrHost {
+    home: Option<Str>,
+    rg: Option<Str>,
+    path_kind: i64, // -1 none, 0 directory, 1 file, 2 other
+    rg_code: i64,
+    rg_stderr: Str,
+    rg_timed_out: bool,
+    rg_lines: Vec<Str>, // raw stdout split lines (empties kept)
+    deny_at: i64,
+    external: TgExternal,
+}
+
+struct TgrExecResult {
+    ok: bool,
+    err: Str,
+    matches: Vec<TgrMatch>,
+    truncated: bool,
+    count: i64,
+    content: Str,
+    args: Vec<Str>,
+    requests: Vec<TgPermReq>,
+    auth_trace: Str,
+}
+
+fn tgr_args_clone(args: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(args) {
+        out.push(args[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgr_req_clone(r: &TgPermReq) -> TgPermReq {
+    return TgPermReq {
+        action: r.action,
+        resources: tgr_args_clone(&r.resources),
+        has_save: r.has_save,
+        save: tgr_args_clone(&r.save),
+        metadata: json_t_clone_fields(&r.metadata),
+    };
+}
+
+fn tgr_reqs_clone(requests: &Vec<TgPermReq>) -> Vec<TgPermReq> {
+    let out: Vec<TgPermReq> = Vec::new();
+    let i: i64 = 0;
+    while i < len(requests) {
+        out.push(tgr_req_clone(&requests[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgr_exec_error(err: Str, args: &Vec<Str>, requests: &Vec<TgPermReq>, trace: Str) -> TgrExecResult {
+    return TgrExecResult {
+        ok: false,
+        err: err,
+        matches: Vec::new(),
+        truncated: false,
+        count: 0,
+        content: tgr_lit(""),
+        args: tgr_args_clone(args),
+        requests: tgr_reqs_clone(requests),
+        auth_trace: trace,
+    };
+}
+
+fn tgr_authorize(requests: &Vec<TgPermReq>, deny_at: i64) -> Str {
+    let trace: Str = tgr_lit("");
+    let i: i64 = 0;
+    let denied: bool = false;
+    while i < len(requests) && !denied {
+        if i > 0 { trace = str_cat(trace, tgr_lit(";")); };
+        trace = str_cat(trace, requests[i].action);
+        if i == deny_at { denied = true; };
+        i = i + 1;
+    }
+    return trace;
+}
+
+fn tgr_denied(requests: &Vec<TgPermReq>, deny_at: i64) -> bool {
+    return deny_at >= 0 && deny_at < len(requests);
+}
+
+fn tgr_build_args(input: &TgrInput, kind: i64, root: Str) -> Vec<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(tgr_lit("--no-config"));
+    args.push(tgr_lit("--json"));
+    args.push(tgr_lit("--hidden"));
+    args.push(tgr_lit("--no-messages"));
+    if input.literal == 1 { args.push(tgr_lit("--fixed-strings")); };
+    if input.case_sensitive == 0 { args.push(tgr_lit("--ignore-case")); };
+    if input.has_include && input.include_.len > 0 {
+        args.push(str_cat(tgr_lit("--glob="), input.include_));
+    };
+    args.push(tgr_lit("--glob=!**/.git/**"));
+    args.push(tgr_lit("--"));
+    args.push(input.pattern);
+    if kind == 1 { args.push(tg_basename(root)); }
+    else { args.push(tgr_lit(".")); };
+    return args;
+}
+
+// run_rg post-processing: split lines already split; drop
+// empty lines, utf8_lossy each. Stderr capped at 8KiB.
+fn tgr_clean_lines(raw: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        if raw[i].len > 0 { out.push(tg_utf8_lossy(raw[i])); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgr_stderr_capped(stderr: Str) -> Str {
+    if stderr.len > 8192 { return str_sub(stderr, 0, 8192); };
+    return stderr;
+}
+
+fn tgr_rows_of(host: &TgrHost, from: Str, search_cwd: Str) -> Vec<TgrMatch> {
+    let lines: Vec<Str> = tgr_clean_lines(&host.rg_lines);
+    let rows: Vec<TgrMatch> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        match tgr_parse_match(from, search_cwd, lines[i]) {
+            Some(m) => { rows.push(m); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn tgr_finish(max_bytes: i64, host: &TgrHost, cwd: Str, location: Option<Str>,
+              search_cwd: Str, limit: i64, absolute_from: Str,
+              requests: &Vec<TgPermReq>, trace: Str, args: &Vec<Str>) -> TgrExecResult {
+    let from: Str = cwd;
+    match location {
+        Some(l) => { from = l; },
+        None => { }
+    }
+    let rows: Vec<TgrMatch> = tgr_rows_of(host, from, search_cwd);
+    let truncated: bool = len(rows) > limit;
+    let matches: Vec<TgrMatch> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) && i < limit {
+        matches.push(tgr_match_copy(&rows[i]));
+        i = i + 1;
+    }
+    let absolute_matches: Vec<TgrMatch> = Vec::new();
+    let j: i64 = 0;
+    while j < len(matches) {
+        let m: TgrMatch = tgr_match_copy(&matches[j]);
+        m.entry_path = tg_normalize(tg_resolve(absolute_from, host.home, m.entry_path));
+        absolute_matches.push(m);
+        j = j + 1;
+    }
+    let rendered: TgrRender = tgr_render(max_bytes, &absolute_matches, truncated);
+    return TgrExecResult {
+        ok: true,
+        err: tgr_lit(""),
+        matches: matches,
+        truncated: rendered.cut,
+        count: len(matches),
+        content: rendered.content,
+        args: tgr_args_clone(args),
+        requests: tgr_reqs_clone(requests),
+        auth_trace: trace,
+    };
+}
+
+fn tgr_match_copy(m: &TgrMatch) -> TgrMatch {
+    let subs: Vec<TgrSubmatch> = Vec::new();
+    let i: i64 = 0;
+    while i < len(m.submatches) {
+        subs.push(TgrSubmatch {
+            text: m.submatches[i].text,
+            start: m.submatches[i].start,
+            end_: m.submatches[i].end_,
+        });
+        i = i + 1;
+    }
+    return TgrMatch {
+        entry_path: m.entry_path,
+        entry_type: m.entry_type,
+        line: m.line,
+        offset: m.offset,
+        text: m.text,
+        submatches: subs,
+    };
+}
+
+fn tgr_execute(max_bytes: i64, host: &TgrHost, cwd: Str, location: Option<Str>,
+               input: &TgrInput) -> TgrExecResult {
+    let no_args: Vec<Str> = Vec::new();
+    let no_reqs: Vec<TgPermReq> = Vec::new();
+    if input.pattern.len == 0 {
+        return tgr_exec_error(tgr_lit("Pattern must not be empty"), &no_args, &no_reqs, tgr_lit(""));
+    };
+    if input.has_limit && input.limit <= 0 {
+        return tgr_exec_error(tgr_lit("Limit must be a positive integer"), &no_args, &no_reqs, tgr_lit(""));
+    };
+    let rg_missing: bool = match host.rg {
+        Some(_) => { false },
+        None => { true }
+    };
+    if rg_missing {
+        return tgr_exec_error(tgr_lit("Search is not available on local yet."), &no_args, &no_reqs, tgr_lit(""));
+    };
+    let requests: Vec<TgPermReq> = tgr_permission_requests(host.external, input);
+    let trace: Str = tgr_authorize(&requests, host.deny_at);
+    if tgr_denied(&requests, host.deny_at) {
+        let msg: Str = str_cat(tgr_lit("Permission denied: "), tgr_name());
+        msg = str_cat(msg, tgr_lit(" "));
+        msg = str_cat(msg, input.pattern);
+        return tgr_exec_error(msg, &no_args, &requests, trace);
+    };
+    return tgr_execute_search(max_bytes, host, cwd, location, input, &requests, trace);
+}
+
+fn tgr_code1_result(max_bytes: i64, args: &Vec<Str>, requests: &Vec<TgPermReq>, trace: Str) -> TgrExecResult {
+    let no_matches: Vec<TgrMatch> = Vec::new();
+    let rendered: TgrRender = tgr_render(max_bytes, &no_matches, false);
+    return TgrExecResult {
+        ok: true,
+        err: tgr_lit(""),
+        matches: Vec::new(),
+        truncated: rendered.cut,
+        count: 0,
+        content: rendered.content,
+        args: tgr_args_clone(args),
+        requests: tgr_reqs_clone(requests),
+        auth_trace: trace,
+    };
+}
+
+fn tgr_execute_search(max_bytes: i64, host: &TgrHost, cwd: Str, location: Option<Str>,
+                      input: &TgrInput, requests: &Vec<TgPermReq>, trace: Str) -> TgrExecResult {
+    let no_args: Vec<Str> = Vec::new();
+    let search_path: Str = tgr_search_path(input);
+    let root: Str = tg_resolve(cwd, host.home, search_path);
+    if host.path_kind < 0 {
+        return tgr_exec_error(str_cat(tgr_lit("Search path does not exist: "), search_path), &no_args, requests, trace);
+    };
+    let search_cwd: Str = root;
+    if host.path_kind != 0 { search_cwd = tg_dirname(root); };
+    let limit: i64 = tg_default_search_limit();
+    if input.has_limit { limit = input.limit; };
+    let args: Vec<Str> = tgr_build_args(input, host.path_kind, root);
+    return tgr_execute_outcome(max_bytes, host, cwd, location, input, requests, trace, search_cwd, limit, &args);
+}
+
+fn tgr_execute_outcome(max_bytes: i64, host: &TgrHost, cwd: Str, location: Option<Str>,
+                       input: &TgrInput, requests: &Vec<TgPermReq>, trace: Str,
+                       search_cwd: Str, limit: i64, args: &Vec<Str>) -> TgrExecResult {
+    if host.rg_timed_out {
+        return tgr_exec_error(tg_timeout_message(), args, requests, trace);
+    };
+    let stderr: Str = tgr_stderr_capped(host.rg_stderr);
+    if host.rg_code == 2 {
+        match tg_invalid_glob_message(stderr) {
+            Some(m) => {
+                return tgr_exec_error(str_cat(tgr_lit("Invalid glob in include "), m), args, requests, trace);
+            },
+            None => { }
+        }
+        if tgr_contains_sub(stderr, tgr_lit("regex parse error"))
+            || tgr_contains_sub(stderr, tgr_lit("error parsing regex")) {
+            return tgr_exec_error(str_cat(tgr_lit("Invalid regex pattern: "), tg_trim(stderr)), args, requests, trace);
+        };
+        // exit 2 partial results; absolute from location-or-cwd
+        let from: Str = cwd;
+        match location {
+            Some(l) => { from = l; },
+            None => { }
+        }
+        return tgr_finish(max_bytes, host, cwd, location, search_cwd, limit, from, requests, trace, args);
+    };
+    if host.rg_code != 0 && host.rg_code != 1 {
+        return tgr_exec_error(str_cat(tgr_lit("Unable to grep for "), input.pattern), args, requests, trace);
+    };
+    if host.rg_code == 1 {
+        return tgr_code1_result(max_bytes, args, requests, trace);
+    };
+    // normal branch: absolute from plain cwd (original quirk)
+    return tgr_finish(max_bytes, host, cwd, location, search_cwd, limit, cwd, requests, trace, args);
+}
+
+// ---- exact float_of_string (bignum rounding, after generation) ----
+
+fn tgrbn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn tgrbn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn tgrbn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn tgrbn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn tgrbn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn tgrbn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tgrbn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return tgrbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn tgrbn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = tgrbn_bitlen(a);
+    let lb: i64 = tgrbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn tgrbn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct TgrDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn tgrbn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> TgrDiv {
+    let rem: Vec<u32> = tgrbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = tgrbn_bitlen(num) - tgrbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = tgrbn_shl(den, i);
+        if tgrbn_cmp(&rem, &d) >= 0 {
+            tgrbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return TgrDiv { q: q, sticky: !tgrbn_is_zero(&rem) };
+}
+
+fn u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn tgr_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if tgrbn_is_zero(num) { return 0; };
+    let bl: i64 = tgrbn_bitlen(num) - tgrbn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = tgrbn_copy(num);
+    let d2: Vec<u32> = tgrbn_copy(den);
+    if k >= 0 {
+        n2 = tgrbn_shl(num, k);
+    } else {
+        d2 = tgrbn_shl(den, 0 - k);
+    };
+    let div: TgrDiv = tgrbn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct TgrParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn tgr_f64_parts(f: f64) -> TgrParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return TgrParts { m: frac, e: -1074 };
+    };
+    return TgrParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn tgrbn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn tgr_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = tgrbn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = tgrbn_pow5(k);
+        tgrbn_mul_bn(&num, &p5);
+    } else {
+        den = tgrbn_pow5(0 - k);
+    };
+    let bl: i64 = tgrbn_bitlen(&num) - tgrbn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = tgrbn_copy(&num);
+    let d2: Vec<u32> = tgrbn_copy(&den);
+    if kk >= 0 {
+        n2 = tgrbn_shl(&num, kk);
+    } else {
+        d2 = tgrbn_shl(&den, 0 - kk);
+    };
+    let div: TgrDiv = tgrbn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn tgrbn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        tgrbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn tgr_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn tgr_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn tgr_match_word(s: Str, start: u64, word: Str) -> bool {
+    if start + word.len != s.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < word.len && ok {
+        if tgr_lower(str_byte(s, start + i)) != str_byte(word, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn tgr_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+struct TgrParseF {
+    ok: bool,
+    bits: u64,
+}
+
+fn tgr_parse_fail() -> TgrParseF {
+    return TgrParseF { ok: false, bits: 0 };
+}
+
+// Decimal digit run with underscores: returns digits value
+// accumulated into bn and count via struct.
+struct TgrDigits {
+    bn: Vec<u32>,
+    count: i64,
+    next: u64,
+}
+
+fn tgr_scan_decimal_digits(s: Str, start: u64) -> TgrDigits {
+    let bn: Vec<u32> = tgrbn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            tgrbn_mul_small(&bn, 10);
+            tgrbn_add_small(&bn, (c - 48) as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return TgrDigits { bn: bn, count: count, next: i };
+}
+
+fn tgr_scan_hex_digits(s: Str, start: u64) -> TgrDigits {
+    let bn: Vec<u32> = tgrbn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        let v: i64 = tgr_hex_val(c);
+        if v >= 0 {
+            tgrbn_mul_small(&bn, 16);
+            tgrbn_add_small(&bn, v as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return TgrDigits { bn: bn, count: count, next: i };
+}
+
+// Exponent digits (decimal, underscores allowed); value
+// capped at 1000000 in magnitude.
+struct TgrExp {
+    ok: bool,
+    value: i64,
+    next: u64,
+}
+
+fn tgr_scan_exponent(s: Str, start: u64) -> TgrExp {
+    let i: u64 = start;
+    let neg: bool = false;
+    if i < s.len && (str_byte(s, i) == 43 || str_byte(s, i) == 45) {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let value: i64 = 0;
+    let count: i64 = 0;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            if value < 1000000 {
+                value = value * 10 + (c - 48);
+            };
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    if count == 0 { return TgrExp { ok: false, value: 0, next: i }; };
+    if neg { value = 0 - value; };
+    return TgrExp { ok: true, value: value, next: i };
+}
+
+fn tgr_float_bits_of_string(s: Str) -> TgrParseF {
+    let i: u64 = 0;
+    while i < s.len && tgr_is_space(str_byte(s, i)) { i = i + 1; }
+    if i >= s.len { return tgr_parse_fail(); };
+    let neg: bool = false;
+    if str_byte(s, i) == 43 || str_byte(s, i) == 45 {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let sitgr_bits: u64 = 0;
+    if neg { sitgr_bits = 9223372036854775808; };
+    if tgr_match_word(s, i, tgr_s("inf")) || tgr_match_word(s, i, tgr_s("infinity")) {
+        return TgrParseF { ok: true, bits: sitgr_bits | 9218868437227405312 };
+    };
+    if tgr_match_word(s, i, tgr_s("nan")) {
+        return TgrParseF { ok: true, bits: sitgr_bits | 9221120237041090560 };
+    };
+    if i + 1 < s.len && str_byte(s, i) == 48 && (str_byte(s, i + 1) == 120 || str_byte(s, i + 1) == 88) {
+        let int_part: TgrDigits = tgr_scan_hex_digits(s, i + 2);
+        let frac_part: TgrDigits = TgrDigits { bn: tgrbn_zero(), count: 0, next: int_part.next };
+        let mant: Vec<u32> = int_part.bn;
+        let frac_digits: i64 = 0;
+        let next: u64 = int_part.next;
+        if next < s.len && str_byte(s, next) == 46 {
+            frac_part = tgr_scan_hex_digits(s, next + 1);
+            let j: i64 = 0;
+            while j < frac_part.count {
+                tgrbn_mul_small(&mant, 16);
+                j = j + 1;
+            }
+            tgrbn_add_bn(&mant, &frac_part.bn);
+            frac_digits = frac_part.count;
+            next = frac_part.next;
+        };
+        if int_part.count + frac_digits == 0 { return tgr_parse_fail(); };
+        let pexp: i64 = 0;
+        if next < s.len && (str_byte(s, next) == 112 || str_byte(s, next) == 80) {
+            let e: TgrExp = tgr_scan_exponent(s, next + 1);
+            if !e.ok { return tgr_parse_fail(); };
+            pexp = e.value;
+            next = e.next;
+        };
+        if next != s.len { return tgr_parse_fail(); };
+        if tgrbn_is_zero(&mant) { return TgrParseF { ok: true, bits: sitgr_bits }; };
+        let exp2: i64 = pexp - 4 * frac_digits;
+        if exp2 > 10000 { return TgrParseF { ok: true, bits: sitgr_bits | 9218868437227405312 }; };
+        if exp2 < -10000 { return TgrParseF { ok: true, bits: sitgr_bits }; };
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return TgrParseF { ok: true, bits: sitgr_bits | tgr_round_ratio(&mant, &one, exp2) };
+    };
+    let int_part: TgrDigits = tgr_scan_decimal_digits(s, i);
+    let digits: Vec<u32> = int_part.bn;
+    let frac_digits: i64 = 0;
+    let next: u64 = int_part.next;
+    if next < s.len && str_byte(s, next) == 46 {
+        let frac_part: TgrDigits = tgr_scan_decimal_digits(s, next + 1);
+        let j: i64 = 0;
+        while j < frac_part.count {
+            tgrbn_mul_small(&digits, 10);
+            j = j + 1;
+        }
+        tgrbn_add_bn(&digits, &frac_part.bn);
+        frac_digits = frac_part.count;
+        next = frac_part.next;
+    };
+    if int_part.count + frac_digits == 0 { return tgr_parse_fail(); };
+    let exp10: i64 = 0 - frac_digits;
+    if next < s.len && (str_byte(s, next) == 101 || str_byte(s, next) == 69) {
+        let e: TgrExp = tgr_scan_exponent(s, next + 1);
+        if !e.ok { return tgr_parse_fail(); };
+        exp10 = exp10 + e.value;
+        next = e.next;
+    };
+    if next != s.len { return tgr_parse_fail(); };
+    if tgrbn_is_zero(&digits) { return TgrParseF { ok: true, bits: sitgr_bits }; };
+    let total_digits: i64 = int_part.count + frac_digits;
+    if exp10 >= 0 {
+        if exp10 > 400 { return TgrParseF { ok: true, bits: sitgr_bits | 9218868437227405312 }; };
+        let num: Vec<u32> = tgrbn_copy(&digits);
+        let p5: Vec<u32> = tgrbn_pow5(exp10);
+        tgrbn_mul_bn(&num, &p5);
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return TgrParseF { ok: true, bits: sitgr_bits | tgr_round_ratio(&num, &one, exp10) };
+    };
+    if total_digits + exp10 < -330 {
+        return TgrParseF { ok: true, bits: sitgr_bits };
+    };
+    let den: Vec<u32> = tgrbn_pow5(0 - exp10);
+    return TgrParseF { ok: true, bits: sitgr_bits | tgr_round_ratio(&digits, &den, exp10) };
+}
+
+fn tgrbn_add_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn tgrbn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+// float_of_string_opt equivalent: TgrParseF { ok, bits }
+// (Option<f64> is outside the SLA subset, GAPS.md G6).
+fn tgr_float_of_string(s: Str) -> TgrParseF {
+    return tgr_float_bits_of_string(s);
+}
+

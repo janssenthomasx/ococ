@@ -1,0 +1,4 @@
+name = "tool_grep"
+deps = ["str_util", "float_bits_util", "json", "tool_glob"]
+entry = "src/tool_grep.sla"
+oracle = "lib/tool_grep.ml (+ lib/tool_glob.ml, lib/json.ml, lib/message.ml, tests/stubs/*, fake rg)"

@@ -1,0 +1,557 @@
+// tool_grep differential harness: mirrors tool_grep_oracle.ml.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tool_glob/src/tool_glob.sla"
+@import "../src/tool_grep.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < s.len {
+        let n: i64 = str_byte(s, i);
+        if n >= 32 && n <= 126 && n != 92 && n != 124 {
+            out = str_cat(out, str_sub(s, i, 1));
+        } else {
+            out = str_cat(out, str_from_string("\\x"));
+            out = str_cat(out, hex2(n));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+
+fn hex2(n: i64) -> Str {
+    let digits: Str = str_from_string("0123456789abcdef");
+    let out: Str = str_sub(digits, n / 16, 1);
+    out = str_cat(out, str_sub(digits, n % 16, 1));
+    return out;
+}
+
+fn find_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fix() -> Str { return str_from_string("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-w-evidence/tool_grep/fix"); }
+fn proj() -> Str { return str_cat(fix(), str_from_string("/proj")); }
+fn bstr(b: bool) -> Str { if b { return str_from_string("true"); }; return str_from_string("false"); }
+
+fn json_esc(s: Str) -> Str {
+    let out: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < s.len {
+        let n: i64 = str_byte(s, i);
+        if n == 34 { out = str_cat(out, str_from_string("\\\"")); }
+        else if n == 92 { out = str_cat(out, str_from_string("\\\\")); }
+        else if n < 32 {
+            out = str_cat(out, str_from_string("\\u00"));
+            out = str_cat(out, hex2(n));
+        } else { out = str_cat(out, str_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sub_json(text: Str, start: i64, end_: i64) -> Str {
+    let out: Str = str_from_string("{\"match\":{\"text\":\"");
+    out = str_cat(out, json_esc(text));
+    out = str_cat(out, str_from_string("\"},\"start\":"));
+    out = str_cat(out, tg_i64_s(start));
+    out = str_cat(out, str_from_string(",\"end\":"));
+    out = str_cat(out, tg_i64_s(end_));
+    out = str_cat(out, str_from_string("}"));
+    return out;
+}
+
+fn match_line(path_text: Str, lines_text: Str, line_number: Str, offset: Str, subs: Vec<TgrSubmatch>) -> Str {
+    let out: Str = str_from_string("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"");
+    out = str_cat(out, json_esc(path_text));
+    out = str_cat(out, str_from_string("\"},\"lines\":{\"text\":\""));
+    out = str_cat(out, json_esc(lines_text));
+    out = str_cat(out, str_from_string("\"},\"line_number\":"));
+    out = str_cat(out, line_number);
+    out = str_cat(out, str_from_string(",\"absolute_offset\":"));
+    out = str_cat(out, offset);
+    out = str_cat(out, str_from_string(",\"submatches\":["));
+    let i: i64 = 0;
+    while i < len(subs) {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, sub_json(subs[i].text, subs[i].start, subs[i].end_));
+        i = i + 1;
+    }
+    out = str_cat(out, str_from_string("]}}"));
+    return out;
+}
+
+fn one_sub(text: Str, start: i64, end_: i64) -> Vec<TgrSubmatch> {
+    let v: Vec<TgrSubmatch> = Vec::new();
+    v.push(TgrSubmatch { text: text, start: start, end_: end_ });
+    return v;
+}
+
+fn no_subs() -> Vec<TgrSubmatch> { return Vec::new(); }
+
+fn def_subs() -> Vec<TgrSubmatch> { return one_sub(str_from_string("world"), 6, 11); }
+
+fn def_line() -> Str {
+    return match_line(str_from_string("src/a.ts"), str_from_string("hello world\n"), str_from_string("3"), str_from_string("42"), def_subs());
+}
+
+fn match_s(m: &TgrMatch) -> Str {
+    let out: Str = esc(m.entry_path);
+    out = str_cat(out, str_from_string(":"));
+    out = str_cat(out, m.entry_type);
+    out = str_cat(out, str_from_string(":"));
+    out = str_cat(out, tg_i64_s(m.line));
+    out = str_cat(out, str_from_string(":"));
+    out = str_cat(out, tg_i64_s(m.offset));
+    out = str_cat(out, str_from_string(":["));
+    out = str_cat(out, esc(m.text));
+    out = str_cat(out, str_from_string("]:["));
+    let i: i64 = 0;
+    while i < len(m.submatches) {
+        if i > 0 { out = str_cat(out, str_from_string(";")); };
+        out = str_cat(out, esc(m.submatches[i].text));
+        out = str_cat(out, str_from_string(","));
+        out = str_cat(out, tg_i64_s(m.submatches[i].start));
+        out = str_cat(out, str_from_string(","));
+        out = str_cat(out, tg_i64_s(m.submatches[i].end_));
+        i = i + 1;
+    }
+    out = str_cat(out, str_from_string("]"));
+    return out;
+}
+
+fn parse_case(label: Str, cwd: Str, search_cwd: Str, text: Str) {
+    let r: Str = str_from_string("none");
+    match tgr_parse_match(cwd, search_cwd, text) {
+        Some(m) => { r = match_s(&m); },
+        None => { }
+    }
+    let out: Str = str_from_string("parse|");
+    out = str_cat(out, label);
+    out = str_cat(out, str_from_string("|"));
+    out = str_cat(out, r);
+    out = str_cat(out, str_from_string("|is="));
+    out = str_cat(out, bstr(tgr_is_match_line(text)));
+    str_println(out);
+}
+
+fn rep(byte: i64, n: i64) -> Str {
+    let out: Str = str_from_string("");
+    let chunk: Str = str_from_string("");
+    let b: Vec<u8> = Vec::new();
+    b.push(byte as u8);
+    chunk = str_from_vec(b);
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, chunk);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rep_str(s: Str, n: i64) -> Str {
+    let out: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn emoji() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(240); b.push(159); b.push(152); b.push(128);
+    return str_from_vec(b);
+}
+
+fn eacute() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(195); b.push(169);
+    return str_from_vec(b);
+}
+
+fn l(s: string) -> Str { return str_from_string(s); }
+
+fn parse_cases() {
+    let p: Str = proj();
+    parse_case(l("p00"), p, p, def_line());
+    parse_case(l("p01"), p, p, l("{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"x\"}}}"));
+    parse_case(l("p02"), p, p, l("{\"type\":\"end\",\"data\":{}}"));
+    parse_case(l("p03"), p, p, l("not json"));
+    parse_case(l("p04"), p, p, l(""));
+    parse_case(l("p05"), p, p, str_cat(def_line(), l(" trailing")));
+    parse_case(l("p06"), p, p, match_line(l("./src/../src/b.ts"), l("hello world\n"), l("3"), l("42"), def_subs()));
+    parse_case(l("p07"), p, str_cat(p, l("/src")), match_line(l("sub/c.ts"), l("hello world\n"), l("3"), l("42"), def_subs()));
+    parse_case(l("p08"), str_cat(p, l("/src")), p, def_line());
+    parse_case(l("p09"), p, p, match_line(l("/abs/path.ts"), l("hello world\n"), l("3"), l("42"), def_subs()));
+    parse_case(l("p10"), p, p, l("{\"type\":\"x\",\"type\":\"match\",\"data\":{}}"));
+    parse_case(l("p11"), p, p, l("{\"type\":\"match\"}"));
+    parse_case(l("p12"), p, p, l("{\"type\":\"match\",\"data\":null}"));
+    parse_case(l("p13"), p, p, l("{\"type\":\"match\",\"data\":{}}"));
+    parse_case(l("p14"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("2.9"), l("-2.9"), def_subs()));
+    parse_case(l("p15"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("1e2"), l("1e30"), def_subs()));
+    parse_case(l("p16"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("4611686018427387904"), l("1e19"), def_subs()));
+    parse_case(l("p17"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("1e"), l("42"), def_subs()));
+    parse_case(l("p18"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("+7"), l(".5"), def_subs()));
+    parse_case(l("p19"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("5."), l("1e999"), def_subs()));
+    parse_case(l("p20"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("1.2.3"), l("42"), def_subs()));
+    parse_case(l("p21"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("\"9\""), l("true"), def_subs()));
+    parse_case(l("p22"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("3"), l("42"), no_subs()));
+    let many: Vec<TgrSubmatch> = Vec::new();
+    let i: i64 = 0;
+    while i < 105 {
+        many.push(TgrSubmatch { text: str_cat(l("m"), tg_i64_s(i)), start: i, end_: i + 1 });
+        i = i + 1;
+    }
+    parse_case(l("p23"), p, p, match_line(l("src/a.ts"), l("hello world\n"), l("3"), l("42"), many));
+    parse_case(l("p24"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"bytes\":\"c3JjL2EudHM=\"},\"lines\":{\"bytes\":\"aGVsbG8=\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[{\"match\":{\"bytes\":\"aGk=\"},\"start\":0,\"end\":2}]}}"));
+    parse_case(l("p25"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"bytes\":\"//8=\"},\"lines\":{\"bytes\":\"YQ==\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p26"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":5,\"bytes\":\"Yg==\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p27"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\ud83d\\ude00b\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p28"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\ud83db\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p29"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\ud83d\\u0041b\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p30"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\ud83d\\n\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p31"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\ud83d\\uZZZZ\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p32"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\u1_23b\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p33"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\u_123b\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p34"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\u123_b\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p35"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\x\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p36"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\\/b\\b\\f\\r\\t\"},\"lines\":{\"text\":\"x\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}"));
+    parse_case(l("p37"), p, p, l("  { \"type\" : \"match\" , \"data\" : { \"path\" : { \"text\" : \"w.ts\" } , \"lines\" : { \"text\" : \"y\" } , \"line_number\" : 8 , \"absolute_offset\" : 9 , \"submatches\" : [ ] } }  "));
+    parse_case(l("p38"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"w.ts\"},\"lines\":{\"text\":\"y\"},\"line_number\":8,\"absolute_offset\":9,\"submatches\":{}}}"));
+    parse_case(l("p39"), p, p, l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"w.ts\"},\"lines\":{\"text\":\"y\"},\"line_number\":8,\"absolute_offset\":9,\"submatches\":[{\"start\":\"x\"},{\"match\":{\"text\":\"z\"}}]}}"));
+    parse_case(l("v00"), p, p, match_line(l("src/a.ts"), rep(97, 2500), l("3"), l("42"), one_sub(l("a"), 0, 1)));
+    parse_case(l("v01"), p, p, match_line(l("src/a.ts"), rep(97, 2500), l("3"), l("42"), one_sub(l("a"), 1250, 1251)));
+    parse_case(l("v02"), p, p, match_line(l("src/a.ts"), rep(97, 2500), l("3"), l("42"), one_sub(l("a"), 2499, 2500)));
+    parse_case(l("v03"), p, p, match_line(l("src/a.ts"), rep(97, 2000), l("3"), l("42"), one_sub(l("a"), 100, 101)));
+    parse_case(l("v04"), p, p, match_line(l("src/a.ts"), rep(97, 2001), l("3"), l("42"), one_sub(l("a"), 100, 101)));
+    let em_text: Str = str_cat(rep(97, 1999), emoji());
+    em_text = str_cat(em_text, rep(98, 100));
+    parse_case(l("v05"), p, p, match_line(l("src/a.ts"), em_text, l("3"), l("42"), one_sub(l("x"), 1999, 2003)));
+    parse_case(l("v06"), p, p, match_line(l("src/a.ts"), em_text, l("3"), l("42"), one_sub(l("x"), 2001, 2003)));
+    parse_case(l("v07"), p, p, match_line(l("src/a.ts"), em_text, l("3"), l("42"), one_sub(l("x"), 2000, 2001)));
+    parse_case(l("v08"), p, p, match_line(l("src/a.ts"), rep_str(eacute(), 2100), l("3"), l("42"), one_sub(l("x"), 4198, 4200)));
+    parse_case(l("v09"), p, p, match_line(l("src/a.ts"), rep_str(eacute(), 1500), l("3"), l("42"), one_sub(l("x"), 10, 12)));
+    parse_case(l("v10"), p, p, match_line(l("src/a.ts"), rep(97, 2500), l("3"), l("42"), no_subs()));
+    parse_case(l("v11"), p, p, match_line(l("src/a.ts"), rep(97, 3000), l("3"), l("42"), one_sub(l("a"), 5000, 5001)));
+    parse_case(l("v12"), p, p, match_line(l("src/a.ts"), rep(97, 3000), l("3"), l("42"), one_sub(l("a"), -5, 0)));
+}
+
+fn mk_match(path: Str, line_no: i64, text: Str, subs: Vec<TgrSubmatch>) -> TgrMatch {
+    return TgrMatch { entry_path: path, entry_type: l("file"), line: line_no, offset: 0, text: text, submatches: subs };
+}
+
+fn render_case(label: Str, max_bytes: i64, matches: &Vec<TgrMatch>, truncated: bool) {
+    let out: Str = l("render|");
+    out = str_cat(out, label);
+    out = str_cat(out, l("|"));
+    out = str_cat(out, esc(tgr_to_model_content(max_bytes, matches, truncated)));
+    str_println(out);
+}
+
+fn two_subs() -> Vec<TgrSubmatch> {
+    let v: Vec<TgrSubmatch> = Vec::new();
+    v.push(TgrSubmatch { text: l("a"), start: 0, end_: 1 });
+    v.push(TgrSubmatch { text: l("a"), start: 5, end_: 6 });
+    return v;
+}
+
+fn render_cases_a() {
+    let dflt: i64 = tgr_max_output_bytes();
+    let empty: Vec<TgrMatch> = Vec::new();
+    render_case(l("r00"), dflt, &empty, false);
+    render_case(l("r01"), dflt, &empty, true);
+    let m1: Vec<TgrMatch> = Vec::new();
+    m1.push(mk_match(l("a.ts"), 3, l("hello"), one_sub(l("h"), 0, 1)));
+    render_case(l("r02"), dflt, &m1, false);
+    let m3: Vec<TgrMatch> = Vec::new();
+    m3.push(mk_match(l("a.ts"), 3, l("hello"), no_subs()));
+    m3.push(mk_match(l("a.ts"), 9, l("world"), no_subs()));
+    m3.push(mk_match(l("b.ts"), 1, l("x"), no_subs()));
+    render_case(l("r03"), dflt, &m3, false);
+    render_case(l("r04"), dflt, &m1, true);
+    let m5: Vec<TgrMatch> = Vec::new();
+    m5.push(mk_match(l("a.ts"), 3, rep(97, 2100), two_subs()));
+    render_case(l("r05"), dflt, &m5, false);
+    let hundred: Vec<TgrSubmatch> = Vec::new();
+    let i: i64 = 0;
+    while i < 100 {
+        hundred.push(TgrSubmatch { text: l("a"), start: i, end_: i + 1 });
+        i = i + 1;
+    }
+    let m6: Vec<TgrMatch> = Vec::new();
+    m6.push(mk_match(l("a.ts"), 3, rep(97, 2100), hundred));
+    render_case(l("r06"), dflt, &m6, false);
+    let m7: Vec<TgrMatch> = Vec::new();
+    m7.push(mk_match(l("a.ts"), 3, rep(97, 2100), one_sub(l("a"), 0, 1)));
+    render_case(l("r07"), dflt, &m7, false);
+}
+
+fn render_cases_b() {
+    let dflt: i64 = tgr_max_output_bytes();
+    let m8: Vec<TgrMatch> = Vec::new();
+    m8.push(mk_match(l("a.ts"), 3, l("short"), two_subs()));
+    render_case(l("r08"), dflt, &m8, false);
+    let m3: Vec<TgrMatch> = Vec::new();
+    m3.push(mk_match(l("a.ts"), 3, l("hello"), no_subs()));
+    m3.push(mk_match(l("a.ts"), 9, l("world"), no_subs()));
+    m3.push(mk_match(l("b.ts"), 1, l("x"), no_subs()));
+    render_case(l("r09"), 120, &m3, false);
+    let m1: Vec<TgrMatch> = Vec::new();
+    m1.push(mk_match(l("a.ts"), 3, l("hello"), one_sub(l("h"), 0, 1)));
+    render_case(l("r10"), 60, &m1, false);
+    let m5f: Vec<TgrMatch> = Vec::new();
+    let j: i64 = 0;
+    while j < 5 {
+        m5f.push(mk_match(str_cat(str_cat(l("f"), tg_i64_s(j)), l(".ts")), j, l("text"), no_subs()));
+        j = j + 1;
+    }
+    render_case(l("r11"), 100000, &m5f, false);
+    render_case(l("r12"), 200, &m5f, false);
+    let m13: Vec<TgrMatch> = Vec::new();
+    m13.push(mk_match(l(""), 1, l("t"), no_subs()));
+    render_case(l("r13"), dflt, &m13, false);
+    let m14: Vec<TgrMatch> = Vec::new();
+    let subs14: Vec<TgrSubmatch> = Vec::new();
+    subs14.push(TgrSubmatch { text: l("a"), start: 0, end_: 1 });
+    subs14.push(TgrSubmatch { text: l("a"), start: 2, end_: 3 });
+    m14.push(mk_match(l("a.ts"), 3, rep(97, 2003), subs14));
+    render_case(l("r14"), dflt, &m14, false);
+}
+
+fn req_s(r: &TgPermReq) -> Str {
+    let out: Str = r.action;
+    out = str_cat(out, l(":"));
+    let i: i64 = 0;
+    while i < len(r.resources) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, esc(r.resources[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, l(":"));
+    if r.has_save {
+        let j: i64 = 0;
+        while j < len(r.save) {
+            if j > 0 { out = str_cat(out, l(",")); };
+            out = str_cat(out, esc(r.save[j]));
+            j = j + 1;
+        }
+    } else {
+        out = str_cat(out, l("-"));
+    };
+    out = str_cat(out, l(":"));
+    out = str_cat(out, json_t_to_string(JsonT::JObject(r.metadata)));
+    return out;
+}
+
+fn reqs_s(rs: &Vec<TgPermReq>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(rs) {
+        if i > 0 { out = str_cat(out, l(";;")); };
+        out = str_cat(out, req_s(&rs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mk_input(pattern: Str, has_path: bool, path: Str, has_include: bool, include_: Str,
+            literal: i64, case_sensitive: i64, has_limit: bool, limit: i64) -> TgrInput {
+    return TgrInput {
+        pattern: pattern, has_path: has_path, path: path,
+        has_include: has_include, include_: include_,
+        literal: literal, case_sensitive: case_sensitive,
+        has_limit: has_limit, limit: limit,
+    };
+}
+
+fn ext_of(s: Str) -> TgExternal {
+    if s.len == 0 { return tg_no_external(); };
+    let bar: i64 = find_byte(s, 124);
+    if bar < 0 {
+        return TgExternal { has: true, resource: s, has_save: false, save: l("") };
+    };
+    let res: Str = str_sub(s, 0, bar);
+    let save: Str = str_sub(s, bar + 1, s.len - bar - 1);
+    return TgExternal { has: true, resource: res, has_save: true, save: save };
+}
+
+fn perm_case(label: Str, ext: Str, input: TgrInput) {
+    let out: Str = l("perm|");
+    out = str_cat(out, label);
+    out = str_cat(out, l("|"));
+    let reqs: Vec<TgPermReq> = tgr_permission_requests(ext_of(ext), &input);
+    out = str_cat(out, reqs_s(&reqs));
+    str_println(out);
+}
+
+fn render_cases() {
+    render_cases_a();
+    render_cases_b();
+}
+
+fn perm_cases() {
+    perm_case(l("p00"), l(""), mk_input(l("foo"), false, l(""), false, l(""), -1, -1, false, 0));
+    perm_case(l("p01"), l(""), mk_input(l("foo"), true, l("src"), true, l("*.ts"), 1, 0, true, 5));
+    perm_case(l("p02"), l("/ext"), mk_input(l("a b"), true, l("~/x"), false, l(""), 0, 1, true, 0));
+    perm_case(l("p03"), l("/ext2|/save2"), mk_input(l(""), false, l(""), true, l(""), -1, -1, false, 0));
+    perm_case(l("p04"), l("|"), mk_input(l("x"), true, l("/abs"), false, l(""), -1, -1, true, 100));
+}
+
+fn split_lines(content: Str) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < content.len {
+        if str_byte(content, i) == 10 {
+            lines.push(str_sub(content, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    lines.push(str_sub(content, start, content.len - start));
+    return lines;
+}
+
+fn mk_host(kind: i64, code: i64, stderr: Str, timed_out: bool, content: Str, ext: Str, deny: i64, rg_present: bool) -> TgrHost {
+    let rg: Option<Str> = if rg_present { Some(l("/fake/rg")) } else { None };
+    return TgrHost {
+        home: Some(fix()),
+        rg: rg,
+        path_kind: kind,
+        rg_code: code,
+        rg_stderr: stderr,
+        rg_timed_out: timed_out,
+        rg_lines: split_lines(content),
+        deny_at: deny,
+        external: ext_of(ext),
+    };
+}
+
+fn args_s(args: &Vec<Str>) -> Str {
+    if len(args) == 0 { return l("-"); };
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(args) {
+        if i > 0 { out = str_cat(out, l(" ")); };
+        out = str_cat(out, esc(args[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn exec_case(label: Str, host: TgrHost, location: Option<Str>, input: TgrInput) {
+    let r: TgrExecResult = tgr_execute(tgr_max_output_bytes(), &host, proj(), location, &input);
+    let out: Str = l("exec|");
+    out = str_cat(out, label);
+    out = str_cat(out, l("|"));
+    if !r.ok {
+        out = str_cat(out, l("ok=false|err="));
+        out = str_cat(out, esc(r.err));
+        out = str_cat(out, l("|matches=|trunc=false|count=0|content=|args="));
+        out = str_cat(out, args_s(&r.args));
+        out = str_cat(out, l("|reqs="));
+        out = str_cat(out, reqs_s(&r.requests));
+        out = str_cat(out, l("|trace="));
+        out = str_cat(out, r.auth_trace);
+    } else {
+        out = str_cat(out, l("ok=true|err=|matches="));
+        let i: i64 = 0;
+        while i < len(r.matches) {
+            if i > 0 { out = str_cat(out, l(";")); };
+            out = str_cat(out, match_s(&r.matches[i]));
+            i = i + 1;
+        }
+        out = str_cat(out, l("|trunc="));
+        out = str_cat(out, bstr(r.truncated));
+        out = str_cat(out, l("|count="));
+        out = str_cat(out, tg_i64_s(r.count));
+        out = str_cat(out, l("|content="));
+        out = str_cat(out, esc(r.content));
+        out = str_cat(out, l("|args="));
+        out = str_cat(out, args_s(&r.args));
+        out = str_cat(out, l("|reqs="));
+        out = str_cat(out, reqs_s(&r.requests));
+        out = str_cat(out, l("|trace="));
+        out = str_cat(out, r.auth_trace);
+    };
+    str_println(out);
+}
+
+fn two_matches() -> Str {
+    let out: Str = l("{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"src/a.ts\"}}}\n");
+    out = str_cat(out, def_line());
+    out = str_cat(out, l("\n"));
+    out = str_cat(out, match_line(l("src/b.ts"), l("second hit\n"), l("7"), l("100"), one_sub(l("hit"), 7, 10)));
+    out = str_cat(out, l("\n{\"type\":\"end\",\"data\":{}}\n"));
+    return out;
+}
+
+fn three_matches() -> Str {
+    let out: Str = def_line();
+    out = str_cat(out, l("\n"));
+    out = str_cat(out, match_line(l("src/b.ts"), l("b\n"), l("1"), l("42"), one_sub(l("b"), 0, 1)));
+    out = str_cat(out, l("\n"));
+    out = str_cat(out, match_line(l("src/c.ts"), l("c\n"), l("2"), l("42"), one_sub(l("c"), 0, 1)));
+    out = str_cat(out, l("\n"));
+    return out;
+}
+
+fn bad_byte_line() -> Str {
+    let b: Vec<u8> = Vec::new();
+    let pre: Str = l("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"src/a.ts\"},\"lines\":{\"text\":\"bad ");
+    let i: i64 = 0;
+    while i < pre.len { b.push(str_byte(pre, i) as u8); i = i + 1; }
+    b.push(255);
+    let post: Str = l(" byte\n\"},\"line_number\":1,\"absolute_offset\":0,\"submatches\":[]}}\n");
+    let j: i64 = 0;
+    while j < post.len { b.push(str_byte(post, j) as u8); j = j + 1; }
+    return str_from_vec(b);
+}
+
+fn exec_cases() {
+    let none_loc: Option<Str> = None;
+    exec_case(l("e00"), mk_host(0, 0, l(""), false, two_matches(), l(""), -1, true), none_loc, mk_input(l("world"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e01"), mk_host(0, 0, l(""), false, l(""), l(""), -1, true), none_loc, mk_input(l(""), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e02"), mk_host(0, 0, l(""), false, l(""), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, true, 0));
+    exec_case(l("e03"), mk_host(0, 0, l(""), false, l(""), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, true, -3));
+    exec_case(l("e04"), mk_host(0, 0, l(""), false, l(""), l(""), -1, false), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e05"), mk_host(0, 0, l(""), false, l(""), l(""), -1, false), none_loc, mk_input(l(""), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e06"), mk_host(0, 0, l(""), false, l(""), l(""), 0, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e07"), mk_host(0, 0, l(""), false, l(""), l("/ext"), 0, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e08"), mk_host(0, 0, l(""), false, l(""), l("/ext"), 1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e09"), mk_host(-1, 0, l(""), false, l(""), l(""), -1, true), none_loc, mk_input(l("x"), true, l("nope"), false, l(""), -1, -1, false, 0));
+    exec_case(l("e10"), mk_host(1, 0, l(""), false, str_cat(match_line(l("file.txt"), l("in file\n"), l("3"), l("42"), one_sub(l("file"), 3, 7)), l("\n")), l(""), -1, true), none_loc, mk_input(l("file"), true, l("../file.txt"), false, l(""), -1, -1, false, 0));
+    exec_case(l("e11"), mk_host(2, 0, l(""), false, str_cat(match_line(l("x"), l("fifo hit\n"), l("3"), l("42"), one_sub(l("hit"), 5, 8)), l("\n")), l(""), -1, true), none_loc, mk_input(l("hit"), true, l("../fifo"), false, l(""), -1, -1, false, 0));
+    exec_case(l("e12"), mk_host(0, 0, l(""), false, two_matches(), l(""), -1, true), none_loc, mk_input(l("w.rld"), true, l("src"), true, l("*.ts"), 1, 0, true, 5));
+    exec_case(l("e13"), mk_host(0, 0, l(""), false, two_matches(), l(""), -1, true), none_loc, mk_input(l("w"), false, l(""), true, l(""), 0, 1, false, 0));
+    exec_case(l("e14"), mk_host(0, 1, l(""), false, l(""), l(""), -1, true), none_loc, mk_input(l("zzz"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e15"), mk_host(0, 2, l("rg: invalid glob 'x': unclosed character class; maybe\n"), false, l(""), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), true, l("["), -1, -1, false, 0));
+    exec_case(l("e16"), mk_host(0, 2, l("regex parse error:\n    (\n    ^\nerror: unclosed group\n"), false, l(""), l(""), -1, true), none_loc, mk_input(l("("), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e17"), mk_host(0, 2, l("error parsing regex: bad\n"), false, l(""), l(""), -1, true), none_loc, mk_input(l("("), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e18"), mk_host(0, 2, l("some warning\n"), false, two_matches(), l(""), -1, true), none_loc, mk_input(l("world"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e19"), mk_host(0, 3, l("boom"), false, l(""), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e20"), mk_host(0, 0, l(""), false, three_matches(), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, true, 2));
+    exec_case(l("e21"), mk_host(0, 0, l(""), false, three_matches(), l(""), -1, true), Some(str_cat(proj(), l("/src"))), mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e22"), mk_host(0, 2, l("warn"), false, three_matches(), l(""), -1, true), Some(str_cat(proj(), l("/src"))), mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e23"), mk_host(0, 0, l(""), false, str_cat(match_line(l("src/a.ts"), rep(97, 2500), l("3"), l("42"), two_subs()), l("\n")), l(""), -1, true), none_loc, mk_input(l("a"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e24"), mk_host(0, 0, l(""), false, bad_byte_line(), l(""), -1, true), none_loc, mk_input(l("bad"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e25"), mk_host(0, 0, l(""), true, l(""), l(""), -1, true), none_loc, mk_input(l("x"), false, l(""), false, l(""), -1, -1, false, 0));
+    exec_case(l("e26"), mk_host(-1, 0, l(""), false, two_matches(), l("/ext|/sv"), 5, true), none_loc, mk_input(l("world"), true, l("~/x"), false, l(""), -1, -1, false, 0));
+}
+
+fn main() {
+    parse_cases();
+    render_cases();
+    perm_cases();
+    exec_cases();
+}
