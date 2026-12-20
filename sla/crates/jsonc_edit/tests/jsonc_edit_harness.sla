@@ -1,0 +1,494 @@
+// Differential harness for the jsonc_edit crate. Prints
+// canonical lines identical in format to
+// jsonc_edit_oracle.ml (modify/remove/format/scan probes).
+// Case tables are single dispatch functions (text_of /
+// num_of / path_of) to stay clear of the frontend's
+// same-signature cluster rejection (GAPS.md G8).
+@import "../src/jsonc_edit.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn jv_str(s: string) -> JsonT {
+    return JsonT::JString(str_from_string(s));
+}
+
+fn jv_num(s: string) -> JsonT {
+    return JsonT::JNumber(str_from_string(s));
+}
+
+fn jv_arr1(a: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    return JsonT::JArray(v);
+}
+
+fn jv_arr2(a: JsonT, b: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return JsonT::JArray(v);
+}
+
+fn jv_obj1(k: string, v: JsonT) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(JsonTField { key: str_from_string(k), value: v });
+    return JsonT::JObject(f);
+}
+
+fn jv_obj2(k1: string, v1: JsonT, k2: string, v2: JsonT) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(JsonTField { key: str_from_string(k1), value: v1 });
+    f.push(JsonTField { key: str_from_string(k2), value: v2 });
+    return JsonT::JObject(f);
+}
+
+fn jv_value(idx: i64) -> JsonT {
+    if idx == 0 { return jv_str("v"); };
+    if idx == 1 { return jv_arr2(jv_str("p1"), jv_str("p2")); };
+    if idx == 2 { return JsonT::JArray(Vec::new()); };
+    if idx == 3 { return jv_obj1("k", jv_num("1.50")); };
+    if idx == 4 { return JsonT::JObject(Vec::new()); };
+    if idx == 5 { return jv_num("-0.5e2"); };
+    if idx == 6 { return JsonT::JBool(true); };
+    if idx == 7 { return JsonT::JNull; };
+    if idx == 8 { return JsonT::JString(jv_esc_string()); };
+    if idx == 9 { return jv_obj1("x", jv_arr1(jv_obj1("y", JsonT::JBool(false)))); };
+    if idx == 10 { return jv_obj1("a\"b", jv_num("1")); };
+    if idx == 11 { return jv_str("é"); };
+    if idx == 12 { return jv_arr2(jv_num("1"), jv_num("2")); };
+    return jv_obj2("a", jv_num("1"), "b", jv_arr1(jv_str("s")));
+}
+
+fn jv_esc_string() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(97);
+    out.push(34);
+    out.push(98);
+    out.push(92);
+    out.push(99);
+    out.push(10);
+    out.push(100);
+    out.push(9);
+    out.push(101);
+    out.push(1);
+    out.push(102);
+    return str_from_vec(out);
+}
+
+// kind 0 = doc table, 1 = scan_string texts, 2 = skip texts,
+// 3 = scan_value texts, 4 = span keys.
+fn text_of(kind: i64, idx: i64) -> Str {
+    if kind == 1 {
+        if idx == 0 { return lit("  /*x*/ {"); };
+        if idx == 1 { return lit("//c\nx"); };
+        if idx == 2 { return lit("/* unclosed"); };
+        if idx == 3 { return lit("\"a\\\"b\" rest"); };
+        if idx == 4 { return lit("\"abc"); };
+        return lit("x\"a\"");
+    };
+    if kind == 2 {
+        if idx == 3 { return lit(" /*a*/ /*b*/ x"); };
+        return text_of(1, idx);
+    };
+    if kind == 3 {
+        if idx == 0 { return lit("[1, {\"a\": [2]}] tail"); };
+        if idx == 1 { return lit("{\"a\":1} x"); };
+        if idx == 2 { return lit("123, "); };
+        if idx == 3 { return lit("true}"); };
+        if idx == 4 { return lit("\"s\" "); };
+        if idx == 5 { return lit("[1,2"); };
+        if idx == 6 { return lit("  [1]  "); };
+        if idx == 7 { return lit("{\"a\": [1, 2}"); };
+        if idx == 8 { return lit("-1.5e3]"); };
+        return lit("null,");
+    };
+    if kind == 4 {
+        if idx == 5 { return lit("zz"); };
+        return lit("a");
+    };
+    if idx == 0 { return lit("{}"); };
+    if idx == 1 { return lit("{ }"); };
+    if idx == 2 { return lit("{ /* c */ }"); };
+    if idx == 3 { return lit("{\"a\": 1}"); };
+    if idx == 4 { return lit("{\n  \"a\": 1\n}"); };
+    if idx == 5 { return lit("{\n  \"a\": 1,\n}"); };
+    if idx == 6 { return lit("{\n  \"a\": 1, \"b\": 2\n}"); };
+    if idx == 7 { return lit("{\"plugins\": [\"x\"]}"); };
+    if idx == 8 { return lit("{\n  // comment\n  \"plugins\": [\n    \"a\",\n    \"b\"\n  ]\n}"); };
+    if idx == 9 { return lit("{\"a\": {\"b\": 1}}"); };
+    if idx == 10 { return lit("{\"a\": 5}"); };
+    if idx == 11 { return lit("{\"a\": [1,2]}"); };
+    if idx == 12 { return lit("[]"); };
+    if idx == 13 { return lit("not json"); };
+    if idx == 14 { return lit(""); };
+    if idx == 15 { return lit("{\"a\":1,\"a\":2}"); };
+    if idx == 16 { return lit("{\"a\" : \"x,y\"}"); };
+    if idx == 17 { return lit("{\"a\": \"{not}\"}"); };
+    if idx == 18 { return lit("{'a': 1}"); };
+    if idx == 19 { return lit("{\"a\": 1 /* tail */}"); };
+    if idx == 20 { return lit("{\"a\": [{\"b\": [1, {\"c\": 2}]}]}"); };
+    if idx == 21 { return lit("{\"a\":1} trailing"); };
+    if idx == 22 { return lit("  {\"a\":1}  "); };
+    if idx == 23 { return lit("{\"a\": true, \"b\": null}"); };
+    if idx == 24 { return lit("{\"a\": 1,}"); };
+    if idx == 25 { return lit("{\n\"a\": 1,\n\"b\": 2,\n}"); };
+    if idx == 26 { return lit("{\"a\": \"unterminated}"); };
+    if idx == 27 { return lit("{\"a\": }"); };
+    if idx == 28 { return lit("{\"a\" 1}"); };
+    if idx == 29 { return lit("{a: 1}"); };
+    if idx == 30 { return lit("{\n  \"a\": {\n    \"b\": 1\n  }\n}"); };
+    if idx == 31 { return lit("{\"a\":/*x*/1}"); };
+    return lit("{\"a\": \"x\" /* mid */, \"b\": 2}");
+}
+
+// kind 0 = modify doc, 1 = modify value idx, 2 = remove doc,
+// 3 = span doc.
+fn num_of(kind: i64, idx: i64) -> i64 {
+    if kind == 0 {
+        if idx == 0 { return 0; };
+        if idx == 1 { return 1; };
+        if idx == 2 { return 2; };
+        if idx == 3 { return 3; };
+        if idx == 4 { return 3; };
+        if idx == 5 { return 4; };
+        if idx == 6 { return 5; };
+        if idx == 7 { return 6; };
+        if idx == 8 { return 6; };
+        if idx == 9 { return 7; };
+        if idx == 10 { return 8; };
+        if idx == 11 { return 8; };
+        if idx == 12 { return 9; };
+        if idx == 13 { return 9; };
+        if idx == 14 { return 9; };
+        if idx == 15 { return 10; };
+        if idx == 16 { return 11; };
+        if idx == 17 { return 12; };
+        if idx == 18 { return 13; };
+        if idx == 19 { return 14; };
+        if idx == 20 { return 15; };
+        if idx == 21 { return 16; };
+        if idx == 22 { return 17; };
+        if idx == 23 { return 18; };
+        if idx == 24 { return 19; };
+        if idx == 25 { return 20; };
+        if idx == 26 { return 21; };
+        if idx == 27 { return 22; };
+        if idx == 28 { return 23; };
+        if idx == 29 { return 24; };
+        if idx == 30 { return 25; };
+        if idx == 31 { return 26; };
+        if idx == 32 { return 27; };
+        if idx == 33 { return 28; };
+        if idx == 34 { return 29; };
+        if idx == 35 { return 30; };
+        if idx == 36 { return 30; };
+        if idx == 37 { return 31; };
+        if idx == 38 { return 32; };
+        if idx == 39 { return 3; };
+        if idx == 40 { return 0; };
+        if idx == 41 { return 4; };
+        if idx == 42 { return 0; };
+        if idx == 43 { return 9; };
+        return 7;
+    };
+    if kind == 1 {
+        if idx == 0 { return 0; };
+        if idx == 1 { return 1; };
+        if idx == 2 { return 3; };
+        if idx == 3 { return 0; };
+        if idx == 4 { return 5; };
+        if idx == 5 { return 1; };
+        if idx == 6 { return 0; };
+        if idx == 7 { return 6; };
+        if idx == 8 { return 7; };
+        if idx == 9 { return 1; };
+        if idx == 10 { return 1; };
+        if idx == 11 { return 2; };
+        if idx == 12 { return 5; };
+        if idx == 13 { return 0; };
+        if idx == 14 { return 3; };
+        if idx == 15 { return 0; };
+        if idx == 16 { return 0; };
+        if idx == 17 { return 0; };
+        if idx == 18 { return 0; };
+        if idx == 19 { return 0; };
+        if idx == 20 { return 5; };
+        if idx == 21 { return 0; };
+        if idx == 22 { return 0; };
+        if idx == 23 { return 0; };
+        if idx == 24 { return 0; };
+        if idx == 25 { return 2; };
+        if idx == 26 { return 0; };
+        if idx == 27 { return 0; };
+        if idx == 28 { return 9; };
+        if idx == 29 { return 0; };
+        if idx == 30 { return 0; };
+        if idx == 31 { return 0; };
+        if idx == 32 { return 0; };
+        if idx == 33 { return 0; };
+        if idx == 34 { return 0; };
+        if idx == 35 { return 12; };
+        if idx == 36 { return 0; };
+        if idx == 37 { return 5; };
+        if idx == 38 { return 0; };
+        if idx == 39 { return 10; };
+        if idx == 40 { return 8; };
+        if idx == 41 { return 11; };
+        if idx == 42 { return 0; };
+        if idx == 43 { return 0; };
+        return 13;
+    };
+    if kind == 2 {
+        if idx == 0 { return 3; };
+        if idx == 1 { return 3; };
+        if idx == 2 { return 4; };
+        if idx == 3 { return 6; };
+        if idx == 4 { return 6; };
+        if idx == 5 { return 23; };
+        if idx == 6 { return 23; };
+        if idx == 7 { return 25; };
+        if idx == 8 { return 25; };
+        if idx == 9 { return 5; };
+        if idx == 10 { return 24; };
+        if idx == 11 { return 8; };
+        if idx == 12 { return 9; };
+        if idx == 13 { return 9; };
+        if idx == 14 { return 10; };
+        if idx == 15 { return 15; };
+        if idx == 16 { return 19; };
+        if idx == 17 { return 32; };
+        if idx == 18 { return 32; };
+        if idx == 19 { return 0; };
+        if idx == 20 { return 12; };
+        if idx == 21 { return 13; };
+        if idx == 22 { return 30; };
+        if idx == 23 { return 20; };
+        if idx == 24 { return 3; };
+        if idx == 25 { return 16; };
+        return 21;
+    };
+    if idx == 0 { return 3; };
+    if idx == 1 { return 15; };
+    if idx == 2 { return 9; };
+    if idx == 3 { return 12; };
+    if idx == 4 { return 26; };
+    return 3;
+}
+
+fn path1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    return v;
+}
+
+fn path2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    v.push(lit(b));
+    return v;
+}
+
+fn path3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    v.push(lit(b));
+    v.push(lit(c));
+    return v;
+}
+
+// kind 0 = modify path, 1 = remove path.
+fn path_of(kind: i64, idx: i64) -> Vec<Str> {
+    if kind == 1 {
+        if idx == 1 { return path1("b"); };
+        if idx == 4 { return path1("b"); };
+        if idx == 6 { return path1("b"); };
+        if idx == 8 { return path1("b"); };
+        if idx == 11 { return path1("plugins"); };
+        if idx == 12 { return path2("a", "b"); };
+        if idx == 13 { return path2("a", "c"); };
+        if idx == 14 { return path2("a", "b"); };
+        if idx == 18 { return path1("b"); };
+        if idx == 22 { return path2("a", "b"); };
+        if idx == 24 { return Vec::new(); };
+        return path1("a");
+    };
+    if idx == 12 { return path2("a", "b"); };
+    if idx == 13 { return path2("a", "c"); };
+    if idx == 15 { return path2("a", "b"); };
+    if idx == 16 { return path2("a", "b"); };
+    if idx == 35 { return path2("a", "b"); };
+    if idx == 36 { return path3("a", "c", "d"); };
+    if idx == 39 { return path3("x", "y", "z"); };
+    if idx == 40 { return path2("x", "y"); };
+    if idx == 42 { return Vec::new(); };
+    if idx == 43 { return path3("a", "b", "c"); };
+    if idx == 9 { return path1("plugins"); };
+    if idx == 10 { return path1("plugins"); };
+    if idx == 44 { return path1("plugins"); };
+    if idx == 11 { return path1("other"); };
+    if idx == 4 { return path1("b"); };
+    if idx == 5 { return path1("b"); };
+    if idx == 6 { return path1("b"); };
+    if idx == 7 { return path1("c"); };
+    if idx == 22 { return path1("b"); };
+    if idx == 24 { return path1("b"); };
+    if idx == 27 { return path1("b"); };
+    if idx == 28 { return path1("b"); };
+    if idx == 29 { return path1("b"); };
+    if idx == 30 { return path1("c"); };
+    if idx == 38 { return path1("b"); };
+    return path1("a");
+}
+
+fn path_str(path: Vec<Str>) -> Str {
+    let r: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(path) {
+        if i > 0 { r = str_cat(r, lit("/")); };
+        r = str_cat(r, path[i]);
+        i = i + 1;
+    }
+    return r;
+}
+
+fn print_modify() {
+    let i: i64 = 0;
+    while i < 45 {
+        let doc_idx: i64 = num_of(0, i);
+        let path: Vec<Str> = path_of(0, i);
+        let vidx: i64 = num_of(1, i);
+        let line: Str = str_cat(lit("M "), idx_str(doc_idx));
+        line = str_cat(line, str_cat(lit(" "), path_str(path)));
+        line = str_cat(line, str_cat(lit(" "), idx_str(vidx)));
+        line = str_cat(line, lit(" -> "));
+        let result: Option<Str> = jsonc_modify(text_of(0, doc_idx), path, jv_value(vidx));
+        line = str_cat(line, match result {
+            Option::Some(r) => { esc(r) },
+            Option::None => { lit("none") }
+        });
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_remove() {
+    let i: i64 = 0;
+    while i < 27 {
+        let doc_idx: i64 = num_of(2, i);
+        let path: Vec<Str> = path_of(1, i);
+        let line: Str = str_cat(lit("R "), idx_str(doc_idx));
+        line = str_cat(line, str_cat(lit(" "), path_str(path)));
+        line = str_cat(line, lit(" -> "));
+        let result: Option<Str> = jsonc_remove(text_of(0, doc_idx), path);
+        line = str_cat(line, match result {
+            Option::Some(r) => { esc(r) },
+            Option::None => { lit("none") }
+        });
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_format() {
+    let depth: i64 = 1;
+    while depth <= 3 {
+        let vidx: i64 = 0;
+        while vidx < 14 {
+            let line: Str = str_cat(lit("FMT "), idx_str(depth));
+            line = str_cat(line, str_cat(lit(" "), idx_str(vidx)));
+            let v: JsonT = jv_value(vidx);
+            line = str_cat(line, str_cat(lit(" -> "), esc(jsonc_format_value(depth, &v))));
+            str_println(line);
+            vidx = vidx + 1;
+        }
+        depth = depth + 1;
+    }
+}
+
+fn print_scans() {
+    let i: i64 = 0;
+    while i < 6 {
+        let s: JsoncScanStr = jsonc_scan_string(text_of(1, i), 0);
+        let line: Str = str_cat(lit("SS "), idx_str(i));
+        line = str_cat(line, lit(" -> "));
+        if s.ok {
+            line = str_cat(line, esc(s.value));
+            line = str_cat(line, str_cat(lit("@"), idx_str(s.next as i64)));
+        } else {
+            line = str_cat(line, lit("none"));
+        };
+        str_println(line);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 4 {
+        let line: Str = str_cat(lit("SK "), idx_str(j));
+        line = str_cat(line, str_cat(lit(" -> "), idx_str(jsonc_skip_ws_comments(text_of(2, j), 0) as i64)));
+        str_println(line);
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < 10 {
+        let line: Str = str_cat(lit("SV "), idx_str(k));
+        line = str_cat(line, str_cat(lit(" -> "), idx_str(jsonc_scan_value(text_of(3, k), 0) as i64)));
+        str_println(line);
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < 6 {
+        let doc_idx: i64 = num_of(3, m);
+        let key: Str = text_of(4, m);
+        let span: JsoncSpan = jsonc_find_property_span(text_of(0, doc_idx), 0, key);
+        let line: Str = str_cat(lit("SP "), idx_str(doc_idx));
+        line = str_cat(line, str_cat(lit(" "), key));
+        line = str_cat(line, lit(" -> "));
+        if !span.walkable {
+            line = str_cat(line, lit("none"));
+        } else if !span.present {
+            line = str_cat(line, lit("absent"));
+        } else {
+            line = str_cat(line, idx_str(span.key_start as i64));
+            line = str_cat(line, str_cat(lit(","), idx_str(span.value_start as i64)));
+            line = str_cat(line, str_cat(lit(","), idx_str(span.value_end as i64)));
+        };
+        str_println(line);
+        m = m + 1;
+    }
+}
+
+fn main() -> i32 {
+    print_modify();
+    print_remove();
+    print_format();
+    print_scans();
+    return 0;
+}

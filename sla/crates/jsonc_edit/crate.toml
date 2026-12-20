@@ -1,0 +1,4 @@
+name = "jsonc_edit"
+deps = ["json"]
+entry = "src/jsonc_edit.sla"
+oracle = "lib/jsonc_edit.ml"
