@@ -1,0 +1,4 @@
+name = "tool_edit"
+deps = ["str_util", "file_access"]
+entry = "src/tool_edit.sla"
+oracle = "lib/tool_edit.ml"

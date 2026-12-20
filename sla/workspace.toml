@@ -181,4 +181,5 @@ members = [
     "provider_cohere",
     "embedding",
     "tool_namespace",
+    "tool_edit",
 ]

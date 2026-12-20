@@ -1,0 +1,2400 @@
+// Tool_edit -- SLA port of lib/tool_edit.ml (the edit, write and
+// patch tools mirroring opencode's built-ins: file diff, BOM
+// handling, edit matching tiers, miss hint, permission requests
+// and the edit/write execute paths). Behavior-equivalent: same
+// match selection, same diff patch text and counts, same error
+// strings and precedence, same permission request order and
+// preview contents, same final file bytes.
+//
+// Representation mappings (behavior identical, see GAPS.md
+// G209-G212):
+//   - OCaml string -> Str (str_util, G1); string list ->
+//     Vec<Str>; (string * string) list -> Vec<TeStrPair>;
+//     file_diff list option / metadata option -> has_* flag +
+//     Vec payload; match list -> Vec<TeMatch>; codepoints ->
+//     Vec<TeCodepoint>; diff_op list -> Vec<TeDiffOp> (kind
+//     0=Keep 1=Add 2=Remove); index_op list -> Vec<TeIndexOp>
+//     (kind 0=Keep_i 1=Add_i 2=Remove_i); align_lines int
+//     option array -> Vec<i64> with -1 for None.
+//   - match_view's replacement closure -> TeMatchView carrying
+//     the captured source/replacement/file_ending, applied by
+//     te_match_view_replace. diff_index_ops' eq closure -> an
+//     eq mode plus the two callers' line/slice tables
+//     (te_diff_eq); Hashtbl.hash in diff_ops is replaced by
+//     the FNV-1a slice hash (only equality is observable).
+//   - Host surface is injected as TeHost: the filesystem is a
+//     lstat entry table (path/kind/content/link target/realpath
+//     facts, the file_access FaFsFacts shape plus content),
+//     authorize is a scripted decision queue with a request
+//     log, format_file is a scripted mode (return false/true,
+//     optionally rewriting or deleting the file) with a call
+//     log, and Sys.getenv "HOME" is a host field. Unix/Sys
+//     errors collapse to err classes (1 = ENOENT/ENOTDIR,
+//     2 = any other Unix_error/Sys_error), which is the only
+//     distinction the original's handlers make.
+//   - Tool_read.resolve_target / dirname / utf8_lossy are
+//     mirrored locally (te_resolve_target over the file_access
+//     crate's fa_resolve, te_dirname, te_utf8_lossy);
+//     File_mutation.with_path is a depth-counted lock table on
+//     the host (single-threaded re-entry semantics).
+//   - Optional arguments become explicit parameters:
+//     te_file_diff takes the status, te_resolve_target takes
+//     has_project/has_home flags, execute takes allows_read
+//     explicitly and format_file via the host script (mode 0
+//     is the OCaml default fun _ -> false).
+@import "../../str_util/src/str_util.sla";
+@import "../../file_access/src/file_access.sla";
+
+enum TeStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+
+fn te_status_to_string(status: TeStatus) -> Str {
+    return match status {
+        TeStatus::Added => { te_s("added") },
+        TeStatus::Deleted => { te_s("deleted") },
+        TeStatus::Modified => { te_s("modified") }
+    };
+}
+
+struct TeFileDiff {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: TeStatus,
+}
+
+struct TeStrPair {
+    key: Str,
+    value: Str,
+}
+
+struct TePermRequest {
+    action: Str,
+    resources: Vec<Str>,
+    save: Vec<Str>,
+    has_files: bool,
+    files: Vec<TeFileDiff>,
+    has_metadata: bool,
+    metadata: Vec<TeStrPair>,
+}
+
+struct TeTarget {
+    absolute: Str,
+    resource: Str,
+    external_: bool,
+    has_external_directory: bool,
+    external_directory: FaExternalDirectory,
+}
+
+struct TeMatch {
+    start: i64,
+    end_: i64,
+}
+
+struct TeCodepoint {
+    cp: i64,
+    offset: i64,
+    len: i64,
+}
+
+struct TeDiffOp {
+    kind: i64,
+    text: Str,
+}
+
+struct TeIndexOp {
+    kind: i64,
+    index: i64,
+}
+
+struct TeSlice {
+    off: i64,
+    len: i64,
+    hash: i64,
+}
+
+struct TePatchResult {
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+}
+
+struct TeMatchView {
+    matches: Vec<TeMatch>,
+    has_cr: bool,
+    replacement: Str,
+    source: Str,
+    file_ending: Str,
+}
+
+// Host filesystem entry: one lstat fact. kind mirrors the
+// file_access codes: 1 = S_REG, 2 = S_DIR, 3 = S_LNK,
+// 4 = other. content is the file bytes for S_REG; target is
+// the readlink text for S_LNK; has_real/real is the realpath
+// result (or its failure) for this exact spelling.
+struct TeEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    target: Str,
+    has_real: bool,
+    real: Str,
+}
+
+struct TeLock {
+    key: Str,
+    depth: i64,
+}
+
+// Injected host: filesystem table, HOME env, scripted
+// authorize decisions + request log, scripted format_file
+// (mode 0 = false, 1 = true, 2 = rewrite format_content and
+// true, 3 = rewrite and false, 4 = delete and true,
+// 5 = delete and false) + call log, and the File_mutation
+// lock table.
+struct TeHost {
+    entries: Vec<TeEntry>,
+    has_home_env: bool,
+    home_env: Str,
+    decisions: Vec<bool>,
+    decision_pos: i64,
+    auth_log: Vec<TePermRequest>,
+    format_mode: i64,
+    format_content: Str,
+    format_log: Vec<Str>,
+    locks: Vec<TeLock>,
+}
+
+struct TeEditInput {
+    path: Str,
+    old_string: Str,
+    new_string: Str,
+    replace_all: bool,
+}
+
+struct TeEditResult {
+    ok: bool,
+    error: Str,
+    output: Str,
+    resource: Str,
+    replacements: i64,
+    diff: TeFileDiff,
+}
+
+struct TeWriteInput {
+    path: Str,
+    content: Str,
+}
+
+struct TeWriteResult {
+    ok: bool,
+    error: Str,
+    output: Str,
+    resource: Str,
+    existed: bool,
+    diff: TeFileDiff,
+}
+
+struct TePatchInput {
+    patch_text: Str,
+}
+
+// ---------- small helpers ----------
+
+fn te_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn te_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn te_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn te_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn te_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn te_bytes3(a: i64, b: i64, c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(a as u8);
+    out.push(b as u8);
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn te_int_str(v: i64) -> Str {
+    if v == 0 { return te_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Str = te_s("");
+    while n > 0 {
+        out = str_cat(te_byte_str(48 + (n % 10)), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(te_s("-"), out); };
+    return out;
+}
+
+fn te_eqs(s: Str, t: string) -> bool {
+    return str_equal(s, te_s(t));
+}
+
+fn te_empty_diff() -> TeFileDiff {
+    return TeFileDiff {
+        file: str_empty(), patch: str_empty(),
+        additions: 0, deletions: 0, status: TeStatus::Modified,
+    };
+}
+
+fn te_starts_with(s: Str, prefix: Str) -> bool {
+    if te_len(s) < te_len(prefix) { return false; };
+    return str_equal(te_sub(s, 0, te_len(prefix)), prefix);
+}
+
+fn te_replace_all(s: Str, from: Str, to_: Str) -> Str {
+    if te_len(from) == 0 { return s; };
+    let n: i64 = te_len(s);
+    let m: i64 = te_len(from);
+    let pieces: Vec<Str> = Vec::new();
+    let run_start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if i + m <= n && str_equal(te_sub(s, i, m), from) {
+            if i > run_start {
+                pieces.push(te_sub(s, run_start, i - run_start));
+            };
+            pieces.push(to_);
+            i = i + m;
+            run_start = i;
+        } else {
+            i = i + 1;
+        };
+    }
+    if n > run_start {
+        pieces.push(te_sub(s, run_start, n - run_start));
+    };
+    return te_pieces_join(&pieces);
+}
+
+fn te_count_occurrences(s: Str, needle: Str) -> i64 {
+    if te_len(needle) == 0 { return 0; };
+    let n: i64 = te_len(s);
+    let m: i64 = te_len(needle);
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i + m <= n {
+        if str_equal(te_sub(s, i, m), needle) {
+            i = i + m;
+            acc = acc + 1;
+        } else {
+            i = i + 1;
+        };
+    }
+    return acc;
+}
+
+fn te_trim_end(s: Str) -> Str {
+    let i: i64 = te_len(s);
+    let scanning: bool = true;
+    while scanning {
+        if i > 0 {
+            let c: i64 = te_byte(s, i - 1);
+            if c == 32 || c == 9 || c == 13 || c == 10 || c == 11 || c == 12 {
+                i = i - 1;
+            } else if i >= 2 && te_byte(s, i - 2) == 194 && te_byte(s, i - 1) == 160 {
+                i = i - 2;
+            } else if i >= 3
+                && ((te_byte(s, i - 3) == 227 && te_byte(s, i - 2) == 128 && te_byte(s, i - 1) == 128)
+                    || (te_byte(s, i - 3) == 239 && te_byte(s, i - 2) == 187 && te_byte(s, i - 1) == 191)) {
+                i = i - 3;
+            } else {
+                scanning = false;
+            };
+        } else {
+            scanning = false;
+        };
+    }
+    return te_sub(s, 0, i);
+}
+
+// String.trim: space, tab, LF, CR, form feed.
+fn te_trim(s: Str) -> Str {
+    let n: i64 = te_len(s);
+    let lo: i64 = 0;
+    let scanning: bool = true;
+    while scanning && lo < n {
+        let c: i64 = te_byte(s, lo);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            lo = lo + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    let hi: i64 = n;
+    let scanning_hi: bool = true;
+    while scanning_hi && hi > lo {
+        let c: i64 = te_byte(s, hi - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            hi = hi - 1;
+        } else {
+            scanning_hi = false;
+        };
+    }
+    return te_sub(s, lo, hi - lo);
+}
+
+fn te_is_valid_utf8(s: Str) -> bool {
+    let n: i64 = te_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = te_byte(s, i);
+        if c < 128 {
+            i = i + 1;
+        } else if c >= 194 && c <= 223 {
+            if !(i + 1 < n && te_byte(s, i + 1) / 64 == 2) { return false; };
+            i = i + 2;
+        } else if c == 224 {
+            if !(i + 2 < n && te_byte(s, i + 1) >= 160 && te_byte(s, i + 1) <= 191
+                && te_byte(s, i + 2) / 64 == 2) { return false; };
+            i = i + 3;
+        } else if c >= 225 && c <= 236 {
+            if !(i + 1 < n && te_byte(s, i + 1) / 64 == 2
+                && i + 2 < n && te_byte(s, i + 2) / 64 == 2) { return false; };
+            i = i + 3;
+        } else if c == 237 {
+            if !(i + 2 < n && te_byte(s, i + 1) >= 128 && te_byte(s, i + 1) <= 159
+                && te_byte(s, i + 2) / 64 == 2) { return false; };
+            i = i + 3;
+        } else if c >= 238 && c <= 239 {
+            if !(i + 1 < n && te_byte(s, i + 1) / 64 == 2
+                && i + 2 < n && te_byte(s, i + 2) / 64 == 2) { return false; };
+            i = i + 3;
+        } else if c == 240 {
+            if !(i + 3 < n && te_byte(s, i + 1) >= 144 && te_byte(s, i + 1) <= 191
+                && te_byte(s, i + 2) / 64 == 2 && te_byte(s, i + 3) / 64 == 2) { return false; };
+            i = i + 4;
+        } else if c >= 241 && c <= 243 {
+            if !(i + 1 < n && te_byte(s, i + 1) / 64 == 2
+                && i + 2 < n && te_byte(s, i + 2) / 64 == 2
+                && i + 3 < n && te_byte(s, i + 3) / 64 == 2) { return false; };
+            i = i + 4;
+        } else if c == 244 {
+            if !(i + 3 < n && te_byte(s, i + 1) >= 128 && te_byte(s, i + 1) <= 143
+                && te_byte(s, i + 2) / 64 == 2 && te_byte(s, i + 3) / 64 == 2) { return false; };
+            i = i + 4;
+        } else {
+            return false;
+        };
+    }
+    return true;
+}
+
+fn te_codepoints(s: Str) -> Vec<TeCodepoint> {
+    let n: i64 = te_len(s);
+    let out: Vec<TeCodepoint> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = te_byte(s, i);
+        let len: i64 = 1;
+        let cp: i64 = c;
+        if c < 128 {
+            len = 1; cp = c;
+        } else if c >= 194 && c <= 223 && i + 1 < n {
+            len = 2;
+            cp = ((c % 32) * 64) + (te_byte(s, i + 1) % 64);
+        } else if c >= 224 && c <= 239 && i + 2 < n {
+            len = 3;
+            cp = ((c % 16) * 4096) + ((te_byte(s, i + 1) % 64) * 64)
+                + (te_byte(s, i + 2) % 64);
+        } else if c >= 240 && c <= 244 && i + 3 < n {
+            len = 4;
+            cp = ((c % 8) * 262144) + ((te_byte(s, i + 1) % 64) * 4096)
+                + ((te_byte(s, i + 2) % 64) * 64) + (te_byte(s, i + 3) % 64);
+        } else {
+            len = 1; cp = c;
+        };
+        out.push(TeCodepoint { cp: cp, offset: i, len: len });
+        i = i + len;
+    }
+    return out;
+}
+
+// String.split_on_char
+fn te_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = te_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if te_byte(s, i) == sep {
+            out.push(te_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(te_sub(s, start, n - start));
+    return out;
+}
+
+fn te_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = te_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Pairwise join of accumulated pieces: repeated str_cat on a
+// growing buffer allocates O(n^2) bytes on the bump heap, which
+// a many-line patch exhausts; the tree join allocates
+// O(n log n) and produces identical bytes.
+fn te_pieces_join(pieces: &Vec<Str>) -> Str {
+    if len(pieces) == 0 { return te_s(""); };
+    let current: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pieces) { current.push(pieces[i]); i = i + 1; }
+    while len(current) > 1 {
+        let next: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j + 1 < len(current) {
+            next.push(str_cat(current[j], current[j + 1]));
+            j = j + 2;
+        }
+        if j < len(current) { next.push(current[j]); };
+        current = next;
+    }
+    return current[0];
+}
+
+// Tool_read.dirname
+fn te_dirname(path: Str) -> Str {
+    let n: i64 = te_len(path);
+    let i: i64 = n - 1;
+    let found: i64 = 0 - 1;
+    while i >= 0 && found < 0 {
+        if te_byte(path, i) == 47 { found = i; };
+        i = i - 1;
+    }
+    if found < 0 { return te_s("."); };
+    if found == 0 { return te_s("/"); };
+    return te_sub(path, 0, found);
+}
+
+// Tool_read.utf8_lossy: strip one BOM, TextDecoder replacement.
+fn te_utf8_lossy(text_in: Str) -> Str {
+    let text: Str = text_in;
+    if te_len(text) >= 3 && te_byte(text, 0) == 239 && te_byte(text, 1) == 187
+        && te_byte(text, 2) == 191 {
+        text = te_sub(text, 3, te_len(text) - 3);
+    };
+    let n: i64 = te_len(text);
+    let pieces: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = te_byte(text, i);
+        let len: i64 = 0;
+        let min: i64 = 0;
+        if c < 128 { len = 1; min = 0; }
+        else if c >= 194 && c <= 223 { len = 2; min = 128; }
+        else if c >= 224 && c <= 239 { len = 3; min = 2048; }
+        else if c >= 240 && c <= 244 { len = 4; min = 65536; }
+        else { len = 0; min = 0; };
+        if len == 0 || i + len > n {
+            pieces.push(te_bytes3(239, 191, 189));
+            i = i + 1;
+        } else {
+            let cp: i64 = c % (128 / te_pow2(len));
+            let ok: bool = true;
+            let j: i64 = 1;
+            while j < len {
+                let cc: i64 = te_byte(text, i + j);
+                if cc < 128 || cc > 191 { ok = false; }
+                else { cp = cp * 64 + (cc % 64); };
+                j = j + 1;
+            }
+            if !ok || cp < min || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                pieces.push(te_bytes3(239, 191, 189));
+                i = i + 1;
+            } else {
+                pieces.push(te_sub(text, i, len));
+                i = i + len;
+            };
+        };
+    }
+    return te_pieces_join(&pieces);
+}
+
+fn te_pow2(n: i64) -> i64 {
+    let out: i64 = 1;
+    let i: i64 = 0;
+    while i < n { out = out * 2; i = i + 1; }
+    return out;
+}
+
+// ---------- BOM ----------
+
+fn te_bom_bytes() -> Str {
+    return te_bytes3(239, 187, 191);
+}
+
+struct TeBomSplit {
+    bom: bool,
+    text: Str,
+}
+
+fn te_split_bom(text: Str) -> TeBomSplit {
+    let stripped: Str = text;
+    while te_starts_with(stripped, te_bom_bytes()) {
+        stripped = te_sub(stripped, 3, te_len(stripped) - 3);
+    }
+    return TeBomSplit { bom: !str_equal(stripped, text), text: stripped };
+}
+
+fn te_join_bom(text: Str, bom: bool) -> Str {
+    let split: TeBomSplit = te_split_bom(text);
+    if bom { return str_cat(te_bom_bytes(), split.text); };
+    return split.text;
+}
+
+// ---------- file diff ----------
+
+fn te_diff_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if te_len(text) == 0 { return out; };
+    let n: i64 = te_len(text);
+    let start: i64 = 0;
+    while start < n {
+        let idx: i64 = str_find_byte(text, start as u64, 10);
+        if idx >= 0 {
+            out.push(te_sub(text, start, idx + 1 - start));
+            start = idx + 1;
+        } else {
+            out.push(te_sub(text, start, n - start));
+            start = n;
+        };
+    }
+    return out;
+}
+
+fn te_hash_line(s: Str) -> i64 {
+    let hash: i64 = 2166136261;
+    let i: i64 = 0;
+    while i < te_len(s) {
+        hash = te_xor(hash, te_byte(s, i));
+        hash = (hash * 16777619) % 1073741824;
+        i = i + 1;
+    }
+    return hash;
+}
+
+fn te_xor(a: i64, b: i64) -> i64 {
+    let out: i64 = 0;
+    let bit: i64 = 1;
+    let x: i64 = a;
+    let y: i64 = b;
+    while x > 0 || y > 0 {
+        if (x % 2) != (y % 2) { out = out + bit; };
+        x = x / 2;
+        y = y / 2;
+        bit = bit * 2;
+    }
+    return out;
+}
+
+fn te_slice_equal(before: Str, after: Str, a: TeSlice, b: TeSlice) -> bool {
+    if a.len != b.len || a.hash != b.hash { return false; };
+    let i: i64 = 0;
+    while i < a.len {
+        if te_byte(before, a.off + i) != te_byte(after, b.off + i) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// eq closure of diff_index_ops, by mode: 0 = diff_ops line
+// equality (hash then string), 1 = structured_patch slice
+// equality.
+fn te_diff_eq(mode: i64, a_lines: &Vec<Str>, b_lines: &Vec<Str>,
+              a_hash: &Vec<i64>, b_hash: &Vec<i64>,
+              before: Str, after: Str,
+              a_slices: &Vec<TeSlice>, b_slices: &Vec<TeSlice>,
+              i: i64, j: i64) -> bool {
+    if mode == 0 {
+        return a_hash[i] == b_hash[j] && str_equal(a_lines[i], b_lines[j]);
+    };
+    return te_slice_equal(before, after, a_slices[i], b_slices[j]);
+}
+
+fn te_lcs_row(alo: i64, ahi: i64, blo: i64, bhi: i64, reverse: bool,
+              mode: i64, a_lines: &Vec<Str>, b_lines: &Vec<Str>,
+              a_hash: &Vec<i64>, b_hash: &Vec<i64>,
+              before: Str, after: Str,
+              a_slices: &Vec<TeSlice>, b_slices: &Vec<TeSlice>) -> Vec<i64> {
+    let width: i64 = bhi - blo;
+    let row: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k <= width { row.push(0); k = k + 1; }
+    let i: i64 = alo;
+    while i < ahi {
+        let ai: i64 = i;
+        if reverse { ai = ahi - 1 - (i - alo); };
+        let prev: i64 = 0;
+        let j: i64 = 1;
+        while j <= width {
+            let bj: i64 = blo + j - 1;
+            if reverse { bj = bhi - j; };
+            let tmp: i64 = row[j];
+            if te_diff_eq(mode, a_lines, b_lines, a_hash, b_hash,
+                          before, after, a_slices, b_slices, ai, bj) {
+                row[j] = prev + 1;
+            } else if row[j] >= row[j - 1] {
+                row[j] = row[j];
+            } else {
+                row[j] = row[j - 1];
+            };
+            prev = tmp;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return row;
+}
+
+fn te_push_adds(ops: &Vec<TeIndexOp>, from: i64, upto: i64) {
+    let j: i64 = from;
+    while j < upto {
+        ops.push(TeIndexOp { kind: 1, index: j });
+        j = j + 1;
+    }
+}
+
+fn te_push_removes(ops: &Vec<TeIndexOp>, from: i64, upto: i64) {
+    let i: i64 = from;
+    while i < upto {
+        ops.push(TeIndexOp { kind: 2, index: i });
+        i = i + 1;
+    }
+}
+
+fn te_diff_solve(ops: &Vec<TeIndexOp>, alo: i64, ahi: i64, blo: i64, bhi: i64,
+                 mode: i64, a_lines: &Vec<Str>, b_lines: &Vec<Str>,
+                 a_hash: &Vec<i64>, b_hash: &Vec<i64>,
+                 before: Str, after: Str,
+                 a_slices: &Vec<TeSlice>, b_slices: &Vec<TeSlice>) {
+    if alo >= ahi {
+        te_push_adds(ops, blo, bhi);
+        return;
+    };
+    if blo >= bhi {
+        te_push_removes(ops, alo, ahi);
+        return;
+    };
+    if ahi - alo == 1 {
+        let found: i64 = 0 - 1;
+        let j: i64 = blo;
+        while j < bhi && found < 0 {
+            if te_diff_eq(mode, a_lines, b_lines, a_hash, b_hash,
+                          before, after, a_slices, b_slices, alo, j) {
+                found = j;
+            };
+            j = j + 1;
+        }
+        if found < 0 {
+            ops.push(TeIndexOp { kind: 2, index: alo });
+            te_push_adds(ops, blo, bhi);
+        } else {
+            te_push_adds(ops, blo, found);
+            ops.push(TeIndexOp { kind: 0, index: alo });
+            te_push_adds(ops, found + 1, bhi);
+        };
+        return;
+    };
+    let mid: i64 = (alo + ahi) / 2;
+    let left: Vec<i64> = te_lcs_row(alo, mid, blo, bhi, false, mode,
+        a_lines, b_lines, a_hash, b_hash, before, after, a_slices, b_slices);
+    let right: Vec<i64> = te_lcs_row(mid, ahi, blo, bhi, true, mode,
+        a_lines, b_lines, a_hash, b_hash, before, after, a_slices, b_slices);
+    let width: i64 = bhi - blo;
+    let best: i64 = 0;
+    let best_score: i64 = 0 - 1;
+    let k: i64 = 0;
+    while k <= width {
+        let score: i64 = left[k] + right[width - k];
+        if score > best_score {
+            best_score = score;
+            best = k;
+        };
+        k = k + 1;
+    }
+    te_diff_solve(ops, alo, mid, blo, blo + best, mode,
+        a_lines, b_lines, a_hash, b_hash, before, after, a_slices, b_slices);
+    te_diff_solve(ops, mid, ahi, blo + best, bhi, mode,
+        a_lines, b_lines, a_hash, b_hash, before, after, a_slices, b_slices);
+}
+
+fn te_diff_index_ops(na: i64, nb: i64,
+                     mode: i64, a_lines: &Vec<Str>, b_lines: &Vec<Str>,
+                     a_hash: &Vec<i64>, b_hash: &Vec<i64>,
+                     before: Str, after: Str,
+                     a_slices: &Vec<TeSlice>, b_slices: &Vec<TeSlice>) -> Vec<TeIndexOp> {
+    let prefix: i64 = 0;
+    while prefix < na && prefix < nb
+        && te_diff_eq(mode, a_lines, b_lines, a_hash, b_hash,
+                      before, after, a_slices, b_slices, prefix, prefix) {
+        prefix = prefix + 1;
+    }
+    let suffix: i64 = 0;
+    while suffix < na - prefix && suffix < nb - prefix
+        && te_diff_eq(mode, a_lines, b_lines, a_hash, b_hash,
+                      before, after, a_slices, b_slices,
+                      na - 1 - suffix, nb - 1 - suffix) {
+        suffix = suffix + 1;
+    }
+    let ops: Vec<TeIndexOp> = Vec::new();
+    let i: i64 = 0;
+    while i < prefix {
+        ops.push(TeIndexOp { kind: 0, index: i });
+        i = i + 1;
+    }
+    let alo: i64 = prefix;
+    let ahi: i64 = na - suffix;
+    let blo: i64 = prefix;
+    let bhi: i64 = nb - suffix;
+    if ahi - alo > 0 && bhi - blo > 0
+        && (ahi - alo) * (bhi - blo) > 16000000 {
+        te_push_removes(&ops, alo, ahi);
+        te_push_adds(&ops, blo, bhi);
+    } else {
+        te_diff_solve(&ops, alo, ahi, blo, bhi, mode,
+            a_lines, b_lines, a_hash, b_hash, before, after, a_slices, b_slices);
+    };
+    let k: i64 = 0;
+    while k < suffix {
+        ops.push(TeIndexOp { kind: 0, index: ahi + k });
+        k = k + 1;
+    }
+    return ops;
+}
+
+fn te_diff_ops(before: &Vec<Str>, after: &Vec<Str>) -> Vec<TeDiffOp> {
+    let a_hash: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(before) { a_hash.push(te_hash_line(before[i])); i = i + 1; }
+    let b_hash: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(after) { b_hash.push(te_hash_line(after[j])); j = j + 1; }
+    let empty_slices: Vec<TeSlice> = Vec::new();
+    let index_ops: Vec<TeIndexOp> = te_diff_index_ops(
+        len(before), len(after), 0, before, after, &a_hash, &b_hash,
+        str_empty(), str_empty(), &empty_slices, &empty_slices);
+    let out: Vec<TeDiffOp> = Vec::new();
+    let k: i64 = 0;
+    while k < len(index_ops) {
+        let op: TeIndexOp = index_ops[k];
+        if op.kind == 0 {
+            out.push(TeDiffOp { kind: 0, text: before[op.index] });
+        } else if op.kind == 2 {
+            out.push(TeDiffOp { kind: 2, text: before[op.index] });
+        } else {
+            out.push(TeDiffOp { kind: 1, text: after[op.index] });
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn te_slice_lines(text: Str) -> Vec<TeSlice> {
+    let out: Vec<TeSlice> = Vec::new();
+    let n: i64 = te_len(text);
+    let start: i64 = 0;
+    while start < n {
+        let idx: i64 = str_find_byte(text, start as u64, 10);
+        let upto: i64 = n;
+        if idx >= 0 { upto = idx + 1; };
+        let hash: i64 = 2166136261;
+        let i: i64 = start;
+        while i < upto {
+            hash = te_xor(hash, te_byte(text, i));
+            hash = (hash * 16777619) % 1073741824;
+            i = i + 1;
+        }
+        out.push(TeSlice { off: start, len: upto - start, hash: hash });
+        start = upto;
+    }
+    return out;
+}
+
+fn te_patch_header(file: Str) -> Str {
+    let eq: Str = te_s("");
+    let i: i64 = 0;
+    while i < 67 { eq = str_cat(eq, te_s("=")); i = i + 1; }
+    let out: Str = str_cat(te_s("Index: "), file);
+    out = str_cat(out, te_s("\n"));
+    out = str_cat(out, eq);
+    out = str_cat(out, te_s("\n--- "));
+    out = str_cat(out, file);
+    out = str_cat(out, te_s("\n+++ "));
+    out = str_cat(out, file);
+    out = str_cat(out, te_s("\n"));
+    return out;
+}
+
+fn te_range_text(start: i64, count: i64) -> Str {
+    if count == 1 { return te_int_str(start); };
+    return str_cat(str_cat(te_int_str(start), te_s(",")), te_int_str(count));
+}
+
+fn te_structured_patch(file: Str, before: Str, after: Str) -> TePatchResult {
+    let a: Vec<TeSlice> = te_slice_lines(before);
+    let b: Vec<TeSlice> = te_slice_lines(after);
+    let empty_lines: Vec<Str> = Vec::new();
+    let empty_hash: Vec<i64> = Vec::new();
+    let ops: Vec<TeIndexOp> = te_diff_index_ops(
+        len(a), len(b), 1, &empty_lines, &empty_lines,
+        &empty_hash, &empty_hash, before, after, &a, &b);
+    let context: i64 = 4;
+    let total: i64 = len(ops);
+    let old_no: Vec<i64> = Vec::new();
+    let new_no: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < total { old_no.push(0); new_no.push(0); k = k + 1; }
+    let additions: i64 = 0;
+    let deletions: i64 = 0;
+    let old_line: i64 = 1;
+    let new_line: i64 = 1;
+    let i: i64 = 0;
+    while i < total {
+        old_no[i] = old_line;
+        new_no[i] = new_line;
+        if ops[i].kind == 0 {
+            old_line = old_line + 1;
+            new_line = new_line + 1;
+        } else if ops[i].kind == 2 {
+            deletions = deletions + 1;
+            old_line = old_line + 1;
+        } else {
+            additions = additions + 1;
+            new_line = new_line + 1;
+        };
+        i = i + 1;
+    }
+    let changes: Vec<i64> = Vec::new();
+    let c: i64 = 0;
+    while c < total {
+        if ops[c].kind != 0 { changes.push(c); };
+        c = c + 1;
+    }
+    if len(changes) == 0 {
+        return TePatchResult {
+            patch: te_patch_header(file), additions: 0, deletions: 0,
+        };
+    };
+    // groups of (first,last) change indexes, merged when the
+    // gap fits two contexts
+    let g_first: Vec<i64> = Vec::new();
+    let g_last: Vec<i64> = Vec::new();
+    g_first.push(changes[0]);
+    g_last.push(changes[0]);
+    let g: i64 = 1;
+    while g < len(changes) {
+        let index: i64 = changes[g];
+        let last_group: i64 = len(g_first) - 1;
+        if index - g_last[last_group] <= 2 * context + 1 {
+            g_last[last_group] = index;
+        } else {
+            g_first.push(index);
+            g_last.push(index);
+        };
+        g = g + 1;
+    }
+    let pieces: Vec<Str> = Vec::new();
+    pieces.push(te_patch_header(file));
+    let gi: i64 = 0;
+    while gi < len(g_first) {
+        let first_change: i64 = g_first[gi];
+        let last_change: i64 = g_last[gi];
+        let from: i64 = first_change - context;
+        if from < 0 { from = 0; };
+        let upto: i64 = last_change + context;
+        if upto > total - 1 { upto = total - 1; };
+        let old_count: i64 = 0;
+        let new_count: i64 = 0;
+        let i2: i64 = from;
+        while i2 <= upto {
+            if ops[i2].kind == 1 {
+                new_count = new_count + 1;
+            } else if ops[i2].kind == 2 {
+                old_count = old_count + 1;
+            } else {
+                old_count = old_count + 1;
+                new_count = new_count + 1;
+            };
+            i2 = i2 + 1;
+        }
+        let old_start: i64 = old_no[from];
+        if old_count == 0 { old_start = old_no[from] - 1; };
+        let new_start: i64 = new_no[from];
+        if new_count == 0 { new_start = new_no[from] - 1; };
+        pieces.push(te_s("@@ -"));
+        pieces.push(te_range_text(old_start, old_count));
+        pieces.push(te_s(" +"));
+        pieces.push(te_range_text(new_start, new_count));
+        pieces.push(te_s(" @@\n"));
+        let i3: i64 = from;
+        while i3 <= upto {
+            let sign: Str = te_s(" ");
+            let src: Str = before;
+            let slice: TeSlice = TeSlice { off: 0, len: 0, hash: 0 };
+            if ops[i3].kind == 0 {
+                sign = te_s(" "); src = before; slice = a[ops[i3].index];
+            } else if ops[i3].kind == 2 {
+                sign = te_s("-"); src = before; slice = a[ops[i3].index];
+            } else {
+                sign = te_s("+"); src = after; slice = b[ops[i3].index];
+            };
+            pieces.push(sign);
+            pieces.push(te_sub(src, slice.off, slice.len));
+            if slice.len == 0 || te_byte(src, slice.off + slice.len - 1) != 10 {
+                pieces.push(te_s("\n\\ No newline at end of file\n"));
+            };
+            i3 = i3 + 1;
+        }
+        gi = gi + 1;
+    }
+    return TePatchResult {
+        patch: te_pieces_join(&pieces),
+        additions: additions, deletions: deletions,
+    };
+}
+
+fn te_whole_diff(file: Str, before: Str, after: Str, status: TeStatus) -> TeFileDiff {
+    let header: Str = te_patch_header(file);
+    let added: bool = te_len(before) == 0;
+    let text: Str = before;
+    if added { text = after; };
+    if te_len(text) == 0 {
+        return TeFileDiff {
+            file: file, patch: header, additions: 0, deletions: 0,
+            status: status,
+        };
+    };
+    let sign: Str = te_s("-");
+    if added { sign = te_s("+"); };
+    let ended: bool = te_byte(text, te_len(text) - 1) == 10;
+    let body_len: i64 = te_len(text);
+    if ended { body_len = te_len(text) - 1; };
+    let count: i64 = 1;
+    let i: i64 = 0;
+    while i < body_len {
+        if te_byte(text, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    let range: Str = te_s("");
+    if added {
+        range = str_cat(str_cat(te_s("@@ -0,0 +1,"), te_int_str(count)), te_s(" @@"));
+    } else {
+        range = str_cat(str_cat(te_s("@@ -1,"), te_int_str(count)), te_s(" +0,0 @@"));
+    };
+    let pieces: Vec<Str> = Vec::new();
+    pieces.push(header);
+    pieces.push(range);
+    pieces.push(te_s("\n"));
+    pieces.push(sign);
+    let segment: i64 = 0;
+    let j: i64 = 0;
+    while j < body_len {
+        if te_byte(text, j) == 10 {
+            pieces.push(te_sub(text, segment, j + 1 - segment));
+            pieces.push(sign);
+            segment = j + 1;
+        };
+        j = j + 1;
+    }
+    pieces.push(te_sub(text, segment, body_len - segment));
+    pieces.push(te_s("\n"));
+    if !ended {
+        pieces.push(te_s("\\ No newline at end of file\n"));
+    };
+    let additions: i64 = 0;
+    let deletions: i64 = 0;
+    if added { additions = count; } else { deletions = count; };
+    return TeFileDiff {
+        file: file, patch: te_pieces_join(&pieces), additions: additions,
+        deletions: deletions, status: status,
+    };
+}
+
+fn te_file_diff(status: TeStatus, file: Str, before: Str, after: Str) -> TeFileDiff {
+    if te_len(before) == 0 || te_len(after) == 0 {
+        return te_whole_diff(file, before, after, status);
+    };
+    let result: TePatchResult = te_structured_patch(file, before, after);
+    return TeFileDiff {
+        file: file, patch: result.patch,
+        additions: result.additions, deletions: result.deletions,
+        status: status,
+    };
+}
+
+// ---------- host filesystem (injected) ----------
+
+fn te_host_find(host: &TeHost, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.entries) {
+        if host.entries[i].kind != 0 && str_equal(host.entries[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct TeResolved {
+    err: i64,
+    path: Str,
+}
+
+// Kernel-style component resolution: follow symlink entries in
+// every component (or all but the last when follow_final is
+// false), depth-capped like the kernel (ELOOP -> err 2).
+// Missing components pass through lexically; the caller decides
+// what absence means.
+fn te_host_resolve(host: &TeHost, path_in: Str, follow_final: bool) -> TeResolved {
+    let path: Str = path_in;
+    let depth: i64 = 0;
+    while depth <= 40 {
+        let parts: Vec<Str> = fa_split(path);
+        let current: Str = te_s("");
+        let substituted: bool = false;
+        let i: i64 = 0;
+        while i < len(parts) && !substituted {
+            current = str_cat(str_cat(current, te_s("/")), parts[i]);
+            let is_final: bool = i == len(parts) - 1;
+            if follow_final || !is_final {
+                let idx: i64 = te_host_find(host, current);
+                if idx >= 0 && host.entries[idx].kind == 3 {
+                    let target: Str = host.entries[idx].target;
+                    let base: Str = target;
+                    if te_len(target) == 0 || te_byte(target, 0) != 47 {
+                        base = str_cat(str_cat(te_dirname(current), te_s("/")), target);
+                    };
+                    let rest: Str = te_s("");
+                    let j: i64 = i + 1;
+                    while j < len(parts) {
+                        rest = str_cat(str_cat(rest, te_s("/")), parts[j]);
+                        j = j + 1;
+                    }
+                    path = fa_normalize_absolute(str_cat(base, rest));
+                    substituted = true;
+                };
+            };
+            i = i + 1;
+        }
+        if !substituted {
+            return TeResolved { err: 0, path: fa_normalize_absolute(path) };
+        };
+        depth = depth + 1;
+    }
+    return TeResolved { err: 2, path: path };
+}
+
+struct TeStat {
+    err: i64,
+    kind: i64,
+    index: i64,
+    path: Str,
+}
+
+// Unix.stat: err 1 = ENOENT/ENOTDIR, err 2 = other Unix_error.
+fn te_host_stat(host: &TeHost, path: Str) -> TeStat {
+    let resolved: TeResolved = te_host_resolve(host, path, true);
+    if resolved.err != 0 {
+        return TeStat { err: resolved.err, kind: 0, index: 0 - 1, path: resolved.path };
+    };
+    let idx: i64 = te_host_find(host, resolved.path);
+    if idx < 0 {
+        return TeStat { err: 1, kind: 0, index: 0 - 1, path: resolved.path };
+    };
+    return TeStat {
+        err: 0, kind: host.entries[idx].kind, index: idx, path: resolved.path,
+    };
+}
+
+fn te_host_exists(host: &TeHost, path: Str) -> bool {
+    let stat: TeStat = te_host_stat(host, path);
+    return stat.err == 0;
+}
+
+struct TeRead {
+    err: i64,
+    content: Str,
+}
+
+// read_whole: open_in_bin raises Sys_error for every failure
+// (missing, ENOTDIR, ELOOP, directory), so err is always 2;
+// the Unix_error ENOENT/ENOTDIR arms in the original's
+// read_whole handlers are unreachable, and the err == 1 checks
+// in the execute paths below are dead in the same way.
+fn te_host_read(host: &TeHost, path: Str) -> TeRead {
+    let stat: TeStat = te_host_stat(host, path);
+    if stat.err != 0 {
+        return TeRead { err: 2, content: str_empty() };
+    };
+    if stat.kind != 1 {
+        return TeRead { err: 2, content: str_empty() };
+    };
+    return TeRead { err: 0, content: host.entries[stat.index].content };
+}
+
+fn te_host_mkdir(host: &TeHost, dir: Str) -> i64 {
+    let resolved: TeResolved = te_host_resolve(host, dir, false);
+    if resolved.err != 0 { return resolved.err; };
+    if te_host_find(host, resolved.path) >= 0 { return 2; };
+    let parent: Str = te_dirname(resolved.path);
+    let pidx: i64 = te_host_find(host, parent);
+    if pidx < 0 || host.entries[pidx].kind != 2 { return 2; };
+    host.entries.push(TeEntry {
+        path: resolved.path, kind: 2, content: str_empty(),
+        target: str_empty(), has_real: true, real: resolved.path,
+    });
+    return 0;
+}
+
+fn te_host_mkdir_p(host: &TeHost, dir: Str) -> i64 {
+    if te_len(dir) == 0 || te_eqs(dir, ".") || te_eqs(dir, "/") {
+        return 0;
+    };
+    if te_host_exists(host, dir) { return 0; };
+    let err: i64 = te_host_mkdir_p(host, te_dirname(dir));
+    if err != 0 { return err; };
+    return te_host_mkdir(host, dir);
+}
+
+// write_whole: mkdir_p(dirname) then open_out_bin. err 0 or 2
+// (Unix_error from mkdir, Sys_error from open/write).
+fn te_host_write(host: &TeHost, path: Str, content: Str) -> i64 {
+    let err: i64 = te_host_mkdir_p(host, te_dirname(path));
+    if err != 0 { return err; };
+    let resolved: TeResolved = te_host_resolve(host, path, true);
+    if resolved.err != 0 { return 2; };
+    let idx: i64 = te_host_find(host, resolved.path);
+    if idx >= 0 {
+        if host.entries[idx].kind != 1 { return 2; };
+        host.entries[idx].content = content;
+        return 0;
+    };
+    let parent: Str = te_dirname(resolved.path);
+    let pidx: i64 = te_host_find(host, parent);
+    if pidx < 0 || host.entries[pidx].kind != 2 { return 2; };
+    host.entries.push(TeEntry {
+        path: resolved.path, kind: 1, content: content,
+        target: str_empty(), has_real: true, real: resolved.path,
+    });
+    return 0;
+}
+
+fn te_host_facts(host: &TeHost) -> FaFsFacts {
+    let entries: Vec<FaFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.entries) {
+        if host.entries[i].kind != 0 {
+        entries.push(FaFsEntry {
+            path: host.entries[i].path,
+            kind: host.entries[i].kind,
+            target: host.entries[i].target,
+            has_real: host.entries[i].has_real,
+            real: host.entries[i].real,
+        });
+        };
+        i = i + 1;
+    }
+    return FaFsFacts { entries: entries };
+}
+
+// ---------- target resolution and permission ----------
+
+// Tool_read.resolve_target with kind File, over the host table:
+// project_directory defaults to the nearest .git/.hg ancestor
+// of cwd (else cwd), home defaults to the HOME env (else cwd).
+fn te_resolve_target(host: &TeHost, cwd: Str,
+                     has_project: bool, project_directory: Str,
+                     has_home: bool, home: Str,
+                     path: Str) -> TeTarget {
+    let facts: FaFsFacts = te_host_facts(host);
+    let project: Str = cwd;
+    if has_project {
+        project = project_directory;
+    } else {
+        match fa_project_root(&facts, cwd) {
+            Some(root) => { project = root; },
+            None => {}
+        }
+    };
+    let home_dir: Str = cwd;
+    if has_home {
+        home_dir = home;
+    } else if host.has_home_env {
+        home_dir = host.home_env;
+    };
+    let ctx: FaContext = FaContext {
+        directory: cwd,
+        project_directory: project,
+        home: home_dir,
+        environment_id: te_s("local"),
+        facts: facts,
+        ready: true,
+    };
+    let target: FaTarget = fa_resolve(&ctx, true, FaKind::FaFile,
+                                      false, str_empty(), path);
+    return TeTarget {
+        absolute: target.absolute,
+        resource: target.resource,
+        external_: target.has_external,
+        has_external_directory: target.has_external,
+        external_directory: target.external_directory,
+    };
+}
+
+fn te_external_request(has_metadata: bool, metadata: Vec<TeStrPair>,
+                       target: TeTarget) -> Option<TePermRequest> {
+    if !target.has_external_directory { return None; };
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.external_directory.resource);
+    let save: Vec<Str> = Vec::new();
+    if target.external_directory.has_save {
+        save.push(target.external_directory.save);
+    } else {
+        save.push(target.external_directory.resource);
+    };
+    return Some(TePermRequest {
+        action: te_s("external_directory"),
+        resources: resources,
+        save: save,
+        has_files: false,
+        files: Vec::new(),
+        has_metadata: has_metadata,
+        metadata: metadata,
+    });
+}
+
+fn te_edit_request(target: TeTarget, has_preview: bool,
+                   preview: TeFileDiff) -> TePermRequest {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.resource);
+    let save: Vec<Str> = Vec::new();
+    save.push(te_s("*"));
+    let files: Vec<TeFileDiff> = Vec::new();
+    if has_preview { files.push(preview); };
+    return TePermRequest {
+        action: te_s("edit"),
+        resources: resources,
+        save: save,
+        has_files: has_preview,
+        files: files,
+        has_metadata: false,
+        metadata: Vec::new(),
+    };
+}
+
+fn te_permission_requests(host: &TeHost, cwd: Str, path: Str,
+                          has_preview: bool,
+                          preview: TeFileDiff) -> Vec<TePermRequest> {
+    let target: TeTarget = te_resolve_target(host, cwd, false, str_empty(),
+                                              false, str_empty(), path);
+    let out: Vec<TePermRequest> = Vec::new();
+    match te_external_request(false, Vec::new(), target) {
+        Some(request) => { out.push(request); },
+        None => {}
+    }
+    out.push(te_edit_request(target, has_preview, preview));
+    return out;
+}
+
+fn te_denied(request: TePermRequest) -> Str {
+    return str_cat(te_s("Permission denied: "), request.action);
+}
+
+// Scripted authorize: log the request, consume one decision
+// (an exhausted script allows; the harness never exhausts it).
+fn te_authorize(host: &TeHost, request: TePermRequest) -> bool {
+    host.auth_log.push(request);
+    if host.decision_pos < len(host.decisions) {
+        let decision: bool = host.decisions[host.decision_pos];
+        host.decision_pos = host.decision_pos + 1;
+        return decision;
+    };
+    return true;
+}
+
+// ---------- commit ----------
+
+struct TeCommit {
+    err: i64,
+    existed: bool,
+    bom: bool,
+}
+
+fn te_commit_text(host: &TeHost, target: TeTarget, content: Str) -> TeCommit {
+    let next: TeBomSplit = te_split_bom(content);
+    let current_bom: bool = false;
+    let existed: bool = false;
+    let stat: TeStat = te_host_stat(host, target.absolute);
+    if stat.err == 0 {
+        if stat.kind != 1 {
+            existed = true;
+        } else {
+            let read: TeRead = te_host_read(host, target.absolute);
+            if read.err != 0 {
+                return TeCommit { err: read.err, existed: false, bom: false };
+            };
+            current_bom = te_starts_with(read.content, te_bom_bytes());
+            existed = true;
+        };
+    };
+    let bom: bool = current_bom || next.bom;
+    let err: i64 = te_host_write(host, target.absolute,
+                                 te_join_bom(next.text, bom));
+    return TeCommit { err: err, existed: existed, bom: bom };
+}
+
+struct TeFormat {
+    err: i64,
+    result: bool,
+}
+
+// Scripted format_file over the host table.
+fn te_format_file(host: &TeHost, path: Str) -> TeFormat {
+    host.format_log.push(path);
+    if host.format_mode == 0 {
+        return TeFormat { err: 0, result: false };
+    };
+    if host.format_mode == 1 {
+        return TeFormat { err: 0, result: true };
+    };
+    if host.format_mode == 2 || host.format_mode == 3 {
+        let resolved: TeResolved = te_host_resolve(host, path, true);
+        if resolved.err != 0 { return TeFormat { err: 2, result: false }; };
+        let idx: i64 = te_host_find(host, resolved.path);
+        if idx < 0 || host.entries[idx].kind != 1 {
+            return TeFormat { err: 2, result: false };
+        };
+        host.entries[idx].content = host.format_content;
+        return TeFormat { err: 0, result: host.format_mode == 2 };
+    };
+    // modes 4/5: delete the file
+    let resolved2: TeResolved = te_host_resolve(host, path, true);
+    if resolved2.err != 0 { return TeFormat { err: 2, result: false }; };
+    let idx2: i64 = te_host_find(host, resolved2.path);
+    if idx2 < 0 { return TeFormat { err: 2, result: false }; };
+    host.entries[idx2].kind = 0;
+    host.entries[idx2].content = str_empty();
+    return TeFormat { err: 0, result: host.format_mode == 4 };
+}
+
+struct TeCommitFormatted {
+    err: i64,
+    existed: bool,
+    has_formatted: bool,
+    formatted: Str,
+}
+
+fn te_commit_formatted(host: &TeHost, target: TeTarget,
+                       content: Str) -> TeCommitFormatted {
+    let commit: TeCommit = te_commit_text(host, target, content);
+    if commit.err != 0 {
+        return TeCommitFormatted {
+            err: commit.err, existed: commit.existed,
+            has_formatted: false, formatted: str_empty(),
+        };
+    };
+    let format: TeFormat = te_format_file(host, target.absolute);
+    if format.err != 0 {
+        return TeCommitFormatted {
+            err: format.err, existed: commit.existed,
+            has_formatted: false, formatted: str_empty(),
+        };
+    };
+    if !format.result {
+        return TeCommitFormatted {
+            err: 0, existed: commit.existed,
+            has_formatted: false, formatted: str_empty(),
+        };
+    };
+    let read: TeRead = te_host_read(host, target.absolute);
+    if read.err != 0 {
+        return TeCommitFormatted {
+            err: read.err, existed: commit.existed,
+            has_formatted: false, formatted: str_empty(),
+        };
+    };
+    let split: TeBomSplit = te_split_bom(read.content);
+    if split.bom != commit.bom {
+        let err: i64 = te_host_write(host, target.absolute,
+                                     te_join_bom(split.text, commit.bom));
+        if err != 0 {
+            return TeCommitFormatted {
+                err: err, existed: commit.existed,
+                has_formatted: false, formatted: str_empty(),
+            };
+        };
+    };
+    return TeCommitFormatted {
+        err: 0, existed: commit.existed,
+        has_formatted: true, formatted: split.text,
+    };
+}
+
+// File_mutation.with_path: depth-counted re-entry lock keyed by
+// the lexically normalized absolute path.
+fn te_lock_acquire(host: &TeHost, path: Str) {
+    let key: Str = fa_normalize_absolute(path);
+    let i: i64 = 0;
+    while i < len(host.locks) {
+        if str_equal(host.locks[i].key, key) {
+            host.locks[i].depth = host.locks[i].depth + 1;
+            return;
+        };
+        i = i + 1;
+    }
+    host.locks.push(TeLock { key: key, depth: 1 });
+}
+
+fn te_lock_release(host: &TeHost, path: Str) {
+    let key: Str = fa_normalize_absolute(path);
+    let i: i64 = 0;
+    while i < len(host.locks) {
+        if str_equal(host.locks[i].key, key) {
+            host.locks[i].depth = host.locks[i].depth - 1;
+            return;
+        };
+        i = i + 1;
+    }
+}
+
+// ---------- edit matching ----------
+
+fn te_find_occurrences(content: Str, search: Str) -> Vec<TeMatch> {
+    let out: Vec<TeMatch> = Vec::new();
+    if te_len(search) == 0 { return out; };
+    let n: i64 = te_len(content);
+    let m: i64 = te_len(search);
+    let i: i64 = 0;
+    while i + m <= n {
+        if str_equal(te_sub(content, i, m), search) {
+            out.push(TeMatch { start: i, end_: i + m });
+            i = i + m;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// normalize_codepoint: -1 for None, else the ASCII byte.
+fn te_normalize_codepoint(cp: i64) -> i64 {
+    if cp == 8216 || cp == 8217 || cp == 8218 || cp == 8219 { return 39; };
+    if cp == 8220 || cp == 8221 || cp == 8222 || cp == 8223 { return 34; };
+    if cp == 8208 || cp == 8209 || cp == 8210 || cp == 8211 || cp == 8212
+        || cp == 8213 || cp == 8722 { return 45; };
+    if cp == 160 || cp == 8194 || cp == 8195 || cp == 8196 || cp == 8197
+        || cp == 8198 || cp == 8199 || cp == 8200 || cp == 8201
+        || cp == 8202 || cp == 8239 || cp == 8287 || cp == 12288 {
+        return 32;
+    };
+    return 0 - 1;
+}
+
+fn te_normalize_for_match(s: Str) -> Str {
+    let cps: Vec<TeCodepoint> = te_codepoints(s);
+    let pieces: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let folded: i64 = te_normalize_codepoint(cps[i].cp);
+        if folded >= 0 {
+            pieces.push(te_byte_str(folded));
+        } else {
+            pieces.push(te_sub(s, cps[i].offset, cps[i].len));
+        };
+        i = i + 1;
+    }
+    return te_pieces_join(&pieces);
+}
+
+struct TeViewCell {
+    text: Str,
+    offset: i64,
+    len: i64,
+}
+
+fn te_find_unicode_occurrences(content: Str, search: Str) -> Vec<TeMatch> {
+    let content_cps: Vec<TeCodepoint> = te_codepoints(content);
+    let view: Vec<TeViewCell> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content_cps) {
+        let folded: i64 = te_normalize_codepoint(content_cps[i].cp);
+        let text: Str = te_sub(content, content_cps[i].offset, content_cps[i].len);
+        if folded >= 0 { text = te_byte_str(folded); };
+        view.push(TeViewCell {
+            text: text, offset: content_cps[i].offset, len: content_cps[i].len,
+        });
+        i = i + 1;
+    }
+    let search_cps: Vec<TeCodepoint> = te_codepoints(search);
+    let needle: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(search_cps) {
+        let folded2: i64 = te_normalize_codepoint(search_cps[j].cp);
+        let text2: Str = te_sub(search, search_cps[j].offset, search_cps[j].len);
+        if folded2 >= 0 { text2 = te_byte_str(folded2); };
+        needle.push(text2);
+        j = j + 1;
+    }
+    let out: Vec<TeMatch> = Vec::new();
+    let nv: i64 = len(view);
+    let nn: i64 = len(needle);
+    if nn == 0 { return out; };
+    let pos: i64 = 0;
+    while pos + nn <= nv {
+        let matches: bool = true;
+        let k: i64 = 0;
+        while k < nn && matches {
+            if !str_equal(view[pos + k].text, needle[k]) { matches = false; };
+            k = k + 1;
+        }
+        if matches {
+            out.push(TeMatch {
+                start: view[pos].offset,
+                end_: view[pos + nn - 1].offset + view[pos + nn - 1].len,
+            });
+            pos = pos + nn;
+        } else {
+            pos = pos + 1;
+        };
+    }
+    return out;
+}
+
+struct TeLineCell {
+    start: i64,
+    end_: i64,
+    text: Str,
+    content_end: i64,
+    newline: bool,
+}
+
+fn te_find_line_occurrences(content: Str, search: Str) -> Vec<TeMatch> {
+    let trailing_newline: bool = te_len(search) > 0
+        && te_byte(search, te_len(search) - 1) == 10;
+    let expected_all: Vec<Str> = te_split_char(search, 10);
+    let expected: Vec<Str> = Vec::new();
+    let e: i64 = 0;
+    let e_limit: i64 = len(expected_all);
+    if trailing_newline { e_limit = e_limit - 1; };
+    while e < e_limit {
+        expected.push(expected_all[e]);
+        e = e + 1;
+    }
+    let out: Vec<TeMatch> = Vec::new();
+    if len(expected) == 0 { return out; };
+    let lines: Vec<TeLineCell> = Vec::new();
+    let n: i64 = te_len(content);
+    let start: i64 = 0;
+    while start < n {
+        let idx: i64 = str_find_byte(content, start as u64, 10);
+        if idx >= 0 {
+            let text: Str = te_sub(content, start, idx - start);
+            let content_end: i64 = idx;
+            if te_len(text) > 0 && te_byte(text, te_len(text) - 1) == 13 {
+                content_end = idx - 1;
+            };
+            lines.push(TeLineCell {
+                start: start, end_: idx + 1, text: text,
+                content_end: content_end, newline: true,
+            });
+            start = idx + 1;
+        } else {
+            let text2: Str = te_sub(content, start, n - start);
+            let content_end2: i64 = n;
+            if te_len(text2) > 0 && te_byte(text2, te_len(text2) - 1) == 13 {
+                content_end2 = n - 1;
+            };
+            lines.push(TeLineCell {
+                start: start, end_: n, text: text2,
+                content_end: content_end2, newline: false,
+            });
+            start = n;
+        };
+    }
+    let ne: i64 = len(expected);
+    let nl: i64 = len(lines);
+    let candidates: Vec<TeMatch> = Vec::new();
+    let index: i64 = 0;
+    while index <= nl - ne {
+        let ok: bool = true;
+        let j: i64 = 0;
+        while j < ne && ok {
+            if !str_equal(
+                te_normalize_for_match(te_trim_end(lines[index + j].text)),
+                te_normalize_for_match(te_trim_end(expected[j]))) {
+                ok = false;
+            };
+            j = j + 1;
+        }
+        if ok {
+            let last: TeLineCell = lines[index + ne - 1];
+            if !trailing_newline || last.newline {
+                let end_: i64 = last.content_end;
+                if trailing_newline { end_ = last.end_; };
+                candidates.push(TeMatch { start: lines[index].start, end_: end_ });
+            };
+        };
+        index = index + 1;
+    }
+    let c: i64 = 0;
+    while c < len(candidates) {
+        let candidate: TeMatch = candidates[c];
+        let overlaps: bool = false;
+        let k: i64 = 0;
+        while k < len(out) && !overlaps {
+            if out[k].end_ > candidate.start && out[k].start < candidate.end_ {
+                overlaps = true;
+            };
+            k = k + 1;
+        }
+        if !overlaps { out.push(candidate); };
+        c = c + 1;
+    }
+    return out;
+}
+
+fn te_has_bare_lf(text: Str) -> bool {
+    let i: i64 = 0;
+    while true {
+        let idx: i64 = str_find_byte(text, i as u64, 10);
+        if idx < 0 { return false; };
+        if idx == 0 || te_byte(text, idx - 1) != 13 { return true; };
+        i = idx + 1;
+    }
+    return false;
+}
+
+fn te_line_ending(text: Str, fallback: Str) -> Str {
+    if !str_contains_byte(text, 13) {
+        if str_contains_byte(text, 10) { return te_s("\n"); };
+        return fallback;
+    };
+    let crlf_count: i64 = te_count_occurrences(text, te_s("\r\n"));
+    if crlf_count == 0 {
+        if str_contains_byte(text, 10) { return te_s("\n"); };
+        return fallback;
+    };
+    let lf_count: i64 = te_count_occurrences(text, te_s("\n")) - crlf_count;
+    if crlf_count == lf_count { return fallback; };
+    if crlf_count > lf_count { return te_s("\r\n"); };
+    return te_s("\n");
+}
+
+fn te_align_lines(before: &Vec<Str>, after: &Vec<Str>) -> Vec<i64> {
+    let nb: i64 = len(before);
+    let na: i64 = len(after);
+    let width: i64 = na + 1;
+    let table: Vec<i64> = Vec::new();
+    let t: i64 = 0;
+    while t < (nb + 1) * width { table.push(0); t = t + 1; }
+    let i: i64 = nb - 1;
+    while i >= 0 {
+        let j: i64 = na - 1;
+        while j >= 0 {
+            if str_equal(before[i], after[j]) {
+                table[i * width + j] = table[(i + 1) * width + j + 1] + 1;
+            } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+                table[i * width + j] = table[(i + 1) * width + j];
+            } else {
+                table[i * width + j] = table[i * width + j + 1];
+            };
+            j = j - 1;
+        }
+        i = i - 1;
+    }
+    let result: Vec<i64> = Vec::new();
+    let r: i64 = 0;
+    while r < na { result.push(0 - 1); r = r + 1; }
+    // Append-only gap lists with start offsets standing in for
+    // the OCaml cons lists that flush clears: the live gap is
+    // gap_*[gap_*_from..], oldest first.
+    let gap_before: Vec<i64> = Vec::new();
+    let gap_after: Vec<i64> = Vec::new();
+    let gap_before_from: i64 = 0;
+    let gap_after_from: i64 = 0;
+    let ci: i64 = 0;
+    let cj: i64 = 0;
+    let done: bool = false;
+    while !done {
+        let flush: bool = false;
+        if ci < nb && cj < na && str_equal(before[ci], after[cj]) {
+            flush = true;
+        } else if ci >= nb && cj >= na {
+            flush = true;
+            done = true;
+        };
+        if flush {
+            let na_gap: i64 = len(gap_after) - gap_after_from;
+            let nb_gap: i64 = len(gap_before) - gap_before_from;
+            let k: i64 = 0;
+            while k < na_gap {
+                let jj: i64 = gap_after[gap_after_from + k];
+                if k < nb_gap {
+                    result[jj] = gap_before[gap_before_from + k];
+                } else {
+                    result[jj] = 0 - 1;
+                };
+                k = k + 1;
+            }
+            gap_before_from = len(gap_before);
+            gap_after_from = len(gap_after);
+            if !done {
+                result[cj] = ci;
+                ci = ci + 1;
+                cj = cj + 1;
+            };
+        } else if ci < nb && cj < na
+            && table[(ci + 1) * width + cj] >= table[ci * width + cj + 1] {
+            gap_before.push(ci);
+            ci = ci + 1;
+        } else if ci < nb && cj < na {
+            gap_after.push(cj);
+            cj = cj + 1;
+        } else if ci < nb {
+            gap_before.push(ci);
+            ci = ci + 1;
+        } else {
+            gap_after.push(cj);
+            cj = cj + 1;
+        };
+    }
+    return result;
+}
+
+fn te_with_region_endings(region: Str, replacement: Str, fallback: Str) -> Str {
+    if !str_contains_byte(replacement, 10) { return replacement; };
+    if !str_contains_byte(region, 10) {
+        if te_eqs(fallback, "\n") { return replacement; };
+        return te_replace_all(replacement, te_s("\n"), fallback);
+    };
+    if te_eqs(fallback, "\n")
+        && te_count_occurrences(region, te_s("\r\n")) == 0 {
+        return replacement;
+    };
+    if te_eqs(fallback, "\r\n") && !te_has_bare_lf(region) {
+        return te_replace_all(replacement, te_s("\n"), te_s("\r\n"));
+    };
+    let before: Vec<Str> = te_split_char(
+        te_replace_all(region, te_s("\r\n"), te_s("\n")), 10);
+    let endings: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        let idx: i64 = str_find_byte(region, i as u64, 10);
+        if idx < 0 {
+            scanning = false;
+        } else {
+            if idx > 0 && te_byte(region, idx - 1) == 13 {
+                endings.push(te_s("\r\n"));
+            } else {
+                endings.push(te_s("\n"));
+            };
+            i = idx + 1;
+        };
+    }
+    let after: Vec<Str> = te_split_char(replacement, 10);
+    let before_keys: Vec<Str> = Vec::new();
+    let b: i64 = 0;
+    while b < len(before) {
+        before_keys.push(te_normalize_for_match(te_trim_end(before[b])));
+        b = b + 1;
+    }
+    let after_keys: Vec<Str> = Vec::new();
+    let a: i64 = 0;
+    while a < len(after) {
+        after_keys.push(te_normalize_for_match(te_trim_end(after[a])));
+        a = a + 1;
+    }
+    let source: Vec<i64> = te_align_lines(&before_keys, &after_keys);
+    let out: Str = te_s("");
+    let index: i64 = 0;
+    while index < len(after) {
+        if index == len(after) - 1 {
+            out = str_cat(out, after[index]);
+        } else {
+            let ending: Str = fallback;
+            if source[index] >= 0 && source[index] < len(endings) {
+                ending = endings[source[index]];
+            };
+            out = str_cat(out, str_cat(after[index], ending));
+        };
+        index = index + 1;
+    }
+    return out;
+}
+
+fn te_match_view(source: Str, old_string: Str, new_string: Str) -> TeMatchView {
+    let has_cr: bool = str_contains_byte(source, 13);
+    let view: Str = source;
+    if has_cr { view = te_replace_all(source, te_s("\r\n"), te_s("\n")); };
+    let search: Str = te_replace_all(old_string, te_s("\r\n"), te_s("\n"));
+    let replacement: Str = te_replace_all(new_string, te_s("\r\n"), te_s("\n"));
+    let exact: Vec<TeMatch> = te_find_occurrences(view, search);
+    let unicode: Vec<TeMatch> = Vec::new();
+    if len(exact) == 0 {
+        unicode = te_find_unicode_occurrences(view, search);
+    };
+    let trailing: Vec<TeMatch> = Vec::new();
+    if len(exact) == 0 && len(unicode) == 0 {
+        trailing = te_find_line_occurrences(view, search);
+    };
+    let found: Vec<TeMatch> = trailing;
+    if len(exact) > 0 { found = exact; }
+    else if len(unicode) > 0 { found = unicode; };
+    if !has_cr {
+        return TeMatchView {
+            matches: found, has_cr: false, replacement: replacement,
+            source: source, file_ending: te_s("\n"),
+        };
+    };
+    let removed: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    let index: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        let pos: i64 = str_find_byte(source, i as u64, 13);
+        if pos < 0 {
+            scanning = false;
+        } else if pos + 1 < te_len(source) && te_byte(source, pos + 1) == 10 {
+            removed.push(pos - index);
+            i = pos + 2;
+            index = index + 1;
+        } else {
+            i = pos + 1;
+        };
+    }
+    let matches: Vec<TeMatch> = Vec::new();
+    let m: i64 = 0;
+    while m < len(found) {
+        matches.push(TeMatch {
+            start: found[m].start + te_count_before(&removed, found[m].start),
+            end_: found[m].end_ + te_count_before(&removed, found[m].end_),
+        });
+        m = m + 1;
+    }
+    return TeMatchView {
+        matches: matches, has_cr: true, replacement: replacement,
+        source: source, file_ending: te_line_ending(source, te_s("\n")),
+    };
+}
+
+fn te_count_before(removed: &Vec<i64>, offset: i64) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < len(removed) {
+        if removed[i] < offset { acc = acc + 1; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn te_match_view_replace(view: TeMatchView, m: TeMatch) -> Str {
+    if !view.has_cr { return view.replacement; };
+    let region: Str = te_sub(view.source, m.start, m.end_ - m.start);
+    return te_with_region_endings(region, view.replacement,
+        te_line_ending(region, view.file_ending));
+}
+
+fn te_cp_count(s: Str) -> i64 {
+    let cps: Vec<TeCodepoint> = te_codepoints(s);
+    return len(cps);
+}
+
+fn te_hint_lines() -> i64 { return 12; }
+fn te_hint_line_length() -> i64 { return 200; }
+
+fn te_hint_key(line: Str) -> Str {
+    let normalized: Str = te_normalize_for_match(line);
+    let out: Str = te_s("");
+    let last_space: bool = true;
+    let i: i64 = 0;
+    while i < te_len(normalized) {
+        let c: i64 = te_byte(normalized, i);
+        if c == 32 || c == 9 || c == 13 {
+            if !last_space { out = str_cat(out, te_s(" ")); };
+            last_space = true;
+        } else {
+            out = str_cat(out, te_byte_str(c));
+            last_space = false;
+        };
+        i = i + 1;
+    }
+    return te_trim(out);
+}
+
+fn te_hint_distinct(line: Str) -> bool {
+    let cps: Vec<TeCodepoint> = te_codepoints(line);
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90)
+            || (cp >= 48 && cp <= 57) || cp > 127 {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct TeHintPositions {
+    key: Str,
+    indexes: Vec<i64>,
+}
+
+struct TeHintVote {
+    start: i64,
+    count: i64,
+}
+
+fn te_miss_hint(source: Str, old_string: Str, new_string: Str) -> Option<Str> {
+    let view: Str = te_replace_all(source, te_s("\r\n"), te_s("\n"));
+    let replacement: Str = te_replace_all(new_string, te_s("\r\n"), te_s("\n"));
+    if te_cp_count(te_trim(replacement)) >= 20
+        && te_count_occurrences(te_normalize_for_match(view),
+                                te_normalize_for_match(replacement)) > 0 {
+        return Some(te_s("newString is already in the file, so this edit may already be applied."));
+    };
+    let lines: Vec<Str> = te_split_char(view, 10);
+    let search: Vec<Str> = te_split_char(
+        te_replace_all(old_string, te_s("\r\n"), te_s("\n")), 10);
+    let positions: Vec<TeHintPositions> = Vec::new();
+    let index: i64 = 0;
+    while index < len(lines) {
+        let value: Str = te_hint_key(lines[index]);
+        if te_hint_distinct(value) {
+            let slot: i64 = 0 - 1;
+            let p: i64 = 0;
+            while p < len(positions) && slot < 0 {
+                if str_equal(positions[p].key, value) { slot = p; };
+                p = p + 1;
+            }
+            if slot < 0 {
+                positions.push(TeHintPositions { key: value, indexes: Vec::new() });
+                slot = len(positions) - 1;
+            };
+            positions[slot].indexes.push(index);
+        };
+        index = index + 1;
+    }
+    let votes: Vec<TeHintVote> = Vec::new();
+    let wanted: i64 = 0;
+    let offset: i64 = 0;
+    while offset < len(search) {
+        let value2: Str = te_hint_key(search[offset]);
+        if te_hint_distinct(value2) {
+            wanted = wanted + 1;
+            let slot2: i64 = 0 - 1;
+            let p2: i64 = 0;
+            while p2 < len(positions) && slot2 < 0 {
+                if str_equal(positions[p2].key, value2) { slot2 = p2; };
+                p2 = p2 + 1;
+            }
+            if slot2 >= 0 {
+                let q: i64 = 0;
+                while q < len(positions[slot2].indexes) {
+                    let start: i64 = positions[slot2].indexes[q] - offset;
+                    let vslot: i64 = 0 - 1;
+                    let v: i64 = 0;
+                    while v < len(votes) && vslot < 0 {
+                        if votes[v].start == start { vslot = v; };
+                        v = v + 1;
+                    }
+                    if vslot < 0 {
+                        votes.push(TeHintVote { start: start, count: 0 });
+                        vslot = len(votes) - 1;
+                    };
+                    votes[vslot].count = votes[vslot].count + 1;
+                    q = q + 1;
+                }
+            };
+        };
+        offset = offset + 1;
+    }
+    let best_start: i64 = 0;
+    let best_count: i64 = 0;
+    let v2: i64 = 0;
+    while v2 < len(votes) {
+        if votes[v2].count > best_count {
+            best_start = votes[v2].start;
+            best_count = votes[v2].count;
+        };
+        v2 = v2 + 1;
+    }
+    if best_count == 0 || best_count * 2 < wanted { return None; };
+    let matched: Vec<i64> = Vec::new();
+    let offset2: i64 = 0;
+    while offset2 < len(search) {
+        let value3: Str = te_hint_key(search[offset2]);
+        let idx: i64 = best_start + offset2;
+        if te_len(value3) > 0 && idx >= 0 && idx < len(lines)
+            && str_equal(te_hint_key(lines[idx]), value3) {
+            matched.push(idx);
+        };
+        offset2 = offset2 + 1;
+    }
+    if len(matched) == 0 { return None; };
+    let from: i64 = matched[0];
+    let last: i64 = from;
+    let m: i64 = 0;
+    while m < len(matched) {
+        if matched[m] > last { last = matched[m]; };
+        m = m + 1;
+    }
+    let upto: i64 = last + 1;
+    if upto > from + te_hint_lines() { upto = from + te_hint_lines(); };
+    let shown: Str = te_s("The closest lines in the file:");
+    let i2: i64 = from;
+    while i2 < upto {
+        let line: Str = lines[i2];
+        let cps: Vec<TeCodepoint> = te_codepoints(line);
+        let shown_line: Str = line;
+        if len(cps) > te_hint_line_length() {
+            let cut: i64 = te_len(line);
+            if te_hint_line_length() < len(cps) {
+                cut = cps[te_hint_line_length()].offset;
+            };
+            shown_line = str_cat(te_sub(line, 0, cut),
+                                 te_bytes3(226, 128, 166));
+        };
+        shown = str_cat(shown, te_s("\n"));
+        shown = str_cat(shown, te_int_str(i2 + 1));
+        shown = str_cat(shown, te_s(": "));
+        shown = str_cat(shown, shown_line);
+        i2 = i2 + 1;
+    }
+    return Some(shown);
+}
+
+// ---------- edit tool ----------
+
+fn te_edit_name() -> Str { return te_s("edit"); }
+fn te_edit_id() -> Str { return te_s("opencode.tool.edit"); }
+fn te_edit_permission_action() -> Str { return te_s("edit"); }
+fn te_edit_codemode() -> bool { return false; }
+
+fn te_edit_codemode_description() -> Str {
+    return te_s("Edit a file by replacing `oldString` with `newString` (must differ). Preserve exact indentation without line-number prefixes. Use `\\n` for line breaks; existing LF/CRLF endings are preserved unless `oldString` and `newString` differ only in `\\r`. `oldString` must match once unless `replaceAll` is true; add context to disambiguate.");
+}
+
+fn te_edit_description() -> Str {
+    return te_s("Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence. Use replaceAll when the change should apply to every occurrence, such as renaming a variable.");
+}
+
+fn te_edit_permission_requests(host: &TeHost, cwd: Str,
+                               input: TeEditInput) -> Vec<TePermRequest> {
+    return te_permission_requests(host, cwd, input.path, false, te_empty_diff());
+}
+
+fn te_edit_error(message: Str) -> TeEditResult {
+    return TeEditResult {
+        ok: false, error: message, output: str_empty(),
+        resource: str_empty(), replacements: 0, diff: te_empty_diff(),
+    };
+}
+
+fn te_edit_execute_locked(host: &TeHost, cwd: Str, allows_read: bool,
+                          input: TeEditInput) -> TeEditResult {
+    if str_equal(input.old_string, input.new_string) {
+        return te_edit_error(te_s("No changes to apply: oldString and newString are identical."));
+    };
+    if te_len(input.old_string) == 0 {
+        return te_edit_error(te_s("oldString must not be empty. Use write to create or overwrite a file."));
+    };
+    let target: TeTarget = te_resolve_target(host, cwd, false, str_empty(),
+                                              false, str_empty(), input.path);
+    match te_external_request(false, Vec::new(), target) {
+        Some(request) => {
+            if !te_authorize(host, request) {
+                return te_edit_error(te_denied(request));
+            };
+        },
+        None => {}
+    }
+    let stat: TeStat = te_host_stat(host, target.absolute);
+    if stat.err == 1 {
+        return te_edit_error(str_cat(te_s("File not found: "), input.path));
+    };
+    if stat.err != 0 {
+        return te_edit_error(str_cat(te_s("Unable to edit "), input.path));
+    };
+    if stat.kind == 2 {
+        return te_edit_error(str_cat(
+            te_s("Path is a directory, not a file: "), input.path));
+    };
+    if stat.kind != 1 {
+        return te_edit_error(str_cat(te_s("Unable to edit "), input.path));
+    };
+    let read: TeRead = te_host_read(host, target.absolute);
+    if read.err == 1 {
+        return te_edit_error(str_cat(te_s("File not found: "), input.path));
+    };
+    if read.err != 0 {
+        return te_edit_error(str_cat(te_s("Unable to edit "), input.path));
+    };
+    if !te_is_valid_utf8(read.content) {
+        let message: Str = str_cat(te_s("Unable to edit "), input.path);
+        message = str_cat(message, te_s(": file is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first"));
+        return te_edit_error(message);
+    };
+    let source: Str = te_split_bom(read.content).text;
+    let endings_only: bool = str_equal(
+        te_replace_all(input.old_string, te_s("\r"), te_s("")),
+        te_replace_all(input.new_string, te_s("\r"), te_s("")));
+    let view: TeMatchView = TeMatchView {
+        matches: Vec::new(), has_cr: false, replacement: input.new_string,
+        source: source, file_ending: te_s("\n"),
+    };
+    if endings_only {
+        view.matches = te_find_occurrences(source, input.old_string);
+    } else {
+        view = te_match_view(source, input.old_string, input.new_string);
+    };
+    let replacements: i64 = len(view.matches);
+    let selected: Vec<TeMatch> = Vec::new();
+    if input.replace_all {
+        let mi: i64 = 0;
+        while mi < replacements {
+            selected.push(view.matches[mi]);
+            mi = mi + 1;
+        }
+    } else if replacements > 0 {
+        selected.push(view.matches[0]);
+    };
+    let replaced_pieces: Vec<Str> = Vec::new();
+    let cursor: i64 = 0;
+    let s: i64 = 0;
+    while s < len(selected) {
+        replaced_pieces.push(
+            te_sub(source, cursor, selected[s].start - cursor));
+        if endings_only {
+            replaced_pieces.push(input.new_string);
+        } else {
+            replaced_pieces.push(
+                te_match_view_replace(view, selected[s]));
+        };
+        cursor = selected[s].end_;
+        s = s + 1;
+    }
+    replaced_pieces.push(
+        te_sub(source, cursor, te_len(source) - cursor));
+    let replaced: Str = te_pieces_join(&replaced_pieces);
+    let has_preview: bool = replacements > 0
+        && (replacements == 1 || input.replace_all);
+    let preview: TeFileDiff = te_empty_diff();
+    if has_preview {
+        preview = te_file_diff(TeStatus::Modified, target.resource,
+                               source, replaced);
+    };
+    let request: TePermRequest = te_edit_request(target, has_preview, preview);
+    if !te_authorize(host, request) {
+        return te_edit_error(te_denied(request));
+    };
+    if replacements == 0 {
+        let message2: Str = str_cat(te_s("Could not find oldString in "), input.path);
+        message2 = str_cat(message2,
+            te_s(". It must match exactly, including whitespace and indentation."));
+        if allows_read {
+            match te_miss_hint(source, input.old_string, input.new_string) {
+                Some(hint) => {
+                    message2 = str_cat(message2, str_cat(te_s("\n\n"), hint));
+                },
+                None => {}
+            }
+        };
+        return te_edit_error(message2);
+    };
+    if replacements > 1 && !input.replace_all {
+        let message3: Str = str_cat(te_s("Found "), te_int_str(replacements));
+        message3 = str_cat(message3, te_s(" matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence."));
+        return te_edit_error(message3);
+    };
+    if str_equal(replaced, source) {
+        if endings_only {
+            let message4: Str = str_cat(
+                te_s("No changes to apply: "), input.path);
+            message4 = str_cat(message4,
+                te_s(" already has those line endings."));
+            return te_edit_error(message4);
+        };
+        let message5: Str = str_cat(te_s("No changes to apply: the edit leaves "), input.path);
+        message5 = str_cat(message5, te_s(" unchanged. Line endings follow the file; to change them, write \\r explicitly in oldString or newString."));
+        return te_edit_error(message5);
+    };
+    let commit: TeCommitFormatted = te_commit_formatted(host, target, replaced);
+    if commit.err != 0 {
+        return te_edit_error(str_cat(te_s("Unable to edit "), input.path));
+    };
+    let final: Str = str_empty();
+    if commit.has_formatted {
+        final = commit.formatted;
+    } else {
+        let reread: TeRead = te_host_read(host, target.absolute);
+        if reread.err != 0 {
+            return te_edit_error(str_cat(te_s("Unable to edit "), input.path));
+        };
+        final = te_split_bom(reread.content).text;
+    };
+    let diff: TeFileDiff = preview;
+    if !has_preview || !str_equal(final, replaced) {
+        diff = te_file_diff(TeStatus::Modified, target.resource, source, final);
+    };
+    let output: Str = str_cat(te_s("Edited "), target.resource);
+    output = str_cat(output, te_s(" ("));
+    output = str_cat(output, te_int_str(replacements));
+    output = str_cat(output, te_s(" replacement"));
+    if replacements != 1 { output = str_cat(output, te_s("s")); };
+    output = str_cat(output, te_s(")"));
+    return TeEditResult {
+        ok: true, error: str_empty(), output: output,
+        resource: target.resource, replacements: replacements, diff: diff,
+    };
+}
+
+fn te_edit_execute(host: &TeHost, cwd: Str, allows_read: bool,
+                   input: TeEditInput) -> TeEditResult {
+    let target: TeTarget = te_resolve_target(host, cwd, false, str_empty(),
+                                              false, str_empty(), input.path);
+    te_lock_acquire(host, target.absolute);
+    let result: TeEditResult = te_edit_execute_locked(host, cwd, allows_read, input);
+    te_lock_release(host, target.absolute);
+    return result;
+}
+
+// ---------- write tool ----------
+
+fn te_write_name() -> Str { return te_s("write"); }
+fn te_write_id() -> Str { return te_s("opencode.tool.write"); }
+fn te_write_permission_action() -> Str { return te_s("edit"); }
+fn te_write_codemode() -> bool { return false; }
+
+fn te_write_codemode_description() -> Str {
+    return te_s("Create a new file or overwrite an existing file on the local filesystem, creating missing parent directories automatically. Prefer `edit` for partial changes to existing files.");
+}
+
+fn te_write_description() -> Str {
+    return te_s("Writes a file to the local filesystem, overwriting if one exists.\n\nMissing parent directories are created automatically.\n\nUse this tool to create new files or overwrite existing files. For partial changes, use the edit tool instead.");
+}
+
+fn te_write_permission_requests(host: &TeHost, cwd: Str,
+                                input: TeWriteInput) -> Vec<TePermRequest> {
+    return te_permission_requests(host, cwd, input.path, false, te_empty_diff());
+}
+
+fn te_write_error(message: Str) -> TeWriteResult {
+    return TeWriteResult {
+        ok: false, error: message, output: str_empty(),
+        resource: str_empty(), existed: false, diff: te_empty_diff(),
+    };
+}
+
+fn te_write_execute_locked(host: &TeHost, cwd: Str,
+                           input: TeWriteInput) -> TeWriteResult {
+    let target: TeTarget = te_resolve_target(host, cwd, false, str_empty(),
+                                              false, str_empty(), input.path);
+    match te_external_request(false, Vec::new(), target) {
+        Some(request) => {
+            if !te_authorize(host, request) {
+                return te_write_error(te_denied(request));
+            };
+        },
+        None => {}
+    }
+    let has_current: bool = false;
+    let current: Str = str_empty();
+    let stat: TeStat = te_host_stat(host, target.absolute);
+    if stat.err == 1 {
+        has_current = false;
+    } else if stat.err != 0 {
+        return te_write_error(str_cat(te_s("Unable to write "), input.path));
+    } else if stat.kind == 1 {
+        let read: TeRead = te_host_read(host, target.absolute);
+        if read.err == 1 {
+            has_current = false;
+        } else if read.err != 0 {
+            return te_write_error(str_cat(te_s("Unable to write "), input.path));
+        } else {
+            current = te_split_bom(te_utf8_lossy(read.content)).text;
+            has_current = true;
+        };
+    } else {
+        return te_write_error(str_cat(te_s("Unable to write "), input.path));
+    };
+    let next_text: Str = te_split_bom(input.content).text;
+    let status: TeStatus = TeStatus::Added;
+    if has_current { status = TeStatus::Modified; };
+    let current_text: Str = str_empty();
+    if has_current { current_text = current; };
+    let diff: TeFileDiff = te_file_diff(status, target.resource,
+                                        current_text, next_text);
+    let request: TePermRequest = te_edit_request(target, true, diff);
+    if !te_authorize(host, request) {
+        return te_write_error(te_denied(request));
+    };
+    let commit: TeCommitFormatted = te_commit_formatted(host, target, input.content);
+    if commit.err != 0 {
+        return te_write_error(str_cat(te_s("Unable to write "), input.path));
+    };
+    if commit.has_formatted && !str_equal(commit.formatted, next_text) {
+        diff = te_file_diff(status, target.resource, current_text,
+                            commit.formatted);
+    };
+    let output: Str = te_s("Created file successfully: ");
+    if commit.existed { output = te_s("Wrote file successfully: "); };
+    output = str_cat(output, target.resource);
+    return TeWriteResult {
+        ok: true, error: str_empty(), output: output,
+        resource: target.resource, existed: commit.existed, diff: diff,
+    };
+}
+
+fn te_write_execute(host: &TeHost, cwd: Str,
+                    input: TeWriteInput) -> TeWriteResult {
+    let target: TeTarget = te_resolve_target(host, cwd, false, str_empty(),
+                                              false, str_empty(), input.path);
+    te_lock_acquire(host, target.absolute);
+    let result: TeWriteResult = te_write_execute_locked(host, cwd, input);
+    te_lock_release(host, target.absolute);
+    return result;
+}
+
+// ---------- patch tool identity ----------
+
+fn te_patch_name() -> Str { return te_s("patch"); }
+fn te_patch_id() -> Str { return te_s("opencode.tool.patch"); }
+fn te_patch_permission_action() -> Str { return te_s("edit"); }
+fn te_patch_codemode() -> bool { return false; }
+
+fn te_patch_codemode_description() -> Str {
+    return te_s("Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes).");
+}
