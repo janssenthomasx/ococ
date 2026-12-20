@@ -1,0 +1,4 @@
+name = "provider_plugins"
+deps = ["str_util", "json"]
+entry = "src/provider_plugins.sla"
+oracle = "lib/provider_plugins.ml"

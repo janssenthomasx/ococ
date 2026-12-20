@@ -1,0 +1,657 @@
+// Differential harness for provider_plugins. Mirrors
+// provider_plugins_oracle.ml line for line.
+@import "../src/provider_plugins.sla"
+
+fn line(s: Str) {
+    str_println(s);
+}
+
+fn s(v: string) -> Str {
+    return str_from_string(v);
+}
+
+fn cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn lab(label: string, value: Str) {
+    line(cat2(s(label), value));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return s("true"); };
+    return s("false");
+}
+
+fn int_str(n: i64) -> Str {
+    if n == 0 { return s("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    };
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    };
+    return str_from_vec(out);
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(value) => { return value; },
+        None => { return s("-"); }
+    };
+}
+
+fn opt_int(v: Option<i64>) -> Str {
+    match v {
+        Some(value) => { return int_str(value); },
+        None => { return s("-"); }
+    };
+}
+
+fn join_strs(items: Vec<Str>, sep: string) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = cat2(out, s(sep)); };
+        out = cat2(out, items[i]);
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn render_pairs(pairs: Vec<PpPair>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, pairs[i].key);
+        out = cat2(out, s("="));
+        out = cat2(out, pairs[i].value);
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn hj(text: string) -> JsonT {
+    match jsonm_parse(s(text)) {
+        Some(value) => { return value; },
+        None => { return JsonT::JString(s("PARSE-FAIL")); }
+    };
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s(a));
+    return out;
+}
+
+fn strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s(a));
+    out.push(s(b));
+    return out;
+}
+
+fn strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s(a));
+    out.push(s(b));
+    out.push(s(c));
+    return out;
+}
+
+fn pairs2(k1: string, v1: string, k2: string, v2: string) -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair(k1, v1));
+    out.push(pp_pair(k2, v2));
+    return out;
+}
+
+fn render_model(m: PpLocalModel) -> Str {
+    let out: Str = cat2(m.id, s("|"));
+    out = cat2(out, m.name);
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(m.family));
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(m.tools));
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(m.vision));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_int(m.context));
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(m.decision));
+    return out;
+}
+
+fn render_models(models: Vec<PpLocalModel>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(models) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, render_model(models[i]));
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn section_helpers() {
+    lab("gateway1 ", opt_str(pp_gateway_url(s(" https://api.example.com/v1/ "), s("/v1"))));
+    lab("gateway2 ", opt_str(pp_gateway_url(s("https://api.example.com/v1?x=1#frag"), s(""))));
+    lab("gateway3 ", opt_str(pp_gateway_url(s("ftp://api.example.com"), s(""))));
+    lab("gateway4 ", opt_str(pp_gateway_url(s("https://"), s(""))));
+    lab("gateway5 ", opt_str(pp_gateway_url(s("http://host///"), s("/v1"))));
+    lab("gateway6 ", opt_str(pp_gateway_url(s("https://h/v1/v1"), s("/v1"))));
+    lab("aliases ", render_pairs(pp_catalog_aliases()));
+    lab("makers ", join_strs(pp_catalog_makers(), ","));
+    lab("ua ", pp_user_agent(s("stable"), s("1.2.3"), s("cli")));
+    lab("contains ", bool_str(pp_contains_ci(s("CLAUDE"), s("x-claude-y"))));
+    lab("contains-empty ", bool_str(pp_contains_ci(s(""), s("abc"))));
+    lab("contains-no ", bool_str(pp_contains_ci(s("abcd"), s("abc"))));
+}
+
+fn render_search(label: string, self_id: string, id: string) {
+    let result: PpCatalogSearch = pp_catalog_search(s(self_id), s(id));
+    lab(label, cat2(join_strs(result.catalogs, ","), cat2(s(" "), join_strs(result.candidates, ","))));
+}
+
+fn section_catalog() {
+    render_search("search1 ", "litellm", "bedrock/claude-x");
+    render_search("search2 ", "openai", "gpt-5");
+    render_search("search3 ", "portkey", "@slug/model-x");
+    render_search("search4 ", "kong", "gemini/gemini-2");
+    render_search("search5 ", "google", "vertex/model");
+    render_search("search6 ", "bifrost", "/leading");
+    render_search("search7 ", "anthropic", "anthropic/claude");
+    render_search("search8 ", "x", "unknown/model");
+}
+
+fn section_copilot() {
+    lab("copilot-consts ", cat2(pp_copilot_client_id(), cat2(s(" "), cat2(pp_copilot_api_version(), cat2(s(" "), cat2(pp_copilot_user_api_version(), cat2(s(" "), int_str(pp_copilot_polling_safety_margin_ms()))))))));
+    lab("copilot-utility ", join_strs(pp_copilot_utility_title_models(), ","));
+    lab("copilot-domain1 ", pp_copilot_normalize_domain(s("https://ghe.example.com/")));
+    lab("copilot-domain2 ", pp_copilot_normalize_domain(s("http://ghe.example.com//")));
+    lab("copilot-domain3 ", pp_copilot_normalize_domain(s("ghe.example.com")));
+    lab("copilot-device ", pp_copilot_device_url(s("github.com")));
+    lab("copilot-token ", pp_copilot_token_url(s("github.com")));
+    lab("copilot-user-none ", pp_copilot_user_url(None));
+    lab("copilot-user-ent ", pp_copilot_user_url(Some(s("https://ghe.example.com/"))));
+    lab("copilot-base-none ", pp_copilot_base_url(None));
+    lab("copilot-base-ent ", pp_copilot_base_url(Some(s("ghe.example.com"))));
+    lab("copilot-meta1 ", pp_copilot_base_url_of_metadata(Some(s(" https://api.example.com/// ")), None));
+    lab("copilot-meta2 ", pp_copilot_base_url_of_metadata(Some(s("  ")), Some(s("ghe.example.com"))));
+    lab("copilot-meta3 ", pp_copilot_base_url_of_metadata(None, None));
+}
+
+fn section_copilot2() {
+    lab("entitle1 ", opt_str(pp_copilot_entitlement_error(true, false)));
+    lab("entitle2 ", opt_str(pp_copilot_entitlement_error(false, true)));
+    lab("entitle3 ", opt_str(pp_copilot_entitlement_error(false, false)));
+    lab("interact1 ", pp_copilot_interaction_type(s("compaction"), true));
+    lab("interact2 ", pp_copilot_interaction_type(s("title"), false));
+    lab("interact3 ", pp_copilot_interaction_type(s("chat"), true));
+    lab("interact4 ", pp_copilot_interaction_type(s("chat"), false));
+    lab("copilot-headers1 ", render_pairs(pp_copilot_request_headers(s("tok"), s("ua"), true, true, false)));
+    lab("copilot-headers2 ", render_pairs(pp_copilot_request_headers(s("tok"), s("ua"), false, false, true)));
+    lab("copilot-headers3 ", render_pairs(pp_copilot_request_headers(s("tok"), s("ua"), false, false, false)));
+}
+
+fn render_form(form: Vec<PpFormField>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(form) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, form[i].key);
+        out = cat2(out, s("|"));
+        out = cat2(out, form[i].title);
+        out = cat2(out, s("|"));
+        out = cat2(out, opt_str(form[i].placeholder));
+        out = cat2(out, s("|"));
+        out = cat2(out, bool_str(form[i].required));
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn section_azure_cloudflare() {
+    lab("azure-consts ", cat2(pp_azure_cognitive_scope(), cat2(s(" "), cat2(pp_azure_foundry_scope(), cat2(s(" "), cat2(pp_azure_management_scope(), cat2(s(" "), pp_azure_management_url())))))));
+    lab("azure-resource ", pp_azure_resource_url(s("my-res")));
+    lab("azure-valid1 ", bool_str(pp_azure_valid_resource_name(s("a-1"))));
+    lab("azure-valid2 ", bool_str(pp_azure_valid_resource_name(s("-a"))));
+    lab("azure-valid3 ", bool_str(pp_azure_valid_resource_name(s(""))));
+    lab("azure-valid4 ", bool_str(pp_azure_valid_resource_name(s("a_b"))));
+    lab("azure-cmd ", join_strs(pp_azure_token_command(pp_azure_cognitive_scope()), ","));
+    lab("cf-account ", render_form(pp_form1(pp_cloudflare_account_field())));
+    lab("cf-gateway ", render_form(pp_form1(pp_cloudflare_gateway_field())));
+    lab("cf-endpoint ", pp_cloudflare_workers_endpoint(s("acc1")));
+    lab("cf-workers1 ", render_form(pp_cloudflare_workers_form(false, false)));
+    lab("cf-workers2 ", render_form(pp_cloudflare_workers_form(true, false)));
+    lab("cf-workers3 ", render_form(pp_cloudflare_workers_form(false, true)));
+    lab("cf-gwform1 ", render_form(pp_cloudflare_gateway_form(false, false, false)));
+    lab("cf-gwform2 ", render_form(pp_cloudflare_gateway_form(false, true, false)));
+    lab("cf-gwform3 ", render_form(pp_cloudflare_gateway_form(true, false, false)));
+    lab("cf-gwform4 ", render_form(pp_cloudflare_gateway_form(false, true, true)));
+}
+
+fn section_openrouter() {
+    lab("or-consts ", cat2(pp_openrouter_package(), cat2(s(" "), pp_openrouter_default_base_url())));
+    lab("or-referer ", render_pairs(pp_openrouter_referer_headers()));
+    lab("or-base1 ", opt_str(pp_openrouter_resolve_base_url(None)));
+    lab("or-base2 ", opt_str(pp_openrouter_resolve_base_url(Some(s("  ")))));
+    lab("or-base3 ", opt_str(pp_openrouter_resolve_base_url(Some(s("https://gw.example.com/api/?k=1")))));
+    lab("or-base4 ", opt_str(pp_openrouter_resolve_base_url(Some(s("not-a-url")))));
+    lab("or-models-url ", pp_openrouter_user_models_url(s("https://openrouter.ai/api/v1")));
+    lab("or-decode1 ", join_strs(pp_openrouter_decode_user_models(hj("{\"data\":[{\"id\":\"a\"},{\"id\":\"\"},{\"x\":1},{\"id\":2},{\"id\":\"b\"}]}")), ","));
+    lab("or-decode2 ", join_strs(pp_openrouter_decode_user_models(hj("{\"data\":{}}")), ","));
+    lab("or-decode3 ", join_strs(pp_openrouter_decode_user_models(hj("[]")), ","));
+    lab("or-filter ", join_strs(pp_openrouter_filter_allowed(strs2("a", "c"), strs3("a", "b", "c")), ","));
+}
+
+fn section_xai_chatgpt() {
+    lab("xai-consts ", cat2(pp_xai_client_id(), cat2(s(" "), cat2(pp_xai_issuer(), cat2(s(" "), cat2(pp_xai_device_grant(), cat2(s(" "), cat2(pp_xai_scope(), cat2(s(" "), int_str(pp_xai_polling_safety_margin_ms()))))))))));
+    lab("xai-pos1 ", int_str(pp_xai_positive_seconds(5, 9)));
+    lab("xai-pos2 ", int_str(pp_xai_positive_seconds(0, 9)));
+    lab("xai-pos3 ", int_str(pp_xai_positive_seconds(0 - 3, 9)));
+    lab("chatgpt1 ", cat2(pp_chatgpt_registration_client_id(), cat2(s(" "), cat2(pp_chatgpt_agent_name(), cat2(s(" "), pp_chatgpt_issuer())))));
+    lab("chatgpt2 ", cat2(pp_chatgpt_token_url(), cat2(s(" "), pp_chatgpt_revoke_url())));
+    lab("chatgpt3 ", cat2(pp_chatgpt_resource(), cat2(s(" "), cat2(pp_chatgpt_token_sharing_scope(), cat2(s(" "), cat2(pp_chatgpt_host_id_storage_key(), cat2(s(" "), pp_chatgpt_expired_storage_key())))))));
+}
+
+fn section_gitlab_snowflake() {
+    lab("gitlab-consts ", cat2(pp_gitlab_bundled_client_id(), cat2(s(" "), cat2(pp_gitlab_legacy_client_id(), cat2(s(" "), cat2(pp_gitlab_com_host(), cat2(s(" "), cat2(pp_gitlab_oauth_scope(), cat2(s(" "), cat2(pp_gitlab_redirect_uri(), cat2(s(" "), int_str(pp_gitlab_discovery_timeout_s()))))))))))));
+    lab("gitlab-instance1 ", pp_gitlab_instance_url(None));
+    lab("gitlab-instance2 ", pp_gitlab_instance_url(Some(s("https://gl.example.com"))));
+    lab("gitlab-client1 ", pp_gitlab_client_id(None));
+    lab("gitlab-client2 ", pp_gitlab_client_id(Some(s("  custom-id "))));
+    lab("gitlab-client3 ", pp_gitlab_client_id(Some(s("   "))));
+    lab("snow-consts ", pp_snowflake_client_id());
+    lab("snow-account1 ", opt_str(pp_snowflake_normalize_account(Some(s("  acct ")))));
+    lab("snow-account2 ", opt_str(pp_snowflake_normalize_account(Some(s(" ")))));
+    lab("snow-account3 ", opt_str(pp_snowflake_normalize_account(None)));
+    lab("snow-issuer ", pp_snowflake_issuer(s("acct")));
+    lab("snow-base ", pp_snowflake_base_url(s("acct")));
+    lab("snow-token1 ", opt_str(pp_snowflake_env_token(Some(s("t")), Some(s("p")))));
+    lab("snow-token2 ", opt_str(pp_snowflake_env_token(None, Some(s("p")))));
+    lab("snow-token3 ", opt_str(pp_snowflake_env_token(Some(s("")), Some(s("p")))));
+    lab("snow-token4 ", opt_str(pp_snowflake_env_token(None, None)));
+}
+
+fn poe_params(pairs: Vec<PpPair>) -> Vec<PpPair> {
+    return pairs;
+}
+
+fn section_poe() {
+    lab("poe-consts ", cat2(pp_poe_client_id(), cat2(s(" "), cat2(pp_poe_issuer(), cat2(s(" "), cat2(pp_poe_token_url(), cat2(s(" "), cat2(pp_poe_scope(), cat2(s(" "), cat2(int_str(pp_poe_max_expiry()), cat2(s(" "), pp_poe_refresh_error())))))))))));
+    lab("poe-auth-url ", pp_poe_authorize_url(s("http://127.0.0.1/cb"), s("chal"), s("st")));
+    lab("poe-cb1 ", opt_str(pp_poe_callback_error(s("st"), pairs2("state", "xx", "code", "c1"))));
+    lab("poe-cb2 ", opt_str(pp_poe_callback_error(s("st"), pairs2("code", "c1", "iss", "https://poe.com"))));
+    lab("poe-cb3 ", opt_str(pp_poe_callback_error(s("st"), pairs2("state", "st", "iss", "https://evil.example"))));
+    lab("poe-cb4 ", opt_str(pp_poe_callback_error(s("st"), pairs2("state", "st", "error", "access_denied"))));
+    lab("poe-cb5 ", opt_str(pp_poe_callback_error(s("st"), pp_poe_params3())));
+    lab("poe-cb6 ", opt_str(pp_poe_callback_error(s("secret-state"), pp_poe_params4())));
+    lab("poe-cb7 ", opt_str(pp_poe_callback_error(s("st"), pairs2("state", "st", "code", "  c1 "))));
+    lab("poe-cb8 ", opt_str(pp_poe_callback_error(s("st"), pairs2("state", "st", "code", "  "))));
+    lab("poe-cb9 ", opt_str(pp_poe_callback_error(s("st"), strs_pairs1("state", "st"))));
+}
+
+fn strs_pairs1(k: string, v: string) -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair(k, v));
+    return out;
+}
+
+fn pp_poe_params3() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("state", "st"));
+    out.push(pp_pair("error", "server_error"));
+    out.push(pp_pair("error_description", "boom happened"));
+    return out;
+}
+
+fn pp_poe_params4() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("state", "secret-state"));
+    out.push(pp_pair("error", "server_error"));
+    out.push(pp_pair("error_description", "echo SECRET-STATE here"));
+    return out;
+}
+
+fn section_poe2() {
+    lab("poe-cancel1 ", bool_str(pp_poe_cancelled(s("st"), pairs2("state", "st", "error", "access_denied"))));
+    lab("poe-cancel2 ", bool_str(pp_poe_cancelled(s("st"), pp_poe_params5())));
+    lab("poe-cancel3 ", bool_str(pp_poe_cancelled(s("st"), pairs2("state", "st", "error", "other"))));
+    lab("poe-cancel4 ", bool_str(pp_poe_cancelled(s("st"), pairs2("state", "xx", "error", "access_denied"))));
+    lab("poe-exp1 ", render_expires(pp_poe_expires(1000, None)));
+    lab("poe-exp2 ", render_expires(pp_poe_expires(1000, Some(60))));
+    lab("poe-exp3 ", render_expires(pp_poe_expires(8640000000000000, Some(1))));
+    lab("poe-exp4 ", render_expires(pp_poe_expires(0, Some(0 - 5))));
+}
+
+fn pp_poe_params5() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("state", "st"));
+    out.push(pp_pair("iss", "https://evil.example"));
+    out.push(pp_pair("error", "access_denied"));
+    return out;
+}
+
+fn render_expires(result: Result<i64, Str>) -> Str {
+    match result {
+        Ok(value) => { return cat2(s("ok:"), int_str(value)); },
+        Err(message) => { return cat2(s("err:"), message); }
+    };
+}
+
+fn section_databricks_sap_local() {
+    lab("db-host1 ", pp_databricks_normalize_host(s(" https://ws.example.com/// ")));
+    lab("db-host2 ", pp_databricks_normalize_host(s("http://ws.example.com/")));
+    lab("db-host3 ", pp_databricks_normalize_host(s("ws.example.com")));
+    lab("db-sub1 ", pp_databricks_substitute_host(s("https://${DATABRICKS_HOST}/api/${DATABRICKS_HOST}"), s("https://ws.example.com/")));
+    lab("db-sub2 ", pp_databricks_substitute_host(s("https://fixed.example.com/api"), s("ws.example.com")));
+    lab("db-sub3 ", pp_databricks_substitute_host(s("https://${databricks_host}/api"), s("ws.example.com")));
+    lab("db-cache1 ", opt_str(pp_databricks_cache_format(s("databricks-claude-sonnet"))));
+    lab("db-cache2 ", opt_str(pp_databricks_cache_format(s("gpt-5"))));
+    lab("sap-env ", join_strs(pp_sap_env_names(), ","));
+    lab("sap-error ", pp_sap_factory_error(s("@sap/pkg")));
+    lab("local-consts ", cat2(int_str(pp_local_request_timeout_s()), cat2(s(" "), cat2(int_str(pp_local_discovery_interval_s()), cat2(s(" "), cat2(pp_local_package(), cat2(s(" "), pp_local_decision_package())))))));
+    lab("local-root1 ", pp_local_root_of(pp_ollama_strip_suffixes(), s(" http://127.0.0.1:11434/v1/ ")));
+    lab("local-root2 ", pp_local_root_of(pp_ollama_strip_suffixes(), s("http://h/api")));
+    lab("local-root3 ", pp_local_root_of(pp_lmstudio_strip_suffixes(), s("http://h/api/v1")));
+    lab("local-root4 ", pp_local_root_of(pp_lmstudio_strip_suffixes(), s("http://h/v1/api/v1")));
+    lab("local-root5 ", pp_local_root_of(Vec::new(), s("http://h/v1")));
+}
+
+fn show_entry(model: string, info: string) -> PpShowEntry {
+    return PpShowEntry { model: s(model), info: Some(hj(info)) };
+}
+
+fn ollama_show_add(show: &Vec<PpShowEntry>, model: string, info: string) {
+    show.push(show_entry(model, info));
+}
+
+fn ollama_show() -> Vec<PpShowEntry> {
+    let show: Vec<PpShowEntry> = Vec::new();
+    ollama_show_add(&show, "a-model", "{\"capabilities\":[\"completion\",\"tools\"],\"details\":{\"family\":\"fam-a\"},\"model_info\":{\"llama.context_length\":8192,\"other\":1}}");
+    ollama_show_add(&show, "b-model", "{\"capabilities\":[\"completion\",\"vision\",7],\"model_info\":{\"x.context_length\":0,\"y.context_length\":4096.0}}");
+    ollama_show_add(&show, "c-model", "{\"capabilities\":[\"embedding\"]}");
+    ollama_show_add_none(&show);
+    return show;
+}
+
+fn ollama_show_add_none(show: &Vec<PpShowEntry>) {
+    show.push(PpShowEntry { model: s("d-model"), info: None });
+}
+
+fn section_ollama() {
+    let tags: JsonT = hj("{\"models\":[{\"model\":\"b-model\",\"name\":\"B\",\"details\":{\"family\":\"fam-b\"}},{\"model\":\"a-model\"},{\"model\":\"\"},{\"name\":\"no-model\"},{\"model\":\"c-model\",\"name\":\"C\"},{\"model\":\"d-model\"}]}");
+    let show: Vec<PpShowEntry> = ollama_show();
+    lab("ollama-decode ", render_models(pp_ollama_decode(tags, show)));
+    lab("ollama-empty ", render_models(pp_ollama_decode(hj("{}"), Vec::new())));
+    lab("ollama-notarray ", render_models(pp_ollama_decode(hj("{\"models\":{}}"), Vec::new())));
+    lab("ollama-consts ", cat2(pp_ollama_origin(), cat2(s(" "), join_strs(pp_ollama_strip_suffixes(), ","))));
+}
+
+fn section_lmstudio_vllm() {
+    let json: JsonT = hj("{\"models\":[{\"type\":\"llm\",\"key\":\"z-model\",\"display_name\":\"Zed\",\"architecture\":\"llama\",\"capabilities\":{\"trained_for_tool_use\":true,\"vision\":false},\"loaded_instances\":[{\"config\":{\"context_length\":4096}},{\"config\":{\"context_length\":2048}},{\"config\":{}}],\"max_context_length\":8192},{\"type\":\"decision\",\"key\":\"a-dec\",\"display_name\":\"\",\"has_vision_adapter\":true,\"max_context_length\":1024.5},{\"type\":\"embedding\",\"key\":\"e-model\"},{\"type\":\"llm\",\"key\":\"\"},{\"type\":\"llm\"}]}");
+    lab("lm-decode ", render_models(pp_lmstudio_decode(json)));
+    lab("lm-empty ", render_models(pp_lmstudio_decode(hj("{\"models\":null}"))));
+    lab("lm-consts ", cat2(pp_lmstudio_origin(), cat2(s(" "), join_strs(pp_lmstudio_strip_suffixes(), ","))));
+    let vjson: JsonT = hj("{\"data\":[{\"id\":\"m2\",\"owned_by\":\"vllm\",\"max_model_len\":32768},{\"id\":\"m1\",\"owned_by\":\"vllm\"},{\"id\":\"x\",\"owned_by\":\"other\"},{\"id\":\"\",\"owned_by\":\"vllm\"},{\"id\":\"m3\",\"owned_by\":\"vllm\",\"max_model_len\":1e3}]}");
+    lab("vllm-decode ", render_models(pp_vllm_decode(vjson)));
+    lab("vllm-empty ", render_models(pp_vllm_decode(hj("{}"))));
+    lab("vllm-origin ", pp_vllm_origin());
+}
+
+fn render_spec(spec: PpGatewaySpec) -> Str {
+    let out: Str = cat2(spec.provider_id, s("|"));
+    out = cat2(out, join_strs(spec.key_env, ","));
+    out = cat2(out, s("|"));
+    out = cat2(out, join_strs(spec.base_url_env, ","));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(spec.key_header));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(spec.default_root));
+    out = cat2(out, s("|"));
+    out = cat2(out, join_strs(spec.non_chat_markers, ","));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_int(spec.max_pages));
+    return out;
+}
+
+fn section_gateway() {
+    lab("spec-litellm ", render_spec(pp_gateway_litellm()));
+    lab("spec-portkey ", render_spec(pp_gateway_portkey()));
+    lab("spec-kong ", render_spec(pp_gateway_kong()));
+    lab("spec-bifrost ", render_spec(pp_gateway_bifrost()));
+    lab("chat1 ", bool_str(pp_gateway_is_chat_model(pp_gateway_portkey(), s("gpt-5"))));
+    lab("chat2 ", bool_str(pp_gateway_is_chat_model(pp_gateway_portkey(), s("text-EMBED-3"))));
+    lab("chat3 ", bool_str(pp_gateway_is_chat_model(pp_gateway_bifrost(), s("whisper-1"))));
+    lab("chat4 ", bool_str(pp_gateway_is_chat_model(pp_gateway_litellm(), s("embed-x"))));
+    lab("litellm-mode1 ", bool_str(pp_gateway_litellm_chat_mode(s("chat"))));
+    lab("litellm-mode2 ", bool_str(pp_gateway_litellm_chat_mode(s("responses"))));
+    lab("litellm-mode3 ", bool_str(pp_gateway_litellm_chat_mode(s("embedding"))));
+    lab("modal-env ", pp_modal_env_name());
+    lab("modal-key1 ", pp_modal_models_cache_key(None, s("fp1"), s("https://modal.example.com///")));
+    lab("modal-key2 ", pp_modal_models_cache_key(Some(s("conn")), s("fp2"), s("https://m.example.com")));
+    lab("claude-agent ", cat2(pp_claude_agent_provider_id(), cat2(s(" "), cat2(pp_claude_agent_integration_name(), cat2(s(" "), pp_claude_agent_setup_url())))));
+}
+
+fn render_rule(rule: PpAttributionRule) -> Str {
+    let out: Str = cat2(rule.id, s("|"));
+    out = cat2(out, rule.package);
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(rule.base_url));
+    out = cat2(out, s("|"));
+    out = cat2(out, render_pairs(rule.headers));
+    out = cat2(out, s("|"));
+    match rule.user_wins {
+        PpUserWins::PpUserWinsAll => { out = cat2(out, s("all")); },
+        PpUserWins::PpUserWinsKeys(keys) => {
+            out = cat2(out, cat2(s("keys"), join_strs(keys, ",")));
+        }
+    };
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(rule.configured_only));
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(rule.active_only));
+    return out;
+}
+
+fn section_attribution_rules() {
+    let rules: Vec<PpAttributionRule> = pp_attribution_rules();
+    let i: i64 = 0;
+    while i < len(rules) {
+        lab("rule ", render_rule(rules[i]));
+        i = i + 1;
+    }
+    lab("attr-referer ", render_pairs(pp_attribution_referer()));
+    lab("attr-compat ", pp_attribution_openai_compatible());
+}
+
+fn provider(
+    id: string,
+    activation: PpActivation,
+    package: string,
+    settings: Option<JsonT>,
+    headers: Option<Vec<PpPair>>
+) -> PpProviderInfo {
+    return PpProviderInfo {
+        id: s(id),
+        activation: activation,
+        package: s(package),
+        settings: settings,
+        headers: headers,
+    };
+}
+
+fn kilo_provider(headers: Option<Vec<PpPair>>) -> PpProviderInfo {
+    return provider(
+        "kilo", PpActivation::PpAuto,
+        "@opencode/ai/providers/openai-compatible",
+        Some(hj("{\"baseURL\":\"https://api.kilo.ai/api/gateway\"}")),
+        headers
+    );
+}
+
+fn section_attribution_matches() {
+    lab("match-kilo ", bool_str(pp_attribution_matches(None, pp_attribution_kilo(), kilo_provider(None))));
+    lab("match-kilo-configured-in ", bool_str(pp_attribution_matches(Some(strs1("kilo")), pp_attribution_kilo(), kilo_provider(None))));
+    lab("match-kilo-configured-out ", bool_str(pp_attribution_matches(Some(strs1("other")), pp_attribution_kilo(), kilo_provider(None))));
+    let wrong_url: PpProviderInfo = provider("kilo", PpActivation::PpAuto, "@opencode/ai/providers/openai-compatible", Some(hj("{\"baseURL\":\"https://elsewhere.example\"}")), None);
+    lab("match-wrong-url ", bool_str(pp_attribution_matches(None, pp_attribution_kilo(), wrong_url)));
+    let no_settings: PpProviderInfo = provider("kilo", PpActivation::PpAuto, "@opencode/ai/providers/openai-compatible", None, None);
+    lab("match-no-settings ", bool_str(pp_attribution_matches(None, pp_attribution_kilo(), no_settings)));
+    let cerebras: PpProviderInfo = provider("cerebras", PpActivation::PpDisabled, "@opencode/ai/providers/cerebras", None, None);
+    lab("match-cerebras ", bool_str(pp_attribution_matches(None, pp_attribution_cerebras(), cerebras)));
+    let llm_disabled: PpProviderInfo = provider("llmgateway", PpActivation::PpDisabled, "@opencode/ai/providers/openai-compatible", Some(hj("{\"baseURL\":\"https://api.llmgateway.io/v1\"}")), None);
+    lab("match-llm-disabled ", bool_str(pp_attribution_matches(None, pp_attribution_llmgateway(), llm_disabled)));
+    let llm_enabled: PpProviderInfo = provider("llmgateway", PpActivation::PpEnabled, "@opencode/ai/providers/openai-compatible", Some(hj("{\"baseURL\":\"https://api.llmgateway.io/v1\"}")), None);
+    lab("match-llm-enabled ", bool_str(pp_attribution_matches(None, pp_attribution_llmgateway(), llm_enabled)));
+    lab("base-url-of ", opt_str(pp_attribution_base_url_of(kilo_provider(None))));
+    lab("base-url-of-none ", opt_str(pp_attribution_base_url_of(no_settings)));
+}
+
+fn section_attribution_stamp() {
+    lab("stamp-none ", render_pairs(pp_attribution_stamp(pp_attribution_kilo(), None)));
+    lab("stamp-existing ", render_pairs(pp_attribution_stamp(pp_attribution_kilo(), Some(pairs2("X-Title", "mine", "X-Extra", "keep")))));
+    lab("stamp-userwins-all ", render_pairs(pp_attribution_stamp(pp_attribution_zenmux(), Some(pairs2("X-Title", "mine", "X-Extra", "keep")))));
+    lab("stamp-nvidia ", render_pairs(pp_attribution_stamp(pp_attribution_nvidia(), Some(pairs2("X-BILLING-INVOKE-ORIGIN", "mine", "HTTP-Referer", "mine-ref")))));
+    lab("stamp-dup ", render_pairs(pp_attribution_stamp(pp_attribution_cerebras(), Some(pairs2("X-Cerebras-3rd-Party-Integration", "old", "X-Cerebras-3rd-Party-Integration", "older")))));
+}
+
+fn render_provider(p: PpProviderInfo) -> Str {
+    let out: Str = cat2(p.id, s("|"));
+    match p.headers {
+        Some(headers) => { out = cat2(out, render_pairs(headers)); },
+        None => { out = cat2(out, s("-")); }
+    };
+    return out;
+}
+
+fn apply_providers() -> Vec<PpProviderInfo> {
+    let providers: Vec<PpProviderInfo> = Vec::new();
+    providers.push(kilo_provider(Some(strs_pairs1("X-Title", "mine"))));
+    add_other_provider(&providers);
+    return providers;
+}
+
+fn add_other_provider(providers: &Vec<PpProviderInfo>) {
+    providers.push(provider("other", PpActivation::PpAuto, "@opencode/ai/providers/openai-compatible", Some(hj("{\"baseURL\":\"https://elsewhere.example\"}")), None));
+}
+
+fn section_attribution_apply() {
+    let applied: Vec<PpProviderInfo> =
+        pp_attribution_apply(None, pp_attribution_kilo(), apply_providers());
+    let i: i64 = 0;
+    while i < len(applied) {
+        lab("apply ", render_provider(applied[i]));
+        i = i + 1;
+    }
+    let applied2: Vec<PpProviderInfo> =
+        pp_attribution_apply(Some(strs1("other")), pp_attribution_kilo(), apply_providers());
+    let j: i64 = 0;
+    while j < len(applied2) {
+        lab("apply-configured ", render_provider(applied2[j]));
+        j = j + 1;
+    }
+}
+
+fn kind_str(kind: PpMethodKind) -> Str {
+    return match kind {
+        PpMethodKind::PpEnv => { s("env") },
+        PpMethodKind::PpKey => { s("key") },
+        PpMethodKind::PpOauth => { s("oauth") },
+        PpMethodKind::PpExternal => { s("external") }
+    };
+}
+
+fn render_method(m: PpAuthMethod) -> Str {
+    let out: Str = cat2(kind_str(m.kind), s(":"));
+    out = cat2(out, opt_str(m.method_id));
+    out = cat2(out, s(":"));
+    out = cat2(out, opt_str(m.label));
+    out = cat2(out, s(":"));
+    out = cat2(out, join_strs(m.env_names, ","));
+    out = cat2(out, s(":"));
+    out = cat2(out, render_form(m.form));
+    return out;
+}
+
+fn render_plugin(p: PpPlugin) -> Str {
+    let out: Str = cat2(p.plugin_id, s("|"));
+    out = cat2(out, p.provider_id);
+    out = cat2(out, s("|"));
+    out = cat2(out, p.integration_id);
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(p.discovery_path));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(p.default_base_url));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(p.key_header));
+    out = cat2(out, s("|"));
+    let i: i64 = 0;
+    while i < len(p.methods) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, render_method(p.methods[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn section_registry() {
+    let all: Vec<PpPlugin> = pp_all();
+    lab("registry-count ", int_str(len(all)));
+    let i: i64 = 0;
+    while i < len(all) {
+        lab("plugin ", render_plugin(all[i]));
+        i = i + 1;
+    }
+}
+
+fn section_find_env() {
+    match pp_find(s("openai")) {
+        Some(plugin) => { lab("find-openai ", plugin.plugin_id); },
+        None => { lab("find-openai ", s("-")); }
+    };
+    match pp_find(s("nope")) {
+        Some(plugin) => { lab("find-nope ", plugin.plugin_id); },
+        None => { lab("find-nope ", s("-")); }
+    };
+    lab("env-azure ", join_strs(pp_env_names(s("azure")), ","));
+    lab("env-snowflake ", join_strs(pp_env_names(s("snowflake-cortex")), ","));
+    lab("env-ollama ", join_strs(pp_env_names(s("ollama")), ","));
+    lab("env-nope ", join_strs(pp_env_names(s("nope")), ","));
+    lab("env-litellm ", join_strs(pp_env_names(s("litellm")), ","));
+}
+
+fn main() -> i32 {
+    section_helpers();
+    section_catalog();
+    section_copilot();
+    section_copilot2();
+    section_azure_cloudflare();
+    section_openrouter();
+    section_xai_chatgpt();
+    section_gitlab_snowflake();
+    section_poe();
+    section_poe2();
+    section_databricks_sap_local();
+    section_ollama();
+    section_lmstudio_vllm();
+    section_gateway();
+    section_attribution_rules();
+    section_attribution_matches();
+    section_attribution_stamp();
+    section_attribution_apply();
+    section_registry();
+    section_find_env();
+    return 0;
+}

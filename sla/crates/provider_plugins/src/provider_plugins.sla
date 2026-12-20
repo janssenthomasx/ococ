@@ -1,0 +1,2282 @@
+// Provider_plugins -- SLA port of lib/provider_plugins.ml
+// (batch AC draft, helping xiaomao; baseline d93bb21).
+//
+// The OCaml module is already the pure-decision slice of the core
+// provider plugins (descriptors, URL/settings derivation, header
+// sets, discovery response decoding/filtering, error wording);
+// the Effect wiring (refresh loops, credential store, HTTP
+// discovery fetches) stays with the caller there and here.
+//
+// Representation mappings (GAPS.md G1/G10/G11):
+//   - string -> Str (str_util), lists -> Vec, order preserved.
+//   - Json.t -> the json crate JsonT face; Json.find is
+//     json_find (first match wins), Json.as_int reuses
+//     jsone_parse_number_bits on the Number source text.
+//   - Callback surfaces are two-phase data, never fabricated:
+//     Poe.callback_error/cancelled took a `param` lookup function;
+//     here the caller passes the already-collected query params
+//     as Vec<PpPair> and lookup is first-match assoc, exactly
+//     what a param function over those pairs observes.
+//     Ollama.decode took a `show` lookup (one /api/show fetch per
+//     model); here the caller passes the fetched results as a
+//     Vec<PpShowEntry> table (first match wins, None = fetch
+//     failed/absent) and decode stays pure over it.
+//   - Attribution matched on Models_catalog.provider_info; the
+//     fields it touches (id, package, settings, headers,
+//     activation) are mirrored as PpProviderInfo/PpActivation.
+//     `apply` returns the updated provider list (by-value
+//     aggregates, G10).
+// No host/IO surface remains in this module, so there are no
+// panic trap stubs; discovery HTTP itself is caller-side in the
+// original too.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---------- small string helpers ----------
+
+fn pp_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pp_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn pp_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn pp_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn pp_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(a, b), c), d), e);
+}
+
+fn pp_is_trim_byte(b: i64) -> bool {
+    // OCaml String.trim strips ' ', '\t', '\n', '\r', '\012'.
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// String.trim.
+fn pp_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && pp_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && pp_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn pp_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// String.lowercase_ascii.
+fn pp_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(pp_lower_byte(str_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Byte-wise String.compare (negative / zero / positive).
+fn pp_string_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { result = 0 - 1; } else { result = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if done { return result; };
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn pp_starts_with(prefix: Str, s: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pp_ends_with(suffix: Str, s: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    let base: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, base + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pp_strip_trailing_slashes(s: Str) -> Str {
+    let n: u64 = s.len;
+    while n > 0 && str_byte(s, n - 1) == 47 {
+        n = n - 1;
+    }
+    return str_sub(s, 0, n);
+}
+
+// contains_ci: ASCII case-insensitive substring; empty needle
+// is contained.
+fn pp_contains_ci(needle: Str, haystack: Str) -> bool {
+    let n: Str = pp_lowercase(needle);
+    let h: Str = pp_lowercase(haystack);
+    if n.len == 0 { return true; };
+    if n.len > h.len { return false; };
+    let i: u64 = 0;
+    while i + n.len <= h.len {
+        if str_equal(str_sub(h, i, n.len), n) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pp_str_vec_contains(items: Vec<Str>, needle: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if str_equal(items[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// (string * string) pair: headers, query params, alias tables.
+struct PpPair {
+    key: Str,
+    value: Str,
+}
+
+fn pp_pair(key: string, value: string) -> PpPair {
+    return PpPair { key: pp_s(key), value: pp_s(value) };
+}
+
+fn pp_pair_of(key: Str, value: Str) -> PpPair {
+    return PpPair { key: key, value: value };
+}
+
+// List.assoc_opt over pairs (first match wins).
+fn pp_assoc_opt(pairs: Vec<PpPair>, key: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) && !done {
+        if str_equal(pairs[i].key, key) {
+            found = Some(pairs[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pp_pairs_has_key(pairs: Vec<PpPair>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if str_equal(pairs[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- descriptors ----------
+
+enum PpMethodKind {
+    PpEnv,
+    PpKey,
+    PpOauth,
+    PpExternal,
+}
+
+struct PpFormField {
+    key: Str,
+    title: Str,
+    placeholder: Option<Str>,
+    required: bool,
+}
+
+struct PpAuthMethod {
+    kind: PpMethodKind,
+    method_id: Option<Str>,
+    label: Option<Str>,
+    env_names: Vec<Str>,
+    form: Vec<PpFormField>,
+}
+
+struct PpPlugin {
+    plugin_id: Str,
+    provider_id: Str,
+    integration_id: Str,
+    methods: Vec<PpAuthMethod>,
+    discovery_path: Option<Str>,
+    default_base_url: Option<Str>,
+    key_header: Option<Str>,
+}
+
+fn pp_env_method(names: Vec<Str>) -> PpAuthMethod {
+    return PpAuthMethod {
+        kind: PpMethodKind::PpEnv,
+        method_id: None,
+        label: None,
+        env_names: names,
+        form: Vec::new(),
+    };
+}
+
+fn pp_key_method(label: Str, form: Vec<PpFormField>) -> PpAuthMethod {
+    return PpAuthMethod {
+        kind: PpMethodKind::PpKey,
+        method_id: None,
+        label: Some(label),
+        env_names: Vec::new(),
+        form: form,
+    };
+}
+
+fn pp_oauth_method(method_id: Str, label: Str) -> PpAuthMethod {
+    return PpAuthMethod {
+        kind: PpMethodKind::PpOauth,
+        method_id: Some(method_id),
+        label: Some(label),
+        env_names: Vec::new(),
+        form: Vec::new(),
+    };
+}
+
+// oauth_method with the OCaml default method_id "browser".
+fn pp_oauth_method_default(label: Str) -> PpAuthMethod {
+    return pp_oauth_method(pp_s("browser"), label);
+}
+
+fn pp_external_method(method_id: Str, label: Str) -> PpAuthMethod {
+    return PpAuthMethod {
+        kind: PpMethodKind::PpExternal,
+        method_id: Some(method_id),
+        label: Some(label),
+        env_names: Vec::new(),
+        form: Vec::new(),
+    };
+}
+
+fn pp_field(key: Str, title: Str, placeholder: Str) -> PpFormField {
+    return PpFormField {
+        key: key,
+        title: title,
+        placeholder: Some(placeholder),
+        required: true,
+    };
+}
+
+fn pp_plugin(plugin_id: Str, provider_id: Str, methods: Vec<PpAuthMethod>) -> PpPlugin {
+    return PpPlugin {
+        plugin_id: plugin_id,
+        provider_id: provider_id,
+        integration_id: provider_id,
+        methods: methods,
+        discovery_path: None,
+        default_base_url: None,
+        key_header: None,
+    };
+}
+
+// Record-update form used by the registry literals:
+// { plugin with integration_id; discovery_path; ... }.
+fn pp_plugin_with(
+    plugin: PpPlugin,
+    integration_id: Option<Str>,
+    discovery_path: Option<Str>,
+    default_base_url: Option<Str>,
+    key_header: Option<Str>
+) -> PpPlugin {
+    let out: PpPlugin = plugin;
+    match integration_id {
+        Some(v) => { out.integration_id = v; },
+        None => {}
+    };
+    match discovery_path {
+        Some(v) => { out.discovery_path = Some(v); },
+        None => {}
+    };
+    match default_base_url {
+        Some(v) => { out.default_base_url = Some(v); },
+        None => {}
+    };
+    match key_header {
+        Some(v) => { out.key_header = Some(v); },
+        None => {}
+    };
+    return out;
+}
+
+// ---------- shared helpers (gateway.ts, configured.ts) ----------
+
+// gateway_url: http(s) only, query/hash dropped, trailing
+// slashes dropped, and the client suffix removed.
+fn pp_gateway_url(input: Str, suffix: Str) -> Option<Str> {
+    let input: Str = pp_trim(input);
+    if !pp_starts_with(pp_s("http://"), input)
+        && !pp_starts_with(pp_s("https://"), input) {
+        return None;
+    };
+    let cut: u64 = input.len;
+    let i: u64 = 0;
+    let found: bool = false;
+    while i < input.len && !found {
+        let b: i64 = str_byte(input, i);
+        if b == 63 || b == 35 {
+            cut = i;
+            found = true;
+        };
+        i = i + 1;
+    }
+    let path: Str = pp_strip_trailing_slashes(str_sub(input, 0, cut));
+    let scheme_end: u64 = 7;
+    if pp_starts_with(pp_s("https://"), path) { scheme_end = 8; };
+    if path.len <= scheme_end { return None; };
+    if suffix.len > 0 && pp_ends_with(suffix, path) {
+        return Some(str_sub(path, 0, path.len - suffix.len));
+    };
+    return Some(path);
+}
+
+fn pp_catalog_aliases() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("bedrock", "amazon-bedrock"));
+    out.push(pp_pair("fireworks", "fireworks-ai"));
+    out.push(pp_pair("gemini", "google"));
+    out.push(pp_pair("opencode-zen", "opencode"));
+    out.push(pp_pair("vertex", "google-vertex"));
+    return out;
+}
+
+fn pp_catalog_makers() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("openai"));
+    out.push(pp_s("anthropic"));
+    out.push(pp_s("google"));
+    out.push(pp_s("xai"));
+    out.push(pp_s("mistral"));
+    out.push(pp_s("deepseek"));
+    return out;
+}
+
+struct PpCatalogSearch {
+    catalogs: Vec<Str>,
+    candidates: Vec<Str>,
+}
+
+// Catalogs to search, in order, for a gateway model id; [self]
+// (the gateway's own provider) is never searched, and a
+// Portkey-style [@slug/] prefix names no catalog.
+fn pp_catalog_search(self_id: Str, id: Str) -> PpCatalogSearch {
+    let slash: i64 = str_find_byte(id, 0, 47);
+    let prefix: Option<Str> = None;
+    if slash > 0 && !pp_starts_with(pp_s("@"), id) {
+        prefix = Some(str_sub(id, 0, slash as u64));
+    };
+    let bare: Str = id;
+    if slash > 0 {
+        bare = str_sub(id, (slash + 1) as u64, id.len - (slash + 1) as u64);
+    };
+    let own: Option<Str> = None;
+    match prefix {
+        Some(p) => {
+            match pp_assoc_opt(pp_catalog_aliases(), p) {
+                Some(alias) => { own = Some(alias); },
+                None => { own = Some(p); }
+            };
+        },
+        None => {}
+    };
+    let catalogs: Vec<Str> = Vec::new();
+    match own {
+        Some(o) => {
+            if !str_equal(o, self_id) { catalogs.push(o); };
+        },
+        None => {}
+    };
+    let makers: Vec<Str> = pp_catalog_makers();
+    let i: i64 = 0;
+    while i < len(makers) {
+        let m: Str = makers[i];
+        let is_own: bool = false;
+        match own {
+            Some(o) => { if str_equal(m, o) { is_own = true; }; },
+            None => {}
+        };
+        if !is_own && !str_equal(m, self_id) { catalogs.push(m); };
+        i = i + 1;
+    }
+    let candidates: Vec<Str> = Vec::new();
+    candidates.push(id);
+    candidates.push(bare);
+    return PpCatalogSearch { catalogs: catalogs, candidates: candidates };
+}
+
+fn pp_user_agent(channel: Str, version: Str, name: Str) -> Str {
+    return pp_cat5(
+        pp_s("opencode/"), channel, pp_s("/"),
+        pp_cat(version, pp_s("/")), name
+    );
+}
+
+// ---------- github-copilot.ts ----------
+
+fn pp_copilot_client_id() -> Str { return pp_s("Ov23li8tweQw6odWQebz"); }
+fn pp_copilot_api_version() -> Str { return pp_s("2026-08-01"); }
+fn pp_copilot_user_api_version() -> Str { return pp_s("2025-04-01"); }
+fn pp_copilot_polling_safety_margin_ms() -> i64 { return 3000; }
+
+fn pp_copilot_utility_title_models() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("gpt-4o-mini"));
+    return out;
+}
+
+// normalize_domain: no trim, strip scheme, remove exactly one
+// trailing slash.
+fn pp_copilot_normalize_domain(input: Str) -> Str {
+    let s: Str = input;
+    if pp_starts_with(pp_s("https://"), input) {
+        s = str_sub(input, 8, input.len - 8);
+    } else {
+        if pp_starts_with(pp_s("http://"), input) {
+            s = str_sub(input, 7, input.len - 7);
+        };
+    };
+    if pp_ends_with(pp_s("/"), s) {
+        return str_sub(s, 0, s.len - 1);
+    };
+    return s;
+}
+
+fn pp_copilot_device_url(domain: Str) -> Str {
+    return pp_cat3(pp_s("https://"), domain, pp_s("/login/device/code"));
+}
+
+fn pp_copilot_token_url(domain: Str) -> Str {
+    return pp_cat3(pp_s("https://"), domain, pp_s("/login/oauth/access_token"));
+}
+
+fn pp_copilot_user_url(enterprise: Option<Str>) -> Str {
+    let base: Str = pp_s("https://api.github.com");
+    match enterprise {
+        Some(domain) => {
+            base = pp_cat(pp_s("https://api."), pp_copilot_normalize_domain(domain));
+        },
+        None => {}
+    };
+    return pp_cat(base, pp_s("/copilot_internal/user"));
+}
+
+fn pp_copilot_base_url(enterprise: Option<Str>) -> Str {
+    let out: Str = pp_s("https://api.githubcopilot.com");
+    match enterprise {
+        Some(domain) => {
+            out = pp_cat(pp_s("https://copilot-api."), pp_copilot_normalize_domain(domain));
+        },
+        None => {}
+    };
+    return out;
+}
+
+// Account-specific endpoint from credential metadata wins.
+fn pp_copilot_base_url_of_metadata(
+    api_endpoint: Option<Str>,
+    enterprise_url: Option<Str>
+) -> Str {
+    match api_endpoint {
+        Some(endpoint) => {
+            if pp_trim(endpoint).len > 0 {
+                return pp_strip_trailing_slashes(pp_trim(endpoint));
+            };
+        },
+        None => {}
+    };
+    return pp_copilot_base_url(enterprise_url);
+}
+
+// Only an explicit entitlement denial blocks login.
+fn pp_copilot_entitlement_error(
+    chat_enabled: bool,
+    can_signup_for_limited: bool
+) -> Option<Str> {
+    if chat_enabled { return None; };
+    if can_signup_for_limited {
+        return Some(pp_s("This GitHub account is not signed up for GitHub Copilot. Sign up for Copilot Free at https://github.com/features/copilot/plans and connect again."));
+    };
+    return Some(pp_s("This GitHub account does not have GitHub Copilot access. It needs an active Copilot subscription or a seat assigned by an organization."));
+}
+
+fn pp_copilot_interaction_type(kind: Str, is_child: bool) -> Str {
+    if str_equal(kind, pp_s("compaction")) {
+        return pp_s("conversation-compaction");
+    };
+    if str_equal(kind, pp_s("title")) {
+        return pp_s("conversation-background");
+    };
+    if is_child { return pp_s("conversation-subagent"); };
+    return pp_s("conversation-agent");
+}
+
+// applyHeaders: the chat request header set.
+fn pp_copilot_request_headers(
+    token: Str,
+    user_agent: Str,
+    agent: bool,
+    vision: bool,
+    existing_initiator: bool
+) -> Vec<PpPair> {
+    let headers: Vec<PpPair> = Vec::new();
+    headers.push(pp_pair_of(pp_s("Authorization"), pp_cat(pp_s("Bearer "), token)));
+    headers.push(pp_pair_of(pp_s("User-Agent"), user_agent));
+    headers.push(pp_pair("Openai-Intent", "conversation-edits"));
+    headers.push(pp_pair_of(pp_s("X-GitHub-Api-Version"), pp_copilot_api_version()));
+    if agent {
+        headers.push(pp_pair("x-initiator", "agent"));
+    } else {
+        if !existing_initiator {
+            headers.push(pp_pair("x-initiator", "user"));
+        };
+    };
+    if vision {
+        headers.push(pp_pair("Copilot-Vision-Request", "true"));
+    };
+    return headers;
+}
+
+// ---------- azure.ts ----------
+
+fn pp_azure_cognitive_scope() -> Str {
+    return pp_s("https://cognitiveservices.azure.com/.default");
+}
+fn pp_azure_foundry_scope() -> Str { return pp_s("https://ai.azure.com/.default"); }
+fn pp_azure_management_scope() -> Str {
+    return pp_s("https://management.azure.com/.default");
+}
+fn pp_azure_management_url() -> Str { return pp_s("https://management.azure.com"); }
+
+fn pp_azure_resource_url(name: Str) -> Str {
+    return pp_cat3(pp_s("https://"), name, pp_s(".openai.azure.com/openai"));
+}
+
+fn pp_is_alnum(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57);
+}
+
+// /^[a-zA-Z0-9][a-zA-Z0-9-]*$/
+fn pp_azure_valid_resource_name(name: Str) -> bool {
+    if name.len == 0 { return false; };
+    if !pp_is_alnum(str_byte(name, 0)) { return false; };
+    let i: u64 = 0;
+    while i < name.len {
+        let b: i64 = str_byte(name, i);
+        if !pp_is_alnum(b) && b != 45 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pp_azure_token_command(scope: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("account"));
+    out.push(pp_s("get-access-token"));
+    out.push(pp_s("--scope"));
+    out.push(scope);
+    out.push(pp_s("--output"));
+    out.push(pp_s("json"));
+    return out;
+}
+
+// ---------- cloudflare-*.ts ----------
+
+fn pp_cloudflare_account_field() -> PpFormField {
+    return pp_field(
+        pp_s("accountId"),
+        pp_s("Enter your Cloudflare Account ID"),
+        pp_s("e.g. 1234567890abcdef1234567890abcdef")
+    );
+}
+
+fn pp_cloudflare_gateway_field() -> PpFormField {
+    return pp_field(
+        pp_s("gatewayId"),
+        pp_s("Enter your Cloudflare AI Gateway ID"),
+        pp_s("e.g. my-gateway")
+    );
+}
+
+fn pp_cloudflare_workers_endpoint(account_id: Str) -> Str {
+    return pp_cat3(
+        pp_s("https://api.cloudflare.com/client/v4/accounts/"),
+        account_id,
+        pp_s("/ai/v1")
+    );
+}
+
+// Workers AI: form only when neither a configured baseURL nor
+// an account id (settings or env) is known. Presence flags
+// mirror the OCaml option arguments (values are not read).
+fn pp_cloudflare_workers_form(
+    has_configured_base_url: bool,
+    has_account_id: bool
+) -> Vec<PpFormField> {
+    let out: Vec<PpFormField> = Vec::new();
+    if !has_configured_base_url && !has_account_id {
+        out.push(pp_cloudflare_account_field());
+    };
+    return out;
+}
+
+// AI Gateway: fields for whichever of account/gateway is
+// unknown, none when a baseURL is configured.
+fn pp_cloudflare_gateway_form(
+    has_configured_base_url: bool,
+    has_account_id: bool,
+    has_gateway_id: bool
+) -> Vec<PpFormField> {
+    let out: Vec<PpFormField> = Vec::new();
+    if has_configured_base_url { return out; };
+    if !has_account_id { out.push(pp_cloudflare_account_field()); };
+    if !has_gateway_id { out.push(pp_cloudflare_gateway_field()); };
+    return out;
+}
+
+// ---------- openrouter.ts ----------
+
+fn pp_openrouter_package() -> Str { return pp_s("@opencode/ai/providers/openrouter"); }
+fn pp_openrouter_default_base_url() -> Str { return pp_s("https://openrouter.ai/api/v1"); }
+
+fn pp_openrouter_referer_headers() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("HTTP-Referer", "https://opencode.ai/"));
+    out.push(pp_pair("X-Title", "opencode"));
+    return out;
+}
+
+fn pp_openrouter_resolve_base_url(input: Option<Str>) -> Option<Str> {
+    match input {
+        Some(value) => {
+            if pp_trim(value).len == 0 {
+                return Some(pp_openrouter_default_base_url());
+            };
+            return pp_gateway_url(value, pp_s(""));
+        },
+        None => { return Some(pp_openrouter_default_base_url()); }
+    };
+}
+
+fn pp_openrouter_user_models_url(base_url: Str) -> Str {
+    return pp_cat(base_url, pp_s("/models/user?output_modalities=all"));
+}
+
+// Tolerant decode: one malformed entry cannot discard the list.
+fn pp_openrouter_decode_user_models(json: JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match json_find(pp_s("data"), &json) {
+        Some(data) => {
+            match data {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match json_find(pp_s("id"), &items[i]) {
+                            Some(id_value) => {
+                                match id_value {
+                                    JsonT::JString(id) => {
+                                        if id.len > 0 { out.push(id); };
+                                    },
+                                    _ => {}
+                                };
+                            },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+// Model transform: drop catalog models the account cannot use.
+fn pp_openrouter_filter_allowed(allowed: Vec<Str>, model_ids: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(model_ids) {
+        if pp_str_vec_contains(allowed, model_ids[i]) {
+            out.push(model_ids[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- xai.ts ----------
+
+fn pp_xai_client_id() -> Str { return pp_s("b1a00492-073a-47ea-816f-4c329264a828"); }
+fn pp_xai_issuer() -> Str { return pp_s("https://auth.x.ai/oauth2"); }
+fn pp_xai_device_grant() -> Str {
+    return pp_s("urn:ietf:params:oauth:grant-type:device_code");
+}
+fn pp_xai_scope() -> Str {
+    return pp_s("openid profile email offline_access grok-cli:access api:access");
+}
+fn pp_xai_polling_safety_margin_ms() -> i64 { return 3000; }
+
+fn pp_xai_positive_seconds(value: i64, fallback: i64) -> i64 {
+    if value > 0 { return value; };
+    return fallback;
+}
+
+// ---------- chatgpt.ts ----------
+
+fn pp_chatgpt_registration_client_id() -> Str { return pp_s("dynamic_agent_client"); }
+fn pp_chatgpt_agent_name() -> Str { return pp_s("OpenCode"); }
+fn pp_chatgpt_issuer() -> Str { return pp_s("https://auth.openai.com"); }
+fn pp_chatgpt_token_url() -> Str {
+    return pp_cat(pp_chatgpt_issuer(), pp_s("/api/accounts/oauth/token"));
+}
+fn pp_chatgpt_revoke_url() -> Str {
+    return pp_cat(pp_chatgpt_issuer(), pp_s("/api/accounts/oauth/revoke"));
+}
+fn pp_chatgpt_resource() -> Str { return pp_s("https://api.openai.com/v1"); }
+fn pp_chatgpt_token_sharing_scope() -> Str { return pp_s("chatgpt.tokens.use.direct"); }
+fn pp_chatgpt_host_id_storage_key() -> Str { return pp_s("chatgpt-agent-host-id"); }
+fn pp_chatgpt_expired_storage_key() -> Str { return pp_s("chatgpt-expired-clients"); }
+
+// ---------- gitlab.ts ----------
+
+fn pp_gitlab_bundled_client_id() -> Str {
+    return pp_s("fd180700a8f9c5d5557aca231632dd0611a1135a3bb510a741d5a988a3394fa7");
+}
+fn pp_gitlab_legacy_client_id() -> Str {
+    return pp_s("1d89f9fdb23ee96d4e603201f6861dab6e143c5c3c00469a018a2d94bdc03d4e");
+}
+fn pp_gitlab_com_host() -> Str { return pp_s("gitlab.com"); }
+fn pp_gitlab_oauth_scope() -> Str { return pp_s("api"); }
+fn pp_gitlab_redirect_uri() -> Str { return pp_s("http://127.0.0.1:8080/callback"); }
+fn pp_gitlab_discovery_timeout_s() -> i64 { return 10; }
+
+fn pp_gitlab_instance_url(env: Option<Str>) -> Str {
+    match env {
+        Some(value) => { return value; },
+        None => { return pp_s("https://gitlab.com"); }
+    };
+}
+
+fn pp_gitlab_client_id(env_override: Option<Str>) -> Str {
+    match env_override {
+        Some(value) => {
+            if pp_trim(value).len > 0 { return pp_trim(value); };
+        },
+        None => {}
+    };
+    return pp_gitlab_bundled_client_id();
+}
+
+// ---------- snowflake-cortex.ts ----------
+
+fn pp_snowflake_client_id() -> Str { return pp_s("LOCAL_APPLICATION"); }
+
+fn pp_snowflake_normalize_account(account: Option<Str>) -> Option<Str> {
+    match account {
+        Some(value) => {
+            if pp_trim(value).len > 0 { return Some(pp_trim(value)); };
+            return None;
+        },
+        None => { return None; }
+    };
+}
+
+fn pp_snowflake_issuer(account: Str) -> Str {
+    return pp_cat3(pp_s("https://"), account, pp_s(".snowflakecomputing.com"));
+}
+
+fn pp_snowflake_base_url(account: Str) -> Str {
+    return pp_cat(pp_snowflake_issuer(account), pp_s("/api/v2/cortex/v1"));
+}
+
+fn pp_snowflake_env_token(token: Option<Str>, pat: Option<Str>) -> Option<Str> {
+    match token {
+        Some(value) => { return Some(value); },
+        None => { return pat; }
+    };
+}
+
+// ---------- poe.ts ----------
+
+fn pp_poe_client_id() -> Str { return pp_s("client_728290227fc048cc9262091a1ea197ea"); }
+fn pp_poe_issuer() -> Str { return pp_s("https://poe.com"); }
+fn pp_poe_token_url() -> Str { return pp_s("https://api.poe.com/token"); }
+fn pp_poe_scope() -> Str { return pp_s("apikey:create"); }
+fn pp_poe_max_expiry() -> i64 { return 8640000000000000; }
+fn pp_poe_refresh_error() -> Str {
+    return pp_s("Poe API key expired. Log in with Poe again.");
+}
+
+fn pp_poe_authorize_url(redirect_uri: Str, challenge: Str, state: Str) -> Str {
+    let out: Str = pp_cat(pp_poe_issuer(), pp_s("/oauth/authorize?response_type=code&client_id="));
+    out = pp_cat(out, pp_poe_client_id());
+    out = pp_cat3(out, pp_s("&redirect_uri="), redirect_uri);
+    out = pp_cat3(out, pp_s("&scope="), pp_poe_scope());
+    out = pp_cat3(out, pp_s("&code_challenge="), challenge);
+    out = pp_cat3(out, pp_s("&code_challenge_method=S256&state="), state);
+    return out;
+}
+
+// callback_error: state first, issuer only when present, error
+// detail never echoes the state. [params] is the two-phase form
+// of the OCaml `param` lookup callback (first match wins).
+fn pp_poe_callback_error(state: Str, params: Vec<PpPair>) -> Option<Str> {
+    let state_ok: bool = false;
+    match pp_assoc_opt(params, pp_s("state")) {
+        Some(value) => { if str_equal(value, state) { state_ok = true; }; },
+        None => {}
+    };
+    if !state_ok { return Some(pp_s("Invalid OAuth state")); };
+    match pp_assoc_opt(params, pp_s("iss")) {
+        Some(iss) => {
+            if !str_equal(iss, pp_poe_issuer()) {
+                return Some(pp_s("Invalid OAuth issuer"));
+            };
+        },
+        None => {}
+    };
+    match pp_assoc_opt(params, pp_s("error")) {
+        Some(error) => {
+            let detail: Str = error;
+            match pp_assoc_opt(params, pp_s("error_description")) {
+                Some(d) => { if d.len > 0 { detail = d; }; },
+                None => {}
+            };
+            if pp_contains_ci(state, detail) {
+                return Some(pp_s("Poe authorization failed"));
+            };
+            return Some(detail);
+        },
+        None => {}
+    };
+    match pp_assoc_opt(params, pp_s("code")) {
+        Some(code) => {
+            if pp_trim(code).len > 0 { return None; };
+        },
+        None => {}
+    };
+    return Some(pp_s("Missing authorization code"));
+}
+
+fn pp_poe_cancelled(state: Str, params: Vec<PpPair>) -> bool {
+    let state_ok: bool = false;
+    match pp_assoc_opt(params, pp_s("state")) {
+        Some(value) => { if str_equal(value, state) { state_ok = true; }; },
+        None => {}
+    };
+    if !state_ok { return false; };
+    match pp_assoc_opt(params, pp_s("iss")) {
+        Some(iss) => { if !str_equal(iss, pp_poe_issuer()) { return false; }; },
+        None => {}
+    };
+    match pp_assoc_opt(params, pp_s("error")) {
+        Some(error) => { return str_equal(error, pp_s("access_denied")); },
+        None => { return false; }
+    };
+}
+
+// expires: Ok epoch-ms or the exact error wording. i64
+// arithmetic; OCaml int is 63-bit on this platform, values near
+// max_expiry behave the same for in-range inputs.
+fn pp_poe_expires(now_ms: i64, seconds: Option<i64>) -> Result<i64, Str> {
+    match seconds {
+        Some(value) => {
+            let expires: i64 = now_ms + value * 1000;
+            if expires > pp_poe_max_expiry() {
+                return Err(pp_s("Invalid Poe API key expiry"));
+            };
+            return Ok(expires);
+        },
+        None => { return Ok(pp_poe_max_expiry()); }
+    };
+}
+
+// ---------- databricks.ts / neon.ts / sap-ai-core.ts ----------
+
+// The template adds its own scheme; tooling documents the host
+// with one, so strip scheme and trailing slashes.
+fn pp_databricks_normalize_host(host: Str) -> Str {
+    let host: Str = pp_trim(host);
+    if pp_starts_with(pp_s("https://"), host) {
+        host = str_sub(host, 8, host.len - 8);
+    } else {
+        if pp_starts_with(pp_s("http://"), host) {
+            host = str_sub(host, 7, host.len - 7);
+        };
+    };
+    return pp_strip_trailing_slashes(host);
+}
+
+fn pp_databricks_substitute_host(base_url: Str, host: Str) -> Str {
+    if !pp_contains_ci(pp_s("${DATABRICKS_HOST}"), base_url) {
+        return base_url;
+    };
+    let host: Str = pp_databricks_normalize_host(host);
+    let needle: Str = pp_s("${DATABRICKS_HOST}");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < base_url.len {
+        if i + needle.len <= base_url.len
+            && str_equal(str_sub(base_url, i, needle.len), needle) {
+            let k: u64 = 0;
+            while k < host.len {
+                out.push(str_byte(host, k) as u8);
+                k = k + 1;
+            }
+            i = i + needle.len;
+        } else {
+            out.push(str_byte(base_url, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+// Claude models cache only through explicit cache_control.
+fn pp_databricks_cache_format(model_id: Str) -> Option<Str> {
+    if pp_contains_ci(pp_s("claude"), model_id) {
+        return Some(pp_s("anthropic"));
+    };
+    return None;
+}
+
+fn pp_sap_env_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("AICORE_SERVICE_KEY"));
+    out.push(pp_s("AICORE_DEPLOYMENT_ID"));
+    out.push(pp_s("AICORE_RESOURCE_GROUP"));
+    return out;
+}
+
+fn pp_sap_factory_error(package: Str) -> Str {
+    return pp_cat3(pp_s("Package "), package, pp_s(" provider factory export is not callable"));
+}
+
+// ---------- local.ts + ollama/lmstudio/vllm ----------
+
+struct PpLocalModel {
+    id: Str,
+    name: Str,
+    family: Option<Str>,
+    tools: bool,
+    vision: bool,
+    context: Option<i64>,
+    decision: bool,
+}
+
+fn pp_local_request_timeout_s() -> i64 { return 15; }
+fn pp_local_discovery_interval_s() -> i64 { return 30; }
+fn pp_local_package() -> Str { return pp_s("@opencode/ai/providers/openai-compatible"); }
+fn pp_local_decision_package() -> Str {
+    return pp_s("@opencode/ai/providers/openai-compatible/decisions");
+}
+
+// Configured baseURL root: strip the client suffix (default /v1).
+fn pp_local_root_of(suffixes: Vec<Str>, base_url: Str) -> Str {
+    let root: Str = pp_strip_trailing_slashes(pp_trim(base_url));
+    let i: i64 = 0;
+    while i < len(suffixes) {
+        if pp_ends_with(suffixes[i], root) {
+            root = str_sub(root, 0, root.len - suffixes[i].len);
+        };
+        i = i + 1;
+    }
+    return root;
+}
+
+fn pp_json_string(json: JsonT, key: Str) -> Option<Str> {
+    match json_find(key, &json) {
+        Some(value) => {
+            match value {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+// Json.as_int over the JsonT face (see header).
+fn pp_json_as_int(value: JsonT) -> Option<i64> {
+    match value {
+        JsonT::JNumber(raw) => {
+            match jsone_parse_number_bits(raw) {
+                Some(bits) => {
+                    let f: f64 = f64_from_bits(bits);
+                    let bound: f64 = 9007199254740992.0;
+                    if f < bound && f > (0.0 - bound) {
+                        let i: i64 = f as i64;
+                        if (i as f64) == f { return Some(i); };
+                    };
+                    return None;
+                },
+                None => { return None; }
+            };
+        },
+        _ => { return None; }
+    };
+}
+
+fn pp_json_int(json: JsonT, key: Str) -> Option<i64> {
+    match json_find(key, &json) {
+        Some(value) => { return pp_json_as_int(value); },
+        None => { return None; }
+    };
+}
+
+fn pp_json_bool(json: JsonT, key: Str) -> Option<bool> {
+    match json_find(key, &json) {
+        Some(value) => {
+            match value {
+                JsonT::JBool(b) => { return Some(b); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+// List.sort by id (stable insertion sort; String.compare).
+fn pp_sort_models(models: Vec<PpLocalModel>) -> Vec<PpLocalModel> {
+    let out: Vec<PpLocalModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models) {
+        out.push(models[i]);
+        let j: i64 = len(out) - 1;
+        let swapping: bool = true;
+        while j > 0 && swapping {
+            if pp_string_compare(out[j - 1].id, out[j].id) > 0 {
+                let tmp: PpLocalModel = out[j - 1];
+                out[j - 1] = out[j];
+                out[j] = tmp;
+                j = j - 1;
+            } else {
+                swapping = false;
+            };
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pp_ollama_origin() -> Str { return pp_s("http://127.0.0.1:11434"); }
+
+fn pp_ollama_strip_suffixes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("/v1"));
+    out.push(pp_s("/api"));
+    return out;
+}
+
+// One fetched /api/show result (two-phase form of the OCaml
+// `show` callback): None info = the fetch failed / no such model.
+struct PpShowEntry {
+    model: Str,
+    info: Option<JsonT>,
+}
+
+struct PpOllamaTag {
+    model: Str,
+    item: JsonT,
+}
+
+fn pp_ollama_show_lookup(show: Vec<PpShowEntry>, model: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(show) {
+        if str_equal(show[i].model, model) {
+            return show[i].info;
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pp_ollama_capabilities(info: JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match json_find(pp_s("capabilities"), &info) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(caps) => {
+                    let i: i64 = 0;
+                    while i < len(caps) {
+                        match caps[i] {
+                            JsonT::JString(s) => { out.push(s); },
+                            _ => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+fn pp_ollama_family(info: JsonT, item: JsonT) -> Option<Str> {
+    match json_find(pp_s("details"), &info) {
+        Some(details) => { return pp_json_string(details, pp_s("family")); },
+        None => {}
+    };
+    match json_find(pp_s("details"), &item) {
+        Some(details) => { return pp_json_string(details, pp_s("family")); },
+        None => { return None; }
+    };
+}
+
+fn pp_ollama_context(info: JsonT) -> Option<i64> {
+    match json_find(pp_s("model_info"), &info) {
+        Some(value) => {
+            match value {
+                JsonT::JObject(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        if pp_ends_with(pp_s(".context_length"), fields[i].key) {
+                            match pp_json_as_int(fields[i].value) {
+                                Some(n) => {
+                                    if n > 0 { return Some(n); };
+                                },
+                                None => {}
+                            };
+                        };
+                        i = i + 1;
+                    }
+                    return None;
+                },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+fn pp_ollama_model_of(
+    model: Str,
+    item: JsonT,
+    info: JsonT,
+    capabilities: Vec<Str>
+) -> PpLocalModel {
+    let name: Str = model;
+    match pp_json_string(item, pp_s("name")) {
+        Some(value) => { name = value; },
+        None => {}
+    };
+    return PpLocalModel {
+        id: model,
+        name: name,
+        family: pp_ollama_family(info, item),
+        tools: pp_str_vec_contains(capabilities, pp_s("tools")),
+        vision: pp_str_vec_contains(capabilities, pp_s("vision")),
+        context: pp_ollama_context(info),
+        decision: false,
+    };
+}
+
+// /api/tags summaries; completion capability (from /api/show)
+// decides inclusion, tools/vision/context come from show.
+// Split into collect/sort/decode stages for the fn-size guard.
+fn pp_ollama_collect(tags: JsonT, entries: &Vec<PpOllamaTag>) -> bool {
+    match json_find(pp_s("models"), &tags) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match pp_json_string(items[i], pp_s("model")) {
+                            Some(model) => {
+                                if model.len > 0 {
+                                    entries.push(PpOllamaTag {
+                                        model: model,
+                                        item: items[i],
+                                    });
+                                };
+                            },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                    return true;
+                },
+                _ => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+// List.sort by model (stable).
+fn pp_ollama_sort(entries: Vec<PpOllamaTag>, sorted: &Vec<PpOllamaTag>) {
+    let i: i64 = 0;
+    while i < len(entries) {
+        sorted.push(entries[i]);
+        let j: i64 = len(sorted) - 1;
+        let swapping: bool = true;
+        while j > 0 && swapping {
+            if pp_string_compare(sorted[j - 1].model, sorted[j].model) > 0 {
+                let tmp: PpOllamaTag = sorted[j - 1];
+                sorted[j - 1] = sorted[j];
+                sorted[j] = tmp;
+                j = j - 1;
+            } else {
+                swapping = false;
+            };
+        }
+        i = i + 1;
+    }
+}
+
+fn pp_ollama_decode_sorted(
+    sorted: Vec<PpOllamaTag>,
+    show: Vec<PpShowEntry>,
+    out: &Vec<PpLocalModel>
+) {
+    let k: i64 = 0;
+    while k < len(sorted) {
+        match pp_ollama_show_lookup(show, sorted[k].model) {
+            Some(info) => {
+                let capabilities: Vec<Str> = pp_ollama_capabilities(info);
+                if pp_str_vec_contains(capabilities, pp_s("completion")) {
+                    out.push(pp_ollama_model_of(
+                        sorted[k].model, sorted[k].item, info, capabilities
+                    ));
+                };
+            },
+            None => {}
+        };
+        k = k + 1;
+    }
+}
+
+fn pp_ollama_decode(tags: JsonT, show: Vec<PpShowEntry>) -> Vec<PpLocalModel> {
+    let out: Vec<PpLocalModel> = Vec::new();
+    let entries: Vec<PpOllamaTag> = Vec::new();
+    if !pp_ollama_collect(tags, &entries) { return out; };
+    let sorted: Vec<PpOllamaTag> = Vec::new();
+    pp_ollama_sort(entries, &sorted);
+    pp_ollama_decode_sorted(sorted, show, &out);
+    return out;
+}
+
+fn pp_lmstudio_origin() -> Str { return pp_s("http://127.0.0.1:1234"); }
+
+fn pp_lmstudio_strip_suffixes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s("/api/v1"));
+    out.push(pp_s("/v1"));
+    return out;
+}
+
+fn pp_lmstudio_cap(item: JsonT, name: Str) -> Option<bool> {
+    match json_find(pp_s("capabilities"), &item) {
+        Some(caps) => { return pp_json_bool(caps, name); },
+        None => { return None; }
+    };
+}
+
+fn pp_lmstudio_context(item: JsonT) -> Option<i64> {
+    let loaded: Vec<i64> = Vec::new();
+    match json_find(pp_s("loaded_instances"), &item) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(instances) => {
+                    let i: i64 = 0;
+                    while i < len(instances) {
+                        match json_find(pp_s("config"), &instances[i]) {
+                            Some(config) => {
+                                match pp_json_int(config, pp_s("context_length")) {
+                                    Some(n) => { loaded.push(n); },
+                                    None => {}
+                                };
+                            },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if len(loaded) == 0 {
+        return pp_json_int(item, pp_s("max_context_length"));
+    };
+    let best: i64 = loaded[0];
+    let i: i64 = 1;
+    while i < len(loaded) {
+        if loaded[i] < best { best = loaded[i]; };
+        i = i + 1;
+    }
+    return Some(best);
+}
+
+fn pp_lmstudio_model_of(item: JsonT, kind: Str, key: Str) -> PpLocalModel {
+    let name: Str = key;
+    match pp_json_string(item, pp_s("display_name")) {
+        Some(value) => { if value.len > 0 { name = value; }; },
+        None => {}
+    };
+    let tools: bool = false;
+    match pp_lmstudio_cap(item, pp_s("trained_for_tool_use")) {
+        Some(v) => { tools = v; },
+        None => {}
+    };
+    let vision: bool = false;
+    match pp_lmstudio_cap(item, pp_s("vision")) {
+        Some(v) => { vision = v; },
+        None => {
+            match pp_json_bool(item, pp_s("has_vision_adapter")) {
+                Some(v) => { vision = v; },
+                None => {}
+            };
+        }
+    };
+    return PpLocalModel {
+        id: key,
+        name: name,
+        family: pp_json_string(item, pp_s("architecture")),
+        tools: tools,
+        vision: vision,
+        context: pp_lmstudio_context(item),
+        decision: str_equal(kind, pp_s("decision")),
+    };
+}
+
+fn pp_lmstudio_decode(json: JsonT) -> Vec<PpLocalModel> {
+    let out: Vec<PpLocalModel> = Vec::new();
+    match json_find(pp_s("models"), &json) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let kind: Option<Str> = pp_json_string(items[i], pp_s("type"));
+                        let key: Option<Str> = pp_json_string(items[i], pp_s("key"));
+                        match kind {
+                            Some(kind_value) => {
+                                match key {
+                                    Some(key_value) => {
+                                        if (str_equal(kind_value, pp_s("llm"))
+                                            || str_equal(kind_value, pp_s("decision")))
+                                            && key_value.len > 0 {
+                                            out.push(pp_lmstudio_model_of(
+                                                items[i], kind_value, key_value
+                                            ));
+                                        };
+                                    },
+                                    None => {}
+                                };
+                            },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => { return out; }
+            };
+        },
+        None => { return out; }
+    };
+    return pp_sort_models(out);
+}
+
+fn pp_vllm_origin() -> Str { return pp_s("http://127.0.0.1:8000"); }
+
+fn pp_vllm_decode(json: JsonT) -> Vec<PpLocalModel> {
+    let out: Vec<PpLocalModel> = Vec::new();
+    match json_find(pp_s("data"), &json) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let id: Option<Str> = pp_json_string(items[i], pp_s("id"));
+                        let owned_by: Option<Str> =
+                            pp_json_string(items[i], pp_s("owned_by"));
+                        match id {
+                            Some(id_value) => {
+                                match owned_by {
+                                    Some(owner) => {
+                                        if str_equal(owner, pp_s("vllm"))
+                                            && id_value.len > 0 {
+                                            out.push(PpLocalModel {
+                                                id: id_value,
+                                                name: id_value,
+                                                family: None,
+                                                tools: false,
+                                                vision: false,
+                                                context: pp_json_int(
+                                                    items[i], pp_s("max_model_len")
+                                                ),
+                                                decision: false,
+                                            });
+                                        };
+                                    },
+                                    None => {}
+                                };
+                            },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => { return out; }
+            };
+        },
+        None => { return out; }
+    };
+    return pp_sort_models(out);
+}
+
+// ---------- gateways: litellm/portkey/kong/bifrost/modal ----------
+
+struct PpGatewaySpec {
+    provider_id: Str,
+    key_env: Vec<Str>,
+    base_url_env: Vec<Str>,
+    key_header: Option<Str>,
+    default_root: Option<Str>,
+    non_chat_markers: Vec<Str>,
+    max_pages: Option<i64>,
+}
+
+fn pp_str_vec2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s(a));
+    out.push(pp_s(b));
+    return out;
+}
+
+fn pp_gateway_litellm() -> PpGatewaySpec {
+    return PpGatewaySpec {
+        provider_id: pp_s("litellm"),
+        key_env: pp_str_vec2("LITELLM_API_KEY", "LITELLM_PROXY_API_KEY"),
+        base_url_env: pp_str_vec2("LITELLM_BASE_URL", "LITELLM_PROXY_URL"),
+        key_header: None,
+        default_root: None,
+        non_chat_markers: Vec::new(),
+        max_pages: None,
+    };
+}
+
+fn pp_gateway_portkey() -> PpGatewaySpec {
+    let markers: Vec<Str> = Vec::new();
+    markers.push(pp_s("embed"));
+    markers.push(pp_s("rerank"));
+    markers.push(pp_s("moderation"));
+    markers.push(pp_s("whisper"));
+    markers.push(pp_s("transcribe"));
+    markers.push(pp_s("tts"));
+    markers.push(pp_s("dall-e"));
+    markers.push(pp_s("image-gen"));
+    let key_env: Vec<Str> = Vec::new();
+    key_env.push(pp_s("PORTKEY_API_KEY"));
+    let base_url_env: Vec<Str> = Vec::new();
+    base_url_env.push(pp_s("PORTKEY_BASE_URL"));
+    return PpGatewaySpec {
+        provider_id: pp_s("portkey"),
+        key_env: key_env,
+        base_url_env: base_url_env,
+        key_header: Some(pp_s("x-portkey-api-key")),
+        default_root: Some(pp_s("https://api.portkey.ai")),
+        non_chat_markers: markers,
+        max_pages: Some(50),
+    };
+}
+
+fn pp_gateway_kong() -> PpGatewaySpec {
+    let key_env: Vec<Str> = Vec::new();
+    key_env.push(pp_s("KONG_API_KEY"));
+    let base_url_env: Vec<Str> = Vec::new();
+    base_url_env.push(pp_s("KONG_BASE_URL"));
+    return PpGatewaySpec {
+        provider_id: pp_s("kong"),
+        key_env: key_env,
+        base_url_env: base_url_env,
+        key_header: Some(pp_s("apikey")),
+        default_root: None,
+        non_chat_markers: Vec::new(),
+        max_pages: None,
+    };
+}
+
+fn pp_gateway_bifrost() -> PpGatewaySpec {
+    let markers: Vec<Str> = Vec::new();
+    markers.push(pp_s("embed"));
+    markers.push(pp_s("rerank"));
+    markers.push(pp_s("moderation"));
+    markers.push(pp_s("whisper"));
+    markers.push(pp_s("transcri"));
+    markers.push(pp_s("tts"));
+    markers.push(pp_s("dall-e"));
+    markers.push(pp_s("image"));
+    markers.push(pp_s("audio"));
+    markers.push(pp_s("realtime"));
+    markers.push(pp_s("speech"));
+    markers.push(pp_s("container"));
+    let key_env: Vec<Str> = Vec::new();
+    key_env.push(pp_s("BIFROST_API_KEY"));
+    let base_url_env: Vec<Str> = Vec::new();
+    base_url_env.push(pp_s("BIFROST_BASE_URL"));
+    return PpGatewaySpec {
+        provider_id: pp_s("bifrost"),
+        key_env: key_env,
+        base_url_env: base_url_env,
+        key_header: Some(pp_s("x-bf-vk")),
+        default_root: None,
+        non_chat_markers: markers,
+        max_pages: Some(20),
+    };
+}
+
+fn pp_gateway_is_chat_model(spec: PpGatewaySpec, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(spec.non_chat_markers) {
+        if pp_contains_ci(spec.non_chat_markers[i], id) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// LiteLLM chat modes kept from deployment discovery.
+fn pp_gateway_litellm_chat_mode(mode: Str) -> bool {
+    return str_equal(mode, pp_s("chat")) || str_equal(mode, pp_s("responses"));
+}
+
+fn pp_modal_env_name() -> Str { return pp_s("MODAL_PROXY_TOKEN"); }
+
+fn pp_modal_models_cache_key(
+    connection_key: Option<Str>,
+    fingerprint: Str,
+    base_url: Str
+) -> Str {
+    let key: Str = pp_s("env:MODAL_PROXY_TOKEN");
+    match connection_key {
+        Some(value) => { key = value; },
+        None => {}
+    };
+    let out: Str = pp_cat3(pp_s("modal:"), key, pp_s(":"));
+    out = pp_cat3(out, fingerprint, pp_s(":"));
+    return pp_cat(out, pp_strip_trailing_slashes(base_url));
+}
+
+// ---------- claude-agent ----------
+
+fn pp_claude_agent_provider_id() -> Str { return pp_s("claude-agent"); }
+fn pp_claude_agent_integration_name() -> Str { return pp_s("Claude Agent"); }
+fn pp_claude_agent_setup_url() -> Str {
+    return pp_s("https://code.claude.com/docs/en/setup");
+}
+
+// ---------- attribution.ts ----------
+
+enum PpUserWins {
+    PpUserWinsAll,
+    PpUserWinsKeys(Vec<Str>),
+}
+
+struct PpAttributionRule {
+    id: Str,
+    package: Str,
+    base_url: Option<Str>,
+    headers: Vec<PpPair>,
+    user_wins: PpUserWins,
+    configured_only: bool,
+    active_only: bool,
+}
+
+// Mirror of the Models_catalog.provider_info fields Attribution
+// touches (see header).
+enum PpActivation {
+    PpAuto,
+    PpEnabled,
+    PpDisabled,
+}
+
+struct PpProviderInfo {
+    id: Str,
+    activation: PpActivation,
+    package: Str,
+    settings: Option<JsonT>,
+    headers: Option<Vec<PpPair>>,
+}
+
+fn pp_attribution_referer() -> Vec<PpPair> {
+    let out: Vec<PpPair> = Vec::new();
+    out.push(pp_pair("HTTP-Referer", "https://opencode.ai/"));
+    out.push(pp_pair("X-Title", "opencode"));
+    return out;
+}
+
+fn pp_attribution_openai_compatible() -> Str {
+    return pp_s("@opencode/ai/providers/openai-compatible");
+}
+
+fn pp_attribution_kilo() -> PpAttributionRule {
+    return PpAttributionRule {
+        id: pp_s("opencode.provider.kilo"),
+        package: pp_attribution_openai_compatible(),
+        base_url: Some(pp_s("https://api.kilo.ai/api/gateway")),
+        headers: pp_attribution_referer(),
+        user_wins: PpUserWins::PpUserWinsKeys(Vec::new()),
+        configured_only: false,
+        active_only: false,
+    };
+}
+
+fn pp_attribution_zenmux() -> PpAttributionRule {
+    return PpAttributionRule {
+        id: pp_s("opencode.provider.zenmux"),
+        package: pp_attribution_openai_compatible(),
+        base_url: Some(pp_s("https://zenmux.ai/api/v1")),
+        headers: pp_attribution_referer(),
+        user_wins: PpUserWins::PpUserWinsAll,
+        configured_only: false,
+        active_only: false,
+    };
+}
+
+fn pp_attribution_nvidia() -> PpAttributionRule {
+    let headers: Vec<PpPair> = pp_attribution_referer();
+    headers.push(pp_pair("X-BILLING-INVOKE-ORIGIN", "OpenCode"));
+    let keys: Vec<Str> = Vec::new();
+    keys.push(pp_s("X-BILLING-INVOKE-ORIGIN"));
+    return PpAttributionRule {
+        id: pp_s("opencode.provider.nvidia"),
+        package: pp_attribution_openai_compatible(),
+        base_url: Some(pp_s("https://integrate.api.nvidia.com/v1")),
+        headers: headers,
+        user_wins: PpUserWins::PpUserWinsKeys(keys),
+        configured_only: false,
+        active_only: false,
+    };
+}
+
+fn pp_attribution_cerebras() -> PpAttributionRule {
+    let headers: Vec<PpPair> = Vec::new();
+    headers.push(pp_pair("X-Cerebras-3rd-Party-Integration", "opencode"));
+    return PpAttributionRule {
+        id: pp_s("opencode.provider.cerebras"),
+        package: pp_s("@opencode/ai/providers/cerebras"),
+        base_url: None,
+        headers: headers,
+        user_wins: PpUserWins::PpUserWinsKeys(Vec::new()),
+        configured_only: false,
+        active_only: false,
+    };
+}
+
+fn pp_attribution_llmgateway() -> PpAttributionRule {
+    let headers: Vec<PpPair> = pp_attribution_referer();
+    headers.push(pp_pair("X-Source", "opencode"));
+    return PpAttributionRule {
+        id: pp_s("opencode.provider.llmgateway"),
+        package: pp_attribution_openai_compatible(),
+        base_url: Some(pp_s("https://api.llmgateway.io/v1")),
+        headers: headers,
+        user_wins: PpUserWins::PpUserWinsKeys(Vec::new()),
+        configured_only: true,
+        active_only: true,
+    };
+}
+
+fn pp_attribution_rules() -> Vec<PpAttributionRule> {
+    let out: Vec<PpAttributionRule> = Vec::new();
+    out.push(pp_attribution_kilo());
+    out.push(pp_attribution_zenmux());
+    out.push(pp_attribution_nvidia());
+    out.push(pp_attribution_cerebras());
+    out.push(pp_attribution_llmgateway());
+    return out;
+}
+
+fn pp_attribution_base_url_of(provider: PpProviderInfo) -> Option<Str> {
+    match provider.settings {
+        Some(settings) => {
+            match json_find(pp_s("baseURL"), &settings) {
+                Some(value) => {
+                    match value {
+                        JsonT::JString(url) => { return Some(url); },
+                        _ => { return None; }
+                    };
+                },
+                None => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+// configured: None = no configured-id restriction (the OCaml
+// optional argument absent); Some(ids) restricts to those ids.
+// Note the OCaml matches() itself never reads configured_only;
+// the caller gates on it.
+fn pp_attribution_matches(
+    configured: Option<Vec<Str>>,
+    rule: PpAttributionRule,
+    provider: PpProviderInfo
+) -> bool {
+    if rule.active_only {
+        match provider.activation {
+            PpActivation::PpDisabled => { return false; },
+            _ => {}
+        };
+    };
+    if !str_equal(provider.package, rule.package) { return false; };
+    match rule.base_url {
+        Some(url) => {
+            match pp_attribution_base_url_of(provider) {
+                Some(actual) => { if !str_equal(actual, url) { return false; }; },
+                None => { return false; }
+            };
+        },
+        None => {}
+    };
+    match configured {
+        Some(ids) => {
+            if !pp_str_vec_contains(ids, provider.id) { return false; };
+        },
+        None => {}
+    };
+    return true;
+}
+
+// stamp: user-configured values stay for userWins headers (all
+// of them when userWins is true); the rest are overwritten.
+fn pp_attribution_stamp(
+    rule: PpAttributionRule,
+    current: Option<Vec<PpPair>>
+) -> Vec<PpPair> {
+    let kept: Vec<Str> = Vec::new();
+    match rule.user_wins {
+        PpUserWins::PpUserWinsAll => {
+            let i: i64 = 0;
+            while i < len(rule.headers) {
+                kept.push(rule.headers[i].key);
+                i = i + 1;
+            }
+        },
+        PpUserWins::PpUserWinsKeys(keys) => {
+            let i: i64 = 0;
+            while i < len(keys) {
+                kept.push(keys[i]);
+                i = i + 1;
+            }
+        }
+    };
+    let headers: Vec<PpPair> = Vec::new();
+    match current {
+        Some(pairs) => {
+            let i: i64 = 0;
+            while i < len(pairs) {
+                headers.push(pairs[i]);
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+    // The OCaml fold checks membership against the ORIGINAL
+    // current list, not the accumulating headers.
+    let original: Vec<PpPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        original.push(headers[i]);
+        i = i + 1;
+    }
+    let r: i64 = 0;
+    while r < len(rule.headers) {
+        let key: Str = rule.headers[r].key;
+        let value: Str = rule.headers[r].value;
+        let skip: bool = pp_str_vec_contains(kept, key)
+            && pp_pairs_has_key(original, key);
+        if !skip {
+            let replaced: bool = false;
+            let j: i64 = 0;
+            while j < len(headers) {
+                if str_equal(headers[j].key, key) {
+                    headers[j] = pp_pair_of(key, value);
+                    replaced = true;
+                };
+                j = j + 1;
+            }
+            if !replaced {
+                headers.push(pp_pair_of(key, value));
+            };
+        };
+        r = r + 1;
+    }
+    return headers;
+}
+
+fn pp_attribution_apply_one(
+    configured: Option<Vec<Str>>,
+    rule: PpAttributionRule,
+    provider: PpProviderInfo
+) -> PpProviderInfo {
+    if pp_attribution_matches(configured, rule, provider) {
+        provider.headers = Some(pp_attribution_stamp(rule, provider.headers));
+    };
+    return provider;
+}
+
+fn pp_attribution_apply(
+    configured: Option<Vec<Str>>,
+    rule: PpAttributionRule,
+    providers: Vec<PpProviderInfo>
+) -> Vec<PpProviderInfo> {
+    let out: Vec<PpProviderInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(providers) {
+        out.push(pp_attribution_apply_one(configured, rule, providers[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- registry ----------
+
+fn pp_methods1(a: PpAuthMethod) -> Vec<PpAuthMethod> {
+    let out: Vec<PpAuthMethod> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn pp_methods2(a: PpAuthMethod, b: PpAuthMethod) -> Vec<PpAuthMethod> {
+    let out: Vec<PpAuthMethod> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn pp_methods3(
+    a: PpAuthMethod,
+    b: PpAuthMethod,
+    c: PpAuthMethod
+) -> Vec<PpAuthMethod> {
+    let out: Vec<PpAuthMethod> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn pp_env_names1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s(a));
+    return out;
+}
+
+fn pp_env_names2(a: string, b: string) -> Vec<Str> {
+    return pp_str_vec2(a, b);
+}
+
+fn pp_env_names3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pp_s(a));
+    out.push(pp_s(b));
+    out.push(pp_s(c));
+    return out;
+}
+
+fn pp_form1(a: PpFormField) -> Vec<PpFormField> {
+    let out: Vec<PpFormField> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn pp_form2(a: PpFormField, b: PpFormField) -> Vec<PpFormField> {
+    let out: Vec<PpFormField> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn pp_all_add_0(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.github.copilot"),
+        pp_s("github-copilot"),
+        pp_methods2(
+            pp_oauth_method(pp_s("device"), pp_s("Login with GitHub Copilot")),
+            pp_env_method(pp_env_names1("COPILOT_GITHUB_TOKEN"))
+        )
+    ));
+}
+
+fn pp_all_add_1(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.azure"),
+        pp_s("azure"),
+        pp_methods3(
+            pp_env_method(pp_env_names2(
+                "AZURE_API_KEY", "AZURE_COGNITIVE_SERVICES_API_KEY"
+            )),
+            pp_key_method(pp_s("API key"), Vec::new()),
+            pp_external_method(pp_s("azure-cli"), pp_s("Microsoft Entra ID (Azure CLI)"))
+        )
+    ));
+}
+
+fn pp_all_add_2(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.cloudflare.ai.gateway"),
+            pp_s("cloudflare-ai-gateway"),
+            pp_methods1(pp_key_method(
+                pp_s("Gateway API token"),
+                pp_form2(
+                    pp_cloudflare_account_field(),
+                    pp_cloudflare_gateway_field()
+                )
+            ))
+        ),
+        Some(pp_s("cloudflare-ai-gateway")),
+        None, None, None
+    ));
+}
+
+fn pp_all_add_3(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.cloudflare.workers.ai"),
+        pp_s("cloudflare-workers-ai"),
+        pp_methods2(
+            pp_env_method(pp_env_names3(
+                "CLOUDFLARE_API_KEY", "CLOUDFLARE_WORKERS_AI_TOKEN",
+                "CLOUDFLARE_API_TOKEN"
+            )),
+            pp_key_method(pp_s("API key"), pp_form1(pp_cloudflare_account_field()))
+        )
+    ));
+}
+
+fn pp_all_add_4(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.openrouter"),
+            pp_s("openrouter"),
+            pp_methods2(
+                pp_env_method(pp_env_names1("OPENROUTER_API_KEY")),
+                pp_key_method(pp_s("API key"), Vec::new())
+            )
+        ),
+        None,
+        Some(pp_s("/models/user?output_modalities=all")),
+        Some(pp_openrouter_default_base_url()),
+        None
+    ));
+}
+
+fn pp_all_add_5(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.xai"),
+        pp_s("xai"),
+        pp_methods2(
+            pp_oauth_method(pp_s("device"), pp_s("SuperGrok Subscription")),
+            pp_key_method(pp_s("Manually enter API Key"), Vec::new())
+        )
+    ));
+}
+
+fn pp_all_add_6(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.chatgpt"),
+            pp_s("openai"),
+            pp_methods3(
+                pp_oauth_method(pp_s("chatgpt-token-sharing"), pp_s("Sign in with ChatGPT")),
+                pp_oauth_method(pp_s("chatgpt-browser"), pp_s("Codex browser (legacy)")),
+                pp_oauth_method(pp_s("chatgpt-headless"), pp_s("Codex device code (legacy)"))
+            )
+        ),
+        Some(pp_s("openai")),
+        None, None, None
+    ));
+}
+
+fn pp_all_add_7(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.digitalocean"),
+        pp_s("digitalocean"),
+        pp_methods1(pp_oauth_method_default(pp_s("Login with DigitalOcean")))
+    ));
+}
+
+fn pp_all_add_8(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.claude-agent"),
+        pp_claude_agent_provider_id(),
+        pp_methods1(pp_external_method(pp_s("claude-login"), pp_s("Claude Agent")))
+    ));
+}
+
+fn pp_all_add_9(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.gitlab"),
+        pp_s("gitlab"),
+        pp_methods2(
+            pp_oauth_method(pp_s("pkce"), pp_s("Login with GitLab (OAuth)")),
+            pp_env_method(pp_env_names1("GITLAB_TOKEN"))
+        )
+    ));
+}
+
+fn pp_all_add_10(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.ollama"),
+            pp_s("ollama"),
+            pp_methods1(pp_key_method(pp_s("API key"), Vec::new()))
+        ),
+        None,
+        Some(pp_s("/api/tags")),
+        Some(pp_ollama_origin()),
+        None
+    ));
+}
+
+fn pp_all_add_11(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.lmstudio"),
+            pp_s("lmstudio"),
+            pp_methods1(pp_key_method(pp_s("API key"), Vec::new()))
+        ),
+        None,
+        Some(pp_s("/api/v1/models")),
+        Some(pp_lmstudio_origin()),
+        None
+    ));
+}
+
+fn pp_all_add_12(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.vllm"),
+            pp_s("vllm"),
+            pp_methods1(pp_key_method(pp_s("API key"), Vec::new()))
+        ),
+        None,
+        Some(pp_s("/v1/models")),
+        Some(pp_vllm_origin()),
+        None
+    ));
+}
+
+fn pp_all_add_13(out: &Vec<PpPlugin>) {
+    let litellm: PpGatewaySpec = pp_gateway_litellm();
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.litellm"),
+            pp_s("litellm"),
+            pp_methods3(
+                pp_oauth_method_default(pp_s("Sign in with LiteLLM")),
+                pp_key_method(pp_s("LiteLLM API key"), Vec::new()),
+                pp_env_method(litellm.key_env)
+            )
+        ),
+        None,
+        Some(pp_s("/v1/models")),
+        None, None
+    ));
+}
+
+fn pp_all_add_14(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.portkey"),
+            pp_s("portkey"),
+            pp_methods2(
+                pp_key_method(pp_s("Portkey API key"), Vec::new()),
+                pp_env_method(pp_env_names1("PORTKEY_API_KEY"))
+            )
+        ),
+        None, None,
+        Some(pp_s("https://api.portkey.ai")),
+        Some(pp_s("x-portkey-api-key"))
+    ));
+}
+
+fn pp_all_add_15(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.kong"),
+            pp_s("kong"),
+            pp_methods2(
+                pp_key_method(pp_s("Kong API key"), Vec::new()),
+                pp_env_method(pp_env_names1("KONG_API_KEY"))
+            )
+        ),
+        None, None, None,
+        Some(pp_s("apikey"))
+    ));
+}
+
+fn pp_all_add_16(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin_with(
+        pp_plugin(
+            pp_s("opencode.provider.bifrost"),
+            pp_s("bifrost"),
+            pp_methods2(
+                pp_key_method(pp_s("Bifrost virtual key"), Vec::new()),
+                pp_env_method(pp_env_names1("BIFROST_API_KEY"))
+            )
+        ),
+        None, None, None,
+        Some(pp_s("x-bf-vk"))
+    ));
+}
+
+fn pp_all_add_17(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.databricks"),
+        pp_s("databricks"),
+        pp_methods1(pp_env_method(pp_env_names1("DATABRICKS_TOKEN")))
+    ));
+}
+
+fn pp_all_add_18(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.neon"),
+        pp_s("neon"),
+        pp_methods1(pp_env_method(pp_env_names1("NEON_AI_GATEWAY_TOKEN")))
+    ));
+}
+
+fn pp_all_add_19(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.modal"),
+        pp_s("modal"),
+        pp_methods2(
+            pp_env_method(pp_env_names1("MODAL_PROXY_TOKEN")),
+            pp_key_method(pp_s("API key"), Vec::new())
+        )
+    ));
+}
+
+fn pp_all_add_20(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.poe"),
+        pp_s("poe"),
+        pp_methods1(pp_oauth_method_default(pp_s("Login with Poe (browser)")))
+    ));
+}
+
+fn pp_all_add_21(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.sap.ai.core"),
+        pp_s("sap-ai-core"),
+        pp_methods1(pp_env_method(pp_env_names1("AICORE_SERVICE_KEY")))
+    ));
+}
+
+fn pp_all_add_22(out: &Vec<PpPlugin>) {
+    out.push(pp_plugin(
+        pp_s("opencode.provider.snowflake.cortex"),
+        pp_s("snowflake-cortex"),
+        pp_methods3(
+            pp_key_method(pp_s("Paste PAT or bearer token"), Vec::new()),
+            pp_env_method(pp_env_names2(
+                "SNOWFLAKE_CORTEX_TOKEN", "SNOWFLAKE_CORTEX_PAT"
+            )),
+            pp_oauth_method_default(pp_s("Login with Snowflake (External Browser)"))
+        )
+    ));
+}
+
+fn pp_all() -> Vec<PpPlugin> {
+    let out: Vec<PpPlugin> = Vec::new();
+    pp_all_add_0(&out);
+    pp_all_add_1(&out);
+    pp_all_add_2(&out);
+    pp_all_add_3(&out);
+    pp_all_add_4(&out);
+    pp_all_add_5(&out);
+    pp_all_add_6(&out);
+    pp_all_add_7(&out);
+    pp_all_add_8(&out);
+    pp_all_add_9(&out);
+    pp_all_add_10(&out);
+    pp_all_add_11(&out);
+    pp_all_add_12(&out);
+    pp_all_add_13(&out);
+    pp_all_add_14(&out);
+    pp_all_add_15(&out);
+    pp_all_add_16(&out);
+    pp_all_add_17(&out);
+    pp_all_add_18(&out);
+    pp_all_add_19(&out);
+    pp_all_add_20(&out);
+    pp_all_add_21(&out);
+    pp_all_add_22(&out);
+    return out;
+}
+
+fn pp_find(provider_id: Str) -> Option<PpPlugin> {
+    let all: Vec<PpPlugin> = pp_all();
+    let i: i64 = 0;
+    while i < len(all) {
+        if str_equal(all[i].provider_id, provider_id) {
+            return Some(all[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pp_env_names(provider_id: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match pp_find(provider_id) {
+        Some(plugin) => {
+            let i: i64 = 0;
+            while i < len(plugin.methods) {
+                match plugin.methods[i].kind {
+                    PpMethodKind::PpEnv => {
+                        let j: i64 = 0;
+                        while j < len(plugin.methods[i].env_names) {
+                            out.push(plugin.methods[i].env_names[j]);
+                            j = j + 1;
+                        }
+                    },
+                    _ => {}
+                };
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+    return out;
+}

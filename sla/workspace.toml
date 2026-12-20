@@ -161,4 +161,5 @@ members = [
     "decision",
     "simulated_provider",
     "session_cmd",
+    "provider_plugins",
 ]
