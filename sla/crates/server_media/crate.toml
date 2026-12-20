@@ -1,0 +1,4 @@
+name = "server_media"
+deps = ["str_util", "json"]
+entry = "src/server_media.sla"
+oracle = "lib/server_media.ml"

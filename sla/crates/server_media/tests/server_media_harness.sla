@@ -1,0 +1,1211 @@
+// Differential harness for server_media. Mirrors
+// server_media_oracle.ml line for line: same scenarios
+// against the SLA port with injected epoch/now_ms, scripted
+// generate/voice outcome queues and the scripted DB host
+// face. Event ids are evt_<seq> (oracle Message stub feeds
+// the same sequence); "created" is the injected now_ms.
+@import "../src/server_media.sla"
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_lab(label: string, value: Str) {
+    h_line(str_cat(sm_s(label), value));
+}
+
+fn h_lab2(label: Str, value: Str) {
+    h_line(str_cat(label, value));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return sm_s("true"); };
+    return sm_s("false");
+}
+
+fn h_opt(v: Option<Str>) -> Str {
+    match v {
+        Some(value) => { return value; },
+        None => { return sm_s("-"); },
+    }
+    return sm_s("-");
+}
+
+fn h_hj(text: string) -> JsonT {
+    match jsonm_parse(sm_s(text)) {
+        Some(value) => { return value; },
+        None => { return JsonT::JString(sm_s("PARSE-FAIL")); },
+    }
+    return JsonT::JNull;
+}
+
+fn h_render_response(r: SmResponse) -> Str {
+    let headers: Str = sm_s("");
+    let i: i64 = 0;
+    while i < len(r.headers) {
+        if i > 0 { headers = str_cat(headers, sm_s(";")); };
+        headers = sm_cat3(headers, r.headers[i].k, sm_s("="));
+        headers = str_cat(headers, r.headers[i].v);
+        i = i + 1;
+    }
+    return sm_cat4(sm_i64(r.status), sm_s(" ["), headers,
+                   sm_cat3(sm_s("] body="), sm_pv_k(r.body), sm_s("")));
+}
+
+fn h_render_opt(label: string, r: Option<SmResponse>) {
+    match r {
+        Some(response) => { h_lab(format("{}", label), h_render_response(response)); },
+        None => { h_lab(label, sm_s("none")); },
+    }
+}
+
+fn h_drain_log(state: &SmState, printed: &Vec<i64>) {
+    let i: i64 = printed[0];
+    while i < len(state.call_log) {
+        h_lab("LOG ", state.call_log[i]);
+        i = i + 1;
+    }
+    printed[0] = len(state.call_log);
+}
+
+fn h_drain_out(state: &SmState, printed: &Vec<i64>) {
+    let i: i64 = printed[0];
+    while i < len(state.space.outbox) {
+        h_lab("OUT ", sm_cat3(state.space.outbox[i].target, sm_s(" "),
+                              state.space.outbox[i].event));
+        i = i + 1;
+    }
+    printed[0] = len(state.space.outbox);
+}
+
+fn h_drain_out_count(state: &SmState, printed: &Vec<i64>, label: string) {
+    h_lab(label, sm_i64(len(state.space.outbox) - printed[0]));
+    printed[0] = len(state.space.outbox);
+}
+
+fn h_drain_db(state: &SmState, printed: &Vec<i64>) {
+    let i: i64 = printed[0];
+    while i < len(state.space.db_scripts) {
+        h_lab("DB ", sm_pv_k(state.space.db_scripts[i]));
+        i = i + 1;
+    }
+    printed[0] = len(state.space.db_scripts);
+}
+
+fn h_no_params() -> Vec<SmPair> {
+    let out: Vec<SmPair> = Vec::new();
+    return out;
+}
+
+fn h_call(state: &SmState, label: string, operation: string, body: string) {
+    let params: Vec<SmPair> = h_no_params();
+    h_render_opt(label, sm_handler(state, sm_s(operation), sm_s(body),
+                                   &params));
+}
+
+fn h_call_str(state: &SmState, label: string, operation: string, body: Str) {
+    let params: Vec<SmPair> = h_no_params();
+    h_render_opt(label, sm_handler(state, sm_s(operation), body, &params));
+}
+
+fn h_call_params(state: &SmState, label: string, operation: string,
+                 body: string, params: &Vec<SmPair>) {
+    h_render_opt(label, sm_handler(state, sm_s(operation), sm_s(body),
+                                   params));
+}
+
+fn h_prefix1(name: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sm_pv_k(sm_s(name)));
+    return out;
+}
+
+// ================= A. pure helpers =================
+
+fn h_speech(format: Option<Str>) {
+    h_lab("speech_mime ", sm_cat3(h_opt(format), sm_s("="),
+                                  sm_speech_mime(format)));
+}
+
+fn h_aspect(aspect: string) {
+    h_lab("valid_aspect ", sm_cat3(sm_s(format("{}", aspect)), sm_s("="),
+                                   h_bool(sm_valid_aspect(sm_s(aspect)))));
+}
+
+fn h_file(i: i64, text: string, image: bool) {
+    let value: JsonT = h_hj(text);
+    h_lab2(sm_cat3(sm_s("valid_file"), sm_i64(i), sm_s(" ")),
+           h_bool(sm_valid_file(&value, image)));
+}
+
+fn h_render_model(m: SmModelRef) -> Str {
+    if m.has == false { return sm_s("none"); };
+    let variant: Str = sm_s("-");
+    if m.has_variant { variant = m.variant; };
+    return sm_cat4(m.provider, sm_s("/"), m.id,
+                   str_cat(sm_s("/"), variant));
+}
+
+fn h_model_of_json(i: i64, text: string) {
+    let value: JsonT = h_hj(text);
+    h_lab2(sm_cat3(sm_s("model_ref_of_json"), sm_i64(i), sm_s(" ")),
+           h_render_model(sm_model_ref_of_json(&value)));
+}
+
+fn h_model_ref(i: i64, text: string) {
+    let value: JsonT = h_hj(text);
+    h_lab2(sm_cat3(sm_s("model_ref"), sm_i64(i), sm_s(" ")),
+           h_render_model(sm_model_ref(&value)));
+}
+
+fn h_gen_error(i: i64, e: SmGenError) {
+    h_lab2(sm_cat3(sm_s("gen_error"), sm_i64(i), sm_s(" ")),
+           h_render_response(sm_gen_error_response(e)));
+}
+
+fn h_parse_body(i: i64, body: string) {
+    let parsed: SmBody = sm_parse_body(sm_s(body));
+    if parsed.ok {
+        h_lab2(sm_cat3(sm_s("parse_body"), sm_i64(i), sm_s(" ")),
+               str_cat(sm_s("ok "), jsonm_to_string(&parsed.payload)));
+    } else {
+        h_lab2(sm_cat3(sm_s("parse_body"), sm_i64(i), sm_s(" ")),
+               str_cat(sm_s("err "), h_render_response(parsed.response)));
+    };
+}
+
+fn h_section_a() {
+    h_speech(Some(sm_s("wav")));
+    h_speech(Some(sm_s("pcm")));
+    h_speech(Some(sm_s("opus")));
+    h_speech(Some(sm_s("aac")));
+    h_speech(Some(sm_s("flac")));
+    h_speech(Some(sm_s("mp3")));
+    h_speech(None);
+    h_speech(Some(sm_s("ogg")));
+    h_speech(Some(sm_s("")));
+    h_speech(Some(sm_s("WAV")));
+    h_aspect("16:9");
+    h_aspect("1.5:1");
+    h_aspect(".:.");
+    h_aspect("16:");
+    h_aspect(":9");
+    h_aspect("16:9:1");
+    h_aspect("abc");
+    h_aspect("");
+    h_aspect("16 : 9");
+    h_aspect("0:0");
+    h_aspect("1..2:3");
+    h_file(0, "{\"data\":\"AA\",\"mime\":\"image/png\"}", true);
+    h_file(1, "{\"data\":\"AA\",\"mime\":\"IMAGE/PNG\"}", true);
+    h_file(2, "{\"data\":\"AA\",\"mime\":\"text/plain\"}", true);
+    h_file(3, "{\"data\":\"AA\",\"mime\":\"text/plain\"}", false);
+    h_file(4, "{\"data\":\"AA\",\"mime\":\"image\"}", true);
+    h_file(5, "{\"mime\":\"image/png\"}", true);
+    h_file(6, "{\"data\":\"AA\"}", false);
+    h_file(7, "{\"data\":1,\"mime\":\"image/png\"}", true);
+    h_file(8, "\"x\"", false);
+    h_model_of_json(0, "{\"providerID\":\"p\",\"id\":\"m\",\"variant\":\"v\"}");
+    h_model_of_json(1, "{\"providerID\":\"p\",\"id\":\"m\"}");
+    h_model_of_json(2, "{\"providerID\":\"\",\"id\":\"m\"}");
+    h_model_of_json(3, "{\"providerID\":\"p\"}");
+    h_model_of_json(4, "{\"providerID\":\"p\",\"id\":\"m\",\"variant\":3}");
+    h_model_of_json(5, "\"x\"");
+    h_model_of_json(6, "{}");
+    h_model_ref(0, "{\"model\":{\"providerID\":\"p\",\"id\":\"m\"}}");
+    h_model_ref(1, "{\"model\":null}");
+    h_model_ref(2, "{}");
+    h_gen_error(0, sm_err_model_not_found(sm_s("p"), sm_s("m"),
+                                          sm_s("no model")));
+    h_gen_error(1, sm_err_unsupported(sm_s("p"), sm_s("m"), sm_s("image"),
+                                      sm_s("no")));
+    h_gen_error(2, sm_err_invalid(sm_s("bad"), Some(sm_s("prompt"))));
+    h_gen_error(3, sm_err_invalid(sm_s("bad"), None));
+    h_gen_error(4, sm_err_provider(sm_s("p"), sm_s("rate"), sm_s("slow"),
+                                   sm_some_i64(429), sm_some_i64(1500)));
+    h_gen_error(5, sm_err_provider(sm_s("p"), sm_s("rate"), sm_s("slow"),
+                                   sm_no_i64(), sm_no_i64()));
+    h_gen_error(6, sm_err_provider(sm_s("p"), sm_s("rate"), sm_s("slow"),
+                                   sm_no_i64(), sm_some_i64(5)));
+    h_gen_error(7, sm_err_unavailable(sm_s("down"), Some(sm_s("svc"))));
+    h_gen_error(8, sm_err_unavailable(sm_s("down"), None));
+    h_gen_error(9, sm_err_video_not_found(sm_s("v1"),
+                                          sm_s("Video not found: v1")));
+    let engines: Vec<SmVoiceEngine> = sm_voice_engines();
+    let ei: i64 = 0;
+    while ei < len(engines) {
+        let e: SmVoiceEngine = engines[ei];
+        h_lab("voice_engine ", sm_cat4(e.engine_id, sm_s("|"), e.provider,
+              sm_cat4(sm_s("|"), e.api, sm_s("|"),
+                      sm_join_strs(&e.transports, ","))));
+        ei = ei + 1;
+    }
+    h_lab("missing_key ", sm_cat3(sm_s("openai="),
+          sm_missing_key_message(sm_s("openai")), sm_s("")));
+    h_lab("missing_key ", sm_cat3(sm_s("xai="),
+          sm_missing_key_message(sm_s("xai")), sm_s("")));
+    h_lab("missing_key ", sm_cat3(sm_s("google="),
+          sm_missing_key_message(sm_s("google")), sm_s("")));
+    h_lab("missing_key ", sm_cat3(sm_s("other="),
+          sm_missing_key_message(sm_s("other")), sm_s("")));
+    h_lab("missing_live ", sm_missing_live_key_message());
+    let sample: SmVoiceModel = SmVoiceModel {
+        model: sm_s("m1"), name: sm_s("Model One"), engine: engines[0],
+        provider: sm_s("openai"),
+        transports: sm_str_vec2("webrtc", "websocket"), available: true,
+    };
+    let sample_json: JsonT = sm_voice_model_json(sample);
+    h_lab("voice_model_json ", jsonm_to_string(&sample_json));
+    let xfields: Vec<JsonTField> = Vec::new();
+    xfields.push(sm_jf("x", sm_js(sm_s("1"))));
+    h_lab("error_unknown ", h_render_response(
+        sm_error(sm_s("NopeError"), xfields, sm_s("msg"))));
+    let rpc_fields: Vec<JsonTField> = Vec::new();
+    rpc_fields.push(sm_jf("x", sm_js(sm_s("1"))));
+    rpc_fields.push(sm_jf("type", sm_js(sm_s("t"))));
+    h_lab("error_rpc ", h_render_response(
+        sm_error(sm_s("RpcError"), rpc_fields, sm_s("msg"))));
+    h_lab("error_invalid_kind ", h_render_response(sm_invalid(
+        Some(sm_s("stream")), Some(sm_s("stream_not_found")), sm_s("msg"))));
+    h_lab("payload_error ", h_render_response(
+        sm_payload_error(sm_s("Expected object"))));
+    let data_fields: Vec<JsonTField> = Vec::new();
+    data_fields.push(sm_jf("a", JsonT::JNumber(sm_s("1"))));
+    h_lab("data ", h_render_response(sm_data(sm_jo(data_fields))));
+    h_lab("no_content ", h_render_response(sm_no_content()));
+    h_parse_body(0, "");
+    h_parse_body(1, "  \t\r");
+    h_parse_body(2, "{}");
+    h_parse_body(3, " {\"a\":1} ");
+    h_parse_body(4, "[1]");
+    h_parse_body(5, "123");
+    h_parse_body(6, "null");
+    h_parse_body(7, "{bad");
+    h_parse_body(8, "\"text\"");
+    h_parse_body(9, "\n{\"a\":1}\n");
+    h_parse_body(10, "{\"a\":1} extra");
+}
+
+// pv helpers direct
+fn h_section_pv() {
+    let p: JsonT = h_hj(
+        "{\"s\":\"x\",\"n\":1.5,\"b\":true,\"o\":{},\"a\":[1],\"z\":null}");
+    let no_prefix: Vec<Str> = sm_pv_no_prefix();
+    h_render_opt("pv_req_string_ok ",
+        sm_pv_req_string(&p, "s", "string", &no_prefix));
+    h_render_opt("pv_req_string_missing ",
+        sm_pv_req_string(&p, "missing", "string", &no_prefix));
+    h_render_opt("pv_req_string_wrong ",
+        sm_pv_req_string(&p, "n", "string", &no_prefix));
+    let model_prefix: Vec<Str> = h_prefix1("model");
+    h_render_opt("pv_req_string_expected ",
+        sm_pv_req_string(&p, "n", "Provider.ID", &model_prefix));
+    h_render_opt("pv_opt_string_ok ",
+        sm_pv_opt_string(&p, "s", "string", false, &no_prefix, None));
+    h_render_opt("pv_opt_string_missing ",
+        sm_pv_opt_string(&p, "missing", "string", false, &no_prefix, None));
+    h_render_opt("pv_opt_string_null_reject ",
+        sm_pv_opt_string(&p, "z", "string", false, &no_prefix, None));
+    h_render_opt("pv_opt_string_null_ok ",
+        sm_pv_opt_string(&p, "z", "string", true, &no_prefix, None));
+    h_render_opt("pv_opt_string_wrong_null_ok ",
+        sm_pv_opt_string(&p, "n", "string", true, &no_prefix, None));
+    h_render_opt("pv_opt_string_starts_ok ",
+        sm_pv_opt_string(&p, "s", "string", false, &no_prefix,
+                         Some(sm_s("x"))));
+    h_render_opt("pv_opt_string_starts_bad ",
+        sm_pv_opt_string(&p, "s", "string", false, &no_prefix,
+                         Some(sm_s("pre"))));
+    h_render_opt("pv_req_bool_ok ", sm_pv_req_bool(&p, "b", "boolean"));
+    h_render_opt("pv_req_bool_wrong ", sm_pv_req_bool(&p, "s", "boolean"));
+    h_render_opt("pv_req_bool_missing ",
+        sm_pv_req_bool(&p, "missing", "boolean"));
+    h_render_opt("pv_opt_bool_null_ok ",
+        sm_pv_opt_bool(&p, "z", "boolean", true, &no_prefix));
+    h_render_opt("pv_opt_bool_wrong ",
+        sm_pv_opt_bool(&p, "s", "boolean", false, &no_prefix));
+    h_render_opt("pv_req_number_ok ",
+        sm_pv_req_number(&p, "n", "number", &no_prefix));
+    h_render_opt("pv_req_number_wrong ",
+        sm_pv_req_number(&p, "s", "number", &no_prefix));
+    h_render_opt("pv_opt_number_null_ok ",
+        sm_pv_opt_number(&p, "z", "number", true));
+    h_render_opt("pv_opt_number_wrong ",
+        sm_pv_opt_number(&p, "s", "number", false));
+    let xy: Vec<Str> = sm_str_vec2("x", "y");
+    let y_only: Vec<Str> = sm_str_vec1("y");
+    let x_only: Vec<Str> = sm_str_vec1("x");
+    h_render_opt("pv_req_enum_ok ", sm_pv_req_enum(&p, "s", "E", &xy));
+    h_render_opt("pv_req_enum_wrong_string ",
+        sm_pv_req_enum(&p, "s", "E", &y_only));
+    h_render_opt("pv_req_enum_wrong_type ",
+        sm_pv_req_enum(&p, "n", "E", &x_only));
+    h_render_opt("pv_req_enum_missing ",
+        sm_pv_req_enum(&p, "missing", "E", &x_only));
+    h_render_opt("pv_opt_enum_null_ok ",
+        sm_pv_opt_enum(&p, "z", "E", true, &no_prefix, &x_only));
+    h_render_opt("pv_opt_enum_wrong_string_null_ok ",
+        sm_pv_opt_enum(&p, "s", "E", true, &no_prefix, &y_only));
+    h_render_opt("pv_opt_enum_wrong_type_null_ok ",
+        sm_pv_opt_enum(&p, "n", "E", true, &no_prefix, &x_only));
+    h_render_opt("pv_req_object_ok ", sm_pv_req_object(&p, "o", "object"));
+    h_render_opt("pv_req_object_wrong ", sm_pv_req_object(&p, "a", "object"));
+    h_render_opt("pv_opt_object_null_ok ",
+        sm_pv_opt_object(&p, "z", "object", true, &no_prefix));
+    h_render_opt("pv_opt_object_wrong ",
+        sm_pv_opt_object(&p, "s", "object", false, &no_prefix));
+    let arr: JsonT = h_hj("{\"items\":[{\"uri\":\"u\"},{\"uri\":1},{\"x\":1},\"s\"]}");
+    let file_ok: JsonT = h_hj("{\"items\":[{\"uri\":\"u\"}]}");
+    h_render_opt("pv_array_file_ok ", sm_pv_array(&file_ok, "items", "array",
+        Some(sm_s("PromptInput.FileAttachment")), false, false, false,
+        &no_prefix));
+    h_render_opt("pv_array_file_bad_uri ", sm_pv_array(&arr, "items",
+        "array", Some(sm_s("PromptInput.FileAttachment")), false, false,
+        false, &no_prefix));
+    let file_missing: JsonT = h_hj("{\"items\":[{\"x\":1}]}");
+    h_render_opt("pv_array_file_missing_uri ", sm_pv_array(&file_missing,
+        "items", "array", Some(sm_s("PromptInput.FileAttachment")), false,
+        false, false, &no_prefix));
+    let file_non_object: JsonT = h_hj("{\"items\":[\"s\"]}");
+    h_render_opt("pv_array_file_non_object ", sm_pv_array(&file_non_object,
+        "items", "array", Some(sm_s("PromptInput.FileAttachment")), false,
+        false, false, &no_prefix));
+    let form_ok: JsonT = h_hj("{\"items\":[{\"key\":\"k\",\"type\":\"string\"}]}");
+    h_render_opt("pv_array_form_ok ", sm_pv_array(&form_ok, "items", "array",
+        Some(sm_s("Form.Field")), false, false, false, &no_prefix));
+    let form_bad: JsonT = h_hj("{\"items\":[{\"key\":\"k\",\"type\":\"date\"}]}");
+    h_render_opt("pv_array_form_bad_type ", sm_pv_array(&form_bad, "items",
+        "array", Some(sm_s("Form.Field")), false, false, false, &no_prefix));
+    let form_missing: JsonT = h_hj("{\"items\":[{\"type\":\"string\"}]}");
+    h_render_opt("pv_array_form_missing_key ", sm_pv_array(&form_missing,
+        "items", "array", Some(sm_s("Form.Field")), false, false, false,
+        &no_prefix));
+    let perm_ok: JsonT = h_hj(
+        "{\"items\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"ask\"}]}");
+    h_render_opt("pv_array_perm_ok ", sm_pv_array(&perm_ok, "items", "array",
+        Some(sm_s("Permission.Rule")), false, false, false, &no_prefix));
+    let perm_missing_effect: JsonT = h_hj(
+        "{\"items\":[{\"action\":\"a\",\"resource\":\"r\"}]}");
+    h_render_opt("pv_array_perm_missing_effect ",
+        sm_pv_array(&perm_missing_effect, "items", "array",
+            Some(sm_s("Permission.Rule")), false, false, false, &no_prefix));
+    let perm_bad_effect: JsonT = h_hj(
+        "{\"items\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"maybe\"}]}");
+    h_render_opt("pv_array_perm_bad_effect ",
+        sm_pv_array(&perm_bad_effect, "items", "array",
+            Some(sm_s("Permission.Rule")), false, false, false, &no_prefix));
+    let perm_missing_action: JsonT = h_hj(
+        "{\"items\":[{\"resource\":\"r\",\"effect\":\"ask\"}]}");
+    h_render_opt("pv_array_perm_missing_action ",
+        sm_pv_array(&perm_missing_action, "items", "array",
+            Some(sm_s("Permission.Rule")), false, false, false, &no_prefix));
+    let strings_ok: JsonT = h_hj("{\"items\":[\"a\",\"b\"]}");
+    h_render_opt("pv_array_elem_string_ok ", sm_pv_array(&strings_ok,
+        "items", "array", None, true, false, false, &no_prefix));
+    let strings_bad: JsonT = h_hj("{\"items\":[\"a\",2]}");
+    h_render_opt("pv_array_elem_string_bad ", sm_pv_array(&strings_bad,
+        "items", "array", None, true, false, false, &no_prefix));
+    let object_bad: JsonT = h_hj("{\"items\":[1]}");
+    h_render_opt("pv_array_elem_object_bad ", sm_pv_array(&object_bad,
+        "items", "array", Some(sm_s("object")), false, false, false,
+        &no_prefix));
+    h_render_opt("pv_array_required_missing ", sm_pv_array(&p, "missing",
+        "array", None, false, true, false, &no_prefix));
+    h_render_opt("pv_array_optional_missing ", sm_pv_array(&p, "missing",
+        "array", None, false, false, false, &no_prefix));
+    h_render_opt("pv_array_null_ok ", sm_pv_array(&p, "z", "array", None,
+        false, false, true, &no_prefix));
+    h_render_opt("pv_array_not_array ", sm_pv_array(&p, "o", "array", None,
+        false, false, false, &no_prefix));
+    let record_ok: JsonT = h_hj("{\"env\":{\"A\":\"1\",\"B\":\"2\"}}");
+    h_render_opt("pv_record_ok ", sm_pv_record(&record_ok, "env", false));
+    let record_bad: JsonT = h_hj("{\"env\":{\"A\":1}}");
+    h_render_opt("pv_record_bad ", sm_pv_record(&record_bad, "env", false));
+    let record_weird: JsonT = h_hj("{\"env\":{\"a\\\"b\\nc\":1}}");
+    h_render_opt("pv_record_weird_key ",
+        sm_pv_record(&record_weird, "env", false));
+    h_render_opt("pv_record_required_missing ",
+        sm_pv_record(&p, "missing", true));
+    h_render_opt("pv_record_not_object ", sm_pv_record(&p, "a", false));
+    let model_ok: JsonT = h_hj("{\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_render_opt("pv_model_ok ", sm_pv_model(&model_ok, "model", false, false));
+    let model_missing_id: JsonT = h_hj("{\"model\":{\"providerID\":\"p\"}}");
+    h_render_opt("pv_model_missing_id ",
+        sm_pv_model(&model_missing_id, "model", false, false));
+    let model_missing_provider: JsonT = h_hj("{\"model\":{\"id\":\"m\"}}");
+    h_render_opt("pv_model_missing_provider ",
+        sm_pv_model(&model_missing_provider, "model", false, false));
+    let model_bad_variant: JsonT = h_hj(
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\",\"variant\":1}}");
+    h_render_opt("pv_model_bad_variant ",
+        sm_pv_model(&model_bad_variant, "model", false, false));
+    h_render_opt("pv_model_not_object ", sm_pv_model(&p, "s", false, false));
+    h_render_opt("pv_model_null_ok ", sm_pv_model(&p, "z", false, true));
+    h_render_opt("pv_model_required_missing ",
+        sm_pv_model(&p, "missing", true, false));
+    let location_ok: JsonT = h_hj("{\"loc\":{\"directory\":\"/tmp\"}}");
+    h_render_opt("pv_location_ok ",
+        sm_pv_location(&location_ok, "loc", false, false));
+    let location_missing: JsonT = h_hj("{\"loc\":{}}");
+    h_render_opt("pv_location_missing_dir ",
+        sm_pv_location(&location_missing, "loc", false, false));
+    h_render_opt("pv_location_not_object ",
+        sm_pv_location(&p, "s", false, false));
+    let delivery_ok: JsonT = h_hj("{\"delivery\":\"steer\"}");
+    h_render_opt("pv_delivery_req_ok ", sm_pv_delivery(&delivery_ok, true));
+    h_render_opt("pv_delivery_req_missing ", sm_pv_delivery(&p, true));
+    let delivery_null: JsonT = h_hj("{\"delivery\":null}");
+    h_render_opt("pv_delivery_opt_null ", sm_pv_delivery(&delivery_null, false));
+    let delivery_bad: JsonT = h_hj("{\"delivery\":\"later\"}");
+    h_render_opt("pv_delivery_opt_bad ", sm_pv_delivery(&delivery_bad, false));
+    let delivery_bad_type: JsonT = h_hj("{\"delivery\":1}");
+    h_render_opt("pv_delivery_opt_bad_type ",
+        sm_pv_delivery(&delivery_bad_type, false));
+}
+
+fn h_pvv(i: i64, operation: string, body: string) {
+    h_render_opt2(sm_cat3(sm_s("pv_validate"), sm_i64(i), sm_s(" ")),
+                  sm_pv_validate(sm_s(operation), sm_s(body)));
+}
+
+fn h_render_opt2(label: Str, r: Option<SmResponse>) {
+    match r {
+        Some(response) => { h_lab2(label, h_render_response(response)); },
+        None => { h_lab2(label, sm_s("none")); },
+    }
+}
+
+fn h_section_pv_validate() {
+    h_pvv(0, "generate.speech", "{}");
+    h_pvv(1, "generate.transcription", "{}");
+    h_pvv(2, "generate.text", "{}");
+    h_pvv(3, "generate.text", "{\"prompt\":1}");
+    h_pvv(4, "generate.text", "{\"prompt\":\"hi\",\"model\":null}");
+    h_pvv(5, "generate.text", "{\"prompt\":\"hi\",\"model\":\"x\"}");
+    h_pvv(6, "generate.textLegacy", "{\"prompt\":\"hi\"}");
+    h_pvv(7, "generate.image", "{\"prompt\":\"hi\"}");
+    h_pvv(8, "generate.image",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":1}");
+    h_pvv(9, "generate.image",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"images\":{},\"n\":\"x\"}");
+    h_pvv(10, "generate.image",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"n\":null}");
+    h_pvv(11, "generate.video.create",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"auto\"}");
+    h_pvv(12, "generate.video.create",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"16:9\"}");
+    h_pvv(13, "generate.video.create",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"1.5:1\"}");
+    h_pvv(14, "generate.video.create",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":1}");
+    h_pvv(15, "generate.decisions",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_pvv(16, "generate.decisions",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[]}");
+    h_pvv(17, "generate.decisions",
+        "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[],\"questions\":[]}");
+    h_pvv(18, "voice.session", "{}");
+    h_pvv(19, "voice.session", "{\"model\":\"m\"}");
+    h_pvv(20, "voice.session", "{\"model\":\"m\",\"transport\":\"x\"}");
+    h_pvv(21, "voice.session",
+        "{\"model\":\"m\",\"transport\":{\"type\":\"websocket\"}}");
+    h_pvv(22, "voice.session",
+        "{\"model\":\"m\",\"transport\":{\"type\":\"webrtc\"}}");
+    h_pvv(23, "voice.session",
+        "{\"model\":\"m\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\"}}");
+    h_pvv(24, "voice.session",
+        "{\"model\":\"m\",\"transport\":{\"type\":\"carrier\"}}");
+    h_pvv(25, "space.write", "{}");
+    h_pvv(26, "space.write", "{\"changes\":[1]}");
+    h_pvv(27, "space.write", "{\"changes\":[{}]}");
+    h_pvv(28, "space.sync", "{\"spaces\":[\"a\"]}");
+    h_pvv(29, "space.subscribe", "{\"spaces\":[]}");
+    h_pvv(30, "space.unsubscribe", "{\"stream\":\"s\",\"spaces\":[\"a\",1]}");
+    h_pvv(31, "space.reset", "not json");
+    h_pvv(32, "unknown.op", "not json");
+    h_pvv(33, "generate.text", "");
+    h_pvv(34, "generate.text", "[1]");
+    h_pvv(35, "generate.text", "{bad");
+}
+
+// ================= B. dispatch + default ops =================
+
+fn h_gen_direct(state: &SmState, operation: string, body: string) {
+    let params: Vec<SmPair> = h_no_params();
+    h_render_opt2(sm_cat3(sm_s("gen_direct_"), sm_s(format("{}", operation)), sm_s(" ")),
+        sm_generate_handler(state, sm_s(operation), sm_s(body), &params));
+}
+
+fn h_voice_direct(state: &SmState, label: string, body: string) {
+    h_render_opt(label,
+        sm_voice_handler(state, sm_s("voice.session"), sm_s(body)));
+}
+
+fn h_section_b(state: &SmState, log_printed: &Vec<i64>) {
+    h_call(state, "dispatch_unknown ", "unknown.op", "{}");
+    h_call(state, "dispatch_experimental_only ", "experimental.", "{}");
+    h_call(state, "dispatch_experimental_text ",
+           "experimental.generate.text", "{}");
+    h_call(state, "dispatch_generate_unknown ", "generate.unknown", "{}");
+    h_call(state, "dispatch_space_unknown ", "space.unknown", "{}");
+    h_call(state, "dispatch_voice_unknown ", "voice.unknown", "{}");
+    h_call(state, "dispatch_prefix_partial ",
+           "experimentalx.generate.text", "{}");
+    h_call(state, "gen_text_default_no_model ", "generate.text",
+           "{\"prompt\":\"hi\"}");
+    h_call(state, "gen_text_default_model ", "generate.text",
+           "{\"prompt\":\"hi\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_call(state, "gen_text_legacy_default ", "generate.textLegacy",
+           "{\"prompt\":\"hi\"}");
+    h_call(state, "gen_image_default ", "generate.image",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\"}");
+    h_call(state, "gen_image_bad_aspect ", "generate.image",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"wide\"}");
+    h_call(state, "gen_image_bad_file ", "generate.image",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"images\":[{\"data\":\"AA\",\"mime\":\"text/plain\"}]}");
+    h_call(state, "gen_image_good_file ", "generate.image",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"1.5:1\",\"images\":[{\"data\":\"AA\",\"mime\":\"image/png\"}]}");
+    h_call(state, "gen_decisions_default ", "generate.decisions",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[],\"questions\":[{\"name\":\"q1\"}]}");
+    h_call(state, "gen_decisions_no_name ", "generate.decisions",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[],\"questions\":[{}]}");
+    h_call(state, "gen_decisions_repeated ", "generate.decisions",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[],\"questions\":[{\"name\":\"q\"},{\"name\":\"q\"}]}");
+    h_call(state, "gen_decisions_empty ", "generate.decisions",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[],\"questions\":[]}");
+    h_call(state, "gen_speech_404 ", "generate.speech",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"text\":\"hi\"}");
+    h_call(state, "gen_transcription_404 ", "generate.transcription",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"audio\":{\"data\":\"AA\",\"mime\":\"audio/wav\"}}");
+    h_call(state, "gen_video_create_default ", "generate.video.create",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"auto\"}");
+    let vid_params: Vec<SmPair> = Vec::new();
+    vid_params.push(SmPair { k: sm_s("id"), v: sm_s("vid-9") });
+    h_call_params(state, "gen_video_get_default ", "generate.video.get", "",
+                  &vid_params);
+    h_call(state, "gen_video_get_no_param ", "generate.video.get", "");
+    h_call(state, "voice_models_default ", "voice.models", "");
+    h_call(state, "voice_session_default_unknown ", "voice.session",
+           "{\"model\":\"m1\",\"transport\":{\"type\":\"websocket\"}}");
+    h_gen_direct(state, "generate.image", "{\"prompt\":\"hi\"}");
+    h_gen_direct(state, "generate.image",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_gen_direct(state, "generate.decisions", "{\"prompt\":\"hi\"}");
+    h_gen_direct(state, "generate.transcription",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_gen_direct(state, "generate.transcription",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"audio\":{\"data\":\"AA\",\"mime\":\"audio/wav\"}}");
+    h_gen_direct(state, "generate.speech",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"text\":\"\"}");
+    h_gen_direct(state, "generate.speech",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"text\":\"hi\"}");
+    h_gen_direct(state, "generate.video.create",
+                 "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"hi\",\"aspect\":\"wide\"}");
+    h_gen_direct(state, "generate.text", "{\"model\":null}");
+    h_gen_direct(state, "generate.unknown", "{}");
+    h_voice_direct(state, "voice_direct_missing_both ", "{}");
+    h_voice_direct(state, "voice_direct_missing_transport ",
+                   "{\"model\":\"m\"}");
+    h_voice_direct(state, "voice_direct_bad_transport_type ",
+                   "{\"model\":\"m\",\"transport\":{\"type\":\"carrier\"}}");
+    h_drain_log(state, log_printed);
+}
+
+// ================= C. scripted generate =================
+
+fn h_section_c(state: &SmState, log_printed: &Vec<i64>) {
+    sm_configure_generate(state);
+    state.gen_queue.push(sm_outcome_text(sm_s("hello text")));
+    state.gen_queue.push(sm_outcome_error(sm_err_model_not_found(
+        sm_s("p"), sm_s("m"), sm_s("gone"))));
+    state.gen_queue.push(sm_outcome_json(h_hj("{\"url\":\"img\"}")));
+    state.gen_queue.push(sm_outcome_json(h_hj("{\"answers\":[1]}")));
+    state.gen_queue.push(sm_outcome_error(sm_err_provider(
+        sm_s("p"), sm_s("down"), sm_s("boom"), sm_some_i64(503),
+        sm_no_i64())));
+    state.gen_queue.push(sm_outcome_speech(sm_s("audio/wav"),
+                                           sm_s("RIFFdata")));
+    state.gen_queue.push(sm_outcome_json(h_hj("{\"id\":\"vid-1\"}")));
+    state.gen_queue.push(sm_outcome_json(
+        h_hj("{\"id\":\"vid-1\",\"status\":\"done\"}")));
+    h_call(state, "gen_text_ok ", "generate.text",
+           "{\"prompt\":\"hi\",\"model\":{\"id\":\"m\",\"providerID\":\"p\",\"variant\":\"v\"}}");
+    h_call(state, "gen_text_legacy_err ", "generate.textLegacy",
+           "{\"prompt\":\"again\"}");
+    h_call(state, "gen_image_ok ", "generate.image",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"draw\"}");
+    h_call(state, "gen_decisions_ok ", "generate.decisions",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"input\":[{\"x\":1}],\"questions\":[{\"name\":\"q\"}]}");
+    let params: Vec<SmPair> = h_no_params();
+    h_render_opt("gen_transcription_err ", sm_generate_handler(state,
+        sm_s("generate.transcription"),
+        sm_s("{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"audio\":{\"data\":\"AA\",\"mime\":\"audio/wav\"}}"),
+        &params));
+    h_render_opt("gen_speech_ok ", sm_generate_handler(state,
+        sm_s("generate.speech"),
+        sm_s("{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"text\":\"say\"}"),
+        &params));
+    h_call(state, "gen_video_create_ok ", "generate.video.create",
+           "{\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"prompt\":\"clip\"}");
+    let vid_params: Vec<SmPair> = Vec::new();
+    vid_params.push(SmPair { k: sm_s("id"), v: sm_s("vid-1") });
+    h_call_params(state, "gen_video_get_ok ", "generate.video.get", "",
+                  &vid_params);
+    h_call(state, "gen_text_queue_dry ", "generate.text",
+           "{\"prompt\":\"hi\"}");
+    let vid2_params: Vec<SmPair> = Vec::new();
+    vid2_params.push(SmPair { k: sm_s("id"), v: sm_s("vid-2") });
+    h_call_params(state, "gen_video_get_queue_dry ", "generate.video.get",
+                  "", &vid2_params);
+    h_drain_log(state, log_printed);
+}
+
+// ================= D. scripted voice =================
+
+fn h_engine_by_id(id: string) -> SmVoiceEngine {
+    let engines: Vec<SmVoiceEngine> = sm_voice_engines();
+    let i: i64 = 0;
+    while i < len(engines) {
+        if str_equal(engines[i].engine_id, sm_s(format("{}", id))) {
+            return engines[i];
+        };
+        i = i + 1;
+    }
+    return engines[0];
+}
+
+fn h_section_d(state: &SmState, log_printed: &Vec<i64>) {
+    let models: Vec<SmVoiceModel> = Vec::new();
+    models.push(SmVoiceModel {
+        model: sm_s("gpt-live"), name: sm_s("GPT Live"),
+        engine: h_engine_by_id("openai-live"), provider: sm_s("openai"),
+        transports: sm_str_vec1("webrtc"), available: false,
+    });
+    models.push(SmVoiceModel {
+        model: sm_s("realtime-1"), name: sm_s("Realtime One"),
+        engine: h_engine_by_id("openai-realtime"), provider: sm_s("openai"),
+        transports: sm_str_vec2("webrtc", "websocket"), available: true,
+    });
+    models.push(SmVoiceModel {
+        model: sm_s("xai-1"), name: sm_s("xAI One"),
+        engine: h_engine_by_id("xai-realtime"), provider: sm_s("xai"),
+        transports: sm_str_vec1("websocket"), available: true,
+    });
+    sm_configure_voice(state, models);
+    state.voice_queue.push(sm_outcome_json(
+        h_hj("{\"type\":\"websocket\",\"url\":\"wss://x\"}")));
+    state.voice_queue.push(sm_outcome_error(sm_err_unavailable(
+        sm_s("no key"), Some(sm_s("openai")))));
+    h_call(state, "voice_models_scripted ", "voice.models", "");
+    h_call(state, "voice_session_unknown ", "voice.session",
+           "{\"model\":\"nope\",\"transport\":{\"type\":\"websocket\"}}");
+    h_call(state, "voice_session_wrong_transport ", "voice.session",
+           "{\"model\":\"xai-1\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\"}}");
+    h_call(state, "voice_session_ws_ok ", "voice.session",
+           "{\"model\":\"realtime-1\",\"session\":{\"voice\":\"alloy\"},\"transport\":{\"type\":\"websocket\"}}");
+    h_call(state, "voice_session_webrtc_err ", "voice.session",
+           "{\"model\":\"gpt-live\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\"}}");
+    h_call(state, "voice_session_queue_dry_live ", "voice.session",
+           "{\"model\":\"gpt-live\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\"}}");
+    h_call(state, "voice_session_queue_dry_xai ", "voice.session",
+           "{\"model\":\"xai-1\",\"transport\":{\"type\":\"websocket\"}}");
+    h_voice_direct(state, "voice_direct_sdp_missing ",
+                   "{\"model\":\"realtime-1\",\"transport\":{\"type\":\"webrtc\"}}");
+    h_voice_direct(state, "voice_direct_bad_type ",
+                   "{\"model\":\"realtime-1\",\"transport\":{\"type\":\"carrier\"}}");
+    h_voice_direct(state, "voice_direct_no_type ",
+                   "{\"model\":\"realtime-1\",\"transport\":{}}");
+    h_drain_log(state, log_printed);
+}
+
+// ================= E. space =================
+
+fn h_render_page(label: string, page: SmPage) {
+    h_lab(label, sm_cat3(sm_s("used="), sm_i64(page.used),
+                         str_cat(sm_s(" "), jsonm_to_string(&page.page))));
+}
+
+fn h_parse_cursor(state: &SmState, cursor: string) {
+    let parsed: SmCursor = sm_space_parse_cursor(&state.space,
+                                                 sm_s(format("{}", cursor)));
+    if parsed.ok == false {
+        h_lab("parse_cursor ", sm_cat3(sm_s(format("{}", cursor)), sm_s("=none"), sm_s("")));
+    } else {
+        let head: Str = sm_s("-");
+        if parsed.has_head { head = sm_i64(parsed.head); };
+        h_lab("parse_cursor ", sm_cat4(sm_s(format("{}", cursor)), sm_s("="),
+              sm_i64(parsed.since), str_cat(sm_s(","), head)));
+    };
+}
+
+fn h_repeat_str(ch: string, n: i64) -> Str {
+    // Doubling construction: per-byte Vec push is quadratic
+    // in allocation under by-value Vec semantics.
+    let out: Str = sm_s("");
+    let chunk: Str = sm_s(ch);
+    let k: i64 = n;
+    while k > 0 {
+        if k % 2 == 1 { out = str_cat(out, chunk); };
+        k = k / 2;
+        if k > 0 { chunk = str_cat(chunk, chunk); };
+    }
+    return out;
+}
+
+fn h_many_changes(n: i64) -> Str {
+    let out: Str = sm_s("{\"changes\":[");
+    let i: i64 = 0;
+    while i < n {
+        if i > 0 { out = str_cat(out, sm_s(",")); };
+        out = sm_cat3(out, sm_s("{\"space\":\"many\",\"key\":\"k"),
+                      sm_cat3(sm_i64(i), sm_s("\",\"value\":\"v\"}"), sm_s("")));
+        i = i + 1;
+    }
+    return str_cat(out, sm_s("]}"));
+}
+
+fn h_many_spaces(n: i64) -> Str {
+    let out: Str = sm_s("{\"spaces\":[");
+    let i: i64 = 0;
+    while i < n {
+        if i > 0 { out = str_cat(out, sm_s(",")); };
+        out = sm_cat3(out, sm_s("{\"space\":\"s"),
+                      str_cat(sm_i64(i), sm_s("\"}")));
+        i = i + 1;
+    }
+    return str_cat(out, sm_s("]}"));
+}
+
+fn h_section_e(state: &SmState, out_printed: &Vec<i64>) {
+    sm_extension_open(state, sm_s("s1"));
+    state.space.listeners.push(sm_s("listener"));
+    h_call(state, "space_write1 ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k1\",\"value\":\"v1\"},{\"space\":\"a\",\"key\":\"k2\",\"value\":\"v2\"},{\"space\":\"b\",\"key\":\"k1\",\"value\":\"x\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_write_same_and_delete ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k1\",\"value\":\"v1\"},{\"space\":\"a\",\"key\":\"k2\",\"value\":null},{\"space\":\"a\",\"key\":\"k2\",\"value\":null},{\"space\":\"a\",\"key\":\"nope\",\"value\":null}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_sync_snapshot ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\"},{\"space\":\"b\"},{\"space\":\"empty\"}]}");
+    h_call(state, "space_sync_delta1 ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.1\"}]}");
+    h_call(state, "space_sync_delta0 ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.0\"}]}");
+    h_call(state, "space_sync_bad_epoch ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"other.1\"}]}");
+    h_call(state, "space_sync_future ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.99\"}]}");
+    h_call(state, "space_sync_snapshot_page ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.0.3\"}]}");
+    h_call(state, "space_sync_cursor_number ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":3}]}");
+    h_call(state, "space_sync_repeated ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\"},{\"space\":\"a\"}]}");
+    h_call(state, "space_sync_bad_name ", "space.sync",
+        "{\"spaces\":[{\"space\":\"bad name!\"}]}");
+    h_call(state, "space_sync_empty ", "space.sync", "{\"spaces\":[]}");
+    h_render_page("page_delta_limit1 ",
+        sm_space_page(&state.space, sm_s("a"), true, sm_s("epoch-1.0"), 1));
+    h_render_page("page_delta_limit0 ",
+        sm_space_page(&state.space, sm_s("a"), true, sm_s("epoch-1.0"), 0));
+    h_render_page("page_snapshot_limit1 ",
+        sm_space_page(&state.space, sm_s("a"), false, sm_s(""), 1));
+    h_render_page("page_snapshot_limit0 ",
+        sm_space_page(&state.space, sm_s("a"), false, sm_s(""), 0));
+    h_render_page("page_snapshot_cursor ",
+        sm_space_page(&state.space, sm_s("a"), true, sm_s("epoch-1.0.3"), 1));
+    h_parse_cursor(state, "epoch-1.0");
+    h_parse_cursor(state, "epoch-1.007");
+    h_parse_cursor(state, "epoch-1.1.2");
+    h_parse_cursor(state, "epoch-1.");
+    h_parse_cursor(state, "epoch-1.x");
+    h_parse_cursor(state, "epoch-1.1.2.3");
+    h_parse_cursor(state, "epoch-1");
+    h_parse_cursor(state, "epoch-2.1");
+    h_parse_cursor(state, "epoch-1.-1");
+    h_call(state, "space_subscribe_catchup ", "space.subscribe",
+        "{\"stream\":\"s1\",\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.2\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_write_live ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k3\",\"value\":\"v3\"},{\"space\":\"b\",\"key\":\"k2\",\"value\":\"y\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_unsubscribe ", "space.unsubscribe",
+        "{\"stream\":\"s1\",\"spaces\":[\"a\"]}");
+    h_call(state, "space_write_after_unsub ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k4\",\"value\":\"v4\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_subscribe_unknown_stream ", "space.subscribe",
+        "{\"stream\":\"ghost\",\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.0\"}]}");
+    h_call(state, "space_subscribe_bad_cursor ", "space.subscribe",
+        "{\"stream\":\"s1\",\"spaces\":[{\"space\":\"a\",\"cursor\":\"bogus\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_subscribe_repeated ", "space.subscribe",
+        "{\"stream\":\"s1\",\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.0\"},{\"space\":\"a\",\"cursor\":\"epoch-1.0\"}]}");
+    h_call(state, "space_unsubscribe_unknown ", "space.unsubscribe",
+        "{\"stream\":\"ghost\",\"spaces\":[\"a\"]}");
+    h_call(state, "space_unsubscribe_repeated ", "space.unsubscribe",
+        "{\"stream\":\"s1\",\"spaces\":[\"a\",\"a\"]}");
+    h_call(state, "space_unsubscribe_bad_name ", "space.unsubscribe",
+        "{\"stream\":\"s1\",\"spaces\":[\"bad name\"]}");
+    h_call(state, "space_subscribe_empty ", "space.subscribe",
+        "{\"stream\":\"s1\",\"spaces\":[]}");
+    h_call(state, "space_write_empty ", "space.write", "{\"changes\":[]}");
+    h_call(state, "space_write_bad_value ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k\",\"value\":1}]}");
+    h_call(state, "space_write_missing_key ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"value\":\"v\"}]}");
+    h_call(state, "space_write_bad_space ", "space.write",
+        "{\"changes\":[{\"space\":\"bad name\",\"key\":\"k\",\"value\":\"v\"}]}");
+    h_call(state, "space_write_empty_key ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"\",\"value\":\"v\"}]}");
+    h_call_str(state, "space_write_long_key ", "space.write",
+        sm_cat3(sm_s("{\"changes\":[{\"space\":\"a\",\"key\":\""),
+                h_repeat_str("k", 1025),
+                sm_s("\",\"value\":\"v\"}]}")));
+    h_call_str(state, "space_write_long_space ", "space.write",
+        sm_cat3(sm_s("{\"changes\":[{\"space\":\""),
+                h_repeat_str("s", 129),
+                sm_s("\",\"key\":\"k\",\"value\":\"v\"}]}")));
+    h_call_str(state, "space_write_too_many ", "space.write",
+               h_many_changes(1025));
+    h_call_str(state, "space_write_value_too_big ", "space.write",
+        sm_cat3(sm_s("{\"changes\":[{\"space\":\"huge\",\"key\":\"k\",\"value\":\""),
+                h_repeat_str("x", 1048577), sm_s("\"}]}")));
+    h_call_str(state, "space_write_value_exact_1mib ", "space.write",
+        sm_cat3(sm_s("{\"changes\":[{\"space\":\"huge\",\"key\":\"k\",\"value\":\""),
+                h_repeat_str("x", 1048576), sm_s("\"}]}")));
+    h_drain_out_count(state, out_printed, "out_after_huge ");
+    h_call_str(state, "space_sync_too_many ", "space.sync",
+               h_many_spaces(101));
+    let changes: Vec<SmChange> = Vec::new();
+    changes.push(SmChange { space: sm_s("b"), key: sm_s("k9"),
+                            has_value: true, value: sm_s("1") });
+    changes.push(SmChange { space: sm_s("a"), key: sm_s("k9"),
+                            has_value: true, value: sm_s("2") });
+    changes.push(SmChange { space: sm_s("b"), key: sm_s("k10"),
+                            has_value: true, value: sm_s("3") });
+    changes.push(SmChange { space: sm_s("c"), key: sm_s("gone"),
+                            has_value: false, value: sm_s("") });
+    let heads: Vec<SmWriteHead> = sm_space_write(&state.space, &changes);
+    let heads_text: Str = sm_s("");
+    let hi: i64 = 0;
+    while hi < len(heads) {
+        if hi > 0 { heads_text = str_cat(heads_text, sm_s(";")); };
+        heads_text = sm_cat4(heads_text, heads[hi].space, sm_s("="),
+            sm_cat3(sm_i64(heads[hi].revision), sm_s("@"), heads[hi].cursor));
+        hi = hi + 1;
+    }
+    h_lab("space_write_heads ", heads_text);
+    h_drain_out(state, out_printed);
+    state.space.epoch_queue.push(sm_s("epoch-2"));
+    state.space.epoch_queue.push(sm_s("epoch-3"));
+    h_call(state, "space_reset ", "space.reset", "");
+    h_call(state, "space_sync_after_reset_old_cursor ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\",\"cursor\":\"epoch-1.0\"}]}");
+    h_call(state, "space_write_after_reset ", "space.write",
+        "{\"changes\":[{\"space\":\"a\",\"key\":\"k5\",\"value\":\"v5\"}]}");
+    h_drain_out(state, out_printed);
+    h_call(state, "space_reset2 ", "experimental.space.reset", "");
+    h_call(state, "space_sync_epoch3 ", "space.sync",
+        "{\"spaces\":[{\"space\":\"a\"}]}");
+}
+
+// ================= F. DB attach / persistence =================
+
+fn h_db_row4(c0: Option<Str>, c1: Option<Str>, c2: Option<Str>,
+             c3: Option<Str>) -> SmDbRow {
+    return sm_db_row(c0, c1, c2, c3);
+}
+
+fn h_section_f() {
+    let db_state: SmState = sm_make_state(sm_s("epoch-9"), 1700000000000);
+    db_state.space.event_seq[0] = 100;
+    let floor_rows: Vec<SmDbRow> = Vec::new();
+    floor_rows.push(h_db_row4(Some(sm_s("floor:sp1")), Some(sm_s("7")),
+                              None, None));
+    floor_rows.push(h_db_row4(Some(sm_s("floor:sp2")), Some(sm_s("abc")),
+                              None, None));
+    floor_rows.push(h_db_row4(Some(sm_s("other")), Some(sm_s("3")),
+                              None, None));
+    floor_rows.push(h_db_row4(Some(sm_s("floor:")), Some(sm_s("3")),
+                              None, None));
+    floor_rows.push(h_db_row4(Some(sm_s("floor:sp3")), None, None, None));
+    floor_rows.push(h_db_row4(None, Some(sm_s("1")), None, None));
+    let data_rows: Vec<SmDbRow> = Vec::new();
+    data_rows.push(h_db_row4(Some(sm_s("sp1")), Some(sm_s("k1")),
+                             Some(sm_s("v1")), Some(sm_s("5"))));
+    data_rows.push(h_db_row4(Some(sm_s("sp1")), Some(sm_s("k2")), None,
+                             Some(sm_s("9"))));
+    data_rows.push(h_db_row4(Some(sm_s("sp2")), Some(sm_s("k")),
+                             Some(sm_s("x")), Some(sm_s("3"))));
+    data_rows.push(h_db_row4(Some(sm_s("sp1")), Some(sm_s("bad")),
+                             Some(sm_s("v")), Some(sm_s("zz"))));
+    data_rows.push(h_db_row4(None, Some(sm_s("k")), Some(sm_s("v")),
+                             Some(sm_s("1"))));
+    data_rows.push(h_db_row4(Some(sm_s("sp1")), Some(sm_s("k3")),
+                             Some(sm_s("v3")), None));
+    let host: SmDbHost = SmDbHost {
+        exec_ok: true,
+        epoch_query_ok: true,
+        epoch_row_has: true,
+        epoch_row: h_db_row4(Some(sm_s("stored-epoch")), None, None, None),
+        floor_query_ok: true,
+        floor_rows: floor_rows,
+        data_query_ok: true,
+        data_rows: data_rows,
+    };
+    sm_attach_db(&db_state, host);
+    let printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_db(&db_state, &printed);
+    h_lab("db_epoch ", db_state.space.epoch[0]);
+    h_lab("db_floor_sp1 ",
+          sm_i64(sm_space_floor(&db_state.space, sm_s("sp1"))));
+    h_lab("db_head_sp1 ",
+          sm_i64(sm_space_head(&db_state.space, sm_s("sp1"))));
+    h_call(&db_state, "db_sync_snapshot ", "space.sync",
+           "{\"spaces\":[{\"space\":\"sp1\"}]}");
+    h_call(&db_state, "db_sync_below_floor ", "space.sync",
+           "{\"spaces\":[{\"space\":\"sp1\",\"cursor\":\"stored-epoch.6\"}]}");
+    h_call(&db_state, "db_sync_delta_floor ", "space.sync",
+           "{\"spaces\":[{\"space\":\"sp1\",\"cursor\":\"stored-epoch.7\"}]}");
+    h_call(&db_state, "db_sync_delta_head ", "space.sync",
+           "{\"spaces\":[{\"space\":\"sp1\",\"cursor\":\"stored-epoch.9\"}]}");
+    sm_extension_open(&db_state, sm_s("ds"));
+    db_state.space.listeners.push(sm_s("dlistener"));
+    h_call(&db_state, "db_subscribe ", "space.subscribe",
+           "{\"stream\":\"ds\",\"spaces\":[{\"space\":\"sp1\",\"cursor\":\"stored-epoch.9\"}]}");
+    h_call(&db_state, "db_write ", "space.write",
+           "{\"changes\":[{\"space\":\"sp1\",\"key\":\"k4\",\"value\":\"v4\"},{\"space\":\"sp1\",\"key\":\"k1\",\"value\":null}]}");
+    let out_printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_out(&db_state, &out_printed);
+    h_drain_db(&db_state, &printed);
+    // attach with every read failing
+    let fail_state: SmState = sm_make_state(sm_s("epoch-9b"), 1700000000000);
+    fail_state.space.event_seq[0] = 200;
+    fail_state.space.epoch_queue.push(sm_s("epoch-10b"));
+    let fail_host: SmDbHost = SmDbHost {
+        exec_ok: false,
+        epoch_query_ok: false,
+        epoch_row_has: false,
+        epoch_row: h_db_row4(None, None, None, None),
+        floor_query_ok: false,
+        floor_rows: Vec::new(),
+        data_query_ok: false,
+        data_rows: Vec::new(),
+    };
+    sm_attach_db(&fail_state, fail_host);
+    let fail_printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_db(&fail_state, &fail_printed);
+    h_lab("db_fail_epoch ", fail_state.space.epoch[0]);
+    h_call(&fail_state, "db_fail_write ", "space.write",
+           "{\"changes\":[{\"space\":\"sp\",\"key\":\"k\",\"value\":\"v\"}]}");
+    h_call(&fail_state, "db_fail_reset ", "space.reset", "");
+    h_drain_db(&fail_state, &fail_printed);
+    h_call(&fail_state, "db_fail_sync ", "space.sync",
+           "{\"spaces\":[{\"space\":\"sp\"}]}");
+    // purge past the tombstone limit, seeded directly
+    let i: i64 = 1;
+    while i <= 10002 {
+        fail_state.space.rows.push(SmRow {
+            space: sm_s("p"),
+            key: str_cat(sm_s("k"), sm_i64(i)),
+            has_value: false,
+            value: sm_s(""),
+            revision: i,
+        });
+        i = i + 1;
+    }
+    sm_space_purge(&fail_state.space, sm_s("p"));
+    h_lab("purge_floor ",
+          sm_i64(sm_space_floor(&fail_state.space, sm_s("p"))));
+    let remaining: i64 = 0;
+    let j: i64 = 0;
+    while j < len(fail_state.space.rows) {
+        if fail_state.space.rows[j].revision >= 0
+            && str_equal(fail_state.space.rows[j].space, sm_s("p")) {
+            remaining = remaining + 1;
+        };
+        j = j + 1;
+    }
+    h_lab("purge_remaining ", sm_i64(remaining));
+    h_drain_db(&fail_state, &fail_printed);
+    // epoch query answers no row
+    let none_state: SmState = sm_make_state(sm_s("epoch-9c"), 1700000000000);
+    let none_host: SmDbHost = SmDbHost {
+        exec_ok: true,
+        epoch_query_ok: true,
+        epoch_row_has: false,
+        epoch_row: h_db_row4(None, None, None, None),
+        floor_query_ok: true,
+        floor_rows: Vec::new(),
+        data_query_ok: true,
+        data_rows: Vec::new(),
+    };
+    sm_attach_db(&none_state, none_host);
+    let none_printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_db(&none_state, &none_printed);
+    h_lab("db_none_epoch ", none_state.space.epoch[0]);
+}
+
+// ================= G. configure / default_handler =================
+
+fn h_section_g() {
+    let state: SmState = sm_make_state(sm_s("epoch-d"), 1700000000000);
+    let host: SmDbHost = SmDbHost {
+        exec_ok: true,
+        epoch_query_ok: true,
+        epoch_row_has: false,
+        epoch_row: h_db_row4(None, None, None, None),
+        floor_query_ok: true,
+        floor_rows: Vec::new(),
+        data_query_ok: true,
+        data_rows: Vec::new(),
+    };
+    sm_attach_db(&state, host);
+    sm_configure_generate(&state);
+    let models: Vec<SmVoiceModel> = Vec::new();
+    sm_configure_voice(&state, models);
+    state.gen_queue.push(sm_outcome_text(sm_s("default text")));
+    let printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_db(&state, &printed);
+    h_call(&state, "default_gen_text ", "generate.text",
+           "{\"prompt\":\"hi\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}");
+    h_call(&state, "default_space_write ", "space.write",
+           "{\"changes\":[{\"space\":\"a\",\"key\":\"k\",\"value\":\"v\"}]}");
+    h_call(&state, "default_space_sync ", "experimental.space.sync",
+           "{\"spaces\":[{\"space\":\"a\"}]}");
+    h_call(&state, "default_voice_models ", "voice.models", "");
+    let log_printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_log(&state, &log_printed);
+    h_drain_db(&state, &printed);
+}
+
+// ================= H. sync/subscribe budget =================
+
+fn h_page_summary(label: string, pages: &Vec<JsonT>) {
+    let out: Str = str_cat(sm_i64(len(pages)), sm_s(":"));
+    let i: i64 = 0;
+    while i < len(pages) {
+        if i > 0 { out = str_cat(out, sm_s(";")); };
+        let entries: i64 = 0 - 1;
+        match json_find(sm_s("entries"), &pages[i]) {
+            Some(v) => {
+                match v {
+                    JsonT::JArray(items) => { entries = len(items); },
+                    _ => {},
+                }
+            },
+            None => {},
+        }
+        let revision: Str = sm_s("?");
+        match json_find(sm_s("revision"), &pages[i]) {
+            Some(v) => {
+                match v {
+                    JsonT::JNumber(n) => { revision = n; },
+                    _ => {},
+                }
+            },
+            None => {},
+        }
+        let next: Str = sm_s("-");
+        match json_find(sm_s("next"), &pages[i]) {
+            Some(v) => {
+                match v {
+                    JsonT::JString(s) => { next = s; },
+                    _ => {},
+                }
+            },
+            None => {},
+        }
+        out = sm_cat4(out, sm_s("rev="), revision,
+            sm_cat4(sm_s(" entries="), sm_i64(entries), sm_s(" next="), next));
+        i = i + 1;
+    }
+    h_lab(label, out);
+}
+
+fn h_sync_req(space: string, has_cursor: bool, cursor: string)
+    -> SmSyncRequest {
+    return SmSyncRequest {
+        space: sm_s(space), has_cursor: has_cursor, cursor: sm_s(cursor),
+    };
+}
+
+fn h_section_h() {
+    let big: SmState = sm_make_state(sm_s("epoch-big"), 1700000000000);
+    let changes: Vec<SmChange> = Vec::new();
+    let i: i64 = 0;
+    while i < 501 {
+        let key: Str = sm_i64(i);
+        let padded: Str = key;
+        while padded.len < 3 { padded = str_cat(sm_s("0"), padded); }
+        changes.push(SmChange {
+            space: sm_s("big"), key: str_cat(sm_s("k"), padded),
+            has_value: true, value: sm_s("v"),
+        });
+        i = i + 1;
+    }
+    let heads: Vec<SmWriteHead> = sm_space_write(&big.space, &changes);
+    let heads_text: Str = sm_s("");
+    let hi: i64 = 0;
+    while hi < len(heads) {
+        if hi > 0 { heads_text = str_cat(heads_text, sm_s(";")); };
+        heads_text = sm_cat4(heads_text, heads[hi].space, sm_s("="),
+            sm_cat3(sm_i64(heads[hi].revision), sm_s("@"), heads[hi].cursor));
+        hi = hi + 1;
+    }
+    h_lab("big_heads ", heads_text);
+    let req1: Vec<SmSyncRequest> = Vec::new();
+    req1.push(h_sync_req("big", false, ""));
+    req1.push(h_sync_req("other", false, ""));
+    let pages1: Vec<JsonT> = sm_space_sync(&big.space, &req1);
+    h_page_summary("big_sync_budget ", &pages1);
+    let req2: Vec<SmSyncRequest> = Vec::new();
+    req2.push(h_sync_req("other", false, ""));
+    req2.push(h_sync_req("big", false, ""));
+    let pages2: Vec<JsonT> = sm_space_sync(&big.space, &req2);
+    h_page_summary("big_sync_budget_other_first ", &pages2);
+    let req3: Vec<SmSyncRequest> = Vec::new();
+    req3.push(h_sync_req("big", true, "epoch-big.500"));
+    let pages3: Vec<JsonT> = sm_space_sync(&big.space, &req3);
+    h_page_summary("big_sync_delta ", &pages3);
+    sm_extension_open(&big, sm_s("bs"));
+    let sub1: Vec<SmSyncRequest> = Vec::new();
+    sub1.push(h_sync_req("big", true, "epoch-big.0"));
+    h_lab("big_subscribe_over_budget ",
+          h_bool(sm_space_subscribe(&big.space, sm_s("bs"), &sub1)));
+    let out_printed: Vec<i64> = sm_cell_i64(0);
+    h_drain_out(&big, &out_printed);
+    let sub2: Vec<SmSyncRequest> = Vec::new();
+    sub2.push(h_sync_req("big", true, "epoch-big.1"));
+    h_lab("big_subscribe_exact_budget ",
+          h_bool(sm_space_subscribe(&big.space, sm_s("bs"), &sub2)));
+    h_drain_out_count(&big, &out_printed, "big_subscribe_events ");
+    let unsub: Vec<Str> = sm_str_vec1("big");
+    h_lab("big_unsubscribe ",
+          h_bool(sm_space_unsubscribe(&big.space, sm_s("bs"), &unsub)));
+    h_lab("big_subscribe_unknown ",
+          h_bool(sm_space_subscribe(&big.space, sm_s("ghost"), &sub1)));
+    sm_space_detach(&big.space, sm_s("bs"));
+    h_lab("big_subscribe_after_detach ",
+          h_bool(sm_space_subscribe(&big.space, sm_s("bs"), &sub1)));
+    h_drain_out_count(&big, &out_printed, "big_final_out ");
+    h_lab("done ", sm_s("server_media"));
+}
+
+fn main() -> i32 {
+    h_section_a();
+    h_section_pv();
+    h_section_pv_validate();
+    let state: SmState = sm_make_state(sm_s("epoch-1"), 1700000000000);
+    let log_printed: Vec<i64> = sm_cell_i64(0);
+    let out_printed: Vec<i64> = sm_cell_i64(0);
+    h_section_b(&state, &log_printed);
+    h_section_c(&state, &log_printed);
+    h_section_d(&state, &log_printed);
+    h_section_e(&state, &out_printed);
+    h_section_f();
+    h_section_g();
+    h_section_h();
+    return 0;
+}

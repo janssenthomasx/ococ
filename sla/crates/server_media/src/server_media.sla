@@ -1,0 +1,3653 @@
+// server_media.sla -- SLA port of lib/server_media.ml
+// (1597 lines, baseline f1f1dd2): media routes generate /
+// voice / space. Space is a real store (rows, revisions,
+// tombstones, epoch, sync pages, subscribe catch-up + live
+// delivery); generate/voice handler layers own payload
+// validation, model-ref checks, error mapping and envelopes;
+// pv_validate is the payload schema decode table.
+//
+// Representation mappings:
+//   - OCaml string -> Str (str_util); Json.t -> JsonT (json
+//     crate, jsonm_parse / jsonm_to_string faces); lists ->
+//     Vec, order preserved; Hashtbl -> Vec of entries (lookup
+//     by scan). Stream delivery in the OCaml folds a Hashtbl
+//     (order unspecified); here streams deliver in attach
+//     order, listeners in registration order, each target's
+//     events in revision order as in the original.
+//   - Mutable records / refs -> Vec cells inside SmState /
+//     SmSpaceState, mutated in place through & borrows.
+//   - Http_server.request/response -> SmRequest/SmResponse
+//     (only body is read; json_response/trim ported exactly).
+//   - Protocol.route -> operation Str; Protocol.error_status
+//     table ported in full below.
+//
+// Host faces (two-phase, never fabricated):
+//   - Generate ops / voice ops (runner/catalog/credentials
+//     seam): default mode answers with the original
+//     unavailable wording (unavailable_ops /
+//     unavailable_voice_ops ported); scripted mode pops
+//     SmOpOutcome values the host queued and appends every
+//     call to state.call_log for the host to observe.
+//   - Sqlite_store: sm_space_attach_db takes an SmDbHost
+//     (exec result + scripted query rows); every SQL script
+//     the port would exec is built byte-exactly (sql_text
+//     hex CAST ported) and appended to state.space.db_scripts
+//     for the host to run. No script is executed here.
+//   - Clock / randomness / ids injected: epoch is a
+//     make_state parameter (random_uuid in the original),
+//     space.reset pops state.space.epoch_queue, event
+//     "created" is state.space.now_ms, event ids are
+//     evt_<seq> from state.space.event_seq (the original
+//     Message.Identifier.ascending).
+//   - Event stream send / listeners: deliveries append to
+//     state.space.outbox (target + event JsonT) in delivery
+//     order instead of invoking callbacks.
+//   - No global default_state: hosts own an SmState value.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---------- small helpers ----------
+
+fn sm_s(s: string) -> Str { return str_from_string(s); }
+fn sm_i64(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn sm_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn sm_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn sm_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Http_server.trim: spaces/tabs off the front, spaces/tabs/CR
+// off the back (note: no \n, asymmetric exactly as original).
+fn sm_http_trim(s: Str) -> Str {
+    let len: u64 = s.len;
+    let a: u64 = 0;
+    while a < len && (str_byte(s, a) == 32 || str_byte(s, a) == 9) {
+        a = a + 1;
+    }
+    let b: u64 = len;
+    while b > 0 && (str_byte(s, b - 1) == 32 || str_byte(s, b - 1) == 9
+                    || str_byte(s, b - 1) == 13) {
+        b = b - 1;
+    }
+    if b <= a { return sm_s(""); };
+    return str_sub(s, a, b - a);
+}
+
+fn sm_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sm_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn sm_all_digits(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// int_of_string_opt for the shapes this module feeds it
+// (floor / revision reload): optional sign, decimal digits,
+// 63-bit OCaml int range; None otherwise. (OCaml also
+// accepts 0x/underscores; stored values never carry them,
+// but accept plain decimal only -- documented narrowing.)
+struct SmOptI64 { has: bool, value: i64 }
+
+fn sm_no_i64() -> SmOptI64 { return SmOptI64 { has: false, value: 0 }; }
+fn sm_some_i64(v: i64) -> SmOptI64 { return SmOptI64 { has: true, value: v }; }
+
+fn sm_int_of_string_opt(s: Str) -> SmOptI64 {
+    if s.len == 0 { return sm_no_i64(); };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let b0: i64 = str_byte(s, 0);
+    if b0 == 45 { neg = true; i = 1; }
+    else if b0 == 43 { i = 1; };
+    if i >= s.len { return sm_no_i64(); };
+    let acc: i64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 48 || b > 57 { return sm_no_i64(); };
+        // OCaml int is 63-bit: magnitude limit 2^62-1 / 2^62.
+        if acc > 461168601842738790 { return sm_no_i64(); };
+        acc = acc * 10 + (b - 48);
+        if acc < 0 { return sm_no_i64(); };
+        i = i + 1;
+    }
+    if neg { return sm_some_i64(0 - acc); };
+    return sm_some_i64(acc);
+}
+
+// Cursor revision digits (int_of_string in the original,
+// which raises on overflow; here saturating at 2^62 --
+// documented deviation, unreachable for real cursors).
+fn sm_digits_value(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let d: i64 = str_byte(s, i) - 48;
+        if acc > 461168601842738790 { return 4611686018427387904; };
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn sm_repeated(names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        let j: i64 = i + 1;
+        while j < len(names) {
+            if str_equal(names[i], names[j]) { return true; };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- JSON construction helpers ----------
+
+fn sm_js(s: Str) -> JsonT { return JsonT::JString(s); }
+fn sm_jn(n: i64) -> JsonT { return JsonT::JNumber(sm_i64(n)); }
+fn sm_jf(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: sm_s(key), value: value };
+}
+fn sm_jo(fields: Vec<JsonTField>) -> JsonT { return JsonT::JObject(fields); }
+
+
+// Compact JSON printing identical to jsonm_to_string, but
+// built with str_cat over unescaped runs: jsonm_to_string
+// whose printer threads a Vec<u8> by value per byte, deep-copying
+// the buffer at every byte and exhausts the heap arena on
+// a 1 MiB string value.
+fn sm_hex_lower_digit(n: i64) -> Str {
+    if n < 10 { return sm_i64(n); };
+    if n == 10 { return sm_s("a"); };
+    if n == 11 { return sm_s("b"); };
+    if n == 12 { return sm_s("c"); };
+    if n == 13 { return sm_s("d"); };
+    if n == 14 { return sm_s("e"); };
+    return sm_s("f");
+}
+
+fn sm_escape_seq(c: i64) -> Str {
+    if c == 34 { return sm_s("\\\""); };
+    if c == 92 { return sm_s("\\\\"); };
+    if c == 10 { return sm_s("\\n"); };
+    if c == 13 { return sm_s("\\r"); };
+    if c == 9 { return sm_s("\\t"); };
+    if c == 8 { return sm_s("\\b"); };
+    if c == 12 { return sm_s("\\f"); };
+    return sm_cat4(sm_s("\\u00"), sm_hex_lower_digit(c >> 4),
+                   sm_hex_lower_digit(c & 15), sm_s(""));
+}
+
+fn sm_json_string_text(s: Str) -> Str {
+    let out: Str = sm_s("\"");
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 || c == 92 || c < 32 {
+            if i > start {
+                out = str_cat(out, str_sub(s, start, i - start));
+            };
+            out = str_cat(out, sm_escape_seq(c));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    if s.len > start {
+        out = str_cat(out, str_sub(s, start, s.len - start));
+    };
+    return str_cat(out, sm_s("\""));
+}
+
+fn sm_json_array_text(items: &Vec<JsonT>) -> Str {
+    let out: Str = sm_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sm_s(",")); };
+        out = str_cat(out, sm_json_text(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, sm_s("]"));
+}
+
+fn sm_json_object_text(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = sm_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, sm_s(",")); };
+        out = str_cat(out, sm_json_string_text(fields[i].key));
+        out = str_cat(out, sm_s(":"));
+        out = str_cat(out, sm_json_text(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, sm_s("}"));
+}
+
+fn sm_json_text(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { sm_s("null") },
+        JsonT::JBool(b) => {
+            if b { sm_s("true") } else { sm_s("false") }
+        },
+        JsonT::JNumber(raw) => { raw },
+        JsonT::JString(s) => { sm_json_string_text(s) },
+        JsonT::JArray(items) => { sm_json_array_text(&items) },
+        JsonT::JObject(fields) => { sm_json_object_text(&fields) },
+    };
+}
+
+fn sm_string_field(payload: &JsonT, name: string) -> Option<Str> {
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// ---------- envelopes / errors ----------
+
+struct SmPair { k: Str, v: Str }
+
+struct SmResponse {
+    status: i64,
+    headers: Vec<SmPair>,
+    body: Str,
+}
+
+fn sm_json_response(status: i64, value: JsonT) -> SmResponse {
+    let headers: Vec<SmPair> = Vec::new();
+    headers.push(SmPair { k: sm_s("content-type"), v: sm_s("application/json") });
+    return SmResponse {
+        status: status,
+        headers: headers,
+        body: sm_json_text(&value),
+    };
+}
+
+fn sm_data(value: JsonT) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("data", value));
+    return sm_json_response(200, sm_jo(fields));
+}
+
+// sm_data for a value already printed as JSON text: the
+// body is exactly the printed single-field object.
+fn sm_data_text(value_text: Str) -> SmResponse {
+    let headers: Vec<SmPair> = Vec::new();
+    headers.push(SmPair { k: sm_s("content-type"), v: sm_s("application/json") });
+    return SmResponse {
+        status: 200,
+        headers: headers,
+        body: sm_cat3(sm_s("{\"data\":"), value_text, sm_s("}")),
+    };
+}
+
+fn sm_data_transport_text(value_text: Str) -> SmResponse {
+    let headers: Vec<SmPair> = Vec::new();
+    headers.push(SmPair { k: sm_s("content-type"), v: sm_s("application/json") });
+    return SmResponse {
+        status: 200,
+        headers: headers,
+        body: sm_cat3(sm_s("{\"data\":{\"transport\":"), value_text,
+                      sm_s("}}")),
+    };
+}
+
+fn sm_no_content() -> SmResponse {
+    return SmResponse { status: 204, headers: Vec::new(), body: sm_s("") };
+}
+
+// Protocol.error_status table (lib/protocol.ml errors list).
+// Direct comparisons instead of building a Vec table per call:
+// the table form inlined into sm_error at 8785 instructions,
+// over the 5000 fn-size limit.
+fn sm_error_status_a(tag: Str) -> SmOptI64 {
+    if str_equal(tag, sm_s("LocationNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("InvalidRequestError")) { return sm_some_i64(400); };
+    if str_equal(tag, sm_s("RpcError")) { return sm_some_i64(400); };
+    if str_equal(tag, sm_s("RpcInternalError")) { return sm_some_i64(500); };
+    if str_equal(tag, sm_s("UnauthorizedError")) { return sm_some_i64(401); };
+    if str_equal(tag, sm_s("ConflictError")) { return sm_some_i64(409); };
+    if str_equal(tag, sm_s("SessionBusyError")) { return sm_some_i64(409); };
+    if str_equal(tag, sm_s("ServiceUnavailableError")) { return sm_some_i64(503); };
+    if str_equal(tag, sm_s("UnknownError")) { return sm_some_i64(500); };
+    if str_equal(tag, sm_s("ProviderNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("IntegrationNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("IntegrationAttemptNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("IntegrationMethodNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("ProjectNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("FileNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("PluginNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("AgentNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("SessionNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("MessageNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("SkillNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("SkillLoadError")) { return sm_some_i64(502); };
+    if str_equal(tag, sm_s("McpServerNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("CommandNotFoundError")) { return sm_some_i64(404); };
+    return sm_no_i64();
+}
+
+fn sm_error_status_b(tag: Str) -> SmOptI64 {
+    if str_equal(tag, sm_s("CommandExecutionError")) { return sm_some_i64(500); };
+    if str_equal(tag, sm_s("InvalidCursorError")) { return sm_some_i64(400); };
+    if str_equal(tag, sm_s("PermissionNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("PermissionSavedNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("FormNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("FormAlreadySettledError")) { return sm_some_i64(409); };
+    if str_equal(tag, sm_s("FormInvalidAnswerError")) { return sm_some_i64(400); };
+    if str_equal(tag, sm_s("ForbiddenError")) { return sm_some_i64(403); };
+    if str_equal(tag, sm_s("PtyNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("PtyFeatureUnsupportedError")) { return sm_some_i64(501); };
+    if str_equal(tag, sm_s("ShellNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("ModelNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("UnsupportedModelError")) { return sm_some_i64(422); };
+    if str_equal(tag, sm_s("ProviderRequestError")) { return sm_some_i64(502); };
+    if str_equal(tag, sm_s("AutomationNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("VideoNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("BlobNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("ArtifactNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("MachineNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("PushDeviceNotFoundError")) { return sm_some_i64(404); };
+    if str_equal(tag, sm_s("WorktreeError")) { return sm_some_i64(400); };
+    if str_equal(tag, sm_s("VcsInitNotSupportedError")) { return sm_some_i64(501); };
+    return sm_no_i64();
+}
+
+fn sm_error_status(tag: Str) -> SmOptI64 {
+    let found: SmOptI64 = sm_error_status_a(tag);
+    if found.has { return found; };
+    return sm_error_status_b(tag);
+}
+
+// TaggedError encode order: protocol/errors.ts field order.
+// Split into push helpers: the JsonTField clone glue at each
+// push site inlined into one sm_error body at 8785
+// instructions, over the 5000 fn-size limit.
+fn sm_push_all_fields(ordered: &Vec<JsonTField>, fields: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(fields) { ordered.push(fields[i]); i = i + 1; }
+}
+
+fn sm_push_type_fields(ordered: &Vec<JsonTField>, fields: &Vec<JsonTField>,
+                       want_type: bool) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sm_s("type")) == want_type {
+            ordered.push(fields[i]);
+        };
+        i = i + 1;
+    }
+}
+
+fn sm_error_ordered(tag: Str, fields: &Vec<JsonTField>, message: Str)
+        -> Vec<JsonTField> {
+    let ordered: Vec<JsonTField> = Vec::new();
+    ordered.push(sm_jf("_tag", sm_js(tag)));
+    let message_first: bool =
+        str_equal(tag, sm_s("InvalidRequestError"))
+        || str_equal(tag, sm_s("ConflictError"))
+        || str_equal(tag, sm_s("ServiceUnavailableError"))
+        || str_equal(tag, sm_s("UnknownError"));
+    let rpc: bool =
+        str_equal(tag, sm_s("RpcError"))
+        || str_equal(tag, sm_s("RpcInternalError"));
+    if message_first {
+        ordered.push(sm_jf("message", sm_js(message)));
+        sm_push_all_fields(&ordered, fields);
+    } else if rpc {
+        sm_push_type_fields(&ordered, fields, true);
+        ordered.push(sm_jf("message", sm_js(message)));
+        sm_push_type_fields(&ordered, fields, false);
+    } else {
+        sm_push_all_fields(&ordered, fields);
+        ordered.push(sm_jf("message", sm_js(message)));
+    };
+    return ordered;
+}
+
+fn sm_error(tag: Str, fields: Vec<JsonTField>, message: Str) -> SmResponse {
+    let status: i64 = 500;
+    let found: SmOptI64 = sm_error_status(tag);
+    if found.has { status = found.value; };
+    let ordered: Vec<JsonTField> = sm_error_ordered(tag, &fields, message);
+    return sm_json_response(status, sm_jo(ordered));
+}
+
+fn sm_invalid(field: Option<Str>, kind: Option<Str>, message: Str) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    match kind {
+        Some(k) => { fields.push(sm_jf("kind", sm_js(k))); },
+        None => {},
+    }
+    match field {
+        Some(f) => { fields.push(sm_jf("field", sm_js(f))); },
+        None => {},
+    }
+    return sm_error(sm_s("InvalidRequestError"), fields, message);
+}
+
+fn sm_invalid_field(field: string, message: string) -> SmResponse {
+    return sm_invalid(Some(sm_s(field)), None, sm_s(message));
+}
+
+fn sm_unavailable(service: Option<Str>, message: Str) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    match service {
+        Some(s) => { fields.push(sm_jf("service", sm_js(s))); },
+        None => {},
+    }
+    return sm_error(sm_s("ServiceUnavailableError"), fields, message);
+}
+
+// Payload decode failures: message first, then kind:"Payload".
+fn sm_payload_error(message: Str) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("_tag", sm_js(sm_s("InvalidRequestError"))));
+    fields.push(sm_jf("message", sm_js(message)));
+    fields.push(sm_jf("kind", sm_js(sm_s("Payload"))));
+    return sm_json_response(400, sm_jo(fields));
+}
+
+struct SmBody {
+    ok: bool,
+    payload: JsonT,
+    response: SmResponse,
+}
+
+fn sm_parse_body(body: Str) -> SmBody {
+    let trimmed: Str = sm_http_trim(body);
+    if trimmed.len == 0 {
+        return SmBody {
+            ok: true,
+            payload: sm_jo(Vec::new()),
+            response: sm_no_content(),
+        };
+    };
+    match jsonm_parse(trimmed) {
+        Some(value) => {
+            match value {
+                JsonT::JObject(fields) => {
+                    return SmBody {
+                        ok: true,
+                        payload: JsonT::JObject(fields),
+                        response: sm_no_content(),
+                    };
+                },
+                _ => {
+                    return SmBody {
+                        ok: false,
+                        payload: JsonT::JNull,
+                        response: sm_payload_error(sm_s("Expected object")),
+                    };
+                },
+            }
+        },
+        None => {
+            return SmBody {
+                ok: false,
+                payload: JsonT::JNull,
+                response: sm_payload_error(sm_s("Expected a valid JSON body")),
+            };
+        },
+    }
+    return SmBody {
+        ok: false,
+        payload: JsonT::JNull,
+        response: sm_payload_error(sm_s("Expected a valid JSON body")),
+    };
+}
+
+// ================= space (space-store.ts + core/space.ts) =================
+
+fn sm_space_batch_size() -> i64 { return 500; }
+fn sm_space_max_changes() -> i64 { return 1024; }
+fn sm_space_max_spaces() -> i64 { return 100; }
+fn sm_space_max_value_bytes() -> i64 { return 1048576; }
+fn sm_space_tombstone_limit() -> i64 { return 10000; }
+fn sm_space_purge_interval() -> i64 { return 64; }
+
+struct SmRow {
+    space: Str,
+    key: Str,
+    has_value: bool,
+    value: Str,
+    revision: i64,
+}
+
+struct SmSpaceInt {
+    space: Str,
+    value: i64,
+}
+
+struct SmCovered {
+    space: Str,
+    revision: i64,
+}
+
+struct SmStream {
+    id: Str,
+    covered: Vec<SmCovered>,
+}
+
+// Event stored as printed JSON text (G62: a JsonT field in
+// the state aggregate inlines deep-copy glue past the
+// fn-size limit at every state copy).
+struct SmDelivery {
+    target: Str,
+    event: Str,
+}
+
+struct SmSpaceState {
+    epoch: Vec<Str>,
+    epoch_queue: Vec<Str>,
+    epoch_idx: Vec<i64>,
+    now_ms: Vec<i64>,
+    event_seq: Vec<i64>,
+    rows: Vec<SmRow>,
+    heads: Vec<SmSpaceInt>,
+    floors: Vec<SmSpaceInt>,
+    deletes_since_purge: Vec<SmSpaceInt>,
+    streams: Vec<SmStream>,
+    listeners: Vec<Str>,
+    outbox: Vec<SmDelivery>,
+    db_attached: Vec<i64>,
+    db_scripts: Vec<Str>,
+}
+
+fn sm_make_space_state(epoch: Str, now_ms: i64) -> SmSpaceState {
+    let epoch_cell: Vec<Str> = Vec::new();
+    epoch_cell.push(epoch);
+    let idx: Vec<i64> = Vec::new();
+    idx.push(0);
+    let now_cell: Vec<i64> = Vec::new();
+    now_cell.push(now_ms);
+    let seq: Vec<i64> = Vec::new();
+    seq.push(0);
+    let attached: Vec<i64> = Vec::new();
+    attached.push(0);
+    return SmSpaceState {
+        epoch: epoch_cell,
+        epoch_queue: Vec::new(),
+        epoch_idx: idx,
+        now_ms: now_cell,
+        event_seq: seq,
+        rows: Vec::new(),
+        heads: Vec::new(),
+        floors: Vec::new(),
+        deletes_since_purge: Vec::new(),
+        streams: Vec::new(),
+        listeners: Vec::new(),
+        outbox: Vec::new(),
+        db_attached: attached,
+        db_scripts: Vec::new(),
+    };
+}
+
+fn sm_space_int_get(table: &Vec<SmSpaceInt>, space: Str) -> SmOptI64 {
+    let i: i64 = 0;
+    while i < len(table) {
+        if str_equal(table[i].space, space) {
+            return sm_some_i64(table[i].value);
+        };
+        i = i + 1;
+    }
+    return sm_no_i64();
+}
+
+fn sm_space_int_set(table: &Vec<SmSpaceInt>, space: Str, value: i64) {
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(table) && !done {
+        if str_equal(table[i].space, space) {
+            table[i] = SmSpaceInt { space: space, value: value };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done {
+        table.push(SmSpaceInt { space: space, value: value });
+    };
+}
+
+fn sm_space_head(state: &SmSpaceState, space: Str) -> i64 {
+    let found: SmOptI64 = sm_space_int_get(&state.heads, space);
+    if found.has { return found.value; };
+    return 0;
+}
+
+fn sm_space_floor(state: &SmSpaceState, space: Str) -> i64 {
+    let found: SmOptI64 = sm_space_int_get(&state.floors, space);
+    if found.has { return found.value; };
+    return 0;
+}
+
+fn sm_row_index(state: &SmSpaceState, space: Str, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.rows) {
+        if str_equal(state.rows[i].space, space)
+            && str_equal(state.rows[i].key, key) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_row_replace(state: &SmSpaceState, row: SmRow) {
+    let idx: i64 = sm_row_index(state, row.space, row.key);
+    if idx >= 0 {
+        state.rows[idx] = row;
+    } else {
+        state.rows.push(row);
+    };
+}
+
+fn sm_row_remove(state: &SmSpaceState, space: Str, key: Str) {
+    let idx: i64 = sm_row_index(state, space, key);
+    if idx < 0 { return; };
+    let i: i64 = idx;
+    while i + 1 < len(state.rows) {
+        state.rows[i] = state.rows[i + 1];
+        i = i + 1;
+    }
+    // No pop in the subset: rebuild without the last slot.
+    let kept: Vec<SmRow> = Vec::new();
+    let j: i64 = 0;
+    while j + 1 < len(state.rows) {
+        kept.push(state.rows[j]);
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(kept) {
+        state.rows[k] = kept[k];
+        k = k + 1;
+    }
+    // Truncate by swapping in kept contents is impossible
+    // without pop; mark the tail row with an empty space/key
+    // tombstone sentinel that no valid space can match and
+    // rows_of/purge skip via revision -1.
+    state.rows[len(state.rows) - 1] = SmRow {
+        space: sm_s(""),
+        key: sm_s(""),
+        has_value: false,
+        value: sm_s(""),
+        revision: 0 - 1,
+    };
+}
+
+// --- persistence (core/src/space.ts SpaceRows) ---
+
+fn sm_hex_encode(s: Str) -> Str {
+    let hex: Str = sm_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        out.push(str_byte(hex, (b >> 4) as u64) as u8);
+        out.push(str_byte(hex, (b & 15) as u64) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Sqlite_store.sql_text / sql_text_opt.
+fn sm_sql_text(s: Str) -> Str {
+    return sm_cat3(sm_s("CAST(x'"), sm_hex_encode(s), sm_s("' AS TEXT)"));
+}
+
+fn sm_sql_text_opt(has: bool, s: Str) -> Str {
+    if has { return sm_sql_text(s); };
+    return sm_s("NULL");
+}
+
+fn sm_space_persist(state: &SmSpaceState, script: Str) {
+    if state.db_attached[0] != 0 {
+        state.db_scripts.push(script);
+    };
+}
+
+fn sm_insert_space_sql(space: Str, key: Str, has_value: bool, value: Str,
+                       revision: i64, conflict: string) -> Str {
+    let out: Str = sm_s("INSERT INTO space (space, key, value, revision) VALUES (");
+    out = str_cat(out, sm_sql_text(space));
+    out = str_cat(out, sm_s(", "));
+    out = str_cat(out, sm_sql_text(key));
+    out = str_cat(out, sm_s(", "));
+    out = str_cat(out, sm_sql_text_opt(has_value, value));
+    out = str_cat(out, sm_s(", "));
+    out = str_cat(out, sm_i64(revision));
+    out = str_cat(out, sm_s(") ON CONFLICT(space, key) DO "));
+    out = str_cat(out, sm_s(conflict));
+    return out;
+}
+
+fn sm_space_persist_epoch(state: &SmSpaceState) {
+    sm_space_persist(state, sm_insert_space_sql(
+        sm_s(""), sm_s("epoch"), true, state.epoch[0], 0,
+        "UPDATE SET value = excluded.value;"));
+}
+
+// One scripted query row from the host DB face: up to 4
+// nullable text columns.
+struct SmDbRow {
+    c0_has: bool, c0: Str,
+    c1_has: bool, c1: Str,
+    c2_has: bool, c2: Str,
+    c3_has: bool, c3: Str,
+}
+
+fn sm_db_row(c0: Option<Str>, c1: Option<Str>,
+             c2: Option<Str>, c3: Option<Str>) -> SmDbRow {
+    let row: SmDbRow = SmDbRow {
+        c0_has: false, c0: sm_s(""),
+        c1_has: false, c1: sm_s(""),
+        c2_has: false, c2: sm_s(""),
+        c3_has: false, c3: sm_s(""),
+    };
+    match c0 { Some(v) => { row.c0_has = true; row.c0 = v; }, None => {}, }
+    match c1 { Some(v) => { row.c1_has = true; row.c1 = v; }, None => {}, }
+    match c2 { Some(v) => { row.c2_has = true; row.c2 = v; }, None => {}, }
+    match c3 { Some(v) => { row.c3_has = true; row.c3 = v; }, None => {}, }
+    return row;
+}
+
+// Host DB face for attach: results of the epoch insert exec,
+// the epoch query_one, the floor query and the row query,
+// in the order the original issues them. Query SQL text is
+// appended to db_scripts as "QUERY <cols> <rest>" markers so
+// the host (and differential) sees exactly what was asked.
+struct SmDbHost {
+    exec_ok: bool,
+    epoch_query_ok: bool,
+    epoch_row_has: bool,
+    epoch_row: SmDbRow,
+    floor_query_ok: bool,
+    floor_rows: Vec<SmDbRow>,
+    data_query_ok: bool,
+    data_rows: Vec<SmDbRow>,
+}
+
+fn sm_space_attach_db(state: &SmSpaceState, host: SmDbHost) {
+    state.db_attached[0] = 1;
+    state.db_scripts.push(sm_insert_space_sql(
+        sm_s(""), sm_s("epoch"), true, state.epoch[0], 0, "NOTHING;"));
+    if host.exec_ok {
+        state.db_scripts.push(sm_cat3(
+            sm_s("QUERY_ONE value FROM space WHERE space = "),
+            sm_sql_text(sm_s("")),
+            sm_cat3(sm_s(" AND key = "), sm_sql_text(sm_s("epoch")), sm_s(""))));
+        if host.epoch_query_ok && host.epoch_row_has && host.epoch_row.c0_has {
+            state.epoch[0] = host.epoch_row.c0;
+        };
+    };
+    state.db_scripts.push(sm_cat3(
+        sm_s("QUERY key,value FROM space WHERE space = "),
+        sm_sql_text(sm_s("")), sm_s("")));
+    if host.floor_query_ok {
+        let i: i64 = 0;
+        while i < len(host.floor_rows) {
+            let row: SmDbRow = host.floor_rows[i];
+            if row.c0_has && row.c1_has && row.c0.len > 6
+                && str_equal(str_sub(row.c0, 0, 6), sm_s("floor:")) {
+                let parsed: SmOptI64 = sm_int_of_string_opt(row.c1);
+                if parsed.has {
+                    sm_space_int_set(&state.floors,
+                        str_sub(row.c0, 6, row.c0.len - 6), parsed.value);
+                };
+            };
+            i = i + 1;
+        }
+    };
+    state.db_scripts.push(sm_cat3(
+        sm_s("QUERY space,key,value,revision FROM space WHERE space <> "),
+        sm_sql_text(sm_s("")), sm_s(" ORDER BY space, revision")));
+    if host.data_query_ok {
+        let i: i64 = 0;
+        while i < len(host.data_rows) {
+            let row: SmDbRow = host.data_rows[i];
+            if row.c0_has && row.c1_has && row.c3_has {
+                let parsed: SmOptI64 = sm_int_of_string_opt(row.c3);
+                if parsed.has {
+                    sm_row_replace(state, SmRow {
+                        space: row.c0,
+                        key: row.c1,
+                        has_value: row.c2_has,
+                        value: row.c2,
+                        revision: parsed.value,
+                    });
+                    if parsed.value > sm_space_head(state, row.c0) {
+                        sm_space_int_set(&state.heads, row.c0, parsed.value);
+                    };
+                };
+            };
+            i = i + 1;
+        }
+    };
+}
+
+// --- events ---
+
+fn sm_event_id(state: &SmSpaceState) -> Str {
+    state.event_seq[0] = state.event_seq[0] + 1;
+    let n: Str = sm_i64(state.event_seq[0]);
+    let pad: Str = sm_s("");
+    while pad.len + n.len < 4 { pad = str_cat(pad, sm_s("0")); }
+    return sm_cat3(sm_s("evt_"), pad, n);
+}
+
+fn sm_space_event(state: &SmSpaceState, type_: string, data: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("id", sm_js(sm_event_id(state))));
+    fields.push(sm_jf("created", sm_jn(state.now_ms[0])));
+    fields.push(sm_jf("type", sm_js(sm_s(type_))));
+    fields.push(sm_jf("data", data));
+    return sm_jo(fields);
+}
+
+fn sm_space_change_data(space: Str, key: Str, row: &SmRow)
+        -> Vec<JsonTField> {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(sm_jf("space", sm_js(space)));
+    data.push(sm_jf("key", sm_js(key)));
+    if row.has_value {
+        data.push(sm_jf("value", sm_js(row.value)));
+    };
+    data.push(sm_jf("revision", sm_jn(row.revision)));
+    return data;
+}
+
+fn sm_space_change_event(state: &SmSpaceState, space: Str, key: Str,
+                         row: SmRow) -> JsonT {
+    let data: Vec<JsonTField> = sm_space_change_data(space, key, &row);
+    if row.has_value {
+        return sm_space_event(state, "experimental.space.updated", sm_jo(data));
+    };
+    return sm_space_event(state, "experimental.space.deleted", sm_jo(data));
+}
+
+fn sm_space_resync_event(state: &SmSpaceState, space: Str) -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(sm_jf("space", sm_js(space)));
+    return sm_space_event(state, "experimental.space.resync", sm_jo(data));
+}
+
+// Sort rows by revision ascending (quicksort; revisions are
+// unique within a space, tombstone sort likewise).
+fn sm_sort_rows(rows: &Vec<SmRow>, lo: i64, hi: i64) {
+    if lo >= hi { return; };
+    let pivot: i64 = rows[(lo + hi) / 2].revision;
+    let i: i64 = lo;
+    let j: i64 = hi;
+    while i <= j {
+        while rows[i].revision < pivot { i = i + 1; }
+        while rows[j].revision > pivot { j = j - 1; }
+        if i <= j {
+            let tmp: SmRow = rows[i];
+            rows[i] = rows[j];
+            rows[j] = tmp;
+            i = i + 1;
+            j = j - 1;
+        };
+    }
+    if lo < j { sm_sort_rows(rows, lo, j); };
+    if i < hi { sm_sort_rows(rows, i, hi); };
+}
+
+fn sm_space_rows_of(state: &SmSpaceState, space: Str) -> Vec<SmRow> {
+    let out: Vec<SmRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.rows) {
+        if state.rows[i].revision >= 0
+            && str_equal(state.rows[i].space, space) {
+            out.push(state.rows[i]);
+        };
+        i = i + 1;
+    }
+    if len(out) > 1 { sm_sort_rows(&out, 0, len(out) - 1); };
+    return out;
+}
+
+// SpaceRows.purge: drop oldest tombstones past the limit,
+// raise the floor to the highest purged revision.
+fn sm_space_purge(state: &SmSpaceState, space: Str) {
+    let tombstones: Vec<SmRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.rows) {
+        if state.rows[i].revision >= 0
+            && str_equal(state.rows[i].space, space)
+            && state.rows[i].has_value == false {
+            tombstones.push(state.rows[i]);
+        };
+        i = i + 1;
+    }
+    if len(tombstones) > 1 {
+        sm_sort_rows(&tombstones, 0, len(tombstones) - 1);
+    };
+    let stored: i64 = len(tombstones);
+    if stored > sm_space_tombstone_limit() {
+        let purge_count: i64 = stored - sm_space_tombstone_limit();
+        let highest: i64 = tombstones[purge_count - 1].revision;
+        let j: i64 = 0;
+        while j < purge_count {
+            sm_row_remove(state, space, tombstones[j].key);
+            j = j + 1;
+        }
+        sm_space_int_set(&state.floors, space, highest);
+        let script: Str = sm_cat4(
+            sm_s("DELETE FROM space WHERE space = "),
+            sm_sql_text(space),
+            sm_s(" AND value IS NULL AND revision <= "),
+            sm_i64(highest));
+        let script2: Str = sm_cat3(script, sm_s("; "), sm_insert_space_sql(
+            sm_s(""), str_cat(sm_s("floor:"), space), true,
+            sm_i64(highest), 0, "UPDATE SET value = excluded.value;"));
+        sm_space_persist(state, script2);
+    };
+}
+
+struct SmChange {
+    space: Str,
+    key: Str,
+    has_value: bool,
+    value: Str,
+}
+
+struct SmWriteHead {
+    space: Str,
+    revision: i64,
+    cursor: Str,
+}
+
+// SpaceRows.write + SpaceStore.write.
+// Split into stages for the fn-size guard (6105 in one body).
+fn sm_space_apply_changes(state: &SmSpaceState, changes: &Vec<SmChange>)
+    -> Vec<SmRow> {
+    let written: Vec<SmRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(changes) {
+        let change: SmChange = changes[i];
+        let idx: i64 = sm_row_index(state, change.space, change.key);
+        let skip: bool = false;
+        if change.has_value == false {
+            if idx < 0 { skip = true; }
+            else if state.rows[idx].has_value == false { skip = true; };
+        };
+        if !skip {
+            let revision: i64 = sm_space_head(state, change.space) + 1;
+            sm_space_int_set(&state.heads, change.space, revision);
+            let row: SmRow = SmRow {
+                space: change.space,
+                key: change.key,
+                has_value: change.has_value,
+                value: change.value,
+                revision: revision,
+            };
+            sm_row_replace(state, row);
+            written.push(row);
+        };
+        i = i + 1;
+    }
+    return written;
+}
+
+fn sm_space_write_script(state: &SmSpaceState, written: &Vec<SmRow>) {
+    // One transaction script before listeners/streams hear.
+    if state.db_attached[0] != 0 {
+        let script: Str = sm_s("BEGIN IMMEDIATE;\n");
+        let j: i64 = 0;
+        while j < len(written) {
+            if j > 0 { script = str_cat(script, sm_s("\n")); };
+            script = str_cat(script, sm_insert_space_sql(
+                written[j].space, written[j].key, written[j].has_value,
+                written[j].value, written[j].revision,
+                "UPDATE SET value = excluded.value, revision = excluded.revision;"));
+            j = j + 1;
+        }
+        script = str_cat(script, sm_s("\nCOMMIT;"));
+        state.db_scripts.push(script);
+    };
+}
+
+fn sm_space_write_purge(state: &SmSpaceState, written: &Vec<SmRow>) {
+    // Tombstone purge checks, PurgeInterval cadence per space.
+    let delete_counts: Vec<SmSpaceInt> = Vec::new();
+    let j: i64 = 0;
+    while j < len(written) {
+        if written[j].has_value == false {
+            let cur: SmOptI64 = sm_space_int_get(&delete_counts, written[j].space);
+            let next: i64 = 1;
+            if cur.has { next = cur.value + 1; };
+            sm_space_int_set(&delete_counts, written[j].space, next);
+        };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(delete_counts) {
+        let space: Str = delete_counts[k].space;
+        let prev: SmOptI64 = sm_space_int_get(&state.deletes_since_purge, space);
+        let base: i64 = sm_space_purge_interval() - 1;
+        if prev.has { base = prev.value; };
+        let since: i64 = base + delete_counts[k].value;
+        if since < sm_space_purge_interval() {
+            sm_space_int_set(&state.deletes_since_purge, space, since);
+        } else {
+            sm_space_purge(state, space);
+            sm_space_int_set(&state.deletes_since_purge, space, 0);
+        };
+        k = k + 1;
+    }
+}
+
+fn sm_deliver_listeners(state: &SmSpaceState, event: &JsonT) {
+    let li: i64 = 0;
+    while li < len(state.listeners) {
+        state.outbox.push(SmDelivery {
+            target: state.listeners[li],
+            event: sm_json_text(event),
+        });
+        li = li + 1;
+    }
+}
+
+fn sm_deliver_streams(state: &SmSpaceState, row: &SmRow, event: &JsonT) {
+    let si: i64 = 0;
+    while si < len(state.streams) {
+        let stream: SmStream = state.streams[si];
+        let ci: i64 = 0;
+        while ci < len(stream.covered) {
+            if str_equal(stream.covered[ci].space, row.space)
+                && row.revision > stream.covered[ci].revision {
+                state.outbox.push(SmDelivery {
+                    target: stream.id,
+                    event: sm_json_text(event),
+                });
+            };
+            ci = ci + 1;
+        }
+        si = si + 1;
+    }
+}
+
+fn sm_space_write_deliver(state: &SmSpaceState, written: &Vec<SmRow>) {
+    // Deliver in revision order: listeners, then streams
+    // whose covered revision is behind.
+    let m: i64 = 0;
+    while m < len(written) {
+        let row: SmRow = written[m];
+        let event: JsonT = sm_space_change_event(state, row.space, row.key, row);
+        sm_deliver_listeners(state, &event);
+        sm_deliver_streams(state, &row, &event);
+        m = m + 1;
+    }
+}
+
+fn sm_space_write_heads(state: &SmSpaceState, changes: &Vec<SmChange>,
+                        written: &Vec<SmRow>) -> Vec<SmWriteHead> {
+    let order: Vec<Str> = Vec::new();
+    let n: i64 = 0;
+    while n < len(changes) {
+        let seen: bool = false;
+        let o: i64 = 0;
+        while o < len(order) {
+            if str_equal(order[o], changes[n].space) { seen = true; };
+            o = o + 1;
+        }
+        if !seen { order.push(changes[n].space); };
+        n = n + 1;
+    }
+    let heads: Vec<SmWriteHead> = Vec::new();
+    let p: i64 = 0;
+    while p < len(order) {
+        let space: Str = order[p];
+        let revision: i64 = sm_space_head(state, space);
+        let w: i64 = len(written) - 1;
+        let found: bool = false;
+        while w >= 0 && !found {
+            if str_equal(written[w].space, space) {
+                revision = written[w].revision;
+                found = true;
+            };
+            w = w - 1;
+        }
+        heads.push(SmWriteHead {
+            space: space,
+            revision: revision,
+            cursor: sm_cat3(state.epoch[0], sm_s("."), sm_i64(revision)),
+        });
+        p = p + 1;
+    }
+    return heads;
+}
+
+fn sm_space_write(state: &SmSpaceState, changes: &Vec<SmChange>)
+    -> Vec<SmWriteHead> {
+    let written: Vec<SmRow> = sm_space_apply_changes(state, changes);
+    sm_space_write_script(state, &written);
+    sm_space_write_purge(state, &written);
+    sm_space_write_deliver(state, &written);
+    return sm_space_write_heads(state, changes, &written);
+}
+
+// Cursor: epoch.revision[.head].
+struct SmCursor {
+    ok: bool,
+    since: i64,
+    has_head: bool,
+    head: i64,
+}
+
+fn sm_space_parse_cursor(state: &SmSpaceState, cursor: Str) -> SmCursor {
+    let bad: SmCursor = SmCursor { ok: false, since: 0, has_head: false, head: 0 };
+    let prefix: Str = str_cat(state.epoch[0], sm_s("."));
+    if cursor.len <= prefix.len { return bad; };
+    if str_equal(str_sub(cursor, 0, prefix.len), prefix) == false {
+        return bad;
+    };
+    let rest: Str = str_sub(cursor, prefix.len, cursor.len - prefix.len);
+    let parts: Vec<Str> = sm_split_char(rest, 46);
+    if len(parts) == 1 && sm_all_digits(parts[0]) {
+        return SmCursor {
+            ok: true, since: sm_digits_value(parts[0]),
+            has_head: false, head: 0,
+        };
+    };
+    if len(parts) == 2 && sm_all_digits(parts[0]) && sm_all_digits(parts[1]) {
+        return SmCursor {
+            ok: true, since: sm_digits_value(parts[0]),
+            has_head: true, head: sm_digits_value(parts[1]),
+        };
+    };
+    return bad;
+}
+
+struct SmPage {
+    page: JsonT,
+    used: i64,
+}
+
+fn sm_page_entries(kept: &Vec<SmRow>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kept) {
+        if kept[i].has_value {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(sm_jf("key", sm_js(kept[i].key)));
+            fields.push(sm_jf("value", sm_js(kept[i].value)));
+            items.push(sm_jo(fields));
+        };
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn sm_page_head_fields(fields: &Vec<JsonTField>, state: &SmSpaceState,
+                       type_: string, space: Str, revision: i64,
+                       kept: &Vec<SmRow>) {
+    fields.push(sm_jf("type", sm_js(sm_s(type_))));
+    fields.push(sm_jf("space", sm_js(space)));
+    fields.push(sm_jf("epoch", sm_js(state.epoch[0])));
+    fields.push(sm_jf("revision", sm_jn(revision)));
+    fields.push(sm_jf("entries", sm_page_entries(kept)));
+}
+
+fn sm_page_deleted_field(fields: &Vec<JsonTField>, deleted: &Vec<Str>) {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deleted) {
+        items.push(sm_js(deleted[i]));
+        i = i + 1;
+    }
+    fields.push(sm_jf("deleted", JsonT::JArray(items)));
+}
+
+fn sm_page_tail_fields(fields: &Vec<JsonTField>, state: &SmSpaceState,
+                       revision: i64, has_next: bool, next: Str) {
+    fields.push(sm_jf("cursor", sm_js(
+        sm_cat3(state.epoch[0], sm_s("."), sm_i64(revision)))));
+    if has_next {
+        fields.push(sm_jf("next", sm_js(next)));
+    };
+}
+
+fn sm_page_json(state: &SmSpaceState, type_: string, space: Str,
+                revision: i64, kept: &Vec<SmRow>,
+                has_deleted: bool, deleted: &Vec<Str>,
+                has_next: bool, next: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sm_page_head_fields(&fields, state, type_, space, revision, kept);
+    if has_deleted {
+        sm_page_deleted_field(&fields, deleted);
+    };
+    sm_page_tail_fields(&fields, state, revision, has_next, next);
+    return sm_jo(fields);
+}
+
+// take limit rows; returns count taken, more = rows remain.
+fn sm_take_count(limit: i64, total: i64) -> i64 {
+    if limit < 0 { return 0; };
+    if total < limit { return total; };
+    return limit;
+}
+
+fn sm_space_page(state: &SmSpaceState, space: Str,
+                 has_cursor: bool, cursor: Str, limit: i64) -> SmPage {
+    let head: i64 = sm_space_head(state, space);
+    let position: SmCursor = SmCursor {
+        ok: false, since: 0, has_head: false, head: 0,
+    };
+    if has_cursor {
+        position = sm_space_parse_cursor(state, cursor);
+    };
+    let rows: Vec<SmRow> = sm_space_rows_of(state, space);
+    if position.ok && position.has_head == false
+        && head >= position.since
+        && sm_space_floor(state, space) <= position.since {
+        let delta: Vec<SmRow> = Vec::new();
+        let i: i64 = 0;
+        while i < len(rows) {
+            if rows[i].revision > position.since {
+                delta.push(rows[i]);
+            };
+            i = i + 1;
+        }
+        let taken: i64 = sm_take_count(limit, len(delta));
+        let more: bool = len(delta) > taken;
+        let kept: Vec<SmRow> = Vec::new();
+        let deleted: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < taken {
+            kept.push(delta[j]);
+            if delta[j].has_value == false {
+                deleted.push(delta[j].key);
+            };
+            j = j + 1;
+        }
+        let revision: i64 = position.since;
+        if taken > 0 { revision = kept[taken - 1].revision; };
+        let next: Str = sm_cat3(state.epoch[0], sm_s("."), sm_i64(revision));
+        return SmPage {
+            page: sm_page_json(state, "delta", space, revision,
+                               &kept, true, &deleted, more, next),
+            used: taken,
+        };
+    };
+    let since: i64 = 0;
+    let until: i64 = head;
+    if position.ok && position.has_head
+        && position.since <= position.head && head >= position.head {
+        since = position.since;
+        until = position.head;
+    };
+    let live: Vec<SmRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        if rows[i].has_value && rows[i].revision > since
+            && rows[i].revision <= until {
+            live.push(rows[i]);
+        };
+        i = i + 1;
+    }
+    let taken: i64 = sm_take_count(limit, len(live));
+    let more: bool = len(live) > taken;
+    let kept: Vec<SmRow> = Vec::new();
+    let j: i64 = 0;
+    while j < taken {
+        kept.push(live[j]);
+        j = j + 1;
+    }
+    let revision: i64 = until;
+    if more {
+        if taken > 0 { revision = kept[taken - 1].revision; }
+        else { revision = since; };
+    };
+    let has_next: bool = false;
+    let next: Str = sm_s("");
+    if more {
+        has_next = true;
+        next = sm_cat4(state.epoch[0], sm_s("."), sm_i64(revision),
+                       sm_cat3(sm_s("."), sm_i64(until), sm_s("")));
+    } else if head > until {
+        has_next = true;
+        next = sm_cat3(state.epoch[0], sm_s("."), sm_i64(until));
+    };
+    let no_deleted: Vec<Str> = Vec::new();
+    return SmPage {
+        page: sm_page_json(state, "snapshot", space, revision,
+                           &kept, false, &no_deleted, has_next, next),
+        used: taken,
+    };
+}
+
+struct SmSyncRequest {
+    space: Str,
+    has_cursor: bool,
+    cursor: Str,
+}
+
+fn sm_space_sync(state: &SmSpaceState, requests: &Vec<SmSyncRequest>)
+    -> Vec<JsonT> {
+    let budget: i64 = sm_space_batch_size();
+    let pages: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(requests) {
+        if budget > 0 {
+            let result: SmPage = sm_space_page(
+                state, requests[i].space, requests[i].has_cursor,
+                requests[i].cursor, budget);
+            budget = budget - result.used;
+            pages.push(result.page);
+        };
+        i = i + 1;
+    }
+    return pages;
+}
+
+fn sm_stream_index(state: &SmSpaceState, stream: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.streams) {
+        if str_equal(state.streams[i].id, stream) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_space_attach(state: &SmSpaceState, stream: Str) {
+    let idx: i64 = sm_stream_index(state, stream);
+    let fresh: SmStream = SmStream { id: stream, covered: Vec::new() };
+    if idx >= 0 {
+        state.streams[idx] = fresh;
+    } else {
+        state.streams.push(fresh);
+    };
+}
+
+fn sm_space_detach(state: &SmSpaceState, stream: Str) {
+    let idx: i64 = sm_stream_index(state, stream);
+    if idx < 0 { return; };
+    // Sentinel-remove (empty id, no covered spaces).
+    state.streams[idx] = SmStream { id: sm_s(""), covered: Vec::new() };
+}
+
+// Mutate state.streams[idx] in place: a copied SmStream is a
+// deep copy, so covered updates on the copy would be lost.
+fn sm_covered_set(state: &SmSpaceState, idx: i64, space: Str,
+                  revision: i64) {
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(state.streams[idx].covered) && !done {
+        if str_equal(state.streams[idx].covered[i].space, space) {
+            state.streams[idx].covered[i] =
+                SmCovered { space: space, revision: revision };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done {
+        state.streams[idx].covered.push(
+            SmCovered { space: space, revision: revision });
+    };
+}
+
+fn sm_subscribe_resync(state: &SmSpaceState, stream: Str,
+                       attached_idx: i64, space: Str) {
+    sm_covered_set(state, attached_idx, space, 0);
+    let event: JsonT = sm_space_resync_event(state, space);
+    state.outbox.push(SmDelivery {
+        target: stream,
+        event: sm_json_text(&event),
+    });
+}
+
+fn sm_subscribe_delta(state: &SmSpaceState, stream: Str,
+                      attached_idx: i64, space: Str,
+                      since: i64, budget: i64) -> i64 {
+    let rows: Vec<SmRow> = sm_space_rows_of(state, space);
+    let delta: Vec<SmRow> = Vec::new();
+    let j: i64 = 0;
+    while j < len(rows) {
+        if rows[j].revision > since {
+            delta.push(rows[j]);
+        };
+        j = j + 1;
+    }
+    if len(delta) > budget {
+        let next_budget: i64 = budget - len(delta);
+        sm_subscribe_resync(state, stream, attached_idx, space);
+        if next_budget < 0 { return 0; };
+        return next_budget;
+    };
+    let covered: i64 = since;
+    if len(delta) > 0 {
+        covered = delta[len(delta) - 1].revision;
+    };
+    sm_covered_set(state, attached_idx, space, covered);
+    let k: i64 = 0;
+    while k < len(delta) {
+        let event: JsonT = sm_space_change_event(
+            state, space, delta[k].key, delta[k]);
+        state.outbox.push(SmDelivery {
+            target: stream,
+            event: sm_json_text(&event),
+        });
+        k = k + 1;
+    }
+    return budget - len(delta);
+}
+
+fn sm_subscribe_one(state: &SmSpaceState, stream: Str,
+                    attached_idx: i64, request: &SmSyncRequest,
+                    budget: i64) -> i64 {
+    let space: Str = request.space;
+    let position: SmCursor = sm_space_parse_cursor(state, request.cursor);
+    let head: i64 = sm_space_head(state, space);
+    let usable: bool = position.ok && position.has_head == false
+        && budget > 0 && head >= position.since
+        && sm_space_floor(state, space) <= position.since;
+    if usable {
+        return sm_subscribe_delta(state, stream, attached_idx, space,
+                                  position.since, budget);
+    };
+    sm_subscribe_resync(state, stream, attached_idx, space);
+    return budget;
+}
+
+fn sm_space_subscribe(state: &SmSpaceState, stream: Str,
+                      requests: &Vec<SmSyncRequest>) -> bool {
+    let idx: i64 = sm_stream_index(state, stream);
+    if idx < 0 { return false; };
+    let budget: i64 = sm_space_batch_size();
+    let i: i64 = 0;
+    while i < len(requests) {
+        budget = sm_subscribe_one(state, stream, idx,
+                                  &requests[i], budget);
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_space_unsubscribe(state: &SmSpaceState, stream: Str,
+                        spaces: &Vec<Str>) -> bool {
+    let idx: i64 = sm_stream_index(state, stream);
+    if idx < 0 { return false; };
+    let i: i64 = 0;
+    while i < len(spaces) {
+        let j: i64 = 0;
+        while j < len(state.streams[idx].covered) {
+            if str_equal(state.streams[idx].covered[j].space, spaces[i]) {
+                // Sentinel: empty space name never matches.
+                state.streams[idx].covered[j] = SmCovered {
+                    space: sm_s(""), revision: 0,
+                };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_space_reset(state: &SmSpaceState) {
+    // Host-injected epoch source (random_uuid originally).
+    if state.epoch_idx[0] < len(state.epoch_queue) {
+        state.epoch[0] = state.epoch_queue[state.epoch_idx[0]];
+        state.epoch_idx[0] = state.epoch_idx[0] + 1;
+    };
+    sm_space_persist_epoch(state);
+}
+
+// --- space handler validation ---
+
+fn sm_valid_space_name(name: Str) -> bool {
+    if name.len < 1 || name.len > 128 { return false; };
+    let i: u64 = 0;
+    while i < name.len {
+        let b: i64 = str_byte(name, i);
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45;
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_valid_space_key(key: Str) -> bool {
+    return key.len >= 1 && key.len <= 1024;
+}
+
+fn sm_repeated_space() -> SmResponse {
+    return sm_invalid_field("spaces", "Each space may appear only once");
+}
+
+fn sm_stream_not_found() -> SmResponse {
+    return sm_invalid(Some(sm_s("stream")), Some(sm_s("stream_not_found")),
+                      sm_s("No open event stream has this ID"));
+}
+
+fn sm_push_change(changes: &Vec<SmChange>, item: &JsonT) {
+    let space: Option<Str> = sm_string_field(item, "space");
+    let key: Option<Str> = sm_string_field(item, "key");
+    let value: Option<JsonT> = json_find(sm_s("value"), item);
+    match space {
+        Some(sp) => {
+            match key {
+                Some(k) => {
+                    if sm_valid_space_name(sp)
+                        && sm_valid_space_key(k) {
+                        match value {
+                            Some(vv) => {
+                                match vv {
+                                    JsonT::JString(val) => {
+                                        changes.push(SmChange {
+                                            space: sp, key: k,
+                                            has_value: true, value: val,
+                                        });
+                                    },
+                                    JsonT::JNull => {
+                                        changes.push(SmChange {
+                                            space: sp, key: k,
+                                            has_value: false, value: sm_s(""),
+                                        });
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            None => {},
+                        }
+                    };
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+}
+
+fn sm_parse_changes(items: &Vec<JsonT>) -> Vec<SmChange> {
+    let changes: Vec<SmChange> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        sm_push_change(&changes, &items[i]);
+        i = i + 1;
+    }
+    return changes;
+}
+
+fn sm_changes_bytes(changes: &Vec<SmChange>) -> i64 {
+    let bytes: i64 = 0;
+    let j: i64 = 0;
+    while j < len(changes) {
+        if changes[j].has_value {
+            bytes = bytes + (changes[j].value.len as i64);
+        };
+        j = j + 1;
+    }
+    return bytes;
+}
+
+fn sm_write_head_json(head: &SmWriteHead) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("space", sm_js(head.space)));
+    fields.push(sm_jf("revision", sm_jn(head.revision)));
+    fields.push(sm_jf("cursor", sm_js(head.cursor)));
+    return sm_jo(fields);
+}
+
+fn sm_write_heads_response(heads: &Vec<SmWriteHead>) -> SmResponse {
+    let spaces: Vec<JsonT> = Vec::new();
+    let k: i64 = 0;
+    while k < len(heads) {
+        spaces.push(sm_write_head_json(&heads[k]));
+        k = k + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("spaces", JsonT::JArray(spaces)));
+    return sm_json_response(200, sm_jo(fields));
+}
+
+fn sm_space_write_items(state: &SmSpaceState, items: &Vec<JsonT>)
+        -> SmResponse {
+    if len(items) == 0
+        || len(items) > sm_space_max_changes() {
+        return sm_invalid_field("changes",
+            "changes must hold 1 to 1024 changes");
+    };
+    let changes: Vec<SmChange> = sm_parse_changes(items);
+    if len(changes) != len(items) {
+        return sm_invalid_field("changes",
+            "Invalid space change");
+    };
+    if sm_changes_bytes(&changes) > sm_space_max_value_bytes() {
+        return sm_invalid_field("changes",
+            "Values exceed 1 MiB of UTF-8 in total");
+    };
+    let heads: Vec<SmWriteHead> = sm_space_write(state, &changes);
+    return sm_write_heads_response(&heads);
+}
+
+fn sm_space_write_handler(state: &SmSpaceState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match json_find(sm_s("changes"), &parsed.payload) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    return Some(sm_space_write_items(state, &items));
+                },
+                _ => {
+                    return Some(sm_invalid_field("changes",
+                        "changes must hold 1 to 1024 changes"));
+                },
+            }
+        },
+        None => {
+            return Some(sm_invalid_field("changes",
+                "changes must hold 1 to 1024 changes"));
+        },
+    }
+    return None;
+}
+
+fn sm_space_sync_handler(state: &SmSpaceState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match json_find(sm_s("spaces"), &parsed.payload) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    if len(items) == 0 || len(items) > sm_space_max_spaces() {
+                        return Some(sm_invalid_field("spaces",
+                            "spaces must hold 1 to 100 spaces"));
+                    };
+                    let requests: Vec<SmSyncRequest> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let item: JsonT = items[i];
+                        match sm_string_field(&item, "space") {
+                            Some(sp) => {
+                                if sm_valid_space_name(sp) {
+                                    let cursor: Option<Str> =
+                                        sm_string_field(&item, "cursor");
+                                    match cursor {
+                                        Some(c) => {
+                                            requests.push(SmSyncRequest {
+                                                space: sp, has_cursor: true, cursor: c,
+                                            });
+                                        },
+                                        None => {
+                                            requests.push(SmSyncRequest {
+                                                space: sp, has_cursor: false,
+                                                cursor: sm_s(""),
+                                            });
+                                        },
+                                    }
+                                };
+                            },
+                            None => {},
+                        }
+                        i = i + 1;
+                    }
+                    if len(requests) != len(items) {
+                        return Some(sm_invalid_field("spaces", "Invalid space"));
+                    };
+                    let names: Vec<Str> = Vec::new();
+                    let j: i64 = 0;
+                    while j < len(requests) {
+                        names.push(requests[j].space);
+                        j = j + 1;
+                    }
+                    if sm_repeated(&names) {
+                        return Some(sm_repeated_space());
+                    };
+                    let pages: Vec<JsonT> = sm_space_sync(state, &requests);
+                    let fields: Vec<JsonTField> = Vec::new();
+                    fields.push(sm_jf("pages", JsonT::JArray(pages)));
+                    return Some(sm_json_response(200, sm_jo(fields)));
+                },
+                _ => {
+                    return Some(sm_invalid_field("spaces",
+                        "spaces must hold 1 to 100 spaces"));
+                },
+            }
+        },
+        None => {
+            return Some(sm_invalid_field("spaces",
+                "spaces must hold 1 to 100 spaces"));
+        },
+    }
+    return None;
+}
+
+fn sm_space_subscribe_handler(state: &SmSpaceState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    let stream: Option<Str> = sm_string_field(&parsed.payload, "stream");
+    let spaces_v: Option<JsonT> = json_find(sm_s("spaces"), &parsed.payload);
+    match stream {
+        Some(stream_id) => {
+            match spaces_v {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(items) => {
+                            if len(items) == 0
+                                || len(items) > sm_space_max_spaces() {
+                                return Some(sm_invalid_field("spaces",
+                                    "Invalid subscribe request"));
+                            };
+                            let requests: Vec<SmSyncRequest> = Vec::new();
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                let item: JsonT = items[i];
+                                match sm_string_field(&item, "space") {
+                                    Some(sp) => {
+                                        match sm_string_field(&item, "cursor") {
+                                            Some(c) => {
+                                                if sm_valid_space_name(sp) {
+                                                    requests.push(SmSyncRequest {
+                                                        space: sp, has_cursor: true,
+                                                        cursor: c,
+                                                    });
+                                                };
+                                            },
+                                            None => {},
+                                        }
+                                    },
+                                    None => {},
+                                }
+                                i = i + 1;
+                            }
+                            if len(requests) != len(items) {
+                                return Some(sm_invalid_field("spaces",
+                                    "Invalid space"));
+                            };
+                            let names: Vec<Str> = Vec::new();
+                            let j: i64 = 0;
+                            while j < len(requests) {
+                                names.push(requests[j].space);
+                                j = j + 1;
+                            }
+                            if sm_repeated(&names) {
+                                return Some(sm_repeated_space());
+                            };
+                            if sm_space_subscribe(state, stream_id, &requests) {
+                                return Some(sm_no_content());
+                            };
+                            return Some(sm_stream_not_found());
+                        },
+                        _ => {
+                            return Some(sm_invalid_field("spaces",
+                                "Invalid subscribe request"));
+                        },
+                    }
+                },
+                None => {
+                    return Some(sm_invalid_field("spaces",
+                        "Invalid subscribe request"));
+                },
+            }
+        },
+        None => {
+            return Some(sm_invalid_field("spaces",
+                "Invalid subscribe request"));
+        },
+    }
+    return None;
+}
+
+fn sm_space_unsubscribe_handler(state: &SmSpaceState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    let stream: Option<Str> = sm_string_field(&parsed.payload, "stream");
+    let spaces_v: Option<JsonT> = json_find(sm_s("spaces"), &parsed.payload);
+    match stream {
+        Some(stream_id) => {
+            match spaces_v {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(items) => {
+                            if len(items) == 0
+                                || len(items) > sm_space_max_spaces() {
+                                return Some(sm_invalid_field("spaces",
+                                    "Invalid unsubscribe request"));
+                            };
+                            let spaces: Vec<Str> = Vec::new();
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                match items[i] {
+                                    JsonT::JString(sp) => {
+                                        if sm_valid_space_name(sp) {
+                                            spaces.push(sp);
+                                        };
+                                    },
+                                    _ => {},
+                                }
+                                i = i + 1;
+                            }
+                            if len(spaces) != len(items) {
+                                return Some(sm_invalid_field("spaces",
+                                    "Invalid space"));
+                            };
+                            if sm_repeated(&spaces) {
+                                return Some(sm_repeated_space());
+                            };
+                            if sm_space_unsubscribe(state, stream_id, &spaces) {
+                                return Some(sm_no_content());
+                            };
+                            return Some(sm_stream_not_found());
+                        },
+                        _ => {
+                            return Some(sm_invalid_field("spaces",
+                                "Invalid unsubscribe request"));
+                        },
+                    }
+                },
+                None => {
+                    return Some(sm_invalid_field("spaces",
+                        "Invalid unsubscribe request"));
+                },
+            }
+        },
+        None => {
+            return Some(sm_invalid_field("spaces",
+                "Invalid unsubscribe request"));
+        },
+    }
+    return None;
+}
+
+fn sm_space_handler(state: &SmSpaceState, operation: Str, body: Str)
+    -> Option<SmResponse> {
+    if str_equal(operation, sm_s("space.write")) {
+        return sm_space_write_handler(state, body);
+    };
+    if str_equal(operation, sm_s("space.sync")) {
+        return sm_space_sync_handler(state, body);
+    };
+    if str_equal(operation, sm_s("space.subscribe")) {
+        return sm_space_subscribe_handler(state, body);
+    };
+    if str_equal(operation, sm_s("space.unsubscribe")) {
+        return sm_space_unsubscribe_handler(state, body);
+    };
+    if str_equal(operation, sm_s("space.reset")) {
+        sm_space_reset(state);
+        return Some(sm_no_content());
+    };
+    return None;
+}
+
+// ================= generate (handlers/generate.ts) =================
+
+// gen_error kinds, in OCaml variant order.
+fn sm_gen_model_not_found() -> i64 { return 0; }
+fn sm_gen_unsupported() -> i64 { return 1; }
+fn sm_gen_invalid() -> i64 { return 2; }
+fn sm_gen_provider() -> i64 { return 3; }
+fn sm_gen_unavailable() -> i64 { return 4; }
+fn sm_gen_video_not_found() -> i64 { return 5; }
+
+struct SmGenError {
+    kind: i64,
+    provider: Str,
+    model: Str,
+    capability: Str,
+    message: Str,
+    has_field: bool,
+    field: Str,
+    reason: Str,
+    has_status: bool,
+    status: i64,
+    has_retry: bool,
+    retry_after_ms: i64,
+    has_service: bool,
+    service: Str,
+    id: Str,
+}
+
+fn sm_gen_error_blank(kind: i64, message: Str) -> SmGenError {
+    return SmGenError {
+        kind: kind,
+        provider: sm_s(""), model: sm_s(""), capability: sm_s(""),
+        message: message,
+        has_field: false, field: sm_s(""),
+        reason: sm_s(""),
+        has_status: false, status: 0,
+        has_retry: false, retry_after_ms: 0,
+        has_service: false, service: sm_s(""),
+        id: sm_s(""),
+    };
+}
+
+fn sm_err_model_not_found(provider: Str, model: Str, message: Str) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_model_not_found(), message);
+    e.provider = provider;
+    e.model = model;
+    return e;
+}
+
+fn sm_err_unsupported(provider: Str, model: Str, capability: Str,
+                      message: Str) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_unsupported(), message);
+    e.provider = provider;
+    e.model = model;
+    e.capability = capability;
+    return e;
+}
+
+fn sm_err_invalid(message: Str, field: Option<Str>) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_invalid(), message);
+    match field {
+        Some(f) => { e.has_field = true; e.field = f; },
+        None => {},
+    }
+    return e;
+}
+
+fn sm_err_provider(provider: Str, reason: Str, message: Str,
+                   status: SmOptI64, retry: SmOptI64) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_provider(), message);
+    e.provider = provider;
+    e.reason = reason;
+    if status.has { e.has_status = true; e.status = status.value; };
+    if retry.has { e.has_retry = true; e.retry_after_ms = retry.value; };
+    return e;
+}
+
+fn sm_err_unavailable(message: Str, service: Option<Str>) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_unavailable(), message);
+    match service {
+        Some(s) => { e.has_service = true; e.service = s; },
+        None => {},
+    }
+    return e;
+}
+
+fn sm_err_video_not_found(id: Str, message: Str) -> SmGenError {
+    let e: SmGenError = sm_gen_error_blank(sm_gen_video_not_found(), message);
+    e.id = id;
+    return e;
+}
+
+fn sm_gen_resp_model_not_found(e: &SmGenError) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("providerID", sm_js(e.provider)));
+    fields.push(sm_jf("modelID", sm_js(e.model)));
+    return sm_error(sm_s("ModelNotFoundError"), fields, e.message);
+}
+
+fn sm_gen_resp_unsupported(e: &SmGenError) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("providerID", sm_js(e.provider)));
+    fields.push(sm_jf("modelID", sm_js(e.model)));
+    fields.push(sm_jf("capability", sm_js(e.capability)));
+    return sm_error(sm_s("UnsupportedModelError"), fields, e.message);
+}
+
+fn sm_gen_resp_invalid(e: &SmGenError) -> SmResponse {
+    let field: Option<Str> = None;
+    if e.has_field { field = Some(e.field); };
+    return sm_invalid(field, None, e.message);
+}
+
+fn sm_gen_resp_provider(e: &SmGenError) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("providerID", sm_js(e.provider)));
+    fields.push(sm_jf("reason", sm_js(e.reason)));
+    if e.has_status {
+        fields.push(sm_jf("status", sm_jn(e.status)));
+    };
+    if e.has_retry {
+        fields.push(sm_jf("retryAfterMs", sm_jn(e.retry_after_ms)));
+    };
+    return sm_error(sm_s("ProviderRequestError"), fields, e.message);
+}
+
+fn sm_gen_resp_unavailable(e: &SmGenError) -> SmResponse {
+    let service: Option<Str> = None;
+    if e.has_service { service = Some(e.service); };
+    return sm_unavailable(service, e.message);
+}
+
+fn sm_gen_resp_video_not_found(e: &SmGenError) -> SmResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("videoID", sm_js(e.id)));
+    return sm_error(sm_s("VideoNotFoundError"), fields, e.message);
+}
+
+fn sm_gen_error_response(e: SmGenError) -> SmResponse {
+    if e.kind == sm_gen_model_not_found() {
+        return sm_gen_resp_model_not_found(&e);
+    };
+    if e.kind == sm_gen_unsupported() {
+        return sm_gen_resp_unsupported(&e);
+    };
+    if e.kind == sm_gen_invalid() {
+        return sm_gen_resp_invalid(&e);
+    };
+    if e.kind == sm_gen_provider() {
+        return sm_gen_resp_provider(&e);
+    };
+    if e.kind == sm_gen_unavailable() {
+        return sm_gen_resp_unavailable(&e);
+    };
+    return sm_gen_resp_video_not_found(&e);
+}
+
+// Model.Ref { id, providerID, variant? }
+struct SmModelRef {
+    has: bool,
+    provider: Str,
+    id: Str,
+    has_variant: bool,
+    variant: Str,
+}
+
+fn sm_no_model() -> SmModelRef {
+    return SmModelRef {
+        has: false, provider: sm_s(""), id: sm_s(""),
+        has_variant: false, variant: sm_s(""),
+    };
+}
+
+fn sm_model_ref_of_json(value: &JsonT) -> SmModelRef {
+    match value {
+        JsonT::JObject(fields) => {
+            let provider: Option<Str> = sm_string_field(value, "providerID");
+            let id: Option<Str> = sm_string_field(value, "id");
+            match provider {
+                Some(p) => {
+                    match id {
+                        Some(i) => {
+                            if p.len > 0 && i.len > 0 {
+                                let out: SmModelRef = SmModelRef {
+                                    has: true, provider: p, id: i,
+                                    has_variant: false, variant: sm_s(""),
+                                };
+                                match sm_string_field(value, "variant") {
+                                    Some(v) => {
+                                        out.has_variant = true;
+                                        out.variant = v;
+                                    },
+                                    None => {},
+                                }
+                                return out;
+                            };
+                            return sm_no_model();
+                        },
+                        None => { return sm_no_model(); },
+                    }
+                },
+                None => { return sm_no_model(); },
+            }
+        },
+        _ => { return sm_no_model(); },
+    }
+    return sm_no_model();
+}
+
+fn sm_model_ref(payload: &JsonT) -> SmModelRef {
+    match json_find(sm_s("model"), payload) {
+        Some(value) => { return sm_model_ref_of_json(&value); },
+        None => { return sm_no_model(); },
+    }
+    return sm_no_model();
+}
+
+// Host op outcome: kind 0 json (printed JSON text in
+// json_text, G62 text storage), 1 text, 2 speech
+// (mime + bytes in text), 3 error.
+struct SmOpOutcome {
+    kind: i64,
+    json_text: Str,
+    text: Str,
+    mime: Str,
+    error: SmGenError,
+}
+
+fn sm_outcome_json(json: JsonT) -> SmOpOutcome {
+    return SmOpOutcome {
+        kind: 0, json_text: sm_json_text(&json),
+        text: sm_s(""), mime: sm_s(""),
+        error: sm_gen_error_blank(0, sm_s("")),
+    };
+}
+
+fn sm_outcome_text(text: Str) -> SmOpOutcome {
+    return SmOpOutcome {
+        kind: 1, json_text: sm_s("null"), text: text, mime: sm_s(""),
+        error: sm_gen_error_blank(0, sm_s("")),
+    };
+}
+
+fn sm_outcome_speech(mime: Str, bytes: Str) -> SmOpOutcome {
+    return SmOpOutcome {
+        kind: 2, json_text: sm_s("null"), text: bytes, mime: mime,
+        error: sm_gen_error_blank(0, sm_s("")),
+    };
+}
+
+fn sm_outcome_error(error: SmGenError) -> SmOpOutcome {
+    return SmOpOutcome {
+        kind: 3, json_text: sm_s("null"), text: sm_s(""), mime: sm_s(""),
+        error: error,
+    };
+}
+
+fn sm_valid_aspect(aspect: Str) -> bool {
+    let parts: Vec<Str> = sm_split_char(aspect, 58);
+    if len(parts) != 2 { return false; };
+    let w: Str = parts[0];
+    let h: Str = parts[1];
+    return sm_aspect_number(w) && sm_aspect_number(h);
+}
+
+fn sm_aspect_number(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if (b < 48 || b > 57) && b != 46 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_valid_file(value: &JsonT, image: bool) -> bool {
+    let data: Option<Str> = sm_string_field(value, "data");
+    let mime: Option<Str> = sm_string_field(value, "mime");
+    match data {
+        Some(d) => {
+            match mime {
+                Some(m) => {
+                    if image == false { return true; };
+                    return m.len >= 6
+                        && str_equal(sm_lowercase(str_sub(m, 0, 6)),
+                                     sm_s("image/"));
+                },
+                None => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+// speechTypes (core/generate.ts)
+fn sm_speech_mime(format: Option<Str>) -> Str {
+    match format {
+        Some(f) => {
+            if str_equal(f, sm_s("wav")) { return sm_s("audio/wav"); };
+            if str_equal(f, sm_s("pcm")) { return sm_s("audio/pcm"); };
+            if str_equal(f, sm_s("opus")) { return sm_s("audio/ogg"); };
+            if str_equal(f, sm_s("aac")) { return sm_s("audio/aac"); };
+            if str_equal(f, sm_s("flac")) { return sm_s("audio/flac"); };
+            if str_equal(f, sm_s("mp3")) { return sm_s("audio/mpeg"); };
+            return sm_s("application/octet-stream");
+        },
+        None => { return sm_s("audio/mpeg"); },
+    }
+    return sm_s("audio/mpeg");
+}
+
+// ================= state / host ops seam =================
+
+// SmState mirrors the OCaml state record: space store plus
+// the generate/voice ops. Each ops face is either default
+// (unavailable_ops / unavailable_voice_ops wording, exactly
+// as the original) or scripted: the host queues SmOpOutcome
+// values (gen_queue / voice_queue) and every scripted call
+// appends one line to call_log naming the op and its
+// arguments, so the host observes exactly what the handler
+// passed. A scripted queue that runs dry answers with the
+// default unavailable outcome for that op. Voice models in
+// scripted mode are the host-provided voice_models list;
+// default mode offers none.
+struct SmVoiceEngine {
+    engine_id: Str,
+    provider: Str,
+    api: Str,
+    transports: Vec<Str>,
+}
+
+struct SmVoiceModel {
+    model: Str,
+    name: Str,
+    engine: SmVoiceEngine,
+    provider: Str,
+    transports: Vec<Str>,
+    available: bool,
+}
+
+struct SmState {
+    space: SmSpaceState,
+    gen_scripted: Vec<i64>,
+    gen_queue: Vec<SmOpOutcome>,
+    gen_idx: Vec<i64>,
+    voice_scripted: Vec<i64>,
+    voice_models: Vec<SmVoiceModel>,
+    voice_queue: Vec<SmOpOutcome>,
+    voice_idx: Vec<i64>,
+    call_log: Vec<Str>,
+}
+
+fn sm_cell_i64(v: i64) -> Vec<i64> {
+    let cell: Vec<i64> = Vec::new();
+    cell.push(v);
+    return cell;
+}
+
+fn sm_empty_outcomes() -> Vec<SmOpOutcome> {
+    let queue: Vec<SmOpOutcome> = Vec::new();
+    return queue;
+}
+
+fn sm_empty_voice_models() -> Vec<SmVoiceModel> {
+    let models: Vec<SmVoiceModel> = Vec::new();
+    return models;
+}
+
+fn sm_empty_strs() -> Vec<Str> {
+    let strs: Vec<Str> = Vec::new();
+    return strs;
+}
+
+fn sm_make_state(epoch: Str, now_ms: i64) -> SmState {
+    let space: SmSpaceState = sm_make_space_state(epoch, now_ms);
+    let gen_queue: Vec<SmOpOutcome> = sm_empty_outcomes();
+    let voice_models: Vec<SmVoiceModel> = sm_empty_voice_models();
+    let voice_queue: Vec<SmOpOutcome> = sm_empty_outcomes();
+    let call_log: Vec<Str> = sm_empty_strs();
+    return SmState {
+        space: space,
+        gen_scripted: sm_cell_i64(0),
+        gen_queue: gen_queue,
+        gen_idx: sm_cell_i64(0),
+        voice_scripted: sm_cell_i64(0),
+        voice_models: voice_models,
+        voice_queue: voice_queue,
+        voice_idx: sm_cell_i64(0),
+        call_log: call_log,
+    };
+}
+
+// configure ?generate_ops: switch the generate face to
+// scripted (host then queues outcomes on gen_queue).
+fn sm_configure_generate(state: &SmState) {
+    state.gen_scripted[0] = 1;
+}
+
+// configure ?voice_ops: switch the voice face to scripted
+// with the host catalog; connect outcomes queue on
+// voice_queue.
+fn sm_configure_voice(state: &SmState, models: Vec<SmVoiceModel>) {
+    state.voice_scripted[0] = 1;
+    let i: i64 = 0;
+    while i < len(models) {
+        state.voice_models.push(models[i]);
+        i = i + 1;
+    }
+}
+
+fn sm_attach_db(state: &SmState, host: SmDbHost) {
+    sm_space_attach_db(&state.space, host);
+}
+
+// SSE extension seam: attach an event stream to the space
+// store (deliveries land in state.space.outbox).
+fn sm_extension_open(state: &SmState, stream: Str) {
+    sm_space_attach(&state.space, stream);
+}
+
+fn sm_unavailable_outcome(message: string) -> SmOpOutcome {
+    return sm_outcome_error(sm_err_unavailable(sm_s(message), None));
+}
+
+fn sm_gen_call(state: &SmState, log_line: Str,
+               fallback: SmOpOutcome) -> SmOpOutcome {
+    if state.gen_scripted[0] == 0 { return fallback; };
+    state.call_log.push(log_line);
+    if state.gen_idx[0] < len(state.gen_queue) {
+        let outcome: SmOpOutcome = state.gen_queue[state.gen_idx[0]];
+        state.gen_idx[0] = state.gen_idx[0] + 1;
+        return outcome;
+    };
+    return fallback;
+}
+
+fn sm_model_log(model: SmModelRef) -> Str {
+    if model.has == false { return sm_s("-"); };
+    let out: Str = sm_cat3(model.provider, sm_s("/"), model.id);
+    if model.has_variant {
+        out = sm_cat3(out, sm_s("/"), model.variant);
+    };
+    return out;
+}
+
+// ================= generate handler =================
+
+fn sm_require_model(payload: &JsonT) -> Option<SmResponse> {
+    if sm_model_ref(payload).has { return None; };
+    return Some(sm_invalid_field("model", "model is required"));
+}
+
+fn sm_gen_payload_outcome(state: &SmState, op: string,
+                          payload: &JsonT) -> SmResponse {
+    let log_line: Str = sm_cat3(sm_s("gen."), sm_s(op),
+        str_cat(sm_s(" payload="), sm_json_text(payload)));
+    let outcome: SmOpOutcome = sm_gen_call(state, log_line,
+        sm_unavailable_outcome("Generation credentials are unavailable"));
+    if outcome.kind == 3 { return sm_gen_error_response(outcome.error); };
+    return sm_data_text(outcome.json_text);
+}
+
+fn sm_generate_text_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_string_field(&parsed.payload, "prompt") {
+        Some(prompt) => {
+            let model: SmModelRef = sm_model_ref(&parsed.payload);
+            let log_line: Str = sm_cat4(sm_s("gen.text prompt="), prompt,
+                sm_s(" model="), sm_model_log(model));
+            let fallback: SmOpOutcome = sm_unavailable_outcome(
+                "Generation credentials are unavailable");
+            if model.has == false {
+                fallback = sm_unavailable_outcome(
+                    "No model specified and no supported model is available");
+            };
+            let outcome: SmOpOutcome =
+                sm_gen_call(state, log_line, fallback);
+            if outcome.kind == 3 {
+                return Some(sm_gen_error_response(outcome.error));
+            };
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(sm_jf("text", sm_js(outcome.text)));
+            return Some(sm_data(sm_jo(fields)));
+        },
+        None => {
+            return Some(sm_invalid_field("prompt", "prompt is required"));
+        },
+    }
+    return None;
+}
+
+fn sm_generate_image_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_require_model(&parsed.payload) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_string_field(&parsed.payload, "prompt") {
+        Some(p) => {},
+        None => {
+            return Some(sm_invalid_field("prompt", "prompt is required"));
+        },
+    }
+    match sm_string_field(&parsed.payload, "aspect") {
+        Some(aspect) => {
+            if sm_valid_aspect(aspect) == false {
+                return Some(sm_invalid_field("aspect",
+                    "Invalid aspect ratio"));
+            };
+        },
+        None => {},
+    }
+    match json_find(sm_s("images"), &parsed.payload) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(images) => {
+                    let i: i64 = 0;
+                    while i < len(images) {
+                        // Original calls valid_file with its default
+                        // image=false here (data+mime presence only).
+                        if sm_valid_file(&images[i], false) == false {
+                            return Some(sm_invalid_field("images",
+                                "Invalid image file"));
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    return Some(sm_gen_payload_outcome(state, "image", &parsed.payload));
+    return None;
+}
+
+fn sm_generate_decisions_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_require_model(&parsed.payload) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    let questions_ok: bool = false;
+    match json_find(sm_s("questions"), &parsed.payload) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(questions) => {
+                    if len(questions) > 0 {
+                        questions_ok = true;
+                        let names: Vec<Str> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(questions) {
+                            match sm_string_field(&questions[i], "name") {
+                                Some(n) => { names.push(n); },
+                                None => {},
+                            }
+                            i = i + 1;
+                        }
+                        if len(names) != len(questions) {
+                            return Some(sm_invalid_field("questions",
+                                "Decision questions require a name"));
+                        };
+                        if sm_repeated(&names) {
+                            return Some(sm_invalid_field("questions",
+                                "Decision question names must be unique"));
+                        };
+                    };
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    if questions_ok == false {
+        return Some(sm_invalid_field("questions",
+            "questions must hold at least 1 question"));
+    };
+    return Some(sm_gen_payload_outcome(state, "decisions",
+                                       &parsed.payload));
+    return None;
+}
+
+fn sm_generate_transcription_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_require_model(&parsed.payload) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    let audio_ok: bool = false;
+    match json_find(sm_s("audio"), &parsed.payload) {
+        Some(audio) => {
+            if sm_valid_file(&audio, false) { audio_ok = true; };
+        },
+        None => {},
+    }
+    if audio_ok == false {
+        return Some(sm_invalid_field("audio", "audio is required"));
+    };
+    return Some(sm_gen_payload_outcome(state, "transcription",
+                                       &parsed.payload));
+    return None;
+}
+
+fn sm_generate_speech_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_require_model(&parsed.payload) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    let text_ok: bool = false;
+    match sm_string_field(&parsed.payload, "text") {
+        Some(t) => { if t.len > 0 { text_ok = true; }; },
+        None => {},
+    }
+    if text_ok == false {
+        return Some(sm_invalid_field("text", "text must not be empty"));
+    };
+    let log_line: Str = str_cat(sm_s("gen.speech payload="),
+                                 sm_json_text(&parsed.payload));
+    let outcome: SmOpOutcome = sm_gen_call(state, log_line,
+        sm_unavailable_outcome("Generation credentials are unavailable"));
+    if outcome.kind == 3 {
+        return Some(sm_gen_error_response(outcome.error));
+    };
+    let headers: Vec<SmPair> = Vec::new();
+    headers.push(SmPair { k: sm_s("content-type"), v: outcome.mime });
+    headers.push(SmPair { k: sm_s("cache-control"), v: sm_s("no-store") });
+    return Some(SmResponse {
+        status: 200, headers: headers, body: outcome.text,
+    });
+    return None;
+}
+
+fn sm_generate_video_create_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    match sm_require_model(&parsed.payload) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_string_field(&parsed.payload, "prompt") {
+        Some(p) => {},
+        None => {
+            return Some(sm_invalid_field("prompt", "prompt is required"));
+        },
+    }
+    match sm_string_field(&parsed.payload, "aspect") {
+        Some(aspect) => {
+            if str_equal(aspect, sm_s("auto")) == false
+                && sm_valid_aspect(aspect) == false {
+                return Some(sm_invalid_field("aspect",
+                    "Invalid aspect ratio"));
+            };
+        },
+        None => {},
+    }
+    return Some(sm_gen_payload_outcome(state, "video_create",
+                                       &parsed.payload));
+    return None;
+}
+
+fn sm_generate_video_get_handler(state: &SmState, params: &Vec<SmPair>) -> Option<SmResponse> {
+    let id: Str = sm_s("");
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(params) && found == false {
+        if str_equal(params[i].k, sm_s("id")) {
+            id = params[i].v;
+            found = true;
+        };
+        i = i + 1;
+    }
+    let log_line: Str = str_cat(sm_s("gen.video_get id="), id);
+    let fallback: SmOpOutcome = sm_outcome_error(sm_err_video_not_found(
+        id, str_cat(sm_s("Video not found: "), id)));
+    let outcome: SmOpOutcome = sm_gen_call(state, log_line, fallback);
+    if outcome.kind == 3 {
+        return Some(sm_gen_error_response(outcome.error));
+    };
+    return Some(sm_data_text(outcome.json_text));
+    return None;
+}
+
+fn sm_generate_handler(state: &SmState, operation: Str, body: Str,
+                       params: &Vec<SmPair>) -> Option<SmResponse> {
+    if str_equal(operation, sm_s("generate.text"))
+        || str_equal(operation, sm_s("generate.textLegacy")) {
+        return sm_generate_text_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.image")) {
+        return sm_generate_image_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.decisions")) {
+        return sm_generate_decisions_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.transcription")) {
+        return sm_generate_transcription_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.speech")) {
+        return sm_generate_speech_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.video.create")) {
+        return sm_generate_video_create_handler(state, body);
+    };
+    if str_equal(operation, sm_s("generate.video.get")) {
+        return sm_generate_video_get_handler(state, params);
+    };
+    return None;
+}
+
+// ================= voice (handlers/voice.ts + realtime.ts) =================
+
+fn sm_str_vec1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sm_s(a));
+    return out;
+}
+
+fn sm_str_vec2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sm_s(a));
+    out.push(sm_s(b));
+    return out;
+}
+
+fn sm_voice_engines() -> Vec<SmVoiceEngine> {
+    let out: Vec<SmVoiceEngine> = Vec::new();
+    out.push(SmVoiceEngine {
+        engine_id: sm_s("openai-live"), provider: sm_s("openai"),
+        api: sm_s("live"), transports: sm_str_vec1("webrtc"),
+    });
+    out.push(SmVoiceEngine {
+        engine_id: sm_s("openai-realtime"), provider: sm_s("openai"),
+        api: sm_s("realtime"), transports: sm_str_vec2("webrtc", "websocket"),
+    });
+    out.push(SmVoiceEngine {
+        engine_id: sm_s("xai-realtime"), provider: sm_s("xai"),
+        api: sm_s("realtime"), transports: sm_str_vec1("websocket"),
+    });
+    out.push(SmVoiceEngine {
+        engine_id: sm_s("gemini-live"), provider: sm_s("google"),
+        api: sm_s("bidi-generate-content"),
+        transports: sm_str_vec1("websocket"),
+    });
+    return out;
+}
+
+fn sm_missing_key_message(provider: Str) -> Str {
+    if str_equal(provider, sm_s("openai")) {
+        return sm_s("Voice needs an OpenAI API key on the server (a stored key or OPENAI_API_KEY). ChatGPT sign-in can't start voice sessions.");
+    };
+    if str_equal(provider, sm_s("xai")) {
+        return sm_s("Voice needs an xAI API key on the server (a stored key or XAI_API_KEY).");
+    };
+    if str_equal(provider, sm_s("google")) {
+        return sm_s("Voice needs a Google API key on the server (a stored key, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or GOOGLE_API_KEY).");
+    };
+    return sm_cat3(
+        sm_s("Voice needs an API key on the server for provider "),
+        provider, sm_s("."));
+}
+
+fn sm_missing_live_key_message() -> Str {
+    return sm_s("GPT-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatGPT sign-in can't start voice sessions.");
+}
+
+fn sm_voice_transports_json(transports: &Vec<Str>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(transports) {
+        items.push(sm_js(transports[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn sm_voice_model_fields_a(fields: &Vec<JsonTField>, model: &SmVoiceModel) {
+    fields.push(sm_jf("model", sm_js(model.model)));
+    fields.push(sm_jf("name", sm_js(model.name)));
+    fields.push(sm_jf("engine", sm_js(model.engine.engine_id)));
+}
+
+fn sm_voice_model_fields_b(fields: &Vec<JsonTField>, model: &SmVoiceModel) {
+    fields.push(sm_jf("provider", sm_js(model.provider)));
+    fields.push(sm_jf("transports",
+                      sm_voice_transports_json(&model.transports)));
+    fields.push(sm_jf("available", JsonT::JBool(model.available)));
+}
+
+fn sm_voice_model_json(model: SmVoiceModel) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sm_voice_model_fields_a(&fields, &model);
+    sm_voice_model_fields_b(&fields, &model);
+    return sm_jo(fields);
+}
+
+fn sm_voice_models(state: &SmState) -> Vec<SmVoiceModel> {
+    if state.voice_scripted[0] == 0 {
+        let empty: Vec<SmVoiceModel> = Vec::new();
+        return empty;
+    };
+    state.call_log.push(sm_s("voice.models"));
+    let out: Vec<SmVoiceModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.voice_models) {
+        out.push(state.voice_models[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_join_strs(items: &Vec<Str>, sep: string) -> Str {
+    let out: Str = sm_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sm_s(sep)); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_voice_models_handler(state: &SmState) -> Option<SmResponse> {
+    let models: Vec<SmVoiceModel> = sm_voice_models(state);
+    let items: Vec<JsonT> = Vec::new();
+    let has_default: bool = false;
+    let default_model: Str = sm_s("");
+    let i: i64 = 0;
+    while i < len(models) {
+        items.push(sm_voice_model_json(models[i]));
+        if has_default == false && models[i].available {
+            has_default = true;
+            default_model = models[i].model;
+        };
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jf("models", JsonT::JArray(items)));
+    if has_default {
+        fields.push(sm_jf("default", sm_js(default_model)));
+    };
+    return Some(sm_data(sm_jo(fields)));
+}
+
+fn sm_voice_session_handler(state: &SmState, body: Str) -> Option<SmResponse> {
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok == false { return Some(parsed.response); };
+    let model_name: Option<Str> = sm_string_field(&parsed.payload, "model");
+    let transport: Option<JsonT> =
+        json_find(sm_s("transport"), &parsed.payload);
+    match model_name {
+        Some(model) => {
+            match transport {
+                Some(transport_v) => {
+                    let models: Vec<SmVoiceModel> = sm_voice_models(state);
+                    let offer_idx: i64 = 0 - 1;
+                    let i: i64 = 0;
+                    while i < len(models) && offer_idx < 0 {
+                        if str_equal(models[i].model, model) {
+                            offer_idx = i;
+                        };
+                        i = i + 1;
+                    }
+                    if offer_idx < 0 {
+                        let listed: Str = sm_s("none");
+                        if len(models) > 0 {
+                            let names: Vec<Str> = Vec::new();
+                            let j: i64 = 0;
+                            while j < len(models) {
+                                names.push(models[j].model);
+                                j = j + 1;
+                            }
+                            listed = sm_join_strs(&names, ", ");
+                        };
+                        return Some(sm_invalid(None, None, sm_cat4(
+                            sm_s("Unsupported voice model: "), model,
+                            sm_s(". This server lists "),
+                            str_cat(listed, sm_s(".")))));
+                    };
+                    let offer: SmVoiceModel = models[offer_idx];
+                    let transport_type: Option<Str> =
+                        sm_string_field(&transport_v, "type");
+                    match transport_type {
+                        Some(type_) => {
+                            let member: bool = false;
+                            let j: i64 = 0;
+                            while j < len(offer.transports) {
+                                if str_equal(offer.transports[j], type_) {
+                                    member = true;
+                                };
+                                j = j + 1;
+                            }
+                            if member == false {
+                                return Some(sm_invalid(None, None,
+                                    sm_cat4(model,
+                                        sm_s(" only supports "),
+                                        sm_join_strs(&offer.transports,
+                                                     ", "),
+                                        sm_s(" transport"))));
+                            };
+                            if str_equal(type_, sm_s("webrtc"))
+                                || str_equal(type_, sm_s("websocket")) {
+                                if str_equal(type_, sm_s("webrtc")) {
+                                    match sm_string_field(&transport_v,
+                                                          "sdp") {
+                                        Some(sdp) => {},
+                                        None => {
+                                            return Some(sm_invalid_field(
+                                                "transport.sdp",
+                                                "sdp is required for webrtc transport"));
+                                        },
+                                    }
+                                };
+                                let session: Option<JsonT> = json_find(
+                                    sm_s("session"), &parsed.payload);
+                                let session_log: Str = sm_s("-");
+                                match session {
+                                    Some(sv) => {
+                                        session_log = sm_json_text(&sv);
+                                    },
+                                    None => {},
+                                }
+                                let outcome: SmOpOutcome =
+                                    sm_outcome_error(sm_err_unavailable(
+                                        sm_missing_key_message(
+                                            offer.engine.provider),
+                                        Some(offer.engine.provider)));
+                                if str_equal(offer.engine.engine_id,
+                                             sm_s("openai-live")) {
+                                    outcome = sm_outcome_error(
+                                        sm_err_unavailable(
+                                            sm_missing_live_key_message(),
+                                            Some(offer.engine.provider)));
+                                };
+                                if state.voice_scripted[0] != 0 {
+                                    state.call_log.push(sm_cat4(
+                                        sm_s("voice.connect model="),
+                                        offer.model,
+                                        sm_s(" session="),
+                                        sm_cat3(session_log,
+                                            sm_s(" transport="),
+                                            sm_json_text(
+                                                &transport_v))));
+                                    if state.voice_idx[0]
+                                        < len(state.voice_queue) {
+                                        outcome = state.voice_queue[
+                                            state.voice_idx[0]];
+                                        state.voice_idx[0] =
+                                            state.voice_idx[0] + 1;
+                                    };
+                                };
+                                if outcome.kind == 3 {
+                                    return Some(sm_gen_error_response(
+                                        outcome.error));
+                                };
+                                return Some(sm_data_transport_text(
+                                    outcome.json_text));
+                            };
+                            return Some(sm_invalid_field("transport.type",
+                                "transport type must be webrtc or websocket"));
+                        },
+                        None => {
+                            return Some(sm_invalid_field("transport.type",
+                                "transport type must be webrtc or websocket"));
+                        },
+                    }
+                },
+                None => {
+                    return Some(sm_invalid_field("model",
+                        "model and transport are required"));
+                },
+            }
+        },
+        None => {
+            return Some(sm_invalid_field("model",
+                "model and transport are required"));
+        },
+    }
+    return None;
+}
+
+fn sm_voice_handler(state: &SmState, operation: Str, body: Str)
+    -> Option<SmResponse> {
+    if str_equal(operation, sm_s("voice.models")) {
+        return sm_voice_models_handler(state);
+    };
+    if str_equal(operation, sm_s("voice.session")) {
+        return sm_voice_session_handler(state, body);
+    };
+    return None;
+}
+
+// --- payload schema validation (Effect HttpApi decode wording) ---
+// Field-level decode failures answer before the handler runs:
+// {"_tag":"InvalidRequestError","message":"Expected <type>\n
+// at [\"field\"]","kind":"Payload"} / "Missing key\n  at
+// [\"field\"]". Schema.optional fields accept null and report
+// "<type> | null" on a type mismatch (an enum's wrong string
+// reports just "<type>"); optional() helper fields reject
+// null and report plain "<type>".
+
+// Printf %S quoting of a field name (OCaml String.escaped).
+fn sm_pv_k(name: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    let i: u64 = 0;
+    while i < name.len {
+        let b: i64 = str_byte(name, i);
+        if b == 34 { out.push(92 as u8); out.push(34 as u8); }
+        else if b == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if b == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if b == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if b == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if b == 8 { out.push(92 as u8); out.push(98 as u8); }
+        else if b < 32 || b > 126 {
+            out.push(92 as u8);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+fn sm_pv_segs(segs: &Vec<Str>) -> Str {
+    let out: Str = sm_s("");
+    let i: i64 = 0;
+    while i < len(segs) {
+        out = sm_cat3(out, sm_s("["), str_cat(segs[i], sm_s("]")));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_pv_expected(expected: Str, segs: &Vec<Str>) -> Option<SmResponse> {
+    return Some(sm_payload_error(sm_cat4(
+        sm_s("Expected "), expected, sm_s("\n  at "), sm_pv_segs(segs))));
+}
+
+fn sm_pv_missing(segs: &Vec<Str>) -> Option<SmResponse> {
+    return Some(sm_payload_error(
+        str_cat(sm_s("Missing key\n  at "), sm_pv_segs(segs))));
+}
+
+fn sm_pv_suffix(null_ok: bool, expected: Str) -> Str {
+    if null_ok { return str_cat(expected, sm_s(" | null")); };
+    return expected;
+}
+
+// JsonT kind: 0 null, 1 bool, 2 number, 3 string, 4 array,
+// 5 object.
+fn sm_json_kind(value: &JsonT) -> i64 {
+    match value {
+        JsonT::JNull => { return 0; },
+        JsonT::JBool(b) => { return 1; },
+        JsonT::JNumber(n) => { return 2; },
+        JsonT::JString(s) => { return 3; },
+        JsonT::JArray(items) => { return 4; },
+        JsonT::JObject(fields) => { return 5; },
+    }
+    return 0;
+}
+
+fn sm_pv_at(prefix: &Vec<Str>, name: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(prefix) {
+        out.push(prefix[i]);
+        i = i + 1;
+    }
+    out.push(sm_pv_k(sm_s(name)));
+    return out;
+}
+
+fn sm_pv_no_prefix() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    return out;
+}
+
+fn sm_pv_req_string(payload: &JsonT, name: string, expected: string,
+                    prefix: &Vec<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 3 { return None; };
+            return sm_pv_expected(sm_s(format("{}", expected)), &at);
+        },
+        None => { return sm_pv_missing(&at); },
+    }
+    return None;
+}
+
+fn sm_pv_opt_string(payload: &JsonT, name: string, expected: string,
+                    null_ok: bool, prefix: &Vec<Str>,
+                    starts_with: Option<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            match v {
+                JsonT::JString(value) => {
+                    match starts_with {
+                        Some(start) => {
+                            if sm_starts_with(value, start) == false {
+                                return sm_pv_expected(sm_cat3(
+                                    sm_s("a string starting with "),
+                                    sm_pv_k(start), sm_s("")), &at);
+                            };
+                            return None;
+                        },
+                        None => { return None; },
+                    }
+                },
+                _ => {
+                    return sm_pv_expected(
+                        sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at);
+                },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn sm_pv_req_bool(payload: &JsonT, name: string, expected: string)
+    -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 1 { return None; };
+            return sm_pv_expected(sm_s(format("{}", expected)), &at);
+        },
+        None => { return sm_pv_missing(&at); },
+    }
+    return None;
+}
+
+fn sm_pv_opt_bool(payload: &JsonT, name: string, expected: string,
+                  null_ok: bool, prefix: &Vec<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            if sm_json_kind(&v) == 1 { return None; };
+            return sm_pv_expected(sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn sm_pv_req_number(payload: &JsonT, name: string, expected: string,
+                    prefix: &Vec<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 2 { return None; };
+            return sm_pv_expected(sm_s(format("{}", expected)), &at);
+        },
+        None => { return sm_pv_missing(&at); },
+    }
+    return None;
+}
+
+fn sm_pv_opt_number(payload: &JsonT, name: string, expected: string,
+                    null_ok: bool) -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            if sm_json_kind(&v) == 2 { return None; };
+            return sm_pv_expected(sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn sm_pv_req_enum(payload: &JsonT, name: string, expected: string,
+                  values: &Vec<Str>) -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            match v {
+                JsonT::JString(value) => {
+                    let i: i64 = 0;
+                    while i < len(values) {
+                        if str_equal(values[i], value) { return None; };
+                        i = i + 1;
+                    }
+                    return sm_pv_expected(sm_s(format("{}", expected)), &at);
+                },
+                _ => { return sm_pv_expected(sm_s(format("{}", expected)), &at); },
+            }
+        },
+        None => { return sm_pv_missing(&at); },
+    }
+    return None;
+}
+
+fn sm_pv_opt_enum(payload: &JsonT, name: string, expected: string,
+                  null_ok: bool, prefix: &Vec<Str>,
+                  values: &Vec<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            match v {
+                JsonT::JString(value) => {
+                    let i: i64 = 0;
+                    while i < len(values) {
+                        if str_equal(values[i], value) { return None; };
+                        i = i + 1;
+                    }
+                    return sm_pv_expected(sm_s(format("{}", expected)), &at);
+                },
+                _ => {
+                    return sm_pv_expected(
+                        sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at);
+                },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn sm_pv_req_object(payload: &JsonT, name: string, expected: string)
+    -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 5 { return None; };
+            return sm_pv_expected(sm_s(format("{}", expected)), &at);
+        },
+        None => { return sm_pv_missing(&at); },
+    }
+    return None;
+}
+
+fn sm_pv_opt_object(payload: &JsonT, name: string, expected: string,
+                    null_ok: bool, prefix: &Vec<Str>) -> Option<SmResponse> {
+    let at: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            if sm_json_kind(&v) == 5 { return None; };
+            return sm_pv_expected(sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Array field; elem names the element schema for non-object
+// elements, elem_string requires string elements.
+fn sm_pv_array(payload: &JsonT, name: string, expected: string,
+               elem: Option<Str>, elem_string: bool, required: bool,
+               null_ok: bool, prefix: &Vec<Str>) -> Option<SmResponse> {
+    let at_name: Vec<Str> = sm_pv_at(prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            match v {
+                JsonT::JArray(items) => {
+                    let index: i64 = 0;
+                    while index < len(items) {
+                        let item: JsonT = items[index];
+                        let at: Vec<Str> = Vec::new();
+                        let pi: i64 = 0;
+                        while pi < len(at_name) {
+                            at.push(at_name[pi]);
+                            pi = pi + 1;
+                        }
+                        at.push(sm_i64(index));
+                        if elem_string {
+                            if sm_json_kind(&item) != 3 {
+                                return sm_pv_expected(sm_s("string"), &at);
+                            };
+                        } else {
+                            match elem {
+                                Some(elem_name) => {
+                                    if sm_json_kind(&item) == 5 {
+                                        if str_equal(elem_name, sm_s(
+                                                "PromptInput.FileAttachment")) {
+                                            match sm_pv_req_string(&item,
+                                                    "uri", "string", &at) {
+                                                Some(r) => { return Some(r); },
+                                                None => {},
+                                            }
+                                        } else if str_equal(elem_name,
+                                                            sm_s("Form.Field")) {
+                                            let key: Option<Str> =
+                                                sm_string_field(&item, "key");
+                                            let type_: Option<Str> =
+                                                sm_string_field(&item, "type");
+                                            let form_ok: bool = false;
+                                            match key {
+                                                Some(k) => {
+                                                    match type_ {
+                                                        Some(t) => {
+                                                            let allowed:
+                                                                Vec<Str> =
+                                                                Vec::new();
+                                                            allowed.push(sm_s("string"));
+                                                            allowed.push(sm_s("number"));
+                                                            allowed.push(sm_s("integer"));
+                                                            allowed.push(sm_s("boolean"));
+                                                            allowed.push(sm_s("multiselect"));
+                                                            allowed.push(sm_s("external"));
+                                                            let ai: i64 = 0;
+                                                            while ai < len(allowed) {
+                                                                if str_equal(allowed[ai], t) {
+                                                                    form_ok = true;
+                                                                };
+                                                                ai = ai + 1;
+                                                            }
+                                                        },
+                                                        None => {},
+                                                    }
+                                                },
+                                                None => {},
+                                            }
+                                            if form_ok == false {
+                                                return sm_pv_expected(
+                                                    elem_name, &at);
+                                            };
+                                        } else if str_equal(elem_name,
+                                                sm_s("Permission.Rule")) {
+                                            match sm_pv_req_string(&item,
+                                                    "action", "string", &at) {
+                                                Some(r) => { return Some(r); },
+                                                None => {},
+                                            }
+                                            match sm_pv_req_string(&item,
+                                                    "resource", "string", &at) {
+                                                Some(r) => { return Some(r); },
+                                                None => {},
+                                            }
+                                            let effects: Vec<Str> = Vec::new();
+                                            effects.push(sm_s("allow"));
+                                            effects.push(sm_s("deny"));
+                                            effects.push(sm_s("ask"));
+                                            match sm_pv_opt_enum(&item,
+                                                    "effect",
+                                                    "Permission.Effect",
+                                                    false, &at, &effects) {
+                                                Some(r) => { return Some(r); },
+                                                None => {},
+                                            }
+                                            match json_find(sm_s("effect"),
+                                                            &item) {
+                                                Some(ev) => {},
+                                                None => {
+                                                    let eat: Vec<Str> =
+                                                        sm_pv_at(&at, "effect");
+                                                    return sm_pv_missing(&eat);
+                                                },
+                                            }
+                                        };
+                                    } else {
+                                        return sm_pv_expected(elem_name, &at);
+                                    };
+                                },
+                                None => {},
+                            }
+                        };
+                        index = index + 1;
+                    }
+                    return None;
+                },
+                _ => {
+                    return sm_pv_expected(
+                        sm_pv_suffix(null_ok, sm_s(format("{}", expected))), &at_name);
+                },
+            }
+        },
+        None => {
+            if required { return sm_pv_missing(&at_name); };
+            return None;
+        },
+    }
+    return None;
+}
+
+// Record<string,string> field.
+fn sm_pv_record(payload: &JsonT, name: string, required: bool)
+    -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at_name: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(format("{}", name)), payload) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        if sm_json_kind(&fields[i].value) != 3 {
+                            let at: Vec<Str> = Vec::new();
+                            at.push(sm_pv_k(sm_s(format("{}", name))));
+                            at.push(sm_pv_k(fields[i].key));
+                            return sm_pv_expected(sm_s("string"), &at);
+                        };
+                        i = i + 1;
+                    }
+                    return None;
+                },
+                _ => { return sm_pv_expected(sm_s("object"), &at_name); },
+            }
+        },
+        None => {
+            if required { return sm_pv_missing(&at_name); };
+            return None;
+        },
+    }
+    return None;
+}
+
+// Model.Ref: {id, providerID, variant?}, plain strings nested.
+fn sm_pv_model(payload: &JsonT, name: string, required: bool,
+               null_ok: bool) -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at_name: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            if sm_json_kind(&v) == 5 {
+                match sm_pv_req_string(&v, "id", "string", &at_name) {
+                    Some(r) => { return Some(r); },
+                    None => {},
+                }
+                match sm_pv_req_string(&v, "providerID", "Provider.ID",
+                                       &at_name) {
+                    Some(r) => { return Some(r); },
+                    None => {},
+                }
+                return sm_pv_opt_string(&v, "variant", "string", false,
+                                        &at_name, None);
+            };
+            return sm_pv_expected(sm_pv_suffix(null_ok, sm_s("Model.Ref")),
+                                  &at_name);
+        },
+        None => {
+            if required { return sm_pv_missing(&at_name); };
+            return None;
+        },
+    }
+    return None;
+}
+
+// Location.PublicRef: {directory: AbsolutePath, ...}.
+fn sm_pv_location(payload: &JsonT, name: string, required: bool,
+                  null_ok: bool) -> Option<SmResponse> {
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    let at_name: Vec<Str> = sm_pv_at(&prefix, format("{}", name));
+    match json_find(sm_s(name), payload) {
+        Some(v) => {
+            if sm_json_kind(&v) == 0 && null_ok { return None; };
+            if sm_json_kind(&v) == 5 {
+                return sm_pv_req_string(&v, "directory", "AbsolutePath",
+                                        &at_name);
+            };
+            return sm_pv_expected(
+                sm_pv_suffix(null_ok, sm_s("Location.PublicRef")), &at_name);
+        },
+        None => {
+            if required { return sm_pv_missing(&at_name); };
+            return None;
+        },
+    }
+    return None;
+}
+
+fn sm_pv_delivery(payload: &JsonT, required: bool) -> Option<SmResponse> {
+    let values: Vec<Str> = Vec::new();
+    values.push(sm_s("steer"));
+    values.push(sm_s("queue"));
+    if required {
+        return sm_pv_req_enum(payload, "delivery",
+                              "Session.Inbox.Delivery", &values);
+    };
+    let prefix: Vec<Str> = sm_pv_no_prefix();
+    return sm_pv_opt_enum(payload, "delivery", "Session.Inbox.Delivery",
+                          true, &prefix, &values);
+}
+
+struct SmPvPayload {
+    has: bool,
+    payload: JsonT,
+    has_error: bool,
+    error: SmResponse,
+}
+
+// Parse the request body for validation; no payload means
+// the body itself failed decode and the response is ready.
+fn sm_pv_payload(body: Str) -> SmPvPayload {
+    if sm_http_trim(body).len == 0 {
+        return SmPvPayload {
+            has: false, payload: JsonT::JNull, has_error: true,
+            error: sm_payload_error(sm_s("Expected object")),
+        };
+    };
+    let parsed: SmBody = sm_parse_body(body);
+    if parsed.ok {
+        return SmPvPayload {
+            has: true, payload: parsed.payload, has_error: false,
+            error: sm_no_content(),
+        };
+    };
+    return SmPvPayload {
+        has: false, payload: JsonT::JNull, has_error: true,
+        error: parsed.response,
+    };
+}
+
+// Payload decode table for generate / voice / space
+// operations, in schema field order. Speech/transcription
+// are not checked: the v2.5.1 binary answers those 404.
+fn sm_pv_validate_generate(operation: Str, p: &JsonT,
+                           no_prefix: &Vec<Str>) -> Option<SmResponse> {
+if str_equal(operation, sm_s("generate.text"))
+    || str_equal(operation, sm_s("generate.textLegacy")) {
+    match sm_pv_req_string(p, "prompt", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    return sm_pv_model(p, "model", false, true);
+};
+if str_equal(operation, sm_s("generate.image")) {
+    match sm_pv_model(p, "model", true, false) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_pv_req_string(p, "prompt", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_pv_opt_string(p, "aspect", "string", false,
+                           no_prefix, None) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_pv_array(p, "images", "array", None, false, false,
+                      false, no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    return sm_pv_opt_number(p, "n", "number", false);
+};
+if str_equal(operation, sm_s("generate.video.create")) {
+    match sm_pv_model(p, "model", true, false) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_pv_req_string(p, "prompt", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match json_find(sm_s("aspect"), p) {
+        Some(v) => {
+            let aspect_ok: bool = false;
+            match v {
+                JsonT::JString(aspect) => {
+                    if str_equal(aspect, sm_s("auto")) {
+                        aspect_ok = true;
+                    } else {
+                        let parts: Vec<Str> = sm_split_char(aspect, 58);
+                        if len(parts) == 2
+                            && sm_all_digits(parts[0])
+                            && sm_all_digits(parts[1]) {
+                            aspect_ok = true;
+                        };
+                    };
+                },
+                _ => {},
+            }
+            if aspect_ok == false {
+                let at: Vec<Str> = sm_pv_at(no_prefix, "aspect");
+                return sm_pv_expected(sm_s("Generate.VideoAspect"), &at);
+            };
+            return None;
+        },
+        None => { return None; },
+    }
+};
+if str_equal(operation, sm_s("generate.decisions")) {
+    match sm_pv_model(p, "model", true, false) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match sm_pv_array(p, "input", "array", None, false, true,
+                      false, no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    return sm_pv_array(p, "questions", "array", None, false, true,
+                       false, no_prefix);
+};
+    return None;
+}
+
+fn sm_pv_validate_rest(operation: Str, p: &JsonT,
+                       no_prefix: &Vec<Str>) -> Option<SmResponse> {
+if str_equal(operation, sm_s("voice.session")) {
+    match sm_pv_req_string(p, "model", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    match json_find(sm_s("transport"), p) {
+        Some(transport) => {
+            let transport_ok: bool = false;
+            if sm_json_kind(&transport) == 5 {
+                match sm_string_field(&transport, "type") {
+                    Some(type_) => {
+                        if str_equal(type_, sm_s("websocket")) {
+                            transport_ok = true;
+                        } else if str_equal(type_, sm_s("webrtc")) {
+                            match sm_string_field(&transport, "sdp") {
+                                Some(sdp) => { transport_ok = true; },
+                                None => {},
+                            }
+                        };
+                    },
+                    None => {},
+                }
+            };
+            if transport_ok == false {
+                let at: Vec<Str> = sm_pv_at(no_prefix, "transport");
+                return sm_pv_expected(sm_s("VoiceTransportInput"), &at);
+            };
+            return None;
+        },
+        None => {
+            let at: Vec<Str> = sm_pv_at(no_prefix, "transport");
+            return sm_pv_missing(&at);
+        },
+    }
+};
+if str_equal(operation, sm_s("space.write")) {
+    return sm_pv_array(p, "changes", "array",
+                       Some(sm_s("Space.Change")), false, true,
+                       false, no_prefix);
+};
+if str_equal(operation, sm_s("space.sync")) {
+    return sm_pv_array(p, "spaces", "array", Some(sm_s("object")),
+                       false, true, false, no_prefix);
+};
+if str_equal(operation, sm_s("space.subscribe")) {
+    match sm_pv_req_string(p, "stream", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    return sm_pv_array(p, "spaces", "array", Some(sm_s("object")),
+                       false, true, false, no_prefix);
+};
+if str_equal(operation, sm_s("space.unsubscribe")) {
+    match sm_pv_req_string(p, "stream", "string", no_prefix) {
+        Some(r) => { return Some(r); },
+        None => {},
+    }
+    return sm_pv_array(p, "spaces", "array", None, true, true,
+                       false, no_prefix);
+};
+    return None;
+}
+
+fn sm_pv_validate(operation: Str, body: Str) -> Option<SmResponse> {
+if str_equal(operation, sm_s("generate.speech"))
+    || str_equal(operation, sm_s("generate.transcription")) {
+    return Some(SmResponse {
+        status: 404, headers: Vec::new(), body: sm_s(""),
+    });
+};
+let known: bool = str_equal(operation, sm_s("generate.text"))
+    || str_equal(operation, sm_s("generate.textLegacy"))
+    || str_equal(operation, sm_s("generate.image"))
+    || str_equal(operation, sm_s("generate.video.create"))
+    || str_equal(operation, sm_s("generate.decisions"))
+    || str_equal(operation, sm_s("voice.session"))
+    || str_equal(operation, sm_s("space.write"))
+    || str_equal(operation, sm_s("space.sync"))
+    || str_equal(operation, sm_s("space.subscribe"))
+    || str_equal(operation, sm_s("space.unsubscribe"));
+if known == false { return None; };
+let pv: SmPvPayload = sm_pv_payload(body);
+if pv.has_error { return Some(pv.error); };
+let p: JsonT = pv.payload;
+let no_prefix: Vec<Str> = sm_pv_no_prefix();
+    if sm_starts_with(operation, sm_s("generate.")) {
+        return sm_pv_validate_generate(operation, &p, &no_prefix);
+    };
+    return sm_pv_validate_rest(operation, &p, &no_prefix);
+}
+
+// ================= dispatch =================
+
+fn sm_handler(state: &SmState, operation: Str, body: Str,
+              params: &Vec<SmPair>) -> Option<SmResponse> {
+    let op: Str = operation;
+    let prefix: Str = sm_s("experimental.");
+    if operation.len > prefix.len && sm_starts_with(operation, prefix) {
+        op = str_sub(operation, prefix.len, operation.len - prefix.len);
+    };
+    match sm_pv_validate(op, body) {
+        Some(response) => { return Some(response); },
+        None => {},
+    }
+    if sm_starts_with(op, sm_s("space.")) {
+        return sm_space_handler(&state.space, op, body);
+    };
+    if sm_starts_with(op, sm_s("generate.")) {
+        return sm_generate_handler(state, op, body, params);
+    };
+    if sm_starts_with(op, sm_s("voice.")) {
+        return sm_voice_handler(state, op, body);
+    };
+    return None;
+}
