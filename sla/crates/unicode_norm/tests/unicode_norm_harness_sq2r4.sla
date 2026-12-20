@@ -1,0 +1,28 @@
+@import "unicode_norm_harness_common.sla"
+
+// Fallback split of sq2 (IS 64..79) prepared 2026-12-20 04:05 CST
+// under muse 70421 self-disposal authorization. Fires only if the
+// running sq2 worker misses its 04:35 CST done deadline.
+fn run_is_range(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>, lo: i64, hi: i64) {
+    let keys: Vec<i64> = un_case_is_keys();
+    let i: i64 = lo;
+    while i < hi {
+        let once: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, single(keys[i]));
+        let twice: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, once);
+        let eq: i64 = 0;
+        if vec_eq(once, twice) { eq = 1; };
+        println(format("IS {} eq={} out={}", keys[i], eq, canon_s(twice)));
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    let dk: Vec<i64> = un_decomp_keys();
+    let dp1: Vec<i64> = un_decomp_p1();
+    let dp2: Vec<i64> = un_decomp_p2();
+    let ck: Vec<i64> = un_cc_keys();
+    let cc: Vec<i64> = un_cc_classes();
+    let flat: Vec<i64> = un_case_seqs_flat();
+    run_is_range(&dk, &dp1, &dp2, &ck, &cc, 64, 80);
+    return 0;
+}

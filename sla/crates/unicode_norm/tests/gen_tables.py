@@ -16,11 +16,14 @@ to lib/unicode_norm.ml. Never hand-edit the generated tables.
 
 Table encoding (SLA side): decomp = keys + part1 + part2 parallel
 arrays, part2 == -1 marks a single-part decomposition (all real
-parts are >= 0, asserted below); cc = keys + classes. Builders are
-split into chunk functions of 40 pushes: the SA referee caps a
-function at 5000 instructions and one Vec<i64> push inlines ~95
-(probed 2026-12-19: 52 pushes pass, 53 trap FnSizeLimitExceeded),
-so 40 keeps a safe margin (GAPS.md G9). Segments return fresh
+parts are >= 0, asserted below); cc = keys + classes. Values are
+packed as 4-char base36 in string literals and decoded by
+un_parse_b36 at table-build time: the original push-per-value
+encoding (chunked builders under the 5000-instruction referee
+limit, GAPS.md G9) made the frontend compile ~7500 pushes across
+~190 functions, which exceeded 20 minutes under CPU sharing and
+was killed before finishing; literal data compiles in seconds
+and the decoded arrays are identical (differential-verified). Segments return fresh
 Vecs (accumulator-by-value chaining copies quadratically).
 """
 import re
@@ -126,47 +129,63 @@ for s in SEQS:
     flat_seqs += s
 
 # --- SLA emission helpers ----------------------------------------------------
-SEGS_PER_SUB = 20
+# Compact encoding: each value as 4 base36 chars (max 36^4-1 =
+# 1679615 > largest cp 195101 and seq value 1114111), packed
+# into string literals chunked at 1024 values. The push-per-value
+# encoding made the SLA frontend compile ~7500 pushes across
+# ~190 chunk functions, which took >20 min under CPU sharing
+# and got killed before finishing (2026-12-19); literal data
+# compiles in seconds. Stored value = actual + bias (bias 1 for
+# decomp p2 so the -1 sentinel becomes 0; bias 16 for case data
+# with small negatives; bias 0 elsewhere).
+B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
-def emit_vec_builder(lines, name, values):
-    """Segment builders: each segment fn returns its own Vec (40
-    pushes, ~3838 instructions < 5000 cap); sub-builders append at
-    most 20 segments into a local accumulator; the entry fn
-    appends the sub-builders. Passing one accumulator Vec by
-    value through every chunk (the naive chain) copies it per
-    chunk -- quadratic -- so segments return fresh Vecs instead.
-    Segment fns take an ignored i64 parameter, the (i64) -> T
-    dispatch shape that avoids the G8 same-signature rejection.
-    """
-    nchunks = (len(values) + CHUNK - 1) // CHUNK
-    for c in range(nchunks):
-        lines.append(f"fn {name}_s{c}(x: i64) -> Vec<i64> {{")
-        lines.append("    let v: Vec<i64> = Vec::new();")
-        for x in values[c * CHUNK:(c + 1) * CHUNK]:
-            lines.append(f"    v.push({x});")
-        lines.append("    return v;")
-        lines.append("}")
-        lines.append("")
-    nsubs = (nchunks + SEGS_PER_SUB - 1) // SEGS_PER_SUB
-    for b in range(nsubs):
-        lines.append(f"fn {name}_b{b}(x: i64) -> Vec<i64> {{")
-        lines.append("    let acc: Vec<i64> = Vec::new();")
-        for c in range(b * SEGS_PER_SUB, min((b + 1) * SEGS_PER_SUB, nchunks)):
-            lines.append(f"    let s{c}: Vec<i64> = {name}_s{c}(0);")
-            lines.append(f"    let j{c}: i64 = 0;")
-            lines.append(f"    while j{c} < len(s{c}) {{ acc.push(s{c}[j{c}]); j{c} = j{c} + 1; }}")
-        lines.append("    return acc;")
-        lines.append("}")
-        lines.append("")
-    lines.append(f"fn {name}() -> Vec<i64> {{")
-    lines.append("    let acc: Vec<i64> = Vec::new();")
-    for b in range(nsubs):
-        lines.append(f"    let b{b}: Vec<i64> = {name}_b{b}(0);")
-        lines.append(f"    let k{b}: i64 = 0;")
-        lines.append(f"    while k{b} < len(b{b}) {{ acc.push(b{b}[k{b}]); k{b} = k{b} + 1; }}")
-    lines.append("    return acc;")
+def b36(v, bias):
+    x = v + bias
+    assert 0 <= x < 36 ** 4, (v, bias)
+    out = []
+    for _ in range(4):
+        out.append(B36[x % 36])
+        x //= 36
+    return "".join(reversed(out))
+
+def emit_data_fn(lines, name, values, bias):
+    packed = "".join(b36(v, bias) for v in values)
+    chunks = [packed[k:k + 4096] for k in range(0, len(packed), 4096)] or [""]
+    lines.append(f"fn {name}_data() -> Str {{")
+    lines.append(f'    let s: Str = str_from_string("{chunks[0]}");')
+    for c in chunks[1:]:
+        lines.append(f'    s = str_cat(s, str_from_string("{c}"));')
+    lines.append("    return s;")
     lines.append("}")
     lines.append("")
+    lines.append(f"fn {name}() -> Vec<i64> {{")
+    lines.append(f"    return un_parse_b36({name}_data(), {len(values)}, {bias});")
+    lines.append("}")
+    lines.append("")
+
+PARSER = """fn un_b36_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    return b - 87;
+}
+
+// Decode n fixed-width base36 values (4 chars each, stored
+// value = actual + bias) from packed literal data.
+fn un_parse_b36(s: Str, n: i64, bias: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let o: u64 = (4 * i) as u64;
+        let v: i64 = un_b36_digit(str_byte(s, o));
+        v = v * 36 + un_b36_digit(str_byte(s, o + 1));
+        v = v * 36 + un_b36_digit(str_byte(s, o + 2));
+        v = v * 36 + un_b36_digit(str_byte(s, o + 3));
+        out.push(v - bias);
+        i = i + 1;
+    }
+    return out;
+}
+"""
 
 hdr = ("// GENERATED by tests/gen_tables.py from lib/unicode_norm.ml --\n"
        "// do not hand-edit. Rerun the generator after table changes.\n")
@@ -176,20 +195,24 @@ lines = [hdr,
          "// part2 == -1 marks a single-part decomposition.",
          f"// combining_class_table: {len(cc)} entries, keys ascending.",
          f"// Longest chain: depth {depth(max_depth_cp)} at cp {max_depth_cp} -> {expand(max_depth_cp)}.",
-         ""]
-emit_vec_builder(lines, "un_decomp_keys", dkeys)
-emit_vec_builder(lines, "un_decomp_p1", [parts[0] for _, parts in decomp])
-emit_vec_builder(lines, "un_decomp_p2", [parts[1] if len(parts) == 2 else -1 for _, parts in decomp])
-emit_vec_builder(lines, "un_cc_keys", ckeys)
-emit_vec_builder(lines, "un_cc_classes", [v for _, v in cc])
+         "// Data encoding: 4-char base36 fixed width in string",
+         "// literals (see gen_tables.py); un_parse_b36 decodes.",
+         "",
+         PARSER]
+emit_data_fn(lines, "un_decomp_keys", dkeys, 0)
+emit_data_fn(lines, "un_decomp_p1", [parts[0] for _, parts in decomp], 0)
+emit_data_fn(lines, "un_decomp_p2", [parts[1] if len(parts) == 2 else -1 for _, parts in decomp], 1)
+emit_data_fn(lines, "un_cc_keys", ckeys, 0)
+emit_data_fn(lines, "un_cc_classes", [v for _, v in cc], 0)
 (CRATE / "src" / "unicode_norm_tables.sla").write_text("\n".join(lines), encoding="utf-8")
 
 lines = [hdr, "// Differential case data (SLA side); the OCaml side is",
-         "// unicode_norm_cases.ml, generated from the same source list.", ""]
-emit_vec_builder(lines, "un_case_gap_samples", gap_samples)
-emit_vec_builder(lines, "un_case_is_keys", is_keys)
+         "// unicode_norm_cases.ml, generated from the same source list.",
+         "// Same base36 literal encoding as the tables (bias 16).", ""]
+emit_data_fn(lines, "un_case_gap_samples", gap_samples, 16)
+emit_data_fn(lines, "un_case_is_keys", is_keys, 16)
 lines.append("// Sequences flattened as [len, elems..., len, elems..., ...].")
-emit_vec_builder(lines, "un_case_seqs_flat", flat_seqs)
+emit_data_fn(lines, "un_case_seqs_flat", flat_seqs, 16)
 lines.append(f"fn un_case_seq_count() -> i64 {{ return {len(SEQS)}; }}")
 lines.append("")
 (CRATE / "tests" / "unicode_norm_cases.sla").write_text("\n".join(lines), encoding="utf-8")

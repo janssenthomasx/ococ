@@ -1,0 +1,7 @@
+@import "unicode_norm_harness_common.sla"
+
+fn main() -> i32 {
+    let ck: Vec<i64> = un_cc_keys();
+    run_wc(&ck);
+    return 0;
+}

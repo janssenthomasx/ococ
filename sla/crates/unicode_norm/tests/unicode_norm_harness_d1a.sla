@@ -1,0 +1,11 @@
+@import "unicode_norm_harness_common.sla"
+
+fn main() -> i32 {
+    let dk: Vec<i64> = un_decomp_keys();
+    let dp1: Vec<i64> = un_decomp_p1();
+    let dp2: Vec<i64> = un_decomp_p2();
+    let ck: Vec<i64> = un_cc_keys();
+    let cc: Vec<i64> = un_cc_classes();
+    run_d1_range(&dk, &dp1, &dp2, &ck, &cc, 0, 1031);
+    return 0;
+}

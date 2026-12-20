@@ -1,0 +1,24 @@
+// Minimal WS section program (see WD header). The two
+// sequences are differential cases 0 and 1 from
+// unicode_norm_cases.sla (seq 0 = [], seq 1 = [65]),
+// inlined to avoid the cases import in this program.
+@import "../src/unicode_norm.sla"
+
+fn line_ws(idx: i64, v: Vec<i64>) {
+    let n: i64 = len(v);
+    if n == 0 { println(format("WS {} out=0:", idx)); return; };
+    if n == 1 { println(format("WS {} out=1:{}", idx, v[0])); return; };
+    if n == 2 { println(format("WS {} out=2:{},{}", idx, v[0], v[1])); return; };
+    if n == 3 { println(format("WS {} out=3:{},{},{}", idx, v[0], v[1], v[2])); return; };
+    if n == 4 { println(format("WS {} out=4:{},{},{},{}", idx, v[0], v[1], v[2], v[3])); return; };
+    println(format("WS {} out=OVERFLOW:{}", idx, n));
+}
+
+fn main() -> i32 {
+    let s0: Vec<i64> = Vec::new();
+    line_ws(0, unicode_norm_decompose(s0));
+    let s1: Vec<i64> = Vec::new();
+    s1.push(65);
+    line_ws(1, unicode_norm_decompose(s1));
+    return 0;
+}

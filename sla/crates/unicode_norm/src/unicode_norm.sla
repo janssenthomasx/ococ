@@ -8,9 +8,11 @@
 // (int * int) array become parallel Vec<i64> arrays (keys
 // ascending; decomp part2 == -1 marks a single-part entry),
 // generated mechanically from lib/unicode_norm.ml by
-// tests/gen_tables.py into unicode_norm_tables.sla (segment
-// builders; see GAPS.md G9 for the per-function instruction
-// limit that forces the segmentation).
+// tests/gen_tables.py into unicode_norm_tables.sla. The
+// generated file packs values as base36 string literals
+// decoded at table-build time: a push-per-value encoding
+// made the frontend compile ~7500 pushes and timed out
+// under CPU sharing (GAPS.md G9 family).
 //
 // OCaml's recursive expand becomes an explicit-stack iteration
 // with the same depth-first pre-order; the table's longest
@@ -25,25 +27,16 @@
 // (probed 2026-12-19: 20000 binary searches 32.5s via &struct
 // field vs 15.0s via &Vec), so callers hoist the table Vecs
 // into locals once and pass references.
+@import "../../str_util/src/str_util.sla"
 @import "unicode_norm_tables.sla"
 
-struct UnTables {
-    dk: Vec<i64>,
-    dp1: Vec<i64>,
-    dp2: Vec<i64>,
-    ck: Vec<i64>,
-    cc: Vec<i64>,
-}
-
-fn unicode_norm_tables() -> UnTables {
-    return UnTables {
-        dk: un_decomp_keys(),
-        dp1: un_decomp_p1(),
-        dp2: un_decomp_p2(),
-        ck: un_cc_keys(),
-        cc: un_cc_classes(),
-    };
-}
+// The five table Vecs are passed as &Vec<i64> parameters
+// rather than bundled in a struct returned by value: a
+// five-Vec struct return makes this frontend's compile of
+// the reachable call graph take ~100s CPU (probed
+// 2026-12-19: tables-only build 2.7s user vs struct-return
+// build >100s user, same machine), while &Vec parameters
+// compile in seconds. Behavior is identical.
 
 // Binary search mirroring OCaml table_lookup (lo/hi/mid walk,
 // stop at first hit). Returns the index of cp in keys, or None.
@@ -51,15 +44,13 @@ fn un_lookup(keys: &Vec<i64>, cp: i64) -> Option<i64> {
     let lo: i64 = 0;
     let hi: i64 = len(keys) - 1;
     let found: Option<i64> = None;
-    while lo <= hi {
-        match found {
-            Some(i) => { return Some(i); },
-            None => {}
-        }
+    let done: bool = false;
+    while lo <= hi && !done {
         let mid: i64 = (lo + hi) / 2;
         let key: i64 = keys[mid];
         if key == cp {
             found = Some(mid);
+            done = true;
         } else if key < cp {
             lo = mid + 1;
         } else {
@@ -70,21 +61,32 @@ fn un_lookup(keys: &Vec<i64>, cp: i64) -> Option<i64> {
 }
 
 fn un_cc_of(ck: &Vec<i64>, cc: &Vec<i64>, cp: i64) -> i64 {
-    return match un_lookup(ck, cp) {
-        Some(idx) => { cc[idx] },
-        None => { 0 }
+    let idx: i64 = un_lookup_idx(ck, cp);
+    if idx >= 0 { return cc[idx]; };
+    return 0;
+}
+
+// Index-or-sentinel form of un_lookup for loop bodies: a
+// match on the Option inside a while loop makes this
+// frontend's compile of the reachable graph take minutes of
+// CPU (G8 family; probed 2026-12-19), while the sentinel
+// form compiles in seconds. The match lives here, outside
+// any loop.
+fn un_lookup_idx(keys: &Vec<i64>, cp: i64) -> i64 {
+    return match un_lookup(keys, cp) {
+        Some(idx) => { idx },
+        None => { -1 }
     };
 }
 
-fn unicode_norm_combining_class_t(t: &UnTables, cp: i64) -> i64 {
-    let ck: Vec<i64> = t.ck;
-    let cc: Vec<i64> = t.cc;
-    return un_cc_of(&ck, &cc, cp);
+fn unicode_norm_combining_class_t(ck: &Vec<i64>, cc: &Vec<i64>, cp: i64) -> i64 {
+    return un_cc_of(ck, cc, cp);
 }
 
 fn unicode_norm_combining_class(cp: i64) -> i64 {
-    let t: UnTables = unicode_norm_tables();
-    return unicode_norm_combining_class_t(&t, cp);
+    let ck: Vec<i64> = un_cc_keys();
+    let cc: Vec<i64> = un_cc_classes();
+    return unicode_norm_combining_class_t(&ck, &cc, cp);
 }
 
 // Append the full recursive expansion of cp to out, depth-first
@@ -98,52 +100,57 @@ fn un_expand(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, cp: i64, out: Vec<i6
     while sp > 0 {
         sp = sp - 1;
         let top: i64 = stack[sp];
-        match un_lookup(dk, top) {
-            Some(idx) => {
-                let p2: i64 = dp2[idx];
-                if p2 >= 0 {
-                    if sp < len(stack) { stack[sp] = p2; } else { stack.push(p2); };
-                    sp = sp + 1;
-                };
-                let p1: i64 = dp1[idx];
-                if sp < len(stack) { stack[sp] = p1; } else { stack.push(p1); };
+        let idx: i64 = un_lookup_idx(dk, top);
+        if idx >= 0 {
+            let p2: i64 = dp2[idx];
+            if p2 >= 0 {
+                if sp < len(stack) { stack[sp] = p2; } else { stack.push(p2); };
                 sp = sp + 1;
-            },
-            None => {
-                out.push(top);
-            }
-        }
+            };
+            let p1: i64 = dp1[idx];
+            if sp < len(stack) { stack[sp] = p1; } else { stack.push(p1); };
+            sp = sp + 1;
+        } else {
+            out.push(top);
+        };
     }
     return out;
 }
 
-fn unicode_norm_decompose_t(t: &UnTables, cps: Vec<i64>) -> Vec<i64> {
-    let dk: Vec<i64> = t.dk;
-    let dp1: Vec<i64> = t.dp1;
-    let dp2: Vec<i64> = t.dp2;
-    let ck: Vec<i64> = t.ck;
-    let cc: Vec<i64> = t.cc;
+fn unicode_norm_decompose_t(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>, cps: Vec<i64>) -> Vec<i64> {
     let flat: Vec<i64> = Vec::new();
     let i: i64 = 0;
     while i < len(cps) {
-        flat = un_expand(&dk, &dp1, &dp2, cps[i], flat);
+        flat = un_expand(dk, dp1, dp2, cps[i], flat);
         i = i + 1;
     }
     // Stable bubble of combining marks by class, never crossing
     // a starter (class 0): swap adjacent a,b only when b != 0
     // and a > b; repeat passes until a pass swaps nothing.
+    // Classes are precomputed once into a parallel array and
+    // swapped alongside the codepoints: a codepoint's class
+    // does not change as it moves, so the swap predicate sees
+    // exactly the values the OCaml pass loop recomputes.
     let n: i64 = len(flat);
+    let cls: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < n {
+        cls.push(un_cc_of(ck, cc, flat[k]));
+        k = k + 1;
+    }
     let swapped: bool = true;
     while swapped {
         swapped = false;
         let j: i64 = 0;
         while j < n - 1 {
-            let a: i64 = un_cc_of(&ck, &cc, flat[j]);
-            let b: i64 = un_cc_of(&ck, &cc, flat[j + 1]);
+            let a: i64 = cls[j];
+            let b: i64 = cls[j + 1];
             if b != 0 && a > b {
                 let tmp: i64 = flat[j];
                 flat[j] = flat[j + 1];
                 flat[j + 1] = tmp;
+                cls[j] = b;
+                cls[j + 1] = a;
                 swapped = true;
             };
             j = j + 1;
@@ -152,7 +159,53 @@ fn unicode_norm_decompose_t(t: &UnTables, cps: Vec<i64>) -> Vec<i64> {
     return flat;
 }
 
+// The public wrapper builds the tables and runs the expand
+// + bubble inline instead of calling unicode_norm_decompose_t:
+// a wrapper -> _t call chain (five &Vec parameters) makes
+// this frontend's compile of the reachable graph take
+// ~1150s CPU (probed 2026-12-19/20: WD section program),
+// while the _t graph alone compiles in ~88s CPU and this
+// inline form in seconds. The bubble below mirrors
+// unicode_norm_decompose_t's exactly (same class
+// precompute, same swap predicate); the differential
+// verifies both paths against the OCaml oracle (D1/SQ/ID/IS
+// sections via _t, WD/WS sections via this wrapper).
 fn unicode_norm_decompose(cps: Vec<i64>) -> Vec<i64> {
-    let t: UnTables = unicode_norm_tables();
-    return unicode_norm_decompose_t(&t, cps);
+    let dk: Vec<i64> = un_decomp_keys();
+    let dp1: Vec<i64> = un_decomp_p1();
+    let dp2: Vec<i64> = un_decomp_p2();
+    let ck: Vec<i64> = un_cc_keys();
+    let cc: Vec<i64> = un_cc_classes();
+    let flat: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        flat = un_expand(&dk, &dp1, &dp2, cps[i], flat);
+        i = i + 1;
+    }
+    let n: i64 = len(flat);
+    let cls: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < n {
+        cls.push(un_cc_of(&ck, &cc, flat[k]));
+        k = k + 1;
+    }
+    let swapped: bool = true;
+    while swapped {
+        swapped = false;
+        let j: i64 = 0;
+        while j < n - 1 {
+            let a: i64 = cls[j];
+            let b: i64 = cls[j + 1];
+            if b != 0 && a > b {
+                let tmp: i64 = flat[j];
+                flat[j] = flat[j + 1];
+                flat[j + 1] = tmp;
+                cls[j] = b;
+                cls[j + 1] = a;
+                swapped = true;
+            };
+            j = j + 1;
+        }
+    }
+    return flat;
 }

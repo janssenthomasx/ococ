@@ -1,0 +1,196 @@
+// Shared differential harness helpers for the unicode_norm
+// crate (no main): the per-section harness files
+// unicode_norm_harness_{cc,cd,d1a,d1b,sq}.sla import this
+// file. The differential is split into five programs so each
+// test_sla run finishes well inside runner time limits under
+// CPU sharing; run_unicode_norm_diff.sh concatenates their
+// canonical outputs in oracle order.
+@import "../src/unicode_norm.sla"
+@import "../../str_util/src/str_util.sla"
+@import "unicode_norm_cases.sla"
+
+// Canonical output uses one format+println per line: the
+// Str-concat chain form (sa_string_concat per fragment) runs
+// orders of magnitude slower in the test interpreter at
+// 5553 lines (probed 2026-12-19: 1282 format lines 0.06s
+// user vs concat-chain sections not finishing in 10 min).
+fn canon_from(v: Vec<i64>, i: i64, acc: string) -> string {
+    if i >= len(v) { return acc; };
+    if i == 0 { return canon_from(v, 1, format("{}{}", acc, v[0])); };
+    return canon_from(v, i + 1, format("{},{}", acc, v[i]));
+}
+
+fn canon_s(v: Vec<i64>) -> string {
+    return canon_from(v, 0, format("{}:", len(v)));
+}
+
+fn single(cp: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(cp);
+    return v;
+}
+
+fn vec_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn seq_at(flat: Vec<i64>, idx: i64) -> Vec<i64> {
+    let pos: i64 = 0;
+    let cur: i64 = 0;
+    while cur < idx {
+        pos = pos + 1 + flat[pos];
+        cur = cur + 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < flat[pos] {
+        out.push(flat[pos + 1 + k]);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn line_cc(tag: string, cp: i64, cls: i64) {
+    println(format("{} {} {}", tag, cp, cls));
+}
+
+fn run_cc(ck: &Vec<i64>, cc: &Vec<i64>) {
+    let i: i64 = 0;
+    while i < len(ck) {
+        line_cc("CC", ck[i], un_cc_of(ck, cc, ck[i]));
+        i = i + 1;
+    }
+}
+
+fn run_cg(ck: &Vec<i64>, cc: &Vec<i64>) {
+    let gaps: Vec<i64> = un_case_gap_samples();
+    let i: i64 = 0;
+    while i < len(gaps) {
+        line_cc("CG", gaps[i], un_cc_of(ck, cc, gaps[i]));
+        i = i + 1;
+    }
+}
+
+fn run_cd(dk: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>) {
+    let i: i64 = 0;
+    while i < len(dk) {
+        line_cc("CD", dk[i], un_cc_of(ck, cc, dk[i]));
+        i = i + 1;
+    }
+}
+
+fn run_d1_range(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>, lo: i64, hi: i64) {
+    let i: i64 = lo;
+    while i < hi {
+        let out: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, single(dk[i]));
+        line_d1(dk[i], out);
+        i = i + 1;
+    }
+}
+
+// D1 lines use i64-only format templates by output length
+// (max expansion of a single table key is 4): a format call
+// carrying a variable string argument costs ~50-100ms in
+// the test interpreter (runtime string read), which made
+// the 2061-line D1 sections take minutes of CPU per
+// section; i64-only formats are three orders cheaper
+// (probed 2026-12-19).
+fn line_d1(cp: i64, v: Vec<i64>) {
+    let n: i64 = len(v);
+    if n == 0 { println(format("D1 {} 0:", cp)); return; };
+    if n == 1 { println(format("D1 {} 1:{}", cp, v[0])); return; };
+    if n == 2 { println(format("D1 {} 2:{},{}", cp, v[0], v[1])); return; };
+    if n == 3 { println(format("D1 {} 3:{},{},{}", cp, v[0], v[1], v[2])); return; };
+    if n == 4 { println(format("D1 {} 4:{},{},{},{}", cp, v[0], v[1], v[2], v[3])); return; };
+    println(format("D1 {} {}", cp, canon_s(v)));
+}
+
+fn run_sq(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>, flat: Vec<i64>) {
+    let i: i64 = 0;
+    while i < un_case_seq_count() {
+        let seq: Vec<i64> = seq_at(flat, i);
+        println(format("SQ {} in={} out={}", i, canon_s(seq), canon_s(unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, seq))));
+        i = i + 1;
+    }
+}
+
+fn run_id(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>, flat: Vec<i64>) {
+    let i: i64 = 0;
+    while i < un_case_seq_count() {
+        let once: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, seq_at(flat, i));
+        let twice: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, once);
+        let eq: i64 = 0;
+        if vec_eq(once, twice) { eq = 1; };
+        println(format("ID {} eq={} out={}", i, eq, canon_s(twice)));
+        i = i + 1;
+    }
+}
+
+fn run_is(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, ck: &Vec<i64>, cc: &Vec<i64>) {
+    let keys: Vec<i64> = un_case_is_keys();
+    let i: i64 = 0;
+    while i < len(keys) {
+        let once: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, single(keys[i]));
+        let twice: Vec<i64> = unicode_norm_decompose_t(dk, dp1, dp2, ck, cc, once);
+        let eq: i64 = 0;
+        if vec_eq(once, twice) { eq = 1; };
+        println(format("IS {} eq={} out={}", keys[i], eq, canon_s(twice)));
+        i = i + 1;
+    }
+}
+
+fn run_wc(ck: &Vec<i64>) {
+    let i: i64 = 0;
+    while i < 3 {
+        line_cc("WC", ck[i], unicode_norm_combining_class(ck[i]));
+        i = i + 1;
+    }
+}
+
+// WD/WS lines use i64-only format templates by output
+// length (oracle maxima: WD 2, WS 1) instead of canon_s:
+// keeping the recursive string-arg canon out of the
+// wrapper-reaching program keeps its frontend compile
+// bounded (the combined W program exceeded 800s CPU
+// compile under sharing, probed 2026-12-19/20).
+fn line_wd(cp: i64, v: Vec<i64>) {
+    let n: i64 = len(v);
+    if n == 0 { println(format("WD {} 0:", cp)); return; };
+    if n == 1 { println(format("WD {} 1:{}", cp, v[0])); return; };
+    if n == 2 { println(format("WD {} 2:{},{}", cp, v[0], v[1])); return; };
+    if n == 3 { println(format("WD {} 3:{},{},{}", cp, v[0], v[1], v[2])); return; };
+    if n == 4 { println(format("WD {} 4:{},{},{},{}", cp, v[0], v[1], v[2], v[3])); return; };
+    println(format("WD {} OVERFLOW:{}", cp, n));
+}
+
+fn line_ws(idx: i64, v: Vec<i64>) {
+    let n: i64 = len(v);
+    if n == 0 { println(format("WS {} out=0:", idx)); return; };
+    if n == 1 { println(format("WS {} out=1:{}", idx, v[0])); return; };
+    if n == 2 { println(format("WS {} out=2:{},{}", idx, v[0], v[1])); return; };
+    if n == 3 { println(format("WS {} out=3:{},{},{}", idx, v[0], v[1], v[2])); return; };
+    if n == 4 { println(format("WS {} out=4:{},{},{},{}", idx, v[0], v[1], v[2], v[3])); return; };
+    println(format("WS {} out=OVERFLOW:{}", idx, n));
+}
+
+fn run_wd(dk: &Vec<i64>) {
+    let i: i64 = 0;
+    while i < 3 {
+        line_wd(dk[i], unicode_norm_decompose(single(dk[i])));
+        i = i + 1;
+    }
+}
+
+fn run_ws(flat: Vec<i64>) {
+    let i: i64 = 0;
+    while i < 2 {
+        line_ws(i, unicode_norm_decompose(seq_at(flat, i)));
+        i = i + 1;
+    }
+}
