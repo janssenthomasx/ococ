@@ -1,0 +1,4 @@
+name = "auth_models"
+deps = ["str_util", "json", "env_util"]
+entry = "src/auth_models.sla"
+oracle = "lib/auth_models.ml"

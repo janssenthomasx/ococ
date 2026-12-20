@@ -1,0 +1,43 @@
+// Probe 2: Str copy idioms from Vec<Str> index reads (native backend).
+@import "../src/auth_models.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn bytes_copy(s: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        v.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn main() -> i32 {
+    let a: Str = lit("hello");
+    str_println(i64s(str_cat(a, str_empty()).len as i64));
+    str_println(str_cat(a, str_empty()));
+    let v: Vec<Str> = Vec::new();
+    v.push(lit("first"));
+    v.push(lit("second"));
+    str_println(i64s(v[0].len as i64));
+    str_println(i64s(v[1].len as i64));
+    str_println(v[1]);
+    let w: Vec<Str> = Vec::new();
+    w.push(bytes_copy(v[0]));
+    w.push(bytes_copy(v[1]));
+    str_println(w[0]);
+    str_println(w[1]);
+    let u: Vec<Str> = Vec::new();
+    u.push(str_sub(v[0], 0, v[0].len));
+    u.push(str_sub(v[1], 0, v[1].len));
+    str_println(u[0]);
+    str_println(u[1]);
+    return 0;
+}

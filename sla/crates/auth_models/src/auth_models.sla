@@ -1,0 +1,583 @@
+// Auth_models -- SLA port of lib/auth_models.ml (auth list /
+// models command output logic). Behavior-equivalent: same
+// connection resolution order (shared groups in order, each
+// group's entries reversed from store order, then own
+// credentials reversed, then present env vars in method order),
+// same JSON shapes/field orders, same default-format padding
+// (name to max+2, source to 28), same empty outputs, and the
+// models sort uses Fuzzy.locale_compare (ported below from
+// lib/fuzzy.ml + Tui_util.decode, byte-exact).
+//
+// Dependency mappings:
+//   - Credential store: the store lookup itself belongs to the
+//     credential segment; connections() takes the already-listed
+//     entries (Credential.list store id, store order) as data.
+//     Credential.method_name is ported here over a CredValue
+//     tag enum (only the method name is observable in this
+//     module). The shared group's status_of callback becomes
+//     precomputed per-entry statuses (GAPS.md G12).
+//   - getenv -> Vec<EnvPair> assoc environment (G12); a name
+//     counts as present iff getenv returns Some non-empty.
+//   - Json.to_string_pretty -> json_t_to_string_pretty (json
+//     crate, added for this module).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../env_util/src/env_util.sla"
+
+struct AuthStatus {
+    message: Str,
+    url: Option<Str>,
+}
+
+struct AuthCredConn {
+    id: Str,
+    label: Str,
+    method_name: Str,
+    status: Option<AuthStatus>,
+    identity: Option<Str>,
+}
+
+struct AuthEnvConn {
+    name: Str,
+    status: Option<AuthStatus>,
+}
+
+enum AuthConnection {
+    Credential(AuthCredConn),
+    Env(AuthEnvConn),
+}
+
+struct AuthIntegration {
+    id: Str,
+    name: Str,
+    connections: Vec<AuthConnection>,
+}
+
+enum AuthFormat {
+    Default,
+    Json,
+}
+
+enum CredValue {
+    Key,
+    OAuth,
+    External,
+}
+
+struct CredEntry {
+    id: Str,
+    label: Str,
+    value: CredValue,
+}
+
+struct AuthSharedEntry {
+    entry: CredEntry,
+    status: Option<AuthStatus>,
+}
+
+struct AuthSharedGroup {
+    identity_name: Str,
+    entries: Vec<AuthSharedEntry>,
+}
+
+struct AuthModel {
+    provider_id: Str,
+    id: Str,
+}
+
+fn auth_format_of_string(s: Str) -> Result<AuthFormat, Str> {
+    if str_equal(s, str_from_string("default")) { return Ok(AuthFormat::Default); };
+    if str_equal(s, str_from_string("json")) { return Ok(AuthFormat::Json); };
+    return Err(str_cat(str_from_string("Invalid format: "), s));
+}
+
+fn auth_credential_method_name(v: CredValue) -> Str {
+    return match v {
+        CredValue::Key => { str_from_string("key") },
+        CredValue::OAuth => { str_from_string("oauth") },
+        CredValue::External => { str_from_string("external") }
+    };
+}
+
+fn auth_shared_connections(shared: Vec<AuthSharedGroup>) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let gi: i64 = 0;
+    while gi < len(shared) {
+        let group: AuthSharedGroup = shared[gi];
+        // List.rev of the group's store-order entries
+        let i: i64 = len(group.entries) - 1;
+        while i >= 0 {
+            let e: AuthSharedEntry = group.entries[i];
+            out.push(AuthConnection::Credential(AuthCredConn {
+                id: e.entry.id,
+                label: e.entry.label,
+                method_name: auth_credential_method_name(e.entry.value),
+                status: e.status,
+                identity: Some(group.identity_name),
+            }));
+            i = i - 1;
+        }
+        gi = gi + 1;
+    }
+    return out;
+}
+
+fn auth_connections(
+    own_entries: Vec<CredEntry>,
+    shared: Vec<AuthSharedGroup>,
+    env_names: Vec<Str>,
+    env: Vec<EnvPair>
+) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = auth_shared_connections(shared);
+    let i: i64 = len(own_entries) - 1;
+    while i >= 0 {
+        let e: CredEntry = own_entries[i];
+        out.push(AuthConnection::Credential(AuthCredConn {
+            id: e.id,
+            label: e.label,
+            method_name: auth_credential_method_name(e.value),
+            status: None,
+            identity: None,
+        }));
+        i = i - 1;
+    }
+    let ni: i64 = 0;
+    while ni < len(env_names) {
+        let present: bool = match env_assoc_opt(env, env_names[ni]) {
+            Some(v) => { v.len != 0 },
+            None => { false }
+        };
+        if present {
+            out.push(AuthConnection::Env(AuthEnvConn {
+                name: env_names[ni],
+                status: None,
+            }));
+        };
+        ni = ni + 1;
+    }
+    return out;
+}
+
+fn auth_integration_of_store(
+    id: Str,
+    name: Str,
+    own_entries: Vec<CredEntry>,
+    shared: Vec<AuthSharedGroup>,
+    env_names: Vec<Str>,
+    env: Vec<EnvPair>
+) -> AuthIntegration {
+    return AuthIntegration {
+        id: id,
+        name: name,
+        connections: auth_connections(own_entries, shared, env_names, env),
+    };
+}
+
+// --- JSON projection ---
+
+fn am_jpush(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: str_from_string(key), value: value });
+    return fields;
+}
+
+fn am_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn auth_status_to_json(status: AuthStatus) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = am_jpush(fields, "status", am_jstr(str_from_string("needs_auth")));
+    fields = am_jpush(fields, "message", am_jstr(status.message));
+    match status.url {
+        Some(url) => { fields = am_jpush(fields, "url", am_jstr(url)); },
+        None => {}
+    }
+    return JsonT::JObject(fields);
+}
+
+fn am_cred_to_json(c: AuthCredConn) -> JsonT {
+    let c_status: Option<AuthStatus> = c.status;
+    let c_identity: Option<Str> = c.identity;
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = am_jpush(fields, "type", am_jstr(str_from_string("credential")));
+    fields = am_jpush(fields, "id", am_jstr(c.id));
+    fields = am_jpush(fields, "label", am_jstr(c.label));
+    fields = am_jpush(fields, "method", am_jstr(c.method_name));
+    match c_status {
+        Some(s) => { fields = am_jpush(fields, "status", auth_status_to_json(s)); },
+        None => {}
+    }
+    match c_identity {
+        Some(identity) => {
+            let inner: Vec<JsonTField> = Vec::new();
+            inner = am_jpush(inner, "identity", am_jstr(identity));
+            fields = am_jpush(fields, "experimental", JsonT::JObject(inner));
+        },
+        None => {}
+    }
+    return JsonT::JObject(fields);
+}
+
+fn am_env_to_json(c: AuthEnvConn) -> JsonT {
+    let c_status: Option<AuthStatus> = c.status;
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = am_jpush(fields, "type", am_jstr(str_from_string("env")));
+    fields = am_jpush(fields, "name", am_jstr(c.name));
+    match c_status {
+        Some(s) => { fields = am_jpush(fields, "status", auth_status_to_json(s)); },
+        None => {}
+    }
+    return JsonT::JObject(fields);
+}
+
+fn auth_connection_to_json(conn: AuthConnection) -> JsonT {
+    return match conn {
+        AuthConnection::Credential(c) => { am_cred_to_json(c) },
+        AuthConnection::Env(c) => { am_env_to_json(c) }
+    };
+}
+
+fn am_connections_json(connections: Vec<AuthConnection>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(connections) {
+        out.push(auth_connection_to_json(connections[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn am_integration_json(integration: AuthIntegration) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = am_jpush(fields, "id", am_jstr(integration.id));
+    fields = am_jpush(fields, "name", am_jstr(integration.name));
+    fields = am_jpush(fields, "connections", JsonT::JArray(am_connections_json(integration.connections)));
+    return JsonT::JObject(fields);
+}
+
+// --- auth list output ---
+
+fn auth_pad_end(width: i64, text: Str) -> Str {
+    if text.len as i64 >= width { return text; };
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        out.push(str_byte(text, i) as u8);
+        i = i + 1;
+    }
+    let pad: i64 = width - text.len as i64;
+    let k: i64 = 0;
+    while k < pad {
+        out.push(32);
+        k = k + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct AmRow {
+    name: Str,
+    source: Str,
+    kind: Str,
+}
+
+fn am_rows(integrations: Vec<AuthIntegration>) -> Vec<AmRow> {
+    let rows: Vec<AmRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integrations) {
+        let integration: AuthIntegration = integrations[i];
+        let j: i64 = 0;
+        while j < len(integration.connections) {
+            match integration.connections[j] {
+                AuthConnection::Credential(c) => {
+                    rows.push(AmRow { name: integration.name, source: c.label, kind: str_from_string("stored") });
+                },
+                AuthConnection::Env(c) => {
+                    rows.push(AmRow { name: integration.name, source: c.name, kind: str_from_string("environment") });
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn am_with_connections(integrations: Vec<AuthIntegration>) -> Vec<AuthIntegration> {
+    let out: Vec<AuthIntegration> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integrations) {
+        if len(integrations[i].connections) != 0 {
+            out.push(integrations[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn am_auth_list_json(integrations: Vec<AuthIntegration>) -> Str {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integrations) {
+        items.push(am_integration_json(integrations[i]));
+        i = i + 1;
+    }
+    return str_cat(json_t_to_string_pretty(JsonT::JArray(items)), str_from_string("\n"));
+}
+
+fn am_auth_list_default(integrations: Vec<AuthIntegration>) -> Str {
+    let rows: Vec<AmRow> = am_rows(integrations);
+    if len(rows) == 0 {
+        return str_from_string("No authenticated integrations\n");
+    };
+    let width: i64 = 0;
+    let i: i64 = 0;
+    while i < len(rows) {
+        if rows[i].name.len as i64 > width { width = rows[i].name.len as i64; };
+        i = i + 1;
+    }
+    width = width + 2;
+    let out: Str = str_empty();
+    i = 0;
+    while i < len(rows) {
+        if i > 0 { out = str_cat(out, str_from_string("\n")); };
+        out = str_cat(out, auth_pad_end(width, rows[i].name));
+        out = str_cat(out, auth_pad_end(28, rows[i].source));
+        out = str_cat(out, rows[i].kind);
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("\n"));
+}
+
+fn auth_list_output(format: AuthFormat, integrations: Vec<AuthIntegration>) -> Str {
+    let filtered: Vec<AuthIntegration> = am_with_connections(integrations);
+    return match format {
+        AuthFormat::Json => { am_auth_list_json(filtered) },
+        AuthFormat::Default => { am_auth_list_default(filtered) }
+    };
+}
+
+// --- Fuzzy.locale_compare (lib/fuzzy.ml, Tui_util.decode) ---
+
+// UTF-8 decode at byte i: (codepoint, step). Invalid sequences
+// yield U+FFFD with step 1, exactly Tui_util.decode.
+fn am_decode(s: Str, i: i64) -> i64 {
+    // returns cp * 8 + step
+    let n: i64 = s.len as i64;
+    let c: i64 = str_byte(s, i as u64);
+    if c < 128 { return c * 8 + 1; };
+    if c >= 194 && c < 224 && am_cont(s, i + 1) {
+        return (((c & 31) << 6) | (str_byte(s, (i + 1) as u64) & 63)) * 8 + 2;
+    };
+    if c >= 224 && c < 240 && i + 2 < n && am_cont(s, i + 1) && am_cont(s, i + 2) && am_e0_ok(s, c, i) {
+        return (((c & 15) << 12) | ((str_byte(s, (i + 1) as u64) & 63) << 6) | (str_byte(s, (i + 2) as u64) & 63)) * 8 + 3;
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && am_cont(s, i + 1) && am_cont(s, i + 2) && am_cont(s, i + 3) && am_f0_ok(s, c, i) {
+        return (((c & 7) << 18) | ((str_byte(s, (i + 1) as u64) & 63) << 12) | ((str_byte(s, (i + 2) as u64) & 63) << 6) | (str_byte(s, (i + 3) as u64) & 63)) * 8 + 4;
+    };
+    return 65533 * 8 + 1;
+}
+
+fn am_cont(s: Str, j: i64) -> bool {
+    if j >= s.len as i64 { return false; };
+    let b: i64 = str_byte(s, j as u64);
+    return b >= 128 && b < 192;
+}
+
+fn am_e0_ok(s: Str, c: i64, i: i64) -> bool {
+    if c == 224 { return str_byte(s, (i + 1) as u64) >= 160; };
+    if c == 237 { return str_byte(s, (i + 1) as u64) < 160; };
+    return true;
+}
+
+fn am_f0_ok(s: Str, c: i64, i: i64) -> bool {
+    if c == 240 { return str_byte(s, (i + 1) as u64) >= 144; };
+    if c == 244 { return str_byte(s, (i + 1) as u64) < 144; };
+    return true;
+}
+
+fn am_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let packed: i64 = am_decode(s, i);
+        out.push(packed / 8);
+        i = i + packed % 8;
+    }
+    return out;
+}
+
+// locale_primary packed as class * 2^21 + value (value < 2^21).
+fn am_locale_primary(cp: i64) -> i64 {
+    let symbols: Str = str_from_string(" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$");
+    let i: u64 = 0;
+    let found: i64 = 0 - 1;
+    while i < symbols.len && found < 0 {
+        if str_byte(symbols, i) == cp { found = i as i64; };
+        i = i + 1;
+    }
+    if found >= 0 { return found; };
+    if cp >= 48 && cp <= 57 { return 2097152 + cp; };
+    if cp >= 65 && cp <= 90 { return 4194304 + cp + 32; };
+    if cp >= 97 && cp <= 122 { return 4194304 + cp; };
+    return 6291456 + cp;
+}
+
+fn am_is_uppercase_cp(cp: i64) -> bool {
+    if cp >= 65 && cp <= 90 { return true; };
+    if cp >= 192 && cp <= 222 && cp != 215 { return true; };
+    if cp >= 913 && cp <= 939 && cp != 930 { return true; };
+    if cp >= 1040 && cp <= 1071 { return true; };
+    return false;
+}
+
+fn am_compare_i64_lists(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    let i: i64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while !done {
+        if i >= len(a) && i >= len(b) {
+            done = true;
+        } else if i >= len(a) {
+            result = 0 - 1;
+            done = true;
+        } else if i >= len(b) {
+            result = 1;
+            done = true;
+        } else if a[i] != b[i] {
+            if a[i] < b[i] { result = 0 - 1; } else { result = 1; };
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return result;
+}
+
+fn am_compare_bool_lists(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    // OCaml compare on bool: false < true
+    let i: i64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while !done {
+        if i >= len(a) && i >= len(b) {
+            done = true;
+        } else if i >= len(a) {
+            result = 0 - 1;
+            done = true;
+        } else if i >= len(b) {
+            result = 1;
+            done = true;
+        } else {
+            let ua: bool = am_is_uppercase_cp(a[i]);
+            let ub: bool = am_is_uppercase_cp(b[i]);
+            if ua != ub {
+                if ua { result = 1; } else { result = 0 - 1; };
+                done = true;
+            } else {
+                i = i + 1;
+            };
+        };
+    }
+    return result;
+}
+
+fn am_string_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { result = 0 - 1; } else { result = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if done { return result; };
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn am_primary_list(cps: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        out.push(am_locale_primary(cps[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn auth_locale_compare(a: Str, b: Str) -> i64 {
+    let a_cps: Vec<i64> = am_codepoints(a);
+    let b_cps: Vec<i64> = am_codepoints(b);
+    let primary: i64 = am_compare_i64_lists(am_primary_list(a_cps), am_primary_list(b_cps));
+    if primary != 0 { return primary; };
+    let case_cmp: i64 = am_compare_bool_lists(a_cps, b_cps);
+    if case_cmp != 0 { return case_cmp; };
+    return am_string_compare(a, b);
+}
+
+// Deep-copy a Str byte by byte. str_cat(s, "") may alias s's
+// buffer under the native backend, so a Vec<Str> rebuild that
+// drops the source vec leaves dangling elements (probe
+// am_probe2.sla: byte copies survive, str_cat copies do not).
+fn am_str_copy(s: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        v.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+// Stable sort (OCaml List.sort) by locale_compare. In-place
+// insertion: rebuilding via `out = next` Vec<Str> reassignment
+// leaves dangling elements under the native backend (probes
+// am_probe.sla/am_probe2.sla), so elements are shifted with
+// index assignment and every stored Str is a byte copy.
+fn am_sort_lines(lines: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        out.push(am_str_copy(lines[i]));
+        let j: i64 = len(out) - 1;
+        let swapping: bool = true;
+        while j > 0 && swapping {
+            if auth_locale_compare(out[j - 1], out[j]) > 0 {
+                let tmp: Str = am_str_copy(out[j - 1]);
+                out[j - 1] = am_str_copy(out[j]);
+                out[j] = tmp;
+                j = j - 1;
+            } else {
+                swapping = false;
+            };
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn auth_models_output(models: Vec<AuthModel>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models) {
+        lines.push(str_cat(str_cat(models[i].provider_id, str_from_string("/")), models[i].id));
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = am_sort_lines(lines);
+    if len(sorted) == 0 { return str_empty(); };
+    let out: Str = str_empty();
+    i = 0;
+    while i < len(sorted) {
+        if i > 0 { out = str_cat(out, str_from_string("\n")); };
+        out = str_cat(out, sorted[i]);
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("\n"));
+}

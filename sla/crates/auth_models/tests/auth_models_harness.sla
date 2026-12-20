@@ -1,0 +1,372 @@
+// Differential harness for the auth_models crate.
+@import "../src/auth_models.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn status1() -> AuthStatus {
+    return AuthStatus { message: lit("Sign in required"), url: Some(lit("https://example.test/auth")) };
+}
+
+fn status2() -> AuthStatus {
+    return AuthStatus { message: lit("expired"), url: None };
+}
+
+fn cred(id: string, label: string, value: CredValue) -> CredEntry {
+    return CredEntry { id: lit(id), label: lit(label), value: value };
+}
+
+// Credential.list order for the oracle store (all active, seq
+// ascending): anthropic [c1, c2], openai [c3], shared-x
+// [s1, s2], shared-y [s3].
+fn own_at(k: i64) -> Vec<CredEntry> {
+    let out: Vec<CredEntry> = Vec::new();
+    if k == 0 {
+        out.push(cred("c1", "First Key", CredValue::Key));
+        out.push(cred("c2", "Second OAuth", CredValue::OAuth));
+    };
+    if k == 1 {
+        out.push(cred("c3", "Ext", CredValue::External));
+    };
+    return out;
+}
+
+fn shared_groups() -> Vec<AuthSharedGroup> {
+    let g1_entries: Vec<AuthSharedEntry> = Vec::new();
+    g1_entries.push(AuthSharedEntry { entry: cred("s1", "Shared Key", CredValue::Key), status: None });
+    g1_entries.push(AuthSharedEntry { entry: cred("s2", "Shared OAuth", CredValue::OAuth), status: Some(status1()) });
+    let g2_entries: Vec<AuthSharedEntry> = Vec::new();
+    g2_entries.push(AuthSharedEntry { entry: cred("s3", "Shared Y", CredValue::Key), status: Some(status2()) });
+    let out: Vec<AuthSharedGroup> = Vec::new();
+    out.push(AuthSharedGroup { identity_name: lit("alice"), entries: g1_entries });
+    out.push(AuthSharedGroup { identity_name: lit("bob"), entries: g2_entries });
+    return out;
+}
+
+fn env1() -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = Vec::new();
+    e.push(env_pair("ANTHROPIC_API_KEY", "sk-x"));
+    e.push(env_pair("EMPTY", ""));
+    return e;
+}
+
+fn names1() -> Vec<Str> {
+    let n: Vec<Str> = Vec::new();
+    n.push(lit("ANTHROPIC_API_KEY"));
+    n.push(lit("MISSING"));
+    n.push(lit("EMPTY"));
+    return n;
+}
+
+fn dump_cred(x: AuthCredConn) -> Str {
+    let x_status: Option<AuthStatus> = x.status;
+    let x_identity: Option<Str> = x.identity;
+    let s: Str = lit("cred ");
+    s = str_cat(s, x.id);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, esc(x.label));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, x.method_name);
+    s = str_cat(s, lit(" st="));
+    s = str_cat(s, match x_status {
+        Some(st) => { esc(st.message) },
+        None => { lit("none") }
+    });
+    s = str_cat(s, lit(" idn="));
+    s = str_cat(s, match x_identity {
+        Some(i) => { i },
+        None => { lit("none") }
+    });
+    return s;
+}
+
+fn dump_env(x: AuthEnvConn) -> Str {
+    let x_status: Option<AuthStatus> = x.status;
+    let s: Str = lit("env ");
+    s = str_cat(s, x.name);
+    s = str_cat(s, lit(" st="));
+    s = str_cat(s, match x_status {
+        Some(st) => { esc(st.message) },
+        None => { lit("none") }
+    });
+    return s;
+}
+
+fn dump_connection(c: AuthConnection) -> Str {
+    match c {
+        AuthConnection::Credential(x) => { return dump_cred(x); },
+        AuthConnection::Env(x) => { return dump_env(x); }
+    }
+    return lit("");
+}
+
+fn dump_connections(tag: string, cs: Vec<AuthConnection>) {
+    let i: i64 = 0;
+    while i < len(cs) {
+        let line: Str = lit(tag);
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, i64s(i));
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, dump_connection(cs[i]));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn integrations() -> Vec<AuthIntegration> {
+    let out: Vec<AuthIntegration> = Vec::new();
+    out.push(auth_integration_of_store(lit("anthropic"), lit("Anthropic"), own_at(0), shared_groups(), names1(), env1()));
+    let n2: Vec<Str> = Vec::new();
+    n2.push(lit("OPENAI_API_KEY"));
+    out.push(auth_integration_of_store(lit("openai"), lit("OpenAI"), own_at(1), Vec::new(), n2, Vec::new()));
+    out.push(auth_integration_of_store(lit("nobody"), lit("Nobody"), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    let env_conns: Vec<AuthConnection> = Vec::new();
+    env_conns.push(AuthConnection::Env(AuthEnvConn { name: lit("SOME_KEY"), status: Some(status2()) }));
+    out.push(AuthIntegration { id: lit("envonly"), name: lit("Env Only Long Name"), connections: env_conns });
+    return out;
+}
+
+fn conn_at(k: i64) -> AuthConnection {
+    if k == 0 {
+        let label_v: Vec<u8> = Vec::new();
+        label_v.push(76);
+        label_v.push(32);
+        label_v.push(34);
+        label_v.push(113);
+        label_v.push(34);
+        label_v.push(32);
+        label_v.push(92);
+        label_v.push(32);
+        label_v.push(10);
+        return AuthConnection::Credential(AuthCredConn {
+            id: lit("i1"),
+            label: str_from_vec(label_v),
+            method_name: lit("oauth"),
+            status: Some(status1()),
+            identity: Some(lit("alice")),
+        });
+    };
+    if k == 1 {
+        return AuthConnection::Credential(AuthCredConn {
+            id: lit("i2"),
+            label: str_empty(),
+            method_name: lit("key"),
+            status: None,
+            identity: None,
+        });
+    };
+    if k == 2 {
+        return AuthConnection::Env(AuthEnvConn { name: lit("K"), status: Some(status2()) });
+    };
+    return AuthConnection::Env(AuthEnvConn { name: lit("K2"), status: None });
+}
+
+fn models1() -> Vec<AuthModel> {
+    let out: Vec<AuthModel> = Vec::new();
+    out.push(AuthModel { provider_id: lit("openai"), id: lit("gpt-5") });
+    out.push(AuthModel { provider_id: lit("anthropic"), id: lit("claude-sonnet") });
+    out.push(AuthModel { provider_id: lit("openai"), id: lit("gpt-4o") });
+    out.push(AuthModel { provider_id: lit("OpenAI"), id: lit("gpt-5") });
+    out.push(AuthModel { provider_id: lit("a-provider"), id: lit("z-model") });
+    out.push(AuthModel { provider_id: lit("a_provider"), id: lit("a-model") });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("m_1") });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("m-1") });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("m 1") });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("M1") });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("m1") });
+    let e1: Vec<u8> = Vec::new();
+    e1.push(195);
+    e1.push(137);
+    e1.push(99);
+    e1.push(108);
+    e1.push(97);
+    e1.push(105);
+    e1.push(114);
+    out.push(AuthModel { provider_id: lit("p"), id: str_from_vec(e1) });
+    out.push(AuthModel { provider_id: lit("p"), id: lit("eclair") });
+    let bad: Vec<u8> = Vec::new();
+    bad.push(255);
+    bad.push(98);
+    bad.push(97);
+    bad.push(100);
+    out.push(AuthModel { provider_id: lit("p"), id: str_from_vec(bad) });
+    let trunc: Vec<u8> = Vec::new();
+    trunc.push(97);
+    trunc.push(195);
+    out.push(AuthModel { provider_id: lit("p"), id: str_from_vec(trunc) });
+    let surr: Vec<u8> = Vec::new();
+    surr.push(97);
+    surr.push(237);
+    surr.push(160);
+    surr.push(128);
+    out.push(AuthModel { provider_id: lit("p"), id: str_from_vec(surr) });
+    return out;
+}
+
+fn bytes_str(bs: Vec<u8>) -> Str {
+    return str_from_vec(bs);
+}
+
+fn lc_case(k: i64) -> i64 {
+    if k == 0 { return auth_locale_compare(lit("a"), lit("b")); };
+    if k == 1 { return auth_locale_compare(lit("a"), lit("A")); };
+    if k == 2 { return auth_locale_compare(lit("A"), lit("a")); };
+    if k == 3 { return auth_locale_compare(lit("a1"), lit("a-1")); };
+    if k == 4 { return auth_locale_compare(lit("a-1"), lit("a_1")); };
+    if k == 5 { return auth_locale_compare(lit("a_1"), lit("a 1")); };
+    if k == 6 { return auth_locale_compare(lit("a 1"), lit("a1")); };
+    if k == 7 { return auth_locale_compare(lit("abc"), lit("abd")); };
+    if k == 8 { return auth_locale_compare(lit("ab"), lit("abc")); };
+    if k == 9 { return auth_locale_compare(str_empty(), lit("a")); };
+    if k == 10 { return auth_locale_compare(str_empty(), str_empty()); };
+    if k == 11 {
+        let v: Vec<u8> = Vec::new();
+        v.push(195);
+        v.push(137);
+        return auth_locale_compare(bytes_str(v), lit("e"));
+    };
+    if k == 12 {
+        let v1: Vec<u8> = Vec::new();
+        v1.push(195);
+        v1.push(137);
+        let v2: Vec<u8> = Vec::new();
+        v2.push(195);
+        v2.push(169);
+        return auth_locale_compare(bytes_str(v1), bytes_str(v2));
+    };
+    if k == 13 {
+        let v1: Vec<u8> = Vec::new();
+        v1.push(206);
+        v1.push(145);
+        let v2: Vec<u8> = Vec::new();
+        v2.push(206);
+        v2.push(177);
+        return auth_locale_compare(bytes_str(v1), bytes_str(v2));
+    };
+    if k == 14 {
+        let v: Vec<u8> = Vec::new();
+        v.push(195);
+        v.push(169);
+        return auth_locale_compare(lit("z"), bytes_str(v));
+    };
+    if k == 15 { return auth_locale_compare(lit("9"), lit("a")); };
+    if k == 16 { return auth_locale_compare(lit("!"), lit("9")); };
+    if k == 17 {
+        let v1: Vec<u8> = Vec::new();
+        v1.push(97);
+        v1.push(195);
+        let v2: Vec<u8> = Vec::new();
+        v2.push(97);
+        v2.push(255);
+        return auth_locale_compare(bytes_str(v1), bytes_str(v2));
+    };
+    if k == 18 {
+        let v: Vec<u8> = Vec::new();
+        v.push(97);
+        v.push(240);
+        v.push(159);
+        v.push(152);
+        v.push(128);
+        return auth_locale_compare(bytes_str(v), lit("az"));
+    };
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(244);
+    v.push(144);
+    v.push(128);
+    v.push(128);
+    return auth_locale_compare(bytes_str(v), lit("az"));
+}
+
+fn fmt_input(k: i64) -> Str {
+    if k == 0 { return lit("default"); };
+    if k == 1 { return lit("json"); };
+    if k == 2 { return lit("yaml"); };
+    if k == 3 { return str_empty(); };
+    if k == 4 { return lit("JSON"); };
+    return lit("default ");
+}
+
+fn main() -> i32 {
+    let k: i64 = 0;
+    while k < 6 {
+        let line: Str = str_cat(lit("F"), i64s(k));
+        line = str_cat(line, match auth_format_of_string(fmt_input(k)) {
+            Ok(f) => {
+                match f {
+                    AuthFormat::Default => { lit(" default") },
+                    AuthFormat::Json => { lit(" json") }
+                }
+            },
+            Err(e) => { str_cat(lit(" err "), esc(e)) }
+        });
+        str_println(line);
+        k = k + 1;
+    }
+    dump_connections("CN1", auth_connections(own_at(0), shared_groups(), names1(), env1()));
+    dump_connections("CN2", auth_connections(own_at(1), Vec::new(), Vec::new(), Vec::new()));
+    let n3: Vec<Str> = Vec::new();
+    n3.push(lit("A"));
+    n3.push(lit("B"));
+    let e3: Vec<EnvPair> = Vec::new();
+    e3.push(env_pair("B", "v"));
+    dump_connections("CN3", auth_connections(Vec::new(), Vec::new(), n3, e3));
+    str_println(str_cat(lit("SJ "), esc(json_t_to_string(auth_status_to_json(status1())))));
+    str_println(str_cat(lit("SJ2 "), esc(json_t_to_string(auth_status_to_json(status2())))));
+    k = 0;
+    while k < 4 {
+        str_println(str_cat(str_cat(lit("CJ"), i64s(k)), str_cat(lit(" "), esc(json_t_to_string(auth_connection_to_json(conn_at(k)))))));
+        k = k + 1;
+    }
+    str_println(str_cat(lit("AL0 "), esc(auth_list_output(AuthFormat::Default, Vec::new()))));
+    str_println(str_cat(lit("AL1 "), esc(auth_list_output(AuthFormat::Default, integrations()))));
+    str_println(str_cat(lit("AL2 "), esc(auth_list_output(AuthFormat::Json, integrations()))));
+    str_println(str_cat(lit("AL3 "), esc(auth_list_output(AuthFormat::Json, Vec::new()))));
+    let x_conns: Vec<AuthConnection> = Vec::new();
+    x_conns.push(AuthConnection::Credential(AuthCredConn {
+        id: lit("i"),
+        label: lit("a-very-long-source-label-over-28-chars"),
+        method_name: lit("key"),
+        status: None,
+        identity: None,
+    }));
+    let x_ints: Vec<AuthIntegration> = Vec::new();
+    x_ints.push(AuthIntegration { id: lit("x"), name: lit("X"), connections: x_conns });
+    str_println(str_cat(lit("AL4 "), esc(auth_list_output(AuthFormat::Default, x_ints))));
+    str_println(str_cat(lit("MO0 "), esc(auth_models_output(Vec::new()))));
+    str_println(str_cat(lit("MO1 "), esc(auth_models_output(models1()))));
+    k = 0;
+    while k < 20 {
+        str_println(str_cat(str_cat(lit("LC"), i64s(k)), str_cat(lit(" "), i64s(lc_case(k)))));
+        k = k + 1;
+    }
+    return 0;
+}

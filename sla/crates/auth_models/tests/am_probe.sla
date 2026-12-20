@@ -1,0 +1,30 @@
+// Probe: isolate native-mode segfault in models_output (batch K objdiff).
+@import "../src/auth_models.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn main() -> i32 {
+    str_println(str_from_string("p1"));
+    str_println(i64s(auth_locale_compare(lit("b"), lit("a"))));
+    str_println(str_from_string("p2"));
+    let lines: Vec<Str> = Vec::new();
+    lines.push(lit("openai/gpt-5"));
+    lines.push(lit("anthropic/claude-sonnet"));
+    let sorted: Vec<Str> = am_sort_lines(lines);
+    str_println(str_from_string("p3"));
+    str_println(sorted[0]);
+    str_println(sorted[1]);
+    str_println(str_from_string("p4"));
+    let models: Vec<AuthModel> = Vec::new();
+    models.push(AuthModel { provider_id: lit("openai"), id: lit("gpt-5") });
+    models.push(AuthModel { provider_id: lit("anthropic"), id: lit("claude-sonnet") });
+    str_println(auth_models_output(models));
+    str_println(str_from_string("p5"));
+    return 0;
+}
