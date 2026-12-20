@@ -1,0 +1,586 @@
+// tool_glob: SLA port of ococ lib/tool_glob.ml (the glob tool).
+//
+// Host faces modelled as injected facts (TODO(G65)): the ripgrep
+// subprocess runner (fork/pipe/select, 30s timeout, early stop at
+// limit+1 items, 8KiB stderr cap) is injected as TgHost rg outcome
+// (raw stdout split lines, exit code, stderr, timed_out); Unix.stat
+// path typing as TgHost.path_kind; File_access external-directory
+// resolution (Tool_read.resolve_target) as TgExternal; the authorize
+// callback as TgHost.deny_at (index of the first denied request, -1
+// allows all; List.for_all short-circuits, the trace records each
+// request checked). HOME comes in as Option<Str> (TODO(G26)).
+// run_rg's line post-processing (split on '\n', drop empty lines,
+// Tool_bash.utf8_lossy) is reproduced in tg_execute over the raw
+// injected lines, so the filtering/lossy behaviour stays in the port.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn tg_lit(s: string) -> Str { return str_from_string(s); }
+
+fn tg_len(s: Str) -> i64 { return s.len as i64; }
+
+fn tg_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn tg_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = tg_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_replacement() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(0xEF as u8);
+    v.push(0xBF as u8);
+    v.push(0xBD as u8);
+    return str_from_vec(v);
+}
+
+fn tg_name() -> Str { return tg_lit("glob"); }
+fn tg_id() -> Str { return tg_lit("opencode.tool.glob"); }
+fn tg_description() -> Str {
+    return tg_lit("Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").");
+}
+fn tg_default_search_limit() -> i64 { return 100; }
+fn tg_default_search_timeout_ms() -> i64 { return 30000; }
+fn tg_timeout_message() -> Str {
+    return tg_lit("Search timed out after 30 seconds. Consider using a more specific path or pattern.");
+}
+
+// ---------- path handling ----------
+
+fn tg_is_absolute(path: Str) -> bool {
+    return tg_len(path) > 0 && str_byte(path, 0 as u64) == 47;
+}
+
+fn tg_expand_home(home: Option<Str>, path: Str) -> Str {
+    if str_equal(path, tg_lit("~")) {
+        return match home {
+            Some(h) => { h },
+            None => { path }
+        };
+    };
+    if tg_len(path) >= 2 && str_equal(str_sub(path, (0) as u64, (2) as u64), tg_lit("~/")) {
+        return match home {
+            Some(h) => { str_cat(h, str_sub(path, 1, (tg_len(path) - 1) as u64)) },
+            None => { path }
+        };
+    };
+    return path;
+}
+
+// OCaml String.split_on_char '/': empty parts are kept, "" -> [""].
+fn tg_split_slash(path: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tg_len(path) {
+        if str_byte(path, i as u64) == 47 {
+            parts.push(str_sub(path, (start) as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    parts.push(str_sub(path, start as u64, (tg_len(path) - start) as u64));
+    return parts;
+}
+
+fn tg_normalize(path: Str) -> Str {
+    let absolute: bool = tg_is_absolute(path);
+    let parts: Vec<Str> = tg_split_slash(path);
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if str_equal(part, tg_lit("")) || str_equal(part, tg_lit(".")) {
+        } else if str_equal(part, tg_lit("..")) {
+            if len(acc) > 0 {
+                let popped: Str = acc.pop().unwrap();
+            } else if !absolute {
+                acc.push(tg_lit(".."));
+            };
+        } else {
+            acc.push(part);
+        };
+        i = i + 1;
+    }
+    let joined: Str = tg_join(&acc, tg_lit("/"));
+    if absolute { return str_cat(tg_lit("/"), joined); };
+    if str_equal(joined, tg_lit("")) { return tg_lit("."); };
+    return joined;
+}
+
+fn tg_resolve(cwd: Str, home: Option<Str>, path: Str) -> Str {
+    let expanded: Str = tg_expand_home(home, path);
+    if tg_is_absolute(expanded) { return tg_normalize(expanded); };
+    return tg_normalize(str_cat(str_cat(cwd, tg_lit("/")), expanded));
+}
+
+fn tg_contains(root: Str, path: Str) -> bool {
+    if str_equal(root, path) { return true; };
+    if tg_len(path) <= tg_len(root) { return false; };
+    return str_equal(str_sub(path, 0, (tg_len(root) + 1) as u64), str_cat(root, tg_lit("/")));
+}
+
+fn tg_rindex_slash(path: Str) -> i64 {
+    let i: i64 = tg_len(path) - 1;
+    while i >= 0 {
+        if str_byte(path, i as u64) == 47 { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn tg_dirname(path: Str) -> Str {
+    let i: i64 = tg_rindex_slash(path);
+    if i < 0 { return tg_lit("."); };
+    if i == 0 { return tg_lit("/"); };
+    return str_sub(path, (0) as u64, (i) as u64);
+}
+
+fn tg_basename(path: Str) -> Str {
+    let i: i64 = tg_rindex_slash(path);
+    if i < 0 { return path; };
+    return str_sub(path, (i + 1) as u64, (tg_len(path) - i - 1) as u64);
+}
+
+fn tg_split_nonempty(p: Str) -> Vec<Str> {
+    let parts: Vec<Str> = tg_split_slash(p);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !str_equal(parts[i], tg_lit("")) { out.push(parts[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// path.relative(from, to) for absolute POSIX paths.
+fn tg_relative_to(from: Str, path: Str) -> Str {
+    let from_parts: Vec<Str> = tg_split_nonempty(from);
+    let path_parts: Vec<Str> = tg_split_nonempty(path);
+    let common: i64 = 0;
+    while common < len(from_parts) && common < len(path_parts)
+        && str_equal(from_parts[common], path_parts[common]) {
+        common = common + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = common;
+    while i < len(from_parts) {
+        parts.push(tg_lit(".."));
+        i = i + 1;
+    }
+    let j: i64 = common;
+    while j < len(path_parts) {
+        parts.push(path_parts[j]);
+        j = j + 1;
+    }
+    if len(parts) == 0 { return tg_lit("."); };
+    return tg_join(&parts, tg_lit("/"));
+}
+
+// ---------- types ----------
+
+struct TgInput {
+    pattern: Str,
+    has_path: bool,
+    path: Str,
+    hidden: i64, // -1 None, 0 Some false, 1 Some true
+    has_limit: bool,
+    limit: i64,
+}
+
+struct TgEntry {
+    path: Str,
+    entry_type: Str,
+}
+
+struct TgPermReq {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+    metadata: Vec<JsonTField>,
+}
+
+struct TgExternal {
+    has: bool,
+    resource: Str,
+    has_save: bool,
+    save: Str,
+}
+
+fn tg_no_external() -> TgExternal {
+    return TgExternal { has: false, resource: tg_lit(""), has_save: false, save: tg_lit("") };
+}
+
+fn tg_search_path(input: &TgInput) -> Str {
+    if input.has_path { return input.path; };
+    return tg_lit(".");
+}
+
+fn tg_meta_base(input: &TgInput) -> Vec<JsonTField> {
+    let metadata: Vec<JsonTField> = Vec::new();
+    metadata.push(JsonTField { key: tg_lit("root"), value: JsonT::JString(tg_search_path(input)) });
+    if input.has_path {
+        metadata.push(JsonTField { key: tg_lit("path"), value: JsonT::JString(input.path) });
+    };
+    return metadata;
+}
+
+fn tg_meta_tail(metadata: Vec<JsonTField>, input: &TgInput) -> Vec<JsonTField> {
+    if input.hidden >= 0 {
+        metadata.push(JsonTField { key: tg_lit("hidden"), value: JsonT::JBool(input.hidden == 1) });
+    };
+    if input.has_limit {
+        metadata.push(JsonTField { key: tg_lit("limit"), value: JsonT::JNumber(tg_i64_s(input.limit)) });
+    };
+    return metadata;
+}
+
+fn tg_external_req(external: TgExternal) -> TgPermReq {
+    let save: Vec<Str> = Vec::new();
+    if external.has_save { save.push(external.save); };
+    let resources: Vec<Str> = Vec::new();
+    resources.push(external.resource);
+    return TgPermReq {
+        action: tg_lit("external_directory"),
+        resources: resources,
+        has_save: external.has_save,
+        save: save,
+        metadata: Vec::new(),
+    };
+}
+
+fn tg_glob_req(input: &TgInput) -> TgPermReq {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(input.pattern);
+    let save: Vec<Str> = Vec::new();
+    save.push(tg_lit("*"));
+    return TgPermReq {
+        action: tg_name(),
+        resources: resources,
+        has_save: true,
+        save: save,
+        metadata: tg_meta_tail(tg_meta_base(input), input),
+    };
+}
+
+fn tg_permission_requests(external: TgExternal, input: &TgInput) -> Vec<TgPermReq> {
+    let requests: Vec<TgPermReq> = Vec::new();
+    if external.has {
+        requests.push(tg_external_req(external));
+    };
+    requests.push(tg_glob_req(input));
+    return requests;
+}
+
+// ---------- ripgrep discovery ----------
+
+fn tg_find_rg(which_result: Option<Str>, env_path: Option<Str>, env_executable: bool, downloaded: Option<Str>) -> Option<Str> {
+    match which_result {
+        Some(p) => { return Some(p); },
+        None => {}
+    };
+    match env_path {
+        Some(p) => {
+            if !str_equal(p, tg_lit("")) && env_executable { return Some(p); };
+        },
+        None => {}
+    };
+    return downloaded;
+}
+
+fn tg_is_trim_char(c: i64) -> bool {
+    return c == 32 || c == 10 || c == 13 || c == 9;
+}
+
+fn tg_trim(text: Str) -> Str {
+    let n: i64 = tg_len(text);
+    let a: i64 = 0;
+    while a < n && tg_is_trim_char(str_byte(text, a as u64)) { a = a + 1; }
+    let b: i64 = n;
+    while b > 0 && tg_is_trim_char(str_byte(text, (b - 1) as u64)) { b = b - 1; }
+    if b <= a { return tg_lit(""); };
+    return str_sub(text, (a) as u64, (b - a) as u64);
+}
+
+fn tg_invalid_glob_with_prefix(stderr: Str, prefix: Str) -> Option<Str> {
+    if tg_len(stderr) >= tg_len(prefix) && str_equal(str_sub(stderr, 0, tg_len(prefix) as u64), prefix) {
+        return Some(tg_trim(str_sub(stderr, tg_len(prefix) as u64, (tg_len(stderr) - tg_len(prefix)) as u64)));
+    };
+    return None;
+}
+
+// The original strips the [rg: ] prefix (rg 13 omits the program name)
+// and reports the rest after [error parsing glob ].
+fn tg_invalid_glob_message(stderr: Str) -> Option<Str> {
+    match tg_invalid_glob_with_prefix(stderr, tg_lit("rg: error parsing glob ")) {
+        Some(m) => { return Some(m); },
+        None => {}
+    };
+    return tg_invalid_glob_with_prefix(stderr, tg_lit("error parsing glob "));
+}
+
+fn tg_normalize_entry_path(line: Str) -> Str {
+    let value: Str = line;
+    while true {
+        if tg_len(value) >= 2 && str_equal(str_sub(value, (0) as u64, (2) as u64), tg_lit("./")) {
+            value = str_sub(value, 2, (tg_len(value) - 2) as u64);
+        } else if tg_len(value) > 0 && str_byte(value, 0 as u64) == 47 {
+            value = str_sub(value, 1, (tg_len(value) - 1) as u64);
+        } else {
+            return value;
+        };
+    }
+    return value;
+}
+
+// Tool_bash.utf8_lossy: valid sequences copied, otherwise one U+FFFD
+// per maximal invalid subpart.
+fn tg_utf8_seq_params(c: i64) -> i64 {
+    // packed: need * 65536 + lo * 256 + hi; 0 = invalid lead
+    if c >= 0xC2 && c <= 0xDF { return 2 * 65536 + 0x80 * 256 + 0xBF; };
+    if c == 0xE0 { return 3 * 65536 + 0xA0 * 256 + 0xBF; };
+    if c >= 0xE1 && c <= 0xEC { return 3 * 65536 + 0x80 * 256 + 0xBF; };
+    if c == 0xED { return 3 * 65536 + 0x80 * 256 + 0x9F; };
+    if c >= 0xEE && c <= 0xEF { return 3 * 65536 + 0x80 * 256 + 0xBF; };
+    if c == 0xF0 { return 4 * 65536 + 0x90 * 256 + 0xBF; };
+    if c >= 0xF1 && c <= 0xF3 { return 4 * 65536 + 0x80 * 256 + 0xBF; };
+    if c == 0xF4 { return 4 * 65536 + 0x80 * 256 + 0x8F; };
+    return 0;
+}
+
+fn tg_utf8_lossy(text: Str) -> Str {
+    let n: i64 = tg_len(text);
+    let out: Str = tg_lit("");
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(text, i as u64);
+        if c < 0x80 {
+            out = str_cat(out, str_sub(text, (i) as u64, (1) as u64));
+            i = i + 1;
+        } else {
+            let packed: i64 = tg_utf8_seq_params(c);
+            if packed == 0 {
+                out = str_cat(out, tg_replacement());
+                i = i + 1;
+            } else {
+                let need: i64 = packed / 65536;
+                let lo: i64 = (packed / 256) % 256;
+                let hi: i64 = packed % 256;
+                let valid: i64 = 1;
+                while valid < need && i + valid < n {
+                    let b: i64 = str_byte(text, (i + valid) as u64);
+                    let ok: bool = false;
+                    if valid == 1 { ok = b >= lo && b <= hi; } else { ok = b >= 0x80 && b <= 0xBF; };
+                    if !ok { break; };
+                    valid = valid + 1;
+                }
+                if valid == need {
+                    out = str_cat(out, str_sub(text, (i) as u64, (need) as u64));
+                    i = i + need;
+                } else {
+                    out = str_cat(out, tg_replacement());
+                    if valid < 1 { valid = 1; };
+                    i = i + valid;
+                };
+            };
+        };
+    }
+    return out;
+}
+
+fn tg_build_args(input: &TgInput) -> Vec<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(tg_lit("--no-config"));
+    args.push(tg_lit("--files"));
+    if input.hidden == 1 { args.push(tg_lit("--hidden")); };
+    args.push(str_cat(tg_lit("--glob="), input.pattern));
+    if input.hidden != 1 { args.push(tg_lit("--glob=!**/.*")); };
+    args.push(tg_lit("--glob=!**/.git/**"));
+    args.push(tg_lit("."));
+    return args;
+}
+
+// ---------- execute ----------
+
+struct TgHost {
+    home: Option<Str>,
+    rg: Option<Str>,
+    path_kind: i64, // -1 none, 0 directory, 1 file, 2 other
+    rg_code: i64,
+    rg_stderr: Str,
+    rg_timed_out: bool,
+    rg_lines: Vec<Str>, // raw stdout split lines (empties kept)
+    deny_at: i64,       // first denied request index, -1 allows all
+    external: TgExternal,
+}
+
+struct TgExecResult {
+    ok: bool,
+    err: Str,
+    entries: Vec<TgEntry>,
+    truncated: bool,
+    count: i64,
+    args: Vec<Str>,
+    requests: Vec<TgPermReq>,
+    auth_trace: Str,
+}
+
+fn tg_exec_error(err: Str, args: Vec<Str>, requests: Vec<TgPermReq>, trace: Str) -> TgExecResult {
+    return TgExecResult {
+        ok: false,
+        err: err,
+        entries: Vec::new(),
+        truncated: false,
+        count: 0,
+        args: args,
+        requests: requests,
+        auth_trace: trace,
+    };
+}
+
+fn tg_authorize(requests: &Vec<TgPermReq>, deny_at: i64) -> Str {
+    let trace: Str = tg_lit("");
+    let i: i64 = 0;
+    while i < len(requests) {
+        if i > 0 { trace = str_cat(trace, tg_lit(";")); };
+        trace = str_cat(trace, requests[i].action);
+        if i == deny_at { return trace; };
+        i = i + 1;
+    }
+    return trace;
+}
+
+fn tg_clean_lines(raw: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        if !str_equal(raw[i], tg_lit("")) { out.push(tg_utf8_lossy(raw[i])); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_entries_of(rows: &Vec<Str>, root: Str, from: Str) -> Vec<TgEntry> {
+    let entries: Vec<TgEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        let relative: Str = tg_normalize_entry_path(rows[i]);
+        let absolute: Str = tg_normalize(str_cat(str_cat(root, tg_lit("/")), relative));
+        entries.push(TgEntry { path: tg_relative_to(from, absolute), entry_type: tg_lit("file") });
+        i = i + 1;
+    }
+    return entries;
+}
+
+fn tg_execute_run(host: &TgHost, cwd: Str, location: Option<Str>, input: &TgInput, requests: Vec<TgPermReq>, trace: Str) -> TgExecResult {
+    let search_path: Str = tg_search_path(input);
+    if host.path_kind < 0 {
+        return tg_exec_error(str_cat(tg_lit("Search path does not exist: "), search_path), Vec::new(), requests, trace);
+    };
+    if host.path_kind != 0 {
+        return tg_exec_error(str_cat(tg_lit("Search path is not a directory: "), search_path), Vec::new(), requests, trace);
+    };
+    let limit: i64 = tg_default_search_limit();
+    if input.has_limit { limit = input.limit; };
+    let args: Vec<Str> = tg_build_args(input);
+    if host.rg_timed_out {
+        return tg_exec_error(tg_timeout_message(), args, requests, trace);
+    };
+    if host.rg_code == 2 {
+        match tg_invalid_glob_message(host.rg_stderr) {
+            Some(m) => {
+                return tg_exec_error(str_cat(tg_lit("Invalid glob in pattern "), m), args, requests, trace);
+            },
+            None => {}
+        };
+    };
+    if host.rg_code != 0 && host.rg_code != 1 && host.rg_code != 2 {
+        return tg_exec_error(str_cat(tg_lit("Unable to find files matching "), input.pattern), args, requests, trace);
+    };
+    return tg_execute_rows(host, cwd, location, input, requests, trace, args, limit);
+}
+
+fn tg_rows_of(host: &TgHost) -> Vec<Str> {
+    if host.rg_code == 1 { return Vec::new(); };
+    return tg_clean_lines(&host.rg_lines);
+}
+
+fn tg_execute_rows(host: &TgHost, cwd: Str, location: Option<Str>, input: &TgInput, requests: Vec<TgPermReq>, trace: Str, args: Vec<Str>, limit: i64) -> TgExecResult {
+    let rows: Vec<Str> = tg_rows_of(host);
+    let truncated: bool = len(rows) > limit;
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) && i < limit {
+        kept.push(rows[i]);
+        i = i + 1;
+    }
+    let root: Str = tg_resolve(cwd, host.home, tg_search_path(input));
+    let from: Str = cwd;
+    match location {
+        Some(l) => { from = l; },
+        None => {}
+    };
+    let entries: Vec<TgEntry> = tg_entries_of(&kept, root, from);
+    let count: i64 = len(entries);
+    return TgExecResult {
+        ok: true,
+        err: tg_lit(""),
+        entries: entries,
+        truncated: truncated,
+        count: count,
+        args: args,
+        requests: requests,
+        auth_trace: trace,
+    };
+}
+
+fn tg_execute(host: &TgHost, cwd: Str, location: Option<Str>, input: &TgInput) -> TgExecResult {
+    if input.has_limit && input.limit <= 0 {
+        return tg_exec_error(tg_lit("Limit must be a positive integer"), Vec::new(), Vec::new(), tg_lit(""));
+    };
+    let rg_found: bool = match host.rg {
+        Some(p) => { true },
+        None => { false }
+    };
+    if !rg_found {
+        return tg_exec_error(tg_lit("Search is not available on local yet."), Vec::new(), Vec::new(), tg_lit(""));
+    };
+    let requests: Vec<TgPermReq> = tg_permission_requests(host.external, input);
+    let trace: Str = tg_authorize(&requests, host.deny_at);
+    if host.deny_at >= 0 && host.deny_at < len(requests) {
+        return tg_exec_error(
+            str_cat(str_cat(tg_lit("Permission denied: "), tg_name()), str_cat(tg_lit(" "), input.pattern)),
+            Vec::new(), requests, trace);
+    };
+    return tg_execute_run(host, cwd, location, input, requests, trace);
+}
+
+// Model content lists absolute paths, as the original resolves each
+// entry against the location directory before rendering.
+fn tg_to_model_content(cwd: Str, home: Option<Str>, entries: &Vec<TgEntry>, truncated: bool) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    if len(entries) == 0 {
+        lines.push(tg_lit("No files found"));
+    } else {
+        let i: i64 = 0;
+        while i < len(entries) {
+            lines.push(tg_normalize(tg_resolve(cwd, home, entries[i].path)));
+            i = i + 1;
+        }
+    };
+    if truncated {
+        lines.push(tg_lit(""));
+        lines.push(str_cat(
+            str_cat(tg_lit("(Results are truncated: showing first "), tg_i64_s(len(entries))),
+            tg_lit(" results. Consider using a more specific path or pattern.)")));
+    };
+    return tg_join(&lines, tg_lit("\n"));
+}

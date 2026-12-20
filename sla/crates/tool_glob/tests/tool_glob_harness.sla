@@ -1,0 +1,580 @@
+// tool_glob differential harness: mirrors tool_glob_oracle.ml case for case.
+// Host facts (rg outcome, stat kind, external resolution, authorize script,
+// HOME) are injected per case; see tool_glob.sla header (TODO(G65)).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../src/tool_glob.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn tg_push_u64(v: Vec<u8>, a: u64, n: i64) -> Vec<u8> {
+    let i: i64 = 0;
+    while i < n { v.push(((a >> ((8 * i) as u64)) & 255) as u8); i = i + 1; }
+    return v;
+}
+
+fn tg_unpack1(a: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    return str_from_vec(tg_push_u64(v, a, n));
+}
+
+fn tg_unpack2(a: u64, b: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    return str_from_vec(tg_push_u64(v, b, n - 8));
+}
+
+fn tg_unpack3(a: u64, b: u64, c: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    v = tg_push_u64(v, b, 8);
+    return str_from_vec(tg_push_u64(v, c, n - 16));
+}
+
+fn tg_unpack4(a: u64, b: u64, c: u64, d: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    v = tg_push_u64(v, b, 8);
+    v = tg_push_u64(v, c, 8);
+    return str_from_vec(tg_push_u64(v, d, n - 24));
+}
+
+fn tg_unpack5(a: u64, b: u64, c: u64, d: u64, e: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    v = tg_push_u64(v, b, 8);
+    v = tg_push_u64(v, c, 8);
+    v = tg_push_u64(v, d, 8);
+    return str_from_vec(tg_push_u64(v, e, n - 32));
+}
+
+fn tg_unpack6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    v = tg_push_u64(v, b, 8);
+    v = tg_push_u64(v, c, 8);
+    v = tg_push_u64(v, d, 8);
+    v = tg_push_u64(v, e, 8);
+    return str_from_vec(tg_push_u64(v, f, n - 40));
+}
+
+fn tg_unpack7(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = tg_push_u64(v, a, 8);
+    v = tg_push_u64(v, b, 8);
+    v = tg_push_u64(v, c, 8);
+    v = tg_push_u64(v, d, 8);
+    v = tg_push_u64(v, e, 8);
+    v = tg_push_u64(v, f, 8);
+    return str_from_vec(tg_push_u64(v, g, n - 48));
+}
+
+fn hex2(n: i64) -> Str {
+    let d: Str = lit("0123456789abcdef");
+    return str_cat(str_sub(d, (n / 16) as u64, 1), str_sub(d, (n % 16) as u64, 1));
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < tg_len(s) {
+        let b: i64 = str_byte(s, i as u64);
+        if b >= 32 && b <= 126 && b != 92 && b != 124 {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        } else {
+            out = str_cat(out, str_cat(lit("\\x"), hex2(b)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line3(tag: Str, label: Str, value: Str) {
+    str_println(str_cat(str_cat(str_cat(tag, lit("|")), str_cat(label, lit("|"))), value));
+}
+
+fn bstr(b: bool) -> Str { if b { return lit("true"); }; return lit("false"); }
+
+fn opt_s(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn req_s(r: &TgPermReq) -> Str {
+    let resources: Str = tg_join(&r.resources, lit(","));
+    let save: Str = lit("-");
+    if r.has_save { save = tg_join(&r.save, lit(",")); };
+    let meta: Str = json_t_to_string(JsonT::JObject(r.metadata));
+    return str_cat(str_cat(str_cat(r.action, lit(":")), str_cat(resources, lit(":"))),
+        str_cat(str_cat(save, lit(":")), meta));
+}
+
+fn reqs_s(rs: &Vec<TgPermReq>) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(rs) {
+        if i > 0 { out = str_cat(out, lit(";;")); };
+        out = str_cat(out, req_s(&rs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn input_s(pattern: Str, has_path: bool, path: Str, hidden: i64, has_limit: bool, limit: i64) -> TgInput {
+    return TgInput { pattern: pattern, has_path: has_path, path: path, hidden: hidden, has_limit: has_limit, limit: limit };
+}
+
+fn split_lines(raw: Str) -> Vec<Str> { return tg_split_slash_nl(raw); }
+
+fn tg_split_slash_nl(raw: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tg_len(raw) {
+        if str_byte(raw, i as u64) == 10 {
+            parts.push(str_sub(raw, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    parts.push(str_sub(raw, start as u64, (tg_len(raw) - start) as u64));
+    return parts;
+}
+
+fn entries_s(entries: &Vec<TgEntry>) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, str_cat(str_cat(esc(entries[i].path), lit(":")), entries[i].entry_type));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn args_s(args: &Vec<Str>) -> Str {
+    if len(args) == 0 { return lit("-"); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(args) { parts.push(esc(args[i])); i = i + 1; }
+    return tg_join(&parts, lit(" "));
+}
+
+fn exec_print(label: Str, r: TgExecResult) {
+    let out: Str = str_cat(lit("ok="), bstr(r.ok));
+    out = str_cat(out, str_cat(lit("|err="), esc(r.err)));
+    out = str_cat(out, str_cat(lit("|entries="), entries_s(&r.entries)));
+    out = str_cat(out, str_cat(lit("|trunc="), bstr(r.truncated)));
+    out = str_cat(out, str_cat(lit("|count="), tg_i64_s(r.count)));
+    out = str_cat(out, str_cat(lit("|args="), args_s(&r.args)));
+    out = str_cat(out, str_cat(lit("|reqs="), reqs_s(&r.requests)));
+    out = str_cat(out, str_cat(lit("|trace="), r.auth_trace));
+    line3(lit("exec"), label, out);
+}
+
+fn pure_cases() {
+    line3(lit("norm"), lit("n00"), esc(tg_normalize(lit(""))));
+    line3(lit("norm"), lit("n01"), esc(tg_normalize(lit("."))));
+    line3(lit("norm"), lit("n02"), esc(tg_normalize(lit("/"))));
+    line3(lit("norm"), lit("n03"), esc(tg_normalize(lit("//"))));
+    line3(lit("norm"), lit("n04"), esc(tg_normalize(lit("a/b"))));
+    line3(lit("norm"), lit("n05"), esc(tg_normalize(lit("a//b"))));
+    line3(lit("norm"), lit("n06"), esc(tg_normalize(lit("a/./b"))));
+    line3(lit("norm"), lit("n07"), esc(tg_normalize(lit("a/../b"))));
+    line3(lit("norm"), lit("n08"), esc(tg_normalize(lit("../a"))));
+    line3(lit("norm"), lit("n09"), esc(tg_normalize(lit("../../a"))));
+    line3(lit("norm"), lit("n10"), esc(tg_normalize(lit("/../a"))));
+    line3(lit("norm"), lit("n11"), esc(tg_normalize(lit("/a/../../b"))));
+    line3(lit("norm"), lit("n12"), esc(tg_normalize(lit("a/b/"))));
+    line3(lit("norm"), lit("n13"), esc(tg_normalize(lit("./a"))));
+    line3(lit("norm"), lit("n14"), esc(tg_normalize(lit("a/."))));
+    line3(lit("norm"), lit("n15"), esc(tg_normalize(lit(".."))));
+    line3(lit("norm"), lit("n16"), esc(tg_normalize(lit("/."))));
+    line3(lit("norm"), lit("n17"), esc(tg_normalize(lit("a/../../.."))));
+    line3(lit("norm"), lit("n18"), esc(tg_normalize(lit("x/y/z/../../../w"))));
+    line3(lit("norm"), lit("n19"), esc(tg_normalize(lit("/a/b/c"))));
+    line3(lit("norm"), lit("n20"), esc(tg_normalize(lit("a//..//b"))));
+    line3(lit("norm"), lit("n21"), esc(tg_normalize(lit("..."))));
+    line3(lit("norm"), lit("n22"), esc(tg_normalize(lit("....//a"))));
+    line3(lit("norm"), lit("n23"), esc(tg_normalize(lit("a/.."))));
+    line3(lit("norm"), lit("n24"), esc(tg_normalize(lit("/.."))));
+    line3(lit("norm"), lit("n25"), esc(tg_normalize(lit("a/b/../.."))));
+    line3(lit("norm"), lit("n26"), esc(tg_normalize(lit("a/b/../../c"))));
+    line3(lit("norm"), lit("n27"), esc(tg_normalize(lit("a/b/c/../../.."))));
+    line3(lit("norm"), lit("n28"), esc(tg_normalize(lit("/a/b/../../../c"))));
+    line3(lit("resolve"), lit("r00"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("~"))));
+    line3(lit("resolve"), lit("r01"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("~/x"))));
+    line3(lit("resolve"), lit("r02"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("rel"))));
+    line3(lit("resolve"), lit("r03"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("/abs"))));
+    line3(lit("resolve"), lit("r04"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("../up"))));
+    line3(lit("resolve"), lit("r05"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("./here"))));
+    line3(lit("resolve"), lit("r06"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, lit("~/../x"))));
+    line3(lit("resolve"), lit("r15"), esc(tg_resolve(lit("/"), None, lit("a"))));
+    line3(lit("resolve"), lit("r16"), esc(tg_resolve(lit("/a/b"), None, lit("../../c"))));
+    line3(lit("resolve"), lit("r17"), esc(tg_resolve(lit("relcwd"), None, lit("x"))));
+    line3(lit("resolve"), lit("r18"), esc(tg_resolve(lit("/a/b/"), None, lit("c"))));
+    line3(lit("contains"), lit("c00"), bstr(tg_contains(lit("/a/b"), lit("/a/b"))));
+    line3(lit("contains"), lit("c01"), bstr(tg_contains(lit("/a/b"), lit("/a/b/c"))));
+    line3(lit("contains"), lit("c02"), bstr(tg_contains(lit("/a/b"), lit("/a/bc"))));
+    line3(lit("contains"), lit("c03"), bstr(tg_contains(lit("/a/b"), lit("/a"))));
+    line3(lit("contains"), lit("c04"), bstr(tg_contains(lit("/"), lit("/a"))));
+    line3(lit("contains"), lit("c05"), bstr(tg_contains(lit("/"), lit("/"))));
+    line3(lit("contains"), lit("c06"), bstr(tg_contains(lit(""), lit("x"))));
+    line3(lit("contains"), lit("c07"), bstr(tg_contains(lit(""), lit(""))));
+    line3(lit("contains"), lit("c08"), bstr(tg_contains(lit("/a/"), lit("/a/b"))));
+    line3(lit("contains"), lit("c09"), bstr(tg_contains(lit("a"), lit("a/b"))));
+    line3(lit("contains"), lit("c10"), bstr(tg_contains(lit("a"), lit("ab"))));
+    line3(lit("contains"), lit("c11"), bstr(tg_contains(lit("/a/b"), lit("/a/b/"))));
+    line3(lit("contains"), lit("c12"), bstr(tg_contains(lit("/a/b"), lit("/a/b//c"))));
+    line3(lit("dirbase"), lit("d00"), str_cat(str_cat(esc(tg_dirname(lit("a/b/c"))), lit("/")), esc(tg_basename(lit("a/b/c")))));
+    line3(lit("dirbase"), lit("d01"), str_cat(str_cat(esc(tg_dirname(lit("a"))), lit("/")), esc(tg_basename(lit("a")))));
+    line3(lit("dirbase"), lit("d02"), str_cat(str_cat(esc(tg_dirname(lit("/a"))), lit("/")), esc(tg_basename(lit("/a")))));
+    line3(lit("dirbase"), lit("d03"), str_cat(str_cat(esc(tg_dirname(lit("/"))), lit("/")), esc(tg_basename(lit("/")))));
+    line3(lit("dirbase"), lit("d04"), str_cat(str_cat(esc(tg_dirname(lit(""))), lit("/")), esc(tg_basename(lit("")))));
+    line3(lit("dirbase"), lit("d05"), str_cat(str_cat(esc(tg_dirname(lit("a/"))), lit("/")), esc(tg_basename(lit("a/")))));
+    line3(lit("dirbase"), lit("d06"), str_cat(str_cat(esc(tg_dirname(lit("/a/b/"))), lit("/")), esc(tg_basename(lit("/a/b/")))));
+    line3(lit("dirbase"), lit("d07"), str_cat(str_cat(esc(tg_dirname(lit("a//b"))), lit("/")), esc(tg_basename(lit("a//b")))));
+    line3(lit("dirbase"), lit("d08"), str_cat(str_cat(esc(tg_dirname(lit("."))), lit("/")), esc(tg_basename(lit(".")))));
+    line3(lit("dirbase"), lit("d09"), str_cat(str_cat(esc(tg_dirname(lit(".."))), lit("/")), esc(tg_basename(lit("..")))));
+    line3(lit("dirbase"), lit("d10"), str_cat(str_cat(esc(tg_dirname(lit("a/b/."))), lit("/")), esc(tg_basename(lit("a/b/.")))));
+    line3(lit("dirbase"), lit("d11"), str_cat(str_cat(esc(tg_dirname(lit("//x"))), lit("/")), esc(tg_basename(lit("//x")))));
+    line3(lit("dirbase"), lit("d12"), str_cat(str_cat(esc(tg_dirname(lit("a/b//"))), lit("/")), esc(tg_basename(lit("a/b//")))));
+    line3(lit("relto"), lit("t00"), esc(tg_relative_to(lit("/a/b"), lit("/a/b"))));
+    line3(lit("relto"), lit("t01"), esc(tg_relative_to(lit("/a/b"), lit("/a/b/c/d"))));
+    line3(lit("relto"), lit("t02"), esc(tg_relative_to(lit("/a/b/c"), lit("/a"))));
+    line3(lit("relto"), lit("t03"), esc(tg_relative_to(lit("/a/b"), lit("/x/y"))));
+    line3(lit("relto"), lit("t04"), esc(tg_relative_to(lit("/"), lit("/a"))));
+    line3(lit("relto"), lit("t05"), esc(tg_relative_to(lit("/a"), lit("/"))));
+    line3(lit("relto"), lit("t06"), esc(tg_relative_to(lit("/a/b/"), lit("/a/b/c"))));
+    line3(lit("relto"), lit("t07"), esc(tg_relative_to(lit("/a//b"), lit("/a/b"))));
+    line3(lit("relto"), lit("t08"), esc(tg_relative_to(lit("a/b"), lit("a/c"))));
+    line3(lit("relto"), lit("t09"), esc(tg_relative_to(lit("/a/b"), lit("/a/bc/d"))));
+    line3(lit("relto"), lit("t10"), esc(tg_relative_to(lit("/x"), lit("/x"))));
+    line3(lit("relto"), lit("t11"), esc(tg_relative_to(lit("/a/b/c/d"), lit("/a/b"))));
+    line3(lit("relto"), lit("t12"), esc(tg_relative_to(lit("/"), lit("/"))));
+    line3(lit("relto"), lit("t13"), esc(tg_relative_to(lit("a"), lit("b"))));
+    line3(lit("relto"), lit("t14"), esc(tg_relative_to(lit("/a/b"), lit("/a/b/c/../d"))));
+    line3(lit("trim"), lit("m00"), esc(tg_trim(lit(""))));
+    line3(lit("trim"), lit("m01"), esc(tg_trim(lit(" x "))));
+    line3(lit("trim"), lit("m02"), esc(tg_trim(lit("\n\tx\r\n"))));
+    line3(lit("trim"), lit("m03"), esc(tg_trim(lit("   "))));
+    line3(lit("trim"), lit("m04"), esc(tg_trim(lit("a b"))));
+    line3(lit("trim"), lit("m05"), esc(tg_trim(lit("\r\n"))));
+    line3(lit("trim"), lit("m06"), esc(tg_trim(lit("x"))));
+    line3(lit("trim"), lit("m07"), esc(tg_trim(lit("\tx"))));
+    line3(lit("trim"), lit("m08"), esc(tg_trim(lit("x\n\n"))));
+    line3(lit("trim"), lit("m09"), esc(tg_trim(lit(" \r x \t "))));
+    line3(lit("globmsg"), lit("g00"), opt_s(tg_invalid_glob_message(lit("rg: error parsing glob 'x': y\n"))));
+    line3(lit("globmsg"), lit("g01"), opt_s(tg_invalid_glob_message(lit("error parsing glob foo"))));
+    line3(lit("globmsg"), lit("g02"), opt_s(tg_invalid_glob_message(lit("rg: error parsing glob "))));
+    line3(lit("globmsg"), lit("g03"), opt_s(tg_invalid_glob_message(lit("error parsing glob"))));
+    line3(lit("globmsg"), lit("g04"), opt_s(tg_invalid_glob_message(lit(" rg: error parsing glob x"))));
+    line3(lit("globmsg"), lit("g05"), opt_s(tg_invalid_glob_message(lit("rg: error parsing glob"))));
+    line3(lit("globmsg"), lit("g06"), opt_s(tg_invalid_glob_message(lit("error parsing glob \n x \n"))));
+    line3(lit("globmsg"), lit("g07"), opt_s(tg_invalid_glob_message(lit(""))));
+    line3(lit("globmsg"), lit("g08"), opt_s(tg_invalid_glob_message(lit("rg: error parsing globx"))));
+    line3(lit("globmsg"), lit("g09"), opt_s(tg_invalid_glob_message(lit("error parsing glob  a  b  "))));
+    line3(lit("globmsg"), lit("g10"), opt_s(tg_invalid_glob_message(lit("rg: error parsing glob\nzz"))));
+    line3(lit("entry"), lit("e00"), esc(tg_normalize_entry_path(lit("./a"))));
+    line3(lit("entry"), lit("e01"), esc(tg_normalize_entry_path(lit("/a"))));
+    line3(lit("entry"), lit("e02"), esc(tg_normalize_entry_path(lit("//a"))));
+    line3(lit("entry"), lit("e03"), esc(tg_normalize_entry_path(lit("././a"))));
+    line3(lit("entry"), lit("e04"), esc(tg_normalize_entry_path(lit("/./a"))));
+    line3(lit("entry"), lit("e05"), esc(tg_normalize_entry_path(lit("."))));
+    line3(lit("entry"), lit("e06"), esc(tg_normalize_entry_path(lit("./"))));
+    line3(lit("entry"), lit("e07"), esc(tg_normalize_entry_path(lit("/"))));
+    line3(lit("entry"), lit("e08"), esc(tg_normalize_entry_path(lit("a"))));
+    line3(lit("entry"), lit("e09"), esc(tg_normalize_entry_path(lit("./a/b"))));
+    line3(lit("entry"), lit("e10"), esc(tg_normalize_entry_path(lit(".."))));
+    line3(lit("entry"), lit("e11"), esc(tg_normalize_entry_path(lit("./../x"))));
+    line3(lit("entry"), lit("e12"), esc(tg_normalize_entry_path(lit("a/./b"))));
+    line3(lit("entry"), lit("e13"), esc(tg_normalize_entry_path(lit("/././x"))));
+    line3(lit("entry"), lit("e14"), esc(tg_normalize_entry_path(lit(".a"))));
+    line3(lit("entry"), lit("e15"), esc(tg_normalize_entry_path(lit("./.a"))));
+    line3(lit("entry"), lit("e16"), esc(tg_normalize_entry_path(lit(".../a"))));
+    line3(lit("lossy"), lit("l00"), esc(tg_utf8_lossy(tg_unpack1(6487905, 3))));
+    line3(lit("lossy"), lit("l01"), esc(tg_utf8_lossy(tg_unpack1(10435, 2))));
+    line3(lit("lossy"), lit("l02"), esc(tg_utf8_lossy(tg_unpack1(33506, 2))));
+    line3(lit("lossy"), lit("l03"), esc(tg_utf8_lossy(tg_unpack1(11305698, 3))));
+    line3(lit("lossy"), lit("l04"), esc(tg_utf8_lossy(tg_unpack1(8429805, 3))));
+    line3(lit("lossy"), lit("l05"), esc(tg_utf8_lossy(tg_unpack1(2157486064, 4))));
+    line3(lit("lossy"), lit("l06"), esc(tg_utf8_lossy(tg_unpack1(3217002484, 4))));
+    line3(lit("lossy"), lit("l07"), esc(tg_utf8_lossy(tg_unpack1(2155909364, 4))));
+    line3(lit("lossy"), lit("l08"), esc(tg_utf8_lossy(tg_unpack1(32960, 2))));
+    line3(lit("lossy"), lit("l09"), esc(tg_utf8_lossy(tg_unpack1(8421600, 3))));
+    line3(lit("lossy"), lit("l10"), esc(tg_utf8_lossy(tg_unpack1(8429792, 3))));
+    line3(lit("lossy"), lit("l11"), esc(tg_utf8_lossy(tg_unpack1(2155905264, 4))));
+    line3(lit("lossy"), lit("l12"), esc(tg_utf8_lossy(tg_unpack1(2155909360, 4))));
+    line3(lit("lossy"), lit("l13"), esc(tg_utf8_lossy(tg_unpack1(1652744801, 4))));
+    line3(lit("lossy"), lit("l14"), esc(tg_utf8_lossy(tg_unpack1(128, 1))));
+    line3(lit("lossy"), lit("l15"), esc(tg_utf8_lossy(tg_unpack1(49087, 2))));
+    line3(lit("lossy"), lit("l16"), esc(tg_utf8_lossy(tg_unpack1(254, 1))));
+    line3(lit("lossy"), lit("l17"), esc(tg_utf8_lossy(tg_unpack1(6422271, 3))));
+    line3(lit("lossy"), lit("l18"), esc(tg_utf8_lossy(tg_unpack1(143911463715554, 6))));
+    line3(lit("lossy"), lit("l19"), esc(tg_utf8_lossy(lit(""))));
+    line3(lit("lossy"), lit("l20"), esc(tg_utf8_lossy(tg_unpack1(10002416, 3))));
+    line3(lit("lossy"), lit("l21"), esc(tg_utf8_lossy(tg_unpack1(12558317, 3))));
+    line3(lit("lossy"), lit("l22"), esc(tg_utf8_lossy(tg_unpack1(2155905269, 4))));
+    line3(lit("lossy"), lit("l23"), esc(tg_utf8_lossy(tg_unpack1(32962, 2))));
+    line3(lit("lossy"), lit("l24"), esc(tg_utf8_lossy(tg_unpack1(194, 1))));
+    line3(lit("lossy"), lit("l25"), esc(tg_utf8_lossy(tg_unpack1(49119, 2))));
+    line3(lit("lossy"), lit("l26"), esc(tg_utf8_lossy(tg_unpack1(12558304, 3))));
+    line3(lit("lossy"), lit("l27"), esc(tg_utf8_lossy(tg_unpack1(3217002480, 4))));
+    line3(lit("lossy"), lit("l28"), esc(tg_utf8_lossy(tg_unpack1(12554228, 3))));
+    line3(lit("lossy"), lit("l29"), esc(tg_utf8_lossy(tg_unpack1(6513249, 3))));
+    line3(lit("consts"), lit("k00"), str_cat(str_cat(str_cat(tg_name(), lit("/")), str_cat(tg_id(), lit("/"))), str_cat(str_cat(tg_i64_s(tg_default_search_limit()), lit("/")), tg_i64_s(tg_default_search_timeout_ms()))));
+    line3(lit("consts"), lit("k01"), esc(tg_description()));
+    line3(lit("consts"), lit("k02"), esc(tg_timeout_message()));
+}
+
+fn home_cases() {
+    line3(lit("resolve"), lit("r07"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~"))));
+    line3(lit("resolve"), lit("r08"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~/x"))));
+    line3(lit("resolve"), lit("r09"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~/"))));
+    line3(lit("resolve"), lit("r10"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~x"))));
+    line3(lit("resolve"), lit("r11"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~~"))));
+    line3(lit("resolve"), lit("r12"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~/a/../b"))));
+    line3(lit("resolve"), lit("r19"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), lit("~/proj/src"))));
+    line3(lit("resolve"), lit("r13"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("")), lit("~"))));
+    line3(lit("resolve"), lit("r14"), esc(tg_resolve(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("")), lit("~/x"))));
+}
+
+fn findrg_cases() {
+    line3(lit("findrg"), lit("f00"), opt_s(tg_find_rg(Some(lit("/w/rg")), None, false, None)));
+    line3(lit("findrg"), lit("f01"), opt_s(tg_find_rg(None, Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), true, Some(lit("/d/rg")))));
+    line3(lit("findrg"), lit("f02"), opt_s(tg_find_rg(None, Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), true, Some(lit("/d/rg")))));
+    line3(lit("findrg"), lit("f03"), opt_s(tg_find_rg(None, Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/file.txt")), false, Some(lit("/d/rg")))));
+    line3(lit("findrg"), lit("f04"), opt_s(tg_find_rg(None, None, false, None)));
+    line3(lit("findrg"), lit("f05"), opt_s(tg_find_rg(None, Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), true, None)));
+    line3(lit("findrg"), lit("f06"), opt_s(tg_find_rg(Some(lit("")), None, false, Some(lit("/d/rg")))));
+    line3(lit("findrg"), lit("f07"), opt_s(tg_find_rg(None, None, false, Some(lit("")))));
+    line3(lit("findrg"), lit("f08"), opt_s(tg_find_rg(Some(lit("/w/rg")), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), true, Some(lit("/d/rg")))));
+    line3(lit("findrg"), lit("f09"), opt_s(tg_find_rg(None, Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/nope-rg")), false, Some(lit("/d/rg")))));
+}
+
+fn perm_cases() {
+    let in0: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let reqs0: Vec<TgPermReq> = tg_permission_requests(tg_no_external(), &in0);
+    line3(lit("perm"), lit("p00"), reqs_s(&reqs0));
+    let in1: TgInput = input_s(lit("src/**"), true, lit("src"), 1, true, 5);
+    let reqs1: Vec<TgPermReq> = tg_permission_requests(tg_no_external(), &in1);
+    line3(lit("perm"), lit("p01"), reqs_s(&reqs1));
+    let in2: TgInput = input_s(lit("*.md"), true, lit("~/x"), 0, true, 0);
+    let reqs2: Vec<TgPermReq> = tg_permission_requests(TgExternal { has: true, resource: lit("/ext"), has_save: false, save: lit("") }, &in2);
+    line3(lit("perm"), lit("p02"), reqs_s(&reqs2));
+    let in3: TgInput = input_s(lit("x"), true, lit("/abs"), -1, false, 0);
+    let reqs3: Vec<TgPermReq> = tg_permission_requests(TgExternal { has: true, resource: lit("/ext2"), has_save: true, save: lit("/save2") }, &in3);
+    line3(lit("perm"), lit("p03"), reqs_s(&reqs3));
+    let in4: TgInput = input_s(lit(""), false, lit(""), -1, false, 0);
+    let reqs4: Vec<TgPermReq> = tg_permission_requests(TgExternal { has: true, resource: lit(""), has_save: true, save: lit("") }, &in4);
+    line3(lit("perm"), lit("p04"), reqs_s(&reqs4));
+    let in5: TgInput = input_s(lit("a b"), true, lit("rel/dir"), 1, true, 100);
+    let reqs5: Vec<TgPermReq> = tg_permission_requests(tg_no_external(), &in5);
+    line3(lit("perm"), lit("p05"), reqs_s(&reqs5));
+}
+
+fn exec_chunk_0() {
+    let in0: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host0: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack3(8319325406601900659, 8371736712999760650, 2675, 18)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e00"), tg_execute(&host0, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in0));
+    let in1: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 0);
+    let host1: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e01"), tg_execute(&host1, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in1));
+    let in2: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, -3);
+    let host2: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e02"), tg_execute(&host2, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in2));
+    let in3: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host3: TgHost = TgHost { home: None, rg: None, path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e03"), tg_execute(&host3, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in3));
+    let in4: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 0);
+    let host4: TgHost = TgHost { home: None, rg: None, path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e04"), tg_execute(&host4, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in4));
+    let in5: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host5: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: 0, external: tg_no_external() };
+    exec_print(lit("e05"), tg_execute(&host5, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in5));
+}
+
+fn exec_chunk_1() {
+    let in6: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host6: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: 0, external: TgExternal { has: true, resource: lit("/ext"), has_save: false, save: lit("") } };
+    exec_print(lit("e06"), tg_execute(&host6, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in6));
+    let in7: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host7: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: 1, external: TgExternal { has: true, resource: lit("/ext"), has_save: false, save: lit("") } };
+    exec_print(lit("e07"), tg_execute(&host7, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in7));
+    let in8: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host8: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: 5, external: TgExternal { has: true, resource: lit("/ext"), has_save: true, save: lit("/sv") } };
+    exec_print(lit("e08"), tg_execute(&host8, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in8));
+    let in9: TgInput = input_s(lit("**/*.ts"), true, lit("nope"), -1, false, 0);
+    let host9: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: -1, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e09"), tg_execute(&host9, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in9));
+    let in10: TgInput = input_s(lit("**/*.ts"), true, lit("../file.txt"), -1, false, 0);
+    let host10: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 1, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e10"), tg_execute(&host10, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in10));
+    let in11: TgInput = input_s(lit("**/*.ts"), true, lit("../fifo"), -1, false, 0);
+    let host11: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 2, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e11"), tg_execute(&host11, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in11));
+}
+
+fn exec_chunk_2() {
+    let in12: TgInput = input_s(lit("**/*.ts"), true, lit("../linkdir"), -1, false, 0);
+    let host12: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e12"), tg_execute(&host12, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in12));
+    let in13: TgInput = input_s(lit("**/*.ts"), true, lit("../dangling"), -1, false, 0);
+    let host13: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: -1, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e13"), tg_execute(&host13, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in13));
+    let in14: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host14: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 1, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8371736554354519649, 2675, 10)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e14"), tg_execute(&host14, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in14));
+    let in15: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host15: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 2, rg_stderr: tg_unpack7(8030606864212977522, 7956017151824896114, 2819361597433520231, 7810207628121483099, 7018969010031391599, 7142834789079540082, 44886614380, 53), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e15"), tg_execute(&host15, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in15));
+    let in16: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host16: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 2, rg_stderr: tg_unpack4(7021147494938735205, 7811247707303539570, 2322211954868904559, 174350690, 28), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e16"), tg_execute(&host16, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in16));
+    let in17: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host17: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 2, rg_stderr: tg_unpack3(7308620310544803698, 7810684757350115444, 681331, 19), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e17"), tg_execute(&host17, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in17));
+}
+
+fn exec_chunk_3() {
+    let in18: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host18: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 3, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e18"), tg_execute(&host18, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in18));
+    let in19: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host19: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 2, rg_stderr: tg_unpack3(7021147494938735205, 7811247707303539570, 2122351, 19), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e19"), tg_execute(&host19, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in19));
+    let in20: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 2);
+    let host20: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack4(8371683777796386353, 3749936582567856755, 8319325217003631662, 10, 25)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e20"), tg_execute(&host20, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in20));
+    let in21: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 2);
+    let host21: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8371683777796386353, 2675, 10)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e21"), tg_execute(&host21, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in21));
+    let in22: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 2);
+    let host22: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8371683777796386353, 2941692595604083, 15)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e22"), tg_execute(&host22, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in22));
+    let in23: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host23: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack5(3342004502654037806, 3419184711644902260, 7165916445823741538, 3317591018343444271, 753073305505050414, 40)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e23"), tg_execute(&host23, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in23));
+}
+
+fn exec_chunk_4() {
+    let in24: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host24: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 753073305504674826, 16)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e24"), tg_execute(&host24, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj/src")), &in24));
+    let in25: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host25: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e25"), tg_execute(&host25, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/")), &in25));
+    let in26: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host26: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack3(14054172529994694497, 7741417775459891240, 175338542, 20)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e26"), tg_execute(&host26, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in26));
+    let in27: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host27: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(7064470005486988897, 175338542, 12)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e27"), tg_execute(&host27, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in27));
+    let in28: TgInput = input_s(lit("**/*.ts"), false, lit(""), 1, true, 5);
+    let host28: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e28"), tg_execute(&host28, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in28));
+    let in29: TgInput = input_s(lit("**/*.ts"), false, lit(""), 0, false, 0);
+    let host29: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e29"), tg_execute(&host29, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in29));
+}
+
+fn exec_chunk_5() {
+    let in30: TgInput = input_s(lit("**/*.ts"), true, lit("~/proj"), -1, false, 0);
+    let host30: TgHost = TgHost { home: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e30"), tg_execute(&host30, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in30));
+    let in31: TgInput = input_s(lit("**/*.ts"), true, lit("~"), -1, false, 0);
+    let host31: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: -1, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e31"), tg_execute(&host31, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in31));
+    let in32: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host32: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: true, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e32"), tg_execute(&host32, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in32));
+    let in33: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host33: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e33"), tg_execute(&host33, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in33));
+    let in34: TgInput = input_s(lit("a b/*.ts"), false, lit(""), -1, false, 0);
+    let host34: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325505386061921, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e34"), tg_execute(&host34, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in34));
+    let in35: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host35: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: TgExternal { has: true, resource: lit("/ext"), has_save: true, save: lit("/sv") } };
+    exec_print(lit("e35"), tg_execute(&host35, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in35));
+}
+
+fn exec_chunk_6() {
+    let in36: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 1);
+    let host36: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(753073305655471727, 8)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e36"), tg_execute(&host36, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in36));
+    let in37: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host37: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e37"), tg_execute(&host37, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj/"), None, &in37));
+    let in38: TgInput = input_s(lit("**/*.ts"), true, lit("."), -1, false, 0);
+    let host38: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(8319325406601900659, 10, 9)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e38"), tg_execute(&host38, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in38));
+    let in39: TgInput = input_s(lit("**/*.ts"), true, lit("src/../src"), -1, false, 0);
+    let host39: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e39"), tg_execute(&host39, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in39));
+    let in40: TgInput = input_s(lit("**/*.ts"), true, lit("src"), -1, false, 0);
+    let host40: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack2(7094703276715945569, 11490986713647, 14)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e40"), tg_execute(&host40, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj")), &in40));
+    let in41: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, false, 0);
+    let host41: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 2, rg_stderr: tg_unpack5(7021147494938735205, 7811247707303539570, 8217423867096883823, 8243109542261439079, 10, 33), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e41"), tg_execute(&host41, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in41));
+}
+
+fn exec_chunk_7() {
+    let in42: TgInput = input_s(lit("**/*.ts"), false, lit(""), -1, true, 100);
+    let host42: TgHost = TgHost { home: None, rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666872, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e42"), tg_execute(&host42, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in42));
+    let in43: TgInput = input_s(lit("**/*.ts"), true, lit("~/proj"), -1, false, 0);
+    let host43: TgHost = TgHost { home: Some(lit("")), rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: -1, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(lit("")), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e43"), tg_execute(&host43, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &in43));
+    let in44: TgInput = input_s(lit("**/*.ts"), true, lit("~/proj/src"), -1, false, 0);
+    let host44: TgHost = TgHost { home: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), rg: Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fake-rg")), path_kind: 0, rg_code: 0, rg_stderr: lit(""), rg_timed_out: false, rg_lines: split_lines(tg_unpack1(44886666849, 5)), deny_at: -1, external: tg_no_external() };
+    exec_print(lit("e44"), tg_execute(&host44, lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), &in44));
+}
+
+fn model_cases() {
+    let ents0: Vec<TgEntry> = Vec::new();
+    line3(lit("model"), lit("m00"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents0, false)));
+    let ents1: Vec<TgEntry> = Vec::new();
+    ents1.push(TgEntry { path: lit("src/a.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m01"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents1, false)));
+    let ents2: Vec<TgEntry> = Vec::new();
+    ents2.push(TgEntry { path: lit("a.ts"), entry_type: lit("file") });
+    ents2.push(TgEntry { path: lit("b.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m02"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents2, true)));
+    let ents3: Vec<TgEntry> = Vec::new();
+    ents3.push(TgEntry { path: lit("../x.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m03"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents3, false)));
+    let ents4: Vec<TgEntry> = Vec::new();
+    ents4.push(TgEntry { path: lit("/abs/y.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m04"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents4, false)));
+    let ents5: Vec<TgEntry> = Vec::new();
+    ents5.push(TgEntry { path: lit("~/z.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m05"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), Some(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix")), &ents5, false)));
+    let ents6: Vec<TgEntry> = Vec::new();
+    line3(lit("model"), lit("m06"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj"), None, &ents6, true)));
+    let ents7: Vec<TgEntry> = Vec::new();
+    ents7.push(TgEntry { path: lit("../a.ts"), entry_type: lit("file") });
+    ents7.push(TgEntry { path: lit("b.ts"), entry_type: lit("file") });
+    ents7.push(TgEntry { path: lit("./c.ts"), entry_type: lit("file") });
+    line3(lit("model"), lit("m07"), esc(tg_to_model_content(lit("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-s-evidence/tool_glob/fix/proj/src"), None, &ents7, true)));
+}
+
+fn main() -> i64 {
+    pure_cases();
+    findrg_cases();
+    perm_cases();
+    exec_chunk_0();
+    exec_chunk_1();
+    exec_chunk_2();
+    exec_chunk_3();
+    exec_chunk_4();
+    exec_chunk_5();
+    exec_chunk_6();
+    exec_chunk_7();
+    home_cases();
+    model_cases();
+    return 0;
+}

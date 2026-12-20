@@ -114,4 +114,5 @@ members = [
     "tui_effects",
     "form_elicitation",
     "credential",
+    "tool_glob",
 ]

@@ -1,0 +1,4 @@
+name = "tool_glob"
+deps = ["str_util", "json"]
+entry = "src/tool_glob.sla"
+oracle = "lib/tool_glob.ml (+ lib/json.ml, lib/message.ml, tests/stubs/*, fake rg)"
