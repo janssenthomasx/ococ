@@ -1,0 +1,2444 @@
+// subscription_models: subscription model discovery transforms
+// (Copilot, DigitalOcean routers, LiteLLM, Google AI plan,
+// GitLab workflow models, Copilot Auto routing, Google quota
+// error rewriting, GitLab discovery decode).
+// Port of lib/subscription_models.ml.
+//
+// Representation mappings (behavior identical):
+//   - Models_catalog is not ported yet (TODO(G220)): the
+//     SmModel / SmProvider / SmSnapshot / SmCaps / SmVariant /
+//     SmCost mirrors below reproduce the record shapes and
+//     empty_model / empty_provider verbatim.
+//   - Json.t -> JsonT (json crate); Json.as_float has no
+//     JsonT-face equivalent, sm_as_float reproduces it over
+//     generation's exact float_of_string_opt mirror
+//     (TODO(G222)).
+//   - float option -> SmOptF { has, bits }; plain float record
+//     fields -> u64 bits (GAPS.md G6 pattern).
+//   - Json.t option fields (settings/body) -> i64 indices into
+//     a caller-owned Json arena (Vec<JsonT> threaded through
+//     the model-building calls; -1 = None), the free_models
+//     arena pattern: by-value JsonT fields make every SmModel
+//     copy inline thousands of instructions of clone glue and
+//     breach the SA fn-size guard. All models in one call
+//     share one arena.
+//   - (session_route, string) result -> SmDecide;
+//     endpoint / headers variants -> i64 kinds (TODO(G223)).
+//   - Copilot_auto's Hashtbl + Mutex route cache -> explicit
+//     functional SmRouteCache state (TODO(G221)).
+//   - int_of_float / Float.round / ceil hand-mirrored exactly
+//     (TODO(G224)).
+
+@import "../../json/src/json.sla";
+@import "../../generation/src/generation.sla";
+
+// ---------- string helpers ----------
+
+fn sm_lit(s: string) -> Str { return str_from_string(s); }
+fn sm_len(s: Str) -> i64 { return s.len as i64; }
+fn sm_byte(s: Str, i: i64) -> i64 { return str_byte(s, i); }
+fn sm_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start, n); }
+fn sm_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn sm_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn sm_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn sm_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+
+fn sm_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// String.lowercase_ascii
+fn sm_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sm_len(s) {
+        out.push(sm_lower_byte(sm_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.length s >= plen && String.sub s 0 plen = prefix
+fn sm_prefix_eq(s: Str, prefix: string) -> bool {
+    let p: Str = sm_lit(prefix);
+    let n: i64 = sm_len(p);
+    if sm_len(s) < n { return false; };
+    let i: i64 = 0;
+    while i < n {
+        if sm_byte(s, i) != sm_byte(p, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// String.length s >= slen && String.sub s (len-slen) slen = suffix
+fn sm_suffix_eq(s: Str, suffix: string) -> bool {
+    let p: Str = sm_lit(suffix);
+    let n: i64 = sm_len(p);
+    let total: i64 = sm_len(s);
+    if total < n { return false; };
+    let i: i64 = 0;
+    while i < n {
+        if sm_byte(s, total - n + i) != sm_byte(p, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Substring search: needle occurs in haystack (byte-wise).
+fn sm_contains(haystack: Str, needle: Str) -> bool {
+    let n: i64 = sm_len(haystack);
+    let m: i64 = sm_len(needle);
+    if m == 0 { return true; };
+    let i: i64 = 0;
+    while i + m <= n {
+        let j: i64 = 0;
+        let same: bool = true;
+        while j < m {
+            if sm_byte(haystack, i + j) != sm_byte(needle, j) { same = false; };
+            j = j + 1;
+        }
+        if same { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.trim: trims ' ', '\t', '\n', '\r', '\012'.
+fn sm_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn sm_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    let stop: i64 = sm_len(s);
+    while start < stop && sm_is_trim_byte(sm_byte(s, start)) { start = start + 1; }
+    while stop > start && sm_is_trim_byte(sm_byte(s, stop - 1)) { stop = stop - 1; }
+    return sm_sub(s, start, stop - start);
+}
+
+// String.split_on_char '.' (parts include empties; "" -> [""])
+fn sm_split_dot(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < sm_len(s) {
+        if sm_byte(s, i) == 46 {
+            out.push(sm_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(sm_sub(s, start, sm_len(s) - start));
+    return out;
+}
+
+// String.compare: unsigned byte lexicographic, shorter first.
+fn sm_compare(a: Str, b: Str) -> i64 {
+    let la: i64 = sm_len(a);
+    let lb: i64 = sm_len(b);
+    let n: i64 = la;
+    if lb < n { n = lb; };
+    let i: i64 = 0;
+    while i < n {
+        let x: i64 = sm_byte(a, i);
+        let y: i64 = sm_byte(b, i);
+        if x < y { return 0 - 1; };
+        if x > y { return 1; };
+        i = i + 1;
+    }
+    if la < lb { return 0 - 1; };
+    if la > lb { return 1; };
+    return 0;
+}
+
+// List.sort String.compare (stable).
+fn sm_sort_strs(v: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = v;
+    let i: i64 = 1;
+    while i < len(out) {
+        let key: Str = out[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sm_compare(out[j], key) > 0 {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        i = i + 1;
+    }
+    return out;
+}
+
+// List.sort_uniq String.compare
+fn sm_sort_uniq_strs(v: Vec<Str>) -> Vec<Str> {
+    let sorted: Vec<Str> = sm_sort_strs(v);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if len(out) == 0 || !sm_eq(out[len(out) - 1], sorted[i]) {
+            out.push(sorted[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_mem_str(x: Str, v: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if sm_eq(v[i], x) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sm_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { sm_eq(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(_) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn sm_opt_bool_is_true(o: Option<bool>) -> bool {
+    return match o {
+        Some(b) => { b },
+        None => { false }
+    };
+}
+
+// string_of_int
+fn sm_i64_str(v: i64) -> Str {
+    if v == 0 { return sm_lit("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = v as u64;
+    if neg { mag = (0 - v) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while mag > 0 {
+        digits.push((48 + ((mag % 10) as i64)) as u8);
+        mag = mag / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---------- numeric mirrors (TODO(G224)) ----------
+
+struct SmOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn sm_optf_none() -> SmOptF { return SmOptF { has: false, bits: 0 }; }
+fn sm_optf_some(f: f64) -> SmOptF { return SmOptF { has: true, bits: f64_to_bits(f) }; }
+fn sm_optf_value(o: SmOptF) -> f64 { return f64_from_bits(o.bits); }
+fn sm_optf_or(o: SmOptF, dflt: f64) -> f64 {
+    if o.has { return f64_from_bits(o.bits); };
+    return dflt;
+}
+
+// float_of_string_opt, exact (generation mirror).
+fn sm_fos(s: Str) -> SmOptF {
+    let p: GnParse = gn_float_of_string(s);
+    if p.ok { return SmOptF { has: true, bits: p.bits }; };
+    return sm_optf_none();
+}
+
+// OCaml int_of_float: cvttsd2si to int64 (overflow/NaN ->
+// -2^63), then Val_long wrap into 63 bits. Probed:
+// int_of_float 2^62 = min_int, 1e30 = 0, -2^63 = 0.
+fn sm_int_of_float(f: f64) -> i64 {
+    if f != f { return 0; };
+    if f >= 9223372036854775808.0 { return 0; };
+    if f < (0.0 - 9223372036854775808.0) { return 0; };
+    let c: i64 = f as i64;
+    if c >= 4611686018427387904 {
+        return (c - 4611686018427387904) - 4611686018427387904;
+    };
+    if c < (0 - 4611686018427387904) {
+        return (c + 4611686018427387904) + 4611686018427387904;
+    };
+    return c;
+}
+
+fn sm_optf_int_of_float(o: SmOptF) -> Option<i64> {
+    if o.has { return Some(sm_int_of_float(f64_from_bits(o.bits))); };
+    return None;
+}
+
+// OCaml Float.round: nearest integer, halfway away from zero.
+fn sm_float_round(x: f64) -> f64 {
+    if x != x { return x; };
+    let ax: f64 = x;
+    if ax < 0.0 { ax = 0.0 - ax; };
+    if ax >= 4503599627370496.0 { return x; };
+    let n: i64 = ax as i64;
+    let frac: f64 = ax - (n as f64);
+    let r: i64 = n;
+    if frac >= 0.5 { r = n + 1; };
+    let out: f64 = r as f64;
+    if x < 0.0 { return 0.0 - out; };
+    return out;
+}
+
+// OCaml ceil.
+fn sm_ceil(x: f64) -> f64 {
+    if x != x { return x; };
+    let ax: f64 = x;
+    if ax < 0.0 { ax = 0.0 - ax; };
+    if ax >= 4503599627370496.0 { return x; };
+    let n: i64 = x as i64;
+    if (n as f64) == x { return x; };
+    if x > 0.0 { return (n + 1) as f64; };
+    return n as f64;
+}
+
+// OCaml max on floats: if a >= b then a else b.
+fn sm_max_f(a: f64, b: f64) -> f64 {
+    if a >= b { return a; };
+    return b;
+}
+
+fn sm_min_i(a: i64, b: i64) -> i64 {
+    if a < b { return a; };
+    return b;
+}
+
+fn sm_max_i(a: i64, b: i64) -> i64 {
+    if a > b { return a; };
+    return b;
+}
+
+// int_of_string_opt over a pure digit run (fallback_endpoint):
+// None on overflow beyond OCaml int range.
+fn sm_digits_int_opt(s: Str) -> Option<i64> {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < sm_len(s) {
+        let d: i64 = sm_byte(s, i) - 48;
+        if acc > (4611686018427387903 - d) / 10 { return None; };
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    return Some(acc);
+}
+
+// ---------- Json helpers (JsonT face) ----------
+
+fn sm_field(name: string, j: &JsonT) -> Option<JsonT> {
+    return json_find(sm_lit(name), j);
+}
+
+fn sm_opt_field(o: Option<JsonT>, name: string) -> Option<JsonT> {
+    return match o {
+        Some(v) => { sm_field(name, &v) },
+        None => { None }
+    };
+}
+
+fn sm_as_bool(j: &JsonT) -> Option<bool> {
+    return match j {
+        JsonT::JBool(b) => { Some(b) },
+        _ => { None }
+    };
+}
+
+// Json.as_float: Number raw -> float_of_string_opt raw (TODO(G222)).
+fn sm_as_float(j: &JsonT) -> SmOptF {
+    return match j {
+        JsonT::JNumber(raw) => { sm_fos(raw) },
+        _ => { sm_optf_none() }
+    };
+}
+
+fn sm_fstring(name: string, j: &JsonT) -> Option<Str> {
+    return match sm_field(name, j) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn sm_opt_fstring(o: Option<JsonT>, name: string) -> Option<Str> {
+    return match o {
+        Some(v) => { sm_fstring(name, &v) },
+        None => { None }
+    };
+}
+
+fn sm_fbool(name: string, j: &JsonT) -> Option<bool> {
+    return match sm_field(name, j) {
+        Some(v) => { sm_as_bool(&v) },
+        None => { None }
+    };
+}
+
+fn sm_opt_fbool(o: Option<JsonT>, name: string) -> Option<bool> {
+    return match o {
+        Some(v) => { sm_fbool(name, &v) },
+        None => { None }
+    };
+}
+
+fn sm_ffloat(name: string, j: &JsonT) -> SmOptF {
+    return match sm_field(name, j) {
+        Some(v) => { sm_as_float(&v) },
+        None => { sm_optf_none() }
+    };
+}
+
+fn sm_opt_ffloat(o: Option<JsonT>, name: string) -> SmOptF {
+    return match o {
+        Some(v) => { sm_ffloat(name, &v) },
+        None => { sm_optf_none() }
+    };
+}
+
+// farray: Some (Array items) -> items | _ -> []
+fn sm_farray(name: string, j: &JsonT) -> Vec<JsonT> {
+    return match sm_field(name, j) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { items },
+                _ => { Vec::new() }
+            }
+        },
+        None => { Vec::new() }
+    };
+}
+
+fn sm_opt_farray(o: Option<JsonT>, name: string) -> Vec<JsonT> {
+    return match o {
+        Some(v) => { sm_farray(name, &v) },
+        None => { Vec::new() }
+    };
+}
+
+// List.filter_map Json.as_string
+fn sm_filter_map_string(items: &Vec<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let item: JsonT = items[i];
+        let s: Option<Str> = json_as_string(&item);
+        let keep: bool = match s {
+            Some(_) => { true },
+            None => { false }
+        };
+        if keep {
+            let v: Str = match s {
+                Some(x) => { x },
+                None => { sm_lit("") }
+            };
+            out.push(v);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_jstr(s: string) -> JsonT { return JsonT::JString(sm_lit(s)); }
+fn sm_jstr_v(s: Str) -> JsonT { return JsonT::JString(s); }
+fn sm_jbool(b: bool) -> JsonT { return JsonT::JBool(b); }
+fn sm_jnum_i64(n: i64) -> JsonT { return JsonT::JNumber(sm_i64_str(n)); }
+fn sm_jfield(name: string, v: JsonT) -> JsonTField {
+    return JsonTField { key: sm_lit(name), value: v };
+}
+fn sm_jobj(fields: Vec<JsonTField>) -> JsonT { return JsonT::JObject(fields); }
+
+fn sm_jobj1(k1: string, v1: JsonT) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(sm_jfield(k1, v1));
+    return sm_jobj(f);
+}
+
+fn sm_jobj2(k1: string, v1: JsonT, k2: string, v2: JsonT) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(sm_jfield(k1, v1));
+    f.push(sm_jfield(k2, v2));
+    return sm_jobj(f);
+}
+
+fn sm_jarr1(v1: JsonT) -> JsonT {
+    let a: Vec<JsonT> = Vec::new();
+    a.push(v1);
+    return JsonT::JArray(a);
+}
+
+// merge_settings: base fields whose key is not in fields, then
+// fields appended verbatim.
+fn sm_field_key_in(fields: &Vec<JsonTField>, k: Str) -> bool {
+    let j: i64 = 0;
+    while j < len(fields) {
+        if sm_eq(fields[j].key, k) { return true; };
+        j = j + 1;
+    }
+    return false;
+}
+
+fn sm_push_field_at(out: &Vec<JsonTField>, src: &Vec<JsonTField>, i: i64) {
+    out.push(src[i]);
+}
+
+fn sm_merge_kept(out: &Vec<JsonTField>, base: &Vec<JsonTField>, fields: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(base) {
+        if !sm_field_key_in(fields, base[i].key) {
+            sm_push_field_at(out, base, i);
+        };
+        i = i + 1;
+    }
+}
+
+fn sm_merge_append(out: &Vec<JsonTField>, fields: &Vec<JsonTField>) {
+    let j: i64 = 0;
+    while j < len(fields) {
+        sm_push_field_at(out, fields, j);
+        j = j + 1;
+    }
+}
+
+fn sm_merge_settings(existing: Option<JsonT>, fields: Vec<JsonTField>) -> JsonT {
+    let base: Vec<JsonTField> = match existing {
+        Some(v) => {
+            match v {
+                JsonT::JObject(f) => { f },
+                _ => { Vec::new() }
+            }
+        },
+        None => { Vec::new() }
+    };
+    let out: Vec<JsonTField> = Vec::new();
+    sm_merge_kept(&out, &base, &fields);
+    sm_merge_append(&out, &fields);
+    return JsonT::JObject(out);
+}
+
+fn sm_base_url_fields(base_url: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(sm_jfield("baseURL", sm_jstr_v(base_url)));
+    return f;
+}
+
+// Json arena: settings/body fields are indices (-1 = None).
+fn sm_json_put(jsons: &Vec<JsonT>, v: JsonT) -> i64 {
+    jsons.push(v);
+    return len(jsons) - 1;
+}
+
+fn sm_json_opt(jsons: &Vec<JsonT>, idx: i64) -> Option<JsonT> {
+    if idx < 0 { return None; };
+    return Some(jsons[idx]);
+}
+
+// ---------- Models_catalog mirror (TODO(G220)) ----------
+
+struct SmPair {
+    key: Str,
+    value: Str,
+}
+
+struct SmCaps {
+    tools: bool,
+    input: Vec<Str>,
+    output: Vec<Str>,
+    temperature: Option<bool>,
+    reasoning_updates: Option<bool>,
+    reasoning_block_binding: Option<bool>,
+    tools_async: Option<bool>,
+    tools_freeform: Option<Vec<Str>>,
+    tools_updates: Vec<Str>,
+    system_updates: Option<bool>,
+}
+
+struct SmVariant {
+    id: Str,
+    settings: i64,
+    headers: Option<Vec<SmPair>>,
+    body: i64,
+}
+
+struct SmCost {
+    tier_size: Option<i64>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+struct SmSpeed {
+    base: Str,
+    name: Str,
+    faster: bool,
+}
+
+struct SmPromo {
+    factor: u64,
+    until: Str,
+}
+
+struct SmModel {
+    id: Str,
+    model_id: Str,
+    provider_id: Str,
+    canonical: Option<Str>,
+    type_: Str,
+    family: Option<Str>,
+    name: Str,
+    package: Option<Str>,
+    settings: i64,
+    headers: Option<Vec<SmPair>>,
+    body: i64,
+    capabilities: SmCaps,
+    variants: Vec<SmVariant>,
+    released: u64,
+    cost: Vec<SmCost>,
+    status: Str,
+    enabled: bool,
+    speed: Option<SmSpeed>,
+    promotion: Option<SmPromo>,
+    limit_context: i64,
+    limit_input: Option<i64>,
+    limit_output: i64,
+}
+
+struct SmProvider {
+    id: Str,
+    canonical: Option<Str>,
+    integration_id: Option<Str>,
+    name: Str,
+    activation: i64,
+    package: Str,
+    settings: i64,
+    headers: Option<Vec<SmPair>>,
+    body: i64,
+    identity: Option<Str>,
+}
+
+struct SmSnapshot {
+    provider: SmProvider,
+    models: Vec<SmModel>,
+    environment: Vec<Str>,
+}
+
+fn sm_strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sm_lit(a));
+    return v;
+}
+
+fn sm_strs2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sm_lit(a));
+    v.push(sm_lit(b));
+    return v;
+}
+
+fn sm_strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sm_lit(a));
+    v.push(sm_lit(b));
+    v.push(sm_lit(c));
+    return v;
+}
+
+// Models_catalog.empty_provider (activation: 0=Auto, 1=Enabled,
+// 2=Disabled)
+fn sm_empty_provider(id: Str) -> SmProvider {
+    return SmProvider {
+        id: id,
+        canonical: None,
+        integration_id: None,
+        name: id,
+        activation: 0,
+        package: sm_lit(""),
+        settings: 0 - 1,
+        headers: None,
+        body: 0 - 1,
+        identity: None,
+    };
+}
+
+// Models_catalog.empty_model
+fn sm_empty_caps() -> SmCaps {
+    return SmCaps {
+        tools: true,
+        input: sm_strs2("text", "image"),
+        output: sm_strs1("text"),
+        temperature: None,
+        reasoning_updates: None,
+        reasoning_block_binding: None,
+        tools_async: None,
+        tools_freeform: None,
+        tools_updates: Vec::new(),
+        system_updates: None,
+    };
+}
+
+fn sm_caps_shell() -> SmCaps {
+    return SmCaps {
+        tools: false,
+        input: Vec::new(),
+        output: Vec::new(),
+        temperature: None,
+        reasoning_updates: None,
+        reasoning_block_binding: None,
+        tools_async: None,
+        tools_freeform: None,
+        tools_updates: Vec::new(),
+        system_updates: None,
+    };
+}
+
+fn sm_model_shell(provider_id: Str, id: Str) -> SmModel {
+    let e: Str = str_empty();
+    return SmModel {
+        id: id,
+        model_id: id,
+        provider_id: provider_id,
+        canonical: None,
+        type_: e,
+        family: None,
+        name: id,
+        package: None,
+        settings: 0 - 1,
+        headers: None,
+        body: 0 - 1,
+        capabilities: sm_caps_shell(),
+        variants: Vec::new(),
+        released: 0,
+        cost: Vec::new(),
+        status: e,
+        enabled: true,
+        speed: None,
+        promotion: None,
+        limit_context: 200000,
+        limit_input: None,
+        limit_output: 32000,
+    };
+}
+
+fn sm_empty_model(provider_id: Str, id: Str) -> SmModel {
+    let m: SmModel = sm_model_shell(provider_id, id);
+    m.type_ = sm_lit("chat");
+    m.status = sm_lit("active");
+    m.capabilities = sm_empty_caps();
+    return m;
+}
+
+// ---------- Copilot ----------
+
+fn sm_copilot_api_version() -> Str { return sm_lit("2026-08-01"); }
+fn sm_copilot_user_api_version() -> Str { return sm_lit("2025-04-01"); }
+fn sm_copilot_standard_tiers() -> Vec<Str> {
+    return sm_strs3("efficiency", "balance", "intelligence");
+}
+fn sm_copilot_auto_id() -> Str { return sm_lit("auto"); }
+
+struct SmRemote {
+    id: Str,
+    name: Str,
+    version: Str,
+    picker: bool,
+    fallback: bool,
+    auto: bool,
+    auto_discount: SmOptF,
+    endpoints: Vec<Str>,
+    family: Str,
+    context: Option<i64>,
+    prompt: i64,
+    output: i64,
+    tools: bool,
+    vision: bool,
+    media: Vec<Str>,
+    efforts: Vec<Str>,
+    adaptive: bool,
+    max_budget: Option<i64>,
+    price_input: u64,
+    price_output: u64,
+    price_cache: u64,
+}
+
+fn sm_remote_dummy() -> SmRemote {
+    return SmRemote {
+        id: sm_lit(""),
+        name: sm_lit(""),
+        version: sm_lit(""),
+        picker: false,
+        fallback: false,
+        auto: false,
+        auto_discount: sm_optf_none(),
+        endpoints: Vec::new(),
+        family: sm_lit(""),
+        context: None,
+        prompt: 0,
+        output: 0,
+        tools: false,
+        vision: false,
+        media: Vec::new(),
+        efforts: Vec::new(),
+        adaptive: false,
+        max_budget: None,
+        price_input: 0,
+        price_output: 0,
+        price_cache: 0,
+    };
+}
+
+fn sm_opt_str_is(o: Option<Str>, want: string) -> bool {
+    return match o {
+        Some(s) => { sm_eq(s, sm_lit(want)) },
+        None => { false }
+    };
+}
+
+fn sm_remote_price(dflt: Option<JsonT>, name: string, per_million: f64) -> f64 {
+    let v: f64 = sm_optf_or(sm_opt_ffloat(dflt, name), 0.0);
+    return v * per_million;
+}
+
+fn sm_decode_remote(j: &JsonT) -> Option<SmRemote> {
+    let caps: Option<JsonT> = sm_field("capabilities", j);
+    let limits: Option<JsonT> = sm_opt_field(caps, "limits");
+    let supports: Option<JsonT> = sm_opt_field(caps, "supports");
+    let policy_disabled: bool =
+        sm_opt_str_is(sm_opt_fstring(sm_field("policy", j), "state"), "disabled");
+    let picker: Option<bool> = sm_fbool("model_picker_enabled", j);
+    let id: Option<Str> = sm_fstring("id", j);
+    let name: Option<Str> = sm_fstring("name", j);
+    let version: Option<Str> = sm_fstring("version", j);
+    let family: Option<Str> = sm_opt_fstring(caps, "family");
+    let output_f: SmOptF = sm_opt_ffloat(limits, "max_output_tokens");
+    let prompt_f: SmOptF = sm_opt_ffloat(limits, "max_prompt_tokens");
+    let tools: Option<bool> = sm_opt_fbool(supports, "tool_calls");
+    let ready: bool = !policy_disabled
+        && match picker { Some(_) => { true }, None => { false } }
+        && match id { Some(_) => { true }, None => { false } }
+        && match name { Some(_) => { true }, None => { false } }
+        && match version { Some(_) => { true }, None => { false } }
+        && match family { Some(_) => { true }, None => { false } }
+        && output_f.has && prompt_f.has
+        && match tools { Some(_) => { true }, None => { false } };
+    if !ready { return None; };
+    let billing: Option<JsonT> = sm_field("billing", j);
+    let prices: Option<JsonT> = sm_opt_field(billing, "token_prices");
+    let dflt: Option<JsonT> = sm_opt_field(prices, "default");
+    let batch: f64 = sm_optf_or(sm_opt_ffloat(prices, "batch_size"), 0.0);
+    let per_million: f64 = 0.0;
+    if batch > 0.0 { per_million = 10000.0 / batch; };
+    let vision_limits: Option<JsonT> = sm_opt_field(limits, "vision");
+    let media_items: Vec<JsonT> = sm_opt_farray(vision_limits, "supported_media_types");
+    let media: Vec<Str> = sm_filter_map_string(&media_items);
+    let effort_items: Vec<JsonT> = sm_opt_farray(supports, "reasoning_effort");
+    let efforts: Vec<Str> = sm_filter_map_string(&effort_items);
+    let endpoint_items: Vec<JsonT> = sm_farray("supported_endpoints", j);
+    let price_cache: f64 = sm_remote_price(dflt, "cache_price", per_million);
+    if sm_opt_ffloat(dflt, "cache_read_price").has {
+        price_cache = sm_remote_price(dflt, "cache_read_price", per_million);
+    };
+    let r: SmRemote = SmRemote {
+        id: match id { Some(x) => { x }, None => { sm_lit("") } },
+        name: match name { Some(x) => { x }, None => { sm_lit("") } },
+        version: match version { Some(x) => { x }, None => { sm_lit("") } },
+        picker: match picker { Some(x) => { x }, None => { false } },
+        fallback: sm_opt_bool_is_true(sm_fbool("is_chat_fallback", j)),
+        auto: sm_opt_bool_is_true(sm_fbool("auto", j)),
+        auto_discount: sm_opt_ffloat(billing, "auto_discount"),
+        endpoints: sm_filter_map_string(&endpoint_items),
+        family: match family { Some(x) => { x }, None => { sm_lit("") } },
+        context: sm_optf_int_of_float(sm_opt_ffloat(limits, "max_context_window_tokens")),
+        prompt: sm_int_of_float(sm_optf_value(prompt_f)),
+        output: sm_int_of_float(sm_optf_value(output_f)),
+        tools: match tools { Some(x) => { x }, None => { false } },
+        vision: sm_opt_bool_is_true(sm_opt_fbool(supports, "vision")),
+        media: media,
+        efforts: efforts,
+        adaptive: sm_opt_bool_is_true(sm_opt_fbool(supports, "adaptive_thinking")),
+        max_budget: sm_optf_int_of_float(sm_opt_ffloat(supports, "max_thinking_budget")),
+        price_input: f64_to_bits(sm_remote_price(dflt, "input_price", per_million)),
+        price_output: f64_to_bits(sm_remote_price(dflt, "output_price", per_million)),
+        price_cache: f64_to_bits(price_cache),
+    };
+    return Some(r);
+}
+
+fn sm_decode_models(j: &JsonT) -> Vec<SmRemote> {
+    let items: Vec<JsonT> = sm_farray("data", j);
+    let out: Vec<SmRemote> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let item: JsonT = items[i];
+        let r: Option<SmRemote> = sm_decode_remote(&item);
+        let keep: bool = match r { Some(_) => { true }, None => { false } };
+        if keep {
+            let v: SmRemote = match r {
+                Some(x) => { x },
+                None => { sm_remote_dummy() }
+            };
+            out.push(v);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_decode_tiers(j: &JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let auto: Option<JsonT> = sm_field("auto", j);
+    let tiers: Vec<JsonT> = match auto {
+        Some(a) => { sm_farray("tiers", &a) },
+        None => { Vec::new() }
+    };
+    let i: i64 = 0;
+    while i < len(tiers) {
+        let tier: JsonT = tiers[i];
+        let id: Option<Str> = sm_fstring("id", &tier);
+        let ty: Option<Str> = sm_fstring("type", &tier);
+        let enabled: bool =
+            sm_opt_bool_is_true(sm_opt_fbool(sm_field("status", &tier), "enabled"));
+        if sm_opt_str_is(ty, "auto") && enabled {
+            let keep: bool = match id { Some(_) => { true }, None => { false } };
+            if keep {
+                let v: Str = match id {
+                    Some(x) => { x },
+                    None => { sm_lit("") }
+                };
+                out.push(v);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// endpoint kinds: 0=Messages, 1=Responses, 2=Chat
+fn sm_gpt_major(id: Str) -> Option<i64> {
+    if sm_len(id) > 4 && sm_prefix_eq(id, "gpt-") {
+        let rest: Str = sm_sub(id, 4, sm_len(id) - 4);
+        let digits: i64 = 0;
+        while digits < sm_len(rest) && sm_is_digit(sm_byte(rest, digits)) {
+            digits = digits + 1;
+        }
+        if digits == 0 { return None; };
+        return sm_digits_int_opt(sm_sub(rest, 0, digits));
+    };
+    return None;
+}
+
+fn sm_fallback_endpoint(id: Str) -> i64 {
+    let major: Option<i64> = sm_gpt_major(id);
+    let gpt_responses: bool = match major {
+        Some(m) => { m >= 5 && !sm_prefix_eq(id, "gpt-5-mini") },
+        None => { false }
+    };
+    if gpt_responses { return 1; };
+    if sm_prefix_eq(id, "grok-") || sm_prefix_eq(id, "mai-code-") { return 1; };
+    return 2;
+}
+
+fn sm_endpoint_of(r: &SmRemote) -> i64 {
+    if sm_mem_str(sm_lit("/v1/messages"), &r.endpoints) { return 0; };
+    if sm_mem_str(sm_lit("/responses"), &r.endpoints) { return 1; };
+    if sm_mem_str(sm_lit("/chat/completions"), &r.endpoints) { return 2; };
+    return sm_fallback_endpoint(r.id);
+}
+
+struct SmRoute {
+    package: Str,
+    base_url: Str,
+}
+
+fn sm_route(ep: i64, root: Str) -> SmRoute {
+    if ep == 0 {
+        return SmRoute {
+            package: sm_lit("@opencode/ai/providers/anthropic"),
+            base_url: sm_cat(root, sm_lit("/v1")),
+        };
+    };
+    if ep == 1 {
+        return SmRoute {
+            package: sm_lit("@opencode/ai/providers/openai-compatible-responses"),
+            base_url: root,
+        };
+    };
+    return SmRoute {
+        package: sm_lit("@opencode/ai/providers/openai-compatible"),
+        base_url: root,
+    };
+}
+
+fn sm_make_variant(jsons: &Vec<JsonT>, id: Str, settings: JsonT) -> SmVariant {
+    return SmVariant { id: id, settings: sm_json_put(jsons, settings), headers: None, body: 0 - 1 };
+}
+
+fn sm_variant_effort_openai(jsons: &Vec<JsonT>, effort: Str) -> SmVariant {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jfield("reasoningEffort", sm_jstr_v(effort)));
+    fields.push(sm_jfield("reasoningSummary", sm_jstr("auto")));
+    fields.push(sm_jfield("include", sm_jarr1(sm_jstr("reasoning.encrypted_content"))));
+    return sm_make_variant(jsons, effort, sm_jobj(fields));
+}
+
+fn sm_variant_effort_adaptive(jsons: &Vec<JsonT>, effort: Str) -> SmVariant {
+    let thinking: JsonT = sm_jobj2("type", sm_jstr("adaptive"), "display", sm_jstr("summarized"));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jfield("thinking", thinking));
+    fields.push(sm_jfield("effort", sm_jstr_v(effort)));
+    return sm_make_variant(jsons, effort, sm_jobj(fields));
+}
+
+fn sm_variant_budget(ep: i64, tokens: i64) -> JsonT {
+    if ep == 0 {
+        let thinking: JsonT = sm_jobj2("type", sm_jstr("enabled"), "budgetTokens", sm_jnum_i64(tokens));
+        return sm_jobj1("thinking", thinking);
+    };
+    return sm_jobj(Vec::new());
+}
+
+fn sm_variants(jsons: &Vec<JsonT>, r: &SmRemote, ep: i64) -> Vec<SmVariant> {
+    let out: Vec<SmVariant> = Vec::new();
+    if ep != 0 && len(r.efforts) > 0 {
+        let i: i64 = 0;
+        while i < len(r.efforts) {
+            out.push(sm_variant_effort_openai(jsons, r.efforts[i]));
+            i = i + 1;
+        }
+        return out;
+    };
+    if len(r.efforts) > 0 && r.adaptive {
+        let i: i64 = 0;
+        while i < len(r.efforts) {
+            out.push(sm_variant_effort_adaptive(jsons, r.efforts[i]));
+            i = i + 1;
+        }
+        return out;
+    };
+    let maxb: Option<i64> = r.max_budget;
+    let has: bool = match maxb { Some(_) => { true }, None => { false } };
+    if !has { return out; };
+    let mx: i64 = match maxb { Some(x) => { x }, None => { 0 } };
+    out.push(sm_make_variant(jsons, sm_lit("max"), sm_variant_budget(ep, mx - 1)));
+    out.push(sm_make_variant(jsons, sm_lit("high"), sm_variant_budget(ep, mx / 2)));
+    return out;
+}
+
+fn sm_has_image_media(media: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(media) {
+        if sm_prefix_eq(media[i], "image/") { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sm_input_list(image: bool, pdf: bool) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sm_lit("text"));
+    if image { v.push(sm_lit("image")); };
+    if pdf { v.push(sm_lit("pdf")); };
+    return v;
+}
+
+fn sm_build_core(jsons: &Vec<JsonT>, root: Str, id: Str, r: &SmRemote, has_prev: bool, prev: &SmModel) -> SmModel {
+    let ep: i64 = sm_endpoint_of(r);
+    let rt: SmRoute = sm_route(ep, root);
+    let image: bool = r.vision || sm_has_image_media(&r.media);
+    let pdf: bool = ep != 2 && r.vision && sm_mem_str(sm_lit("application/pdf"), &r.media);
+    let m: SmModel = sm_empty_model(sm_lit("github-copilot"), id);
+    m.model_id = r.id;
+    if has_prev {
+        m.family = prev.family;
+        m.name = prev.name;
+    } else {
+        m.family = Some(r.family);
+        m.name = r.name;
+    };
+    m.package = Some(rt.package);
+    let prev_settings_idx: i64 = 0 - 1;
+    if has_prev { prev_settings_idx = prev.settings; };
+    m.settings = sm_json_put(jsons, sm_merge_settings(sm_json_opt(jsons, prev_settings_idx), sm_base_url_fields(rt.base_url)));
+    if has_prev {
+        m.headers = prev.headers;
+        m.body = prev.body;
+    };
+    m.capabilities.tools = r.tools;
+    m.capabilities.input = sm_input_list(image, pdf);
+    m.capabilities.output = sm_strs1("text");
+    m.variants = sm_variants(jsons, r, ep);
+    if has_prev && f64_from_bits(prev.released) != 0.0 {
+        m.released = prev.released;
+    };
+    let costs: Vec<SmCost> = Vec::new();
+    costs.push(SmCost {
+        tier_size: None,
+        input: r.price_input,
+        output: r.price_output,
+        cache_read: r.price_cache,
+        cache_write: 0,
+    });
+    m.cost = costs;
+    m.enabled = r.picker;
+    m.limit_context = match r.context {
+        Some(c) => { c },
+        None => { r.prompt }
+    };
+    m.limit_input = Some(r.prompt);
+    m.limit_output = r.output;
+    return m;
+}
+
+fn sm_build(jsons: &Vec<JsonT>, root: Str, id: Str, r: &SmRemote, previous: Option<SmModel>) -> SmModel {
+    let dummy: SmModel = sm_empty_model(sm_lit(""), sm_lit(""));
+    return match previous {
+        Some(p) => { sm_build_core(jsons, root, id, r, true, &p) },
+        None => { sm_build_core(jsons, root, id, r, false, &dummy) }
+    };
+}
+
+fn sm_auto_pool(remotes: &Vec<SmRemote>) -> Vec<SmRemote> {
+    let pool: Vec<SmRemote> = Vec::new();
+    let i: i64 = 0;
+    while i < len(remotes) {
+        if remotes[i].auto || remotes[i].auto_discount.has {
+            pool.push(remotes[i]);
+        };
+        i = i + 1;
+    }
+    return pool;
+}
+
+struct SmMins {
+    ctx: i64,
+    prompt: i64,
+    output: i64,
+}
+
+fn sm_auto_mins(pool: &Vec<SmRemote>) -> SmMins {
+    let mins: SmMins = SmMins { ctx: 4611686018427387903, prompt: 4611686018427387903, output: 4611686018427387903 };
+    let j: i64 = 0;
+    while j < len(pool) {
+        let ctx: i64 = match pool[j].context {
+            Some(c) => { c },
+            None => { pool[j].prompt }
+        };
+        mins.ctx = sm_min_i(mins.ctx, ctx);
+        mins.prompt = sm_min_i(mins.prompt, pool[j].prompt);
+        mins.output = sm_min_i(mins.output, pool[j].output);
+        j = j + 1;
+    }
+    return mins;
+}
+
+fn sm_auto_model(jsons: &Vec<JsonT>, root: Str, remotes: &Vec<SmRemote>, tiers: &Vec<Str>) -> Option<SmModel> {
+    let pool: Vec<SmRemote> = sm_auto_pool(remotes);
+    if len(pool) == 0 { return None; };
+    let rt: SmRoute = sm_route(2, root);
+    let mins: SmMins = sm_auto_mins(&pool);
+    let m: SmModel = sm_empty_model(sm_lit("github-copilot"), sm_copilot_auto_id());
+    m.name = sm_lit("Auto");
+    m.package = Some(rt.package);
+    m.settings = sm_json_put(jsons, sm_jobj1("baseURL", sm_jstr_v(rt.base_url)));
+    let vars: Vec<SmVariant> = Vec::new();
+    let k: i64 = 0;
+    while k < len(tiers) {
+        vars.push(SmVariant { id: tiers[k], settings: 0 - 1, headers: None, body: 0 - 1 });
+        k = k + 1;
+    }
+    m.variants = vars;
+    m.capabilities.tools = true;
+    m.capabilities.input = sm_strs2("text", "image");
+    m.capabilities.output = sm_strs1("text");
+    m.limit_context = mins.ctx;
+    m.limit_input = Some(mins.prompt);
+    m.limit_output = mins.output;
+    return Some(m);
+}
+
+fn sm_find_remote(remotes: &Vec<SmRemote>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(remotes) {
+        if sm_eq(remotes[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_models_have_id(models: &Vec<SmModel>, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(models) {
+        if sm_eq(models[i].id, id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sm_derive_kept(jsons: &Vec<JsonT>, root: Str, remotes: &Vec<SmRemote>, existing: &Vec<SmModel>, out: &Vec<SmModel>) {
+    let i: i64 = 0;
+    while i < len(existing) {
+        let idx: i64 = sm_find_remote(remotes, existing[i].model_id);
+        if idx >= 0 {
+            out.push(sm_build_core(jsons, root, existing[i].id, &remotes[idx], true, &existing[i]));
+        };
+        i = i + 1;
+    }
+}
+
+fn sm_models_have_id_upto(models: &Vec<SmModel>, upto: i64, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < upto {
+        if sm_eq(models[i].id, id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// added checks membership against the kept prefix only (the
+// original filters over `kept`, so duplicate remotes both add).
+fn sm_derive_added(jsons: &Vec<JsonT>, root: Str, remotes: &Vec<SmRemote>, out: &Vec<SmModel>, kept_len: i64) {
+    let dummy: SmModel = sm_empty_model(sm_lit(""), sm_lit(""));
+    let j: i64 = 0;
+    while j < len(remotes) {
+        if !sm_models_have_id_upto(out, kept_len, remotes[j].id) {
+            out.push(sm_build_core(jsons, root, remotes[j].id, &remotes[j], false, &dummy));
+        };
+        j = j + 1;
+    }
+}
+
+fn sm_push_opt_model(out: &Vec<SmModel>, o: Option<SmModel>) {
+    let pushed: i64 = match o {
+        Some(m) => { out.push(m); 1 },
+        None => { 0 }
+    };
+}
+
+fn sm_derive(jsons: &Vec<JsonT>, root: Str, remotes: &Vec<SmRemote>, existing: &Vec<SmModel>, tiers: &Vec<Str>) -> Vec<SmModel> {
+    let out: Vec<SmModel> = Vec::new();
+    sm_derive_kept(jsons, root, remotes, existing, &out);
+    sm_derive_added(jsons, root, remotes, &out, len(out));
+    sm_push_opt_model(&out, sm_auto_model(jsons, root, remotes, tiers));
+    return out;
+}
+
+fn sm_filter_out_pdf(input: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(input) {
+        if !sm_eq(input[i], sm_lit("pdf")) { out.push(input[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_route_catalog(jsons: &Vec<JsonT>, root: Str, m: SmModel) -> SmModel {
+    let ep: i64 = 2;
+    let pkg: Option<Str> = m.package;
+    let is_anthropic: bool = sm_opt_str_is(pkg, "@opencode/ai/providers/anthropic");
+    let is_openai: bool = sm_opt_str_is(pkg, "@opencode/ai/providers/openai");
+    if is_anthropic { ep = 0; }
+    else if is_openai { ep = 1; }
+    else { ep = sm_fallback_endpoint(m.model_id); };
+    let rt: SmRoute = sm_route(ep, root);
+    m.package = Some(rt.package);
+    m.settings = sm_json_put(jsons, sm_merge_settings(sm_json_opt(jsons, m.settings), sm_base_url_fields(rt.base_url)));
+    if ep == 2 {
+        m.capabilities.input = sm_filter_out_pdf(&m.capabilities.input);
+    };
+    if sm_eq(m.id, sm_lit("gpt-5-chat-latest")) { m.enabled = false; };
+    return m;
+}
+
+// ---------- DigitalOcean routers ----------
+
+fn sm_digitalocean_models(j: &JsonT) -> Vec<SmModel> {
+    let routers: Vec<JsonT> = sm_farray("model_routers", j);
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(routers) {
+        let item: JsonT = routers[i];
+        let name: Option<Str> = sm_fstring("name", &item);
+        let v: Str = match name {
+            Some(x) => { x },
+            None => { sm_lit("") }
+        };
+        let has: bool = match name { Some(_) => { true }, None => { false } };
+        if has && !sm_eq(v, sm_lit("")) { names.push(v); };
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = sm_sort_strs(names);
+    let out: Vec<SmModel> = Vec::new();
+    let k: i64 = 0;
+    while k < len(sorted) {
+        let name: Str = sorted[k];
+        let m: SmModel = sm_empty_model(sm_lit("digitalocean"), sm_cat(sm_lit("router:"), name));
+        m.name = name;
+        m.family = Some(sm_lit("digitalocean-inference-routers"));
+        m.capabilities.tools = true;
+        m.capabilities.input = sm_strs1("text");
+        m.capabilities.output = sm_strs1("text");
+        m.limit_context = 128000;
+        m.limit_output = 8192;
+        out.push(m);
+        k = k + 1;
+    }
+    return out;
+}
+
+// ---------- LiteLLM ----------
+
+struct SmDiscovered {
+    id: Str,
+    listed: bool,
+    claude: bool,
+    context: Option<i64>,
+    output: Option<i64>,
+    tools: bool,
+    vision: bool,
+    pdf: bool,
+    reasoning: bool,
+    cost: Option<SmCost>,
+}
+
+fn sm_chat_mode(mode: Option<Str>) -> bool {
+    return match mode {
+        Some(m) => { sm_eq(m, sm_lit("chat")) || sm_eq(m, sm_lit("responses")) },
+        None => { true }
+    };
+}
+
+// least: fold min over Some values
+fn sm_least(values: &Vec<Option<i64>>) -> Option<i64> {
+    let acc: Option<i64> = None;
+    let i: i64 = 0;
+    while i < len(values) {
+        let v: Option<i64> = values[i];
+        let has: bool = match v { Some(_) => { true }, None => { false } };
+        if has {
+            let x: i64 = match v { Some(y) => { y }, None => { 0 } };
+            let acc_has: bool = match acc { Some(_) => { true }, None => { false } };
+            if acc_has {
+                let a: i64 = match acc { Some(y) => { y }, None => { 0 } };
+                acc = Some(sm_min_i(a, x));
+            } else {
+                acc = Some(x);
+            };
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn sm_price(per_token: f64) -> f64 { return per_token * 1000000.0; }
+
+fn sm_infos_all(infos: &Vec<JsonT>, name: string) -> bool {
+    let i: i64 = 0;
+    while i < len(infos) {
+        let info: JsonT = infos[i];
+        if !sm_opt_bool_is_true(sm_fbool(name, &info)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_infos_count(infos: &Vec<JsonT>, name: string) -> Option<i64> {
+    let values: Vec<Option<i64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos) {
+        let info: JsonT = infos[i];
+        values.push(sm_optf_int_of_float(sm_ffloat(name, &info)));
+        i = i + 1;
+    }
+    return sm_least(&values);
+}
+
+fn sm_infos_all_chat(infos: &Vec<JsonT>) -> bool {
+    let i: i64 = 0;
+    while i < len(infos) {
+        let info: JsonT = infos[i];
+        if !sm_chat_mode(sm_fstring("mode", &info)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_litellm_cost(first: &JsonT) -> Option<SmCost> {
+    let input: SmOptF = sm_ffloat("input_cost_per_token", first);
+    let output: SmOptF = sm_ffloat("output_cost_per_token", first);
+    if !input.has || !output.has { return None; };
+    let input_v: f64 = sm_optf_value(input);
+    let cache_read: f64 = sm_price(sm_optf_or(sm_ffloat("cache_read_input_token_cost", first), input_v));
+    let cache_write: f64 = sm_price(sm_optf_or(sm_ffloat("cache_creation_input_token_cost", first), input_v));
+    return Some(SmCost {
+        tier_size: None,
+        input: f64_to_bits(sm_price(input_v)),
+        output: f64_to_bits(sm_price(sm_optf_value(output))),
+        cache_read: f64_to_bits(cache_read),
+        cache_write: f64_to_bits(cache_write),
+    });
+}
+
+fn sm_litellm_model_name(items: &Vec<JsonT>, id: Str) -> Str {
+    if len(items) == 0 { return id; };
+    let item: JsonT = items[0];
+    let m: Option<Str> = sm_opt_fstring(sm_field("litellm_params", &item), "model");
+    return match m {
+        Some(x) => { x },
+        None => { id }
+    };
+}
+
+fn sm_group_one(listed: bool, id: Str, deployments: &Vec<JsonT>) -> Option<SmDiscovered> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deployments) {
+        let d: JsonT = deployments[i];
+        if sm_opt_str_eq(sm_fstring("model_name", &d), Some(id)) {
+            items.push(d);
+        };
+        i = i + 1;
+    }
+    let infos: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(items) {
+        let item: JsonT = items[j];
+        let info: JsonT = match sm_field("model_info", &item) {
+            Some(v) => {
+                match v {
+                    JsonT::JObject(_) => { v },
+                    _ => { sm_jobj(Vec::new()) }
+                }
+            },
+            None => { sm_jobj(Vec::new()) }
+        };
+        infos.push(info);
+        j = j + 1;
+    }
+    if !sm_infos_all_chat(&infos) { return None; };
+    let first: JsonT = sm_jobj(Vec::new());
+    if len(infos) > 0 { first = infos[0]; };
+    let litellm_model: Str = sm_litellm_model_name(&items, id);
+    let claude: bool = sm_contains(sm_lower(litellm_model), sm_lit("claude"));
+    return Some(SmDiscovered {
+        id: id,
+        listed: listed,
+        claude: claude,
+        context: sm_infos_count(&infos, "max_input_tokens"),
+        output: sm_infos_count(&infos, "max_output_tokens"),
+        tools: sm_infos_all(&infos, "supports_function_calling"),
+        vision: sm_infos_all(&infos, "supports_vision"),
+        pdf: sm_infos_all(&infos, "supports_pdf_input"),
+        reasoning: sm_infos_all(&infos, "supports_reasoning"),
+        cost: sm_litellm_cost(&first),
+    });
+}
+
+fn sm_group(listed: bool, deployments: &Vec<JsonT>) -> Vec<SmDiscovered> {
+    let raw_names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deployments) {
+        let d: JsonT = deployments[i];
+        let name: Option<Str> = sm_fstring("model_name", &d);
+        let has: bool = match name { Some(_) => { true }, None => { false } };
+        if has {
+            let v: Str = match name {
+                Some(x) => { x },
+                None => { sm_lit("") }
+            };
+            if !sm_eq(v, sm_lit("")) { raw_names.push(v); };
+        };
+        i = i + 1;
+    }
+    let names: Vec<Str> = sm_sort_uniq_strs(raw_names);
+    let out: Vec<SmDiscovered> = Vec::new();
+    let k: i64 = 0;
+    while k < len(names) {
+        let one: Option<SmDiscovered> = sm_group_one(listed, names[k], deployments);
+        let has: bool = match one { Some(_) => { true }, None => { false } };
+        if has {
+            let v: SmDiscovered = match one {
+                Some(x) => { x },
+                None => {
+                    SmDiscovered {
+                        id: sm_lit(""), listed: false, claude: false,
+                        context: None, output: None, tools: false,
+                        vision: false, pdf: false, reasoning: false,
+                        cost: None,
+                    }
+                }
+            };
+            out.push(v);
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn sm_decode_info(j: &JsonT) -> Vec<SmDiscovered> {
+    let data: Vec<JsonT> = sm_farray("data", j);
+    return sm_group(false, &data);
+}
+
+fn sm_listed_info_fields(item: &JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let names: Vec<Str> = sm_strs3("mode", "max_input_tokens", "max_output_tokens");
+    let i: i64 = 0;
+    while i < len(names) {
+        let v: Option<JsonT> = json_find(names[i], item);
+        let has: bool = match v { Some(_) => { true }, None => { false } };
+        if has {
+            let value: JsonT = match v {
+                Some(x) => { x },
+                None => { JsonT::JNull }
+            };
+            out.push(JsonTField { key: names[i], value: value });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_decode_listed(j: &JsonT) -> Vec<SmDiscovered> {
+    let data: Vec<JsonT> = sm_farray("data", j);
+    let deployments: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(data) {
+        let item: JsonT = data[i];
+        let id: Option<Str> = sm_fstring("id", &item);
+        let has: bool = match id { Some(_) => { true }, None => { false } };
+        if has {
+            let v: Str = match id {
+                Some(x) => { x },
+                None => { sm_lit("") }
+            };
+            if !sm_eq(v, sm_lit("")) {
+                let fields: Vec<JsonTField> = Vec::new();
+                fields.push(sm_jfield("model_name", sm_jstr_v(v)));
+                fields.push(sm_jfield("model_info", sm_jobj(sm_listed_info_fields(&item))));
+                deployments.push(sm_jobj(fields));
+            };
+        };
+        i = i + 1;
+    }
+    return sm_group(true, &deployments);
+}
+
+fn sm_litellm_apply_one(configured: &Vec<Str>, existing: &Vec<SmModel>, item: &SmDiscovered) -> SmModel {
+    let m: SmModel = sm_empty_model(sm_lit("litellm"), item.id);
+    let found: bool = false;
+    let k: i64 = 0;
+    while k < len(existing) && !found {
+        if sm_eq(existing[k].id, item.id) { m = existing[k]; found = true; };
+        k = k + 1;
+    }
+    m.model_id = item.id;
+    m.name = item.id;
+    if !item.listed || !sm_mem_str(item.id, configured) {
+        m.capabilities.tools = item.tools;
+        m.capabilities.input = sm_input_list(item.vision, item.pdf);
+        m.capabilities.output = sm_strs1("text");
+    };
+    let ctx_has: bool = match item.context { Some(_) => { true }, None => { false } };
+    if ctx_has {
+        m.limit_context = match item.context { Some(x) => { x }, None => { 0 } };
+    };
+    let out_has: bool = match item.output { Some(_) => { true }, None => { false } };
+    if out_has {
+        m.limit_output = match item.output { Some(x) => { x }, None => { 0 } };
+    };
+    let cost_has: bool = match item.cost { Some(_) => { true }, None => { false } };
+    if cost_has {
+        let costs: Vec<SmCost> = Vec::new();
+        let c: SmCost = match item.cost {
+            Some(x) => { x },
+            None => { SmCost { tier_size: None, input: 0, output: 0, cache_read: 0, cache_write: 0 } }
+        };
+        costs.push(c);
+        m.cost = costs;
+    };
+    return m;
+}
+
+fn sm_litellm_apply(configured: &Vec<Str>, existing: &Vec<SmModel>, discovered: &Vec<SmDiscovered>) -> Vec<SmModel> {
+    let out: Vec<SmModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(discovered) {
+        out.push(sm_litellm_apply_one(configured, existing, &discovered[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Google AI plan ----------
+
+fn sm_google_plan_models() -> Vec<SmPair> {
+    let v: Vec<SmPair> = Vec::new();
+    v.push(SmPair { key: sm_lit("gemini-4-hydrogen"), value: sm_lit("Gemini 4 Hydrogen") });
+    v.push(SmPair { key: sm_lit("gemini-4-neon"), value: sm_lit("Gemini 4 Neon") });
+    v.push(SmPair { key: sm_lit("gemini-4-carbon"), value: sm_lit("Gemini 4 Carbon") });
+    v.push(SmPair { key: sm_lit("gemini-3.5-flash-lite"), value: sm_lit("Gemini 3.5 Flash-Lite") });
+    v.push(SmPair { key: sm_lit("gemini-flash-lite-latest"), value: sm_lit("Gemini Flash-Lite Latest") });
+    return v;
+}
+
+fn sm_google_plan_model(jsons: &Vec<JsonT>, google: &SmSnapshot, id: Str, display: Str) -> Option<SmModel> {
+    let idx: i64 = 0 - 1;
+    let k: i64 = 0;
+    while k < len(google.models) && idx < 0 {
+        if sm_eq(google.models[k].id, id) { idx = k; };
+        k = k + 1;
+    }
+    if idx < 0 { return None; };
+    let m: SmModel = google.models[idx];
+    m.provider_id = sm_lit("google-ai-plan");
+    m.name = display;
+    m.package = Some(sm_lit("@opencode/ai/providers/google/interactions"));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jfield("thinkingSummaries", sm_jstr("auto")));
+    m.settings = sm_json_put(jsons, sm_merge_settings(sm_json_opt(jsons, m.settings), fields));
+    m.cost = Vec::new();
+    return Some(m);
+}
+
+fn sm_google_plan_provider(jsons: &Vec<JsonT>) -> SmProvider {
+    let provider: SmProvider = sm_empty_provider(sm_lit("google-ai-plan"));
+    provider.name = sm_lit("Google AI Ultra plan");
+    provider.integration_id = Some(sm_lit("google-ai-plan"));
+    provider.package = sm_lit("@opencode/ai/providers/google/interactions");
+    let pfields: Vec<JsonTField> = Vec::new();
+    pfields.push(sm_jfield("baseURL", sm_jstr("https://generativelanguage.googleapis.com/v1beta")));
+    pfields.push(sm_jfield("headerTimeout", JsonT::JNumber(sm_lit("3600000"))));
+    pfields.push(sm_jfield("chunkTimeout", JsonT::JNumber(sm_lit("3600000"))));
+    provider.settings = sm_json_put(jsons, sm_jobj(pfields));
+    return provider;
+}
+
+fn sm_google_plan_snapshot(jsons: &Vec<JsonT>, google: &SmSnapshot) -> SmSnapshot {
+    let plan_models: Vec<SmPair> = sm_google_plan_models();
+    let models: Vec<SmModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(plan_models) {
+        sm_push_opt_model(&models, sm_google_plan_model(jsons, google, plan_models[i].key, plan_models[i].value));
+        i = i + 1;
+    }
+    return SmSnapshot { provider: sm_google_plan_provider(jsons), models: models, environment: Vec::new() };
+}
+
+// ---------- GitLab workflow models ----------
+
+struct SmGitlabModel {
+    id: Str,
+    name: Str,
+    workflow_ref: Str,
+    context: i64,
+    output: i64,
+}
+
+fn sm_copy_models(dst: &Vec<SmModel>, src: &Vec<SmModel>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn sm_gitlab_added_model(jsons: &Vec<JsonT>, item: &SmGitlabModel) -> SmModel {
+    let m: SmModel = sm_empty_model(sm_lit("gitlab"), item.id);
+    m.name = sm_cat3(sm_lit("Agent Platform ("), item.name, sm_lit(")"));
+    m.package = Some(sm_lit("gitlab-ai-provider"));
+    m.settings = sm_json_put(jsons, sm_jobj1("workflowRef", sm_jstr_v(item.workflow_ref)));
+    m.capabilities.tools = true;
+    m.capabilities.input = sm_strs3("text", "image", "pdf");
+    m.capabilities.output = sm_strs1("text");
+    m.limit_context = item.context;
+    m.limit_output = item.output;
+    return m;
+}
+
+fn sm_gitlab_apply(jsons: &Vec<JsonT>, existing: &Vec<SmModel>, discovered: &Vec<SmGitlabModel>) -> Vec<SmModel> {
+    let out: Vec<SmModel> = Vec::new();
+    sm_copy_models(&out, existing);
+    let j: i64 = 0;
+    while j < len(discovered) {
+        if !sm_models_have_id(existing, discovered[j].id) {
+            out.push(sm_gitlab_added_model(jsons, &discovered[j]));
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---------- Copilot Auto routing ----------
+
+struct SmSessionRoute {
+    model: Str,
+    account: Str,
+    tier: Option<Str>,
+    token: Option<Str>,
+    until_ms: u64,
+    reroute: bool,
+}
+
+fn sm_route_dummy() -> SmSessionRoute {
+    return SmSessionRoute {
+        model: sm_lit(""), account: sm_lit(""), tier: None,
+        token: None, until_ms: 0, reroute: false,
+    };
+}
+
+fn sm_request_body(prompt: Str, has_image: bool, tier: Option<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sm_jfield("prompt", sm_jstr_v(prompt)));
+    if has_image { fields.push(sm_jfield("has_image", sm_jbool(true))); };
+    let tier_has: bool = match tier { Some(_) => { true }, None => { false } };
+    if tier_has {
+        let t: Str = match tier {
+            Some(x) => { x },
+            None => { sm_lit("") }
+        };
+        fields.push(sm_jfield("tier", sm_jstr_v(t)));
+    };
+    return sm_jobj(fields);
+}
+
+struct SmPicked {
+    session_token: Str,
+    expires_at_s: u64,
+    model: Str,
+}
+
+fn sm_decode_picked(j: &JsonT) -> Option<SmPicked> {
+    let token: Option<Str> = sm_fstring("session_token", j);
+    let expires: SmOptF = sm_ffloat("expires_at", j);
+    let model: Option<Str> = sm_opt_fstring(sm_field("selected_model", j), "id");
+    let ready: bool = expires.has
+        && match token { Some(_) => { true }, None => { false } }
+        && match model { Some(_) => { true }, None => { false } };
+    if !ready { return None; };
+    return Some(SmPicked {
+        session_token: match token { Some(x) => { x }, None => { sm_lit("") } },
+        expires_at_s: expires.bits,
+        model: match model { Some(x) => { x }, None => { sm_lit("") } },
+    });
+}
+
+struct SmDecide {
+    ok: bool,
+    route: SmSessionRoute,
+    error: Str,
+}
+
+fn sm_decide_ok(route: SmSessionRoute) -> SmDecide {
+    return SmDecide { ok: true, route: route, error: sm_lit("") };
+}
+
+fn sm_decide_err(msg: Str) -> SmDecide {
+    return SmDecide { ok: false, route: sm_route_dummy(), error: msg };
+}
+
+fn sm_decide(now_ms: f64, account: Str, tier: Option<Str>, previous: Option<SmSessionRoute>, picked: Option<SmPicked>, available: &Vec<Str>, remotes: &Vec<SmRemote>) -> SmDecide {
+    let has_picked: bool = match picked { Some(_) => { true }, None => { false } };
+    if has_picked {
+        let p: SmPicked = match picked {
+            Some(x) => { x },
+            None => { SmPicked { session_token: sm_lit(""), expires_at_s: 0, model: sm_lit("") } }
+        };
+        if sm_mem_str(p.model, available) {
+            let until: f64 = (f64_from_bits(p.expires_at_s) * 1000.0) - 300000.0;
+            return sm_decide_ok(SmSessionRoute {
+                model: p.model,
+                account: account,
+                tier: tier,
+                token: Some(p.session_token),
+                until_ms: f64_to_bits(until),
+                reroute: false,
+            });
+        };
+    };
+    let has_prev: bool = match previous { Some(_) => { true }, None => { false } };
+    if has_prev {
+        let r: SmSessionRoute = match previous {
+            Some(x) => { x },
+            None => { sm_route_dummy() }
+        };
+        return sm_decide_ok(r);
+    };
+    let tier_has: bool = match tier { Some(_) => { true }, None => { false } };
+    if tier_has {
+        let t: Str = match tier {
+            Some(x) => { x },
+            None => { sm_lit("") }
+        };
+        if has_picked {
+            return sm_decide_err(sm_cat3(
+                sm_lit("Copilot Auto tier '"), t,
+                sm_lit("' selected an unavailable model")));
+        };
+        return sm_decide_err(sm_cat3(
+            sm_lit("Copilot Auto could not select tier '"), t, sm_lit("'")));
+    };
+    let fb_idx: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(remotes) && fb_idx < 0 {
+        if remotes[i].fallback { fb_idx = i; };
+        i = i + 1;
+    }
+    if fb_idx < 0 {
+        let j: i64 = 0;
+        while j < len(remotes) && fb_idx < 0 {
+            if remotes[j].auto_discount.has { fb_idx = j; };
+            j = j + 1;
+        }
+    };
+    if fb_idx < 0 {
+        return sm_decide_err(sm_lit("Copilot Auto could not select a model"));
+    };
+    let remote: SmRemote = remotes[fb_idx];
+    return sm_decide_ok(SmSessionRoute {
+        model: remote.id,
+        account: account,
+        tier: None,
+        token: None,
+        until_ms: f64_to_bits(now_ms + 300000.0),
+        reroute: false,
+    });
+}
+
+fn sm_tier_error(tier: Option<Str>, known_tiers: Option<Vec<Str>>) -> Option<Str> {
+    let tier_has: bool = match tier { Some(_) => { true }, None => { false } };
+    let known_has: bool = match known_tiers { Some(_) => { true }, None => { false } };
+    if tier_has && known_has {
+        let t: Str = match tier {
+            Some(x) => { x },
+            None => { sm_lit("") }
+        };
+        let tiers: Vec<Str> = match known_tiers {
+            Some(x) => { x },
+            None => { Vec::new() }
+        };
+        if !sm_mem_str(t, &tiers) {
+            return Some(sm_cat3(
+                sm_lit("Copilot Auto tier '"), t,
+                sm_lit("' is not enabled for this account")));
+        };
+    };
+    return None;
+}
+
+fn sm_usable(now_ms: f64, account: Str, tier: Option<Str>, route: SmSessionRoute) -> Option<SmSessionRoute> {
+    if f64_from_bits(route.until_ms) > now_ms
+        && sm_eq(route.account, account)
+        && sm_opt_str_eq(route.tier, tier) {
+        return Some(route);
+    };
+    return None;
+}
+
+// Route cache: Hashtbl + Mutex modelled as explicit state
+// (TODO(G221)).
+struct SmRouteEntry {
+    session_id: Str,
+    route: SmSessionRoute,
+}
+
+struct SmRouteCache {
+    entries: Vec<SmRouteEntry>,
+}
+
+fn sm_cache_new() -> SmRouteCache {
+    return SmRouteCache { entries: Vec::new() };
+}
+
+fn sm_cache_get(cache: &SmRouteCache, session_id: Str) -> Option<SmSessionRoute> {
+    let i: i64 = 0;
+    while i < len(cache.entries) {
+        if sm_eq(cache.entries[i].session_id, session_id) {
+            return Some(cache.entries[i].route);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sm_cache_put(cache: SmRouteCache, now_ms: f64, session_id: Str, route: SmSessionRoute) -> SmRouteCache {
+    let kept: Vec<SmRouteEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cache.entries) {
+        let e: SmRouteEntry = cache.entries[i];
+        if f64_from_bits(e.route.until_ms) > now_ms { kept.push(e); };
+        i = i + 1;
+    }
+    let replaced: bool = false;
+    let j: i64 = 0;
+    while j < len(kept) {
+        if sm_eq(kept[j].session_id, session_id) {
+            kept[j] = SmRouteEntry { session_id: session_id, route: route };
+            replaced = true;
+        };
+        j = j + 1;
+    }
+    if !replaced {
+        kept.push(SmRouteEntry { session_id: session_id, route: route });
+    };
+    return SmRouteCache { entries: kept };
+}
+
+fn sm_cache_mark_reroute(cache: SmRouteCache, session_id: Str) -> SmRouteCache {
+    let entries: Vec<SmRouteEntry> = cache.entries;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if sm_eq(entries[i].session_id, session_id) {
+            entries[i].route.reroute = true;
+        };
+        i = i + 1;
+    }
+    return SmRouteCache { entries: entries };
+}
+
+fn sm_session_token_header(cache: &SmRouteCache, session_id: Str, model_id: Str) -> Option<SmPair> {
+    let found: Option<SmSessionRoute> = sm_cache_get(cache, session_id);
+    let has: bool = match found { Some(_) => { true }, None => { false } };
+    if !has { return None; };
+    let route: SmSessionRoute = match found {
+        Some(x) => { x },
+        None => { sm_route_dummy() }
+    };
+    let token_has: bool = match route.token { Some(_) => { true }, None => { false } };
+    if token_has && sm_eq(route.model, model_id) {
+        let token: Str = match route.token {
+            Some(x) => { x },
+            None => { sm_lit("") }
+        };
+        return Some(SmPair { key: sm_lit("Copilot-Session-Token"), value: token });
+    };
+    return None;
+}
+
+// ---------- Google AI plan quota ----------
+
+fn sm_quota_plan() -> Str { return sm_lit("Google AI Ultra"); }
+fn sm_quota_name() -> Str { return sm_cat(sm_quota_plan(), sm_lit(" plan")); }
+fn sm_quota_guide_url() -> Str { return sm_lit("https://ai.dev/connect"); }
+fn sm_quota_plans_url() -> Str { return sm_lit("https://ai.dev/ultra"); }
+fn sm_quota_burst() -> Str {
+    return sm_lit("Google is limiting requests right now. Retrying shortly.");
+}
+fn sm_quota_unavailable() -> Str {
+    return sm_cat3(
+        sm_lit("This model or feature isn't available on the "),
+        sm_quota_name(),
+        sm_lit(". Switch to another Gemini model or use a Gemini API key."));
+}
+
+fn sm_rewrite_url(url: Str) -> Str {
+    if sm_suffix_eq(url, "/interactions") {
+        return sm_cat(sm_sub(url, 0, sm_len(url) - 13), sm_lit("/interactions:createPerUserQuota"));
+    };
+    return url;
+}
+
+fn sm_all_digits(s: Str) -> bool {
+    if sm_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < sm_len(s) {
+        if !sm_is_digit(sm_byte(s, i)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sm_take_digits(s: Str) -> Str {
+    let i: i64 = 0;
+    while i < sm_len(s) && sm_is_digit(sm_byte(s, i)) { i = i + 1; }
+    return sm_sub(s, 0, i);
+}
+
+fn sm_user_agent(version: Str) -> Str {
+    let parts: Vec<Str> = sm_split_dot(version);
+    let semver: bool = false;
+    if len(parts) >= 3 {
+        semver = sm_all_digits(parts[0]) && sm_all_digits(parts[1])
+            && sm_all_digits(sm_take_digits(parts[2]));
+    };
+    if semver { return sm_cat(sm_lit("opencode/"), version); };
+    return sm_lit("opencode/0.0.0");
+}
+
+fn sm_contains_ci(haystack: Str, needle: Str) -> bool {
+    return sm_contains(sm_lower(haystack), sm_lower(needle));
+}
+
+fn sm_find_marker(s: Str, marker: string) -> i64 {
+    let m: Str = sm_lit(marker);
+    let n: i64 = sm_len(s);
+    let k: i64 = sm_len(m);
+    let i: i64 = 0;
+    while i + k <= n {
+        let j: i64 = 0;
+        let same: bool = true;
+        while j < k {
+            if sm_byte(s, i + j) != sm_byte(m, j) { same = false; };
+            j = j + 1;
+        }
+        if same { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sm_retry_in(text: Str) -> f64 {
+    let lower: Str = sm_lower(sm_trim(text));
+    let found: i64 = sm_find_marker(lower, "retry in ");
+    let start: i64 = 0;
+    if found >= 0 { start = found + 9; };
+    let total: f64 = 0.0;
+    let ok: bool = false;
+    let i: i64 = start;
+    let n: i64 = sm_len(lower);
+    while i < n {
+        let j: i64 = i;
+        while j < n && (sm_is_digit(sm_byte(lower, j)) || sm_byte(lower, j) == 46) {
+            j = j + 1;
+        }
+        let advanced: bool = false;
+        if j > i && j < n {
+            let unit: f64 = 0.0;
+            let unit_ok: bool = false;
+            let u: i64 = sm_byte(lower, j);
+            if u == 104 { unit = 3600.0; unit_ok = true; }
+            else if u == 109 { unit = 60.0; unit_ok = true; }
+            else if u == 115 { unit = 1.0; unit_ok = true; };
+            if unit_ok {
+                let value: SmOptF = sm_fos(sm_sub(lower, i, j - i));
+                if value.has {
+                    total = total + (sm_optf_value(value) * unit);
+                    ok = true;
+                    i = j + 1;
+                    advanced = true;
+                };
+            };
+        };
+        if !advanced { i = n; };
+    }
+    if ok { return total; };
+    return 0.0;
+}
+
+fn sm_duration(seconds: f64) -> Str {
+    let total: i64 = sm_max_i(1, sm_int_of_float(sm_float_round(seconds / 60.0)));
+    if total >= 1440 {
+        return sm_cat3(sm_i64_str(total / 1440), sm_lit("d "),
+            sm_cat(sm_i64_str((total % 1440) / 60), sm_lit("h")));
+    };
+    if total >= 60 {
+        return sm_cat3(sm_i64_str(total / 60), sm_lit("h "),
+            sm_cat(sm_i64_str(total % 60), sm_lit("m")));
+    };
+    return sm_cat(sm_i64_str(total), sm_lit("m"));
+}
+
+struct SmViolation {
+    quota_id: Option<Str>,
+    quota_value: Option<Str>,
+}
+
+fn sm_allowance_id(id: Option<Str>) -> bool {
+    let has: bool = match id { Some(_) => { true }, None => { false } };
+    if !has { return false; };
+    let v: Str = match id {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if sm_contains_ci(v, sm_lit("Month")) { return true; };
+    if sm_contains_ci(v, sm_lit("Per30Days")) { return true; };
+    if sm_contains_ci(v, sm_lit("Week")) { return true; };
+    if sm_contains_ci(v, sm_lit("PerDay")) { return true; };
+    return false;
+}
+
+fn sm_pick_violation(violations: &Vec<SmViolation>) -> Option<SmViolation> {
+    let i: i64 = 0;
+    while i < len(violations) {
+        if sm_allowance_id(violations[i].quota_id) {
+            return Some(violations[i]);
+        };
+        i = i + 1;
+    }
+    if len(violations) > 0 { return Some(violations[0]); };
+    return None;
+}
+
+fn sm_describe_limit(message: Str, violations: &Vec<SmViolation>, wait: f64) -> Str {
+    let allowance: bool = sm_contains_ci(message, sm_lit("reached your monthly"))
+        || sm_contains_ci(message, sm_lit("reached today's"));
+    let rate_exceeded: bool = sm_contains_ci(message, sm_lit("rate limit exceeded"));
+    let sanitized_zero: bool = rate_exceeded && sm_contains_ci(message, sm_lit("(limit: 0 "));
+    let sanitized: bool = rate_exceeded
+        && (sm_contains_ci(message, sm_lit("per month)"))
+            || sm_contains_ci(message, sm_lit("per day)")));
+    let violation: Option<SmViolation> = sm_pick_violation(violations);
+    let upgrade_only: bool = sm_contains_ci(message, sm_lit("please upgrade your tier"))
+        && !sm_contains_ci(message, sm_lit("please retry in"))
+        && wait <= 0.0;
+    let zero_value: bool = false;
+    let v_allowance: bool = false;
+    let v_has: bool = match violation { Some(_) => { true }, None => { false } };
+    if v_has {
+        let v: SmViolation = match violation {
+            Some(x) => { x },
+            None => { SmViolation { quota_id: None, quota_value: None } }
+        };
+        zero_value = sm_opt_str_is(v.quota_value, "0");
+        v_allowance = sm_allowance_id(v.quota_id);
+    };
+    if sanitized_zero || (!allowance && (zero_value || upgrade_only)) {
+        return sm_quota_unavailable();
+    };
+    if !allowance && !sanitized && !v_allowance && wait < 300.0 {
+        return sm_quota_burst();
+    };
+    let reset: Str = sm_lit("");
+    if wait >= 300.0 {
+        reset = sm_cat3(sm_lit(" It resets in "), sm_duration(wait), sm_lit("."));
+    };
+    let head: Str = sm_cat3(sm_lit("You've reached your monthly "), sm_quota_plan(),
+        sm_lit(" allowance in third-party apps."));
+    let tail: Str = sm_cat(
+        sm_lit(" Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset. Learn more: "),
+        sm_quota_guide_url());
+    return sm_cat3(head, reset, tail);
+}
+
+fn sm_describe(status: i64, message: Str, body: Str) -> Option<Str> {
+    if status == 400 {
+        if sm_contains_ci(message, sm_lit("not supported for per-user quota"))
+            || sm_contains_ci(message, sm_lit("isn't supported for this request"))
+            || sm_contains_ci(message, sm_lit("aren't supported for this request")) {
+            return Some(sm_quota_unavailable());
+        };
+        if sm_contains_ci(message, sm_lit("location is not supported"))
+            || sm_contains_ci(message, sm_lit("not available in your current location")) {
+            return Some(sm_lit("Gemini API access isn't available in your region. See https://ai.google.dev/gemini-api/docs/available-regions."));
+        };
+        return None;
+    };
+    if sm_contains_ci(body, sm_lit("scope"))
+        || sm_contains_ci(body, sm_lit("SERVICE_DISABLED"))
+        || sm_contains_ci(body, sm_lit("serviceusage"))
+        || sm_contains_ci(body, sm_lit("oauth client is not authorized")) {
+        return None;
+    };
+    let msg: Str = sm_cat3(sm_lit("Your Google account doesn't have an eligible "),
+        sm_quota_name(), sm_lit(". Upgrade to "));
+    let msg2: Str = sm_cat3(msg, sm_quota_plan(), sm_lit(" at "));
+    let msg3: Str = sm_cat3(msg2, sm_quota_plans_url(), sm_lit(" or use a Gemini API key."));
+    return Some(msg3);
+}
+
+struct SmRewrite {
+    has: bool,
+    status: i64,
+    message: Str,
+    retry_has: bool,
+    retry_bits: u64,
+}
+
+fn sm_rewrite_none() -> SmRewrite {
+    return SmRewrite { has: false, status: 0, message: sm_lit(""), retry_has: false, retry_bits: 0 };
+}
+
+fn sm_rewrite_map(copy: Option<Str>, retry: f64) -> SmRewrite {
+    let has: bool = match copy { Some(_) => { true }, None => { false } };
+    if !has { return sm_rewrite_none(); };
+    let c: Str = match copy {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if sm_eq(c, sm_quota_burst()) {
+        return SmRewrite { has: true, status: 429, message: c, retry_has: true, retry_bits: f64_to_bits(retry) };
+    };
+    return SmRewrite { has: true, status: 402, message: c, retry_has: false, retry_bits: 0 };
+}
+
+fn sm_quota_value(v: &JsonT) -> Option<Str> {
+    return match v {
+        JsonT::JString(s) => { Some(s) },
+        JsonT::JNumber(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn sm_violations_of(details: &Vec<JsonT>) -> Vec<SmViolation> {
+    let out: Vec<SmViolation> = Vec::new();
+    let i: i64 = 0;
+    while i < len(details) {
+        let detail: JsonT = details[i];
+        let ty: Option<Str> = sm_fstring("@type", &detail);
+        let is_qf: bool = false;
+        let ty_has: bool = match ty { Some(_) => { true }, None => { false } };
+        if ty_has {
+            let t: Str = match ty {
+                Some(x) => { x },
+                None => { sm_lit("") }
+            };
+            is_qf = sm_suffix_eq(t, "google.rpc.QuotaFailure");
+        };
+        if is_qf {
+            let vs: Vec<JsonT> = sm_farray("violations", &detail);
+            let j: i64 = 0;
+            while j < len(vs) {
+                let violation: JsonT = vs[j];
+                let qv: Option<Str> = match sm_field("quotaValue", &violation) {
+                    Some(x) => { sm_quota_value(&x) },
+                    None => { None }
+                };
+                out.push(SmViolation {
+                    quota_id: sm_fstring("quotaId", &violation),
+                    quota_value: qv,
+                });
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sm_retry_delay_of(details: &Vec<JsonT>) -> Str {
+    let i: i64 = 0;
+    while i < len(details) {
+        let detail: JsonT = details[i];
+        let ty: Option<Str> = sm_fstring("@type", &detail);
+        let is_ri: bool = false;
+        let ty_has: bool = match ty { Some(_) => { true }, None => { false } };
+        if ty_has {
+            let t: Str = match ty {
+                Some(x) => { x },
+                None => { sm_lit("") }
+            };
+            is_ri = sm_contains_ci(t, sm_lit("google.rpc.RetryInfo"));
+        };
+        if is_ri {
+            let d: Option<Str> = sm_fstring("retryDelay", &detail);
+            let d_has: bool = match d { Some(_) => { true }, None => { false } };
+            if d_has {
+                return match d {
+                    Some(x) => { x },
+                    None => { sm_lit("") }
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return sm_lit("");
+}
+
+fn sm_rewrite_error(status: i64, body: Str, retry_after: SmOptF) -> SmRewrite {
+    if status != 400 && status != 402 && status != 403 && status != 429 {
+        return sm_rewrite_none();
+    };
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    let p_has: bool = match parsed { Some(_) => { true }, None => { false } };
+    if !p_has { return sm_rewrite_none(); };
+    let json: JsonT = match parsed {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    let error: Option<JsonT> = sm_field("error", &json);
+    let e_has: bool = match error { Some(_) => { true }, None => { false } };
+    if !e_has { return sm_rewrite_none(); };
+    let err: JsonT = match error {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    let is_string: bool = match err {
+        JsonT::JString(_) => { true },
+        _ => { false }
+    };
+    if is_string {
+        let message: Str = match err {
+            JsonT::JString(s) => { s },
+            _ => { sm_lit("") }
+        };
+        let wait: f64 = sm_retry_in(message);
+        if retry_after.has { wait = sm_optf_value(retry_after); };
+        let copy: Option<Str> = None;
+        if status == 429 {
+            let no_violations: Vec<SmViolation> = Vec::new();
+            copy = Some(sm_describe_limit(message, &no_violations, wait));
+        } else {
+            copy = sm_describe(status, message, body);
+        };
+        return sm_rewrite_map(copy, sm_ceil(sm_max_f(wait, 15.0)));
+    };
+    let message: Str = match sm_fstring("message", &err) {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    let details: Vec<JsonT> = sm_farray("details", &err);
+    let violations: Vec<SmViolation> = sm_violations_of(&details);
+    let retry_delay: Str = sm_retry_delay_of(&details);
+    let wait: f64 = 0.0;
+    if retry_after.has && sm_optf_value(retry_after) > 0.0 {
+        wait = sm_optf_value(retry_after);
+    } else {
+        let from_info: f64 = sm_retry_in(retry_delay);
+        if from_info > 0.0 { wait = from_info; }
+        else { wait = sm_retry_in(message); };
+    };
+    let copy: Option<Str> = None;
+    if status == 429 {
+        copy = Some(sm_describe_limit(message, &violations, wait));
+    } else {
+        copy = sm_describe(status, message, body);
+    };
+    let retry_base: f64 = 15.0;
+    if wait > 0.0 { retry_base = wait; };
+    return sm_rewrite_map(copy, sm_ceil(retry_base));
+}
+
+// ---------- GitLab workflow discovery ----------
+
+fn sm_instance_url(credential: Option<Str>, provider: Option<Str>, env: Option<Str>) -> Str {
+    let c: Str = match credential {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if !sm_eq(c, sm_lit("")) { return c; };
+    let p: Str = match provider {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if !sm_eq(p, sm_lit("")) { return p; };
+    let e: Str = match env {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if !sm_eq(e, sm_lit("")) { return e; };
+    return sm_lit("https://gitlab.com");
+}
+
+// headers kinds: 0=Oauth, 1=Key
+fn sm_gitlab_headers(kind: i64, value: Str) -> Vec<SmPair> {
+    let out: Vec<SmPair> = Vec::new();
+    if kind == 0 {
+        out.push(SmPair { key: sm_lit("Authorization"), value: sm_cat(sm_lit("Bearer "), value) });
+    } else {
+        out.push(SmPair { key: sm_lit("PRIVATE-TOKEN"), value: value });
+    };
+    return out;
+}
+
+fn sm_gitlab_query() -> Str {
+    return sm_lit("query($rootNamespaceId: ID!) { aiChatAvailableModels(rootNamespaceId: $rootNamespaceId) { defaultModel { name ref } selectableModels { name ref } pinnedModel { name ref } } }");
+}
+
+fn sm_slug_of_ref(r: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sm_len(r) {
+        let b: i64 = sm_byte(r, i);
+        if b == 95 || b == 47 || b == 46 {
+            out.push(45 as u8);
+        } else {
+            out.push(sm_lower_byte(b) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sm_gitlab_model_of(j: &JsonT) -> Option<SmGitlabModel> {
+    let name: Option<Str> = sm_fstring("name", j);
+    let r: Option<Str> = sm_fstring("ref", j);
+    let ready: bool = match name { Some(_) => { true }, None => { false } }
+        && match r { Some(_) => { true }, None => { false } };
+    if !ready { return None; };
+    let name_v: Str = match name {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    let ref_v: Str = match r {
+        Some(x) => { x },
+        None => { sm_lit("") }
+    };
+    if sm_eq(ref_v, sm_lit("")) { return None; };
+    return Some(SmGitlabModel {
+        id: sm_cat(sm_lit("duo-workflow-"), sm_slug_of_ref(ref_v)),
+        name: name_v,
+        workflow_ref: ref_v,
+        context: 200000,
+        output: 64000,
+    });
+}
+
+fn sm_gitlab_bind_model(o: Option<JsonT>) -> Option<SmGitlabModel> {
+    return match o {
+        Some(v) => { sm_gitlab_model_of(&v) },
+        None => { None }
+    };
+}
+
+fn sm_gitlab_decode(j: &JsonT) -> Vec<SmGitlabModel> {
+    let out: Vec<SmGitlabModel> = Vec::new();
+    let data: JsonT = match sm_field("data", j) {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    let available: Option<JsonT> = sm_field("aiChatAvailableModels", &data);
+    let a_has: bool = match available { Some(_) => { true }, None => { false } };
+    if !a_has { return out; };
+    let avail: JsonT = match available {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    let selectable: Vec<JsonT> = sm_farray("selectableModels", &avail);
+    let i: i64 = 0;
+    while i < len(selectable) {
+        let item: JsonT = selectable[i];
+        let m: Option<SmGitlabModel> = sm_gitlab_model_of(&item);
+        let has: bool = match m { Some(_) => { true }, None => { false } };
+        if has {
+            let v: SmGitlabModel = match m {
+                Some(x) => { x },
+                None => { SmGitlabModel { id: sm_lit(""), name: sm_lit(""), workflow_ref: sm_lit(""), context: 0, output: 0 } }
+            };
+            out.push(v);
+        };
+        i = i + 1;
+    }
+    let pinned: Option<SmGitlabModel> = sm_gitlab_bind_model(sm_field("pinnedModel", &avail));
+    let dflt: Option<SmGitlabModel> = sm_gitlab_bind_model(sm_field("defaultModel", &avail));
+    let effective: Option<SmGitlabModel> = pinned;
+    let p_has: bool = match pinned { Some(_) => { true }, None => { false } };
+    if !p_has { effective = dflt; };
+    let e_has: bool = match effective { Some(_) => { true }, None => { false } };
+    if e_has {
+        let m: SmGitlabModel = match effective {
+            Some(x) => { x },
+            None => { SmGitlabModel { id: sm_lit(""), name: sm_lit(""), workflow_ref: sm_lit(""), context: 0, output: 0 } }
+        };
+        out.push(SmGitlabModel {
+            id: sm_lit("duo-workflow-default"),
+            name: sm_lit("Default"),
+            workflow_ref: m.workflow_ref,
+            context: 200000,
+            output: 64000,
+        });
+    };
+    return out;
+}

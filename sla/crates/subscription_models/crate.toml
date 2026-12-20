@@ -1,0 +1,4 @@
+name = "subscription_models"
+deps = ["str_util", "json", "float_bits_util", "generation"]
+entry = "src/subscription_models.sla"
+oracle = "tests/subscription_models_oracle.ml"

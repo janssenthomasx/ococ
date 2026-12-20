@@ -1,0 +1,1582 @@
+// subscription_models differential harness: mirrors
+// subscription_models_oracle.ml case for case, printing the
+// same canonical dumps.
+@import "../src/subscription_models.sla";
+@import "subscription_models_fixtures.sla";
+
+fn l(s: string) -> Str { return sm_lit(s); }
+fn i_str(n: i64) -> Str { return sm_i64_str(n); }
+fn b_str(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+fn out_line(s: Str) { str_println(s); }
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nib: i64 = ((v >> (shift as u64)) & 15) as i64;
+        if nib < 10 { out.push((48 + nib) as u8); }
+        else { out.push((87 + nib) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn fbits(f: f64) -> Str { return hex16(f64_to_bits(f)); }
+
+fn esc_byte_special(c: i64) -> bool {
+    return c == 124 || c == 59 || c == 61 || c == 91 || c == 93 || c == 44;
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sm_len(s) {
+        let c: i64 = sm_byte(s, i);
+        if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c >= 32 && c < 127 && !esc_byte_special(c) { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn join_strs(parts: &Vec<Str>, sep: string) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = sm_cat(out, l(sep)); };
+        out = sm_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn canon_arr(items: &Vec<JsonT>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(canon(&items[i]));
+        i = i + 1;
+    }
+    return sm_cat3(l("["), join_strs(&parts, ","), l("]"));
+}
+
+fn canon_obj(fields: &Vec<JsonTField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(sm_cat3(esc(fields[i].key), l("="), canon(&fields[i].value)));
+        i = i + 1;
+    }
+    return sm_cat3(l("{"), join_strs(&parts, ","), l("}"));
+}
+
+fn canon(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { l("null") },
+        JsonT::JBool(b) => { b_str(b) },
+        JsonT::JNumber(r) => { sm_cat(l("N"), esc(r)) },
+        JsonT::JString(s) => { sm_cat(l("S"), esc(s)) },
+        JsonT::JArray(items) => {
+            let fs: Vec<JsonT> = items;
+            canon_arr(&fs)
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            canon_obj(&fs)
+        }
+    };
+}
+
+fn o_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { l("-") }
+    };
+}
+
+fn o_int(o: Option<i64>) -> Str {
+    return match o {
+        Some(i) => { i_str(i) },
+        None => { l("-") }
+    };
+}
+
+fn o_bool(o: Option<bool>) -> Str {
+    return match o {
+        Some(b) => { b_str(b) },
+        None => { l("-") }
+    };
+}
+
+fn o_optf(o: SmOptF) -> Str {
+    if o.has { return hex16(o.bits); };
+    return l("-");
+}
+
+fn o_json_idx(jsons: &Vec<JsonT>, idx: i64) -> Str {
+    if idx < 0 { return l("-"); };
+    return canon(&jsons[idx]);
+}
+
+fn strs(xs: &Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) {
+        parts.push(esc(xs[i]));
+        i = i + 1;
+    }
+    return sm_cat3(l("["), join_strs(&parts, ";"), l("]"));
+}
+
+fn o_strs(o: Option<Vec<Str>>) -> Str {
+    return match o {
+        Some(xs) => { strs(&xs) },
+        None => { l("-") }
+    };
+}
+
+fn headers_str(hs: &Vec<SmPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hs) {
+        parts.push(sm_cat3(esc(hs[i].key), l("="), esc(hs[i].value)));
+        i = i + 1;
+    }
+    return sm_cat3(l("["), join_strs(&parts, ";"), l("]"));
+}
+
+fn o_headers(o: Option<Vec<SmPair>>) -> Str {
+    return match o {
+        Some(hs) => { headers_str(&hs) },
+        None => { l("-") }
+    };
+}
+
+fn cost_str(c: &SmCost) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(o_int(c.tier_size));
+    parts.push(hex16(c.input));
+    parts.push(hex16(c.output));
+    parts.push(hex16(c.cache_read));
+    parts.push(hex16(c.cache_write));
+    return join_strs(&parts, ",");
+}
+
+fn variant_str(jsons: &Vec<JsonT>, v: &SmVariant) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(esc(v.id));
+    parts.push(o_json_idx(jsons, v.settings));
+    parts.push(o_headers(v.headers));
+    parts.push(o_json_idx(jsons, v.body));
+    return join_strs(&parts, "|");
+}
+
+fn caps_str(c: &SmCaps) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(sm_cat(l("tools="), b_str(c.tools)));
+    parts.push(sm_cat(l("in="), strs(&c.input)));
+    parts.push(sm_cat(l("out="), strs(&c.output)));
+    parts.push(sm_cat(l("temp="), o_bool(c.temperature)));
+    parts.push(sm_cat(l("ru="), o_bool(c.reasoning_updates)));
+    parts.push(sm_cat(l("rbb="), o_bool(c.reasoning_block_binding)));
+    parts.push(sm_cat(l("ta="), o_bool(c.tools_async)));
+    parts.push(sm_cat(l("tf="), o_strs(c.tools_freeform)));
+    parts.push(sm_cat(l("tu="), strs(&c.tools_updates)));
+    parts.push(sm_cat(l("su="), o_bool(c.system_updates)));
+    return join_strs(&parts, "|");
+}
+
+fn speed_str(o: Option<SmSpeed>) -> Str {
+    return match o {
+        Some(s) => {
+            let parts: Vec<Str> = Vec::new();
+            parts.push(esc(s.base));
+            parts.push(esc(s.name));
+            parts.push(b_str(s.faster));
+            join_strs(&parts, ",")
+        },
+        None => { l("-") }
+    };
+}
+
+fn promo_str(o: Option<SmPromo>) -> Str {
+    return match o {
+        Some(p) => { sm_cat3(hex16(p.factor), l(","), esc(p.until)) },
+        None => { l("-") }
+    };
+}
+
+fn model_parts_a(jsons: &Vec<JsonT>, tag: Str, m: &SmModel, parts: &Vec<Str>) {
+    parts.push(l("model"));
+    parts.push(tag);
+    parts.push(sm_cat(l("id="), esc(m.id)));
+    parts.push(sm_cat(l("mid="), esc(m.model_id)));
+    parts.push(sm_cat(l("pid="), esc(m.provider_id)));
+    parts.push(sm_cat(l("canon="), o_str(m.canonical)));
+    parts.push(sm_cat(l("type="), esc(m.type_)));
+    parts.push(sm_cat(l("fam="), o_str(m.family)));
+    parts.push(sm_cat(l("name="), esc(m.name)));
+    parts.push(sm_cat(l("pkg="), o_str(m.package)));
+    parts.push(sm_cat(l("set="), o_json_idx(jsons, m.settings)));
+    parts.push(sm_cat(l("hdr="), o_headers(m.headers)));
+    parts.push(sm_cat(l("body="), o_json_idx(jsons, m.body)));
+    parts.push(caps_str(&m.capabilities));
+}
+
+fn model_parts_b(jsons: &Vec<JsonT>, m: &SmModel, parts: &Vec<Str>) {
+    let vars: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(m.variants) {
+        vars.push(variant_str(jsons, &m.variants[i]));
+        i = i + 1;
+    }
+    parts.push(sm_cat3(l("vars=["), join_strs(&vars, ";"), l("]")));
+    parts.push(sm_cat(l("rel="), hex16(m.released)));
+    let costs: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(m.cost) {
+        costs.push(cost_str(&m.cost[j]));
+        j = j + 1;
+    }
+    parts.push(sm_cat3(l("cost=["), join_strs(&costs, ";"), l("]")));
+    parts.push(sm_cat(l("status="), esc(m.status)));
+    parts.push(sm_cat(l("en="), b_str(m.enabled)));
+    parts.push(sm_cat(l("speed="), speed_str(m.speed)));
+    parts.push(sm_cat(l("promo="), promo_str(m.promotion)));
+    parts.push(sm_cat(l("lc="), i_str(m.limit_context)));
+    parts.push(sm_cat(l("li="), o_int(m.limit_input)));
+    parts.push(sm_cat(l("lo="), i_str(m.limit_output)));
+}
+
+fn model_line(jsons: &Vec<JsonT>, tag: Str, m: &SmModel) {
+    let parts: Vec<Str> = Vec::new();
+    model_parts_a(jsons, tag, m, &parts);
+    model_parts_b(jsons, m, &parts);
+    out_line(join_strs(&parts, "|"));
+}
+
+fn show_models(jsons: &Vec<JsonT>, tag: Str, ms: &Vec<SmModel>) {
+    out_line(sm_cat3(tag, l("|count="), i_str(len(ms))));
+    let i: i64 = 0;
+    while i < len(ms) {
+        model_line(jsons, sm_cat3(tag, l("."), i_str(i)), &ms[i]);
+        i = i + 1;
+    }
+}
+
+fn show_model_opt(jsons: &Vec<JsonT>, tag: Str, o: Option<SmModel>) {
+    let has: bool = match o { Some(_) => { true }, None => { false } };
+    if !has {
+        out_line(sm_cat(tag, l("|none")));
+        return;
+    };
+    let m: SmModel = match o {
+        Some(x) => { x },
+        None => { sm_empty_model(l(""), l("")) }
+    };
+    model_line(jsons, tag, &m);
+}
+
+fn activation_str(a: i64) -> Str {
+    if a == 1 { return l("Enabled"); };
+    if a == 2 { return l("Disabled"); };
+    return l("Auto");
+}
+
+fn provider_line(jsons: &Vec<JsonT>, tag: Str, p: &SmProvider) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(l("provider"));
+    parts.push(tag);
+    parts.push(sm_cat(l("id="), esc(p.id)));
+    parts.push(sm_cat(l("canon="), o_str(p.canonical)));
+    parts.push(sm_cat(l("int="), o_str(p.integration_id)));
+    parts.push(sm_cat(l("name="), esc(p.name)));
+    parts.push(sm_cat(l("act="), activation_str(p.activation)));
+    parts.push(sm_cat(l("pkg="), esc(p.package)));
+    parts.push(sm_cat(l("set="), o_json_idx(jsons, p.settings)));
+    parts.push(sm_cat(l("hdr="), o_headers(p.headers)));
+    parts.push(sm_cat(l("body="), o_json_idx(jsons, p.body)));
+    parts.push(sm_cat(l("ident="), o_str(p.identity)));
+    out_line(join_strs(&parts, "|"));
+}
+
+fn snapshot_line(jsons: &Vec<JsonT>, tag: Str, s: &SmSnapshot) {
+    provider_line(jsons, tag, &s.provider);
+    show_models(jsons, sm_cat(tag, l(".models")), &s.models);
+    out_line(sm_cat3(tag, l("|env="), strs(&s.environment)));
+}
+
+fn remote_line(tag: Str, r: &SmRemote) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(l("remote"));
+    parts.push(tag);
+    parts.push(sm_cat(l("id="), esc(r.id)));
+    parts.push(sm_cat(l("name="), esc(r.name)));
+    parts.push(sm_cat(l("ver="), esc(r.version)));
+    parts.push(sm_cat(l("picker="), b_str(r.picker)));
+    parts.push(sm_cat(l("fb="), b_str(r.fallback)));
+    parts.push(sm_cat(l("auto="), b_str(r.auto)));
+    parts.push(sm_cat(l("disc="), o_optf(r.auto_discount)));
+    parts.push(sm_cat(l("eps="), strs(&r.endpoints)));
+    parts.push(sm_cat(l("fam="), esc(r.family)));
+    parts.push(sm_cat(l("ctx="), o_int(r.context)));
+    parts.push(sm_cat(l("prompt="), i_str(r.prompt)));
+    parts.push(sm_cat(l("output="), i_str(r.output)));
+    parts.push(sm_cat(l("tools="), b_str(r.tools)));
+    parts.push(sm_cat(l("vision="), b_str(r.vision)));
+    parts.push(sm_cat(l("media="), strs(&r.media)));
+    parts.push(sm_cat(l("efforts="), strs(&r.efforts)));
+    parts.push(sm_cat(l("adapt="), b_str(r.adaptive)));
+    parts.push(sm_cat(l("maxb="), o_int(r.max_budget)));
+    parts.push(sm_cat(l("pi="), hex16(r.price_input)));
+    parts.push(sm_cat(l("po="), hex16(r.price_output)));
+    parts.push(sm_cat(l("pc="), hex16(r.price_cache)));
+    out_line(join_strs(&parts, "|"));
+}
+
+fn show_remote_opt(tag: Str, o: Option<SmRemote>) {
+    let has: bool = match o { Some(_) => { true }, None => { false } };
+    if !has {
+        out_line(sm_cat(tag, l("|none")));
+        return;
+    };
+    let r: SmRemote = match o {
+        Some(x) => { x },
+        None => { sm_remote_dummy() }
+    };
+    remote_line(tag, &r);
+}
+
+fn show_remotes(tag: Str, rs: &Vec<SmRemote>) {
+    out_line(sm_cat3(tag, l("|count="), i_str(len(rs))));
+    let i: i64 = 0;
+    while i < len(rs) {
+        remote_line(sm_cat3(tag, l("."), i_str(i)), &rs[i]);
+        i = i + 1;
+    }
+}
+
+fn discovered_line(tag: Str, d: &SmDiscovered) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(l("disc"));
+    parts.push(tag);
+    parts.push(sm_cat(l("id="), esc(d.id)));
+    parts.push(sm_cat(l("listed="), b_str(d.listed)));
+    parts.push(sm_cat(l("claude="), b_str(d.claude)));
+    parts.push(sm_cat(l("ctx="), o_int(d.context)));
+    parts.push(sm_cat(l("out="), o_int(d.output)));
+    parts.push(sm_cat(l("tools="), b_str(d.tools)));
+    parts.push(sm_cat(l("vision="), b_str(d.vision)));
+    parts.push(sm_cat(l("pdf="), b_str(d.pdf)));
+    parts.push(sm_cat(l("reason="), b_str(d.reasoning)));
+    let cost_s: Str = match d.cost {
+        Some(c) => { cost_str(&c) },
+        None => { l("-") }
+    };
+    parts.push(sm_cat(l("cost="), cost_s));
+    out_line(join_strs(&parts, "|"));
+}
+
+fn show_discovered(tag: Str, ds: &Vec<SmDiscovered>) {
+    out_line(sm_cat3(tag, l("|count="), i_str(len(ds))));
+    let i: i64 = 0;
+    while i < len(ds) {
+        discovered_line(sm_cat3(tag, l("."), i_str(i)), &ds[i]);
+        i = i + 1;
+    }
+}
+
+fn route_str(r: &SmSessionRoute) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(esc(r.model));
+    parts.push(esc(r.account));
+    parts.push(o_str(r.tier));
+    parts.push(o_str(r.token));
+    parts.push(hex16(r.until_ms));
+    parts.push(b_str(r.reroute));
+    return join_strs(&parts, "|");
+}
+
+fn show_route_opt(tag: Str, o: Option<SmSessionRoute>) {
+    let has: bool = match o { Some(_) => { true }, None => { false } };
+    if !has {
+        out_line(sm_cat(tag, l("|none")));
+        return;
+    };
+    let r: SmSessionRoute = match o {
+        Some(x) => { x },
+        None => { sm_route_dummy() }
+    };
+    out_line(sm_cat3(tag, l("|"), route_str(&r)));
+}
+
+fn show_decide(tag: Str, d: SmDecide) {
+    if d.ok {
+        out_line(sm_cat3(tag, l("|ok|"), route_str(&d.route)));
+    } else {
+        out_line(sm_cat3(tag, l("|err|"), esc(d.error)));
+    };
+}
+
+fn show_rewrite(tag: Str, r: SmRewrite) {
+    if !r.has {
+        out_line(sm_cat(tag, l("|none")));
+        return;
+    };
+    let retry_s: Str = l("-");
+    if r.retry_has { retry_s = hex16(r.retry_bits); };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(tag);
+    parts.push(i_str(r.status));
+    parts.push(esc(r.message));
+    parts.push(retry_s);
+    out_line(join_strs(&parts, "|"));
+}
+
+fn gitlab_line(tag: Str, m: &SmGitlabModel) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(l("gl"));
+    parts.push(tag);
+    parts.push(sm_cat(l("id="), esc(m.id)));
+    parts.push(sm_cat(l("name="), esc(m.name)));
+    parts.push(sm_cat(l("ref="), esc(m.workflow_ref)));
+    parts.push(sm_cat(l("ctx="), i_str(m.context)));
+    parts.push(sm_cat(l("out="), i_str(m.output)));
+    out_line(join_strs(&parts, "|"));
+}
+
+fn show_gitlab(tag: Str, ms: &Vec<SmGitlabModel>) {
+    out_line(sm_cat3(tag, l("|count="), i_str(len(ms))));
+    let i: i64 = 0;
+    while i < len(ms) {
+        gitlab_line(sm_cat3(tag, l("."), i_str(i)), &ms[i]);
+        i = i + 1;
+    }
+}
+
+fn pj(text: Str) -> JsonT {
+    return match jsonm_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn dec(text: Str) -> Option<SmRemote> {
+    let j: JsonT = pj(text);
+    return sm_decode_remote(&j);
+}
+
+fn dec_exn(text: Str) -> SmRemote {
+    return match dec(text) {
+        Some(r) => { r },
+        None => { sm_remote_dummy() }
+    };
+}
+
+fn push_dec(out: &Vec<SmRemote>, text: Str) {
+    out.push(dec_exn(text));
+}
+
+fn push_model(out: &Vec<SmModel>, m: SmModel) {
+    out.push(m);
+}
+
+fn push_empty_model(out: &Vec<SmModel>, pid: string, id: string) {
+    out.push(sm_empty_model(l(pid), l(id)));
+}
+
+fn ep_name(ep: i64) -> Str {
+    if ep == 0 { return l("Messages"); };
+    if ep == 1 { return l("Responses"); };
+    return l("Chat");
+}
+
+fn kv(tag: Str, v: Str) {
+    out_line(sm_cat3(tag, l("|"), v));
+}
+
+fn sec_constants(jsons: &Vec<JsonT>) {
+    kv(l("const|api_version"), esc(sm_copilot_api_version()));
+    kv(l("const|user_api_version"), esc(sm_copilot_user_api_version()));
+    let tiers: Vec<Str> = sm_copilot_standard_tiers();
+    kv(l("const|standard_tiers"), strs(&tiers));
+    kv(l("const|auto_id"), esc(sm_copilot_auto_id()));
+    kv(l("const|plan"), esc(sm_quota_plan()));
+    kv(l("const|qname"), esc(sm_quota_name()));
+    kv(l("const|guide"), esc(sm_quota_guide_url()));
+    kv(l("const|plans"), esc(sm_quota_plans_url()));
+    kv(l("const|burst"), esc(sm_quota_burst()));
+    kv(l("const|unavailable"), esc(sm_quota_unavailable()));
+    kv(l("const|query"), esc(sm_gitlab_query()));
+    let pm: Vec<SmPair> = sm_google_plan_models();
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pm) {
+        parts.push(sm_cat3(pm[i].key, l("="), pm[i].value));
+        i = i + 1;
+    }
+    kv(l("const|google_plan_models"), strs(&parts));
+    let em: SmModel = sm_empty_model(l("prov"), l("mid"));
+    model_line(jsons, l("empty_model"), &em);
+    let ep: SmProvider = sm_empty_provider(l("p1"));
+    provider_line(jsons, l("empty_provider"), &ep);
+}
+
+fn sec_helpers(jsons: &Vec<JsonT>) {
+    let jobj: JsonT = pj(l("{\"s\":\"txt\",\"b\":true,\"n\":0.1,\"big\":1e999,\"arr\":[1,\"x\"],\"o\":{\"k\":1}}"));
+    kv(l("helper|fstring"), o_str(sm_fstring("s", &jobj)));
+    kv(l("helper|fstring_wrong"), o_str(sm_fstring("b", &jobj)));
+    kv(l("helper|fstring_missing"), o_str(sm_fstring("zz", &jobj)));
+    kv(l("helper|fbool"), o_bool(sm_fbool("b", &jobj)));
+    kv(l("helper|fbool_wrong"), o_bool(sm_fbool("s", &jobj)));
+    kv(l("helper|ffloat"), o_optf(sm_ffloat("n", &jobj)));
+    kv(l("helper|ffloat_big"), o_optf(sm_ffloat("big", &jobj)));
+    kv(l("helper|ffloat_wrong"), o_optf(sm_ffloat("s", &jobj)));
+    let arr: Vec<JsonT> = sm_farray("arr", &jobj);
+    kv(l("helper|farray"), canon_arr(&arr));
+    let arr2: Vec<JsonT> = sm_farray("o", &jobj);
+    kv(l("helper|farray_wrong"), canon_arr(&arr2));
+    let arr3: Vec<JsonT> = sm_farray("zz", &jobj);
+    kv(l("helper|farray_missing"), canon_arr(&arr3));
+    let jstr: JsonT = pj(l("\"str\""));
+    let f1: Option<JsonT> = sm_field("s", &jstr);
+    let f1s: Str = match f1 {
+        Some(v) => { canon(&v) },
+        None => { l("-") }
+    };
+    kv(l("helper|field_nonobj"), f1s);
+    let jarr: JsonT = pj(l("[1]"));
+    kv(l("helper|fstring_nonobj"), o_str(sm_fstring("s", &jarr)));
+}
+
+fn ms_case(tag: Str, existing: Option<JsonT>, fields: Vec<JsonTField>) {
+    let merged: JsonT = sm_merge_settings(existing, fields);
+    kv(sm_cat(l("merge|"), tag), canon(&merged));
+}
+
+fn h_push_num(out: &Vec<JsonTField>, name: string, raw: string) {
+    out.push(sm_jfield(name, JsonT::JNumber(l(raw))));
+}
+
+fn h_push_bool(out: &Vec<JsonTField>, name: string, b: bool) {
+    out.push(sm_jfield(name, sm_jbool(b)));
+}
+
+fn h_push_str(out: &Vec<JsonTField>, name: string, v: string) {
+    out.push(sm_jfield(name, sm_jstr(v)));
+}
+
+fn sec_merge_a(jsons: &Vec<JsonT>) {
+    let f1: Vec<JsonTField> = Vec::new();
+    h_push_num(&f1, "a", "1");
+    ms_case(l("none"), None, f1);
+    let f2: Vec<JsonTField> = Vec::new();
+    h_push_num(&f2, "a", "9");
+    ms_case(l("dup_base"), Some(pj(l("{\"a\":1,\"b\":2,\"a\":3}"))), f2);
+    ms_case(l("empty_fields"), Some(pj(l("{\"a\":1}"))), Vec::new());
+}
+
+fn sec_merge_b(jsons: &Vec<JsonT>) {
+    let f4: Vec<JsonTField> = Vec::new();
+    h_push_bool(&f4, "x", true);
+    ms_case(l("nonobj"), Some(pj(l("[1,2]"))), f4);
+    let f5: Vec<JsonTField> = Vec::new();
+    h_push_num(&f5, "a", "1");
+    h_push_num(&f5, "a", "2");
+    ms_case(l("dup_fields"), Some(pj(l("{\"a\":0,\"b\":1}"))), f5);
+    let f6: Vec<JsonTField> = Vec::new();
+    h_push_str(&f6, "baseURL", "new");
+    ms_case(l("order"), Some(pj(l("{\"z\":1,\"baseURL\":\"old\",\"m\":2}"))), f6);
+    let f7: Vec<JsonTField> = Vec::new();
+    h_push_num(&f7, "a", "1");
+    ms_case(l("null_base"), Some(JsonT::JNull), f7);
+}
+
+fn sec_merge(jsons: &Vec<JsonT>) {
+    sec_merge_a(jsons);
+    sec_merge_b(jsons);
+}
+
+fn sec_decode(jsons: &Vec<JsonT>) {
+    show_remote_opt(l("dec.r1"), dec(fx_r1()));
+    show_remote_opt(l("dec.r2"), dec(fx_r2()));
+    show_remote_opt(l("dec.r3"), dec(fx_r3()));
+    show_remote_opt(l("dec.r4"), dec(fx_r4()));
+    show_remote_opt(l("dec.r5"), dec(fx_r5()));
+    show_remote_opt(l("dec.r6"), dec(fx_r6()));
+    show_remote_opt(l("dec.r7"), dec(fx_r7()));
+    show_remote_opt(l("dec.r8"), dec(fx_r8()));
+    show_remote_opt(l("dec.r9"), dec(fx_r9()));
+    show_remote_opt(l("dec.r10"), dec(fx_r10()));
+    show_remote_opt(l("dec.r11"), dec(fx_r11()));
+    show_remote_opt(l("dec.r12"), dec(fx_r12()));
+    show_remote_opt(l("dec.r13"), dec(fx_r13()));
+    show_remote_opt(l("dec.r14"), dec(fx_r14()));
+    show_remote_opt(l("dec.r15"), dec(fx_r15()));
+    show_remote_opt(l("dec.r16"), dec(fx_r16()));
+    show_remote_opt(l("dec.r17"), dec(fx_r17()));
+    show_remote_opt(l("dec.r18"), dec(fx_r18()));
+    show_remote_opt(l("dec.r19"), dec(fx_r19()));
+    let j1: JsonT = pj(l("[1,2]"));
+    show_remote_opt(l("dec.arr"), sm_decode_remote(&j1));
+    let j2: JsonT = pj(l("\"str\""));
+    show_remote_opt(l("dec.str"), sm_decode_remote(&j2));
+    let j3: JsonT = pj(l("null"));
+    show_remote_opt(l("dec.null"), sm_decode_remote(&j3));
+    let j4: JsonT = pj(l("42"));
+    show_remote_opt(l("dec.num"), sm_decode_remote(&j4));
+    let jm: JsonT = pj(fx_models_data());
+    let models: Vec<SmRemote> = sm_decode_models(&jm);
+    show_remotes(l("models"), &models);
+    let jm2: JsonT = pj(l("{\"data\":{}}"));
+    let models2: Vec<SmRemote> = sm_decode_models(&jm2);
+    show_remotes(l("models.obj"), &models2);
+    let jm3: JsonT = pj(l("{}"));
+    let models3: Vec<SmRemote> = sm_decode_models(&jm3);
+    show_remotes(l("models.empty"), &models3);
+    let t1: JsonT = pj(fx_tiers1());
+    let tiers1: Vec<Str> = sm_decode_tiers(&t1);
+    kv(l("tiers|t1"), strs(&tiers1));
+    let t2: JsonT = pj(fx_tiers2());
+    let tiers2: Vec<Str> = sm_decode_tiers(&t2);
+    kv(l("tiers|t2"), strs(&tiers2));
+    let t3: JsonT = pj(fx_tiers3());
+    let tiers3: Vec<Str> = sm_decode_tiers(&t3);
+    kv(l("tiers|t3"), strs(&tiers3));
+    let t4: JsonT = pj(fx_tiers4());
+    let tiers4: Vec<Str> = sm_decode_tiers(&t4);
+    kv(l("tiers|t4"), strs(&tiers4));
+}
+
+fn fb_case(id: Str) {
+    kv(sm_cat(l("fb|"), esc(id)), ep_name(sm_fallback_endpoint(id)));
+}
+
+fn sec_endpoints(jsons: &Vec<JsonT>) {
+    fb_case(l("gpt-5"));
+    fb_case(l("gpt-5-mini"));
+    fb_case(l("gpt-5-mini-2026"));
+    fb_case(l("gpt-4o"));
+    fb_case(l("gpt-10"));
+    fb_case(l("gpt-"));
+    fb_case(l("gpt-x"));
+    fb_case(l("gpt-05"));
+    fb_case(l("gpt-5x"));
+    fb_case(l("gpt-99999999999999999999999"));
+    fb_case(l("grok-1"));
+    fb_case(l("grok"));
+    fb_case(l("mai-code-1"));
+    fb_case(l("mai-code"));
+    fb_case(l("GPT-5"));
+    fb_case(l(""));
+    fb_case(l("gpt-6-mini"));
+    fb_case(l("gpt-55"));
+    fb_case(l("grok-"));
+    fb_case(l("mai-code-"));
+    fb_case(l("gpt-5-min"));
+    fb_case(l("gpt-5-mini-x"));
+    fb_case(l("gpt-4"));
+    fb_case(l("claude-3"));
+    fb_case(l("gpt-05-mini"));
+    fb_case(l("gpt-5-mini-"));
+    fb_case(l("gpt-500"));
+    let r1: SmRemote = dec_exn(fx_r1());
+    kv(l("epof|r1"), ep_name(sm_endpoint_of(&r1)));
+    let r8: SmRemote = dec_exn(fx_r8());
+    kv(l("epof|r8"), ep_name(sm_endpoint_of(&r8)));
+    let r3: SmRemote = dec_exn(fx_r3());
+    kv(l("epof|r3"), ep_name(sm_endpoint_of(&r3)));
+    let r10: SmRemote = dec_exn(fx_r10());
+    kv(l("epof|r10"), ep_name(sm_endpoint_of(&r10)));
+    rt_case(l("msg"), 0, l("https://api.example.com"));
+    rt_case(l("resp"), 1, l("https://api.example.com"));
+    rt_case(l("chat"), 2, l("https://api.example.com"));
+    rt_case(l("msg_slash"), 0, l("https://x/"));
+}
+
+fn rt_case(tag: Str, ep: i64, root: Str) {
+    let rt: SmRoute = sm_route(ep, root);
+    out_line(sm_cat3(sm_cat3(l("route|"), tag, l("|")), esc(rt.package), sm_cat(l("|"), esc(rt.base_url))));
+}
+
+fn vars_case(jsons: &Vec<JsonT>, tag: Str, r: &SmRemote, ep: i64) {
+    let vs: Vec<SmVariant> = sm_variants(jsons, r, ep);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(vs) {
+        parts.push(variant_str(jsons, &vs[i]));
+        i = i + 1;
+    }
+    out_line(sm_cat3(sm_cat3(l("vars|"), tag, sm_cat(l("|count="), i_str(len(vs)))), l("|["), sm_cat(join_strs(&parts, ";"), l("]"))));
+}
+
+fn sec_variants(jsons: &Vec<JsonT>) {
+    let r1: SmRemote = dec_exn(fx_r1());
+    vars_case(jsons, l("r1_resp"), &r1, 1);
+    vars_case(jsons, l("r1_msg"), &r1, 0);
+    let r2: SmRemote = dec_exn(fx_r2());
+    vars_case(jsons, l("r2_msg"), &r2, 0);
+    vars_case(jsons, l("r2_chat"), &r2, 2);
+    let r3: SmRemote = dec_exn(fx_r3());
+    vars_case(jsons, l("r3_resp"), &r3, 1);
+    vars_case(jsons, l("r3_msg"), &r3, 0);
+    let r3b0: SmRemote = dec_exn(fx_r3b0());
+    vars_case(jsons, l("r3b0_msg"), &r3b0, 0);
+    vars_case(jsons, l("r3b0_chat"), &r3b0, 2);
+    let r10: SmRemote = dec_exn(fx_r10());
+    vars_case(jsons, l("r10_chat"), &r10, 2);
+    let r13: SmRemote = dec_exn(fx_r13());
+    vars_case(jsons, l("r13_msg"), &r13, 0);
+    vars_case(jsons, l("r13_chat"), &r13, 2);
+    let r7: SmRemote = dec_exn(fx_r7());
+    vars_case(jsons, l("r7_msg"), &r7, 0);
+    let r14: SmRemote = dec_exn(fx_r14());
+    vars_case(jsons, l("r14_msg"), &r14, 0);
+    vars_case(jsons, l("r14_chat"), &r14, 2);
+}
+
+fn make_prev_full(jsons: &Vec<JsonT>) -> SmModel {
+    let m: SmModel = sm_empty_model(l("github-copilot"), l("alias-1"));
+    m.model_id = l("gpt-5");
+    m.canonical = Some(l("canon"));
+    m.type_ = l("decision");
+    m.family = Some(l("prevfam"));
+    m.name = l("Prev Name");
+    m.package = Some(l("old-pkg"));
+    m.settings = sm_json_put(jsons, pj(fx_prev_settings()));
+    let hdrs: Vec<SmPair> = Vec::new();
+    hdrs.push(SmPair { key: l("X-A"), value: l("1") });
+    m.headers = Some(hdrs);
+    m.body = sm_json_put(jsons, pj(fx_prev_body()));
+    m.capabilities.temperature = Some(true);
+    m.capabilities.reasoning_updates = Some(false);
+    m.capabilities.tools_freeform = Some(sm_strs1("json"));
+    m.capabilities.tools_updates = sm_strs1("add");
+    m.capabilities.system_updates = Some(true);
+    m.released = f64_to_bits(123.5);
+    m.status = l("beta");
+    m.speed = Some(SmSpeed { base: l("base"), name: l("fast"), faster: true });
+    m.promotion = Some(SmPromo { factor: f64_to_bits(0.5), until: l("2027-01-01") });
+    m.limit_context = 999;
+    m.limit_input = Some(888);
+    m.limit_output = 777;
+    return m;
+}
+
+fn sec_build(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let r1: SmRemote = dec_exn(fx_r1());
+    let b1: SmModel = sm_build(jsons, root, l("gpt-5"), &r1, None);
+    model_line(jsons, l("build.r1"), &b1);
+    let r2: SmRemote = dec_exn(fx_r2());
+    let b2: SmModel = sm_build(jsons, root, l("claude-x"), &r2, None);
+    model_line(jsons, l("build.r2"), &b2);
+    let r3: SmRemote = dec_exn(fx_r3());
+    let b3: SmModel = sm_build(jsons, root, l("grok-2"), &r3, None);
+    model_line(jsons, l("build.r3"), &b3);
+    let r10: SmRemote = dec_exn(fx_r10());
+    let b10: SmModel = sm_build(jsons, root, l("media-m"), &r10, None);
+    model_line(jsons, l("build.r10"), &b10);
+    let r15: SmRemote = dec_exn(fx_r15());
+    let b15: SmModel = sm_build(jsons, root, l("chatpdf"), &r15, None);
+    model_line(jsons, l("build.r15"), &b15);
+    let prev_full: SmModel = make_prev_full(jsons);
+    let bp: SmModel = sm_build(jsons, root, l("alias-1"), &r1, Some(prev_full));
+    model_line(jsons, l("build.prev_full"), &bp);
+    let prev_rel0: SmModel = make_prev_full(jsons);
+    prev_rel0.released = 0;
+    let bp0: SmModel = sm_build(jsons, root, l("alias-1"), &r1, Some(prev_rel0));
+    model_line(jsons, l("build.prev_rel0"), &bp0);
+    let prev_relneg0: SmModel = make_prev_full(jsons);
+    prev_relneg0.released = f64_to_bits(0.0 - 0.0);
+    prev_relneg0.released = 9223372036854775808;
+    let bpn: SmModel = sm_build(jsons, root, l("alias-1"), &r1, Some(prev_relneg0));
+    model_line(jsons, l("build.prev_relneg0"), &bpn);
+    let prev_setstr: SmModel = make_prev_full(jsons);
+    prev_setstr.settings = sm_json_put(jsons, sm_jstr("x"));
+    let bps: SmModel = sm_build(jsons, root, l("alias-1"), &r1, Some(prev_setstr));
+    model_line(jsons, l("build.prev_setstr"), &bps);
+    let prev_setnone: SmModel = make_prev_full(jsons);
+    prev_setnone.settings = 0 - 1;
+    prev_setnone.headers = None;
+    prev_setnone.body = 0 - 1;
+    let bpn2: SmModel = sm_build(jsons, root, l("alias-1"), &r1, Some(prev_setnone));
+    model_line(jsons, l("build.prev_setnone"), &bpn2);
+}
+
+fn sec_auto_a(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let remotes1: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes1, fx_r1());
+    push_dec(&remotes1, fx_r2());
+    push_dec(&remotes1, fx_r3());
+    let tiers1: Vec<Str> = sm_strs2("efficiency", "balance");
+    show_model_opt(jsons, l("auto.pool_r1"), sm_auto_model(jsons, root, &remotes1, &tiers1));
+    let remotes2: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes2, fx_r2());
+    push_dec(&remotes2, fx_r3());
+    let tiers2: Vec<Str> = sm_strs1("efficiency");
+    show_model_opt(jsons, l("auto.none"), sm_auto_model(jsons, root, &remotes2, &tiers2));
+}
+
+fn sec_auto_b(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let remotes3: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes3, fx_r7());
+    push_dec(&remotes3, fx_r2());
+    let no_tiers: Vec<Str> = Vec::new();
+    show_model_opt(jsons, l("auto.discount"), sm_auto_model(jsons, root, &remotes3, &no_tiers));
+    let remotes4: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes4, fx_r1());
+    push_dec(&remotes4, fx_r7());
+    let tiers4: Vec<Str> = sm_strs1("x");
+    show_model_opt(jsons, l("auto.mins"), sm_auto_model(jsons, root, &remotes4, &tiers4));
+    let no_remotes: Vec<SmRemote> = Vec::new();
+    show_model_opt(jsons, l("auto.empty"), sm_auto_model(jsons, root, &no_remotes, &no_tiers));
+}
+
+fn sec_auto(jsons: &Vec<JsonT>) {
+    sec_auto_a(jsons);
+    sec_auto_b(jsons);
+}
+
+fn make_derive_existing(jsons: &Vec<JsonT>) -> Vec<SmModel> {
+    let existing: Vec<SmModel> = Vec::new();
+    push_model(&existing, make_prev_full(jsons));
+    let dead: SmModel = sm_empty_model(l("github-copilot"), l("dead"));
+    dead.model_id = l("nope");
+    push_model(&existing, dead);
+    let grok: SmModel = sm_empty_model(l("github-copilot"), l("grok-2"));
+    grok.model_id = l("grok-2");
+    push_model(&existing, grok);
+    return existing;
+}
+
+fn sec_derive_a(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let remotes: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes, fx_r1());
+    push_dec(&remotes, fx_r3());
+    push_dec(&remotes, fx_r2());
+    let existing: Vec<SmModel> = make_derive_existing(jsons);
+    let tiers: Vec<Str> = sm_strs1("efficiency");
+    let derived: Vec<SmModel> = sm_derive(jsons, root, &remotes, &existing, &tiers);
+    show_models(jsons, l("derive.main"), &derived);
+}
+
+fn sec_derive_b(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let no_models: Vec<SmModel> = Vec::new();
+    let no_tiers: Vec<Str> = Vec::new();
+    let remotes_dup: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes_dup, fx_r3());
+    push_dec(&remotes_dup, fx_r3());
+    let derived_dup: Vec<SmModel> = sm_derive(jsons, root, &remotes_dup, &no_models, &no_tiers);
+    show_models(jsons, l("derive.dup"), &derived_dup);
+    let no_remotes: Vec<SmRemote> = Vec::new();
+    let derived_empty: Vec<SmModel> = sm_derive(jsons, root, &no_remotes, &no_models, &no_tiers);
+    show_models(jsons, l("derive.empty"), &derived_empty);
+    let remotes2: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes2, fx_r1());
+    push_dec(&remotes2, fx_r2());
+    let existing2: Vec<SmModel> = Vec::new();
+    let alias: SmModel = sm_empty_model(l("github-copilot"), l("claude-x"));
+    alias.model_id = l("gpt-5");
+    push_model(&existing2, alias);
+    let derived_alias: Vec<SmModel> = sm_derive(jsons, root, &remotes2, &existing2, &no_tiers);
+    show_models(jsons, l("derive.alias"), &derived_alias);
+}
+
+fn sec_derive(jsons: &Vec<JsonT>) {
+    sec_derive_a(jsons);
+    sec_derive_b(jsons);
+}
+
+fn sec_route_catalog(jsons: &Vec<JsonT>) {
+    let root: Str = l("https://api.githubcopilot.com");
+    let m1: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m1.package = Some(l("@opencode/ai/providers/anthropic"));
+    m1.settings = sm_json_put(jsons, pj(fx_prev_settings()));
+    let rc1: SmModel = sm_route_catalog(jsons, root, m1);
+    model_line(jsons, l("rc.anthropic"), &rc1);
+    let m2: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m2.package = Some(l("@opencode/ai/providers/openai"));
+    let rc2: SmModel = sm_route_catalog(jsons, root, m2);
+    model_line(jsons, l("rc.openai"), &rc2);
+    let m3: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m3.package = Some(l("@opencode/ai/providers/openai-compatible"));
+    m3.model_id = l("gpt-5");
+    let rc3: SmModel = sm_route_catalog(jsons, root, m3);
+    model_line(jsons, l("rc.compat_gpt5"), &rc3);
+    let m4: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m4.model_id = l("gpt-4");
+    let inp: Vec<Str> = Vec::new();
+    inp.push(l("text"));
+    inp.push(l("image"));
+    inp.push(l("pdf"));
+    inp.push(l("pdfx"));
+    m4.capabilities.input = inp;
+    let rc4: SmModel = sm_route_catalog(jsons, root, m4);
+    model_line(jsons, l("rc.chat_pdf"), &rc4);
+    let m5: SmModel = sm_empty_model(l("github-copilot"), l("gpt-5-chat-latest"));
+    m5.package = Some(l("@opencode/ai/providers/openai"));
+    let rc5: SmModel = sm_route_catalog(jsons, root, m5);
+    model_line(jsons, l("rc.latest"), &rc5);
+    let m6: SmModel = sm_empty_model(l("github-copilot"), l("gpt-5-chat-latest"));
+    m6.enabled = false;
+    let rc6: SmModel = sm_route_catalog(jsons, root, m6);
+    model_line(jsons, l("rc.latest_disabled"), &rc6);
+    let m8: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m8.package = Some(l("@opencode/ai/providers/openai-compatible-responses"));
+    m8.model_id = l("gpt-4");
+    m8.capabilities.input = sm_strs2("text", "pdf");
+    let rc8: SmModel = sm_route_catalog(jsons, root, m8);
+    model_line(jsons, l("rc.responses_pkg"), &rc8);
+    let m7: SmModel = sm_empty_model(l("github-copilot"), l("m1"));
+    m7.package = Some(l("@opencode/ai/providers/anthropic"));
+    m7.capabilities.input = sm_strs2("text", "pdf");
+    let rc7: SmModel = sm_route_catalog(jsons, root, m7);
+    model_line(jsons, l("rc.msg_pdf_kept"), &rc7);
+}
+
+fn sec_do(jsons: &Vec<JsonT>) {
+    let j1: JsonT = pj(fx_do1());
+    let m1: Vec<SmModel> = sm_digitalocean_models(&j1);
+    show_models(jsons, l("do.main"), &m1);
+    let j2: JsonT = pj(fx_do2());
+    let m2: Vec<SmModel> = sm_digitalocean_models(&j2);
+    show_models(jsons, l("do.str"), &m2);
+    let j3: JsonT = pj(fx_do3());
+    let m3: Vec<SmModel> = sm_digitalocean_models(&j3);
+    show_models(jsons, l("do.junk"), &m3);
+    let j4: JsonT = pj(l("{}"));
+    let m4: Vec<SmModel> = sm_digitalocean_models(&j4);
+    show_models(jsons, l("do.empty"), &m4);
+    let j5: JsonT = pj(fx_do4());
+    let m5: Vec<SmModel> = sm_digitalocean_models(&j5);
+    show_models(jsons, l("do.unicode"), &m5);
+}
+
+fn make_cost5() -> SmCost {
+    return SmCost { tier_size: Some(5), input: f64_to_bits(1.0), output: f64_to_bits(2.0), cache_read: f64_to_bits(3.0), cache_write: f64_to_bits(4.0) };
+}
+
+fn make_cost_flat(v: f64) -> SmCost {
+    return SmCost { tier_size: None, input: f64_to_bits(v), output: f64_to_bits(v), cache_read: f64_to_bits(v), cache_write: f64_to_bits(v) };
+}
+
+fn sec_litellm(jsons: &Vec<JsonT>) {
+    let jd: JsonT = pj(fx_litellm_d1());
+    let deployments: Vec<JsonT> = match jd {
+        JsonT::JArray(items) => { items },
+        _ => { Vec::new() }
+    };
+    let grouped: Vec<SmDiscovered> = sm_group(false, &deployments);
+    show_discovered(l("lite.group"), &grouped);
+    let ji: JsonT = pj(fx_litellm_info());
+    let info: Vec<SmDiscovered> = sm_decode_info(&ji);
+    show_discovered(l("lite.info"), &info);
+    let jl: JsonT = pj(fx_listed1());
+    let listed: Vec<SmDiscovered> = sm_decode_listed(&jl);
+    show_discovered(l("lite.listed"), &listed);
+    let je: JsonT = pj(l("{}"));
+    let empty_disc: Vec<SmDiscovered> = sm_decode_info(&je);
+    show_discovered(l("lite.empty"), &empty_disc);
+    let jd2: JsonT = pj(fx_litellm_d2());
+    let deployments2: Vec<JsonT> = match jd2 {
+        JsonT::JArray(items) => { items },
+        _ => { Vec::new() }
+    };
+    let grouped2: Vec<SmDiscovered> = sm_group(false, &deployments2);
+    show_discovered(l("lite.d2"), &grouped2);
+    let existing: Vec<SmModel> = Vec::new();
+    let gpt: SmModel = sm_empty_model(l("litellm"), l("gpt-4o"));
+    gpt.name = l("Old");
+    gpt.capabilities.tools = false;
+    gpt.capabilities.input = sm_strs2("text", "audio");
+    gpt.capabilities.temperature = Some(false);
+    let gpt_costs: Vec<SmCost> = Vec::new();
+    gpt_costs.push(make_cost5());
+    gpt.cost = gpt_costs;
+    gpt.limit_context = 111;
+    gpt.limit_output = 222;
+    push_model(&existing, gpt);
+    let nomode: SmModel = sm_empty_model(l("litellm"), l("nomode"));
+    nomode.limit_context = 333;
+    nomode.limit_output = 444;
+    let nm_costs: Vec<SmCost> = Vec::new();
+    nm_costs.push(make_cost_flat(9.0));
+    nomode.cost = nm_costs;
+    push_model(&existing, nomode);
+    let configured: Vec<Str> = sm_strs1("gpt-4o");
+    let applied: Vec<SmModel> = sm_litellm_apply(&configured, &existing, &info);
+    show_models(jsons, l("lite.apply"), &applied);
+    let existing_m1: Vec<SmModel> = Vec::new();
+    let m1: SmModel = sm_empty_model(l("litellm"), l("m1"));
+    m1.capabilities.tools = false;
+    m1.capabilities.input = sm_strs2("text", "audio");
+    let m1_costs: Vec<SmCost> = Vec::new();
+    m1_costs.push(make_cost_flat(7.0));
+    m1.cost = m1_costs;
+    m1.limit_context = 111;
+    m1.limit_input = Some(555);
+    m1.limit_output = 222;
+    push_model(&existing_m1, m1);
+    let cfg_m1: Vec<Str> = sm_strs1("m1");
+    let applied_cfg: Vec<SmModel> = sm_litellm_apply(&cfg_m1, &existing_m1, &listed);
+    show_models(jsons, l("lite.apply_listed_cfg"), &applied_cfg);
+    let no_cfg: Vec<Str> = Vec::new();
+    let applied_nocfg: Vec<SmModel> = sm_litellm_apply(&no_cfg, &existing_m1, &listed);
+    show_models(jsons, l("lite.apply_listed_nocfg"), &applied_nocfg);
+}
+
+fn sec_google(jsons: &Vec<JsonT>) {
+    let neon: SmModel = sm_empty_model(l("google"), l("gemini-4-neon"));
+    neon.name = l("Neon Old");
+    neon.settings = sm_json_put(jsons, pj(fx_google_settings()));
+    let neon_costs: Vec<SmCost> = Vec::new();
+    neon_costs.push(make_cost_flat(1.0));
+    neon.cost = neon_costs;
+    let provider: SmProvider = sm_empty_provider(l("google"));
+    provider.name = l("Google");
+    provider.package = l("gpkg");
+    let models: Vec<SmModel> = Vec::new();
+    push_model(&models, neon);
+    push_empty_model(&models, "google", "gemini-4-hydrogen");
+    push_empty_model(&models, "google", "other");
+    let dup: SmModel = sm_empty_model(l("google"), l("gemini-4-neon"));
+    dup.name = l("Dup");
+    dup.settings = sm_json_put(jsons, pj(fx_google_settings()));
+    let dup_costs: Vec<SmCost> = Vec::new();
+    dup_costs.push(make_cost_flat(1.0));
+    dup.cost = dup_costs;
+    push_model(&models, dup);
+    push_empty_model(&models, "google", "gemini-flash-lite-latest");
+    let env: Vec<Str> = sm_strs1("KEY");
+    let snap: SmSnapshot = SmSnapshot { provider: provider, models: models, environment: env };
+    let plan: SmSnapshot = sm_google_plan_snapshot(jsons, &snap);
+    snapshot_line(jsons, l("google.plan"), &plan);
+    let empty_snap: SmSnapshot = SmSnapshot { provider: sm_empty_provider(l("google")), models: Vec::new(), environment: Vec::new() };
+    let plan_empty: SmSnapshot = sm_google_plan_snapshot(jsons, &empty_snap);
+    snapshot_line(jsons, l("google.empty"), &plan_empty);
+}
+
+fn sec_gitlab(jsons: &Vec<JsonT>) {
+    let existing: Vec<SmModel> = Vec::new();
+    push_empty_model(&existing, "gitlab", "duo-workflow-a");
+    push_empty_model(&existing, "gitlab", "keep");
+    let discovered: Vec<SmGitlabModel> = Vec::new();
+    discovered.push(SmGitlabModel { id: l("duo-workflow-a"), name: l("A"), workflow_ref: l("ref/a"), context: 1, output: 2 });
+    discovered.push(SmGitlabModel { id: l("duo-workflow-b"), name: l("B Model"), workflow_ref: l("ref/b"), context: 1000, output: 200 });
+    discovered.push(SmGitlabModel { id: l("duo-workflow-b"), name: l("B2"), workflow_ref: l("ref/b2"), context: 3000, output: 400 });
+    let applied: Vec<SmModel> = sm_gitlab_apply(jsons, &existing, &discovered);
+    show_models(jsons, l("gitlab.apply"), &applied);
+    let no_models: Vec<SmModel> = Vec::new();
+    let no_disc: Vec<SmGitlabModel> = Vec::new();
+    let applied_empty: Vec<SmModel> = sm_gitlab_apply(jsons, &no_models, &no_disc);
+    show_models(jsons, l("gitlab.apply_empty"), &applied_empty);
+}
+
+fn rb_case(tag: Str, prompt: Str, has_image: bool, tier: Option<Str>) {
+    let body: JsonT = sm_request_body(prompt, has_image, tier);
+    kv(sm_cat(l("reqbody|"), tag), canon(&body));
+}
+
+fn picked_case(tag: Str, text: Str) {
+    let j: JsonT = pj(text);
+    let p: Option<SmPicked> = sm_decode_picked(&j);
+    let has: bool = match p { Some(_) => { true }, None => { false } };
+    if !has {
+        out_line(sm_cat3(l("picked|"), tag, l("|none")));
+        return;
+    };
+    let v: SmPicked = match p {
+        Some(x) => { x },
+        None => { SmPicked { session_token: l(""), expires_at_s: 0, model: l("") } }
+    };
+    out_line(sm_cat3(sm_cat3(l("picked|"), tag, l("|")), esc(v.session_token), sm_cat3(l("|"), hex16(v.expires_at_s), sm_cat(l("|"), esc(v.model)))));
+}
+
+fn decide_case(tag: Str, tier: Option<Str>, previous: Option<SmSessionRoute>, picked: Option<SmPicked>, remotes: &Vec<SmRemote>) {
+    let available: Vec<Str> = sm_strs2("gpt-5", "claude-x");
+    show_decide(tag, sm_decide(1000000.0, l("acct"), tier, previous, picked, &available, remotes));
+}
+
+fn sec_auto_route_a(jsons: &Vec<JsonT>) {
+    rb_case(l("img_tier"), l("hi"), true, Some(l("balance")));
+    rb_case(l("plain"), l("hi"), false, None);
+    rb_case(l("img"), l("hi"), true, None);
+    rb_case(l("tier"), l("hi"), false, Some(l("efficiency")));
+    let pj_special: JsonT = pj(l("\"say \\\"hi\\\" \\u00e9\""));
+    let prompt_special: Str = match pj_special {
+        JsonT::JString(s) => { s },
+        _ => { l("") }
+    };
+    rb_case(l("special"), prompt_special, true, Some(l("x")));
+    picked_case(l("p1"), fx_picked1());
+    picked_case(l("p2"), fx_picked2());
+    picked_case(l("p3"), fx_picked3());
+    picked_case(l("p4"), fx_picked4());
+    picked_case(l("p5"), fx_picked5());
+    picked_case(l("p6"), fx_picked6());
+}
+
+fn make_prev_route() -> SmSessionRoute {
+    return SmSessionRoute { model: l("prev-model"), account: l("acct"), tier: Some(l("balance")), token: Some(l("ptok")), until_ms: f64_to_bits(5000000.0), reroute: true };
+}
+
+fn make_pick_gpt() -> SmPicked {
+    return SmPicked { session_token: l("tok"), expires_at_s: f64_to_bits(2000.0), model: l("gpt-5") };
+}
+
+fn make_pick_unknown() -> SmPicked {
+    return SmPicked { session_token: l("tok2"), expires_at_s: f64_to_bits(2000.0), model: l("unknown-model") };
+}
+
+fn sec_auto_route_b(jsons: &Vec<JsonT>) {
+    let prev_route: SmSessionRoute = make_prev_route();
+    let pick_gpt: SmPicked = make_pick_gpt();
+    let pick_unknown: SmPicked = make_pick_unknown();
+    let remotes_r1: Vec<SmRemote> = Vec::new();
+    remotes_r1.push(dec_exn(fx_r1()));
+    decide_case(l("d1"), None, None, Some(pick_gpt), &remotes_r1);
+    decide_case(l("d2"), Some(l("balance")), None, Some(pick_gpt), &remotes_r1);
+    decide_case(l("d3"), None, Some(prev_route), Some(pick_unknown), &remotes_r1);
+    decide_case(l("d4"), Some(l("balance")), None, Some(pick_unknown), &remotes_r1);
+    decide_case(l("d5"), Some(l("balance")), None, None, &remotes_r1);
+}
+
+fn sec_auto_route_b2(jsons: &Vec<JsonT>) {
+    let remotes_r1r3: Vec<SmRemote> = Vec::new();
+    remotes_r1r3.push(dec_exn(fx_r1()));
+    remotes_r1r3.push(dec_exn(fx_r3()));
+    decide_case(l("d6"), None, None, None, &remotes_r1r3);
+}
+
+fn sec_auto_route_b2b(jsons: &Vec<JsonT>) {
+    let remotes_r3r7: Vec<SmRemote> = Vec::new();
+    remotes_r3r7.push(dec_exn(fx_r3()));
+    remotes_r3r7.push(dec_exn(fx_r7()));
+    decide_case(l("d7"), None, None, None, &remotes_r3r7);
+    let remotes_r3: Vec<SmRemote> = Vec::new();
+    remotes_r3.push(dec_exn(fx_r3()));
+    decide_case(l("d8"), None, None, None, &remotes_r3);
+}
+
+fn sec_auto_route_b3(jsons: &Vec<JsonT>) {
+    let prev_route: SmSessionRoute = make_prev_route();
+    let pick_unknown: SmPicked = make_pick_unknown();
+    let remotes_r1: Vec<SmRemote> = Vec::new();
+    push_dec(&remotes_r1, fx_r1());
+    decide_case(l("d9"), Some(l("balance")), Some(prev_route), Some(pick_unknown), &remotes_r1);
+    let pick_old: SmPicked = SmPicked { session_token: l("tok"), expires_at_s: f64_to_bits(100.0), model: l("gpt-5") };
+    decide_case(l("d10"), None, None, Some(pick_old), &remotes_r1);
+    let pick_gpt: SmPicked = make_pick_gpt();
+    decide_case(l("d11"), None, Some(prev_route), Some(pick_gpt), &remotes_r1);
+    let no_avail: Vec<Str> = Vec::new();
+    show_decide(l("d12"), sm_decide(1000000.0, l("acct"), None, None, Some(pick_gpt), &no_avail, &remotes_r1));
+}
+
+fn sec_auto_route_c(jsons: &Vec<JsonT>) {
+    te_case(l("known_ok"), Some(l("balance")), Some(sm_strs2("efficiency", "balance")));
+    te_case(l("known_bad"), Some(l("x")), Some(sm_strs2("efficiency", "balance")));
+    te_case(l("unknown_list"), Some(l("x")), None);
+    te_case(l("no_tier"), None, Some(Vec::new()));
+    te_case(l("empty_list"), Some(l("x")), Some(Vec::new()));
+    let u_route: SmSessionRoute = SmSessionRoute { model: l("m"), account: l("acct"), tier: Some(l("b")), token: None, until_ms: f64_to_bits(5000.0), reroute: false };
+    show_route_opt(l("u.before"), sm_usable(4999.0, l("acct"), Some(l("b")), u_route));
+    show_route_opt(l("u.at"), sm_usable(5000.0, l("acct"), Some(l("b")), u_route));
+    show_route_opt(l("u.acct"), sm_usable(4999.0, l("other"), Some(l("b")), u_route));
+    show_route_opt(l("u.tier_none"), sm_usable(4999.0, l("acct"), None, u_route));
+    show_route_opt(l("u.tier_other"), sm_usable(4999.0, l("acct"), Some(l("c")), u_route));
+    let u_none: SmSessionRoute = SmSessionRoute { model: l("m"), account: l("acct"), tier: None, token: None, until_ms: f64_to_bits(5000.0), reroute: false };
+    show_route_opt(l("u.both_none"), sm_usable(4999.0, l("acct"), None, u_none));
+    let u_nan: SmSessionRoute = SmSessionRoute { model: l("m"), account: l("acct"), tier: Some(l("b")), token: None, until_ms: 9221120237041090560, reroute: false };
+    show_route_opt(l("u.nan"), sm_usable(4999.0, l("acct"), Some(l("b")), u_nan));
+}
+
+fn sec_auto_route(jsons: &Vec<JsonT>) {
+    sec_auto_route_a(jsons);
+    sec_auto_route_b(jsons);
+    sec_auto_route_b2(jsons);
+    sec_auto_route_b2b(jsons);
+    sec_auto_route_b3(jsons);
+    sec_auto_route_c(jsons);
+    sec_cache();
+}
+
+fn te_case(tag: Str, tier: Option<Str>, known: Option<Vec<Str>>) {
+    kv(sm_cat(l("tiererr|"), tag), o_str(sm_tier_error(tier, known)));
+}
+
+fn hdr_case(cache: &SmRouteCache, tag: Str, sid: Str, mid: Str) {
+    let h: Option<SmPair> = sm_session_token_header(cache, sid, mid);
+    let has: bool = match h { Some(_) => { true }, None => { false } };
+    if !has {
+        out_line(sm_cat3(l("hdr|"), tag, l("|none")));
+        return;
+    };
+    let p: SmPair = match h {
+        Some(x) => { x },
+        None => { SmPair { key: l(""), value: l("") } }
+    };
+    out_line(sm_cat3(sm_cat3(l("hdr|"), tag, l("|")), esc(p.key), sm_cat(l("|"), esc(p.value))));
+}
+
+fn sec_cache() {
+    let route_a: SmSessionRoute = SmSessionRoute { model: l("gpt-5"), account: l("acct"), tier: None, token: Some(l("t1")), until_ms: f64_to_bits(10000.0), reroute: false };
+    let route_b: SmSessionRoute = SmSessionRoute { model: l("claude-x"), account: l("acct"), tier: None, token: None, until_ms: f64_to_bits(500.0), reroute: false };
+    let route_c: SmSessionRoute = SmSessionRoute { model: l("m3"), account: l("acct"), tier: None, token: Some(l("t3")), until_ms: f64_to_bits(20000.0), reroute: false };
+    let route_d: SmSessionRoute = SmSessionRoute { model: l("claude-x"), account: l("acct"), tier: Some(l("b")), token: Some(l("t2")), until_ms: f64_to_bits(30000.0), reroute: false };
+    let route_e: SmSessionRoute = SmSessionRoute { model: l("m5"), account: l("acct"), tier: None, token: None, until_ms: f64_to_bits(700.0), reroute: false };
+    let route_f: SmSessionRoute = SmSessionRoute { model: l("m6"), account: l("acct"), tier: None, token: None, until_ms: f64_to_bits(40000.0), reroute: false };
+    let cache: SmRouteCache = sm_cache_new();
+    cache = sm_cache_put(cache, 0.0, l("s1"), route_a);
+    cache = sm_cache_put(cache, 0.0, l("s2"), route_b);
+    show_route_opt(l("cache.get_s1"), sm_cache_get(&cache, l("s1")));
+    show_route_opt(l("cache.get_s3"), sm_cache_get(&cache, l("s3")));
+    hdr_case(&cache, l("s1_gpt"), l("s1"), l("gpt-5"));
+    hdr_case(&cache, l("s1_claude"), l("s1"), l("claude-x"));
+    hdr_case(&cache, l("s2_claude"), l("s2"), l("claude-x"));
+    hdr_case(&cache, l("s3_gpt"), l("s3"), l("gpt-5"));
+    cache = sm_cache_mark_reroute(cache, l("s1"));
+    show_route_opt(l("cache.reroute_s1"), sm_cache_get(&cache, l("s1")));
+    cache = sm_cache_mark_reroute(cache, l("sX"));
+    show_route_opt(l("cache.get_sX"), sm_cache_get(&cache, l("sX")));
+    cache = sm_cache_put(cache, 600.0, l("s3"), route_c);
+    show_route_opt(l("cache.swept_s2"), sm_cache_get(&cache, l("s2")));
+    show_route_opt(l("cache.kept_s1"), sm_cache_get(&cache, l("s1")));
+    cache = sm_cache_put(cache, 700.0, l("s1"), route_d);
+    show_route_opt(l("cache.replaced_s1"), sm_cache_get(&cache, l("s1")));
+    hdr_case(&cache, l("s1_claude2"), l("s1"), l("claude-x"));
+    hdr_case(&cache, l("s1_gpt2"), l("s1"), l("gpt-5"));
+    cache = sm_cache_put(cache, 700.0, l("s4"), route_e);
+    show_route_opt(l("cache.get_s4"), sm_cache_get(&cache, l("s4")));
+    cache = sm_cache_put(cache, 700.0, l("s5"), route_f);
+    show_route_opt(l("cache.swept_s4"), sm_cache_get(&cache, l("s4")));
+    show_route_opt(l("cache.get_s5"), sm_cache_get(&cache, l("s5")));
+}
+
+fn rw_case(tag: Str, url: Str) {
+    kv(sm_cat(l("rwurl|"), tag), esc(sm_rewrite_url(url)));
+}
+
+fn ua_case(v: Str) {
+    kv(sm_cat(l("ua|"), esc(v)), esc(sm_user_agent(v)));
+}
+
+fn ci_case(tag: Str, h: Str, n: Str) {
+    kv(sm_cat(l("ci|"), tag), b_str(sm_contains_ci(h, n)));
+}
+
+fn ri_case(tag: Str, t: Str) {
+    kv(sm_cat(l("retry|"), tag), fbits(sm_retry_in(t)));
+}
+
+fn dur_case(tag: Str, s: f64) {
+    kv(sm_cat(l("dur|"), tag), esc(sm_duration(s)));
+}
+
+fn al_case(tag: Str, id: Option<Str>) {
+    kv(sm_cat(l("allow|"), tag), b_str(sm_allowance_id(id)));
+}
+
+fn dl_case(tag: Str, message: Str, violations: &Vec<SmViolation>, wait: f64) {
+    kv(sm_cat(l("dlimit|"), tag), esc(sm_describe_limit(message, violations, wait)));
+}
+
+fn desc_case(tag: Str, status: i64, message: Str, body: Str) {
+    kv(sm_cat(l("desc|"), tag), o_str(sm_describe(status, message, body)));
+}
+
+fn rwe_case(tag: Str, status: i64, body: Str, header: SmOptF) {
+    show_rewrite(tag, sm_rewrite_error(status, body, header));
+}
+
+fn viol(id: Option<Str>, value: Option<Str>) -> SmViolation {
+    return SmViolation { quota_id: id, quota_value: value };
+}
+
+fn sec_quota_a() {
+    rw_case(l("full"), l("https://x/v1beta/interactions"));
+    rw_case(l("slash"), l("https://x/interactions/"));
+    rw_case(l("bare"), l("/interactions"));
+    rw_case(l("word"), l("interactions"));
+    rw_case(l("already"), l("https://x/interactions:createPerUserQuota"));
+    rw_case(l("query"), l("https://x/foo/interactions?y=1"));
+    rw_case(l("empty"), l(""));
+    ua_case(l("1.2.3"));
+    ua_case(l("1.2.3.4"));
+    ua_case(l("1.2"));
+    ua_case(l("a.b.c"));
+    ua_case(l("1.2.3rc1"));
+    ua_case(l("01.02.003"));
+    ua_case(l("1..3"));
+    ua_case(l(".2.3"));
+    ua_case(l("1.2."));
+    ua_case(l(""));
+    ua_case(l("1.2.3-"));
+    ua_case(l("v1.2.3"));
+    ua_case(l("1.2.34abc"));
+    ua_case(l("1.2.3.4.5"));
+    ua_case(l("10.20.30"));
+    ua_case(l("1.2.3 "));
+    ua_case(l("1.2.3.4 "));
+    ci_case(l("world"), l("Hello World"), l("world"));
+    ci_case(l("empty_needle"), l("Hello"), l(""));
+    ci_case(l("empty_hay"), l(""), l("x"));
+    ci_case(l("longer"), l("abc"), l("ABCD"));
+    ci_case(l("case"), l("aBc"), l("AbC"));
+    ci_case(l("both_empty"), l(""), l(""));
+    ri_case(l("secs"), l("19104s"));
+    ri_case(l("phrase"), l("Please retry in 5h18m24s"));
+    ri_case(l("spaced"), l("retry in 5h 18m"));
+    ri_case(l("mins"), l("5m"));
+    ri_case(l("frac_h"), l("1.5h"));
+    ri_case(l("junk"), l("abc"));
+    ri_case(l("empty"), l(""));
+    ri_case(l("marker_only"), l("retry in "));
+    ri_case(l("bad_unit"), l("5x"));
+    ri_case(l("bare_num"), l("5"));
+    ri_case(l("dot5"), l(".5s"));
+    ri_case(l("5dot"), l("5.s"));
+    ri_case(l("dots"), l("1.2.3s"));
+    ri_case(l("upper"), l("RETRY IN 2M"));
+    ri_case(l("trailing_dot"), l("Please retry in 5h18m24s."));
+    ri_case(l("trailing_text"), l("retry in 90s and more"));
+    ri_case(l("two_segs"), l("10s20s"));
+    ri_case(l("first_marker"), l("retry in 5h18m24s retry in 1s"));
+    ri_case(l("mid_marker"), l("xxretry in 3s"));
+    ri_case(l("trim"), l("  45s  "));
+    ri_case(l("zero"), l("0s"));
+    ri_case(l("h_only"), l("2h"));
+    ri_case(l("dot_only"), l(".s"));
+    ri_case(l("big"), l("1000000s"));
+    ri_case(l("exp_notation"), l("1e2s"));
+    ri_case(l("h_bare_tail"), l("5h30"));
+    ri_case(l("neg"), l("-5s"));
+}
+
+fn sec_quota_b() {
+    dur_case(l("zero"), 0.0);
+    dur_case(l("s29"), 29.0);
+    dur_case(l("s30"), 30.0);
+    dur_case(l("s89"), 89.0);
+    dur_case(l("s90"), 90.0);
+    dur_case(l("s150"), 150.0);
+    dur_case(l("s3599"), 3599.0);
+    dur_case(l("s3600"), 3600.0);
+    dur_case(l("s86399"), 86399.0);
+    dur_case(l("s86400"), 86400.0);
+    dur_case(l("s90000"), 90000.0);
+    dur_case(l("neg"), 0.0 - 100.0);
+    dur_case(l("huge"), 1e20);
+    dur_case(l("s45"), 45.0);
+    dur_case(l("s300"), 300.0);
+    dur_case(l("s19104"), 19104.0);
+    dur_case(l("s59.9"), 59.9);
+    dur_case(l("s31"), 31.0);
+    dur_case(l("s29.9"), 29.9);
+    dur_case(l("nan"), f64_from_bits(9221120237041090560));
+    dur_case(l("inf"), f64_from_bits(9218868437227405312));
+    al_case(l("none"), None);
+    al_case(l("month"), Some(l("QuotaPerMonth")));
+    al_case(l("per30"), Some(l("per30days")));
+    al_case(l("week"), Some(l("WeeklyLimit")));
+    al_case(l("perday"), Some(l("PerDayLimit")));
+    al_case(l("permin"), Some(l("PerMinute")));
+    al_case(l("empty"), Some(l("")));
+    al_case(l("monthly"), Some(l("monthly")));
+    let none_v: Vec<SmViolation> = Vec::new();
+    dl_case(l("allow_reset"), l("You have reached your monthly limit"), &none_v, 90000.0);
+    dl_case(l("allow_noreset"), l("reached your monthly"), &none_v, 100.0);
+    dl_case(l("sanitized_zero"), l("Rate limit exceeded (limit: 0 requests)"), &none_v, 10.0);
+    let v_zero: Vec<SmViolation> = Vec::new();
+    v_zero.push(viol(Some(l("PerMinute")), Some(l("0"))));
+    dl_case(l("zero_viol"), l("something"), &v_zero, 10.0);
+    dl_case(l("upgrade"), l("please upgrade your tier to continue"), &none_v, 0.0);
+    dl_case(l("upgrade_retry"), l("please upgrade your tier, please retry in 5s"), &none_v, 5.0);
+    dl_case(l("burst"), l("slow down"), &none_v, 10.0);
+    dl_case(l("burst299"), l("slow down"), &none_v, 299.0);
+    dl_case(l("at300"), l("slow down"), &none_v, 300.0);
+    dl_case(l("sanitized_day"), l("Rate limit exceeded (limit: 5 per day)"), &none_v, 10.0);
+    dl_case(l("sanitized_month"), l("Rate limit exceeded (limit: 5 per month)"), &none_v, 3600.0);
+    let v_allow: Vec<SmViolation> = Vec::new();
+    v_allow.push(viol(Some(l("QuotaPerMonth")), Some(l("100"))));
+    dl_case(l("allow_viol"), l("slow"), &v_allow, 10.0);
+    let v_pick: Vec<SmViolation> = Vec::new();
+    v_pick.push(viol(Some(l("PerMinute")), Some(l("5"))));
+    v_pick.push(viol(Some(l("Weekly")), Some(l("0"))));
+    dl_case(l("pick_allow_zero"), l("slow"), &v_pick, 10.0);
+    let v_today: Vec<SmViolation> = Vec::new();
+    v_today.push(viol(None, Some(l("0"))));
+    dl_case(l("today_zero"), l("reached today's limit"), &v_today, 10.0);
+    dl_case(l("upgrade_wait"), l("please upgrade your tier"), &none_v, 100.0);
+    dl_case(l("zero_day"), l("Rate limit exceeded (limit: 0 per day)"), &none_v, 10.0);
+    let v_perday: Vec<SmViolation> = Vec::new();
+    v_perday.push(viol(Some(l("PerDay")), None));
+    dl_case(l("perday_wait"), l("slow"), &v_perday, 400.0);
+    dl_case(l("neg_wait"), l("slow"), &none_v, 0.0 - 5.0);
+    let v_first: Vec<SmViolation> = Vec::new();
+    v_first.push(viol(Some(l("PerMinute")), Some(l("5"))));
+    dl_case(l("first_viol"), l("slow"), &v_first, 10.0);
+    dl_case(l("nan_wait"), l("slow"), &none_v, f64_from_bits(9221120237041090560));
+    dl_case(l("nan_wait_allow"), l("reached your monthly"), &none_v, f64_from_bits(9221120237041090560));
+}
+
+fn sec_quota_c() {
+    desc_case(l("quota400"), 400, l("model not supported for per-user quota"), l(""));
+    desc_case(l("isnt400"), 400, l("feature isn't supported for this request"), l(""));
+    desc_case(l("arent400"), 400, l("tools aren't supported for this request"), l(""));
+    desc_case(l("loc400"), 400, l("location is not supported for the API"), l(""));
+    desc_case(l("loc2_400"), 400, l("not available in your current location"), l(""));
+    desc_case(l("bad400"), 400, l("bad request"), l(""));
+    desc_case(l("scope403"), 403, l("forbidden"), l("{\"error\":\"scope missing\"}"));
+    desc_case(l("disabled403"), 403, l("forbidden"), l("SERVICE_DISABLED"));
+    desc_case(l("usage403"), 403, l("forbidden"), l("serviceusage.googleapis.com"));
+    desc_case(l("oauth403"), 403, l("forbidden"), l("oauth client is not authorized"));
+    desc_case(l("plain403"), 403, l("forbidden"), l("plain"));
+    desc_case(l("plain402"), 402, l("pay"), l("plain"));
+    desc_case(l("plain500"), 500, l("oops"), l("plain"));
+    desc_case(l("loc_scope"), 400, l("location is not supported"), l("scope"));
+    let no_hdr: SmOptF = sm_optf_none();
+    rwe_case(l("status200"), 200, l("{\"error\":\"x\"}"), no_hdr);
+    rwe_case(l("burst"), 429, l("{\"error\":\"slow down\"}"), no_hdr);
+    rwe_case(l("burst_h100"), 429, l("{\"error\":\"slow down\"}"), sm_optf_some(100.0));
+    rwe_case(l("burst_h3"), 429, l("{\"error\":\"slow down\"}"), sm_optf_some(3.0));
+    rwe_case(l("retry90"), 429, l("{\"error\":\"Please retry in 90s\"}"), no_hdr);
+    rwe_case(l("retry90_h5"), 429, l("{\"error\":\"Please retry in 90s\"}"), sm_optf_some(5.0));
+    rwe_case(l("monthly"), 429, l("{\"error\":\"reached your monthly limit\"}"), no_hdr);
+    rwe_case(l("quota400"), 400, l("{\"error\":\"not supported for per-user quota\"}"), no_hdr);
+    rwe_case(l("bad400"), 400, l("{\"error\":\"whatever\"}"), no_hdr);
+    rwe_case(l("notjson"), 429, l("not json"), no_hdr);
+    rwe_case(l("noerror"), 429, l("{\"foo\":1}"), no_hdr);
+    rwe_case(l("quota_num"), 429, fx_rw_quota_num(), no_hdr);
+    rwe_case(l("quota_str"), 429, fx_rw_quota_str(), no_hdr);
+    rwe_case(l("quota_bool"), 429, fx_rw_quota_bool(), no_hdr);
+    rwe_case(l("month"), 429, fx_rw_month(), no_hdr);
+    rwe_case(l("retryinfo"), 429, fx_rw_retry(), no_hdr);
+    rwe_case(l("retryinfo_h42"), 429, fx_rw_retry(), sm_optf_some(42.0));
+    rwe_case(l("retryinfo_h0"), 429, fx_rw_retry(), sm_optf_some(0.0));
+    rwe_case(l("retryinfo_hneg"), 429, fx_rw_retry(), sm_optf_some(0.0 - 5.0));
+    rwe_case(l("retryinfo2"), 429, fx_rw_retry2(), no_hdr);
+    rwe_case(l("msg_retry"), 429, fx_rw_msg_retry(), no_hdr);
+    rwe_case(l("forbidden"), 403, fx_rw_forbidden(), no_hdr);
+    rwe_case(l("scope_str"), 403, l("{\"error\":\"forbidden scope\"}"), no_hdr);
+    rwe_case(l("suffix"), 429, fx_rw_suffix(), no_hdr);
+    rwe_case(l("ri_ci"), 429, fx_rw_ri_ci(), no_hdr);
+    rwe_case(l("null_err"), 429, l("{\"error\":null}"), no_hdr);
+    rwe_case(l("num_err"), 429, l("{\"error\":42}"), no_hdr);
+    rwe_case(l("pay402"), 402, fx_rw_pay(), no_hdr);
+    rwe_case(l("upgrade_hneg"), 429, l("{\"error\":\"please upgrade your tier\"}"), sm_optf_some(0.0 - 5.0));
+    rwe_case(l("slow_hneg"), 429, l("{\"error\":\"slow\"}"), sm_optf_some(0.0 - 5.0));
+    rwe_case(l("trailing_comma"), 429, l("{\"error\":\"slow\",}"), no_hdr);
+    rwe_case(l("comment"), 429, l("/*c*/{\"error\":\"slow\"}"), no_hdr);
+    rwe_case(l("perday"), 429, fx_rw_perday(), no_hdr);
+    rwe_case(l("empty_body"), 429, l(""), no_hdr);
+    rwe_case(l("arr_body"), 429, l("[]"), no_hdr);
+    rwe_case(l("hdr_nan_str"), 429, l("{\"error\":\"slow\"}"), SmOptF { has: true, bits: 9221120237041090560 });
+    rwe_case(l("hdr_nan_obj"), 429, fx_rw_retry(), SmOptF { has: true, bits: 9221120237041090560 });
+    rwe_case(l("hdr_inf"), 429, l("{\"error\":\"slow\"}"), SmOptF { has: true, bits: 9218868437227405312 });
+}
+
+fn iu_case(tag: Str, c: Option<Str>, p: Option<Str>, e: Option<Str>) {
+    kv(sm_cat(l("inst|"), tag), esc(sm_instance_url(c, p, e)));
+}
+
+fn slug_case(tag: Str, r: Str) {
+    kv(sm_cat(l("slug|"), tag), esc(sm_slug_of_ref(r)));
+}
+
+fn sec_gitlab_disc() {
+    iu_case(l("cred"), Some(l("https://gl.example")), Some(l("p")), Some(l("e")));
+    iu_case(l("cred_empty"), Some(l("")), Some(l("p")), Some(l("e")));
+    iu_case(l("prov_empty"), None, Some(l("")), Some(l("e")));
+    iu_case(l("none"), None, None, None);
+    iu_case(l("prov"), None, Some(l("p2")), None);
+    iu_case(l("env_empty"), None, None, Some(l("")));
+    iu_case(l("space_cred"), Some(l(" ")), None, None);
+    let h_oauth: Vec<SmPair> = sm_gitlab_headers(0, l("tok"));
+    kv(l("ghdr|oauth"), headers_str(&h_oauth));
+    let h_key: Vec<SmPair> = sm_gitlab_headers(1, l("k"));
+    kv(l("ghdr|key"), headers_str(&h_key));
+    slug_case(l("mixed"), l("GPT_5/Pro.v2"));
+    slug_case(l("upper"), l("ABC"));
+    slug_case(l("empty"), l(""));
+    slug_case(l("seps"), l("a__b//c..d"));
+    let utf8_bytes: Vec<u8> = Vec::new();
+    utf8_bytes.push(99 as u8);
+    utf8_bytes.push(97 as u8);
+    utf8_bytes.push(102 as u8);
+    utf8_bytes.push(195 as u8);
+    utf8_bytes.push(169 as u8);
+    slug_case(l("utf8"), str_from_vec(utf8_bytes));
+    slug_case(l("all"), l("A_B.C/D"));
+    let g1: JsonT = pj(fx_gl1());
+    let d1: Vec<SmGitlabModel> = sm_gitlab_decode(&g1);
+    show_gitlab(l("gl1"), &d1);
+    let g2: JsonT = pj(fx_gl2());
+    let d2: Vec<SmGitlabModel> = sm_gitlab_decode(&g2);
+    show_gitlab(l("gl2"), &d2);
+    let g3: JsonT = pj(fx_gl3());
+    let d3: Vec<SmGitlabModel> = sm_gitlab_decode(&g3);
+    show_gitlab(l("gl3"), &d3);
+    let g4: JsonT = pj(fx_gl4());
+    let d4: Vec<SmGitlabModel> = sm_gitlab_decode(&g4);
+    show_gitlab(l("gl4"), &d4);
+    let g5: JsonT = pj(fx_gl5());
+    let d5: Vec<SmGitlabModel> = sm_gitlab_decode(&g5);
+    show_gitlab(l("gl5"), &d5);
+    let g6: JsonT = pj(fx_gl6());
+    let d6: Vec<SmGitlabModel> = sm_gitlab_decode(&g6);
+    show_gitlab(l("gl6"), &d6);
+    let g7: JsonT = pj(fx_gl7());
+    let d7: Vec<SmGitlabModel> = sm_gitlab_decode(&g7);
+    show_gitlab(l("gl7"), &d7);
+    let g8: JsonT = pj(fx_gl8());
+    let d8: Vec<SmGitlabModel> = sm_gitlab_decode(&g8);
+    show_gitlab(l("gl8"), &d8);
+    let g9: JsonT = pj(fx_gl9());
+    let d9: Vec<SmGitlabModel> = sm_gitlab_decode(&g9);
+    show_gitlab(l("gl9"), &d9);
+    let g0: JsonT = pj(l("{}"));
+    let d0: Vec<SmGitlabModel> = sm_gitlab_decode(&g0);
+    show_gitlab(l("gl0"), &d0);
+    let g10: JsonT = pj(fx_gl10());
+    let d10: Vec<SmGitlabModel> = sm_gitlab_decode(&g10);
+    show_gitlab(l("gl10"), &d10);
+}
+
+fn main() {
+    let jsons: Vec<JsonT> = Vec::new();
+    sec_constants(&jsons);
+    sec_helpers(&jsons);
+    sec_merge(&jsons);
+    sec_decode(&jsons);
+    sec_endpoints(&jsons);
+    sec_variants(&jsons);
+    sec_build(&jsons);
+    sec_auto(&jsons);
+    sec_derive(&jsons);
+    sec_route_catalog(&jsons);
+    sec_do(&jsons);
+    sec_litellm(&jsons);
+    sec_google(&jsons);
+    sec_gitlab(&jsons);
+    sec_auto_route(&jsons);
+    sec_quota_a();
+    sec_quota_b();
+    sec_quota_c();
+    sec_gitlab_disc();
+}

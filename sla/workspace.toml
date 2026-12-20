@@ -184,4 +184,5 @@ members = [
     "tool_edit",
     "mini_service",
     "identity",
+    "subscription_models",
 ]
