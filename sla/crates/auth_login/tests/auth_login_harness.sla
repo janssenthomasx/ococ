@@ -1,0 +1,1983 @@
+// Differential harness for auth_login: mirrors
+// oracle_auth_login.ml case for case.
+@import "../src/auth_login.sla";
+
+fn h_s(s: string) -> Str { return al_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < al_len(s) {
+        let c: i64 = al_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c == 59 { out = str_cat(out, h_s("\\;")); }
+        else { out = str_cat(out, al_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show(label: Str, text: Str) -> void {
+    str_println(str_cat(str_cat(label, h_s(" ")), h_esc(text)));
+}
+
+fn h_show_bool(label: Str, value: bool) -> void {
+    if value { h_show(label, h_s("true")); }
+    else { h_show(label, h_s("false")); };
+}
+
+fn h_result(label: Str, result: AlUnitResult) -> void {
+    if result.ok { h_show(label, h_s("ok")); }
+    else { h_show(label, str_cat(h_s("err:"), result.err)); };
+}
+
+fn h_str_result(label: Str, result: AlStrResult) -> void {
+    if result.ok { h_show(label, str_cat(h_s("ok:"), result.value)); }
+    else { h_show(label, str_cat(h_s("err:"), result.err)); };
+}
+
+fn h_index_id_result(
+    label: Str, integrations: &Vec<AlIntegration>, result: AlIndexResult
+) -> void {
+    if result.ok {
+        h_show(label, str_cat(h_s("ok:"), integrations[result.index].id));
+    } else {
+        h_show(label, str_cat(h_s("err:"), result.err));
+    };
+}
+
+fn h_strs0() -> Vec<Str> { return Vec::new(); }
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    return out;
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    out.push(h_s(b));
+    return out;
+}
+
+fn h_cred(id: string, label: string) -> AuthConnection {
+    return AuthConnection::Credential(AuthCredConn {
+        id: h_s(id),
+        label: h_s(label),
+        method_name: h_s("key"),
+        status: None,
+        identity: None,
+    });
+}
+
+fn h_env_conn(name: string) -> AuthConnection {
+    return AuthConnection::Env(AuthEnvConn { name: h_s(name), status: None });
+}
+
+fn h_integration(id: string, name: string) -> AlIntegration {
+    return al_integration(h_s(id), h_s(name));
+}
+
+fn h_key() -> AlMethod {
+    return al_key_method(false, h_s(""), false, Vec::new());
+}
+
+fn h_key_label(label: string) -> AlMethod {
+    return al_key_method(true, h_s(label), false, Vec::new());
+}
+
+fn h_oauth(id: string, label: string) -> AlMethod {
+    return al_oauth_method(h_s(id), h_s(label), false, Vec::new());
+}
+
+fn h_command(id: string, label: string, command: Vec<Str>) -> AlMethod {
+    return al_command_method(h_s(id), h_s(label), command);
+}
+
+fn h_external(id: string, label: string) -> AlMethod {
+    return al_external_method(h_s(id), h_s(label), false, Vec::new());
+}
+
+fn h_env_method(names: Vec<Str>) -> AlMethod {
+    return al_env_method(names);
+}
+
+fn h_field(key: string, field_type: string) -> AlFormField {
+    return al_form_field(h_s(key), h_s(field_type));
+}
+
+fn h_required(f: AlFormField) -> AlFormField {
+    f.required = true;
+    return f;
+}
+
+fn h_hidden(f: AlFormField) -> AlFormField {
+    f.hidden = true;
+    return f;
+}
+
+fn h_custom(f: AlFormField) -> AlFormField {
+    f.custom = true;
+    return f;
+}
+
+fn h_format(f: AlFormField, format: string) -> AlFormField {
+    f.has_format = true;
+    f.format = h_s(format);
+    return f;
+}
+
+fn h_min_length(f: AlFormField, n: i64) -> AlFormField {
+    f.has_min_length = true;
+    f.min_length = n;
+    return f;
+}
+
+fn h_max_length(f: AlFormField, n: i64) -> AlFormField {
+    f.has_max_length = true;
+    f.max_length = n;
+    return f;
+}
+
+fn h_pattern(f: AlFormField, pattern: string) -> AlFormField {
+    f.has_pattern = true;
+    f.pattern = h_s(pattern);
+    return f;
+}
+
+fn h_minimum(f: AlFormField, x: f64) -> AlFormField {
+    f.has_minimum = true;
+    f.minimum_bits = al_float_bits(x);
+    return f;
+}
+
+fn h_maximum(f: AlFormField, x: f64) -> AlFormField {
+    f.has_maximum = true;
+    f.maximum_bits = al_float_bits(x);
+    return f;
+}
+
+fn h_min_items(f: AlFormField, n: i64) -> AlFormField {
+    f.has_min_items = true;
+    f.min_items = n;
+    return f;
+}
+
+fn h_max_items(f: AlFormField, n: i64) -> AlFormField {
+    f.has_max_items = true;
+    f.max_items = n;
+    return f;
+}
+
+fn h_options2(f: AlFormField, a: string, b: string) -> AlFormField {
+    f.options.push(AlPair { key: h_s(a), value: h_s("A") });
+    f.options.push(AlPair { key: h_s(b), value: h_s("B") });
+    return f;
+}
+
+fn h_options1(f: AlFormField, a: string) -> AlFormField {
+    f.options.push(AlPair { key: h_s(a), value: h_s("A") });
+    return f;
+}
+
+fn h_event_text(event: &AlEvent) -> Str {
+    if event.kind == 0 { return str_cat(h_s("intro:"), event.text); };
+    if event.kind == 1 { return str_cat(h_s("outro:"), event.text); };
+    if event.kind == 2 { return str_cat(h_s("spinner_start:"), event.text); };
+    if event.kind == 3 {
+        return str_cat(
+            str_cat(str_cat(h_s("spinner_stop:"), event.text), h_s(":")),
+            al_int_str(event.code));
+    };
+    if event.kind == 4 { return str_cat(h_s("log_info:"), event.text); };
+    if event.kind == 5 { return str_cat(h_s("log_step:"), event.text); };
+    if event.kind == 6 { return str_cat(h_s("log_success:"), event.text); };
+    if event.kind == 7 { return str_cat(h_s("log_error:"), event.text); };
+    if event.kind == 8 { return str_cat(h_s("log_message:"), event.text); };
+    return str_cat(h_s("open_url:"), event.text);
+}
+
+fn h_dump_script(label: Str, client: Vec<AlClient>) -> void {
+    let events: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(client[0].events) {
+        events.push(h_event_text(&client[0].events[i]));
+        i = i + 1;
+    }
+    h_show(str_cat(label, h_s(" events")), al_join(&events, h_s(";")));
+    h_show(str_cat(label, h_s(" calls")), al_join(&client[0].calls, h_s(";")));
+}
+
+fn h_attempt(id: string) -> AlAttempt {
+    return al_attempt(
+        h_s(format("{}", id)),
+        str_cat(h_s("https://auth.example/"), h_s(id)),
+        h_s("Open the URL"),
+        h_s("auto"),
+        false);
+}
+
+fn h_attempt_mode(id: string, mode: string, paste: bool) -> AlAttempt {
+    let attempt: AlAttempt = h_attempt(id);
+    attempt.mode = h_s(mode);
+    attempt.paste = paste;
+    return attempt;
+}
+
+fn h_login_input(interactive: bool) -> AlLoginInput {
+    return al_login_input(interactive);
+}
+
+fn h_target(input: AlLoginInput, target: string) -> AlLoginInput {
+    input.has_target = true;
+    input.target = h_s(target);
+    return input;
+}
+
+fn h_method_target(input: AlLoginInput, target: string) -> AlLoginInput {
+    input.has_method_target = true;
+    input.method_target = h_s(target);
+    return input;
+}
+
+fn h_answers(input: AlLoginInput, answers: Vec<Str>) -> AlLoginInput {
+    input.answers = answers;
+    return input;
+}
+
+fn h_account_input(interactive: bool) -> AlAccountInput {
+    return al_account_input(interactive);
+}
+
+fn h_account_target(input: AlAccountInput, target: string) -> AlAccountInput {
+    input.has_account_target = true;
+    input.account_target = h_s(target);
+    return input;
+}
+
+fn h_credential_target(
+    input: AlAccountInput, target: string
+) -> AlAccountInput {
+    input.has_credential_target = true;
+    input.credential_target = h_s(target);
+    return input;
+}
+
+
+fn h_push_integration(pool: &Vec<AlIntegration>, item: AlIntegration) -> void {
+    pool.push(item);
+}
+
+fn h_push_method(pool: &Vec<AlMethod>, item: AlMethod) -> void {
+    pool.push(item);
+}
+
+fn h_push_field(pool: &Vec<AlFormField>, item: AlFormField) -> void {
+    pool.push(item);
+}
+
+fn h_push_entry(pool: &Vec<CrEntry>, item: CrEntry) -> void {
+    pool.push(item);
+}
+
+fn h_push_prompt(
+    pool: &Vec<AlPromptFieldResult>, item: AlPromptFieldResult
+) -> void {
+    pool.push(item);
+}
+
+
+fn h_push_json(pool: &Vec<JsonT>, item: JsonT) -> void {
+    pool.push(item);
+}
+
+fn h_push_json_field(pool: &Vec<JsonTField>, item: JsonTField) -> void {
+    pool.push(item);
+}
+
+fn h_load_begin(
+    load_meta: &Vec<AlUnitResult>, load_pool: &Vec<AlIntegration>,
+    load_starts: &Vec<i64>, load_counts: &Vec<i64>
+) -> i64 {
+    load_meta.push(al_ok());
+    load_starts.push(len(load_pool));
+    load_counts.push(0);
+    return len(load_starts) - 1;
+}
+
+fn h_load_push(
+    load_pool: &Vec<AlIntegration>, load_counts: &Vec<i64>, at: i64,
+    item: AlIntegration
+) -> void {
+    load_pool.push(item);
+    load_counts[at] = load_counts[at] + 1;
+}
+
+fn h_load_one(
+    load_meta: &Vec<AlUnitResult>, load_pool: &Vec<AlIntegration>,
+    load_starts: &Vec<i64>, load_counts: &Vec<i64>, item: AlIntegration
+) -> void {
+    let at: i64 = h_load_begin(load_meta, load_pool, load_starts, load_counts);
+    h_load_push(load_pool, load_counts, at, item);
+}
+
+fn h_load_none(
+    load_meta: &Vec<AlUnitResult>, load_pool: &Vec<AlIntegration>,
+    load_starts: &Vec<i64>, load_counts: &Vec<i64>
+) -> void {
+    h_load_begin(load_meta, load_pool, load_starts, load_counts);
+}
+
+fn h_load_err(
+    load_meta: &Vec<AlUnitResult>, load_pool: &Vec<AlIntegration>,
+    load_starts: &Vec<i64>, load_counts: &Vec<i64>, message: string
+) -> void {
+    load_meta.push(al_err(h_s(message)));
+    load_starts.push(len(load_pool));
+    load_counts.push(0);
+}
+
+fn h_one(item: AlIntegration) -> Vec<AlIntegration> {
+    let out: Vec<AlIntegration> = Vec::new();
+    h_push_integration(&out, item);
+    return out;
+}
+
+fn h_acme_key() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&item.methods, h_key());
+    return item;
+}
+
+fn h_cases_methods() -> void {
+    let integ: AlIntegration = h_integration("acme", "Acme");
+    let methods: Vec<AlMethod> = Vec::new();
+    h_push_method(&methods, h_key());
+    let key_form: Vec<AlFormField> = Vec::new();
+    h_push_method(&methods, al_key_method(true, h_s("Token"), true, key_form));
+    h_push_method(&methods, h_oauth("oauth-a", "Browser"));
+    h_push_method(&methods, h_command("cmd", "Run it", h_strs2("auth", "--go")));
+    h_push_method(&methods, h_external("ext", "External"));
+    h_push_method(&methods, h_env_method(h_strs1("ACME_KEY")));
+    let i: i64 = 0;
+    while i < len(methods) {
+        h_show(str_cat(h_s("method_id "), al_int_str(i)),
+            al_method_id(&methods[i]));
+        h_show(str_cat(h_s("method_label "), al_int_str(i)),
+            al_method_label(&integ, &methods[i]));
+        h_show_bool(str_cat(h_s("method_form "), al_int_str(i)),
+            al_method_has_form(&methods[i]));
+        i = i + 1;
+    }
+    let mixed: AlIntegration = h_integration("mix", "Mix");
+    h_push_method(&mixed.methods, h_key());
+    h_push_method(&mixed.methods, h_env_method(h_strs1("X")));
+    h_push_method(&mixed.methods, h_oauth("o1", "One"));
+    h_push_method(&mixed.methods, h_key_label("Second key"));
+    h_push_method(&mixed.methods, h_command("c1", "Cmd", h_strs0()));
+    let connect: Vec<i64> = al_connect_methods(&mixed);
+    let ids: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(connect) {
+        ids.push(al_method_id(&mixed.methods[connect[j]]));
+        j = j + 1;
+    }
+    h_show(h_s("connect_methods"), al_join(&ids, h_s(",")));
+    let items: Vec<AlIntegration> = Vec::new();
+    h_push_integration(&items, h_integration("zeta", "Zeta"));
+    h_push_integration(&items, h_integration("opencode-go", "Go"));
+    h_push_integration(&items, h_integration("alpha", "Alpha"));
+    h_push_integration(&items, h_integration("opencode-go", "Go Two"));
+    let order: Vec<i64> = al_sort_integrations(&items);
+    let names: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(order) {
+        names.push(str_cat(
+            str_cat(items[order[k]].id, h_s("/")), items[order[k]].name));
+        k = k + 1;
+    }
+    h_show(h_s("sort_integrations"), al_join(&names, h_s(",")));
+    h_show(h_s("strip_slashes"),
+        al_strip_trailing_slashes(h_s("https://x.example///")));
+    h_show(h_s("strip_slashes_all"), al_strip_trailing_slashes(h_s("///")));
+    h_show(h_s("strip_slashes_empty"), al_strip_trailing_slashes(h_s("")));
+}
+
+fn h_resolve_cases() -> Vec<AlIntegration> {
+    let out: Vec<AlIntegration> = Vec::new();
+    h_push_integration(&out, h_integration("acme", "Acme"));
+    h_push_integration(&out, h_integration("beta", "Beta"));
+    h_push_integration(&out, h_integration("beta-two", "Beta"));
+    h_push_integration(&out, h_integration("gamma", "Gamma Ray"));
+    return out;
+}
+
+fn h_cases_resolve() -> void {
+    let cases: Vec<AlIntegration> = h_resolve_cases();
+    let targets: Vec<Str> = Vec::new();
+    targets.push(h_s("acme"));
+    targets.push(h_s("acme///"));
+    targets.push(h_s("ACME"));
+    targets.push(h_s("beta"));
+    targets.push(h_s("Beta"));
+    targets.push(h_s("BETA"));
+    targets.push(h_s("gamma ray"));
+    targets.push(h_s("Gamma Ray"));
+    targets.push(h_s("missing"));
+    targets.push(h_s(""));
+    targets.push(h_s("/"));
+    targets.push(h_s("acme/x"));
+    let i: i64 = 0;
+    while i < len(targets) {
+        h_index_id_result(
+            str_cat(h_s("resolve_integration "), targets[i]),
+            &cases, al_resolve_integration(&cases, targets[i]));
+        i = i + 1;
+    }
+    let methods: Vec<AlMethod> = Vec::new();
+    h_push_method(&methods, h_key());
+    h_push_method(&methods, h_oauth("oauth-a", "Browser"));
+    h_push_method(&methods, h_command("cmd", "Run it", h_strs0()));
+    h_push_method(&methods, h_external("ext", "External"));
+    h_push_method(&methods, h_env_method(h_strs1("ACME_KEY")));
+    let method_targets: Vec<Str> = Vec::new();
+    method_targets.push(h_s("key"));
+    method_targets.push(h_s("KEY"));
+    method_targets.push(h_s("oauth-a"));
+    method_targets.push(h_s("browser"));
+    method_targets.push(h_s("BROWSER"));
+    method_targets.push(h_s("cmd"));
+    method_targets.push(h_s("run it"));
+    method_targets.push(h_s("ext"));
+    method_targets.push(h_s("external"));
+    method_targets.push(h_s("env"));
+    method_targets.push(h_s("missing"));
+    method_targets.push(h_s(""));
+    let j: i64 = 0;
+    while j < len(method_targets) {
+        let result: AlIndexResult =
+            al_resolve_method(&methods, method_targets[j]);
+        let label: Str = str_cat(h_s("resolve_method "), method_targets[j]);
+        if result.ok {
+            h_show(label, str_cat(
+                h_s("ok:"), al_method_id(&methods[result.index])));
+        } else {
+            h_show(label, str_cat(h_s("err:"), result.err));
+        };
+        j = j + 1;
+    }
+    let empty_methods: Vec<AlMethod> = Vec::new();
+    let empty_result: AlIndexResult =
+        al_resolve_method(&empty_methods, h_s("key"));
+    h_show(h_s("resolve_method empty"),
+        str_cat(h_s("err:"), empty_result.err));
+    let label_methods: Vec<AlMethod> = Vec::new();
+    h_push_method(&label_methods, h_key_label("Token"));
+    let label_result: AlIndexResult =
+        al_resolve_method(&label_methods, h_s("token"));
+    h_show(h_s("resolve_method key label"), str_cat(
+        h_s("ok:"), al_method_id(&label_methods[label_result.index])));
+    let amb_methods: Vec<AlMethod> = Vec::new();
+    h_push_method(&amb_methods, h_oauth("a", "Same"));
+    h_push_method(&amb_methods, h_external("b", "same"));
+    let amb_result: AlIndexResult =
+        al_resolve_method(&amb_methods, h_s("SAME"));
+    h_show(h_s("resolve_method ambiguous label"),
+        str_cat(h_s("err:"), amb_result.err));
+    let amb_key: Vec<AlMethod> = Vec::new();
+    h_push_method(&amb_key, h_key());
+    h_push_method(&amb_key, h_key_label("Key"));
+    let amb_key_result: AlIndexResult =
+        al_resolve_method(&amb_key, h_s("key"));
+    h_show(h_s("resolve_method ambiguous key"),
+        str_cat(h_s("err:"), amb_key_result.err));
+}
+
+fn h_show_choices(label: Str, choices: &Vec<AlChoice>) -> void {
+    let i: i64 = 0;
+    while i < len(choices) {
+        let connected: Str = h_s("0");
+        if choices[i].connected { connected = h_s("1"); };
+        h_show(label, str_cat(
+            str_cat(
+                str_cat(str_cat(choices[i].value, h_s("|")), choices[i].label),
+                str_cat(h_s("|"), choices[i].category)),
+            str_cat(h_s("|"), connected)));
+        i = i + 1;
+    }
+}
+
+fn h_cases_choices() -> void {
+    let items: Vec<AlIntegration> = Vec::new();
+    let zeta: AlIntegration = h_integration("zeta", "Zeta");
+    h_push_method(&zeta.methods, h_key());
+    h_push_integration(&items, zeta);
+    let anthropic: AlIntegration = h_integration("anthropic", "Anthropic");
+    h_push_method(&anthropic.methods, h_oauth("o", "O"));
+    h_push_integration(&items, anthropic);
+    let go_item: AlIntegration = h_integration("opencode-go", "OpenCode Go");
+    h_push_method(&go_item.methods, h_key());
+    h_push_integration(&items, go_item);
+    let opencode: AlIntegration = h_integration("opencode", "OpenCode");
+    h_push_method(&opencode.methods, h_key());
+    opencode.connections.push(h_cred("c1", "Main"));
+    h_push_integration(&items, opencode);
+    let mcp: AlIntegration = h_integration("mcp-tool", "MCP Tool");
+    mcp.has_metadata_source = true;
+    mcp.metadata_source = h_s("mcp");
+    h_push_method(&mcp.methods, h_external("e", "E"));
+    h_push_integration(&items, mcp);
+    let env_only: AlIntegration = h_integration("env-only", "Env Only");
+    h_push_method(&env_only.methods, h_env_method(h_strs1("X")));
+    h_push_integration(&items, env_only);
+    h_push_integration(&items, h_integration("no-methods", "No Methods"));
+    let google: AlIntegration = h_integration("google", "Google");
+    h_push_method(&google.methods, h_key());
+    google.connections.push(h_env_conn("GO_KEY"));
+    h_push_integration(&items, google);
+    let beta_b: AlIntegration = h_integration("beta-b", "Same Name");
+    h_push_method(&beta_b.methods, h_key());
+    h_push_integration(&items, beta_b);
+    let beta_a: AlIntegration = h_integration("beta-a", "Same Name");
+    h_push_method(&beta_a.methods, h_key());
+    h_push_integration(&items, beta_a);
+    let other: AlIntegration = h_integration("other-src", "Other Src");
+    other.has_metadata_source = true;
+    other.metadata_source = h_s("other");
+    h_push_method(&other.methods, h_key());
+    h_push_integration(&items, other);
+    let choices: Vec<AlChoice> = al_login_choices(&items);
+    h_show_choices(h_s("choice"), &choices);
+    let go_list: Vec<AlIntegration> = Vec::new();
+    let go_conn: AlIntegration =
+        h_integration("opencode-go", "OpenCode Go");
+    h_push_method(&go_conn.methods, h_key());
+    go_conn.connections.push(h_cred("c9", "Go"));
+    h_push_integration(&go_list, go_conn);
+    let zeta2: AlIntegration = h_integration("zeta", "Zeta");
+    h_push_method(&zeta2.methods, h_key());
+    h_push_integration(&go_list, zeta2);
+    let go_picks: Vec<AlChoice> = al_login_choices(&go_list);
+    let i: i64 = 0;
+    while i < len(go_picks) {
+        h_show(h_s("choice-go"), go_picks[i].value);
+        i = i + 1;
+    }
+    let empty_items: Vec<AlIntegration> = Vec::new();
+    let empty_choices: Vec<AlChoice> = al_login_choices(&empty_items);
+    h_show(h_s("choices empty"), al_int_str(len(empty_choices)));
+}
+
+fn h_when_field(
+    field_type: string, key: string, op: string, value: JsonT
+) -> AlFormField {
+    let f: AlFormField = h_field("f", field_type);
+    f.whens.push(al_when(h_s(key), h_s(op), &value));
+    return f;
+}
+
+fn h_active(f: AlFormField, answer: &Vec<JsonTField>) -> bool {
+    return al_field_active(&f, answer);
+}
+
+fn h_cases_active() -> void {
+    let answer: Vec<JsonTField> = Vec::new();
+    h_push_json_field(&answer, JsonTField { key: h_s("mode"), value: JsonT::JString(h_s("fast")) });
+    let tags: Vec<JsonT> = Vec::new();
+    h_push_json(&tags, JsonT::JString(h_s("a")));
+    h_push_json(&tags, JsonT::JString(h_s("2")));
+    h_push_json(&tags, JsonT::JString(h_s("true")));
+    h_push_json_field(&answer, JsonTField { key: h_s("tags"), value: JsonT::JArray(tags) });
+    h_push_json_field(&answer, JsonTField { key: h_s("count"), value: JsonT::JNumber(h_s("2.0")) });
+    h_push_json_field(&answer, JsonTField { key: h_s("flag"), value: JsonT::JBool(true) });
+    let obj_fields: Vec<JsonTField> = Vec::new();
+    h_push_json_field(&obj_fields, JsonTField { key: h_s("x"), value: JsonT::JNumber(h_s("1")) });
+    h_push_json_field(&answer, JsonTField { key: h_s("obj"), value: JsonT::JObject(obj_fields) });
+    h_show_bool(h_s("active external"), h_active(
+        h_when_field("external", "mode", "eq", JsonT::JString(h_s("slow"))),
+        &answer));
+    h_show_bool(h_s("active no-when"),
+        h_active(h_field("f", "string"), &answer));
+    h_show_bool(h_s("active eq-hit"), h_active(
+        h_when_field("string", "mode", "eq", JsonT::JString(h_s("fast"))),
+        &answer));
+    h_show_bool(h_s("active eq-miss"), h_active(
+        h_when_field("string", "mode", "eq", JsonT::JString(h_s("slow"))),
+        &answer));
+    h_show_bool(h_s("active neq-hit"), h_active(
+        h_when_field("string", "mode", "neq", JsonT::JString(h_s("slow"))),
+        &answer));
+    h_show_bool(h_s("active neq-miss"), h_active(
+        h_when_field("string", "mode", "neq", JsonT::JString(h_s("fast"))),
+        &answer));
+    h_show_bool(h_s("active missing"), h_active(
+        h_when_field("string", "nope", "eq", JsonT::JString(h_s("x"))),
+        &answer));
+    h_show_bool(h_s("active missing-neq"), h_active(
+        h_when_field("string", "nope", "neq", JsonT::JString(h_s("x"))),
+        &answer));
+    h_show_bool(h_s("active array-string"), h_active(
+        h_when_field("string", "tags", "eq", JsonT::JString(h_s("a"))),
+        &answer));
+    h_show_bool(h_s("active array-number"), h_active(
+        h_when_field("string", "tags", "eq", JsonT::JNumber(h_s("2"))),
+        &answer));
+    h_show_bool(h_s("active array-bool"), h_active(
+        h_when_field("string", "tags", "eq", JsonT::JBool(true)), &answer));
+    h_show_bool(h_s("active array-miss"), h_active(
+        h_when_field("string", "tags", "eq", JsonT::JString(h_s("z"))),
+        &answer));
+    h_show_bool(h_s("active number-float"), h_active(
+        h_when_field("string", "count", "eq", JsonT::JNumber(h_s("2"))),
+        &answer));
+    h_show_bool(h_s("active bool"), h_active(
+        h_when_field("string", "flag", "eq", JsonT::JBool(true)), &answer));
+    let want_fields: Vec<JsonTField> = Vec::new();
+    h_push_json_field(&want_fields, JsonTField {
+        key: h_s("x"), value: JsonT::JNumber(h_s("1.0")),
+    });
+    h_show_bool(h_s("active object"), h_active(
+        h_when_field("string", "obj", "eq", JsonT::JObject(want_fields)),
+        &answer));
+    let multi: AlFormField = h_when_field(
+        "string", "mode", "eq", JsonT::JString(h_s("fast")));
+    let multi_flag: JsonT = JsonT::JBool(true);
+    multi.whens.push(al_when(h_s("flag"), h_s("eq"), &multi_flag));
+    h_show_bool(h_s("active multi"), al_field_active(&multi, &answer));
+    let multi_miss: AlFormField = h_when_field(
+        "string", "mode", "eq", JsonT::JString(h_s("fast")));
+    let miss_flag: JsonT = JsonT::JBool(false);
+    multi_miss.whens.push(al_when(h_s("flag"), h_s("eq"), &miss_flag));
+    h_show_bool(h_s("active multi-miss"),
+        al_field_active(&multi_miss, &answer));
+    h_show_bool(h_s("active other-op"), h_active(
+        h_when_field("string", "mode", "gt", JsonT::JString(h_s("fast"))),
+        &answer));
+}
+
+fn h_bool_table(prefix: string, texts: Vec<Str>, which: i64) -> void {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let value: bool = false;
+        if which == 0 { value = al_is_url(texts[i]); }
+        else if which == 1 { value = al_valid_email(texts[i]); }
+        else if which == 2 { value = al_valid_date(texts[i]); }
+        else if which == 3 { value = al_form_valid_url(texts[i]); }
+        else { value = al_form_valid_date_time(texts[i]); };
+        h_show_bool(str_cat(str_cat(h_s(prefix), h_s(" ")), texts[i]), value);
+        i = i + 1;
+    }
+}
+
+fn h_cases_validators() -> void {
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("http://x"));
+    urls.push(h_s("https://x"));
+    urls.push(h_s("http://"));
+    urls.push(h_s("https://"));
+    urls.push(h_s("ftp://x"));
+    urls.push(h_s("http:/x"));
+    urls.push(h_s("HTTP://x"));
+    urls.push(h_s(""));
+    urls.push(h_s("http://x y"));
+    h_bool_table("is_url", urls, 0);
+    let emails: Vec<Str> = Vec::new();
+    emails.push(h_s("a@b.co"));
+    emails.push(h_s("a@b"));
+    emails.push(h_s("@b.co"));
+    emails.push(h_s("a@.co"));
+    emails.push(h_s("a b@c.co"));
+    emails.push(h_s("a@b@c.co"));
+    emails.push(h_s("a@b.c d"));
+    emails.push(h_s("a@b."));
+    emails.push(h_s("first.last+tag@sub.example.com"));
+    emails.push(h_s(""));
+    h_bool_table("email", emails, 1);
+    let dates: Vec<Str> = Vec::new();
+    dates.push(h_s("2024-02-29"));
+    dates.push(h_s("2023-02-29"));
+    dates.push(h_s("2000-02-29"));
+    dates.push(h_s("1900-02-29"));
+    dates.push(h_s("2024-13-01"));
+    dates.push(h_s("2024-00-10"));
+    dates.push(h_s("2024-04-31"));
+    dates.push(h_s("2024-04-30"));
+    dates.push(h_s("2024-1-01"));
+    dates.push(h_s("20240101"));
+    dates.push(h_s("abcd-01-01"));
+    dates.push(h_s("2024-12-31"));
+    dates.push(h_s("0000-01-01"));
+    h_bool_table("date", dates, 2);
+    let form_urls: Vec<Str> = Vec::new();
+    form_urls.push(h_s("https://example.com"));
+    form_urls.push(h_s("mailto:a@b.co"));
+    form_urls.push(h_s("a:b"));
+    form_urls.push(h_s(":x"));
+    form_urls.push(h_s("a:"));
+    form_urls.push(h_s("1http://x"));
+    form_urls.push(h_s("ht tp://x"));
+    form_urls.push(h_s("scheme+tag:x"));
+    form_urls.push(h_s("a b:c"));
+    form_urls.push(h_s("x:y z"));
+    form_urls.push(h_s("x:y\tz"));
+    form_urls.push(h_s(""));
+    h_bool_table("form_url", form_urls, 3);
+    let datetimes: Vec<Str> = Vec::new();
+    datetimes.push(h_s("2024-01-15"));
+    datetimes.push(h_s("2024-01-15T10:30:00Z"));
+    datetimes.push(h_s("2024-01-15 10:30"));
+    datetimes.push(h_s("2024-01-15X"));
+    datetimes.push(h_s("2023-02-29T00:00"));
+    datetimes.push(h_s("2024-01-1"));
+    datetimes.push(h_s("2024-01-15t10:00"));
+    h_bool_table("datetime", datetimes, 4);
+}
+
+fn h_pat(cases: Vec<AlPair>, pattern: string, value: string) -> Vec<AlPair> {
+    cases.push(AlPair { key: h_s(pattern), value: h_s(value) });
+    return cases;
+}
+
+fn h_cases_pattern() -> void {
+    let cases: Vec<AlPair> = Vec::new();
+    cases = h_pat(cases, "^abc$", "abc");
+    cases = h_pat(cases, "^abc$", "xabc");
+    cases = h_pat(cases, "abc", "xabcy");
+    cases = h_pat(cases, "^a.c$", "abc");
+    cases = h_pat(cases, "^a\\.c$", "a.c");
+    cases = h_pat(cases, "^a\\.c$", "abc");
+    cases = h_pat(cases, "^[a-z]+$", "hello");
+    cases = h_pat(cases, "^[a-z]+$", "hello1");
+    cases = h_pat(cases, "^[^0-9]*$", "abc");
+    cases = h_pat(cases, "^[^0-9]*$", "ab1");
+    cases = h_pat(cases, "^\\d{3}-\\d{4}$", "555-1234");
+    cases = h_pat(cases, "^\\d{3}-\\d{4}$", "55-1234");
+    cases = h_pat(cases, "^a{2,}$", "aaaa");
+    cases = h_pat(cases, "^a{2,}$", "a");
+    cases = h_pat(cases, "^a{1,3}$", "aa");
+    cases = h_pat(cases, "^a{1,3}$", "aaaa");
+    cases = h_pat(cases, "^(ab|cd)+$", "abcdab");
+    cases = h_pat(cases, "^(ab|cd)+$", "abx");
+    cases = h_pat(cases, "^(?:ab)+$", "abab");
+    cases = h_pat(cases, "^(?:ab)+$", "aba");
+    cases = h_pat(cases, "^a|b$", "b");
+    cases = h_pat(cases, "^a|b$", "xa");
+    cases = h_pat(cases, "\\w+", "  hi_1 ");
+    cases = h_pat(cases, "^\\s+$", " \t");
+    cases = h_pat(cases, "^\\S+$", "abc");
+    cases = h_pat(cases, "^\\W$", "!");
+    cases = h_pat(cases, "^\\D+$", "abc");
+    cases = h_pat(cases, "^\\D+$", "ab1");
+    cases = h_pat(cases, "colou?r", "color");
+    cases = h_pat(cases, "colou?r", "colour");
+    cases = h_pat(cases, "a+?", "aaa");
+    cases = h_pat(cases, "a*?", "b");
+    cases = h_pat(cases, "^$", "");
+    cases = h_pat(cases, "^$", "a");
+    cases = h_pat(cases, "[]a]+", "]a]");
+    cases = h_pat(cases, "^[a-]+$", "a-a");
+    cases = h_pat(cases, "^[-a]+$", "-a-");
+    cases = h_pat(cases, "^[\\]]$", "]");
+    cases = h_pat(cases, "^\\n$", "\n");
+    cases = h_pat(cases, "^\\t$", "\t");
+    cases = h_pat(cases, "{abc}", "{abc}");
+    cases = h_pat(cases, "a{,3}", "a{,3}");
+    cases = h_pat(cases, "a{x}", "a{x}");
+    cases = h_pat(cases, "(a", "a");
+    cases = h_pat(cases, "a)", "a)");
+    cases = h_pat(cases, "[a", "a");
+    cases = h_pat(cases, "\\", "\\");
+    cases = h_pat(cases, "(?=a)b", "b");
+    cases = h_pat(cases, "(?i)a", "A");
+    cases = h_pat(cases, "a{2}{3}", "aaaaaa");
+    cases = h_pat(cases, "^(a*)*$", "aaa");
+    cases = h_pat(cases, "^(a*)+$", "");
+    cases = h_pat(cases, "^(a?)*b$", "aab");
+    cases = h_pat(cases, "^x{0}$", "");
+    cases = h_pat(cases, "^x{0}y$", "y");
+    cases = h_pat(cases, "^a{3,2}$", "aa");
+    cases = h_pat(cases, "^.$", "\n");
+    cases = h_pat(cases, "^.$", "x");
+    cases = h_pat(cases, "end$", "the end");
+    cases = h_pat(cases, "^\\d+$", "0123");
+    cases = h_pat(cases, "^[A-Za-z0-9_.-]+$", "a.b-c_d9");
+    cases = h_pat(cases, "^(foo|foobar)$", "foobar");
+    cases = h_pat(cases, "^(foo|foobar)$", "fooba");
+    let i: i64 = 0;
+    while i < len(cases) {
+        let result: i64 = al_form_pattern_match(cases[i].key, cases[i].value);
+        let text: Str = h_s("nomatch");
+        if result < 0 { text = h_s("invalid"); }
+        else if result == 1 { text = h_s("match"); };
+        h_show(str_cat(h_s("pattern "), al_int_str(i)), text);
+        i = i + 1;
+    }
+}
+
+fn h_validate(label: string, f: AlFormField, has_value: bool, value: JsonT) -> void {
+    let result: Option<Str> = al_validate_value(&f, has_value, &value);
+    let label_str: Str = h_s(label);
+    match result {
+        Some(message) => {
+            h_show(label_str, str_cat(h_s("invalid:"), message));
+        },
+        None => {
+            h_show(label_str, h_s("valid"));
+        }
+    };
+}
+
+fn h_cases_validate() -> void {
+    h_validate("v none optional", h_field("name", "string"), false, JsonT::JNull);
+    h_validate("v none required", h_required(h_field("name", "string")), false, JsonT::JNull);
+    h_validate("v empty required", h_required(h_field("name", "string")), true, JsonT::JString(h_s("")));
+    h_validate("v empty optional", h_field("name", "string"), true, JsonT::JString(h_s("")));
+    h_validate("v text number", h_field("name", "string"), true, JsonT::JNumber(h_s("3")));
+    h_validate("v min length", h_min_length(h_field("name", "string"), 3), true, JsonT::JString(h_s("ab")));
+    h_validate("v min length ok", h_min_length(h_field("name", "string"), 3), true, JsonT::JString(h_s("abc")));
+    h_validate("v max length", h_max_length(h_field("name", "string"), 2), true, JsonT::JString(h_s("abc")));
+    h_validate("v pattern miss", h_pattern(h_field("name", "string"), "^[a-z]+$"), true, JsonT::JString(h_s("abc1")));
+    h_validate("v pattern invalid", h_pattern(h_field("name", "string"), "(a"), true, JsonT::JString(h_s("a")));
+    h_validate("v email", h_format(h_field("name", "string"), "email"), true, JsonT::JString(h_s("nope")));
+    h_validate("v email ok", h_format(h_field("name", "string"), "email"), true, JsonT::JString(h_s("a@b.co")));
+    h_validate("v uri", h_format(h_field("name", "string"), "uri"), true, JsonT::JString(h_s("not a url")));
+    h_validate("v date", h_format(h_field("name", "string"), "date"), true, JsonT::JString(h_s("2023-02-29")));
+    h_validate("v datetime", h_format(h_field("name", "string"), "date-time"), true, JsonT::JString(h_s("2024-01-15X")));
+    h_validate("v format other", h_format(h_field("name", "string"), "uuid"), true, JsonT::JString(h_s("anything")));
+    h_validate("v option ok", h_options2(h_field("name", "string"), "a", "b"), true, JsonT::JString(h_s("b")));
+    h_validate("v option miss", h_options2(h_field("name", "string"), "a", "b"), true, JsonT::JString(h_s("c")));
+    h_validate("v option custom", h_custom(h_options1(h_field("name", "string"), "a")), true, JsonT::JString(h_s("c")));
+    h_validate("v number ok", h_field("amount", "number"), true, JsonT::JNumber(h_s("1.5")));
+    h_validate("v number text", h_field("amount", "number"), true, JsonT::JString(h_s("1.5")));
+    h_validate("v number inf", h_field("amount", "number"), true, JsonT::JNumber(h_s("1e999")));
+    h_validate("v number nan", h_field("amount", "number"), true, JsonT::JNumber(h_s("nan")));
+    h_validate("v integer frac", h_field("amount", "integer"), true, JsonT::JNumber(h_s("1.5")));
+    h_validate("v integer ok", h_field("amount", "integer"), true, JsonT::JNumber(h_s("2.0")));
+    h_validate("v minimum", h_minimum(h_field("amount", "number"), 2.5), true, JsonT::JNumber(h_s("2")));
+    h_validate("v minimum eq", h_minimum(h_field("amount", "number"), 2.5), true, JsonT::JNumber(h_s("2.5")));
+    h_validate("v maximum", h_maximum(h_field("amount", "number"), 10.0), true, JsonT::JNumber(h_s("11")));
+    h_validate("v maximum g", h_maximum(h_field("amount", "number"), 0.000012345), true, JsonT::JNumber(h_s("1")));
+    h_validate("v minimum g", h_minimum(h_field("amount", "number"), 1234567.0), true, JsonT::JNumber(h_s("1")));
+    h_validate("v bool ok", h_field("agree", "boolean"), true, JsonT::JBool(false));
+    h_validate("v bool text", h_field("agree", "boolean"), true, JsonT::JString(h_s("yes")));
+    let multi_ab: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_ab, JsonT::JString(h_s("a")));
+    h_push_json(&multi_ab, JsonT::JString(h_s("b")));
+    h_validate("v multi ok", h_options2(h_field("tags", "multiselect"), "a", "b"), true, JsonT::JArray(multi_ab));
+    let multi_c: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_c, JsonT::JString(h_s("c")));
+    h_validate("v multi unknown", h_options2(h_field("tags", "multiselect"), "a", "b"), true, JsonT::JArray(multi_c));
+    let multi_num: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_num, JsonT::JNumber(h_s("1")));
+    h_validate("v multi number item", h_options2(h_field("tags", "multiselect"), "a", "b"), true, JsonT::JArray(multi_num));
+    h_validate("v multi text", h_options2(h_field("tags", "multiselect"), "a", "b"), true, JsonT::JString(h_s("a")));
+    h_validate("v multi required empty", h_options1(h_required(h_field("tags", "multiselect")), "a"), true, JsonT::JArray(Vec::new()));
+    let multi_a: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_a, JsonT::JString(h_s("a")));
+    h_validate("v multi min items", h_options2(h_min_items(h_field("tags", "multiselect"), 2), "a", "b"), true, JsonT::JArray(multi_a));
+    let multi_ab2: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_ab2, JsonT::JString(h_s("a")));
+    h_push_json(&multi_ab2, JsonT::JString(h_s("b")));
+    h_validate("v multi max items", h_options2(h_max_items(h_field("tags", "multiselect"), 1), "a", "b"), true, JsonT::JArray(multi_ab2));
+    let multi_any: Vec<JsonT> = Vec::new();
+    h_push_json(&multi_any, JsonT::JString(h_s("anything")));
+    h_validate("v multi custom", h_custom(h_field("tags", "multiselect")), true, JsonT::JArray(multi_any));
+    h_validate("v external type", h_field("ext", "external"), true, JsonT::JString(h_s("x")));
+    h_validate("v unknown type", h_field("weird", "mystery"), true, JsonT::JNumber(h_s("1")));
+    h_validate("v required array empty string type", h_required(h_field("name", "string")), true, JsonT::JArray(Vec::new()));
+}
+
+fn h_show_answer(label: Str, result: AlAnswerResult) -> void {
+    if !result.ok {
+        h_show(label, str_cat(h_s("err:"), result.err));
+    } else if !result.has_answer {
+        h_show(label, h_s("ok:none"));
+    } else {
+        let obj: JsonT = JsonT::JObject(json_t_clone_fields(&result.answer));
+        h_show(label, str_cat(h_s("ok:"), jsonm_to_string(&obj)));
+    };
+}
+
+fn h_fields1(f: AlFormField) -> Vec<AlFormField> {
+    let out: Vec<AlFormField> = Vec::new();
+    h_push_field(&out, f);
+    return out;
+}
+
+fn h_answer_case(
+    label: string, client: Vec<AlClient>, prompt: Vec<AlPromptFieldResult>,
+    has_fields: bool, fields: Vec<AlFormField>, supplied: Vec<Str>
+) -> void {
+    let result: AlAnswerResult =
+        al_answer_form(&client, &prompt, has_fields, &fields, &supplied);
+    let label_str: Str = h_s(label);
+    h_show_answer(label_str, result);
+    h_dump_script(label_str, client);
+}
+
+fn h_cases_answer() -> void {
+    h_answer_case("af none empty", al_client_vec(), Vec::new(), false, Vec::new(), h_strs0());
+    h_answer_case("af none supplied", al_client_vec(), Vec::new(), false, Vec::new(), h_strs1("a=1"));
+    h_answer_case("af empty fields", al_client_vec(), Vec::new(), true, Vec::new(), h_strs0());
+    h_answer_case("af malformed", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs1("abc"));
+    h_answer_case("af empty key", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs1("=v"));
+    h_answer_case("af unknown", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs1("b=v"));
+    h_answer_case("af string", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs1("a=hello"));
+    h_answer_case("af string equals", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs1("a=x=y=z"));
+    h_answer_case("af duplicate supplied", al_client_vec(), Vec::new(), true, h_fields1(h_field("a", "string")), h_strs2("a=first", "a=second"));
+    h_answer_case("af number json", al_client_vec(), Vec::new(), true, h_fields1(h_field("n", "number")), h_strs1("n=42"));
+    h_answer_case("af bool json", al_client_vec(), Vec::new(), true, h_fields1(h_field("b", "boolean")), h_strs1("b=true"));
+    h_answer_case("af multi json", al_client_vec(), Vec::new(), true, h_fields1(h_options1(h_field("t", "multiselect"), "a")), h_strs1("t=[\"a\"]"));
+    h_answer_case("af object json", al_client_vec(), Vec::new(), true, h_fields1(h_field("o", "mystery")), h_strs1("o={\"x\":1}"));
+    h_answer_case("af json error", al_client_vec(), Vec::new(), true, h_fields1(h_field("n", "number")), h_strs1("n=abc"));
+    h_answer_case("af json string for number", al_client_vec(), Vec::new(), true, h_fields1(h_field("n", "number")), h_strs1("n=\"42\""));
+    h_answer_case("af validation error", al_client_vec(), Vec::new(), true, h_fields1(h_min_length(h_field("a", "string"), 3)), h_strs1("a=ab"));
+    let ext_field: AlFormField = h_field("e", "external");
+    ext_field.has_url = true;
+    ext_field.url = h_s("https://x");
+    h_answer_case("af external supplied", al_client_vec(), Vec::new(), true, h_fields1(ext_field), h_strs1("e=yes"));
+    let client1: Vec<AlClient> = al_client_vec();
+    let load_meta1: Vec<AlUnitResult> = Vec::new();
+    let load_pool1: Vec<AlIntegration> = Vec::new();
+    let load_starts1: Vec<i64> = Vec::new();
+    let load_counts1: Vec<i64> = Vec::new();
+    let prompt1: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt1, al_prompt_field_ok(false, JsonT::JNull));
+    let ext_field2: AlFormField = h_field("e", "external");
+    ext_field2.has_url = true;
+    ext_field2.url = h_s("https://x");
+    h_answer_case("af external prompt", client1, prompt1, true, h_fields1(ext_field2), h_strs0());
+    let client2: Vec<AlClient> = al_client_vec();
+    let load_meta2: Vec<AlUnitResult> = Vec::new();
+    let load_pool2: Vec<AlIntegration> = Vec::new();
+    let load_starts2: Vec<i64> = Vec::new();
+    let load_counts2: Vec<i64> = Vec::new();
+    let prompt2: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt2, al_prompt_field_ok(true, JsonT::JBool(true)));
+    let ext_field3: AlFormField = h_field("e", "external");
+    ext_field3.has_url = true;
+    ext_field3.url = h_s("https://x");
+    h_answer_case("af external prompt value", client2, prompt2, true, h_fields1(ext_field3), h_strs0());
+    let hidden_plain: AlFormField = h_hidden(h_field("a", "string"));
+    let secret_default: JsonT = JsonT::JString(h_s("secret"));
+    let hidden_default: AlFormField =
+        al_field_set_default(hidden_plain, &secret_default);
+    h_answer_case("af hidden default", al_client_vec(), Vec::new(), true, h_fields1(hidden_default), h_strs0());
+    h_answer_case("af hidden no default", al_client_vec(), Vec::new(), true, h_fields1(h_hidden(h_field("a", "string"))), h_strs0());
+    h_answer_case("af hidden required no default", al_client_vec(), Vec::new(), true, h_fields1(h_required(h_hidden(h_field("a", "string")))), h_strs0());
+    let client3: Vec<AlClient> = al_client_vec();
+    let load_meta3: Vec<AlUnitResult> = Vec::new();
+    let load_pool3: Vec<AlIntegration> = Vec::new();
+    let load_starts3: Vec<i64> = Vec::new();
+    let load_counts3: Vec<i64> = Vec::new();
+    let prompt3: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt3, al_prompt_field_ok(false, JsonT::JNull));
+    h_answer_case("af hidden external prompts", client3, prompt3, true, h_fields1(h_hidden(h_field("e", "external"))), h_strs0());
+    let client4: Vec<AlClient> = al_client_vec();
+    let load_meta4: Vec<AlUnitResult> = Vec::new();
+    let load_pool4: Vec<AlIntegration> = Vec::new();
+    let load_starts4: Vec<i64> = Vec::new();
+    let load_counts4: Vec<i64> = Vec::new();
+    let prompt4: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt4, al_prompt_field_ok(true, JsonT::JString(h_s("typed"))));
+    h_answer_case("af prompt value", client4, prompt4, true, h_fields1(h_field("a", "string")), h_strs0());
+    let client5: Vec<AlClient> = al_client_vec();
+    let load_meta5: Vec<AlUnitResult> = Vec::new();
+    let load_pool5: Vec<AlIntegration> = Vec::new();
+    let load_starts5: Vec<i64> = Vec::new();
+    let load_counts5: Vec<i64> = Vec::new();
+    let prompt5: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt5, al_prompt_field_ok(false, JsonT::JNull));
+    h_answer_case("af prompt none optional", client5, prompt5, true, h_fields1(h_field("a", "string")), h_strs0());
+    let client6: Vec<AlClient> = al_client_vec();
+    let load_meta6: Vec<AlUnitResult> = Vec::new();
+    let load_pool6: Vec<AlIntegration> = Vec::new();
+    let load_starts6: Vec<i64> = Vec::new();
+    let load_counts6: Vec<i64> = Vec::new();
+    let prompt6: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt6, al_prompt_field_ok(false, JsonT::JNull));
+    h_answer_case("af prompt none required", client6, prompt6, true, h_fields1(h_required(h_field("a", "string"))), h_strs0());
+    let client7: Vec<AlClient> = al_client_vec();
+    let load_meta7: Vec<AlUnitResult> = Vec::new();
+    let load_pool7: Vec<AlIntegration> = Vec::new();
+    let load_starts7: Vec<i64> = Vec::new();
+    let load_counts7: Vec<i64> = Vec::new();
+    let prompt7: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt7, al_prompt_field_err(h_s("cancelled")));
+    h_answer_case("af prompt error", client7, prompt7, true, h_fields1(h_field("a", "string")), h_strs0());
+    h_answer_case("af gated inactive", al_client_vec(), Vec::new(), true, h_gated_fields(), h_strs1("mode=basic"));
+    h_answer_case("af gated inactive supplied", al_client_vec(), Vec::new(), true, h_gated_fields(), h_strs2("mode=basic", "extra=x"));
+    h_answer_case("af gated active", al_client_vec(), Vec::new(), true, h_gated_fields(), h_strs2("mode=advanced", "extra=x"));
+    let client8: Vec<AlClient> = al_client_vec();
+    let load_meta8: Vec<AlUnitResult> = Vec::new();
+    let load_pool8: Vec<AlIntegration> = Vec::new();
+    let load_starts8: Vec<i64> = Vec::new();
+    let load_counts8: Vec<i64> = Vec::new();
+    let prompt8: Vec<AlPromptFieldResult> = Vec::new();
+    h_push_prompt(&prompt8, al_prompt_field_ok(true, JsonT::JString(h_s("from-prompt"))));
+    h_answer_case("af gated active prompt", client8, prompt8, true, h_gated_fields(), h_strs1("mode=advanced"));
+    let order_fields: Vec<AlFormField> = Vec::new();
+    h_push_field(&order_fields, h_field("b", "string"));
+    h_push_field(&order_fields, h_field("a", "number"));
+    h_answer_case("af order", al_client_vec(), Vec::new(), true, order_fields, h_strs2("a=1", "b=two"));
+    let default_fields: Vec<AlFormField> = h_fields1(h_field("a", "string"));
+    let no_supplied: Vec<Str> = h_strs0();
+    h_show_answer(h_s("af default prompt"),
+        al_answer_form_default(true, &default_fields, &no_supplied));
+    h_show_answer(h_s("af default prompt none"),
+        al_answer_form_default(false, &default_fields, &no_supplied));
+}
+
+fn h_gated_fields() -> Vec<AlFormField> {
+    let out: Vec<AlFormField> = Vec::new();
+    h_push_field(&out, h_field("mode", "string"));
+    let extra: AlFormField = h_field("extra", "string");
+    let advanced: JsonT = JsonT::JString(h_s("advanced"));
+    extra.whens.push(al_when(h_s("mode"), h_s("eq"), &advanced));
+    h_push_field(&out, extra);
+    return out;
+}
+
+fn h_login_case(
+    label: string, client: Vec<AlClient>, load_meta: Vec<AlUnitResult>,
+    load_pool: Vec<AlIntegration>, load_starts: Vec<i64>,
+    load_counts: Vec<i64>, prompt: Vec<AlPromptFieldResult>,
+    input: AlLoginInput
+) -> void {
+    let result: AlUnitResult = al_login(
+        &client, &load_meta, &load_pool, &load_starts, &load_counts,
+        &prompt, &input);
+    let label_str: Str = h_s(label);
+    h_result(label_str, result);
+    h_dump_script(label_str, client);
+}
+
+fn h_cases_login_1() -> void {    h_login_case("login no target noninteractive", al_client_vec(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        h_login_input(false));
+    let client1: Vec<AlClient> = al_client_vec();
+    let load_meta1: Vec<AlUnitResult> = Vec::new();
+    let load_pool1: Vec<AlIntegration> = Vec::new();
+    let load_starts1: Vec<i64> = Vec::new();
+    let load_counts1: Vec<i64> = Vec::new();
+    let prompt1: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_err(&load_meta1, &load_pool1, &load_starts1, &load_counts1, "server down");
+    h_login_case("login load error", client1, load_meta1, load_pool1, load_starts1, load_counts1, prompt1,
+        h_target(h_login_input(true), "acme"));
+    let client2: Vec<AlClient> = al_client_vec();
+    let load_meta2: Vec<AlUnitResult> = Vec::new();
+    let load_pool2: Vec<AlIntegration> = Vec::new();
+    let load_starts2: Vec<i64> = Vec::new();
+    let load_counts2: Vec<i64> = Vec::new();
+    let prompt2: Vec<AlPromptFieldResult> = Vec::new();
+    client2[0].wellknown_queue.push(al_err(h_s("discovery boom")));
+    h_login_case("login wellknown error", client2, load_meta2, load_pool2, load_starts2, load_counts2, prompt2,
+        h_target(h_login_input(true), "https://acme.example"));
+    let client3: Vec<AlClient> = al_client_vec();
+    let load_meta3: Vec<AlUnitResult> = Vec::new();
+    let load_pool3: Vec<AlIntegration> = Vec::new();
+    let load_starts3: Vec<i64> = Vec::new();
+    let load_counts3: Vec<i64> = Vec::new();
+    let prompt3: Vec<AlPromptFieldResult> = Vec::new();
+    client3[0].wellknown_queue.push(al_ok());
+    h_load_one(&load_meta3, &load_pool3, &load_starts3, &load_counts3, h_integration("https://acme.example", "Acme"));
+    h_login_case("login wellknown no methods", client3, load_meta3, load_pool3, load_starts3, load_counts3, prompt3,
+        h_target(h_login_input(true), "https://acme.example"));
+    let client4: Vec<AlClient> = al_client_vec();
+    let load_meta4: Vec<AlUnitResult> = Vec::new();
+    let load_pool4: Vec<AlIntegration> = Vec::new();
+    let load_starts4: Vec<i64> = Vec::new();
+    let load_counts4: Vec<i64> = Vec::new();
+    let prompt4: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta4, &load_pool4, &load_starts4, &load_counts4, h_acme_key());
+    client4[0].prompt_secret_queue.push(al_str_ok(h_s("sk-123")));
+    client4[0].connect_key_queue.push(al_ok());
+    h_login_case("login key ok", client4, load_meta4, load_pool4, load_starts4, load_counts4, prompt4, h_target(h_login_input(true), "acme"));
+    let client5: Vec<AlClient> = al_client_vec();
+    let load_meta5: Vec<AlUnitResult> = Vec::new();
+    let load_pool5: Vec<AlIntegration> = Vec::new();
+    let load_starts5: Vec<i64> = Vec::new();
+    let load_counts5: Vec<i64> = Vec::new();
+    let prompt5: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta5, &load_pool5, &load_starts5, &load_counts5, h_acme_key());
+    h_login_case("login key noninteractive", client5, load_meta5, load_pool5, load_starts5, load_counts5, prompt5,
+        h_target(h_login_input(false), "acme"));
+    let client6: Vec<AlClient> = al_client_vec();
+    let load_meta6: Vec<AlUnitResult> = Vec::new();
+    let load_pool6: Vec<AlIntegration> = Vec::new();
+    let load_starts6: Vec<i64> = Vec::new();
+    let load_counts6: Vec<i64> = Vec::new();
+    let prompt6: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta6, &load_pool6, &load_starts6, &load_counts6, h_acme_key());
+    client6[0].prompt_secret_queue.push(al_str_ok(h_s("")));
+    h_login_case("login key empty", client6, load_meta6, load_pool6, load_starts6, load_counts6, prompt6,
+        h_target(h_login_input(true), "acme"));
+    let client7: Vec<AlClient> = al_client_vec();
+    let load_meta7: Vec<AlUnitResult> = Vec::new();
+    let load_pool7: Vec<AlIntegration> = Vec::new();
+    let load_starts7: Vec<i64> = Vec::new();
+    let load_counts7: Vec<i64> = Vec::new();
+    let prompt7: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta7, &load_pool7, &load_starts7, &load_counts7, h_acme_key());
+    client7[0].prompt_secret_queue.push(al_str_err(h_s("prompt cancelled")));
+    h_login_case("login key prompt error", client7, load_meta7, load_pool7, load_starts7, load_counts7, prompt7,
+        h_target(h_login_input(true), "acme"));
+    let client8: Vec<AlClient> = al_client_vec();
+    let load_meta8: Vec<AlUnitResult> = Vec::new();
+    let load_pool8: Vec<AlIntegration> = Vec::new();
+    let load_starts8: Vec<i64> = Vec::new();
+    let load_counts8: Vec<i64> = Vec::new();
+    let prompt8: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta8, &load_pool8, &load_starts8, &load_counts8, h_acme_key());
+    client8[0].prompt_secret_queue.push(al_str_ok(h_s("sk-123")));
+    client8[0].connect_key_queue.push(al_err(h_s("invalid key")));
+    h_login_case("login key connect error", client8, load_meta8, load_pool8, load_starts8, load_counts8, prompt8,
+        h_target(h_login_input(true), "acme"));}
+
+fn h_cases_login_2() -> void {
+    let client9: Vec<AlClient> = al_client_vec();
+    let load_meta9: Vec<AlUnitResult> = Vec::new();
+    let load_pool9: Vec<AlIntegration> = Vec::new();
+    let load_starts9: Vec<i64> = Vec::new();
+    let load_counts9: Vec<i64> = Vec::new();
+    let prompt9: Vec<AlPromptFieldResult> = Vec::new();
+    let labeled: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&labeled.methods, h_key_label("Paste token"));
+    h_load_one(&load_meta9, &load_pool9, &load_starts9, &load_counts9, labeled);
+    client9[0].prompt_secret_queue.push(al_str_ok(h_s("tok")));
+    client9[0].connect_key_queue.push(al_ok());
+    h_login_case("login key label", client9, load_meta9, load_pool9, load_starts9, load_counts9, prompt9,
+        h_target(h_login_input(true), "Acme"));
+    let client10: Vec<AlClient> = al_client_vec();
+    let load_meta10: Vec<AlUnitResult> = Vec::new();
+    let load_pool10: Vec<AlIntegration> = Vec::new();
+    let load_starts10: Vec<i64> = Vec::new();
+    let load_counts10: Vec<i64> = Vec::new();
+    let prompt10: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_none(&load_meta10, &load_pool10, &load_starts10, &load_counts10);
+    h_login_case("login select no choices", client10, load_meta10, load_pool10, load_starts10, load_counts10, prompt10, h_login_input(true));
+    let client11: Vec<AlClient> = al_client_vec();
+    let load_meta11: Vec<AlUnitResult> = Vec::new();
+    let load_pool11: Vec<AlIntegration> = Vec::new();
+    let load_starts11: Vec<i64> = Vec::new();
+    let load_counts11: Vec<i64> = Vec::new();
+    let prompt11: Vec<AlPromptFieldResult> = Vec::new();
+    let two_at: i64 = h_load_begin(&load_meta11, &load_pool11, &load_starts11, &load_counts11);
+    let zeta: AlIntegration = h_integration("zeta", "Zeta");
+    h_push_method(&zeta.methods, h_key());
+    h_load_push(&load_pool11, &load_counts11, two_at, zeta);
+    h_load_push(&load_pool11, &load_counts11, two_at, h_acme_key());
+    client11[0].select_integration_queue.push(al_str_ok(h_s("acme")));
+    client11[0].prompt_secret_queue.push(al_str_ok(h_s("sk")));
+    client11[0].connect_key_queue.push(al_ok());
+    h_login_case("login select integration", client11, load_meta11, load_pool11, load_starts11, load_counts11, prompt11, h_login_input(true));
+    let client12: Vec<AlClient> = al_client_vec();
+    let load_meta12: Vec<AlUnitResult> = Vec::new();
+    let load_pool12: Vec<AlIntegration> = Vec::new();
+    let load_starts12: Vec<i64> = Vec::new();
+    let load_counts12: Vec<i64> = Vec::new();
+    let prompt12: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta12, &load_pool12, &load_starts12, &load_counts12, h_acme_key());
+    client12[0].select_integration_queue.push(al_str_err(h_s("picker cancelled")));
+    h_login_case("login select error", client12, load_meta12, load_pool12, load_starts12, load_counts12, prompt12, h_login_input(true));
+    let client13: Vec<AlClient> = al_client_vec();
+    let load_meta13: Vec<AlUnitResult> = Vec::new();
+    let load_pool13: Vec<AlIntegration> = Vec::new();
+    let load_starts13: Vec<i64> = Vec::new();
+    let load_counts13: Vec<i64> = Vec::new();
+    let prompt13: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta13, &load_pool13, &load_starts13, &load_counts13, h_acme_key());
+    client13[0].select_integration_queue.push(al_str_ok(h_s("missing")));
+    h_login_case("login select missing", client13, load_meta13, load_pool13, load_starts13, load_counts13, prompt13, h_login_input(true));
+    let client14: Vec<AlClient> = al_client_vec();
+    let load_meta14: Vec<AlUnitResult> = Vec::new();
+    let load_pool14: Vec<AlIntegration> = Vec::new();
+    let load_starts14: Vec<i64> = Vec::new();
+    let load_counts14: Vec<i64> = Vec::new();
+    let prompt14: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta14, &load_pool14, &load_starts14, &load_counts14, h_multi());
+    h_login_case("login method noninteractive", client14, load_meta14, load_pool14, load_starts14, load_counts14, prompt14,
+        h_target(h_login_input(false), "acme"));
+    let client15: Vec<AlClient> = al_client_vec();
+    let load_meta15: Vec<AlUnitResult> = Vec::new();
+    let load_pool15: Vec<AlIntegration> = Vec::new();
+    let load_starts15: Vec<i64> = Vec::new();
+    let load_counts15: Vec<i64> = Vec::new();
+    let prompt15: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta15, &load_pool15, &load_starts15, &load_counts15, h_multi());
+    client15[0].select_method_queue.push(al_str_ok(h_s("key")));
+    client15[0].prompt_secret_queue.push(al_str_ok(h_s("sk")));
+    client15[0].connect_key_queue.push(al_ok());
+    h_login_case("login method select", client15, load_meta15, load_pool15, load_starts15, load_counts15, prompt15,
+        h_target(h_login_input(true), "acme"));}
+
+fn h_cases_login_3() -> void {
+    let client16: Vec<AlClient> = al_client_vec();
+    let load_meta16: Vec<AlUnitResult> = Vec::new();
+    let load_pool16: Vec<AlIntegration> = Vec::new();
+    let load_starts16: Vec<i64> = Vec::new();
+    let load_counts16: Vec<i64> = Vec::new();
+    let prompt16: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta16, &load_pool16, &load_starts16, &load_counts16, h_multi());
+    client16[0].select_method_queue.push(al_str_err(h_s("method cancelled")));
+    h_login_case("login method select error", client16, load_meta16, load_pool16, load_starts16, load_counts16, prompt16,
+        h_target(h_login_input(true), "acme"));
+    let client17: Vec<AlClient> = al_client_vec();
+    let load_meta17: Vec<AlUnitResult> = Vec::new();
+    let load_pool17: Vec<AlIntegration> = Vec::new();
+    let load_starts17: Vec<i64> = Vec::new();
+    let load_counts17: Vec<i64> = Vec::new();
+    let prompt17: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta17, &load_pool17, &load_starts17, &load_counts17, h_multi());
+    h_login_case("login method target missing", client17, load_meta17, load_pool17, load_starts17, load_counts17, prompt17,
+        h_method_target(h_target(h_login_input(true), "acme"), "nope"));
+    let client18: Vec<AlClient> = al_client_vec();
+    let load_meta18: Vec<AlUnitResult> = Vec::new();
+    let load_pool18: Vec<AlIntegration> = Vec::new();
+    let load_starts18: Vec<i64> = Vec::new();
+    let load_counts18: Vec<i64> = Vec::new();
+    let prompt18: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta18, &load_pool18, &load_starts18, &load_counts18, h_external_integration());
+    client18[0].connect_external_queue.push(al_ok());
+    h_login_case("login external ok", client18, load_meta18, load_pool18, load_starts18, load_counts18, prompt18,
+        h_target(h_login_input(false), "acme"));
+    let client19: Vec<AlClient> = al_client_vec();
+    let load_meta19: Vec<AlUnitResult> = Vec::new();
+    let load_pool19: Vec<AlIntegration> = Vec::new();
+    let load_starts19: Vec<i64> = Vec::new();
+    let load_counts19: Vec<i64> = Vec::new();
+    let prompt19: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta19, &load_pool19, &load_starts19, &load_counts19, h_external_integration());
+    client19[0].connect_external_queue.push(al_err(h_s("external failed")));
+    h_login_case("login external error", client19, load_meta19, load_pool19, load_starts19, load_counts19, prompt19,
+        h_target(h_login_input(false), "acme"));
+    let client20: Vec<AlClient> = al_client_vec();
+    let load_meta20: Vec<AlUnitResult> = Vec::new();
+    let load_pool20: Vec<AlIntegration> = Vec::new();
+    let load_starts20: Vec<i64> = Vec::new();
+    let load_counts20: Vec<i64> = Vec::new();
+    let prompt20: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta20, &load_pool20, &load_starts20, &load_counts20, h_form_method());
+    client20[0].oauth_connect_queue.push(al_attempt_ok(h_attempt("con_1")));
+    client20[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client20[0].oauth_status_queue.push(al_attempt_status_ok(al_status_complete()));
+    h_login_case("login oauth form answer", client20, load_meta20, load_pool20, load_starts20, load_counts20, prompt20,
+        h_answers(h_target(h_login_input(false), "acme"), h_strs1("region=eu")));
+    let client21: Vec<AlClient> = al_client_vec();
+    let load_meta21: Vec<AlUnitResult> = Vec::new();
+    let load_pool21: Vec<AlIntegration> = Vec::new();
+    let load_starts21: Vec<i64> = Vec::new();
+    let load_counts21: Vec<i64> = Vec::new();
+    let prompt21: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta21, &load_pool21, &load_starts21, &load_counts21, h_form_method());
+    h_login_case("login oauth form unknown answer", client21, load_meta21, load_pool21, load_starts21, load_counts21, prompt21,
+        h_answers(h_target(h_login_input(false), "acme"), h_strs1("nope=eu")));}
+
+fn h_cases_login() -> void {
+    h_cases_login_1();
+    h_cases_login_2();
+    h_cases_login_3();
+}
+
+fn h_multi() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&item.methods, h_key());
+    h_push_method(&item.methods, h_oauth("oauth-a", "Browser"));
+    h_push_method(&item.methods, h_env_method(h_strs1("ACME_KEY")));
+    return item;
+}
+
+fn h_external_integration() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&item.methods, h_external("ext", "External"));
+    return item;
+}
+
+fn h_form_method() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    let form: Vec<AlFormField> = Vec::new();
+    h_push_field(&form, h_required(h_field("region", "string")));
+    h_push_method(&item.methods, al_oauth_method(
+        h_s("oauth-a"), h_s("Browser"), true, form));
+    return item;
+}
+
+fn h_oauth_integration() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&item.methods, h_oauth("oauth-a", "Browser"));
+    return item;
+}
+
+fn h_cases_oauth_1() -> void {    let client1: Vec<AlClient> = al_client_vec();
+    let load_meta1: Vec<AlUnitResult> = Vec::new();
+    let load_pool1: Vec<AlIntegration> = Vec::new();
+    let load_starts1: Vec<i64> = Vec::new();
+    let load_counts1: Vec<i64> = Vec::new();
+    let prompt1: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta1, &load_pool1, &load_starts1, &load_counts1, h_oauth_integration());
+    client1[0].oauth_connect_queue.push(al_attempt_err(h_s("oauth down")));
+    h_login_case("oauth connect error", client1, load_meta1, load_pool1, load_starts1, load_counts1, prompt1,
+        h_target(h_login_input(true), "acme"));
+    let client2: Vec<AlClient> = al_client_vec();
+    let load_meta2: Vec<AlUnitResult> = Vec::new();
+    let load_pool2: Vec<AlIntegration> = Vec::new();
+    let load_starts2: Vec<i64> = Vec::new();
+    let load_counts2: Vec<i64> = Vec::new();
+    let prompt2: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta2, &load_pool2, &load_starts2, &load_counts2, h_oauth_integration());
+    let noticed: AlAttempt = h_attempt("con_2");
+    noticed.has_notice = true;
+    noticed.notice = h_s("Heads up");
+    client2[0].oauth_connect_queue.push(al_attempt_ok(noticed));
+    client2[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client2[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client2[0].oauth_status_queue.push(al_attempt_status_ok(al_status_complete()));
+    h_login_case("oauth auto complete", client2, load_meta2, load_pool2, load_starts2, load_counts2, prompt2,
+        h_target(h_login_input(true), "acme"));
+    let client3: Vec<AlClient> = al_client_vec();
+    let load_meta3: Vec<AlUnitResult> = Vec::new();
+    let load_pool3: Vec<AlIntegration> = Vec::new();
+    let load_starts3: Vec<i64> = Vec::new();
+    let load_counts3: Vec<i64> = Vec::new();
+    let prompt3: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta3, &load_pool3, &load_starts3, &load_counts3, h_oauth_integration());
+    client3[0].oauth_connect_queue.push(al_attempt_ok(h_attempt("con_3")));
+    client3[0].oauth_status_queue.push(
+        al_attempt_status_ok(al_status_failed(h_s("denied"))));
+    h_login_case("oauth auto failed", client3, load_meta3, load_pool3, load_starts3, load_counts3, prompt3,
+        h_target(h_login_input(false), "acme"));
+    let client4: Vec<AlClient> = al_client_vec();
+    let load_meta4: Vec<AlUnitResult> = Vec::new();
+    let load_pool4: Vec<AlIntegration> = Vec::new();
+    let load_starts4: Vec<i64> = Vec::new();
+    let load_counts4: Vec<i64> = Vec::new();
+    let prompt4: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta4, &load_pool4, &load_starts4, &load_counts4, h_oauth_integration());
+    client4[0].oauth_connect_queue.push(al_attempt_ok(h_attempt("con_4")));
+    client4[0].oauth_status_queue.push(al_attempt_status_ok(al_status_expired()));
+    h_login_case("oauth auto expired", client4, load_meta4, load_pool4, load_starts4, load_counts4, prompt4,
+        h_target(h_login_input(false), "acme"));
+    let client5: Vec<AlClient> = al_client_vec();
+    let load_meta5: Vec<AlUnitResult> = Vec::new();
+    let load_pool5: Vec<AlIntegration> = Vec::new();
+    let load_starts5: Vec<i64> = Vec::new();
+    let load_counts5: Vec<i64> = Vec::new();
+    let prompt5: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta5, &load_pool5, &load_starts5, &load_counts5, h_oauth_integration());
+    client5[0].oauth_connect_queue.push(al_attempt_ok(h_attempt("con_5")));
+    client5[0].oauth_status_queue.push(al_attempt_status_err(h_s("status boom")));
+    h_login_case("oauth auto status error", client5, load_meta5, load_pool5, load_starts5, load_counts5, prompt5,
+        h_target(h_login_input(false), "acme"));
+    let client6: Vec<AlClient> = al_client_vec();
+    let load_meta6: Vec<AlUnitResult> = Vec::new();
+    let load_pool6: Vec<AlIntegration> = Vec::new();
+    let load_starts6: Vec<i64> = Vec::new();
+    let load_counts6: Vec<i64> = Vec::new();
+    let prompt6: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta6, &load_pool6, &load_starts6, &load_counts6, h_oauth_integration());
+    client6[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_6", "code", false)));
+    client6[0].prompt_code_queue.push(al_str_ok(h_s("code-1")));
+    client6[0].oauth_complete_queue.push(al_ok());
+    h_login_case("oauth code ok", client6, load_meta6, load_pool6, load_starts6, load_counts6, prompt6, h_target(h_login_input(true), "acme"));}
+
+fn h_cases_oauth_2() -> void {
+    let client7: Vec<AlClient> = al_client_vec();
+    let load_meta7: Vec<AlUnitResult> = Vec::new();
+    let load_pool7: Vec<AlIntegration> = Vec::new();
+    let load_starts7: Vec<i64> = Vec::new();
+    let load_counts7: Vec<i64> = Vec::new();
+    let prompt7: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta7, &load_pool7, &load_starts7, &load_counts7, h_oauth_integration());
+    client7[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_7", "code", false)));
+    h_login_case("oauth code noninteractive", client7, load_meta7, load_pool7, load_starts7, load_counts7, prompt7,
+        h_target(h_login_input(false), "acme"));
+    let client8: Vec<AlClient> = al_client_vec();
+    let load_meta8: Vec<AlUnitResult> = Vec::new();
+    let load_pool8: Vec<AlIntegration> = Vec::new();
+    let load_starts8: Vec<i64> = Vec::new();
+    let load_counts8: Vec<i64> = Vec::new();
+    let prompt8: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta8, &load_pool8, &load_starts8, &load_counts8, h_oauth_integration());
+    client8[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_8", "code", false)));
+    client8[0].prompt_code_queue.push(al_str_ok(h_s("")));
+    h_login_case("oauth code empty", client8, load_meta8, load_pool8, load_starts8, load_counts8, prompt8,
+        h_target(h_login_input(true), "acme"));
+    let client9: Vec<AlClient> = al_client_vec();
+    let load_meta9: Vec<AlUnitResult> = Vec::new();
+    let load_pool9: Vec<AlIntegration> = Vec::new();
+    let load_starts9: Vec<i64> = Vec::new();
+    let load_counts9: Vec<i64> = Vec::new();
+    let prompt9: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta9, &load_pool9, &load_starts9, &load_counts9, h_oauth_integration());
+    client9[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_9", "code", false)));
+    client9[0].prompt_code_queue.push(al_str_err(h_s("code cancelled")));
+    h_login_case("oauth code prompt error", client9, load_meta9, load_pool9, load_starts9, load_counts9, prompt9,
+        h_target(h_login_input(true), "acme"));
+    let client10: Vec<AlClient> = al_client_vec();
+    let load_meta10: Vec<AlUnitResult> = Vec::new();
+    let load_pool10: Vec<AlIntegration> = Vec::new();
+    let load_starts10: Vec<i64> = Vec::new();
+    let load_counts10: Vec<i64> = Vec::new();
+    let prompt10: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta10, &load_pool10, &load_starts10, &load_counts10, h_oauth_integration());
+    client10[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_10", "code", false)));
+    client10[0].prompt_code_queue.push(al_str_ok(h_s("bad")));
+    client10[0].oauth_complete_queue.push(al_err(h_s("wrong code")));
+    h_login_case("oauth code complete error", client10, load_meta10, load_pool10, load_starts10, load_counts10, prompt10,
+        h_target(h_login_input(true), "acme"));
+    let client11: Vec<AlClient> = al_client_vec();
+    let load_meta11: Vec<AlUnitResult> = Vec::new();
+    let load_pool11: Vec<AlIntegration> = Vec::new();
+    let load_starts11: Vec<i64> = Vec::new();
+    let load_counts11: Vec<i64> = Vec::new();
+    let prompt11: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta11, &load_pool11, &load_starts11, &load_counts11, h_oauth_integration());
+    client11[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_11", "auto", true)));
+    client11[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client11[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client11[0].oauth_status_queue.push(al_attempt_status_ok(al_status_complete()));
+    client11[0].prompt_code_queue.push(al_str_ok(h_s("https://cb.example/?code=x")));
+    client11[0].oauth_complete_queue.push(al_ok());
+    h_login_case("oauth paste ok", client11, load_meta11, load_pool11, load_starts11, load_counts11, prompt11, h_target(h_login_input(true), "acme"));
+    let client12: Vec<AlClient> = al_client_vec();
+    let load_meta12: Vec<AlUnitResult> = Vec::new();
+    let load_pool12: Vec<AlIntegration> = Vec::new();
+    let load_starts12: Vec<i64> = Vec::new();
+    let load_counts12: Vec<i64> = Vec::new();
+    let prompt12: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta12, &load_pool12, &load_starts12, &load_counts12, h_oauth_integration());
+    client12[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_12", "auto", true)));
+    client12[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client12[0].oauth_status_queue.push(al_attempt_status_ok(al_status_complete()));
+    client12[0].prompt_code_queue.push(al_str_ok(h_s("junk")));
+    client12[0].oauth_complete_queue.push(al_err(h_s("bad paste")));
+    h_login_case("oauth paste error then complete", client12, load_meta12, load_pool12, load_starts12, load_counts12, prompt12,
+        h_target(h_login_input(true), "acme"));}
+
+fn h_cases_oauth_3() -> void {
+    let client13: Vec<AlClient> = al_client_vec();
+    let load_meta13: Vec<AlUnitResult> = Vec::new();
+    let load_pool13: Vec<AlIntegration> = Vec::new();
+    let load_starts13: Vec<i64> = Vec::new();
+    let load_counts13: Vec<i64> = Vec::new();
+    let prompt13: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta13, &load_pool13, &load_starts13, &load_counts13, h_oauth_integration());
+    client13[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_13", "auto", true)));
+    client13[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client13[0].prompt_code_queue.push(al_str_ok(h_s("")));
+    h_login_case("oauth paste empty", client13, load_meta13, load_pool13, load_starts13, load_counts13, prompt13,
+        h_target(h_login_input(true), "acme"));
+    let client14: Vec<AlClient> = al_client_vec();
+    let load_meta14: Vec<AlUnitResult> = Vec::new();
+    let load_pool14: Vec<AlIntegration> = Vec::new();
+    let load_starts14: Vec<i64> = Vec::new();
+    let load_counts14: Vec<i64> = Vec::new();
+    let prompt14: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta14, &load_pool14, &load_starts14, &load_counts14, h_oauth_integration());
+    client14[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_14", "auto", true)));
+    client14[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client14[0].oauth_status_queue.push(al_attempt_status_ok(al_status_complete()));
+    h_login_case("oauth paste noninteractive", client14, load_meta14, load_pool14, load_starts14, load_counts14, prompt14,
+        h_target(h_login_input(false), "acme"));
+    let client15: Vec<AlClient> = al_client_vec();
+    let load_meta15: Vec<AlUnitResult> = Vec::new();
+    let load_pool15: Vec<AlIntegration> = Vec::new();
+    let load_starts15: Vec<i64> = Vec::new();
+    let load_counts15: Vec<i64> = Vec::new();
+    let prompt15: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta15, &load_pool15, &load_starts15, &load_counts15, h_oauth_integration());
+    client15[0].oauth_connect_queue.push(
+        al_attempt_ok(h_attempt_mode("con_15", "auto", true)));
+    client15[0].oauth_status_queue.push(al_attempt_status_ok(al_status_pending()));
+    client15[0].oauth_status_queue.push(
+        al_attempt_status_ok(al_status_failed(h_s("nope"))));
+    client15[0].prompt_code_queue.push(al_str_ok(h_s("https://cb.example")));
+    client15[0].oauth_complete_queue.push(al_ok());
+    h_login_case("oauth paste then failed", client15, load_meta15, load_pool15, load_starts15, load_counts15, prompt15,
+        h_target(h_login_input(true), "acme"));}
+
+fn h_cases_oauth() -> void {
+    h_cases_oauth_1();
+    h_cases_oauth_2();
+    h_cases_oauth_3();
+}
+
+fn h_command_integration() -> AlIntegration {
+    let item: AlIntegration = h_integration("acme", "Acme");
+    h_push_method(&item.methods, h_command("cmd", "Run it", h_strs1("auth")));
+    return item;
+}
+
+fn h_cases_command_1() -> void {    let client1: Vec<AlClient> = al_client_vec();
+    let load_meta1: Vec<AlUnitResult> = Vec::new();
+    let load_pool1: Vec<AlIntegration> = Vec::new();
+    let load_starts1: Vec<i64> = Vec::new();
+    let load_counts1: Vec<i64> = Vec::new();
+    let prompt1: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta1, &load_pool1, &load_starts1, &load_counts1, h_command_integration());
+    client1[0].command_connect_queue.push(
+        al_command_attempt_err(h_s("spawn failed")));
+    h_login_case("command connect error", client1, load_meta1, load_pool1, load_starts1, load_counts1, prompt1,
+        h_target(h_login_input(false), "acme"));
+    let client2: Vec<AlClient> = al_client_vec();
+    let load_meta2: Vec<AlUnitResult> = Vec::new();
+    let load_pool2: Vec<AlIntegration> = Vec::new();
+    let load_starts2: Vec<i64> = Vec::new();
+    let load_counts2: Vec<i64> = Vec::new();
+    let prompt2: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta2, &load_pool2, &load_starts2, &load_counts2, h_command_integration());
+    client2[0].command_connect_queue.push(
+        al_command_attempt_ok(al_command_attempt(h_s("cmd_1"))));
+    client2[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(true, h_s("starting\n"))));
+    client2[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(true, h_s("starting\nworking...\npartial"))));
+    client2[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(true, h_s("starting\nworking...\ndone\n"))));
+    client2[0].command_status_queue.push(
+        al_command_status_ok(al_command_complete()));
+    h_login_case("command ok messages", client2, load_meta2, load_pool2, load_starts2, load_counts2, prompt2,
+        h_target(h_login_input(false), "acme"));
+    let client3: Vec<AlClient> = al_client_vec();
+    let load_meta3: Vec<AlUnitResult> = Vec::new();
+    let load_pool3: Vec<AlIntegration> = Vec::new();
+    let load_starts3: Vec<i64> = Vec::new();
+    let load_counts3: Vec<i64> = Vec::new();
+    let prompt3: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta3, &load_pool3, &load_starts3, &load_counts3, h_command_integration());
+    client3[0].command_connect_queue.push(
+        al_command_attempt_ok(al_command_attempt(h_s("cmd_2"))));
+    client3[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(false, h_s(""))));
+    client3[0].command_status_queue.push(al_command_status_ok(
+        al_command_failed(h_s("exit 1"))));
+    h_login_case("command failed", client3, load_meta3, load_pool3, load_starts3, load_counts3, prompt3,
+        h_target(h_login_input(false), "acme"));}
+
+fn h_cases_command_2() -> void {
+    let client4: Vec<AlClient> = al_client_vec();
+    let load_meta4: Vec<AlUnitResult> = Vec::new();
+    let load_pool4: Vec<AlIntegration> = Vec::new();
+    let load_starts4: Vec<i64> = Vec::new();
+    let load_counts4: Vec<i64> = Vec::new();
+    let prompt4: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta4, &load_pool4, &load_starts4, &load_counts4, h_command_integration());
+    client4[0].command_connect_queue.push(
+        al_command_attempt_ok(al_command_attempt(h_s("cmd_3"))));
+    client4[0].command_status_queue.push(
+        al_command_status_ok(al_command_expired()));
+    h_login_case("command expired", client4, load_meta4, load_pool4, load_starts4, load_counts4, prompt4,
+        h_target(h_login_input(false), "acme"));
+    let client5: Vec<AlClient> = al_client_vec();
+    let load_meta5: Vec<AlUnitResult> = Vec::new();
+    let load_pool5: Vec<AlIntegration> = Vec::new();
+    let load_starts5: Vec<i64> = Vec::new();
+    let load_counts5: Vec<i64> = Vec::new();
+    let prompt5: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta5, &load_pool5, &load_starts5, &load_counts5, h_command_integration());
+    client5[0].command_connect_queue.push(
+        al_command_attempt_ok(al_command_attempt(h_s("cmd_4"))));
+    client5[0].command_status_queue.push(
+        al_command_status_err(h_s("status lost")));
+    h_login_case("command status error", client5, load_meta5, load_pool5, load_starts5, load_counts5, prompt5,
+        h_target(h_login_input(false), "acme"));
+    let client6: Vec<AlClient> = al_client_vec();
+    let load_meta6: Vec<AlUnitResult> = Vec::new();
+    let load_pool6: Vec<AlIntegration> = Vec::new();
+    let load_starts6: Vec<i64> = Vec::new();
+    let load_counts6: Vec<i64> = Vec::new();
+    let prompt6: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta6, &load_pool6, &load_starts6, &load_counts6, h_command_integration());
+    client6[0].command_connect_queue.push(
+        al_command_attempt_ok(al_command_attempt(h_s("cmd_5"))));
+    client6[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(true, h_s("\n\n"))));
+    client6[0].command_status_queue.push(al_command_status_ok(
+        al_command_pending(true, h_s("  spaced  \n"))));
+    client6[0].command_status_queue.push(
+        al_command_status_ok(al_command_complete()));
+    h_login_case("command blank lines", client6, load_meta6, load_pool6, load_starts6, load_counts6, prompt6,
+        h_target(h_login_input(false), "acme"));}
+
+fn h_cases_command() -> void {
+    h_cases_command_1();
+    h_cases_command_2();
+}
+
+fn h_account_integrations() -> Vec<AlIntegration> {
+    let out: Vec<AlIntegration> = Vec::new();
+    let acme: AlIntegration = h_integration("acme", "Acme");
+    acme.connections.push(h_cred("cred_1", "Main"));
+    acme.connections.push(h_cred("cred_2", "Work"));
+    h_push_integration(&out, acme);
+    let beta: AlIntegration = h_integration("beta", "Beta");
+    beta.connections.push(h_env_conn("BETA_KEY"));
+    h_push_integration(&out, beta);
+    h_push_integration(&out, h_integration("gamma", "Gamma"));
+    return out;
+}
+
+fn h_load_account(
+    load_meta: &Vec<AlUnitResult>, load_pool: &Vec<AlIntegration>,
+    load_starts: &Vec<i64>, load_counts: &Vec<i64>
+) -> void {
+    let at: i64 = h_load_begin(load_meta, load_pool, load_starts, load_counts);
+    let acme: AlIntegration = h_integration("acme", "Acme");
+    acme.connections.push(h_cred("cred_1", "Main"));
+    acme.connections.push(h_cred("cred_2", "Work"));
+    h_load_push(load_pool, load_counts, at, acme);
+    let beta: AlIntegration = h_integration("beta", "Beta");
+    beta.connections.push(h_env_conn("BETA_KEY"));
+    h_load_push(load_pool, load_counts, at, beta);
+    h_load_push(load_pool, load_counts, at, h_integration("gamma", "Gamma"));
+}
+
+fn h_logout_case(
+    label: string, client: Vec<AlClient>, load_meta: Vec<AlUnitResult>,
+    load_pool: Vec<AlIntegration>, load_starts: Vec<i64>,
+    load_counts: Vec<i64>, input: AlAccountInput
+) -> void {
+    let result: AlUnitResult = al_logout(
+        &client, &load_meta, &load_pool, &load_starts, &load_counts,
+        &input);
+    let label_str: Str = h_s(label);
+    h_result(label_str, result);
+    h_dump_script(label_str, client);
+}
+
+fn h_switch_case(
+    label: string, client: Vec<AlClient>, load_meta: Vec<AlUnitResult>,
+    load_pool: Vec<AlIntegration>, load_starts: Vec<i64>,
+    load_counts: Vec<i64>, input: AlAccountInput
+) -> void {
+    let result: AlUnitResult = al_switch(
+        &client, &load_meta, &load_pool, &load_starts, &load_counts,
+        &input);
+    let label_str: Str = h_s(label);
+    h_result(label_str, result);
+    h_dump_script(label_str, client);
+}
+
+fn h_cases_account_1() -> void {    h_logout_case("logout no target noninteractive", al_client_vec(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        h_account_input(false));
+    h_logout_case("logout no credential noninteractive", al_client_vec(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        h_account_target(h_account_input(false), "acme"));
+    let client1: Vec<AlClient> = al_client_vec();
+    let load_meta1: Vec<AlUnitResult> = Vec::new();
+    let load_pool1: Vec<AlIntegration> = Vec::new();
+    let load_starts1: Vec<i64> = Vec::new();
+    let load_counts1: Vec<i64> = Vec::new();
+    let prompt1: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_err(&load_meta1, &load_pool1, &load_starts1, &load_counts1, "load boom");
+    h_logout_case("logout load error", client1, load_meta1, load_pool1, load_starts1, load_counts1,
+        h_credential_target(
+            h_account_target(h_account_input(false), "acme"), "cred_1"));
+    let client2: Vec<AlClient> = al_client_vec();
+    let load_meta2: Vec<AlUnitResult> = Vec::new();
+    let load_pool2: Vec<AlIntegration> = Vec::new();
+    let load_starts2: Vec<i64> = Vec::new();
+    let load_counts2: Vec<i64> = Vec::new();
+    let prompt2: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta2, &load_pool2, &load_starts2, &load_counts2);
+    client2[0].remove_queue.push(al_ok());
+    h_logout_case("logout by id", client2, load_meta2, load_pool2, load_starts2, load_counts2,
+        h_credential_target(
+            h_account_target(h_account_input(false), "acme"), "cred_2"));
+    let client3: Vec<AlClient> = al_client_vec();
+    let load_meta3: Vec<AlUnitResult> = Vec::new();
+    let load_pool3: Vec<AlIntegration> = Vec::new();
+    let load_starts3: Vec<i64> = Vec::new();
+    let load_counts3: Vec<i64> = Vec::new();
+    let prompt3: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta3, &load_pool3, &load_starts3, &load_counts3);
+    client3[0].activate_queue.push(al_ok());
+    h_switch_case("switch by label", client3, load_meta3, load_pool3, load_starts3, load_counts3,
+        h_credential_target(
+            h_account_target(h_account_input(false), "Acme"), "work"));
+    let client4: Vec<AlClient> = al_client_vec();
+    let load_meta4: Vec<AlUnitResult> = Vec::new();
+    let load_pool4: Vec<AlIntegration> = Vec::new();
+    let load_starts4: Vec<i64> = Vec::new();
+    let load_counts4: Vec<i64> = Vec::new();
+    let prompt4: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta4, &load_pool4, &load_starts4, &load_counts4);
+    client4[0].remove_queue.push(al_err(h_s("remove failed")));
+    h_logout_case("logout perform error", client4, load_meta4, load_pool4, load_starts4, load_counts4,
+        h_credential_target(
+            h_account_target(h_account_input(false), "acme"), "cred_1"));
+    let client5: Vec<AlClient> = al_client_vec();
+    let load_meta5: Vec<AlUnitResult> = Vec::new();
+    let load_pool5: Vec<AlIntegration> = Vec::new();
+    let load_starts5: Vec<i64> = Vec::new();
+    let load_counts5: Vec<i64> = Vec::new();
+    let prompt5: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta5, &load_pool5, &load_starts5, &load_counts5);
+    h_logout_case("logout env only", client5, load_meta5, load_pool5, load_starts5, load_counts5,
+        h_credential_target(
+            h_account_target(h_account_input(false), "beta"), "x"));}
+
+fn h_cases_account_2() -> void {
+    let client6: Vec<AlClient> = al_client_vec();
+    let load_meta6: Vec<AlUnitResult> = Vec::new();
+    let load_pool6: Vec<AlIntegration> = Vec::new();
+    let load_starts6: Vec<i64> = Vec::new();
+    let load_counts6: Vec<i64> = Vec::new();
+    let prompt6: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta6, &load_pool6, &load_starts6, &load_counts6);
+    h_switch_case("switch env only", client6, load_meta6, load_pool6, load_starts6, load_counts6,
+        h_credential_target(
+            h_account_target(h_account_input(false), "beta"), "x"));
+    let client7: Vec<AlClient> = al_client_vec();
+    let load_meta7: Vec<AlUnitResult> = Vec::new();
+    let load_pool7: Vec<AlIntegration> = Vec::new();
+    let load_starts7: Vec<i64> = Vec::new();
+    let load_counts7: Vec<i64> = Vec::new();
+    let prompt7: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta7, &load_pool7, &load_starts7, &load_counts7);
+    h_logout_case("logout no credentials", client7, load_meta7, load_pool7, load_starts7, load_counts7,
+        h_credential_target(
+            h_account_target(h_account_input(false), "gamma"), "x"));
+    let client8: Vec<AlClient> = al_client_vec();
+    let load_meta8: Vec<AlUnitResult> = Vec::new();
+    let load_pool8: Vec<AlIntegration> = Vec::new();
+    let load_starts8: Vec<i64> = Vec::new();
+    let load_counts8: Vec<i64> = Vec::new();
+    let prompt8: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta8, &load_pool8, &load_starts8, &load_counts8);
+    h_logout_case("logout credential missing", client8, load_meta8, load_pool8, load_starts8, load_counts8,
+        h_credential_target(
+            h_account_target(h_account_input(false), "acme"), "nope"));
+    let client9: Vec<AlClient> = al_client_vec();
+    let load_meta9: Vec<AlUnitResult> = Vec::new();
+    let load_pool9: Vec<AlIntegration> = Vec::new();
+    let load_starts9: Vec<i64> = Vec::new();
+    let load_counts9: Vec<i64> = Vec::new();
+    let prompt9: Vec<AlPromptFieldResult> = Vec::new();
+    let amb: AlIntegration = h_integration("acme", "Acme");
+    amb.connections.push(h_cred("cred_1", "Same"));
+    amb.connections.push(h_cred("cred_2", "same"));
+    h_load_one(&load_meta9, &load_pool9, &load_starts9, &load_counts9, amb);
+    h_logout_case("logout credential ambiguous", client9, load_meta9, load_pool9, load_starts9, load_counts9,
+        h_credential_target(
+            h_account_target(h_account_input(false), "acme"), "SAME"));
+    let client10: Vec<AlClient> = al_client_vec();
+    let load_meta10: Vec<AlUnitResult> = Vec::new();
+    let load_pool10: Vec<AlIntegration> = Vec::new();
+    let load_starts10: Vec<i64> = Vec::new();
+    let load_counts10: Vec<i64> = Vec::new();
+    let prompt10: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta10, &load_pool10, &load_starts10, &load_counts10);
+    h_logout_case("logout select integration", client10, load_meta10, load_pool10, load_starts10, load_counts10, h_account_input(true));}
+
+fn h_cases_account_3() -> void {
+    let client11: Vec<AlClient> = al_client_vec();
+    let load_meta11: Vec<AlUnitResult> = Vec::new();
+    let load_pool11: Vec<AlIntegration> = Vec::new();
+    let load_starts11: Vec<i64> = Vec::new();
+    let load_counts11: Vec<i64> = Vec::new();
+    let prompt11: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_one(&load_meta11, &load_pool11, &load_starts11, &load_counts11, h_integration("gamma", "Gamma"));
+    h_logout_case("logout no stored", client11, load_meta11, load_pool11, load_starts11, load_counts11, h_account_input(true));
+    let client12: Vec<AlClient> = al_client_vec();
+    let load_meta12: Vec<AlUnitResult> = Vec::new();
+    let load_pool12: Vec<AlIntegration> = Vec::new();
+    let load_starts12: Vec<i64> = Vec::new();
+    let load_counts12: Vec<i64> = Vec::new();
+    let prompt12: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta12, &load_pool12, &load_starts12, &load_counts12);
+    h_logout_case("logout select credential", client12, load_meta12, load_pool12, load_starts12, load_counts12,
+        h_account_target(h_account_input(true), "acme"));
+    let client13: Vec<AlClient> = al_client_vec();
+    let load_meta13: Vec<AlUnitResult> = Vec::new();
+    let load_pool13: Vec<AlIntegration> = Vec::new();
+    let load_starts13: Vec<i64> = Vec::new();
+    let load_counts13: Vec<i64> = Vec::new();
+    let prompt13: Vec<AlPromptFieldResult> = Vec::new();
+    h_load_account(&load_meta13, &load_pool13, &load_starts13, &load_counts13);
+    h_switch_case("switch select credential", client13, load_meta13, load_pool13, load_starts13, load_counts13,
+        h_account_target(h_account_input(true), "acme"));
+    let items: Vec<AlIntegration> = h_account_integrations();
+    let credentials: Vec<AlPair> = al_credential_connections(&items[0]);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(credentials) {
+        parts.push(str_cat(
+            str_cat(credentials[i].key, h_s("=")), credentials[i].value));
+        i = i + 1;
+    }
+    h_show(h_s("credential_connections"), al_join(&parts, h_s(";")));
+    let env_names: Vec<Str> = al_env_connection_names(&items[1]);
+    h_show(h_s("env_connection_names"), al_join(&env_names, h_s(",")));
+    h_index_id_result(h_s("choose_account target"), &items,
+        al_choose_account_integration(&items, true, h_s("beta")));
+    h_index_id_result(h_s("choose_account none"), &items,
+        al_choose_account_integration(&items, false, h_s("")));}
+
+fn h_cases_account() -> void {
+    h_cases_account_1();
+    h_cases_account_2();
+    h_cases_account_3();
+}
+
+fn h_export_entries() -> Vec<CrEntry> {
+    let out: Vec<CrEntry> = Vec::new();
+    h_push_entry(&out, CrEntry {
+        id: h_s("cred_1"),
+        integration_id: h_s("acme"),
+        label: h_s("Main"),
+        active: true,
+        value: cr_key_value(h_s("sk-1"), false, Vec::new()),
+    });
+    let metadata: Vec<JsonTField> = Vec::new();
+    h_push_json_field(&metadata, JsonTField {
+        key: h_s("region"), value: JsonT::JString(h_s("eu")),
+    });
+    h_push_entry(&out, CrEntry {
+        id: h_s("cred_2"),
+        integration_id: h_s("beta"),
+        label: h_s("Work"),
+        active: false,
+        value: cr_oauth_value(
+            h_s("oauth-a"), h_s("r"), h_s("a"), 123, true, metadata),
+    });
+    h_push_entry(&out, CrEntry {
+        id: h_s("cred_3"),
+        integration_id: h_s("acme"),
+        label: h_s("Second"),
+        active: false,
+        value: cr_external_value(h_s("ext"), false, Vec::new()),
+    });
+    return out;
+}
+
+fn h_show_export(label: string, result: AlExportResult) -> void {
+    let label_str: Str = h_s(label);
+    if !result.ok {
+        h_show(label_str, str_cat(h_s("err:"), result.err));
+        return;
+    };
+    let warning: Str = h_s("-");
+    if result.has_warning { warning = result.warning; };
+    h_show(label_str, str_cat(h_s("warning:"), warning));
+    let lines: Vec<Str> = al_split_on_char(result.text, 10);
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_show(str_cat(label_str, h_s(" text")), lines[i]);
+        i = i + 1;
+    }
+}
+
+fn h_cases_export() -> void {
+    h_show(h_s("export_warning"), al_export_warning());
+    h_show(h_s("import_no_input_error"), al_import_no_input_error());
+    let integrations: Vec<AlIntegration> = h_account_integrations();
+    let entries: Vec<CrEntry> = h_export_entries();
+    h_show_export("export tty", al_export_output(
+        true, &integrations, false, h_s(""), &entries));
+    h_show_export("export no tty", al_export_output(
+        false, &integrations, false, h_s(""), &entries));
+    h_show_export("export target", al_export_output(
+        false, &integrations, true, h_s("Acme"), &entries));
+    h_show_export("export target missing", al_export_output(
+        true, &integrations, true, h_s("nope"), &entries));
+    let empty_entries: Vec<CrEntry> = Vec::new();
+    h_show_export("export empty", al_export_output(
+        true, &integrations, false, h_s(""), &empty_entries));
+}
+
+fn h_dump_store(label: Str, store: &CrStore) -> void {
+    let idx: Vec<i64> = cr_all_idx(store);
+    let i: i64 = 0;
+    while i < len(idx) {
+        let entry: CrEntry = store.rows[idx[i]].entry;
+        let active: Str = h_s("0");
+        if entry.active { active = h_s("1"); };
+        let value_json: JsonT = cr_value_to_json(&entry.value);
+        h_show(str_cat(label, h_s(" store")), str_cat(
+            str_cat(
+                str_cat(
+                    str_cat(str_cat(entry.id, h_s("|")), entry.integration_id),
+                    str_cat(h_s("|"), entry.label)),
+                str_cat(h_s("|"), active)),
+            str_cat(h_s("|"), jsonm_to_string(&value_json))));
+        i = i + 1;
+    }
+}
+
+fn h_import_case(label: string, store: CrStore, text: string) -> void {
+    let result: AlImportResult = al_import_text(store, h_s(text));
+    let label_str: Str = h_s(label);
+    if result.ok {
+        h_show(label_str, str_cat(h_s("ok:"), result.summary));
+    } else {
+        h_show(label_str, str_cat(h_s("err:"), result.err));
+    };
+    h_dump_store(label_str, &result.store);
+}
+
+fn h_cases_import() -> void {
+    h_import_case("import invalid", cr_create_store(), "not json");
+    h_import_case("import not array", cr_create_store(), "{}");
+    h_import_case("import empty", cr_create_store(), "[]");
+    h_import_case("import bad entry", cr_create_store(), "[42]");
+    h_import_case("import missing label", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"k\"}}]");
+    h_import_case("import bad active", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"L\",\"active\":\"yes\",\"value\":{\"type\":\"key\",\"key\":\"k\"}}]");
+    h_import_case("import bad value", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"L\",\"active\":true,\"value\":{\"type\":\"mystery\"}}]");
+    h_import_case("import one", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Main\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk\"}}]");
+    h_import_case("import inactive", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Main\",\"active\":false,\"value\":{\"type\":\"key\",\"key\":\"sk\"}}]");
+    h_import_case("import two same integration", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Main\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk1\"}},{\"id\":\"c2\",\"integrationID\":\"acme\",\"label\":\"Second\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk2\"}}]");
+    h_import_case("import duplicate in file", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Main\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk1\"}},{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Copy\",\"active\":false,\"value\":{\"type\":\"key\",\"key\":\"sk2\"}}]");
+    let store1: CrStore = cr_create_store();
+    let created1: CrCreateResult = cr_create(
+        store1, Some(h_s("c1")), Some(h_s("Existing")), Some(true),
+        h_s("acme"), cr_key_value(h_s("old"), false, Vec::new()));
+    h_import_case("import skip existing", created1.store,
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Main\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"new\"}},{\"id\":\"c2\",\"integrationID\":\"acme\",\"label\":\"Second\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk2\"}},{\"id\":\"c3\",\"integrationID\":\"beta\",\"label\":\"Beta\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk3\"}}]");
+    let store2: CrStore = cr_create_store();
+    let created2: CrCreateResult = cr_create(
+        store2, Some(h_s("c9")), Some(h_s("Existing")), Some(false),
+        h_s("acme"), cr_key_value(h_s("old"), false, Vec::new()));
+    h_import_case("import active not adopted", created2.store,
+        "[{\"id\":\"c2\",\"integrationID\":\"acme\",\"label\":\"Second\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk2\"}}]");
+    h_import_case("import oauth external", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"OAuth\",\"active\":true,\"value\":{\"type\":\"oauth\",\"methodID\":\"oauth-a\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":999}},{\"id\":\"c2\",\"integrationID\":\"beta\",\"label\":\"Ext\",\"active\":false,\"value\":{\"type\":\"external\",\"methodID\":\"ext\",\"metadata\":{\"k\":1}}}]");
+    h_import_case("import legacy configuration", cr_create_store(),
+        "[{\"id\":\"c1\",\"integrationID\":\"acme\",\"label\":\"Legacy\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk\",\"configuration\":{\"region\":\"eu\"}}}]");
+}
+
+fn main() -> i64 {
+    h_cases_methods();
+    h_cases_resolve();
+    h_cases_choices();
+    h_cases_active();
+    h_cases_validators();
+    h_cases_pattern();
+    h_cases_validate();
+    h_cases_answer();
+    h_cases_login();
+    h_cases_oauth();
+    h_cases_command();
+    h_cases_account();
+    h_cases_export();
+    h_cases_import();
+    return 0;
+}

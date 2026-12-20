@@ -3812,3 +3812,67 @@ stack limits at a different depth than OCaml.
 mime_to_modality has no direct differential cases; it is
 exercised indirectly through the unsupported_media matrix
 (text/zip/image/audio/video/pdf and capability/API gates).
+## G209. Injected client modeled as scripted host holders (AE2, auth_login)
+
+The original client record of callbacks (load_integrations,
+wellknown_add, connect key/external/oauth/command, status
+polling, cancel finalizers, select integration/method,
+prompt secret/code/field, sleep, remove/activate perform)
+becomes a scripted host: an AlClient holder with one result
+queue per callback plus events/calls logs appended in call
+order, a flat load pool with start/count ranges for
+load_integrations results, and a prompt-field result queue.
+Popping an empty queue yields Error "unscripted <callback>",
+which the differential oracle's mock produces identically;
+sleep is recorded, not performed, and logout/switch perform
+is the remove/activate queue respectively. Real server,
+browser, terminal prompt and timing behavior are not
+modeled; the flow state machines, event order, spinner
+messages, cancel finalizers and sleep points match
+differentially. Holders are passed as &Vec<...> because
+by-value Vec parameters do not propagate push/field
+mutation to the caller in this frontend.
+
+## G210. Index-returning resolution and shared aggregates (AE2, auth_login)
+
+resolve_integration / resolve_method / choose_method /
+choose_account_integration return the index into the
+caller's list instead of a copy of the aggregate, and
+connect_methods / sort_integrations return index lists in
+the original order (stable sorts). Integrations, methods
+and form fields are shared, not deep copied, between the
+scripted host and the flow; the original values are
+immutable and the port never mutates them. Deep-copying
+the 33-field form_field aggregate exceeds the fn-size
+limit (G9).
+
+## G211. Json.t values ride as JSON text in form fields (AE2, auth_login)
+
+A when condition's Json.t value and a field's default
+Json.t are stored as Json.to_string text
+(AlWhen.value_text / AlFormField.default_text, set via
+al_when / al_field_set_default) and re-parsed at use, as
+is the answer_form field value (AlFieldValueResult).
+Carrying JsonT inside these aggregates inlines a deep
+copy at every construction/push site over the fn-size
+limit (G9; the config crate's text-storage pattern,
+G62). The print/parse round trip is exact for
+parser-produced values; a hand-built object with
+duplicate keys would dedup on re-parse. minimum/maximum
+are f64 bit patterns (u64) because f64 cannot live in
+aggregates, and Json.as_float / Float.is_integer /
+Printf "%g" reuse form_elicitation's fe_* helpers reached
+through the credential import.
+
+## G212. Import active-selection fixup over cr_create (AE2, auth_login)
+
+cr_create with Some(true) does not move the active
+selection when the integration already has an active
+entry (verified directly against the credential crate:
+creating c1 then c2, both Some(true), leaves c1 active
+and c2 inactive), while the original Credential.create
+activates the new entry and deactivates the others.
+al_import_text therefore restores the selection directly
+on the returned store after an activating create; the
+observable entry set, active flags, summary and skip
+semantics match the original differentially.

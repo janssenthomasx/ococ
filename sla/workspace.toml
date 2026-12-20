@@ -192,4 +192,5 @@ members = [
   "skill_builtins",
   "session_search",
   "media_lowering",
+  "auth_login",
 ]

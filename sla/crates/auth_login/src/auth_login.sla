@@ -1,0 +1,3504 @@
+// Auth_login -- SLA port of lib/auth_login.ml (auth login /
+// logout / switch / export / import flow logic, mirroring
+// opencode). Behavior-equivalent: same method/integration
+// resolution and ambiguity errors, same login choice ordering
+// and categories, same form field activity / validation
+// messages (including the JS pattern subset matcher), same
+// --answer parsing errors, same login/oauth/command/account
+// state machines (event order, spinner messages, cancel
+// finalizers, sleep points), same export warning/pretty JSON
+// and import skip/activate/summary semantics.
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str; string list -> Vec<Str>;
+//     (string * string) list -> Vec<AlPair>; answer
+//     ((string * Json.t) list) -> Vec<JsonTField>; Json.t ->
+//     JsonT (json crate). Auth_models.connection/status ->
+//     AuthConnection/AuthStatus (auth_models crate);
+//     Credential.entry/store -> CrEntry/CrStore (credential
+//     crate), whose create/all/entry codec this port reuses.
+//   - form_field option fields are has_<field> + <field>
+//     pairs; minimum/maximum are f64 bit patterns (u64,
+//     al_float_bits) because f64 cannot live in aggregates.
+//     Json.as_float / Float.is_integer / Printf "%g" reuse
+//     form_elicitation's fe_float_bits / fe_is_integer /
+//     fe_g6 (exact float_of_string grammar), reached through
+//     the credential import; Json.equal and the pattern
+//     matcher are local helpers (the json crate is not
+//     modified).
+//   - method_ variants -> AlMethod { kind: 0=key, 1=oauth,
+//     2=command, 3=external, 4=env, ... }; attempt_status /
+//     command_status / event variants -> kind-tagged structs
+//     (see constructors). (t, string) result -> ok/err
+//     structs; resolve_* / choose_method /
+//     choose_account_integration return the index into the
+//     caller's list instead of a copy of the aggregate, and
+//     connect_methods / sort_integrations return index lists
+//     in the original order (stable sorts).
+//   - The injected client record (callbacks) becomes a
+//     scripted host: three Vec holders (client, load,
+//     queue per callback plus events/calls logs the host
+//     appends to in call order (GAPS G209). Popping an empty
+//     queue yields Error "unscripted <callback>", which the
+//     differential oracle's mock produces identically.
+//     answer_form's prompt_field comes from the same holder;
+//     al_answer_form_default keeps the original default
+//     prompt (Error "interactive prompt required").
+//   - Integrations/methods/fields are shared, not deep
+//     copied, between the scripted host and the flow (the
+//     original values are immutable and the port never
+//     mutates them; deep-copying the 33-field form_field
+//     aggregate exceeds the fn-size limit, G9). For the
+//     same reason a when condition's Json.t value and a
+//     field's default Json.t ride as Json.to_string text
+//     (AlWhen.value_text / AlFormField.default_text, set
+//     via al_when / al_field_set_default) and are re-parsed
+//     at use; the round trip is exact for parser-produced
+//     values (a hand-built object with duplicate keys
+//     would dedup on re-parse).
+//   - logout/switch's perform callback is the holder's
+//     remove/activate queue respectively.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../auth_models/src/auth_models.sla";
+@import "../../credential/src/credential.sla";
+
+fn al_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn al_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn al_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn al_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn al_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn al_int_str(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn al_float_bits(x: f64) -> u64 {
+    return f64_to_bits(x);
+}
+
+fn al_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn al_lower(s: Str) -> Str {
+    let out: Str = al_s("");
+    let i: i64 = 0;
+    while i < al_len(s) {
+        let c: i64 = al_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out = str_cat(out, al_byte_str(c + 32));
+        } else {
+            out = str_cat(out, al_byte_str(c));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.compare: lexicographic on bytes.
+fn al_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = al_len(a);
+    if al_len(b) < n { n = al_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = al_byte(a, i) - al_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    if al_len(a) < al_len(b) { return -1; };
+    if al_len(a) > al_len(b) { return 1; };
+    return 0;
+}
+
+fn al_starts_with(text: Str, prefix: Str) -> bool {
+    if al_len(text) < al_len(prefix) { return false; };
+    return al_eq(al_sub(text, 0, al_len(prefix)), prefix);
+}
+
+fn al_contains_byte(s: Str, c: i64) -> bool {
+    let i: i64 = 0;
+    while i < al_len(s) {
+        if al_byte(s, i) == c { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_index_of(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    while i < al_len(s) {
+        if al_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn al_rindex_of(s: Str, c: i64) -> i64 {
+    let i: i64 = al_len(s) - 1;
+    while i >= 0 {
+        if al_byte(s, i) == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+// String.split_on_char: always at least one piece.
+fn al_split_on_char(s: Str, c: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < al_len(s) {
+        if al_byte(s, i) == c {
+            out.push(al_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(al_sub(s, start, al_len(s) - start));
+    return out;
+}
+
+// String.trim: space, form feed, newline, carriage return, tab.
+fn al_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn al_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    while lo < al_len(s) && al_trim_byte(al_byte(s, lo)) { lo = lo + 1; };
+    let hi: i64 = al_len(s);
+    while hi > lo && al_trim_byte(al_byte(s, hi - 1)) { hi = hi - 1; };
+    return al_sub(s, lo, hi - lo);
+}
+
+fn al_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = al_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct AlPair {
+    key: Str,
+    value: Str,
+}
+
+fn al_pair(key: Str, value: Str) -> AlPair {
+    return AlPair { key: key, value: value };
+}
+
+// List.assoc_opt over AlPair: index or -1 (first match).
+fn al_pair_find(pairs: &Vec<AlPair>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if al_eq(pairs[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn al_str_mem(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if al_eq(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct AlUnitResult {
+    ok: bool,
+    err: Str,
+}
+
+fn al_ok() -> AlUnitResult {
+    return AlUnitResult { ok: true, err: al_s("") };
+}
+
+fn al_err(msg: Str) -> AlUnitResult {
+    return AlUnitResult { ok: false, err: msg };
+}
+
+struct AlStrResult {
+    ok: bool,
+    err: Str,
+    value: Str,
+}
+
+fn al_str_ok(value: Str) -> AlStrResult {
+    return AlStrResult { ok: true, err: al_s(""), value: value };
+}
+
+fn al_str_err(msg: Str) -> AlStrResult {
+    return AlStrResult { ok: false, err: msg, value: al_s("") };
+}
+
+struct AlIndexResult {
+    ok: bool,
+    err: Str,
+    index: i64,
+}
+
+fn al_index_ok(index: i64) -> AlIndexResult {
+    return AlIndexResult { ok: true, err: al_s(""), index: index };
+}
+
+fn al_index_err(msg: Str) -> AlIndexResult {
+    return AlIndexResult { ok: false, err: msg, index: -1 };
+}
+
+// Json.equal (lib/json.ml): numbers compare by float value
+// when both parse, objects by length + per-key lookup.
+fn al_json_equal(a: &JsonT, b: &JsonT) -> bool {
+    return match a {
+        JsonT::JNull => {
+            match b {
+                JsonT::JNull => { true },
+                _ => { false }
+            }
+        },
+        JsonT::JBool(x) => {
+            match b {
+                JsonT::JBool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        JsonT::JNumber(x) => {
+            match b {
+                JsonT::JNumber(y) => {
+                    let xb: Option<u64> = fe_parse_f64_bits(x);
+                    let yb: Option<u64> = fe_parse_f64_bits(y);
+                    match xb {
+                        Some(xbits) => {
+                            match yb {
+                                Some(ybits) => {
+                                    f64_from_bits(xbits) == f64_from_bits(ybits)
+                                },
+                                None => { al_eq(x, y) }
+                            }
+                        },
+                        None => { al_eq(x, y) }
+                    }
+                },
+                _ => { false }
+            }
+        },
+        JsonT::JString(x) => {
+            match b {
+                JsonT::JString(y) => { al_eq(x, y) },
+                _ => { false }
+            }
+        },
+        JsonT::JArray(xs) => {
+            match b {
+                JsonT::JArray(ys) => {
+                    if len(xs) != len(ys) {
+                        false
+                    } else {
+                        let same: bool = true;
+                        let i: i64 = 0;
+                        while i < len(xs) && same {
+                            if !al_json_equal(&xs[i], &ys[i]) { same = false; };
+                            i = i + 1;
+                        }
+                        same
+                    }
+                },
+                _ => { false }
+            }
+        },
+        JsonT::JObject(xs) => {
+            match b {
+                JsonT::JObject(ys) => {
+                    if len(xs) != len(ys) {
+                        false
+                    } else {
+                        let same: bool = true;
+                        let i: i64 = 0;
+                        while i < len(xs) && same {
+                            let j: i64 = json_find_index(xs[i].key, &ys);
+                            if j < 0 {
+                                same = false;
+                            } else if !al_json_equal(&xs[i].value, &ys[j].value) {
+                                same = false;
+                            };
+                            i = i + 1;
+                        }
+                        same
+                    }
+                },
+                _ => { false }
+            }
+        }
+    };
+}
+
+// ---- Integration methods (Integration.Method) ----
+
+struct AlWhen {
+    key: Str,
+    op: Str,
+    value_text: Str,
+}
+
+fn al_when(key: Str, op: Str, value: &JsonT) -> AlWhen {
+    return AlWhen {
+        key: key,
+        op: op,
+        value_text: jsonm_to_string(value),
+    };
+}
+
+struct AlFormField {
+    key: Str,
+    field_type: Str,
+    has_title: bool,
+    title: Str,
+    has_description: bool,
+    description: Str,
+    required: bool,
+    hidden: bool,
+    whens: Vec<AlWhen>,
+    has_format: bool,
+    format: Str,
+    has_min_length: bool,
+    min_length: i64,
+    has_max_length: bool,
+    max_length: i64,
+    has_pattern: bool,
+    pattern: Str,
+    has_minimum: bool,
+    minimum_bits: u64,
+    has_maximum: bool,
+    maximum_bits: u64,
+    has_min_items: bool,
+    min_items: i64,
+    has_max_items: bool,
+    max_items: i64,
+    options: Vec<AlPair>,
+    option_descriptions: Vec<AlPair>,
+    has_placeholder: bool,
+    placeholder: Str,
+    custom: bool,
+    has_default: bool,
+    default_text: Str,
+    has_url: bool,
+    url: Str,
+}
+
+// form_field constructor with the original defaults; callers
+// set the remaining fields on the returned value.
+fn al_form_field(key: Str, field_type: Str) -> AlFormField {
+    return AlFormField {
+        key: key,
+        field_type: field_type,
+        has_title: false,
+        title: al_s(""),
+        has_description: false,
+        description: al_s(""),
+        required: false,
+        hidden: false,
+        whens: Vec::new(),
+        has_format: false,
+        format: al_s(""),
+        has_min_length: false,
+        min_length: 0,
+        has_max_length: false,
+        max_length: 0,
+        has_pattern: false,
+        pattern: al_s(""),
+        has_minimum: false,
+        minimum_bits: 0,
+        has_maximum: false,
+        maximum_bits: 0,
+        has_min_items: false,
+        min_items: 0,
+        has_max_items: false,
+        max_items: 0,
+        options: Vec::new(),
+        option_descriptions: Vec::new(),
+        has_placeholder: false,
+        placeholder: al_s(""),
+        custom: false,
+        has_default: false,
+        default_text: al_s(""),
+        has_url: false,
+        url: al_s(""),
+    };
+}
+
+fn al_field_set_default(field: AlFormField, value: &JsonT) -> AlFormField {
+    field.has_default = true;
+    field.default_text = jsonm_to_string(value);
+    return field;
+}
+
+// kind: 0=key, 1=oauth, 2=command, 3=external, 4=env.
+struct AlMethod {
+    kind: i64,
+    has_label: bool,
+    label: Str,
+    id: Str,
+    has_form: bool,
+    form: Vec<AlFormField>,
+    command: Vec<Str>,
+}
+
+fn al_blank_method(kind: i64) -> AlMethod {
+    return AlMethod {
+        kind: kind,
+        has_label: false,
+        label: al_s(""),
+        id: al_s(""),
+        has_form: false,
+        form: Vec::new(),
+        command: Vec::new(),
+    };
+}
+
+fn al_key_method(has_label: bool, label: Str, has_form: bool, form: Vec<AlFormField>) -> AlMethod {
+    let m: AlMethod = al_blank_method(0);
+    m.has_label = has_label;
+    m.label = label;
+    m.has_form = has_form;
+    m.form = form;
+    return m;
+}
+
+fn al_oauth_method(id: Str, label: Str, has_form: bool, form: Vec<AlFormField>) -> AlMethod {
+    let m: AlMethod = al_blank_method(1);
+    m.id = id;
+    m.has_label = true;
+    m.label = label;
+    m.has_form = has_form;
+    m.form = form;
+    return m;
+}
+
+fn al_command_method(id: Str, label: Str, command: Vec<Str>) -> AlMethod {
+    let m: AlMethod = al_blank_method(2);
+    m.id = id;
+    m.has_label = true;
+    m.label = label;
+    m.command = command;
+    return m;
+}
+
+fn al_external_method(id: Str, label: Str, has_form: bool, form: Vec<AlFormField>) -> AlMethod {
+    let m: AlMethod = al_blank_method(3);
+    m.id = id;
+    m.has_label = true;
+    m.label = label;
+    m.has_form = has_form;
+    m.form = form;
+    return m;
+}
+
+fn al_env_method(names: Vec<Str>) -> AlMethod {
+    let m: AlMethod = al_blank_method(4);
+    m.command = names;
+    return m;
+}
+
+struct AlIntegration {
+    id: Str,
+    name: Str,
+    has_metadata_source: bool,
+    metadata_source: Str,
+    methods: Vec<AlMethod>,
+    connections: Vec<AuthConnection>,
+    has_experimental_status: bool,
+    experimental_status: AuthStatus,
+}
+
+fn al_blank_status() -> AuthStatus {
+    return AuthStatus { message: al_s(""), url: None };
+}
+
+fn al_integration(id: Str, name: Str) -> AlIntegration {
+    return AlIntegration {
+        id: id,
+        name: name,
+        has_metadata_source: false,
+        metadata_source: al_s(""),
+        methods: Vec::new(),
+        connections: Vec::new(),
+        has_experimental_status: false,
+        experimental_status: al_blank_status(),
+    };
+}
+
+fn al_method_id(m: &AlMethod) -> Str {
+    if m.kind == 0 { return al_s("key"); };
+    if m.kind == 4 { return al_s("env"); };
+    return m.id;
+}
+
+fn al_method_label(integration: &AlIntegration, m: &AlMethod) -> Str {
+    if m.kind == 0 {
+        if m.has_label { return m.label; };
+        return str_cat(
+            str_cat(al_s("Enter your "), integration.name),
+            al_s(" API key"));
+    };
+    if m.kind == 4 { return al_s("env"); };
+    return m.label;
+}
+
+// method_form: has_form/form of the method (command/env: none).
+fn al_method_has_form(m: &AlMethod) -> bool {
+    if m.kind == 2 || m.kind == 4 { return false; };
+    return m.has_form;
+}
+
+fn al_identity_indices(n: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(i);
+        i = i + 1;
+    }
+    return out;
+}
+
+// shared.ts connectMethods: drop env, key methods sort last
+// (stable). Returns indices into integration.methods.
+fn al_connect_methods(integration: &AlIntegration) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integration.methods) {
+        if integration.methods[i].kind != 4 { idx.push(i); };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let cur_rank: i64 = 0;
+        if integration.methods[cur].kind == 0 { cur_rank = 1; };
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            let rank: i64 = 0;
+            if integration.methods[idx[b]].kind == 0 { rank = 1; };
+            if rank > cur_rank {
+                idx[b + 1] = idx[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        idx[b + 1] = cur;
+        a = a + 1;
+    }
+    return idx;
+}
+
+fn al_go_rank(integration: &AlIntegration) -> i64 {
+    if al_eq(integration.id, al_s("opencode-go")) { return 0; };
+    return 1;
+}
+
+// shared.ts loadIntegrations order: opencode-go first, stable.
+// Returns indices into integrations.
+fn al_sort_integrations_in(
+    integrations: &Vec<AlIntegration>, start: i64, count: i64
+) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let s0: i64 = 0;
+    while s0 < count {
+        idx.push(start + s0);
+        s0 = s0 + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let cur_rank: i64 = al_go_rank(&integrations[cur]);
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if al_go_rank(&integrations[idx[b]]) > cur_rank {
+                idx[b + 1] = idx[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        idx[b + 1] = cur;
+        a = a + 1;
+    }
+    return idx;
+}
+
+fn al_sort_integrations(integrations: &Vec<AlIntegration>) -> Vec<i64> {
+    return al_sort_integrations_in(integrations, 0, len(integrations));
+}
+
+fn al_strip_trailing_slashes(text: Str) -> Str {
+    let n: i64 = al_len(text);
+    while n > 0 && al_byte(text, n - 1) == 47 { n = n - 1; };
+    return al_sub(text, 0, n);
+}
+
+// shared.ts resolveIntegration over an index view; the result
+// index is into integrations.
+fn al_resolve_integration_in(
+    integrations: &Vec<AlIntegration>, order: &Vec<i64>, target: Str
+) -> AlIndexResult {
+    let normalized: Str = al_strip_trailing_slashes(target);
+    let i: i64 = 0;
+    while i < len(order) {
+        if al_eq(integrations[order[i]].id, normalized) {
+            return al_index_ok(order[i]);
+        };
+        i = i + 1;
+    }
+    let matches: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(order) {
+        if al_eq(al_lower(integrations[order[j]].name), al_lower(normalized)) {
+            matches.push(order[j]);
+        };
+        j = j + 1;
+    }
+    if len(matches) == 1 { return al_index_ok(matches[0]); };
+    if len(matches) == 0 {
+        return al_index_err(str_cat(al_s("Integration not found: "), target));
+    };
+    let ids: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(matches) {
+        ids.push(integrations[matches[k]].id);
+        k = k + 1;
+    }
+    return al_index_err(str_cat(
+        str_cat(
+            str_cat(al_s("Integration name \""), target),
+            al_s("\" is ambiguous: ")),
+        al_join(&ids, al_s(", "))));
+}
+
+fn al_resolve_integration(
+    integrations: &Vec<AlIntegration>, target: Str
+) -> AlIndexResult {
+    let order: Vec<i64> = al_identity_indices(len(integrations));
+    return al_resolve_integration_in(integrations, &order, target);
+}
+
+fn al_method_matches(m: &AlMethod, target: Str, normalized: Str) -> bool {
+    if m.kind == 0 {
+        if al_eq(normalized, al_s("key")) { return true; };
+        if m.has_label { return al_eq(al_lower(m.label), normalized); };
+        return false;
+    };
+    if m.kind == 4 { return false; };
+    if al_eq(m.id, target) { return true; };
+    return al_eq(al_lower(m.label), normalized);
+}
+
+// shared.ts resolveMethod over an index view of methods; the
+// result index is into methods.
+fn al_resolve_method_in(
+    methods: &Vec<AlMethod>, order: &Vec<i64>, target: Str
+) -> AlIndexResult {
+    let normalized: Str = al_lower(target);
+    let matches: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        if al_method_matches(&methods[order[i]], target, normalized) {
+            matches.push(order[i]);
+        };
+        i = i + 1;
+    }
+    if len(matches) == 1 { return al_index_ok(matches[0]); };
+    if len(matches) == 0 {
+        let ids: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(order) {
+            ids.push(al_method_id(&methods[order[j]]));
+            j = j + 1;
+        }
+        let available: Str = al_join(&ids, al_s(", "));
+        let suffix: Str = al_s("");
+        if al_len(available) > 0 {
+            suffix = str_cat(al_s(". Available: "), available);
+        };
+        return al_index_err(str_cat(
+            str_cat(al_s("Authentication method not found: "), target),
+            suffix));
+    };
+    return al_index_err(str_cat(
+        str_cat(al_s("Authentication method \""), target),
+        al_s("\" is ambiguous")));
+}
+
+fn al_resolve_method(methods: &Vec<AlMethod>, target: Str) -> AlIndexResult {
+    let order: Vec<i64> = al_identity_indices(len(methods));
+    return al_resolve_method_in(methods, &order, target);
+}
+
+// login.ts loginChoices.
+fn al_integration_priority(id: Str) -> i64 {
+    if al_eq(id, al_s("opencode-go")) { return 0; };
+    if al_eq(id, al_s("opencode")) { return 1; };
+    if al_eq(id, al_s("google-ai-plan")) { return 2; };
+    if al_eq(id, al_s("openai")) { return 3; };
+    if al_eq(id, al_s("anthropic")) { return 4; };
+    if al_eq(id, al_s("claude-agent")) { return 5; };
+    if al_eq(id, al_s("github-copilot")) { return 6; };
+    if al_eq(id, al_s("google")) { return 7; };
+    return 8;
+}
+
+fn al_is_priority(id: Str) -> bool {
+    return al_integration_priority(id) < 8;
+}
+
+struct AlChoice {
+    value: Str,
+    label: Str,
+    category: Str,
+    connected: bool,
+}
+
+fn al_mcp_rank(integration: &AlIntegration) -> i64 {
+    if integration.has_metadata_source
+        && al_eq(integration.metadata_source, al_s("mcp")) {
+        return 0;
+    };
+    return 1;
+}
+
+fn al_choice_compare(
+    integrations: &Vec<AlIntegration>, a: i64, b: i64
+) -> i64 {
+    let d: i64 = al_mcp_rank(&integrations[a]) - al_mcp_rank(&integrations[b]);
+    if d != 0 { return d; };
+    let p: i64 = al_integration_priority(integrations[a].id)
+        - al_integration_priority(integrations[b].id);
+    if p != 0 { return p; };
+    let n: i64 = al_str_compare(integrations[a].name, integrations[b].name);
+    if n != 0 { return n; };
+    return al_str_compare(integrations[a].id, integrations[b].id);
+}
+
+fn al_has_credential_connection(integration: &AlIntegration) -> bool {
+    let i: i64 = 0;
+    while i < len(integration.connections) {
+        let is_cred: bool = match integration.connections[i] {
+            AuthConnection::Credential(_) => { true },
+            AuthConnection::Env(_) => { false }
+        };
+        if is_cred { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_login_choices_in(
+    integrations: &Vec<AlIntegration>, order: &Vec<i64>
+) -> Vec<AlChoice> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        let at: i64 = order[i];
+        let methods: Vec<i64> = al_connect_methods(&integrations[at]);
+        if len(methods) > 0 {
+            if !al_eq(integrations[at].id, al_s("opencode-go"))
+                || al_has_credential_connection(&integrations[at]) {
+                idx.push(at);
+            };
+        };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if al_choice_compare(integrations, cur, idx[b]) < 0 {
+                idx[b + 1] = idx[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        idx[b + 1] = cur;
+        a = a + 1;
+    }
+    let out: Vec<AlChoice> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        let item: i64 = idx[k];
+        let category: Str = al_s("Services");
+        if al_mcp_rank(&integrations[item]) == 0 {
+            category = al_s("MCP");
+        } else if al_is_priority(integrations[item].id) {
+            category = al_s("Popular");
+        };
+        out.push(AlChoice {
+            value: integrations[item].id,
+            label: integrations[item].name,
+            category: category,
+            connected: len(integrations[item].connections) > 0,
+        });
+        k = k + 1;
+    }
+    return out;
+}
+
+fn al_login_choices(integrations: &Vec<AlIntegration>) -> Vec<AlChoice> {
+    let order: Vec<i64> = al_identity_indices(len(integrations));
+    return al_login_choices_in(integrations, &order);
+}
+
+// ---- Form answers (auth/form.ts answerForm) ----
+
+fn al_answer_find(answer: &Vec<JsonTField>, key: Str) -> i64 {
+    return json_find_index(key, answer);
+}
+
+fn al_when_matches(value: &JsonT, expected: &JsonT) -> bool {
+    return match value {
+        JsonT::JArray(items) => {
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(items) && !found {
+                let hit: bool = match items[i] {
+                    JsonT::JString(text) => {
+                        match expected {
+                            JsonT::JString(want) => { al_eq(text, want) },
+                            JsonT::JNumber(want) => { al_eq(text, want) },
+                            JsonT::JBool(want) => {
+                                if want {
+                                    al_eq(text, al_s("true"))
+                                } else {
+                                    al_eq(text, al_s("false"))
+                                }
+                            },
+                            _ => { al_json_equal(&items[i], expected) }
+                        }
+                    },
+                    _ => { al_json_equal(&items[i], expected) }
+                };
+                if hit { found = true; };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { al_json_equal(value, expected) }
+    };
+}
+
+fn al_field_active_rev(
+    field: &AlFormField, answer: &Vec<JsonTField>, rev: bool
+) -> bool {
+    if al_eq(field.field_type, al_s("external")) { return true; };
+    if len(field.whens) == 0 { return true; };
+    let i: i64 = 0;
+    while i < len(field.whens) {
+        // The answer_form loop passes its reversed accumulator,
+        // so assoc sees the most recent answer first.
+        let at: i64 = -1;
+        if rev {
+            let j: i64 = len(answer) - 1;
+            while j >= 0 && at < 0 {
+                if al_eq(answer[j].key, field.whens[i].key) { at = j; };
+                j = j - 1;
+            }
+        } else {
+            at = al_answer_find(answer, field.whens[i].key);
+        };
+        if at < 0 { return false; };
+        let expected: Option<JsonT> =
+            jsonm_parse(field.whens[i].value_text);
+        let matches: bool = match expected {
+            Some(want) => { al_when_matches(&answer[at].value, &want) },
+            None => { false }
+        };
+        let holds: bool = matches;
+        if !al_eq(field.whens[i].op, al_s("eq")) { holds = !matches; };
+        if !holds { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn al_field_active(field: &AlFormField, answer: &Vec<JsonTField>) -> bool {
+    return al_field_active_rev(field, answer, false);
+}
+
+fn al_is_url(text: Str) -> bool {
+    let http: Str = al_s("http://");
+    let https: Str = al_s("https://");
+    if al_len(text) > al_len(http)
+        && al_eq(al_sub(text, 0, al_len(http)), http) {
+        return true;
+    };
+    if al_len(text) > al_len(https)
+        && al_eq(al_sub(text, 0, al_len(https)), https) {
+        return true;
+    };
+    return false;
+}
+
+fn al_valid_email(text: Str) -> bool {
+    let parts: Vec<Str> = al_split_on_char(text, 64);
+    if len(parts) != 2 { return false; };
+    if al_len(parts[0]) == 0 { return false; };
+    let domain_parts: Vec<Str> = al_split_on_char(parts[1], 46);
+    if len(domain_parts) < 2 { return false; };
+    return !al_contains_byte(text, 32);
+}
+
+fn al_digit_at(text: Str, i: i64) -> bool {
+    let c: i64 = al_byte(text, i);
+    return c >= 48 && c <= 57;
+}
+
+fn al_int_of_sub(text: Str, start: i64, n: i64) -> i64 {
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        value = value * 10 + (al_byte(text, start + i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn al_valid_date(text: Str) -> bool {
+    if al_len(text) != 10 { return false; };
+    if al_byte(text, 4) != 45 || al_byte(text, 7) != 45 { return false; };
+    let digits_ok: bool = al_digit_at(text, 0) && al_digit_at(text, 1)
+        && al_digit_at(text, 2) && al_digit_at(text, 3)
+        && al_digit_at(text, 5) && al_digit_at(text, 6)
+        && al_digit_at(text, 8) && al_digit_at(text, 9);
+    if !digits_ok { return false; };
+    let year: i64 = al_int_of_sub(text, 0, 4);
+    let month: i64 = al_int_of_sub(text, 5, 2);
+    let day: i64 = al_int_of_sub(text, 8, 2);
+    let leap: bool = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days: i64 = 0;
+    if month == 1 || month == 3 || month == 5 || month == 7
+        || month == 8 || month == 10 || month == 12 {
+        days = 31;
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        days = 30;
+    } else if month == 2 {
+        if leap { days = 29; } else { days = 28; };
+    };
+    return month >= 1 && month <= 12 && day >= 1 && day <= days;
+}
+
+// JS pattern subset matcher (form_pattern_match in the
+// original): ^ $ . * + ? {n} {n,} {n,m} [...] [^...] (?:...)
+// (...) | \d \D \w \W \s \S \n \r \t and escaped literals.
+// Returns -1 for a pattern outside the subset, else 1/0 for
+// match/no-match (JS RegExp.test is unanchored).
+struct AlPatRange {
+    lo: i64,
+    hi: i64,
+}
+
+// kind: 0=char class, 1=anchor start, 2=anchor end, 3=group.
+// For kind 0, ranges + negated decide; class_kind refines the
+// escape classes: 0=ranges, 1=\d, 2=\D, 3=\w, 4=\W, 5=\s,
+// 6=\S, 7=any-but-newline (.).
+struct AlPatNode {
+    kind: i64,
+    class_kind: i64,
+    negated: bool,
+    ranges: Vec<AlPatRange>,
+    alts: Vec<AlPatSeq>,
+}
+
+struct AlPatItem {
+    node: AlPatNode,
+    lo: i64,
+    hi: i64,
+}
+
+struct AlPatSeq {
+    items: Vec<AlPatItem>,
+}
+
+fn al_pat_blank_node(kind: i64) -> AlPatNode {
+    return AlPatNode {
+        kind: kind,
+        class_kind: 0,
+        negated: false,
+        ranges: Vec::new(),
+        alts: Vec::new(),
+    };
+}
+
+fn al_pat_char_node(c: i64) -> AlPatNode {
+    let node: AlPatNode = al_pat_blank_node(0);
+    node.ranges.push(AlPatRange { lo: c, hi: c });
+    return node;
+}
+
+struct AlPatParser {
+    pattern: Str,
+    pos: i64,
+    fail: bool,
+}
+
+struct AlPatAltResult {
+    p: AlPatParser,
+    alts: Vec<AlPatSeq>,
+}
+
+struct AlPatSeqResult {
+    p: AlPatParser,
+    seq: AlPatSeq,
+}
+
+struct AlPatAtomResult {
+    p: AlPatParser,
+    node: AlPatNode,
+}
+
+struct AlPatQuantResult {
+    p: AlPatParser,
+    lo: i64,
+    hi: i64,
+}
+
+struct AlPatClassCharResult {
+    p: AlPatParser,
+    c: i64,
+}
+
+fn al_pat_peek(p: &AlPatParser) -> i64 {
+    if p.pos >= al_len(p.pattern) { return -1; };
+    return al_byte(p.pattern, p.pos);
+}
+
+fn al_pat_class_char(p: AlPatParser) -> AlPatClassCharResult {
+    if p.pos >= al_len(p.pattern) {
+        p.fail = true;
+        return AlPatClassCharResult { p: p, c: 0 };
+    };
+    let c: i64 = al_byte(p.pattern, p.pos);
+    p.pos = p.pos + 1;
+    if c == 92 && p.pos < al_len(p.pattern) {
+        let escaped: i64 = al_byte(p.pattern, p.pos);
+        p.pos = p.pos + 1;
+        if escaped == 110 { return AlPatClassCharResult { p: p, c: 10 }; };
+        if escaped == 114 { return AlPatClassCharResult { p: p, c: 13 }; };
+        if escaped == 116 { return AlPatClassCharResult { p: p, c: 9 }; };
+        return AlPatClassCharResult { p: p, c: escaped };
+    };
+    return AlPatClassCharResult { p: p, c: c };
+}
+
+fn al_pat_parse_alt(p: AlPatParser) -> AlPatAltResult {
+    let first: AlPatSeqResult = al_pat_parse_seq(p);
+    p = first.p;
+    if al_pat_peek(&p) == 124 {
+        p.pos = p.pos + 1;
+        let rest: AlPatAltResult = al_pat_parse_alt(p);
+        let alts: Vec<AlPatSeq> = Vec::new();
+        alts.push(first.seq);
+        let i: i64 = 0;
+        while i < len(rest.alts) {
+            alts.push(rest.alts[i]);
+            i = i + 1;
+        }
+        return AlPatAltResult { p: rest.p, alts: alts };
+    };
+    let alts: Vec<AlPatSeq> = Vec::new();
+    alts.push(first.seq);
+    return AlPatAltResult { p: p, alts: alts };
+}
+
+fn al_pat_parse_seq(p: AlPatParser) -> AlPatSeqResult {
+    let c: i64 = al_pat_peek(&p);
+    if c < 0 || c == 124 || c == 41 {
+        return AlPatSeqResult { p: p, seq: AlPatSeq { items: Vec::new() } };
+    };
+    let atom: AlPatAtomResult = al_pat_parse_atom(p);
+    let quant: AlPatQuantResult = al_pat_parse_quantifier(atom.p);
+    let rest: AlPatSeqResult = al_pat_parse_seq(quant.p);
+    let items: Vec<AlPatItem> = Vec::new();
+    items.push(AlPatItem { node: atom.node, lo: quant.lo, hi: quant.hi });
+    let i: i64 = 0;
+    while i < len(rest.seq.items) {
+        items.push(rest.seq.items[i]);
+        i = i + 1;
+    }
+    return AlPatSeqResult { p: rest.p, seq: AlPatSeq { items: items } };
+}
+
+fn al_pat_max() -> i64 {
+    // OCaml max_int on 64-bit.
+    return 4611686018427387903;
+}
+
+fn al_pat_read_int(p: AlPatParser) -> AlPatQuantResult {
+    // lo carries the value, hi is 1 when any digit was read.
+    let value: i64 = 0;
+    let seen: bool = false;
+    while al_pat_peek(&p) >= 48 && al_pat_peek(&p) <= 57 {
+        value = value * 10 + (al_pat_peek(&p) - 48);
+        seen = true;
+        p.pos = p.pos + 1;
+    }
+    let hi: i64 = 0;
+    if seen { hi = 1; };
+    return AlPatQuantResult { p: p, lo: value, hi: hi };
+}
+
+fn al_pat_parse_quantifier(p: AlPatParser) -> AlPatQuantResult {
+    let c: i64 = al_pat_peek(&p);
+    if c < 0 { return AlPatQuantResult { p: p, lo: 1, hi: 1 }; };
+    if c == 42 || c == 43 || c == 63 {
+        p.pos = p.pos + 1;
+        if al_pat_peek(&p) == 63 { p.pos = p.pos + 1; };
+        if c == 42 {
+            return AlPatQuantResult { p: p, lo: 0, hi: al_pat_max() };
+        };
+        if c == 43 {
+            return AlPatQuantResult { p: p, lo: 1, hi: al_pat_max() };
+        };
+        return AlPatQuantResult { p: p, lo: 0, hi: 1 };
+    };
+    if c == 123 {
+        let start: i64 = p.pos;
+        p.pos = p.pos + 1;
+        let lo_read: AlPatQuantResult = al_pat_read_int(p);
+        p = lo_read.p;
+        if lo_read.hi == 1 && al_pat_peek(&p) == 125 {
+            p.pos = p.pos + 1;
+            return AlPatQuantResult { p: p, lo: lo_read.lo, hi: lo_read.lo };
+        };
+        if lo_read.hi == 1 && al_pat_peek(&p) == 44 {
+            p.pos = p.pos + 1;
+            let hi_read: AlPatQuantResult = al_pat_read_int(p);
+            p = hi_read.p;
+            if al_pat_peek(&p) == 125 {
+                p.pos = p.pos + 1;
+                let hi: i64 = al_pat_max();
+                if hi_read.hi == 1 { hi = hi_read.lo; };
+                return AlPatQuantResult { p: p, lo: lo_read.lo, hi: hi };
+            };
+            p.pos = start;
+            return AlPatQuantResult { p: p, lo: 1, hi: 1 };
+        };
+        p.pos = start;
+        return AlPatQuantResult { p: p, lo: 1, hi: 1 };
+    };
+    return AlPatQuantResult { p: p, lo: 1, hi: 1 };
+}
+
+fn al_pat_parse_class(p: AlPatParser) -> AlPatAtomResult {
+    // p.pos is just past '['.
+    let negated: bool = false;
+    if al_pat_peek(&p) == 94 {
+        p.pos = p.pos + 1;
+        negated = true;
+    };
+    let ranges: Vec<AlPatRange> = Vec::new();
+    let first: bool = true;
+    let scanning: bool = true;
+    while scanning {
+        let c: i64 = al_pat_peek(&p);
+        if c < 0 || (c == 93 && !first) {
+            scanning = false;
+        } else {
+            first = false;
+            let lo_read: AlPatClassCharResult = al_pat_class_char(p);
+            p = lo_read.p;
+            if p.pos + 1 < al_len(p.pattern)
+                && al_byte(p.pattern, p.pos) == 45
+                && al_byte(p.pattern, p.pos + 1) != 93 {
+                p.pos = p.pos + 1;
+                let hi_read: AlPatClassCharResult = al_pat_class_char(p);
+                p = hi_read.p;
+                ranges.push(AlPatRange { lo: lo_read.c, hi: hi_read.c });
+            } else {
+                ranges.push(AlPatRange { lo: lo_read.c, hi: lo_read.c });
+            };
+        };
+    }
+    if al_pat_peek(&p) == 93 {
+        p.pos = p.pos + 1;
+    } else {
+        p.fail = true;
+    };
+    let node: AlPatNode = al_pat_blank_node(0);
+    node.negated = negated;
+    node.ranges = ranges;
+    return AlPatAtomResult { p: p, node: node };
+}
+
+fn al_pat_parse_group(p: AlPatParser) -> AlPatAtomResult {
+    // p.pos is just past '('.
+    if p.pos + 1 < al_len(p.pattern)
+        && al_byte(p.pattern, p.pos) == 63
+        && al_byte(p.pattern, p.pos + 1) == 58 {
+        p.pos = p.pos + 2;
+    } else if al_pat_peek(&p) == 63 {
+        p.fail = true;
+    };
+    let alt: AlPatAltResult = al_pat_parse_alt(p);
+    p = alt.p;
+    if al_pat_peek(&p) == 41 {
+        p.pos = p.pos + 1;
+    } else {
+        p.fail = true;
+    };
+    let node: AlPatNode = al_pat_blank_node(3);
+    node.alts = alt.alts;
+    return AlPatAtomResult { p: p, node: node };
+}
+
+fn al_pat_parse_escape(p: AlPatParser) -> AlPatAtomResult {
+    // p.pos is just past the backslash.
+    if p.pos >= al_len(p.pattern) {
+        p.fail = true;
+        let node: AlPatNode = al_pat_blank_node(0);
+        node.class_kind = 8;
+        return AlPatAtomResult { p: p, node: node };
+    };
+    let e: i64 = al_byte(p.pattern, p.pos);
+    p.pos = p.pos + 1;
+    let class_kind: i64 = -1;
+    let literal: i64 = e;
+    if e == 100 { class_kind = 1; }
+    else if e == 68 { class_kind = 2; }
+    else if e == 119 { class_kind = 3; }
+    else if e == 87 { class_kind = 4; }
+    else if e == 115 { class_kind = 5; }
+    else if e == 83 { class_kind = 6; }
+    else if e == 110 { literal = 10; }
+    else if e == 114 { literal = 13; }
+    else if e == 116 { literal = 9; };
+    if class_kind >= 0 {
+        let node: AlPatNode = al_pat_blank_node(0);
+        node.class_kind = class_kind;
+        return AlPatAtomResult { p: p, node: node };
+    };
+    return AlPatAtomResult { p: p, node: al_pat_char_node(literal) };
+}
+
+fn al_pat_parse_atom(p: AlPatParser) -> AlPatAtomResult {
+    if p.pos >= al_len(p.pattern) {
+        p.fail = true;
+        let node: AlPatNode = al_pat_blank_node(0);
+        node.class_kind = 8;
+        return AlPatAtomResult { p: p, node: node };
+    };
+    let c: i64 = al_byte(p.pattern, p.pos);
+    if c == 94 {
+        p.pos = p.pos + 1;
+        return AlPatAtomResult { p: p, node: al_pat_blank_node(1) };
+    };
+    if c == 36 {
+        p.pos = p.pos + 1;
+        return AlPatAtomResult { p: p, node: al_pat_blank_node(2) };
+    };
+    if c == 46 {
+        p.pos = p.pos + 1;
+        let node: AlPatNode = al_pat_blank_node(0);
+        node.class_kind = 7;
+        return AlPatAtomResult { p: p, node: node };
+    };
+    if c == 40 {
+        p.pos = p.pos + 1;
+        return al_pat_parse_group(p);
+    };
+    if c == 91 {
+        p.pos = p.pos + 1;
+        return al_pat_parse_class(p);
+    };
+    if c == 92 {
+        p.pos = p.pos + 1;
+        return al_pat_parse_escape(p);
+    };
+    p.pos = p.pos + 1;
+    return AlPatAtomResult { p: p, node: al_pat_char_node(c) };
+}
+
+fn al_pat_char_test(node: &AlPatNode, c: i64) -> bool {
+    if node.class_kind == 1 { return c >= 48 && c <= 57; };
+    if node.class_kind == 2 { return !(c >= 48 && c <= 57); };
+    if node.class_kind == 3 {
+        return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95;
+    };
+    if node.class_kind == 4 {
+        return !((c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95);
+    };
+    if node.class_kind == 5 {
+        return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+    };
+    if node.class_kind == 6 {
+        return !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12);
+    };
+    if node.class_kind == 7 { return c != 10; };
+    if node.class_kind == 8 { return false; };
+    let inside: bool = false;
+    let i: i64 = 0;
+    while i < len(node.ranges) && !inside {
+        if c >= node.ranges[i].lo && c <= node.ranges[i].hi {
+            inside = true;
+        };
+        i = i + 1;
+    }
+    if node.negated { return !inside; };
+    return inside;
+}
+
+// Continuation frames for the backtracking matcher: kind 0
+// resumes a sequence; kind 1 is the group-repeat step (the
+// original's closure), requiring progress past start_index.
+struct AlPatCont {
+    kind: i64,
+    seq: AlPatSeq,
+    pos: i64,
+    item: AlPatItem,
+    count: i64,
+    start_index: i64,
+    outer: Vec<AlPatCont>,
+}
+
+fn al_pat_blank_item() -> AlPatItem {
+    return AlPatItem { node: al_pat_blank_node(0), lo: 1, hi: 1 };
+}
+
+fn al_pat_cont_seq(seq: AlPatSeq, pos: i64) -> AlPatCont {
+    return AlPatCont {
+        kind: 0,
+        seq: seq,
+        pos: pos,
+        item: al_pat_blank_item(),
+        count: 0,
+        start_index: 0,
+        outer: Vec::new(),
+    };
+}
+
+fn al_pat_match_cont(value: Str, index: i64, cont: Vec<AlPatCont>) -> bool {
+    if len(cont) == 0 { return true; };
+    let frame: AlPatCont = cont[0];
+    if frame.kind == 0 {
+        let rest: Vec<AlPatCont> = Vec::new();
+        let i: i64 = 1;
+        while i < len(cont) {
+            rest.push(cont[i]);
+            i = i + 1;
+        }
+        return al_pat_match_seq(value, frame.seq, frame.pos, index, rest);
+    };
+    if index <= frame.start_index { return false; };
+    return al_pat_repeat(
+        value, frame.item, frame.count + 1, index,
+        frame.seq, frame.pos, frame.outer);
+}
+
+fn al_pat_match_seq(
+    value: Str, seq: AlPatSeq, pos: i64, index: i64, cont: Vec<AlPatCont>
+) -> bool {
+    if pos >= len(seq.items) {
+        return al_pat_match_cont(value, index, cont);
+    };
+    return al_pat_repeat(value, seq.items[pos], 0, index, seq, pos + 1, cont);
+}
+
+fn al_pat_repeat(
+    value: Str, item: AlPatItem, count: i64, index: i64,
+    seq: AlPatSeq, pos: i64, cont: Vec<AlPatCont>
+) -> bool {
+    if count >= item.lo {
+        if al_pat_match_seq(value, seq, pos, index, cont) { return true; };
+    };
+    if count >= item.hi { return false; };
+    if item.node.kind == 1 {
+        if index == 0 && count == 0 {
+            return al_pat_repeat(value, item, count + 1, index, seq, pos, cont);
+        };
+        return false;
+    };
+    if item.node.kind == 2 {
+        if index == al_len(value) && count == 0 {
+            return al_pat_repeat(value, item, count + 1, index, seq, pos, cont);
+        };
+        return false;
+    };
+    if item.node.kind == 0 {
+        if index < al_len(value)
+            && al_pat_char_test(&item.node, al_byte(value, index)) {
+            return al_pat_repeat(
+                value, item, count + 1, index + 1, seq, pos, cont);
+        };
+        return false;
+    };
+    // Group: try each alternative with the repeat continuation.
+    let alts: Vec<AlPatSeq> = item.node.alts;
+    let frame: AlPatCont = AlPatCont {
+        kind: 1,
+        seq: seq,
+        pos: pos,
+        item: item,
+        count: count,
+        start_index: index,
+        outer: cont,
+    };
+    let group_cont: Vec<AlPatCont> = Vec::new();
+    group_cont.push(frame);
+    let i: i64 = 0;
+    while i < len(alts) {
+        if al_pat_match_seq(value, alts[i], 0, index, group_cont) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_form_pattern_match(pattern: Str, value: Str) -> i64 {
+    let parser: AlPatParser = AlPatParser {
+        pattern: pattern, pos: 0, fail: false,
+    };
+    let parsed: AlPatAltResult = al_pat_parse_alt(parser);
+    if parsed.p.fail || parsed.p.pos != al_len(pattern) { return -1; };
+    let start: i64 = 0;
+    while start <= al_len(value) {
+        let i: i64 = 0;
+        while i < len(parsed.alts) {
+            let cont: Vec<AlPatCont> = Vec::new();
+            if al_pat_match_seq(value, parsed.alts[i], 0, start, cont) {
+                return 1;
+            };
+            i = i + 1;
+        }
+        start = start + 1;
+    }
+    return 0;
+}
+
+fn al_form_valid_url(value: Str) -> bool {
+    let n: i64 = al_len(value);
+    let index: i64 = -1;
+    let i: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        if i >= n {
+            scanning = false;
+        } else if al_byte(value, i) == 58 {
+            index = i;
+            scanning = false;
+        } else {
+            let c: i64 = al_byte(value, i);
+            let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                || (i > 0 && ((c >= 48 && c <= 57)
+                    || c == 43 || c == 45 || c == 46));
+            if ok {
+                i = i + 1;
+            } else {
+                scanning = false;
+            };
+        };
+    }
+    if index <= 0 || index + 1 >= n { return false; };
+    let j: i64 = 0;
+    while j < n {
+        let c: i64 = al_byte(value, j);
+        if c == 32 || c == 9 || c == 10 { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn al_form_valid_date_time(value: Str) -> bool {
+    if al_len(value) < 10 { return false; };
+    if !al_valid_date(al_sub(value, 0, 10)) { return false; };
+    if al_len(value) == 10 { return true; };
+    let c: i64 = al_byte(value, 10);
+    return c == 84 || c == 32;
+}
+
+// form.ts validateText + formValidateValue essentials. Returns
+// the bare message; callers prefix "<key>: ". has_value=false
+// is the None case (value ignored).
+fn al_validate_string(field: &AlFormField, value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JString(text) => {
+            if field.has_min_length && al_len(text) < field.min_length {
+                Some(str_cat(
+                    str_cat(al_s("Must be at least "),
+                        al_int_str(field.min_length)),
+                    al_s(" characters")))
+            } else if field.has_max_length && al_len(text) > field.max_length {
+                Some(str_cat(
+                    str_cat(al_s("Must be at most "),
+                        al_int_str(field.max_length)),
+                    al_s(" characters")))
+            } else if field.has_pattern
+                && al_form_pattern_match(field.pattern, text) != 1 {
+                if al_form_pattern_match(field.pattern, text) < 0 {
+                    Some(str_cat(al_s("Invalid pattern: "), field.pattern))
+                } else {
+                    Some(str_cat(al_s("Must match pattern: "), field.pattern))
+                }
+            } else if field.has_format && al_eq(field.format, al_s("email"))
+                && !al_valid_email(text) {
+                Some(al_s("Expected an email address"))
+            } else if field.has_format && al_eq(field.format, al_s("uri"))
+                && !al_form_valid_url(text) {
+                Some(al_s("Expected a URL"))
+            } else if field.has_format && al_eq(field.format, al_s("date"))
+                && !al_valid_date(text) {
+                Some(al_s("Expected a date (YYYY-MM-DD)"))
+            } else if field.has_format && al_eq(field.format, al_s("date-time"))
+                && !al_form_valid_date_time(text) {
+                Some(al_s("Expected a date and time"))
+            } else if len(field.options) > 0 && !field.custom
+                && al_pair_find(&field.options, text) < 0 {
+                Some(al_s("Select an available option"))
+            } else {
+                None
+            }
+        },
+        _ => { Some(al_s("Expected text")) }
+    };
+}
+
+fn al_validate_number(field: &AlFormField, value: &JsonT) -> Option<Str> {
+    let bits: Option<u64> = fe_float_bits(value);
+    return match bits {
+        None => { Some(al_s("Expected a number")) },
+        Some(b) => {
+            let exp: u64 = (b >> 52) & 2047;
+            if exp == 2047 {
+                Some(al_s("Expected a number"))
+            } else if al_eq(field.field_type, al_s("integer"))
+                && !fe_is_integer(b) {
+                Some(al_s("Expected an integer"))
+            } else if field.has_minimum
+                && f64_from_bits(b) < f64_from_bits(field.minimum_bits) {
+                Some(str_cat(al_s("Must be at least "), fe_g6(field.minimum_bits)))
+            } else if field.has_maximum
+                && f64_from_bits(b) > f64_from_bits(field.maximum_bits) {
+                Some(str_cat(al_s("Must be at most "), fe_g6(field.maximum_bits)))
+            } else {
+                None
+            }
+        }
+    };
+}
+
+fn al_validate_multiselect(field: &AlFormField, value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JArray(items) => {
+            if field.has_min_items && len(items) < field.min_items {
+                Some(str_cat(al_s("Select at least "), al_int_str(field.min_items)))
+            } else if field.has_max_items && len(items) > field.max_items {
+                Some(str_cat(al_s("Select at most "), al_int_str(field.max_items)))
+            } else if !field.custom && al_multiselect_unknown(field, &items) {
+                Some(al_s("Select only available options"))
+            } else {
+                None
+            }
+        },
+        _ => { Some(al_s("Expected selections")) }
+    };
+}
+
+fn al_multiselect_unknown(field: &AlFormField, items: &Vec<JsonT>) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        let known: bool = false;
+        let j: i64 = 0;
+        while j < len(field.options) && !known {
+            let option_json: JsonT = JsonT::JString(field.options[j].key);
+            if al_json_equal(&option_json, &items[i]) { known = true; };
+            j = j + 1;
+        }
+        if !known { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_validate_value(
+    field: &AlFormField, has_value: bool, value: &JsonT
+) -> Option<Str> {
+    if !has_value {
+        if field.required { return Some(al_s("Answer required")); };
+        return None;
+    };
+    if field.required {
+        let empty_string: bool = match value {
+            JsonT::JString(text) => { al_len(text) == 0 },
+            _ => { false }
+        };
+        let empty_array: bool = match value {
+            JsonT::JArray(items) => { len(items) == 0 },
+            _ => { false }
+        };
+        if empty_string || empty_array {
+            if al_eq(field.field_type, al_s("multiselect")) {
+                return Some(al_s("Select at least one option"));
+            };
+            return Some(al_s("Answer required"));
+        };
+    };
+    if al_eq(field.field_type, al_s("string")) {
+        return al_validate_string(field, value);
+    };
+    if al_eq(field.field_type, al_s("number"))
+        || al_eq(field.field_type, al_s("integer")) {
+        return al_validate_number(field, value);
+    };
+    if al_eq(field.field_type, al_s("boolean")) {
+        return match value {
+            JsonT::JBool(_) => { None },
+            _ => { Some(al_s("Expected yes or no")) }
+        };
+    };
+    if al_eq(field.field_type, al_s("multiselect")) {
+        return al_validate_multiselect(field, value);
+    };
+    return None;
+}
+
+// ---- Login flow (login.ts) ----
+
+struct AlAttempt {
+    attempt_id: Str,
+    url: Str,
+    instructions: Str,
+    mode: Str,
+    paste: bool,
+    has_notice: bool,
+    notice: Str,
+    created_ms: i64,
+    expires_ms: i64,
+}
+
+fn al_attempt(
+    attempt_id: Str, url: Str, instructions: Str, mode: Str, paste: bool
+) -> AlAttempt {
+    return AlAttempt {
+        attempt_id: attempt_id,
+        url: url,
+        instructions: instructions,
+        mode: mode,
+        paste: paste,
+        has_notice: false,
+        notice: al_s(""),
+        created_ms: 0,
+        expires_ms: 0,
+    };
+}
+
+// kind: 0=pending, 1=complete, 2=failed, 3=expired.
+struct AlAttemptStatus {
+    kind: i64,
+    message: Str,
+}
+
+fn al_status_pending() -> AlAttemptStatus {
+    return AlAttemptStatus { kind: 0, message: al_s("") };
+}
+
+fn al_status_complete() -> AlAttemptStatus {
+    return AlAttemptStatus { kind: 1, message: al_s("") };
+}
+
+fn al_status_failed(message: Str) -> AlAttemptStatus {
+    return AlAttemptStatus { kind: 2, message: message };
+}
+
+fn al_status_expired() -> AlAttemptStatus {
+    return AlAttemptStatus { kind: 3, message: al_s("") };
+}
+
+struct AlCommandAttempt {
+    command_attempt_id: Str,
+    command_created_ms: i64,
+    command_expires_ms: i64,
+}
+
+fn al_command_attempt(id: Str) -> AlCommandAttempt {
+    return AlCommandAttempt {
+        command_attempt_id: id,
+        command_created_ms: 0,
+        command_expires_ms: 0,
+    };
+}
+
+// kind: 0=pending, 1=complete, 2=failed, 3=expired.
+struct AlCommandStatus {
+    kind: i64,
+    has_message: bool,
+    message: Str,
+}
+
+fn al_command_pending(has_message: bool, message: Str) -> AlCommandStatus {
+    return AlCommandStatus {
+        kind: 0, has_message: has_message, message: message,
+    };
+}
+
+fn al_command_complete() -> AlCommandStatus {
+    return AlCommandStatus { kind: 1, has_message: false, message: al_s("") };
+}
+
+fn al_command_failed(message: Str) -> AlCommandStatus {
+    return AlCommandStatus { kind: 2, has_message: true, message: message };
+}
+
+fn al_command_expired() -> AlCommandStatus {
+    return AlCommandStatus { kind: 3, has_message: false, message: al_s("") };
+}
+
+// kind: 0=intro, 1=outro, 2=spinner_start, 3=spinner_stop
+// (code), 4=log_info, 5=log_step, 6=log_success, 7=log_error,
+// 8=log_message, 9=open_url.
+struct AlEvent {
+    kind: i64,
+    text: Str,
+    code: i64,
+}
+
+fn al_event(kind: i64, text: Str) -> AlEvent {
+    return AlEvent { kind: kind, text: text, code: 0 };
+}
+
+fn al_spinner_stop(text: Str, code: i64) -> AlEvent {
+    return AlEvent { kind: 3, text: text, code: code };
+}
+
+struct AlAttemptResult {
+    ok: bool,
+    err: Str,
+    attempt: AlAttempt,
+}
+
+fn al_attempt_ok(attempt: AlAttempt) -> AlAttemptResult {
+    return AlAttemptResult { ok: true, err: al_s(""), attempt: attempt };
+}
+
+fn al_attempt_err(msg: Str) -> AlAttemptResult {
+    return AlAttemptResult {
+        ok: false,
+        err: msg,
+        attempt: al_attempt(al_s(""), al_s(""), al_s(""), al_s(""), false),
+    };
+}
+
+struct AlAttemptStatusResult {
+    ok: bool,
+    err: Str,
+    status: AlAttemptStatus,
+}
+
+fn al_attempt_status_ok(status: AlAttemptStatus) -> AlAttemptStatusResult {
+    return AlAttemptStatusResult { ok: true, err: al_s(""), status: status };
+}
+
+fn al_attempt_status_err(msg: Str) -> AlAttemptStatusResult {
+    return AlAttemptStatusResult {
+        ok: false, err: msg, status: al_status_pending(),
+    };
+}
+
+struct AlCommandAttemptResult {
+    ok: bool,
+    err: Str,
+    attempt: AlCommandAttempt,
+}
+
+fn al_command_attempt_ok(attempt: AlCommandAttempt) -> AlCommandAttemptResult {
+    return AlCommandAttemptResult { ok: true, err: al_s(""), attempt: attempt };
+}
+
+fn al_command_attempt_err(msg: Str) -> AlCommandAttemptResult {
+    return AlCommandAttemptResult {
+        ok: false, err: msg, attempt: al_command_attempt(al_s("")),
+    };
+}
+
+struct AlCommandStatusResult {
+    ok: bool,
+    err: Str,
+    status: AlCommandStatus,
+}
+
+fn al_command_status_ok(status: AlCommandStatus) -> AlCommandStatusResult {
+    return AlCommandStatusResult { ok: true, err: al_s(""), status: status };
+}
+
+fn al_command_status_err(msg: Str) -> AlCommandStatusResult {
+    return AlCommandStatusResult {
+        ok: false, err: msg, status: al_command_pending(false, al_s("")),
+    };
+}
+
+struct AlPromptFieldResult {
+    ok: bool,
+    err: Str,
+    has_value: bool,
+    value: JsonT,
+}
+
+fn al_prompt_field_ok(has_value: bool, value: JsonT) -> AlPromptFieldResult {
+    return AlPromptFieldResult {
+        ok: true, err: al_s(""), has_value: has_value, value: value,
+    };
+}
+
+fn al_prompt_field_err(msg: Str) -> AlPromptFieldResult {
+    return AlPromptFieldResult {
+        ok: false, err: msg, has_value: false, value: JsonT::JNull,
+    };
+}
+
+// Scripted host for the injected client record: three Vec
+// holders (client, load, prompt) with one result queue per
+// callback, consumed in order; events/calls record every
+// emit/callback in order (canonical call lines are
+// defined by the differential harness/oracle pair). The
+// load and prompt_field queues ride in their own holders:
+// their element types (integrations, JsonT) make the whole
+// client aggregate too deep to copy under the fn-size limit
+// (G9); the three holders are passed separately.
+struct AlClient {
+    events: Vec<AlEvent>,
+    calls: Vec<Str>,
+    load_pos: i64,
+    prompt_field_pos: i64,
+    wellknown_queue: Vec<AlUnitResult>,
+    wellknown_pos: i64,
+    connect_key_queue: Vec<AlUnitResult>,
+    connect_key_pos: i64,
+    connect_external_queue: Vec<AlUnitResult>,
+    connect_external_pos: i64,
+    oauth_connect_queue: Vec<AlAttemptResult>,
+    oauth_connect_pos: i64,
+    oauth_status_queue: Vec<AlAttemptStatusResult>,
+    oauth_status_pos: i64,
+    oauth_complete_queue: Vec<AlUnitResult>,
+    oauth_complete_pos: i64,
+    command_connect_queue: Vec<AlCommandAttemptResult>,
+    command_connect_pos: i64,
+    command_status_queue: Vec<AlCommandStatusResult>,
+    command_status_pos: i64,
+    select_integration_queue: Vec<AlStrResult>,
+    select_integration_pos: i64,
+    select_method_queue: Vec<AlStrResult>,
+    select_method_pos: i64,
+    prompt_secret_queue: Vec<AlStrResult>,
+    prompt_secret_pos: i64,
+    prompt_code_queue: Vec<AlStrResult>,
+    prompt_code_pos: i64,
+    remove_queue: Vec<AlUnitResult>,
+    remove_pos: i64,
+    activate_queue: Vec<AlUnitResult>,
+    activate_pos: i64,
+}
+
+fn al_host_init_client(client: &Vec<AlClient>) -> void {
+    client.push(AlClient {
+        events: Vec::new(),
+        calls: Vec::new(),
+        load_pos: 0,
+        prompt_field_pos: 0,
+        wellknown_queue: Vec::new(),
+        wellknown_pos: 0,
+        connect_key_queue: Vec::new(),
+        connect_key_pos: 0,
+        connect_external_queue: Vec::new(),
+        connect_external_pos: 0,
+        oauth_connect_queue: Vec::new(),
+        oauth_connect_pos: 0,
+        oauth_status_queue: Vec::new(),
+        oauth_status_pos: 0,
+        oauth_complete_queue: Vec::new(),
+        oauth_complete_pos: 0,
+        command_connect_queue: Vec::new(),
+        command_connect_pos: 0,
+        command_status_queue: Vec::new(),
+        command_status_pos: 0,
+        select_integration_queue: Vec::new(),
+        select_integration_pos: 0,
+        select_method_queue: Vec::new(),
+        select_method_pos: 0,
+        prompt_secret_queue: Vec::new(),
+        prompt_secret_pos: 0,
+        prompt_code_queue: Vec::new(),
+        prompt_code_pos: 0,
+        remove_queue: Vec::new(),
+        remove_pos: 0,
+        activate_queue: Vec::new(),
+        activate_pos: 0,
+    });
+}
+
+fn al_client_vec() -> Vec<AlClient> {
+    let client: Vec<AlClient> = Vec::new();
+    al_host_init_client(&client);
+    return client;
+}
+
+fn al_emit(client: &Vec<AlClient>, event: AlEvent) -> void {
+    client[0].events.push(event);
+}
+
+fn al_record(client: &Vec<AlClient>, line: Str) -> void {
+    client[0].calls.push(line);
+}
+
+fn al_answer_text(has_answer: bool, answer: &Vec<JsonTField>) -> Str {
+    if !has_answer { return al_s("-"); };
+    let obj: JsonT = JsonT::JObject(json_t_clone_fields(answer));
+    return jsonm_to_string(&obj);
+}
+
+// The popped load result stays in the load holder; callers
+// read integrations by reference from the load pool
+// aggregate is never copied by value (G9).
+struct AlLoadHead {
+    ok: bool,
+    err: Str,
+    index: i64,
+}
+
+fn al_client_load(client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>) -> AlLoadHead {
+    al_record(client, al_s("load_integrations"));
+    if client[0].load_pos >= len(load_meta) {
+        return AlLoadHead {
+            ok: false,
+            err: al_s("unscripted load_integrations"),
+            index: -1,
+        };
+    };
+    let index: i64 = client[0].load_pos;
+    client[0].load_pos = client[0].load_pos + 1;
+    return AlLoadHead {
+        ok: load_meta[index].ok,
+        err: load_meta[index].err,
+        index: index,
+    };
+}
+
+fn al_client_wellknown(client: &Vec<AlClient>, target: Str) -> AlUnitResult {
+    al_record(client, str_cat(al_s("wellknown_add:"), target));
+    if client[0].wellknown_pos >= len(client[0].wellknown_queue) {
+        return al_err(al_s("unscripted wellknown_add"));
+    };
+    let result: AlUnitResult = client[0].wellknown_queue[client[0].wellknown_pos];
+    client[0].wellknown_pos = client[0].wellknown_pos + 1;
+    return result;
+}
+
+fn al_client_connect_key(
+    client: &Vec<AlClient>, integration_id: Str, key: Str,
+    has_answer: bool, answer: &Vec<JsonTField>
+) -> AlUnitResult {
+    al_record(client, str_cat(
+        str_cat(
+            str_cat(str_cat(al_s("connect_key:"), integration_id), al_s("|")),
+            str_cat(key, al_s("|"))),
+        al_answer_text(has_answer, answer)));
+    if client[0].connect_key_pos >= len(client[0].connect_key_queue) {
+        return al_err(al_s("unscripted connect_key"));
+    };
+    let result: AlUnitResult =
+        client[0].connect_key_queue[client[0].connect_key_pos];
+    client[0].connect_key_pos = client[0].connect_key_pos + 1;
+    return result;
+}
+
+fn al_client_connect_external(
+    client: &Vec<AlClient>, integration_id: Str, method_id: Str,
+    has_answer: bool, answer: &Vec<JsonTField>
+) -> AlUnitResult {
+    al_record(client, str_cat(
+        str_cat(
+            str_cat(str_cat(al_s("connect_external:"), integration_id), al_s("|")),
+            str_cat(method_id, al_s("|"))),
+        al_answer_text(has_answer, answer)));
+    if client[0].connect_external_pos >= len(client[0].connect_external_queue) {
+        return al_err(al_s("unscripted connect_external"));
+    };
+    let result: AlUnitResult =
+        client[0].connect_external_queue[client[0].connect_external_pos];
+    client[0].connect_external_pos = client[0].connect_external_pos + 1;
+    return result;
+}
+
+fn al_client_oauth_connect(
+    client: &Vec<AlClient>, integration_id: Str, method_id: Str,
+    has_answer: bool, answer: &Vec<JsonTField>,
+    has_label: bool, label: Str
+) -> AlAttemptResult {
+    let label_text: Str = al_s("-");
+    if has_label { label_text = label; };
+    al_record(client, str_cat(
+        str_cat(
+            str_cat(
+                str_cat(str_cat(al_s("oauth_connect:"), integration_id), al_s("|")),
+                str_cat(method_id, al_s("|"))),
+            str_cat(al_answer_text(has_answer, answer), al_s("|"))),
+        label_text));
+    if client[0].oauth_connect_pos >= len(client[0].oauth_connect_queue) {
+        return al_attempt_err(al_s("unscripted oauth_connect"));
+    };
+    let result: AlAttemptResult =
+        client[0].oauth_connect_queue[client[0].oauth_connect_pos];
+    client[0].oauth_connect_pos = client[0].oauth_connect_pos + 1;
+    return result;
+}
+
+fn al_client_oauth_status(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str
+) -> AlAttemptStatusResult {
+    al_record(client, str_cat(
+        str_cat(str_cat(al_s("oauth_status:"), integration_id), al_s("|")),
+        attempt_id));
+    if client[0].oauth_status_pos >= len(client[0].oauth_status_queue) {
+        return al_attempt_status_err(al_s("unscripted oauth_status"));
+    };
+    let result: AlAttemptStatusResult =
+        client[0].oauth_status_queue[client[0].oauth_status_pos];
+    client[0].oauth_status_pos = client[0].oauth_status_pos + 1;
+    return result;
+}
+
+fn al_client_oauth_complete(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str, code: Str
+) -> AlUnitResult {
+    al_record(client, str_cat(
+        str_cat(
+            str_cat(str_cat(al_s("oauth_complete:"), integration_id), al_s("|")),
+            str_cat(attempt_id, al_s("|"))),
+        code));
+    if client[0].oauth_complete_pos >= len(client[0].oauth_complete_queue) {
+        return al_err(al_s("unscripted oauth_complete"));
+    };
+    let result: AlUnitResult =
+        client[0].oauth_complete_queue[client[0].oauth_complete_pos];
+    client[0].oauth_complete_pos = client[0].oauth_complete_pos + 1;
+    return result;
+}
+
+fn al_client_oauth_cancel(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str
+) -> void {
+    al_record(client, str_cat(
+        str_cat(str_cat(al_s("oauth_cancel:"), integration_id), al_s("|")),
+        attempt_id));
+}
+
+fn al_client_command_connect(
+    client: &Vec<AlClient>, integration_id: Str, method_id: Str
+) -> AlCommandAttemptResult {
+    al_record(client, str_cat(
+        str_cat(str_cat(al_s("command_connect:"), integration_id), al_s("|")),
+        method_id));
+    if client[0].command_connect_pos >= len(client[0].command_connect_queue) {
+        return al_command_attempt_err(al_s("unscripted command_connect"));
+    };
+    let result: AlCommandAttemptResult =
+        client[0].command_connect_queue[client[0].command_connect_pos];
+    client[0].command_connect_pos = client[0].command_connect_pos + 1;
+    return result;
+}
+
+fn al_client_command_status(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str
+) -> AlCommandStatusResult {
+    al_record(client, str_cat(
+        str_cat(str_cat(al_s("command_status:"), integration_id), al_s("|")),
+        attempt_id));
+    if client[0].command_status_pos >= len(client[0].command_status_queue) {
+        return al_command_status_err(al_s("unscripted command_status"));
+    };
+    let result: AlCommandStatusResult =
+        client[0].command_status_queue[client[0].command_status_pos];
+    client[0].command_status_pos = client[0].command_status_pos + 1;
+    return result;
+}
+
+fn al_client_command_cancel(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str
+) -> void {
+    al_record(client, str_cat(
+        str_cat(str_cat(al_s("command_cancel:"), integration_id), al_s("|")),
+        attempt_id));
+}
+
+fn al_choices_text(choices: &Vec<AlChoice>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(choices) {
+        let connected: Str = al_s("0");
+        if choices[i].connected { connected = al_s("1"); };
+        parts.push(str_cat(
+            str_cat(
+                str_cat(str_cat(choices[i].value, al_s(":")), choices[i].label),
+                str_cat(al_s(":"), choices[i].category)),
+            str_cat(al_s(":"), connected)));
+        i = i + 1;
+    }
+    return al_join(&parts, al_s(";"));
+}
+
+fn al_client_select_integration(
+    client: &Vec<AlClient>, choices: &Vec<AlChoice>
+) -> AlStrResult {
+    al_record(client, str_cat(
+        al_s("select_integration:"), al_choices_text(choices)));
+    if client[0].select_integration_pos
+        >= len(client[0].select_integration_queue) {
+        return al_str_err(al_s("unscripted select_integration"));
+    };
+    let result: AlStrResult =
+        client[0].select_integration_queue[client[0].select_integration_pos];
+    client[0].select_integration_pos = client[0].select_integration_pos + 1;
+    return result;
+}
+
+fn al_options_text(options: &Vec<AlPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(options) {
+        parts.push(str_cat(
+            str_cat(options[i].key, al_s("=")), options[i].value));
+        i = i + 1;
+    }
+    return al_join(&parts, al_s(";"));
+}
+
+fn al_client_select_method(
+    client: &Vec<AlClient>, options: &Vec<AlPair>
+) -> AlStrResult {
+    al_record(client, str_cat(
+        al_s("select_method:"), al_options_text(options)));
+    if client[0].select_method_pos >= len(client[0].select_method_queue) {
+        return al_str_err(al_s("unscripted select_method"));
+    };
+    let result: AlStrResult =
+        client[0].select_method_queue[client[0].select_method_pos];
+    client[0].select_method_pos = client[0].select_method_pos + 1;
+    return result;
+}
+
+fn al_client_prompt_secret(client: &Vec<AlClient>, message: Str) -> AlStrResult {
+    al_record(client, str_cat(al_s("prompt_secret:"), message));
+    if client[0].prompt_secret_pos >= len(client[0].prompt_secret_queue) {
+        return al_str_err(al_s("unscripted prompt_secret"));
+    };
+    let result: AlStrResult =
+        client[0].prompt_secret_queue[client[0].prompt_secret_pos];
+    client[0].prompt_secret_pos = client[0].prompt_secret_pos + 1;
+    return result;
+}
+
+fn al_client_prompt_code(client: &Vec<AlClient>, message: Str) -> AlStrResult {
+    al_record(client, str_cat(al_s("prompt_code:"), message));
+    if client[0].prompt_code_pos >= len(client[0].prompt_code_queue) {
+        return al_str_err(al_s("unscripted prompt_code"));
+    };
+    let result: AlStrResult =
+        client[0].prompt_code_queue[client[0].prompt_code_pos];
+    client[0].prompt_code_pos = client[0].prompt_code_pos + 1;
+    return result;
+}
+
+// The popped prompt result stays in the prompt holder;
+// callers read prompt[head.index] (G9, as with load).
+struct AlPromptHead {
+    ok: bool,
+    err: Str,
+    index: i64,
+}
+
+fn al_client_prompt_field(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>, field: &AlFormField
+) -> AlPromptHead {
+    al_record(client, str_cat(al_s("prompt_field:"), field.key));
+    if client[0].prompt_field_pos >= len(prompt) {
+        return AlPromptHead {
+            ok: false,
+            err: al_s("unscripted prompt_field"),
+            index: -1,
+        };
+    };
+    let index: i64 = client[0].prompt_field_pos;
+    client[0].prompt_field_pos = client[0].prompt_field_pos + 1;
+    return AlPromptHead {
+        ok: prompt[index].ok,
+        err: prompt[index].err,
+        index: index,
+    };
+}
+
+fn al_client_sleep(client: &Vec<AlClient>, ms: i64) -> void {
+    al_record(client, str_cat(al_s("sleep:"), al_int_str(ms)));
+}
+
+fn al_client_perform(
+    client: &Vec<AlClient>, kind: i64, credential_id: Str
+) -> AlUnitResult {
+    // kind 0 = logout remove, 1 = switch activate.
+    if kind == 0 {
+        al_record(client, str_cat(al_s("remove:"), credential_id));
+        if client[0].remove_pos >= len(client[0].remove_queue) {
+            return al_err(al_s("unscripted remove"));
+        };
+        let result: AlUnitResult = client[0].remove_queue[client[0].remove_pos];
+        client[0].remove_pos = client[0].remove_pos + 1;
+        return result;
+    };
+    al_record(client, str_cat(al_s("activate:"), credential_id));
+    if client[0].activate_pos >= len(client[0].activate_queue) {
+        return al_err(al_s("unscripted activate"));
+    };
+    let result: AlUnitResult =
+        client[0].activate_queue[client[0].activate_pos];
+    client[0].activate_pos = client[0].activate_pos + 1;
+    return result;
+}
+
+// answerForm: --answer key=value parsing, unknown/inactive/
+// external errors verbatim; missing values come from the
+// holder's prompt_field queue (or the original default prompt
+// when use_prompt is false), hidden fields take their default.
+// has_fields=false with no answers yields has_answer=false.
+struct AlAnswerResult {
+    ok: bool,
+    err: Str,
+    has_answer: bool,
+    answer: Vec<JsonTField>,
+}
+
+fn al_answer_ok(has_answer: bool, answer: Vec<JsonTField>) -> AlAnswerResult {
+    return AlAnswerResult {
+        ok: true, err: al_s(""), has_answer: has_answer, answer: answer,
+    };
+}
+
+fn al_answer_err(msg: Str) -> AlAnswerResult {
+    return AlAnswerResult {
+        ok: false, err: msg, has_answer: false, answer: Vec::new(),
+    };
+}
+
+struct AlSuppliedResult {
+    ok: bool,
+    err: Str,
+    supplied: Vec<AlPair>,
+}
+
+// List.remove_assoc: removes the first matching pair.
+fn al_remove_assoc(pairs: Vec<AlPair>, key: Str) -> Vec<AlPair> {
+    let out: Vec<AlPair> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if !removed && al_eq(pairs[i].key, key) {
+            removed = true;
+        } else {
+            out.push(pairs[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_parse_supplied(
+    has_fields: bool, fields: &Vec<AlFormField>, supplied: &Vec<Str>
+) -> AlSuppliedResult {
+    let supplied_map: Vec<AlPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(supplied) {
+        let item: Str = supplied[i];
+        let separator: i64 = al_index_of(item, 61);
+        if separator < 1 {
+            return AlSuppliedResult {
+                ok: false,
+                err: al_s("Expected --answer key=value"),
+                supplied: Vec::new(),
+            };
+        };
+        let key: Str = al_sub(item, 0, separator);
+        let value: Str = al_sub(
+            item, separator + 1, al_len(item) - separator - 1);
+        let known: bool = false;
+        if has_fields {
+            let j: i64 = 0;
+            while j < len(fields) && !known {
+                if al_eq(fields[j].key, key) { known = true; };
+                j = j + 1;
+            }
+        };
+        if !known {
+            return AlSuppliedResult {
+                ok: false,
+                err: str_cat(al_s("Unknown form field: "), key),
+                supplied: Vec::new(),
+            };
+        };
+        let rest: Vec<AlPair> = al_remove_assoc(supplied_map, key);
+        let next_map: Vec<AlPair> = Vec::new();
+        next_map.push(AlPair { key: key, value: value });
+        let k: i64 = 0;
+        while k < len(rest) {
+            next_map.push(rest[k]);
+            k = k + 1;
+        }
+        supplied_map = next_map;
+        i = i + 1;
+    }
+    return AlSuppliedResult { ok: true, err: al_s(""), supplied: supplied_map };
+}
+
+// The value rides as Json.to_string text and is re-parsed
+// for validation/answer construction: carrying JsonT in
+// this result inlines a deep copy at every construction
+// site over the fn-size limit (G9; the config crate's
+// text-storage pattern). The print/parse round trip is
+// exact for parser-produced values.
+struct AlFieldValueResult {
+    ok: bool,
+    err: Str,
+    has_value: bool,
+    value_text: Str,
+}
+
+fn al_field_value_err(msg: Str) -> AlFieldValueResult {
+    return AlFieldValueResult {
+        ok: false, err: msg, has_value: false, value_text: al_s(""),
+    };
+}
+
+fn al_field_value_ok(has_value: bool, value: &JsonT) -> AlFieldValueResult {
+    return AlFieldValueResult {
+        ok: true,
+        err: al_s(""),
+        has_value: has_value,
+        value_text: jsonm_to_string(value),
+    };
+}
+
+fn al_field_value_json(result: &AlFieldValueResult) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(result.value_text);
+    return match parsed {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+}
+
+fn al_supplied_field_value(
+    field: &AlFormField, input: Str
+) -> AlFieldValueResult {
+    if al_eq(field.field_type, al_s("external")) {
+        return al_field_value_err(str_cat(
+            al_s("External form field requires interactive confirmation: "),
+            field.key));
+    };
+    if al_eq(field.field_type, al_s("string")) {
+        let text_value: JsonT = JsonT::JString(input);
+        return al_field_value_ok(true, &text_value);
+    };
+    let parsed: Option<JsonT> = jsonm_parse(input);
+    return match parsed {
+        Some(value) => { al_field_value_ok(true, &value) },
+        None => {
+            al_field_value_err(str_cat(
+                al_s("Expected a JSON value for form field: "), field.key))
+        }
+    };
+}
+
+// One field of answer_form: ok=false carries the error to
+// return; has_value/value are pushed onto the reversed
+// answer accumulator by the caller.
+fn al_answer_hidden_value(
+    fields: &Vec<AlFormField>, i: i64
+) -> AlFieldValueResult {
+    return AlFieldValueResult {
+        ok: true,
+        err: al_s(""),
+        has_value: fields[i].has_default,
+        value_text: fields[i].default_text,
+    };
+}
+
+fn al_answer_prompt_value(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>,
+    fields: &Vec<AlFormField>, i: i64
+) -> AlFieldValueResult {
+    let result: AlFieldValueResult = al_field_value_err(al_s(""));
+    let prompted: AlPromptHead =
+        al_client_prompt_field(client, prompt, &fields[i]);
+    if prompted.ok {
+        return al_field_value_ok(
+            prompt[prompted.index].has_value,
+            &prompt[prompted.index].value);
+    } else {
+        result.err = prompted.err;
+    };
+    return result;
+}
+
+fn al_answer_field_value(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>,
+    use_prompt: bool, fields: &Vec<AlFormField>, i: i64,
+    supplied: &Vec<AlPair>, answer_rev: &Vec<JsonTField>
+) -> AlFieldValueResult {
+    if !al_field_active_rev(&fields[i], answer_rev, true) {
+        let result: AlFieldValueResult = al_field_value_err(al_s(""));
+        if al_pair_find(supplied, fields[i].key) >= 0 {
+            result.err = str_cat(
+                al_s("Form field is not active: "), fields[i].key);
+        } else {
+            result.ok = true;
+        };
+        return result;
+    };
+    let provided_at: i64 = al_pair_find(supplied, fields[i].key);
+    if provided_at >= 0 {
+        return al_supplied_field_value(
+            &fields[i], supplied[provided_at].value);
+    };
+    if !al_eq(fields[i].field_type, al_s("external")) && fields[i].hidden {
+        return al_answer_hidden_value(fields, i);
+    };
+    if use_prompt {
+        return al_answer_prompt_value(client, prompt, fields, i);
+    };
+    return al_field_value_err(al_s("interactive prompt required"));
+}
+
+fn al_answer_field_step(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>,
+    use_prompt: bool, fields: &Vec<AlFormField>, i: i64,
+    supplied: &Vec<AlPair>, answer_rev: &Vec<JsonTField>
+) -> AlFieldValueResult {
+    let value_result: AlFieldValueResult = al_answer_field_value(
+        client, prompt, use_prompt, fields, i, supplied, answer_rev);
+    if !value_result.ok { return value_result; };
+    if !al_eq(fields[i].field_type, al_s("external")) {
+        let value_json: JsonT = al_field_value_json(&value_result);
+        let invalid: Option<Str> = al_validate_value(
+            &fields[i], value_result.has_value, &value_json);
+        let invalid_msg: Str = match invalid {
+            Some(message) => { message },
+            None => { al_s("") }
+        };
+        let has_invalid: bool = match invalid {
+            Some(_) => { true },
+            None => { false }
+        };
+        if has_invalid {
+            return al_field_value_err(str_cat(
+                str_cat(fields[i].key, al_s(": ")), invalid_msg));
+        };
+    };
+    return value_result;
+}
+
+fn al_answer_push(
+    answer_rev: &Vec<JsonTField>, fields: &Vec<AlFormField>, i: i64,
+    step: &AlFieldValueResult
+) -> void {
+    answer_rev.push(JsonTField {
+        key: fields[i].key, value: al_field_value_json(step),
+    });
+}
+
+fn al_answer_collect(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>,
+    use_prompt: bool, fields: &Vec<AlFormField>, supplied: &Vec<AlPair>
+) -> AlAnswerResult {
+    // answer accumulates in field order; field_active
+    // searches it from the end, matching the original's
+    // consed accumulator (most recent answer first).
+    let answer_rev: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let step: AlFieldValueResult = al_answer_field_step(
+            client, prompt, use_prompt, fields, i,
+            supplied, &answer_rev);
+        if !step.ok { return al_answer_err(step.err); };
+        if step.has_value {
+            al_answer_push(&answer_rev, fields, i, &step);
+        };
+        i = i + 1;
+    }
+    return al_answer_finish(&answer_rev);
+}
+
+fn al_answer_finish(answer_rev: &Vec<JsonTField>) -> AlAnswerResult {
+    // The original conses each answer then List.rev at the
+    // end, so the result is in field order.
+    let answer: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(answer_rev) {
+        answer.push(JsonTField {
+            key: answer_rev[j].key,
+            value: json_t_clone(&answer_rev[j].value),
+        });
+        j = j + 1;
+    }
+    return al_answer_ok(true, answer);
+}
+
+fn al_answer_form_inner(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>, use_prompt: bool,
+    has_fields: bool, fields: &Vec<AlFormField>, supplied: &Vec<Str>
+) -> AlAnswerResult {
+    let parsed: AlSuppliedResult = al_parse_supplied(has_fields, fields, supplied);
+    if !parsed.ok { return al_answer_err(parsed.err); };
+    if !has_fields { return al_answer_ok(false, Vec::new()); };
+    return al_answer_collect(
+        client, prompt, use_prompt, fields, &parsed.supplied);
+}
+
+fn al_answer_form(
+    client: &Vec<AlClient>, prompt: &Vec<AlPromptFieldResult>,
+    has_fields: bool, fields: &Vec<AlFormField>, supplied: &Vec<Str>
+) -> AlAnswerResult {
+    return al_answer_form_inner(client, prompt, true, has_fields, fields, supplied);
+}
+
+// answer_form with the original default prompt_field.
+fn al_answer_form_default(
+    has_fields: bool, fields: &Vec<AlFormField>, supplied: &Vec<Str>
+) -> AlAnswerResult {
+    let client: Vec<AlClient> = Vec::new();
+    let prompt: Vec<AlPromptFieldResult> = Vec::new();
+    return al_answer_form_inner(
+        &client, &prompt, false, has_fields, fields, supplied);
+}
+
+struct AlLoginInput {
+    has_target: bool,
+    target: Str,
+    has_method_target: bool,
+    method_target: Str,
+    answers: Vec<Str>,
+    interactive: bool,
+}
+
+fn al_login_input(interactive: bool) -> AlLoginInput {
+    return AlLoginInput {
+        has_target: false,
+        target: al_s(""),
+        has_method_target: false,
+        method_target: al_s(""),
+        answers: Vec::new(),
+        interactive: interactive,
+    };
+}
+
+fn al_require_interactive(input: &AlLoginInput, message: Str) -> AlUnitResult {
+    if input.interactive { return al_ok(); };
+    return al_err(message);
+}
+
+fn al_is_wellknown_url(target: Str) -> bool {
+    return al_is_url(target);
+}
+
+struct AlFindResult {
+    ok: bool,
+    err: Str,
+    load_index: i64,
+    index: i64,
+}
+
+fn al_find_err(msg: Str) -> AlFindResult {
+    return AlFindResult {
+        ok: false, err: msg, load_index: -1, index: -1,
+    };
+}
+
+fn al_find_integration(
+    client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>,
+    load_pool: &Vec<AlIntegration>, load_starts: &Vec<i64>,
+    load_counts: &Vec<i64>, input: &AlLoginInput
+) -> AlFindResult {
+    if input.has_target && al_is_wellknown_url(input.target) {
+        al_emit(client, al_event(2, al_s("Discovering authentication provider...")));
+        let added: AlUnitResult = al_client_wellknown(client, input.target);
+        if added.ok {
+            al_emit(client, al_spinner_stop(
+                al_s("Authentication provider discovered"), 0));
+        } else {
+            al_emit(client, al_spinner_stop(al_s("Discovery failed"), 1));
+            return al_find_err(added.err);
+        };
+    };
+    let loaded: AlLoadHead = al_client_load(client, load_meta);
+    if !loaded.ok { return al_find_err(loaded.err); };
+    let order: Vec<i64> = al_sort_integrations_in(
+        &load_pool, load_starts[loaded.index], load_counts[loaded.index]);
+    if input.has_target {
+        let resolved: AlIndexResult = al_resolve_integration_in(
+            &load_pool, &order, input.target);
+        if !resolved.ok { return al_find_err(resolved.err); };
+        return AlFindResult {
+            ok: true, err: al_s(""),
+            load_index: loaded.index, index: resolved.index,
+        };
+    };
+    // login_choices over the sorted list, as in the original.
+    let choices: Vec<AlChoice> = al_login_choices_in(
+        &load_pool, &order);
+    if len(choices) == 0 {
+        return al_find_err(al_s("No authentication integrations are available"));
+    };
+    let picked: AlStrResult = al_client_select_integration(client, &choices);
+    if !picked.ok { return al_find_err(picked.err); };
+    let resolved: AlIndexResult = al_resolve_integration_in(
+        &load_pool, &order, picked.value);
+    if !resolved.ok { return al_find_err(resolved.err); };
+    return AlFindResult {
+        ok: true, err: al_s(""),
+        load_index: loaded.index, index: resolved.index,
+    };
+}
+
+// method_indices are indices into integration.methods; the
+// result index is into integration.methods.
+fn al_choose_method(
+    client: &Vec<AlClient>, input: &AlLoginInput,
+    integration: &AlIntegration, method_indices: &Vec<i64>
+) -> AlIndexResult {
+    if input.has_method_target {
+        return al_resolve_method_in(
+            &integration.methods, method_indices, input.method_target);
+    };
+    if len(method_indices) == 1 {
+        return al_index_ok(method_indices[0]);
+    };
+    let required: AlUnitResult = al_require_interactive(
+        input,
+        al_s("Pass --method when running without an interactive terminal"));
+    if !required.ok { return al_index_err(required.err); };
+    let options: Vec<AlPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(method_indices) {
+        let m: AlMethod = integration.methods[method_indices[i]];
+        if m.kind == 0 {
+            let label: Str = al_s("API key");
+            if m.has_label { label = m.label; };
+            options.push(AlPair { key: al_s("key"), value: label });
+        } else if m.kind == 4 {
+            options.push(AlPair { key: al_s("env"), value: al_s("env") });
+        } else {
+            options.push(AlPair { key: m.id, value: m.label });
+        };
+        i = i + 1;
+    }
+    let picked: AlStrResult = al_client_select_method(client, &options);
+    if !picked.ok { return al_index_err(picked.err); };
+    return al_resolve_method_in(
+        &integration.methods, method_indices, picked.value);
+}
+
+// with_spinner's stop half; callers emit the start, run, then
+// finish (event/call logs each keep the original order).
+fn al_spinner_finish(
+    client: &Vec<AlClient>, ok_message: Str, fail_message: Str,
+    result: AlUnitResult
+) -> AlUnitResult {
+    if result.ok {
+        al_emit(client, al_spinner_stop(ok_message, 0));
+    } else {
+        al_emit(client, al_spinner_stop(fail_message, 1));
+    };
+    return result;
+}
+
+fn al_connected_message(integration: &AlIntegration) -> Str {
+    return str_cat(al_s("Connected to "), integration.name);
+}
+
+fn al_key_login(
+    client: &Vec<AlClient>, input: &AlLoginInput,
+    integration: &AlIntegration, method: &AlMethod,
+    has_answer: bool, answer: &Vec<JsonTField>
+) -> AlUnitResult {
+    let required: AlUnitResult = al_require_interactive(
+        input, al_s("API key input requires an interactive terminal"));
+    if !required.ok { return required; };
+    let message: Str = str_cat(
+        str_cat(al_s("Enter your "), integration.name), al_s(" API key"));
+    if method.has_label { message = method.label; };
+    let key: AlStrResult = al_client_prompt_secret(client, message);
+    if !key.ok { return al_err(key.err); };
+    if al_len(key.value) == 0 { return al_err(al_s("Required")); };
+    al_emit(client, al_event(2, al_s("Saving credential...")));
+    let result: AlUnitResult = al_client_connect_key(
+        client, integration.id, key.value, has_answer, answer);
+    return al_spinner_finish(
+        client, al_connected_message(integration),
+        al_s("Authentication failed"), result);
+}
+
+fn al_external_login(
+    client: &Vec<AlClient>, integration: &AlIntegration, method_id: Str,
+    has_answer: bool, answer: &Vec<JsonTField>
+) -> AlUnitResult {
+    al_emit(client, al_event(2, al_s("Saving credential...")));
+    let result: AlUnitResult = al_client_connect_external(
+        client, integration.id, method_id, has_answer, answer);
+    return al_spinner_finish(
+        client, al_connected_message(integration),
+        al_s("Authentication failed"), result);
+}
+
+struct AlWaitResult {
+    ok: bool,
+    err: Str,
+    status: AlAttemptStatus,
+}
+
+fn al_wait_for_oauth(
+    client: &Vec<AlClient>, integration_id: Str, attempt_id: Str
+) -> AlWaitResult {
+    let done: bool = false;
+    let result: AlWaitResult = AlWaitResult {
+        ok: false, err: al_s(""), status: al_status_pending(),
+    };
+    while !done {
+        let status: AlAttemptStatusResult =
+            al_client_oauth_status(client, integration_id, attempt_id);
+        if !status.ok {
+            result = AlWaitResult {
+                ok: false, err: status.err, status: al_status_pending(),
+            };
+            done = true;
+        } else if status.status.kind == 0 {
+            al_client_sleep(client, 500);
+        } else {
+            result = AlWaitResult {
+                ok: true, err: al_s(""), status: status.status,
+            };
+            done = true;
+        };
+    }
+    return result;
+}
+
+fn al_oauth_code_login(
+    client: &Vec<AlClient>, input: &AlLoginInput,
+    integration: &AlIntegration, attempt: &AlAttempt
+) -> AlUnitResult {
+    let required: AlUnitResult = al_require_interactive(
+        input,
+        al_s("This login requires an interactive terminal to enter the authorization code"));
+    if !required.ok { return required; };
+    let code: AlStrResult =
+        al_client_prompt_code(client, al_s("Paste the authorization code"));
+    if !code.ok { return al_err(code.err); };
+    if al_len(code.value) == 0 { return al_err(al_s("Required")); };
+    al_emit(client, al_event(2, al_s("Completing authorization...")));
+    let result: AlUnitResult = al_client_oauth_complete(
+        client, integration.id, attempt.attempt_id, code.value);
+    return al_spinner_finish(
+        client, al_connected_message(integration),
+        al_s("Authentication failed"), result);
+}
+
+fn al_oauth_auto_login(
+    client: &Vec<AlClient>, input: &AlLoginInput,
+    integration: &AlIntegration, attempt: &AlAttempt
+) -> AlUnitResult {
+    al_emit(client, al_event(5, al_s("Waiting for authorization...")));
+    let done: bool = false;
+    let result: AlUnitResult = al_ok();
+    while !done {
+        let status: AlAttemptStatusResult = al_client_oauth_status(
+            client, integration.id, attempt.attempt_id);
+        if !status.ok {
+            result = al_err(status.err);
+            done = true;
+        } else if status.status.kind == 0 {
+            if attempt.paste && input.interactive {
+                let code: AlStrResult = al_client_prompt_code(
+                    client,
+                    al_s("If the browser can't reach this machine, paste the URL it was redirected to"));
+                if !code.ok {
+                    result = al_err(code.err);
+                    done = true;
+                } else if al_len(code.value) == 0 {
+                    result = al_err(al_s("Required"));
+                    done = true;
+                } else {
+                    let completed: AlUnitResult = al_client_oauth_complete(
+                        client, integration.id, attempt.attempt_id, code.value);
+                    if completed.ok {
+                        let waited: AlWaitResult = al_wait_for_oauth(
+                            client, integration.id, attempt.attempt_id);
+                        if !waited.ok {
+                            result = al_err(waited.err);
+                        } else if waited.status.kind == 1 {
+                            al_emit(client, al_event(
+                                6, al_connected_message(integration)));
+                            result = al_ok();
+                        } else if waited.status.kind == 2 {
+                            result = al_err(waited.status.message);
+                        } else {
+                            result = al_err(al_s("Authorization expired"));
+                        };
+                        done = true;
+                    } else {
+                        al_emit(client, al_event(7, completed.err));
+                    };
+                };
+            } else {
+                al_client_sleep(client, 500);
+            };
+        } else if status.status.kind == 1 {
+            al_emit(client, al_event(6, al_connected_message(integration)));
+            result = al_ok();
+            done = true;
+        } else if status.status.kind == 2 {
+            result = al_err(status.status.message);
+            done = true;
+        } else {
+            result = al_err(al_s("Authorization expired"));
+            done = true;
+        };
+    }
+    return result;
+}
+
+fn al_oauth_login(
+    client: &Vec<AlClient>, input: &AlLoginInput,
+    integration: &AlIntegration, method_id: Str,
+    has_answer: bool, answer: &Vec<JsonTField>
+) -> AlUnitResult {
+    al_emit(client, al_event(2, al_s("Starting authorization...")));
+    let started: AlAttemptResult = al_client_oauth_connect(
+        client, integration.id, method_id, has_answer, answer,
+        false, al_s(""));
+    if !started.ok {
+        al_emit(client, al_spinner_stop(al_s("Authentication failed"), 1));
+        return al_err(started.err);
+    };
+    let attempt: AlAttempt = started.attempt;
+    al_emit(client, al_spinner_stop(al_s("Authorization started"), 0));
+    al_emit(client, al_event(4, attempt.instructions));
+    if attempt.has_notice {
+        al_emit(client, al_event(4, attempt.notice));
+    };
+    al_emit(client, al_event(4, attempt.url));
+    if input.interactive {
+        al_emit(client, al_event(9, attempt.url));
+    };
+    let result: AlUnitResult = al_ok();
+    if al_eq(attempt.mode, al_s("code")) {
+        result = al_oauth_code_login(client, input, integration, &attempt);
+    } else {
+        result = al_oauth_auto_login(client, input, integration, &attempt);
+    };
+    // Finalizer: cancel the attempt on the way out.
+    al_client_oauth_cancel(client, integration.id, attempt.attempt_id);
+    return result;
+}
+
+struct AlCommandWaitResult {
+    ok: bool,
+    err: Str,
+    status: AlCommandStatus,
+}
+
+fn al_command_update(
+    client: &Vec<AlClient>, printed: i64, message: Str
+) -> i64 {
+    let newline_at: i64 = al_rindex_of(message, 10);
+    let end_index: i64 = 0;
+    if newline_at >= 0 { end_index = newline_at + 1; };
+    if end_index > printed {
+        let output: Str = al_trim(al_sub(message, printed, end_index - printed));
+        if al_len(output) > 0 {
+            al_emit(client, al_event(8, output));
+        };
+        return end_index;
+    };
+    return printed;
+}
+
+fn al_command_login(
+    client: &Vec<AlClient>, integration: &AlIntegration, method_id: Str
+) -> AlUnitResult {
+    al_emit(client, al_event(2, al_s("Starting authentication command...")));
+    let started: AlCommandAttemptResult =
+        al_client_command_connect(client, integration.id, method_id);
+    if !started.ok {
+        al_emit(client, al_spinner_stop(al_s("Authentication failed"), 1));
+        return al_err(started.err);
+    };
+    let attempt_id: Str = started.attempt.command_attempt_id;
+    al_emit(client, al_spinner_stop(
+        al_s("Authentication command started"), 0));
+    al_emit(client, al_event(5, al_s("Waiting for authentication command...")));
+    let printed: i64 = 0;
+    let done: bool = false;
+    let result: AlUnitResult = al_ok();
+    while !done {
+        let status: AlCommandStatusResult =
+            al_client_command_status(client, integration.id, attempt_id);
+        if !status.ok {
+            result = al_err(status.err);
+            done = true;
+        } else if status.status.kind == 0 {
+            if status.status.has_message {
+                printed = al_command_update(client, printed, status.status.message);
+            };
+            al_client_sleep(client, 500);
+        } else if status.status.kind == 1 {
+            al_emit(client, al_event(6, al_connected_message(integration)));
+            result = al_ok();
+            done = true;
+        } else if status.status.kind == 2 {
+            result = al_err(status.status.message);
+            done = true;
+        } else {
+            result = al_err(al_s("Authentication expired"));
+            done = true;
+        };
+    }
+    al_client_command_cancel(client, integration.id, attempt_id);
+    return result;
+}
+
+fn al_login(
+    client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>,
+    load_pool: &Vec<AlIntegration>, load_starts: &Vec<i64>,
+    load_counts: &Vec<i64>, prompt: &Vec<AlPromptFieldResult>,
+    input: &AlLoginInput) -> AlUnitResult {
+    if !input.has_target {
+        let required: AlUnitResult = al_require_interactive(
+            input,
+            al_s("Pass an integration ID or name when running without an interactive terminal"));
+        if !required.ok { return required; };
+    };
+    al_emit(client, al_event(0, al_s("Connect an integration")));
+    let found: AlFindResult = al_find_integration(
+        client, load_meta, load_pool, load_starts, load_counts, input);
+    if !found.ok { return al_err(found.err); };
+    let ii: i64 = found.index;
+    let methods: Vec<i64> =
+        al_connect_methods(&load_pool[ii]);
+    if len(methods) == 0 {
+        return al_err(str_cat(
+            load_pool[ii].name,
+            al_s(" has no interactive login methods")));
+    };
+    let chosen: AlIndexResult = al_choose_method(
+        client, input,
+        &load_pool[ii], &methods);
+    if !chosen.ok { return al_err(chosen.err); };
+    let mi: i64 = chosen.index;
+    let method_kind: i64 = load_pool[ii].methods[mi].kind;
+    let method_id: Str = load_pool[ii].methods[mi].id;
+    let has_form: bool = false;
+    if method_kind != 2 {
+        has_form = al_method_has_form(
+            &load_pool[ii].methods[mi]);
+    };
+    let answered: AlAnswerResult = al_answer_form(
+        client, prompt, has_form,
+        &load_pool[ii].methods[mi].form, &input.answers);
+    if !answered.ok { return al_err(answered.err); };
+    let result: AlUnitResult = al_ok();
+    if method_kind == 0 {
+        result = al_key_login(
+            client, input,
+            &load_pool[ii],
+            &load_pool[ii].methods[mi],
+            answered.has_answer, &answered.answer);
+    } else if method_kind == 2 {
+        result = al_command_login(
+            client, &load_pool[ii], method_id);
+    } else if method_kind == 3 {
+        result = al_external_login(
+            client, &load_pool[ii], method_id,
+            answered.has_answer, &answered.answer);
+    } else if method_kind == 1 {
+        result = al_oauth_login(
+            client, input,
+            &load_pool[ii], method_id,
+            answered.has_answer, &answered.answer);
+    } else {
+        result = al_err(str_cat(
+            load_pool[ii].name,
+            al_s(" has no interactive login methods")));
+    };
+    if !result.ok { return result; };
+    al_emit(client, al_event(1, al_s("Done")));
+    return al_ok();
+}
+
+// ---- Logout / switch (account.ts + logout.ts + switch.ts) ----
+
+fn al_credential_connections(integration: &AlIntegration) -> Vec<AlPair> {
+    let out: Vec<AlPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integration.connections) {
+        match integration.connections[i] {
+            AuthConnection::Credential(cred) => {
+                out.push(AlPair { key: cred.id, value: cred.label });
+            },
+            AuthConnection::Env(_) => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_env_connection_names(integration: &AlIntegration) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integration.connections) {
+        match integration.connections[i] {
+            AuthConnection::Credential(_) => {},
+            AuthConnection::Env(env) => {
+                out.push(env.name);
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_choose_account_integration_in(
+    integrations: &Vec<AlIntegration>, order: &Vec<i64>,
+    has_target: bool, target: Str
+) -> AlIndexResult {
+    if has_target {
+        return al_resolve_integration_in(integrations, order, target);
+    };
+    let configured: i64 = 0;
+    let i: i64 = 0;
+    while i < len(order) {
+        let credentials: Vec<AlPair> =
+            al_credential_connections(&integrations[order[i]]);
+        if len(credentials) > 0 { configured = configured + 1; };
+        i = i + 1;
+    }
+    if configured == 0 {
+        return al_index_err(al_s("No stored credentials found"));
+    };
+    // The picker itself is CLI wiring; callers pass the picked
+    // id back as target.
+    return al_index_err(al_s("Select integration"));
+}
+
+fn al_choose_account_integration(
+    integrations: &Vec<AlIntegration>, has_target: bool, target: Str
+) -> AlIndexResult {
+    let order: Vec<i64> = al_identity_indices(len(integrations));
+    return al_choose_account_integration_in(
+        integrations, &order, has_target, target);
+}
+
+fn al_choose_credential(
+    integration: &AlIntegration, action: Str,
+    has_target: bool, target: Str
+) -> AlStrResult {
+    let credentials: Vec<AlPair> = al_credential_connections(integration);
+    if len(credentials) == 0 {
+        let environment: Vec<Str> = al_env_connection_names(integration);
+        if len(environment) > 0 && al_eq(action, al_s("log out")) {
+            return al_str_err(str_cat(
+                str_cat(
+                    str_cat(integration.name, al_s(" is authenticated through ")),
+                    al_join(&environment, al_s(", "))),
+                al_s("; unset the environment variable to disconnect")));
+        };
+        return al_str_err(str_cat(
+            al_s("No stored credentials for "), integration.name));
+    };
+    if !has_target {
+        return al_str_err(str_cat(
+            str_cat(
+                str_cat(al_s("Select "), integration.name),
+                al_s(" account to ")),
+            action));
+    };
+    let i: i64 = 0;
+    while i < len(credentials) {
+        if al_eq(credentials[i].key, target) {
+            return al_str_ok(credentials[i].key);
+        };
+        i = i + 1;
+    }
+    let matches: Vec<AlPair> = Vec::new();
+    let j: i64 = 0;
+    while j < len(credentials) {
+        if al_eq(al_lower(credentials[j].value), al_lower(target)) {
+            matches.push(credentials[j]);
+        };
+        j = j + 1;
+    }
+    if len(matches) == 1 { return al_str_ok(matches[0].key); };
+    if len(matches) == 0 {
+        return al_str_err(str_cat(
+            str_cat(
+                str_cat(al_s("Credential not found for "), integration.name),
+                al_s(": ")),
+            target));
+    };
+    let ids: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(matches) {
+        ids.push(matches[k].key);
+        k = k + 1;
+    }
+    return al_str_err(str_cat(
+        str_cat(
+            str_cat(al_s("Credential label \""), target),
+            al_s("\" is ambiguous. Use an ID: ")),
+        al_join(&ids, al_s(", "))));
+}
+
+struct AlAccountInput {
+    has_account_target: bool,
+    account_target: Str,
+    has_credential_target: bool,
+    credential_target: Str,
+    account_interactive: bool,
+}
+
+fn al_account_input(interactive: bool) -> AlAccountInput {
+    return AlAccountInput {
+        has_account_target: false,
+        account_target: al_s(""),
+        has_credential_target: false,
+        credential_target: al_s(""),
+        account_interactive: interactive,
+    };
+}
+
+// perform_kind: 0 = remove (logout), 1 = activate (switch).
+fn al_account_flow(
+    client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>,
+    load_pool: &Vec<AlIntegration>, load_starts: &Vec<i64>,
+    load_counts: &Vec<i64>, intro: Str, action: Str, progress: Str,
+    success: Str, failure: Str, perform_kind: i64,
+    input: &AlAccountInput
+) -> AlUnitResult {
+    if !input.has_account_target && !input.account_interactive {
+        return al_err(al_s(
+            "Pass an integration ID or name when running without an interactive terminal"));
+    };
+    if !input.has_credential_target && !input.account_interactive {
+        return al_err(al_s(
+            "Pass a credential ID or label when running without an interactive terminal"));
+    };
+    al_emit(client, al_event(0, intro));
+    let loaded: AlLoadHead = al_client_load(client, load_meta);
+    if !loaded.ok { return al_err(loaded.err); };
+    let order: Vec<i64> = al_sort_integrations_in(
+        &load_pool, load_starts[loaded.index], load_counts[loaded.index]);
+    let chosen: AlIndexResult = al_choose_account_integration_in(
+        &load_pool, &order,
+        input.has_account_target, input.account_target);
+    if !chosen.ok { return al_err(chosen.err); };
+    let credential: AlStrResult = al_choose_credential(
+        &load_pool[chosen.index], action,
+        input.has_credential_target, input.credential_target);
+    if !credential.ok { return al_err(credential.err); };
+    al_emit(client, al_event(2, progress));
+    let performed: AlUnitResult =
+        al_client_perform(client, perform_kind, credential.value);
+    let finished: AlUnitResult = al_spinner_finish(
+        client,
+        str_cat(str_cat(success, al_s(" ")),
+            load_pool[chosen.index].name),
+        failure, performed);
+    if !finished.ok { return finished; };
+    al_emit(client, al_event(1, al_s("Done")));
+    return al_ok();
+}
+
+fn al_logout(
+    client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>,
+    load_pool: &Vec<AlIntegration>, load_starts: &Vec<i64>,
+    load_counts: &Vec<i64>, input: &AlAccountInput) -> AlUnitResult {
+    return al_account_flow(
+        client, load_meta, load_pool, load_starts, load_counts,
+        al_s("Log out of an account"), al_s("log out"),
+        al_s("Removing credential..."), al_s("Removed account from"),
+        al_s("Failed to remove credential"), 0, input);
+}
+
+fn al_switch(
+    client: &Vec<AlClient>, load_meta: &Vec<AlUnitResult>,
+    load_pool: &Vec<AlIntegration>, load_starts: &Vec<i64>,
+    load_counts: &Vec<i64>, input: &AlAccountInput) -> AlUnitResult {
+    return al_account_flow(
+        client, load_meta, load_pool, load_starts, load_counts,
+        al_s("Switch account"), al_s("switch to"),
+        al_s("Switching account..."), al_s("Switched account for"),
+        al_s("Failed to switch account"), 1, input);
+}
+
+// ---- Export / import (export.ts + import.ts) ----
+
+fn al_export_warning() -> Str {
+    return al_s("Warning: the output contains secrets; redirect it to a file or pipe it to auth import");
+}
+
+struct AlExportResult {
+    ok: bool,
+    err: Str,
+    has_warning: bool,
+    warning: Str,
+    text: Str,
+}
+
+// Returns (stderr warning option, stdout text).
+fn al_export_output(
+    tty: bool, integrations: &Vec<AlIntegration>,
+    has_target: bool, target: Str, entries: &Vec<CrEntry>
+) -> AlExportResult {
+    let has_id: bool = false;
+    let integration_id: Str = al_s("");
+    if has_target {
+        let resolved: AlIndexResult =
+            al_resolve_integration(integrations, target);
+        if !resolved.ok {
+            return AlExportResult {
+                ok: false, err: resolved.err,
+                has_warning: false, warning: al_s(""), text: al_s(""),
+            };
+        };
+        has_id = true;
+        integration_id = integrations[resolved.index].id;
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !has_id || al_eq(entries[i].integration_id, integration_id) {
+            items.push(cr_entry_to_json(&entries[i]));
+        };
+        i = i + 1;
+    }
+    let text: Str = str_cat(
+        json_t_to_string_pretty(JsonT::JArray(items)), al_s("\n"));
+    return AlExportResult {
+        ok: true,
+        err: al_s(""),
+        has_warning: tty,
+        warning: al_export_warning(),
+        text: text,
+    };
+}
+
+fn al_import_no_input_error() -> Str {
+    return al_s("Pipe auth export output into stdin or pass a file to import");
+}
+
+struct AlImportResult {
+    ok: bool,
+    err: Str,
+    summary: Str,
+    store: CrStore,
+}
+
+fn al_import_err(store: CrStore, msg: Str) -> AlImportResult {
+    return AlImportResult {
+        ok: false, err: msg, summary: al_s(""), store: store,
+    };
+}
+
+// Import into the credential store: existing ids are skipped;
+// the exported active selection is adopted only for
+// integrations new to the destination. Returns the stderr
+// summary line and the updated store.
+struct AlImportDecode {
+    ok: bool,
+    err: Str,
+    credentials: Vec<CrEntry>,
+}
+
+struct AlImportItems {
+    ok: bool,
+    err: Str,
+    items: Vec<JsonT>,
+}
+
+fn al_import_items(text: Str) -> AlImportItems {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    let json: JsonT = match parsed {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+    let parse_failed: bool = match parsed {
+        Some(_) => { false },
+        None => { true }
+    };
+    if parse_failed {
+        return AlImportItems {
+            ok: false,
+            err: al_s("Expected a valid JSON string"),
+            items: Vec::new(),
+        };
+    };
+    let items: Vec<JsonT> = match json {
+        JsonT::JArray(items) => { items },
+        _ => { Vec::new() }
+    };
+    let is_array: bool = match json {
+        JsonT::JArray(_) => { true },
+        _ => { false }
+    };
+    if !is_array {
+        return AlImportItems {
+            ok: false, err: al_s("Expected array"), items: Vec::new(),
+        };
+    };
+    return AlImportItems { ok: true, err: al_s(""), items: items };
+}
+
+fn al_import_decode(text: Str) -> AlImportDecode {
+    let parsed: AlImportItems = al_import_items(text);
+    if !parsed.ok {
+        return AlImportDecode {
+            ok: false, err: parsed.err, credentials: Vec::new(),
+        };
+    };
+    let credentials: Vec<CrEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed.items) {
+        let decoded: CrEntryResult = cr_entry_of_json(&parsed.items[i]);
+        if !decoded.ok {
+            return AlImportDecode {
+                ok: false, err: decoded.err, credentials: Vec::new(),
+            };
+        };
+        credentials.push(decoded.entry);
+        i = i + 1;
+    }
+    return AlImportDecode { ok: true, err: al_s(""), credentials: credentials };
+}
+
+fn al_import_summary(imported: i64, total: i64) -> Str {
+    let noun: Str = al_s("credentials");
+    if imported == 1 { noun = al_s("credential"); };
+    let summary: Str = str_cat(
+        str_cat(
+            str_cat(al_s("Imported "), al_int_str(imported)),
+            al_s(" ")),
+        noun);
+    if total > imported {
+        summary = str_cat(
+            str_cat(
+                str_cat(summary, al_s(", skipped ")),
+                al_int_str(total - imported)),
+            al_s(" already present"));
+    };
+    return summary;
+}
+
+// cr_create with Some(true) does not move the active
+// selection when the integration already has an active
+// entry (verified against the credential crate), while
+// the original Credential.create does; restore the
+// selection directly on the returned store.
+fn al_import_fix_active(
+    store: CrStore, integration_id: Str, credential_id: Str
+) -> CrStore {
+    let i: i64 = 0;
+    while i < len(store.rows) {
+        if al_eq(store.rows[i].entry.integration_id, integration_id) {
+            store.rows[i].entry.active =
+                al_eq(store.rows[i].entry.id, credential_id);
+        };
+        i = i + 1;
+    }
+    return store;
+}
+
+fn al_import_apply(
+    store: CrStore, credentials: &Vec<CrEntry>
+) -> AlImportResult {
+    let existing_idx: Vec<i64> = cr_all_idx(&store);
+    let existing_ids: Vec<Str> = Vec::new();
+    let existing_integrations: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(existing_idx) {
+        existing_ids.push(store.rows[existing_idx[j]].entry.id);
+        existing_integrations.push(
+            store.rows[existing_idx[j]].entry.integration_id);
+        j = j + 1;
+    }
+    let seen_ids: Vec<Str> = Vec::new();
+    let s: i64 = 0;
+    while s < len(existing_ids) {
+        seen_ids.push(existing_ids[s]);
+        s = s + 1;
+    }
+    let imported: i64 = 0;
+    let k: i64 = 0;
+    while k < len(credentials) {
+        if !al_str_mem(&seen_ids, credentials[k].id) {
+            seen_ids.push(credentials[k].id);
+            // seen_ids order is unobservable (membership only);
+            // the original prepends.
+            let activate: bool = credentials[k].active
+                && !al_str_mem(
+                    &existing_integrations, credentials[k].integration_id);
+            let created: CrCreateResult = cr_create(
+                store, Some(credentials[k].id), Some(credentials[k].label),
+                Some(activate), credentials[k].integration_id,
+                cr_clone_value(&credentials[k].value));
+            store = created.store;
+            if activate {
+                store = al_import_fix_active(
+                    store, credentials[k].integration_id,
+                    credentials[k].id);
+            };
+            imported = imported + 1;
+        };
+        k = k + 1;
+    }
+    return AlImportResult {
+        ok: true,
+        err: al_s(""),
+        summary: al_import_summary(imported, len(credentials)),
+        store: store,
+    };
+}
+
+fn al_import_text(store: CrStore, text: Str) -> AlImportResult {
+    let decoded: AlImportDecode = al_import_decode(text);
+    if !decoded.ok { return al_import_err(store, decoded.err); };
+    return al_import_apply(store, &decoded.credentials);
+}
