@@ -1,0 +1,4 @@
+name = "embedding"
+deps = ["str_util", "json", "float_bits_util", "ai_request_transport", "shell_result"]
+entry = "src/embedding.sla"
+oracle = "lib/embedding.ml (value/error/usage/response/model/request types, merge_json_records, body shaping for openai/google/vertex-embed-content/vertex-predict, response decoding incl. base64 float32, client split/join/count with injected send, provider model constructors)"
