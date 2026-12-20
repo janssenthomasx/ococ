@@ -1,0 +1,549 @@
+// Reference -- SLA port of lib/reference.ml (core/src/
+// reference.ts): named local/Git sources registered through
+// State transforms.
+//
+// Port notes:
+// - Repository pure functions come from repository_surface.sla
+//   (faithful lib/repository.ml port; github_base threads the
+//   OPENCODE_REPO_CLONE_GITHUB_BASE_URL env value).
+// - Plugin_transform.State is modeled as a data-coded state
+//   machine: transforms are scripted editor-op lists
+//   (RefEditorOp) instead of closures (no first-class
+//   callbacks, GAPS.md G10/G12); State.get rebuild semantics
+//   (initial -> apply transforms in order), State.changes
+//   projection dedup (notify only when the serialized
+//   infos_to_json projection differs, first always runs),
+//   changed/reload invalidation and transform unregister are
+//   reproduced. Batching, shutdown and transform groups are
+//   host-level State concerns outside this module's surface
+//   and are not modeled (single-state, non-batched path).
+// - Injected host effects (ensure, publish, schedule) are
+//   recorded as data: ensure_log entries, publish_count,
+//   schedule_count/cancel_count and the polling flag. The
+//   timer fires through ref_fire_timer. ensure itself is
+//   host code; refresh reproduces the original's
+//   try/with swallow around parse_remote+ensure (a
+//   parse_remote failure records no ensure call).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "repository_surface.sla"
+
+struct RefLocalSource {
+    path: Str,
+    description: Option<Str>,
+    hidden: Option<bool>,
+}
+
+struct RefGitSource {
+    repository: Str,
+    branch: Option<Str>,
+    description: Option<Str>,
+    hidden: Option<bool>,
+}
+
+enum RefSource {
+    Local(RefLocalSource),
+    Git(RefGitSource),
+}
+
+struct RefNamedSource {
+    name: Str,
+    source: RefSource,
+}
+
+struct RefInfo {
+    name: Str,
+    path: Str,
+    description: Option<Str>,
+    hidden: Option<bool>,
+    source: RefSource,
+}
+
+fn ref_updated_event() -> Str {
+    return str_from_string("reference.updated");
+}
+
+fn ref_description_of(source: RefSource) -> Option<Str> {
+    return match source {
+        RefSource::Local(local) => { local.description },
+        RefSource::Git(git) => { git.description }
+    };
+}
+
+fn ref_hidden_of(source: RefSource) -> Option<bool> {
+    return match source {
+        RefSource::Local(local) => { local.hidden },
+        RefSource::Git(git) => { git.hidden }
+    };
+}
+
+fn ref_branch_ok(branch: Option<Str>) -> bool {
+    return match branch {
+        Some(b) => {
+            match repo_validate_branch(b) {
+                Ok(_v) => { true },
+                Err(_e) => { false }
+            }
+        },
+        None => { true }
+    };
+}
+
+fn ref_info_of(repos: Str, github_base: Option<Str>, named: RefNamedSource) -> Option<RefInfo> {
+    return match named.source {
+        RefSource::Local(local) => {
+            Some(RefInfo {
+                name: named.name,
+                path: local.path,
+                description: local.description,
+                hidden: local.hidden,
+                source: named.source,
+            })
+        },
+        RefSource::Git(git) => {
+            ref_git_info(repos, github_base, named.name, git, named.source)
+        }
+    };
+}
+
+fn ref_git_info(repos: Str, github_base: Option<Str>, name: Str, git: RefGitSource, source: RefSource) -> Option<RefInfo> {
+    return match repo_parse(git.repository, github_base) {
+        Some(reference) => {
+            if !repo_is_remote(reference) {
+                None
+            } else if !ref_branch_ok(git.branch) {
+                None
+            } else {
+                Some(RefInfo {
+                    name: name,
+                    path: repo_cache_path(repos, reference, git.branch),
+                    description: git.description,
+                    hidden: git.hidden,
+                    source: source,
+                })
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ref_list_of(repos: Str, github_base: Option<Str>, sources: &Vec<RefNamedSource>) -> Vec<RefInfo> {
+    let out: Vec<RefInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        match ref_info_of(repos, github_base, sources[i]) {
+            Some(info) => { out.push(info); },
+            None => { out = out; }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ref_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: str_from_string(key), value: value };
+}
+
+fn ref_push_field(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(ref_field(key, value));
+    return fields;
+}
+
+fn ref_push_opt_string(fields: Vec<JsonTField>, key: string, value: Option<Str>) -> Vec<JsonTField> {
+    return match value {
+        Some(v) => { ref_push_field(fields, key, JsonT::JString(v)) },
+        None => { fields }
+    };
+}
+
+fn ref_push_opt_bool(fields: Vec<JsonTField>, key: string, value: Option<bool>) -> Vec<JsonTField> {
+    return match value {
+        Some(v) => { ref_push_field(fields, key, JsonT::JBool(v)) },
+        None => { fields }
+    };
+}
+
+fn ref_source_to_json(source: RefSource) -> JsonT {
+    return match source {
+        RefSource::Local(local) => {
+            let fs: Vec<JsonTField> = Vec::new();
+            let f1: Vec<JsonTField> = ref_push_field(fs, "type", JsonT::JString(str_from_string("local")));
+            let f2: Vec<JsonTField> = ref_push_field(f1, "path", JsonT::JString(local.path));
+            let f3: Vec<JsonTField> = ref_push_opt_string(f2, "description", local.description);
+            JsonT::JObject(ref_push_opt_bool(f3, "hidden", local.hidden))
+        },
+        RefSource::Git(git) => {
+            let fs: Vec<JsonTField> = Vec::new();
+            let f1: Vec<JsonTField> = ref_push_field(fs, "type", JsonT::JString(str_from_string("git")));
+            let f2: Vec<JsonTField> = ref_push_field(f1, "repository", JsonT::JString(git.repository));
+            let f3: Vec<JsonTField> = ref_push_opt_string(f2, "branch", git.branch);
+            let f4: Vec<JsonTField> = ref_push_opt_string(f3, "description", git.description);
+            JsonT::JObject(ref_push_opt_bool(f4, "hidden", git.hidden))
+        }
+    };
+}
+
+fn ref_push_json(items: Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    items.push(value);
+    return items;
+}
+
+fn ref_info_to_json(info: RefInfo) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = ref_push_field(fs, "name", JsonT::JString(info.name));
+    let f2: Vec<JsonTField> = ref_push_field(f1, "path", JsonT::JString(info.path));
+    return JsonT::JObject(ref_push_field(f2, "source", ref_source_to_json(info.source)));
+}
+
+fn ref_infos_to_json(infos: Vec<RefInfo>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos) {
+        items = ref_push_json(items, ref_info_to_json(infos[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+
+// ---- JsonT printer (lib/json.ml Json.to_string + escape_into)
+
+fn ref_json_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out.push(92); out.push(34); }
+        else if c == 92 { out.push(92); out.push(92); }
+        else if c == 10 { out.push(92); out.push(110); }
+        else if c == 13 { out.push(92); out.push(114); }
+        else if c == 9 { out.push(92); out.push(116); }
+        else if c == 8 { out.push(92); out.push(98); }
+        else if c == 12 { out.push(92); out.push(102); }
+        else if c < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = c >> 4;
+            let lo: i64 = c & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn ref_json_push_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ref_json_write(out: Vec<u8>, v: JsonT) -> Vec<u8> {
+    return match v {
+        JsonT::JNull => { ref_json_push_str(out, str_from_string("null")) },
+        JsonT::JBool(b) => { ref_json_write_bool(out, b) },
+        JsonT::JNumber(raw) => { ref_json_push_str(out, raw) },
+        JsonT::JString(s) => { ref_json_escape_into(out, s) },
+        JsonT::JArray(items) => { ref_json_write_array(out, items) },
+        JsonT::JObject(fields) => { ref_json_write_object(out, fields) }
+    };
+}
+
+fn ref_json_write_bool(out: Vec<u8>, b: bool) -> Vec<u8> {
+    if b { return ref_json_push_str(out, str_from_string("true")); };
+    return ref_json_push_str(out, str_from_string("false"));
+}
+
+fn ref_json_write_array(out: Vec<u8>, items: Vec<JsonT>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = ref_json_write(out, items[i]);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn ref_json_write_object(out: Vec<u8>, fields: Vec<JsonTField>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = ref_json_escape_into(out, fields[i].key);
+        out.push(58);
+        out = ref_json_write(out, fields[i].value);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn ref_json_to_string(v: JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    return str_from_vec(ref_json_write(out, v));
+}
+
+// ---- editor (pure functions over the source list)
+
+fn ref_editor_add(sources: Vec<RefNamedSource>, name: Str, source: RefSource) -> Vec<RefNamedSource> {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(sources) {
+        if str_equal(sources[i].name, name) { found = true; };
+        i = i + 1;
+    }
+    if found {
+        let out: Vec<RefNamedSource> = Vec::new();
+        let j: i64 = 0;
+        while j < len(sources) {
+            if str_equal(sources[j].name, name) {
+                out.push(RefNamedSource { name: sources[j].name, source: source });
+            } else {
+                out.push(sources[j]);
+            };
+            j = j + 1;
+        }
+        return out;
+    };
+    sources.push(RefNamedSource { name: name, source: source });
+    return sources;
+}
+
+fn ref_editor_remove(sources: Vec<RefNamedSource>, name: Str) -> Vec<RefNamedSource> {
+    let out: Vec<RefNamedSource> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        if !str_equal(sources[i].name, name) { out.push(sources[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ref_editor_get(sources: Vec<RefNamedSource>, name: Str) -> Option<RefSource> {
+    let out: Option<RefSource> = None;
+    let i: i64 = 0;
+    while i < len(sources) {
+        if str_equal(sources[i].name, name) { out = Some(sources[i].source); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- service state machine
+
+enum RefEditorOp {
+    Add(RefNamedSource),
+    Remove(Str),
+}
+
+struct RefTransform {
+    id: i64,
+    ops: Vec<RefEditorOp>,
+}
+
+struct RefEnsureCall {
+    host: Str,
+    path: Str,
+    remote: Str,
+    branch: Option<Str>,
+    refresh: Str,
+}
+
+struct RefService {
+    repos: Str,
+    github_base: Option<Str>,
+    transforms: Vec<RefTransform>,
+    next_transform_id: i64,
+    sources: Vec<RefNamedSource>,
+    dirty: bool,
+    published: Option<Str>,
+    polling: bool,
+    ensure_log: Vec<RefEnsureCall>,
+    publish_count: i64,
+    schedule_count: i64,
+    cancel_count: i64,
+    last_schedule_interval: i64,
+}
+
+fn ref_make_service(repos: Str, github_base: Option<Str>) -> RefService {
+    let transforms: Vec<RefTransform> = Vec::new();
+    let sources: Vec<RefNamedSource> = Vec::new();
+    let ensure_log: Vec<RefEnsureCall> = Vec::new();
+    return RefService {
+        repos: repos,
+        github_base: github_base,
+        transforms: transforms,
+        next_transform_id: 0,
+        sources: sources,
+        dirty: false,
+        published: None,
+        polling: false,
+        ensure_log: ensure_log,
+        publish_count: 0,
+        schedule_count: 0,
+        cancel_count: 0,
+        last_schedule_interval: 0,
+    };
+}
+
+fn ref_apply_op(sources: Vec<RefNamedSource>, op: &RefEditorOp) -> Vec<RefNamedSource> {
+    return match op {
+        RefEditorOp::Add(named) => { ref_editor_add(sources, named.name, named.source) },
+        RefEditorOp::Remove(name) => { ref_editor_remove(sources, name) }
+    };
+}
+
+fn ref_apply_transform(sources: Vec<RefNamedSource>, ops: &Vec<RefEditorOp>) -> Vec<RefNamedSource> {
+    let out: Vec<RefNamedSource> = sources;
+    let i: i64 = 0;
+    while i < len(ops) {
+        out = ref_apply_op(out, &ops[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ref_rebuild(service: &RefService) {
+    let sources: Vec<RefNamedSource> = Vec::new();
+    let i: i64 = 0;
+    while i < len(service.transforms) {
+        sources = ref_apply_transform(sources, &service.transforms[i].ops);
+        i = i + 1;
+    }
+    service.sources = sources;
+    service.dirty = false;
+}
+
+fn ref_get(service: &RefService) {
+    if service.dirty { ref_rebuild(service); };
+}
+
+fn ref_has_git(service: &RefService) -> bool {
+    let infos: Vec<RefInfo> = ref_list_of(service.repos, service.github_base, &service.sources);
+    let i: i64 = 0;
+    while i < len(infos) {
+        match infos[i].source {
+            RefSource::Git(_g) => { return true; },
+            RefSource::Local(_l) => { i = i; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ref_sync_polling(service: &RefService) {
+    if ref_has_git(service) {
+        if !service.polling {
+            service.polling = true;
+            service.schedule_count = service.schedule_count + 1;
+            service.last_schedule_interval = 3600000;
+        };
+    } else {
+        if service.polling {
+            service.polling = false;
+            service.cancel_count = service.cancel_count + 1;
+        };
+    };
+}
+
+fn ref_refresh_one(service: &RefService, info: RefInfo) {
+    match info.source {
+        RefSource::Local(_l) => { service = service; },
+        RefSource::Git(git) => {
+            match repo_parse_remote(git.repository, service.github_base) {
+                Ok(reference) => {
+                    service.ensure_log.push(RefEnsureCall {
+                        host: reference.host,
+                        path: reference.path,
+                        remote: reference.remote,
+                        branch: git.branch,
+                        refresh: str_from_string("daily"),
+                    });
+                },
+                Err(_e) => { service = service; }
+            }
+        }
+    }
+}
+
+fn ref_refresh(service: &RefService) {
+    let infos: Vec<RefInfo> = ref_list_of(service.repos, service.github_base, &service.sources);
+    let i: i64 = 0;
+    while i < len(infos) {
+        ref_refresh_one(service, infos[i]);
+        i = i + 1;
+    }
+}
+
+fn ref_notify(service: &RefService) {
+    ref_get(service);
+    let projection: Str = ref_json_to_string(ref_infos_to_json(ref_list_of(service.repos, service.github_base, &service.sources)));
+    let changed: bool = true;
+    match service.published {
+        Some(prev) => { changed = !str_equal(prev, projection); },
+        None => { changed = true; }
+    }
+    if !changed { return; };
+    service.published = Some(projection);
+    ref_sync_polling(service);
+    ref_refresh(service);
+    service.publish_count = service.publish_count + 1;
+}
+
+fn ref_changed(service: &RefService) {
+    service.dirty = true;
+    ref_notify(service);
+}
+
+fn ref_transform(service: &RefService, ops: Vec<RefEditorOp>) -> i64 {
+    let id: i64 = service.next_transform_id;
+    service.next_transform_id = id + 1;
+    service.transforms.push(RefTransform { id: id, ops: ops });
+    ref_changed(service);
+    return id;
+}
+
+fn ref_unregister(service: &RefService, id: i64) {
+    let kept: Vec<RefTransform> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(service.transforms) {
+        if service.transforms[i].id == id {
+            removed = true;
+        } else {
+            kept.push(service.transforms[i]);
+        };
+        i = i + 1;
+    }
+    if !removed { return; };
+    service.transforms = kept;
+    service.dirty = true;
+    ref_changed(service);
+}
+
+fn ref_reload(service: &RefService) {
+    ref_changed(service);
+}
+
+fn ref_list(service: &RefService) -> Vec<RefInfo> {
+    ref_get(service);
+    return ref_list_of(service.repos, service.github_base, &service.sources);
+}
+
+fn ref_fire_timer(service: &RefService) {
+    if !service.polling { return; };
+    service.polling = false;
+    ref_get(service);
+    ref_refresh(service);
+    ref_sync_polling(service);
+}

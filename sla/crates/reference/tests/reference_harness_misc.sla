@@ -1,0 +1,463 @@
+// Differential harness for the reference crate. Prints
+// canonical lines; oracle/main.ml prints the identical format
+// from lib/reference.ml + lib/repository.ml with the real
+// Plugin_transform.State. Compare with run_reference_diff.sh.
+@import "../src/reference.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn ref_canon(r: RepoRef) -> Str {
+    let segs: Str = lit("");
+    let i: i64 = 0;
+    while i < len(r.segments) {
+        if i > 0 { segs = str_cat(segs, lit(",")); };
+        segs = str_cat(segs, esc(r.segments[i]));
+        i = i + 1;
+    }
+    let s: Str = esc(r.host);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(r.path));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, segs);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(r.repo));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(r.remote));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(r.label));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, opt_esc(r.protocol));
+    return s;
+}
+
+fn parse_case(i: i64, input: Str) {
+    let parsed: Option<RepoRef> = repo_parse(input, None);
+    let out: Str = lit("NONE");
+    match parsed {
+        Some(r) => { out = ref_canon(r); },
+        None => { out = lit("NONE"); }
+    }
+    let s: Str = lit("parse ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+    premote_from(i, input, parsed);
+}
+
+fn premote_from(i: i64, input: Str, parsed: Option<RepoRef>) {
+    let out: Str = lit("");
+    match parsed {
+        Some(r) => {
+            if repo_is_remote(r) {
+                out = str_cat(lit("OK "), ref_canon(r));
+            } else {
+                out = lit("ERR1 ");
+                out = str_cat(out, esc(input));
+                out = str_cat(out, lit(" "));
+                out = str_cat(out, esc(lit("Local file repositories are not supported")));
+            };
+        },
+        None => {
+            out = lit("ERR0 ");
+            out = str_cat(out, esc(input));
+            out = str_cat(out, lit(" "));
+            out = str_cat(out, esc(lit("Repository must be a git URL, host/path reference, or GitHub owner/repo shorthand")));
+        }
+    }
+    let s: Str = lit("premote ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+}
+
+fn premote_case(i: i64, input: Str) {
+    let out: Str = lit("");
+    match repo_parse_remote(input, None) {
+        Ok(r) => { out = str_cat(lit("OK "), ref_canon(r)); },
+        Err(e) => {
+            out = lit("ERR");
+            out = str_cat(out, num(e.kind));
+            out = str_cat(out, lit(" "));
+            out = str_cat(out, esc(e.input));
+            out = str_cat(out, lit(" "));
+            out = str_cat(out, esc(e.message));
+        }
+    }
+    let s: Str = lit("premote ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+}
+
+fn branch_case(i: i64, b: Str) {
+    let out: Str = lit("OK");
+    match repo_validate_branch(b) {
+        Ok(_v) => { out = lit("OK"); },
+        Err(e) => {
+            out = lit("ERR");
+            out = str_cat(out, num(e.kind));
+            out = str_cat(out, lit(" "));
+            out = str_cat(out, esc(e.input));
+            out = str_cat(out, lit(" "));
+            out = str_cat(out, esc(e.message));
+        }
+    }
+    let s: Str = lit("branch ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+}
+
+fn parse_cases_a() {
+    parse_case(0, lit("owner/repo"));
+    parse_case(1, lit("owner/repo.git"));
+    parse_case(2, lit(" github:owner/repo "));
+    parse_case(3, lit("github:owner"));
+    parse_case(4, lit("github:a/b/c"));
+    parse_case(5, lit("github:ow ner/repo"));
+    parse_case(6, lit("git@github.com:owner/repo.git"));
+    parse_case(7, lit("git@gitlab.example.com:group/sub/repo"));
+    parse_case(8, lit("host:path"));
+    parse_case(9, lit("localhost:repo"));
+    parse_case(10, lit("a:b"));
+    parse_case(11, lit("https://github.com/owner/repo.git"));
+    parse_case(12, lit("https://github.com/owner/repo/"));
+    parse_case(13, lit("https://user@Example.COM/Owner/Repo"));
+    parse_case(14, lit("https://example.com/a/b/c"));
+    parse_case(15, lit("https://example.com/a%20b/c"));
+    parse_case(16, lit("https://example.com/%2e%2e/x"));
+    parse_case(17, lit("https://example.com/a/../b"));
+    parse_case(18, lit("https://example.com:8080/a/b"));
+    parse_case(19, lit("file:///tmp/repo"));
+    parse_case(20, lit("file://host/path/repo.git"));
+    parse_case(21, lit("file:relative/path"));
+    parse_case(22, lit("file:///C:/repos/x"));
+    parse_case(23, lit("git+https://github.com/o/r.git#branch"));
+    parse_case(24, lit("o/r#frag"));
+    parse_case(25, lit(""));
+}
+
+fn parse_cases_b() {
+    parse_case(26, lit("   "));
+    parse_case(27, lit("single"));
+    parse_case(28, lit("a/b/c"));
+    parse_case(29, lit("example.com/a/b"));
+    parse_case(30, lit("localhost/a/b"));
+    parse_case(31, lit("-bad.com/a/b"));
+    parse_case(32, lit("exa mple.com/a/b"));
+    parse_case(33, lit("a//b"));
+    parse_case(34, lit("o/r/"));
+    parse_case(35, lit("o/.git"));
+    parse_case(36, lit("o/.."));
+    parse_case(37, lit("o/."));
+    parse_case(38, lit("git@github.com:o/r.git/"));
+    parse_case(39, lit("ssh://git@github.com/o/r.git"));
+    parse_case(40, lit("https://github.com/o/r.git?x=1"));
+    parse_case(41, lit("https://a:/x/y"));
+    parse_case(42, lit("o/r.git.git"));
+    parse_case(43, lit("UPPER/Repo"));
+    parse_case(44, lit("git@github.com:o/r"));
+    parse_case(45, lit("https://github.com/o"));
+    parse_case(46, lit("https://github.com/"));
+    parse_case(47, lit("ftp://h/o/r"));
+    parse_case(48, lit("file://"));
+    parse_case(49, lit("file:///"));
+}
+
+fn branch_cases() {
+    branch_case(0, lit("main"));
+    branch_case(1, lit("feat/x-1.2_y"));
+    branch_case(2, lit(""));
+    branch_case(3, lit("-x"));
+    branch_case(4, lit("a..b"));
+    branch_case(5, lit("a b"));
+    branch_case(6, lit("a:b"));
+    branch_case(7, lit("a\\b"));
+    branch_case(8, lit(".hidden"));
+    branch_case(9, lit("a."));
+    branch_case(10, lit(".."));
+    branch_case(11, lit("a/b..c"));
+    branch_case(12, lit("release-1.0"));
+    branch_case(13, lit("a/b/c"));
+}
+
+fn gbase_cases() {
+    let out1: Str = lit("NONE");
+    match repo_parse(lit("o/r"), Some(lit("https://mirror.example/gh"))) {
+        Some(r) => { out1 = ref_canon(r); },
+        None => { out1 = lit("NONE"); }
+    }
+    str_println(str_cat(lit("gbase1 "), out1));
+    let out2: Str = lit("NONE");
+    match repo_parse(lit("https://github.com/o/r"), Some(lit("https://mirror.example/gh/"))) {
+        Some(r) => { out2 = ref_canon(r); },
+        None => { out2 = lit("NONE"); }
+    }
+    str_println(str_cat(lit("gbase2 "), out2));
+    let out3: Str = lit("NONE");
+    match repo_parse(lit("o/r"), Some(lit(""))) {
+        Some(r) => { out3 = ref_canon(r); },
+        None => { out3 = lit("NONE"); }
+    }
+    str_println(str_cat(lit("gbase3 "), out3));
+}
+
+fn cache_case(i: i64, root: Str, input: Str, branch: Option<Str>) {
+    let out: Str = lit("NONE");
+    match repo_parse(input, None) {
+        Some(r) => { out = esc(repo_cache_path(root, r, branch)); },
+        None => { out = lit("NONE"); }
+    }
+    let s: Str = lit("cache ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+}
+
+fn cache_cases() {
+    cache_case(0, lit("/cache"), lit("o/r"), None);
+    cache_case(1, lit("/cache/"), lit("o/r"), Some(lit("main")));
+    cache_case(2, lit(""), lit("example.com/a/b"), Some(lit("feat/x")));
+    cache_case(3, lit("/c"), lit("https://example.com:8080/a/b"), Some(lit("")));
+    cache_case(4, lit("/c"), lit("file:///tmp/repo"), None);
+    cache_case(5, lit("/c"), lit("https://a:/x/y"), Some(lit("b")));
+    cache_case(6, lit("/c"), lit("git@gitlab.example.com:g/s/r"), Some(lit("rel-1.0")));
+}
+
+fn h_local(path: string, description: Option<Str>, hidden: Option<bool>) -> RefSource {
+    return RefSource::Local(RefLocalSource { path: str_from_string(path), description: description, hidden: hidden });
+}
+
+fn h_git(repository: string, branch: Option<Str>, description: Option<Str>, hidden: Option<bool>) -> RefSource {
+    return RefSource::Git(RefGitSource { repository: str_from_string(repository), branch: branch, description: description, hidden: hidden });
+}
+
+fn named(name: string, source: RefSource) -> RefNamedSource {
+    return RefNamedSource { name: str_from_string(name), source: source };
+}
+
+fn push_named(sources: Vec<RefNamedSource>, item: RefNamedSource) -> Vec<RefNamedSource> {
+    sources.push(item);
+    return sources;
+}
+
+fn build_sources_a() -> Vec<RefNamedSource> {
+    let sources: Vec<RefNamedSource> = Vec::new();
+    let s1: Vec<RefNamedSource> = push_named(sources, named("a", h_local("/tmp/a", Some(lit("first")), None)));
+    let s2: Vec<RefNamedSource> = push_named(s1, named("g", h_git("owner/repo", Some(lit("main")), Some(lit("gh")), Some(true))));
+    return push_named(s2, named("bad", h_git("not a repo", None, None, None)));
+}
+
+fn build_sources() -> Vec<RefNamedSource> {
+    let s3: Vec<RefNamedSource> = push_named(build_sources_a(), named("f", h_git("file:///tmp/x", None, None, None)));
+    let s4: Vec<RefNamedSource> = push_named(s3, named("bb", h_git("o/r", Some(lit("bad branch")), None, None)));
+    let s5: Vec<RefNamedSource> = push_named(s4, named("g2", h_git("git@gitlab.example.com:g/s/r", None, None, Some(false))));
+    return push_named(s5, named("e", h_local("", None, Some(false))));
+}
+
+struct HInfoIn {
+    info: RefInfo,
+}
+
+fn h_info_canon(input: HInfoIn) -> Str {
+    let info: RefInfo = input.info;
+    let s: Str = esc(info.name);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(info.path));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, opt_esc(info.description));
+    s = str_cat(s, lit("|"));
+    match info.hidden {
+        Some(b) => { if b { s = str_cat(s, lit("1")); } else { s = str_cat(s, lit("0")); }; },
+        None => { s = str_cat(s, lit("-")); }
+    }
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(ref_json_to_string(ref_source_to_json(info.source))));
+    return s;
+}
+
+fn infos_canon(infos: Vec<RefInfo>) -> Str {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(infos) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, h_info_canon(HInfoIn { info: infos[i] }));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn list_cases() {
+    let sources: Vec<RefNamedSource> = build_sources();
+    let infos: Vec<RefInfo> = ref_list_of(lit("/repos"), None, &sources);
+    str_println(str_cat(lit("listof "), infos_canon(infos)));
+    let srcs2: Vec<RefNamedSource> = build_sources();
+    let infos2: Vec<RefInfo> = ref_list_of(lit("/repos"), None, &srcs2);
+    str_println(str_cat(lit("infosjson "), esc(ref_json_to_string(ref_infos_to_json(infos2)))));
+    let srcs: Vec<RefNamedSource> = build_sources();
+    let i: i64 = 0;
+    while i < len(srcs) {
+        let s: Str = lit("srcjson ");
+        s = str_cat(s, num(i));
+        s = str_cat(s, lit(" "));
+        s = str_cat(s, esc(ref_json_to_string(ref_source_to_json(srcs[i].source))));
+        str_println(s);
+        i = i + 1;
+    }
+}
+
+fn ensure_canon(log: Vec<RefEnsureCall>) -> Str {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(log) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, log[i].host);
+        s = str_cat(s, lit("/"));
+        s = str_cat(s, log[i].path);
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, opt_esc(log[i].branch));
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, log[i].refresh);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn clone_log(log: &Vec<RefEnsureCall>) -> Vec<RefEnsureCall> {
+    let out: Vec<RefEnsureCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(log) {
+        out.push(log[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn snap(service: &RefService, label: string) {
+    let infos: Vec<RefInfo> = ref_list(service);
+    let log: Vec<RefEnsureCall> = clone_log(&service.ensure_log);
+    let s: Str = str_from_string(label);
+    s = str_cat(s, lit(" infos=["));
+    s = str_cat(s, infos_canon(infos));
+    s = str_cat(s, lit("] ensure=["));
+    s = str_cat(s, ensure_canon(log));
+    s = str_cat(s, lit("] pub="));
+    s = str_cat(s, num(service.publish_count));
+    s = str_cat(s, lit(" sched="));
+    s = str_cat(s, num(service.schedule_count));
+    s = str_cat(s, lit(" cancel="));
+    s = str_cat(s, num(service.cancel_count));
+    s = str_cat(s, lit(" polling="));
+    if service.polling { s = str_cat(s, lit("1")); } else { s = str_cat(s, lit("0")); };
+    str_println(s);
+}
+
+fn add_op(name: string, source: RefSource) -> RefEditorOp {
+    return RefEditorOp::Add(named(name, source));
+}
+
+fn svc_step1(svc: &RefService) {
+    let ops1: Vec<RefEditorOp> = Vec::new();
+    ops1.push(add_op("a", h_local("/tmp/a", None, None)));
+    ops1.push(add_op("g", h_git("owner/repo", Some(lit("main")), None, None)));
+    let id1: i64 = ref_transform(svc, ops1);
+    snap(svc, "s1");
+}
+
+fn svc_step2(svc: &RefService) {
+    let ops2: Vec<RefEditorOp> = Vec::new();
+    ops2.push(add_op("g2", h_git("git@github.com:o2/r2", None, None, None)));
+    ops2.push(add_op("a", h_local("/tmp/a2", Some(lit("moved")), None)));
+    let id2: i64 = ref_transform(svc, ops2);
+    snap(svc, "s2");
+}
+
+fn svc_step5(svc: &RefService) {
+    let ops3: Vec<RefEditorOp> = Vec::new();
+    ops3.push(RefEditorOp::Remove(lit("g")));
+    ops3.push(RefEditorOp::Remove(lit("g2")));
+    let id3: i64 = ref_transform(svc, ops3);
+    snap(svc, "s5");
+}
+
+fn svc_step9(svc: &RefService) {
+    let ops4: Vec<RefEditorOp> = Vec::new();
+    ops4.push(add_op("bad", h_git("file:///tmp/x", None, None, None)));
+    let id4: i64 = ref_transform(svc, ops4);
+    snap(svc, "s9");
+}
+
+fn svc_step10(svc: &RefService) {
+    let ops5: Vec<RefEditorOp> = Vec::new();
+    ops5.push(RefEditorOp::Remove(lit("g2")));
+    let id5: i64 = ref_transform(svc, ops5);
+    snap(svc, "s10");
+}
+
+fn service_cases() {
+    let svc: RefService = ref_make_service(lit("/repos"), None);
+    snap(&svc, "s0");
+    svc_step1(&svc);
+    svc_step2(&svc);
+    ref_fire_timer(&svc);
+    snap(&svc, "s3");
+    ref_reload(&svc);
+    snap(&svc, "s4");
+    svc_step5(&svc);
+    ref_fire_timer(&svc);
+    snap(&svc, "s6");
+    ref_unregister(&svc, 2);
+    snap(&svc, "s7");
+    ref_unregister(&svc, 0);
+    snap(&svc, "s8");
+    svc_step9(&svc);
+    svc_step10(&svc);
+}
+
+fn main() {
+    branch_cases();
+    gbase_cases();
+    cache_cases();
+    list_cases();
+}

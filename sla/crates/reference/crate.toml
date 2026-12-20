@@ -1,0 +1,4 @@
+name = "reference"
+deps = ["str_util", "filename_util", "json"]
+entry = "src/reference.sla"
+oracle = "lib/reference.ml"

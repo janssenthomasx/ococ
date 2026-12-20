@@ -1,0 +1,604 @@
+// Repository dependency surface for the reference crate:
+// faithful port of the pure functions of lib/repository.ml
+// (parse, is_remote, parse_remote, validate_branch,
+// cache_path, cache_identity, same) that lib/reference.ml
+// uses. To be replaced by the repository crate when it is
+// ported; behavior must not drift meanwhile.
+//
+// Deviations forced by the SLA surface:
+// - Sys.getenv_opt "OPENCODE_REPO_CLONE_GITHUB_BASE_URL" is
+//   host state; github_remote takes the env value as an
+//   explicit Option<Str> parameter threaded through parse.
+// - Exceptions become Result values carrying the exception
+//   payload verbatim (kind, input, message).
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+struct RepoRef {
+    host: Str,
+    path: Str,
+    segments: Vec<Str>,
+    repo: Str,
+    remote: Str,
+    label: Str,
+    protocol: Option<Str>,
+}
+
+// kind: 0 = Invalid_reference, 1 = Unsupported_local,
+// 2 = Invalid_branch.
+struct RepoError {
+    kind: i64,
+    input: Str,
+    message: Str,
+}
+
+fn repo_is_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn repo_trim(text: Str) -> Str {
+    let start: u64 = 0;
+    while start < text.len && repo_is_space(str_byte(text, start)) {
+        start = start + 1;
+    }
+    let stop: u64 = text.len;
+    while stop > start && repo_is_space(str_byte(text, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(text, start, stop - start);
+}
+
+fn repo_starts_with(prefix: Str, text: Str) -> bool {
+    if text.len < prefix.len { return false; };
+    return str_equal(str_sub(text, 0, prefix.len), prefix);
+}
+
+fn repo_ends_with(suffix: Str, text: Str) -> bool {
+    if text.len < suffix.len { return false; };
+    return str_equal(str_sub(text, text.len - suffix.len, suffix.len), suffix);
+}
+
+fn repo_strip_suffix(suffix: Str, text: Str) -> Str {
+    if repo_ends_with(suffix, text) {
+        return str_sub(text, 0, text.len - suffix.len);
+    };
+    return text;
+}
+
+fn repo_normalize_input(input: Str) -> Str {
+    let text: Str = repo_trim(input);
+    if repo_starts_with(str_from_string("git+"), text) {
+        text = str_sub(text, 4, text.len - 4);
+    };
+    let hash: i64 = str_find_byte(text, 0, 35);
+    if hash >= 0 {
+        text = str_sub(text, 0, hash as u64);
+    };
+    while repo_ends_with(str_from_string("/"), text) {
+        text = str_sub(text, 0, text.len - 1);
+    }
+    return text;
+}
+
+fn repo_trim_git_suffix(input: Str) -> Str {
+    return repo_strip_suffix(str_from_string(".git"), input);
+}
+
+fn repo_parts(input: Str) -> Vec<Str> {
+    let raw: Vec<Str> = str_split_on_char(47, input);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let item: Str = repo_trim_git_suffix(repo_trim(raw[i]));
+        if !str_equal(item, str_empty()) { out.push(item); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn repo_safe_segment(input: Str) -> bool {
+    if str_equal(input, str_from_string(".")) { return false; };
+    if str_equal(input, str_from_string("..")) { return false; };
+    if str_contains_byte(input, 58) { return false; };
+    let i: u64 = 0;
+    while i < input.len {
+        let b: i64 = str_byte(input, i);
+        if b == 32 || b == 9 || b == 10 || b == 47 || b == 92 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repo_safe_host(input: Str) -> bool {
+    if input.len == 0 { return false; };
+    if repo_starts_with(str_from_string("-"), input) { return false; };
+    let parts: Vec<Str> = str_split_on_char(58, input);
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !repo_safe_segment(parts[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repo_host_like(input: Str) -> bool {
+    return str_contains_byte(input, 46) || str_contains_byte(input, 58)
+        || str_equal(input, str_from_string("localhost"));
+}
+
+fn repo_github_remote(pathname: Str, github_base: Option<Str>) -> Str {
+    let out: Str = str_cat(str_cat(str_from_string("https://github.com/"), pathname), str_from_string(".git"));
+    match github_base {
+        Some(base) => {
+            if base.len > 0 {
+                let b: Str = base;
+                if !repo_ends_with(str_from_string("/"), b) {
+                    b = str_cat(b, str_from_string("/"));
+                };
+                out = str_cat(str_cat(b, pathname), str_from_string(".git"));
+            };
+        },
+        None => { out = out; }
+    }
+    return out;
+}
+
+fn repo_lowercase(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn repo_clean_segments(segments: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        let s: Str = repo_trim_git_suffix(segments[i]);
+        if !str_equal(s, str_empty()) { out.push(s); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn repo_segments_ok(segments: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(segments) {
+        if !repo_safe_segment(segments[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repo_join_segments(segments: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(segments) {
+        if i > 0 { out = str_cat(out, str_from_string("/")); };
+        out = str_cat(out, segments[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct RepoBuildRemoteIn {
+    host: Str,
+    segments: Vec<Str>,
+    remote: Option<Str>,
+    protocol: Option<Str>,
+    github_base: Option<Str>,
+}
+
+fn repo_build_remote(input: RepoBuildRemoteIn) -> Option<RepoRef> {
+    let segments: Vec<Str> = repo_clean_segments(input.segments);
+    if !repo_safe_host(input.host) || len(segments) == 0 || !repo_segments_ok(segments) {
+        return None;
+    };
+    let repository_path: Str = repo_join_segments(segments);
+    let host: Str = repo_lowercase(input.host);
+    let remote: Str = str_empty();
+    match input.remote {
+        Some(r) => { remote = r; },
+        None => {
+            if str_equal(host, str_from_string("github.com")) {
+                remote = repo_github_remote(repository_path, input.github_base);
+            } else {
+                remote = str_cat(str_cat(str_cat(str_from_string("https://"), host), str_from_string("/")), str_cat(repository_path, str_from_string(".git")));
+            };
+        }
+    }
+    let label: Str = str_empty();
+    if str_equal(host, str_from_string("github.com")) && len(segments) == 2 {
+        label = repository_path;
+    } else {
+        label = str_cat(str_cat(host, str_from_string("/")), repository_path);
+    };
+    return Some(RepoRef {
+        host: host,
+        path: repository_path,
+        segments: segments,
+        repo: segments[len(segments) - 1],
+        remote: remote,
+        label: label,
+        protocol: input.protocol,
+    });
+}
+
+fn repo_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return -1;
+}
+
+fn repo_percent_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let decoded: bool = false;
+        if str_byte(text, i) == 37 && i + 2 < text.len {
+            let hi: i64 = repo_hex_val(str_byte(text, i + 1));
+            let lo: i64 = repo_hex_val(str_byte(text, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi * 16) + lo) as u8);
+                i = i + 3;
+                decoded = true;
+            };
+        };
+        if !decoded {
+            out.push(str_byte(text, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn repo_build_file(url_path: Str, remote: Str) -> Option<RepoRef> {
+    let file_path: Str = repo_percent_decode(url_path);
+    let by_slash: Vec<Str> = str_split_on_char(47, file_path);
+    let segments: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(by_slash) {
+        let by_back: Vec<Str> = str_split_on_char(92, by_slash[i]);
+        let j: i64 = 0;
+        while j < len(by_back) {
+            if !str_equal(by_back[j], str_empty()) { segments.push(by_back[j]); };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if len(segments) == 0 { return None; };
+    let stripped: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(segments) {
+        stripped.push(repo_strip_suffix(str_from_string(":"), segments[k]));
+        k = k + 1;
+    }
+    return Some(RepoRef {
+        host: str_from_string("file"),
+        path: file_path,
+        segments: stripped,
+        repo: repo_trim_git_suffix(segments[len(segments) - 1]),
+        remote: remote,
+        label: file_path,
+        protocol: Some(str_from_string("file:")),
+    });
+}
+
+fn repo_contains_sub(text: Str, sub: Str) -> bool {
+    let lt: u64 = text.len;
+    let ls: u64 = sub.len;
+    let i: u64 = 0;
+    while i + ls <= lt {
+        if str_equal(str_sub(text, i, ls), sub) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn repo_last_index_of(text: Str, byte: i64) -> i64 {
+    let found: i64 = -1;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == byte { found = i as i64; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn repo_parse_github(cleaned: Str, github_base: Option<Str>) -> Option<RepoRef> {
+    let rest: Str = str_sub(cleaned, 7, cleaned.len - 7);
+    let ps: Vec<Str> = repo_parts(rest);
+    if len(ps) == 2 && !str_contains_byte(ps[0], 32) && !str_contains_byte(ps[1], 32) {
+        return repo_build_remote(RepoBuildRemoteIn {
+            host: str_from_string("github.com"),
+            segments: ps,
+            remote: None,
+            protocol: None,
+            github_base: github_base,
+        });
+    };
+    return None;
+}
+
+struct RepoScp {
+    host: Str,
+    path: Str,
+}
+
+fn repo_scp(cleaned: Str) -> Option<RepoScp> {
+    let colon: i64 = str_find_byte(cleaned, 0, 58);
+    if colon < 0 { return None; };
+    let before: Str = str_sub(cleaned, 0, colon as u64);
+    let after: Str = str_sub(cleaned, (colon as u64) + 1, cleaned.len - (colon as u64) - 1);
+    let host: Str = before;
+    let at: i64 = repo_last_index_of(before, 64);
+    if at >= 0 {
+        host = str_sub(before, (at as u64) + 1, before.len - (at as u64) - 1);
+    };
+    if host.len > 0 && after.len > 0 && !str_contains_byte(before, 47) && !str_contains_byte(host, 32) {
+        return Some(RepoScp { host: host, path: after });
+    };
+    return None;
+}
+
+fn repo_parse_direct(cleaned: Str, github_base: Option<Str>) -> Option<RepoRef> {
+    let direct: Vec<Str> = repo_parts(cleaned);
+    if len(direct) >= 2 && repo_host_like(direct[0]) {
+        let rest: Vec<Str> = Vec::new();
+        let i: i64 = 1;
+        while i < len(direct) {
+            rest.push(direct[i]);
+            i = i + 1;
+        }
+        return repo_build_remote(RepoBuildRemoteIn {
+            host: direct[0],
+            segments: rest,
+            remote: None,
+            protocol: None,
+            github_base: github_base,
+        });
+    };
+    if len(direct) == 2 {
+        return repo_build_remote(RepoBuildRemoteIn {
+            host: str_from_string("github.com"),
+            segments: direct,
+            remote: None,
+            protocol: None,
+            github_base: github_base,
+        });
+    };
+    return None;
+}
+
+fn repo_parse_no_scheme(cleaned: Str, github_base: Option<Str>) -> Option<RepoRef> {
+    let out: Option<RepoRef> = None;
+    match repo_scp(cleaned) {
+        Some(scp) => {
+            out = repo_build_remote(RepoBuildRemoteIn {
+                host: scp.host,
+                segments: repo_parts(scp.path),
+                remote: Some(cleaned),
+                protocol: None,
+                github_base: github_base,
+            });
+        },
+        None => { out = repo_parse_direct(cleaned, github_base); }
+    }
+    return out;
+}
+
+fn repo_find_scheme_end(cleaned: Str) -> i64 {
+    let i: u64 = 0;
+    while i < cleaned.len {
+        if i + 2 < cleaned.len && str_equal(str_sub(cleaned, i, 3), str_from_string("://")) {
+            return i as i64;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn repo_parse_file_url(cleaned: Str, rest: Str) -> Option<RepoRef> {
+    let path: Str = rest;
+    if !repo_starts_with(str_from_string("/"), rest) {
+        let slash: i64 = str_find_byte(rest, 0, 47);
+        if slash >= 0 {
+            path = str_sub(rest, slash as u64, rest.len - (slash as u64));
+        } else {
+            path = str_cat(str_from_string("/"), rest);
+        };
+    };
+    return repo_build_file(path, cleaned);
+}
+
+struct RepoUrlParts {
+    authority: Str,
+    pathname: Str,
+}
+
+fn repo_url_parts(rest: Str) -> RepoUrlParts {
+    let slash: i64 = str_find_byte(rest, 0, 47);
+    if slash >= 0 {
+        return RepoUrlParts {
+            authority: str_sub(rest, 0, slash as u64),
+            pathname: str_sub(rest, slash as u64, rest.len - (slash as u64)),
+        };
+    };
+    return RepoUrlParts { authority: rest, pathname: str_empty() };
+}
+
+fn repo_url_host(authority: Str) -> Str {
+    let host: Str = authority;
+    let at: i64 = repo_last_index_of(authority, 64);
+    if at >= 0 {
+        host = str_sub(authority, (at as u64) + 1, authority.len - (at as u64) - 1);
+    };
+    return repo_percent_decode(host);
+}
+
+fn repo_parse_url(cleaned: Str, github_base: Option<Str>) -> Option<RepoRef> {
+    let colon: i64 = repo_find_scheme_end(cleaned);
+    if colon < 0 { return None; };
+    let protocol: Str = str_sub(cleaned, 0, (colon as u64) + 1);
+    let rest: Str = str_sub(cleaned, (colon as u64) + 3, cleaned.len - (colon as u64) - 3);
+    if str_equal(protocol, str_from_string("file:")) {
+        return repo_parse_file_url(cleaned, rest);
+    };
+    let parts: RepoUrlParts = repo_url_parts(rest);
+    let host: Str = repo_url_host(parts.authority);
+    let segments: Vec<Str> = repo_parts(repo_percent_decode(parts.pathname));
+    let remote: Str = cleaned;
+    if str_equal(repo_lowercase(host), str_from_string("github.com")) {
+        remote = repo_github_remote(repo_join_segments(segments), github_base);
+    };
+    return repo_build_remote(RepoBuildRemoteIn {
+        host: host,
+        segments: segments,
+        remote: Some(remote),
+        protocol: Some(protocol),
+        github_base: github_base,
+    });
+}
+
+fn repo_parse(input: Str, github_base: Option<Str>) -> Option<RepoRef> {
+    let cleaned: Str = repo_normalize_input(input);
+    if cleaned.len == 0 { return None; };
+    if repo_starts_with(str_from_string("github:"), cleaned) {
+        return repo_parse_github(cleaned, github_base);
+    };
+    if !repo_contains_sub(cleaned, str_from_string("://")) {
+        return repo_parse_no_scheme(cleaned, github_base);
+    };
+    return repo_parse_url(cleaned, github_base);
+}
+
+fn repo_is_file(reference: RepoRef) -> bool {
+    return match reference.protocol {
+        Some(p) => { str_equal(p, str_from_string("file:")) },
+        None => { false }
+    };
+}
+
+fn repo_is_remote(reference: RepoRef) -> bool {
+    return !repo_is_file(reference);
+}
+
+fn repo_parse_remote(input: Str, github_base: Option<Str>) -> Result<RepoRef, RepoError> {
+    return match repo_parse(input, github_base) {
+        Some(reference) => {
+            if !repo_is_remote(reference) {
+                Err(RepoError {
+                    kind: 1,
+                    input: input,
+                    message: str_from_string("Local file repositories are not supported"),
+                })
+            } else {
+                Ok(reference)
+            }
+        },
+        None => {
+            Err(RepoError {
+                kind: 0,
+                input: input,
+                message: str_from_string("Repository must be a git URL, host/path reference, or GitHub owner/repo shorthand"),
+            })
+        }
+    };
+}
+
+fn repo_branch_char_ok(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 47 || b == 95 || b == 46 || b == 45;
+}
+
+fn repo_validate_branch(branch: Str) -> Result<i64, RepoError> {
+    let ok: bool = branch.len > 0;
+    if ok {
+        let i: u64 = 0;
+        while i < branch.len {
+            if !repo_branch_char_ok(str_byte(branch, i)) { ok = false; };
+            i = i + 1;
+        }
+    };
+    if ok && repo_starts_with(str_from_string("-"), branch) { ok = false; };
+    if ok && repo_contains_sub(branch, str_from_string("..")) { ok = false; };
+    if ok { return Ok(0); };
+    return Err(RepoError {
+        kind: 2,
+        input: branch,
+        message: str_from_string("Branch must contain only alphanumeric characters, /, _, ., and -, and cannot start with - or contain .."),
+    });
+}
+
+fn repo_uri_unreserved(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41;
+}
+
+fn repo_hex_upper(b: i64) -> Str {
+    let digits: Str = str_from_string("0123456789ABCDEF");
+    let out: Vec<u8> = Vec::new();
+    out.push(37);
+    out.push(str_byte(digits, ((b >> 4) & 15) as u64) as u8);
+    out.push(str_byte(digits, (b & 15) as u64) as u8);
+    return str_from_vec(out);
+}
+
+fn repo_encode_uri_component(text: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if repo_uri_unreserved(b) {
+            let single: Vec<u8> = Vec::new();
+            single.push(b as u8);
+            out = str_cat(out, str_from_vec(single));
+        } else {
+            out = str_cat(out, repo_hex_upper(b));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn repo_cache_path(root: Str, reference: RepoRef, branch: Option<Str>) -> Str {
+    let base: Str = root;
+    let host_parts: Vec<Str> = str_split_on_char(58, reference.host);
+    let i: i64 = 0;
+    while i < len(host_parts) {
+        base = filename_concat(base, host_parts[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(reference.segments) {
+        base = filename_concat(base, reference.segments[j]);
+        j = j + 1;
+    }
+    return match branch {
+        Some(b) => {
+            if b.len > 0 {
+                str_cat(str_cat(base, str_from_string("@")), repo_encode_uri_component(b))
+            } else {
+                base
+            }
+        },
+        None => { base }
+    };
+}
+
+fn repo_cache_identity(reference: RepoRef) -> Str {
+    return str_cat(str_cat(reference.host, str_from_string("/")), reference.path);
+}
+
+fn repo_same(left: RepoRef, right: RepoRef) -> bool {
+    return str_equal(repo_cache_identity(left), repo_cache_identity(right));
+}

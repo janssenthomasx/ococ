@@ -104,4 +104,9 @@ members = [
     "provider_packages",
     "mcp_resilience",
     "runner_multistep",
+    "x25519",
+    "provider_packages",
+    "mcp_resilience",
+    "reference",
+    "runner_multistep",
 ]
