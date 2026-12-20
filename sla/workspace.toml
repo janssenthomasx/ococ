@@ -196,4 +196,5 @@ members = [
     "worktree",
     "plugin",
     "tool_bash",
+    "connect",
 ]

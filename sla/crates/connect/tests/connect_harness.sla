@@ -1,0 +1,2341 @@
+// Differential harness for the connect crate. Mirrors
+// connect_oracle.ml line for line: same scenarios, same
+// canonical prints. The oracle runs the real
+// lib/connect.ml; this harness drives the SLA port.
+
+@import "../src/connect.sla"
+
+// ---- canonical printing (mirrored in the oracle) ----
+
+fn hs(s: string) -> Str {
+    return cn_s(s);
+}
+
+fn hex_digit(n: i64) -> Str {
+    let digits: Str = hs("0123456789abcdef");
+    return cn_sub_range(digits, n, 1);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let n: i64 = str_byte(s, i);
+        if n == 92 {
+            out = str_cat(out, hs("\\\\"));
+        } else if n >= 32 && n < 127 {
+            out = str_cat(out, str_sub(s, i, 1));
+        } else {
+            out = str_cat(out, hs("\\x"));
+            out = str_cat(out, hex_digit(n / 16));
+            out = str_cat(out, hex_digit(n % 16));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return hs("true"); };
+    return hs("false");
+}
+
+fn ostr(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { hs("-") }
+    };
+}
+
+fn jstr(j: JsonT) -> Str {
+    return esc(json_t_to_string(j));
+}
+
+fn ojstr(o: Option<JsonT>) -> Str {
+    return match o {
+        Some(j) => { jstr(j) },
+        None => { hs("-") }
+    };
+}
+
+fn ofstr(o: Option<u64>) -> Str {
+    return match o {
+        Some(bits) => { cn_format_g(f64_from_bits(bits)) },
+        None => { hs("-") }
+    };
+}
+
+fn oistr(o: Option<i64>) -> Str {
+    return match o {
+        Some(n) => { cn_i64_str(n) },
+        None => { hs("-") }
+    };
+}
+
+fn line(s: Str) {
+    str_println(s);
+}
+
+fn cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn status_str(s: Option<AuthStatus>) -> Str {
+    return match s {
+        Some(v) => {
+            cat4(cat2(hs("st("), esc(v.message)), hs(","), ostr(v.url), hs(")"))
+        },
+        None => { hs("-") }
+    };
+}
+
+fn conn_str(c: &AuthConnection) -> Str {
+    return match c {
+        AuthConnection::Credential(x) => {
+            let out: Str = cat3(hs("cred(id="), esc(x.id), hs(",label="));
+            out = cat3(out, esc(x.label), hs(",method="));
+            out = cat3(out, esc(x.method_name), hs(",status="));
+            out = cat3(out, status_str(x.status), hs(",identity="));
+            out = cat3(out, ostr(x.identity), hs(")"));
+            out
+        },
+        AuthConnection::Env(x) => {
+            cat4(cat3(hs("env(name="), esc(x.name), hs(",status=")), status_str(x.status), hs(")"), str_empty())
+        }
+    };
+}
+
+fn when_str(cat: &CnCatalog, idx: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(idx) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = cat3(out, esc(cat.whens[idx[i]].key), hs(":"));
+        out = cat3(out, esc(cat.whens[idx[i]].op), hs(":"));
+        out = str_cat(out, jstr(cat.whens[idx[i]].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pairs_str_idx(cat: &CnCatalog, idx: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(idx) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = cat3(out, esc(cat.pairs[idx[i]].first), hs("="));
+        out = str_cat(out, esc(cat.pairs[idx[i]].second));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pairs_str(pairs: &Vec<CnPair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = cat3(out, esc(pairs[i].first), hs("="));
+        out = str_cat(out, esc(pairs[i].second));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn field_str(cat: &CnCatalog, f: &CnFormField) -> Str {
+    let out: Str = cat3(hs("F key="), esc(f.key), hs(" type="));
+    out = cat3(out, esc(f.field_type), hs(" title="));
+    out = cat3(out, ostr(f.title), hs(" desc="));
+    out = cat3(out, ostr(f.description), hs(" req="));
+    out = cat3(out, bstr(f.required), hs(" hidden="));
+    out = cat3(out, bstr(f.hidden), hs(" when=["));
+    out = cat3(out, when_str(cat, &f.when_idx), hs("] fmt="));
+    out = cat3(out, ostr(f.fmt), hs(" minl="));
+    out = cat3(out, oistr(f.min_length), hs(" maxl="));
+    out = cat3(out, oistr(f.max_length), hs(" pat="));
+    out = cat3(out, ostr(f.pattern), hs(" min="));
+    out = cat3(out, ofstr(f.minimum), hs(" max="));
+    out = cat3(out, ofstr(f.maximum), hs(" mini="));
+    out = cat3(out, oistr(f.min_items), hs(" maxi="));
+    out = cat3(out, oistr(f.max_items), hs(" opts=["));
+    out = cat3(out, pairs_str_idx(cat, &f.options_idx), hs("] odesc=["));
+    out = cat3(out, pairs_str_idx(cat, &f.odesc_idx), hs("] ph="));
+    out = cat3(out, ostr(f.placeholder), hs(" custom="));
+    out = cat3(out, bstr(f.custom), hs(" def="));
+    out = cat3(out, ojstr(f.default_val), hs(" url="));
+    out = str_cat(out, ostr(f.url));
+    return out;
+}
+
+fn print_form_idx(cat: &CnCatalog, label: Str, form: &Option<Vec<i64>>) {
+    match form {
+        None => { line(cat2(label, hs(" FORM -"))); },
+        Some(idxs) => {
+            line(cat3(label, hs(" FORM "), cn_i64_str(len(idxs))));
+            let i: i64 = 0;
+            while i < len(idxs) {
+                line(cat3(label, hs(" "), field_str(cat, &cat.fields[idxs[i]])));
+                i = i + 1;
+            }
+        }
+    }
+}
+
+fn print_method(cat: &CnCatalog, label: Str, m: &CnMethod) {
+    match m {
+        CnMethod::Key(k) => {
+            line(cat3(cat2(label, hs(" M key label=")), ostr(k.label), str_empty()));
+            print_form_idx(cat, label, &k.form);
+        },
+        CnMethod::OAuth(o) => {
+            line(cat4(cat2(label, hs(" M oauth id=")), esc(o.id), hs(" label="), esc(o.label)));
+            print_form_idx(cat, label, &o.form);
+        },
+        CnMethod::Command(c) => {
+            let cmds: Str = str_empty();
+            let i: i64 = 0;
+            while i < len(c.command) {
+                if i > 0 { cmds = str_cat(cmds, hs(",")); };
+                cmds = str_cat(cmds, esc(c.command[i]));
+                i = i + 1;
+            }
+            line(cat4(cat4(cat2(label, hs(" M command id=")), esc(c.id), hs(" label="), esc(c.label)), hs(" cmd=["), cmds, hs("]")));
+        },
+        CnMethod::External(e) => {
+            line(cat4(cat2(label, hs(" M external id=")), esc(e.id), hs(" label="), esc(e.label)));
+            print_form_idx(cat, label, &e.form);
+        },
+        CnMethod::Env(e) => {
+            let names: Str = str_empty();
+            let i: i64 = 0;
+            while i < len(e.names) {
+                if i > 0 { names = str_cat(names, hs(",")); };
+                names = str_cat(names, esc(e.names[i]));
+                i = i + 1;
+            }
+            line(cat4(cat2(label, hs(" M env names=[")), names, hs("]"), str_empty()));
+        }
+    }
+}
+
+fn print_integration_rec(cat: &CnCatalog, label: Str, item: &CnIntegration) {
+    let out: Str = cat3(label, hs(" I id="), esc(item.id));
+    out = cat3(out, hs(" name="), esc(item.name));
+    out = cat3(out, hs(" meta="), ostr(item.metadata_source));
+    out = cat3(out, hs(" exp="), status_str(item.experimental_status));
+    out = cat3(out, hs(" methods="), cn_i64_str(len(item.method_idx)));
+    out = cat3(out, hs(" conns="), cn_i64_str(len(item.conn_idx)));
+    line(out);
+    let i: i64 = 0;
+    while i < len(item.method_idx) {
+        print_method(cat, label, &cat.methods[item.method_idx[i]]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(item.conn_idx) {
+        line(cat3(label, hs(" C "), conn_str(&cat.conns[item.conn_idx[j]])));
+        j = j + 1;
+    }
+}
+
+fn print_integration(cat: &CnCatalog, label: Str, idx: i64) {
+    print_integration_rec(cat, label, &cat.integrations[idx]);
+}
+
+fn ids_str(cat: &CnCatalog, idx: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(idx) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, esc(cat.integrations[idx[i]].id));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ids_of(cat: &CnCatalog, idx: Vec<i64>) -> Str {
+    return ids_str(cat, &idx);
+}
+
+fn row_str(r: &CnRow) -> Str {
+    let out: Str = cat3(hs("R title="), esc(r.title), hs(" value="));
+    out = cat3(out, esc(r.value), hs(" search="));
+    out = cat3(out, esc(r.search_text), hs(" desc="));
+    out = cat3(out, ostr(r.description), hs(" footer="));
+    out = cat3(out, ostr(r.footer), hs(" fw="));
+    out = cat3(out, bstr(r.footer_warning), hs(" cat="));
+    out = cat3(out, esc(r.category), hs(" dis="));
+    out = cat3(out, bstr(r.disabled), hs(" gut="));
+    out = cat3(out, bstr(r.gutter_check), hs(" act="));
+    let act: Str = match r.action {
+        CnRowAction::Manage => { hs("manage") },
+        CnRowAction::SelectMethod => { hs("select") }
+    };
+    out = str_cat(out, act);
+    return out;
+}
+
+fn account_str(a: &CnAccount) -> Str {
+    let out: Str = cat3(hs("A member="), esc(a.member_id), hs(" cred="));
+    out = cat3(out, esc(a.credential_id), hs(" label="));
+    out = cat3(out, esc(a.label), hs(" identity="));
+    out = cat3(out, ostr(a.identity), hs(" status="));
+    out = cat3(out, status_str(a.status), hs(" active="));
+    out = str_cat(out, bstr(a.active));
+    return out;
+}
+
+fn choice_str(c: &CnChoice) -> Str {
+    let out: Str = cat3(hs("CH int="), esc(c.integration_id), hs(" title="));
+    out = cat3(out, esc(cn_method_title(&c.meth)), hs(" value="));
+    out = str_cat(out, esc(cn_method_value(&c.meth)));
+    return out;
+}
+
+fn kind_str(k: CnDlgKind) -> Str {
+    return match k {
+        CnDlgKind::Commands => { hs("commands") },
+        CnDlgKind::Model => { hs("model") },
+        CnDlgKind::Agent => { hs("agent") },
+        CnDlgKind::Sessions => { hs("sessions") }
+    };
+}
+
+fn size_str(s: CnDlgSize) -> Str {
+    return match s {
+        CnDlgSize::Medium => { hs("medium") },
+        CnDlgSize::Large => { hs("large") },
+        CnDlgSize::Xlarge => { hs("xlarge") }
+    };
+}
+
+fn color_str(c: Option<TtColor>) -> Str {
+    return match c {
+        Some(v) => { esc(tt_to_hex(v)) },
+        None => { hs("-") }
+    };
+}
+
+fn item_str(it: &CnDlgItem) -> Str {
+    let out: Str = cat3(hs("O value="), esc(it.value), hs(" title="));
+    out = cat3(out, esc(it.title), hs(" desc="));
+    out = cat3(out, ostr(it.description), hs(" sdesc="));
+    out = cat3(out, ostr(it.search_description), hs(" footer="));
+    out = cat3(out, ostr(it.footer), hs(" sfoot="));
+    out = cat3(out, ostr(it.search_footer), hs(" cat="));
+    out = cat3(out, ostr(it.category), hs(" search="));
+    out = cat3(out, esc(it.search_text), hs(" cur="));
+    out = cat3(out, bstr(it.current), hs(" dis="));
+    out = cat3(out, bstr(it.disabled), hs(" sug="));
+    out = cat3(out, bstr(it.suggested), hs(" fdang="));
+    out = cat3(out, bstr(it.footer_danger), hs(" fso="));
+    out = cat3(out, bstr(it.footer_selected_only), hs(" details=["));
+    let details: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(it.details) {
+        if i > 0 { details = str_cat(details, hs(",")); };
+        details = str_cat(details, esc(it.details[i]));
+        i = i + 1;
+    }
+    out = cat3(out, details, hs("] detail="));
+    out = cat3(out, ostr(it.detail), hs(" gutter="));
+    out = cat3(out, ostr(it.gutter), hs(" fwarn="));
+    out = cat3(out, bstr(it.footer_warning), hs(" bg="));
+    out = cat3(out, color_str(it.row_bg), hs(" fg="));
+    out = str_cat(out, color_str(it.row_fg));
+    return out;
+}
+
+fn print_dialog(label: Str, d: &CnDialog) {
+    let out: Str = cat3(label, hs(" D kind="), kind_str(d.kind));
+    out = cat3(out, hs(" title="), esc(d.title));
+    out = cat3(out, hs(" ph="), esc(d.title_placeholder));
+    out = cat3(out, hs(" filter="), esc(d.filter));
+    out = cat3(out, hs(" sel="), cn_i64_str(d.selected));
+    out = cat3(out, hs(" cur="), ostr(d.current));
+    out = cat3(out, hs(" flat="), bstr(d.flat));
+    out = cat3(out, hs(" thr="), cn_format_g(f64_from_bits(d.filter_threshold_bits)));
+    out = cat3(out, hs(" size="), size_str(d.size));
+    out = cat3(out, hs(" fsec="), cn_i64_str(d.footer_secondary));
+    out = cat3(out, hs(" nav="), bstr(d.navigated));
+    out = cat3(out, hs(" soff="), cn_i64_str(d.scroll_offset));
+    out = cat3(out, hs(" srev="), bstr(d.scroll_reveal));
+    out = cat3(out, hs(" desc="), ostr(d.description));
+    out = cat3(out, hs(" sit="), bstr(d.search_in_title));
+    out = cat3(out, hs(" rf="), bstr(d.render_filter));
+    out = cat3(out, hs(" empty="), ostr(d.empty_view));
+    out = cat3(out, hs(" nomatch="), ostr(d.no_match_view));
+    out = cat3(out, hs(" eerr="), bstr(d.empty_error));
+    out = cat3(out, hs(" skip="), bstr(d.skip_filter));
+    let btns: Str = str_empty();
+    let bi: i64 = 0;
+    while bi < len(d.buttons) {
+        if bi > 0 { btns = str_cat(btns, hs(",")); };
+        btns = str_cat(btns, esc(d.buttons[bi]));
+        bi = bi + 1;
+    }
+    out = cat3(out, hs(" btns=["), btns);
+    out = cat3(out, hs("] ftext="), ostr(d.footer_text));
+    out = cat3(out, hs(" hide="), bstr(d.hide_list));
+    out = cat3(out, hs(" ctr="), bstr(d.centered));
+    out = cat3(out, hs(" fit="), bstr(d.fit));
+    out = cat3(out, hs(" nd="), bstr(d.new_designs));
+    out = cat3(out, hs(" ce="), bstr(d.color_enabled));
+    out = cat3(out, hs(" bgd="), esc(tt_to_hex(d.theme_bg)));
+    out = cat3(out, hs(" txd="), esc(tt_to_hex(d.theme_fg)));
+    out = cat3(out, hs(" fa=["), pairs_str(&d.footer_actions));
+    out = cat3(out, hs("] opts="), cn_i64_str(len(d.options)));
+    line(out);
+    let i: i64 = 0;
+    while i < len(d.options) {
+        line(cat3(label, hs(" "), item_str(&d.options[i])));
+        i = i + 1;
+    }
+    let visible: Vec<CnDlgItem> = cn_dlg_visible_options(d);
+    let vs: Str = str_empty();
+    let j: i64 = 0;
+    while j < len(visible) {
+        if j > 0 { vs = str_cat(vs, hs(",")); };
+        vs = str_cat(vs, esc(visible[j].value));
+        j = j + 1;
+    }
+    line(cat4(label, hs(" V ["), vs, hs("]")));
+}
+
+// ---- builders ----
+
+fn cred(id: Str, label: Str) -> AuthConnection {
+    return AuthConnection::Credential(AuthCredConn {
+        id: id,
+        label: label,
+        method_name: hs("key"),
+        status: None,
+        identity: None,
+    });
+}
+
+fn cred_st(id: Str, label: Str, status: Option<AuthStatus>, identity: Option<Str>) -> AuthConnection {
+    return AuthConnection::Credential(AuthCredConn {
+        id: id,
+        label: label,
+        method_name: hs("key"),
+        status: status,
+        identity: identity,
+    });
+}
+
+fn envc(name: Str) -> AuthConnection {
+    return AuthConnection::Env(AuthEnvConn { name: name, status: None });
+}
+
+fn envc_st(name: Str, status: Option<AuthStatus>) -> AuthConnection {
+    return AuthConnection::Env(AuthEnvConn { name: name, status: status });
+}
+
+fn st(message: Str) -> AuthStatus {
+    return AuthStatus { message: message, url: None };
+}
+
+fn st_url(message: Str, url: Str) -> AuthStatus {
+    return AuthStatus { message: message, url: Some(url) };
+}
+
+fn cat_add(cat: &CnCatalog, id: Str, name: Str, methods: Vec<CnMethod>, conns: Vec<AuthConnection>) -> i64 {
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    return cn_cat_add_integration(cat, id, name, None, None, &method_idx, &conn_idx);
+}
+
+fn cat_add_meta(cat: &CnCatalog, id: Str, name: Str, meta: Str, methods: Vec<CnMethod>, conns: Vec<AuthConnection>) -> i64 {
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    return cn_cat_add_integration(cat, id, name, Some(meta), None, &method_idx, &conn_idx);
+}
+
+fn cat_add_exp(cat: &CnCatalog, id: Str, name: Str, exp: AuthStatus, methods: Vec<CnMethod>, conns: Vec<AuthConnection>) -> i64 {
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    return cn_cat_add_integration(cat, id, name, None, Some(exp), &method_idx, &conn_idx);
+}
+
+fn idx1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn idx2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn keym() -> CnMethod {
+    return CnMethod::Key(CnKeyMethod { label: None, form: None });
+}
+
+fn keym_label(label: Str) -> CnMethod {
+    return CnMethod::Key(CnKeyMethod { label: Some(label), form: None });
+}
+
+fn oauthm(id: Str, label: Str) -> CnMethod {
+    return CnMethod::OAuth(CnOAuthMethod { id: id, label: label, form: None });
+}
+
+fn cmdm(id: Str, label: Str, command: Vec<Str>) -> CnMethod {
+    return CnMethod::Command(CnCommandMethod { id: id, label: label, command: command });
+}
+
+fn extm(id: Str, label: Str) -> CnMethod {
+    return CnMethod::External(CnExternalMethod { id: id, label: label, form: None });
+}
+
+fn envm(names: Vec<Str>) -> CnMethod {
+    return CnMethod::Env(CnEnvMethod { names: names });
+}
+
+fn names1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn names2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn methods0() -> Vec<CnMethod> {
+    return Vec::new();
+}
+
+fn methods1(a: CnMethod) -> Vec<CnMethod> {
+    let v: Vec<CnMethod> = Vec::new();
+    v.push(cn_method_clone(&a));
+    return v;
+}
+
+fn methods2(a: CnMethod, b: CnMethod) -> Vec<CnMethod> {
+    let v: Vec<CnMethod> = Vec::new();
+    v.push(cn_method_clone(&a));
+    v.push(cn_method_clone(&b));
+    return v;
+}
+
+fn methods_push1(v: &Vec<CnMethod>, x: &CnMethod) {
+    v.push(cn_method_clone(x));
+}
+
+fn methods3(a: CnMethod, b: CnMethod, c: CnMethod) -> Vec<CnMethod> {
+    let v: Vec<CnMethod> = Vec::new();
+    methods_push2(&v, &a, &b);
+    methods_push1(&v, &c);
+    return v;
+}
+
+fn methods_push2(v: &Vec<CnMethod>, x: &CnMethod, y: &CnMethod) {
+    v.push(cn_method_clone(x));
+    v.push(cn_method_clone(y));
+}
+
+fn methods6(a: CnMethod, b: CnMethod, c: CnMethod, d: CnMethod, e: CnMethod, f: CnMethod) -> Vec<CnMethod> {
+    let v: Vec<CnMethod> = Vec::new();
+    methods_push2(&v, &a, &b);
+    methods_push2(&v, &c, &d);
+    methods_push2(&v, &e, &f);
+    return v;
+}
+
+fn cn_clone_conns_h(src: &Vec<AuthConnection>) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(cn_conn_clone(&src[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn conns0() -> Vec<AuthConnection> {
+    return Vec::new();
+}
+
+fn conns1(a: AuthConnection) -> Vec<AuthConnection> {
+    let v: Vec<AuthConnection> = Vec::new();
+    v.push(cn_conn_clone(&a));
+    return v;
+}
+
+fn conns2(a: AuthConnection, b: AuthConnection) -> Vec<AuthConnection> {
+    let v: Vec<AuthConnection> = Vec::new();
+    v.push(cn_conn_clone(&a));
+    v.push(cn_conn_clone(&b));
+    return v;
+}
+
+fn conns3(a: AuthConnection, b: AuthConnection, c: AuthConnection) -> Vec<AuthConnection> {
+    let v: Vec<AuthConnection> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn conns4(a: AuthConnection, b: AuthConnection, c: AuthConnection, d: AuthConnection) -> Vec<AuthConnection> {
+    let v: Vec<AuthConnection> = Vec::new();
+    v.push(cn_conn_clone(&a));
+    v.push(cn_conn_clone(&b));
+    v.push(cn_conn_clone(&c));
+    v.push(cn_conn_clone(&d));
+    return v;
+}
+
+fn fld(cat: &CnCatalog, key: Str, field_type: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(key, field_type);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_req(cat: &CnCatalog, field_type: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), field_type);
+    spec.required = true;
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_minl(cat: &CnCatalog, n: i64) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    spec.min_length = Some(n);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_maxl(cat: &CnCatalog, n: i64) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    spec.max_length = Some(n);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_minmax(cat: &CnCatalog, lo: i64, hi: i64) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    spec.min_length = Some(lo);
+    spec.max_length = Some(hi);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn explicit_theme() -> TtTheme {
+    let t: TtTheme = tt_opencode_dark();
+    t.background_action_destructive = tt_stateful_plain(tt_hex(hs("#112233")));
+    t.text_action_destructive = tt_stateful_plain(tt_hex(hs("#445566")));
+    return t;
+}
+
+// By-value wrappers: SLA ref arguments must be places, so
+// temporaries bind through these.
+fn dlg_print(label: Str, d: CnDialog) {
+    print_dialog(label, &d);
+}
+
+fn plan_of(cat: &CnCatalog, plan: Vec<CnFormPlanItem>) -> Str {
+    return plan_str(cat, &plan);
+}
+
+fn pairs_of(pairs: Vec<CnPair>) -> Str {
+    return pairs_str(&pairs);
+}
+
+fn meta_of(metadata: Vec<JsonTField>) -> Str {
+    return meta_str(&metadata);
+}
+
+fn strs_of(v: Vec<Str>) -> Str {
+    return strs_str(&v);
+}
+
+fn label_of(metadata: Vec<JsonTField>) -> Option<Str> {
+    return cn_console_label(&metadata);
+}
+
+fn v_text(cat: &CnCatalog, idx: i64) -> Str {
+    return cn_form_text_initial(&cat.fields[idx]);
+}
+
+fn v_custom(cat: &CnCatalog, idx: i64) -> Str {
+    return cn_form_custom_initial(cat, idx);
+}
+
+fn v_sel(cat: &CnCatalog, idx: i64) -> i64 {
+    return cn_form_selected_initial(cat, idx);
+}
+
+fn v_multi(cat: &CnCatalog, idx: i64) -> Vec<Str> {
+    return cn_form_multi_initial(&cat.fields[idx]);
+}
+
+fn select_of(status: Option<AuthStatus>, active: bool) -> Str {
+    let a: CnAccount = acct2(status, active);
+    return select_str(cn_account_select(&a));
+}
+
+fn poll_of(oauth: bool, status: CnAttemptStatus) -> Str {
+    return poll_str(cn_poll_step(oauth, &status));
+}
+
+fn dp_of(input: CnDevicePollInput) -> Str {
+    return dp_str(cn_device_poll_step(&input));
+}
+
+fn interval_of(ms: i64, poll: CnDevicePoll) -> i64 {
+    return cn_device_next_interval_ms(ms, &poll);
+}
+
+// ---- S01 constants ----
+
+fn s01() {
+    line(hs("== S01 constants"));
+    line(cat2(hs("dialog_title="), esc(cn_dialog_title())));
+    line(cat2(hs("empty_text="), esc(cn_empty_text())));
+    line(cat2(hs("no_match_text="), esc(cn_no_match_text())));
+    line(cat2(hs("sign_in_required="), esc(cn_sign_in_required())));
+    line(cat2(hs("environment_only="), esc(cn_environment_only())));
+    line(cat2(hs("add_account_title="), esc(cn_add_account_title())));
+    line(cat2(hs("connected_accounts_category="), esc(cn_connected_accounts_category())));
+    line(cat2(hs("rename_title="), esc(cn_rename_title())));
+    line(cat2(hs("rename_placeholder="), esc(cn_rename_placeholder())));
+    line(cat2(hs("rename_key="), esc(cn_rename_key())));
+    line(cat2(hs("delete_key="), esc(cn_delete_key())));
+    line(cat2(hs("copy_key="), esc(cn_copy_key())));
+    line(cat2(hs("rename_action_title="), esc(cn_rename_action_title())));
+    line(cat2(hs("delete_action_title_new="), esc(cn_delete_action_title(true))));
+    line(cat2(hs("delete_action_title_old="), esc(cn_delete_action_title(false))));
+    line(cat2(hs("key_placeholder="), esc(cn_key_placeholder())));
+    line(cat2(hs("starting_authorization="), esc(cn_starting_authorization())));
+    line(cat2(hs("waiting_authorization="), esc(cn_waiting_authorization())));
+    line(cat2(hs("authorization_expired="), esc(cn_authorization_expired())));
+    line(cat2(hs("authentication_expired="), esc(cn_authentication_expired())));
+    line(cat2(hs("starting_command="), esc(cn_starting_command())));
+    line(cat2(hs("waiting_command="), esc(cn_waiting_command())));
+    line(cat2(hs("connecting_external="), esc(cn_connecting_external())));
+    line(cat2(hs("copied_to_clipboard="), esc(cn_copied_to_clipboard())));
+    line(cat2(hs("could_not_open_browser="), esc(cn_could_not_open_browser())));
+    line(cat2(hs("poll_interval_ms="), cn_i64_str(cn_poll_interval_ms())));
+    line(cat2(hs("copy_shortcut="), esc(cn_copy_shortcut())));
+    line(cat2(hs("code_placeholder="), esc(cn_code_placeholder())));
+    line(cat2(hs("paste_placeholder="), esc(cn_paste_placeholder())));
+    line(cat2(hs("paste_waiting_text="), esc(cn_paste_waiting_text())));
+    line(cat2(hs("skip_title="), esc(cn_skip_title())));
+    line(cat2(hs("type_your_own_title="), esc(cn_type_your_own_title())));
+    line(cat2(hs("continue_title="), esc(cn_continue_title())));
+    line(cat2(hs("open_link_title_opened="), esc(cn_open_link_title(true))));
+    line(cat2(hs("open_link_title_fresh="), esc(cn_open_link_title(false))));
+    line(cat2(hs("i_finished_title="), esc(cn_i_finished_title())));
+    line(cat2(hs("opening_link="), esc(cn_opening_link())));
+    let sync: Vec<Str> = cn_connected_sync();
+    let sync_str: Str = str_empty();
+    let si: i64 = 0;
+    while si < len(sync) {
+        if si > 0 { sync_str = str_cat(sync_str, hs(",")); };
+        sync_str = str_cat(sync_str, esc(sync[si]));
+        si = si + 1;
+    }
+    line(cat4(hs("connected_sync=["), sync_str, hs("]"), str_empty()));
+    line(cat2(hs("console_default_server="), esc(cn_console_default_server())));
+    line(cat2(hs("console_client_id="), esc(cn_console_client_id())));
+    line(cat2(hs("console_method_id="), esc(cn_console_method_id())));
+    line(cat2(hs("console_method_label="), esc(cn_console_method_label())));
+    line(cat2(hs("console_key_label="), esc(cn_console_key_label())));
+    line(cat2(hs("console_integration_id="), esc(cn_console_integration_id())));
+    line(cat2(hs("console_integration_name="), esc(cn_console_integration_name())));
+    let cenv: Vec<Str> = cn_console_env();
+    line(cat4(hs("console_env=["), esc(cenv[0]), hs("]"), str_empty()));
+    line(cat2(hs("console_config_path="), esc(cn_console_config_path())));
+    line(cat2(hs("console_poll_interval_ms="), cn_i64_str(cn_console_poll_interval_ms())));
+    line(cat2(hs("console_poll_jitter_ms="), cn_i64_str(cn_console_poll_jitter_ms())));
+    line(cat2(hs("console_revoke_timeout_ms="), cn_i64_str(cn_console_revoke_timeout_ms())));
+    line(cat2(hs("console_signed_out_message="), esc(cn_console_signed_out_message())));
+    line(cat2(hs("console_sso_none="), esc(cn_console_sso_message(None))));
+    line(cat2(hs("console_sso_some="), esc(cn_console_sso_message(Some(hs("Acme"))))));
+    line(cat2(hs("console_lists_header="), esc(cn_console_lists_header())));
+    line(cat2(hs("console_config_url="), esc(cn_console_config_url(hs("https://srv")))));
+    line(cat2(hs("console_user_url="), esc(cn_console_user_url(hs("https://srv")))));
+    line(cat2(hs("console_orgs_url="), esc(cn_console_orgs_url(hs("https://srv")))));
+    line(cat2(hs("google_ai_plan_id="), esc(cn_google_ai_plan_id())));
+    line(cat2(hs("google_ai_plan_name="), esc(cn_google_ai_plan_name())));
+    line(cat2(hs("google_ai_plan_method_id="), esc(cn_google_ai_plan_method_id())));
+    line(cat2(hs("google_ai_plan_label="), esc(cn_google_ai_plan_label())));
+    line(cat2(hs("google_integration_name="), esc(cn_google_integration_name())));
+    line(cat2(hs("google_key_label="), esc(cn_google_key_label())));
+    line(cat2(hs("chatgpt_method_id="), esc(cn_chatgpt_method_id())));
+    line(cat2(hs("chatgpt_label="), esc(cn_chatgpt_label())));
+    line(cat2(hs("claude_agent_name="), esc(cn_claude_agent_name())));
+    line(cat2(hs("claude_agent_method_id="), esc(cn_claude_agent_method_id())));
+    line(cat2(hs("claude_agent_label="), esc(cn_claude_agent_label())));
+    line(cat2(hs("dialog_width_medium="), cn_i64_str(cn_dlg_width(CnDlgSize::Medium))));
+    line(cat2(hs("dialog_width_large="), cn_i64_str(cn_dlg_width(CnDlgSize::Large))));
+    line(cat2(hs("dialog_width_xlarge="), cn_i64_str(cn_dlg_width(CnDlgSize::Xlarge))));
+    line(cat2(hs("dialog_inset="), cn_i64_str(cn_dlg_inset())));
+}
+
+// ---- S02 options ----
+
+fn s02() {
+    line(hs("== S02 options"));
+    let cat1: CnCatalog = cn_cat_new();
+    cat_add(&cat1, hs("zeta"), hs("Zeta"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("google"), hs("Google"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("alpha"), hs("Alpha"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("opencode"), hs("OpenCode"), methods1(oauthm(hs("device"), hs("OpenCode account"))), conns0());
+    cat_add(&cat1, hs("anthropic"), hs("Anthropic"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("claude-agent"), hs("Claude Agent"), methods1(extm(hs("claude-login"), hs("Claude Agent"))), conns0());
+    cat_add(&cat1, hs("opencode-go"), hs("OpenCode Go"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("beta"), hs("alpha"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("aaa"), hs("Alpha"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("google-ai-plan"), hs("Google AI Ultra plan"), methods1(oauthm(hs("google"), hs("Sign in"))), conns0());
+    cat_add(&cat1, hs("openai"), hs("OpenAI"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("github-copilot"), hs("Copilot"), methods1(oauthm(hs("device"), hs("Login"))), conns0());
+    line(cat4(hs("options_l1=["), ids_of(&cat1, cn_options(&cat1)), hs("]"), str_empty()));
+    let cat2: CnCatalog = cn_cat_new();
+    cat_add(&cat2, hs("claude-agent"), hs("Claude Agent"), methods1(extm(hs("claude-login"), hs("Claude Agent"))), conns0());
+    cat_add(&cat2, hs("opencode-go"), hs("OpenCode Go"), methods1(keym()), conns1(cred(hs("g1"), hs("go-key"))));
+    cat_add(&cat2, hs("opencode-go2"), hs("Go Two"), methods1(keym()), conns1(envc(hs("GO_KEY"))));
+    line(cat4(hs("options_l2=["), ids_of(&cat2, cn_options(&cat2)), hs("]"), str_empty()));
+    let cat0: CnCatalog = cn_cat_new();
+    line(cat4(hs("options_empty=["), ids_of(&cat0, cn_options(&cat0)), hs("]"), str_empty()));
+    let cat3: CnCatalog = cn_cat_new();
+    cat_add(&cat3, hs("x1"), hs("b"), methods1(keym()), conns0());
+    cat_add(&cat3, hs("x2"), hs("A"), methods1(keym()), conns0());
+    cat_add(&cat3, hs("x3"), hs("a"), methods1(keym()), conns0());
+    cat_add(&cat3, hs("x0"), hs("a"), methods1(keym()), conns0());
+    line(cat4(hs("options_l3=["), ids_of(&cat3, cn_options(&cat3)), hs("]"), str_empty()));
+}
+
+fn s03() {
+    line(hs("== S03 visible"));
+    let cat: CnCatalog = cn_cat_new();
+    cat_add(&cat, hs("normal"), hs("Normal"), methods1(keym()), conns0());
+    cat_add_meta(&cat, hs("mcp-one"), hs("MCP One"), hs("mcp"), methods1(keym()), conns0());
+    cat_add_meta(&cat, hs("cat"), hs("Cat"), hs("catalog"), methods1(keym()), conns0());
+    cat_add(&cat, hs("opencode"), hs("OpenCode"), methods1(oauthm(hs("device"), hs("OpenCode account"))), conns0());
+    line(cat4(hs("visible_none=["), ids_of(&cat, cn_visible(&cat, None)), hs("]"), str_empty()));
+    line(cat4(hs("visible_mcp=["), ids_of(&cat, cn_visible(&cat, Some(hs("mcp-one")))), hs("]"), str_empty()));
+    line(cat4(hs("visible_missing=["), ids_of(&cat, cn_visible(&cat, Some(hs("nope")))), hs("]"), str_empty()));
+    line(cat4(hs("visible_normal=["), ids_of(&cat, cn_visible(&cat, Some(hs("normal")))), hs("]"), str_empty()));
+}
+
+fn s04() {
+    line(hs("== S04 members choices"));
+    let cat: CnCatalog = cn_cat_new();
+    let anthropic: i64 = cat_add(
+        &cat, hs("anthropic"), hs("Anthropic"),
+        methods3(envm(names1(hs("ANTHROPIC_API_KEY"))), keym_label(hs("Anthropic key")), oauthm(hs("browser"), hs("Browser"))),
+        conns0()
+    );
+    let claude: i64 = cat_add(
+        &cat, hs("claude-agent"), hs("Claude Agent"),
+        methods2(extm(hs("claude-login"), hs("Claude Agent")), keym()),
+        conns0()
+    );
+    line(cat4(hs("members_anthropic=["), ids_of(&cat, cn_members(&cat, anthropic)), hs("]"), str_empty()));
+    line(cat4(hs("members_claude=["), ids_of(&cat, cn_members(&cat, claude)), hs("]"), str_empty()));
+    let members: Vec<i64> = cn_members(&cat, anthropic);
+    let choices: Vec<CnChoice> = cn_choices(&cat, &members);
+    let i: i64 = 0;
+    while i < len(choices) {
+        line(cat2(hs("choice "), choice_str(&choices[i])));
+        i = i + 1;
+    }
+    let solo_cat: CnCatalog = cn_cat_new();
+    let solo: i64 = cat_add(
+        &solo_cat, hs("solo"), hs("Solo"),
+        methods6(
+            keym_label(hs("K1")),
+            envm(names1(hs("S1"))),
+            oauthm(hs("browser"), hs("B")),
+            keym_label(hs("K2")),
+            cmdm(hs("cmd"), hs("Cmd"), names2(hs("run"), hs("x"))),
+            envm(names1(hs("S2")))
+        ),
+        conns0()
+    );
+    line(hs("connect_methods_solo:"));
+    let cms: Vec<CnMethod> = cn_connect_methods(&solo_cat, solo);
+    let j: i64 = 0;
+    while j < len(cms) {
+        print_method(&solo_cat, hs("solo"), &cms[j]);
+        j = j + 1;
+    }
+    line(hs("choices_solo:"));
+    let solo_members: Vec<i64> = idx1(solo);
+    let solo_choices: Vec<CnChoice> = cn_choices(&solo_cat, &solo_members);
+    let k: i64 = 0;
+    while k < len(solo_choices) {
+        line(cat2(hs("choice "), choice_str(&solo_choices[k])));
+        k = k + 1;
+    }
+}
+
+fn push_cred(out: &Vec<AuthConnection>, id: Str, label: Str) {
+    out.push(cred(id, label));
+}
+
+fn push_env(out: &Vec<AuthConnection>, name: Str) {
+    out.push(envc(name));
+}
+
+fn s05_case(i: i64, out: &Vec<AuthConnection>) {
+    if i == 1 {
+        push_cred(out, hs("c1"), hs("work"));
+    } else if i == 2 {
+        push_env(out, hs("FOO"));
+    } else if i == 3 {
+        push_cred(out, hs("c1"), hs("a")); push_cred(out, hs("c2"), hs("b"));
+    } else if i == 4 {
+        push_env(out, hs("FOO")); push_cred(out, hs("c1"), hs("a"));
+    } else if i == 5 {
+        push_cred(out, hs("c1"), hs("a")); push_env(out, hs("FOO")); push_cred(out, hs("c2"), hs("b"));
+    } else if i == 6 {
+        push_env(out, hs("A")); push_env(out, hs("B")); push_env(out, hs("C"));
+    };
+}
+
+fn s05_name(i: i64) -> Str {
+    if i == 1 { return hs("one_cred"); };
+    if i == 2 { return hs("one_env"); };
+    if i == 3 { return hs("two_cred"); };
+    if i == 4 { return hs("env_cred"); };
+    if i == 5 { return hs("cred_env_cred"); };
+    if i == 6 { return hs("three_env"); };
+    return hs("empty");
+}
+
+fn s05() {
+    line(hs("== S05 summaries"));
+    let i: i64 = 0;
+    while i < 7 {
+        let conns: Vec<AuthConnection> = Vec::new();
+        s05_case(i, &conns);
+        line(cat4(cat3(hs("summary_"), s05_name(i), hs("=")), esc(cn_connection_summary(&conns)), str_empty(), str_empty()));
+        let cat: CnCatalog = cn_cat_new();
+        cat_add(&cat, hs("x"), hs("X"), methods0(), cn_clone_conns_h(&conns));
+        let creds: Vec<AuthConnection> = cn_credential_connections(&cat, 0);
+        let cs: Str = str_empty();
+        let j: i64 = 0;
+        while j < len(creds) {
+            if j > 0 { cs = str_cat(cs, hs(",")); };
+            cs = str_cat(cs, conn_str(&creds[j]));
+            j = j + 1;
+        }
+        line(cat4(cat3(hs("credconns_"), s05_name(i), hs("=[")), cs, hs("]"), str_empty()));
+        i = i + 1;
+    }
+}
+
+fn row_cat() -> CnCatalog {
+    let cat: CnCatalog = cn_cat_new();
+    cat_add(&cat, hs("envonly"), hs("Env Only"), methods1(envm(names1(hs("FOO")))), conns1(envc(hs("FOO"))));
+    cat_add(&cat, hs("connected"), hs("Connected"), methods1(keym()), conns1(cred(hs("c1"), hs("work"))));
+    cat_add(&cat, hs("needsauth"), hs("Needs Auth"), methods1(oauthm(hs("browser"), hs("Browser"))), conns1(cred_st(hs("c1"), hs("main"), Some(st_url(hs("expired"), hs("https://auth.example"))), None)));
+    cat_add_exp(&cat, hs("expstatus"), hs("Exp Status"), st(hs("sign in")), methods1(keym()), conns0());
+    cat_add(&cat, hs("envstatus"), hs("Env Status"), methods2(envm(names1(hs("BAR"))), keym()), conns1(envc_st(hs("BAR"), Some(st(hs("env expired"))))));
+    cat_add(&cat, hs("multiconn"), hs("Multi"), methods1(keym()), conns2(cred(hs("c1"), hs("a")), cred(hs("c2"), hs("b"))));
+    cat_add(&cat, hs("anthropic"), hs("Anthropic"), methods1(keym()), conns1(cred(hs("a1"), hs("ant"))));
+    cat_add(&cat, hs("claude-agent"), hs("Claude Agent"), methods1(extm(hs("claude-login"), hs("Claude Agent"))), conns1(cred_st(hs("k1"), hs("claude"), Some(st(hs("claude expired"))), None)));
+    cat_add_exp(&cat, hs("expfirst"), hs("Exp First"), st(hs("exp two")), methods1(keym()), conns0());
+    cat_add(&cat, hs("firstconn"), hs("First Conn"), methods1(keym()), conns2(cred(hs("f1"), hs("one")), cred_st(hs("f2"), hs("two"), Some(st(hs("second"))), None)));
+    cat_add(&cat, hs("opencode"), hs("OpenCode"), methods1(oauthm(hs("device"), hs("OpenCode account"))), conns0());
+    cat_add(&cat, hs("envonly2"), hs("Env Only Two"), methods1(envm(names1(hs("Z")))), conns0());
+    return cat;
+}
+
+fn s06() {
+    line(hs("== S06 rows"));
+    let cat: CnCatalog = row_cat();
+    let rows: Vec<CnRow> = cn_rows(&cat, None);
+    let i: i64 = 0;
+    while i < len(rows) {
+        line(cat2(hs("row "), row_str(&rows[i])));
+        i = i + 1;
+    }
+    line(hs("rows_anthropic:"));
+    let rows2: Vec<CnRow> = cn_rows(&cat, Some(hs("anthropic")));
+    let j: i64 = 0;
+    while j < len(rows2) {
+        line(cat2(hs("row "), row_str(&rows2[j])));
+        j = j + 1;
+    }
+}
+
+fn s07() {
+    line(hs("== S07 dialog"));
+    let cat: CnCatalog = row_cat();
+    dlg_print(hs("dlg"), cn_dialog(&cat, None, None, None));
+    dlg_print(hs("dlg_anthropic"), cn_dialog(&cat, Some(hs("anthropic")), None, None));
+    let empty_cat: CnCatalog = cn_cat_new();
+    dlg_print(hs("dlg_empty"), cn_dialog(&empty_cat, None, None, None));
+    dlg_print(hs("dlg_themed"), cn_dialog(&cat, None, Some(explicit_theme()), Some(false)));
+}
+
+fn action_str(a: CnRowAction) -> Str {
+    return match a {
+        CnRowAction::Manage => { hs("manage") },
+        CnRowAction::SelectMethod => { hs("select") }
+    };
+}
+
+fn s08() {
+    line(hs("== S08 auto"));
+    let cat1: CnCatalog = cn_cat_new();
+    let anthropic1: i64 = cat_add(&cat1, hs("anthropic"), hs("Anthropic"), methods1(keym()), conns0());
+    cat_add(&cat1, hs("claude-agent"), hs("Claude Agent"), methods1(extm(hs("claude-login"), hs("Claude Agent"))), conns1(cred(hs("k1"), hs("claude"))));
+    line(cat2(hs("auto_member_cred="), action_str(cn_auto_connect_action(&cat1, anthropic1))));
+    let cat2: CnCatalog = cn_cat_new();
+    let anthropic2: i64 = cat_add(&cat2, hs("anthropic"), hs("Anthropic"), methods1(keym()), conns0());
+    cat_add(&cat2, hs("claude-agent"), hs("Claude Agent"), methods1(extm(hs("claude-login"), hs("Claude Agent"))), conns0());
+    line(cat2(hs("auto_none="), action_str(cn_auto_connect_action(&cat2, anthropic2))));
+    let cat3: CnCatalog = cn_cat_new();
+    let env_only: i64 = cat_add(&cat3, hs("e"), hs("E"), methods1(envm(names1(hs("X")))), conns1(envc(hs("X"))));
+    line(cat2(hs("auto_env="), action_str(cn_auto_connect_action(&cat3, env_only))));
+}
+
+fn accounts_cat() -> CnCatalog {
+    let cat: CnCatalog = cn_cat_new();
+    cat_add(
+        &cat, hs("anthropic"), hs("Anthropic"), methods1(keym()),
+        conns4(
+            cred(hs("a1"), hs("zeta")),
+            envc(hs("ANTHROPIC_API_KEY")),
+            cred_st(hs("a2"), hs("alpha"), None, Some(hs("idp"))),
+            cred(hs("a3"), hs("alpha"))
+        )
+    );
+    cat_add(
+        &cat, hs("claude-agent"), hs("Claude Agent"),
+        methods1(extm(hs("claude-login"), hs("Claude Agent"))),
+        conns1(cred(hs("c1"), hs("mid")))
+    );
+    return cat;
+}
+
+fn s09() {
+    line(hs("== S09 accounts"));
+    let cat: CnCatalog = accounts_cat();
+    let members: Vec<i64> = idx2(0, 1);
+    let accounts: Vec<CnAccount> = cn_accounts(&cat, &members);
+    let i: i64 = 0;
+    while i < len(accounts) {
+        line(cat2(hs("account "), account_str(&accounts[i])));
+        i = i + 1;
+    }
+    let sorted: Vec<CnAccount> = cn_sorted_accounts(&cat, &members);
+    let j: i64 = 0;
+    while j < len(sorted) {
+        line(cat2(hs("sorted "), account_str(&sorted[j])));
+        j = j + 1;
+    }
+    let cat_x: CnCatalog = cn_cat_new();
+    cat_add(&cat_x, hs("x"), hs("X"), methods1(keym()), conns0());
+    let x_members: Vec<i64> = idx1(0);
+    let some_choices: Vec<CnChoice> = cn_choices(&cat_x, &x_members);
+    line(cat2(hs("adding_identity="), bstr(cn_adding_account(&cat, &members, &some_choices))));
+    let cat_plain: CnCatalog = cn_cat_new();
+    cat_add(&cat_plain, hs("anthropic"), hs("Anthropic"), methods1(keym()), conns1(cred(hs("a1"), hs("one"))));
+    let plain_members: Vec<i64> = idx1(0);
+    line(cat2(hs("adding_plain="), bstr(cn_adding_account(&cat_plain, &plain_members, &some_choices))));
+    let no_choices: Vec<CnChoice> = Vec::new();
+    line(cat2(hs("adding_nochoices="), bstr(cn_adding_account(&cat_plain, &plain_members, &no_choices))));
+    let acct_id: CnAccount = CnAccount {
+        member_id: hs("anthropic"),
+        credential_id: hs("a1"),
+        label: hs("one"),
+        identity: Some(hs("idp")),
+        status: None,
+        active: true,
+    };
+    let acct_plain: CnAccount = CnAccount {
+        member_id: hs("anthropic"),
+        credential_id: hs("a1"),
+        label: hs("one"),
+        identity: None,
+        status: None,
+        active: true,
+    };
+    line(cat2(hs("confirm_identity="), esc(cn_confirm_delete_title(hs("ctrl+d"), &acct_id))));
+    line(cat2(hs("confirm_plain="), esc(cn_confirm_delete_title(hs("ctrl+d"), &acct_plain))));
+    line(cat2(hs("select_url="), select_of(Some(st_url(hs("m"), hs("https://u"))), false)));
+    line(cat2(hs("select_status="), select_of(Some(st(hs("m"))), true)));
+    line(cat2(hs("select_active="), select_of(None, true)));
+    line(cat2(hs("select_inactive="), select_of(None, false)));
+    line(cat2(hs("rename_hidden_add_none="), bstr(cn_rename_hidden(hs("add"), None))));
+    line(cat2(hs("rename_hidden_add_some="), bstr(cn_rename_hidden(hs("add"), Some(hs("i"))))));
+    line(cat2(hs("rename_hidden_x_some="), bstr(cn_rename_hidden(hs("x"), Some(hs("i"))))));
+    line(cat2(hs("rename_hidden_x_none="), bstr(cn_rename_hidden(hs("x"), None))));
+    line(cat2(hs("delete_hidden_add="), bstr(cn_delete_hidden(hs("add")))));
+    line(cat2(hs("delete_hidden_x="), bstr(cn_delete_hidden(hs("x")))));
+    let rename_cases: Vec<Str> = Vec::new();
+    rename_cases.push(hs("  hello  "));
+    rename_cases.push(hs(""));
+    rename_cases.push(hs("   "));
+    rename_cases.push(hs("\t\n x \r"));
+    let ff_case: Vec<u8> = Vec::new();
+    ff_case.push(12 as u8);
+    ff_case.push(120 as u8);
+    ff_case.push(12 as u8);
+    rename_cases.push(str_from_vec(ff_case));
+    let vt_case: Vec<u8> = Vec::new();
+    vt_case.push(11 as u8);
+    vt_case.push(120 as u8);
+    rename_cases.push(str_from_vec(vt_case));
+    rename_cases.push(hs("a b"));
+    rename_cases.push(hs("x"));
+    let k: i64 = 0;
+    while k < len(rename_cases) {
+        line(cat4(cat3(hs("rename_"), cn_i64_str(k), hs("=")), ostr(cn_rename_label(rename_cases[k])), str_empty(), str_empty()));
+        k = k + 1;
+    }
+    line(cat2(hs("toast_identity="), esc(cn_disconnected_toast(hs("Anthropic"), Some(hs("idp"))))));
+    line(cat2(hs("toast_plain="), esc(cn_disconnected_toast(hs("Anthropic"), None))));
+}
+
+fn acct2(status: Option<AuthStatus>, active: bool) -> CnAccount {
+    return CnAccount {
+        member_id: hs("anthropic"),
+        credential_id: hs("a9"),
+        label: hs("x"),
+        identity: None,
+        status: status,
+        active: active,
+    };
+}
+
+fn select_str(a: CnAccountAction) -> Str {
+    return match a {
+        CnAccountAction::OpenStatusUrl(url) => { cat2(hs("url:"), esc(url)) },
+        CnAccountAction::Reconnect(id) => { cat2(hs("reconnect:"), esc(id)) },
+        CnAccountAction::Activate(id) => { cat2(hs("activate:"), esc(id)) },
+        CnAccountAction::AlreadyActive => { hs("already") }
+    };
+}
+
+// ---- S10 accounts_dialog ----
+
+fn s10() {
+    line(hs("== S10 accounts_dialog"));
+    let cat: CnCatalog = cn_cat_new();
+    cat_add(
+        &cat, hs("anthropic"), hs("Anthropic"),
+        methods2(keym(), oauthm(hs("browser"), hs("Browser"))),
+        conns2(cred(hs("a2"), hs("alpha")), cred(hs("a1"), hs("zeta")))
+    );
+    let members: Vec<i64> = idx1(0);
+    let choices: Vec<CnChoice> = cn_choices(&cat, &members);
+    dlg_print(hs("ad_default"), cn_accounts_dialog(&cat, &members, &choices, true, None, None, None, None));
+    dlg_print(hs("ad_deleting_themed"), cn_accounts_dialog(&cat, &members, &choices, true, Some(hs("a1")), None, Some(explicit_theme()), None));
+    dlg_print(hs("ad_deleting_plain"), cn_accounts_dialog(&cat, &members, &choices, true, Some(hs("a1")), None, None, None));
+    dlg_print(hs("ad_selected_a2"), cn_accounts_dialog(&cat, &members, &choices, true, None, Some(hs("a2")), None, None));
+    dlg_print(hs("ad_selected_a2_legacy"), cn_accounts_dialog(&cat, &members, &choices, false, None, Some(hs("a2")), None, None));
+    dlg_print(hs("ad_selected_missing"), cn_accounts_dialog(&cat, &members, &choices, true, None, Some(hs("missing")), None, None));
+    let cat_id: CnCatalog = cn_cat_new();
+    cat_add(
+        &cat_id, hs("anthropic"), hs("Anthropic"), methods1(keym()),
+        conns2(cred_st(hs("a2"), hs("alpha"), None, Some(hs("idp"))), cred(hs("a1"), hs("zeta")))
+    );
+    let id_choices: Vec<CnChoice> = cn_choices(&cat_id, &members);
+    dlg_print(hs("ad_identity"), cn_accounts_dialog(&cat_id, &members, &id_choices, true, None, None, None, None));
+    dlg_print(hs("ad_identity_selected"), cn_accounts_dialog(&cat_id, &members, &id_choices, true, None, Some(hs("a2")), None, None));
+    let cat_empty: CnCatalog = cn_cat_new();
+    cat_add(&cat_empty, hs("anthropic"), hs("Anthropic"), methods1(envm(names1(hs("X")))), conns0());
+    let no_choices: Vec<CnChoice> = Vec::new();
+    dlg_print(hs("ad_empty"), cn_accounts_dialog(&cat_empty, &members, &no_choices, true, None, None, None, None));
+}
+
+fn cn_open_tag(a: &CnOpenAction) -> i64 {
+    return match a {
+        CnOpenAction::OpenKey(_) => { 0 },
+        CnOpenAction::OpenOauth(_) => { 1 },
+        CnOpenAction::OpenCommand(_) => { 2 },
+        CnOpenAction::OpenExternal(_) => { 3 }
+    };
+}
+
+fn cn_open_id(a: &CnOpenAction) -> Str {
+    return match a {
+        CnOpenAction::OpenKey(c) => { c.integration_id },
+        CnOpenAction::OpenOauth(c) => { c.integration_id },
+        CnOpenAction::OpenCommand(c) => { c.integration_id },
+        CnOpenAction::OpenExternal(c) => { c.integration_id }
+    };
+}
+
+fn open_str(a: CnOpenAction) -> Str {
+    let tag: i64 = cn_open_tag(&a);
+    let id: Str = cn_open_id(&a);
+    if tag == 1 {
+        return cat2(hs("oauth:"), esc(id));
+    };
+    if tag == 2 {
+        return cat2(hs("command:"), esc(id));
+    };
+    if tag == 3 {
+        return cat2(hs("external:"), esc(id));
+    };
+    return cat2(hs("key:"), esc(id));
+}
+
+fn s11_case(name: Str, m: CnMethod) {
+    line(cat4(cat3(hs("title_"), name, hs("=")), esc(cn_method_title(&m)), str_empty(), str_empty()));
+    line(cat4(cat3(hs("value_"), name, hs("=")), esc(cn_method_value(&m)), str_empty(), str_empty()));
+}
+
+fn s11_open_case(name: Str, m: CnMethod) {
+    let c: CnChoice = CnChoice {
+        integration_id: hs("ix"),
+        meth: cn_method_clone(&m),
+    };
+    line(cat4(cat3(hs("open_"), name, hs("=")), open_str(cn_open_action(&c)), str_empty(), str_empty()));
+}
+
+fn s11() {
+    line(hs("== S11 methods"));
+    s11_case(hs("key_none"), keym());
+    s11_case(hs("key_label"), keym_label(hs("Lbl")));
+    s11_case(hs("oauth"), oauthm(hs("browser"), hs("Browser")));
+    s11_case(hs("command"), cmdm(hs("cmd"), hs("Cmd"), names1(hs("run"))));
+    s11_case(hs("external"), extm(hs("ext"), hs("Ext")));
+    s11_case(hs("env"), envm(names1(hs("X"))));
+    s11_open_case(hs("key_none"), keym());
+    s11_open_case(hs("key_label"), keym_label(hs("Lbl")));
+    s11_open_case(hs("oauth"), oauthm(hs("browser"), hs("Browser")));
+    s11_open_case(hs("command"), cmdm(hs("cmd"), hs("Cmd"), names1(hs("run"))));
+    s11_open_case(hs("external"), extm(hs("ext"), hs("Ext")));
+    s11_open_case(hs("env"), envm(names1(hs("X"))));
+    let cat_x: CnCatalog = cn_cat_new();
+    cat_add(&cat_x, hs("x"), hs("XName"), methods0(), conns0());
+    let x: &CnIntegration = &cat_x.integrations[0];
+    let kt1: CnMethod = keym_label(hs("My Label"));
+    line(cat2(hs("key_title_label="), esc(cn_key_title(x, &kt1))));
+    let kt2: CnMethod = keym();
+    line(cat2(hs("key_title_none="), esc(cn_key_title(x, &kt2))));
+    let kt3: CnMethod = oauthm(hs("b"), hs("B"));
+    line(cat2(hs("key_title_oauth="), esc(cn_key_title(x, &kt3))));
+    line(cat2(hs("select_method_title="), esc(cn_select_method_title(hs("XName")))));
+    let cat_two: CnCatalog = cn_cat_new();
+    cat_add(&cat_two, hs("one"), hs("One"), methods2(oauthm(hs("browser"), hs("B1")), keym()), conns0());
+    cat_add(&cat_two, hs("two"), hs("Two"), methods1(extm(hs("e1"), hs("E1"))), conns0());
+    let two_members: Vec<i64> = idx2(0, 1);
+    let choices: Vec<CnChoice> = cn_choices(&cat_two, &two_members);
+    dlg_print(hs("md_new"), cn_method_dialog(hs("One"), &choices, true, None, None));
+    dlg_print(hs("md_legacy"), cn_method_dialog(hs("One"), &choices, false, None, None));
+    line(cat2(hs("key_submit_empty="), ostr(cn_key_submit(hs("")))));
+    line(cat2(hs("key_submit_x="), ostr(cn_key_submit(hs("secret")))));
+    line(cat2(hs("code_submit_empty="), ostr(cn_code_submit(hs("")))));
+    line(cat2(hs("code_submit_x="), ostr(cn_code_submit(hs("123456")))));
+}
+
+// ---- S12 attempts ----
+
+fn poll_str(a: CnPollAction) -> Str {
+    return match a {
+        CnPollAction::PollAgain => { hs("again") },
+        CnPollAction::PollConnected => { hs("connected") },
+        CnPollAction::PollToastClose(m) => { cat2(hs("toast:"), esc(m)) }
+    };
+}
+
+fn paste_str(p: CnPasteSubmit) -> Str {
+    return match p {
+        CnPasteSubmit::Open => { hs("open") },
+        CnPasteSubmit::Complete(v) => { cat2(hs("complete:"), esc(v)) }
+    };
+}
+
+fn rep_str(s: Str, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytes_str(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+
+fn s12() {
+    line(hs("== S12 attempts"));
+    line(cat2(hs("poll_pending_none="), poll_of(true, CnAttemptStatus::Pending(None))));
+    line(cat2(hs("poll_pending_msg="), poll_of(false, CnAttemptStatus::Pending(Some(hs("working"))))));
+    line(cat2(hs("poll_complete="), poll_of(true, CnAttemptStatus::Complete)));
+    line(cat2(hs("poll_failed="), poll_of(true, CnAttemptStatus::Failed(hs("boom")))));
+    line(cat2(hs("poll_expired_oauth="), poll_of(true, CnAttemptStatus::Expired)));
+    line(cat2(hs("poll_expired_other="), poll_of(false, CnAttemptStatus::Expired)));
+    line(cat2(hs("poll_err_again="), poll_str(cn_poll_error(100, 200, true, hs("nf")))));
+    line(cat2(hs("poll_err_at="), poll_str(cn_poll_error(200, 200, true, hs("nf")))));
+    line(cat2(hs("poll_err_after="), poll_str(cn_poll_error(300, 200, true, hs("nf")))));
+    line(cat2(hs("poll_err_found="), poll_str(cn_poll_error(100, 200, false, hs("err")))));
+    let code_cases: Vec<Str> = Vec::new();
+    code_cases.push(hs("Enter code: R283-GOUEO now"));
+    code_cases.push(hs("code ABCD-EFGH"));
+    code_cases.push(hs("ABCD-EFGHIJ"));
+    code_cases.push(hs("abcd-efgh"));
+    code_cases.push(hs("ABC-EFGH"));
+    code_cases.push(hs("XABCD-EFGH"));
+    code_cases.push(hs("ABCD-EFG"));
+    code_cases.push(hs("zz ABCD-EFGH"));
+    code_cases.push(hs("AB1D-2FGH"));
+    code_cases.push(hs("ABCD_EFGH"));
+    code_cases.push(hs("ABCD-EFGH-IJKL"));
+    code_cases.push(hs(""));
+    code_cases.push(hs("A"));
+    code_cases.push(hs("1234-56789"));
+    let i: i64 = 0;
+    while i < len(code_cases) {
+        line(cat4(cat3(hs("oauth_code_"), cn_i64_str(i), hs("=")), ostr(cn_oauth_code(code_cases[i])), str_empty(), str_empty()));
+        i = i + 1;
+    }
+    let attempt_code: CnAttempt = CnAttempt {
+        attempt_id: hs("t1"),
+        url: hs("https://example.com/auth"),
+        instructions: hs("code AB12-CD34"),
+        notice: None,
+        mode: CnAttemptMode::Auto,
+        paste: false,
+        expires_ms: 1000,
+    };
+    let attempt_plain: CnAttempt = CnAttempt {
+        attempt_id: hs("t1"),
+        url: hs("https://example.com/auth"),
+        instructions: hs("open the link"),
+        notice: None,
+        mode: CnAttemptMode::Auto,
+        paste: false,
+        expires_ms: 1000,
+    };
+    let attempt_ab: CnAttempt = CnAttempt {
+        attempt_id: hs("t1"),
+        url: hs("https://example.com/auth"),
+        instructions: hs("AB12-CD34"),
+        notice: None,
+        mode: CnAttemptMode::Auto,
+        paste: false,
+        expires_ms: 1000,
+    };
+    let attempt_none: CnAttempt = CnAttempt {
+        attempt_id: hs("t1"),
+        url: hs("https://example.com/auth"),
+        instructions: hs("none"),
+        notice: None,
+        mode: CnAttemptMode::Auto,
+        paste: false,
+        expires_ms: 1000,
+    };
+    line(cat2(hs("copy_value_code="), esc(cn_copy_value(&attempt_code))));
+    line(cat2(hs("copy_value_url="), esc(cn_copy_value(&attempt_plain))));
+    line(cat2(hs("copy_title_code="), esc(cn_copy_action_title(&attempt_ab))));
+    line(cat2(hs("copy_title_url="), esc(cn_copy_action_title(&attempt_none))));
+    line(cat2(hs("open_key_new="), esc(cn_open_key(true))));
+    line(cat2(hs("open_key_old="), esc(cn_open_key(false))));
+    line(cat2(hs("paste_empty="), paste_str(cn_paste_submit(hs("")))));
+    line(cat2(hs("paste_ws="), paste_str(cn_paste_submit(hs("  \t ")))));
+    line(cat2(hs("paste_url="), paste_str(cn_paste_submit(hs(" https://x ")))));
+    line(cat2(hs("paste_x="), paste_str(cn_paste_submit(hs("x")))));
+    s12_links();
+}
+
+fn link_case(idx: i64, tw: i64, url: Str) {
+    let rows: Vec<Str> = cn_link_rows(tw, url);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(rows) {
+        if i > 0 { out = str_cat(out, hs("|")); };
+        out = str_cat(out, esc(rows[i]));
+        i = i + 1;
+    }
+    line(cat4(cat3(hs("link_"), cn_i64_str(idx), hs("=[")), out, hs("]"), str_empty()));
+}
+
+fn s12_links() {
+    link_case(0, 80, hs("https://example.com/auth"));
+    link_case(1, 80, rep_str(hs("a"), 54));
+    link_case(2, 80, rep_str(hs("a"), 55));
+    link_case(3, 80, hs("https://example.com/some/path?query=1&other=2&more=3&extra=4"));
+    link_case(4, 80, str_cat(hs("/"), rep_str(hs("a"), 60)));
+    link_case(5, 20, hs("https://example.com/some/path?query=1"));
+    link_case(6, 5, hs("https://example.com/auth"));
+    link_case(7, 2, hs("https://example.com/auth"));
+    let cjk: Vec<u8> = Vec::new();
+    cjk.push(228 as u8); cjk.push(184 as u8); cjk.push(173 as u8);
+    link_case(8, 80, str_cat(hs("https://example.com/"), rep_str(str_from_vec(cjk), 30)));
+    let comb: Vec<u8> = Vec::new();
+    comb.push(101 as u8); comb.push(204 as u8); comb.push(129 as u8);
+    link_case(9, 80, str_cat(hs("https://example.com/"), rep_str(str_from_vec(comb), 30)));
+    let fam: Vec<u8> = Vec::new();
+    fam.push(240 as u8); fam.push(159 as u8); fam.push(145 as u8); fam.push(168 as u8);
+    fam.push(226 as u8); fam.push(128 as u8); fam.push(141 as u8);
+    fam.push(240 as u8); fam.push(159 as u8); fam.push(145 as u8); fam.push(169 as u8);
+    fam.push(226 as u8); fam.push(128 as u8); fam.push(141 as u8);
+    fam.push(240 as u8); fam.push(159 as u8); fam.push(145 as u8); fam.push(167 as u8);
+    link_case(10, 80, str_cat(str_cat(hs("https://example.com/"), str_from_vec(fam)), rep_str(hs("x"), 40)));
+    let flag: Vec<u8> = Vec::new();
+    flag.push(240 as u8); flag.push(159 as u8); flag.push(135 as u8); flag.push(186 as u8);
+    flag.push(240 as u8); flag.push(159 as u8); flag.push(135 as u8); flag.push(184 as u8);
+    link_case(11, 80, str_cat(str_cat(hs("https://example.com/"), str_from_vec(flag)), rep_str(hs("y"), 40)));
+    let esc_red: Vec<u8> = Vec::new();
+    esc_red.push(27 as u8); esc_red.push(91 as u8); esc_red.push(51 as u8); esc_red.push(49 as u8); esc_red.push(109 as u8);
+    link_case(12, 80, str_cat(str_cat(hs("https://example.com/"), str_from_vec(esc_red)), rep_str(hs("z"), 50)));
+    let esc_reset: Vec<u8> = Vec::new();
+    esc_reset.push(27 as u8); esc_reset.push(91 as u8); esc_reset.push(48 as u8); esc_reset.push(109 as u8);
+    let esc_red2: Vec<u8> = Vec::new();
+    esc_red2.push(27 as u8); esc_red2.push(91 as u8); esc_red2.push(51 as u8); esc_red2.push(49 as u8); esc_red2.push(109 as u8);
+    let url13: Str = str_cat(hs("https://example.com/"), str_from_vec(esc_red2));
+    url13 = str_cat(url13, hs("red"));
+    url13 = str_cat(url13, str_from_vec(esc_reset));
+    url13 = str_cat(url13, rep_str(hs("w"), 50));
+    link_case(13, 80, url13);
+    let cjk2: Vec<u8> = Vec::new();
+    cjk2.push(228 as u8); cjk2.push(184 as u8); cjk2.push(173 as u8);
+    link_case(14, 10, str_cat(hs("https://example.com/"), rep_str(str_from_vec(cjk2), 10)));
+}
+
+// ---- S13 form_plan ----
+
+fn plan_str(cat: &CnCatalog, plan: &Vec<CnFormPlanItem>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(plan) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        match plan[i] {
+            CnFormPlanItem::Default(f) => { out = cat3(out, hs("def:"), esc(cat.fields[f].key)); },
+            CnFormPlanItem::Ask(f) => { out = cat3(out, hs("ask:"), esc(cat.fields[f].key)); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn push_when(v: &Vec<CnWhen>, key: Str, op: Str, value: JsonT) {
+    v.push(CnWhen { key: key, op: op, value: value });
+}
+
+fn s13_fw1(cat: &CnCatalog, fields: &Vec<i64>, key: Str, field_type: Str, wkey: Str, wop: Str, wvalue: JsonT) {
+    let w: Vec<CnWhen> = Vec::new();
+    push_when(&w, wkey, wop, wvalue);
+    fields.push(fld_when(cat, key, field_type, &w));
+}
+
+fn fld_when(cat: &CnCatalog, key: Str, field_type: Str, when_: &Vec<CnWhen>) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(key, field_type);
+    spec.when_ = cn_clone_whens(when_);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn jobj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cn_jfield(k1, v1));
+    fields.push(cn_jfield(k2, v2));
+    return JsonT::JObject(fields);
+}
+
+fn s13_f1(cat: &CnCatalog, fields: &Vec<i64>) {
+    fields.push(fld(cat, hs("f1"), hs("string")));
+    let spec2: CnFieldSpec = cn_field_spec(hs("f2"), hs("string"));
+    spec2.hidden = true;
+    fields.push(cn_cat_add_field(cat, &spec2));
+    let spec3: CnFieldSpec = cn_field_spec(hs("f3"), hs("external"));
+    spec3.hidden = true;
+    fields.push(cn_cat_add_field(cat, &spec3));
+    s13_fw1(cat, fields, hs("f4"), hs("string"), hs("mode"), hs("eq"), cn_jstr(hs("a")));
+    s13_fw1(cat, fields, hs("f5"), hs("string"), hs("mode"), hs("neq"), cn_jstr(hs("a")));
+}
+
+fn s13_f2(cat: &CnCatalog, fields: &Vec<i64>) {
+    s13_fw1(cat, fields, hs("f6a"), hs("string"), hs("tags"), hs("eq"), cn_jstr(hs("3")));
+    s13_fw1(cat, fields, hs("f6b"), hs("string"), hs("tags"), hs("eq"), cn_jstr(hs("true")));
+    s13_fw1(cat, fields, hs("f6c"), hs("string"), hs("tags"), hs("eq"), JsonT::JNumber(hs("3")));
+    s13_fw1(cat, fields, hs("f6d"), hs("string"), hs("tags"), hs("eq"), JsonT::JBool(true));
+    s13_fw1(cat, fields, hs("f6e"), hs("string"), hs("tags"), hs("eq"), cn_jstr(hs("y")));
+}
+
+fn s13_f8(cat: &CnCatalog, fields: &Vec<i64>) {
+    let w: Vec<CnWhen> = Vec::new();
+    push_when(&w, hs("mode"), hs("eq"), cn_jstr(hs("a")));
+    push_when(&w, hs("level"), hs("eq"), JsonT::JNumber(hs("2")));
+    fields.push(fld_when(cat, hs("f8"), hs("string"), &w));
+}
+
+fn s13_f3a(cat: &CnCatalog, fields: &Vec<i64>) {
+    s13_fw1(cat, fields, hs("f7"), hs("external"), hs("mode"), hs("eq"), cn_jstr(hs("zzz")));
+    s13_f8(cat, fields);
+}
+
+fn s13_f3b(cat: &CnCatalog, fields: &Vec<i64>) {
+    s13_fw1(cat, fields, hs("f9"), hs("string"), hs("cfg"), hs("eq"), jobj2(hs("b"), JsonT::JNumber(hs("2")), hs("a"), JsonT::JNumber(hs("1"))));
+    s13_fw1(cat, fields, hs("f10"), hs("string"), hs("n"), hs("eq"), JsonT::JNumber(hs("1")));
+    s13_fw1(cat, fields, hs("f11"), hs("string"), hs("n"), hs("eq"), JsonT::JNumber(hs("nan")));
+    s13_fw1(cat, fields, hs("f12"), hs("string"), hs("n"), hs("neq"), JsonT::JNumber(hs("nan")));
+}
+
+fn s13_tags() -> Vec<JsonT> {
+    let tags: Vec<JsonT> = Vec::new();
+    tags.push(cn_jstr(hs("x")));
+    tags.push(cn_jstr(hs("3")));
+    tags.push(JsonT::JBool(true));
+    return tags;
+}
+
+fn s13_answer_a(answer: &Vec<JsonTField>) {
+    answer.push(cn_jfield(hs("mode"), cn_jstr(hs("a"))));
+    answer.push(cn_jfield(hs("level"), JsonT::JNumber(hs("2"))));
+    answer.push(cn_jfield(hs("tags"), JsonT::JArray(s13_tags())));
+}
+
+fn s13_answer_b(answer: &Vec<JsonTField>) {
+    answer.push(cn_jfield(hs("cfg"), jobj2(hs("a"), JsonT::JNumber(hs("1")), hs("b"), JsonT::JNumber(hs("2")))));
+    answer.push(cn_jfield(hs("n"), JsonT::JNumber(hs("1.0"))));
+}
+
+fn s13_answer() -> Vec<JsonTField> {
+    let answer: Vec<JsonTField> = Vec::new();
+    s13_answer_a(&answer);
+    s13_answer_b(&answer);
+    return answer;
+}
+
+fn s13() {
+    line(hs("== S13 form_plan"));
+    let cat: CnCatalog = cn_cat_new();
+    let fields: Vec<i64> = Vec::new();
+    s13_f1(&cat, &fields);
+    s13_f2(&cat, &fields);
+    s13_f3a(&cat, &fields);
+    s13_f3b(&cat, &fields);
+    let answer: Vec<JsonTField> = s13_answer();
+    line(cat4(hs("plan_full=["), plan_of(&cat, cn_form_plan(&cat, &fields, &answer)), hs("]"), str_empty()));
+    let empty_answer: Vec<JsonTField> = Vec::new();
+    line(cat4(hs("plan_empty=["), plan_of(&cat, cn_form_plan(&cat, &fields, &empty_answer)), hs("]"), str_empty()));
+    let b_answer: Vec<JsonTField> = Vec::new();
+    b_answer.push(cn_jfield(hs("mode"), cn_jstr(hs("b"))));
+    line(cat4(hs("plan_mode_b=["), plan_of(&cat, cn_form_plan(&cat, &fields, &b_answer)), hs("]"), str_empty()));
+    let nan_fields: Vec<i64> = Vec::new();
+    nan_fields.push(fields[14]);
+    nan_fields.push(fields[15]);
+    let nan_answer: Vec<JsonTField> = Vec::new();
+    nan_answer.push(cn_jfield(hs("n"), JsonT::JNumber(hs("nan"))));
+    line(cat4(hs("plan_nan=["), plan_of(&cat, cn_form_plan(&cat, &nan_fields, &nan_answer)), hs("]"), str_empty()));
+}
+
+fn bopts_str(d: Option<JsonT>) -> Str {
+    let opts: Vec<CnBoolOpt> = cn_boolean_options(d);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(opts) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = cat3(out, esc(opts[i].label), hs("="));
+        out = str_cat(out, bstr(opts[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn s14() {
+    line(hs("== S14 boolean_options"));
+    line(cat4(hs("bopts_none=["), bopts_str(None), hs("]"), str_empty()));
+    line(cat4(hs("bopts_true=["), bopts_str(Some(JsonT::JBool(true))), hs("]"), str_empty()));
+    line(cat4(hs("bopts_false=["), bopts_str(Some(JsonT::JBool(false))), hs("]"), str_empty()));
+    line(cat4(hs("bopts_string=["), bopts_str(Some(cn_jstr(hs("x")))), hs("]"), str_empty()));
+}
+
+// ---- S15 form_validate_value ----
+
+fn val(cat: &CnCatalog, label: Str, idx: i64, value: Option<JsonT>) {
+    line(cat4(cat3(hs("val_"), label, hs("=")), ostr(cn_form_validate_value(cat, idx, value)), str_empty(), str_empty()));
+}
+
+fn val_of(cat: &CnCatalog, label: Str, idx: i64, value: Option<JsonT>) {
+    val(cat, label, idx, value);
+}
+
+fn fbits(s: Str) -> u64 {
+    let p: CnParse = cn_float_of_string(s);
+    return p.bits;
+}
+
+fn spec_min(cat: &CnCatalog, key: Str, field_type: Str, min_s: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(key, field_type);
+    spec.minimum = Some(fbits(min_s));
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn spec_max(cat: &CnCatalog, key: Str, field_type: Str, max_s: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(key, field_type);
+    spec.maximum = Some(fbits(max_s));
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn spec_pattern(cat: &CnCatalog, pat: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    spec.pattern = Some(pat);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn spec_format(cat: &CnCatalog, fmt: Str) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    spec.fmt = Some(fmt);
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn spec_options(cat: &CnCatalog, custom: bool) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    let opts: Vec<CnPair> = Vec::new();
+    opts.push(cn_pair(hs("a"), hs("A")));
+    opts.push(cn_pair(hs("b"), hs("B")));
+    spec.options = opts;
+    spec.custom = custom;
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn jarr1(a: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    return JsonT::JArray(v);
+}
+
+fn jarr2(a: JsonT, b: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return JsonT::JArray(v);
+}
+
+fn s15c1(cat: &CnCatalog) {
+    let req_string: i64 = fld_req(&cat, hs("string"));
+    let opt_string: i64 = fld(&cat, hs("k"), hs("string"));
+    let req_multi: i64 = fld_req(&cat, hs("multiselect"));
+    let req_number: i64 = fld_req(&cat, hs("number"));
+    let minl: i64 = fld_minl(&cat, 3);
+    let maxl: i64 = fld_maxl(&cat, 2);
+    val(&cat, hs("req_none"), req_string, None);
+    val(&cat, hs("opt_none"), opt_string, None);
+    val(&cat, hs("req_empty"), req_string, Some(cn_jstr(hs(""))));
+    val(&cat, hs("req_multi_empty"), req_multi, Some(JsonT::JArray(Vec::new())));
+    val(&cat, hs("req_number_empty"), req_number, Some(cn_jstr(hs(""))));
+    val(&cat, hs("opt_empty"), opt_string, Some(cn_jstr(hs(""))));
+    val(&cat, hs("minl_short"), minl, Some(cn_jstr(hs("ab"))));
+    val(&cat, hs("minl_ok"), minl, Some(cn_jstr(hs("abc"))));
+    val(&cat, hs("maxl_long"), maxl, Some(cn_jstr(hs("abc"))));
+    val(&cat, hs("maxl_ok"), maxl, Some(cn_jstr(hs("ab"))));
+}
+
+fn s15c2(cat: &CnCatalog) {
+    let minmax: i64 = fld_minmax(&cat, 5, 2);
+    let pat: i64 = spec_pattern(&cat, hs("^[a-z]+$"));
+    let pat_d: i64 = spec_pattern(&cat, hs("\\d{2,3}"));
+    let pat_nc: i64 = spec_pattern(&cat, hs("[^0-9]"));
+    val(&cat, hs("minmax_both"), minmax, Some(cn_jstr(hs("abc"))));
+    val(&cat, hs("pat_ok"), pat, Some(cn_jstr(hs("abc"))));
+    val(&cat, hs("pat_bad"), pat, Some(cn_jstr(hs("ab1"))));
+    val_of(&cat, hs("pat_invalid"), spec_pattern(&cat, hs("(")), Some(cn_jstr(hs("x"))));
+    val_of(&cat, hs("pat_quant"), spec_pattern(&cat, hs("a{2,1}")), Some(cn_jstr(hs("aa"))));
+    val_of(&cat, hs("pat_empty"), spec_pattern(&cat, hs("")), Some(cn_jstr(hs("x"))));
+    val(&cat, hs("pat_d_ok"), pat_d, Some(cn_jstr(hs("a12b"))));
+    val(&cat, hs("pat_d_bad"), pat_d, Some(cn_jstr(hs("a1b"))));
+    val(&cat, hs("pat_nc_bad"), pat_nc, Some(cn_jstr(hs("5"))));
+    val(&cat, hs("pat_nc_ok"), pat_nc, Some(cn_jstr(hs("a"))));
+}
+
+fn s15c3(cat: &CnCatalog) {
+    let pat_g: i64 = spec_pattern(&cat, hs("(ab|cd)+$"));
+    let pat_url: i64 = spec_pattern(&cat, hs("^https?://\\S+$"));
+    let pat_cd: i64 = spec_pattern(&cat, hs("[\\d]"));
+    let pat_dot: i64 = spec_pattern(&cat, hs("a.c"));
+    val(&cat, hs("pat_g_ok"), pat_g, Some(cn_jstr(hs("xabcd"))));
+    val(&cat, hs("pat_g_bad"), pat_g, Some(cn_jstr(hs("xabce"))));
+    val(&cat, hs("pat_url_ok"), pat_url, Some(cn_jstr(hs("https://x"))));
+    val(&cat, hs("pat_url_space"), pat_url, Some(cn_jstr(hs("http://a b"))));
+    val(&cat, hs("pat_url_ftp"), pat_url, Some(cn_jstr(hs("ftp://x"))));
+    val(&cat, hs("pat_cd_d"), pat_cd, Some(cn_jstr(hs("d"))));
+    val(&cat, hs("pat_cd_5"), pat_cd, Some(cn_jstr(hs("5"))));
+    val(&cat, hs("pat_dot_nl"), pat_dot, Some(cn_jstr(hs("a\nc"))));
+    val(&cat, hs("pat_dot_ok"), pat_dot, Some(cn_jstr(hs("abc"))));
+    val_of(&cat, hs("pat_zero"), spec_pattern(&cat, hs("a{0}")), Some(cn_jstr(hs("b"))));
+}
+
+fn s15c4(cat: &CnCatalog) {
+    let pat_end: i64 = spec_pattern(&cat, hs("x$"));
+    let pat_ss: i64 = spec_pattern(&cat, hs("a**"));
+    let email: i64 = spec_format(&cat, hs("email"));
+    val(&cat, hs("pat_end_nl"), pat_end, Some(cn_jstr(hs("x\n"))));
+    val(&cat, hs("pat_end_ok"), pat_end, Some(cn_jstr(hs("x"))));
+    val_of(&cat, hs("pat_qx"), spec_pattern(&cat, hs("(?x)a")), Some(cn_jstr(hs("a"))));
+    val_of(&cat, hs("pat_bracket"), spec_pattern(&cat, hs("[a-")), Some(cn_jstr(hs("a"))));
+    val_of(&cat, hs("pat_backslash"), spec_pattern(&cat, hs("\\")), Some(cn_jstr(hs("a"))));
+    val(&cat, hs("pat_starstar_ok"), pat_ss, Some(cn_jstr(hs("a*"))));
+    val(&cat, hs("pat_starstar_bad"), pat_ss, Some(cn_jstr(hs("aa"))));
+    val(&cat, hs("email_ok"), email, Some(cn_jstr(hs("a@b.co"))));
+    val(&cat, hs("email_nodot"), email, Some(cn_jstr(hs("a@b"))));
+    val(&cat, hs("email_space"), email, Some(cn_jstr(hs("a b@c.d"))));
+}
+
+fn s15c5(cat: &CnCatalog) {
+    let email: i64 = spec_format(&cat, hs("email"));
+    let uri: i64 = spec_format(&cat, hs("uri"));
+    val(&cat, hs("email_twoat"), email, Some(cn_jstr(hs("a@@b.c"))));
+    val(&cat, hs("email_nolocal"), email, Some(cn_jstr(hs("@b.c"))));
+    val(&cat, hs("email_dotdom"), email, Some(cn_jstr(hs("a@.c"))));
+    val(&cat, hs("uri_ok"), uri, Some(cn_jstr(hs("https://x"))));
+    val(&cat, hs("uri_bare"), uri, Some(cn_jstr(hs("x"))));
+    val(&cat, hs("uri_short"), uri, Some(cn_jstr(hs("a:b"))));
+    val(&cat, hs("uri_noscheme"), uri, Some(cn_jstr(hs(":b"))));
+    val(&cat, hs("uri_norest"), uri, Some(cn_jstr(hs("a:"))));
+    val(&cat, hs("uri_space"), uri, Some(cn_jstr(hs("a b:c"))));
+    val(&cat, hs("uri_digit"), uri, Some(cn_jstr(hs("1a:b"))));
+}
+
+fn s15c6(cat: &CnCatalog) {
+    let uri: i64 = spec_format(&cat, hs("uri"));
+    let date: i64 = spec_format(&cat, hs("date"));
+    let dt: i64 = spec_format(&cat, hs("date-time"));
+    val(&cat, hs("uri_chars"), uri, Some(cn_jstr(hs("a+b-c.d:e"))));
+    val(&cat, hs("date_leap"), date, Some(cn_jstr(hs("2024-02-29"))));
+    val(&cat, hs("date_noleap"), date, Some(cn_jstr(hs("2023-02-29"))));
+    val(&cat, hs("date_month"), date, Some(cn_jstr(hs("2024-13-01"))));
+    val(&cat, hs("date_short"), date, Some(cn_jstr(hs("2024-1-1"))));
+    val(&cat, hs("date_year0"), date, Some(cn_jstr(hs("0000-02-29"))));
+    val(&cat, hs("date_day0"), date, Some(cn_jstr(hs("2024-01-00"))));
+    val(&cat, hs("dt_date"), dt, Some(cn_jstr(hs("2024-01-01"))));
+    val(&cat, hs("dt_t"), dt, Some(cn_jstr(hs("2024-01-01T10:00"))));
+    val(&cat, hs("dt_space"), dt, Some(cn_jstr(hs("2024-01-01 10:00"))));
+}
+
+fn s15c7(cat: &CnCatalog) {
+    let dt: i64 = spec_format(&cat, hs("date-time"));
+    let opts: i64 = spec_options(&cat, false);
+    let opt_string: i64 = fld(&cat, hs("k"), hs("string"));
+    let number: i64 = fld(&cat, hs("k"), hs("number"));
+    val(&cat, hs("dt_x"), dt, Some(cn_jstr(hs("2024-01-01X"))));
+    val(&cat, hs("dt_bad"), dt, Some(cn_jstr(hs("2024-02-30T"))));
+    val(&cat, hs("opts_ok"), opts, Some(cn_jstr(hs("a"))));
+    val(&cat, hs("opts_bad"), opts, Some(cn_jstr(hs("c"))));
+    val_of(&cat, hs("opts_custom"), spec_options(&cat, true), Some(cn_jstr(hs("c"))));
+    val(&cat, hs("string_number"), opt_string, Some(JsonT::JNumber(hs("3"))));
+    val(&cat, hs("string_bool"), opt_string, Some(JsonT::JBool(true)));
+    val(&cat, hs("string_null"), opt_string, Some(JsonT::JNull));
+    val(&cat, hs("number_string"), number, Some(cn_jstr(hs("3"))));
+    val(&cat, hs("number_abc"), number, Some(JsonT::JNumber(hs("abc"))));
+}
+
+fn s15c8(cat: &CnCatalog) {
+    let number: i64 = fld(&cat, hs("k"), hs("number"));
+    let integer: i64 = fld(&cat, hs("k"), hs("integer"));
+    let minf: i64 = spec_min(&cat, hs("k"), hs("number"), hs("2.5"));
+    val(&cat, hs("number_inf"), number, Some(JsonT::JNumber(hs("1e999"))));
+    val(&cat, hs("number_nan"), number, Some(JsonT::JNumber(hs("nan"))));
+    val(&cat, hs("number_ok"), number, Some(JsonT::JNumber(hs("3.5"))));
+    val(&cat, hs("number_neg"), number, Some(JsonT::JNumber(hs("-2.5e3"))));
+    val(&cat, hs("integer_frac"), integer, Some(JsonT::JNumber(hs("3.5"))));
+    val(&cat, hs("integer_ok"), integer, Some(JsonT::JNumber(hs("3.0"))));
+    val(&cat, hs("integer_exp"), integer, Some(JsonT::JNumber(hs("1e2"))));
+    val(&cat, hs("integer_neg"), integer, Some(JsonT::JNumber(hs("-7"))));
+    val(&cat, hs("min_below"), minf, Some(JsonT::JNumber(hs("2"))));
+    val(&cat, hs("min_equal"), minf, Some(JsonT::JNumber(hs("2.5"))));
+}
+
+fn s15c9(cat: &CnCatalog) {
+    val_of(&cat, hs("max_above"), spec_max(&cat, hs("k"), hs("number"), hs("0.000012345")), Some(JsonT::JNumber(hs("1"))));
+    val_of(&cat, hs("min_big"), spec_min(&cat, hs("k"), hs("number"), hs("1000000")), Some(JsonT::JNumber(hs("5"))));
+    val_of(&cat, hs("min_neg0"), spec_min(&cat, hs("k"), hs("number"), hs("-0.0")), Some(JsonT::JNumber(hs("-1"))));
+    val_of(&cat, hs("min_huge"), spec_min(&cat, hs("k"), hs("number"), hs("123456789")), Some(JsonT::JNumber(hs("0"))));
+    val_of(&cat, hs("max_half"), spec_max(&cat, hs("k"), hs("number"), hs("0.5")), Some(JsonT::JNumber(hs("1"))));
+    val_of(&cat, hs("min_e5"), spec_min(&cat, hs("k"), hs("number"), hs("1e-5")), Some(JsonT::JNumber(hs("0"))));
+    val_of(&cat, hs("min_round"), spec_min(&cat, hs("k"), hs("number"), hs("999999.5")), Some(JsonT::JNumber(hs("0"))));
+    val_of(&cat, hs("min_0001"), spec_min(&cat, hs("k"), hs("number"), hs("0.0001")), Some(JsonT::JNumber(hs("0"))));
+    val_of(&cat, hs("min_dec"), spec_min(&cat, hs("k"), hs("number"), hs("123.456")), Some(JsonT::JNumber(hs("0"))));
+    val_of(&cat, hs("min_2675"), spec_min(&cat, hs("k"), hs("number"), hs("2.675")), Some(JsonT::JNumber(hs("0"))));
+}
+
+fn s15c10(cat: &CnCatalog) {
+    let minhex: i64 = spec_min(&cat, hs("k"), hs("number"), hs("20"));
+    let number: i64 = fld(&cat, hs("k"), hs("number"));
+    let boolean: i64 = fld(&cat, hs("k"), hs("boolean"));
+    val(&cat, hs("number_hex"), minhex, Some(JsonT::JNumber(hs("0x1p4"))));
+    val(&cat, hs("number_hex_nop"), minhex, Some(JsonT::JNumber(hs("0x10"))));
+    val_of(&cat, hs("number_underscore"), spec_max(&cat, hs("k"), hs("number"), hs("500")), Some(JsonT::JNumber(hs("1_000"))));
+    val(&cat, hs("number_leadspace"), number, Some(JsonT::JNumber(hs(" 3"))));
+    val(&cat, hs("number_trailspace"), number, Some(JsonT::JNumber(hs("3 "))));
+    val(&cat, hs("number_plus"), number, Some(JsonT::JNumber(hs("+3"))));
+    val(&cat, hs("number_dot"), number, Some(JsonT::JNumber(hs(".5"))));
+    val(&cat, hs("number_trail_dot"), number, Some(JsonT::JNumber(hs("5."))));
+    val(&cat, hs("number_underflow"), number, Some(JsonT::JNumber(hs("1e-999"))));
+    val(&cat, hs("bool_ok"), boolean, Some(JsonT::JBool(false)));
+}
+
+fn s15c11(cat: &CnCatalog) {
+    let boolean: i64 = fld(&cat, hs("k"), hs("boolean"));
+    let multi: i64 = multi_field(&cat, false, None, None);
+    let external: i64 = fld(&cat, hs("k"), hs("external"));
+    val(&cat, hs("bool_string"), boolean, Some(cn_jstr(hs("yes"))));
+    val(&cat, hs("bool_number"), boolean, Some(JsonT::JNumber(hs("1"))));
+    val_of(&cat, hs("multi_min"), multi_field(&cat, false, Some(2), None), Some(jarr1(cn_jstr(hs("a")))));
+    val_of(&cat, hs("multi_max"), multi_field(&cat, false, None, Some(1)), Some(jarr2(cn_jstr(hs("a")), cn_jstr(hs("b")))));
+    val(&cat, hs("multi_bad"), multi, Some(jarr2(cn_jstr(hs("a")), cn_jstr(hs("c")))));
+    val(&cat, hs("multi_numitem"), multi, Some(jarr1(JsonT::JNumber(hs("1")))));
+    val_of(&cat, hs("multi_custom"), multi_field(&cat, true, None, None), Some(jarr1(cn_jstr(hs("c")))));
+    val(&cat, hs("multi_string"), multi, Some(cn_jstr(hs("a"))));
+    val(&cat, hs("multi_ok"), multi, Some(jarr1(cn_jstr(hs("b")))));
+    val(&cat, hs("external_string"), external, Some(cn_jstr(hs("x"))));
+}
+
+fn s15c12(cat: &CnCatalog) {
+    let external: i64 = fld(&cat, hs("k"), hs("external"));
+    val(&cat, hs("external_number"), external, Some(JsonT::JNumber(hs("1"))));
+    val_of(&cat, hs("datetype"), fld(&cat, hs("k"), hs("date")), Some(cn_jstr(hs("x"))));
+}
+
+fn s15() {
+    line(hs("== S15 validate"));
+    let cat: CnCatalog = cn_cat_new();
+    s15c1(&cat);
+    s15c2(&cat);
+    s15c3(&cat);
+    s15c4(&cat);
+    s15c5(&cat);
+    s15c6(&cat);
+    s15c7(&cat);
+    s15c8(&cat);
+    s15c9(&cat);
+    s15c10(&cat);
+    s15c11(&cat);
+    s15c12(&cat);
+}
+
+fn multi_field(cat: &CnCatalog, custom: bool, min_items: Option<i64>, max_items: Option<i64>) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("multiselect"));
+    let opts: Vec<CnPair> = Vec::new();
+    opts.push(cn_pair(hs("a"), hs("A")));
+    if !custom {
+        opts.push(cn_pair(hs("b"), hs("B")));
+    };
+    spec.options = opts;
+    spec.custom = custom;
+    spec.min_items = min_items;
+    spec.max_items = max_items;
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_default(cat: &CnCatalog, field_type: Str, default_val: Option<JsonT>) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), field_type);
+    spec.default_val = default_val;
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn fld_opts_default(cat: &CnCatalog, custom: bool, default_val: Option<JsonT>, n_opts: i64) -> i64 {
+    let spec: CnFieldSpec = cn_field_spec(hs("k"), hs("string"));
+    let opts: Vec<CnPair> = Vec::new();
+    if n_opts >= 1 { opts.push(cn_pair(hs("a"), hs("A"))); };
+    if n_opts >= 2 { opts.push(cn_pair(hs("b"), hs("B"))); };
+    if n_opts >= 3 { opts.push(cn_pair(hs("c"), hs("C"))); };
+    spec.options = opts;
+    spec.custom = custom;
+    spec.default_val = default_val;
+    return cn_cat_add_field(cat, &spec);
+}
+
+fn s16a(cat: &CnCatalog) {
+    line(cat2(hs("text_string="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(cn_jstr(hs("hi"))))))));
+    line(cat2(hs("text_number="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(JsonT::JNumber(hs("3.50"))))))));
+    line(cat2(hs("text_true="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(JsonT::JBool(true)))))));
+    line(cat2(hs("text_false="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(JsonT::JBool(false)))))));
+    line(cat2(hs("text_null="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(JsonT::JNull))))));
+    line(cat2(hs("text_array="), esc(v_text(&cat, fld_default(&cat, hs("string"), Some(JsonT::JArray(Vec::new())))))));
+    line(cat2(hs("text_none="), esc(v_text(&cat, fld_default(&cat, hs("string"), None)))));
+    line(cat2(hs("custom_z="), esc(v_custom(&cat, fld_opts_default(&cat, true, Some(cn_jstr(hs("z"))), 2)))));
+    line(cat2(hs("custom_a="), esc(v_custom(&cat, fld_opts_default(&cat, true, Some(cn_jstr(hs("a"))), 2)))));
+    line(cat2(hs("custom_nocustom="), esc(v_custom(&cat, fld_opts_default(&cat, false, Some(cn_jstr(hs("z"))), 1)))));
+    line(cat2(hs("custom_nooptions="), esc(v_custom(&cat, fld_opts_default(&cat, true, Some(cn_jstr(hs("z"))), 0)))));
+    line(cat2(hs("custom_number="), esc(v_custom(&cat, fld_opts_default(&cat, true, Some(JsonT::JNumber(hs("3"))), 1)))));
+}
+
+fn s16b(cat: &CnCatalog) {
+    line(cat2(hs("selected_bool_true="), cn_i64_str(v_sel(&cat, fld_default(&cat, hs("boolean"), Some(JsonT::JBool(true)))))));
+    line(cat2(hs("selected_bool_false="), cn_i64_str(v_sel(&cat, fld_default(&cat, hs("boolean"), Some(JsonT::JBool(false)))))));
+    line(cat2(hs("selected_bool_none="), cn_i64_str(v_sel(&cat, fld_default(&cat, hs("boolean"), None)))));
+    line(cat2(hs("selected_bool_string="), cn_i64_str(v_sel(&cat, fld_default(&cat, hs("boolean"), Some(cn_jstr(hs("x"))))))));
+    line(cat2(hs("selected_str_b="), cn_i64_str(v_sel(&cat, fld_opts_default(&cat, false, Some(cn_jstr(hs("b"))), 3)))));
+    line(cat2(hs("selected_str_z_custom="), cn_i64_str(v_sel(&cat, fld_opts_default(&cat, true, Some(cn_jstr(hs("z"))), 3)))));
+    line(cat2(hs("selected_str_z="), cn_i64_str(v_sel(&cat, fld_opts_default(&cat, false, Some(cn_jstr(hs("z"))), 2)))));
+    line(cat2(hs("selected_str_none="), cn_i64_str(v_sel(&cat, fld_opts_default(&cat, false, None, 1)))));
+    line(cat2(hs("selected_str_number="), cn_i64_str(v_sel(&cat, fld_opts_default(&cat, false, Some(JsonT::JNumber(hs("1"))), 1)))));
+    line(cat2(hs("selected_number_type="), cn_i64_str(v_sel(&cat, fld_default(&cat, hs("number"), Some(JsonT::JNumber(hs("1"))))))));
+}
+
+fn s16c(cat: &CnCatalog) {
+    let mixed: Vec<JsonT> = Vec::new();
+    mixed.push(cn_jstr(hs("a")));
+    mixed.push(JsonT::JNumber(hs("1")));
+    mixed.push(cn_jstr(hs("b")));
+    line(cat4(hs("multi_mixed=["), strs_of(v_multi(&cat, fld_default(&cat, hs("multiselect"), Some(JsonT::JArray(mixed))))), hs("]"), str_empty()));
+    line(cat4(hs("multi_string=["), strs_of(v_multi(&cat, fld_default(&cat, hs("multiselect"), Some(cn_jstr(hs("a")))))), hs("]"), str_empty()));
+    line(cat4(hs("multi_none=["), strs_of(v_multi(&cat, fld_default(&cat, hs("multiselect"), None))), hs("]"), str_empty()));
+    line(cat2(hs("external_enabled_true="), bstr(cn_external_finished_enabled(true))));
+    line(cat2(hs("external_enabled_false="), bstr(cn_external_finished_enabled(false))));
+}
+
+fn s16() {
+    line(hs("== S16 initials"));
+    let cat: CnCatalog = cn_cat_new();
+    s16a(&cat);
+    s16b(&cat);
+    s16c(&cat);
+}
+
+fn strs_str(v: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, esc(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- S17 connected_toast ----
+
+fn s17() {
+    line(hs("== S17 toast"));
+    let before1: Vec<Str> = names1(hs("c1"));
+    let before0: Vec<Str> = Vec::new();
+    let cat: CnCatalog = cn_cat_new();
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(cred(hs("c1"), hs("work"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns2(cred(hs("c1"), hs("old")), cred(hs("c3"), hs("work"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(cred(hs("c3"), hs("X work"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(cred(hs("c3"), hs("X"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(cred(hs("c3"), hs("Xy"))));
+    cat_add(&cat, hs("opencode"), hs("OpenCode"), methods0(), conns1(cred(hs("c1"), hs("OpenCode Console"))));
+    cat_add(&cat, hs("opencode"), hs("OpenCode"), methods0(), conns1(cred(hs("c1"), hs("OpenCod"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(envc(hs("FOO"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns2(cred(hs("c1"), hs("first")), cred(hs("c2"), hs("second"))));
+    cat_add(&cat, hs("x"), hs("X"), methods0(), conns1(cred(hs("c1"), hs(""))));
+    line(cat2(hs("toast_none="), esc(cn_connected_toast(&cat, hs("X"), &before1, None))));
+    line(cat2(hs("toast_no_new="), esc(cn_connected_toast(&cat, hs("X"), &before1, Some(0)))));
+    line(cat2(hs("toast_new="), esc(cn_connected_toast(&cat, hs("X"), &before1, Some(1)))));
+    line(cat2(hs("toast_prefixed="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(2)))));
+    line(cat2(hs("toast_exact="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(3)))));
+    line(cat2(hs("toast_xy="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(4)))));
+    line(cat2(hs("toast_console="), esc(cn_connected_toast(&cat, hs("OpenCode"), &before0, Some(5)))));
+    line(cat2(hs("toast_short="), esc(cn_connected_toast(&cat, hs("OpenCode"), &before0, Some(6)))));
+    line(cat2(hs("toast_env="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(7)))));
+    line(cat2(hs("toast_two_new="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(8)))));
+    line(cat2(hs("toast_empty_label="), esc(cn_connected_toast(&cat, hs("X"), &before0, Some(9)))));
+}
+
+fn models1(provider_id: Str, status: Str) -> Vec<CnModelRef> {
+    let v: Vec<CnModelRef> = Vec::new();
+    v.push(CnModelRef { provider_id: provider_id, status: status });
+    return v;
+}
+
+fn s18() {
+    line(hs("== S18 connected_provider"));
+    let with_conn: CnCatalog = cn_cat_new();
+    cat_add(&with_conn, hs("x"), hs("X"), methods0(), conns1(envc(hs("FOO"))));
+    let no_conn: CnCatalog = cn_cat_new();
+    cat_add(&no_conn, hs("x"), hs("X"), methods0(), conns0());
+    let empty_ints: CnCatalog = cn_cat_new();
+    let empty_strs: Vec<Str> = Vec::new();
+    let empty_models: Vec<CnModelRef> = Vec::new();
+    let openai_ids: Vec<Str> = names1(hs("openai"));
+    let opencode_ids: Vec<Str> = names1(hs("opencode"));
+    let m_openai_active: Vec<CnModelRef> = models1(hs("openai"), hs("active"));
+    let m_opencode_active: Vec<CnModelRef> = models1(hs("opencode"), hs("active"));
+    let m_openai_dep: Vec<CnModelRef> = models1(hs("openai"), hs("deprecated"));
+    let m_unknown_active: Vec<CnModelRef> = models1(hs("unknown"), hs("active"));
+    line(cat2(hs("has_conn="), bstr(cn_has_connected_provider(&with_conn, &empty_strs, &empty_models))));
+    line(cat2(hs("has_model="), bstr(cn_has_connected_provider(&no_conn, &openai_ids, &m_openai_active))));
+    line(cat2(hs("has_opencode="), bstr(cn_has_connected_provider(&no_conn, &opencode_ids, &m_opencode_active))));
+    line(cat2(hs("has_deprecated="), bstr(cn_has_connected_provider(&no_conn, &openai_ids, &m_openai_dep))));
+    line(cat2(hs("has_unknown="), bstr(cn_has_connected_provider(&no_conn, &openai_ids, &m_unknown_active))));
+    line(cat2(hs("has_noproviders="), bstr(cn_has_connected_provider(&no_conn, &empty_strs, &m_openai_active))));
+    line(cat2(hs("has_empty="), bstr(cn_has_connected_provider(&empty_ints, &empty_strs, &empty_models))));
+    line(cat2(hs("sug_conn="), bstr(cn_connect_suggested(&with_conn, &empty_strs, &empty_models))));
+    line(cat2(hs("sug_empty="), bstr(cn_connect_suggested(&empty_ints, &empty_strs, &empty_models))));
+}
+
+// ---- S19 normalize_server ----
+
+fn result_str(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(v) => { cat2(hs("ok:"), esc(v)) },
+        Err(e) => { cat2(hs("err:"), esc(e)) }
+    };
+}
+
+fn ns_case(label: Str, input: Str) {
+    line(cat4(cat3(hs("ns_"), label, hs("=")), result_str(cn_normalize_server(input)), str_empty(), str_empty()));
+}
+
+fn s19() {
+    line(hs("== S19 normalize_server"));
+    ns_case(hs("console"), hs("https://opencode.ai/console"));
+    ns_case(hs("slashes"), hs("https://opencode.ai/console///"));
+    ns_case(hs("localhost"), hs("http://localhost:4000/"));
+    ns_case(hs("bare"), hs("http://a"));
+    ns_case(hs("path"), hs("http://a/b/c"));
+    ns_case(hs("ftp"), hs("ftp://a"));
+    ns_case(hs("noscheme"), hs("a"));
+    ns_case(hs("emptyscheme"), hs("://a"));
+    ns_case(hs("emptyauth"), hs("http:///x"));
+    ns_case(hs("onlyscheme"), hs("http://"));
+    ns_case(hs("upper"), hs("HTTP://a"));
+    ns_case(hs("query"), hs("https://a?b"));
+    ns_case(hs("doubleslash"), hs("https://a//"));
+    ns_case(hs("portcolon"), hs("http://a:/"));
+    ns_case(hs("xscheme"), hs("x://a"));
+    ns_case(hs("oneslash"), hs("http:/a"));
+    ns_case(hs("trailpath"), hs("http://a/b/"));
+    ns_case(hs("empty"), hs(""));
+}
+
+// ---- S20 console_server / headers ----
+
+fn meta1(key: Str, value: JsonT) -> Vec<JsonTField> {
+    let v: Vec<JsonTField> = Vec::new();
+    v.push(cn_jfield(key, value));
+    return v;
+}
+
+fn cs_case(label: Str, metadata: Vec<JsonTField>) {
+    line(cat4(cat3(hs("cs_"), label, hs("=")), esc(cn_console_server(&metadata)), str_empty(), str_empty()));
+}
+
+fn hdrs_case(label: Str, metadata: Vec<JsonTField>) {
+    line(cat4(cat3(hs("hdrs_"), label, hs("=[")), pairs_of(cn_console_headers(hs("tok"), &metadata)), hs("]"), str_empty()));
+}
+
+fn s20() {
+    line(hs("== S20 console_server"));
+    cs_case(hs("empty"), Vec::new());
+    cs_case(hs("custom"), meta1(hs("server"), cn_jstr(hs("https://example.com/x"))));
+    cs_case(hs("number"), meta1(hs("server"), JsonT::JNumber(hs("3"))));
+    cs_case(hs("legacy"), meta1(hs("server"), cn_jstr(hs("https://console.opencode.ai"))));
+    cs_case(hs("legacy_path"), meta1(hs("server"), cn_jstr(hs("https://console.opencode.ai/api"))));
+    cs_case(hs("legacy_evil"), meta1(hs("server"), cn_jstr(hs("https://console.opencode.ai.evil.com"))));
+    cs_case(hs("legacy_port"), meta1(hs("server"), cn_jstr(hs("https://console.opencode.ai:443/x"))));
+    cs_case(hs("other_key"), meta1(hs("orgID"), cn_jstr(hs("o1"))));
+    hdrs_case(hs("org"), meta1(hs("orgID"), cn_jstr(hs("org1"))));
+    hdrs_case(hs("org_number"), meta1(hs("orgID"), JsonT::JNumber(hs("3"))));
+    hdrs_case(hs("none"), Vec::new());
+}
+
+// ---- S21 console requests ----
+
+fn dp_str(p: CnDevicePoll) -> Str {
+    return match p {
+        CnDevicePoll::DevicePending => { hs("pending") },
+        CnDevicePoll::DeviceSlowDown => { hs("slow") },
+        CnDevicePoll::DeviceFailed(m) => { cat2(hs("failed:"), esc(m)) },
+        CnDevicePoll::DeviceToken => { hs("token") }
+    };
+}
+
+fn vu_case(label: Str, server: Str, uri: Str) {
+    line(cat4(cat3(hs("vu_"), label, hs("=")), result_str(cn_console_verification_url(server, uri)), str_empty(), str_empty()));
+}
+
+fn s21() {
+    line(hs("== S21 console_requests"));
+    let code_req: CnRequest = cn_console_device_code_request(hs("https://srv"));
+    line(cat2(hs("device_code_url="), esc(code_req.url)));
+    line(cat2(hs("device_code_body="), jstr(code_req.body)));
+    line(cat2(hs("instructions="), esc(cn_console_instructions(hs("ABC-123")))));
+    vu_case(hs("absolute"), hs("https://srv"), hs("https://verify.example/x"));
+    vu_case(hs("absolute_http"), hs("https://srv"), hs("http://v"));
+    vu_case(hs("relative"), hs("https://srv"), hs("verify"));
+    vu_case(hs("relative_slash"), hs("https://srv"), hs("/verify"));
+    vu_case(hs("ftp"), hs("https://srv"), hs("ftp://v"));
+    vu_case(hs("empty_https"), hs("https://srv"), hs("https://"));
+    vu_case(hs("empty"), hs("https://srv"), hs(""));
+    line(cat2(hs("dp_token="), dp_of(CnDevicePollInput::Token)));
+    line(cat2(hs("dp_pending="), dp_of(CnDevicePollInput::Error(hs("authorization_pending")))));
+    line(cat2(hs("dp_slow="), dp_of(CnDevicePollInput::Error(hs("slow_down")))));
+    line(cat2(hs("dp_denied="), dp_of(CnDevicePollInput::Error(hs("access_denied")))));
+    line(cat2(hs("dp_empty="), dp_of(CnDevicePollInput::Error(hs("")))));
+    line(cat2(hs("interval_slow="), cn_i64_str(interval_of(5000, CnDevicePoll::DeviceSlowDown))));
+    line(cat2(hs("interval_pending="), cn_i64_str(interval_of(5000, CnDevicePoll::DevicePending))));
+    line(cat2(hs("interval_token="), cn_i64_str(interval_of(5000, CnDevicePoll::DeviceToken))));
+    line(cat2(hs("interval_failed="), cn_i64_str(interval_of(5000, CnDevicePoll::DeviceFailed(hs("x"))))));
+    let token_req: CnRequest = cn_console_device_token_request(hs("https://srv"), hs("dc1"));
+    line(cat2(hs("device_token_url="), esc(token_req.url)));
+    line(cat2(hs("device_token_body="), jstr(token_req.body)));
+    let refresh_req: CnRequest = cn_console_refresh_request(hs("https://srv"), hs("rt1"));
+    line(cat2(hs("refresh_url="), esc(refresh_req.url)));
+    line(cat2(hs("refresh_body="), jstr(refresh_req.body)));
+    let revoke_req: CnRevokeRequest = cn_console_revoke_request(hs("https://srv"), hs("rt1"));
+    line(cat2(hs("revoke_url="), esc(revoke_req.url)));
+    line(cat4(hs("revoke_params=["), pairs_str(&revoke_req.params), hs("]"), str_empty()));
+}
+
+// ---- S22 orgs / metadata ----
+
+fn meta_str(metadata: &Vec<JsonTField>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(metadata) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = cat3(out, esc(metadata[i].key), hs("="));
+        out = str_cat(out, jstr(metadata[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn choose_str(r: Result<Option<CnOrg>, Str>) -> Str {
+    return match r {
+        Ok(o) => {
+            match o {
+                Some(org) => { cat4(hs("ok:"), esc(org.id), hs("="), esc(org.name)) },
+                None => { hs("ok:none") }
+            }
+        },
+        Err(e) => { cat2(hs("err:"), esc(e)) }
+    };
+}
+
+fn orgs3() -> Vec<CnOrg> {
+    let v: Vec<CnOrg> = Vec::new();
+    v.push(CnOrg { id: hs("b"), name: hs("Beta") });
+    v.push(CnOrg { id: hs("a"), name: hs("Alpha") });
+    v.push(CnOrg { id: hs("c"), name: hs("Alpha") });
+    return v;
+}
+
+fn s22a() {
+    line(hs("== S22 orgs"));
+    let orgs: Vec<CnOrg> = orgs3();
+    let no_orgs: Vec<CnOrg> = Vec::new();
+    line(cat2(hs("choose_unscoped="), choose_str(cn_console_choose_org(None, &orgs))));
+    line(cat2(hs("choose_scoped="), choose_str(cn_console_choose_org(Some(hs("b")), &orgs))));
+    line(cat2(hs("choose_missing="), choose_str(cn_console_choose_org(Some(hs("zzz")), &orgs))));
+    line(cat2(hs("choose_empty="), choose_str(cn_console_choose_org(None, &no_orgs))));
+    line(cat4(hs("credmeta_org=["), meta_of(cn_console_credential_metadata(hs("https://srv"), hs("acc1"), hs("e@example.com"), Some(CnOrg { id: hs("o1"), name: hs("Org One") }))), hs("]"), str_empty()));
+    line(cat4(hs("credmeta_noorg=["), meta_of(cn_console_credential_metadata(hs("https://srv"), hs("acc1"), hs("e@example.com"), None)), hs("]"), str_empty()));
+    line(cat2(hs("label_org="), ostr(label_of(meta1(hs("orgName"), cn_jstr(hs("Org One")))))));
+    line(cat2(hs("label_number="), ostr(label_of(meta1(hs("orgName"), JsonT::JNumber(hs("3")))))));
+    let empty_meta: Vec<JsonTField> = Vec::new();
+    line(cat2(hs("label_missing="), ostr(cn_console_label(&empty_meta))));
+}
+
+fn s22b1a() {
+    let m_none: Vec<JsonTField> = Vec::new();
+    m_none.push(cn_jfield(hs("server"), cn_jstr(hs("s"))));
+    m_none.push(cn_jfield(hs("orgID"), cn_jstr(hs("o1"))));
+    line(cat4(hs("refresh_none=["), meta_of(cn_console_refresh_metadata(&m_none, None)), hs("]"), str_empty()));
+}
+
+fn s22b1b() {
+    let m_same: Vec<JsonTField> = Vec::new();
+    m_same.push(cn_jfield(hs("server"), cn_jstr(hs("s"))));
+    m_same.push(cn_jfield(hs("orgID"), cn_jstr(hs("o1"))));
+    m_same.push(cn_jfield(hs("orgName"), cn_jstr(hs("Name1"))));
+    m_same.push(cn_jfield(hs("x"), JsonT::JNumber(hs("1"))));
+    line(cat4(hs("refresh_same=["), meta_of(cn_console_refresh_metadata(&m_same, Some(hs("o1")))), hs("]"), str_empty()));
+}
+
+fn s22b2() {
+    let m_diff: Vec<JsonTField> = Vec::new();
+    m_diff.push(cn_jfield(hs("server"), cn_jstr(hs("s"))));
+    m_diff.push(cn_jfield(hs("orgID"), cn_jstr(hs("o1"))));
+    m_diff.push(cn_jfield(hs("orgName"), cn_jstr(hs("Name1"))));
+    line(cat4(hs("refresh_different=["), meta_of(cn_console_refresh_metadata(&m_diff, Some(hs("o2")))), hs("]"), str_empty()));
+    let m_server: Vec<JsonTField> = meta1(hs("server"), cn_jstr(hs("s")));
+    line(cat4(hs("refresh_noorg=["), meta_of(cn_console_refresh_metadata(&m_server, Some(hs("o9")))), hs("]"), str_empty()));
+}
+
+fn s22b3() {
+    let m_nameless: Vec<JsonTField> = Vec::new();
+    m_nameless.push(cn_jfield(hs("orgID"), cn_jstr(hs("o1"))));
+    m_nameless.push(cn_jfield(hs("orgName"), JsonT::JNumber(hs("3"))));
+    line(cat4(hs("refresh_nameless=["), meta_of(cn_console_refresh_metadata(&m_nameless, Some(hs("o1")))), hs("]"), str_empty()));
+}
+
+fn s22() {
+    s22a();
+    s22b1a();
+    s22b1b();
+    s22b2();
+    s22b3();
+}
+
+fn env0() -> Vec<EnvPair> {
+    return Vec::new();
+}
+
+fn env_gitlab(value: Str) -> Vec<EnvPair> {
+    let v: Vec<EnvPair> = Vec::new();
+    v.push(EnvPair { key: hs("GITLAB_INSTANCE_URL"), value: value });
+    return v;
+}
+
+fn s23_case(cat: &CnCatalog, label: Str, env: &Vec<EnvPair>, id: Str, mid: Str) {
+    let form: Option<Vec<i64>> = cn_oauth_form(cat, env, id, mid);
+    print_form_idx(cat, label, &form);
+}
+
+fn s23() {
+    line(hs("== S23 oauth_form"));
+    let cat: CnCatalog = cn_cat_new();
+    let e0: Vec<EnvPair> = env0();
+    let eg_empty: Vec<EnvPair> = env_gitlab(hs(""));
+    let eg_ws: Vec<EnvPair> = env_gitlab(hs("   "));
+    let eg_set: Vec<EnvPair> = env_gitlab(hs(" https://git.example.com/ "));
+    s23_case(&cat, hs("github_device"), &e0, hs("github-copilot"), hs("device"));
+    s23_case(&cat, hs("github_browser"), &e0, hs("github-copilot"), hs("browser"));
+    s23_case(&cat, hs("snowflake_key"), &e0, hs("snowflake-cortex"), hs("key"));
+    s23_case(&cat, hs("snowflake_browser"), &e0, hs("snowflake-cortex"), hs("browser"));
+    s23_case(&cat, hs("litellm_browser"), &e0, hs("litellm"), hs("browser"));
+    s23_case(&cat, hs("litellm_key"), &e0, hs("litellm"), hs("key"));
+    s23_case(&cat, hs("unknown"), &e0, hs("unknown"), hs("x"));
+    s23_case(&cat, hs("gitlab_empty"), &eg_empty, hs("gitlab"), hs("pkce"));
+    s23_case(&cat, hs("gitlab_ws"), &eg_ws, hs("gitlab"), hs("pkce"));
+    s23_case(&cat, hs("gitlab_set"), &eg_set, hs("gitlab"), hs("pkce"));
+}
+
+fn builtin_entries() -> Vec<CnConnEntry> {
+    let v: Vec<CnConnEntry> = Vec::new();
+    v.push(CnConnEntry { integration_id: hs("opencode"), connections: conns1(cred(hs("c1"), hs("console"))) });
+    v.push(CnConnEntry { integration_id: hs("github-copilot"), connections: conns1(envc(hs("COPILOT_GITHUB_TOKEN"))) });
+    return v;
+}
+
+fn s24() {
+    line(hs("== S24 builtin"));
+    let entries: Vec<CnConnEntry> = builtin_entries();
+    let e0: Vec<EnvPair> = env0();
+    let eg: Vec<EnvPair> = env_gitlab(hs("https://git.example.com"));
+    let builtins: CnCatalog = cn_builtin_integrations(&entries, &e0);
+    line(cat2(hs("builtin_count="), cn_i64_str(len(builtins.integrations))));
+    let i: i64 = 0;
+    while i < len(builtins.integrations) {
+        print_integration(&builtins, cat2(hs("bi"), cn_i64_str(i)), i);
+        i = i + 1;
+    }
+    let builtins2: CnCatalog = cn_builtin_integrations(&entries, &eg);
+    let j: i64 = 0;
+    while j < len(builtins2.integrations) {
+        print_integration(&builtins2, cat2(hs("bj"), cn_i64_str(j)), j);
+        j = j + 1;
+    }
+}
+
+fn s25() {
+    line(hs("== S25 of_to"));
+    let cat: CnCatalog = cn_cat_new();
+    let al_methods: Vec<CnMethod> = methods2(keym_label(hs("K")), oauthm(hs("browser"), hs("B")));
+    let al_conns: Vec<AuthConnection> = conns1(cred(hs("c1"), hs("one")));
+    let al_method_idx: Vec<i64> = cn_cat_add_methods(&cat, &al_methods);
+    let al_conn_idx: Vec<i64> = cn_cat_add_conns(&cat, &al_conns);
+    let al: i64 = cn_cat_add_integration(
+        &cat, hs("x"), hs("XName"), Some(hs("catalog")), Some(st(hs("exp"))),
+        &al_method_idx, &al_conn_idx
+    );
+    let of_item: CnIntegration = cn_of_auth_login(&cat.integrations[al]);
+    print_integration_rec(&cat, hs("of"), &of_item);
+    let back: CnIntegration = cn_to_auth_login(&of_item);
+    let out: Str = cat3(hs("to_id="), esc(back.id), hs(" name="));
+    out = cat3(out, esc(back.name), hs(" meta="));
+    out = cat3(out, ostr(back.metadata_source), hs(" exp="));
+    out = cat3(out, status_str(back.experimental_status), hs(" methods="));
+    out = cat3(out, cn_i64_str(len(back.method_idx)), hs(" conns="));
+    out = str_cat(out, cn_i64_str(len(back.conn_idx)));
+    line(out);
+    let made: i64 = cat_add(&cat, hs("y"), hs("YName"), methods0(), conns0());
+    print_integration(&cat, hs("made"), made);
+}
+
+fn pm_case(label: Str, pattern: Str, value: Str) {
+    let res: Str = match cn_al_form_pattern_match(pattern, value) {
+        None => { hs("invalid") },
+        Some(b) => { bstr(b) }
+    };
+    line(cat4(cat3(hs("pm_"), label, hs("=")), res, str_empty(), str_empty()));
+}
+
+fn s26() {
+    line(hs("== S26 pattern"));
+    pm_case(hs("empty_pat"), hs(""), hs("x"));
+    pm_case(hs("empty_both"), hs(""), hs(""));
+    pm_case(hs("anchor_start"), hs("^a"), hs("ba"));
+    pm_case(hs("anchor_start_ok"), hs("^a"), hs("ab"));
+    pm_case(hs("anchor_end"), hs("a$"), hs("ab"));
+    pm_case(hs("group_alt"), hs("^(a|b)c$"), hs("bc"));
+    pm_case(hs("group_nested"), hs("^((a|b)c)+$"), hs("acbc"));
+    pm_case(hs("nc_group"), hs("^(?:ab)+$"), hs("abab"));
+    pm_case(hs("lazy"), hs("^a+?b$"), hs("aab"));
+    pm_case(hs("brace_open"), hs("a{2,}"), hs("a"));
+    pm_case(hs("brace_open_ok"), hs("a{2,}"), hs("aaa"));
+    pm_case(hs("brace_bad"), hs("a{x}"), hs("a{x}"));
+    pm_case(hs("brace_unclosed"), hs("a{2"), hs("a{2"));
+    pm_case(hs("class_range"), hs("^[a-c]+$"), hs("abcba"));
+    pm_case(hs("class_dash_end"), hs("^[a-]+$"), hs("a-a"));
+    pm_case(hs("class_rbracket"), hs("^[]a]+$"), hs("]a]"));
+    pm_case(hs("class_escape"), hs("^[\\]]+$"), hs("]]"));
+    pm_case(hs("word"), hs("^\\w+$"), hs("a_1"));
+    pm_case(hs("notword"), hs("^\\W+$"), hs("- "));
+    let ff: Vec<u8> = Vec::new();
+    ff.push(12 as u8);
+    pm_case(hs("space"), hs("^\\s$"), str_from_vec(ff));
+    pm_case(hs("notspace"), hs("^\\S+$"), hs("ab"));
+    pm_case(hs("digit_neg"), hs("^\\D+$"), hs("ab"));
+    pm_case(hs("esc_n"), hs("^a\\nb$"), hs("a\nb"));
+    pm_case(hs("esc_dot"), hs("^a\\.b$"), hs("a.b"));
+    pm_case(hs("esc_dot_bad"), hs("^a\\.b$"), hs("axb"));
+    pm_case(hs("group_quant_zero"), hs("^(ab){0}c$"), hs("c"));
+    pm_case(hs("group_empty_alt"), hs("^(a|)b$"), hs("b"));
+    pm_case(hs("trailing_rparen"), hs("a)"), hs("a"));
+    pm_case(hs("unclosed_group"), hs("(a"), hs("a"));
+    pm_case(hs("star_group"), hs("^(a*)*$"), hs("aaa"));
+    pm_case(hs("star_group_empty"), hs("^(a*)*$"), hs(""));
+    pm_case(hs("alt_empty"), hs("a|"), hs("b"));
+    pm_case(hs("caret_mid"), hs("a^b"), hs("ab"));
+    pm_case(hs("dollar_mid"), hs("a$b"), hs("ab"));
+    pm_case(hs("big_quant"), hs("^a{100}$"), rep_str(hs("a"), 100));
+    pm_case(hs("big_quant_short"), hs("^a{100}$"), rep_str(hs("a"), 99));
+}
+
+fn main() {
+    s01();
+    s02();
+    s03();
+    s04();
+    s05();
+    s06();
+    s07();
+    s08();
+    s09();
+    s10();
+    s11();
+    s12();
+    s13();
+    s14();
+    s15();
+    s16();
+    s17();
+    s18();
+    s19();
+    s20();
+    s21();
+    s22();
+    s23();
+    s24();
+    s25();
+    s26();
+}
