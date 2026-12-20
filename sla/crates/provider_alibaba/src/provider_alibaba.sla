@@ -2180,13 +2180,25 @@ fn pa_chat_assistant_po_rest(fields: Vec<JsonField>, message: &PaChatMessage) ->
     return PoMessage { json: pa_jobj(fields) };
 }
 
+// Real lib forwards ~custom only for Chat_assistant (and
+// Chat_tool_result_content via lower_messages_cached);
+// every other kind lowers with custom = [].
+fn pa_chat_effective_custom(custom: &Vec<Str>,
+        message: &PaChatMessage) -> Vec<Str> {
+    if str_equal(pa_msg_kind(&message.json), pa_s("assistant")) {
+        return pa_clone_strs(custom);
+    };
+    return Vec::new();
+}
+
 fn pa_lower_chat_message(custom: &Vec<Str>, message: &PaChatMessage) -> Json {
     if pa_chat_is_audio(message) {
         return pa_lower_chat_audio(message);
     };
     let no_marker: Option<Json> = None;
     let placeholder: PoMessage = pa_chat_placeholder(message);
-    return po_lower_message_cached(custom, &no_marker, &placeholder);
+    let effective: Vec<Str> = pa_chat_effective_custom(custom, message);
+    return po_lower_message_cached(&effective, &no_marker, &placeholder);
 }
 
 fn pa_lower_chat_message_cached(custom: &Vec<Str>, marker: &Option<Json>, message: &PaChatMessage) -> Json {
@@ -2194,7 +2206,8 @@ fn pa_lower_chat_message_cached(custom: &Vec<Str>, marker: &Option<Json>, messag
         return pa_lower_chat_audio(message);
     };
     let placeholder: PoMessage = pa_chat_placeholder(message);
-    return po_lower_message_cached(custom, marker, &placeholder);
+    let effective: Vec<Str> = pa_chat_effective_custom(custom, message);
+    return po_lower_message_cached(&effective, marker, &placeholder);
 }
 
 fn pa_lower_chat_messages_cached(custom: &Vec<Str>, marker: &Option<Json>, message: &PaChatMessage) -> Vec<Json> {

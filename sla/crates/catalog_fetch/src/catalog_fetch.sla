@@ -145,16 +145,24 @@ fn cf_sub(s: Str, start: i64, count: i64) -> Str {
 fn cf_trim(s: Str) -> Str {
     let lo: i64 = 0;
     let hi: i64 = s.len as i64;
-    while lo < hi {
+    let scanning: bool = true;
+    while scanning && lo < hi {
         let c: i64 = cf_byte(s, lo);
-        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { lo = lo + 1; } else { lo = hi + 1; };
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            lo = lo + 1;
+        } else {
+            scanning = false;
+        };
     }
-    if lo > hi { lo = hi; };
-    while hi > lo {
+    scanning = true;
+    while scanning && hi > lo {
         let c: i64 = cf_byte(s, hi - 1);
-        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { hi = hi - 1; } else { hi = lo - 1; };
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            hi = hi - 1;
+        } else {
+            scanning = false;
+        };
     }
-    if hi < lo { hi = lo; };
     return cf_sub(s, lo, hi - lo);
 }
 
