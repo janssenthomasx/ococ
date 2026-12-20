@@ -1201,8 +1201,13 @@ R
   rj "S22.7" (request host "m" (jobj []));
   rj "S22.8" (request host "m" (jobj []));
   st "S22.8" host;
+  (* G193: settle between back-to-back requests so the writer
+     threads land frames in request order even under load. *)
+  settle ();
   rj "S22.9" (request host "m" (jobj []));
+  settle ();
   rj "S22.10" (request host "m" (jobj []));
+  settle ();
   rj "S22.11" (request host "m" (jobj []));
   st "S22.11" host;
   do_shutdown "S22" host recvlog
