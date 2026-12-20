@@ -135,15 +135,19 @@ fn bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
         out.push(0);
         i = i + 1;
     }
-    let carry: u32 = 0;
+    // carry is u64, not u32: a u32 variable initialized from a
+    // literal and reassigned in the loop merges i64/u32 tracked
+    // types at the (carry as u64) zext and build-asm rejects it
+    // (batch AD, catalog_fetch differential). Value stays < 2^32.
+    let carry: u64 = 0;
     let j: i64 = 0;
     while j < len(b) {
-        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        let cur: u64 = ((b[j] as u64) << bit_shift) | carry;
         out.push((cur & 4294967295) as u32);
-        carry = (cur >> 32) as u32;
+        carry = cur >> 32;
         j = j + 1;
     }
-    if carry > 0 { out.push(carry); };
+    if carry > 0 { out.push(carry as u32); };
     return out;
 }
 

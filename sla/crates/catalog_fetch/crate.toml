@@ -1,0 +1,4 @@
+name = "catalog_fetch"
+deps = ["str_util", "json", "float_bits_util", "generation", "free_models", "filename_util"]
+entry = "src/catalog_fetch.sla"
+oracle = "tests/catalog_fetch_oracle.ml"

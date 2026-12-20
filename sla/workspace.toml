@@ -202,4 +202,5 @@ members = [
     "effort_updates",
     "aisdk_native",
     "provider_alibaba",
+    "catalog_fetch",
 ]
