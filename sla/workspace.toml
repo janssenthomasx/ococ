@@ -249,4 +249,6 @@ members = [
   "tui",
   "tui_data",
   "tui_util",
+  "provider_media",
+  "tool_web",
 ]
