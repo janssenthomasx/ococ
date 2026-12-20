@@ -1,0 +1,1429 @@
+// Differential harness for decision: mirrors
+// oracle_decision.ml case for case. Json values are built
+// through jsonm_parse on this side and Json.parse_exn on the
+// oracle side; duplicate-key objects are built by hand on
+// both sides (both parsers dedup).
+@import "../src/decision.sla";
+
+fn h_line(label: Str, value: Str) -> void {
+    str_println(dc_cat3(label, dc_s("="), value));
+}
+
+fn h_j(s: string) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(dc_s(s));
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_items(s: string) -> Vec<JsonT> {
+    let v: JsonT = h_j(s);
+    return dc_array_items(&v);
+}
+
+fn h_show_json(v: JsonT) -> Str {
+    return dc_json_to_string(v);
+}
+
+fn h_show_err(e: DcError) -> Str {
+    return dc_cat3(dc_cat(dc_s("ERR "), e.tag), dc_s(":"), e.message);
+}
+
+fn h_show_res(r: Result<JsonT, DcError>) -> Str {
+    return match r {
+        Ok(v) => { dc_cat(dc_s("OK "), h_show_json(v)) },
+        Err(e) => { h_show_err(e) }
+    };
+}
+
+fn h_show_fields(fields: Vec<JsonTField>) -> Str {
+    return h_show_json(dc_obj(fields));
+}
+
+fn h_show_resp(r: Result<DcResponse, DcError>) -> Str {
+    return match r {
+        Ok(resp) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "answers", JsonT::JArray(resp.answers));
+            dc_push_field_lit(&fields, "usage?",
+                JsonT::JBool(resp.usage.has));
+            let usage: JsonT = JsonT::JNull;
+            if resp.usage.has { usage = resp.usage.value; };
+            dc_push_field_lit(&fields, "usage", usage);
+            dc_push_field_lit(&fields, "native?",
+                JsonT::JBool(resp.native.has));
+            let native: JsonT = JsonT::JNull;
+            if resp.native.has { native = resp.native.value; };
+            dc_push_field_lit(&fields, "native", native);
+            dc_cat(dc_s("OK "), h_show_json(dc_obj(fields)))
+        },
+        Err(e) => { h_show_err(e) }
+    };
+}
+
+fn h_media(kind: string, media_type: string, base64: DcOptStr, url: DcOptStr, ref_provider: DcOptStr, ref_id: DcOptStr) -> DcMedia {
+    return dc_media_new(dc_s(kind), dc_s(media_type), base64, url,
+        ref_provider, ref_id);
+}
+
+fn h_some(s: string) -> DcOptStr {
+    return dc_opt_str_some(dc_s(s));
+}
+
+fn h_none() -> DcOptStr {
+    return dc_opt_str_none();
+}
+
+fn h_img() -> DcMedia {
+    return h_media("image", "image/png", h_some("QUJD"), h_none(), h_none(), h_none());
+}
+
+fn h_img_url() -> DcMedia {
+    return h_media("image", "image/jpeg", h_none(),
+        h_some("https://x.test/a.png"), h_none(), h_none());
+}
+
+fn h_img_ref() -> DcMedia {
+    return h_media("image", "image/webp", h_none(), h_none(), h_none(), h_none());
+}
+
+fn h_aud() -> DcMedia {
+    return h_media("audio", "audio/x-wav", h_some("UklGRg=="), h_none(), h_none(), h_none());
+}
+
+fn h_vid() -> DcMedia {
+    return h_media("video", "video/mp4", h_some("AAAA"), h_none(), h_none(), h_none());
+}
+
+fn h_fil() -> DcMedia {
+    return h_media("file", "application/pdf", h_some("JVBERg=="), h_none(), h_none(), h_none());
+}
+
+fn h_questions1() -> Vec<JsonT> {
+    return h_items("[{\"name\":\"p\",\"type\":\"predicate\",\"instructions\":\"Is it?\"},{\"name\":\"c\",\"type\":\"choice\",\"instructions\":\"Pick\",\"choices\":[{\"value\":\"a\",\"description\":\"A\"},{\"value\":true,\"description\":\"T\"}]},{\"name\":\"s\",\"type\":\"score\",\"instructions\":\"Rate\",\"levels\":[{\"label\":\"low\"},{\"label\":\"high\",\"description\":\"top\"}]}]");
+}
+
+fn h_parts0() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    return v;
+}
+
+fn h_one_part(p: DcPart) -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    v.push(p);
+    return v;
+}
+
+fn h_text(s: string) -> DcPart {
+    return dc_part_text(dc_s(s));
+}
+
+fn h_mpart(m: DcMedia) -> DcPart {
+    return dc_part_media(m, h_none());
+}
+
+fn h_errors_paths() -> void {
+    h_line(dc_s("err.ir"), h_show_err(dc_invalid_request(dc_s("bad thing"))));
+    h_line(dc_s("err.io"), h_show_err(dc_invalid_output(dc_s("nope"))));
+    h_line(dc_s("err.un"),
+        h_show_err(dc_unsupported(dc_s("prov"), dc_s("rt"), dc_s("why"))));
+    let apis: Vec<Str> = Vec::new();
+    apis.push(dc_s("system-one"));
+    apis.push(dc_s("openai-decisions"));
+    apis.push(dc_s("google-decisions"));
+    apis.push(dc_s("cloudflare-run-decisions"));
+    apis.push(dc_s(""));
+    apis.push(dc_s("other"));
+    let i: i64 = 0;
+    while i < len(apis) {
+        h_line(dc_cat(dc_s("path."), apis[i]), dc_path_of_api(apis[i]));
+        i = i + 1;
+    }
+    let pairs: Vec<DcAudioFormat> = dc_audio_formats();
+    let out: Str = dc_s("");
+    let j: i64 = 0;
+    while j < len(pairs) {
+        if j > 0 { out = dc_cat(out, dc_s(";")); };
+        out = dc_cat3(out, pairs[j].from, dc_s(">"));
+        out = dc_cat(out, pairs[j].to);
+        j = j + 1;
+    }
+    h_line(dc_s("audio_formats"), out);
+}
+
+fn h_fields() -> void {
+    let doc: JsonT = h_j("{\"a\":\"x\",\"n\":\"2.5\",\"m\":3,\"o\":{\"k\":1}}");
+    let names: Vec<Str> = Vec::new();
+    names.push(dc_s("a"));
+    names.push(dc_s("n"));
+    names.push(dc_s("m"));
+    names.push(dc_s("o"));
+    names.push(dc_s("zz"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let v: Option<JsonT> = dc_field(names[i], &doc);
+        let shown: Str = match v {
+            Some(x) => { h_show_json(x) },
+            None => { dc_s("none") }
+        };
+        h_line(dc_cat(dc_s("field."), names[i]), shown);
+        let sv: Option<Str> = dc_str_field(names[i], &doc);
+        let s_shown: Str = match sv {
+            Some(x) => { x },
+            None => { dc_s("none") }
+        };
+        h_line(dc_cat(dc_s("str_field."), names[i]), s_shown);
+        i = i + 1;
+    }
+    let nonobj: JsonT = h_j("\"str\"");
+    let v2: Option<JsonT> = dc_field(dc_s("a"), &nonobj);
+    let shown2: Str = match v2 {
+        Some(x) => { h_show_json(x) },
+        None => { dc_s("none") }
+    };
+    h_line(dc_s("field.nonobj"), shown2);
+    let raws: Vec<Str> = Vec::new();
+    raws.push(dc_s("1e3"));
+    raws.push(dc_s("abc"));
+    raws.push(dc_s("0x1p4"));
+    raws.push(dc_s("inf"));
+    raws.push(dc_s("-inf"));
+    raws.push(dc_s("-0"));
+    raws.push(dc_s("2.5"));
+    raws.push(dc_s("1_000"));
+    raws.push(dc_s("nan"));
+    raws.push(dc_s("1e999"));
+    raws.push(dc_s("0.1"));
+    raws.push(dc_s(".5"));
+    raws.push(dc_s("5."));
+    raws.push(dc_s("+3"));
+    raws.push(dc_s(" 4 "));
+    raws.push(dc_s("1e-3"));
+    raws.push(dc_s("0b101"));
+    let j: i64 = 0;
+    while j < len(raws) {
+        let fields: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&fields, "v", JsonT::JNumber(raws[j]));
+        let d: JsonT = dc_obj(fields);
+        let f: DcOptF = dc_num_field("v", &d);
+        let shown3: Str = dc_s("none");
+        if f.has { shown3 = dc_string_of_float(dc_optf_value(f)); };
+        h_line(dc_cat(dc_s("num_field."), raws[j]), shown3);
+        j = j + 1;
+    }
+    let d2: JsonT = h_j("{\"v\":\"3\"}");
+    let f2: DcOptF = dc_num_field("v", &d2);
+    let shown4: Str = dc_s("none");
+    if f2.has { shown4 = dc_string_of_float(dc_optf_value(f2)); };
+    h_line(dc_s("num_field.str"), shown4);
+}
+
+fn h_num_bits() -> void {
+    let bits: Vec<i64> = Vec::new();
+    bits.push(0);
+    bits.push(-9223372036854775807 - 1);
+    bits.push(4607182418800017408);
+    bits.push(-4611686018427387904);
+    bits.push(4611686018427387904);
+    bits.push(4611686018427387903);
+    bits.push(4609434218613702656);
+    bits.push(4591870180066957722);
+    bits.push(4636737291354636288);
+    bits.push(4652007308841189376);
+    bits.push(4770232979799555584);
+    bits.push(9218868437227405312);
+    bits.push(-4503599627370496);
+    bits.push(9219994336272220160);
+    bits.push(1);
+    bits.push(-9223372036854775807);
+    bits.push(9218868437227405311);
+    bits.push(4532249570000000000);
+    bits.push(4602678819172646912);
+    bits.push(4621819117588971520);
+    bits.push(4633641066612748288);
+    bits.push(4655256043190398976);
+    bits.push(4673309071362076672);
+    bits.push(4576918229304087675);
+    bits.push(4607182418800017409);
+    bits.push(4599676419421066581);
+    bits.push(4609434218613702657);
+    bits.push(4557430888798830399);
+    bits.push(4669207300792553472);
+    bits.push(4711637898575966215);
+    let i: i64 = 0;
+    while i < len(bits) {
+        let label: Str = dc_cat(dc_s("num."), dc_int_str(bits[i]));
+        h_line(label, h_show_json(dc_num(f64_from_bits(bits[i] as u64))));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "k", dc_jstr_lit("v"));
+    h_line(dc_s("obj.str"), h_show_json(dc_obj(fields)));
+    h_line(dc_s("opt_field.some"),
+        h_show_fields(dc_opt_field("k", Some(dc_jstr_lit("v")))));
+    h_line(dc_s("opt_field.none"),
+        h_show_fields(dc_opt_field("k", None)));
+}
+
+fn h_merge_case(i: i64, base: DcOptJson, patch: DcOptJson) -> void {
+    let label: Str = dc_cat(dc_s("merge."), dc_int_str(i));
+    h_line(label, h_show_fields(dc_merge_records(base, patch)));
+}
+
+fn h_merges() -> void {
+    h_merge_case(0, dc_opt_json_none(), dc_opt_json_none());
+    h_merge_case(1, dc_opt_json_some(h_j("{\"a\":1,\"b\":2}")), dc_opt_json_none());
+    h_merge_case(2, dc_opt_json_none(), dc_opt_json_some(h_j("{\"a\":1}")));
+    h_merge_case(3,
+        dc_opt_json_some(h_j("{\"a\":{\"x\":1,\"y\":2},\"b\":[1]}")),
+        dc_opt_json_some(h_j("{\"a\":{\"y\":3,\"z\":4},\"b\":[2],\"c\":null}")));
+    h_merge_case(4, dc_opt_json_some(h_j("{\"a\":1}")),
+        dc_opt_json_some(h_j("{\"a\":null}")));
+    h_merge_case(5,
+        dc_opt_json_some(h_j("{\"a\":{\"deep\":{\"v\":1,\"w\":1}}}")),
+        dc_opt_json_some(h_j("{\"a\":{\"deep\":{\"w\":2}}}")));
+    h_merge_case(6, dc_opt_json_some(h_j("{\"a\":1,\"b\":2}")),
+        dc_opt_json_some(h_j("{\"b\":3,\"c\":4,\"d\":5}")));
+    h_merge_case(7, dc_opt_json_some(h_j("[1,2]")),
+        dc_opt_json_some(h_j("{\"a\":1}")));
+    h_merge_case(8, dc_opt_json_some(h_j("{\"a\":1}")),
+        dc_opt_json_some(h_j("[1]")));
+    h_merge_case(9, dc_opt_json_some(h_j("[1]")), dc_opt_json_none());
+    h_merge_case(10, dc_opt_json_none(), dc_opt_json_some(h_j("[1]")));
+    h_merge_case(11, dc_opt_json_some(h_j("{\"a\":[1,{\"x\":1}]}")),
+        dc_opt_json_some(h_j("{\"a\":[2]}")));
+    h_merge_case(12, dc_opt_json_some(h_j("{\"a\":{\"b\":1}}")),
+        dc_opt_json_some(h_j("{\"a\":5}")));
+    h_merge_case(13, dc_opt_json_some(h_j("{\"a\":5}")),
+        dc_opt_json_some(h_j("{\"a\":{\"b\":1}}")));
+    let dup_left_fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&dup_left_fields, "a", JsonT::JNumber(dc_s("1")));
+    dc_push_field_lit(&dup_left_fields, "a", JsonT::JNumber(dc_s("2")));
+    dc_push_field_lit(&dup_left_fields, "b", JsonT::JNumber(dc_s("3")));
+    let dup_right_fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&dup_right_fields, "a", JsonT::JNumber(dc_s("9")));
+    dc_push_field_lit(&dup_right_fields, "c", JsonT::JNumber(dc_s("4")));
+    dc_push_field_lit(&dup_right_fields, "c", JsonT::JNumber(dc_s("5")));
+    h_line(dc_s("merge.dup"), h_show_fields(dc_merge_records(
+        dc_opt_json_some(dc_obj(dup_left_fields)),
+        dc_opt_json_some(dc_obj(dup_right_fields)))));
+    let dup2_fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&dup2_fields, "y", JsonT::JNumber(dc_s("1")));
+    dc_push_field_lit(&dup2_fields, "y", JsonT::JNumber(dc_s("2")));
+    h_line(dc_s("merge.dup2"), h_show_fields(dc_merge_records(
+        dc_opt_json_some(h_j("{\"x\":1}")),
+        dc_opt_json_some(dc_obj(dup2_fields)))));
+}
+
+fn h_validate_case(i: i64, qs: string) -> void {
+    let questions: Vec<JsonT> = h_items(qs);
+    let r: Result<i64, DcError> = dc_validate_questions(&questions);
+    let shown: Str = match r {
+        Ok(v) => { dc_s("ok") },
+        Err(e) => { h_show_err(e) }
+    };
+    h_line(dc_cat(dc_s("validate."), dc_int_str(i)), shown);
+}
+
+fn h_validates() -> void {
+    h_validate_case(0, "[]");
+    h_validate_case(1, "[{\"name\":\"a\"}]");
+    h_validate_case(2, "[{\"name\":\"a\"},{\"name\":\"a\"}]");
+    h_validate_case(3, "[{\"name\":\"a\"},{\"type\":\"x\"},{\"name\":\"b\"}]");
+    h_validate_case(4, "[{\"type\":\"x\"},{\"type\":\"y\"}]");
+    h_validate_case(5, "[1,\"x\",null]");
+    h_validate_case(6, "[{\"name\":1},{\"name\":1}]");
+}
+
+fn h_match_case(i: i64, qs: string, ans: string) -> void {
+    let questions: Vec<JsonT> = h_items(qs);
+    let answers: Vec<JsonT> = h_items(ans);
+    h_line(dc_cat(dc_s("match."), dc_int_str(i)),
+        dc_bool_str(dc_answers_match(&questions, &answers)));
+}
+
+fn h_matches() -> void {
+    h_match_case(0, "[{\"name\":\"p\",\"type\":\"predicate\"}]",
+        "[{\"name\":\"p\",\"type\":\"predicate\",\"probability\":0.5}]");
+    h_match_case(1, "[{\"name\":\"p\",\"type\":\"predicate\"}]",
+        "[{\"name\":\"p\",\"type\":\"error\",\"reason\":\"refusal\"}]");
+    h_match_case(2, "[{\"name\":\"p\",\"type\":\"predicate\"}]",
+        "[{\"name\":\"q\",\"type\":\"predicate\"}]");
+    h_match_case(3, "[{\"name\":\"p\",\"type\":\"predicate\"}]",
+        "[{\"name\":\"p\",\"type\":\"choice\"}]");
+    h_match_case(4, "[{\"name\":\"p\",\"type\":\"predicate\"}]", "[]");
+    h_match_case(5, "[{\"name\":\"p\",\"type\":\"wat\"}]",
+        "[{\"name\":\"p\",\"type\":\"wat\"}]");
+    h_match_case(6, "[{\"type\":\"predicate\"}]",
+        "[{\"type\":\"predicate\"}]");
+    h_match_case(7,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[{\"value\":\"a\",\"probability\":0.7},{\"value\":\"b\",\"probability\":0.3}]}]");
+    h_match_case(8,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"z\",\"probabilities\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]");
+    h_match_case(9,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[{\"value\":\"a\"},{\"value\":\"a\"}]}]");
+    h_match_case(10,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[{\"value\":\"b\"}]}]");
+    h_match_case(11,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":1},{\"value\":2.0}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":2,\"probabilities\":[{\"value\":1.0},{\"value\":2}]}]");
+    h_match_case(12,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":true},{\"value\":false}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":true,\"probabilities\":[{\"value\":false},{\"value\":true}]}]");
+    h_match_case(13,
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"}]}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"probabilities\":[{\"value\":\"a\"}]}]");
+    h_match_case(14, "[{\"name\":\"c\",\"type\":\"choice\"}]",
+        "[{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[]}]");
+    h_match_case(15,
+        "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":1.5,\"probabilities\":[{\"value\":0},{\"value\":1},{\"value\":2}]}]");
+    h_match_case(16,
+        "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":2,\"probabilities\":[{\"value\":2},{\"value\":0},{\"value\":1}]}]");
+    h_match_case(17,
+        "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":2.1,\"probabilities\":[{\"value\":0},{\"value\":1},{\"value\":2}]}]");
+    h_match_case(18,
+        "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":-0.1,\"probabilities\":[{\"value\":0},{\"value\":1},{\"value\":2}]}]");
+    h_match_case(19,
+        "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"probabilities\":[{\"value\":0},{\"value\":1},{\"value\":2}]}]");
+    h_match_case(20, "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":0,\"probabilities\":[]}]");
+    h_match_case(21, "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":1,\"probabilities\":[{\"value\":0.9},{\"value\":1.9}]}]");
+    h_match_case(22, "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":1,\"probabilities\":[{\"value\":\"0\"},{\"value\":1}]}]");
+    h_match_case(23, "[{\"name\":\"s\",\"type\":\"score\",\"levels\":[{},{}]}]",
+        "[{\"name\":\"s\",\"type\":\"score\",\"score\":1,\"probabilities\":[{\"value\":-0.5},{\"value\":1}]}]");
+}
+
+fn h_jequal_case(i: i64, a: string, b: string) -> void {
+    let ja: JsonT = h_j(a);
+    let jb: JsonT = h_j(b);
+    h_line(dc_cat(dc_s("jequal."), dc_int_str(i)),
+        dc_bool_str(dc_json_equal(&ja, &jb)));
+}
+
+fn h_jequals() -> void {
+    h_jequal_case(0, "1.0", "1");
+    h_jequal_case(1, "-0", "0");
+    h_jequal_case(2, "1e2", "100");
+    h_jequal_case(3, "\"a\"", "\"a\"");
+    h_jequal_case(4, "[1,[2]]", "[1,[2.0]]");
+    h_jequal_case(5, "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}");
+    h_jequal_case(6, "{\"a\":1}", "{\"a\":1,\"b\":2}");
+    h_jequal_case(7, "null", "false");
+    h_jequal_case(8, "true", "1");
+    h_jequal_case(9, "{\"a\":{\"x\":1}}", "{\"a\":{\"x\":2}}");
+    let nan1: JsonT = JsonT::JNumber(dc_s("nan"));
+    let nan2: JsonT = JsonT::JNumber(dc_s("nan"));
+    h_line(dc_s("jequal.nan"), dc_bool_str(dc_json_equal(&nan1, &nan2)));
+    let raw1: JsonT = JsonT::JNumber(dc_s("abc"));
+    let raw2: JsonT = JsonT::JNumber(dc_s("abc"));
+    h_line(dc_s("jequal.raw"), dc_bool_str(dc_json_equal(&raw1, &raw2)));
+}
+
+fn h_encq_case(i: i64, qs: string) -> void {
+    let questions: Vec<JsonT> = h_items(qs);
+    h_line(dc_cat(dc_s("encq."), dc_int_str(i)),
+        h_show_res(dc_encode_questions(&questions)));
+}
+
+fn h_encqs() -> void {
+    h_encq_case(0, "[{\"name\":\"p\",\"type\":\"predicate\",\"instructions\":\"I\"}]");
+    h_encq_case(1, "[{\"name\":\"p\",\"type\":\"predicate\",\"instructions\":\"I\",\"criteria\":{\"true\":\"yes\",\"false\":\"no\"}}]");
+    h_encq_case(2, "[{\"name\":\"p\",\"type\":\"predicate\",\"criteria\":null}]");
+    h_encq_case(3, "[{\"name\":\"s\",\"type\":\"score\",\"instructions\":\"I\",\"levels\":[{\"label\":\"a\"},{\"label\":\"b\",\"description\":\"B\"},{}]}]");
+    h_encq_case(4, "[{\"name\":\"s\",\"type\":\"score\"}]");
+    h_encq_case(5, "[{\"name\":\"c\",\"type\":\"choice\",\"instructions\":\"I\",\"choices\":[{\"value\":\"a\",\"description\":\"A\"},{\"value\":true}]}]");
+    h_encq_case(6, "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":true},{\"value\":\"true\"}]}]");
+    h_encq_case(7, "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":1},{\"value\":2}]}]");
+    h_encq_case(8, "[{\"name\":\"c\",\"type\":\"choice\",\"choices\":[]}]");
+    h_encq_case(9, "[{\"name\":\"x\",\"type\":\"bogus\"}]");
+    h_encq_case(10, "[{\"type\":\"predicate\"}]");
+    h_encq_case(11, "[42]");
+    h_encq_case(12, "[]");
+    let choice1: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&choice1, "value", JsonT::JBool(true));
+    let choice2: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&choice2, "value", dc_jstr_lit("true"));
+    let choices: Vec<JsonT> = Vec::new();
+    choices.push(dc_obj(choice1));
+    choices.push(dc_obj(choice2));
+    let fields: Vec<JsonTField> = Vec::new();
+    let weird: Vec<u8> = Vec::new();
+    weird.push(97);
+    weird.push(34);
+    weird.push(98);
+    weird.push(92);
+    weird.push(99);
+    weird.push(10);
+    weird.push(100);
+    weird.push(1);
+    weird.push(127);
+    weird.push(195);
+    weird.push(169);
+    dc_push_field_lit(&fields, "name", dc_jstr(str_from_vec(weird)));
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("choice"));
+    dc_push_field_lit(&fields, "choices", JsonT::JArray(choices));
+    let questions: Vec<JsonT> = Vec::new();
+    questions.push(dc_obj(fields));
+    h_line(dc_s("encq.quote"), h_show_res(dc_encode_questions(&questions)));
+}
+
+fn h_plain_state() -> void {
+    let tp: DcPart = h_text("hi");
+    h_line(dc_s("plain.text"), h_show_json(dc_plain(&tp)));
+    let jp: DcPart = dc_part_json(h_j("{\"a\":1}"));
+    h_line(dc_s("plain.json"), h_show_json(dc_plain(&jp)));
+    let mp: DcPart = h_mpart(h_img());
+    h_line(dc_s("plain.media"), h_show_json(dc_plain(&mp)));
+    let empty: Vec<JsonT> = Vec::new();
+    h_line(dc_s("state_of.0"), h_show_json(dc_state_of(empty)));
+    let one: Vec<JsonT> = Vec::new();
+    one.push(dc_jstr_lit("x"));
+    h_line(dc_s("state_of.1"), h_show_json(dc_state_of(one)));
+    let two: Vec<JsonT> = Vec::new();
+    two.push(dc_jstr_lit("x"));
+    two.push(dc_jstr_lit("y"));
+    h_line(dc_s("state_of.2"), h_show_json(dc_state_of(two)));
+    let img_media: DcMedia = h_img();
+    let img_url_media: DcMedia = h_img_url();
+    let img_ref_media: DcMedia = h_img_ref();
+    let r1: Result<Str, DcError> =
+        dc_require_inline(dc_s("p"), dc_s("r"), &img_media);
+    h_line(dc_s("inline.ok"), match r1 {
+        Ok(b) => { b },
+        Err(e) => { h_show_err(e) }
+    });
+    let r2: Result<Str, DcError> =
+        dc_require_inline(dc_s("p"), dc_s("r"), &img_url_media);
+    h_line(dc_s("inline.url"), match r2 {
+        Ok(b) => { b },
+        Err(e) => { h_show_err(e) }
+    });
+    let r3: Result<Str, DcError> =
+        dc_require_inline(dc_s("p"), dc_s("r"), &img_ref_media);
+    h_line(dc_s("inline.ref"), match r3 {
+        Ok(b) => { b },
+        Err(e) => { h_show_err(e) }
+    });
+}
+
+fn h_state_item_case(i: i64, files: bool, part: DcPart) -> void {
+    h_line(dc_cat(dc_s("state_item."), dc_int_str(i)),
+        h_show_res(dc_state_item(dc_s("p"), dc_s("r"), files, &part)));
+}
+
+fn h_state_items_0() -> void {
+    h_state_item_case(0, true, h_mpart(h_img()));
+}
+
+fn h_state_items_1() -> void {
+    h_state_item_case(1, true, h_mpart(h_vid()));
+}
+
+fn h_state_items_2() -> void {
+    h_state_item_case(2, true, h_mpart(h_aud()));
+}
+
+fn h_state_items_3() -> void {
+    h_state_item_case(3, true, h_mpart(h_media("audio", "audio/WAVE",
+        h_some("AA"), h_none(), h_none(), h_none())));
+}
+
+fn h_state_items_4() -> void {
+    h_state_item_case(4, true, h_mpart(h_media("audio", "audio/mpeg",
+        h_some("AA"), h_none(), h_none(), h_none())));
+}
+
+fn h_state_items_5() -> void {
+    h_state_item_case(5, true, h_mpart(h_media("audio", "sound/x-flac",
+        h_some("AA"), h_none(), h_none(), h_none())));
+}
+
+fn h_state_items_6() -> void {
+    h_state_item_case(6, true, h_mpart(h_media("audio", "AUDIO/x-m4a",
+        h_some("AA"), h_none(), h_none(), h_none())));
+}
+
+fn h_state_items_7() -> void {
+    h_state_item_case(7, true, dc_part_media(h_fil(), h_some("doc.pdf")));
+}
+
+fn h_state_items_8() -> void {
+    h_state_item_case(8, true, h_mpart(h_fil()));
+}
+
+fn h_state_items_9() -> void {
+    h_state_item_case(9, false, dc_part_media(h_fil(), h_some("doc.pdf")));
+}
+
+fn h_state_items_10() -> void {
+    h_state_item_case(10, false, h_mpart(h_img()));
+}
+
+fn h_state_items_11() -> void {
+    h_state_item_case(11, true, h_text("hello"));
+}
+
+fn h_state_items_12() -> void {
+    h_state_item_case(12, true, dc_part_json(h_j("{\"k\":1}")));
+}
+
+fn h_state_items_13() -> void {
+    h_state_item_case(13, true, h_mpart(h_media("model", "model/gltf",
+        h_some("AA"), h_none(), h_none(), h_none())));
+}
+
+fn h_state_items() -> void {
+    h_state_items_0();
+    h_state_items_1();
+    h_state_items_2();
+    h_state_items_3();
+    h_state_items_4();
+    h_state_items_5();
+    h_state_items_6();
+    h_state_items_7();
+    h_state_items_8();
+    h_state_items_9();
+    h_state_items_10();
+    h_state_items_11();
+    h_state_items_12();
+    h_state_items_13();
+}
+
+fn h_push_part(v: &Vec<DcPart>, p: DcPart) -> void {
+    v.push(p);
+}
+
+fn h_mix0() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    return v;
+}
+
+fn h_mix1() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_text("only"));
+    return v;
+}
+
+fn h_mix2() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_text("a"));
+    h_push_part(&v, dc_part_json(h_j("{\"k\":1}")));
+    return v;
+}
+
+fn h_mix3() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_text("a"));
+    h_push_part(&v, h_mpart(h_img()));
+    return v;
+}
+
+fn h_mix4() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_mpart(h_img()));
+    h_push_part(&v, h_text("mid"));
+    h_push_part(&v, h_mpart(h_img_url()));
+    return v;
+}
+
+fn h_mix5() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_mpart(h_aud()));
+    h_push_part(&v, h_mpart(h_vid()));
+    h_push_part(&v, h_mpart(h_img()));
+    return v;
+}
+
+fn h_mix6() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, dc_part_media(h_fil(), h_some("f.pdf")));
+    return v;
+}
+
+fn h_mix7() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_text("a"));
+    h_push_part(&v, h_mpart(h_fil()));
+    h_push_part(&v, h_text("b"));
+    return v;
+}
+
+fn h_mix8() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, dc_part_json(h_j("[1,2]")));
+    h_push_part(&v, h_mpart(h_img()));
+    return v;
+}
+
+fn h_mix9() -> Vec<DcPart> {
+    let v: Vec<DcPart> = Vec::new();
+    h_push_part(&v, h_mpart(h_img_ref()));
+    return v;
+}
+
+fn h_mix_a(i: i64) -> Vec<DcPart> {
+    if i == 0 { return h_mix0(); };
+    if i == 1 { return h_mix1(); };
+    if i == 2 { return h_mix2(); };
+    if i == 3 { return h_mix3(); };
+    return h_mix4();
+}
+
+fn h_mix_b(i: i64) -> Vec<DcPart> {
+    if i == 5 { return h_mix5(); };
+    if i == 6 { return h_mix6(); };
+    if i == 7 { return h_mix7(); };
+    if i == 8 { return h_mix8(); };
+    return h_mix9();
+}
+
+fn h_mix(i: i64) -> Vec<DcPart> {
+    if i < 5 { return h_mix_a(i); };
+    return h_mix_b(i);
+}
+
+fn h_places() -> void {
+    let modes: Vec<Str> = Vec::new();
+    modes.push(dc_s("assets"));
+    modes.push(dc_s("state"));
+    modes.push(dc_s("state.messages"));
+    modes.push(dc_s("root"));
+    modes.push(dc_s("bogus-mode"));
+    let m: i64 = 0;
+    while m < len(modes) {
+        let i: i64 = 0;
+        while i < 10 {
+            let parts: Vec<DcPart> = h_mix(i);
+            let r: Result<Vec<JsonTField>, DcError> = dc_place_media(
+                dc_s("p"), dc_s("r"), modes[m], &parts);
+            let shown: Str = match r {
+                Ok(fields) => { dc_cat(dc_s("OK "), h_show_fields(fields)) },
+                Err(e) => { h_show_err(e) }
+            };
+            let label: Str = dc_cat3(dc_s("place."), modes[m], dc_s("."));
+            label = dc_cat(label, dc_int_str(i));
+            h_line(label, shown);
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+}
+
+fn h_enc_sys_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let parts: Vec<DcPart> = h_one_part(h_text("hi"));
+    h_line(dc_s("enc_sys.0"), h_show_res(dc_encode_system_one(
+        dc_s("p"), dc_s("r"), dc_s("assets"),
+        dc_opt_json_some(h_j("{\"temperature\":0.5,\"x\":{\"a\":1}}")),
+        dc_opt_json_some(h_j("{\"x\":{\"b\":2},\"state\":\"override?\"}")),
+        &parts, &questions)));
+}
+
+fn h_enc_sys_1() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let parts2: Vec<DcPart> = h_one_part(h_mpart(h_img()));
+    h_line(dc_s("enc_sys.1"), h_show_res(dc_encode_system_one(
+        dc_s("p"), dc_s("r"), dc_s("root"),
+        dc_opt_json_none(), dc_opt_json_none(), &parts2, &questions)));
+}
+
+fn h_enc_sys_2() -> void {
+    let parts3: Vec<DcPart> = h_one_part(h_mpart(h_aud()));
+    let badq: Vec<JsonT> = h_items("[{\"name\":\"x\",\"type\":\"bogus\"}]");
+    h_line(dc_s("enc_sys.badq"), h_show_res(dc_encode_system_one(
+        dc_s("p"), dc_s("r"), dc_s("assets"),
+        dc_opt_json_none(), dc_opt_json_none(), &parts3, &badq)));
+}
+
+fn h_enc_sys() -> void {
+    h_enc_sys_0();
+    h_enc_sys_1();
+    h_enc_sys_2();
+}
+
+fn h_to_answer_case(i: i64, q: string, a: string) -> void {
+    let question: JsonT = h_j(q);
+    let answer: JsonT = h_j(a);
+    h_line(dc_cat(dc_s("to_answer."), dc_int_str(i)),
+        h_show_json(dc_to_answer(&question, &answer)));
+}
+
+fn h_to_answers() -> void {
+    h_to_answer_case(0, "{\"name\":\"p\",\"type\":\"predicate\"}",
+        "{\"type\":\"refusal\",\"message\":\"no\"}");
+    h_to_answer_case(1, "{\"name\":\"p\",\"type\":\"predicate\"}",
+        "{\"type\":\"refusal\"}");
+    h_to_answer_case(2, "{\"name\":\"p\",\"type\":\"predicate\"}",
+        "{\"type\":\"noul\",\"noul\":0.75}");
+    h_to_answer_case(3, "{\"name\":\"p\",\"type\":\"predicate\"}",
+        "{\"type\":\"noul\"}");
+    h_to_answer_case(4,
+        "{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\"},{\"value\":true}]}",
+        "{\"type\":\"choice\",\"choice\":\"b\",\"confidence\":0.9,\"probabilities\":{\"true\":0.1,\"a\":0.2,\"b\":0.7}}");
+    h_to_answer_case(5,
+        "{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"}]}",
+        "{\"type\":\"choice\",\"choice\":\"zz\",\"probabilities\":{\"zz\":0.5,\"a\":0.5,\"mm\":0.1}}");
+    h_to_answer_case(6,
+        "{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":1},{\"value\":\"a\"}]}",
+        "{\"type\":\"choice\",\"choice\":\"\",\"probabilities\":{\"\":0.3,\"a\":0.7}}");
+    h_to_answer_case(7,
+        "{\"name\":\"c\",\"type\":\"choice\",\"choices\":[{\"value\":\"a\"}]}",
+        "{\"type\":\"choice\"}");
+    h_to_answer_case(8,
+        "{\"name\":\"s\",\"type\":\"score\",\"levels\":[{\"label\":\"lo\"},{\"label\":\"mid\"},{\"label\":\"hi\"}]}",
+        "{\"type\":\"score\",\"score\":1.2,\"confidence\":0.8,\"probabilities\":{\"2\":0.2,\"0\":0.5,\"1\":0.3}}");
+    h_to_answer_case(9,
+        "{\"name\":\"s\",\"type\":\"score\",\"levels\":[{\"label\":\"lo\"},{}]}",
+        "{\"type\":\"score\",\"score\":0,\"probabilities\":{\"1\":0.4,\"10\":0.1,\"-1\":0.2,\"x\":0.3,\"1.9\":0.05,\"1e2\":0.01}}");
+    h_to_answer_case(10, "{\"name\":\"s\",\"type\":\"score\",\"levels\":[]}",
+        "{\"type\":\"other\",\"score\":3,\"probabilities\":{\"0\":1}}");
+    h_to_answer_case(11,
+        "{\"name\":\"s\",\"type\":\"score\",\"levels\":[{\"label\":\"lo\"}]}",
+        "{}");
+    h_to_answer_case(12, "{}", "{\"type\":\"noul\",\"noul\":1}");
+}
+
+fn h_total_case(i: i64, a: DcOptF, b: DcOptF, c: DcOptF) -> void {
+    let r: DcOptF = dc_total_tokens(a, b, c);
+    let shown: Str = dc_s("none");
+    if r.has { shown = dc_string_of_float(dc_optf_value(r)); };
+    h_line(dc_cat(dc_s("total."), dc_int_str(i)), shown);
+}
+
+fn h_totals() -> void {
+    h_total_case(0, dc_optf_some(1.0), dc_optf_some(2.0), dc_optf_none());
+    h_total_case(1, dc_optf_some(1.0), dc_optf_none(), dc_optf_none());
+    h_total_case(2, dc_optf_none(), dc_optf_some(2.0), dc_optf_none());
+    h_total_case(3, dc_optf_none(), dc_optf_none(), dc_optf_none());
+    h_total_case(4, dc_optf_some(1.0), dc_optf_some(2.0), dc_optf_some(9.0));
+    h_total_case(5, dc_optf_none(), dc_optf_none(), dc_optf_some(0.0));
+    h_total_case(6, dc_optf_some(0.1), dc_optf_some(0.2), dc_optf_none());
+}
+
+fn h_sys_data() -> JsonT {
+    return h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6},\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.9,\"probabilities\":{\"a\":0.9,\"true\":0.1}},\"s\":{\"type\":\"score\",\"score\":1,\"confidence\":0.8,\"probabilities\":{\"0\":0.2,\"1\":0.8}}},\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":999,\"cost\":0.0125},\"model\":\"m1\",\"id\":\"resp1\",\"provider\":\"prov\",\"provider_metadata\":{\"meta\":{\"extra\":1,\"model\":\"inner\"}}}");
+}
+
+fn h_dec_sys_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let data: JsonT = h_sys_data();
+    h_line(dc_s("dec_sys.0"), h_show_resp(
+        dc_decode_system_one(dc_s("meta"), &questions, &data)));
+}
+
+fn h_dec_sys_1() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d1: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":1}}}");
+    h_line(dc_s("dec_sys.1"), h_show_resp(
+        dc_decode_system_one(dc_s("meta"), &questions, &d1)));
+}
+
+fn h_dec_sys_2() -> void {
+    let dupq: Vec<JsonT> = h_items(
+        "[{\"name\":\"a\",\"type\":\"predicate\"},{\"name\":\"a\",\"type\":\"predicate\"}]");
+    let d2: JsonT = h_j("{\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.1},\"b\":{\"type\":\"noul\",\"noul\":0.2}}}");
+    h_line(dc_s("dec_sys.2"), h_show_resp(
+        dc_decode_system_one(dc_s("meta"), &dupq, &d2)));
+}
+
+fn h_dec_sys_3() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d3: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"refusal\"},\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":{\"a\":1,\"true\":0}},\"s\":{\"type\":\"score\",\"score\":0,\"probabilities\":{\"0\":1,\"1\":0}}},\"usage\":{\"input_tokens\":3}}");
+    h_line(dc_s("dec_sys.3"), h_show_resp(
+        dc_decode_system_one(dc_s("meta"), &questions, &d3)));
+}
+
+fn h_dec_sys_4() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d4: JsonT = h_j("{\"answers\":[]}");
+    h_line(dc_s("dec_sys.4"), h_show_resp(
+        dc_decode_system_one(dc_s("meta"), &questions, &d4)));
+}
+
+fn h_dec_sys_5() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d5: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0},\"c\":{\"type\":\"choice\",\"choice\":true,\"probabilities\":{\"a\":0,\"true\":1}},\"s\":{\"type\":\"score\",\"score\":1,\"probabilities\":{\"0\":0,\"1\":1}}},\"provider_metadata\":{\"meta\":{\"x\":1}}}");
+    h_line(dc_s("dec_sys.5"), h_show_resp(
+        dc_decode_system_one(dc_s("other"), &questions, &d5)));
+}
+
+fn h_dec_sys() -> void {
+    h_dec_sys_0();
+    h_dec_sys_1();
+    h_dec_sys_2();
+    h_dec_sys_3();
+    h_dec_sys_4();
+    h_dec_sys_5();
+}
+
+fn h_openai_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let parts: Vec<DcPart> = Vec::new();
+    h_push_part(&parts, h_text("hello"));
+    h_push_part(&parts, dc_part_json(h_j("{\"k\":1}")));
+    h_push_part(&parts, dc_part_json(h_j("[{\"a\":1},{\"b\":2}]")));
+    h_push_part(&parts, dc_part_json(h_j("[]")));
+    h_push_part(&parts, dc_part_json(h_j("[1,2]")));
+    h_push_part(&parts, dc_part_json(h_j("\"str\"")));
+    h_push_part(&parts, dc_part_json(h_j("42")));
+    h_push_part(&parts, dc_part_json(h_j("null")));
+    h_push_part(&parts, h_mpart(h_img()));
+    h_push_part(&parts, h_mpart(h_img_url()));
+    let native_fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&native_fields, "promptCacheKey", dc_jstr_lit("k1"));
+    dc_push_field_lit(&native_fields, "safetyIdentifier", dc_jstr_lit("s1"));
+    dc_push_field_lit(&native_fields, "other", JsonT::JNumber(dc_s("1")));
+    dc_push_field_lit(&native_fields, "promptCacheKey", dc_jstr_lit("dup"));
+    h_line(dc_s("enc_oai.0"), h_show_res(dc_encode_openai(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(dc_obj(native_fields)),
+        dc_opt_json_some(h_j("{\"other\":2,\"extra\":3}")),
+        &parts, &questions)));
+}
+
+fn h_openai_1() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let aud_parts: Vec<DcPart> = h_one_part(h_mpart(h_aud()));
+    h_line(dc_s("enc_oai.audio"), h_show_res(dc_encode_openai(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &aud_parts, &questions)));
+}
+
+fn h_openai_2() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let ref_parts: Vec<DcPart> = h_one_part(h_mpart(h_img_ref()));
+    h_line(dc_s("enc_oai.imgref"), h_show_res(dc_encode_openai(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &ref_parts, &questions)));
+}
+
+fn h_openai_3() -> void {
+    let text_parts: Vec<DcPart> = h_one_part(h_text("x"));
+    let oq: Vec<JsonT> = h_items("[{\"name\":\"c\",\"type\":\"choice\",\"instructions\":\"I\",\"choices\":[{\"value\":\"a\"},{\"value\":\"b\",\"description\":\"B\"},\"raw\"]},{\"name\":\"p\",\"type\":\"predicate\",\"instructions\":\"I\",\"extra\":1,\"criteria\":{\"true\":\"yes\",\"false\":\"no\"}},{\"name\":\"p2\",\"type\":\"predicate\",\"instructions\":\"I\",\"criteria\":{\"false\":\"only false\"}},{\"name\":\"p3\",\"type\":\"predicate\",\"instructions\":\"I\",\"criteria\":{\"true\":5}},{\"name\":\"s\",\"type\":\"score\",\"levels\":[{\"label\":\"lo\"}]},{\"name\":\"u\",\"type\":\"bogus\",\"keep\":true}]");
+    h_line(dc_s("enc_oai.q"), h_show_res(dc_encode_openai(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &text_parts, &oq)));
+}
+
+fn h_openai_4() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let text_parts: Vec<DcPart> = h_one_part(h_text("x"));
+    h_line(dc_s("enc_oai.native_nonobj"), h_show_res(dc_encode_openai(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(h_j("[1]")), dc_opt_json_none(),
+        &text_parts, &questions)));
+}
+
+fn h_openai_5() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d0: JsonT = h_j("{\"answers\":[{\"name\":\"s\",\"type\":\"score\",\"score\":1,\"probabilities\":[{\"value\":0,\"probability\":0.2},{\"value\":1,\"probability\":0.8}]},{\"name\":\"p\",\"type\":\"predicate\",\"probability\":0.6},{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[{\"value\":\"a\",\"probability\":0.9},{\"value\":true,\"probability\":0.1}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"model\":\"m1\"}");
+    h_line(dc_s("dec_oai.0"), h_show_resp(
+        dc_decode_openai(dc_s("meta"), &questions, &d0)));
+}
+
+fn h_openai_6() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d1: JsonT = h_j("{\"answers\":[{\"name\":\"p\",\"type\":\"refusal\",\"message\":\"no\"},{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[]}],\"usage\":{\"input_tokens\":1,\"total_tokens\":7}}");
+    h_line(dc_s("dec_oai.1"), h_show_resp(
+        dc_decode_openai(dc_s("meta"), &questions, &d1)));
+}
+
+fn h_openai_7() -> void {
+    let q2: Vec<JsonT> = h_items(
+        "[{\"type\":\"predicate\"},{\"name\":\"x\",\"type\":\"predicate\"}]");
+    let d2: JsonT = h_j("{\"answers\":[{\"type\":\"predicate\",\"probability\":0.5},{\"name\":\"x\",\"type\":\"refusal\"}]}");
+    h_line(dc_s("dec_oai.2"), h_show_resp(
+        dc_decode_openai(dc_s("meta"), &q2, &d2)));
+}
+
+fn h_openai_8() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d3: JsonT = h_j("{}");
+    h_line(dc_s("dec_oai.3"), h_show_resp(
+        dc_decode_openai(dc_s("meta"), &questions, &d3)));
+}
+
+fn h_openai_9() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d4: JsonT = h_j("{\"answers\":[{\"type\":\"refusal\"}]}");
+    h_line(dc_s("dec_oai.4"), h_show_resp(
+        dc_decode_openai(dc_s("meta"), &questions, &d4)));
+}
+
+fn h_openai() -> void {
+    h_openai_0();
+    h_openai_1();
+    h_openai_2();
+    h_openai_3();
+    h_openai_4();
+    h_openai_5();
+    h_openai_6();
+    h_openai_7();
+    h_openai_8();
+    h_openai_9();
+}
+
+fn h_google_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let parts: Vec<DcPart> = Vec::new();
+    h_push_part(&parts, h_text("one"));
+    h_push_part(&parts, dc_part_json(h_j("{\"k\":1}")));
+    h_push_part(&parts, h_text("two"));
+    h_push_part(&parts, h_mpart(h_img()));
+    h_push_part(&parts, h_text("three"));
+    h_push_part(&parts, h_mpart(h_media("audio", "Audio/MP3", h_some("AA"), h_none(), h_none(), h_none())));
+    h_push_part(&parts, h_mpart(h_vid()));
+    h_push_part(&parts, h_mpart(h_fil()));
+    h_push_part(&parts, h_mpart(h_media("video", "video/mp4", h_none(), h_some("HTTPS://x.test/v.mp4"), h_none(), h_none())));
+    h_push_part(&parts, h_mpart(h_media("image", "image/png", h_none(), h_none(), h_some("google"), h_some("files/abc"))));
+    h_line(dc_s("enc_goog.0"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(h_j("{\"mediaResolution\":\"high\",\"temperature\":1}")),
+        dc_opt_json_none(), &parts, &questions)));
+}
+
+fn h_google_1() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let ultra_parts: Vec<DcPart> = Vec::new();
+    h_push_part(&ultra_parts, h_mpart(h_img()));
+    h_push_part(&ultra_parts, h_mpart(h_vid()));
+    h_push_part(&ultra_parts, h_mpart(h_aud()));
+    h_line(dc_s("enc_goog.ultra"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(h_j("{\"mediaResolution\":\"ultra_high\"}")),
+        dc_opt_json_none(), &ultra_parts, &questions)));
+}
+
+fn h_google_2() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let pdf_parts: Vec<DcPart> = h_one_part(h_mpart(
+        h_media("file", "Application/PDF", h_some("AA"), h_none(),
+            h_none(), h_none())));
+    h_line(dc_s("enc_goog.pdf_upper"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &pdf_parts, &questions)));
+}
+
+fn h_google_3() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let bad_parts: Vec<DcPart> = h_one_part(h_mpart(
+        h_media("file", "text/plain", h_some("AA"), h_none(),
+            h_none(), h_none())));
+    h_line(dc_s("enc_goog.badkind"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &bad_parts, &questions)));
+}
+
+fn h_google_4() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let http_parts: Vec<DcPart> = h_one_part(h_mpart(
+        h_media("image", "image/png", h_none(),
+            h_some("http://x.test/a.png"), h_none(), h_none())));
+    h_line(dc_s("enc_goog.http"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &http_parts, &questions)));
+}
+
+fn h_google_5() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let ref_parts: Vec<DcPart> = h_one_part(h_mpart(
+        h_media("image", "image/png", h_none(), h_none(),
+            h_some("other"), h_some("x"))));
+    h_line(dc_s("enc_goog.refother"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &ref_parts, &questions)));
+}
+
+fn h_google_6() -> void {
+    let text_parts: Vec<DcPart> = h_one_part(h_text("x"));
+    let gq: Vec<JsonT> = h_items("[{\"name\":\"p\",\"type\":\"predicate\",\"instructions\":\"I\",\"criteria\":{\"true\":\"yes\",\"false\":\"no\"}},{\"name\":\"p2\",\"type\":\"predicate\",\"instructions\":\"J\"},{\"name\":\"c\",\"type\":\"choice\",\"instructions\":\"K\",\"choices\":[{\"value\":\"a\",\"description\":\"A\"}]}]");
+    h_line(dc_s("enc_goog.q"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(h_j("[1]")),
+        dc_opt_json_some(h_j("{\"z\":1}")), &text_parts, &gq)));
+}
+
+fn h_google_7() -> void {
+    let bad_parts: Vec<DcPart> = h_one_part(h_mpart(h_media("file", "text/plain", h_some("AA"), h_none(), h_none(), h_none())));
+    let badq: Vec<JsonT> = h_items("[{\"name\":\"x\",\"type\":\"bogus\"}]");
+    h_line(dc_s("enc_goog.part_first"), h_show_res(dc_encode_google(
+        dc_s("p"), dc_s("r"), dc_s("m"), dc_opt_json_none(),
+        dc_opt_json_none(), &bad_parts, &badq)));
+}
+
+fn h_google_8() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d0: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6},\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":{\"a\":0.9,\"true\":0.1}},\"s\":{\"type\":\"score\",\"score\":1,\"probabilities\":{\"0\":0.2,\"1\":0.8}}},\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":5,\"total_tokens\":20}}");
+    h_line(dc_s("dec_goog.0"), h_show_resp(
+        dc_decode_google(dc_s("meta"), &questions, &d0)));
+}
+
+fn h_google_9() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d1: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6}}}");
+    h_line(dc_s("dec_goog.1"), h_show_resp(
+        dc_decode_google(dc_s("meta"), &questions, &d1)));
+}
+
+fn h_google_10() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d2: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6},\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":{\"a\":1,\"true\":0}},\"s\":{\"type\":\"score\",\"score\":0,\"probabilities\":{\"0\":1,\"1\":0}}}}");
+    h_line(dc_s("dec_goog.2"), h_show_resp(
+        dc_decode_google(dc_s("meta"), &questions, &d2)));
+}
+
+fn h_google() -> void {
+    h_google_0();
+    h_google_1();
+    h_google_2();
+    h_google_3();
+    h_google_4();
+    h_google_5();
+    h_google_6();
+    h_google_7();
+    h_google_8();
+    h_google_9();
+    h_google_10();
+}
+
+fn h_cloudflare_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let parts: Vec<DcPart> = Vec::new();
+    h_push_part(&parts, h_text("hi"));
+    h_push_part(&parts, h_mpart(h_img()));
+    h_line(dc_s("enc_cf.0"), h_show_res(dc_encode_cloudflare(
+        dc_s("p"), dc_s("r"), dc_s("m"),
+        dc_opt_json_some(h_j("{\"x\":1}")), dc_opt_json_none(),
+        &parts, &questions)));
+}
+
+fn h_cloudflare_1() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let wrap1: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&wrap1, "result", h_sys_data());
+    let d0: JsonT = dc_obj(wrap1);
+    h_line(dc_s("dec_cf.0"), h_show_resp(
+        dc_decode_cloudflare(dc_s("meta"), &questions, &d0)));
+}
+
+fn h_cloudflare_2() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let inner: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&inner, "result", h_sys_data());
+    let wrap2: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&wrap2, "result", dc_obj(inner));
+    let d1: JsonT = dc_obj(wrap2);
+    h_line(dc_s("dec_cf.1"), h_show_resp(
+        dc_decode_cloudflare(dc_s("meta"), &questions, &d1)));
+}
+
+fn h_cloudflare_3() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d2: JsonT = h_j("{}");
+    h_line(dc_s("dec_cf.2"), h_show_resp(
+        dc_decode_cloudflare(dc_s("meta"), &questions, &d2)));
+}
+
+fn h_cloudflare_4() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d3: JsonT = h_j("{\"result\":{\"answers\":{}}}");
+    h_line(dc_s("dec_cf.3"), h_show_resp(
+        dc_decode_cloudflare(dc_s("meta"), &questions, &d3)));
+}
+
+fn h_cloudflare_5() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let d4: JsonT = h_j("{\"result\":42}");
+    h_line(dc_s("dec_cf.4"), h_show_resp(
+        dc_decode_cloudflare(dc_s("meta"), &questions, &d4)));
+}
+
+fn h_cloudflare() -> void {
+    h_cloudflare_0();
+    h_cloudflare_1();
+    h_cloudflare_2();
+    h_cloudflare_3();
+    h_cloudflare_4();
+    h_cloudflare_5();
+}
+
+fn h_model(provider: string, api: string) -> DcModel {
+    return dc_model_new(dc_s(provider), dc_s(api), dc_s("mid"),
+        dc_s("https://api.test/v1///"), dc_s("meta"), h_none());
+}
+
+fn h_gen(label: string, transport: DcTransport, model: DcModel, native: DcOptJson, http_body: DcOptJson, query: &Vec<DcQueryPair>, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> void {
+    let label_str: Str = dc_s(label);
+    let out: DcGenerateOut = dc_generate_out_empty();
+    dc_generate(transport, model, native, http_body, query, parts,
+        questions, &out);
+    if !out.sent {
+        h_line(dc_cat(label_str, dc_s(".sent")), dc_s("none"));
+    } else {
+        h_line(dc_cat(label_str, dc_s(".url")), out.url);
+        h_line(dc_cat(label_str, dc_s(".body")), h_show_json(out.body));
+    };
+    let shown: Str = dc_s("");
+    if out.ok {
+        shown = h_show_resp(Ok(out.response));
+    } else {
+        shown = h_show_err(out.error);
+    };
+    h_line(label_str, shown);
+}
+
+fn h_no_query() -> Vec<DcQueryPair> {
+    let v: Vec<DcQueryPair> = Vec::new();
+    return v;
+}
+
+fn h_generate_0() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi_img: Vec<DcPart> = Vec::new();
+    h_push_part(&hi_img, h_text("hi"));
+    h_push_part(&hi_img, h_mpart(h_img()));
+    h_gen("gen.sys", dc_transport_ok(h_sys_data()),
+        h_model("openrouter", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi_img, &questions);
+}
+
+fn h_generate_1() -> void {
+    let hi_img: Vec<DcPart> = Vec::new();
+    h_push_part(&hi_img, h_text("hi"));
+    h_push_part(&hi_img, h_mpart(h_img()));
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    h_gen("gen.sys.assets", dc_transport_ok(h_sys_data()),
+        h_model("someone", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi_img, &questions);
+}
+
+fn h_generate_2() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi_fil: Vec<DcPart> = Vec::new();
+    h_push_part(&hi_fil, h_text("hi"));
+    h_push_part(&hi_fil, dc_part_media(h_fil(), h_some("f")));
+    h_gen("gen.sys.baseten", dc_transport_ok(h_sys_data()),
+        h_model("baseten", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi_fil, &questions);
+}
+
+fn h_generate_3() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi_aud: Vec<DcPart> = Vec::new();
+    h_push_part(&hi_aud, h_text("hi"));
+    h_push_part(&hi_aud, h_mpart(h_aud()));
+    h_gen("gen.sys.root", dc_transport_ok(h_sys_data()),
+        h_model("openai-compatible", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi_aud, &questions);
+}
+
+fn h_generate_4() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let explicit: DcModel = dc_model_new(dc_s("openrouter"),
+        dc_s("system-one"), dc_s("mid"), dc_s("https://api.test/v1///"),
+        dc_s("meta"), h_some("assets"));
+    let img_only: Vec<DcPart> = h_one_part(h_mpart(h_img()));
+    h_gen("gen.sys.explicit", dc_transport_ok(h_sys_data()), explicit,
+        dc_opt_json_none(), dc_opt_json_none(), &no_query, &img_only,
+        &questions);
+}
+
+fn h_generate_5() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let oai_data: JsonT = h_j("{\"answers\":[{\"name\":\"p\",\"type\":\"predicate\",\"probability\":0.6},{\"name\":\"c\",\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":[{\"value\":\"a\",\"probability\":0.9},{\"value\":true,\"probability\":0.1}]},{\"name\":\"s\",\"type\":\"score\",\"score\":1,\"probabilities\":[{\"value\":0,\"probability\":0.2},{\"value\":1,\"probability\":0.8}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":4},\"model\":\"m\"}");
+    h_gen("gen.oai", dc_transport_ok(oai_data),
+        h_model("openai", "openai-decisions"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_6() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let goog_data: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6},\"c\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":{\"a\":0.9,\"true\":0.1}},\"s\":{\"type\":\"score\",\"score\":1,\"probabilities\":{\"0\":0.2,\"1\":0.8}}}}");
+    h_gen("gen.goog", dc_transport_ok(goog_data),
+        h_model("google", "google-decisions"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_7() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let cf_wrap: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&cf_wrap, "result", h_sys_data());
+    h_gen("gen.cf", dc_transport_ok(dc_obj(cf_wrap)),
+        h_model("cloudflare", "cloudflare-run-decisions"),
+        dc_opt_json_none(), dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_8() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let query_model: DcModel = dc_model_new(dc_s("openrouter"),
+        dc_s("system-one"), dc_s("mid"),
+        dc_s("https://api.test/v1?keep=1&x=old&empty="), dc_s("meta"),
+        h_none());
+    let query: Vec<DcQueryPair> = Vec::new();
+    query.push(dc_query_pair(dc_s("x"), dc_s("new val")));
+    query.push(dc_query_pair(dc_s("y"), dc_s("a+b&c")));
+    query.push(dc_query_pair(dc_s("keep"), dc_s("2")));
+    h_gen("gen.query", dc_transport_ok(h_sys_data()), query_model,
+        dc_opt_json_none(), dc_opt_json_none(), &query, &hi, &questions);
+}
+
+fn h_generate_9() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let cafe: Vec<u8> = Vec::new();
+    cafe.push(99);
+    cafe.push(97);
+    cafe.push(102);
+    cafe.push(195);
+    cafe.push(169);
+    let query2: Vec<DcQueryPair> = Vec::new();
+    query2.push(dc_query_pair(dc_s("q"), str_from_vec(cafe)));
+    h_gen("gen.query2", dc_transport_ok(h_sys_data()),
+        h_model("openrouter", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &query2, &hi, &questions);
+}
+
+fn h_generate_10() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    h_gen("gen.unknown", dc_transport_ok(h_sys_data()),
+        h_model("p", "bogus-api"), dc_opt_json_none(), dc_opt_json_none(),
+        &no_query, &hi, &questions);
+}
+
+fn h_generate_11() -> void {
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let empty_q: Vec<JsonT> = Vec::new();
+    h_gen("gen.emptyq", dc_transport_ok(h_sys_data()),
+        h_model("p", "system-one"), dc_opt_json_none(), dc_opt_json_none(),
+        &no_query, &hi, &empty_q);
+}
+
+fn h_generate_12() -> void {
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let dup_q: Vec<JsonT> = h_items(
+        "[{\"name\":\"a\",\"type\":\"predicate\"},{\"name\":\"a\",\"type\":\"predicate\"}]");
+    h_gen("gen.dupq", dc_transport_ok(h_sys_data()),
+        h_model("p", "system-one"), dc_opt_json_none(), dc_opt_json_none(),
+        &no_query, &hi, &dup_q);
+}
+
+fn h_generate_13() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let aud_only: Vec<DcPart> = h_one_part(h_mpart(h_aud()));
+    h_gen("gen.encerr", dc_transport_ok(h_sys_data()),
+        h_model("someone", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &aud_only, &questions);
+}
+
+fn h_generate_14() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    h_gen("gen.senderr",
+        dc_transport_err(DcError { tag: dc_s("Transport"),
+            message: dc_s("boom") }),
+        h_model("openrouter", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_15() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    h_gen("gen.decoderr", dc_transport_ok(h_j("{\"answers\":{}}")),
+        h_model("openrouter", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_16() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    let mismatch: JsonT = h_j("{\"answers\":{\"p\":{\"type\":\"noul\",\"noul\":0.6},\"c\":{\"type\":\"choice\",\"choice\":\"zz\",\"probabilities\":{\"a\":0.9,\"true\":0.1}},\"s\":{\"type\":\"score\",\"score\":1,\"probabilities\":{\"0\":0.2,\"1\":0.8}}}}");
+    h_gen("gen.mismatch", dc_transport_ok(mismatch),
+        h_model("openrouter", "system-one"), dc_opt_json_none(),
+        dc_opt_json_none(), &no_query, &hi, &questions);
+}
+
+fn h_generate_17() -> void {
+    let questions: Vec<JsonT> = h_questions1();
+    let no_query: Vec<DcQueryPair> = h_no_query();
+    let hi: Vec<DcPart> = h_one_part(h_text("hi"));
+    h_gen("gen.native", dc_transport_ok(h_sys_data()),
+        h_model("openrouter", "system-one"),
+        dc_opt_json_some(h_j("{\"temperature\":0.2}")),
+        dc_opt_json_some(h_j("{\"temperature\":0.9,\"trace\":\"t1\"}")),
+        &no_query, &hi, &questions);
+}
+
+fn h_generate() -> void {
+    h_generate_0();
+    h_generate_1();
+    h_generate_2();
+    h_generate_3();
+    h_generate_4();
+    h_generate_5();
+    h_generate_6();
+    h_generate_7();
+    h_generate_8();
+    h_generate_9();
+    h_generate_10();
+    h_generate_11();
+    h_generate_12();
+    h_generate_13();
+    h_generate_14();
+    h_generate_15();
+    h_generate_16();
+    h_generate_17();
+}
+
+fn main() {
+    h_errors_paths();
+    h_fields();
+    h_num_bits();
+    h_merges();
+    h_validates();
+    h_matches();
+    h_jequals();
+    h_encqs();
+    h_plain_state();
+    h_state_items();
+    h_places();
+    h_enc_sys();
+    h_to_answers();
+    h_totals();
+    h_dec_sys();
+    h_openai();
+    h_google();
+    h_cloudflare();
+    h_generate();
+}

@@ -1,0 +1,2740 @@
+// decision: SLA port of lib/decision.ml (1096 lines).
+// Decision APIs from opencode packages/ai: pure body shaping
+// and answer mapping over Json.t for the system-one,
+// openai-decisions, google-decisions and
+// cloudflare-run-decisions protocols; transport is injected
+// by the caller, as in Embedding. Questions and answers keep
+// their wire Json shape.
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS G1); Json.t -> JsonT
+//     (json crate; Number keeps source text).
+//   - 'a option in aggregate position -> {has, value} structs
+//     (DcOptJson / DcOptStr / DcOptF; float carried as bits,
+//     GAPS G6/G143). Option<T> is kept for plain returns.
+//   - (string * Json.t) list -> Vec<JsonTField>, order and
+//     duplicate keys preserved exactly as the OCaml lists.
+//   - error record -> DcError; Result<_, error> ->
+//     Result<_, DcError>; unit result -> Result<i64, DcError>
+//     carrying 0.
+//   - Ai_core.trim_base_url / apply_query: the ai_request_
+//     transport crate's verbatim port of that Ai_core face
+//     (art_trim_base_url / art_apply_query).
+//   - float_of_string_opt -> generation crate's exact
+//     gn_float_of_string. Printf "%.0f" (integer-valued
+//     floats, exact big-decimal expansion) and OCaml
+//     string_of_float (%.12g + trailing dot, exact rounding
+//     via generation's gn_round_scaled_int) are local
+//     helpers; Json.equal / Json.to_string: json_t_to_string
+//     from the json crate, Json.equal mirrored locally
+//     (dc_json_equal) since the json crate has no equal face
+//     for JsonT yet.
+//   - generate's ~send callback (no first-class functions,
+//     GAPS G22): DcTransport carries the scripted outcome
+//     (Ok data or Error error) and dc_generate writes a
+//     caller-provided DcGenerateOut recording whether send
+//     was called and the exact url/body it was called with,
+//     plus the final result. A send whose reply depends on
+//     the url/body cannot be expressed in this face; the
+//     caller-visible sequencing (validate -> encode -> send
+//     -> decode -> answers_match, first error wins) is
+//     preserved.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../generation/src/generation.sla";
+@import "../../ai_request_transport/src/ai_request_transport.sla";
+
+// ---- small string helpers ----
+
+fn dc_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn dc_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn dc_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn dc_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn dc_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn dc_eq_lit(a: Str, b: string) -> bool {
+    return str_equal(a, dc_s(b));
+}
+
+fn dc_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn dc_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn dc_int_str(v: i64) -> Str {
+    if v == 0 { return dc_s("0"); };
+    if v == -9223372036854775807 - 1 {
+        return dc_s("-9223372036854775808");
+    };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn dc_bool_str(b: bool) -> Str {
+    if b { return dc_s("true"); };
+    return dc_s("false");
+}
+
+// String.lowercase_ascii.
+fn dc_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < dc_len(s) {
+        let b: i64 = dc_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.starts_with ~prefix.
+fn dc_starts_with(s: Str, prefix: Str) -> bool {
+    if dc_len(s) < dc_len(prefix) { return false; };
+    return str_equal(dc_sub(s, 0, dc_len(prefix)), prefix);
+}
+
+fn dc_mem_str(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// List.length (List.sort_uniq compare v): distinct count.
+fn dc_uniq_count(v: &Vec<Str>) -> i64 {
+    let seen: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        if !dc_mem_str(&seen, v[i]) { seen.push(v[i]); };
+        i = i + 1;
+    }
+    return len(seen);
+}
+
+// Printf %S: OCaml quoted string (String.escaped in quotes).
+fn dc_quote_s(s: Str) -> Str {
+    let out: Str = dc_s("\"");
+    let i: i64 = 0;
+    while i < dc_len(s) {
+        let b: i64 = dc_byte(s, i);
+        if b == 34 {
+            out = dc_cat(out, dc_s("\\\""));
+        } else if b == 92 {
+            out = dc_cat(out, dc_s("\\\\"));
+        } else if b == 10 {
+            out = dc_cat(out, dc_s("\\n"));
+        } else if b == 13 {
+            out = dc_cat(out, dc_s("\\r"));
+        } else if b == 9 {
+            out = dc_cat(out, dc_s("\\t"));
+        } else if b == 8 {
+            out = dc_cat(out, dc_s("\\b"));
+        } else if b >= 32 && b <= 126 {
+            out = dc_cat(out, dc_sub(s, i, 1));
+        } else {
+            let esc: Str = dc_s("\\");
+            esc = dc_cat(esc, dc_sub(dc_s("0123456789"), b / 100, 1));
+            esc = dc_cat(esc, dc_sub(dc_s("0123456789"), (b / 10) % 10, 1));
+            esc = dc_cat(esc, dc_sub(dc_s("0123456789"), b % 10, 1));
+            out = dc_cat(out, esc);
+        };
+        i = i + 1;
+    }
+    return dc_cat(out, dc_s("\""));
+}
+
+// ---- option carriers ----
+
+struct DcOptStr {
+    has: bool,
+    value: Str,
+}
+
+fn dc_opt_str_none() -> DcOptStr {
+    return DcOptStr { has: false, value: dc_s("") };
+}
+
+fn dc_opt_str_some(v: Str) -> DcOptStr {
+    return DcOptStr { has: true, value: v };
+}
+
+fn dc_opt_str_of(o: Option<Str>) -> DcOptStr {
+    return match o {
+        Some(v) => { dc_opt_str_some(v) },
+        None => { dc_opt_str_none() }
+    };
+}
+
+struct DcOptJson {
+    has: bool,
+    value: JsonT,
+}
+
+fn dc_opt_json_none() -> DcOptJson {
+    return DcOptJson { has: false, value: JsonT::JNull };
+}
+
+fn dc_opt_json_some(v: JsonT) -> DcOptJson {
+    return DcOptJson { has: true, value: v };
+}
+
+fn dc_opt_json_of(o: Option<JsonT>) -> DcOptJson {
+    return match o {
+        Some(v) => { dc_opt_json_some(v) },
+        None => { dc_opt_json_none() }
+    };
+}
+
+struct DcOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn dc_optf_none() -> DcOptF {
+    return DcOptF { has: false, bits: 0 };
+}
+
+fn dc_optf_some(f: f64) -> DcOptF {
+    return DcOptF { has: true, bits: f64_to_bits(f) };
+}
+
+fn dc_optf_value(o: DcOptF) -> f64 {
+    return f64_from_bits(o.bits);
+}
+
+// ---- float faces ----
+
+// OCaml float_of_string_opt, exact (generation crate).
+fn dc_float_of_string_opt(s: Str) -> DcOptF {
+    let p: GnParse = gn_float_of_string(s);
+    if p.ok { return DcOptF { has: true, bits: p.bits }; };
+    return dc_optf_none();
+}
+
+// Float.is_integer: finite and no fractional bits.
+fn dc_is_integer(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    if exp == 2047 { return false; };
+    if exp == 0 { return frac == 0; };
+    if exp >= 1075 { return true; };
+    if exp < 1023 { return false; };
+    let m: u64 = frac | 4503599627370496;
+    let shift: u64 = (1075 - exp) as u64;
+    return (m & ((1 << shift) - 1)) == 0;
+}
+
+// OCaml int_of_float (63-bit int): trunc toward zero, wrap
+// modulo 2^63 in range, 0 for NaN / infinities / |f| >= 2^63
+// (probed against OCaml 4.14.1; same shape as form_
+// elicitation's fe_int_of_float).
+fn dc_int_of_float(f: f64) -> i64 {
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    return (t << 1) >> 1;
+}
+
+struct DcDivMod {
+    q: Vec<u32>,
+    rem: i64,
+}
+
+// Divide a little-endian base-2^32 bignum by a small int.
+fn dc_big_divmod_small(v: &Vec<u32>, d: u64) -> DcDivMod {
+    let q_rev: Vec<u32> = Vec::new();
+    let rem: u64 = 0;
+    let i: i64 = len(v) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | (v[i] as u64);
+        q_rev.push((cur / d) as u32);
+        rem = cur % d;
+        i = i - 1;
+    }
+    let q: Vec<u32> = Vec::new();
+    let j: i64 = len(q_rev) - 1;
+    while j >= 0 {
+        q.push(q_rev[j]);
+        j = j - 1;
+    }
+    return DcDivMod { q: q, rem: rem as i64 };
+}
+
+fn dc_pad9(v: i64) -> Str {
+    let s: Str = dc_int_str(v);
+    let out: Str = dc_s("");
+    let i: i64 = dc_len(s);
+    while i < 9 {
+        out = dc_cat(out, dc_s("0"));
+        i = i + 1;
+    }
+    return dc_cat(out, s);
+}
+
+// Printf "%.0f" for an integer-valued finite float: exact
+// decimal expansion of m * 2^e (the only dc_num call shape).
+fn dc_format_f0(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = frac;
+    let e: i64 = -1074;
+    if exp != 0 {
+        m = frac | 4503599627370496;
+        e = exp - 1075;
+    };
+    if m == 0 {
+        if neg { return dc_s("-0"); };
+        return dc_s("0");
+    };
+    let big: Vec<u32> = bn_from_u64(m);
+    if e > 0 {
+        big = bn_shl(&big, e);
+    } else if e < 0 {
+        let shifted: u64 = 0;
+        if (0 - e) < 64 { shifted = m >> ((0 - e) as u64); };
+        big = bn_from_u64(shifted);
+    };
+    let groups: Vec<i64> = Vec::new();
+    while !bn_is_zero(&big) {
+        let dm: DcDivMod = dc_big_divmod_small(&big, 1000000000);
+        groups.push(dm.rem);
+        big = dm.q;
+    }
+    let out: Str = dc_s("");
+    if neg { out = dc_s("-"); };
+    let gi: i64 = len(groups) - 1;
+    while gi >= 0 {
+        if gi == len(groups) - 1 {
+            out = dc_cat(out, dc_int_str(groups[gi]));
+        } else {
+            out = dc_cat(out, dc_pad9(groups[gi]));
+        };
+        gi = gi - 1;
+    }
+    return out;
+}
+
+fn dc_digits12(v: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000000000;
+    let n: i64 = v;
+    let k: i64 = 0;
+    while k < 12 {
+        out.push((48 + n / div) as u8);
+        n = n % div;
+        div = div / 10;
+        k = k + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn dc_strip_zeros(s: Str) -> Str {
+    let n: i64 = dc_len(s);
+    while n > 1 && dc_byte(s, n - 1) == 48 { n = n - 1; }
+    return dc_sub(s, 0, n);
+}
+
+// %.12g body from 12 significant digits (first != '0') and
+// decimal exponent e10 (value = d.ddd * 10^e10), then the
+// string_of_float trailing dot for integer-looking fixed
+// forms. Scientific form never takes the dot (1e+20).
+fn dc_g12_body(sig: Str, e10: i64) -> Str {
+    if e10 < -4 || e10 >= 12 {
+        let out: Str = dc_sub(sig, 0, 1);
+        if dc_len(sig) > 1 {
+            out = dc_cat3(out, dc_s("."), dc_sub(sig, 1, dc_len(sig) - 1));
+        };
+        out = dc_cat(out, dc_s("e"));
+        let ax: i64 = e10;
+        if e10 < 0 {
+            out = dc_cat(out, dc_s("-"));
+            ax = 0 - e10;
+        } else {
+            out = dc_cat(out, dc_s("+"));
+        };
+        if ax < 10 { out = dc_cat(out, dc_s("0")); };
+        return dc_cat(out, dc_int_str(ax));
+    };
+    if e10 >= 0 {
+        let intpart: Str = dc_s("");
+        let i: i64 = 0;
+        while i <= e10 {
+            if i < dc_len(sig) {
+                intpart = dc_cat(intpart, dc_sub(sig, i, 1));
+            } else {
+                intpart = dc_cat(intpart, dc_s("0"));
+            };
+            i = i + 1;
+        }
+        let frac: Str = dc_s("");
+        if dc_len(sig) > e10 + 1 {
+            frac = dc_sub(sig, e10 + 1, dc_len(sig) - e10 - 1);
+            let n: i64 = dc_len(frac);
+            while n > 0 && dc_byte(frac, n - 1) == 48 { n = n - 1; }
+            frac = dc_sub(frac, 0, n);
+        };
+        if dc_len(frac) == 0 { return dc_cat(intpart, dc_s(".")); };
+        return dc_cat3(intpart, dc_s("."), frac);
+    };
+    let out: Str = dc_s("0.");
+    let zeros: i64 = 0 - e10 - 1;
+    let zi: i64 = 0;
+    while zi < zeros {
+        out = dc_cat(out, dc_s("0"));
+        zi = zi + 1;
+    }
+    return dc_cat(out, sig);
+}
+
+// OCaml string_of_float: %.12g with trailing dot, exact
+// half-even rounding of the binary value to 12 significant
+// decimal digits (generation's gn_round_scaled_int).
+fn dc_string_of_float(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    if exp == 2047 {
+        if frac != 0 {
+            if neg { return dc_s("-nan"); };
+            return dc_s("nan");
+        };
+        if neg { return dc_s("-inf"); };
+        return dc_s("inf");
+    };
+    if exp == 0 && frac == 0 {
+        if neg { return dc_s("-0."); };
+        return dc_s("0.");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: GnParts = gn_f64_parts(a);
+    let m: i64 = gn_round_scaled_int(parts.m, parts.e, 11 - e10);
+    if m >= 1000000000000 {
+        m = 100000000000;
+        e10 = e10 + 1;
+    } else if m < 100000000000 {
+        e10 = e10 - 1;
+        m = gn_round_scaled_int(parts.m, parts.e, 11 - e10);
+        if m >= 1000000000000 {
+            m = 100000000000;
+            e10 = e10 + 1;
+        };
+    };
+    let sig: Str = dc_strip_zeros(dc_digits12(m));
+    let body: Str = dc_g12_body(sig, e10);
+    if neg { return dc_cat(dc_s("-"), body); };
+    return body;
+}
+
+// ---- public types (decision.ml type declarations) ----
+
+struct DcError {
+    tag: Str,
+    message: Str,
+}
+
+fn dc_error_empty() -> DcError {
+    return DcError { tag: dc_s(""), message: dc_s("") };
+}
+
+fn dc_invalid_request(message: Str) -> DcError {
+    return DcError { tag: dc_s("InvalidRequest"), message: message };
+}
+
+fn dc_invalid_output(message: Str) -> DcError {
+    return DcError { tag: dc_s("InvalidOutput"), message: message };
+}
+
+fn dc_unsupported(provider: Str, route: Str, message: Str) -> DcError {
+    let msg: Str = dc_cat3(provider, dc_s("/"), route);
+    msg = dc_cat3(msg, dc_s(": "), message);
+    return DcError { tag: dc_s("Unsupported"), message: msg };
+}
+
+struct DcMedia {
+    kind: Str,
+    media_type: Str,
+    base64: DcOptStr,
+    url: DcOptStr,
+    ref_provider: DcOptStr,
+    ref_id: DcOptStr,
+}
+
+fn dc_media_new(kind: Str, media_type: Str, base64: DcOptStr, url: DcOptStr, ref_provider: DcOptStr, ref_id: DcOptStr) -> DcMedia {
+    return DcMedia {
+        kind: kind, media_type: media_type, base64: base64,
+        url: url, ref_provider: ref_provider, ref_id: ref_id,
+    };
+}
+
+struct DcMediaPart {
+    media: DcMedia,
+    filename: DcOptStr,
+}
+
+enum DcPart {
+    DcText(Str),
+    DcJsonPart(JsonT),
+    DcMediaPart(DcMediaPart),
+}
+
+fn dc_part_text(t: Str) -> DcPart {
+    return DcPart::DcText(t);
+}
+
+fn dc_part_json(v: JsonT) -> DcPart {
+    return DcPart::DcJsonPart(v);
+}
+
+fn dc_part_media(media: DcMedia, filename: DcOptStr) -> DcPart {
+    return DcPart::DcMediaPart(DcMediaPart { media: media, filename: filename });
+}
+
+struct DcModel {
+    provider: Str,
+    api: Str,
+    model_id: Str,
+    base_url: Str,
+    metadata_key: Str,
+    media_input: DcOptStr,
+}
+
+fn dc_model_new(provider: Str, api: Str, model_id: Str, base_url: Str, metadata_key: Str, media_input: DcOptStr) -> DcModel {
+    return DcModel {
+        provider: provider, api: api, model_id: model_id,
+        base_url: base_url, metadata_key: metadata_key,
+        media_input: media_input,
+    };
+}
+
+struct DcResponse {
+    answers: Vec<JsonT>,
+    usage: DcOptJson,
+    native: DcOptJson,
+}
+
+fn dc_response_empty() -> DcResponse {
+    return DcResponse {
+        answers: Vec::new(), usage: dc_opt_json_none(),
+        native: dc_opt_json_none(),
+    };
+}
+
+// ---- Json.t helpers (decision.ml field/str_field/num_field,
+// obj/str/num/opt_field; Json.equal mirrored locally) ----
+
+fn dc_clone(j: &JsonT) -> JsonT {
+    return json_t_clone(j);
+}
+
+fn dc_field(name: Str, json: &JsonT) -> Option<JsonT> {
+    return json_find(name, json);
+}
+
+fn dc_field_lit(name: string, json: &JsonT) -> Option<JsonT> {
+    return json_find(dc_s(name), json);
+}
+
+fn dc_str_field(name: Str, json: &JsonT) -> Option<Str> {
+    let v: Option<JsonT> = dc_field(name, json);
+    return match v {
+        Some(j) => { json_as_string(&j) },
+        None => { None }
+    };
+}
+
+fn dc_str_field_lit(name: string, json: &JsonT) -> Option<Str> {
+    return dc_str_field(dc_s(name), json);
+}
+
+fn dc_str_field_or(name: string, json: &JsonT, default: string) -> Str {
+    let v: Option<Str> = dc_str_field_lit(name, json);
+    return match v {
+        Some(s) => { s },
+        None => { dc_s(default) }
+    };
+}
+
+// Option<Str> equality (OCaml str_field a = str_field b).
+fn dc_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { str_equal(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(y) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn dc_opt_str_is(o: Option<Str>, lit: string) -> bool {
+    return match o {
+        Some(s) => { dc_eq_lit(s, lit) },
+        None => { false }
+    };
+}
+
+// 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object.
+fn dc_json_kind(j: &JsonT) -> i64 {
+    return match j {
+        JsonT::JNull => { 0 },
+        JsonT::JBool(b) => { 1 },
+        JsonT::JNumber(s) => { 2 },
+        JsonT::JString(s) => { 3 },
+        JsonT::JArray(items) => { 4 },
+        JsonT::JObject(fields) => { 5 }
+    };
+}
+
+fn dc_json_bool(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn dc_json_raw(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNumber(s) => { s },
+        JsonT::JString(s) => { s },
+        _ => { dc_s("") }
+    };
+}
+
+// Cloned items of an array value; empty for non-arrays.
+// (OCaml: match v with Array items -> items | _ -> [].)
+fn dc_array_items(j: &JsonT) -> Vec<JsonT> {
+    return match j {
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            json_t_clone_items(&its)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn dc_array_field(name: string, json: &JsonT) -> Vec<JsonT> {
+    let v: Option<JsonT> = dc_field_lit(name, json);
+    return match v {
+        Some(j) => { dc_array_items(&j) },
+        None => { Vec::new() }
+    };
+}
+
+// Cloned fields of an object value; empty for non-objects.
+fn dc_object_fields(j: &JsonT) -> Vec<JsonTField> {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            json_t_clone_fields(&fs)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn dc_assoc_opt(key: Str, fields: &Vec<JsonTField>) -> Option<JsonT> {
+    return json_find_in_fields(key, fields);
+}
+
+fn dc_mem_assoc(key: Str, fields: &Vec<JsonTField>) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn dc_num_field(name: string, json: &JsonT) -> DcOptF {
+    let v: Option<JsonT> = dc_field_lit(name, json);
+    return match v {
+        Some(j) => {
+            if dc_json_kind(&j) == 2 {
+                dc_float_of_string_opt(dc_json_raw(&j))
+            } else {
+                dc_optf_none()
+            }
+        },
+        None => { dc_optf_none() }
+    };
+}
+
+fn dc_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn dc_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn dc_jstr_lit(s: string) -> JsonT {
+    return JsonT::JString(dc_s(s));
+}
+
+// num: Json.Number (if integer then %.0f else string_of_float).
+fn dc_num(f: f64) -> JsonT {
+    if dc_is_integer(f) {
+        return JsonT::JNumber(dc_format_f0(f));
+    };
+    return JsonT::JNumber(dc_string_of_float(f));
+}
+
+fn dc_push_field(fields: &Vec<JsonTField>, key: Str, value: JsonT) -> void {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn dc_push_field_lit(fields: &Vec<JsonTField>, key: string, value: JsonT) -> void {
+    dc_push_field(fields, dc_s(key), value);
+}
+
+// opt_field name v: [] for None, [(name, v)] for Some.
+fn dc_opt_field(name: string, v: Option<JsonT>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    dc_push_opt_field(&out, name, v);
+    return out;
+}
+
+// opt_field name v appended to fields.
+fn dc_push_opt_field(fields: &Vec<JsonTField>, name: string, v: Option<JsonT>) -> void {
+    match v {
+        Some(x) => { dc_push_field_lit(fields, name, x); },
+        None => { }
+    }
+}
+
+fn dc_push_opt_json(fields: &Vec<JsonTField>, name: string, v: DcOptJson) -> void {
+    if v.has { dc_push_field_lit(fields, name, v.value); };
+}
+
+fn dc_append_fields(dst: &Vec<JsonTField>, src: &Vec<JsonTField>) -> void {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(JsonTField { key: src[i].key, value: dc_clone(&src[i].value) });
+        i = i + 1;
+    }
+}
+
+fn dc_append_items(dst: &Vec<JsonT>, src: &Vec<JsonT>) -> void {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(dc_clone(&src[i]));
+        i = i + 1;
+    }
+}
+
+// Json.to_string (json crate printer).
+fn dc_json_to_string(j: JsonT) -> Str {
+    return json_t_to_string(j);
+}
+
+// Json.equal (lib/json.ml): numbers compare by parsed float
+// when both parse, else by raw text; objects by length and
+// first-match lookup of every left field in the right.
+fn dc_json_equal(a: &JsonT, b: &JsonT) -> bool {
+    let ka: i64 = dc_json_kind(a);
+    let kb: i64 = dc_json_kind(b);
+    if ka != kb { return false; };
+    if ka == 0 { return true; };
+    if ka == 1 { return dc_json_bool(a) == dc_json_bool(b); };
+    if ka == 2 {
+        let fa: DcOptF = dc_float_of_string_opt(dc_json_raw(a));
+        let fb: DcOptF = dc_float_of_string_opt(dc_json_raw(b));
+        if fa.has && fb.has {
+            return dc_optf_value(fa) == dc_optf_value(fb);
+        };
+        return str_equal(dc_json_raw(a), dc_json_raw(b));
+    };
+    if ka == 3 { return str_equal(dc_json_raw(a), dc_json_raw(b)); };
+    if ka == 4 {
+        let xs: Vec<JsonT> = dc_array_items(a);
+        let ys: Vec<JsonT> = dc_array_items(b);
+        if len(xs) != len(ys) { return false; };
+        let i: i64 = 0;
+        while i < len(xs) {
+            if !dc_json_equal(&xs[i], &ys[i]) { return false; };
+            i = i + 1;
+        }
+        return true;
+    };
+    let xs: Vec<JsonTField> = dc_object_fields(a);
+    let ys: Vec<JsonTField> = dc_object_fields(b);
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        let other: Option<JsonT> = dc_assoc_opt(xs[i].key, &ys);
+        let ok: bool = match other {
+            Some(o) => { dc_json_equal(&xs[i].value, &o) },
+            None => { false }
+        };
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- merge_records: deep merge, patch wins ----
+
+fn dc_merge(a: JsonT, b: JsonT) -> JsonT {
+    if dc_json_kind(&a) != 5 || dc_json_kind(&b) != 5 {
+        return b;
+    };
+    let left: Vec<JsonTField> = dc_object_fields(&a);
+    let right: Vec<JsonTField> = dc_object_fields(&b);
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(left) {
+        keys.push(left[i].key);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(right) {
+        if !dc_mem_assoc(right[j].key, &left) {
+            keys.push(right[j].key);
+        };
+        j = j + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(keys) {
+        let key: Str = keys[k];
+        let rv: Option<JsonT> = dc_assoc_opt(key, &right);
+        match rv {
+            Some(v) => {
+                let lv: Option<JsonT> = dc_assoc_opt(key, &left);
+                let base: JsonT = match lv {
+                    Some(x) => { x },
+                    None => { JsonT::JNull }
+                };
+                dc_push_field(&out, key, dc_merge(base, v));
+            },
+            None => {
+                let lv: Option<JsonT> = dc_assoc_opt(key, &left);
+                match lv {
+                    Some(x) => { dc_push_field(&out, key, x); },
+                    None => { }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return dc_obj(out);
+}
+
+fn dc_merge_records(base: DcOptJson, patch: DcOptJson) -> Vec<JsonTField> {
+    if !base.has && !patch.has { return Vec::new(); };
+    if base.has && !patch.has {
+        if dc_json_kind(&base.value) == 5 {
+            return dc_object_fields(&base.value);
+        };
+        return Vec::new();
+    };
+    if !base.has && patch.has {
+        if dc_json_kind(&patch.value) == 5 {
+            return dc_object_fields(&patch.value);
+        };
+        return Vec::new();
+    };
+    let merged: JsonT = dc_merge(base.value, patch.value);
+    if dc_json_kind(&merged) == 5 {
+        return dc_object_fields(&merged);
+    };
+    return Vec::new();
+}
+
+// ---- request validation ----
+
+fn dc_validate_questions(questions: &Vec<JsonT>) -> Result<i64, DcError> {
+    if len(questions) == 0 {
+        return Err(dc_invalid_request(dc_s("Decision questions must not be empty")));
+    };
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        let n: Option<Str> = dc_str_field_lit("name", &questions[i]);
+        match n {
+            Some(s) => { names.push(s); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    if len(names) != dc_uniq_count(&names) {
+        return Err(dc_invalid_request(dc_s("Decision question names must be unique")));
+    };
+    return Ok(0);
+}
+
+// ---- answers_match ----
+
+fn dc_same_members(expected: &Vec<Str>, received: &Vec<Str>) -> bool {
+    if len(expected) != len(received) { return false; };
+    if dc_uniq_count(received) != len(received) { return false; };
+    let i: i64 = 0;
+    while i < len(received) {
+        if !dc_mem_str(expected, received[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// List.filter_map (field "value") items, as Json values.
+fn dc_values_of(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let v: Option<JsonT> = dc_field_lit("value", &items[i]);
+        match v {
+            Some(x) => { out.push(x); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dc_answer_matches_choice(question: &JsonT, answer: &JsonT) -> bool {
+    if !dc_opt_str_is(dc_str_field_lit("type", answer), "choice") {
+        return false;
+    };
+    let choices: Vec<JsonT> = dc_array_field("choices", question);
+    let values: Vec<JsonT> = dc_values_of(&choices);
+    let probs: Vec<JsonT> = dc_array_field("probabilities", answer);
+    let received: Vec<JsonT> = dc_values_of(&probs);
+    let choice: Option<JsonT> = dc_field_lit("choice", answer);
+    let choice_ok: bool = match choice {
+        Some(c) => {
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(values) && !found {
+                if dc_json_equal(&c, &values[i]) { found = true; };
+                i = i + 1;
+            }
+            found
+        },
+        None => { false }
+    };
+    if !choice_ok { return false; };
+    let expected_s: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        expected_s.push(dc_json_to_string(dc_clone(&values[i])));
+        i = i + 1;
+    }
+    let received_s: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(received) {
+        received_s.push(dc_json_to_string(dc_clone(&received[j])));
+        j = j + 1;
+    }
+    return dc_same_members(&expected_s, &received_s);
+}
+
+fn dc_answer_matches_score(question: &JsonT, answer: &JsonT) -> bool {
+    if !dc_opt_str_is(dc_str_field_lit("type", answer), "score") {
+        return false;
+    };
+    let levels: Vec<JsonT> = dc_array_field("levels", question);
+    let nlevels: i64 = len(levels);
+    let score_opt: DcOptF = dc_num_field("score", answer);
+    let score: f64 = -1.0;
+    if score_opt.has { score = dc_optf_value(score_opt); };
+    if !(score >= 0.0 && score <= ((nlevels - 1) as f64)) {
+        return false;
+    };
+    let expected: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < nlevels {
+        expected.push(dc_int_str(i));
+        i = i + 1;
+    }
+    let probs: Vec<JsonT> = dc_array_field("probabilities", answer);
+    let received: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(probs) {
+        let v: DcOptF = dc_num_field("value", &probs[j]);
+        if v.has {
+            received.push(dc_int_str(dc_int_of_float(dc_optf_value(v))));
+        };
+        j = j + 1;
+    }
+    return dc_same_members(&expected, &received);
+}
+
+fn dc_answer_matches(question: &JsonT, answer: &JsonT) -> bool {
+    if !dc_opt_str_eq(dc_str_field_lit("name", answer), dc_str_field_lit("name", question)) {
+        return false;
+    };
+    if dc_opt_str_is(dc_str_field_lit("type", answer), "error") {
+        return true;
+    };
+    let qt: Option<Str> = dc_str_field_lit("type", question);
+    if dc_opt_str_is(qt, "predicate") {
+        return dc_opt_str_is(dc_str_field_lit("type", answer), "predicate");
+    };
+    if dc_opt_str_is(qt, "choice") {
+        return dc_answer_matches_choice(question, answer);
+    };
+    if dc_opt_str_is(qt, "score") {
+        return dc_answer_matches_score(question, answer);
+    };
+    return false;
+}
+
+fn dc_answers_match(questions: &Vec<JsonT>, answers: &Vec<JsonT>) -> bool {
+    if len(questions) != len(answers) { return false; };
+    let i: i64 = 0;
+    while i < len(questions) {
+        if !dc_answer_matches(&questions[i], &answers[i]) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- System One: encode_questions ----
+
+fn dc_choice_key(choice: &JsonT) -> Str {
+    let v: Option<JsonT> = dc_field_lit("value", choice);
+    return match v {
+        Some(j) => {
+            if dc_json_kind(&j) == 3 {
+                dc_json_raw(&j)
+            } else if dc_json_kind(&j) == 1 {
+                dc_bool_str(dc_json_bool(&j))
+            } else {
+                dc_s("")
+            }
+        },
+        None => { dc_s("") }
+    };
+}
+
+fn dc_encode_question_predicate(name: Str, instructions: Str, question: &JsonT) -> Result<JsonTField, DcError> {
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("noul"));
+    dc_push_field_lit(&fields, "instructions", dc_jstr(instructions));
+    dc_push_opt_field(&fields, "criteria", dc_field_lit("criteria", question));
+    return Ok(JsonTField { key: name, value: dc_obj(fields) });
+}
+
+fn dc_encode_question_score(name: Str, instructions: Str, question: &JsonT) -> Result<JsonTField, DcError> {
+    let levels: Vec<JsonT> = dc_array_field("levels", question);
+    let criteria: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(levels) {
+        let label: Str = dc_str_field_or("label", &levels[i], "");
+        let desc: Option<Str> = dc_str_field_lit("description", &levels[i]);
+        let text: Str = match desc {
+            Some(d) => { dc_cat3(label, dc_s(": "), d) },
+            None => { label }
+        };
+        criteria.push(dc_jstr(text));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("score"));
+    dc_push_field_lit(&fields, "instructions", dc_jstr(instructions));
+    dc_push_field_lit(&fields, "criteria", JsonT::JArray(criteria));
+    return Ok(JsonTField { key: name, value: dc_obj(fields) });
+}
+
+fn dc_encode_question_choice(name: Str, instructions: Str, question: &JsonT) -> Result<JsonTField, DcError> {
+    let choices: Vec<JsonT> = dc_array_field("choices", question);
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(choices) {
+        keys.push(dc_choice_key(&choices[i]));
+        i = i + 1;
+    }
+    if len(keys) != dc_uniq_count(&keys) {
+        let msg: Str = dc_s("Decision choice options are sent as string keys; ");
+        msg = dc_cat(msg, dc_quote_s(name));
+        msg = dc_cat(msg, dc_s(" has a boolean and a string with the same text"));
+        return Err(dc_invalid_request(msg));
+    };
+    let criteria: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(choices) {
+        let desc: Str = dc_str_field_or("description", &choices[j], "");
+        dc_push_field(&criteria, keys[j], dc_jstr(desc));
+        j = j + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("choice"));
+    dc_push_field_lit(&fields, "instructions", dc_jstr(instructions));
+    dc_push_field_lit(&fields, "criteria", dc_obj(criteria));
+    return Ok(JsonTField { key: name, value: dc_obj(fields) });
+}
+
+fn dc_encode_question(question: &JsonT) -> Result<JsonTField, DcError> {
+    let name: Str = dc_str_field_or("name", question, "");
+    let instructions: Str = dc_str_field_or("instructions", question, "");
+    let qt: Option<Str> = dc_str_field_lit("type", question);
+    if dc_opt_str_is(qt, "predicate") {
+        return dc_encode_question_predicate(name, instructions, question);
+    };
+    if dc_opt_str_is(qt, "score") {
+        return dc_encode_question_score(name, instructions, question);
+    };
+    if dc_opt_str_is(qt, "choice") {
+        return dc_encode_question_choice(name, instructions, question);
+    };
+    let msg: Str = dc_cat(dc_s("unknown decision question type for "), name);
+    return Err(dc_invalid_request(msg));
+}
+
+fn dc_encode_questions(questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        let r: Result<JsonTField, DcError> = dc_encode_question(&questions[i]);
+        match r {
+            Ok(pair) => { fields.push(pair); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    return Ok(dc_obj(fields));
+}
+
+// ---- System One: media placement ----
+
+fn dc_plain(part: &DcPart) -> JsonT {
+    return match part {
+        DcPart::DcText(t) => { dc_jstr(t) },
+        DcPart::DcJsonPart(v) => { dc_clone(&v) },
+        DcPart::DcMediaPart(mp) => { JsonT::JNull }
+    };
+}
+
+fn dc_state_of(items: Vec<JsonT>) -> JsonT {
+    if len(items) == 1 {
+        return dc_clone(&items[0]);
+    };
+    return JsonT::JArray(items);
+}
+
+struct DcAudioFormat {
+    from: Str,
+    to: Str,
+}
+
+// audio_formats table, in declaration order.
+fn dc_audio_formats() -> Vec<DcAudioFormat> {
+    let out: Vec<DcAudioFormat> = Vec::new();
+    out.push(DcAudioFormat { from: dc_s("x-wav"), to: dc_s("wav") });
+    out.push(DcAudioFormat { from: dc_s("wave"), to: dc_s("wav") });
+    out.push(DcAudioFormat { from: dc_s("vnd.wave"), to: dc_s("wav") });
+    out.push(DcAudioFormat { from: dc_s("x-m4a"), to: dc_s("m4a") });
+    out.push(DcAudioFormat { from: dc_s("x-aiff"), to: dc_s("aiff") });
+    out.push(DcAudioFormat { from: dc_s("x-flac"), to: dc_s("flac") });
+    return out;
+}
+
+fn dc_audio_format(subtype: Str) -> Str {
+    if dc_eq_lit(subtype, "x-wav") { return dc_s("wav"); };
+    if dc_eq_lit(subtype, "wave") { return dc_s("wav"); };
+    if dc_eq_lit(subtype, "vnd.wave") { return dc_s("wav"); };
+    if dc_eq_lit(subtype, "x-m4a") { return dc_s("m4a"); };
+    if dc_eq_lit(subtype, "x-aiff") { return dc_s("aiff"); };
+    if dc_eq_lit(subtype, "x-flac") { return dc_s("flac"); };
+    return subtype;
+}
+
+fn dc_require_inline(provider: Str, route: Str, asset: &DcMedia) -> Result<Str, DcError> {
+    if asset.base64.has {
+        return Ok(asset.base64.value);
+    };
+    let shown: Str = dc_s("ref");
+    if asset.url.has { shown = asset.url.value; };
+    let msg: Str = dc_s("System One media must be inline; materialize ");
+    msg = dc_cat(msg, shown);
+    msg = dc_cat(msg, dc_s(" media first ("));
+    msg = dc_cat3(msg, provider, dc_s("/"));
+    msg = dc_cat3(msg, route, dc_s(")"));
+    return Err(dc_invalid_request(msg));
+}
+
+fn dc_kind_is_iva(kind: Str) -> bool {
+    return dc_eq_lit(kind, "image") || dc_eq_lit(kind, "audio")
+        || dc_eq_lit(kind, "video");
+}
+
+fn dc_data_url(asset: &DcMedia, base64: Str) -> Str {
+    let out: Str = dc_cat(dc_s("data:"), asset.media_type);
+    out = dc_cat(out, dc_s(";base64,"));
+    return dc_cat(out, base64);
+}
+
+fn dc_state_item_media(provider: Str, route: Str, files: bool, mp: &DcMediaPart) -> Result<JsonT, DcError> {
+    let asset: DcMedia = mp.media;
+    if !files && !dc_kind_is_iva(asset.kind) {
+        let msg: Str = dc_cat(
+            dc_s("System One takes images, audio and video here; got "),
+            asset.media_type);
+        return Err(dc_unsupported(provider, route, msg));
+    };
+    let inlined: Result<Str, DcError> = dc_require_inline(provider, route, &asset);
+    let base64: Str = match inlined {
+        Ok(b) => { b },
+        Err(e) => { return Err(e); }
+    };
+    let data_url: Str = dc_data_url(&asset, base64);
+    if dc_eq_lit(asset.kind, "image") || dc_eq_lit(asset.kind, "video") {
+        let type_name: Str = dc_s("image_url");
+        if dc_eq_lit(asset.kind, "video") { type_name = dc_s("video_url"); };
+        let inner: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&inner, "url", dc_jstr(data_url));
+        let fields: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&fields, "type", dc_jstr(type_name));
+        dc_push_field(&fields, type_name, dc_obj(inner));
+        return Ok(dc_obj(fields));
+    };
+    if dc_eq_lit(asset.kind, "audio") {
+        let subtype: Str = asset.media_type;
+        if dc_starts_with(asset.media_type, dc_s("audio/")) {
+            subtype = dc_lower(dc_sub(asset.media_type, 6, dc_len(asset.media_type) - 6));
+        };
+        let format: Str = dc_audio_format(subtype);
+        let inner: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&inner, "data", dc_jstr(base64));
+        dc_push_field_lit(&inner, "format", dc_jstr(format));
+        let fields: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&fields, "type", dc_jstr_lit("input_audio"));
+        dc_push_field_lit(&fields, "input_audio", dc_obj(inner));
+        return Ok(dc_obj(fields));
+    };
+    let inner: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&inner, "file_data", dc_jstr(data_url));
+    if mp.filename.has {
+        dc_push_field_lit(&inner, "filename", dc_jstr(mp.filename.value));
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("file"));
+    dc_push_field_lit(&fields, "file", dc_obj(inner));
+    return Ok(dc_obj(fields));
+}
+
+fn dc_state_item(provider: Str, route: Str, files: bool, part: &DcPart) -> Result<JsonT, DcError> {
+    return match part {
+        DcPart::DcText(t) => { Ok(dc_jstr(t)) },
+        DcPart::DcJsonPart(v) => { Ok(dc_clone(&v)) },
+        DcPart::DcMediaPart(mp) => {
+            dc_state_item_media(provider, route, files, &mp)
+        }
+    };
+}
+
+fn dc_media_list(parts: &Vec<DcPart>) -> Vec<DcMedia> {
+    let out: Vec<DcMedia> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        match parts[i] {
+            DcPart::DcMediaPart(mp) => { out.push(mp.media); },
+            _ => { }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dc_place_unsupported(provider: Str, route: Str, accepted: string, asset: &DcMedia) -> DcError {
+    let msg: Str = dc_cat3(dc_s("System One takes "), dc_s(accepted), dc_s(" here; got "));
+    msg = dc_cat(msg, asset.media_type);
+    return dc_unsupported(provider, route, msg);
+}
+
+struct DcInline {
+    asset: DcMedia,
+    base64: Str,
+}
+
+fn dc_inline_all(provider: Str, route: Str, media: &Vec<DcMedia>) -> Result<Vec<DcInline>, DcError> {
+    let out: Vec<DcInline> = Vec::new();
+    let i: i64 = 0;
+    while i < len(media) {
+        let r: Result<Str, DcError> = dc_require_inline(provider, route, &media[i]);
+        match r {
+            Ok(b) => { out.push(DcInline { asset: media[i], base64: b }); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+fn dc_place_state(provider: Str, route: Str, parts: &Vec<DcPart>) -> Result<Vec<JsonTField>, DcError> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let r: Result<JsonT, DcError> = dc_state_item(provider, route, true, &parts[i]);
+        match r {
+            Ok(item) => { items.push(item); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&out, "state", JsonT::JArray(items));
+    return Ok(out);
+}
+
+fn dc_message_item(provider: Str, route: Str, part: &DcPart) -> Result<JsonT, DcError> {
+    return match part {
+        DcPart::DcMediaPart(mp) => {
+            dc_state_item_media(provider, route, false, &mp)
+        },
+        DcPart::DcText(t) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("text"));
+            dc_push_field_lit(&fields, "text", dc_jstr(t));
+            Ok(dc_obj(fields))
+        },
+        DcPart::DcJsonPart(v) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("text"));
+            dc_push_field_lit(&fields, "text", dc_jstr(dc_json_to_string(dc_clone(&v))));
+            Ok(dc_obj(fields))
+        }
+    };
+}
+
+fn dc_place_messages(provider: Str, route: Str, parts: &Vec<DcPart>) -> Result<Vec<JsonTField>, DcError> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let r: Result<JsonT, DcError> = dc_message_item(provider, route, &parts[i]);
+        match r {
+            Ok(item) => { items.push(item); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    let message: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&message, "role", dc_jstr_lit("user"));
+    dc_push_field_lit(&message, "content", JsonT::JArray(items));
+    let messages: Vec<JsonT> = Vec::new();
+    messages.push(dc_obj(message));
+    let state: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&state, "messages", JsonT::JArray(messages));
+    let out: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&out, "state", dc_obj(state));
+    return Ok(out);
+}
+
+fn dc_place_root(provider: Str, route: Str, parts: &Vec<DcPart>, media: &Vec<DcMedia>) -> Result<Vec<JsonTField>, DcError> {
+    let i: i64 = 0;
+    while i < len(media) {
+        if !dc_kind_is_iva(media[i].kind) {
+            return Err(dc_place_unsupported(provider, route, "images, audio and video", &media[i]));
+        };
+        i = i + 1;
+    }
+    let inlined_r: Result<Vec<DcInline>, DcError> = dc_inline_all(provider, route, media);
+    let inlined: Vec<DcInline> = match inlined_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let plain_items: Vec<JsonT> = Vec::new();
+    let p: i64 = 0;
+    while p < len(parts) {
+        match parts[p] {
+            DcPart::DcMediaPart(mp) => { },
+            _ => { plain_items.push(dc_plain(&parts[p])); }
+        }
+        p = p + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&out, "state", dc_state_of(plain_items));
+    let kinds: Vec<Str> = Vec::new();
+    kinds.push(dc_s("image"));
+    kinds.push(dc_s("audio"));
+    kinds.push(dc_s("video"));
+    let names: Vec<Str> = Vec::new();
+    names.push(dc_s("images"));
+    names.push(dc_s("audio"));
+    names.push(dc_s("videos"));
+    let k: i64 = 0;
+    while k < 3 {
+        let items: Vec<JsonT> = Vec::new();
+        let j: i64 = 0;
+        while j < len(inlined) {
+            if str_equal(inlined[j].asset.kind, kinds[k]) {
+                items.push(dc_jstr(dc_data_url(&inlined[j].asset, inlined[j].base64)));
+            };
+            j = j + 1;
+        }
+        if len(items) > 0 {
+            dc_push_field(&out, names[k], JsonT::JArray(items));
+        };
+        k = k + 1;
+    }
+    return Ok(out);
+}
+
+fn dc_place_assets(provider: Str, route: Str, parts: &Vec<DcPart>, media: &Vec<DcMedia>) -> Result<Vec<JsonTField>, DcError> {
+    let i: i64 = 0;
+    while i < len(media) {
+        if !dc_eq_lit(media[i].kind, "image") {
+            return Err(dc_place_unsupported(provider, route, "images", &media[i]));
+        };
+        i = i + 1;
+    }
+    let inlined_r: Result<Vec<DcInline>, DcError> = dc_inline_all(provider, route, media);
+    let inlined: Vec<DcInline> = match inlined_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let next: i64 = 0;
+    let p: i64 = 0;
+    while p < len(parts) {
+        match parts[p] {
+            DcPart::DcMediaPart(mp) => {
+                next = next + 1;
+                let tag: Str = dc_cat3(dc_s("<image-"), dc_int_str(next), dc_s(">"));
+                items.push(dc_jstr(tag));
+            },
+            _ => { items.push(dc_plain(&parts[p])); }
+        }
+        p = p + 1;
+    }
+    let assets: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(inlined) {
+        let asset: DcMedia = inlined[j].asset;
+        let format: Str = asset.media_type;
+        if dc_starts_with(asset.media_type, dc_s("image/")) {
+            format = dc_sub(asset.media_type, 6, dc_len(asset.media_type) - 6);
+        };
+        let inner: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&inner, "type", dc_jstr_lit("image"));
+        dc_push_field_lit(&inner, "format", dc_jstr(format));
+        dc_push_field_lit(&inner, "data_base64", dc_jstr(inlined[j].base64));
+        let tag: Str = dc_cat3(dc_s("<image-"), dc_int_str(j + 1), dc_s(">"));
+        dc_push_field(&assets, tag, dc_obj(inner));
+        j = j + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&out, "state", JsonT::JArray(items));
+    dc_push_field_lit(&out, "assets", dc_obj(assets));
+    return Ok(out);
+}
+
+fn dc_place_media(provider: Str, route: Str, media_input: Str, parts: &Vec<DcPart>) -> Result<Vec<JsonTField>, DcError> {
+    let media: Vec<DcMedia> = dc_media_list(parts);
+    if len(media) == 0 {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(parts) {
+            items.push(dc_plain(&parts[i]));
+            i = i + 1;
+        }
+        let out: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&out, "state", dc_state_of(items));
+        return Ok(out);
+    };
+    if dc_eq_lit(media_input, "state") {
+        return dc_place_state(provider, route, parts);
+    };
+    if dc_eq_lit(media_input, "state.messages") {
+        return dc_place_messages(provider, route, parts);
+    };
+    if dc_eq_lit(media_input, "root") {
+        return dc_place_root(provider, route, parts, &media);
+    };
+    return dc_place_assets(provider, route, parts, &media);
+}
+
+fn dc_encode_system_one(provider: Str, route: Str, media_input: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let q_r: Result<JsonT, DcError> = dc_encode_questions(questions);
+    let questions_json: JsonT = match q_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let placed_r: Result<Vec<JsonTField>, DcError> =
+        dc_place_media(provider, route, media_input, parts);
+    let placed: Vec<JsonTField> = match placed_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let fields: Vec<JsonTField> = dc_merge_records(native, http_body);
+    dc_append_fields(&fields, &placed);
+    dc_push_field_lit(&fields, "questions", questions_json);
+    return Ok(dc_obj(fields));
+}
+
+// ---- System One: to_answer / decode ----
+
+// value_of / rank match: only string or bool choice values
+// can match a key (other values never match, even "").
+fn dc_choice_matches_key(choice: &JsonT, key: Str) -> bool {
+    let v: Option<JsonT> = dc_field_lit("value", choice);
+    return match v {
+        Some(j) => {
+            if dc_json_kind(&j) == 3 {
+                str_equal(dc_json_raw(&j), key)
+            } else if dc_json_kind(&j) == 1 {
+                str_equal(dc_bool_str(dc_json_bool(&j)), key)
+            } else {
+                false
+            }
+        },
+        None => { false }
+    };
+}
+
+fn dc_choice_value_of(choices: &Vec<JsonT>, key: Str) -> JsonT {
+    let i: i64 = 0;
+    while i < len(choices) {
+        if dc_choice_matches_key(&choices[i], key) {
+            let v: Option<JsonT> = dc_field_lit("value", &choices[i]);
+            return match v {
+                Some(x) => { x },
+                None => { dc_jstr(key) }
+            };
+        };
+        i = i + 1;
+    }
+    return dc_jstr(key);
+}
+
+fn dc_choice_rank(choices: &Vec<JsonT>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(choices) {
+        if dc_choice_matches_key(&choices[i], key) { return i; };
+        i = i + 1;
+    }
+    return len(choices);
+}
+
+struct DcProbEntry {
+    rank: i64,
+    value: JsonT,
+}
+
+// Stable insertion sort by rank (OCaml List.sort is stable).
+fn dc_sort_prob_entries(entries: &Vec<DcProbEntry>) -> void {
+    let i: i64 = 1;
+    while i < len(entries) {
+        let cur: DcProbEntry = entries[i];
+        let j: i64 = i - 1;
+        while j >= 0 && entries[j].rank > cur.rank {
+            entries[j + 1] = entries[j];
+            j = j - 1;
+        }
+        entries[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn dc_field_or_null(name: string, json: &JsonT) -> JsonT {
+    let v: Option<JsonT> = dc_field_lit(name, json);
+    return match v {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+}
+
+fn dc_entries_values(entries: &Vec<DcProbEntry>) -> Vec<JsonT> {
+    dc_sort_prob_entries(entries);
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(dc_clone(&entries[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dc_choice_prob_entries(choices: &Vec<JsonT>, answer: &JsonT) -> Vec<DcProbEntry> {
+    let entries: Vec<DcProbEntry> = Vec::new();
+    let probs: Option<JsonT> = dc_field_lit("probabilities", answer);
+    match probs {
+        Some(p) => {
+            if dc_json_kind(&p) == 5 {
+                let fields: Vec<JsonTField> = dc_object_fields(&p);
+                let i: i64 = 0;
+                while i < len(fields) {
+                    let key: Str = fields[i].key;
+                    let inner: Vec<JsonTField> = Vec::new();
+                    dc_push_field_lit(&inner, "value",
+                        dc_choice_value_of(choices, key));
+                    dc_push_field_lit(&inner, "probability",
+                        dc_clone(&fields[i].value));
+                    entries.push(DcProbEntry {
+                        rank: dc_choice_rank(choices, key),
+                        value: dc_obj(inner),
+                    });
+                    i = i + 1;
+                }
+            };
+        },
+        None => { }
+    }
+    return entries;
+}
+
+fn dc_to_answer_choice(name: Str, question: &JsonT, answer: &JsonT) -> JsonT {
+    let choices: Vec<JsonT> = dc_array_field("choices", question);
+    let entries: Vec<DcProbEntry> = dc_choice_prob_entries(&choices, answer);
+    let probabilities: Vec<JsonT> = dc_entries_values(&entries);
+    let choice_key: Str = dc_str_field_or("choice", answer, "");
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "name", dc_jstr(name));
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("choice"));
+    dc_push_field_lit(&fields, "choice",
+        dc_choice_value_of(&choices, choice_key));
+    dc_push_field_lit(&fields, "probabilities", JsonT::JArray(probabilities));
+    dc_push_field_lit(&fields, "confidence",
+        dc_field_or_null("confidence", answer));
+    return dc_obj(fields);
+}
+
+fn dc_score_label(levels: &Vec<JsonT>, index: i64, key: Str) -> Str {
+    if index >= 0 && index < len(levels) {
+        let lab: Option<Str> = dc_str_field_lit("label", &levels[index]);
+        return match lab {
+            Some(l) => { l },
+            None => { key }
+        };
+    };
+    return key;
+}
+
+fn dc_score_prob_entries(levels: &Vec<JsonT>, answer: &JsonT) -> Vec<DcProbEntry> {
+    let entries: Vec<DcProbEntry> = Vec::new();
+    let probs: Option<JsonT> = dc_field_lit("probabilities", answer);
+    match probs {
+        Some(p) => {
+            if dc_json_kind(&p) == 5 {
+                let fields: Vec<JsonTField> = dc_object_fields(&p);
+                let i: i64 = 0;
+                while i < len(fields) {
+                    let key: Str = fields[i].key;
+                    let parsed: DcOptF = dc_float_of_string_opt(key);
+                    let fv: f64 = 0.0;
+                    if parsed.has { fv = dc_optf_value(parsed); };
+                    let index: i64 = dc_int_of_float(fv);
+                    let inner: Vec<JsonTField> = Vec::new();
+                    dc_push_field_lit(&inner, "value", dc_num(index as f64));
+                    dc_push_field_lit(&inner, "label",
+                        dc_jstr(dc_score_label(levels, index, key)));
+                    dc_push_field_lit(&inner, "probability",
+                        dc_clone(&fields[i].value));
+                    entries.push(DcProbEntry {
+                        rank: index, value: dc_obj(inner),
+                    });
+                    i = i + 1;
+                }
+            };
+        },
+        None => { }
+    }
+    return entries;
+}
+
+fn dc_to_answer_score(name: Str, question: &JsonT, answer: &JsonT) -> JsonT {
+    let levels: Vec<JsonT> = dc_array_field("levels", question);
+    let entries: Vec<DcProbEntry> = dc_score_prob_entries(&levels, answer);
+    let probabilities: Vec<JsonT> = dc_entries_values(&entries);
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "name", dc_jstr(name));
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("score"));
+    dc_push_field_lit(&fields, "score", dc_field_or_null("score", answer));
+    dc_push_field_lit(&fields, "probabilities", JsonT::JArray(probabilities));
+    dc_push_field_lit(&fields, "confidence",
+        dc_field_or_null("confidence", answer));
+    return dc_obj(fields);
+}
+
+fn dc_to_answer(question: &JsonT, answer: &JsonT) -> JsonT {
+    let name: Str = dc_str_field_or("name", question, "");
+    let at: Option<Str> = dc_str_field_lit("type", answer);
+    if dc_opt_str_is(at, "refusal") {
+        let fields: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&fields, "name", dc_jstr(name));
+        dc_push_field_lit(&fields, "type", dc_jstr_lit("error"));
+        dc_push_field_lit(&fields, "reason", dc_jstr_lit("refusal"));
+        dc_push_opt_field(&fields, "message", dc_field_lit("message", answer));
+        return dc_obj(fields);
+    };
+    if dc_opt_str_is(at, "noul") {
+        let p: Option<JsonT> = dc_field_lit("noul", answer);
+        let prob: JsonT = match p {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let fields: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&fields, "name", dc_jstr(name));
+        dc_push_field_lit(&fields, "type", dc_jstr_lit("predicate"));
+        dc_push_field_lit(&fields, "probability", prob);
+        return dc_obj(fields);
+    };
+    if dc_opt_str_is(at, "choice") {
+        return dc_to_answer_choice(name, question, answer);
+    };
+    return dc_to_answer_score(name, question, answer);
+}
+
+fn dc_total_tokens(input: DcOptF, output: DcOptF, total: DcOptF) -> DcOptF {
+    if total.has { return total; };
+    if !input.has && !output.has { return dc_optf_none(); };
+    let a: f64 = 0.0;
+    if input.has { a = dc_optf_value(input); };
+    let b: f64 = 0.0;
+    if output.has { b = dc_optf_value(output); };
+    return dc_optf_some(a + b);
+}
+
+// opt_field name (Option.map num o) appended to fields.
+fn dc_push_opt_num(fields: &Vec<JsonTField>, name: string, o: DcOptF) -> void {
+    if o.has {
+        dc_push_field_lit(fields, name, dc_num(dc_optf_value(o)));
+    };
+}
+
+fn dc_question_names(questions: &Vec<JsonT>) -> Vec<Str> {
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        let n: Option<Str> = dc_str_field_lit("name", &questions[i]);
+        match n {
+            Some(s) => { names.push(s); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return names;
+}
+
+// Answer keys of an answers object; empty otherwise.
+fn dc_answer_keys(answers: Option<JsonT>) -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    match answers {
+        Some(a) => {
+            if dc_json_kind(&a) == 5 {
+                let fields: Vec<JsonTField> = dc_object_fields(&a);
+                let i: i64 = 0;
+                while i < len(fields) {
+                    keys.push(fields[i].key);
+                    i = i + 1;
+                }
+            };
+        },
+        None => { }
+    }
+    return keys;
+}
+
+fn dc_keys_match_names(keys: &Vec<Str>, names: &Vec<Str>) -> bool {
+    if len(keys) != len(names) { return false; };
+    let i: i64 = 0;
+    while i < len(names) {
+        if !dc_mem_str(keys, names[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// List.map to_answer over questions, answers by name.
+fn dc_map_to_answers(questions: &Vec<JsonT>, answers: Option<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        let name: Str = dc_str_field_or("name", &questions[i], "");
+        let found: Option<JsonT> = match answers {
+            Some(a) => { dc_field(name, &a) },
+            None => { None }
+        };
+        let answer: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        out.push(dc_to_answer(&questions[i], &answer));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dc_usage_system_one(u: &JsonT) -> JsonT {
+    let input: DcOptF = dc_num_field("input_tokens", u);
+    let output: DcOptF = dc_num_field("output_tokens", u);
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_opt_num(&fields, "inputTokens", input);
+    dc_push_opt_num(&fields, "outputTokens", output);
+    dc_push_opt_num(&fields, "totalTokens",
+        dc_total_tokens(input, output, dc_optf_none()));
+    let cost: DcOptF = dc_num_field("cost", u);
+    if cost.has {
+        let inner: Vec<JsonTField> = Vec::new();
+        dc_push_field_lit(&inner, "usd", dc_num(dc_optf_value(cost)));
+        dc_push_field_lit(&inner, "source", dc_jstr_lit("provider"));
+        dc_push_field_lit(&fields, "cost", dc_obj(inner));
+    };
+    return dc_obj(fields);
+}
+
+fn dc_native_system_one(metadata_key: Str, data: &JsonT) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&inner, "model", dc_field_or_null("model", data));
+    dc_push_opt_field(&inner, "usage", dc_field_lit("usage", data));
+    dc_push_opt_field(&inner, "responseId", dc_field_lit("id", data));
+    dc_push_opt_field(&inner, "provider", dc_field_lit("provider", data));
+    let metadata: Option<JsonT> = dc_field_lit("provider_metadata", data);
+    match metadata {
+        Some(md) => {
+            let entry: Option<JsonT> = dc_field(metadata_key, &md);
+            match entry {
+                Some(e) => {
+                    if dc_json_kind(&e) == 5 {
+                        let spread: Vec<JsonTField> = dc_object_fields(&e);
+                        dc_append_fields(&inner, &spread);
+                    };
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    let outer: Vec<JsonTField> = Vec::new();
+    dc_push_field(&outer, metadata_key, dc_obj(inner));
+    return dc_obj(outer);
+}
+
+fn dc_response_new(answers: Vec<JsonT>, usage: DcOptJson, native: DcOptJson) -> DcResponse {
+    return DcResponse { answers: answers, usage: usage, native: native };
+}
+
+fn dc_answers_keys_ok(questions: &Vec<JsonT>, data: &JsonT) -> bool {
+    let answers: Option<JsonT> = dc_field_lit("answers", data);
+    let names: Vec<Str> = dc_question_names(questions);
+    let keys: Vec<Str> = dc_answer_keys(answers);
+    return dc_keys_match_names(&keys, &names);
+}
+
+fn dc_usage_opt_system_one(data: &JsonT) -> DcOptJson {
+    let usage_json: Option<JsonT> = dc_field_lit("usage", data);
+    return match usage_json {
+        Some(u) => { dc_opt_json_some(dc_usage_system_one(&u)) },
+        None => { dc_opt_json_none() }
+    };
+}
+
+fn dc_decode_system_one(metadata_key: Str, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    if !dc_answers_keys_ok(questions, data) {
+        return Err(dc_invalid_output(
+            dc_s("System One answers do not match the requested questions")));
+    };
+    let usage: DcOptJson = dc_usage_opt_system_one(data);
+    let answers: Vec<JsonT> =
+        dc_map_to_answers(questions, dc_field_lit("answers", data));
+    let native: DcOptJson =
+        dc_opt_json_some(dc_native_system_one(metadata_key, data));
+    return Ok(dc_response_new(answers, usage, native));
+}
+
+fn dc_openai_input_part(provider: Str, route: Str, part: &DcPart) -> Result<JsonT, DcError> {
+    return match part {
+        DcPart::DcText(t) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("input_text"));
+            dc_push_field_lit(&fields, "text", dc_jstr(t));
+            Ok(dc_obj(fields))
+        },
+        DcPart::DcJsonPart(v) => {
+            let is_record: bool = dc_json_kind(&v) == 5;
+            let array_of_records: bool = false;
+            if dc_json_kind(&v) == 4 {
+                let items: Vec<JsonT> = dc_array_items(&v);
+                array_of_records = true;
+                let i: i64 = 0;
+                while i < len(items) {
+                    if dc_json_kind(&items[i]) != 5 {
+                        array_of_records = false;
+                    };
+                    i = i + 1;
+                }
+            };
+            let fields: Vec<JsonTField> = Vec::new();
+            if is_record || array_of_records {
+                dc_push_field_lit(&fields, "type", dc_jstr_lit("input_json"));
+                dc_push_field_lit(&fields, "data", dc_clone(&v));
+            } else {
+                dc_push_field_lit(&fields, "type", dc_jstr_lit("input_text"));
+                dc_push_field_lit(&fields, "text",
+                    dc_jstr(dc_json_to_string(dc_clone(&v))));
+            };
+            Ok(dc_obj(fields))
+        },
+        DcPart::DcMediaPart(mp) => {
+            dc_openai_input_media(provider, route, &mp)
+        }
+    };
+}
+
+fn dc_openai_input_media(provider: Str, route: Str, mp: &DcMediaPart) -> Result<JsonT, DcError> {
+    let asset: DcMedia = mp.media;
+    if !dc_eq_lit(asset.kind, "image") {
+        let msg: Str = dc_cat(dc_s("OpenAI Decisions takes images only; got "), asset.kind);
+        msg = dc_cat(msg, dc_s(" media"));
+        return Err(dc_unsupported(provider, route, msg));
+    };
+    let url: Str = dc_s("");
+    if asset.base64.has {
+        url = dc_data_url(&asset, asset.base64.value);
+    } else if asset.url.has {
+        url = asset.url.value;
+    } else {
+        return Err(dc_invalid_request(
+            dc_s("OpenAI Decisions image input must be inline or a URL")));
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("input_image"));
+    dc_push_field_lit(&fields, "image_url", dc_jstr(url));
+    return Ok(dc_obj(fields));
+}
+
+// Choice questions: ensure every object choice carries a
+// description (appended "" when absent); the choices field
+// (every occurrence) is replaced in place.
+fn dc_openai_choice_question(question: &JsonT) -> JsonT {
+    let choices: Vec<JsonT> = dc_array_field("choices", question);
+    let mapped: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(choices) {
+        if dc_json_kind(&choices[i]) == 5 {
+            let fields: Vec<JsonTField> = dc_object_fields(&choices[i]);
+            if !dc_mem_assoc(dc_s("description"), &fields) {
+                dc_push_field_lit(&fields, "description", dc_jstr_lit(""));
+            };
+            mapped.push(dc_obj(fields));
+        } else {
+            mapped.push(dc_clone(&choices[i]));
+        };
+        i = i + 1;
+    }
+    if dc_json_kind(question) != 5 {
+        return dc_clone(question);
+    };
+    let fields: Vec<JsonTField> = dc_object_fields(question);
+    let j: i64 = 0;
+    while j < len(fields) {
+        if dc_eq_lit(fields[j].key, "choices") {
+            fields[j] = JsonTField {
+                key: fields[j].key,
+                value: JsonT::JArray(dc_clone_items(&mapped)),
+            };
+        };
+        j = j + 1;
+    }
+    return dc_obj(fields);
+}
+
+fn dc_clone_items(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    dc_append_items(&out, items);
+    return out;
+}
+
+// Predicate questions: criteria true/false meanings folded
+// into instructions; only name/type/instructions survive.
+fn dc_openai_predicate_question(question: &JsonT) -> JsonT {
+    let criteria: Option<JsonT> = dc_field_lit("criteria", question);
+    let meanings: Vec<Str> = Vec::new();
+    match criteria {
+        Some(c) => {
+            let t: Option<Str> = dc_str_field_lit("true", &c);
+            match t {
+                Some(x) => { meanings.push(dc_cat(dc_s("True means: "), x)); },
+                None => { }
+            }
+            let f: Option<Str> = dc_str_field_lit("false", &c);
+            match f {
+                Some(x) => { meanings.push(dc_cat(dc_s("False means: "), x)); },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    let instructions: Str = dc_str_field_or("instructions", question, "");
+    let text: Str = instructions;
+    if len(meanings) > 0 {
+        let joined: Str = meanings[0];
+        let i: i64 = 1;
+        while i < len(meanings) {
+            joined = dc_cat3(joined, dc_s("\n"), meanings[i]);
+            i = i + 1;
+        }
+        text = dc_cat3(instructions, dc_s("\n\n"), joined);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "name", dc_jstr(dc_str_field_or("name", question, "")));
+    dc_push_field_lit(&fields, "type", dc_jstr_lit("predicate"));
+    dc_push_field_lit(&fields, "instructions", dc_jstr(text));
+    return dc_obj(fields);
+}
+
+fn dc_openai_question(question: &JsonT) -> JsonT {
+    let qt: Option<Str> = dc_str_field_lit("type", question);
+    if dc_opt_str_is(qt, "choice") {
+        return dc_openai_choice_question(question);
+    };
+    if dc_opt_str_is(qt, "predicate") {
+        return dc_openai_predicate_question(question);
+    };
+    return dc_clone(question);
+}
+
+fn dc_openai_content(provider: Str, route: Str, parts: &Vec<DcPart>) -> Result<Vec<JsonT>, DcError> {
+    let content: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let r: Result<JsonT, DcError> =
+            dc_openai_input_part(provider, route, &parts[i]);
+        match r {
+            Ok(item) => { content.push(item); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    return Ok(content);
+}
+
+fn dc_openai_native_mapped(native: DcOptJson) -> Vec<JsonTField> {
+    let native_fields: Vec<JsonTField> = Vec::new();
+    if native.has && dc_json_kind(&native.value) == 5 {
+        native_fields = dc_object_fields(&native.value);
+    };
+    let mapped: Vec<JsonTField> = Vec::new();
+    let map_keys: Vec<Str> = Vec::new();
+    map_keys.push(dc_s("promptCacheKey"));
+    map_keys.push(dc_s("promptCacheOptions"));
+    map_keys.push(dc_s("safetyIdentifier"));
+    let map_wires: Vec<Str> = Vec::new();
+    map_wires.push(dc_s("prompt_cache_key"));
+    map_wires.push(dc_s("prompt_cache_options"));
+    map_wires.push(dc_s("safety_identifier"));
+    let k: i64 = 0;
+    while k < 3 {
+        let v: Option<JsonT> = dc_assoc_opt(map_keys[k], &native_fields);
+        match v {
+            Some(x) => { dc_push_field(&mapped, map_wires[k], x); },
+            None => { }
+        }
+        k = k + 1;
+    }
+    let j: i64 = 0;
+    while j < len(native_fields) {
+        if !dc_mem_str(&map_keys, native_fields[j].key) {
+            mapped.push(JsonTField {
+                key: native_fields[j].key,
+                value: dc_clone(&native_fields[j].value),
+            });
+        };
+        j = j + 1;
+    }
+    return mapped;
+}
+
+fn dc_openai_questions_json(questions: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let q: i64 = 0;
+    while q < len(questions) {
+        out.push(dc_openai_question(&questions[q]));
+        q = q + 1;
+    }
+    return out;
+}
+
+fn dc_openai_body(mapped: Vec<JsonTField>, http_body: DcOptJson, model_id: Str, content: Vec<JsonT>, questions_json: Vec<JsonT>) -> JsonT {
+    let fields: Vec<JsonTField> =
+        dc_merge_records(dc_opt_json_some(dc_obj(mapped)), http_body);
+    dc_push_field_lit(&fields, "model", dc_jstr(model_id));
+    let message: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&message, "role", dc_jstr_lit("user"));
+    dc_push_field_lit(&message, "content", JsonT::JArray(content));
+    let input: Vec<JsonT> = Vec::new();
+    input.push(dc_obj(message));
+    dc_push_field_lit(&fields, "input", JsonT::JArray(input));
+    dc_push_field_lit(&fields, "questions", JsonT::JArray(questions_json));
+    return dc_obj(fields);
+}
+
+fn dc_encode_openai(provider: Str, route: Str, model_id: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let content_r: Result<Vec<JsonT>, DcError> =
+        dc_openai_content(provider, route, parts);
+    let content: Vec<JsonT> = match content_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let mapped: Vec<JsonTField> = dc_openai_native_mapped(native);
+    let questions_json: Vec<JsonT> = dc_openai_questions_json(questions);
+    return Ok(dc_openai_body(mapped, http_body, model_id, content,
+        questions_json));
+}
+
+fn dc_openai_answers(data: &JsonT) -> Vec<JsonT> {
+    let raw: Vec<JsonT> = dc_array_field("answers", data);
+    let answers: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        if dc_opt_str_is(dc_str_field_lit("type", &raw[i]), "refusal") {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "name",
+                dc_field_or_null("name", &raw[i]));
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("error"));
+            dc_push_field_lit(&fields, "reason", dc_jstr_lit("refusal"));
+            dc_push_opt_field(&fields, "message",
+                dc_field_lit("message", &raw[i]));
+            answers.push(dc_obj(fields));
+        } else {
+            answers.push(dc_clone(&raw[i]));
+        };
+        i = i + 1;
+    }
+    return answers;
+}
+
+fn dc_openai_ordered(questions: &Vec<JsonT>, answers: &Vec<JsonT>) -> Vec<JsonT> {
+    let ordered: Vec<JsonT> = Vec::new();
+    let q: i64 = 0;
+    while q < len(questions) {
+        let qname: Option<Str> = dc_str_field_lit("name", &questions[q]);
+        let found: i64 = -1;
+        let a: i64 = 0;
+        while a < len(answers) && found < 0 {
+            if dc_opt_str_eq(dc_str_field_lit("name", &answers[a]), qname) {
+                found = a;
+            };
+            a = a + 1;
+        }
+        if found >= 0 {
+            ordered.push(dc_clone(&answers[found]));
+        };
+        q = q + 1;
+    }
+    return ordered;
+}
+
+fn dc_usage_openai(u: &JsonT) -> JsonT {
+    let input: DcOptF = dc_num_field("input_tokens", u);
+    let output: DcOptF = dc_num_field("output_tokens", u);
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_opt_num(&fields, "inputTokens", input);
+    dc_push_opt_num(&fields, "outputTokens", output);
+    dc_push_opt_num(&fields, "totalTokens",
+        dc_total_tokens(input, output, dc_num_field("total_tokens", u)));
+    return dc_obj(fields);
+}
+
+fn dc_usage_opt_openai(data: &JsonT) -> DcOptJson {
+    let usage_json: Option<JsonT> = dc_field_lit("usage", data);
+    return match usage_json {
+        Some(u) => { dc_opt_json_some(dc_usage_openai(&u)) },
+        None => { dc_opt_json_none() }
+    };
+}
+
+fn dc_native_openai(metadata_key: Str, data: &JsonT) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&inner, "model", dc_field_or_null("model", data));
+    dc_push_opt_field(&inner, "usage", dc_field_lit("usage", data));
+    let outer: Vec<JsonTField> = Vec::new();
+    dc_push_field(&outer, metadata_key, dc_obj(inner));
+    return dc_obj(outer);
+}
+
+fn dc_decode_openai(metadata_key: Str, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    let answers: Vec<JsonT> = dc_openai_answers(data);
+    let ordered: Vec<JsonT> = dc_openai_ordered(questions, &answers);
+    let final_answers: Vec<JsonT> = answers;
+    if len(ordered) == len(answers) {
+        final_answers = ordered;
+    };
+    let usage: DcOptJson = dc_usage_opt_openai(data);
+    let native: DcOptJson =
+        dc_opt_json_some(dc_native_openai(metadata_key, data));
+    return Ok(dc_response_new(final_answers, usage, native));
+}
+
+fn dc_google_input_media(provider: Str, route: Str, resolution: DcOptStr, mp: &DcMediaPart) -> Result<JsonT, DcError> {
+    let asset: DcMedia = mp.media;
+    let kind: DcOptStr = dc_opt_str_none();
+    if dc_kind_is_iva(asset.kind) {
+        kind = dc_opt_str_some(asset.kind);
+    } else if dc_eq_lit(dc_lower(asset.media_type), "application/pdf") {
+        kind = dc_opt_str_some(dc_s("document"));
+    };
+    if !kind.has {
+        let msg: Str = dc_cat(
+            dc_s("Google Decisions takes images, audio, video and PDFs; got "),
+            asset.media_type);
+        return Err(dc_unsupported(provider, route, msg));
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "type", dc_jstr(kind.value));
+    dc_push_field_lit(&fields, "mime_type", dc_jstr(dc_lower(asset.media_type)));
+    if resolution.has
+        && (dc_eq_lit(kind.value, "image")
+            || (dc_eq_lit(kind.value, "video")
+                && !dc_eq_lit(resolution.value, "ultra_high"))) {
+        dc_push_field_lit(&fields, "resolution", dc_jstr(resolution.value));
+    };
+    if asset.base64.has {
+        dc_push_field_lit(&fields, "data", dc_jstr(asset.base64.value));
+        return Ok(dc_obj(fields));
+    };
+    if asset.url.has
+        && dc_starts_with(dc_lower(asset.url.value), dc_s("https://")) {
+        dc_push_field_lit(&fields, "uri", dc_jstr(asset.url.value));
+        return Ok(dc_obj(fields));
+    };
+    if asset.ref_provider.has && dc_eq_lit(asset.ref_provider.value, "google")
+        && asset.ref_id.has {
+        dc_push_field_lit(&fields, "uri", dc_jstr(asset.ref_id.value));
+        return Ok(dc_obj(fields));
+    };
+    return Err(dc_invalid_request(dc_s(
+        "Google Decisions accepts inline media, public HTTPS URLs and Google Files API URIs; materialize media first")));
+}
+
+fn dc_google_input_part(provider: Str, route: Str, resolution: DcOptStr, part: &DcPart) -> Result<JsonT, DcError> {
+    return match part {
+        DcPart::DcText(t) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("text"));
+            dc_push_field_lit(&fields, "text", dc_jstr(t));
+            Ok(dc_obj(fields))
+        },
+        DcPart::DcJsonPart(v) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&fields, "type", dc_jstr_lit("text"));
+            dc_push_field_lit(&fields, "text",
+                dc_jstr(dc_json_to_string(dc_clone(&v))));
+            Ok(dc_obj(fields))
+        },
+        DcPart::DcMediaPart(mp) => {
+            dc_google_input_media(provider, route, resolution, &mp)
+        }
+    };
+}
+
+// Adjacent text blocks: a text block following a text block
+// gets "\n" prepended to every string "text" field. The
+// predecessor test reads the original (pre-rewrite) blocks.
+fn dc_google_join_text(blocks: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(blocks) {
+        let join: bool = false;
+        if i > 0
+            && dc_opt_str_is(dc_str_field_lit("type", &blocks[i]), "text")
+            && dc_opt_str_is(dc_str_field_lit("type", &blocks[i - 1]), "text") {
+            join = true;
+        };
+        if join && dc_json_kind(&blocks[i]) == 5 {
+            let fields: Vec<JsonTField> = dc_object_fields(&blocks[i]);
+            let j: i64 = 0;
+            while j < len(fields) {
+                if dc_eq_lit(fields[j].key, "text")
+                    && dc_json_kind(&fields[j].value) == 3 {
+                    fields[j] = JsonTField {
+                        key: fields[j].key,
+                        value: dc_jstr(dc_cat(dc_s("\n"),
+                            dc_json_raw(&fields[j].value))),
+                    };
+                };
+                j = j + 1;
+            }
+            out.push(dc_obj(fields));
+        } else {
+            out.push(dc_clone(&blocks[i]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Predicate-with-criteria overrides for the encoded
+// questions object (true_description / false_description).
+fn dc_google_overrides(questions: &Vec<JsonT>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        if dc_opt_str_is(dc_str_field_lit("type", &questions[i]), "predicate") {
+            let criteria: Option<JsonT> =
+                dc_field_lit("criteria", &questions[i]);
+            match criteria {
+                Some(c) => {
+                    let crit: Vec<JsonTField> = Vec::new();
+                    dc_push_opt_field(&crit, "true_description",
+                        dc_field_lit("true", &c));
+                    dc_push_opt_field(&crit, "false_description",
+                        dc_field_lit("false", &c));
+                    let fields: Vec<JsonTField> = Vec::new();
+                    dc_push_field_lit(&fields, "type", dc_jstr_lit("noul"));
+                    dc_push_field_lit(&fields, "instructions",
+                        dc_jstr(dc_str_field_or("instructions", &questions[i], "")));
+                    dc_push_field_lit(&fields, "criteria", dc_obj(crit));
+                    dc_push_field(&out,
+                        dc_str_field_or("name", &questions[i], ""),
+                        dc_obj(fields));
+                },
+                None => { }
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dc_google_native_rest(native: DcOptJson) -> DcOptJson {
+    if native.has && dc_json_kind(&native.value) == 5 {
+        let kept: Vec<JsonTField> = Vec::new();
+        let fields: Vec<JsonTField> = dc_object_fields(&native.value);
+        let i: i64 = 0;
+        while i < len(fields) {
+            if !dc_eq_lit(fields[i].key, "mediaResolution") {
+                kept.push(JsonTField {
+                    key: fields[i].key,
+                    value: dc_clone(&fields[i].value),
+                });
+            };
+            i = i + 1;
+        }
+        return dc_opt_json_some(dc_obj(kept));
+    };
+    return native;
+}
+
+fn dc_google_blocks(provider: Str, route: Str, resolution: DcOptStr, parts: &Vec<DcPart>) -> Result<Vec<JsonT>, DcError> {
+    let blocks: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let r: Result<JsonT, DcError> =
+            dc_google_input_part(provider, route, resolution, &parts[i]);
+        match r {
+            Ok(item) => { blocks.push(item); },
+            Err(e) => { return Err(e); }
+        }
+        i = i + 1;
+    }
+    return Ok(blocks);
+}
+
+fn dc_google_apply_overrides(questions_json: JsonT, overrides: &Vec<JsonTField>) -> JsonT {
+    if dc_json_kind(&questions_json) == 5 {
+        let fields: Vec<JsonTField> = dc_object_fields(&questions_json);
+        let j: i64 = 0;
+        while j < len(fields) {
+            let ov: Option<JsonT> = dc_assoc_opt(fields[j].key, overrides);
+            match ov {
+                Some(v) => {
+                    fields[j] = JsonTField { key: fields[j].key, value: v };
+                },
+                None => { }
+            }
+            j = j + 1;
+        }
+        return dc_obj(fields);
+    };
+    return questions_json;
+}
+
+fn dc_google_body(native_rest: DcOptJson, http_body: DcOptJson, model_id: Str, joined: Vec<JsonT>, final_questions: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = dc_merge_records(native_rest, http_body);
+    dc_push_field_lit(&fields, "model", dc_jstr(model_id));
+    dc_push_field_lit(&fields, "input", JsonT::JArray(joined));
+    dc_push_field_lit(&fields, "questions", final_questions);
+    return dc_obj(fields);
+}
+
+fn dc_encode_google(provider: Str, route: Str, model_id: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let resolution: DcOptStr = dc_opt_str_none();
+    if native.has {
+        resolution = dc_opt_str_of(
+            dc_str_field_lit("mediaResolution", &native.value));
+    };
+    let native_rest: DcOptJson = dc_google_native_rest(native);
+    let blocks_r: Result<Vec<JsonT>, DcError> =
+        dc_google_blocks(provider, route, resolution, parts);
+    let blocks: Vec<JsonT> = match blocks_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let joined: Vec<JsonT> = dc_google_join_text(&blocks);
+    let q_r: Result<JsonT, DcError> = dc_encode_questions(questions);
+    let questions_json: JsonT = match q_r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let overrides: Vec<JsonTField> = dc_google_overrides(questions);
+    let final_questions: JsonT =
+        dc_google_apply_overrides(questions_json, &overrides);
+    return Ok(dc_google_body(native_rest, http_body, model_id, joined,
+        final_questions));
+}
+
+fn dc_usage_google(u: &JsonT) -> JsonT {
+    let input: DcOptF = dc_num_field("total_input_tokens", u);
+    let output: DcOptF = dc_num_field("total_output_tokens", u);
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_opt_num(&fields, "inputTokens", input);
+    dc_push_opt_num(&fields, "outputTokens", output);
+    dc_push_opt_num(&fields, "totalTokens",
+        dc_total_tokens(input, output, dc_num_field("total_tokens", u)));
+    return dc_obj(fields);
+}
+
+fn dc_usage_opt_google(data: &JsonT) -> DcOptJson {
+    let usage_json: Option<JsonT> = dc_field_lit("usage", data);
+    return match usage_json {
+        Some(u) => { dc_opt_json_some(dc_usage_google(&u)) },
+        None => { dc_opt_json_none() }
+    };
+}
+
+fn dc_native_opt_google(metadata_key: Str, data: &JsonT) -> DcOptJson {
+    let usage_json: Option<JsonT> = dc_field_lit("usage", data);
+    return match usage_json {
+        Some(u) => {
+            let inner: Vec<JsonTField> = Vec::new();
+            dc_push_field_lit(&inner, "usage", u);
+            let outer: Vec<JsonTField> = Vec::new();
+            dc_push_field(&outer, metadata_key, dc_obj(inner));
+            dc_opt_json_some(dc_obj(outer))
+        },
+        None => { dc_opt_json_none() }
+    };
+}
+
+fn dc_decode_google(metadata_key: Str, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    if !dc_answers_keys_ok(questions, data) {
+        return Err(dc_invalid_output(
+            dc_s("Google Decisions answers do not match the requested questions")));
+    };
+    let usage: DcOptJson = dc_usage_opt_google(data);
+    let native: DcOptJson = dc_native_opt_google(metadata_key, data);
+    let answers: Vec<JsonT> =
+        dc_map_to_answers(questions, dc_field_lit("answers", data));
+    return Ok(dc_response_new(answers, usage, native));
+}
+
+// ---- Cloudflare Run ----
+
+fn dc_encode_cloudflare(provider: Str, route: Str, model_id: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let r: Result<JsonT, DcError> = dc_encode_system_one(
+        provider, route, dc_s("root"), native, http_body, parts, questions);
+    let input: JsonT = match r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    dc_push_field_lit(&fields, "model", dc_jstr(model_id));
+    dc_push_field_lit(&fields, "input", input);
+    return Ok(dc_obj(fields));
+}
+
+fn dc_cloudflare_inner(result: &JsonT) -> JsonT {
+    let has_answers: bool = match dc_field_lit("answers", result) {
+        Some(a) => { true },
+        None => { false }
+    };
+    if has_answers {
+        return dc_clone(result);
+    };
+    let nested: Option<JsonT> = dc_field_lit("result", result);
+    return match nested {
+        Some(n) => { n },
+        None => { JsonT::JNull }
+    };
+}
+
+fn dc_decode_cloudflare(metadata_key: Str, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    let result: Option<JsonT> = dc_field_lit("result", data);
+    return match result {
+        Some(r) => {
+            let inner: JsonT = dc_cloudflare_inner(&r);
+            dc_decode_system_one(metadata_key, questions, &inner)
+        },
+        None => {
+            Err(dc_invalid_output(dc_s("Cloudflare Run response has no result")))
+        }
+    };
+}
+
+fn dc_path_of_api(api: Str) -> Str {
+    if dc_eq_lit(api, "system-one") { return dc_s("/systemone"); };
+    if dc_eq_lit(api, "openai-decisions") { return dc_s("/decisions"); };
+    if dc_eq_lit(api, "google-decisions") { return dc_s("/decisions"); };
+    return dc_s("");
+}
+
+struct DcQueryPair {
+    key: Str,
+    value: Str,
+}
+
+fn dc_query_pair(key: Str, value: Str) -> DcQueryPair {
+    return DcQueryPair { key: key, value: value };
+}
+
+// Injected send outcome: Ok data, or Error error.
+struct DcTransport {
+    has_error: bool,
+    error: DcError,
+    data: JsonT,
+}
+
+fn dc_transport_ok(data: JsonT) -> DcTransport {
+    return DcTransport {
+        has_error: false, error: dc_error_empty(), data: data,
+    };
+}
+
+fn dc_transport_err(error: DcError) -> DcTransport {
+    return DcTransport {
+        has_error: true, error: error, data: JsonT::JNull,
+    };
+}
+
+struct DcGenerateOut {
+    sent: bool,
+    url: Str,
+    body: JsonT,
+    ok: bool,
+    response: DcResponse,
+    error: DcError,
+}
+
+fn dc_generate_out_empty() -> DcGenerateOut {
+    return DcGenerateOut {
+        sent: false, url: dc_s(""), body: JsonT::JNull, ok: false,
+        response: dc_response_empty(), error: dc_error_empty(),
+    };
+}
+
+fn dc_out_set_body(out: &DcGenerateOut, body: JsonT) -> void {
+    out.body = body;
+}
+
+fn dc_out_set_response(out: &DcGenerateOut, response: DcResponse) -> void {
+    out.response = response;
+}
+
+fn dc_out_set_error(out: &DcGenerateOut, error: DcError) -> void {
+    out.error = error;
+}
+
+fn dc_generate_fail_into(out: &DcGenerateOut, sent: bool, url: Str, body: JsonT, error: DcError) -> void {
+    out.sent = sent;
+    out.url = url;
+    dc_out_set_body(out, body);
+    out.ok = false;
+    dc_out_set_error(out, error);
+}
+
+fn dc_default_media_input(provider: Str) -> Str {
+    if dc_eq_lit(provider, "openrouter") { return dc_s("state"); };
+    if dc_eq_lit(provider, "baseten") { return dc_s("state.messages"); };
+    if dc_eq_lit(provider, "openai-compatible") { return dc_s("root"); };
+    return dc_s("assets");
+}
+
+fn dc_generate_encode_system(model: &DcModel, media_input: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    let r: Result<JsonT, DcError> = dc_encode_system_one(
+        model.provider, model.api, media_input, native, http_body,
+        parts, questions);
+    let body: JsonT = match r {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if dc_json_kind(&body) == 5 {
+        let fields: Vec<JsonTField> = dc_object_fields(&body);
+        dc_push_field_lit(&fields, "model", dc_jstr(model.model_id));
+        return Ok(dc_obj(fields));
+    };
+    return Ok(body);
+}
+
+fn dc_generate_encode(model: &DcModel, media_input: Str, native: DcOptJson, http_body: DcOptJson, parts: &Vec<DcPart>, questions: &Vec<JsonT>) -> Result<JsonT, DcError> {
+    if dc_eq_lit(model.api, "system-one") {
+        return dc_generate_encode_system(model, media_input, native,
+            http_body, parts, questions);
+    };
+    if dc_eq_lit(model.api, "openai-decisions") {
+        return dc_encode_openai(model.provider, model.api, model.model_id,
+            native, http_body, parts, questions);
+    };
+    if dc_eq_lit(model.api, "google-decisions") {
+        return dc_encode_google(model.provider, model.api, model.model_id,
+            native, http_body, parts, questions);
+    };
+    if dc_eq_lit(model.api, "cloudflare-run-decisions") {
+        return dc_encode_cloudflare(model.provider, model.api,
+            model.model_id, native, http_body, parts, questions);
+    };
+    let msg: Str = dc_cat(dc_s("unknown decision api: "), model.api);
+    return Err(dc_invalid_request(msg));
+}
+
+fn dc_generate_decode_a(model: &DcModel, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    if dc_eq_lit(model.api, "system-one") {
+        return dc_decode_system_one(model.metadata_key, questions, data);
+    };
+    return dc_decode_openai(model.metadata_key, questions, data);
+}
+
+fn dc_generate_decode_b(model: &DcModel, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    if dc_eq_lit(model.api, "google-decisions") {
+        return dc_decode_google(model.metadata_key, questions, data);
+    };
+    return dc_decode_cloudflare(model.metadata_key, questions, data);
+}
+
+fn dc_generate_decode(model: &DcModel, questions: &Vec<JsonT>, data: &JsonT) -> Result<DcResponse, DcError> {
+    if dc_eq_lit(model.api, "system-one")
+        || dc_eq_lit(model.api, "openai-decisions") {
+        return dc_generate_decode_a(model, questions, data);
+    };
+    return dc_generate_decode_b(model, questions, data);
+}
+
+fn dc_generate_url(model: &DcModel, query: &Vec<DcQueryPair>) -> Str {
+    let url: Str = dc_cat(art_trim_base_url(model.base_url),
+        dc_path_of_api(model.api));
+    if len(query) > 0 {
+        let pairs: Vec<ArtQueryPair> = Vec::new();
+        let i: i64 = 0;
+        while i < len(query) {
+            let values: Vec<Str> = Vec::new();
+            values.push(query[i].value);
+            pairs.push(ArtQueryPair { key: query[i].key, values: values });
+            i = i + 1;
+        }
+        url = art_apply_query(url, pairs);
+    };
+    return url;
+}
+
+fn dc_generate_checked_into(out: &DcGenerateOut, url: Str, body: JsonT, response: DcResponse, questions: &Vec<JsonT>) -> void {
+    let matched: bool = dc_answers_match(questions, &response.answers);
+    if !matched {
+        dc_generate_fail_into(out, true, url, body, dc_invalid_output(
+            dc_s("Decision answers do not match the requested questions")));
+        return;
+    };
+    out.sent = true;
+    out.url = url;
+    dc_out_set_body(out, body);
+    out.ok = true;
+    dc_out_set_response(out, response);
+}
+
+fn dc_generate_decoded_into(out: &DcGenerateOut, url: Str, body: JsonT, decoded: Result<DcResponse, DcError>, questions: &Vec<JsonT>) -> void {
+    match decoded {
+        Ok(response) => {
+            dc_generate_checked_into(out, url, body, response, questions);
+        },
+        Err(e) => { dc_generate_fail_into(out, true, url, body, e); }
+    }
+}
+
+fn dc_generate_finish_into(out: &DcGenerateOut, transport: DcTransport, model: &DcModel, url: Str, body: JsonT, questions: &Vec<JsonT>) -> void {
+    if transport.has_error {
+        dc_generate_fail_into(out, true, url, body, transport.error);
+        return;
+    };
+    let decoded: Result<DcResponse, DcError> =
+        dc_generate_decode(model, questions, &transport.data);
+    dc_generate_decoded_into(out, url, body, decoded, questions);
+}
+
+// generate ~send model ~native ~http_body ~query parts
+// questions, with the send outcome scripted in transport and
+// the result written into out (a caller-provided
+// dc_generate_out_empty()): out.sent/out.url/out.body record
+// the send call, out.ok/out.response/out.error the result.
+// The out-parameter shape keeps the large DcGenerateOut
+// aggregate from being deep-copied at every stage (fn-size
+// guard, GAPS G9/G21 pressure).
+fn dc_generate(transport: DcTransport, model: DcModel, native: DcOptJson, http_body: DcOptJson, query: &Vec<DcQueryPair>, parts: &Vec<DcPart>, questions: &Vec<JsonT>, out: &DcGenerateOut) -> void {
+    let valid: Result<i64, DcError> = dc_validate_questions(questions);
+    match valid {
+        Ok(v) => { },
+        Err(e) => {
+            dc_generate_fail_into(out, false, dc_s(""), JsonT::JNull, e);
+            return;
+        }
+    }
+    let media_input: Str = dc_default_media_input(model.provider);
+    if model.media_input.has {
+        media_input = model.media_input.value;
+    };
+    let encoded: Result<JsonT, DcError> = dc_generate_encode(
+        &model, media_input, native, http_body, parts, questions);
+    let body: JsonT = match encoded {
+        Ok(v) => { v },
+        Err(e) => {
+            dc_generate_fail_into(out, false, dc_s(""), JsonT::JNull, e);
+            return;
+        }
+    };
+    let url: Str = dc_generate_url(&model, query);
+    dc_generate_finish_into(out, transport, &model, url, body, questions);
+}
