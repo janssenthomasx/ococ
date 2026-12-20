@@ -1,0 +1,4 @@
+name = "session_store"
+deps = ["str_util", "float_bits_util"]
+entry = "src/session_store.sla"
+oracle = "lib/session_store.ml (real module; Session/Message/Fuzzy/Json/Session_execution/Permission/Background_jobs/Session_environment are scripted mirror stubs in tests/stubs/)"

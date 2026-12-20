@@ -1,0 +1,1505 @@
+// Differential harness for the session_store crate.
+// Mirrors session_store_oracle.ml line for line: same
+// scripted backend rows, clock, id counter and print
+// formats.
+@import "../src/session_store.sla"
+
+fn hs(s: string) -> Str {
+    return ss_s(s);
+}
+
+fn line(parts: Vec<Str>) {
+    str_println(ss_strs_join(&parts, hs("")));
+}
+
+fn print_log(w: &SsWorld, label: Str) {
+    let i: i64 = 0;
+    while i < len(w.log) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" LOG "));
+        parts.push(w.log[i]);
+        line(parts);
+        i = i + 1;
+    }
+    w.log = Vec::new();
+}
+
+fn print_res(w: &SsWorld, label: Str, r: SsResHandle) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok "));
+        parts.push(ss_session_summary(w, r.handle));
+    } else {
+        parts.push(hs(" err notfound:"));
+        parts.push(r.err);
+    };
+    line(parts);
+}
+
+fn print_opt(w: &SsWorld, label: Str, h: i64) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if h >= 0 {
+        parts.push(hs(" some "));
+        parts.push(ss_session_summary(w, h));
+    } else {
+        parts.push(hs(" none"));
+    };
+    line(parts);
+}
+
+fn print_same(label: Str, a: i64, b: i64) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" same="));
+    parts.push(ss_bool_str(a == b && a >= 0));
+    line(parts);
+}
+
+fn ids_of(w: &SsWorld, handles: &Vec<i64>) -> Str {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(handles) {
+        ids.push(w.sessions[handles[i]].id);
+        i = i + 1;
+    }
+    return ss_strs_join(&ids, hs(","));
+}
+
+fn print_sessions(w: &SsWorld, label: Str, handles: Vec<i64>) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ["));
+    parts.push(ids_of(w, &handles));
+    parts.push(hs("]"));
+    line(parts);
+    let i: i64 = 0;
+    while i < len(handles) {
+        let p2: Vec<Str> = Vec::new();
+        p2.push(label);
+        p2.push(hs("> "));
+        p2.push(ss_session_summary(w, handles[i]));
+        line(p2);
+        i = i + 1;
+    }
+}
+
+fn print_ids(w: &SsWorld, label: Str, handles: Vec<i64>) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ["));
+    parts.push(ids_of(w, &handles));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn print_res_unit(label: Str, r: SsResUnit) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok"));
+    } else {
+        parts.push(hs(" err notfound:"));
+        parts.push(r.err);
+    };
+    line(parts);
+}
+
+fn msg_render(m: SsMsg) -> Str {
+    return ss_cat3(ss_cat3(m.id, hs(":"), m.typ), hs(":"), ss_i64_str(m.body.len as i64));
+}
+
+fn print_res_msg(label: Str, r: SsResMsg) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok "));
+        parts.push(msg_render(r.msg));
+    } else {
+        parts.push(hs(" err notfound:"));
+        parts.push(r.err);
+    };
+    line(parts);
+}
+
+fn print_res_msgs(label: Str, r: SsResMsgs) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok ["));
+        let rendered: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(r.msgs) {
+            rendered.push(msg_render(r.msgs[i]));
+            i = i + 1;
+        }
+        parts.push(ss_strs_join(&rendered, hs(",")));
+        parts.push(hs("]"));
+    } else {
+        parts.push(hs(" err notfound:"));
+        parts.push(r.err);
+    };
+    line(parts);
+}
+
+fn print_owner(label: Str, o: SsOwner) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if o.has {
+        parts.push(hs(" some "));
+        parts.push(o.session_id);
+        parts.push(hs(" "));
+        parts.push(msg_render(o.msg));
+    } else {
+        parts.push(hs(" none"));
+    };
+    line(parts);
+}
+
+fn print_bool(label: Str, v: bool) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(ss_bool_str(v));
+    line(parts);
+}
+
+fn print_est(w: &SsWorld, label: Str, h: i64) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" est="));
+    parts.push(ss_i64_str(ss_estimate_bytes(w, h)));
+    parts.push(hs(" fp="));
+    parts.push(ss_fingerprint(w, h));
+    line(parts);
+}
+
+fn print_dump(w: &SsWorld, label: Str, store: &SsStore) {
+    let lines: Vec<Str> = ss_store_dump(w, store);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" "));
+        parts.push(lines[i]);
+        line(parts);
+        i = i + 1;
+    }
+}
+
+fn print_be(w: &SsWorld, label: Str) {
+    let lines: Vec<Str> = ss_be_dump(w);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" "));
+        parts.push(lines[i]);
+        line(parts);
+        i = i + 1;
+    }
+}
+
+fn hs_hex(s: Str) -> Str {
+    let hex: Str = hs("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        out.push(str_byte(hex, (b >> 4) as u64) as u8);
+        out.push(str_byte(hex, (b & 15) as u64) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn print_tm(label: Str, pattern: Str, title: Str) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" tm "));
+    parts.push(hs_hex(pattern));
+    parts.push(hs(" "));
+    parts.push(hs_hex(title));
+    parts.push(hs(" = "));
+    parts.push(ss_bool_str(ss_title_matches(pattern, title)));
+    line(parts);
+}
+
+fn hs_bytes(bytes: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bytes) {
+        out.push(bytes[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ca(id: Str) -> SsCreateArgs {
+    let args: SsCreateArgs = ss_create_args();
+    args.has_id = true;
+    args.id = id;
+    return args;
+}
+
+fn seed(w: &SsWorld, args: &SsMakeArgs) {
+    let h: i64 = ss_make_session(w, args);
+    ss_be_seed(w, h);
+}
+
+fn sign(v: i64) -> i64 {
+    if v < 0 { return -1; };
+    if v > 0 { return 1; };
+    return 0;
+}
+
+
+fn meta_push(out: &Vec<SsMetaField>, key: Str, value: SsJson) {
+    out.push(SsMetaField { key: key, value: value });
+}
+
+fn make_meta1() -> Vec<SsMetaField> {
+    let meta1: Vec<SsMetaField> = Vec::new();
+    meta_push(&meta1, hs("k1"), ss_json_text(hs("v1")));
+    meta_push(&meta1, hs("n"), ss_json_num(hs("42")));
+    return meta1;
+}
+
+fn make_perm1() -> Str {
+    let perm1: Vec<SsJsonField> = Vec::new();
+    perm1.push(SsJsonField { key: hs("edit"), value: ss_json_bool(true) });
+    return ss_json_render(ss_json_obj(perm1));
+}
+
+fn make_args1() -> SsCreateArgs {
+    let args1: SsCreateArgs = ca(hs("s1"));
+    args1.title = Some(hs("Hello World"));
+    args1.agent = Some(hs("build"));
+    args1.model = Some(SsModel { id: hs("m1"), provider: hs("p1"), variant: None });
+    args1.project = Some(hs("proj1"));
+    args1.has_location = true;
+    args1.directory = hs("/a");
+    args1.workspace = Some(hs("ws1"));
+    args1.subpath = Some(hs("sub"));
+    args1.metadata = Some(make_meta1());
+    args1.permissions = Some(make_perm1());
+    return args1;
+}
+
+fn phase_a(w: &SsWorld) {
+    w.now = 1000;
+    w.cwd = hs("/cwd");
+    let a: SsStore = ss_create_store();
+    print_dump(w, hs("A01"), &a);
+    let args1: SsCreateArgs = make_args1();
+    let r_s1: SsResHandle = phase_a_create1(w, &a, args1);
+    phase_a_create2(w, &a);
+    phase_a_create3(w, &a, r_s1.handle);
+    phase_a_msgs(w, &a);
+    phase_a_update(w, &a);
+}
+
+fn phase_a_create1(w: &SsWorld, a: &SsStore, args1: SsCreateArgs) -> SsResHandle {
+    let r_s1: SsResHandle = ss_create(w, a, args1);
+    print_res(w, hs("A02"), r_s1);
+    let args1b: SsCreateArgs = ca(hs("s1"));
+    args1b.title = Some(hs("Other"));
+    print_res(w, hs("A03"), ss_create(w, a, args1b));
+    return r_s1;
+}
+
+fn phase_a_create2(w: &SsWorld, a: &SsStore) {
+    w.now = 2000;
+    let args_c1: SsCreateArgs = ca(hs("c1"));
+    args_c1.parent = Some(hs("s1"));
+    print_res(w, hs("A04"), ss_create(w, a, args_c1));
+    let args_c2: SsCreateArgs = ca(hs("c2"));
+    args_c2.parent = Some(hs("s1"));
+    args_c2.project = Some(hs("proj2"));
+    args_c2.has_location = true;
+    args_c2.directory = hs("/b");
+    args_c2.workspace = None;
+    args_c2.subpath = Some(hs("x"));
+    args_c2.metadata = Some(Vec::new());
+    args_c2.permissions = Some(ss_json_render(ss_json_null()));
+    args_c2.agent = Some(hs("plan"));
+    args_c2.model = Some(SsModel { id: hs("m2"), provider: hs("p2"), variant: Some(hs("fast")) });
+    args_c2.title = Some(hs("Child Two"));
+    print_res(w, hs("A05"), ss_create(w, a, args_c2));
+    let args_o: SsCreateArgs = ca(hs("orphan"));
+    args_o.parent = Some(hs("nope"));
+    print_res(w, hs("A06"), ss_create(w, a, args_o));
+}
+
+fn phase_a_create3(w: &SsWorld, a: &SsStore, s1_handle: i64) {
+    w.now = 2100;
+    let args_auto: SsCreateArgs = ss_create_args();
+    args_auto.title = Some(hs("Auto One"));
+    print_res(w, hs("A07"), ss_create(w, a, args_auto));
+    let args_auto2: SsCreateArgs = ss_create_args();
+    print_res(w, hs("A08"), ss_create(w, a, args_auto2));
+    let g_s1: i64 = ss_get(w, a, hs("s1"));
+    print_same(hs("A09"), s1_handle, g_s1);
+    print_opt(w, hs("A09b"), ss_get(w, a, hs("s1")));
+    print_opt(w, hs("A10"), ss_get(w, a, hs("ghost")));
+}
+
+fn phase_a_msgs(w: &SsWorld, a: &SsStore) {
+    w.now = 2200;
+    print_res_msg(hs("A11"), ss_append_message(w, a, hs("s1"), ss_msg(hs("m1"), hs("user"), 10)));
+    print_res_msg(hs("A12"), ss_append_message(w, a, hs("s1"), ss_msg(hs("m2"), hs("assistant"), 20)));
+    print_res_msg(hs("A13"), ss_append_message(w, a, hs("s1"), ss_msg(hs("m3"), hs("user"), 0)));
+    w.now = 2300;
+    print_res_msg(hs("A14"), ss_append_message(w, a, hs("s1"), ss_msg(hs("m2"), hs("system"), 99)));
+    print_res_msg(hs("A15"), ss_append_message(w, a, hs("ghost"), ss_msg(hs("m9"), hs("user"), 1)));
+    print_res_msgs(hs("A16"), ss_messages(w, a, hs("s1"), 1, false, 0, false, hs("")));
+    print_res_msgs(hs("A17"), ss_messages(w, a, hs("s1"), 0, false, 0, false, hs("")));
+    print_res_msgs(hs("A18"), ss_messages(w, a, hs("s1"), 1, true, 2, false, hs("")));
+    print_res_msgs(hs("A19"), ss_messages(w, a, hs("s1"), 0, true, 0, false, hs("")));
+    print_res_msgs(hs("A20"), ss_messages(w, a, hs("s1"), 1, false, 0, true, hs("user")));
+    print_res_msgs(hs("A21"), ss_messages(w, a, hs("s1"), 1, false, 0, true, hs("assistant")));
+    print_res_msgs(hs("A22"), ss_messages(w, a, hs("s1"), 1, true, 5, true, hs("system")));
+    print_res_msgs(hs("A23"), ss_messages(w, a, hs("ghost"), 1, false, 0, false, hs("")));
+    print_res_msgs(hs("A24"), ss_messages(w, a, hs("s1"), 1, true, -3, false, hs("")));
+}
+
+fn phase_a_update(w: &SsWorld, a: &SsStore) {
+    w.now = 3000;
+    print_res(w, hs("A25"), ss_update(w, a, hs("s1"), SsUpdateArgs { has_title: true, title: hs("New Title"), archived_kind: 0 }));
+    w.now = 4000;
+    print_res(w, hs("A26"), ss_update(w, a, hs("s1"), SsUpdateArgs { has_title: false, title: hs(""), archived_kind: 1 }));
+    w.now = 5000;
+    print_res(w, hs("A27"), ss_update(w, a, hs("s1"), SsUpdateArgs { has_title: false, title: hs(""), archived_kind: 1 }));
+    w.now = 5100;
+    print_res(w, hs("A28"), ss_unarchive(w, a, hs("s1")));
+    w.now = 5200;
+    print_res(w, hs("A29"), ss_archive(w, a, hs("s1")));
+    print_res(w, hs("A30"), ss_update(w, a, hs("ghost"), SsUpdateArgs { has_title: true, title: hs("X"), archived_kind: 0 }));
+    w.now = 5300;
+    print_res(w, hs("A31"), ss_update(w, a, hs("s1"), SsUpdateArgs { has_title: false, title: hs(""), archived_kind: 0 }));
+    print_opt(w, hs("A32"), ss_get_metadata(w, a, hs("s1")));
+    print_opt(w, hs("A33"), ss_cached(w, a, hs("s1")));
+    print_opt(w, hs("A34"), ss_cached(w, a, hs("ghost")));
+    print_bool(hs("A35a"), ss_is_cached(w, a, hs("s1")));
+    print_bool(hs("A35b"), ss_is_cached(w, a, hs("ghost")));
+    let p35: Vec<Str> = Vec::new();
+    p35.push(hs("A35c cached_count="));
+    p35.push(ss_i64_str(ss_cached_count(&a)));
+    line(p35);
+    let cids: Vec<Str> = ss_cached_ids(w, a);
+    let si: i64 = 1;
+    while si < len(cids) {
+        let sj: i64 = si;
+        while sj > 0 && ss_str_cmp(cids[sj - 1], cids[sj]) > 0 {
+            let tmp: Str = cids[sj - 1];
+            cids[sj - 1] = cids[sj];
+            cids[sj] = tmp;
+            sj = sj - 1;
+        }
+        si = si + 1;
+    }
+    let p35d: Vec<Str> = Vec::new();
+    p35d.push(hs("A35d cached_ids=["));
+    p35d.push(ss_strs_join(&cids, hs(",")));
+    p35d.push(hs("]"));
+    line(p35d);
+    print_dump(w, hs("A36"), a);
+    print_log(w, hs("A37"));
+}
+
+fn mk_b(w: &SsWorld, b: &SsStore, id: Str, now: i64, title: Option<Str>, directory: Str, project: Option<Str>) {
+    w.now = now;
+    let args: SsMakeArgs = ss_make_args(id);
+    args.title = title;
+    args.project = project;
+    args.has_location = true;
+    args.directory = directory;
+    args.workspace = None;
+    let h: i64 = ss_make_session(w, &args);
+    let put_h: i64 = ss_put(w, b, h);
+}
+
+fn la_search(pattern: Str) -> SsListArgs {
+    let args: SsListArgs = ss_list_args();
+    args.search = Some(pattern);
+    return args;
+}
+
+fn phase_a2(w: &SsWorld) {
+    let b: SsStore = ss_create_store();
+    mk_b(w, &b, hs("a1"), 100, Some(hs("Alpha")), hs("/a"), Some(hs("p1")));
+    mk_b(w, &b, hs("a2"), 300, Some(hs("beta ALPHA")), hs("/b"), Some(hs("p1")));
+    mk_b(w, &b, hs("a3"), 300, Some(hs("gamma")), hs("/a"), Some(hs("p2")));
+    let g_a3: i64 = ss_get(w, &b, hs("a3"));
+    if g_a3 >= 0 { w.sessions[g_a3].subpath = Some(hs("s/x")); };
+    mk_b(w, &b, hs("a4"), 200, None, hs("/a"), None);
+    w.now = 400;
+    let args_a5: SsMakeArgs = ss_make_args(hs("a5"));
+    args_a5.title = Some(hs("aXb"));
+    args_a5.parent = Some(hs("a1"));
+    args_a5.subpath = Some(hs(""));
+    let h_a5: i64 = ss_make_session(w, &args_a5);
+    let put_a5: i64 = ss_put(w, &b, h_a5);
+    mk_b(w, &b, hs("a6"), 500, Some(hs("100%_done")), hs("/a"), None);
+    let g_a6: i64 = ss_get(w, &b, hs("a6"));
+    if g_a6 >= 0 { w.sessions[g_a6].archived = Some(550); };
+    mk_b(w, &b, hs("a7"), 700, Some(hs("Äpfel")), hs("/a"), None);
+    mk_b(w, &b, hs("a8"), 800, Some(hs("Σigma ς")), hs("/a"), None);
+    mk_b(w, &b, hs("a9"), 900, Some(hs("ßeta")), hs("/a"), None);
+    mk_b(w, &b, hs("a10"), 1000, Some(hs("İstanbul")), hs("/a"), None);
+    mk_b(w, &b, hs("a11"), 1100, Some(hs("Μu µ")), hs("/a"), None);
+    let kelvin: Vec<i64> = Vec::new();
+    kelvin.push(226);
+    kelvin.push(132);
+    kelvin.push(170);
+    mk_b(w, &b, hs("a12"), 1200, Some(ss_cat3(hs("K"), hs_bytes(kelvin), hs("elvin Ａ"))), hs("/a"), None);
+    let bad_bytes: Vec<i64> = Vec::new();
+    bad_bytes.push(255);
+    bad_bytes.push(254);
+    bad_bytes.push(97);
+    bad_bytes.push(98);
+    bad_bytes.push(99);
+    mk_b(w, &b, hs("a13"), 1300, Some(hs_bytes(bad_bytes)), hs("/a"), None);
+    mk_b(w, &b, hs("a14"), 1400, Some(hs("ſecret ı")), hs("/a"), None);
+    mk_b(w, &b, hs("a15"), 1500, Some(hs("")), hs("/a"), None);
+    mk_b(w, &b, hs("a16"), 1600, Some(hs("Ÿÿ")), hs("/a"), None);
+    phase_list_1(w, &b);
+    phase_list_2(w, &b);
+    phase_list_3(w, &b);
+    phase_tm_1(w);
+    phase_tm_2(w);
+}
+
+fn phase_list_1(w: &SsWorld, b: &SsStore) {
+    print_sessions(w, hs("L01"), ss_list(w, b, ss_list_args()));
+    let la2: SsListArgs = ss_list_args();
+    la2.order = 0;
+    print_ids(w, hs("L02"), ss_list(w, b, la2));
+    let la3: SsListArgs = ss_list_args();
+    la3.limit = 2;
+    print_ids(w, hs("L03"), ss_list(w, b, la3));
+    let la4: SsListArgs = ss_list_args();
+    la4.limit = 0;
+    print_ids(w, hs("L04"), ss_list(w, b, la4));
+    let la5: SsListArgs = ss_list_args();
+    la5.limit = -5;
+    print_ids(w, hs("L05"), ss_list(w, b, la5));
+    let la6: SsListArgs = ss_list_args();
+    la6.parent_kind = 1;
+    print_ids(w, hs("L06"), ss_list(w, b, la6));
+    let la7: SsListArgs = ss_list_args();
+    la7.parent_kind = 2;
+    la7.parent_id = hs("a1");
+    print_ids(w, hs("L07"), ss_list(w, b, la7));
+    let la8: SsListArgs = ss_list_args();
+    la8.parent_kind = 2;
+    la8.parent_id = hs("ghost");
+    print_ids(w, hs("L08"), ss_list(w, b, la8));
+    print_ids(w, hs("L09"), ss_list(w, b, la_search(hs("alpha"))));
+    print_ids(w, hs("L10"), ss_list(w, b, la_search(hs("ALPHA"))));
+    print_ids(w, hs("L11"), ss_list(w, b, la_search(hs("a%b"))));
+    print_ids(w, hs("L12"), ss_list(w, b, la_search(hs("a_b"))));
+    print_ids(w, hs("L13"), ss_list(w, b, la_search(hs("%"))));
+    print_ids(w, hs("L14"), ss_list(w, b, la_search(hs("_"))));
+    print_ids(w, hs("L15"), ss_list(w, b, la_search(hs(""))));
+}
+
+fn phase_list_2(w: &SsWorld, b: &SsStore) {
+    print_ids(w, hs("L16"), ss_list(w, b, la_search(hs("äpfel"))));
+    print_ids(w, hs("L17"), ss_list(w, b, la_search(hs("ÄPFEL"))));
+    print_ids(w, hs("L18"), ss_list(w, b, la_search(hs("ς"))));
+    print_ids(w, hs("L19"), ss_list(w, b, la_search(hs("Σ"))));
+    print_ids(w, hs("L20"), ss_list(w, b, la_search(hs("ß"))));
+    print_ids(w, hs("L21"), ss_list(w, b, la_search(hs("SS"))));
+    print_ids(w, hs("L22"), ss_list(w, b, la_search(hs("i"))));
+    print_ids(w, hs("L23"), ss_list(w, b, la_search(hs("µ"))));
+    print_ids(w, hs("L24"), ss_list(w, b, la_search(hs("Μ"))));
+    print_ids(w, hs("L25"), ss_list(w, b, la_search(hs("k"))));
+    let kelvin2: Vec<i64> = Vec::new();
+    kelvin2.push(226);
+    kelvin2.push(132);
+    kelvin2.push(170);
+    print_ids(w, hs("L26"), ss_list(w, b, la_search(hs_bytes(kelvin2))));
+    print_ids(w, hs("L27"), ss_list(w, b, la_search(hs("a"))));
+    print_ids(w, hs("L28"), ss_list(w, b, la_search(hs("Ａ"))));
+    print_ids(w, hs("L29"), ss_list(w, b, la_search(hs("ſ"))));
+    print_ids(w, hs("L30"), ss_list(w, b, la_search(hs("s"))));
+    print_ids(w, hs("L31"), ss_list(w, b, la_search(hs("ı"))));
+    print_ids(w, hs("L32"), ss_list(w, b, la_search(hs("ÿ"))));
+    print_ids(w, hs("L33"), ss_list(w, b, la_search(hs("Ÿ"))));
+    print_ids(w, hs("L34"), ss_list(w, b, la_search(hs("abc"))));
+    print_ids(w, hs("L35"), ss_list(w, b, la_search(hs("___"))));
+}
+
+fn phase_list_3(w: &SsWorld, b: &SsStore) {
+    let la36: SsListArgs = ss_list_args();
+    la36.directory = Some(hs("/a"));
+    print_ids(w, hs("L36"), ss_list(w, b, la36));
+    let la37: SsListArgs = ss_list_args();
+    la37.directory = Some(hs("/b"));
+    print_ids(w, hs("L37"), ss_list(w, b, la37));
+    let la38: SsListArgs = ss_list_args();
+    la38.project_id = Some(hs("p2"));
+    print_ids(w, hs("L38"), ss_list(w, b, la38));
+    let la39: SsListArgs = ss_list_args();
+    la39.subpath = Some(hs("s/x"));
+    print_ids(w, hs("L39"), ss_list(w, b, la39));
+    let la40: SsListArgs = ss_list_args();
+    la40.subpath = Some(hs(""));
+    print_ids(w, hs("L40"), ss_list(w, b, la40));
+    let la41: SsListArgs = ss_list_args();
+    la41.archived = Some(true);
+    print_ids(w, hs("L41"), ss_list(w, b, la41));
+    let la42: SsListArgs = ss_list_args();
+    la42.archived = Some(false);
+    print_ids(w, hs("L42"), ss_list(w, b, la42));
+    let la43: SsListArgs = la_search(hs("alpha"));
+    la43.directory = Some(hs("/b"));
+    print_ids(w, hs("L43"), ss_list(w, b, la43));
+    let la44: SsListArgs = ss_list_args();
+    la44.order = 0;
+    la44.parent_kind = 1;
+    la44.limit = 3;
+    print_ids(w, hs("L44"), ss_list(w, b, la44));
+    print_ids(w, hs("L45"), ss_children(w, b, hs("a1")));
+    print_ids(w, hs("L46"), ss_children(w, b, hs("ghost")));
+    let la47: SsListArgs = ss_list_args();
+    la47.order = 0;
+    la47.limit = 100;
+    print_ids(w, hs("L47"), ss_list(w, b, la47));
+}
+
+fn phase_tm_1(w: &SsWorld) {
+    print_tm(hs("T01"), hs("a%c"), hs("abc"));
+    print_tm(hs("T02"), hs("a%c"), hs("ac"));
+    print_tm(hs("T03"), hs("a_c"), hs("abc"));
+    print_tm(hs("T04"), hs("a_c"), hs("ac"));
+    print_tm(hs("T05"), hs("%"), hs(""));
+    print_tm(hs("T06"), hs("_"), hs(""));
+    print_tm(hs("T07"), hs(""), hs(""));
+    print_tm(hs("T08"), hs(""), hs("a"));
+    print_tm(hs("T09"), hs("A"), hs("a"));
+    print_tm(hs("T10"), hs("ß"), hs("SS"));
+    print_tm(hs("T11"), hs("SS"), hs("ß"));
+    print_tm(hs("T12"), hs("Σ"), hs("ς"));
+    print_tm(hs("T13"), hs("ς"), hs("Σ"));
+    print_tm(hs("T14"), hs("İ"), hs("i"));
+    print_tm(hs("T15"), hs("i"), hs("İ"));
+    print_tm(hs("T16"), hs("µ"), hs("Μ"));
+    print_tm(hs("T17"), hs("Μ"), hs("µ"));
+    print_tm(hs("T18"), hs("ſ"), hs("S"));
+    print_tm(hs("T19"), hs("S"), hs("ſ"));
+    print_tm(hs("T20"), hs("ı"), hs("I"));
+    print_tm(hs("T21"), hs("I"), hs("ı"));
+    print_tm(hs("T22"), hs("ÿ"), hs("Ÿ"));
+    print_tm(hs("T23"), hs("Ÿ"), hs("ÿ"));
+    print_tm(hs("T24"), hs("Ａ"), hs("ａ"));
+}
+
+fn phase_tm_2(w: &SsWorld) {
+    print_tm(hs("T25"), hs("ａ"), hs("Ａ"));
+    print_tm(hs("T26"), hs("A"), hs("Ａ"));
+    let kelvin3: Vec<i64> = Vec::new();
+    kelvin3.push(226);
+    kelvin3.push(132);
+    kelvin3.push(170);
+    print_tm(hs("T27"), hs_bytes(kelvin3), hs("k"));
+    let kelvin4: Vec<i64> = Vec::new();
+    kelvin4.push(226);
+    kelvin4.push(132);
+    kelvin4.push(170);
+    print_tm(hs("T28"), hs("k"), hs_bytes(kelvin4));
+    print_tm(hs("T29"), hs("ﬀ"), hs("ff"));
+    print_tm(hs("T30"), hs("%a%a%b"), hs("aaab"));
+    print_tm(hs("T31"), hs("%a%a%b"), hs("aaa"));
+    print_tm(hs("T32"), hs("_"), hs("Ä"));
+    print_tm(hs("T33"), hs("__"), hs("Ä"));
+    print_tm(hs("T34"), hs("Ä"), hs("ä"));
+    print_tm(hs("T35"), hs("Ω"), hs("ω"));
+    print_tm(hs("T36"), hs("ω"), hs("Ω"));
+    print_tm(hs("T37"), hs("Ж"), hs("ж"));
+    print_tm(hs("T38"), hs("ж"), hs("Ж"));
+    print_tm(hs("T39"), hs("Ё"), hs("ё"));
+    print_tm(hs("T40"), hs("ё"), hs("Ё"));
+    let b255: Vec<i64> = Vec::new();
+    b255.push(255);
+    let b254: Vec<i64> = Vec::new();
+    b254.push(254);
+    print_tm(hs("T41"), hs_bytes(b255), hs_bytes(b254));
+    let overlong: Vec<i64> = Vec::new();
+    overlong.push(224);
+    overlong.push(128);
+    overlong.push(128);
+    print_tm(hs("T42"), hs("_"), hs_bytes(overlong));
+    let overlong2: Vec<i64> = Vec::new();
+    overlong2.push(224);
+    overlong2.push(128);
+    overlong2.push(128);
+    print_tm(hs("T43"), hs("___"), hs_bytes(overlong2));
+    print_tm(hs("T44"), hs("%a%a%a%b"), hs("aaaaaaaaaaaaaaaaaaaa"));
+    print_tm(hs("T45"), hs("a%z"), hs("az"));
+    print_tm(hs("T46"), hs("%_"), hs(""));
+    print_tm(hs("T47"), hs("%_"), hs("x"));
+}
+
+fn phase_a34(w: &SsWorld) {
+    let c: SsStore = ss_create_store();
+    let i: i64 = 1;
+    while i <= 55 {
+        w.now = 1000 + i;
+        let id: Str = ss_cat(hs("b"), ss_pad6(i));
+        let short_id: Str = str_sub(id, 5, 2);
+        let bid: Str = ss_cat(hs("b"), short_id);
+        let args: SsMakeArgs = ss_make_args(bid);
+        args.title = Some(hs("bulk"));
+        let h: i64 = ss_make_session(w, &args);
+        let put_h: i64 = ss_put(w, &c, h);
+        i = i + 1;
+    }
+    print_ids(w, hs("B01"), ss_list(w, &c, ss_list_args()));
+    let lb2: SsListArgs = ss_list_args();
+    lb2.limit = 100;
+    print_ids(w, hs("B02"), ss_list(w, &c, lb2));
+    let lb3: SsListArgs = ss_list_args();
+    lb3.order = 0;
+    lb3.limit = 3;
+    print_ids(w, hs("B03"), ss_list(w, &c, lb3));
+    w.now = 2000;
+    let args_bc: SsCreateArgs = ca(hs("bchild"));
+    args_bc.parent = Some(hs("b55"));
+    print_res(w, hs("B04"), ss_create(w, &c, args_bc));
+    print_ids(w, hs("B05"), ss_children(w, &c, hs("b55")));
+    let lb6: SsListArgs = ss_list_args();
+    lb6.limit = 2305843009213693951;
+    print_ids(w, hs("B06"), ss_list(w, &c, lb6));
+    let lb7: SsListArgs = ss_list_args();
+    lb7.limit = 4611686018427387903;
+    let all_handles: Vec<i64> = ss_list(w, &c, lb7);
+    let p7: Vec<Str> = Vec::new();
+    p7.push(hs("B07 count="));
+    p7.push(ss_i64_str(len(all_handles)));
+    line(p7);
+    phase_remove(w);
+    let d2: SsStore = phase_misc_1(w);
+    phase_misc_2(w, &d2);
+}
+
+fn phase_remove(w: &SsWorld) {
+    let d: SsStore = ss_create_store();
+    mk_d(w, &d, hs("r1"), 100, None);
+    mk_d(w, &d, hs("r3"), 200, Some(hs("r1")));
+    mk_d(w, &d, hs("r2"), 300, Some(hs("r1")));
+    mk_d(w, &d, hs("r4"), 400, Some(hs("r2")));
+    mk_d(w, &d, hs("r5"), 500, Some(hs("r4")));
+    mk_d(w, &d, hs("r6"), 600, None);
+    w.owner.push(hs("r4"));
+    print_ids(w, hs("R00"), ss_children(w, &d, hs("r1")));
+    print_res_unit(hs("R01"), ss_remove(w, &d, hs("r1")));
+    print_log(w, hs("R01"));
+    print_opt(w, hs("R02"), ss_get(w, &d, hs("r2")));
+    print_ids(w, hs("R03"), ss_list(w, &d, ss_list_args()));
+    print_res_unit(hs("R04"), ss_remove(w, &d, hs("r1")));
+    print_log(w, hs("R04"));
+    print_res_unit(hs("R05"), ss_delete(w, &d, hs("r6")));
+    print_log(w, hs("R05"));
+    print_dump(w, hs("R06"), &d);
+    w.owner = Vec::new();
+    let args_cy1: SsMakeArgs = ss_make_args(hs("cy1"));
+    args_cy1.parent = Some(hs("cy2"));
+    let cy1: i64 = ss_make_session(w, &args_cy1);
+    let args_cy2: SsMakeArgs = ss_make_args(hs("cy2"));
+    args_cy2.parent = Some(hs("cy1"));
+    let cy2: i64 = ss_make_session(w, &args_cy2);
+    let put_cy1: i64 = ss_put(w, &d, cy1);
+    let put_cy2: i64 = ss_put(w, &d, cy2);
+    print_res_unit(hs("R07"), ss_remove(w, &d, hs("cy1")));
+    print_log(w, hs("R07"));
+    print_dump(w, hs("R08"), &d);
+}
+
+fn phase_misc_1(w: &SsWorld) -> SsStore {
+    let d2: SsStore = ss_create_store();
+    w.now = 100;
+    print_res(w, hs("R09"), ss_create(w, &d2, ca(hs("f1"))));
+    print_res(w, hs("R10"), ss_create(w, &d2, ca(hs("f2"))));
+    print_res_msg(hs("R11"), ss_append_message(w, &d2, hs("f1"), ss_msg(hs("fm1"), hs("user"), 3)));
+    print_res_msg(hs("R12"), ss_append_message(w, &d2, hs("f2"), ss_msg(hs("fm2"), hs("assistant"), 4)));
+    print_owner(hs("R13"), ss_find_message_owner(w, &d2, hs("fm1")));
+    print_owner(hs("R14"), ss_find_message_owner(w, &d2, hs("fm2")));
+    print_owner(hs("R15"), ss_find_message_owner(w, &d2, hs("nope")));
+    let args_ext: SsMakeArgs = ss_make_args(hs("ext1"));
+    args_ext.title = Some(hs("External"));
+    let ext1: i64 = ss_make_session(w, &args_ext);
+    print_opt(w, hs("R16"), ss_put(w, &d2, ext1));
+    ss_mark_persisted(w, &d2, hs("ext1"));
+    print_dump(w, hs("R17"), &d2);
+    print_opt(w, hs("R18"), ss_put(w, &d2, ext1));
+    print_dump(w, hs("R19"), &d2);
+    let args_extb: SsMakeArgs = ss_make_args(hs("ext1"));
+    args_extb.title = Some(hs("Replacement"));
+    let ext1b: i64 = ss_make_session(w, &args_extb);
+    print_opt(w, hs("R20"), ss_put(w, &d2, ext1b));
+    print_dump(w, hs("R21"), &d2);
+    print_same(hs("R22"), ext1b, ss_get(w, &d2, hs("ext1")));
+    w.sessions[ext1].title = Some(hs("Old Mutated"));
+    print_opt(w, hs("R23"), ss_get(w, &d2, hs("ext1")));
+    return d2;
+}
+
+fn phase_misc_2(w: &SsWorld, d2: &SsStore) {
+    w.now = 700;
+    let args_empty: SsCreateArgs = ca(hs(""));
+    args_empty.title = Some(hs("Empty Id"));
+    print_res(w, hs("R24"), ss_create(w, d2, args_empty));
+    print_opt(w, hs("R25"), ss_get(w, d2, hs("")));
+    let args_ec: SsCreateArgs = ca(hs("emptychild"));
+    args_ec.parent = Some(hs(""));
+    print_res(w, hs("R26"), ss_create(w, d2, args_ec));
+    print_ids(w, hs("R27"), ss_children(w, d2, hs("")));
+    let lr28: SsListArgs = ss_list_args();
+    lr28.parent_kind = 1;
+    print_ids(w, hs("R28"), ss_list(w, d2, lr28));
+    let e: SsStore = ss_create_store();
+    let tie_ids: Vec<Str> = Vec::new();
+    tie_ids.push(hs("a"));
+    tie_ids.push(hs("A"));
+    tie_ids.push(hs("a1"));
+    tie_ids.push(hs("a10"));
+    tie_ids.push(hs("a2"));
+    let ti: i64 = 0;
+    while ti < len(tie_ids) {
+        w.now = 100;
+        let args: SsMakeArgs = ss_make_args(tie_ids[ti]);
+        let h: i64 = ss_make_session(w, &args);
+        let put_h: i64 = ss_put(w, &e, h);
+        ti = ti + 1;
+    }
+    print_ids(w, hs("R29"), ss_list(w, &e, ss_list_args()));
+    let lr30: SsListArgs = ss_list_args();
+    lr30.order = 0;
+    print_ids(w, hs("R30"), ss_list(w, &e, lr30));
+    w.now = -50;
+    let args_n1: SsMakeArgs = ss_make_args(hs("n1"));
+    let h_n1: i64 = ss_make_session(w, &args_n1);
+    let put_n1: i64 = ss_put(w, &e, h_n1);
+    w.now = -100;
+    let args_n2: SsMakeArgs = ss_make_args(hs("n2"));
+    let h_n2: i64 = ss_make_session(w, &args_n2);
+    let put_n2: i64 = ss_put(w, &e, h_n2);
+    let lr31: SsListArgs = ss_list_args();
+    lr31.order = 0;
+    print_ids(w, hs("R31"), ss_list(w, &e, lr31));
+    print_ids(w, hs("R32"), ss_list(w, &e, ss_list_args()));
+    ss_mark_persisted(w, d2, hs("missing"));
+    ss_forget(w, d2, hs("missing"));
+    print_opt(w, hs("R33"), ss_cached(w, d2, hs("missing")));
+    print_dump(w, hs("R34"), d2);
+    print_log(w, hs("R35"));
+}
+
+fn mk_d(w: &SsWorld, d: &SsStore, id: Str, now: i64, parent: Option<Str>) {
+    w.now = now;
+    let args: SsMakeArgs = ss_make_args(id);
+    args.parent = parent;
+    let h: i64 = ss_make_session(w, &args);
+    let put_h: i64 = ss_put(w, d, h);
+}
+
+fn phase_b(w: &SsWorld) -> SsStore {
+    seeds_b1(w);
+    seeds_b2(w);
+    let f: SsStore = ss_create_store();
+    ss_set_backend(&f);
+    let g_bs1: i64 = phase_b1(w, &f);
+    phase_b2(w, &f, g_bs1);
+    phase_b3(w, &f, g_bs1);
+    phase_b4(w, &f);
+    return f;
+}
+
+fn seeds_b1(w: &SsWorld) {
+    let s_bs1: SsMakeArgs = ss_make_args(hs("bs1"));
+    s_bs1.title = Some(hs("Backend One"));
+    s_bs1.project = Some(hs("bp"));
+    s_bs1.has_location = true;
+    s_bs1.directory = hs("/bd");
+    s_bs1.has_created = true;
+    s_bs1.created = 400;
+    s_bs1.has_updated = true;
+    s_bs1.updated = 500;
+    s_bs1.msgs.push(ss_msg(hs("bm1"), hs("user"), 100));
+    s_bs1.msgs.push(ss_msg(hs("bm2"), hs("assistant"), 200));
+    seed(w, &s_bs1);
+    let s_bs2: SsMakeArgs = ss_make_args(hs("bs2"));
+    s_bs2.title = Some(hs("Backend Two"));
+    s_bs2.parent = Some(hs("bs1"));
+    s_bs2.project = Some(hs("bp2"));
+    s_bs2.has_location = true;
+    s_bs2.directory = hs("/bd2");
+    s_bs2.workspace = Some(hs("bws"));
+    s_bs2.subpath = Some(hs("bsub2"));
+    let meta_bs2: Vec<SsMetaField> = Vec::new();
+    meta_bs2.push(SsMetaField { key: hs("bk"), value: ss_json_text(hs("bv")) });
+    s_bs2.metadata = Some(meta_bs2);
+    s_bs2.has_created = true;
+    s_bs2.created = 450;
+    s_bs2.has_updated = true;
+    s_bs2.updated = 600;
+    s_bs2.msgs.push(ss_msg(hs("bm3"), hs("user"), 10));
+    seed(w, &s_bs2);
+    let s_bs3: SsMakeArgs = ss_make_args(hs("bs3"));
+    s_bs3.title = Some(hs("Other"));
+    s_bs3.subpath = Some(hs("bsub"));
+    s_bs3.has_created = true;
+    s_bs3.created = 650;
+    s_bs3.has_updated = true;
+    s_bs3.updated = 700;
+    s_bs3.msgs.push(ss_msg(hs("bm4"), hs("user"), 1000));
+    seed(w, &s_bs3);
+}
+
+fn seeds_b2(w: &SsWorld) {
+    let s_bs4: SsMakeArgs = ss_make_args(hs("bs4"));
+    s_bs4.title = Some(hs("Archived One"));
+    s_bs4.has_created = true;
+    s_bs4.created = 750;
+    s_bs4.has_updated = true;
+    s_bs4.updated = 800;
+    s_bs4.archived = Some(900);
+    seed(w, &s_bs4);
+    let s_bs5: SsMakeArgs = ss_make_args(hs("bs5"));
+    s_bs5.title = Some(hs("Deep"));
+    s_bs5.parent = Some(hs("bs2"));
+    s_bs5.has_created = true;
+    s_bs5.created = 350;
+    s_bs5.has_updated = true;
+    s_bs5.updated = 400;
+    s_bs5.msgs.push(ss_msg(hs("bm5"), hs("system"), 5));
+    seed(w, &s_bs5);
+    let s_bs6: SsMakeArgs = ss_make_args(hs("bs6"));
+    s_bs6.title = Some(hs("Backend Six"));
+    s_bs6.has_created = true;
+    s_bs6.created = 540;
+    s_bs6.has_updated = true;
+    s_bs6.updated = 550;
+    s_bs6.msgs.push(ss_msg(hs("bm6"), hs("user"), 50));
+    seed(w, &s_bs6);
+}
+
+fn phase_b1(w: &SsWorld, f: &SsStore) -> i64 {
+    print_sessions(w, hs("B10"), ss_list(w, f, ss_list_args()));
+    print_log(w, hs("B11"));
+    let g_bs1: i64 = ss_get(w, f, hs("bs1"));
+    print_opt(w, hs("B12"), g_bs1);
+    print_log(w, hs("B13"));
+    print_same(hs("B14"), g_bs1, ss_get(w, f, hs("bs1")));
+    print_log(w, hs("B15"));
+    print_opt(w, hs("B16"), ss_get(w, f, hs("ghost")));
+    print_log(w, hs("B17"));
+    print_opt(w, hs("B18"), ss_get_metadata(w, f, hs("bs3")));
+    print_bool(hs("B19"), ss_is_cached(w, f, hs("bs3")));
+    print_log(w, hs("B20"));
+    print_opt(w, hs("B21"), ss_get(w, f, hs("bs3")));
+    print_log(w, hs("B22"));
+    print_dump(w, hs("B23"), f);
+    print_est(w, hs("B24"), g_bs1);
+    return g_bs1;
+}
+
+fn phase_b2(w: &SsWorld, f: &SsStore, g_bs1: i64) {
+    w.now = 1000;
+    print_res_msg(hs("B25"), ss_append_message(w, f, hs("bs1"), ss_msg(hs("bmX"), hs("user"), 30)));
+    print_res_msgs(hs("B26"), ss_messages(w, f, hs("bs1"), 1, false, 0, false, hs("")));
+    w.sessions[g_bs1].title = Some(hs("Mutated Backend"));
+    print_ids(w, hs("B27"), ss_list(w, f, la_search(hs("mutated"))));
+    print_log(w, hs("B28"));
+    print_ids(w, hs("B29"), ss_list(w, f, la_search(hs("backend one"))));
+    print_log(w, hs("B30"));
+    let lb31: SsListArgs = ss_list_args();
+    lb31.limit = 2;
+    print_ids(w, hs("B31"), ss_list(w, f, lb31));
+    print_log(w, hs("B32"));
+    w.now = 1100;
+    let args_bc1: SsCreateArgs = ca(hs("bc1"));
+    args_bc1.parent = Some(hs("bs2"));
+    print_res(w, hs("B33"), ss_create(w, f, args_bc1));
+    print_bool(hs("B34"), ss_is_cached(w, f, hs("bs2")));
+    print_log(w, hs("B35"));
+    let args_bs4: SsCreateArgs = ca(hs("bs4"));
+    args_bs4.title = Some(hs("Nope"));
+    print_res(w, hs("B36"), ss_create(w, f, args_bs4));
+    print_log(w, hs("B37"));
+    let args_bcx: SsCreateArgs = ca(hs("bcx"));
+    args_bcx.parent = Some(hs("ghostp"));
+    print_res(w, hs("B38"), ss_create(w, f, args_bcx));
+    print_log(w, hs("B39"));
+    w.now = 1200;
+    print_res_msg(hs("B40"), ss_append_message(w, f, hs("bs5"), ss_msg(hs("bmY"), hs("assistant"), 7)));
+    print_log(w, hs("B41"));
+    print_be(w, hs("B42"));
+    ss_forget(w, f, hs("bs3"));
+    w.now = 1300;
+    print_res(w, hs("B43"), ss_update(w, f, hs("bs3"), SsUpdateArgs { has_title: true, title: hs("Other Updated"), archived_kind: 0 }));
+    print_log(w, hs("B44"));
+}
+
+fn phase_b3(w: &SsWorld, f: &SsStore, g_bs1: i64) {
+    print_opt(w, hs("B45"), ss_load_uncached(w, f, hs("bs2")));
+    print_bool(hs("B46"), ss_is_cached(w, f, hs("bs2")));
+    print_log(w, hs("B47"));
+    print_same(hs("B48"), g_bs1, ss_load_uncached(w, f, hs("bs1")));
+    print_log(w, hs("B49"));
+    print_opt(w, hs("B50"), ss_load_uncached(w, f, hs("ghost")));
+    print_log(w, hs("B51"));
+    print_owner(hs("B52"), ss_find_message_owner(w, f, hs("bm4")));
+    print_log(w, hs("B53"));
+    ss_forget(w, f, hs("bs3"));
+    print_owner(hs("B54"), ss_find_message_owner(w, f, hs("bm4")));
+    print_log(w, hs("B55"));
+    print_owner(hs("B56"), ss_find_message_owner(w, f, hs("bmY")));
+    print_log(w, hs("B57"));
+    print_owner(hs("B58"), ss_find_message_owner(w, f, hs("nope")));
+    print_log(w, hs("B59"));
+    let fi: i64 = 1;
+    while fi <= 10 {
+        let fid: Str = ss_cat(hs("fr"), str_sub(ss_pad6(fi), 4, 2));
+        let s_fr: SsMakeArgs = ss_make_args(fid);
+        s_fr.title = Some(hs("fetch"));
+        s_fr.has_created = true;
+        s_fr.created = fi * 100;
+        s_fr.has_updated = true;
+        s_fr.updated = fi * 100;
+        seed(w, &s_fr);
+        fi = fi + 1;
+    }
+    let g_fr10: i64 = ss_get(w, f, hs("fr10"));
+    print_opt(w, hs("B60"), g_fr10);
+    w.sessions[g_fr10].updated = 1;
+    print_log(w, hs("B61"));
+    let lb62: SsListArgs = la_search(hs("fetch"));
+    lb62.limit = 3;
+    print_ids(w, hs("B62"), ss_list(w, f, lb62));
+    print_log(w, hs("B63"));
+    let lb64: SsListArgs = la_search(hs("fetch"));
+    lb64.limit = 10;
+    print_ids(w, hs("B64"), ss_list(w, f, lb64));
+    print_log(w, hs("B65"));
+}
+
+fn phase_b4(w: &SsWorld, f: &SsStore) {
+    print_res_unit(hs("B66"), ss_remove(w, f, hs("bs1")));
+    print_log(w, hs("B67"));
+    print_be(w, hs("B68"));
+    print_opt(w, hs("B69"), ss_get(w, f, hs("bs2")));
+    print_log(w, hs("B70"));
+    print_ids(w, hs("B71"), ss_list(w, f, la_search(hs("backend"))));
+    print_log(w, hs("B72"));
+    print_res_unit(hs("B73"), ss_remove(w, f, hs("ghost")));
+    print_log(w, hs("B74"));
+    let g: SsStore = ss_create_store();
+    ss_set_backend(&g);
+    print_opt(w, hs("B75"), ss_get(w, &g, hs("bs3")));
+    print_log(w, hs("B76"));
+    print_opt(w, hs("B77"), ss_get(w, f, hs("bs3")));
+    print_log(w, hs("B78"));
+    print_dump(w, hs("B79"), f);
+}
+
+fn seed_e(w: &SsWorld, id: Str, title: Str, at: i64, msg_id: Str, body_len: i64, has_msg: bool) {
+    let args: SsMakeArgs = ss_make_args(id);
+    args.title = Some(title);
+    args.has_created = true;
+    args.created = at;
+    args.has_updated = true;
+    args.updated = at;
+    if has_msg { args.msgs.push(ss_msg(msg_id, hs("user"), body_len)); };
+    seed(w, &args);
+}
+
+fn phase_c(w: &SsWorld) -> SsStore {
+    seed_e(w, hs("e1"), hs("E1"), 100, hs("em1"), 100, true);
+    seed_e(w, hs("e2"), hs("E2"), 200, hs("em2"), 200, true);
+    seed_e(w, hs("e3"), hs("E3"), 300, hs("em3"), 300, true);
+    seed_e(w, hs("e4"), hs("E4"), 400, hs("em4"), 400, true);
+    seed_e(w, hs("e5"), hs("E5"), 500, hs(""), 0, false);
+    let h: SsStore = ss_create_store();
+    ss_set_backend(&h);
+    ss_set_cache_limits(&h, 2, 100000000);
+    let h_e2: i64 = phase_c1(w, &h);
+    phase_c2(w, &h, h_e2);
+    phase_c3(w, &h);
+    phase_c4(w);
+    phase_c5(w);
+    return phase_c6(w);
+}
+
+fn phase_c1(w: &SsWorld, h: &SsStore) -> i64 {
+    let h_e1: i64 = ss_get(w, h, hs("e1"));
+    print_opt(w, hs("C01"), h_e1);
+    let h_e2: i64 = ss_get(w, h, hs("e2"));
+    print_opt(w, hs("C02"), h_e2);
+    print_dump(w, hs("C03"), h);
+    print_log(w, hs("C04"));
+    print_opt(w, hs("C05"), ss_get(w, h, hs("e3")));
+    print_dump(w, hs("C06"), h);
+    print_log(w, hs("C07"));
+    print_opt(w, hs("C08"), ss_get(w, h, hs("e2")));
+    print_opt(w, hs("C09"), ss_get(w, h, hs("e4")));
+    print_dump(w, hs("C10"), h);
+    print_log(w, hs("C11"));
+    print_opt(w, hs("C12"), ss_get(w, h, hs("e1")));
+    print_dump(w, hs("C13"), h);
+    print_log(w, hs("C14"));
+    print_res_msgs(hs("C15"), ss_messages(w, h, hs("e1"), 1, false, 0, false, hs("")));
+    let c_e2: i64 = ss_cached(w, h, hs("e2"));
+    print_same(hs("C16"), h_e2, c_e2);
+    print_opt(w, hs("C17"), c_e2);
+    print_dump(w, hs("C18"), h);
+    w.sessions[h_e2].title = Some(hs("E2 Shell"));
+    print_opt(w, hs("C19"), ss_get(w, h, hs("e2")));
+    print_dump(w, hs("C20"), h);
+    print_log(w, hs("C21"));
+    return h_e2;
+}
+
+fn phase_c2(w: &SsWorld, h: &SsStore, h_e2: i64) {
+    let h_e4: i64 = ss_cached(w, h, hs("e4"));
+    print_opt(w, hs("C22"), h_e4);
+    w.now = 2000;
+    let added_x: SsMsg = ss_session_add_message(w, h_e4, ss_msg(hs("emX"), hs("user"), 10));
+    print_opt(w, hs("C23"), ss_get(w, h, hs("e4")));
+    print_res_msgs(hs("C24"), ss_messages(w, h, hs("e4"), 0, false, 0, false, hs("")));
+    print_dump(w, hs("C25"), h);
+    print_log(w, hs("C26"));
+    let h_e1b: i64 = ss_cached(w, h, hs("e1"));
+    print_opt(w, hs("C27"), h_e1b);
+    w.now = 2100;
+    let added_dup: SsMsg = ss_session_add_message(w, h_e1b, ss_msg(hs("em1"), hs("assistant"), 999));
+    print_opt(w, hs("C28"), ss_get(w, h, hs("e1")));
+    print_res_msgs(hs("C29"), ss_messages(w, h, hs("e1"), 0, false, 0, false, hs("")));
+    print_dump(w, hs("C30"), h);
+    print_log(w, hs("C31"));
+    w.now = 3000;
+    let args_d1: SsCreateArgs = ca(hs("d1"));
+    args_d1.title = Some(hs("Draft"));
+    print_res(w, hs("C32"), ss_create(w, h, args_d1));
+    print_res_msg(hs("C33"), ss_append_message(w, h, hs("d1"), ss_msg(hs("dm1"), hs("user"), 500)));
+    print_opt(w, hs("C34"), ss_get(w, h, hs("e5")));
+    print_opt(w, hs("C35"), ss_get(w, h, hs("e3")));
+    print_dump(w, hs("C36"), h);
+    print_log(w, hs("C37"));
+    ss_mark_persisted(w, h, hs("d1"));
+    print_opt(w, hs("C38"), ss_get(w, h, hs("e2")));
+    print_dump(w, hs("C39"), h);
+    print_log(w, hs("C40"));
+    print_opt(w, hs("C41"), ss_get(w, h, hs("d1")));
+    print_bool(hs("C42"), ss_is_cached(w, h, hs("d1")));
+    print_opt(w, hs("C43"), ss_cached(w, h, hs("d1")));
+    print_log(w, hs("C44"));
+}
+
+fn phase_c3(w: &SsWorld, h: &SsStore) {
+    print_opt(w, hs("C45"), ss_get(w, h, hs("e3")));
+    let g_e3: i64 = ss_get(w, h, hs("e3"));
+    w.sessions[g_e3].title = Some(hs("E3 Dirty"));
+    print_opt(w, hs("C46"), ss_get(w, h, hs("e5")));
+    print_opt(w, hs("C47"), ss_get(w, h, hs("e4")));
+    print_dump(w, hs("C48"), h);
+    print_log(w, hs("C49"));
+    print_be(w, hs("C50"));
+    print_opt(w, hs("C51"), ss_get(w, h, hs("e3")));
+    print_log(w, hs("C52"));
+    w.be_save_fail_ids.push(hs("e4"));
+    print_opt(w, hs("C53"), ss_get(w, h, hs("e4")));
+    let g_e4: i64 = ss_get(w, h, hs("e4"));
+    w.sessions[g_e4].title = Some(hs("E4 Dirty"));
+    print_opt(w, hs("C54"), ss_get(w, h, hs("e1")));
+    print_opt(w, hs("C55"), ss_get(w, h, hs("e2")));
+    print_dump(w, hs("C56"), h);
+    print_log(w, hs("C57"));
+    w.be_save_fail_ids = Vec::new();
+    phase_c3b(w, h);
+}
+
+fn phase_c3b(w: &SsWorld, h: &SsStore) {
+    print_opt(w, hs("C58"), ss_get(w, h, hs("e5")));
+    print_opt(w, hs("C59"), ss_get(w, h, hs("e3")));
+    print_dump(w, hs("C60"), h);
+    print_log(w, hs("C61"));
+    print_opt(w, hs("C62"), ss_get(w, h, hs("e4")));
+    print_log(w, hs("C63"));
+    w.active.push(hs("e1"));
+    print_opt(w, hs("C64"), ss_get(w, h, hs("e1")));
+    print_opt(w, hs("C65"), ss_get(w, h, hs("e2")));
+    print_opt(w, hs("C66"), ss_get(w, h, hs("e5")));
+    print_dump(w, hs("C67"), h);
+    print_log(w, hs("C68"));
+    w.active = Vec::new();
+    print_opt(w, hs("C69"), ss_get(w, h, hs("e3")));
+    print_opt(w, hs("C70"), ss_get(w, h, hs("e4")));
+    print_dump(w, hs("C71"), h);
+    print_log(w, hs("C72"));
+}
+
+fn phase_c4(w: &SsWorld) {
+    seed_e(w, hs("big1"), hs("Big1"), 100, hs("b1m"), 1000, true);
+    seed_e(w, hs("big2"), hs("Big2"), 200, hs("b2m"), 100, true);
+    seed_e(w, hs("big3"), hs("Big3"), 300, hs("b3m"), 200, true);
+    seed_e(w, hs("small"), hs("Small"), 400, hs("sm"), 0, true);
+    let i_store: SsStore = ss_create_store();
+    ss_set_backend(&i_store);
+    ss_set_cache_limits(&i_store, 100, 1000);
+    print_opt(w, hs("C73"), ss_get(w, &i_store, hs("big1")));
+    print_dump(w, hs("C74"), &i_store);
+    print_opt(w, hs("C75"), ss_get(w, &i_store, hs("big2")));
+    print_dump(w, hs("C76"), &i_store);
+    print_opt(w, hs("C77"), ss_get(w, &i_store, hs("big3")));
+    print_opt(w, hs("C78"), ss_get(w, &i_store, hs("small")));
+    print_dump(w, hs("C79"), &i_store);
+    print_opt(w, hs("C80"), ss_get(w, &i_store, hs("big1")));
+    print_dump(w, hs("C81"), &i_store);
+    print_log(w, hs("C82"));
+    w.now = 9000;
+    print_res_msg(hs("C83"), ss_append_message(w, &i_store, hs("big1"), ss_msg(hs("huge"), hs("user"), 5000)));
+    let p84: Vec<Str> = Vec::new();
+    p84.push(hs("C84 hydrated_bytes="));
+    p84.push(ss_i64_str(ss_hydrated_bytes(&i_store)));
+    line(p84);
+    print_dump(w, hs("C85"), &i_store);
+    print_opt(w, hs("C86"), ss_get(w, &i_store, hs("big2")));
+    print_dump(w, hs("C87"), &i_store);
+    print_log(w, hs("C88"));
+    print_opt(w, hs("C89"), ss_get(w, &i_store, hs("big1")));
+    print_dump(w, hs("C90"), &i_store);
+    print_log(w, hs("C91"));
+    print_res_msgs(hs("C92"), ss_messages(w, &i_store, hs("big1"), 0, false, 0, false, hs("")));
+}
+
+fn phase_c5(w: &SsWorld) {
+    let j: SsStore = ss_create_store();
+    ss_set_backend(&j);
+    ss_set_cache_limits(&j, 0, 100000000);
+    print_opt(w, hs("C93"), ss_get(w, &j, hs("e1")));
+    print_dump(w, hs("C94"), &j);
+    print_opt(w, hs("C95"), ss_get(w, &j, hs("e2")));
+    print_dump(w, hs("C96"), &j);
+    print_log(w, hs("C97"));
+    ss_set_cache_limits(&j, 5, 100000000);
+    print_opt(w, hs("C98"), ss_get(w, &j, hs("e3")));
+    print_opt(w, hs("C99"), ss_get(w, &j, hs("e4")));
+    print_opt(w, hs("C100"), ss_get(w, &j, hs("e5")));
+    print_dump(w, hs("C101"), &j);
+    ss_set_cache_limits(&j, 1, 100000000);
+    print_dump(w, hs("C102"), &j);
+    print_opt(w, hs("C103"), ss_get(w, &j, hs("e1")));
+    print_dump(w, hs("C104"), &j);
+    print_log(w, hs("C105"));
+    ss_be_delete_row(w, hs("e5"));
+    print_opt(w, hs("C106"), ss_get(w, &j, hs("e5")));
+    print_bool(hs("C107"), ss_is_cached(w, &j, hs("e5")));
+    print_opt(w, hs("C108"), ss_cached(w, &j, hs("e5")));
+    print_opt(w, hs("C109"), ss_get_metadata(w, &j, hs("e5")));
+    print_log(w, hs("C110"));
+    ss_forget(w, &j, hs("e5"));
+    print_opt(w, hs("C111"), ss_get(w, &j, hs("e5")));
+    print_log(w, hs("C112"));
+}
+
+fn phase_c6(w: &SsWorld) -> SsStore {
+    let args_fp1: SsMakeArgs = ss_make_args(hs("fp1"));
+    let fp1: i64 = ss_make_session(w, &args_fp1);
+    print_est_cost(w, fp1, 0.0);
+    print_est_cost(w, fp1, -0.0);
+    print_est_cost(w, fp1, 1.5);
+    print_est_cost(w, fp1, 2.25);
+    print_est_cost(w, fp1, 0.1);
+    print_est_cost(w, fp1, 0.30000000000000004);
+    print_est_cost(w, fp1, 1234567.0);
+    print_est_cost(w, fp1, 0.000012345);
+    print_est_cost(w, fp1, 999999.5);
+    print_est_cost(w, fp1, 1000000.0);
+    print_est_cost(w, fp1, 1e20);
+    print_est_cost(w, fp1, 1e-5);
+    print_est_cost(w, fp1, 123456.7);
+    print_est_cost(w, fp1, 5e-324);
+    print_est_cost(w, fp1, 1.7976931348623157e308);
+    print_est_cost(w, fp1, 1.0 / 0.0);
+    print_est_cost(w, fp1, -1.0 / 0.0);
+    print_est_cost_bits(w, fp1, ((1 as u64) << (63 as u64)) | 9221120237041090560);
+    print_est_cost_bits(w, fp1, 9221120237041090560);
+    print_est_cost(w, fp1, -1.5);
+    print_est_cost(w, fp1, 100.0);
+    w.sessions[fp1].cost_bits = f64_to_bits(0.0);
+    w.sessions[fp1].msgs = Vec::new();
+    w.sessions[fp1].msgs.push(ss_msg(hs("a"), hs("u"), 0));
+    print_est(w, hs("C114"), fp1);
+    w.sessions[fp1].msgs = Vec::new();
+    w.sessions[fp1].msgs.push(ss_msg(hs("12345678"), hs("12345678"), 8));
+    print_est(w, hs("C115"), fp1);
+    w.sessions[fp1].msgs = Vec::new();
+    w.sessions[fp1].msgs.push(ss_msg(hs("z"), hs("user"), 9));
+    w.sessions[fp1].msgs.push(ss_msg(hs("longer-id"), hs("assistant"), 100));
+    w.sessions[fp1].msgs.push(ss_msg(hs("x"), hs("y"), 7));
+    print_est(w, hs("C116"), fp1);
+    w.sessions[fp1].title = Some(hs("T|pipe"));
+    w.sessions[fp1].agent = Some(hs("ag"));
+    w.sessions[fp1].model = Some(SsModel { id: hs("mm"), provider: hs("pp"), variant: Some(hs("v")) });
+    w.sessions[fp1].archived = Some(42);
+    w.sessions[fp1].updated = 777;
+    print_est(w, hs("C117"), fp1);
+    let s_g1: SsMakeArgs = ss_make_args(hs("g1"));
+    s_g1.title = Some(hs("G1"));
+    s_g1.cost_bits = f64_to_bits(1.0);
+    s_g1.has_created = true;
+    s_g1.created = 100;
+    s_g1.has_updated = true;
+    s_g1.updated = 100;
+    s_g1.msgs.push(ss_msg(hs("gm"), hs("user"), 10));
+    seed(w, &s_g1);
+    seed_e(w, hs("g2"), hs("G2"), 200, hs("gm2"), 10, true);
+    let k: SsStore = ss_create_store();
+    ss_set_backend(&k);
+    ss_set_cache_limits(&k, 1, 100000000);
+    let k_g1: i64 = ss_get(w, &k, hs("g1"));
+    print_opt(w, hs("C118"), k_g1);
+    w.sessions[k_g1].cost_bits = f64_to_bits(1.0000001);
+    print_opt(w, hs("C119"), ss_get(w, &k, hs("g2")));
+    print_dump(w, hs("C120"), &k);
+    print_log(w, hs("C121"));
+    print_be(w, hs("C122"));
+    print_opt(w, hs("C123"), ss_get(w, &k, hs("g1")));
+    print_dump(w, hs("C124"), &k);
+    print_log(w, hs("C125"));
+    return k;
+}
+
+fn print_est_cost_bits(w: &SsWorld, h: i64, bits: u64) {
+    w.sessions[h].cost_bits = bits;
+    print_est(w, hs("C113"), h);
+}
+
+fn print_est_cost(w: &SsWorld, h: i64, cost: f64) {
+    w.sessions[h].cost_bits = f64_to_bits(cost);
+    print_est(w, hs("C113"), h);
+}
+
+fn phase_d(w: &SsWorld, f: &SsStore, k: &SsStore) {
+    let ld1: SsListArgs = ss_list_args();
+    ld1.limit = 2305843009213693951;
+    print_ids(w, hs("D01"), ss_list(w, f, ld1));
+    print_log(w, hs("D02"));
+    let ld3: SsListArgs = ss_list_args();
+    ld3.limit = 2305843009213693950;
+    print_ids(w, hs("D03"), ss_list(w, f, ld3));
+    print_log(w, hs("D04"));
+    print_ids(w, hs("D05"), ss_children(w, f, hs("bs3")));
+    print_log(w, hs("D06"));
+    print_res_msgs(hs("D07"), ss_messages(w, f, hs("bs1"), 1, true, 4611686018427387903, false, hs("")));
+    let args_ca: SsMakeArgs = ss_make_args(hs("b"));
+    args_ca.has_updated = true;
+    args_ca.updated = 100;
+    let cmp_a: i64 = ss_make_session(w, &args_ca);
+    let args_cb: SsMakeArgs = ss_make_args(hs("a"));
+    args_cb.has_updated = true;
+    args_cb.updated = 100;
+    let cmp_b: i64 = ss_make_session(w, &args_cb);
+    let args_cc: SsMakeArgs = ss_make_args(hs("a"));
+    args_cc.has_updated = true;
+    args_cc.updated = 200;
+    let cmp_c: i64 = ss_make_session(w, &args_cc);
+    let p8: Vec<Str> = Vec::new();
+    p8.push(hs("D08 cmp="));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_a], &w.sessions[cmp_b], 0))));
+    p8.push(hs(","));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_a], &w.sessions[cmp_b], 1))));
+    p8.push(hs(","));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_b], &w.sessions[cmp_a], 0))));
+    p8.push(hs(","));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_b], &w.sessions[cmp_c], 0))));
+    p8.push(hs(","));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_b], &w.sessions[cmp_c], 1))));
+    p8.push(hs(","));
+    p8.push(ss_i64_str(sign(ss_compare_sess(&w.sessions[cmp_b], &w.sessions[cmp_b], 0))));
+    line(p8);
+    seed_e(w, hs("ses_000003"), hs("Seeded Auto"), 100, hs(""), 0, false);
+    let m: SsStore = ss_create_store();
+    ss_set_backend(&m);
+    w.now = 5000;
+    let args_d9: SsCreateArgs = ss_create_args();
+    args_d9.title = Some(hs("Fresh"));
+    print_res(w, hs("D09"), ss_create(w, &m, args_d9));
+    print_log(w, hs("D10"));
+    let args_d11: SsCreateArgs = ss_create_args();
+    args_d11.title = Some(hs("Fresh Two"));
+    print_res(w, hs("D11"), ss_create(w, &m, args_d11));
+    print_log(w, hs("D12"));
+    w.now = 6000;
+    print_res(w, hs("D13"), ss_update(w, &m, hs("bs4"), SsUpdateArgs { has_title: false, title: hs(""), archived_kind: 1 }));
+    print_log(w, hs("D14"));
+    let n: SsStore = phase_d2(w, f, k);
+    phase_d3(w, f, k, &n);
+}
+
+fn phase_d2(w: &SsWorld, f: &SsStore, k: &SsStore) -> SsStore {
+    print_opt(w, hs("D15"), ss_get(w, k, hs("g2")));
+    print_dump(w, hs("D16"), k);
+    let args_g1n: SsMakeArgs = ss_make_args(hs("g1"));
+    args_g1n.title = Some(hs("G1 New Object"));
+    args_g1n.has_created = true;
+    args_g1n.created = 300;
+    args_g1n.has_updated = true;
+    args_g1n.updated = 300;
+    args_g1n.msgs.push(ss_msg(hs("nm"), hs("user"), 1));
+    let g1_new: i64 = ss_make_session(w, &args_g1n);
+    print_opt(w, hs("D17"), ss_put(w, k, g1_new));
+    print_dump(w, hs("D18"), k);
+    print_log(w, hs("D19"));
+    print_opt(w, hs("D20"), ss_get(w, k, hs("g1")));
+    print_log(w, hs("D21"));
+    let n: SsStore = ss_create_store();
+    ss_set_backend(&n);
+    ss_set_cache_limits(&n, 1, 100000000);
+    print_opt(w, hs("D22"), ss_get(w, &n, hs("e2")));
+    let g_e2n: i64 = ss_get(w, &n, hs("e2"));
+    w.sessions[g_e2n].title = Some(hs("Shell Title"));
+    print_opt(w, hs("D23"), ss_get(w, &n, hs("e1")));
+    print_dump(w, hs("D24"), &n);
+    print_log(w, hs("D25"));
+    print_ids(w, hs("D26"), ss_list(w, &n, la_search(hs("shell"))));
+    print_log(w, hs("D27"));
+    print_sessions(w, hs("D28"), ss_list(w, &n, la_search(hs("shell"))));
+    print_log(w, hs("D29"));
+    print_owner(hs("D30"), ss_find_message_owner(w, &n, hs("em2")));
+    print_log(w, hs("D31"));
+    let c_e2n: i64 = ss_cached(w, &n, hs("e2"));
+    w.now = 7000;
+    let added_z: SsMsg = ss_session_add_message(w, c_e2n, ss_msg(hs("emZ"), hs("user"), 3));
+    print_owner(hs("D32"), ss_find_message_owner(w, &n, hs("emZ")));
+    print_log(w, hs("D33"));
+    print_res_msgs(hs("D34"), ss_messages(w, &n, hs("e2"), 0, false, 0, false, hs("")));
+    print_log(w, hs("D35"));
+    print_dump(w, hs("D36"), &n);
+    print_opt(w, hs("D37"), ss_load_uncached(w, &n, hs("e1")));
+    print_dump(w, hs("D38"), &n);
+    print_log(w, hs("D39"));
+    print_opt(w, hs("D40"), ss_get_metadata(w, &n, hs("e1")));
+    print_log(w, hs("D41"));
+    return n;
+}
+
+fn phase_d3(w: &SsWorld, f: &SsStore, k: &SsStore, n: &SsStore) {
+    let s_bcy1: SsMakeArgs = ss_make_args(hs("bcy1"));
+    s_bcy1.parent = Some(hs("bcy2"));
+    s_bcy1.has_created = true;
+    s_bcy1.created = 100;
+    s_bcy1.has_updated = true;
+    s_bcy1.updated = 100;
+    seed(w, &s_bcy1);
+    let s_bcy2: SsMakeArgs = ss_make_args(hs("bcy2"));
+    s_bcy2.parent = Some(hs("bcy1"));
+    s_bcy2.has_created = true;
+    s_bcy2.created = 200;
+    s_bcy2.has_updated = true;
+    s_bcy2.updated = 200;
+    seed(w, &s_bcy2);
+    let p: SsStore = ss_create_store();
+    ss_set_backend(&p);
+    print_res_unit(hs("D42"), ss_remove(w, &p, hs("bcy1")));
+    print_log(w, hs("D43"));
+    print_be(w, hs("D44"));
+    print_opt(w, hs("D45"), ss_get(w, &p, hs("bcy2")));
+    print_log(w, hs("D46"));
+    let q: SsStore = ss_create_store();
+    print_opt(w, hs("D47"), ss_get(w, &q, hs("bs3")));
+    print_ids(w, hs("D48"), ss_list(w, &q, ss_list_args()));
+    print_opt(w, hs("D49"), ss_load_uncached(w, &q, hs("bs3")));
+    print_opt(w, hs("D50"), ss_get_metadata(w, &q, hs("bs3")));
+    print_owner(hs("D51"), ss_find_message_owner(w, &q, hs("bm4")));
+    print_res_unit(hs("D52"), ss_remove(w, &q, hs("bs3")));
+    print_log(w, hs("D53"));
+    let r: SsStore = ss_create_store();
+    ss_set_backend(&r);
+    ss_set_cache_limits(&r, -1, -5);
+    print_opt(w, hs("D54"), ss_get(w, &r, hs("e1")));
+    print_opt(w, hs("D55"), ss_get(w, &r, hs("e2")));
+    print_dump(w, hs("D56"), &r);
+    print_log(w, hs("D57"));
+    print_opt(w, hs("D58"), ss_get(w, n, hs("e3")));
+    print_dump(w, hs("D59"), n);
+    w.now = 8000;
+    let args_e3c: SsCreateArgs = ca(hs("e3child"));
+    args_e3c.parent = Some(hs("e3"));
+    print_res(w, hs("D60"), ss_create(w, n, args_e3c));
+    print_log(w, hs("D61"));
+    print_dump(w, hs("D62"), n);
+    print_log(w, hs("D63"));
+    phase_d4(w, f, n);
+}
+
+fn phase_d4(w: &SsWorld, f: &SsStore, n: &SsStore) {
+    w.now = 8050;
+    let args_e3c2: SsCreateArgs = ca(hs("e3child2"));
+    args_e3c2.parent = Some(hs("e3"));
+    print_res(w, hs("D64"), ss_create(w, n, args_e3c2));
+    print_log(w, hs("D65"));
+    w.now = 8100;
+    print_res(w, hs("D66"), ss_update(w, n, hs("e3"), SsUpdateArgs { has_title: true, title: hs("E3 Again"), archived_kind: 0 }));
+    print_log(w, hs("D67"));
+    print_dump(w, hs("D68"), n);
+    w.now = 8200;
+    print_res_msg(hs("D69"), ss_append_message(w, n, hs("e2"), ss_msg(hs("emW"), hs("user"), 11)));
+    print_log(w, hs("D70"));
+    print_dump(w, hs("D71"), n);
+    let shell_e3: i64 = ss_cached(w, n, hs("e3"));
+    print_opt(w, hs("D72"), ss_put(w, n, shell_e3));
+    print_dump(w, hs("D73"), n);
+    print_log(w, hs("D74"));
+    let args_e2n: SsCreateArgs = ca(hs("e2"));
+    args_e2n.title = Some(hs("Nope"));
+    print_res(w, hs("D75"), ss_create(w, n, args_e2n));
+    print_log(w, hs("D76"));
+    let s_rogue: SsMakeArgs = ss_make_args(hs("rogue1"));
+    s_rogue.title = Some(hs("Rogue"));
+    s_rogue.has_created = true;
+    s_rogue.created = 9000;
+    s_rogue.has_updated = true;
+    s_rogue.updated = 9999;
+    s_rogue.msgs.push(ss_msg(hs("rm1"), hs("user"), 1));
+    seed(w, &s_rogue);
+    w.be_rogue = true;
+    print_ids(w, hs("D77"), ss_list(w, f, la_search(hs("backend"))));
+    print_log(w, hs("D78"));
+    print_ids(w, hs("D79"), ss_list(w, f, la_search(hs("rogue"))));
+    print_log(w, hs("D80"));
+    let ld81: SsListArgs = ss_list_args();
+    ld81.limit = 3;
+    print_ids(w, hs("D81"), ss_list(w, f, ld81));
+    print_log(w, hs("D82"));
+    w.be_rogue = false;
+    let ld83: SsListArgs = ss_list_args();
+    ld83.archived = Some(true);
+    print_ids(w, hs("D83"), ss_list(w, f, ld83));
+    print_log(w, hs("D84"));
+    let ld85: SsListArgs = ss_list_args();
+    ld85.archived = Some(false);
+    print_ids(w, hs("D85"), ss_list(w, f, ld85));
+    print_log(w, hs("D86"));
+    ss_forget(w, n, hs("e1"));
+    print_dump(w, hs("D87"), n);
+    print_opt(w, hs("D88"), ss_get(w, n, hs("e1")));
+    print_log(w, hs("D89"));
+    print_dump(w, hs("D90"), n);
+    print_log(w, hs("D91"));
+}
+
+fn main() {
+    let w: SsWorld = ss_world_new();
+    phase_a(&w);
+    phase_a2(&w);
+    phase_a34(&w);
+    let f: SsStore = phase_b(&w);
+    let k: SsStore = phase_c(&w);
+    phase_d(&w, &f, &k);
+}

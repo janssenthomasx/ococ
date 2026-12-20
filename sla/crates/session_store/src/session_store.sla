@@ -1,0 +1,2166 @@
+// Session_store -- SLA port of lib/session_store.ml (the
+// in-memory session store mirroring opencode core session
+// semantics: create/get/list/remove, parentID filtering,
+// title GLOB search, messages paging, lazy backend loading
+// and the hydrate LRU).
+//
+// Ported surface, behavior-equivalent to the original:
+//   - create with an existing id returns the recorded
+//     session; create with a parentID requires the parent
+//     (Not_found otherwise); children inherit the parent's
+//     project/location/subpath/metadata/permissions unless
+//     the creator supplies its own.
+//   - list defaults to order desc by time_updated,
+//     tie-broken by id in the same direction, limit 50.
+//     parentID filter: All / Root / Parent(id). Search
+//     matches the title case-insensitively with % and _
+//     wildcards (titlePattern GLOB translation, single-
+//     character case variants only). directory / project /
+//     subpath / archived filters match Session.Info.
+//   - remove deletes the parent before its children,
+//     recursively (preorder, cycle-safe), running the
+//     settle hooks per id, and fails when the session
+//     does not exist.
+//   - messages default to desc (newest first), with
+//     optional limit and type filter.
+//   - Lazy loading: with a backend installed, [get] on a
+//     cache miss loads that one session with full history,
+//     caches it and returns it; identity is stable once
+//     cached. [list]/[children] merge cached sessions with
+//     backend metadata rows (history-less, uncached); the
+//     cached copy wins per id; filters/order/limit apply
+//     to the merged set. The backend fetch limit is
+//     limit + cached (capped at max_int).
+//   - Hydrate LRU: at most max_hydrated sessions and
+//     roughly max_hydrated_bytes of history stay
+//     materialized. Eviction drops only the history,
+//     never the shell; the next [get] refills the same
+//     object, merging messages appended while evicted.
+//     Only persisted sessions are evictable; a dirty
+//     fingerprint is saved through the backend before
+//     dropping (a failed save keeps it hydrated and
+//     refreshes its access stamp); sessions with a
+//     running turn are pinned; without a backend nothing
+//     is evictable. Byte accounting mirrors the original
+//     estimate_bytes (Obj.reachable_words over
+//     messages_rev * word bytes) for the mirrored
+//     Message shape -- see G170.
+//
+// Representation mappings (behavior identical):
+//   - Session identity: sessions live in a world arena
+//     (SsWorld.sessions); a session handle is its arena
+//     index, so field mutation through one handle is
+//     visible to every holder, as with the original's
+//     shared mutable record. Cache entries hold handles.
+//     put's physical == check compares handles.
+//   - Session.messages_rev (newest-first list) is stored
+//     chronologically (oldest first, Session.history
+//     order); add_message appends / replaces by id in
+//     place, history is the stored order. history_cache
+//     is unobservable past history equality and is not
+//     modeled (G171).
+//   - The backend record of callbacks is a scripted
+//     in-memory database in SsWorld (rows of session
+//     data): load materializes a fresh object per call,
+//     load_metadata a history-less copy, list applies
+//     the filters/order/limit contract, save upserts
+//     (scripted per-id failure), remove deletes
+//     recursively, message_owner scans rows. Every
+//     backend call and remove-hook call is recorded in
+//     the world log so the differential observes call
+//     order and fetch limits.
+//   - Mutex: the differential is single-threaded, so
+//     with_lock is the identity (G172). The clock
+//     (Message.now_ms), session id counter, cwd and the
+//     Session_execution active/owner sets are scripted
+//     through SsWorld so both sides observe identical
+//     values.
+//   - Session / Message / Fuzzy / Json surfaces the
+//     original reads are mirrored locally (SsSession /
+//     SsMsg / title matching / SsJson); the oracle runs
+//     the real lib/session_store.ml against mirror stubs
+//     of the same surfaces (tests/stubs/).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// ---- small helpers ----
+
+fn ss_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ss_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn ss_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn ss_i64_str(v: i64) -> Str {
+    if v == 0 { return ss_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_pad6(v: i64) -> Str {
+    let out: Str = ss_i64_str(v);
+    while out.len < 6 {
+        out = str_cat(ss_s("0"), out);
+    }
+    return out;
+}
+
+fn ss_bool_str(v: bool) -> Str {
+    if v { return ss_s("true"); };
+    return ss_s("false");
+}
+
+// OCaml String.compare: unsigned byte lexicographic.
+fn ss_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn ss_strs_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ss_strs_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(x) => { return x; },
+        None => { return ss_s("-"); }
+    };
+}
+
+fn ss_opt_i64_str(v: Option<i64>) -> Str {
+    match v {
+        Some(x) => { return ss_i64_str(x); },
+        None => { return ss_s("-"); }
+    };
+}
+
+fn ss_hex16(bits: u64) -> Str {
+    let hex: Str = ss_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (bits >> ((4 * i) as u64)) & 15;
+        out.push(str_byte(hex, nib) as u8);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- Printf %g mirror (fingerprint cost) ----
+// C "%g" with default precision 6, computed exactly: the
+// f64 is decomposed into m * 2^e and expanded to exact
+// decimal digits with a base-1e9 bignum, then rounded
+// half-to-even at 6 significant digits (the shell_result
+// sr_g6 construction).
+
+fn ss_big_mul_small(limbs: Vec<u64>, n: u64) -> Vec<u64> {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(limbs) {
+        let cur: u64 = limbs[i] * n + carry;
+        limbs[i] = cur % 1000000000;
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        limbs.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return limbs;
+}
+
+fn ss_big_digits(limbs: Vec<u64>) -> Str {
+    let out: Str = ss_i64_str(limbs[len(limbs) - 1] as i64);
+    let i: i64 = len(limbs) - 2;
+    while i >= 0 {
+        let part: Str = ss_i64_str(limbs[i] as i64);
+        let pad: i64 = 9 - (part.len as i64);
+        let j: i64 = 0;
+        while j < pad { out = str_cat(out, ss_s("0")); j = j + 1; };
+        out = str_cat(out, part);
+        i = i - 1;
+    }
+    return out;
+}
+
+struct SsG6Digits {
+    digits: Str,
+    exp10: i64,
+    sign: bool,
+    special: Str,
+}
+
+fn ss_g6_digits(x: f64) -> SsG6Digits {
+    return ss_g6_digits_bits(f64_to_bits(x));
+}
+
+fn ss_g6_digits_bits(bits: u64) -> SsG6Digits {
+    let sign: bool = (bits >> 63) == 1;
+    let exp_bits: u64 = (bits >> 52) & 2047;
+    let mantissa: u64 = bits & 4503599627370495;
+    if exp_bits == 2047 {
+        if mantissa != 0 {
+            if sign { return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("-nan") }; };
+            return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("nan") };
+        };
+        if sign { return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("-inf") }; };
+        return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("inf") };
+    };
+    if exp_bits == 0 && mantissa == 0 {
+        if sign { return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("-0") }; };
+        return SsG6Digits { digits: ss_s(""), exp10: 0, sign: sign, special: ss_s("0") };
+    };
+    let m: u64 = mantissa;
+    let e: i64 = 0;
+    if exp_bits == 0 {
+        e = -1074;
+    } else {
+        m = mantissa | 4503599627370496;
+        e = (exp_bits as i64) - 1075;
+    };
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(m % 1000000000);
+    limbs.push((m / 1000000000) % 1000000000);
+    limbs.push(m / 1000000000000000000);
+    if e >= 0 {
+        let i: i64 = 0;
+        while i < e { limbs = ss_big_mul_small(limbs, 2); i = i + 1; };
+    } else {
+        let i: i64 = 0;
+        while i < (0 - e) { limbs = ss_big_mul_small(limbs, 5); i = i + 1; };
+    };
+    let digits: Str = ss_big_digits(limbs);
+    let exp10: i64 = (digits.len as i64) - 1;
+    if e < 0 { exp10 = exp10 + e; };
+    return SsG6Digits { digits: digits, exp10: exp10, sign: sign, special: ss_s("") };
+}
+
+struct SsG6Round {
+    keep: Str,
+    exp10: i64,
+}
+
+fn ss_parse_small(s: Str) -> i64 {
+    let n: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        n = n * 10 + ((str_byte(s, i) - 48) as i64);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ss_g6_round(digits: Str, exp10: i64) -> SsG6Round {
+    if digits.len <= 6 {
+        return SsG6Round { keep: digits, exp10: exp10 };
+    };
+    let keep: Str = str_sub(digits, 0, 6);
+    let first_rest: i64 = str_byte(digits, 6);
+    let sticky: bool = false;
+    let i: u64 = 7;
+    while i < digits.len {
+        if str_byte(digits, i) != 48 { sticky = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first_rest > 53 { up = true; };
+    if first_rest == 53 && sticky { up = true; };
+    if first_rest == 53 && !sticky && (str_byte(keep, 5) % 2) == 1 { up = true; };
+    if up {
+        let n: i64 = ss_parse_small(keep) + 1;
+        if n >= 1000000 {
+            return SsG6Round { keep: ss_s("100000"), exp10: exp10 + 1 };
+        };
+        keep = ss_i64_str(n);
+        while keep.len < 6 { keep = str_cat(ss_s("0"), keep); };
+    };
+    return SsG6Round { keep: keep, exp10: exp10 };
+}
+
+// "%g" strips zeros after the point; a bare "." goes too.
+fn ss_strip_trailing_zeros(s: Str) -> Str {
+    let hi: u64 = s.len;
+    while hi > 0 && str_byte(s, hi - 1) == 48 { hi = hi - 1; };
+    if hi > 0 && str_byte(s, hi - 1) == 46 { hi = hi - 1; };
+    return str_sub(s, 0, hi);
+}
+
+fn ss_g6_format(digits: Str, exp10: i64) -> Str {
+    if exp10 < -4 || exp10 >= 6 {
+        let mant: Str = ss_strip_trailing_zeros(str_cat(str_cat(str_sub(digits, 0, 1), ss_s(".")), str_sub(digits, 1, digits.len - 1)));
+        let esign: Str = if exp10 < 0 { ss_s("-") } else { ss_s("+") };
+        let ea: i64 = if exp10 < 0 { 0 - exp10 } else { exp10 };
+        let edigits: Str = ss_i64_str(ea);
+        if edigits.len < 2 { edigits = str_cat(ss_s("0"), edigits); };
+        return str_cat(str_cat(mant, ss_s("e")), str_cat(esign, edigits));
+    };
+    if exp10 >= 0 {
+        let int_part: Str = str_sub(digits, 0, (exp10 + 1) as u64);
+        let frac_part: Str = ss_s("");
+        if digits.len > (exp10 + 1) as u64 {
+            frac_part = ss_strip_trailing_zeros(str_sub(digits, (exp10 + 1) as u64, digits.len - (exp10 + 1) as u64));
+        };
+        if frac_part.len == 0 { return int_part; };
+        return str_cat(str_cat(int_part, ss_s(".")), frac_part);
+    };
+    let zeros: Str = ss_s("");
+    let i: i64 = 0;
+    while i < (0 - exp10 - 1) { zeros = str_cat(zeros, ss_s("0")); i = i + 1; };
+    let frac_part: Str = ss_strip_trailing_zeros(digits);
+    return str_cat(str_cat(ss_s("0."), zeros), frac_part);
+}
+
+fn ss_g6(x: f64) -> Str {
+    return ss_g6_bits(f64_to_bits(x));
+}
+
+fn ss_g6_bits(bits: u64) -> Str {
+    let d: SsG6Digits = ss_g6_digits_bits(bits);
+    if d.special.len > 0 { return d.special; };
+    let r: SsG6Round = ss_g6_round(d.digits, d.exp10);
+    let body: Str = ss_g6_format(r.keep, r.exp10);
+    if d.sign { return str_cat(ss_s("-"), body); };
+    return body;
+}
+
+// ---- domain types (Session / Message / Json mirrors) ----
+
+// Message.t mirror: the surface Session_store reads (id,
+// type_name) plus a body whose length drives the
+// reachable-words byte estimate (G170).
+struct SsMsg {
+    id: Str,
+    typ: Str,
+    body: Str,
+}
+
+// Message.model_ref mirror.
+struct SsModel {
+    id: Str,
+    provider: Str,
+    variant: Option<Str>,
+}
+
+// Json.t mirror (metadata / permissions payloads pass
+// through Session_store uninspected; rendering is the
+// harness's summary face). Tag: 0 Null, 1 Bool, 2 Num,
+// 3 Text, 4 Arr, 5 Obj. A tagged struct rather than an
+// enum: enum copies of the recursive Json shape expand
+// past the fn-size guard at every push site.
+struct SsJson {
+    tag: i64,
+    bool_v: bool,
+    str_v: Str,
+    arr: Vec<SsJson>,
+    obj: Vec<SsJsonField>,
+}
+
+struct SsJsonField {
+    key: Str,
+    value: SsJson,
+}
+
+fn ss_json_make(tag: i64, bool_v: bool, str_v: Str) -> SsJson {
+    return SsJson {
+        tag: tag,
+        bool_v: bool_v,
+        str_v: str_v,
+        arr: Vec::new(),
+        obj: Vec::new(),
+    };
+}
+
+fn ss_json_null() -> SsJson {
+    return ss_json_make(0, false, str_empty());
+}
+
+fn ss_json_bool(v: bool) -> SsJson {
+    return ss_json_make(1, v, str_empty());
+}
+
+fn ss_json_num(v: Str) -> SsJson {
+    return ss_json_make(2, false, v);
+}
+
+fn ss_json_text(v: Str) -> SsJson {
+    return ss_json_make(3, false, v);
+}
+
+fn ss_json_arr(items: Vec<SsJson>) -> SsJson {
+    let j: SsJson = ss_json_make(4, false, str_empty());
+    j.arr = items;
+    return j;
+}
+
+fn ss_json_obj(fields: Vec<SsJsonField>) -> SsJson {
+    let j: SsJson = ss_json_make(5, false, str_empty());
+    j.obj = fields;
+    return j;
+}
+
+struct SsMetaField {
+    key: Str,
+    value: SsJson,
+}
+
+// Session.t mirror: every field Session_store reads or
+// writes, with Session.create's defaults. msgs is the
+// history in chronological order (Session.history).
+struct SsSession {
+    obj: i64,
+    id: Str,
+    parent: Option<Str>,
+    project: Str,
+    agent: Option<Str>,
+    model: Option<SsModel>,
+    cost_bits: u64,
+    title: Option<Str>,
+    directory: Str,
+    workspace: Option<Str>,
+    subpath: Option<Str>,
+    metadata: Option<Vec<SsMetaField>>,
+    has_permissions: bool,
+    permissions: Str,
+    created: i64,
+    updated: i64,
+    archived: Option<i64>,
+    msgs: Vec<SsMsg>,
+}
+
+fn ss_json_escape(s: Str) -> Str {
+    let out: Str = ss_s("\"");
+    let hex: Str = ss_s("0123456789abcdef");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out = str_cat(out, ss_s("\\\""));
+        } else if b == 92 {
+            out = str_cat(out, ss_s("\\\\"));
+        } else if b < 32 {
+            out = str_cat(out, ss_s("\\u00"));
+            out = str_cat(out, str_sub(hex, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hex, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, ss_s("\""));
+}
+
+fn ss_json_render(j: SsJson) -> Str {
+    if j.tag == 0 { return ss_s("null"); };
+    if j.tag == 1 { return ss_bool_str(j.bool_v); };
+    if j.tag == 2 { return j.str_v; };
+    if j.tag == 3 { return ss_json_escape(j.str_v); };
+    if j.tag == 4 {
+        let out: Str = ss_s("[");
+        let i: i64 = 0;
+        while i < len(j.arr) {
+            if i > 0 { out = str_cat(out, ss_s(",")); };
+            out = str_cat(out, ss_json_render(j.arr[i]));
+            i = i + 1;
+        }
+        return str_cat(out, ss_s("]"));
+    };
+    let out: Str = ss_s("{");
+    let i: i64 = 0;
+    while i < len(j.obj) {
+        if i > 0 { out = str_cat(out, ss_s(",")); };
+        out = str_cat(out, ss_json_escape(j.obj[i].key));
+        out = str_cat(out, ss_s(":"));
+        out = str_cat(out, ss_json_render(j.obj[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, ss_s("}"));
+}
+
+fn ss_meta_render(meta: Option<Vec<SsMetaField>>) -> Str {
+    match meta {
+        None => { return ss_s("-"); },
+        Some(fields) => {
+            if len(fields) == 0 { return ss_s("[]"); };
+            let out: Str = str_empty();
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, ss_s(";")); };
+                out = str_cat(out, fields[i].key);
+                out = str_cat(out, ss_s("="));
+                out = str_cat(out, ss_json_render(fields[i].value));
+                i = i + 1;
+            }
+            return out;
+        }
+    };
+}
+
+fn ss_model_render(model: Option<SsModel>) -> Str {
+    match model {
+        None => { return ss_s("-"); },
+        Some(m) => {
+            let variant: Str = ss_opt_str(m.variant);
+            return ss_cat3(ss_cat3(m.id, ss_s("@"), m.provider), ss_s("#"), variant);
+        }
+    };
+}
+
+fn ss_msgs_render(msgs: &Vec<SsMsg>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(msgs) {
+        if i > 0 { out = str_cat(out, ss_s(",")); };
+        out = str_cat(out, msgs[i].id);
+        out = str_cat(out, ss_s(":"));
+        out = str_cat(out, msgs[i].typ);
+        out = str_cat(out, ss_s(":"));
+        out = str_cat(out, ss_i64_str(msgs[i].body.len as i64));
+        i = i + 1;
+    }
+    return out;
+}
+
+// id|parent|project|dir|workspace|subpath|title|agent|
+// model|costbits|created|updated|archived|meta|perms|msgs
+fn ss_summary_sess(s: &SsSession) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(s.id);
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_str(s.parent));
+    parts.push(ss_s("|"));
+    parts.push(s.project);
+    parts.push(ss_s("|"));
+    parts.push(s.directory);
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_str(s.workspace));
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_str(s.subpath));
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_str(s.title));
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_str(s.agent));
+    parts.push(ss_s("|"));
+    parts.push(ss_model_render(s.model));
+    parts.push(ss_s("|"));
+    parts.push(ss_hex16(s.cost_bits));
+    parts.push(ss_s("|"));
+    parts.push(ss_i64_str(s.created));
+    parts.push(ss_s("|"));
+    parts.push(ss_i64_str(s.updated));
+    parts.push(ss_s("|"));
+    parts.push(ss_opt_i64_str(s.archived));
+    parts.push(ss_s("|"));
+    parts.push(ss_meta_render(s.metadata));
+    parts.push(ss_s("|"));
+    if s.has_permissions {
+        parts.push(s.permissions);
+    } else {
+        parts.push(ss_s("-"));
+    };
+    parts.push(ss_s("|"));
+    parts.push(ss_msgs_render(&s.msgs));
+    return ss_strs_join(&parts, ss_s(""));
+}
+
+// ---- world (scripted environment + backend database) ----
+
+struct SsWorld {
+    sessions: Vec<SsSession>,
+    now: i64,
+    id_counter: i64,
+    cwd: Str,
+    active: Vec<Str>,
+    owner: Vec<Str>,
+    log: Vec<Str>,
+    be_rows: Vec<SsSession>,
+    be_save_fail_ids: Vec<Str>,
+    be_rogue: bool,
+}
+
+fn ss_vec_sessions() -> Vec<SsSession> {
+    return Vec::new();
+}
+
+fn ss_vec_strs() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn ss_world_shell() -> SsWorld {
+    return SsWorld {
+        sessions: ss_vec_sessions(),
+        now: 0,
+        id_counter: 0,
+        cwd: str_empty(),
+        active: ss_vec_strs(),
+        owner: ss_vec_strs(),
+        log: ss_vec_strs(),
+        be_rows: ss_vec_sessions(),
+        be_save_fail_ids: ss_vec_strs(),
+        be_rogue: false,
+    };
+}
+
+fn ss_world_new() -> SsWorld {
+    let w: SsWorld = ss_world_shell();
+    w.cwd = ss_s("/cwd");
+    return w;
+}
+
+fn ss_log(w: &SsWorld, entry: Str) {
+    w.log.push(entry);
+}
+
+fn ss_next_session_id(w: &SsWorld) -> Str {
+    w.id_counter = w.id_counter + 1;
+    return ss_cat(ss_s("ses_"), ss_pad6(w.id_counter));
+}
+
+fn ss_copy_msgs(msgs: &Vec<SsMsg>) -> Vec<SsMsg> {
+    let out: Vec<SsMsg> = Vec::new();
+    let i: i64 = 0;
+    while i < len(msgs) {
+        out.push(msgs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_copy_meta_field(field: SsMetaField) -> SsMetaField {
+    return SsMetaField { key: field.key, value: field.value };
+}
+
+fn ss_copy_meta_fields(fields: &Vec<SsMetaField>) -> Vec<SsMetaField> {
+    let out: Vec<SsMetaField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(ss_copy_meta_field(fields[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_copy_meta(meta: Option<Vec<SsMetaField>>) -> Option<Vec<SsMetaField>> {
+    match meta {
+        None => { return None; },
+        Some(fields) => { return Some(ss_copy_meta_fields(&fields)); }
+    };
+}
+
+// Fresh session object with the same field values (the
+// backend materialization / row copy). History is copied
+// only when with_history; metadata copies carry none.
+fn ss_copy_session(s: &SsSession, with_history: bool) -> SsSession {
+    let msgs: Vec<SsMsg> = Vec::new();
+    if with_history { msgs = ss_copy_msgs(&s.msgs); };
+    return SsSession {
+        obj: 0,
+        id: s.id,
+        parent: s.parent,
+        project: s.project,
+        agent: s.agent,
+        model: s.model,
+        cost_bits: s.cost_bits,
+        title: s.title,
+        directory: s.directory,
+        workspace: s.workspace,
+        subpath: s.subpath,
+        metadata: ss_copy_meta(s.metadata),
+        has_permissions: s.has_permissions,
+        permissions: s.permissions,
+        created: s.created,
+        updated: s.updated,
+        archived: s.archived,
+        msgs: msgs,
+    };
+}
+
+fn ss_materialize(w: &SsWorld, s: &SsSession, with_history: bool) -> i64 {
+    w.sessions.push(ss_copy_session(s, with_history));
+    let h: i64 = len(w.sessions) - 1;
+    w.sessions[h].obj = h;
+    return h;
+}
+
+fn ss_session_summary(w: &SsWorld, h: i64) -> Str {
+    return ss_summary_sess(&w.sessions[h]);
+}
+
+// Session.create mirror (harness / create building
+// block): project defaults to "global", location to the
+// scripted cwd, created/updated to the scripted clock
+// unless overridden.
+struct SsMakeArgs {
+    id: Str,
+    parent: Option<Str>,
+    project: Option<Str>,
+    agent: Option<Str>,
+    model: Option<SsModel>,
+    cost_bits: u64,
+    title: Option<Str>,
+    has_location: bool,
+    directory: Str,
+    workspace: Option<Str>,
+    subpath: Option<Str>,
+    metadata: Option<Vec<SsMetaField>>,
+    permissions: Option<Str>,
+    has_created: bool,
+    created: i64,
+    has_updated: bool,
+    updated: i64,
+    archived: Option<i64>,
+    msgs: Vec<SsMsg>,
+}
+
+fn ss_make_args(id: Str) -> SsMakeArgs {
+    return SsMakeArgs {
+        id: id,
+        parent: None,
+        project: None,
+        agent: None,
+        model: None,
+        cost_bits: 0,
+        title: None,
+        has_location: false,
+        directory: ss_s(""),
+        workspace: None,
+        subpath: None,
+        metadata: None,
+        permissions: None,
+        has_created: false,
+        created: 0,
+        has_updated: false,
+        updated: 0,
+        archived: None,
+        msgs: Vec::new(),
+    };
+}
+
+fn ss_make_session(w: &SsWorld, args: &SsMakeArgs) -> i64 {
+    let project: Str = ss_s("global");
+    match args.project {
+        Some(p) => { project = p; },
+        None => {}
+    };
+    let directory: Str = w.cwd;
+    let workspace: Option<Str> = None;
+    if args.has_location {
+        directory = args.directory;
+        workspace = args.workspace;
+    };
+    let created: i64 = w.now;
+    if args.has_created { created = args.created; };
+    let updated: i64 = w.now;
+    if args.has_updated { updated = args.updated; };
+    let has_permissions: bool = false;
+    let permissions: Str = str_empty();
+    match args.permissions {
+        Some(p) => { has_permissions = true; permissions = p; },
+        None => {}
+    };
+    w.sessions.push(SsSession {
+        obj: 0,
+        id: args.id,
+        parent: args.parent,
+        project: project,
+        agent: args.agent,
+        model: args.model,
+        cost_bits: args.cost_bits,
+        title: args.title,
+        directory: directory,
+        workspace: workspace,
+        subpath: args.subpath,
+        metadata: ss_copy_meta(args.metadata),
+        has_permissions: has_permissions,
+        permissions: permissions,
+        created: created,
+        updated: updated,
+        archived: args.archived,
+        msgs: ss_copy_msgs(&args.msgs),
+    });
+    let h: i64 = len(w.sessions) - 1;
+    w.sessions[h].obj = h;
+    return h;
+}
+
+// Session.add_message: replace by id in place, else
+// append; touches time_updated.
+fn ss_session_add_message(w: &SsWorld, h: i64, msg: SsMsg) -> SsMsg {
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(w.sessions[h].msgs) && idx < 0 {
+        if str_equal(w.sessions[h].msgs[i].id, msg.id) { idx = i; };
+        i = i + 1;
+    }
+    if idx >= 0 {
+        w.sessions[h].msgs[idx] = msg;
+    } else {
+        w.sessions[h].msgs.push(msg);
+    };
+    w.sessions[h].updated = w.now;
+    return msg;
+}
+
+fn ss_msg(id: Str, typ: Str, body_len: i64) -> SsMsg {
+    let body: Str = str_empty();
+    let chunk: Str = ss_s("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    let remaining: i64 = body_len;
+    while remaining >= 32 {
+        body = str_cat(body, chunk);
+        remaining = remaining - 32;
+    }
+    while remaining > 0 {
+        body = str_cat(body, ss_s("x"));
+        remaining = remaining - 1;
+    }
+    return SsMsg { id: id, typ: typ, body: body };
+}
+
+// ---- title matching (Fuzzy.codepoints / lowercase_cp
+// mirrors + the original's uppercase_cp / title_matches) ----
+
+struct SsCp {
+    cp: i64,
+    step: i64,
+}
+
+// Tui_util.decode mirror (via Fuzzy.codepoints): strict
+// UTF-8 with U+FFFD per invalid byte.
+fn ss_decode(s: Str, i: i64) -> SsCp {
+    let n: i64 = s.len as i64;
+    let c: i64 = str_byte(s, i as u64);
+    if c < 128 { return SsCp { cp: c, step: 1 }; };
+    let cont1: bool = i + 1 < n && str_byte(s, (i + 1) as u64) >= 128 && str_byte(s, (i + 1) as u64) < 192;
+    if c >= 194 && c < 224 && cont1 {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        return SsCp { cp: ((c & 31) << 6) | (b1 & 63), step: 2 };
+    };
+    let cont2: bool = i + 2 < n && str_byte(s, (i + 2) as u64) >= 128 && str_byte(s, (i + 2) as u64) < 192;
+    if c >= 224 && c < 240 && cont1 && cont2 {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 224 && b1 < 160 { ok = false; };
+        if c == 237 && b1 >= 160 { ok = false; };
+        if ok {
+            let b2: i64 = str_byte(s, (i + 2) as u64);
+            return SsCp { cp: ((c & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), step: 3 };
+        };
+    };
+    let cont3: bool = i + 3 < n && str_byte(s, (i + 3) as u64) >= 128 && str_byte(s, (i + 3) as u64) < 192;
+    if c >= 240 && c <= 244 && cont1 && cont2 && cont3 {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 240 && b1 < 144 { ok = false; };
+        if c == 244 && b1 >= 144 { ok = false; };
+        if ok {
+            let b2: i64 = str_byte(s, (i + 2) as u64);
+            let b3: i64 = str_byte(s, (i + 3) as u64);
+            return SsCp { cp: ((c & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), step: 4 };
+        };
+    };
+    return SsCp { cp: 65533, step: 1 };
+}
+
+fn ss_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let d: SsCp = ss_decode(s, i);
+        out.push(d.cp);
+        i = i + d.step;
+    }
+    return out;
+}
+
+// Fuzzy.lowercase_cp mirror.
+fn ss_lowercase_cp(cp: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if cp >= 65 && cp <= 90 { out.push(cp + 32); return out; };
+    if cp == 304 { out.push(105); out.push(775); return out; };
+    if cp >= 192 && cp <= 222 && cp != 215 { out.push(cp + 32); return out; };
+    if cp >= 256 && cp <= 303 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 306 && cp <= 311 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 313 && cp <= 328 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 330 && cp <= 375 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp == 376 { out.push(255); return out; };
+    if cp >= 377 && cp <= 382 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 913 && cp <= 929 { out.push(cp + 32); return out; };
+    if cp >= 931 && cp <= 939 { out.push(cp + 32); return out; };
+    if cp >= 1024 && cp <= 1039 { out.push(cp + 80); return out; };
+    if cp >= 1040 && cp <= 1071 { out.push(cp + 32); return out; };
+    if cp >= 65313 && cp <= 65338 { out.push(cp + 32); return out; };
+    if cp == 8490 { out.push(107); return out; };
+    if cp == 8491 { out.push(229); return out; };
+    out.push(cp);
+    return out;
+}
+
+// The original's uppercase_cp.
+fn ss_uppercase_cp(cp: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if cp >= 97 && cp <= 122 { out.push(cp - 32); return out; };
+    if cp == 223 { out.push(83); out.push(83); return out; };
+    if cp == 305 { out.push(73); return out; };
+    if cp == 383 { out.push(83); return out; };
+    if cp >= 224 && cp <= 254 && cp != 247 { out.push(cp - 32); return out; };
+    if cp == 255 { out.push(376); return out; };
+    if cp == 181 { out.push(924); return out; };
+    if cp >= 257 && cp <= 303 && cp % 2 == 1 { out.push(cp - 1); return out; };
+    if cp >= 307 && cp <= 311 && cp % 2 == 1 { out.push(cp - 1); return out; };
+    if cp >= 314 && cp <= 328 && cp % 2 == 0 { out.push(cp - 1); return out; };
+    if cp >= 331 && cp <= 375 && cp % 2 == 1 { out.push(cp - 1); return out; };
+    if cp >= 378 && cp <= 382 && cp % 2 == 0 { out.push(cp - 1); return out; };
+    if cp >= 945 && cp <= 961 { out.push(cp - 32); return out; };
+    if cp == 962 { out.push(931); return out; };
+    if cp >= 963 && cp <= 971 { out.push(cp - 32); return out; };
+    if cp >= 1104 && cp <= 1119 { out.push(cp - 80); return out; };
+    if cp >= 1072 && cp <= 1103 { out.push(cp - 32); return out; };
+    if cp >= 65345 && cp <= 65370 { out.push(cp - 32); return out; };
+    out.push(cp);
+    return out;
+}
+
+fn ss_cps_mem(v: &Vec<i64>, cp: i64) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if v[i] == cp { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ss_variant_push(v: &Vec<i64>, cp: i64) {
+    if !ss_cps_mem(v, cp) { v.push(cp); };
+}
+
+// title_case_variants: [cp] plus the single-character
+// lower/upper forms (multi-character forms dropped),
+// deduplicated in order.
+fn ss_title_case_variants(cp: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    ss_variant_push(&out, cp);
+    let lower: Vec<i64> = ss_lowercase_cp(cp);
+    if len(lower) == 1 { ss_variant_push(&out, lower[0]); };
+    let upper: Vec<i64> = ss_uppercase_cp(cp);
+    if len(upper) == 1 { ss_variant_push(&out, upper[0]); };
+    return out;
+}
+
+// title_matches: % matches any run, _ one code point,
+// literals match case-insensitively per
+// title_case_variants. Computed with the same recurrence
+// as the original's recursion, tabulated backwards:
+// dp[pi][ti] over pattern/text code points.
+fn ss_title_matches(search: Str, title: Str) -> bool {
+    let pattern: Vec<i64> = ss_codepoints(search);
+    let text: Vec<i64> = ss_codepoints(title);
+    let plen: i64 = len(pattern);
+    let tlen: i64 = len(text);
+    let width: i64 = tlen + 1;
+    let dp: Vec<i64> = Vec::new();
+    let total: i64 = (plen + 1) * width;
+    let k: i64 = 0;
+    while k < total { dp.push(0); k = k + 1; }
+    let pi: i64 = plen;
+    while pi >= 0 {
+        let ti: i64 = tlen;
+        while ti >= 0 {
+            let value: i64 = 0;
+            if pi == plen {
+                if ti == tlen { value = 1; };
+            } else if pattern[pi] == 37 {
+                if dp[(pi + 1) * width + ti] == 1 { value = 1; };
+                if ti < tlen && dp[pi * width + ti + 1] == 1 { value = 1; };
+            } else if pattern[pi] == 95 {
+                if ti < tlen && dp[(pi + 1) * width + ti + 1] == 1 { value = 1; };
+            } else {
+                if ti < tlen && dp[(pi + 1) * width + ti + 1] == 1 {
+                    let variants: Vec<i64> = ss_title_case_variants(pattern[pi]);
+                    if ss_cps_mem(&variants, text[ti]) { value = 1; };
+                };
+            };
+            dp[pi * width + ti] = value;
+            ti = ti - 1;
+        }
+        pi = pi - 1;
+    }
+    return dp[0] == 1;
+}
+
+// ---- ordering / filters ----
+
+// order: 0 = Asc, 1 = Desc. parent_kind: 0 = All,
+// 1 = Root, 2 = Parent(parent_id).
+struct SsListArgs {
+    order: i64,
+    parent_kind: i64,
+    parent_id: Str,
+    search: Option<Str>,
+    directory: Option<Str>,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+    archived: Option<bool>,
+    limit: i64,
+}
+
+fn ss_list_args() -> SsListArgs {
+    return SsListArgs {
+        order: 1,
+        parent_kind: 0,
+        parent_id: ss_s(""),
+        search: None,
+        directory: None,
+        project_id: None,
+        subpath: None,
+        archived: None,
+        limit: 50,
+    };
+}
+
+fn ss_compare_sess(a: &SsSession, b: &SsSession, order: i64) -> i64 {
+    let by: i64 = 0;
+    if a.updated < b.updated { by = -1; };
+    if a.updated > b.updated { by = 1; };
+    if by == 0 { by = ss_str_cmp(a.id, b.id); };
+    if order == 0 { return by; };
+    return 0 - by;
+}
+
+fn ss_matches_sess(s: &SsSession, args: &SsListArgs) -> bool {
+    if args.parent_kind == 1 {
+        match s.parent {
+            Some(_) => { return false; },
+            None => {}
+        };
+    };
+    if args.parent_kind == 2 {
+        let same: bool = false;
+        match s.parent {
+            Some(pid) => { if str_equal(pid, args.parent_id) { same = true; }; },
+            None => {}
+        };
+        if !same { return false; };
+    };
+    match args.directory {
+        Some(d) => { if !str_equal(s.directory, d) { return false; }; },
+        None => {}
+    };
+    match args.project_id {
+        Some(p) => { if !str_equal(s.project, p) { return false; }; },
+        None => {}
+    };
+    match args.subpath {
+        Some(sp) => {
+            let same: bool = false;
+            match s.subpath {
+                Some(v) => { if str_equal(v, sp) { same = true; }; },
+                None => {}
+            };
+            if !same { return false; };
+        },
+        None => {}
+    };
+    match args.archived {
+        Some(want) => {
+            let has: bool = false;
+            match s.archived {
+                Some(_) => { has = true; },
+                None => {}
+            };
+            if has != want { return false; };
+        },
+        None => {}
+    };
+    match args.search {
+        Some(pattern) => {
+            if pattern.len > 0 {
+                let hit: bool = false;
+                match s.title {
+                    Some(title) => {
+                        if ss_title_matches(ss_cat3(ss_s("%"), pattern, ss_s("%")), title) {
+                            hit = true;
+                        };
+                    },
+                    None => {}
+                };
+                if !hit { return false; };
+            };
+        },
+        None => {}
+    };
+    return true;
+}
+
+fn ss_list_log_line(args: &SsListArgs) -> Str {
+    let order_text: Str = ss_s("desc");
+    if args.order == 0 { order_text = ss_s("asc"); };
+    let parent_text: Str = ss_s("all");
+    if args.parent_kind == 1 { parent_text = ss_s("root"); };
+    if args.parent_kind == 2 { parent_text = ss_cat(ss_s("parent:"), args.parent_id); };
+    let arch_text: Str = ss_s("-");
+    match args.archived {
+        Some(v) => { arch_text = ss_bool_str(v); },
+        None => {}
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ss_s("list:"));
+    parts.push(order_text);
+    parts.push(ss_s(":"));
+    parts.push(parent_text);
+    parts.push(ss_s(":"));
+    parts.push(ss_opt_str(args.search));
+    parts.push(ss_s(":"));
+    parts.push(ss_opt_str(args.directory));
+    parts.push(ss_s(":"));
+    parts.push(ss_opt_str(args.project_id));
+    parts.push(ss_s(":"));
+    parts.push(ss_opt_str(args.subpath));
+    parts.push(ss_s(":"));
+    parts.push(arch_text);
+    parts.push(ss_s(":"));
+    parts.push(ss_i64_str(args.limit));
+    return ss_strs_join(&parts, ss_s(""));
+}
+
+// ---- scripted backend (the backend record's callbacks
+// over SsWorld.be_rows) ----
+
+fn ss_be_row_index(w: &SsWorld, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.be_rows) && found < 0 {
+        if str_equal(w.be_rows[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// backend.load: full session with history, fresh object.
+fn ss_be_load(w: &SsWorld, id: Str) -> i64 {
+    let idx: i64 = ss_be_row_index(w, id);
+    if idx < 0 {
+        ss_log(w, ss_cat3(ss_s("load:"), id, ss_s(":-")));
+        return -1;
+    };
+    ss_log(w, ss_cat3(ss_s("load:"), id, ss_s(":ok")));
+    return ss_materialize(w, &w.be_rows[idx], true);
+}
+
+// backend.load_metadata: session row without history.
+fn ss_be_load_metadata(w: &SsWorld, id: Str) -> i64 {
+    let idx: i64 = ss_be_row_index(w, id);
+    if idx < 0 {
+        ss_log(w, ss_cat3(ss_s("loadmeta:"), id, ss_s(":-")));
+        return -1;
+    };
+    ss_log(w, ss_cat3(ss_s("loadmeta:"), id, ss_s(":ok")));
+    return ss_materialize(w, &w.be_rows[idx], false);
+}
+
+// backend.list: metadata rows satisfying the filters,
+// ordered like list, at most limit of them.
+fn ss_be_list(w: &SsWorld, args: &SsListArgs) -> Vec<i64> {
+    ss_log(w, ss_list_log_line(args));
+    let picked: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.be_rows) {
+        if ss_matches_sess(&w.be_rows[i], args) { picked.push(i); };
+        i = i + 1;
+    }
+    // In-place insertion sort by compare_sessions.
+    let a: i64 = 1;
+    while a < len(picked) {
+        let b: i64 = a;
+        while b > 0 && ss_compare_sess(&w.be_rows[picked[b - 1]], &w.be_rows[picked[b]], args.order) > 0 {
+            let tmp: i64 = picked[b - 1];
+            picked[b - 1] = picked[b];
+            picked[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    while len(picked) > args.limit {
+        let dropped: i64 = picked.pop().unwrap();
+    }
+    let out: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(picked) {
+        out.push(ss_materialize(w, &w.be_rows[picked[j]], false));
+        j = j + 1;
+    }
+    if w.be_rogue {
+        let ridx: i64 = ss_be_row_index(w, ss_s("rogue1"));
+        if ridx >= 0 && !ss_cps_mem(&picked, ridx) {
+            out.push(ss_materialize(w, &w.be_rows[ridx], false));
+        };
+    };
+    return out;
+}
+
+// backend.save: write the session through (upsert);
+// scripted per-id failure returns false.
+fn ss_be_save(w: &SsWorld, h: i64) -> bool {
+    let id: Str = w.sessions[h].id;
+    if ss_strs_mem(&w.be_save_fail_ids, id) {
+        ss_log(w, ss_cat3(ss_s("save:"), id, ss_s(":false")));
+        return false;
+    };
+    let idx: i64 = ss_be_row_index(w, id);
+    if idx >= 0 {
+        w.be_rows[idx] = ss_copy_session(&w.sessions[h], true);
+    } else {
+        w.be_rows.push(ss_copy_session(&w.sessions[h], true));
+    };
+    ss_log(w, ss_cat3(ss_s("save:"), id, ss_s(":true")));
+    return true;
+}
+
+// backend.remove: persistent recursive delete (the id
+// and every descendant row); unknown ids are a no-op.
+fn ss_be_remove(w: &SsWorld, id: Str) {
+    ss_log(w, ss_cat(ss_s("beremove:"), id));
+    let doomed: Vec<Str> = Vec::new();
+    doomed.push(id);
+    let changed: bool = true;
+    while changed {
+        changed = false;
+        let i: i64 = 0;
+        while i < len(w.be_rows) {
+            match w.be_rows[i].parent {
+                Some(pid) => {
+                    if ss_strs_mem(&doomed, pid) && !ss_strs_mem(&doomed, w.be_rows[i].id) {
+                        doomed.push(w.be_rows[i].id);
+                        changed = true;
+                    };
+                },
+                None => {}
+            };
+            i = i + 1;
+        }
+    }
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.be_rows) {
+        if !ss_strs_mem(&doomed, w.be_rows[read].id) {
+            w.be_rows[write] = w.be_rows[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.be_rows) > write {
+        let dropped: SsSession = w.be_rows.pop().unwrap();
+    }
+}
+
+struct SsOwner {
+    has: bool,
+    session_id: Str,
+    msg: SsMsg,
+}
+
+fn ss_no_owner() -> SsOwner {
+    return SsOwner {
+        has: false,
+        session_id: ss_s(""),
+        msg: SsMsg { id: ss_s(""), typ: ss_s(""), body: ss_s("") },
+    };
+}
+
+// backend.message_owner: first row (insertion order)
+// holding the message.
+fn ss_be_message_owner(w: &SsWorld, mid: Str) -> SsOwner {
+    let i: i64 = 0;
+    while i < len(w.be_rows) {
+        let j: i64 = 0;
+        while j < len(w.be_rows[i].msgs) {
+            if str_equal(w.be_rows[i].msgs[j].id, mid) {
+                ss_log(w, ss_cat3(ss_cat3(ss_s("owner:"), mid, ss_s(":")), w.be_rows[i].id, ss_s("")));
+                return SsOwner { has: true, session_id: w.be_rows[i].id, msg: w.be_rows[i].msgs[j] };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ss_log(w, ss_cat3(ss_s("owner:"), mid, ss_s(":-")));
+    return ss_no_owner();
+}
+
+// Harness seeding: insert a row copy of a session object
+// (append; replaces a same-id row in place).
+fn ss_be_seed(w: &SsWorld, h: i64) {
+    let idx: i64 = ss_be_row_index(w, w.sessions[h].id);
+    if idx >= 0 {
+        w.be_rows[idx] = ss_copy_session(&w.sessions[h], true);
+    } else {
+        w.be_rows.push(ss_copy_session(&w.sessions[h], true));
+    };
+}
+
+// Harness external deletion of one row (no recursion).
+fn ss_be_delete_row(w: &SsWorld, id: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.be_rows) {
+        if !str_equal(w.be_rows[read].id, id) {
+            w.be_rows[write] = w.be_rows[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.be_rows) > write {
+        let dropped: SsSession = w.be_rows.pop().unwrap();
+    }
+}
+
+fn ss_be_dump(w: &SsWorld) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ss_cat(ss_s("be rows="), ss_i64_str(len(w.be_rows))));
+    let i: i64 = 0;
+    while i < len(w.be_rows) {
+        out.push(ss_cat(ss_s("row "), ss_summary_sess(&w.be_rows[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- store core ----
+
+struct SsEntry {
+    session: i64,
+    last_access: i64,
+    bytes: i64,
+    persisted: bool,
+    evicted: bool,
+    fingerprint: Str,
+}
+
+struct SsStore {
+    entries: Vec<SsEntry>,
+    has_backend: bool,
+    clock: i64,
+    hydrated_bytes_total: i64,
+    max_hydrated: i64,
+    max_hydrated_bytes: i64,
+}
+
+fn ss_create_store() -> SsStore {
+    return SsStore {
+        entries: Vec::new(),
+        has_backend: false,
+        clock: 0,
+        hydrated_bytes_total: 0,
+        max_hydrated: 32,
+        max_hydrated_bytes: 100663296,
+    };
+}
+
+fn ss_set_cache_limits(store: &SsStore, max_hydrated: i64, max_hydrated_bytes: i64) {
+    store.max_hydrated = max_hydrated;
+    store.max_hydrated_bytes = max_hydrated_bytes;
+}
+
+fn ss_set_backend(store: &SsStore) {
+    store.has_backend = true;
+}
+
+fn ss_entry_index(w: &SsWorld, store: &SsStore, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(store.entries) && found < 0 {
+        if str_equal(w.sessions[store.entries[i].session].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ss_touch(store: &SsStore, idx: i64) {
+    store.clock = store.clock + 1;
+    store.entries[idx].last_access = store.clock;
+}
+
+fn ss_hydrated_count(store: &SsStore) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(store.entries) {
+        if !store.entries[i].evicted { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ss_hydrated_bytes(store: &SsStore) -> i64 {
+    return store.hydrated_bytes_total;
+}
+
+// Estimated resident history size, mirroring
+// Obj.reachable_words (Obj.repr messages_rev) *
+// (word_size / 8) for the mirrored Message shape: each
+// message contributes a cons cell (3 words), a 3-field
+// record (4 words) and its strings (1 header word plus
+// ceil((len+1)/8) data words each). G170.
+fn ss_str_words(len_bytes: u64) -> i64 {
+    return 1 + (((len_bytes as i64) + 8) / 8);
+}
+
+fn ss_estimate_bytes_sess(s: &SsSession) -> i64 {
+    let words: i64 = 0;
+    let i: i64 = 0;
+    while i < len(s.msgs) {
+        words = words + 7;
+        words = words + ss_str_words(s.msgs[i].id.len);
+        words = words + ss_str_words(s.msgs[i].typ.len);
+        words = words + ss_str_words(s.msgs[i].body.len);
+        i = i + 1;
+    }
+    return words * 8;
+}
+
+fn ss_estimate_bytes(w: &SsWorld, h: i64) -> i64 {
+    return ss_estimate_bytes_sess(&w.sessions[h]);
+}
+
+// Load/save snapshot for the save-on-evict check:
+// "%d|%Ld|%s|%s|%s|%g|%s" over count, time_updated,
+// title, agent, model id/provider, cost, time_archived.
+fn ss_fingerprint_sess(s: &SsSession) -> Str {
+    let model_text: Str = str_empty();
+    match s.model {
+        Some(m) => { model_text = ss_cat3(m.id, ss_s("/"), m.provider); },
+        None => {}
+    };
+    let title: Str = str_empty();
+    match s.title {
+        Some(v) => { title = v; },
+        None => {}
+    };
+    let agent: Str = str_empty();
+    match s.agent {
+        Some(v) => { agent = v; },
+        None => {}
+    };
+    let archived: Str = str_empty();
+    match s.archived {
+        Some(v) => { archived = ss_i64_str(v); },
+        None => {}
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ss_i64_str(len(s.msgs)));
+    parts.push(ss_s("|"));
+    parts.push(ss_i64_str(s.updated));
+    parts.push(ss_s("|"));
+    parts.push(title);
+    parts.push(ss_s("|"));
+    parts.push(agent);
+    parts.push(ss_s("|"));
+    parts.push(model_text);
+    parts.push(ss_s("|"));
+    parts.push(ss_g6_bits(s.cost_bits));
+    parts.push(ss_s("|"));
+    parts.push(archived);
+    return ss_strs_join(&parts, ss_s(""));
+}
+
+fn ss_fingerprint(w: &SsWorld, h: i64) -> Str {
+    return ss_fingerprint_sess(&w.sessions[h]);
+}
+
+// Drop the entry's history (save-on-evict first when
+// the fingerprint moved; a failed save keeps it).
+fn ss_evict_locked(w: &SsWorld, store: &SsStore, idx: i64) -> bool {
+    let h: i64 = store.entries[idx].session;
+    let clean: bool = str_equal(ss_fingerprint(w, h), store.entries[idx].fingerprint);
+    if !clean {
+        if !ss_be_save(w, h) { return false; };
+        store.entries[idx].fingerprint = ss_fingerprint(w, h);
+    };
+    w.sessions[h].msgs = Vec::new();
+    store.hydrated_bytes_total = store.hydrated_bytes_total - store.entries[idx].bytes;
+    store.entries[idx].bytes = 0;
+    store.entries[idx].evicted = true;
+    return true;
+}
+
+// Enforce the hydrate caps, evicting least-recently-used
+// histories first. The protected session and sessions
+// with a running turn are pinned; drafts and
+// backend-less stores never evict.
+fn ss_evict_if_needed(w: &SsWorld, store: &SsStore, protect: Str) {
+    if !store.has_backend { return; };
+    let going: bool = true;
+    while going {
+        if ss_hydrated_count(store) <= store.max_hydrated
+            && store.hydrated_bytes_total <= store.max_hydrated_bytes {
+            going = false;
+        } else {
+            let best: i64 = -1;
+            let i: i64 = 0;
+            while i < len(store.entries) {
+                let e: SsEntry = store.entries[i];
+                if !e.evicted && e.persisted
+                    && !str_equal(w.sessions[e.session].id, protect)
+                    && !ss_strs_mem(&w.active, w.sessions[e.session].id) {
+                    if best < 0 {
+                        best = i;
+                    } else if e.last_access < store.entries[best].last_access {
+                        best = i;
+                    };
+                };
+                i = i + 1;
+            }
+            if best < 0 {
+                going = false;
+            } else if !ss_evict_locked(w, store, best) {
+                ss_touch(store, best);
+            };
+        };
+    }
+}
+
+fn ss_insert(w: &SsWorld, store: &SsStore, persisted: bool, h: i64) -> i64 {
+    let id: Str = w.sessions[h].id;
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx >= 0 && !store.entries[idx].evicted {
+        store.hydrated_bytes_total = store.hydrated_bytes_total - store.entries[idx].bytes;
+    };
+    let entry: SsEntry = SsEntry {
+        session: h,
+        last_access: 0,
+        bytes: ss_estimate_bytes(w, h),
+        persisted: persisted,
+        evicted: false,
+        fingerprint: ss_fingerprint(w, h),
+    };
+    let at: i64 = idx;
+    if idx >= 0 {
+        store.entries[idx] = entry;
+    } else {
+        store.entries.push(entry);
+        at = len(store.entries) - 1;
+    };
+    ss_touch(store, at);
+    store.hydrated_bytes_total = store.hydrated_bytes_total + store.entries[at].bytes;
+    return at;
+}
+
+// Cached session shell, hydrated or history-evicted;
+// counts as LRU use.
+fn ss_cached(w: &SsWorld, store: &SsStore, id: Str) -> i64 {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx < 0 { return -1; };
+    ss_touch(store, idx);
+    return store.entries[idx].session;
+}
+
+fn ss_is_cached(w: &SsWorld, store: &SsStore, id: Str) -> bool {
+    return ss_entry_index(w, store, id) >= 0;
+}
+
+fn ss_cached_count(store: &SsStore) -> i64 {
+    return len(store.entries);
+}
+
+fn ss_cached_ids(w: &SsWorld, store: &SsStore) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.entries) {
+        out.push(w.sessions[store.entries[i].session].id);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Cache-only drop: no settle, no notify, no backend
+// delete.
+fn ss_forget(w: &SsWorld, store: &SsStore, id: Str) {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx < 0 { return; };
+    if !store.entries[idx].evicted {
+        store.hydrated_bytes_total = store.hydrated_bytes_total - store.entries[idx].bytes;
+    };
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(store.entries) {
+        if read != idx {
+            store.entries[write] = store.entries[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(store.entries) > write {
+        let dropped: SsEntry = store.entries.pop().unwrap();
+    }
+}
+
+// Write-through save landed: evictable, with the
+// current state as the clean fingerprint (when
+// hydrated).
+fn ss_mark_persisted(w: &SsWorld, store: &SsStore, id: Str) {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx < 0 { return; };
+    store.entries[idx].persisted = true;
+    if !store.entries[idx].evicted {
+        store.entries[idx].fingerprint = ss_fingerprint(w, store.entries[idx].session);
+    };
+}
+
+// Refill an evicted entry's history into the same
+// object, merging messages appended while evicted after
+// the loaded history. Metadata stays the shell's.
+fn ss_refill(w: &SsWorld, store: &SsStore, idx: i64) -> bool {
+    let h: i64 = store.entries[idx].session;
+    let loaded: i64 = ss_be_load(w, w.sessions[h].id);
+    if loaded < 0 { return false; };
+    let merged: Vec<SsMsg> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.sessions[loaded].msgs) {
+        merged.push(w.sessions[loaded].msgs[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(w.sessions[h].msgs) {
+        let m: SsMsg = w.sessions[h].msgs[j];
+        let in_loaded: bool = false;
+        let k: i64 = 0;
+        while k < len(w.sessions[loaded].msgs) {
+            if str_equal(w.sessions[loaded].msgs[k].id, m.id) { in_loaded = true; };
+            k = k + 1;
+        }
+        if !in_loaded { merged.push(m); };
+        j = j + 1;
+    }
+    w.sessions[h].msgs = merged;
+    store.entries[idx].evicted = false;
+    store.entries[idx].bytes = ss_estimate_bytes(w, h);
+    store.hydrated_bytes_total = store.hydrated_bytes_total + store.entries[idx].bytes;
+    store.entries[idx].fingerprint = ss_fingerprint(w, h);
+    return true;
+}
+
+fn ss_get(w: &SsWorld, store: &SsStore, id: Str) -> i64 {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx >= 0 {
+        if !store.entries[idx].evicted {
+            ss_touch(store, idx);
+            return store.entries[idx].session;
+        };
+        if !store.has_backend {
+            ss_touch(store, idx);
+            return store.entries[idx].session;
+        };
+        if ss_refill(w, store, idx) {
+            ss_touch(store, idx);
+            ss_evict_if_needed(w, store, id);
+            return store.entries[idx].session;
+        };
+        return -1;
+    };
+    if !store.has_backend { return -1; };
+    let loaded: i64 = ss_be_load(w, id);
+    if loaded < 0 { return -1; };
+    let inserted: i64 = ss_insert(w, store, true, loaded);
+    ss_evict_if_needed(w, store, id);
+    return loaded;
+}
+
+// Full session without retaining it: the cached copy
+// when present, otherwise an uncached backend load. A
+// history-evicted shell is refilled first.
+fn ss_load_uncached(w: &SsWorld, store: &SsStore, id: Str) -> i64 {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx >= 0 {
+        if !store.entries[idx].evicted {
+            ss_touch(store, idx);
+            return store.entries[idx].session;
+        };
+        return ss_get(w, store, id);
+    };
+    if !store.has_backend { return -1; };
+    return ss_be_load(w, id);
+}
+
+// Metadata without history and without caching; does
+// not count as LRU use.
+fn ss_get_metadata(w: &SsWorld, store: &SsStore, id: Str) -> i64 {
+    let idx: i64 = ss_entry_index(w, store, id);
+    if idx >= 0 { return store.entries[idx].session; };
+    if !store.has_backend { return -1; };
+    return ss_be_load_metadata(w, id);
+}
+
+// Insert/replace a locally-held session. Replacing an
+// entry with the same object keeps its persisted flag.
+fn ss_put(w: &SsWorld, store: &SsStore, h: i64) -> i64 {
+    let id: Str = w.sessions[h].id;
+    let idx: i64 = ss_entry_index(w, store, id);
+    let persisted: bool = false;
+    if idx >= 0 && store.entries[idx].persisted && store.entries[idx].session == h {
+        persisted = true;
+    };
+    let inserted: i64 = ss_insert(w, store, persisted, h);
+    ss_evict_if_needed(w, store, id);
+    return h;
+}
+
+// ---- result types ----
+
+struct SsResHandle {
+    ok: bool,
+    handle: i64,
+    err: Str,
+}
+
+struct SsResUnit {
+    ok: bool,
+    err: Str,
+}
+
+struct SsResMsg {
+    ok: bool,
+    msg: SsMsg,
+    err: Str,
+}
+
+struct SsResMsgs {
+    ok: bool,
+    msgs: Vec<SsMsg>,
+    err: Str,
+}
+
+fn ss_res_ok_handle(h: i64) -> SsResHandle {
+    return SsResHandle { ok: true, handle: h, err: ss_s("") };
+}
+
+fn ss_res_err_handle(id: Str) -> SsResHandle {
+    return SsResHandle { ok: false, handle: -1, err: id };
+}
+
+// ---- create ----
+
+struct SsCreateArgs {
+    has_id: bool,
+    id: Str,
+    parent: Option<Str>,
+    project: Option<Str>,
+    agent: Option<Str>,
+    model: Option<SsModel>,
+    title: Option<Str>,
+    has_location: bool,
+    directory: Str,
+    workspace: Option<Str>,
+    subpath: Option<Str>,
+    metadata: Option<Vec<SsMetaField>>,
+    permissions: Option<Str>,
+}
+
+fn ss_create_args() -> SsCreateArgs {
+    return SsCreateArgs {
+        has_id: false,
+        id: ss_s(""),
+        parent: None,
+        project: None,
+        agent: None,
+        model: None,
+        title: None,
+        has_location: false,
+        directory: ss_s(""),
+        workspace: None,
+        subpath: None,
+        metadata: None,
+        permissions: None,
+    };
+}
+
+fn ss_create(w: &SsWorld, store: &SsStore, args: SsCreateArgs) -> SsResHandle {
+    let sid: Str = args.id;
+    if !args.has_id { sid = ss_next_session_id(w); };
+    let recorded: i64 = ss_get(w, store, sid);
+    if recorded >= 0 { return ss_res_ok_handle(recorded); };
+    let parent_h: i64 = -1;
+    match args.parent {
+        Some(pid) => {
+            parent_h = ss_get_metadata(w, store, pid);
+            if parent_h < 0 { return ss_res_err_handle(pid); };
+        },
+        None => {}
+    };
+    let make: SsMakeArgs = ss_make_args(sid);
+    make.parent = args.parent;
+    make.agent = args.agent;
+    make.model = args.model;
+    make.title = args.title;
+    match args.project {
+        Some(_) => { make.project = args.project; },
+        None => {
+            if parent_h >= 0 { make.project = Some(w.sessions[parent_h].project); };
+        }
+    };
+    if args.has_location {
+        make.has_location = true;
+        make.directory = args.directory;
+        make.workspace = args.workspace;
+    } else if parent_h >= 0 {
+        make.has_location = true;
+        make.directory = w.sessions[parent_h].directory;
+        make.workspace = w.sessions[parent_h].workspace;
+    };
+    match args.subpath {
+        Some(_) => { make.subpath = args.subpath; },
+        None => {
+            if parent_h >= 0 { make.subpath = w.sessions[parent_h].subpath; };
+        }
+    };
+    match args.metadata {
+        Some(_) => { make.metadata = ss_copy_meta(args.metadata); },
+        None => {
+            if parent_h >= 0 { make.metadata = ss_copy_meta(w.sessions[parent_h].metadata); };
+        }
+    };
+    match args.permissions {
+        Some(_) => { make.permissions = args.permissions; },
+        None => {
+            if parent_h >= 0 && w.sessions[parent_h].has_permissions {
+                make.permissions = Some(w.sessions[parent_h].permissions);
+            };
+        }
+    };
+    let h: i64 = ss_make_session(w, &make);
+    let put_h: i64 = ss_put(w, store, h);
+    return ss_res_ok_handle(put_h);
+}
+
+// ---- list / children ----
+
+fn ss_list(w: &SsWorld, store: &SsStore, args: SsListArgs) -> Vec<i64> {
+    let merged: Vec<i64> = Vec::new();
+    if args.limit <= 0 { return merged; };
+    let cached_handles: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.entries) {
+        cached_handles.push(store.entries[i].session);
+        i = i + 1;
+    }
+    let backend_rows: Vec<i64> = Vec::new();
+    if store.has_backend {
+        let fetch_args: SsListArgs = SsListArgs {
+            order: args.order,
+            parent_kind: args.parent_kind,
+            parent_id: args.parent_id,
+            search: args.search,
+            directory: args.directory,
+            project_id: args.project_id,
+            subpath: args.subpath,
+            archived: args.archived,
+            limit: args.limit,
+        };
+        if args.limit >= 2305843009213693951 {
+            fetch_args.limit = 4611686018427387903;
+        } else {
+            fetch_args.limit = args.limit + len(cached_handles);
+        };
+        backend_rows = ss_be_list(w, &fetch_args);
+    };
+    let cached_ids: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(cached_handles) {
+        cached_ids.push(w.sessions[cached_handles[j]].id);
+        if ss_matches_sess(&w.sessions[cached_handles[j]], &args) {
+            merged.push(cached_handles[j]);
+        };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(backend_rows) {
+        let h: i64 = backend_rows[k];
+        if !ss_strs_mem(&cached_ids, w.sessions[h].id)
+            && ss_matches_sess(&w.sessions[h], &args) {
+            merged.push(h);
+        };
+        k = k + 1;
+    }
+    // In-place insertion sort by compare_sessions (a
+    // total order over distinct ids).
+    let a: i64 = 1;
+    while a < len(merged) {
+        let b: i64 = a;
+        while b > 0 && ss_compare_sess(&w.sessions[merged[b - 1]], &w.sessions[merged[b]], args.order) > 0 {
+            let tmp: i64 = merged[b - 1];
+            merged[b - 1] = merged[b];
+            merged[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    while len(merged) > args.limit {
+        let dropped: i64 = merged.pop().unwrap();
+    }
+    return merged;
+}
+
+fn ss_children(w: &SsWorld, store: &SsStore, id: Str) -> Vec<i64> {
+    let args: SsListArgs = ss_list_args();
+    args.parent_kind = 2;
+    args.parent_id = id;
+    args.limit = 4611686018427387903;
+    return ss_list(w, store, args);
+}
+
+// ---- find_message_owner ----
+
+fn ss_find_message_owner(w: &SsWorld, store: &SsStore, mid: Str) -> SsOwner {
+    let i: i64 = 0;
+    while i < len(store.entries) {
+        let h: i64 = store.entries[i].session;
+        let j: i64 = 0;
+        while j < len(w.sessions[h].msgs) {
+            if str_equal(w.sessions[h].msgs[j].id, mid) {
+                return SsOwner { has: true, session_id: w.sessions[h].id, msg: w.sessions[h].msgs[j] };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if !store.has_backend { return ss_no_owner(); };
+    return ss_be_message_owner(w, mid);
+}
+
+// ---- remove ----
+
+fn ss_remove(w: &SsWorld, store: &SsStore, id: Str) -> SsResUnit {
+    if ss_get_metadata(w, store, id) < 0 {
+        return SsResUnit { ok: false, err: id };
+    };
+    // Collect the descendant tree preorder (parent
+    // before children), cycle-safe via the seen set.
+    let ids: Vec<Str> = Vec::new();
+    let seen: Vec<Str> = Vec::new();
+    let stack: Vec<Str> = Vec::new();
+    stack.push(id);
+    while len(stack) > 0 {
+        let cur: Str = stack.pop().unwrap();
+        if !ss_strs_mem(&seen, cur) {
+            seen.push(cur);
+            ids.push(cur);
+            let kids: Vec<i64> = ss_children(w, store, cur);
+            let i: i64 = len(kids) - 1;
+            while i >= 0 {
+                stack.push(w.sessions[kids[i]].id);
+                i = i - 1;
+            }
+        };
+    }
+    let index: i64 = 0;
+    while index < len(ids) {
+        let cid: Str = ids[index];
+        ss_log(w, ss_cat(ss_s("interrupt:"), cid));
+        ss_log(w, ss_cat(ss_s("reject:"), cid));
+        ss_log(w, ss_cat(ss_s("settle:"), cid));
+        if !ss_strs_mem(&w.owner, cid) {
+            ss_log(w, ss_cat(ss_s("await:"), cid));
+        };
+        ss_log(w, ss_cat(ss_s("cancel:"), cid));
+        ss_log(w, ss_cat(ss_s("envclear:"), cid));
+        ss_forget(w, store, cid);
+        if index == 0 && store.has_backend {
+            ss_be_remove(w, id);
+        };
+        ss_log(w, ss_cat(ss_s("notify:"), cid));
+        index = index + 1;
+    }
+    return SsResUnit { ok: true, err: ss_s("") };
+}
+
+fn ss_delete(w: &SsWorld, store: &SsStore, id: Str) -> SsResUnit {
+    return ss_remove(w, store, id);
+}
+
+// ---- update / archive ----
+
+// archived_kind: 0 = leave, 1 = archive, 2 = unarchive.
+struct SsUpdateArgs {
+    has_title: bool,
+    title: Str,
+    archived_kind: i64,
+}
+
+fn ss_update(w: &SsWorld, store: &SsStore, id: Str, args: SsUpdateArgs) -> SsResHandle {
+    let h: i64 = ss_get(w, store, id);
+    if h < 0 { return ss_res_err_handle(id); };
+    if args.has_title { w.sessions[h].title = Some(args.title); };
+    if args.archived_kind == 1 {
+        let has: bool = false;
+        match w.sessions[h].archived {
+            Some(_) => { has = true; },
+            None => {}
+        };
+        if !has { w.sessions[h].archived = Some(w.now); };
+    };
+    if args.archived_kind == 2 { w.sessions[h].archived = None; };
+    w.sessions[h].updated = w.now;
+    return ss_res_ok_handle(h);
+}
+
+fn ss_archive(w: &SsWorld, store: &SsStore, id: Str) -> SsResHandle {
+    let args: SsUpdateArgs = SsUpdateArgs { has_title: false, title: ss_s(""), archived_kind: 1 };
+    return ss_update(w, store, id, args);
+}
+
+fn ss_unarchive(w: &SsWorld, store: &SsStore, id: Str) -> SsResHandle {
+    let args: SsUpdateArgs = SsUpdateArgs { has_title: false, title: ss_s(""), archived_kind: 2 };
+    return ss_update(w, store, id, args);
+}
+
+// ---- append_message / messages ----
+
+fn ss_append_message(w: &SsWorld, store: &SsStore, id: Str, msg: SsMsg) -> SsResMsg {
+    let h: i64 = ss_get(w, store, id);
+    if h < 0 {
+        return SsResMsg { ok: false, msg: msg, err: id };
+    };
+    let added: SsMsg = ss_session_add_message(w, h, msg);
+    return SsResMsg { ok: true, msg: added, err: ss_s("") };
+}
+
+// order: 0 = Asc, 1 = Desc. has_limit/limit mirror
+// ?limit (Some n takes n; n <= 0 yields []).
+// has_type / type_name mirror ?type_.
+fn ss_messages(w: &SsWorld, store: &SsStore, id: Str, order: i64, has_limit: bool, limit: i64, has_type: bool, type_name: Str) -> SsResMsgs {
+    let h: i64 = ss_get(w, store, id);
+    if h < 0 {
+        return SsResMsgs { ok: false, msgs: Vec::new(), err: id };
+    };
+    let filtered: Vec<SsMsg> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.sessions[h].msgs) {
+        if !has_type || str_equal(w.sessions[h].msgs[i].typ, type_name) {
+            filtered.push(w.sessions[h].msgs[i]);
+        };
+        i = i + 1;
+    }
+    if order == 1 {
+        let lo: i64 = 0;
+        let hi: i64 = len(filtered) - 1;
+        while lo < hi {
+            let tmp: SsMsg = filtered[lo];
+            filtered[lo] = filtered[hi];
+            filtered[hi] = tmp;
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+    };
+    if has_limit {
+        let keep: i64 = limit;
+        if keep < 0 { keep = 0; };
+        while len(filtered) > keep {
+            let dropped: SsMsg = filtered.pop().unwrap();
+        }
+    };
+    return SsResMsgs { ok: true, msgs: filtered, err: ss_s("") };
+}
+
+// ---- harness dump ----
+
+fn ss_store_dump(w: &SsWorld, store: &SsStore) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ss_s("store clock="));
+    parts.push(ss_i64_str(store.clock));
+    parts.push(ss_s(" hydrated="));
+    parts.push(ss_i64_str(ss_hydrated_count(store)));
+    parts.push(ss_s(" bytes="));
+    parts.push(ss_i64_str(store.hydrated_bytes_total));
+    parts.push(ss_s(" cached="));
+    parts.push(ss_i64_str(len(store.entries)));
+    parts.push(ss_s(" maxh="));
+    parts.push(ss_i64_str(store.max_hydrated));
+    parts.push(ss_s(" maxb="));
+    parts.push(ss_i64_str(store.max_hydrated_bytes));
+    parts.push(ss_s(" backend="));
+    parts.push(ss_bool_str(store.has_backend));
+    out.push(ss_strs_join(&parts, ss_s("")));
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.entries) { order.push(i); i = i + 1; }
+    let a: i64 = 1;
+    while a < len(order) {
+        let b: i64 = a;
+        while b > 0 && ss_str_cmp(w.sessions[store.entries[order[b - 1]].session].id, w.sessions[store.entries[order[b]].session].id) > 0 {
+            let tmp: i64 = order[b - 1];
+            order[b - 1] = order[b];
+            order[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    let j: i64 = 0;
+    while j < len(order) {
+        let e: SsEntry = store.entries[order[j]];
+        let line: Vec<Str> = Vec::new();
+        line.push(ss_s("entry "));
+        line.push(w.sessions[e.session].id);
+        line.push(ss_s(" persisted="));
+        line.push(ss_bool_str(e.persisted));
+        line.push(ss_s(" evicted="));
+        line.push(ss_bool_str(e.evicted));
+        line.push(ss_s(" bytes="));
+        line.push(ss_i64_str(e.bytes));
+        line.push(ss_s(" access="));
+        line.push(ss_i64_str(e.last_access));
+        line.push(ss_s(" fp="));
+        line.push(e.fingerprint);
+        line.push(ss_s(" "));
+        line.push(ss_session_summary(w, e.session));
+        out.push(ss_strs_join(&line, ss_s("")));
+        j = j + 1;
+    }
+    return out;
+}

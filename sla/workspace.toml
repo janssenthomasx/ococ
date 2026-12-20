@@ -152,4 +152,5 @@ members = [
     "session_runner",
     "stream",
     "formatter",
+    "session_store",
 ]
