@@ -1,0 +1,5955 @@
+// provider_anthropic: SLA port of lib/provider_anthropic.ml
+// (Anthropic Messages protocol adapter: request lowering incl.
+// cache-policy marker placement and system/tool update holding,
+// thinking block-binding defaults, required beta headers, SSE
+// stream parser state machine, finish/usage mapping, error
+// classification), behavior-equivalent with the OCaml module.
+//
+// Dependency surfaces (reused / mirrored):
+// - Message.json is the message crate's Json (Float carries bits).
+// - Turn finish_reason/finish_details/usage/event are the turn
+//   crate's TnFinishReason/TnFinishDetails/TnUsage/TnEvent (Json
+//   payloads and natives ride the TnState store by index);
+//   reported_billing is tn_reported_billing, int_of_float is
+//   tn_int_of_float, Json cloning is tn_json_clone.
+// - Stream.Json.parse_opt / Stream.parse_all are the stream
+//   crate's st_json_parse_opt / st_parse_all_result (default
+//   terminal sniffing, events filter, 64MiB caps);
+//   Framing_error becomes the framing_error PaError, as in
+//   parse_sse.
+// - Provider_error.classify_provider_failure / problem_of_reason
+//   are the provider_error crate's pe_* pair; Provider_openai
+//   classify composes them exactly as the original.
+// - Mime.essence / Mime.base64_decode are the mime crate's.
+// - Provider_openai tool/tool_call/obj/str/opt_field/field/
+//   string_field/float_field/int_field/json_to_string/
+//   sum_tokens/contains_ci/framing_error/wrap_system_update are
+//   mirrored locally below (pa_*); %g rides generation's
+//   gn_format_g, %.1f is pa_format_float_1f.
+// - Ai_core.Cache_policy (policy/explicit/manual resolution,
+//   apply/with_manual/manual_of_applied, breakpoints) and
+//   Ai_core.Media (source/asset/inline with base64_encode),
+//   Ai_core.Content_part, Effort_updates.claude_version are
+//   face-mirrored locally (Pa* types).
+// - failwith surfaces as PaJsonOut { ok, value, raised }
+//   (cf. G81). Float option fields carry f64 bits (u64), cf. G6.
+// - Hashtbl parser tables are assoc Vecs keyed by block index;
+//   message_stop sorts by index exactly as the original fold.
+@import "../../str_util/src/str_util.sla";
+@import "../../message/src/message.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../mime/src/mime.sla";
+@import "../../turn/src/turn.sla";
+@import "../../stream/src/stream.sla";
+@import "../../provider_error/src/provider_error.sla";
+
+// ---------- small helpers ----------
+
+fn pa_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pa_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn pa_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn pa_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pa_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn pa_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn pa_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn pa_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        out.push(pa_lower_byte(pa_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pa_is_trim_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// String.trim (OCaml): strips space, tab, LF, CR, FF.
+fn pa_trim(s: Str) -> Str {
+    let n: i64 = pa_len(s);
+    let lo: i64 = 0;
+    let done_lo: bool = false;
+    while !done_lo {
+        if lo < n && pa_is_trim_ws(pa_byte(s, lo)) {
+            lo = lo + 1;
+        } else {
+            done_lo = true;
+        };
+    }
+    let hi: i64 = n;
+    let done_hi: bool = false;
+    while !done_hi {
+        if hi > lo && pa_is_trim_ws(pa_byte(s, hi - 1)) {
+            hi = hi - 1;
+        } else {
+            done_hi = true;
+        };
+    }
+    return pa_sub(s, lo, hi - lo);
+}
+
+fn pa_starts_with(s: Str, prefix: Str) -> bool {
+    let lp: i64 = pa_len(prefix);
+    if pa_len(s) < lp { return false; };
+    return pa_eq(pa_sub(s, 0, lp), prefix);
+}
+
+fn pa_contains(haystack: Str, needle: Str) -> bool {
+    let lh: i64 = pa_len(haystack);
+    let ln: i64 = pa_len(needle);
+    let i: i64 = 0;
+    let found: bool = false;
+    let done: bool = false;
+    while !done {
+        if i + ln > lh {
+            done = true;
+        } else if pa_eq(pa_sub(haystack, i, ln), needle) {
+            found = true;
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return found;
+}
+
+fn pa_contains_ci(haystack: Str, needle: Str) -> bool {
+    if pa_len(needle) == 0 { return true; };
+    return pa_contains(pa_lowercase(haystack), pa_lowercase(needle));
+}
+
+fn pa_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn pa_is_alpha(b: i64) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+// ---------- constants ----------
+
+fn pa_adapter() -> Str { return pa_s("anthropic-messages"); }
+fn pa_default_base_url() -> Str { return pa_s("https://api.anthropic.com/v1"); }
+fn pa_path() -> Str { return pa_s("/messages"); }
+fn pa_default_max_tokens() -> i64 { return 32000; }
+fn pa_min_thinking_budget() -> i64 { return 1024; }
+fn pa_thinking_binding_beta() -> Str { return pa_s("thinking-binding-controls-2026-08-01"); }
+
+struct PaHeader {
+    key: Str,
+    value: Str,
+}
+
+fn pa_headers() -> Vec<PaHeader> {
+    let out: Vec<PaHeader> = Vec::new();
+    out.push(PaHeader { key: pa_s("anthropic-version"), value: pa_s("2023-06-01") });
+    out.push(PaHeader { key: pa_s("anthropic-beta"), value: pa_s("interleaved-thinking-2025-05-14") });
+    return out;
+}
+
+fn pa_sse_events() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pa_s("message"));
+    out.push(pa_s("message_start"));
+    out.push(pa_s("message_delta"));
+    out.push(pa_s("message_stop"));
+    out.push(pa_s("content_block_start"));
+    out.push(pa_s("content_block_delta"));
+    out.push(pa_s("content_block_stop"));
+    out.push(pa_s("ping"));
+    out.push(pa_s("error"));
+    return out;
+}
+
+// ---------- request types ----------
+
+struct PaTool {
+    name: Str,
+    description: Str,
+    input_schema: Json,
+}
+
+struct PaToolCall {
+    id: Str,
+    name: Str,
+    input: Json,
+}
+
+// Ai_core.Media.asset flattened (kind: 0 Bytes, 1 Base64, 2 Url,
+// 3 Ref) for the fn budget (G9): enum clones of nested variants
+// blow the 5000-instruction limit in Vec assignments.
+struct PaAsset {
+    kind: i64,
+    data: Str,
+    url: Str,
+    provider: Str,
+    id: Str,
+    declared_media_type: Option<Str>,
+    expires_at: Option<u64>,
+    media_type: Str,
+}
+
+fn pa_asset_empty() -> PaAsset {
+    return PaAsset {
+        kind: 0,
+        data: pa_s(""),
+        url: pa_s(""),
+        provider: pa_s(""),
+        id: pa_s(""),
+        declared_media_type: None,
+        expires_at: None,
+        media_type: pa_s(""),
+    };
+}
+
+fn pa_asset_bytes(data: Str, media_type: Str) -> PaAsset {
+    let a: PaAsset = pa_asset_empty();
+    a.kind = 0;
+    a.data = data;
+    a.media_type = media_type;
+    return a;
+}
+
+fn pa_asset_base64(data: Str, media_type: Str) -> PaAsset {
+    let a: PaAsset = pa_asset_empty();
+    a.kind = 1;
+    a.data = data;
+    a.media_type = media_type;
+    return a;
+}
+
+fn pa_asset_url(url: Str, media_type: Str) -> PaAsset {
+    let a: PaAsset = pa_asset_empty();
+    a.kind = 2;
+    a.url = url;
+    a.declared_media_type = Some(media_type);
+    a.media_type = media_type;
+    return a;
+}
+
+fn pa_asset_ref(provider: Str, id: Str, media_type: Str) -> PaAsset {
+    let a: PaAsset = pa_asset_empty();
+    a.kind = 3;
+    a.provider = provider;
+    a.id = id;
+    a.declared_media_type = Some(media_type);
+    a.media_type = media_type;
+    return a;
+}
+
+// Ai_core.Content_part.t flattened (kind: 0 Text, 1 Media); the
+// media asset is inlined as a_* fields for the fn budget (G9).
+struct PaPart {
+    kind: i64,
+    text: Str,
+    filename: Option<Str>,
+    a_kind: i64,
+    a_data: Str,
+    a_url: Str,
+    a_provider: Str,
+    a_id: Str,
+    a_declared_media_type: Option<Str>,
+    a_expires_at: Option<u64>,
+    a_media_type: Str,
+}
+
+fn pa_part_text(text: Str) -> PaPart {
+    return PaPart {
+        kind: 0,
+        text: text,
+        filename: None,
+        a_kind: 0,
+        a_data: pa_s(""),
+        a_url: pa_s(""),
+        a_provider: pa_s(""),
+        a_id: pa_s(""),
+        a_declared_media_type: None,
+        a_expires_at: None,
+        a_media_type: pa_s(""),
+    };
+}
+
+fn pa_part_media(asset: PaAsset, filename: Option<Str>) -> PaPart {
+    return PaPart {
+        kind: 1,
+        text: pa_s(""),
+        filename: filename,
+        a_kind: asset.kind,
+        a_data: asset.data,
+        a_url: asset.url,
+        a_provider: asset.provider,
+        a_id: asset.id,
+        a_declared_media_type: asset.declared_media_type,
+        a_expires_at: asset.expires_at,
+        a_media_type: asset.media_type,
+    };
+}
+
+fn pa_part_asset(part: &PaPart) -> PaAsset {
+    return PaAsset {
+        kind: part.a_kind,
+        data: part.a_data,
+        url: part.a_url,
+        provider: part.a_provider,
+        id: part.a_id,
+        declared_media_type: part.a_declared_media_type,
+        expires_at: part.a_expires_at,
+        media_type: part.a_media_type,
+    };
+}
+
+struct PaHostedResult {
+    id: Str,
+    name: Str,
+    payload: Json,
+}
+
+// Message flattened (kind: 0 SystemUpdate, 1 ToolsUpdate, 2 User,
+// 3 UserContent, 4 Assistant, 5 ToolResult, 6 ToolResultContent,
+// 7 AssistantContent, 8 AssistantHosted, 9 AssistantCompaction,
+// 10 EffortUpdate) for the fn budget (G9).
+struct PaMessageRest {
+    add: Vec<PaTool>,
+    remove: Vec<Str>,
+    update_text: Option<Str>,
+    hosted_calls: Vec<PaToolCall>,
+    hosted_results: Vec<PaHostedResult>,
+    provider: Str,
+    effort: Option<Str>,
+}
+
+struct PaMessage {
+    kind: i64,
+    text: Str,
+    parts: Vec<PaPart>,
+    thinking: Option<Str>,
+    signature: Option<Str>,
+    tool_calls: Vec<PaToolCall>,
+    id: Str,
+    content: Str,
+    is_error: bool,
+    rest: PaMessageRest,
+}
+
+fn pa_empty_parts() -> Vec<PaPart> { return Vec::new(); }
+fn pa_empty_calls() -> Vec<PaToolCall> { return Vec::new(); }
+fn pa_empty_hosted_results() -> Vec<PaHostedResult> { return Vec::new(); }
+
+fn pa_message_rest_into_a(r: &PaMessageRest) {
+    r.add = pa_empty_tools();
+    r.remove = pa_empty_strs();
+    r.update_text = None;
+    r.hosted_calls = pa_empty_calls();
+}
+
+fn pa_message_rest_into_b(r: &PaMessageRest) {
+    r.hosted_results = pa_empty_hosted_results();
+    r.provider = pa_s("");
+    r.effort = None;
+}
+
+fn pa_message_rest_empty() -> PaMessageRest {
+    let r: PaMessageRest = PaMessageRest {
+        add: pa_empty_tools(),
+        remove: pa_empty_strs(),
+        update_text: None,
+        hosted_calls: pa_empty_calls(),
+        hosted_results: pa_empty_hosted_results(),
+        provider: pa_s(""),
+        effort: None,
+    };
+    return r;
+}
+
+fn pa_message_empty_into_a(m: &PaMessage, kind: i64) {
+    m.kind = kind;
+    m.text = pa_s("");
+    m.parts = pa_empty_parts();
+    m.thinking = None;
+    m.signature = None;
+}
+
+fn pa_message_empty_into_b(m: &PaMessage) {
+    m.tool_calls = pa_empty_calls();
+    m.id = pa_s("");
+    m.content = pa_s("");
+    m.is_error = false;
+    m.rest = pa_message_rest_empty();
+}
+
+fn pa_message_empty_into(m: &PaMessage, kind: i64) {
+    pa_message_empty_into_a(m, kind);
+    pa_message_empty_into_b(m);
+}
+
+fn pa_msg_system_update_into(m: &PaMessage, text: Str) {
+    pa_message_empty_into(m, 0);
+    m.text = text;
+}
+
+fn pa_msg_tools_update_into(m: &PaMessage, add: Vec<PaTool>, remove: Vec<Str>, text: Option<Str>) {
+    pa_message_empty_into(m, 1);
+    m.rest.add = add;
+    m.rest.remove = remove;
+    m.rest.update_text = text;
+}
+
+fn pa_msg_user_into(m: &PaMessage, text: Str) {
+    pa_message_empty_into(m, 2);
+    m.text = text;
+}
+
+fn pa_msg_user_content_into(m: &PaMessage, parts: Vec<PaPart>) {
+    pa_message_empty_into(m, 3);
+    m.parts = parts;
+}
+
+fn pa_msg_assistant_into(m: &PaMessage, text: Str, thinking: Option<Str>, signature: Option<Str>, tool_calls: Vec<PaToolCall>) {
+    pa_message_empty_into(m, 4);
+    m.text = text;
+    m.thinking = thinking;
+    m.signature = signature;
+    m.tool_calls = tool_calls;
+}
+
+fn pa_msg_tool_result_into(m: &PaMessage, id: Str, content: Str, is_error: bool) {
+    pa_message_empty_into(m, 5);
+    m.id = id;
+    m.content = content;
+    m.is_error = is_error;
+}
+
+fn pa_msg_tool_result_content_into(m: &PaMessage, id: Str, parts: Vec<PaPart>, is_error: bool) {
+    pa_message_empty_into(m, 6);
+    m.id = id;
+    m.parts = parts;
+    m.is_error = is_error;
+}
+
+fn pa_msg_assistant_content_into(m: &PaMessage, parts: Vec<PaPart>) {
+    pa_message_empty_into(m, 7);
+    m.parts = parts;
+}
+
+fn pa_msg_hosted_into(m: &PaMessage, calls: Vec<PaToolCall>, results: Vec<PaHostedResult>) {
+    pa_message_empty_into(m, 8);
+    m.rest.hosted_calls = calls;
+    m.rest.hosted_results = results;
+}
+
+fn pa_msg_compaction_into(m: &PaMessage, provider: Str, text: Option<Str>) {
+    pa_message_empty_into(m, 9);
+    m.rest.provider = provider;
+    m.rest.update_text = text;
+}
+
+fn pa_msg_effort_into(m: &PaMessage, effort: Option<Str>) {
+    pa_message_empty_into(m, 10);
+    m.rest.effort = effort;
+}
+
+enum PaToolChoice {
+    Auto,
+    Any,
+    NoneChoice,
+    Tool(Str),
+}
+
+enum PaThinking {
+    Adaptive,
+    Enabled(i64),
+    Disabled,
+}
+
+// ---------- Cache_policy face ----------
+
+struct PaHint {
+    ttl: Option<Str>,
+}
+
+enum PaStrategy {
+    LatestUserMessage,
+    LatestAssistant,
+    Tail(i64),
+}
+
+// messages_strategy option option, tagged: 0 = None (inherit),
+// 1 = Some None, 2 = Some (Some strategy).
+struct PaMsgOpt {
+    state: i64,
+    strategy: PaStrategy,
+}
+
+struct PaPolicyObj {
+    tools: Option<bool>,
+    system: Option<bool>,
+    messages: PaMsgOpt,
+    ttl: Option<Str>,
+}
+
+enum PaPolicy {
+    Auto,
+    NonePolicy,
+    Object(PaPolicyObj),
+}
+
+struct PaExplicitTargets {
+    targets: Vec<Str>,
+    max_breakpoints: Option<i64>,
+}
+
+enum PaExplicit {
+    NoExplicit,
+    ExplicitAll,
+    ExplicitTargets(PaExplicitTargets),
+}
+
+struct PaCachePart {
+    kind: Str,
+    cache: Option<PaHint>,
+}
+
+struct PaCacheMessage {
+    role: Str,
+    content: Vec<PaCachePart>,
+    marker: bool,
+}
+
+// Cache_policy tool_entry flattened (kind: 0 Tool, 1 Namespace)
+// for the fn budget (G9).
+struct PaToolEntry {
+    kind: i64,
+    name: Str,
+    cache: Option<PaHint>,
+    tools: Vec<PaToolEntry>,
+}
+
+fn pa_empty_tool_entries() -> Vec<PaToolEntry> { return Vec::new(); }
+
+fn pa_tool_entry_tool(name: Str, cache: Option<PaHint>) -> PaToolEntry {
+    return PaToolEntry {
+        kind: 0,
+        name: name,
+        cache: cache,
+        tools: pa_empty_tool_entries(),
+    };
+}
+
+fn pa_tool_entry_ns(name: Str, tools: Vec<PaToolEntry>) -> PaToolEntry {
+    return PaToolEntry {
+        kind: 1,
+        name: name,
+        cache: None,
+        tools: tools,
+    };
+}
+
+struct PaCacheRequest {
+    tools: Vec<PaToolEntry>,
+    system: Vec<PaCachePart>,
+    messages: Vec<PaCacheMessage>,
+    cache: Option<PaPolicy>,
+    explicit: PaExplicit,
+}
+
+struct PaIdxHint {
+    index: i64,
+    hint: PaHint,
+}
+
+struct PaMsgIdxHint {
+    message: i64,
+    part: i64,
+    hint: PaHint,
+}
+
+struct PaManual {
+    tool_hints: Vec<PaIdxHint>,
+    system_hints: Vec<PaIdxHint>,
+    message_hints: Vec<PaMsgIdxHint>,
+}
+
+fn pa_empty_manual() -> PaManual {
+    return PaManual {
+        tool_hints: Vec::new(),
+        system_hints: Vec::new(),
+        message_hints: Vec::new(),
+    };
+}
+
+struct PaResolved {
+    r_tools: bool,
+    r_system: bool,
+    r_messages: Option<PaStrategy>,
+}
+
+struct PaBreakpoints {
+    remaining: i64,
+    dropped: i64,
+}
+
+struct PaBudget {
+    n: i64,
+}
+
+// ---------- request ----------
+
+struct PaSampling {
+    max_tokens: Option<i64>,
+    temperature: Option<u64>,
+    top_p: Option<u64>,
+    top_k: Option<i64>,
+    stop_sequences: Option<Vec<Str>>,
+}
+
+struct PaThinkingCfg {
+    thinking: Option<PaThinking>,
+    native_thinking: Option<Json>,
+    block_binding_capability: Option<bool>,
+}
+
+struct PaUpdates {
+    system_updates: Option<bool>,
+    tool_updates: Vec<Str>,
+}
+
+struct PaCacheCfg {
+    cache_auto: bool,
+    cache: Option<PaPolicy>,
+    cache_explicit: Option<PaExplicit>,
+    cache_manual: PaManual,
+}
+
+// Sub-structs keep every literal/assignment under the
+// 5000-instruction fn budget (G9): a flat 30-field PaRequest
+// literal or field assignment through a borrow exceeds it.
+// Struct-of-arrays message store (fn budget: Vec<PaMessage> pushes
+// and a monolithic PaRequest literal exceed the instruction limit
+// under this SA; arrays are packed: strs = [text, id, content,
+// provider], optstrs = [thinking, signature, update_text, effort],
+// toolcalls = [tool_calls, hosted_calls]).
+struct PaMsgStoreA {
+    kinds: Vec<i64>,
+    strs: Vec<Str>,
+    parts: Vec<Vec<PaPart>>,
+    optstrs: Vec<Option<Str>>,
+    toolcalls: Vec<Vec<PaToolCall>>,
+}
+
+struct PaMsgStoreB {
+    is_errors: Vec<bool>,
+    adds: Vec<Vec<PaTool>>,
+    removes: Vec<Vec<Str>>,
+}
+
+struct PaMsgStoreC {
+    hosted_results: Vec<Vec<PaHostedResult>>,
+}
+
+fn pa_message_view_a(m: &PaMessage, store: &PaMsgStoreA, idx: i64) {
+    m.kind = store.kinds[idx];
+    m.text = store.strs[idx * 4];
+    m.parts = pa_parts_clone2(&store.parts[idx]);
+    m.thinking = store.optstrs[idx * 4];
+    m.signature = store.optstrs[idx * 4 + 1];
+    m.tool_calls = pa_calls_clone(&store.toolcalls[idx * 2]);
+}
+
+fn pa_message_view_b(m: &PaMessage, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, idx: i64) {
+    m.id = storea.strs[idx * 4 + 1];
+    m.content = storea.strs[idx * 4 + 2];
+    m.is_error = storeb.is_errors[idx];
+    m.rest.add = pa_tools_clone(&storeb.adds[idx]);
+    m.rest.remove = pa_strs_clone(&storeb.removes[idx]);
+    m.rest.update_text = storea.optstrs[idx * 4 + 2];
+}
+
+fn pa_message_view_c(m: &PaMessage, storea: &PaMsgStoreA, storec: &PaMsgStoreC, idx: i64) {
+    m.rest.hosted_calls = pa_calls_clone(&storea.toolcalls[idx * 2 + 1]);
+    m.rest.hosted_results = pa_hosted_results_clone(&storec.hosted_results[idx]);
+    m.rest.provider = storea.strs[idx * 4 + 3];
+    m.rest.effort = storea.optstrs[idx * 4 + 3];
+}
+
+fn pa_message_view_into(m: &PaMessage, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, idx: i64) {
+    pa_message_view_a(m, storea, idx);
+    pa_message_view_b(m, storea, storeb, idx);
+    pa_message_view_c(m, storea, storec, idx);
+}
+
+fn pa_kind_is_held(kind: i64) -> bool {
+    return kind == 0 || kind == 1;
+}
+
+fn pa_kind_is_assistant_family(kind: i64) -> bool {
+    return kind == 4 || kind == 7 || kind == 8 || kind == 9;
+}
+
+struct PaReqCore {
+    provider: Str,
+    model: Str,
+    system: Vec<Str>,
+    tools: Vec<PaTool>,
+    tool_choice: Option<PaToolChoice>,
+}
+
+// json_opts: [native_context_management, metadata, container,
+// cache_control, output_format]
+struct PaReqCfgA {
+    sampling: PaSampling,
+    json_opts: Vec<Option<Json>>,
+    updates: PaUpdates,
+}
+
+// str_opts: [service_tier, output_effort, speed, inference_geo]
+struct PaReqCfgB {
+    str_opts: Vec<Option<Str>>,
+    cache_cfg: PaCacheCfg,
+}
+
+fn pa_push_none_json(vec: &Vec<Option<Json>>) {
+    let none_json: Option<Json> = None;
+    vec.push(none_json);
+}
+
+fn pa_json_opts_blank_into(vec: &Vec<Option<Json>>) {
+    pa_push_none_json(vec);
+    pa_push_none_json(vec);
+    pa_push_none_json(vec);
+    pa_push_none_json(vec);
+    pa_push_none_json(vec);
+}
+
+fn pa_push_none_str(vec: &Vec<Option<Str>>) {
+    let none_str: Option<Str> = None;
+    vec.push(none_str);
+}
+
+fn pa_str_opts_blank_into(vec: &Vec<Option<Str>>) {
+    pa_push_none_str(vec);
+    pa_push_none_str(vec);
+    pa_push_none_str(vec);
+    pa_push_none_str(vec);
+}
+
+fn pa_default_core_into(core: &PaReqCore, model: Str) {
+    core.provider = pa_s("anthropic");
+    core.model = model;
+    core.system = pa_empty_strs();
+    core.tools = pa_empty_tools();
+    core.tool_choice = pa_none_tool_choice();
+}
+
+fn pa_default_cfga_into(cfga: &PaReqCfgA) {
+    cfga.sampling = pa_sampling_default();
+    cfga.json_opts = Vec::new();
+    pa_json_opts_blank_into(&cfga.json_opts);
+    cfga.updates = pa_updates_default();
+}
+
+fn pa_default_thinking_into(thinking_cfg: &PaThinkingCfg) {
+    thinking_cfg.thinking = pa_none_thinking();
+    thinking_cfg.native_thinking = pa_none_json();
+    thinking_cfg.block_binding_capability = pa_none_bool();
+}
+
+fn pa_default_cfgb_into(cfgb: &PaReqCfgB) {
+    cfgb.str_opts = Vec::new();
+    pa_str_opts_blank_into(&cfgb.str_opts);
+    cfgb.cache_cfg = pa_cache_cfg_default();
+}
+
+fn pa_empty_strs() -> Vec<Str> { return Vec::new(); }
+fn pa_empty_tools() -> Vec<PaTool> { return Vec::new(); }
+fn pa_none_json() -> Option<Json> { return None; }
+fn pa_none_str() -> Option<Str> { return None; }
+fn pa_none_i64() -> Option<i64> { return None; }
+fn pa_none_u64() -> Option<u64> { return None; }
+fn pa_none_bool() -> Option<bool> { return None; }
+fn pa_none_tool_choice() -> Option<PaToolChoice> { return None; }
+fn pa_none_thinking() -> Option<PaThinking> { return None; }
+fn pa_none_policy() -> Option<PaPolicy> { return None; }
+fn pa_none_explicit() -> Option<PaExplicit> { return None; }
+fn pa_none_strs() -> Option<Vec<Str>> { return None; }
+
+fn pa_sampling_default() -> PaSampling {
+    return PaSampling {
+        max_tokens: pa_none_i64(),
+        temperature: pa_none_u64(),
+        top_p: pa_none_u64(),
+        top_k: pa_none_i64(),
+        stop_sequences: pa_none_strs(),
+    };
+}
+
+fn pa_thinking_cfg_default() -> PaThinkingCfg {
+    return PaThinkingCfg {
+        thinking: pa_none_thinking(),
+        native_thinking: pa_none_json(),
+        block_binding_capability: pa_none_bool(),
+    };
+}
+
+fn pa_updates_default() -> PaUpdates {
+    return PaUpdates {
+        system_updates: pa_none_bool(),
+        tool_updates: pa_empty_strs(),
+    };
+}
+
+fn pa_cache_cfg_default() -> PaCacheCfg {
+    return PaCacheCfg {
+        cache_auto: true,
+        cache: pa_none_policy(),
+        cache_explicit: pa_none_explicit(),
+        cache_manual: pa_empty_manual(),
+    };
+}
+
+// ---------- error ----------
+
+struct PaError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    http: Option<PeHttp>,
+    cause: Option<Str>,
+}
+
+fn pa_framing_error(message: Str) -> PaError {
+    return PaError {
+        message: message,
+        problem: pa_s("invalid-output"),
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: None,
+        http: None,
+        cause: None,
+    };
+}
+
+// Provider_openai.classify restricted to the anthropic call
+// shape (message, ?code, ~raw_body; no status/headers/url, so
+// http is always None and data is None).
+fn pa_classify(message: Str, code: Option<Str>, raw_body: Option<Str>) -> PaError {
+    let reason: PeReason = pe_classify_provider_failure(message, None, raw_body, None, None, None, None);
+    let out_code: Option<Str> = code;
+    match reason.code {
+        Some(c) => { out_code = Some(c); },
+        None => { },
+    }
+    return PaError {
+        message: message,
+        problem: pe_problem_of_reason(reason),
+        status: None,
+        code: out_code,
+        retry_after_ms: reason.retry_after_ms,
+        body: raw_body,
+        http: None,
+        cause: None,
+    };
+}
+
+// ---------- Json helpers (Provider_openai face) ----------
+
+fn pa_field1(key: Str, value: Json) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(JsonField { key: key, value: value });
+    return v;
+}
+
+fn pa_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn pa_str(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+fn pa_push(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+fn pa_opt_field_into(fields: &Vec<JsonField>, name: Str, value: Option<Json>) {
+    match value {
+        Some(v) => { pa_push(fields, name, v); },
+        None => { },
+    }
+}
+
+fn pa_assoc(fields: &Vec<JsonField>, name: Str) -> Option<Json> {
+    let i: i64 = 0;
+    let out: Option<Json> = None;
+    let done: bool = false;
+    while !done {
+        if i >= len(fields) {
+            done = true;
+        } else if pa_eq(fields[i].key, name) {
+            out = Some(tn_json_clone(&fields[i].value));
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_field(name: Str, json: &Json) -> Option<Json> {
+    match json {
+        Json::Obj(fields) => { return pa_assoc(&fields, name); },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pa_string_field(name: Str, json: &Json) -> Option<Str> {
+    let v: Option<Json> = pa_field(name, json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Text(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_float_field(name: Str, json: &Json) -> Option<u64> {
+    let v: Option<Json> = pa_field(name, json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Int(i) => { return Some(f64_to_bits(i as f64)); },
+                Json::Float(bits) => { return Some(bits); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_int_field(name: Str, json: &Json) -> Option<i64> {
+    let v: Option<Json> = pa_field(name, json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Int(i) => { return Some(i); },
+                Json::Float(bits) => { return Some(tn_int_of_float(f64_from_bits(bits))); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Json.escape_into (lib/json.ml), returning the quoted string.
+fn pa_escape_json_string(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    let hex: Str = pa_s("0123456789abcdef");
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        let c: i64 = pa_byte(s, i);
+        if c == 34 {
+            out.push(92 as u8);
+            out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if c == 8 {
+            out.push(92 as u8);
+            out.push(98 as u8);
+        } else if c == 12 {
+            out.push(92 as u8);
+            out.push(102 as u8);
+        } else if c < 32 {
+            out.push(92 as u8);
+            out.push(117 as u8);
+            out.push(48 as u8);
+            out.push(48 as u8);
+            out.push(pa_byte(hex, c / 16) as u8);
+            out.push(pa_byte(hex, c % 16) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+fn pa_float_is_integer(bits: u64) -> bool {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return false; };
+    if exp_field == 0 {
+        return (bits & 4503599627370495) == 0;
+    };
+    let shift: i64 = (exp_field as i64) - 1023 - 52;
+    if shift >= 0 { return true; };
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = frac | 4503599627370496;
+    let k: u64 = (0 - shift) as u64;
+    if k >= 64 { return false; };
+    let mask: u64 = ((1 as u64) << k) - 1;
+    return (m & mask) == 0;
+}
+
+// Printf "%.1f" for an integer-valued finite float: exact
+// decimal expansion of m * 2^shift, then ".0" (sign kept).
+fn pa_format_float_1f(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    let out: Str = pa_s("");
+    if neg { out = pa_s("-"); };
+    if exp_field == 0 {
+        return str_cat(out, pa_s("0.0"));
+    };
+    let m: u64 = frac | 4503599627370496;
+    let shift: i64 = (exp_field as i64) - 1023 - 52;
+    let mag: u64 = m;
+    let doublings: i64 = 0;
+    if shift >= 0 {
+        doublings = shift;
+    } else {
+        mag = m >> ((0 - shift) as u64);
+    };
+    let digits: Vec<u8> = Vec::new();
+    if mag == 0 {
+        digits.push(0 as u8);
+    } else {
+        let v: u64 = mag;
+        while v > 0 {
+            digits.push((v % 10) as u8);
+            v = v / 10;
+        }
+    };
+    let d: i64 = 0;
+    while d < doublings {
+        let carry: i64 = 0;
+        let i: i64 = 0;
+        while i < len(digits) {
+            let cur: i64 = (digits[i] as i64) * 2 + carry;
+            digits[i] = (cur % 10) as u8;
+            carry = cur / 10;
+            i = i + 1;
+        }
+        if carry > 0 { digits.push(carry as u8); };
+        d = d + 1;
+    }
+    let rev: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        rev.push((48 + (digits[i] as i64)) as u8);
+        i = i - 1;
+    }
+    return pa_cat3(out, str_from_vec(rev), pa_s(".0"));
+}
+
+// Provider_openai.json_to_string.
+fn pa_json_to_string(json: &Json) -> Str {
+    match json {
+        Json::Null => { return pa_s("null"); },
+        Json::Bool(b) => {
+            if b { return pa_s("true"); };
+            return pa_s("false");
+        },
+        Json::Int(i) => { return tn_i64_to_str(i); },
+        Json::Float(bits) => {
+            if pa_float_is_integer(bits) { return pa_format_float_1f(bits); };
+            return pa_gn_format_g(f64_from_bits(bits));
+        },
+        Json::Text(s) => { return pa_escape_json_string(s); },
+        Json::Arr(items) => {
+            let items: Vec<Json> = items;
+            let out: Str = pa_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, pa_s(",")); };
+                out = str_cat(out, pa_json_to_string(&items[i]));
+                i = i + 1;
+            }
+            return str_cat(out, pa_s("]"));
+        },
+        Json::Obj(fields) => {
+            let fields: Vec<JsonField> = fields;
+            let out: Str = pa_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, pa_s(",")); };
+                out = str_cat(out, pa_escape_json_string(fields[i].key));
+                out = str_cat(out, pa_s(":"));
+                out = str_cat(out, pa_json_to_string(&fields[i].value));
+                i = i + 1;
+            }
+            return str_cat(out, pa_s("}"));
+        },
+    }
+    return pa_s("");
+}
+
+fn pa_sum_tokens(values: Vec<Option<u64>>) -> Option<u64> {
+    let any: bool = false;
+    let acc: f64 = 0.0;
+    let i: i64 = 0;
+    while i < len(values) {
+        match values[i] {
+            Some(bits) => {
+                any = true;
+                acc = acc + f64_from_bits(bits);
+            },
+            None => { },
+        }
+        i = i + 1;
+    }
+    if any { return Some(f64_to_bits(acc)); };
+    return None;
+}
+
+fn pa_wrap_system_update(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(text) {
+        let c: i64 = pa_byte(text, i);
+        if c == 38 {
+            out.push(38 as u8); out.push(97 as u8); out.push(109 as u8); out.push(112 as u8); out.push(59 as u8);
+        } else if c == 60 {
+            out.push(38 as u8); out.push(108 as u8); out.push(116 as u8); out.push(59 as u8);
+        } else if c == 62 {
+            out.push(38 as u8); out.push(103 as u8); out.push(116 as u8); out.push(59 as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return pa_cat3(pa_s("<system-update>\n"), str_from_vec(out), pa_s("\n</system-update>"));
+}
+
+// Into-style Json builders (fn budget: Json return copies are
+// expensive under this SA; build through out-params instead).
+fn pa_str_into(out: &Json, value: Str) {
+    out = Json::Text(value);
+}
+
+fn pa_bool_into(out: &Json, value: bool) {
+    out = Json::Bool(value);
+}
+
+fn pa_obj_into(out: &Json, fields: &Vec<JsonField>) {
+    let cloned: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        cloned.push(JsonField { key: fields[i].key, value: tn_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    out = Json::Obj(cloned);
+}
+
+fn pa_arr_into(out: &Json, items: &Vec<Json>) {
+    let cloned: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        cloned.push(tn_json_clone(&items[i]));
+        i = i + 1;
+    }
+    out = Json::Arr(cloned);
+}
+
+fn pa_push_str(fields: &Vec<JsonField>, name: Str, value: Str) {
+    fields.push(JsonField { key: name, value: Json::Text(value) });
+}
+
+fn pa_push_bool(fields: &Vec<JsonField>, name: Str, value: bool) {
+    fields.push(JsonField { key: name, value: Json::Bool(value) });
+}
+
+fn pa_push_null(fields: &Vec<JsonField>, name: Str) {
+    fields.push(JsonField { key: name, value: Json::Null });
+}
+
+fn pa_push_json(fields: &Vec<JsonField>, name: Str, value: &Json) {
+    fields.push(JsonField { key: name, value: tn_json_clone(value) });
+}
+
+fn pa_text_block_into(out: &Json, text: Str) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("text"));
+    pa_push_str(&fields, pa_s("text"), text);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_scrub_tool_call_id(id: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(id) {
+        let c: i64 = pa_byte(id, i);
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45 {
+            out.push(c as u8);
+        } else {
+            out.push(95 as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---------- media lowering ----------
+
+struct PaJsonOut {
+    ok: bool,
+    value: Json,
+    raised: Str,
+}
+
+fn pa_out_blank(out: &PaJsonOut) {
+    out.ok = false;
+    out.value = Json::Null;
+    out.raised = pa_s("");
+}
+
+fn pa_out_ok_json(out: &PaJsonOut, value: &Json) {
+    out.ok = true;
+    out.value = tn_json_clone(value);
+    out.raised = pa_s("");
+}
+
+fn pa_out_raised(out: &PaJsonOut, message: Str) {
+    out.ok = false;
+    out.value = Json::Null;
+    out.raised = message;
+}
+
+fn pa_out_copy(out: &PaJsonOut, other: &PaJsonOut) {
+    out.ok = other.ok;
+    out.value = tn_json_clone(&other.value);
+    out.raised = other.raised;
+}
+
+fn pa_base64_encode(data: Str) -> Str {
+    let alphabet: Str = pa_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = pa_len(data);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pa_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pa_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pa_byte(data, i + 2); };
+        out.push(pa_byte(alphabet, a >> 2) as u8);
+        out.push(pa_byte(alphabet, ((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n {
+            out.push(pa_byte(alphabet, ((b & 15) << 2) | (c >> 6)) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        if i + 2 < n {
+            out.push(pa_byte(alphabet, c & 63) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+struct PaInline {
+    media_type: Str,
+    data: Str,
+}
+
+fn pa_media_inline(asset: &PaAsset) -> Option<PaInline> {
+    if asset.kind == 0 {
+        return Some(PaInline {
+            media_type: pa_lowercase(asset.media_type),
+            data: pa_base64_encode(asset.data),
+        });
+    };
+    if asset.kind == 1 {
+        return Some(PaInline {
+            media_type: pa_lowercase(asset.media_type),
+            data: asset.data,
+        });
+    };
+    return None;
+}
+
+fn pa_media_source_inline_into(out: &PaJsonOut, asset: &PaAsset) {
+    let inl: Option<PaInline> = pa_media_inline(asset);
+    match inl {
+        Some(v) => {
+            let fields: Vec<JsonField> = Vec::new();
+            pa_push_str(&fields, pa_s("type"), pa_s("base64"));
+            pa_push_str(&fields, pa_s("media_type"), v.media_type);
+            pa_push_str(&fields, pa_s("data"), v.data);
+            out.ok = true;
+            pa_obj_into(&out.value, &fields);
+            out.raised = pa_s("");
+        },
+        None => {
+            pa_out_raised(out, pa_s("Anthropic Messages requires inline media (bytes or base64); ref sources must be materialized first"));
+        },
+    }
+}
+
+fn pa_media_source_into(out: &PaJsonOut, asset: &PaAsset) {
+    if asset.kind == 2 {
+        let fields: Vec<JsonField> = Vec::new();
+        pa_push_str(&fields, pa_s("type"), pa_s("url"));
+        pa_push_str(&fields, pa_s("url"), asset.url);
+        out.ok = true;
+        pa_obj_into(&out.value, &fields);
+        out.raised = pa_s("");
+        return;
+    };
+    if asset.kind == 3 {
+        let fields: Vec<JsonField> = Vec::new();
+        pa_push_str(&fields, pa_s("type"), pa_s("file"));
+        pa_push_str(&fields, pa_s("file_id"), asset.id);
+        out.ok = true;
+        pa_obj_into(&out.value, &fields);
+        out.raised = pa_s("");
+        return;
+    };
+    pa_media_source_inline_into(out, asset);
+}
+
+fn pa_typed_source_into(out: &PaJsonOut, type_name: Str, asset: &PaAsset) {
+    let source: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    pa_media_source_into(&source, asset);
+    if !source.ok {
+        pa_out_copy(out, &source);
+        return;
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), type_name);
+    pa_push_json(&fields, pa_s("source"), &source.value);
+    out.ok = true;
+    pa_obj_into(&out.value, &fields);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_media_part_into(out: &PaJsonOut, asset: &PaAsset, filename: Option<Str>) {
+    let media_type: Str = mime_essence(asset.media_type);
+    if pa_starts_with(media_type, pa_s("video/")) {
+        pa_typed_source_into(out, pa_s("video"), asset);
+        return;
+    };
+    if pa_starts_with(media_type, pa_s("image/")) {
+        pa_typed_source_into(out, pa_s("image"), asset);
+        return;
+    };
+    if pa_eq(media_type, pa_s("application/pdf")) || pa_eq(media_type, pa_s("text/plain")) {
+        let document_source: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        if pa_eq(media_type, pa_s("text/plain")) {
+            let inl: Option<PaInline> = pa_media_inline(asset);
+            match inl {
+                Some(v) => {
+                    let fields: Vec<JsonField> = Vec::new();
+                    pa_push_str(&fields, pa_s("type"), pa_s("text"));
+                    pa_push_str(&fields, pa_s("media_type"), pa_s("text/plain"));
+                    pa_push_str(&fields, pa_s("data"), mime_base64_decode(v.data));
+                    document_source.ok = true;
+                    pa_obj_into(&document_source.value, &fields);
+                    document_source.raised = pa_s("");
+                },
+                None => {
+                    pa_out_raised(&document_source, pa_s("Anthropic Messages requires inline media (bytes or base64);                url sources must be materialized first"));
+                },
+            }
+        } else {
+            pa_media_source_into(&document_source, asset);
+        };
+        if !document_source.ok {
+            pa_out_copy(out, &document_source);
+            return;
+        };
+        let fields: Vec<JsonField> = Vec::new();
+        pa_push_str(&fields, pa_s("type"), pa_s("document"));
+        pa_push_json(&fields, pa_s("source"), &document_source.value);
+        match filename {
+            Some(name) => { pa_push_str(&fields, pa_s("title"), name); },
+            None => { },
+        }
+        out.ok = true;
+        pa_obj_into(&out.value, &fields);
+        out.raised = pa_s("");
+        return;
+    };
+    pa_out_raised(out, str_cat(pa_s("Anthropic Messages does not support media type "), media_type));
+}
+
+fn pa_lower_content_block_into(out: &PaJsonOut, part: &PaPart) {
+    if part.kind == 0 {
+        out.ok = true;
+        pa_text_block_into(&out.value, part.text);
+        out.raised = pa_s("");
+        return;
+    };
+    let asset: PaAsset = pa_part_asset(part);
+    pa_lower_media_part_into(out, &asset, part.filename);
+}
+
+fn pa_with_marker_into(out: &Json, markers: &Vec<Option<Json>>, part: i64, block: &Json) {
+    let has_marker: bool = false;
+    let marker: Json = Json::Null;
+    if part >= 0 && part < len(markers) {
+        match markers[part] {
+            Some(m) => {
+                has_marker = true;
+                marker = tn_json_clone(&m);
+            },
+            None => { },
+        }
+    };
+    if !has_marker {
+        out = tn_json_clone(block);
+        return;
+    };
+    match block {
+        Json::Obj(fields) => {
+            let cloned: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                cloned.push(JsonField { key: fields[i].key, value: tn_json_clone(&fields[i].value) });
+                i = i + 1;
+            }
+            cloned.push(JsonField { key: pa_s("cache_control"), value: tn_json_clone(&marker) });
+            out = Json::Obj(cloned);
+        },
+        _ => { out = tn_json_clone(block); },
+    }
+}
+
+// ---------- message lowering ----------
+
+fn pa_role_content_into(out: &Json, role: Str, blocks: &Vec<Json>) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("role"), role);
+    let arr: Json = Json::Null;
+    pa_arr_into(&arr, blocks);
+    pa_push_json(&fields, pa_s("content"), &arr);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_system_text_block_into(out: &Json, text: Str) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("text"));
+    pa_push_str(&fields, pa_s("text"), text);
+    pa_push_null(&fields, pa_s("cache_control"));
+    pa_obj_into(out, &fields);
+}
+
+fn pa_tool_definition_into(out: &Json, tool: &PaTool) {
+    let def: Vec<JsonField> = Vec::new();
+    pa_push_str(&def, pa_s("name"), tool.name);
+    pa_push_str(&def, pa_s("description"), tool.description);
+    pa_push_json(&def, pa_s("input_schema"), &tool.input_schema);
+    let def_obj: Json = Json::Null;
+    pa_obj_into(&def_obj, &def);
+    let inner: Vec<JsonField> = Vec::new();
+    pa_push_str(&inner, pa_s("type"), pa_s("tool_definition"));
+    pa_push_json(&inner, pa_s("definition"), &def_obj);
+    let inner_obj: Json = Json::Null;
+    pa_obj_into(&inner_obj, &inner);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_addition"));
+    pa_push_json(&fields, pa_s("tool"), &inner_obj);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_tool_reference_into(out: &Json, name: Str) {
+    let inner: Vec<JsonField> = Vec::new();
+    pa_push_str(&inner, pa_s("type"), pa_s("tool_reference"));
+    pa_push_str(&inner, pa_s("name"), name);
+    let inner_obj: Json = Json::Null;
+    pa_obj_into(&inner_obj, &inner);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_removal"));
+    pa_push_json(&fields, pa_s("tool"), &inner_obj);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_thinking_block_into(out: &Json, thinking: Str, signature: Option<Str>) {
+    let sig: Str = pa_s("");
+    match signature {
+        Some(s) => { sig = s; },
+        None => { },
+    }
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("thinking"));
+    pa_push_str(&fields, pa_s("thinking"), thinking);
+    pa_push_str(&fields, pa_s("signature"), sig);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_tool_use_block_into(out: &Json, call: &PaToolCall, type_name: Str) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), type_name);
+    pa_push_str(&fields, pa_s("id"), pa_scrub_tool_call_id(call.id));
+    pa_push_str(&fields, pa_s("name"), call.name);
+    pa_push_json(&fields, pa_s("input"), &call.input);
+    pa_obj_into(out, &fields);
+}
+
+fn pa_lower_parts_into(out: &PaJsonOut, parts: &Vec<PaPart>) {
+    let blocks: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    let failed: bool = false;
+    while i < len(parts) && !failed {
+        let block_out: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_lower_content_block_into(&block_out, &parts[i]);
+        if block_out.ok {
+            blocks.push(tn_json_clone(&block_out.value));
+        } else {
+            pa_out_copy(out, &block_out);
+            failed = true;
+        };
+        i = i + 1;
+    }
+    if failed { return; };
+    out.ok = true;
+    pa_arr_into(&out.value, &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_tools_update_into(out: &PaJsonOut, message: &PaMessage) {
+    let blocks: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(message.rest.add) {
+        let block: Json = Json::Null;
+        pa_tool_definition_into(&block, &message.rest.add[i]);
+        blocks.push(tn_json_clone(&block));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(message.rest.remove) {
+        let block: Json = Json::Null;
+        pa_tool_reference_into(&block, message.rest.remove[j]);
+        blocks.push(tn_json_clone(&block));
+        j = j + 1;
+    }
+    match message.rest.update_text {
+        Some(text) => {
+            let block: Json = Json::Null;
+            pa_system_text_block_into(&block, text);
+            blocks.push(tn_json_clone(&block));
+        },
+        None => { },
+    }
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("system"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_assistant_into(out: &PaJsonOut, message: &PaMessage) {
+    let blocks: Vec<Json> = Vec::new();
+    match message.thinking {
+        Some(t) => {
+            let block: Json = Json::Null;
+            pa_thinking_block_into(&block, t, message.signature);
+            blocks.push(tn_json_clone(&block));
+        },
+        None => { },
+    }
+    if !pa_eq(message.text, pa_s("")) {
+        let block: Json = Json::Null;
+        pa_text_block_into(&block, message.text);
+        blocks.push(tn_json_clone(&block));
+    };
+    let i: i64 = 0;
+    while i < len(message.tool_calls) {
+        let block: Json = Json::Null;
+        pa_tool_use_block_into(&block, &message.tool_calls[i], pa_s("tool_use"));
+        blocks.push(tn_json_clone(&block));
+        i = i + 1;
+    }
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("assistant"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_assistant_content_into(out: &PaJsonOut, message: &PaMessage) {
+    let has_media: bool = false;
+    let i: i64 = 0;
+    while i < len(message.parts) {
+        if message.parts[i].kind == 1 { has_media = true; };
+        i = i + 1;
+    }
+    if has_media {
+        pa_out_raised(out, pa_s("Anthropic Messages assistant messages only support text, reasoning, and tool-call content for now"));
+        return;
+    };
+    let blocks: Vec<Json> = Vec::new();
+    let j: i64 = 0;
+    while j < len(message.parts) {
+        if message.parts[j].kind == 0 && !pa_eq(pa_trim(message.parts[j].text), pa_s("")) {
+            let block: Json = Json::Null;
+            pa_text_block_into(&block, message.parts[j].text);
+            blocks.push(tn_json_clone(&block));
+        };
+        j = j + 1;
+    }
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("assistant"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_compaction_into(out: &PaJsonOut, provider: Str, message: &PaMessage) {
+    let ok: bool = false;
+    let text: Str = pa_s("");
+    match message.rest.update_text {
+        Some(t) => {
+            if pa_eq(message.rest.provider, provider) {
+                ok = true;
+                text = t;
+            };
+        },
+        None => { },
+    }
+    if !ok {
+        pa_out_raised(out, pa_s("Compaction state must be replayed to its originating provider and API"));
+        return;
+    };
+    let block_fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&block_fields, pa_s("type"), pa_s("compaction"));
+    pa_push_str(&block_fields, pa_s("content"), text);
+    let block: Json = Json::Null;
+    pa_obj_into(&block, &block_fields);
+    let blocks: Vec<Json> = Vec::new();
+    blocks.push(tn_json_clone(&block));
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("assistant"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_effort_into(out: &PaJsonOut, message: &PaMessage) {
+    let eff: Str = pa_s("high");
+    match message.rest.effort {
+        Some(e) => { eff = e; },
+        None => { },
+    }
+    let cfg: Vec<JsonField> = Vec::new();
+    pa_push_str(&cfg, pa_s("effort"), eff);
+    let cfg_obj: Json = Json::Null;
+    pa_obj_into(&cfg_obj, &cfg);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("role"), pa_s("system"));
+    let empty_arr: Vec<Json> = Vec::new();
+    let arr: Json = Json::Null;
+    pa_arr_into(&arr, &empty_arr);
+    pa_push_json(&fields, pa_s("content"), &arr);
+    pa_push_json(&fields, pa_s("output_config"), &cfg_obj);
+    out.ok = true;
+    pa_obj_into(&out.value, &fields);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_tool_result_into(out: &PaJsonOut, message: &PaMessage) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_result"));
+    pa_push_str(&fields, pa_s("tool_use_id"), pa_scrub_tool_call_id(message.id));
+    pa_push_str(&fields, pa_s("content"), message.content);
+    if message.is_error {
+        pa_push_bool(&fields, pa_s("is_error"), true);
+    };
+    let block: Json = Json::Null;
+    pa_obj_into(&block, &fields);
+    let blocks: Vec<Json> = Vec::new();
+    blocks.push(tn_json_clone(&block));
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("user"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_tool_result_content_into(out: &PaJsonOut, message: &PaMessage) {
+    let lowered: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    pa_lower_parts_into(&lowered, &message.parts);
+    if !lowered.ok {
+        pa_out_copy(out, &lowered);
+        return;
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_result"));
+    pa_push_str(&fields, pa_s("tool_use_id"), pa_scrub_tool_call_id(message.id));
+    pa_push_json(&fields, pa_s("content"), &lowered.value);
+    if message.is_error {
+        pa_push_bool(&fields, pa_s("is_error"), true);
+    };
+    let block: Json = Json::Null;
+    pa_obj_into(&block, &fields);
+    let blocks: Vec<Json> = Vec::new();
+    blocks.push(tn_json_clone(&block));
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("user"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_message_into_a(out: &PaJsonOut, message: &PaMessage) {
+    if message.kind == 0 {
+        let block: Json = Json::Null;
+        pa_system_text_block_into(&block, message.text);
+        let blocks: Vec<Json> = Vec::new();
+        blocks.push(tn_json_clone(&block));
+        out.ok = true;
+        pa_role_content_into(&out.value, pa_s("system"), &blocks);
+        out.raised = pa_s("");
+        return;
+    };
+    if message.kind == 1 {
+        pa_lower_tools_update_into(out, message);
+        return;
+    };
+    if message.kind == 2 {
+        let block: Json = Json::Null;
+        pa_text_block_into(&block, message.text);
+        let blocks: Vec<Json> = Vec::new();
+        blocks.push(tn_json_clone(&block));
+        out.ok = true;
+        pa_role_content_into(&out.value, pa_s("user"), &blocks);
+        out.raised = pa_s("");
+        return;
+    };
+    if message.kind == 4 {
+        pa_lower_assistant_into(out, message);
+        return;
+    };
+    if message.kind == 3 {
+        let lowered: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_lower_parts_into(&lowered, &message.parts);
+        if !lowered.ok {
+            pa_out_copy(out, &lowered);
+            return;
+        };
+        match lowered.value {
+            Json::Arr(blocks) => {
+                out.ok = true;
+                pa_role_content_into(&out.value, pa_s("user"), &blocks);
+                out.raised = pa_s("");
+            },
+            _ => { pa_out_raised(out, pa_s("")); },
+        }
+        return;
+    };
+    pa_out_raised(out, pa_s(""));
+}
+
+fn pa_lower_message_into_b(out: &PaJsonOut, provider: Str, message: &PaMessage) {
+    if message.kind == 7 {
+        pa_lower_assistant_content_into(out, message);
+        return;
+    };
+    if message.kind == 8 {
+        pa_lower_hosted_into(out, message);
+        return;
+    };
+    if message.kind == 9 {
+        pa_lower_compaction_into(out, provider, message);
+        return;
+    };
+    if message.kind == 10 {
+        pa_lower_effort_into(out, message);
+        return;
+    };
+    if message.kind == 5 {
+        pa_lower_tool_result_into(out, message);
+        return;
+    };
+    if message.kind == 6 {
+        pa_lower_tool_result_content_into(out, message);
+        return;
+    };
+    pa_out_raised(out, pa_s(""));
+}
+
+fn pa_lower_message_into(out: &PaJsonOut, provider: Str, message: &PaMessage) {
+    if message.kind == 0 || message.kind == 1 || message.kind == 2 || message.kind == 3 || message.kind == 4 {
+        pa_lower_message_into_a(out, message);
+    } else {
+        pa_lower_message_into_b(out, provider, message);
+    };
+}
+
+fn pa_hosted_result_type_into(out: &PaJsonOut, name: Str) {
+    if pa_eq(name, pa_s("web_search")) {
+        out.ok = true;
+        pa_str_into(&out.value, pa_s("web_search_tool_result"));
+        out.raised = pa_s("");
+        return;
+    };
+    if pa_eq(name, pa_s("code_execution")) {
+        out.ok = true;
+        pa_str_into(&out.value, pa_s("code_execution_tool_result"));
+        out.raised = pa_s("");
+        return;
+    };
+    if pa_eq(name, pa_s("web_fetch")) {
+        out.ok = true;
+        pa_str_into(&out.value, pa_s("web_fetch_tool_result"));
+        out.raised = pa_s("");
+        return;
+    };
+    pa_out_raised(out, pa_cat3(pa_s("Anthropic Messages does not know how to round-trip server tool result for "), name, pa_s("")));
+}
+
+fn pa_lower_hosted_into(out: &PaJsonOut, message: &PaMessage) {
+    let blocks: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(message.rest.hosted_calls) {
+        let block: Json = Json::Null;
+        pa_tool_use_block_into(&block, &message.rest.hosted_calls[i], pa_s("server_tool_use"));
+        blocks.push(tn_json_clone(&block));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    let has_failed: bool = false;
+    while j < len(message.rest.hosted_results) && !has_failed {
+        let rt: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_hosted_result_type_into(&rt, message.rest.hosted_results[j].name);
+        if !rt.ok {
+            pa_out_copy(out, &rt);
+            has_failed = true;
+        } else {
+            let fields: Vec<JsonField> = Vec::new();
+            pa_push_json(&fields, pa_s("type"), &rt.value);
+            pa_push_str(&fields, pa_s("tool_use_id"), pa_scrub_tool_call_id(message.rest.hosted_results[j].id));
+            pa_push_json(&fields, pa_s("content"), &message.rest.hosted_results[j].payload);
+            let block: Json = Json::Null;
+            pa_obj_into(&block, &fields);
+            blocks.push(tn_json_clone(&block));
+        };
+        j = j + 1;
+    }
+    if has_failed { return; };
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("assistant"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_marker_push_into(fields: &Vec<JsonField>, markers: &Vec<Option<Json>>, part: i64) {
+    if part >= 0 && part < len(markers) {
+        match markers[part] {
+            Some(m) => { pa_push_json(fields, pa_s("cache_control"), &m); },
+            None => { },
+        }
+    };
+}
+
+fn pa_lower_cached_user_content_into(out: &PaJsonOut, markers: &Vec<Option<Json>>, message: &PaMessage) {
+    let blocks: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    let has_failed: bool = false;
+    while i < len(message.parts) && !has_failed {
+        let block_out: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_lower_content_block_into(&block_out, &message.parts[i]);
+        if block_out.ok {
+            let marked: Json = Json::Null;
+            pa_with_marker_into(&marked, markers, i, &block_out.value);
+            blocks.push(tn_json_clone(&marked));
+        } else {
+            pa_out_copy(out, &block_out);
+            has_failed = true;
+        };
+        i = i + 1;
+    }
+    if has_failed { return; };
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("user"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_cached_assistant_into(out: &PaJsonOut, markers: &Vec<Option<Json>>, message: &PaMessage) {
+    let blocks: Vec<Json> = Vec::new();
+    let part: i64 = 0;
+    match message.thinking {
+        Some(t) => {
+            let block: Json = Json::Null;
+            pa_thinking_block_into(&block, t, message.signature);
+            blocks.push(tn_json_clone(&block));
+            part = part + 1;
+        },
+        None => { },
+    }
+    if !pa_eq(message.text, pa_s("")) {
+        let block: Json = Json::Null;
+        pa_text_block_into(&block, message.text);
+        let marked: Json = Json::Null;
+        pa_with_marker_into(&marked, markers, part, &block);
+        blocks.push(tn_json_clone(&marked));
+        part = part + 1;
+    };
+    let i: i64 = 0;
+    while i < len(message.tool_calls) {
+        let fields: Vec<JsonField> = Vec::new();
+        pa_push_str(&fields, pa_s("type"), pa_s("tool_use"));
+        pa_push_str(&fields, pa_s("id"), pa_scrub_tool_call_id(message.tool_calls[i].id));
+        pa_push_str(&fields, pa_s("name"), message.tool_calls[i].name);
+        pa_push_json(&fields, pa_s("input"), &message.tool_calls[i].input);
+        pa_marker_push_into(&fields, markers, part);
+        let block: Json = Json::Null;
+        pa_obj_into(&block, &fields);
+        blocks.push(tn_json_clone(&block));
+        part = part + 1;
+        i = i + 1;
+    }
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("assistant"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_cached_tool_result_into(out: &PaJsonOut, markers: &Vec<Option<Json>>, message: &PaMessage) {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_result"));
+    pa_push_str(&fields, pa_s("tool_use_id"), pa_scrub_tool_call_id(message.id));
+    pa_push_str(&fields, pa_s("content"), message.content);
+    if message.is_error {
+        pa_push_bool(&fields, pa_s("is_error"), true);
+    };
+    pa_marker_push_into(&fields, markers, 0);
+    let block: Json = Json::Null;
+    pa_obj_into(&block, &fields);
+    let blocks: Vec<Json> = Vec::new();
+    blocks.push(tn_json_clone(&block));
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("user"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_cached_tool_result_content_into(out: &PaJsonOut, markers: &Vec<Option<Json>>, message: &PaMessage) {
+    let lowered: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    pa_lower_parts_into(&lowered, &message.parts);
+    if !lowered.ok {
+        pa_out_copy(out, &lowered);
+        return;
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("tool_result"));
+    pa_push_str(&fields, pa_s("tool_use_id"), pa_scrub_tool_call_id(message.id));
+    pa_push_json(&fields, pa_s("content"), &lowered.value);
+    if message.is_error {
+        pa_push_bool(&fields, pa_s("is_error"), true);
+    };
+    pa_marker_push_into(&fields, markers, 0);
+    let block: Json = Json::Null;
+    pa_obj_into(&block, &fields);
+    let blocks: Vec<Json> = Vec::new();
+    blocks.push(tn_json_clone(&block));
+    out.ok = true;
+    pa_role_content_into(&out.value, pa_s("user"), &blocks);
+    out.raised = pa_s("");
+}
+
+fn pa_lower_message_cached_into(out: &PaJsonOut, provider: Str, markers: &Vec<Option<Json>>, message: &PaMessage) {
+    if message.kind == 2 {
+        let block: Json = Json::Null;
+        pa_text_block_into(&block, message.text);
+        let marked: Json = Json::Null;
+        pa_with_marker_into(&marked, markers, 0, &block);
+        let blocks: Vec<Json> = Vec::new();
+        blocks.push(tn_json_clone(&marked));
+        out.ok = true;
+        pa_role_content_into(&out.value, pa_s("user"), &blocks);
+        out.raised = pa_s("");
+        return;
+    };
+    if message.kind == 3 {
+        pa_lower_cached_user_content_into(out, markers, message);
+        return;
+    };
+    if message.kind == 4 {
+        pa_lower_cached_assistant_into(out, markers, message);
+        return;
+    };
+    if message.kind == 5 {
+        pa_lower_cached_tool_result_into(out, markers, message);
+        return;
+    };
+    if message.kind == 6 {
+        pa_lower_cached_tool_result_content_into(out, markers, message);
+        return;
+    };
+    pa_lower_message_into(out, provider, message);
+}
+
+fn pa_hint_clone(h: &Option<PaHint>) -> Option<PaHint> {
+    match h {
+        Some(v) => { return Some(PaHint { ttl: v.ttl }); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_part_clone(p: &PaCachePart) -> PaCachePart {
+    return PaCachePart { kind: p.kind, cache: pa_hint_clone(&p.cache) };
+}
+
+fn pa_parts_clone(parts: &Vec<PaCachePart>) -> Vec<PaCachePart> {
+    let out: Vec<PaCachePart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(pa_part_clone(&parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_cache_message_clone(m: &PaCacheMessage) -> PaCacheMessage {
+    return PaCacheMessage {
+        role: m.role,
+        content: pa_parts_clone(&m.content),
+        marker: m.marker,
+    };
+}
+
+fn pa_messages_clone(messages: &Vec<PaCacheMessage>) -> Vec<PaCacheMessage> {
+    let out: Vec<PaCacheMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        out.push(pa_cache_message_clone(&messages[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_tool_entry_clone(t: &PaToolEntry) -> PaToolEntry {
+    return PaToolEntry {
+        kind: t.kind,
+        name: t.name,
+        cache: pa_hint_clone(&t.cache),
+        tools: pa_tool_entries_clone(&t.tools),
+    };
+}
+
+fn pa_tool_entries_clone(tools: &Vec<PaToolEntry>) -> Vec<PaToolEntry> {
+    let out: Vec<PaToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        out.push(pa_tool_entry_clone(&tools[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_cache_request_clone(r: &PaCacheRequest) -> PaCacheRequest {
+    return PaCacheRequest {
+        tools: pa_tool_entries_clone(&r.tools),
+        system: pa_parts_clone(&r.system),
+        messages: pa_messages_clone(&r.messages),
+        cache: pa_policy_clone(&r.cache),
+        explicit: pa_explicit_clone(&r.explicit),
+    };
+}
+
+fn pa_strategy_clone(s: &PaStrategy) -> PaStrategy {
+    match s {
+        PaStrategy::LatestUserMessage => { return PaStrategy::LatestUserMessage; },
+        PaStrategy::LatestAssistant => { return PaStrategy::LatestAssistant; },
+        PaStrategy::Tail(n) => { return PaStrategy::Tail(n); },
+    }
+    return PaStrategy::LatestUserMessage;
+}
+
+fn pa_policy_clone(p: &Option<PaPolicy>) -> Option<PaPolicy> {
+    match p {
+        Some(inner) => {
+            match inner {
+                PaPolicy::Auto => { return Some(PaPolicy::Auto); },
+                PaPolicy::NonePolicy => { return Some(PaPolicy::NonePolicy); },
+                PaPolicy::Object(o) => {
+                    return Some(PaPolicy::Object(PaPolicyObj {
+                        tools: o.tools,
+                        system: o.system,
+                        messages: PaMsgOpt {
+                            state: o.messages.state,
+                            strategy: pa_strategy_clone(&o.messages.strategy),
+                        },
+                        ttl: o.ttl,
+                    }));
+                },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_explicit_clone(e: &PaExplicit) -> PaExplicit {
+    match e {
+        PaExplicit::NoExplicit => { return PaExplicit::NoExplicit; },
+        PaExplicit::ExplicitAll => { return PaExplicit::ExplicitAll; },
+        PaExplicit::ExplicitTargets(t) => {
+            let targets: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(t.targets) {
+                targets.push(t.targets[i]);
+                i = i + 1;
+            }
+            return PaExplicit::ExplicitTargets(PaExplicitTargets {
+                targets: targets,
+                max_breakpoints: t.max_breakpoints,
+            });
+        },
+    }
+    return PaExplicit::NoExplicit;
+}
+
+fn pa_request_ttl(request: &PaCacheRequest) -> Option<Str> {
+    match request.cache {
+        Some(inner) => {
+            match inner {
+                PaPolicy::Object(o) => { return o.ttl; },
+                PaPolicy::Auto => { return None; },
+                PaPolicy::NonePolicy => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_resolve(policy: &Option<PaPolicy>) -> PaResolved {
+    match policy {
+        Some(inner) => {
+            match inner {
+                PaPolicy::NonePolicy => {
+                    return PaResolved { r_tools: false, r_system: false, r_messages: None };
+                },
+                PaPolicy::Object(o) => {
+                    let r_tools: bool = true;
+                    match o.tools {
+                        Some(v) => { r_tools = v; },
+                        None => { },
+                    }
+                    let r_system: bool = true;
+                    match o.system {
+                        Some(v) => { r_system = v; },
+                        None => { },
+                    }
+                    let r_messages: Option<PaStrategy> = Some(PaStrategy::Tail(1));
+                    if o.messages.state == 1 {
+                        r_messages = None;
+                    } else if o.messages.state == 2 {
+                        r_messages = Some(pa_strategy_clone(&o.messages.strategy));
+                    };
+                    return PaResolved { r_tools: r_tools, r_system: r_system, r_messages: r_messages };
+                },
+                PaPolicy::Auto => {
+                    return PaResolved { r_tools: true, r_system: true, r_messages: Some(PaStrategy::Tail(1)) };
+                },
+            }
+        },
+        None => {
+            return PaResolved { r_tools: true, r_system: true, r_messages: Some(PaStrategy::Tail(1)) };
+        },
+    }
+    return PaResolved { r_tools: false, r_system: false, r_messages: None };
+}
+
+fn pa_select_policy(explicit: &PaExplicit, policy: &Option<PaPolicy>) -> PaResolved {
+    match explicit {
+        PaExplicit::NoExplicit => {
+            return PaResolved { r_tools: false, r_system: false, r_messages: None };
+        },
+        PaExplicit::ExplicitAll => { return pa_resolve(policy); },
+        PaExplicit::ExplicitTargets(t) => {
+            let placed: PaResolved = pa_resolve(policy);
+            let r_messages: Option<PaStrategy> = None;
+            if pa_str_mem(&t.targets, pa_s("messages")) {
+                r_messages = placed.r_messages;
+            };
+            return PaResolved {
+                r_tools: pa_str_mem(&t.targets, pa_s("tools")) && placed.r_tools,
+                r_system: pa_str_mem(&t.targets, pa_s("system")) && placed.r_system,
+                r_messages: r_messages,
+            };
+        },
+    }
+    return PaResolved { r_tools: false, r_system: false, r_messages: None };
+}
+
+fn pa_str_mem(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if pa_eq(list[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pa_is_cacheable(part: &PaCachePart) -> bool {
+    return !pa_eq(part.kind, pa_s("compaction")) && !pa_eq(part.kind, pa_s("effort"));
+}
+
+fn pa_count_tool_hints(tools: &Vec<PaToolEntry>) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(tools) {
+        if tools[i].kind == 0 {
+            match tools[i].cache {
+                Some(h) => { count = count + 1; },
+                None => { },
+            }
+        } else {
+            count = count + pa_count_tool_hints(&tools[i].tools);
+        };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn pa_count_hints(request: &PaCacheRequest) -> i64 {
+    let count: i64 = pa_count_tool_hints(&request.tools);
+    let i: i64 = 0;
+    while i < len(request.system) {
+        match request.system[i].cache {
+            Some(h) => { count = count + 1; },
+            None => { },
+        }
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(request.messages) {
+        let k: i64 = 0;
+        while k < len(request.messages[j].content) {
+            let part: PaCachePart = request.messages[j].content[k];
+            if pa_is_cacheable(&part) {
+                match part.cache {
+                    Some(h) => { count = count + 1; },
+                    None => { },
+                }
+            };
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return count;
+}
+
+struct PaMarkToolsOut {
+    tools: Vec<PaToolEntry>,
+    changed: bool,
+}
+
+fn pa_mark_last_tool(tools: Vec<PaToolEntry>, hint: PaHint, budget: &PaBudget) -> PaMarkToolsOut {
+    let n: i64 = len(tools);
+    if n == 0 {
+        return PaMarkToolsOut { tools: tools, changed: false };
+    };
+    let last: PaToolEntry = tools[n - 1];
+    if last.kind == 1 {
+        let nested: PaMarkToolsOut = pa_mark_last_tool(last.tools, hint, budget);
+        if !nested.changed {
+            return PaMarkToolsOut { tools: tools, changed: false };
+        };
+        let out: Vec<PaToolEntry> = pa_tool_entries_clone(&tools);
+        out[n - 1] = pa_tool_entry_ns(last.name, nested.tools);
+        return PaMarkToolsOut { tools: out, changed: true };
+    };
+    let has_cache: bool = false;
+    match last.cache {
+        Some(h) => { has_cache = true; },
+        None => { },
+    }
+    if has_cache || budget.n == 0 {
+        return PaMarkToolsOut { tools: tools, changed: false };
+    };
+    budget.n = budget.n - 1;
+    let out: Vec<PaToolEntry> = pa_tool_entries_clone(&tools);
+    out[n - 1] = pa_tool_entry_tool(last.name, Some(hint));
+    return PaMarkToolsOut { tools: out, changed: true };
+}
+
+fn pa_mark_system(system: Vec<PaCachePart>, hint: PaHint, budget: &PaBudget) -> Vec<PaCachePart> {
+    let n: i64 = len(system);
+    let out: Vec<PaCachePart> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let part: PaCachePart = pa_part_clone(&system[i]);
+        let has_cache: bool = false;
+        match part.cache {
+            Some(h) => { has_cache = true; },
+            None => { },
+        }
+        if (i != 0 && i != n - 1) || has_cache || budget.n == 0 {
+            out.push(part);
+        } else {
+            budget.n = budget.n - 1;
+            out.push(PaCachePart { kind: part.kind, cache: Some(hint) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_last_index_where(content: &Vec<PaCachePart>, want_text: bool) -> i64 {
+    let acc: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(content) {
+        let part: PaCachePart = content[i];
+        let hit: bool = false;
+        if want_text {
+            hit = pa_eq(part.kind, pa_s("text"));
+        } else {
+            hit = pa_is_cacheable(&part);
+        };
+        if hit { acc = i; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pa_mark_message_at(messages: Vec<PaCacheMessage>, index: i64, hint: PaHint, budget: &PaBudget) -> Vec<PaCacheMessage> {
+    if index < 0 || index >= len(messages) { return messages; };
+    let target: PaCacheMessage = messages[index];
+    if len(target.content) == 0 { return messages; };
+    let last_text: i64 = pa_last_index_where(&target.content, true);
+    let mark_at: i64 = last_text;
+    if mark_at < 0 {
+        mark_at = pa_last_index_where(&target.content, false);
+    };
+    if mark_at < 0 { return messages; };
+    let existing: PaCachePart = target.content[mark_at];
+    let has_cache: bool = false;
+    match existing.cache {
+        Some(h) => { has_cache = true; },
+        None => { },
+    }
+    if !pa_is_cacheable(&existing) || has_cache || budget.n == 0 {
+        return messages;
+    };
+    budget.n = budget.n - 1;
+    let out: Vec<PaCacheMessage> = pa_messages_clone(&messages);
+    let content: Vec<PaCachePart> = pa_parts_clone(&out[index].content);
+    content[mark_at] = PaCachePart { kind: content[mark_at].kind, cache: Some(hint) };
+    out[index] = PaCacheMessage {
+        role: out[index].role,
+        content: content,
+        marker: out[index].marker,
+    };
+    return out;
+}
+
+fn pa_last_index_of_role(messages: &Vec<PaCacheMessage>, role: Str) -> i64 {
+    let acc: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(messages) {
+        if pa_eq(messages[i].role, role) { acc = i; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pa_mark_messages(messages: Vec<PaCacheMessage>, strategy: &PaStrategy, hint: PaHint, budget: &PaBudget) -> Vec<PaCacheMessage> {
+    if len(messages) == 0 { return messages; };
+    match strategy {
+        PaStrategy::LatestUserMessage => {
+            return pa_mark_message_at(messages, pa_last_index_of_role(&messages, pa_s("user")), hint, budget);
+        },
+        PaStrategy::LatestAssistant => {
+            return pa_mark_message_at(messages, pa_last_index_of_role(&messages, pa_s("assistant")), hint, budget);
+        },
+        PaStrategy::Tail(tail) => {
+            let n: i64 = len(messages);
+            let start: i64 = n;
+            let remaining: i64 = tail;
+            let done: bool = false;
+            while !done {
+                if remaining > 0 && start > 0 {
+                    start = start - 1;
+                    if !messages[start].marker {
+                        remaining = remaining - 1;
+                    };
+                } else {
+                    done = true;
+                };
+            }
+            let out: Vec<PaCacheMessage> = messages;
+            let i: i64 = 0;
+            while i < len(out) {
+                if i >= start && !out[i].marker {
+                    out = pa_mark_message_at(out, i, hint, budget);
+                };
+                i = i + 1;
+            }
+            return out;
+        },
+    }
+    return messages;
+}
+
+fn pa_cache_apply(request: &PaCacheRequest) -> PaCacheRequest {
+    let policy: PaResolved = pa_select_policy(&request.explicit, &request.cache);
+    let no_messages: bool = false;
+    match policy.r_messages {
+        Some(s) => { },
+        None => { no_messages = true; },
+    }
+    if !policy.r_tools && !policy.r_system && no_messages {
+        return pa_cache_request_clone(request);
+    };
+    let hint: PaHint = PaHint { ttl: pa_request_ttl(request) };
+    let cap: i64 = 4;
+    match request.explicit {
+        PaExplicit::ExplicitTargets(t) => {
+            match t.max_breakpoints {
+                Some(c) => { cap = c; },
+                None => { },
+            }
+        },
+        PaExplicit::NoExplicit => { },
+        PaExplicit::ExplicitAll => { },
+    }
+    let budget_n: i64 = cap - pa_count_hints(request);
+    if budget_n < 0 { budget_n = 0; };
+    let budget: PaBudget = PaBudget { n: budget_n };
+    let out: PaCacheRequest = pa_cache_request_clone(request);
+    if policy.r_tools {
+        let marked: PaMarkToolsOut = pa_mark_last_tool(pa_tool_entries_clone(&request.tools), hint, &budget);
+        out.tools = marked.tools;
+    };
+    if policy.r_system {
+        out.system = pa_mark_system(pa_parts_clone(&request.system), hint, &budget);
+    };
+    match policy.r_messages {
+        Some(strategy) => {
+            out.messages = pa_mark_messages(pa_messages_clone(&request.messages), &strategy, hint, &budget);
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pa_idx_hint_at(hints: &Vec<PaIdxHint>, index: i64) -> Option<PaHint> {
+    let i: i64 = 0;
+    let out: Option<PaHint> = None;
+    let done: bool = false;
+    while !done {
+        if i >= len(hints) {
+            done = true;
+        } else if hints[i].index == index {
+            out = Some(hints[i].hint);
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_msg_hint_at(hints: &Vec<PaMsgIdxHint>, message: i64, part: i64) -> Option<PaHint> {
+    let i: i64 = 0;
+    let out: Option<PaHint> = None;
+    let done: bool = false;
+    while !done {
+        if i >= len(hints) {
+            done = true;
+        } else if hints[i].message == message && hints[i].part == part {
+            out = Some(hints[i].hint);
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_mark_tools_manual(tools: &Vec<PaToolEntry>, manual: &PaManual, index: i64) -> Vec<PaToolEntry> {
+    let out: Vec<PaToolEntry> = Vec::new();
+    let idx: i64 = index;
+    let i: i64 = 0;
+    while i < len(tools) {
+        if tools[i].kind == 0 {
+            let cache: Option<PaHint> = pa_hint_clone(&tools[i].cache);
+            let manual_hint: Option<PaHint> = pa_idx_hint_at(&manual.tool_hints, idx);
+            match manual_hint {
+                Some(h) => { cache = Some(h); },
+                None => { },
+            }
+            out.push(pa_tool_entry_tool(tools[i].name, cache));
+            idx = idx + 1;
+        } else {
+            let nested: Vec<PaToolEntry> = pa_mark_tools_manual(&tools[i].tools, manual, idx);
+            out.push(pa_tool_entry_ns(tools[i].name, nested));
+            idx = idx + len(tools[i].tools);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_with_manual(request: &PaCacheRequest, manual: &PaManual) -> PaCacheRequest {
+    let out: PaCacheRequest = pa_cache_request_clone(request);
+    out.tools = pa_mark_tools_manual(&request.tools, manual, 0);
+    let system: Vec<PaCachePart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.system) {
+        let part: PaCachePart = pa_part_clone(&request.system[i]);
+        let manual_hint: Option<PaHint> = pa_idx_hint_at(&manual.system_hints, i);
+        match manual_hint {
+            Some(h) => {
+                system.push(PaCachePart { kind: part.kind, cache: Some(h) });
+            },
+            None => { system.push(part); },
+        }
+        i = i + 1;
+    }
+    out.system = system;
+    let messages: Vec<PaCacheMessage> = Vec::new();
+    let j: i64 = 0;
+    while j < len(request.messages) {
+        let content: Vec<PaCachePart> = Vec::new();
+        let k: i64 = 0;
+        while k < len(request.messages[j].content) {
+            let part: PaCachePart = pa_part_clone(&request.messages[j].content[k]);
+            let manual_hint: Option<PaHint> = pa_msg_hint_at(&manual.message_hints, j, k);
+            match manual_hint {
+                Some(h) => {
+                    content.push(PaCachePart { kind: part.kind, cache: Some(h) });
+                },
+                None => { content.push(part); },
+            }
+            k = k + 1;
+        }
+        messages.push(PaCacheMessage {
+            role: request.messages[j].role,
+            content: content,
+            marker: request.messages[j].marker,
+        });
+        j = j + 1;
+    }
+    out.messages = messages;
+    return out;
+}
+
+fn pa_tool_hints_of(tools: &Vec<PaToolEntry>, index: i64, out: &Vec<PaIdxHint>) -> i64 {
+    let idx: i64 = index;
+    let i: i64 = 0;
+    while i < len(tools) {
+        if tools[i].kind == 0 {
+            match tools[i].cache {
+                Some(h) => { out.push(PaIdxHint { index: idx, hint: h }); },
+                None => { },
+            }
+            idx = idx + 1;
+        } else {
+            idx = pa_tool_hints_of(&tools[i].tools, idx, out);
+        };
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn pa_manual_of_applied(request: &PaCacheRequest) -> PaManual {
+    let tool_hints: Vec<PaIdxHint> = Vec::new();
+    let _end: i64 = pa_tool_hints_of(&request.tools, 0, &tool_hints);
+    let system_hints: Vec<PaIdxHint> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.system) {
+        match request.system[i].cache {
+            Some(h) => { system_hints.push(PaIdxHint { index: i, hint: h }); },
+            None => { },
+        }
+        i = i + 1;
+    }
+    let message_hints: Vec<PaMsgIdxHint> = Vec::new();
+    let j: i64 = 0;
+    while j < len(request.messages) {
+        let k: i64 = 0;
+        while k < len(request.messages[j].content) {
+            match request.messages[j].content[k].cache {
+                Some(h) => {
+                    message_hints.push(PaMsgIdxHint { message: j, part: k, hint: h });
+                },
+                None => { },
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return PaManual {
+        tool_hints: tool_hints,
+        system_hints: system_hints,
+        message_hints: message_hints,
+    };
+}
+
+fn pa_new_breakpoints() -> PaBreakpoints {
+    return PaBreakpoints { remaining: 4, dropped: 0 };
+}
+
+fn pa_bp_take(bp: &PaBreakpoints) -> bool {
+    if bp.remaining <= 0 {
+        bp.dropped = bp.dropped + 1;
+        return false;
+    };
+    bp.remaining = bp.remaining - 1;
+    return true;
+}
+
+fn pa_cache_control_build(marker: &Json, bp: &PaBreakpoints, hint: Option<PaHint>) -> bool {
+    match hint {
+        Some(h) => {
+            if !pa_bp_take(bp) { return false; };
+            let fields: Vec<JsonField> = Vec::new();
+            pa_push_str(&fields, pa_s("type"), pa_s("ephemeral"));
+            match h.ttl {
+                Some(ttl) => { pa_push_str(&fields, pa_s("ttl"), ttl); },
+                None => { },
+            }
+            pa_obj_into(marker, &fields);
+            return true;
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pa_push_cache_control(vec: &Vec<Option<Json>>, bp: &PaBreakpoints, hint: Option<PaHint>) {
+    let marker: Json = Json::Null;
+    if pa_cache_control_build(&marker, bp, hint) {
+        vec.push(Some(tn_json_clone(&marker)));
+    } else {
+        let none_marker: Option<Json> = None;
+        vec.push(none_marker);
+    };
+}
+
+fn pa_abstract_part(kind: Str) -> PaCachePart {
+    return PaCachePart { kind: kind, cache: None };
+}
+
+fn pa_part_kind(part: &PaPart) -> Str {
+    if part.kind == 0 { return pa_s("text"); };
+    return pa_s("media");
+}
+
+fn pa_abstract_parts_into(out: &PaCacheMessage, message: &PaMessage) {
+    let i: i64 = 0;
+    while i < len(message.parts) {
+        out.content.push(pa_abstract_part(pa_part_kind(&message.parts[i])));
+        i = i + 1;
+    }
+}
+
+fn pa_abstract_assistant_into(out: &PaCacheMessage, message: &PaMessage) {
+    out.role = pa_s("assistant");
+    match message.thinking {
+        Some(t) => { out.content.push(pa_abstract_part(pa_s("reasoning"))); },
+        None => { },
+    }
+    if !pa_eq(message.text, pa_s("")) {
+        out.content.push(pa_abstract_part(pa_s("text")));
+    };
+    let i: i64 = 0;
+    while i < len(message.tool_calls) {
+        out.content.push(pa_abstract_part(pa_s("tool-call")));
+        i = i + 1;
+    }
+}
+
+fn pa_abstract_hosted_into(out: &PaCacheMessage, message: &PaMessage) {
+    out.role = pa_s("assistant");
+    let i: i64 = 0;
+    while i < len(message.rest.hosted_calls) {
+        out.content.push(pa_abstract_part(pa_s("tool-call")));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(message.rest.hosted_results) {
+        out.content.push(pa_abstract_part(pa_s("tool-result")));
+        j = j + 1;
+    }
+}
+
+fn pa_abstract_single_into(out: &PaCacheMessage, role: Str, kind: Str) {
+    out.role = role;
+    out.content.push(pa_abstract_part(kind));
+}
+
+fn pa_abstract_message_into(out: &PaCacheMessage, message: &PaMessage) {
+    out.role = pa_s("");
+    out.content = Vec::new();
+    out.marker = false;
+    if message.kind == 2 {
+        pa_abstract_single_into(out, pa_s("user"), pa_s("text"));
+        return;
+    };
+    if message.kind == 3 {
+        out.role = pa_s("user");
+        pa_abstract_parts_into(out, message);
+        return;
+    };
+    if message.kind == 4 {
+        pa_abstract_assistant_into(out, message);
+        return;
+    };
+    if message.kind == 7 {
+        out.role = pa_s("assistant");
+        pa_abstract_parts_into(out, message);
+        return;
+    };
+    if message.kind == 8 {
+        pa_abstract_hosted_into(out, message);
+        return;
+    };
+    if message.kind == 9 {
+        pa_abstract_single_into(out, pa_s("assistant"), pa_s("compaction"));
+        return;
+    };
+    if message.kind == 10 {
+        out.role = pa_s("system");
+        out.marker = true;
+        return;
+    };
+    if message.kind == 0 {
+        pa_abstract_single_into(out, pa_s("system"), pa_s("text"));
+        return;
+    };
+    if message.kind == 1 {
+        pa_abstract_single_into(out, pa_s("system"), pa_s("text"));
+        return;
+    };
+    if message.kind == 5 {
+        pa_abstract_single_into(out, pa_s("tool"), pa_s("tool-result"));
+        return;
+    };
+    if message.kind == 6 {
+        pa_abstract_single_into(out, pa_s("tool"), pa_s("tool-result"));
+        return;
+    };
+}
+
+fn pa_abstract_parts_store_into(out: &PaCacheMessage, store: &PaMsgStoreA, idx: i64) {
+    let i: i64 = 0;
+    while i < len(store.parts[idx]) {
+        out.content.push(pa_abstract_part(pa_part_kind(&store.parts[idx][i])));
+        i = i + 1;
+    }
+}
+
+fn pa_abstract_assistant_store_into(out: &PaCacheMessage, store: &PaMsgStoreA, idx: i64) {
+    out.role = pa_s("assistant");
+    match store.optstrs[idx * 4] {
+        Some(t) => { out.content.push(pa_abstract_part(pa_s("reasoning"))); },
+        None => { },
+    }
+    if !pa_eq(store.strs[idx * 4], pa_s("")) {
+        out.content.push(pa_abstract_part(pa_s("text")));
+    };
+    let i: i64 = 0;
+    while i < len(store.toolcalls[idx * 2]) {
+        out.content.push(pa_abstract_part(pa_s("tool-call")));
+        i = i + 1;
+    }
+}
+
+fn pa_abstract_hosted_store_into(out: &PaCacheMessage, storea: &PaMsgStoreA, storec: &PaMsgStoreC, idx: i64) {
+    out.role = pa_s("assistant");
+    let i: i64 = 0;
+    while i < len(storea.toolcalls[idx * 2 + 1]) {
+        out.content.push(pa_abstract_part(pa_s("tool-call")));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(storec.hosted_results[idx]) {
+        out.content.push(pa_abstract_part(pa_s("tool-result")));
+        j = j + 1;
+    }
+}
+
+fn pa_abstract_message_store_into(out: &PaCacheMessage, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, idx: i64) {
+    out.role = pa_s("");
+    out.content = Vec::new();
+    out.marker = false;
+    let kind: i64 = storea.kinds[idx];
+    if kind == 2 {
+        pa_abstract_single_into(out, pa_s("user"), pa_s("text"));
+        return;
+    };
+    if kind == 3 {
+        out.role = pa_s("user");
+        pa_abstract_parts_store_into(out, storea, idx);
+        return;
+    };
+    if kind == 4 {
+        pa_abstract_assistant_store_into(out, storea, idx);
+        return;
+    };
+    if kind == 7 {
+        out.role = pa_s("assistant");
+        pa_abstract_parts_store_into(out, storea, idx);
+        return;
+    };
+    if kind == 8 {
+        pa_abstract_hosted_store_into(out, storea, storec, idx);
+        return;
+    };
+    if kind == 9 {
+        pa_abstract_single_into(out, pa_s("assistant"), pa_s("compaction"));
+        return;
+    };
+    if kind == 10 {
+        out.role = pa_s("system");
+        out.marker = true;
+        return;
+    };
+    if kind == 0 {
+        pa_abstract_single_into(out, pa_s("system"), pa_s("text"));
+        return;
+    };
+    if kind == 1 {
+        pa_abstract_single_into(out, pa_s("system"), pa_s("text"));
+        return;
+    };
+    if kind == 5 {
+        pa_abstract_single_into(out, pa_s("tool"), pa_s("tool-result"));
+        return;
+    };
+    if kind == 6 {
+        pa_abstract_single_into(out, pa_s("tool"), pa_s("tool-result"));
+        return;
+    };
+}
+
+fn pa_explicit_of_cfg(cfgb: &PaReqCfgB) -> PaExplicit {
+    match cfgb.cache_cfg.cache_explicit {
+        Some(e) => { return pa_explicit_clone(&e); },
+        None => { return PaExplicit::ExplicitAll; },
+    }
+    return PaExplicit::ExplicitAll;
+}
+
+fn pa_policy_of_cfg(cfgb: &PaReqCfgB) -> Option<PaPolicy> {
+    match cfgb.cache_cfg.cache {
+        Some(p) => { return pa_policy_clone(&cfgb.cache_cfg.cache); },
+        None => {
+            if cfgb.cache_cfg.cache_auto { return None; };
+            return Some(PaPolicy::NonePolicy);
+        },
+    }
+    return None;
+}
+
+fn pa_non_empty_system(core: &PaReqCore) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(core.system) {
+        if !pa_eq(core.system[i], pa_s("")) {
+            out.push(core.system[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_cache_placement(core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, cfgb: &PaReqCfgB) -> PaManual {
+    let system_parts: Vec<Str> = pa_non_empty_system(core);
+    let tools: Vec<PaToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(core.tools) {
+        tools.push(pa_tool_entry_tool(core.tools[i].name, None));
+        i = i + 1;
+    }
+    let system: Vec<PaCachePart> = Vec::new();
+    let j: i64 = 0;
+    while j < len(system_parts) {
+        system.push(pa_abstract_part(pa_s("text")));
+        j = j + 1;
+    }
+    let messages: Vec<PaCacheMessage> = Vec::new();
+    let k: i64 = 0;
+    while k < len(storea.kinds) {
+        messages.push(PaCacheMessage { role: pa_s(""), content: Vec::new(), marker: false });
+        pa_abstract_message_store_into(&messages[k], storea, storeb, storec, k);
+        k = k + 1;
+    }
+    let cache_request: PaCacheRequest = PaCacheRequest {
+        tools: tools,
+        system: system,
+        messages: messages,
+        cache: pa_policy_of_cfg(cfgb),
+        explicit: pa_explicit_of_cfg(cfgb),
+    };
+    let with_manual: PaCacheRequest = pa_with_manual(&cache_request, &cfgb.cache_cfg.cache_manual);
+    let applied: PaCacheRequest = pa_cache_apply(&with_manual);
+    return pa_manual_of_applied(&applied);
+}
+
+struct PaMarkers {
+    tools: Vec<Option<Json>>,
+    system: Vec<Option<Json>>,
+    messages: Vec<Vec<Option<Json>>>,
+}
+
+fn pa_cache_markers_tools_into(markers: &PaMarkers, core: &PaReqCore, placed: &PaManual, bp: &PaBreakpoints) {
+    let i: i64 = 0;
+    while i < len(core.tools) {
+        pa_push_cache_control(&markers.tools, bp, pa_idx_hint_at(&placed.tool_hints, i));
+        i = i + 1;
+    }
+    let system_parts: Vec<Str> = pa_non_empty_system(core);
+    let j: i64 = 0;
+    while j < len(system_parts) {
+        pa_push_cache_control(&markers.system, bp, pa_idx_hint_at(&placed.system_hints, j));
+        j = j + 1;
+    }
+}
+
+fn pa_cache_markers_messages_into(markers: &PaMarkers, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, placed: &PaManual, bp: &PaBreakpoints) {
+    let k: i64 = 0;
+    while k < len(storea.kinds) {
+        let abstract_msg: PaCacheMessage = PaCacheMessage { role: pa_s(""), content: Vec::new(), marker: false };
+        pa_abstract_message_store_into(&abstract_msg, storea, storeb, storec, k);
+        markers.messages.push(Vec::new());
+        let p: i64 = 0;
+        while p < len(abstract_msg.content) {
+            if pa_eq(abstract_msg.content[p].kind, pa_s("reasoning")) {
+                let none_marker: Option<Json> = None;
+                markers.messages[k].push(none_marker);
+            } else {
+                pa_push_cache_control(&markers.messages[k], bp, pa_msg_hint_at(&placed.message_hints, k, p));
+            };
+            p = p + 1;
+        }
+        k = k + 1;
+    }
+}
+
+fn pa_cache_markers_into(markers: &PaMarkers, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, cfgb: &PaReqCfgB) {
+    let placed: PaManual = pa_cache_placement(core, storea, storeb, storec, cfgb);
+    let bp: PaBreakpoints = pa_new_breakpoints();
+    pa_cache_markers_tools_into(markers, core, &placed, &bp);
+    pa_cache_markers_messages_into(markers, storea, storeb, storec, &placed, &bp);
+}
+
+// ---------- thinking ----------
+
+fn pa_fit_thinking_budget(budget: i64, max_tokens: i64) -> i64 {
+    if (budget as f64) <= (max_tokens as f64) / 2.0 {
+        return budget;
+    };
+    let half: i64 = max_tokens / 2;
+    if half > pa_min_thinking_budget() { return half; };
+    return pa_min_thinking_budget();
+}
+
+struct PaClaudeVersion {
+    family: Str,
+    major: i64,
+    minor: i64,
+}
+
+fn pa_parse_digits(s: Str, start: i64, stop: i64) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = start;
+    while i < stop {
+        acc = acc * 10 + (pa_byte(s, i) - 48);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pa_claude_scan(id: Str, n: i64, i: i64) -> Option<PaClaudeVersion> {
+    let pos: i64 = i;
+    let done: bool = false;
+    let out: Option<PaClaudeVersion> = None;
+    while !done {
+        if pos >= n {
+            done = true;
+        } else {
+            let at_boundary: bool = pos == 0 || pa_byte(id, pos - 1) == 46 || pa_byte(id, pos - 1) == 47;
+            if at_boundary && pos + 7 <= n && pa_eq(pa_sub(id, pos, 7), pa_s("claude-")) {
+                let j: i64 = pos + 7;
+                let scanning_alpha: bool = true;
+                while scanning_alpha {
+                    if j < n && pa_is_alpha(pa_byte(id, j)) {
+                        j = j + 1;
+                    } else {
+                        scanning_alpha = false;
+                    };
+                }
+                if j == pos + 7 || j >= n || pa_byte(id, j) != 45 {
+                    pos = pos + 1;
+                } else {
+                    let family: Str = pa_sub(id, pos + 7, j - pos - 7);
+                    let k: i64 = j + 1;
+                    let scanning_digit: bool = true;
+                    while scanning_digit {
+                        if k < n && pa_is_digit(pa_byte(id, k)) {
+                            k = k + 1;
+                        } else {
+                            scanning_digit = false;
+                        };
+                    }
+                    if k == j + 1 {
+                        pos = pos + 1;
+                    } else {
+                        let major: i64 = pa_parse_digits(id, j + 1, k);
+                        let minor: i64 = 0;
+                        let after: i64 = k;
+                        if k < n && (pa_byte(id, k) == 46 || pa_byte(id, k) == 45) {
+                            let m: i64 = k + 1;
+                            let scanning_minor: bool = true;
+                            while scanning_minor {
+                                if m < n && pa_is_digit(pa_byte(id, m)) && m - k <= 2 {
+                                    m = m + 1;
+                                } else {
+                                    scanning_minor = false;
+                                };
+                            }
+                            if m > k + 1 && (m >= n || pa_byte(id, m) == 45 || pa_byte(id, m) == 58 || pa_byte(id, m) == 64) {
+                                minor = pa_parse_digits(id, k + 1, m);
+                                after = m;
+                            };
+                        };
+                        if after >= n || pa_byte(id, after) == 45 || pa_byte(id, after) == 58 || pa_byte(id, after) == 64 {
+                            out = Some(PaClaudeVersion { family: family, major: major, minor: minor });
+                            done = true;
+                        } else {
+                            pos = pos + 1;
+                        };
+                    };
+                };
+            } else {
+                pos = pos + 1;
+            };
+        };
+    }
+    return out;
+}
+
+fn pa_claude_version(model: Str) -> Option<PaClaudeVersion> {
+    let id: Str = pa_lowercase(model);
+    return pa_claude_scan(id, pa_len(id), 0);
+}
+
+fn pa_supports_thinking_block_binding(capability: Option<bool>, model: Str) -> bool {
+    match capability {
+        Some(v) => { return v; },
+        None => {
+            let version: Option<PaClaudeVersion> = pa_claude_version(model);
+            match version {
+                Some(v) => {
+                    return v.major > 5 || (v.major == 5 && v.minor >= 1);
+                },
+                None => { return false; },
+            }
+        },
+    }
+    return false;
+}
+
+fn pa_thinking_base_into(out: &Json, thinking_cfg: &PaThinkingCfg, max_tokens: i64) -> bool {
+    match thinking_cfg.native_thinking {
+        Some(native) => {
+            out = tn_json_clone(&native);
+            return true;
+        },
+        None => {
+            match thinking_cfg.thinking {
+                Some(inner) => {
+                    match inner {
+                        PaThinking::Adaptive => {
+                            let fields: Vec<JsonField> = Vec::new();
+                            pa_push_str(&fields, pa_s("type"), pa_s("adaptive"));
+                            pa_obj_into(out, &fields);
+                            return true;
+                        },
+                        PaThinking::Disabled => {
+                            let fields: Vec<JsonField> = Vec::new();
+                            pa_push_str(&fields, pa_s("type"), pa_s("disabled"));
+                            pa_obj_into(out, &fields);
+                            return true;
+                        },
+                        PaThinking::Enabled(budget) => {
+                            let fields: Vec<JsonField> = Vec::new();
+                            pa_push_str(&fields, pa_s("type"), pa_s("enabled"));
+                            fields.push(JsonField { key: pa_s("budget_tokens"), value: Json::Int(pa_fit_thinking_budget(budget, max_tokens)) });
+                            pa_obj_into(out, &fields);
+                            return true;
+                        },
+                    }
+                },
+                None => { return false; },
+            }
+        },
+    }
+    return false;
+}
+
+fn pa_thinking_refit_fields_into(out: &Json, fields: &Vec<JsonField>, budget: i64, max_tokens: i64) {
+    let cloned: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pa_eq(fields[i].key, pa_s("budget_tokens")) {
+            cloned.push(JsonField {
+                key: fields[i].key,
+                value: Json::Int(pa_fit_thinking_budget(budget, max_tokens)),
+            });
+        } else {
+            cloned.push(JsonField {
+                key: fields[i].key,
+                value: tn_json_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    pa_obj_into(out, &cloned);
+}
+
+fn pa_thinking_refit_into(out: &Json, base: &Json, max_tokens: i64) {
+    let is_enabled: bool = false;
+    match pa_string_field(pa_s("type"), base) {
+        Some(t) => { is_enabled = pa_eq(t, pa_s("enabled")); },
+        None => { },
+    }
+    if is_enabled {
+        let budget: Option<i64> = pa_int_field(pa_s("budget_tokens"), base);
+        match budget {
+            Some(b) => {
+                match base {
+                    Json::Obj(fields) => {
+                        pa_thinking_refit_fields_into(out, &fields, b, max_tokens);
+                        return;
+                    },
+                    _ => { },
+                }
+            },
+            None => { },
+        }
+    };
+    out = tn_json_clone(base);
+}
+
+fn pa_thinking_is_off_json(json: &Json) -> bool {
+    let t: Option<Str> = pa_string_field(pa_s("type"), json);
+    match t {
+        Some(v) => {
+            return pa_eq(v, pa_s("disabled")) || pa_eq(v, pa_s("between_tools"));
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pa_thinking_binding_into(out: &Json, fields: &Vec<JsonField>) {
+    let existing: Option<Json> = pa_assoc(fields, pa_s("block_binding"));
+    match existing {
+        Some(inner) => {
+            match inner {
+                Json::Obj(efields) => {
+                    let cloned: Vec<JsonField> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(efields) {
+                        if !pa_eq(efields[i].key, pa_s("prefix_mismatch_behavior")) {
+                            cloned.push(JsonField {
+                                key: efields[i].key,
+                                value: tn_json_clone(&efields[i].value),
+                            });
+                        };
+                        i = i + 1;
+                    }
+                    let prefix: Json = Json::Null;
+                    pa_str_into(&prefix, pa_s("drop_block"));
+                    let found: Option<Json> = pa_assoc(&efields, pa_s("prefix_mismatch_behavior"));
+                    match found {
+                        Some(v) => { prefix = tn_json_clone(&v); },
+                        None => { },
+                    }
+                    pa_push_json(&cloned, pa_s("prefix_mismatch_behavior"), &prefix);
+                    pa_obj_into(out, &cloned);
+                    return;
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    let fields2: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields2, pa_s("prefix_mismatch_behavior"), pa_s("drop_block"));
+    pa_obj_into(out, &fields2);
+}
+
+fn pa_thinking_json_into(out: &Json, thinking_cfg: &PaThinkingCfg, model: Str, max_tokens: i64) -> bool {
+    let base: Json = Json::Null;
+    let has_base: bool = pa_thinking_base_into(&base, thinking_cfg, max_tokens);
+    if !has_base && !pa_supports_thinking_block_binding(thinking_cfg.block_binding_capability, model) {
+        return false;
+    };
+    let refit: Json = Json::Null;
+    if has_base {
+        pa_thinking_refit_into(&refit, &base, max_tokens);
+    };
+    if pa_thinking_is_off_json(&refit) || !pa_supports_thinking_block_binding(thinking_cfg.block_binding_capability, model) {
+        out = tn_json_clone(&refit);
+        return true;
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    let has_fields: bool = false;
+    match refit {
+        Json::Obj(bfields) => {
+            let i: i64 = 0;
+            while i < len(bfields) {
+                fields.push(JsonField {
+                    key: bfields[i].key,
+                    value: tn_json_clone(&bfields[i].value),
+                });
+                i = i + 1;
+            }
+            has_fields = true;
+        },
+        _ => { },
+    }
+    if !has_fields {
+        pa_push_str(&fields, pa_s("type"), pa_s("adaptive"));
+    };
+    let binding: Json = Json::Null;
+    pa_thinking_binding_into(&binding, &fields);
+    let cloned: Vec<JsonField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(fields) {
+        if !pa_eq(fields[j].key, pa_s("block_binding")) {
+            cloned.push(JsonField {
+                key: fields[j].key,
+                value: tn_json_clone(&fields[j].value),
+            });
+        };
+        j = j + 1;
+    }
+    pa_push_json(&cloned, pa_s("block_binding"), &binding);
+    pa_obj_into(out, &cloned);
+    return true;
+}
+
+// ---------- required betas ----------
+
+fn pa_body_messages_of(body: &Json) -> Vec<Json> {
+    let v: Option<Json> = pa_field(pa_s("messages"), body);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Arr(items) => { return items; },
+                _ => { return Vec::new(); },
+            }
+        },
+        None => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn pa_msg_has_block(messages: &Vec<Json>, type_name: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(messages) && !found {
+        match messages[i] {
+            Json::Obj(fields) => {
+                let content: Option<Json> = pa_assoc(&fields, pa_s("content"));
+                match content {
+                    Some(inner) => {
+                        match inner {
+                            Json::Arr(blocks) => {
+                                let j: i64 = 0;
+                                while j < len(blocks) && !found {
+                                    match blocks[j] {
+                                        Json::Obj(bfields) => {
+                                            let t: Option<Str> = pa_string_field(pa_s("type"), &blocks[j]);
+                                            match t {
+                                                Some(v) => {
+                                                    if pa_eq(v, type_name) { found = true; };
+                                                },
+                                                None => { },
+                                            }
+                                        },
+                                        _ => { },
+                                    }
+                                    j = j + 1;
+                                }
+                            },
+                            _ => { },
+                        }
+                    },
+                    None => { },
+                }
+            },
+            _ => { },
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pa_role_is(fields: &Vec<JsonField>, role: Str) -> bool {
+    let r: Option<Json> = pa_assoc(fields, pa_s("role"));
+    match r {
+        Some(inner) => {
+            match inner {
+                Json::Text(v) => { return pa_eq(v, role); },
+                _ => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pa_required_betas(existing: Option<Str>, body: &Json) -> Str {
+    let betas: Vec<Str> = Vec::new();
+    betas.push(pa_s("interleaved-thinking-2025-05-14"));
+    let messages: Vec<Json> = pa_body_messages_of(body);
+    let requests_compaction: bool = false;
+    let cm: Option<Json> = pa_field(pa_s("context_management"), body);
+    match cm {
+        Some(management) => {
+            let edits: Option<Json> = pa_field(pa_s("edits"), &management);
+            match edits {
+                Some(inner) => {
+                    match inner {
+                        Json::Arr(items) => {
+                            if len(items) > 0 { requests_compaction = true; };
+                        },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    if requests_compaction || pa_msg_has_block(&messages, pa_s("compaction")) {
+        betas.push(pa_s("compact-2026-01-12"));
+    };
+    let has_output_config: bool = false;
+    let i: i64 = 0;
+    while i < len(messages) && !has_output_config {
+        match messages[i] {
+            Json::Obj(fields) => {
+                if pa_role_is(&fields, pa_s("system")) {
+                    let oc: Option<Json> = pa_assoc(&fields, pa_s("output_config"));
+                    match oc {
+                        Some(v) => { has_output_config = true; },
+                        None => { },
+                    }
+                };
+            },
+            _ => { },
+        }
+        i = i + 1;
+    }
+    if has_output_config {
+        betas.push(pa_s("mid-conversation-output-config-2026-07-01"));
+    };
+    if pa_msg_has_system_tool_block(&messages) {
+        betas.push(pa_s("inline-tools-2026-09-15"));
+    };
+    let speed: Option<Json> = pa_field(pa_s("speed"), body);
+    match speed {
+        Some(v) => { betas.push(pa_s("fast-mode-2026-02-01")); },
+        None => { },
+    }
+    let thinking: Option<Json> = pa_field(pa_s("thinking"), body);
+    match thinking {
+        Some(t) => {
+            let ttype: Option<Str> = pa_string_field(pa_s("type"), &t);
+            let off: bool = false;
+            match ttype {
+                Some(v) => {
+                    off = pa_eq(v, pa_s("disabled")) || pa_eq(v, pa_s("between_tools"));
+                },
+                None => { },
+            }
+            let binding: Option<Json> = pa_field(pa_s("block_binding"), &t);
+            let has_binding: bool = false;
+            match binding {
+                Some(v) => { has_binding = true; },
+                None => { },
+            }
+            if !off && has_binding {
+                betas.push(pa_thinking_binding_beta());
+            };
+        },
+        None => { },
+    }
+    let existing_list: Vec<Str> = Vec::new();
+    match existing {
+        Some(header) => {
+            let parts: Vec<Str> = pa_split_char(header, 44);
+            let k: i64 = 0;
+            while k < len(parts) {
+                let trimmed: Str = pa_trim(parts[k]);
+                if !pa_eq(trimmed, pa_s("")) {
+                    existing_list.push(trimmed);
+                };
+                k = k + 1;
+            }
+        },
+        None => { },
+    }
+    let seen: Vec<Str> = Vec::new();
+    let out: Str = pa_s("");
+    let first: bool = true;
+    let m: i64 = 0;
+    while m < len(existing_list) {
+        if !pa_str_mem(&seen, existing_list[m]) {
+            seen.push(existing_list[m]);
+            if !first { out = str_cat(out, pa_s(",")); };
+            out = str_cat(out, existing_list[m]);
+            first = false;
+        };
+        m = m + 1;
+    }
+    let q: i64 = 0;
+    while q < len(betas) {
+        if !pa_str_mem(&seen, betas[q]) {
+            seen.push(betas[q]);
+            if !first { out = str_cat(out, pa_s(",")); };
+            out = str_cat(out, betas[q]);
+            first = false;
+        };
+        q = q + 1;
+    }
+    return out;
+}
+
+fn pa_msg_has_system_tool_block(messages: &Vec<Json>) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(messages) && !found {
+        match messages[i] {
+            Json::Obj(fields) => {
+                if pa_role_is(&fields, pa_s("system")) {
+                    let content: Option<Json> = pa_assoc(&fields, pa_s("content"));
+                    match content {
+                        Some(inner) => {
+                            match inner {
+                                Json::Arr(blocks) => {
+                                    let j: i64 = 0;
+                                    while j < len(blocks) && !found {
+                                        match blocks[j] {
+                                            Json::Obj(bfields) => {
+                                                let t: Option<Str> = pa_string_field(pa_s("type"), &blocks[j]);
+                                                match t {
+                                                    Some(v) => {
+                                                        if pa_eq(v, pa_s("tool_addition")) || pa_eq(v, pa_s("tool_removal")) {
+                                                            found = true;
+                                                        };
+                                                    },
+                                                    None => { },
+                                                }
+                                            },
+                                            _ => { },
+                                        }
+                                        j = j + 1;
+                                    }
+                                },
+                                _ => { },
+                            }
+                        },
+                        None => { },
+                    }
+                };
+            },
+            _ => { },
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pa_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        if pa_byte(s, i) == sep {
+            out.push(pa_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(pa_sub(s, start, pa_len(s) - start));
+    return out;
+}
+
+// ---------- body ----------
+
+fn pa_supports_native(core: &PaReqCore, cfga: &PaReqCfgA) -> bool {
+    match cfga.updates.system_updates {
+        Some(v) => { return v; },
+        None => {
+            let model: Str = pa_lowercase(core.model);
+            if pa_contains(model, pa_s("claude-opus-4-8")) { return true; };
+            if pa_contains(model, pa_s("claude-opus-4.8")) { return true; };
+            if pa_contains(model, pa_s("claude-5")) { return true; };
+            if pa_contains(model, pa_s("-5-")) { return true; };
+            if pa_contains(model, pa_s("opus-5")) { return true; };
+            if pa_contains(model, pa_s("sonnet-5")) { return true; };
+            if pa_contains(model, pa_s("haiku-5")) { return true; };
+            if pa_contains(model, pa_s("fable-5")) { return true; };
+            return false;
+        },
+    }
+    return false;
+}
+
+fn pa_role_of(json: &Json) -> Option<Json> {
+    return pa_field(pa_s("role"), json);
+}
+
+fn pa_role_eq(json: &Json, role: Str) -> bool {
+    let r: Option<Json> = pa_role_of(json);
+    match r {
+        Some(inner) => {
+            match inner {
+                Json::Text(v) => { return pa_eq(v, role); },
+                _ => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pa_accepts_native(out: &Vec<Json>) -> bool {
+    let i: i64 = len(out) - 1;
+    let found: i64 = 0 - 1;
+    let done: bool = false;
+    while !done {
+        if i < 0 {
+            done = true;
+        } else {
+            match out[i] {
+                Json::Obj(fields) => {
+                    if !pa_role_eq(&out[i], pa_s("system")) {
+                        found = i;
+                        done = true;
+                    } else {
+                        i = i - 1;
+                    };
+                },
+                _ => { i = i - 1; },
+            }
+        };
+    }
+    if found < 0 { return false; };
+    if pa_role_eq(&out[found], pa_s("user")) { return true; };
+    if pa_role_eq(&out[found], pa_s("assistant")) {
+        let content: Option<Json> = pa_field(pa_s("content"), &out[found]);
+        match content {
+            Some(inner) => {
+                match inner {
+                    Json::Arr(blocks) => {
+                        if len(blocks) == 0 { return false; };
+                        let last: Json = blocks[len(blocks) - 1];
+                        match last {
+                            Json::Obj(bfields) => {
+                                let t: Option<Str> = pa_string_field(pa_s("type"), &last);
+                                match t {
+                                    Some(v) => { return pa_eq(v, pa_s("server_tool_use")); },
+                                    None => { return false; },
+                                }
+                            },
+                            _ => { return false; },
+                        }
+                    },
+                    _ => { return false; },
+                }
+            },
+            None => { return false; },
+        }
+    };
+    return false;
+}
+
+fn pa_append_wrapped(out: &Vec<Json>, text: Str) {
+    let block: Json = Json::Null;
+    pa_text_block_into(&block, pa_wrap_system_update(text));
+    let n: i64 = len(out);
+    if n > 0 && pa_role_eq(&out[n - 1], pa_s("user")) {
+        let content: Vec<Json> = Vec::new();
+        let existing: Option<Json> = pa_field(pa_s("content"), &out[n - 1]);
+        match existing {
+            Some(inner) => {
+                match inner {
+                    Json::Arr(blocks) => {
+                        let i: i64 = 0;
+                        while i < len(blocks) {
+                            content.push(tn_json_clone(&blocks[i]));
+                            i = i + 1;
+                        }
+                    },
+                    _ => { },
+                }
+            },
+            None => { },
+        }
+        content.push(tn_json_clone(&block));
+        pa_role_content_into(&out[n - 1], pa_s("user"), &content);
+    } else {
+        let blocks: Vec<Json> = Vec::new();
+        blocks.push(tn_json_clone(&block));
+        let wrapped: Json = Json::Null;
+        pa_role_content_into(&wrapped, pa_s("user"), &blocks);
+        out.push(tn_json_clone(&wrapped));
+    };
+}
+
+struct PaHeld {
+    kind: i64,
+    text: Str,
+    add: Vec<PaTool>,
+    remove: Vec<Str>,
+    update_text: Option<Str>,
+}
+
+struct PaBodyState {
+    out: Vec<Json>,
+    held: Vec<PaHeld>,
+    supports_native: bool,
+    provider: Str,
+}
+
+fn pa_held_push_store(state: &PaBodyState, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, idx: i64) {
+    state.held.push(PaHeld {
+        kind: 0,
+        text: pa_s(""),
+        add: pa_empty_tools(),
+        remove: pa_empty_strs(),
+        update_text: None,
+    });
+    let n: i64 = len(state.held) - 1;
+    state.held[n].kind = storea.kinds[idx];
+    state.held[n].text = storea.strs[idx * 4];
+    state.held[n].add = pa_tools_clone(&storeb.adds[idx]);
+    state.held[n].remove = pa_strs_clone(&storeb.removes[idx]);
+    state.held[n].update_text = storea.optstrs[idx * 4 + 2];
+}
+
+fn pa_held_copy_into(out: &PaHeld, held: &PaHeld) {
+    out.kind = held.kind;
+    out.text = held.text;
+    out.add = pa_tools_clone(&held.add);
+    out.remove = pa_strs_clone(&held.remove);
+    out.update_text = held.update_text;
+}
+
+fn pa_message_from_held_into(m: &PaMessage, held: &PaHeld) {
+    pa_message_empty_into(m, held.kind);
+    m.text = held.text;
+    m.rest.add = pa_tools_clone(&held.add);
+    m.rest.remove = pa_strs_clone(&held.remove);
+    m.rest.update_text = held.update_text;
+}
+
+fn pa_tools_clone(tools: &Vec<PaTool>) -> Vec<PaTool> {
+    let out: Vec<PaTool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        out.push(PaTool {
+            name: tools[i].name,
+            description: tools[i].description,
+            input_schema: tn_json_clone(&tools[i].input_schema),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_strs_clone(strs: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(strs) {
+        out.push(strs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_hosted_results_clone(results: &Vec<PaHostedResult>) -> Vec<PaHostedResult> {
+    let out: Vec<PaHostedResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(results) {
+        out.push(PaHostedResult {
+            id: results[i].id,
+            name: results[i].name,
+            payload: tn_json_clone(&results[i].payload),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_calls_clone(calls: &Vec<PaToolCall>) -> Vec<PaToolCall> {
+    let out: Vec<PaToolCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(calls) {
+        out.push(PaToolCall {
+            id: calls[i].id,
+            name: calls[i].name,
+            input: tn_json_clone(&calls[i].input),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_asset_clone(asset: &PaAsset) -> PaAsset {
+    return PaAsset {
+        kind: asset.kind,
+        data: asset.data,
+        url: asset.url,
+        provider: asset.provider,
+        id: asset.id,
+        declared_media_type: asset.declared_media_type,
+        expires_at: asset.expires_at,
+        media_type: asset.media_type,
+    };
+}
+
+fn pa_parts_clone2(parts: &Vec<PaPart>) -> Vec<PaPart> {
+    let out: Vec<PaPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].kind == 0 {
+            out.push(pa_part_text(parts[i].text));
+        } else {
+            let asset: PaAsset = pa_part_asset(&parts[i]);
+            out.push(pa_part_media(pa_asset_clone(&asset), parts[i].filename));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_release_one_into(out: &PaJsonOut, state: &PaBodyState, held: &PaHeld) {
+    if state.supports_native && pa_accepts_native(&state.out) {
+        let m: PaMessage = PaMessage {
+            kind: 0,
+            text: pa_s(""),
+            parts: pa_empty_parts(),
+            thinking: None,
+            signature: None,
+            tool_calls: pa_empty_calls(),
+            id: pa_s(""),
+            content: pa_s(""),
+            is_error: false,
+            rest: pa_message_rest_empty(),
+        };
+        pa_message_from_held_into(&m, held);
+        pa_lower_message_into(out, state.provider, &m);
+        if out.ok {
+            state.out.push(tn_json_clone(&out.value));
+            out.value = Json::Null;
+        };
+        return;
+    };
+    if held.kind == 0 {
+        pa_append_wrapped(&state.out, held.text);
+    } else if held.kind == 1 {
+        match held.update_text {
+            Some(text) => { pa_append_wrapped(&state.out, text); },
+            None => { },
+        }
+    };
+    out.ok = true;
+    out.value = Json::Null;
+    out.raised = pa_s("");
+}
+
+fn pa_release_held_into(out: &PaJsonOut, state: &PaBodyState) {
+    let pending: Vec<PaHeld> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.held) {
+        pending.push(PaHeld {
+            kind: 0,
+            text: pa_s(""),
+            add: pa_empty_tools(),
+            remove: pa_empty_strs(),
+            update_text: None,
+        });
+        pa_held_copy_into(&pending[len(pending) - 1], &state.held[i]);
+        i = i + 1;
+    }
+    state.held = Vec::new();
+    let j: i64 = 0;
+    let has_failed: bool = false;
+    while j < len(pending) && !has_failed {
+        if pending[j].kind == 0 || pending[j].kind == 1 {
+            let released: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+            pa_release_one_into(&released, state, &pending[j]);
+            if !released.ok {
+                pa_out_copy(out, &released);
+                has_failed = true;
+            };
+        };
+        j = j + 1;
+    }
+    if has_failed { return; };
+    out.ok = true;
+    out.value = Json::Null;
+    out.raised = pa_s("");
+}
+
+fn pa_is_held(message: &PaMessage) -> bool {
+    return message.kind == 0 || message.kind == 1;
+}
+
+fn pa_is_assistant_family(message: &PaMessage) -> bool {
+    return message.kind == 4 || message.kind == 7 || message.kind == 8 || message.kind == 9;
+}
+
+fn pa_lower_cached_dispatch(out: &PaJsonOut, provider: Str, markers: &PaMarkers, index: i64, message: &PaMessage) {
+    let empty: Vec<Option<Json>> = Vec::new();
+    if index >= 0 && index < len(markers.messages) {
+        pa_lower_message_cached_into(out, provider, &markers.messages[index], message);
+    } else {
+        pa_lower_message_cached_into(out, provider, &empty, message);
+    };
+}
+
+fn pa_body_messages_step(out: &PaJsonOut, state: &PaBodyState, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, markers: &PaMarkers, index: i64) -> bool {
+    if pa_kind_is_held(storea.kinds[index]) {
+        pa_held_push_store(state, storea, storeb, index);
+        return false;
+    };
+    if pa_kind_is_assistant_family(storea.kinds[index]) {
+        let released: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_release_held_into(&released, state);
+        if !released.ok {
+            pa_out_copy(out, &released);
+            return true;
+        };
+    };
+    let lowered: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    let view: PaMessage = PaMessage {
+        kind: 0,
+        text: pa_s(""),
+        parts: pa_empty_parts(),
+        thinking: None,
+        signature: None,
+        tool_calls: pa_empty_calls(),
+        id: pa_s(""),
+        content: pa_s(""),
+        is_error: false,
+        rest: pa_message_rest_empty(),
+    };
+    pa_message_view_into(&view, storea, storeb, storec, index);
+    pa_lower_cached_dispatch(&lowered, core.provider, markers, index, &view);
+    if lowered.ok {
+        state.out.push(tn_json_clone(&lowered.value));
+        return false;
+    };
+    pa_out_copy(out, &lowered);
+    return true;
+}
+
+fn pa_body_messages_into(out: &PaJsonOut, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, cfga: &PaReqCfgA, markers: &PaMarkers) {
+    let state: PaBodyState = PaBodyState {
+        out: Vec::new(),
+        held: Vec::new(),
+        supports_native: pa_supports_native(core, cfga),
+        provider: core.provider,
+    };
+    let index: i64 = 0;
+    let has_failed: bool = false;
+    while index < len(storea.kinds) && !has_failed {
+        has_failed = pa_body_messages_step(out, &state, core, storea, storeb, storec, markers, index);
+        index = index + 1;
+    }
+    if has_failed { return; };
+    let released: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    pa_release_held_into(&released, &state);
+    if !released.ok {
+        pa_out_copy(out, &released);
+        return;
+    };
+    out.ok = true;
+    pa_arr_into(&out.value, &state.out);
+    out.raised = pa_s("");
+}
+
+fn pa_cm_edit_into(out: &PaJsonOut, edit: &Json) {
+    let edit_type: Option<Str> = pa_string_field(pa_s("type"), edit);
+    let type_ok: bool = false;
+    match edit_type {
+        Some(t) => { type_ok = pa_eq(t, pa_s("compact_20260112")); },
+        None => { },
+    }
+    if !type_ok {
+        pa_out_raised(out, pa_s("Anthropic contextManagement edit type must be compact_20260112"));
+        return;
+    };
+    let trigger: Option<Json> = pa_field(pa_s("trigger"), edit);
+    match trigger {
+        Some(tr) => {
+            let tr_type: Option<Str> = pa_string_field(pa_s("type"), &tr);
+            let tr_ok: bool = false;
+            match tr_type {
+                Some(t) => { tr_ok = pa_eq(t, pa_s("input_tokens")); },
+                None => { },
+            }
+            if !tr_ok {
+                pa_out_raised(out, pa_s("Anthropic contextManagement trigger type must be input_tokens"));
+                return;
+            };
+            let value: Option<i64> = pa_int_field(pa_s("value"), &tr);
+            let value_ok: bool = false;
+            match value {
+                Some(v) => { value_ok = v >= 50000; },
+                None => { },
+            }
+            if !value_ok {
+                pa_out_raised(out, pa_s("Anthropic contextManagement trigger value must be at least 50000"));
+                return;
+            };
+        },
+        None => { },
+    }
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_str(&fields, pa_s("type"), pa_s("compact_20260112"));
+    pa_opt_field_into(&fields, pa_s("trigger"), pa_field(pa_s("trigger"), edit));
+    let pause: Option<Json> = pa_field(pa_s("pauseAfterCompaction"), edit);
+    let pause_value: Option<Json> = pause;
+    match pause {
+        Some(v) => { },
+        None => { pause_value = pa_field(pa_s("pause_after_compaction"), edit); },
+    }
+    pa_opt_field_into(&fields, pa_s("pause_after_compaction"), pause_value);
+    pa_opt_field_into(&fields, pa_s("instructions"), pa_field(pa_s("instructions"), edit));
+    out.ok = true;
+    pa_obj_into(&out.value, &fields);
+    out.raised = pa_s("");
+}
+
+fn pa_context_management_into(out: &PaJsonOut, management: &Json) {
+    let edits_field: Option<Json> = pa_field(pa_s("edits"), management);
+    let edits: Vec<Json> = Vec::new();
+    let has_edits: bool = false;
+    match edits_field {
+        Some(inner) => {
+            match inner {
+                Json::Arr(items) => {
+                    edits = items;
+                    has_edits = true;
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    if !has_edits {
+        pa_out_raised(out, pa_s("Anthropic contextManagement requires edits"));
+        return;
+    };
+    let out_edits: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    let has_failed: bool = false;
+    while i < len(edits) && !has_failed {
+        let edit_out: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+        pa_cm_edit_into(&edit_out, &edits[i]);
+        if edit_out.ok {
+            out_edits.push(tn_json_clone(&edit_out.value));
+        } else {
+            pa_out_copy(out, &edit_out);
+            has_failed = true;
+        };
+        i = i + 1;
+    }
+    if has_failed { return; };
+    let arr: Json = Json::Null;
+    pa_arr_into(&arr, &out_edits);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_json(&fields, pa_s("edits"), &arr);
+    out.ok = true;
+    pa_obj_into(&out.value, &fields);
+    out.raised = pa_s("");
+}
+
+fn pa_body_into_a(out: &PaJsonOut, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, cfga: &PaReqCfgA, markers: &PaMarkers, fields: &Vec<JsonField>) {
+    pa_push_str(fields, pa_s("model"), core.model);
+    let system_parts: Vec<Str> = pa_non_empty_system(core);
+    if len(system_parts) > 0 {
+        let blocks: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(system_parts) {
+            let block: Json = Json::Null;
+            pa_text_block_into(&block, system_parts[i]);
+            let marked: Json = Json::Null;
+            pa_with_marker_into(&marked, &markers.system, i, &block);
+            blocks.push(tn_json_clone(&marked));
+            i = i + 1;
+        }
+        let arr: Json = Json::Null;
+        pa_arr_into(&arr, &blocks);
+        pa_push_json(fields, pa_s("system"), &arr);
+    };
+    let messages_out: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+    pa_body_messages_into(&messages_out, core, storea, storeb, storec, cfga, markers);
+    if !messages_out.ok {
+        pa_out_copy(out, &messages_out);
+        return;
+    };
+    pa_push_json(fields, pa_s("messages"), &messages_out.value);
+    if len(core.tools) > 0 {
+        let tool_jsons: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(core.tools) {
+            let tfields: Vec<JsonField> = Vec::new();
+            pa_push_str(&tfields, pa_s("name"), core.tools[i].name);
+            pa_push_str(&tfields, pa_s("description"), core.tools[i].description);
+            pa_push_json(&tfields, pa_s("input_schema"), &core.tools[i].input_schema);
+            pa_marker_push_into(&tfields, &markers.tools, i);
+            let tool_obj: Json = Json::Null;
+            pa_obj_into(&tool_obj, &tfields);
+            tool_jsons.push(tn_json_clone(&tool_obj));
+            i = i + 1;
+        }
+        let arr: Json = Json::Null;
+        pa_arr_into(&arr, &tool_jsons);
+        pa_push_json(fields, pa_s("tools"), &arr);
+    };
+    out.ok = true;
+    out.raised = pa_s("");
+}
+
+fn pa_body_into_b(out: &PaJsonOut, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, cfga: &PaReqCfgA, thinking_cfg: &PaThinkingCfg, fields: &Vec<JsonField>, max_tokens: i64) {
+    let adds_tools: bool = false;
+    let ai: i64 = 0;
+    while ai < len(storea.kinds) && !adds_tools {
+        if storea.kinds[ai] == 1 && len(storeb.adds[ai]) > 0 {
+            adds_tools = true;
+        };
+        ai = ai + 1;
+    }
+    let skip_choice: bool = false;
+    if len(core.tools) == 0 && !adds_tools { skip_choice = true; };
+    match core.tool_choice {
+        Some(choice) => {
+            if !skip_choice {
+                match choice {
+                    PaToolChoice::Auto => {
+                        let cfields: Vec<JsonField> = Vec::new();
+                        pa_push_str(&cfields, pa_s("type"), pa_s("auto"));
+                        let choice_obj: Json = Json::Null;
+                        pa_obj_into(&choice_obj, &cfields);
+                        pa_push_json(fields, pa_s("tool_choice"), &choice_obj);
+                    },
+                    PaToolChoice::Any => {
+                        let cfields: Vec<JsonField> = Vec::new();
+                        pa_push_str(&cfields, pa_s("type"), pa_s("any"));
+                        let choice_obj: Json = Json::Null;
+                        pa_obj_into(&choice_obj, &cfields);
+                        pa_push_json(fields, pa_s("tool_choice"), &choice_obj);
+                    },
+                    PaToolChoice::NoneChoice => {
+                        let cfields: Vec<JsonField> = Vec::new();
+                        pa_push_str(&cfields, pa_s("type"), pa_s("none"));
+                        let choice_obj: Json = Json::Null;
+                        pa_obj_into(&choice_obj, &cfields);
+                        pa_push_json(fields, pa_s("tool_choice"), &choice_obj);
+                    },
+                    PaToolChoice::Tool(name) => {
+                        let cfields: Vec<JsonField> = Vec::new();
+                        pa_push_str(&cfields, pa_s("type"), pa_s("tool"));
+                        pa_push_str(&cfields, pa_s("name"), name);
+                        let choice_obj: Json = Json::Null;
+                        pa_obj_into(&choice_obj, &cfields);
+                        pa_push_json(fields, pa_s("tool_choice"), &choice_obj);
+                    },
+                }
+            };
+        },
+        None => { },
+    }
+    pa_push_bool(fields, pa_s("stream"), true);
+    fields.push(JsonField { key: pa_s("max_tokens"), value: Json::Int(max_tokens) });
+    pa_opt_field_into(fields, pa_s("temperature"), pa_opt_float_json(cfga.sampling.temperature));
+    pa_opt_field_into(fields, pa_s("top_p"), pa_opt_float_json(cfga.sampling.top_p));
+    pa_opt_field_into(fields, pa_s("top_k"), pa_opt_int_json(cfga.sampling.top_k));
+    let stops_json: Option<Json> = None;
+    match cfga.sampling.stop_sequences {
+        Some(stops) => {
+            let items: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(stops) {
+                items.push(Json::Text(stops[i]));
+                i = i + 1;
+            }
+            stops_json = Some(Json::Arr(items));
+        },
+        None => { },
+    }
+    pa_opt_field_into(fields, pa_s("stop_sequences"), stops_json);
+    let thinking: Json = Json::Null;
+    if pa_thinking_json_into(&thinking, thinking_cfg, core.model, max_tokens) {
+        pa_push_json(fields, pa_s("thinking"), &thinking);
+    };
+    match cfga.json_opts[0] {
+        Some(management) => {
+            let cm: PaJsonOut = PaJsonOut { ok: false, value: Json::Null, raised: pa_s("") };
+            pa_context_management_into(&cm, &management);
+            if !cm.ok {
+                pa_out_copy(out, &cm);
+                return;
+            };
+            pa_push_json(fields, pa_s("context_management"), &cm.value);
+        },
+        None => { },
+    }
+    out.ok = true;
+    out.raised = pa_s("");
+}
+
+fn pa_body_into_c(out: &PaJsonOut, cfga: &PaReqCfgA, cfgb: &PaReqCfgB, fields: &Vec<JsonField>) {
+    let has_effort: bool = false;
+    match cfgb.str_opts[1] {
+        Some(e) => { has_effort = true; },
+        None => { },
+    }
+    let has_format: bool = false;
+    match cfga.json_opts[4] {
+        Some(f) => { has_format = true; },
+        None => { },
+    }
+    if has_effort || has_format {
+        let cfg: Vec<JsonField> = Vec::new();
+        pa_opt_field_into(&cfg, pa_s("effort"), pa_opt_str_json(cfgb.str_opts[1]));
+        match cfga.json_opts[4] {
+            Some(f) => { pa_push_json(&cfg, pa_s("format"), &f); },
+            None => { },
+        }
+        let cfg_obj: Json = Json::Null;
+        pa_obj_into(&cfg_obj, &cfg);
+        pa_push_json(fields, pa_s("output_config"), &cfg_obj);
+    };
+    pa_opt_field_into(fields, pa_s("cache_control"), pa_opt_json_clone(&cfga.json_opts[3]));
+    pa_opt_field_into(fields, pa_s("container"), pa_opt_json_clone(&cfga.json_opts[2]));
+    pa_opt_field_into(fields, pa_s("inference_geo"), pa_opt_str_json(cfgb.str_opts[3]));
+    pa_opt_field_into(fields, pa_s("metadata"), pa_opt_json_clone(&cfga.json_opts[1]));
+    pa_opt_field_into(fields, pa_s("service_tier"), pa_opt_str_json(cfgb.str_opts[0]));
+    pa_opt_field_into(fields, pa_s("speed"), pa_opt_str_json(cfgb.str_opts[2]));
+    out.ok = true;
+    pa_obj_into(&out.value, fields);
+    out.raised = pa_s("");
+}
+
+fn pa_body_into(out: &PaJsonOut, core: &PaReqCore, storea: &PaMsgStoreA, storeb: &PaMsgStoreB, storec: &PaMsgStoreC, cfga: &PaReqCfgA, thinking_cfg: &PaThinkingCfg, cfgb: &PaReqCfgB) {
+    let max_tokens: i64 = pa_default_max_tokens();
+    match cfga.sampling.max_tokens {
+        Some(v) => { max_tokens = v; },
+        None => { },
+    }
+    let markers: PaMarkers = PaMarkers { tools: Vec::new(), system: Vec::new(), messages: Vec::new() };
+    pa_cache_markers_into(&markers, core, storea, storeb, storec, cfgb);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_body_into_a(out, core, storea, storeb, storec, cfga, &markers, &fields);
+    if !out.ok { return; };
+    pa_body_into_b(out, core, storea, storeb, cfga, thinking_cfg, &fields, max_tokens);
+    if !out.ok { return; };
+    pa_body_into_c(out, cfga, cfgb, &fields);
+}
+
+fn pa_opt_float_json(v: Option<u64>) -> Option<Json> {
+    match v {
+        Some(bits) => { return Some(Json::Float(bits)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_opt_int_json(v: Option<i64>) -> Option<Json> {
+    match v {
+        Some(i) => { return Some(Json::Int(i)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_opt_str_json(v: Option<Str>) -> Option<Json> {
+    match v {
+        Some(s) => { return Some(Json::Text(s)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_opt_json_clone(v: &Option<Json>) -> Option<Json> {
+    match v {
+        Some(j) => { return Some(tn_json_clone(&j)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+// ---------- finish / usage mapping ----------
+
+fn pa_map_finish_reason(reason: Option<Str>) -> TnFinishReason {
+    match reason {
+        Some(r) => {
+            if pa_eq(r, pa_s("end_turn")) || pa_eq(r, pa_s("stop_sequence")) || pa_eq(r, pa_s("pause_turn")) {
+                return TnFinishReason::Stop;
+            };
+            if pa_eq(r, pa_s("max_tokens")) || pa_eq(r, pa_s("model_context_window_exceeded")) {
+                return TnFinishReason::Length;
+            };
+            if pa_eq(r, pa_s("tool_use")) { return TnFinishReason::ToolCalls; };
+            if pa_eq(r, pa_s("refusal")) { return TnFinishReason::ContentFilter; };
+            return TnFinishReason::Unknown;
+        },
+        None => { return TnFinishReason::Unknown; },
+    }
+    return TnFinishReason::Unknown;
+}
+
+fn pa_usage_sum(iterations: &Vec<Json>, name: Str) -> Option<u64> {
+    let values: Vec<Option<u64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(iterations) {
+        values.push(pa_float_field(name, &iterations[i]));
+        i = i + 1;
+    }
+    return pa_sum_tokens(values);
+}
+
+fn pa_map_usage(usage_opt: &Option<Json>) -> Option<TnUsage> {
+    match usage_opt {
+        Some(usage) => {
+            let iterations: Vec<Json> = Vec::new();
+            let has_iterations: bool = false;
+            let iter_field: Option<Json> = pa_field(pa_s("iterations"), &usage);
+            match iter_field {
+                Some(inner) => {
+                    match inner {
+                        Json::Arr(items) => {
+                            if len(items) > 0 {
+                                iterations = items;
+                                has_iterations = true;
+                            };
+                        },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+            if !has_iterations {
+                iterations.push(tn_json_clone(&usage));
+            };
+            let non_cached: Option<u64> = pa_usage_sum(&iterations, pa_s("input_tokens"));
+            let cache_read: Option<u64> = pa_usage_sum(&iterations, pa_s("cache_read_input_tokens"));
+            let cache_write: Option<u64> = pa_usage_sum(&iterations, pa_s("cache_creation_input_tokens"));
+            let input_parts: Vec<Option<u64>> = Vec::new();
+            input_parts.push(non_cached);
+            input_parts.push(cache_read);
+            input_parts.push(cache_write);
+            let input: Option<u64> = pa_sum_tokens(input_parts);
+            let output: Option<u64> = pa_usage_sum(&iterations, pa_s("output_tokens"));
+            let reasoning_values: Vec<Option<u64>> = Vec::new();
+            let i: i64 = 0;
+            while i < len(iterations) {
+                let details: Option<Json> = pa_field(pa_s("output_tokens_details"), &iterations[i]);
+                match details {
+                    Some(d) => {
+                        reasoning_values.push(pa_float_field(pa_s("thinking_tokens"), &d));
+                    },
+                    None => {
+                        let none_token: Option<u64> = None;
+                        reasoning_values.push(none_token);
+                    },
+                }
+                i = i + 1;
+            }
+            let reasoning: Option<u64> = pa_sum_tokens(reasoning_values);
+            let copilot: Option<u64> = None;
+            let copilot_usage: Option<Json> = pa_field(pa_s("copilot_usage"), &usage);
+            match copilot_usage {
+                Some(cu) => { copilot = pa_float_field(pa_s("total_nano_aiu"), &cu); },
+                None => { },
+            }
+            let billing: TnBilling = tn_reported_billing(pa_float_field(pa_s("cost"), &usage), copilot);
+            let context_tokens: Option<u64> = None;
+            let j: i64 = len(iterations) - 1;
+            let found_context: bool = false;
+            while j >= 0 && !found_context {
+                let t: Option<Str> = pa_string_field(pa_s("type"), &iterations[j]);
+                let is_message: bool = false;
+                match t {
+                    Some(v) => {
+                        is_message = pa_eq(v, pa_s("message")) || pa_eq(v, pa_s("fallback_message"));
+                    },
+                    None => { },
+                }
+                if is_message {
+                    let parts: Vec<Option<u64>> = Vec::new();
+                    parts.push(pa_float_field(pa_s("input_tokens"), &iterations[j]));
+                    parts.push(pa_float_field(pa_s("cache_read_input_tokens"), &iterations[j]));
+                    parts.push(pa_float_field(pa_s("cache_creation_input_tokens"), &iterations[j]));
+                    context_tokens = pa_sum_tokens(parts);
+                    found_context = true;
+                } else {
+                    j = j - 1;
+                };
+            }
+            let total_parts: Vec<Option<u64>> = Vec::new();
+            total_parts.push(input);
+            total_parts.push(output);
+            return Some(TnUsage {
+                context_tokens: context_tokens,
+                input_tokens: input,
+                output_tokens: output,
+                non_cached_input_tokens: non_cached,
+                cache_read_input_tokens: cache_read,
+                cache_write_input_tokens: cache_write,
+                reasoning_tokens: reasoning,
+                total_tokens: pa_sum_tokens(total_parts),
+                cost_usd: billing.amount,
+                cost_source: billing.source,
+            });
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pa_pick_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match b {
+        Some(v) => { return Some(v); },
+        None => { return a; },
+    }
+    return a;
+}
+
+fn pa_pick_str(a: Option<Str>, b: Option<Str>) -> Option<Str> {
+    match b {
+        Some(v) => { return Some(v); },
+        None => { return a; },
+    }
+    return a;
+}
+
+fn pa_merge_usage(left: &Option<TnUsage>, right: &Option<TnUsage>) -> Option<TnUsage> {
+    match left {
+        Some(l) => {
+            match right {
+                Some(r) => {
+                    let non_cached: Option<u64> = pa_pick_u64(l.non_cached_input_tokens, r.non_cached_input_tokens);
+                    let cache_read: Option<u64> = pa_pick_u64(l.cache_read_input_tokens, r.cache_read_input_tokens);
+                    let cache_write: Option<u64> = pa_pick_u64(l.cache_write_input_tokens, r.cache_write_input_tokens);
+                    let input_parts: Vec<Option<u64>> = Vec::new();
+                    input_parts.push(non_cached);
+                    input_parts.push(cache_read);
+                    input_parts.push(cache_write);
+                    let input: Option<u64> = pa_sum_tokens(input_parts);
+                    let output: Option<u64> = pa_pick_u64(l.output_tokens, r.output_tokens);
+                    let total_parts: Vec<Option<u64>> = Vec::new();
+                    total_parts.push(input);
+                    total_parts.push(output);
+                    return Some(TnUsage {
+                        context_tokens: pa_pick_u64(l.context_tokens, r.context_tokens),
+                        input_tokens: input,
+                        output_tokens: output,
+                        non_cached_input_tokens: non_cached,
+                        cache_read_input_tokens: cache_read,
+                        cache_write_input_tokens: cache_write,
+                        reasoning_tokens: pa_pick_u64(l.reasoning_tokens, r.reasoning_tokens),
+                        total_tokens: pa_sum_tokens(total_parts),
+                        cost_usd: pa_pick_u64(l.cost_usd, r.cost_usd),
+                        cost_source: pa_pick_str(l.cost_source, r.cost_source),
+                    });
+                },
+                None => { return Some(tn_clone_usage(&l)); },
+            }
+        },
+        None => {
+            match right {
+                Some(r) => { return Some(tn_clone_usage(&r)); },
+                None => { return None; },
+            }
+        },
+    }
+    return None;
+}
+
+// ---------- stream parser ----------
+
+enum PaBlockKind {
+    TextBlock,
+    ThinkingBlock,
+    ToolBlock,
+    CompactionBlock,
+    OtherBlock,
+}
+
+struct PaToolState {
+    id: Str,
+    name: Str,
+    provider_executed: bool,
+    input: Str,
+}
+
+struct PaBlockEntry {
+    index: i64,
+    kind: PaBlockKind,
+}
+
+struct PaToolEntryP {
+    index: i64,
+    tool: PaToolState,
+}
+
+struct PaSigEntry {
+    index: i64,
+    signature: Str,
+    appended: bool,
+}
+
+struct PaCompEntry {
+    index: i64,
+    content: Option<Str>,
+}
+
+struct PaParser {
+    metadata_key: Str,
+    include_raw: bool,
+    compactions: Vec<PaCompEntry>,
+    blocks: Vec<PaBlockEntry>,
+    tools: Vec<PaToolEntryP>,
+    signatures: Vec<PaSigEntry>,
+    usage: Option<TnUsage>,
+    pending_finish: Option<TnFinishDetails>,
+    finished: bool,
+    state: TnState,
+}
+
+fn pa_create_parser(metadata_key: Str, include_raw: bool) -> PaParser {
+    return PaParser {
+        metadata_key: metadata_key,
+        include_raw: include_raw,
+        compactions: Vec::new(),
+        blocks: Vec::new(),
+        tools: Vec::new(),
+        signatures: Vec::new(),
+        usage: None,
+        pending_finish: None,
+        finished: false,
+        state: tn_empty(),
+    };
+}
+
+fn pa_block_find(parser: &PaParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    let out: i64 = 0 - 1;
+    let done: bool = false;
+    while !done {
+        if i >= len(parser.blocks) {
+            done = true;
+        } else if parser.blocks[i].index == index {
+            out = i;
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_block_replace(parser: &PaParser, index: i64, kind: PaBlockKind) {
+    let at: i64 = pa_block_find(parser, index);
+    if at >= 0 {
+        parser.blocks[at] = PaBlockEntry { index: index, kind: kind };
+    } else {
+        parser.blocks.push(PaBlockEntry { index: index, kind: kind });
+    };
+}
+
+fn pa_block_remove(parser: &PaParser, index: i64) {
+    let at: i64 = pa_block_find(parser, index);
+    if at >= 0 {
+        let last: i64 = len(parser.blocks) - 1;
+        parser.blocks[at] = parser.blocks[last];
+        parser.blocks.pop().unwrap();
+    };
+}
+
+fn pa_block_mem(parser: &PaParser, index: i64) -> bool {
+    return pa_block_find(parser, index) >= 0;
+}
+
+fn pa_tool_find(parser: &PaParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    let out: i64 = 0 - 1;
+    let done: bool = false;
+    while !done {
+        if i >= len(parser.tools) {
+            done = true;
+        } else if parser.tools[i].index == index {
+            out = i;
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_tool_replace(parser: &PaParser, index: i64, tool: PaToolState) {
+    let at: i64 = pa_tool_find(parser, index);
+    if at >= 0 {
+        parser.tools[at] = PaToolEntryP { index: index, tool: tool };
+    } else {
+        parser.tools.push(PaToolEntryP { index: index, tool: tool });
+    };
+}
+
+fn pa_tool_remove(parser: &PaParser, index: i64) {
+    let at: i64 = pa_tool_find(parser, index);
+    if at >= 0 {
+        let last: i64 = len(parser.tools) - 1;
+        parser.tools[at] = parser.tools[last];
+        parser.tools.pop().unwrap();
+    };
+}
+
+fn pa_sig_find(parser: &PaParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    let out: i64 = 0 - 1;
+    let done: bool = false;
+    while !done {
+        if i >= len(parser.signatures) {
+            done = true;
+        } else if parser.signatures[i].index == index {
+            out = i;
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_sig_replace(parser: &PaParser, index: i64, signature: Str, appended: bool) {
+    let at: i64 = pa_sig_find(parser, index);
+    if at >= 0 {
+        parser.signatures[at] = PaSigEntry { index: index, signature: signature, appended: appended };
+    } else {
+        parser.signatures.push(PaSigEntry { index: index, signature: signature, appended: appended });
+    };
+}
+
+fn pa_sig_remove(parser: &PaParser, index: i64) {
+    let at: i64 = pa_sig_find(parser, index);
+    if at >= 0 {
+        let last: i64 = len(parser.signatures) - 1;
+        parser.signatures[at] = parser.signatures[last];
+        parser.signatures.pop().unwrap();
+    };
+}
+
+fn pa_comp_find(parser: &PaParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    let out: i64 = 0 - 1;
+    let done: bool = false;
+    while !done {
+        if i >= len(parser.compactions) {
+            done = true;
+        } else if parser.compactions[i].index == index {
+            out = i;
+            done = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn pa_comp_replace(parser: &PaParser, index: i64, content: Option<Str>) {
+    let at: i64 = pa_comp_find(parser, index);
+    if at >= 0 {
+        parser.compactions[at] = PaCompEntry { index: index, content: content };
+    } else {
+        parser.compactions.push(PaCompEntry { index: index, content: content });
+    };
+}
+
+fn pa_comp_remove(parser: &PaParser, index: i64) {
+    let at: i64 = pa_comp_find(parser, index);
+    if at >= 0 {
+        let last: i64 = len(parser.compactions) - 1;
+        parser.compactions[at] = parser.compactions[last];
+        parser.compactions.pop().unwrap();
+    };
+}
+
+fn pa_native_signature(parser: &PaParser, signature: Str) -> i64 {
+    let inner: Vec<JsonField> = Vec::new();
+    pa_push_str(&inner, pa_s("signature"), signature);
+    let inner_obj: Json = Json::Null;
+    pa_obj_into(&inner_obj, &inner);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_json(&fields, parser.metadata_key, &inner_obj);
+    return tn_store_fields(&parser.state, Some(fields));
+}
+
+fn pa_native_redacted(parser: &PaParser, data: Str) -> i64 {
+    let inner: Vec<JsonField> = Vec::new();
+    pa_push_str(&inner, pa_s("redactedData"), data);
+    let inner_obj: Json = Json::Null;
+    pa_obj_into(&inner_obj, &inner);
+    let fields: Vec<JsonField> = Vec::new();
+    pa_push_json(&fields, parser.metadata_key, &inner_obj);
+    return tn_store_fields(&parser.state, Some(fields));
+}
+
+struct PaStepResult {
+    is_error: bool,
+    error: PaError,
+    events: Vec<TnEvent>,
+}
+
+fn pa_step_reset(out: &PaStepResult) {
+    out.is_error = false;
+    out.error = pa_framing_error(pa_s(""));
+    out.events = Vec::new();
+}
+
+fn pa_step_fail(out: &PaStepResult, error: PaError) {
+    out.is_error = true;
+    out.error = error;
+    out.events = Vec::new();
+}
+
+fn pa_step_fail_copy(out: &PaStepResult, other: &PaStepResult) {
+    out.is_error = other.is_error;
+    out.error = other.error;
+    out.events = Vec::new();
+}
+
+fn pa_unknown_error(message: Str) -> PaError {
+    return PaError {
+        message: message,
+        problem: pa_s("unknown"),
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: None,
+        http: None,
+        cause: None,
+    };
+}
+
+fn pa_error_of_event(raw: Option<Str>, json: &Json) -> PaError {
+    let error_json: Json = Json::Obj(Vec::new());
+    let error_field: Option<Json> = pa_field(pa_s("error"), json);
+    match error_field {
+        Some(e) => { error_json = tn_json_clone(&e); },
+        None => { },
+    }
+    let malformed: bool = false;
+    let message_field: Option<Json> = pa_field(pa_s("message"), &error_json);
+    match message_field {
+        Some(inner) => {
+            match inner {
+                Json::Text(s) => { },
+                _ => { malformed = true; },
+            }
+        },
+        None => { },
+    }
+    if malformed {
+        return PaError {
+            message: pa_s("Invalid anthropic/messages stream event"),
+            problem: pa_s("invalid-output"),
+            status: None,
+            code: None,
+            retry_after_ms: None,
+            body: raw,
+            http: None,
+            cause: Some(pa_s("error.message: expected string")),
+        };
+    };
+    let type_: Option<Str> = pa_non_empty(pa_string_field(pa_s("type"), &error_json));
+    let message: Option<Str> = pa_non_empty(pa_string_field(pa_s("message"), &error_json));
+    let text: Str = pa_s("Anthropic Messages stream error");
+    match type_ {
+        Some(t) => {
+            match message {
+                Some(m) => { text = pa_cat3(t, pa_s(": "), m); },
+                None => { text = t; },
+            }
+        },
+        None => {
+            match message {
+                Some(m) => { text = m; },
+                None => { },
+            }
+        },
+    }
+    let raw_body: Str = pa_json_to_string(json);
+    match raw {
+        Some(r) => { raw_body = r; },
+        None => { },
+    }
+    return pa_classify(text, type_, Some(raw_body));
+}
+
+fn pa_non_empty(v: Option<Str>) -> Option<Str> {
+    match v {
+        Some(s) => {
+            if pa_eq(s, pa_s("")) { return None; };
+            return Some(s);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Event push helpers (one TnEvent push each, fn budget).
+fn pa_push_tool_input_end(events: &Vec<TnEvent>, tool: &PaToolState) {
+    events.push(TnEvent::ToolInputEnd(TnToolInputEnd {
+        id: tool.id,
+        name: tool.name,
+        namespace: None,
+        native: 0 - 1,
+    }));
+}
+
+fn pa_push_tool_call(events: &Vec<TnEvent>, parser: &PaParser, tool: &PaToolState, parsed: &StJsonOpt) {
+    let input_idx: i64 = tn_store_json(&parser.state, tn_json_clone(&parsed.value));
+    let provider_executed: Option<bool> = None;
+    if tool.provider_executed { provider_executed = Some(true); };
+    events.push(TnEvent::ToolCall(TnToolCall {
+        id: tool.id,
+        name: tool.name,
+        namespace: None,
+        input: input_idx,
+        provider_executed: provider_executed,
+        native: 0 - 1,
+    }));
+}
+
+fn pa_push_tool_input_error(events: &Vec<TnEvent>, tool: &PaToolState) {
+    events.push(TnEvent::ToolInputError(TnToolInputError {
+        id: tool.id,
+        name: tool.name,
+        namespace: None,
+        raw: tool.input,
+    }));
+}
+
+fn pa_finish_tool_events_into(events: &Vec<TnEvent>, parser: &PaParser, tool: &PaToolState) {
+    pa_push_tool_input_end(events, tool);
+    let parsed: StJsonOpt = StJsonOpt { has: false, value: Json::Null };
+    if pa_eq(pa_trim(tool.input), pa_s("")) {
+        parsed = StJsonOpt { has: true, value: Json::Obj(Vec::new()) };
+    } else {
+        parsed = st_json_parse_opt(tool.input);
+    };
+    if parsed.has {
+        pa_push_tool_call(events, parser, tool, &parsed);
+    } else {
+        pa_push_tool_input_error(events, tool);
+    };
+}
+
+fn pa_index_of(json: &Json) -> i64 {
+    let v: Option<i64> = pa_int_field(pa_s("index"), json);
+    match v {
+        Some(i) => { return i; },
+        None => { return 0; },
+    }
+    return 0;
+}
+
+fn pa_push_reasoning_start(events: &Vec<TnEvent>, id: Str, native: i64) {
+    events.push(TnEvent::ReasoningStart(TnIdNative { id: id, native: native }));
+}
+
+fn pa_push_reasoning_delta(events: &Vec<TnEvent>, id: Str, text: Str, native: i64) {
+    events.push(TnEvent::ReasoningDelta(TnIdTextNative { id: id, text: text, native: native }));
+}
+
+fn pa_push_text_start(events: &Vec<TnEvent>, id: Str) {
+    events.push(TnEvent::TextStart(TnIdNative { id: id, native: 0 - 1 }));
+}
+
+fn pa_push_text_delta(events: &Vec<TnEvent>, id: Str, text: Str) {
+    events.push(TnEvent::TextDelta(TnIdTextNative { id: id, text: text, native: 0 - 1 }));
+}
+
+fn pa_push_tool_input_start(events: &Vec<TnEvent>, id: Str, name: Str, provider_executed: bool) {
+    let pe: Option<bool> = None;
+    if provider_executed { pe = Some(true); };
+    events.push(TnEvent::ToolInputStart(TnToolInputStart {
+        id: id,
+        name: name,
+        namespace: None,
+        provider_executed: pe,
+        native: 0 - 1,
+    }));
+}
+
+fn pa_step_block_start_into(out: &PaStepResult, parser: &PaParser, json: &Json) {
+    let index: i64 = pa_index_of(json);
+    let block: Json = Json::Obj(Vec::new());
+    let block_field: Option<Json> = pa_field(pa_s("content_block"), json);
+    match block_field {
+        Some(b) => { block = tn_json_clone(&b); },
+        None => { },
+    }
+    let block_type: Option<Str> = pa_string_field(pa_s("type"), &block);
+    match block_type {
+        Some(t) => {
+            if pa_eq(t, pa_s("tool_use")) || pa_eq(t, pa_s("server_tool_use")) {
+                pa_step_tool_start_into(out, parser, index, &block, t);
+                return;
+            };
+            if pa_eq(t, pa_s("text")) {
+                pa_step_text_start_into(out, parser, index, &block);
+                return;
+            };
+            if pa_eq(t, pa_s("thinking")) {
+                pa_step_thinking_start_into(out, parser, index, &block);
+                return;
+            };
+            if pa_eq(t, pa_s("compaction")) {
+                pa_block_replace(parser, index, PaBlockKind::CompactionBlock);
+                let content: Option<Str> = None;
+                let content_field: Option<Json> = pa_field(pa_s("content"), &block);
+                match content_field {
+                    Some(inner) => {
+                        match inner {
+                            Json::Text(s) => { content = Some(s); },
+                            _ => { },
+                        }
+                    },
+                    None => { },
+                }
+                pa_comp_replace(parser, index, content);
+                return;
+            };
+            if pa_eq(t, pa_s("redacted_thinking")) {
+                pa_block_replace(parser, index, PaBlockKind::ThinkingBlock);
+                let data: Str = pa_s("");
+                match pa_string_field(pa_s("data"), &block) {
+                    Some(d) => { data = d; },
+                    None => { },
+                }
+                pa_push_reasoning_start(&out.events, pa_cat3(pa_s("reasoning-"), tn_i64_to_str(index), pa_s("")), pa_native_redacted(parser, data));
+                return;
+            };
+            if pa_eq(t, pa_s("web_search_tool_result")) || pa_eq(t, pa_s("code_execution_tool_result")) || pa_eq(t, pa_s("web_fetch_tool_result")) {
+                pa_step_server_result_into(out, parser, &block, t);
+                return;
+            };
+        },
+        None => { },
+    }
+}
+
+fn pa_step_tool_start_into(out: &PaStepResult, parser: &PaParser, index: i64, block: &Json, block_type: Str) {
+    let id_opt: Option<Str> = pa_string_field(pa_s("id"), block);
+    match id_opt {
+        Some(id) => {
+            let name: Str = pa_s("");
+            match pa_string_field(pa_s("name"), block) {
+                Some(n) => { name = n; },
+                None => { },
+            }
+            let provider_executed: bool = pa_eq(block_type, pa_s("server_tool_use"));
+            let input: Str = pa_s("");
+            let input_field: Option<Json> = pa_field(pa_s("input"), block);
+            match input_field {
+                Some(inner) => {
+                    let inner_clone: Json = tn_json_clone(&inner);
+                    match inner {
+                        Json::Obj(fields) => {
+                            if len(fields) > 0 {
+                                let obj: Json = Json::Obj(fields);
+                                input = pa_json_to_string(&obj);
+                            };
+                        },
+                        _ => {
+                            input = pa_json_to_string(&inner_clone);
+                        },
+                    }
+                },
+                None => { },
+            }
+            pa_tool_replace(parser, index, PaToolState {
+                id: id,
+                name: name,
+                provider_executed: provider_executed,
+                input: input,
+            });
+            pa_block_replace(parser, index, PaBlockKind::ToolBlock);
+            pa_push_tool_input_start(&out.events, id, name, provider_executed);
+        },
+        None => {
+            pa_step_fail(out, pa_unknown_error(pa_cat3(
+                pa_s("Anthropic tool_use missing id at index "),
+                tn_i64_to_str(index),
+                pa_s(""),
+            )));
+        },
+    }
+}
+
+fn pa_step_text_start_into(out: &PaStepResult, parser: &PaParser, index: i64, block: &Json) {
+    pa_block_replace(parser, index, PaBlockKind::TextBlock);
+    let id: Str = pa_cat3(pa_s("text-"), tn_i64_to_str(index), pa_s(""));
+    let text: Str = pa_s("");
+    match pa_string_field(pa_s("text"), block) {
+        Some(t) => { text = t; },
+        None => { },
+    }
+    pa_push_text_start(&out.events, id);
+    if !pa_eq(text, pa_s("")) {
+        pa_push_text_delta(&out.events, id, text);
+    };
+}
+
+fn pa_step_thinking_start_into(out: &PaStepResult, parser: &PaParser, index: i64, block: &Json) {
+    pa_block_replace(parser, index, PaBlockKind::ThinkingBlock);
+    let id: Str = pa_cat3(pa_s("reasoning-"), tn_i64_to_str(index), pa_s(""));
+    let signature: Option<Str> = pa_string_field(pa_s("signature"), block);
+    let native: i64 = 0 - 1;
+    match signature {
+        Some(s) => {
+            pa_sig_replace(parser, index, s, false);
+            native = pa_native_signature(parser, s);
+        },
+        None => { },
+    }
+    let thinking: Str = pa_s("");
+    match pa_string_field(pa_s("thinking"), block) {
+        Some(t) => { thinking = t; },
+        None => { },
+    }
+    pa_push_reasoning_start(&out.events, id, native);
+    if !pa_eq(thinking, pa_s("")) {
+        pa_push_reasoning_delta(&out.events, id, thinking, native);
+    };
+}
+
+fn pa_push_tool_result(events: &Vec<TnEvent>, id: Str, name: Str, result_idx: i64, native_idx: i64) {
+    events.push(TnEvent::ToolResult(TnToolResult {
+        id: id,
+        name: name,
+        namespace: None,
+        result: result_idx,
+        provider_executed: Some(true),
+        native: native_idx,
+        metadata: 0 - 1,
+    }));
+}
+
+fn pa_step_server_result_into(out: &PaStepResult, parser: &PaParser, block: &Json, result_type: Str) {
+    let name: Str = pa_s("web_fetch");
+    if pa_eq(result_type, pa_s("web_search_tool_result")) { name = pa_s("web_search"); };
+    if pa_eq(result_type, pa_s("code_execution_tool_result")) { name = pa_s("code_execution"); };
+    let content: Json = Json::Null;
+    let content_field: Option<Json> = pa_field(pa_s("content"), block);
+    match content_field {
+        Some(c) => { content = tn_json_clone(&c); },
+        None => { },
+    }
+    let is_error: bool = false;
+    let content_type: Option<Json> = pa_field(pa_s("type"), &content);
+    match content_type {
+        Some(inner) => {
+            match inner {
+                Json::Text(t) => {
+                    is_error = pa_contains_ci(t, pa_s("_tool_result_error"));
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    let result_fields: Vec<JsonField> = Vec::new();
+    let result_type_name: Str = pa_s("json");
+    if is_error { result_type_name = pa_s("error"); };
+    pa_push_str(&result_fields, pa_s("type"), result_type_name);
+    pa_push_json(&result_fields, pa_s("value"), &content);
+    let result_obj: Json = Json::Null;
+    pa_obj_into(&result_obj, &result_fields);
+    let result_idx: i64 = tn_store_json(&parser.state, tn_json_clone(&result_obj));
+    let native_inner: Vec<JsonField> = Vec::new();
+    pa_push_str(&native_inner, pa_s("blockType"), result_type);
+    pa_push_json(&native_inner, pa_s("result"), &content);
+    let native_inner_obj: Json = Json::Null;
+    pa_obj_into(&native_inner_obj, &native_inner);
+    let native_fields: Vec<JsonField> = Vec::new();
+    pa_push_json(&native_fields, parser.metadata_key, &native_inner_obj);
+    let native_idx: i64 = tn_store_fields(&parser.state, Some(native_fields));
+    let id: Str = pa_s("");
+    match pa_string_field(pa_s("tool_use_id"), block) {
+        Some(v) => { id = v; },
+        None => { },
+    }
+    pa_push_tool_result(&out.events, id, name, result_idx, native_idx);
+}
+
+fn pa_step_delta_compaction(parser: &PaParser, index: i64, delta: &Json) {
+    let content_field: Option<Json> = pa_field(pa_s("content"), delta);
+    match content_field {
+        Some(inner) => {
+            match inner {
+                Json::Text(content) => {
+                    if pa_comp_find(parser, index) >= 0 {
+                        pa_comp_replace(parser, index, Some(content));
+                    };
+                },
+                Json::Null => {
+                    if pa_comp_find(parser, index) >= 0 {
+                        pa_comp_replace(parser, index, None);
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+}
+
+fn pa_step_delta_text(out: &PaStepResult, parser: &PaParser, index: i64, delta: &Json) {
+    let text_opt: Option<Str> = pa_string_field(pa_s("text"), delta);
+    match text_opt {
+        Some(text) => {
+            if !pa_eq(text, pa_s("")) && pa_block_mem(parser, index) {
+                pa_push_text_delta(&out.events, pa_cat3(pa_s("text-"), tn_i64_to_str(index), pa_s("")), text);
+            };
+        },
+        None => { },
+    }
+}
+
+fn pa_step_delta_thinking(out: &PaStepResult, parser: &PaParser, index: i64, delta: &Json) {
+    let text_opt: Option<Str> = pa_string_field(pa_s("thinking"), delta);
+    match text_opt {
+        Some(text) => {
+            if !pa_eq(text, pa_s("")) && pa_block_mem(parser, index) {
+                pa_push_reasoning_delta(&out.events, pa_cat3(pa_s("reasoning-"), tn_i64_to_str(index), pa_s("")), text, 0 - 1);
+            };
+        },
+        None => { },
+    }
+}
+
+fn pa_step_delta_signature(parser: &PaParser, index: i64, delta: &Json) {
+    let sig_opt: Option<Str> = pa_string_field(pa_s("signature"), delta);
+    match sig_opt {
+        Some(signature) => {
+            let next: Str = signature;
+            let at: i64 = pa_sig_find(parser, index);
+            if at >= 0 && parser.signatures[at].appended {
+                next = str_cat(parser.signatures[at].signature, signature);
+            };
+            pa_sig_replace(parser, index, next, true);
+        },
+        None => { },
+    }
+}
+
+fn pa_push_tool_input_delta(events: &Vec<TnEvent>, id: Str, name: Str, text: Str) {
+    events.push(TnEvent::ToolInputDelta(TnToolInputDelta {
+        id: id,
+        name: name,
+        namespace: None,
+        text: text,
+    }));
+}
+
+fn pa_step_delta_input_json(out: &PaStepResult, parser: &PaParser, index: i64, delta: &Json) {
+    let frag_opt: Option<Str> = pa_string_field(pa_s("partial_json"), delta);
+    match frag_opt {
+        Some(fragment) => {
+            let at: i64 = pa_tool_find(parser, index);
+            if at >= 0 && !pa_eq(fragment, pa_s("")) {
+                let tool_id: Str = parser.tools[at].tool.id;
+                let tool_name: Str = parser.tools[at].tool.name;
+                let tool_pe: bool = parser.tools[at].tool.provider_executed;
+                let new_input: Str = str_cat(parser.tools[at].tool.input, fragment);
+                parser.tools[at] = PaToolEntryP {
+                    index: index,
+                    tool: PaToolState {
+                        id: tool_id,
+                        name: tool_name,
+                        provider_executed: tool_pe,
+                        input: new_input,
+                    },
+                };
+                pa_push_tool_input_delta(&out.events, tool_id, tool_name, fragment);
+            };
+        },
+        None => { },
+    }
+}
+
+fn pa_step_block_delta_into(out: &PaStepResult, parser: &PaParser, json: &Json) {
+    let index: i64 = pa_index_of(json);
+    let delta: Json = Json::Obj(Vec::new());
+    let delta_field: Option<Json> = pa_field(pa_s("delta"), json);
+    match delta_field {
+        Some(d) => { delta = tn_json_clone(&d); },
+        None => { },
+    }
+    let delta_type: Option<Str> = pa_string_field(pa_s("type"), &delta);
+    match delta_type {
+        Some(t) => {
+            if pa_eq(t, pa_s("compaction_delta")) {
+                pa_step_delta_compaction(parser, index, &delta);
+                return;
+            };
+            if pa_eq(t, pa_s("text_delta")) {
+                pa_step_delta_text(out, parser, index, &delta);
+                return;
+            };
+            if pa_eq(t, pa_s("thinking_delta")) {
+                pa_step_delta_thinking(out, parser, index, &delta);
+                return;
+            };
+            if pa_eq(t, pa_s("signature_delta")) {
+                pa_step_delta_signature(parser, index, &delta);
+                return;
+            };
+            if pa_eq(t, pa_s("input_json_delta")) {
+                pa_step_delta_input_json(out, parser, index, &delta);
+                return;
+            };
+        },
+        None => { },
+    }
+}
+
+fn pa_push_compaction(events: &Vec<TnEvent>, provider: Str, content: Option<Str>) {
+    events.push(TnEvent::Compaction(TnCompaction {
+        provider: provider,
+        id: None,
+        representation: TnCompactionRepresentation::Summary(content),
+    }));
+}
+
+fn pa_push_text_end(events: &Vec<TnEvent>, index: i64) {
+    events.push(TnEvent::TextEnd(TnIdOptTextNative {
+        id: pa_cat3(pa_s("text-"), tn_i64_to_str(index), pa_s("")),
+        text: None,
+        native: 0 - 1,
+    }));
+}
+
+fn pa_push_reasoning_end(events: &Vec<TnEvent>, index: i64, native: i64) {
+    events.push(TnEvent::ReasoningEnd(TnIdOptTextNative {
+        id: pa_cat3(pa_s("reasoning-"), tn_i64_to_str(index), pa_s("")),
+        text: None,
+        native: native,
+    }));
+}
+
+fn pa_step_block_stop_into(out: &PaStepResult, parser: &PaParser, json: &Json) {
+    let index: i64 = pa_index_of(json);
+    let tool_at: i64 = pa_tool_find(parser, index);
+    if tool_at >= 0 {
+        let tool: PaToolState = PaToolState {
+            id: parser.tools[tool_at].tool.id,
+            name: parser.tools[tool_at].tool.name,
+            provider_executed: parser.tools[tool_at].tool.provider_executed,
+            input: parser.tools[tool_at].tool.input,
+        };
+        pa_tool_remove(parser, index);
+        pa_block_remove(parser, index);
+        pa_finish_tool_events_into(&out.events, parser, &tool);
+        return;
+    };
+    let block_at: i64 = pa_block_find(parser, index);
+    if block_at < 0 { return; };
+    let kind: PaBlockKind = parser.blocks[block_at].kind;
+    match kind {
+        PaBlockKind::CompactionBlock => {
+            pa_block_remove(parser, index);
+            let content: Option<Str> = None;
+            let comp_at: i64 = pa_comp_find(parser, index);
+            if comp_at >= 0 {
+                content = parser.compactions[comp_at].content;
+            };
+            pa_comp_remove(parser, index);
+            pa_push_compaction(&out.events, parser.metadata_key, content);
+        },
+        PaBlockKind::TextBlock => {
+            pa_block_remove(parser, index);
+            pa_push_text_end(&out.events, index);
+        },
+        PaBlockKind::ThinkingBlock => {
+            pa_block_remove(parser, index);
+            let native: i64 = 0 - 1;
+            let sig_at: i64 = pa_sig_find(parser, index);
+            if sig_at >= 0 {
+                let signature: Str = parser.signatures[sig_at].signature;
+                pa_sig_remove(parser, index);
+                native = pa_native_signature(parser, signature);
+            };
+            pa_push_reasoning_end(&out.events, index, native);
+        },
+        PaBlockKind::ToolBlock => { },
+        PaBlockKind::OtherBlock => { },
+    }
+}
+
+fn pa_step_message_delta_into(out: &PaStepResult, parser: &PaParser, json: &Json) {
+    let usage_field: Option<Json> = pa_field(pa_s("usage"), json);
+    let mapped: Option<TnUsage> = pa_map_usage(&usage_field);
+    parser.usage = pa_merge_usage(&parser.usage, &mapped);
+    let delta: Json = Json::Obj(Vec::new());
+    let delta_field: Option<Json> = pa_field(pa_s("delta"), json);
+    match delta_field {
+        Some(d) => { delta = tn_json_clone(&d); },
+        None => { },
+    }
+    let stop_reason: Option<Str> = pa_string_field(pa_s("stop_reason"), &delta);
+    match stop_reason {
+        Some(sr) => {
+            let detail: Option<Str> = None;
+            let details_field: Option<Json> = pa_field(pa_s("stop_details"), &delta);
+            match details_field {
+                Some(details) => {
+                    let category: Option<Str> = pa_string_field(pa_s("category"), &details);
+                    let explanation: Option<Str> = pa_string_field(pa_s("explanation"), &details);
+                    match explanation {
+                        Some(e) => {
+                            match category {
+                                Some(c) => {
+                                    detail = Some(pa_cat3(e, pa_s(" ("), str_cat(c, pa_s(")"))));
+                                },
+                                None => { detail = Some(e); },
+                            }
+                        },
+                        None => { detail = category; },
+                    }
+                },
+                None => { },
+            }
+            parser.pending_finish = Some(TnFinishDetails {
+                reason: pa_map_finish_reason(Some(sr)),
+                detail: detail,
+                raw: Some(sr),
+            });
+        },
+        None => { },
+    }
+}
+
+fn pa_sorted_tool_indices(parser: &PaParser) -> Vec<i64> {
+    let indices: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parser.tools) {
+        indices.push(parser.tools[i].index);
+        i = i + 1;
+    }
+    return pa_sort_i64(indices);
+}
+
+fn pa_sort_i64(values: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = values;
+    let i: i64 = 1;
+    while i < len(out) {
+        let v: i64 = out[i];
+        let j: i64 = i - 1;
+        let shifting: bool = true;
+        while shifting {
+            if j >= 0 && out[j] > v {
+                out[j + 1] = out[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[j + 1] = v;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_stop_finish_tools_into(events: &Vec<TnEvent>, parser: &PaParser) {
+    let tool_indices: Vec<i64> = pa_sorted_tool_indices(parser);
+    let i: i64 = 0;
+    while i < len(tool_indices) {
+        let at: i64 = pa_tool_find(parser, tool_indices[i]);
+        let tool: PaToolState = PaToolState {
+            id: parser.tools[at].tool.id,
+            name: parser.tools[at].tool.name,
+            provider_executed: parser.tools[at].tool.provider_executed,
+            input: parser.tools[at].tool.input,
+        };
+        pa_finish_tool_events_into(events, parser, &tool);
+        i = i + 1;
+    }
+    parser.tools = Vec::new();
+}
+
+fn pa_stop_close_blocks_into(events: &Vec<TnEvent>, parser: &PaParser) {
+    let block_indices: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < len(parser.blocks) {
+        block_indices.push(parser.blocks[k].index);
+        k = k + 1;
+    }
+    let sorted_blocks: Vec<i64> = pa_sort_i64(block_indices);
+    let m: i64 = 0;
+    while m < len(sorted_blocks) {
+        let index: i64 = sorted_blocks[m];
+        let at: i64 = pa_block_find(parser, index);
+        let kind: PaBlockKind = parser.blocks[at].kind;
+        match kind {
+            PaBlockKind::TextBlock => {
+                pa_push_text_end(events, index);
+            },
+            PaBlockKind::ThinkingBlock => {
+                let native: i64 = 0 - 1;
+                let sig_at: i64 = pa_sig_find(parser, index);
+                if sig_at >= 0 {
+                    native = pa_native_signature(parser, parser.signatures[sig_at].signature);
+                };
+                pa_push_reasoning_end(events, index, native);
+            },
+            PaBlockKind::ToolBlock => { },
+            PaBlockKind::CompactionBlock => { },
+            PaBlockKind::OtherBlock => { },
+        }
+        m = m + 1;
+    }
+    parser.blocks = Vec::new();
+    parser.signatures = Vec::new();
+}
+
+fn pa_push_finish(events: &Vec<TnEvent>, parser: &PaParser) {
+    let finish: TnFinishDetails = TnFinishDetails {
+        reason: TnFinishReason::Unknown,
+        detail: None,
+        raw: None,
+    };
+    match parser.pending_finish {
+        Some(f) => { finish = tn_clone_finish(&f); },
+        None => { },
+    }
+    let usage: Option<TnUsage> = None;
+    match parser.usage {
+        Some(u) => { usage = Some(tn_clone_usage(&u)); },
+        None => { },
+    }
+    events.push(TnEvent::Finish(TnFinish {
+        finish: finish,
+        usage: usage,
+        native: 0 - 1,
+    }));
+}
+
+fn pa_step_message_stop_into(out: &PaStepResult, parser: &PaParser) {
+    pa_stop_finish_tools_into(&out.events, parser);
+    pa_stop_close_blocks_into(&out.events, parser);
+    pa_push_finish(&out.events, parser);
+    parser.finished = true;
+}
+
+fn pa_step_inner_into(out: &PaStepResult, parser: &PaParser, payload: Str) {
+    let parsed: StJsonOpt = st_json_parse_opt(payload);
+    if !parsed.has {
+        pa_step_fail(out, pa_unknown_error(pa_s("Invalid anthropic/messages stream event")));
+        return;
+    };
+    let json: Json = tn_json_clone(&parsed.value);
+    let type_: Str = pa_s("");
+    match pa_string_field(pa_s("type"), &json) {
+        Some(t) => { type_ = t; },
+        None => { },
+    }
+    if pa_eq(type_, pa_s("")) {
+        let error_field: Option<Json> = pa_field(pa_s("error"), &json);
+        match error_field {
+            Some(inner) => {
+                match inner {
+                    Json::Null => { },
+                    _ => { type_ = pa_s("error"); },
+                }
+            },
+            None => { },
+        }
+    };
+    let events_list: Vec<Str> = pa_sse_events();
+    if !pa_str_mem(&events_list, type_) {
+        return;
+    };
+    if pa_eq(type_, pa_s("ping")) || pa_eq(type_, pa_s("message")) {
+        return;
+    };
+    if pa_eq(type_, pa_s("error")) {
+        pa_step_fail(out, pa_error_of_event(Some(payload), &json));
+        return;
+    };
+    if pa_eq(type_, pa_s("message_start")) {
+        let usage: Option<TnUsage> = None;
+        let message_field: Option<Json> = pa_field(pa_s("message"), &json);
+        match message_field {
+            Some(message) => {
+                let message_local: Json = tn_json_clone(&message);
+                let usage_field: Option<Json> = pa_field(pa_s("usage"), &message_local);
+                usage = pa_map_usage(&usage_field);
+            },
+            None => { },
+        }
+        parser.usage = pa_merge_usage(&parser.usage, &usage);
+        return;
+    };
+    if pa_eq(type_, pa_s("content_block_start")) {
+        pa_step_block_start_into(out, parser, &json);
+        return;
+    };
+    if pa_eq(type_, pa_s("content_block_delta")) {
+        pa_step_block_delta_into(out, parser, &json);
+        return;
+    };
+    if pa_eq(type_, pa_s("content_block_stop")) {
+        pa_step_block_stop_into(out, parser, &json);
+        return;
+    };
+    if pa_eq(type_, pa_s("message_delta")) {
+        pa_step_message_delta_into(out, parser, &json);
+        return;
+    };
+    if pa_eq(type_, pa_s("message_stop")) {
+        pa_step_message_stop_into(out, parser);
+        return;
+    };
+}
+
+fn pa_push_raw(events: &Vec<TnEvent>, parser: &PaParser, payload: Str) {
+    let parsed: StJsonOpt = st_json_parse_opt(payload);
+    if parsed.has {
+        events.push(TnEvent::Raw(tn_store_json(&parser.state, tn_json_clone(&parsed.value))));
+    } else {
+        events.push(TnEvent::Raw(tn_store_json(&parser.state, Json::Text(payload))));
+    };
+}
+
+fn pa_step_into(out: &PaStepResult, parser: &PaParser, payload: Str) {
+    pa_step_reset(out);
+    pa_step_inner_into(out, parser, payload);
+    if out.is_error { return; };
+    if !parser.include_raw { return; };
+    let merged: Vec<TnEvent> = Vec::new();
+    pa_push_raw(&merged, parser, payload);
+    let i: i64 = 0;
+    while i < len(out.events) {
+        merged.push(out.events[i]);
+        i = i + 1;
+    }
+    out.events = merged;
+}
+
+fn pa_parse_sse_into2(out: &PaStepResult, parser: &PaParser, body: Str) {
+    pa_step_reset(out);
+    let framed: StParseRes = st_parse_all_result(false, !parser.include_raw, pa_sse_events(), 0, body);
+    if !framed.ok {
+        pa_step_fail(out, pa_framing_error(framed.error));
+        return;
+    };
+    let i: i64 = 0;
+    let has_failed: bool = false;
+    while i < len(framed.payloads) && !has_failed {
+        let result: PaStepResult = PaStepResult {
+            is_error: false,
+            error: pa_framing_error(pa_s("")),
+            events: Vec::new(),
+        };
+        pa_step_into(&result, parser, framed.payloads[i]);
+        if result.is_error {
+            pa_step_fail_copy(out, &result);
+            has_failed = true;
+        } else {
+            let j: i64 = 0;
+            while j < len(result.events) {
+                out.events.push(result.events[j]);
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+}
+
+// ---------- %g formatting (mirrored from generation gn_format_g;
+// generation and stream both define u64_bitlen, so the %g chain
+// is mirrored locally with pa_ prefixes) ----------
+fn pa_bn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn pa_bn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn pa_bn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn pa_bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn pa_bn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn pa_bn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return pa_bn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn pa_bn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = pa_bn_bitlen(a);
+    let lb: i64 = pa_bn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn pa_bn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct PaGnDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn pa_bn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> PaGnDiv {
+    let rem: Vec<u32> = pa_bn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = pa_bn_bitlen(num) - pa_bn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = pa_bn_shl(den, i);
+        if pa_bn_cmp(&rem, &d) >= 0 {
+            pa_bn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return PaGnDiv { q: q, sticky: !pa_bn_is_zero(&rem) };
+}
+
+fn pa_u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn pa_gn_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if pa_bn_is_zero(num) { return 0; };
+    let bl: i64 = pa_bn_bitlen(num) - pa_bn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = pa_bn_copy(num);
+    let d2: Vec<u32> = pa_bn_copy(den);
+    if k >= 0 {
+        n2 = pa_bn_shl(num, k);
+    } else {
+        d2 = pa_bn_shl(den, 0 - k);
+    };
+    let div: PaGnDiv = pa_bn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = pa_u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct PaGnParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn pa_gn_f64_parts(f: f64) -> PaGnParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return PaGnParts { m: frac, e: -1074 };
+    };
+    return PaGnParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn pa_bn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn pa_gn_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = pa_bn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = pa_bn_pow5(k);
+        pa_bn_mul_bn(&num, &p5);
+    } else {
+        den = pa_bn_pow5(0 - k);
+    };
+    let bl: i64 = pa_bn_bitlen(&num) - pa_bn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = pa_bn_copy(&num);
+    let d2: Vec<u32> = pa_bn_copy(&den);
+    if kk >= 0 {
+        n2 = pa_bn_shl(&num, kk);
+    } else {
+        d2 = pa_bn_shl(&den, 0 - kk);
+    };
+    let div: PaGnDiv = pa_bn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn pa_bn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        pa_bn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn pa_gn_round_half_even_i64(x: f64) -> i64 {
+    let n: i64 = x as i64;
+    let frac: f64 = x - (n as f64);
+    if frac > 0.5 { return n + 1; };
+    if frac == 0.5 && n % 2 != 0 { return n + 1; };
+    return n;
+}
+
+fn pa_gn_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn pa_gn_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+fn pa_gn_format_g(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return pa_s("-nan"); };
+            return pa_s("nan");
+        };
+        if neg { return pa_s("-inf"); };
+        return pa_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return pa_s("-0"); };
+        return pa_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: PaGnParts = pa_gn_f64_parts(a);
+    let m: i64 = pa_gn_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = pa_gn_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = pa_gn_digits6(m);
+    let out: Str = str_empty();
+    if neg { out = pa_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = pa_gn_trim_zeros(str_sub(digits, (e10 + 1) as u64, (5 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, pa_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, pa_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, pa_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, pa_gn_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = pa_gn_trim_zeros(str_sub(digits, 1, 5));
+    if frac.len > 0 {
+        out = str_cat(out, pa_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, pa_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, pa_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, pa_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, pa_s("0")); };
+    out = str_cat(out, tn_i64_to_str(e10));
+    return out;
+}
+
+fn pa_bn_add_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn pa_bn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+

@@ -1,0 +1,4 @@
+name = "provider_anthropic"
+deps = ["str_util", "message", "float_bits_util", "mime", "turn", "stream", "provider_error", ]
+entry = "src/provider_anthropic.sla"
+oracle = "lib/provider_anthropic.ml (Anthropic Messages adapter: request lowering with cache-policy markers and held system/tool updates, thinking block-binding, required betas, SSE stream parser, finish/usage mapping, error classification)"
