@@ -1,0 +1,4 @@
+[crate]
+name = "provider_bedrock"
+version = "0.1.0"
+entry = "src/provider_bedrock.sla"

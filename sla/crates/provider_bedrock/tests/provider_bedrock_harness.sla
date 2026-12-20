@@ -1,0 +1,2084 @@
+// Differential harness for provider_bedrock: mirrors
+// provider_bedrock_oracle.ml case for case. Canonical lines:
+// floats print as F<16 hex bits>, strings are quoted with
+// \\ddd escapes for bytes outside printable ASCII.
+
+@import "../src/provider_bedrock.sla";
+
+fn bh_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn bh_case(label: Str) {
+    str_println(str_cat(bh_s("== "), label));
+}
+
+fn bh_line(s: Str) {
+    str_println(s);
+}
+
+fn bh_catb(s: Str, b: i64) -> Str {
+    return str_cat(s, pb_byte_str(b));
+}
+
+fn bh_esc(s: Str) -> Str {
+    let out: Str = bh_s("\"");
+    let i: i64 = 0;
+    while i < pb_len(s) {
+        let b: i64 = pb_byte(s, i);
+        if b == 34 {
+            out = str_cat(out, bh_s("\\\""));
+        } else {
+            if b == 92 {
+                out = str_cat(out, bh_s("\\\\"));
+            } else {
+                if b == 10 {
+                    out = str_cat(out, bh_s("\\n"));
+                } else {
+                    if b == 13 {
+                        out = str_cat(out, bh_s("\\r"));
+                    } else {
+                        if b == 9 {
+                            out = str_cat(out, bh_s("\\t"));
+                        } else {
+                            if b < 32 || b >= 127 {
+                                let d: Str = pb_i64_to_string(b);
+                                if b < 10 { d = str_cat(bh_s("00"), d); };
+                                if b >= 10 && b < 100 { d = str_cat(bh_s("0"), d); };
+                                out = str_cat(out, str_cat(bh_s("\\"), d));
+                            } else {
+                                out = str_cat(out, pb_sub(s, i, 1));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("\""));
+}
+
+fn bh_hex16(v: u64) -> Str {
+    let digits: Str = bh_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        out.push(pb_byte(digits, ((v >> (shift as u64)) & 15) as i64) as u8);
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn bh_show_json(j: &Json) -> Str {
+    let result: Str = bh_s("null");
+    match j {
+        Json::Null => { result = bh_s("null"); },
+        Json::Bool(b) => {
+            if b { result = bh_s("true"); } else { result = bh_s("false"); };
+        },
+        Json::Int(v) => { result = pb_i64_to_string(v); },
+        Json::Float(bits) => { result = str_cat(bh_s("F"), bh_hex16(bits)); },
+        Json::Text(s) => { result = bh_esc(s); },
+        Json::Arr(items) => {
+            let out: Str = bh_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, bh_s(",")); };
+                out = str_cat(out, bh_show_json(&items[i]));
+                i = i + 1;
+            }
+            result = str_cat(out, bh_s("]"));
+        },
+        Json::Obj(fields) => {
+            let out: Str = bh_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, bh_s(",")); };
+                out = str_cat(out, bh_esc(fields[i].key));
+                out = str_cat(out, bh_s(":"));
+                out = str_cat(out, bh_show_json(&fields[i].value));
+                i = i + 1;
+            }
+            result = str_cat(out, bh_s("}"));
+        },
+    }
+    return result;
+}
+
+fn bh_opt_str(v: &Option<Str>) -> Str {
+    let out: Str = bh_s("-");
+    match v {
+        Some(s) => { out = bh_esc(s); },
+        None => { },
+    }
+    return out;
+}
+
+fn bh_opt_i64(v: &Option<i64>) -> Str {
+    let out: Str = bh_s("-");
+    match v {
+        Some(x) => { out = pb_i64_to_string(x); },
+        None => { },
+    }
+    return out;
+}
+
+fn bh_opt_f64(v: &Option<u64>) -> Str {
+    let out: Str = bh_s("-");
+    match v {
+        Some(bits) => { out = str_cat(bh_s("F"), bh_hex16(bits)); },
+        None => { },
+    }
+    return out;
+}
+
+fn bh_show_http(h: &Option<PeHttp>) -> Str {
+    let out: Str = bh_s("-");
+    match h {
+        Some(http) => {
+            out = str_cat(str_cat(str_cat(bh_s("http("), bh_esc(http.url)), bh_s(",")), pb_i64_to_string(http.status));
+            out = str_cat(out, bh_s(",["));
+            let i: i64 = 0;
+            while i < len(http.headers) {
+                if i > 0 { out = str_cat(out, bh_s(",")); };
+                out = str_cat(out, str_cat(str_cat(bh_esc(http.headers[i].key), bh_s("=")), bh_esc(http.headers[i].value)));
+                i = i + 1;
+            }
+            out = str_cat(out, bh_s("])"));
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn bh_show_error(e: &PbError) -> Str {
+    let out: Str = bh_s("ERR(msg=");
+    out = str_cat(out, bh_esc(e.message));
+    out = str_cat(out, bh_s(",problem="));
+    out = str_cat(out, bh_esc(e.problem));
+    out = str_cat(out, bh_s(",status="));
+    out = str_cat(out, bh_opt_i64(&e.status));
+    out = str_cat(out, bh_s(",code="));
+    out = str_cat(out, bh_opt_str(&e.code));
+    out = str_cat(out, bh_s(",retry="));
+    out = str_cat(out, bh_opt_i64(&e.retry_after_ms));
+    out = str_cat(out, bh_s(",body="));
+    out = str_cat(out, bh_opt_str(&e.body));
+    out = str_cat(out, bh_s(",http="));
+    out = str_cat(out, bh_show_http(&e.http));
+    out = str_cat(out, bh_s(",cause="));
+    out = str_cat(out, bh_opt_str(&e.cause));
+    out = str_cat(out, bh_s(")"));
+    return out;
+}
+
+fn bh_show_res_json(r: &PbResJson) -> Str {
+    if r.ok {
+        return str_cat(bh_s("OK "), bh_show_json(&r.value));
+    };
+    return bh_show_error(&r.error);
+}
+
+fn bh_show_res_list(r: &PbResJsonList) -> Str {
+    if !r.ok {
+        return bh_show_error(&r.error);
+    };
+    let out: Str = bh_s("OK [");
+    let i: i64 = 0;
+    while i < len(r.values) {
+        if i > 0 { out = str_cat(out, bh_s(",")); };
+        out = str_cat(out, bh_show_json(&r.values[i]));
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("]"));
+}
+
+
+fn bh_b(b: i64) -> Str {
+    return bh_catb(bh_s(""), b);
+}
+
+fn bh_ba(b: i64, tail: Str) -> Str {
+    return str_cat(bh_b(b), tail);
+}
+
+fn bh_seq_bytes(first: i64, count: i64) -> Str {
+    let out: Str = bh_s("");
+    let i: i64 = 0;
+    while i < count {
+        out = bh_catb(out, first + i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bh_a1() -> Str {
+    return bh_ba(1, bh_s("a"));
+}
+
+fn bh_bool(b: bool) -> Str {
+    if b { return bh_s("true"); };
+    return bh_s("false");
+}
+
+fn bh_opt_json(v: &PbOptJson) -> Str {
+    if v.has { return bh_show_json(&v.value); };
+    return bh_s("-");
+}
+
+fn bh_raised_line(kind: i64, msg: Str) {
+    if kind == 1 {
+        bh_line(str_cat(str_cat(bh_s("RAISED Failure("), bh_esc(msg)), bh_s(")")));
+    } else {
+        bh_line(str_cat(str_cat(bh_s("RAISED Invalid_argument("), bh_esc(msg)), bh_s(")")));
+    };
+}
+
+fn bh_j(text: Str) -> Json {
+    let parsed: PbOptJson = pb_json_parse_opt(text);
+    if parsed.has { return parsed.value; };
+    return Json::Null;
+}
+
+fn bh_show_headers(headers: &Vec<PbPair>) -> Str {
+    let out: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, bh_s(",")); };
+        out = str_cat(out, str_cat(str_cat(bh_esc(headers[i].key), bh_s("=")), bh_esc(headers[i].value)));
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("]"));
+}
+
+fn bh_hex_of_string(s: Str) -> Str {
+    let out: Str = bh_s("");
+    let i: i64 = 0;
+    while i < pb_len(s) {
+        out = str_cat(out, pb_hex2_lower(pb_byte(s, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bh_show_credentials(c: &PbCredentials) -> Str {
+    let out: Str = str_cat(bh_s("cred("), bh_esc(c.region));
+    out = str_cat(out, bh_s(","));
+    out = str_cat(out, bh_esc(c.access_key_id));
+    out = str_cat(out, bh_s(","));
+    out = str_cat(out, bh_esc(c.secret_access_key));
+    out = str_cat(out, bh_s(","));
+    out = str_cat(out, bh_opt_str(&c.session_token));
+    return str_cat(out, bh_s(")"));
+}
+
+fn bh_show_auth_plan(plan: &PbAuthPlan) -> Str {
+    let out: Str = bh_s("?");
+    match plan {
+        PbAuthPlan::PlanBearer(t) => {
+            out = str_cat(str_cat(bh_s("bearer("), bh_esc(t)), bh_s(")"));
+        },
+        PbAuthPlan::PlanSigv4(c) => {
+            out = str_cat(str_cat(bh_s("sigv4("), bh_show_credentials(&c)), bh_s(")"));
+        },
+        PbAuthPlan::PlanDefault(d) => {
+            out = str_cat(bh_s("default("), bh_esc(d.region));
+            out = str_cat(out, bh_s(","));
+            out = str_cat(out, bh_opt_str(&d.profile));
+            out = str_cat(out, bh_s(")"));
+        },
+    }
+    return out;
+}
+
+fn bh_creds(region: Str, session_token: Option<Str>) -> PbCredentials {
+    return PbCredentials {
+        region: region,
+        access_key_id: bh_s("AKIDEXAMPLE"),
+        secret_access_key: bh_s("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+        session_token: session_token,
+    };
+}
+
+fn bh_env0() -> Vec<PbPair> {
+    return Vec::new();
+}
+
+fn bh_env1(k: Str, v: Str) -> Vec<PbPair> {
+    let env: Vec<PbPair> = Vec::new();
+    env.push(PbPair { key: k, value: v });
+    return env;
+}
+
+fn bh_env2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<PbPair> {
+    let env: Vec<PbPair> = Vec::new();
+    env.push(PbPair { key: k1, value: v1 });
+    env.push(PbPair { key: k2, value: v2 });
+    return env;
+}
+
+fn bh_tool(name: Str, description: Str, schema: Json) -> PbTool {
+    return PbTool { name: name, description: description, input_schema: pb_json_box(schema) };
+}
+
+fn bh_call(id: Str, name: Str, input: Json) -> PbToolCall {
+    return PbToolCall { id: id, name: name, input: pb_json_box(input) };
+}
+
+fn bh_asset_bytes(data: Str, media_type: Str) -> PbAsset {
+    return PbAsset { source_kind: 0, source_data: data, media_type: media_type };
+}
+
+fn bh_asset_b64(data: Str, media_type: Str) -> PbAsset {
+    return PbAsset { source_kind: 1, source_data: data, media_type: media_type };
+}
+
+fn bh_asset_url(url: Str, media_type: Str) -> PbAsset {
+    return PbAsset { source_kind: 2, source_data: url, media_type: media_type };
+}
+
+fn bh_asset_ref(id: Str, media_type: Str) -> PbAsset {
+    return PbAsset { source_kind: 3, source_data: id, media_type: media_type };
+}
+
+fn bh_text_part(t: Str) -> PbPart {
+    return PbPart::PartText(t);
+}
+
+fn bh_media_part(asset: PbAsset, filename: Option<Str>) -> PbPart {
+    return PbPart::PartMedia(pb_box_media_part(PbMediaPart { asset: asset, filename: filename }));
+}
+
+fn bh_parts1(p: PbPart) -> Vec<PbPart> {
+    let parts: Vec<PbPart> = Vec::new();
+    parts.push(p);
+    return parts;
+}
+
+fn bh_parts2(p1: PbPart, p2: PbPart) -> Vec<PbPart> {
+    let parts: Vec<PbPart> = Vec::new();
+    parts.push(p1);
+    parts.push(p2);
+    return parts;
+}
+
+fn bh_calls0() -> Vec<PbToolCall> {
+    return Vec::new();
+}
+
+fn bh_calls1(c: PbToolCall) -> Vec<PbToolCall> {
+    let calls: Vec<PbToolCall> = Vec::new();
+    calls.push(c);
+    return calls;
+}
+
+fn bh_calls2(c1: PbToolCall, c2: PbToolCall) -> Vec<PbToolCall> {
+    let calls: Vec<PbToolCall> = Vec::new();
+    calls.push(c1);
+    calls.push(c2);
+    return calls;
+}
+
+fn bh_asst(text: Str, reasoning: Option<Str>, signature: Option<Str>, redacted: Option<Str>, calls: Vec<PbToolCall>) -> PbMessage {
+    let tool_calls: Vec<PbToolCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(calls) {
+        tool_calls.push(bh_call(calls[i].id, calls[i].name, pb_json_unbox(&calls[i].input)));
+        i = i + 1;
+    }
+    return PbMessage::MsgAssistant(pb_box_assistant(PbAssistant {
+        text: text,
+        reasoning: reasoning,
+        signature: signature,
+        redacted: redacted,
+        tool_calls: tool_calls,
+    }));
+}
+
+fn bh_asst_text(text: Str) -> PbMessage {
+    let calls: Vec<PbToolCall> = bh_calls0();
+    return bh_asst(text, None, None, None, calls);
+}
+
+fn bh_tool_result(id: Str, content: Str, json: Option<Json>, is_error: bool) -> PbMessage {
+    let box: Vec<Json> = Vec::new();
+    match json {
+        Some(v) => { box = pb_json_box(v); },
+        None => { },
+    }
+    return PbMessage::MsgToolResult(pb_box_tool_result(PbToolResult {
+        id: id,
+        content: content,
+        json: box,
+        is_error: is_error,
+    }));
+}
+
+fn bh_trc(id: Str, parts: Vec<PbPart>, is_error: bool) -> PbMessage {
+    let cloned: Vec<PbPart> = pb_clone_parts(&parts);
+    return PbMessage::MsgToolResultContent(pb_box_tool_result_content(PbToolResultContent {
+        id: id,
+        parts: cloned,
+        is_error: is_error,
+    }));
+}
+
+fn bh_msgs0() -> Vec<PbMessage> {
+    return Vec::new();
+}
+
+fn bh_push_system(msgs: &Vec<PbMessage>, t: Str) {
+    msgs.push(PbMessage::MsgSystem(t));
+}
+
+fn bh_push_user(msgs: &Vec<PbMessage>, t: Str) {
+    msgs.push(PbMessage::MsgUser(t));
+}
+
+fn bh_push_user_content(msgs: &Vec<PbMessage>, parts: Vec<PbPart>) {
+    msgs.push(PbMessage::MsgUserContent(parts));
+}
+
+fn bh_push_assistant(msgs: &Vec<PbMessage>, a: Vec<PbAssistant>) {
+    msgs.push(PbMessage::MsgAssistant(a));
+}
+
+fn bh_push_tool_result(msgs: &Vec<PbMessage>, tr: Vec<PbToolResult>) {
+    msgs.push(PbMessage::MsgToolResult(tr));
+}
+
+fn bh_push_tool_result_content(msgs: &Vec<PbMessage>, trc: Vec<PbToolResultContent>) {
+    msgs.push(PbMessage::MsgToolResultContent(trc));
+}
+
+fn bh_push_assistant_content(msgs: &Vec<PbMessage>, parts: Vec<PbPart>) {
+    msgs.push(PbMessage::MsgAssistantContent(parts));
+}
+
+fn bh_msgs_push(msgs: &Vec<PbMessage>, m: PbMessage) {
+    match m {
+        PbMessage::MsgSystem(t) => { bh_push_system(msgs, t); },
+        PbMessage::MsgUser(t) => { bh_push_user(msgs, t); },
+        PbMessage::MsgUserContent(parts) => { bh_push_user_content(msgs, parts); },
+        PbMessage::MsgAssistant(a) => { bh_push_assistant(msgs, a); },
+        PbMessage::MsgToolResult(tr) => { bh_push_tool_result(msgs, tr); },
+        PbMessage::MsgToolResultContent(trc) => { bh_push_tool_result_content(msgs, trc); },
+        PbMessage::MsgAssistantContent(parts) => { bh_push_assistant_content(msgs, parts); },
+    }
+}
+
+fn bh_msgs1(m: PbMessage) -> Vec<PbMessage> {
+    let out: Vec<PbMessage> = Vec::new();
+    bh_msgs_push(&out, m);
+    return out;
+}
+
+fn bh_msgs2(m1: PbMessage, m2: PbMessage) -> Vec<PbMessage> {
+    let out: Vec<PbMessage> = Vec::new();
+    bh_msgs_push(&out, m1);
+    bh_msgs_push(&out, m2);
+    return out;
+}
+
+
+
+fn bh_req(model: Str, messages: Vec<PbMessage>) -> PbRequest {
+    return pb_default_request(model, &messages);
+}
+
+fn bh_default_model() -> Str {
+    return bh_s("anthropic.claude-sonnet-4-20250514-v1:0");
+}
+
+fn bh_body_line(req: PbRequest) {
+    let r: PbResJson = pb_body(&req);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_show_json(&r.value));
+}
+
+fn bh_lower_line(model: Str, messages: Vec<PbMessage>) {
+    let r: PbResJsonList = pb_lower_messages(model, &messages);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_show_res_list(&r));
+}
+
+fn bh_repeat(byte: i64, count: i64) -> Str {
+    let out: Str = bh_s("");
+    let chunk: Str = pb_byte_str(byte);
+    let n: i64 = count;
+    while n > 0 {
+        if n % 2 == 1 { out = str_cat(out, chunk); };
+        n = n / 2;
+        if n > 0 { chunk = str_cat(chunk, chunk); };
+    }
+    return out;
+}
+
+fn bh_opt_str_val(v: Option<Str>) -> Str {
+    return bh_opt_str(&v);
+}
+
+fn bh_keys_line(text: Str) {
+    let parsed: Json = bh_j(text);
+    let r: Json = pb_remove_empty_tool_input_keys(&parsed);
+    bh_line(bh_show_json(&r));
+}
+
+fn bh_spec_line(name: Str, description: Str, schema_text: Str) {
+    let tool: PbTool = bh_tool(name, description, bh_j(schema_text));
+    let r: Json = pb_lower_tool_spec(&tool);
+    bh_line(bh_show_json(&r));
+}
+
+fn bh_choice_line(kind: i64, name: Str) {
+    let r: PbOptJson = pb_lower_tool_choice(kind, name);
+    bh_line(bh_opt_json(&r));
+}
+
+fn bh_usage_line(u: PbUsage) {
+    bh_line(bh_show_usage(&u));
+}
+
+fn bh_res_str_line(r: PbResStr) {
+    bh_line(bh_show_res_str(&r));
+}
+
+fn bh_msgbody_line(text: Str) {
+    let r: Json = pb_vertex_messages_body(bh_j(text));
+    bh_line(bh_show_json(&r));
+}
+
+fn bh_vheaders_line(kind: i64, value: Str) {
+    let plan: PbVertexAuthPlan = PbVertexAuthPlan { kind: kind, value: value };
+    let headers: Vec<PbPair> = pb_vertex_auth_headers(&plan);
+    bh_line(bh_show_headers(&headers));
+}
+
+fn bh_c_consts() {
+    bh_case(bh_s("consts"));
+    bh_line(bh_esc(pb_adapter()));
+    bh_line(bh_esc(pb_provider_id()));
+    bh_line(bh_esc(pb_metadata_key()));
+    bh_line(bh_esc(pb_mantle_metadata_key()));
+    bh_line(pb_i64_to_string(pb_min_thinking_budget()));
+}
+
+fn bh_c_urls() {
+    bh_case(bh_s("urls"));
+    bh_line(bh_esc(pb_base_url(bh_s("us-east-1"))));
+    bh_line(bh_esc(pb_base_url(bh_s("eu-west-1"))));
+    bh_line(bh_esc(pb_mantle_base_url(bh_s("us-east-1"), bh_s("/model/x/invoke"))));
+    bh_line(bh_esc(pb_mantle_base_url(bh_s("ap-south-1"), bh_s(""))));
+    bh_line(bh_esc(pb_path(bh_s("anthropic.claude-3-5-sonnet-20241022-v2:0"))));
+    bh_line(bh_esc(pb_path(bh_s("amazon.nova-pro-v1:0"))));
+    bh_line(bh_esc(pb_path(bh_s("a/b c+d"))));
+    bh_line(bh_esc(pb_encode_uri_component(bh_s("abcXYZ019-_.~!'()*"))));
+    bh_line(bh_esc(pb_encode_uri_component(bh_s("a b/c%+"))));
+    bh_line(bh_esc(pb_encode_uri_component(bh_catb(bh_catb(bh_s("caf"), 195), 169))));
+    bh_line(bh_esc(pb_encode_uri_component(bh_s(""))));
+    bh_line(bh_esc(pb_encode_uri_component(bh_catb(bh_catb(bh_catb(bh_s(""), 0), 255), 127))));
+}
+
+fn bh_c_sha() {
+    bh_case(bh_s("sha"));
+    bh_line(pb_sha256_hex(bh_s("")));
+    bh_line(pb_sha256_hex(bh_s("abc")));
+    bh_line(pb_sha256_hex(bh_repeat(97, 55)));
+    bh_line(pb_sha256_hex(bh_repeat(97, 56)));
+    bh_line(pb_sha256_hex(bh_repeat(97, 64)));
+    bh_line(pb_sha256_hex(bh_repeat(97, 1000)));
+    bh_line(pb_sha256_hex(str_cat(bh_catb(bh_catb(bh_catb(bh_s(""), 0), 255), 128), bh_s("abc"))));
+    bh_line(pb_hex_of_raw(pb_hmac_sha256(bh_repeat(11, 20), bh_s("Hi There"))));
+    bh_line(pb_hex_of_raw(pb_hmac_sha256(bh_s("Jefe"), bh_s("what do ya want for nothing?"))));
+    bh_line(pb_hex_of_raw(pb_hmac_sha256(bh_repeat(170, 100), bh_s("long key"))));
+    bh_line(pb_hex_of_raw(pb_hmac_sha256(bh_s(""), bh_s(""))));
+    bh_line(pb_hex_of_raw(pb_hmac_sha256(bh_s("key"), bh_s("The quick brown fox jumps over the lazy dog"))));
+}
+
+fn bh_auth_line(r: PbResAuthPlan) {
+    if r.ok {
+        bh_line(str_cat(bh_s("OK "), bh_show_auth_plan(&r.plan)));
+    } else {
+        bh_line(bh_show_error(&r.error));
+    };
+}
+
+fn bh_c_auth() {
+    bh_case(bh_s("auth"));
+    let env0: Vec<PbPair> = bh_env0();
+    bh_line(bh_esc(pb_resolve_region(None, None, &env0)));
+    let env_r2: Vec<PbPair> = bh_env1(bh_s("AWS_REGION"), bh_s("r2"));
+    bh_line(bh_esc(pb_resolve_region(Some(bh_s("r1")), None, &env_r2)));
+    bh_line(bh_esc(pb_resolve_region(None, Some(bh_creds(bh_s("rc"), None)), &env_r2)));
+    bh_line(bh_esc(pb_resolve_region(None, None, &env_r2)));
+    let env_r3: Vec<PbPair> = bh_env1(bh_s("AWS_DEFAULT_REGION"), bh_s("r3"));
+    bh_line(bh_esc(pb_resolve_region(None, None, &env_r3)));
+    let env_both: Vec<PbPair> = bh_env2(bh_s("AWS_DEFAULT_REGION"), bh_s("r3"), bh_s("AWS_REGION"), bh_s("r2"));
+    bh_line(bh_esc(pb_resolve_region(None, None, &env_both)));
+    bh_line(bh_opt_str_val(pb_bearer_token(None, None, &env0)));
+    bh_line(bh_opt_str_val(pb_bearer_token(Some(bh_s("k1")), None, &env0)));
+    let env_tok: Vec<PbPair> = bh_env1(bh_s("AWS_BEARER_TOKEN_BEDROCK"), bh_s("t1"));
+    bh_line(bh_opt_str_val(pb_bearer_token(None, None, &env_tok)));
+    bh_line(bh_opt_str_val(pb_bearer_token(Some(bh_s("k1")), None, &env_tok)));
+    bh_line(bh_opt_str_val(pb_bearer_token(Some(bh_s("k1")), Some(PbAuthMode::ModeSigv4), &env_tok)));
+    bh_line(bh_opt_str_val(pb_bearer_token(None, Some(PbAuthMode::ModeBearer), &env0)));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, None, None, None, None, &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), Some(bh_s("k1")), None, None, None, None, &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, None, None, None, None, &env_tok));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), Some(bh_s("k1")), None, None, None, Some(PbAuthMode::ModeSigv4), &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, None, None, None, Some(PbAuthMode::ModeBearer), &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), Some(bh_s("k1")), None, None, None, Some(PbAuthMode::ModeBearer), &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, Some(bh_creds(bh_s("rc"), None)), None, None, Some(PbAuthMode::ModeSigv4), &env0));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, Some(bh_creds(bh_s("rc"), None)), None, Some(bh_s("rr")), None, &env0));
+    let env_r9: Vec<PbPair> = bh_env1(bh_s("AWS_REGION"), bh_s("r9"));
+    bh_auth_line(pb_resolve_auth(bh_s("Amazon Bedrock"), None, None, Some(bh_s("prof")), None, None, &env_r9));
+    bh_auth_line(pb_resolve_auth(bh_s("Custom Name"), None, None, None, None, Some(PbAuthMode::ModeBearer), &env0));
+}
+
+fn bh_split_line(u: Str) {
+    let parts: PbUrlParts = pb_split_url(u);
+    bh_line(str_cat(str_cat(str_cat(str_cat(bh_esc(parts.host), bh_s(",")), bh_esc(parts.uri)), bh_s(",")), bh_esc(parts.query)));
+}
+
+fn bh_sign_line(meth: Str, service: Str, url: Str, headers: &Vec<PbPair>, body: Str, credentials: PbCredentials, datetime: Str) {
+    let r: PbResHeaders = pb_sign_request(meth, service, url, headers, body, &credentials, datetime);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_show_headers(&r.headers));
+}
+
+fn bh_headers1(k: Str, v: Str) -> Vec<PbPair> {
+    let headers: Vec<PbPair> = Vec::new();
+    headers.push(PbPair { key: k, value: v });
+    return headers;
+}
+
+fn bh_headers2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<PbPair> {
+    let headers: Vec<PbPair> = Vec::new();
+    headers.push(PbPair { key: k1, value: v1 });
+    headers.push(PbPair { key: k2, value: v2 });
+    return headers;
+}
+
+fn bh_c_sigv4() {
+    bh_case(bh_s("sigv4"));
+    bh_split_line(bh_s("https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse"));
+    bh_split_line(bh_s("https://example.com/a/b?x=1&y=2"));
+    bh_split_line(bh_s("example.com/a/b"));
+    bh_split_line(bh_s("https://example.com"));
+    bh_split_line(bh_s("https://example.com/"));
+    bh_split_line(bh_s("https://example.com?x=1"));
+    bh_split_line(bh_s("example.com:8080/x"));
+    bh_split_line(bh_s("a:b"));
+    bh_split_line(bh_s(""));
+    bh_line(bh_esc(pb_uri_encode(true, bh_s("/model/a b/c"))));
+    bh_line(bh_esc(pb_uri_encode(false, bh_s("/model/a b/c"))));
+    bh_line(bh_esc(pb_uri_encode(false, bh_s("a%2fb%2F%zz%"))));
+    bh_line(bh_esc(pb_uri_encode(false, bh_s("%41%4a%4A"))));
+    bh_line(bh_esc(pb_uri_encode(true, bh_s("a+b&c=d"))));
+    bh_line(bh_esc(pb_uri_encode(false, bh_s("~!'()*"))));
+    bh_line(bh_esc(pb_uri_encode(false, bh_catb(bh_catb(bh_s(""), 195), 169))));
+    bh_line(bh_esc(pb_canonical_query(bh_s(""))));
+    bh_line(bh_esc(pb_canonical_query(bh_s("b=2&a=1"))));
+    bh_line(bh_esc(pb_canonical_query(bh_s("a=1&a=0&b"))));
+    bh_line(bh_esc(pb_canonical_query(bh_s("a=x y&c=%2f"))));
+    bh_line(bh_esc(pb_canonical_query(bh_s("z=1&&a=2"))));
+    let h1: Vec<PbPair> = bh_headers1(bh_s("content-type"), bh_s("application/json"));
+    bh_sign_line(bh_s("POST"), bh_s("bedrock"), bh_s("https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse"), &h1, bh_s("{}"), bh_creds(bh_s("us-east-1"), None), bh_s("20260101T000000Z"));
+    let h2: Vec<PbPair> = bh_headers2(bh_s("X-Custom"), bh_s("  v1  "), bh_s("content-type"), bh_s("text/plain"));
+    bh_sign_line(bh_s("POST"), bh_s("bedrock"), bh_s("https://example.com/a?b=2&a=1"), &h2, bh_s("hello"), bh_creds(bh_s("us-east-1"), Some(bh_s("tok123"))), bh_s("20261231T235959Z"));
+    let h3: Vec<PbPair> = bh_headers1(bh_s("host"), bh_s("override.example"));
+    bh_sign_line(bh_s("GET"), bh_s("bedrock"), bh_s("https://example.com/"), &h3, bh_s(""), bh_creds(bh_s("us-east-1"), None), bh_s("20260101T120000Z"));
+    let h4: Vec<PbPair> = bh_headers1(bh_s("x-amz-date"), bh_s("19990101T000000Z"));
+    bh_sign_line(bh_s("POST"), bh_s("sts"), bh_s("https://example.com/x"), &h4, bh_s("{}"), bh_creds(bh_s("us-east-1"), None), bh_s("20260101T000000Z"));
+    let h0: Vec<PbPair> = bh_env0();
+    bh_sign_line(bh_s("POST"), bh_s("bedrock"), bh_s("https://example.com/x"), &h0, bh_s("{}"), bh_creds(bh_s("us-east-1"), None), bh_s("2026"));
+    let creds_us: PbCredentials = bh_creds(bh_s("us-east-1"), None);
+    let r1: PbResHeaders = pb_sigv4_headers(bh_s("bedrock"), bh_s("https://example.com/x"), bh_s("{}"), &creds_us, bh_s("20260101T000000Z"));
+    bh_line(bh_show_headers(&r1.headers));
+    let creds_eu: PbCredentials = bh_creds(bh_s("eu-west-1"), None);
+    let r2: PbResHeaders = pb_sigv4_headers(bh_s("bedrock-runtime"), bh_s("https://example.com/x"), bh_s("abc"), &creds_eu, bh_s("20260202T030405Z"));
+    bh_line(bh_show_headers(&r2.headers));
+}
+
+fn bh_c_keys() {
+    bh_case(bh_s("keys"));
+    bh_keys_line(bh_s("{\"a\":1,\"\":2,\"b\":{\"\":3,\"c\":[1,{\"\":4,\"d\":5}]}}"));
+    bh_keys_line(bh_s("{\"\":null}"));
+    bh_keys_line(bh_s("[1,\"\",{}]"));
+    bh_keys_line(bh_s("\"plain\""));
+    bh_keys_line(bh_s("42"));
+    bh_line(bh_esc(pb_truncate_name(bh_repeat(120, 64))));
+    bh_line(bh_esc(pb_truncate_name(bh_repeat(120, 65))));
+    bh_line(bh_esc(pb_truncate_name(bh_s("short"))));
+    bh_line(bh_esc(pb_truncate_name(bh_s(""))));
+}
+
+fn bh_c_document_name() {
+    bh_case(bh_s("document-name"));
+    let st: PbMediaState = pb_make_media_state(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"));
+    bh_line(bh_esc(pb_document_name(&st, None)));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("report.PDF")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("report.pdf")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("a/b.txt")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("...")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("my file (final) [v2].docx")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("a---b___c.txt")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("report.pdf")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(str_cat(bh_repeat(110, 210), bh_s(".txt"))))));
+    bh_line(bh_esc(pb_document_name(&st, Some(str_cat(bh_repeat(110, 210), bh_s(".txt"))))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("  spaced  name  .txt")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s("noext")))));
+    bh_line(bh_esc(pb_document_name(&st, Some(bh_s(".hidden")))));
+}
+
+fn bh_media_line(model: Str, asset: PbAsset, filename: Option<Str>) {
+    let st: PbMediaState = pb_make_media_state(model);
+    let r: PbResJsonList = pb_lower_media_part(&st, &asset, filename);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_show_res_list(&r));
+}
+
+fn bh_c_media() {
+    bh_case(bh_s("media"));
+    let model: Str = bh_default_model();
+    bh_media_line(model, bh_asset_bytes(str_cat(bh_catb(bh_s(""), 137), bh_s("PNGdata")), bh_s("image/png")), None);
+    bh_media_line(model, bh_asset_b64(bh_s("aGVsbG8="), bh_s("image/jpeg")), None);
+    bh_media_line(model, bh_asset_b64(bh_s("aGVs bG8="), bh_s("image/jpeg")), None);
+    bh_media_line(model, bh_asset_b64(bh_s("!!!"), bh_s("image/jpeg")), None);
+    bh_media_line(model, bh_asset_url(bh_s("https://x/y.png"), bh_s("image/png")), None);
+    bh_media_line(model, bh_asset_ref(bh_s("r1"), bh_s("image/png")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("gifdata"), bh_s("image/gif")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("webp"), bh_s("image/webp")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("tiff"), bh_s("image/tiff")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("x"), bh_s("IMAGE/PNG")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("snd"), bh_s("audio/mpeg; codecs=x")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("snd"), bh_s("audio/wav")), None);
+    bh_media_line(model, bh_asset_url(bh_s("s3://bucket/key.mp3"), bh_s("audio/mpeg")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("vid"), bh_s("video/mp4")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("vid"), bh_s("video/quicktime")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("vid"), bh_s("video/mp4; x=1")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("%PDF"), bh_s("application/pdf")), Some(bh_s("doc.pdf")));
+    bh_media_line(model, bh_asset_bytes(bh_s("%PDF"), bh_s("application/pdf")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("txt"), bh_s("text/plain")), Some(bh_s("notes.txt")));
+    bh_media_line(model, bh_asset_bytes(bh_s("csv"), bh_s("text/csv")), Some(bh_s("data.csv")));
+    bh_media_line(model, bh_asset_bytes(bh_s("zip"), bh_s("application/zip")), None);
+    bh_media_line(model, bh_asset_bytes(bh_s("bin"), bh_s("application/octet-stream")), None);
+    let mb_asset: PbAsset = bh_asset_b64(bh_s("aGVsbG8="), bh_s("image/png"));
+    let mb: PbResStr = pb_media_base64(&mb_asset);
+    bh_line(bh_esc(mb.value));
+    let ms1_asset: PbAsset = bh_asset_url(bh_s("s3://b/k"), bh_s("audio/mpeg"));
+    let ms1: PbResJson = pb_media_source(&ms1_asset);
+    bh_line(bh_show_json(&ms1.value));
+    let ms2_asset: PbAsset = bh_asset_url(bh_s("https://x"), bh_s("audio/mpeg"));
+    let ms2: PbResJson = pb_media_source(&ms2_asset);
+    if ms2.raised != 0 { bh_raised_line(ms2.raised, ms2.raised_msg); } else { bh_line(bh_show_json(&ms2.value)); };
+}
+
+fn bh_lower_case_1() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgSystem(bh_s("be helpful")))); }
+fn bh_lower_case_2() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgSystem(bh_s("a & b <c>")))); }
+fn bh_lower_case_3() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgSystem(bh_s("   ")))); }
+fn bh_lower_case_4() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgUser(bh_s("hello")))); }
+fn bh_lower_case_5() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgUser(bh_s("  ")))); }
+fn bh_lower_case_6() { bh_lower_line(bh_s(""), bh_msgs2(PbMessage::MsgUser(bh_s("one")), PbMessage::MsgUser(bh_s("two")))); }
+fn bh_lower_case_7() { bh_lower_line(bh_s(""), bh_msgs2(PbMessage::MsgSystem(bh_s("sys")), PbMessage::MsgUser(bh_s("hi")))); }
+fn bh_lower_case_8() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst_text(bh_s("answer")))); }
+fn bh_lower_case_9() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst_text(bh_s("")))); }
+fn bh_lower_case_10() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), Some(bh_s("think")), Some(bh_s("sig1")), None, bh_calls0()))); }
+fn bh_lower_case_11() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), None, Some(bh_s("sig1")), None, bh_calls0()))); }
+fn bh_lower_case_12() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), None, None, Some(bh_s("cmVk")), bh_calls0()))); }
+fn bh_lower_case_13() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), None, Some(bh_s("  ")), Some(bh_s("cmVk")), bh_calls0()))); }
+fn bh_lower_case_14() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), Some(bh_s("think")), None, None, bh_calls0()))); }
+fn bh_lower_case_15() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s("t"), None, None, None, bh_calls1(bh_call(bh_s("id1"), bh_s("lookup"), bh_j(bh_s("{\"q\":\"x\",\"\":1,\"n\":{\"\":2,\"y\":3}}"))))))); }
+fn bh_lower_case_16() { bh_lower_line(bh_s(""), bh_msgs1(bh_asst(bh_s(""), None, None, None, bh_calls1(bh_call(bh_s("id2"), bh_repeat(110, 70), bh_j(bh_s("{}"))))))); }
+fn bh_lower_case_17() { bh_lower_line(bh_s(""), bh_msgs1(bh_tool_result(bh_s("id1"), bh_s("done"), None, false))); }
+fn bh_lower_case_18() { bh_lower_line(bh_s(""), bh_msgs1(bh_tool_result(bh_s("id1"), bh_s("done"), Some(bh_j(bh_s("{\"r\":1}"))), true))); }
+fn bh_lower_case_19() { bh_lower_line(bh_s(""), bh_msgs1(bh_trc(bh_s("id1"), bh_parts1(bh_text_part(bh_s("result text"))), false))); }
+fn bh_lower_case_20() { bh_lower_line(bh_s(""), bh_msgs1(bh_trc(bh_s("id1"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("snd"), bh_s("audio/mpeg")), None)), false))); }
+fn bh_lower_case_21() { bh_lower_line(bh_s(""), bh_msgs1(bh_trc(bh_s("id1"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("vid"), bh_s("video/mp4")), None)), true))); }
+fn bh_lower_case_22() { bh_lower_line(bh_s(""), bh_msgs1(bh_trc(bh_s("id1"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None)), false))); }
+fn bh_lower_case_23() { bh_lower_line(bh_s(""), bh_msgs1(bh_trc(bh_s("id1"), bh_parts2(bh_text_part(bh_s("see")), bh_media_part(bh_asset_bytes(bh_s("snd"), bh_s("audio/wav")), None)), false))); }
+
+fn bh_lower_case_24() {
+    let msgs_before: Vec<PbMessage> = Vec::new();
+    bh_msgs_push(&msgs_before, PbMessage::MsgUser(bh_s("before")));
+    bh_msgs_push(&msgs_before, bh_trc(bh_s("i"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("snd"), bh_s("audio/mpeg")), None)), false));
+    bh_msgs_push(&msgs_before, PbMessage::MsgUser(bh_s("after")));
+    bh_lower_line(bh_s(""), msgs_before);
+}
+
+fn bh_lower_case_25() { bh_lower_line(bh_default_model(), bh_msgs2(PbMessage::MsgUser(bh_s("before")), bh_trc(bh_s("i"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None)), false))); }
+fn bh_lower_case_26() { bh_lower_line(bh_s("amazon.nova-pro-v1:0"), bh_msgs1(bh_trc(bh_s("i"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None)), false))); }
+fn bh_lower_case_27() { bh_lower_line(bh_s(""), bh_msgs2(bh_trc(bh_s("i"), bh_parts1(bh_media_part(bh_asset_bytes(bh_s("snd"), bh_s("audio/mpeg")), None)), false), bh_asst_text(bh_s("next")))); }
+fn bh_lower_case_28() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgUserContent(bh_parts2(bh_text_part(bh_s("hi")), bh_text_part(bh_s("  ")))))); }
+fn bh_lower_case_29() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgUserContent(Vec::new()))); }
+fn bh_lower_case_30() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgUserContent(bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None))))); }
+fn bh_lower_case_31() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgAssistantContent(bh_parts1(bh_text_part(bh_s("hi")))))); }
+fn bh_lower_case_32() { bh_lower_line(bh_s(""), bh_msgs1(PbMessage::MsgAssistantContent(bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None))))); }
+
+fn bh_c_lower() {
+    bh_case(bh_s("lower"));
+    bh_lower_case_1();
+    bh_lower_case_2();
+    bh_lower_case_3();
+    bh_lower_case_4();
+    bh_lower_case_5();
+    bh_lower_case_6();
+    bh_lower_case_7();
+    bh_lower_case_8();
+    bh_lower_case_9();
+    bh_lower_case_10();
+    bh_lower_case_11();
+    bh_lower_case_12();
+    bh_lower_case_13();
+    bh_lower_case_14();
+    bh_lower_case_15();
+    bh_lower_case_16();
+    bh_lower_case_17();
+    bh_lower_case_18();
+    bh_lower_case_19();
+    bh_lower_case_20();
+    bh_lower_case_21();
+    bh_lower_case_22();
+    bh_lower_case_23();
+    bh_lower_case_24();
+    bh_lower_case_25();
+    bh_lower_case_26();
+    bh_lower_case_27();
+    bh_lower_case_28();
+    bh_lower_case_29();
+    bh_lower_case_30();
+    bh_lower_case_31();
+    bh_lower_case_32();
+}
+
+fn bh_supported_line(model: Str, explicit_kind: i64, target: Str) {
+    let msgs: Vec<PbMessage> = bh_msgs0();
+    let r: PbRequest = bh_req(model, msgs);
+    if explicit_kind != 0 {
+        r.opts.explicit_kind = explicit_kind;
+        if explicit_kind == 3 { r.opts.explicit_targets.push(target); };
+    };
+    bh_line(str_cat(str_cat(bh_bool(pb_cache_supported(&r)), bh_s(",")), bh_bool(pb_cache_ttl_1h(&r))));
+}
+
+fn bh_point_line(model: Str, hint: Option<PbHint>) {
+    let msgs: Vec<PbMessage> = bh_msgs0();
+    let r: PbRequest = bh_req(model, msgs);
+    let bp: PbBreakpoints = pb_cache_new_breakpoints(4);
+    let b: PbOptJson = pb_cache_point_block(&r, &bp, hint);
+    let out: Str = str_cat(bh_opt_json(&b), bh_s(",rem="));
+    out = str_cat(out, pb_i64_to_string(bp.remaining));
+    out = str_cat(out, bh_s(",drop="));
+    out = str_cat(out, pb_i64_to_string(bp.dropped));
+    bh_line(out);
+}
+
+fn bh_abstract_line(m: PbMessage) {
+    let a: PbCacheMessage = pb_abstract_message(&m);
+    let kinds: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(a.content) {
+        if i > 0 { kinds = str_cat(kinds, bh_s(",")); };
+        kinds = str_cat(kinds, bh_esc(a.content[i].kind));
+        i = i + 1;
+    }
+    kinds = str_cat(kinds, bh_s("]"));
+    bh_line(str_cat(str_cat(str_cat(bh_esc(a.role), bh_s(":")), kinds), str_cat(bh_s(","), bh_bool(a.marker))));
+}
+
+fn bh_show_marks(marks: &Vec<PbOptJson>) -> Str {
+    let out: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(marks) {
+        if i > 0 { out = str_cat(out, bh_s(",")); };
+        out = str_cat(out, bh_opt_json(&marks[i]));
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("]"));
+}
+
+fn bh_markers_line(r: PbRequest) {
+    let markers: PbMarkers = pb_cache_markers(&r);
+    let out: Str = str_cat(bh_s("tools="), bh_show_marks(&markers.tool_markers));
+    out = str_cat(out, bh_s(",sys="));
+    out = str_cat(out, bh_show_marks(&markers.system_markers));
+    out = str_cat(out, bh_s(",msg=["));
+    let i: i64 = 0;
+    while i < len(markers.message_markers) {
+        if i > 0 { out = str_cat(out, bh_s(";")); };
+        out = str_cat(out, bh_show_marks(&markers.message_markers[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, bh_s("]"));
+    bh_line(out);
+}
+
+fn bh_c_cache_a() {
+    bh_supported_line(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"), 0, bh_s(""));
+    bh_supported_line(bh_s("anthropic.claude-3-5-sonnet-20241022-v2:0"), 0, bh_s(""));
+    bh_supported_line(bh_s("anthropic.claude-3-opus-20240229-v1:0"), 0, bh_s(""));
+    bh_supported_line(bh_s("anthropic.claude-instant-v1"), 0, bh_s(""));
+    bh_supported_line(bh_s("amazon.nova-pro-v1:0"), 0, bh_s(""));
+    bh_supported_line(bh_s("amazon.nova-pro-v1:0"), 3, bh_s("tools"));
+    bh_supported_line(bh_s("amazon.nova-pro-v1:0"), 3, bh_s("system"));
+    bh_supported_line(bh_s("ANTHROPIC.CLAUDE-SONNET-4"), 0, bh_s(""));
+    bh_point_line(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"), None);
+    bh_point_line(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"), Some(PbHint { ttl: None }));
+    bh_point_line(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"), Some(PbHint { ttl: Some(bh_s("1h")) }));
+    bh_point_line(bh_s("anthropic.claude-3-5-sonnet-20241022-v2:0"), Some(PbHint { ttl: Some(bh_s("1h")) }));
+    bh_point_line(bh_s("anthropic.claude-sonnet-4-20250514-v1:0"), Some(PbHint { ttl: Some(bh_s("5m")) }));
+    bh_point_line(bh_s("amazon.nova-pro-v1:0"), Some(PbHint { ttl: None }));
+}
+
+fn bh_cache_markers_1() {
+    bh_markers_line(bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi")))));
+}
+
+fn bh_cache_markers_2() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs2(PbMessage::MsgUser(bh_s("hi")), bh_asst_text(bh_s("yo"))));
+    r.opts.cache_kind = 1;
+    bh_markers_line(r);
+}
+
+fn bh_cache_markers_3() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.cache_kind = 2;
+    r.opts.explicit_kind = 1;
+    bh_markers_line(r);
+}
+
+fn bh_cache_markers_4() {
+    let msgs: Vec<PbMessage> = Vec::new();
+    bh_msgs_push(&msgs, PbMessage::MsgUser(bh_s("one")));
+    bh_msgs_push(&msgs, PbMessage::MsgUser(bh_s("two")));
+    bh_msgs_push(&msgs, bh_asst_text(bh_s("three")));
+    let r: PbRequest = bh_req(bh_default_model(), msgs);
+    r.opts.cache_kind = 3;
+    r.opts.cache_tools = Some(false);
+    r.opts.cache_system = Some(true);
+    r.opts.cache_messages_kind = 4;
+    r.opts.cache_messages_tail = 1;
+    r.opts.cache_ttl = Some(bh_s("1h"));
+    r.core.system.push(bh_s("sys1"));
+    r.core.system.push(bh_s("  "));
+    r.vecs.t.tools.push(bh_tool(bh_s("t1"), bh_s("d"), bh_j(bh_s("{}"))));
+    bh_markers_line(r);
+}
+
+fn bh_cache_markers_5() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(bh_asst(bh_s("t"), Some(bh_s("r")), Some(bh_s("s")), None, bh_calls1(bh_call(bh_s("i"), bh_s("n"), bh_j(bh_s("{}")))))));
+    r.opts.cache_kind = 1;
+    r.opts.cache_manual.entries.push(PbManualEntry { scope: 2, index: 0, part_index: 0, ttl: Some(bh_s("1h")) });
+    r.opts.cache_manual.entries.push(PbManualEntry { scope: 2, index: 0, part_index: 1, ttl: None });
+    r.opts.cache_manual.entries.push(PbManualEntry { scope: 2, index: 0, part_index: 2, ttl: None });
+    bh_markers_line(r);
+}
+
+fn bh_cache_markers_6() {
+    let msgs5: Vec<PbMessage> = Vec::new();
+    bh_msgs_push(&msgs5, PbMessage::MsgUser(bh_s("a")));
+    bh_msgs_push(&msgs5, PbMessage::MsgUser(bh_s("b")));
+    bh_msgs_push(&msgs5, PbMessage::MsgUser(bh_s("c")));
+    bh_msgs_push(&msgs5, PbMessage::MsgUser(bh_s("d")));
+    bh_msgs_push(&msgs5, PbMessage::MsgUser(bh_s("e")));
+    let r: PbRequest = bh_req(bh_default_model(), msgs5);
+    r.opts.cache_kind = 1;
+    r.opts.explicit_kind = 3;
+    r.opts.explicit_targets.push(bh_s("messages"));
+    r.opts.explicit_max = Some(1);
+    bh_markers_line(r);
+}
+
+fn bh_c_cache_b() {
+    bh_abstract_line(PbMessage::MsgSystem(bh_s("x")));
+    bh_abstract_line(PbMessage::MsgUser(bh_s("x")));
+    bh_abstract_line(PbMessage::MsgUserContent(bh_parts2(bh_text_part(bh_s("a")), bh_media_part(bh_asset_bytes(bh_s("p"), bh_s("image/png")), None))));
+    bh_abstract_line(bh_asst(bh_s("t"), Some(bh_s("r")), None, None, bh_calls1(bh_call(bh_s("i"), bh_s("n"), bh_j(bh_s("{}"))))));
+    bh_abstract_line(bh_asst_text(bh_s("  ")));
+    bh_abstract_line(bh_asst(bh_s(""), None, Some(bh_s("s")), None, bh_calls0()));
+    bh_abstract_line(PbMessage::MsgAssistantContent(bh_parts1(bh_text_part(bh_s("a")))));
+    bh_abstract_line(bh_tool_result(bh_s("i"), bh_s("c"), None, false));
+    bh_cache_markers_1();
+    bh_cache_markers_2();
+    bh_cache_markers_3();
+    bh_cache_markers_4();
+    bh_cache_markers_5();
+    bh_cache_markers_6();
+}
+
+fn bh_c_cache() {
+    bh_case(bh_s("cache"));
+    bh_c_cache_a();
+    bh_c_cache_b();
+}
+
+fn bh_effort_line(model: Str, effort: Str) {
+    let fields: Vec<JsonField> = pb_effort_fields(model, effort);
+    let out: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, bh_s(",")); };
+        out = str_cat(out, str_cat(str_cat(bh_esc(fields[i].key), bh_s(":")), bh_show_json(&fields[i].value)));
+        i = i + 1;
+    }
+    bh_line(str_cat(out, bh_s("]")));
+}
+
+fn bh_project_ids(messages: &Vec<PbMessage>) -> Vec<Str> {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let msg: PbMessage = messages[i];
+        match msg {
+            PbMessage::MsgAssistant(a_box) => {
+                let a: PbAssistant = a_box[0];
+                let j: i64 = 0;
+                while j < len(a.tool_calls) {
+                    ids.push(a.tool_calls[j].id);
+                    j = j + 1;
+                }
+            },
+            PbMessage::MsgToolResult(tr_box) => { ids.push(tr_box[0].id); },
+            PbMessage::MsgToolResultContent(trc_box) => { ids.push(trc_box[0].id); },
+            PbMessage::MsgSystem(t) => { },
+            PbMessage::MsgUser(t) => { },
+            PbMessage::MsgUserContent(parts) => { },
+            PbMessage::MsgAssistantContent(parts) => { },
+        }
+        i = i + 1;
+    }
+    return ids;
+}
+
+fn bh_project_line(model: Str, messages: Vec<PbMessage>) {
+    let projected: Vec<PbMessage> = pb_project_mistral_tool_ids(model, &messages);
+    let ids: Vec<Str> = bh_project_ids(&projected);
+    let out: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(ids) {
+        if i > 0 { out = str_cat(out, bh_s(",")); };
+        out = str_cat(out, bh_esc(ids[i]));
+        i = i + 1;
+    }
+    bh_line(str_cat(out, bh_s("]")));
+}
+
+fn bh_c_tools() {
+    bh_case(bh_s("tools"));
+    bh_spec_line(bh_s("lookup"), bh_s("find things"), bh_s("{\"type\":\"object\"}"));
+    bh_spec_line(bh_s("lookup"), bh_s("  "), bh_s("{\"type\":\"object\"}"));
+    bh_choice_line(1, bh_s(""));
+    bh_choice_line(2, bh_s(""));
+    bh_choice_line(3, bh_s(""));
+    bh_choice_line(4, bh_s("lookup"));
+    bh_line(bh_bool(pb_is_nova2(bh_s("amazon.nova-2-lite-v1:0"))));
+    bh_line(bh_bool(pb_is_nova2(bh_s("amazon.nova-pro-v1:0"))));
+    bh_line(bh_bool(pb_is_nova2(bh_s("AMAZON.NOVA-2"))));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("anthropic.claude-sonnet-4-6"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("anthropic.claude-sonnet-4-5"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("anthropic.claude-opus-5-1"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("claude-4"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("claude-4"), 4, 0)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("claude-5"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("Claude-4-6"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("anthropic.claude-sonnet-4-99999999999999999999999"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("no-claude-here"), 4, 6)));
+    bh_line(bh_bool(pb_claude_at_least(bh_s("anthropic.claude-3-7-sonnet"), 4, 6)));
+    bh_line(bh_bool(pb_supports_adaptive_thinking(bh_s("anthropic.claude-sonnet-4-6"))));
+    bh_line(bh_bool(pb_supports_adaptive_thinking(bh_s("anthropic.claude-sonnet-4-5"))));
+    bh_effort_line(bh_s("anthropic.claude-sonnet-4-6"), bh_s("high"));
+    bh_effort_line(bh_s("openai.gpt-oss-120b"), bh_s("low"));
+    bh_effort_line(bh_s("openai.gpt-5"), bh_s("medium"));
+    bh_effort_line(bh_s("xai.grok-4"), bh_s("high"));
+    bh_effort_line(bh_s("amazon.nova-pro"), bh_s("high"));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(10000, Some(1000))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(100, Some(1000))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(500, Some(1000))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(501, Some(1000))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(0, Some(1000))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(0 - 5, Some(100))));
+    bh_line(pb_i64_to_string(pb_fit_thinking_budget(777, None)));
+    bh_line(bh_bool(pb_is_mistral_model(bh_s("mistral.mistral-large-3"))));
+    bh_line(bh_bool(pb_is_mistral_model(bh_s("MISTRAL.MISTRAL-LARGE"))));
+    bh_line(bh_bool(pb_is_mistral_model(bh_s("anthropic.claude"))));
+    bh_project_line(bh_s("mistral.mistral-large-3"), bh_msgs2(bh_asst(bh_s(""), None, None, None, bh_calls2(bh_call(bh_s("short"), bh_s("n"), bh_j(bh_s("{}"))), bh_call(bh_s("valid1234"), bh_s("n"), bh_j(bh_s("{}"))))), bh_tool_result(bh_s("short"), bh_s("c"), None, false)));
+    bh_project_line(bh_s("anthropic.claude"), bh_msgs1(bh_asst(bh_s(""), None, None, None, bh_calls1(bh_call(bh_s("short"), bh_s("n"), bh_j(bh_s("{}")))))));
+    bh_project_line(bh_s("mistral.mistral-large-3"), bh_msgs1(bh_asst(bh_s(""), None, None, None, bh_calls2(bh_call(bh_s("valid1234"), bh_s("n"), bh_j(bh_s("{}"))), bh_call(bh_s("valid1234"), bh_s("n"), bh_j(bh_s("{}")))))));
+}
+
+fn bh_body_case_1() {
+    bh_body_line(bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi")))));
+}
+
+fn bh_body_case_2() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.core.system.push(bh_s("be terse"));
+    r.core.system.push(bh_s("  "));
+    bh_body_line(r);
+}
+
+fn bh_body_case_3() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 100;
+    r.core.temperature = Some(f64_to_bits(0.5));
+    r.core.top_p = Some(f64_to_bits(0.9));
+    r.core.top_k = Some(40);
+    r.core.has_stop = true;
+    r.core.stop_sequences.push(bh_s("STOP"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_4() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.core.has_stop = true;
+    bh_body_line(r);
+}
+
+fn bh_body_case_5() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 10;
+    r.core.has_stop = true;
+    bh_body_line(r);
+}
+
+fn bh_body_case_6() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 1;
+    r.opts.a.thinking_budget = 10000;
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 1000;
+    bh_body_line(r);
+}
+
+fn bh_body_case_7() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 1;
+    r.opts.a.thinking_budget = 100;
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 1000;
+    bh_body_line(r);
+}
+
+fn bh_body_case_8() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 2;
+    r.opts.a.thinking_display = Some(bh_s("summarized"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_9() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 2;
+    bh_body_line(r);
+}
+
+fn bh_body_case_10() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 3;
+    bh_body_line(r);
+}
+
+fn bh_body_case_11() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-sonnet-4-6"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("high"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_12() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-sonnet-4-5"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("high"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_13() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-opus-5-1"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("low"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_14() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-opus-5-1"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("low"));
+    r.opts.a.block_binding_capability = Some(false);
+    bh_body_line(r);
+}
+
+fn bh_body_case_15() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-sonnet-4-5"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("low"));
+    r.opts.a.block_binding_capability = Some(true);
+    bh_body_line(r);
+}
+
+fn bh_body_case_16() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-opus-5-1"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("low"));
+    r.opts.a.body_thinking_type = Some(bh_s("between_tools"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_17() {
+    let r: PbRequest = bh_req(bh_s("anthropic.claude-opus-5-1"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.thinking_kind = 1;
+    r.opts.a.thinking_budget = 2048;
+    r.opts.a.effort = Some(bh_s("low"));
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 8192;
+    bh_body_line(r);
+}
+
+fn bh_body_case_18() {
+    let r: PbRequest = bh_req(bh_s("amazon.nova-2-lite-v1:0"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("high"));
+    r.core.has_max_tokens = true;
+    r.core.max_tokens = 500;
+    bh_body_line(r);
+}
+
+fn bh_body_case_19() {
+    let r: PbRequest = bh_req(bh_s("openai.gpt-oss-120b"), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.effort = Some(bh_s("medium"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_20() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.vecs.t.tools.push(bh_tool(bh_s("lookup"), bh_s("find"), bh_j(bh_s("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}"))));
+    r.opts.tool_choice_kind = 1;
+    bh_body_line(r);
+}
+
+fn bh_body_case_21() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.vecs.t.tools.push(bh_tool(bh_s("lookup"), bh_s(""), bh_j(bh_s("{}"))));
+    r.opts.tool_choice_kind = 4;
+    r.opts.tool_choice_name = bh_s("lookup");
+    bh_body_line(r);
+}
+
+fn bh_body_case_22() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.vecs.t.tools.push(bh_tool(bh_s("lookup"), bh_s(""), bh_j(bh_s("{}"))));
+    r.opts.tool_choice_kind = 2;
+    bh_body_line(r);
+}
+
+fn bh_body_case_23() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.a.service_tier = Some(bh_s("priority"));
+    r.opts.b.has_guardrail = true;
+    r.opts.b.guardrail_identifier = bh_s("gr1");
+    r.opts.b.guardrail_version = bh_s("2");
+    r.opts.b.guardrail_trace = Some(bh_s("enabled"));
+    r.opts.b.guardrail_mode = Some(bh_s("async"));
+    r.opts.b.has_metadata = true;
+    r.opts.b.request_metadata.push(PbPair { key: bh_s("k1"), value: bh_s("v1") });
+    r.opts.b.request_metadata.push(PbPair { key: bh_s("k2"), value: bh_s("v2") });
+    bh_body_line(r);
+}
+
+fn bh_body_case_24() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.b.has_output_format = true;
+    r.opts.b.output_type = bh_s("json_schema");
+    r.opts.b.output_schema = pb_json_box(bh_j(bh_s("{\"type\":\"object\",\"x\":1.5,\"n\":2}")));
+    r.opts.b.output_name = Some(bh_s("schema-name"));
+    bh_body_line(r);
+}
+
+fn bh_body_case_25() {
+    let r: PbRequest = bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUser(bh_s("hi"))));
+    r.opts.cache_kind = 1;
+    r.core.system.push(bh_s("sys"));
+    r.vecs.t.tools.push(bh_tool(bh_s("t1"), bh_s("d"), bh_j(bh_s("{}"))));
+    bh_body_line(r);
+}
+
+fn bh_body_case_26() {
+    let msgs: Vec<PbMessage> = bh_msgs2(bh_asst(bh_s(""), None, None, None, bh_calls1(bh_call(bh_s("short"), bh_s("lookup"), bh_j(bh_s("{\"q\":1}"))))), bh_tool_result(bh_s("short"), bh_s("ok"), None, false));
+    let r: PbRequest = bh_req(bh_s("mistral.mistral-large-3"), msgs);
+    r.vecs.t.tools.push(bh_tool(bh_s("lookup"), bh_s("d"), bh_j(bh_s("{}"))));
+    bh_body_line(r);
+}
+
+fn bh_body_case_27() {
+    bh_body_line(bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgUserContent(bh_parts2(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None), bh_text_part(bh_s("look")))))));
+}
+
+fn bh_body_case_28() {
+    bh_body_line(bh_req(bh_default_model(), bh_msgs1(PbMessage::MsgAssistantContent(bh_parts1(bh_media_part(bh_asset_bytes(bh_s("png"), bh_s("image/png")), None))))));
+}
+
+fn bh_c_body() {
+    bh_case(bh_s("body"));
+    bh_body_case_1();
+    bh_body_case_2();
+    bh_body_case_3();
+    bh_body_case_4();
+    bh_body_case_5();
+    bh_body_case_6();
+    bh_body_case_7();
+    bh_body_case_8();
+    bh_body_case_9();
+    bh_body_case_10();
+    bh_body_case_11();
+    bh_body_case_12();
+    bh_body_case_13();
+    bh_body_case_14();
+    bh_body_case_15();
+    bh_body_case_16();
+    bh_body_case_17();
+    bh_body_case_18();
+    bh_body_case_19();
+    bh_body_case_20();
+    bh_body_case_21();
+    bh_body_case_22();
+    bh_body_case_23();
+    bh_body_case_24();
+    bh_body_case_25();
+    bh_body_case_26();
+    bh_body_case_27();
+    bh_body_case_28();
+}
+
+fn bh_classify_line(message: Str, status: Option<i64>, raw_body: Option<Str>) {
+    let e: PbError = pb_classify_bedrock(message, status, raw_body);
+    bh_line(bh_show_error(&e));
+}
+
+fn bh_c_classify() {
+    bh_case(bh_s("classify"));
+    bh_classify_line(bh_s("ThrottlingException: rate exceeded"), Some(429), None);
+    bh_classify_line(bh_s("ValidationException: bad input"), Some(400), None);
+    bh_classify_line(bh_s("internal error"), Some(500), None);
+    bh_classify_line(bh_s("something odd"), None, None);
+    bh_classify_line(bh_s("stream error"), Some(503), Some(bh_s("{\"exception\":{\"type\":\"throttlingException\"}}")));
+    bh_classify_line(bh_s("model not found"), Some(404), Some(bh_s("{\"message\":\"nope\"}")));
+    bh_classify_line(bh_s("x"), None, None);
+}
+
+fn bh_show_usage(u: &PbUsage) -> Str {
+    if !u.has { return bh_s("-"); };
+    let out: Str = str_cat(bh_s("usage(ctx="), bh_opt_f64(&u.context_tokens));
+    out = str_cat(out, bh_s(",in="));
+    out = str_cat(out, bh_opt_f64(&u.input_tokens));
+    out = str_cat(out, bh_s(",out="));
+    out = str_cat(out, bh_opt_f64(&u.output_tokens));
+    out = str_cat(out, bh_s(",nc="));
+    out = str_cat(out, bh_opt_f64(&u.non_cached_input_tokens));
+    out = str_cat(out, bh_s(",cr="));
+    out = str_cat(out, bh_opt_f64(&u.cache_read_input_tokens));
+    out = str_cat(out, bh_s(",cw="));
+    out = str_cat(out, bh_opt_f64(&u.cache_write_input_tokens));
+    out = str_cat(out, bh_s(",rsn="));
+    out = str_cat(out, bh_opt_f64(&u.reasoning_tokens));
+    out = str_cat(out, bh_s(",tot="));
+    out = str_cat(out, bh_opt_f64(&u.total_tokens));
+    out = str_cat(out, bh_s(",cost="));
+    out = str_cat(out, bh_opt_f64(&u.cost_usd));
+    out = str_cat(out, bh_s(",src="));
+    out = str_cat(out, bh_opt_str(&u.cost_source));
+    return str_cat(out, bh_s(")"));
+}
+
+fn bh_finish_reason_name(kind: i64) -> Str {
+    if kind == 0 { return bh_s("stop"); };
+    if kind == 1 { return bh_s("length"); };
+    if kind == 2 { return bh_s("tool-calls"); };
+    if kind == 3 { return bh_s("content-filter"); };
+    if kind == 4 { return bh_s("error"); };
+    return bh_s("unknown");
+}
+
+fn bh_show_native(e: &PbEvent) -> Str {
+    match e.native_key {
+        Some(key) => {
+            let fields: Vec<JsonField> = Vec::new();
+            fields.push(JsonField { key: key, value: Json::Obj(e.native_fields) });
+            let obj: Json = Json::Obj(fields);
+            return bh_show_json(&obj);
+        },
+        None => { return bh_s("-"); },
+    }
+    return bh_s("-");
+}
+
+fn bh_show_event(e: &PbEvent) -> Str {
+    let out: Str = bh_s("?");
+    if e.kind == 0 {
+        out = str_cat(str_cat(bh_s("text-start("), bh_esc(e.id)), bh_s(")"));
+    } else if e.kind == 1 {
+        out = str_cat(str_cat(str_cat(bh_s("text-delta("), bh_esc(e.id)), bh_s(",")), str_cat(bh_esc(e.text), bh_s(")")));
+    } else if e.kind == 2 {
+        out = str_cat(str_cat(str_cat(bh_s("text-end("), bh_esc(e.id)), bh_s(",-")), bh_s(")"));
+    } else if e.kind == 3 {
+        out = str_cat(str_cat(bh_s("reasoning-start("), bh_esc(e.id)), bh_s(")"));
+    } else if e.kind == 4 {
+        out = str_cat(str_cat(str_cat(bh_s("reasoning-delta("), bh_esc(e.id)), bh_s(",")), str_cat(bh_esc(e.text), bh_s(")")));
+    } else if e.kind == 5 {
+        out = str_cat(bh_s("reasoning-end("), bh_esc(e.id));
+        out = str_cat(out, bh_s(",-,"));
+        out = str_cat(out, bh_show_native(e));
+        out = str_cat(out, bh_s(")"));
+    } else if e.kind == 6 {
+        out = str_cat(str_cat(str_cat(bh_s("tool-input-start("), bh_esc(e.id)), bh_s(",")), str_cat(bh_esc(e.name), bh_s(")")));
+    } else if e.kind == 7 {
+        out = str_cat(bh_s("tool-input-delta("), bh_esc(e.id));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_esc(e.name));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_esc(e.text));
+        out = str_cat(out, bh_s(")"));
+    } else if e.kind == 8 {
+        out = str_cat(str_cat(str_cat(bh_s("tool-input-end("), bh_esc(e.id)), bh_s(",")), str_cat(bh_esc(e.name), bh_s(")")));
+    } else if e.kind == 9 {
+        out = str_cat(bh_s("tool-input-error("), bh_esc(e.id));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_esc(e.name));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_esc(e.raw_text));
+        out = str_cat(out, bh_s(")"));
+    } else if e.kind == 10 {
+        out = str_cat(bh_s("tool-call("), bh_esc(e.id));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_esc(e.name));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_show_json(&e.json_box[0]));
+        out = str_cat(out, bh_s(")"));
+    } else if e.kind == 11 {
+        out = str_cat(bh_s("finish("), bh_finish_reason_name(e.finish_reason));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_opt_str(&e.finish_raw));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_opt_str(&e.finish_detail));
+        out = str_cat(out, bh_s(","));
+        out = str_cat(out, bh_show_usage(&e.usage));
+        out = str_cat(out, bh_s(")"));
+    } else if e.kind == 12 {
+        out = str_cat(str_cat(bh_s("raw("), bh_show_json(&e.json_box[0])), bh_s(")"));
+    };
+    return out;
+}
+
+fn bh_show_events(events: &Vec<PbEvent>) -> Str {
+    let out: Str = bh_s("[");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { out = str_cat(out, bh_s("; ")); };
+        out = str_cat(out, bh_show_event(&events[i]));
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("]"));
+}
+
+fn bh_show_res_events(r: &PbResEvents) -> Str {
+    if !r.ok { return bh_show_error(&r.error); };
+    return str_cat(bh_s("OK "), bh_show_events(&r.events));
+}
+
+fn bh_show_res_str(r: &PbResStr) -> Str {
+    if r.ok { return str_cat(bh_s("OK "), bh_esc(r.value)); };
+    return bh_show_error(&r.error);
+}
+
+fn bh_show_frame(f: &PbFrame) -> Str {
+    let out: Str = str_cat(bh_s("frame(mt="), bh_opt_str(&f.message_type));
+    out = str_cat(out, bh_s(",et="));
+    out = str_cat(out, bh_opt_str(&f.event_type));
+    out = str_cat(out, bh_s(",h="));
+    out = str_cat(out, bh_show_headers(&f.headers));
+    out = str_cat(out, bh_s(",p="));
+    out = str_cat(out, bh_esc(f.payload));
+    return str_cat(out, bh_s(")"));
+}
+
+fn bh_show_res_frames(r: &PbResFrames) -> Str {
+    if r.has_error { return bh_show_error(&r.error); };
+    let out: Str = bh_s("OK [");
+    let i: i64 = 0;
+    while i < len(r.frames) {
+        if i > 0 { out = str_cat(out, bh_s(";")); };
+        out = str_cat(out, bh_show_frame(&r.frames[i]));
+        i = i + 1;
+    }
+    return str_cat(out, bh_s("]"));
+}
+
+fn bh_feed_chunks(chunks: Vec<Str>) {
+    let d: PbFrameDecoder = pb_create_frame_decoder();
+    let i: i64 = 0;
+    while i < len(chunks) {
+        let r: PbResFrames = pb_feed_frames(&d, chunks[i]);
+        if r.raised != 0 {
+            bh_raised_line(r.raised, r.raised_msg);
+        } else {
+            bh_line(bh_show_res_frames(&r));
+            let state: Str = str_cat(bh_s("buf="), pb_i64_to_string(pb_len(d.buffer)));
+            state = str_cat(state, bh_s(":"));
+            state = str_cat(state, bh_hex_of_string(d.buffer));
+            bh_line(state);
+        };
+        i = i + 1;
+    }
+    let fin: PbResFrames = pb_finish_frames(&d);
+    if fin.raised != 0 {
+        bh_raised_line(fin.raised, fin.raised_msg);
+    } else {
+        bh_line(bh_show_res_frames(&fin));
+    };
+}
+
+fn bh_chunks1(c: Str) -> Vec<Str> {
+    let chunks: Vec<Str> = Vec::new();
+    chunks.push(c);
+    return chunks;
+}
+
+fn bh_chunks3(c1: Str, c2: Str, c3: Str) -> Vec<Str> {
+    let chunks: Vec<Str> = Vec::new();
+    chunks.push(c1);
+    chunks.push(c2);
+    chunks.push(c3);
+    return chunks;
+}
+
+fn bh_craft_frame_raw(total: i64, headers_len: i64, headers_bytes: Str, payload: Str) -> Str {
+    let prelude: Str = str_cat(pb_be32_str(total), pb_be32_str(headers_len));
+    let frame: Str = str_cat(str_cat(prelude, pb_be32_str(pb_crc32(prelude))), str_cat(headers_bytes, payload));
+    let pad: i64 = total - 4 - pb_len(frame);
+    let padded: Str = str_cat(frame, bh_repeat(0, pad));
+    return str_cat(padded, pb_be32_str(pb_crc32(padded)));
+}
+
+fn bh_set_byte(s: Str, index: i64, byte: i64) -> Str {
+    let out: Str = str_cat(pb_sub(s, 0, index), pb_byte_str(byte));
+    return str_cat(out, pb_sub(s, index + 1, pb_len(s) - index - 1));
+}
+
+fn bh_encode_line(headers: Vec<PbPair>, payload: Str) {
+    let r: PbResStr = pb_encode_frame(&headers, payload);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_hex_of_string(r.value));
+}
+
+fn bh_ev_frame(event_type: Str, payload: Str) -> Str {
+    let headers: Vec<PbPair> = Vec::new();
+    headers.push(PbPair { key: bh_s(":message-type"), value: bh_s("event") });
+    headers.push(PbPair { key: bh_s(":event-type"), value: event_type });
+    let r: PbResStr = pb_encode_frame(&headers, payload);
+    return r.value;
+}
+
+fn bh_c_frames_a() {
+    bh_line(pb_i64_to_string(pb_crc32(bh_s(""))));
+    bh_line(pb_i64_to_string(pb_crc32(bh_s("123456789"))));
+    bh_line(pb_i64_to_string(pb_crc32(bh_s("hello world"))));
+    bh_line(pb_i64_to_string(pb_crc32(bh_catb(bh_catb(bh_catb(bh_s(""), 0), 255), 128))));
+    let h1: Vec<PbPair> = Vec::new();
+    h1.push(PbPair { key: bh_s(":message-type"), value: bh_s("event") });
+    h1.push(PbPair { key: bh_s(":event-type"), value: bh_s("messageStart") });
+    bh_encode_line(h1, bh_s("{\"role\":\"assistant\"}"));
+    bh_encode_line(bh_env0(), bh_s(""));
+    bh_encode_line(bh_headers1(bh_repeat(110, 256), bh_s("v")), bh_s(""));
+    bh_encode_line(bh_headers1(bh_s("n"), bh_repeat(118, 65536)), bh_s(""));
+}
+
+fn bh_c_frames_b() {
+    let frame1: Str = bh_ev_frame(bh_s("messageStart"), bh_s("{\"role\":\"assistant\",\"p\":\"pad\"}"));
+    let frame2: Str = bh_ev_frame(bh_s("contentBlockDelta"), bh_s("{\"delta\":{\"text\":\"hi\"},\"contentBlockIndex\":0}"));
+    bh_feed_chunks(bh_chunks1(frame1));
+    bh_feed_chunks(bh_chunks1(str_cat(frame1, frame2)));
+    bh_feed_chunks(bh_chunks3(pb_sub(frame1, 0, 3), pb_sub(frame1, 3, 5), pb_sub(frame1, 8, pb_len(frame1) - 8)));
+    bh_feed_chunks(bh_chunks1(bh_s("")));
+    bh_feed_chunks(bh_chunks1(bh_catb(bh_catb(bh_catb(bh_catb(bh_s(""), 0), 0), 0), 5)));
+    bh_feed_chunks(bh_chunks1(pb_sub(frame1, 0, pb_len(frame1) - 2)));
+    bh_feed_chunks(bh_chunks1(bh_set_byte(frame1, 9, 255)));
+    bh_feed_chunks(bh_chunks1(bh_set_byte(frame1, pb_len(frame1) - 1, 255)));
+    bh_feed_chunks(bh_chunks1(bh_craft_frame_raw(20, 100, bh_s(""), bh_s("1234"))));
+    bh_feed_chunks(bh_chunks1(bh_craft_frame_raw(16, 0 - 1, bh_s(""), bh_s(""))));
+}
+
+fn bh_c_frames_c() {
+    let err_headers: Vec<PbPair> = Vec::new();
+    err_headers.push(PbPair { key: bh_s(":message-type"), value: bh_s("error") });
+    err_headers.push(PbPair { key: bh_s(":error-code"), value: bh_s("ThrottlingException") });
+    err_headers.push(PbPair { key: bh_s(":error-message"), value: bh_s("slow down") });
+    let err_frame: PbResStr = pb_encode_frame(&err_headers, bh_s("errbody"));
+    bh_feed_chunks(bh_chunks1(err_frame.value));
+    let err_headers2: Vec<PbPair> = bh_headers1(bh_s(":message-type"), bh_s("error"));
+    let err_frame2: PbResStr = pb_encode_frame(&err_headers2, bh_s(""));
+    bh_feed_chunks(bh_chunks1(err_frame2.value));
+    let exc_headers: Vec<PbPair> = Vec::new();
+    exc_headers.push(PbPair { key: bh_s(":message-type"), value: bh_s("exception") });
+    exc_headers.push(PbPair { key: bh_s(":exception-type"), value: bh_s("validationException") });
+    let exc_frame: PbResStr = pb_encode_frame(&exc_headers, bh_s("{\"message\":\"bad\",\"p\":1}"));
+    bh_feed_chunks(bh_chunks1(exc_frame.value));
+}
+
+fn bh_decode_line(bytes: Str) {
+    let r: PbResHeaders = pb_decode_headers(bytes);
+    if r.raised == 3 {
+        bh_line(str_cat(bh_s("ERR "), bh_esc(r.raised_msg)));
+        return;
+    };
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(str_cat(bh_s("OK "), bh_show_headers(&r.headers)));
+}
+
+fn bh_c_frames_d() {
+    bh_decode_line(bh_s(""));
+    bh_decode_line(bh_b(0));
+    bh_decode_line(bh_catb(bh_a1(), 0));
+    bh_decode_line(bh_catb(bh_a1(), 1));
+    bh_decode_line(bh_catb(bh_catb(bh_a1(), 2), 255));
+    bh_decode_line(bh_catb(bh_catb(bh_catb(bh_a1(), 3), 1), 2));
+    bh_decode_line(bh_catb(bh_catb(bh_catb(bh_catb(bh_catb(bh_a1(), 4), 255), 255), 255), 255));
+    bh_decode_line(bh_catb(bh_catb(bh_catb(bh_catb(bh_catb(bh_a1(), 4), 0), 0), 0), 42));
+    bh_decode_line(str_cat(bh_catb(bh_a1(), 5), bh_seq_bytes(1, 8)));
+    bh_decode_line(str_cat(bh_catb(bh_a1(), 8), bh_seq_bytes(1, 8)));
+    bh_decode_line(str_cat(str_cat(bh_catb(bh_catb(bh_a1(), 6), 0), bh_catb(bh_s(""), 3)), bh_s("abc")));
+    bh_decode_line(str_cat(str_cat(bh_catb(bh_catb(bh_a1(), 7), 0), bh_catb(bh_s(""), 3)), bh_s("abc")));
+    bh_decode_line(str_cat(bh_catb(bh_a1(), 9), bh_seq_bytes(1, 16)));
+    bh_decode_line(bh_catb(bh_a1(), 42));
+    bh_decode_line(bh_catb(bh_a1(), 2));
+    bh_decode_line(str_cat(str_cat(bh_catb(bh_catb(bh_a1(), 7), 0), bh_catb(bh_s(""), 5)), bh_s("ab")));
+    bh_decode_line(bh_ba(5, bh_s("ab")));
+    bh_decode_line(bh_catb(bh_catb(bh_s(""), 0), 0));
+    bh_decode_line(bh_catb(str_cat(bh_catb(bh_a1(), 0), bh_ba(1, bh_s("b"))), 1));
+}
+
+fn bh_to_json_line(message_type: Option<Str>, event_type: Option<Str>, payload: Str) {
+    let frame: PbFrame = PbFrame { message_type: message_type, event_type: event_type, headers: Vec::new(), payload: payload };
+    let r: PbResOptJson = pb_frame_to_json(&frame);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    if !r.ok {
+        bh_line(bh_show_error(&r.error));
+        return;
+    };
+    if r.has {
+        bh_line(str_cat(bh_s("OK "), bh_show_json(&r.value)));
+    } else {
+        bh_line(bh_s("OK -"));
+    };
+}
+
+fn bh_c_frames_e() {
+    bh_to_json_line(None, None, bh_s("{}"));
+    bh_to_json_line(Some(bh_s("event")), Some(bh_s("messageStart")), bh_s(""));
+    bh_to_json_line(Some(bh_s("event")), Some(bh_s("messageStart")), bh_s("{\"a\":1,\"p\":2}"));
+    bh_to_json_line(Some(bh_s("event")), Some(bh_s("messageStart")), bh_s("[1,2]"));
+    bh_to_json_line(Some(bh_s("event")), Some(bh_s("messageStart")), bh_s("not json"));
+    bh_to_json_line(Some(bh_s("exception")), Some(bh_s("throttlingException")), bh_s("{\"message\":\"x\"}"));
+    bh_to_json_line(Some(bh_s("event")), None, bh_s("{\"a\":1}"));
+}
+
+fn bh_c_frames() {
+    bh_case(bh_s("frames"));
+    bh_c_frames_a();
+    bh_c_frames_b();
+    bh_c_frames_c();
+    bh_c_frames_d();
+    bh_c_frames_e();
+}
+
+fn bh_c_base64() {
+    bh_case(bh_s("base64"));
+    bh_line(bh_esc(pb_base64_encode(bh_s(""))));
+    bh_line(bh_esc(pb_base64_encode(bh_s("f"))));
+    bh_line(bh_esc(pb_base64_encode(bh_s("fo"))));
+    bh_line(bh_esc(pb_base64_encode(bh_s("foo"))));
+    bh_line(bh_esc(pb_base64_encode(bh_s("foob"))));
+    bh_line(bh_esc(pb_base64_encode(bh_s("hello world"))));
+    bh_line(bh_esc(pb_base64_encode(bh_catb(bh_catb(bh_catb(bh_s(""), 0), 255), 254))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zg=="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zm8="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zm9v"))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zm9vYg=="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("aGVsbG8="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("aGVs\nbG8="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("aGVs bG8="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("aGVs\tbG8="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("!!!"))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zg"))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Z"))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s(""))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("===="))));
+    bh_line(bh_opt_str_val(pb_base64_decode(bh_s("Zm9v\r\n"))));
+}
+
+fn bh_c_usage() {
+    bh_case(bh_s("usage"));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("end_turn"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("stop_sequence"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("max_tokens"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("model_context_window_exceeded"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("tool_use"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("content_filtered"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("guardrail_intervened"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s("something_else"))));
+    bh_line(bh_finish_reason_name(pb_map_finish_reason(bh_s(""))));
+    bh_usage_line(pb_map_usage(None));
+    bh_usage_line(pb_map_usage(Some(Json::Null)));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}")))));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{\"inputTokens\":10,\"cacheReadInputTokens\":3,\"cacheWriteInputTokens\":2,\"outputTokens\":5}")))));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{\"inputTokens\":10.5,\"outputTokens\":2.25}")))));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{}")))));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{\"totalTokens\":99}")))));
+    bh_usage_line(pb_map_usage(Some(bh_j(bh_s("{\"inputTokens\":\"x\",\"outputTokens\":5}")))));
+}
+
+fn bh_run_steps(metadata_key: Str, include_raw: bool, events: Vec<Json>) {
+    let p: PbParser = pb_create_parser(metadata_key, include_raw);
+    let i: i64 = 0;
+    while i < len(events) {
+        let r: PbResEvents = pb_step(&p, &events[i]);
+        bh_line(bh_show_res_events(&r));
+        i = i + 1;
+    }
+    let fin1: Vec<PbEvent> = pb_finish_events(&p);
+    bh_line(bh_show_events(&fin1));
+    let fin2: Vec<PbEvent> = pb_finish_events(&p);
+    bh_line(bh_show_events(&fin2));
+}
+
+fn bh_events_push(events: &Vec<Json>, e: Json) {
+    events.push(e);
+}
+
+fn bh_events1(e: Json) -> Vec<Json> {
+    let events: Vec<Json> = Vec::new();
+    bh_events_push(&events, e);
+    return events;
+}
+
+fn bh_events2(e1: Json, e2: Json) -> Vec<Json> {
+    let events: Vec<Json> = Vec::new();
+    bh_events_push(&events, e1);
+    bh_events_push(&events, e2);
+    return events;
+}
+
+fn bh_events3(e1: Json, e2: Json, e3: Json) -> Vec<Json> {
+    let events: Vec<Json> = Vec::new();
+    bh_events_push(&events, e1);
+    bh_events_push(&events, e2);
+    bh_events_push(&events, e3);
+    return events;
+}
+
+fn bh_events4(e1: Json, e2: Json, e3: Json, e4: Json) -> Vec<Json> {
+    let events: Vec<Json> = Vec::new();
+    bh_events_push(&events, e1);
+    bh_events_push(&events, e2);
+    bh_events_push(&events, e3);
+    bh_events_push(&events, e4);
+    return events;
+}
+
+fn bh_events5(e1: Json, e2: Json, e3: Json, e4: Json, e5: Json) -> Vec<Json> {
+    let events: Vec<Json> = Vec::new();
+    bh_events_push(&events, e1);
+    bh_events_push(&events, e2);
+    bh_events_push(&events, e3);
+    bh_events_push(&events, e4);
+    bh_events_push(&events, e5);
+    return events;
+}
+
+fn bh_c_parser_a() {
+    bh_run_steps(bh_s("bedrock"), false, bh_events4(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"Hel\"}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"lo\"}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"end_turn\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"text\":\"\"}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":1}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"max_tokens\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events4(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"think\",\"signature\":\"sig9\"}}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"ing\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"end_turn\"}}"))));
+}
+
+fn bh_c_parser_b() {
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"aGVs\"}}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"bG8=\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":2}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"!!!\"}}}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events2(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":3,\"delta\":{\"reasoningContent\":{\"data\":\"xyz\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":3}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events2(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":3,\"delta\":{\"reasoningContent\":{}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":3}}"))));
+}
+
+fn bh_c_parser_c() {
+    bh_run_steps(bh_s("bedrock"), false, bh_events5(
+        bh_j(bh_s("{\"contentBlockStart\":{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"lookup\"}}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"{\\\"q\\\":\"}}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"\\\"x\\\"}\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"tool_use\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"contentBlockStart\":{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"lookup\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"end_turn\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"contentBlockStart\":{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"lookup\"}}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"not json\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}"))));
+}
+
+fn bh_c_parser_d() {
+    bh_run_steps(bh_s("bedrock"), false, bh_events2(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":5,\"delta\":{\"toolUse\":{\"input\":\"x\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":5}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"t\"}}}")),
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"r\",\"signature\":\"s\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"malformed_tool_use\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"malformed_model_output\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events2(
+        bh_j(bh_s("{\"metadata\":{\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"stop_sequence\"}}"))));
+}
+
+fn bh_c_parser_e() {
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"metadata\":{\"usage\":null}}")),
+        bh_j(bh_s("{\"metadata\":{}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"content_filtered\"}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"exception\":{\"type\":\"throttlingException\",\"details\":{\"message\":\"slow down\",\"originalStatusCode\":429.7}}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"exception\":{\"type\":\"validationException\",\"details\":{\"originalMessage\":\"bad input\"}}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"exception\":{\"type\":\"x\",\"details\":{}}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events1(
+        bh_j(bh_s("{\"exception\":{}}"))));
+}
+
+fn bh_c_parser_f() {
+    bh_run_steps(bh_s("bedrock"), true, bh_events2(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"text\":\"hi\"}}}")),
+        bh_j(bh_s("{\"messageStop\":{\"stopReason\":\"end_turn\"}}"))));
+    bh_run_steps(bh_s("mantle"), false, bh_events2(
+        bh_j(bh_s("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"s1\"}}}}")),
+        bh_j(bh_s("{\"contentBlockStop\":{\"contentBlockIndex\":0}}"))));
+    bh_run_steps(bh_s("bedrock"), false, bh_events3(
+        bh_j(bh_s("{\"unknown\":1}")),
+        bh_j(bh_s("{}")),
+        bh_j(bh_s("{\"contentBlockStart\":{\"contentBlockIndex\":0,\"start\":{}}}"))));
+}
+
+fn bh_c_parser() {
+    bh_case(bh_s("parser"));
+    bh_c_parser_a();
+    bh_c_parser_b();
+    bh_c_parser_c();
+    bh_c_parser_d();
+    bh_c_parser_e();
+    bh_c_parser_f();
+}
+
+fn bh_stream_line(include_raw: bool, bytes: Str) {
+    let r: PbResEvents = pb_parse_event_stream(bh_s("bedrock"), include_raw, bytes);
+    if r.raised != 0 {
+        bh_raised_line(r.raised, r.raised_msg);
+        return;
+    };
+    bh_line(bh_show_res_events(&r));
+}
+
+fn bh_c_parse_stream() {
+    bh_case(bh_s("parse-stream"));
+    let stream1: Str = bh_ev_frame(bh_s("messageStart"), bh_s("{\"role\":\"assistant\"}"));
+    stream1 = str_cat(stream1, bh_ev_frame(bh_s("contentBlockDelta"), bh_s("{\"delta\":{\"text\":\"hi\"},\"contentBlockIndex\":0}")));
+    stream1 = str_cat(stream1, bh_ev_frame(bh_s("contentBlockStop"), bh_s("{\"contentBlockIndex\":0}")));
+    stream1 = str_cat(stream1, bh_ev_frame(bh_s("messageStop"), bh_s("{\"stopReason\":\"end_turn\"}")));
+    stream1 = str_cat(stream1, bh_ev_frame(bh_s("metadata"), bh_s("{\"usage\":{\"inputTokens\":3,\"outputTokens\":2}}")));
+    bh_stream_line(false, stream1);
+    bh_stream_line(true, bh_ev_frame(bh_s("contentBlockDelta"), bh_s("{\"delta\":{\"text\":\"hi\"},\"contentBlockIndex\":0}")));
+    let err_headers: Vec<PbPair> = Vec::new();
+    err_headers.push(PbPair { key: bh_s(":message-type"), value: bh_s("error") });
+    err_headers.push(PbPair { key: bh_s(":error-code"), value: bh_s("E1") });
+    let err_frame: PbResStr = pb_encode_frame(&err_headers, bh_s("boom"));
+    bh_stream_line(false, str_cat(bh_ev_frame(bh_s("contentBlockDelta"), bh_s("{\"delta\":{\"text\":\"hi\"},\"contentBlockIndex\":0}")), err_frame.value));
+    bh_stream_line(false, str_cat(bh_ev_frame(bh_s("messageStart"), bh_s("{\"role\":\"assistant\"}")), bh_catb(bh_catb(bh_s(""), 0), 0)));
+    bh_stream_line(false, bh_s(""));
+    let exc_headers: Vec<PbPair> = Vec::new();
+    exc_headers.push(PbPair { key: bh_s(":message-type"), value: bh_s("exception") });
+    exc_headers.push(PbPair { key: bh_s(":exception-type"), value: bh_s("throttlingException") });
+    let exc_frame: PbResStr = pb_encode_frame(&exc_headers, bh_s("{\"message\":\"slow\",\"originalStatusCode\":429}"));
+    bh_stream_line(false, exc_frame.value);
+    bh_stream_line(false, bh_ev_frame(bh_s("contentBlockDelta"), bh_s("not json")));
+    bh_stream_line(false, bh_ev_frame(bh_s("contentBlockDelta"), bh_s("")));
+    let bare_headers: Vec<PbPair> = bh_headers1(bh_s(":message-type"), bh_s("event"));
+    let bare_frame: PbResStr = pb_encode_frame(&bare_headers, bh_s("{\"a\":1}"));
+    bh_stream_line(false, bare_frame.value);
+}
+
+fn bh_show_vertex_auth(r: &PbResVertexAuth) -> Str {
+    if r.plan.kind == 0 { return str_cat(str_cat(bh_s("express("), bh_esc(r.plan.value)), bh_s(")")); };
+    if r.plan.kind == 1 { return str_cat(str_cat(bh_s("oauth("), bh_esc(r.plan.value)), bh_s(")")); };
+    if r.plan.kind == 2 { return bh_s("adc"); };
+    return bh_s("noauth");
+}
+
+fn bh_vertex_auth_line(r: PbResVertexAuth) {
+    if r.ok {
+        bh_line(str_cat(bh_s("OK "), bh_show_vertex_auth(&r)));
+    } else {
+        bh_line(bh_show_error(&r.error));
+    };
+}
+
+fn bh_c_vertex_a() {
+    bh_line(bh_esc(pb_vertex_provider_id()));
+    bh_line(bh_esc(pb_vertex_metadata_key()));
+    bh_line(bh_esc(pb_vertex_express_base_url()));
+    bh_line(bh_esc(pb_vertex_anthropic_version()));
+    bh_line(bh_esc(pb_vertex_host(bh_s("global"))));
+    bh_line(bh_esc(pb_vertex_host(bh_s("eu"))));
+    bh_line(bh_esc(pb_vertex_host(bh_s("us"))));
+    bh_line(bh_esc(pb_vertex_host(bh_s("us-central1"))));
+    let env0: Vec<PbPair> = bh_env0();
+    bh_line(bh_esc(pb_vertex_resolve_location(None, &env0)));
+    bh_line(bh_esc(pb_vertex_resolve_location(Some(bh_s("eu")), &env0)));
+    let env_vl: Vec<PbPair> = bh_env1(bh_s("VERTEX_LOCATION"), bh_s("us"));
+    bh_line(bh_esc(pb_vertex_resolve_location(None, &env_vl)));
+    let env_both: Vec<PbPair> = bh_env2(bh_s("VERTEX_LOCATION"), bh_s("us"), bh_s("GOOGLE_CLOUD_LOCATION"), bh_s("eu"));
+    bh_line(bh_esc(pb_vertex_resolve_location(None, &env_both)));
+    bh_line(bh_opt_str_val(pb_vertex_resolve_project(None, &env0)));
+    bh_line(bh_opt_str_val(pb_vertex_resolve_project(Some(bh_s("p1")), &env0)));
+    let env_gc: Vec<PbPair> = bh_env1(bh_s("GCLOUD_PROJECT"), bh_s("p2"));
+    bh_line(bh_opt_str_val(pb_vertex_resolve_project(None, &env_gc)));
+    let env_gc2: Vec<PbPair> = bh_env2(bh_s("GCLOUD_PROJECT"), bh_s("p2"), bh_s("GCP_PROJECT"), bh_s("p3"));
+    bh_line(bh_opt_str_val(pb_vertex_resolve_project(None, &env_gc2)));
+    bh_line(bh_bool(pb_vertex_tuned(bh_s("endpoints/123"))));
+    bh_line(bh_bool(pb_vertex_tuned(bh_s("gemini-2.0-flash"))));
+    bh_line(bh_bool(pb_vertex_tuned(bh_s("endpoints"))));
+}
+
+fn bh_publisher_line(base_url: Option<Str>, api_key: Option<Str>, project: Option<Str>, location: Str, model_id: Str) {
+    bh_res_str_line(pb_vertex_publisher_base_url(base_url, api_key, project, location, model_id));
+}
+
+fn bh_c_vertex_b() {
+    bh_publisher_line(None, None, Some(bh_s("proj")), bh_s("global"), bh_s("gemini-2.0-flash"));
+    bh_publisher_line(None, None, Some(bh_s("proj")), bh_s("eu"), bh_s("endpoints/123"));
+    bh_publisher_line(None, Some(bh_s("key1")), None, bh_s("global"), bh_s("gemini"));
+    bh_publisher_line(None, Some(bh_s("")), Some(bh_s("proj")), bh_s("global"), bh_s("gemini"));
+    bh_publisher_line(None, Some(bh_s("key1")), None, bh_s("global"), bh_s("endpoints/1"));
+    bh_publisher_line(Some(bh_s("https://custom.example")), Some(bh_s("key1")), None, bh_s("global"), bh_s("endpoints/1"));
+    bh_publisher_line(None, None, None, bh_s("global"), bh_s("gemini"));
+    bh_line(bh_esc(pb_vertex_gemini_path(bh_s("gemini-2.0-flash"))));
+    bh_line(bh_esc(pb_vertex_gemini_path(bh_s("endpoints/123"))));
+    bh_res_str_line(pb_vertex_messages_base_url(None, Some(bh_s("proj")), bh_s("us-central1")));
+    bh_res_str_line(pb_vertex_messages_base_url(None, None, bh_s("global")));
+    bh_res_str_line(pb_vertex_messages_base_url(Some(bh_s("https://x.example")), None, bh_s("global")));
+    bh_line(bh_esc(pb_vertex_messages_path(bh_s("claude-sonnet-4"))));
+    bh_res_str_line(pb_vertex_mistral_base_url(None, Some(bh_s("proj")), bh_s("eu")));
+    bh_res_str_line(pb_vertex_mistral_base_url(None, None, bh_s("global")));
+    bh_line(bh_esc(pb_vertex_mistral_path(bh_s("mistral-large"))));
+}
+
+fn bh_c_vertex_c() {
+    let mb1: PbResJson = pb_vertex_mistral_body(PbResJson { ok: true, value: bh_j(bh_s("{\"model\":\"m\",\"prompt_cache_key\":\"k\",\"x\":1}")), error: pb_error_dummy(), raised: 0, raised_msg: bh_s("") });
+    bh_line(bh_show_res_json(&mb1));
+    let mb2: PbResJson = pb_vertex_mistral_body(PbResJson { ok: true, value: bh_j(bh_s("[1,2]")), error: pb_error_dummy(), raised: 0, raised_msg: bh_s("") });
+    bh_line(bh_show_res_json(&mb2));
+    let mb3: PbResJson = pb_vertex_mistral_body(PbResJson { ok: false, value: Json::Null, error: pb_classify(bh_s("scripted failure"), None, None, None), raised: 0, raised_msg: bh_s("") });
+    bh_line(bh_show_res_json(&mb3));
+    bh_line(bh_esc(pb_vertex_openapi_base_url(bh_s("proj"), bh_s("eu"))));
+    bh_res_str_line(pb_vertex_interactions_base_url(None, Some(bh_s("")), None, bh_s("global")));
+    bh_res_str_line(pb_vertex_interactions_base_url(None, Some(bh_s("k")), Some(bh_s("proj")), bh_s("eu")));
+    bh_res_str_line(pb_vertex_interactions_base_url(None, None, Some(bh_s("proj")), bh_s("us-central1")));
+    bh_res_str_line(pb_vertex_interactions_base_url(None, None, None, bh_s("global")));
+    bh_res_str_line(pb_vertex_interactions_base_url(Some(bh_s("https://b.example")), None, None, bh_s("global")));
+    bh_msgbody_line(bh_s("{\"model\":\"claude\",\"max_tokens\":10}"));
+    bh_msgbody_line(bh_s("{\"max_tokens\":10}"));
+    bh_msgbody_line(bh_s("[1]"));
+    bh_msgbody_line(bh_s("\"str\""));
+}
+
+fn bh_c_vertex_d() {
+    let env0: Vec<PbPair> = bh_env0();
+    bh_vertex_auth_line(pb_vertex_resolve_auth(Some(bh_s("t")), Some(bh_s("k")), None, None, &env0));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(Some(bh_s("t")), None, None, None, &env0));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, Some(bh_s("k")), None, None, &env0));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, Some(bh_s("")), None, None, &env0));
+    let env_key: Vec<PbPair> = bh_env1(bh_s("GOOGLE_VERTEX_API_KEY"), bh_s("ek"));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, None, Some(bh_s("p")), None, &env_key));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, None, None, Some(bh_s("eu")), &env0));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, None, None, None, &env_key));
+    bh_vertex_auth_line(pb_vertex_resolve_auth(None, None, None, None, &env0));
+    bh_vheaders_line(0, bh_s("k1"));
+    bh_vheaders_line(1, bh_s("t1"));
+    bh_vheaders_line(2, bh_s(""));
+    bh_vheaders_line(3, bh_s(""));
+    let oauth_err: PbError = pb_vertex_oauth_only_error(bh_s("Mistral"));
+    bh_line(bh_show_error(&oauth_err));
+}
+
+fn bh_c_vertex() {
+    bh_case(bh_s("vertex"));
+    bh_c_vertex_a();
+    bh_c_vertex_b();
+    bh_c_vertex_c();
+    bh_c_vertex_d();
+}
+
+fn main() {
+    bh_c_consts();
+    bh_c_urls();
+    bh_c_sha();
+    bh_c_auth();
+    bh_c_sigv4();
+    bh_c_keys();
+    bh_c_document_name();
+    bh_c_media();
+    bh_c_lower();
+    bh_c_cache();
+    bh_c_tools();
+    bh_c_body();
+    bh_c_classify();
+    bh_c_frames();
+    bh_c_base64();
+    bh_c_usage();
+    bh_c_parser();
+    bh_c_parse_stream();
+    bh_c_vertex();
+}

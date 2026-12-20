@@ -1,0 +1,459 @@
+(* Mirror stub for lib/ai_core.ml: Media/Content_part surface
+   provider_bedrock touches; base64_encode and inline verbatim. *)
+
+module Media = struct
+  type source =
+    | Bytes of { data : string; media_type : string }
+    | Base64 of { data : string; media_type : string }
+    | Url of { url : string; media_type : string option; expires_at : float option }
+    | Ref of { provider : string; id : string; media_type : string option }
+
+  type asset = { source : source; media_type : string }
+
+  exception Invalid of string
+
+  let base64_encode data =
+    let alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    in
+    let n = String.length data in
+    let buf = Buffer.create ((n + 2) / 3 * 4) in
+    let rec go i =
+      if i < n then begin
+        let a = Char.code data.[i] in
+        let b = if i + 1 < n then Char.code data.[i + 1] else 0 in
+        let c = if i + 2 < n then Char.code data.[i + 2] else 0 in
+        Buffer.add_char buf alphabet.[a lsr 2];
+        Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+        Buffer.add_char buf
+          (if i + 1 < n then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+           else '=');
+        Buffer.add_char buf (if i + 2 < n then alphabet.[c land 63] else '=');
+        go (i + 3)
+      end
+    in
+    go 0;
+    Buffer.contents buf
+
+  let inline asset =
+    match asset.source with
+    | Bytes r ->
+        let media_type = String.lowercase_ascii asset.media_type in
+        let encoded = base64_encode r.data in
+        Some
+          ( media_type,
+            encoded,
+            Printf.sprintf "data:%s;base64,%s" media_type encoded )
+    | Base64 r ->
+        let media_type = String.lowercase_ascii asset.media_type in
+        Some
+          ( media_type,
+            r.data,
+            Printf.sprintf "data:%s;base64,%s" media_type r.data )
+    | Url _ | Ref _ -> None
+end
+
+module Content_part = struct
+  type t =
+    | Text of string
+    | Media of {
+        asset : Media.asset;
+        filename : string option;
+        (* MediaPart.native: per-provider metadata records
+           (schema/messages.ts), e.g. {openai:{detail:"low"}}. *)
+        native : Message.json option;
+      }
+end
+module Cache_policy = struct
+  type hint = { ttl : string option }
+
+  type messages_strategy =
+    | Latest_user_message
+    | Latest_assistant
+    | Tail of int
+
+  type policy =
+    | Auto
+    | None_policy
+    | Object of {
+        tools : bool option;
+        system : bool option;
+        messages : messages_strategy option option;
+        ttl : string option;
+      }
+
+  type explicit =
+    | No_explicit
+    | Explicit_all
+    | Explicit_targets of {
+        targets : string list;
+        max_breakpoints : int option;
+      }
+
+  type part = { kind : string; cache : hint option }
+  type message = { role : string; content : part list; marker : bool }
+
+  type tool_entry =
+    | Tool of { name : string; cache : hint option }
+    | Namespace of { name : string; tools : tool_entry list }
+
+  type request = {
+    tools : tool_entry list;
+    system : part list;
+    messages : message list;
+    cache : policy option;
+    explicit : explicit;
+  }
+
+  let qwen = Explicit_targets { targets = [ "system"; "messages" ]; max_breakpoints = None }
+
+  let gateway_cache model_id =
+    let id =
+      if String.length model_id > 0 && model_id.[0] = '~' then
+        String.sub model_id 1 (String.length model_id - 1)
+      else model_id
+    in
+    let has prefix =
+      String.length id >= String.length prefix
+      && String.sub id 0 (String.length prefix) = prefix
+    in
+    if has "anthropic/" then Explicit_all
+    else if has "qwen/" || has "alibaba/qwen" then qwen
+    else No_explicit
+
+  let request_ttl (request : request) =
+    match request.cache with
+    | Some (Object o) -> o.ttl
+    | _ -> None
+
+  type resolved = {
+    r_tools : bool;
+    r_system : bool;
+    r_messages : messages_strategy option;
+  }
+
+  let auto = { r_tools = true; r_system = true; r_messages = Some (Tail 1) }
+  let none_resolved = { r_tools = false; r_system = false; r_messages = None }
+
+  let resolve policy =
+    match policy with
+    | Some None_policy -> none_resolved
+    | Some (Object o) ->
+        {
+          r_tools = Option.value o.tools ~default:auto.r_tools;
+          r_system = Option.value o.system ~default:auto.r_system;
+          r_messages =
+            (match o.messages with
+             | Some m -> m
+             | None -> auto.r_messages);
+        }
+    | Some Auto | None -> auto
+
+  let select_policy explicit policy =
+    match explicit with
+    | No_explicit -> none_resolved
+    | Explicit_all -> resolve policy
+    | Explicit_targets { targets; _ } ->
+        let placed = resolve policy in
+        {
+          r_tools = List.mem "tools" targets && placed.r_tools;
+          r_system = List.mem "system" targets && placed.r_system;
+          r_messages =
+            (if List.mem "messages" targets then placed.r_messages else None);
+        }
+
+  let places_markers (request : request) =
+    let policy = select_policy request.explicit request.cache in
+    policy.r_tools || policy.r_system || policy.r_messages <> None
+
+  let is_cacheable part = part.kind <> "compaction" && part.kind <> "effort"
+
+  let rec count_tool_hints tools =
+    List.fold_left
+      (fun count -> function
+        | Tool t -> count + if t.cache = None then 0 else 1
+        | Namespace ns -> count + count_tool_hints ns.tools)
+      0 tools
+
+  let count_hints (request : request) =
+    count_tool_hints request.tools
+    + List.fold_left
+        (fun c (p : part) -> c + if p.cache = None then 0 else 1)
+        0 request.system
+    + List.fold_left
+        (fun c m ->
+          c
+          + List.fold_left
+              (fun c (p : part) ->
+                c + if is_cacheable p && p.cache <> None then 1 else 0)
+              0 m.content)
+        0 request.messages
+
+  let rec mark_last_tool tools hint budget =
+    match List.rev tools with
+    | [] -> tools
+    | Namespace ns :: rest ->
+        let nested = mark_last_tool ns.tools hint budget in
+        if nested = ns.tools then tools
+        else List.rev (Namespace { ns with tools = nested } :: rest)
+    | Tool t :: rest ->
+        if t.cache <> None || !budget = 0 then tools
+        else begin
+          budget := !budget - 1;
+          List.rev (Tool { t with cache = Some hint } :: rest)
+        end
+
+  let mark_system (system : part list) hint budget =
+    let n = List.length system in
+    List.mapi
+      (fun i (part : part) ->
+        if (i <> 0 && i <> n - 1) || part.cache <> None || !budget = 0 then part
+        else begin
+          budget := !budget - 1;
+          { part with cache = Some hint }
+        end)
+      system
+
+  let mark_message_at (messages : message list) index hint budget =
+    if index < 0 || index >= List.length messages then messages
+    else
+      let target = List.nth messages index in
+      if target.content = [] then messages
+      else
+        let last_index_where pred =
+          List.fold_left
+            (fun acc (i, p) -> if pred p then i else acc)
+            (-1)
+            (List.mapi (fun i p -> (i, p)) target.content)
+        in
+        let last_text = last_index_where (fun p -> p.kind = "text") in
+        let mark_at =
+          if last_text >= 0 then last_text else last_index_where is_cacheable
+        in
+        if mark_at < 0 then messages
+        else
+          let existing = List.nth target.content mark_at in
+          if
+            (not (is_cacheable existing)) || existing.cache <> None
+            || !budget = 0
+          then messages
+          else begin
+            budget := !budget - 1;
+            List.mapi
+              (fun i (m : message) ->
+                if i <> index then m
+                else
+                  {
+                    m with
+                    content =
+                      List.mapi
+                        (fun j (p : part) ->
+                          if j = mark_at then { p with cache = Some hint }
+                          else p)
+                        m.content;
+                  })
+              messages
+          end
+
+  let last_index_of_role (messages : message list) role =
+    List.fold_left
+      (fun acc (i, m) -> if m.role = role then i else acc)
+      (-1)
+      (List.mapi (fun i m -> (i, m)) messages)
+
+  let mark_messages (messages : message list) strategy hint budget =
+    if messages = [] then messages
+    else
+      match strategy with
+      | Latest_user_message ->
+          mark_message_at messages (last_index_of_role messages "user") hint
+            budget
+      | Latest_assistant ->
+          mark_message_at messages
+            (last_index_of_role messages "assistant")
+            hint budget
+      | Tail tail ->
+          let n = List.length messages in
+          let start = ref n and remaining = ref tail in
+          while !remaining > 0 && !start > 0 do
+            start := !start - 1;
+            if not (List.nth messages !start).marker then
+              remaining := !remaining - 1
+          done;
+          List.fold_left
+            (fun msgs (i, m) ->
+              if i >= !start && not m.marker then
+                mark_message_at msgs i hint budget
+              else msgs)
+            messages
+            (List.mapi (fun i m -> (i, m)) messages)
+
+  let apply (request : request) =
+    let policy = select_policy request.explicit request.cache in
+    if (not policy.r_tools) && (not policy.r_system)
+       && policy.r_messages = None
+    then request
+    else
+      let hint = { ttl = request_ttl request } in
+      let cap =
+        match request.explicit with
+        | Explicit_targets { max_breakpoints = Some cap; _ } -> cap
+        | _ -> 4
+      in
+      let budget = ref (max 0 (cap - count_hints request)) in
+      let tools =
+        if policy.r_tools then mark_last_tool request.tools hint budget
+        else request.tools
+      in
+      let system =
+        if policy.r_system then mark_system request.system hint budget
+        else request.system
+      in
+      let messages =
+        match policy.r_messages with
+        | Some strategy -> mark_messages request.messages strategy hint budget
+        | None -> request.messages
+      in
+      { request with tools; system; messages }
+
+  (* Manual CacheHint placements, addressed by tool / system-part /
+     (message, part) index in the provider's simplified request.
+     [apply] preserves them and counts them against the cap; the
+     per-protocol lowering then spends its own 4-breakpoint budget
+     in protocol order (utils/cache.ts). *)
+  type manual = {
+    tool_hints : (int * hint) list;
+    system_hints : (int * hint) list;
+    message_hints : ((int * int) * hint) list;
+  }
+
+  let empty_manual = { tool_hints = []; system_hints = []; message_hints = [] }
+
+  let with_manual (request : request) manual =
+    let hint_at index hints = List.assoc_opt index hints in
+    let rec mark_tools index = function
+      | [] -> []
+      | Tool t :: rest ->
+          Tool
+            {
+              t with
+              cache =
+                (match hint_at index manual.tool_hints with
+                 | Some _ as hint -> hint
+                 | None -> t.cache);
+            }
+          :: mark_tools (index + 1) rest
+      | Namespace ns :: rest ->
+          Namespace { ns with tools = mark_tools index ns.tools }
+          :: mark_tools (index + List.length ns.tools) rest
+    in
+    {
+      request with
+      tools = mark_tools 0 request.tools;
+      system =
+        List.mapi
+          (fun index (part : part) ->
+            match hint_at index manual.system_hints with
+            | Some hint -> { part with cache = Some hint }
+            | None -> part)
+          request.system;
+      messages =
+        List.mapi
+          (fun message_index (message : message) ->
+            {
+              message with
+              content =
+                List.mapi
+                  (fun part_index (part : part) ->
+                    match
+                      List.assoc_opt (message_index, part_index)
+                        manual.message_hints
+                    with
+                    | Some hint -> { part with cache = Some hint }
+                    | None -> part)
+                  message.content;
+            })
+          request.messages;
+    }
+
+  let manual_of_applied (request : request) : manual =
+    let rec tool_hints index = function
+      | [] -> []
+      | Tool t :: rest ->
+          (match t.cache with
+           | Some hint -> [ (index, hint) ]
+           | None -> [])
+          @ tool_hints (index + 1) rest
+      | Namespace ns :: rest ->
+          tool_hints index ns.tools
+          @ tool_hints (index + List.length ns.tools) rest
+    in
+    {
+      tool_hints = tool_hints 0 request.tools;
+      system_hints =
+        List.filter_map
+          (fun (index, (part : part)) ->
+            Option.map (fun hint -> (index, hint)) part.cache)
+          (List.mapi (fun index part -> (index, part)) request.system);
+      message_hints =
+        List.concat_map
+          (fun (message_index, (message : message)) ->
+            List.filter_map
+              (fun (part_index, (part : part)) ->
+                Option.map
+                  (fun hint -> ((message_index, part_index), hint))
+                  part.cache)
+              (List.mapi (fun index part -> (index, part)) message.content))
+          (List.mapi (fun index message -> (index, message)) request.messages);
+    }
+
+  (* utils/cache.ts Breakpoints: shared counter, dropped past cap. *)
+  type breakpoints = { mutable remaining : int; mutable dropped : int }
+
+  let max_breakpoints = 4
+  let new_breakpoints ?(cap = max_breakpoints) () = { remaining = cap; dropped = 0 }
+
+  let take breakpoints =
+    if breakpoints.remaining <= 0 then begin
+      breakpoints.dropped <- breakpoints.dropped + 1;
+      false
+    end
+    else begin
+      breakpoints.remaining <- breakpoints.remaining - 1;
+      true
+    end
+
+  (* cacheControl(): {type:"ephemeral", ttl?} once a breakpoint is
+     spent; undefined for no hint or an exhausted budget. *)
+  let cache_control breakpoints = function
+    | None -> None
+    | Some hint ->
+        if not (take breakpoints) then None
+        else
+          Some
+            (Message.Object
+               ([ ("type", Message.String "ephemeral") ]
+               @
+               match hint.ttl with
+               | Some ttl -> [ ("ttl", Message.String ttl) ]
+               | None -> []))
+
+  let places_markers_for explicit policy =
+    let placed = select_policy explicit policy in
+    placed.r_tools || placed.r_system || placed.r_messages <> None
+
+  (* openAIRequestTTL: request-level lifetime for routes that place
+     no inline markers (openai-chat lowerOptions). *)
+  let openai_ttl_fields explicit policy =
+    if places_markers_for explicit policy then []
+    else
+      match policy with
+      | Some (Object { ttl = Some "24h"; _ }) ->
+          [ ("prompt_cache_retention", Message.String "24h") ]
+      | Some (Object { ttl = Some ttl; _ }) ->
+          [
+            ( "prompt_cache_options",
+              Message.Object [ ("ttl", Message.String ttl) ] );
+          ]
+      | _ -> []
+end
