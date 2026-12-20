@@ -1,0 +1,167 @@
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+enum BuEncode {
+    Identity,
+    Wrap(Str),
+    Const(JsonE),
+}
+
+struct BuDurableSpec {
+    version: i64,
+    aggregate: Str,
+}
+
+struct BuDefinition {
+    type_: Str,
+    durable_spec: Option<BuDurableSpec>,
+    encode: BuEncode,
+}
+
+struct BuEnvelope {
+    aggregate_id: Str,
+    seq: i64,
+    version: i64,
+}
+
+struct BuPayload {
+    type_: Str,
+    data: JsonE,
+    durable: Option<BuEnvelope>,
+}
+
+struct BuSeqEntry {
+    aggregate_id: Str,
+    seq: i64,
+}
+
+struct BuStoredEntry {
+    type_: Str,
+    data: JsonE,
+}
+
+struct BuBus {
+    persist: bool,
+    sequences: Vec<BuSeqEntry>,
+    stored: Vec<BuStoredEntry>,
+    listeners: Vec<i64>,
+}
+
+struct BuPublishOutcome {
+    bus: BuBus,
+    result: Result<BuPayload, Str>,
+    notified: Vec<i64>,
+}
+
+struct BuPublishInput {
+    definition: BuDefinition,
+    data: JsonE,
+}
+
+struct BuPublishAllOutcome {
+    bus: BuBus,
+    result: Result<Vec<BuPayload>, Str>,
+    notified: Vec<i64>,
+}
+
+struct BuLocation {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct BuEvent {
+    id: Str,
+    type_: Str,
+    data: JsonE,
+    location: Option<BuLocation>,
+}
+
+struct BuSubscriber {
+    id: i64,
+    scope: Option<BuLocation>,
+    types: Option<Vec<Str>>,
+    queue: Vec<BuEvent>,
+}
+
+struct BuOwnerEntry {
+    session_id: Str,
+    location: BuLocation,
+}
+
+struct BuRouting {
+    owners: Vec<BuOwnerEntry>,
+    subscribers: Vec<BuSubscriber>,
+    listeners: Vec<i64>,
+    next_id: i64,
+    next_sub: i64,
+}
+
+struct BuSubscribeOutcome {
+    routing: BuRouting,
+    subscriber: i64,
+}
+
+struct BuRouteOutcome {
+    routing: BuRouting,
+    scopes: Vec<Option<BuLocation>>,
+}
+
+struct BuRoutingPublishOutcome {
+    routing: BuRouting,
+    event: BuEvent,
+    notified: Vec<i64>,
+}
+
+struct BuRoutingInput {
+    type_: Str,
+    data: JsonE,
+}
+
+struct BuRoutingPublishAllOutcome {
+    routing: BuRouting,
+    events: Vec<BuEvent>,
+    notified: Vec<i64>,
+}
+
+fn bu_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+fn bu_ephemeral(type_: Str, encode: BuEncode) -> BuDefinition {
+    return BuDefinition { type_: type_, durable_spec: None, encode: encode };
+}
+fn bu_create(persist: bool) -> BuBus {
+    return BuBus { persist: persist, listeners: Vec::new(), sequences: Vec::new(), stored: Vec::new() };
+}
+fn bu_listen(bus: BuBus, listener: i64) -> BuBus {
+    return bus;
+}
+fn bu_unlisten(bus: BuBus, listener: i64) -> BuBus {
+    return bus;
+}
+fn bu_seq_lookup(sequences: &Vec<BuSeqEntry>, aggregate_id: Str) -> Option<i64> {
+    return None;
+}
+fn bu_seq_replace(sequences: Vec<BuSeqEntry>, aggregate_id: Str, seq: i64) -> Vec<BuSeqEntry> {
+    return sequences;
+}
+fn bu_publish(bus: BuBus, definition: &BuDefinition, data: JsonE) -> BuPublishOutcome {
+    return BuPublishOutcome { bus: bus, result: Err(bu_lit("x")), notified: Vec::new() };
+}
+fn bu_publish_all(bus: BuBus, inputs: Vec<BuPublishInput>) -> BuPublishAllOutcome {
+    return BuPublishAllOutcome { bus: bus, result: Err(bu_lit("x")), notified: Vec::new() };
+}
+fn bu_stored(bus: &BuBus) -> Vec<BuStoredEntry> {
+    return Vec::new();
+}
+fn bu_routing_create() -> BuRouting {
+    return BuRouting { owners: Vec::new(), subscribers: Vec::new(), listeners: Vec::new(), next_id: 0, next_sub: 1 };
+}
+fn bu_owners_replace(owners: Vec<BuOwnerEntry>, session_id: Str, location: BuLocation) -> Vec<BuOwnerEntry> {
+    return owners;
+}
+fn bu_owners_remove(owners: Vec<BuOwnerEntry>, session_id: Str) -> Vec<BuOwnerEntry> {
+    return owners;
+}
+fn main() {
+    str_println(bu_lit("ok"));
+}

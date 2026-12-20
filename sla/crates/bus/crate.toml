@@ -1,0 +1,4 @@
+name = "bus"
+deps = ["str_util", "json"]
+entry = "src/bus.sla"
+oracle = "lib/bus.ml (+ lib/json.ml)"

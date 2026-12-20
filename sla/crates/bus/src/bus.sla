@@ -1,0 +1,902 @@
+// Bus: port of lib/bus.ml (286 lines): durable/ephemeral event
+// definitions with per-aggregate sequence numbers and optional
+// persistence, plus the Routing submodule (location-scoped
+// session-event subscriptions with ownership snapshots).
+//
+// Model notes (SLA has no first-class closures, G30; no global
+// state, G28): bus/routing state is threaded explicitly.
+// Listeners are registered by id and deliveries are reported as
+// id traces in registration order; unlisten removes every entry
+// with that id (the original's physical-identity filter).
+// The definition encode function is a descriptor
+// (identity / wrap-in-object / constant). Failure (missing
+// aggregate) is a Result Err carrying the exact message; a
+// failed publish changes no state, matching the original's
+// raise-before-effects order. Json.t is the JsonE face.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn bu_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// --- JSON printing (lib/json.ml to_string over JsonE) ---
+
+fn bu_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn bu_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b == 12 { out.push(92); out.push(102); }
+        else if b < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48);
+            out.push(bu_hex_digit((b >> 4) as u64));
+            out.push(bu_hex_digit((b & 15) as u64));
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn bu_json_write(out: Vec<u8>, value: &JsonE) -> Vec<u8> {
+    match value {
+        JsonE::Null => { return bu_write_lit(out, "null"); },
+        JsonE::Bool(b) => {
+            if b { return bu_write_lit(out, "true"); };
+            return bu_write_lit(out, "false");
+        },
+        JsonE::Number(raw) => { return bu_write_str(out, raw); },
+        JsonE::Text(s) => { return bu_escape_into(out, s); },
+        JsonE::Arr(items) => {
+            out.push(91);
+            let i: u64 = 0;
+            while i < items.len() {
+                if i > 0 { out.push(44); };
+                out = bu_json_write(out, &items[i]);
+                i = i + 1;
+            }
+            out.push(93);
+            return out;
+        },
+        JsonE::Obj(fields) => {
+            out.push(123);
+            let i: u64 = 0;
+            while i < fields.len() {
+                if i > 0 { out.push(44); };
+                out = bu_escape_into(out, fields[i].key);
+                out.push(58);
+                out = bu_json_write(out, &fields[i].value);
+                i = i + 1;
+            }
+            out.push(125);
+            return out;
+        },
+    };
+    return out;
+}
+
+fn bu_write_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bu_write_lit(out: Vec<u8>, s: string) -> Vec<u8> {
+    return bu_write_str(out, bu_lit(s));
+}
+
+fn bu_json_to_string(value: &JsonE) -> Str {
+    let out: Vec<u8> = Vec::new();
+    return str_from_vec(bu_json_write(out, value));
+}
+
+// --- definitions ---
+
+enum BuEncode {
+    Identity,
+    Wrap(Str),
+    Const(Str),
+}
+
+fn bu_const_encode(value: JsonE) -> BuEncode {
+    return BuEncode::Const(bu_json_to_string(&value));
+}
+
+struct BuDurableSpec {
+    version: i64,
+    aggregate: Str,
+}
+
+struct BuDefinition {
+    type_: Str,
+    durable_spec: Option<BuDurableSpec>,
+    encode: BuEncode,
+}
+
+fn bu_encode_text(encode: &BuEncode, payload_text: Str) -> Str {
+    match encode {
+        BuEncode::Identity => { return payload_text; },
+        BuEncode::Wrap(key) => {
+            let out: Vec<u8> = Vec::new();
+            out.push(123);
+            out = bu_escape_into(out, key);
+            out.push(58);
+            let wrapped: Str = str_from_vec(out);
+            wrapped = str_cat(wrapped, payload_text);
+            wrapped = str_cat(wrapped, bu_lit("}"));
+            return wrapped;
+        },
+        BuEncode::Const(text) => { return text; },
+    };
+    return payload_text;
+}
+
+fn bu_durable(type_: Str, version: i64, aggregate: Str, encode: BuEncode) -> BuDefinition {
+    return BuDefinition {
+        type_: type_,
+        durable_spec: Some(BuDurableSpec { version: version, aggregate: aggregate }),
+        encode: encode,
+    };
+}
+
+fn bu_ephemeral(type_: Str, encode: BuEncode) -> BuDefinition {
+    return BuDefinition { type_: type_, durable_spec: None, encode: encode };
+}
+
+struct BuEnvelope {
+    aggregate_id: Str,
+    seq: i64,
+    version: i64,
+}
+
+struct BuPayload {
+    type_: Str,
+    text: Str,
+    durable: Option<BuEnvelope>,
+}
+
+struct BuSeqEntry {
+    aggregate_id: Str,
+    seq: i64,
+}
+
+struct BuStoredEntry {
+    type_: Str,
+    data_text: Str,
+}
+
+struct BuBus {
+    persist: bool,
+    sequences: Vec<BuSeqEntry>,
+    stored: Vec<BuStoredEntry>,
+    listeners: Vec<i64>,
+}
+
+fn bu_create(persist: bool) -> BuBus {
+    return BuBus {
+        persist: persist,
+        sequences: Vec::new(),
+        stored: Vec::new(),
+        listeners: Vec::new(),
+    };
+}
+
+fn bu_listen(bus: BuBus, listener: i64) -> BuBus {
+    bus.listeners.push(listener);
+    return bus;
+}
+
+fn bu_unlisten(bus: BuBus, listener: i64) -> BuBus {
+    let kept: Vec<i64> = Vec::new();
+    let i: u64 = 0;
+    while i < bus.listeners.len() {
+        if bus.listeners[i] != listener { kept.push(bus.listeners[i]); };
+        i = i + 1;
+    }
+    bus.listeners = kept;
+    return bus;
+}
+
+fn bu_seq_lookup(sequences: &Vec<BuSeqEntry>, aggregate_id: Str) -> Option<i64> {
+    let i: u64 = 0;
+    while i < sequences.len() {
+        if str_equal(sequences[i].aggregate_id, aggregate_id) {
+            return Some(sequences[i].seq);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn bu_seq_replace(sequences: Vec<BuSeqEntry>, aggregate_id: Str, seq: i64) -> Vec<BuSeqEntry> {
+    let out: Vec<BuSeqEntry> = Vec::new();
+    let replaced: bool = false;
+    let i: u64 = 0;
+    while i < sequences.len() {
+        if str_equal(sequences[i].aggregate_id, aggregate_id) {
+            out.push(BuSeqEntry { aggregate_id: aggregate_id, seq: seq });
+            replaced = true;
+        } else {
+            out.push(sequences[i]);
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        out.push(BuSeqEntry { aggregate_id: aggregate_id, seq: seq });
+    };
+    return out;
+}
+
+struct BuPublishOutcome {
+    bus: BuBus,
+    result: Result<BuPayload, Str>,
+    notified: Vec<i64>,
+}
+
+fn bu_publish(bus: BuBus, definition: &BuDefinition, data: &JsonE) -> BuPublishOutcome {
+    let payload_text: Str = bu_json_to_string(data);
+    let envelope: Option<BuEnvelope> = None;
+    match definition.durable_spec {
+        None => {},
+        Some(spec) => {
+            let aggregate_id: Option<Str> = bu_string_field(spec.aggregate, data);
+            match aggregate_id {
+                None => {
+                    let message: Str = str_cat(bu_lit("Missing aggregate "), spec.aggregate);
+                    message = str_cat(message, bu_lit(" for "));
+                    message = str_cat(message, definition.type_);
+                    return BuPublishOutcome { bus: bus, result: Err(message), notified: Vec::new() };
+                },
+                Some(id) => {
+                    let seq: i64 = 0;
+                    match bu_seq_lookup(&bus.sequences, id) {
+                        Some(last) => { seq = last + 1; },
+                        None => {},
+                    };
+                    bus.sequences = bu_seq_replace(bus.sequences, id, seq);
+                    if bus.persist {
+                        let next_stored: Vec<BuStoredEntry> = Vec::new();
+                        next_stored.push(BuStoredEntry { type_: definition.type_, data_text: bu_encode_text(&definition.encode, str_sub(payload_text, 0, payload_text.len)) });
+                        let i: u64 = 0;
+                        while i < bus.stored.len() {
+                            next_stored.push(bus.stored[i]);
+                            i = i + 1;
+                        }
+                        bus.stored = next_stored;
+                    };
+                    envelope = Some(BuEnvelope { aggregate_id: id, seq: seq, version: spec.version });
+                },
+            };
+        },
+    };
+    let payload: BuPayload = BuPayload { type_: definition.type_, text: payload_text, durable: envelope };
+    let notified: Vec<i64> = Vec::new();
+    let ni: u64 = 0;
+    while ni < bus.listeners.len() {
+        notified.push(bus.listeners[ni]);
+        ni = ni + 1;
+    }
+    return BuPublishOutcome { bus: bus, result: Ok(payload), notified: notified };
+}
+
+struct BuPublishInput {
+    definition: BuDefinition,
+    data: JsonE,
+}
+
+struct BuPublishAllOutcome {
+    bus: BuBus,
+    result: Result<Vec<BuPayload>, Str>,
+    notified: Vec<i64>,
+}
+
+struct BuPublishAllAcc {
+    payloads: Vec<BuPayload>,
+    notified: Vec<i64>,
+}
+
+fn bu_publish_all_ok(payload: BuPayload, extra: &Vec<i64>, acc: BuPublishAllAcc) -> BuPublishAllAcc {
+    acc.payloads.push(payload);
+    acc.notified = bu_notified_extend(acc.notified, extra);
+    return acc;
+}
+
+struct BuPublishAllStep {
+    bus: BuBus,
+    acc: BuPublishAllAcc,
+    err: Option<Str>,
+}
+
+fn bu_publish_all_step2(outcome: BuPublishOutcome, acc: BuPublishAllAcc) -> BuPublishAllStep {
+    return match outcome.result {
+        Err(message) => { BuPublishAllStep { bus: outcome.bus, acc: acc, err: Some(message) } },
+        Ok(payload) => { BuPublishAllStep { bus: outcome.bus, acc: bu_publish_all_ok(payload, &outcome.notified, acc), err: None } },
+    };
+}
+
+fn bu_publish_all_step(bus: BuBus, definition: &BuDefinition, data: &JsonE, acc: BuPublishAllAcc) -> BuPublishAllStep {
+    let outcome: BuPublishOutcome = bu_publish(bus, definition, data);
+    return bu_publish_all_step2(outcome, acc);
+}
+
+fn bu_publish_all(bus: BuBus, inputs: Vec<BuPublishInput>) -> BuPublishAllOutcome {
+    let acc: BuPublishAllAcc = BuPublishAllAcc { payloads: Vec::new(), notified: Vec::new() };
+    let i: u64 = 0;
+    while i < inputs.len() {
+        let step: BuPublishAllStep = bu_publish_all_step(bus, &inputs[i].definition, &inputs[i].data, acc);
+        bus = step.bus;
+        acc = step.acc;
+        match step.err {
+            Some(message) => {
+                return BuPublishAllOutcome { bus: bus, result: Err(message), notified: acc.notified };
+            },
+            None => {},
+        };
+        i = i + 1;
+    }
+    return BuPublishAllOutcome { bus: bus, result: Ok(acc.payloads), notified: acc.notified };
+}
+
+fn bu_notified_extend(notified: Vec<i64>, extra: &Vec<i64>) -> Vec<i64> {
+    let j: u64 = 0;
+    while j < extra.len() {
+        notified.push(extra[j]);
+        j = j + 1;
+    }
+    return notified;
+}
+
+fn bu_stored(bus: &BuBus) -> Vec<BuStoredEntry> {
+    let out: Vec<BuStoredEntry> = Vec::new();
+    let i: u64 = bus.stored.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(bus.stored[i]);
+    }
+    return out;
+}
+
+// --- Routing ---
+
+struct BuLocation {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct BuEvent {
+    id: Str,
+    type_: Str,
+    data_text: Str,
+    location: Option<BuLocation>,
+}
+
+struct BuSubscriber {
+    id: i64,
+    scope: Option<BuLocation>,
+    types: Option<Vec<Str>>,
+    queue: Vec<BuEvent>,
+}
+
+struct BuOwnerEntry {
+    session_id: Str,
+    location: BuLocation,
+}
+
+struct BuRouting {
+    owners: Vec<BuOwnerEntry>,
+    subscribers: Vec<BuSubscriber>,
+    listeners: Vec<i64>,
+    next_id: i64,
+    next_sub: i64,
+}
+
+fn bu_routing_create() -> BuRouting {
+    return BuRouting {
+        owners: Vec::new(),
+        subscribers: Vec::new(),
+        listeners: Vec::new(),
+        next_id: 0,
+        next_sub: 0,
+    };
+}
+
+fn bu_owners_replace(owners: Vec<BuOwnerEntry>, session_id: Str, location: BuLocation) -> Vec<BuOwnerEntry> {
+    let out: Vec<BuOwnerEntry> = Vec::new();
+    let replaced: bool = false;
+    let i: u64 = 0;
+    while i < owners.len() {
+        if str_equal(owners[i].session_id, session_id) {
+            out.push(BuOwnerEntry { session_id: session_id, location: location });
+            replaced = true;
+        } else {
+            out.push(owners[i]);
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        out.push(BuOwnerEntry { session_id: session_id, location: location });
+    };
+    return out;
+}
+
+fn bu_owners_remove(owners: Vec<BuOwnerEntry>, session_id: Str) -> Vec<BuOwnerEntry> {
+    let out: Vec<BuOwnerEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < owners.len() {
+        if !str_equal(owners[i].session_id, session_id) { out.push(owners[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bu_owners_find(owners: &Vec<BuOwnerEntry>, session_id: Str) -> Option<BuLocation> {
+    let i: u64 = 0;
+    while i < owners.len() {
+        if str_equal(owners[i].session_id, session_id) {
+            return Some(owners[i].location);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn bu_routing_seed(rt: BuRouting, session_id: Str, location: BuLocation) -> BuRouting {
+    rt.owners = bu_owners_replace(rt.owners, session_id, location);
+    return rt;
+}
+
+struct BuSubscribeOutcome {
+    routing: BuRouting,
+    subscriber: i64,
+}
+
+fn bu_routing_subscribe(rt: BuRouting, scope: Option<BuLocation>, types: Option<Vec<Str>>) -> BuSubscribeOutcome {
+    rt.next_sub = rt.next_sub + 1;
+    let id: i64 = rt.next_sub;
+    rt.subscribers.push(BuSubscriber { id: id, scope: scope, types: types, queue: Vec::new() });
+    return BuSubscribeOutcome { routing: rt, subscriber: id };
+}
+
+fn bu_routing_listen(rt: BuRouting, listener: i64) -> BuRouting {
+    rt.listeners.push(listener);
+    return rt;
+}
+
+fn bu_routing_received(rt: &BuRouting, subscriber: i64) -> Vec<BuEvent> {
+    let out: Vec<BuEvent> = Vec::new();
+    let i: u64 = 0;
+    while i < rt.subscribers.len() {
+        if rt.subscribers[i].id == subscriber {
+            let queue: Vec<BuEvent> = rt.subscribers[i].queue;
+            let j: u64 = queue.len();
+            while j > 0 {
+                j = j - 1;
+                out.push(queue[j]);
+            }
+            return out;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bu_string_field(name: Str, data: &JsonE) -> Option<Str> {
+    match data {
+        JsonE::Obj(fields) => {
+            let i: u64 = 0;
+            while i < fields.len() {
+                if str_equal(fields[i].key, name) {
+                    match fields[i].value {
+                        JsonE::Text(s) => { return Some(s); },
+                        JsonE::Null => { return None; },
+                        JsonE::Bool(_b) => { return None; },
+                        JsonE::Number(_n) => { return None; },
+                        JsonE::Arr(_a) => { return None; },
+                        JsonE::Obj(_o) => { return None; },
+                    };
+                };
+                i = i + 1;
+            }
+            return None;
+        },
+        JsonE::Null => { return None; },
+        JsonE::Bool(_b) => { return None; },
+        JsonE::Number(_n) => { return None; },
+        JsonE::Text(_s) => { return None; },
+        JsonE::Arr(_a) => { return None; },
+    };
+    return None;
+}
+
+fn bu_data_location(data: &JsonE) -> Option<BuLocation> {
+    match data {
+        JsonE::Obj(fields) => {
+            let i: u64 = 0;
+            while i < fields.len() {
+                if str_equal(fields[i].key, bu_lit("location")) {
+                    match bu_string_field(bu_lit("directory"), &fields[i].value) {
+                        None => { return None; },
+                        Some(directory) => {
+                            return Some(BuLocation {
+                                directory: directory,
+                                workspace_id: bu_string_field(bu_lit("workspaceID"), &fields[i].value),
+                            });
+                        },
+                    };
+                };
+                i = i + 1;
+            }
+            return None;
+        },
+        JsonE::Null => { return None; },
+        JsonE::Bool(_b) => { return None; },
+        JsonE::Number(_n) => { return None; },
+        JsonE::Text(_s) => { return None; },
+        JsonE::Arr(_a) => { return None; },
+    };
+    return None;
+}
+
+fn bu_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    match a {
+        None => {
+            match b {
+                None => { return true; },
+                Some(_x) => { return false; },
+            };
+        },
+        Some(x) => {
+            match b {
+                None => { return false; },
+                Some(y) => { return str_equal(x, y); },
+            };
+        },
+    };
+    return false;
+}
+
+fn bu_location_eq(a: BuLocation, b: BuLocation) -> bool {
+    if !str_equal(a.directory, b.directory) { return false; };
+    return bu_opt_str_eq(a.workspace_id, b.workspace_id);
+}
+
+fn bu_scopes1(scope: Option<BuLocation>) -> Vec<Option<BuLocation>> {
+    let out: Vec<Option<BuLocation>> = Vec::new();
+    out.push(scope);
+    return out;
+}
+
+fn bu_scopes2(a: BuLocation, b: BuLocation) -> Vec<Option<BuLocation>> {
+    let out: Vec<Option<BuLocation>> = Vec::new();
+    out.push(Some(a));
+    out.push(Some(b));
+    return out;
+}
+
+fn bu_scopes_of(rt: &BuRouting, location: Option<BuLocation>, type_: Str, data: &JsonE) -> Vec<Option<BuLocation>> {
+    let owner: Option<BuLocation> = None;
+    match bu_string_field(bu_lit("sessionID"), &data) {
+        Some(session_id) => { owner = bu_owners_find(&rt.owners, session_id); },
+        None => {},
+    };
+    match location {
+        Some(explicit) => {
+            if str_equal(type_, bu_lit("session.moved")) {
+                match bu_data_location(data) {
+                    Some(destination) => {
+                        if !bu_location_eq(destination, explicit) {
+                            return bu_scopes2(explicit, destination);
+                        };
+                        return bu_scopes1(Some(explicit));
+                    },
+                    None => { return bu_scopes1(Some(explicit)); },
+                };
+            };
+            return bu_scopes1(Some(explicit));
+        },
+        None => {},
+    };
+    if type_.len < 8 { return bu_scopes1(None); };
+    if !str_equal(str_sub(type_, 0, 8), bu_lit("session.")) { return bu_scopes1(None); };
+    if str_equal(type_, bu_lit("session.created")) {
+        match bu_data_location(data) {
+            Some(created) => { return bu_scopes1(Some(created)); },
+            None => { return bu_scopes1(None); },
+        };
+    };
+    if str_equal(type_, bu_lit("session.moved")) {
+        let destination: Option<BuLocation> = bu_data_location(data);
+        match owner {
+            Some(old) => {
+                match destination {
+                    Some(dest) => {
+                        if !bu_location_eq(old, dest) { return bu_scopes2(old, dest); };
+                        return bu_scopes1(Some(dest));
+                    },
+                    None => { return bu_scopes1(Some(old)); },
+                };
+            },
+            None => {
+                match destination {
+                    Some(dest) => { return bu_scopes1(Some(dest)); },
+                    None => { return bu_scopes1(None); },
+                };
+            },
+        };
+    };
+    if str_equal(type_, bu_lit("session.forked")) {
+        let parent_owner: Option<BuLocation> = None;
+        match bu_string_field(bu_lit("parentID"), data) {
+            Some(parent_id) => { parent_owner = bu_owners_find(&rt.owners, parent_id); },
+            None => {},
+        };
+        match parent_owner {
+            Some(parent) => { return bu_scopes1(Some(parent)); },
+            None => { return bu_scopes1(None); },
+        };
+    };
+    match owner {
+        Some(found) => { return bu_scopes1(Some(found)); },
+        None => { return bu_scopes1(None); },
+    };
+    return bu_scopes1(None);
+}
+
+fn bu_apply_transition(rt: BuRouting, type_: Str, data: &JsonE) -> BuRouting {
+    let session_id: Option<Str> = bu_string_field(bu_lit("sessionID"), data);
+    match session_id {
+        None => { return rt; },
+        Some(id) => { return bu_transition_for(rt, type_, data, id); },
+    };
+    return rt;
+}
+
+fn bu_transition_for(rt: BuRouting, type_: Str, data: &JsonE, id: Str) -> BuRouting {
+    if str_equal(type_, bu_lit("session.created")) || str_equal(type_, bu_lit("session.moved")) {
+        match bu_data_location(data) {
+            Some(location) => { rt.owners = bu_owners_replace(rt.owners, id, location); },
+            None => {},
+        };
+        return rt;
+    };
+    if str_equal(type_, bu_lit("session.forked")) {
+        match bu_string_field(bu_lit("parentID"), data) {
+            Some(parent_id) => {
+                match bu_owners_find(&rt.owners, parent_id) {
+                    Some(parent) => { rt.owners = bu_owners_replace(rt.owners, id, parent); },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        return rt;
+    };
+    if str_equal(type_, bu_lit("session.deleted")) {
+        rt.owners = bu_owners_remove(rt.owners, id);
+        return rt;
+    };
+    return rt;
+}
+
+struct BuRouteOutcome {
+    routing: BuRouting,
+    scopes: Vec<Option<BuLocation>>,
+}
+
+fn bu_route(rt: BuRouting, location: Option<BuLocation>, type_: Str, data: JsonE) -> BuRouteOutcome {
+    let scopes: Vec<Option<BuLocation>> = bu_scopes_of(&rt, location, type_, &data);
+    let rt2: BuRouting = bu_apply_transition(rt, type_, &data);
+    return BuRouteOutcome { routing: rt2, scopes: scopes };
+}
+
+fn bu_scope_matches(scopes: &Vec<Option<BuLocation>>, scope: Option<BuLocation>) -> bool {
+    match scope {
+        None => { return true; },
+        Some(target_scope) => {
+            let i: u64 = 0;
+            while i < scopes.len() {
+                match scopes[i] {
+                    None => { return true; },
+                    Some(target) => {
+                        if bu_location_eq(target, target_scope) { return true; };
+                    },
+                };
+                i = i + 1;
+            }
+            return false;
+        },
+    };
+    return false;
+}
+
+fn bu_types_contains(types: &Vec<Str>, type_: Str) -> bool {
+    let i: u64 = 0;
+    while i < types.len() {
+        if str_equal(types[i], type_) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bu_i64_s(n: i64) -> Str {
+    if n == 0 { return bu_lit("0"); };
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+struct BuRoutingPublishOutcome {
+    routing: BuRouting,
+    event: BuEvent,
+    notified: Vec<i64>,
+}
+
+fn bu_routing_publish(rt: BuRouting, id: Option<Str>, location: Option<BuLocation>, type_: Str, data: JsonE) -> BuRoutingPublishOutcome {
+    rt.next_id = rt.next_id + 1;
+    let event_id: Str = str_cat(bu_lit("evt_"), bu_i64_s(rt.next_id));
+    match id {
+        Some(given) => { event_id = given; },
+        None => {},
+    };
+    let loc_arg: Option<BuLocation> = None;
+    match location {
+        Some(l) => { loc_arg = Some(BuLocation { directory: l.directory, workspace_id: l.workspace_id }); },
+        None => {},
+    };
+    let scopes: Vec<Option<BuLocation>> = bu_scopes_of(&rt, loc_arg, type_, &data);
+    let event: BuEvent = BuEvent { id: event_id, type_: type_, data_text: bu_json_to_string(&data), location: location };
+    rt.subscribers = bu_deliver_all(&rt, &scopes, type_, &event);
+    let notified: Vec<i64> = bu_listeners_copy(&rt);
+    let rt2: BuRouting = bu_apply_transition(rt, type_, &data);
+    return BuRoutingPublishOutcome { routing: rt2, event: event, notified: notified };
+}
+
+fn bu_deliver_all(rt: &BuRouting, scopes: &Vec<Option<BuLocation>>, type_: Str, event: &BuEvent) -> Vec<BuSubscriber> {
+    let subscribers: Vec<BuSubscriber> = Vec::new();
+    let i: u64 = 0;
+    while i < rt.subscribers.len() {
+        subscribers.push(bu_deliver_to(rt.subscribers[i], scopes, type_, event));
+        i = i + 1;
+    }
+    return subscribers;
+}
+
+fn bu_deliver_to(subscriber: BuSubscriber, scopes: &Vec<Option<BuLocation>>, type_: Str, event: &BuEvent) -> BuSubscriber {
+    let type_ok: bool = true;
+    match subscriber.types {
+        None => {},
+        Some(types) => { type_ok = bu_types_contains(&types, type_); },
+    };
+    let sub_scope: Option<BuLocation> = None;
+    match subscriber.scope {
+        Some(l) => { sub_scope = Some(BuLocation { directory: l.directory, workspace_id: l.workspace_id }); },
+        None => {},
+    };
+    let scope_ok: bool = bu_scope_matches(scopes, sub_scope);
+    if type_ok && scope_ok {
+        let queue: Vec<BuEvent> = Vec::new();
+        let ev_loc: Option<BuLocation> = None;
+        match event.location {
+            Some(l) => { ev_loc = Some(BuLocation { directory: l.directory, workspace_id: l.workspace_id }); },
+            None => {},
+        };
+        queue.push(BuEvent { id: event.id, type_: event.type_, data_text: event.data_text, location: ev_loc });
+        let j: u64 = 0;
+        while j < subscriber.queue.len() {
+            queue.push(subscriber.queue[j]);
+            j = j + 1;
+        }
+        subscriber.queue = queue;
+    };
+    return subscriber;
+}
+
+fn bu_listeners_copy(rt: &BuRouting) -> Vec<i64> {
+    let notified: Vec<i64> = Vec::new();
+    let ni: u64 = 0;
+    while ni < rt.listeners.len() {
+        notified.push(rt.listeners[ni]);
+        ni = ni + 1;
+    }
+    return notified;
+}
+
+struct BuRoutingInput {
+    type_: Str,
+    data: JsonE,
+}
+
+struct BuRoutingPublishAllOutcome {
+    routing: BuRouting,
+    events: Vec<BuEvent>,
+    notified: Vec<i64>,
+}
+
+struct BuRoutingPublishAllAcc {
+    events: Vec<BuEvent>,
+    notified: Vec<i64>,
+}
+
+fn bu_routing_publish_all_acc(event: BuEvent, extra: &Vec<i64>, acc: BuRoutingPublishAllAcc) -> BuRoutingPublishAllAcc {
+    acc.events.push(event);
+    acc.notified = bu_notified_extend(acc.notified, extra);
+    return acc;
+}
+
+struct BuRoutingPublishAllStep {
+    routing: BuRouting,
+    acc: BuRoutingPublishAllAcc,
+}
+
+fn bu_routing_publish_all_step2(outcome: BuRoutingPublishOutcome, acc: BuRoutingPublishAllAcc) -> BuRoutingPublishAllStep {
+    return BuRoutingPublishAllStep { routing: outcome.routing, acc: bu_routing_publish_all_acc(outcome.event, &outcome.notified, acc) };
+}
+
+fn bu_routing_publish_all_step(rt: BuRouting, input: &BuRoutingInput, acc: BuRoutingPublishAllAcc) -> BuRoutingPublishAllStep {
+    let outcome: BuRoutingPublishOutcome = bu_routing_publish(rt, None, None, input.type_, input.data);
+    return bu_routing_publish_all_step2(outcome, acc);
+}
+
+fn bu_routing_publish_all(rt: BuRouting, inputs: Vec<BuRoutingInput>) -> BuRoutingPublishAllOutcome {
+    let acc: BuRoutingPublishAllAcc = BuRoutingPublishAllAcc { events: Vec::new(), notified: Vec::new() };
+    let i: u64 = 0;
+    while i < inputs.len() {
+        let step: BuRoutingPublishAllStep = bu_routing_publish_all_step(rt, &inputs[i], acc);
+        rt = step.routing;
+        acc = step.acc;
+        i = i + 1;
+    }
+    return BuRoutingPublishAllOutcome { routing: rt, events: acc.events, notified: acc.notified };
+}
+
+fn bu_routing_replay(rt: BuRouting, publish_event: bool, id: Str, type_: Str, data: JsonE) -> BuRoutingPublishOutcome {
+    if publish_event {
+        return bu_routing_publish(rt, Some(id), None, type_, data);
+    };
+    match bu_string_field(bu_lit("sessionID"), &data) {
+        Some(session_id) => {
+            if str_equal(type_, bu_lit("session.created")) || str_equal(type_, bu_lit("session.moved")) {
+                match bu_data_location(&data) {
+                    Some(location) => { rt.owners = bu_owners_replace(rt.owners, session_id, location); },
+                    None => {},
+                };
+            } else if str_equal(type_, bu_lit("session.deleted")) {
+                rt.owners = bu_owners_remove(rt.owners, session_id);
+            };
+        },
+        None => {},
+    };
+    let event: BuEvent = BuEvent { id: id, type_: type_, data_text: bu_json_to_string(&data), location: None };
+    return BuRoutingPublishOutcome { routing: rt, event: event, notified: Vec::new() };
+}

@@ -1,0 +1,7 @@
+@import "../src/bus.sla"
+fn main() {
+    let bus: BuBus = bu_create(false);
+    let inputs: Vec<BuPublishInput> = Vec::new();
+    let outcome: BuPublishAllOutcome = bu_publish_all(bus, inputs);
+    str_println(bu_i64_s(outcome.notified.len() as i64));
+}
