@@ -1,0 +1,4 @@
+[crate]
+name = "worktree"
+version = "0.1.0"
+entry = "src/worktree.sla"

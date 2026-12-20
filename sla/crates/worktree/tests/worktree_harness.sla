@@ -1,0 +1,1447 @@
+// Differential harness for the worktree crate.
+// Mirrors worktree_oracle.ml line for line: same
+// scenarios, same canonical prints. The oracle runs the
+// real lib/worktree.ml against real temp directories, a
+// fake `git` on PATH, real bash start commands and a
+// mirror Sqlite_store stub; this harness scripts the same
+// host facts on WtWorld (G220-G224).
+
+@import "../src/worktree.sla"
+
+fn hs(s: string) -> Str {
+    return wt_s(s);
+}
+
+fn root() -> Str {
+    return hs("/tmp/wtroot");
+}
+
+fn rp(rel: string) -> Str {
+    return wt_cat3(root(), hs("/"), hs(rel));
+}
+
+// Replace every occurrence of the root with @R@.
+fn norm(s: Str) -> Str {
+    let r: Str = root();
+    let out: Str = hs("");
+    let i: u64 = 0;
+    while i < s.len {
+        if i + r.len <= s.len && str_equal(str_sub(s, i, r.len), r) {
+            out = wt_cat2(out, hs("@R@"));
+            i = i + r.len;
+        } else {
+            out = wt_cat2(out, str_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn line(s: Str) {
+    str_println(norm(s));
+}
+
+fn line2(a: Str, b: Str) {
+    line(wt_cat2(a, b));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return hs("true"); };
+    return hs("false");
+}
+
+fn opt_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(v) => { wt_cat2(hs("some:"), v) },
+        _ => { hs("none") }
+    };
+}
+
+fn force_str(e: WtError) -> Str {
+    return match wt_error_force_required(e) {
+        Some(b) => { bool_str(b) },
+        _ => { hs("none") }
+    };
+}
+
+fn err_show(e: WtError) -> Str {
+    return wt_cat4(hs("tag="), wt_error_tag(e), hs(" msg="), wt_cat4(wt_error_message(e), hs(" force="), force_str(e), hs("")));
+}
+
+fn print_err(label: Str, e: WtError) {
+    line(wt_cat4(hs("E "), label, hs(" "), wt_cat3(err_show(e), hs(" json="), json_t_to_string(wt_error_to_json(e)))));
+}
+
+fn print_res_info(label: Str, r: WtResInfo) {
+    if r.ok {
+        line(wt_cat3(hs("R "), label, wt_cat2(hs(" ok dir="), r.info.directory)));
+    } else {
+        line(wt_cat4(hs("R "), label, hs(" err "), err_show(r.err)));
+    };
+}
+
+fn print_res_unit(label: Str, r: WtResUnit) {
+    if r.ok {
+        line(wt_cat3(hs("R "), label, hs(" ok")));
+    } else {
+        line(wt_cat4(hs("R "), label, hs(" err "), err_show(r.err)));
+    };
+}
+
+fn print_res_str(label: Str, r: WtResStr) {
+    if r.ok {
+        line(wt_cat3(hs("R "), label, wt_cat2(hs(" ok "), r.value)));
+    } else {
+        line(wt_cat4(hs("R "), label, hs(" err "), err_show(r.err)));
+    };
+}
+
+fn entries_show(entries: Vec<WtDirEntry>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        parts.push(wt_cat3(entries[i].directory, hs(":"), opt_str(entries[i].strategy)));
+        i = i + 1;
+    }
+    return wt_cat3(hs("["), wt_strs_join(&parts, hs(",")), hs("]"));
+}
+
+fn print_store(w: &WtWorld, label: Str, project_id: Str) {
+    let entries: Vec<WtDirEntry> = wt_store_list(w, project_id);
+    if wt_has_exn(w) {
+        print_exn(w, label);
+        return;
+    };
+    line(wt_cat4(hs("S "), label, hs(" "), entries_show(entries)));
+}
+
+fn print_exn(w: &WtWorld, label: Str) {
+    if wt_has_exn(w) {
+        line(wt_cat4(hs("X "), label, hs(" "), w.exn));
+        w.exn = hs("");
+    } else {
+        line(wt_cat3(hs("X "), label, hs(" none")));
+    };
+}
+
+fn drain_log(w: &WtWorld, which: i64, label: Str) {
+    let entries: Vec<Str> = Vec::new();
+    if which == 0 { entries = w.git_log; w.git_log = Vec::new(); };
+    if which == 1 { entries = w.strat_log; w.strat_log = Vec::new(); };
+    if which == 2 { entries = w.settings_log; w.settings_log = Vec::new(); };
+    if which == 3 { entries = w.updated_log; w.updated_log = Vec::new(); };
+    if which == 4 { entries = w.start_log; w.start_log = Vec::new(); };
+    line(wt_cat4(hs("LOG "), label, hs(" count="), wt_i64_str(len(entries))));
+    let i: i64 = 0;
+    while i < len(entries) {
+        line(wt_cat4(hs("LOG "), label, hs(" "), entries[i]));
+        i = i + 1;
+    }
+}
+
+fn parse_json(s: string) -> JsonT {
+    return match jsonm_parse(hs(s)) {
+        Some(v) => { v },
+        _ => { JsonT::JNull }
+    };
+}
+
+fn new_world() -> WtWorld {
+    let w: WtWorld = wt_world_new();
+    w.cwd = root();
+    wt_fs_add_dir(&w, root());
+    return w;
+}
+
+fn mk_dir(w: &WtWorld, path: Str) {
+    wt_mkdir_p(w, path);
+    w.exn = hs("");
+}
+
+fn mk_file(w: &WtWorld, path: Str) {
+    wt_mkdir_p(w, filename_dirname(path));
+    w.exn = hs("");
+    wt_fs_add_file(w, path);
+}
+
+fn mk_link(w: &WtWorld, link: Str, target: Str) {
+    wt_mkdir_p(w, filename_dirname(link));
+    w.exn = hs("");
+    wt_fs_add_file(w, link);
+    w.rp_from.push(link);
+    w.rp_to.push(target);
+}
+
+fn add_rule(w: &WtWorld, cwd: Str, args: Vec<Str>, code: i64, stdout: Str, stderr: Str, mkdir_path: Str, rmdir_path: Str) {
+    let key: Str = wt_cat3(cwd, hs("|"), wt_strs_join(&args, hs(" ")));
+    w.git_rules.push(WtGitRule { key: key, code: code, stdout: stdout, stderr: stderr, mkdir_path: mkdir_path, rmdir_path: rmdir_path });
+}
+
+fn args2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs(a));
+    v.push(hs(b));
+    return v;
+}
+
+fn args3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = args2(a, b);
+    v.push(hs(c));
+    return v;
+}
+
+fn rule_discover(w: &WtWorld, dir: Str, top: Str, common: Str) {
+    add_rule(w, dir, args3("rev-parse", "--show-toplevel", "--git-common-dir"), 0,
+        wt_cat4(top, hs("\n"), common, hs("\n")), hs(""), hs(""), hs(""));
+}
+
+fn add_strat(w: &WtWorld, id: Str) -> i64 {
+    w.strats.push(WtStrat { id: id, create_q: Vec::new(), create_pos: 0, remove_q: Vec::new(), remove_pos: 0, list_q: Vec::new(), list_pos: 0 });
+    return len(w.strats) - 1;
+}
+
+fn strat_create_ok(w: &WtWorld, idx: i64, dir: Str, mkdir: bool) {
+    let st: WtStrat = w.strats[idx];
+    st.create_q.push(WtCreateOutcome { ok: true, dir: dir, mkdir: mkdir, err: wt_err_none() });
+    w.strats[idx] = st;
+}
+
+fn strat_create_err(w: &WtWorld, idx: i64, e: WtError) {
+    let st: WtStrat = w.strats[idx];
+    st.create_q.push(WtCreateOutcome { ok: false, dir: hs(""), mkdir: false, err: e });
+    w.strats[idx] = st;
+}
+
+fn strat_remove_ok(w: &WtWorld, idx: i64) {
+    let st: WtStrat = w.strats[idx];
+    st.remove_q.push(WtUnitOutcome { ok: true, err: wt_err_none() });
+    w.strats[idx] = st;
+}
+
+fn strat_remove_err(w: &WtWorld, idx: i64, e: WtError) {
+    let st: WtStrat = w.strats[idx];
+    st.remove_q.push(WtUnitOutcome { ok: false, err: e });
+    w.strats[idx] = st;
+}
+
+fn strat_list_ok(w: &WtWorld, idx: i64, entries: Vec<WtListEntry>) {
+    let st: WtStrat = w.strats[idx];
+    st.list_q.push(WtListOutcome { ok: true, entries: entries, err: wt_err_none() });
+    w.strats[idx] = st;
+}
+
+fn strat_list_err(w: &WtWorld, idx: i64, e: WtError) {
+    let st: WtStrat = w.strats[idx];
+    st.list_q.push(WtListOutcome { ok: false, entries: Vec::new(), err: e });
+    w.strats[idx] = st;
+}
+
+fn le(dir: Str, kind: i64) -> WtListEntry {
+    return WtListEntry { directory: dir, kind: kind };
+}
+
+fn script_settings(w: &WtWorld, key: Str, directory: Str, ids: Vec<Str>, selected: Str) {
+    w.settings_scripts.push(WtSettingsScript {
+        key: key,
+        res: WtResSettings { ok: true, settings: WtSettings { directory: directory, strat_ids: ids, selected: selected }, err: wt_err_none() },
+    });
+}
+
+fn script_settings_err(w: &WtWorld, key: Str, e: WtError) {
+    w.settings_scripts.push(WtSettingsScript {
+        key: key,
+        res: WtResSettings { ok: false, settings: WtSettings { directory: hs(""), strat_ids: Vec::new(), selected: hs("") }, err: e },
+    });
+}
+
+fn ids1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs(a));
+    return v;
+}
+
+fn ids2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = ids1(a);
+    v.push(hs(b));
+    return v;
+}
+
+fn seed_row(w: &WtWorld, pid: Str, dir: Str, strategy: Option<Str>) {
+    let ignored: bool = wt_store_create_row(w, pid, dir, strategy, true);
+    w.exn = hs("");
+}
+
+fn project(pid: string, worktree: Str, start: Option<Str>) -> WtProject {
+    return WtProject { id: hs(pid), worktree: worktree, start_command: start };
+}
+
+fn create_input(pid: string, from_dir: Option<Str>, branch: Option<Str>, directory: Option<Str>, name: Option<Str>) -> WtCreateInput {
+    return WtCreateInput { project_id: hs(pid), from_dir: from_dir, branch: branch, directory: directory, name: name };
+}
+
+fn slug_pairs_0(pairs: Vec<i64>) -> Vec<i64> {
+    pairs.push(24); pairs.push(22); pairs.push(5); pairs.push(1); pairs.push(23); pairs.push(12);
+    pairs.push(16); pairs.push(23); pairs.push(27); pairs.push(13); pairs.push(25); pairs.push(16);
+    pairs.push(10); pairs.push(12); pairs.push(12); pairs.push(12); pairs.push(28); pairs.push(9);
+    pairs.push(18); pairs.push(25); pairs.push(5); pairs.push(29); pairs.push(23); pairs.push(8);
+    pairs.push(8); pairs.push(6); pairs.push(16); pairs.push(16); pairs.push(10); pairs.push(13);
+    pairs.push(16); pairs.push(21); pairs.push(14); pairs.push(8); pairs.push(11); pairs.push(24);
+    pairs.push(13); pairs.push(2); pairs.push(25); pairs.push(14);
+    return pairs;
+}
+
+fn slug_pairs_1(pairs: Vec<i64>) -> Vec<i64> {
+    pairs.push(10); pairs.push(12); pairs.push(15); pairs.push(25); pairs.push(28); pairs.push(6);
+    pairs.push(7); pairs.push(9); pairs.push(1); pairs.push(22); pairs.push(10); pairs.push(23);
+    pairs.push(13); pairs.push(14); pairs.push(28); pairs.push(22); pairs.push(13); pairs.push(30);
+    pairs.push(22); pairs.push(4); pairs.push(27); pairs.push(16); pairs.push(21); pairs.push(3);
+    pairs.push(22); pairs.push(6); pairs.push(21); pairs.push(22); pairs.push(11); pairs.push(3);
+    pairs.push(17); pairs.push(16); pairs.push(0); pairs.push(3); pairs.push(20); pairs.push(13);
+    pairs.push(27); pairs.push(10); pairs.push(5); pairs.push(11);
+    return pairs;
+}
+
+fn slug_pairs_2(pairs: Vec<i64>) -> Vec<i64> {
+    pairs.push(14); pairs.push(15); pairs.push(12); pairs.push(13); pairs.push(18); pairs.push(5);
+    pairs.push(4); pairs.push(2); pairs.push(24); pairs.push(8); pairs.push(3); pairs.push(10);
+    pairs.push(23); pairs.push(14); pairs.push(0); pairs.push(28); pairs.push(16); pairs.push(6);
+    pairs.push(27); pairs.push(28); pairs.push(16); pairs.push(12); pairs.push(2); pairs.push(11);
+    pairs.push(17); pairs.push(27); pairs.push(6); pairs.push(9); pairs.push(27); pairs.push(21);
+    pairs.push(12); pairs.push(26); pairs.push(27); pairs.push(18); pairs.push(8); pairs.push(20);
+    pairs.push(28); pairs.push(30); pairs.push(9); pairs.push(3);
+    return pairs;
+}
+
+fn fill_slug_queue(w: &WtWorld) {
+    // Calibrated to the oracle's Random.init 12345 sequence
+    // (adj index mod 29, noun index mod 31 per slug_create).
+    let pairs: Vec<i64> = Vec::new();
+    pairs = slug_pairs_0(pairs);
+    pairs = slug_pairs_1(pairs);
+    pairs = slug_pairs_2(pairs);
+    let i: i64 = 0;
+    while i < len(pairs) {
+        w.slug_adj.push(pairs[i]);
+        w.slug_noun.push(pairs[i + 1]);
+        i = i + 2;
+    }
+}
+
+fn reset_world(w: &WtWorld) {
+    w.dirs = Vec::new();
+    w.files = Vec::new();
+    w.rp_from = Vec::new();
+    w.rp_to = Vec::new();
+    w.backend = 0;
+    w.rows = Vec::new();
+    w.clock = 0;
+    w.in_txn = false;
+    w.sql_fails = Vec::new();
+    w.exn = hs("");
+    w.git_rules = Vec::new();
+    w.git_log = Vec::new();
+    w.strats = Vec::new();
+    w.strat_log = Vec::new();
+    w.settings_scripts = Vec::new();
+    w.settings_log = Vec::new();
+    w.local = true;
+    w.updated_log = Vec::new();
+    w.start_q = Vec::new();
+    w.start_pos = 0;
+    w.start_log = Vec::new();
+    w.proj_keys = Vec::new();
+    w.proj_ids = Vec::new();
+    w.proj_dirs = Vec::new();
+    wt_fs_add_dir(w, root());
+}
+
+fn sec_a_errors() {
+    print_err(hs("a0"), wt_err_project_not_found(hs("p1")));
+    print_err(hs("a1"), wt_err_source_not_found(hs("p1"), Some(hs("/x/y"))));
+    print_err(hs("a2"), wt_err_source_not_found(hs("p1"), None));
+    print_err(hs("a3"), wt_err_destination_exists(hs("/d")));
+    print_err(hs("a4"), wt_err_directory_unavailable(hs("/d")));
+    print_err(hs("a5"), wt_err_invalid_directory(hs("/d")));
+    print_err(hs("a6"), wt_err_strategy_unavailable(hs("gitx")));
+    print_err(hs("a7"), wt_err_operation(hs("boom"), 1));
+    print_err(hs("a8"), wt_err_operation(hs("boom2"), 0));
+    print_err(hs("a9"), wt_err_operation(hs("boom3"), 0 - 1));
+    print_err(hs("a10"), wt_err_git(0, Some(hs("/d")), hs("git fail"), false));
+    print_err(hs("a11"), wt_err_git(1, Some(hs("/d")), hs("dirty!"), true));
+    print_err(hs("a12"), wt_err_git(2, None, hs("list fail"), false));
+}
+
+fn print_create_input(label: Str, r: WtResCreateInput) {
+    if r.ok {
+        line(wt_cat4(hs("CI "), label, hs(" ok pid="), wt_cat4(r.input.project_id, hs(" from="), opt_str(r.input.from_dir), wt_cat4(hs(" branch="), opt_str(r.input.branch), hs(" dir="), wt_cat3(opt_str(r.input.directory), hs(" name="), opt_str(r.input.name))))));
+    } else {
+        line(wt_cat4(hs("CI "), label, hs(" err "), r.err));
+    };
+}
+
+fn print_remove_input(label: Str, r: WtResRemoveInput) {
+    if r.ok {
+        line(wt_cat4(hs("RI "), label, hs(" ok pid="), wt_cat3(r.input.project_id, hs(" dir="), wt_cat3(r.input.directory, hs(" force="), bool_str(r.input.force)))));
+    } else {
+        line(wt_cat4(hs("RI "), label, hs(" err "), r.err));
+    };
+}
+
+fn ci_of(s: string) -> WtResCreateInput {
+    let j: JsonT = parse_json(s);
+    return wt_create_input_of_json(&j);
+}
+
+fn ri_of(s: string) -> WtResRemoveInput {
+    let j: JsonT = parse_json(s);
+    return wt_remove_input_of_json(&j);
+}
+
+fn cd_of(s: string) -> Option<Str> {
+    let j: JsonT = parse_json(s);
+    return wt_config_directory(hs("/prim"), &j);
+}
+
+fn sec_b_json() {
+    print_create_input(hs("b1"), ci_of("{\"projectID\":\"p1\",\"from\":\"/src\",\"branch\":\"  feat  \",\"directory\":\"/dir\",\"name\":\"nm\"}"));
+    print_create_input(hs("b2"), ci_of("{\"projectID\":\"p1\",\"branch\":\"   \"}"));
+    print_create_input(hs("b3"), ci_of("{\"projectID\":\"p1\",\"branch\":5,\"from\":true,\"name\":null}"));
+    print_create_input(hs("b4"), ci_of("{\"from\":\"/x\"}"));
+    print_create_input(hs("b5"), ci_of("{\"projectID\":7}"));
+    print_create_input(hs("b6"), ci_of("[1,2]"));
+    let dup_fields: Vec<JsonTField> = Vec::new();
+    dup_fields.push(wt_jfield(hs("projectID"), wt_jstr(hs("p1"))));
+    dup_fields.push(wt_jfield(hs("projectID"), wt_jstr(hs("p2"))));
+    let dup_obj: JsonT = wt_jobj(dup_fields);
+    print_create_input(hs("b7"), wt_create_input_of_json(&dup_obj));
+    print_remove_input(hs("b8"), ri_of("{\"projectID\":\"p1\",\"directory\":\"/d\",\"force\":true}"));
+    print_remove_input(hs("b9"), ri_of("{\"projectID\":\"p1\",\"directory\":\"/d\"}"));
+    print_remove_input(hs("b10"), ri_of("{\"projectID\":\"p1\",\"directory\":\"/d\",\"force\":\"yes\"}"));
+    print_remove_input(hs("b11"), ri_of("{\"projectID\":\"p1\"}"));
+    print_remove_input(hs("b12"), ri_of("{\"directory\":\"/d\"}"));
+    line(wt_cat2(hs("J b13a "), json_t_to_string(wt_info_to_json(WtInfo { directory: hs("/d") }))));
+    line(wt_cat2(hs("J b13b "), json_t_to_string(wt_directory_entry_to_json(WtDirEntry { directory: hs("/d"), strategy: Some(hs("git")) }))));
+    line(wt_cat2(hs("J b13c "), json_t_to_string(wt_directory_entry_to_json(WtDirEntry { directory: hs("/d"), strategy: None }))));
+    let entries: Vec<WtDirEntry> = Vec::new();
+    entries.push(WtDirEntry { directory: hs("/a"), strategy: Some(hs("git")) });
+    entries.push(WtDirEntry { directory: hs("/b"), strategy: None });
+    line(wt_cat2(hs("J b13d "), json_t_to_string(wt_list_to_json(entries))));
+    line(wt_cat2(hs("J b13e "), json_t_to_string(wt_list_to_json(Vec::new()))));
+    line(wt_cat2(hs("J b14a "), json_t_to_string(wt_event_updated_json(hs("p1")))));
+    line(wt_cat2(hs("J b14b "), json_t_to_string(wt_event_resolved_json(hs("p1"), hs("/d"), hs("old"), None))));
+    let adopted: Vec<Str> = Vec::new();
+    adopted.push(hs("a"));
+    adopted.push(hs("b"));
+    line(wt_cat2(hs("J b14c "), json_t_to_string(wt_event_resolved_json(hs("p1"), hs("/d"), hs("old"), Some(adopted)))));
+    line(wt_cat2(hs("J b14d "), json_t_to_string(wt_event_resolved_json(hs("p1"), hs("/d"), hs("old"), Some(Vec::new())))));
+    line(wt_cat2(hs("J b14e "), json_t_to_string(wt_event_ready_json(hs("nm"), None))));
+    line(wt_cat2(hs("J b14f "), json_t_to_string(wt_event_ready_json(hs("nm"), Some(hs("feat"))))));
+    line(wt_cat2(hs("J b14g "), json_t_to_string(wt_event_failed_json(hs("oops")))));
+    line(wt_cat3(hs("CD b15a "), opt_str(cd_of("{\"directory\":\" /abs \"}")), hs("")));
+    line(wt_cat3(hs("CD b15b "), opt_str(cd_of("{\"directory\":\"rel/sub\"}")), hs("")));
+    line(wt_cat3(hs("CD b15c "), opt_str(cd_of("{\"directory\":\"  \"}")), hs("")));
+    line(wt_cat3(hs("CD b15d "), opt_str(cd_of("{\"directory\":5}")), hs("")));
+    line(wt_cat3(hs("CD b15e "), opt_str(cd_of("{}")), hs("")));
+    line(wt_cat3(hs("CD b15f "), opt_str(cd_of("{\"directory\":\"C:/win\"}")), hs("")));
+    line(wt_cat3(hs("CD b15g "), opt_str(cd_of("{\"directory\":\"C:\\\\win\"}")), hs("")));
+    line(wt_cat3(hs("CD b15h "), opt_str(cd_of("{\"directory\":\"C:win\"}")), hs("")));
+    line(wt_cat3(hs("SID b16a "), opt_str(wt_strategy_id_of_string(hs(" git "))), hs("")));
+    line(wt_cat3(hs("SID b16b "), opt_str(wt_strategy_id_of_string(hs("   "))), hs("")));
+    line(wt_cat3(hs("SID b16c "), opt_str(wt_strategy_id_of_string(hs(""))), hs("")));
+    line(wt_cat3(hs("SID b16d "), opt_str(wt_strategy_id_of_string(hs("a b"))), hs("")));
+    line(wt_cat3(hs("T b17a ["), wt_trim(hs(" \t\r\n x y \n")), hs("]")));
+    let abs_cases: Vec<Str> = Vec::new();
+    abs_cases.push(hs("")); abs_cases.push(hs("/")); abs_cases.push(hs("a"));
+    abs_cases.push(hs("C:/")); abs_cases.push(hs("C:\\")); abs_cases.push(hs("C:"));
+    abs_cases.push(hs("ab:/x")); abs_cases.push(hs("/a"));
+    let i: i64 = 0;
+    while i < len(abs_cases) {
+        line(wt_cat4(hs("ABS b17 "), wt_i64_str(i), hs(" "), bool_str(wt_is_absolute(abs_cases[i]))));
+        i = i + 1;
+    }
+}
+
+fn sec_c_slug(w: &WtWorld) {
+    let adj_list: Vec<Str> = wt_slug_list(0);
+    let noun_list: Vec<Str> = wt_slug_list(1);
+    line(wt_cat2(hs("SLUG adj "), wt_strs_join(&adj_list, hs(","))));
+    line(wt_cat2(hs("SLUG noun "), wt_strs_join(&noun_list, hs(","))));
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hs("Hello World!"));
+    cases.push(hs("  --Foo__Bar--  "));
+    cases.push(hs(""));
+    cases.push(hs("!!!"));
+    cases.push(hs("a/b/c"));
+    cases.push(hs("123 abc"));
+    cases.push(hs("a--b"));
+    cases.push(hs("-a-"));
+    cases.push(hs("MiXeD123"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        line(wt_cat4(hs("SLUGIFY c2 "), wt_i64_str(i), hs(" ["), wt_cat2(wt_slugify(cases[i]), hs("]"))));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 3 {
+        line(wt_cat4(hs("SLUGCREATE c3 "), wt_i64_str(j), hs(" "), wt_slug_create(w)));
+        j = j + 1;
+    }
+    line(wt_cat2(hs("NAME c4a "), wt_worktree_name_of_input(w, hs("My Feature"))));
+    line(wt_cat2(hs("NAME c4b "), wt_worktree_name_of_input(w, hs(""))));
+    line(wt_cat2(hs("NAME c4c "), wt_worktree_name_of_input(w, hs("!!!"))));
+    line(wt_cat2(hs("NAME c4d "), wt_worktree_name_of_input(w, hs("  spaced name "))));
+}
+
+fn print_fs(w: &WtWorld, label: Str, path: Str) {
+    line(wt_cat4(hs("FS "), label, hs(" is_dir="), wt_cat3(bool_str(wt_is_dir(w, path)), hs(" exists="), bool_str(wt_exists(w, path)))));
+}
+
+fn sec_d_fs(w: &WtWorld) {
+    reset_world(w);
+    mk_dir(w, rp("a/b"));
+    mk_dir(w, rp("a/c"));
+    mk_file(w, rp("a/f.txt"));
+    mk_file(w, rp("top.txt"));
+    mk_link(w, rp("linkdir"), rp("a"));
+    mk_link(w, rp("broken"), rp("nope"));
+    mk_link(w, rp("linkfile"), rp("top.txt"));
+    print_fs(w, hs("d1a"), rp("a"));
+    print_fs(w, hs("d1b"), rp("a/f.txt"));
+    print_fs(w, hs("d1c"), rp("linkdir"));
+    print_fs(w, hs("d1d"), rp("broken"));
+    print_fs(w, hs("d1e"), rp("linkfile"));
+    print_fs(w, hs("d1f"), rp("missing"));
+    print_fs(w, hs("d1g"), hs("."));
+    print_fs(w, hs("d1h"), root());
+    print_fs(w, hs("d1i"), hs("/"));
+    print_res_str(hs("d2a"), wt_canonical(w, rp("a")));
+    print_res_str(hs("d2b"), wt_canonical(w, rp("linkdir")));
+    print_res_str(hs("d2c"), wt_canonical(w, rp("a/f.txt")));
+    print_res_str(hs("d2d"), wt_canonical(w, rp("missing")));
+    print_res_str(hs("d2e"), wt_canonical(w, rp("broken")));
+    print_res_str(hs("d2f"), wt_canonical(w, rp("linkfile")));
+    print_res_str(hs("d2g"), wt_canonical(w, rp("linkdir/b")));
+    print_res_str(hs("d2h"), wt_canonical(w, hs("a/c")));
+    print_res_str(hs("d2i"), wt_canonical(w, hs("a/../a/b")));
+    wt_mkdir_p(w, rp("x/y/z"));
+    print_exn(w, hs("d3a"));
+    print_fs(w, hs("d3b"), rp("x/y/z"));
+    wt_mkdir_p(w, rp("x"));
+    print_exn(w, hs("d3c"));
+    wt_mkdir_p(w, hs("/"));
+    print_exn(w, hs("d3d"));
+    wt_mkdir_p(w, hs(""));
+    print_exn(w, hs("d3e"));
+    wt_mkdir_p(w, hs("rel/sub"));
+    print_exn(w, hs("d3f"));
+    print_fs(w, hs("d3g"), rp("rel/sub"));
+    print_res_str(hs("d3h"), wt_canonical(w, hs("rel/sub")));
+    wt_remove_recursive(w, rp("a"));
+    print_fs(w, hs("d4a"), rp("a"));
+    print_fs(w, hs("d4b"), rp("a/b"));
+    print_fs(w, hs("d4c"), rp("a/f.txt"));
+    print_fs(w, hs("d4d"), rp("linkdir"));
+    wt_remove_recursive(w, rp("linkdir"));
+    print_fs(w, hs("d4e"), rp("linkdir"));
+    wt_remove_recursive(w, rp("missing"));
+    print_fs(w, hs("d4f"), rp("missing"));
+    wt_remove_recursive(w, rp("top.txt"));
+    print_fs(w, hs("d4g"), rp("top.txt"));
+    print_fs(w, hs("d4h"), rp("linkfile"));
+    mk_file(w, rp("blocker"));
+    wt_mkdir_p(w, rp("blocker/sub"));
+    print_exn(w, hs("d5a"));
+    wt_mkdir_p(w, rp("blocker"));
+    print_exn(w, hs("d5b"));
+    wt_mkdir_p(w, rp("blocker/sub/deep"));
+    print_exn(w, hs("d5c"));
+}
+
+fn print_create_row(w: &WtWorld, label: Str, pid: Str, dir: Str, strategy: Option<Str>, replace: bool) {
+    let r: bool = wt_store_create_row(w, pid, dir, strategy, replace);
+    if wt_has_exn(w) {
+        print_exn(w, label);
+        return;
+    };
+    line(wt_cat4(hs("CR "), label, hs(" "), bool_str(r)));
+}
+
+fn print_find(w: &WtWorld, label: Str, pid: Str, dir: Str) {
+    let r: Option<WtDirEntry> = wt_store_find(w, pid, dir);
+    if wt_has_exn(w) {
+        print_exn(w, label);
+        return;
+    };
+    match r {
+        Some(e) => { line(wt_cat4(hs("FIND "), label, hs(" some "), wt_cat3(e.directory, hs(":"), opt_str(e.strategy)))); },
+        _ => { line(wt_cat3(hs("FIND "), label, hs(" none"))); }
+    };
+}
+
+fn print_remove_row(w: &WtWorld, label: Str, pid: Str, dir: Str) {
+    let r: bool = wt_store_remove_row(w, pid, dir);
+    if wt_has_exn(w) {
+        print_exn(w, label);
+        return;
+    };
+    line(wt_cat4(hs("RR "), label, hs(" "), bool_str(r)));
+}
+
+fn sec_e_store_memory(w: &WtWorld) {
+    reset_world(w);
+    print_create_row(w, hs("e1a"), hs("p1"), rp("d1"), None, false);
+    print_create_row(w, hs("e1b"), hs("p1"), rp("d2"), Some(hs("s1")), false);
+    print_create_row(w, hs("e1c"), hs("p1"), rp("d3"), None, false);
+    print_create_row(w, hs("e1d"), hs("p2"), rp("d1"), Some(hs("s2")), false);
+    print_store(w, hs("e1e"), hs("p1"));
+    print_store(w, hs("e1f"), hs("p2"));
+    print_find(w, hs("e1g"), hs("p1"), rp("d2"));
+    print_find(w, hs("e1h"), hs("p1"), rp("nope"));
+    print_find(w, hs("e1i"), hs("p2"), rp("d2"));
+    print_create_row(w, hs("e2a"), hs("p1"), rp("d1"), Some(hs("sX")), false);
+    print_store(w, hs("e2b"), hs("p1"));
+    print_create_row(w, hs("e2c"), hs("p1"), rp("d1"), Some(hs("sY")), false);
+    print_create_row(w, hs("e2d"), hs("p1"), rp("d1"), None, false);
+    print_create_row(w, hs("e2e"), hs("p1"), rp("d1"), None, true);
+    print_store(w, hs("e2f"), hs("p1"));
+    print_create_row(w, hs("e2g"), hs("p1"), rp("d1"), Some(hs("sZ")), true);
+    print_store(w, hs("e2h"), hs("p1"));
+    print_remove_row(w, hs("e3a"), hs("p1"), rp("d2"));
+    print_remove_row(w, hs("e3b"), hs("p1"), rp("d2"));
+    print_store(w, hs("e3c"), hs("p1"));
+    wt_store_transaction_scripted(w, 1, hs("p1"), rp("tx1"), rp("tx1b"));
+    print_exn(w, hs("e4a"));
+    print_find(w, hs("e4b"), hs("p1"), rp("tx1"));
+    wt_store_transaction_scripted(w, 0, hs("p1"), rp("tx2"), rp("tx2b"));
+    print_exn(w, hs("e4c"));
+    print_find(w, hs("e4d"), hs("p1"), rp("tx2"));
+    wt_store_transaction_scripted(w, 2, hs("p1"), rp("tx3"), rp("tx3b"));
+    print_exn(w, hs("e4e"));
+    wt_store_transaction_scripted(w, 3, hs("p1"), rp("txA"), rp("txB"));
+    print_exn(w, hs("e4f"));
+    print_find(w, hs("e4g"), hs("p1"), rp("txA"));
+    print_find(w, hs("e4h"), hs("p1"), rp("txB"));
+}
+
+fn add_sql_fail(w: &WtWorld, op: string, msg: string, skip: i64) {
+    w.sql_fails.push(WtSqlFail { op: hs(op), msg: hs(msg), skip: skip });
+}
+
+fn sec_f_store_sqlite(w: &WtWorld) {
+    reset_world(w);
+    w.backend = 1;
+    print_create_row(w, hs("f1a"), hs("p1"), rp("d1"), None, false);
+    print_create_row(w, hs("f1b"), hs("p1"), rp("d2"), Some(hs("s1")), false);
+    print_create_row(w, hs("f1c"), hs("p1"), rp("d3"), None, false);
+    print_store(w, hs("f1d"), hs("p1"));
+    print_create_row(w, hs("f2a"), hs("p1"), rp("d1"), Some(hs("sX")), false);
+    print_create_row(w, hs("f2b"), hs("p1"), rp("d1"), Some(hs("sY")), false);
+    print_create_row(w, hs("f2c"), hs("p1"), rp("d1"), None, true);
+    print_store(w, hs("f2d"), hs("p1"));
+    print_create_row(w, hs("f3a"), hs("p1"), hs("rel/dir"), Some(hs("s1")), false);
+    print_find(w, hs("f3b"), hs("p1"), hs("rel"));
+    print_remove_row(w, hs("f3c"), hs("p1"), hs("rel"));
+    print_store(w, hs("f3d"), hs("p1"));
+    print_create_row(w, hs("f4a"), hs("p1"), hs("C:/win"), None, false);
+    print_create_row(w, hs("f4b"), hs("p1"), hs("C:\\win"), None, false);
+    print_store(w, hs("f4c"), hs("p1"));
+    add_sql_fail(w, "list", "db gone", 0);
+    print_store(w, hs("f5a"), hs("p1"));
+    add_sql_fail(w, "create", "insert failed", 0);
+    print_create_row(w, hs("f5b"), hs("p1"), rp("d9"), None, false);
+    print_find(w, hs("f5c"), hs("p1"), rp("d9"));
+    add_sql_fail(w, "find", "find failed", 0);
+    print_find(w, hs("f5d"), hs("p1"), rp("d1"));
+    add_sql_fail(w, "remove", "delete failed", 0);
+    print_remove_row(w, hs("f5e"), hs("p1"), rp("d1"));
+    print_find(w, hs("f5f"), hs("p1"), rp("d1"));
+    wt_store_transaction_scripted(w, 0, hs("p1"), rp("tx1"), rp("tx1b"));
+    print_exn(w, hs("f6a"));
+    print_find(w, hs("f6b"), hs("p1"), rp("tx1"));
+    wt_store_transaction_scripted(w, 1, hs("p1"), rp("tx2"), rp("tx2b"));
+    print_exn(w, hs("f6c"));
+    print_find(w, hs("f6d"), hs("p1"), rp("tx2"));
+    wt_store_transaction_scripted(w, 3, hs("p1"), rp("txA"), rp("txB"));
+    print_exn(w, hs("f6e"));
+    print_find(w, hs("f6f"), hs("p1"), rp("txA"));
+    print_find(w, hs("f6g"), hs("p1"), rp("txB"));
+    add_sql_fail(w, "transaction", "begin failed", 0);
+    wt_store_transaction_scripted(w, 0, hs("p1"), rp("tx9"), rp("tx9b"));
+    print_exn(w, hs("f6h"));
+    print_find(w, hs("f6i"), hs("p1"), rp("tx9"));
+    reset_world(w);
+    w.backend = 1;
+    print_create_row(w, hs("f7a"), hs("p1"), rp("d1"), None, false);
+    print_create_row(w, hs("f7b"), hs("p1"), rp("d2"), None, false);
+    print_create_row(w, hs("f7c"), hs("p1"), rp("d1"), Some(hs("s1")), false);
+    print_store(w, hs("f7d"), hs("p1"));
+}
+
+fn print_git_err(label: Str, op: i64, dir: Option<Str>, stdout: Str, stderr: Str) {
+    print_err(label, wt_git_worktree_error(op, dir, stdout, stderr));
+}
+
+fn print_list_entries(label: Str, r: WtResEntries) {
+    if r.ok {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(r.entries) {
+            let kind: Str = hs("Worktree");
+            if r.entries[i].kind == 0 { kind = hs("Root"); };
+            parts.push(wt_cat3(r.entries[i].directory, hs(":"), kind));
+            i = i + 1;
+        }
+        line(wt_cat4(hs("LE "), label, hs(" ok ["), wt_cat2(wt_strs_join(&parts, hs(",")), hs("]"))));
+    } else {
+        line(wt_cat4(hs("LE "), label, hs(" err "), err_show(r.err)));
+    };
+}
+
+fn add_args(base: Vec<Str>, extra: Str) -> Vec<Str> {
+    base.push(extra);
+    return base;
+}
+
+fn sec_g_git(w: &WtWorld) {
+    reset_world(w);
+    print_git_err(hs("g1a"), 1, Some(hs("/d")), hs(""), hs("fatal: x contains modified or untracked files, use --force"));
+    print_git_err(hs("g1b"), 1, Some(hs("/d")), hs("out dirty"), hs(""));
+    print_git_err(hs("g1c"), 1, Some(hs("/d")), hs(""), hs(""));
+    print_git_err(hs("g1d"), 0, Some(hs("/d")), hs(""), hs("is dirty"));
+    print_git_err(hs("g1e"), 2, None, hs(""), hs("IS DIRTY"));
+    print_git_err(hs("g1f"), 1, Some(hs("/d")), hs("  padded out  "), hs("  "));
+    mk_dir(w, rp("repo/.git"));
+    rule_discover(w, rp("repo"), rp("repo"), hs(".git"));
+    let add_args_v: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args_v.push(hs("--"));
+    add_args_v.push(rp("wts/w1"));
+    add_args_v.push(hs("HEAD"));
+    add_rule(w, rp("repo"), add_args_v, 0, hs(""), hs(""), rp("wts/w1"), hs(""));
+    rule_discover(w, rp("wts/w1"), rp("wts/w1"), rp("repo/.git"));
+    print_res_info(hs("g2"), wt_git_strategy_create(w, rp("repo"), rp("wts/w1"), None));
+    drain_log(w, 0, hs("g2"));
+    let add_args2: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args2.push(hs("--"));
+    add_args2.push(rp("wts/w2"));
+    add_args2.push(hs("feat"));
+    add_rule(w, rp("repo"), add_args2, 0, hs(""), hs(""), rp("wts/w2"), hs(""));
+    rule_discover(w, rp("wts/w2"), rp("wts/w2"), rp("repo/.git"));
+    print_res_info(hs("g3"), wt_git_strategy_create(w, rp("repo"), rp("wts/w2"), Some(hs("feat"))));
+    drain_log(w, 0, hs("g3"));
+    let add_args3: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args3.push(hs("--"));
+    add_args3.push(rp("wts/w3"));
+    add_args3.push(hs("HEAD"));
+    add_rule(w, rp("repo"), add_args3, 128, hs(""), hs("fatal: already exists\n"), hs(""), hs(""));
+    print_res_info(hs("g4"), wt_git_strategy_create(w, rp("repo"), rp("wts/w3"), None));
+    drain_log(w, 0, hs("g4"));
+    print_res_info(hs("g5"), wt_git_strategy_create(w, rp("plain"), rp("wts/w4"), None));
+    drain_log(w, 0, hs("g5"));
+    let add_args4: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args4.push(hs("--"));
+    add_args4.push(rp("wts/w5"));
+    add_args4.push(hs("HEAD"));
+    add_rule(w, rp("repo"), add_args4, 0, hs(""), hs(""), hs(""), hs(""));
+    print_res_info(hs("g6"), wt_git_strategy_create(w, rp("repo"), rp("wts/w5"), None));
+    drain_log(w, 0, hs("g6"));
+    let add_args5: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args5.push(hs("--"));
+    add_args5.push(rp("wts/w6"));
+    add_args5.push(hs("HEAD"));
+    add_rule(w, rp("repo"), add_args5, 0, hs(""), hs(""), hs(""), hs(""));
+    rule_discover(w, rp("wts/w6"), rp("wts/w6"), rp("repo/.git"));
+    print_res_info(hs("g7"), wt_git_strategy_create(w, rp("repo"), rp("wts/w6"), None));
+    drain_log(w, 0, hs("g7"));
+    add_rule(w, rp("oneline"), args3("rev-parse", "--show-toplevel", "--git-common-dir"), 0, wt_cat2(rp("oneline"), hs("\n")), hs(""), hs(""), hs(""));
+    print_res_info(hs("g8"), wt_git_strategy_create(w, rp("oneline"), rp("wts/w7"), None));
+    drain_log(w, 0, hs("g8"));
+    add_rule(w, rp("spaced"), args3("rev-parse", "--show-toplevel", "--git-common-dir"), 0,
+        wt_cat4(hs("  "), rp("repo"), hs("  \n.git\nextra\n"), hs("")), hs(""), hs(""), hs(""));
+    let add_args6: Vec<Str> = args3("worktree", "add", "--detach");
+    add_args6.push(hs("--"));
+    add_args6.push(rp("wts/w8"));
+    add_args6.push(hs("HEAD"));
+    add_rule(w, rp("repo"), add_args6, 0, hs(""), hs(""), rp("wts/w8"), hs(""));
+    rule_discover(w, rp("wts/w8"), rp("wts/w8"), rp("repo/.git"));
+    print_res_info(hs("g9"), wt_git_strategy_create(w, rp("spaced"), rp("wts/w8"), None));
+    drain_log(w, 0, hs("g9"));
+    mk_dir(w, rp("wt1"));
+    rule_discover(w, rp("wt1"), rp("wt1"), rp("repo/.git"));
+    let rm_args: Vec<Str> = args2("worktree", "remove");
+    rm_args.push(rp("wt1"));
+    add_rule(w, rp("repo/.git"), rm_args, 0, hs(""), hs(""), hs(""), rp("wt1"));
+    print_res_unit(hs("g10a"), wt_git_strategy_remove(w, rp("wt1"), false));
+    drain_log(w, 0, hs("g10a"));
+    print_fs(w, hs("g10b"), rp("wt1"));
+    mk_dir(w, rp("wt1"));
+    let rm_args2: Vec<Str> = args3("worktree", "remove", "--force");
+    rm_args2.push(rp("wt1"));
+    add_rule(w, rp("repo/.git"), rm_args2, 0, hs(""), hs(""), hs(""), rp("wt1"));
+    print_res_unit(hs("g10c"), wt_git_strategy_remove(w, rp("wt1"), true));
+    drain_log(w, 0, hs("g10c"));
+    mk_dir(w, rp("wt1"));
+    let rm_args3: Vec<Str> = args2("worktree", "remove");
+    rm_args3.push(rp("wt1"));
+    // replace the earlier no-force rule outcome by adding a
+    // failing rule first is not possible; use a fresh dir.
+    mk_dir(w, rp("wt2"));
+    rule_discover(w, rp("wt2"), rp("wt2"), rp("repo/.git"));
+    let rm_args4: Vec<Str> = args2("worktree", "remove");
+    rm_args4.push(rp("wt2"));
+    add_rule(w, rp("repo/.git"), rm_args4, 128, hs(""), hs("fatal: contains modified or untracked files"), hs(""), hs(""));
+    print_res_unit(hs("g11a"), wt_git_strategy_remove(w, rp("wt2"), false));
+    drain_log(w, 0, hs("g11a"));
+    mk_dir(w, rp("wt3"));
+    rule_discover(w, rp("wt3"), rp("wt3"), rp("repo/.git"));
+    let rm_args5: Vec<Str> = args2("worktree", "remove");
+    rm_args5.push(rp("wt3"));
+    add_rule(w, rp("repo/.git"), rm_args5, 1, hs("worktree is dirty"), hs(""), hs(""), hs(""));
+    print_res_unit(hs("g11b"), wt_git_strategy_remove(w, rp("wt3"), false));
+    drain_log(w, 0, hs("g11b"));
+    mk_dir(w, rp("wt4"));
+    rule_discover(w, rp("wt4"), rp("wt4"), rp("repo/.git"));
+    let rm_args6: Vec<Str> = args2("worktree", "remove");
+    rm_args6.push(rp("wt4"));
+    add_rule(w, rp("repo/.git"), rm_args6, 1, hs(""), hs("fatal: other"), hs(""), hs(""));
+    print_res_unit(hs("g11c"), wt_git_strategy_remove(w, rp("wt4"), false));
+    drain_log(w, 0, hs("g11c"));
+    print_res_unit(hs("g12"), wt_git_strategy_remove(w, rp("plain"), false));
+    drain_log(w, 0, hs("g12"));
+    mk_dir(w, rp("repo/relwt"));
+    let porcelain: Str = wt_cat4(hs("worktree "), rp("repo"), hs("\nHEAD abc\nbranch refs/heads/main\n\nworktree "), wt_cat4(rp("wt1"), hs("\nHEAD def\ndetached\n\nworktree "), rp("wtgone"), hs("\n\nworktree relwt\n")));
+    add_rule(w, rp("repo"), args3("worktree", "list", "--porcelain"), 0, porcelain, hs(""), hs(""), hs(""));
+    print_list_entries(hs("g13"), wt_git_strategy_list(w, rp("repo")));
+    drain_log(w, 0, hs("g13"));
+    let porcelain2: Str = wt_cat4(hs("worktree "), rp("repo"), hs("\nworktree \nworktree  \nworktree "), wt_cat2(rp("wt1"), hs("\n")));
+    // fresh discover target so the list rule is distinct
+    mk_dir(w, rp("repo2/.git"));
+    rule_discover(w, rp("repo2"), rp("repo2"), hs(".git"));
+    let porcelain3: Str = wt_cat4(hs("worktree "), rp("repo2"), hs("\nworktree \nworktree  \nworktree "), wt_cat2(rp("wt1"), hs("\n")));
+    add_rule(w, rp("repo2"), args3("worktree", "list", "--porcelain"), 0, porcelain3, hs(""), hs(""), hs(""));
+    print_list_entries(hs("g14"), wt_git_strategy_list(w, rp("repo2")));
+    drain_log(w, 0, hs("g14"));
+    mk_dir(w, rp("repo3/.git"));
+    rule_discover(w, rp("repo3"), rp("repo3"), hs(".git"));
+    add_rule(w, rp("repo3"), args3("worktree", "list", "--porcelain"), 1, hs(""), hs("fatal: not a git repo"), hs(""), hs(""));
+    print_list_entries(hs("g15"), wt_git_strategy_list(w, rp("repo3")));
+    drain_log(w, 0, hs("g15"));
+    print_list_entries(hs("g16"), wt_git_strategy_list(w, rp("plain")));
+    drain_log(w, 0, hs("g16"));
+}
+
+fn git_add_rule(w: &WtWorld, top: Str, dir: Str, refname: Str, code: i64, stderr: Str, mkdir_it: bool) {
+    let a: Vec<Str> = args3("worktree", "add", "--detach");
+    a.push(hs("--"));
+    a.push(dir);
+    a.push(refname);
+    let mk: Str = hs("");
+    if mkdir_it { mk = dir; };
+    add_rule(w, top, a, code, hs(""), stderr, mk, hs(""));
+}
+
+fn sec_h_create(w: &WtWorld) {
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("other"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    script_settings(w, rp("proj"), rp("wts"), ids1("git"), hs("git"));
+    let proj: WtProject = project("p1", rp("proj"), None);
+    w.local = false;
+    print_res_info(hs("h1"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("n1")))));
+    w.local = true;
+    drain_log(w, 2, hs("h1"));
+    // h2: settings error (fresh script list)
+    w.settings_scripts = Vec::new();
+    script_settings_err(w, rp("proj"), wt_err_operation(hs("settings boom"), 0 - 1));
+    print_res_info(hs("h2"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("n1")))));
+    drain_log(w, 2, hs("h2"));
+    w.settings_scripts = Vec::new();
+    script_settings(w, rp("proj"), rp("wts"), ids1("git"), hs("ghost"));
+    print_res_info(hs("h3"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("n1")))));
+    w.settings_scripts = Vec::new();
+    script_settings(w, rp("proj"), rp("wts"), ids1("git"), hs("git"));
+    print_res_info(hs("h4a"), wt_create(w, proj, create_input("p1", Some(rp("other")), None, None, Some(hs("n1")))));
+    print_res_info(hs("h4b"), wt_create(w, proj, create_input("p1", Some(rp("missing")), None, None, Some(hs("n1")))));
+    rule_discover(w, rp("proj"), rp("proj"), hs(".git"));
+    git_add_rule(w, rp("proj"), rp("wts/feat1"), hs("HEAD"), 0, hs(""), true);
+    rule_discover(w, rp("wts/feat1"), rp("wts/feat1"), rp("proj/.git"));
+    print_res_info(hs("h5"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("feat1")))));
+    print_store(w, hs("h5b"), hs("p1"));
+    drain_log(w, 3, hs("h5c"));
+    drain_log(w, 0, hs("h5d"));
+    git_add_rule(w, rp("proj"), rp("wts/feat1-2"), hs("HEAD"), 0, hs(""), true);
+    rule_discover(w, rp("wts/feat1-2"), rp("wts/feat1-2"), rp("proj/.git"));
+    print_res_info(hs("h6"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("feat1")))));
+    drain_log(w, 0, hs("h6b"));
+    mk_file(w, rp("wts/full"));
+    mk_file(w, rp("wts/full-2"));
+    mk_file(w, rp("wts/full-3"));
+    mk_file(w, rp("wts/full-4"));
+    mk_file(w, rp("wts/full-5"));
+    mk_file(w, rp("wts/full-6"));
+    mk_file(w, rp("wts/full-7"));
+    mk_file(w, rp("wts/full-8"));
+    mk_file(w, rp("wts/full-9"));
+    mk_file(w, rp("wts/full-10"));
+    print_res_info(hs("h7"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("full")))));
+    drain_log(w, 0, hs("h7b"));
+    // h8: name None -> slug_create (peek the queue)
+    let adjs: Vec<Str> = wt_slug_list(0);
+    let nouns: Vec<Str> = wt_slug_list(1);
+    let expected_slug: Str = wt_cat3(adjs[w.slug_adj[w.slug_pos % len(w.slug_adj)]], hs("-"), nouns[w.slug_noun[w.slug_pos % len(w.slug_noun)]]);
+    let slug_dir: Str = wt_cat3(rp("wts"), hs("/"), expected_slug);
+    git_add_rule(w, rp("proj"), slug_dir, hs("HEAD"), 0, hs(""), true);
+    rule_discover(w, slug_dir, slug_dir, rp("proj/.git"));
+    print_res_info(hs("h8"), wt_create(w, proj, create_input("p1", None, None, None, None)));
+    drain_log(w, 0, hs("h8b"));
+    // scripted strategy scenarios
+    w.settings_scripts = Vec::new();
+    script_settings(w, rp("proj"), rp("wts"), ids1("fake"), hs("fake"));
+    let fake: i64 = add_strat(w, hs("fake"));
+    strat_create_ok(w, fake, rp("wts/made"), true);
+    print_res_info(hs("h9"), wt_create(w, proj, create_input("p1", None, Some(hs("feat/x")), None, Some(hs("made")))));
+    drain_log(w, 1, hs("h9b"));
+    print_store(w, hs("h9c"), hs("p1"));
+    strat_create_err(w, fake, wt_err_destination_exists(rp("wts/made")));
+    print_res_info(hs("h10"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("made2")))));
+    strat_create_err(w, fake, wt_err_git(1, Some(rp("wts/made")), hs("git said no"), true));
+    print_res_info(hs("h11"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("made3")))));
+    strat_create_err(w, fake, wt_err_directory_unavailable(rp("wts/made")));
+    print_res_info(hs("h12"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("made4")))));
+    strat_create_ok(w, fake, rp("wts/ghost"), false);
+    print_res_info(hs("h13"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("ghost")))));
+    mk_dir(w, rp("realmade"));
+    mk_link(w, rp("linkmade"), rp("realmade"));
+    strat_create_ok(w, fake, rp("linkmade"), false);
+    print_res_info(hs("h14"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("linkmade")))));
+    print_store(w, hs("h14b"), hs("p1"));
+    drain_log(w, 1, hs("h14c"));
+    drain_log(w, 3, hs("h14d"));
+    // start commands
+    let proj_blank: WtProject = project("p1", rp("proj"), Some(hs("   ")));
+    strat_create_ok(w, fake, rp("wts/st1"), true);
+    print_res_info(hs("h15a"), wt_create(w, proj_blank, create_input("p1", None, None, None, Some(hs("st1")))));
+    drain_log(w, 4, hs("h15a2"));
+    let env_cmd: Str = wt_cat3(hs("  printf '%s|%s|%s' \"$PWD\" \"$OPENCODE_WORKTREE_BASE\" \"$OPENCODE_WORKTREE_PATH\" > "), rp("start_env.txt"), hs("  "));
+    let proj_env: WtProject = project("p1", rp("proj"), Some(env_cmd));
+    strat_create_ok(w, fake, rp("wts/st2"), true);
+    w.start_q.push(WtStartOutcome { kind: 0, code: 0 });
+    print_res_info(hs("h15b"), wt_create(w, proj_env, create_input("p1", None, None, None, Some(hs("st2")))));
+    drain_log(w, 4, hs("h15b2"));
+    let proj_exit: WtProject = project("p1", rp("proj"), Some(wt_cat3(hs("printf '%s|%s|%s' \"$PWD\" \"$OPENCODE_WORKTREE_BASE\" \"$OPENCODE_WORKTREE_PATH\" > "), rp("start_env.txt"), hs("; exit 3"))));
+    strat_create_ok(w, fake, rp("wts/st3"), true);
+    strat_remove_ok(w, fake);
+    w.start_q.push(WtStartOutcome { kind: 0, code: 3 });
+    print_res_info(hs("h15c"), wt_create(w, proj_exit, create_input("p1", None, None, None, Some(hs("st3")))));
+    drain_log(w, 1, hs("h15c2"));
+    print_store(w, hs("h15c3"), hs("p1"));
+    drain_log(w, 3, hs("h15c4"));
+    drain_log(w, 4, hs("h15c5"));
+    let proj_kill: WtProject = project("p1", rp("proj"), Some(wt_cat3(hs("printf '%s|%s|%s' \"$PWD\" \"$OPENCODE_WORKTREE_BASE\" \"$OPENCODE_WORKTREE_PATH\" > "), rp("start_env.txt"), hs("; kill -9 $$"))));
+    strat_create_ok(w, fake, rp("wts/st4"), true);
+    strat_remove_ok(w, fake);
+    w.start_q.push(WtStartOutcome { kind: 1, code: 0 });
+    print_res_info(hs("h15d"), wt_create(w, proj_kill, create_input("p1", None, None, None, Some(hs("st4")))));
+    drain_log(w, 1, hs("h15d2"));
+    print_store(w, hs("h15d3"), hs("p1"));
+    drain_log(w, 3, hs("h15d4"));
+    drain_log(w, 4, hs("h15d5"));
+    strat_create_ok(w, fake, rp("custom/parent/n1"), true);
+    print_res_info(hs("h16"), wt_create(w, proj, create_input("p1", None, None, Some(rp("custom/parent")), Some(hs("n1")))));
+    print_fs(w, hs("h16b"), rp("custom/parent"));
+    mk_file(w, rp("blocker"));
+    let r17: WtResInfo = wt_create(w, proj, create_input("p1", None, None, Some(rp("blocker/sub")), Some(hs("n1"))));
+    print_exn(w, hs("h17"));
+    strat_create_ok(w, fake, rp("wts/br1"), true);
+    print_res_info(hs("h18a"), wt_create(w, proj, create_input("p1", None, Some(hs("feat/x")), None, Some(hs("br1")))));
+    strat_create_ok(w, fake, rp("wts/br2"), true);
+    print_res_info(hs("h18b"), wt_create(w, proj, create_input("p1", None, None, None, Some(hs("br2")))));
+    drain_log(w, 1, hs("h18c"));
+    // service list
+    let listed: Vec<WtDirEntry> = wt_service_list(w, proj);
+    line(wt_cat3(hs("SL h19 "), entries_show(listed), hs("")));
+}
+
+fn remove_input(dir: Str, force: bool) -> WtRemoveInput {
+    return WtRemoveInput { project_id: hs("p1"), directory: dir, force: force };
+}
+
+fn sec_i_remove(w: &WtWorld) {
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("wtA/sub"));
+    mk_file(w, rp("wtA/sub/f.txt"));
+    mk_dir(w, rp("wtB"));
+    mk_dir(w, rp("wtC"));
+    mk_dir(w, rp("other"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    seed_row(w, hs("p1"), rp("wtA"), Some(hs("fake")));
+    seed_row(w, hs("p1"), rp("wtB"), None);
+    seed_row(w, hs("p1"), rp("wtC"), Some(hs("ghost")));
+    script_settings(w, rp("proj"), rp("wts"), ids2("fake", "git"), hs("fake"));
+    let fake: i64 = add_strat(w, hs("fake"));
+    let proj: WtProject = project("p1", rp("proj"), None);
+    w.local = false;
+    print_res_unit(hs("i1"), wt_remove(w, proj, remove_input(rp("wtA"), false)));
+    w.local = true;
+    print_res_unit(hs("i2"), wt_remove(w, proj, remove_input(rp("missing"), false)));
+    print_res_unit(hs("i3"), wt_remove(w, proj, remove_input(rp("wtB"), false)));
+    print_res_unit(hs("i4"), wt_remove(w, proj, remove_input(rp("other"), false)));
+    strat_remove_ok(w, fake);
+    print_res_unit(hs("i5"), wt_remove(w, proj, remove_input(rp("wtA"), false)));
+    print_store(w, hs("i5b"), hs("p1"));
+    drain_log(w, 1, hs("i5c"));
+    drain_log(w, 3, hs("i5d"));
+    print_res_unit(hs("i6"), wt_remove(w, proj, remove_input(rp("wtC"), false)));
+    seed_row(w, hs("p1"), rp("wtA"), Some(hs("fake")));
+    w.settings_scripts = Vec::new();
+    script_settings_err(w, rp("proj"), wt_err_operation(hs("settings boom"), 0 - 1));
+    print_res_unit(hs("i7"), wt_remove(w, proj, remove_input(rp("wtA"), false)));
+    w.settings_scripts = Vec::new();
+    script_settings(w, rp("proj"), rp("wts"), ids2("fake", "git"), hs("fake"));
+    strat_remove_err(w, fake, wt_err_directory_unavailable(rp("wtA")));
+    print_res_unit(hs("i8"), wt_remove(w, proj, remove_input(rp("wtA"), false)));
+    print_store(w, hs("i8b"), hs("p1"));
+    print_fs(w, hs("i8c"), rp("wtA"));
+    strat_remove_err(w, fake, wt_err_directory_unavailable(rp("wtA")));
+    print_res_unit(hs("i9"), wt_remove(w, proj, remove_input(rp("wtA"), true)));
+    print_fs(w, hs("i9b"), rp("wtA"));
+    print_fs(w, hs("i9c"), rp("wtA/sub/f.txt"));
+    print_store(w, hs("i9d"), hs("p1"));
+    drain_log(w, 3, hs("i9e"));
+    mk_dir(w, rp("wtD"));
+    seed_row(w, hs("p1"), rp("wtD"), Some(hs("fake")));
+    let proj_missing: WtProject = project("p1", rp("noproj"), None);
+    print_res_unit(hs("i10a"), wt_remove(w, proj_missing, remove_input(rp("wtD"), false)));
+    drain_log(w, 2, hs("i10b"));
+    print_res_unit(hs("i10c"), wt_remove(w, proj_missing, remove_input(rp("wtD"), true)));
+    print_fs(w, hs("i10d"), rp("wtD"));
+    mk_dir(w, rp("wtA"));
+    seed_row(w, hs("p1"), rp("wtA"), Some(hs("fake")));
+    strat_remove_err(w, fake, wt_err_destination_exists(rp("wtA")));
+    print_res_unit(hs("i11"), wt_remove(w, proj, remove_input(rp("wtA"), false)));
+    strat_remove_err(w, fake, wt_err_git(1, Some(rp("wtA")), hs("git remove failed"), true));
+    print_res_unit(hs("i12"), wt_remove(w, proj, remove_input(rp("wtA"), true)));
+    mk_link(w, rp("linkA"), rp("wtA"));
+    strat_remove_ok(w, fake);
+    print_res_unit(hs("i13"), wt_remove(w, proj, remove_input(rp("linkA"), false)));
+    drain_log(w, 1, hs("i13b"));
+    print_store(w, hs("i13c"), hs("p1"));
+}
+
+fn sec_j_refresh(w: &WtWorld) {
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("wtA"));
+    mk_dir(w, rp("wtB"));
+    mk_dir(w, rp("extra"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    seed_row(w, hs("p1"), rp("wtA"), Some(hs("s1")));
+    seed_row(w, hs("p1"), rp("wtC"), Some(hs("s1")));
+    seed_row(w, hs("p1"), rp("gone"), None);
+    script_settings(w, rp("proj"), rp("wts"), ids2("s1", "s2"), hs("s1"));
+    let s1: i64 = add_strat(w, hs("s1"));
+    let s2: i64 = add_strat(w, hs("s2"));
+    let proj: WtProject = project("p1", rp("proj"), None);
+    let s2_entries: Vec<WtListEntry> = Vec::new();
+    s2_entries.push(le(rp("proj"), 0));
+    s2_entries.push(le(rp("wtA"), 1));
+    s2_entries.push(le(rp("wtB"), 1));
+    strat_list_ok(w, s2, s2_entries);
+    let s1_entries: Vec<WtListEntry> = Vec::new();
+    s1_entries.push(le(rp("wtA"), 1));
+    s1_entries.push(le(rp("extra"), 1));
+    s1_entries.push(le(rp("missingdir"), 1));
+    strat_list_ok(w, s1, s1_entries);
+    print_res_unit(hs("j1"), wt_refresh(w, proj));
+    drain_log(w, 1, hs("j1b"));
+    print_store(w, hs("j1c"), hs("p1"));
+    drain_log(w, 3, hs("j1d"));
+    let s2_entries2: Vec<WtListEntry> = Vec::new();
+    s2_entries2.push(le(rp("proj"), 0));
+    s2_entries2.push(le(rp("wtA"), 1));
+    s2_entries2.push(le(rp("wtB"), 1));
+    strat_list_ok(w, s2, s2_entries2);
+    let s1_entries2: Vec<WtListEntry> = Vec::new();
+    s1_entries2.push(le(rp("wtA"), 1));
+    s1_entries2.push(le(rp("extra"), 1));
+    strat_list_ok(w, s1, s1_entries2);
+    print_res_unit(hs("j2"), wt_refresh(w, proj));
+    drain_log(w, 3, hs("j2b"));
+    print_store(w, hs("j2c"), hs("p1"));
+    // j3: project worktree missing
+    reset_world(w);
+    mk_dir(w, rp("keep"));
+    seed_row(w, hs("p1"), rp("keep"), None);
+    seed_row(w, hs("p1"), rp("gone2"), Some(hs("s1")));
+    let proj_missing: WtProject = project("p1", rp("noproj"), None);
+    print_res_unit(hs("j3"), wt_refresh(w, proj_missing));
+    drain_log(w, 2, hs("j3b"));
+    print_store(w, hs("j3c"), hs("p1"));
+    drain_log(w, 3, hs("j3d"));
+    // j4: settings load error
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("keep"));
+    seed_row(w, hs("p1"), rp("keep"), None);
+    seed_row(w, hs("p1"), rp("gone3"), Some(hs("s1")));
+    script_settings_err(w, rp("proj"), wt_err_operation(hs("settings boom"), 0 - 1));
+    print_res_unit(hs("j4"), wt_refresh(w, project("p1", rp("proj"), None)));
+    print_store(w, hs("j4b"), hs("p1"));
+    drain_log(w, 3, hs("j4c"));
+    // j5: one strategy list errors
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("wtB"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    script_settings(w, rp("proj"), rp("wts"), ids2("s1", "s2"), hs("s1"));
+    let s1b: i64 = add_strat(w, hs("s1"));
+    let s2b: i64 = add_strat(w, hs("s2"));
+    strat_list_err(w, s2b, wt_err_operation(hs("list boom"), 0 - 1));
+    let s1_entries3: Vec<WtListEntry> = Vec::new();
+    s1_entries3.push(le(rp("wtB"), 1));
+    strat_list_ok(w, s1b, s1_entries3);
+    print_res_unit(hs("j5"), wt_refresh(w, project("p1", rp("proj"), None)));
+    drain_log(w, 1, hs("j5b"));
+    print_store(w, hs("j5c"), hs("p1"));
+    // j6: roots from unowned stored dirs
+    reset_world(w);
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("second"));
+    mk_dir(w, rp("wtB"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    seed_row(w, hs("p1"), rp("second"), None);
+    script_settings(w, rp("proj"), rp("wts"), ids1("s1"), hs("s1"));
+    let s1c: i64 = add_strat(w, hs("s1"));
+    let e_proj: Vec<WtListEntry> = Vec::new();
+    e_proj.push(le(rp("proj"), 0));
+    strat_list_ok(w, s1c, e_proj);
+    let e_second: Vec<WtListEntry> = Vec::new();
+    e_second.push(le(rp("wtB"), 1));
+    strat_list_ok(w, s1c, e_second);
+    print_res_unit(hs("j6"), wt_refresh(w, project("p1", rp("proj"), None)));
+    drain_log(w, 1, hs("j6b"));
+    print_store(w, hs("j6c"), hs("p1"));
+    // j7: sqlite rollback mid-transaction
+    reset_world(w);
+    w.backend = 1;
+    mk_dir(w, rp("proj"));
+    mk_dir(w, rp("wtB"));
+    mk_dir(w, rp("wtD"));
+    seed_row(w, hs("p1"), rp("proj"), None);
+    script_settings(w, rp("proj"), rp("wts"), ids1("s1"), hs("s1"));
+    let s1d: i64 = add_strat(w, hs("s1"));
+    let e_j7: Vec<WtListEntry> = Vec::new();
+    e_j7.push(le(rp("wtB"), 1));
+    e_j7.push(le(rp("wtD"), 1));
+    strat_list_ok(w, s1d, e_j7);
+    add_sql_fail(w, "create", "mid boom", 1);
+    let rj7: WtResUnit = wt_refresh(w, project("p1", rp("proj"), None));
+    print_exn(w, hs("j7"));
+    print_store(w, hs("j7b"), hs("p1"));
+    drain_log(w, 3, hs("j7c"));
+    // j8: not local
+    w.local = false;
+    print_res_unit(hs("j8"), wt_refresh(w, project("p1", rp("proj"), None)));
+    w.local = true;
+}
+
+fn print_adopt(label: Str, r: WtAdoptRes) {
+    if r.some {
+        line(wt_cat4(hs("ADOPT "), label, hs(" some pid="), wt_cat3(r.project_id, hs(" sub="), opt_str(r.subpath))));
+    } else {
+        line(wt_cat3(hs("ADOPT "), label, hs(" none")));
+    };
+}
+
+fn sec_k_adopt() {
+    print_adopt(hs("k1"), wt_adopt(hs("old"), rp("proj/sub"), Some(hs("ws1")), hs("new"), rp("proj"), hs("old"), None));
+    print_adopt(hs("k2"), wt_adopt(hs("old"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("old"), None));
+    print_adopt(hs("k3"), wt_adopt(hs("global"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("old"), None));
+    let adopted1: Vec<Str> = Vec::new();
+    adopted1.push(hs("other"));
+    print_adopt(hs("k4a"), wt_adopt(hs("other"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("old"), Some(adopted1)));
+    let adopted2: Vec<Str> = Vec::new();
+    adopted2.push(hs("x"));
+    print_adopt(hs("k4b"), wt_adopt(hs("other"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("old"), Some(adopted2)));
+    print_adopt(hs("k4c"), wt_adopt(hs("other"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("old"), None));
+    print_adopt(hs("k5"), wt_adopt(hs("new"), rp("proj/sub"), None, hs("new"), rp("proj"), hs("new"), None));
+    print_adopt(hs("k6"), wt_adopt(hs("old"), rp("elsewhere"), None, hs("new"), rp("proj"), hs("old"), None));
+    print_adopt(hs("k7"), wt_adopt(hs("old"), rp("proj"), None, hs("new"), rp("proj"), hs("old"), None));
+    print_adopt(hs("k8"), wt_adopt(hs("old"), hs("/c:/proj/Sub/Deep"), None, hs("new"), hs("/C:/Proj"), hs("old"), None));
+    print_adopt(hs("k9a"), wt_adopt(hs("old"), hs("/a/b/../c"), None, hs("new"), hs("/a"), hs("old"), None));
+    print_adopt(hs("k9b"), wt_adopt(hs("old"), hs("/a//b/"), None, hs("new"), hs("/a/b"), hs("old"), None));
+    print_adopt(hs("k9c"), wt_adopt(hs("old"), hs("/.."), None, hs("new"), hs("/"), hs("old"), None));
+    print_adopt(hs("k9d"), wt_adopt(hs("old"), hs("/x"), None, hs("new"), hs("/"), hs("old"), None));
+    print_adopt(hs("k10"), wt_adopt(hs("old"), hs("/a/b/c"), None, hs("new"), hs("/a/b/"), hs("old"), None));
+    print_adopt(hs("k11"), wt_adopt(hs("old"), hs("C:\\proj\\sub"), None, hs("new"), hs("/C:/proj"), hs("old"), None));
+}
+
+fn print_dest(label: Str, r: WtResDest) {
+    if r.ok {
+        line(wt_cat4(hs("DEST "), label, hs(" ok dir="), wt_cat4(r.dest.directory, hs(" ws="), opt_str(r.dest.workspace_id), wt_cat3(hs(" pid="), r.dest.project_id, wt_cat2(hs(" sub="), r.dest.move_subpath)))));
+    } else {
+        let kind: Str = hs("unavailable");
+        if r.err_kind == 0 { kind = hs("not_found"); };
+        if r.err_kind == 1 { kind = hs("not_directory"); };
+        line(wt_cat4(hs("DEST "), label, hs(" err "), wt_cat3(kind, hs(" "), r.err_dir)));
+    };
+}
+
+fn binding(sid: string, parent: Option<Str>, pid: string, dir: Str, ws: Option<Str>, sub: Option<Str>) -> WtSessionBinding {
+    return WtSessionBinding { session_id: hs(sid), parent_id: parent, project_id: hs(pid), directory: dir, workspace_id: ws, subpath: sub };
+}
+
+fn sec_l_move(w: &WtWorld) {
+    reset_world(w);
+    line(wt_cat2(hs("MV l1a "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("~"))));
+    line(wt_cat2(hs("MV l1b "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("~/x"))));
+    line(wt_cat2(hs("MV l1c "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("~\\x"))));
+    line(wt_cat2(hs("MV l1d "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("/abs"))));
+    line(wt_cat2(hs("MV l1e "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("rel"))));
+    line(wt_cat2(hs("MV l1f "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("  ~/y  "))));
+    line(wt_cat2(hs("MV l1g "), wt_resolve_move_directory(rp("sess"), rp("home"), hs("~x"))));
+    line(wt_cat3(hs("RS l2a ["), wt_relative_subpath(hs("/a/b"), hs("/a/b")), hs("]")));
+    line(wt_cat3(hs("RS l2b ["), wt_relative_subpath(hs("/a/b"), hs("/a/b/c/d")), hs("]")));
+    line(wt_cat3(hs("RS l2c ["), wt_relative_subpath(hs("/a/b"), hs("/x")), hs("]")));
+    line(wt_cat3(hs("RS l2d ["), wt_relative_subpath(hs("/"), hs("/x/y")), hs("]")));
+    line(wt_cat3(hs("RS l2e ["), wt_relative_subpath(hs("/a/"), hs("/a/b")), hs("]")));
+    mk_dir(w, rp("dest"));
+    mk_dir(w, rp("dest2"));
+    mk_file(w, rp("afile"));
+    w.proj_keys.push(rp("dest"));
+    w.proj_ids.push(hs("p9"));
+    w.proj_dirs.push(root());
+    print_dest(hs("l3a"), wt_resolve_destination(w, root(), root(), rp("dest"), Some(hs("ws1"))));
+    print_dest(hs("l3b"), wt_resolve_destination(w, root(), root(), rp("missing"), None));
+    print_dest(hs("l3c"), wt_resolve_destination(w, root(), root(), rp("afile"), None));
+    print_dest(hs("l3d"), wt_resolve_destination(w, root(), root(), hs("~/dest2"), None));
+    print_dest(hs("l3e"), wt_resolve_destination(w, root(), root(), hs("dest"), None));
+    let p1: WtMovePlan = wt_move_plan(true, false, None);
+    line(wt_cat3(hs("PLAN l4a direct="), bool_str(p1.direct), wt_cat2(hs(" delivery="), p1.delivery)));
+    let p2: WtMovePlan = wt_move_plan(true, false, Some(hs("queue")));
+    line(wt_cat3(hs("PLAN l4b direct="), bool_str(p2.direct), wt_cat2(hs(" delivery="), p2.delivery)));
+    let p3: WtMovePlan = wt_move_plan(false, false, None);
+    line(wt_cat3(hs("PLAN l4c direct="), bool_str(p3.direct), wt_cat2(hs(" delivery="), p3.delivery)));
+    let p4: WtMovePlan = wt_move_plan(true, true, None);
+    line(wt_cat3(hs("PLAN l4d direct="), bool_str(p4.direct), wt_cat2(hs(" delivery="), p4.delivery)));
+    let parent: WtSessionBinding = binding("s1", None, "p1", rp("a"), None, None);
+    let children: Vec<WtSessionBinding> = Vec::new();
+    children.push(binding("c1", Some(hs("s1")), "p1", rp("a"), None, None));
+    children.push(binding("c2", Some(hs("s1")), "p1", rp("b"), None, None));
+    children.push(binding("c3", Some(hs("s2")), "p1", rp("a"), None, None));
+    children.push(binding("c4", Some(hs("s1")), "p1", rp("a"), Some(hs("w")), None));
+    children.push(binding("c5", None, "p1", rp("a"), None, None));
+    let moved: Vec<WtSessionBinding> = wt_move_children(parent, children);
+    let mids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(moved) {
+        mids.push(moved[i].session_id);
+        i = i + 1;
+    }
+    line(wt_cat3(hs("CHILDREN l5 ["), wt_strs_join(&mids, hs(",")), hs("]")));
+}
+
+fn sel_dir(dir: Str, sub: bool) -> WtSelection {
+    return WtSelection { is_new: false, directory: dir, subdirectory: sub, name: hs("") };
+}
+
+fn sel_new(name: string) -> WtSelection {
+    return WtSelection { is_new: true, directory: hs(""), subdirectory: false, name: hs(name) };
+}
+
+fn de(dir: Str, strategy: Option<Str>) -> WtDirEntry {
+    return WtDirEntry { directory: dir, strategy: strategy };
+}
+
+fn print_options(label: Str, opts: Vec<WtDialogOption>) {
+    line(wt_cat4(hs("OPTS "), label, hs(" count="), wt_i64_str(len(opts))));
+    let i: i64 = 0;
+    while i < len(opts) {
+        let o: WtDialogOption = opts[i];
+        line(wt_cat4(hs("OPT "), label, hs(" title="), wt_cat4(o.title, hs(" view="), opt_str(o.title_view), wt_cat4(hs(" del="), bool_str(o.deleting), hs(" rem="), wt_cat4(bool_str(o.removing), hs(" dir="), o.value.directory, wt_cat3(hs(" sub="), bool_str(o.value.subdirectory), wt_cat2(hs(" cat="), o.category)))))));
+        i = i + 1;
+    }
+}
+
+fn sec_m1_dialog() {
+    let k: i64 = 0;
+    while k <= 21 {
+        line(wt_cat4(hs("TEXT m1 "), wt_i64_str(k), hs(" "), wt_text(k)));
+        k = k + 1;
+    }
+    let a1: Vec<WtAction> = wt_dialog_actions(true);
+    let parts1: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a1) {
+        parts1.push(wt_cat3(a1[i].id, hs("|"), wt_cat3(a1[i].title, hs("|"), a1[i].key)));
+        i = i + 1;
+    }
+    line(wt_cat2(hs("ACTIONS m2a "), wt_strs_join(&parts1, hs(";"))));
+    let a2: Vec<WtAction> = wt_dialog_actions(false);
+    let parts2: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(a2) {
+        parts2.push(wt_cat3(a2[j].id, hs("|"), wt_cat3(a2[j].title, hs("|"), a2[j].key)));
+        j = j + 1;
+    }
+    line(wt_cat2(hs("ACTIONS m2b "), wt_strs_join(&parts2, hs(";"))));
+    let heights: Vec<i64> = Vec::new();
+    heights.push(0); heights.push(10); heights.push(20); heights.push(24);
+    heights.push(25); heights.push(30); heights.push(100); heights.push(0 - 5);
+    let h: i64 = 0;
+    while h < len(heights) {
+        line(wt_cat4(hs("HEIGHT m3 "), wt_i64_str(heights[h]), hs(" "), wt_i64_str(wt_dialog_height(heights[h]))));
+        h = h + 1;
+    }
+    line(wt_cat2(hs("CONTAINS m4a "), bool_str(wt_contains(hs("/a/b"), hs("/a/b")))));
+    line(wt_cat2(hs("CONTAINS m4b "), bool_str(wt_contains(hs("/a/b"), hs("/a/b/c")))));
+    line(wt_cat2(hs("CONTAINS m4c "), bool_str(wt_contains(hs("/a/b"), hs("/a/bc")))));
+    line(wt_cat2(hs("CONTAINS m4d "), bool_str(wt_contains(hs("/a/b/"), hs("/a/b")))));
+    line(wt_cat2(hs("CONTAINS m4e "), bool_str(wt_contains(hs("/a"), hs("/a")))));
+    line(wt_cat2(hs("CONTAINS m4f "), bool_str(wt_contains(hs("/"), hs("/x")))));
+    line(wt_cat2(hs("CONTAINS m4g "), bool_str(wt_contains(hs("/a/b"), hs("/a")))));
+    line(wt_cat2(hs("ABBR m5a "), wt_abbreviate_home(rp("home"), rp("home"))));
+    line(wt_cat2(hs("ABBR m5b "), wt_abbreviate_home(rp("home"), rp("home/x"))));
+    line(wt_cat2(hs("ABBR m5c "), wt_abbreviate_home(rp("home"), rp("homex"))));
+    line(wt_cat2(hs("ABBR m5d "), wt_abbreviate_home(hs("/"), hs("/x"))));
+}
+
+fn sec_m2_dialog() {
+    let roots: Vec<WtDirEntry> = Vec::new();
+    roots.push(de(rp("proj"), None));
+    roots.push(de(rp("wtA"), Some(hs("git"))));
+    roots.push(de(rp("wtB"), None));
+    roots.push(de(rp("proj/subroot"), Some(hs("git"))));
+    let sessions: Vec<WtSessionBinding> = Vec::new();
+    sessions.push(binding("s1", None, "p1", rp("proj/sub"), None, Some(hs("sub"))));
+    sessions.push(binding("s2", None, "p1", rp("wtA/deep"), None, Some(hs("deep"))));
+    sessions.push(binding("s3", None, "p1", rp("proj"), None, Some(hs("."))));
+    sessions.push(binding("s4", None, "p2", rp("wtB/x"), None, Some(hs("x"))));
+    sessions.push(binding("s5", None, "p1", rp("wtA"), None, Some(hs("y"))));
+    sessions.push(binding("s6", None, "p1", rp("elsewhere"), None, Some(hs("z"))));
+    sessions.push(binding("s7", None, "p1", rp("proj/subroot/inner"), None, Some(hs("inner"))));
+    sessions.push(binding("s8", None, "p1", rp("wtB"), None, Some(hs("/"))));
+    sessions.push(binding("s9", None, "p1", rp("wtB/sub2"), None, None));
+    print_options(hs("m6"), wt_dialog_options(roots, Some(rp("proj/sub")), sessions, hs("p1"), root(), Some(rp("wtA")), Some(rp("wtB")), hs("ctrl+d")));
+}
+
+fn sec_m2b_dialog() {
+    let roots2: Vec<WtDirEntry> = Vec::new();
+    roots2.push(de(rp("a"), Some(hs("git"))));
+    roots2.push(de(rp("bb"), None));
+    roots2.push(de(rp("c"), None));
+    let sessions2: Vec<WtSessionBinding> = Vec::new();
+    sessions2.push(binding("s1", None, "p1", rp("bb/sub"), None, Some(hs("sub"))));
+    print_options(hs("m7"), wt_dialog_options(roots2, None, sessions2, hs("p1"), root(), None, None, hs("ctrl+d")));
+    let roots3: Vec<WtDirEntry> = Vec::new();
+    roots3.push(de(rp("a"), None));
+    let sessions3: Vec<WtSessionBinding> = Vec::new();
+    sessions3.push(binding("s1", None, "p1", rp("nowhere"), None, Some(hs("x"))));
+    sessions3.push(binding("s2", None, "p1", rp("a/sub"), None, Some(hs("sub"))));
+    print_options(hs("m8"), wt_dialog_options(roots3, Some(rp("nowhere")), sessions3, hs("p1"), root(), None, None, hs("ctrl+d")));
+    print_options(hs("m9"), wt_dialog_options(Vec::new(), None, Vec::new(), hs("p1"), root(), None, None, hs("ctrl+d")));
+}
+
+fn sec_m3_dialog() {
+    let roots_m10: Vec<WtDirEntry> = Vec::new();
+    roots_m10.push(de(rp("proj"), None));
+    roots_m10.push(de(rp("wtA"), Some(hs("git"))));
+    roots_m10.push(de(rp("wtB"), None));
+    roots_m10.push(de(rp("proj/subroot"), Some(hs("git"))));
+    line(wt_cat2(hs("DELDIS m10a "), bool_str(wt_dialog_delete_disabled(&roots_m10, sel_dir(rp("wtA"), false)))));
+    line(wt_cat2(hs("DELDIS m10b "), bool_str(wt_dialog_delete_disabled(&roots_m10, sel_dir(rp("proj"), false)))));
+    line(wt_cat2(hs("DELDIS m10c "), bool_str(wt_dialog_delete_disabled(&roots_m10, sel_dir(rp("wtA"), true)))));
+    line(wt_cat2(hs("DELDIS m10d "), bool_str(wt_dialog_delete_disabled(&roots_m10, sel_new("x")))));
+    line(wt_cat2(hs("DELDIS m10e "), bool_str(wt_dialog_delete_disabled(&roots_m10, sel_dir(rp("unknown"), false)))));
+    print_step(hs("m11a"), wt_dialog_remove_step(&roots_m10, None, None, sel_dir(rp("wtA"), false)));
+    print_step(hs("m11b"), wt_dialog_remove_step(&roots_m10, Some(rp("wtA")), None, sel_dir(rp("wtA"), false)));
+    print_step(hs("m11c"), wt_dialog_remove_step(&roots_m10, Some(rp("wtA")), Some(rp("wtB")), sel_dir(rp("wtA"), false)));
+    print_step(hs("m11d"), wt_dialog_remove_step(&roots_m10, None, None, sel_dir(rp("proj"), false)));
+    print_step(hs("m11e"), wt_dialog_remove_step(&roots_m10, None, None, sel_new("x")));
+    print_step(hs("m11f"), wt_dialog_remove_step(&roots_m10, None, None, sel_dir(rp("wtA"), true)));
+    let roots4: Vec<WtDirEntry> = Vec::new();
+    roots4.push(de(rp("a"), Some(hs("git"))));
+    roots4.push(de(rp("b"), None));
+    roots4.push(de(rp("c"), None));
+    line(wt_cat2(hs("FALLBACK m12a "), opt_str(wt_dialog_fallback_current(roots4))));
+    let roots5: Vec<WtDirEntry> = Vec::new();
+    roots5.push(de(rp("a"), Some(hs("git"))));
+    line(wt_cat2(hs("FALLBACK m12b "), opt_str(wt_dialog_fallback_current(roots5))));
+    line(wt_cat2(hs("FALLBACK m12c "), opt_str(wt_dialog_fallback_current(Vec::new()))));
+    line(wt_cat2(hs("GENTITLE m13a "), wt_name_dialog_generate_title(true)));
+    line(wt_cat2(hs("GENTITLE m13b "), wt_name_dialog_generate_title(false)));
+    let dots: Vec<i64> = Vec::new();
+    dots.push(1); dots.push(2); dots.push(3); dots.push(0); dots.push(4);
+    dots.push(0 - 1); dots.push(0 - 4);
+    let d: i64 = 0;
+    while d < len(dots) {
+        line(wt_cat4(hs("DOTS m13 "), wt_i64_str(dots[d]), hs(" "), wt_i64_str(wt_creating_dots_next(dots[d]))));
+        d = d + 1;
+    }
+}
+
+fn print_step(label: Str, s: WtRemoveStep) {
+    if s.kind == 0 {
+        line(wt_cat3(hs("STEP "), label, hs(" ignore")));
+    } else if s.kind == 1 {
+        line(wt_cat4(hs("STEP "), label, hs(" arm "), s.directory));
+    } else {
+        line(wt_cat4(hs("STEP "), label, hs(" remove "), wt_cat3(s.directory, hs(" force="), bool_str(s.force))));
+    };
+}
+
+fn sec_n_settings() {
+    line(wt_cat2(hs("DEFDIR n1a "), wt_default_directory(rp("data"), hs("abc"))));
+    line(wt_cat2(hs("DEFDIR n1b "), wt_default_directory(rp("data"), hs("abcdef"))));
+    line(wt_cat2(hs("DEFDIR n1c "), wt_default_directory(rp("data"), hs("abcdefgh"))));
+    line(wt_cat2(hs("DEFDIR n1d "), wt_default_directory(wt_cat2(rp("data"), hs("/")), hs("abcdefgh"))));
+    let s0: WtSettings = WtSettings { directory: rp("d"), strat_ids: ids2("a", "b"), selected: hs("a") };
+    let s1: WtSettings = wt_settings_add(s0, hs("c"));
+    line(wt_cat3(hs("SETTINGS n2a ids=["), wt_strs_join(&s1.strat_ids, hs(",")), wt_cat3(hs("] sel="), s1.selected, wt_cat2(hs(" dir="), s1.directory))));
+    let s2: WtSettings = wt_settings_add(s1, hs("a"));
+    line(wt_cat3(hs("SETTINGS n2b ids=["), wt_strs_join(&s2.strat_ids, hs(",")), wt_cat3(hs("] sel="), s2.selected, hs(""))));
+    let s3: WtSettings = wt_settings_configure(s2, rp("e"));
+    line(wt_cat2(hs("SETTINGS n2c dir="), s3.directory));
+    line(wt_cat2(hs("SETTINGS n2d "), opt_str(wt_settings_get(s3, hs("b")))));
+    line(wt_cat2(hs("SETTINGS n2e "), opt_str(wt_settings_get(s3, hs("z")))));
+    let s4: WtSettings = wt_default_settings(rp("data"), hs("p123456789"));
+    line(wt_cat3(hs("SETTINGS n3 ids=["), wt_strs_join(&s4.strat_ids, hs(",")), wt_cat3(hs("] sel="), s4.selected, wt_cat2(hs(" dir="), s4.directory))));
+    print_err(hs("n4a"), wt_operation_error(hs("fake"), hs("create"), wt_err_git(0, Some(hs("/d")), hs("git no"), false)));
+    print_err(hs("n4b"), wt_operation_error(hs("fake"), hs("create"), wt_err_directory_unavailable(hs("/d"))));
+    print_err(hs("n4c"), wt_operation_error(hs("fake"), hs("remove"), wt_err_operation(hs("plain"), 1)));
+    print_err(hs("n4d"), wt_operation_error(hs("fake"), hs("create"), wt_err_project_not_found(hs("p9"))));
+    print_err(hs("n4e"), wt_operation_error(hs("fake"), hs("remove"), wt_err_invalid_directory(hs("/d"))));
+}
+
+fn sec_o_contains() {
+    line(wt_cat2(hs("CSUB o1 "), bool_str(wt_contains_sub(hs("hello"), hs("")))));
+    line(wt_cat2(hs("CSUB o2 "), bool_str(wt_contains_sub(hs("hello"), hs("ell")))));
+    line(wt_cat2(hs("CSUB o3 "), bool_str(wt_contains_sub(hs("hello"), hs("z")))));
+    line(wt_cat2(hs("CSUB o4 "), bool_str(wt_contains_sub(hs(""), hs("a")))));
+    line(wt_cat2(hs("CSUB o5 "), bool_str(wt_contains_sub(hs("aaa"), hs("aa")))));
+    line(wt_cat2(hs("CSUB o6 "), bool_str(wt_contains_sub(hs("ab"), hs("abc")))));
+}
+
+fn main() {
+    let w: WtWorld = new_world();
+    fill_slug_queue(&w);
+    sec_a_errors();
+    sec_b_json();
+    sec_c_slug(&w);
+    sec_d_fs(&w);
+    sec_e_store_memory(&w);
+    sec_f_store_sqlite(&w);
+    sec_g_git(&w);
+    sec_h_create(&w);
+    sec_i_remove(&w);
+    sec_j_refresh(&w);
+    sec_k_adopt();
+    sec_l_move(&w);
+    sec_m1_dialog();
+    sec_m2_dialog();
+    sec_m2b_dialog();
+    sec_m3_dialog();
+    sec_n_settings();
+    sec_o_contains();
+}

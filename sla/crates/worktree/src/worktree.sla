@@ -1,0 +1,2499 @@
+// Worktree -- SLA port of lib/worktree.ml (worktree/workspace
+// subsystem: schema inputs/Info/events, slug, stored-row ops
+// over memory/sqlite backends, git strategy, service
+// list/create/remove/refresh, session adopt/move, /worktrees
+// dialog semantics).
+//
+// Host modeling (behavior identical on the differential):
+//   - Filesystem (stat/lstat/realpath/mkdir/rmdir/unlink/
+//     readdir) is a scripted fact table on WtWorld: dirs,
+//     files (incl. symlinks) and a realpath map for symlink
+//     resolution (TODO G222). The oracle runs the real
+//     filesystem under a temp root with the same layout.
+//   - git subprocesses are scripted rules keyed by
+//     "cwd|args" with mkdir/rmdir side effects; every call
+//     is logged (TODO G221). The oracle puts a fake `git`
+//     first on PATH implementing the same rules over real
+//     directories.
+//   - Random.int (slug_create) is an injected index queue
+//     calibrated to the oracle's Random.init sequence; the
+//     adjective/noun lists and the adj-then-noun call order
+//     are the ported behavior (TODO G220).
+//   - The sqlite backend mirrors Sqlite_store's worktree
+//     ops (absolute-path validation, claim semantics,
+//     transaction rollback) with a logical clock standing
+//     in for now_ms() and scripted Sqlite_error failures
+//     surfacing through or_die as Failure (TODO G223).
+//   - Strategy closures, load_settings and on_updated are
+//     scripted tables/queues on WtWorld; the start command
+//     is a scripted exit/signal outcome with its
+//     command/cwd/env parameters logged (TODO G224). The
+//     oracle runs real closures, real bash and the real
+//     git_strategy against the fake git.
+//   - Modeled exceptions (Failure from or_die, Unix_error
+//     from mkdir) are recorded in WtWorld.exn and unwind
+//     the current operation; the harness prints the same
+//     canonical exn line the oracle's try/with prints.
+
+@import "../../json/src/json.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+// ---------- small helpers ----------
+
+fn wt_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn wt_cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn wt_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn wt_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn wt_i64_str(n: i64) -> Str {
+    if n == 0 { return wt_s("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn wt_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.compare: byte-lexicographic, prefix is smaller.
+fn wt_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let d: i64 = str_byte(a, i) - str_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn wt_trim(s: Str) -> Str {
+    let n: u64 = s.len;
+    let i: u64 = 0;
+    let j: u64 = n;
+    while i < n && (str_byte(s, i) == 32 || str_byte(s, i) == 9 || str_byte(s, i) == 10 || str_byte(s, i) == 13) {
+        i = i + 1;
+    }
+    while j > i && (str_byte(s, j - 1) == 32 || str_byte(s, j - 1) == 9 || str_byte(s, j - 1) == 10 || str_byte(s, j - 1) == 13) {
+        j = j - 1;
+    }
+    return str_sub(s, i, j - i);
+}
+
+fn wt_is_absolute(path: Str) -> bool {
+    if path.len == 0 { return false; };
+    if str_byte(path, 0) == 47 { return true; };
+    if path.len >= 3 && str_byte(path, 1) == 58 && (str_byte(path, 2) == 47 || str_byte(path, 2) == 92) {
+        return true;
+    };
+    return false;
+}
+
+fn wt_contains_sub(haystack: Str, needle: Str) -> bool {
+    let n: u64 = haystack.len;
+    let m: u64 = needle.len;
+    if m == 0 { return true; };
+    let i: u64 = 0;
+    let found: bool = false;
+    while i + m <= n && !found {
+        if str_equal(str_sub(haystack, i, m), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn wt_opt_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(v) => { v },
+        _ => { wt_s("") }
+    };
+}
+
+fn wt_strs_contains(v: &Vec<Str>, x: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], x) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn wt_strs_index(v: &Vec<Str>, x: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], x) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn wt_strs_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = wt_s("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Stable insertion sort of strings, ascending (List.sort /
+// List.stable_sort with String.compare).
+fn wt_sort_strs(v: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 1;
+    while i < len(v) {
+        let x: Str = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && wt_str_compare(v[j], x) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = x;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn wt_sort_uniq_strs(v: Vec<Str>) -> Vec<Str> {
+    let sorted: Vec<Str> = wt_sort_strs(v);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if i == 0 || !str_equal(sorted[i], sorted[i - 1]) {
+            out.push(sorted[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml `mod`: result takes the sign of the dividend.
+fn wt_ocaml_mod(a: i64, b: i64) -> i64 {
+    let aa: i64 = a;
+    if aa < 0 { aa = 0 - aa; };
+    let bb: i64 = b;
+    if bb < 0 { bb = 0 - bb; };
+    let r: i64 = aa - (aa / bb) * bb;
+    if a < 0 { return 0 - r; };
+    return r;
+}
+
+// ---------- schema types ----------
+
+struct WtCreateInput {
+    project_id: Str,
+    from_dir: Option<Str>,
+    branch: Option<Str>,
+    directory: Option<Str>,
+    name: Option<Str>,
+}
+
+struct WtRemoveInput {
+    project_id: Str,
+    directory: Str,
+    force: bool,
+}
+
+struct WtInfo {
+    directory: Str,
+}
+
+struct WtDirEntry {
+    directory: Str,
+    strategy: Option<Str>,
+}
+
+struct WtListEntry {
+    directory: Str,
+    kind: i64, // 0 Root, 1 Worktree
+}
+
+// error kinds: 0 Project_not_found, 1 Source_directory_not_found,
+// 2 Destination_exists, 3 Directory_unavailable,
+// 4 Invalid_directory, 5 Strategy_unavailable, 6 Operation,
+// 7 Git_worktree. force: -1 none, 0 false, 1 true.
+// op: 0 Create, 1 Remove, 2 List.
+struct WtError {
+    kind: i64,
+    s1: Str,
+    s2: Str,
+    has_s2: bool,
+    force: i64,
+    op: i64,
+}
+
+fn wt_err_make(kind: i64, s1: Str, s2: Str, has_s2: bool, force: i64, op: i64) -> WtError {
+    return WtError { kind: kind, s1: s1, s2: s2, has_s2: has_s2, force: force, op: op };
+}
+
+fn wt_err_none() -> WtError {
+    return wt_err_make(6, wt_s(""), wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_project_not_found(pid: Str) -> WtError {
+    return wt_err_make(0, pid, wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_source_not_found(pid: Str, dir: Option<Str>) -> WtError {
+    return match dir {
+        Some(d) => { wt_err_make(1, pid, d, true, 0 - 1, 0) },
+        _ => { wt_err_make(1, pid, wt_s(""), false, 0 - 1, 0) }
+    };
+}
+
+fn wt_err_destination_exists(dir: Str) -> WtError {
+    return wt_err_make(2, dir, wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_directory_unavailable(dir: Str) -> WtError {
+    return wt_err_make(3, dir, wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_invalid_directory(dir: Str) -> WtError {
+    return wt_err_make(4, dir, wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_strategy_unavailable(s: Str) -> WtError {
+    return wt_err_make(5, s, wt_s(""), false, 0 - 1, 0);
+}
+
+fn wt_err_operation(msg: Str, force: i64) -> WtError {
+    return wt_err_make(6, msg, wt_s(""), false, force, 0);
+}
+
+fn wt_err_git(op: i64, dir: Option<Str>, msg: Str, force: bool) -> WtError {
+    let f: i64 = 0;
+    if force { f = 1; };
+    return match dir {
+        Some(d) => { wt_err_make(7, msg, d, true, f, op) },
+        _ => { wt_err_make(7, msg, wt_s(""), false, f, op) }
+    };
+}
+
+fn wt_error_tag(e: WtError) -> Str {
+    if e.kind == 0 { return wt_s("Project.NotFoundError"); };
+    if e.kind == 1 { return wt_s("Worktree.SourceDirectoryNotFoundError"); };
+    if e.kind == 2 { return wt_s("Worktree.DestinationExistsError"); };
+    if e.kind == 3 { return wt_s("Worktree.DirectoryUnavailableError"); };
+    if e.kind == 4 { return wt_s("Worktree.InvalidDirectoryError"); };
+    if e.kind == 5 { return wt_s("Worktree.StrategyUnavailableError"); };
+    if e.kind == 6 { return wt_s("Worktree.OperationError"); };
+    return wt_s("Git.WorktreeError");
+}
+
+fn wt_error_message(e: WtError) -> Str {
+    if e.kind == 0 { return wt_cat2(wt_s("Project not found: "), e.s1); };
+    if e.kind == 1 {
+        if e.has_s2 {
+            return wt_cat3(wt_s("Cannot create a worktree from "), e.s2, wt_s(": it is not a checkout of this project that supports worktrees, such as a git repository"));
+        };
+        return wt_cat2(wt_s("Worktree source not found for project: "), e.s1);
+    };
+    if e.kind == 2 { return wt_cat2(wt_s("Worktree destination already exists: "), e.s1); };
+    if e.kind == 3 { return wt_cat2(wt_s("Worktree directory unavailable: "), e.s1); };
+    if e.kind == 4 { return wt_cat2(wt_s("Invalid worktree directory: "), e.s1); };
+    if e.kind == 5 { return wt_cat2(wt_s("Worktree strategy unavailable: "), e.s1); };
+    return e.s1;
+}
+
+fn wt_error_force_required(e: WtError) -> Option<bool> {
+    if e.kind == 6 || e.kind == 7 {
+        if e.force == 1 { return Some(true); };
+        if e.force == 0 { return Some(false); };
+        return None;
+    };
+    return None;
+}
+
+// ---------- result shapes ----------
+
+struct WtResStr {
+    ok: bool,
+    value: Str,
+    err: WtError,
+}
+
+struct WtResUnit {
+    ok: bool,
+    err: WtError,
+}
+
+struct WtResInfo {
+    ok: bool,
+    info: WtInfo,
+    err: WtError,
+}
+
+struct WtResCreateInput {
+    ok: bool,
+    input: WtCreateInput,
+    err: Str,
+}
+
+struct WtResRemoveInput {
+    ok: bool,
+    input: WtRemoveInput,
+    err: Str,
+}
+
+fn wt_res_str_ok(v: Str) -> WtResStr {
+    return WtResStr { ok: true, value: v, err: wt_err_none() };
+}
+
+fn wt_res_str_err(e: WtError) -> WtResStr {
+    return WtResStr { ok: false, value: wt_s(""), err: e };
+}
+
+fn wt_res_unit_ok() -> WtResUnit {
+    return WtResUnit { ok: true, err: wt_err_none() };
+}
+
+fn wt_res_unit_err(e: WtError) -> WtResUnit {
+    return WtResUnit { ok: false, err: e };
+}
+
+fn wt_res_info_ok(d: Str) -> WtResInfo {
+    return WtResInfo { ok: true, info: WtInfo { directory: d }, err: wt_err_none() };
+}
+
+fn wt_res_info_err(e: WtError) -> WtResInfo {
+    return WtResInfo { ok: false, info: WtInfo { directory: wt_s("") }, err: e };
+}
+
+// ---------- json helpers (JsonT face) ----------
+
+fn wt_jfield(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn wt_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn wt_jobj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn wt_jarr(items: Vec<JsonT>) -> JsonT {
+    return JsonT::JArray(items);
+}
+
+fn wt_json_as_bool(v: JsonT) -> Option<bool> {
+    return match v {
+        JsonT::JBool(b) => { Some(b) },
+        _ => { None }
+    };
+}
+
+fn wt_json_opt_string(json: &JsonT, key: Str) -> Option<Str> {
+    let found: Option<JsonT> = json_find(key, json);
+    return match found {
+        Some(v) => { json_as_string(&v) },
+        _ => { None }
+    };
+}
+
+fn wt_error_to_json(e: WtError) -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(wt_jfield(wt_s("message"), wt_jstr(wt_error_message(e))));
+    let fr: Option<bool> = wt_error_force_required(e);
+    match fr {
+        Some(b) => { data.push(wt_jfield(wt_s("forceRequired"), JsonT::JBool(b))); },
+        _ => { }
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(wt_jfield(wt_s("name"), wt_jstr(wt_s("WorktreeError"))));
+    fields.push(wt_jfield(wt_s("data"), wt_jobj(data)));
+    return wt_jobj(fields);
+}
+
+fn wt_strategy_id_of_string(s: Str) -> Option<Str> {
+    let t: Str = wt_trim(s);
+    if t.len == 0 { return None; };
+    return Some(t);
+}
+
+fn wt_create_input_of_json(json: &JsonT) -> WtResCreateInput {
+    let pid: Option<Str> = wt_json_opt_string(json, wt_s("projectID"));
+    return match pid {
+        Some(project_id) => {
+            let branch0: Option<Str> = wt_json_opt_string(json, wt_s("branch"));
+            let branch: Option<Str> = match branch0 {
+                Some(v) => {
+                    let t: Str = wt_trim(v);
+                    if t.len == 0 { None } else { Some(t) }
+                },
+                _ => { None }
+            };
+            WtResCreateInput {
+                ok: true,
+                input: WtCreateInput {
+                    project_id: project_id,
+                    from_dir: wt_json_opt_string(json, wt_s("from")),
+                    branch: branch,
+                    directory: wt_json_opt_string(json, wt_s("directory")),
+                    name: wt_json_opt_string(json, wt_s("name")),
+                },
+                err: wt_s(""),
+            }
+        },
+        _ => {
+            WtResCreateInput {
+                ok: false,
+                input: WtCreateInput { project_id: wt_s(""), from_dir: None, branch: None, directory: None, name: None },
+                err: wt_s("worktree create requires projectID"),
+            }
+        }
+    };
+}
+
+fn wt_remove_input_of_json(json: &JsonT) -> WtResRemoveInput {
+    let pid: Option<Str> = wt_json_opt_string(json, wt_s("projectID"));
+    let dir: Option<Str> = wt_json_opt_string(json, wt_s("directory"));
+    let ok: bool = false;
+    let project_id: Str = wt_s("");
+    let directory: Str = wt_s("");
+    match pid {
+        Some(p) => {
+            project_id = p;
+            match dir {
+                Some(d) => { directory = d; ok = true; },
+                _ => { }
+            };
+        },
+        _ => { }
+    };
+    if !ok {
+        return WtResRemoveInput {
+            ok: false,
+            input: WtRemoveInput { project_id: wt_s(""), directory: wt_s(""), force: false },
+            err: wt_s("worktree remove requires projectID and directory"),
+        };
+    };
+    let force: bool = false;
+    let f: Option<JsonT> = json_find(wt_s("force"), json);
+    match f {
+        Some(v) => {
+            match wt_json_as_bool(v) {
+                Some(b) => { force = b; },
+                _ => { }
+            };
+        },
+        _ => { }
+    };
+    return WtResRemoveInput {
+        ok: true,
+        input: WtRemoveInput { project_id: project_id, directory: directory, force: force },
+        err: wt_s(""),
+    };
+}
+
+fn wt_info_to_json(info: WtInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(wt_jfield(wt_s("directory"), wt_jstr(info.directory)));
+    return wt_jobj(fields);
+}
+
+fn wt_directory_entry_to_json(entry: WtDirEntry) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(wt_jfield(wt_s("directory"), wt_jstr(entry.directory)));
+    match entry.strategy {
+        Some(s) => { fields.push(wt_jfield(wt_s("strategy"), wt_jstr(s))); },
+        _ => { }
+    };
+    return wt_jobj(fields);
+}
+
+fn wt_list_to_json(entries: Vec<WtDirEntry>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        items.push(wt_directory_entry_to_json(entries[i]));
+        i = i + 1;
+    }
+    return wt_jarr(items);
+}
+
+fn wt_event_envelope(type_name: Str, data: Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(wt_jfield(wt_s("type"), wt_jstr(type_name)));
+    fields.push(wt_jfield(wt_s("data"), wt_jobj(data)));
+    return wt_jobj(fields);
+}
+
+fn wt_event_updated_json(project_id: Str) -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(wt_jfield(wt_s("projectID"), wt_jstr(project_id)));
+    return wt_event_envelope(wt_s("worktree.updated"), data);
+}
+
+fn wt_event_resolved_data(project_id: Str, directory: Str, previous: Str) -> Vec<JsonTField> {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(wt_jfield(wt_s("projectID"), wt_jstr(project_id)));
+    data.push(wt_jfield(wt_s("directory"), wt_jstr(directory)));
+    data.push(wt_jfield(wt_s("previous"), wt_jstr(previous)));
+    return data;
+}
+
+fn wt_event_resolved_adopted(data: Vec<JsonTField>, ids: Vec<Str>) -> Vec<JsonTField> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        items.push(wt_jstr(ids[i]));
+        i = i + 1;
+    }
+    data.push(wt_jfield(wt_s("adopted"), wt_jarr(items)));
+    return data;
+}
+
+fn wt_event_resolved_json(project_id: Str, directory: Str, previous: Str, adopted: Option<Vec<Str>>) -> JsonT {
+    let data: Vec<JsonTField> = wt_event_resolved_data(project_id, directory, previous);
+    match adopted {
+        Some(ids) => { data = wt_event_resolved_adopted(data, ids); },
+        _ => { }
+    };
+    return wt_event_envelope(wt_s("worktree.resolved"), data);
+}
+
+fn wt_event_ready_json(name: Str, branch: Option<Str>) -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(wt_jfield(wt_s("name"), wt_jstr(name)));
+    match branch {
+        Some(b) => { data.push(wt_jfield(wt_s("branch"), wt_jstr(b))); },
+        _ => { }
+    };
+    return wt_event_envelope(wt_s("worktree.ready"), data);
+}
+
+fn wt_event_failed_json(message: Str) -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(wt_jfield(wt_s("message"), wt_jstr(message)));
+    return wt_event_envelope(wt_s("worktree.failed"), data);
+}
+
+fn wt_config_directory(primary_checkout: Str, json: &JsonT) -> Option<Str> {
+    let v: Option<Str> = wt_json_opt_string(json, wt_s("directory"));
+    return match v {
+        Some(value) => {
+            let t: Str = wt_trim(value);
+            if t.len == 0 { None } else if wt_is_absolute(t) { Some(t) } else { Some(filename_concat(primary_checkout, t)) }
+        },
+        _ => { None }
+    };
+}
+
+// ---------- world (host facts) ----------
+
+struct WtRow {
+    project_id: Str,
+    directory: Str,
+    strategy: Option<Str>,
+    time_created: i64,
+}
+
+struct WtGitRule {
+    key: Str,
+    code: i64,
+    stdout: Str,
+    stderr: Str,
+    mkdir_path: Str,
+    rmdir_path: Str,
+}
+
+struct WtGitRes {
+    code: i64,
+    stdout: Str,
+    stderr: Str,
+}
+
+struct WtCreateOutcome {
+    ok: bool,
+    dir: Str,
+    mkdir: bool,
+    err: WtError,
+}
+
+struct WtUnitOutcome {
+    ok: bool,
+    err: WtError,
+}
+
+struct WtListOutcome {
+    ok: bool,
+    entries: Vec<WtListEntry>,
+    err: WtError,
+}
+
+struct WtStrat {
+    id: Str,
+    create_q: Vec<WtCreateOutcome>,
+    create_pos: i64,
+    remove_q: Vec<WtUnitOutcome>,
+    remove_pos: i64,
+    list_q: Vec<WtListOutcome>,
+    list_pos: i64,
+}
+
+struct WtSettings {
+    directory: Str,
+    strat_ids: Vec<Str>,
+    selected: Str,
+}
+
+struct WtResSettings {
+    ok: bool,
+    settings: WtSettings,
+    err: WtError,
+}
+
+struct WtSettingsScript {
+    key: Str,
+    res: WtResSettings,
+}
+
+struct WtSqlFail {
+    op: Str,
+    msg: Str,
+    skip: i64,
+}
+
+struct WtStartOutcome {
+    kind: i64, // 0 exited with code, 1 signaled
+    code: i64,
+}
+
+struct WtProject {
+    id: Str,
+    worktree: Str,
+    start_command: Option<Str>,
+}
+
+struct WtWorld {
+    cwd: Str,
+    dirs: Vec<Str>,
+    files: Vec<Str>,
+    rp_from: Vec<Str>,
+    rp_to: Vec<Str>,
+    backend: i64,
+    rows: Vec<WtRow>,
+    clock: i64,
+    in_txn: bool,
+    txn_snapshot: Vec<WtRow>,
+    txn_clock: i64,
+    sql_fails: Vec<WtSqlFail>,
+    exn: Str,
+    git_rules: Vec<WtGitRule>,
+    git_log: Vec<Str>,
+    strats: Vec<WtStrat>,
+    strat_log: Vec<Str>,
+    settings_scripts: Vec<WtSettingsScript>,
+    settings_log: Vec<Str>,
+    local: bool,
+    updated_log: Vec<Str>,
+    start_q: Vec<WtStartOutcome>,
+    start_pos: i64,
+    start_log: Vec<Str>,
+    slug_adj: Vec<i64>,
+    slug_noun: Vec<i64>,
+    slug_pos: i64,
+    proj_keys: Vec<Str>,
+    proj_ids: Vec<Str>,
+    proj_dirs: Vec<Str>,
+}
+
+fn wt_world_new() -> WtWorld {
+    return WtWorld {
+        cwd: wt_s("/"),
+        dirs: Vec::new(),
+        files: Vec::new(),
+        rp_from: Vec::new(),
+        rp_to: Vec::new(),
+        backend: 0,
+        rows: Vec::new(),
+        clock: 0,
+        in_txn: false,
+        txn_snapshot: Vec::new(),
+        txn_clock: 0,
+        sql_fails: Vec::new(),
+        exn: wt_s(""),
+        git_rules: Vec::new(),
+        git_log: Vec::new(),
+        strats: Vec::new(),
+        strat_log: Vec::new(),
+        settings_scripts: Vec::new(),
+        settings_log: Vec::new(),
+        local: true,
+        updated_log: Vec::new(),
+        start_q: Vec::new(),
+        start_pos: 0,
+        start_log: Vec::new(),
+        slug_adj: Vec::new(),
+        slug_noun: Vec::new(),
+        slug_pos: 0,
+        proj_keys: Vec::new(),
+        proj_ids: Vec::new(),
+        proj_dirs: Vec::new(),
+    };
+}
+
+fn wt_has_exn(w: &WtWorld) -> bool {
+    return w.exn.len > 0;
+}
+
+fn wt_raise(w: &WtWorld, e: Str) {
+    if w.exn.len == 0 { w.exn = e; };
+}
+
+// ---------- slug ----------
+
+fn wt_slug_adj_a(out: Vec<Str>) -> Vec<Str> {
+    out.push(wt_s("brave")); out.push(wt_s("calm")); out.push(wt_s("clever"));
+    out.push(wt_s("cosmic")); out.push(wt_s("crisp")); out.push(wt_s("curious"));
+    out.push(wt_s("eager")); out.push(wt_s("gentle")); out.push(wt_s("glowing"));
+    out.push(wt_s("happy")); out.push(wt_s("hidden")); out.push(wt_s("jolly"));
+    out.push(wt_s("kind")); out.push(wt_s("lucky")); out.push(wt_s("mighty"));
+    return out;
+}
+
+fn wt_slug_adj_b(out: Vec<Str>) -> Vec<Str> {
+    out.push(wt_s("misty")); out.push(wt_s("neon")); out.push(wt_s("nimble"));
+    out.push(wt_s("playful")); out.push(wt_s("proud")); out.push(wt_s("quick"));
+    out.push(wt_s("quiet")); out.push(wt_s("shiny")); out.push(wt_s("silent"));
+    out.push(wt_s("stellar")); out.push(wt_s("sunny")); out.push(wt_s("swift"));
+    out.push(wt_s("tidy")); out.push(wt_s("witty"));
+    return out;
+}
+
+fn wt_slug_noun_a(out: Vec<Str>) -> Vec<Str> {
+    out.push(wt_s("cabin")); out.push(wt_s("cactus")); out.push(wt_s("canyon"));
+    out.push(wt_s("circuit")); out.push(wt_s("comet")); out.push(wt_s("eagle"));
+    out.push(wt_s("engine")); out.push(wt_s("falcon")); out.push(wt_s("forest"));
+    out.push(wt_s("garden")); out.push(wt_s("harbor")); out.push(wt_s("island"));
+    out.push(wt_s("knight")); out.push(wt_s("lagoon")); out.push(wt_s("meadow"));
+    out.push(wt_s("moon"));
+    return out;
+}
+
+fn wt_slug_noun_b(out: Vec<Str>) -> Vec<Str> {
+    out.push(wt_s("mountain")); out.push(wt_s("nebula")); out.push(wt_s("orchid"));
+    out.push(wt_s("otter")); out.push(wt_s("panda")); out.push(wt_s("pixel"));
+    out.push(wt_s("planet")); out.push(wt_s("river")); out.push(wt_s("rocket"));
+    out.push(wt_s("sailor")); out.push(wt_s("squid")); out.push(wt_s("star"));
+    out.push(wt_s("tiger")); out.push(wt_s("wizard")); out.push(wt_s("wolf"));
+    return out;
+}
+
+fn wt_slug_list(which: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if which == 0 {
+        out = wt_slug_adj_a(out);
+        out = wt_slug_adj_b(out);
+    } else {
+        out = wt_slug_noun_a(out);
+        out = wt_slug_noun_b(out);
+    };
+    return out;
+}
+
+// slug_create: Random.int injected as an index queue (TODO G220).
+fn wt_slug_create(w: &WtWorld) -> Str {
+    let adjs: Vec<Str> = wt_slug_list(0);
+    let nouns: Vec<Str> = wt_slug_list(1);
+    let ai: i64 = 0;
+    let ni: i64 = 0;
+    if len(w.slug_adj) > 0 { ai = w.slug_adj[w.slug_pos % len(w.slug_adj)]; };
+    if len(w.slug_noun) > 0 { ni = w.slug_noun[w.slug_pos % len(w.slug_noun)]; };
+    w.slug_pos = w.slug_pos + 1;
+    return wt_cat3(adjs[ai], wt_s("-"), nouns[ni]);
+}
+
+fn wt_slugify(input: Str) -> Str {
+    let lowered: Str = wt_lowercase(wt_trim(input));
+    let out: Vec<u8> = Vec::new();
+    let dash: bool = true;
+    let i: u64 = 0;
+    while i < lowered.len {
+        let b: i64 = str_byte(lowered, i);
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            out.push(b as u8);
+            dash = false;
+        } else if !dash {
+            out.push(45);
+            dash = true;
+        };
+        i = i + 1;
+    }
+    let result: Str = str_from_vec(out);
+    if result.len > 0 && str_byte(result, result.len - 1) == 45 {
+        return str_sub(result, 0, result.len - 1);
+    };
+    return result;
+}
+
+fn wt_worktree_name_of_input(w: &WtWorld, value: Str) -> Str {
+    let slug: Str = wt_slugify(value);
+    if slug.len == 0 { return wt_slug_create(w); };
+    return slug;
+}
+
+// ---------- filesystem helpers (scripted facts, TODO G222) ----------
+
+fn wt_rp_index(w: &WtWorld, path: Str) -> i64 {
+    return wt_strs_index(&w.rp_from, path);
+}
+
+fn wt_raw_exists(w: &WtWorld, path: Str) -> bool {
+    if str_equal(path, wt_s("/")) { return true; };
+    if wt_strs_contains(&w.dirs, path) { return true; };
+    if wt_strs_contains(&w.files, path) { return true; };
+    if wt_rp_index(w, path) >= 0 { return true; };
+    return false;
+}
+
+fn wt_absolutize(w: &WtWorld, path: Str) -> Str {
+    if wt_is_absolute(path) { return path; };
+    return filename_concat(w.cwd, path);
+}
+
+// Lexical absolute form (no symlink following): absolutize
+// against cwd, then fold "." / ".." segments.
+fn wt_abs_lexical(w: &WtWorld, path: Str) -> Str {
+    let n: Str = wt_normalize_path(wt_absolutize(w, path));
+    if n.len == 0 { return wt_s("/"); };
+    return n;
+}
+
+struct WtWalk {
+    ok: bool,
+    resolved: Str,
+}
+
+// Path walk mirroring kernel resolution: relative paths
+// start at cwd, "." / ".." fold, intermediate symlinks are
+// followed by splicing their targets, every prefix must
+// exist. follow_final=false is the lstat view (a final
+// symlink exists as itself); true is realpath/stat.
+fn wt_walk(w: &WtWorld, path: Str, follow_final: bool) -> WtWalk {
+    let trailing_slash: bool = path.len > 1 && str_byte(path, path.len - 1) == 47;
+    let segs: Vec<Str> = str_split_on_char(47, wt_absolutize(w, path));
+    let resolved: Str = wt_s("");
+    let i: i64 = 0;
+    let restarts: i64 = 0;
+    let walking: bool = true;
+    while walking {
+        // skip empty and "." segments
+        while i < len(segs) && (segs[i].len == 0 || str_equal(segs[i], wt_s("."))) {
+            i = i + 1;
+        }
+        if i >= len(segs) {
+            walking = false;
+        } else if str_equal(segs[i], wt_s("..")) {
+            let idx: i64 = wt_rindex_slash(resolved);
+            if idx >= 0 { resolved = str_sub(resolved, 0, idx as u64); } else { resolved = wt_s(""); };
+            i = i + 1;
+        } else {
+            let cand: Str = wt_cat3(resolved, wt_s("/"), segs[i]);
+            let is_final: bool = true;
+            let j: i64 = i + 1;
+            while j < len(segs) {
+                if segs[j].len > 0 && !str_equal(segs[j], wt_s(".")) { is_final = false; };
+                j = j + 1;
+            }
+            let ri: i64 = wt_rp_index(w, cand);
+            if ri >= 0 && (follow_final || !is_final) {
+                restarts = restarts + 1;
+                if restarts > 40 { return WtWalk { ok: false, resolved: wt_s("") }; };
+                let target_segs: Vec<Str> = str_split_on_char(47, wt_absolutize(w, w.rp_to[ri]));
+                let merged: Vec<Str> = Vec::new();
+                let a: i64 = 0;
+                while a < len(target_segs) {
+                    merged.push(target_segs[a]);
+                    a = a + 1;
+                }
+                let b: i64 = i + 1;
+                while b < len(segs) {
+                    merged.push(segs[b]);
+                    b = b + 1;
+                }
+                segs = merged;
+                resolved = wt_s("");
+                i = 0;
+            } else if wt_raw_exists(w, cand) {
+                resolved = cand;
+                i = i + 1;
+            } else {
+                return WtWalk { ok: false, resolved: wt_s("") };
+            };
+        };
+    }
+    let out: Str = resolved;
+    if out.len == 0 { out = wt_s("/"); };
+    if trailing_slash && !wt_strs_contains(&w.dirs, out) && !str_equal(out, wt_s("/")) {
+        return WtWalk { ok: false, resolved: wt_s("") };
+    };
+    return WtWalk { ok: true, resolved: out };
+}
+
+// exists: lstat view (a broken symlink exists).
+fn wt_exists(w: &WtWorld, path: Str) -> bool {
+    return wt_walk(w, path, false).ok;
+}
+
+// is_dir: stat view (symlinks followed).
+fn wt_is_dir(w: &WtWorld, path: Str) -> bool {
+    let walk: WtWalk = wt_walk(w, path, true);
+    if !walk.ok { return false; };
+    if str_equal(walk.resolved, wt_s("/")) { return true; };
+    return wt_strs_contains(&w.dirs, walk.resolved);
+}
+
+fn wt_realpath(w: &WtWorld, path: Str) -> Option<Str> {
+    let walk: WtWalk = wt_walk(w, path, true);
+    if walk.ok { return Some(walk.resolved); };
+    return None;
+}
+
+fn wt_canonical(w: &WtWorld, input: Str) -> WtResStr {
+    let resolved: Str = input;
+    match wt_realpath(w, input) {
+        Some(r) => { resolved = r; },
+        _ => { }
+    };
+    if wt_is_dir(w, resolved) { return wt_res_str_ok(resolved); };
+    return wt_res_str_err(wt_err_directory_unavailable(input));
+}
+
+fn wt_fs_add_dir(w: &WtWorld, path: Str) {
+    if !wt_strs_contains(&w.dirs, path) { w.dirs.push(path); };
+}
+
+fn wt_fs_add_file(w: &WtWorld, path: Str) {
+    if !wt_strs_contains(&w.files, path) { w.files.push(path); };
+}
+
+fn wt_fs_remove_path(w: &WtWorld, path: Str) {
+    let nd: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.dirs) {
+        if !str_equal(w.dirs[i], path) { nd.push(w.dirs[i]); };
+        i = i + 1;
+    }
+    w.dirs = nd;
+    let nf: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(w.files) {
+        if !str_equal(w.files[j], path) { nf.push(w.files[j]); };
+        j = j + 1;
+    }
+    w.files = nf;
+    let ri: i64 = wt_rp_index(w, path);
+    if ri >= 0 {
+        let nf2: Vec<Str> = Vec::new();
+        let nt2: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(w.rp_from) {
+            if k != ri { nf2.push(w.rp_from[k]); nt2.push(w.rp_to[k]); };
+            k = k + 1;
+        }
+        w.rp_from = nf2;
+        w.rp_to = nt2;
+    };
+}
+
+fn wt_mkdir_p(w: &WtWorld, path: Str) {
+    // Ancestor chain, deepest first (the OCaml recursion).
+    let chain: Vec<Str> = Vec::new();
+    let p: Str = path;
+    let done: bool = false;
+    while !done {
+        if p.len == 0 || str_equal(p, wt_s("/")) || wt_is_dir(w, p) {
+            done = true;
+        } else {
+            chain.push(p);
+            let parent: Str = filename_dirname(p);
+            if str_equal(parent, p) { done = true; } else { p = parent; };
+        };
+    }
+    // Create shallow to deep. An existing file swallows EEXIST
+    // at its own level; a child under it raises ENOTDIR.
+    let blocked: bool = false;
+    let i: i64 = len(chain) - 1;
+    while i >= 0 {
+        let cur: Str = chain[i];
+        if wt_is_dir(w, cur) {
+            // already a directory: no mkdir issued
+        } else if wt_exists(w, cur) {
+            blocked = true;
+        } else if blocked {
+            wt_raise(w, wt_cat3(wt_s("Unix_error:ENOTDIR:mkdir:"), cur, wt_s("")));
+            return;
+        } else {
+            wt_fs_add_dir(w, wt_abs_lexical(w, cur));
+        };
+        i = i - 1;
+    }
+}
+
+fn wt_has_prefix(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn wt_remove_recursive(w: &WtWorld, path_in: Str) {
+    let path: Str = wt_abs_lexical(w, path_in);
+    if !wt_exists(w, path) { return; };
+    // lstat: a symlink (rp entry) is unlinked, never followed.
+    if wt_rp_index(w, path) >= 0 {
+        wt_fs_remove_path(w, path);
+        return;
+    };
+    if wt_strs_contains(&w.dirs, path) {
+        let prefix: Str = wt_cat2(path, wt_s("/"));
+        let victims: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(w.dirs) {
+            if wt_has_prefix(w.dirs[i], prefix) { victims.push(w.dirs[i]); };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(w.files) {
+            if wt_has_prefix(w.files[j], prefix) { victims.push(w.files[j]); };
+            j = j + 1;
+        }
+        let k: i64 = 0;
+        while k < len(victims) {
+            wt_fs_remove_path(w, victims[k]);
+            k = k + 1;
+        }
+        wt_fs_remove_path(w, path);
+        return;
+    };
+    wt_fs_remove_path(w, path);
+}
+
+// ---------- stored rows ----------
+
+fn wt_row_cmp(a: WtRow, b: WtRow) -> i64 {
+    // desc(time_created), asc(directory)
+    if b.time_created > a.time_created { return 1; };
+    if b.time_created < a.time_created { return 0 - 1; };
+    return wt_str_compare(a.directory, b.directory);
+}
+
+fn wt_sort_rows(v: Vec<WtRow>) -> Vec<WtRow> {
+    let i: i64 = 1;
+    while i < len(v) {
+        let x: WtRow = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && wt_row_cmp(v[j], x) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = x;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn wt_rows_find(w: &WtWorld, project_id: Str, directory: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.rows) {
+        if str_equal(w.rows[i].project_id, project_id) && str_equal(w.rows[i].directory, directory) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn wt_rows_list(w: &WtWorld, project_id: Str) -> Vec<WtDirEntry> {
+    let mine: Vec<WtRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.rows) {
+        if str_equal(w.rows[i].project_id, project_id) { mine.push(w.rows[i]); };
+        i = i + 1;
+    }
+    let sorted: Vec<WtRow> = wt_sort_rows(mine);
+    let out: Vec<WtDirEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(sorted) {
+        out.push(WtDirEntry { directory: sorted[j].directory, strategy: sorted[j].strategy });
+        j = j + 1;
+    }
+    return out;
+}
+
+fn wt_rows_create(w: &WtWorld, project_id: Str, directory: Str, strategy: Option<Str>, replace: bool) -> bool {
+    let idx: i64 = wt_rows_find(w, project_id, directory);
+    if idx < 0 {
+        w.clock = w.clock + 1;
+        // Memory backend conses onto the head; list sorts, so
+        // storage order is unobservable. Append instead.
+        w.rows.push(WtRow { project_id: project_id, directory: directory, strategy: strategy, time_created: w.clock });
+        return true;
+    };
+    let existing: WtRow = w.rows[idx];
+    let allowed: bool = replace;
+    if !allowed {
+        match strategy {
+            Some(_) => {
+                match existing.strategy {
+                    Some(_) => { },
+                    _ => { allowed = true; }
+                };
+            },
+            _ => { }
+        };
+    };
+    if !allowed { return false; };
+    let updated: WtRow = WtRow { project_id: existing.project_id, directory: existing.directory, strategy: strategy, time_created: existing.time_created };
+    w.rows[idx] = updated;
+    return true;
+}
+
+fn wt_rows_remove(w: &WtWorld, project_id: Str, directory: Str) -> bool {
+    let idx: i64 = wt_rows_find(w, project_id, directory);
+    if idx < 0 { return false; };
+    let out: Vec<WtRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.rows) {
+        if i != idx { out.push(w.rows[i]); };
+        i = i + 1;
+    }
+    w.rows = out;
+    return true;
+}
+
+// Sqlite_store.worktree_absolute (TODO G223).
+fn wt_sqlite_absolute(w: &WtWorld, directory: Str) -> bool {
+    let windows_drive: bool = directory.len >= 3
+        && ((str_byte(directory, 0) >= 97 && str_byte(directory, 0) <= 122)
+            || (str_byte(directory, 0) >= 65 && str_byte(directory, 0) <= 90))
+        && str_byte(directory, 1) == 58
+        && str_byte(directory, 2) == 47;
+    if (directory.len > 0 && str_byte(directory, 0) == 47) || windows_drive {
+        return true;
+    };
+    wt_raise(w, wt_cat2(wt_s("Failure:Path is not absolute: "), directory));
+    return false;
+}
+
+fn wt_sqlite_fail(w: &WtWorld, op: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(w.sql_fails) {
+        if str_equal(w.sql_fails[i].op, op) {
+            if w.sql_fails[i].skip > 0 {
+                let entry: WtSqlFail = w.sql_fails[i];
+                entry.skip = entry.skip - 1;
+                w.sql_fails[i] = entry;
+                return false;
+            };
+            let msg: Str = w.sql_fails[i].msg;
+            let out: Vec<WtSqlFail> = Vec::new();
+            let j: i64 = 0;
+            while j < len(w.sql_fails) {
+                if j != i { out.push(w.sql_fails[j]); };
+                j = j + 1;
+            }
+            w.sql_fails = out;
+            wt_raise(w, wt_cat2(wt_s("Failure:"), msg));
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn wt_store_list(w: &WtWorld, project_id: Str) -> Vec<WtDirEntry> {
+    if w.backend == 1 {
+        if wt_sqlite_fail(w, wt_s("list")) { return Vec::new(); };
+    };
+    return wt_rows_list(w, project_id);
+}
+
+fn wt_store_find(w: &WtWorld, project_id: Str, directory: Str) -> Option<WtDirEntry> {
+    if w.backend == 1 {
+        if !wt_sqlite_absolute(w, directory) { return None; };
+        if wt_sqlite_fail(w, wt_s("find")) { return None; };
+    };
+    let idx: i64 = wt_rows_find(w, project_id, directory);
+    if idx < 0 { return None; };
+    return Some(WtDirEntry { directory: w.rows[idx].directory, strategy: w.rows[idx].strategy });
+}
+
+fn wt_store_create_row(w: &WtWorld, project_id: Str, directory: Str, strategy: Option<Str>, replace: bool) -> bool {
+    if w.backend == 1 {
+        if !wt_sqlite_absolute(w, directory) { return false; };
+        if wt_sqlite_fail(w, wt_s("create")) { return false; };
+    };
+    return wt_rows_create(w, project_id, directory, strategy, replace);
+}
+
+fn wt_store_remove_row(w: &WtWorld, project_id: Str, directory: Str) -> bool {
+    if w.backend == 1 {
+        if !wt_sqlite_absolute(w, directory) { return false; };
+        if wt_sqlite_fail(w, wt_s("remove")) { return false; };
+    };
+    return wt_rows_remove(w, project_id, directory);
+}
+
+fn wt_clone_rows(rows: &Vec<WtRow>) -> Vec<WtRow> {
+    let out: Vec<WtRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        out.push(rows[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// store_transaction: sqlite BEGIN/COMMIT with ROLLBACK on
+// raise; a nested call joins the open transaction. The
+// memory backend has nothing to roll back.
+fn wt_txn_begin(w: &WtWorld) {
+    if w.backend == 1 && !w.in_txn {
+        if wt_sqlite_fail(w, wt_s("transaction")) { return; };
+        w.txn_snapshot = wt_clone_rows(&w.rows);
+        w.txn_clock = w.clock;
+        w.in_txn = true;
+    };
+}
+
+fn wt_txn_commit(w: &WtWorld) {
+    if w.backend == 1 && w.in_txn {
+        w.in_txn = false;
+    };
+}
+
+fn wt_txn_rollback(w: &WtWorld) {
+    if w.backend == 1 && w.in_txn {
+        w.rows = wt_clone_rows(&w.txn_snapshot);
+        w.clock = w.txn_clock;
+        w.in_txn = false;
+    };
+}
+
+// Scripted transaction bodies for the differential (the
+// closure surface of store_transaction; TODO G224):
+//   0: create row, return
+//   1: create row, raise Failure "scripted boom"
+//   2: raise immediately
+//   3: create A, nested transaction creates B then raises
+fn wt_store_transaction_scripted(w: &WtWorld, kind: i64, project_id: Str, dir_a: Str, dir_b: Str) {
+    wt_txn_begin(w);
+    if wt_has_exn(w) { return; };
+    if kind == 0 {
+        let ignored: bool = wt_store_create_row(w, project_id, dir_a, Some(wt_s("s1")), true);
+        if wt_has_exn(w) { wt_txn_rollback(w); return; };
+        wt_txn_commit(w);
+        return;
+    };
+    if kind == 1 {
+        let ignored: bool = wt_store_create_row(w, project_id, dir_a, Some(wt_s("s1")), true);
+        if wt_has_exn(w) { wt_txn_rollback(w); return; };
+        wt_raise(w, wt_s("Failure:scripted boom"));
+        wt_txn_rollback(w);
+        return;
+    };
+    if kind == 2 {
+        wt_raise(w, wt_s("Failure:scripted boom"));
+        wt_txn_rollback(w);
+        return;
+    };
+    // kind == 3: nested transaction joins the outer one.
+    let ignored_a: bool = wt_store_create_row(w, project_id, dir_a, Some(wt_s("s1")), true);
+    if wt_has_exn(w) { wt_txn_rollback(w); return; };
+    wt_txn_begin(w);
+    let ignored_b: bool = wt_store_create_row(w, project_id, dir_b, Some(wt_s("s1")), true);
+    if wt_has_exn(w) { wt_txn_rollback(w); return; };
+    wt_raise(w, wt_s("Failure:scripted boom"));
+    wt_txn_rollback(w);
+}
+
+// ---------- strategies / settings ----------
+
+fn wt_settings_add(settings: WtSettings, strat_id: Str) -> WtSettings {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(settings.strat_ids) {
+        if !str_equal(settings.strat_ids[i], strat_id) { ids.push(settings.strat_ids[i]); };
+        i = i + 1;
+    }
+    ids.push(strat_id);
+    return WtSettings { directory: settings.directory, strat_ids: ids, selected: strat_id };
+}
+
+fn wt_settings_configure(settings: WtSettings, directory: Str) -> WtSettings {
+    return WtSettings { directory: directory, strat_ids: settings.strat_ids, selected: settings.selected };
+}
+
+fn wt_settings_get(settings: WtSettings, id: Str) -> Option<Str> {
+    if wt_strs_contains(&settings.strat_ids, id) { return Some(id); };
+    return None;
+}
+
+fn wt_default_directory(data_dir: Str, project_id: Str) -> Str {
+    let prefix: Str = project_id;
+    if project_id.len > 6 { prefix = str_sub(project_id, 0, 6); };
+    return filename_concat(filename_concat(data_dir, wt_s("worktree")), prefix);
+}
+
+fn wt_default_settings(data_dir: Str, project_id: Str) -> WtSettings {
+    let ids: Vec<Str> = Vec::new();
+    ids.push(wt_s("git"));
+    return WtSettings { directory: wt_default_directory(data_dir, project_id), strat_ids: ids, selected: wt_s("git") };
+}
+
+struct WtResStrategy {
+    ok: bool,
+    id: Str,
+    err: WtError,
+}
+
+fn wt_get_strategy(settings: WtSettings, id: Str) -> WtResStrategy {
+    return match wt_settings_get(settings, id) {
+        Some(found) => { WtResStrategy { ok: true, id: found, err: wt_err_none() } },
+        _ => { WtResStrategy { ok: false, id: wt_s(""), err: wt_err_strategy_unavailable(id) } }
+    };
+}
+
+fn wt_operation_error(strategy: Str, operation: Str, e: WtError) -> WtError {
+    if e.kind == 7 || e.kind == 3 || e.kind == 6 { return e; };
+    return wt_err_operation(
+        wt_cat4(wt_s("Worktree strategy "), strategy, wt_s(" failed to "), wt_cat3(operation, wt_s(": "), wt_error_message(e))),
+        0 - 1);
+}
+
+// ---------- git strategy (scripted subprocess, TODO G221) ----------
+
+fn wt_git_run(w: &WtWorld, cwd: Str, args: Vec<Str>) -> WtGitRes {
+    let key: Str = wt_cat3(cwd, wt_s("|"), wt_strs_join(&args, wt_s(" ")));
+    w.git_log.push(key);
+    let i: i64 = 0;
+    while i < len(w.git_rules) {
+        if str_equal(w.git_rules[i].key, key) {
+            let rule: WtGitRule = w.git_rules[i];
+            if rule.mkdir_path.len > 0 { wt_mkdir_p(w, rule.mkdir_path); };
+            if rule.rmdir_path.len > 0 { wt_remove_recursive(w, rule.rmdir_path); };
+            return WtGitRes { code: rule.code, stdout: rule.stdout, stderr: rule.stderr };
+        };
+        i = i + 1;
+    }
+    return WtGitRes { code: 1, stdout: wt_s(""), stderr: wt_s("fatal: not a git repository\n") };
+}
+
+fn wt_git_worktree_error(operation: i64, directory: Option<Str>, stdout: Str, stderr: Str) -> WtError {
+    let se: Str = wt_trim(stderr);
+    let so: Str = wt_trim(stdout);
+    let message: Str = wt_s("Git failed");
+    if se.len > 0 { message = se; } else if so.len > 0 { message = so; };
+    let lower: Str = wt_lowercase(message);
+    let force: bool = operation == 1
+        && (wt_contains_sub(lower, wt_s("contains modified or untracked files"))
+            || wt_contains_sub(lower, wt_s("is dirty")));
+    return wt_err_git(operation, directory, message, force);
+}
+
+struct WtDiscover {
+    found: bool,
+    top: Str,
+    common: Str,
+}
+
+fn wt_git_discover(w: &WtWorld, directory: Str) -> WtDiscover {
+    let args: Vec<Str> = Vec::new();
+    args.push(wt_s("rev-parse"));
+    args.push(wt_s("--show-toplevel"));
+    args.push(wt_s("--git-common-dir"));
+    let res: WtGitRes = wt_git_run(w, directory, args);
+    if res.code != 0 { return WtDiscover { found: false, top: wt_s(""), common: wt_s("") }; };
+    let lines: Vec<Str> = str_split_on_char(10, wt_trim(res.stdout));
+    if len(lines) < 2 { return WtDiscover { found: false, top: wt_s(""), common: wt_s("") }; };
+    let top: Str = wt_trim(lines[0]);
+    let common0: Str = lines[1];
+    let common: Str = common0;
+    if !wt_is_absolute(common0) { common = filename_concat(directory, common0); };
+    return WtDiscover { found: true, top: top, common: common };
+}
+
+fn wt_git_strategy_create(w: &WtWorld, source_directory: Str, directory: Str, branch: Option<Str>) -> WtResInfo {
+    let disc: WtDiscover = wt_git_discover(w, source_directory);
+    if !disc.found { return wt_res_info_err(wt_err_directory_unavailable(source_directory)); };
+    let refname: Str = wt_s("HEAD");
+    match branch {
+        Some(b) => { refname = b; },
+        _ => { }
+    };
+    let args: Vec<Str> = Vec::new();
+    args.push(wt_s("worktree")); args.push(wt_s("add")); args.push(wt_s("--detach"));
+    args.push(wt_s("--")); args.push(directory); args.push(refname);
+    let res: WtGitRes = wt_git_run(w, disc.top, args);
+    if res.code != 0 {
+        return wt_res_info_err(wt_git_worktree_error(0, Some(directory), res.stdout, res.stderr));
+    };
+    let disc2: WtDiscover = wt_git_discover(w, directory);
+    if !disc2.found {
+        return wt_res_info_err(wt_err_git(0, Some(directory), wt_s("Created worktree could not be opened"), false));
+    };
+    let canon: WtResStr = wt_canonical(w, directory);
+    if !canon.ok { return wt_res_info_err(canon.err); };
+    return wt_res_info_ok(canon.value);
+}
+
+fn wt_git_strategy_remove(w: &WtWorld, directory: Str, force: bool) -> WtResUnit {
+    let disc: WtDiscover = wt_git_discover(w, directory);
+    if !disc.found { return wt_res_unit_err(wt_err_directory_unavailable(directory)); };
+    let args: Vec<Str> = Vec::new();
+    args.push(wt_s("worktree")); args.push(wt_s("remove"));
+    if force { args.push(wt_s("--force")); };
+    args.push(directory);
+    let res: WtGitRes = wt_git_run(w, disc.common, args);
+    if res.code == 0 { return wt_res_unit_ok(); };
+    return wt_res_unit_err(wt_git_worktree_error(1, Some(directory), res.stdout, res.stderr));
+}
+
+fn wt_git_strategy_list(w: &WtWorld, directory: Str) -> WtResEntries {
+    let disc: WtDiscover = wt_git_discover(w, directory);
+    if !disc.found { return WtResEntries { ok: false, entries: Vec::new(), err: wt_err_directory_unavailable(directory) }; };
+    let args: Vec<Str> = Vec::new();
+    args.push(wt_s("worktree")); args.push(wt_s("list")); args.push(wt_s("--porcelain"));
+    let res: WtGitRes = wt_git_run(w, disc.top, args);
+    if res.code != 0 {
+        return WtResEntries { ok: false, entries: Vec::new(), err: wt_git_worktree_error(2, None, res.stdout, res.stderr) };
+    };
+    let lines: Vec<Str> = str_split_on_char(10, res.stdout);
+    let paths: Vec<Str> = Vec::new();
+    let kinds: Vec<i64> = Vec::new();
+    let index: i64 = 0;
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if line.len > 9 && str_equal(str_sub(line, 0, 9), wt_s("worktree ")) {
+            let path0: Str = wt_trim(str_sub(line, 9, line.len - 9));
+            let path: Str = path0;
+            if !wt_is_absolute(path0) { path = filename_concat(disc.top, path0); };
+            paths.push(path);
+            if index == 0 { kinds.push(0); } else { kinds.push(1); };
+            index = index + 1;
+        };
+        i = i + 1;
+    }
+    let out: Vec<WtListEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(paths) {
+        let canon: WtResStr = wt_canonical(w, paths[j]);
+        if canon.ok { out.push(WtListEntry { directory: canon.value, kind: kinds[j] }); };
+        j = j + 1;
+    }
+    return WtResEntries { ok: true, entries: out, err: wt_err_none() };
+}
+
+struct WtResEntries {
+    ok: bool,
+    entries: Vec<WtListEntry>,
+    err: WtError,
+}
+
+// Scripted strategy dispatch (TODO G224). The "git" id runs
+// the ported git strategy; other ids pop scripted outcomes.
+fn wt_strat_index(w: &WtWorld, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.strats) {
+        if str_equal(w.strats[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn wt_opt_show(o: Option<Str>) -> Str {
+    return match o {
+        Some(v) => { wt_cat2(wt_s("some:"), v) },
+        _ => { wt_s("none") }
+    };
+}
+
+fn wt_strategy_create(w: &WtWorld, id: Str, source_directory: Str, directory: Str, branch: Option<Str>) -> WtResInfo {
+    if str_equal(id, wt_s("git")) {
+        return wt_git_strategy_create(w, source_directory, directory, branch);
+    };
+    w.strat_log.push(wt_cat4(wt_s("create "), id, wt_s(" src="), wt_cat4(source_directory, wt_s(" dir="), directory, wt_cat2(wt_s(" branch="), wt_opt_show(branch)))));
+    let idx: i64 = wt_strat_index(w, id);
+    if idx < 0 || w.strats[idx].create_pos >= len(w.strats[idx].create_q) {
+        return wt_res_info_err(wt_err_operation(wt_s("unscripted strategy call"), 0 - 1));
+    };
+    let outcome: WtCreateOutcome = w.strats[idx].create_q[w.strats[idx].create_pos];
+    let st: WtStrat = w.strats[idx];
+    st.create_pos = st.create_pos + 1;
+    w.strats[idx] = st;
+    if outcome.ok {
+        if outcome.mkdir { wt_mkdir_p(w, outcome.dir); };
+        return wt_res_info_ok(outcome.dir);
+    };
+    return wt_res_info_err(outcome.err);
+}
+
+fn wt_strategy_remove(w: &WtWorld, id: Str, directory: Str, force: bool) -> WtResUnit {
+    if str_equal(id, wt_s("git")) {
+        return wt_git_strategy_remove(w, directory, force);
+    };
+    let f: Str = wt_s("false");
+    if force { f = wt_s("true"); };
+    w.strat_log.push(wt_cat4(wt_s("remove "), id, wt_s(" dir="), wt_cat3(directory, wt_s(" force="), f)));
+    let idx: i64 = wt_strat_index(w, id);
+    if idx < 0 || w.strats[idx].remove_pos >= len(w.strats[idx].remove_q) {
+        return wt_res_unit_err(wt_err_operation(wt_s("unscripted strategy call"), 0 - 1));
+    };
+    let outcome: WtUnitOutcome = w.strats[idx].remove_q[w.strats[idx].remove_pos];
+    let st: WtStrat = w.strats[idx];
+    st.remove_pos = st.remove_pos + 1;
+    w.strats[idx] = st;
+    if outcome.ok { return wt_res_unit_ok(); };
+    return wt_res_unit_err(outcome.err);
+}
+
+fn wt_strategy_list(w: &WtWorld, id: Str, directory: Str) -> WtResEntries {
+    if str_equal(id, wt_s("git")) {
+        return wt_git_strategy_list(w, directory);
+    };
+    w.strat_log.push(wt_cat3(wt_s("list "), id, wt_cat2(wt_s(" dir="), directory)));
+    let idx: i64 = wt_strat_index(w, id);
+    if idx < 0 || w.strats[idx].list_pos >= len(w.strats[idx].list_q) {
+        return WtResEntries { ok: false, entries: Vec::new(), err: wt_err_operation(wt_s("unscripted strategy call"), 0 - 1) };
+    };
+    let outcome: WtListOutcome = w.strats[idx].list_q[w.strats[idx].list_pos];
+    let st: WtStrat = w.strats[idx];
+    st.list_pos = st.list_pos + 1;
+    w.strats[idx] = st;
+    return WtResEntries { ok: outcome.ok, entries: outcome.entries, err: outcome.err };
+}
+
+fn wt_load_settings(w: &WtWorld, worktree: Str) -> WtResSettings {
+    w.settings_log.push(worktree);
+    let i: i64 = 0;
+    while i < len(w.settings_scripts) {
+        if str_equal(w.settings_scripts[i].key, worktree) {
+            return w.settings_scripts[i].res;
+        };
+        i = i + 1;
+    }
+    return WtResSettings {
+        ok: false,
+        settings: WtSettings { directory: wt_s(""), strat_ids: Vec::new(), selected: wt_s("") },
+        err: wt_err_operation(wt_s("unscripted load_settings"), 0 - 1),
+    };
+}
+
+fn wt_changed(w: &WtWorld, project_id: Str, update: bool) {
+    if update { w.updated_log.push(project_id); };
+}
+
+// ---------- service ----------
+
+fn wt_unavailable() -> WtError {
+    return wt_err_operation(wt_s("Worktrees require a local environment"), 0 - 1);
+}
+
+fn wt_service_list(w: &WtWorld, project: WtProject) -> Vec<WtDirEntry> {
+    return wt_store_list(w, project.id);
+}
+
+fn wt_source(w: &WtWorld, project_id: Str, source_directory: Str) -> WtResStr {
+    let canon: WtResStr = wt_canonical(w, source_directory);
+    if !canon.ok { return canon; };
+    let found: Option<WtDirEntry> = wt_store_find(w, project_id, canon.value);
+    if wt_has_exn(w) { return wt_res_str_err(wt_err_none()); };
+    return match found {
+        Some(_) => { wt_res_str_ok(canon.value) },
+        _ => { wt_res_str_err(wt_err_source_not_found(project_id, Some(canon.value))) }
+    };
+}
+
+// Start command: scripted exit/signal outcome; the command,
+// cwd and OPENCODE_WORKTREE_* env values are logged
+// (TODO G224). The oracle execs real bash.
+fn wt_run_start_command(w: &WtWorld, command: Str, cwd: Str, source_directory: Str, directory: Str) -> WtResUnit {
+    w.start_log.push(wt_cat4(wt_s("cmd="), command, wt_s(" cwd="), wt_cat4(cwd, wt_s(" base="), source_directory, wt_cat2(wt_s(" path="), directory))));
+    if w.start_pos >= len(w.start_q) {
+        return wt_res_unit_err(wt_err_operation(wt_s("Worktree start command failed"), 0 - 1));
+    };
+    let outcome: WtStartOutcome = w.start_q[w.start_pos];
+    w.start_pos = w.start_pos + 1;
+    if outcome.kind == 0 {
+        if outcome.code == 0 { return wt_res_unit_ok(); };
+        return wt_res_unit_err(wt_err_operation(
+            wt_cat2(wt_s("Worktree start command failed with exit code "), wt_i64_str(outcome.code)), 0 - 1));
+    };
+    return wt_res_unit_err(wt_err_operation(wt_s("Worktree start command failed"), 0 - 1));
+}
+
+fn wt_create(w: &WtWorld, project: WtProject, input: WtCreateInput) -> WtResInfo {
+    if !w.local { return wt_res_info_err(wt_unavailable()); };
+    let loaded: WtResSettings = wt_load_settings(w, project.worktree);
+    if !loaded.ok { return wt_res_info_err(loaded.err); };
+    let settings: WtSettings = loaded.settings;
+    let sel: WtResStrategy = wt_get_strategy(settings, settings.selected);
+    if !sel.ok { return wt_res_info_err(sel.err); };
+    let directory: Str = settings.directory;
+    match input.directory {
+        Some(d) => { directory = d; },
+        _ => { }
+    };
+    let from0: Str = project.worktree;
+    match input.from_dir {
+        Some(f) => { from0 = f; },
+        _ => { }
+    };
+    let src: WtResStr = wt_source(w, project.id, from0);
+    if wt_has_exn(w) { return wt_res_info_err(wt_err_none()); };
+    if !src.ok { return wt_res_info_err(src.err); };
+    let source_directory: Str = src.value;
+    wt_mkdir_p(w, directory);
+    if wt_has_exn(w) { return wt_res_info_err(wt_err_none()); };
+    // Option.value ~default:(slug_create ()) evaluates the
+    // slug eagerly even when a name is supplied.
+    let generated: Str = wt_slug_create(w);
+    let name: Str = generated;
+    match input.name {
+        Some(n) => { name = n; },
+        _ => { }
+    };
+    let picked: Str = wt_s("");
+    let pick_err: WtError = wt_err_none();
+    let pick_ok: bool = false;
+    let suffix: i64 = 1;
+    let picking: bool = true;
+    while picking {
+        let cand_name: Str = name;
+        if suffix != 1 { cand_name = wt_cat3(name, wt_s("-"), wt_i64_str(suffix)); };
+        let candidate: Str = filename_concat(directory, cand_name);
+        if !wt_exists(w, candidate) {
+            picked = candidate;
+            pick_ok = true;
+            picking = false;
+        } else if suffix + 1 > 10 {
+            pick_err = wt_err_destination_exists(candidate);
+            picking = false;
+        } else {
+            suffix = suffix + 1;
+        };
+    }
+    if !pick_ok { return wt_res_info_err(pick_err); };
+    let created: WtResInfo = wt_strategy_create(w, sel.id, source_directory, picked, input.branch);
+    if wt_has_exn(w) { return wt_res_info_err(wt_err_none()); };
+    if !created.ok {
+        return wt_res_info_err(wt_operation_error(sel.id, wt_s("create"), created.err));
+    };
+    let canon: WtResStr = wt_canonical(w, created.info.directory);
+    if !canon.ok { return wt_res_info_err(canon.err); };
+    let result_directory: Str = canon.value;
+    let wrote: bool = wt_store_create_row(w, project.id, result_directory, Some(sel.id), true);
+    if wt_has_exn(w) { return wt_res_info_err(wt_err_none()); };
+    wt_changed(w, project.id, wrote);
+    let command: Option<Str> = None;
+    match project.start_command {
+        Some(c0) => {
+            let c: Str = wt_trim(c0);
+            if c.len > 0 { command = Some(c); };
+        },
+        _ => { }
+    };
+    return match command {
+        Some(cmd) => {
+            let started: WtResUnit = wt_run_start_command(w, cmd, result_directory, source_directory, result_directory);
+            if started.ok {
+                wt_res_info_ok(result_directory)
+            } else {
+                let ignored: WtResUnit = wt_strategy_remove(w, sel.id, result_directory, true);
+                let removed: bool = wt_store_remove_row(w, project.id, result_directory);
+                if wt_has_exn(w) {
+                    wt_res_info_err(wt_err_none())
+                } else {
+                    wt_changed(w, project.id, removed);
+                    wt_res_info_err(started.err)
+                }
+            }
+        },
+        _ => { wt_res_info_ok(result_directory) }
+    };
+}
+
+fn wt_discard(w: &WtWorld, project: WtProject, worktree_directory: Str, force: bool) -> WtResUnit {
+    if !force {
+        return wt_res_unit_err(wt_err_operation(
+            wt_cat3(wt_s("Cannot check "), worktree_directory, wt_s(" for changes because its repository is missing")), 1));
+    };
+    wt_remove_recursive(w, worktree_directory);
+    let removed: bool = wt_store_remove_row(w, project.id, worktree_directory);
+    if wt_has_exn(w) { return wt_res_unit_err(wt_err_none()); };
+    wt_changed(w, project.id, removed);
+    return wt_res_unit_ok();
+}
+
+fn wt_remove(w: &WtWorld, project: WtProject, input: WtRemoveInput) -> WtResUnit {
+    if !w.local { return wt_res_unit_err(wt_unavailable()); };
+    let canon: WtResStr = wt_canonical(w, input.directory);
+    if !canon.ok { return wt_res_unit_err(canon.err); };
+    let worktree_directory: Str = canon.value;
+    let found: Option<WtDirEntry> = wt_store_find(w, project.id, worktree_directory);
+    if wt_has_exn(w) { return wt_res_unit_err(wt_err_none()); };
+    let strategy_id: Str = wt_s("");
+    let managed: bool = false;
+    match found {
+        Some(entry) => {
+            match entry.strategy {
+                Some(sid) => { strategy_id = sid; managed = true; },
+                _ => { }
+            };
+        },
+        _ => { }
+    };
+    if !managed { return wt_res_unit_err(wt_err_invalid_directory(worktree_directory)); };
+    if !wt_is_dir(w, project.worktree) {
+        return wt_discard(w, project, worktree_directory, input.force);
+    };
+    let loaded: WtResSettings = wt_load_settings(w, project.worktree);
+    if !loaded.ok { return wt_res_unit_err(loaded.err); };
+    let strat: WtResStrategy = wt_get_strategy(loaded.settings, strategy_id);
+    if !strat.ok { return wt_res_unit_err(strat.err); };
+    let removed_res: WtResUnit = wt_strategy_remove(w, strat.id, worktree_directory, input.force);
+    if removed_res.ok {
+        let removed: bool = wt_store_remove_row(w, project.id, worktree_directory);
+        if wt_has_exn(w) { return wt_res_unit_err(wt_err_none()); };
+        wt_changed(w, project.id, removed);
+        return wt_res_unit_ok();
+    };
+    if removed_res.err.kind == 3 {
+        return wt_discard(w, project, worktree_directory, input.force);
+    };
+    return wt_res_unit_err(wt_operation_error(strat.id, wt_s("remove"), removed_res.err));
+}
+
+fn wt_refresh(w: &WtWorld, project: WtProject) -> WtResUnit {
+    if !w.local { return wt_res_unit_err(wt_unavailable()); };
+    let has_settings: bool = false;
+    let settings: WtSettings = WtSettings { directory: wt_s(""), strat_ids: Vec::new(), selected: wt_s("") };
+    if wt_is_dir(w, project.worktree) {
+        let loaded: WtResSettings = wt_load_settings(w, project.worktree);
+        if loaded.ok { settings = loaded.settings; has_settings = true; };
+    };
+    let stored: Vec<WtDirEntry> = wt_store_list(w, project.id);
+    if wt_has_exn(w) { return wt_res_unit_err(wt_err_none()); };
+    let checked_exists: Vec<bool> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(stored) {
+        checked_exists.push(wt_is_dir(w, stored[ci].directory));
+        ci = ci + 1;
+    }
+    // strategies in reversed insertion order
+    let strategies: Vec<Str> = Vec::new();
+    if has_settings {
+        let si: i64 = len(settings.strat_ids) - 1;
+        while si >= 0 {
+            strategies.push(settings.strat_ids[si]);
+            si = si - 1;
+        }
+    };
+    let roots0: Vec<Str> = Vec::new();
+    roots0.push(project.worktree);
+    let ri: i64 = 0;
+    while ri < len(stored) {
+        let unowned: bool = false;
+        match stored[ri].strategy {
+            Some(_) => { },
+            _ => { unowned = true; }
+        };
+        if checked_exists[ri] && unowned { roots0.push(stored[ri].directory); };
+        ri = ri + 1;
+    }
+    let roots: Vec<Str> = wt_sort_uniq_strs(roots0);
+    let disc_dirs: Vec<Str> = Vec::new();
+    let disc_strats: Vec<Option<Str>> = Vec::new();
+    let rj: i64 = 0;
+    while rj < len(roots) {
+        let root: Str = roots[rj];
+        if wt_is_dir(w, root) {
+            let sj: i64 = 0;
+            while sj < len(strategies) {
+                let sid: Str = strategies[sj];
+                let listed: WtResEntries = wt_strategy_list(w, sid, root);
+                if listed.ok {
+                    let ej: i64 = 0;
+                    while ej < len(listed.entries) {
+                        let entry: WtListEntry = listed.entries[ej];
+                        let canon: WtResStr = wt_canonical(w, entry.directory);
+                        if canon.ok && !wt_strs_contains(&disc_dirs, canon.value) {
+                            disc_dirs.push(canon.value);
+                            let no_strat: Option<Str> = None;
+                            if entry.kind == 1 { disc_strats.push(Some(sid)); } else { disc_strats.push(no_strat); };
+                        };
+                        ej = ej + 1;
+                    }
+                };
+                sj = sj + 1;
+            }
+        };
+        rj = rj + 1;
+    }
+    let removed_dirs: Vec<Str> = Vec::new();
+    let di: i64 = 0;
+    while di < len(stored) {
+        if !checked_exists[di] { removed_dirs.push(stored[di].directory); };
+        di = di + 1;
+    }
+    // store_transaction around the discovered/removed writes;
+    // the OCaml cons-built discovered list is reversed back
+    // to discovery order for the writes.
+    wt_txn_begin(w);
+    if wt_has_exn(w) { return wt_res_unit_err(wt_err_none()); };
+    let updated_count: i64 = 0;
+    let wi: i64 = 0;
+    while wi < len(disc_dirs) {
+        let wrote: bool = wt_store_create_row(w, project.id, disc_dirs[wi], disc_strats[wi], false);
+        if wt_has_exn(w) {
+            wt_txn_rollback(w);
+            return wt_res_unit_err(wt_err_none());
+        };
+        if wrote { updated_count = updated_count + 1; };
+        wi = wi + 1;
+    }
+    let removed_count: i64 = 0;
+    let wj: i64 = 0;
+    while wj < len(removed_dirs) {
+        let removed: bool = wt_store_remove_row(w, project.id, removed_dirs[wj]);
+        if wt_has_exn(w) {
+            wt_txn_rollback(w);
+            return wt_res_unit_err(wt_err_none());
+        };
+        if removed { removed_count = removed_count + 1; };
+        wj = wj + 1;
+    }
+    wt_txn_commit(w);
+    wt_changed(w, project.id, updated_count > 0 || removed_count > 0);
+    return wt_res_unit_ok();
+}
+
+// ---------- session binding: adopt ----------
+
+struct WtSessionBinding {
+    session_id: Str,
+    parent_id: Option<Str>,
+    project_id: Str,
+    directory: Str,
+    workspace_id: Option<Str>,
+    subpath: Option<Str>,
+}
+
+fn wt_global_project_id() -> Str {
+    return wt_s("global");
+}
+
+fn wt_rindex_slash(s: Str) -> i64 {
+    let i: i64 = s.len as i64 - 1;
+    while i >= 0 {
+        if str_byte(s, i as u64) == 47 { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn wt_normalize_path(value: Str) -> Str {
+    let mapped: Vec<u8> = Vec::new();
+    let mi: u64 = 0;
+    while mi < value.len {
+        let b: i64 = str_byte(value, mi);
+        if b == 92 { mapped.push(47); } else { mapped.push(b as u8); };
+        mi = mi + 1;
+    }
+    let segments: Vec<Str> = str_split_on_char(47, str_from_vec(mapped));
+    let result: Str = wt_s("");
+    let i: i64 = 0;
+    while i < len(segments) {
+        let segment: Str = segments[i];
+        if segment.len == 0 || str_equal(segment, wt_s(".")) {
+            // skip
+        } else if str_equal(segment, wt_s("..")) {
+            let idx: i64 = wt_rindex_slash(result);
+            if idx >= 0 { result = str_sub(result, 0, idx as u64); } else { result = wt_s(""); };
+        } else {
+            result = wt_cat3(result, wt_s("/"), segment);
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn wt_is_windows_root(root: Str) -> bool {
+    if root.len < 3 { return false; };
+    if str_byte(root, 0) != 47 { return false; };
+    let b1: i64 = str_byte(root, 1);
+    if !((b1 >= 97 && b1 <= 122) || (b1 >= 65 && b1 <= 90)) { return false; };
+    return str_byte(root, 2) == 58;
+}
+
+struct WtAdoptRes {
+    some: bool,
+    project_id: Str,
+    subpath: Option<Str>,
+}
+
+fn wt_adopt(session_project_id: Str, session_directory: Str, session_workspace_id: Option<Str>,
+            event_project_id: Str, event_directory: Str, event_previous: Str,
+            event_adopted: Option<Vec<Str>>) -> WtAdoptRes {
+    let none_res: WtAdoptRes = WtAdoptRes { some: false, project_id: wt_s(""), subpath: None };
+    let has_workspace: bool = false;
+    match session_workspace_id {
+        Some(_) => { has_workspace = true; },
+        _ => { }
+    };
+    if has_workspace { return none_res; };
+    let adopted_hit: bool = false;
+    match event_adopted {
+        Some(ids) => { adopted_hit = wt_strs_contains(&ids, session_project_id); },
+        _ => { }
+    };
+    if !str_equal(session_project_id, event_previous)
+        && !str_equal(session_project_id, wt_global_project_id())
+        && !adopted_hit {
+        return none_res;
+    };
+    if str_equal(session_project_id, event_project_id) { return none_res; };
+    let directory: Str = wt_normalize_path(session_directory);
+    let root: Str = wt_normalize_path(event_directory);
+    let windows: bool = wt_is_windows_root(root);
+    let key: Str = directory;
+    let parent: Str = root;
+    if windows {
+        key = wt_lowercase(directory);
+        parent = wt_lowercase(root);
+    };
+    let inside: bool = str_equal(key, parent)
+        || (key.len > parent.len
+            && str_equal(str_sub(key, 0, parent.len + 1), wt_cat2(parent, wt_s("/"))));
+    if !inside { return none_res; };
+    if str_equal(key, parent) {
+        return WtAdoptRes { some: true, project_id: event_project_id, subpath: None };
+    };
+    let sub: Str = str_sub(directory, root.len + 1, directory.len - root.len - 1);
+    return WtAdoptRes { some: true, project_id: event_project_id, subpath: Some(sub) };
+}
+
+// ---------- session move ----------
+
+struct WtMoveDestination {
+    directory: Str,
+    workspace_id: Option<Str>,
+    project_id: Str,
+    move_subpath: Str,
+}
+
+struct WtResDest {
+    ok: bool,
+    dest: WtMoveDestination,
+    err_kind: i64, // 0 not found, 1 not directory, 2 unavailable
+    err_dir: Str,
+}
+
+fn wt_resolve_move_directory(session_directory: Str, home: Str, input: Str) -> Str {
+    let t: Str = wt_trim(input);
+    if str_equal(t, wt_s("~")) { return home; };
+    if t.len >= 2 && str_equal(str_sub(t, 0, 2), wt_s("~/")) {
+        return filename_concat(home, str_sub(t, 2, t.len - 2));
+    };
+    if wt_is_absolute(t) { return t; };
+    return filename_concat(session_directory, t);
+}
+
+fn wt_relative_subpath(project_directory: Str, directory: Str) -> Str {
+    let project: Str = wt_normalize_path(project_directory);
+    let dir: Str = wt_normalize_path(directory);
+    if str_equal(dir, project) { return wt_s(""); };
+    if dir.len > project.len
+        && str_equal(str_sub(dir, 0, project.len + 1), wt_cat2(project, wt_s("/"))) {
+        return str_sub(dir, project.len + 1, dir.len - project.len - 1);
+    };
+    return dir;
+}
+
+fn wt_resolve_destination(w: &WtWorld, session_directory: Str, home: Str, input_directory: Str, workspace_id: Option<Str>) -> WtResDest {
+    let directory: Str = wt_resolve_move_directory(session_directory, home, input_directory);
+    let empty_dest: WtMoveDestination = WtMoveDestination { directory: wt_s(""), workspace_id: None, project_id: wt_s(""), move_subpath: wt_s("") };
+    if !wt_exists(w, directory) {
+        return WtResDest { ok: false, dest: empty_dest, err_kind: 0, err_dir: directory };
+    };
+    if !wt_is_dir(w, directory) {
+        return WtResDest { ok: false, dest: empty_dest, err_kind: 1, err_dir: directory };
+    };
+    let project_id: Str = wt_s("proj-default");
+    let project_directory: Str = directory;
+    let pi: i64 = wt_strs_index(&w.proj_keys, directory);
+    if pi >= 0 {
+        project_id = w.proj_ids[pi];
+        project_directory = w.proj_dirs[pi];
+    };
+    return WtResDest {
+        ok: true,
+        dest: WtMoveDestination {
+            directory: directory,
+            workspace_id: workspace_id,
+            project_id: project_id,
+            move_subpath: wt_relative_subpath(project_directory, directory),
+        },
+        err_kind: 0,
+        err_dir: wt_s(""),
+    };
+}
+
+struct WtMovePlan {
+    direct: bool,
+    delivery: Str,
+}
+
+fn wt_move_plan(active: bool, source_unavailable: bool, delivery: Option<Str>) -> WtMovePlan {
+    if source_unavailable || !active {
+        return WtMovePlan { direct: true, delivery: wt_s("") };
+    };
+    let d: Str = wt_s("steer");
+    match delivery {
+        Some(v) => { d = v; },
+        _ => { }
+    };
+    return WtMovePlan { direct: false, delivery: d };
+}
+
+fn wt_opt_eq_str(a: Option<Str>, b: Option<Str>) -> bool {
+    let a_has: bool = false;
+    let b_has: bool = false;
+    let av: Str = wt_s("");
+    let bv: Str = wt_s("");
+    match a {
+        Some(v) => { a_has = true; av = v; },
+        _ => { }
+    };
+    match b {
+        Some(v) => { b_has = true; bv = v; },
+        _ => { }
+    };
+    if a_has != b_has { return false; };
+    if !a_has { return true; };
+    return str_equal(av, bv);
+}
+
+fn wt_move_children(parent: WtSessionBinding, children: Vec<WtSessionBinding>) -> Vec<WtSessionBinding> {
+    let out: Vec<WtSessionBinding> = Vec::new();
+    let i: i64 = 0;
+    while i < len(children) {
+        let child: WtSessionBinding = children[i];
+        let parent_match: bool = false;
+        match child.parent_id {
+            Some(p) => { parent_match = str_equal(p, parent.session_id); },
+            _ => { }
+        };
+        if parent_match
+            && str_equal(child.directory, parent.directory)
+            && wt_opt_eq_str(child.workspace_id, parent.workspace_id) {
+            out.push(child);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- /worktrees dialog ----------
+
+struct WtSelection {
+    is_new: bool,
+    directory: Str,
+    subdirectory: bool,
+    name: Str,
+}
+
+struct WtDialogOption {
+    title: Str,
+    title_view: Option<Str>,
+    deleting: bool,
+    removing: bool,
+    value: WtSelection,
+    category: Str,
+}
+
+struct WtAction {
+    id: Str,
+    title: Str,
+    key: Str,
+}
+
+// Dialog/move text constants by kind (merged entry).
+fn wt_text(kind: i64) -> Str {
+    if kind == 0 { return wt_s("Worktrees"); };
+    if kind == 1 { return wt_s("Loading worktrees…"); };
+    if kind == 2 { return wt_s("No worktrees available"); };
+    if kind == 3 { return wt_s("No worktrees found"); };
+    if kind == 4 { return wt_s("Could not load worktrees"); };
+    if kind == 5 { return wt_s("Close and reopen Worktrees to try again."); };
+    if kind == 6 { return wt_s("Delete worktree?"); };
+    if kind == 7 { return wt_s("This worktree has file changes. Do you want to delete it anyway?"); };
+    if kind == 8 { return wt_s("Failed to delete worktree"); };
+    if kind == 9 { return wt_s("Name worktree"); };
+    if kind == 10 { return wt_s("Worktree name"); };
+    if kind == 11 { return wt_s("dialog.worktree.generate"); };
+    if kind == 12 { return wt_s("Generate worktree name"); };
+    if kind == 13 { return wt_s("Creating worktree"); };
+    if kind == 14 { return wt_s("Creating session"); };
+    if kind == 15 { return wt_s("Submitting prompt"); };
+    if kind == 16 { return wt_s("Unable to determine current session location"); };
+    if kind == 17 { return wt_s("Unable to determine current project"); };
+    if kind == 18 { return wt_s("No worktree directory returned"); };
+    if kind == 19 { return wt_s("Creating workspace failed"); };
+    if kind == 20 { return wt_s("delete"); };
+    return wt_s("d");
+}
+
+fn wt_dialog_actions(in_session: bool) -> Vec<WtAction> {
+    let out: Vec<WtAction> = Vec::new();
+    if in_session {
+        out.push(WtAction { id: wt_s("dialog.move_session.move"), title: wt_s("move"), key: wt_s("ctrl+m") });
+    };
+    out.push(WtAction { id: wt_s("dialog.move_session.new"), title: wt_s("new"), key: wt_s("ctrl+a") });
+    out.push(WtAction { id: wt_s("dialog.move_session.delete"), title: wt_s("delete"), key: wt_s("ctrl+d") });
+    out.push(WtAction { id: wt_s("dialog.move_session.refresh"), title: wt_s("refresh"), key: wt_s("ctrl+r") });
+    return out;
+}
+
+fn wt_dialog_height(terminal_height: i64) -> i64 {
+    let inner: i64 = terminal_height - terminal_height / 4 - 2;
+    let capped: i64 = inner;
+    if capped > 16 { capped = 16; };
+    if capped < 8 { return 8; };
+    return capped;
+}
+
+fn wt_contains(root: Str, directory: Str) -> bool {
+    if str_equal(root, directory) { return true; };
+    let r: Str = wt_normalize_path(root);
+    let d: Str = wt_normalize_path(directory);
+    if d.len <= r.len { return false; };
+    return str_equal(str_sub(d, 0, r.len + 1), wt_cat2(r, wt_s("/")));
+}
+
+fn wt_abbreviate_home(home: Str, path: Str) -> Str {
+    if str_equal(path, home) { return wt_s("~"); };
+    if path.len > home.len
+        && str_equal(str_sub(path, 0, home.len + 1), wt_cat2(home, wt_s("/"))) {
+        return wt_cat2(wt_s("~"), str_sub(path, home.len, path.len - home.len));
+    };
+    return path;
+}
+
+fn wt_entry_has_strategy(e: WtDirEntry) -> bool {
+    return match e.strategy {
+        Some(_) => { true },
+        _ => { false }
+    };
+}
+
+// Longest containing root (List.sort by descending length,
+// stable, head). Returns index or -1.
+fn wt_longest_containing_root(roots: &Vec<WtDirEntry>, directory: Str) -> i64 {
+    let best: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(roots) {
+        if wt_contains(roots[i].directory, directory) {
+            if best < 0 || roots[i].directory.len > roots[best].directory.len {
+                best = i;
+            };
+        };
+        i = i + 1;
+    }
+    return best;
+}
+
+fn wt_root_cmp(a: WtDirEntry, b: WtDirEntry, current_root: Option<Str>) -> i64 {
+    let a_cur: bool = false;
+    let b_cur: bool = false;
+    match current_root {
+        Some(cr) => {
+            a_cur = str_equal(a.directory, cr);
+            b_cur = str_equal(b.directory, cr);
+        },
+        _ => { }
+    };
+    if a_cur { return 0 - 1; };
+    if b_cur { return 1; };
+    let am: bool = wt_entry_has_strategy(a);
+    let bm: bool = wt_entry_has_strategy(b);
+    if am != bm {
+        if am { return 1; };
+        return 0 - 1;
+    };
+    if !am && !bm {
+        if a.directory.len < b.directory.len { return 0 - 1; };
+        if a.directory.len > b.directory.len { return 1; };
+        return 0;
+    };
+    return 0;
+}
+
+fn wt_sort_roots(roots: Vec<WtDirEntry>, current_root: Option<Str>) -> Vec<WtDirEntry> {
+    let i: i64 = 1;
+    while i < len(roots) {
+        let x: WtDirEntry = roots[i];
+        let j: i64 = i - 1;
+        while j >= 0 && wt_root_cmp(roots[j], x, current_root) > 0 {
+            roots[j + 1] = roots[j];
+            j = j - 1;
+        }
+        roots[j + 1] = x;
+        i = i + 1;
+    }
+    return roots;
+}
+
+fn wt_root_index(roots: &Vec<WtDirEntry>, root: WtDirEntry) -> i64 {
+    let i: i64 = 0;
+    while i < len(roots) {
+        if str_equal(roots[i].directory, root.directory) { return i; };
+        i = i + 1;
+    }
+    return len(roots);
+}
+
+struct WtDialogItem {
+    location: Str,
+    root: WtDirEntry,
+}
+
+fn wt_item_cmp(a: WtDialogItem, b: WtDialogItem, roots: &Vec<WtDirEntry>) -> i64 {
+    let ai: i64 = wt_root_index(roots, a.root);
+    let bi: i64 = wt_root_index(roots, b.root);
+    if ai < bi { return 0 - 1; };
+    if ai > bi { return 1; };
+    if str_equal(a.location, a.root.directory) { return 0 - 1; };
+    if str_equal(b.location, b.root.directory) { return 1; };
+    return wt_str_compare(a.location, b.location);
+}
+
+fn wt_sort_items(items: Vec<WtDialogItem>, roots: &Vec<WtDirEntry>) -> Vec<WtDialogItem> {
+    let i: i64 = 1;
+    while i < len(items) {
+        let x: WtDialogItem = items[i];
+        let j: i64 = i - 1;
+        while j >= 0 && wt_item_cmp(items[j], x, roots) > 0 {
+            items[j + 1] = items[j];
+            j = j - 1;
+        }
+        items[j + 1] = x;
+        i = i + 1;
+    }
+    return items;
+}
+
+fn wt_dialog_options(roots: Vec<WtDirEntry>, current_directory: Option<Str>,
+                     sessions: Vec<WtSessionBinding>, project_id: Str, home: Str,
+                     to_delete: Option<Str>, removing: Option<Str>, delete_shortcut: Str) -> Vec<WtDialogOption> {
+    let current_root: Option<Str> = None;
+    match current_directory {
+        Some(dir) => {
+            let bi: i64 = wt_longest_containing_root(&roots, dir);
+            if bi >= 0 { current_root = Some(roots[bi].directory); };
+        },
+        _ => { }
+    };
+    let sorted_roots: Vec<WtDirEntry> = wt_sort_roots(roots, current_root);
+    if len(sorted_roots) == 0 { return Vec::new(); };
+    // session subdirectories
+    let sub_dirs0: Vec<Str> = Vec::new();
+    let si: i64 = 0;
+    while si < len(sessions) {
+        let session: WtSessionBinding = sessions[si];
+        let sub_ok: bool = false;
+        match session.subpath {
+            Some(sp) => { sub_ok = !str_equal(sp, wt_s(".")) && !str_equal(sp, wt_s("/")); },
+            _ => { }
+        };
+        if str_equal(session.project_id, project_id) && sub_ok {
+            sub_dirs0.push(session.directory);
+        };
+        si = si + 1;
+    }
+    let has_current_root: bool = false;
+    match current_root {
+        Some(_) => { has_current_root = true; },
+        _ => { }
+    };
+    let sub_dirs1: Vec<Str> = Vec::new();
+    let sj: i64 = 0;
+    while sj < len(sub_dirs0) {
+        let d: Str = sub_dirs0[sj];
+        let keep: bool = has_current_root;
+        if !keep {
+            match current_directory {
+                Some(cd) => { keep = !str_equal(d, cd); },
+                _ => { keep = true; }
+            };
+        };
+        if keep { sub_dirs1.push(d); };
+        sj = sj + 1;
+    }
+    let sub_dirs2: Vec<Str> = Vec::new();
+    let sk: i64 = 0;
+    while sk < len(sub_dirs1) {
+        let d: Str = sub_dirs1[sk];
+        let is_root: bool = false;
+        let rk: i64 = 0;
+        while rk < len(sorted_roots) {
+            if str_equal(sorted_roots[rk].directory, d) { is_root = true; };
+            rk = rk + 1;
+        }
+        if !is_root { sub_dirs2.push(d); };
+        sk = sk + 1;
+    }
+    let sub_dirs: Vec<Str> = wt_sort_uniq_strs(sub_dirs2);
+    let items0: Vec<WtDialogItem> = Vec::new();
+    let ri: i64 = 0;
+    while ri < len(sorted_roots) {
+        items0.push(WtDialogItem { location: sorted_roots[ri].directory, root: sorted_roots[ri] });
+        ri = ri + 1;
+    }
+    let li: i64 = 0;
+    while li < len(sub_dirs) {
+        let bi: i64 = wt_longest_containing_root(&sorted_roots, sub_dirs[li]);
+        if bi >= 0 {
+            items0.push(WtDialogItem { location: sub_dirs[li], root: sorted_roots[bi] });
+        };
+        li = li + 1;
+    }
+    let items: Vec<WtDialogItem> = wt_sort_items(items0, &sorted_roots);
+    let out: Vec<WtDialogOption> = Vec::new();
+    let oi: i64 = 0;
+    while oi < len(items) {
+        let location: Str = items[oi].location;
+        let root: WtDirEntry = items[oi].root;
+        let deleting: bool = false;
+        match to_delete {
+            Some(td) => { deleting = str_equal(td, location); },
+            _ => { }
+        };
+        let is_removing: bool = false;
+        match removing {
+            Some(rm) => { is_removing = str_equal(rm, location); },
+            _ => { }
+        };
+        let title_view: Option<Str> = None;
+        if is_removing {
+            title_view = Some(wt_cat2(wt_s("Deleting "), location));
+        } else if deleting {
+            title_view = Some(wt_cat3(wt_s("Press "), delete_shortcut, wt_s(" again to confirm")));
+        };
+        let category: Str = wt_s("Other");
+        match current_root {
+            Some(cr) => { if str_equal(root.directory, cr) { category = wt_s("Current"); }; },
+            _ => { }
+        };
+        out.push(WtDialogOption {
+            title: wt_abbreviate_home(home, location),
+            title_view: title_view,
+            deleting: deleting,
+            removing: is_removing,
+            value: WtSelection { is_new: false, directory: location, subdirectory: !str_equal(location, root.directory), name: wt_s("") },
+            category: category,
+        });
+        oi = oi + 1;
+    }
+    return out;
+}
+
+fn wt_dialog_delete_disabled(roots: &Vec<WtDirEntry>, selection: WtSelection) -> bool {
+    if selection.is_new { return true; };
+    if selection.subdirectory { return true; };
+    let i: i64 = 0;
+    while i < len(roots) {
+        if str_equal(roots[i].directory, selection.directory) {
+            if wt_entry_has_strategy(roots[i]) { return false; };
+            return true;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct WtRemoveStep {
+    kind: i64, // 0 Ignore, 1 Arm_confirmation, 2 Remove_now
+    directory: Str,
+    force: bool,
+}
+
+fn wt_dialog_remove_step(roots: &Vec<WtDirEntry>, to_delete: Option<Str>, removing: Option<Str>, selection: WtSelection) -> WtRemoveStep {
+    let ignore: WtRemoveStep = WtRemoveStep { kind: 0, directory: wt_s(""), force: false };
+    if selection.is_new || selection.subdirectory { return ignore; };
+    let has_removing: bool = false;
+    match removing {
+        Some(_) => { has_removing = true; },
+        _ => { }
+    };
+    if has_removing { return ignore; };
+    if wt_dialog_delete_disabled(roots, selection) { return ignore; };
+    let armed: bool = false;
+    match to_delete {
+        Some(td) => { armed = str_equal(td, selection.directory); },
+        _ => { }
+    };
+    if !armed {
+        return WtRemoveStep { kind: 1, directory: selection.directory, force: false };
+    };
+    return WtRemoveStep { kind: 2, directory: selection.directory, force: false };
+}
+
+fn wt_dialog_fallback_current(roots: Vec<WtDirEntry>) -> Option<Str> {
+    let i: i64 = len(roots) - 1;
+    while i >= 0 {
+        if !wt_entry_has_strategy(roots[i]) { return Some(roots[i].directory); };
+        i = i - 1;
+    }
+    return None;
+}
+
+fn wt_name_dialog_generate_title(new_designs: bool) -> Str {
+    if new_designs { return wt_s("generate name"); };
+    return wt_s("generate one");
+}
+
+fn wt_creating_dots_next(dots: i64) -> i64 {
+    return wt_ocaml_mod(dots, 3) + 1;
+}

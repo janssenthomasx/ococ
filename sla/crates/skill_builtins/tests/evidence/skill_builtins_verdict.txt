@@ -1,0 +1,1 @@
+PASS skill_builtins object-mode differential: 179 lines, 0 diff

@@ -1,0 +1,1 @@
+fn-size-guard: warning: function 'sb_api_files' has 4473 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units

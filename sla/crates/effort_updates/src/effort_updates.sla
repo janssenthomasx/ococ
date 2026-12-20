@@ -1,0 +1,353 @@
+// Effort_updates -- SLA port of lib/effort_updates.ml (per-turn
+// reasoning-effort markers: supportsEffortUpdates predicates,
+// marker stripping/resolution, tool-history normalization, and
+// the Anthropic Messages / Responses marker lowering slices with
+// cache-tail and beta-header rules).
+// Behavior-equivalent: same accept/strip decisions, same frozen
+// top-level effort, same lowered JSON shapes and field order.
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); string option -> Option<Str>;
+//     bool option -> Option<bool>; Message.json -> Json (message
+//     crate); message list -> Vec<EuMessage>.
+//   - The request record's format / context_management json
+//     options ride as has_<field>/<field> pairs.
+//   - Printf "%g" is sr_g6 (shell_result) with the sign-bit NaN
+//     fixup ("-nan"); Printf "%S" is eu_quote_s (String.escaped,
+//     including \b).
+//   - int_of_string over model-id digit runs saturates instead
+//     of raising Failure on overflow (G213); every threshold the
+//     predicates test is far below the saturation point.
+@import "../../str_util/src/str_util.sla";
+@import "../../message/src/message.sla";
+@import "../../shell_result/src/shell_result.sla";
+
+// ---------- small Str helpers ----------
+
+fn eu_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn eu_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn eu_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn eu_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn eu_eq(a: Str, b: string) -> bool {
+    return str_equal(a, eu_s(b));
+}
+
+fn eu_int_str(v: i64) -> Str {
+    if v == 0 { return eu_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Str = eu_s("0123456789");
+    let out: Str = eu_s("");
+    while n > 0 {
+        out = str_cat(eu_sub(digits, n % 10, 1), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(eu_s("-"), out); };
+    return out;
+}
+
+// String.lowercase_ascii
+fn eu_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let c: i64 = eu_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn eu_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn eu_is_alpha(c: i64) -> bool {
+    return c >= 97 && c <= 122;
+}
+
+// String.sub id i m = prefix, with the bounds check folded in.
+fn eu_starts_at(s: Str, i: i64, prefix: string) -> bool {
+    let p: Str = eu_s(prefix);
+    let m: i64 = eu_len(p);
+    if i + m > eu_len(s) { return false; };
+    return str_equal(eu_sub(s, i, m), p);
+}
+
+// int_of_string over s[start..start+n) (digits only, saturating).
+fn eu_parse_int(s: Str, start: i64, n: i64) -> i64 {
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if v <= 400000000000000000 {
+            v = v * 10 + (eu_byte(s, start + i) - 48);
+        };
+        i = i + 1;
+    }
+    return v;
+}
+
+// String.trim: strips space, \t, \n, \r and form feed.
+fn eu_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn eu_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    let hi: i64 = eu_len(s);
+    while lo < hi && eu_trim_byte(eu_byte(s, lo)) { lo = lo + 1; }
+    while hi > lo && eu_trim_byte(eu_byte(s, hi - 1)) { hi = hi - 1; }
+    return eu_sub(s, lo, hi - lo);
+}
+
+// String.split_on_char
+fn eu_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        if eu_byte(s, i) == sep {
+            out.push(eu_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(eu_sub(s, start, eu_len(s) - start));
+    return out;
+}
+
+fn eu_str_mem(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if str_equal(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Printf %S / String.escaped quoting, with the surrounding
+// double quotes: \" \\ \b \t \n \r, other bytes outside 32..126
+// as \ddd (three-digit decimal), the rest literal.
+fn eu_quote_s(s: Str) -> Str {
+    let out: Str = eu_s("\"");
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let c: i64 = eu_byte(s, i);
+        if c == 34 { out = str_cat(out, eu_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, eu_s("\\\\")); }
+        else if c == 8 { out = str_cat(out, eu_s("\\b")); }
+        else if c == 9 { out = str_cat(out, eu_s("\\t")); }
+        else if c == 10 { out = str_cat(out, eu_s("\\n")); }
+        else if c == 13 { out = str_cat(out, eu_s("\\r")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, eu_sub(s, i, 1)); }
+        else {
+            let d: Str = eu_int_str(c);
+            if c < 10 { d = str_cat(eu_s("00"), d); }
+            else if c < 100 { d = str_cat(eu_s("0"), d); };
+            out = str_cat(out, str_cat(eu_s("\\"), d));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, eu_s("\""));
+}
+
+// Printf "%g" over f64 bits: sr_g6, except a sign-bit NaN prints
+// "-nan" (glibc %g; sr_g6 drops the NaN sign).
+fn eu_g6(bits: u64) -> Str {
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 && mant != 0 {
+        if (bits >> 63) == 1 { return eu_s("-nan"); };
+        return eu_s("nan");
+    };
+    return sr_g6(f64_from_bits(bits));
+}
+
+fn eu_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(av) => {
+            match b {
+                Some(bv) => { str_equal(av, bv) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(_) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn eu_opt_is(a: Option<Str>, lit: string) -> bool {
+    return match a {
+        Some(v) => { eu_eq(v, lit) },
+        None => { false }
+    };
+}
+
+fn eu_opt_or(a: Option<Str>, fallback: string) -> Str {
+    return match a {
+        Some(v) => { v },
+        None => { eu_s(fallback) }
+    };
+}
+
+// ---------- types ----------
+
+struct EuToolCall {
+    id: Str,
+    name: Str,
+}
+
+struct EuToolResult {
+    id: Str,
+    name: Str,
+    result: Json,
+}
+
+struct EuEffort {
+    effort: Option<Str>,
+    previous: Option<Str>,
+}
+
+enum EuMessage {
+    User(Str),
+    Assistant(Str),
+    ToolCall(EuToolCall),
+    ToolResult(EuToolResult),
+    System(Str),
+    Effort(EuEffort),
+}
+
+enum EuProtocol {
+    AnthropicMessages,
+    MantleMessages,
+    WrappedMessages,
+    OpenaiResponses,
+    OpenResponses,
+    Other,
+}
+
+struct EuRequest {
+    model_id: Str,
+    provider: Str,
+    api_name: Str,
+    protocol: EuProtocol,
+    updates_override: Option<bool>,
+    thinking: Option<Str>,
+    native_effort: Option<Str>,
+    has_format: bool,
+    format: Json,
+    has_context_management: bool,
+    context_management: Json,
+    reasoning_mode: Option<Str>,
+    body_reasoning_mode: Option<Str>,
+    persistent_reasoning: bool,
+    cache_auto: bool,
+    messages: Vec<EuMessage>,
+}
+
+// make_request with every optional argument at its default; the
+// caller sets fields directly, mirroring OCaml record updates.
+fn eu_request(model_id: Str, protocol: EuProtocol, messages: Vec<EuMessage>) -> EuRequest {
+    return EuRequest {
+        model_id: model_id,
+        provider: eu_s(""),
+        api_name: eu_s(""),
+        protocol: protocol,
+        updates_override: None,
+        thinking: None,
+        native_effort: None,
+        has_format: false,
+        format: Json::Null,
+        has_context_management: false,
+        context_management: Json::Null,
+        reasoning_mode: None,
+        body_reasoning_mode: None,
+        persistent_reasoning: false,
+        cache_auto: false,
+        messages: messages,
+    };
+}
+
+fn eu_msg_push(out: &Vec<EuMessage>, m: &EuMessage) {
+    out.push(m);
+}
+
+fn eu_copy_messages(messages: &Vec<EuMessage>) -> Vec<EuMessage> {
+    let out: Vec<EuMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        eu_msg_push(&out, &messages[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn eu_request_copy(r: &EuRequest) -> EuRequest {
+    return EuRequest {
+        model_id: r.model_id,
+        provider: r.provider,
+        api_name: r.api_name,
+        protocol: r.protocol,
+        updates_override: r.updates_override,
+        thinking: r.thinking,
+        native_effort: r.native_effort,
+        has_format: r.has_format,
+        format: r.format,
+        has_context_management: r.has_context_management,
+        context_management: r.context_management,
+        reasoning_mode: r.reasoning_mode,
+        body_reasoning_mode: r.body_reasoning_mode,
+        persistent_reasoning: r.persistent_reasoning,
+        cache_auto: r.cache_auto,
+        messages: eu_copy_messages(&r.messages),
+    };
+}
+
+// effort_update
+fn eu_effort_update(m: &EuMessage) -> Option<EuEffort> {
+    return match m {
+        EuMessage::Effort(e) => { Some(e) },
+        _ => { None }
+    };
+}
+
+fn eu_is_effort(m: &EuMessage) -> bool {
+    return match m {
+        EuMessage::Effort(_) => { true },
+        _ => { false }
+    };
+}
+
+// strip_effort_updates
+fn eu_strip_effort_updates(request: EuRequest) -> EuRequest {
+    let kept: Vec<EuMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.messages) {
+        if !eu_is_effort(&request.messages[i]) {
+            eu_msg_push(&kept, &request.messages[i]);
+        };
+        i = i + 1;
+    }
+    if len(kept) == len(request.messages) { return request; };
+    let out: EuRequest = request;
+    out.messages = kept;
+    return out;
+}
