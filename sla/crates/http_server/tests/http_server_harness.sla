@@ -1,0 +1,1560 @@
+// Differential harness for http_server: mirrors
+// http_server_oracle.ml (real lib/http_server.ml with scripted
+// stubs and real socketpair/loopback fd surface).
+@import "../src/http_server.sla";
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        let c: i64 = hs_byte(s, i);
+        if c == 92 { out = str_cat(out, hs_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, hs_s("\\n")); }
+        else if c == 13 { out = str_cat(out, hs_s("\\r")); }
+        else if c == 9 { out = str_cat(out, hs_s("\\t")); }
+        else if c >= 32 && c < 127 { out = str_cat(out, hs_byte_str(c)); }
+        else { out = str_cat(out, str_cat(hs_s("\\x"), hs_hex2(c))); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_print(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, hs_s("=")), value));
+}
+
+fn p(label: Str, value: Str) {
+    h_print(label, h_esc(value));
+}
+
+fn praw(label: Str, value: Str) {
+    h_print(label, value);
+}
+
+fn pi(label: Str, value: i64) {
+    praw(label, hs_int_str(value));
+}
+
+fn pb(label: Str, value: bool) {
+    if value { praw(label, hs_s("true")); } else { praw(label, hs_s("false")); };
+}
+
+fn po(label: Str, value: Option<Str>) {
+    match value {
+        None => { h_print(label, hs_s("none")); },
+        Some(v) => { h_print(label, h_esc(str_cat(hs_s("some:"), v))); }
+    };
+}
+
+fn psha(label: Str, s: Str) {
+    let v: Str = hs_s("len=");
+    v = str_cat(v, hs_int_str(hs_len(s)));
+    v = str_cat(v, hs_s(" sha="));
+    v = str_cat(v, sauth_sha256_hex(s));
+    praw(label, v);
+}
+
+fn h_pairs(pairs: &Vec<HsPair>) -> Str {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = str_cat(out, hs_s(";")); };
+        out = str_cat(out, pairs[i].k);
+        out = str_cat(out, hs_s("="));
+        out = str_cat(out, pairs[i].v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_response(r: HsResponse) -> Str {
+    let out: Str = hs_s("status=");
+    out = str_cat(out, hs_int_str(r.status));
+    out = str_cat(out, hs_s(" headers=["));
+    out = str_cat(out, h_pairs(&r.headers));
+    out = str_cat(out, hs_s("] body="));
+    out = str_cat(out, h_esc(r.body));
+    return out;
+}
+
+fn h_show_response_sha(r: HsResponse) -> Str {
+    let out: Str = hs_s("status=");
+    out = str_cat(out, hs_int_str(r.status));
+    out = str_cat(out, hs_s(" headers=["));
+    out = str_cat(out, h_pairs(&r.headers));
+    out = str_cat(out, hs_s("] bodylen="));
+    out = str_cat(out, hs_int_str(hs_len(r.body)));
+    out = str_cat(out, hs_s(" bodysha="));
+    out = str_cat(out, sauth_sha256_hex(r.body));
+    return out;
+}
+
+fn h_show_request(r: HsRequest) -> Str {
+    let out: Str = hs_s("method=");
+    out = str_cat(out, r.method_);
+    out = str_cat(out, hs_s(" path="));
+    out = str_cat(out, r.path);
+    out = str_cat(out, hs_s(" query=["));
+    out = str_cat(out, h_pairs(&r.query));
+    out = str_cat(out, hs_s("] headers=["));
+    out = str_cat(out, h_pairs(&r.headers));
+    out = str_cat(out, hs_s("] body="));
+    out = str_cat(out, h_esc(r.body));
+    return out;
+}
+
+fn h_req(method_: string, path: string, query: Vec<HsPair>, headers: Vec<HsPair>, body: string) -> HsRequest {
+    return HsRequest {
+        method_: hs_s(method_), path: hs_s(path), query: query,
+        headers: headers, body: hs_s(body)
+    };
+}
+
+fn h_no_pairs() -> Vec<HsPair> {
+    return Vec::new();
+}
+
+fn h_pairs1(k: string, v: string) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(hs_s(k), hs_s(v)));
+    return out;
+}
+
+fn h_pairs2(k1: string, v1: string, k2: string, v2: string) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(hs_s(k1), hs_s(v1)));
+    out.push(hs_pair(hs_s(k2), hs_s(v2)));
+    return out;
+}
+
+fn h_pairs3(k1: string, v1: string, k2: string, v2: string, k3: string, v3: string) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(hs_s(k1), hs_s(v1)));
+    out.push(hs_pair(hs_s(k2), hs_s(v2)));
+    out.push(hs_pair(hs_s(k3), hs_s(v3)));
+    return out;
+}
+
+fn h_pairs1s(k: string, v: Str) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(hs_s(k), v));
+    return out;
+}
+
+fn h_pairs2s(k1: string, v1: string, k2: string, v2: Str) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(hs_s(k1), hs_s(v1)));
+    out.push(hs_pair(hs_s(k2), v2));
+    return out;
+}
+
+fn h_pairs_ss(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    out.push(hs_pair(k1, v1));
+    out.push(hs_pair(k2, v2));
+    return out;
+}
+
+fn h_cases(prefix: string, cases: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(cases) {
+        let label: Str = str_cat(hs_s(prefix), hs_int_str(i));
+        h_print(label, h_esc(cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_reset_handler(host: &HsHost) {
+    host.handler_rules = Vec::new();
+    host.handler_log = Vec::new();
+}
+
+fn h_rule(host: &HsHost, operation: string, action: i64, status: i64, headers: Vec<HsPair>, body: string, message: string) {
+    host.handler_rules.push(HsHandlerRule {
+        operation: hs_s(operation), action: action, status: status,
+        headers: headers, body: hs_s(body), message: hs_s(message)
+    });
+}
+
+fn h_rule_s(host: &HsHost, operation: string, action: i64, status: i64, headers: Vec<HsPair>, body: Str, message: string) {
+    host.handler_rules.push(HsHandlerRule {
+        operation: hs_s(operation), action: action, status: status,
+        headers: headers, body: body, message: hs_s(message)
+    });
+}
+
+fn h_show_log(host: &HsHost, label: Str) {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(host.handler_log) {
+        if i > 0 { out = str_cat(out, hs_s("|")); };
+        out = str_cat(out, host.handler_log[i]);
+        i = i + 1;
+    }
+    h_print(label, h_esc(out));
+}
+
+fn h_show_defect_log(host: &HsHost, label: Str) {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(host.defect_log) {
+        if i > 0 { out = str_cat(out, hs_s("|")); };
+        out = str_cat(out, host.defect_log[i]);
+        i = i + 1;
+    }
+    h_print(label, h_esc(out));
+    host.defect_log = Vec::new();
+}
+
+fn h_run_handle(host: &HsHost, label: Str, password: Option<Str>, request: HsRequest) {
+    let response: HsResponse = hs_handle(host, password, &request);
+    praw(label, h_esc(h_show_response(response)));
+    h_show_log(host, str_cat(label, hs_s("_log")));
+    h_show_defect_log(host, str_cat(label, hs_s("_defect")));
+    h_reset_handler(host);
+}
+
+fn h_run_handle_sha(host: &HsHost, label: Str, password: Option<Str>, request: HsRequest) {
+    let response: HsResponse = hs_handle(host, password, &request);
+    praw(label, h_esc(h_show_response_sha(response)));
+    h_show_log(host, str_cat(label, hs_s("_log")));
+    h_show_defect_log(host, str_cat(label, hs_s("_defect")));
+    h_reset_handler(host);
+}
+
+fn h_some_pw() -> Option<Str> {
+    return Some(hs_s("secret"));
+}
+
+fn h_tmp_root() -> Str {
+    return hs_s("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-ae3-evidence/http_server/work/hstmp");
+}
+
+fn h_hex16(v: u64) -> Str {
+    let out: Str = hs_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        out = str_cat(out, hs_sub(hs_s("0123456789abcdef"), ((v >> (shift as u64)) & 15) as i64, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_part_1(host: &HsHost) {
+    let pct: Vec<Str> = Vec::new();
+    pct.push(hs_s("")); pct.push(hs_s("abc")); pct.push(hs_s("a+b"));
+    pct.push(hs_s("%41%42")); pct.push(hs_s("%4")); pct.push(hs_s("%zz"));
+    pct.push(hs_s("%")); pct.push(hs_s("a%2fb")); pct.push(hs_s("%C3%A9"));
+    pct.push(hs_s("100%")); pct.push(hs_s("%4g")); pct.push(hs_s("++"));
+    pct.push(hs_s("%25"));
+    let x00: Str = hs_s("x");
+    x00 = str_cat(x00, hs_byte_str(0));
+    x00 = str_cat(x00, hs_s("y"));
+    let pct_raw: Vec<Str> = Vec::new();
+    pct_raw.push(hs_s("x%00y"));
+    let i: i64 = 0;
+    while i < len(pct) {
+        h_print(str_cat(hs_s("pct"), hs_int_str(i)), h_esc(hs_percent_decode(pct[i])));
+        i = i + 1;
+    }
+    h_print(hs_s("pct13"), h_esc(hs_percent_decode(pct_raw[0])));
+}
+
+fn h_part_1d(host: &HsHost) {
+    let pctpath: Vec<Str> = Vec::new();
+    pctpath.push(hs_s("")); pctpath.push(hs_s("/")); pctpath.push(hs_s("/api/info"));
+    pctpath.push(hs_s("/%61pi/info")); pctpath.push(hs_s("/%61uth/x"));
+    pctpath.push(hs_s("/a%2Fb")); pctpath.push(hs_s("/a%5Cb"));
+    pctpath.push(hs_s("/a%3Fb")); pctpath.push(hs_s("/a%23b"));
+    pctpath.push(hs_s("/a+b")); pctpath.push(hs_s("/%41pi"));
+    pctpath.push(hs_s("/x/%61pi")); pctpath.push(hs_s("/api%2finfo"));
+    pctpath.push(hs_s("relative")); pctpath.push(hs_s("/%zz"));
+    pctpath.push(hs_s("/a%2fb/c")); pctpath.push(hs_s("/%61%70%69"));
+    pctpath.push(hs_s("/auth%2fx")); pctpath.push(hs_s("//api"));
+    pctpath.push(hs_s("/%2e%2e/x"));
+    let i: i64 = 0;
+    while i < len(pctpath) {
+        h_print(str_cat(hs_s("pctpath"), hs_int_str(i)), h_esc(hs_percent_decode_path(pctpath[i])));
+        i = i + 1;
+    }
+}
+
+fn h_part_1c(host: &HsHost) {
+    let queries: Vec<Str> = Vec::new();
+    queries.push(hs_s("")); queries.push(hs_s("a=1&b=2")); queries.push(hs_s("a"));
+    queries.push(hs_s("a=")); queries.push(hs_s("=v")); queries.push(hs_s("a=1&&b=2"));
+    queries.push(hs_s("a+b=c+d")); queries.push(hs_s("a=%41"));
+    queries.push(hs_s("a=1&a=2")); queries.push(hs_s("a=b=c"));
+    queries.push(hs_s("&")); queries.push(hs_s("a=%zz")); queries.push(hs_s("x=1;y=2"));
+    let i: i64 = 0;
+    while i < len(queries) {
+        let q: Vec<HsPair> = hs_parse_query(queries[i]);
+        h_print(str_cat(hs_s("query"), hs_int_str(i)), h_esc(h_pairs(&q)));
+        i = i + 1;
+    }
+    let targets: Vec<Str> = Vec::new();
+    targets.push(hs_s("/api/info")); targets.push(hs_s("/api/info#frag"));
+    targets.push(hs_s("/api/info?a=1#frag")); targets.push(hs_s("/x?"));
+    targets.push(hs_s("/x?#f")); targets.push(hs_s("#only"));
+    targets.push(hs_s("")); targets.push(hs_s("/a#b?c=1"));
+    targets.push(hs_s("/x?a=1&b"));
+    i = 0;
+    while i < len(targets) {
+        let t: HsTarget = hs_split_target(targets[i]);
+        let v: Str = str_cat(t.path, hs_s(" | "));
+        v = str_cat(v, h_pairs(&t.query));
+        h_print(str_cat(hs_s("target"), hs_int_str(i)), h_esc(v));
+        i = i + 1;
+    }
+    let trims: Vec<Str> = Vec::new();
+    trims.push(hs_s("")); trims.push(hs_s("  x  ")); trims.push(hs_s("\tx\t"));
+    trims.push(hs_s("x\r")); trims.push(hs_s(" \t ")); trims.push(hs_s("a b"));
+    trims.push(hs_s("\rx"));
+    i = 0;
+    while i < len(trims) {
+        h_print(str_cat(hs_s("trim"), hs_int_str(i)), h_esc(hs_trim(trims[i])));
+        i = i + 1;
+    }
+    let r0q: Vec<HsPair> = Vec::new();
+    r0q.push(hs_pair(hs_s("a"), hs_s("1")));
+    r0q.push(hs_pair(hs_s("a"), hs_s("2")));
+    let r0: HsRequest = h_req("GET", "/p", r0q, h_pairs2("x-test", "v", "host", "h"), "");
+    po(hs_s("header_hit"), hs_header(&r0, hs_s("X-TEST")));
+    po(hs_s("header_miss"), hs_header(&r0, hs_s("nope")));
+    po(hs_s("query_hit"), hs_query_param(&r0, hs_s("a")));
+    po(hs_s("query_miss"), hs_query_param(&r0, hs_s("z")));
+}
+
+fn h_part_1b(host: &HsHost) {
+    let chunks: Vec<Str> = Vec::new();
+    chunks.push(hs_s("0\r\n\r\n"));
+    chunks.push(hs_s("3\r\nabc\r\n0\r\n\r\n"));
+    chunks.push(hs_s("3;ext=1\r\nabc\r\n0\r\n"));
+    chunks.push(hs_s("A\r\n0123456789\r\n0\r\n"));
+    chunks.push(hs_s("a\n0123456789\n0\n"));
+    chunks.push(hs_s("zz\r\nabc\r\n"));
+    chunks.push(hs_s("5\r\nabc\r\n"));
+    chunks.push(hs_s(""));
+    chunks.push(hs_s("3\r\nabc"));
+    chunks.push(hs_s("3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"));
+    chunks.push(hs_s(" 3 \r\nabc\r\n0\r\n"));
+    chunks.push(hs_s("-1\r\nabc\r\n"));
+    chunks.push(hs_s("3\r\nabcXX0\r\n\r\n"));
+    chunks.push(hs_s("0\n"));
+    chunks.push(hs_s("10\r\nshort"));
+    let i: i64 = 0;
+    while i < len(chunks) {
+        let r: HsChunkResult = hs_decode_chunked(chunks[i]);
+        let v: Str = hs_s("");
+        if r.ok { v = str_cat(hs_s("ok:"), r.body); }
+        else { v = str_cat(hs_s("err:"), r.error); };
+        h_print(str_cat(hs_s("chunk"), hs_int_str(i)), h_esc(v));
+        i = i + 1;
+    }
+}
+
+fn h_part_2(host: &HsHost) {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hs_s("GET /api/info HTTP/1.1\r\nHost: example\r\n\r\n"));
+    cases.push(hs_s("GET /api/info?a=1&b=x+y HTTP/1.1\r\nHost: h\r\nX-A: 1\r\nX-A: 2\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.0\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/2.0\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /x\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET  /x  HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("get /x HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nBadLine\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nBad Name: v\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\n: v\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: -1\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3.5\r\n\r\n"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nabc"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabcdef"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: Chunked\r\n\r\nzz\r\n"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\n\r\nab"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nX-Raw-Path: /spoof\r\n\r\n"));
+    cases.push(hs_s("GET /api/info#frag HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /%61pi/info HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET /a%2Fb?x=%41 HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s(""));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\nHost: h\n\n"));
+    cases.push(hs_s("\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nX-Empty:\r\nX-Space:   v  \r\n\r\n"));
+    cases.push(hs_s("POST /x HTTP/1.1\r\nHost: h\r\n\r\nrawbody-no-cl"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHOST: h\r\n\r\n"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 03\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: +3\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 0x3\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3_0\r\n\r\nabc"));
+    cases.push(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nContent-Length: 999999999999999999999\r\n\r\nabc"));
+    cases.push(hs_s("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n"));
+    cases.push(hs_s("GET http://example.com/api/info HTTP/1.1\r\nHost: h\r\n\r\n"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: HsParseResult = hs_parse_request(cases[i]);
+        let v: Str = hs_s("");
+        if r.ok { v = str_cat(hs_s("ok:"), h_show_request(r.request)); }
+        else { v = str_cat(hs_s("err:"), r.error); };
+        h_print(str_cat(hs_s("parse"), hs_int_str(i)), h_esc(v));
+        i = i + 1;
+    }
+}
+
+fn h_part_2b(host: &HsHost) {
+    let nums: Vec<Str> = Vec::new();
+    nums.push(hs_s("")); nums.push(hs_s(" ")); nums.push(hs_s("0"));
+    nums.push(hs_s("-0")); nums.push(hs_s("42")); nums.push(hs_s(" 42 "));
+    nums.push(hs_s("+42")); nums.push(hs_s("3.14")); nums.push(hs_s(".5"));
+    nums.push(hs_s("5.")); nums.push(hs_s("1e3")); nums.push(hs_s("1E-3"));
+    nums.push(hs_s("1e+3")); nums.push(hs_s("0x1F")); nums.push(hs_s("0Xff"));
+    nums.push(hs_s("0b101")); nums.push(hs_s("0o17")); nums.push(hs_s("-0x10"));
+    nums.push(hs_s("0x")); nums.push(hs_s("0xg")); nums.push(hs_s("0b2"));
+    nums.push(hs_s("Infinity")); nums.push(hs_s("+Infinity"));
+    nums.push(hs_s("-Infinity")); nums.push(hs_s("inf")); nums.push(hs_s("INF"));
+    nums.push(hs_s("infinity")); nums.push(hs_s("nan")); nums.push(hs_s("NaN"));
+    nums.push(hs_s("1_000")); nums.push(hs_s("1x")); nums.push(hs_s("12px"));
+    nums.push(hs_s("1e999")); nums.push(hs_s("-1e999")); nums.push(hs_s("1e-999"));
+    nums.push(hs_s("0.1")); nums.push(hs_s("9007199254740993"));
+    nums.push(hs_s("0x20000000000001")); nums.push(hs_s("."));
+    nums.push(hs_s("e3")); nums.push(hs_s("1e")); nums.push(hs_s("+"));
+    nums.push(hs_s("-")); nums.push(hs_s("007"));
+    nums.push(hs_s("0.30000000000000004")); nums.push(hs_s("5e-324"));
+    nums.push(hs_s("2.5e-324")); nums.push(hs_s("1.7976931348623157e308"));
+    nums.push(hs_s("0b")); nums.push(hs_s(" 0x10 ")); nums.push(hs_s("1.e3"));
+    nums.push(hs_s(".e3")); nums.push(hs_s("0o8"));
+    nums.push(hs_s("123456789012345678901234567890"));
+    let i: i64 = 0;
+    while i < len(nums) {
+        let num_r: HsNumResult = hs_js_number_of_string(nums[i]);
+        if num_r.some {
+            h_print(str_cat(hs_s("num"), hs_int_str(i)),
+                str_cat(hs_s("bits="), h_hex16(num_r.bits)));
+        } else {
+            h_print(str_cat(hs_s("num"), hs_int_str(i)), hs_s("none"));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_part_3(host: &HsHost) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(hs_jfield(hs_s("a"), JsonT::JNumber(hs_s("1"))));
+    praw(hs_s("json_resp"), h_esc(h_show_response(hs_json_response(200, JsonT::JObject(fields)))));
+    praw(hs_s("json_resp201"), h_esc(h_show_response(hs_json_response(201, hs_jstr(hs_s("x"))))));
+    praw(hs_s("err_known"), h_esc(h_show_response(hs_error_response(hs_s("ForbiddenError"), hs_s("no")))));
+    praw(hs_s("err_unknown"), h_esc(h_show_response(hs_error_response(hs_s("WeirdTag"), hs_s("msg")))));
+    praw(hs_s("err_esc"), h_esc(h_show_response(hs_error_response(hs_s("UnknownError"), hs_s("a\"b\nc")))));
+    let storage: Vec<Str> = Vec::new();
+    storage.push(hs_s("database is locked"));
+    storage.push(hs_s("Database Table Is Locked!"));
+    storage.push(hs_s("SQLITE_BUSY (5)"));
+    storage.push(hs_s("sqlite_locked"));
+    storage.push(hs_s("attempt to write a readonly database"));
+    storage.push(hs_s("read-only file system"));
+    storage.push(hs_s("SQLITE_READONLY"));
+    storage.push(hs_s("disk I/O error"));
+    storage.push(hs_s("sqlite_ioerr"));
+    storage.push(hs_s("database disk image is malformed"));
+    storage.push(hs_s("file is not a database"));
+    storage.push(hs_s("sqlite_corrupt"));
+    storage.push(hs_s("sqlite_notadb"));
+    storage.push(hs_s("database or disk is full"));
+    storage.push(hs_s("sqlite_full"));
+    storage.push(hs_s("unable to open database file"));
+    storage.push(hs_s("sqlite_cantopen"));
+    storage.push(hs_s("some other failure"));
+    storage.push(hs_s(""));
+    storage.push(hs_s("locked database is"));
+    let i: i64 = 0;
+    while i < len(storage) {
+        match hs_storage_failure_message(storage[i]) {
+            None => { h_print(str_cat(hs_s("storage"), hs_int_str(i)), hs_s("none")); },
+            Some(v) => { h_print(str_cat(hs_s("storage"), hs_int_str(i)), h_esc(str_cat(hs_s("some:"), v))); }
+        };
+        i = i + 1;
+    }
+    let req1: HsRequest = h_req("POST", "/api/x", h_no_pairs(), h_no_pairs(), "");
+    praw(hs_s("defect_fail"), h_esc(h_show_response(hs_defect_response(host, &req1, hs_s("Failure(\"boom\")")))));
+    h_show_defect_log(host, hs_s("defect_fail_log"));
+    let req2: HsRequest = h_req("GET", "/api/y", h_no_pairs(), h_no_pairs(), "");
+    praw(hs_s("defect_storage"), h_esc(h_show_response(hs_defect_response(host, &req2, hs_s("Failure(\"database is locked\")")))));
+    h_show_defect_log(host, hs_s("defect_storage_log"));
+    let req3: HsRequest = h_req("GET", "/api/z", h_no_pairs(), h_no_pairs(), "");
+    praw(hs_s("defect_sys"), h_esc(h_show_response(hs_defect_response(host, &req3, hs_s("Sys_error(\"disk I/O error\")")))));
+    h_show_defect_log(host, hs_s("defect_sys_log"));
+    praw(hs_s("encode_fail"), h_esc(h_show_response(hs_encode_failure_response(host, hs_s("json"), hs_s("ep"), hs_s("GET /api/x"), hs_s("bad shape")))));
+    h_show_defect_log(host, hs_s("encode_fail_log"));
+    let long_reason: Str = hs_repeat(hs_s("r"), 1030);
+    praw(hs_s("encode_fail_long"), h_esc(h_show_response(hs_encode_failure_response(host, hs_s("k"), hs_s("e"), hs_s("r"), long_reason))));
+    h_show_defect_log(host, hs_s("encode_fail_long_log"));
+    let exact_reason: Str = hs_repeat(hs_s("r"), 1024);
+    let _ignored: HsResponse = hs_encode_failure_response(host, hs_s("k"), hs_s("e"), hs_s("r"), exact_reason);
+    h_show_defect_log(host, hs_s("encode_fail_exact_log"));
+}
+
+fn h_part_4(host: &HsHost) {
+    let b64s: Vec<Str> = Vec::new();
+    b64s.push(hs_s("")); b64s.push(hs_s("TWFu")); b64s.push(hs_s("TWE="));
+    b64s.push(hs_s("TQ==")); b64s.push(hs_s("TWFuZA=="));
+    b64s.push(hs_s("TW Fu\nZA==")); b64s.push(hs_s("!!!"));
+    b64s.push(hs_s("T")); b64s.push(hs_s("TQ")); b64s.push(hs_s("TWE"));
+    b64s.push(hs_s("b3BlbmNvZGU6c2VjcmV0")); b64s.push(hs_s("b3BlbmNvZGU="));
+    b64s.push(hs_s("Og==")); b64s.push(hs_s("####")); b64s.push(hs_s("TWFu####"));
+    let i: i64 = 0;
+    while i < len(b64s) {
+        match hs_base64_decode(b64s[i]) {
+            None => { h_print(str_cat(hs_s("b64_"), hs_int_str(i)), hs_s("none")); },
+            Some(v) => { h_print(str_cat(hs_s("b64_"), hs_int_str(i)), h_esc(str_cat(hs_s("some:"), v))); }
+        };
+        i = i + 1;
+    }
+}
+
+fn h_part_4d(host: &HsHost) {
+    let creds: Vec<HsRequest> = Vec::new();
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_no_pairs(), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "basic b3BlbmNvZGU6c2VjcmV0"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic  b3BlbmNvZGU6c2VjcmV0"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic\tb3BlbmNvZGU6c2VjcmV0"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Bearer xyz"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic"), ""));
+    let i: i64 = 0;
+    while i < len(creds) {
+        let c: HsCredential = hs_credential_of_request(&creds[i]);
+        h_print(str_cat(hs_s("cred"), hs_int_str(i)), h_esc(hs_cat3(c.username, hs_s("|"), c.password)));
+        i = i + 1;
+    }
+}
+
+fn h_part_4e(host: &HsHost) {
+    let creds: Vec<HsRequest> = Vec::new();
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic !!!"), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic Og=="), ""));
+    creds.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic dXNlcg=="), ""));
+    creds.push(h_req("GET", "/p", h_pairs1("auth_token", "b3BlbmNvZGU6c2VjcmV0"), h_pairs1("authorization", "Basic dXNlcg=="), ""));
+    creds.push(h_req("GET", "/p", h_pairs1("auth_token", ""), h_pairs1("authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), ""));
+    creds.push(h_req("GET", "/p", h_pairs1("auth_token", "!!!"), h_no_pairs(), ""));
+    let i: i64 = 0;
+    while i < len(creds) {
+        let c: HsCredential = hs_credential_of_request(&creds[i]);
+        h_print(str_cat(hs_s("cred"), hs_int_str(i + 7)), h_esc(hs_cat3(c.username, hs_s("|"), c.password)));
+        i = i + 1;
+    }
+}
+
+fn h_part_4b(host: &HsHost) {
+    let plain: HsRequest = h_req("GET", "/p", h_no_pairs(), h_no_pairs(), "");
+    pb(hs_s("auth_none"), hs_authorized(host, None, &plain));
+    pb(hs_s("auth_empty_pw"), hs_authorized(host, Some(hs_s("")), &plain));
+    let ok_req: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), "");
+    pb(hs_s("auth_ok"), hs_authorized(host, h_some_pw(), &ok_req));
+    let bad_user: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic dXNlcjpwYXNz"), "");
+    pb(hs_s("auth_bad_user"), hs_authorized(host, h_some_pw(), &bad_user));
+    let bad_pw: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("authorization", "Basic b3BlbmNvZGU6d3Jvbmc="), "");
+    pb(hs_s("auth_bad_pw"), hs_authorized(host, h_some_pw(), &bad_pw));
+    pb(hs_s("auth_none_req"), hs_authorized(host, h_some_pw(), &plain));
+    let config: AuthConfig = AuthConfig { password: Some(hs_s("secret")), username: hs_s("opencode") };
+    let session_token: Str = hs_s("none");
+    match sauth_issue_session(config, 1700000000000) {
+        Some(t) => { session_token = t; },
+        None => {}
+    };
+    pi(hs_s("session_token_len"), hs_len(session_token));
+    let session_b64: Str = hs_base64_encode(str_cat(hs_s("opencode:"), session_token));
+    let session_req: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1s("authorization", str_cat(hs_s("Basic "), session_b64)), "");
+    pb(hs_s("auth_session_pw"), hs_authorized(host, h_some_pw(), &session_req));
+}
+
+fn h_part_4c(host: &HsHost) {
+    let plain: HsRequest = h_req("GET", "/p", h_no_pairs(), h_no_pairs(), "");
+    let config: AuthConfig = AuthConfig { password: Some(hs_s("secret")), username: hs_s("opencode") };
+    let session_token: Str = hs_s("none");
+    match sauth_issue_session(config, 1700000000000) {
+        Some(t) => { session_token = t; },
+        None => {}
+    };
+    hs_set_server_port(host, 4096);
+    let c1: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "localhost:9999", "cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_ok"), hs_authorized(host, h_some_pw(), &c1));
+    let c2: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "localhost:9999", "cookie", str_cat(hs_s("opencode_session_9999="), session_token)), "");
+    pb(hs_s("cookie_wrong_port"), hs_authorized(host, h_some_pw(), &c2));
+    let multi: Str = hs_s("a=1; opencode_session_4096=");
+    multi = str_cat(multi, session_token);
+    multi = str_cat(multi, hs_s("; b=2"));
+    let c3: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "localhost:9999", "cookie", multi), "");
+    pb(hs_s("cookie_multi"), hs_authorized(host, h_some_pw(), &c3));
+    let c4: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2("host", "localhost:9999", "cookie", "opencode_session_4096=12345.bogus"), "");
+    pb(hs_s("cookie_bad_token"), hs_authorized(host, h_some_pw(), &c4));
+    let c5: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2("host", "localhost:9999", "cookie", "opencode_session_4096"), "");
+    pb(hs_s("cookie_no_eq"), hs_authorized(host, h_some_pw(), &c5));
+    let c6: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2("host", "localhost:9999", "cookie", "opencode_session_4096="), "");
+    pb(hs_s("cookie_empty_val"), hs_authorized(host, h_some_pw(), &c6));
+    pb(hs_s("cookie_other_pw"), hs_authorized(host, Some(hs_s("other")), &c1));
+    host.server_port = None;
+    let c7: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "example.com:4096", "cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_host_port"), hs_authorized(host, h_some_pw(), &c7));
+    let c8: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "example.com", "cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_host_noport"), hs_authorized(host, h_some_pw(), &c8));
+    let c9: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1s("cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_no_host"), hs_authorized(host, h_some_pw(), &c9));
+    let c10: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "example.com:abc", "cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_host_badport"), hs_authorized(host, h_some_pw(), &c10));
+    let c11: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs2s("host", "[::1]:4096", "cookie", str_cat(hs_s("opencode_session_4096="), session_token)), "");
+    pb(hs_s("cookie_host_ipv6"), hs_authorized(host, h_some_pw(), &c11));
+    praw(hs_s("unauth_plain"), h_esc(h_show_response(hs_unauthorized(&plain))));
+    let nav: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("sec-fetch-mode", "navigate"), "");
+    praw(hs_s("unauth_navigate"), h_esc(h_show_response(hs_unauthorized(&nav))));
+    let cors_mode: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("sec-fetch-mode", "cors"), "");
+    praw(hs_s("unauth_fetch"), h_esc(h_show_response(hs_unauthorized(&cors_mode))));
+    let nocors: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("sec-fetch-mode", "no-cors"), "");
+    praw(hs_s("unauth_no_cors_mode"), h_esc(h_show_response(hs_unauthorized(&nocors))));
+}
+
+fn h_part_5(host: &HsHost) {
+    let ev_fields: Vec<JsonTField> = Vec::new();
+    ev_fields.push(hs_jfield(hs_s("type"), hs_jstr(hs_s("x"))));
+    p(hs_s("event_frame"), hs_event_frame(JsonT::JObject(ev_fields)));
+    p(hs_s("heartbeat"), hs_heartbeat_frame());
+    let sse: Vec<HsPair> = hs_sse_headers();
+    p(hs_s("sse_headers"), h_pairs(&sse));
+    let ev_req: HsRequest = h_req("GET", "/api/event", h_no_pairs(), h_no_pairs(), "");
+    praw(hs_s("event_resp1"), h_esc(h_show_response(hs_event_response(host, &ev_req))));
+    let ev_req2: HsRequest = h_req("GET", "/api/event", h_pairs1("types", "a,b"), h_no_pairs(), "");
+    praw(hs_s("event_resp2"), h_esc(h_show_response(hs_event_response(host, &ev_req2))));
+    praw(hs_s("event_resp3"), h_esc(h_show_response(hs_event_response(host, &ev_req))));
+    let am: Vec<Str> = Vec::new();
+    am.push(hs_s("/api/agent")); am.push(hs_s("/api/agent/abc"));
+    am.push(hs_s("/api/event")); am.push(hs_s("/nope"));
+    am.push(hs_s("/api/session")); am.push(hs_s("/auth/connect/xyz"));
+    am.push(hs_s("/api/experimental/artifacts/1")); am.push(hs_s("/api/agent/"));
+    let i: i64 = 0;
+    while i < len(am) {
+        let methods: Vec<Str> = hs_allowed_methods(host, am[i]);
+        h_print(str_cat(hs_s("allowed"), hs_int_str(i)), h_esc(hs_join(&methods, hs_s(","))));
+        i = i + 1;
+    }
+    host.openapi_document = None;
+    let gen: HsResponse = hs_openapi_response(host);
+    psha(hs_s("openapi_generated"), gen.body);
+    p(hs_s("openapi_generated_head"), hs_sub(gen.body, 0, 160));
+    pi(hs_s("openapi_generated_status"), gen.status);
+    host.openapi_document = Some(hs_s("{\"custom\":true}"));
+    praw(hs_s("openapi_custom"), h_esc(h_show_response(hs_openapi_response(host))));
+    host.openapi_document = None;
+}
+
+fn h_show_web(host: &HsHost, label: Str, request: HsRequest) {
+    let r: HsOptResponse = hs_web_ui_response(host, &request);
+    if r.some {
+        praw(label, h_esc(str_cat(hs_s("some:"), h_show_response(r.response))));
+    } else {
+        praw(label, hs_s("none"));
+    };
+}
+
+fn h_show_web_sha(host: &HsHost, label: Str, request: HsRequest) {
+    let r: HsOptResponse = hs_web_ui_response(host, &request);
+    if r.some {
+        praw(label, h_esc(str_cat(hs_s("some:"), h_show_response_sha(r.response))));
+    } else {
+        praw(label, hs_s("none"));
+    };
+}
+
+fn h_fs_add(host: &HsHost, path: Str, content: string) {
+    host.fs_files.push(HsDiskFile { path: path, content: hs_s(content), is_dir: false });
+}
+
+fn h_part_6(host: &HsHost) {
+    let wp: Vec<Str> = Vec::new();
+    wp.push(hs_s("/")); wp.push(hs_s("")); wp.push(hs_s("/index.html"));
+    wp.push(hs_s("/a/b/../c")); wp.push(hs_s("/a/./b")); wp.push(hs_s("/a//b"));
+    wp.push(hs_s("/a/b/")); wp.push(hs_s("/..")); wp.push(hs_s("/."));
+    wp.push(hs_s("/a/..")); wp.push(hs_s("/a/."));
+    wp.push(hs_s("/%2e%2e/x")); wp.push(hs_s("/a/%2E/b"));
+    wp.push(hs_s("/a/.%2e/b")); wp.push(hs_s("/a/%2e./b"));
+    wp.push(hs_s("/a\\b\\c")); wp.push(hs_s("\\\\host\\path"));
+    wp.push(hs_s("/\\host/path")); wp.push(hs_s("//host/path"));
+    wp.push(hs_s("http://example.com/a/b")); wp.push(hs_s("https://example.com"));
+    wp.push(hs_s("http://example.com")); wp.push(hs_s("HTTP://EXAMPLE.COM/X"));
+    wp.push(hs_s("/a b/c")); wp.push(hs_s("/a<b>"));
+    let cafe: Str = hs_s("/caf");
+    cafe = str_cat(cafe, hs_byte_str(195));
+    cafe = str_cat(cafe, hs_byte_str(169));
+    wp.push(cafe);
+    wp.push(hs_s("/a%20b")); wp.push(hs_s("/x?y")); wp.push(hs_s("/a^b`c{d}"));
+    wp.push(hs_s("relative/path")); wp.push(hs_s("/a/../../b"));
+    wp.push(hs_s("/....//x")); wp.push(hs_s("http:///x"));
+    wp.push(hs_s("https://h/a/../b")); wp.push(hs_s("/a/%2e%2e/%2e%2e/b"));
+    wp.push(hs_s("/trailing/.."));
+    let i: i64 = 0;
+    while i < len(wp) {
+        h_print(str_cat(hs_s("webpath"), hs_int_str(i)), h_esc(hs_web_pathname(wp[i])));
+        i = i + 1;
+    }
+    let get_root: HsRequest = h_req("GET", "/", h_no_pairs(), h_no_pairs(), "");
+    h_show_web(host, hs_s("web_root"), get_root);
+    h_show_web(host, hs_s("web_index"), h_req("GET", "/index.html", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_appjs"), h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_spa"), h_req("GET", "/some/spa/route", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_api_none"), h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_api_root_none"), h_req("GET", "/api", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_auth_none"), h_req("GET", "/auth/connect/x", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_openapi_none"), h_req("GET", "/openapi.json", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_doubleslash"), h_req("GET", "//api/agent", h_no_pairs(), h_pairs1("x-raw-path", "//api/agent"), ""));
+    h_show_web(host, hs_s("web_missing_static"), h_req("GET", "/_assets/missing.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_missing_static2"), h_req("GET", "/sw.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_head"), h_req("HEAD", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_post"), h_req("POST", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_post_spa"), h_req("POST", "/spa", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web_sha(host, hs_s("web_favicon"), h_req("GET", "/favicon.ico", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web_sha(host, hs_s("web_favicon_head"), h_req("HEAD", "/favicon.ico", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web_favicon_post"), h_req("POST", "/favicon.ico", h_no_pairs(), h_no_pairs(), ""));
+    let etag: Str = hs_s("?");
+    let appjs_req: HsRequest = h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), "");
+    let appjs_resp: HsOptResponse = hs_web_ui_response(host, &appjs_req);
+    if appjs_resp.some {
+        match hs_assoc(&appjs_resp.response.headers, hs_s("etag")) {
+            Some(e) => { etag = e; },
+            None => {}
+        };
+    };
+    p(hs_s("web_etag"), etag);
+    h_show_web(host, hs_s("web_inm_hit"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1s("if-none-match", etag), ""));
+    h_show_web(host, hs_s("web_inm_weak"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1s("if-none-match", str_cat(hs_s("W/"), etag)), ""));
+    h_show_web(host, hs_s("web_inm_star"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("if-none-match", "*"), ""));
+    h_show_web(host, hs_s("web_inm_miss"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("if-none-match", "\"other\""), ""));
+    h_show_web(host, hs_s("web_inm_list"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1s("if-none-match", str_cat(hs_s("\"x\", "), etag)), ""));
+    h_show_web(host, hs_s("web_raw_encoded_api"), h_req("GET", "/%61pi/info", h_no_pairs(), h_pairs1("x-raw-path", "/%61pi/info"), ""));
+    h_show_web(host, hs_s("web_raw_backslash"), h_req("GET", "/assets\\app.js", h_no_pairs(), h_pairs1("x-raw-path", "/assets\\app.js"), ""));
+    h_show_web(host, hs_s("web_raw_dotseg"), h_req("GET", "/x/../app.js", h_no_pairs(), h_pairs1("x-raw-path", "/x/../app.js"), ""));
+    h_show_web(host, hs_s("web_raw_abs"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("x-raw-path", "http://h/app.js"), ""));
+    h_show_web(host, hs_s("web_raw_authority"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("x-raw-path", "/\\evil/app.js"), ""));
+}
+
+fn h_part_7(host: &HsHost) {
+    let themed: Str = hs_s("<html><head><script id=\"oc-theme-preload-script\">var t=1;</script></head><body>x</body></html>");
+    let files: Vec<HsPair> = Vec::new();
+    files.push(hs_pair(hs_s("index.html"), themed));
+    files.push(hs_pair(hs_s("app.js"), hs_s("APPJS")));
+    files.push(hs_pair(hs_s("style.css"), hs_s("CSS")));
+    files.push(hs_pair(hs_s("favicon.ico"), hs_s("ICONBYTES")));
+    let brotli: Vec<HsPair> = Vec::new();
+    brotli.push(hs_pair(hs_s("app.js"), hs_s("BRBYTES")));
+    hs_register_web_assets(host, files, brotli);
+    h_show_web(host, hs_s("web2_root"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web2_appjs_plain"), h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web2_appjs_br"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("accept-encoding", "gzip, br"), ""));
+    h_show_web(host, hs_s("web2_appjs_br_q0"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("accept-encoding", "br;q=0"), ""));
+    h_show_web(host, hs_s("web2_css_br"), h_req("GET", "/style.css", h_no_pairs(), h_pairs1("accept-encoding", "br"), ""));
+    h_show_web(host, hs_s("web2_index_br"), h_req("GET", "/index.html", h_no_pairs(), h_pairs1("accept-encoding", "br"), ""));
+    h_show_web(host, hs_s("web2_favicon"), h_req("GET", "/favicon.ico", h_no_pairs(), h_no_pairs(), ""));
+    let br_etag: Str = hs_s("?");
+    let br_req: HsRequest = h_req("GET", "/app.js", h_no_pairs(), h_pairs1("accept-encoding", "br"), "");
+    let br_resp: HsOptResponse = hs_web_ui_response(host, &br_req);
+    if br_resp.some {
+        match hs_assoc(&br_resp.response.headers, hs_s("etag")) {
+            Some(e) => { br_etag = e; },
+            None => {}
+        };
+    };
+    p(hs_s("web2_br_etag"), br_etag);
+    h_show_web(host, hs_s("web2_inm_br"), h_req("GET", "/app.js", h_no_pairs(), h_pairs2s("accept-encoding", "br", "if-none-match", br_etag), ""));
+    let files3: Vec<HsPair> = Vec::new();
+    files3.push(hs_pair(hs_s("index.html"), hs_s("<script src=\"x.js\" id=\"oc-theme-preload-script\">var t=2;</script>")));
+    hs_register_web_assets(host, files3, Vec::new());
+    h_show_web(host, hs_s("web3_src_theme"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    host.openapi_shell = Some(hs_s("CUSTOM-SHELL"));
+    let files4: Vec<HsPair> = Vec::new();
+    files4.push(hs_pair(hs_s("app.js"), hs_s("ONLYJS")));
+    hs_register_web_assets(host, files4, Vec::new());
+    h_show_web(host, hs_s("web4_noindex"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    hs_register_web_assets(host, Vec::new(), Vec::new());
+    h_show_web(host, hs_s("web5_root"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web5_head"), h_req("HEAD", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web5_post"), h_req("POST", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web5_static"), h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web5_static_post"), h_req("POST", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web_sha(host, hs_s("web5_favicon"), h_req("GET", "/favicon.ico", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("web5_spa"), h_req("GET", "/deep/route", h_no_pairs(), h_no_pairs(), ""));
+    host.openapi_shell = None;
+}
+
+fn h_part_8(host: &HsHost) {
+    let tmp: Str = h_tmp_root();
+    let disk_root: Str = str_cat(tmp, hs_s("/webdisk"));
+    h_fs_add(host, str_cat(disk_root, hs_s("/index.html")), "DISK-INDEX");
+    h_fs_add(host, str_cat(disk_root, hs_s("/app.js")), "DISK-JS");
+    h_fs_add(host, str_cat(disk_root, hs_s("/sub/deep.txt")), "DEEP");
+    h_fs_add(host, str_cat(disk_root, hs_s("/x.br")), "BRFILE");
+    h_fs_add(host, str_cat(disk_root, hs_s("/x.map")), "MAPFILE");
+    h_fs_add(host, str_cat(tmp, hs_s("/secret.txt")), "SECRET");
+    let emb: Vec<HsPair> = Vec::new();
+    emb.push(hs_pair(hs_s("index.html"), hs_s("EMB-INDEX")));
+    emb.push(hs_pair(hs_s("app.js"), hs_s("EMB-JS")));
+    hs_register_web_assets(host, emb, Vec::new());
+    hs_register_web_disk_root(host, disk_root);
+    h_show_web(host, hs_s("disk_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_appjs"), h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_deep"), h_req("GET", "/sub/deep.txt", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_missing_static"), h_req("GET", "/_assets/no.js", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_br_refused"), h_req("GET", "/x.br", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_map_refused"), h_req("GET", "/x.map", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("disk_escape"), h_req("GET", "/secret.txt", h_no_pairs(), h_pairs1("x-raw-path", "/../secret.txt"), ""));
+    h_show_web(host, hs_s("disk_dotseg"), h_req("GET", "/app.js", h_no_pairs(), h_pairs1("x-raw-path", "/sub/../app.js"), ""));
+    po(hs_s("disk_asset_direct"), hs_web_disk_asset(host, hs_s("app.js")));
+    po(hs_s("disk_asset_escape"), hs_web_disk_asset(host, hs_s("../secret.txt")));
+    po(hs_s("disk_asset_dotdot_mid"), hs_web_disk_asset(host, hs_s("sub/../app.js")));
+    po(hs_s("disk_asset_dir"), hs_web_disk_asset(host, hs_s("sub")));
+    po(hs_s("disk_asset_empty"), hs_web_disk_asset(host, hs_s("")));
+    po(hs_s("disk_asset_br"), hs_web_disk_asset(host, hs_s("x.br")));
+    let gap_root: Str = str_cat(tmp, hs_s("/webgap"));
+    h_fs_add(host, str_cat(gap_root, hs_s("/gap.txt")), "GAPFILE");
+    hs_register_web_disk_root(host, gap_root);
+    h_show_web(host, hs_s("gap_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("gap_file"), h_req("GET", "/gap.txt", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("gap_appjs"), h_req("GET", "/app.js", h_no_pairs(), h_no_pairs(), ""));
+    host.env_web_dir = Some(disk_root);
+    hs_register_web_disk_root(host, hs_s(""));
+    h_show_web(host, hs_s("env_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    hs_load_web_bundle_from_env(host);
+    h_show_web(host, hs_s("env_loaded_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    hs_register_web_disk_root(host, hs_s("  "));
+    host.env_web_dir = Some(hs_s(""));
+    h_show_web(host, hs_s("env_empty_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_fs_add(host, hs_s("/hs/oracle/web/index.html"), "SIB-INDEX");
+    h_fs_add(host, hs_s("/hs/oracle/web/sib.txt"), "SIBFILE");
+    let emb2: Vec<HsPair> = Vec::new();
+    emb2.push(hs_pair(hs_s("index.html"), hs_s("EMB-INDEX")));
+    hs_register_web_assets(host, emb2, Vec::new());
+    h_show_web(host, hs_s("sib_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("sib_file"), h_req("GET", "/sib.txt", h_no_pairs(), h_no_pairs(), ""));
+    hs_register_web_assets(host, Vec::new(), Vec::new());
+    h_show_web(host, hs_s("sib_only_index"), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_show_web(host, hs_s("sib_only_file"), h_req("GET", "/sib.txt", h_no_pairs(), h_no_pairs(), ""));
+    let stub_assets: Vec<HsPair> = Vec::new();
+    stub_assets.push(hs_pair(hs_s("index.html"), hs_s("STUB-INDEX")));
+    stub_assets.push(hs_pair(hs_s("app.js"), hs_s("STUB-JS")));
+    hs_register_web_assets(host, stub_assets, Vec::new());
+    hs_register_web_disk_root(host, hs_s(""));
+    host.env_web_dir = Some(hs_s(""));
+    pb(hs_s("bundle_available_default"), hs_web_bundle_available(host));
+    hs_register_web_assets(host, Vec::new(), Vec::new());
+    pb(hs_s("bundle_available_sib"), hs_web_bundle_available(host));
+    let stub_assets2: Vec<HsPair> = Vec::new();
+    stub_assets2.push(hs_pair(hs_s("index.html"), hs_s("STUB-INDEX")));
+    stub_assets2.push(hs_pair(hs_s("app.js"), hs_s("STUB-JS")));
+    hs_register_web_assets(host, stub_assets2, Vec::new());
+    psha(hs_s("favicon_ico"), hs_favicon_ico());
+}
+
+fn h_part_9(host: &HsHost) {
+    let cors: Vec<Str> = Vec::new();
+    cors.push(hs_s("http://localhost:3000")); cors.push(hs_s("http://localhost:"));
+    cors.push(hs_s("http://localhost")); cors.push(hs_s("http://127.0.0.1:8080"));
+    cors.push(hs_s("http://127.0.0.1")); cors.push(hs_s("oc://renderer"));
+    cors.push(hs_s("oc://renderer/x")); cors.push(hs_s("tauri://localhost"));
+    cors.push(hs_s("http://tauri.localhost")); cors.push(hs_s("https://tauri.localhost"));
+    cors.push(hs_s("https://opencode.ai")); cors.push(hs_s("https://app.opencode.ai"));
+    cors.push(hs_s("https://a.b.opencode.ai")); cors.push(hs_s("https://opencode.ai.evil.com"));
+    cors.push(hs_s("https://evilopencode.ai")); cors.push(hs_s("https://.opencode.ai"));
+    cors.push(hs_s("https://-bad.opencode.ai")); cors.push(hs_s("https://bad_host.opencode.ai"));
+    cors.push(hs_s("http://opencode.ai")); cors.push(hs_s("https://opencode.ai:443"));
+    cors.push(hs_s("https://APP.opencode.ai")); cors.push(hs_s(""));
+    cors.push(hs_s("https://a.opencode.ai/path")); cors.push(hs_s("http://localhost:3000.evil"));
+    let i: i64 = 0;
+    while i < len(cors) {
+        let v: bool = hs_cors_origin_allowed(host, cors[i]);
+        let label: Str = str_cat(hs_s("cors"), hs_int_str(i));
+        if v { h_print(label, hs_s("true")); } else { h_print(label, hs_s("false")); };
+        i = i + 1;
+    }
+    let extras: Vec<Str> = Vec::new();
+    extras.push(hs_s("https://custom.example"));
+    hs_set_cors_origins(host, extras);
+    pb(hs_s("cors_custom"), hs_cors_origin_allowed(host, hs_s("https://custom.example")));
+    pb(hs_s("cors_custom_no"), hs_cors_origin_allowed(host, hs_s("https://other.example")));
+    hs_set_cors_origins(host, Vec::new());
+    let ch_req1: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("origin", "http://localhost:1"), "");
+    let ch1: Vec<HsPair> = hs_cors_headers(host, &ch_req1);
+    p(hs_s("cors_headers_ok"), h_pairs(&ch1));
+    let ch_req2: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("origin", "https://evil.com"), "");
+    let ch2: Vec<HsPair> = hs_cors_headers(host, &ch_req2);
+    p(hs_s("cors_headers_bad"), h_pairs(&ch2));
+    let ch_req3: HsRequest = h_req("GET", "/p", h_no_pairs(), h_no_pairs(), "");
+    let ch3: Vec<HsPair> = hs_cors_headers(host, &ch_req3);
+    p(hs_s("cors_headers_none"), h_pairs(&ch3));
+    let pf_req1: HsRequest = h_req("OPTIONS", "/p", h_no_pairs(), h_no_pairs(), "");
+    praw(hs_s("preflight_plain"), h_esc(h_show_response(hs_preflight_response(host, &pf_req1))));
+    let pf_req2: HsRequest = h_req("OPTIONS", "/p", h_no_pairs(), h_pairs2("origin", "http://localhost:2", "access-control-request-headers", "X-Custom, Content-Type"), "");
+    praw(hs_s("preflight_headers"), h_esc(h_show_response(hs_preflight_response(host, &pf_req2))));
+    let pf_req3: HsRequest = h_req("OPTIONS", "/p", h_no_pairs(), h_pairs1("origin", "https://evil.com"), "");
+    praw(hs_s("preflight_bad_origin"), h_esc(h_show_response(hs_preflight_response(host, &pf_req3))));
+    let payload: Vec<Str> = Vec::new();
+    payload.push(hs_s("session.create")); payload.push(hs_s("experimental.session.create"));
+    payload.push(hs_s("session.get")); payload.push(hs_s("experimental.blob.create"));
+    payload.push(hs_s("blob.create")); payload.push(hs_s("fs.write"));
+    payload.push(hs_s("experimental.fs.write")); payload.push(hs_s("experimentalx.session.create"));
+    payload.push(hs_s("experimental.")); payload.push(hs_s("voice.session"));
+    payload.push(hs_s("rpc.call")); payload.push(hs_s(""));
+    i = 0;
+    while i < len(payload) {
+        let v: bool = hs_route_has_payload(payload[i]);
+        let label: Str = str_cat(hs_s("payload"), hs_int_str(i));
+        if v { h_print(label, hs_s("true")); } else { h_print(label, hs_s("false")); };
+        i = i + 1;
+    }
+}
+
+fn h_route_of(op: string) -> PtRoute {
+    let routes: Vec<PtRoute> = pt_routes();
+    let i: i64 = 0;
+    while i < len(routes) {
+        if str_equal(routes[i].operation, hs_s(op)) { return routes[i]; };
+        i = i + 1;
+    }
+    return routes[0];
+}
+
+fn h_uct(label: Str, op: string, headers: Vec<HsPair>, body: string) {
+    let route: PtRoute = h_route_of(op);
+    let request: HsRequest = h_req("GET", "/p", h_no_pairs(), headers, body);
+    let r: HsOptResponse = hs_unsupported_content_type(&request, &route);
+    if r.some {
+        praw(label, h_esc(str_cat(hs_s("some:"), h_show_response(r.response))));
+    } else {
+        praw(label, hs_s("none"));
+    };
+}
+
+fn h_site(host: &HsHost, label: Str, headers: Vec<HsPair>, path: string) {
+    let request: HsRequest = h_req("GET", path, h_no_pairs(), headers, "");
+    pb(label, hs_request_site_rejected(host, &request));
+}
+
+fn h_part_10(host: &HsHost) {
+    h_uct(hs_s("uct_none"), "session.create", h_no_pairs(), "{}");
+    h_uct(hs_s("uct_json"), "session.create", h_pairs1("content-type", "application/json"), "{}");
+    h_uct(hs_s("uct_json_charset"), "session.create", h_pairs1("content-type", "application/json; charset=utf-8"), "{}");
+    h_uct(hs_s("uct_json_case"), "session.create", h_pairs1("content-type", "Application/JSON"), "{}");
+    h_uct(hs_s("uct_text"), "session.create", h_pairs1("content-type", "text/plain"), "{}");
+    h_uct(hs_s("uct_text_params"), "session.create", h_pairs1("content-type", "text/plain; x=1"), "{}");
+    h_uct(hs_s("uct_blob"), "experimental.blob.create", h_pairs1("content-type", "image/png"), "x");
+    h_uct(hs_s("uct_fswrite"), "experimental.fs.write", h_pairs1("content-type", "text/plain"), "x");
+    h_uct(hs_s("uct_empty_body"), "session.create", h_pairs1("content-type", "text/plain"), "");
+    h_uct(hs_s("uct_no_payload"), "session.get", h_pairs1("content-type", "text/plain"), "{}");
+    h_uct(hs_s("uct_spaces"), "session.create", h_pairs1("content-type", " text/plain ; x=1"), "{}");
+    h_site(host, hs_s("site_none"), h_no_pairs(), "/api/agent");
+    h_site(host, hs_s("site_same_origin"), h_pairs1("sec-fetch-site", "same-origin"), "/api/agent");
+    h_site(host, hs_s("site_cross_nav"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/agent");
+    h_site(host, hs_s("site_same_nav"), h_pairs2("sec-fetch-site", "same-site", "sec-fetch-mode", "navigate"), "/api/agent");
+    h_site(host, hs_s("site_cross_no_origin"), h_pairs1("sec-fetch-site", "cross-site"), "/api/agent");
+    h_site(host, hs_s("site_cross_evil"), h_pairs3("sec-fetch-site", "cross-site", "origin", "https://evil.com", "host", "localhost:4096"), "/api/agent");
+    h_site(host, hs_s("site_cross_samehost"), h_pairs3("sec-fetch-site", "cross-site", "origin", "http://localhost:4096", "host", "localhost:4096"), "/api/agent");
+    h_site(host, hs_s("site_cross_allowed"), h_pairs3("sec-fetch-site", "cross-site", "origin", "http://localhost:3000", "host", "example.com"), "/api/agent");
+    h_site(host, hs_s("site_cross_nonapi"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/spa");
+    h_site(host, hs_s("site_cross_apish"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/apish/x");
+    h_site(host, hs_s("site_cross_api_root"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api");
+    h_site(host, hs_s("site_artifact_view"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/experimental/artifacts/abc/view");
+    h_site(host, hs_s("site_artifact_view_sub"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/experimental/artifacts/abc/view/deep");
+    h_site(host, hs_s("site_artifact_other"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/experimental/artifacts/abc");
+    h_site(host, hs_s("site_artifact_empty_id"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/experimental/artifacts//view");
+    h_site(host, hs_s("site_artifact_viewx"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/api/experimental/artifacts/abc/viewx");
+    h_site(host, hs_s("site_upper_path"), h_pairs2("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate"), "/API/AGENT");
+    h_site(host, hs_s("site_origin_path"), h_pairs3("sec-fetch-site", "cross-site", "origin", "http://localhost:4096/some/path", "host", "localhost:4096"), "/api/agent");
+    h_site(host, hs_s("site_origin_no_scheme"), h_pairs3("sec-fetch-site", "cross-site", "origin", "localhost:4096", "host", "localhost:4096"), "/api/agent");
+    h_site(host, hs_s("site_origin_no_host"), h_pairs2("sec-fetch-site", "cross-site", "origin", "https://evil.com"), "/api/agent");
+}
+
+fn h_part_11(host: &HsHost) {
+    h_reset_handler(host);
+    h_rule(host, "agent.list", 1, 200, h_pairs1("x-h", "v"), "AGENTS", "");
+    h_run_handle(host, hs_s("h_agent"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.get", 1, 200, h_no_pairs(), "ONE", "");
+    h_run_handle(host, hs_s("h_agent_get"), None, h_req("GET", "/api/agent/abc%20def", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_agent_get_enc"), None, h_req("GET", "/api/agent/a%2Fb", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 0, 0, h_no_pairs(), "", "");
+    h_run_handle(host, hs_s("h_no_handler"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_event"), None, h_req("GET", "/api/event", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "event.subscribe", 1, 200, h_no_pairs(), "CUSTOM", "");
+    h_run_handle(host, hs_s("h_event_custom"), None, h_req("GET", "/api/event", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 2, 0, h_no_pairs(), "", "kaboom");
+    h_run_handle(host, hs_s("h_defect"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 2, 0, h_no_pairs(), "", "database is locked");
+    h_run_handle(host, hs_s("h_defect_storage"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 3, 0, h_no_pairs(), "", "unable to open database file");
+    h_run_handle(host, hs_s("h_defect_sys"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 4, 0, h_no_pairs(), "", "");
+    h_run_handle(host, hs_s("h_defect_unix"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_404_api"), None, h_req("GET", "/api/nope", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_404_root"), None, h_req("GET", "/nope", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_shell"), None, h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_shell_spa"), None, h_req("GET", "/deep/spa", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_openapi"), None, h_req("GET", "/openapi.json", h_no_pairs(), h_no_pairs(), ""));
+    host.openapi_document = Some(hs_s("{\"doc\":1}"));
+    h_run_handle(host, hs_s("h_openapi_custom"), None, h_req("GET", "/openapi.json", h_no_pairs(), h_no_pairs(), ""));
+    host.openapi_document = None;
+    h_run_handle(host, hs_s("h_method_api"), None, h_req("DELETE", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_method_connect"), None, h_req("DELETE", "/auth/connect/xyz", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_method_post_agent"), None, h_req("POST", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_doubleslash"), None, h_req("GET", "//api/agent", h_no_pairs(), h_pairs1("x-raw-path", "//api/agent"), ""));
+    h_run_handle(host, hs_s("h_doubleslash_auth"), h_some_pw(), h_req("GET", "//api/agent", h_no_pairs(), h_pairs1("x-raw-path", "//api/agent"), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_auth_missing"), h_some_pw(), h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_auth_fetch"), h_some_pw(), h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("sec-fetch-mode", "cors"), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_auth_ok"), h_some_pw(), h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), ""));
+    h_run_handle(host, hs_s("h_auth_shell_open"), h_some_pw(), h_req("GET", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_auth_404"), h_some_pw(), h_req("GET", "/api/nope", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_auth_openapi"), h_some_pw(), h_req("GET", "/openapi.json", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "server.connect", 1, 200, h_no_pairs(), "PAIRED", "");
+    h_run_handle(host, hs_s("h_connect"), h_some_pw(), h_req("GET", "/auth/connect/abc123", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "server.connect", 1, 200, h_no_pairs(), "PAIRED", "");
+    h_run_handle(host, hs_s("h_connect_head"), h_some_pw(), h_req("HEAD", "/auth/connect/abc123", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_connect_post"), h_some_pw(), h_req("POST", "/auth/connect/abc123", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_connect_slash"), h_some_pw(), h_req("GET", "/auth/connect/abc/", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_connect_extra"), h_some_pw(), h_req("GET", "/auth/connect/abc/def", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_connect_extra_auth"), h_some_pw(), h_req("GET", "/auth/connect/abc/def", h_no_pairs(), h_pairs1("authorization", "Basic b3BlbmNvZGU6c2VjcmV0"), ""));
+    h_run_handle(host, hs_s("h_connect_empty"), h_some_pw(), h_req("GET", "/auth/connect/", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "server.connect", 0, 0, h_no_pairs(), "", "");
+    h_run_handle(host, hs_s("h_connect_none"), h_some_pw(), h_req("GET", "/auth/connect/abc", h_no_pairs(), h_no_pairs(), ""));
+}
+
+fn h_part_12(host: &HsHost) {
+    let tmp: Str = h_tmp_root();
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_missing"), None, h_req("GET", "/api/agent", h_pairs1("location[directory]", "/nonexistent-dir-xyz"), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_ok"), None, h_req("GET", "/api/agent", h_pairs1s("location[directory]", tmp), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_header_missing"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("x-opencode-directory", "%2Fnonexistent-dir-xyz"), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_header_ok"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1s("x-opencode-directory", tmp), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_empty_query"), None, h_req("GET", "/api/agent", h_pairs1("location[directory]", ""), h_pairs1("x-opencode-directory", "/nonexistent-dir-xyz"), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "OK", "");
+    h_run_handle(host, hs_s("h_loc_file_not_dir"), None, h_req("GET", "/api/agent", h_pairs1s("location[directory]", str_cat(tmp, hs_s("/secret.txt"))), h_no_pairs(), ""));
+    h_rule(host, "event.subscribe", 1, 200, h_no_pairs(), "EV", "");
+    h_run_handle(host, hs_s("h_loc_event_group"), None, h_req("GET", "/api/event", h_pairs1("location[directory]", "/nonexistent-dir-xyz"), h_no_pairs(), ""));
+    h_rule(host, "session.create", 1, 201, h_no_pairs(), "CREATED", "");
+    h_run_handle(host, hs_s("h_415"), None, h_req("POST", "/api/session", h_no_pairs(), h_pairs1("content-type", "text/plain"), "{}"));
+    h_rule(host, "session.create", 1, 201, h_no_pairs(), "CREATED", "");
+    h_run_handle(host, hs_s("h_415_json_ok"), None, h_req("POST", "/api/session", h_no_pairs(), h_pairs1("content-type", "application/json"), "{}"));
+    h_rule(host, "agent.list", 1, 200, h_pairs1("content-length", "999"), "AGENTS", "");
+    h_run_handle(host, hs_s("h_head_api"), None, h_req("HEAD", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "", "");
+    h_run_handle(host, hs_s("h_head_empty"), None, h_req("HEAD", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_head_shell"), None, h_req("HEAD", "/", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_head_404"), None, h_req("HEAD", "/api/nope", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_head_spa"), None, h_req("HEAD", "/spa/route", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 2, 0, h_no_pairs(), "", "head boom");
+    h_run_handle(host, hs_s("h_head_defect"), None, h_req("HEAD", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_options"), None, h_req("OPTIONS", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_run_handle(host, hs_s("h_options_auth"), h_some_pw(), h_req("OPTIONS", "/api/agent", h_no_pairs(), h_pairs1("origin", "http://localhost:5"), ""));
+    h_run_handle(host, hs_s("h_site_reject"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs3("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate", "origin", "https://evil.com"), ""));
+    h_run_handle(host, hs_s("h_site_reject_cors"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs3("sec-fetch-site", "cross-site", "sec-fetch-mode", "navigate", "origin", "http://localhost:5"), ""));
+    h_rule(host, "agent.list", 1, 200, h_pairs2("access-control-allow-origin", "https://stale.example", "vary", "Accept"), "OK", "");
+    h_run_handle(host, hs_s("h_cors_overwrite"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("origin", "http://localhost:7"), ""));
+    h_rule(host, "agent.list", 1, 404, h_no_pairs(), "", "");
+    h_run_handle(host, hs_s("h_vary_404empty"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 404, h_no_pairs(), "nope", "");
+    h_run_handle(host, hs_s("h_vary_404body"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+    h_rule(host, "agent.list", 1, 200, h_pairs1("vary", "Origin"), "OK", "");
+    h_run_handle(host, hs_s("h_vary_existing"), None, h_req("GET", "/api/agent", h_no_pairs(), h_no_pairs(), ""));
+}
+
+fn h_part_13(host: &HsHost) {
+    let big_body: Str = hs_repeat(hs_s("x"), 2048);
+    host.gzip_mode = 1;
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_q0"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip;q=0"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_head"), None, h_req("HEAD", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_pairs1("cache-control", "no-transform"), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_notransform"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_pairs1("content-encoding", "br"), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_encoded"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 204, h_no_pairs(), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_204"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), hs_repeat(hs_s("y"), 1023), "");
+    h_run_handle_sha(host, hs_s("h_gzip_tiny"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), hs_repeat(hs_s("y"), 1024), "");
+    h_run_handle_sha(host, hs_s("h_gzip_exact"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    host.gzip_mode = 0;
+    h_rule_s(host, "agent.list", 1, 200, h_no_pairs(), big_body, "");
+    h_run_handle_sha(host, hs_s("h_gzip_unavailable"), None, h_req("GET", "/api/agent", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), ""));
+    host.gzip_mode = 1;
+    match hs_gzip_body(host, hs_s("hello gzip world")) {
+        None => { praw(hs_s("gzip_direct"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_direct"), b); }
+    };
+    match hs_gzip_body(host, hs_s("")) {
+        None => { praw(hs_s("gzip_empty"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_empty"), b); }
+    };
+    match hs_gzip_body(host, hs_repeat(hs_s("z"), 70000)) {
+        None => { praw(hs_s("gzip_big"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_big"), b); }
+    };
+    host.gzip_mode = 2;
+    match hs_gzip_body(host, hs_s("hello")) {
+        None => { praw(hs_s("gzip_fail"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_fail"), b); }
+    };
+    host.gzip_mode = 3;
+    match hs_gzip_body(host, hs_s("hello")) {
+        None => { praw(hs_s("gzip_missing_bin"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_missing_bin"), b); }
+    };
+    host.gzip_mode = 0;
+    match hs_gzip_body(host, hs_s("hello")) {
+        None => { praw(hs_s("gzip_none"), hs_s("none")); },
+        Some(b) => { psha(hs_s("gzip_none"), b); }
+    };
+    let gz: Vec<Str> = Vec::new();
+    gz.push(hs_s("none-marker")); gz.push(hs_s("gzip")); gz.push(hs_s("GZIP"));
+    gz.push(hs_s("gzip;q=0")); gz.push(hs_s("gzip;q=0.0"));
+    gz.push(hs_s("gzip;q=0.00")); gz.push(hs_s("gzip;q=0.000"));
+    gz.push(hs_s("gzip;q=0.5")); gz.push(hs_s("br, gzip"));
+    gz.push(hs_s("xgzip")); gz.push(hs_s("gzipx")); gz.push(hs_s(" gzip "));
+    gz.push(hs_s("deflate")); gz.push(hs_s("gzip; q=0"));
+    gz.push(hs_s("gzip;q=0.0000")); gz.push(hs_s("br;q=1, gzip;q=0"));
+    let i: i64 = 0;
+    while i < len(gz) {
+        let request: HsRequest = h_req("GET", "/p", h_no_pairs(), h_no_pairs(), "");
+        if i > 0 {
+            request = h_req("GET", "/p", h_no_pairs(), h_pairs1s("accept-encoding", gz[i]), "");
+        };
+        let v: bool = hs_accepts_gzip(&request);
+        let label: Str = str_cat(hs_s("acceptgz"), hs_int_str(i));
+        if v { h_print(label, hs_s("true")); } else { h_print(label, hs_s("false")); };
+        i = i + 1;
+    }
+    host.gzip_mode = 1;
+    let comp_req: HsRequest = h_req("GET", "/p", h_no_pairs(), h_pairs1("accept-encoding", "gzip"), "");
+    let r1: HsResponse = hs_response(200, h_pairs1("content-length", "5"), big_body);
+    praw(hs_s("comp_ok"), h_esc(h_show_response_sha(hs_compress_response(host, &comp_req, &r1))));
+    let r2: HsResponse = hs_response(304, h_no_pairs(), big_body);
+    praw(hs_s("comp_304"), h_esc(h_show_response_sha(hs_compress_response(host, &comp_req, &r2))));
+    let r3: HsResponse = hs_response(200, h_pairs1("cache-control", "NO-TRANSFORM"), big_body);
+    praw(hs_s("comp_cc_case"), h_esc(h_show_response_sha(hs_compress_response(host, &comp_req, &r3))));
+    let r4: HsResponse = hs_response(200, h_pairs1("cache-control", "x-no-transform-y"), big_body);
+    praw(hs_s("comp_cc_sub"), h_esc(h_show_response_sha(hs_compress_response(host, &comp_req, &r4))));
+    host.gzip_mode = 0;
+}
+
+fn h_part_14(host: &HsHost) {
+    let codes: Vec<i64> = Vec::new();
+    codes.push(100); codes.push(200); codes.push(201); codes.push(204);
+    codes.push(206); codes.push(301); codes.push(302); codes.push(304);
+    codes.push(307); codes.push(308); codes.push(400); codes.push(401);
+    codes.push(403); codes.push(404); codes.push(405); codes.push(409);
+    codes.push(413); codes.push(415); codes.push(416); codes.push(422);
+    codes.push(431); codes.push(500); codes.push(501); codes.push(502);
+    codes.push(503); codes.push(199); codes.push(418); codes.push(999);
+    codes.push(0); codes.push(-1);
+    let i: i64 = 0;
+    while i < len(codes) {
+        h_print(str_cat(hs_s("reason"), hs_int_str(i)), h_esc(hs_reason(codes[i])));
+        i = i + 1;
+    }
+}
+
+fn h_part_14c(host: &HsHost) {
+    let kas: Vec<HsRequest> = Vec::new();
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_no_pairs(), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("x-http-version", "HTTP/1.1"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("x-http-version", "HTTP/1.0"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs2("x-http-version", "HTTP/1.0", "connection", "keep-alive"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs2("x-http-version", "HTTP/1.1", "connection", "close"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs2("x-http-version", "HTTP/1.0", "connection", "close"), ""));
+    let i: i64 = 0;
+    while i < len(kas) {
+        let v: bool = hs_keep_alive_of_request(&kas[i]);
+        let label: Str = str_cat(hs_s("keepalive"), hs_int_str(i));
+        if v { h_print(label, hs_s("true")); } else { h_print(label, hs_s("false")); };
+        i = i + 1;
+    }
+}
+
+fn h_part_14d(host: &HsHost) {
+    let kas: Vec<HsRequest> = Vec::new();
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("connection", "Keep-Alive, something"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("connection", "keep-alive, close"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs1("connection", "closed"), ""));
+    kas.push(h_req("GET", "/p", h_no_pairs(), h_pairs2("x-http-version", "HTTP/1.0", "connection", "upgrade"), ""));
+    let i: i64 = 0;
+    while i < len(kas) {
+        let v: bool = hs_keep_alive_of_request(&kas[i]);
+        let label: Str = str_cat(hs_s("keepalive"), hs_int_str(i + 6));
+        if v { h_print(label, hs_s("true")); } else { h_print(label, hs_s("false")); };
+        i = i + 1;
+    }
+}
+
+fn h_part_14b(host: &HsHost) {
+    let rr1: HsResponse = hs_response(200, h_no_pairs(), hs_s("hi"));
+    p(hs_s("render_basic"), hs_render_response(host, false, &rr1));
+    let rr2: HsResponse = hs_response(404, h_pairs1("x-a", "1"), hs_s(""));
+    p(hs_s("render_keepalive"), hs_render_response(host, true, &rr2));
+    let filt: Vec<HsPair> = Vec::new();
+    filt.push(hs_pair(hs_s("x-http-version"), hs_s("HTTP/1.1")));
+    filt.push(hs_pair(hs_s("x-original-method"), hs_s("HEAD")));
+    filt.push(hs_pair(hs_s("content-type"), hs_s("text/plain")));
+    let rr3: HsResponse = hs_response(200, filt, hs_s("b"));
+    p(hs_s("render_filtered"), hs_render_response(host, false, &rr3));
+    let dated: Vec<HsPair> = Vec::new();
+    dated.push(hs_pair(hs_s("date"), hs_s("Wed, 01 Jan 2025 00:00:00 GMT")));
+    dated.push(hs_pair(hs_s("content-length"), hs_s("42")));
+    let rr4: HsResponse = hs_response(201, dated, hs_s("xyz"));
+    p(hs_s("render_existing_date_cl"), hs_render_response(host, false, &rr4));
+    let rr5: HsResponse = hs_response(418, h_no_pairs(), hs_s(""));
+    p(hs_s("render_unknown_status"), hs_render_response(host, false, &rr5));
+    let bin_body: Str = hs_byte_str(0);
+    bin_body = str_cat(bin_body, hs_byte_str(255));
+    bin_body = str_cat(bin_body, hs_byte_str(1));
+    let rr6: HsResponse = hs_response(200, h_no_pairs(), bin_body);
+    p(hs_s("render_binary"), hs_render_response(host, false, &rr6));
+    pi(hs_s("date_format_len"), hs_len(hs_http_date_now(host)));
+}
+
+fn h_new_fd(host: &HsHost) -> i64 {
+    let fd: i64 = host.next_fd_id;
+    host.next_fd_id = fd + 1;
+    host.fds.push(HsFd {
+        id: fd, events: Vec::new(), next_event: 0, now_ms: 0,
+        writes: Vec::new(), write_fail: false, closed: false,
+        port: 0, is_listener: false
+    });
+    return fd;
+}
+
+fn h_fd_data(host: &HsHost, fd: i64, data: Str) {
+    let idx: i64 = hs_fd_index(host, fd);
+    host.fds[idx].events.push(HsFdEvent { at_ms: 0, kind: 0, data: data, offset: 0, gate: 0 });
+}
+
+fn h_fd_data_gate(host: &HsHost, fd: i64, data: Str) {
+    let idx: i64 = hs_fd_index(host, fd);
+    host.fds[idx].events.push(HsFdEvent { at_ms: 0, kind: 0, data: data, offset: 0, gate: 1 });
+}
+
+fn h_fd_eof(host: &HsHost, fd: i64) {
+    let idx: i64 = hs_fd_index(host, fd);
+    host.fds[idx].events.push(HsFdEvent { at_ms: 0, kind: 1, data: hs_s(""), offset: 0, gate: 0 });
+}
+
+fn h_fd_received(host: &HsHost, fd: i64) -> Str {
+    let idx: i64 = hs_fd_index(host, fd);
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(host.fds[idx].writes) {
+        out = str_cat(out, host.fds[idx].writes[i]);
+        i = i + 1;
+    }
+    if !host.fds[idx].closed {
+        out = str_cat(out, hs_s("<TIMEOUT>"));
+    };
+    return out;
+}
+
+fn h_run_client(host: &HsHost, label: Str, password: Option<Str>, fd: i64, marker: Str) {
+    hs_handle_client(host, password, fd);
+    if hs_len(marker) > 0 {
+        p(label, marker);
+    } else {
+        p(label, h_fd_received(host, fd));
+    };
+    h_show_log(host, str_cat(label, hs_s("_log")));
+    h_show_defect_log(host, str_cat(label, hs_s("_defect")));
+    h_reset_handler(host);
+}
+
+fn h_part_15(host: &HsHost) {
+    let fd: i64 = 0;
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_simple"), None, fd, hs_s(""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_keepalive_eof"), None, fd, hs_s(""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\n\r\nGET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_pipelined"), None, fd, hs_s(""));
+    h_rule(host, "session.create", 1, 201, h_no_pairs(), "CREATED", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /api/session HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer: 1\r\n\r\nGET /api/session HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_chunked_trailers"), None, fd, hs_s(""));
+    h_rule(host, "session.create", 1, 201, h_no_pairs(), "CREATED", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /api/session HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n\r\n"));
+    h_fd_data_gate(host, fd, hs_s("{}"));
+    h_fd_eof(host, fd);
+    // oracle prints interim + "|" + rest; the scripted fd records the
+    // same byte stream (interim write precedes the final response).
+    hs_handle_client(host, None, fd);
+    let received: Str = h_fd_received(host, fd);
+    let interim: Str = hs_s("HTTP/1.1 100 Continue\r\n\r\n");
+    let joined: Str = interim;
+    joined = str_cat(joined, hs_s("|"));
+    joined = str_cat(joined, hs_sub(received, hs_len(interim), hs_len(received) - hs_len(interim)));
+    p(hs_s("fd_expect100"), joined);
+    h_show_log(host, hs_s("fd_expect100_log"));
+    h_show_defect_log(host, hs_s("fd_expect100_defect"));
+    h_reset_handler(host);
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GARBAGE\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_malformed"), None, fd, hs_s(""));
+    fd = h_new_fd(host);
+    let big1: Str = str_cat(hs_s("GET /x HTTP/1.1\r\nHost: h\r\nX-Big: "), hs_repeat(hs_s("a"), 20000));
+    big1 = str_cat(big1, hs_s("\r\n\r\n"));
+    h_fd_data(host, fd, big1);
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_oversize"), None, fd, hs_s(""));
+    fd = h_new_fd(host);
+    let big2: Str = str_cat(hs_s("GET /x HTTP/1.1\r\nX-Big: "), hs_repeat(hs_s("a"), 20000));
+    h_fd_data(host, fd, big2);
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_oversize_noterm"), None, fd, hs_s(""));
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /api/session HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_truncated_body"), None, fd, hs_s(""));
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /x HTTP/1.1\r\nHost: h\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_partial_headers_eof"), None, fd, hs_s(""));
+    fd = h_new_fd(host);
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_empty_eof"), None, fd, hs_s(""));
+    h_rule(host, "agent.list", 2, 0, h_no_pairs(), "", "fd boom");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_defect"), None, fd, hs_s(""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_auth"), h_some_pw(), fd, hs_s(""));
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.0\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_http10"), None, fd, hs_s(""));
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /api/agent HTTP/1.0\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_http10_keepalive"), None, fd, hs_s(""));
+}
+
+fn h_part_16(host: &HsHost) {
+    host.upgrade_mode = 1;
+    host.upgrade_log = Vec::new();
+    let fd: i64 = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /upgrade HTTP/1.1\r\nHost: h\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_upgrade"), None, fd, hs_s(""));
+    let ulog: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(host.upgrade_log) {
+        if i > 0 { ulog = str_cat(ulog, hs_s("|")); };
+        ulog = str_cat(ulog, host.upgrade_log[i]);
+        i = i + 1;
+    }
+    p(hs_s("fd_upgrade_log"), ulog);
+    host.upgrade_log = Vec::new();
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_upgrade_pass"), None, fd, hs_s(""));
+    ulog = hs_s("");
+    i = 0;
+    while i < len(host.upgrade_log) {
+        if i > 0 { ulog = str_cat(ulog, hs_s("|")); };
+        ulog = str_cat(ulog, host.upgrade_log[i]);
+        i = i + 1;
+    }
+    p(hs_s("fd_upgrade_pass_log"), ulog);
+    host.upgrade_mode = 2;
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\n\r\n"));
+    h_fd_eof(host, fd);
+    h_run_client(host, hs_s("fd_upgrade_raise"), None, fd, hs_s(""));
+    host.upgrade_mode = 0;
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "AGENTS", "");
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\n\r\n"));
+    let idx: i64 = hs_fd_index(host, fd);
+    host.fds[idx].write_fail = true;
+    h_run_client(host, hs_s("fd_write_epipe"), None, fd, hs_s("<closed>"));
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /x HTTP/1.1\r\nHost: h\r\n"));
+    h_run_client(host, hs_s("fd_headers_timeout"), None, fd, hs_s(""));
+}
+
+fn h_direct_read(host: &HsHost, label: Str, fd: i64) {
+    let r: HsReadResult = hs_read_request(host, fd);
+    if r.tag == 0 {
+        p(label, str_cat(hs_s("ok:"), r.raw));
+    } else if r.tag == 1 {
+        praw(label, hs_s("header_too_large"));
+    } else if r.tag == 2 {
+        praw(label, hs_s("eof"));
+    } else {
+        praw(label, hs_s("unix:Connection timed out"));
+    };
+    let left: Str = hs_take_leftover(host, fd);
+    h_print(str_cat(label, hs_s("_leftover")), h_esc(left));
+}
+
+fn h_part_17(host: &HsHost) {
+    let fd: i64 = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /x HTTP/1.1\r\nHost: h\r\n\r\nEXTRA"));
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_simple"), fd);
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabcdef"));
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_cl_leftover"), fd);
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\nNEXT"));
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_chunked_leftover"), fd);
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n"));
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_chunked_malformed"), fd);
+    fd = h_new_fd(host);
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_eof_empty"), fd);
+    fd = h_new_fd(host);
+    h_fd_data(host, fd, hs_s("GET /x HTTP/1.1\r\n"));
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_eof_partial"), fd);
+    fd = h_new_fd(host);
+    let big: Str = str_cat(hs_s("GET /x HTTP/1.1\r\nX: "), hs_repeat(hs_s("b"), 17000));
+    big = str_cat(big, hs_s("\r\n\r\n"));
+    h_fd_data(host, fd, big);
+    h_fd_eof(host, fd);
+    h_direct_read(host, hs_s("rr_oversize"), fd);
+    let lfd: i64 = h_new_fd(host);
+    hs_stash_leftover(host, lfd, hs_s("stashed"));
+    p(hs_s("leftover_take"), hs_take_leftover(host, lfd));
+    p(hs_s("leftover_take2"), hs_take_leftover(host, lfd));
+    hs_stash_leftover(host, lfd, hs_s("x"));
+    hs_stash_leftover(host, lfd, hs_s(""));
+    p(hs_s("leftover_cleared"), hs_take_leftover(host, lfd));
+    pi(hs_s("max_header_bytes"), hs_max_header_bytes());
+    praw(hs_s("headers_timeout"), hs_s("60"));
+    praw(hs_s("request_timeout"), hs_s("300"));
+}
+
+fn h_part_18(host: &HsHost) {
+    host.listen_rules.push(HsListenRule { host: hs_s("127.0.0.1"), kind: 0, message: hs_s(""), port: 18080 });
+    host.listen_rules.push(HsListenRule { host: hs_s("localhost"), kind: 0, message: hs_s(""), port: 18081 });
+    host.listen_rules.push(HsListenRule { host: hs_s("::1"), kind: 0, message: hs_s(""), port: 18082 });
+    host.listen_rules.push(HsListenRule { host: hs_s("nonexistent.invalid"), kind: 2, message: hs_s("Cannot assign requested address"), port: 0 });
+    let listen_r: HsListenResult = hs_listen(host, hs_s("127.0.0.1"), 0);
+    pb(hs_s("listen_port_positive"), hs_port_of_socket(host, listen_r.fd) > 0);
+    h_rule(host, "agent.list", 1, 200, h_no_pairs(), "SERVED", "");
+    let c1: i64 = h_new_fd(host);
+    h_fd_data(host, c1, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, c1);
+    let c2: i64 = h_new_fd(host);
+    h_fd_data(host, c2, hs_s("GET /api/agent HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+    h_fd_eof(host, c2);
+    host.accept_queue.push(c1);
+    host.accept_queue.push(c2);
+    hs_serve_n(host, None, listen_r.fd, 2);
+    p(hs_s("serve_n_first"), h_fd_received(host, c1));
+    p(hs_s("serve_n_second"), h_fd_received(host, c2));
+    h_show_log(host, hs_s("serve_n_log"));
+    let lh: HsListenResult = hs_listen(host, hs_s("localhost"), 0);
+    pb(hs_s("listen_localhost"), hs_port_of_socket(host, lh.fd) > 0);
+    let bracket: HsListenResult = hs_listen(host, hs_s("[::1]"), 0);
+    if bracket.ok && hs_port_of_socket(host, bracket.fd) > 0 {
+        praw(hs_s("listen_bracket_ipv6"), hs_s("ok"));
+    } else if bracket.ok {
+        praw(hs_s("listen_bracket_ipv6"), hs_s("zero"));
+    } else if bracket.failwith {
+        p(hs_s("listen_bracket_ipv6"), str_cat(hs_s("exn:Failure(\""), str_cat(bracket.message, hs_s("\")"))));
+    } else {
+        p(hs_s("listen_bracket_ipv6"), str_cat(hs_s("unix:"), bracket.message));
+    };
+    let bad: HsListenResult = hs_listen(host, hs_s("nonexistent.invalid"), 0);
+    if bad.ok {
+        praw(hs_s("listen_unresolvable"), hs_s("ok"));
+    } else if bad.failwith {
+        p(hs_s("listen_unresolvable"), str_cat(hs_s("failure:"), bad.message));
+    } else {
+        p(hs_s("listen_unresolvable"), str_cat(hs_s("unix:"), bad.message));
+    };
+    // addr in use: second bind on the same port fails
+    let first: HsListenResult = hs_listen(host, hs_s("127.0.0.1"), 0);
+    let taken_port: i64 = hs_port_of_socket(host, first.fd);
+    host.listen_rules[0] = HsListenRule { host: hs_s("127.0.0.1"), kind: 2, message: hs_s("Address already in use"), port: 0 };
+    let second: HsListenResult = hs_listen(host, hs_s("127.0.0.1"), taken_port);
+    if second.ok {
+        praw(hs_s("listen_addr_in_use"), hs_s("ok"));
+    } else {
+        p(hs_s("listen_addr_in_use"), str_cat(hs_s("unix:"), second.message));
+    };
+    let pair_fd: i64 = h_new_fd(host);
+    pi(hs_s("port_of_unix_socket"), hs_port_of_socket(host, pair_fd));
+    str_println(hs_s("ORACLE-DONE"));
+}
+
+fn main() {
+    let host: HsHost = hs_host_new();
+    host.exe_name = hs_s("/hs/oracle/oracle");
+    host.argv0 = hs_s("/hs/oracle/oracle");
+    host.cwd = hs_s("/hs/oracle");
+    h_part_1(&host);
+    h_part_1d(&host);
+    h_part_1c(&host);
+    h_part_1b(&host);
+    h_part_2(&host);
+    h_part_2b(&host);
+    h_part_3(&host);
+    h_part_4(&host);
+    h_part_4d(&host);
+    h_part_4e(&host);
+    h_part_4b(&host);
+    h_part_4c(&host);
+    h_part_5(&host);
+    h_part_6(&host);
+    h_part_7(&host);
+    h_part_8(&host);
+    h_part_9(&host);
+    h_part_10(&host);
+    h_part_11(&host);
+    h_part_12(&host);
+    h_part_13(&host);
+    h_part_14(&host);
+    h_part_14c(&host);
+    h_part_14d(&host);
+    h_part_14b(&host);
+    h_part_15(&host);
+    h_part_16(&host);
+    h_part_17(&host);
+    h_part_18(&host);
+}

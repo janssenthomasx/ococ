@@ -1,0 +1,3782 @@
+// Http_server -- SLA port of lib/http_server.ml (HTTP server skeleton:
+// request parsing, auth, SSE events, OpenAPI, web UI serving, CORS,
+// payload/site middleware, routing, gzip compression, response
+// rendering, socket accept loop).
+//
+// Behavior-equivalent: same parse errors, header merge rules, routing
+// and middleware order, status/headers/body bytes, keep-alive and
+// framing (leftover pipelining, chunked trailers, 100-continue,
+// 16KiB header cap, 60s/300s deadlines).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); (string*string) list ->
+//     Vec<HsPair>; request/response records -> HsRequest/HsResponse.
+//   - Protocol.routes / match_route / match_template / error_status
+//     come from the protocol crate (pt_*); Server9 asset helpers from
+//     the server9 crate (s9_*); Server_auth authorized/verify_session
+//     from the server_auth crate (sauth_*); Json.t -> JsonT (json
+//     crate); Provider_bedrock sha256 -> sauth_sha256_raw/hex, its
+//     base64_encode is a local helper.
+//   - Module-level refs (server_port, web_assets, web_brotli_assets,
+//     web_disk_root, cors_origins, stream_counter, defect_log,
+//     upgrade_hook, leftover table) become fields of HsHost, threaded
+//     explicitly. Openapi.document_text/web_shell_text, the embedded
+//     Web_bundle.files, Sys.getenv OPENCODE_WEB_DIR, Sys.executable_
+//     name/argv[0]/cwd, the filesystem (Unix.stat/read, Sys.is_
+//     directory), Which_util.which + the gzip subprocess, the wall
+//     clock (http_date_now, read deadlines), /dev/urandom defect refs
+//     and the socket layer (Unix.select/read/write/accept/listen,
+//     threads) are the host face on HsHost: scripted queues and logs,
+//     modeled in G330-G339. The handler function becomes scripted
+//     per-operation rules (respond / none / raise) with a call log;
+//     exceptions surface as cause strings in Printexc.to_string form.
+//   - read_request deadlines run on a virtual millisecond clock:
+//     fd events carry arrival times, read_more raises the timeout
+//     tag exactly when the next event is past the deadline.
+
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../protocol/src/protocol.sla";
+@import "../../server9/src/server9.sla";
+@import "../../server_auth/src/server_auth.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+
+// ---- small helpers ----
+
+fn hs_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn hs_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn hs_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn hs_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn hs_byte_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push((c & 255) as u8);
+    return str_from_vec(v);
+}
+
+fn hs_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn hs_int_str(n: i64) -> Str {
+    if n == 0 { return hs_s("0"); };
+    let neg: bool = n < 0;
+    let m: u64 = 0;
+    if neg {
+        if n == 0 - 9223372036854775807 - 1 { m = 9223372036854775808; }
+        else { m = (0 - n) as u64; };
+    } else { m = n as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push(((m % 10) + 48) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn hs_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        out.push((hs_lower_byte(hs_byte(s, i))) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_starts(s: Str, prefix: Str) -> bool {
+    if hs_len(s) < hs_len(prefix) { return false; };
+    return str_equal(hs_sub(s, 0, hs_len(prefix)), prefix);
+}
+
+fn hs_ends(s: Str, suffix: Str) -> bool {
+    if hs_len(s) < hs_len(suffix) { return false; };
+    return str_equal(hs_sub(s, hs_len(s) - hs_len(suffix), hs_len(suffix)), suffix);
+}
+
+fn hs_contains(s: Str, needle: Str) -> bool {
+    let n: i64 = hs_len(needle);
+    let m: i64 = hs_len(s);
+    if n == 0 { return true; };
+    let i: i64 = 0;
+    while i + n <= m {
+        if str_equal(hs_sub(s, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hs_index_of(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn hs_index_from(s: Str, from: i64, c: i64) -> i64 {
+    let i: i64 = from;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn hs_rindex_of(s: Str, c: i64) -> i64 {
+    let i: i64 = hs_len(s) - 1;
+    while i >= 0 {
+        if hs_byte(s, i) == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn hs_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == sep {
+            out.push(hs_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(hs_sub(s, start, hs_len(s) - start));
+    return out;
+}
+
+fn hs_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_repeat(s: Str, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let j: i64 = 0;
+        while j < hs_len(s) {
+            out.push((hs_byte(s, j)) as u8);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_hex2(c: i64) -> Str {
+    let digits: Str = hs_s("0123456789abcdef");
+    return str_cat(hs_sub(digits, (c >> 4) & 15, 1), hs_sub(digits, c & 15, 1));
+}
+
+fn hs_hex_upper2(c: i64) -> Str {
+    let digits: Str = hs_s("0123456789ABCDEF");
+    return str_cat(hs_sub(digits, (c >> 4) & 15, 1), hs_sub(digits, c & 15, 1));
+}
+
+// OCaml String.trim: trims space, \t, \n, \r, \012.
+fn hs_is_trim_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn hs_string_trim(s: Str) -> Str {
+    let a: i64 = 0;
+    let done: bool = false;
+    while a < hs_len(s) && !done {
+        if hs_is_trim_space(hs_byte(s, a)) { a = a + 1; }
+        else { done = true; };
+    }
+    let b: i64 = hs_len(s);
+    done = false;
+    while b > a && !done {
+        if hs_is_trim_space(hs_byte(s, b - 1)) { b = b - 1; }
+        else { done = true; };
+    }
+    if b <= a { return hs_s(""); };
+    return hs_sub(s, a, b - a);
+}
+
+// int_of_string_opt (63-bit OCaml int grammar).
+fn hs_digit_value(c: i64, base: i64) -> i64 {
+    let v: i64 = -1;
+    if c >= 48 && c <= 57 { v = c - 48; };
+    if c >= 97 && c <= 102 { v = c - 87; };
+    if c >= 65 && c <= 70 { v = c - 55; };
+    if v >= base { return -1; };
+    return v;
+}
+
+fn hs_int_of_string_opt(text: Str) -> Option<i64> {
+    let n: i64 = hs_len(text);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if hs_byte(text, 0) == 43 { i = 1; }
+    else if hs_byte(text, 0) == 45 { i = 1; neg = true; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && hs_byte(text, i) == 48 {
+        let p: i64 = hs_byte(text, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    if hs_digit_value(hs_byte(text, i), base) < 0 { return None; };
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = limit + 1; };
+    let acc: u64 = 0;
+    while i < n {
+        let c: i64 = hs_byte(text, i);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = hs_digit_value(c, base);
+            if d < 0 { return None; };
+            if acc > (limit - (d as u64)) / (base as u64) { return None; };
+            acc = acc * (base as u64) + (d as u64);
+            i = i + 1;
+        };
+    }
+    if neg { return Some(0 - (acc as i64)); };
+    return Some(acc as i64);
+}
+
+// float_of_string_opt: OCaml grammar (decimal / inf / infinity /
+// nan words, case-insensitive). Decimal rounding goes through the
+// json crate's number parser after normalizing to JSON grammar.
+// Exact decimal -> f64 conversion (round-half-even) with big
+// integers (base 2^32 limbs, little-endian), matching OCaml
+// float_of_string on the decimal grammar.
+fn hs_big_from_digits(digits: Str) -> Vec<u64> {
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(0);
+    let i: i64 = 0;
+    while i < hs_len(digits) {
+        let carry: u64 = (hs_byte(digits, i) - 48) as u64;
+        let j: i64 = 0;
+        while j < len(limbs) {
+            let cur: u64 = limbs[j] * 10 + carry;
+            limbs[j] = cur & 4294967295;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        while carry > 0 {
+            limbs.push(carry & 4294967295);
+            carry = carry >> 32;
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+fn hs_big_pow10(m: i64) -> Vec<u64> {
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(1);
+    let i: i64 = 0;
+    while i < m {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(limbs) {
+            let cur: u64 = limbs[j] * 10 + carry;
+            limbs[j] = cur & 4294967295;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        while carry > 0 {
+            limbs.push(carry & 4294967295);
+            carry = carry >> 32;
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+fn hs_big_bitlen(a: &Vec<u64>) -> i64 {
+    let top: i64 = len(a) - 1;
+    while top > 0 && a[top] == 0 { top = top - 1; }
+    if a[top] == 0 { return 0; };
+    let bits: i64 = 0;
+    let v: u64 = a[top];
+    while v > 0 {
+        bits = bits + 1;
+        v = v >> 1;
+    }
+    return top * 32 + bits;
+}
+
+fn hs_big_shl(a: &Vec<u64>, shift: i64) -> Vec<u64> {
+    let limb_shift: i64 = shift / 32;
+    let bit_shift: u64 = (shift % 32) as u64;
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    i = 0;
+    while i < len(a) {
+        let cur: u64 = (a[i] << bit_shift) | carry;
+        out.push(cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn hs_big_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = hs_big_bitlen(a);
+    let lb: i64 = hs_big_bitlen(b);
+    if la != lb { return la - lb; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u64 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av != bv {
+            if av > bv { return 1; };
+            return -1;
+        };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn hs_big_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    // requires a >= b
+    let out: Vec<u64> = Vec::new();
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            out.push((cur + 4294967296) as u64);
+            borrow = 1;
+        } else {
+            out.push(cur as u64);
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct HsDivMod {
+    q: u64,
+    rem_nonzero: bool,
+    rem_cmp_half: i64, // compare 2*rem vs den: -1 less, 0 equal, 1 greater (valid when q has 54 bits scale)
+}
+
+fn hs_big_divmod_scaled(num: &Vec<u64>, den: &Vec<u64>) -> HsDivMod {
+    // bit-by-bit long division; quotient fits in u64 by construction
+    let rem: Vec<u64> = Vec::new();
+    let ri: i64 = 0;
+    while ri < len(num) {
+        rem.push(num[ri]);
+        ri = ri + 1;
+    }
+    let q: u64 = 0;
+    let shift: i64 = hs_big_bitlen(num) - hs_big_bitlen(den);
+    while shift >= 0 {
+        let shifted: Vec<u64> = hs_big_shl(den, shift);
+        if hs_big_cmp(&rem, &shifted) >= 0 {
+            rem = hs_big_sub(&rem, &shifted);
+            q = q | (1 << (shift as u64));
+        };
+        shift = shift - 1;
+    }
+    let rem_nonzero: bool = hs_big_bitlen(&rem) > 0;
+    let rem2: Vec<u64> = hs_big_shl(&rem, 1);
+    let cmp: i64 = hs_big_cmp(&rem2, den);
+    let half_cmp: i64 = 0;
+    if cmp > 0 { half_cmp = 1; }
+    else if cmp < 0 { half_cmp = -1; };
+    return HsDivMod { q: q, rem_nonzero: rem_nonzero, rem_cmp_half: half_cmp };
+}
+
+fn hs_decimal_to_bits(neg: bool, digits: Str, exp10: i64) -> u64 {
+    // value = digits * 10^exp10, digits has no leading zeros, nonzero
+    let d: Vec<u64> = hs_big_from_digits(digits);
+    let num: Vec<u64> = d;
+    let den: Vec<u64> = Vec::new();
+    den.push(1);
+    if exp10 >= 0 {
+        num = hs_big_mul_pow10(&d, exp10);
+    } else {
+        den = hs_big_pow10(0 - exp10);
+    };
+    let bd: i64 = hs_big_bitlen(&num);
+    let bp: i64 = hs_big_bitlen(&den);
+    let s: i64 = 54 - (bd - bp);
+    let scaled_num: Vec<u64> = num;
+    let scaled_den: Vec<u64> = den;
+    if s >= 0 {
+        scaled_num = hs_big_shl(&num, s);
+    } else {
+        scaled_den = hs_big_shl(&den, 0 - s);
+    };
+    let dm: HsDivMod = hs_big_divmod_scaled(&scaled_num, &scaled_den);
+    let q: u64 = dm.q;
+    let qbits: i64 = 0;
+    let qv: u64 = q;
+    while qv > 0 {
+        qbits = qbits + 1;
+        qv = qv >> 1;
+    }
+    let e2: i64 = (bd - bp) + qbits - 55;
+    let sign: u64 = 0;
+    if neg { sign = 9223372036854775808; };
+    if e2 > 1023 {
+        return sign | 9218868437227405312;
+    };
+    // drop k bits from (q + frac) to reach 53-bit mantissa scale
+    let k: i64 = qbits - 53;
+    if e2 >= -1022 {
+        let kept: u64 = q >> (k as u64);
+        let round_up: bool = false;
+        if k == 0 {
+            if dm.rem_cmp_half > 0 { round_up = true; }
+            else if dm.rem_cmp_half == 0 && (kept & 1) == 1 { round_up = true; };
+        } else {
+            let dropped: u64 = q & ((1 << (k as u64)) - 1);
+            let half: u64 = 1 << ((k - 1) as u64);
+            if dropped > half { round_up = true; }
+            else if dropped == half {
+                if dm.rem_nonzero { round_up = true; }
+                else if (kept & 1) == 1 { round_up = true; };
+            };
+        };
+        let m: u64 = kept;
+        if round_up { m = m + 1; };
+        let ee: i64 = e2;
+        if m == 9007199254740992 {
+            m = 4503599627370496;
+            ee = ee + 1;
+        };
+        if ee > 1023 {
+            return sign | 9218868437227405312;
+        };
+        return sign | (((ee + 1023) as u64) << 52) | (m - 4503599627370496);
+    };
+    // subnormal: drop k + extra bits
+    let extra: i64 = -1022 - e2;
+    let total_drop: i64 = k + extra;
+    if total_drop >= 64 {
+        // value below half of the smallest subnormal unless exactly
+        // at the tie, which requires q == 2^(total_drop-1) exactly;
+        // total_drop >= 64 > qbits rules that out (q < 2^55).
+        return sign;
+    };
+    let kept: u64 = q >> (total_drop as u64);
+    let dropped: u64 = q & ((1 << (total_drop as u64)) - 1);
+    let half: u64 = 1 << ((total_drop - 1) as u64);
+    let round_up: bool = false;
+    if dropped > half { round_up = true; }
+    else if dropped == half {
+        if dm.rem_nonzero { round_up = true; }
+        else if (kept & 1) == 1 { round_up = true; };
+    };
+    let m: u64 = kept;
+    if round_up { m = m + 1; };
+    if m == 4503599627370496 {
+        return sign | (1 << 52);
+    };
+    return sign | m;
+}
+
+fn hs_big_mul_pow10(a: &Vec<u64>, m: i64) -> Vec<u64> {
+    let limbs: Vec<u64> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(a) {
+        limbs.push(a[ci]);
+        ci = ci + 1;
+    }
+    let i: i64 = 0;
+    while i < m {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(limbs) {
+            let cur: u64 = limbs[j] * 10 + carry;
+            limbs[j] = cur & 4294967295;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        while carry > 0 {
+            limbs.push(carry & 4294967295);
+            carry = carry >> 32;
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+fn hs_float_bits_of_string_opt(text: Str) -> Option<u64> {
+    let n: i64 = hs_len(text);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if hs_byte(text, 0) == 43 { i = 1; }
+    else if hs_byte(text, 0) == 45 { i = 1; neg = true; };
+    let rest: Str = hs_sub(text, i, n - i);
+    let lower: Str = hs_lowercase(rest);
+    let sign: u64 = 0;
+    if neg { sign = 9223372036854775808; };
+    if str_equal(lower, hs_s("inf")) || str_equal(lower, hs_s("infinity")) {
+        return Some(sign | 9218868437227405312);
+    };
+    if str_equal(lower, hs_s("nan")) {
+        return Some(9221120237041090560);
+    };
+    let j: i64 = 0;
+    while j < hs_len(rest) && hs_byte(rest, j) >= 48 && hs_byte(rest, j) <= 57 {
+        j = j + 1;
+    }
+    let int_part: Str = hs_sub(rest, 0, j);
+    let frac_part: Str = hs_s("");
+    if j < hs_len(rest) && hs_byte(rest, j) == 46 {
+        j = j + 1;
+        let fstart: i64 = j;
+        while j < hs_len(rest) && hs_byte(rest, j) >= 48 && hs_byte(rest, j) <= 57 {
+            j = j + 1;
+        }
+        frac_part = hs_sub(rest, fstart, j - fstart);
+    };
+    if hs_len(int_part) + hs_len(frac_part) == 0 { return None; };
+    let exp_val: i64 = 0;
+    if j < hs_len(rest) && (hs_byte(rest, j) == 101 || hs_byte(rest, j) == 69) {
+        j = j + 1;
+        let eneg: bool = false;
+        if j < hs_len(rest) && (hs_byte(rest, j) == 43 || hs_byte(rest, j) == 45) {
+            if hs_byte(rest, j) == 45 { eneg = true; };
+            j = j + 1;
+        };
+        let edigits: i64 = 0;
+        while j < hs_len(rest) && hs_byte(rest, j) >= 48 && hs_byte(rest, j) <= 57 {
+            if exp_val < 100000 {
+                exp_val = exp_val * 10 + (hs_byte(rest, j) - 48);
+            };
+            j = j + 1;
+            edigits = edigits + 1;
+        }
+        if edigits == 0 { return None; };
+        if eneg { exp_val = 0 - exp_val; };
+    };
+    if j != hs_len(rest) { return None; };
+    let digits: Str = str_cat(int_part, frac_part);
+    let exp10: i64 = exp_val - hs_len(frac_part);
+    // strip leading zeros
+    let dstart: i64 = 0;
+    let dstrip_done: bool = false;
+    while dstart < hs_len(digits) && !dstrip_done {
+        if hs_byte(digits, dstart) == 48 { dstart = dstart + 1; }
+        else { dstrip_done = true; };
+    }
+    if dstart >= hs_len(digits) { return Some(sign); };
+    digits = hs_sub(digits, dstart, hs_len(digits) - dstart);
+    // strip trailing zeros into the exponent
+    let dend: i64 = hs_len(digits);
+    let dend_done: bool = false;
+    while dend > 1 && !dend_done {
+        if hs_byte(digits, dend - 1) == 48 {
+            dend = dend - 1;
+            exp10 = exp10 + 1;
+        } else {
+            dend_done = true;
+        };
+    }
+    digits = hs_sub(digits, 0, dend);
+    // magnitude shortcuts: value < 10^(exp10+len) and >= 10^(exp10+len-1)
+    let magnitude: i64 = exp10 + hs_len(digits);
+    if magnitude > 309 { return Some(sign | 9218868437227405312); };
+    if magnitude < -323 { return Some(sign); };
+    return Some(hs_decimal_to_bits(neg, digits, exp10));
+}
+
+// ---- core types ----
+
+struct HsPair {
+    k: Str,
+    v: Str,
+}
+
+struct HsRequest {
+    method_: Str,
+    path: Str,
+    query: Vec<HsPair>,
+    headers: Vec<HsPair>,
+    body: Str,
+}
+
+struct HsResponse {
+    status: i64,
+    headers: Vec<HsPair>,
+    body: Str,
+}
+
+struct HsParseResult {
+    ok: bool,
+    request: HsRequest,
+    error: Str,
+}
+
+struct HsChunkResult {
+    ok: bool,
+    body: Str,
+    error: Str,
+}
+
+struct HsOptResponse {
+    some: bool,
+    response: HsResponse,
+}
+
+fn hs_empty_request() -> HsRequest {
+    return HsRequest {
+        method_: hs_s(""), path: hs_s(""), query: Vec::new(),
+        headers: Vec::new(), body: hs_s("")
+    };
+}
+
+fn hs_empty_response() -> HsResponse {
+    return HsResponse { status: 0, headers: Vec::new(), body: hs_s("") };
+}
+
+fn hs_pair(k: Str, v: Str) -> HsPair {
+    return HsPair { k: k, v: v };
+}
+
+fn hs_assoc(pairs: &Vec<HsPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if str_equal(pairs[i].k, name) { return Some(pairs[i].v); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn hs_mem_assoc(pairs: &Vec<HsPair>, name: Str) -> bool {
+    return match hs_assoc(pairs, name) {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn hs_remove_assoc(pairs: &Vec<HsPair>, name: Str) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if !str_equal(pairs[i].k, name) { out.push(pairs[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_pairs_copy(pairs: &Vec<HsPair>) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        out.push(pairs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_header(request: &HsRequest, name: Str) -> Option<Str> {
+    return hs_assoc(&request.headers, hs_lowercase(name));
+}
+
+fn hs_query_param(request: &HsRequest, name: Str) -> Option<Str> {
+    return hs_assoc(&request.query, name);
+}
+
+fn hs_response(status: i64, headers: Vec<HsPair>, body: Str) -> HsResponse {
+    return HsResponse { status: status, headers: headers, body: body };
+}
+
+// ---- percent decoding / query / target ----
+
+fn hs_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn hs_percent_decode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == 37 && i + 2 < hs_len(s) {
+            let hi: i64 = hs_hex_value(hs_byte(s, i + 1));
+            let lo: i64 = hs_hex_value(hs_byte(s, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi * 16) + lo) as u8);
+                i = i + 3;
+            } else {
+                out.push((hs_byte(s, i)) as u8);
+                i = i + 1;
+            };
+        } else if hs_byte(s, i) == 43 {
+            out.push(32);
+            i = i + 1;
+        } else {
+            out.push((hs_byte(s, i)) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn hs_parse_query(qs: Str) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    if hs_len(qs) == 0 { return out; };
+    let parts: Vec<Str> = hs_split(qs, 38);
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if hs_len(part) > 0 {
+            let eq: i64 = hs_index_of(part, 61);
+            if eq >= 0 {
+                out.push(hs_pair(
+                    hs_percent_decode(hs_sub(part, 0, eq)),
+                    hs_percent_decode(hs_sub(part, eq + 1, hs_len(part) - eq - 1))));
+            } else {
+                out.push(hs_pair(hs_percent_decode(part), hs_s("")));
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct HsTarget {
+    path: Str,
+    query: Vec<HsPair>,
+}
+
+fn hs_split_target(target: Str) -> HsTarget {
+    let t: Str = target;
+    let hash: i64 = hs_index_of(t, 35);
+    if hash >= 0 { t = hs_sub(t, 0, hash); };
+    let q: i64 = hs_index_of(t, 63);
+    if q >= 0 {
+        return HsTarget {
+            path: hs_sub(t, 0, q),
+            query: hs_parse_query(hs_sub(t, q + 1, hs_len(t) - q - 1))
+        };
+    };
+    return HsTarget { path: t, query: Vec::new() };
+}
+
+fn hs_first_segment(s: Str) -> Str {
+    let i: i64 = hs_index_from(s, 1, 47);
+    if i >= 0 { return hs_sub(s, 1, i - 1); };
+    return hs_sub(s, 1, hs_len(s) - 1);
+}
+
+fn hs_percent_decode_path(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == 37 && i + 2 < hs_len(s) {
+            let hi: i64 = hs_hex_value(hs_byte(s, i + 1));
+            let lo: i64 = hs_hex_value(hs_byte(s, i + 2));
+            let v: i64 = (hi * 16) + lo;
+            if hi >= 0 && lo >= 0 && v != 47 && v != 92 && v != 63 && v != 35 {
+                out.push((v) as u8);
+                i = i + 3;
+            } else if hi >= 0 && lo >= 0 {
+                out.push((hs_byte(s, i)) as u8);
+                out.push((hs_byte(s, i + 1)) as u8);
+                out.push((hs_byte(s, i + 2)) as u8);
+                i = i + 3;
+            } else {
+                out.push((hs_byte(s, i)) as u8);
+                i = i + 1;
+            };
+        } else {
+            out.push((hs_byte(s, i)) as u8);
+            i = i + 1;
+        };
+    }
+    let decoded: Str = str_from_vec(out);
+    if hs_len(s) > 1 && hs_byte(s, 0) == 47 && hs_byte(s, 1) != 47 {
+        let first_raw: Str = hs_first_segment(s);
+        let first_decoded: Str = hs_first_segment(decoded);
+        if (str_equal(first_decoded, hs_s("api")) || str_equal(first_decoded, hs_s("auth")))
+            && !str_equal(first_raw, first_decoded) {
+            return s;
+        };
+    };
+    return decoded;
+}
+
+fn hs_trim(s: Str) -> Str {
+    let n: i64 = hs_len(s);
+    let a: i64 = 0;
+    let done: bool = false;
+    while a < n && !done {
+        let c: i64 = hs_byte(s, a);
+        if c == 32 || c == 9 { a = a + 1; }
+        else { done = true; };
+    }
+    let b: i64 = n;
+    done = false;
+    while b > 0 && !done {
+        let c: i64 = hs_byte(s, b - 1);
+        if c == 32 || c == 9 || c == 13 { b = b - 1; }
+        else { done = true; };
+    }
+    if b <= a { return hs_s(""); };
+    return hs_sub(s, a, b - a);
+}
+
+// ---- chunked bodies ----
+
+fn hs_line_end(s: Str, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < hs_len(s) {
+        if hs_byte(s, i) == 10 { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn hs_decode_chunked(body: Str) -> HsChunkResult {
+    let out: Str = hs_s("");
+    let pos: i64 = 0;
+    let result: HsChunkResult = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("") };
+    let finished: bool = false;
+    while !finished {
+        let eol: i64 = hs_line_end(body, pos);
+        if eol < 0 {
+            result = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("incomplete chunked body") };
+            finished = true;
+        } else {
+            let line: Str = hs_trim(hs_sub(body, pos, eol - pos));
+            let size_text: Str = line;
+            let semi: i64 = hs_index_of(line, 59);
+            if semi >= 0 { size_text = hs_trim(hs_sub(line, 0, semi)); };
+            let parsed: Option<i64> = hs_int_of_string_opt(str_cat(hs_s("0x"), size_text));
+            match parsed {
+                None => {
+                    result = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("invalid chunk size") };
+                    finished = true;
+                },
+                Some(size) => {
+                    if size == 0 {
+                        result = HsChunkResult { ok: true, body: out, error: hs_s("") };
+                        finished = true;
+                    } else {
+                        let start: i64 = eol + 1;
+                        if start + size > hs_len(body) {
+                            result = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("incomplete chunked body") };
+                            finished = true;
+                        } else {
+                            out = str_cat(out, hs_sub(body, start, size));
+                            let after: i64 = start + size;
+                            if after + 1 < hs_len(body) && hs_byte(body, after) == 13 && hs_byte(body, after + 1) == 10 {
+                                after = after + 2;
+                            } else if after < hs_len(body) && hs_byte(body, after) == 10 {
+                                after = after + 1;
+                            };
+                            pos = after;
+                        };
+                    };
+                }
+            };
+        };
+    }
+    return result;
+}
+
+// ---- request parsing ----
+
+struct HsHeadEnd {
+    found: bool,
+    head_len: i64,
+    body_start: i64,
+}
+
+fn hs_find_header_end(raw: Str) -> HsHeadEnd {
+    let n: i64 = hs_len(raw);
+    let i: i64 = 0;
+    while i < n {
+        if hs_byte(raw, i) == 13 && i + 3 < n && hs_byte(raw, i + 1) == 10
+            && hs_byte(raw, i + 2) == 13 && hs_byte(raw, i + 3) == 10 {
+            return HsHeadEnd { found: true, head_len: i, body_start: i + 4 };
+        };
+        if hs_byte(raw, i) == 10 && i + 1 < n && hs_byte(raw, i + 1) == 10 {
+            return HsHeadEnd { found: true, head_len: i, body_start: i + 2 };
+        };
+        i = i + 1;
+    }
+    return HsHeadEnd { found: false, head_len: 0, body_start: 0 };
+}
+
+fn hs_token_char(c: i64) -> bool {
+    if c >= 97 && c <= 122 { return true; };
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 48 && c <= 57 { return true; };
+    if c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39
+        || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95
+        || c == 96 || c == 124 || c == 126 {
+        return true;
+    };
+    return false;
+}
+
+struct HsHeadersResult {
+    ok: bool,
+    headers: Vec<HsPair>,
+    error: Str,
+}
+
+fn hs_parse_headers(lines: &Vec<Str>, from: i64) -> HsHeadersResult {
+    let acc: Vec<HsPair> = Vec::new();
+    let i: i64 = from;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if hs_len(line) > 0 {
+            let colon: i64 = hs_index_of(line, 58);
+            if colon < 0 {
+                return HsHeadersResult { ok: false, headers: acc, error: hs_s("malformed header line") };
+            };
+            let name: Str = hs_lowercase(hs_trim(hs_sub(line, 0, colon)));
+            let bad: bool = false;
+            if hs_len(name) == 0 { bad = true; };
+            let j: i64 = 0;
+            while j < hs_len(name) {
+                if !hs_token_char(hs_byte(name, j)) { bad = true; };
+                j = j + 1;
+            }
+            if bad {
+                return HsHeadersResult { ok: false, headers: acc, error: hs_s("malformed header name") };
+            };
+            let value: Str = hs_trim(hs_sub(line, colon + 1, hs_len(line) - colon - 1));
+            acc.push(hs_pair(name, value));
+        };
+        i = i + 1;
+    }
+    return HsHeadersResult { ok: true, headers: acc, error: hs_s("") };
+}
+
+fn hs_merge_headers(parsed: &Vec<HsPair>) -> Vec<HsPair> {
+    let acc: Vec<HsPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed) {
+        let name: Str = parsed[i].k;
+        let value: Str = parsed[i].v;
+        let existing: Option<Str> = hs_assoc(&acc, name);
+        match existing {
+            None => { acc.push(hs_pair(name, value)); },
+            Some(old) => {
+                let separator: Str = hs_s(", ");
+                if str_equal(name, hs_s("cookie")) { separator = hs_s("; "); };
+                let merged: Str = hs_cat3(old, separator, value);
+                let j: i64 = 0;
+                while j < len(acc) {
+                    if str_equal(acc[j].k, name) {
+                        acc[j] = hs_pair(name, merged);
+                    };
+                    j = j + 1;
+                }
+            }
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn hs_parse_error(error: Str) -> HsParseResult {
+    return HsParseResult { ok: false, request: hs_empty_request(), error: error };
+}
+
+fn hs_parse_request(raw: Str) -> HsParseResult {
+    let he: HsHeadEnd = hs_find_header_end(raw);
+    if !he.found { return hs_parse_error(hs_s("incomplete request headers")); };
+    let head: Str = hs_sub(raw, 0, he.head_len);
+    let raw_body: Str = hs_sub(raw, he.body_start, hs_len(raw) - he.body_start);
+    let raw_lines: Vec<Str> = hs_split(head, 10);
+    let lines: Vec<Str> = Vec::new();
+    let li: i64 = 0;
+    while li < len(raw_lines) {
+        let line: Str = raw_lines[li];
+        if hs_len(line) > 0 && hs_byte(line, hs_len(line) - 1) == 13 {
+            lines.push(hs_sub(line, 0, hs_len(line) - 1));
+        } else {
+            lines.push(line);
+        };
+        li = li + 1;
+    }
+    if len(lines) == 0 { return hs_parse_error(hs_s("empty request")); };
+    let parts: Vec<Str> = hs_split(hs_trim(lines[0]), 32);
+    if len(parts) != 3 { return hs_parse_error(hs_s("malformed request line")); };
+    let method_: Str = parts[0];
+    let target: Str = parts[1];
+    let version: Str = parts[2];
+    if !str_equal(version, hs_s("HTTP/1.1")) && !str_equal(version, hs_s("HTTP/1.0")) {
+        return hs_parse_error(hs_s("unsupported HTTP version"));
+    };
+    let parsed_r: HsHeadersResult = hs_parse_headers(&lines, 1);
+    if !parsed_r.ok { return hs_parse_error(parsed_r.error); };
+    let parsed: Vec<HsPair> = parsed_r.headers;
+    let lengths: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed) {
+        if str_equal(parsed[i].k, hs_s("content-length")) {
+            lengths.push(parsed[i].v);
+        };
+        i = i + 1;
+    }
+    let length_ok: bool = true;
+    if len(lengths) > 0 {
+        let first: Str = lengths[0];
+        let j: i64 = 1;
+        while j < len(lengths) {
+            if !str_equal(lengths[j], first) { length_ok = false; };
+            j = j + 1;
+        }
+        match hs_int_of_string_opt(hs_trim(first)) {
+            Some(n) => { if n < 0 { length_ok = false; }; },
+            None => { length_ok = false; }
+        };
+    };
+    if !length_ok { return hs_parse_error(hs_s("invalid content-length")); };
+    if str_equal(version, hs_s("HTTP/1.1")) && !hs_mem_assoc(&parsed, hs_s("host")) {
+        return hs_parse_error(hs_s("missing host header"));
+    };
+    let headers: Vec<HsPair> = hs_merge_headers(&parsed);
+    let chunked: bool = false;
+    match hs_assoc(&headers, hs_s("transfer-encoding")) {
+        Some(value) => {
+            let lower: Str = hs_lowercase(value);
+            if str_equal(lower, hs_s("chunked")) { chunked = true; }
+            else {
+                let last: Str = value;
+                let comma: i64 = hs_rindex_of(value, 44);
+                if comma >= 0 { last = hs_sub(value, comma + 1, hs_len(value) - comma - 1); };
+                if str_equal(hs_lowercase(hs_trim(last)), hs_s("chunked")) { chunked = true; };
+            };
+        },
+        None => {}
+    };
+    let body_result: HsChunkResult = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("") };
+    if chunked {
+        body_result = hs_decode_chunked(raw_body);
+    } else if len(lengths) > 0 {
+        let n: i64 = 0;
+        match hs_int_of_string_opt(hs_trim(lengths[0])) {
+            Some(v) => { n = v; },
+            None => {}
+        };
+        if hs_len(raw_body) < n {
+            body_result = HsChunkResult { ok: false, body: hs_s(""), error: hs_s("The upload ended before its body was complete") };
+        } else {
+            body_result = HsChunkResult { ok: true, body: hs_sub(raw_body, 0, n), error: hs_s("") };
+        };
+    } else {
+        body_result = HsChunkResult { ok: true, body: raw_body, error: hs_s("") };
+    };
+    if !body_result.ok { return hs_parse_error(body_result.error); };
+    let tgt: HsTarget = hs_split_target(target);
+    let path: Str = hs_percent_decode_path(tgt.path);
+    let final_headers: Vec<HsPair> = Vec::new();
+    final_headers.push(hs_pair(hs_s("x-http-version"), version));
+    final_headers.push(hs_pair(hs_s("x-raw-path"), tgt.path));
+    let hi: i64 = 0;
+    while hi < len(headers) {
+        if !str_equal(headers[hi].k, hs_s("x-raw-path")) {
+            final_headers.push(headers[hi]);
+        };
+        hi = hi + 1;
+    }
+    return HsParseResult {
+        ok: true,
+        request: HsRequest {
+            method_: method_, path: path, query: tgt.query,
+            headers: final_headers, body: body_result.body
+        },
+        error: hs_s("")
+    };
+}
+
+// ---- JS Number(string) ----
+
+fn hs_js_radix(lower: Str, prefix: Str, base: i64, digits: Str) -> Option<u64> {
+    if hs_len(lower) > 2 && str_equal(hs_sub(lower, 0, 2), prefix) {
+        let rest: Str = hs_sub(lower, 2, hs_len(lower) - 2);
+        let all: bool = true;
+        let i: i64 = 0;
+        while i < hs_len(rest) {
+            if hs_index_of(digits, hs_byte(rest, i)) < 0 { all = false; };
+            i = i + 1;
+        }
+        if !all { return None; };
+        let acc: f64 = 0.0;
+        i = 0;
+        while i < hs_len(rest) {
+            let d: i64 = hs_digit_value(hs_byte(rest, i), 16);
+            acc = (acc * (base as f64)) + (d as f64);
+            i = i + 1;
+        }
+        return Some(f64_to_bits(acc));
+    };
+    return None;
+}
+
+struct HsNumResult {
+    some: bool,
+    bits: u64,
+}
+
+fn hs_js_number_of_string(raw: Str) -> HsNumResult {
+    let text: Str = hs_string_trim(raw);
+    if hs_len(text) == 0 { return HsNumResult { some: true, bits: 0 }; };
+    if str_equal(text, hs_s("Infinity")) || str_equal(text, hs_s("+Infinity")) {
+        return HsNumResult { some: true, bits: 9218868437227405312 };
+    };
+    if str_equal(text, hs_s("-Infinity")) {
+        return HsNumResult { some: true, bits: 18442240474082181120 };
+    };
+    let lower: Str = hs_lowercase(text);
+    let has_prefix: bool = false;
+    let r: Option<u64> = hs_js_radix(lower, hs_s("0x"), 16, hs_s("0123456789abcdef"));
+    match r {
+        Some(b) => { return HsNumResult { some: true, bits: b }; },
+        None => {}
+    };
+    if hs_len(lower) > 2 && str_equal(hs_sub(lower, 0, 2), hs_s("0x")) { has_prefix = true; };
+    let r2: Option<u64> = hs_js_radix(lower, hs_s("0b"), 2, hs_s("01"));
+    match r2 {
+        Some(b) => { return HsNumResult { some: true, bits: b }; },
+        None => {}
+    };
+    if hs_len(lower) > 2 && str_equal(hs_sub(lower, 0, 2), hs_s("0b")) { has_prefix = true; };
+    let r3: Option<u64> = hs_js_radix(lower, hs_s("0o"), 8, hs_s("01234567"));
+    match r3 {
+        Some(b) => { return HsNumResult { some: true, bits: b }; },
+        None => {}
+    };
+    if hs_len(lower) > 2 && str_equal(hs_sub(lower, 0, 2), hs_s("0o")) { has_prefix = true; };
+    if has_prefix { return HsNumResult { some: false, bits: 0 }; };
+    if hs_index_of(text, 95) >= 0 || hs_index_of(text, 120) >= 0 || hs_index_of(text, 88) >= 0 {
+        return HsNumResult { some: false, bits: 0 };
+    };
+    return match hs_float_bits_of_string_opt(text) {
+        Some(b) => {
+            // value = value rejects NaN (exponent all ones, mantissa set)
+            if ((b >> 52) & 2047) == 2047 && (b & 4503599627370495) != 0 {
+                HsNumResult { some: false, bits: 0 }
+            } else {
+                HsNumResult { some: true, bits: b }
+            }
+        },
+        None => { HsNumResult { some: false, bits: 0 } }
+    };
+}
+
+// ---- host face ----
+
+struct HsHandlerRule {
+    operation: Str,
+    action: i64, // 0 none, 1 respond, 2 Failure, 3 Sys_error, 4 Unix_error
+    status: i64,
+    headers: Vec<HsPair>,
+    body: Str,
+    message: Str,
+}
+
+struct HsHandlerResult {
+    some: bool,
+    response: HsResponse,
+    raised: bool,
+    cause: Str,
+}
+
+struct HsDiskFile {
+    path: Str,
+    content: Str,
+    is_dir: bool,
+}
+
+struct HsFdEvent {
+    at_ms: i64,
+    kind: i64, // 0 data, 1 eof
+    data: Str,
+    offset: i64,
+    gate: i64, // 0 none, 1 released once a 100-continue write happened
+}
+
+struct HsFd {
+    id: i64,
+    events: Vec<HsFdEvent>,
+    next_event: i64,
+    now_ms: i64,
+    writes: Vec<Str>,
+    write_fail: bool,
+    closed: bool,
+    port: i64,
+    is_listener: bool,
+}
+
+struct HsLeftover {
+    fd: i64,
+    value: Str,
+}
+
+struct HsListenRule {
+    host: Str,
+    kind: i64, // 0 ok, 1 no-address (failwith), 2 unix error message
+    message: Str,
+    port: i64,
+}
+
+struct HsListenResult {
+    ok: bool,
+    fd: i64,
+    failwith: bool,
+    message: Str,
+}
+
+struct HsHost {
+    server_port: Option<i64>,
+    stream_counter: i64,
+    defect_counter: i64,
+    defect_log: Vec<Str>,
+    web_assets: Vec<HsPair>,
+    web_brotli_assets: Vec<HsPair>,
+    web_disk_root: Option<Str>,
+    env_web_dir: Option<Str>,
+    exe_name: Str,
+    argv0: Str,
+    cwd: Str,
+    fs_files: Vec<HsDiskFile>,
+    // TODO(G338): Openapi/Web_bundle/Global_paths/Which_util are
+    // host-provided data (document/shell, asset lists, bin and
+    // gzip paths) rather than linked modules.
+    openapi_document: Option<Str>,
+    openapi_shell: Option<Str>,
+    cors_origins: Vec<Str>,
+    date_now: Str,
+    gzip_mode: i64, // 0 unavailable, 1 ok, 2 exit-fail, 3 spawn-fail
+    gzip_log: Vec<Str>,
+    handler_rules: Vec<HsHandlerRule>,
+    handler_log: Vec<Str>,
+    upgrade_mode: i64, // 0 never, 1 take /upgrade, 2 raise
+    upgrade_log: Vec<Str>,
+    fds: Vec<HsFd>,
+    leftover: Vec<HsLeftover>,
+    listen_rules: Vec<HsListenRule>,
+    accept_queue: Vec<i64>,
+    next_fd_id: i64,
+    routes: Vec<PtRoute>,
+    routes_ready: bool,
+}
+
+fn hs_host_new() -> HsHost {
+    let assets: Vec<HsPair> = Vec::new();
+    assets.push(hs_pair(hs_s("index.html"), hs_s("STUB-INDEX")));
+    assets.push(hs_pair(hs_s("app.js"), hs_s("STUB-JS")));
+    return HsHost {
+        server_port: None,
+        stream_counter: 0,
+        defect_counter: 0,
+        defect_log: Vec::new(),
+        web_assets: assets,
+        web_brotli_assets: Vec::new(),
+        web_disk_root: None,
+        env_web_dir: None,
+        exe_name: hs_s("/hs/oracle"),
+        argv0: hs_s("/hs/oracle"),
+        cwd: hs_s("/hs"),
+        fs_files: Vec::new(),
+        openapi_document: None,
+        openapi_shell: None,
+        cors_origins: Vec::new(),
+        date_now: hs_s("Wed, 01 Jan 2025 00:00:00 GMT"),
+        gzip_mode: 0,
+        gzip_log: Vec::new(),
+        handler_rules: Vec::new(),
+        handler_log: Vec::new(),
+        upgrade_mode: 0,
+        upgrade_log: Vec::new(),
+        fds: Vec::new(),
+        leftover: Vec::new(),
+        listen_rules: Vec::new(),
+        accept_queue: Vec::new(),
+        next_fd_id: 1,
+        routes: Vec::new(),
+        routes_ready: false
+    };
+}
+
+// TODO(G339): the server_port mutex and thread spawns are plain
+// host state; request handling is sequential, no concurrency.
+fn hs_set_server_port(host: &HsHost, port: i64) {
+    host.server_port = Some(port);
+}
+
+// Protocol.routes is a constant table; build it once per host.
+fn hs_ensure_routes(host: &HsHost) {
+    if !host.routes_ready {
+        host.routes = pt_routes();
+        host.routes_ready = true;
+    };
+}
+
+// ---- JSON responses / errors / defects ----
+
+fn hs_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn hs_jfield(k: Str, v: JsonT) -> JsonTField {
+    return JsonTField { key: k, value: v };
+}
+
+fn hs_json_response(status: i64, value: JsonT) -> HsResponse {
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("content-type"), hs_s("application/json")));
+    return HsResponse { status: status, headers: headers, body: json_t_to_string(value) };
+}
+
+fn hs_error_response(tag: Str, message: Str) -> HsResponse {
+    let status: i64 = 500;
+    match pt_error_status(tag) {
+        Some(s) => { status = s; },
+        None => {}
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(hs_jfield(hs_s("_tag"), hs_jstr(tag)));
+    fields.push(hs_jfield(hs_s("message"), hs_jstr(message)));
+    return hs_json_response(status, JsonT::JObject(fields));
+}
+
+// TODO(G330): /dev/urandom defect refs become a deterministic counter
+// (the differential normalizes err_<8 hex> on both sides).
+fn hs_defect_ref(host: &HsHost) -> Str {
+    host.defect_counter = host.defect_counter + 1;
+    let v: i64 = (host.defect_counter * 2654435761) & 4294967295;
+    let out: Str = hs_s("err_");
+    let shift: i64 = 28;
+    while shift >= 0 {
+        out = str_cat(out, hs_sub(hs_s("0123456789abcdef"), (v >> shift) & 15, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn hs_storage_failure_message(text: Str) -> Option<Str> {
+    let lower: Str = hs_lowercase(text);
+    if hs_contains(lower, hs_s("database is locked")) || hs_contains(lower, hs_s("database table is locked"))
+        || hs_contains(lower, hs_s("sqlite_busy")) || hs_contains(lower, hs_s("sqlite_locked")) {
+        return Some(hs_s("Storage is in use by another process"));
+    };
+    if hs_contains(lower, hs_s("readonly")) || hs_contains(lower, hs_s("read-only"))
+        || hs_contains(lower, hs_s("sqlite_readonly")) {
+        return Some(hs_s("Storage is read-only"));
+    };
+    if hs_contains(lower, hs_s("disk i/o")) || hs_contains(lower, hs_s("sqlite_ioerr")) {
+        return Some(hs_s("Storage couldn't be read or written"));
+    };
+    if hs_contains(lower, hs_s("malformed")) || hs_contains(lower, hs_s("not a database"))
+        || hs_contains(lower, hs_s("sqlite_corrupt")) || hs_contains(lower, hs_s("sqlite_notadb")) {
+        return Some(hs_s("Storage is damaged"));
+    };
+    if hs_contains(lower, hs_s("database or disk is full")) || hs_contains(lower, hs_s("sqlite_full")) {
+        return Some(hs_s("Storage is full"));
+    };
+    if hs_contains(lower, hs_s("unable to open database")) || hs_contains(lower, hs_s("sqlite_cantopen")) {
+        return Some(hs_s("Storage couldn't be opened"));
+    };
+    return None;
+}
+
+// cause is the Printexc.to_string form; the backtrace is empty when
+// backtrace recording is off (the differential configuration).
+fn hs_defect_response(host: &HsHost, request: &HsRequest, cause: Str) -> HsResponse {
+    let ref_: Str = hs_defect_ref(host);
+    let line: Str = hs_s("request failed ref=");
+    line = str_cat(line, ref_);
+    line = str_cat(line, hs_s(" route="));
+    line = str_cat(line, request.method_);
+    line = str_cat(line, hs_s(" "));
+    line = str_cat(line, request.path);
+    line = str_cat(line, hs_s(" cause="));
+    line = str_cat(line, cause);
+    host.defect_log.push(line);
+    let message: Str = hs_s("Server failed to handle the request. Check server logs for details.");
+    match hs_storage_failure_message(cause) {
+        Some(m) => { message = m; },
+        None => {}
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(hs_jfield(hs_s("_tag"), hs_jstr(hs_s("UnknownError"))));
+    fields.push(hs_jfield(hs_s("message"), hs_jstr(message)));
+    fields.push(hs_jfield(hs_s("ref"), hs_jstr(ref_)));
+    return hs_json_response(500, JsonT::JObject(fields));
+}
+
+fn hs_encode_failure_response(host: &HsHost, kind: Str, endpoint: Str, route: Str, reason_in: Str) -> HsResponse {
+    let ref_: Str = hs_defect_ref(host);
+    let reason: Str = reason_in;
+    if hs_len(reason) > 1024 {
+        reason = str_cat(hs_sub(reason, 0, 1024), hs_s("... ("));
+        reason = str_cat(reason, hs_int_str(hs_len(reason_in) - 1024));
+        reason = str_cat(reason, hs_s(" more chars)"));
+    };
+    let line: Str = hs_s("failed to encode response ref=");
+    line = str_cat(line, ref_);
+    line = str_cat(line, hs_s(" kind="));
+    line = str_cat(line, kind);
+    line = str_cat(line, hs_s(" endpoint="));
+    line = str_cat(line, endpoint);
+    line = str_cat(line, hs_s(" route="));
+    line = str_cat(line, route);
+    line = str_cat(line, hs_s(" reason="));
+    line = str_cat(line, reason);
+    host.defect_log.push(line);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(hs_jfield(hs_s("_tag"), hs_jstr(hs_s("UnknownError"))));
+    fields.push(hs_jfield(hs_s("message"), hs_jstr(hs_s("Server failed to encode its response. Check server logs for details."))));
+    fields.push(hs_jfield(hs_s("ref"), hs_jstr(ref_)));
+    return hs_json_response(500, JsonT::JObject(fields));
+}
+
+// ---- base64 / credentials / auth ----
+
+fn hs_base64_decode(s: Str) -> Option<Str> {
+    let table: Str = hs_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let clean: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        let c: i64 = hs_byte(s, i);
+        if c != 61 && c != 10 && c != 13 && c != 32 {
+            clean.push((c) as u8);
+        };
+        i = i + 1;
+    }
+    let text: Str = str_from_vec(clean);
+    let out: Vec<u8> = Vec::new();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    i = 0;
+    while i < hs_len(text) {
+        let v: i64 = hs_index_of(table, hs_byte(text, i));
+        if v < 0 { return None; };
+        acc = (acc << 6) | v;
+        bits = bits + 6;
+        if bits >= 8 {
+            bits = bits - 8;
+            out.push(((acc >> bits) & 255) as u8);
+            acc = acc & ((1 << bits) - 1);
+        };
+        i = i + 1;
+    }
+    return Some(str_from_vec(out));
+}
+
+fn hs_base64_encode(text: Str) -> Str {
+    let alphabet: Str = hs_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Str = hs_s("");
+    let n: i64 = hs_len(text);
+    let i: i64 = 0;
+    while i < n {
+        let b0: i64 = hs_byte(text, i);
+        let b1: i64 = 0;
+        if i + 1 < n { b1 = hs_byte(text, i + 1); };
+        let b2: i64 = 0;
+        if i + 2 < n { b2 = hs_byte(text, i + 2); };
+        out = str_cat(out, hs_sub(alphabet, b0 >> 2, 1));
+        out = str_cat(out, hs_sub(alphabet, ((b0 & 3) << 4) | (b1 >> 4), 1));
+        if i + 1 < n {
+            out = str_cat(out, hs_sub(alphabet, ((b1 & 15) << 2) | (b2 >> 6), 1));
+        } else {
+            out = str_cat(out, hs_s("="));
+        };
+        if i + 2 < n {
+            out = str_cat(out, hs_sub(alphabet, b2 & 63, 1));
+        } else {
+            out = str_cat(out, hs_s("="));
+        };
+        i = i + 3;
+    }
+    return out;
+}
+
+struct HsCredential {
+    username: Str,
+    password: Str,
+}
+
+fn hs_credential_decode(encoded: Str) -> HsCredential {
+    match hs_base64_decode(encoded) {
+        Some(decoded) => {
+            let colon: i64 = hs_index_of(decoded, 58);
+            if colon >= 0 {
+                return HsCredential {
+                    username: hs_sub(decoded, 0, colon),
+                    password: hs_sub(decoded, colon + 1, hs_len(decoded) - colon - 1)
+                };
+            };
+            return HsCredential { username: hs_s(""), password: hs_s("") };
+        },
+        None => { return HsCredential { username: hs_s(""), password: hs_s("") }; }
+    };
+}
+
+fn hs_credential_of_request(request: &HsRequest) -> HsCredential {
+    match hs_query_param(request, hs_s("auth_token")) {
+        Some(token) => {
+            if hs_len(token) > 0 { return hs_credential_decode(token); };
+        },
+        None => {}
+    };
+    match hs_header(request, hs_s("authorization")) {
+        Some(value) => {
+            let n: i64 = hs_len(value);
+            if n > 6 && str_equal(hs_lowercase(hs_sub(value, 0, 5)), hs_s("basic"))
+                && (hs_byte(value, 5) == 32 || hs_byte(value, 5) == 9) {
+                return hs_credential_decode(hs_trim(hs_sub(value, 6, n - 6)));
+            };
+            return HsCredential { username: hs_s(""), password: hs_s("") };
+        },
+        None => { return HsCredential { username: hs_s(""), password: hs_s("") }; }
+    };
+}
+
+fn hs_unauthorized(request: &HsRequest) -> HsResponse {
+    let challenge: bool = true;
+    match hs_header(request, hs_s("sec-fetch-mode")) {
+        Some(mode) => {
+            if !str_equal(mode, hs_s("navigate")) { challenge = false; };
+        },
+        None => {}
+    };
+    let base: HsResponse = hs_error_response(hs_s("UnauthorizedError"), hs_s("Authentication required"));
+    if challenge {
+        let headers: Vec<HsPair> = Vec::new();
+        headers.push(hs_pair(hs_s("www-authenticate"), hs_s("Basic realm=\"Secure Area\"")));
+        let i: i64 = 0;
+        while i < len(base.headers) {
+            headers.push(base.headers[i]);
+            i = i + 1;
+        }
+        return HsResponse { status: base.status, headers: headers, body: base.body };
+    };
+    return base;
+}
+
+fn hs_cookie_authorized(host: &HsHost, request: &HsRequest, expected: Str) -> bool {
+    let port: Option<i64> = host.server_port;
+    match port {
+        Some(_) => {},
+        None => {
+            match hs_header(request, hs_s("host")) {
+                Some(host_header) => {
+                    let colon: i64 = hs_rindex_of(host_header, 58);
+                    if colon >= 0 {
+                        port = hs_int_of_string_opt(hs_sub(host_header, colon + 1, hs_len(host_header) - colon - 1));
+                    };
+                },
+                None => {}
+            };
+        }
+    };
+    match port {
+        Some(p) => {
+            match hs_header(request, hs_s("cookie")) {
+                Some(cookie) => {
+                    let name: Str = str_cat(hs_s("opencode_session_"), hs_int_str(p));
+                    let parts: Vec<Str> = hs_split(cookie, 59);
+                    let i: i64 = 0;
+                    while i < len(parts) {
+                        let part: Str = hs_trim(parts[i]);
+                        let eq: i64 = hs_index_of(part, 61);
+                        if eq >= 0 {
+                            if str_equal(hs_sub(part, 0, eq), name) {
+                                let token: Str = hs_sub(part, eq + 1, hs_len(part) - eq - 1);
+                                let config: AuthConfig = AuthConfig { password: Some(expected), username: hs_s("opencode") };
+                                if sauth_verify_session(token, config) { return true; };
+                            };
+                        };
+                        i = i + 1;
+                    }
+                    return false;
+                },
+                None => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+fn hs_authorized(host: &HsHost, password: Option<Str>, request: &HsRequest) -> bool {
+    match password {
+        None => { return true; },
+        Some(expected) => {
+            if hs_len(expected) == 0 { return true; };
+            let cred: HsCredential = hs_credential_of_request(request);
+            let config: AuthConfig = AuthConfig { password: Some(expected), username: hs_s("opencode") };
+            if sauth_authorized(cred.username, cred.password, config) { return true; };
+            return hs_cookie_authorized(host, request, expected);
+        }
+    };
+}
+
+// ---- SSE events ----
+
+fn hs_event_frame(event: JsonT) -> Str {
+    return hs_cat3(hs_s("data: "), json_t_to_string(event), hs_s("\n\n"));
+}
+
+fn hs_heartbeat_frame() -> Str {
+    return hs_s(": heartbeat\n\n");
+}
+
+fn hs_sse_headers() -> Vec<HsPair> {
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("content-type"), hs_s("text/event-stream")));
+    headers.push(hs_pair(hs_s("cache-control"), hs_s("no-cache, no-transform")));
+    headers.push(hs_pair(hs_s("x-accel-buffering"), hs_s("no")));
+    headers.push(hs_pair(hs_s("x-content-type-options"), hs_s("nosniff")));
+    return headers;
+}
+
+fn hs_event_json(host: &HsHost) -> JsonT {
+    let stream: Str = str_cat(hs_s("stream_"), hs_int_str(host.stream_counter));
+    let data_fields: Vec<JsonTField> = Vec::new();
+    data_fields.push(hs_jfield(hs_s("stream"), hs_jstr(stream)));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(hs_jfield(hs_s("id"), hs_jstr(str_cat(hs_s("evt_"), hs_int_str(host.stream_counter)))));
+    fields.push(hs_jfield(hs_s("type"), hs_jstr(hs_s("server.connected"))));
+    fields.push(hs_jfield(hs_s("data"), JsonT::JObject(data_fields)));
+    return JsonT::JObject(fields);
+}
+
+fn hs_event_response(host: &HsHost, request: &HsRequest) -> HsResponse {
+    host.stream_counter = host.stream_counter + 1;
+    return HsResponse {
+        status: 200, headers: hs_sse_headers(),
+        body: hs_event_frame(hs_event_json(host))
+    };
+}
+
+fn hs_allowed_methods(host: &HsHost, path: Str) -> Vec<Str> {
+    hs_ensure_routes(host);
+    let methods: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.routes) {
+        let m: PtMatch = pt_match_template(host.routes[i].path, path);
+        if m.matched { methods.push(host.routes[i].method_); };
+        i = i + 1;
+    }
+    // sort_uniq String.compare (byte order): insertion sort with
+    // in-place index writes.
+    let sorted: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(methods) {
+        let x: Str = methods[j];
+        let dup: bool = false;
+        let pos: i64 = 0;
+        while pos < len(sorted) {
+            if hs_str_compare(x, sorted[pos]) == 0 { dup = true; };
+            pos = pos + 1;
+        }
+        if !dup {
+            sorted.push(x);
+            let k: i64 = len(sorted) - 1;
+            let bubbling: bool = true;
+            while k > 0 && bubbling {
+                if hs_str_compare(sorted[k], sorted[k - 1]) < 0 {
+                    let tmp: Str = sorted[k - 1];
+                    sorted[k - 1] = sorted[k];
+                    sorted[k] = tmp;
+                    k = k - 1;
+                } else {
+                    bubbling = false;
+                };
+            }
+        };
+        j = j + 1;
+    }
+    return sorted;
+}
+
+fn hs_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = hs_len(a);
+    if hs_len(b) < n { n = hs_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = hs_byte(a, i) - hs_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return hs_len(a) - hs_len(b);
+}
+
+// ---- OpenAPI ----
+
+fn hs_openapi_convert_path(path: Str) -> Str {
+    let segments: Vec<Str> = hs_split(path, 47);
+    let converted: Vec<Str> = Vec::new();
+    let si: i64 = 0;
+    while si < len(segments) {
+        let seg: Str = segments[si];
+        if hs_len(seg) > 1 && hs_byte(seg, 0) == 58 {
+            converted.push(hs_cat3(hs_s("{"), hs_sub(seg, 1, hs_len(seg) - 1), hs_s("}")));
+        } else {
+            converted.push(seg);
+        };
+        si = si + 1;
+    }
+    return hs_join(&converted, hs_s("/"));
+}
+
+fn hs_json_escape_into(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: i64 = 0;
+    while i < hs_len(s) {
+        let c: i64 = hs_byte(s, i);
+        if c == 34 { out.push(92); out.push(34); }
+        else if c == 92 { out.push(92); out.push(92); }
+        else if c == 10 { out.push(92); out.push(110); }
+        else if c == 13 { out.push(92); out.push(114); }
+        else if c == 9 { out.push(92); out.push(116); }
+        else if c == 8 { out.push(92); out.push(98); }
+        else if c == 12 { out.push(92); out.push(102); }
+        else if c < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48);
+            let digits: Str = hs_s("0123456789abcdef");
+            out.push((hs_byte(digits, (c >> 4) & 15)) as u8);
+            out.push((hs_byte(digits, c & 15)) as u8);
+        } else {
+            out.push((c) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+}
+
+fn hs_json_escape(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    hs_json_escape_into(&out, s);
+    return str_from_vec(out);
+}
+
+fn hs_openapi_operation_text(route: &PtRoute) -> Str {
+    let out: Str = hs_s("{\"tags\":[");
+    out = str_cat(out, hs_json_escape(route.group));
+    out = str_cat(out, hs_s("],\"operationId\":"));
+    out = str_cat(out, hs_json_escape(route.operation));
+    out = str_cat(out, hs_s(",\"parameters\":[]}"));
+    return out;
+}
+
+fn hs_openapi_path_text(host: &HsHost, converted: &Vec<Str>, path: Str) -> Str {
+    let out: Str = hs_json_escape(path);
+    out = str_cat(out, hs_s(":{"));
+    let first: bool = true;
+    let ri: i64 = 0;
+    while ri < len(host.routes) {
+        if str_equal(converted[ri], path) {
+            if !first { out = str_cat(out, hs_s(",")); };
+            first = false;
+            out = str_cat(out, hs_json_escape(hs_lowercase(host.routes[ri].method_)));
+            out = str_cat(out, hs_s(":"));
+            out = str_cat(out, hs_openapi_operation_text(&host.routes[ri]));
+        };
+        ri = ri + 1;
+    }
+    out = str_cat(out, hs_s("}"));
+    return out;
+}
+
+fn hs_openapi_sorted_paths(host: &HsHost, converted: &Vec<Str>) -> Vec<Str> {
+    // The OCaml fold prepends new paths and moves updated paths to
+    // the front, then reverses: net order is paths sorted by their
+    // last route occurrence.
+    let paths: Vec<Str> = Vec::new();
+    let last_idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.routes) {
+        let path: Str = converted[i];
+        let found: i64 = -1;
+        let fi: i64 = 0;
+        while fi < len(paths) {
+            if str_equal(paths[fi], path) { found = fi; };
+            fi = fi + 1;
+        }
+        if found >= 0 {
+            last_idx[found] = i;
+        } else {
+            paths.push(path);
+            last_idx.push(i);
+        };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(paths) {
+        let b: i64 = a;
+        let moving: bool = true;
+        while b > 0 && moving {
+            if last_idx[b] < last_idx[b - 1] {
+                let tp: Str = paths[b - 1];
+                paths[b - 1] = paths[b];
+                paths[b] = tp;
+                let ti: i64 = last_idx[b - 1];
+                last_idx[b - 1] = last_idx[b];
+                last_idx[b] = ti;
+                b = b - 1;
+            } else {
+                moving = false;
+            };
+        }
+        a = a + 1;
+    }
+    return paths;
+}
+
+fn hs_openapi_converted(host: &HsHost) -> Vec<Str> {
+    let converted: Vec<Str> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(host.routes) {
+        converted.push(hs_openapi_convert_path(host.routes[ci].path));
+        ci = ci + 1;
+    }
+    return converted;
+}
+
+fn hs_openapi_generated_response(host: &HsHost) -> HsResponse {
+    hs_ensure_routes(host);
+    let converted: Vec<Str> = hs_openapi_converted(host);
+    let paths: Vec<Str> = hs_openapi_sorted_paths(host, &converted);
+    let body: Str = hs_s("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"opencode HttpApi\",\"version\":\"0.0.1\",\"description\":\"Experimental HttpApi surface for selected instance routes.\"},\"paths\":{");
+    let pi: i64 = 0;
+    while pi < len(paths) {
+        if pi > 0 { body = str_cat(body, hs_s(",")); };
+        body = str_cat(body, hs_openapi_path_text(host, &converted, paths[pi]));
+        pi = pi + 1;
+    }
+    body = str_cat(body, hs_s("}}"));
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("content-type"), hs_s("application/json")));
+    return HsResponse { status: 200, headers: headers, body: body };
+}
+
+fn hs_openapi_response(host: &HsHost) -> HsResponse {
+    match host.openapi_document {
+        Some(text) => {
+            let headers: Vec<HsPair> = Vec::new();
+            headers.push(hs_pair(hs_s("content-type"), hs_s("application/json")));
+            return HsResponse { status: 200, headers: headers, body: text };
+        },
+        None => { return hs_openapi_generated_response(host); }
+    };
+}
+
+// ---- web assets / disk roots ----
+
+fn hs_register_web_assets(host: &HsHost, files: Vec<HsPair>, brotli: Vec<HsPair>) {
+    host.web_assets = files;
+    host.web_brotli_assets = brotli;
+}
+
+fn hs_register_web_disk_root(host: &HsHost, root: Str) {
+    let trimmed: Str = hs_string_trim(root);
+    if hs_len(trimmed) == 0 { host.web_disk_root = None; }
+    else { host.web_disk_root = Some(trimmed); };
+}
+
+fn hs_load_web_bundle_from_env(host: &HsHost) {
+    match host.env_web_dir {
+        Some(root) => { hs_register_web_disk_root(host, root); },
+        None => {}
+    };
+}
+
+fn hs_filename_dirname(path: Str) -> Str {
+    // Filename.dirname: strip trailing slashes, drop last component;
+    // "/" -> "/", no slash -> "."
+    let n: i64 = hs_len(path);
+    let end: i64 = n;
+    let stripping: bool = true;
+    while end > 1 && stripping {
+        if hs_byte(path, end - 1) == 47 { end = end - 1; }
+        else { stripping = false; };
+    }
+    let slash: i64 = -1;
+    let i: i64 = 0;
+    while i < end {
+        if hs_byte(path, i) == 47 { slash = i; };
+        i = i + 1;
+    }
+    if slash < 0 { return hs_s("."); };
+    if slash == 0 { return hs_s("/"); };
+    return hs_sub(path, 0, slash);
+}
+
+fn hs_filename_concat(dir: Str, name: Str) -> Str {
+    // Filename.concat: absolute name wins; "." dir drops; trailing
+    // slash handling mirrors OCaml (dir ^ "/" ^ name unless dir ends
+    // with "/" or dir is "." or empty... exact: if dir = "" then name;
+    // else if name absolute then name; else dir + "/" + name with a
+    // single separator when dir already ends in '/').
+    if hs_len(dir) == 0 { return name; };
+    if hs_len(name) > 0 && hs_byte(name, 0) == 47 { return name; };
+    if str_equal(dir, hs_s(".")) { return name; };
+    if hs_byte(dir, hs_len(dir) - 1) == 47 { return str_cat(dir, name); };
+    return hs_cat3(dir, hs_s("/"), name);
+}
+
+fn hs_is_relative(path: Str) -> bool {
+    if hs_len(path) == 0 { return true; };
+    return hs_byte(path, 0) != 47;
+}
+
+fn hs_web_dirs_of(host: &HsHost, name: Str, out: &Vec<Str>) {
+    if hs_len(name) == 0 { return; };
+    let exe: Str = name;
+    if hs_is_relative(name) { exe = hs_filename_concat(host.cwd, name); };
+    let dir: Str = hs_filename_dirname(exe);
+    let parent: Str = hs_filename_dirname(dir);
+    out.push(hs_filename_concat(dir, hs_s("web")));
+    out.push(hs_filename_concat(parent, hs_s("web")));
+    out.push(hs_filename_concat(parent, hs_s("share/opencode/web")));
+}
+
+fn hs_web_default_roots(host: &HsHost) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    hs_web_dirs_of(host, host.exe_name, &out);
+    hs_web_dirs_of(host, host.argv0, &out);
+    return out;
+}
+
+fn hs_web_explicit_roots(host: &HsHost) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match host.web_disk_root {
+        Some(root) => { out.push(root); return out; },
+        None => {}
+    };
+    match host.env_web_dir {
+        Some(root) => {
+            let trimmed: Str = hs_string_trim(root);
+            if hs_len(trimmed) > 0 { out.push(trimmed); };
+        },
+        None => {}
+    };
+    return out;
+}
+
+// Scripted filesystem: stat kind 0 missing, 1 dir, 2 regular file.
+// TODO(G336): the filesystem/env/executable surface is scripted
+// host data (disk files, OPENCODE_WEB_DIR, exe name/argv0/cwd);
+// real fs errors beyond the modeled stat kinds are not covered.
+fn hs_fs_stat(host: &HsHost, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.fs_files) {
+        if str_equal(host.fs_files[i].path, path) {
+            if host.fs_files[i].is_dir { return 1; };
+            return 2;
+        };
+        i = i + 1;
+    }
+    // a path with files beneath it is a directory
+    let prefix: Str = str_cat(path, hs_s("/"));
+    i = 0;
+    while i < len(host.fs_files) {
+        if hs_starts(host.fs_files[i].path, prefix) { return 1; };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn hs_fs_read(host: &HsHost, path: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(host.fs_files) {
+        if str_equal(host.fs_files[i].path, path) && !host.fs_files[i].is_dir {
+            return Some(host.fs_files[i].content);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn hs_is_directory(host: &HsHost, path: Str) -> bool {
+    return hs_fs_stat(host, path) == 1;
+}
+
+fn hs_web_disk_roots(host: &HsHost) -> Vec<Str> {
+    let out: Vec<Str> = hs_web_explicit_roots(host);
+    let defaults: Vec<Str> = hs_web_default_roots(host);
+    let i: i64 = 0;
+    while i < len(defaults) {
+        if hs_fs_stat(host, defaults[i]) == 1 { out.push(defaults[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_web_disk_asset_in(host: &HsHost, root: Str, key: Str) -> Option<Str> {
+    if hs_len(key) == 0 { return None; };
+    if hs_ends(key, hs_s(".br")) || hs_ends(key, hs_s(".map")) { return None; };
+    let segments: Vec<Str> = Vec::new();
+    let parts: Vec<Str> = hs_split(key, 47);
+    let failed: bool = false;
+    let i: i64 = 0;
+    while i < len(parts) && !failed {
+        let seg: Str = parts[i];
+        if str_equal(seg, hs_s("..")) {
+            if len(segments) == 0 { failed = true; }
+            else {
+                let _dropped: Str = segments.pop().unwrap();
+            };
+        } else if hs_len(seg) == 0 || str_equal(seg, hs_s(".")) {
+        } else {
+            segments.push(seg);
+        };
+        i = i + 1;
+    }
+    if failed { return None; };
+    if len(segments) == 0 { return None; };
+    let target: Str = root;
+    let j: i64 = 0;
+    while j < len(segments) {
+        target = hs_filename_concat(target, segments[j]);
+        j = j + 1;
+    }
+    if hs_fs_stat(host, target) != 2 { return None; };
+    return hs_fs_read(host, target);
+}
+
+fn hs_web_disk_asset(host: &HsHost, key: Str) -> Option<Str> {
+    let roots: Vec<Str> = hs_web_disk_roots(host);
+    let i: i64 = 0;
+    while i < len(roots) {
+        let hit: Option<Str> = hs_web_disk_asset_in(host, roots[i], key);
+        match hit {
+            Some(_) => { return hit; },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn hs_web_explicit_disk_asset(host: &HsHost, key: Str) -> Option<Str> {
+    let roots: Vec<Str> = hs_web_explicit_roots(host);
+    let i: i64 = 0;
+    while i < len(roots) {
+        let hit: Option<Str> = hs_web_disk_asset_in(host, roots[i], key);
+        match hit {
+            Some(_) => { return hit; },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn hs_web_bundle_available(host: &HsHost) -> bool {
+    if hs_mem_assoc(&host.web_assets, hs_s("index.html")) { return true; };
+    return match hs_web_disk_asset(host, hs_s("index.html")) {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+// ---- favicon ----
+
+fn hs_push_u16(out: &Vec<u8>, v: i64) {
+    out.push((v & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+}
+
+fn hs_push_u32(out: &Vec<u8>, v: i64) {
+    hs_push_u16(out, v & 65535);
+    hs_push_u16(out, (v >> 16) & 65535);
+}
+
+fn hs_favicon_header(out: &Vec<u8>, size: i64) {
+    hs_push_u16(out, 0);
+    hs_push_u16(out, 1);
+    hs_push_u16(out, 1);
+    out.push((size) as u8);
+    out.push((size) as u8);
+    out.push(0);
+    out.push(0);
+    hs_push_u16(out, 1);
+    hs_push_u16(out, 32);
+    hs_push_u32(out, 40 + (size * size * 4) + (size * 4));
+    hs_push_u32(out, 22);
+    hs_push_u32(out, 40);
+    hs_push_u32(out, size);
+    hs_push_u32(out, size * 2);
+    hs_push_u16(out, 1);
+    hs_push_u16(out, 32);
+    hs_push_u32(out, 0);
+    hs_push_u32(out, size * size * 4);
+    hs_push_u32(out, 0);
+    hs_push_u32(out, 0);
+    hs_push_u32(out, 0);
+    hs_push_u32(out, 0);
+}
+
+fn hs_favicon_pixels(out: &Vec<u8>, size: i64) {
+    let y: i64 = size - 1;
+    while y >= 0 {
+        let x: i64 = 0;
+        while x < size {
+            let dx: i64 = x - 16;
+            let dy: i64 = y - 16;
+            let dist2: i64 = (dx * dx) + (dy * dy);
+            if dist2 <= 100 && dist2 >= 36 {
+                out.push(11); out.push(158); out.push(245); out.push(255);
+            } else {
+                out.push(26); out.push(20); out.push(17); out.push(255);
+            };
+            x = x + 1;
+        }
+        y = y - 1;
+    }
+    let m: i64 = 0;
+    while m < size * 4 {
+        out.push(0);
+        m = m + 1;
+    }
+}
+
+fn hs_favicon_ico() -> Str {
+    let out: Vec<u8> = Vec::new();
+    hs_favicon_header(&out, 32);
+    hs_favicon_pixels(&out, 32);
+    return str_from_vec(out);
+}
+
+// ---- web pathname ----
+
+fn hs_wp_is_separator(c: i64) -> bool {
+    return c == 47 || c == 92;
+}
+
+fn hs_wp_drop_authority(raw: Str, index: i64) -> Str {
+    let n: i64 = hs_len(raw);
+    let i: i64 = index;
+    while i < n && hs_wp_is_separator(hs_byte(raw, i)) { i = i + 1; }
+    while i < n && !hs_wp_is_separator(hs_byte(raw, i)) { i = i + 1; }
+    if i >= n { return hs_s("/"); };
+    return hs_sub(raw, i, n - i);
+}
+
+fn hs_wp_encode_segment(segment: Str) -> Str {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < hs_len(segment) {
+        let c: i64 = hs_byte(segment, i);
+        if c <= 32 || c >= 127 || c == 34 || c == 35 || c == 60 || c == 62
+            || c == 63 || c == 94 || c == 96 || c == 123 || c == 125 {
+            out = str_cat(out, str_cat(hs_s("%"), hs_hex_upper2(c)));
+        } else {
+            out = str_cat(out, hs_byte_str(c));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_wp_single_dot(segment: Str) -> bool {
+    let lower: Str = hs_lowercase(segment);
+    return str_equal(lower, hs_s(".")) || str_equal(lower, hs_s("%2e"));
+}
+
+fn hs_wp_double_dot(segment: Str) -> bool {
+    let lower: Str = hs_lowercase(segment);
+    return str_equal(lower, hs_s("..")) || str_equal(lower, hs_s(".%2e"))
+        || str_equal(lower, hs_s("%2e.")) || str_equal(lower, hs_s("%2e%2e"));
+}
+
+fn hs_web_pathname(raw: Str) -> Str {
+    let n: i64 = hs_len(raw);
+    let lower: Str = hs_lowercase(raw);
+    let path: Str = raw;
+    if n >= 2 && hs_wp_is_separator(hs_byte(raw, 0)) && hs_wp_is_separator(hs_byte(raw, 1))
+        && !hs_starts(raw, hs_s("//")) {
+        path = hs_wp_drop_authority(raw, 0);
+    } else if hs_starts(lower, hs_s("http://")) {
+        path = hs_wp_drop_authority(raw, 5);
+    } else if hs_starts(lower, hs_s("https://")) {
+        path = hs_wp_drop_authority(raw, 6);
+    };
+    // backslashes become slashes
+    let mapped: Vec<u8> = Vec::new();
+    let mi: i64 = 0;
+    while mi < hs_len(path) {
+        if hs_byte(path, mi) == 92 { mapped.push(47); }
+        else { mapped.push((hs_byte(path, mi)) as u8); };
+        mi = mi + 1;
+    }
+    path = str_from_vec(mapped);
+    if hs_len(path) == 0 || hs_byte(path, 0) != 47 {
+        path = str_cat(hs_s("/"), path);
+    };
+    let all_segments: Vec<Str> = hs_split(path, 47);
+    let segments: Vec<Str> = Vec::new();
+    let si: i64 = 0;
+    if len(all_segments) > 0 && hs_len(all_segments[0]) == 0 { si = 1; };
+    while si < len(all_segments) {
+        segments.push(all_segments[si]);
+        si = si + 1;
+    }
+    // resolve with an explicit stack (acc), mirroring the OCaml
+    // recursion including last-segment dot rules.
+    let acc: Vec<Str> = Vec::new();
+    let idx: i64 = 0;
+    let total: i64 = len(segments);
+    while idx < total {
+        let segment: Str = segments[idx];
+        let is_last: bool = idx == total - 1;
+        if is_last && hs_wp_double_dot(segment) {
+            if len(acc) > 0 {
+                let _dropped: Str = acc.pop().unwrap();
+            };
+            acc.push(hs_s(""));
+        } else if is_last && hs_wp_single_dot(segment) {
+            acc.push(hs_s(""));
+        } else if hs_wp_double_dot(segment) {
+            if len(acc) > 0 {
+                let _dropped: Str = acc.pop().unwrap();
+            };
+        } else if hs_wp_single_dot(segment) {
+        } else {
+            acc.push(hs_wp_encode_segment(segment));
+        };
+        idx = idx + 1;
+    }
+    return str_cat(hs_s("/"), hs_join(&acc, hs_s("/")));
+}
+
+// ---- web UI response ----
+
+fn hs_web_no_bundle(host: &HsHost, request: &HsRequest, key: Str) -> HsOptResponse {
+    if !str_equal(key, hs_s("favicon.ico")) && s9_is_static_asset_path(key) {
+        let headers: Vec<HsPair> = Vec::new();
+        headers.push(hs_pair(hs_s("cache-control"), hs_s("no-store")));
+        return HsOptResponse { some: true, response: hs_response(404, headers, hs_s("")) };
+    };
+    if !str_equal(request.method_, hs_s("GET")) && !str_equal(request.method_, hs_s("HEAD")) {
+        return HsOptResponse { some: true, response: hs_response(405, Vec::new(), hs_s("")) };
+    };
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("content-type"), hs_s("text/html")));
+    headers.push(hs_pair(hs_s("cache-control"), hs_s("no-store")));
+    headers.push(hs_pair(hs_s("x-content-type-options"), hs_s("nosniff")));
+    let body: Str = hs_s("");
+    if !str_equal(request.method_, hs_s("HEAD")) {
+        body = hs_s("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>OpenCode</title></head><body><h1>OpenCode server</h1><p>The web UI assets are not included in this build. The API is available under /api. To serve the web UI, place the web bundle in a web/ directory next to the executable or set OPENCODE_WEB_DIR to the bundle directory.</p></body></html>\n");
+    };
+    return HsOptResponse { some: true, response: hs_response(404, headers, body) };
+}
+
+fn hs_web_ui_response(host: &HsHost, request: &HsRequest) -> HsOptResponse {
+    let raw_path: Str = request.path;
+    match hs_header(request, hs_s("x-raw-path")) {
+        Some(raw) => { raw_path = raw; },
+        None => {}
+    };
+    let normalized: Str = hs_web_pathname(raw_path);
+    if hs_starts(raw_path, hs_s("//")) || str_equal(normalized, hs_s("/api"))
+        || hs_starts(normalized, hs_s("/api/")) || hs_starts(normalized, hs_s("/auth/"))
+        || str_equal(normalized, hs_s("/openapi.json")) {
+        return HsOptResponse { some: false, response: hs_empty_response() };
+    };
+    let key: Str = hs_sub(normalized, 1, hs_len(normalized) - 1);
+    if !hs_web_bundle_available(host) {
+        return hs_web_no_bundle(host, request, key);
+    };
+    let shell: Str = hs_s("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div id=\"root\"></div>\n<script>window.__OPENCODE_API__ = \"/api\";</script>\n</body>\n</html>\n");
+    match host.openapi_shell {
+        Some(s) => { shell = s; },
+        None => {}
+    };
+    let explicit_index: Option<Str> = hs_web_explicit_disk_asset(host, hs_s("index.html"));
+    let index_html: Str = shell;
+    let has_index: bool = false;
+    match explicit_index {
+        Some(v) => { index_html = v; has_index = true; },
+        None => {}
+    };
+    if !has_index {
+        match hs_assoc(&host.web_assets, hs_s("index.html")) {
+            Some(v) => { index_html = v; has_index = true; },
+            None => {}
+        };
+    };
+    if !has_index {
+        match hs_web_disk_asset(host, hs_s("index.html")) {
+            Some(v) => { index_html = v; has_index = true; },
+            None => {}
+        };
+    };
+    let files: Vec<HsPair> = Vec::new();
+    files.push(hs_pair(hs_s("index.html"), index_html));
+    let fi: i64 = 0;
+    while fi < len(host.web_assets) {
+        if !str_equal(host.web_assets[fi].k, hs_s("index.html")) {
+            files.push(host.web_assets[fi]);
+        };
+        fi = fi + 1;
+    }
+    let encoded: Option<Str> = None;
+    let has_explicit: bool = match explicit_index { Some(_) => { true }, None => { false } };
+    if !has_explicit && !str_equal(key, hs_s("index.html"))
+        && s9_accepts_brotli(hs_header(request, hs_s("accept-encoding"))) {
+        encoded = hs_assoc(&host.web_brotli_assets, key);
+    };
+    let requested: Option<Str> = None;
+    if has_explicit {
+        requested = hs_web_explicit_disk_asset(host, key);
+    } else {
+        match encoded {
+            Some(_) => { requested = encoded; },
+            None => {
+                match hs_assoc(&files, key) {
+                    Some(_) => { requested = hs_assoc(&files, key); },
+                    None => { requested = hs_web_disk_asset(host, key); }
+                };
+            }
+        };
+    };
+    if str_equal(key, hs_s("favicon.ico")) && !has_explicit {
+        let has_requested: bool = match requested { Some(_) => { true }, None => { false } };
+        if !has_requested {
+            if !str_equal(request.method_, hs_s("GET")) && !str_equal(request.method_, hs_s("HEAD")) {
+                return HsOptResponse { some: true, response: hs_response(405, Vec::new(), hs_s("")) };
+            };
+            let headers: Vec<HsPair> = Vec::new();
+            headers.push(hs_pair(hs_s("content-type"), hs_s("image/vnd.microsoft.icon")));
+            headers.push(hs_pair(hs_s("cache-control"), hs_s("public, max-age=31536000, immutable")));
+            headers.push(hs_pair(hs_s("vary"), hs_s("accept-encoding, Origin")));
+            let body: Str = hs_s("");
+            if !str_equal(request.method_, hs_s("HEAD")) { body = hs_favicon_ico(); };
+            return HsOptResponse { some: true, response: hs_response(200, headers, body) };
+        };
+    };
+    if !str_equal(key, hs_s("favicon.ico")) && s9_is_static_asset_path(key) {
+        let has_requested: bool = match requested { Some(_) => { true }, None => { false } };
+        if !has_requested {
+            let headers: Vec<HsPair> = Vec::new();
+            headers.push(hs_pair(hs_s("cache-control"), hs_s("no-store")));
+            return HsOptResponse { some: true, response: hs_response(404, headers, hs_s("")) };
+        };
+    };
+    let name: Str = hs_s("index.html");
+    let file: Str = index_html;
+    match requested {
+        Some(f) => { name = key; file = f; },
+        None => {}
+    };
+    if !str_equal(request.method_, hs_s("GET")) && !str_equal(request.method_, hs_s("HEAD")) {
+        return HsOptResponse { some: true, response: hs_response(405, Vec::new(), hs_s("")) };
+    };
+    let html: bool = str_equal(name, hs_s("index.html"));
+    let has_encoded: bool = match encoded { Some(_) => { true }, None => { false } };
+    let etag: Str = hs_s("");
+    match s9_web_etag(sauth_sha256_hex(file), has_encoded) {
+        Some(e) => { etag = e; },
+        None => {}
+    };
+    let csp: Str = s9_web_csp(None);
+    if html {
+        match s9_theme_preload_script(file) {
+            Some(script) => {
+                csp = s9_web_csp(Some(hs_base64_encode(sauth_sha256_raw(script))));
+            },
+            None => {}
+        };
+    };
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("content-type"), s9_asset_content_type(name)));
+    headers.push(hs_pair(hs_s("cache-control"), hs_s("no-cache")));
+    headers.push(hs_pair(hs_s("etag"), etag));
+    headers.push(hs_pair(hs_s("content-security-policy"), csp));
+    headers.push(hs_pair(hs_s("x-content-type-options"), hs_s("nosniff")));
+    if !html && hs_mem_assoc(&host.web_brotli_assets, name) {
+        headers.push(hs_pair(hs_s("vary"), hs_s("accept-encoding")));
+    };
+    if has_encoded {
+        headers.push(hs_pair(hs_s("content-encoding"), hs_s("br")));
+    };
+    if s9_if_none_match_matches(hs_header(request, hs_s("if-none-match")), etag) {
+        return HsOptResponse { some: true, response: hs_response(304, headers, hs_s("")) };
+    };
+    let body: Str = hs_s("");
+    if !str_equal(request.method_, hs_s("HEAD")) { body = file; };
+    return HsOptResponse { some: true, response: hs_response(200, headers, body) };
+}
+
+// ---- CORS ----
+
+fn hs_set_cors_origins(host: &HsHost, origins: Vec<Str>) {
+    host.cors_origins = origins;
+}
+
+fn hs_cors_origin_allowed(host: &HsHost, origin: Str) -> bool {
+    if hs_starts(origin, hs_s("http://localhost:")) { return true; };
+    if hs_starts(origin, hs_s("http://127.0.0.1:")) { return true; };
+    if hs_starts(origin, hs_s("oc://renderer")) { return true; };
+    if str_equal(origin, hs_s("tauri://localhost")) { return true; };
+    if str_equal(origin, hs_s("http://tauri.localhost")) { return true; };
+    if str_equal(origin, hs_s("https://tauri.localhost")) { return true; };
+    let i: i64 = 0;
+    while i < len(host.cors_origins) {
+        if str_equal(host.cors_origins[i], origin) { return true; };
+        i = i + 1;
+    }
+    let suffix: Str = hs_s(".opencode.ai");
+    if !hs_starts(origin, hs_s("https://")) { return false; };
+    let host_part: Str = hs_sub(origin, 8, hs_len(origin) - 8);
+    if str_equal(host_part, hs_s("opencode.ai")) { return true; };
+    if hs_len(host_part) > hs_len(suffix)
+        && str_equal(hs_sub(host_part, hs_len(host_part) - hs_len(suffix), hs_len(suffix)), suffix) {
+        let labels: Str = hs_sub(host_part, 0, hs_len(host_part) - hs_len(suffix));
+        if hs_len(labels) == 0 { return false; };
+        let j: i64 = 0;
+        while j < hs_len(labels) {
+            let c: i64 = hs_byte(labels, j);
+            if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) {
+                return false;
+            };
+            j = j + 1;
+        }
+        return true;
+    };
+    return false;
+}
+
+fn hs_cors_headers(host: &HsHost, request: &HsRequest) -> Vec<HsPair> {
+    let out: Vec<HsPair> = Vec::new();
+    match hs_header(request, hs_s("origin")) {
+        Some(origin) => {
+            if hs_cors_origin_allowed(host, origin) {
+                out.push(hs_pair(hs_s("access-control-allow-origin"), origin));
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+fn hs_preflight_response(host: &HsHost, request: &HsRequest) -> HsResponse {
+    let headers: Vec<HsPair> = Vec::new();
+    let vary: Str = hs_s("Origin");
+    match hs_header(request, hs_s("access-control-request-headers")) {
+        Some(_) => { vary = hs_s("Origin, Access-Control-Request-Headers"); },
+        None => {}
+    };
+    headers.push(hs_pair(hs_s("vary"), vary));
+    headers.push(hs_pair(hs_s("access-control-allow-methods"), hs_s("GET, HEAD, PUT, PATCH, POST, DELETE")));
+    headers.push(hs_pair(hs_s("access-control-max-age"), hs_s("86400")));
+    match hs_header(request, hs_s("access-control-request-headers")) {
+        Some(h) => { headers.push(hs_pair(hs_s("access-control-allow-headers"), h)); },
+        None => { headers.push(hs_pair(hs_s("access-control-allow-headers"), hs_s(""))); }
+    };
+    let cors: Vec<HsPair> = hs_cors_headers(host, request);
+    let i: i64 = 0;
+    while i < len(cors) {
+        headers.push(cors[i]);
+        i = i + 1;
+    }
+    return hs_response(204, headers, hs_s(""));
+}
+
+// ---- payload routes / content-type ----
+
+fn hs_payload_chunk0(out: &Vec<Str>) {
+    out.push(hs_s("artifacts.create"));
+    out.push(hs_s("artifacts.update"));
+    out.push(hs_s("automation.create"));
+    out.push(hs_s("automation.update"));
+    out.push(hs_s("blob.create"));
+    out.push(hs_s("blob.update"));
+    out.push(hs_s("config.update"));
+    out.push(hs_s("credential.create"));
+    out.push(hs_s("credential.update"));
+    out.push(hs_s("fs.unwatch"));
+    out.push(hs_s("fs.watch"));
+    out.push(hs_s("fs.write"));
+    out.push(hs_s("generate.decisions"));
+    out.push(hs_s("generate.image"));
+    out.push(hs_s("generate.speech"));
+    out.push(hs_s("generate.transcription"));
+    out.push(hs_s("generate.video.create"));
+}
+
+fn hs_payload_chunk1(out: &Vec<Str>) {
+    out.push(hs_s("integration.command.connect"));
+    out.push(hs_s("integration.connect.external"));
+    out.push(hs_s("integration.connect.key"));
+    out.push(hs_s("integration.oauth.connect"));
+    out.push(hs_s("integration.wellknown.add"));
+    out.push(hs_s("machine.add"));
+    out.push(hs_s("machine.update"));
+    out.push(hs_s("mcp.add"));
+    out.push(hs_s("mcp.app.call"));
+    out.push(hs_s("mcp.app.resource"));
+    out.push(hs_s("permission.saved.update"));
+    out.push(hs_s("persistentPty.create"));
+    out.push(hs_s("persistentPty.update"));
+    out.push(hs_s("plugin.check"));
+    out.push(hs_s("plugin.update"));
+    out.push(hs_s("pty.create"));
+    out.push(hs_s("pty.update"));
+}
+
+fn hs_payload_chunk2(out: &Vec<Str>) {
+    out.push(hs_s("push.device.register"));
+    out.push(hs_s("push.device.session.set"));
+    out.push(hs_s("push.device.update"));
+    out.push(hs_s("push.session.set"));
+    out.push(hs_s("push.settings.set"));
+    out.push(hs_s("rpc.call"));
+    out.push(hs_s("secret.set"));
+    out.push(hs_s("session.command"));
+    out.push(hs_s("session.compact"));
+    out.push(hs_s("session.create"));
+    out.push(hs_s("session.environment"));
+    out.push(hs_s("session.fork"));
+    out.push(hs_s("session.form.create"));
+    out.push(hs_s("session.form.reply"));
+    out.push(hs_s("session.generate"));
+    out.push(hs_s("session.import"));
+    out.push(hs_s("session.inbox.update"));
+}
+
+fn hs_payload_chunk3(out: &Vec<Str>) {
+    out.push(hs_s("session.move"));
+    out.push(hs_s("session.permission.create"));
+    out.push(hs_s("session.permission.reply"));
+    out.push(hs_s("session.prompt"));
+    out.push(hs_s("session.revert.stage"));
+    out.push(hs_s("session.shell"));
+    out.push(hs_s("session.skill"));
+    out.push(hs_s("session.switchAgent"));
+    out.push(hs_s("session.switchModel"));
+    out.push(hs_s("session.synthetic"));
+    out.push(hs_s("session.update"));
+    out.push(hs_s("session.view"));
+    out.push(hs_s("shell.create"));
+    out.push(hs_s("space.subscribe"));
+    out.push(hs_s("space.sync"));
+    out.push(hs_s("space.unsubscribe"));
+    out.push(hs_s("space.write"));
+}
+
+fn hs_payload_chunk4(out: &Vec<Str>) {
+    out.push(hs_s("voice.session"));
+    out.push(hs_s("websearch.query"));
+}
+
+fn hs_payload_operations() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    hs_payload_chunk0(&out);
+    hs_payload_chunk1(&out);
+    hs_payload_chunk2(&out);
+    hs_payload_chunk3(&out);
+    hs_payload_chunk4(&out);
+    return out;
+}
+
+fn hs_route_has_payload(operation: Str) -> bool {
+    let bare: Str = operation;
+    if hs_len(operation) > 13 && str_equal(hs_sub(operation, 0, 13), hs_s("experimental.")) {
+        bare = hs_sub(operation, 13, hs_len(operation) - 13);
+    };
+    let ops: Vec<Str> = hs_payload_operations();
+    let i: i64 = 0;
+    while i < len(ops) {
+        if str_equal(ops[i], bare) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hs_unsupported_content_type(request: &HsRequest, route: &PtRoute) -> HsOptResponse {
+    match hs_header(request, hs_s("content-type")) {
+        None => { return HsOptResponse { some: false, response: hs_empty_response() }; },
+        Some(content_type) => {
+            let media: Str = hs_trim(content_type);
+            let semi: i64 = hs_index_of(content_type, 59);
+            if semi >= 0 { media = hs_trim(hs_sub(content_type, 0, semi)); };
+            if str_equal(hs_lowercase(media), hs_s("application/json"))
+                || str_equal(route.operation, hs_s("experimental.blob.create"))
+                || str_equal(route.operation, hs_s("experimental.fs.write"))
+                || hs_len(request.body) == 0
+                || !hs_route_has_payload(route.operation) {
+                return HsOptResponse { some: false, response: hs_empty_response() };
+            };
+            let headers: Vec<HsPair> = Vec::new();
+            headers.push(hs_pair(hs_s("content-type"), hs_s("text/plain")));
+            return HsOptResponse {
+                some: true,
+                response: hs_response(415, headers, str_cat(hs_s("Unsupported content-type: "), media))
+            };
+        }
+    };
+}
+
+// ---- request site ----
+
+fn hs_request_site_rejected(host: &HsHost, request: &HsRequest) -> bool {
+    match hs_header(request, hs_s("sec-fetch-site")) {
+        Some(site) => {
+            if !str_equal(site, hs_s("cross-site")) && !str_equal(site, hs_s("same-site")) {
+                return false;
+            };
+            let pathname: Str = hs_lowercase(request.path);
+            if !str_equal(pathname, hs_s("/api")) && !hs_starts(pathname, hs_s("/api/")) {
+                return false;
+            };
+            let prefix: Str = hs_s("/api/experimental/artifacts/");
+            if hs_starts(pathname, prefix) {
+                let rest: Str = hs_sub(pathname, hs_len(prefix), hs_len(pathname) - hs_len(prefix));
+                let slash: i64 = hs_index_of(rest, 47);
+                if slash > 0 {
+                    let tail: Str = hs_sub(rest, slash, hs_len(rest) - slash);
+                    if str_equal(tail, hs_s("/view")) || hs_starts(tail, hs_s("/view/")) {
+                        return false;
+                    };
+                };
+            };
+            match hs_header(request, hs_s("sec-fetch-mode")) {
+                Some(mode) => {
+                    if str_equal(mode, hs_s("navigate")) { return true; };
+                },
+                None => {}
+            };
+            match hs_header(request, hs_s("origin")) {
+                None => { return false; },
+                Some(origin) => {
+                    let same_host: bool = false;
+                    match hs_header(request, hs_s("host")) {
+                        Some(host_header) => {
+                            let authority: Str = hs_s("");
+                            let colon: i64 = hs_index_of(origin, 58);
+                            if colon >= 0 && hs_len(origin) >= colon + 3
+                                && str_equal(hs_sub(origin, colon, 3), hs_s("://")) {
+                                let rest: Str = hs_sub(origin, colon + 3, hs_len(origin) - colon - 3);
+                                let slash: i64 = hs_index_of(rest, 47);
+                                if slash >= 0 { authority = hs_sub(rest, 0, slash); }
+                                else { authority = rest; };
+                            };
+                            if str_equal(authority, host_header) { same_host = true; };
+                        },
+                        None => {}
+                    };
+                    if same_host { return false; };
+                    if hs_cors_origin_allowed(host, origin) { return false; };
+                    return true;
+                }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+// ---- handler dispatch ----
+
+fn hs_params_str(params: &Vec<PtParam>) -> Str {
+    let out: Str = hs_s("");
+    let i: i64 = 0;
+    while i < len(params) {
+        if i > 0 { out = str_cat(out, hs_s(";")); };
+        out = str_cat(out, params[i].key);
+        out = str_cat(out, hs_s("="));
+        out = str_cat(out, params[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+// TODO(G335): the handler callback is scripted per-operation
+// rules; raised causes are Printexc.to_string-form strings.
+fn hs_call_handler(host: &HsHost, request: &HsRequest, route: &PtRoute, params: &Vec<PtParam>) -> HsHandlerResult {
+    let entry: Str = request.method_;
+    entry = str_cat(entry, hs_s(" "));
+    entry = str_cat(entry, request.path);
+    entry = str_cat(entry, hs_s(" op="));
+    entry = str_cat(entry, route.operation);
+    entry = str_cat(entry, hs_s(" params=["));
+    entry = str_cat(entry, hs_params_str(params));
+    entry = str_cat(entry, hs_s("]"));
+    host.handler_log.push(entry);
+    let i: i64 = 0;
+    while i < len(host.handler_rules) {
+        if str_equal(host.handler_rules[i].operation, route.operation) {
+            let rule: HsHandlerRule = host.handler_rules[i];
+            if rule.action == 1 {
+                return HsHandlerResult {
+                    some: true,
+                    response: hs_response(rule.status, hs_pairs_copy(&rule.headers), rule.body),
+                    raised: false, cause: hs_s("")
+                };
+            };
+            if rule.action == 2 {
+                return HsHandlerResult {
+                    some: false, response: hs_empty_response(), raised: true,
+                    cause: hs_cat3(hs_s("Failure(\""), rule.message, hs_s("\")"))
+                };
+            };
+            if rule.action == 3 {
+                return HsHandlerResult {
+                    some: false, response: hs_empty_response(), raised: true,
+                    cause: hs_cat3(hs_s("Sys_error(\""), rule.message, hs_s("\")"))
+                };
+            };
+            if rule.action == 4 {
+                return HsHandlerResult {
+                    some: false, response: hs_empty_response(), raised: true,
+                    cause: hs_s("Unix.Unix_error(Unix.EPIPE, \"write\", \"\")")
+                };
+            };
+            return HsHandlerResult { some: false, response: hs_empty_response(), raised: false, cause: hs_s("") };
+        };
+        i = i + 1;
+    }
+    return HsHandlerResult { some: false, response: hs_empty_response(), raised: false, cause: hs_s("") };
+}
+
+fn hs_location_groups() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(hs_s("server.agent"));
+    out.push(hs_s("server.command"));
+    out.push(hs_s("server.config"));
+    out.push(hs_s("server.flag"));
+    out.push(hs_s("server.form"));
+    out.push(hs_s("server.fs"));
+    out.push(hs_s("server.integration"));
+    out.push(hs_s("server.mcp"));
+    out.push(hs_s("server.model"));
+    out.push(hs_s("server.permission"));
+    out.push(hs_s("server.plugin"));
+    out.push(hs_s("server.provider"));
+    out.push(hs_s("server.pty"));
+    out.push(hs_s("server.reference"));
+    out.push(hs_s("server.shell"));
+    out.push(hs_s("server.skill"));
+    out.push(hs_s("server.vcs"));
+    out.push(hs_s("server.websearch"));
+    return out;
+}
+
+fn hs_str_in(list: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hs_route_at(routes: &Vec<PtRoute>, idx: i64) -> PtRoute {
+    return routes[idx];
+}
+
+fn hs_location_reject(host: &HsHost, request: &HsRequest, route_match: &PtRouteMatch) -> HsOptResponse {
+    let loc_group: bool = false;
+    if route_match.matched {
+        let groups: Vec<Str> = hs_location_groups();
+        if hs_str_in(&groups, host.routes[route_match.route_index].group) { loc_group = true; };
+    };
+    if !loc_group {
+        return HsOptResponse { some: false, response: hs_empty_response() };
+    };
+    let directory: Option<Str> = None;
+    match hs_query_param(request, hs_s("location[directory]")) {
+        Some(d) => { if hs_len(d) > 0 { directory = Some(d); }; },
+        None => {}
+    };
+    match directory {
+        Some(_) => {},
+        None => {
+            match hs_header(request, hs_s("x-opencode-directory")) {
+                Some(d) => { if hs_len(d) > 0 { directory = Some(hs_percent_decode(d)); }; },
+                None => {}
+            };
+        }
+    };
+    match directory {
+        Some(dir) => {
+            if !hs_is_directory(host, dir) {
+                let body: Str = hs_s("{\"_tag\":\"LocationNotFoundError\",\"location\":{\"directory\":");
+                body = str_cat(body, hs_json_escape(dir));
+                body = str_cat(body, hs_s("},\"message\":"));
+                body = str_cat(body, hs_json_escape(str_cat(hs_s("Location not found: "), dir)));
+                body = str_cat(body, hs_s("}"));
+                let headers: Vec<HsPair> = Vec::new();
+                headers.push(hs_pair(hs_s("content-type"), hs_s("application/json")));
+                return HsOptResponse { some: true, response: HsResponse { status: 404, headers: headers, body: body } };
+            };
+        },
+        None => {}
+    };
+    return HsOptResponse { some: false, response: hs_empty_response() };
+}
+
+fn hs_dispatch_matched(host: &HsHost, request: &HsRequest, route_match: &PtRouteMatch) -> HsResponse {
+    let route: PtRoute = hs_route_at(&host.routes, route_match.route_index);
+    let params: Vec<PtParam> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(route_match.params) {
+        params.push(PtParam {
+            key: route_match.params[pi].key,
+            value: hs_percent_decode(route_match.params[pi].value)
+        });
+        pi = pi + 1;
+    }
+    let uct: HsOptResponse = hs_unsupported_content_type(request, &route);
+    if uct.some { return uct.response; };
+    let outcome: HsHandlerResult = hs_call_handler(host, request, &route, &params);
+    if outcome.raised {
+        return hs_defect_response(host, request, outcome.cause);
+    };
+    if outcome.some { return outcome.response; };
+    if str_equal(route.operation, hs_s("event.subscribe")) {
+        return hs_event_response(host, request);
+    };
+    return hs_defect_response(host, request,
+        hs_cat3(hs_s("Failure(\"No handler for "), route.operation, hs_s("\")")));
+}
+
+fn hs_dispatch_unmatched(host: &HsHost, request: &HsRequest) -> HsResponse {
+    if str_equal(request.method_, hs_s("GET")) && str_equal(request.path, hs_s("/openapi.json")) {
+        return hs_openapi_response(host);
+    };
+    let methods: Vec<Str> = hs_allowed_methods(host, request.path);
+    if len(methods) == 0 { return hs_response(404, Vec::new(), hs_s("")); };
+    if hs_starts(request.path, hs_s("/api/")) {
+        return hs_response(404, Vec::new(), hs_s(""));
+    };
+    let base: HsResponse = hs_error_response(hs_s("UnknownError"), hs_s("Method Not Allowed"));
+    let headers: Vec<HsPair> = Vec::new();
+    headers.push(hs_pair(hs_s("allow"), hs_join(&methods, hs_s(", "))));
+    let hi: i64 = 0;
+    while hi < len(base.headers) {
+        headers.push(base.headers[hi]);
+        hi = hi + 1;
+    }
+    return HsResponse { status: 405, headers: headers, body: base.body };
+}
+
+fn hs_handle_inner_dispatch(host: &HsHost, password: Option<Str>, request: &HsRequest) -> HsResponse {
+    let raw_path: Str = request.path;
+    match hs_header(request, hs_s("x-raw-path")) {
+        Some(raw) => { raw_path = raw; },
+        None => {}
+    };
+    hs_ensure_routes(host);
+    let double_slash: bool = hs_starts(raw_path, hs_s("//"));
+    let matched: PtRouteMatch = PtRouteMatch { matched: false, route_index: -1, params: Vec::new() };
+    let allowed: Vec<Str> = Vec::new();
+    if !double_slash {
+        matched = pt_match_route(request.method_, request.path);
+        allowed = hs_allowed_methods(host, request.path);
+    };
+    if !matched.matched && len(allowed) == 0 {
+        let web: HsOptResponse = hs_web_ui_response(host, request);
+        if web.some { return web.response; };
+        if !hs_authorized(host, password, request) { return hs_unauthorized(request); };
+        if str_equal(request.method_, hs_s("GET")) && str_equal(request.path, hs_s("/openapi.json")) {
+            return hs_openapi_response(host);
+        };
+        return hs_response(404, Vec::new(), hs_s(""));
+    };
+    let pairing: bool = false;
+    let route_match: PtRouteMatch = pt_match_route(request.method_, request.path);
+    if route_match.matched {
+        if str_equal(host.routes[route_match.route_index].operation, hs_s("server.connect")) {
+            pairing = true;
+        };
+    };
+    if !pairing && !hs_authorized(host, password, request) {
+        return hs_unauthorized(request);
+    };
+    let loc: HsOptResponse = hs_location_reject(host, request, &route_match);
+    if loc.some { return loc.response; };
+    if route_match.matched {
+        return hs_dispatch_matched(host, request, &route_match);
+    };
+    return hs_dispatch_unmatched(host, request);
+}
+
+fn hs_handle_inner(host: &HsHost, password: Option<Str>, request: &HsRequest) -> HsResponse {
+    let connect_prefix: Str = hs_s("/auth/connect/");
+    let is_connect: bool = hs_len(request.path) > hs_len(connect_prefix)
+        && hs_starts(request.path, connect_prefix);
+    if is_connect {
+        let code: Str = hs_sub(request.path, hs_len(connect_prefix), hs_len(request.path) - hs_len(connect_prefix));
+        if hs_index_of(code, 47) >= 0 {
+            if hs_authorized(host, password, request) {
+                return hs_response(404, Vec::new(), hs_s(""));
+            };
+            return hs_unauthorized(request);
+        };
+        if !str_equal(request.method_, hs_s("GET")) && !str_equal(request.method_, hs_s("HEAD")) {
+            return hs_response(404, Vec::new(), hs_s(""));
+        };
+        return hs_handle_inner_dispatch(host, password, request);
+    };
+    return hs_handle_inner_dispatch(host, password, request);
+}
+
+// ---- gzip ----
+
+fn hs_crc32(data: Str) -> u64 {
+    let crc: u64 = 4294967295;
+    let i: i64 = 0;
+    while i < hs_len(data) {
+        crc = crc ^ ((hs_byte(data, i)) as u64);
+        let bit: i64 = 0;
+        while bit < 8 {
+            if (crc & 1) == 1 { crc = (crc >> 1) ^ 3988292384; }
+            else { crc = crc >> 1; };
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+
+// TODO(G332): the gzip subprocess is modeled by the stored-block
+// gzip encoding (valid gzip, deterministic); the oracle's scripted
+// gzip produces the identical bytes.
+fn hs_gzip_stored(body: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(31); out.push(139); out.push(8); out.push(0);
+    out.push(0); out.push(0); out.push(0); out.push(0);
+    out.push(0); out.push(3);
+    let pos: i64 = 0;
+    let finished: bool = false;
+    while !finished {
+        let remaining: i64 = hs_len(body) - pos;
+        let block_len: i64 = remaining;
+        if block_len > 65535 { block_len = 65535; };
+        let is_final: bool = pos + block_len >= hs_len(body);
+        if is_final { out.push(1); } else { out.push(0); };
+        out.push((block_len & 255) as u8);
+        out.push(((block_len >> 8) & 255) as u8);
+        let nlen: i64 = (0 - block_len - 1) & 65535;
+        out.push((nlen & 255) as u8);
+        out.push(((nlen >> 8) & 255) as u8);
+        let k: i64 = 0;
+        while k < block_len {
+            out.push((hs_byte(body, pos + k)) as u8);
+            k = k + 1;
+        }
+        pos = pos + block_len;
+        if is_final { finished = true; };
+    }
+    let crc: u64 = hs_crc32(body);
+    out.push((crc & 255) as u8);
+    out.push(((crc >> 8) & 255) as u8);
+    out.push(((crc >> 16) & 255) as u8);
+    out.push(((crc >> 24) & 255) as u8);
+    let isize: i64 = hs_len(body) & 4294967295;
+    out.push((isize & 255) as u8);
+    out.push(((isize >> 8) & 255) as u8);
+    out.push(((isize >> 16) & 255) as u8);
+    out.push(((isize >> 24) & 255) as u8);
+    return str_from_vec(out);
+}
+
+fn hs_gzip_body(host: &HsHost, body: Str) -> Option<Str> {
+    host.gzip_log.push(str_cat(hs_s("gzip:"), hs_int_str(hs_len(body))));
+    if host.gzip_mode == 1 { return Some(hs_gzip_stored(body)); };
+    return None;
+}
+
+fn hs_accepts_gzip(request: &HsRequest) -> bool {
+    match hs_header(request, hs_s("accept-encoding")) {
+        None => { return false; },
+        Some(value) => {
+            let parts: Vec<Str> = hs_split(value, 44);
+            let i: i64 = 0;
+            while i < len(parts) {
+                let part: Str = hs_trim(hs_lowercase(parts[i]));
+                if str_equal(part, hs_s("gzip")) { return true; };
+                if hs_len(part) > 5 && str_equal(hs_sub(part, 0, 5), hs_s("gzip;")) {
+                    let q: Str = hs_trim(hs_sub(part, 5, hs_len(part) - 5));
+                    if !str_equal(q, hs_s("q=0")) && !str_equal(q, hs_s("q=0.0"))
+                        && !str_equal(q, hs_s("q=0.00")) && !str_equal(q, hs_s("q=0.000")) {
+                        return true;
+                    };
+                };
+                i = i + 1;
+            }
+            return false;
+        }
+    };
+}
+
+fn hs_compress_response(host: &HsHost, request: &HsRequest, response: &HsResponse) -> HsResponse {
+    let cache_control: Str = hs_s("");
+    match hs_assoc(&response.headers, hs_s("cache-control")) {
+        Some(v) => { cache_control = v; },
+        None => {}
+    };
+    let no_transform: bool = hs_contains(hs_lowercase(cache_control), hs_s("no-transform"));
+    if response.status == 204 || response.status == 304
+        || hs_len(response.body) < 1024
+        || hs_mem_assoc(&response.headers, hs_s("content-encoding"))
+        || no_transform
+        || !hs_accepts_gzip(request) {
+        return HsResponse { status: response.status, headers: hs_pairs_copy(&response.headers), body: response.body };
+    };
+    match hs_gzip_body(host, response.body) {
+        None => {
+            return HsResponse { status: response.status, headers: hs_pairs_copy(&response.headers), body: response.body };
+        },
+        Some(compressed) => {
+            let headers: Vec<HsPair> = Vec::new();
+            headers.push(hs_pair(hs_s("content-encoding"), hs_s("gzip")));
+            let i: i64 = 0;
+            while i < len(response.headers) {
+                if !str_equal(response.headers[i].k, hs_s("content-length")) {
+                    headers.push(response.headers[i]);
+                };
+                i = i + 1;
+            }
+            return HsResponse { status: response.status, headers: headers, body: compressed };
+        }
+    };
+}
+
+// ---- handle ----
+
+fn hs_handle(host: &HsHost, password: Option<Str>, request_in: &HsRequest) -> HsResponse {
+    if str_equal(request_in.method_, hs_s("OPTIONS")) {
+        return hs_preflight_response(host, request_in);
+    };
+    if hs_request_site_rejected(host, request_in) {
+        let base: HsResponse = hs_error_response(hs_s("ForbiddenError"), hs_s("Cross-site requests to the API are not allowed"));
+        let headers: Vec<HsPair> = hs_pairs_copy(&base.headers);
+        headers.push(hs_pair(hs_s("vary"), hs_s("Origin, Accept-Encoding")));
+        let cors: Vec<HsPair> = hs_cors_headers(host, request_in);
+        let i: i64 = 0;
+        while i < len(cors) {
+            headers.push(cors[i]);
+            i = i + 1;
+        }
+        return HsResponse { status: base.status, headers: headers, body: base.body };
+    };
+    let head: bool = str_equal(request_in.method_, hs_s("HEAD"));
+    let request: HsRequest = HsRequest {
+        method_: request_in.method_, path: request_in.path,
+        query: request_in.query, headers: hs_pairs_copy(&request_in.headers),
+        body: request_in.body
+    };
+    if head {
+        let headers: Vec<HsPair> = Vec::new();
+        headers.push(hs_pair(hs_s("x-original-method"), hs_s("HEAD")));
+        let i: i64 = 0;
+        while i < len(request.headers) {
+            headers.push(request.headers[i]);
+            i = i + 1;
+        }
+        request = HsRequest {
+            method_: hs_s("GET"), path: request.path, query: request.query,
+            headers: headers, body: request.body
+        };
+    };
+    let response: HsResponse = hs_handle_inner(host, password, &request);
+    if !head {
+        response = hs_compress_response(host, &request, &response);
+    };
+    let shell_head: bool = false;
+    if head {
+        let m: PtRouteMatch = pt_match_route(hs_s("GET"), request.path);
+        if !m.matched && !hs_starts(request.path, hs_s("/api/")) {
+            shell_head = true;
+        };
+    };
+    if head && hs_len(response.body) > 0 {
+        let headers: Vec<HsPair> = Vec::new();
+        if shell_head {
+            let i: i64 = 0;
+            while i < len(response.headers) {
+                if !str_equal(response.headers[i].k, hs_s("content-length")) {
+                    headers.push(response.headers[i]);
+                };
+                i = i + 1;
+            }
+        } else {
+            headers.push(hs_pair(hs_s("content-length"), hs_int_str(hs_len(response.body))));
+            let i: i64 = 0;
+            while i < len(response.headers) {
+                if !str_equal(response.headers[i].k, hs_s("content-length")) {
+                    headers.push(response.headers[i]);
+                };
+                i = i + 1;
+            }
+        };
+        response = HsResponse { status: response.status, headers: headers, body: hs_s("") };
+    };
+    let vary: Vec<HsPair> = Vec::new();
+    if !hs_mem_assoc(&response.headers, hs_s("vary")) {
+        if response.status == 404 && hs_len(response.body) == 0 {
+            vary.push(hs_pair(hs_s("vary"), hs_s("Origin")));
+        } else {
+            vary.push(hs_pair(hs_s("vary"), hs_s("Origin, Accept-Encoding")));
+        };
+    };
+    let cors: Vec<HsPair> = hs_cors_headers(host, &request);
+    let headers: Vec<HsPair> = Vec::new();
+    if len(cors) == 0 {
+        let i: i64 = 0;
+        while i < len(response.headers) {
+            headers.push(response.headers[i]);
+            i = i + 1;
+        }
+    } else {
+        let i: i64 = 0;
+        while i < len(response.headers) {
+            if !str_equal(response.headers[i].k, hs_s("access-control-allow-origin")) {
+                headers.push(response.headers[i]);
+            };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(cors) {
+            headers.push(cors[j]);
+            j = j + 1;
+        }
+    }
+    let vi: i64 = 0;
+    while vi < len(vary) {
+        headers.push(vary[vi]);
+        vi = vi + 1;
+    }
+    return HsResponse { status: response.status, headers: headers, body: response.body };
+}
+
+// ---- reason / date / keep-alive / render ----
+
+fn hs_reason(status: i64) -> Str {
+    if status == 100 { return hs_s("Continue"); };
+    if status == 200 { return hs_s("OK"); };
+    if status == 201 { return hs_s("Created"); };
+    if status == 204 { return hs_s("No Content"); };
+    if status == 206 { return hs_s("Partial Content"); };
+    if status == 301 { return hs_s("Moved Permanently"); };
+    if status == 302 { return hs_s("Found"); };
+    if status == 304 { return hs_s("Not Modified"); };
+    if status == 307 { return hs_s("Temporary Redirect"); };
+    if status == 308 { return hs_s("Permanent Redirect"); };
+    if status == 400 { return hs_s("Bad Request"); };
+    if status == 401 { return hs_s("Unauthorized"); };
+    if status == 403 { return hs_s("Forbidden"); };
+    if status == 404 { return hs_s("Not Found"); };
+    if status == 405 { return hs_s("Method Not Allowed"); };
+    if status == 409 { return hs_s("Conflict"); };
+    if status == 413 { return hs_s("Payload Too Large"); };
+    if status == 415 { return hs_s("Unsupported Media Type"); };
+    if status == 416 { return hs_s("Range Not Satisfiable"); };
+    if status == 422 { return hs_s("Unprocessable Entity"); };
+    if status == 431 { return hs_s("Request Header Fields Too Large"); };
+    if status == 500 { return hs_s("Internal Server Error"); };
+    if status == 501 { return hs_s("Not Implemented"); };
+    if status == 502 { return hs_s("Bad Gateway"); };
+    if status == 503 { return hs_s("Service Unavailable"); };
+    return hs_s("Unknown");
+}
+
+// TODO(G337): the wall clock is injected as a preformatted date
+// string; Unix.gmtime/strftime are not computed in this crate.
+fn hs_http_date_now(host: &HsHost) -> Str {
+    return host.date_now;
+}
+
+fn hs_keep_alive_of_request(request: &HsRequest) -> bool {
+    let tokens: Vec<Str> = Vec::new();
+    match hs_header(request, hs_s("connection")) {
+        Some(value) => {
+            let parts: Vec<Str> = hs_split(value, 44);
+            let i: i64 = 0;
+            while i < len(parts) {
+                tokens.push(hs_trim(hs_lowercase(parts[i])));
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+    if hs_str_in(&tokens, hs_s("close")) { return false; };
+    match hs_header(request, hs_s("x-http-version")) {
+        Some(v) => {
+            if str_equal(v, hs_s("HTTP/1.0")) {
+                return hs_str_in(&tokens, hs_s("keep-alive"));
+            };
+        },
+        None => {}
+    };
+    return true;
+}
+
+fn hs_render_response(host: &HsHost, keep_alive: bool, response: &HsResponse) -> Str {
+    let out: Str = hs_s("HTTP/1.1 ");
+    out = str_cat(out, hs_int_str(response.status));
+    out = str_cat(out, hs_s(" "));
+    out = str_cat(out, hs_reason(response.status));
+    out = str_cat(out, hs_s("\r\n"));
+    let i: i64 = 0;
+    while i < len(response.headers) {
+        let name: Str = response.headers[i].k;
+        if !str_equal(name, hs_s("x-http-version")) && !str_equal(name, hs_s("x-original-method")) {
+            out = str_cat(out, name);
+            out = str_cat(out, hs_s(": "));
+            out = str_cat(out, response.headers[i].v);
+            out = str_cat(out, hs_s("\r\n"));
+        };
+        i = i + 1;
+    }
+    if !hs_mem_assoc(&response.headers, hs_s("date")) {
+        out = str_cat(out, hs_s("date: "));
+        out = str_cat(out, hs_http_date_now(host));
+        out = str_cat(out, hs_s("\r\n"));
+    };
+    if !hs_mem_assoc(&response.headers, hs_s("content-length")) {
+        out = str_cat(out, hs_s("content-length: "));
+        out = str_cat(out, hs_int_str(hs_len(response.body)));
+        out = str_cat(out, hs_s("\r\n"));
+    };
+    if keep_alive {
+        out = str_cat(out, hs_s("connection: keep-alive\r\n\r\n"));
+    } else {
+        out = str_cat(out, hs_s("connection: close\r\n\r\n"));
+    };
+    out = str_cat(out, response.body);
+    return out;
+}
+
+// ---- socket layer (scripted host face) ----
+
+fn hs_max_header_bytes() -> i64 { return 16384; }
+fn hs_headers_timeout_ms() -> i64 { return 60000; }
+fn hs_request_timeout_ms() -> i64 { return 300000; }
+
+fn hs_fd_index(host: &HsHost, fd: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.fds) {
+        if host.fds[i].id == fd { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn hs_take_leftover(host: &HsHost, fd: i64) -> Str {
+    let i: i64 = 0;
+    while i < len(host.leftover) {
+        if host.leftover[i].fd == fd {
+            let value: Str = host.leftover[i].value;
+            host.leftover[i] = HsLeftover { fd: fd, value: hs_s("") };
+            // remove entry by swap-with-last via index writes
+            let last: i64 = len(host.leftover) - 1;
+            if i != last {
+                host.leftover[i] = host.leftover[last];
+            };
+            let _dropped: HsLeftover = host.leftover.pop().unwrap();
+            return value;
+        };
+        i = i + 1;
+    }
+    return hs_s("");
+}
+
+fn hs_stash_leftover(host: &HsHost, fd: i64, value: Str) {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(host.leftover) {
+        if host.leftover[i].fd == fd { found = i; };
+        i = i + 1;
+    }
+    if hs_len(value) == 0 {
+        if found >= 0 {
+            let last: i64 = len(host.leftover) - 1;
+            if found != last {
+                host.leftover[found] = host.leftover[last];
+            };
+            let _dropped: HsLeftover = host.leftover.pop().unwrap();
+        };
+        return;
+    };
+    if found >= 0 {
+        host.leftover[found] = HsLeftover { fd: fd, value: value };
+    } else {
+        host.leftover.push(HsLeftover { fd: fd, value: value });
+    };
+}
+
+struct HsReadResult {
+    tag: i64, // 0 ok, 1 header_too_large, 2 eof, 3 unix timeout
+    raw: Str,
+}
+
+// read_more: returns 0 = data appended, 1 = eof, 2 = timeout.
+// Appends at most 16384 bytes, mirroring the OCaml chunk read.
+// TODO(G333): sockets are scripted virtual-clock queues (data /
+// eof / timeout, 100-continue gating, write-failure EPIPE);
+// the 300s body timeout shares this read_more mechanism.
+fn hs_fd_read_more(host: &HsHost, fd_idx: i64, deadline_ms: i64, buf: &Vec<u8>) -> i64 {
+    let ev_idx: i64 = host.fds[fd_idx].next_event;
+    if ev_idx >= len(host.fds[fd_idx].events) {
+        host.fds[fd_idx].now_ms = deadline_ms;
+        return 2;
+    };
+    let ev: HsFdEvent = host.fds[fd_idx].events[ev_idx];
+    if ev.gate == 1 {
+        // released only after the 100-continue interim write
+        let released: bool = false;
+        let wi: i64 = 0;
+        while wi < len(host.fds[fd_idx].writes) {
+            if hs_contains(host.fds[fd_idx].writes[wi], hs_s("100 Continue")) {
+                released = true;
+            };
+            wi = wi + 1;
+        }
+        if !released {
+            host.fds[fd_idx].now_ms = deadline_ms;
+            return 2;
+        };
+    };
+    if ev.at_ms > deadline_ms {
+        host.fds[fd_idx].now_ms = deadline_ms;
+        return 2;
+    };
+    if ev.at_ms > host.fds[fd_idx].now_ms {
+        host.fds[fd_idx].now_ms = ev.at_ms;
+    };
+    if ev.kind == 1 {
+        host.fds[fd_idx].next_event = ev_idx + 1;
+        return 1;
+    };
+    let available: i64 = hs_len(ev.data) - ev.offset;
+    let take: i64 = available;
+    if take > 16384 { take = 16384; };
+    let k: i64 = 0;
+    while k < take {
+        buf.push((hs_byte(ev.data, ev.offset + k)) as u8);
+        k = k + 1;
+    }
+    let new_offset: i64 = ev.offset + take;
+    host.fds[fd_idx].events[ev_idx] = HsFdEvent {
+        at_ms: ev.at_ms, kind: ev.kind, data: ev.data, offset: new_offset, gate: ev.gate
+    };
+    if new_offset >= hs_len(ev.data) {
+        host.fds[fd_idx].next_event = ev_idx + 1;
+    };
+    return 0;
+}
+
+fn hs_buf_str(buf: &Vec<u8>) -> Str {
+    let copy: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(buf) {
+        copy.push(buf[i]);
+        i = i + 1;
+    }
+    return str_from_vec(copy);
+}
+
+fn hs_find_terminator(raw: Str) -> i64 {
+    let n: i64 = hs_len(raw);
+    let i: i64 = 0;
+    while i < n {
+        if hs_byte(raw, i) == 13 && i + 3 < n && hs_byte(raw, i + 1) == 10
+            && hs_byte(raw, i + 2) == 13 && hs_byte(raw, i + 3) == 10 {
+            return i + 4;
+        };
+        if hs_byte(raw, i) == 10 && i + 1 < n && hs_byte(raw, i + 1) == 10 {
+            return i + 2;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn hs_read_field(head: Str, name: Str) -> Option<Str> {
+    let lines: Vec<Str> = hs_split(head, 10);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let colon: i64 = hs_index_of(lines[i], 58);
+        if colon >= 0 {
+            if str_equal(hs_lowercase(hs_trim(hs_sub(lines[i], 0, colon))), name) {
+                return Some(hs_trim(hs_sub(lines[i], colon + 1, hs_len(lines[i]) - colon - 1)));
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn hs_chunked_end(raw: Str, head_len: i64) -> i64 {
+    let pos: i64 = head_len;
+    let finished: bool = false;
+    let result: i64 = -1;
+    while !finished {
+        let eol: i64 = hs_line_end(raw, pos);
+        if eol < 0 {
+            finished = true;
+        } else {
+            let line: Str = hs_trim(hs_sub(raw, pos, eol - pos));
+            let size_text: Str = line;
+            let semi: i64 = hs_index_of(line, 59);
+            if semi >= 0 { size_text = hs_trim(hs_sub(line, 0, semi)); };
+            match hs_int_of_string_opt(str_cat(hs_s("0x"), size_text)) {
+                None => {
+                    result = pos;
+                    finished = true;
+                },
+                Some(size) => {
+                    if size == 0 {
+                        let tpos: i64 = eol + 1;
+                        let tdone: bool = false;
+                        while !tdone {
+                            let teol: i64 = hs_line_end(raw, tpos);
+                            if teol < 0 {
+                                tdone = true;
+                                finished = true;
+                            } else if hs_len(hs_trim(hs_sub(raw, tpos, teol - tpos))) == 0 {
+                                result = teol + 1;
+                                tdone = true;
+                                finished = true;
+                            } else {
+                                tpos = teol + 1;
+                            };
+                        }
+                    } else {
+                        let start: i64 = eol + 1;
+                        if start + size > hs_len(raw) {
+                            finished = true;
+                        } else {
+                            let after: i64 = start + size;
+                            if after + 1 < hs_len(raw) && hs_byte(raw, after) == 13 && hs_byte(raw, after + 1) == 10 {
+                                after = after + 2;
+                            } else if after < hs_len(raw) && hs_byte(raw, after) == 10 {
+                                after = after + 1;
+                            };
+                            pos = after;
+                        };
+                    };
+                }
+            };
+        };
+    }
+    return result;
+}
+
+fn hs_write_all(host: &HsHost, fd: i64, s: Str) -> bool {
+    let idx: i64 = hs_fd_index(host, fd);
+    if idx < 0 { return false; };
+    if host.fds[idx].write_fail { return false; };
+    host.fds[idx].writes.push(s);
+    return true;
+}
+
+fn hs_read_request(host: &HsHost, fd: i64) -> HsReadResult {
+    let idx: i64 = hs_fd_index(host, fd);
+    if idx < 0 { return HsReadResult { tag: 2, raw: hs_s("") }; };
+    let started: i64 = host.fds[idx].now_ms;
+    let buf: Vec<u8> = Vec::new();
+    let left: Str = hs_take_leftover(host, fd);
+    let li: i64 = 0;
+    while li < hs_len(left) {
+        buf.push((hs_byte(left, li)) as u8);
+        li = li + 1;
+    }
+    // await headers
+    let head_len: i64 = -1;
+    let headers_done: bool = false;
+    while !headers_done {
+        let raw: Str = hs_buf_str(&buf);
+        let term: i64 = hs_find_terminator(raw);
+        if term >= 0 {
+            if term > hs_max_header_bytes() {
+                return HsReadResult { tag: 1, raw: hs_s("") };
+            };
+            head_len = term;
+            headers_done = true;
+        } else if len(buf) > hs_max_header_bytes() {
+            return HsReadResult { tag: 1, raw: hs_s("") };
+        } else {
+            let more: i64 = hs_fd_read_more(host, idx, started + hs_headers_timeout_ms(), &buf);
+            if more == 2 {
+                return HsReadResult { tag: 3, raw: hs_s("") };
+            };
+            if more == 1 {
+                if len(buf) == 0 {
+                    return HsReadResult { tag: 2, raw: hs_s("") };
+                };
+                head_len = len(buf);
+                headers_done = true;
+            };
+        };
+    }
+    let raw: Str = hs_buf_str(&buf);
+    let head_take: i64 = head_len;
+    if head_take > hs_len(raw) { head_take = hs_len(raw); };
+    let head_lower: Str = hs_lowercase(hs_sub(raw, 0, head_take));
+    if hs_contains(head_lower, hs_s("expect:")) && hs_contains(head_lower, hs_s("100-continue")) {
+        let _ok: bool = hs_write_all(host, fd, hs_s("HTTP/1.1 100 Continue\r\n\r\n"));
+    };
+    let head: Str = hs_sub(raw, 0, head_len);
+    let chunked: bool = false;
+    match hs_read_field(head, hs_s("transfer-encoding")) {
+        Some(value) => {
+            let lower: Str = hs_lowercase(value);
+            if str_equal(lower, hs_s("chunked")) { chunked = true; }
+            else if hs_len(lower) > 8 && str_equal(hs_sub(lower, hs_len(lower) - 8, 8), hs_s(",chunked")) { chunked = true; }
+            else if hs_len(lower) > 9 && str_equal(hs_sub(lower, hs_len(lower) - 9, 9), hs_s(", chunked")) { chunked = true; };
+        },
+        None => {}
+    };
+    let content_length: i64 = 0;
+    match hs_read_field(head, hs_s("content-length")) {
+        Some(value) => {
+            match hs_int_of_string_opt(hs_trim(value)) {
+                Some(n) => { content_length = n; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    // await body
+    let body_done: bool = false;
+    let final_raw: Str = hs_s("");
+    while !body_done {
+        let cur: Str = hs_buf_str(&buf);
+        let complete_end: i64 = -1;
+        if chunked {
+            complete_end = hs_chunked_end(cur, head_len);
+        } else if hs_len(cur) >= head_len + content_length {
+            complete_end = head_len + content_length;
+        };
+        if complete_end >= 0 {
+            hs_stash_leftover(host, fd, hs_sub(cur, complete_end, hs_len(cur) - complete_end));
+            final_raw = hs_sub(cur, 0, complete_end);
+            body_done = true;
+        } else {
+            let more: i64 = hs_fd_read_more(host, idx, started + hs_request_timeout_ms(), &buf);
+            if more == 2 {
+                return HsReadResult { tag: 3, raw: hs_s("") };
+            };
+            if more == 1 {
+                final_raw = hs_buf_str(&buf);
+                body_done = true;
+            };
+        };
+    }
+    return HsReadResult { tag: 0, raw: final_raw };
+}
+
+// Returns: 0 = not taken, 1 = taken over (hook owns/closed fd),
+// 2 = hook raised (cause in host via return struct below).
+struct HsUpgradeResult {
+    taken: bool,
+    raised: bool,
+    cause: Str,
+}
+
+// TODO(G335): the upgrade hook is scripted modes (pass / take
+// over / raise) with a recorded call log.
+fn hs_upgrade_hook(host: &HsHost, request: &HsRequest, fd: i64) -> HsUpgradeResult {
+    host.upgrade_log.push(hs_cat3(request.method_, hs_s(" "), request.path));
+    if host.upgrade_mode == 2 {
+        return HsUpgradeResult { taken: false, raised: true, cause: hs_s("Failure(\"hook exploded\")") };
+    };
+    if host.upgrade_mode == 1 && str_equal(request.path, hs_s("/upgrade")) {
+        let _ok: bool = hs_write_all(host, fd, hs_s("UPGRADED"));
+        let idx: i64 = hs_fd_index(host, fd);
+        if idx >= 0 { host.fds[idx].closed = true; };
+        return HsUpgradeResult { taken: true, raised: false, cause: hs_s("") };
+    };
+    return HsUpgradeResult { taken: false, raised: false, cause: hs_s("") };
+}
+
+fn hs_close_fd(host: &HsHost, fd: i64) {
+    let idx: i64 = hs_fd_index(host, fd);
+    if idx >= 0 { host.fds[idx].closed = true; };
+}
+
+fn hs_handle_client(host: &HsHost, password: Option<Str>, client: i64) {
+    let upgraded: bool = false;
+    let outcome: i64 = 0; // 0 normal, 1 header_too_large, 2 other-exn
+    let exn_cause: Str = hs_s("");
+    let loop_done: bool = false;
+    while !loop_done {
+        let read: HsReadResult = hs_read_request(host, client);
+        if read.tag == 1 {
+            outcome = 1;
+            loop_done = true;
+        } else if read.tag == 2 {
+            loop_done = true;
+        } else if read.tag == 3 {
+            loop_done = true;
+        } else {
+            let parsed: HsParseResult = hs_parse_request(read.raw);
+            if parsed.ok {
+                let up: HsUpgradeResult = hs_upgrade_hook(host, &parsed.request, client);
+                if up.raised {
+                    outcome = 2;
+                    exn_cause = up.cause;
+                    loop_done = true;
+                } else if up.taken {
+                    upgraded = true;
+                    loop_done = true;
+                } else {
+                    let keep_alive: bool = hs_keep_alive_of_request(&parsed.request);
+                    let response: HsResponse = hs_handle(host, password, &parsed.request);
+                    let rendered: Str = hs_render_response(host, keep_alive, &response);
+                    if !hs_write_all(host, client, rendered) {
+                        loop_done = true;
+                    } else if !keep_alive {
+                        loop_done = true;
+                    };
+                };
+            } else {
+                let bare400: HsResponse = hs_response(400, Vec::new(), hs_s(""));
+                let rendered: Str = hs_render_response(host, false, &bare400);
+                let _ok: bool = hs_write_all(host, client, rendered);
+                loop_done = true;
+            };
+        };
+    }
+    if outcome == 1 {
+        let bare431: HsResponse = hs_response(431, Vec::new(), hs_s(""));
+        let rendered: Str = hs_render_response(host, false, &bare431);
+        let _ok: bool = hs_write_all(host, client, rendered);
+    };
+    if outcome == 2 {
+        let empty: HsRequest = hs_empty_request();
+        let defect: HsResponse = hs_defect_response(host, &empty, exn_cause);
+        let rendered: Str = hs_render_response(host, false, &defect);
+        let _ok: bool = hs_write_all(host, client, rendered);
+    };
+    hs_stash_leftover(host, client, hs_s(""));
+    if !upgraded { hs_close_fd(host, client); };
+}
+
+// TODO(G334): name resolution and bind are scripted rules;
+// Unix_error message strings are host-provided, not produced
+// by a real getaddrinfo/bind.
+fn hs_listen(host: &HsHost, host_name: Str, port: i64) -> HsListenResult {
+    let name: Str = host_name;
+    if hs_len(name) >= 2 && hs_byte(name, 0) == 91 && hs_byte(name, hs_len(name) - 1) == 93 {
+        name = hs_sub(name, 1, hs_len(name) - 2);
+    };
+    let i: i64 = 0;
+    while i < len(host.listen_rules) {
+        if str_equal(host.listen_rules[i].host, name) {
+            let rule: HsListenRule = host.listen_rules[i];
+            if rule.kind == 1 {
+                return HsListenResult {
+                    ok: false, fd: -1, failwith: true,
+                    message: str_cat(hs_s("cannot resolve host: "), name)
+                };
+            };
+            if rule.kind == 2 {
+                return HsListenResult { ok: false, fd: -1, failwith: false, message: rule.message };
+            };
+            let fd: i64 = host.next_fd_id;
+            host.next_fd_id = fd + 1;
+            let bound_port: i64 = port;
+            if bound_port == 0 { bound_port = rule.port; };
+            host.fds.push(HsFd {
+                id: fd, events: Vec::new(), next_event: 0, now_ms: 0,
+                writes: Vec::new(), write_fail: false, closed: false,
+                port: bound_port, is_listener: true
+            });
+            return HsListenResult { ok: true, fd: fd, failwith: false, message: hs_s("") };
+        };
+        i = i + 1;
+    }
+    return HsListenResult {
+        ok: false, fd: -1, failwith: true,
+        message: str_cat(hs_s("cannot resolve host: "), name)
+    };
+}
+
+fn hs_port_of_socket(host: &HsHost, fd: i64) -> i64 {
+    let idx: i64 = hs_fd_index(host, fd);
+    if idx < 0 { return 0; };
+    return host.fds[idx].port;
+}
+
+fn hs_accept_one(host: &HsHost, password: Option<Str>, listener: i64) -> bool {
+    if len(host.accept_queue) == 0 { return false; };
+    let client: i64 = host.accept_queue[0];
+    let i: i64 = 0;
+    while i + 1 < len(host.accept_queue) {
+        host.accept_queue[i] = host.accept_queue[i + 1];
+        i = i + 1;
+    }
+    let _dropped: i64 = host.accept_queue.pop().unwrap();
+    hs_handle_client(host, password, client);
+    return true;
+}
+
+fn hs_serve_n(host: &HsHost, password: Option<Str>, fd: i64, count: i64) {
+    let i: i64 = 0;
+    while i < count {
+        let _ok: bool = hs_accept_one(host, password, fd);
+        i = i + 1;
+    }
+}
+
+// TODO(G331): serve's unbounded accept loop is bounded by the
+// scripted accept queue; it returns when the queue is exhausted.
+fn hs_serve(host: &HsHost, password: Option<Str>, host_name: Str, port: i64) -> HsListenResult {
+    let result: HsListenResult = hs_listen(host, host_name, port);
+    if !result.ok { return result; };
+    let running: bool = true;
+    while running {
+        if !hs_accept_one(host, password, result.fd) { running = false; };
+    }
+    return result;
+}
