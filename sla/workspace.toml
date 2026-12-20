@@ -219,5 +219,4 @@ members = [
   "provider_zai_venice",
   "tool_hooks",
   "compaction",
-  "provider_anthropic",
 ]
