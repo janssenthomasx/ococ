@@ -1,0 +1,554 @@
+// Differential harness for background_jobs: mirrors
+// background_jobs_oracle.ml scenario-for-scenario.
+
+@import "../src/background_jobs.sla"
+
+fn bj_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: u8 = str_byte(s, i);
+        if c == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            if c >= 32 && c <= 126 {
+                out.push(c);
+            } else {
+                out.push(92);
+                out.push(120);
+                let hi: u64 = (c as u64) / 16;
+                let lo: u64 = (c as u64) % 16;
+                out.push(bj_hex_digit(hi));
+                out.push(bj_hex_digit(lo));
+            };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bj_hex_digit(v: u64) -> u8 {
+    if v < 10 { return (48 + v) as u8; };
+    return (87 + v) as u8;
+}
+
+fn bj_line(label: string, value: Str) {
+    str_print(str_from_string(label));
+    str_print(bj_lit("="));
+    str_println(bj_esc(value));
+}
+
+fn bj_bool_s(b: bool) -> Str {
+    if b { return bj_lit("true"); };
+    return bj_lit("false");
+}
+
+fn bj_opt_s(value: Option<Str>) -> Str {
+    match value {
+        Some(s) => { return s; },
+        None => { return bj_lit("<none>"); },
+    };
+    return bj_lit("<none>");
+}
+
+fn bj_cat(parts: Vec<Str>) -> Str {
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < parts.len() {
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_peek(reg: &BjRegistry, id: Str) -> BjJob {
+    let index: i64 = bj_job_index(reg, id);
+    return reg.jobs[index as u64];
+}
+
+fn bj_peek_extra(reg: &BjRegistry, id: Str) -> BjJobExtra {
+    let index: i64 = bj_job_index(reg, id);
+    return reg.extras[index as u64];
+}
+
+fn bj_job_s(reg: &BjRegistry, id: Str) -> Str {
+    let head: Str = bj_job_s_head(reg, id);
+    let tail: Str = bj_job_s_tail(reg, id);
+    return str_cat(head, tail);
+}
+
+fn bj_job_s_head(reg: &BjRegistry, id: Str) -> Str {
+    let j: BjJob = bj_peek(reg, id);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(j.id);
+    parts.push(bj_lit("|"));
+    parts.push(j.session_id);
+    parts.push(bj_lit("|"));
+    parts.push(bj_kind_to_string(j.kind));
+    parts.push(bj_lit("|"));
+    parts.push(bj_status_to_string(j.status));
+    parts.push(bj_lit("|"));
+    parts.push(j.body);
+    parts.push(bj_lit("|q="));
+    parts.push(bj_bool_s(j.quiet_cancelled));
+    parts.push(bj_lit("|c="));
+    parts.push(bj_bool_s(j.claimed));
+    return bj_cat(parts);
+}
+
+fn bj_job_s_tail(reg: &BjRegistry, id: Str) -> Str {
+    let j: BjJob = bj_peek(reg, id);
+    let extra: BjJobExtra = bj_peek_extra(reg, id);
+    let comp: Str = bj_lit("none");
+    match j.completed_at_ms {
+        Some(_t) => { comp = bj_lit("set"); },
+        None => {},
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(bj_lit("|cmd="));
+    parts.push(bj_opt_s(extra.command));
+    parts.push(bj_lit("|path="));
+    parts.push(bj_opt_s(extra.path));
+    parts.push(bj_lit("|model="));
+    parts.push(bj_opt_s(extra.model));
+    parts.push(bj_lit("|comp="));
+    parts.push(comp);
+    parts.push(bj_lit("|polls="));
+    parts.push(bj_i64_s(j.poll_calls));
+    parts.push(bj_lit("|cancels="));
+    parts.push(bj_i64_s(j.cancel_calls));
+    return bj_cat(parts);
+}
+
+fn bj_ids_s(jobs: Vec<BjJob>) -> Str {
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < jobs.len() {
+        if i > 0 { out = str_cat(out, bj_lit(",")); };
+        out = str_cat(out, jobs[i].id);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_trace_s(trace: &Vec<Str>) -> Str {
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < trace.len() {
+        if i > 0 { out = str_cat(out, bj_lit(",")); };
+        out = str_cat(out, trace[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_outcome_s(outcome: &BjFindOutcome) -> Str {
+    match outcome.job {
+        Some(_j) => { return bj_lit("cancelled_now"); },
+        None => { return bj_lit("missing"); },
+    };
+    return bj_lit("missing");
+}
+
+fn bj_no_meta() -> Vec<BjMeta> {
+    return Vec::new();
+}
+
+fn bj_watch_run(reg: BjRegistry, job_id: Str) -> BjRegistry {
+    let steps: i64 = 0;
+    let cont: bool = true;
+    while cont && steps < 6 {
+        let outcome: BjWatchOutcome = bj_watch_step(reg, job_id);
+        reg = outcome.registry;
+        cont = outcome.cont;
+        steps = steps + 1;
+    }
+    return reg;
+}
+
+fn bj_meta_s(meta: Vec<BjMeta>) -> Str {
+    let out: Str = bj_lit("{");
+    let i: u64 = 0;
+    while i < meta.len() {
+        if i > 0 { out = str_cat(out, bj_lit(",")); };
+        out = str_cat(out, bj_lit("\""));
+        out = str_cat(out, meta[i].key);
+        out = str_cat(out, bj_lit("\":"));
+        out = str_cat(out, meta[i].value_text);
+        i = i + 1;
+    }
+    out = str_cat(out, bj_lit("}"));
+    return out;
+}
+
+fn bj_pairs_s(pairs: Vec<BjPair>) -> Str {
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < pairs.len() {
+        if i > 0 { out = str_cat(out, bj_lit(",")); };
+        out = str_cat(out, pairs[i].first);
+        out = str_cat(out, bj_lit(":"));
+        out = str_cat(out, pairs[i].second);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_flag_of(reg: &BjRegistry, id: Str) -> bool {
+    match bj_blocking_flag(reg, id) {
+        Some(flag) => { return flag; },
+        None => { return false; },
+    };
+    return false;
+}
+
+
+
+fn bj_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn bj_hex(s: Str) -> Str {
+    if s.len == 0 { return bj_lit("-"); };
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        out.push(bj_hex_digit(c >> 4));
+        out.push(bj_hex_digit(c & 15));
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bj_opt_hex(v: &Option<Str>) -> Str {
+    return match v {
+        Some(text) => { bj_hex(text) },
+        None => { bj_lit("~") },
+    };
+}
+
+fn bj_bool01(b: bool) -> Str {
+    if b { return bj_lit("1"); };
+    return bj_lit("0");
+}
+
+fn bj_i64_text(n: i64) -> Str {
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    if v == 0 { digits.push(48); };
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn bj_script_s(script: &Vec<BjPoll>) -> Str {
+    if script.len() == 0 { return bj_lit("-"); };
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < script.len() {
+        if i > 0 { out = str_cat(out, bj_lit(";")); };
+        let poll: BjPoll = script[i];
+        match poll {
+            BjPoll::None => { out = str_cat(out, bj_lit("N")); },
+            BjPoll::Raise => { out = str_cat(out, bj_lit("R")); },
+            BjPoll::Settle(status, body) => {
+                out = str_cat(out, bj_lit("S"));
+                out = str_cat(out, bj_i64_text(status));
+                out = str_cat(out, bj_lit(":"));
+                out = str_cat(out, bj_hex(body));
+            },
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_meta_dump(meta: &Vec<BjMeta>) -> Str {
+    if meta.len() == 0 { return bj_lit("-"); };
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < meta.len() {
+        if i > 0 { out = str_cat(out, bj_lit(";")); };
+        out = str_cat(out, bj_hex(meta[i].key));
+        out = str_cat(out, bj_lit(":"));
+        out = str_cat(out, bj_hex(meta[i].value_text));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_trace_dump(trace: &Vec<Str>) -> Str {
+    if trace.len() == 0 { return bj_lit("-"); };
+    let out: Str = bj_lit("");
+    let i: u64 = 0;
+    while i < trace.len() {
+        if i > 0 { out = str_cat(out, bj_lit(",")); };
+        out = str_cat(out, bj_hex(trace[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bj_dump_state(reg: &BjRegistry) {
+    let header: Str = bj_lit("ST>H ");
+    header = str_cat(header, bj_i64_text(reg.counter));
+    header = str_cat(header, bj_lit(" "));
+    header = str_cat(header, bj_i64_text(reg.now_ms));
+    header = str_cat(header, bj_lit(" "));
+    header = str_cat(header, bj_bool01(reg.updated_hook_raises));
+    header = str_cat(header, bj_lit(" "));
+    header = str_cat(header, bj_bool01(reg.notify_hook_raises));
+    str_println(header);
+    str_println(str_cat(bj_lit("ST>TU "), bj_trace_dump(&reg.updated_trace)));
+    str_println(str_cat(bj_lit("ST>TN "), bj_trace_dump(&reg.notify_trace)));
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        let job: BjJob = reg.jobs[i];
+        let line_text: Str = bj_lit("ST>J ");
+        line_text = str_cat(line_text, bj_hex(job.id));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_hex(job.session_id));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.kind));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.status));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_hex(job.body));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_bool01(job.quiet_cancelled));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_bool01(job.claimed));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.started_at_ms));
+        line_text = str_cat(line_text, bj_lit(" "));
+        match job.completed_at_ms {
+            Some(done) => { line_text = str_cat(line_text, bj_i64_text(done)); },
+            None => { line_text = str_cat(line_text, bj_lit("-1")); },
+        };
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_bool01(job.cancel_raises));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.cancel_calls));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.poll_cursor as i64));
+        line_text = str_cat(line_text, bj_lit(" "));
+        line_text = str_cat(line_text, bj_i64_text(job.poll_calls));
+        str_println(line_text);
+        let extra: BjJobExtra = reg.extras[i];
+        let eline: Str = bj_lit("ST>E ");
+        eline = str_cat(eline, bj_opt_hex(&extra.command));
+        eline = str_cat(eline, bj_lit(" "));
+        eline = str_cat(eline, bj_opt_hex(&extra.path));
+        eline = str_cat(eline, bj_lit(" "));
+        eline = str_cat(eline, bj_opt_hex(&extra.model));
+        eline = str_cat(eline, bj_lit(" "));
+        eline = str_cat(eline, bj_script_s(&extra.poll_script));
+        eline = str_cat(eline, bj_lit(" "));
+        eline = str_cat(eline, bj_meta_dump(&extra.notice_metadata));
+        str_println(eline);
+        i = i + 1;
+    }
+    let j: u64 = 0;
+    while j < reg.blocking.len() {
+        let b: BjBlocking = reg.blocking[j];
+        let bline: Str = bj_lit("ST>B ");
+        bline = str_cat(bline, bj_hex(b.session_id));
+        bline = str_cat(bline, bj_lit(" "));
+        bline = str_cat(bline, bj_hex(b.id));
+        bline = str_cat(bline, bj_lit(" "));
+        bline = str_cat(bline, bj_hex(b.type_));
+        bline = str_cat(bline, bj_lit(" "));
+        bline = str_cat(bline, bj_hex(b.title));
+        bline = str_cat(bline, bj_lit(" "));
+        bline = str_cat(bline, bj_bool01(b.flag));
+        bline = str_cat(bline, bj_lit(" "));
+        bline = str_cat(bline, bj_i64_text(b.started_ms));
+        str_println(bline);
+        j = j + 1;
+    }
+}
+fn main() {
+    let reg: BjRegistry = bj_create();
+    s01(reg);
+}
+fn s01(reg: BjRegistry) -> BjRegistry {
+    let script1: Vec<BjPoll> = Vec::new();
+    script1.push(BjPoll::None);
+    script1.push(BjPoll::Settle(bj_status_completed(0), bj_lit("done")));
+    let r1: BjRegisterOutcome = bj_register(reg, bj_lit("s1"), bj_kind_shell(), Some(bj_lit("ls")), None, None, None, false, script1, bj_no_meta());
+    reg = r1.registry;
+    bj_line("j1", r1.job_id);
+    let r2: BjRegisterOutcome = bj_register(reg, bj_lit("s1"), bj_kind_image(0), None, Some(bj_lit("/tmp/x.png")), Some(bj_lit("m1")), None, false, Vec::new(), bj_no_meta());
+    reg = r2.registry;
+    bj_line("j2", r2.job_id);
+    return s02(reg, 0);
+}
+fn s02(reg: BjRegistry, _t: i64) -> BjRegistry {
+    let r3: BjRegisterOutcome = bj_register(reg, bj_lit("s2"), bj_kind_video(0, 0), None, None, None, Some(bj_lit("custom")), false, Vec::new(), bj_no_meta());
+    reg = r3.registry;
+    bj_line("j3", r3.job_id);
+    let l1: BjListOutcome = bj_list(reg, bj_lit("s1"));
+    reg = l1.registry;
+    bj_line("list1", bj_ids_s(l1.jobs));
+    bj_line("j1a", bj_job_s(&reg, bj_lit("job_shell_1")));
+    return s03(reg, 0, 0);
+}
+fn s03(reg: BjRegistry, _t: i64, _u: i64) -> BjRegistry {
+    let l2: BjListOutcome = bj_list(reg, bj_lit("s2"));
+    reg = l2.registry;
+    bj_line("list2", bj_ids_s(l2.jobs));
+    let l3: BjListOutcome = bj_list(reg, bj_lit("s1"));
+    reg = l3.registry;
+    bj_line("list3", bj_ids_s(l3.jobs));
+    bj_line("j1b", bj_job_s(&reg, bj_lit("job_shell_1")));
+    return s04(reg, 0, 0, 0);
+}
+fn s04(reg: BjRegistry, _t: i64, _u: i64, _v: i64) -> BjRegistry {
+    let l4: BjListOutcome = bj_list(reg, bj_lit("s1"));
+    reg = l4.registry;
+    bj_line("list4", bj_ids_s(l4.jobs));
+    bj_line("j1c", bj_job_s(&reg, bj_lit("job_shell_1")));
+    bj_line("upd1", bj_trace_s(&reg.updated_trace));
+    reg = bj_settle(reg, bj_lit("job_image_2"), bj_status_error(0, 0), bj_lit("boom"));
+    return s05(reg, true);
+}
+fn s05(reg: BjRegistry, _b: bool) -> BjRegistry {
+    reg = bj_settle(reg, bj_lit("job_image_2"), bj_status_completed(0), bj_lit("late"));
+    bj_line("j2a", bj_job_s(&reg, bj_lit("job_image_2")));
+    let c1: BjListOutcome = bj_claimable(reg, bj_lit("s1"));
+    reg = c1.registry;
+    bj_line("claimable1", bj_ids_s(c1.jobs));
+    return s06(reg, true, 0);
+}
+fn s06(reg: BjRegistry, _b: bool, _t: i64) -> BjRegistry {
+    reg = bj_claim(reg, bj_lit("job_shell_1"));
+    let c2: BjListOutcome = bj_claimable(reg, bj_lit("s1"));
+    reg = c2.registry;
+    bj_line("claimable2", bj_ids_s(c2.jobs));
+    return s07(reg, bj_lit(""));
+}
+fn s07(reg: BjRegistry, _s: Str) -> BjRegistry {
+    let r4: BjRegisterOutcome = bj_register(reg, bj_lit("s1"), bj_kind_shell(), None, None, None, None, false, Vec::new(), bj_no_meta());
+    reg = r4.registry;
+    bj_line("j4", r4.job_id);
+    let x1: BjFindOutcome = bj_cancel(reg, bj_lit("s1"), bj_lit("job_shell_3"));
+    bj_line("cancel1", bj_outcome_s(&x1));
+    reg = x1.registry;
+    bj_line("j4a", bj_job_s(&reg, bj_lit("job_shell_3")));
+    return s08(reg, bj_lit(""), 0);
+}
+fn s08(reg: BjRegistry, _s: Str, _t: i64) -> BjRegistry {
+    let c3: BjListOutcome = bj_claimable(reg, bj_lit("s1"));
+    reg = c3.registry;
+    bj_line("claimable3", bj_ids_s(c3.jobs));
+    let x2: BjFindOutcome = bj_cancel(reg, bj_lit("s1"), bj_lit("job_shell_3"));
+    bj_line("cancel2", bj_outcome_s(&x2));
+    reg = x2.registry;
+    return s09(reg, false, 0);
+}
+fn s09(reg: BjRegistry, _b: bool, _u: i64) -> BjRegistry {
+    let x3: BjFindOutcome = bj_cancel(reg, bj_lit("s1"), bj_lit("nope"));
+    bj_line("cancel3", bj_outcome_s(&x3));
+    reg = x3.registry;
+    let x4: BjFindOutcome = bj_cancel(reg, bj_lit("s1"), bj_lit("job_image_2"));
+    bj_line("cancel4", bj_outcome_s(&x4));
+    reg = x4.registry;
+    return s10(reg, bj_lit(""), false);
+}
+fn s10(reg: BjRegistry, _s: Str, _b: bool) -> BjRegistry {
+    let r5: BjRegisterOutcome = bj_register(reg, bj_lit("s2"), bj_kind_shell(), None, None, None, None, true, Vec::new(), bj_no_meta());
+    reg = r5.registry;
+    bj_line("j5", r5.job_id);
+    let x5: BjFindOutcome = bj_cancel(reg, bj_lit("s2"), bj_lit("job_shell_4"));
+    bj_line("cancel5", bj_outcome_s(&x5));
+    reg = x5.registry;
+    bj_line("j5a", bj_job_s(&reg, bj_lit("job_shell_4")));
+    return s11(reg, 1);
+}
+fn s11(reg: BjRegistry, _t: i64) -> BjRegistry {
+    let script6: Vec<BjPoll> = Vec::new();
+    script6.push(BjPoll::Raise);
+    script6.push(BjPoll::Settle(bj_status_cancelled(0, 0, 0), bj_lit("ext")));
+    let r6: BjRegisterOutcome = bj_register(reg, bj_lit("s2"), bj_kind_video(0, 0), None, None, None, None, false, script6, bj_no_meta());
+    reg = r6.registry;
+    bj_line("j6", r6.job_id);
+    let l5: BjListOutcome = bj_list(reg, bj_lit("s2"));
+    reg = l5.registry;
+    bj_line("list5", bj_ids_s(l5.jobs));
+    bj_line("j6a", bj_job_s(&reg, bj_lit("job_video_5")));
+    return s12(reg, 1, 0);
+}
+fn s12(reg: BjRegistry, _t: i64, _u: i64) -> BjRegistry {
+    let l6: BjListOutcome = bj_list(reg, bj_lit("s2"));
+    reg = l6.registry;
+    bj_line("list6", bj_ids_s(l6.jobs));
+    bj_line("j6b", bj_job_s(&reg, bj_lit("job_video_5")));
+    let c4: BjListOutcome = bj_claimable(reg, bj_lit("s2"));
+    reg = c4.registry;
+    bj_line("claimable4", bj_ids_s(c4.jobs));
+    return s13(reg, 1, 0, 0);
+}
+fn s13(reg: BjRegistry, _t: i64, _u: i64, _v: i64) -> BjRegistry {
+    let script7: Vec<BjPoll> = Vec::new();
+    script7.push(BjPoll::None);
+    script7.push(BjPoll::Settle(bj_status_completed(0), bj_lit("w")));
+    let r7: BjRegisterOutcome = bj_register(reg, bj_lit("s3"), bj_kind_shell(), None, None, None, None, false, script7, bj_no_meta());
+    reg = r7.registry;
+    bj_line("j7", r7.job_id);
+    reg = bj_watch_run(reg, bj_lit("job_shell_6"));
+    bj_line("j7a", bj_job_s(&reg, bj_lit("job_shell_6")));
+    bj_line("notify1", bj_trace_s(&reg.notify_trace));
+    return s14(reg, false);
+}
+fn s14(reg: BjRegistry, _b: bool) -> BjRegistry {
+    let r8: BjRegisterOutcome = bj_register(reg, bj_lit("s3"), bj_kind_shell(), None, None, None, None, false, Vec::new(), bj_no_meta());
+    reg = r8.registry;
+    bj_line("j8", r8.job_id);
+    let x8: BjFindOutcome = bj_cancel(reg, bj_lit("s3"), bj_lit("job_shell_7"));
+    reg = x8.registry;
+    return s15(reg, false, 1);
+}
+fn s15(reg: BjRegistry, _b: bool, _t: i64) -> BjRegistry {
+    reg = bj_watch_run(reg, bj_lit("job_shell_7"));
+    bj_line("j8a", bj_job_s(&reg, bj_lit("job_shell_7")));
+    bj_line("notify2", bj_trace_s(&reg.notify_trace));
+    let r9: BjRegisterOutcome = bj_register(reg, bj_lit("s3"), bj_kind_shell(), None, None, None, None, false, Vec::new(), bj_no_meta());
+    reg = r9.registry;
+    bj_line("j9", r9.job_id);
+    return s16(reg, bj_lit("x"));
+}
+fn s16(reg: BjRegistry, _s: Str) -> BjRegistry {
+    reg = bj_settle(reg, bj_lit("job_shell_8"), bj_status_completed(0), bj_lit("s"));
+    reg = bj_claim(reg, bj_lit("job_shell_8"));
+    return s17(reg, bj_lit("x"), 1);
+}
+fn s17(reg: BjRegistry, _s: Str, _t: i64) -> BjRegistry {
+    reg = bj_watch_run(reg, bj_lit("job_shell_8"));
+    bj_line("j9a", bj_job_s(&reg, bj_lit("job_shell_8")));
+    bj_line("notify3", bj_trace_s(&reg.notify_trace));
+    let r10: BjRegisterOutcome = bj_register(reg, bj_lit("s4"), bj_kind_image(0), None, None, None, Some(bj_lit("img1")), false, Vec::new(), bj_no_meta());
+    reg = r10.registry;
+    return s18(reg, true, 1);
+}
+fn s18(reg: BjRegistry, _b: bool, _u: i64) -> BjRegistry {
+    reg = bj_settle_by_id(reg, bj_lit("img1"), bj_status_completed(0), bj_lit("byid"));
+    bj_line("j10a", bj_job_s(&reg, bj_lit("img1")));
+    reg = bj_settle_by_id(reg, bj_lit("img1"), bj_status_error(0, 0), bj_lit("x"));
+    bj_line("j10b", bj_job_s(&reg, bj_lit("img1")));
+    bj_dump_state(&reg);
+    return reg;
+}

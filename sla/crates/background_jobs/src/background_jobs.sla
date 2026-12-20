@@ -1,0 +1,668 @@
+// Background_jobs: port of lib/background_jobs.ml (303 lines):
+// the session background-job registry (shell/image/video jobs
+// settling running -> completed/error/cancelled, quiet cancels,
+// wait claiming, watch notification) plus the blocking-work
+// registry behind session.background.
+//
+// Model notes (no threads/mutex/globals in the SLA subset,
+// G28/G29; no first-class closures, G30): the registry state is
+// threaded explicitly. The mutex is unobservable in sequential
+// execution and dropped. Job poll/cancel callbacks are scripted
+// descriptors: poll consumes a per-job outcome script
+// (none / settle / raise; raise is swallowed like the original's
+// try), cancel records the call and may raise (swallowed).
+// The updated/notify hooks are call traces (job ids in order);
+// a raising hook is swallowed after the call, as in the
+// original. Unix.gettimeofday is an injected millisecond clock
+// (bj_set_now); started/completed stamps and the 3s blocking
+// hint read it. watch is one loop iteration (bj_watch_step)
+// returning whether the thread would continue; the 0.2s delay
+// and thread scheduling are not modeled (GAPS.md G37).
+// notice_metadata values are stored as canonical JSON text
+// rendered by the caller: this module never reads them, and
+// external mutation of the original's ref after registration
+// is not modeled (G37).
+
+@import "../../str_util/src/str_util.sla"
+
+fn bj_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// kind: Shell=0 Image=1 Video=2
+fn bj_kind_shell() -> i64 { return 0; }
+fn bj_kind_image(_t: i64) -> i64 { return 1; }
+fn bj_kind_video(_t: i64, _u: i64) -> i64 { return 2; }
+
+fn bj_kind_to_string(kind: i64) -> Str {
+    if kind == 0 { return bj_lit("shell"); };
+    if kind == 1 { return bj_lit("image"); };
+    return bj_lit("video");
+}
+
+// status: Running=0 Completed=1 Error_status=2 Cancelled=3
+fn bj_status_running() -> i64 { return 0; }
+fn bj_status_completed(_t: i64) -> i64 { return 1; }
+fn bj_status_error(_t: i64, _u: i64) -> i64 { return 2; }
+fn bj_status_cancelled(_t: i64, _u: i64, _v: i64) -> i64 { return 3; }
+
+fn bj_status_to_string(status: i64) -> Str {
+    if status == 0 { return bj_lit("running"); };
+    if status == 1 { return bj_lit("completed"); };
+    if status == 2 { return bj_lit("error"); };
+    return bj_lit("cancelled");
+}
+
+enum BjPoll {
+    None,
+    Settle(i64, Str),
+    Raise,
+}
+
+struct BjMeta {
+    key: Str,
+    value_text: Str,
+}
+
+// BjJob is the core record; bulky registration-time fields
+// live in BjJobExtra, stored in a parallel registry vector at
+// the same index (keeps per-job copy glue under the referee
+// function-size limit).
+struct BjJob {
+    id: Str,
+    session_id: Str,
+    kind: i64,
+    status: i64,
+    body: Str,
+    quiet_cancelled: bool,
+    claimed: bool,
+    started_at_ms: i64,
+    completed_at_ms: Option<i64>,
+    cancel_raises: bool,
+    cancel_calls: i64,
+    poll_cursor: u64,
+    poll_calls: i64,
+}
+
+struct BjJobExtra {
+    command: Option<Str>,
+    path: Option<Str>,
+    model: Option<Str>,
+    poll_script: Vec<BjPoll>,
+    notice_metadata: Vec<BjMeta>,
+}
+
+struct BjBlocking {
+    session_id: Str,
+    id: Str,
+    type_: Str,
+    title: Str,
+    flag: bool,
+    started_ms: i64,
+}
+
+struct BjRegistry {
+    jobs: Vec<BjJob>,
+    extras: Vec<BjJobExtra>,
+    counter: i64,
+    now_ms: i64,
+    updated_hook_raises: bool,
+    notify_hook_raises: bool,
+    updated_trace: Vec<Str>,
+    notify_trace: Vec<Str>,
+    blocking: Vec<BjBlocking>,
+}
+
+fn bj_create() -> BjRegistry {
+    return BjRegistry {
+        jobs: Vec::new(),
+        extras: Vec::new(),
+        counter: 0,
+        now_ms: 0,
+        updated_hook_raises: false,
+        notify_hook_raises: false,
+        updated_trace: Vec::new(),
+        notify_trace: Vec::new(),
+        blocking: Vec::new(),
+    };
+}
+
+fn bj_set_now(reg: BjRegistry, now_ms: i64) -> BjRegistry {
+    reg.now_ms = now_ms;
+    return reg;
+}
+
+fn bj_i64_s(n: i64) -> Str {
+    if n == 0 { return bj_lit("0"); };
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn bj_notify_updated(reg: BjRegistry, job_id: Str) -> BjRegistry {
+    reg.updated_trace.push(job_id);
+    return reg;
+}
+
+fn bj_job_index(reg: &BjRegistry, job_id: Str) -> i64 {
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        if str_equal(reg.jobs[i].id, job_id) { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct BjRegisterOutcome {
+    registry: BjRegistry,
+    job_id: Str,
+}
+
+fn bj_make_job(reg: &BjRegistry, job_id: Str, session_id: Str, kind: i64, cancel_raises: bool) -> BjJob {
+    return BjJob {
+        id: job_id,
+        session_id: session_id,
+        kind: kind,
+        status: bj_status_running(),
+        body: bj_lit(""),
+        quiet_cancelled: false,
+        claimed: false,
+        started_at_ms: reg.now_ms,
+        completed_at_ms: None,
+        cancel_raises: cancel_raises,
+        cancel_calls: 0,
+        poll_cursor: 0,
+        poll_calls: 0,
+    };
+}
+
+fn bj_make_extra(command: Option<Str>, path: Option<Str>, model: Option<Str>, poll_script: Vec<BjPoll>, notice_metadata: Vec<BjMeta>) -> BjJobExtra {
+    return BjJobExtra {
+        command: command,
+        path: path,
+        model: model,
+        poll_script: poll_script,
+        notice_metadata: notice_metadata,
+    };
+}
+
+fn bj_copy_jobs_except(reg: &BjRegistry, skip: i64, jobs: Vec<BjJob>) -> Vec<BjJob> {
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        if (i as i64) != skip { jobs.push(reg.jobs[i]); };
+        i = i + 1;
+    }
+    return jobs;
+}
+
+fn bj_copy_extras_except(reg: &BjRegistry, skip: i64, extras: Vec<BjJobExtra>) -> Vec<BjJobExtra> {
+    let i: u64 = 0;
+    while i < reg.extras.len() {
+        if (i as i64) != skip { extras.push(reg.extras[i]); };
+        i = i + 1;
+    }
+    return extras;
+}
+
+fn bj_prepend_extra(reg: BjRegistry, extra: BjJobExtra, skip: i64) -> BjRegistry {
+    let extras: Vec<BjJobExtra> = Vec::new();
+    extras.push(extra);
+    reg.extras = bj_copy_extras_except(&reg, skip, extras);
+    return reg;
+}
+
+fn bj_prepend_job(reg: BjRegistry, job: BjJob, extra: BjJobExtra) -> BjRegistry {
+    let skip: i64 = bj_job_index(&reg, job.id);
+    let jobs: Vec<BjJob> = Vec::new();
+    jobs.push(job);
+    reg.jobs = bj_copy_jobs_except(&reg, skip, jobs);
+    return bj_prepend_extra(reg, extra, skip);
+}
+
+fn bj_register(reg: BjRegistry, session_id: Str, kind: i64, command: Option<Str>, path: Option<Str>, model: Option<Str>, id: Option<Str>, cancel_raises: bool, poll_script: Vec<BjPoll>, notice_metadata: Vec<BjMeta>) -> BjRegisterOutcome {
+    let job_id: Str = bj_lit("");
+    match id {
+        Some(given) => { job_id = given; },
+        None => {
+            reg.counter = reg.counter + 1;
+            job_id = str_cat(bj_lit("job_"), bj_kind_to_string(kind));
+            job_id = str_cat(job_id, bj_lit("_"));
+            job_id = str_cat(job_id, bj_i64_s(reg.counter));
+        },
+    };
+    let job: BjJob = bj_make_job(&reg, job_id, session_id, kind, cancel_raises);
+    let extra: BjJobExtra = bj_make_extra(command, path, model, poll_script, notice_metadata);
+    reg = bj_prepend_job(reg, job, extra);
+    reg.updated_trace.push(job_id);
+    return BjRegisterOutcome { registry: reg, job_id: job_id };
+}
+
+// Poll and notify outside the lock in the original; sequentially
+// this is: poll (swallowing raises), settle if still running,
+// notify on change.
+fn bj_poll_outcome(reg: &BjRegistry, index: u64) -> BjPoll {
+    if reg.jobs[index].poll_cursor < reg.extras[index].poll_script.len() {
+        return reg.extras[index].poll_script[reg.jobs[index].poll_cursor];
+    };
+    return BjPoll::None;
+}
+
+fn bj_refresh(reg: BjRegistry, job_id: Str) -> BjRegistry {
+    let index: i64 = bj_job_index(&reg, job_id);
+    if index >= 0 && reg.jobs[index as u64].status == bj_status_running() {
+        reg.jobs[index as u64].poll_calls = reg.jobs[index as u64].poll_calls + 1;
+        let outcome: BjPoll = bj_poll_outcome(&reg, index as u64);
+        if reg.jobs[index as u64].poll_cursor < reg.extras[index as u64].poll_script.len() {
+            reg.jobs[index as u64].poll_cursor = reg.jobs[index as u64].poll_cursor + 1;
+        };
+        match outcome {
+            BjPoll::Settle(status, body) => {
+                reg.jobs[index as u64].status = status;
+                reg.jobs[index as u64].body = body;
+                reg.jobs[index as u64].completed_at_ms = Some(reg.now_ms);
+                reg.updated_trace.push(job_id);
+            },
+            BjPoll::None => {},
+            BjPoll::Raise => {},
+        };
+    };
+    return reg;
+}
+
+fn bj_settle(reg: BjRegistry, job_id: Str, status: i64, body: Str) -> BjRegistry {
+    let index: i64 = bj_job_index(&reg, job_id);
+    if index >= 0 && reg.jobs[index as u64].status == bj_status_running() {
+        reg.jobs[index as u64].status = status;
+        reg.jobs[index as u64].body = body;
+        reg.jobs[index as u64].completed_at_ms = Some(reg.now_ms);
+        reg.updated_trace.push(job_id);
+    };
+    return reg;
+}
+
+struct BjListOutcome {
+    registry: BjRegistry,
+    jobs: Vec<BjJob>,
+}
+
+fn bj_session_ids(reg: &BjRegistry, session_id: Str) -> Vec<Str> {
+    let ids: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        if str_equal(reg.jobs[i].session_id, session_id) { ids.push(reg.jobs[i].id); };
+        i = i + 1;
+    }
+    return ids;
+}
+
+fn bj_refresh_ids(reg: BjRegistry, ids: Vec<Str>) -> BjRegistry {
+    let i: u64 = 0;
+    while i < ids.len() {
+        reg = bj_refresh(reg, ids[i]);
+        i = i + 1;
+    }
+    return reg;
+}
+
+fn bj_collect_session(reg: &BjRegistry, session_id: Str) -> Vec<BjJob> {
+    let out: Vec<BjJob> = Vec::new();
+    let i: u64 = reg.jobs.len();
+    while i > 0 {
+        i = i - 1;
+        if str_equal(reg.jobs[i].session_id, session_id) { out.push(reg.jobs[i]); };
+    }
+    return out;
+}
+
+fn bj_list(reg: BjRegistry, session_id: Str) -> BjListOutcome {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    let jobs: Vec<BjJob> = bj_collect_session(&reg, session_id);
+    return BjListOutcome { registry: reg, jobs: jobs };
+}
+
+struct BjFindOutcome {
+    registry: BjRegistry,
+    job: Option<BjJob>,
+}
+
+fn bj_pick_job_reg(reg: &BjRegistry, session_id: Str, id: Str) -> Option<BjJob> {
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        if str_equal(reg.jobs[i].id, id) && str_equal(reg.jobs[i].session_id, session_id) {
+            return Some(reg.jobs[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn bj_find(reg: BjRegistry, session_id: Str, id: Str) -> BjFindOutcome {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    let job: Option<BjJob> = bj_pick_job_reg(&reg, session_id, id);
+    return BjFindOutcome { registry: reg, job: job };
+}
+
+// cancel outcome is encoded in the returned job: Some(job)
+// means Cancelled_now, None means Missing. The original's
+// Already_finished constructor is never returned by cancel
+// (a finished job yields Missing), so this is faithful.
+fn bj_cancel(reg: BjRegistry, session_id: Str, id: Str) -> BjFindOutcome {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    let result: Option<BjJob> = None;
+    let index: i64 = bj_job_index(&reg, id);
+    if index >= 0 && str_equal(reg.jobs[index as u64].session_id, session_id) && reg.jobs[index as u64].status == bj_status_running() {
+        reg.jobs[index as u64].cancel_calls = reg.jobs[index as u64].cancel_calls + 1;
+        reg.jobs[index as u64].status = bj_status_cancelled(0, 0, 0);
+        reg.jobs[index as u64].completed_at_ms = Some(reg.now_ms);
+        reg.jobs[index as u64].quiet_cancelled = true;
+        reg.updated_trace.push(id);
+        result = Some(reg.jobs[index as u64]);
+    };
+    return BjFindOutcome { registry: reg, job: result };
+}
+
+fn bj_collect_claimable(reg: &BjRegistry, session_id: Str) -> Vec<BjJob> {
+    let out: Vec<BjJob> = Vec::new();
+    let i: u64 = reg.jobs.len();
+    while i > 0 {
+        i = i - 1;
+        if str_equal(reg.jobs[i].session_id, session_id) && reg.jobs[i].status != bj_status_running() && !reg.jobs[i].quiet_cancelled && !reg.jobs[i].claimed {
+            out.push(reg.jobs[i]);
+        };
+    }
+    return out;
+}
+
+fn bj_claimable(reg: BjRegistry, session_id: Str) -> BjListOutcome {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    let jobs: Vec<BjJob> = bj_collect_claimable(&reg, session_id);
+    return BjListOutcome { registry: reg, jobs: jobs };
+}
+
+fn bj_claim(reg: BjRegistry, job_id: Str) -> BjRegistry {
+    let index: i64 = bj_job_index(&reg, job_id);
+    if index >= 0 {
+        reg.jobs[index as u64].claimed = true;
+    };
+    return reg;
+}
+
+struct BjWatchOutcome {
+    registry: BjRegistry,
+    cont: bool,
+}
+
+// One watch-loop iteration: refresh, atomically claim a settled
+// unclaimed non-quiet job and fire the notify hook; continue
+// only while the job is still running.
+fn bj_watch_step(reg: BjRegistry, job_id: Str) -> BjWatchOutcome {
+    reg = bj_refresh(reg, job_id);
+    let index: i64 = bj_job_index(&reg, job_id);
+    let cont: bool = false;
+    if index >= 0 {
+        if reg.jobs[index as u64].status != bj_status_running() && !reg.jobs[index as u64].claimed && !reg.jobs[index as u64].quiet_cancelled {
+            reg.jobs[index as u64].claimed = true;
+            reg.notify_trace.push(job_id);
+        } else {
+            if reg.jobs[index as u64].status == bj_status_running() {
+                cont = true;
+            };
+        };
+    };
+    return BjWatchOutcome { registry: reg, cont: cont };
+}
+
+fn bj_clear(reg: BjRegistry) -> BjRegistry {
+    reg.jobs = Vec::new();
+    reg.extras = Vec::new();
+    return reg;
+}
+
+fn bj_settle_by_id(reg: BjRegistry, id: Str, status: i64, body: Str) -> BjRegistry {
+    return bj_settle(reg, id, status, body);
+}
+
+fn bj_all_ids(reg: &BjRegistry) -> Vec<Str> {
+    let ids: Vec<Str> = Vec::new();
+    let i: u64 = reg.jobs.len();
+    while i > 0 {
+        i = i - 1;
+        ids.push(reg.jobs[i].id);
+    }
+    return ids;
+}
+
+fn bj_collect_all(reg: &BjRegistry) -> Vec<BjJob> {
+    let out: Vec<BjJob> = Vec::new();
+    let i: u64 = reg.jobs.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(reg.jobs[i]);
+    }
+    return out;
+}
+
+fn bj_all_jobs(reg: BjRegistry) -> BjListOutcome {
+    let ids: Vec<Str> = bj_all_ids(&reg);
+    reg = bj_refresh_ids(reg, ids);
+    let jobs: Vec<BjJob> = bj_collect_all(&reg);
+    return BjListOutcome { registry: reg, jobs: jobs };
+}
+
+fn bj_collect_running(reg: &BjRegistry) -> Vec<BjJob> {
+    let out: Vec<BjJob> = Vec::new();
+    let i: u64 = reg.jobs.len();
+    while i > 0 {
+        i = i - 1;
+        if reg.jobs[i].status == bj_status_running() { out.push(reg.jobs[i]); };
+    }
+    return out;
+}
+
+fn bj_all_running(reg: BjRegistry) -> BjListOutcome {
+    let ids: Vec<Str> = bj_all_ids(&reg);
+    reg = bj_refresh_ids(reg, ids);
+    let jobs: Vec<BjJob> = bj_collect_running(&reg);
+    return BjListOutcome { registry: reg, jobs: jobs };
+}
+
+fn bj_cancel_apply(reg: BjRegistry, id: Str) -> BjRegistry {
+    let index: i64 = bj_job_index(&reg, id);
+    if index >= 0 && reg.jobs[index as u64].status == bj_status_running() {
+        reg.jobs[index as u64].cancel_calls = reg.jobs[index as u64].cancel_calls + 1;
+        reg.jobs[index as u64].status = bj_status_cancelled(0, 0, 0);
+        reg.jobs[index as u64].completed_at_ms = Some(reg.now_ms);
+        reg.jobs[index as u64].quiet_cancelled = true;
+        reg.updated_trace.push(id);
+    };
+    return reg;
+}
+
+fn bj_cancel_one(reg: BjRegistry, session_id: Str, id: Str) -> BjRegistry {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    return bj_cancel_apply(reg, id);
+}
+
+fn bj_cancel_ids(reg: BjRegistry, session_id: Str, ids: Vec<Str>) -> BjRegistry {
+    let i: u64 = 0;
+    while i < ids.len() {
+        reg = bj_cancel_one(reg, session_id, ids[i]);
+        i = i + 1;
+    }
+    return reg;
+}
+
+fn bj_running_ids(reg: &BjRegistry, session_id: Str) -> Vec<Str> {
+    let ids: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < reg.jobs.len() {
+        if str_equal(reg.jobs[i].session_id, session_id) && reg.jobs[i].status == bj_status_running() {
+            ids.push(reg.jobs[i].id);
+        };
+        i = i + 1;
+    }
+    return ids;
+}
+
+fn bj_cancel_session(reg: BjRegistry, session_id: Str) -> BjRegistry {
+    let ids: Vec<Str> = bj_session_ids(&reg, session_id);
+    reg = bj_refresh_ids(reg, ids);
+    let running: Vec<Str> = bj_running_ids(&reg, session_id);
+    return bj_cancel_ids(reg, session_id, running);
+}
+
+fn bj_cancel_any(reg: BjRegistry, id: Str) -> BjFindOutcome {
+    let ids: Vec<Str> = bj_all_ids(&reg);
+    reg = bj_refresh_ids(reg, ids);
+    let index: i64 = bj_job_index(&reg, id);
+    if index < 0 {
+        return BjFindOutcome { registry: reg, job: None };
+    };
+    let session_id: Str = reg.jobs[index as u64].session_id;
+    return bj_cancel(reg, session_id, id);
+}
+
+// --- blocking registry ---
+
+fn bj_register_blocking(reg: BjRegistry, session_id: Str, id: Str, type_: Str, title: Str) -> BjRegistry {
+    let entries: Vec<BjBlocking> = Vec::new();
+    entries.push(BjBlocking {
+        session_id: session_id,
+        id: id,
+        type_: type_,
+        title: title,
+        flag: false,
+        started_ms: reg.now_ms,
+    });
+    let i: u64 = 0;
+    while i < reg.blocking.len() {
+        if !str_equal(reg.blocking[i].id, id) { entries.push(reg.blocking[i]); };
+        i = i + 1;
+    }
+    reg.blocking = entries;
+    return reg;
+}
+
+fn bj_unregister_blocking(reg: BjRegistry, id: Str) -> BjRegistry {
+    let entries: Vec<BjBlocking> = Vec::new();
+    let i: u64 = 0;
+    while i < reg.blocking.len() {
+        if !str_equal(reg.blocking[i].id, id) { entries.push(reg.blocking[i]); };
+        i = i + 1;
+    }
+    reg.blocking = entries;
+    return reg;
+}
+
+fn bj_blocking_flag(reg: &BjRegistry, id: Str) -> Option<bool> {
+    let i: u64 = 0;
+    while i < reg.blocking.len() {
+        if str_equal(reg.blocking[i].id, id) { return Some(reg.blocking[i].flag); };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct BjPair {
+    first: Str,
+    second: Str,
+}
+
+struct BjBackgroundOutcome {
+    registry: BjRegistry,
+    backgrounded: Vec<BjPair>,
+}
+
+struct BjPartition {
+    mine: Vec<BjBlocking>,
+    rest: Vec<BjBlocking>,
+}
+
+fn bj_partition_blocking(reg: &BjRegistry, session_id: Str) -> BjPartition {
+    let mine: Vec<BjBlocking> = Vec::new();
+    let rest: Vec<BjBlocking> = Vec::new();
+    let i: u64 = 0;
+    while i < reg.blocking.len() {
+        if str_equal(reg.blocking[i].session_id, session_id) && !reg.blocking[i].flag {
+            let entry: BjBlocking = reg.blocking[i];
+            entry.flag = true;
+            mine.push(entry);
+        } else {
+            rest.push(reg.blocking[i]);
+        };
+        i = i + 1;
+    }
+    return BjPartition { mine: mine, rest: rest };
+}
+
+fn bj_join_blocking(rest: Vec<BjBlocking>, mine: Vec<BjBlocking>) -> Vec<BjBlocking> {
+    let entries: Vec<BjBlocking> = Vec::new();
+    let i: u64 = 0;
+    while i < rest.len() { entries.push(rest[i]); i = i + 1; }
+    let j: u64 = 0;
+    while j < mine.len() { entries.push(mine[j]); j = j + 1; }
+    return entries;
+}
+
+fn bj_pairs_of(mine: &Vec<BjBlocking>) -> Vec<BjPair> {
+    let backgrounded: Vec<BjPair> = Vec::new();
+    let i: u64 = mine.len();
+    while i > 0 {
+        i = i - 1;
+        let title: Str = mine[i].title;
+        if title.len == 0 { title = mine[i].id; };
+        backgrounded.push(BjPair { first: mine[i].type_, second: title });
+    }
+    return backgrounded;
+}
+
+fn bj_background_all(reg: BjRegistry, session_id: Str) -> BjBackgroundOutcome {
+    let partition: BjPartition = bj_partition_blocking(&reg, session_id);
+    let backgrounded: Vec<BjPair> = bj_pairs_of(&partition.mine);
+    reg.blocking = bj_join_blocking(partition.rest, partition.mine);
+    return BjBackgroundOutcome { registry: reg, backgrounded: backgrounded };
+}
+
+fn bj_background_synthetic_text(backgrounded: Vec<BjPair>) -> Str {
+    let out: Str = bj_lit("User requested that active blocking work be moved to the background.");
+    out = str_cat(out, bj_lit("\n\nBackgrounded work:"));
+    let i: u64 = 0;
+    while i < backgrounded.len() {
+        out = str_cat(out, bj_lit("\n- "));
+        out = str_cat(out, backgrounded[i].first);
+        out = str_cat(out, bj_lit(": "));
+        out = str_cat(out, backgrounded[i].second);
+        i = i + 1;
+    }
+    out = str_cat(out, bj_lit("\n\nThe backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation."));
+    return out;
+}
+
+fn bj_blocking_hint(reg: &BjRegistry, session_id: Str) -> Option<Str> {
+    let i: u64 = 0;
+    while i < reg.blocking.len() {
+        if str_equal(reg.blocking[i].session_id, session_id) && !reg.blocking[i].flag && reg.now_ms - reg.blocking[i].started_ms >= 3000 {
+            return Some(reg.blocking[i].id);
+        };
+        i = i + 1;
+    }
+    return None;
+}

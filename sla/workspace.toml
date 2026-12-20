@@ -67,6 +67,7 @@ members = [
     "debug_log",
     "shell_select",
     "ai_media_outcomes",
+    "background_jobs",
     "session_blob",
     "unicode_norm",
     "tool_wire",

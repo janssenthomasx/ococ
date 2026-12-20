@@ -1,0 +1,4 @@
+name = "background_jobs"
+deps = ["str_util"]
+entry = "src/background_jobs.sla"
+oracle = "lib/background_jobs.ml (+ lib/json.ml)"
