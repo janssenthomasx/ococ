@@ -1,0 +1,4 @@
+name = "prompt_attach"
+deps = ["str_util", "json", "message", "shared_cache"]
+entry = "src/prompt_attach.sla"
+oracle = "tests/prompt_attach_oracle.ml"

@@ -1,0 +1,2399 @@
+// Prompt_attach -- SLA port of lib/prompt_attach.ml (1079 lines):
+// prompt attachments + history persistence (local-attachment.ts,
+// attachment.ts, history.tsx mirrors).
+//
+// Representation / host-injection mapping (behavior identical for
+// the modeled surface; see sla/GAPS.md AD entries):
+//   - OCaml string -> Str (str_util). Lists -> Vec, order kept.
+//   - Tui_input types (mode/pasted/mention/file_chip/
+//     history_entry, max_history_entries=50) -> PaMode/PaPasted/
+//     PaMention/PaFileChip/PaHistoryEntry local mirrors (the
+//     tui_input module itself is not ported as a crate yet).
+//   - Tui_effects.base64 -> pa_base64 and Mime.base64_decode ->
+//     pa_base64_decode (verbatim algorithms; importing the whole
+//     tui_effects/mime crates would drag their full surfaces for
+//     one function each). Provider_bedrock.
+//     sha256_hex -> sha256_hex (shared_cache sha256_util face,
+//     same algorithm/output). Json.t -> JsonT (json crate:
+//     json_find/jsonm_parse/jsonm_to_string; parse errors drop
+//     to None exactly where prompt_attach matches Error _).
+//     Message.json -> Json (message crate).
+//   - Host effects are injected through PaHost: cwd (Sys.getcwd),
+//     a virtual filesystem (Unix.stat/open_in/open_out/rename/
+//     Sys.file_exists/readdir/remove/mkdir/utimes), PATH env
+//     (Sys.getenv), wall clock in whole seconds
+//     (Unix.gettimeofday; only 24h prune comparisons and utimes
+//     observe it), pid + Random.int result (temp naming), and
+//     scripted run_capture outcomes per argv (process spawn /
+//     select / kill). The differential oracle runs the real
+//     module against a real directory tree + real clipboard
+//     helper scripts and mirrors the same state into PaHost.
+//   - OCaml exceptions that escape prompt_attach (int_of_string
+//     Failure inside entry_of_json / parse_history /
+//     load_history) are modeled with a `raised` flag on the
+//     result structs instead of a trap.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../message/src/message.sla"
+@import "../../shared_cache/src/sha256_util.sla"
+
+// ---------- constants (lib/prompt_attach.ml:6-7) ----------
+
+fn pa_max_local_attachment_bytes() -> i64 { return 20971520; }
+fn pa_max_pasted_filepaths() -> i64 { return 32; }
+fn pa_max_history_entries() -> i64 { return 50; }
+
+// ---------- Tui_input type mirrors ----------
+
+enum PaMode {
+    PaNormal,
+    PaShell,
+}
+
+struct PaPasted {
+    text: Str,
+    label: Str,
+    start: i64,
+    stop: i64,
+}
+
+enum PaMentionKind {
+    PaMkFile,
+    PaMkAgent,
+    PaMkSkill,
+    PaMkReference,
+}
+
+struct PaMention {
+    kind: PaMentionKind,
+    name: Str,
+    start: i64,
+    stop: i64,
+    text: Str,
+}
+
+struct PaFileChip {
+    uri: Str,
+    name: Option<Str>,
+    path: Option<Str>,
+    label: Str,
+    start: i64,
+    stop: i64,
+}
+
+struct PaHistoryEntry {
+    text: Str,
+    mode: PaMode,
+    pasted: Vec<PaPasted>,
+    mentions: Vec<PaMention>,
+    files: Vec<PaFileChip>,
+}
+
+// attachment (lib/prompt_attach.ml:34-36)
+enum PaAttachment {
+    PaSvgText(Str, Str),
+    PaFileData(Str, Str, Str),
+}
+
+// clipboard_content (lib/prompt_attach.ml:357-358)
+enum PaClipboard {
+    PaImage(Str, Str),
+    PaText(Str),
+}
+
+// ---------- host model ----------
+
+// Virtual file: kind 0=regular 1=directory 2=other (Unix.S_REG /
+// S_DIR / rest). `size` is the stat size and may differ from
+// content.len (sparse/oversized files are modeled without
+// materializing bytes). readable/writable model open failures
+// (permissions); a missing entry models ENOENT.
+struct PaFsEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    size: i64,
+    mtime: i64,
+    readable: bool,
+    writable: bool,
+}
+
+// Scripted run_capture outcome for one exact argv (joined with
+// single spaces; argv elements in this module contain no spaces
+// except none at all). ok=false models spawn failure / nonzero
+// exit / timeout kill.
+struct PaClipCmd {
+    argv: Str,
+    ok: bool,
+    data: Str,
+}
+
+struct PaHost {
+    cwd: Str,
+    files: Vec<PaFsEntry>,
+    path_env: Str,
+    has_path_env: bool,
+    now: i64,
+    pid: i64,
+    rand: i64,
+    clip: Vec<PaClipCmd>,
+}
+
+fn pa_host_new(cwd: Str) -> PaHost {
+    return PaHost {
+        cwd: cwd,
+        files: Vec::new(),
+        path_env: str_empty(),
+        has_path_env: false,
+        now: 0,
+        pid: 0,
+        rand: 0,
+        clip: Vec::new(),
+    };
+}
+
+// ---------- small string helpers ----------
+
+fn pa_s(s: string) -> Str { return str_from_string(s); }
+
+fn pa_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn pa_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn pa_len(s: Str) -> i64 { return s.len as i64; }
+
+fn pa_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+fn pa_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pa_slice(s: Str, start: i64, stop: i64) -> Str {
+    return str_sub(s, start as u64, (stop - start) as u64);
+}
+
+fn pa_starts(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(pa_sub(s, 0, pa_len(prefix)), prefix);
+}
+
+fn pa_ends(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    return str_equal(pa_sub(s, pa_len(s) - pa_len(suffix), pa_len(suffix)), suffix);
+}
+
+fn pa_contains(hay: Str, needle: Str) -> bool {
+    let h: i64 = pa_len(hay);
+    let n: i64 = pa_len(needle);
+    if n == 0 { return true; };
+    let i: i64 = 0;
+    let found: bool = false;
+    while i + n <= h && !found {
+        if str_equal(pa_sub(hay, i, n), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pa_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        let c: i64 = pa_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pa_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn pa_i64_str(v: i64) -> Str {
+    if v == 0 { return pa_s("0"); };
+    let neg: bool = v < 0;
+    let n: u64 = 0;
+    if neg { n = (0 - v) as u64; } else { n = v as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.trim: strips ' ' \x0c \n \r \t at both ends.
+fn pa_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn pa_trim(s: Str) -> Str {
+    let n: i64 = pa_len(s);
+    let a: i64 = 0;
+    let b: i64 = n;
+    while a < n && pa_is_trim_byte(pa_byte(s, a)) { a = a + 1; };
+    while b > a && pa_is_trim_byte(pa_byte(s, b - 1)) { b = b - 1; };
+    return pa_slice(s, a, b);
+}
+
+// String.split_on_char
+fn pa_split_on_char(sep: i64, s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = pa_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if pa_byte(s, i) == sep {
+            out.push(pa_slice(s, start, i));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(pa_slice(s, start, n));
+    return out;
+}
+
+// String.rindex_opt
+fn pa_rindex(s: Str, c: i64) -> i64 {
+    let i: i64 = pa_len(s) - 1;
+    let found: i64 = -1;
+    while i >= 0 && found < 0 {
+        if pa_byte(s, i) == c { found = i; };
+        i = i - 1;
+    }
+    return found;
+}
+
+// String.index_opt
+fn pa_index(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < pa_len(s) && found < 0 {
+        if pa_byte(s, i) == c { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// OCaml int_of_string_opt (63-bit int): optional sign, decimal or
+// 0x/0o/0b (either case), underscores allowed after the first
+// digit. Decimal range-checks against [-2^62, 2^62-1];
+// non-decimal accumulates unsigned < 2^63, sign-extends from
+// bit 62, then applies the sign with 63-bit wrap (probed
+// against OCaml 4.14.1: 0x4000000000000000 -> -4611686018427387904,
+// -0o777777777777777777777 -> 1).
+fn pa_digit_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 122 { return c - 87; };
+    if c >= 65 && c <= 90 { return c - 55; };
+    return -1;
+}
+
+fn pa_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = pa_len(s);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if pa_byte(s, 0) == 45 { neg = true; i = 1; }
+    else if pa_byte(s, 0) == 43 { i = 1; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && pa_byte(s, i) == 48 {
+        let p: i64 = pa_lower_byte(pa_byte(s, i + 1));
+        if p == 120 { base = 16; i = i + 2; }
+        else if p == 111 { base = 8; i = i + 2; }
+        else if p == 98 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    // first char must be a digit in base
+    let first: i64 = pa_digit_value(pa_byte(s, i));
+    if first < 0 || first >= base { return None; };
+    let acc: u64 = 0;
+    let bad: bool = false;
+    while i < n && !bad {
+        let c: i64 = pa_byte(s, i);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = pa_digit_value(c);
+            if d < 0 || d >= base {
+                bad = true;
+            } else {
+                // overflow guard: acc*base+d must stay < 2^63
+                // (decimal limits are tighter, checked below)
+                let limit: u64 = 9223372036854775807;
+                if acc > (limit - (d as u64)) / (base as u64) {
+                    bad = true;
+                } else {
+                    acc = acc * (base as u64) + (d as u64);
+                    i = i + 1;
+                };
+            };
+        };
+    }
+    if bad { return None; };
+    if base == 10 {
+        if neg {
+            if acc > 4611686018427387904 { return None; };
+            return Some(0 - (acc as i64));
+        };
+        if acc > 4611686018427387903 { return None; };
+        return Some(acc as i64);
+    };
+    // non-decimal: sign-extend 63-bit, then apply sign with wrap
+    let signed: i64 = acc as i64;
+    if acc >= 4611686018427387904 {
+        signed = (acc as i64) - 9223372036854775807 - 1;
+    };
+    if neg {
+        let r: i64 = 0 - signed;
+        if r > 4611686018427387903 { r = r - 9223372036854775807 - 1; };
+        if r < 0 - 4611686018427387904 { r = r + 9223372036854775807 + 1; };
+        return Some(r);
+    };
+    return Some(signed);
+}
+
+// ---------- Filename (Unix) mirrors ----------
+
+fn pa_is_relative(path: Str) -> bool {
+    if path.len == 0 { return true; };
+    return pa_byte(path, 0) != 47;
+}
+
+// Filename.concat: dir="" -> file; dir ends '/' -> dir^file;
+// else dir^"/"^file (even when file is absolute: "a"//"/b").
+fn pa_concat(dir: Str, file: Str) -> Str {
+    if dir.len == 0 { return file; };
+    if pa_byte(dir, pa_len(dir) - 1) == 47 { return pa_cat(dir, file); };
+    return pa_cat3(dir, pa_s("/"), file);
+}
+
+// Filename.basename (Unix): strip trailing '/', take after last
+// '/'; "" -> ".", "/" -> "/".
+fn pa_basename(path: Str) -> Str {
+    let n: i64 = pa_len(path);
+    if n == 0 { return pa_s("."); };
+    let b: i64 = n;
+    while b > 0 && pa_byte(path, b - 1) == 47 { b = b - 1; };
+    if b == 0 { return pa_s("/"); };
+    let i: i64 = pa_rindex(pa_slice(path, 0, b), 47);
+    if i < 0 { return pa_slice(path, 0, b); };
+    return pa_slice(path, i + 1, b);
+}
+
+// Filename.dirname (Unix): "" -> ".", no '/' -> ".", "/x" -> "/".
+fn pa_dirname(path: Str) -> Str {
+    let n: i64 = pa_len(path);
+    if n == 0 { return pa_s("."); };
+    let b: i64 = n;
+    while b > 0 && pa_byte(path, b - 1) == 47 { b = b - 1; };
+    if b == 0 { return pa_s("/"); };
+    let i: i64 = pa_rindex(pa_slice(path, 0, b), 47);
+    if i < 0 { return pa_s("."); };
+    if i == 0 { return pa_s("/"); };
+    let e: i64 = i;
+    while e > 0 && pa_byte(path, e - 1) == 47 { e = e - 1; };
+    if e == 0 { return pa_s("/"); };
+    return pa_slice(path, 0, e);
+}
+
+// ---------- virtual filesystem host ops ----------
+
+// Relative paths resolve against the injected cwd, as the real
+// filesystem does; stored entry paths are absolute.
+fn pa_fs_resolve(host: &PaHost, path: Str) -> Str {
+    if pa_is_relative(path) { return pa_concat(host.cwd, path); };
+    return path;
+}
+
+fn pa_fs_index(host: &PaHost, path: Str) -> i64 {
+    let resolved: Str = pa_fs_resolve(host, path);
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(host.files) && found < 0 {
+        if host.files[i].kind >= 0 && str_equal(host.files[i].path, resolved) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// Sys.file_exists
+fn pa_file_exists(host: &PaHost, path: Str) -> bool {
+    return pa_fs_index(host, path) >= 0;
+}
+
+// Sys.remove: tombstone the entry (no Vec shrink in the subset;
+// every lookup/readdir skips kind < 0).
+fn pa_fs_remove_at(host: &PaHost, idx: i64) {
+    let e: PaFsEntry = host.files[idx];
+    host.files[idx] = PaFsEntry {
+        path: e.path, kind: 0 - 1, content: e.content,
+        size: e.size, mtime: e.mtime,
+        readable: e.readable, writable: e.writable,
+    };
+}
+
+// Create or replace a regular file with the given content
+// (open_out/write/close success path).
+fn pa_fs_write_file(host: &PaHost, path_in: Str, content: Str) {
+    let path: Str = pa_fs_resolve(host, path_in);
+    let idx: i64 = pa_fs_index(host, path);
+    let entry: PaFsEntry = PaFsEntry {
+        path: path, kind: 0, content: content,
+        size: pa_len(content), mtime: host.now,
+        readable: true, writable: true,
+    };
+    if idx >= 0 {
+        let old: PaFsEntry = host.files[idx];
+        host.files[idx] = PaFsEntry {
+            path: path, kind: 0, content: content,
+            size: pa_len(content), mtime: host.now,
+            readable: old.readable, writable: old.writable,
+        };
+    } else {
+        host.files.push(entry);
+    };
+}
+
+// Can open_out/open_out_bin create/truncate `path`? Existing
+// non-regular or non-writable entry fails; a new file needs its
+// parent directory to exist as a directory ("." parent counts as
+// the cwd, which exists).
+fn pa_fs_can_write(host: &PaHost, path: Str) -> bool {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        return host.files[idx].kind == 0 && host.files[idx].writable;
+    };
+    let parent: Str = pa_dirname(pa_fs_resolve(host, path));
+    if str_equal(parent, host.cwd) { return true; };
+    let pidx: i64 = pa_fs_index(host, parent);
+    return pidx >= 0 && host.files[pidx].kind == 1;
+}
+
+// Read a whole file the way open_in + really_input_string
+// (in_channel_length) does: None on any exception (missing,
+// directory, unreadable, short content vs stat size).
+fn pa_fs_read_whole(host: &PaHost, path: Str) -> Option<Str> {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx < 0 { return None; };
+    let e: PaFsEntry = host.files[idx];
+    if e.kind != 0 || !e.readable { return None; };
+    if pa_len(e.content) < e.size { return None; };
+    return Some(pa_sub(e.content, 0, e.size));
+}
+
+// Sys.readdir: entry names directly under `directory`; None
+// models the Sys_error raise (missing / not a directory).
+fn pa_fs_readdir(host: &PaHost, directory_in: Str) -> Option<Vec<Str>> {
+    let directory: Str = pa_fs_resolve(host, directory_in);
+    let idx: i64 = pa_fs_index(host, directory);
+    if idx < 0 || host.files[idx].kind != 1 { return None; };
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.files) {
+        let e: PaFsEntry = host.files[i];
+        if e.kind >= 0 && !str_equal(e.path, directory) && str_equal(pa_dirname(e.path), directory) {
+            names.push(pa_basename(e.path));
+        };
+        i = i + 1;
+    }
+    return Some(names);
+}
+
+// ---------- mime_of_path / base64 / read_bounded ----------
+
+fn pa_mime_of_path(path: Str) -> Option<Str> {
+    let ext: Str = pa_s("");
+    let i: i64 = pa_rindex(path, 46);
+    if i >= 0 {
+        ext = pa_lower(pa_slice(path, i, pa_len(path)));
+    };
+    if str_equal(ext, pa_s(".avif")) { return Some(pa_s("image/avif")); };
+    if str_equal(ext, pa_s(".gif")) { return Some(pa_s("image/gif")); };
+    if str_equal(ext, pa_s(".jpeg")) || str_equal(ext, pa_s(".jpg")) {
+        return Some(pa_s("image/jpeg"));
+    };
+    if str_equal(ext, pa_s(".m4v")) { return Some(pa_s("video/x-m4v")); };
+    if str_equal(ext, pa_s(".mov")) { return Some(pa_s("video/quicktime")); };
+    if str_equal(ext, pa_s(".mp4")) { return Some(pa_s("video/mp4")); };
+    if str_equal(ext, pa_s(".pdf")) { return Some(pa_s("application/pdf")); };
+    if str_equal(ext, pa_s(".png")) { return Some(pa_s("image/png")); };
+    if str_equal(ext, pa_s(".svg")) { return Some(pa_s("image/svg+xml")); };
+    if str_equal(ext, pa_s(".webp")) { return Some(pa_s("image/webp")); };
+    return None;
+}
+
+// Tui_effects.base64, verbatim algorithm.
+fn pa_base64(input: Str) -> Str {
+    let alphabet: Str = pa_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = pa_len(input);
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pa_byte(input, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pa_byte(input, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pa_byte(input, i + 2); };
+        out.push(pa_byte(alphabet, a >> 2) as u8);
+        out.push(pa_byte(alphabet, ((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n {
+            out.push(pa_byte(alphabet, ((b & 15) << 2) | (c >> 6)) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        if i + 2 < n {
+            out.push(pa_byte(alphabet, c & 63) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+// Mime.base64_decode, verbatim algorithm (value_of maps any
+// non-alphabet byte to 0; only full 4-char groups decode).
+fn pa_b64_value(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; };
+    if c >= 97 && c <= 122 { return c - 97 + 26; };
+    if c >= 48 && c <= 57 { return c - 48 + 52; };
+    if c == 43 { return 62; };
+    if c == 47 { return 63; };
+    return 0;
+}
+
+fn pa_base64_decode(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = pa_len(value);
+    let i: i64 = 0;
+    while i + 4 <= n {
+        let a: i64 = pa_b64_value(pa_byte(value, i));
+        let b: i64 = pa_b64_value(pa_byte(value, i + 1));
+        let c: i64 = pa_b64_value(pa_byte(value, i + 2));
+        let d: i64 = pa_b64_value(pa_byte(value, i + 3));
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if pa_byte(value, i + 2) != 61 {
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+        };
+        if pa_byte(value, i + 3) != 61 {
+            out.push((((c & 3) << 6) | d) as u8);
+        };
+        i = i + 4;
+    }
+    return str_from_vec(out);
+}
+
+// read_bounded: stat, regular + size bound, read exactly
+// st_size bytes; any exception -> None.
+fn pa_read_bounded(host: &PaHost, path: Str, max_bytes: i64) -> Option<Str> {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx < 0 { return None; };
+    let e: PaFsEntry = host.files[idx];
+    if e.kind != 0 || e.size > max_bytes { return None; };
+    if !e.readable { return None; };
+    if pa_len(e.content) < e.size { return None; };
+    let data: Str = pa_sub(e.content, 0, e.size);
+    if pa_len(data) > max_bytes { return None; };
+    return Some(data);
+}
+
+// file_url_of_path: absolutize against cwd, percent-encode
+// outside [a-zA-Z0-9/_-.~] as %02X.
+fn pa_hex_upper_digit(n: i64) -> i64 {
+    if n < 10 { return 48 + n; };
+    return 55 + n;
+}
+
+fn pa_file_url_of_path(host: &PaHost, path: Str) -> Str {
+    let absolute: Str = path;
+    if pa_is_relative(path) { absolute = pa_concat(host.cwd, path); };
+    let out: Vec<u8> = Vec::new();
+    let prefix: Str = pa_s("file://");
+    let j: i64 = 0;
+    while j < pa_len(prefix) {
+        out.push(pa_byte(prefix, j) as u8);
+        j = j + 1;
+    }
+    let i: i64 = 0;
+    while i < pa_len(absolute) {
+        let c: i64 = pa_byte(absolute, i);
+        let keep: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 47 || c == 45 || c == 95
+            || c == 46 || c == 126;
+        if keep {
+            out.push(c as u8);
+        } else {
+            out.push(37 as u8);
+            out.push(pa_hex_upper_digit(c >> 4) as u8);
+            out.push(pa_hex_upper_digit(c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pa_absolute_path(host: &PaHost, path: Str) -> Str {
+    if pa_is_relative(path) { return pa_concat(host.cwd, path); };
+    return path;
+}
+
+// read_local ?(video=false): video stays a file: path when
+// video=true; image/pdf read inline (svg as text).
+fn pa_read_local(host: &PaHost, video: bool, path: Str, max_bytes: i64) -> Option<PaAttachment> {
+    let mime_opt: Option<Str> = pa_mime_of_path(path);
+    let result: Option<PaAttachment> = None;
+    match mime_opt {
+        None => { result = None; },
+        Some(mime) => {
+            let is_video: bool = pa_starts(mime, pa_s("video/"));
+            let is_image: bool = pa_starts(mime, pa_s("image/"));
+            if video && is_video {
+                let idx: i64 = pa_fs_index(host, path);
+                if idx >= 0 {
+                    let e: PaFsEntry = host.files[idx];
+                    if e.kind == 0 && e.size <= max_bytes {
+                        result = Some(PaAttachment::PaFileData(
+                            pa_file_url_of_path(host, path),
+                            pa_basename(path),
+                            pa_absolute_path(host, path)));
+                    };
+                };
+            } else if !(is_image || str_equal(mime, pa_s("application/pdf"))) {
+                result = None;
+            } else if str_equal(mime, pa_s("image/svg+xml")) {
+                match pa_read_bounded(host, path, max_bytes) {
+                    Some(content) => {
+                        result = Some(PaAttachment::PaSvgText(content, pa_basename(path)));
+                    },
+                    None => { result = None; }
+                };
+            } else {
+                match pa_read_bounded(host, path, max_bytes) {
+                    Some(content) => {
+                        let uri: Str = pa_cat3(
+                            pa_cat3(pa_s("data:"), mime, pa_s(";base64,")),
+                            pa_base64(content), pa_s(""));
+                        result = Some(PaAttachment::PaFileData(
+                            uri, pa_basename(path), pa_absolute_path(host, path)));
+                    },
+                    None => { result = None; }
+                };
+            };
+        }
+    };
+    return result;
+}
+
+// ---------- normalize_filepath / parse_filepaths ----------
+
+fn pa_normalize_filepath(value: Str) -> Str {
+    let n: i64 = pa_len(value);
+    let a: i64 = 0;
+    let b: i64 = n;
+    while a < n && (pa_byte(value, a) == 39 || pa_byte(value, a) == 34) {
+        a = a + 1;
+    }
+    while b > a && (pa_byte(value, b - 1) == 39 || pa_byte(value, b - 1) == 34) {
+        b = b - 1;
+    }
+    let raw: Str = pa_slice(value, a, b);
+    if pa_starts(raw, pa_s("file://")) {
+        let rest: Str = pa_slice(raw, 7, pa_len(raw));
+        let path: Str = rest;
+        if pa_starts(rest, pa_s("localhost")) {
+            path = pa_slice(rest, 9, pa_len(rest));
+        };
+        let lower: Str = pa_lower(path);
+        if pa_contains(lower, pa_s("%2f")) || pa_contains(lower, pa_s("%5c")) {
+            return raw;
+        };
+        let out: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < pa_len(path) {
+            let decoded: bool = false;
+            if pa_byte(path, i) == 37 && i + 2 < pa_len(path) {
+                let hex: Str = pa_cat(pa_s("0x"), pa_sub(path, i + 1, 2));
+                match pa_int_of_string_opt(hex) {
+                    Some(c) => {
+                        out.push(c as u8);
+                        i = i + 3;
+                        decoded = true;
+                    },
+                    None => { decoded = false; }
+                };
+            };
+            if !decoded {
+                out.push(pa_byte(path, i) as u8);
+                i = i + 1;
+            };
+        }
+        return str_from_vec(out);
+    };
+    let rn: i64 = pa_len(raw);
+    let drive: bool = rn >= 3 && pa_byte(raw, 1) == 58
+        && (pa_byte(raw, 2) == 92 || pa_byte(raw, 2) == 47)
+        && ((pa_byte(raw, 0) >= 65 && pa_byte(raw, 0) <= 90)
+            || (pa_byte(raw, 0) >= 97 && pa_byte(raw, 0) <= 122));
+    if drive {
+        let out: Vec<u8> = Vec::new();
+        let prefix: Str = pa_s("/mnt/");
+        let j: i64 = 0;
+        while j < pa_len(prefix) {
+            out.push(pa_byte(prefix, j) as u8);
+            j = j + 1;
+        }
+        out.push(pa_lower_byte(pa_byte(raw, 0)) as u8);
+        out.push(47 as u8);
+        let i: i64 = 3;
+        while i < rn {
+            let c: i64 = pa_byte(raw, i);
+            if c == 92 { out.push(47 as u8); } else { out.push(c as u8); };
+            i = i + 1;
+        }
+        return str_from_vec(out);
+    };
+    let out2: Vec<u8> = Vec::new();
+    let k: i64 = 0;
+    while k < rn {
+        if pa_byte(raw, k) == 92 && k + 1 < rn {
+            out2.push(pa_byte(raw, k + 1) as u8);
+            k = k + 2;
+        } else {
+            out2.push(pa_byte(raw, k) as u8);
+            k = k + 1;
+        };
+    }
+    return str_from_vec(out2);
+}
+
+fn pa_char_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+// parse_filepaths: shell-ish split; >32 entries or an open quote
+// yields []. (The original builds the list reversed and revs at
+// the end; pushing in order is observably identical.)
+fn pa_parse_filepaths(value: Str) -> Vec<Str> {
+    let result: Vec<Str> = Vec::new();
+    let current: Str = pa_s("");
+    let quote: i64 = 0;
+    let ok: bool = true;
+    let n: i64 = pa_len(value);
+    let i: i64 = 0;
+    while i < n && ok {
+        let c: i64 = pa_byte(value, i);
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+                i = i + 1;
+            } else if c == 92 && quote == 34 && i + 1 < n {
+                current = pa_cat(current, pa_char_str(pa_byte(value, i + 1)));
+                i = i + 2;
+            } else {
+                current = pa_cat(current, pa_char_str(c));
+                i = i + 1;
+            };
+        } else if c == 39 || c == 34 {
+            quote = c;
+            i = i + 1;
+        } else if c == 92 && i + 1 < n {
+            current = pa_cat(current, pa_char_str(pa_byte(value, i + 1)));
+            i = i + 2;
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            if current.len > 0 {
+                result.push(pa_normalize_filepath(current));
+                current = pa_s("");
+            };
+            if len(result) > pa_max_pasted_filepaths() { ok = false; };
+            i = i + 1;
+        } else {
+            current = pa_cat(current, pa_char_str(c));
+            i = i + 1;
+        };
+    }
+    let empty: Vec<Str> = Vec::new();
+    if quote != 0 || !ok { return empty; };
+    if current.len > 0 {
+        result.push(pa_normalize_filepath(current));
+    };
+    if len(result) > pa_max_pasted_filepaths() { return empty; };
+    return result;
+}
+
+// ---------- resolve_pasted / oversized_video / label_for ----------
+
+fn pa_attachment_budget_size(host: &PaHost, att: PaAttachment) -> i64 {
+    let size: i64 = 0;
+    match att {
+        PaAttachment::PaSvgText(content, filename) => {
+            size = pa_len(content);
+        },
+        PaAttachment::PaFileData(uri, filename, path) => {
+            if pa_starts(uri, pa_s("file:")) {
+                let idx: i64 = pa_fs_index(host, path);
+                if idx >= 0 { size = host.files[idx].size; } else { size = 0; };
+            } else {
+                size = pa_len(uri) * 3 / 4;
+            };
+        }
+    };
+    return size;
+}
+
+// resolve_pasted ?(video=false)
+fn pa_resolve_pasted(host: &PaHost, video: bool, text: Str) -> Option<Vec<PaAttachment>> {
+    let pasted: Str = pa_trim(text);
+    let filepath: Str = pa_normalize_filepath(pasted);
+    if pa_starts(filepath, pa_s("http://")) || pa_starts(filepath, pa_s("https://")) {
+        return None;
+    };
+    let single: Option<PaAttachment> = pa_read_local(
+        host, video, filepath, pa_max_local_attachment_bytes());
+    let result: Option<Vec<PaAttachment>> = None;
+    let done: bool = false;
+    match single {
+        Some(att) => {
+            let one: Vec<PaAttachment> = Vec::new();
+            one.push(att);
+            result = Some(one);
+            done = true;
+        },
+        None => { done = false; }
+    };
+    if done { return result; };
+    let filepaths: Vec<Str> = pa_parse_filepaths(pasted);
+    if len(filepaths) <= 1 { return None; };
+    let remaining: i64 = pa_max_local_attachment_bytes();
+    let acc: Vec<PaAttachment> = Vec::new();
+    let i: i64 = 0;
+    let failed: bool = false;
+    while i < len(filepaths) && !failed {
+        match pa_read_local(host, video, filepaths[i], remaining) {
+            Some(att) => {
+                let size: i64 = pa_attachment_budget_size(host, att);
+                acc.push(att);
+                remaining = remaining - size;
+            },
+            None => { failed = true; }
+        };
+        i = i + 1;
+    }
+    if failed { return None; };
+    return Some(acc);
+}
+
+// oversized_video: first video whose cumulative size crosses
+// the budget, over [single] then parse_filepaths; every file
+// must have a mime and stat as regular.
+fn pa_oversized_check(host: &PaHost, files: &Vec<Str>) -> Option<Str> {
+    if len(files) == 0 { return None; };
+    let sizes: Vec<i64> = Vec::new();
+    let bad: bool = false;
+    let i: i64 = 0;
+    while i < len(files) {
+        let size: i64 = 0 - 1;
+        match pa_mime_of_path(files[i]) {
+            None => { bad = true; },
+            Some(mime) => {
+                let idx: i64 = pa_fs_index(host, files[i]);
+                if idx >= 0 && host.files[idx].kind == 0 {
+                    size = host.files[idx].size;
+                } else {
+                    bad = true;
+                };
+            }
+        };
+        sizes.push(size);
+        i = i + 1;
+    }
+    if bad { return None; };
+    let total: i64 = 0;
+    let found: Option<Str> = None;
+    let j: i64 = 0;
+    while j < len(files) {
+        total = total + sizes[j];
+        let is_video: bool = false;
+        match pa_mime_of_path(files[j]) {
+            Some(mime) => { is_video = pa_starts(mime, pa_s("video/")); },
+            None => { is_video = false; }
+        };
+        if total > pa_max_local_attachment_bytes() && is_video {
+            let already: bool = false;
+            match found {
+                Some(prev) => { already = true; },
+                None => { already = false; }
+            };
+            if !already { found = Some(files[j]); };
+        };
+        j = j + 1;
+    }
+    return found;
+}
+
+fn pa_oversized_video(host: &PaHost, text: Str) -> Option<Str> {
+    let pasted: Str = pa_trim(text);
+    let single: Vec<Str> = Vec::new();
+    single.push(pa_normalize_filepath(pasted));
+    let first: Option<Str> = pa_oversized_check(host, &single);
+    let result: Option<Str> = None;
+    let done: bool = false;
+    match first {
+        Some(f) => { result = Some(f); done = true; },
+        None => { done = false; }
+    };
+    if done { return result; };
+    let many: Vec<Str> = pa_parse_filepaths(pasted);
+    return pa_oversized_check(host, &many);
+}
+
+// label_for: [Image N]/[PDF N]/[Video N] past the highest
+// existing label of the same kind.
+fn pa_label_for(files: &Vec<PaFileChip>, uri: Str) -> Option<Str> {
+    let kind: Option<Str> = None;
+    if pa_starts(uri, pa_s("data:image/")) {
+        kind = Some(pa_s("Image"));
+    } else if pa_starts(uri, pa_s("data:application/pdf;")) {
+        kind = Some(pa_s("PDF"));
+    } else {
+        let lower: Str = pa_lower(uri);
+        let video_file: bool = pa_starts(lower, pa_s("file:"))
+            && (pa_ends(lower, pa_s(".mp4")) || pa_ends(lower, pa_s(".mov"))
+                || pa_ends(lower, pa_s(".m4v")));
+        if pa_starts(uri, pa_s("data:video/")) || video_file {
+            kind = Some(pa_s("Video"));
+        };
+    };
+    let result: Option<Str> = None;
+    match kind {
+        None => { result = None; },
+        Some(k) => {
+            let prefix: Str = pa_cat3(pa_s("["), k, pa_s(" "));
+            let highest: i64 = 0;
+            let i: i64 = 0;
+            while i < len(files) {
+                let label: Str = files[i].label;
+                if pa_len(label) > pa_len(prefix)
+                    && pa_starts(label, prefix)
+                    && pa_byte(label, pa_len(label) - 1) == 93 {
+                    let num: Str = pa_slice(
+                        label, pa_len(prefix), pa_len(label) - 1);
+                    match pa_int_of_string_opt(num) {
+                        Some(nv) => {
+                            if nv > highest { highest = nv; };
+                        },
+                        None => { }
+                    };
+                };
+                i = i + 1;
+            }
+            let next: i64 = highest + 1;
+            if highest == 4611686018427387903 {
+                next = 0 - 4611686018427387904;
+            };
+            result = Some(pa_cat3(
+                pa_cat3(pa_s("["), k, pa_s(" ")),
+                pa_i64_str(next), pa_s("]")));
+        }
+    };
+    return result;
+}
+
+// ---------- clipboard ----------
+
+// which: PATH lookup only (empty PATH element skipped, exactly
+// like the original; Sys.file_exists, executability unchecked).
+fn pa_which(host: &PaHost, name: Str) -> bool {
+    let path: Str = pa_s("");
+    if host.has_path_env { path = host.path_env; };
+    let dirs: Vec<Str> = pa_split_on_char(58, path);
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(dirs) && !found {
+        if dirs[i].len > 0 && pa_file_exists(host, pa_concat(dirs[i], name)) {
+            found = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// run_capture ?(timeout=2.0): scripted outcome per exact argv.
+// Empty argv raises in the original (argv.(0)) -> None; a
+// non-positive timeout expires before the first read -> None;
+// output past the 20MB cap is killed -> None.
+fn pa_run_capture(host: &PaHost, timeout: f64, argv: &Vec<Str>) -> Option<Str> {
+    if len(argv) == 0 { return None; };
+    if timeout <= 0.0 { return None; };
+    let key: Str = argv[0];
+    let i: i64 = 1;
+    while i < len(argv) {
+        key = pa_cat3(key, pa_s(" "), argv[i]);
+        i = i + 1;
+    }
+    // Last scripted entry for an argv wins, so a harness can
+    // re-script a tool between scenarios by appending.
+    let j: i64 = 0;
+    let result: Option<Str> = None;
+    while j < len(host.clip) {
+        if str_equal(host.clip[j].argv, key) {
+            result = None;
+            if host.clip[j].ok
+                && pa_len(host.clip[j].data) <= pa_max_local_attachment_bytes() {
+                result = Some(host.clip[j].data);
+            };
+        };
+        j = j + 1;
+    }
+    return result;
+}
+
+fn pa_image_mime_of_bytes(data: Str) -> Option<Str> {
+    let png: Vec<u8> = Vec::new();
+    png.push(137 as u8); png.push(80 as u8); png.push(78 as u8);
+    png.push(71 as u8); png.push(13 as u8); png.push(10 as u8);
+    png.push(26 as u8); png.push(10 as u8);
+    if pa_starts(data, str_from_vec(png)) { return Some(pa_s("image/png")); };
+    let jpg: Vec<u8> = Vec::new();
+    jpg.push(255 as u8); jpg.push(216 as u8); jpg.push(255 as u8);
+    if pa_starts(data, str_from_vec(jpg)) { return Some(pa_s("image/jpeg")); };
+    if pa_starts(data, pa_s("GIF8")) { return Some(pa_s("image/gif")); };
+    if pa_starts(data, pa_s("RIFF")) && pa_len(data) >= 12
+        && str_equal(pa_sub(data, 8, 4), pa_s("WEBP")) {
+        return Some(pa_s("image/webp"));
+    };
+    return None;
+}
+
+fn pa_argv1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a));
+    return v;
+}
+
+fn pa_argv2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a)); v.push(pa_s(b));
+    return v;
+}
+
+fn pa_argv3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a)); v.push(pa_s(b)); v.push(pa_s(c));
+    return v;
+}
+
+fn pa_argv5(a: string, b: string, c: string, d: string, e: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a)); v.push(pa_s(b)); v.push(pa_s(c));
+    v.push(pa_s(d)); v.push(pa_s(e));
+    return v;
+}
+
+// read_clipboard: image commands first (wl-paste/xclip/xsel/
+// pngpaste), then text (wl-paste/xclip/xsel/pbpaste). The WSL
+// powershell path in the comment is not in the code.
+fn pa_try_clip_image(host: &PaHost, name: Str, argv: &Vec<Str>) -> Option<PaClipboard> {
+    if !pa_which(host, name) { return None; };
+    let result: Option<PaClipboard> = None;
+    match pa_run_capture(host, 2.0, argv) {
+        Some(data) => {
+            match pa_image_mime_of_bytes(data) {
+                Some(mime) => {
+                    result = Some(PaClipboard::PaImage(mime, pa_base64(data)));
+                },
+                None => { result = None; }
+            };
+        },
+        None => { result = None; }
+    };
+    return result;
+}
+
+fn pa_try_clip_text(host: &PaHost, name: Str, argv: &Vec<Str>) -> Option<PaClipboard> {
+    if !pa_which(host, name) { return None; };
+    let result: Option<PaClipboard> = None;
+    match pa_run_capture(host, 2.0, argv) {
+        Some(data) => {
+            if data.len > 0 { result = Some(PaClipboard::PaText(data)); };
+        },
+        None => { result = None; }
+    };
+    return result;
+}
+
+fn pa_read_clipboard(host: &PaHost) -> Option<PaClipboard> {
+    let a1: Vec<Str> = pa_argv3("wl-paste", "--type", "image/png");
+    let r1: Option<PaClipboard> = pa_try_clip_image(host, pa_s("wl-paste"), &a1);
+    let found: bool = false;
+    let result: Option<PaClipboard> = None;
+    match r1 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let r2: Option<PaClipboard> = pa_try_clip_image_xclip(host);
+    match r2 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let a3: Vec<Str> = pa_argv3("xsel", "--clipboard", "--output");
+    let r3: Option<PaClipboard> = pa_try_clip_image(host, pa_s("xsel"), &a3);
+    match r3 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let a4: Vec<Str> = pa_argv2("pngpaste", "-");
+    let r4: Option<PaClipboard> = pa_try_clip_image(host, pa_s("pngpaste"), &a4);
+    match r4 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let t1: Vec<Str> = pa_argv2("wl-paste", "--no-newline");
+    let s1: Option<PaClipboard> = pa_try_clip_text(host, pa_s("wl-paste"), &t1);
+    match s1 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let s2: Option<PaClipboard> = pa_try_clip_text_xclip(host);
+    match s2 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let s3: Option<PaClipboard> = pa_try_clip_text(host, pa_s("xsel"), &a3);
+    match s3 {
+        Some(v) => { result = Some(v); found = true; },
+        None => { found = false; }
+    };
+    if found { return result; };
+    let t4: Vec<Str> = pa_argv1("pbpaste");
+    return pa_try_clip_text(host, pa_s("pbpaste"), &t4);
+}
+
+fn pa_argv6(a: string, b: string, c: string, d: string, e: string, f: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a)); v.push(pa_s(b)); v.push(pa_s(c));
+    v.push(pa_s(d)); v.push(pa_s(e)); v.push(pa_s(f));
+    return v;
+}
+
+fn pa_try_clip_image_xclip(host: &PaHost) -> Option<PaClipboard> {
+    let argv: Vec<Str> = pa_argv6(
+        "xclip", "-selection", "clipboard", "-t", "image/png", "-o");
+    return pa_try_clip_image(host, pa_s("xclip"), &argv);
+}
+
+fn pa_try_clip_text_xclip(host: &PaHost) -> Option<PaClipboard> {
+    let argv: Vec<Str> = pa_argv4("xclip", "-selection", "clipboard", "-o");
+    return pa_try_clip_text(host, pa_s("xclip"), &argv);
+}
+
+fn pa_argv4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pa_s(a)); v.push(pa_s(b)); v.push(pa_s(c)); v.push(pa_s(d));
+    return v;
+}
+
+// ---------- prompt-media ----------
+
+fn pa_history_path(state_dir: Str) -> Str {
+    return pa_concat(state_dir, pa_s("prompt-history.jsonl"));
+}
+
+fn pa_prompt_media_directory(state_dir: Str) -> Str {
+    return pa_concat(state_dir, pa_s("prompt-media"));
+}
+
+// kept_extension: known mime -> its extension (first match in
+// [.avif .gif .jpeg .jpg .m4v .mov .mp4 .pdf .png .svg .webp],
+// so image/jpeg -> .jpeg), else "." + subtype word chars.
+fn pa_kept_extension(mime_in: Str) -> Str {
+    let mime: Str = pa_lower(mime_in);
+    let exts: Vec<Str> = Vec::new();
+    exts.push(pa_s(".avif")); exts.push(pa_s(".gif"));
+    exts.push(pa_s(".jpeg")); exts.push(pa_s(".jpg"));
+    exts.push(pa_s(".m4v")); exts.push(pa_s(".mov"));
+    exts.push(pa_s(".mp4")); exts.push(pa_s(".pdf"));
+    exts.push(pa_s(".png")); exts.push(pa_s(".svg"));
+    exts.push(pa_s(".webp"));
+    let i: i64 = 0;
+    let found: Option<Str> = None;
+    while i < len(exts) {
+        let hit: bool = false;
+        match pa_mime_of_path(pa_cat(pa_s("x"), exts[i])) {
+            Some(m) => { hit = str_equal(m, mime); },
+            None => { hit = false; }
+        };
+        let already: bool = false;
+        match found {
+            Some(prev) => { already = true; },
+            None => { already = false; }
+        };
+        if hit && !already { found = Some(exts[i]); };
+        i = i + 1;
+    }
+    let result: Str = pa_s("");
+    let done: bool = false;
+    match found {
+        Some(ext) => { result = ext; done = true; },
+        None => { done = false; }
+    };
+    if done { return result; };
+    let subtype: Str = mime;
+    let slash: i64 = pa_index(mime, 47);
+    if slash >= 0 {
+        subtype = pa_slice(mime, slash + 1, pa_len(mime));
+    };
+    let out: Vec<u8> = Vec::new();
+    out.push(46 as u8);
+    let j: i64 = 0;
+    while j < pa_len(subtype) {
+        let c: i64 = pa_byte(subtype, j);
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95 || c == 43 || c == 45 {
+            out.push(c as u8);
+        };
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pa_touch(host: &PaHost, path: Str) {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        let e: PaFsEntry = host.files[idx];
+        host.files[idx] = PaFsEntry {
+            path: e.path, kind: e.kind, content: e.content,
+            size: e.size, mtime: host.now,
+            readable: e.readable, writable: e.writable,
+        };
+    };
+}
+
+// write_kept_media: content-named by sha256 of the decoded
+// bytes; existing file is touched; otherwise temp+rename, any
+// failure removes the temp and yields None.
+fn pa_write_kept_media(host: &PaHost, directory: Str, mime: Str, data: Str) -> Option<Str> {
+    let bytes: Str = pa_base64_decode(data);
+    let file: Str = pa_concat(
+        directory, pa_cat(sha256_hex(bytes), pa_kept_extension(mime)));
+    if pa_file_exists(host, file) {
+        pa_touch(host, file);
+        return Some(file);
+    };
+    let temporary: Str = pa_cat3(
+        pa_cat3(file, pa_s("."), pa_i64_str(host.pid)),
+        pa_cat3(pa_s("."), pa_i64_str(host.rand), pa_s(".tmp")),
+        pa_s(""));
+    // mkdir directory (error ignored)
+    if !pa_file_exists(host, directory) {
+        let parent: Str = pa_dirname(pa_fs_resolve(host, directory));
+        let parent_ok: bool = str_equal(parent, host.cwd);
+        if !parent_ok {
+            let pidx: i64 = pa_fs_index(host, parent);
+            parent_ok = pidx >= 0 && host.files[pidx].kind == 1;
+        };
+        if parent_ok {
+            host.files.push(PaFsEntry {
+                path: pa_fs_resolve(host, directory), kind: 1, content: pa_s(""),
+                size: 0, mtime: host.now,
+                readable: true, writable: true,
+            });
+        };
+    };
+    if !pa_fs_can_write(host, temporary) {
+        let tidx: i64 = pa_fs_index(host, temporary);
+        if tidx >= 0 { pa_fs_remove_at(host, tidx); };
+        return None;
+    };
+    pa_fs_write_file(host, temporary, bytes);
+    // rename temporary -> file (file known absent; a directory
+    // at `file` was handled by the exists check above)
+    let tidx2: i64 = pa_fs_index(host, temporary);
+    if tidx2 < 0 { return None; };
+    let te: PaFsEntry = host.files[tidx2];
+    pa_fs_remove_at(host, tidx2);
+    host.files.push(PaFsEntry {
+        path: pa_fs_resolve(host, file), kind: 0, content: te.content,
+        size: te.size, mtime: host.now,
+        readable: true, writable: true,
+    });
+    return Some(file);
+}
+
+// data_media_uri: ^data:((?:video|image)/[^;,]+);base64,
+// modeled exactly as the code does it (first ';', mime prefix
+// check, ";base64," rest prefix).
+fn pa_data_media_uri(uri: Str) -> Option<PaClipCmd> {
+    // PaClipCmd reused as a (mime, data) pair carrier: argv=mime,
+    // data=data, ok=true.
+    if !pa_starts(uri, pa_s("data:")) { return None; };
+    let semi: i64 = pa_index(uri, 59);
+    if semi < 0 { return None; };
+    let mime: Str = pa_slice(uri, 5, semi);
+    let rest: Str = pa_slice(uri, semi, pa_len(uri));
+    let media: bool = pa_starts(mime, pa_s("video/"))
+        || pa_starts(mime, pa_s("image/"));
+    if media && pa_starts(rest, pa_s(";base64,")) {
+        return Some(PaClipCmd {
+            argv: mime, ok: true,
+            data: pa_slice(rest, 8, pa_len(rest)),
+        });
+    };
+    return None;
+}
+
+fn pa_persistable_entry(host: &PaHost, state_dir: Str, entry: PaHistoryEntry) -> PaHistoryEntry {
+    let directory: Str = pa_prompt_media_directory(state_dir);
+    let files: Vec<PaFileChip> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entry.files) {
+        let f: PaFileChip = entry.files[i];
+        let out_chip: PaFileChip = f;
+        match pa_data_media_uri(f.uri) {
+            None => { out_chip = f; },
+            Some(pair) => {
+                let gone: bool = false;
+                match f.path {
+                    Some(path) => {
+                        gone = str_equal(pa_dirname(path), directory)
+                            && !pa_file_exists(host, path);
+                    },
+                    None => { gone = false; }
+                };
+                let local: Option<Str> = None;
+                if gone {
+                    local = pa_write_kept_media(host, directory, pair.argv, pair.data);
+                } else {
+                    match f.path {
+                        Some(path) => { local = Some(path); },
+                        None => {
+                            local = pa_write_kept_media(
+                                host, directory, pair.argv, pair.data);
+                        }
+                    };
+                };
+                match local {
+                    Some(path) => {
+                        out_chip = PaFileChip {
+                            uri: pa_file_url_of_path(host, path),
+                            name: f.name, path: Some(path),
+                            label: f.label, start: f.start, stop: f.stop,
+                        };
+                    },
+                    None => { out_chip = f; }
+                };
+            }
+        };
+        files.push(out_chip);
+        i = i + 1;
+    }
+    return PaHistoryEntry {
+        text: entry.text, mode: entry.mode, pasted: entry.pasted,
+        mentions: entry.mentions, files: files,
+    };
+}
+
+// prune_prompt_media: delete unreferenced kept media at least
+// 24h old; nothing deleted when a history/stash file exists but
+// cannot be read (missing counts as empty).
+// Returns (raised, data): a short read raises End_of_file,
+// which prune's Sys_error handler does not catch.
+fn pa_prune_read(host: &PaHost, state_dir: Str, name: Str) -> PaClipCmd {
+    let path: Str = pa_concat(state_dir, name);
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        let e: PaFsEntry = host.files[idx];
+        if e.kind == 0 && e.readable && pa_len(e.content) < e.size {
+            return PaClipCmd { argv: pa_s("raised"), ok: false, data: pa_s("") };
+        };
+    };
+    let data: Option<Str> = pa_fs_read_whole(host, path);
+    let result: PaClipCmd = PaClipCmd {
+        argv: pa_s("none"), ok: false, data: pa_s("") };
+    match data {
+        Some(d) => {
+            result = PaClipCmd { argv: pa_s("some"), ok: true, data: d };
+        },
+        None => {
+            if pa_file_exists(host, path) {
+                result = PaClipCmd {
+                    argv: pa_s("none"), ok: false, data: pa_s("") };
+            } else {
+                result = PaClipCmd {
+                    argv: pa_s("some"), ok: true, data: pa_s("") };
+            };
+        }
+    };
+    return result;
+}
+
+fn pa_prune_prompt_media(host: &PaHost, state_dir: Str) -> bool {
+    let directory: Str = pa_prompt_media_directory(state_dir);
+    let names_opt: Option<Vec<Str>> = pa_fs_readdir(host, directory);
+    let names: Vec<Str> = Vec::new();
+    match names_opt {
+        Some(ns) => {
+            let k: i64 = 0;
+            while k < len(ns) { names.push(ns[k]); k = k + 1; }
+        },
+        None => { }
+    };
+    if len(names) == 0 { return false; };
+    let history: PaClipCmd = pa_prune_read(host, state_dir, pa_s("prompt-history.jsonl"));
+    if str_equal(history.argv, pa_s("raised")) { return true; };
+    let stash: PaClipCmd = pa_prune_read(host, state_dir, pa_s("prompt-stash.jsonl"));
+    if str_equal(stash.argv, pa_s("raised")) { return true; };
+    if !history.ok || !stash.ok { return false; };
+    let htext: Str = history.data;
+    let stext: Str = stash.data;
+    let i: i64 = 0;
+    while i < len(names) {
+        let name: Str = names[i];
+        if !pa_contains(htext, name) && !pa_contains(stext, name) {
+            let file: Str = pa_concat(directory, name);
+            let idx: i64 = pa_fs_index(host, file);
+            if idx >= 0 {
+                let e: PaFsEntry = host.files[idx];
+                if e.kind == 0 && host.now - e.mtime >= 86400 {
+                    pa_fs_remove_at(host, idx);
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- history entry JSON ----------
+
+fn pa_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: pa_s(key), value: value };
+}
+
+fn pa_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+
+fn pa_jnum(v: i64) -> JsonT { return JsonT::JNumber(pa_i64_str(v)); }
+
+fn pa_range_push_start(fields: &Vec<JsonTField>, start: i64) {
+    fields.push(pa_jfield("start", pa_jnum(start)));
+}
+fn pa_range_push_end(fields: &Vec<JsonTField>, stop: i64) {
+    fields.push(pa_jfield("end", pa_jnum(stop)));
+}
+fn pa_range_push_text(fields: &Vec<JsonTField>, text: Str) {
+    fields.push(pa_jfield("text", pa_jstr(text)));
+}
+fn pa_mention_range_json(start: i64, stop: i64, text: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pa_range_push_start(&fields, start);
+    pa_range_push_end(&fields, stop);
+    pa_range_push_text(&fields, text);
+    return JsonT::JObject(fields);
+}
+
+fn pa_kind_is(kind: PaMentionKind, want: i64) -> bool {
+    // want: 0 File 1 Agent 2 Skill 3 Reference
+    let got: i64 = 0;
+    match kind {
+        PaMentionKind::PaMkFile => { got = 0; },
+        PaMentionKind::PaMkAgent => { got = 1; },
+        PaMentionKind::PaMkSkill => { got = 2; },
+        PaMentionKind::PaMkReference => { got = 3; }
+    };
+    return got == want;
+}
+
+fn pa_pasted_item(p: PaPasted) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(pa_jfield("text", pa_jstr(p.text)));
+    fields.push(pa_jfield("source",
+        pa_mention_range_json(p.start, p.stop, p.label)));
+    return JsonT::JObject(fields);
+}
+
+fn pa_pasted_items(pasted: &Vec<PaPasted>) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pasted) {
+        items.push(pa_pasted_item(pasted[i]));
+        i = i + 1;
+    }
+    return items;
+}
+
+fn pa_agent_item(m: PaMention) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(pa_jfield("name", pa_jstr(m.name)));
+    fields.push(pa_jfield("mention",
+        pa_mention_range_json(m.start, m.stop, m.text)));
+    return JsonT::JObject(fields);
+}
+
+fn pa_skill_item(m: PaMention) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(pa_jfield("id", pa_jstr(m.name)));
+    fields.push(pa_jfield("mention",
+        pa_mention_range_json(m.start, m.stop, m.text)));
+    return JsonT::JObject(fields);
+}
+
+fn pa_mention_file_item(host: &PaHost, m: PaMention) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(pa_jfield("uri",
+        pa_jstr(pa_file_url_of_path(host, m.name))));
+    fields.push(pa_jfield("mention",
+        pa_mention_range_json(m.start, m.stop, m.text)));
+    fields.push(pa_jfield("name", pa_jstr(m.name)));
+    return JsonT::JObject(fields);
+}
+
+fn pa_chip_item_base(chip: PaFileChip, fields: &Vec<JsonTField>) {
+    fields.push(pa_jfield("uri", pa_jstr(chip.uri)));
+    fields.push(pa_jfield("mention",
+        pa_mention_range_json(chip.start, chip.stop, chip.label)));
+}
+
+fn pa_chip_item_opts(chip: PaFileChip, fields: &Vec<JsonTField>) {
+    match chip.name {
+        Some(name) => { fields.push(pa_jfield("name", pa_jstr(name))); },
+        None => { }
+    };
+    match chip.path {
+        Some(path) => { fields.push(pa_jfield("path", pa_jstr(path))); },
+        None => { }
+    };
+}
+
+fn pa_chip_item(chip: PaFileChip) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pa_chip_item_base(chip, &fields);
+    pa_chip_item_opts(chip, &fields);
+    return JsonT::JObject(fields);
+}
+
+fn pa_entry_agents_items(mentions: &Vec<PaMention>) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mentions) {
+        if pa_kind_is(mentions[i].kind, 1) {
+            items.push(pa_agent_item(mentions[i]));
+        };
+        i = i + 1;
+    }
+    return items;
+}
+
+fn pa_entry_skills_items(mentions: &Vec<PaMention>) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mentions) {
+        if pa_kind_is(mentions[i].kind, 2) {
+            items.push(pa_skill_item(mentions[i]));
+        };
+        i = i + 1;
+    }
+    return items;
+}
+
+fn pa_entry_files_items(host: &PaHost, entry: PaHistoryEntry) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entry.mentions) {
+        let m: PaMention = entry.mentions[i];
+        if pa_kind_is(m.kind, 0) || pa_kind_is(m.kind, 3) {
+            items.push(pa_mention_file_item(host, m));
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(entry.files) {
+        items.push(pa_chip_item(entry.files[j]));
+        j = j + 1;
+    }
+    return items;
+}
+
+fn pa_top_push_files(host: &PaHost, entry: PaHistoryEntry,
+                     top: &Vec<JsonTField>) {
+    let files: Vec<JsonT> = pa_entry_files_items(host, entry);
+    if len(files) > 0 {
+        top.push(pa_jfield("files", JsonT::JArray(files)));
+    };
+}
+fn pa_top_push_agents(entry: PaHistoryEntry, top: &Vec<JsonTField>) {
+    let agents: Vec<JsonT> = pa_entry_agents_items(&entry.mentions);
+    if len(agents) > 0 {
+        top.push(pa_jfield("agents", JsonT::JArray(agents)));
+    };
+}
+fn pa_top_push_skills(entry: PaHistoryEntry, top: &Vec<JsonTField>) {
+    let skills: Vec<JsonT> = pa_entry_skills_items(&entry.mentions);
+    if len(skills) > 0 {
+        top.push(pa_jfield("skills", JsonT::JArray(skills)));
+    };
+}
+fn pa_top_push_mode(entry: PaHistoryEntry, top: &Vec<JsonTField>) {
+    let is_shell: bool = false;
+    match entry.mode {
+        PaMode::PaShell => { is_shell = true; },
+        PaMode::PaNormal => { is_shell = false; }
+    };
+    if is_shell {
+        top.push(pa_jfield("mode", pa_jstr(pa_s("shell"))));
+    };
+}
+fn pa_entry_top_fields(host: &PaHost, entry: PaHistoryEntry,
+                       top: &Vec<JsonTField>) {
+    pa_top_push_files(host, entry, top);
+    pa_top_push_agents(entry, top);
+    pa_top_push_skills(entry, top);
+    pa_top_push_mode(entry, top);
+}
+
+fn pa_entry_to_json(host: &PaHost, entry: PaHistoryEntry) -> JsonT {
+    let top: Vec<JsonTField> = Vec::new();
+    top.push(pa_jfield("text", pa_jstr(entry.text)));
+    top.push(pa_jfield("pasted",
+        JsonT::JArray(pa_pasted_items(&entry.pasted))));
+    pa_entry_top_fields(host, entry, &top);
+    return JsonT::JObject(top);
+}
+
+// entry_of_json result: state 0=None 1=Some 2=raised
+// (int_of_string Failure escapes the original).
+struct PaEntryResult {
+    state: i64,
+    entry: PaHistoryEntry,
+}
+
+fn pa_dummy_entry() -> PaHistoryEntry {
+    return PaHistoryEntry {
+        text: pa_s(""), mode: PaMode::PaNormal,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+}
+
+// Json.find + String/Number/Array projections. JsonT values are
+// cloned by json_find, as in the json crate face.
+fn pa_json_string_field(key: string, j: &JsonT) -> Option<Str> {
+    let result: Option<Str> = None;
+    match json_find(pa_s(key), j) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { result = Some(s); },
+                _ => { result = None; }
+            };
+        },
+        None => { result = None; }
+    };
+    return result;
+}
+
+fn pa_json_number_field(key: string, j: &JsonT) -> Option<Str> {
+    let result: Option<Str> = None;
+    match json_find(pa_s(key), j) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(s) => { result = Some(s); },
+                _ => { result = None; }
+            };
+        },
+        None => { result = None; }
+    };
+    return result;
+}
+
+fn pa_json_array_field(key: string, j: &JsonT) -> Option<Vec<JsonT>> {
+    let result: Option<Vec<JsonT>> = None;
+    match json_find(pa_s(key), j) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { result = Some(items); },
+                _ => { result = None; }
+            };
+        },
+        None => { result = None; }
+    };
+    return result;
+}
+
+// mention_of: Some (start, stop, text) via a carrier struct;
+// state in `ok`, raised flagged by argv="raised".
+fn pa_mention_of(item: &JsonT) -> PaMention {
+    let dummy: PaMention = PaMention {
+        kind: PaMentionKind::PaMkFile, name: pa_s(""),
+        start: 0, stop: 0, text: pa_s(""),
+    };
+    let result: PaMention = dummy;
+    match json_find(pa_s("mention"), item) {
+        Some(mention) => {
+            let start_s: Option<Str> = pa_json_number_field("start", &mention);
+            let stop_s: Option<Str> = pa_json_number_field("end", &mention);
+            let text_s: Option<Str> = pa_json_string_field("text", &mention);
+            let have: bool = false;
+            let sv: Str = pa_s("");
+            let ev: Str = pa_s("");
+            let tv: Str = pa_s("");
+            match start_s {
+                Some(a) => {
+                    sv = a;
+                    match stop_s {
+                        Some(b) => {
+                            ev = b;
+                            match text_s {
+                                Some(c) => { tv = c; have = true; },
+                                None => { have = false; }
+                            };
+                        },
+                        None => { have = false; }
+                    };
+                },
+                None => { have = false; }
+            };
+            if have {
+                let start_v: i64 = 0;
+                let stop_v: i64 = 0;
+                let raised: bool = false;
+                match pa_int_of_string_opt(sv) {
+                    Some(nv) => { start_v = nv; },
+                    None => { raised = true; }
+                };
+                match pa_int_of_string_opt(ev) {
+                    Some(nv) => { stop_v = nv; },
+                    None => { raised = true; }
+                };
+                if raised {
+                    result = PaMention {
+                        kind: PaMentionKind::PaMkFile, name: pa_s("raised"),
+                        start: 0, stop: 0, text: pa_s(""),
+                    };
+                } else {
+                    result = PaMention {
+                        kind: PaMentionKind::PaMkFile, name: pa_s("some"),
+                        start: start_v, stop: stop_v, text: tv,
+                    };
+                };
+            };
+        },
+        None => { result = dummy; }
+    };
+    return result;
+}
+
+fn pa_named_mentions(
+    json: &JsonT, key: string, id_key: string, kind: PaMentionKind,
+    out: &Vec<PaMention>) -> bool {
+    // returns raised
+    let raised: bool = false;
+    match pa_json_array_field(key, json) {
+        Some(items) => {
+            let i: i64 = 0;
+            while i < len(items) && !raised {
+                let name_opt: Option<Str> = pa_json_string_field(id_key, &items[i]);
+                let mo: PaMention = pa_mention_of(&items[i]);
+                if str_equal(mo.name, pa_s("raised")) {
+                    // mention_of is only evaluated when the id
+                    // matches in the original tuple match; both
+                    // sides are evaluated before matching, so a
+                    // bad number raises even without an id.
+                    raised = true;
+                } else if str_equal(mo.name, pa_s("some")) {
+                    match name_opt {
+                        Some(name) => {
+                            out.push(PaMention {
+                                kind: kind, name: name,
+                                start: mo.start, stop: mo.stop, text: mo.text,
+                            });
+                        },
+                        None => { }
+                    };
+                };
+                i = i + 1;
+            }
+        },
+        None => { }
+    };
+    return raised;
+}
+
+struct PaPastedResult {
+    raised: bool,
+    pasted: Vec<PaPasted>,
+}
+
+fn pa_pasted_of_items(pasted_items: &Vec<JsonT>) -> PaPastedResult {
+    let raised: bool = false;
+    let pasted: Vec<PaPasted> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pasted_items) && !raised {
+        let item: JsonT = pasted_items[i];
+        let ptext: Option<Str> = pa_json_string_field("text", &item);
+        let source: Option<JsonT> = json_find(pa_s("source"), &item);
+        let have_p: bool = false;
+        let pt: Str = pa_s("");
+        let src: JsonT = JsonT::JNull;
+        match ptext {
+            Some(t) => {
+                pt = t;
+                match source {
+                    Some(sv) => { src = sv; have_p = true; },
+                    None => { have_p = false; }
+                };
+            },
+            None => { have_p = false; }
+        };
+        if have_p {
+            if pa_pasted_push(&src, pt, &pasted) { raised = true; };
+        };
+        i = i + 1;
+    }
+    return PaPastedResult { raised: raised, pasted: pasted };
+}
+
+// Returns raised.
+fn pa_pasted_push(src: &JsonT, pt: Str, pasted: &Vec<PaPasted>) -> bool {
+    let start_s: Option<Str> = pa_json_number_field("start", src);
+    let stop_s: Option<Str> = pa_json_number_field("end", src);
+    let label_s: Option<Str> = pa_json_string_field("text", src);
+    let have_q: bool = false;
+    let sv2: Str = pa_s("");
+    let ev2: Str = pa_s("");
+    let lv2: Str = pa_s("");
+    match start_s {
+        Some(a) => {
+            sv2 = a;
+            match stop_s {
+                Some(b) => {
+                    ev2 = b;
+                    match label_s {
+                        Some(c) => { lv2 = c; have_q = true; },
+                        None => { have_q = false; }
+                    };
+                },
+                None => { have_q = false; }
+            };
+        },
+        None => { have_q = false; }
+    };
+    if !have_q { return false; };
+    let raised: bool = false;
+    let start_v: i64 = 0;
+    let stop_v: i64 = 0;
+    match pa_int_of_string_opt(sv2) {
+        Some(nv) => { start_v = nv; },
+        None => { raised = true; }
+    };
+    match pa_int_of_string_opt(ev2) {
+        Some(nv) => { stop_v = nv; },
+        None => { raised = true; }
+    };
+    if !raised {
+        pasted.push(PaPasted {
+            text: pt, label: lv2, start: start_v, stop: stop_v,
+        });
+    };
+    return raised;
+}
+
+struct PaChipsResult {
+    raised: bool,
+    files: Vec<PaFileChip>,
+}
+
+fn pa_chip_of_item(item: &JsonT, uri: Str, out: &Vec<PaFileChip>) -> bool {
+    let raised: bool = false;
+    let mention: Option<JsonT> = json_find(pa_s("mention"), item);
+    let start_v: i64 = 0;
+    let stop_v: i64 = 0;
+    let stop_set: bool = false;
+    let label: Str = pa_s("");
+    match mention {
+        Some(m) => {
+            match pa_json_number_field("start", &m) {
+                Some(raw) => {
+                    match pa_int_of_string_opt(raw) {
+                        Some(nv) => { start_v = nv; },
+                        None => { raised = true; }
+                    };
+                },
+                None => { }
+            };
+            match pa_json_number_field("end", &m) {
+                Some(raw) => {
+                    match pa_int_of_string_opt(raw) {
+                        Some(nv) => { stop_v = nv; stop_set = true; },
+                        None => { raised = true; }
+                    };
+                },
+                None => { }
+            };
+            match pa_json_string_field("text", &m) {
+                Some(sv) => { label = sv; },
+                None => { }
+            };
+        },
+        None => { }
+    };
+    if !stop_set { stop_v = start_v; };
+    if !raised {
+        out.push(PaFileChip {
+            uri: uri,
+            name: pa_json_string_field("name", item),
+            path: pa_json_string_field("path", item),
+            label: label, start: start_v, stop: stop_v,
+        });
+    };
+    return raised;
+}
+
+fn pa_files_of_json(json: &JsonT) -> PaChipsResult {
+    let raised: bool = false;
+    let files_all: Vec<PaFileChip> = Vec::new();
+    match pa_json_array_field("files", json) {
+        Some(items) => {
+            let f: i64 = 0;
+            while f < len(items) && !raised {
+                let item: JsonT = items[f];
+                match pa_json_string_field("uri", &item) {
+                    Some(uri) => {
+                        if pa_chip_of_item(&item, uri, &files_all) {
+                            raised = true;
+                        };
+                    },
+                    None => { }
+                };
+                f = f + 1;
+            }
+        },
+        None => { }
+    };
+    return PaChipsResult { raised: raised, files: files_all };
+}
+
+fn pa_partition_files(files_all: &Vec<PaFileChip>,
+                      file_mentions: &Vec<PaMention>,
+                      files: &Vec<PaFileChip>) {
+    let g: i64 = 0;
+    while g < len(files_all) {
+        let chip: PaFileChip = files_all[g];
+        if pa_len(chip.label) > 1 && pa_byte(chip.label, 0) == 64 {
+            let name: Str = pa_slice(chip.label, 1, pa_len(chip.label));
+            match chip.name {
+                Some(nv) => { name = nv; },
+                None => { }
+            };
+            file_mentions.push(PaMention {
+                kind: PaMentionKind::PaMkFile, name: name,
+                start: chip.start, stop: chip.stop, text: chip.label,
+            });
+        } else {
+            files.push(chip);
+        };
+        g = g + 1;
+    }
+}
+
+fn pa_entry_of_json(json: &JsonT) -> PaEntryResult {
+    let text_opt: Option<Str> = pa_json_string_field("text", json);
+    let pasted_opt: Option<Vec<JsonT>> = pa_json_array_field("pasted", json);
+    let have: bool = false;
+    let text: Str = pa_s("");
+    let pasted_items: Vec<JsonT> = Vec::new();
+    match text_opt {
+        Some(t) => {
+            text = t;
+            match pasted_opt {
+                Some(items) => {
+                    let k: i64 = 0;
+                    while k < len(items) {
+                        pasted_items.push(items[k]);
+                        k = k + 1;
+                    }
+                    have = true;
+                },
+                None => { have = false; }
+            };
+        },
+        None => { have = false; }
+    };
+    if !have {
+        return PaEntryResult { state: 0, entry: pa_dummy_entry() };
+    };
+    let pasted_r: PaPastedResult = pa_pasted_of_items(&pasted_items);
+    if pasted_r.raised {
+        return PaEntryResult { state: 2, entry: pa_dummy_entry() };
+    };
+    let files_r: PaChipsResult = pa_files_of_json(json);
+    if files_r.raised {
+        return PaEntryResult { state: 2, entry: pa_dummy_entry() };
+    };
+    let mentions: Vec<PaMention> = Vec::new();
+    let files: Vec<PaFileChip> = Vec::new();
+    pa_partition_files(&files_r.files, &mentions, &files);
+    if pa_named_mentions(json, "agents", "name", PaMentionKind::PaMkAgent, &mentions) {
+        return PaEntryResult { state: 2, entry: pa_dummy_entry() };
+    };
+    if pa_named_mentions(json, "skills", "id", PaMentionKind::PaMkSkill, &mentions) {
+        return PaEntryResult { state: 2, entry: pa_dummy_entry() };
+    };
+    let mode: PaMode = PaMode::PaNormal;
+    match pa_json_string_field("mode", json) {
+        Some(mv) => {
+            if str_equal(mv, pa_s("shell")) { mode = PaMode::PaShell; };
+        },
+        None => { }
+    };
+    return PaEntryResult {
+        state: 1,
+        entry: PaHistoryEntry {
+            text: text, mode: mode, pasted: pasted_r.pasted,
+            mentions: mentions, files: files,
+        },
+    };
+}
+
+// parse_history: split lines, parse each (Json.parse Error ->
+// dropped), entry_of_json, keep the last 50. int_of_string
+// raises propagate.
+struct PaEntriesResult {
+    raised: bool,
+    entries: Vec<PaHistoryEntry>,
+}
+
+fn pa_parse_history(text: Str) -> PaEntriesResult {
+    let lines: Vec<Str> = pa_split_on_char(10, text);
+    let entries: Vec<PaHistoryEntry> = Vec::new();
+    let raised: bool = false;
+    let i: i64 = 0;
+    while i < len(lines) && !raised {
+        if lines[i].len > 0 {
+            match jsonm_parse(lines[i]) {
+                Some(json) => {
+                    let r: PaEntryResult = pa_entry_of_json(&json);
+                    if r.state == 2 {
+                        raised = true;
+                    } else if r.state == 1 {
+                        entries.push(r.entry);
+                    };
+                },
+                None => { }
+            };
+        };
+        i = i + 1;
+    }
+    if raised {
+        let empty: Vec<PaHistoryEntry> = Vec::new();
+        return PaEntriesResult { raised: true, entries: empty };
+    };
+    let excess: i64 = len(entries) - pa_max_history_entries();
+    if excess > 0 {
+        let kept: Vec<PaHistoryEntry> = Vec::new();
+        let j: i64 = excess;
+        while j < len(entries) {
+            kept.push(entries[j]);
+            j = j + 1;
+        }
+        return PaEntriesResult { raised: false, entries: kept };
+    };
+    return PaEntriesResult { raised: false, entries: entries };
+}
+
+fn pa_entries_json_lines(host: &PaHost, entries: &Vec<PaHistoryEntry>) -> Str {
+    let out: Str = pa_s("");
+    let i: i64 = 0;
+    while i < len(entries) {
+        let j: JsonT = pa_entry_to_json(host, entries[i]);
+        out = pa_cat3(out, jsonm_to_string(&j), pa_s("\n"));
+        i = i + 1;
+    }
+    return out;
+}
+
+// write_history: truncate + write all lines; failure swallowed.
+fn pa_write_history(host: &PaHost, path: Str, entries: &Vec<PaHistoryEntry>) {
+    if pa_fs_can_write(host, path) {
+        pa_fs_write_file(host, path, pa_entries_json_lines(host, entries));
+    };
+}
+
+// load_history: read (failure -> ""), parse (raise propagates),
+// self-heal rewrite when non-empty, prune, return entries.
+// Prune's End_of_file raise also propagates (after the rewrite).
+fn pa_load_history(host: &PaHost, state_dir: Str) -> PaEntriesResult {
+    let path: Str = pa_history_path(state_dir);
+    let text: Str = pa_s("");
+    match pa_fs_read_whole(host, path) {
+        Some(d) => { text = d; },
+        None => { text = pa_s(""); }
+    };
+    let parsed: PaEntriesResult = pa_parse_history(text);
+    if parsed.raised { return parsed; };
+    if len(parsed.entries) > 0 {
+        pa_write_history(host, path, &parsed.entries);
+    };
+    if pa_prune_prompt_media(host, state_dir) {
+        let empty: Vec<PaHistoryEntry> = Vec::new();
+        return PaEntriesResult { raised: true, entries: empty };
+    };
+    return parsed;
+}
+
+// append_history: persistable first, consecutive-duplicate
+// suppression by serialized equality, cap trim rewrites +
+// prunes, otherwise appends one line. Prune raise propagates
+// on the trim path only.
+fn pa_append_duplicate(host: &PaHost, entries: &Vec<PaHistoryEntry>,
+                       entry: PaHistoryEntry) -> bool {
+    if len(entries) == 0 { return false; };
+    let last_j: JsonT = pa_entry_to_json(host, entries[len(entries) - 1]);
+    let entry_j: JsonT = pa_entry_to_json(host, entry);
+    return str_equal(jsonm_to_string(&last_j), jsonm_to_string(&entry_j));
+}
+
+fn pa_append_line(host: &PaHost, path: Str, entry: PaHistoryEntry) {
+    if !pa_fs_can_write(host, path) { return; };
+    let j: JsonT = pa_entry_to_json(host, entry);
+    let line: Str = pa_cat(jsonm_to_string(&j), pa_s("\n"));
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        let e: PaFsEntry = host.files[idx];
+        let content: Str = pa_cat(e.content, line);
+        host.files[idx] = PaFsEntry {
+            path: e.path, kind: 0, content: content,
+            size: pa_len(content), mtime: host.now,
+            readable: e.readable, writable: e.writable,
+        };
+    } else {
+        pa_fs_write_file(host, path, line);
+    };
+}
+
+fn pa_entries_copy(entries: &Vec<PaHistoryEntry>) -> Vec<PaHistoryEntry> {
+    let out: Vec<PaHistoryEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(entries[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pa_append_trim(host: &PaHost, state_dir: Str,
+                  out: &Vec<PaHistoryEntry>, excess: i64) -> PaEntriesResult {
+    let trimmed: Vec<PaHistoryEntry> = Vec::new();
+    let j: i64 = excess;
+    while j < len(out) {
+        trimmed.push(out[j]);
+        j = j + 1;
+    }
+    pa_write_history(host, pa_history_path(state_dir), &trimmed);
+    if pa_prune_prompt_media(host, state_dir) {
+        let empty: Vec<PaHistoryEntry> = Vec::new();
+        return PaEntriesResult { raised: true, entries: empty };
+    };
+    return PaEntriesResult { raised: false, entries: trimmed };
+}
+
+fn pa_append_history(
+    host: &PaHost, state_dir: Str,
+    entries: &Vec<PaHistoryEntry>, entry_in: PaHistoryEntry) -> PaEntriesResult {
+    let entry: PaHistoryEntry = pa_persistable_entry(host, state_dir, entry_in);
+    let duplicate: bool = pa_append_duplicate(host, entries, entry);
+    let out: Vec<PaHistoryEntry> = pa_entries_copy(entries);
+    if duplicate {
+        return PaEntriesResult { raised: false, entries: out };
+    };
+    out.push(entry);
+    let excess: i64 = len(out) - pa_max_history_entries();
+    if excess > 0 {
+        return pa_append_trim(host, state_dir, &out, excess);
+    };
+    pa_append_line(host, pa_history_path(state_dir), entry);
+    return PaEntriesResult { raised: false, entries: out };
+}
+
+// ---------- kept_uri / submit payloads (Message.json) ----------
+
+fn pa_kept_uri(host: &PaHost, f: PaFileChip) -> Option<Str> {
+    if !pa_starts(f.uri, pa_s("file:")) { return Some(f.uri); };
+    let result: Option<Str> = None;
+    match f.path {
+        None => { result = Some(f.uri); },
+        Some(path) => {
+            match pa_read_bounded(host, path, pa_max_local_attachment_bytes()) {
+                None => { result = None; },
+                Some(content) => {
+                    let mime: Str = pa_s("");
+                    let have: bool = false;
+                    match pa_mime_of_path(path) {
+                        Some(m) => {
+                            if pa_starts(m, pa_s("video/"))
+                                || pa_starts(m, pa_s("image/")) {
+                                mime = m;
+                                have = true;
+                            };
+                        },
+                        None => { }
+                    };
+                    if !have {
+                        let ext: Str = pa_s("");
+                        let dot: i64 = pa_rindex(path, 46);
+                        if dot >= 0 {
+                            ext = pa_lower(pa_slice(path, dot + 1, pa_len(path)));
+                        };
+                        mime = pa_cat(pa_s("video/"), ext);
+                    };
+                    result = Some(pa_cat3(
+                        pa_cat3(pa_s("data:"), mime, pa_s(";base64,")),
+                        pa_base64(content), pa_s("")));
+                }
+            };
+        }
+    };
+    return result;
+}
+
+fn pa_msg_field(key: string, value: Json) -> JsonField {
+    return JsonField { key: pa_s(key), value: value };
+}
+
+fn pa_msg_push_start(fields: &Vec<JsonField>, start: i64) {
+    fields.push(pa_msg_field("start", Json::Int(start)));
+}
+fn pa_msg_push_end(fields: &Vec<JsonField>, stop: i64) {
+    fields.push(pa_msg_field("end", Json::Int(stop)));
+}
+fn pa_msg_push_text(fields: &Vec<JsonField>, text: Str) {
+    fields.push(pa_msg_field("text", Json::Text(text)));
+}
+fn pa_msg_range(start: i64, stop: i64, text: Str) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pa_msg_push_start(&fields, start);
+    pa_msg_push_end(&fields, stop);
+    pa_msg_push_text(&fields, text);
+    return Json::Obj(fields);
+}
+
+fn pa_file_msg_item(f: PaFileChip) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pa_msg_field("uri", Json::Text(f.uri)));
+    fields.push(pa_msg_field("mention",
+        pa_msg_range(f.start, f.stop, f.label)));
+    match f.name {
+        Some(name) => {
+            fields.push(pa_msg_field("name", Json::Text(name)));
+        },
+        None => { }
+    };
+    return Json::Obj(fields);
+}
+
+fn pa_kept_chips(host: &PaHost, files: &Vec<PaFileChip>) -> Vec<PaFileChip> {
+    let kept: Vec<PaFileChip> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        let f: PaFileChip = files[i];
+        match pa_kept_uri(host, f) {
+            Some(uri) => {
+                kept.push(PaFileChip {
+                    uri: uri, name: f.name, path: f.path,
+                    label: f.label, start: f.start, stop: f.stop,
+                });
+            },
+            None => { }
+        };
+        i = i + 1;
+    }
+    return kept;
+}
+
+// files_json: None when no file survives kept_uri.
+fn pa_files_json(host: &PaHost, files: &Vec<PaFileChip>) -> Option<Vec<Json>> {
+    let kept: Vec<PaFileChip> = pa_kept_chips(host, files);
+    if len(kept) == 0 { return None; };
+    let out: Vec<Json> = Vec::new();
+    let j: i64 = 0;
+    while j < len(kept) {
+        out.push(pa_file_msg_item(kept[j]));
+        j = j + 1;
+    }
+    return Some(out);
+}
+
+fn pa_mention_range(m: PaMention) -> Json {
+    return pa_msg_range(m.start, m.stop, m.text);
+}
+
+fn pa_agent_msg_item(m: PaMention) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pa_msg_field("name", Json::Text(m.name)));
+    fields.push(pa_msg_field("mention", pa_mention_range(m)));
+    return Json::Obj(fields);
+}
+fn pa_agents_json(mentions: &Vec<PaMention>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mentions) {
+        if pa_kind_is(mentions[i].kind, 1) {
+            out.push(pa_agent_msg_item(mentions[i]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn pa_skill_msg_item(m: PaMention) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pa_msg_field("id", Json::Text(m.name)));
+    fields.push(pa_msg_field("mention", pa_mention_range(m)));
+    return Json::Obj(fields);
+}
+fn pa_skills_json(mentions: &Vec<PaMention>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mentions) {
+        if pa_kind_is(mentions[i].kind, 2) {
+            out.push(pa_skill_msg_item(mentions[i]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn pa_mention_file_msg_item(host: &PaHost, m: PaMention) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pa_msg_field("uri",
+        Json::Text(pa_file_url_of_path(host, m.name))));
+    fields.push(pa_msg_field("mention", pa_mention_range(m)));
+    fields.push(pa_msg_field("name", Json::Text(m.name)));
+    return Json::Obj(fields);
+}
+fn pa_mention_files_json(host: &PaHost, mentions: &Vec<PaMention>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mentions) {
+        let m: PaMention = mentions[i];
+        if pa_kind_is(m.kind, 0) || pa_kind_is(m.kind, 3) {
+            out.push(pa_mention_file_msg_item(host, m));
+        };
+        i = i + 1;
+    }
+    return out;
+}

@@ -1,0 +1,1463 @@
+// Differential harness for the prompt_attach crate. Mirrors
+// prompt_attach_oracle.ml scenario for scenario: the oracle runs
+// the real lib/prompt_attach.ml against /tmp/pa_attach_root and
+// real clipboard scripts; here the same state is injected into
+// PaHost (cwd=root, virtual FS, PATH, fixed clock, scripted
+// run_capture outcomes, last-scripted-wins per argv).
+@import "../src/prompt_attach.sla"
+
+fn h_s(s: string) -> Str { return str_from_string(s); }
+fn h_root() -> Str { return h_s("/tmp/pa_attach_root"); }
+fn h_now() -> i64 { return 1767225600; }
+
+fn h_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return c - 55;
+}
+
+fn h_unhex(hex: string) -> Str {
+    let s: Str = h_s(hex);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i + 1 < pa_len(s) {
+        out.push((h_hex_digit(pa_byte(s, i)) * 16
+            + h_hex_digit(pa_byte(s, i + 1))) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        let c: i64 = pa_byte(s, i);
+        if c == 34 {
+            out.push(92 as u8); out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8); out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8); out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8); out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8); out.push(116 as u8);
+        } else if c >= 32 && c <= 126 {
+            out.push(c as u8);
+        } else {
+            out.push(92 as u8); out.push(120 as u8);
+            out.push(pa_hex_upper_digit(c >> 4) as u8);
+            out.push(pa_hex_upper_digit(c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    // oracle esc uses lowercase hex digits
+    return h_lower_hex_esc(str_from_vec(out));
+}
+
+fn h_lower_hex_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pa_len(s) {
+        let c: i64 = pa_byte(s, i);
+        if c == 92 && i + 3 < pa_len(s) && pa_byte(s, i + 1) == 120 {
+            out.push(c as u8);
+            out.push(120 as u8);
+            out.push(pa_lower_byte(pa_byte(s, i + 2)) as u8);
+            out.push(pa_lower_byte(pa_byte(s, i + 3)) as u8);
+            i = i + 4;
+        } else {
+            out.push(c as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn h_out(name: Str, value: Str) {
+    str_println(pa_cat3(name, h_s(" ["), pa_cat3(h_esc(value), h_s("]"), h_s(""))));
+}
+
+fn h_out_raw(name: Str, value: Str) {
+    str_println(pa_cat3(name, h_s(" "), value));
+}
+
+fn h_out_int(name: Str, v: i64) {
+    h_out_raw(name, pa_i64_str(v));
+}
+
+fn h_out_bool(name: Str, v: bool) {
+    if v { h_out_raw(name, h_s("true")); } else { h_out_raw(name, h_s("false")); };
+}
+
+fn h_out_opt(name: Str, v: Option<Str>) {
+    match v {
+        Some(s) => { h_out(name, pa_cat(h_s("some:"), s)); },
+        None => { h_out(name, h_s("none")); }
+    };
+}
+
+fn h_name(prefix: string, i: i64) -> Str {
+    return pa_cat(h_s(prefix), pa_i64_str(i));
+}
+
+fn h_dump_att(att: PaAttachment) -> Str {
+    let result: Str = h_s("");
+    match att {
+        PaAttachment::PaSvgText(content, filename) => {
+            result = pa_cat3(h_s("svg("), h_esc(content),
+                pa_cat3(h_s(","), h_esc(filename), h_s(")")));
+        },
+        PaAttachment::PaFileData(uri, filename, path) => {
+            result = pa_cat3(h_s("file("), h_esc(uri),
+                pa_cat3(h_s(","), h_esc(filename),
+                    pa_cat3(h_s(","), h_esc(path), h_s(")"))));
+        }
+    };
+    return result;
+}
+
+fn h_out_att_opt(name: string, v: Option<PaAttachment>) {
+    let nname: Str = h_s(name);
+    match v {
+        Some(a) => { h_out_raw(nname, pa_cat(h_s("some:"), h_dump_att(a))); },
+        None => { h_out_raw(nname, h_s("none")); }
+    };
+}
+
+fn h_out_atts_opt(name: string, v: Option<Vec<PaAttachment>>) {
+    let nname: Str = h_s(name);
+    match v {
+        Some(atts) => {
+            let body: Str = h_s("");
+            let i: i64 = 0;
+            while i < len(atts) {
+                if i > 0 { body = pa_cat(body, h_s(";")); };
+                body = pa_cat(body, h_dump_att(atts[i]));
+                i = i + 1;
+            }
+            h_out_raw(nname, pa_cat3(h_s("some:["), body, h_s("]")));
+        },
+        None => { h_out_raw(nname, h_s("none")); }
+    };
+}
+
+fn h_opt_esc(v: Option<Str>) -> Str {
+    let result: Str = h_s("-");
+    match v {
+        Some(s) => { result = h_esc(s); },
+        None => { result = h_s("-"); }
+    };
+    return result;
+}
+
+fn h_dump_chip(f: PaFileChip) -> Str {
+    return pa_cat3(h_s("chip(uri="), h_esc(f.uri),
+        pa_cat3(h_s(",name="), h_opt_esc(f.name),
+        pa_cat3(h_s(",path="), h_opt_esc(f.path),
+        pa_cat3(h_s(",label="), h_esc(f.label),
+        pa_cat3(h_s(",start="), pa_i64_str(f.start),
+        pa_cat3(h_s(",stop="), pa_i64_str(f.stop), h_s(")")))))));
+}
+
+fn h_kind_str(kind: PaMentionKind) -> Str {
+    let result: Str = h_s("file");
+    match kind {
+        PaMentionKind::PaMkFile => { result = h_s("file"); },
+        PaMentionKind::PaMkAgent => { result = h_s("agent"); },
+        PaMentionKind::PaMkSkill => { result = h_s("skill"); },
+        PaMentionKind::PaMkReference => { result = h_s("reference"); }
+    };
+    return result;
+}
+
+fn h_dump_mention(m: PaMention) -> Str {
+    return pa_cat3(h_s("mention("), h_kind_str(m.kind),
+        pa_cat3(h_s(","), h_esc(m.name),
+        pa_cat3(h_s(","), pa_i64_str(m.start),
+        pa_cat3(h_s(","), pa_i64_str(m.stop),
+        pa_cat3(h_s(","), h_esc(m.text), h_s(")"))))));
+}
+
+fn h_join_pasted(items: &Vec<PaPasted>) -> Str {
+    let body: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { body = pa_cat(body, h_s(";")); };
+        let p: PaPasted = items[i];
+        body = pa_cat(body, pa_cat3(h_s("pasted("), h_esc(p.text),
+            pa_cat3(h_s(","), h_esc(p.label),
+            pa_cat3(h_s(","), pa_i64_str(p.start),
+            pa_cat3(h_s(","), pa_i64_str(p.stop), h_s(")"))))));
+        i = i + 1;
+    }
+    return body;
+}
+
+fn h_join_mentions(items: &Vec<PaMention>) -> Str {
+    let body: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { body = pa_cat(body, h_s(";")); };
+        body = pa_cat(body, h_dump_mention(items[i]));
+        i = i + 1;
+    }
+    return body;
+}
+
+fn h_join_chips(items: &Vec<PaFileChip>) -> Str {
+    let body: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { body = pa_cat(body, h_s(";")); };
+        body = pa_cat(body, h_dump_chip(items[i]));
+        i = i + 1;
+    }
+    return body;
+}
+
+fn h_dump_entry(e: PaHistoryEntry) -> Str {
+    let mode: Str = h_s("normal");
+    match e.mode {
+        PaMode::PaShell => { mode = h_s("shell"); },
+        PaMode::PaNormal => { mode = h_s("normal"); }
+    };
+    return pa_cat3(h_s("entry(text="), h_esc(e.text),
+        pa_cat3(h_s(",mode="), mode,
+        pa_cat3(h_s(",pasted=["), h_join_pasted(&e.pasted),
+        pa_cat3(h_s("],mentions=["), h_join_mentions(&e.mentions),
+        pa_cat3(h_s("],files=["), h_join_chips(&e.files), h_s("])"))))));
+}
+
+fn h_out_entry_result(name: string, r: PaEntryResult) {
+    let nname: Str = h_s(name);
+    if r.state == 2 {
+        h_out_raw(nname, h_s("raised"));
+    } else if r.state == 0 {
+        h_out_raw(nname, h_s("none"));
+    } else {
+        h_out_raw(nname, pa_cat(h_s("some:"), h_dump_entry(r.entry)));
+    };
+}
+
+fn h_out_entries_result(name: string, r: PaEntriesResult) {
+    let nname: Str = h_s(name);
+    if r.raised {
+        h_out_raw(nname, h_s("raised"));
+    } else {
+        let body: Str = h_s("");
+        let i: i64 = 0;
+        while i < len(r.entries) {
+            if i > 0 { body = pa_cat(body, h_s(";")); };
+            body = pa_cat(body, h_dump_entry(r.entries[i]));
+            i = i + 1;
+        }
+        h_out_raw(nname, pa_cat3(
+            pa_cat3(h_s("entries("), pa_i64_str(len(r.entries)), h_s("):[")),
+            body, h_s("]")));
+    };
+}
+
+fn h_dump_msg(j: Json) -> Str {
+    let result: Str = h_s("");
+    match j {
+        Json::Null => { result = h_s("null"); },
+        Json::Bool(b) => {
+            if b { result = h_s("true"); } else { result = h_s("false"); };
+        },
+        Json::Int(n) => { result = pa_i64_str(n); },
+        Json::Float(bits) => { result = h_s("float"); },
+        Json::Text(s) => {
+            result = pa_cat3(h_s("\""), h_esc(s), h_s("\""));
+        },
+        Json::Arr(items) => {
+            let body: Str = h_s("");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { body = pa_cat(body, h_s(",")); };
+                body = pa_cat(body, h_dump_msg(items[i]));
+                i = i + 1;
+            }
+            result = pa_cat3(h_s("["), body, h_s("]"));
+        },
+        Json::Obj(fields) => {
+            let body: Str = h_s("");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { body = pa_cat(body, h_s(",")); };
+                body = pa_cat(body, pa_cat3(
+                    pa_cat3(h_s("\""), h_esc(fields[i].key), h_s("\":")),
+                    h_dump_msg(fields[i].value), h_s("")));
+                i = i + 1;
+            }
+            result = pa_cat3(h_s("{"), body, h_s("}"));
+        }
+    };
+    return result;
+}
+
+fn h_join_msg(items: &Vec<Json>) -> Str {
+    let body: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { body = pa_cat(body, h_s(",")); };
+        body = pa_cat(body, h_dump_msg(items[i]));
+        i = i + 1;
+    }
+    return body;
+}
+
+// --- host setup helpers ---
+
+fn h_add(host: &PaHost, path: Str, kind: i64, content: Str, size: i64) {
+    host.files.push(PaFsEntry {
+        path: path, kind: kind, content: content, size: size,
+        mtime: host.now, readable: true, writable: true,
+    });
+}
+
+fn h_add_file(host: &PaHost, path: Str, content: Str) {
+    h_add(host, path, 0, content, pa_len(content));
+}
+
+fn h_add_dir(host: &PaHost, path: Str) {
+    h_add(host, path, 1, h_s(""), 0);
+}
+
+fn h_add_sparse(host: &PaHost, path: Str, size: i64) {
+    h_add(host, path, 0, h_s(""), size);
+}
+
+fn h_set_age(host: &PaHost, path: Str, age: i64) {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        let e: PaFsEntry = host.files[idx];
+        host.files[idx] = PaFsEntry {
+            path: e.path, kind: e.kind, content: e.content,
+            size: e.size, mtime: host.now - age,
+            readable: e.readable, writable: e.writable,
+        };
+    };
+}
+
+fn h_script(host: &PaHost, argv: string, ok: bool, data: Str) {
+    host.clip.push(PaClipCmd { argv: h_s(argv), ok: ok, data: data });
+}
+
+fn h_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = pa_len(a);
+    if pa_len(b) < n { n = pa_len(b); };
+    let i: i64 = 0;
+    let result: i64 = 0;
+    while i < n && result == 0 {
+        if pa_byte(a, i) < pa_byte(b, i) { result = 0 - 1; };
+        if pa_byte(a, i) > pa_byte(b, i) { result = 1; };
+        i = i + 1;
+    }
+    if result == 0 {
+        if pa_len(a) < pa_len(b) { result = 0 - 1; };
+        if pa_len(a) > pa_len(b) { result = 1; };
+    };
+    return result;
+}
+
+fn h_dump_fs(host: &PaHost, name: string, dir: Str) {
+    let nname: Str = h_s(name);
+    let entries: Vec<PaFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.files) {
+        let e: PaFsEntry = host.files[i];
+        if e.kind >= 0 && (str_equal(e.path, dir)
+            || pa_starts(e.path, pa_cat(dir, h_s("/")))) {
+            entries.push(e);
+        };
+        i = i + 1;
+    }
+    if len(entries) == 0 {
+        str_println(pa_cat3(nname, h_s(" "),
+            pa_cat3(dir, h_s("|missing|-|-|[]"), h_s(""))));
+        return;
+    };
+    // insertion sort by path
+    let a: i64 = 1;
+    while a < len(entries) {
+        let b: i64 = a;
+        while b > 0 && h_str_cmp(entries[b - 1].path, entries[b].path) > 0 {
+            let tmp: PaFsEntry = entries[b - 1];
+            entries[b - 1] = entries[b];
+            entries[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    let j: i64 = 0;
+    while j < len(entries) {
+        let e: PaFsEntry = entries[j];
+        let kind: Str = h_s("other");
+        if e.kind == 0 { kind = h_s("reg"); };
+        if e.kind == 1 { kind = h_s("dir"); };
+        let size: Str = pa_i64_str(e.size);
+        if e.kind == 1 { size = h_s("-"); };
+        let age_s: i64 = host.now - e.mtime;
+        let age: Str = h_s("fresh");
+        if age_s >= 86400 { age = h_s("old"); }
+        else if age_s >= 3600 { age = h_s("mid"); };
+        let content: Str = h_s("");
+        if e.kind == 0 && e.size <= 2000 { content = h_esc(e.content); };
+        str_println(pa_cat3(nname, h_s(" "),
+            pa_cat3(e.path, h_s("|"),
+            pa_cat3(kind, h_s("|"),
+            pa_cat3(size, h_s("|"),
+            pa_cat3(age, h_s("|["),
+            pa_cat3(content, h_s("]"), h_s(""))))))));
+        j = j + 1;
+    }
+}
+
+fn h_chip(uri: Str, name: Option<Str>, path: Option<Str>,
+          label: string, start: i64, stop: i64) -> PaFileChip {
+    return PaFileChip {
+        uri: uri, name: name, path: path,
+        label: h_s(label), start: start, stop: stop,
+    };
+}
+
+fn h_mention(kind: PaMentionKind, name: string, start: i64,
+             stop: i64, text: string) -> PaMention {
+    return PaMention {
+        kind: kind, name: h_s(name), start: start, stop: stop,
+        text: h_s(text),
+    };
+}
+
+fn h_entry(text: Str) -> PaHistoryEntry {
+    return PaHistoryEntry {
+        text: text, mode: PaMode::PaNormal,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+}
+
+fn h_pure1(host: &PaHost) {
+    h_out_int(h_s("const_max_bytes"), pa_max_local_attachment_bytes());
+    h_out_int(h_s("const_max_filepaths"), pa_max_pasted_filepaths());
+    let mimes: Vec<Str> = Vec::new();
+    mimes.push(h_s("a.png")); mimes.push(h_s("a.PNG"));
+    mimes.push(h_s("a.JpEg")); mimes.push(h_s("a.jpg"));
+    mimes.push(h_s("a.gif")); mimes.push(h_s("a.webp"));
+    mimes.push(h_s("a.avif")); mimes.push(h_s("a.svg"));
+    mimes.push(h_s("a.pdf")); mimes.push(h_s("a.mp4"));
+    mimes.push(h_s("a.mov")); mimes.push(h_s("a.m4v"));
+    mimes.push(h_s("a.txt")); mimes.push(h_s("noext"));
+    mimes.push(h_s(".png")); mimes.push(h_s("a."));
+    mimes.push(h_s("dir.x/file")); mimes.push(h_s("a.png.bak"));
+    mimes.push(h_s("")); mimes.push(h_s("a.tar.png"));
+    mimes.push(h_s("x.PDF "));
+    let i: i64 = 0;
+    while i < len(mimes) {
+        h_out_opt(h_name("mime_", i), pa_mime_of_path(mimes[i]));
+        i = i + 1;
+    }
+    let b64s: Vec<Str> = Vec::new();
+    b64s.push(h_s("")); b64s.push(h_s("f")); b64s.push(h_s("fo"));
+    b64s.push(h_s("foo")); b64s.push(h_s("foob")); b64s.push(h_s("fooba"));
+    b64s.push(h_s("foobar")); b64s.push(h_unhex("89504e470d0a1a0a"));
+    b64s.push(h_unhex("fffefd0001"));
+    i = 0;
+    while i < len(b64s) {
+        h_out(h_name("b64_", i), pa_base64(b64s[i]));
+        i = i + 1;
+    }
+}
+
+fn h_pure1b(host: &PaHost) {
+    let i: i64 = 0;
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("/abs/path.png")); urls.push(h_s("rel/path.png"));
+    urls.push(h_s("a b#c?.png")); urls.push(h_s("")); urls.push(h_s("."));
+    urls.push(pa_cat3(h_s("/uni/"), h_unhex("c3a9"), h_s(".png")));
+    urls.push(h_s("/a~b-c_d.e/f")); urls.push(h_s("back\\slash.png"));
+    urls.push(h_s("/pct%20.png")); urls.push(h_s("/quote'.png"));
+    i = 0;
+    while i < len(urls) {
+        h_out(h_name("fileurl_", i), pa_file_url_of_path(host, urls[i]));
+        i = i + 1;
+    }
+    let abss: Vec<Str> = Vec::new();
+    abss.push(h_s("/abs/x")); abss.push(h_s("rel/x")); abss.push(h_s(""));
+    abss.push(h_s(".")); abss.push(h_s("./x")); abss.push(h_s("../x"));
+    i = 0;
+    while i < len(abss) {
+        h_out(h_name("abspath_", i), pa_absolute_path(host, abss[i]));
+        i = i + 1;
+    }
+}
+
+fn h_pure2(host: &PaHost) {
+    let i: i64 = 0;
+    let norms: Vec<Str> = Vec::new();
+    norms.push(h_s("/plain/path.png"));
+    norms.push(h_s("'/quoted/path.png'"));
+    norms.push(h_s("\"/dq/path.png\""));
+    norms.push(h_s("''/multi.png''"));
+    norms.push(h_s("'mixed.png\""));
+    norms.push(h_s("file:///a/b%20c.png"));
+    norms.push(h_s("file://localhost/a/b.png"));
+    norms.push(h_s("file://localhostx/a.png"));
+    norms.push(h_s("file:///a%2fb.png"));
+    norms.push(h_s("file:///a%5Cb.png"));
+    norms.push(h_s("file:///a%zz.png"));
+    norms.push(h_s("file:///a%2"));
+    norms.push(h_s("file:///a%"));
+    norms.push(h_s("file://relative.png"));
+    norms.push(h_s("C:\\Users\\x\\a.png"));
+    norms.push(h_s("d:/work/a.png"));
+    norms.push(h_s("Z:\\a.png"));
+    norms.push(h_s("1:\\notdrive.png"));
+    norms.push(h_s("C:rel.png"));
+    norms.push(h_s("/a\\ b/c\\'d.png"));
+    norms.push(h_s("trailing\\"));
+    norms.push(h_s("\\\\server\\share.png"));
+    norms.push(h_s("file:///caf%C3%A9.png"));
+    norms.push(h_s("'file:///q%20.png'"));
+    norms.push(h_s(""));
+    i = 0;
+    while i < len(norms) {
+        h_out(h_name("norm_", i), pa_normalize_filepath(norms[i]));
+        i = i + 1;
+    }
+}
+
+fn h_pure2b(host: &PaHost) {
+    let i: i64 = 0;
+    let parses: Vec<Str> = Vec::new();
+    parses.push(h_s("/a.png"));
+    parses.push(h_s("/a.png /b.jpg"));
+    parses.push(h_s("  /a.png\t/b.jpg\n/c.gif  "));
+    parses.push(h_s("'/a b.png' /c.png"));
+    parses.push(h_s("\"/a b.png\" \"/c d.png\""));
+    parses.push(h_s("/a\\ b.png"));
+    parses.push(h_s("\"a\\\"b.png\""));
+    parses.push(h_s("'a\\'b.png'"));
+    parses.push(h_s("'unterminated"));
+    parses.push(h_s("\"unterminated"));
+    parses.push(h_s(""));
+    parses.push(h_s("   "));
+    parses.push(h_s("''"));
+    parses.push(h_s("'' /a.png"));
+    parses.push(h_s("a''b.png"));
+    parses.push(h_s("file:///a%20b.png /c.png"));
+    parses.push(h_s("C:\\a.png D:\\b.png"));
+    parses.push(h_s("/a.png\r/b.png"));
+    parses.push(h_s("\\/a.png"));
+    i = 0;
+    while i < len(parses) {
+        let parts: Vec<Str> = pa_parse_filepaths(parses[i]);
+        let body: Str = h_s("");
+        let j: i64 = 0;
+        while j < len(parts) {
+            if j > 0 { body = pa_cat(body, h_s(";")); };
+            body = pa_cat(body, h_esc(parts[j]));
+            j = j + 1;
+        }
+        h_out_raw(h_name("parse_", i), pa_cat3(h_s("["), body, h_s("]")));
+        i = i + 1;
+    }
+    let many32: Str = h_s("");
+    let many33: Str = h_s("");
+    let k: i64 = 0;
+    while k < 33 {
+        if k > 0 { many33 = pa_cat(many33, h_s(" ")); };
+        many33 = pa_cat(many33, pa_cat3(h_s("/f"), pa_i64_str(k), h_s(".png")));
+        if k < 32 {
+            if k > 0 { many32 = pa_cat(many32, h_s(" ")); };
+            many32 = pa_cat(many32, pa_cat3(h_s("/f"), pa_i64_str(k), h_s(".png")));
+        };
+        k = k + 1;
+    }
+    h_out_int(h_s("parse_32"), len(pa_parse_filepaths(many32)));
+    h_out_int(h_s("parse_33"), len(pa_parse_filepaths(many33)));
+    h_out_int(h_s("parse_33q"), len(pa_parse_filepaths(pa_cat(many33, h_s(" ")))));
+}
+
+fn h_pure3(host: &PaHost) {
+    let i: i64 = 0;
+    h_labels(host);
+    let imgmimes: Vec<Str> = Vec::new();
+    imgmimes.push(pa_cat(h_unhex("89504e470d0a1a0a"), h_s("rest")));
+    imgmimes.push(h_unhex("89504e47"));
+    imgmimes.push(h_unhex("ffd8ffe0"));
+    imgmimes.push(h_unhex("ffd8"));
+    imgmimes.push(h_s("GIF89a"));
+    imgmimes.push(h_s("GIF8"));
+    imgmimes.push(pa_cat3(h_s("RIFF"), h_unhex("00000000"), h_s("WEBP")));
+    imgmimes.push(pa_cat3(h_s("RIFF"), h_unhex("00000000"), h_s("WAVE")));
+    imgmimes.push(h_s("RIFF"));
+    imgmimes.push(h_s(""));
+    imgmimes.push(h_s("plain text"));
+    i = 0;
+    while i < len(imgmimes) {
+        h_out_opt(h_name("imgmime_", i), pa_image_mime_of_bytes(imgmimes[i]));
+        i = i + 1;
+    }
+}
+
+fn h_pure3b(host: &PaHost) {
+    let i: i64 = 0;
+    let keptexts: Vec<Str> = Vec::new();
+    keptexts.push(h_s("image/png")); keptexts.push(h_s("image/jpeg"));
+    keptexts.push(h_s("IMAGE/JPEG")); keptexts.push(h_s("video/mp4"));
+    keptexts.push(h_s("application/pdf")); keptexts.push(h_s("image/svg+xml"));
+    keptexts.push(h_s("video/x-m4v")); keptexts.push(h_s("video/quicktime"));
+    keptexts.push(h_s("image/avif")); keptexts.push(h_s("image/webp"));
+    keptexts.push(h_s("image/gif")); keptexts.push(h_s("video/unknown+codec"));
+    keptexts.push(h_s("audio/mpeg")); keptexts.push(h_s("noslash"));
+    keptexts.push(h_s("video/")); keptexts.push(h_s("image/x.icon"));
+    keptexts.push(h_s("text/plain;charset=utf-8")); keptexts.push(h_s(""));
+    i = 0;
+    while i < len(keptexts) {
+        h_out(h_name("keptext_", i), pa_kept_extension(keptexts[i]));
+        i = i + 1;
+    }
+    let datauris: Vec<Str> = Vec::new();
+    datauris.push(h_s("data:image/png;base64,AA=="));
+    datauris.push(h_s("data:video/mp4;base64,BB"));
+    datauris.push(h_s("data:application/pdf;base64,CC"));
+    datauris.push(h_s("data:image/png,DD"));
+    datauris.push(h_s("data:image/png;charset=utf-8;base64,EE"));
+    datauris.push(h_s("DATA:image/png;base64,FF"));
+    datauris.push(h_s("data:image/;base64,GG"));
+    datauris.push(h_s("data:video/;base64,HH"));
+    datauris.push(h_s("data:image/png;base64,"));
+    datauris.push(h_s("data:image/png;base64"));
+    datauris.push(h_s("https://x/y.png"));
+    datauris.push(h_s(""));
+    i = 0;
+    while i < len(datauris) {
+        match pa_data_media_uri(datauris[i]) {
+            Some(pair) => {
+                h_out_raw(h_name("datauri_", i), pa_cat3(
+                    h_s("some:"), h_esc(pair.argv),
+                    pa_cat3(h_s(","), h_esc(pair.data), h_s(""))));
+            },
+            None => { h_out_raw(h_name("datauri_", i), h_s("none")); }
+        };
+        i = i + 1;
+    }
+    h_out(h_s("histpath_0"), pa_history_path(h_s("/state")));
+    h_out(h_s("histpath_1"), pa_history_path(h_s("/state/")));
+    h_out(h_s("histpath_2"), pa_history_path(h_s("")));
+    h_out(h_s("mediadir_0"), pa_prompt_media_directory(h_s("/state")));
+    h_out(h_s("mediadir_1"), pa_prompt_media_directory(h_s("")));
+}
+
+fn h_pure(host: &PaHost) {
+    h_pure1(host);
+    h_pure1b(host);
+    h_pure2(host);
+    h_pure2b(host);
+    h_pure3(host);
+    h_pure3b(host);
+}
+
+fn h_chips(labels: &Vec<Str>) -> Vec<PaFileChip> {
+    let out: Vec<PaFileChip> = Vec::new();
+    let i: i64 = 0;
+    while i < len(labels) {
+        out.push(PaFileChip {
+            uri: h_s("data:image/png;base64,AA=="), name: None, path: None,
+            label: labels[i], start: 0, stop: 1,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_label_case(idx: i64, labels: &Vec<Str>, uri: string) {
+    let chips: Vec<PaFileChip> = h_chips(labels);
+    h_out_opt(h_name("label_", idx), pa_label_for(&chips, h_s(uri)));
+}
+
+fn h_labels(host: &PaHost) {
+    let none: Vec<Str> = Vec::new();
+    h_label_case(0, &none, "data:image/png;base64,AA==");
+    let l1: Vec<Str> = Vec::new();
+    l1.push(h_s("[Image 1]")); l1.push(h_s("[Image 3]"));
+    h_label_case(1, &l1, "data:image/png;base64,AA==");
+    let l2: Vec<Str> = Vec::new();
+    l2.push(h_s("[Image 2]")); l2.push(h_s("[PDF 9]"));
+    h_label_case(2, &l2, "data:application/pdf;base64,AA==");
+    h_label_case(3, &none, "data:application/pdf");
+    let l4: Vec<Str> = Vec::new();
+    l4.push(h_s("[Video 4]"));
+    h_label_case(4, &l4, "data:video/mp4;base64,AA==");
+    h_label_case(5, &none, "file:///a/b.MP4");
+    h_label_case(6, &none, "file:///a/b.mov?x=1");
+    h_label_case(7, &none, "FILE:///a/b.m4v");
+    h_label_case(8, &none, "data:text/plain;base64,AA==");
+    let l9: Vec<Str> = Vec::new();
+    l9.push(h_s("[Image x]")); l9.push(h_s("[Image ]"));
+    l9.push(h_s("[Image 0x10]")); l9.push(h_s("[Image -5]"));
+    h_label_case(9, &l9, "data:image/gif;base64,AA==");
+    let l10: Vec<Str> = Vec::new();
+    l10.push(h_s("[Image 4611686018427387903]"));
+    h_label_case(10, &l10, "data:image/png;base64,AA==");
+    let l11: Vec<Str> = Vec::new();
+    l11.push(h_s("[Image 1")); l11.push(h_s("Image 7]"));
+    l11.push(h_s("[image 8]"));
+    h_label_case(11, &l11, "data:image/png;base64,AA==");
+    let l12: Vec<Str> = Vec::new();
+    l12.push(h_s("[PDF 1]")); l12.push(h_s("[PDF 2]"));
+    h_label_case(12, &l12, "data:application/pdf;charset=x;base64,AA==");
+}
+
+fn h_fs_read(host: &PaHost) {
+    let r: Str = h_root();
+    h_add_dir(host, pa_cat(r, h_s("/img")));
+    h_add_file(host, pa_cat(r, h_s("/img/a.png")), h_s("PNGDATA"));
+    h_add_file(host, pa_cat(r, h_s("/img/b.svg")), h_s("<svg>hi</svg>"));
+    h_add_file(host, pa_cat(r, h_s("/img/c.pdf")), h_s("%PDF-1"));
+    h_add_file(host, pa_cat(r, h_s("/img/d.mp4")), h_s("VIDEODATA"));
+    h_add_file(host, pa_cat(r, h_s("/img/e.txt")), h_s("text"));
+    h_add_file(host, pa_cat(r, h_s("/img/empty.png")), h_s(""));
+    h_add_file(host, pa_cat(r, h_s("/img/UP.PNG")), h_s("UP"));
+    h_add_dir(host, pa_cat(r, h_s("/img/dir.png")));
+    h_add_sparse(host, pa_cat(r, h_s("/img/big.png")), 20971521);
+    h_add_sparse(host, pa_cat(r, h_s("/img/exact.mp4")), 20971520);
+    h_add_sparse(host, pa_cat(r, h_s("/img/over.mp4")), 20971521);
+    h_add(host, pa_cat(r, h_s("/img/fifo.png")), 2, h_s(""), 0);
+    h_out_opt(h_s("bounded_ok"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/a.png")), 100));
+    h_out_opt(h_s("bounded_exact"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/a.png")), 7));
+    h_out_opt(h_s("bounded_small"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/a.png")), 6));
+    h_out_opt(h_s("bounded_missing"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/no.png")), 100));
+    h_out_opt(h_s("bounded_dir"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/dir.png")), 100));
+    h_out_opt(h_s("bounded_fifo"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/fifo.png")), 100));
+    h_out_opt(h_s("bounded_empty"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/empty.png")), 0));
+    h_out_opt(h_s("bounded_neg"),
+        pa_read_bounded(host, pa_cat(r, h_s("/img/a.png")), 0 - 1));
+    h_out_att_opt("local_png",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/a.png")), 100));
+    h_out_att_opt("local_svg",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/b.svg")), 100));
+    h_out_att_opt("local_pdf",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/c.pdf")), 100));
+    h_out_att_opt("local_mp4_novideo",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/d.mp4")), 100));
+    h_out_att_opt("local_mp4_video",
+        pa_read_local(host, true, pa_cat(r, h_s("/img/d.mp4")), 100));
+    h_out_att_opt("local_txt",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/e.txt")), 100));
+    h_out_att_opt("local_up",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/UP.PNG")), 100));
+    h_out_att_opt("local_rel",
+        pa_read_local(host, false, h_s("img/a.png"), 100));
+    h_out_att_opt("local_rel_video",
+        pa_read_local(host, true, h_s("img/d.mp4"), 100));
+    h_out_att_opt("local_dir",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/dir.png")), 100));
+    h_out_att_opt("local_big",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/big.png")), 20971520));
+    h_out_att_opt("local_exact_video",
+        pa_read_local(host, true, pa_cat(r, h_s("/img/exact.mp4")), 20971520));
+    h_out_att_opt("local_over_video",
+        pa_read_local(host, true, pa_cat(r, h_s("/img/over.mp4")), 20971520));
+    h_out_att_opt("local_missing_video",
+        pa_read_local(host, true, pa_cat(r, h_s("/img/no.mp4")), 100));
+    h_out_att_opt("local_svg_small",
+        pa_read_local(host, false, pa_cat(r, h_s("/img/b.svg")), 3));
+    h_add_file(host, pa_cat(r, h_s("/img/sp ace.png")), h_s("SP"));
+    h_add_sparse(host, pa_cat(r, h_s("/img/v15a.mp4")), 15728640);
+    h_add_sparse(host, pa_cat(r, h_s("/img/v15b.mp4")), 15728640);
+    h_out_atts_opt("resolve_single", pa_resolve_pasted(host, false,
+        pa_cat3(h_s("  "), r, h_s("/img/a.png  "))));
+    h_out_atts_opt("resolve_http", pa_resolve_pasted(host, false,
+        h_s("http://example.com/a.png")));
+    h_out_atts_opt("resolve_https", pa_resolve_pasted(host, false,
+        h_s("https://example.com/a.png")));
+    h_out_atts_opt("resolve_multi", pa_resolve_pasted(host, false,
+        pa_cat3(pa_cat(r, h_s("/img/a.png ")), r, h_s("/img/b.svg"))));
+    h_out_atts_opt("resolve_multi_missing", pa_resolve_pasted(host, false,
+        pa_cat3(pa_cat(r, h_s("/img/a.png ")), r, h_s("/img/no.png"))));
+    h_out_atts_opt("resolve_text", pa_resolve_pasted(host, false,
+        h_s("just some words")));
+    h_out_atts_opt("resolve_quoted", pa_resolve_pasted(host, false,
+        pa_cat3(h_s("'"), r, h_s("/img/sp ace.png'"))));
+    h_out_atts_opt("resolve_dup", pa_resolve_pasted(host, false,
+        pa_cat3(pa_cat(r, h_s("/img/a.png ")), r, h_s("/img/a.png"))));
+    h_out_atts_opt("resolve_video_multi", pa_resolve_pasted(host, true,
+        pa_cat3(pa_cat(r, h_s("/img/v15a.mp4 ")), r, h_s("/img/a.png"))));
+    h_out_atts_opt("resolve_video_over", pa_resolve_pasted(host, true,
+        pa_cat3(pa_cat(r, h_s("/img/v15a.mp4 ")), r, h_s("/img/v15b.mp4"))));
+    h_out_atts_opt("resolve_video_novideo", pa_resolve_pasted(host, false,
+        pa_cat3(pa_cat(r, h_s("/img/d.mp4 ")), r, h_s("/img/a.png"))));
+    h_out_atts_opt("resolve_fileurl", pa_resolve_pasted(host, false,
+        pa_cat3(h_s("file://"), r, h_s("/img/sp%20ace.png"))));
+    h_out_atts_opt("resolve_empty", pa_resolve_pasted(host, false, h_s("")));
+    h_out_atts_opt("resolve_big_single", pa_resolve_pasted(host, false,
+        pa_cat(r, h_s("/img/big.png"))));
+    h_out_opt(h_s("over_single"),
+        pa_oversized_video(host, pa_cat(r, h_s("/img/over.mp4"))));
+    h_out_opt(h_s("over_exact"),
+        pa_oversized_video(host, pa_cat(r, h_s("/img/exact.mp4"))));
+    h_out_opt(h_s("over_small"),
+        pa_oversized_video(host, pa_cat(r, h_s("/img/d.mp4"))));
+    h_out_opt(h_s("over_multi"), pa_oversized_video(host,
+        pa_cat3(pa_cat(r, h_s("/img/v15a.mp4 ")), r, h_s("/img/v15b.mp4"))));
+    h_out_opt(h_s("over_cross_image"), pa_oversized_video(host,
+        pa_cat3(pa_cat(r, h_s("/img/big.png ")), r, h_s("/img/d.mp4"))));
+    h_out_opt(h_s("over_missing"), pa_oversized_video(host,
+        pa_cat3(pa_cat(r, h_s("/img/over.mp4 ")), r, h_s("/img/no.mp4"))));
+    h_out_opt(h_s("over_txt"), pa_oversized_video(host,
+        pa_cat3(pa_cat(r, h_s("/img/e.txt ")), r, h_s("/img/over.mp4"))));
+    h_out_opt(h_s("over_dir"),
+        pa_oversized_video(host, pa_cat(r, h_s("/img/dir.png"))));
+    h_out_opt(h_s("over_text"), pa_oversized_video(host, h_s("hello world")));
+    h_out_opt(h_s("over_empty"), pa_oversized_video(host, h_s("")));
+}
+
+fn h_big_str(byte: i64, n: i64) -> Str {
+    // doubling construction for the 20MB capture cases
+    let s: Str = pa_char_str(byte);
+    while pa_len(s) < n {
+        s = pa_cat(s, s);
+    }
+    return pa_sub(s, 0, n);
+}
+
+fn h_clip_scenario(host: &PaHost, name: string, dir: Str) {
+    let nname: Str = h_s(name);
+    host.path_env = dir;
+    host.has_path_env = true;
+    match pa_read_clipboard(host) {
+        Some(clip) => {
+            match clip {
+                PaClipboard::PaImage(mime, data) => {
+                    h_out_raw(nname, pa_cat3(h_s("image:"), h_esc(mime),
+                        pa_cat3(h_s(","), h_esc(data), h_s(""))));
+                },
+                PaClipboard::PaText(t) => {
+                    h_out_raw(nname, pa_cat(h_s("text:"), h_esc(t)));
+                }
+            };
+        },
+        None => { h_out_raw(nname, h_s("none")); }
+    };
+}
+
+fn h_tool(host: &PaHost, dir: Str, name: string) {
+    let nname: Str = h_s(name);
+    h_add_file(host, pa_cat3(dir, h_s("/"), nname), h_s("script"));
+}
+
+fn h_clipboard(host: &PaHost) {
+    let r: Str = h_root();
+    h_add_dir(host, pa_cat(r, h_s("/binw")));
+    h_tool(host, pa_cat(r, h_s("/binw")), "wl-paste");
+    h_add_dir(host, pa_cat(r, h_s("/binw/xclip")));
+    host.path_env = pa_cat(r, h_s("/binw:/nonexistent"));
+    host.has_path_env = true;
+    h_out_bool(h_s("which_found"), pa_which(host, h_s("wl-paste")));
+    h_out_bool(h_s("which_dir"), pa_which(host, h_s("xclip")));
+    h_out_bool(h_s("which_missing"), pa_which(host, h_s("xsel")));
+    host.path_env = pa_cat3(h_s(":"), r, h_s("/binw:"));
+    h_out_bool(h_s("which_empty_elems"), pa_which(host, h_s("wl-paste")));
+    host.path_env = h_s("");
+    h_out_bool(h_s("which_empty_path"), pa_which(host, h_s("wl-paste")));
+    // run_capture direct
+    h_add_dir(host, pa_cat(r, h_s("/binr")));
+    h_tool(host, pa_cat(r, h_s("/binr")), "echoer");
+    h_tool(host, pa_cat(r, h_s("/binr")), "failer");
+    h_tool(host, pa_cat(r, h_s("/binr")), "sleeper");
+    h_tool(host, pa_cat(r, h_s("/binr")), "bigout");
+    h_tool(host, pa_cat(r, h_s("/binr")), "exactout");
+    host.path_env = pa_cat(r, h_s("/binr"));
+    h_script(host, "echoer world", true, h_s("hello world"));
+    h_script(host, "echoer x", true, h_s("hello x"));
+    h_script(host, "failer", false, h_s(""));
+    h_script(host, "sleeper", false, h_s(""));
+    h_script(host, "bigout", true, h_big_str(65, 22020096));
+    h_script(host, "exactout", true, h_big_str(66, 20971520));
+    let a1: Vec<Str> = pa_argv2("echoer", "world");
+    h_out_opt(h_s("capture_ok"), pa_run_capture(host, 2.0, &a1));
+    let a2: Vec<Str> = pa_argv1("failer");
+    h_out_opt(h_s("capture_fail"), pa_run_capture(host, 2.0, &a2));
+    let a3: Vec<Str> = pa_argv1("no-such-tool-xyz");
+    h_out_opt(h_s("capture_missing"), pa_run_capture(host, 2.0, &a3));
+    let a0: Vec<Str> = Vec::new();
+    h_out_opt(h_s("capture_empty_argv"), pa_run_capture(host, 2.0, &a0));
+    let a4: Vec<Str> = pa_argv2("echoer", "x");
+    h_out_opt(h_s("capture_timeout0"), pa_run_capture(host, 0.0, &a4));
+    h_out_opt(h_s("capture_timeout_neg"), pa_run_capture(host, 0.0 - 1.5, &a4));
+    let a5: Vec<Str> = pa_argv1("sleeper");
+    h_out_opt(h_s("capture_sleep_timeout"), pa_run_capture(host, 0.3, &a5));
+    let a6: Vec<Str> = pa_argv1("bigout");
+    match pa_run_capture(host, 2.0, &a6) {
+        Some(s) => { h_out_int(h_s("capture_big_len"), pa_len(s)); },
+        None => { h_out_raw(h_s("capture_big_len"), h_s("none")); }
+    };
+    let a7: Vec<Str> = pa_argv1("exactout");
+    match pa_run_capture(host, 2.0, &a7) {
+        Some(s) => { h_out_int(h_s("capture_exact_len"), pa_len(s)); },
+        None => { h_out_raw(h_s("capture_exact_len"), h_s("none")); }
+    };
+    // read_clipboard scenarios
+    let da: Str = pa_cat(r, h_s("/clip_a"));
+    h_add_dir(host, da); h_tool(host, da, "wl-paste");
+    h_script(host, "wl-paste --type image/png", true,
+        pa_cat(h_unhex("89504e470d0a1a0a"), h_s("DATA")));
+    h_clip_scenario(host, "clip_wl_image", da);
+    let db: Str = pa_cat(r, h_s("/clip_b"));
+    h_add_dir(host, db); h_tool(host, db, "wl-paste"); h_tool(host, db, "xclip");
+    h_script(host, "wl-paste --type image/png", true, h_s("not an image"));
+    h_script(host, "xclip -selection clipboard -t image/png -o", true,
+        pa_cat(h_unhex("ffd8ffe0"), h_s("JPEG")));
+    h_clip_scenario(host, "clip_xclip_jpeg", db);
+    let dc: Str = pa_cat(r, h_s("/clip_c"));
+    h_add_dir(host, dc); h_tool(host, dc, "wl-paste");
+    h_script(host, "wl-paste --type image/png", true, h_s("plain"));
+    h_script(host, "wl-paste --no-newline", true, h_s("hello text"));
+    h_clip_scenario(host, "clip_wl_text", dc);
+    let dd: Str = pa_cat(r, h_s("/clip_d"));
+    h_add_dir(host, dd); h_tool(host, dd, "xsel");
+    h_script(host, "xsel --clipboard --output", true, h_s("GIF89a...."));
+    h_clip_scenario(host, "clip_xsel_gif", dd);
+    let de: Str = pa_cat(r, h_s("/clip_e"));
+    h_add_dir(host, de); h_tool(host, de, "pngpaste");
+    h_script(host, "pngpaste -", true,
+        pa_cat3(h_s("RIFF"), h_unhex("04000000"), h_s("WEBPxx")));
+    h_clip_scenario(host, "clip_pngpaste_webp", de);
+    let df: Str = pa_cat(r, h_s("/clip_f"));
+    h_add_dir(host, df); h_tool(host, df, "wl-paste"); h_tool(host, df, "pbpaste");
+    h_script(host, "wl-paste --type image/png", true, h_s(""));
+    h_script(host, "wl-paste --no-newline", true, h_s(""));
+    h_script(host, "pbpaste", true, h_s("mac text"));
+    h_clip_scenario(host, "clip_pbpaste_text", df);
+    let dg: Str = pa_cat(r, h_s("/clip_g"));
+    h_add_dir(host, dg); h_tool(host, dg, "wl-paste"); h_tool(host, dg, "xclip");
+    h_script(host, "xclip -selection clipboard -t image/png -o", false, h_s(""));
+    h_script(host, "xclip -selection clipboard -o", false, h_s(""));
+    h_clip_scenario(host, "clip_all_empty", dg);
+    let dh: Str = pa_cat(r, h_s("/clip_h"));
+    h_add_dir(host, dh);
+    h_clip_scenario(host, "clip_none", dh);
+    let di: Str = pa_cat(r, h_s("/clip_i"));
+    h_add_dir(host, di); h_tool(host, di, "wl-paste"); h_tool(host, di, "xclip");
+    h_script(host, "wl-paste --type image/png", false, h_s(""));
+    h_script(host, "wl-paste --no-newline", false, h_s(""));
+    h_script(host, "xclip -selection clipboard -t image/png -o", true, h_s("junk"));
+    h_script(host, "xclip -selection clipboard -o", true, h_s("x text"));
+    h_clip_scenario(host, "clip_wl_fail_xclip_text", di);
+    let dj: Str = pa_cat(r, h_s("/clip_j"));
+    h_add_dir(host, dj); h_tool(host, dj, "wl-paste");
+    h_script(host, "wl-paste --type image/png", false, h_s(""));
+    h_script(host, "wl-paste --no-newline", true, h_s("after sleep"));
+    h_clip_scenario(host, "clip_wl_sleep", dj);
+}
+
+fn h_media(host: &PaHost) {
+    let r: Str = h_root();
+    h_add_dir(host, pa_cat(r, h_s("/media1")));
+    let dir: Str = pa_cat(r, h_s("/media1/prompt-media"));
+    h_out_opt(h_s("kept_write_png"),
+        pa_write_kept_media(host, dir, h_s("image/png"), h_s("UE5HREFUQQ==")));
+    h_dump_fs(host, "kept_fs1", pa_cat(r, h_s("/media1")));
+    // age the kept file, then write again (exists -> touch)
+    let i: i64 = 0;
+    while i < len(host.files) {
+        let e: PaFsEntry = host.files[i];
+        if e.kind == 0 && pa_starts(e.path, pa_cat(dir, h_s("/"))) {
+            h_set_age(host, e.path, 90000);
+        };
+        i = i + 1;
+    }
+    h_out_opt(h_s("kept_write_again"),
+        pa_write_kept_media(host, dir, h_s("image/png"), h_s("UE5HREFUQQ==")));
+    h_dump_fs(host, "kept_fs2", pa_cat(r, h_s("/media1")));
+    h_out_opt(h_s("kept_write_unknown"),
+        pa_write_kept_media(host, dir, h_s("video/x-custom"), h_s("aGVsbG8=")));
+    h_out_opt(h_s("kept_write_bad64"),
+        pa_write_kept_media(host, dir, h_s("image/gif"), h_s("!!not-base64!!")));
+    h_out_opt(h_s("kept_write_partial64"),
+        pa_write_kept_media(host, dir, h_s("image/gif"), h_s("aGVsbG8")));
+    h_dump_fs(host, "kept_fs3", pa_cat(r, h_s("/media1")));
+    h_out_opt(h_s("kept_write_noparent"), pa_write_kept_media(
+        host, pa_cat(r, h_s("/nope/prompt-media")), h_s("image/png"),
+        h_s("UE5HREFUQQ==")));
+    h_add_file(host, pa_cat(r, h_s("/mediafile")), h_s("x"));
+    h_out_opt(h_s("kept_write_dirfile"), pa_write_kept_media(
+        host, pa_cat(r, h_s("/mediafile")), h_s("image/png"),
+        h_s("UE5HREFUQQ==")));
+    h_dump_fs(host, "kept_fs4", pa_cat(r, h_s("/mediafile")));
+    // persistable_entry
+    let state: Str = pa_cat(r, h_s("/state_p"));
+    h_add_dir(host, state);
+    let e1: PaHistoryEntry = h_entry(h_s("hello"));
+    e1.files.push(h_chip(h_s("data:image/png;base64,UE5HREFUQQ=="),
+        None, None, "[Image 1]", 0, 9));
+    e1.files.push(h_chip(h_s("data:application/pdf;base64,UERG"),
+        None, None, "[PDF 1]", 10, 17));
+    e1.files.push(h_chip(h_s("https://x/y.png"),
+        None, None, "[Image 2]", 18, 27));
+    h_out_raw(h_s("persist_nopath"),
+        h_dump_entry(pa_persistable_entry(host, state, e1)));
+    h_dump_fs(host, "persist_fs1", state);
+    h_add_file(host, pa_cat(r, h_s("/local.png")), h_s("LOCAL"));
+    let e2: PaHistoryEntry = h_entry(h_s("with local"));
+    e2.files.push(h_chip(h_s("data:image/png;base64,UE5HREFUQQ=="),
+        None, Some(pa_cat(r, h_s("/local.png"))), "[Image 1]", 0, 9));
+    h_out_raw(h_s("persist_local"),
+        h_dump_entry(pa_persistable_entry(host, state, e2)));
+    let e3: PaHistoryEntry = h_entry(h_s("gone"));
+    e3.files.push(h_chip(h_s("data:image/png;base64,R09ORQ=="),
+        None, Some(pa_cat(state, h_s("/prompt-media/deadbeef.png"))),
+        "[Image 1]", 0, 9));
+    h_out_raw(h_s("persist_gone"),
+        h_dump_entry(pa_persistable_entry(host, state, e3)));
+    h_dump_fs(host, "persist_fs2", state);
+    let state_bad: Str = pa_cat(r, h_s("/state_bad"));
+    h_add_dir(host, state_bad);
+    h_add_file(host, pa_cat(state_bad, h_s("/prompt-media")), h_s("iamfile"));
+    h_out_raw(h_s("persist_writefail"),
+        h_dump_entry(pa_persistable_entry(host, state_bad, e1)));
+    h_prune(host);
+}
+
+fn h_mk_prune_state(host: &PaHost, name: string,
+                    history: Option<Str>, stash: Option<Str>) -> Str {
+    let st: Str = pa_cat3(h_root(), h_s("/"), h_s(name));
+    h_add_dir(host, st);
+    h_add_dir(host, pa_cat(st, h_s("/prompt-media")));
+    match history {
+        Some(h) => { h_add_file(host, pa_cat(st, h_s("/prompt-history.jsonl")), h); },
+        None => { }
+    };
+    match stash {
+        Some(s) => { h_add_file(host, pa_cat(st, h_s("/prompt-stash.jsonl")), s); },
+        None => { }
+    };
+    return st;
+}
+
+fn h_prune_file(host: &PaHost, st: Str, fname: string, age: i64) {
+    let path: Str = pa_cat3(st, h_s("/prompt-media/"), h_s(fname));
+    h_add_file(host, path, h_s("data"));
+    h_set_age(host, path, age);
+}
+
+fn h_prune(host: &PaHost) {
+    let st1: Str = h_mk_prune_state(host, "prune1",
+        Some(h_s("{\"text\":\"see kept1.png here\"}\n")),
+        Some(h_s("stash mentions kept2.png\n")));
+    h_prune_file(host, st1, "kept1.png", 90000);
+    h_prune_file(host, st1, "kept2.png", 90000);
+    h_prune_file(host, st1, "orphan_old.png", 90000);
+    h_prune_file(host, st1, "orphan_young.png", 80000);
+    h_prune_file(host, st1, "orphan_edge_old.png", 86410);
+    h_prune_file(host, st1, "orphan_edge_young.png", 86390);
+    h_prune_file(host, st1, "kept1.png.bak", 90000);
+    h_add_dir(host, pa_cat(st1, h_s("/prompt-media/subdir")));
+    h_set_age(host, pa_cat(st1, h_s("/prompt-media/subdir")), 90000);
+    h_add(host, pa_cat(st1, h_s("/prompt-media/fifo_old")), 2, h_s(""), 0);
+    let raised1: bool = pa_prune_prompt_media(host, st1);
+    h_dump_fs(host, "prune_fs1", st1);
+    let st2: Str = h_mk_prune_state(host, "prune2", None, None);
+    h_prune_file(host, st2, "orphan.png", 90000);
+    let raised2: bool = pa_prune_prompt_media(host, st2);
+    h_dump_fs(host, "prune_fs2", st2);
+    let st3: Str = pa_cat(h_root(), h_s("/prune3"));
+    h_add_dir(host, st3);
+    h_add_dir(host, pa_cat(st3, h_s("/prompt-media")));
+    h_add_dir(host, pa_cat(st3, h_s("/prompt-history.jsonl")));
+    h_prune_file(host, st3, "orphan.png", 90000);
+    let raised3: bool = pa_prune_prompt_media(host, st3);
+    h_dump_fs(host, "prune_fs3", st3);
+    let st4: Str = pa_cat(h_root(), h_s("/prune4"));
+    h_add_dir(host, st4);
+    h_add_dir(host, pa_cat(st4, h_s("/prompt-media")));
+    h_add_dir(host, pa_cat(st4, h_s("/prompt-stash.jsonl")));
+    h_prune_file(host, st4, "orphan.png", 90000);
+    let raised4: bool = pa_prune_prompt_media(host, st4);
+    h_dump_fs(host, "prune_fs4", st4);
+    let raised5: bool = pa_prune_prompt_media(
+        host, pa_cat(h_root(), h_s("/prune_missing")));
+    h_out_raw(h_s("prune_missing_done"), h_s("ok"));
+    let st5: Str = pa_cat(h_root(), h_s("/prune5"));
+    h_add_dir(host, st5);
+    h_add_dir(host, pa_cat(st5, h_s("/prompt-media")));
+    let raised6: bool = pa_prune_prompt_media(host, st5);
+    h_dump_fs(host, "prune_fs5", st5);
+}
+
+fn h_history_json1(host: &PaHost) {
+    let full: PaHistoryEntry = PaHistoryEntry {
+        text: pa_cat3(h_s("hello \"world\" "), h_unhex("c3a901"), h_s("")),
+        mode: PaMode::PaShell,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+    full.pasted.push(PaPasted {
+        text: h_s("pasted \"text\"\nline2"), label: h_s("[Pasted ~2 lines]"),
+        start: 3, stop: 20,
+    });
+    full.mentions.push(h_mention(PaMentionKind::PaMkAgent, "builder", 0, 8, "@builder"));
+    full.mentions.push(h_mention(PaMentionKind::PaMkSkill, "review", 9, 16, "@review"));
+    full.mentions.push(h_mention(PaMentionKind::PaMkFile, "src/main.ml", 17, 29, "@src/main.ml"));
+    full.mentions.push(h_mention(PaMentionKind::PaMkReference, "docs/spec.md", 30, 43, "@docs/spec.md"));
+    full.files.push(h_chip(h_s("data:image/png;base64,AA=="),
+        Some(h_s("a.png")), Some(h_s("/tmp/a.png")), "[Image 1]", 44, 53));
+    full.files.push(h_chip(h_s("file:///tmp/b.mp4"),
+        None, None, "[Video 1]", 54, 63));
+    let j1: JsonT = pa_entry_to_json(host, full);
+    h_out(h_s("entry_json_full"), jsonm_to_string(&j1));
+    let j2: JsonT = pa_entry_to_json(host, h_entry(h_s("")));
+    h_out(h_s("entry_json_empty"), jsonm_to_string(&j2));
+    let plain: PaHistoryEntry = h_entry(h_s("plain"));
+    plain.files.push(h_chip(h_s("u"), None, None, "l", 0, 1));
+    let j3: JsonT = pa_entry_to_json(host, plain);
+    h_out(h_s("entry_json_normal"), jsonm_to_string(&j3));
+}
+
+fn h_history_json2(host: &PaHost) {
+
+    let cases: Vec<Str> = Vec::new();
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[]}"));
+    cases.push(h_s("{\"text\":\"hi\"}"));
+    cases.push(h_s("{\"pasted\":[]}"));
+    cases.push(h_s("{\"text\":5,\"pasted\":[]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[{\"text\":\"p\",\"source\":{\"start\":1,\"end\":4,\"text\":\"[P]\"}},{\"bad\":1},{\"text\":\"q\"}]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"files\":[{\"uri\":\"data:image/png;base64,AA\",\"mention\":{\"start\":0,\"end\":9,\"text\":\"[Image 1]\"},\"name\":\"a.png\",\"path\":\"/tmp/a.png\"},{\"uri\":\"file:///x.mp4\"},{\"nouri\":1}]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"files\":[{\"uri\":\"file:///src/main.ml\",\"mention\":{\"start\":0,\"end\":12,\"text\":\"@src/main.ml\"},\"name\":\"src/main.ml\"},{\"uri\":\"file:///y\",\"mention\":{\"start\":13,\"end\":15,\"text\":\"@y\"}}]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"agents\":[{\"name\":\"builder\",\"mention\":{\"start\":0,\"end\":8,\"text\":\"@builder\"}}],\"skills\":[{\"id\":\"review\",\"mention\":{\"start\":9,\"end\":16,\"text\":\"@review\"}}],\"mode\":\"shell\"}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"mode\":\"other\"}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[{\"text\":\"p\",\"source\":{\"start\":1.5,\"end\":4,\"text\":\"[P]\"}}]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"files\":[{\"uri\":\"u\",\"mention\":{\"start\":\"3\",\"end\":9,\"text\":\"[Image 1]\"}}]}"));
+    cases.push(h_s("{\"text\":\"first\",\"text\":\"second\",\"pasted\":[]}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"files\":\"nope\",\"agents\":{}}"));
+    cases.push(h_s("{\"text\":\"hi\",\"pasted\":[],\"agents\":[{\"mention\":{\"start\":0,\"end\":1,\"text\":\"@x\"}},{\"name\":\"y\"}]}"));
+    cases.push(h_s("[1,2,3]"));
+    cases.push(h_s("\"just a string\""));
+    let i: i64 = 0;
+    while i < len(cases) {
+        match jsonm_parse(cases[i]) {
+            Some(json) => {
+                let name: Str = h_name("entry_of_", i);
+                let r: PaEntryResult = pa_entry_of_json(&json);
+                if r.state == 2 {
+                    h_out_raw(name, h_s("raised"));
+                } else if r.state == 0 {
+                    h_out_raw(name, h_s("none"));
+                } else {
+                    h_out_raw(name, pa_cat(h_s("some:"), h_dump_entry(r.entry)));
+                };
+            },
+            None => { h_out_raw(h_name("entry_of_", i), h_s("parse-none")); }
+        };
+        i = i + 1;
+    }
+}
+
+fn h_entry_num_src(raw: Str) -> JsonT {
+    let src_fields: Vec<JsonTField> = Vec::new();
+    src_fields.push(pa_jfield("start", JsonT::JNumber(raw)));
+    src_fields.push(pa_jfield("end", JsonT::JNumber(h_s("9"))));
+    src_fields.push(pa_jfield("text", pa_jstr(h_s("[P]"))));
+    return JsonT::JObject(src_fields);
+}
+
+fn h_entry_num_item(raw: Str) -> JsonT {
+    let item_fields: Vec<JsonTField> = Vec::new();
+    item_fields.push(pa_jfield("text", pa_jstr(h_s("p"))));
+    item_fields.push(pa_jfield("source", h_entry_num_src(raw)));
+    return JsonT::JObject(item_fields);
+}
+
+fn h_entry_num_json(raw: Str) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(h_entry_num_item(raw));
+    let top: Vec<JsonTField> = Vec::new();
+    top.push(pa_jfield("text", pa_jstr(h_s("n"))));
+    top.push(pa_jfield("pasted", JsonT::JArray(items)));
+    return JsonT::JObject(top);
+}
+
+fn h_history_json3(host: &PaHost) {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(h_s("0x10")); raws.push(h_s("0o17")); raws.push(h_s("1_000"));
+    raws.push(h_s("+5")); raws.push(h_s("4611686018427387903"));
+    raws.push(h_s("4611686018427387904")); raws.push(h_s("0x4000000000000000"));
+    raws.push(h_s("1e3")); raws.push(h_s(""));
+    let i: i64 = 0;
+    while i < len(raws) {
+        let json: JsonT = h_entry_num_json(raws[i]);
+        let r: PaEntryResult = pa_entry_of_json(&json);
+        let name: Str = h_name("entry_num_", i);
+        if r.state == 2 {
+            h_out_raw(name, h_s("raised"));
+        } else if r.state == 0 {
+            h_out_raw(name, h_s("none"));
+        } else {
+            h_out_raw(name, pa_cat(h_s("some:"), h_dump_entry(r.entry)));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_history_json4(host: &PaHost) {
+
+    h_out_entries_result("parse_hist_mixed", pa_parse_history(h_s(
+        "{\"text\":\"one\",\"pasted\":[]}\nnot json\n\n{\"text\":\"two\",\"pasted\":[],\"mode\":\"shell\"}\n{\"bad\":1}\n")));
+    h_out_entries_result("parse_hist_empty", pa_parse_history(h_s("")));
+    h_out_entries_result("parse_hist_crlf", pa_parse_history(h_s(
+        "{\"text\":\"one\",\"pasted\":[]}\r\n")));
+    let many: Str = h_s("");
+    let k: i64 = 0;
+    while k < 55 {
+        many = pa_cat(many, pa_cat3(h_s("{\"text\":\"e"),
+            pa_i64_str(k), h_s("\",\"pasted\":[]}\n")));
+        k = k + 1;
+    }
+    h_out_entries_result("parse_hist_cap", pa_parse_history(many));
+    h_out_entries_result("parse_hist_raised", pa_parse_history(h_s(
+        "{\"text\":\"ok\",\"pasted\":[]}\n{\"text\":\"bad\",\"pasted\":[{\"text\":\"p\",\"source\":{\"start\":1.5,\"end\":2,\"text\":\"x\"}}]}\n")));
+}
+
+fn h_history_json(host: &PaHost) {
+    h_history_json1(host);
+    h_history_json2(host);
+    h_history_json3(host);
+    h_history_json4(host);
+}
+
+fn h_replace_file(host: &PaHost, path: Str, content: Str) {
+    let idx: i64 = pa_fs_index(host, path);
+    if idx >= 0 {
+        let e: PaFsEntry = host.files[idx];
+        host.files[idx] = PaFsEntry {
+            path: e.path, kind: 0, content: content,
+            size: pa_len(content), mtime: host.now,
+            readable: true, writable: true,
+        };
+    } else {
+        h_add_file(host, path, content);
+    };
+}
+
+fn h_history_fs1(host: &PaHost) {
+    let r: Str = h_root();
+    let st: Str = pa_cat(r, h_s("/hist1"));
+    h_add_dir(host, st);
+    h_out_entries_result("load_missing", pa_load_history(host, st));
+    h_dump_fs(host, "load_missing_fs", st);
+    h_add_file(host, pa_cat(st, h_s("/prompt-history.jsonl")), h_s(
+        "{\"text\":\"one\",\"pasted\":[]}\ngarbage\n{\"text\":\"two\",\"pasted\":[]}\n"));
+    h_out_entries_result("load_heal", pa_load_history(host, st));
+    h_dump_fs(host, "load_heal_fs", st);
+    h_replace_file(host, pa_cat(st, h_s("/prompt-history.jsonl")),
+        h_s("garbage only\n"));
+    h_out_entries_result("load_invalid", pa_load_history(host, st));
+    h_dump_fs(host, "load_invalid_fs", st);
+    h_replace_file(host, pa_cat(st, h_s("/prompt-history.jsonl")), h_s(""));
+    h_out_entries_result("load_empty", pa_load_history(host, st));
+    h_dump_fs(host, "load_empty_fs", st);
+    let st2: Str = pa_cat(r, h_s("/hist2"));
+    h_add_dir(host, st2);
+    let e1: PaHistoryEntry = h_entry(h_s("first"));
+    let e2: PaHistoryEntry = PaHistoryEntry {
+        text: h_s("second"), mode: PaMode::PaShell,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+    let empty_entries: Vec<PaHistoryEntry> = Vec::new();
+    h_out_entries_result("append_first",
+        pa_append_history(host, st2, &empty_entries, e1));
+    h_dump_fs(host, "append_fs1", st2);
+    let one: Vec<PaHistoryEntry> = Vec::new();
+    one.push(e1);
+    h_out_entries_result("append_dup",
+        pa_append_history(host, st2, &one, e1));
+    h_dump_fs(host, "append_fs2", st2);
+    h_out_entries_result("append_second",
+        pa_append_history(host, st2, &one, e2));
+    h_dump_fs(host, "append_fs3", st2);
+    let e_img: PaHistoryEntry = h_entry(h_s("with image"));
+    e_img.files.push(h_chip(h_s("data:image/png;base64,UE5HREFUQQ=="),
+        None, None, "[Image 1]", 0, 9));
+    let two: Vec<PaHistoryEntry> = Vec::new();
+    two.push(e1); two.push(e2);
+    h_out_entries_result("append_image",
+        pa_append_history(host, st2, &two, e_img));
+    h_dump_fs(host, "append_fs4", st2);
+}
+
+fn h_history_fs2(host: &PaHost) {
+    let r: Str = h_root();
+    let e1: PaHistoryEntry = h_entry(h_s("first"));
+    let e2: PaHistoryEntry = PaHistoryEntry {
+        text: h_s("second"), mode: PaMode::PaShell,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+    let empty_entries: Vec<PaHistoryEntry> = Vec::new();
+    let one: Vec<PaHistoryEntry> = Vec::new();
+    one.push(e1);
+    let two: Vec<PaHistoryEntry> = Vec::new();
+    two.push(e1); two.push(e2);
+    let st3: Str = pa_cat(r, h_s("/hist3"));
+    h_add_dir(host, st3);
+    h_add_dir(host, pa_cat(st3, h_s("/prompt-media")));
+    h_add_file(host, pa_cat(st3, h_s("/prompt-media/orphan.png")), h_s("data"));
+    h_set_age(host, pa_cat(st3, h_s("/prompt-media/orphan.png")), 90000);
+    let fifty: Vec<PaHistoryEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < 50 {
+        fifty.push(h_entry(pa_cat(h_s("e"), pa_i64_str(i))));
+        i = i + 1;
+    }
+    h_out_entries_result("append_trim",
+        pa_append_history(host, st3, &fifty, h_entry(h_s("newest"))));
+    h_dump_fs(host, "append_trim_fs", st3);
+}
+
+fn h_history_fs3(host: &PaHost) {
+    let r: Str = h_root();
+    let e1: PaHistoryEntry = h_entry(h_s("first"));
+    let e2: PaHistoryEntry = PaHistoryEntry {
+        text: h_s("second"), mode: PaMode::PaShell,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+    };
+    let empty_entries: Vec<PaHistoryEntry> = Vec::new();
+    let one: Vec<PaHistoryEntry> = Vec::new();
+    one.push(e1);
+    let two: Vec<PaHistoryEntry> = Vec::new();
+    two.push(e1); two.push(e2);
+    let st4: Str = pa_cat(r, h_s("/hist4"));
+    h_add_dir(host, st4);
+    h_add_dir(host, pa_cat(st4, h_s("/prompt-history.jsonl")));
+    h_out_entries_result("load_dir", pa_load_history(host, st4));
+    h_out_entries_result("append_dir",
+        pa_append_history(host, st4, &empty_entries, e1));
+    h_dump_fs(host, "hist_dir_fs", st4);
+    let wp: Str = pa_cat(r, h_s("/written.jsonl"));
+    pa_write_history(host, wp, &two);
+    let widx: i64 = pa_fs_index(host, wp);
+    h_out(h_s("write_history_content"), host.files[widx].content);
+    pa_write_history(host, pa_cat(r, h_s("/no-dir/written.jsonl")), &one);
+    h_out_bool(h_s("write_history_noparent"),
+        pa_file_exists(host, pa_cat(r, h_s("/no-dir/written.jsonl"))));
+}
+
+fn h_history_fs(host: &PaHost) {
+    h_history_fs1(host);
+    h_history_fs2(host);
+    h_history_fs3(host);
+}
+
+fn h_payloads(host: &PaHost) {
+    let r: Str = h_root();
+    h_add_dir(host, pa_cat(r, h_s("/pay")));
+    h_add_file(host, pa_cat(r, h_s("/pay/a.png")), h_s("PNGDATA"));
+    h_add_file(host, pa_cat(r, h_s("/pay/b.mp4")), h_s("VID"));
+    h_add_file(host, pa_cat(r, h_s("/pay/c.xyz")), h_s("XYZ"));
+    h_add_file(host, pa_cat(r, h_s("/pay/d")), h_s("NOEXT"));
+    h_add_file(host, pa_cat(r, h_s("/pay/e.pdf")), h_s("%PDF"));
+    h_add_file(host, pa_cat(r, h_s("/pay/f.svg")), h_s("<svg/>"));
+    h_out_opt(h_s("kept_nonfile"), pa_kept_uri(host,
+        h_chip(h_s("data:image/png;base64,AA=="), None, None, "[Image 1]", 0, 9)));
+    h_out_opt(h_s("kept_nopath"), pa_kept_uri(host,
+        h_chip(h_s("file:///pay/a.png"), None, None, "[Image 1]", 0, 9)));
+    h_out_opt(h_s("kept_png"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/a.png")), None,
+            Some(pa_cat(r, h_s("/pay/a.png"))), "[Image 1]", 0, 9)));
+    h_out_opt(h_s("kept_mp4"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/b.mp4")), None,
+            Some(pa_cat(r, h_s("/pay/b.mp4"))), "[Video 1]", 0, 9)));
+    h_out_opt(h_s("kept_xyz"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/c.xyz")), None,
+            Some(pa_cat(r, h_s("/pay/c.xyz"))), "[Video 1]", 0, 9)));
+    h_out_opt(h_s("kept_noext"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/d")), None,
+            Some(pa_cat(r, h_s("/pay/d"))), "[Video 1]", 0, 9)));
+    h_out_opt(h_s("kept_pdf"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/e.pdf")), None,
+            Some(pa_cat(r, h_s("/pay/e.pdf"))), "[PDF 1]", 0, 7)));
+    h_out_opt(h_s("kept_svg"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/f.svg")), None,
+            Some(pa_cat(r, h_s("/pay/f.svg"))), "[Image 1]", 0, 9)));
+    h_out_opt(h_s("kept_missing"), pa_kept_uri(host,
+        h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/no.png")), None,
+            Some(pa_cat(r, h_s("/pay/no.png"))), "[Image 1]", 0, 9)));
+    let empty_files: Vec<PaFileChip> = Vec::new();
+    h_files_json(host, "files_json_empty", &empty_files);
+    let mixed: Vec<PaFileChip> = Vec::new();
+    mixed.push(h_chip(h_s("data:image/png;base64,AA=="),
+        Some(h_s("a.png")), None, "[Image 1]", 0, 9));
+    mixed.push(h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/no.png")), None,
+        Some(pa_cat(r, h_s("/pay/no.png"))), "[Image 2]", 10, 19));
+    mixed.push(h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/b.mp4")), None,
+        Some(pa_cat(r, h_s("/pay/b.mp4"))), "[Video 1]", 20, 29));
+    h_files_json(host, "files_json_mixed", &mixed);
+    let dropped: Vec<PaFileChip> = Vec::new();
+    dropped.push(h_chip(pa_cat3(h_s("file://"), r, h_s("/pay/no.png")), None,
+        Some(pa_cat(r, h_s("/pay/no.png"))), "[Image 1]", 0, 9));
+    h_files_json(host, "files_json_alldropped", &dropped);
+}
+
+fn h_payloads2(host: &PaHost) {
+    let r: Str = h_root();
+    let mentions: Vec<PaMention> = Vec::new();
+    mentions.push(h_mention(PaMentionKind::PaMkAgent, "builder", 0, 8, "@builder"));
+    mentions.push(h_mention(PaMentionKind::PaMkSkill, "review", 9, 16, "@review"));
+    mentions.push(h_mention(PaMentionKind::PaMkFile, "src/main.ml", 17, 29, "@src/main.ml"));
+    mentions.push(h_mention(PaMentionKind::PaMkReference, "/abs/spec.md", 30, 43, "@/abs/spec.md"));
+    mentions.push(h_mention(PaMentionKind::PaMkAgent, "tester", 44, 51, "@tester"));
+    let agents: Vec<Json> = pa_agents_json(&mentions);
+    h_out_raw(h_s("agents_json"), pa_cat3(h_s("["), h_join_msg(&agents), h_s("]")));
+    let skills: Vec<Json> = pa_skills_json(&mentions);
+    h_out_raw(h_s("skills_json"), pa_cat3(h_s("["), h_join_msg(&skills), h_s("]")));
+    let mfiles: Vec<Json> = pa_mention_files_json(host, &mentions);
+    h_out_raw(h_s("mention_files_json"),
+        pa_cat3(h_s("["), h_join_msg(&mfiles), h_s("]")));
+    let no_mentions: Vec<PaMention> = Vec::new();
+    let agents0: Vec<Json> = pa_agents_json(&no_mentions);
+    h_out_raw(h_s("agents_json_empty"),
+        pa_cat3(h_s("["), h_join_msg(&agents0), h_s("]")));
+}
+
+fn h_files_json(host: &PaHost, name: string, files: &Vec<PaFileChip>) {
+    let nname: Str = h_s(name);
+    match pa_files_json(host, files) {
+        Some(items) => {
+            h_out_raw(nname,
+                pa_cat3(h_s("some:["), h_join_msg(&items), h_s("]")));
+        },
+        None => { h_out_raw(nname, h_s("none")); }
+    };
+}
+
+fn main() {
+    let host: PaHost = pa_host_new(h_root());
+    host.now = h_now();
+    host.pid = 4242;
+    host.rand = 777;
+    h_add_dir(&host, h_root());
+    h_pure(&host);
+    h_fs_read(&host);
+    h_clipboard(&host);
+    h_media(&host);
+    h_history_json(&host);
+    h_history_fs(&host);
+    h_payloads(&host);
+    h_payloads2(&host);
+    // PATH-unset lines (oracle: env -i run)
+    host.has_path_env = false;
+    host.path_env = h_s("");
+    h_out_bool(h_s("which_unset_path"), pa_which(&host, h_s("wl-paste")));
+    match pa_read_clipboard(&host) {
+        Some(clip) => { h_out_raw(h_s("clip_unset_path"), h_s("some")); },
+        None => { h_out_raw(h_s("clip_unset_path"), h_s("none")); }
+    };
+}
