@@ -145,7 +145,6 @@ fn cases_d1(cwd: Str, fixdir: Str) {
     let paths: GlobalPaths = gp_of_env_from(env, cwd, lit(""));
     let discovered: CdSources = cd_discover_from(cwd, true, true, true, None,
         paths, str_cat(fixdir, lit("/proj/a/b/c")));
-    plan_case(cwd, &discovered, "plan[discovered]=");
     let no_refs: Vec<Str> = Vec::new();
     let probes: Vec<Str> = Vec::new();
     probes.push(str_cat(fixdir, lit("/proj/a/opencode.json")));

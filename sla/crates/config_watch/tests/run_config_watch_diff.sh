@@ -15,7 +15,8 @@ trap 'rm -rf "$WORK"' EXIT
 cp lib/global_paths.ml lib/config_discovery.ml lib/config_watch.ml sla/crates/config_watch/tests/config_watch_oracle.ml "$WORK/"
 "$OCAMLC" -I "$WORK" -o "$WORK/oracle" unix.cma "$WORK/global_paths.ml" "$WORK/config_discovery.ml" "$WORK/config_watch.ml" "$WORK/config_watch_oracle.ml"
 
-FIX="$WORK/fix"
+FIX="$EVIDENCE/fix"
+rm -rf "$FIX"
 mkdir -p "$FIX/home/.config/opencode" "$FIX/home/.claude" "$FIX/home/.agents"
 mkdir -p "$FIX/proj/a/b/c" "$FIX/proj/.opencode" "$FIX/proj/.claude" "$FIX/proj/a/.agents" "$FIX/elsewhere/opencode-dir"
 touch "$FIX/proj/a/.opencode" "$FIX/proj/a/opencode.json" "$FIX/proj/opencode.jsonc" "$FIX/home/.config/opencode/opencode.json"
@@ -31,7 +32,7 @@ ln -s "$FIX/proj/nowhere-claude" "$FIX/proj/a/.claude"
 (cd "$FIX/proj" && FIXDIR="$FIX" "$OCAMLRUN" "$WORK/oracle") > "$EVIDENCE/config_watch_ocaml.txt"
 
 : > "$EVIDENCE/config_watch_sla.txt"
-for part in p1 p2 p3 p4a p4b; do
+for part in p1 p2 p3 p4a1 p4a2 p4b; do
 if [ -s "$EVIDENCE/config_watch_sla_${part}.txt" ]; then cat "$EVIDENCE/config_watch_sla_${part}.txt" >> "$EVIDENCE/config_watch_sla.txt"; continue; fi # SKIP_DONE
 FIXDIR="$FIX" "$SLA_TEST_SLA" --run-file sla/crates/config_watch/tests/config_watch_harness_${part}.sla > "$EVIDENCE/config_watch_sla_raw_${part}.txt" 2> "$EVIDENCE/config_watch_sla_stderr_${part}.txt"
 python3 - "$EVIDENCE/config_watch_sla_raw_${part}.txt" "$EVIDENCE/config_watch_sla_${part}.txt" <<'PY'

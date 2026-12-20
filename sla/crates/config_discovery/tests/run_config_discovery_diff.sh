@@ -15,7 +15,8 @@ trap 'rm -rf "$WORK"' EXIT
 cp lib/global_paths.ml lib/config_discovery.ml sla/crates/config_discovery/tests/config_discovery_oracle.ml "$WORK/"
 "$OCAMLC" -I "$WORK" -o "$WORK/oracle" unix.cma "$WORK/global_paths.ml" "$WORK/config_discovery.ml" "$WORK/config_discovery_oracle.ml"
 
-FIX="$WORK/fix"
+FIX="$EVIDENCE/fix"
+rm -rf "$FIX"
 mkdir -p "$FIX/home/.config/opencode" "$FIX/home/.claude" "$FIX/home/.agents"
 mkdir -p "$FIX/proj/a/b/c" "$FIX/proj/.opencode" "$FIX/proj/.claude" "$FIX/proj/a/.agents" "$FIX/elsewhere/opencode-dir"
 touch "$FIX/proj/a/.opencode" "$FIX/proj/a/opencode.json" "$FIX/proj/opencode.jsonc" "$FIX/home/.config/opencode/opencode.json"
