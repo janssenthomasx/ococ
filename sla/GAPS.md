@@ -4873,3 +4873,71 @@ their local fuzzysort mirrors from before this crate
 existed. Rewiring them onto sla/crates/fuzzy is left to
 the merge/fix round; both mirrors and this crate are
 differentially pinned to lib/fuzzy.ml behavior.
+## AE4-shell_analysis-1. Host faces injected (passwd / environment)
+
+lib/shell_analysis.ml reads /etc/passwd in passwd_homes
+(~user expansion) and the process environment via
+Sys.getenv_opt in ps_replace_env ($env:NAME). The SLA port
+takes both as SaHost { passwd, env } pair tables: passwd
+rows in file order (lookup from the end, matching the
+original's cons order; an unreadable file is the empty
+table), env first-match like getenv. The differential
+runner harvests the real /etc/passwd and the exported
+test variables and injects the same tables into the
+harness, so both sides observe identical host facts.
+
+## AE4-shell_analysis-2. Permission.wildcard_match via managed_policy
+
+parse_powershell's save-pattern check calls
+Permission.wildcard_match (ignore_case=false). The port
+reuses the managed_policy crate's mp_wildcard_match,
+ported from the same lib/permission.ml Wildcard.match
+section; the oracle compiles that section verbatim as
+oracle_src/permission.ml. No other Permission surface is
+used.
+
+## AE4-shell_analysis-3. Exceptions and closure state as flags/structs
+
+Opaque_exn / Ps_opaque become an opaque flag + reason on
+the scanner state (POSIX) / budget holder (PowerShell);
+Ps_continue / Ps_break become the step function's return
+code; the ps_scan_list closure refs become the SaPsState
+struct and its finish_word/finish_command functions;
+Hashtbl skipped-index sets become Vec<i64> membership
+lists. Variants are bool-tagged structs, int options are
+has_<f> + <f> pairs, clause/hash/indexable are i64 codes
+documented at the PowerShell section head. Observable
+results (commands, words, raw_words, word_ends,
+statement_head, declaration, redirect fields, opaque
+reasons, parse/requests output) are unchanged.
+
+## AE4-shell_analysis-4. POSIX half first ported inside tool_bash
+
+The POSIX scanner/parse/requests were first ported inside
+tool_bash (G285, PowerShell unreachable there). This
+crate carries that port canonically (renamed sa_*,
+extended with word_ends/statement_head, scan_statement
+split for the fn-size guard) plus the full PowerShell
+scanner and parse branch. tool_bash still carries its
+mirror; rewiring it onto this crate is left to the
+merge/fix round, as with goal/goal_wire (G351). Both are
+differentially pinned to lib/shell_analysis.ml behavior
+for the POSIX surface.
+
+## AE4-shell_analysis-5. Differential coverage limits
+
+The differential (1507 cases + generated-input specials,
+3888 lines, whole and object mode) covers scan,
+scan_powershell, parse (both shells, home/shell/cwd
+variants), requests (once/deny variants), shell_name /
+is_powershell_shell, and the prefix/is_static_word/
+normalize_path/resolve_path/contains/ps_contains_sub/
+unverifiable_message/trim helpers, including the inputs
+of test/test_shell_analysis.ml and test/test_powershell.ml.
+Not differentially forced: budget exhaustion at exactly
+the boundary value (a here-string sub-expression storm
+past the budget is covered), passwd rows whose home
+contains ';' or '=' (the runner's spec encoding), and
+environment values containing ';' (same encoding). The
+port's own logic for those paths is the same code the
+covered cases exercise.

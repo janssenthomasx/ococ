@@ -224,4 +224,5 @@ members = [
     "server_media",
     "credential_chain",
     "fuzzy",
+    "shell_analysis",
 ]

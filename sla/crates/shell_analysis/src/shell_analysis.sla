@@ -1,0 +1,4643 @@
+// Shell_analysis -- SLA port of lib/shell_analysis.ml
+// (3516 lines: POSIX/bash/zsh scanner, PowerShell scanner,
+// parse prefixes/directories for both, permission requests).
+// Behavior-equivalent: same scan/parse/requests results,
+// same opaque reasons, same resources/words/raw_words/
+// word_ends/statement_head/declaration/redirect fields.
+//
+// Representation mappings (see GAPS.md AE4-shell_analysis-*):
+//   - OCaml string -> Str; string list -> Vec<Str>;
+//     int list -> Vec<i64>; int option -> has_<f> + <f>;
+//     string list option / string option -> Option<...>;
+//     variants -> kind/bool-tagged structs (SaScanResult.
+//     opaque, SaParseResult.opaque, SaRequestsResult.
+//     unverifiable). Opaque_exn / Ps_opaque become a flag +
+//     reason threaded through the scanner state / budget
+//     holder; Ps_continue/Ps_break become loop flags.
+//   - Host faces are injected in SaHost: passwd is the
+//     /etc/passwd (name, home) table in file order (lookup
+//     from the end, matching passwd_homes cons order; an
+//     unreadable file is the empty table) and env is the
+//     process environment for Sys.getenv_opt in
+//     ps_replace_env (first match wins, as getenv).
+//   - Permission.wildcard_match is the managed_policy
+//     crate's verified mp_wildcard_match (same lib/
+//     permission.ml source), ignore_case=false.
+//   - The POSIX half was first ported inside tool_bash
+//     (G285, where PowerShell was unreachable); this crate
+//     carries it canonically, extended with word_ends /
+//     statement_head, plus the full PowerShell scanner
+//     and parse branch. tool_bash still carries its mirror;
+//     rewiring it onto this crate is a merge-round item.
+@import "../../str_util/src/str_util.sla";
+@import "../../managed_policy/src/managed_policy.sla";
+
+// ---------- small helpers ----------
+
+fn sa_s(s: string) -> Str { return str_from_string(s); }
+fn sa_len(s: Str) -> i64 { return s.len as i64; }
+fn sa_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn sa_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+fn sa_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+fn sa_min_i(a: i64, b: i64) -> i64 { if a < b { return a; }; return b; }
+fn sa_max_i(a: i64, b: i64) -> i64 { if a > b { return a; }; return b; }
+fn sa_byte_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+fn sa_push_range_bytes(out: &Vec<u8>, s: Str, start: i64, count: i64) {
+    let i: i64 = 0;
+    while i < count {
+        out.push(sa_byte(s, start + i) as u8);
+        i = i + 1;
+    }
+}
+fn sa_index_from(s: Str, from: i64, byte: i64) -> i64 {
+    let i: i64 = from;
+    if i < 0 { i = 0; };
+    while i < sa_len(s) {
+        if sa_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+fn sa_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < sa_len(s) {
+        if sa_byte(s, i) == byte {
+            out.push(sa_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(sa_sub(s, start, sa_len(s) - start));
+    return out;
+}
+fn sa_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn sa_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sa_len(s) {
+        let b: i64 = sa_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn sa_for_all_digits(s: Str) -> bool {
+    let i: i64 = 0;
+    while i < sa_len(s) {
+        let b: i64 = sa_byte(s, i);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+fn sa_str_compare(a: Str, b: Str) -> i64 {
+    let m: i64 = sa_min_i(sa_len(a), sa_len(b));
+    let i: i64 = 0;
+    while i < m {
+        let d: i64 = sa_byte(a, i) - sa_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return sa_len(a) - sa_len(b);
+}
+fn sa_sort_uniq_strs(v: Vec<Str>) -> Vec<Str> {
+    let n: i64 = len(v);
+    let i: i64 = 1;
+    while i < n {
+        let x: Str = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sa_str_compare(v[j], x) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = x;
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(v) {
+        if len(out) == 0 || !str_equal(out[len(out) - 1], v[k]) {
+            out.push(v[k]);
+        };
+        k = k + 1;
+    }
+    return out;
+}
+fn sa_str_vec1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+fn sa_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+// normalize_path (also used by resolve_path / requests root).
+fn sa_normalize(path: Str) -> Str {
+    let absolute: bool = sa_len(path) > 0 && sa_byte(path, 0) == 47;
+    let parts: Vec<Str> = sa_split_char(path, 47);
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, sa_s(".")) {
+        } else if str_equal(part, sa_s("..")) {
+            if len(acc) > 0 {
+                let kept: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(acc) - 1 { kept.push(acc[j]); j = j + 1; }
+                acc = kept;
+            };
+        } else {
+            acc.push(part);
+        };
+        i = i + 1;
+    }
+    let joined: Str = sa_join(&acc, sa_s("/"));
+    if absolute { return str_cat(sa_s("/"), joined); };
+    if joined.len == 0 { return sa_s("."); };
+    return joined;
+}
+fn sa_contains(root: Str, path: Str) -> bool {
+    if str_equal(root, path) { return true; };
+    return sa_len(path) > sa_len(root)
+        && str_equal(sa_sub(path, 0, sa_len(root)), root)
+        && sa_byte(path, sa_len(root)) == 47;
+}
+
+struct SaPair {
+    k: Str,
+    v: Str,
+}
+
+// Injected host faces: passwd = /etc/passwd (name, home)
+// rows in file order; env = process environment pairs.
+struct SaHost {
+    passwd: Vec<SaPair>,
+    env: Vec<SaPair>,
+}
+
+fn sa_max_input_length() -> i64 { return 65536; }
+fn sa_max_depth() -> i64 { return 32; }
+
+// ---------- Shell_analysis port (POSIX scan/parse/requests) ----------
+// Mirrors lib/shell_analysis.ml scan_string/scan_list/
+// scan_statement/scan_simple/read_word/parse/requests.
+// The OCaml Opaque_exn exception becomes st.opaque plus a
+// reason; every caller bails on the flag exactly where the
+// exception would unwind. st.commands is kept in scan
+// order (the OCaml reversed accumulation read back with
+// List.rev), so cons becomes push and rev_append becomes
+// in-order push.
+
+struct SaCommand {
+    resource: Str,
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+    declaration: bool,
+    word_ends: Vec<i64>,
+    statement_head: bool,
+    has_rwc: bool,
+    rwc: i64,
+    has_rpe: bool,
+    rpe: i64,
+}
+
+struct SaHeredoc {
+    delimiter: Str,
+    quoted: bool,
+}
+
+struct SaState {
+    input: Str,
+    n: i64,
+    pos: i64,
+    commands: Vec<SaCommand>,
+    heredocs: Vec<SaHeredoc>,
+    opaque: bool,
+    opaque_reason: Str,
+}
+
+struct SaWord {
+    cooked: Str,
+    raw: Str,
+    nested: Vec<SaCommand>,
+}
+
+struct SaScanResult {
+    opaque: bool,
+    reason: Str,
+    commands: Vec<SaCommand>,
+}
+
+struct SaSimpleState {
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+    nested: Vec<SaCommand>,
+    has_redirect: bool,
+    has_file_redirect: bool,
+    has_rwc: bool,
+    rwc: i64,
+    has_rpe: bool,
+    rpe: i64,
+    command_index: i64,
+    assignment_prefix: bool,
+    end_pos: i64,
+}
+
+struct SaSimple {
+    has_owner: bool,
+    owner: SaCommand,
+    nested: Vec<SaCommand>,
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+}
+
+struct SaPart {
+    text: Str,
+    raw: Str,
+}
+
+struct SaParsedCommand {
+    resource: Str,
+    save: Str,
+}
+
+struct SaParseResult {
+    opaque: bool,
+    reason: Str,
+    commands: Vec<SaParsedCommand>,
+    directories: Vec<Str>,
+}
+
+struct SaRequest {
+    action: Str,
+    resources: Vec<Str>,
+    save: Option<Vec<Str>>,
+    reason: Option<Str>,
+}
+
+struct SaRequestsResult {
+    unverifiable: bool,
+    message: Str,
+    requests: Vec<SaRequest>,
+}
+
+fn sa_empty_command() -> SaCommand {
+    return SaCommand {
+        resource: str_empty(),
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        declaration: false,
+            word_ends: Vec::new(),
+            statement_head: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+    };
+}
+
+fn sa_opaque(st: &SaState, reason: Str) {
+    if !st.opaque {
+        st.opaque = true;
+        st.opaque_reason = reason;
+    };
+}
+
+fn sa_peek(st: &SaState) -> i64 {
+    if st.pos < st.n { return sa_byte(st.input, st.pos); };
+    return -1;
+}
+
+fn sa_peek_at(st: &SaState, k: i64) -> i64 {
+    if st.pos + k < st.n { return sa_byte(st.input, st.pos + k); };
+    return -1;
+}
+
+fn sa_starts_with(st: &SaState, s: Str) -> bool {
+    let m: i64 = sa_len(s);
+    if st.pos + m > st.n { return false; };
+    return str_equal(sa_sub(st.input, st.pos, m), s);
+}
+
+fn sa_is_blank(c: i64) -> bool {
+    return c == 32 || c == 9;
+}
+
+fn sa_is_name_start(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn sa_is_name_char(c: i64) -> bool {
+    return sa_is_name_start(c) || (c >= 48 && c <= 57);
+}
+
+fn sa_trim(s: Str) -> Str {
+    let n: i64 = sa_len(s);
+    let lo: i64 = 0;
+    let done: bool = false;
+    while !done && lo < n {
+        let b: i64 = sa_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 { lo = lo + 1; } else { done = true; };
+    }
+    let hi: i64 = n;
+    let done2: bool = false;
+    while !done2 && hi > lo {
+        let b: i64 = sa_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 { hi = hi - 1; } else { done2 = true; };
+    }
+    return sa_sub(s, lo, hi - lo);
+}
+
+fn sa_find_close_paren(st: &SaState, start: i64) -> i64 {
+    let depth: i64 = 1;
+    let i: i64 = start;
+    let quote: i64 = -1;
+    while i < st.n && depth > 0 {
+        let c: i64 = sa_byte(st.input, i);
+        if quote == 39 {
+            if c == 39 { quote = -1; };
+        } else if quote == 34 {
+            if c == 92 { i = i + 1; } else if c == 34 { quote = -1; };
+        } else if c == 92 {
+            i = i + 1;
+        } else if c == 39 {
+            quote = 39;
+        } else if c == 34 {
+            quote = 34;
+        } else if c == 40 {
+            depth = depth + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+        };
+        if depth > 0 { i = i + 1; };
+    }
+    if depth > 0 {
+        sa_opaque(st, sa_s("command-substitution"));
+        return -1;
+    };
+    return i;
+}
+
+fn sa_find_close_brace(st: &SaState, start: i64) -> i64 {
+    let depth: i64 = 1;
+    let i: i64 = start;
+    let quote: i64 = -1;
+    while i < st.n && depth > 0 {
+        let c: i64 = sa_byte(st.input, i);
+        if quote == 39 {
+            if c == 39 { quote = -1; };
+        } else if quote == 34 {
+            if c == 92 { i = i + 1; } else if c == 34 { quote = -1; };
+        } else if c == 92 {
+            i = i + 1;
+        } else if c == 39 {
+            quote = 39;
+        } else if c == 34 {
+            quote = 34;
+        } else if c == 123 {
+            depth = depth + 1;
+        } else if c == 125 {
+            depth = depth - 1;
+        };
+        if depth > 0 { i = i + 1; };
+    }
+    if depth > 0 {
+        sa_opaque(st, sa_s("invalid-structure"));
+        return -1;
+    };
+    return i;
+}
+
+fn sa_new_state(input: Str) -> SaState {
+    return SaState {
+        input: input,
+        n: sa_len(input),
+        pos: 0,
+        commands: Vec::new(),
+        heredocs: Vec::new(),
+        opaque: false,
+        opaque_reason: str_empty(),
+    };
+}
+
+fn sa_push_commands(dst: Vec<SaCommand>, src: &Vec<SaCommand>) -> Vec<SaCommand> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn sa_scan_string(depth: i64, input: Str) -> SaScanResult {
+    if sa_len(input) > 65536 {
+        return SaScanResult { opaque: true, reason: sa_s("invalid-structure"), commands: Vec::new() };
+    };
+    if depth > 32 {
+        return SaScanResult { opaque: true, reason: sa_s("command-substitution"), commands: Vec::new() };
+    };
+    let st: SaState = sa_new_state(input);
+    sa_scan_list(&st, depth, Vec::new());
+    if !st.opaque {
+        sa_skip_separators(&st);
+    };
+    if !st.opaque && st.pos < st.n {
+        sa_opaque(&st, sa_s("invalid-structure"));
+    };
+    if st.opaque {
+        return SaScanResult { opaque: true, reason: st.opaque_reason, commands: Vec::new() };
+    };
+    return SaScanResult { opaque: false, reason: str_empty(), commands: st.commands };
+}
+
+fn sa_scan_nested(st: &SaState, depth: i64, text: Str) -> Vec<SaCommand> {
+    let r: SaScanResult = sa_scan_string(depth + 1, text);
+    if r.opaque {
+        sa_opaque(st, r.reason);
+        return Vec::new();
+    };
+    return r.commands;
+}
+
+fn sa_skip_blanks(st: &SaState) {
+    let go_on: bool = true;
+    while go_on {
+        let p: i64 = sa_peek(st);
+        if p >= 0 && sa_is_blank(p) {
+            st.pos = st.pos + 1;
+        } else if p == 92 && sa_peek_at(st, 1) == 10 {
+            st.pos = st.pos + 2;
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn sa_skip_comment(st: &SaState) {
+    let go_on: bool = true;
+    while go_on {
+        let p: i64 = sa_peek(st);
+        if p < 0 || p == 10 { go_on = false; } else { st.pos = st.pos + 1; };
+    }
+}
+
+fn sa_skip_separators(st: &SaState) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        sa_skip_blanks(st);
+        let p: i64 = sa_peek(st);
+        if p == 35 {
+            sa_skip_comment(st);
+        } else if p == 59 && sa_peek_at(st, 1) != 59 && sa_peek_at(st, 1) != 38 && sa_peek_at(st, 1) != 124 {
+            st.pos = st.pos + 1;
+        } else if p == 10 {
+            st.pos = st.pos + 1;
+            sa_consume_heredocs(st);
+        } else if p == 38 && sa_peek_at(st, 1) != 38 && sa_peek_at(st, 1) != 62 {
+            st.pos = st.pos + 1;
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn sa_consume_heredocs(st: &SaState) {
+    let pending: Vec<SaHeredoc> = st.heredocs;
+    st.heredocs = Vec::new();
+    let idx: i64 = 0;
+    while idx < len(pending) && !st.opaque {
+        let delimiter: Str = pending[idx].delimiter;
+        let quoted: bool = pending[idx].quoted;
+        let lines: bool = true;
+        while lines && !st.opaque {
+            if st.pos >= st.n {
+                sa_opaque(st, sa_s("heredoc"));
+                lines = false;
+            } else {
+                let line_start: i64 = st.pos;
+                let scan: bool = true;
+                while scan {
+                    let p: i64 = sa_peek(st);
+                    if p < 0 || p == 10 { scan = false; } else { st.pos = st.pos + 1; };
+                }
+                let line: Str = sa_sub(st.input, line_start, st.pos - line_start);
+                if sa_peek(st) == 10 { st.pos = st.pos + 1; };
+                if str_equal(sa_trim(line), delimiter) {
+                    lines = false;
+                } else if !quoted {
+                    sa_extract_substitutions(st, line);
+                };
+            };
+        }
+        idx = idx + 1;
+    }
+}
+
+fn sa_extract_substitutions(st: &SaState, text: Str) {
+    let n: i64 = sa_len(text);
+    let i: i64 = 0;
+    while i < n && !st.opaque {
+        let c: i64 = sa_byte(text, i);
+        if c == 92 {
+            i = i + 2;
+        } else if i + 1 < n && c == 36 && sa_byte(text, i + 1) == 40 {
+            let sub: SaState = sa_new_state(text);
+            let close: i64 = sa_find_close_paren(&sub, i + 2);
+            if sub.opaque {
+                sa_opaque(st, sub.opaque_reason);
+            } else {
+                let inner: Str = sa_sub(text, i + 2, close - (i + 2));
+                let nested: Vec<SaCommand> = sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else if c == 96 {
+            let close: i64 = sa_index_from(text, i + 1, 96);
+            if close < 0 {
+                sa_opaque(st, sa_s("unterminated-quote"));
+            } else {
+                let inner: Str = sa_sub(text, i + 1, close - i - 1);
+                let nested: Vec<SaCommand> = sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+fn sa_extract_process_substitutions(st: &SaState, text: Str) {
+    let n: i64 = sa_len(text);
+    let i: i64 = 0;
+    while i + 1 < n && !st.opaque {
+        let c: i64 = sa_byte(text, i);
+        if (c == 60 || c == 62) && sa_byte(text, i + 1) == 40 {
+            let sub: SaState = sa_new_state(text);
+            let close: i64 = sa_find_close_paren(&sub, i + 2);
+            if sub.opaque {
+                sa_opaque(st, sub.opaque_reason);
+            } else {
+                let inner: Str = sa_sub(text, i + 2, close - (i + 2));
+                let nested: Vec<SaCommand> = sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+fn sa_read_dollar_paren(st: &SaState, depth: i64, cooked: &Vec<u8>, nested: Vec<SaCommand>) -> Vec<SaCommand> {
+    let arithmetic: bool = sa_peek_at(st, 2) == 40;
+    let open_pos: i64 = st.pos + 2;
+    let close: i64 = sa_find_close_paren(st, open_pos);
+    if st.opaque { return nested; };
+    let inner: Str = sa_sub(st.input, open_pos, close - open_pos);
+    if arithmetic {
+        let sub: SaState = sa_new_state(inner);
+        sa_extract_substitutions(&sub, inner);
+        if sub.opaque {
+            sa_opaque(st, sub.opaque_reason);
+            return nested;
+        };
+        nested = sa_push_commands(nested, &sub.commands);
+    } else {
+        let got: Vec<SaCommand> = sa_scan_nested(st, depth, inner);
+        if st.opaque { return nested; };
+        nested = sa_push_commands(nested, &got);
+    };
+    sa_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn sa_read_dollar_brace(st: &SaState, cooked: &Vec<u8>, nested: Vec<SaCommand>) -> Vec<SaCommand> {
+    let open_pos: i64 = st.pos + 2;
+    let close: i64 = sa_find_close_brace(st, open_pos);
+    if st.opaque { return nested; };
+    let inner: Str = sa_sub(st.input, open_pos, close - open_pos);
+    let sub: SaState = sa_new_state(inner);
+    sa_extract_substitutions(&sub, inner);
+    if sub.opaque {
+        sa_opaque(st, sub.opaque_reason);
+        return nested;
+    };
+    nested = sa_push_commands(nested, &sub.commands);
+    sa_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn sa_read_backtick(st: &SaState, depth: i64, cooked: &Vec<u8>, nested: Vec<SaCommand>) -> Vec<SaCommand> {
+    let close: i64 = sa_index_from(st.input, st.pos + 1, 96);
+    if close < 0 {
+        sa_opaque(st, sa_s("unterminated-quote"));
+        return nested;
+    };
+    let inner: Str = sa_sub(st.input, st.pos + 1, close - st.pos - 1);
+    let got: Vec<SaCommand> = sa_scan_nested(st, depth, inner);
+    if st.opaque { return nested; };
+    nested = sa_push_commands(nested, &got);
+    sa_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn sa_hex_val(h: i64) -> i64 {
+    if h >= 48 && h <= 57 { return h - 48; };
+    if h >= 97 && h <= 102 { return h - 87; };
+    return h - 55;
+}
+
+fn sa_is_hex(h: i64) -> bool {
+    return (h >= 48 && h <= 57) || (h >= 97 && h <= 102) || (h >= 65 && h <= 70);
+}
+
+fn sa_read_word(st: &SaState, depth: i64) -> SaWord {
+    let start: i64 = st.pos;
+    let cooked: Vec<u8> = Vec::new();
+    let nested: Vec<SaCommand> = Vec::new();
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        let c: i64 = sa_peek(st);
+        if c < 0 {
+            go_on = false;
+        } else if sa_is_blank(c) || c == 10 || c == 59 || c == 124 || c == 38 || c == 40 || c == 41 || c == 60 || c == 62 {
+            if (c == 60 || c == 62) && sa_peek_at(st, 1) == 40 {
+                let open_pos: i64 = st.pos + 2;
+                let close: i64 = sa_find_close_paren(st, open_pos);
+                if !st.opaque {
+                    let inner: Str = sa_sub(st.input, open_pos, close - open_pos);
+                    let got: Vec<SaCommand> = sa_scan_nested(st, depth, inner);
+                    if !st.opaque {
+                        nested = sa_push_commands(nested, &got);
+                        sa_push_range_bytes(&cooked, st.input, st.pos, close + 1 - st.pos);
+                        st.pos = close + 1;
+                    };
+                };
+            } else {
+                go_on = false;
+            };
+        } else if c == 35 && st.pos == start {
+            go_on = false;
+        } else if c == 92 {
+            let n1: i64 = sa_peek_at(st, 1);
+            if n1 < 0 {
+                sa_opaque(st, sa_s("unterminated-escape"));
+            } else if n1 == 10 {
+                st.pos = st.pos + 2;
+            } else {
+                cooked.push(n1 as u8);
+                st.pos = st.pos + 2;
+            };
+        } else if c == 39 {
+            st.pos = st.pos + 1;
+            let single: bool = true;
+            while single && !st.opaque {
+                let p: i64 = sa_peek(st);
+                if p < 0 {
+                    sa_opaque(st, sa_s("unterminated-quote"));
+                } else if p == 39 {
+                    st.pos = st.pos + 1;
+                    single = false;
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 34 {
+            st.pos = st.pos + 1;
+            let dbl: bool = true;
+            while dbl && !st.opaque {
+                let p: i64 = sa_peek(st);
+                if p < 0 {
+                    sa_opaque(st, sa_s("unterminated-quote"));
+                } else if p == 34 {
+                    st.pos = st.pos + 1;
+                    dbl = false;
+                } else if p == 92 {
+                    let n1: i64 = sa_peek_at(st, 1);
+                    if n1 == 36 || n1 == 96 || n1 == 34 || n1 == 92 {
+                        cooked.push(n1 as u8);
+                        st.pos = st.pos + 2;
+                    } else if n1 == 10 {
+                        st.pos = st.pos + 2;
+                    } else {
+                        cooked.push(92 as u8);
+                        st.pos = st.pos + 1;
+                    };
+                } else if p == 36 && sa_peek_at(st, 1) == 40 {
+                    nested = sa_read_dollar_paren(st, depth, &cooked, nested);
+                } else if p == 96 {
+                    nested = sa_read_backtick(st, depth, &cooked, nested);
+                } else if p == 36 && sa_peek_at(st, 1) == 123 {
+                    nested = sa_read_dollar_brace(st, &cooked, nested);
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 36 && sa_peek_at(st, 1) == 39 {
+            st.pos = st.pos + 2;
+            let ansi: bool = true;
+            while ansi && !st.opaque {
+                let p: i64 = sa_peek(st);
+                if p < 0 {
+                    sa_opaque(st, sa_s("unterminated-quote"));
+                } else if p == 39 {
+                    st.pos = st.pos + 1;
+                    ansi = false;
+                } else if p == 92 {
+                    let n1: i64 = sa_peek_at(st, 1);
+                    if n1 < 0 {
+                        sa_opaque(st, sa_s("unterminated-escape"));
+                    } else {
+                        let decoded: i64 = n1;
+                        if n1 == 110 { decoded = 10; }
+                        else if n1 == 116 { decoded = 9; }
+                        else if n1 == 114 { decoded = 13; }
+                        else if n1 == 97 { decoded = 7; }
+                        else if n1 == 98 { decoded = 8; }
+                        else if n1 == 101 || n1 == 69 { decoded = 27; }
+                        else if n1 == 102 { decoded = 12; }
+                        else if n1 == 118 { decoded = 11; }
+                        else if n1 == 120 {
+                            let hex: i64 = 0;
+                            let k: i64 = 0;
+                            let more: bool = true;
+                            while more && k < 2 {
+                                let h: i64 = sa_peek_at(st, 2 + k);
+                                if h >= 0 && sa_is_hex(h) {
+                                    hex = hex * 16 + sa_hex_val(h);
+                                    k = k + 1;
+                                } else {
+                                    more = false;
+                                };
+                            }
+                            st.pos = st.pos + k;
+                            decoded = hex & 255;
+                        };
+                        cooked.push(decoded as u8);
+                        st.pos = st.pos + 2;
+                    };
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 36 && sa_peek_at(st, 1) == 40 {
+            nested = sa_read_dollar_paren(st, depth, &cooked, nested);
+        } else if c == 36 && sa_peek_at(st, 1) == 123 {
+            nested = sa_read_dollar_brace(st, &cooked, nested);
+        } else if c == 96 {
+            nested = sa_read_backtick(st, depth, &cooked, nested);
+        } else {
+            cooked.push(c as u8);
+            st.pos = st.pos + 1;
+        };
+    }
+    return SaWord {
+        cooked: str_from_vec(cooked),
+        raw: sa_sub(st.input, start, st.pos - start),
+        nested: nested,
+    };
+}
+
+fn sa_redirect_op(st: &SaState) -> Str {
+    let ops: Vec<Str> = Vec::new();
+    ops.push(sa_s("&>>"));
+    ops.push(sa_s("&>"));
+    ops.push(sa_s("<<<"));
+    ops.push(sa_s("<<-"));
+    ops.push(sa_s("<<"));
+    ops.push(sa_s("<>"));
+    ops.push(sa_s("<&"));
+    ops.push(sa_s(">&"));
+    ops.push(sa_s(">|"));
+    ops.push(sa_s(">>"));
+    ops.push(sa_s(">"));
+    ops.push(sa_s("<"));
+    let i: i64 = 0;
+    while i < len(ops) {
+        if sa_starts_with(st, ops[i]) { return ops[i]; };
+        i = i + 1;
+    }
+    return str_empty();
+}
+
+fn sa_is_assignment(raw: Str) -> bool {
+    let n: i64 = sa_len(raw);
+    let i: i64 = 0;
+    if n > 0 && sa_is_name_start(sa_byte(raw, 0)) {
+        while i < n && sa_is_name_char(sa_byte(raw, i)) {
+            i = i + 1;
+        }
+        if i < n && sa_byte(raw, i) == 43 { i = i + 1; };
+        return i < n && sa_byte(raw, i) == 61;
+    };
+    return false;
+}
+
+fn sa_drop_strs(list: &Vec<Str>, n: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = n;
+    if i < 0 { i = 0; };
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sa_take_strs(list: &Vec<Str>, n: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) && i < n {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sa_read_word_into(st: &SaState, depth: i64, ss: &SaSimpleState) {
+    let w: SaWord = sa_read_word(st, depth);
+    if st.opaque { return; };
+    ss.nested = sa_push_commands(ss.nested, &w.nested);
+    if ss.assignment_prefix && sa_is_assignment(w.raw) {
+        ss.words.push(w.cooked);
+        ss.raw_words.push(w.raw);
+    } else {
+        if ss.command_index < 0 { ss.command_index = len(ss.words); };
+        ss.assignment_prefix = false;
+        ss.words.push(w.cooked);
+        ss.raw_words.push(w.raw);
+    };
+}
+
+fn sa_read_redirect(st: &SaState, depth: i64, ss: &SaSimpleState, start: i64) {
+    if !ss.has_rwc {
+        ss.has_rwc = true;
+        ss.rwc = len(ss.words);
+    };
+    let op: Str = sa_redirect_op(st);
+    if op.len == 0 {
+        sa_opaque(st, sa_s("invalid-redirect"));
+        return;
+    };
+    let op_end: i64 = st.pos + sa_len(op);
+    st.pos = op_end;
+    ss.has_redirect = true;
+    sa_skip_blanks(st);
+    let p: i64 = sa_peek(st);
+    if p < 0 || p == 10 || p == 59 || p == 124 || p == 38 || p == 41 || p == 125 {
+        sa_opaque(st, sa_s("invalid-redirect"));
+        return;
+    };
+    let w: SaWord = sa_read_word(st, depth);
+    if st.opaque { return; };
+    ss.nested = sa_push_commands(ss.nested, &w.nested);
+    let dup: bool = str_equal(op, sa_s("<&")) || str_equal(op, sa_s(">&"));
+    let raw: Str = w.raw;
+    let numeric_target: bool = false;
+    if str_equal(raw, sa_s("-")) {
+        numeric_target = true;
+    } else {
+        let t: Str = raw;
+        if sa_len(t) > 0 && sa_byte(t, sa_len(t) - 1) == 45 {
+            t = sa_sub(t, 0, sa_len(t) - 1);
+        };
+        if t.len > 0 && sa_for_all_digits(t) { numeric_target = true; };
+    };
+    if !(dup && numeric_target) { ss.has_file_redirect = true; };
+    if !ss.has_rpe {
+        ss.has_rpe = true;
+        ss.rpe = op_end - start;
+    };
+    if str_equal(op, sa_s("<<")) || str_equal(op, sa_s("<<-")) {
+        let mapped: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < sa_len(raw) {
+            let b: i64 = sa_byte(raw, i);
+            if b == 39 || b == 34 { mapped.push(0 as u8); } else { mapped.push(b as u8); };
+            i = i + 1;
+        }
+        let trimmed: Str = sa_trim(str_from_vec(mapped));
+        let pieces: Vec<Str> = sa_split_char(trimmed, 0);
+        let delimiter: Str = sa_join(&pieces, str_empty());
+        if delimiter.len == 0 {
+            sa_opaque(st, sa_s("invalid-redirect"));
+            return;
+        };
+        let quoted: bool = str_contains_byte(raw, 39) || str_contains_byte(raw, 34);
+        st.heredocs.push(SaHeredoc { delimiter: delimiter, quoted: quoted });
+    };
+}
+
+fn sa_declarations() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sa_s("declare"));
+    v.push(sa_s("typeset"));
+    v.push(sa_s("export"));
+    v.push(sa_s("readonly"));
+    v.push(sa_s("local"));
+    v.push(sa_s("unset"));
+    v.push(sa_s("unsetenv"));
+    return v;
+}
+
+fn sa_str_mem(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sa_scan_simple(st: &SaState, depth: i64, stop: Vec<Str>) -> SaSimple {
+    let start: i64 = st.pos;
+    let ss: SaSimpleState = SaSimpleState {
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        nested: Vec::new(),
+        has_redirect: false,
+        has_file_redirect: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+        command_index: -1,
+        assignment_prefix: true,
+        end_pos: st.pos,
+    };
+    let loop_go: bool = true;
+    while loop_go && !st.opaque {
+        sa_skip_blanks(st);
+        let p: i64 = sa_peek(st);
+        if p < 0 || p == 10 || p == 59 || p == 41 || p == 125 {
+            loop_go = false;
+        } else if p == 35 {
+            sa_skip_comment(st);
+        } else if p == 124 {
+            loop_go = false;
+        } else if p == 38 && sa_peek_at(st, 1) == 38 {
+            loop_go = false;
+        } else if p == 38 && sa_peek_at(st, 1) == 62 {
+            sa_read_redirect(st, depth, &ss, start);
+            ss.end_pos = st.pos;
+        } else if p == 38 {
+            loop_go = false;
+        } else if (p == 60 || p == 62) && sa_peek_at(st, 1) == 40 {
+            sa_read_word_into(st, depth, &ss);
+            ss.end_pos = st.pos;
+        } else if p == 60 || p == 62 {
+            sa_read_redirect(st, depth, &ss, start);
+            ss.end_pos = st.pos;
+        } else if p >= 48 && p <= 57 {
+            let save: i64 = st.pos;
+            while sa_peek(st) >= 48 && sa_peek(st) <= 57 {
+                st.pos = st.pos + 1;
+            }
+            let q: i64 = sa_peek(st);
+            if q == 60 || q == 62 {
+                st.pos = save;
+                while sa_peek(st) >= 48 && sa_peek(st) <= 57 {
+                    st.pos = st.pos + 1;
+                }
+                sa_read_redirect(st, depth, &ss, start);
+                ss.end_pos = st.pos;
+            } else {
+                st.pos = save;
+                sa_read_word_into(st, depth, &ss);
+                ss.end_pos = st.pos;
+            };
+        } else {
+            let save: i64 = st.pos;
+            let w: SaWord = sa_read_word(st, depth);
+            if st.opaque {
+                loop_go = false;
+            } else if len(ss.words) == 0 && sa_str_mem(&stop, w.cooked) {
+                st.pos = save;
+                ss.nested = sa_push_commands(ss.nested, &w.nested);
+                loop_go = false;
+            } else {
+                ss.nested = sa_push_commands(ss.nested, &w.nested);
+                if ss.assignment_prefix && sa_is_assignment(w.raw) {
+                    ss.words.push(w.cooked);
+                    ss.raw_words.push(w.raw);
+                } else {
+                    if ss.command_index < 0 { ss.command_index = len(ss.words); };
+                    ss.assignment_prefix = false;
+                    ss.words.push(w.cooked);
+                    ss.raw_words.push(w.raw);
+                };
+                ss.end_pos = st.pos;
+            };
+        };
+    }
+    let resource: Str = sa_trim(sa_sub(st.input, start, ss.end_pos - start));
+    let has_owner: bool = false;
+    let owner: SaCommand = sa_empty_command();
+    if ss.command_index >= 0 {
+        let decls: Vec<Str> = sa_declarations();
+        let declaration: bool = ss.command_index == 0 && !ss.has_redirect
+            && len(ss.raw_words) > 0 && sa_str_mem(&decls, ss.raw_words[0]);
+        owner = SaCommand {
+            resource: resource,
+            words: sa_drop_strs(&ss.words, ss.command_index),
+            raw_words: sa_drop_strs(&ss.raw_words, ss.command_index),
+            declaration: declaration,
+            word_ends: Vec::new(),
+            statement_head: false,
+            has_rwc: false,
+            rwc: 0,
+            has_rpe: false,
+            rpe: 0,
+        };
+        if ss.has_rwc && ss.rwc - ss.command_index > 0 && ss.rwc < len(ss.words) {
+            owner.has_rwc = true;
+            owner.rwc = ss.rwc - ss.command_index;
+        };
+        has_owner = true;
+    } else if ss.has_file_redirect || ss.has_redirect {
+        if resource.len > 0 {
+            let prefix_end: i64 = sa_len(resource);
+            if ss.has_rpe {
+                prefix_end = sa_max_i(1, sa_min_i(sa_len(resource), ss.rpe));
+            };
+            let token: Str = sa_sub(resource, 0, prefix_end);
+            has_owner = true;
+            owner = SaCommand {
+                resource: resource,
+                words: sa_str_vec1(token),
+                raw_words: sa_str_vec1(token),
+                declaration: false,
+            word_ends: Vec::new(),
+            statement_head: false,
+                has_rwc: false,
+                rwc: 0,
+                has_rpe: true,
+                rpe: prefix_end,
+            };
+        };
+    };
+    return SaSimple {
+        has_owner: has_owner,
+        owner: owner,
+        nested: ss.nested,
+        words: ss.words,
+        raw_words: ss.raw_words,
+    };
+}
+
+fn sa_at_stop_word(st: &SaState, stop: Vec<Str>) -> bool {
+    let save: i64 = st.pos;
+    let p: i64 = sa_peek(st);
+    if p >= 0 && sa_is_name_start(p) {
+        let i: i64 = st.pos;
+        while i < st.n && sa_is_name_char(sa_byte(st.input, i)) {
+            i = i + 1;
+        }
+        let word: Str = sa_sub(st.input, save, i - save);
+        if !sa_str_mem(&stop, word) { return false; };
+        if i >= st.n { return true; };
+        let c: i64 = sa_byte(st.input, i);
+        return sa_is_blank(c) || c == 10 || c == 59 || c == 41 || c == 125;
+    };
+    return false;
+}
+
+fn sa_expect_word(st: &SaState, word: Str) {
+    sa_skip_separators(st);
+    if st.opaque { return; };
+    sa_skip_blanks(st);
+    if sa_at_stop_word(st, sa_str_vec1(word)) {
+        st.pos = st.pos + sa_len(word);
+    } else {
+        sa_opaque(st, sa_s("compound-command"));
+    };
+}
+
+fn sa_scan_trailing_redirects(st: &SaState, depth: i64) {
+    let ss: SaSimpleState = SaSimpleState {
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        nested: Vec::new(),
+        has_redirect: false,
+        has_file_redirect: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+        command_index: -1,
+        assignment_prefix: true,
+        end_pos: st.pos,
+    };
+    let start: i64 = st.pos;
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        sa_skip_blanks(st);
+        let p: i64 = sa_peek(st);
+        if (p == 60 || p == 62) && sa_peek_at(st, 1) != 40 {
+            sa_read_redirect(st, depth, &ss, start);
+        } else if p == 38 && sa_peek_at(st, 1) == 62 {
+            sa_read_redirect(st, depth, &ss, start);
+        } else {
+            go_on = false;
+        };
+    }
+    if !st.opaque {
+        st.commands = sa_push_commands(st.commands, &ss.nested);
+    };
+}
+
+fn sa_scan_header(st: &SaState, depth: i64, case_header: bool) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        sa_skip_blanks(st);
+        let p: i64 = sa_peek(st);
+        if p < 0 {
+            sa_opaque(st, sa_s("compound-command"));
+        } else if p == 10 || p == 59 {
+            st.pos = st.pos + 1;
+        } else if p == 123 {
+            go_on = false;
+        } else if p == 40 {
+            let close: i64 = sa_find_close_paren(st, st.pos + 1);
+            if !st.opaque {
+                let inner: Str = sa_sub(st.input, st.pos + 1, close - st.pos - 1);
+                let sub: SaState = sa_new_state(inner);
+                sa_extract_substitutions(&sub, inner);
+                if sub.opaque {
+                    sa_opaque(st, sub.opaque_reason);
+                } else {
+                    st.commands = sa_push_commands(st.commands, &sub.commands);
+                    st.pos = close + 1;
+                };
+            };
+        } else {
+            let do_in: Vec<Str> = Vec::new();
+            do_in.push(sa_s("do"));
+            do_in.push(sa_s("in"));
+            if sa_at_stop_word(st, do_in) {
+                if sa_at_stop_word(st, sa_str_vec1(sa_s("in"))) {
+                    st.pos = st.pos + 2;
+                    if case_header {
+                        go_on = false;
+                    } else {
+                        let words: bool = true;
+                        while words && !st.opaque {
+                            sa_skip_blanks(st);
+                            let q: i64 = sa_peek(st);
+                            if q == 10 || q == 59 {
+                                st.pos = st.pos + 1;
+                                words = false;
+                            } else if q < 0 {
+                                sa_opaque(st, sa_s("compound-command"));
+                            } else if sa_at_stop_word(st, sa_str_vec1(sa_s("do"))) {
+                                words = false;
+                            } else {
+                                let w: SaWord = sa_read_word(st, depth);
+                                if !st.opaque {
+                                    st.commands = sa_push_commands(st.commands, &w.nested);
+                                };
+                            };
+                        }
+                        if st.opaque { go_on = false; };
+                    };
+                } else {
+                    go_on = false;
+                };
+            } else {
+                let w: SaWord = sa_read_word(st, depth);
+                if !st.opaque {
+                    st.commands = sa_push_commands(st.commands, &w.nested);
+                };
+            };
+        };
+    }
+}
+
+fn sa_check_dynamic(st: &SaState, words: &Vec<Str>) {
+    let idx: i64 = 0;
+    let unwrapping: bool = true;
+    while unwrapping && idx < len(words) {
+        let w: Str = words[idx];
+        if str_equal(w, sa_s("builtin")) || str_equal(w, sa_s("command")) || str_equal(w, sa_s("time")) || str_equal(w, sa_s("coproc")) || str_equal(w, sa_s("!")) {
+            idx = idx + 1;
+            while idx < len(words) && sa_len(words[idx]) > 0 && sa_byte(words[idx], 0) == 45 {
+                idx = idx + 1;
+            }
+        } else {
+            unwrapping = false;
+        };
+    }
+    if idx >= len(words) { return; };
+    let head: Str = words[idx];
+    if str_equal(head, sa_s("alias")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            if str_contains_byte(words[i], 61) {
+                sa_opaque(st, sa_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    } else if str_equal(head, sa_s("compgen")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            let w: Str = words[i];
+            if sa_len(w) > 1 && sa_byte(w, 0) == 45 && (str_contains_byte(w, 67) || str_contains_byte(w, 70)) {
+                sa_opaque(st, sa_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    } else if str_equal(head, sa_s("set")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            let w: Str = words[i];
+            if str_equal(w, sa_s("keyword")) || (sa_len(w) > 1 && sa_byte(w, 0) == 45 && str_contains_byte(w, 107)) {
+                sa_opaque(st, sa_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn sa_scan_list(st: &SaState, depth: i64, stop: Vec<Str>) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        sa_skip_separators(st);
+        if st.opaque {
+            go_on = false;
+        } else {
+            sa_skip_blanks(st);
+            let p: i64 = sa_peek(st);
+            if p < 0 || p == 41 || p == 125 {
+                go_on = false;
+            } else if sa_starts_with(st, sa_s(";;")) || sa_starts_with(st, sa_s(";&")) || sa_starts_with(st, sa_s(";|")) {
+                go_on = false;
+            } else if sa_at_stop_word(st, stop) {
+                go_on = false;
+            } else {
+                sa_scan_statement(st, depth, stop);
+                if st.opaque {
+                    go_on = false;
+                } else {
+                    sa_skip_blanks(st);
+                    let q: i64 = sa_peek(st);
+                    if q == 124 {
+                        if sa_peek_at(st, 1) == 124 || sa_peek_at(st, 1) == 38 {
+                            st.pos = st.pos + 2;
+                        } else {
+                            st.pos = st.pos + 1;
+                        };
+                        sa_skip_separators(st);
+                    } else if q == 38 && sa_peek_at(st, 1) == 38 {
+                        st.pos = st.pos + 2;
+                        sa_skip_separators(st);
+                    };
+                };
+            };
+        };
+    }
+}
+
+fn sa_scan_arith_statement(st: &SaState, depth: i64) -> bool {
+    if !sa_starts_with(st, sa_s("((")) { return false; };
+    let start: i64 = st.pos;
+    let close: i64 = sa_find_close_paren(st, st.pos + 2);
+    if st.opaque { return true; };
+    let end_pos: i64 = sa_min_i(st.n, close + 2);
+    let resource: Str = sa_trim(sa_sub(st.input, start, end_pos - start));
+    let inner_len: i64 = close - start - 3;
+    if inner_len < 0 { inner_len = 0; };
+    let inner: Str = sa_sub(st.input, start + 2, inner_len);
+    let sub: SaState = sa_new_state(inner);
+    sa_extract_substitutions(&sub, inner);
+    if sub.opaque {
+        sa_opaque(st, sub.opaque_reason);
+        return true;
+    };
+    st.pos = end_pos;
+    let ss: SaSimpleState = SaSimpleState {
+        words: sa_str_vec1(resource),
+        raw_words: Vec::new(),
+        nested: sub.commands,
+        has_redirect: false,
+        has_file_redirect: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+        command_index: -1,
+        assignment_prefix: true,
+        end_pos: st.pos,
+    };
+    let redirects: bool = true;
+    while redirects && !st.opaque {
+        sa_skip_blanks(st);
+        let p: i64 = sa_peek(st);
+        if p == 60 || p == 62 {
+            sa_read_redirect(st, depth, &ss, start);
+        } else {
+            redirects = false;
+        };
+    }
+    if st.opaque { return true; };
+    let resource2: Str = sa_trim(sa_sub(st.input, start, st.pos - start));
+    st.commands.push(SaCommand {
+        resource: resource2,
+        words: sa_str_vec1(resource2),
+        raw_words: sa_str_vec1(resource2),
+        declaration: false,
+        word_ends: Vec::new(),
+        statement_head: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+    });
+    st.commands = sa_push_commands(st.commands, &ss.nested);
+    return true;
+}
+
+fn sa_scan_cond_statement(st: &SaState, depth: i64) -> bool {
+    if !sa_starts_with(st, sa_s("[[")) { return false; };
+    let start: i64 = st.pos;
+    let close: i64 = -1;
+    let i: i64 = start + 2;
+    let find: bool = true;
+    while find && !st.opaque {
+        if i + 1 >= st.n {
+            sa_opaque(st, sa_s("compound-command"));
+        } else if sa_byte(st.input, i) == 93 && sa_byte(st.input, i + 1) == 93 {
+            close = i;
+            find = false;
+        } else {
+            i = i + 1;
+        };
+    }
+    if st.opaque { return true; };
+    let inner: Str = sa_sub(st.input, start + 2, close - start - 2);
+    let sub: SaState = sa_new_state(inner);
+    sa_extract_substitutions(&sub, inner);
+    if sub.opaque {
+        sa_opaque(st, sub.opaque_reason);
+        return true;
+    };
+    sa_extract_process_substitutions(&sub, inner);
+    if sub.opaque {
+        sa_opaque(st, sub.opaque_reason);
+        return true;
+    };
+    st.pos = close + 2;
+    st.commands = sa_push_commands(st.commands, &sub.commands);
+    return true;
+}
+
+fn sa_scan_statement(st: &SaState, depth: i64, stop: Vec<Str>) {
+    sa_skip_blanks(st);
+    let p1: i64 = sa_peek_at(st, 1);
+    if sa_peek(st) == 33 && p1 >= 0 && sa_is_blank(p1) {
+        st.pos = st.pos + 1;
+        sa_scan_statement(st, depth, stop);
+        return;
+    };
+    if sa_scan_arith_statement(st, depth) { return; };
+    if sa_scan_cond_statement(st, depth) { return; };
+    if sa_peek(st) == 40 {
+        st.pos = st.pos + 1;
+        sa_scan_list(st, depth, Vec::new());
+        if st.opaque { return; };
+        sa_skip_separators(st);
+        if st.opaque { return; };
+        if sa_peek(st) != 41 {
+            sa_opaque(st, sa_s("compound-command"));
+            return;
+        };
+        st.pos = st.pos + 1;
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let p1b: i64 = sa_peek_at(st, 1);
+    if sa_peek(st) == 123 && p1b >= 0 && (sa_is_blank(p1b) || p1b == 10) {
+        st.pos = st.pos + 1;
+        sa_scan_list(st, depth, sa_str_vec1(sa_s("}")));
+        if st.opaque { return; };
+        sa_skip_separators(st);
+        if st.opaque { return; };
+        if sa_peek(st) != 125 {
+            sa_opaque(st, sa_s("compound-command"));
+            return;
+        };
+        st.pos = st.pos + 1;
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if sa_at_stop_word(st, sa_str_vec1(sa_s("if"))) {
+        st.pos = st.pos + 2;
+        sa_scan_list(st, depth, sa_str_vec1(sa_s("then")));
+        if st.opaque { return; };
+        sa_expect_word(st, sa_s("then"));
+        if st.opaque { return; };
+        let stops: Vec<Str> = Vec::new();
+        stops.push(sa_s("elif"));
+        stops.push(sa_s("else"));
+        stops.push(sa_s("fi"));
+        sa_scan_list(st, depth, stops);
+        if st.opaque { return; };
+        let branches: bool = true;
+        while branches && !st.opaque {
+            if sa_at_stop_word(st, sa_str_vec1(sa_s("elif"))) {
+                st.pos = st.pos + 4;
+                sa_scan_list(st, depth, sa_str_vec1(sa_s("then")));
+                if !st.opaque { sa_expect_word(st, sa_s("then")); };
+                if !st.opaque { sa_scan_list(st, depth, stops); };
+            } else if sa_at_stop_word(st, sa_str_vec1(sa_s("else"))) {
+                st.pos = st.pos + 4;
+                sa_scan_list(st, depth, sa_str_vec1(sa_s("fi")));
+                branches = false;
+            } else {
+                branches = false;
+            };
+        }
+        if st.opaque { return; };
+        sa_expect_word(st, sa_s("fi"));
+        if st.opaque { return; };
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let while_until: Vec<Str> = Vec::new();
+    while_until.push(sa_s("while"));
+    while_until.push(sa_s("until"));
+    if sa_at_stop_word(st, while_until) {
+        st.pos = st.pos + 5;
+        sa_scan_list(st, depth, sa_str_vec1(sa_s("do")));
+        if st.opaque { return; };
+        sa_expect_word(st, sa_s("do"));
+        if st.opaque { return; };
+        sa_scan_list(st, depth, sa_str_vec1(sa_s("done")));
+        if st.opaque { return; };
+        sa_expect_word(st, sa_s("done"));
+        if st.opaque { return; };
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let for_select: Vec<Str> = Vec::new();
+    for_select.push(sa_s("for"));
+    for_select.push(sa_s("select"));
+    if sa_at_stop_word(st, for_select) {
+        let kw: i64 = 6;
+        if sa_starts_with(st, sa_s("for")) { kw = 3; };
+        st.pos = st.pos + kw;
+        sa_scan_header(st, depth, false);
+        if st.opaque { return; };
+        if sa_peek(st) == 123 {
+            st.pos = st.pos + 1;
+            sa_scan_list(st, depth, sa_str_vec1(sa_s("}")));
+            if st.opaque { return; };
+            sa_skip_separators(st);
+            if st.opaque { return; };
+            if sa_peek(st) != 125 {
+                sa_opaque(st, sa_s("compound-command"));
+                return;
+            };
+            st.pos = st.pos + 1;
+        } else {
+            sa_expect_word(st, sa_s("do"));
+            if st.opaque { return; };
+            sa_scan_list(st, depth, sa_str_vec1(sa_s("done")));
+            if st.opaque { return; };
+            sa_expect_word(st, sa_s("done"));
+            if st.opaque { return; };
+        };
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if sa_at_stop_word(st, sa_str_vec1(sa_s("case"))) {
+        st.pos = st.pos + 4;
+        sa_scan_header(st, depth, true);
+        if st.opaque { return; };
+        let arms: bool = true;
+        while arms && !st.opaque {
+            sa_skip_separators(st);
+            if st.opaque {
+                arms = false;
+            } else {
+                sa_skip_blanks(st);
+                if sa_at_stop_word(st, sa_str_vec1(sa_s("esac"))) {
+                    st.pos = st.pos + 4;
+                    arms = false;
+                } else if st.pos >= st.n {
+                    sa_opaque(st, sa_s("compound-command"));
+                } else {
+                    if sa_peek(st) == 40 { st.pos = st.pos + 1; };
+                    let pattern: bool = true;
+                    while pattern && !st.opaque {
+                        let p: i64 = sa_peek(st);
+                        if p < 0 {
+                            sa_opaque(st, sa_s("compound-command"));
+                        } else if p == 41 {
+                            st.pos = st.pos + 1;
+                            pattern = false;
+                        } else {
+                            sa_read_word(st, depth);
+                            if !st.opaque {
+                                sa_skip_blanks(st);
+                                if sa_peek(st) == 124 { st.pos = st.pos + 1; };
+                            };
+                        };
+                    }
+                    if !st.opaque {
+                        sa_scan_list(st, depth, sa_str_vec1(sa_s("esac")));
+                    };
+                    if !st.opaque {
+                        sa_skip_blanks(st);
+                        if sa_starts_with(st, sa_s(";;&")) {
+                            st.pos = st.pos + 3;
+                        } else if sa_starts_with(st, sa_s(";;")) || sa_starts_with(st, sa_s(";&")) || sa_starts_with(st, sa_s(";|")) {
+                            st.pos = st.pos + 2;
+                        };
+                    };
+                };
+            };
+        }
+        if st.opaque { return; };
+        sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if sa_at_stop_word(st, sa_str_vec1(sa_s("function"))) {
+        st.pos = st.pos + 8;
+        sa_skip_blanks(st);
+        sa_read_word(st, depth);
+        if st.opaque { return; };
+        sa_skip_blanks(st);
+        if sa_starts_with(st, sa_s("()")) { st.pos = st.pos + 2; };
+        sa_skip_separators(st);
+        if st.opaque { return; };
+        sa_scan_statement(st, depth, stop);
+        return;
+    };
+    let save: i64 = st.pos;
+    let is_function: bool = false;
+    let p0: i64 = sa_peek(st);
+    if p0 >= 0 && sa_is_name_start(p0) {
+        let i: i64 = st.pos;
+        let scan: bool = true;
+        while scan && i < st.n {
+            let c: i64 = sa_byte(st.input, i);
+            if sa_is_name_char(c) || c == 46 || c == 45 || c == 43 || c == 58 || c == 64 || c == 37 {
+                i = i + 1;
+            } else {
+                scan = false;
+            };
+        }
+        let j: i64 = i;
+        while j < st.n && sa_is_blank(sa_byte(st.input, j)) {
+            j = j + 1;
+        }
+        if j + 1 < st.n && sa_byte(st.input, j) == 40 && sa_byte(st.input, j + 1) == 41 {
+            is_function = true;
+        };
+    };
+    if is_function {
+        sa_read_word(st, depth);
+        if st.opaque { return; };
+        sa_skip_blanks(st);
+        st.pos = st.pos + 2;
+        sa_skip_separators(st);
+        if st.opaque { return; };
+        sa_scan_statement(st, depth, stop);
+        return;
+    };
+    st.pos = save;
+    let simple: SaSimple = sa_scan_simple(st, depth, stop);
+    if st.opaque { return; };
+    sa_check_dynamic(st, &simple.words);
+    if st.opaque { return; };
+    let owner_index: i64 = -1;
+    if simple.has_owner {
+        st.commands.push(simple.owner);
+        owner_index = len(st.commands) - 1;
+    };
+    st.commands = sa_push_commands(st.commands, &simple.nested);
+    if len(st.heredocs) > 0 {
+        sa_skip_blanks(st);
+        if sa_peek(st) == 10 {
+            st.pos = st.pos + 1;
+            sa_consume_heredocs(st);
+            if st.opaque { return; };
+            if simple.has_owner {
+                let resource: Str = sa_trim(sa_sub(st.input, save, st.pos - save));
+                if resource.len > 0 && sa_byte(resource, sa_len(resource) - 1) == 10 {
+                    resource = sa_sub(resource, 0, sa_len(resource) - 1);
+                };
+                let old_cmd: SaCommand = st.commands[owner_index];
+                st.commands[owner_index] = SaCommand {
+                    resource: resource,
+                    words: old_cmd.words,
+                    raw_words: old_cmd.raw_words,
+                    declaration: old_cmd.declaration,
+                    word_ends: old_cmd.word_ends,
+                    statement_head: old_cmd.statement_head,
+                    has_rwc: old_cmd.has_rwc,
+                    rwc: old_cmd.rwc,
+                    has_rpe: old_cmd.has_rpe,
+                    rpe: old_cmd.rpe,
+                };
+            };
+        };
+    };
+}
+
+// ---------- Shell_analysis parse ----------
+
+fn sa_two_word() -> Vec<Str> {
+    return sa_split_char(sa_s("bazel brew bun cargo cdk cf cmake composer consul crictl deno docker eksctl firebase flyctl git go gradle helm heroku hugo ip kind kubectl kustomize make mc minikube mongosh mysql mvn ng npm npx nvm nx openssl pip pipenv pnpm poetry podman psql pulumi python pyenv rake rbenv redis-cli rustup serverless skaffold sls sst swift systemctl terraform tmux turbo ufw vault vercel volta wp yarn"), 32);
+}
+
+fn sa_three_word() -> Vec<Str> {
+    return sa_split_char(sa_s("aws az doctl gcloud gh sfdx"), 32);
+}
+
+fn sa_three_pair() -> Vec<Str> {
+    return sa_split_char(sa_s("bun run|bun x|cargo add|cargo run|consul kv|deno task|docker builder|docker compose|docker container|docker image|docker network|docker volume|eksctl create|git config|git remote|git stash|ip addr|ip link|ip netns|ip route|kind create|kubectl kustomize|kubectl rollout|mc admin|npm exec|npm init|npm run|npm view|openssl req|openssl x509|pnpm dlx|pnpm exec|pnpm run|podman container|podman image|pulumi stack|terraform workspace|vault auth|vault kv|yarn dlx|yarn run"), 124);
+}
+
+fn sa_prefix(tokens: &Vec<Str>) -> Vec<Str> {
+    if len(tokens) == 0 { return Vec::new(); };
+    let head: Str = tokens[0];
+    if len(tokens) > 1 {
+        let pair: Str = sa_cat3(head, sa_s(" "), tokens[1]);
+        let pairs: Vec<Str> = sa_three_pair();
+        if sa_str_mem(&pairs, pair) {
+            return sa_take_strs(tokens, 3);
+        };
+    };
+    let three: Vec<Str> = sa_three_word();
+    if sa_str_mem(&three, head) {
+        return sa_take_strs(tokens, 3);
+    };
+    let two: Vec<Str> = sa_two_word();
+    if sa_str_mem(&two, head) {
+        return sa_take_strs(tokens, 2);
+    };
+    return sa_take_strs(tokens, 1);
+}
+
+struct SaStatic {
+    quote: i64,
+    braces: Vec<bool>,
+    seg_started: bool,
+    seg_leading_dot: bool,
+    seg_glob: bool,
+    has_ansi: bool,
+    has_glob: bool,
+}
+
+fn sa_static_record(st: &SaStatic, ch: i64, unquoted_glob: bool) -> bool {
+    if unquoted_glob { st.has_glob = true; };
+    if st.has_ansi && st.has_glob { return false; };
+    if ch == 47 {
+        st.seg_started = false;
+        st.seg_leading_dot = false;
+        st.seg_glob = false;
+        return true;
+    };
+    if !st.seg_started {
+        st.seg_started = true;
+        st.seg_leading_dot = ch == 46;
+    };
+    if unquoted_glob { st.seg_glob = true; };
+    return !(st.seg_leading_dot && st.seg_glob);
+}
+
+fn sa_expansion_at(raw: Str, i: i64) -> bool {
+    let n: i64 = sa_len(raw);
+    if i + 1 >= n { return false; };
+    let next: i64 = sa_byte(raw, i + 1);
+    if sa_is_name_char(next) { return true; };
+    return next == 64 || next == 42 || next == 35 || next == 63 || next == 36
+        || next == 33 || next == 40 || next == 123 || next == 91 || next == 45;
+}
+
+fn sa_is_static_word(raw: Str) -> bool {
+    let n: i64 = sa_len(raw);
+    let st: SaStatic = SaStatic {
+        quote: -1,
+        braces: Vec::new(),
+        seg_started: false,
+        seg_leading_dot: false,
+        seg_glob: false,
+        has_ansi: false,
+        has_glob: false,
+    };
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = sa_byte(raw, i);
+        let next: i64 = 0;
+        if i + 1 < n { next = sa_byte(raw, i + 1); };
+        if st.quote == 39 {
+            if c == 39 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if !sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if st.quote == 36 {
+            if c == 92 {
+                st.has_ansi = true;
+                if st.has_glob { return false; };
+                i = i + 2;
+            } else if c == 39 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if !sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if st.quote == 34 {
+            if c == 92 && (next == 36 || next == 96 || next == 34 || next == 92 || next == 10) {
+                if next != 10 && !sa_static_record(&st, next, false) { return false; };
+                i = i + 2;
+            } else if c == 34 {
+                st.quote = -1;
+                i = i + 1;
+            } else if c == 96 || (c == 36 && sa_expansion_at(raw, i)) {
+                return false;
+            } else {
+                if !sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if c == 92 {
+            if next != 10 && !sa_static_record(&st, next, false) { return false; };
+            i = i + 2;
+        } else if c == 39 {
+            st.quote = 39;
+            i = i + 1;
+        } else if c == 34 {
+            st.quote = 34;
+            i = i + 1;
+        } else if c == 36 && next == 39 {
+            st.quote = 36;
+            i = i + 2;
+        } else if c == 36 && next == 34 {
+            st.quote = 34;
+            i = i + 2;
+        } else if c == 96 || ((c == 60 || c == 62 || c == 61) && next == 40) || (c == 36 && sa_expansion_at(raw, i)) {
+            return false;
+        } else if c == 123 {
+            st.braces.push(false);
+            if !sa_static_record(&st, c, false) { return false; };
+            i = i + 1;
+        } else if c == 125 && len(st.braces) > 0 {
+            let expanded: bool = st.braces[len(st.braces) - 1];
+            let kept: Vec<bool> = Vec::new();
+            let j: i64 = 0;
+            while j < len(st.braces) - 1 {
+                kept.push(st.braces[j]);
+                j = j + 1;
+            }
+            st.braces = kept;
+            if expanded { return false; };
+            if !sa_static_record(&st, c, false) { return false; };
+            i = i + 1;
+        } else {
+            if len(st.braces) > 0 && (c == 44 || (c == 46 && next == 46)) {
+                st.braces[len(st.braces) - 1] = true;
+            };
+            if !sa_static_record(&st, c, c == 42 || c == 63 || c == 91) { return false; };
+            i = i + 1;
+        };
+    }
+    return st.quote == -1;
+}
+
+fn sa_passwd_lookup(passwd: &Vec<SaPair>, name: Str) -> Option<Str> {
+    let i: i64 = len(passwd) - 1;
+    while i >= 0 {
+        if str_equal(passwd[i].k, name) { return Some(passwd[i].v); };
+        i = i - 1;
+    }
+    return None;
+}
+
+fn sa_expand_known_directory(passwd: &Vec<SaPair>, cwd: Str, home: Option<Str>, unquoted_tilde: bool, value: Str) -> Option<Str> {
+    if str_contains_byte(value, 36) || str_contains_byte(value, 96) {
+        return None;
+    };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sa_len(value) {
+        let b: i64 = sa_byte(value, i);
+        if b == 0 { out.push(36 as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    let resolved: Str = str_from_vec(out);
+    if sa_len(resolved) > 0 && sa_byte(resolved, 0) == 126 {
+        match home {
+            None => {
+                if unquoted_tilde { return Some(resolved); };
+                return Some(str_cat(sa_s("./"), resolved));
+            },
+            Some(h) => {
+                if str_equal(resolved, sa_s("~")) { return Some(h); };
+                if sa_len(resolved) > 1 && sa_byte(resolved, 1) == 47 {
+                    return Some(sa_normalize(str_cat(h, sa_sub(resolved, 1, sa_len(resolved) - 1))));
+                };
+                if unquoted_tilde {
+                    if str_equal(resolved, sa_s("~+")) { return Some(cwd); };
+                    if sa_len(resolved) > 2 && str_equal(sa_sub(resolved, 0, 3), sa_s("~+/")) {
+                        return Some(sa_normalize(str_cat(cwd, sa_sub(resolved, 2, sa_len(resolved) - 2))));
+                    };
+                    let rest: Str = sa_sub(resolved, 1, sa_len(resolved) - 1);
+                    let name_end: i64 = 0;
+                    let scan: bool = true;
+                    while scan && name_end < sa_len(rest) {
+                        let c: i64 = sa_byte(rest, name_end);
+                        if sa_is_name_char(c) || c == 46 || c == 45 {
+                            name_end = name_end + 1;
+                        } else {
+                            scan = false;
+                        };
+                    }
+                    let name: Str = sa_sub(rest, 0, name_end);
+                    let tail: Str = sa_sub(rest, name_end, sa_len(rest) - name_end);
+                    if name.len == 0 && rest.len > 0 && (sa_byte(rest, 0) == 43 || sa_byte(rest, 0) == 45) {
+                        return None;
+                    };
+                    if tail.len > 0 && sa_byte(tail, 0) != 47 {
+                        return Some(resolved);
+                    };
+                    let numeric: bool = false;
+                    if name.len == 0 || str_equal(name, sa_s("-")) || str_equal(name, sa_s("+")) {
+                        numeric = true;
+                    } else if sa_for_all_digits(name) {
+                        numeric = true;
+                    } else if sa_len(name) > 1 && (sa_byte(name, 0) == 43 || sa_byte(name, 0) == 45)
+                        && sa_for_all_digits(sa_sub(name, 1, sa_len(name) - 1)) {
+                        numeric = true;
+                    };
+                    if numeric { return None; };
+                    match sa_passwd_lookup(passwd, name) {
+                        Some(user_home) => { return Some(str_cat(user_home, tail)); },
+                        None => { return None; }
+                    };
+                };
+                return Some(resolved);
+            }
+        };
+    };
+    return Some(resolved);
+}
+
+struct SaDirArgs {
+    dirs: Vec<Str>,
+    complete: bool,
+}
+
+fn sa_directory_args(passwd: &Vec<SaPair>, cwd: Str, home: Option<Str>, parts: &Vec<SaPart>, start: i64) -> SaDirArgs {
+    if start >= len(parts) {
+        return SaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let head: Str = sa_lowercase_ascii(parts[start].text);
+    if str_equal(head, sa_s("popd")) || str_equal(head, sa_s("pop-location")) {
+        return SaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let operands: Vec<SaPart> = Vec::new();
+    let end_of_options: bool = false;
+    let i: i64 = start + 1;
+    while i < len(parts) {
+        let text: Str = parts[i].text;
+        if end_of_options {
+            operands.push(parts[i]);
+        } else if str_equal(text, sa_s("--")) {
+            end_of_options = true;
+        } else if str_equal(text, sa_s("-")) {
+            operands.push(parts[i]);
+        } else if !(sa_len(text) > 0 && sa_byte(text, 0) == 45) {
+            operands.push(parts[i]);
+        };
+        i = i + 1;
+    }
+    if len(operands) == 0 {
+        return SaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let dirs: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(operands) {
+        let text: Str = operands[j].text;
+        let raw: Str = operands[j].raw;
+        if !str_equal(text, sa_s("-")) {
+            let value: Str = sa_s("$");
+            if sa_is_static_word(raw) {
+                let out: Vec<u8> = Vec::new();
+                let k: i64 = 0;
+                while k < sa_len(text) {
+                    let b: i64 = sa_byte(text, k);
+                    if b == 36 { out.push(0 as u8); } else { out.push(b as u8); };
+                    k = k + 1;
+                }
+                value = str_from_vec(out);
+            };
+            let unquoted_tilde: bool = sa_len(raw) > 0 && sa_byte(raw, 0) == 126;
+            match sa_expand_known_directory(passwd, cwd, home, unquoted_tilde, value) {
+                Some(d) => { dirs.push(d); },
+                None => {}
+            };
+        };
+        j = j + 1;
+    }
+    return SaDirArgs { dirs: dirs, complete: len(dirs) == len(operands) };
+}
+
+struct SaUnwrap {
+    found: bool,
+    same: bool,
+    start: i64,
+}
+
+fn sa_cwd_commands() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sa_s("cd"));
+    v.push(sa_s("chdir"));
+    v.push(sa_s("popd"));
+    v.push(sa_s("pushd"));
+    v.push(sa_s("push-location"));
+    v.push(sa_s("set-location"));
+    return v;
+}
+
+fn sa_unwrap_directory_command(raw_words: &Vec<Str>) -> SaUnwrap {
+    let cmds: Vec<Str> = sa_cwd_commands();
+    if len(raw_words) > 0 && sa_str_mem(&cmds, raw_words[0]) {
+        return SaUnwrap { found: true, same: true, start: 0 };
+    };
+    let index: i64 = 0;
+    let wi: i64 = 0;
+    let go_on: bool = true;
+    while go_on {
+        if wi < len(raw_words) && (str_equal(raw_words[wi], sa_s("builtin")) || str_equal(raw_words[wi], sa_s("command"))) {
+            let wrapper: Str = raw_words[wi];
+            let j: i64 = wi + 1;
+            let skipping: bool = true;
+            let dead: bool = false;
+            while skipping && j < len(raw_words) {
+                let flag: Str = raw_words[j];
+                if sa_len(flag) > 0 && sa_byte(flag, 0) == 45 {
+                    if str_equal(flag, sa_s("--")) {
+                        j = j + 1;
+                        skipping = false;
+                    } else if str_equal(wrapper, sa_s("command")) && sa_len(flag) > 1
+                        && (str_contains_byte(flag, 118) || str_contains_byte(flag, 86)) {
+                        dead = true;
+                        skipping = false;
+                    } else {
+                        j = j + 1;
+                    };
+                } else {
+                    skipping = false;
+                };
+            }
+            if dead {
+                return SaUnwrap { found: false, same: false, start: 0 };
+            };
+            wi = j;
+            index = index + 1;
+        } else if index > 0 && wi < len(raw_words) && sa_str_mem(&cmds, raw_words[wi]) {
+            return SaUnwrap { found: true, same: false, start: wi };
+        } else {
+            go_on = false;
+        };
+    }
+    return SaUnwrap { found: false, same: false, start: 0 };
+}
+
+fn sa_parse_posix(passwd: &Vec<SaPair>, home: Option<Str>, cwd: Str, command: Str) -> SaParseResult {
+    let scanned: SaScanResult = sa_scan_string(0, command);
+    if scanned.opaque {
+        return SaParseResult { opaque: true, reason: scanned.reason, commands: Vec::new(), directories: Vec::new() };
+    };
+    let commands: Vec<SaParsedCommand> = Vec::new();
+    let directories: Vec<Str> = Vec::new();
+    let idx: i64 = 0;
+    while idx < len(scanned.commands) {
+        let item: SaCommand = scanned.commands[idx];
+        if !item.declaration {
+            if item.has_rpe {
+                let head: Str = sa_sub(item.resource, 0, item.rpe);
+                let separator: Str = sa_s(" ");
+                if item.rpe < sa_len(item.resource) {
+                    let next: i64 = sa_byte(item.resource, item.rpe);
+                    if next == 9 || next == 10 {
+                        let v: Vec<u8> = Vec::new();
+                        v.push(next as u8);
+                        separator = str_from_vec(v);
+                    };
+                };
+                commands.push(SaParsedCommand {
+                    resource: item.resource,
+                    save: sa_cat3(head, separator, sa_s("*")),
+                });
+            } else {
+                let words_for_prefix: Vec<Str> = sa_clone_strs(&item.raw_words);
+                if item.has_rwc {
+                    words_for_prefix = sa_take_strs(&item.raw_words, item.rwc);
+                };
+                let parts: Vec<SaPart> = Vec::new();
+                let k: i64 = 0;
+                while k < len(item.words) {
+                    parts.push(SaPart { text: item.words[k], raw: item.raw_words[k] });
+                    k = k + 1;
+                }
+                let unwrap: SaUnwrap = sa_unwrap_directory_command(&item.raw_words);
+                let complete: bool = false;
+                if unwrap.found {
+                    let da: SaDirArgs = sa_directory_args(passwd, cwd, home, &parts, unwrap.start);
+                    let d: i64 = 0;
+                    while d < len(da.dirs) {
+                        directories.push(da.dirs[d]);
+                        d = d + 1;
+                    }
+                    complete = unwrap.same && da.complete;
+                };
+                if !complete {
+                    let selected: Vec<Str> = sa_prefix(&words_for_prefix);
+                    commands.push(SaParsedCommand {
+                        resource: item.resource,
+                        save: str_cat(sa_join(&selected, sa_s(" ")), sa_s(" *")),
+                    });
+                };
+            };
+        };
+        idx = idx + 1;
+    }
+    return SaParseResult { opaque: false, reason: str_empty(), commands: commands, directories: directories };
+}
+
+fn sa_resolve_path(cwd: Str, path: Str) -> Str {
+    if sa_len(path) > 0 && sa_byte(path, 0) == 47 {
+        return sa_normalize(path);
+    };
+    return sa_normalize(sa_cat3(cwd, sa_s("/"), path));
+}
+
+fn sa_unverifiable_message(reason: Str) -> Str {
+    return sa_cat3(
+        sa_s("Portable shell scanner cannot analyze command: "),
+        reason,
+        sa_s(". A shell deny rule is configured and the command cannot be checked against it; rewrite it without eval or other dynamic execution."));
+}
+
+fn sa_push_request(v: Vec<SaRequest>, r: SaRequest) -> Vec<SaRequest> {
+    v.push(r);
+    return v;
+}
+
+fn sa_requests_posix(passwd: &Vec<SaPair>, home: Option<Str>, cwd: Str, has_shell_deny: bool, command: Str, once: bool) -> SaRequestsResult {
+    let parsed: SaParseResult = sa_parse_posix(passwd, home, cwd, command);
+    if parsed.opaque {
+        if has_shell_deny {
+            return SaRequestsResult {
+                unverifiable: true,
+                message: sa_unverifiable_message(parsed.reason),
+                requests: Vec::new(),
+            };
+        };
+        let reqs: Vec<SaRequest> = Vec::new();
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("external_directory"),
+            resources: sa_str_vec1(sa_s("*")),
+            save: None,
+            reason: None,
+        });
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("shell"),
+            resources: sa_str_vec1(command),
+            save: None,
+            reason: Some(parsed.reason),
+        });
+        return SaRequestsResult { unverifiable: false, message: str_empty(), requests: reqs };
+    };
+    let root: Str = sa_normalize(cwd);
+    let external_resources: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed.directories) {
+        let dir: Str = sa_resolve_path(cwd, parsed.directories[i]);
+        if !sa_contains(root, dir) {
+            external_resources.push(str_cat(dir, sa_s("/*")));
+        };
+        i = i + 1;
+    }
+    let external_sorted: Vec<Str> = sa_sort_uniq_strs(external_resources);
+    let reqs: Vec<SaRequest> = Vec::new();
+    if len(external_sorted) > 0 {
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(sa_clone_strs(&external_sorted)); };
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("external_directory"),
+            resources: external_sorted,
+            save: save,
+            reason: None,
+        });
+    };
+    if !(len(parsed.commands) == 0 && !once) {
+        let resources: Vec<Str> = Vec::new();
+        let saves: Vec<Str> = Vec::new();
+        if len(parsed.commands) == 0 {
+            resources.push(command);
+        } else {
+            let j: i64 = 0;
+            while j < len(parsed.commands) {
+                resources.push(parsed.commands[j].resource);
+                saves.push(parsed.commands[j].save);
+                j = j + 1;
+            }
+        };
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(saves); };
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("shell"),
+            resources: resources,
+            save: save,
+            reason: None,
+        });
+    };
+    return SaRequestsResult { unverifiable: false, message: str_empty(), requests: reqs };
+}
+
+
+// ---------- PowerShell scanner (scan_powershell) ----------
+// Clause codes: -1 none, 0 member, 1 block, 2 if, 3 try,
+// 4 clause, 5 switch, 6 paren, 7 do. Hash codes: 0 no,
+// 1 yes, 2 clause, 3 switch. Indexable: 0 No, 1 Variable,
+// 2 Closed, 3 Member. The budget holder carries the
+// Ps_opaque flag+reason; the skipped index set is a
+// Vec<i64> (membership is the only operation).
+
+struct SaPsBudget {
+    budget: i64,
+    opaque: bool,
+    reason: Str,
+}
+
+fn sa_ps_fail(b: &SaPsBudget, reason: Str) {
+    if !b.opaque {
+        b.opaque = true;
+        b.reason = reason;
+    };
+}
+
+fn sa_ps_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+fn sa_ps_is_letter(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128;
+}
+fn sa_ps_is_digit(c: i64) -> bool { return c >= 48 && c <= 57; }
+fn sa_ps_is_word(c: i64) -> bool {
+    return sa_ps_is_letter(c) || sa_ps_is_digit(c) || c == 95;
+}
+fn sa_ps_is_name_q(c: i64) -> bool { return sa_ps_is_word(c) || c == 63; }
+
+fn sa_ps_at(input: Str, i: i64) -> i64 {
+    if i >= 0 && i < sa_len(input) { return sa_byte(input, i); };
+    return -1;
+}
+
+fn sa_ps_sub(input: Str, start: i64, count: i64) -> Str {
+    let n: i64 = sa_len(input);
+    let s: i64 = sa_max_i(0, sa_min_i(n, start));
+    let m: i64 = sa_max_i(0, sa_min_i(n - s, count));
+    return sa_sub(input, s, m);
+}
+
+fn sa_ps_starts(input: Str, i: i64, s: Str) -> bool {
+    if i < 0 || i + sa_len(s) > sa_len(input) { return false; };
+    return str_equal(sa_sub(input, i, sa_len(s)), s);
+}
+
+fn sa_ps_starts_ci(input: Str, i: i64, s: Str) -> bool {
+    return sa_ps_starts(sa_lowercase_ascii(input), i, sa_lowercase_ascii(s));
+}
+
+fn sa_ps_trim_end(s: Str) -> Str {
+    let j: i64 = sa_len(s);
+    while j > 0 && sa_ps_is_space(sa_byte(s, j - 1)) { j = j - 1; }
+    return sa_sub(s, 0, j);
+}
+
+fn sa_ps_trim(s: Str) -> Str { return sa_ps_trim_end(sa_trim(s)); }
+
+fn sa_ps_ends_with(s: Str, suffix: Str) -> bool {
+    if sa_len(s) < sa_len(suffix) { return false; };
+    return str_equal(sa_sub(s, sa_len(s) - sa_len(suffix), sa_len(suffix)), suffix);
+}
+
+fn sa_ps_utf8_of_codepoint(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 128 {
+        out.push(cp as u8);
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else {
+        out.push((240 | (cp >> 18)) as u8);
+        out.push((128 | ((cp >> 12) & 63)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    };
+    return str_from_vec(out);
+}
+
+fn sa_ps_skipped_mem(skipped: &Vec<i64>, i: i64) -> bool {
+    let k: i64 = 0;
+    while k < len(skipped) {
+        if skipped[k] == i { return true; };
+        k = k + 1;
+    }
+    return false;
+}
+
+fn sa_ps_skipped_clone(skipped: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < len(skipped) { out.push(skipped[k]); k = k + 1; }
+    return out;
+}
+
+struct SaPsEscape {
+    has: bool,
+    value: Str,
+    end: i64,
+}
+
+fn sa_ps_escape_none() -> SaPsEscape {
+    return SaPsEscape { has: false, value: str_empty(), end: 0 };
+}
+
+// ps_escape: at a backtick; (value, end_index) or None.
+fn sa_ps_escape(input: Str, start: i64, line_continuation: bool,
+                skipped: &Vec<i64>) -> SaPsEscape {
+    let next: i64 = start + 1;
+    while sa_ps_skipped_mem(skipped, next) { next = next + 1; }
+    let c: i64 = sa_ps_at(input, next);
+    if c < 0 { return sa_ps_escape_none(); };
+    if c == 13 || c == 10 {
+        if line_continuation && c == 13 && sa_ps_at(input, next + 1) == 10 {
+            return SaPsEscape { has: true, value: sa_s("\r\n"), end: next + 1 };
+        };
+        return SaPsEscape { has: true, value: sa_byte_str(c), end: next };
+    };
+    if c == 117 && sa_ps_at(input, next + 1) == 123 {
+        let i: i64 = next + 2;
+        let hex_len: i64 = 0;
+        let cp: i64 = 0;
+        let scanning: bool = true;
+        while scanning && i < sa_len(input) && hex_len < 6 {
+            let h: i64 = sa_byte(input, i);
+            let v: i64 = -1;
+            if sa_ps_is_digit(h) { v = h - 48; }
+            else if h >= 97 && h <= 102 { v = h - 87; }
+            else if h >= 65 && h <= 70 { v = h - 55; };
+            if v < 0 {
+                scanning = false;
+            } else {
+                cp = cp * 16 + v;
+                hex_len = hex_len + 1;
+                i = i + 1;
+            };
+        }
+        if hex_len == 0 || sa_ps_at(input, i) != 125 {
+            return sa_ps_escape_none();
+        };
+        if cp > 1114111 { return sa_ps_escape_none(); };
+        return SaPsEscape {
+            has: true, value: sa_ps_utf8_of_codepoint(cp), end: i,
+        };
+    };
+    let value: Str = sa_byte_str(c);
+    if c == 48 { value = sa_byte_str(0); }
+    else if c == 97 { value = sa_byte_str(7); }
+    else if c == 98 { value = sa_byte_str(8); }
+    else if c == 101 { value = sa_byte_str(27); }
+    else if c == 102 { value = sa_byte_str(12); }
+    else if c == 110 { value = sa_byte_str(10); }
+    else if c == 114 { value = sa_byte_str(13); }
+    else if c == 116 { value = sa_byte_str(9); }
+    else if c == 118 { value = sa_byte_str(11); };
+    return SaPsEscape { has: true, value: value, end: next };
+}
+
+fn sa_ps_braced_variable(input: Str, start: i64, skipped: &Vec<i64>) -> i64 {
+    let index: i64 = start + 2;
+    while index < sa_len(input) {
+        if sa_ps_skipped_mem(skipped, index) {
+            index = index + 1;
+        } else if sa_byte(input, index) == 96 {
+            let e: SaPsEscape = sa_ps_escape(input, index, false, skipped);
+            if !e.has { return -1; };
+            index = e.end + 1;
+        } else if sa_byte(input, index) == 125 {
+            if index > start + 2 { return index; };
+            return -1;
+        } else {
+            index = index + 1;
+        };
+    }
+    return -1;
+}
+
+struct SaPsSubExpr {
+    has: bool,
+    skipped: Vec<i64>,
+    has_raw_end: bool,
+    raw_end: i64,
+}
+
+fn sa_ps_sub_expression(input: Str, start: i64, here_string: bool,
+                        b: &SaPsBudget, skipped: &Vec<i64>) -> SaPsSubExpr {
+    let next_skipped: Vec<i64> = sa_ps_skipped_clone(skipped);
+    let depth: i64 = 1;
+    let has_raw_end: bool = false;
+    let raw_end: i64 = 0;
+    let index: i64 = start;
+    let ok: bool = true;
+    while ok && index < sa_len(input) {
+        b.budget = b.budget - 1;
+        if b.budget < 0 {
+            ok = false;
+        } else if sa_ps_skipped_mem(&next_skipped, index) {
+            index = index + 1;
+        } else {
+            let ch: i64 = sa_byte(input, index);
+            if ch == 40 {
+                depth = depth + 1;
+            } else if ch == 41 {
+                depth = depth - 1;
+                if depth == 0 && !has_raw_end {
+                    has_raw_end = true;
+                    raw_end = index;
+                };
+            } else if !here_string && (ch == 34 || ch == 96) {
+                let next: i64 = index + 1;
+                while sa_ps_skipped_mem(&next_skipped, next) {
+                    next = next + 1;
+                }
+                if sa_ps_at(input, next) == 34 {
+                    next_skipped.push(index);
+                    index = next;
+                };
+            };
+            index = index + 1;
+        };
+    }
+    return SaPsSubExpr {
+        has: ok, skipped: next_skipped,
+        has_raw_end: has_raw_end, raw_end: raw_end,
+    };
+}
+
+fn sa_ps_stop_parsing_end(input: Str, start: i64, skipped: &Vec<i64>) -> i64 {
+    let quoted: bool = false;
+    let index: i64 = start;
+    while index < sa_len(input) {
+        if sa_ps_skipped_mem(skipped, index) {
+            index = index + 1;
+        } else {
+            let c: i64 = sa_byte(input, index);
+            if c == 34 { quoted = !quoted; };
+            if c == 13 || c == 10
+                || ((c == 124 || (c == 38 && sa_ps_at(input, index + 1) == 38))
+                    && !quoted) {
+                return index;
+            };
+            index = index + 1;
+        };
+    }
+    return sa_len(input);
+}
+
+struct SaPsRedirect {
+    kind: i64,
+    text: Str,
+}
+
+fn sa_ps_redirect(input: Str, index: i64) -> SaPsRedirect {
+    let cursor: i64 = index;
+    if sa_ps_at(input, cursor) == 42 {
+        cursor = cursor + 1;
+    } else {
+        while sa_ps_at(input, cursor) >= 0
+            && sa_ps_is_digit(sa_ps_at(input, cursor)) {
+            cursor = cursor + 1;
+        }
+    };
+    if sa_ps_at(input, cursor) != 62 {
+        return SaPsRedirect { kind: 0, text: str_empty() };
+    };
+    cursor = cursor + 1;
+    if sa_ps_at(input, cursor) == 62 { cursor = cursor + 1; };
+    if sa_ps_at(input, cursor) == 38 {
+        cursor = cursor + 1;
+        while sa_ps_at(input, cursor) >= 0
+            && sa_ps_is_digit(sa_ps_at(input, cursor)) {
+            cursor = cursor + 1;
+        }
+    };
+    let redirect: Str = sa_ps_sub(input, index, cursor - index);
+    let n: i64 = sa_len(redirect);
+    let valid: bool = false;
+    if n >= 1 && sa_byte(redirect, n - 1) == 62 {
+        let stream0: bool = n >= 1
+            && ((sa_byte(redirect, 0) >= 49 && sa_byte(redirect, 0) <= 54)
+                || sa_byte(redirect, 0) == 42);
+        valid = n == 1
+            || (n == 2 && (str_equal(redirect, sa_s(">>")) || stream0))
+            || (n == 3 && stream0 && sa_byte(redirect, 1) == 62);
+    } else {
+        valid = n == 4
+            && ((sa_byte(redirect, 0) >= 50 && sa_byte(redirect, 0) <= 54)
+                || sa_byte(redirect, 0) == 42)
+            && str_equal(sa_sub(redirect, 1, 3), sa_s(">&1"));
+    };
+    if valid { return SaPsRedirect { kind: 1, text: redirect }; };
+    return SaPsRedirect { kind: 2, text: str_empty() };
+}
+
+fn sa_ps_boundary_after(input: Str, i: i64) -> bool {
+    let c: i64 = sa_ps_at(input, i);
+    if c < 0 { return true; };
+    return sa_ps_is_space(c) || c == 38 || c == 40 || c == 41 || c == 44
+        || c == 59 || c == 123 || c == 124 || c == 125;
+}
+
+fn sa_ps_keyword_at(input: Str, index: i64) -> Option<Str> {
+    let i: i64 = index;
+    while sa_ps_at(input, i) >= 0
+        && ((sa_ps_at(input, i) >= 65 && sa_ps_at(input, i) <= 90)
+            || (sa_ps_at(input, i) >= 97 && sa_ps_at(input, i) <= 122)) {
+        i = i + 1;
+    }
+    if i == index || !sa_ps_boundary_after(input, i) { return None; };
+    return Some(sa_lowercase_ascii(sa_ps_sub(input, index, i - index)));
+}
+
+fn sa_ps_word_paren_at(input: Str, index: i64, word: Str) -> bool {
+    if !sa_ps_starts_ci(input, index, word) { return false; };
+    let i: i64 = index + sa_len(word);
+    while sa_ps_at(input, i) >= 0 && sa_ps_is_space(sa_ps_at(input, i)) {
+        i = i + 1;
+    }
+    return sa_ps_at(input, i) == 40;
+}
+
+fn sa_ps_label_at(input: Str, index: i64) -> i64 {
+    if sa_ps_at(input, index) != 58 { return -1; };
+    let c: i64 = sa_ps_at(input, index + 1);
+    if !((sa_ps_is_letter(c) && c < 128) || c == 95) { return -1; };
+    let i: i64 = index + 2;
+    while sa_ps_at(input, i) >= 0 && sa_ps_is_word(sa_ps_at(input, i))
+        && sa_ps_at(input, i) < 128 {
+        i = i + 1;
+    }
+    let j: i64 = i;
+    while sa_ps_at(input, j) >= 0 && sa_ps_is_space(sa_ps_at(input, j)) {
+        j = j + 1;
+    }
+    let kws: Vec<Str> = sa_split_char(sa_s("while foreach for do switch"), 32);
+    let k: i64 = 0;
+    while k < len(kws) {
+        if sa_ps_starts_ci(input, j, kws[k])
+            && sa_ps_boundary_after(input, j + sa_len(kws[k])) {
+            return i - index;
+        };
+        k = k + 1;
+    }
+    return -1;
+}
+
+fn sa_ps_parameter_colon(raw: Str) -> bool {
+    let n: i64 = sa_len(raw);
+    if n < 3 || sa_byte(raw, 0) != 45 || sa_byte(raw, n - 1) != 58 {
+        return false;
+    };
+    if !(sa_ps_is_letter(sa_byte(raw, 1)) || sa_byte(raw, 1) == 95
+        || sa_byte(raw, 1) == 63) {
+        return false;
+    };
+    let i: i64 = 2;
+    while i < n - 1 {
+        if !(sa_ps_is_name_q(sa_byte(raw, i)) || sa_byte(raw, i) == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sa_ps_stop_parsing_at(input: Str, index: i64) -> bool {
+    if !sa_ps_starts(input, index, sa_s("--%")) { return false; };
+    let c: i64 = sa_ps_at(input, index + 3);
+    if c < 0 { return true; };
+    return sa_ps_is_space(c) || c == 59 || c == 124 || c == 38 || c == 40
+        || c == 41 || c == 123 || c == 125;
+}
+
+fn sa_ps_at_opener(input: Str, index: i64) -> bool {
+    let c: i64 = sa_ps_at(input, index);
+    if c < 0 { return false; };
+    return c == 40 || c == 123 || c == 39 || c == 34 || sa_ps_is_name_q(c);
+}
+
+fn sa_ps_indexable_var_at(input: Str, index: i64) -> bool {
+    let c: i64 = sa_ps_at(input, index);
+    if c == 58 {
+        let d: i64 = sa_ps_at(input, index + 1);
+        return d >= 0 && sa_ps_is_name_q(d);
+    };
+    return c >= 0 && sa_ps_is_word(c);
+}
+
+fn sa_ps_scan_name(input: Str, i: i64) -> i64 {
+    let j: i64 = i;
+    while sa_ps_at(input, j) >= 0 && sa_ps_is_name_q(sa_ps_at(input, j)) {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn sa_ps_dollar_var(input: Str, i: i64) -> bool {
+    let c: i64 = sa_ps_at(input, i + 1);
+    if c == 123 { return true; };
+    if c == 63 || c == 36 || c == 94 {
+        let d: i64 = sa_ps_at(input, i + 2);
+        if d < 0 { return true; };
+        return sa_ps_is_space(d) || d == 59 || d == 124 || d == 38
+            || d == 40 || d == 41 || d == 123 || d == 125 || d == 44
+            || d == 35 || d == 62;
+    };
+    if c == 58 {
+        let d: i64 = sa_ps_at(input, i + 2);
+        return d >= 0 && sa_ps_is_name_q(d);
+    };
+    if c >= 0 && sa_ps_is_word(c) {
+        let j: i64 = sa_ps_scan_name(input, i + 1);
+        if sa_ps_at(input, j) == 58 {
+            let d: i64 = sa_ps_at(input, j + 1);
+            if d < 0 { return true; };
+            return sa_ps_is_name_q(d);
+        };
+        return true;
+    };
+    return false;
+}
+
+fn sa_ps_number(input: Str, i: i64) -> bool {
+    let j: i64 = i;
+    let ok: bool = false;
+    if sa_ps_starts_ci(input, i, sa_s("0x")) {
+        j = i + 2;
+        let s: i64 = j;
+        while sa_ps_at(input, j) >= 0
+            && (sa_ps_is_digit(sa_ps_at(input, j))
+                || (sa_ps_at(input, j) >= 97 && sa_ps_at(input, j) <= 102)
+                || (sa_ps_at(input, j) >= 65 && sa_ps_at(input, j) <= 70)) {
+            j = j + 1;
+        }
+        ok = j > s;
+    } else if sa_ps_starts_ci(input, i, sa_s("0b")) {
+        j = i + 2;
+        let s: i64 = j;
+        while sa_ps_at(input, j) == 48 || sa_ps_at(input, j) == 49 {
+            j = j + 1;
+        }
+        ok = j > s;
+    } else {
+        let int_digits: i64 = 0;
+        while sa_ps_at(input, j) >= 0 && sa_ps_is_digit(sa_ps_at(input, j)) {
+            j = j + 1;
+            int_digits = int_digits + 1;
+        }
+        if sa_ps_at(input, j) == 46 && sa_ps_at(input, j + 1) != 46 {
+            j = j + 1;
+            while sa_ps_at(input, j) >= 0
+                && sa_ps_is_digit(sa_ps_at(input, j)) {
+                j = j + 1;
+            }
+        };
+        if int_digits > 0 {
+            let e: i64 = sa_ps_at(input, j);
+            if e == 101 || e == 69 {
+                let k: i64 = j + 1;
+                if sa_ps_at(input, k) == 43 || sa_ps_at(input, k) == 45 {
+                    k = k + 1;
+                };
+                let s: i64 = k;
+                while sa_ps_at(input, k) >= 0
+                    && sa_ps_is_digit(sa_ps_at(input, k)) {
+                    k = k + 1;
+                }
+                if k > s { j = k; };
+            };
+            ok = true;
+        };
+    };
+    if !ok { return false; };
+    let suf: i64 = sa_ps_at(input, j);
+    if suf == 100 || suf == 68 || suf == 108 || suf == 76 || suf == 110
+        || suf == 78 || suf == 115 || suf == 83 || suf == 121 || suf == 89 {
+        j = j + 1;
+    } else if suf == 117 || suf == 85 {
+        j = j + 1;
+        let suf2: i64 = sa_ps_at(input, j);
+        if suf2 == 115 || suf2 == 83 || suf2 == 121 || suf2 == 89
+            || suf2 == 108 || suf2 == 76 {
+            j = j + 1;
+        };
+    };
+    let kb: i64 = sa_ps_at(input, j);
+    let bb: i64 = sa_ps_at(input, j + 1);
+    if (bb == 98 || bb == 66)
+        && (kb == 107 || kb == 75 || kb == 109 || kb == 77 || kb == 103
+            || kb == 71 || kb == 116 || kb == 84 || kb == 112 || kb == 80) {
+        j = j + 2;
+    };
+    let tail: i64 = sa_ps_at(input, j);
+    if tail < 0 { return true; };
+    return sa_ps_is_space(tail) || tail == 33 || tail == 35 || tail == 37
+        || tail == 38 || tail == 40 || tail == 41 || tail == 42
+        || tail == 43 || tail == 44 || tail == 45 || tail == 47
+        || tail == 46 || tail == 59 || tail == 60 || tail == 61
+        || tail == 62 || tail == 93 || tail == 124 || tail == 123
+        || tail == 125;
+}
+
+fn sa_ps_expression_at(input: Str, index: i64) -> bool {
+    let i: i64 = index;
+    while sa_ps_at(input, i) == 33 { i = i + 1; }
+    let bangs: i64 = i - index;
+    if sa_ps_at(input, i) == 36 {
+        return sa_ps_dollar_var(input, i);
+    };
+    let double_sign: bool = sa_ps_starts(input, i, sa_s("++"))
+        || sa_ps_starts(input, i, sa_s("--"));
+    if (double_sign || sa_ps_at(input, i) == 43 || sa_ps_at(input, i) == 45)
+        && sa_ps_at(input, if double_sign { i + 2 } else { i + 1 }) == 36 {
+        return sa_ps_dollar_var(input, if double_sign { i + 2 } else { i + 1 });
+    };
+    if bangs > 0 {
+        let j: i64 = i;
+        if sa_ps_at(input, i) == 43 || sa_ps_at(input, i) == 45 { j = i + 1; };
+        let c: i64 = sa_ps_at(input, i);
+        let not_word: bool = c < 0
+            || !(sa_ps_is_letter(c) || c == 95 || c == 46 || sa_ps_is_digit(c));
+        return not_word || sa_ps_number(input, j);
+    };
+    let c: i64 = sa_ps_at(input, index);
+    if c == 33 {
+        let d: i64 = sa_ps_at(input, index + 1);
+        return d < 0
+            || !(sa_ps_is_letter(d) || d == 95 || d == 46 || sa_ps_is_digit(d));
+    };
+    if c == 43 {
+        let d: i64 = sa_ps_at(input, index + 1);
+        let head: bool = d < 0
+            || !(d == 61 || sa_ps_is_letter(d) || d == 95 || d == 46
+                || sa_ps_is_digit(d));
+        return head || sa_ps_number(input, index + 1);
+    };
+    if c == 45 {
+        if sa_ps_starts(input, index, sa_s("--")) {
+            return sa_ps_at(input, index + 2) != 61;
+        };
+        let kws: Vec<Str> = sa_split_char(
+            sa_s("not bnot join split isplit csplit"), 32);
+        let k: i64 = 0;
+        while k < len(kws) {
+            if sa_ps_starts_ci(input, index + 1, kws[k]) {
+                let d: i64 = sa_ps_at(input, index + 1 + sa_len(kws[k]));
+                if d < 0 || !sa_ps_is_letter(d) { return true; };
+            };
+            k = k + 1;
+        }
+        let d: i64 = sa_ps_at(input, index + 1);
+        let head: bool = d < 0
+            || !(d == 61 || sa_ps_is_letter(d) || sa_ps_is_digit(d)
+                || d == 95 || d == 63 || d == 46);
+        return head || sa_ps_number(input, index + 1);
+    };
+    if c == 44 {
+        let rest: Str = sa_ps_sub(input, index + 1,
+                                   sa_len(input) - index - 1);
+        return sa_ps_trim(rest).len > 0;
+    };
+    if c >= 0 && sa_ps_is_digit(c) { return sa_ps_number(input, index); };
+    if c == 46 {
+        let d: i64 = sa_ps_at(input, index + 1);
+        return d >= 0 && sa_ps_is_digit(d) && sa_ps_number(input, index);
+    };
+    return false;
+}
+
+struct SaPsState {
+    input: Str,
+    depth: i64,
+    close: i64,
+    hash: i64,
+    initial_expression: bool,
+    initial_clause: i64,
+    commands: Vec<SaCommand>,
+    nested: Vec<SaCommand>,
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+    word_ends: Vec<i64>,
+    segment: i64,
+    word: Str,
+    started: bool,
+    word_start: i64,
+    quote: i64,
+    standalone: bool,
+    expression: bool,
+    clause: i64,
+    has_after: bool,
+    after: Str,
+    indexable: i64,
+    has_member_chain: bool,
+    member_chain_start: i64,
+    has_member_access: bool,
+    has_file_redirect: bool,
+    stop_parsing: bool,
+    command_end: i64,
+    statement_head: bool,
+    invalid: bool,
+    redirect_target: bool,
+    dangling: bool,
+    invocation: bool,
+    index: i64,
+}
+
+fn sa_ps_previous_word(st: &SaPsState) -> Str {
+    if st.started { return st.word; };
+    if len(st.words) > 0 { return st.words[len(st.words) - 1]; };
+    return str_empty();
+}
+
+fn sa_ps_after_member_operator(st: &SaPsState) -> bool {
+    if st.indexable != 3 { return false; };
+    let prev: Str = sa_ps_previous_word(st);
+    return sa_ps_ends_with(prev, sa_s(".")) || sa_ps_ends_with(prev, sa_s(":"));
+}
+
+fn sa_ps_reset_member(st: &SaPsState) {
+    st.indexable = 0;
+    st.has_member_chain = false;
+    st.has_member_access = false;
+}
+
+fn sa_ps_finish_word(st: &SaPsState, end: i64) {
+    if st.started {
+        if str_equal(st.word, sa_s("--%")) && len(st.words) > 0
+            && !st.expression && st.clause < 0 && !st.redirect_target
+            && sa_ps_at(st.input, st.word_start) != 39
+            && sa_ps_at(st.input, st.word_start) != 34
+            && !(len(st.raw_words) > 0
+                && sa_ps_ends_with(st.raw_words[len(st.raw_words) - 1],
+                                   sa_s(",")))
+            && !sa_ps_parameter_colon(
+                if len(st.raw_words) > 0 {
+                    st.raw_words[len(st.raw_words) - 1]
+                } else { str_empty() }) {
+            st.stop_parsing = true;
+        };
+        if !st.redirect_target {
+            if len(st.words) == 0 && !st.invocation {
+                st.segment = st.word_start;
+            };
+            st.words.push(st.word);
+            st.raw_words.push(sa_ps_sub(st.input, st.word_start,
+                                        end - st.word_start));
+            st.word_ends.push(end);
+            st.dangling = false;
+        };
+        st.command_end = end;
+        st.redirect_target = false;
+        st.word = str_empty();
+        st.started = false;
+    };
+}
+
+fn sa_ps_finish_command(st: &SaPsState, required: bool, end: i64) {
+    sa_ps_finish_word(st, end);
+    if len(st.words) > 0
+        && ((!st.expression && st.clause < 0) || st.has_file_redirect) {
+        let ends: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(st.word_ends) {
+            ends.push(st.word_ends[i] - st.segment);
+            i = i + 1;
+        }
+        st.commands.push(SaCommand {
+            resource: sa_ps_trim_end(sa_ps_sub(
+                st.input, st.segment, st.command_end - st.segment)),
+            words: st.words,
+            raw_words: st.raw_words,
+            declaration: false,
+            word_ends: ends,
+            statement_head: st.statement_head && !st.invocation
+                && !st.expression && st.clause < 0,
+            has_rwc: false,
+            rwc: 0,
+            has_rpe: false,
+            rpe: 0,
+        });
+    } else if (!st.expression && st.clause < 0 && st.invocation)
+        || (required && len(st.words) == 0 && len(st.nested) == 0)
+        || (st.clause >= 0 && st.clause != 0) {
+        st.invalid = true;
+    };
+    if st.redirect_target { st.invalid = true; };
+    st.commands = sa_push_commands(st.commands, &st.nested);
+    st.nested = Vec::new();
+    st.words = Vec::new();
+    st.raw_words = Vec::new();
+    st.word_ends = Vec::new();
+    st.redirect_target = false;
+    st.has_file_redirect = false;
+    st.invocation = false;
+    st.expression = st.initial_expression;
+    st.clause = st.initial_clause;
+    st.has_after = false;
+    sa_ps_reset_member(st);
+    st.stop_parsing = false;
+}
+
+struct SaPsListResult {
+    commands: Vec<SaCommand>,
+    end: i64,
+}
+
+struct SaPsHere {
+    source: Str,
+    end: i64,
+    commands: Vec<SaCommand>,
+}
+
+// One loop iteration of ps_scan_list. Returns 0 = fall
+// through to the final word-append, 1 = Ps_continue
+// (caller increments index), 2 = Ps_break / opaque.
+fn sa_ps_step(st: &SaPsState, b: &SaPsBudget, skipped: &Vec<i64>) -> i64 {
+    b.budget = b.budget - 1;
+    if b.budget < 0 {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return 2;
+    };
+    if sa_ps_skipped_mem(skipped, st.index) { return 1; };
+    let input: Str = st.input;
+    let ch: i64 = sa_byte(input, st.index);
+    let in_expression: bool = st.expression && !st.redirect_target;
+    let at_boundary: bool = !st.started
+        || (!in_expression && sa_ps_ends_with(st.word, sa_s(",")));
+    if !st.started { st.word_start = st.index; };
+    if st.stop_parsing {
+        let stop: i64 = sa_ps_stop_parsing_end(input, st.index, skipped);
+        let slice: Str = sa_ps_sub(input, st.index, stop - st.index);
+        let text: Str = sa_ps_trim(slice);
+        if text.len > 0 {
+            let lead: i64 = 0;
+            while lead < sa_len(slice) && sa_ps_is_space(sa_byte(slice, lead)) {
+                lead = lead + 1;
+            }
+            st.word_start = st.index + lead;
+            st.word = text;
+            st.started = true;
+            sa_ps_finish_word(st, st.word_start + sa_len(text));
+        };
+        st.stop_parsing = false;
+        st.index = stop - 1;
+        return 1;
+    };
+    if st.quote >= 0 {
+        let q: i64 = st.quote;
+        let next_quote: i64 = st.index + 1;
+        while sa_ps_skipped_mem(skipped, next_quote) {
+            next_quote = next_quote + 1;
+        }
+        if ch == q && sa_ps_at(input, next_quote) == q {
+            st.word = str_cat(st.word, sa_byte_str(q));
+            st.index = next_quote;
+        } else if ch == q {
+            st.quote = -1;
+            if st.standalone {
+                sa_ps_finish_word(st, st.index + 1);
+                st.indexable = 2;
+            };
+        } else if q == 34 && ch == 96 {
+            let e: SaPsEscape = sa_ps_escape(input, st.index, false, skipped);
+            if !e.has {
+                sa_ps_fail(b, sa_s("unterminated-escape"));
+                return 2;
+            };
+            st.word = str_cat(st.word, e.value);
+            st.index = e.end;
+        } else if q == 34 && ch == 36 && sa_ps_at(input, st.index + 1) == 123 {
+            let e: i64 = sa_ps_braced_variable(input, st.index, skipped);
+            if e < 0 {
+                sa_ps_fail(b, sa_s("invalid-structure"));
+                return 2;
+            };
+            st.word = str_cat(st.word,
+                sa_ps_sub(input, st.index, e + 1 - st.index));
+            st.index = e;
+        } else if q == 34 && ch == 36 && sa_ps_at(input, st.index + 1) == 40 {
+            let sub: SaPsSubExpr = sa_ps_sub_expression(
+                input, st.index + 2, false, b, skipped);
+            if !sub.has {
+                sa_ps_fail(b, sa_s("invalid-structure"));
+                return 2;
+            };
+            let r: SaPsListResult = sa_ps_scan_list(
+                input, st.index + 2, st.depth + 1, b, 41, 0, &sub.skipped);
+            if b.opaque { return 2; };
+            st.nested = sa_push_commands(st.nested, &r.commands);
+            let e: i64 = r.end;
+            if sub.has_raw_end && sub.raw_end > r.end { e = sub.raw_end; };
+            st.word = str_cat(st.word,
+                sa_ps_sub(input, st.index, e + 1 - st.index));
+            st.index = e;
+        } else {
+            st.word = str_cat(st.word, sa_byte_str(ch));
+        };
+        return 1;
+    };
+    if ch == 39 || ch == 34 {
+        if !st.started && len(st.words) == 0 && !st.invocation {
+            st.expression = true;
+        };
+        st.quote = ch;
+        let dynamic_member: bool = sa_ps_after_member_operator(st);
+        st.standalone = at_boundary
+            || (st.expression && !st.redirect_target) || dynamic_member;
+        if dynamic_member {
+            st.has_member_access = true;
+        } else if st.standalone {
+            st.has_member_chain = true;
+            st.member_chain_start = st.index;
+            st.has_member_access = false;
+        } else {
+            sa_ps_reset_member(st);
+        };
+        st.started = true;
+        return 1;
+    };
+    if ch == 96 {
+        let e: SaPsEscape = sa_ps_escape(
+            input, st.index, at_boundary || in_expression, skipped);
+        if !e.has {
+            sa_ps_fail(b, sa_s("unterminated-escape"));
+            return 2;
+        };
+        let raw_next: i64 = sa_ps_at(input, st.index + 1);
+        let raw_space: bool = raw_next >= 0 && sa_ps_is_space(raw_next);
+        if (in_expression || at_boundary) && st.started && raw_space {
+            sa_ps_finish_word(st, st.index);
+        } else if !at_boundary || !raw_space {
+            st.started = true;
+            if !(st.indexable == 3 && e.value.len > 0
+                && sa_ps_is_word(sa_byte(e.value, 0))) {
+                sa_ps_reset_member(st);
+            };
+            st.word = str_cat(st.word, e.value);
+        };
+        st.index = e.end;
+        return 1;
+    };
+    if !st.started && len(st.words) > 0 && !st.expression && st.clause < 0
+        && !st.redirect_target && sa_ps_stop_parsing_at(input, st.index) {
+        st.word = sa_s("--%");
+        st.started = true;
+        sa_ps_finish_word(st, st.index + 3);
+        st.index = st.index + 2;
+        return 1;
+    };
+    if ch == 60 && sa_ps_at(input, st.index + 1) == 35
+        && (at_boundary || in_expression || st.indexable == 3) {
+        let member_operator: bool = sa_ps_after_member_operator(st);
+        if st.started { sa_ps_finish_word(st, st.index); };
+        let e: i64 = -1;
+        let i: i64 = st.index + 2;
+        while e < 0 && i + 1 < sa_len(input) {
+            if sa_byte(input, i) == 35 && sa_byte(input, i + 1) == 62 {
+                e = i;
+            } else {
+                i = i + 1;
+            };
+        }
+        if e < 0 {
+            sa_ps_fail(b, sa_s("invalid-structure"));
+            return 2;
+        };
+        if !member_operator { sa_ps_reset_member(st); };
+        st.index = e + 1;
+        return 1;
+    };
+    if ch == 35
+        && (at_boundary || st.indexable == 3
+            || (in_expression
+                && !(st.close == 93 && st.word.len > 0
+                    && (sa_ps_is_letter(sa_byte(st.word, 0))
+                        || sa_byte(st.word, 0) == 95)
+                    && sa_ps_word_all_nameish(st.word)))) {
+        let prev: Str = sa_ps_previous_word(st);
+        let member_operator: bool = sa_ps_after_member_operator(st);
+        if (st.clause >= 0 && st.clause != 0)
+            || sa_ps_ends_with(prev, sa_s(",")) || member_operator {
+            sa_ps_finish_word(st, st.index);
+        } else if len(st.words) > 0 || st.started || st.invocation {
+            sa_ps_finish_command(st, false, st.index);
+        };
+        st.statement_head = !st.dangling;
+        let newline: i64 = -1;
+        let i: i64 = st.index;
+        while newline < 0 && i < sa_len(input) {
+            if sa_byte(input, i) == 10 || sa_byte(input, i) == 13 {
+                newline = i;
+            } else {
+                i = i + 1;
+            };
+        }
+        if newline < 0 {
+            st.index = sa_len(input);
+            return 2;
+        };
+        if sa_byte(input, newline) == 13
+            && sa_ps_at(input, newline + 1) == 10 {
+            st.index = newline + 1;
+        } else {
+            st.index = newline;
+        };
+        return 1;
+    };
+    if in_expression && st.started
+        && (ch == 62 || (ch == 42 && sa_ps_at(input, st.index + 1) == 62)) {
+        sa_ps_finish_word(st, st.index);
+    };
+    let redirect_kind: i64 = 0;
+    let redirect_text: Str = str_empty();
+    if !st.started
+        && (ch == 62 || ch == 42
+            || (sa_ps_is_digit(ch)
+                && (len(st.words) > 0
+                    || (sa_ps_at(input, st.index + 1) == 62
+                        && sa_ps_at(input, st.index + 2) == 38)))) {
+        let r: SaPsRedirect = sa_ps_redirect(input, st.index);
+        redirect_kind = r.kind;
+        redirect_text = r.text;
+    };
+    if redirect_kind == 2 {
+        sa_ps_fail(b, sa_s("invalid-redirect"));
+        return 2;
+    };
+    if redirect_kind == 1 {
+        if st.redirect_target || len(st.words) == 0
+            || (st.clause >= 0 && st.clause != 0) {
+            sa_ps_fail(b, sa_s("invalid-redirect"));
+            return 2;
+        };
+        st.redirect_target = !str_contains_byte(redirect_text, 38);
+        if st.redirect_target { st.has_file_redirect = true; };
+        sa_ps_reset_member(st);
+        st.index = st.index + sa_len(redirect_text) - 1;
+        st.command_end = st.index + 1;
+        return 1;
+    };
+    if !st.started && len(st.words) == 0 && !st.invocation
+        && !st.expression && st.clause < 0 && ch == 58 {
+        let label_len: i64 = sa_ps_label_at(input, st.index);
+        if label_len >= 0 {
+            st.index = st.index + label_len - 1;
+            return 1;
+        };
+    };
+    if sa_ps_keyword_step(st, b, ch) { return 1; };
+    if b.opaque { return 2; };
+    let assign: bool = in_expression && st.clause < 0
+        && (ch == 61
+            || ((ch == 45 || ch == 43 || ch == 42 || ch == 47 || ch == 37)
+                && sa_ps_at(input, st.index + 1) == 61));
+    if assign
+        || (in_expression && st.close == 41 && !st.started
+            && sa_ps_starts_ci(input, st.index, sa_s("in"))
+            && sa_ps_boundary_after(input, st.index + 2)) {
+        if assign { sa_ps_finish_word(st, st.index); };
+        st.words = Vec::new();
+        st.raw_words = Vec::new();
+        st.word_ends = Vec::new();
+        st.expression = false;
+        st.has_file_redirect = false;
+        sa_ps_reset_member(st);
+        if !assign || ch != 61 { st.index = st.index + 1; };
+        return 1;
+    };
+    if at_boundary && ch == 64 && !sa_ps_at_opener(input, st.index + 1) {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return 2;
+    };
+    if at_boundary && ch == 64
+        && (sa_ps_at(input, st.index + 1) == 39
+            || sa_ps_at(input, st.index + 1) == 34) {
+        if st.started { sa_ps_finish_word(st, st.index); };
+        st.word_start = st.index;
+        let here: SaPsHere = sa_ps_here_string(
+            input, st.index, st.depth, b, skipped);
+        if b.opaque { return 2; };
+        if len(st.words) == 0 && !st.invocation { st.expression = true; };
+        st.nested = sa_push_commands(st.nested, &here.commands);
+        st.word = here.source;
+        st.started = true;
+        st.index = here.end;
+        sa_ps_finish_word(st, st.index + 1);
+        st.has_member_chain = true;
+        st.member_chain_start = st.word_start;
+        st.has_member_access = false;
+        st.indexable = 2;
+        return 1;
+    };
+    if ch == 36 && sa_ps_at(input, st.index + 1) == 123 {
+        let e: i64 = sa_ps_braced_variable(input, st.index, skipped);
+        if e < 0 {
+            sa_ps_fail(b, sa_s("invalid-structure"));
+            return 2;
+        };
+        if !st.started && len(st.words) == 0 && !st.invocation
+            && st.hash != 3 {
+            st.expression = true;
+        };
+        let dynamic_member: bool = sa_ps_after_member_operator(st);
+        if dynamic_member {
+            st.indexable = 2;
+            st.has_member_access = true;
+        } else if at_boundary {
+            st.has_member_chain = true;
+            st.member_chain_start = st.index;
+            st.has_member_access = false;
+            st.indexable = 2;
+        } else {
+            sa_ps_reset_member(st);
+        };
+        st.word = str_cat(st.word, sa_ps_sub(input, st.index, e + 1 - st.index));
+        st.started = true;
+        st.index = e;
+        if st.expression && !st.redirect_target
+            && sa_ps_at(input, st.index + 1) != 91 {
+            sa_ps_finish_word(st, st.index + 1);
+        };
+        return 1;
+    };
+    return sa_ps_step_tail(st, b, skipped, ch, in_expression, at_boundary);
+}
+
+fn sa_ps_word_all_nameish(word: Str) -> bool {
+    let i: i64 = 0;
+    while i < sa_len(word) {
+        let c: i64 = sa_byte(word, i);
+        if !(sa_ps_is_word(c) || c == 46 || c == 35 || c == 43 || c == 96
+            || c == 92) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Keyword handling: true when the step consumed the keyword
+// (Ps_continue), false to fall through.
+fn sa_ps_keyword_step(st: &SaPsState, b: &SaPsBudget, ch: i64) -> bool {
+    let input: Str = st.input;
+    if st.started || st.invocation || st.clause >= 0 { return false; };
+    let gate: bool = false;
+    if len(st.words) == 0 {
+        gate = !st.expression;
+    } else {
+        gate = true;
+        let i: i64 = 0;
+        while i < len(st.words) {
+            if !sa_ps_starts(st.words[i], 0, sa_s("[")) { gate = false; };
+            i = i + 1;
+        }
+    };
+    if !gate { return false; };
+    if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) { return false; };
+    let kw_opt: Option<Str> = sa_ps_keyword_at(input, st.index);
+    match kw_opt {
+        None => { return false; },
+        Some(keyword) => {
+            let is_keyword: bool = false;
+            if len(st.words) > 0 {
+                is_keyword = (str_equal(keyword, sa_s("param"))
+                        && sa_ps_word_paren_at(input, st.index, sa_s("param")))
+                    || str_equal(keyword, sa_s("class"))
+                    || str_equal(keyword, sa_s("enum"));
+            } else {
+                let plain: Vec<Str> = sa_split_char(sa_s(
+                    "if for while do switch function filter workflow parallel sequence configuration try begin process end clean trap class enum data dynamicparam using break continue"), 32);
+                is_keyword = (str_equal(keyword, sa_s("param"))
+                        && sa_ps_word_paren_at(input, st.index, sa_s("param")))
+                    || (str_equal(keyword, sa_s("foreach"))
+                        && sa_ps_word_paren_at(input, st.index, sa_s("foreach")))
+                    || (str_equal(keyword, sa_s("until"))
+                        && st.has_after && str_equal(st.after, sa_s("do")))
+                    || ((str_equal(keyword, sa_s("else"))
+                            || str_equal(keyword, sa_s("elseif")))
+                        && st.has_after && str_equal(st.after, sa_s("if")))
+                    || ((str_equal(keyword, sa_s("catch"))
+                            || str_equal(keyword, sa_s("finally")))
+                        && st.has_after && str_equal(st.after, sa_s("try")))
+                    || sa_str_mem(&plain, keyword);
+            };
+            if is_keyword {
+                st.expression = str_equal(keyword, sa_s("class"))
+                    || str_equal(keyword, sa_s("enum"))
+                    || str_equal(keyword, sa_s("break"))
+                    || str_equal(keyword, sa_s("continue"));
+                if str_equal(keyword, sa_s("using"))
+                    || str_equal(keyword, sa_s("break"))
+                    || str_equal(keyword, sa_s("continue")) {
+                    st.clause = 0;
+                } else if str_equal(keyword, sa_s("param"))
+                    || str_equal(keyword, sa_s("until"))
+                    || (str_equal(keyword, sa_s("while"))
+                        && st.has_after && str_equal(st.after, sa_s("do"))) {
+                    st.clause = 6;
+                } else if str_equal(keyword, sa_s("do")) {
+                    st.clause = 7;
+                } else if str_equal(keyword, sa_s("if"))
+                    || str_equal(keyword, sa_s("elseif")) {
+                    st.clause = 2;
+                } else if str_equal(keyword, sa_s("try"))
+                    || str_equal(keyword, sa_s("catch")) {
+                    st.clause = 3;
+                } else if str_equal(keyword, sa_s("switch")) {
+                    st.clause = 5;
+                } else if str_equal(keyword, sa_s("class"))
+                    || str_equal(keyword, sa_s("enum")) {
+                    st.clause = 4;
+                } else {
+                    st.clause = 1;
+                };
+                st.has_after = false;
+                st.index = st.index + sa_len(keyword) - 1;
+                return true;
+            };
+            if len(st.words) == 0
+                && (str_equal(keyword, sa_s("return"))
+                    || str_equal(keyword, sa_s("throw"))
+                    || str_equal(keyword, sa_s("exit"))) {
+                st.has_after = false;
+                st.index = st.index + sa_len(keyword) - 1;
+                return true;
+            };
+            return false;
+        }
+    };
+    return false;
+}
+
+fn sa_ps_step_tail(st: &SaPsState, b: &SaPsBudget, skipped: &Vec<i64>,
+                   ch: i64, in_expression: bool, at_boundary: bool) -> i64 {
+    let input: Str = st.input;
+    let opener: i64 = -1;
+    if (ch == 36 || (at_boundary && ch == 64))
+        && sa_ps_at(input, st.index + 1) == 40 {
+        opener = st.index + 1;
+    } else if at_boundary && ch == 64
+        && sa_ps_at(input, st.index + 1) == 123 {
+        opener = st.index + 1;
+    } else if ch == 40 || ch == 123
+        || (ch == 91
+            && (in_expression || st.indexable != 0
+                || (!st.started && !st.invocation
+                    && (len(st.words) == 0 || st.clause == 1
+                        || st.clause == 3)))) {
+        opener = st.index;
+    };
+    if opener >= 0 {
+        let token_index: i64 = st.index;
+        let open_char: i64 = sa_byte(input, opener);
+        let dynamic_member_opener: bool = sa_ps_after_member_operator(st);
+        let prior_indexable: bool = st.indexable != 0;
+        let is_method_call: bool = ch == 40 && opener == token_index
+            && st.has_member_chain
+            && ((st.indexable == 3 && st.started
+                    && !(sa_ps_ends_with(st.word, sa_s("."))
+                        || sa_ps_ends_with(st.word, sa_s(":"))))
+                || (st.indexable == 2 && !st.started
+                    && st.has_member_access));
+        let standalone_block: bool = at_boundary || in_expression
+            || ch == 40 || open_char == 123;
+        let block_close: i64 = 125;
+        if open_char == 40 { block_close = 41; }
+        else if open_char == 91 { block_close = 93; };
+        let block_hash: i64 = 0;
+        if open_char == 91 { block_hash = 1; }
+        else if ch == 64 && open_char == 123 { block_hash = 1; }
+        else if st.clause == 5 && open_char == 123 { block_hash = 3; }
+        else if st.clause == 4 && open_char == 123 { block_hash = 2; }
+        else if st.close == 93 && ch == 40 && st.started { block_hash = 2; };
+        if st.started && (ch == 123 || ch == 40 || (ch == 64 && at_boundary)) {
+            sa_ps_finish_word(st, st.index);
+            if st.stop_parsing {
+                st.index = st.index - 1;
+                return 1;
+            };
+            st.word_start = st.index;
+        };
+        if !st.started && len(st.words) == 0 && !st.invocation {
+            st.expression = true;
+        };
+        let r: SaPsListResult = sa_ps_scan_list(
+            input, opener + 1, st.depth + 1, b, block_close, block_hash,
+            skipped);
+        if b.opaque { return 2; };
+        st.nested = sa_push_commands(st.nested, &r.commands);
+        st.started = true;
+        st.word = str_cat(st.word,
+            sa_ps_sub(input, st.index, r.end + 1 - st.index));
+        st.index = r.end;
+        if is_method_call && st.has_member_chain {
+            let chain_start: i64 = st.member_chain_start;
+            sa_ps_finish_word(st, st.index + 1);
+            let call_resource: Str = sa_ps_sub(
+                input, chain_start, r.end + 1 - chain_start);
+            let head: Str = sa_ps_sub(input, chain_start, opener - chain_start);
+            let args: Str = sa_ps_sub(input, opener, r.end + 1 - opener);
+            let mwords: Vec<Str> = Vec::new();
+            mwords.push(head);
+            mwords.push(args);
+            let mraw: Vec<Str> = Vec::new();
+            mraw.push(head);
+            mraw.push(args);
+            let mends: Vec<i64> = Vec::new();
+            mends.push(sa_len(head));
+            mends.push(sa_len(call_resource));
+            st.nested.push(SaCommand {
+                resource: call_resource,
+                words: mwords,
+                raw_words: mraw,
+                declaration: false,
+                word_ends: mends,
+                statement_head: false,
+                has_rwc: false,
+                rwc: 0,
+                has_rpe: false,
+                rpe: 0,
+            });
+            st.indexable = 2;
+            st.has_member_access = false;
+        } else if open_char == 91 {
+            st.indexable = 2;
+            if !prior_indexable {
+                st.has_member_chain = true;
+                st.member_chain_start = token_index;
+            };
+            if sa_ps_at(input, st.index + 1) != 91 {
+                sa_ps_finish_word(st, st.index + 1);
+            };
+        } else if standalone_block {
+            sa_ps_finish_word(st, st.index + 1);
+            st.indexable = 2;
+            if !dynamic_member_opener {
+                st.has_member_chain = true;
+                st.member_chain_start = token_index;
+            };
+            st.has_member_access = dynamic_member_opener;
+        };
+        if (st.clause == 6 && ch == 40)
+            || (st.clause >= 0 && st.clause != 6 && ch == 123) {
+            let completed: Str = str_empty();
+            let has_completed: bool = false;
+            if st.clause == 7 { completed = sa_s("do"); has_completed = true; }
+            else if st.clause == 2 {
+                completed = sa_s("if");
+                has_completed = true;
+            } else if st.clause == 3 {
+                completed = sa_s("try");
+                has_completed = true;
+            };
+            st.clause = 0;
+            sa_ps_finish_command(st, false, st.index + 1);
+            st.after = completed;
+            st.has_after = has_completed;
+        };
+        return 1;
+    };
+    if ch == st.close && st.close >= 0 { return 2; };
+    if ch == 125 || ch == 41 || (ch == 93 && in_expression) {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return 2;
+    };
+    if !st.started && len(st.words) == 0
+        && ((ch == 38 && sa_ps_at(input, st.index + 1) != 38)
+            || (ch == 46
+                && (sa_ps_at(input, st.index + 1) < 0
+                    || sa_ps_is_space(sa_ps_at(input, st.index + 1))
+                    || sa_ps_at(input, st.index + 1) == 34
+                    || sa_ps_at(input, st.index + 1) == 39
+                    || sa_ps_at(input, st.index + 1) == 36
+                    || sa_ps_at(input, st.index + 1) == 40
+                    || sa_ps_at(input, st.index + 1) == 41
+                    || sa_ps_at(input, st.index + 1) == 44
+                    || sa_ps_at(input, st.index + 1) == 59
+                    || sa_ps_at(input, st.index + 1) == 123
+                    || sa_ps_at(input, st.index + 1) == 124
+                    || sa_ps_at(input, st.index + 1) == 125
+                    || sa_ps_at(input, st.index + 1) == 38))) {
+        if st.invocation {
+            sa_ps_fail(b, sa_s("invalid-structure"));
+            return 2;
+        };
+        st.segment = st.index;
+        st.invocation = true;
+        st.has_after = false;
+        return 1;
+    };
+    if sa_ps_is_space(ch) && ch != 10 && ch != 13 {
+        let member_operator: bool = sa_ps_after_member_operator(st);
+        sa_ps_finish_word(st, st.index);
+        if !member_operator { sa_ps_reset_member(st); };
+        return 1;
+    };
+    let next: i64 = sa_ps_at(input, st.index + 1);
+    let separator: Str = str_empty();
+    let has_separator: bool = false;
+    if ch == 13 && next == 10 {
+        separator = sa_s("\r\n");
+        has_separator = true;
+    } else if (ch == 38 && next == 38) || (ch == 124 && next == 124) {
+        separator = str_cat(sa_byte_str(ch), sa_byte_str(ch));
+        has_separator = true;
+    } else if ch == 59 || ch == 124 || ch == 38 || ch == 10 || ch == 13 {
+        separator = sa_byte_str(ch);
+        has_separator = true;
+    };
+    if has_separator {
+        if st.close == 93
+            && (str_equal(separator, sa_s(";"))
+                || str_equal(separator, sa_s("|"))
+                || str_equal(separator, sa_s("||"))
+                || str_equal(separator, sa_s("&&"))
+                || str_equal(separator, sa_s("&"))) {
+            sa_ps_fail(b, sa_s("invalid-structure"));
+            return 2;
+        };
+        if str_equal(separator, sa_s("\n"))
+            || str_equal(separator, sa_s("\r"))
+            || str_equal(separator, sa_s("\r\n")) {
+            let prev: Str = sa_ps_previous_word(st);
+            let member_operator: bool = sa_ps_after_member_operator(st);
+            if (st.clause >= 0 && st.clause != 0)
+                || sa_ps_ends_with(prev, sa_s(",")) || member_operator {
+                sa_ps_finish_word(st, st.index);
+                st.index = st.index + sa_len(separator) - 1;
+                if !member_operator { sa_ps_reset_member(st); };
+                return 1;
+            };
+            if !st.started && len(st.words) == 0 && !st.invocation {
+                st.index = st.index + sa_len(separator) - 1;
+                sa_ps_reset_member(st);
+                return 1;
+            };
+        };
+        let required: bool = st.dangling
+            || !(str_equal(separator, sa_s(";"))
+                || str_equal(separator, sa_s("\n"))
+                || str_equal(separator, sa_s("\r"))
+                || str_equal(separator, sa_s("\r\n")));
+        sa_ps_finish_command(st, required, st.index);
+        st.dangling = !(str_equal(separator, sa_s(";"))
+            || str_equal(separator, sa_s("&"))
+            || str_equal(separator, sa_s("\n"))
+            || str_equal(separator, sa_s("\r"))
+            || str_equal(separator, sa_s("\r\n")));
+        st.statement_head = !st.dangling;
+        st.index = st.index + sa_len(separator) - 1;
+        return 1;
+    };
+    if !st.started && len(st.words) == 0 && !st.invocation && st.hash != 3
+        && sa_ps_expression_at(input, st.index) {
+        st.expression = true;
+    };
+    if (at_boundary || sa_ps_after_member_operator(st)) && ch == 36 {
+        if sa_ps_indexable_var_at(input, st.index + 1) {
+            if sa_ps_after_member_operator(st) {
+                st.has_member_access = true;
+            } else {
+                st.has_member_chain = true;
+                st.member_chain_start = st.index;
+                st.has_member_access = false;
+            };
+            st.indexable = 1;
+        } else {
+            sa_ps_reset_member(st);
+        };
+    } else if st.indexable == 2 {
+        let next2: i64 = sa_ps_at(input, st.index + 2);
+        if (ch == 46 && next != 46
+                && ((next >= 0 && !sa_ps_is_space(next)) || next < 0
+                    || in_expression))
+            || (!st.started && ch == 58 && next == 58)
+            || (!st.started && ch == 63 && next == 46 && next2 != 46
+                && ((next2 >= 0 && !sa_ps_is_space(next2)) || next2 < 0
+                    || in_expression)) {
+            st.indexable = 3;
+        } else if !st.started && ch == 63 && next == 91 {
+            st.indexable = 2;
+        } else {
+            st.indexable = 0;
+        };
+        if st.indexable == 3 {
+            st.has_member_access = true;
+        } else if st.indexable == 0 {
+            sa_ps_reset_member(st);
+        };
+    } else if st.indexable == 1 {
+        if (ch == 46 && next != 46
+                && ((next >= 0 && !sa_ps_is_space(next)) || next < 0
+                    || in_expression))
+            || (ch == 58 && next == 58) {
+            st.indexable = 3;
+        } else if (ch == 46 && next == 46)
+            || !(sa_ps_is_name_q(ch) || ch == 58) {
+            st.indexable = 0;
+        } else {
+            st.indexable = 1;
+        };
+        if st.indexable == 3 {
+            st.has_member_access = true;
+        } else if st.indexable == 0 {
+            sa_ps_reset_member(st);
+        };
+    } else if st.indexable == 3 {
+        if ch == 46 && next == 46 {
+            st.indexable = 0;
+        } else if (ch == 46
+                && ((next >= 0 && !sa_ps_is_space(next)) || next < 0
+                    || in_expression))
+            || (ch == 58
+                && (next == 58 || sa_ps_at(input, st.index - 1) == 58))
+            || (ch == 63 && next == 46
+                && sa_ps_at(input, st.index + 2) != 46)
+            || sa_ps_is_word(ch) {
+            st.indexable = 3;
+        } else {
+            st.indexable = 0;
+        };
+        if st.indexable == 0 { sa_ps_reset_member(st); };
+    };
+    st.has_after = false;
+    st.started = true;
+    st.dangling = false;
+    st.word = str_cat(st.word, sa_byte_str(ch));
+    return 1;
+}
+
+fn sa_ps_scan_list(input: Str, start: i64, depth: i64, b: &SaPsBudget,
+                   close: i64, hash: i64, skipped: &Vec<i64>)
+    -> SaPsListResult {
+    if depth >= 32 || b.budget < 0 {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return SaPsListResult { commands: Vec::new(), end: start };
+    };
+    let initial_expression: bool = hash == 1 || hash == 2;
+    let initial_clause: i64 = -1;
+    if hash == 2 || hash == 3 { initial_clause = 0; };
+    let st: SaPsState = SaPsState {
+        input: input,
+        depth: depth,
+        close: close,
+        hash: hash,
+        initial_expression: initial_expression,
+        initial_clause: initial_clause,
+        commands: Vec::new(),
+        nested: Vec::new(),
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        word_ends: Vec::new(),
+        segment: start,
+        word: str_empty(),
+        started: false,
+        word_start: start,
+        quote: -1,
+        standalone: false,
+        expression: initial_expression,
+        clause: initial_clause,
+        has_after: false,
+        after: str_empty(),
+        indexable: 0,
+        has_member_chain: false,
+        member_chain_start: 0,
+        has_member_access: false,
+        has_file_redirect: false,
+        stop_parsing: false,
+        command_end: start,
+        statement_head: true,
+        invalid: false,
+        redirect_target: false,
+        dangling: false,
+        invocation: false,
+        index: start,
+    };
+    let broke: bool = false;
+    while !broke && !b.opaque && st.index < sa_len(input) {
+        let action: i64 = sa_ps_step(&st, b, skipped);
+        if action == 2 {
+            broke = true;
+        } else {
+            st.index = st.index + 1;
+        };
+    }
+    if b.opaque {
+        return SaPsListResult { commands: Vec::new(), end: st.index };
+    };
+    if close >= 0 && sa_ps_at(input, st.index) != close {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return SaPsListResult { commands: Vec::new(), end: st.index };
+    };
+    if st.quote >= 0 {
+        sa_ps_fail(b, sa_s("unterminated-quote"));
+        return SaPsListResult { commands: Vec::new(), end: st.index };
+    };
+    sa_ps_finish_command(&st, false, st.index);
+    if st.redirect_target || st.invalid || st.dangling {
+        sa_ps_fail(b, sa_s("invalid-structure"));
+        return SaPsListResult { commands: Vec::new(), end: st.index };
+    };
+    let i: i64 = 0;
+    while i < len(st.commands) {
+        let c: SaCommand = st.commands[i];
+        if len(c.words) == 0 || c.words[0].len == 0 {
+            sa_ps_fail(b, sa_s("dynamic-command-name"));
+            return SaPsListResult { commands: Vec::new(), end: st.index };
+        };
+        i = i + 1;
+    }
+    return SaPsListResult { commands: st.commands, end: st.index };
+}
+
+fn sa_ps_here_string(input: Str, start: i64, depth: i64, b: &SaPsBudget,
+                     skipped: &Vec<i64>) -> SaPsHere {
+    let header_end: i64 = -1;
+    if sa_ps_at(input, start) == 64
+        && (sa_ps_at(input, start + 1) == 39
+            || sa_ps_at(input, start + 1) == 34) {
+        let i: i64 = start + 2;
+        while sa_ps_at(input, i) >= 0 && sa_ps_is_space(sa_ps_at(input, i))
+            && sa_ps_at(input, i) != 13 && sa_ps_at(input, i) != 10 {
+            i = i + 1;
+        }
+        if sa_ps_at(input, i) == 13 {
+            if sa_ps_at(input, i + 1) == 10 {
+                header_end = i + 2;
+            } else {
+                header_end = i + 1;
+            };
+        } else if sa_ps_at(input, i) == 10 {
+            header_end = i + 1;
+        };
+    };
+    if header_end < 0 {
+        sa_ps_fail(b, sa_s("unterminated-quote"));
+        return SaPsHere { source: str_empty(), end: start, commands: Vec::new() };
+    };
+    let body: i64 = header_end;
+    let quote: i64 = sa_byte(input, start + 1);
+    let commands: Vec<SaCommand> = Vec::new();
+    let line_start: bool = true;
+    let index: i64 = body;
+    let found: bool = false;
+    let result_source: Str = str_empty();
+    let result_end: i64 = 0;
+    while !found && !b.opaque && index < sa_len(input) {
+        b.budget = b.budget - 1;
+        if b.budget < 0 {
+            sa_ps_fail(b, sa_s("invalid-structure"));
+        } else if sa_ps_skipped_mem(skipped, index) {
+            index = index + 1;
+        } else if line_start && sa_byte(input, index) == quote
+            && sa_ps_at(input, index + 1) == 64 {
+            let e: i64 = index;
+            if index > body && sa_byte(input, index - 1) == 10
+                && index >= 2 && sa_byte(input, index - 2) == 13 {
+                e = index - 2;
+            } else if index > body {
+                e = index - 1;
+            };
+            result_source = sa_ps_sub(input, body, e - body);
+            result_end = index + 1;
+            found = true;
+        } else if quote == 34 && sa_byte(input, index) == 96 {
+            let e: SaPsEscape = sa_ps_escape(input, index, false, skipped);
+            if !e.has {
+                sa_ps_fail(b, sa_s("unterminated-escape"));
+            } else {
+                index = e.end + 1;
+                line_start = false;
+            };
+        } else if quote == 34 && sa_byte(input, index) == 36
+            && sa_ps_at(input, index + 1) == 123 {
+            let e: i64 = sa_ps_braced_variable(input, index, skipped);
+            if e < 0 {
+                sa_ps_fail(b, sa_s("invalid-structure"));
+            } else {
+                index = e + 1;
+                line_start = false;
+            };
+        } else if quote == 34 && sa_byte(input, index) == 36
+            && sa_ps_at(input, index + 1) == 40 {
+            let sub: SaPsSubExpr = sa_ps_sub_expression(
+                input, index + 2, true, b, skipped);
+            if !sub.has {
+                sa_ps_fail(b, sa_s("invalid-structure"));
+            } else {
+                let r: SaPsListResult = sa_ps_scan_list(
+                    input, index + 2, depth + 1, b, 41, 0, &sub.skipped);
+                if !b.opaque {
+                    commands = sa_push_commands(commands, &r.commands);
+                    let e: i64 = r.end;
+                    if sub.has_raw_end && sub.raw_end > r.end {
+                        e = sub.raw_end;
+                    };
+                    index = e + 1;
+                    line_start = false;
+                };
+            };
+        } else {
+            line_start = sa_byte(input, index) == 13
+                || sa_byte(input, index) == 10;
+            index = index + 1;
+        };
+    }
+    if !found && !b.opaque {
+        sa_ps_fail(b, sa_s("unterminated-quote"));
+    };
+    return SaPsHere { source: result_source, end: result_end, commands: commands };
+}
+
+fn sa_ps_has_bad_bytes(input: Str) -> bool {
+    let bad: Vec<Str> = Vec::new();
+    bad.push(sa_byte_str(0));
+    let pats: Vec<Str> = Vec::new();
+    // \194\133, \226\128\147..\158, \239\187\191 as byte triples
+    let triples: Vec<i64> = Vec::new();
+    triples.push(194); triples.push(133); triples.push(-1);
+    triples.push(226); triples.push(128); triples.push(147);
+    triples.push(226); triples.push(128); triples.push(148);
+    triples.push(226); triples.push(128); triples.push(149);
+    triples.push(226); triples.push(128); triples.push(152);
+    triples.push(226); triples.push(128); triples.push(153);
+    triples.push(226); triples.push(128); triples.push(154);
+    triples.push(226); triples.push(128); triples.push(155);
+    triples.push(226); triples.push(128); triples.push(156);
+    triples.push(226); triples.push(128); triples.push(157);
+    triples.push(226); triples.push(128); triples.push(158);
+    triples.push(239); triples.push(187); triples.push(191);
+    let t: i64 = 0;
+    while t < len(triples) {
+        let v: Vec<u8> = Vec::new();
+        v.push(triples[t] as u8);
+        v.push(triples[t + 1] as u8);
+        if triples[t + 2] >= 0 { v.push(triples[t + 2] as u8); };
+        pats.push(str_from_vec(v));
+        t = t + 3;
+    }
+    let all_bad: Vec<Str> = sa_push_strs(bad, &pats);
+    let p: i64 = 0;
+    while p < len(all_bad) {
+        if sa_ps_contains_sub(input, all_bad[p]) { return true; };
+        p = p + 1;
+    }
+    return false;
+}
+
+fn sa_scan_powershell(input: Str) -> SaScanResult {
+    if sa_len(input) > 65536 || sa_ps_has_bad_bytes(input) {
+        return SaScanResult {
+            opaque: true, reason: sa_s("invalid-structure"),
+            commands: Vec::new(),
+        };
+    };
+    let b: SaPsBudget = SaPsBudget {
+        budget: 65536 * 32, opaque: false, reason: str_empty(),
+    };
+    let skipped: Vec<i64> = Vec::new();
+    let r: SaPsListResult = sa_ps_scan_list(input, 0, 0, &b, -1, 0, &skipped);
+    if b.opaque {
+        return SaScanResult { opaque: true, reason: b.reason, commands: Vec::new() };
+    };
+    return SaScanResult { opaque: false, reason: str_empty(), commands: r.commands };
+}
+
+fn sa_push_strs(dst: Vec<Str>, src: &Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(src) { dst.push(src[i]); i = i + 1; }
+    return dst;
+}
+
+fn sa_ps_contains_sub(s: Str, pat: Str) -> bool {
+    let m: i64 = sa_len(pat);
+    let i: i64 = 0;
+    while i + m <= sa_len(s) {
+        if str_equal(sa_sub(s, i, m), pat) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sa_shell_name(file: Str) -> Str {
+    let lower_file: Str = sa_lowercase_ascii(file);
+    let windows: bool = str_contains_byte(file, 92)
+        || sa_ps_ends_with(lower_file, sa_s(".exe"))
+        || (sa_len(file) >= 3 && sa_ps_is_letter(sa_byte(file, 0))
+            && sa_byte(file, 1) == 58
+            && (sa_byte(file, 2) == 92 || sa_byte(file, 2) == 47));
+    let parts: Vec<Str> = Vec::new();
+    if windows {
+        let by_backslash: Vec<Str> = sa_split_char(file, 92);
+        let i: i64 = 0;
+        while i < len(by_backslash) {
+            let sub: Vec<Str> = sa_split_char(by_backslash[i], 47);
+            let j: i64 = 0;
+            while j < len(sub) { parts.push(sub[j]); j = j + 1; }
+            i = i + 1;
+        }
+    } else {
+        parts = sa_split_char(file, 47);
+    };
+    let base: Str = file;
+    let i: i64 = len(parts) - 1;
+    let found: bool = false;
+    while !found && i >= 0 {
+        if parts[i].len > 0 {
+            base = parts[i];
+            found = true;
+        };
+        i = i - 1;
+    }
+    base = sa_lowercase_ascii(base);
+    if windows && sa_ps_ends_with(base, sa_s(".exe")) {
+        return sa_sub(base, 0, sa_len(base) - 4);
+    };
+    return base;
+}
+
+fn sa_is_powershell_shell(shell: Str) -> bool {
+    let name: Str = sa_shell_name(shell);
+    return str_equal(name, sa_s("powershell")) || str_equal(name, sa_s("pwsh"));
+}
+
+// ---------- PowerShell parse ----------
+
+struct SaPsPart {
+    part_type: Str,
+    part_text: Str,
+    part_raw: Str,
+}
+
+fn sa_ps_replace_all(s: Str, pat: Str, repl: Str) -> Str {
+    let m: i64 = sa_len(pat);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < sa_len(s) {
+        if i + m <= sa_len(s) && str_equal(sa_sub(s, i, m), pat) {
+            out = str_cat(out, repl);
+            i = i + m;
+        } else {
+            out = str_cat(out, sa_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn sa_ps_parts(item: SaCommand, words: &Vec<Str>) -> Vec<SaPsPart> {
+    let out: Vec<SaPsPart> = Vec::new();
+    let index: i64 = 0;
+    while index < len(words) {
+        let raw: Str = words[index];
+        let text: Str = str_empty();
+        if !sa_ps_contains_sub(raw, sa_s("`$"))
+            && (str_contains_byte(raw, 39) || str_contains_byte(raw, 34)
+                || str_contains_byte(raw, 96)) {
+            if index < len(item.words) {
+                text = item.words[index];
+            } else {
+                text = raw;
+            };
+        } else {
+            text = sa_ps_replace_all(raw, sa_s("`$"), sa_byte_str(0));
+        };
+        let is_param: bool = false;
+        if sa_len(raw) >= 2 && sa_byte(raw, 0) == 45
+            && ((sa_ps_is_letter(sa_byte(raw, 1)) && sa_byte(raw, 1) < 128)
+                || sa_byte(raw, 1) == 95 || sa_byte(raw, 1) == 63) {
+            is_param = true;
+            let i: i64 = 2;
+            while is_param && i < sa_len(raw) && sa_byte(raw, i) != 58 {
+                if !((sa_ps_is_word(sa_byte(raw, i)) && sa_byte(raw, i) < 128)
+                    || sa_byte(raw, i) == 63 || sa_byte(raw, i) == 45) {
+                    is_param = false;
+                };
+                i = i + 1;
+            }
+        };
+        if !is_param {
+            out.push(SaPsPart {
+                part_type: sa_s("word"), part_text: text, part_raw: raw,
+            });
+        } else {
+            let colon: i64 = sa_index_from(text, 0, 58);
+            if colon >= 0 && colon + 1 < sa_len(text) {
+                let raw_colon: i64 = sa_index_from(raw, 0, 58);
+                let param_raw: Str = raw;
+                let value_raw: Str = raw;
+                if raw_colon >= 0 {
+                    param_raw = sa_sub(raw, 0, raw_colon);
+                    value_raw = sa_sub(raw, raw_colon + 1,
+                                       sa_len(raw) - raw_colon - 1);
+                };
+                out.push(SaPsPart {
+                    part_type: sa_s("command_parameter"),
+                    part_text: sa_sub(text, 0, colon),
+                    part_raw: param_raw,
+                });
+                out.push(SaPsPart {
+                    part_type: sa_s("word"),
+                    part_text: sa_sub(text, colon + 1,
+                                      sa_len(text) - colon - 1),
+                    part_raw: value_raw,
+                });
+            } else if colon >= 0 {
+                out.push(SaPsPart {
+                    part_type: sa_s("command_parameter"),
+                    part_text: sa_sub(text, 0, colon),
+                    part_raw: raw,
+                });
+            } else {
+                out.push(SaPsPart {
+                    part_type: sa_s("command_parameter"),
+                    part_text: text,
+                    part_raw: raw,
+                });
+            };
+        };
+        index = index + 1;
+    }
+    return out;
+}
+
+struct SaPsDot {
+    quote: i64,
+    seg_started: bool,
+    seg_leading_dot: bool,
+    seg_glob: bool,
+    has_quote_escape: bool,
+    has_glob: bool,
+}
+
+fn sa_ps_dot_record(st: &SaPsDot, ch: i64, unquoted_glob: bool) -> bool {
+    if unquoted_glob { st.has_glob = true; };
+    if st.has_quote_escape && st.has_glob { return true; };
+    if ch == 47 || ch == 92 {
+        st.seg_started = false;
+        st.seg_leading_dot = false;
+        st.seg_glob = false;
+        return false;
+    };
+    if !st.seg_started {
+        st.seg_started = true;
+        st.seg_leading_dot = ch == 46;
+    };
+    if unquoted_glob { st.seg_glob = true; };
+    return st.seg_leading_dot && st.seg_glob;
+}
+
+fn sa_ps_has_dot_wildcard(raw: Str) -> bool {
+    let st: SaPsDot = SaPsDot {
+        quote: -1, seg_started: false, seg_leading_dot: false,
+        seg_glob: false, has_quote_escape: false, has_glob: false,
+    };
+    let n: i64 = sa_len(raw);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = sa_byte(raw, i);
+        let next: i64 = 0;
+        if i + 1 < n { next = sa_byte(raw, i + 1); };
+        if st.quote == 39 {
+            if c == 39 && next == 39 {
+                if sa_ps_dot_record(&st, 39, false) { return true; };
+                i = i + 2;
+            } else if c == 39 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if sa_ps_dot_record(&st, c, false) { return true; };
+                i = i + 1;
+            };
+        } else if st.quote == 34 {
+            if c == 96 {
+                st.has_quote_escape = true;
+                if st.has_glob { return true; };
+                i = i + 2;
+            } else if c == 34 && next == 34 {
+                if sa_ps_dot_record(&st, 34, false) { return true; };
+                i = i + 2;
+            } else if c == 34 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if sa_ps_dot_record(&st, c, false) { return true; };
+                i = i + 1;
+            };
+        } else if c == 96 {
+            if sa_ps_dot_record(&st, next, false) { return true; };
+            i = i + 2;
+        } else if c == 39 || c == 34 {
+            st.quote = c;
+            i = i + 1;
+        } else {
+            if sa_ps_dot_record(&st, c, c == 42 || c == 63 || c == 91) {
+                return true;
+            };
+            i = i + 1;
+        };
+    }
+    return false;
+}
+
+fn sa_ps_flag_body(text: Str) -> Str {
+    let s: Str = sa_lowercase_ascii(text);
+    if sa_len(s) > 0 && sa_byte(s, 0) == 45 {
+        s = sa_sub(s, 1, sa_len(s) - 1);
+    };
+    if sa_len(s) > 0 && sa_byte(s, sa_len(s) - 1) == 58 {
+        s = sa_sub(s, 0, sa_len(s) - 1);
+    };
+    return s;
+}
+
+fn sa_ps_is_prefix_of(body: Str, full: Str) -> bool {
+    return sa_len(body) <= sa_len(full)
+        && str_equal(sa_sub(full, 0, sa_len(body)), body);
+}
+
+fn sa_ps_literal_flag(text: Str) -> bool {
+    let body: Str = sa_ps_flag_body(text);
+    return str_equal(body, sa_s("lp"))
+        || (sa_len(body) >= 1 && sa_ps_is_prefix_of(body, sa_s("literalpath")))
+        || (sa_len(body) >= 3 && sa_ps_is_prefix_of(body, sa_s("pspath")));
+}
+
+fn sa_ps_stack_flag(text: Str) -> bool {
+    let body: Str = sa_ps_flag_body(text);
+    return str_equal(body, sa_s("st")) || str_equal(body, sa_s("stack"))
+        || (sa_len(body) > 5 && sa_ps_is_prefix_of(body, sa_s("stackname")));
+}
+
+fn sa_ps_path_flag(text: Str) -> bool {
+    let body: Str = sa_ps_flag_body(text);
+    return str_equal(body, sa_s("p")) || str_equal(body, sa_s("pa"))
+        || str_equal(body, sa_s("pat")) || str_equal(body, sa_s("path"));
+}
+
+fn sa_ps_dirname(shell: Str) -> Str {
+    let i: i64 = sa_len(shell) - 1;
+    while i >= 0 {
+        if sa_byte(shell, i) == 47 || sa_byte(shell, i) == 92 {
+            if i == 0 { return sa_sub(shell, 0, 1); };
+            return sa_sub(shell, 0, i);
+        };
+        i = i - 1;
+    }
+    return sa_s(".");
+}
+
+fn sa_ps_expand_known(home: Option<Str>, value: Str) -> Option<Str> {
+    if str_contains_byte(value, 36) || str_contains_byte(value, 96)
+        || sa_ps_starts(value, 0, sa_s("(")) {
+        return None;
+    };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sa_len(value) {
+        let byte: i64 = sa_byte(value, i);
+        if byte == 0 { out.push(36 as u8); } else { out.push(byte as u8); };
+        i = i + 1;
+    }
+    let resolved: Str = str_from_vec(out);
+    if sa_ps_starts(resolved, 0, sa_s("~")) {
+        match home {
+            None => { return Some(resolved); },
+            Some(h) => {
+                if str_equal(resolved, sa_s("~")) { return Some(h); };
+                if sa_ps_starts(resolved, 0, sa_s("~/"))
+                    || sa_ps_starts(resolved, 0, sa_s("~\\")) {
+                    return Some(str_cat(h,
+                        sa_sub(resolved, 1, sa_len(resolved) - 1)));
+                };
+                return Some(resolved);
+            }
+        };
+    };
+    return Some(resolved);
+}
+
+fn sa_env_lookup(env: &Vec<SaPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(env) {
+        if str_equal(env[i].k, key) { return Some(env[i].v); };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct SaPsName {
+    name: Str,
+    end: i64,
+}
+
+fn sa_ps_name_at(text: Str, j: i64) -> SaPsName {
+    let k: i64 = j;
+    while k < sa_len(text) && sa_ps_is_word(sa_byte(text, k))
+        && sa_byte(text, k) < 128 {
+        k = k + 1;
+    }
+    return SaPsName { name: sa_sub(text, j, k - j), end: k };
+}
+
+fn sa_ps_replace_env(env: &Vec<SaPair>, cwd: Str, home: Option<Str>,
+                     shell: Str, text: Str) -> Str {
+    let n: i64 = sa_len(text);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let has_home: bool = false;
+    let home_value: Str = str_empty();
+    match home {
+        Some(h) => { has_home = true; home_value = h; },
+        None => {}
+    };
+    while i < n {
+        if sa_byte(text, i) == 36 && i + 1 < n {
+            if sa_byte(text, i + 1) == 123 {
+                let close: i64 = sa_index_from(text, i + 2, 125);
+                if close >= 0 {
+                    let inner: Str = sa_sub(text, i + 2, close - i - 2);
+                    let lower: Str = sa_lowercase_ascii(inner);
+                    if sa_ps_starts(lower, 0, sa_s("env:"))
+                        && sa_len(inner) > 4 {
+                        if has_home {
+                            let key: Str = sa_sub(inner, 4, sa_len(inner) - 4);
+                            match sa_env_lookup(env, key) {
+                                Some(v) => { out = str_cat(out, v); },
+                                None => {}
+                            };
+                        } else {
+                            out = str_cat(out, sa_sub(text, i, close + 1 - i));
+                        };
+                        i = close + 1;
+                    } else if str_equal(lower, sa_s("home"))
+                        || str_equal(lower, sa_s("pwd"))
+                        || str_equal(lower, sa_s("pshome")) {
+                        if str_equal(lower, sa_s("pwd")) {
+                            out = str_cat(out, cwd);
+                        } else if str_equal(lower, sa_s("home")) && has_home {
+                            out = str_cat(out, home_value);
+                        } else if str_equal(lower, sa_s("pshome")) && has_home {
+                            out = str_cat(out, sa_ps_dirname(shell));
+                        } else {
+                            out = str_cat(out, sa_sub(text, i, close + 1 - i));
+                        };
+                        i = close + 1;
+                    } else {
+                        out = str_cat(out, sa_sub(text, i, 1));
+                        i = i + 1;
+                    };
+                } else {
+                    out = str_cat(out, sa_sub(text, i, 1));
+                    i = i + 1;
+                };
+            } else {
+                let nm: SaPsName = sa_ps_name_at(text, i + 1);
+                let lower: Str = sa_lowercase_ascii(nm.name);
+                if str_equal(lower, sa_s("env")) && nm.end < n
+                    && sa_byte(text, nm.end) == 58 {
+                    let km: SaPsName = sa_ps_name_at(text, nm.end + 1);
+                    if km.name.len > 0
+                        && (sa_ps_is_letter(sa_byte(km.name, 0))
+                            || sa_byte(km.name, 0) == 95) {
+                        if has_home {
+                            match sa_env_lookup(env, km.name) {
+                                Some(v) => { out = str_cat(out, v); },
+                                None => {}
+                            };
+                        } else {
+                            out = str_cat(out, sa_sub(text, i, km.end - i));
+                        };
+                        i = km.end;
+                    } else {
+                        out = str_cat(out, sa_sub(text, i, 1));
+                        i = i + 1;
+                    };
+                } else if str_equal(lower, sa_s("home"))
+                    || str_equal(lower, sa_s("pwd"))
+                    || str_equal(lower, sa_s("pshome")) {
+                    let boundary: bool = nm.end >= n
+                        || sa_byte(text, nm.end) == 92
+                        || sa_byte(text, nm.end) == 47;
+                    if boundary {
+                        if str_equal(lower, sa_s("pwd")) {
+                            out = str_cat(out, cwd);
+                        } else if str_equal(lower, sa_s("home")) && has_home {
+                            out = str_cat(out, home_value);
+                        } else if str_equal(lower, sa_s("pshome")) && has_home {
+                            out = str_cat(out, sa_ps_dirname(shell));
+                        } else {
+                            out = str_cat(out, sa_sub(text, i, nm.end - i));
+                        };
+                        i = nm.end;
+                    } else {
+                        out = str_cat(out, sa_sub(text, i, 1));
+                        i = i + 1;
+                    };
+                } else {
+                    out = str_cat(out, sa_sub(text, i, 1));
+                    i = i + 1;
+                };
+            };
+        } else {
+            out = str_cat(out, sa_sub(text, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn sa_ps_directory_argument(env: &Vec<SaPair>, cwd: Str, home: Option<Str>,
+                            shell: Str, value: Str) -> Option<Str> {
+    let text: Str = value;
+    let n: i64 = sa_len(value);
+    if n >= 2 && (sa_byte(value, 0) == 34 || sa_byte(value, 0) == 39)
+        && sa_byte(value, n - 1) == sa_byte(value, 0) {
+        text = sa_sub(value, 1, n - 2);
+    };
+    return sa_ps_expand_known(home,
+        sa_ps_replace_env(env, cwd, home, shell, text));
+}
+
+fn sa_ps_directory_args(env: &Vec<SaPair>, cwd: Str, home: Option<Str>,
+                        shell: Str, parts: &Vec<SaPsPart>) -> SaDirArgs {
+    if len(parts) == 0 {
+        return SaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let head_lower: Str = sa_lowercase_ascii(parts[0].part_text);
+    if str_equal(head_lower, sa_s("popd"))
+        || str_equal(head_lower, sa_s("pop-location")) {
+        return SaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let directories: Vec<Str> = Vec::new();
+    let path_flag: bool = false;
+    let literal_flag: bool = false;
+    let end_of_parameters: bool = false;
+    let saw_operand: bool = false;
+    let complete: bool = true;
+    let stopped: bool = false;
+    let idx: i64 = 1;
+    while idx < len(parts) {
+        let part: SaPsPart = parts[idx];
+        if !stopped {
+            if !end_of_parameters && str_equal(part.part_text, sa_s("--")) {
+                end_of_parameters = true;
+            } else if path_flag {
+                saw_operand = true;
+                let value: Option<Str> = None;
+                if !literal_flag
+                    && (sa_ps_has_dot_wildcard(part.part_raw)
+                        || str_equal(part.part_text, sa_s("-"))
+                        || str_equal(part.part_text, sa_s("+"))) {
+                    value = None;
+                } else {
+                    value = sa_ps_directory_argument(
+                        env, cwd, home, shell, part.part_text);
+                };
+                match value {
+                    Some(v) => { directories.push(v); },
+                    None => { complete = false; }
+                };
+                path_flag = false;
+                literal_flag = false;
+            } else if !end_of_parameters
+                && str_equal(part.part_type, sa_s("command_parameter")) {
+                if sa_ps_stack_flag(part.part_text) {
+                    complete = false;
+                    stopped = true;
+                } else {
+                    literal_flag = sa_ps_literal_flag(part.part_text);
+                    path_flag = literal_flag || sa_ps_path_flag(part.part_text);
+                };
+            } else {
+                saw_operand = true;
+                let value: Option<Str> = None;
+                if sa_ps_has_dot_wildcard(part.part_raw)
+                    || (!end_of_parameters
+                        && (str_equal(part.part_raw, sa_s("-"))
+                            || str_equal(part.part_raw, sa_s("+")))) {
+                    value = None;
+                } else {
+                    value = sa_ps_directory_argument(
+                        env, cwd, home, shell, part.part_text);
+                };
+                match value {
+                    Some(v) => { directories.push(v); },
+                    None => { complete = false; }
+                };
+            };
+        };
+        idx = idx + 1;
+    }
+    return SaDirArgs {
+        dirs: directories, complete: saw_operand && complete,
+    };
+}
+
+fn sa_parse_powershell(host: &SaHost, home: Option<Str>, cwd: Str,
+                       shell: Str, command: Str) -> SaParseResult {
+    let scanned: SaScanResult = sa_scan_powershell(command);
+    if scanned.opaque {
+        return SaParseResult {
+            opaque: true, reason: scanned.reason,
+            commands: Vec::new(), directories: Vec::new(),
+        };
+    };
+    let commands: Vec<SaParsedCommand> = Vec::new();
+    let directories: Vec<Str> = Vec::new();
+    let idx: i64 = 0;
+    while idx < len(scanned.commands) {
+        let item: SaCommand = scanned.commands[idx];
+        if !item.declaration {
+            let words: Vec<Str> = sa_clone_strs(&item.raw_words);
+            if item.has_rwc {
+                words = sa_take_strs(&item.raw_words, item.rwc);
+            };
+            let foreach_block: bool = false;
+            if item.statement_head && len(words) > 1 {
+                let lower: Str = sa_lowercase_ascii(words[0]);
+                if str_equal(lower, sa_s("foreach"))
+                    || sa_ps_starts(lower, 0, sa_s("foreach-")) {
+                    foreach_block = true;
+                    let k: i64 = 1;
+                    while k < len(words) {
+                        if !sa_ps_starts(words[k], 0, sa_s("{")) {
+                            foreach_block = false;
+                        };
+                        k = k + 1;
+                    }
+                };
+            };
+            if !foreach_block {
+                let parts: Vec<SaPsPart> = sa_ps_parts(item, &words);
+                let complete: bool = false;
+                if len(words) > 0 {
+                    let cwd_cmds: Vec<Str> = sa_cwd_commands();
+                    if sa_str_mem(&cwd_cmds, sa_lowercase_ascii(words[0])) {
+                        let da: SaDirArgs = sa_ps_directory_args(
+                            &host.env, cwd, home, shell, &parts);
+                        let d: i64 = 0;
+                        while d < len(da.dirs) {
+                            directories.push(da.dirs[d]);
+                            d = d + 1;
+                        }
+                        complete = da.complete;
+                    };
+                };
+                if !complete {
+                    let selected: Vec<Str> = sa_prefix(&words);
+                    let conventional: Str = str_cat(
+                        sa_join(&selected, sa_s(" ")), sa_s(" *"));
+                    let has_end: bool = false;
+                    let end_pos: i64 = 0;
+                    if len(selected) > 0
+                        && len(selected) - 1 < len(item.word_ends) {
+                        has_end = true;
+                        end_pos = item.word_ends[len(selected) - 1];
+                    };
+                    let save: Str = conventional;
+                    if has_end {
+                        if mp_wildcard_match(false, item.resource,
+                                             conventional) {
+                            save = conventional;
+                        } else if end_pos < sa_len(item.resource)
+                            && sa_byte(item.resource, end_pos) == 40 {
+                            save = str_cat(
+                                sa_sub(item.resource, 0, end_pos), sa_s("(*"));
+                        } else {
+                            let boundary: i64 = end_pos;
+                            let w: i64 = 0;
+                            let found_boundary: bool = false;
+                            while !found_boundary && w < len(item.word_ends) {
+                                let v: i64 = item.word_ends[w];
+                                if v >= end_pos
+                                    && (v >= sa_len(item.resource)
+                                        || sa_ps_is_space(
+                                            sa_byte(item.resource, v))) {
+                                    boundary = v;
+                                    found_boundary = true;
+                                };
+                                w = w + 1;
+                            }
+                            let separator: Str = sa_s(" ");
+                            let si: i64 = boundary;
+                            while si < sa_len(item.resource)
+                                && sa_ps_is_space(sa_byte(item.resource, si)) {
+                                si = si + 1;
+                            }
+                            if si != boundary {
+                                let j: i64 = si;
+                                if j < sa_len(item.resource)
+                                    && sa_byte(item.resource, j) == 96 {
+                                    let k: i64 = j + 1;
+                                    if k < sa_len(item.resource)
+                                        && (sa_byte(item.resource, k) == 13
+                                            || sa_byte(item.resource, k) == 10) {
+                                        if sa_byte(item.resource, k) == 13
+                                            && k + 1 < sa_len(item.resource)
+                                            && sa_byte(item.resource, k + 1)
+                                                == 10 {
+                                            k = k + 2;
+                                        } else {
+                                            k = k + 1;
+                                        };
+                                        while k < sa_len(item.resource)
+                                            && sa_ps_is_space(
+                                                sa_byte(item.resource, k)) {
+                                            k = k + 1;
+                                        }
+                                        j = k;
+                                    };
+                                };
+                                separator = sa_sub(item.resource, boundary,
+                                                   j - boundary);
+                            };
+                            save = sa_cat3(
+                                sa_sub(item.resource, 0, boundary),
+                                separator, sa_s("*"));
+                        };
+                    };
+                    commands.push(SaParsedCommand {
+                        resource: item.resource, save: save,
+                    });
+                };
+            };
+        };
+        idx = idx + 1;
+    }
+    return SaParseResult {
+        opaque: false, reason: str_empty(),
+        commands: commands, directories: directories,
+    };
+}
+
+// ---------- unified entry points ----------
+
+fn sa_scan(input: Str) -> SaScanResult {
+    return sa_scan_string(0, input);
+}
+
+fn sa_parse(host: &SaHost, home: Option<Str>, shell: Option<Str>,
+            cwd: Str, command: Str) -> SaParseResult {
+    let shell_name: Str = sa_s("bash");
+    match shell {
+        Some(s) => { shell_name = s; },
+        None => {}
+    };
+    if sa_is_powershell_shell(shell_name) {
+        return sa_parse_powershell(host, home, cwd, shell_name, command);
+    };
+    return sa_parse_posix(&host.passwd, home, cwd, command);
+}
+
+fn sa_requests(host: &SaHost, home: Option<Str>, shell: Option<Str>,
+               once: bool, cwd: Str, has_shell_deny: bool,
+               command: Str) -> SaRequestsResult {
+    let parsed: SaParseResult = sa_parse(host, home, shell, cwd, command);
+    if parsed.opaque {
+        if has_shell_deny {
+            return SaRequestsResult {
+                unverifiable: true,
+                message: sa_unverifiable_message(parsed.reason),
+                requests: Vec::new(),
+            };
+        };
+        let reqs: Vec<SaRequest> = Vec::new();
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("external_directory"),
+            resources: sa_str_vec1(sa_s("*")),
+            save: None,
+            reason: None,
+        });
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("shell"),
+            resources: sa_str_vec1(command),
+            save: None,
+            reason: Some(parsed.reason),
+        });
+        return SaRequestsResult {
+            unverifiable: false, message: str_empty(), requests: reqs,
+        };
+    };
+    let root: Str = sa_normalize(cwd);
+    let external_resources: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed.directories) {
+        let dir: Str = sa_resolve_path(cwd, parsed.directories[i]);
+        if !sa_contains(root, dir) {
+            external_resources.push(str_cat(dir, sa_s("/*")));
+        };
+        i = i + 1;
+    }
+    let external_sorted: Vec<Str> = sa_sort_uniq_strs(external_resources);
+    let reqs: Vec<SaRequest> = Vec::new();
+    if len(external_sorted) > 0 {
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(sa_clone_strs(&external_sorted)); };
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("external_directory"),
+            resources: external_sorted,
+            save: save,
+            reason: None,
+        });
+    };
+    if !(len(parsed.commands) == 0 && !once) {
+        let resources: Vec<Str> = Vec::new();
+        let saves: Vec<Str> = Vec::new();
+        if len(parsed.commands) == 0 {
+            resources.push(command);
+        } else {
+            let j: i64 = 0;
+            while j < len(parsed.commands) {
+                resources.push(parsed.commands[j].resource);
+                saves.push(parsed.commands[j].save);
+                j = j + 1;
+            }
+        };
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(saves); };
+        reqs = sa_push_request(reqs, SaRequest {
+            action: sa_s("shell"),
+            resources: resources,
+            save: save,
+            reason: None,
+        });
+    };
+    return SaRequestsResult {
+        unverifiable: false, message: str_empty(), requests: reqs,
+    };
+}

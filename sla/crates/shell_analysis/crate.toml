@@ -1,0 +1,2 @@
+name = "shell_analysis"
+entry = "src/shell_analysis.sla"
