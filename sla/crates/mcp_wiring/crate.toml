@@ -1,0 +1,4 @@
+[crate]
+name = "mcp_wiring"
+version = "0.1.0"
+entry = "src/mcp_wiring.sla"
