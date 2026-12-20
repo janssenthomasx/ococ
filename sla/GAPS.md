@@ -1253,3 +1253,27 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
   following mirror the original step for step over the
   facts; the differential materializes the same fixture on
   disk for the oracle and injects it as facts for SLA.
+
+## G65. Config file read/write surface injected as facts (batch P, config_update)
+
+- Construct: Unix.stat, open_in_bin / open_out_bin,
+  Global_paths.mkdir_p and Global_paths.current().config in
+  Config_update.update; the update mutex.
+- Repro: SLA has no host file read/write surface with
+  Sys_error/Unix_error message fidelity (G13/G26 family);
+  read_safe's NotFound/EACCES-as-absent arms and
+  write_with_dirs' mkdir_p ancestor walk are pure given
+  stat kinds and file contents.
+- Expected: a host stat/read/write extern surface with
+  errno-to-message mapping would let the port probe and
+  write directly.
+- Workaround: CuFsFacts -- stat-view entries (kind, content,
+  read error facts); write outcomes computed from the same
+  ancestor walk mkdir_p performs (a non-directory ancestor
+  blocks creation, open then fails ENOTDIR; a directory
+  target fails EISDIR); Sys_error messages composed as
+  "<path>: <strerror>" for opens and bare strerror for
+  channel reads, matching the stdlib. The mutex serializes
+  patches; in the single-threaded model it is a no-op
+  (G18). The EACCES-as-absent arm is modeled but not
+  differentially reachable when tests run as root.

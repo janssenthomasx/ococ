@@ -1,0 +1,1152 @@
+// Config_update -- SLA port of lib/config_update.ml (global
+// config patching: Config.update / applyPatch /
+// applyAgentModelPatch over jsonc-parser modify semantics).
+//
+// Representation mappings (behavior identical):
+//   - Json.t -> JsonT (json crate); Json.parse is mirrored by
+//     the local cu_parse below because edit surfaces
+//     Json.error_to_string ("<message> at line %d column %d")
+//     and the json crate's jsonm_parse exposes no error
+//     detail (GAPS.md G20). cu_parse mirrors lib/json.ml's
+//     parser step for step: same messages, same offsets,
+//     same line/column computation, same dedup (first
+//     position, last value), same 512 depth cap.
+//   - Jsonc_edit.modify/remove -> jsonc_modify/jsonc_remove
+//     (jsonc_edit crate); Json.to_string_pretty ->
+//     json_t_to_string_pretty (json crate);
+//     Config_discovery.names -> cd_names().
+//   - (string, string) result -> Result<Str, Str>; the >>=
+//     chains are explicit matches.
+//   - update's filesystem surface (Unix.stat, open_in_bin /
+//     open_out_bin, Global_paths.mkdir_p, the update mutex,
+//     Global_paths.current().config) -> CuFsFacts (GAPS.md
+//     G65): stat-view file entries with contents and read
+//     error facts; write outcomes computed from the same
+//     ancestor walk mkdir_p performs; the mutex is a no-op
+//     in the single-threaded model (GAPS.md G18).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../jsonc_edit/src/jsonc_edit.sla"
+@import "../../config_discovery/src/config_discovery.sla"
+
+fn cu_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn cu_i64_str(v: i64) -> Str {
+    if v == 0 { return cu_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- Json.parse mirror with error detail (lib/json.ml) ----
+
+struct CuParser {
+    input: Str,
+    pos: u64,
+    failed: bool,
+    err_msg: Str,
+    err_off: u64,
+}
+
+struct CuPVal {
+    p: CuParser,
+    value: JsonT,
+}
+
+struct CuParseError {
+    message: Str,
+    line: i64,
+    column: i64,
+}
+
+fn cu_fail(p: CuParser, offset: u64, message: Str) -> CuParser {
+    if p.failed { return p; };
+    return CuParser {
+        input: p.input, pos: p.pos, failed: true,
+        err_msg: message, err_off: offset,
+    };
+}
+
+fn cu_fail_at_pos(p: CuParser, message: Str) -> CuParser {
+    return cu_fail(p, p.pos, message);
+}
+
+fn cu_at_end(p: &CuParser) -> bool {
+    return p.pos >= p.input.len;
+}
+
+fn cu_peek_is(p: &CuParser, c: i64) -> bool {
+    return p.pos < p.input.len && str_byte(p.input, p.pos) == c;
+}
+
+fn cu_skip(p: CuParser) -> CuParser {
+    if p.failed { return p; };
+    if p.pos == 0 && p.input.len >= 3
+        && str_byte(p.input, 0) == 239 && str_byte(p.input, 1) == 187
+        && str_byte(p.input, 2) == 191 {
+        p.pos = 3;
+        return cu_skip(p);
+    };
+    if cu_peek_is(&p, 32) || cu_peek_is(&p, 9) || cu_peek_is(&p, 10) || cu_peek_is(&p, 13) {
+        p.pos = p.pos + 1;
+        return cu_skip(p);
+    };
+    if cu_peek_is(&p, 47) && p.pos + 1 < p.input.len && str_byte(p.input, p.pos + 1) == 47 {
+        while p.pos < p.input.len && str_byte(p.input, p.pos) != 10 {
+            p.pos = p.pos + 1;
+        }
+        return cu_skip(p);
+    };
+    if cu_peek_is(&p, 47) && p.pos + 1 < p.input.len && str_byte(p.input, p.pos + 1) == 42 {
+        let start: u64 = p.pos;
+        p.pos = p.pos + 2;
+        let closed: bool = false;
+        while !closed {
+            if p.pos + 1 >= p.input.len {
+                return cu_fail(p, start, cu_s("Unterminated comment"));
+            };
+            if str_byte(p.input, p.pos) == 42 && str_byte(p.input, p.pos + 1) == 47 {
+                p.pos = p.pos + 2;
+                closed = true;
+            } else {
+                p.pos = p.pos + 1;
+            };
+        }
+        return cu_skip(p);
+    };
+    return p;
+}
+
+fn cu_expect(p: CuParser, c: i64) -> CuParser {
+    if cu_peek_is(&p, c) {
+        p.pos = p.pos + 1;
+        return p;
+    };
+    let msg: Str = str_cat(cu_s("Expected '"), cu_byte_str(c));
+    return cu_fail_at_pos(p, str_cat(msg, cu_s("'")));
+}
+
+fn cu_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn cu_utf8_encode(out: &Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+}
+
+fn cu_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return -1;
+}
+
+struct CuHex {
+    p: CuParser,
+    value: i64,
+}
+
+fn cu_parse_hex4(p: CuParser) -> CuHex {
+    if p.pos + 4 > p.input.len {
+        return CuHex { p: cu_fail_at_pos(p, cu_s("Invalid unicode escape")), value: 0 };
+    };
+    let value: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let d: i64 = cu_hex_digit(str_byte(p.input, p.pos + i));
+        if d < 0 {
+            return CuHex { p: cu_fail_at_pos(p, cu_s("Invalid unicode escape")), value: 0 };
+        };
+        value = value * 16 + d;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return CuHex { p: p, value: value };
+}
+
+struct CuPStr {
+    p: CuParser,
+    value: Str,
+}
+
+fn cu_parse_string(p_in: CuParser) -> CuPStr {
+    let p: CuParser = cu_expect(p_in, 34);
+    if p.failed { return CuPStr { p: p, value: str_empty() }; };
+    let out: Vec<u8> = Vec::new();
+    while true {
+        while p.pos < p.input.len {
+            let c: i64 = str_byte(p.input, p.pos);
+            if c == 34 || c == 92 || c < 32 { break; };
+            out.push(c as u8);
+            p.pos = p.pos + 1;
+        }
+        if cu_at_end(&p) {
+            return CuPStr { p: cu_fail_at_pos(p, cu_s("Unterminated string")), value: str_empty() };
+        };
+        let c: i64 = str_byte(p.input, p.pos);
+        if c == 34 {
+            p.pos = p.pos + 1;
+            return CuPStr { p: p, value: str_from_vec(out) };
+        };
+        if c == 92 {
+            p.pos = p.pos + 1;
+            if cu_at_end(&p) {
+                return CuPStr { p: cu_fail_at_pos(p, cu_s("Unterminated string")), value: str_empty() };
+            };
+            let esc: i64 = str_byte(p.input, p.pos);
+            p.pos = p.pos + 1;
+            if esc == 34 { out.push(34); }
+            else if esc == 92 { out.push(92); }
+            else if esc == 47 { out.push(47); }
+            else if esc == 98 { out.push(8); }
+            else if esc == 102 { out.push(12); }
+            else if esc == 110 { out.push(10); }
+            else if esc == 114 { out.push(13); }
+            else if esc == 116 { out.push(9); }
+            else if esc == 117 {
+                let h: CuHex = cu_parse_hex4(p);
+                p = h.p;
+                if p.failed { return CuPStr { p: p, value: str_empty() }; };
+                let code: i64 = h.value;
+                if code >= 55296 && code <= 56319 {
+                    if p.pos + 1 < p.input.len && str_byte(p.input, p.pos) == 92
+                        && str_byte(p.input, p.pos + 1) == 117 {
+                        p.pos = p.pos + 2;
+                        let h2: CuHex = cu_parse_hex4(p);
+                        p = h2.p;
+                        if p.failed { return CuPStr { p: p, value: str_empty() }; };
+                        if h2.value >= 56320 && h2.value <= 57343 {
+                            cu_utf8_encode(&out, 65536 + ((code - 55296) << 10) + (h2.value - 56320));
+                        } else {
+                            cu_utf8_encode(&out, 65533);
+                        };
+                    } else {
+                        cu_utf8_encode(&out, 65533);
+                    };
+                } else if code >= 56320 && code <= 57343 {
+                    cu_utf8_encode(&out, 65533);
+                } else {
+                    cu_utf8_encode(&out, code);
+                };
+            } else {
+                return CuPStr { p: cu_fail_at_pos(p, cu_s("Invalid escape sequence")), value: str_empty() };
+            };
+        } else {
+            return CuPStr { p: cu_fail_at_pos(p, cu_s("Control character in string")), value: str_empty() };
+        };
+    }
+    return CuPStr { p: p, value: str_empty() };
+}
+
+fn cu_digit_at(p: &CuParser, i: u64) -> bool {
+    return i < p.input.len && str_byte(p.input, i) >= 48 && str_byte(p.input, i) <= 57;
+}
+
+fn cu_num_fail_start(p: CuParser, start: u64) -> CuPVal {
+    return CuPVal { p: cu_fail(p, start, cu_s("Invalid number")), value: JsonT::JNull };
+}
+
+fn cu_num_fail_pos(p: CuParser) -> CuPVal {
+    return CuPVal { p: cu_fail_at_pos(p, cu_s("Invalid number")), value: JsonT::JNull };
+}
+
+fn cu_parse_number_tail(p: CuParser, start: u64) -> CuPVal {
+    if cu_peek_is(&p, 46) {
+        p.pos = p.pos + 1;
+        if !cu_digit_at(&p, p.pos) { return cu_num_fail_pos(p); };
+        while cu_digit_at(&p, p.pos) { p.pos = p.pos + 1; }
+    };
+    let ec: i64 = 0;
+    if !cu_at_end(&p) { ec = str_byte(p.input, p.pos); };
+    if ec == 101 || ec == 69 {
+        p.pos = p.pos + 1;
+        if cu_peek_is(&p, 43) || cu_peek_is(&p, 45) { p.pos = p.pos + 1; };
+        if !cu_digit_at(&p, p.pos) { return cu_num_fail_pos(p); };
+        while cu_digit_at(&p, p.pos) { p.pos = p.pos + 1; }
+    };
+    return CuPVal {
+        p: p,
+        value: JsonT::JNumber(str_sub(p.input, start, p.pos - start)),
+    };
+}
+
+fn cu_parse_number(p: CuParser) -> CuPVal {
+    let start: u64 = p.pos;
+    if cu_peek_is(&p, 45) { p.pos = p.pos + 1; };
+    if cu_at_end(&p) { return cu_num_fail_start(p, start); };
+    let c: i64 = str_byte(p.input, p.pos);
+    if c == 48 {
+        p.pos = p.pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while cu_digit_at(&p, p.pos) { p.pos = p.pos + 1; }
+    } else {
+        return cu_num_fail_start(p, start);
+    };
+    return cu_parse_number_tail(p, start);
+}
+
+fn cu_parse_literal(p: CuParser, word: Str, value: JsonT) -> CuPVal {
+    let start: u64 = p.pos;
+    if p.pos + word.len <= p.input.len
+        && str_equal(str_sub(p.input, p.pos, word.len), word) {
+        p.pos = p.pos + word.len;
+        return CuPVal { p: p, value: value };
+    };
+    return CuPVal {
+        p: cu_fail(p, start, str_cat(cu_s("Expected "), word)),
+        value: JsonT::JNull,
+    };
+}
+
+fn cu_dedup_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let acc: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let found: i64 = -1;
+        let j: i64 = 0;
+        while j < len(acc) {
+            if str_equal(acc[j].key, fields[i].key) { found = j; };
+            j = j + 1;
+        }
+        if found >= 0 {
+            acc[found] = JsonTField { key: acc[found].key, value: fields[i].value };
+        } else {
+            acc.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn cu_unexpected(p: CuParser, c: i64) -> CuPVal {
+    let msg: Str = str_cat(cu_s("Unexpected character '"), cu_byte_str(c));
+    return CuPVal { p: cu_fail_at_pos(p, str_cat(msg, cu_s("'"))), value: JsonT::JNull };
+}
+
+fn cu_parse_scalar(p: CuParser, c: i64) -> CuPVal {
+    if c == 34 {
+        let r: CuPStr = cu_parse_string(p);
+        return CuPVal { p: r.p, value: JsonT::JString(r.value) };
+    };
+    if c == 116 { return cu_parse_literal(p, cu_s("true"), JsonT::JBool(true)); };
+    if c == 102 { return cu_parse_literal(p, cu_s("false"), JsonT::JBool(false)); };
+    if c == 110 { return cu_parse_literal(p, cu_s("null"), JsonT::JNull); };
+    if c == 45 || (c >= 48 && c <= 57) { return cu_parse_number(p); };
+    return cu_unexpected(p, c);
+}
+
+struct CuHead {
+    p: CuParser,
+    c: i64,
+}
+
+fn cu_parse_value_head(p_in: CuParser, depth: i64) -> CuHead {
+    let p: CuParser = p_in;
+    if depth > 512 {
+        return CuHead { p: cu_fail_at_pos(p, cu_s("Maximum JSON nesting depth exceeded")), c: 0 };
+    };
+    p = cu_skip(p);
+    if p.failed { return CuHead { p: p, c: 0 }; };
+    if cu_at_end(&p) {
+        return CuHead { p: cu_fail_at_pos(p, cu_s("Unexpected end of input")), c: 0 };
+    };
+    return CuHead { p: p, c: str_byte(p.input, p.pos) };
+}
+
+fn cu_parse_value(p_in: CuParser, depth: i64) -> CuPVal {
+    let h: CuHead = cu_parse_value_head(p_in, depth);
+    if h.p.failed { return CuPVal { p: h.p, value: JsonT::JNull }; };
+    if h.c == 123 { return cu_parse_object(h.p, depth); };
+    if h.c == 91 { return cu_parse_array(h.p, depth); };
+    return cu_parse_scalar(h.p, h.c);
+}
+
+struct CuSep {
+    p: CuParser,
+    done: bool,
+}
+
+fn cu_sep(p_in: CuParser, close: i64) -> CuSep {
+    let p: CuParser = cu_skip(p_in);
+    if p.failed { return CuSep { p: p, done: true }; };
+    let msg: Str = cu_s("Expected ',' or ']'");
+    if close == 125 { msg = cu_s("Expected ',' or '}'"); };
+    if cu_at_end(&p) {
+        return CuSep { p: cu_fail_at_pos(p, msg), done: true };
+    };
+    let c: i64 = str_byte(p.input, p.pos);
+    if c == 44 {
+        p.pos = p.pos + 1;
+        p = cu_skip(p);
+        if p.failed { return CuSep { p: p, done: true }; };
+        if cu_peek_is(&p, close) {
+            p.pos = p.pos + 1;
+            return CuSep { p: p, done: true };
+        };
+        return CuSep { p: p, done: false };
+    };
+    if c == close {
+        p.pos = p.pos + 1;
+        return CuSep { p: p, done: true };
+    };
+    return CuSep { p: cu_fail_at_pos(p, msg), done: true };
+}
+
+fn cu_parse_array_items(p_in: CuParser, depth: i64, items: Vec<JsonT>) -> CuPVal {
+    let p: CuParser = p_in;
+    let done: bool = false;
+    while !done && !p.failed {
+        let r: CuPVal = cu_parse_value(p, depth + 1);
+        p = r.p;
+        if !p.failed {
+            items.push(r.value);
+            let sep: CuSep = cu_sep(p, 93);
+            p = sep.p;
+            done = sep.done;
+        };
+    }
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    return CuPVal { p: p, value: JsonT::JArray(items) };
+}
+
+fn cu_parse_array(p_in: CuParser, depth: i64) -> CuPVal {
+    let p: CuParser = cu_expect(p_in, 91);
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    p = cu_skip(p);
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    if cu_peek_is(&p, 93) {
+        p.pos = p.pos + 1;
+        return CuPVal { p: p, value: JsonT::JArray(Vec::new()) };
+    };
+    return cu_parse_array_items(p, depth, Vec::new());
+}
+
+fn cu_parse_object_field(p_in: CuParser, depth: i64, fields: &Vec<JsonTField>) -> CuParser {
+    let p: CuParser = cu_skip(p_in);
+    if p.failed { return p; };
+    if !cu_peek_is(&p, 34) {
+        return cu_fail_at_pos(p, cu_s("Expected string key"));
+    };
+    let kr: CuPStr = cu_parse_string(p);
+    p = kr.p;
+    if p.failed { return p; };
+    p = cu_skip(p);
+    if p.failed { return p; };
+    p = cu_expect(p, 58);
+    if p.failed { return p; };
+    let vr: CuPVal = cu_parse_value(p, depth + 1);
+    p = vr.p;
+    if p.failed { return p; };
+    fields.push(JsonTField { key: kr.value, value: vr.value });
+    return p;
+}
+
+fn cu_parse_object_fields(p_in: CuParser, depth: i64, fields: Vec<JsonTField>) -> CuPVal {
+    let p: CuParser = p_in;
+    let done: bool = false;
+    while !done && !p.failed {
+        p = cu_parse_object_field(p, depth, &fields);
+        if !p.failed {
+            let sep: CuSep = cu_sep(p, 125);
+            p = sep.p;
+            done = sep.done;
+        };
+    }
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    return CuPVal { p: p, value: JsonT::JObject(cu_dedup_fields(fields)) };
+}
+
+fn cu_parse_object(p_in: CuParser, depth: i64) -> CuPVal {
+    let p: CuParser = cu_expect(p_in, 123);
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    p = cu_skip(p);
+    if p.failed { return CuPVal { p: p, value: JsonT::JNull }; };
+    if cu_peek_is(&p, 125) {
+        p.pos = p.pos + 1;
+        return CuPVal { p: p, value: JsonT::JObject(Vec::new()) };
+    };
+    return cu_parse_object_fields(p, depth, Vec::new());
+}
+
+fn cu_error_of(p: &CuParser) -> CuParseError {
+    let line: i64 = 1;
+    let line_start: u64 = 0;
+    let upto: u64 = p.err_off;
+    if upto > p.input.len { upto = p.input.len; };
+    let i: u64 = 0;
+    while i < upto {
+        if str_byte(p.input, i) == 10 {
+            line = line + 1;
+            line_start = i + 1;
+        };
+        i = i + 1;
+    }
+    return CuParseError {
+        message: p.err_msg,
+        line: line,
+        column: (p.err_off - line_start + 1) as i64,
+    };
+}
+
+fn cu_error_to_string(e: &CuParseError) -> Str {
+    let out: Str = str_cat(e.message, cu_s(" at line "));
+    out = str_cat(out, cu_i64_str(e.line));
+    out = str_cat(out, cu_s(" column "));
+    out = str_cat(out, cu_i64_str(e.column));
+    return out;
+}
+
+struct CuParsed {
+    ok: bool,
+    value: JsonT,
+    error: CuParseError,
+}
+
+fn cu_parse(input: Str) -> CuParsed {
+    let p0: CuParser = CuParser {
+        input: input, pos: 0, failed: false,
+        err_msg: str_empty(), err_off: 0,
+    };
+    let r: CuPVal = cu_parse_value(p0, 0);
+    let p: CuParser = r.p;
+    if !p.failed {
+        p = cu_skip(p);
+        if !p.failed && p.pos != p.input.len {
+            p = cu_fail_at_pos(p, cu_s("Unexpected trailing content"));
+        };
+    };
+    if p.failed {
+        return CuParsed {
+            ok: false, value: JsonT::JNull, error: cu_error_of(&p),
+        };
+    };
+    return CuParsed {
+        ok: true, value: r.value,
+        error: CuParseError { message: str_empty(), line: 0, column: 0 },
+    };
+}
+
+// ---- config patching logic ----
+
+// JS object lookup: a repeated key keeps its last value.
+fn cu_lookup(key: Str, parent: &JsonT) -> Option<JsonT> {
+    return match parent {
+        JsonT::JObject(fields) => {
+            let found: bool = false;
+            let value: JsonT = JsonT::JNull;
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, key) {
+                    found = true;
+                    value = fields[i].value;
+                };
+                i = i + 1;
+            }
+            if found { Some(value) } else { None }
+        },
+        _ => { None }
+    };
+}
+
+fn cu_own_record(parent: &JsonT, key: Str) -> Option<JsonT> {
+    return match cu_lookup(key, parent) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(_) => { Some(v) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn cu_has_own(parent: &JsonT, key: Str) -> bool {
+    return match cu_lookup(key, parent) {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn cu_lookup_or_null(key: Str, parent: &JsonT) -> JsonT {
+    return match cu_lookup(key, parent) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn cu_nest(path: &Vec<Str>, value: JsonT) -> JsonT {
+    let acc: JsonT = value;
+    let i: i64 = len(path) - 1;
+    while i >= 0 {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(JsonTField { key: path[i], value: acc });
+        acc = JsonT::JObject(fields);
+        i = i - 1;
+    }
+    return acc;
+}
+
+fn cu_path1(a: string) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(cu_s(a));
+    return p;
+}
+
+fn cu_path2(a: string, b: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(cu_s(a));
+    p.push(b);
+    return p;
+}
+
+fn cu_path3(a: Str, b: Str, c: string) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a);
+    p.push(b);
+    p.push(cu_s(c));
+    return p;
+}
+
+// editConfigJson: modify/remove with the non-object-root and
+// malformed-JSONC fallbacks of the original.
+fn cu_edit(text: Str, path: Vec<Str>, has_value: bool, value: JsonT) -> Result<Str, Str> {
+    let nested: Str = str_empty();
+    if has_value {
+        nested = json_t_to_string_pretty(cu_nest(&path, json_t_clone(&value)));
+    };
+    let edited: Option<Str> = None;
+    if has_value {
+        edited = jsonc_modify(text, path, value);
+    } else {
+        edited = jsonc_remove(text, path);
+    };
+    return match edited {
+        Some(updated) => { Ok(updated) },
+        None => {
+            let parsed: CuParsed = cu_parse(text);
+            if !parsed.ok {
+                Err(cu_error_to_string(&parsed.error))
+            } else if !has_value {
+                Ok(text)
+            } else {
+                Ok(nested)
+            }
+        }
+    };
+}
+
+struct CuSplit {
+    base: Str,
+    has_variant: bool,
+    variant: Str,
+}
+
+fn cu_split_model_variant(model: Str) -> CuSplit {
+    let hash: i64 = str_find_byte(model, 0, 35);
+    if hash < 0 {
+        return CuSplit { base: model, has_variant: false, variant: str_empty() };
+    };
+    let variant: Str = str_sub(model, (hash + 1) as u64, model.len - (hash + 1) as u64);
+    return CuSplit {
+        base: str_sub(model, 0, hash as u64),
+        has_variant: !str_equal(variant, str_empty()),
+        variant: variant,
+    };
+}
+
+// `mode` outranks `agent` in ConfigNormalize, so list it first.
+fn cu_legacy_agent_roots(parsed: &JsonT, id: Str) -> Vec<Str> {
+    let roots: Vec<Str> = Vec::new();
+    let mode_v: JsonT = cu_lookup_or_null(cu_s("mode"), parsed);
+    match cu_own_record(&mode_v, id) {
+        Some(_) => { roots.push(cu_s("mode")); },
+        None => {}
+    }
+    let agent_v: JsonT = cu_lookup_or_null(cu_s("agent"), parsed);
+    match cu_own_record(&agent_v, id) {
+        Some(_) => { roots.push(cu_s("agent")); },
+        None => {}
+    }
+    return roots;
+}
+
+fn cu_is_object(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn cu_object_fields(v: &JsonT) -> Vec<JsonTField> {
+    return match v {
+        JsonT::JObject(fields) => { fields },
+        _ => { Vec::new() }
+    };
+}
+
+fn cu_is_empty_object(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JObject(fields) => { len(fields) == 0 },
+        _ => { false }
+    };
+}
+
+fn cu_is_string(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JString(_) => { true },
+        _ => { false }
+    };
+}
+
+fn cu_small_model_is_string(parsed: &JsonT) -> bool {
+    return match cu_lookup(cu_s("small_model"), parsed) {
+        Some(v) => { cu_is_string(&v) },
+        None => { false }
+    };
+}
+
+fn cu_has_legacy_agent_model(parsed: &JsonT, id: Str) -> bool {
+    if str_equal(id, cu_s("title")) && cu_small_model_is_string(parsed) {
+        return true;
+    };
+    let roots: Vec<Str> = cu_legacy_agent_roots(parsed, id);
+    let i: i64 = 0;
+    while i < len(roots) {
+        let root_v: JsonT = cu_lookup_or_null(roots[i], parsed);
+        match cu_own_record(&root_v, id) {
+            Some(entry) => {
+                if cu_has_own(&entry, cu_s("model")) { return true; };
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cu_prune_empty_object_path(text: Str, root_key: Str, child_key: Str) -> Result<Str, Str> {
+    let parsed: CuParsed = cu_parse(text);
+    if !parsed.ok { return Ok(text); };
+    if !cu_is_object(&parsed.value) { return Ok(text); };
+    let result: Result<Str, Str> = Ok(text);
+    match cu_lookup(root_key, &parsed.value) {
+        Some(root) => {
+            if !cu_is_object(&root) { return Ok(text); };
+            let root_fields: Vec<JsonTField> = cu_object_fields(&root);
+            let empty_child: bool = false;
+            match cu_lookup(child_key, &root) {
+                Some(child) => { empty_child = cu_is_empty_object(&child); },
+                None => {}
+            }
+            let without_child: Str = text;
+            if empty_child {
+                match cu_edit(text, cu_path2_str(root_key, child_key), false, JsonT::JNull) {
+                    Ok(v) => { without_child = v; },
+                    Err(e) => { return Err(e); }
+                }
+            };
+            let remaining: i64 = 0;
+            let i: i64 = 0;
+            while i < len(root_fields) {
+                if !str_equal(root_fields[i].key, child_key) || !empty_child {
+                    remaining = remaining + 1;
+                };
+                i = i + 1;
+            }
+            if remaining == 0 {
+                result = cu_edit(without_child, cu_path1_str(root_key), false, JsonT::JNull);
+            } else {
+                result = Ok(without_child);
+            };
+        },
+        None => {}
+    }
+    return result;
+}
+
+fn cu_path1_str(a: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a);
+    return p;
+}
+
+fn cu_path2_str(a: Str, b: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a);
+    p.push(b);
+    return p;
+}
+
+fn cu_apply_agent_model_patch(text: Str, id: Str, has_model: bool, model: Str) -> Result<Str, Str> {
+    let parsed: CuParsed = cu_parse(text);
+    let is_object: bool = parsed.ok && cu_is_object(&parsed.value);
+    if !is_object {
+        if has_model {
+            return cu_edit(text, cu_path3(cu_s("agents"), id, "model"), true, JsonT::JString(model));
+        };
+        return Ok(text);
+    };
+    let agents_v: JsonT = cu_lookup_or_null(cu_s("agents"), &parsed.value);
+    let has_native: bool = false;
+    let native_entry: JsonT = JsonT::JNull;
+    match cu_own_record(&agents_v, id) {
+        Some(e) => { has_native = true; native_entry = e; },
+        None => {}
+    }
+    let legacy_roots: Vec<Str> = cu_legacy_agent_roots(&parsed.value, id);
+    if !has_native && len(legacy_roots) > 0 {
+        if has_model {
+            let target: Str = legacy_roots[0];
+            let target_v: JsonT = cu_lookup_or_null(target, &parsed.value);
+            let entry: JsonT = JsonT::JNull;
+            match cu_own_record(&target_v, id) {
+                Some(e) => { entry = e; },
+                None => {}
+            }
+            let split: CuSplit = cu_split_model_variant(model);
+            let legacy_result: Result<Str, Str> = Ok(text);
+            match cu_edit(text, cu_path3(target, id, "model"), true, JsonT::JString(split.base)) {
+                Ok(with_model) => {
+                    if split.has_variant {
+                        legacy_result = cu_edit(with_model, cu_path3(target, id, "variant"), true, JsonT::JString(split.variant));
+                    } else if cu_has_own(&entry, cu_s("variant")) {
+                        legacy_result = cu_edit(with_model, cu_path3(target, id, "variant"), false, JsonT::JNull);
+                    } else {
+                        legacy_result = Ok(with_model);
+                    };
+                },
+                Err(e) => { legacy_result = Err(e); }
+            }
+            return legacy_result;
+        };
+        // model = None: clear model/variant in every legacy root
+        let current: Str = text;
+        let ri: i64 = 0;
+        while ri < len(legacy_roots) {
+            let root: Str = legacy_roots[ri];
+            let root_v: JsonT = cu_lookup_or_null(root, &parsed.value);
+            let has_entry: bool = false;
+            let entry: JsonT = JsonT::JNull;
+            match cu_own_record(&root_v, id) {
+                Some(e) => { has_entry = true; entry = e; },
+                None => {}
+            }
+            if has_entry && cu_has_own(&entry, cu_s("model")) {
+                match cu_edit(current, cu_path3(root, id, "model"), false, JsonT::JNull) {
+                    Ok(v) => { current = v; },
+                    Err(e) => { return Err(e); }
+                }
+            };
+            if has_entry && cu_has_own(&entry, cu_s("variant")) {
+                match cu_edit(current, cu_path3(root, id, "variant"), false, JsonT::JNull) {
+                    Ok(v) => { current = v; },
+                    Err(e) => { return Err(e); }
+                }
+            };
+            match cu_prune_empty_object_path(current, root, id) {
+                Ok(v) => { current = v; },
+                Err(e) => { return Err(e); }
+            }
+            ri = ri + 1;
+        }
+        if str_equal(id, cu_s("title")) && cu_small_model_is_string(&parsed.value) {
+            return cu_edit(current, cu_path2("agents", cu_s("title")), true, JsonT::JObject(Vec::new()));
+        };
+        return Ok(current);
+    };
+    if has_model {
+        return cu_edit(text, cu_path3(cu_s("agents"), id, "model"), true, JsonT::JString(model));
+    };
+    let without_model: Str = text;
+    if has_native && cu_has_own(&native_entry, cu_s("model")) {
+        match cu_edit(text, cu_path3(cu_s("agents"), id, "model"), false, JsonT::JNull) {
+            Ok(v) => { without_model = v; },
+            Err(e) => { return Err(e); }
+        }
+    };
+    if cu_has_legacy_agent_model(&parsed.value, id) {
+        if has_native { return Ok(without_model); };
+        return cu_edit(without_model, cu_path2("agents", id), true, JsonT::JObject(Vec::new()));
+    };
+    if has_native {
+        return cu_prune_empty_object_path(without_model, cu_s("agents"), id);
+    };
+    return Ok(without_model);
+}
+
+fn cu_experimental_field(patch: &JsonT, current: Str, name: Str) -> Result<Str, Str> {
+    return match cu_lookup(cu_s("experimental"), patch) {
+        Some(exp) => {
+            match exp {
+                JsonT::JObject(_) => {
+                    match cu_lookup(name, &exp) {
+                        Some(v) => {
+                            match v {
+                                JsonT::JNull => {
+                                    cu_edit(current, cu_path2_str(cu_s("experimental"), name), false, JsonT::JNull)
+                                },
+                                _ => {
+                                    cu_edit(current, cu_path2_str(cu_s("experimental"), name), true, v)
+                                }
+                            }
+                        },
+                        None => { Ok(current) }
+                    }
+                },
+                _ => { Ok(current) }
+            }
+        },
+        None => { Ok(current) }
+    };
+}
+
+fn cu_apply_patch(text: Str, patch: &JsonT) -> Result<Str, Str> {
+    let current: Str = text;
+    match cu_lookup(cu_s("shell"), patch) {
+        Some(v) => {
+            match v {
+                JsonT::JNull => {
+                    match cu_edit(current, cu_path1("shell"), false, JsonT::JNull) {
+                        Ok(nv) => { current = nv; },
+                        Err(e) => { return Err(e); }
+                    }
+                },
+                _ => {
+                    match cu_edit(current, cu_path1("shell"), true, v) {
+                        Ok(nv) => { current = nv; },
+                        Err(e) => { return Err(e); }
+                    }
+                }
+            }
+        },
+        None => {}
+    }
+    match cu_lookup(cu_s("agents"), patch) {
+        Some(agents) => {
+            match agents {
+                JsonT::JObject(agent_fields) => {
+                    let i: i64 = 0;
+                    while i < len(agent_fields) {
+                        let id: Str = agent_fields[i].key;
+                        match cu_lookup(cu_s("model"), &agent_fields[i].value) {
+                            Some(mv) => {
+                                match mv {
+                                    JsonT::JNull => {
+                                        match cu_apply_agent_model_patch(current, id, false, str_empty()) {
+                                            Ok(nv) => { current = nv; },
+                                            Err(e) => { return Err(e); }
+                                        }
+                                    },
+                                    JsonT::JString(model) => {
+                                        match cu_apply_agent_model_patch(current, id, true, model) {
+                                            Ok(nv) => { current = nv; },
+                                            Err(e) => { return Err(e); }
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            },
+                            None => {}
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    match cu_experimental_field(patch, current, cu_s("mcp_apps")) {
+        Ok(nv) => { current = nv; },
+        Err(e) => { return Err(e); }
+    }
+    return cu_experimental_field(patch, current, cu_s("env_secrets"));
+}
+
+// ---- update over injected filesystem facts (GAPS.md G65) ----
+
+// kind is the stat view: 1 = S_REG, 2 = S_DIR, 3 = other.
+// read_err: 0 = readable, 1 = EACCES arm (Ok None),
+// 2 = Error(read_msg). write_msg is unused: write outcomes
+// are computed from the ancestor walk, as mkdir_p + open do.
+struct CuFileEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    read_err: i64,
+    read_msg: Str,
+}
+
+struct CuFsFacts {
+    entries: Vec<CuFileEntry>,
+    config_dir: Str,
+}
+
+fn cu_fs_index(facts: &CuFsFacts, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(facts.entries) {
+        if str_equal(facts.entries[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cu_is_file(facts: &CuFsFacts, path: Str) -> bool {
+    let idx: i64 = cu_fs_index(facts, path);
+    if idx < 0 { return false; };
+    return facts.entries[idx].kind == 1;
+}
+
+struct CuRead {
+    ok: bool,
+    has_text: bool,
+    text: Str,
+    error: Str,
+}
+
+fn cu_read_safe(facts: &CuFsFacts, path: Str) -> CuRead {
+    let idx: i64 = cu_fs_index(facts, path);
+    if idx < 0 {
+        // Sys_error with the file absent reads as absent.
+        return CuRead { ok: true, has_text: false, text: str_empty(), error: str_empty() };
+    };
+    let e: CuFileEntry = facts.entries[idx];
+    if e.read_err == 1 {
+        return CuRead { ok: true, has_text: false, text: str_empty(), error: str_empty() };
+    };
+    if e.read_err == 2 {
+        return CuRead { ok: false, has_text: false, text: str_empty(), error: e.read_msg };
+    };
+    return CuRead { ok: true, has_text: true, text: e.content, error: str_empty() };
+}
+
+// Filename.concat
+fn cu_concat(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return str_cat(str_cat(dir, cu_s("/")), name);
+}
+
+// Filename.dirname
+fn cu_filename_dirname(path: Str) -> Str {
+    let n: u64 = path.len;
+    while n > 1 && str_byte(path, n - 1) == 47 { n = n - 1; }
+    let idx: i64 = -1;
+    let i: u64 = 0;
+    while i < n {
+        if str_byte(path, i) == 47 { idx = i as i64; };
+        i = i + 1;
+    }
+    if idx < 0 { return cu_s("."); };
+    if idx == 0 { return cu_s("/"); };
+    return str_sub(path, 0, idx as u64);
+}
+
+fn cu_fs_exists(facts: &CuFsFacts, path: Str) -> bool {
+    if str_equal(path, cu_s("/")) { return true; };
+    return cu_fs_index(facts, path) >= 0;
+}
+
+// mkdir_p's observable effect: missing ancestors are created
+// unless an existing non-directory blocks the chain (its
+// mkdir failure is swallowed, leaving the chain missing).
+// Returns true when dir exists as a directory afterwards.
+fn cu_mkdir_p(facts: &CuFsFacts, dir: Str) -> bool {
+    if dir.len == 0 || str_equal(dir, cu_s("/")) || str_equal(dir, cu_s(".")) {
+        return true;
+    };
+    let idx: i64 = cu_fs_index(facts, dir);
+    if idx >= 0 {
+        return facts.entries[idx].kind == 2;
+    };
+    if !cu_mkdir_p(facts, cu_filename_dirname(dir)) { return false; };
+    facts.entries.push(CuFileEntry {
+        path: dir, kind: 2, content: str_empty(), read_err: 0, read_msg: str_empty(),
+    });
+    return true;
+}
+
+struct CuWrite {
+    ok: bool,
+    error: Str,
+}
+
+fn cu_write_with_dirs(facts: &CuFsFacts, path: Str, content: Str) -> CuWrite {
+    let parent_ok: bool = cu_mkdir_p(facts, cu_filename_dirname(path));
+    let idx: i64 = cu_fs_index(facts, path);
+    if idx >= 0 && facts.entries[idx].kind == 2 {
+        return CuWrite { ok: false, error: str_cat(path, cu_s(": Is a directory")) };
+    };
+    if !parent_ok {
+        return CuWrite { ok: false, error: str_cat(path, cu_s(": Not a directory")) };
+    };
+    if idx >= 0 {
+        facts.entries[idx] = CuFileEntry {
+            path: path, kind: 1, content: content, read_err: 0, read_msg: str_empty(),
+        };
+    } else {
+        facts.entries.push(CuFileEntry {
+            path: path, kind: 1, content: content, read_err: 0, read_msg: str_empty(),
+        });
+    };
+    return CuWrite { ok: true, error: str_empty() };
+}
+
+fn cu_update(facts: &CuFsFacts, has_directory: bool, directory_in: Str, patch: &JsonT) -> Result<Str, Str> {
+    let directory: Str = facts.config_dir;
+    if has_directory { directory = directory_in; };
+    let names: Vec<Str> = cd_names();
+    let filepath: Str = cu_concat(directory, cu_s("opencode.jsonc"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let candidate: Str = cu_concat(directory, names[i]);
+        if cu_is_file(facts, candidate) { filepath = candidate; };
+        i = i + 1;
+    }
+    let read: CuRead = cu_read_safe(facts, filepath);
+    if !read.ok { return Err(read.error); };
+    let text: Str = cu_s("{}\n");
+    if read.has_text { text = read.text; };
+    return match cu_apply_patch(text, patch) {
+        Ok(updated) => {
+            let out: Str = updated;
+            if out.len == 0 || str_byte(out, out.len - 1) != 10 {
+                out = str_cat(out, cu_s("\n"));
+            };
+            let w: CuWrite = cu_write_with_dirs(facts, filepath, out);
+            if !w.ok { Err(w.error) } else { Ok(filepath) }
+        },
+        Err(e) => { Err(e) }
+    };
+}

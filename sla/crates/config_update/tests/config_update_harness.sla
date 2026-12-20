@@ -1,0 +1,151 @@
+// Differential harness for the config_update crate. Mirrors
+// config_update_oracle.ml line for line. update runs over
+// CuFsFacts mirroring the oracle's fixture tree (GAPS.md
+// G65); the default config directory is the injected
+// /fix/xdg/opencode (the oracle's OPENCODE_CONFIG_DIR).
+@import "../src/config_update.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 92 { out = str_cat(out, cu_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, cu_s("\\n")); }
+        else if c == 13 { out = str_cat(out, cu_s("\\r")); }
+        else if c == 9 { out = str_cat(out, cu_s("\\t")); }
+        else { out = str_cat(out, cu_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn show(name: string, r: Result<Str, Str>) {
+    let name2: string = format("{}", name);
+    let l: Str = str_cat(cu_s(name), cu_s("=ERR:"));
+    let payload: Str = str_empty();
+    match r {
+        Ok(text) => {
+            l = str_cat(cu_s(name2), cu_s("=OK:"));
+            payload = text;
+        },
+        Err(message) => {
+            payload = message;
+        }
+    }
+    str_println(str_cat(l, esc(payload)));
+}
+
+fn parse(s: string) -> JsonT {
+    let r: CuParsed = cu_parse(cu_s(s));
+    return r.value;
+}
+
+fn edit1(text: string, path: Vec<Str>, has_value: bool, value: JsonT) -> Result<Str, Str> {
+    return cu_edit(cu_s(text), path, has_value, value);
+}
+
+fn entry(path: string, kind: i64, content: string, read_err: i64, read_msg: string) -> CuFileEntry {
+    return CuFileEntry {
+        path: cu_s(path), kind: kind, content: cu_s(content),
+        read_err: read_err, read_msg: cu_s(read_msg),
+    };
+}
+
+fn read_back(name: string, facts: &CuFsFacts, path: string) {
+    let idx: i64 = cu_fs_index(facts, cu_s(path));
+    let l: Str = str_cat(cu_s(name), cu_s(".file="));
+    if idx >= 0 && facts.entries[idx].kind == 1 {
+        str_println(str_cat(l, esc(facts.entries[idx].content)));
+    } else {
+        str_println(str_cat(l, cu_s("ABSENT")));
+    };
+}
+
+fn main() {
+    show("edit1", edit1("{}", cu_path1("shell"), true, JsonT::JString(cu_s("bash"))));
+    show("edit2", edit1("[]", cu_path2_str(cu_s("a"), cu_s("b")), true, JsonT::JNumber(cu_s("1"))));
+    show("edit3", edit1("[]", cu_path1("a"), false, JsonT::JNull));
+    show("edit4", edit1("{bad", cu_path1("a"), true, JsonT::JNumber(cu_s("1"))));
+    show("edit5", edit1("{\"a\":1}", cu_path1("b"), false, JsonT::JNull));
+    show("edit6", edit1("null", cu_path1("a"), true, JsonT::JNumber(cu_s("1"))));
+    show("edit7", edit1("{\"a\":5}", cu_path2_str(cu_s("a"), cu_s("b")), true, JsonT::JBool(true)));
+    show("edit8", edit1("", cu_path1("shell"), true, JsonT::JString(cu_s("x"))));
+    let bom: Vec<u8> = Vec::new();
+    bom.push(239); bom.push(187); bom.push(191);
+    let bom_text: Str = str_cat(str_from_vec(bom), cu_s("{\"a\":1}"));
+    show("edit9", cu_edit(bom_text, cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit10", edit1("{\"a\":1} x", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit11", edit1("{\"shell\":\"x\",\"shell\":\"y\"}", cu_path1("shell"), true, JsonT::JString(cu_s("z"))));
+    show("edit12", edit1("{\n  // keep me\n  \"a\": 1,\n}", cu_path1("b"), true, JsonT::JString(cu_s("s"))));
+    show("edit13", edit1("{\"a\":1}", cu_path1("a"), false, JsonT::JNull));
+    show("edit14", edit1("{\"a\":{\"b\":2}}", cu_path2_str(cu_s("a"), cu_s("b")), false, JsonT::JNull));
+    show("edit15", edit1("true", cu_path3(cu_s("a"), cu_s("b"), "c"), true, JsonT::JNull));
+    show("edit16", edit1("{\"a\":1", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit17", edit1("{\"a\":01}", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit18", edit1("{\"a\":\"x\\q\"}", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit19", edit1("[1,2", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("edit20", edit1("{\"a\" 1}", cu_path1("b"), true, JsonT::JNumber(cu_s("2"))));
+    show("amp1", cu_apply_agent_model_patch(cu_s("{\"agent\":{\"build\":{\"model\":\"old\",\"variant\":\"v1\"}},\"mode\":{\"build\":{}}}"), cu_s("build"), true, cu_s("new#var2")));
+    show("amp2", cu_apply_agent_model_patch(cu_s("{\"agent\":{\"build\":{\"model\":\"m\",\"variant\":\"v\",\"x\":1}}}"), cu_s("build"), false, str_empty()));
+    show("amp3", cu_apply_agent_model_patch(cu_s("{\"agent\":{\"build\":{\"model\":\"m\"}}}"), cu_s("build"), false, str_empty()));
+    show("amp4", cu_apply_agent_model_patch(cu_s("{\"small_model\":\"sm\",\"agent\":{\"title\":{\"model\":\"m\"}}}"), cu_s("title"), false, str_empty()));
+    show("amp5", cu_apply_agent_model_patch(cu_s("{\"agents\":{\"build\":{\"model\":\"a\"}}}"), cu_s("build"), true, cu_s("b#v")));
+    show("amp6", cu_apply_agent_model_patch(cu_s("{\"small_model\":\"sm\",\"agents\":{\"title\":{\"model\":\"m\"}}}"), cu_s("title"), false, str_empty()));
+    show("amp7", cu_apply_agent_model_patch(cu_s("{\"agents\":{\"build\":{\"model\":\"m\"}}}"), cu_s("build"), false, str_empty()));
+    show("amp8", cu_apply_agent_model_patch(cu_s("{\"small_model\":\"sm\"}"), cu_s("title"), false, str_empty()));
+    show("amp9", cu_apply_agent_model_patch(cu_s("{\"agent\":{\"build\":{\"model\":\"m\",\"variant\":\"v\"}}}"), cu_s("build"), true, cu_s("n#")));
+    show("amp10", cu_apply_agent_model_patch(cu_s("{\"agent\":{\"build\":{\"model\":\"m\",\"variant\":\"v\"}}}"), cu_s("build"), true, cu_s("n")));
+    show("amp11", cu_apply_agent_model_patch(cu_s("[]"), cu_s("build"), true, cu_s("m")));
+    show("amp12", cu_apply_agent_model_patch(cu_s("[]"), cu_s("build"), false, str_empty()));
+    show("amp13", cu_apply_agent_model_patch(cu_s("{\"mode\":{\"build\":{\"model\":\"mm\"}},\"agent\":{\"build\":{\"model\":\"am\",\"variant\":\"av\"}}}"), cu_s("build"), false, str_empty()));
+    show("amp14", cu_apply_agent_model_patch(cu_s("{\"agents\":{\"build\":{\"model\":\"n\"}},\"agent\":{\"build\":{\"model\":\"l\"}}}"), cu_s("build"), false, str_empty()));
+    show("amp15", cu_apply_agent_model_patch(cu_s("{\"agents\":{}}"), cu_s("build"), true, cu_s("m#v")));
+    let ap1p: JsonT = parse("{\"shell\":\"new\",\"agents\":{\"build\":{\"model\":\"m1\"}},\"experimental\":{\"mcp_apps\":true,\"env_secrets\":false}}");
+    show("ap1", cu_apply_patch(cu_s("{\n  // c\n  \"shell\": \"old\",\n  \"keep\": true,\n}"), &ap1p));
+    let ap2p: JsonT = parse("{\"shell\":null,\"experimental\":{\"env_secrets\":null}}");
+    show("ap2", cu_apply_patch(cu_s("{\"shell\":\"x\",\"experimental\":{\"env_secrets\":true}}"), &ap2p));
+    let ap3p: JsonT = parse("{\"agents\":{\"build\":{\"model\":42}}}");
+    show("ap3", cu_apply_patch(cu_s("{}"), &ap3p));
+    let ap4p: JsonT = parse("{\"shell\":\"x\"}");
+    show("ap4", cu_apply_patch(cu_s("{oops"), &ap4p));
+    let ap5p: JsonT = parse("{\"unknown\":1,\"agents\":\"no\"}");
+    show("ap5", cu_apply_patch(cu_s("{}"), &ap5p));
+    let ap6p: JsonT = parse("{\"agents\":{\"a\":{\"model\":null},\"b\":{\"model\":\"3\"}}}");
+    show("ap6", cu_apply_patch(cu_s("{\"agents\":{\"a\":{\"model\":\"1\"},\"b\":{\"model\":\"2\"}}}"), &ap6p));
+    let ap7p: JsonT = parse("{\"experimental\":{\"mcp_apps\":{\"x\":[1,2]}}}");
+    show("ap7", cu_apply_patch(cu_s("{}"), &ap7p));
+    // update over facts
+    let es: Vec<CuFileEntry> = Vec::new();
+    es.push(entry("/fix/cfg1", 2, "", 0, ""));
+    es.push(entry("/fix/cfg2", 2, "", 0, ""));
+    es.push(entry("/fix/cfg2/opencode.json", 1, "{\"shell\":\"a\"}", 0, ""));
+    es.push(entry("/fix/cfg2/opencode.jsonc", 1, "{\"shell\":\"b\"}", 0, ""));
+    es.push(entry("/fix/cfg3", 2, "", 0, ""));
+    es.push(entry("/fix/cfg3/opencode.json", 1, "{\"shell\":\"a\"}", 0, ""));
+    es.push(entry("/fix/cfg4", 2, "", 0, ""));
+    es.push(entry("/fix/cfg4/opencode.jsonc", 2, "", 2, "Invalid argument"));
+    es.push(entry("/fix/cfg5file", 1, "x", 0, ""));
+    es.push(entry("/fix/cfg8", 2, "", 0, ""));
+    es.push(entry("/fix/cfg8/opencode.jsonc", 1, "{bad", 0, ""));
+    let facts: CuFsFacts = CuFsFacts { entries: es, config_dir: cu_s("/fix/xdg/opencode") };
+    let u1p: JsonT = parse("{\"shell\":\"zsh\"}");
+    show("u1", cu_update(&facts, true, cu_s("/fix/cfg1"), &u1p));
+    read_back("u1", &facts, "/fix/cfg1/opencode.jsonc");
+    let u7p: JsonT = parse("{\"agents\":{\"build\":{\"model\":\"m\"}}}");
+    show("u7", cu_update(&facts, true, cu_s("/fix/cfg1"), &u7p));
+    read_back("u7", &facts, "/fix/cfg1/opencode.jsonc");
+    let u2p: JsonT = parse("{\"shell\":\"c\"}");
+    show("u2", cu_update(&facts, true, cu_s("/fix/cfg2"), &u2p));
+    read_back("u2", &facts, "/fix/cfg2/opencode.jsonc");
+    read_back("u2j", &facts, "/fix/cfg2/opencode.json");
+    show("u3", cu_update(&facts, true, cu_s("/fix/cfg3"), &u2p));
+    read_back("u3", &facts, "/fix/cfg3/opencode.json");
+    show("u4", cu_update(&facts, true, cu_s("/fix/cfg4"), &u2p));
+    show("u5", cu_update(&facts, true, cu_s("/fix/cfg5file"), &u2p));
+    let u6p: JsonT = parse("{\"shell\":\"d\"}");
+    show("u6", cu_update(&facts, false, str_empty(), &u6p));
+    read_back("u6", &facts, "/fix/xdg/opencode/opencode.jsonc");
+    show("u8", cu_update(&facts, true, cu_s("/fix/cfg8"), &u2p));
+    read_back("u8", &facts, "/fix/cfg8/opencode.jsonc");
+}

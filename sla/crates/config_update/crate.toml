@@ -1,0 +1,4 @@
+name = "config_update"
+deps = ["str_util", "json", "jsonc_edit", "config_discovery"]
+entry = "src/config_update.sla"
+oracle = "lib/config_update.ml"
