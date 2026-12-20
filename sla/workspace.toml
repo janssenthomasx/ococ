@@ -234,5 +234,4 @@ members = [
   "snapshot",
   "stats_debug",
   "media_limit",
-  "provider_google_inter",
 ]
