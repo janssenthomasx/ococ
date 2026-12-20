@@ -378,27 +378,30 @@ fn cd_project_from(project_enabled: bool,
 
 fn cd_claude_from(global_enabled: bool, claude_enabled: bool,
     global_claude: Str, visible: Vec<Str>) -> Vec<Str> {
-    let claude: Vec<Str> = Vec::new();
-    if claude_enabled {
-        let all: Vec<Str> = Vec::new();
-        if global_enabled { all.push(global_claude); };
-        let kept: Vec<Str> = Vec::new();
-        let xi: i64 = 0;
-        while xi < len(visible) {
-            if str_equal(cd_basename(visible[xi]), str_from_string(".claude")) {
-                kept.push(visible[xi]);
-            };
-            xi = xi + 1;
-        }
-        let rev: Vec<Str> = cd_rev_strs(kept);
-        let yi: i64 = 0;
-        while yi < len(rev) {
-            all.push(rev[yi]);
-            yi = yi + 1;
-        }
-        claude = cd_dedup(all);
+    // Early-return shape (mirrors cd_agents_from): the
+    // assign-inside-if variant returns an empty list in native
+    // object mode when the kept list is empty.
+    if !claude_enabled {
+        let empty: Vec<Str> = Vec::new();
+        return empty;
     };
-    return claude;
+    let all: Vec<Str> = Vec::new();
+    if global_enabled { all.push(global_claude); };
+    let kept: Vec<Str> = Vec::new();
+    let xi: i64 = 0;
+    while xi < len(visible) {
+        if str_equal(cd_basename(visible[xi]), str_from_string(".claude")) {
+            kept.push(visible[xi]);
+        };
+        xi = xi + 1;
+    }
+    let rev: Vec<Str> = cd_rev_strs(kept);
+    let yi: i64 = 0;
+    while yi < len(rev) {
+        all.push(rev[yi]);
+        yi = yi + 1;
+    }
+    return cd_dedup(all);
 }
 
 fn cd_agents_from(global_enabled: bool, global_agents: Str,

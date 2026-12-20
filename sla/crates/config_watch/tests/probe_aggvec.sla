@@ -1,0 +1,95 @@
+@import "../src/config_watch.sla"
+
+struct Agg {
+    names: Vec<Str>,
+}
+
+fn sort_strs(list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    let n: i64 = len(out);
+    let a: i64 = 1;
+    while a < n {
+        let key: Str = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while shifting {
+            if b < 0 {
+                shifting = false;
+            } else {
+                if cw_str_compare(key, out[b]) < 0 {
+                    out[b + 1] = out[b];
+                    b = b - 1;
+                } else {
+                    shifting = false;
+                };
+            };
+        }
+        out[b + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn show(label: Str, list: Vec<Str>) -> void {
+    let out: Str = str_cat(label, str_from_string("=["));
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 {
+            out = str_cat(out, str_from_string(";"));
+        };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    out = str_cat(out, str_from_string("]"));
+    str_print(out);
+    println("");
+}
+
+fn main() -> void {
+    let parents: Vec<Agg> = Vec::new();
+    let names: Vec<Str> = Vec::new();
+    names.push(str_from_string(".opencode"));
+    parents.push(Agg { names: names });
+    let entry: Agg = parents[0];
+    entry.names.push(str_from_string("opencode.json"));
+    parents[0] = entry;
+    let entry2: Agg = parents[0];
+    entry2.names.push(str_from_string(".agents"));
+    parents[0] = entry2;
+    let entry3: Agg = parents[0];
+    entry3.names.push(str_from_string(".claude"));
+    parents[0] = entry3;
+    let agg0: Agg = parents[0];
+    show(str_from_string("raw"), agg0.names);
+    let agg1: Agg = parents[0];
+    show(str_from_string("sorted"), sort_strs(agg1.names));
+    let solo: Vec<Str> = Vec::new();
+    solo.push(str_from_string("opencode"));
+    show(str_from_string("solo"), sort_strs(solo));
+    probe2();
+    probe3();
+}
+
+fn probe2() -> void {
+    let list: Vec<Str> = Vec::new();
+    list.push(str_cat(str_from_string(".open"), str_from_string("code")));
+    list.push(str_cat(str_from_string("opencode"), str_from_string(".json")));
+    list.push(str_cat(str_from_string(".ag"), str_from_string("ents")));
+    list.push(str_cat(str_from_string(".cla"), str_from_string("ude")));
+    show(str_from_string("cw-sort"), cw_sort_strs(list));
+}
+
+fn probe3() -> void {
+    let vis: Vec<Str> = Vec::new();
+    show(str_from_string("claude1"), cd_claude_from(true, true, str_from_string("/h/.claude"), vis));
+    let vis2: Vec<Str> = Vec::new();
+    show(str_from_string("agents1"), cd_agents_from(true, str_from_string("/h/.agents"), vis2));
+    let vis3: Vec<Str> = Vec::new();
+    vis3.push(str_from_string("/x/.claude"));
+    show(str_from_string("claude2"), cd_claude_from(true, true, str_from_string("/h/.claude"), vis3));
+}
