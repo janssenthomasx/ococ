@@ -1,0 +1,2616 @@
+// Identity -- SLA port of lib/identity.ml (OIDC + command
+// identity sign-in: config decoding, header placeholders,
+// credential ownership, JWT claims, discovery, token
+// exchange/refresh, the loopback authorize state machine,
+// command tokens, and the token service).
+//
+// Representation mappings (behavior identical):
+//   - Credential.value -> CrValue (credential crate);
+//     Json.t -> JsonT (json crate); Json.as_int -> fe_as_int,
+//     Json.as_float -> fe_parse_f64_bits bits.
+//   - The Mcp_remote pure surface identity calls (parse_url,
+//     metadata URLs/decode/issuer validation, form_encode,
+//     token client auth, authorization_url,
+//     prepare_authorization_url, parse_oauth_error, SHA-256
+//     PKCE) is mirrored locally as idm_* (TODO(G250)).
+//   - The Oauth_exec host face (transport, clock, loopback
+//     listener/poll/respond, state/verifier entropy) is an
+//     injected script on IdEnv; its pure helpers
+//     (base64url_decode, query_params, pasted) are mirrored
+//     as idx_* (TODO(G251)). Callback pages come from the
+//     oauth_page crate.
+//   - run_command's fork/exec/pipe/timeout host is scripted
+//     outcomes keyed by argv (TODO(G252)); the differential
+//     oracle runs the real commands.
+//   - The authorize pending (poll/submit/cancel closures)
+//     becomes IdAuthState driven by id_auth_poll /
+//     id_auth_submit / id_auth_cancel; create_service's
+//     closures become IdService + id_service_* functions
+//     over IdEnv's credential rows and save script.
+//   - int_of_float overflow is unspecified in OCaml; the
+//     differential covers in-range values (TODO(G254)).
+@import "../../credential/src/credential.sla"
+@import "../../oauth_page/src/oauth_page.sla"
+
+fn id_s(s: string) -> Str { return str_from_string(s); }
+fn id_len(s: Str) -> i64 { return s.len as i64; }
+fn id_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn id_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start as u64, n as u64); }
+fn id_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn id_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn id_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn id_cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return str_cat(str_cat(str_cat(a, b), c), d); }
+fn id_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str { return str_cat(str_cat(str_cat(str_cat(a, b), c), d), e); }
+
+fn id_i64_str(v: i64) -> Str {
+    if v == 0 { return id_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn id_index_from(s: Str, from: i64, byte: i64) -> i64 {
+    let n: i64 = id_len(s);
+    let i: i64 = from;
+    while i < n {
+        if id_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn id_index(s: Str, byte: i64) -> i64 { return id_index_from(s, 0, byte); }
+
+fn id_rindex(s: Str, byte: i64) -> i64 {
+    let i: i64 = id_len(s) - 1;
+    while i >= 0 {
+        if id_byte(s, i) == byte { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn id_contains_sub(haystack: Str, needle: Str) -> bool {
+    let ln: i64 = id_len(needle);
+    let lh: i64 = id_len(haystack);
+    if ln == 0 { return true; };
+    let i: i64 = 0;
+    while i + ln <= lh {
+        if id_eq(id_sub(haystack, i, ln), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn id_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < id_len(s) {
+        let c: i64 = id_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn id_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn id_trim(s: Str) -> Str {
+    let n: i64 = id_len(s);
+    let lo: i64 = 0;
+    while lo < n && id_is_trim_byte(id_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = n;
+    while hi > lo && id_is_trim_byte(id_byte(s, hi - 1)) { hi = hi - 1; }
+    return id_sub(s, lo, hi - lo);
+}
+
+fn id_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = id_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if id_byte(s, i) == byte {
+            out.push(id_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(id_sub(s, start, n - start));
+    return out;
+}
+
+// int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores after the first digit; overflow beyond OCaml's
+// 63-bit int range is None.
+struct IdIntRes { ok: bool, value: i64 }
+
+fn id_digit_val(b: i64, radix: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if radix == 16 && b >= 97 && b <= 102 { return b - 87; };
+    if radix == 16 && b >= 65 && b <= 70 { return b - 55; };
+    return 0 - 1;
+}
+
+fn id_int_of_string_opt(s: Str) -> IdIntRes {
+    let n: i64 = id_len(s);
+    if n == 0 { return IdIntRes { ok: false, value: 0 }; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if id_byte(s, 0) == 45 { neg = true; i = 1; }
+    else if id_byte(s, 0) == 43 { i = 1; };
+    if i >= n { return IdIntRes { ok: false, value: 0 }; };
+    let radix: i64 = 10;
+    if i + 1 < n && id_byte(s, i) == 48 {
+        let c: i64 = id_byte(s, i + 1);
+        if c == 120 || c == 88 { radix = 16; i = i + 2; }
+        else if c == 111 || c == 79 { radix = 8; i = i + 2; }
+        else if c == 98 || c == 66 { radix = 2; i = i + 2; };
+    };
+    if i >= n { return IdIntRes { ok: false, value: 0 }; };
+    if id_digit_val(id_byte(s, i), radix) < 0 { return IdIntRes { ok: false, value: 0 }; };
+    let limit: i64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: i64 = 0;
+    let overflow: bool = false;
+    while i < n {
+        let b: i64 = id_byte(s, i);
+        if b == 95 { i = i + 1; }
+        else {
+            let d: i64 = id_digit_val(b, radix);
+            if d < 0 || d >= radix { return IdIntRes { ok: false, value: 0 }; };
+            if acc > (limit - d) / radix { overflow = true; }
+            else { acc = acc * radix + d; };
+            i = i + 1;
+        };
+    }
+    if overflow { return IdIntRes { ok: false, value: 0 }; };
+    if neg { return IdIntRes { ok: true, value: 0 - acc }; };
+    return IdIntRes { ok: true, value: acc };
+}
+
+// int_of_string with OCaml's raise modelled as ok=false.
+fn id_int_of_string(s: Str) -> IdIntRes {
+    return id_int_of_string_opt(s);
+}
+
+struct IdPair { k: Str, v: Str }
+
+fn id_pair(k: Str, v: Str) -> IdPair { return IdPair { k: k, v: v }; }
+
+fn id_assoc(pairs: &Vec<IdPair>, key: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) && !done {
+        if id_eq(pairs[i].k, key) { found = Some(pairs[i].v); done = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn id_mem_str(items: &Vec<Str>, x: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if id_eq(items[i], x) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- Json helpers over JsonT ---
+
+fn id_string_field(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    let v: Option<JsonT> = json_find_in_fields(key, fields);
+    return match v {
+        Some(j) => { json_as_string(&j) },
+        None => { None }
+    };
+}
+
+fn id_as_float_bits(v: &JsonT) -> Option<u64> {
+    return match v {
+        JsonT::JNumber(raw) => { fe_parse_f64_bits(raw) },
+        _ => { None }
+    };
+}
+
+fn id_float_is_finite_bits(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    return exp != 2047;
+}
+
+// int_of_float (exp *. 1000.): f64 multiply then truncate.
+fn id_ms_of_seconds_bits(bits: u64) -> i64 {
+    let f: f64 = f64_from_bits(bits);
+    return (f * 1000.0) as i64;
+}
+
+// --- base64 / SHA-256 (Oauth_exec.base64url_decode,
+// Mcp_remote.base64url/base64_encode/sha256 mirrors) ---
+
+fn id_b64url_value(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; };
+    if c >= 97 && c <= 122 { return c - 97 + 26; };
+    if c >= 48 && c <= 57 { return c - 48 + 52; };
+    if c == 45 || c == 43 { return 62; };
+    if c == 95 || c == 47 { return 63; };
+    return 0 - 1;
+}
+
+fn id_base64url_decode(s: Str) -> Str {
+    let out: Str = str_empty();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    let i: i64 = 0;
+    while i < id_len(s) {
+        let v: i64 = id_b64url_value(id_byte(s, i));
+        if v >= 0 {
+            acc = ((acc << 6) | v) & 16777215;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                let byte: i64 = (acc >> bits) & 255;
+                let one: Vec<u8> = Vec::new();
+                one.push(byte as u8);
+                out = str_cat(out, str_from_vec(one));
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn id_b64_encode(s: Str, url_alphabet: bool, padded: bool) -> Str {
+    let alphabet: Str = id_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    if url_alphabet {
+        alphabet = id_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    };
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = id_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = id_byte(s, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = id_byte(s, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = id_byte(s, i + 2); };
+        out.push(id_byte(alphabet, a >> 2) as u8);
+        out.push(id_byte(alphabet, ((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n {
+            out.push(id_byte(alphabet, ((b & 15) << 2) | (c >> 6)) as u8);
+        } else if padded { out.push(61 as u8); };
+        if i + 2 < n {
+            out.push(id_byte(alphabet, c & 63) as u8);
+        } else if padded { out.push(61 as u8); };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn id_sha256_k_lo(i: i64) -> i64 {
+    let ks: Vec<i64> = Vec::new();
+    ks.push(1116352408); ks.push(1899447441); ks.push(3049323471); ks.push(3921009573);
+    ks.push(961987163); ks.push(1508970993); ks.push(2453635748); ks.push(2870763221);
+    ks.push(3624381080); ks.push(310598401); ks.push(607225278); ks.push(1426881987);
+    ks.push(1925078388); ks.push(2162078206); ks.push(2614888103); ks.push(3248222580);
+    ks.push(3835390401); ks.push(4022224774); ks.push(264347078); ks.push(604807628);
+    ks.push(770255983); ks.push(1249150122); ks.push(1555081692); ks.push(1996064986);
+    ks.push(2554220882); ks.push(2821834349); ks.push(2952996808); ks.push(3210313671);
+    ks.push(3336571891); ks.push(3584528711); ks.push(113926993); ks.push(338241895);
+    return ks[i];
+}
+
+fn id_sha256_k_hi(i: i64) -> i64 {
+    let ks: Vec<i64> = Vec::new();
+    ks.push(666307205); ks.push(773529912); ks.push(1294757372); ks.push(1396182291);
+    ks.push(1695183700); ks.push(1986661051); ks.push(2177026350); ks.push(2456956037);
+    ks.push(2730485921); ks.push(2820302411); ks.push(3259730800); ks.push(3345764771);
+    ks.push(3516065817); ks.push(3600352804); ks.push(4094571909); ks.push(275423344);
+    ks.push(430227734); ks.push(506948616); ks.push(659060556); ks.push(883997877);
+    ks.push(958139571); ks.push(1322822218); ks.push(1537002063); ks.push(1747873779);
+    ks.push(1955562222); ks.push(2024104815); ks.push(2227730452); ks.push(2361852424);
+    ks.push(2428436474); ks.push(2756734187); ks.push(3204031479); ks.push(3329325298);
+    return ks[i];
+}
+
+fn id_sha256_k(i: i64) -> i64 {
+    if i < 32 { return id_sha256_k_lo(i); };
+    return id_sha256_k_hi(i - 32);
+}
+
+fn id_rotr(x: i64, n: i64) -> i64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+fn id_sha256(text: Str) -> Str {
+    let h: Vec<i64> = Vec::new();
+    h.push(1779033703); h.push(3144134277); h.push(1013904242); h.push(2773480762);
+    h.push(1359893119); h.push(2600822924); h.push(528734635); h.push(1541459225);
+    let n: i64 = id_len(text);
+    let padded_len: i64 = ((n + 9 + 63) / 64) * 64;
+    let msg: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < padded_len { msg.push(0 as u8); i = i + 1; }
+    i = 0;
+    while i < n { msg[i] = id_byte(text, i) as u8; i = i + 1; }
+    msg[n] = 128 as u8;
+    let bits_len: i64 = n * 8;
+    let j: i64 = 0;
+    while j < 8 {
+        msg[padded_len - 1 - j] = ((bits_len >> (8 * j)) & 255) as u8;
+        j = j + 1;
+    }
+    let w: Vec<i64> = Vec::new();
+    let wi: i64 = 0;
+    while wi < 64 { w.push(0); wi = wi + 1; }
+    let block: i64 = 0;
+    while block < padded_len / 64 {
+        let t: i64 = 0;
+        while t < 16 {
+            let o: i64 = block * 64 + t * 4;
+            w[t] = ((msg[o] as i64) << 24) | ((msg[o + 1] as i64) << 16)
+                | ((msg[o + 2] as i64) << 8) | (msg[o + 3] as i64);
+            t = t + 1;
+        }
+        while t < 64 {
+            let x: i64 = w[t - 15];
+            let s0: i64 = id_rotr(x, 7) ^ id_rotr(x, 18) ^ (x >> 3);
+            let y: i64 = w[t - 2];
+            let s1: i64 = id_rotr(y, 17) ^ id_rotr(y, 19) ^ (y >> 10);
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & 4294967295;
+            t = t + 1;
+        }
+        let a: i64 = h[0]; let b: i64 = h[1]; let c: i64 = h[2]; let d: i64 = h[3];
+        let e: i64 = h[4]; let f: i64 = h[5]; let g: i64 = h[6]; let hh: i64 = h[7];
+        t = 0;
+        while t < 64 {
+            let s1: i64 = id_rotr(e, 6) ^ id_rotr(e, 11) ^ id_rotr(e, 25);
+            let ch: i64 = (e & f) ^ (((0 - e - 1) & 4294967295) & g);
+            let temp1: i64 = (hh + s1 + ch + id_sha256_k(t) + w[t]) & 4294967295;
+            let s0: i64 = id_rotr(a, 2) ^ id_rotr(a, 13) ^ id_rotr(a, 22);
+            let maj: i64 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: i64 = (s0 + maj) & 4294967295;
+            hh = g; g = f; f = e;
+            e = (d + temp1) & 4294967295;
+            d = c; c = b; b = a;
+            a = (temp1 + temp2) & 4294967295;
+            t = t + 1;
+        }
+        h[0] = (h[0] + a) & 4294967295;
+        h[1] = (h[1] + b) & 4294967295;
+        h[2] = (h[2] + c) & 4294967295;
+        h[3] = (h[3] + d) & 4294967295;
+        h[4] = (h[4] + e) & 4294967295;
+        h[5] = (h[5] + f) & 4294967295;
+        h[6] = (h[6] + g) & 4294967295;
+        h[7] = (h[7] + hh) & 4294967295;
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let hi: i64 = 0;
+    while hi < 8 {
+        let v: i64 = h[hi];
+        out.push(((v >> 24) & 255) as u8);
+        out.push(((v >> 16) & 255) as u8);
+        out.push(((v >> 8) & 255) as u8);
+        out.push((v & 255) as u8);
+        hi = hi + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn id_code_challenge(verifier: Str) -> Str {
+    return id_b64_encode(id_sha256(verifier), true, false);
+}
+
+// --- Mcp_remote pure mirrors (TODO(G250)) ---
+
+struct IdUrlParts {
+    ok: bool,
+    scheme: Str,
+    authority: Str,
+    path: Str,
+    has_query: bool,
+    query: Str,
+}
+
+fn idm_parse_url(url: Str) -> IdUrlParts {
+    let bad: IdUrlParts = IdUrlParts { ok: false, scheme: str_empty(), authority: str_empty(), path: str_empty(), has_query: false, query: str_empty() };
+    let colon: i64 = id_index(url, 58);
+    if colon < 0 { return bad; };
+    let scheme: Str = id_sub(url, 0, colon);
+    let rest: Str = id_sub(url, colon + 1, id_len(url) - colon - 1);
+    if id_len(rest) < 2 || !id_eq(id_sub(rest, 0, 2), id_s("//")) { return bad; };
+    rest = id_sub(rest, 2, id_len(rest) - 2);
+    let ae: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        if ae >= id_len(rest) { scanning = false; }
+        else {
+            let c: i64 = id_byte(rest, ae);
+            if c == 47 || c == 63 || c == 35 { scanning = false; }
+            else { ae = ae + 1; };
+        };
+    }
+    let authority: Str = id_sub(rest, 0, ae);
+    let tail: Str = id_sub(rest, ae, id_len(rest) - ae);
+    let hash: i64 = id_index(tail, 35);
+    if hash >= 0 { tail = id_sub(tail, 0, hash); };
+    let q: i64 = id_index(tail, 63);
+    if q >= 0 {
+        return IdUrlParts { ok: true, scheme: scheme, authority: authority, path: id_sub(tail, 0, q), has_query: true, query: id_sub(tail, q + 1, id_len(tail) - q - 1) };
+    };
+    return IdUrlParts { ok: true, scheme: scheme, authority: authority, path: tail, has_query: false, query: str_empty() };
+}
+
+fn idm_origin(parts: &IdUrlParts) -> Str {
+    return id_cat3(parts.scheme, id_s("://"), parts.authority);
+}
+
+fn idm_strip_one_slash(text: Str) -> Str {
+    let n: i64 = id_len(text);
+    if n > 0 && id_byte(text, n - 1) == 47 { return id_sub(text, 0, n - 1); };
+    return text;
+}
+
+fn idm_metadata_urls(issuer: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let parts: IdUrlParts = idm_parse_url(issuer);
+    if !parts.ok { return out; };
+    let path: Str = parts.path;
+    if id_eq(path, id_s("/")) { path = str_empty(); }
+    else { path = idm_strip_one_slash(path); };
+    let origin: Str = idm_origin(&parts);
+    out.push(id_cat3(origin, id_s("/.well-known/oauth-authorization-server"), path));
+    out.push(id_cat3(origin, id_s("/.well-known/openid-configuration"), path));
+    out.push(id_cat(idm_strip_one_slash(issuer), id_s("/.well-known/openid-configuration")));
+    return out;
+}
+
+fn idm_url_encode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < id_len(text) {
+        let c: i64 = id_byte(text, i);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 45 || c == 95 || c == 46 || c == 126 {
+            out.push(c as u8);
+        } else {
+            out.push(37 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 55 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 55 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn idm_form_encode(fields: &Vec<IdPair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, id_s("&")); };
+        out = str_cat(out, id_cat3(idm_url_encode(fields[i].k), id_s("="), idm_url_encode(fields[i].v)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn idm_query_params(url: Str) -> Vec<IdPair> {
+    let out: Vec<IdPair> = Vec::new();
+    let parts: IdUrlParts = idm_parse_url(url);
+    if !parts.ok || !parts.has_query { return out; };
+    let pairs: Vec<Str> = id_split_char(parts.query, 38);
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let pair: Str = pairs[i];
+        let eq: i64 = id_index(pair, 61);
+        if eq >= 0 {
+            out.push(id_pair(id_sub(pair, 0, eq), id_sub(pair, eq + 1, id_len(pair) - eq - 1)));
+        } else {
+            out.push(id_pair(pair, str_empty()));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct IdMetadata {
+    has_issuer: bool,
+    issuer: Str,
+    has_auth_ep: bool,
+    auth_ep: Str,
+    has_token_ep: bool,
+    token_ep: Str,
+    has_reg_ep: bool,
+    reg_ep: Str,
+    scopes: Vec<Str>,
+    cimd: bool,
+    auth_methods: Vec<Str>,
+}
+
+fn idm_blank_metadata() -> IdMetadata {
+    return IdMetadata { has_issuer: false, issuer: str_empty(), has_auth_ep: false, auth_ep: str_empty(), has_token_ep: false, token_ep: str_empty(), has_reg_ep: false, reg_ep: str_empty(), scopes: Vec::new(), cimd: false, auth_methods: Vec::new() };
+}
+
+fn idm_string_list_field(fields: &Vec<JsonTField>, key: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let v: Option<JsonT> = json_find_in_fields(key, fields);
+    match v {
+        Some(j) => {
+            match j {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match items[i] {
+                            JsonT::JString(t) => { out.push(t); },
+                            _ => { }
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    return out;
+}
+
+struct IdMetadataOpt { ok: bool, metadata: IdMetadata }
+
+fn idm_decode_metadata(j: &JsonT) -> IdMetadataOpt {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let m: IdMetadata = idm_blank_metadata();
+            let issuer: Option<Str> = id_string_field(&fs, id_s("issuer"));
+            match issuer { Some(t) => { m.has_issuer = true; m.issuer = t; }, None => { } };
+            let aep: Option<Str> = id_string_field(&fs, id_s("authorization_endpoint"));
+            match aep { Some(t) => { m.has_auth_ep = true; m.auth_ep = t; }, None => { } };
+            let tep: Option<Str> = id_string_field(&fs, id_s("token_endpoint"));
+            match tep { Some(t) => { m.has_token_ep = true; m.token_ep = t; }, None => { } };
+            let rep: Option<Str> = id_string_field(&fs, id_s("registration_endpoint"));
+            match rep { Some(t) => { m.has_reg_ep = true; m.reg_ep = t; }, None => { } };
+            m.scopes = idm_string_list_field(&fs, id_s("scopes_supported"));
+            let cimd_v: Option<JsonT> = json_find_in_fields(id_s("client_id_metadata_document_supported"), &fs);
+            match cimd_v {
+                Some(cv) => {
+                    match cv {
+                        JsonT::JBool(flag) => { m.cimd = flag; },
+                        _ => { }
+                    };
+                },
+                None => { }
+            };
+            m.auth_methods = idm_string_list_field(&fs, id_s("token_endpoint_auth_methods_supported"));
+            IdMetadataOpt { ok: true, metadata: m }
+        },
+        _ => { IdMetadataOpt { ok: false, metadata: idm_blank_metadata() } }
+    };
+}
+
+fn idm_normalize_expected_issuer(expected: Str) -> Str {
+    let parts: IdUrlParts = idm_parse_url(expected);
+    if !parts.ok { return expected; };
+    let scheme: Str = id_lower(parts.scheme);
+    let authority: Str = id_lower(parts.authority);
+    let suffix: Str = str_empty();
+    if id_eq(scheme, id_s("https")) { suffix = id_s(":443"); }
+    else if id_eq(scheme, id_s("http")) { suffix = id_s(":80"); };
+    if id_len(suffix) > 0 && id_len(authority) > id_len(suffix)
+        && id_eq(id_sub(authority, id_len(authority) - id_len(suffix), id_len(suffix)), suffix) {
+        authority = id_sub(authority, 0, id_len(authority) - id_len(suffix));
+    };
+    let path: Str = parts.path;
+    if id_eq(path, id_s("/")) { path = str_empty(); };
+    let out: Str = id_cat4(scheme, id_s("://"), authority, path);
+    if parts.has_query { out = id_cat3(out, id_s("?"), parts.query); };
+    return out;
+}
+
+fn idm_issuer_matches(expected: Str, received: Str) -> bool {
+    return id_eq(idm_strip_one_slash(idm_normalize_expected_issuer(expected)), idm_strip_one_slash(received));
+}
+
+struct IdStrRes { ok: bool, value: Str, error: Str }
+
+fn id_str_ok(v: Str) -> IdStrRes { return IdStrRes { ok: true, value: v, error: str_empty() }; }
+fn id_str_err(e: Str) -> IdStrRes { return IdStrRes { ok: false, value: str_empty(), error: e }; }
+
+fn idm_validate_issuer(expected: Str, metadata: &IdMetadata) -> IdStrRes {
+    if metadata.has_issuer && idm_issuer_matches(expected, metadata.issuer) {
+        return id_str_ok(str_empty());
+    };
+    if metadata.has_issuer {
+        return id_str_err(id_cat4(id_s("Issuer mismatch: expected "), idm_normalize_expected_issuer(expected), id_s(", received "), metadata.issuer));
+    };
+    return id_str_err(id_cat(id_s("Issuer mismatch: expected "), id_cat(idm_normalize_expected_issuer(expected), id_s(", received no issuer"))));
+}
+
+fn idm_authorization_url(endpoint: Str, client_id: Str, redirect_uri: Str, has_scope: bool, scope: Str, state: Str, verifier: Str, has_resource: bool, resource: Str) -> Str {
+    let params: Vec<IdPair> = Vec::new();
+    params.push(id_pair(id_s("response_type"), id_s("code")));
+    params.push(id_pair(id_s("client_id"), client_id));
+    params.push(id_pair(id_s("redirect_uri"), redirect_uri));
+    params.push(id_pair(id_s("state"), state));
+    params.push(id_pair(id_s("code_challenge"), id_code_challenge(verifier)));
+    params.push(id_pair(id_s("code_challenge_method"), id_s("S256")));
+    if has_scope { params.push(id_pair(id_s("scope"), scope)); };
+    if has_resource { params.push(id_pair(id_s("resource"), resource)); };
+    let separator: Str = id_s("?");
+    if id_contains_sub(endpoint, id_s("?")) { separator = id_s("&"); };
+    return id_cat3(endpoint, separator, idm_form_encode(&params));
+}
+
+fn idm_prepare_authorization_url(server_url: Str, url: Str) -> IdStrRes {
+    let parts: IdUrlParts = idm_parse_url(url);
+    if parts.ok && (id_eq(parts.scheme, id_s("http")) || id_eq(parts.scheme, id_s("https"))) {
+        let colon: i64 = id_index(parts.authority, 58);
+        let host: Str = parts.authority;
+        if colon >= 0 { host = id_sub(parts.authority, 0, colon); };
+        if id_eq(host, id_s("accounts.google.com")) {
+            let params: Vec<IdPair> = idm_query_params(url);
+            let has_access_type: bool = false;
+            let i: i64 = 0;
+            while i < len(params) {
+                if id_eq(params[i].k, id_s("access_type")) { has_access_type = true; };
+                i = i + 1;
+            }
+            if !has_access_type {
+                let sep: Str = id_s("?");
+                if id_contains_sub(url, id_s("?")) { sep = id_s("&"); };
+                return id_str_ok(id_cat3(url, sep, id_s("access_type=offline")));
+            };
+        };
+        return id_str_ok(url);
+    };
+    if parts.ok {
+        return id_str_err(id_cat5(id_s("MCP server \""), server_url, id_s("\" returned a "), parts.scheme, id_s(": authorization URL; only http and https are supported")));
+    };
+    return id_str_err(id_cat3(id_s("MCP server \""), server_url, id_s("\" returned an invalid authorization URL")));
+}
+
+// Token auth methods: 0 basic, 1 post, 2 none.
+fn idm_select_auth_method(supported: &Vec<Str>, has_registered: bool, registered: Str, has_secret: bool, secret: Str) -> i64 {
+    if !has_secret || id_len(secret) == 0 { return 2; };
+    if has_registered {
+        if id_eq(registered, id_s("client_secret_basic")) { return 0; };
+        if id_eq(registered, id_s("client_secret_post")) { return 1; };
+        if id_eq(registered, id_s("none")) { return 2; };
+    };
+    if id_mem_str(supported, id_s("client_secret_basic")) { return 0; };
+    if id_mem_str(supported, id_s("client_secret_post")) { return 1; };
+    if len(supported) > 0 && id_mem_str(supported, id_s("none")) { return 2; };
+    return 1;
+}
+
+struct IdTokenAuth { headers: Vec<IdPair>, fields: Vec<IdPair> }
+
+fn idm_token_client_auth(supported: &Vec<Str>, has_registered: bool, registered: Str, client_id: Str, has_secret: bool, secret: Str) -> IdTokenAuth {
+    let method: i64 = idm_select_auth_method(supported, has_registered, registered, has_secret, secret);
+    let headers: Vec<IdPair> = Vec::new();
+    let fields: Vec<IdPair> = Vec::new();
+    if method == 0 {
+        let encoded: Str = id_cat3(idm_url_encode(client_id), id_s(":"), idm_url_encode(secret));
+        headers.push(id_pair(id_s("Authorization"), id_cat(id_s("Basic "), id_b64_encode(encoded, false, true))));
+    } else if method == 1 {
+        fields.push(id_pair(id_s("client_id"), client_id));
+        fields.push(id_pair(id_s("client_secret"), secret));
+    } else {
+        fields.push(id_pair(id_s("client_id"), client_id));
+    };
+    return IdTokenAuth { headers: headers, fields: fields };
+}
+
+struct IdOauthError { code: Str, message: Str, has_uri: bool, uri: Str }
+
+fn idm_parse_oauth_error(body: Str) -> IdOauthError {
+    let server_error: IdOauthError = IdOauthError { code: id_s("server_error"), message: id_s("server_error"), has_uri: false, uri: str_empty() };
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    return match parsed {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    let code: Option<Str> = id_string_field(&fs, id_s("error"));
+                    match code {
+                        Some(c) => {
+                            if id_len(c) == 0 { server_error }
+                            else {
+                                let message: Str = c;
+                                let desc: Option<Str> = id_string_field(&fs, id_s("error_description"));
+                                match desc {
+                                    Some(d) => { if id_len(d) > 0 { message = d; }; },
+                                    None => { }
+                                };
+                                let uri: Option<Str> = id_string_field(&fs, id_s("error_uri"));
+                                let has_uri: bool = false;
+                                let uri_s: Str = str_empty();
+                                match uri { Some(u) => { has_uri = true; uri_s = u; }, None => { } };
+                                IdOauthError { code: c, message: message, has_uri: has_uri, uri: uri_s }
+                            }
+                        },
+                        None => { server_error }
+                    }
+                },
+                _ => { server_error }
+            }
+        },
+        None => { server_error }
+    };
+}
+
+// --- Oauth_exec pure mirrors (TODO(G251)) ---
+
+fn idx_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return 0 - 1;
+}
+
+fn idx_url_decode(s: Str) -> Str {
+    let out: Str = str_empty();
+    let n: i64 = id_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = id_byte(s, i);
+        if c == 43 {
+            out = str_cat(out, id_s(" "));
+            i = i + 1;
+        } else if c == 37 && i + 2 < n && idx_hex_val(id_byte(s, i + 1)) >= 0 && idx_hex_val(id_byte(s, i + 2)) >= 0 {
+            let byte: i64 = idx_hex_val(id_byte(s, i + 1)) * 16 + idx_hex_val(id_byte(s, i + 2));
+            let one: Vec<u8> = Vec::new();
+            one.push(byte as u8);
+            out = str_cat(out, str_from_vec(one));
+            i = i + 3;
+        } else {
+            let one: Vec<u8> = Vec::new();
+            one.push(c as u8);
+            out = str_cat(out, str_from_vec(one));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn idx_query_params(url: Str) -> Vec<IdPair> {
+    let out: Vec<IdPair> = Vec::new();
+    let query: Str = str_empty();
+    let qpos: i64 = id_index(url, 63);
+    if qpos >= 0 {
+        let rest: Str = id_sub(url, qpos + 1, id_len(url) - qpos - 1);
+        let hpos: i64 = id_index(rest, 35);
+        if hpos >= 0 { query = id_sub(rest, 0, hpos); }
+        else { query = rest; };
+    } else {
+        let hpos: i64 = id_index(url, 35);
+        if hpos >= 0 { query = id_sub(url, hpos + 1, id_len(url) - hpos - 1); };
+    };
+    if id_len(query) == 0 { return out; };
+    let pairs: Vec<Str> = id_split_char(query, 38);
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let pair: Str = pairs[i];
+        let eq: i64 = id_index(pair, 61);
+        if eq >= 0 {
+            out.push(id_pair(idx_url_decode(id_sub(pair, 0, eq)), idx_url_decode(id_sub(pair, eq + 1, id_len(pair) - eq - 1))));
+        } else {
+            out.push(id_pair(idx_url_decode(pair), str_empty()));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// pasted result kinds: 0 error, 1 provider_error, 2 code.
+struct IdPastedRes {
+    kind: i64,
+    error: Str,
+    params: Vec<IdPair>,
+    code: Str,
+}
+
+fn idx_pasted(state: Str, text_in: Str) -> IdPastedRes {
+    let text: Str = id_trim(text_in);
+    if !id_contains_sub(text, id_s("://")) {
+        return IdPastedRes { kind: 0, error: id_s("Paste the full URL from the browser's address bar"), params: Vec::new(), code: str_empty() };
+    };
+    let cut: Str = text;
+    let hpos: i64 = id_index(text, 35);
+    if hpos >= 0 { cut = id_sub(text, 0, hpos); };
+    let params: Vec<IdPair> = idx_query_params(cut);
+    let state_v: Option<Str> = id_assoc(&params, id_s("state"));
+    let state_ok: bool = false;
+    match state_v { Some(v) => { if id_eq(v, state) { state_ok = true; }; }, None => { } };
+    if !state_ok {
+        return IdPastedRes { kind: 0, error: id_s("This URL belongs to a different sign-in"), params: Vec::new(), code: str_empty() };
+    };
+    let err: Option<Str> = None;
+    let desc: Option<Str> = id_assoc(&params, id_s("error_description"));
+    match desc {
+        Some(d) => { if id_len(d) > 0 { err = Some(d); }; },
+        None => { }
+    };
+    match err {
+        Some(_) => { },
+        None => {
+            let e2: Option<Str> = id_assoc(&params, id_s("error"));
+            match e2 {
+                Some(d) => { if id_len(d) > 0 { err = Some(d); }; },
+                None => { }
+            };
+        }
+    };
+    return match err {
+        Some(e) => { IdPastedRes { kind: 1, error: e, params: params, code: str_empty() } },
+        None => {
+            let code: Option<Str> = id_assoc(&params, id_s("code"));
+            match code {
+                Some(c) => {
+                    if id_len(c) > 0 { IdPastedRes { kind: 2, error: str_empty(), params: params, code: c } }
+                    else { IdPastedRes { kind: 0, error: id_s("The URL does not contain an authorization code"), params: Vec::new(), code: str_empty() } }
+                },
+                None => { IdPastedRes { kind: 0, error: id_s("The URL does not contain an authorization code"), params: Vec::new(), code: str_empty() } }
+            }
+        }
+    };
+}
+
+// --- identity core (lib/identity.ml) ---
+
+fn id_method_id() -> Str { return id_s("oidc"); }
+fn id_integration_id(id: Str) -> Str { return id_cat(id_s("identity:"), id); }
+fn id_refresh_ahead_ms() -> i64 { return 30000; }
+fn id_command_ttl_ms() -> i64 { return 300000; }
+fn id_command_timeout_ms() -> i64 { return 60000; }
+fn id_default_scope() -> Str { return id_s("openid"); }
+fn id_unknown_lifetime_ms() -> i64 { return 3600000; }
+
+// token kinds: 0 none, 1 access, 2 id.
+struct IdOidc {
+    name: Str,
+    issuer: Str,
+    client_id: Str,
+    has_secret: bool,
+    secret: Str,
+    has_scope: bool,
+    scope: Str,
+    token_kind: i64,
+    has_callback_port: bool,
+    callback_port: i64,
+    has_redirect: bool,
+    redirect_uri: Str,
+}
+
+fn id_blank_oidc() -> IdOidc {
+    return IdOidc { name: str_empty(), issuer: str_empty(), client_id: str_empty(), has_secret: false, secret: str_empty(), has_scope: false, scope: str_empty(), token_kind: 0, has_callback_port: false, callback_port: 0, has_redirect: false, redirect_uri: str_empty() };
+}
+
+struct IdCommand {
+    name: Str,
+    argv: Vec<Str>,
+}
+
+// info kinds: 0 oidc, 1 command.
+struct IdInfo {
+    kind: i64,
+    oidc: IdOidc,
+    command: IdCommand,
+}
+
+fn id_name_of(info: &IdInfo) -> Str {
+    if info.kind == 0 { return info.oidc.name; };
+    return info.command.name;
+}
+
+struct IdInfoOpt { ok: bool, info: IdInfo }
+
+fn id_no_info() -> IdInfoOpt {
+    return IdInfoOpt { ok: false, info: IdInfo { kind: 0, oidc: id_blank_oidc(), command: IdCommand { name: str_empty(), argv: Vec::new() } } };
+}
+
+fn id_info_oidc(fs: &Vec<JsonTField>) -> IdInfoOpt {
+    let name: Option<Str> = id_string_field(fs, id_s("name"));
+    let issuer: Option<Str> = id_string_field(fs, id_s("issuer"));
+    let client_id: Option<Str> = id_string_field(fs, id_s("client_id"));
+    return match name {
+        Some(nm) => {
+            match issuer {
+                Some(iss) => {
+                    match client_id {
+                        Some(cid) => {
+                            let o: IdOidc = id_blank_oidc();
+                            o.name = nm;
+                            o.issuer = iss;
+                            o.client_id = cid;
+                            let token_v: Option<Str> = id_string_field(fs, id_s("token"));
+                            match token_v {
+                                Some(tv) => {
+                                    if id_eq(tv, id_s("id")) { o.token_kind = 2; }
+                                    else if id_eq(tv, id_s("access")) { o.token_kind = 1; };
+                                },
+                                None => { }
+                            };
+                            let port_v: Option<JsonT> = json_find_in_fields(id_s("callback_port"), fs);
+                            match port_v {
+                                Some(pv) => {
+                                    let port: Option<i64> = fe_as_int(&pv);
+                                    match port {
+                                        Some(p) => {
+                                            if p >= 1 && p <= 65535 {
+                                                o.has_callback_port = true;
+                                                o.callback_port = p;
+                                            };
+                                        },
+                                        None => { }
+                                    };
+                                },
+                                None => { }
+                            };
+                            let secret: Option<Str> = id_string_field(fs, id_s("client_secret"));
+                            match secret { Some(sv) => { o.has_secret = true; o.secret = sv; }, None => { } };
+                            let scope: Option<Str> = id_string_field(fs, id_s("scope"));
+                            match scope { Some(sv) => { o.has_scope = true; o.scope = sv; }, None => { } };
+                            let redirect: Option<Str> = id_string_field(fs, id_s("redirect_uri"));
+                            match redirect { Some(rv) => { o.has_redirect = true; o.redirect_uri = rv; }, None => { } };
+                            IdInfoOpt { ok: true, info: IdInfo { kind: 0, oidc: o, command: IdCommand { name: str_empty(), argv: Vec::new() } } }
+                        },
+                        None => { id_no_info() }
+                    }
+                },
+                None => { id_no_info() }
+            }
+        },
+        None => { id_no_info() }
+    };
+}
+
+fn id_info_command(fs: &Vec<JsonTField>) -> IdInfoOpt {
+    let name: Option<Str> = id_string_field(fs, id_s("name"));
+    let cmd_v: Option<JsonT> = json_find_in_fields(id_s("command"), fs);
+    return match name {
+        Some(nm) => {
+            match cmd_v {
+                Some(cv) => {
+                    match cv {
+                        JsonT::JArray(items) => {
+                            let argv: Vec<Str> = Vec::new();
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                match items[i] {
+                                    JsonT::JString(text) => { argv.push(text); },
+                                    _ => { }
+                                };
+                                i = i + 1;
+                            }
+                            if len(argv) == len(items) {
+                                IdInfoOpt { ok: true, info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: nm, argv: argv } } }
+                            } else { id_no_info() }
+                        },
+                        _ => { id_no_info() }
+                    }
+                },
+                None => { id_no_info() }
+            }
+        },
+        None => { id_no_info() }
+    };
+}
+
+fn id_info_of_json(j: &JsonT) -> IdInfoOpt {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let ty: Option<Str> = id_string_field(&fs, id_s("type"));
+            match ty {
+                Some(t) => {
+                    if id_eq(t, id_s("oidc")) { id_info_oidc(&fs) }
+                    else if id_eq(t, id_s("command")) { id_info_command(&fs) }
+                    else { id_no_info() }
+                },
+                None => { id_no_info() }
+            }
+        },
+        _ => { id_no_info() }
+    };
+}
+
+struct IdNamedInfo { id: Str, info: IdInfo }
+
+fn id_configured(documents: &Vec<JsonT>) -> Vec<IdNamedInfo> {
+    let acc: Vec<IdNamedInfo> = Vec::new();
+    let di: i64 = 0;
+    while di < len(documents) {
+        match documents[di] {
+            JsonT::JObject(fields) => {
+                let fs: Vec<JsonTField> = fields;
+                let fi: i64 = 0;
+                while fi < len(fs) {
+                    let parsed: IdInfoOpt = id_info_of_json(&fs[fi].value);
+                    if parsed.ok {
+                        // (id, info) :: List.remove_assoc id acc
+                        let next: Vec<IdNamedInfo> = Vec::new();
+                        next.push(IdNamedInfo { id: fs[fi].key, info: parsed.info });
+                        let removed: bool = false;
+                        let ai: i64 = 0;
+                        while ai < len(acc) {
+                            if !removed && id_eq(acc[ai].id, fs[fi].key) { removed = true; }
+                            else { next.push(acc[ai]); };
+                            ai = ai + 1;
+                        }
+                        acc = next;
+                    };
+                    fi = fi + 1;
+                }
+            },
+            _ => { }
+        };
+        di = di + 1;
+    }
+    let out: Vec<IdNamedInfo> = Vec::new();
+    let i: i64 = len(acc) - 1;
+    while i >= 0 {
+        out.push(acc[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+// --- errors ---
+
+// kinds: 0 not_found, 1 sign_in_required, 2 token_error.
+struct IdError {
+    kind: i64,
+    identity: Str,
+    name: Str,
+    has_reason: bool,
+    reason: Str,
+    detail: Str,
+}
+
+fn id_err_not_found(identity: Str) -> IdError {
+    return IdError { kind: 0, identity: identity, name: str_empty(), has_reason: false, reason: str_empty(), detail: str_empty() };
+}
+
+fn id_err_sign_in(identity: Str, name: Str, has_reason: bool, reason: Str) -> IdError {
+    return IdError { kind: 1, identity: identity, name: name, has_reason: has_reason, reason: reason, detail: str_empty() };
+}
+
+fn id_err_token(identity: Str, name: Str, detail: Str) -> IdError {
+    return IdError { kind: 2, identity: identity, name: name, has_reason: false, reason: str_empty(), detail: detail };
+}
+
+fn id_error_message(e: &IdError) -> Str {
+    if e.kind == 0 {
+        return id_cat3(id_s("Identity \""), e.identity, id_s("\" isn't defined. Add it to \"identities\" in your config."));
+    };
+    if e.kind == 1 {
+        let prefix: Str = str_empty();
+        if e.has_reason { prefix = id_cat(e.reason, id_s(". ")); };
+        return id_cat4(prefix, id_s("Sign in to "), e.name, id_s(" in /connect."));
+    };
+    return id_cat4(id_s("Could not get a token for "), e.name, id_s(": "), e.detail);
+}
+
+// --- header placeholders ---
+
+fn id_referenced(headers: &Vec<IdPair>) -> Vec<Str> {
+    let found: Vec<Str> = Vec::new();
+    let hi: i64 = 0;
+    while hi < len(headers) {
+        let value: Str = headers[hi].v;
+        let n: i64 = id_len(value);
+        let i: i64 = 0;
+        while i < n {
+            if i + 11 <= n && id_eq(id_sub(value, i, 10), id_s("{identity:")) {
+                let close: i64 = id_index_from(value, i + 10, 125);
+                if close > i + 10 {
+                    let id: Str = id_sub(value, i + 10, close - i - 10);
+                    if !id_mem_str(&found, id) {
+                        // cons: prepend
+                        let next: Vec<Str> = Vec::new();
+                        next.push(id);
+                        let fi: i64 = 0;
+                        while fi < len(found) { next.push(found[fi]); fi = fi + 1; }
+                        found = next;
+                    };
+                    i = close + 1;
+                } else {
+                    i = i + 1;
+                };
+            } else {
+                i = i + 1;
+            };
+        }
+        hi = hi + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = len(found) - 1;
+    while i >= 0 {
+        out.push(found[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn id_fill_value(tokens: &Vec<IdPair>, value: Str) -> Str {
+    let out: Str = str_empty();
+    let n: i64 = id_len(value);
+    let i: i64 = 0;
+    while i < n {
+        if i + 11 <= n && id_eq(id_sub(value, i, 10), id_s("{identity:")) {
+            let close: i64 = id_index_from(value, i + 10, 125);
+            if close > i + 10 {
+                let id: Str = id_sub(value, i + 10, close - i - 10);
+                let tok: Option<Str> = id_assoc(tokens, id);
+                match tok {
+                    Some(t) => { out = str_cat(out, t); },
+                    None => { }
+                };
+                i = close + 1;
+            } else {
+                let one: Vec<u8> = Vec::new();
+                one.push(id_byte(value, i) as u8);
+                out = str_cat(out, str_from_vec(one));
+                i = i + 1;
+            };
+        } else {
+            let one: Vec<u8> = Vec::new();
+            one.push(id_byte(value, i) as u8);
+            out = str_cat(out, str_from_vec(one));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn id_bearer(headers: &Vec<IdPair>, token: Str) -> Vec<IdPair> {
+    let out: Vec<IdPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !id_eq(id_lower(headers[i].k), id_s("authorization")) {
+            out.push(headers[i]);
+        };
+        i = i + 1;
+    }
+    out.push(id_pair(id_s("Authorization"), id_cat(id_s("Bearer "), token)));
+    return out;
+}
+
+fn id_request_headers(identity: Str, token: Str, headers: &Vec<IdPair>, filled: &Vec<IdPair>) -> Vec<IdPair> {
+    let refs: Vec<Str> = id_referenced(headers);
+    if id_mem_str(&refs, identity) {
+        let out: Vec<IdPair> = Vec::new();
+        let i: i64 = 0;
+        while i < len(filled) { out.push(filled[i]); i = i + 1; }
+        return out;
+    };
+    return id_bearer(filled, token);
+}
+
+// --- credential ownership ---
+
+fn id_strip_trailing_slashes(text: Str) -> Str {
+    let n: i64 = id_len(text);
+    while n > 0 && id_byte(text, n - 1) == 47 { n = n - 1; }
+    return id_sub(text, 0, n);
+}
+
+fn id_metadata_string(v: &CrValue, key: Str) -> Option<Str> {
+    if !v.has_metadata { return None; };
+    return id_string_field(&v.metadata, key);
+}
+
+fn id_owns(identity: &IdOidc, v: &CrValue) -> bool {
+    if v.kind != 1 { return false; };
+    if !id_eq(v.method_id, id_method_id()) { return false; };
+    let issuer: Option<Str> = id_metadata_string(v, id_s("issuer"));
+    return match issuer {
+        Some(iss) => {
+            if !id_eq(id_strip_trailing_slashes(iss), id_strip_trailing_slashes(identity.issuer)) {
+                false
+            } else {
+                let cid: Option<Str> = id_metadata_string(v, id_s("client_id"));
+                match cid {
+                    Some(c) => { id_eq(c, identity.client_id) },
+                    None => { false }
+                }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn id_invalidated(v: &CrValue) -> CrValue {
+    if v.kind != 1 { return cr_clone_value(v); };
+    let fields: Vec<JsonTField> = Vec::new();
+    if v.has_metadata {
+        let removed: bool = false;
+        let i: i64 = 0;
+        while i < len(v.metadata) {
+            if !removed && id_eq(v.metadata[i].key, id_s("rejected")) { removed = true; }
+            else { fields.push(JsonTField { key: v.metadata[i].key, value: json_t_clone(&v.metadata[i].value) }); };
+            i = i + 1;
+        }
+    };
+    fields.push(JsonTField { key: id_s("rejected"), value: JsonT::JBool(true) });
+    return cr_oauth_value(v.method_id, str_empty(), str_empty(), 0, true, fields);
+}
+
+fn id_rejected(v: &CrValue) -> bool {
+    if v.kind != 1 || !v.has_metadata { return false; };
+    let found: Option<JsonT> = json_find_in_fields(id_s("rejected"), &v.metadata);
+    return match found {
+        Some(j) => {
+            match j {
+                JsonT::JBool(flag) => { flag },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+// --- JWT claims ---
+
+struct IdClaims {
+    has_exp: bool,
+    exp_bits: u64,
+    has_email: bool,
+    email: Str,
+    has_pref: bool,
+    pref: Str,
+    has_name: bool,
+    claim_name: Str,
+}
+
+struct IdClaimsOpt { ok: bool, claims: IdClaims }
+
+fn id_blank_claims() -> IdClaims {
+    return IdClaims { has_exp: false, exp_bits: 0, has_email: false, email: str_empty(), has_pref: false, pref: str_empty(), has_name: false, claim_name: str_empty() };
+}
+
+fn id_claims(jwt: Str) -> IdClaimsOpt {
+    let parts: Vec<Str> = id_split_char(jwt, 46);
+    if len(parts) < 2 { return IdClaimsOpt { ok: false, claims: id_blank_claims() }; };
+    let payload: Str = parts[1];
+    let decoded: Str = id_base64url_decode(payload);
+    let parsed: Option<JsonT> = jsonm_parse(decoded);
+    return match parsed {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    let c: IdClaims = id_blank_claims();
+                    let exp_v: Option<JsonT> = json_find_in_fields(id_s("exp"), &fs);
+                    match exp_v {
+                        Some(ev) => {
+                            let bits: Option<u64> = id_as_float_bits(&ev);
+                            match bits {
+                                Some(b) => { c.has_exp = true; c.exp_bits = b; },
+                                None => { }
+                            };
+                        },
+                        None => { }
+                    };
+                    let email: Option<Str> = id_string_field(&fs, id_s("email"));
+                    match email { Some(t) => { c.has_email = true; c.email = t; }, None => { } };
+                    let pref: Option<Str> = id_string_field(&fs, id_s("preferred_username"));
+                    match pref { Some(t) => { c.has_pref = true; c.pref = t; }, None => { } };
+                    let nm: Option<Str> = id_string_field(&fs, id_s("name"));
+                    match nm { Some(t) => { c.has_name = true; c.claim_name = t; }, None => { } };
+                    IdClaimsOpt { ok: true, claims: c }
+                },
+                _ => { IdClaimsOpt { ok: false, claims: id_blank_claims() } }
+            }
+        },
+        None => { IdClaimsOpt { ok: false, claims: id_blank_claims() } }
+    };
+}
+
+struct IdExpiryRes { ok: bool, ms: i64 }
+
+fn id_expiry(jwt: Str) -> IdExpiryRes {
+    let c: IdClaimsOpt = id_claims(jwt);
+    if c.ok && c.claims.has_exp {
+        return IdExpiryRes { ok: true, ms: id_ms_of_seconds_bits(c.claims.exp_bits) };
+    };
+    return IdExpiryRes { ok: false, ms: 0 };
+}
+
+fn id_expiry_or_0(jwt: Str) -> i64 {
+    let e: IdExpiryRes = id_expiry(jwt);
+    if e.ok { return e.ms; };
+    return 0;
+}
+
+// --- sign-in offering ---
+
+struct IdSignIn {
+    method_id: Str,
+    label: Str,
+    integration_id: Str,
+    name: Str,
+    has_required: bool,
+    req_status: Str,
+    req_message: Str,
+}
+
+fn id_sign_in(id: Str, identity: &IdOidc, required: bool) -> IdSignIn {
+    let label: Str = id_cat(id_s("Sign in with "), identity.name);
+    return IdSignIn {
+        method_id: id_cat(id_s("identity:"), id),
+        label: label,
+        integration_id: id_integration_id(id),
+        name: identity.name,
+        has_required: required,
+        req_status: id_s("needs_auth"),
+        req_message: label,
+    };
+}
+
+struct IdStatusRes { has: bool, status: Str, message: Str }
+
+fn id_sign_in_status(identity: &IdOidc, credential: &CrValue) -> IdStatusRes {
+    if credential.kind == 1 && id_owns(identity, credential) {
+        if id_rejected(credential) {
+            return IdStatusRes { has: true, status: id_s("needs_auth"), message: id_s("The sign-in expired") };
+        };
+        if identity.token_kind == 2 {
+            let id_token: Option<Str> = id_metadata_string(credential, id_s("idToken"));
+            match id_token {
+                Some(_) => { },
+                None => {
+                    return IdStatusRes { has: true, status: id_s("needs_auth"), message: id_s("The identity provider returned no ID token") };
+                }
+            };
+        };
+        return IdStatusRes { has: false, status: str_empty(), message: str_empty() };
+    };
+    return IdStatusRes { has: true, status: id_s("needs_auth"), message: id_s("The saved sign-in is for a different identity provider") };
+}
+
+fn id_sign_in_label(identity: &IdOidc, credential: &CrValue) -> Str {
+    let who: Option<Str> = None;
+    if credential.kind == 1 {
+        let id_token: Option<Str> = id_metadata_string(credential, id_s("idToken"));
+        match id_token {
+            Some(tok) => {
+                let person: IdClaimsOpt = id_claims(tok);
+                if person.ok {
+                    if person.claims.has_email { who = Some(person.claims.email); }
+                    else if person.claims.has_pref { who = Some(person.claims.pref); }
+                    else if person.claims.has_name { who = Some(person.claims.claim_name); };
+                };
+            },
+            None => { }
+        };
+    };
+    return match who {
+        Some(w) => { id_cat3(w, id_s(" · "), identity.name) },
+        None => { identity.name }
+    };
+}
+
+// --- host environment (Oauth_exec.env + listener + command
+// spawn, scripted; TODO(G251)/TODO(G252)) ---
+
+struct IdTransportResp {
+    is_error: bool,
+    error: Str,
+    status: i64,
+    body: Str,
+}
+
+struct IdReqLog {
+    meth: Str,
+    url: Str,
+    headers: Vec<IdPair>,
+    body: Str,
+}
+
+// listen kinds: 0 bound, 1 addr_in_use, 2 other error.
+struct IdListenRes {
+    kind: i64,
+    port: i64,
+    message: Str,
+}
+
+struct IdCallbackReq {
+    path: Str,
+    params: Vec<IdPair>,
+    responded: bool,
+}
+
+struct IdRespond {
+    status: i64,
+    content_type: Str,
+    body: Str,
+}
+
+// One poll_loopback step: a raw request target, or no request.
+struct IdPollStep {
+    has_req: bool,
+    target: Str,
+}
+
+struct IdCmdScript {
+    argv_key: Str,
+    is_error: bool,
+    exit_code: i64,
+    stdout: Str,
+    truncated: bool,
+}
+
+struct IdCredRow {
+    integration_id: Str,
+    has_value: bool,
+    value: CrValue,
+}
+
+struct IdSaveRes {
+    is_error: bool,
+    error: Str,
+}
+
+struct IdEnv {
+    transport_script: Vec<IdTransportResp>,
+    transport_idx: i64,
+    req_log: Vec<IdReqLog>,
+    now_script: Vec<i64>,
+    now_idx: i64,
+    state_value: Str,
+    verifier_value: Str,
+    listen_script: Vec<IdListenRes>,
+    listen_idx: i64,
+    listen_log: Vec<Str>,
+    close_count: i64,
+    poll_script: Vec<IdPollStep>,
+    poll_idx: i64,
+    requests: Vec<IdCallbackReq>,
+    respond_log: Vec<IdRespond>,
+    cmd_script: Vec<IdCmdScript>,
+    cmd_log: Vec<Str>,
+    cred_rows: Vec<IdCredRow>,
+    save_script: Vec<IdSaveRes>,
+    save_idx: i64,
+    save_log: Vec<Str>,
+    save_values: Vec<CrValue>,
+}
+
+fn id_blank_env() -> IdEnv {
+    return IdEnv {
+        transport_script: Vec::new(), transport_idx: 0, req_log: Vec::new(),
+        now_script: Vec::new(), now_idx: 0,
+        state_value: str_empty(), verifier_value: str_empty(),
+        listen_script: Vec::new(), listen_idx: 0, listen_log: Vec::new(), close_count: 0,
+        poll_script: Vec::new(), poll_idx: 0, requests: Vec::new(), respond_log: Vec::new(),
+        cmd_script: Vec::new(), cmd_log: Vec::new(),
+        cred_rows: Vec::new(), save_script: Vec::new(), save_idx: 0, save_log: Vec::new(), save_values: Vec::new(),
+    };
+}
+
+fn id_transport(env: &IdEnv, meth: Str, url: Str, headers: Vec<IdPair>, body: Str) -> IdTransportResp {
+    env.req_log.push(IdReqLog { meth: meth, url: url, headers: headers, body: body });
+    if env.transport_idx < len(env.transport_script) {
+        let r: IdTransportResp = env.transport_script[env.transport_idx];
+        env.transport_idx = env.transport_idx + 1;
+        return r;
+    };
+    return IdTransportResp { is_error: true, error: id_s("transport script exhausted"), status: 0, body: str_empty() };
+}
+
+fn id_now(env: &IdEnv) -> i64 {
+    if len(env.now_script) == 0 { return 0; };
+    let idx: i64 = env.now_idx;
+    if idx >= len(env.now_script) { idx = len(env.now_script) - 1; };
+    env.now_idx = env.now_idx + 1;
+    return env.now_script[idx];
+}
+
+struct IdListenOut { ok: bool, error: Str, port: i64 }
+
+fn id_listen(env: &IdEnv, host: Str, port: i64, name: Str) -> IdListenOut {
+    env.listen_log.push(id_cat3(host, id_s(":"), id_i64_str(port)));
+    let scripted: IdListenRes = IdListenRes { kind: 2, port: 0, message: id_s("listen script exhausted") };
+    if env.listen_idx < len(env.listen_script) {
+        scripted = env.listen_script[env.listen_idx];
+        env.listen_idx = env.listen_idx + 1;
+    };
+    if scripted.kind == 0 {
+        return IdListenOut { ok: true, error: str_empty(), port: scripted.port };
+    };
+    if scripted.kind == 1 {
+        return IdListenOut { ok: false, error: id_cat4(id_s("Port "), id_i64_str(port), id_s(" for the "), id_cat(name, id_s(" sign-in callback is in use"))), port: 0 };
+    };
+    return IdListenOut { ok: false, error: scripted.message, port: 0 };
+}
+
+// poll_loopback: returns the request index, or -1.
+fn id_poll_loopback(env: &IdEnv) -> i64 {
+    if env.poll_idx >= len(env.poll_script) { return 0 - 1; };
+    let step: IdPollStep = env.poll_script[env.poll_idx];
+    env.poll_idx = env.poll_idx + 1;
+    if !step.has_req { return 0 - 1; };
+    let target: Str = step.target;
+    let qpos: i64 = id_index(target, 63);
+    let path: Str = target;
+    if qpos >= 0 { path = id_sub(target, 0, qpos); };
+    env.requests.push(IdCallbackReq { path: path, params: idx_query_params(target), responded: false });
+    return len(env.requests) - 1;
+}
+
+fn id_respond(env: &IdEnv, req_idx: i64, status: i64, content_type: Str, body: Str) {
+    if req_idx < 0 || req_idx >= len(env.requests) { return; };
+    if env.requests[req_idx].responded { return; };
+    env.requests[req_idx].responded = true;
+    env.respond_log.push(IdRespond { status: status, content_type: content_type, body: body });
+}
+
+// --- discovery ---
+
+struct IdDiscoverRes { ok: bool, error: Str, metadata: IdMetadata }
+
+fn id_discover(env: &IdEnv, identity: &IdOidc) -> IdDiscoverRes {
+    let urls: Vec<Str> = idm_metadata_urls(identity.issuer);
+    let ui: i64 = 0;
+    while ui < len(urls) {
+        let headers: Vec<IdPair> = Vec::new();
+        headers.push(id_pair(id_s("Accept"), id_s("application/json")));
+        let response: IdTransportResp = id_transport(env, id_s("GET"), urls[ui], headers, str_empty());
+        if !response.is_error && response.status >= 200 && response.status < 300 {
+            let parsed: Option<JsonT> = jsonm_parse(response.body);
+            match parsed {
+                Some(json) => {
+                    let decoded: IdMetadataOpt = idm_decode_metadata(&json);
+                    if decoded.ok && decoded.metadata.has_auth_ep && decoded.metadata.has_token_ep {
+                        let validated: IdStrRes = idm_validate_issuer(identity.issuer, &decoded.metadata);
+                        if validated.ok {
+                            return IdDiscoverRes { ok: true, error: str_empty(), metadata: decoded.metadata };
+                        };
+                        return IdDiscoverRes { ok: false, error: validated.error, metadata: idm_blank_metadata() };
+                    };
+                },
+                None => { }
+            };
+        };
+        ui = ui + 1;
+    }
+    return IdDiscoverRes {
+        ok: false,
+        error: id_cat4(id_s("No OpenID configuration found for "), identity.name, id_s(" at "), identity.issuer),
+        metadata: idm_blank_metadata(),
+    };
+}
+
+// --- token response -> credential ---
+
+struct IdTokens {
+    access_token: Str,
+    has_refresh: bool,
+    refresh_token: Str,
+    has_id: bool,
+    id_token: Str,
+    has_expires_in: bool,
+    expires_in: i64,
+    has_scope: bool,
+    scope: Str,
+}
+
+fn id_blank_tokens() -> IdTokens {
+    return IdTokens { access_token: str_empty(), has_refresh: false, refresh_token: str_empty(), has_id: false, id_token: str_empty(), has_expires_in: false, expires_in: 0, has_scope: false, scope: str_empty() };
+}
+
+struct IdTokensRes { ok: bool, error: Str, tokens: IdTokens }
+
+fn id_decode_tokens(body: Str) -> IdTokensRes {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    return match parsed {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    let access: Option<Str> = id_string_field(&fs, id_s("access_token"));
+                    match access {
+                        Some(access_token) => {
+                            let t: IdTokens = id_blank_tokens();
+                            t.access_token = access_token;
+                            let refresh: Option<Str> = id_string_field(&fs, id_s("refresh_token"));
+                            match refresh { Some(rv) => { t.has_refresh = true; t.refresh_token = rv; }, None => { } };
+                            let idt: Option<Str> = id_string_field(&fs, id_s("id_token"));
+                            match idt { Some(iv) => { t.has_id = true; t.id_token = iv; }, None => { } };
+                            let exp_v: Option<JsonT> = json_find_in_fields(id_s("expires_in"), &fs);
+                            match exp_v {
+                                Some(ev) => {
+                                    let ei: Option<i64> = fe_as_int(&ev);
+                                    match ei { Some(n) => { t.has_expires_in = true; t.expires_in = n; }, None => { } };
+                                },
+                                None => { }
+                            };
+                            let scope: Option<Str> = id_string_field(&fs, id_s("scope"));
+                            match scope { Some(sv) => { t.has_scope = true; t.scope = sv; }, None => { } };
+                            IdTokensRes { ok: true, error: str_empty(), tokens: t }
+                        },
+                        None => { IdTokensRes { ok: false, error: id_s("OAuth token response did not include an access_token"), tokens: id_blank_tokens() } }
+                    }
+                },
+                _ => { IdTokensRes { ok: false, error: id_s("OAuth token response was not an object"), tokens: id_blank_tokens() } }
+            }
+        },
+        None => { IdTokensRes { ok: false, error: id_s("OAuth token response was not an object"), tokens: id_blank_tokens() } }
+    };
+}
+
+struct IdCredParts {
+    has_id: bool,
+    id_token: Str,
+    refresh: Str,
+    expires: i64,
+}
+
+fn id_cred_parts(now_ms: i64, identity: &IdOidc, tokens: &IdTokens, has_previous: bool, previous: &CrValue) -> IdCredParts {
+    let previous_id: Option<Str> = None;
+    if has_previous && previous.kind == 1 {
+        previous_id = id_metadata_string(previous, id_s("idToken"));
+    };
+    let reusable: Option<Str> = None;
+    match previous_id {
+        Some(pid) => {
+            if id_expiry_or_0(pid) > now_ms { reusable = Some(pid); };
+        },
+        None => { }
+    };
+    let id_token: Option<Str> = reusable;
+    if tokens.has_id { id_token = Some(tokens.id_token); };
+    let refresh: Str = str_empty();
+    if tokens.has_refresh { refresh = tokens.refresh_token; }
+    else if has_previous && previous.kind == 1 { refresh = previous.refresh; };
+    let access: i64 = 0;
+    if tokens.has_expires_in && tokens.expires_in != 0 {
+        access = now_ms + tokens.expires_in * 1000;
+    } else {
+        let exp: IdExpiryRes = id_expiry(tokens.access_token);
+        if exp.ok { access = exp.ms; }
+        else if id_len(refresh) > 0 { access = now_ms + id_unknown_lifetime_ms(); }
+        else { access = 0; };
+    };
+    let id_expires: i64 = 0;
+    if identity.token_kind == 2 {
+        match id_token {
+            Some(it) => { id_expires = id_expiry_or_0(it); },
+            None => { }
+        };
+    };
+    let expires: i64 = 0;
+    if access != 0 && id_expires != 0 {
+        if access < id_expires { expires = access; } else { expires = id_expires; };
+    } else if access != 0 { expires = access; }
+    else { expires = id_expires; };
+    let parts: IdCredParts = IdCredParts { has_id: false, id_token: str_empty(), refresh: refresh, expires: expires };
+    match id_token {
+        Some(it) => { parts.has_id = true; parts.id_token = it; },
+        None => { }
+    };
+    return parts;
+}
+
+fn id_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+
+fn id_cred_metadata(identity: &IdOidc, tokens: &IdTokens, parts: &IdCredParts) -> Vec<JsonTField> {
+    let metadata: Vec<JsonTField> = Vec::new();
+    metadata = cr_push_field(metadata, id_s("issuer"), id_jstr(identity.issuer));
+    metadata = cr_push_field(metadata, id_s("client_id"), id_jstr(identity.client_id));
+    if tokens.has_scope {
+        metadata = cr_push_field(metadata, id_s("scope"), id_jstr(tokens.scope));
+    };
+    if parts.has_id {
+        metadata = cr_push_field(metadata, id_s("idToken"), id_jstr(parts.id_token));
+    };
+    return metadata;
+}
+
+fn id_to_credential(now_ms: i64, identity: &IdOidc, tokens: &IdTokens, has_previous: bool, previous: &CrValue) -> CrValue {
+    let parts: IdCredParts = id_cred_parts(now_ms, identity, tokens, has_previous, previous);
+    let metadata: Vec<JsonTField> = id_cred_metadata(identity, tokens, &parts);
+    return cr_oauth_value(id_method_id(), parts.refresh, tokens.access_token, parts.expires, true, metadata);
+}
+
+// --- refresh ---
+
+// kinds: 0 ok, 1 rejected, 2 failed.
+struct IdRefreshRes {
+    kind: i64,
+    message: Str,
+    value: CrValue,
+}
+
+fn id_post_token(env: &IdEnv, url: Str, metadata: &IdMetadata, identity: &IdOidc, fields: Vec<IdPair>) -> IdTransportResp {
+    let auth: IdTokenAuth = idm_token_client_auth(&metadata.auth_methods, false, str_empty(), identity.client_id, identity.has_secret, identity.secret);
+    let headers: Vec<IdPair> = Vec::new();
+    headers.push(id_pair(id_s("Content-Type"), id_s("application/x-www-form-urlencoded")));
+    headers.push(id_pair(id_s("Accept"), id_s("application/json")));
+    let i: i64 = 0;
+    while i < len(auth.headers) { headers.push(auth.headers[i]); i = i + 1; }
+    let all_fields: Vec<IdPair> = Vec::new();
+    i = 0;
+    while i < len(fields) { all_fields.push(fields[i]); i = i + 1; }
+    i = 0;
+    while i < len(auth.fields) { all_fields.push(auth.fields[i]); i = i + 1; }
+    return id_transport(env, id_s("POST"), url, headers, idm_form_encode(&all_fields));
+}
+
+fn id_refresh_finish(env: &IdEnv, identity: &IdOidc, current: &CrValue, response: &IdTransportResp) -> IdRefreshRes {
+    if response.is_error {
+        return IdRefreshRes { kind: 2, message: response.error, value: cr_clone_value(current) };
+    };
+    if response.status >= 200 && response.status < 300 {
+        let decoded: IdTokensRes = id_decode_tokens(response.body);
+        if !decoded.ok {
+            return IdRefreshRes { kind: 2, message: decoded.error, value: cr_clone_value(current) };
+        };
+        let renewed: CrValue = id_to_credential(id_now(env), identity, &decoded.tokens, true, current);
+        let has_id: bool = false;
+        if renewed.kind == 1 {
+            let idt: Option<Str> = id_metadata_string(&renewed, id_s("idToken"));
+            match idt { Some(_) => { has_id = true; }, None => { } };
+        };
+        if identity.token_kind == 2 && !has_id {
+            return IdRefreshRes { kind: 1, message: id_s("the refresh returned no ID token and the previous one expired"), value: cr_clone_value(current) };
+        };
+        return IdRefreshRes { kind: 0, message: str_empty(), value: renewed };
+    };
+    let error: IdOauthError = idm_parse_oauth_error(response.body);
+    if id_eq(error.code, id_s("invalid_grant")) || id_eq(error.code, id_s("invalid_client")) || id_eq(error.code, id_s("unauthorized_client")) {
+        return IdRefreshRes { kind: 1, message: error.message, value: cr_clone_value(current) };
+    };
+    return IdRefreshRes { kind: 2, message: error.message, value: cr_clone_value(current) };
+}
+
+fn id_refresh(env: &IdEnv, identity: &IdOidc, current: &CrValue) -> IdRefreshRes {
+    if !id_owns(identity, current) {
+        return IdRefreshRes {
+            kind: 2,
+            message: id_cat3(id_s("The credential wasn't issued by "), identity.issuer, id_s(" for this client")),
+            value: cr_clone_value(current),
+        };
+    };
+    if current.kind != 1 || id_len(current.refresh) == 0 {
+        return IdRefreshRes { kind: 1, message: id_s("no refresh token"), value: cr_clone_value(current) };
+    };
+    let discovered: IdDiscoverRes = id_discover(env, identity);
+    if !discovered.ok {
+        return IdRefreshRes { kind: 2, message: discovered.error, value: cr_clone_value(current) };
+    };
+    let metadata: IdMetadata = discovered.metadata;
+    let url: Str = str_empty();
+    if metadata.has_token_ep { url = metadata.token_ep; };
+    let scope: Str = id_default_scope();
+    if identity.has_scope { scope = identity.scope; };
+    let fields: Vec<IdPair> = Vec::new();
+    fields.push(id_pair(id_s("grant_type"), id_s("refresh_token")));
+    fields.push(id_pair(id_s("refresh_token"), current.refresh));
+    fields.push(id_pair(id_s("scope"), scope));
+    let response: IdTransportResp = id_post_token(env, url, &metadata, identity, fields);
+    return id_refresh_finish(env, identity, current, &response);
+}
+
+// --- loopback redirect validation ---
+
+// kinds: 0 ok-none, 1 ok-some, 2 error.
+struct IdLoopbackRes {
+    kind: i64,
+    error: Str,
+    host: Str,
+    port: i64,
+    path: Str,
+}
+
+fn id_loopback_invalid(identity: &IdOidc, reason: Str) -> IdLoopbackRes {
+    return IdLoopbackRes {
+        kind: 2,
+        error: id_cat5(id_s("Invalid redirect_uri for "), identity.name, id_s(": "), identity.redirect_uri, id_cat(id_s(" "), reason)),
+        host: str_empty(), port: 0, path: str_empty(),
+    };
+}
+
+fn id_loopback_redirect(identity: &IdOidc) -> IdLoopbackRes {
+    if !identity.has_redirect {
+        return IdLoopbackRes { kind: 0, error: str_empty(), host: str_empty(), port: 0, path: str_empty() };
+    };
+    let parts: IdUrlParts = idm_parse_url(identity.redirect_uri);
+    if !parts.ok { return id_loopback_invalid(identity, id_s("isn't an http:// URL")); };
+    if !id_eq(parts.scheme, id_s("http")) { return id_loopback_invalid(identity, id_s("isn't an http:// URL")); };
+    let host: Str = parts.authority;
+    let has_port: bool = false;
+    let port: i64 = 0;
+    let colon: i64 = id_rindex(parts.authority, 58);
+    if colon >= 0 {
+        host = id_sub(parts.authority, 0, colon);
+        let parsed: IdIntRes = id_int_of_string_opt(id_sub(parts.authority, colon + 1, id_len(parts.authority) - colon - 1));
+        if parsed.ok { has_port = true; port = parsed.value; };
+    };
+    if !id_eq(host, id_s("127.0.0.1")) && !id_eq(host, id_s("localhost")) {
+        return id_loopback_invalid(identity, id_s("isn't on 127.0.0.1 or localhost"));
+    };
+    if !has_port { return id_loopback_invalid(identity, id_s("names no port")); };
+    if identity.has_callback_port && identity.callback_port != port {
+        return id_loopback_invalid(identity, id_cat(id_s("doesn't use callback_port "), id_i64_str(identity.callback_port)));
+    };
+    let path: Str = parts.path;
+    if id_len(path) == 0 { path = id_s("/"); };
+    return IdLoopbackRes { kind: 1, error: str_empty(), host: host, port: port, path: path };
+}
+
+// --- authorize (loopback sign-in state machine) ---
+
+struct IdAuthState {
+    name: Str,
+    identity: IdOidc,
+    metadata: IdMetadata,
+    path: Str,
+    state: Str,
+    verifier: Str,
+    redirect_uri: Str,
+    server_port: i64,
+    server_closed: bool,
+    received_kind: i64,
+    received_error: Str,
+    received_code: Str,
+    has_iss: bool,
+    iss: Str,
+    respond_req: i64,
+}
+
+fn id_blank_auth_state() -> IdAuthState {
+    return IdAuthState {
+        name: str_empty(), identity: id_blank_oidc(), metadata: idm_blank_metadata(),
+        path: str_empty(), state: str_empty(), verifier: str_empty(), redirect_uri: str_empty(),
+        server_port: 0, server_closed: false,
+        received_kind: 0, received_error: str_empty(), received_code: str_empty(),
+        has_iss: false, iss: str_empty(), respond_req: 0 - 1,
+    };
+}
+
+struct IdAuthRes {
+    ok: bool,
+    error: Str,
+    url: Str,
+    instructions: Str,
+    paste: bool,
+    auth: IdAuthState,
+}
+
+fn id_close_loopback(env: &IdEnv, auth: &IdAuthState) {
+    if !auth.server_closed {
+        auth.server_closed = true;
+        env.close_count = env.close_count + 1;
+    };
+}
+
+fn id_authorize(env: &IdEnv, id: Str, identity: &IdOidc) -> IdAuthRes {
+    let fail: IdAuthRes = IdAuthRes { ok: false, error: str_empty(), url: str_empty(), instructions: str_empty(), paste: false, auth: id_blank_auth_state() };
+    let discovered: IdDiscoverRes = id_discover(env, identity);
+    if !discovered.ok {
+        fail.error = discovered.error;
+        return fail;
+    };
+    let metadata: IdMetadata = discovered.metadata;
+    let redirect: IdLoopbackRes = id_loopback_redirect(identity);
+    if redirect.kind == 2 {
+        fail.error = redirect.error;
+        return fail;
+    };
+    let path: Str = id_s("/callback");
+    if redirect.kind == 1 { path = redirect.path; };
+    let state: Str = env.state_value;
+    let verifier: Str = env.verifier_value;
+    let listen_port: i64 = 0;
+    if identity.has_callback_port { listen_port = identity.callback_port; }
+    else if redirect.kind == 1 { listen_port = redirect.port; };
+    let listened: IdListenOut = id_listen(env, id_s("127.0.0.1"), listen_port, identity.name);
+    if !listened.ok {
+        fail.error = listened.error;
+        return fail;
+    };
+    let port: i64 = listened.port;
+    let auth: IdAuthState = id_blank_auth_state();
+    auth.name = identity.name;
+    auth.identity = identity;
+    auth.metadata = metadata;
+    auth.path = path;
+    auth.state = state;
+    auth.verifier = verifier;
+    auth.server_port = port;
+    if redirect.kind == 1 && redirect.port != port {
+        id_close_loopback(env, &auth);
+        fail.error = id_cat5(id_s("The "), identity.name, id_s(" sign-in callback listens on "), id_i64_str(port), id_cat(id_s(", not "), id_i64_str(redirect.port)));
+        return fail;
+    };
+    let redirect_uri: Str = str_empty();
+    if identity.has_redirect { redirect_uri = identity.redirect_uri; }
+    else { redirect_uri = id_cat4(id_s("http://127.0.0.1:"), id_i64_str(port), path, str_empty()); };
+    auth.redirect_uri = redirect_uri;
+    let endpoint: Str = str_empty();
+    if metadata.has_auth_ep { endpoint = metadata.auth_ep; };
+    let scope: Str = id_default_scope();
+    if identity.has_scope { scope = identity.scope; };
+    let url: Str = idm_authorization_url(endpoint, identity.client_id, redirect_uri, true, scope, state, verifier, false, str_empty());
+    let prepared: IdStrRes = idm_prepare_authorization_url(identity.issuer, url);
+    if prepared.ok { url = prepared.value; };
+    let instructions: Str = id_cat3(
+        id_s("Sign in to "), identity.name,
+        id_s(" in your browser. This window will close automatically. If the browser shows an error instead, cancel here and contact your administrator."));
+    return IdAuthRes { ok: true, error: str_empty(), url: url, instructions: instructions, paste: true, auth: auth };
+}
+
+fn id_auth_fail(env: &IdEnv, auth: &IdAuthState, req_idx: i64, reason: Str, cancelled: bool) {
+    if auth.received_kind == 0 {
+        auth.received_kind = 1;
+        auth.received_error = reason;
+    };
+    let body: Str = str_empty();
+    if cancelled { body = oauth_cancelled(Some(auth.name)); }
+    else { body = oauth_error(Some(auth.name), reason); };
+    id_respond(env, req_idx, 400, id_s("text/html"), body);
+}
+
+fn id_auth_handle(env: &IdEnv, auth: &IdAuthState, req_idx: i64) {
+    let req_path: Str = env.requests[req_idx].path;
+    if !id_eq(req_path, auth.path) {
+        id_respond(env, req_idx, 404, id_s("text/plain"), id_s("Not found"));
+        return;
+    };
+    let params: Vec<IdPair> = env.requests[req_idx].params;
+    let p_state: Option<Str> = id_assoc(&params, id_s("state"));
+    let p_code: Option<Str> = id_assoc(&params, id_s("code"));
+    let p_error: Option<Str> = id_assoc(&params, id_s("error"));
+    let has_state: bool = false;
+    match p_state { Some(_) => { has_state = true; }, None => { } };
+    let has_code: bool = false;
+    match p_code { Some(_) => { has_code = true; }, None => { } };
+    let has_error: bool = false;
+    match p_error { Some(_) => { has_error = true; }, None => { } };
+    if !has_state && !has_code && !has_error {
+        id_respond(env, req_idx, 400, id_s("text/html"), oauth_error(Some(auth.name), id_s("Missing authorization code")));
+        return;
+    };
+    let state_ok: bool = false;
+    match p_state { Some(v) => { if id_eq(v, auth.state) { state_ok = true; }; }, None => { } };
+    if !state_ok {
+        id_respond(env, req_idx, 400, id_s("text/html"), oauth_error(Some(auth.name), id_s("This link belongs to a different sign-in")));
+        return;
+    };
+    let error: Option<Str> = id_assoc(&params, id_s("error_description"));
+    match error {
+        Some(_) => { },
+        None => { error = p_error; }
+    };
+    match error {
+        Some(err) => {
+            let cancelled: bool = false;
+            match p_error { Some(v) => { if id_eq(v, id_s("access_denied")) { cancelled = true; }; }, None => { } };
+            id_auth_fail(env, auth, req_idx, err, cancelled);
+            return;
+        },
+        None => { }
+    };
+    match p_code {
+        Some(code) => {
+            if id_len(code) == 0 {
+                id_auth_fail(env, auth, req_idx, id_s("Missing authorization code"), false);
+                return;
+            };
+            if auth.received_kind != 0 {
+                id_respond(env, req_idx, 409, id_s("text/plain"), id_s("OAuth callback already received"));
+                return;
+            };
+            auth.received_kind = 2;
+            auth.received_code = code;
+            let iss: Option<Str> = id_assoc(&params, id_s("iss"));
+            match iss {
+                Some(v) => { auth.has_iss = true; auth.iss = v; },
+                None => { auth.has_iss = false; auth.iss = str_empty(); }
+            };
+            auth.respond_req = req_idx;
+        },
+        None => {
+            id_auth_fail(env, auth, req_idx, id_s("Missing authorization code"), false);
+        }
+    };
+}
+
+struct IdExchangeRes {
+    ok: bool,
+    error: Str,
+    value: CrValue,
+}
+
+fn id_auth_exchange(env: &IdEnv, auth: &IdAuthState, code: Str, has_iss: bool, iss: Str) -> IdExchangeRes {
+    let issuer_ok: bool = true;
+    if has_iss {
+        let expected: Str = auth.identity.issuer;
+        if auth.metadata.has_issuer { expected = auth.metadata.issuer; };
+        if !id_eq(id_strip_trailing_slashes(iss), id_strip_trailing_slashes(expected)) {
+            issuer_ok = false;
+        };
+    };
+    if !issuer_ok {
+        return IdExchangeRes { ok: false, error: id_s("Authorization response issuer mismatch"), value: cr_blank_value() };
+    };
+    let url: Str = str_empty();
+    if auth.metadata.has_token_ep { url = auth.metadata.token_ep; };
+    let fields: Vec<IdPair> = Vec::new();
+    fields.push(id_pair(id_s("grant_type"), id_s("authorization_code")));
+    fields.push(id_pair(id_s("code"), code));
+    fields.push(id_pair(id_s("redirect_uri"), auth.redirect_uri));
+    fields.push(id_pair(id_s("code_verifier"), auth.verifier));
+    let identity: IdOidc = auth.identity;
+    let response: IdTransportResp = id_post_token(env, url, &auth.metadata, &identity, fields);
+    if response.is_error {
+        return IdExchangeRes { ok: false, error: response.error, value: cr_blank_value() };
+    };
+    if response.status >= 200 && response.status < 300 {
+        let decoded: IdTokensRes = id_decode_tokens(response.body);
+        if !decoded.ok {
+            return IdExchangeRes { ok: false, error: decoded.error, value: cr_blank_value() };
+        };
+        let no_previous: CrValue = cr_blank_value();
+        let value: CrValue = id_to_credential(id_now(env), &identity, &decoded.tokens, false, &no_previous);
+        return IdExchangeRes { ok: true, error: str_empty(), value: value };
+    };
+    let error: IdOauthError = idm_parse_oauth_error(response.body);
+    return IdExchangeRes { ok: false, error: error.message, value: cr_blank_value() };
+}
+
+// outcome kinds: 0 none, 1 settled, 2 failed.
+struct IdOutcome {
+    kind: i64,
+    has_label: bool,
+    label: Str,
+    value: CrValue,
+    message: Str,
+}
+
+fn id_auth_poll(env: &IdEnv, auth: &IdAuthState) -> IdOutcome {
+    let draining: bool = true;
+    while draining {
+        let req_idx: i64 = id_poll_loopback(env);
+        if req_idx < 0 { draining = false; }
+        else { id_auth_handle(env, auth, req_idx); };
+    }
+    if auth.received_kind == 0 {
+        return IdOutcome { kind: 0, has_label: false, label: str_empty(), value: cr_blank_value(), message: str_empty() };
+    };
+    if auth.received_kind == 1 {
+        id_close_loopback(env, auth);
+        return IdOutcome { kind: 2, has_label: false, label: str_empty(), value: cr_blank_value(), message: auth.received_error };
+    };
+    let exchanged: IdExchangeRes = id_auth_exchange(env, auth, auth.received_code, auth.has_iss, auth.iss);
+    if exchanged.ok {
+        if auth.respond_req >= 0 {
+            id_respond(env, auth.respond_req, 200, id_s("text/html"), oauth_success(Some(auth.name), true));
+        };
+        id_close_loopback(env, auth);
+        return IdOutcome { kind: 1, has_label: false, label: str_empty(), value: exchanged.value, message: str_empty() };
+    };
+    if auth.respond_req >= 0 {
+        id_respond(env, auth.respond_req, 400, id_s("text/html"), oauth_error(Some(auth.name), exchanged.error));
+    };
+    id_close_loopback(env, auth);
+    return IdOutcome { kind: 2, has_label: false, label: str_empty(), value: cr_blank_value(), message: exchanged.error };
+}
+
+fn id_auth_submit(env: &IdEnv, auth: &IdAuthState, text: Str) -> IdStrRes {
+    let pasted: IdPastedRes = idx_pasted(auth.state, text);
+    if pasted.kind == 0 {
+        return id_str_err(pasted.error);
+    };
+    if pasted.kind == 1 {
+        if auth.received_kind == 0 {
+            let chosen: Str = pasted.error;
+            let desc: Option<Str> = id_assoc(&pasted.params, id_s("error_description"));
+            match desc {
+                Some(d) => { chosen = d; },
+                None => {
+                    let e2: Option<Str> = id_assoc(&pasted.params, id_s("error"));
+                    match e2 { Some(v) => { chosen = v; }, None => { } };
+                }
+            };
+            auth.received_kind = 1;
+            auth.received_error = chosen;
+        };
+        return id_str_ok(str_empty());
+    };
+    if auth.received_kind == 0 {
+        auth.received_kind = 2;
+        auth.received_code = pasted.code;
+        let iss: Option<Str> = id_assoc(&pasted.params, id_s("iss"));
+        match iss {
+            Some(v) => { auth.has_iss = true; auth.iss = v; },
+            None => { auth.has_iss = false; auth.iss = str_empty(); }
+        };
+        auth.respond_req = 0 - 1;
+    };
+    return id_str_ok(str_empty());
+}
+
+fn id_auth_cancel(env: &IdEnv, auth: &IdAuthState) {
+    id_close_loopback(env, auth);
+}
+
+// --- command identity ---
+
+struct IdIsoRes { ok: bool, ms: i64 }
+
+fn id_int_at(text: Str, start: i64, n: i64) -> IdIntRes {
+    if start < 0 || start + n > id_len(text) { return IdIntRes { ok: false, value: 0 }; };
+    return id_int_of_string(id_sub(text, start, n));
+}
+
+fn id_parse_iso8601_ms(text: Str) -> IdIsoRes {
+    let bad: IdIsoRes = IdIsoRes { ok: false, ms: 0 };
+    if id_len(text) < 19 { return bad; };
+    let year: IdIntRes = id_int_at(text, 0, 4);
+    let month: IdIntRes = id_int_at(text, 5, 2);
+    let day: IdIntRes = id_int_at(text, 8, 2);
+    let hour: IdIntRes = id_int_at(text, 11, 2);
+    let minute: IdIntRes = id_int_at(text, 14, 2);
+    let second: IdIntRes = id_int_at(text, 17, 2);
+    if !year.ok || !month.ok || !day.ok || !hour.ok || !minute.ok || !second.ok { return bad; };
+    let rest: Str = id_sub(text, 19, id_len(text) - 19);
+    let fraction_ms: i64 = 0;
+    if id_len(rest) > 0 && id_byte(rest, 0) == 46 {
+        let digits: i64 = 0;
+        while 1 + digits < id_len(rest) && id_byte(rest, 1 + digits) >= 48 && id_byte(rest, 1 + digits) <= 57 {
+            digits = digits + 1;
+        }
+        let frac: Str = id_sub(rest, 1, digits);
+        let padded: Str = frac;
+        let pad: i64 = 3 - id_len(frac);
+        if pad > 0 {
+            let pi: i64 = 0;
+            while pi < pad { padded = str_cat(padded, id_s("0")); pi = pi + 1; }
+        };
+        let fv: IdIntRes = id_int_of_string(id_sub(padded, 0, 3));
+        if !fv.ok { return bad; };
+        fraction_ms = fv.value;
+        rest = id_sub(rest, 1 + digits, id_len(rest) - 1 - digits);
+    };
+    let offset_ms: i64 = 0;
+    if id_len(rest) == 0 || id_eq(rest, id_s("Z")) || id_eq(rest, id_s("z")) {
+        offset_ms = 0;
+    } else if id_len(rest) >= 3 && (id_byte(rest, 0) == 43 || id_byte(rest, 0) == 45) {
+        let sign: i64 = 1;
+        if id_byte(rest, 0) == 45 { sign = 0 - 1; };
+        let body_parts: Vec<Str> = id_split_char(id_sub(rest, 1, id_len(rest) - 1), 58);
+        let body: Str = str_empty();
+        let bi: i64 = 0;
+        while bi < len(body_parts) { body = str_cat(body, body_parts[bi]); bi = bi + 1; }
+        let hours: IdIntRes = id_int_at(body, 0, 2);
+        if !hours.ok { return bad; };
+        let minutes: i64 = 0;
+        if id_len(body) >= 4 {
+            let mv: IdIntRes = id_int_at(body, 2, 2);
+            if !mv.ok { return bad; };
+            minutes = mv.value;
+        };
+        offset_ms = sign * ((hours.value * 60 + minutes) * 60 * 1000);
+    } else {
+        return bad;
+    };
+    let y: i64 = year.value;
+    if month.value <= 2 { y = y - 1; };
+    let era: i64 = 0;
+    if y >= 0 { era = y / 400; } else { era = (y - 399) / 400; };
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = (month.value + 9) % 12;
+    let doy: i64 = ((153 * mp + 2) / 5) + day.value - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days: i64 = era * 146097 + doe - 719468;
+    let ms: i64 = (((days * 24 + hour.value) * 60 + minute.value) * 60 + second.value) * 1000 + fraction_ms - offset_ms;
+    return IdIsoRes { ok: true, ms: ms };
+}
+
+struct IdCommandOutput {
+    token: Str,
+    has_expires: bool,
+    expires: i64,
+    bad_expiry: bool,
+}
+
+struct IdOutputRes { ok: bool, output: IdCommandOutput }
+
+fn id_parse_output(stdout: Str) -> IdOutputRes {
+    let none_res: IdOutputRes = IdOutputRes { ok: false, output: IdCommandOutput { token: str_empty(), has_expires: false, expires: 0, bad_expiry: false } };
+    let text: Str = id_trim(stdout);
+    if id_len(text) == 0 { return none_res; };
+    if id_byte(text, 0) != 123 {
+        return IdOutputRes { ok: true, output: IdCommandOutput { token: text, has_expires: false, expires: 0, bad_expiry: false } };
+    };
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    let token: Option<Str> = id_string_field(&fs, id_s("token"));
+                    match token {
+                        Some(tok) => {
+                            if id_len(tok) == 0 { none_res }
+                            else {
+                                let exp_v: Option<JsonT> = json_find_in_fields(id_s("expires_at"), &fs);
+                                match exp_v {
+                                    None => { IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: false, expires: 0, bad_expiry: false } } },
+                                    Some(value) => {
+                                        let bits: Option<u64> = id_as_float_bits(&value);
+                                        match bits {
+                                            Some(b) => {
+                                                if id_float_is_finite_bits(b) {
+                                                    IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: true, expires: id_ms_of_seconds_bits(b), bad_expiry: false } }
+                                                } else {
+                                                    IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: false, expires: 0, bad_expiry: true } }
+                                                }
+                                            },
+                                            None => {
+                                                match value {
+                                                    JsonT::JString(at) => {
+                                                        let iso: IdIsoRes = id_parse_iso8601_ms(at);
+                                                        if iso.ok {
+                                                            IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: true, expires: iso.ms, bad_expiry: false } }
+                                                        } else {
+                                                            IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: false, expires: 0, bad_expiry: true } }
+                                                        }
+                                                    },
+                                                    _ => { IdOutputRes { ok: true, output: IdCommandOutput { token: tok, has_expires: false, expires: 0, bad_expiry: true } } }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        None => { none_res }
+                    }
+                },
+                _ => { none_res }
+            }
+        },
+        None => { none_res }
+    };
+}
+
+fn id_argv_key(argv: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(argv) {
+        if i > 0 {
+            let nul: Vec<u8> = Vec::new();
+            nul.push(0 as u8);
+            out = str_cat(out, str_from_vec(nul));
+        };
+        out = str_cat(out, argv[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct IdRunRes {
+    ok: bool,
+    exit_code: i64,
+    stdout: Str,
+    truncated: bool,
+}
+
+fn id_run_command(env: &IdEnv, timeout_ms: i64, argv: &Vec<Str>) -> IdRunRes {
+    if len(argv) == 0 {
+        return IdRunRes { ok: false, exit_code: 0, stdout: str_empty(), truncated: false };
+    };
+    let key: Str = id_argv_key(argv);
+    env.cmd_log.push(key);
+    let i: i64 = 0;
+    while i < len(env.cmd_script) {
+        if id_eq(env.cmd_script[i].argv_key, key) {
+            let s: IdCmdScript = env.cmd_script[i];
+            if s.is_error {
+                return IdRunRes { ok: false, exit_code: 0, stdout: str_empty(), truncated: false };
+            };
+            return IdRunRes { ok: true, exit_code: s.exit_code, stdout: s.stdout, truncated: s.truncated };
+        };
+        i = i + 1;
+    }
+    return IdRunRes { ok: false, exit_code: 0, stdout: str_empty(), truncated: false };
+}
+
+// --- token service ---
+
+struct IdCacheRow {
+    id: Str,
+    key: Str,
+    token: Str,
+    expires: i64,
+}
+
+struct IdService {
+    identities: Vec<IdNamedInfo>,
+    cache: Vec<IdCacheRow>,
+}
+
+fn id_service_get(svc: &IdService, id: Str) -> IdInfoOpt {
+    let i: i64 = 0;
+    while i < len(svc.identities) {
+        if id_eq(svc.identities[i].id, id) {
+            return IdInfoOpt { ok: true, info: svc.identities[i].info };
+        };
+        i = i + 1;
+    }
+    return id_no_info();
+}
+
+fn id_credentials(env: &IdEnv, integration_id: Str) -> IdCredRow {
+    let i: i64 = 0;
+    while i < len(env.cred_rows) {
+        if id_eq(env.cred_rows[i].integration_id, integration_id) {
+            return env.cred_rows[i];
+        };
+        i = i + 1;
+    }
+    return IdCredRow { integration_id: integration_id, has_value: false, value: cr_blank_value() };
+}
+
+struct IdSaveOut { ok: bool, error: Str }
+
+fn id_save(env: &IdEnv, integration_id: Str, value: &CrValue) -> IdSaveOut {
+    let scripted: IdSaveRes = IdSaveRes { is_error: false, error: str_empty() };
+    if env.save_idx < len(env.save_script) {
+        scripted = env.save_script[env.save_idx];
+        env.save_idx = env.save_idx + 1;
+    };
+    env.save_log.push(integration_id);
+    env.save_values.push(cr_clone_value(value));
+    if scripted.is_error {
+        return IdSaveOut { ok: false, error: scripted.error };
+    };
+    // (id, value) :: List.remove_assoc id rows
+    let next: Vec<IdCredRow> = Vec::new();
+    next.push(IdCredRow { integration_id: integration_id, has_value: true, value: cr_clone_value(value) });
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(env.cred_rows) {
+        if !removed && id_eq(env.cred_rows[i].integration_id, integration_id) { removed = true; }
+        else { next.push(env.cred_rows[i]); };
+        i = i + 1;
+    }
+    env.cred_rows = next;
+    return IdSaveOut { ok: true, error: str_empty() };
+}
+
+struct IdTokenRes {
+    ok: bool,
+    token: Str,
+    error: IdError,
+}
+
+fn id_token_ok(token: Str) -> IdTokenRes {
+    return IdTokenRes { ok: true, token: token, error: id_err_not_found(str_empty()) };
+}
+
+fn id_token_err(error: IdError) -> IdTokenRes {
+    return IdTokenRes { ok: false, token: str_empty(), error: error };
+}
+
+fn id_sign_in_err(id: Str, identity: &IdOidc, has_reason: bool, reason: Str) -> IdTokenRes {
+    return id_token_err(id_err_sign_in(id, identity.name, has_reason, reason));
+}
+
+fn id_due(identity: &IdOidc, current: &CrValue, now: i64) -> bool {
+    if cr_expiring(current, now, id_refresh_ahead_ms()) { return true; };
+    if identity.token_kind == 2 && current.kind == 1 {
+        let id_token: Option<Str> = id_metadata_string(current, id_s("idToken"));
+        match id_token {
+            Some(tok) => {
+                if id_expiry_or_0(tok) <= now + id_refresh_ahead_ms() { return true; };
+            },
+            None => { }
+        };
+    };
+    return false;
+}
+
+struct IdValueRes {
+    ok: bool,
+    value: CrValue,
+    error: IdError,
+}
+
+fn id_oidc_token(env: &IdEnv, id: Str, identity: &IdOidc) -> IdTokenRes {
+    let row: IdCredRow = id_credentials(env, id_integration_id(id));
+    if !row.has_value || row.value.kind != 1 {
+        return id_sign_in_err(id, identity, false, str_empty());
+    };
+    let saved: CrValue = row.value;
+    if !id_owns(identity, &saved) {
+        return id_sign_in_err(id, identity, true, id_s("The saved sign-in is for a different identity provider"));
+    };
+    let now: i64 = id_now(env);
+    let value_res: IdValueRes = IdValueRes { ok: true, value: cr_clone_value(&saved), error: id_err_not_found(str_empty()) };
+    if id_due(identity, &saved, now) && !id_rejected(&saved) {
+        let refreshed: IdRefreshRes = id_refresh(env, identity, &saved);
+        if refreshed.kind == 0 {
+            let saved_out: IdSaveOut = id_save(env, id_integration_id(id), &refreshed.value);
+            if saved_out.ok {
+                value_res.ok = true;
+                value_res.value = refreshed.value;
+            } else {
+                value_res.ok = false;
+                value_res.error = id_err_token(id, identity.name, id_cat(id_s("saving the renewed credential failed: "), saved_out.error));
+            };
+        } else if refreshed.kind == 1 {
+            let invalid: CrValue = id_invalidated(&saved);
+            let saved_out: IdSaveOut = id_save(env, id_integration_id(id), &invalid);
+            if saved_out.ok {
+                value_res.ok = true;
+                value_res.value = invalid;
+            } else {
+                value_res.ok = false;
+                value_res.error = id_err_token(id, identity.name, id_cat(id_s("saving the invalidated credential failed: "), saved_out.error));
+            };
+        } else {
+            value_res.ok = false;
+            value_res.error = id_err_token(id, identity.name, id_cat(id_s("renewing the token failed: "), refreshed.message));
+        };
+    };
+    if !value_res.ok {
+        return id_token_err(value_res.error);
+    };
+    let value: CrValue = value_res.value;
+    if !id_owns(identity, &value) {
+        return id_sign_in_err(id, identity, false, str_empty());
+    };
+    if id_rejected(&value) {
+        return id_sign_in_err(id, identity, true, id_s("The sign-in expired"));
+    };
+    if identity.token_kind != 2 {
+        if value.kind == 1 { return id_token_ok(value.access); };
+        return id_sign_in_err(id, identity, false, str_empty());
+    };
+    let id_token: Option<Str> = None;
+    if value.kind == 1 { id_token = id_metadata_string(&value, id_s("idToken")); };
+    return match id_token {
+        Some(tok) => {
+            if id_len(tok) == 0 {
+                id_sign_in_err(id, identity, true, id_s("The identity provider returned no ID token"))
+            } else if id_expiry_or_0(tok) <= id_now(env) {
+                id_sign_in_err(id, identity, true, id_s("The ID token expired"))
+            } else {
+                id_token_ok(tok)
+            }
+        },
+        None => { id_sign_in_err(id, identity, true, id_s("The identity provider returned no ID token")) }
+    };
+}
+
+fn id_command_token(env: &IdEnv, svc: &IdService, id: Str, identity: &IdCommand) -> IdTokenRes {
+    let key: Str = id_argv_key(&identity.argv);
+    let now: i64 = id_now(env);
+    let ci: i64 = 0;
+    while ci < len(svc.cache) {
+        if id_eq(svc.cache[ci].id, id) && id_eq(svc.cache[ci].key, key)
+            && svc.cache[ci].expires > now + id_refresh_ahead_ms() {
+            return id_token_ok(svc.cache[ci].token);
+        };
+        ci = ci + 1;
+    }
+    if len(identity.argv) == 0 {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command is empty")));
+    };
+    let ran_cmd: IdRunRes = id_run_command(env, id_command_timeout_ms(), &identity.argv);
+    if !ran_cmd.ok {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command failed to start or did not finish within 60 seconds")));
+    };
+    if ran_cmd.exit_code != 0 {
+        return id_token_err(id_err_token(id, identity.name, id_cat(id_s("the command exited with status "), id_i64_str(ran_cmd.exit_code))));
+    };
+    if ran_cmd.truncated {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command printed more than 1 MiB")));
+    };
+    let parsed: IdOutputRes = id_parse_output(ran_cmd.stdout);
+    if !parsed.ok {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command printed no token")));
+    };
+    if parsed.output.bad_expiry {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command printed an expires_at that is neither ISO 8601 nor Unix seconds")));
+    };
+    let ran: i64 = id_now(env);
+    if parsed.output.has_expires && parsed.output.expires <= ran {
+        return id_token_err(id_err_token(id, identity.name, id_s("the command printed a token that has already expired")));
+    };
+    let expires: i64 = ran + id_command_ttl_ms();
+    if parsed.output.has_expires { expires = parsed.output.expires; };
+    let replaced: bool = false;
+    let i: i64 = 0;
+    while i < len(svc.cache) && !replaced {
+        if id_eq(svc.cache[i].id, id) {
+            svc.cache[i].key = key;
+            svc.cache[i].token = parsed.output.token;
+            svc.cache[i].expires = expires;
+            replaced = true;
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        svc.cache.push(IdCacheRow { id: id, key: key, token: parsed.output.token, expires: expires });
+    };
+    return id_token_ok(parsed.output.token);
+}
+
+fn id_service_token(env: &IdEnv, svc: &IdService, id: Str) -> IdTokenRes {
+    let found: IdInfoOpt = id_service_get(svc, id);
+    if !found.ok {
+        return id_token_err(id_err_not_found(id));
+    };
+    if found.info.kind == 1 {
+        let cmd: IdCommand = found.info.command;
+        return id_command_token(env, svc, id, &cmd);
+    };
+    let oidc: IdOidc = found.info.oidc;
+    return id_oidc_token(env, id, &oidc);
+}
+
+struct IdHeadersRes {
+    ok: bool,
+    has: bool,
+    headers: Vec<IdPair>,
+    error: IdError,
+}
+
+fn id_service_headers(env: &IdEnv, svc: &IdService, has_headers: bool, headers: &Vec<IdPair>) -> IdHeadersRes {
+    if !has_headers {
+        return IdHeadersRes { ok: true, has: false, headers: Vec::new(), error: id_err_not_found(str_empty()) };
+    };
+    let ids: Vec<Str> = id_referenced(headers);
+    if len(ids) == 0 {
+        let out: Vec<IdPair> = Vec::new();
+        let i: i64 = 0;
+        while i < len(headers) { out.push(headers[i]); i = i + 1; }
+        return IdHeadersRes { ok: true, has: true, headers: out, error: id_err_not_found(str_empty()) };
+    };
+    let tokens: Vec<IdPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let got: IdTokenRes = id_service_token(env, svc, ids[i]);
+        if !got.ok {
+            return IdHeadersRes { ok: false, has: false, headers: Vec::new(), error: got.error };
+        };
+        tokens.push(id_pair(ids[i], got.token));
+        i = i + 1;
+    }
+    let out: Vec<IdPair> = Vec::new();
+    i = 0;
+    while i < len(headers) {
+        out.push(id_pair(headers[i].k, id_fill_value(&tokens, headers[i].v)));
+        i = i + 1;
+    }
+    return IdHeadersRes { ok: true, has: true, headers: out, error: id_err_not_found(str_empty()) };
+}

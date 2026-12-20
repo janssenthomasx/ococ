@@ -1,0 +1,1290 @@
+@import "../src/identity.sla";
+
+fn l(s: string) -> Str { return str_from_string(s); }
+fn n_str(n: i64) -> Str { return id_i64_str(n); }
+fn b_str(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < id_len(s) {
+        let c: i64 = id_byte(s, i);
+        if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c >= 32 && c < 127 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn out_line(s: Str) { str_println(s); }
+
+fn line2(a: Str, b: Str) { out_line(id_cat3(a, l("|"), b)); }
+fn line3(a: Str, b: Str, c: Str) { out_line(id_cat5(a, l("|"), b, l("|"), c)); }
+fn line4(a: Str, b: Str, c: Str, d: Str) {
+    out_line(id_cat(id_cat5(a, l("|"), b, l("|"), c), id_cat(l("|"), d)));
+}
+fn line5(a: Str, b: Str, c: Str, d: Str, e: Str) {
+    out_line(id_cat(id_cat(id_cat5(a, l("|"), b, l("|"), c), id_cat(l("|"), d)), id_cat(l("|"), e)));
+}
+fn line6(a: Str, b: Str, c: Str, d: Str, e: Str, f: Str) {
+    out_line(id_cat(id_cat(id_cat(id_cat5(a, l("|"), b, l("|"), c), id_cat(l("|"), d)), id_cat(l("|"), e)), id_cat(l("|"), f)));
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let d: u64 = (v >> (i * 4)) & 15;
+        if d < 10 { out.push((48 + (d as i64)) as u8); }
+        else { out.push((87 + (d as i64)) as u8); };
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn json_canon(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { l("null") },
+        JsonT::JBool(b) => { id_cat(l("b:"), b_str(b)) },
+        JsonT::JNumber(raw) => { id_cat(l("n:"), raw) },
+        JsonT::JString(s) => { id_cat(l("s:"), esc(s)) },
+        JsonT::JArray(items) => {
+            let out: Str = l("a:[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, l(",")); };
+                out = str_cat(out, json_canon(&items[i]));
+                i = i + 1;
+            }
+            id_cat(out, l("]"))
+        },
+        JsonT::JObject(fields) => {
+            let out2: Str = l("o:{");
+            let i2: i64 = 0;
+            while i2 < len(fields) {
+                if i2 > 0 { out2 = str_cat(out2, l(",")); };
+                out2 = id_cat4(out2, esc(fields[i2].key), l("="), json_canon(&fields[i2].value));
+                i2 = i2 + 1;
+            }
+            id_cat(out2, l("}"))
+        }
+    };
+}
+
+fn meta_canon(v: &CrValue) -> Str {
+    if !v.has_metadata { return l("none"); };
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v.metadata) {
+        if i > 0 { out = str_cat(out, l(";")); };
+        out = id_cat4(out, esc(v.metadata[i].key), l("="), json_canon(&v.metadata[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn value_canon(v: &CrValue) -> Str {
+    if v.kind == 0 {
+        return id_cat4(l("key|"), esc(v.key), l("|"), meta_canon(v));
+    };
+    if v.kind == 1 {
+        return id_cat(id_cat5(l("oauth|"), esc(v.method_id), l("|"), esc(v.refresh), l("|")), id_cat4(esc(v.access), l("|"), n_str(v.expires), id_cat(l("|"), meta_canon(v))));
+    };
+    return id_cat4(l("external|"), esc(v.method_id), l("|"), meta_canon(v));
+}
+
+fn opt_str_canon(has: bool, v: Str) -> Str {
+    if has { return esc(v); };
+    return l("none");
+}
+
+fn info_canon(r: &IdInfoOpt) -> Str {
+    if !r.ok { return l("none"); };
+    if r.info.kind == 0 {
+        let o: IdOidc = r.info.oidc;
+        let token: Str = l("none");
+        if o.token_kind == 1 { token = l("access"); }
+        else if o.token_kind == 2 { token = l("id"); };
+        let port: Str = l("none");
+        if o.has_callback_port { port = n_str(o.callback_port); };
+        return id_cat(id_cat5(l("oidc|"), esc(o.name), l("|"), esc(o.issuer), l("|")), id_cat(id_cat5(esc(o.client_id), l("|secret="), opt_str_canon(o.has_secret, o.secret), l("|scope="), opt_str_canon(o.has_scope, o.scope)), id_cat5(l("|token="), token, l("|port="), port, id_cat(l("|redirect="), opt_str_canon(o.has_redirect, o.redirect_uri)))));
+    };
+    let c: IdCommand = r.info.command;
+    let argv: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(c.argv) {
+        if i > 0 { argv = str_cat(argv, l(",")); };
+        argv = str_cat(argv, esc(c.argv[i]));
+        i = i + 1;
+    }
+    return id_cat4(l("command|"), esc(c.name), l("|"), argv);
+}
+
+fn error_canon(e: &IdError) -> Str {
+    if e.kind == 0 { return id_cat(l("not_found|"), esc(e.identity)); };
+    if e.kind == 1 {
+        return id_cat(id_cat5(l("sign_in|"), esc(e.identity), l("|"), esc(e.name), l("|reason=")), opt_str_canon(e.has_reason, e.reason));
+    };
+    return id_cat4(l("token|"), esc(e.identity), l("|"), id_cat(esc(e.name), id_cat(l("|"), esc(e.detail))));
+}
+
+fn show_token_result(tag: Str, r: &IdTokenRes) {
+    if r.ok {
+        line3(tag, l("ok"), esc(r.token));
+    } else {
+        line3(tag, l("error"), error_canon(&r.error));
+        line2(id_cat(tag, l(".msg")), esc(id_error_message(&r.error)));
+    };
+}
+
+fn pairs_canon(pairs: &Vec<IdPair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = str_cat(out, l(";")); };
+        out = id_cat4(out, esc(pairs[i].k), l("="), esc(pairs[i].v));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn show_req_log(tag: Str, env: &IdEnv) {
+    let i: i64 = 0;
+    while i < len(env.req_log) {
+        let r: IdReqLog = env.req_log[i];
+        line5(id_cat(tag, id_cat(l(".req"), n_str(i))), r.meth, esc(r.url), pairs_canon(&r.headers), esc(r.body));
+        i = i + 1;
+    }
+}
+
+fn show_respond_log(tag: Str, env: &IdEnv) {
+    let i: i64 = 0;
+    while i < len(env.respond_log) {
+        let r: IdRespond = env.respond_log[i];
+        line5(id_cat(tag, id_cat(l(".resp"), n_str(i))), n_str(r.status), esc(r.content_type), n_str(id_len(r.body)), esc(r.body));
+        i = i + 1;
+    }
+}
+
+fn show_logs(tag: Str, env: &IdEnv) {
+    show_req_log(tag, env);
+    show_respond_log(tag, env);
+    line2(id_cat(tag, l(".nowcalls")), n_str(env.now_idx));
+    line2(id_cat(tag, l(".closes")), n_str(env.close_count));
+    let i: i64 = 0;
+    while i < len(env.listen_log) {
+        let entry: Str = env.listen_log[i];
+        let colon: i64 = id_rindex(entry, 58);
+        let host: Str = id_sub(entry, 0, colon);
+        let port: Str = id_sub(entry, colon + 1, id_len(entry) - colon - 1);
+        line3(id_cat(tag, id_cat(l(".listen"), n_str(i))), esc(host), port);
+        i = i + 1;
+    }
+}
+
+fn resp(status: i64, body: Str) -> IdTransportResp {
+    return IdTransportResp { is_error: false, error: str_empty(), status: status, body: body };
+}
+
+fn err_resp(message: Str) -> IdTransportResp {
+    return IdTransportResp { is_error: true, error: message, status: 0, body: str_empty() };
+}
+
+fn new_env() -> IdEnv {
+    let env: IdEnv = id_blank_env();
+    env.state_value = l("test-state");
+    env.verifier_value = l("test-verifier");
+    return env;
+}
+
+fn base_oidc() -> IdOidc {
+    let o: IdOidc = id_blank_oidc();
+    o.name = l("Acme");
+    o.issuer = l("https://idp.example");
+    o.client_id = l("client-1");
+    return o;
+}
+
+fn meta_body(issuer: Str, auth_ep: Str, token_ep: Str, methods: Vec<Str>) -> Str {
+    let mj: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(methods) {
+        if i > 0 { mj = str_cat(mj, l(",")); };
+        mj = id_cat3(mj, l("\""), id_cat(methods[i], l("\"")));
+        i = i + 1;
+    }
+    return id_cat(id_cat5(l("{\"issuer\":\""), issuer, l("\",\"authorization_endpoint\":\""), auth_ep, l("\",\"token_endpoint\":\"")), id_cat4(token_ep, l("\",\"token_endpoint_auth_methods_supported\":["), mj, l("]}")));
+}
+
+fn std_meta_body() -> Str {
+    let methods: Vec<Str> = Vec::new();
+    methods.push(l("client_secret_basic"));
+    methods.push(l("client_secret_post"));
+    return meta_body(l("https://idp.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), methods);
+}
+
+fn jwt(payload: Str) -> Str {
+    return id_cat3(l("eyJhbGciOiJub25lIn0."), id_b64_encode(payload, true, false), l(".sig"));
+}
+
+fn std_meta_fields(issuer: Str, client_id: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = cr_push_field(fields, l("issuer"), id_jstr(issuer));
+    fields = cr_push_field(fields, l("client_id"), id_jstr(client_id));
+    return fields;
+}
+
+fn mk_oauth(method_id: Str, refresh: Str, access: Str, expires: i64, has_meta: bool, fields: Vec<JsonTField>) -> CrValue {
+    return cr_oauth_value(method_id, refresh, access, expires, has_meta, fields);
+}
+
+fn std_oauth() -> CrValue {
+    return mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("client-1")));
+}
+
+fn strs1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn strs2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn strs3(a: Str, b: Str, c: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn strs4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); return v; }
+
+fn prep_case(tag: Str, server: Str, url: Str) {
+    let r: IdStrRes = idm_prepare_authorization_url(server, url);
+    if r.ok { line3(tag, l("ok"), esc(r.value)); }
+    else { line3(tag, l("error"), esc(r.error)); };
+}
+
+fn auth_case(tag: Str, supported: Vec<Str>, has_secret: bool, secret: Str) {
+    let a: IdTokenAuth = idm_token_client_auth(&supported, false, str_empty(), l("cid"), has_secret, secret);
+    line3(tag, pairs_canon(&a.headers), pairs_canon(&a.fields));
+}
+
+fn oe_case(tag: Str, body: Str) {
+    let e: IdOauthError = idm_parse_oauth_error(body);
+    line4(tag, esc(e.code), esc(e.message), opt_str_canon(e.has_uri, e.uri));
+}
+
+fn val_case(tag: Str, expected: Str, meta_json: Str) {
+    let parsed: Option<JsonT> = jsonm_parse(meta_json);
+    match parsed {
+        Some(j) => {
+            let decoded: IdMetadataOpt = idm_decode_metadata(&j);
+            if decoded.ok {
+                let v: IdStrRes = idm_validate_issuer(expected, &decoded.metadata);
+                if v.ok { line2(tag, l("ok")); }
+                else { line3(tag, l("error"), esc(v.error)); };
+            } else { line2(tag, l("nodecode")); };
+        },
+        None => { line2(tag, l("noparse")); }
+    };
+}
+
+fn qp_case(tag: Str, url: Str) {
+    let params: Vec<IdPair> = idx_query_params(url);
+    line2(tag, pairs_canon(&params));
+}
+
+fn pasted_case(tag: Str, text: Str) {
+    let r: IdPastedRes = idx_pasted(l("test-state"), text);
+    if r.kind == 0 { line3(tag, l("error"), esc(r.error)); }
+    else if r.kind == 1 { line4(tag, l("provider_error"), esc(r.error), pairs_canon(&r.params)); }
+    else { line4(tag, l("code"), esc(r.code), pairs_canon(&r.params)); };
+}
+
+fn const_cases() {
+    line2(l("const.method_id"), id_method_id());
+    line2(l("const.integration"), id_integration_id(l("acme")));
+    line2(l("const.refresh_ahead"), n_str(id_refresh_ahead_ms()));
+    line2(l("const.command_ttl"), n_str(id_command_ttl_ms()));
+    line2(l("const.command_timeout"), n_str(id_command_timeout_ms()));
+    line2(l("const.default_scope"), id_default_scope());
+    line2(l("const.unknown_lifetime"), n_str(id_unknown_lifetime_ms()));
+    let urls: Vec<Str> = idm_metadata_urls(l("https://idp.example/tenant/"));
+    let i: i64 = 0;
+    while i < len(urls) {
+        line2(id_cat(l("mcp.urls"), n_str(i)), esc(urls[i]));
+        i = i + 1;
+    }
+    let urls2: Vec<Str> = idm_metadata_urls(l("not a url"));
+    line2(l("mcp.urls_bad"), n_str(len(urls2)));
+    let u1: Str = idm_authorization_url(l("https://idp.example/authorize"), l("client-1"), l("http://127.0.0.1:8080/cb"), true, l("openid profile"), l("st"), l("verifier-1"), false, str_empty());
+    line2(l("mcp.auth_url"), esc(u1));
+    let u2: Str = idm_authorization_url(l("https://idp.example/authorize?x=1"), l("c&="), l("http://127.0.0.1/cb"), false, str_empty(), l("s t"), str_empty(), true, l("https://res.example"));
+    line2(l("mcp.auth_url2"), esc(u2));
+    prep_case(l("mcp.prep.google"), l("https://accounts.google.com"), l("https://accounts.google.com/o/oauth2/auth?client_id=x"));
+    prep_case(l("mcp.prep.google_has"), l("https://accounts.google.com"), l("https://accounts.google.com/auth?access_type=online"));
+    prep_case(l("mcp.prep.google_noq"), l("https://accounts.google.com"), l("https://accounts.google.com/auth"));
+    prep_case(l("mcp.prep.evil"), l("https://accounts.google.com.evil.com"), l("https://accounts.google.com.evil.com/auth"));
+    prep_case(l("mcp.prep.ftp"), l("ftp://idp.example"), l("ftp://idp.example/auth"));
+    prep_case(l("mcp.prep.bare"), l("x"), l("notaurl"));
+    prep_case(l("mcp.prep.empty_scheme"), l("x"), l("://x"));
+    prep_case(l("mcp.prep.port"), l("https://accounts.google.com:443"), l("https://accounts.google.com:443/auth"));
+    auth_case(l("mcp.auth.basic"), strs1(l("client_secret_basic")), true, l("s&c=r et"));
+    auth_case(l("mcp.auth.post"), strs1(l("client_secret_post")), true, l("pw"));
+    auth_case(l("mcp.auth.none_only"), strs1(l("none")), true, l("pw"));
+    auth_case(l("mcp.auth.undeclared"), Vec::new(), true, l("pw"));
+    auth_case(l("mcp.auth.pk"), strs1(l("private_key_jwt")), true, l("pw"));
+    auth_case(l("mcp.auth.nosecret"), strs1(l("client_secret_basic")), false, str_empty());
+    auth_case(l("mcp.auth.emptysecret"), strs1(l("client_secret_basic")), true, str_empty());
+    oe_case(l("mcp.oe.full"), l("{\"error\":\"invalid_grant\",\"error_description\":\"bad grant\",\"error_uri\":\"https://e.example\"}"));
+    oe_case(l("mcp.oe.nodesc"), l("{\"error\":\"invalid_client\"}"));
+    oe_case(l("mcp.oe.emptydesc"), l("{\"error\":\"invalid_client\",\"error_description\":\"\"}"));
+    oe_case(l("mcp.oe.emptycode"), l("{\"error\":\"\"}"));
+    oe_case(l("mcp.oe.html"), l("<html>bad</html>"));
+    oe_case(l("mcp.oe.array"), l("[]"));
+    val_case(l("mcp.val.slash"), l("https://idp.example"), l("{\"issuer\":\"https://idp.example/\"}"));
+    val_case(l("mcp.val.case"), l("https://idp.example"), l("{\"issuer\":\"https://IDP.EXAMPLE\"}"));
+    val_case(l("mcp.val.port"), l("https://idp.example:443"), l("{\"issuer\":\"https://idp.example\"}"));
+    val_case(l("mcp.val.missing"), l("https://idp.example"), l("{}"));
+    val_case(l("mcp.val.query"), l("https://idp.example?x=1"), l("{\"issuer\":\"https://idp.example?x=1\"}"));
+    val_case(l("mcp.val.httpport"), l("http://idp.example:80/a"), l("{\"issuer\":\"http://idp.example/a/\"}"));
+    qp_case(l("idx.qp.basic"), l("http://x/cb?a=1&b=two+words&c=%41%zz&d"));
+    qp_case(l("idx.qp.fragment"), l("http://x/cb#state=s&code=c"));
+    qp_case(l("idx.qp.query_frag"), l("http://x/cb?a=1#frag"));
+    qp_case(l("idx.qp.empty"), l("http://x/cb?"));
+    qp_case(l("idx.qp.none"), l("http://x/cb"));
+    pasted_case(l("idx.pasted.nourl"), l("hello"));
+    pasted_case(l("idx.pasted.wrongstate"), l("http://x/cb?state=no&code=c"));
+    pasted_case(l("idx.pasted.code"), l("http://x/cb?state=test-state&code=c1&iss=https%3A%2F%2Fidp.example"));
+    pasted_case(l("idx.pasted.err"), l("http://x/cb?state=test-state&error=access_denied&error_description=Nope"));
+    pasted_case(l("idx.pasted.errempty"), l("http://x/cb?state=test-state&error=access_denied&error_description="));
+    pasted_case(l("idx.pasted.frag"), l("http://x/cb#state=test-state&code=c"));
+    pasted_case(l("idx.pasted.nocode"), l("http://x/cb?state=test-state"));
+    pasted_case(l("idx.pasted.trim"), l("  http://x/cb?state=test-state&code=c2  "));
+    line2(l("idx.b64"), esc(id_base64url_decode(l("eyJleHAiOjF9=="))));
+    line2(l("idx.b64.std"), esc(id_base64url_decode(l("aGVsbG8+/w=="))));
+    line2(l("idx.b64.bad"), esc(id_base64url_decode(l("!!!"))));
+    line2(l("idx.b64.partial"), esc(id_base64url_decode(l("YQ"))));
+}
+
+fn info_case(tag: Str, text: Str) {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(j) => {
+            let r: IdInfoOpt = id_info_of_json(&j);
+            line2(tag, info_canon(&r));
+        },
+        None => { line2(tag, l("noparse")); }
+    };
+}
+
+fn conf_case(tag: Str, docs: Vec<Str>) {
+    let parsed: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(docs) {
+        let p: Option<JsonT> = jsonm_parse(docs[i]);
+        match p {
+            Some(j) => { parsed.push(j); },
+            None => { parsed.push(JsonT::JNull); }
+        };
+        i = i + 1;
+    }
+    let result: Vec<IdNamedInfo> = id_configured(&parsed);
+    let out: Str = str_empty();
+    i = 0;
+    while i < len(result) {
+        if i > 0 { out = str_cat(out, l(";")); };
+        out = id_cat4(out, esc(result[i].id), l("="), id_name_of(&result[i].info));
+        i = i + 1;
+    }
+    line2(tag, out);
+}
+
+fn info_cases() {
+    info_case(l("info.oidc_full"), l("{\"type\":\"oidc\",\"name\":\"Acme\",\"issuer\":\"https://idp.example\",\"client_id\":\"c1\",\"client_secret\":\"shh\",\"scope\":\"openid email\",\"token\":\"id\",\"callback_port\":8080,\"redirect_uri\":\"http://127.0.0.1:8080/cb\"}"));
+    info_case(l("info.oidc_min"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\"}"));
+    info_case(l("info.token_access"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"token\":\"access\"}"));
+    info_case(l("info.token_other"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"token\":\"ID\"}"));
+    info_case(l("info.port0"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":0}"));
+    info_case(l("info.port65535"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":65535}"));
+    info_case(l("info.port65536"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":65536}"));
+    info_case(l("info.portfloat"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":8080.5}"));
+    info_case(l("info.portexp"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":1e2}"));
+    info_case(l("info.portstr"), l("{\"type\":\"oidc\",\"name\":\"A\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":\"8080\"}"));
+    info_case(l("info.missing_issuer"), l("{\"type\":\"oidc\",\"name\":\"A\",\"client_id\":\"c\"}"));
+    info_case(l("info.name_num"), l("{\"type\":\"oidc\",\"name\":5,\"issuer\":\"i\",\"client_id\":\"c\"}"));
+    info_case(l("info.dup_name"), l("{\"type\":\"oidc\",\"name\":\"first\",\"name\":\"second\",\"issuer\":\"i\",\"client_id\":\"c\"}"));
+    info_case(l("info.command"), l("{\"type\":\"command\",\"name\":\"Cmd\",\"command\":[\"/bin/echo\",\"hi\"]}"));
+    info_case(l("info.command_empty"), l("{\"type\":\"command\",\"name\":\"Cmd\",\"command\":[]}"));
+    info_case(l("info.command_mixed"), l("{\"type\":\"command\",\"name\":\"Cmd\",\"command\":[\"a\",1]}"));
+    info_case(l("info.command_notarray"), l("{\"type\":\"command\",\"name\":\"Cmd\",\"command\":\"echo\"}"));
+    info_case(l("info.command_noname"), l("{\"type\":\"command\",\"command\":[\"a\"]}"));
+    info_case(l("info.type_other"), l("{\"type\":\"saml\",\"name\":\"A\"}"));
+    info_case(l("info.type_missing"), l("{\"name\":\"A\"}"));
+    info_case(l("info.array"), l("[1,2]"));
+    info_case(l("info.string"), l("\"oidc\""));
+    conf_case(l("conf.override"), strs3(
+        l("{\"a\":{\"type\":\"oidc\",\"name\":\"A1\",\"issuer\":\"i\",\"client_id\":\"c\"},\"b\":{\"type\":\"command\",\"name\":\"B1\",\"command\":[\"x\"]}}"),
+        l("{\"a\":{\"type\":\"oidc\",\"name\":\"A2\",\"issuer\":\"i\",\"client_id\":\"c\"},\"c\":{\"type\":\"nope\"}}"),
+        l("{\"b\":{\"type\":\"command\",\"name\":\"B2\",\"command\":[\"y\"]}}")));
+    conf_case(l("conf.nonobject"), strs2(l("42"), l("{\"a\":{\"type\":\"command\",\"name\":\"A\",\"command\":[]}}")));
+    conf_case(l("conf.dupkey"), strs1(l("{\"a\":{\"type\":\"command\",\"name\":\"A1\",\"command\":[]},\"a\":{\"type\":\"command\",\"name\":\"A2\",\"command\":[]}}")));
+    conf_case(l("conf.empty"), Vec::new());
+    conf_case(l("conf.order"), strs1(l("{\"x\":{\"type\":\"command\",\"name\":\"X\",\"command\":[]},\"y\":{\"type\":\"command\",\"name\":\"Y\",\"command\":[]},\"z\":{\"type\":\"command\",\"name\":\"Z\",\"command\":[]}}")));
+}
+
+fn show_err(tag: Str, e: IdError) {
+    line2(tag, error_canon(&e));
+    line2(id_cat(tag, l(".msg")), esc(id_error_message(&e)));
+}
+
+fn ref_case(tag: Str, headers: Vec<IdPair>) {
+    let refs: Vec<Str> = id_referenced(&headers);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(refs) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, esc(refs[i]));
+        i = i + 1;
+    }
+    line2(tag, out);
+}
+
+fn pairs1(k: Str, v: Str) -> Vec<IdPair> { let p: Vec<IdPair> = Vec::new(); p.push(id_pair(k, v)); return p; }
+fn pairs2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<IdPair> { let p: Vec<IdPair> = Vec::new(); p.push(id_pair(k1, v1)); p.push(id_pair(k2, v2)); return p; }
+
+fn header_cases() {
+    show_err(l("err.not_found"), id_err_not_found(l("acme")));
+    show_err(l("err.signin_reason"), id_err_sign_in(l("acme"), l("Acme"), true, l("The sign-in expired")));
+    show_err(l("err.signin_plain"), id_err_sign_in(l("acme"), l("Acme"), false, str_empty()));
+    show_err(l("err.token"), id_err_token(l("acme"), l("Acme"), l("boom")));
+    ref_case(l("ref.basic"), pairs1(l("A"), l("Bearer {identity:acme}")));
+    ref_case(l("ref.multi"), pairs2(l("A"), l("{identity:a} and {identity:b}"), l("B"), l("{identity:a} again {identity:c}")));
+    ref_case(l("ref.empty_id"), pairs1(l("A"), l("{identity:}")));
+    ref_case(l("ref.unterminated"), pairs1(l("A"), l("{identity:abc")));
+    ref_case(l("ref.exact_end"), pairs1(l("A"), l("{identity:x}")));
+    ref_case(l("ref.nested"), pairs1(l("A"), l("{identity:{identity:x}}")));
+    ref_case(l("ref.brace_in_id"), pairs1(l("A"), l("{identity:a{b}c}")));
+    ref_case(l("ref.none"), pairs2(l("A"), l("plain"), l("B"), l("{other:x}")));
+    ref_case(l("ref.empty"), Vec::new());
+    let ta: Vec<IdPair> = pairs1(l("a"), l("TA"));
+    line2(l("fill.basic"), esc(id_fill_value(&ta, l("{identity:a}-{identity:b}-{identity:a}"))));
+    line2(l("fill.partial"), esc(id_fill_value(&ta, l("x{identity:a"))));
+    line2(l("fill.empty_id"), esc(id_fill_value(&ta, l("{identity:}"))));
+    let no_pairs: Vec<IdPair> = Vec::new();
+    line2(l("fill.plain"), esc(id_fill_value(&no_pairs, l("nothing"))));
+    let ab: Vec<IdPair> = pairs2(l("a"), l("1"), l("b"), l("2"));
+    line2(l("fill.adjacent"), esc(id_fill_value(&ab, l("{identity:a}{identity:b}"))));
+    let bh: Vec<IdPair> = Vec::new();
+    bh.push(id_pair(l("Authorization"), l("old")));
+    bh.push(id_pair(l("authorization"), l("older")));
+    bh.push(id_pair(l("X"), l("1")));
+    bh.push(id_pair(l("AUTHORIZATION"), l("x")));
+    bh.push(id_pair(l(" Authorization"), l("spaced")));
+    let b1: Vec<IdPair> = id_bearer(&bh, l("tok"));
+    line2(l("bearer.replace"), pairs_canon(&b1));
+    let b2: Vec<IdPair> = id_bearer(&no_pairs, l("tok"));
+    line2(l("bearer.empty"), pairs_canon(&b2));
+    let rh1: Vec<IdPair> = pairs1(l("A"), l("{identity:acme}"));
+    let rf1: Vec<IdPair> = pairs1(l("A"), l("filled"));
+    let r1: Vec<IdPair> = id_request_headers(l("acme"), l("tok"), &rh1, &rf1);
+    line2(l("reqh.referenced"), pairs_canon(&r1));
+    let rh2: Vec<IdPair> = pairs1(l("A"), l("{identity:other}"));
+    let r2: Vec<IdPair> = id_request_headers(l("acme"), l("tok"), &rh2, &rf1);
+    line2(l("reqh.bearer"), pairs_canon(&r2));
+    owns_cases();
+    inv_cases();
+}
+
+fn owns_case(tag: Str, identity: IdOidc, v: CrValue) {
+    line2(tag, b_str(id_owns(&identity, &v)));
+}
+
+fn owns_cases() {
+    let idp: IdOidc = base_oidc();
+    owns_case(l("owns.ok"), idp, std_oauth());
+    owns_case(l("owns.slashes"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://idp.example///"), l("client-1"))));
+    owns_case(l("owns.client"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("other"))));
+    owns_case(l("owns.method"), idp, mk_oauth(l("other"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("client-1"))));
+    owns_case(l("owns.nometa"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, false, Vec::new()));
+    let f1: Vec<JsonTField> = Vec::new();
+    f1 = cr_push_field(f1, l("client_id"), id_jstr(l("client-1")));
+    owns_case(l("owns.noissuer"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, f1));
+    let f2: Vec<JsonTField> = Vec::new();
+    f2 = cr_push_field(f2, l("issuer"), JsonT::JNumber(l("5")));
+    f2 = cr_push_field(f2, l("client_id"), id_jstr(l("client-1")));
+    owns_case(l("owns.issuernum"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, f2));
+    owns_case(l("owns.key"), idp, cr_key_value(l("k"), false, Vec::new()));
+    owns_case(l("owns.external"), idp, cr_external_value(l("oidc"), true, std_meta_fields(l("https://idp.example"), l("client-1"))));
+}
+
+fn inv_case(tag: Str, v: CrValue) {
+    let inv: CrValue = id_invalidated(&v);
+    line2(tag, value_canon(&inv));
+    line2(id_cat(tag, l(".rejected")), b_str(id_rejected(&v)));
+    line2(id_cat(tag, l(".inv_rejected")), b_str(id_rejected(&inv)));
+}
+
+fn inv_cases() {
+    inv_case(l("inv.oauth"), std_oauth());
+    inv_case(l("inv.nometa"), mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, false, Vec::new()));
+    let f1: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    f1 = cr_push_field(f1, l("rejected"), JsonT::JBool(false));
+    f1 = cr_push_field(f1, l("rejected"), JsonT::JBool(true));
+    inv_case(l("inv.dup_rejected"), mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, f1));
+    let f2: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    f2 = cr_push_field(f2, l("rejected"), JsonT::JBool(false));
+    inv_case(l("inv.rejected_false"), mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, f2));
+    let f3: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    f3 = cr_push_field(f3, l("rejected"), id_jstr(l("yes")));
+    inv_case(l("inv.rejected_str"), mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, f3));
+    inv_case(l("inv.key"), cr_key_value(l("k"), false, Vec::new()));
+}
+
+fn claims_case(tag: Str, token: Str) {
+    let c: IdClaimsOpt = id_claims(token);
+    if !c.ok {
+        line2(tag, l("none"));
+    } else {
+        let exp: Str = l("none");
+        if c.claims.has_exp { exp = hex16(c.claims.exp_bits); };
+        line5(tag, id_cat(l("exp="), exp), id_cat(l("email="), opt_str_canon(c.claims.has_email, c.claims.email)), id_cat(l("pref="), opt_str_canon(c.claims.has_pref, c.claims.pref)), id_cat(l("name="), opt_str_canon(c.claims.has_name, c.claims.claim_name)));
+    };
+    let e: IdExpiryRes = id_expiry(token);
+    let es: Str = l("none");
+    if e.ok { es = n_str(e.ms); };
+    line2(id_cat(tag, l(".expiry")), es);
+}
+
+fn status_case(tag: Str, identity: IdOidc, credential: CrValue) {
+    let s: IdStatusRes = id_sign_in_status(&identity, &credential);
+    let ss: Str = l("none");
+    if s.has { ss = id_cat3(esc(s.status), l(":"), esc(s.message)); };
+    line3(tag, ss, esc(id_sign_in_label(&identity, &credential)));
+}
+
+fn claims_cases() {
+    claims_case(l("claims.full"), jwt(l("{\"exp\":2000000000,\"email\":\"a@b.c\",\"preferred_username\":\"pu\",\"name\":\"Nm\"}")));
+    claims_case(l("claims.exp_float"), jwt(l("{\"exp\":2000000000.5}")));
+    claims_case(l("claims.exp_frac"), jwt(l("{\"exp\":123.4567}")));
+    claims_case(l("claims.exp_small"), jwt(l("{\"exp\":0.0009}")));
+    claims_case(l("claims.exp_neg"), jwt(l("{\"exp\":-1.5}")));
+    claims_case(l("claims.exp_sci"), jwt(l("{\"exp\":1e3}")));
+    claims_case(l("claims.exp_huge"), jwt(l("{\"exp\":1e15}")));
+    claims_case(l("claims.exp_str"), jwt(l("{\"exp\":\"2000\"}")));
+    claims_case(l("claims.no_exp"), jwt(l("{\"email\":\"x@y.z\"}")));
+    claims_case(l("claims.array"), jwt(l("[1,2]")));
+    claims_case(l("claims.badjson"), jwt(l("{oops")));
+    claims_case(l("claims.one_part"), l("onlyone"));
+    claims_case(l("claims.empty_payload"), l("a..c"));
+    claims_case(l("claims.short_payload"), l("a.b"));
+    claims_case(l("claims.padded"), id_cat3(l("h."), id_b64_encode(l("{\"exp\":1}"), true, false), l("==.s")));
+    claims_case(l("claims.empty"), str_empty());
+    let idp: IdOidc = base_oidc();
+    let idp_id: IdOidc = base_oidc();
+    idp_id.token_kind = 2;
+    si_case(l("signin.required"), l("acme"), idp, true);
+    si_case(l("signin.optional"), l("acme"), idp, false);
+    let good_id_token: Str = jwt(l("{\"exp\":2000000000,\"email\":\"a@b.c\",\"preferred_username\":\"pu\",\"name\":\"Nm\"}"));
+    status_case(l("status.ok"), idp, std_oauth());
+    let fr: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fr = cr_push_field(fr, l("rejected"), JsonT::JBool(true));
+    status_case(l("status.rejected"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fr));
+    status_case(l("status.id_missing"), idp_id, std_oauth());
+    let fi: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fi = cr_push_field(fi, l("idToken"), id_jstr(good_id_token));
+    status_case(l("status.id_ok"), idp_id, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fi));
+    status_case(l("status.wrong"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://other.example"), l("client-1"))));
+    status_case(l("status.key"), idp, cr_key_value(l("k"), false, Vec::new()));
+    let fp: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fp = cr_push_field(fp, l("idToken"), id_jstr(jwt(l("{\"preferred_username\":\"pu\",\"name\":\"Nm\"}"))));
+    status_case(l("status.label_pref"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fp));
+    let fn2: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fn2 = cr_push_field(fn2, l("idToken"), id_jstr(jwt(l("{\"name\":\"Nm\"}"))));
+    status_case(l("status.label_name"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fn2));
+    let fb: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fb = cr_push_field(fb, l("idToken"), id_jstr(l("x")));
+    status_case(l("status.label_bad"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fb));
+    let fe: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fe = cr_push_field(fe, l("idToken"), id_jstr(jwt(l("{}"))));
+    status_case(l("status.label_empty_claims"), idp, mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fe));
+}
+
+fn si_case(tag: Str, id: Str, identity: IdOidc, required: bool) {
+    let s: IdSignIn = id_sign_in(id, &identity, required);
+    let req: Str = l("none");
+    if s.has_required { req = id_cat3(esc(s.req_status), l(":"), esc(s.req_message)); };
+    line6(tag, esc(s.method_id), esc(s.label), esc(s.integration_id), esc(s.name), req);
+}
+
+fn loop_case(tag: Str, identity: IdOidc) {
+    let r: IdLoopbackRes = id_loopback_redirect(&identity);
+    if r.kind == 2 { line3(tag, l("error"), esc(r.error)); }
+    else if r.kind == 0 { line2(tag, l("none")); }
+    else { line5(tag, l("some"), esc(r.host), n_str(r.port), esc(r.path)); };
+}
+
+fn loopback_cases() {
+    loop_case(l("loop.none"), base_oidc());
+    let o: IdOidc = base_oidc(); o.has_redirect = true; o.redirect_uri = l("http://127.0.0.1:8080/cb");
+    loop_case(l("loop.ok"), o);
+    let o2: IdOidc = base_oidc(); o2.has_redirect = true; o2.redirect_uri = l("http://localhost:9090/auth/callback");
+    loop_case(l("loop.localhost"), o2);
+    let o3: IdOidc = base_oidc(); o3.has_redirect = true; o3.redirect_uri = l("http://127.0.0.1:8080");
+    loop_case(l("loop.nopath"), o3);
+    let o4: IdOidc = base_oidc(); o4.has_redirect = true; o4.redirect_uri = l("http://127.0.0.1:8080/cb?x=1");
+    loop_case(l("loop.query"), o4);
+    let o5: IdOidc = base_oidc(); o5.has_redirect = true; o5.redirect_uri = l("https://127.0.0.1:8080/cb");
+    loop_case(l("loop.https"), o5);
+    let o6: IdOidc = base_oidc(); o6.has_redirect = true; o6.redirect_uri = l("HTTP://127.0.0.1:8080/cb");
+    loop_case(l("loop.upper_scheme"), o6);
+    let o7: IdOidc = base_oidc(); o7.has_redirect = true; o7.redirect_uri = l("http://example.com:8080/cb");
+    loop_case(l("loop.host"), o7);
+    let o8: IdOidc = base_oidc(); o8.has_redirect = true; o8.redirect_uri = l("http://127.0.0.1/cb");
+    loop_case(l("loop.noport"), o8);
+    let o9: IdOidc = base_oidc(); o9.has_redirect = true; o9.redirect_uri = l("http://127.0.0.1:/cb");
+    loop_case(l("loop.emptyport"), o9);
+    let o10: IdOidc = base_oidc(); o10.has_redirect = true; o10.redirect_uri = l("http://127.0.0.1:0x1F90/cb");
+    loop_case(l("loop.hexport"), o10);
+    let o11: IdOidc = base_oidc(); o11.has_redirect = true; o11.redirect_uri = l("http://127.0.0.1:+8080/cb");
+    loop_case(l("loop.plusport"), o11);
+    let o12: IdOidc = base_oidc(); o12.has_redirect = true; o12.redirect_uri = l("http://127.0.0.1:8080x/cb");
+    loop_case(l("loop.junkport"), o12);
+    let o13: IdOidc = base_oidc(); o13.has_redirect = true; o13.redirect_uri = l("http://127.0.0.1:-1/cb");
+    loop_case(l("loop.negport"), o13);
+    let o14: IdOidc = base_oidc(); o14.has_redirect = true; o14.redirect_uri = l("http://127.0.0.1:-4611686018427387904/cb");
+    loop_case(l("loop.minport"), o14);
+    let o15: IdOidc = base_oidc(); o15.has_redirect = true; o15.redirect_uri = l("http://127.0.0.1:99999999999999999999999/cb");
+    loop_case(l("loop.bigport"), o15);
+    let o16: IdOidc = base_oidc(); o16.has_redirect = true; o16.redirect_uri = l("http://user@127.0.0.1:8080/cb");
+    loop_case(l("loop.userinfo"), o16);
+    let o17: IdOidc = base_oidc(); o17.has_redirect = true; o17.redirect_uri = l("http://[::1]:8080/cb");
+    loop_case(l("loop.ipv6"), o17);
+    let o18: IdOidc = base_oidc(); o18.has_redirect = true; o18.redirect_uri = l("127.0.0.1:8080/cb");
+    loop_case(l("loop.noscheme"), o18);
+    let o19: IdOidc = base_oidc(); o19.has_redirect = true; o19.redirect_uri = l("http:/127.0.0.1:8080/cb");
+    loop_case(l("loop.oneslash"), o19);
+    let o20: IdOidc = base_oidc(); o20.has_callback_port = true; o20.callback_port = 8080; o20.has_redirect = true; o20.redirect_uri = l("http://127.0.0.1:8080/cb");
+    loop_case(l("loop.port_match"), o20);
+    let o21: IdOidc = base_oidc(); o21.has_callback_port = true; o21.callback_port = 9090; o21.has_redirect = true; o21.redirect_uri = l("http://127.0.0.1:8080/cb");
+    loop_case(l("loop.port_mismatch"), o21);
+}
+
+fn metadata_canon(m: &IdMetadata) -> Str {
+    let scopes: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(m.scopes) {
+        if i > 0 { scopes = str_cat(scopes, l(",")); };
+        scopes = str_cat(scopes, esc(m.scopes[i]));
+        i = i + 1;
+    }
+    let methods: Str = str_empty();
+    i = 0;
+    while i < len(m.auth_methods) {
+        if i > 0 { methods = str_cat(methods, l(",")); };
+        methods = str_cat(methods, esc(m.auth_methods[i]));
+        i = i + 1;
+    }
+    return id_cat(id_cat5(id_cat(l("issuer="), opt_str_canon(m.has_issuer, m.issuer)), l("|auth="), opt_str_canon(m.has_auth_ep, m.auth_ep), l("|token="), opt_str_canon(m.has_token_ep, m.token_ep)), id_cat5(l("|reg="), opt_str_canon(m.has_reg_ep, m.reg_ep), l("|scopes="), scopes, id_cat5(l("|cimd="), b_str(m.cimd), l("|methods="), methods, l(""))));
+}
+
+fn disc_case(tag: Str, identity: IdOidc, transport: Vec<IdTransportResp>) {
+    let env: IdEnv = new_env();
+    env.transport_script = transport;
+    let r: IdDiscoverRes = id_discover(&env, &identity);
+    if r.ok { line3(tag, l("ok"), metadata_canon(&r.metadata)); }
+    else { line3(tag, l("error"), esc(r.error)); };
+    show_req_log(tag, &env);
+}
+
+fn resps1(a: IdTransportResp) -> Vec<IdTransportResp> { let v: Vec<IdTransportResp> = Vec::new(); v.push(a); return v; }
+fn resps2(a: IdTransportResp, b: IdTransportResp) -> Vec<IdTransportResp> { let v: Vec<IdTransportResp> = Vec::new(); v.push(a); v.push(b); return v; }
+fn resps3(a: IdTransportResp, b: IdTransportResp, c: IdTransportResp) -> Vec<IdTransportResp> { let v: Vec<IdTransportResp> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+
+fn discover_cases() {
+    disc_case(l("disc.first"), base_oidc(), resps1(resp(200, std_meta_body())));
+    disc_case(l("disc.second"), base_oidc(), resps2(resp(404, l("no")), resp(200, std_meta_body())));
+    let o: IdOidc = base_oidc(); o.issuer = l("https://idp.example/tenant/");
+    disc_case(l("disc.err_parse_ok"), o, resps3(err_resp(l("conn refused")), resp(200, l("{oops")), resp(200, meta_body(l("https://idp.example/tenant"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))));
+    disc_case(l("disc.missing_token"), base_oidc(), resps3(
+        resp(200, l("{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"https://idp.example/a\"}")),
+        resp(200, l("{\"issuer\":\"https://idp.example\",\"token_endpoint\":\"https://idp.example/t\"}")),
+        resp(200, std_meta_body())));
+    disc_case(l("disc.mismatch"), base_oidc(), resps2(
+        resp(200, meta_body(l("https://evil.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post")))),
+        resp(200, std_meta_body())));
+    disc_case(l("disc.slash_ok"), base_oidc(), resps1(resp(200, meta_body(l("https://idp.example/"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))));
+    disc_case(l("disc.no_issuer"), base_oidc(), resps1(resp(200, l("{\"authorization_endpoint\":\"https://idp.example/a\",\"token_endpoint\":\"https://idp.example/t\"}"))));
+    disc_case(l("disc.all_fail"), base_oidc(), resps3(resp(404, l("a")), resp(500, l("b")), err_resp(l("down"))));
+    let o2: IdOidc = base_oidc(); o2.issuer = l("not a url");
+    disc_case(l("disc.bad_issuer"), o2, Vec::new());
+    disc_case(l("disc.case_mismatch"), base_oidc(), resps1(resp(200, meta_body(l("https://IDP.EXAMPLE"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))));
+    let o3: IdOidc = base_oidc(); o3.issuer = l("https://idp.example:443");
+    disc_case(l("disc.default_port"), o3, resps1(resp(200, std_meta_body())));
+    disc_case(l("disc.array"), base_oidc(), resps2(resp(200, l("[1]")), resp(200, std_meta_body())));
+    disc_case(l("disc.redirect_status"), base_oidc(), resps2(resp(301, str_empty()), resp(299, std_meta_body())));
+    let o4: IdOidc = base_oidc(); o4.issuer = l("https://idp.example?x=1");
+    disc_case(l("disc.query_issuer"), o4, resps1(resp(200, meta_body(l("https://idp.example?x=1"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))));
+    disc_case(l("disc.full_meta"), base_oidc(), resps1(resp(200, l("{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"https://idp.example/a\",\"token_endpoint\":\"https://idp.example/t\",\"registration_endpoint\":\"https://idp.example/r\",\"scopes_supported\":[\"openid\",\"email\",5],\"client_id_metadata_document_supported\":true,\"token_endpoint_auth_methods_supported\":[\"none\"]}"))));
+}
+
+fn tokens_canon(t: &IdTokens) -> Str {
+    let ei: Str = l("none");
+    if t.has_expires_in { ei = n_str(t.expires_in); };
+    return id_cat(id_cat5(esc(t.access_token), l("|refresh="), opt_str_canon(t.has_refresh, t.refresh_token), l("|id="), opt_str_canon(t.has_id, t.id_token)), id_cat4(l("|expires_in="), ei, l("|scope="), opt_str_canon(t.has_scope, t.scope)));
+}
+
+fn tokdec_case(tag: Str, body: Str) {
+    let r: IdTokensRes = id_decode_tokens(body);
+    if r.ok { line3(tag, l("ok"), tokens_canon(&r.tokens)); }
+    else { line3(tag, l("error"), esc(r.error)); };
+}
+
+fn mk_tokens(access_token: Str, has_refresh: bool, refresh_token: Str, has_id: bool, id_token: Str, has_expires_in: bool, expires_in: i64, has_scope: bool, scope: Str) -> IdTokens {
+    return IdTokens { access_token: access_token, has_refresh: has_refresh, refresh_token: refresh_token, has_id: has_id, id_token: id_token, has_expires_in: has_expires_in, expires_in: expires_in, has_scope: has_scope, scope: scope };
+}
+
+fn prev_cred(refresh: Str, has_id: bool, id_token: Str) -> CrValue {
+    let fields: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    if has_id { fields = cr_push_field(fields, l("idToken"), id_jstr(id_token)); };
+    return mk_oauth(l("oidc"), refresh, l("atok"), 0, true, fields);
+}
+
+fn cred_case(tag: Str, now_ms: i64, identity: IdOidc, tokens: IdTokens, has_previous: bool, previous: CrValue) {
+    let v: CrValue = id_to_credential(now_ms, &identity, &tokens, has_previous, &previous);
+    line2(tag, value_canon(&v));
+}
+
+fn token_cases() {
+    tokdec_case(l("tokdec.full"), l("{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"id_token\":\"it\",\"expires_in\":3600,\"scope\":\"openid\"}"));
+    tokdec_case(l("tokdec.min"), l("{\"access_token\":\"at\"}"));
+    tokdec_case(l("tokdec.no_access"), l("{\"refresh_token\":\"rt\"}"));
+    tokdec_case(l("tokdec.access_num"), l("{\"access_token\":5}"));
+    tokdec_case(l("tokdec.array"), l("[]"));
+    tokdec_case(l("tokdec.empty"), str_empty());
+    tokdec_case(l("tokdec.bad"), l("{"));
+    tokdec_case(l("tokdec.exp_float"), l("{\"access_token\":\"at\",\"expires_in\":3600.0}"));
+    tokdec_case(l("tokdec.exp_frac"), l("{\"access_token\":\"at\",\"expires_in\":3600.5}"));
+    tokdec_case(l("tokdec.exp_str"), l("{\"access_token\":\"at\",\"expires_in\":\"3600\"}"));
+    tokdec_case(l("tokdec.exp_huge"), l("{\"access_token\":\"at\",\"expires_in\":1e20}"));
+    tokdec_case(l("tokdec.exp_neg"), l("{\"access_token\":\"at\",\"expires_in\":-10}"));
+    let now: i64 = 1000000;
+    let blank: CrValue = cr_blank_value();
+    let idp: IdOidc = base_oidc();
+    let idp_id: IdOidc = base_oidc(); idp_id.token_kind = 2;
+    cred_case(l("cred.expires_in"), now, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 3600, false, str_empty()), false, blank);
+    cred_case(l("cred.jwt_access"), now, idp, mk_tokens(jwt(l("{\"exp\":2000000}")), false, str_empty(), false, str_empty(), true, 0, false, str_empty()), false, blank);
+    cred_case(l("cred.opaque_refresh"), now, idp, mk_tokens(l("opaque"), true, l("nr"), false, str_empty(), false, 0, false, str_empty()), false, blank);
+    cred_case(l("cred.opaque_bare"), now, idp, mk_tokens(l("opaque"), false, str_empty(), false, str_empty(), false, 0, false, str_empty()), false, blank);
+    cred_case(l("cred.prev_refresh"), now, idp, mk_tokens(l("opaque"), false, str_empty(), false, str_empty(), false, 0, false, str_empty()), true, prev_cred(l("oldr"), false, str_empty()));
+    cred_case(l("cred.id_min"), now, idp_id, mk_tokens(l("at"), false, str_empty(), true, jwt(l("{\"exp\":1500}")), true, 3600, false, str_empty()), false, blank);
+    cred_case(l("cred.id_noexp"), now, idp_id, mk_tokens(l("at"), false, str_empty(), true, jwt(l("{}")), true, 3600, false, str_empty()), false, blank);
+    cred_case(l("cred.id_access_past"), now, idp_id, mk_tokens(jwt(l("{\"exp\":900}")), false, str_empty(), true, jwt(l("{\"exp\":2000}")), false, 0, false, str_empty()), false, blank);
+    cred_case(l("cred.prev_id_reuse"), now, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 60, false, str_empty()), true, prev_cred(l("oldr"), true, jwt(l("{\"exp\":2000000}"))));
+    cred_case(l("cred.prev_id_expired"), now, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 60, false, str_empty()), true, prev_cred(l("oldr"), true, jwt(l("{\"exp\":500}"))));
+    cred_case(l("cred.prev_id_noexp"), now, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 60, false, str_empty()), true, prev_cred(l("oldr"), true, jwt(l("{}"))));
+    cred_case(l("cred.prev_id_neg_now"), 0 - 5, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 60, false, str_empty()), true, prev_cred(l("oldr"), true, jwt(l("{}"))));
+    cred_case(l("cred.neg_expires_in"), now, idp, mk_tokens(l("at"), false, str_empty(), false, str_empty(), true, 0 - 10, false, str_empty()), false, blank);
+    cred_case(l("cred.scope_order"), now, idp, mk_tokens(l("at"), false, str_empty(), true, jwt(l("{}")), true, 60, true, l("openid email")), false, blank);
+    cred_case(l("cred.id_only_expiry"), now, idp_id, mk_tokens(l("opaque"), false, str_empty(), true, jwt(l("{\"exp\":2000}")), false, 0, false, str_empty()), false, blank);
+    cred_case(l("cred.prev_key"), now, idp, mk_tokens(l("opaque"), false, str_empty(), false, str_empty(), false, 0, false, str_empty()), true, cr_key_value(l("k"), false, Vec::new()));
+}
+
+fn refr_case(tag: Str, identity: IdOidc, current: CrValue, transport: Vec<IdTransportResp>, now_queue: Vec<i64>) {
+    let env: IdEnv = new_env();
+    env.transport_script = transport;
+    env.now_script = now_queue;
+    let r: IdRefreshRes = id_refresh(&env, &identity, &current);
+    if r.kind == 0 { line3(tag, l("ok"), value_canon(&r.value)); }
+    else if r.kind == 1 { line3(tag, l("rejected"), esc(r.message)); }
+    else { line3(tag, l("failed"), esc(r.message)); };
+    show_req_log(tag, &env);
+    line2(id_cat(tag, l(".nowcalls")), n_str(env.now_idx));
+}
+
+fn now1(v: i64) -> Vec<i64> { let q: Vec<i64> = Vec::new(); q.push(v); return q; }
+fn now2(a: i64, b: i64) -> Vec<i64> { let q: Vec<i64> = Vec::new(); q.push(a); q.push(b); return q; }
+fn now3(a: i64, b: i64, c: i64) -> Vec<i64> { let q: Vec<i64> = Vec::new(); q.push(a); q.push(b); q.push(c); return q; }
+fn now4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> { let q: Vec<i64> = Vec::new(); q.push(a); q.push(b); q.push(c); q.push(d); return q; }
+fn now8(v: i64) -> Vec<i64> { let q: Vec<i64> = Vec::new(); let i: i64 = 0; while i < 8 { q.push(v); i = i + 1; } return q; }
+
+fn refresh_cases() {
+    let current: CrValue = std_oauth();
+    refr_case(l("refr.not_owns"), base_oidc(), mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://other.example"), l("client-1"))), Vec::new(), Vec::new());
+    refr_case(l("refr.key"), base_oidc(), cr_key_value(l("k"), false, Vec::new()), Vec::new(), Vec::new());
+    refr_case(l("refr.empty_refresh"), base_oidc(), mk_oauth(l("oidc"), str_empty(), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("client-1"))), Vec::new(), Vec::new());
+    refr_case(l("refr.discover_fail"), base_oidc(), current, resps3(resp(404, l("x")), resp(404, l("x")), resp(404, l("x"))), Vec::new());
+    let o: IdOidc = base_oidc(); o.has_secret = true; o.secret = l("s&c=r et");
+    refr_case(l("refr.basic"), o, current, resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now1(1000000));
+    let o2: IdOidc = base_oidc(); o2.has_secret = true; o2.secret = l("pw");
+    refr_case(l("refr.post"), o2, current, resps2(resp(200, meta_body(l("https://idp.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs1(l("client_secret_post")))), resp(200, l("{\"access_token\":\"na\",\"refresh_token\":\"nr\"}"))), now1(1000000));
+    refr_case(l("refr.none"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+    let o3: IdOidc = base_oidc(); o3.has_secret = true; o3.secret = l("pw");
+    refr_case(l("refr.undeclared"), o3, current, resps2(resp(200, meta_body(l("https://idp.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), Vec::new())), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+    let o4: IdOidc = base_oidc(); o4.has_secret = true; o4.secret = l("pw");
+    refr_case(l("refr.none_only"), o4, current, resps2(resp(200, meta_body(l("https://idp.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs1(l("none")))), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+    let o5: IdOidc = base_oidc(); o5.has_secret = true; o5.secret = l("pw");
+    refr_case(l("refr.pk_only"), o5, current, resps2(resp(200, meta_body(l("https://idp.example"), l("https://idp.example/authorize"), l("https://idp.example/token"), strs1(l("private_key_jwt")))), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+    let o6: IdOidc = base_oidc(); o6.has_secret = true; o6.secret = str_empty();
+    refr_case(l("refr.empty_secret"), o6, current, resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+    refr_case(l("refr.invalid_grant"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(400, l("{\"error\":\"invalid_grant\",\"error_description\":\"grant dead\"}"))), Vec::new());
+    refr_case(l("refr.invalid_client"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(400, l("{\"error\":\"invalid_client\"}"))), Vec::new());
+    refr_case(l("refr.html_error"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(400, l("<html>bad</html>"))), Vec::new());
+    refr_case(l("refr.temp"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(500, l("{\"error\":\"temporarily_unavailable\",\"error_description\":\"later\"}"))), Vec::new());
+    refr_case(l("refr.transport_err"), base_oidc(), current, resps2(resp(200, std_meta_body()), err_resp(l("socket closed"))), Vec::new());
+    refr_case(l("refr.decode_fail"), base_oidc(), current, resps2(resp(200, std_meta_body()), resp(200, l("{\"refresh_token\":\"x\"}"))), Vec::new());
+    let o7: IdOidc = base_oidc(); o7.token_kind = 2;
+    refr_case(l("refr.id_missing"), o7, prev_cred(l("rtok"), true, jwt(l("{\"exp\":500}"))), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now1(1000000));
+    let o8: IdOidc = base_oidc(); o8.token_kind = 2;
+    refr_case(l("refr.id_reused"), o8, prev_cred(l("rtok"), true, jwt(l("{\"exp\":2000000}"))), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now1(1000000));
+    let o9: IdOidc = base_oidc(); o9.token_kind = 2;
+    let id_body: Str = id_cat3(l("{\"access_token\":\"na\",\"id_token\":\""), jwt(l("{\"exp\":2000000}")), l("\"}"));
+    refr_case(l("refr.id_new"), o9, current, resps2(resp(200, std_meta_body()), resp(200, id_body)), now1(1000000));
+    let o10: IdOidc = base_oidc(); o10.has_scope = true; o10.scope = l("openid profile");
+    refr_case(l("refr.scope"), o10, mk_oauth(l("oidc"), l("r&+=/ x"), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("client-1"))), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\"}"))), now1(1000000));
+}
+
+fn listen_bound(port: i64) -> IdListenRes { return IdListenRes { kind: 0, port: port, message: str_empty() }; }
+fn listen_in_use() -> IdListenRes { return IdListenRes { kind: 1, port: 0, message: str_empty() }; }
+fn listen_other(msg: Str) -> IdListenRes { return IdListenRes { kind: 2, port: 0, message: msg }; }
+fn listens1(a: IdListenRes) -> Vec<IdListenRes> { let v: Vec<IdListenRes> = Vec::new(); v.push(a); return v; }
+fn polls1(a: Str) -> Vec<IdPollStep> { let v: Vec<IdPollStep> = Vec::new(); v.push(IdPollStep { has_req: true, target: a }); return v; }
+fn polls2(a: Str, b: Str) -> Vec<IdPollStep> { let v: Vec<IdPollStep> = Vec::new(); v.push(IdPollStep { has_req: true, target: a }); v.push(IdPollStep { has_req: true, target: b }); return v; }
+fn polls4(a: Str, b: Str, c: Str, d: Str) -> Vec<IdPollStep> { let v: Vec<IdPollStep> = Vec::new(); v.push(IdPollStep { has_req: true, target: a }); v.push(IdPollStep { has_req: true, target: b }); v.push(IdPollStep { has_req: true, target: c }); v.push(IdPollStep { has_req: true, target: d }); return v; }
+
+fn authz_case(tag: Str, identity: IdOidc, transport: Vec<IdTransportResp>, listen: Vec<IdListenRes>) {
+    let env: IdEnv = new_env();
+    env.transport_script = transport;
+    env.now_script = now1(1000000);
+    env.listen_script = listen;
+    let r: IdAuthRes = id_authorize(&env, l("acme"), &identity);
+    if !r.ok {
+        line3(tag, l("error"), esc(r.error));
+    } else {
+        line5(tag, l("ok"), esc(r.url), esc(r.instructions), b_str(r.paste));
+        let auth: IdAuthState = r.auth;
+        id_auth_cancel(&env, &auth);
+    };
+    show_logs(tag, &env);
+}
+
+fn authorize_setup_cases() {
+    authz_case(l("authz.discover_fail"), base_oidc(), resps3(resp(404, l("x")), resp(404, l("x")), resp(404, l("x"))), Vec::new());
+    let o: IdOidc = base_oidc(); o.has_redirect = true; o.redirect_uri = l("https://127.0.0.1:8080/cb");
+    authz_case(l("authz.loopback_bad"), o, resps1(resp(200, std_meta_body())), Vec::new());
+    let o2: IdOidc = base_oidc(); o2.has_callback_port = true; o2.callback_port = 8080;
+    authz_case(l("authz.in_use"), o2, resps1(resp(200, std_meta_body())), listens1(listen_in_use()));
+    authz_case(l("authz.listen_other"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_other(l("permission denied"))));
+    let o3: IdOidc = base_oidc(); o3.has_redirect = true; o3.redirect_uri = l("http://127.0.0.1:8080/cb");
+    authz_case(l("authz.port_mismatch"), o3, resps1(resp(200, std_meta_body())), listens1(listen_bound(9999)));
+    authz_case(l("authz.ok_ephemeral"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)));
+    let o4: IdOidc = base_oidc(); o4.has_redirect = true; o4.redirect_uri = l("http://localhost:8080/cb");
+    authz_case(l("authz.ok_redirect"), o4, resps1(resp(200, std_meta_body())), listens1(listen_bound(8080)));
+    let o5: IdOidc = base_oidc(); o5.issuer = l("https://accounts.google.com");
+    authz_case(l("authz.google"), o5, resps1(resp(200, meta_body(l("https://accounts.google.com"), l("https://accounts.google.com/o/oauth2/auth"), l("https://oauth2.googleapis.com/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))), listens1(listen_bound(49152)));
+    authz_case(l("authz.endpoint_query"), base_oidc(), resps1(resp(200, meta_body(l("https://idp.example"), l("https://idp.example/authorize?prompt=consent"), l("https://idp.example/token"), strs2(l("client_secret_basic"), l("client_secret_post"))))), listens1(listen_bound(49152)));
+    let o6: IdOidc = base_oidc(); o6.has_scope = true; o6.scope = l("openid email");
+    authz_case(l("authz.scope"), o6, resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)));
+}
+
+fn show_outcome(tag: Str, o: &IdOutcome) {
+    if o.kind == 0 { line2(tag, l("none")); }
+    else if o.kind == 1 { line4(tag, l("settled"), opt_str_canon(o.has_label, o.label), value_canon(&o.value)); }
+    else { line3(tag, l("failed"), esc(o.message)); };
+}
+
+fn flow_case(tag: Str, identity: IdOidc, transport: Vec<IdTransportResp>, listen: Vec<IdListenRes>, poll: Vec<IdPollStep>, submits: Vec<Str>, polls: i64) {
+    let env: IdEnv = new_env();
+    env.transport_script = transport;
+    env.now_script = now1(1000000);
+    env.listen_script = listen;
+    env.poll_script = poll;
+    let r: IdAuthRes = id_authorize(&env, l("acme"), &identity);
+    if !r.ok {
+        line3(tag, l("authorize_error"), esc(r.error));
+        show_logs(tag, &env);
+        return;
+    };
+    line3(tag, l("url"), esc(r.url));
+    let auth: IdAuthState = r.auth;
+    let i: i64 = 0;
+    while i < len(submits) {
+        let sr: IdStrRes = id_auth_submit(&env, &auth, submits[i]);
+        if sr.ok { line2(id_cat(tag, id_cat(l(".submit"), n_str(i))), l("ok")); }
+        else { line3(id_cat(tag, id_cat(l(".submit"), n_str(i))), l("error"), esc(sr.error)); };
+        i = i + 1;
+    }
+    i = 0;
+    while i < polls {
+        let o: IdOutcome = id_auth_poll(&env, &auth);
+        show_outcome(id_cat(tag, id_cat(l(".poll"), n_str(i))), &o);
+        i = i + 1;
+    }
+    show_logs(tag, &env);
+}
+
+fn flow_cases() {
+    let tok: Str = l("{\"access_token\":\"na\",\"expires_in\":60}");
+    flow_case(l("flow.happy"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=code1")), Vec::new(), 1);
+    flow_case(l("flow.double_poll"), base_oidc(), resps3(resp(200, std_meta_body()), resp(200, tok), resp(200, l("{\"access_token\":\"nb\",\"expires_in\":60}"))), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=code1")), Vec::new(), 2);
+    flow_case(l("flow.mixed"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls4(l("/other?state=test-state&code=x"), l("/callback"), l("/callback?state=nope&code=x"), l("/callback?state=test-state&code=code2")), Vec::new(), 1);
+    flow_case(l("flow.denied"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&error=access_denied&error_description=User%20said%20no")), Vec::new(), 2);
+    flow_case(l("flow.server_error"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&error=server_error")), Vec::new(), 1);
+    flow_case(l("flow.empty_desc"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&error_description=")), Vec::new(), 1);
+    flow_case(l("flow.code_empty"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=")), Vec::new(), 1);
+    flow_case(l("flow.state_only"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state")), Vec::new(), 1);
+    flow_case(l("flow.two_codes"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls2(l("/callback?state=test-state&code=first"), l("/callback?state=test-state&code=second")), Vec::new(), 1);
+    flow_case(l("flow.iss_mismatch"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c&iss=https%3A%2F%2Fevil.example")), Vec::new(), 1);
+    flow_case(l("flow.iss_slash"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c&iss=https%3A%2F%2Fidp.example%2F")), Vec::new(), 1);
+    let o: IdOidc = base_oidc(); o.issuer = l("https://IDP.example");
+    flow_case(l("flow.iss_case"), o, resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c&iss=https%3A%2F%2FIDP.example")), Vec::new(), 1);
+    flow_case(l("flow.exchange_err"), base_oidc(), resps2(resp(200, std_meta_body()), err_resp(l("reset by peer"))), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c")), Vec::new(), 1);
+    flow_case(l("flow.exchange_400"), base_oidc(), resps2(resp(200, std_meta_body()), resp(400, l("{\"error\":\"invalid_grant\",\"error_description\":\"code dead\"}"))), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c")), Vec::new(), 1);
+    flow_case(l("flow.exchange_bad_tokens"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, l("{}"))), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c")), Vec::new(), 1);
+    flow_case(l("flow.submit_code"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), Vec::new(), strs1(l("http://127.0.0.1:49152/callback?state=test-state&code=pasted1")), 1);
+    flow_case(l("flow.submit_bad"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), Vec::new(), strs3(l("not a url"), l("http://x/cb?state=no&code=c"), l("http://x/cb#state=test-state&code=c")), 1);
+    flow_case(l("flow.submit_error"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), Vec::new(), strs1(l("http://x/cb?state=test-state&error=access_denied&error_description=Denied%20here")), 1);
+    flow_case(l("flow.submit_empty_desc"), base_oidc(), resps1(resp(200, std_meta_body())), listens1(listen_bound(49152)), Vec::new(), strs1(l("http://x/cb?state=test-state&error=access_denied&error_description=")), 1);
+    flow_case(l("flow.submit_after_code"), base_oidc(), resps2(resp(200, std_meta_body()), resp(200, tok)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=first")), strs1(l("http://x/cb?state=test-state&code=second")), 2);
+    let o2: IdOidc = base_oidc(); o2.token_kind = 2;
+    let id_body: Str = id_cat3(l("{\"access_token\":\"na\",\"id_token\":\""), jwt(l("{\"exp\":2000000}")), l("\",\"expires_in\":60}"));
+    flow_case(l("flow.id_token"), o2, resps2(resp(200, std_meta_body()), resp(200, id_body)), listens1(listen_bound(49152)), polls1(l("/callback?state=test-state&code=c")), Vec::new(), 1);
+    let env: IdEnv = new_env();
+    env.transport_script = resps2(resp(200, std_meta_body()), resp(200, tok));
+    env.now_script = now1(1000000);
+    env.listen_script = listens1(listen_bound(49152));
+    env.poll_script = polls1(l("/callback?state=test-state&code=c"));
+    let cancel_idp: IdOidc = base_oidc();
+    let r: IdAuthRes = id_authorize(&env, l("acme"), &cancel_idp);
+    if !r.ok {
+        line3(l("flow.cancel"), l("authorize_error"), esc(r.error));
+    } else {
+        let auth: IdAuthState = r.auth;
+        id_auth_cancel(&env, &auth);
+        line2(l("flow.cancel.closes_after_cancel"), n_str(env.close_count));
+        let o3: IdOutcome = id_auth_poll(&env, &auth);
+        show_outcome(l("flow.cancel.poll"), &o3);
+    };
+    show_logs(l("flow.cancel"), &env);
+}
+
+fn iso_case(tag: Str, text: Str) {
+    let r: IdIsoRes = id_parse_iso8601_ms(text);
+    if r.ok { line2(tag, n_str(r.ms)); }
+    else { line2(tag, l("none")); };
+}
+
+fn iso_cases() {
+    iso_case(l("iso.z"), l("2024-01-02T03:04:05Z"));
+    iso_case(l("iso.space"), l("2024-01-02 03:04:05"));
+    iso_case(l("iso.xsep"), l("2024-01-02X03:04:05Z"));
+    iso_case(l("iso.lower"), l("2024-01-02t03:04:05z"));
+    iso_case(l("iso.frac5"), l("2024-01-02T03:04:05.5Z"));
+    iso_case(l("iso.frac4"), l("2024-01-02T03:04:05.1234Z"));
+    iso_case(l("iso.frac9"), l("2024-01-02T03:04:05.123456789Z"));
+    iso_case(l("iso.frac_empty"), l("2024-01-02T03:04:05.Z"));
+    iso_case(l("iso.offset"), l("2024-01-02T03:04:05+05:30"));
+    iso_case(l("iso.offset_neg"), l("2024-01-02T03:04:05-0500"));
+    iso_case(l("iso.offset_h"), l("2024-01-02T03:04:05+05"));
+    iso_case(l("iso.offset_530"), l("2024-01-02T03:04:05+5:30"));
+    iso_case(l("iso.offset_053"), l("2024-01-02T03:04:05+05:3"));
+    iso_case(l("iso.frac_offset"), l("2024-01-02T03:04:05.123+05:30"));
+    iso_case(l("iso.month13"), l("2024-13-01T00:00:00Z"));
+    iso_case(l("iso.month0"), l("2024-00-10T00:00:00Z"));
+    iso_case(l("iso.day0"), l("2024-01-00T00:00:00Z"));
+    iso_case(l("iso.pre_epoch"), l("1969-12-31T23:59:59Z"));
+    iso_case(l("iso.year1"), l("0001-01-01T00:00:00Z"));
+    iso_case(l("iso.hexyear"), l("0x24-01-02T03:04:05Z"));
+    iso_case(l("iso.negyear"), l("-001-01-01T00:00:00Z"));
+    iso_case(l("iso.sec60"), l("2024-01-02T03:04:60Z"));
+    iso_case(l("iso.year9999"), l("9999-12-31T23:59:59Z"));
+    iso_case(l("iso.short"), l("2024-01-02"));
+    iso_case(l("iso.slashes"), l("2024/01/02T03:04:05Z"));
+    iso_case(l("iso.zjunk"), l("2024-01-02T03:04:05Zjunk"));
+    iso_case(l("iso.short_offset"), l("2024-01-02T03:04:05+5"));
+    iso_case(l("iso.leap"), l("2024-02-29T12:00:00Z"));
+    iso_case(l("iso.nonleap"), l("2023-02-29T12:00:00Z"));
+}
+
+fn outp_case(tag: Str, stdout: Str) {
+    let r: IdOutputRes = id_parse_output(stdout);
+    if !r.ok {
+        line2(tag, l("none"));
+    } else {
+        let e: Str = l("none");
+        if r.output.has_expires { e = n_str(r.output.expires); };
+        line4(tag, esc(r.output.token), e, b_str(r.output.bad_expiry));
+    };
+}
+
+fn output_cases() {
+    outp_case(l("outp.bare"), l("tok123\n"));
+    outp_case(l("outp.spaced"), l("  spaced tok \n"));
+    outp_case(l("outp.empty"), str_empty());
+    outp_case(l("outp.ws_only"), l("  \n\t "));
+    outp_case(l("outp.array_bare"), l("[1,2]"));
+    outp_case(l("outp.multiline"), l("tok\nwith\nnewlines"));
+    outp_case(l("outp.json"), l("{\"token\":\"jt\",\"expires_at\":2000000000}"));
+    outp_case(l("outp.json_noexp"), l("{\"token\":\"jt\"}"));
+    outp_case(l("outp.json_iso"), l("{\"token\":\"jt\",\"expires_at\":\"2030-01-01T00:00:00Z\"}"));
+    outp_case(l("outp.json_badstr"), l("{\"token\":\"jt\",\"expires_at\":\"junk\"}"));
+    outp_case(l("outp.json_null"), l("{\"token\":\"jt\",\"expires_at\":null}"));
+    outp_case(l("outp.json_bool"), l("{\"token\":\"jt\",\"expires_at\":true}"));
+    outp_case(l("outp.json_inf"), l("{\"token\":\"jt\",\"expires_at\":1e999}"));
+    outp_case(l("outp.json_neg"), l("{\"token\":\"jt\",\"expires_at\":-5}"));
+    outp_case(l("outp.json_frac"), l("{\"token\":\"jt\",\"expires_at\":0.0009}"));
+    outp_case(l("outp.json_empty_token"), l("{\"token\":\"\"}"));
+    outp_case(l("outp.json_num_token"), l("{\"token\":5}"));
+    outp_case(l("outp.json_trim"), l("  {\"token\":\"jt\"}  "));
+    outp_case(l("outp.bad_json"), l("{bad"));
+    outp_case(l("outp.json_array"), l("[{\"token\":\"jt\"}]"));
+}
+
+fn add_cmd(env: &IdEnv, argv: Vec<Str>, is_error: bool, exit_code: i64, stdout: Str, truncated: bool) {
+    env.cmd_script.push(IdCmdScript { argv_key: id_argv_key(&argv), is_error: is_error, exit_code: exit_code, stdout: stdout, truncated: truncated });
+}
+
+fn cmd_runs(env: &IdEnv) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(env.cmd_log) {
+        if id_contains_sub(env.cmd_log[i], l("cmdruns.txt")) { count = count + 1; };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn run_case(tag: Str, env: &IdEnv, timeout_ms: i64, argv: Vec<Str>, show_stdout: bool) {
+    let r: IdRunRes = id_run_command(env, timeout_ms, &argv);
+    if !r.ok {
+        line2(tag, l("error"));
+    } else if show_stdout {
+        line4(tag, n_str(r.exit_code), b_str(r.truncated), esc(r.stdout));
+    } else {
+        line3(tag, n_str(r.exit_code), b_str(r.truncated));
+    };
+}
+
+fn run_cases() {
+    let env: IdEnv = new_env();
+    add_cmd(&env, strs2(l("/bin/echo"), l("tok123")), false, 0, l("tok123\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("exit 3")), false, 3, str_empty(), false);
+    add_cmd(&env, strs1(l("/nonexistent/idcmd")), false, 127, str_empty(), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("cat")), false, 0, str_empty(), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("head -c 1100000 /dev/zero | tr '\\000' 'a'")), false, 0, str_empty(), true);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("sleep 5")), true, 0, str_empty(), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("kill -9 $$")), false, 121, str_empty(), false);
+    run_case(l("runcmd.empty"), &env, 1000, Vec::new(), true);
+    run_case(l("runcmd.echo"), &env, 5000, strs2(l("/bin/echo"), l("tok123")), true);
+    run_case(l("runcmd.exit3"), &env, 5000, strs3(l("/bin/sh"), l("-c"), l("exit 3")), true);
+    run_case(l("runcmd.missing"), &env, 5000, strs1(l("/nonexistent/idcmd")), true);
+    run_case(l("runcmd.cat_stdin"), &env, 5000, strs3(l("/bin/sh"), l("-c"), l("cat")), true);
+    run_case(l("runcmd.big"), &env, 10000, strs3(l("/bin/sh"), l("-c"), l("head -c 1100000 /dev/zero | tr '\\000' 'a'")), false);
+    run_case(l("runcmd.timeout"), &env, 300, strs3(l("/bin/sh"), l("-c"), l("sleep 5")), true);
+    run_case(l("runcmd.signal"), &env, 5000, strs3(l("/bin/sh"), l("-c"), l("kill -9 $$")), true);
+}
+
+fn show_svc_logs(tag: Str, env: &IdEnv) {
+    show_req_log(tag, env);
+    line2(id_cat(tag, l(".nowcalls")), n_str(env.now_idx));
+    let i: i64 = 0;
+    while i < len(env.save_log) {
+        line2(id_cat(tag, id_cat(l(".save"), n_str(i))), esc(id_cat3(env.save_log[i], l("="), value_canon(&env.save_values[i]))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(env.cred_rows) {
+        let row: IdCredRow = env.cred_rows[i];
+        let vs: Str = l("none");
+        if row.has_value { vs = value_canon(&row.value); };
+        line2(id_cat(tag, id_cat(l(".row."), esc(row.integration_id))), vs);
+        i = i + 1;
+    }
+}
+
+fn svc_case(tag: Str, identity: IdOidc, rows: Vec<IdCredRow>, save_script: Vec<IdSaveRes>, transport: Vec<IdTransportResp>, now_queue: Vec<i64>) {
+    let env: IdEnv = new_env();
+    env.transport_script = transport;
+    env.now_script = now_queue;
+    env.cred_rows = rows;
+    env.save_script = save_script;
+    let svc: IdService = IdService { identities: Vec::new(), cache: Vec::new() };
+    svc.identities.push(IdNamedInfo { id: l("acme"), info: IdInfo { kind: 0, oidc: identity, command: IdCommand { name: str_empty(), argv: Vec::new() } } });
+    let r: IdTokenRes = id_service_token(&env, &svc, l("acme"));
+    show_token_result(tag, &r);
+    show_svc_logs(tag, &env);
+}
+
+fn row1(v: CrValue) -> Vec<IdCredRow> {
+    let rows: Vec<IdCredRow> = Vec::new();
+    rows.push(IdCredRow { integration_id: l("identity:acme"), has_value: true, value: v });
+    return rows;
+}
+
+fn saves1(is_error: bool, error: Str) -> Vec<IdSaveRes> {
+    let s: Vec<IdSaveRes> = Vec::new();
+    s.push(IdSaveRes { is_error: is_error, error: error });
+    return s;
+}
+
+fn oidc_service_cases() {
+    let now: i64 = 1000000;
+    let idp: IdOidc = base_oidc();
+    let idp_id: IdOidc = base_oidc(); idp_id.token_kind = 2;
+    svc_case(l("svc.happy"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), Vec::new(), Vec::new(), now1(now));
+    svc_case(l("svc.no_cred"), idp, Vec::new(), Vec::new(), Vec::new(), now1(now));
+    svc_case(l("svc.key_cred"), idp, row1(cr_key_value(l("k"), false, Vec::new())), Vec::new(), Vec::new(), now1(now));
+    svc_case(l("svc.wrong_provider"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://other.example"), l("client-1")))), Vec::new(), Vec::new(), now1(now));
+    let fr: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fr = cr_push_field(fr, l("rejected"), JsonT::JBool(true));
+    svc_case(l("svc.rejected"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), 1, true, fr)), Vec::new(), Vec::new(), now1(now));
+    svc_case(l("svc.refresh_ok"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 1000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now2(now, now));
+    svc_case(l("svc.refresh_rejected"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 1000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(400, l("{\"error\":\"invalid_grant\",\"error_description\":\"dead\"}"))), now1(now));
+    svc_case(l("svc.refresh_failed"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 1000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), Vec::new(), resps2(resp(200, std_meta_body()), resp(500, l("<html>x</html>"))), now1(now));
+    svc_case(l("svc.save_renewed_fails"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 1000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), saves1(true, l("disk full")), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now2(now, now));
+    svc_case(l("svc.save_invalid_fails"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 1000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), saves1(true, l("readonly")), resps2(resp(200, std_meta_body()), resp(400, l("{\"error\":\"invalid_grant\"}"))), now1(now));
+    let fi: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fi = cr_push_field(fi, l("idToken"), id_jstr(jwt(l("{\"exp\":2000000}"))));
+    svc_case(l("svc.id_happy"), idp_id, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, fi)), Vec::new(), Vec::new(), now2(now, now));
+    let fi2: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fi2 = cr_push_field(fi2, l("idToken"), id_jstr(jwt(l("{\"exp\":1010}"))));
+    let id_body: Str = id_cat3(l("{\"access_token\":\"na\",\"id_token\":\""), jwt(l("{\"exp\":2000000}")), l("\",\"expires_in\":60}"));
+    svc_case(l("svc.id_due_refresh"), idp_id, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, fi2)), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(200, id_body)), now3(now, now, now));
+    let fi3: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fi3 = cr_push_field(fi3, l("idToken"), id_jstr(jwt(l("{\"exp\":500}"))));
+    svc_case(l("svc.id_expired_refresh_rejected"), idp_id, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, fi3)), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now2(now, now));
+    svc_case(l("svc.id_missing"), idp_id, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), Vec::new(), Vec::new(), now2(now, now));
+    let fi4: Vec<JsonTField> = std_meta_fields(l("https://idp.example"), l("client-1"));
+    fi4 = cr_push_field(fi4, l("idToken"), id_jstr(str_empty()));
+    svc_case(l("svc.id_empty"), idp_id, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, fi4)), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(200, id_body)), now3(now, now, now));
+    svc_case(l("svc.expires_zero"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), 0, true, std_meta_fields(l("https://idp.example"), l("client-1")))), Vec::new(), Vec::new(), now1(now));
+    svc_case(l("svc.due_boundary"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 30000, true, std_meta_fields(l("https://idp.example"), l("client-1")))), saves1(false, str_empty()), resps2(resp(200, std_meta_body()), resp(200, l("{\"access_token\":\"na\",\"expires_in\":60}"))), now2(now, now));
+    svc_case(l("svc.not_due_boundary"), idp, row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 30001, true, std_meta_fields(l("https://idp.example"), l("client-1")))), Vec::new(), Vec::new(), now1(now));
+    let env: IdEnv = new_env();
+    env.now_script = now1(now);
+    let svc: IdService = IdService { identities: Vec::new(), cache: Vec::new() };
+    svc.identities.push(IdNamedInfo { id: l("acme"), info: IdInfo { kind: 0, oidc: idp, command: IdCommand { name: str_empty(), argv: Vec::new() } } });
+    let g1: IdInfoOpt = id_service_get(&svc, l("acme"));
+    line2(l("svc.get_known"), info_canon(&g1));
+    let g2: IdInfoOpt = id_service_get(&svc, l("nope"));
+    line2(l("svc.get_unknown"), info_canon(&g2));
+    let r: IdTokenRes = id_service_token(&env, &svc, l("nope"));
+    show_token_result(l("svc.not_found"), &r);
+}
+
+fn cmdsvc_env() -> IdEnv {
+    let env: IdEnv = new_env();
+    add_cmd(&env, strs2(l("/bin/echo"), l("tok123")), false, 0, l("tok123\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("exit 3")), false, 3, str_empty(), false);
+    add_cmd(&env, strs1(l("/nonexistent/idcmd")), false, 127, str_empty(), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("head -c 1100000 /dev/zero | tr '\\000' 'a'")), false, 0, str_empty(), true);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("true")), false, 0, str_empty(), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"jtok\",\"expires_at\":2000000000}'")), false, 0, l("{\"token\":\"jtok\",\"expires_at\":2000000000}"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"btok\",\"expires_at\":\"junk\"}'")), false, 0, l("{\"token\":\"btok\",\"expires_at\":\"junk\"}"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"ptok\",\"expires_at\":1000}'")), false, 0, l("{\"token\":\"ptok\",\"expires_at\":1000}"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"itok\",\"expires_at\":\"2030-01-01T00:00:00Z\"}'")), false, 0, l("{\"token\":\"itok\",\"expires_at\":\"2030-01-01T00:00:00Z\"}"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("printf '  spaced tok \\n'")), false, 0, l("  spaced tok \n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo cachedtok")), false, 0, l("cachedtok\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; printf '{\"token\":\"ctok\",\"expires_at\":1020}'")), false, 0, l("{\"token\":\"ctok\",\"expires_at\":1020}"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo ttltok")), false, 0, l("ttltok\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo shared")), false, 0, l("shared\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo cmdtok")), false, 0, l("cmdtok\n"), false);
+    add_cmd(&env, strs3(l("/bin/sh"), l("-c"), l("sleep 61")), true, 0, str_empty(), false);
+    return env;
+}
+
+fn cmdsvc_case(tag: Str, argv: Vec<Str>, now_queue: Vec<i64>, calls: i64) {
+    let env: IdEnv = cmdsvc_env();
+    env.now_script = now_queue;
+    let svc: IdService = IdService { identities: Vec::new(), cache: Vec::new() };
+    svc.identities.push(IdNamedInfo { id: l("cmd"), info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: l("Cmd"), argv: argv } } });
+    let i: i64 = 0;
+    while i < calls {
+        let r: IdTokenRes = id_service_token(&env, &svc, l("cmd"));
+        show_token_result(id_cat(tag, id_cat(l(".call"), n_str(i))), &r);
+        i = i + 1;
+    }
+    line2(id_cat(tag, l(".runs")), n_str(cmd_runs(&env)));
+    line2(id_cat(tag, l(".nowcalls")), n_str(env.now_idx));
+}
+
+fn command_service_cases() {
+    let now: i64 = 1000000;
+    cmdsvc_case(l("cmdsvc.empty"), Vec::new(), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.echo"), strs2(l("/bin/echo"), l("tok123")), now2(now, now), 1);
+    cmdsvc_case(l("cmdsvc.exit3"), strs3(l("/bin/sh"), l("-c"), l("exit 3")), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.missing"), strs1(l("/nonexistent/idcmd")), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.big"), strs3(l("/bin/sh"), l("-c"), l("head -c 1100000 /dev/zero | tr '\\000' 'a'")), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.notoken"), strs3(l("/bin/sh"), l("-c"), l("true")), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.json"), strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"jtok\",\"expires_at\":2000000000}'")), now2(now, now), 1);
+    cmdsvc_case(l("cmdsvc.bad_expiry"), strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"btok\",\"expires_at\":\"junk\"}'")), now1(now), 1);
+    cmdsvc_case(l("cmdsvc.past_expiry"), strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"ptok\",\"expires_at\":1000}'")), now2(now, now), 1);
+    cmdsvc_case(l("cmdsvc.iso_expiry"), strs3(l("/bin/sh"), l("-c"), l("printf '{\"token\":\"itok\",\"expires_at\":\"2030-01-01T00:00:00Z\"}'")), now2(now, now), 1);
+    cmdsvc_case(l("cmdsvc.spaced"), strs3(l("/bin/sh"), l("-c"), l("printf '  spaced tok \\n'")), now2(now, now), 1);
+    cmdsvc_case(l("cmdsvc.cache"), strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo cachedtok")), now3(now, now, now), 2);
+    cmdsvc_case(l("cmdsvc.cache_expiry"), strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; printf '{\"token\":\"ctok\",\"expires_at\":1020}'")), now3(now, now, now), 2);
+    cmdsvc_case(l("cmdsvc.cache_ttl"), strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo ttltok")), now4(now, now, now + 269999, now + 270000), 3);
+    let env: IdEnv = cmdsvc_env();
+    env.now_script = now4(now, now, now, now);
+    let svc: IdService = IdService { identities: Vec::new(), cache: Vec::new() };
+    svc.identities.push(IdNamedInfo { id: l("c1"), info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: l("C1"), argv: strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo shared")) } } });
+    svc.identities.push(IdNamedInfo { id: l("c2"), info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: l("C2"), argv: strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo shared")) } } });
+    let r1: IdTokenRes = id_service_token(&env, &svc, l("c1"));
+    show_token_result(l("cmdsvc.two.c1"), &r1);
+    let r2: IdTokenRes = id_service_token(&env, &svc, l("c2"));
+    show_token_result(l("cmdsvc.two.c2"), &r2);
+    line2(l("cmdsvc.two.runs"), n_str(cmd_runs(&env)));
+    line2(l("cmdsvc.two.nowcalls"), n_str(env.now_idx));
+    cmdsvc_case(l("cmdsvc.timeout"), strs3(l("/bin/sh"), l("-c"), l("sleep 61")), now1(now), 1);
+}
+
+fn hdr_show(tag: Str, env: &IdEnv, svc: &IdService, has_headers: bool, headers: Vec<IdPair>) {
+    let r: IdHeadersRes = id_service_headers(env, svc, has_headers, &headers);
+    if !r.ok {
+        line3(tag, l("error"), error_canon(&r.error));
+        line2(id_cat(tag, l(".msg")), esc(id_error_message(&r.error)));
+    } else if !r.has {
+        line2(tag, l("none"));
+    } else {
+        line3(tag, l("ok"), pairs_canon(&r.headers));
+    };
+    line2(id_cat(tag, l(".runs")), n_str(cmd_runs(env)));
+    line2(id_cat(tag, l(".nowcalls")), n_str(env.now_idx));
+}
+
+fn header_service_cases() {
+    let now: i64 = 1000000;
+    let env: IdEnv = cmdsvc_env();
+    env.now_script = now8(now);
+    env.cred_rows = row1(mk_oauth(l("oidc"), l("rtok"), l("atok"), now + 10000000, true, std_meta_fields(l("https://idp.example"), l("client-1"))));
+    let svc: IdService = IdService { identities: Vec::new(), cache: Vec::new() };
+    svc.identities.push(IdNamedInfo { id: l("acme"), info: IdInfo { kind: 0, oidc: base_oidc(), command: IdCommand { name: str_empty(), argv: Vec::new() } } });
+    svc.identities.push(IdNamedInfo { id: l("cmd"), info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: l("Cmd"), argv: strs3(l("/bin/sh"), l("-c"), l("echo x >> cmdruns.txt; echo cmdtok")) } } });
+    svc.identities.push(IdNamedInfo { id: l("bad"), info: IdInfo { kind: 1, oidc: id_blank_oidc(), command: IdCommand { name: l("Bad"), argv: strs3(l("/bin/sh"), l("-c"), l("exit 3")) } } });
+    hdr_show(l("hdr.none"), &env, &svc, false, Vec::new());
+    hdr_show(l("hdr.plain"), &env, &svc, true, pairs1(l("A"), l("plain")));
+    hdr_show(l("hdr.fill"), &env, &svc, true, pairs2(l("A"), l("Bearer {identity:acme}"), l("B"), l("{identity:cmd} {identity:cmd}")));
+    hdr_show(l("hdr.unknown"), &env, &svc, true, pairs1(l("A"), l("{identity:nope}")));
+    hdr_show(l("hdr.cmd_error"), &env, &svc, true, pairs1(l("A"), l("{identity:bad}")));
+    hdr_show(l("hdr.first_error"), &env, &svc, true, pairs2(l("A"), l("{identity:bad}"), l("B"), l("{identity:nope}")));
+    hdr_show(l("hdr.empty_list"), &env, &svc, true, Vec::new());
+}
+
+fn main() {
+    const_cases();
+    info_cases();
+    header_cases();
+    claims_cases();
+    loopback_cases();
+    discover_cases();
+    token_cases();
+    refresh_cases();
+    authorize_setup_cases();
+    flow_cases();
+    iso_cases();
+    output_cases();
+    run_cases();
+    oidc_service_cases();
+    command_service_cases();
+    header_service_cases();
+}
