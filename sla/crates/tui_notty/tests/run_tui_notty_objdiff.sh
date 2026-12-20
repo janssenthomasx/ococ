@@ -20,7 +20,7 @@ set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/tui_notty"
 EVIDENCE="${EVIDENCE:-$HOME/workspace/v_extends/ococ-ad3/tui_notty}"
-HOME_TC="$HOME/workspace/toolchain/root/usr"
+HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
 OCAMLOPT="${OCAMLOPT:-$HOME_TC/bin/ocamlopt.opt}"
 TEST_SLA="${TEST_SLA:-$HOME/workspace/ocaml-sci-merge/_build/default/test/test_sla.exe}"
 SA="${SA:-$HOME/workspace/ocaml-sci-merge/_build/default/bin/main.exe}"
