@@ -1,0 +1,3889 @@
+// Tool_bash -- SLA port of lib/tool_bash.ml (the [shell]
+// tool: descriptions, permission requests, shell selection,
+// environment assembly, output truncation, execution).
+//
+// Representation mappings (behavior identical):
+//   - OCaml int -> i64 (63-bit values held exactly); float
+//     wall_time_seconds -> u64 f64 bits (G6 style).
+//   - Shell_analysis (POSIX scan/parse/requests) is ported
+//     in full below; the PowerShell scanner is unreachable
+//     from tool_bash (parse defaults shell="bash") and
+//     /etc/passwd homes are an injected fact table
+//     (GAPS.md G235).
+//   - Tool_read.resolve_target is mirrored over the
+//     file_access crate with FaFsFacts; Shell_select via
+//     SsFacts (G237). Shell_result via sr_*; Json.Bool via
+//     JsonE; Message.Bool/String via the message crate's
+//     Json Bool/Text constructors.
+//   - The execution host (fork/setsid/waitpid/clock/file)
+//     is modeled as injected TbHost facts: spawn outcome,
+//     wait outcome, output-file content, authorize script,
+//     cancel script (G236). Background_jobs register/watch
+//     become a reg log plus an explicit TbBgJob poll/cancel
+//     state machine (G238). Wall time, pids and temp paths
+//     are normalized by the differential; float formatting
+//     (%.1f / %g / Float.round) is exact rational arithmetic
+//     (G239).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+@import "../../shell_result/src/shell_result.sla"
+@import "../../shell_select/src/shell_select.sla"
+@import "../../file_access/src/file_access.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../which_util/src/which_util.sla"
+@import "../../deps/src/deps.sla"
+@import "../../global_paths/src/global_paths.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+
+// ---------- small helpers ----------
+
+fn tb_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tb_i64_str(v: i64) -> Str {
+    if v == 0 { return tb_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tb_bool_str(b: bool) -> Str {
+    if b { return tb_s("true"); };
+    return tb_s("false");
+}
+
+fn tb_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn tb_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(a, b), str_cat(c, d));
+}
+
+fn tb_min_i(a: i64, b: i64) -> i64 {
+    if a < b { return a; };
+    return b;
+}
+
+fn tb_max_i(a: i64, b: i64) -> i64 {
+    if a > b { return a; };
+    return b;
+}
+
+fn tb_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn tb_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn tb_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn tb_push_byte(out: &Vec<u8>, b: i64) {
+    out.push(b as u8);
+}
+
+fn tb_push_str_bytes(out: &Vec<u8>, s: Str) {
+    let i: i64 = 0;
+    let n: i64 = tb_len(s);
+    while i < n {
+        out.push(tb_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+fn tb_push_range_bytes(out: &Vec<u8>, s: Str, start: i64, count: i64) {
+    let i: i64 = 0;
+    while i < count {
+        out.push(tb_byte(s, start + i) as u8);
+        i = i + 1;
+    }
+}
+
+fn tb_replacement() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(191 as u8);
+    v.push(189 as u8);
+    return str_from_vec(v);
+}
+
+fn tb_ellipsis() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(226 as u8);
+    v.push(128 as u8);
+    v.push(166 as u8);
+    return str_from_vec(v);
+}
+
+fn tb_index_from(s: Str, from: i64, byte: i64) -> i64 {
+    let n: i64 = tb_len(s);
+    let i: i64 = from;
+    if i < 0 { i = 0; };
+    while i < n {
+        if tb_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tb_rindex_from(s: Str, from: i64, byte: i64) -> i64 {
+    let n: i64 = tb_len(s);
+    let j: i64 = from;
+    if j >= n { j = n - 1; };
+    while j >= 0 {
+        if tb_byte(s, j) == byte { return j; };
+        j = j - 1;
+    }
+    return -1;
+}
+
+fn tb_index_of(s: Str, byte: i64) -> i64 {
+    return tb_index_from(s, 0, byte);
+}
+
+fn tb_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = tb_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tb_byte(s, i) == byte {
+            out.push(tb_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tb_sub(s, start, n - start));
+    return out;
+}
+
+fn tb_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// OCaml String.trim (space, tab, newline, CR, form feed).
+fn tb_trim(s: Str) -> Str {
+    let n: i64 = tb_len(s);
+    let i: i64 = 0;
+    let j: i64 = n;
+    while i < n && tb_is_trim_byte(tb_byte(s, i)) {
+        i = i + 1;
+    }
+    while j > i && tb_is_trim_byte(tb_byte(s, j - 1)) {
+        j = j - 1;
+    }
+    return tb_sub(s, i, j - i);
+}
+
+fn tb_starts_with(s: Str, prefix: Str) -> bool {
+    let m: i64 = tb_len(prefix);
+    if tb_len(s) < m { return false; };
+    return str_equal(tb_sub(s, 0, m), prefix);
+}
+
+fn tb_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = tb_len(s);
+    while i < n {
+        let b: i64 = tb_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tb_uppercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = tb_len(s);
+    while i < n {
+        let b: i64 = tb_byte(s, i);
+        if b >= 97 && b <= 122 { b = b - 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tb_for_all_digits(s: Str) -> bool {
+    let i: i64 = 0;
+    let n: i64 = tb_len(s);
+    while i < n {
+        let b: i64 = tb_byte(s, i);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tb_str_compare(a: Str, b: Str) -> i64 {
+    let na: i64 = tb_len(a);
+    let nb: i64 = tb_len(b);
+    let m: i64 = tb_min_i(na, nb);
+    let i: i64 = 0;
+    while i < m {
+        let d: i64 = tb_byte(a, i) - tb_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return na - nb;
+}
+
+fn tb_sort_strs(v: Vec<Str>) -> Vec<Str> {
+    let n: i64 = len(v);
+    let i: i64 = 1;
+    while i < n {
+        let x: Str = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && tb_str_compare(v[j], x) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = x;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn tb_sort_uniq_strs(v: Vec<Str>) -> Vec<Str> {
+    let sorted: Vec<Str> = tb_sort_strs(v);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if len(out) == 0 || !str_equal(out[len(out) - 1], sorted[i]) {
+            out.push(sorted[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_str_vec1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn tb_push_str(v: Vec<Str>, s: Str) -> Vec<Str> {
+    v.push(s);
+    return v;
+}
+
+fn tb_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_clone_env_pairs(v: &Vec<EnvPair>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(EnvPair { key: v[i].key, value: v[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_clone_fs_facts(facts: &FaFsFacts) -> FaFsFacts {
+    let entries: Vec<FaFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(facts.entries) {
+        entries.push(FaFsEntry {
+            path: facts.entries[i].path,
+            kind: facts.entries[i].kind,
+            target: facts.entries[i].target,
+            has_real: facts.entries[i].has_real,
+            real: facts.entries[i].real,
+        });
+        i = i + 1;
+    }
+    return FaFsFacts { entries: entries };
+}
+
+fn tb_clone_ss_facts(facts: &SsFacts) -> SsFacts {
+    let files: Vec<SsFile> = Vec::new();
+    let i: i64 = 0;
+    while i < len(facts.files) {
+        files.push(SsFile { path: facts.files[i].path, size: facts.files[i].size });
+        i = i + 1;
+    }
+    let realpaths: Vec<SsPair> = Vec::new();
+    let j: i64 = 0;
+    while j < len(facts.realpaths) {
+        realpaths.push(SsPair { path: facts.realpaths[j].path, resolved: facts.realpaths[j].resolved });
+        j = j + 1;
+    }
+    return SsFacts {
+        path_env: facts.path_env,
+        path_alt_env: facts.path_alt_env,
+        comspec_env: facts.comspec_env,
+        shell_env: facts.shell_env,
+        etc_shells_text: facts.etc_shells_text,
+        execs: tb_clone_strs(&facts.execs),
+        files: files,
+        realpaths: realpaths,
+    };
+}
+
+// ---------- types ----------
+
+struct TbPair {
+    k: Str,
+    v: Str,
+}
+
+struct TbInput {
+    command: Str,
+    workdir: Option<Str>,
+    timeout: Option<i64>,
+    background: Option<bool>,
+}
+
+struct TbOutput {
+    status: i64,
+    exit_code: Option<i64>,
+    signal: Option<Str>,
+    truncated: bool,
+    full_output_path: Option<Str>,
+    shell_id: Option<Str>,
+    pid: Option<i64>,
+    wall_bits: u64,
+    output: Str,
+    timeout: bool,
+}
+
+struct TbPermRequest {
+    action: Str,
+    resources: Vec<Str>,
+    save: Option<Vec<Str>>,
+    metadata: Vec<TbPair>,
+}
+
+struct TbPermResult {
+    ok: bool,
+    requests: Vec<TbPermRequest>,
+    error: Str,
+}
+
+struct TbAuthStep {
+    is_error: bool,
+    message: Str,
+}
+
+struct TbBgJob {
+    active: bool,
+    shell_id: Str,
+    pid: i64,
+    command: Str,
+    output_path: Str,
+    has_deadline: bool,
+    deadline_ms: i64,
+    timed_out: bool,
+    timeout_ms: i64,
+    has_max_lines: bool,
+    max_lines: i64,
+    has_max_bytes: bool,
+    max_bytes: i64,
+    notice_metadata: Vec<JsonEPair>,
+    done: bool,
+    grace_pending: bool,
+}
+
+struct TbHost {
+    home: Option<Str>,
+    passwd: Vec<TbPair>,
+    fs: FaFsFacts,
+    os_type: Str,
+    platform: i64,
+    ss_facts: SsFacts,
+    base_env: Vec<Str>,
+    env_pairs: Vec<EnvPair>,
+    gp_cwd: Str,
+    gp_passwd_home: Str,
+    auth_script: Vec<TbAuthStep>,
+    auth_idx: i64,
+    auth_log: Vec<TbPermRequest>,
+    cancel_true_from: i64,
+    cancel_calls: i64,
+    spawn_kind: i64,
+    spawn_pid: i64,
+    spawn_report: Str,
+    wait_kind: i64,
+    wait_exit: Option<i64>,
+    wait_signal_code: Option<i64>,
+    reap_exit: Option<i64>,
+    reap_signal_code: Option<i64>,
+    reap_grace_killed: bool,
+    file_content: Str,
+    file_missing: bool,
+    wall_ms: i64,
+    output_path: Str,
+    shell_counter: i64,
+    reg_log: Vec<Str>,
+    interrupted_log: Vec<TbPair>,
+    file_created: bool,
+    file_removed: bool,
+    kill_log: Vec<Str>,
+    job: TbBgJob,
+}
+
+struct TbExecParams {
+    cwd: Str,
+    session_id: Option<Str>,
+    extra_env: Vec<TbPair>,
+    shell: Option<Str>,
+    has_shell_deny: bool,
+    persistent: bool,
+    subagent_join: bool,
+    automation: bool,
+    codemode: bool,
+    codemode_timeout: bool,
+    wait_flag: bool,
+    has_max_lines: bool,
+    max_lines: i64,
+    has_max_bytes: bool,
+    max_bytes: i64,
+}
+
+struct TbExecResult {
+    kind: i64,
+    output: TbOutput,
+    error: Str,
+    raise_kind: Str,
+    raise_fn: Str,
+    raise_arg: Str,
+}
+
+struct TbPollStep {
+    now_ms: i64,
+    wait_kind: i64,
+    exit_code: Option<i64>,
+    signal_code: Option<i64>,
+    file_content: Str,
+    file_missing: bool,
+}
+
+struct TbPollResult {
+    settled: bool,
+    status: i64,
+    text: Str,
+}
+
+fn tb_empty_output() -> TbOutput {
+    return TbOutput {
+        status: 0,
+        exit_code: None,
+        signal: None,
+        truncated: false,
+        full_output_path: None,
+        shell_id: None,
+        pid: None,
+        wall_bits: 0,
+        output: str_empty(),
+        timeout: false,
+    };
+}
+
+fn tb_exec_error(msg: Str) -> TbExecResult {
+    return TbExecResult {
+        kind: 1,
+        output: tb_empty_output(),
+        error: msg,
+        raise_kind: str_empty(),
+        raise_fn: str_empty(),
+        raise_arg: str_empty(),
+    };
+}
+
+fn tb_exec_ok(out: TbOutput) -> TbExecResult {
+    return TbExecResult {
+        kind: 0,
+        output: out,
+        error: str_empty(),
+        raise_kind: str_empty(),
+        raise_fn: str_empty(),
+        raise_arg: str_empty(),
+    };
+}
+
+fn tb_exec_raise(kind: Str, fn_name: Str, arg: Str) -> TbExecResult {
+    return TbExecResult {
+        kind: 2,
+        output: tb_empty_output(),
+        error: str_empty(),
+        raise_kind: kind,
+        raise_fn: fn_name,
+        raise_arg: arg,
+    };
+}
+
+// ---------- constants and descriptions ----------
+
+fn tb_name() -> Str { return tb_s("shell"); }
+fn tb_id() -> Str { return tb_s("opencode.tool.shell"); }
+fn tb_default_timeout_ms() -> i64 { return 120000; }
+fn tb_max_timeout_ms() -> i64 { return 600000; }
+fn tb_codemode_timeout_ms() -> i64 { return 600000; }
+fn tb_codemode_max_timeout_ms() -> i64 { return 7200000; }
+fn tb_max_lines() -> i64 { return 2000; }
+fn tb_max_bytes() -> i64 { return 51200; }
+
+fn tb_persistent_marker() -> Str {
+    return tb_s("Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent.");
+}
+
+fn tb_persistent_cleanup() -> Str {
+    return tb_s("Before your final message, stop any background process you started that nobody needs after you finish.");
+}
+
+fn tb_persistent_automation_error() -> Str {
+    return tb_s("Persistent shells cannot be started inside automations.");
+}
+
+fn tb_os_name(host: &TbHost) -> Str {
+    if str_equal(host.os_type, tb_s("Win32")) || str_equal(host.os_type, tb_s("Cygwin")) {
+        return tb_s("Windows");
+    };
+    if host.platform == 1 { return tb_s("macOS"); };
+    if host.platform == 2 { return tb_s("Windows"); };
+    return tb_s("Linux");
+}
+
+fn tb_description(host: &TbHost, shell: Option<Str>, persistent: bool) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(tb_s("Execute a shell command and return its output."));
+    match shell {
+        Some(sh) => {
+            parts.push(tb_cat4(tb_s("Commands run on "), tb_os_name(host), tb_s(" using "), str_cat(sh, tb_s("."))));
+        },
+        None => {}
+    };
+    parts.push(tb_s("Quote file paths containing spaces or special characters."));
+    parts.push(tb_s("Prefer dedicated tools over shell commands when possible."));
+    parts.push(tb_s("When output is large, the full result is saved to a file and a truncated preview is returned."));
+    parts.push(tb_s("Rely on automatic truncation unless filtering the output is more useful."));
+    parts.push(tb_s("Commands still running after their timeout move to the background."));
+    parts.push(tb_s("Background commands return immediately, and you will be notified when they complete."));
+    if persistent { parts.push(tb_persistent_cleanup()); };
+    parts.push(tb_s("The current session ID is available in the OPENCODE_SESSION_ID environment variable."));
+    return tb_join(&parts, tb_s(" "));
+}
+
+fn tb_codemode_description(host: &TbHost, shell: Option<Str>, timeout_flag: bool, persistent: bool) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(tb_s("Execute a shell command and return its output."));
+    match shell {
+        Some(sh) => {
+            parts.push(tb_cat4(tb_s("Commands run on "), tb_os_name(host), tb_s(" using "), str_cat(sh, tb_s("."))));
+        },
+        None => {}
+    };
+    parts.push(tb_s("Quote file paths containing spaces or special characters."));
+    parts.push(tb_s("Prefer dedicated tools over shell commands when possible."));
+    parts.push(tb_s("When output is large, the full result is saved to a file and a truncated preview is returned."));
+    parts.push(tb_s("Rely on automatic truncation unless filtering the output is more useful."));
+    if timeout_flag {
+        parts.push(tb_s("A command still running after its timeout is stopped and the call throws."));
+    } else {
+        parts.push(tb_s("Commands run until they exit."));
+    };
+    if persistent { parts.push(tb_persistent_cleanup()); };
+    parts.push(tb_s("The current session ID is available in the OPENCODE_SESSION_ID environment variable."));
+    return tb_join(&parts, tb_s(" "));
+}
+
+fn tb_background_parameter(wait_flag: bool) -> Str {
+    if wait_flag {
+        return tb_s("Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes; call `wait` if you need the result before continuing. Don't poll for completion.");
+    };
+    return tb_s("Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.");
+}
+
+fn tb_background_instruction_text() -> Str {
+    return tb_s("You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.");
+}
+
+fn tb_background_instruction(wait_flag: bool) -> Str {
+    if wait_flag {
+        return tb_s("You will be notified when the command finishes, with its output. Keep working on anything that doesn't depend on it, and call `wait` when you have nothing else to do. Don't poll, sleep, or re-read its output while waiting.");
+    };
+    return tb_background_instruction_text();
+}
+
+// ---------- paths ----------
+
+fn tb_is_absolute(path: Str) -> bool {
+    return tb_len(path) > 0 && tb_byte(path, 0) == 47;
+}
+
+fn tb_normalize(path: Str) -> Str {
+    let absolute: bool = tb_is_absolute(path);
+    let parts: Vec<Str> = tb_split_char(path, 47);
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, tb_s(".")) {
+        } else if str_equal(part, tb_s("..")) {
+            if len(acc) > 0 {
+                let kept: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(acc) - 1 {
+                    kept.push(acc[j]);
+                    j = j + 1;
+                }
+                acc = kept;
+            };
+        } else {
+            acc.push(part);
+        };
+        i = i + 1;
+    }
+    let joined: Str = tb_join(&acc, tb_s("/"));
+    if absolute { return str_cat(tb_s("/"), joined); };
+    if joined.len == 0 { return tb_s("."); };
+    return joined;
+}
+
+fn tb_resolve(host: &TbHost, cwd: Str, path: Str) -> Str {
+    let p: Str = path;
+    if str_equal(p, tb_s("~")) || str_equal(p, tb_s("~/")) {
+        match host.home {
+            Some(h) => { p = h; },
+            None => {}
+        };
+    } else if tb_len(p) > 2 && str_equal(tb_sub(p, 0, 2), tb_s("~/")) {
+        match host.home {
+            Some(h) => { p = str_cat(h, tb_sub(p, 1, tb_len(p) - 1)); },
+            None => {}
+        };
+    } else if tb_len(p) > 6 && str_equal(tb_sub(p, 0, 6), tb_s("local:")) {
+        p = tb_sub(p, 6, tb_len(p) - 6);
+    };
+    if tb_is_absolute(p) { return tb_normalize(p); };
+    return tb_normalize(tb_cat3(cwd, tb_s("/"), p));
+}
+
+fn tb_contains(root: Str, path: Str) -> bool {
+    if str_equal(root, path) { return true; };
+    return tb_len(path) > tb_len(root)
+        && str_equal(tb_sub(path, 0, tb_len(root)), root)
+        && tb_byte(path, tb_len(root)) == 47;
+}
+
+fn tb_dirname(path: Str) -> Str {
+    let idx: i64 = tb_rindex_from(path, tb_len(path) - 1, 47);
+    if idx == 0 { return tb_s("/"); };
+    if idx > 0 { return tb_sub(path, 0, idx); };
+    return tb_s(".");
+}
+
+// ---------- split_commands / save_pattern ----------
+
+fn tb_split_commands(command: Str) -> Vec<Str> {
+    let n: i64 = tb_len(command);
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let quote: i64 = -1;
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tb_byte(command, i);
+        if quote >= 0 {
+            if c == quote { quote = -1; };
+            i = i + 1;
+        } else if c == 39 || c == 34 {
+            quote = c;
+            i = i + 1;
+        } else if c == 59 || c == 10 {
+            let part: Str = tb_trim(tb_sub(command, start, i - start));
+            if part.len > 0 { parts.push(part); };
+            i = i + 1;
+            start = i;
+        } else if c == 38 && i + 1 < n && tb_byte(command, i + 1) == 38 {
+            let part: Str = tb_trim(tb_sub(command, start, i - start));
+            if part.len > 0 { parts.push(part); };
+            i = i + 2;
+            start = i;
+        } else if c == 124 {
+            let part: Str = tb_trim(tb_sub(command, start, i - start));
+            if part.len > 0 { parts.push(part); };
+            if i + 1 < n && tb_byte(command, i + 1) == 124 {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            };
+            start = i;
+        } else {
+            i = i + 1;
+        };
+    }
+    let last: Str = tb_trim(tb_sub(command, start, n - start));
+    if last.len > 0 { parts.push(last); };
+    return parts;
+}
+
+fn tb_save_pattern(resource: Str) -> Str {
+    let idx: i64 = tb_index_of(resource, 32);
+    let first: Str = resource;
+    if idx >= 0 { first = tb_sub(resource, 0, idx); };
+    return str_cat(first, tb_s(" *"));
+}
+
+// ---------- Shell_analysis port (POSIX scan/parse/requests) ----------
+// Mirrors lib/shell_analysis.ml scan_string/scan_list/
+// scan_statement/scan_simple/read_word/parse/requests.
+// The OCaml Opaque_exn exception becomes st.opaque plus a
+// reason; every caller bails on the flag exactly where the
+// exception would unwind. st.commands is kept in scan
+// order (the OCaml reversed accumulation read back with
+// List.rev), so cons becomes push and rev_append becomes
+// in-order push.
+
+struct TbSaCommand {
+    resource: Str,
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+    declaration: bool,
+    has_rwc: bool,
+    rwc: i64,
+    has_rpe: bool,
+    rpe: i64,
+}
+
+struct TbSaHeredoc {
+    delimiter: Str,
+    quoted: bool,
+}
+
+struct TbSaState {
+    input: Str,
+    n: i64,
+    pos: i64,
+    commands: Vec<TbSaCommand>,
+    heredocs: Vec<TbSaHeredoc>,
+    opaque: bool,
+    opaque_reason: Str,
+}
+
+struct TbSaWord {
+    cooked: Str,
+    raw: Str,
+    nested: Vec<TbSaCommand>,
+}
+
+struct TbSaScanResult {
+    opaque: bool,
+    reason: Str,
+    commands: Vec<TbSaCommand>,
+}
+
+struct TbSaSimpleState {
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+    nested: Vec<TbSaCommand>,
+    has_redirect: bool,
+    has_file_redirect: bool,
+    has_rwc: bool,
+    rwc: i64,
+    has_rpe: bool,
+    rpe: i64,
+    command_index: i64,
+    assignment_prefix: bool,
+    end_pos: i64,
+}
+
+struct TbSaSimple {
+    has_owner: bool,
+    owner: TbSaCommand,
+    nested: Vec<TbSaCommand>,
+    words: Vec<Str>,
+    raw_words: Vec<Str>,
+}
+
+struct TbSaPart {
+    text: Str,
+    raw: Str,
+}
+
+struct TbSaParsedCommand {
+    resource: Str,
+    save: Str,
+}
+
+struct TbSaParseResult {
+    opaque: bool,
+    reason: Str,
+    commands: Vec<TbSaParsedCommand>,
+    directories: Vec<Str>,
+}
+
+struct TbSaRequest {
+    action: Str,
+    resources: Vec<Str>,
+    save: Option<Vec<Str>>,
+    reason: Option<Str>,
+}
+
+struct TbSaRequestsResult {
+    unverifiable: bool,
+    message: Str,
+    requests: Vec<TbSaRequest>,
+}
+
+fn tb_sa_empty_command() -> TbSaCommand {
+    return TbSaCommand {
+        resource: str_empty(),
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        declaration: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+    };
+}
+
+fn tb_sa_opaque(st: &TbSaState, reason: Str) {
+    if !st.opaque {
+        st.opaque = true;
+        st.opaque_reason = reason;
+    };
+}
+
+fn tb_sa_peek(st: &TbSaState) -> i64 {
+    if st.pos < st.n { return tb_byte(st.input, st.pos); };
+    return -1;
+}
+
+fn tb_sa_peek_at(st: &TbSaState, k: i64) -> i64 {
+    if st.pos + k < st.n { return tb_byte(st.input, st.pos + k); };
+    return -1;
+}
+
+fn tb_sa_starts_with(st: &TbSaState, s: Str) -> bool {
+    let m: i64 = tb_len(s);
+    if st.pos + m > st.n { return false; };
+    return str_equal(tb_sub(st.input, st.pos, m), s);
+}
+
+fn tb_sa_is_blank(c: i64) -> bool {
+    return c == 32 || c == 9;
+}
+
+fn tb_sa_is_name_start(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn tb_sa_is_name_char(c: i64) -> bool {
+    return tb_sa_is_name_start(c) || (c >= 48 && c <= 57);
+}
+
+fn tb_sa_trim(s: Str) -> Str {
+    let n: i64 = tb_len(s);
+    let lo: i64 = 0;
+    let done: bool = false;
+    while !done && lo < n {
+        let b: i64 = tb_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 { lo = lo + 1; } else { done = true; };
+    }
+    let hi: i64 = n;
+    let done2: bool = false;
+    while !done2 && hi > lo {
+        let b: i64 = tb_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 { hi = hi - 1; } else { done2 = true; };
+    }
+    return tb_sub(s, lo, hi - lo);
+}
+
+fn tb_sa_find_close_paren(st: &TbSaState, start: i64) -> i64 {
+    let depth: i64 = 1;
+    let i: i64 = start;
+    let quote: i64 = -1;
+    while i < st.n && depth > 0 {
+        let c: i64 = tb_byte(st.input, i);
+        if quote == 39 {
+            if c == 39 { quote = -1; };
+        } else if quote == 34 {
+            if c == 92 { i = i + 1; } else if c == 34 { quote = -1; };
+        } else if c == 92 {
+            i = i + 1;
+        } else if c == 39 {
+            quote = 39;
+        } else if c == 34 {
+            quote = 34;
+        } else if c == 40 {
+            depth = depth + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+        };
+        if depth > 0 { i = i + 1; };
+    }
+    if depth > 0 {
+        tb_sa_opaque(st, tb_s("command-substitution"));
+        return -1;
+    };
+    return i;
+}
+
+fn tb_sa_find_close_brace(st: &TbSaState, start: i64) -> i64 {
+    let depth: i64 = 1;
+    let i: i64 = start;
+    let quote: i64 = -1;
+    while i < st.n && depth > 0 {
+        let c: i64 = tb_byte(st.input, i);
+        if quote == 39 {
+            if c == 39 { quote = -1; };
+        } else if quote == 34 {
+            if c == 92 { i = i + 1; } else if c == 34 { quote = -1; };
+        } else if c == 92 {
+            i = i + 1;
+        } else if c == 39 {
+            quote = 39;
+        } else if c == 34 {
+            quote = 34;
+        } else if c == 123 {
+            depth = depth + 1;
+        } else if c == 125 {
+            depth = depth - 1;
+        };
+        if depth > 0 { i = i + 1; };
+    }
+    if depth > 0 {
+        tb_sa_opaque(st, tb_s("invalid-structure"));
+        return -1;
+    };
+    return i;
+}
+
+fn tb_sa_new_state(input: Str) -> TbSaState {
+    return TbSaState {
+        input: input,
+        n: tb_len(input),
+        pos: 0,
+        commands: Vec::new(),
+        heredocs: Vec::new(),
+        opaque: false,
+        opaque_reason: str_empty(),
+    };
+}
+
+fn tb_sa_push_commands(dst: Vec<TbSaCommand>, src: &Vec<TbSaCommand>) -> Vec<TbSaCommand> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn tb_sa_scan_string(depth: i64, input: Str) -> TbSaScanResult {
+    if tb_len(input) > 65536 {
+        return TbSaScanResult { opaque: true, reason: tb_s("invalid-structure"), commands: Vec::new() };
+    };
+    if depth > 32 {
+        return TbSaScanResult { opaque: true, reason: tb_s("command-substitution"), commands: Vec::new() };
+    };
+    let st: TbSaState = tb_sa_new_state(input);
+    tb_sa_scan_list(&st, depth, Vec::new());
+    if !st.opaque {
+        tb_sa_skip_separators(&st);
+    };
+    if !st.opaque && st.pos < st.n {
+        tb_sa_opaque(&st, tb_s("invalid-structure"));
+    };
+    if st.opaque {
+        return TbSaScanResult { opaque: true, reason: st.opaque_reason, commands: Vec::new() };
+    };
+    return TbSaScanResult { opaque: false, reason: str_empty(), commands: st.commands };
+}
+
+fn tb_sa_scan_nested(st: &TbSaState, depth: i64, text: Str) -> Vec<TbSaCommand> {
+    let r: TbSaScanResult = tb_sa_scan_string(depth + 1, text);
+    if r.opaque {
+        tb_sa_opaque(st, r.reason);
+        return Vec::new();
+    };
+    return r.commands;
+}
+
+fn tb_sa_skip_blanks(st: &TbSaState) {
+    let go_on: bool = true;
+    while go_on {
+        let p: i64 = tb_sa_peek(st);
+        if p >= 0 && tb_sa_is_blank(p) {
+            st.pos = st.pos + 1;
+        } else if p == 92 && tb_sa_peek_at(st, 1) == 10 {
+            st.pos = st.pos + 2;
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn tb_sa_skip_comment(st: &TbSaState) {
+    let go_on: bool = true;
+    while go_on {
+        let p: i64 = tb_sa_peek(st);
+        if p < 0 || p == 10 { go_on = false; } else { st.pos = st.pos + 1; };
+    }
+}
+
+fn tb_sa_skip_separators(st: &TbSaState) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        tb_sa_skip_blanks(st);
+        let p: i64 = tb_sa_peek(st);
+        if p == 35 {
+            tb_sa_skip_comment(st);
+        } else if p == 59 && tb_sa_peek_at(st, 1) != 59 && tb_sa_peek_at(st, 1) != 38 && tb_sa_peek_at(st, 1) != 124 {
+            st.pos = st.pos + 1;
+        } else if p == 10 {
+            st.pos = st.pos + 1;
+            tb_sa_consume_heredocs(st);
+        } else if p == 38 && tb_sa_peek_at(st, 1) != 38 && tb_sa_peek_at(st, 1) != 62 {
+            st.pos = st.pos + 1;
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn tb_sa_consume_heredocs(st: &TbSaState) {
+    let pending: Vec<TbSaHeredoc> = st.heredocs;
+    st.heredocs = Vec::new();
+    let idx: i64 = 0;
+    while idx < len(pending) && !st.opaque {
+        let delimiter: Str = pending[idx].delimiter;
+        let quoted: bool = pending[idx].quoted;
+        let lines: bool = true;
+        while lines && !st.opaque {
+            if st.pos >= st.n {
+                tb_sa_opaque(st, tb_s("heredoc"));
+                lines = false;
+            } else {
+                let line_start: i64 = st.pos;
+                let scan: bool = true;
+                while scan {
+                    let p: i64 = tb_sa_peek(st);
+                    if p < 0 || p == 10 { scan = false; } else { st.pos = st.pos + 1; };
+                }
+                let line: Str = tb_sub(st.input, line_start, st.pos - line_start);
+                if tb_sa_peek(st) == 10 { st.pos = st.pos + 1; };
+                if str_equal(tb_sa_trim(line), delimiter) {
+                    lines = false;
+                } else if !quoted {
+                    tb_sa_extract_substitutions(st, line);
+                };
+            };
+        }
+        idx = idx + 1;
+    }
+}
+
+fn tb_sa_extract_substitutions(st: &TbSaState, text: Str) {
+    let n: i64 = tb_len(text);
+    let i: i64 = 0;
+    while i < n && !st.opaque {
+        let c: i64 = tb_byte(text, i);
+        if c == 92 {
+            i = i + 2;
+        } else if i + 1 < n && c == 36 && tb_byte(text, i + 1) == 40 {
+            let sub: TbSaState = tb_sa_new_state(text);
+            let close: i64 = tb_sa_find_close_paren(&sub, i + 2);
+            if sub.opaque {
+                tb_sa_opaque(st, sub.opaque_reason);
+            } else {
+                let inner: Str = tb_sub(text, i + 2, close - (i + 2));
+                let nested: Vec<TbSaCommand> = tb_sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = tb_sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else if c == 96 {
+            let close: i64 = tb_index_from(text, i + 1, 96);
+            if close < 0 {
+                tb_sa_opaque(st, tb_s("unterminated-quote"));
+            } else {
+                let inner: Str = tb_sub(text, i + 1, close - i - 1);
+                let nested: Vec<TbSaCommand> = tb_sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = tb_sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+fn tb_sa_extract_process_substitutions(st: &TbSaState, text: Str) {
+    let n: i64 = tb_len(text);
+    let i: i64 = 0;
+    while i + 1 < n && !st.opaque {
+        let c: i64 = tb_byte(text, i);
+        if (c == 60 || c == 62) && tb_byte(text, i + 1) == 40 {
+            let sub: TbSaState = tb_sa_new_state(text);
+            let close: i64 = tb_sa_find_close_paren(&sub, i + 2);
+            if sub.opaque {
+                tb_sa_opaque(st, sub.opaque_reason);
+            } else {
+                let inner: Str = tb_sub(text, i + 2, close - (i + 2));
+                let nested: Vec<TbSaCommand> = tb_sa_scan_nested(st, 0, inner);
+                if !st.opaque {
+                    st.commands = tb_sa_push_commands(st.commands, &nested);
+                    i = close + 1;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+fn tb_sa_read_dollar_paren(st: &TbSaState, depth: i64, cooked: &Vec<u8>, nested: Vec<TbSaCommand>) -> Vec<TbSaCommand> {
+    let arithmetic: bool = tb_sa_peek_at(st, 2) == 40;
+    let open_pos: i64 = st.pos + 2;
+    let close: i64 = tb_sa_find_close_paren(st, open_pos);
+    if st.opaque { return nested; };
+    let inner: Str = tb_sub(st.input, open_pos, close - open_pos);
+    if arithmetic {
+        let sub: TbSaState = tb_sa_new_state(inner);
+        tb_sa_extract_substitutions(&sub, inner);
+        if sub.opaque {
+            tb_sa_opaque(st, sub.opaque_reason);
+            return nested;
+        };
+        nested = tb_sa_push_commands(nested, &sub.commands);
+    } else {
+        let got: Vec<TbSaCommand> = tb_sa_scan_nested(st, depth, inner);
+        if st.opaque { return nested; };
+        nested = tb_sa_push_commands(nested, &got);
+    };
+    tb_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn tb_sa_read_dollar_brace(st: &TbSaState, cooked: &Vec<u8>, nested: Vec<TbSaCommand>) -> Vec<TbSaCommand> {
+    let open_pos: i64 = st.pos + 2;
+    let close: i64 = tb_sa_find_close_brace(st, open_pos);
+    if st.opaque { return nested; };
+    let inner: Str = tb_sub(st.input, open_pos, close - open_pos);
+    let sub: TbSaState = tb_sa_new_state(inner);
+    tb_sa_extract_substitutions(&sub, inner);
+    if sub.opaque {
+        tb_sa_opaque(st, sub.opaque_reason);
+        return nested;
+    };
+    nested = tb_sa_push_commands(nested, &sub.commands);
+    tb_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn tb_sa_read_backtick(st: &TbSaState, depth: i64, cooked: &Vec<u8>, nested: Vec<TbSaCommand>) -> Vec<TbSaCommand> {
+    let close: i64 = tb_index_from(st.input, st.pos + 1, 96);
+    if close < 0 {
+        tb_sa_opaque(st, tb_s("unterminated-quote"));
+        return nested;
+    };
+    let inner: Str = tb_sub(st.input, st.pos + 1, close - st.pos - 1);
+    let got: Vec<TbSaCommand> = tb_sa_scan_nested(st, depth, inner);
+    if st.opaque { return nested; };
+    nested = tb_sa_push_commands(nested, &got);
+    tb_push_range_bytes(cooked, st.input, st.pos, close + 1 - st.pos);
+    st.pos = close + 1;
+    return nested;
+}
+
+fn tb_sa_hex_val(h: i64) -> i64 {
+    if h >= 48 && h <= 57 { return h - 48; };
+    if h >= 97 && h <= 102 { return h - 87; };
+    return h - 55;
+}
+
+fn tb_sa_is_hex(h: i64) -> bool {
+    return (h >= 48 && h <= 57) || (h >= 97 && h <= 102) || (h >= 65 && h <= 70);
+}
+
+fn tb_sa_read_word(st: &TbSaState, depth: i64) -> TbSaWord {
+    let start: i64 = st.pos;
+    let cooked: Vec<u8> = Vec::new();
+    let nested: Vec<TbSaCommand> = Vec::new();
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        let c: i64 = tb_sa_peek(st);
+        if c < 0 {
+            go_on = false;
+        } else if tb_sa_is_blank(c) || c == 10 || c == 59 || c == 124 || c == 38 || c == 40 || c == 41 || c == 60 || c == 62 {
+            if (c == 60 || c == 62) && tb_sa_peek_at(st, 1) == 40 {
+                let open_pos: i64 = st.pos + 2;
+                let close: i64 = tb_sa_find_close_paren(st, open_pos);
+                if !st.opaque {
+                    let inner: Str = tb_sub(st.input, open_pos, close - open_pos);
+                    let got: Vec<TbSaCommand> = tb_sa_scan_nested(st, depth, inner);
+                    if !st.opaque {
+                        nested = tb_sa_push_commands(nested, &got);
+                        tb_push_range_bytes(&cooked, st.input, st.pos, close + 1 - st.pos);
+                        st.pos = close + 1;
+                    };
+                };
+            } else {
+                go_on = false;
+            };
+        } else if c == 35 && st.pos == start {
+            go_on = false;
+        } else if c == 92 {
+            let n1: i64 = tb_sa_peek_at(st, 1);
+            if n1 < 0 {
+                tb_sa_opaque(st, tb_s("unterminated-escape"));
+            } else if n1 == 10 {
+                st.pos = st.pos + 2;
+            } else {
+                cooked.push(n1 as u8);
+                st.pos = st.pos + 2;
+            };
+        } else if c == 39 {
+            st.pos = st.pos + 1;
+            let single: bool = true;
+            while single && !st.opaque {
+                let p: i64 = tb_sa_peek(st);
+                if p < 0 {
+                    tb_sa_opaque(st, tb_s("unterminated-quote"));
+                } else if p == 39 {
+                    st.pos = st.pos + 1;
+                    single = false;
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 34 {
+            st.pos = st.pos + 1;
+            let dbl: bool = true;
+            while dbl && !st.opaque {
+                let p: i64 = tb_sa_peek(st);
+                if p < 0 {
+                    tb_sa_opaque(st, tb_s("unterminated-quote"));
+                } else if p == 34 {
+                    st.pos = st.pos + 1;
+                    dbl = false;
+                } else if p == 92 {
+                    let n1: i64 = tb_sa_peek_at(st, 1);
+                    if n1 == 36 || n1 == 96 || n1 == 34 || n1 == 92 {
+                        cooked.push(n1 as u8);
+                        st.pos = st.pos + 2;
+                    } else if n1 == 10 {
+                        st.pos = st.pos + 2;
+                    } else {
+                        cooked.push(92 as u8);
+                        st.pos = st.pos + 1;
+                    };
+                } else if p == 36 && tb_sa_peek_at(st, 1) == 40 {
+                    nested = tb_sa_read_dollar_paren(st, depth, &cooked, nested);
+                } else if p == 96 {
+                    nested = tb_sa_read_backtick(st, depth, &cooked, nested);
+                } else if p == 36 && tb_sa_peek_at(st, 1) == 123 {
+                    nested = tb_sa_read_dollar_brace(st, &cooked, nested);
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 36 && tb_sa_peek_at(st, 1) == 39 {
+            st.pos = st.pos + 2;
+            let ansi: bool = true;
+            while ansi && !st.opaque {
+                let p: i64 = tb_sa_peek(st);
+                if p < 0 {
+                    tb_sa_opaque(st, tb_s("unterminated-quote"));
+                } else if p == 39 {
+                    st.pos = st.pos + 1;
+                    ansi = false;
+                } else if p == 92 {
+                    let n1: i64 = tb_sa_peek_at(st, 1);
+                    if n1 < 0 {
+                        tb_sa_opaque(st, tb_s("unterminated-escape"));
+                    } else {
+                        let decoded: i64 = n1;
+                        if n1 == 110 { decoded = 10; }
+                        else if n1 == 116 { decoded = 9; }
+                        else if n1 == 114 { decoded = 13; }
+                        else if n1 == 97 { decoded = 7; }
+                        else if n1 == 98 { decoded = 8; }
+                        else if n1 == 101 || n1 == 69 { decoded = 27; }
+                        else if n1 == 102 { decoded = 12; }
+                        else if n1 == 118 { decoded = 11; }
+                        else if n1 == 120 {
+                            let hex: i64 = 0;
+                            let k: i64 = 0;
+                            let more: bool = true;
+                            while more && k < 2 {
+                                let h: i64 = tb_sa_peek_at(st, 2 + k);
+                                if h >= 0 && tb_sa_is_hex(h) {
+                                    hex = hex * 16 + tb_sa_hex_val(h);
+                                    k = k + 1;
+                                } else {
+                                    more = false;
+                                };
+                            }
+                            st.pos = st.pos + k;
+                            decoded = hex & 255;
+                        };
+                        cooked.push(decoded as u8);
+                        st.pos = st.pos + 2;
+                    };
+                } else {
+                    cooked.push(p as u8);
+                    st.pos = st.pos + 1;
+                };
+            }
+        } else if c == 36 && tb_sa_peek_at(st, 1) == 40 {
+            nested = tb_sa_read_dollar_paren(st, depth, &cooked, nested);
+        } else if c == 36 && tb_sa_peek_at(st, 1) == 123 {
+            nested = tb_sa_read_dollar_brace(st, &cooked, nested);
+        } else if c == 96 {
+            nested = tb_sa_read_backtick(st, depth, &cooked, nested);
+        } else {
+            cooked.push(c as u8);
+            st.pos = st.pos + 1;
+        };
+    }
+    return TbSaWord {
+        cooked: str_from_vec(cooked),
+        raw: tb_sub(st.input, start, st.pos - start),
+        nested: nested,
+    };
+}
+
+fn tb_sa_redirect_op(st: &TbSaState) -> Str {
+    let ops: Vec<Str> = Vec::new();
+    ops.push(tb_s("&>>"));
+    ops.push(tb_s("&>"));
+    ops.push(tb_s("<<<"));
+    ops.push(tb_s("<<-"));
+    ops.push(tb_s("<<"));
+    ops.push(tb_s("<>"));
+    ops.push(tb_s("<&"));
+    ops.push(tb_s(">&"));
+    ops.push(tb_s(">|"));
+    ops.push(tb_s(">>"));
+    ops.push(tb_s(">"));
+    ops.push(tb_s("<"));
+    let i: i64 = 0;
+    while i < len(ops) {
+        if tb_sa_starts_with(st, ops[i]) { return ops[i]; };
+        i = i + 1;
+    }
+    return str_empty();
+}
+
+fn tb_sa_is_assignment(raw: Str) -> bool {
+    let n: i64 = tb_len(raw);
+    let i: i64 = 0;
+    if n > 0 && tb_sa_is_name_start(tb_byte(raw, 0)) {
+        while i < n && tb_sa_is_name_char(tb_byte(raw, i)) {
+            i = i + 1;
+        }
+        if i < n && tb_byte(raw, i) == 43 { i = i + 1; };
+        return i < n && tb_byte(raw, i) == 61;
+    };
+    return false;
+}
+
+fn tb_sa_drop_strs(list: &Vec<Str>, n: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = n;
+    if i < 0 { i = 0; };
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_sa_take_strs(list: &Vec<Str>, n: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) && i < n {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_sa_read_word_into(st: &TbSaState, depth: i64, ss: &TbSaSimpleState) {
+    let w: TbSaWord = tb_sa_read_word(st, depth);
+    if st.opaque { return; };
+    ss.nested = tb_sa_push_commands(ss.nested, &w.nested);
+    if ss.assignment_prefix && tb_sa_is_assignment(w.raw) {
+        ss.words.push(w.cooked);
+        ss.raw_words.push(w.raw);
+    } else {
+        if ss.command_index < 0 { ss.command_index = len(ss.words); };
+        ss.assignment_prefix = false;
+        ss.words.push(w.cooked);
+        ss.raw_words.push(w.raw);
+    };
+}
+
+fn tb_sa_read_redirect(st: &TbSaState, depth: i64, ss: &TbSaSimpleState, start: i64) {
+    if !ss.has_rwc {
+        ss.has_rwc = true;
+        ss.rwc = len(ss.words);
+    };
+    let op: Str = tb_sa_redirect_op(st);
+    if op.len == 0 {
+        tb_sa_opaque(st, tb_s("invalid-redirect"));
+        return;
+    };
+    let op_end: i64 = st.pos + tb_len(op);
+    st.pos = op_end;
+    ss.has_redirect = true;
+    tb_sa_skip_blanks(st);
+    let p: i64 = tb_sa_peek(st);
+    if p < 0 || p == 10 || p == 59 || p == 124 || p == 38 || p == 41 || p == 125 {
+        tb_sa_opaque(st, tb_s("invalid-redirect"));
+        return;
+    };
+    let w: TbSaWord = tb_sa_read_word(st, depth);
+    if st.opaque { return; };
+    ss.nested = tb_sa_push_commands(ss.nested, &w.nested);
+    let dup: bool = str_equal(op, tb_s("<&")) || str_equal(op, tb_s(">&"));
+    let raw: Str = w.raw;
+    let numeric_target: bool = false;
+    if str_equal(raw, tb_s("-")) {
+        numeric_target = true;
+    } else {
+        let t: Str = raw;
+        if tb_len(t) > 0 && tb_byte(t, tb_len(t) - 1) == 45 {
+            t = tb_sub(t, 0, tb_len(t) - 1);
+        };
+        if t.len > 0 && tb_for_all_digits(t) { numeric_target = true; };
+    };
+    if !(dup && numeric_target) { ss.has_file_redirect = true; };
+    if !ss.has_rpe {
+        ss.has_rpe = true;
+        ss.rpe = op_end - start;
+    };
+    if str_equal(op, tb_s("<<")) || str_equal(op, tb_s("<<-")) {
+        let mapped: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < tb_len(raw) {
+            let b: i64 = tb_byte(raw, i);
+            if b == 39 || b == 34 { mapped.push(0 as u8); } else { mapped.push(b as u8); };
+            i = i + 1;
+        }
+        let trimmed: Str = tb_sa_trim(str_from_vec(mapped));
+        let pieces: Vec<Str> = tb_split_char(trimmed, 0);
+        let delimiter: Str = tb_join(&pieces, str_empty());
+        if delimiter.len == 0 {
+            tb_sa_opaque(st, tb_s("invalid-redirect"));
+            return;
+        };
+        let quoted: bool = str_contains_byte(raw, 39) || str_contains_byte(raw, 34);
+        st.heredocs.push(TbSaHeredoc { delimiter: delimiter, quoted: quoted });
+    };
+}
+
+fn tb_sa_declarations() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tb_s("declare"));
+    v.push(tb_s("typeset"));
+    v.push(tb_s("export"));
+    v.push(tb_s("readonly"));
+    v.push(tb_s("local"));
+    v.push(tb_s("unset"));
+    v.push(tb_s("unsetenv"));
+    return v;
+}
+
+fn tb_sa_str_mem(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tb_sa_scan_simple(st: &TbSaState, depth: i64, stop: Vec<Str>) -> TbSaSimple {
+    let start: i64 = st.pos;
+    let ss: TbSaSimpleState = TbSaSimpleState {
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        nested: Vec::new(),
+        has_redirect: false,
+        has_file_redirect: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+        command_index: -1,
+        assignment_prefix: true,
+        end_pos: st.pos,
+    };
+    let loop_go: bool = true;
+    while loop_go && !st.opaque {
+        tb_sa_skip_blanks(st);
+        let p: i64 = tb_sa_peek(st);
+        if p < 0 || p == 10 || p == 59 || p == 41 || p == 125 {
+            loop_go = false;
+        } else if p == 35 {
+            tb_sa_skip_comment(st);
+        } else if p == 124 {
+            loop_go = false;
+        } else if p == 38 && tb_sa_peek_at(st, 1) == 38 {
+            loop_go = false;
+        } else if p == 38 && tb_sa_peek_at(st, 1) == 62 {
+            tb_sa_read_redirect(st, depth, &ss, start);
+            ss.end_pos = st.pos;
+        } else if p == 38 {
+            loop_go = false;
+        } else if (p == 60 || p == 62) && tb_sa_peek_at(st, 1) == 40 {
+            tb_sa_read_word_into(st, depth, &ss);
+            ss.end_pos = st.pos;
+        } else if p == 60 || p == 62 {
+            tb_sa_read_redirect(st, depth, &ss, start);
+            ss.end_pos = st.pos;
+        } else if p >= 48 && p <= 57 {
+            let save: i64 = st.pos;
+            while tb_sa_peek(st) >= 48 && tb_sa_peek(st) <= 57 {
+                st.pos = st.pos + 1;
+            }
+            let q: i64 = tb_sa_peek(st);
+            if q == 60 || q == 62 {
+                st.pos = save;
+                while tb_sa_peek(st) >= 48 && tb_sa_peek(st) <= 57 {
+                    st.pos = st.pos + 1;
+                }
+                tb_sa_read_redirect(st, depth, &ss, start);
+                ss.end_pos = st.pos;
+            } else {
+                st.pos = save;
+                tb_sa_read_word_into(st, depth, &ss);
+                ss.end_pos = st.pos;
+            };
+        } else {
+            let save: i64 = st.pos;
+            let w: TbSaWord = tb_sa_read_word(st, depth);
+            if st.opaque {
+                loop_go = false;
+            } else if len(ss.words) == 0 && tb_sa_str_mem(&stop, w.cooked) {
+                st.pos = save;
+                ss.nested = tb_sa_push_commands(ss.nested, &w.nested);
+                loop_go = false;
+            } else {
+                ss.nested = tb_sa_push_commands(ss.nested, &w.nested);
+                if ss.assignment_prefix && tb_sa_is_assignment(w.raw) {
+                    ss.words.push(w.cooked);
+                    ss.raw_words.push(w.raw);
+                } else {
+                    if ss.command_index < 0 { ss.command_index = len(ss.words); };
+                    ss.assignment_prefix = false;
+                    ss.words.push(w.cooked);
+                    ss.raw_words.push(w.raw);
+                };
+                ss.end_pos = st.pos;
+            };
+        };
+    }
+    let resource: Str = tb_sa_trim(tb_sub(st.input, start, ss.end_pos - start));
+    let has_owner: bool = false;
+    let owner: TbSaCommand = tb_sa_empty_command();
+    if ss.command_index >= 0 {
+        let decls: Vec<Str> = tb_sa_declarations();
+        let declaration: bool = ss.command_index == 0 && !ss.has_redirect
+            && len(ss.raw_words) > 0 && tb_sa_str_mem(&decls, ss.raw_words[0]);
+        owner = TbSaCommand {
+            resource: resource,
+            words: tb_sa_drop_strs(&ss.words, ss.command_index),
+            raw_words: tb_sa_drop_strs(&ss.raw_words, ss.command_index),
+            declaration: declaration,
+            has_rwc: false,
+            rwc: 0,
+            has_rpe: false,
+            rpe: 0,
+        };
+        if ss.has_rwc && ss.rwc - ss.command_index > 0 && ss.rwc < len(ss.words) {
+            owner.has_rwc = true;
+            owner.rwc = ss.rwc - ss.command_index;
+        };
+        has_owner = true;
+    } else if ss.has_file_redirect || ss.has_redirect {
+        if resource.len > 0 {
+            let prefix_end: i64 = tb_len(resource);
+            if ss.has_rpe {
+                prefix_end = tb_max_i(1, tb_min_i(tb_len(resource), ss.rpe));
+            };
+            let token: Str = tb_sub(resource, 0, prefix_end);
+            has_owner = true;
+            owner = TbSaCommand {
+                resource: resource,
+                words: tb_str_vec1(token),
+                raw_words: tb_str_vec1(token),
+                declaration: false,
+                has_rwc: false,
+                rwc: 0,
+                has_rpe: true,
+                rpe: prefix_end,
+            };
+        };
+    };
+    return TbSaSimple {
+        has_owner: has_owner,
+        owner: owner,
+        nested: ss.nested,
+        words: ss.words,
+        raw_words: ss.raw_words,
+    };
+}
+
+fn tb_sa_at_stop_word(st: &TbSaState, stop: Vec<Str>) -> bool {
+    let save: i64 = st.pos;
+    let p: i64 = tb_sa_peek(st);
+    if p >= 0 && tb_sa_is_name_start(p) {
+        let i: i64 = st.pos;
+        while i < st.n && tb_sa_is_name_char(tb_byte(st.input, i)) {
+            i = i + 1;
+        }
+        let word: Str = tb_sub(st.input, save, i - save);
+        if !tb_sa_str_mem(&stop, word) { return false; };
+        if i >= st.n { return true; };
+        let c: i64 = tb_byte(st.input, i);
+        return tb_sa_is_blank(c) || c == 10 || c == 59 || c == 41 || c == 125;
+    };
+    return false;
+}
+
+fn tb_sa_expect_word(st: &TbSaState, word: Str) {
+    tb_sa_skip_separators(st);
+    if st.opaque { return; };
+    tb_sa_skip_blanks(st);
+    if tb_sa_at_stop_word(st, tb_str_vec1(word)) {
+        st.pos = st.pos + tb_len(word);
+    } else {
+        tb_sa_opaque(st, tb_s("compound-command"));
+    };
+}
+
+fn tb_sa_scan_trailing_redirects(st: &TbSaState, depth: i64) {
+    let ss: TbSaSimpleState = TbSaSimpleState {
+        words: Vec::new(),
+        raw_words: Vec::new(),
+        nested: Vec::new(),
+        has_redirect: false,
+        has_file_redirect: false,
+        has_rwc: false,
+        rwc: 0,
+        has_rpe: false,
+        rpe: 0,
+        command_index: -1,
+        assignment_prefix: true,
+        end_pos: st.pos,
+    };
+    let start: i64 = st.pos;
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        tb_sa_skip_blanks(st);
+        let p: i64 = tb_sa_peek(st);
+        if (p == 60 || p == 62) && tb_sa_peek_at(st, 1) != 40 {
+            tb_sa_read_redirect(st, depth, &ss, start);
+        } else if p == 38 && tb_sa_peek_at(st, 1) == 62 {
+            tb_sa_read_redirect(st, depth, &ss, start);
+        } else {
+            go_on = false;
+        };
+    }
+    if !st.opaque {
+        st.commands = tb_sa_push_commands(st.commands, &ss.nested);
+    };
+}
+
+fn tb_sa_scan_header(st: &TbSaState, depth: i64, case_header: bool) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        tb_sa_skip_blanks(st);
+        let p: i64 = tb_sa_peek(st);
+        if p < 0 {
+            tb_sa_opaque(st, tb_s("compound-command"));
+        } else if p == 10 || p == 59 {
+            st.pos = st.pos + 1;
+        } else if p == 123 {
+            go_on = false;
+        } else if p == 40 {
+            let close: i64 = tb_sa_find_close_paren(st, st.pos + 1);
+            if !st.opaque {
+                let inner: Str = tb_sub(st.input, st.pos + 1, close - st.pos - 1);
+                let sub: TbSaState = tb_sa_new_state(inner);
+                tb_sa_extract_substitutions(&sub, inner);
+                if sub.opaque {
+                    tb_sa_opaque(st, sub.opaque_reason);
+                } else {
+                    st.commands = tb_sa_push_commands(st.commands, &sub.commands);
+                    st.pos = close + 1;
+                };
+            };
+        } else {
+            let do_in: Vec<Str> = Vec::new();
+            do_in.push(tb_s("do"));
+            do_in.push(tb_s("in"));
+            if tb_sa_at_stop_word(st, do_in) {
+                if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("in"))) {
+                    st.pos = st.pos + 2;
+                    if case_header {
+                        go_on = false;
+                    } else {
+                        let words: bool = true;
+                        while words && !st.opaque {
+                            tb_sa_skip_blanks(st);
+                            let q: i64 = tb_sa_peek(st);
+                            if q == 10 || q == 59 {
+                                st.pos = st.pos + 1;
+                                words = false;
+                            } else if q < 0 {
+                                tb_sa_opaque(st, tb_s("compound-command"));
+                            } else if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("do"))) {
+                                words = false;
+                            } else {
+                                let w: TbSaWord = tb_sa_read_word(st, depth);
+                                if !st.opaque {
+                                    st.commands = tb_sa_push_commands(st.commands, &w.nested);
+                                };
+                            };
+                        }
+                        if st.opaque { go_on = false; };
+                    };
+                } else {
+                    go_on = false;
+                };
+            } else {
+                let w: TbSaWord = tb_sa_read_word(st, depth);
+                if !st.opaque {
+                    st.commands = tb_sa_push_commands(st.commands, &w.nested);
+                };
+            };
+        };
+    }
+}
+
+fn tb_sa_check_dynamic(st: &TbSaState, words: &Vec<Str>) {
+    let idx: i64 = 0;
+    let unwrapping: bool = true;
+    while unwrapping && idx < len(words) {
+        let w: Str = words[idx];
+        if str_equal(w, tb_s("builtin")) || str_equal(w, tb_s("command")) || str_equal(w, tb_s("time")) || str_equal(w, tb_s("coproc")) || str_equal(w, tb_s("!")) {
+            idx = idx + 1;
+            while idx < len(words) && tb_len(words[idx]) > 0 && tb_byte(words[idx], 0) == 45 {
+                idx = idx + 1;
+            }
+        } else {
+            unwrapping = false;
+        };
+    }
+    if idx >= len(words) { return; };
+    let head: Str = words[idx];
+    if str_equal(head, tb_s("alias")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            if str_contains_byte(words[i], 61) {
+                tb_sa_opaque(st, tb_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    } else if str_equal(head, tb_s("compgen")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            let w: Str = words[i];
+            if tb_len(w) > 1 && tb_byte(w, 0) == 45 && (str_contains_byte(w, 67) || str_contains_byte(w, 70)) {
+                tb_sa_opaque(st, tb_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    } else if str_equal(head, tb_s("set")) {
+        let i: i64 = idx + 1;
+        while i < len(words) {
+            let w: Str = words[i];
+            if str_equal(w, tb_s("keyword")) || (tb_len(w) > 1 && tb_byte(w, 0) == 45 && str_contains_byte(w, 107)) {
+                tb_sa_opaque(st, tb_s("dynamic-execution"));
+                return;
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn tb_sa_scan_list(st: &TbSaState, depth: i64, stop: Vec<Str>) {
+    let go_on: bool = true;
+    while go_on && !st.opaque {
+        tb_sa_skip_separators(st);
+        if st.opaque {
+            go_on = false;
+        } else {
+            tb_sa_skip_blanks(st);
+            let p: i64 = tb_sa_peek(st);
+            if p < 0 || p == 41 || p == 125 {
+                go_on = false;
+            } else if tb_sa_starts_with(st, tb_s(";;")) || tb_sa_starts_with(st, tb_s(";&")) || tb_sa_starts_with(st, tb_s(";|")) {
+                go_on = false;
+            } else if tb_sa_at_stop_word(st, stop) {
+                go_on = false;
+            } else {
+                tb_sa_scan_statement(st, depth, stop);
+                if st.opaque {
+                    go_on = false;
+                } else {
+                    tb_sa_skip_blanks(st);
+                    let q: i64 = tb_sa_peek(st);
+                    if q == 124 {
+                        if tb_sa_peek_at(st, 1) == 124 || tb_sa_peek_at(st, 1) == 38 {
+                            st.pos = st.pos + 2;
+                        } else {
+                            st.pos = st.pos + 1;
+                        };
+                        tb_sa_skip_separators(st);
+                    } else if q == 38 && tb_sa_peek_at(st, 1) == 38 {
+                        st.pos = st.pos + 2;
+                        tb_sa_skip_separators(st);
+                    };
+                };
+            };
+        };
+    }
+}
+
+fn tb_sa_scan_statement(st: &TbSaState, depth: i64, stop: Vec<Str>) {
+    tb_sa_skip_blanks(st);
+    let p1: i64 = tb_sa_peek_at(st, 1);
+    if tb_sa_peek(st) == 33 && p1 >= 0 && tb_sa_is_blank(p1) {
+        st.pos = st.pos + 1;
+        tb_sa_scan_statement(st, depth, stop);
+        return;
+    };
+    if tb_sa_starts_with(st, tb_s("((")) {
+        let start: i64 = st.pos;
+        let close: i64 = tb_sa_find_close_paren(st, st.pos + 2);
+        if st.opaque { return; };
+        let end_pos: i64 = tb_min_i(st.n, close + 2);
+        let resource: Str = tb_sa_trim(tb_sub(st.input, start, end_pos - start));
+        let inner_len: i64 = close - start - 3;
+        if inner_len < 0 { inner_len = 0; };
+        let inner: Str = tb_sub(st.input, start + 2, inner_len);
+        let sub: TbSaState = tb_sa_new_state(inner);
+        tb_sa_extract_substitutions(&sub, inner);
+        if sub.opaque {
+            tb_sa_opaque(st, sub.opaque_reason);
+            return;
+        };
+        st.pos = end_pos;
+        let ss: TbSaSimpleState = TbSaSimpleState {
+            words: tb_str_vec1(resource),
+            raw_words: Vec::new(),
+            nested: sub.commands,
+            has_redirect: false,
+            has_file_redirect: false,
+            has_rwc: false,
+            rwc: 0,
+            has_rpe: false,
+            rpe: 0,
+            command_index: -1,
+            assignment_prefix: true,
+            end_pos: st.pos,
+        };
+        let redirects: bool = true;
+        while redirects && !st.opaque {
+            tb_sa_skip_blanks(st);
+            let p: i64 = tb_sa_peek(st);
+            if p == 60 || p == 62 {
+                tb_sa_read_redirect(st, depth, &ss, start);
+            } else {
+                redirects = false;
+            };
+        }
+        if st.opaque { return; };
+        let resource2: Str = tb_sa_trim(tb_sub(st.input, start, st.pos - start));
+        st.commands.push(TbSaCommand {
+            resource: resource2,
+            words: tb_str_vec1(resource2),
+            raw_words: tb_str_vec1(resource2),
+            declaration: false,
+            has_rwc: false,
+            rwc: 0,
+            has_rpe: false,
+            rpe: 0,
+        });
+        st.commands = tb_sa_push_commands(st.commands, &ss.nested);
+        return;
+    };
+    if tb_sa_starts_with(st, tb_s("[[")) {
+        let start: i64 = st.pos;
+        let close: i64 = -1;
+        let i: i64 = start + 2;
+        let find: bool = true;
+        while find && !st.opaque {
+            if i + 1 >= st.n {
+                tb_sa_opaque(st, tb_s("compound-command"));
+            } else if tb_byte(st.input, i) == 93 && tb_byte(st.input, i + 1) == 93 {
+                close = i;
+                find = false;
+            } else {
+                i = i + 1;
+            };
+        }
+        if st.opaque { return; };
+        let inner: Str = tb_sub(st.input, start + 2, close - start - 2);
+        let sub: TbSaState = tb_sa_new_state(inner);
+        tb_sa_extract_substitutions(&sub, inner);
+        if sub.opaque {
+            tb_sa_opaque(st, sub.opaque_reason);
+            return;
+        };
+        tb_sa_extract_process_substitutions(&sub, inner);
+        if sub.opaque {
+            tb_sa_opaque(st, sub.opaque_reason);
+            return;
+        };
+        st.pos = close + 2;
+        st.commands = tb_sa_push_commands(st.commands, &sub.commands);
+        return;
+    };
+    if tb_sa_peek(st) == 40 {
+        st.pos = st.pos + 1;
+        tb_sa_scan_list(st, depth, Vec::new());
+        if st.opaque { return; };
+        tb_sa_skip_separators(st);
+        if st.opaque { return; };
+        if tb_sa_peek(st) != 41 {
+            tb_sa_opaque(st, tb_s("compound-command"));
+            return;
+        };
+        st.pos = st.pos + 1;
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let p1b: i64 = tb_sa_peek_at(st, 1);
+    if tb_sa_peek(st) == 123 && p1b >= 0 && (tb_sa_is_blank(p1b) || p1b == 10) {
+        st.pos = st.pos + 1;
+        tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("}")));
+        if st.opaque { return; };
+        tb_sa_skip_separators(st);
+        if st.opaque { return; };
+        if tb_sa_peek(st) != 125 {
+            tb_sa_opaque(st, tb_s("compound-command"));
+            return;
+        };
+        st.pos = st.pos + 1;
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("if"))) {
+        st.pos = st.pos + 2;
+        tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("then")));
+        if st.opaque { return; };
+        tb_sa_expect_word(st, tb_s("then"));
+        if st.opaque { return; };
+        let stops: Vec<Str> = Vec::new();
+        stops.push(tb_s("elif"));
+        stops.push(tb_s("else"));
+        stops.push(tb_s("fi"));
+        tb_sa_scan_list(st, depth, stops);
+        if st.opaque { return; };
+        let branches: bool = true;
+        while branches && !st.opaque {
+            if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("elif"))) {
+                st.pos = st.pos + 4;
+                tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("then")));
+                if !st.opaque { tb_sa_expect_word(st, tb_s("then")); };
+                if !st.opaque { tb_sa_scan_list(st, depth, stops); };
+            } else if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("else"))) {
+                st.pos = st.pos + 4;
+                tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("fi")));
+                branches = false;
+            } else {
+                branches = false;
+            };
+        }
+        if st.opaque { return; };
+        tb_sa_expect_word(st, tb_s("fi"));
+        if st.opaque { return; };
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let while_until: Vec<Str> = Vec::new();
+    while_until.push(tb_s("while"));
+    while_until.push(tb_s("until"));
+    if tb_sa_at_stop_word(st, while_until) {
+        st.pos = st.pos + 5;
+        tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("do")));
+        if st.opaque { return; };
+        tb_sa_expect_word(st, tb_s("do"));
+        if st.opaque { return; };
+        tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("done")));
+        if st.opaque { return; };
+        tb_sa_expect_word(st, tb_s("done"));
+        if st.opaque { return; };
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    let for_select: Vec<Str> = Vec::new();
+    for_select.push(tb_s("for"));
+    for_select.push(tb_s("select"));
+    if tb_sa_at_stop_word(st, for_select) {
+        let kw: i64 = 6;
+        if tb_sa_starts_with(st, tb_s("for")) { kw = 3; };
+        st.pos = st.pos + kw;
+        tb_sa_scan_header(st, depth, false);
+        if st.opaque { return; };
+        if tb_sa_peek(st) == 123 {
+            st.pos = st.pos + 1;
+            tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("}")));
+            if st.opaque { return; };
+            tb_sa_skip_separators(st);
+            if st.opaque { return; };
+            if tb_sa_peek(st) != 125 {
+                tb_sa_opaque(st, tb_s("compound-command"));
+                return;
+            };
+            st.pos = st.pos + 1;
+        } else {
+            tb_sa_expect_word(st, tb_s("do"));
+            if st.opaque { return; };
+            tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("done")));
+            if st.opaque { return; };
+            tb_sa_expect_word(st, tb_s("done"));
+            if st.opaque { return; };
+        };
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("case"))) {
+        st.pos = st.pos + 4;
+        tb_sa_scan_header(st, depth, true);
+        if st.opaque { return; };
+        let arms: bool = true;
+        while arms && !st.opaque {
+            tb_sa_skip_separators(st);
+            if st.opaque {
+                arms = false;
+            } else {
+                tb_sa_skip_blanks(st);
+                if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("esac"))) {
+                    st.pos = st.pos + 4;
+                    arms = false;
+                } else if st.pos >= st.n {
+                    tb_sa_opaque(st, tb_s("compound-command"));
+                } else {
+                    if tb_sa_peek(st) == 40 { st.pos = st.pos + 1; };
+                    let pattern: bool = true;
+                    while pattern && !st.opaque {
+                        let p: i64 = tb_sa_peek(st);
+                        if p < 0 {
+                            tb_sa_opaque(st, tb_s("compound-command"));
+                        } else if p == 41 {
+                            st.pos = st.pos + 1;
+                            pattern = false;
+                        } else {
+                            tb_sa_read_word(st, depth);
+                            if !st.opaque {
+                                tb_sa_skip_blanks(st);
+                                if tb_sa_peek(st) == 124 { st.pos = st.pos + 1; };
+                            };
+                        };
+                    }
+                    if !st.opaque {
+                        tb_sa_scan_list(st, depth, tb_str_vec1(tb_s("esac")));
+                    };
+                    if !st.opaque {
+                        tb_sa_skip_blanks(st);
+                        if tb_sa_starts_with(st, tb_s(";;&")) {
+                            st.pos = st.pos + 3;
+                        } else if tb_sa_starts_with(st, tb_s(";;")) || tb_sa_starts_with(st, tb_s(";&")) || tb_sa_starts_with(st, tb_s(";|")) {
+                            st.pos = st.pos + 2;
+                        };
+                    };
+                };
+            };
+        }
+        if st.opaque { return; };
+        tb_sa_scan_trailing_redirects(st, depth);
+        return;
+    };
+    if tb_sa_at_stop_word(st, tb_str_vec1(tb_s("function"))) {
+        st.pos = st.pos + 8;
+        tb_sa_skip_blanks(st);
+        tb_sa_read_word(st, depth);
+        if st.opaque { return; };
+        tb_sa_skip_blanks(st);
+        if tb_sa_starts_with(st, tb_s("()")) { st.pos = st.pos + 2; };
+        tb_sa_skip_separators(st);
+        if st.opaque { return; };
+        tb_sa_scan_statement(st, depth, stop);
+        return;
+    };
+    let save: i64 = st.pos;
+    let is_function: bool = false;
+    let p0: i64 = tb_sa_peek(st);
+    if p0 >= 0 && tb_sa_is_name_start(p0) {
+        let i: i64 = st.pos;
+        let scan: bool = true;
+        while scan && i < st.n {
+            let c: i64 = tb_byte(st.input, i);
+            if tb_sa_is_name_char(c) || c == 46 || c == 45 || c == 43 || c == 58 || c == 64 || c == 37 {
+                i = i + 1;
+            } else {
+                scan = false;
+            };
+        }
+        let j: i64 = i;
+        while j < st.n && tb_sa_is_blank(tb_byte(st.input, j)) {
+            j = j + 1;
+        }
+        if j + 1 < st.n && tb_byte(st.input, j) == 40 && tb_byte(st.input, j + 1) == 41 {
+            is_function = true;
+        };
+    };
+    if is_function {
+        tb_sa_read_word(st, depth);
+        if st.opaque { return; };
+        tb_sa_skip_blanks(st);
+        st.pos = st.pos + 2;
+        tb_sa_skip_separators(st);
+        if st.opaque { return; };
+        tb_sa_scan_statement(st, depth, stop);
+        return;
+    };
+    st.pos = save;
+    let simple: TbSaSimple = tb_sa_scan_simple(st, depth, stop);
+    if st.opaque { return; };
+    tb_sa_check_dynamic(st, &simple.words);
+    if st.opaque { return; };
+    let owner_index: i64 = -1;
+    if simple.has_owner {
+        st.commands.push(simple.owner);
+        owner_index = len(st.commands) - 1;
+    };
+    st.commands = tb_sa_push_commands(st.commands, &simple.nested);
+    if len(st.heredocs) > 0 {
+        tb_sa_skip_blanks(st);
+        if tb_sa_peek(st) == 10 {
+            st.pos = st.pos + 1;
+            tb_sa_consume_heredocs(st);
+            if st.opaque { return; };
+            if simple.has_owner {
+                let resource: Str = tb_sa_trim(tb_sub(st.input, save, st.pos - save));
+                if resource.len > 0 && tb_byte(resource, tb_len(resource) - 1) == 10 {
+                    resource = tb_sub(resource, 0, tb_len(resource) - 1);
+                };
+                let old_cmd: TbSaCommand = st.commands[owner_index];
+                st.commands[owner_index] = TbSaCommand {
+                    resource: resource,
+                    words: old_cmd.words,
+                    raw_words: old_cmd.raw_words,
+                    declaration: old_cmd.declaration,
+                    has_rwc: old_cmd.has_rwc,
+                    rwc: old_cmd.rwc,
+                    has_rpe: old_cmd.has_rpe,
+                    rpe: old_cmd.rpe,
+                };
+            };
+        };
+    };
+}
+
+// ---------- Shell_analysis parse ----------
+
+fn tb_sa_two_word() -> Vec<Str> {
+    return tb_split_char(tb_s("bazel brew bun cargo cdk cf cmake composer consul crictl deno docker eksctl firebase flyctl git go gradle helm heroku hugo ip kind kubectl kustomize make mc minikube mongosh mysql mvn ng npm npx nvm nx openssl pip pipenv pnpm poetry podman psql pulumi python pyenv rake rbenv redis-cli rustup serverless skaffold sls sst swift systemctl terraform tmux turbo ufw vault vercel volta wp yarn"), 32);
+}
+
+fn tb_sa_three_word() -> Vec<Str> {
+    return tb_split_char(tb_s("aws az doctl gcloud gh sfdx"), 32);
+}
+
+fn tb_sa_three_pair() -> Vec<Str> {
+    return tb_split_char(tb_s("bun run|bun x|cargo add|cargo run|consul kv|deno task|docker builder|docker compose|docker container|docker image|docker network|docker volume|eksctl create|git config|git remote|git stash|ip addr|ip link|ip netns|ip route|kind create|kubectl kustomize|kubectl rollout|mc admin|npm exec|npm init|npm run|npm view|openssl req|openssl x509|pnpm dlx|pnpm exec|pnpm run|podman container|podman image|pulumi stack|terraform workspace|vault auth|vault kv|yarn dlx|yarn run"), 124);
+}
+
+fn tb_sa_prefix(tokens: &Vec<Str>) -> Vec<Str> {
+    if len(tokens) == 0 { return Vec::new(); };
+    let head: Str = tokens[0];
+    if len(tokens) > 1 {
+        let pair: Str = tb_cat3(head, tb_s(" "), tokens[1]);
+        let pairs: Vec<Str> = tb_sa_three_pair();
+        if tb_sa_str_mem(&pairs, pair) {
+            return tb_sa_take_strs(tokens, 3);
+        };
+    };
+    let three: Vec<Str> = tb_sa_three_word();
+    if tb_sa_str_mem(&three, head) {
+        return tb_sa_take_strs(tokens, 3);
+    };
+    let two: Vec<Str> = tb_sa_two_word();
+    if tb_sa_str_mem(&two, head) {
+        return tb_sa_take_strs(tokens, 2);
+    };
+    return tb_sa_take_strs(tokens, 1);
+}
+
+struct TbSaStatic {
+    quote: i64,
+    braces: Vec<bool>,
+    seg_started: bool,
+    seg_leading_dot: bool,
+    seg_glob: bool,
+    has_ansi: bool,
+    has_glob: bool,
+}
+
+fn tb_sa_static_record(st: &TbSaStatic, ch: i64, unquoted_glob: bool) -> bool {
+    if unquoted_glob { st.has_glob = true; };
+    if st.has_ansi && st.has_glob { return false; };
+    if ch == 47 {
+        st.seg_started = false;
+        st.seg_leading_dot = false;
+        st.seg_glob = false;
+        return true;
+    };
+    if !st.seg_started {
+        st.seg_started = true;
+        st.seg_leading_dot = ch == 46;
+    };
+    if unquoted_glob { st.seg_glob = true; };
+    return !(st.seg_leading_dot && st.seg_glob);
+}
+
+fn tb_sa_expansion_at(raw: Str, i: i64) -> bool {
+    let n: i64 = tb_len(raw);
+    if i + 1 >= n { return false; };
+    let next: i64 = tb_byte(raw, i + 1);
+    if tb_sa_is_name_char(next) { return true; };
+    return next == 64 || next == 42 || next == 35 || next == 63 || next == 36
+        || next == 33 || next == 40 || next == 123 || next == 91 || next == 45;
+}
+
+fn tb_sa_is_static_word(raw: Str) -> bool {
+    let n: i64 = tb_len(raw);
+    let st: TbSaStatic = TbSaStatic {
+        quote: -1,
+        braces: Vec::new(),
+        seg_started: false,
+        seg_leading_dot: false,
+        seg_glob: false,
+        has_ansi: false,
+        has_glob: false,
+    };
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tb_byte(raw, i);
+        let next: i64 = 0;
+        if i + 1 < n { next = tb_byte(raw, i + 1); };
+        if st.quote == 39 {
+            if c == 39 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if !tb_sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if st.quote == 36 {
+            if c == 92 {
+                st.has_ansi = true;
+                if st.has_glob { return false; };
+                i = i + 2;
+            } else if c == 39 {
+                st.quote = -1;
+                i = i + 1;
+            } else {
+                if !tb_sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if st.quote == 34 {
+            if c == 92 && (next == 36 || next == 96 || next == 34 || next == 92 || next == 10) {
+                if next != 10 && !tb_sa_static_record(&st, next, false) { return false; };
+                i = i + 2;
+            } else if c == 34 {
+                st.quote = -1;
+                i = i + 1;
+            } else if c == 96 || (c == 36 && tb_sa_expansion_at(raw, i)) {
+                return false;
+            } else {
+                if !tb_sa_static_record(&st, c, false) { return false; };
+                i = i + 1;
+            };
+        } else if c == 92 {
+            if next != 10 && !tb_sa_static_record(&st, next, false) { return false; };
+            i = i + 2;
+        } else if c == 39 {
+            st.quote = 39;
+            i = i + 1;
+        } else if c == 34 {
+            st.quote = 34;
+            i = i + 1;
+        } else if c == 36 && next == 39 {
+            st.quote = 36;
+            i = i + 2;
+        } else if c == 36 && next == 34 {
+            st.quote = 34;
+            i = i + 2;
+        } else if c == 96 || ((c == 60 || c == 62 || c == 61) && next == 40) || (c == 36 && tb_sa_expansion_at(raw, i)) {
+            return false;
+        } else if c == 123 {
+            st.braces.push(false);
+            if !tb_sa_static_record(&st, c, false) { return false; };
+            i = i + 1;
+        } else if c == 125 && len(st.braces) > 0 {
+            let expanded: bool = st.braces[len(st.braces) - 1];
+            let kept: Vec<bool> = Vec::new();
+            let j: i64 = 0;
+            while j < len(st.braces) - 1 {
+                kept.push(st.braces[j]);
+                j = j + 1;
+            }
+            st.braces = kept;
+            if expanded { return false; };
+            if !tb_sa_static_record(&st, c, false) { return false; };
+            i = i + 1;
+        } else {
+            if len(st.braces) > 0 && (c == 44 || (c == 46 && next == 46)) {
+                st.braces[len(st.braces) - 1] = true;
+            };
+            if !tb_sa_static_record(&st, c, c == 42 || c == 63 || c == 91) { return false; };
+            i = i + 1;
+        };
+    }
+    return st.quote == -1;
+}
+
+fn tb_sa_passwd_lookup(passwd: &Vec<TbPair>, name: Str) -> Option<Str> {
+    let i: i64 = len(passwd) - 1;
+    while i >= 0 {
+        if str_equal(passwd[i].k, name) { return Some(passwd[i].v); };
+        i = i - 1;
+    }
+    return None;
+}
+
+fn tb_sa_expand_known_directory(passwd: &Vec<TbPair>, cwd: Str, home: Option<Str>, unquoted_tilde: bool, value: Str) -> Option<Str> {
+    if str_contains_byte(value, 36) || str_contains_byte(value, 96) {
+        return None;
+    };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tb_len(value) {
+        let b: i64 = tb_byte(value, i);
+        if b == 0 { out.push(36 as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    let resolved: Str = str_from_vec(out);
+    if tb_len(resolved) > 0 && tb_byte(resolved, 0) == 126 {
+        match home {
+            None => {
+                if unquoted_tilde { return Some(resolved); };
+                return Some(str_cat(tb_s("./"), resolved));
+            },
+            Some(h) => {
+                if str_equal(resolved, tb_s("~")) { return Some(h); };
+                if tb_len(resolved) > 1 && tb_byte(resolved, 1) == 47 {
+                    return Some(tb_normalize(str_cat(h, tb_sub(resolved, 1, tb_len(resolved) - 1))));
+                };
+                if unquoted_tilde {
+                    if str_equal(resolved, tb_s("~+")) { return Some(cwd); };
+                    if tb_len(resolved) > 2 && str_equal(tb_sub(resolved, 0, 3), tb_s("~+/")) {
+                        return Some(tb_normalize(str_cat(cwd, tb_sub(resolved, 2, tb_len(resolved) - 2))));
+                    };
+                    let rest: Str = tb_sub(resolved, 1, tb_len(resolved) - 1);
+                    let name_end: i64 = 0;
+                    let scan: bool = true;
+                    while scan && name_end < tb_len(rest) {
+                        let c: i64 = tb_byte(rest, name_end);
+                        if tb_sa_is_name_char(c) || c == 46 || c == 45 {
+                            name_end = name_end + 1;
+                        } else {
+                            scan = false;
+                        };
+                    }
+                    let name: Str = tb_sub(rest, 0, name_end);
+                    let tail: Str = tb_sub(rest, name_end, tb_len(rest) - name_end);
+                    if name.len == 0 && rest.len > 0 && (tb_byte(rest, 0) == 43 || tb_byte(rest, 0) == 45) {
+                        return None;
+                    };
+                    if tail.len > 0 && tb_byte(tail, 0) != 47 {
+                        return Some(resolved);
+                    };
+                    let numeric: bool = false;
+                    if name.len == 0 || str_equal(name, tb_s("-")) || str_equal(name, tb_s("+")) {
+                        numeric = true;
+                    } else if tb_for_all_digits(name) {
+                        numeric = true;
+                    } else if tb_len(name) > 1 && (tb_byte(name, 0) == 43 || tb_byte(name, 0) == 45)
+                        && tb_for_all_digits(tb_sub(name, 1, tb_len(name) - 1)) {
+                        numeric = true;
+                    };
+                    if numeric { return None; };
+                    match tb_sa_passwd_lookup(passwd, name) {
+                        Some(user_home) => { return Some(str_cat(user_home, tail)); },
+                        None => { return None; }
+                    };
+                };
+                return Some(resolved);
+            }
+        };
+    };
+    return Some(resolved);
+}
+
+struct TbSaDirArgs {
+    dirs: Vec<Str>,
+    complete: bool,
+}
+
+fn tb_sa_directory_args(passwd: &Vec<TbPair>, cwd: Str, home: Option<Str>, parts: &Vec<TbSaPart>, start: i64) -> TbSaDirArgs {
+    if start >= len(parts) {
+        return TbSaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let head: Str = tb_lowercase_ascii(parts[start].text);
+    if str_equal(head, tb_s("popd")) || str_equal(head, tb_s("pop-location")) {
+        return TbSaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let operands: Vec<TbSaPart> = Vec::new();
+    let end_of_options: bool = false;
+    let i: i64 = start + 1;
+    while i < len(parts) {
+        let text: Str = parts[i].text;
+        if end_of_options {
+            operands.push(parts[i]);
+        } else if str_equal(text, tb_s("--")) {
+            end_of_options = true;
+        } else if str_equal(text, tb_s("-")) {
+            operands.push(parts[i]);
+        } else if !(tb_len(text) > 0 && tb_byte(text, 0) == 45) {
+            operands.push(parts[i]);
+        };
+        i = i + 1;
+    }
+    if len(operands) == 0 {
+        return TbSaDirArgs { dirs: Vec::new(), complete: false };
+    };
+    let dirs: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(operands) {
+        let text: Str = operands[j].text;
+        let raw: Str = operands[j].raw;
+        if !str_equal(text, tb_s("-")) {
+            let value: Str = tb_s("$");
+            if tb_sa_is_static_word(raw) {
+                let out: Vec<u8> = Vec::new();
+                let k: i64 = 0;
+                while k < tb_len(text) {
+                    let b: i64 = tb_byte(text, k);
+                    if b == 36 { out.push(0 as u8); } else { out.push(b as u8); };
+                    k = k + 1;
+                }
+                value = str_from_vec(out);
+            };
+            let unquoted_tilde: bool = tb_len(raw) > 0 && tb_byte(raw, 0) == 126;
+            match tb_sa_expand_known_directory(passwd, cwd, home, unquoted_tilde, value) {
+                Some(d) => { dirs.push(d); },
+                None => {}
+            };
+        };
+        j = j + 1;
+    }
+    return TbSaDirArgs { dirs: dirs, complete: len(dirs) == len(operands) };
+}
+
+struct TbSaUnwrap {
+    found: bool,
+    same: bool,
+    start: i64,
+}
+
+fn tb_sa_cwd_commands() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tb_s("cd"));
+    v.push(tb_s("chdir"));
+    v.push(tb_s("popd"));
+    v.push(tb_s("pushd"));
+    v.push(tb_s("push-location"));
+    v.push(tb_s("set-location"));
+    return v;
+}
+
+fn tb_sa_unwrap_directory_command(raw_words: &Vec<Str>) -> TbSaUnwrap {
+    let cmds: Vec<Str> = tb_sa_cwd_commands();
+    if len(raw_words) > 0 && tb_sa_str_mem(&cmds, raw_words[0]) {
+        return TbSaUnwrap { found: true, same: true, start: 0 };
+    };
+    let index: i64 = 0;
+    let wi: i64 = 0;
+    let go_on: bool = true;
+    while go_on {
+        if wi < len(raw_words) && (str_equal(raw_words[wi], tb_s("builtin")) || str_equal(raw_words[wi], tb_s("command"))) {
+            let wrapper: Str = raw_words[wi];
+            let j: i64 = wi + 1;
+            let skipping: bool = true;
+            let dead: bool = false;
+            while skipping && j < len(raw_words) {
+                let flag: Str = raw_words[j];
+                if tb_len(flag) > 0 && tb_byte(flag, 0) == 45 {
+                    if str_equal(flag, tb_s("--")) {
+                        j = j + 1;
+                        skipping = false;
+                    } else if str_equal(wrapper, tb_s("command")) && tb_len(flag) > 1
+                        && (str_contains_byte(flag, 118) || str_contains_byte(flag, 86)) {
+                        dead = true;
+                        skipping = false;
+                    } else {
+                        j = j + 1;
+                    };
+                } else {
+                    skipping = false;
+                };
+            }
+            if dead {
+                return TbSaUnwrap { found: false, same: false, start: 0 };
+            };
+            wi = j;
+            index = index + 1;
+        } else if index > 0 && wi < len(raw_words) && tb_sa_str_mem(&cmds, raw_words[wi]) {
+            return TbSaUnwrap { found: true, same: false, start: wi };
+        } else {
+            go_on = false;
+        };
+    }
+    return TbSaUnwrap { found: false, same: false, start: 0 };
+}
+
+fn tb_sa_parse(passwd: &Vec<TbPair>, home: Option<Str>, cwd: Str, command: Str) -> TbSaParseResult {
+    let scanned: TbSaScanResult = tb_sa_scan_string(0, command);
+    if scanned.opaque {
+        return TbSaParseResult { opaque: true, reason: scanned.reason, commands: Vec::new(), directories: Vec::new() };
+    };
+    let commands: Vec<TbSaParsedCommand> = Vec::new();
+    let directories: Vec<Str> = Vec::new();
+    let idx: i64 = 0;
+    while idx < len(scanned.commands) {
+        let item: TbSaCommand = scanned.commands[idx];
+        if !item.declaration {
+            if item.has_rpe {
+                let head: Str = tb_sub(item.resource, 0, item.rpe);
+                let separator: Str = tb_s(" ");
+                if item.rpe < tb_len(item.resource) {
+                    let next: i64 = tb_byte(item.resource, item.rpe);
+                    if next == 9 || next == 10 {
+                        let v: Vec<u8> = Vec::new();
+                        v.push(next as u8);
+                        separator = str_from_vec(v);
+                    };
+                };
+                commands.push(TbSaParsedCommand {
+                    resource: item.resource,
+                    save: tb_cat3(head, separator, tb_s("*")),
+                });
+            } else {
+                let words_for_prefix: Vec<Str> = tb_clone_strs(&item.raw_words);
+                if item.has_rwc {
+                    words_for_prefix = tb_sa_take_strs(&item.raw_words, item.rwc);
+                };
+                let parts: Vec<TbSaPart> = Vec::new();
+                let k: i64 = 0;
+                while k < len(item.words) {
+                    parts.push(TbSaPart { text: item.words[k], raw: item.raw_words[k] });
+                    k = k + 1;
+                }
+                let unwrap: TbSaUnwrap = tb_sa_unwrap_directory_command(&item.raw_words);
+                let complete: bool = false;
+                if unwrap.found {
+                    let da: TbSaDirArgs = tb_sa_directory_args(passwd, cwd, home, &parts, unwrap.start);
+                    let d: i64 = 0;
+                    while d < len(da.dirs) {
+                        directories.push(da.dirs[d]);
+                        d = d + 1;
+                    }
+                    complete = unwrap.same && da.complete;
+                };
+                if !complete {
+                    let selected: Vec<Str> = tb_sa_prefix(&words_for_prefix);
+                    commands.push(TbSaParsedCommand {
+                        resource: item.resource,
+                        save: str_cat(tb_join(&selected, tb_s(" ")), tb_s(" *")),
+                    });
+                };
+            };
+        };
+        idx = idx + 1;
+    }
+    return TbSaParseResult { opaque: false, reason: str_empty(), commands: commands, directories: directories };
+}
+
+fn tb_sa_resolve_path(cwd: Str, path: Str) -> Str {
+    if tb_len(path) > 0 && tb_byte(path, 0) == 47 {
+        return tb_normalize(path);
+    };
+    return tb_normalize(tb_cat3(cwd, tb_s("/"), path));
+}
+
+fn tb_sa_unverifiable_message(reason: Str) -> Str {
+    return tb_cat3(
+        tb_s("Portable shell scanner cannot analyze command: "),
+        reason,
+        tb_s(". A shell deny rule is configured and the command cannot be checked against it; rewrite it without eval or other dynamic execution."));
+}
+
+fn tb_sa_push_request(v: Vec<TbSaRequest>, r: TbSaRequest) -> Vec<TbSaRequest> {
+    v.push(r);
+    return v;
+}
+
+fn tb_sa_requests(passwd: &Vec<TbPair>, home: Option<Str>, cwd: Str, has_shell_deny: bool, command: Str, once: bool) -> TbSaRequestsResult {
+    let parsed: TbSaParseResult = tb_sa_parse(passwd, home, cwd, command);
+    if parsed.opaque {
+        if has_shell_deny {
+            return TbSaRequestsResult {
+                unverifiable: true,
+                message: tb_sa_unverifiable_message(parsed.reason),
+                requests: Vec::new(),
+            };
+        };
+        let reqs: Vec<TbSaRequest> = Vec::new();
+        reqs = tb_sa_push_request(reqs, TbSaRequest {
+            action: tb_s("external_directory"),
+            resources: tb_str_vec1(tb_s("*")),
+            save: None,
+            reason: None,
+        });
+        reqs = tb_sa_push_request(reqs, TbSaRequest {
+            action: tb_s("shell"),
+            resources: tb_str_vec1(command),
+            save: None,
+            reason: Some(parsed.reason),
+        });
+        return TbSaRequestsResult { unverifiable: false, message: str_empty(), requests: reqs };
+    };
+    let root: Str = tb_normalize(cwd);
+    let external_resources: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parsed.directories) {
+        let dir: Str = tb_sa_resolve_path(cwd, parsed.directories[i]);
+        if !tb_contains(root, dir) {
+            external_resources.push(str_cat(dir, tb_s("/*")));
+        };
+        i = i + 1;
+    }
+    let external_sorted: Vec<Str> = tb_sort_uniq_strs(external_resources);
+    let reqs: Vec<TbSaRequest> = Vec::new();
+    if len(external_sorted) > 0 {
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(tb_clone_strs(&external_sorted)); };
+        reqs = tb_sa_push_request(reqs, TbSaRequest {
+            action: tb_s("external_directory"),
+            resources: external_sorted,
+            save: save,
+            reason: None,
+        });
+    };
+    if !(len(parsed.commands) == 0 && !once) {
+        let resources: Vec<Str> = Vec::new();
+        let saves: Vec<Str> = Vec::new();
+        if len(parsed.commands) == 0 {
+            resources.push(command);
+        } else {
+            let j: i64 = 0;
+            while j < len(parsed.commands) {
+                resources.push(parsed.commands[j].resource);
+                saves.push(parsed.commands[j].save);
+                j = j + 1;
+            }
+        };
+        let save: Option<Vec<Str>> = None;
+        if !once { save = Some(saves); };
+        reqs = tb_sa_push_request(reqs, TbSaRequest {
+            action: tb_s("shell"),
+            resources: resources,
+            save: save,
+            reason: None,
+        });
+    };
+    return TbSaRequestsResult { unverifiable: false, message: str_empty(), requests: reqs };
+}
+
+// ---------- permission requests ----------
+
+fn tb_resolve_target(host: &TbHost, cwd: Str, path: Str) -> FaTarget {
+    let project_directory: Str = cwd;
+    match fa_project_root(&host.fs, cwd) {
+        Some(root) => { project_directory = root; },
+        None => {}
+    };
+    let home: Str = cwd;
+    match host.home {
+        Some(h) => { home = h; },
+        None => {}
+    };
+    let ctx: FaContext = FaContext {
+        directory: cwd,
+        project_directory: project_directory,
+        home: home,
+        environment_id: tb_s("local"),
+        facts: tb_clone_fs_facts(&host.fs),
+        ready: true,
+    };
+    return fa_resolve(&ctx, true, FaKind::FaDirectory, false, str_empty(), path);
+}
+
+fn tb_push_perm_request(v: Vec<TbPermRequest>, r: TbPermRequest) -> Vec<TbPermRequest> {
+    v.push(r);
+    return v;
+}
+
+fn tb_permission_requests_result(host: &TbHost, has_shell_deny: bool, cwd: Str, input: TbInput) -> TbPermResult {
+    let workdir_in: Str = cwd;
+    match input.workdir {
+        Some(w) => { workdir_in = w; },
+        None => {}
+    };
+    let workdir: Str = tb_resolve(host, cwd, workdir_in);
+    let requests: Vec<TbPermRequest> = Vec::new();
+    let target: FaTarget = tb_resolve_target(host, cwd, workdir);
+    if target.has_external {
+        let ext: FaExternalDirectory = target.external_directory;
+        let save_val: Str = ext.resource;
+        if ext.has_save { save_val = ext.save; };
+        requests = tb_push_perm_request(requests, TbPermRequest {
+            action: tb_s("external_directory"),
+            resources: tb_str_vec1(ext.resource),
+            save: Some(tb_str_vec1(save_val)),
+            metadata: Vec::new(),
+        });
+    };
+    let sa: TbSaRequestsResult = tb_sa_requests(&host.passwd, host.home, workdir, has_shell_deny, input.command, false);
+    if sa.unverifiable {
+        return TbPermResult { ok: false, requests: Vec::new(), error: sa.message };
+    };
+    let i: i64 = 0;
+    while i < len(sa.requests) {
+        let metadata: Vec<TbPair> = Vec::new();
+        match sa.requests[i].reason {
+            Some(reason) => {
+                metadata.push(TbPair { k: tb_s("reason"), v: reason });
+            },
+            None => {}
+        };
+        let save_clone: Option<Vec<Str>> = None;
+        match sa.requests[i].save {
+            Some(sv) => { save_clone = Some(tb_clone_strs(&sv)); },
+            None => {}
+        };
+        requests = tb_push_perm_request(requests, TbPermRequest {
+            action: sa.requests[i].action,
+            resources: tb_clone_strs(&sa.requests[i].resources),
+            save: save_clone,
+            metadata: metadata,
+        });
+        i = i + 1;
+    }
+    return TbPermResult { ok: true, requests: requests, error: str_empty() };
+}
+
+fn tb_permission_requests(host: &TbHost, has_shell_deny: bool, cwd: Str, input: TbInput) -> Vec<TbPermRequest> {
+    let r: TbPermResult = tb_permission_requests_result(host, has_shell_deny, cwd, input);
+    if r.ok { return r.requests; };
+    let out: Vec<TbPermRequest> = Vec::new();
+    out = tb_push_perm_request(out, TbPermRequest {
+        action: tb_s("external_directory"),
+        resources: tb_str_vec1(tb_s("*")),
+        save: None,
+        metadata: Vec::new(),
+    });
+    out = tb_push_perm_request(out, TbPermRequest {
+        action: tb_s("shell"),
+        resources: tb_str_vec1(input.command),
+        save: None,
+        metadata: Vec::new(),
+    });
+    return out;
+}
+
+// ---------- shell selection ----------
+
+fn tb_shell_name(host: &TbHost, path: Str) -> Str {
+    return ss_name(host.platform, path);
+}
+
+fn tb_select_shell(host: &TbHost) -> Str {
+    let shell: Str = ss_environment(host.platform, None, true, tb_clone_ss_facts(&host.ss_facts));
+    return ss_realpath(tb_clone_ss_facts(&host.ss_facts), shell);
+}
+
+fn tb_shell_args(host: &TbHost, shell: Str, command: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(shell);
+    let args: Vec<Str> = ss_args(host.platform, shell, command);
+    let i: i64 = 0;
+    while i < len(args) {
+        out.push(args[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- environment ----------
+
+fn tb_env_assoc(env: &Vec<TbPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(env) {
+        if str_equal(env[i].k, key) { return Some(env[i].v); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tb_env_mem_assoc(env: &Vec<TbPair>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(env) {
+        if str_equal(env[i].k, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tb_env_set(key: Str, value: Str, env: Vec<TbPair>) -> Vec<TbPair> {
+    let out: Vec<TbPair> = Vec::new();
+    out.push(TbPair { k: key, v: value });
+    let i: i64 = 0;
+    while i < len(env) {
+        if !str_equal(env[i].k, key) {
+            out.push(env[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tb_installed_rg(host: &TbHost) -> Option<Str> {
+    let paths: GlobalPaths = gp_of_env_from(tb_clone_env_pairs(&host.env_pairs), host.gp_cwd, host.gp_passwd_home);
+    let bin: Str = paths.bin;
+    match which_which(Some(tb_clone_env_pairs(&host.env_pairs)), Some(bin), tb_s("rg")) {
+        Some(found) => { return Some(found); },
+        None => {}
+    };
+    match env_assoc_opt(tb_clone_env_pairs(&host.env_pairs), tb_s("OPENCODE_RIPGREP_PATH")) {
+        Some(path) => {
+            if path.len > 0 {
+                let exists: bool = false;
+                match fs_stat_follow(path) {
+                    Some(_) => { exists = true; },
+                    None => {}
+                };
+                if exists { return Some(path); };
+            };
+        },
+        None => {}
+    };
+    return dp_downloaded_rg(bin);
+}
+
+fn tb_shell_environment(host: &TbHost, session_id: Option<Str>, extra_env: &Vec<TbPair>) -> Vec<Str> {
+    let base: Vec<TbPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.base_env) {
+        let entry: Str = host.base_env[i];
+        let eq: i64 = tb_index_of(entry, 61);
+        if eq >= 0 {
+            base.push(TbPair {
+                k: tb_sub(entry, 0, eq),
+                v: tb_sub(entry, eq + 1, tb_len(entry) - eq - 1),
+            });
+        };
+        i = i + 1;
+    }
+    let env: Vec<TbPair> = Vec::new();
+    let j: i64 = 0;
+    while j < len(base) {
+        env = tb_env_set(base[j].k, base[j].v, env);
+        j = j + 1;
+    }
+    env = tb_env_set(tb_s("TERM"), tb_s("xterm-256color"), env);
+    env = tb_env_set(tb_s("OPENCODE_TERMINAL"), tb_s("1"), env);
+    env = tb_env_set(tb_s("AGENT"), tb_s("1"), env);
+    env = tb_env_set(tb_s("OPENCODE"), tb_s("1"), env);
+    if !tb_env_mem_assoc(&env, tb_s("AI_AGENT")) {
+        env = tb_env_set(tb_s("AI_AGENT"), tb_s("opencode"), env);
+    };
+    match session_id {
+        Some(id) => { env = tb_env_set(tb_s("OPENCODE_SESSION_ID"), id, env); },
+        None => {}
+    };
+    match tb_installed_rg(host) {
+        Some(rg) => {
+            let key: Str = tb_s("PATH");
+            let k: i64 = 0;
+            let found: bool = false;
+            while !found && k < len(env) {
+                if str_equal(tb_uppercase_ascii(env[k].k), tb_s("PATH")) {
+                    key = env[k].k;
+                    found = true;
+                } else {
+                    k = k + 1;
+                };
+            }
+            let current: Str = str_empty();
+            match tb_env_assoc(&env, key) {
+                Some(v) => { current = v; },
+                None => {}
+            };
+            let dir: Str = filename_dirname(rg);
+            let new_val: Str = dir;
+            if current.len > 0 {
+                new_val = tb_cat3(current, tb_s(":"), dir);
+            };
+            env = tb_env_set(key, new_val, env);
+        },
+        None => {}
+    };
+    let e: i64 = 0;
+    while e < len(extra_env) {
+        env = tb_env_set(extra_env[e].k, extra_env[e].v, env);
+        e = e + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let m: i64 = 0;
+    while m < len(env) {
+        out.push(tb_cat3(env[m].k, tb_s("="), env[m].v));
+        m = m + 1;
+    }
+    return out;
+}
+
+// ---------- UTF-8 replacement ----------
+
+fn tb_utf8_lossy(text: Str) -> Str {
+    let n: i64 = tb_len(text);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tb_byte(text, i);
+        if c < 128 {
+            out.push(c as u8);
+            i = i + 1;
+        } else {
+            let need: i64 = 0;
+            let lo: i64 = 0;
+            let hi: i64 = 0;
+            if c >= 194 && c <= 223 { need = 2; lo = 128; hi = 191; }
+            else if c == 224 { need = 3; lo = 160; hi = 191; }
+            else if c >= 225 && c <= 236 { need = 3; lo = 128; hi = 191; }
+            else if c == 237 { need = 3; lo = 128; hi = 159; }
+            else if c >= 238 && c <= 239 { need = 3; lo = 128; hi = 191; }
+            else if c == 240 { need = 4; lo = 144; hi = 191; }
+            else if c >= 241 && c <= 243 { need = 4; lo = 128; hi = 191; }
+            else if c == 244 { need = 4; lo = 128; hi = 143; };
+            if need == 0 {
+                tb_push_str_bytes(&out, tb_replacement());
+                i = i + 1;
+            } else {
+                let valid: i64 = 1;
+                let scanning: bool = true;
+                while scanning && valid < need {
+                    if i + valid >= n {
+                        scanning = false;
+                    } else {
+                        let b: i64 = tb_byte(text, i + valid);
+                        let ok: bool = false;
+                        if valid == 1 {
+                            ok = b >= lo && b <= hi;
+                        } else {
+                            ok = b >= 128 && b <= 191;
+                        };
+                        if ok { valid = valid + 1; } else { scanning = false; };
+                    };
+                }
+                if valid == need {
+                    tb_push_range_bytes(&out, text, i, need);
+                    i = i + need;
+                } else {
+                    tb_push_str_bytes(&out, tb_replacement());
+                    let adv: i64 = valid;
+                    if adv < 1 { adv = 1; };
+                    i = i + adv;
+                };
+            };
+        };
+    }
+    return str_from_vec(out);
+}
+
+// ---------- output truncation ----------
+
+fn tb_count_newlines(s: Str) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < tb_len(s) {
+        if tb_byte(s, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn tb_line_count(s: Str) -> i64 {
+    if s.len == 0 { return 0; };
+    let extra: i64 = 1;
+    if tb_byte(s, tb_len(s) - 1) == 10 { extra = 0; };
+    return tb_count_newlines(s) + extra;
+}
+
+fn tb_format_size(bytes: i64) -> Str {
+    if bytes < 1024 {
+        if bytes == 1 { return tb_s("1 byte"); };
+        return str_cat(tb_i64_str(bytes), tb_s(" bytes"));
+    };
+    if bytes > 1048576 {
+        let scaled: i64 = bytes * 10;
+        let q: i64 = scaled / 1048576;
+        let r: i64 = scaled % 1048576;
+        let tenths: i64 = q;
+        if 2 * r > 1048576 {
+            tenths = q + 1;
+        } else if 2 * r == 1048576 && q % 2 != 0 {
+            tenths = q + 1;
+        };
+        return tb_cat4(tb_i64_str(tenths / 10), tb_s("."), tb_i64_str(tenths % 10), tb_s(" MB"));
+    };
+    return str_cat(tb_i64_str((bytes + 512) / 1024), tb_s(" KB"));
+}
+
+struct TbSplit {
+    found: bool,
+    start: i64,
+    has_end: bool,
+    finish: i64,
+}
+
+fn tb_split_character(bytes: Str, cut: i64, running: bool) -> TbSplit {
+    let none_result: TbSplit = TbSplit { found: false, start: 0, has_end: false, finish: 0 };
+    if cut <= 0 { return none_result; };
+    let len: i64 = tb_len(bytes);
+    let bound: i64 = cut - 3;
+    if bound < 0 { bound = 0; };
+    let start: i64 = cut - 1;
+    let go_on: bool = true;
+    while go_on {
+        if start < bound {
+            return none_result;
+        };
+        let lead: i64 = tb_byte(bytes, start);
+        if lead & 192 == 128 {
+            start = start - 1;
+        } else if lead < 194 || lead > 244 {
+            return none_result;
+        } else {
+            let width: i64 = 4;
+            if lead < 224 { width = 2; } else if lead < 240 { width = 3; };
+            let finish: i64 = start + width;
+            if finish <= cut {
+                return none_result;
+            };
+            if finish <= len {
+                let slice: Str = tb_sub(bytes, start, finish - start);
+                if str_equal(tb_utf8_lossy(slice), slice) {
+                    return TbSplit { found: true, start: start, has_end: true, finish: finish };
+                };
+                return none_result;
+            };
+            if running
+                && str_equal(tb_utf8_lossy(tb_sub(bytes, start, len - start)), tb_replacement())
+                && len - start < finish - start {
+                return TbSplit { found: true, start: start, has_end: false, finish: 0 };
+            };
+            return none_result;
+        };
+    }
+    return none_result;
+}
+
+fn tb_start_end(bytes: Str, limit: i64, count: i64, whole: bool, tail_start: i64) -> i64 {
+    let bound: i64 = tb_min_i(limit, tb_len(bytes));
+    if bound <= 0 { return 0; };
+    let end: i64 = 0;
+    let line: i64 = 0;
+    let go_on: bool = true;
+    while go_on {
+        if line >= count {
+            return end;
+        };
+        let next: i64 = tb_index_from(bytes, end, 10);
+        if next >= 0 && next < bound {
+            end = next + 1;
+            line = line + 1;
+        } else {
+            if whole { return bound; };
+            if bound < tb_len(bytes) && tb_byte(bytes, bound) == 10 && bound + 1 < tail_start {
+                return bound + 1;
+            };
+            let line_end: i64 = tb_rindex_from(bytes, bound - 1, 10) + 1;
+            if line_end > bound / 2 { return line_end; };
+            if bound < tb_len(bytes) && tb_byte(bytes, bound - 1) == 13 && tb_byte(bytes, bound) == 10 {
+                return bound - 1;
+            };
+            let split: TbSplit = tb_split_character(bytes, bound, false);
+            if split.found { return split.start; };
+            return bound;
+        };
+    }
+    return end;
+}
+
+fn tb_end_start(bytes: Str, from: i64, count: i64) -> i64 {
+    let len: i64 = tb_len(bytes);
+    let min_from: i64 = tb_min_i(tb_max_i(0, from), len);
+    if count == 0 || min_from >= len { return len; };
+    let start: i64 = len;
+    if tb_byte(bytes, len - 1) == 10 { start = len - 1; };
+    let line: i64 = 0;
+    let go_on: bool = true;
+    while go_on {
+        if line >= count {
+            return start + 1;
+        };
+        let previous: i64 = -1;
+        if start > 0 {
+            previous = tb_rindex_from(bytes, start - 1, 10);
+        };
+        if previous < min_from - 1 {
+            if min_from == 0 || tb_byte(bytes, min_from - 1) == 10 {
+                return min_from;
+            };
+            let line_start: i64 = tb_index_from(bytes, min_from, 10) + 1;
+            if line_start > 0 && line_start < len && line_start - min_from < (len - min_from) / 2 {
+                return line_start;
+            };
+            let split: TbSplit = tb_split_character(bytes, min_from, false);
+            if split.found && split.has_end { return split.finish; };
+            return min_from;
+        };
+        start = previous;
+        line = line + 1;
+    }
+    return start + 1;
+}
+
+fn tb_strip_one_break(part: Str) -> Str {
+    let len: i64 = tb_len(part);
+    if len >= 2 && str_equal(tb_sub(part, len - 2, 2), tb_s("\r\n")) {
+        return tb_sub(part, 0, len - 2);
+    };
+    if len >= 1 && tb_byte(part, len - 1) == 10 {
+        return tb_sub(part, 0, len - 1);
+    };
+    return part;
+}
+
+fn tb_keep_ends(full_output_path: Str, size: i64, total: i64, head: Str, tail: Str, tail_from: i64, max_bytes: i64, max_lines: i64) -> Str {
+    let head_size: i64 = tb_min_i(size, (max_bytes + 1) / 2);
+    let tail_start: i64 = tb_max_i(0, size - max_bytes / 2);
+    let start_len: i64 = tb_start_end(head, head_size, (max_lines + 1) / 2, head_size == size, tail_start);
+    let from: i64 = tb_end_start(tail, tail_start - tail_from, max_lines / 2);
+    let start_text: Str = tb_sub(head, 0, start_len);
+    let end_text: Str = tb_sub(tail, from, tb_len(tail) - from);
+    let end_cuts_line: bool = end_text.len > 0 && tail_from + from > 0 && tb_byte(tail, from - 1) != 10;
+    let cut: i64 = tb_max_i(0, size - start_len - tb_len(end_text));
+    let first: i64 = tb_count_newlines(start_text) + 1;
+    let end_lines: i64 = tb_line_count(end_text);
+    let last: i64 = total - end_lines;
+    if end_cuts_line { last = last + 1; };
+    let partly: bool = (start_text.len > 0 && tb_byte(start_text, tb_len(start_text) - 1) != 10) || end_cuts_line;
+    let range: Str = str_empty();
+    if first == last {
+        range = str_cat(tb_s("line "), tb_i64_str(first));
+    } else {
+        range = tb_cat4(tb_s("lines "), tb_i64_str(first), tb_s("-"), tb_i64_str(last));
+    };
+    let partly_prefix: Str = str_empty();
+    if partly { partly_prefix = tb_s("part of "); };
+    let note: Str = tb_cat4(
+        tb_s("["),
+        tb_cat3(partly_prefix, range, tb_s(" of ")),
+        tb_cat3(tb_i64_str(total), tb_s(" cut ("), tb_format_size(cut)),
+        tb_cat3(tb_s("); full output saved to "), full_output_path, tb_s("]")));
+    let raw_parts: Vec<Str> = Vec::new();
+    raw_parts.push(tb_utf8_lossy(start_text));
+    raw_parts.push(note);
+    raw_parts.push(tb_utf8_lossy(end_text));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_parts) {
+        if raw_parts[i].len > 0 {
+            parts.push(tb_strip_one_break(raw_parts[i]));
+        };
+        i = i + 1;
+    }
+    return tb_join(&parts, tb_s("\n\n"));
+}
+
+struct TbTrunc {
+    text: Str,
+    truncated: bool,
+}
+
+fn tb_truncate_output(has_max_lines: bool, max_lines_in: i64, has_max_bytes: bool, max_bytes_in: i64, full_output_path: Str, text: Str) -> TbTrunc {
+    let max_lines: i64 = tb_max_lines();
+    if has_max_lines { max_lines = max_lines_in; };
+    let max_bytes: i64 = tb_max_bytes();
+    if has_max_bytes { max_bytes = max_bytes_in; };
+    let size: i64 = tb_len(text);
+    let total: i64 = tb_line_count(text);
+    if size <= max_bytes && total <= max_lines {
+        return TbTrunc { text: tb_utf8_lossy(text), truncated: false };
+    };
+    let tail_from: i64 = tb_max_i(0, size - max_bytes / 2 - 3);
+    let head: Str = tb_sub(text, 0, tb_min_i(size, (max_bytes + 1) / 2 + 3));
+    let tail: Str = tb_sub(text, tail_from, size - tail_from);
+    return TbTrunc {
+        text: tb_keep_ends(full_output_path, size, total, head, tail, tail_from, max_bytes, max_lines),
+        truncated: true,
+    };
+}
+
+fn tb_truncate_file(has_max_lines: bool, max_lines_in: i64, has_max_bytes: bool, max_bytes_in: i64, full_output_path: Str, content: Str, missing: bool) -> TbTrunc {
+    if missing {
+        return TbTrunc { text: str_empty(), truncated: false };
+    };
+    let max_lines: i64 = tb_max_lines();
+    if has_max_lines { max_lines = max_lines_in; };
+    let max_bytes: i64 = tb_max_bytes();
+    if has_max_bytes { max_bytes = max_bytes_in; };
+    let size: i64 = tb_len(content);
+    let total: i64 = tb_line_count(content);
+    if size <= max_bytes && total <= max_lines {
+        return TbTrunc { text: tb_utf8_lossy(content), truncated: false };
+    };
+    let tail_from: i64 = tb_max_i(0, size - max_bytes / 2 - 3);
+    let head: Str = tb_sub(content, 0, tb_min_i(size, (max_bytes + 1) / 2 + 3));
+    let tail: Str = tb_sub(content, tail_from, size - tail_from);
+    return TbTrunc {
+        text: tb_keep_ends(full_output_path, size, total, head, tail, tail_from, max_bytes, max_lines),
+        truncated: true,
+    };
+}
+
+// ---------- execution helpers ----------
+
+fn tb_signal_table_a(signal: i64) -> Str {
+    if signal == -4 { return tb_s("SIGHUP"); };
+    if signal == -6 { return tb_s("SIGINT"); };
+    if signal == -9 { return tb_s("SIGQUIT"); };
+    if signal == -5 { return tb_s("SIGILL"); };
+    if signal == -25 { return tb_s("SIGTRAP"); };
+    if signal == -1 { return tb_s("SIGABRT"); };
+    if signal == -22 { return tb_s("SIGBUS"); };
+    if signal == -3 { return tb_s("SIGFPE"); };
+    if signal == -7 { return tb_s("SIGKILL"); };
+    if signal == -12 { return tb_s("SIGUSR1"); };
+    if signal == -10 { return tb_s("SIGSEGV"); };
+    if signal == -13 { return tb_s("SIGUSR2"); };
+    if signal == -8 { return tb_s("SIGPIPE"); };
+    if signal == -2 { return tb_s("SIGALRM"); };
+    return str_empty();
+}
+
+fn tb_signal_table_b(signal: i64) -> Str {
+    if signal == -11 { return tb_s("SIGTERM"); };
+    if signal == -14 { return tb_s("SIGCHLD"); };
+    if signal == -15 { return tb_s("SIGCONT"); };
+    if signal == -16 { return tb_s("SIGSTOP"); };
+    if signal == -17 { return tb_s("SIGTSTP"); };
+    if signal == -18 { return tb_s("SIGTTIN"); };
+    if signal == -19 { return tb_s("SIGTTOU"); };
+    if signal == -26 { return tb_s("SIGURG"); };
+    if signal == -27 { return tb_s("SIGXCPU"); };
+    if signal == -28 { return tb_s("SIGXFSZ"); };
+    if signal == -20 { return tb_s("SIGVTALRM"); };
+    if signal == -21 { return tb_s("SIGPROF"); };
+    if signal == -23 { return tb_s("SIGPOLL"); };
+    if signal == -24 { return tb_s("SIGSYS"); };
+    return str_empty();
+}
+
+fn tb_signal_name(signal: i64) -> Str {
+    let a: Str = tb_signal_table_a(signal);
+    if a.len > 0 { return a; };
+    let b: Str = tb_signal_table_b(signal);
+    if b.len > 0 { return b; };
+    if signal > 0 {
+        let os_names: Vec<Str> = tb_split_char(tb_s("SIGHUP SIGINT SIGQUIT SIGILL SIGTRAP SIGABRT SIGBUS SIGFPE SIGKILL SIGUSR1 SIGSEGV SIGUSR2 SIGPIPE SIGALRM SIGTERM SIGSTKFLT SIGCHLD SIGCONT SIGSTOP SIGTSTP SIGTTIN SIGTTOU SIGURG SIGXCPU SIGXFSZ SIGVTALRM SIGPROF SIGWINCH SIGIO SIGPWR SIGSYS"), 32);
+        if signal - 1 < len(os_names) { return os_names[signal - 1]; };
+        return str_cat(tb_s("SIG"), tb_i64_str(signal));
+    };
+    return str_cat(tb_s("SIG"), tb_i64_str(0 - signal));
+}
+
+fn tb_no_output(exit_code: Option<i64>) -> Str {
+    match exit_code {
+        Some(code) => {
+            if code == 0 { return tb_s("(no output, exit code 0)"); };
+            return tb_s("(no output)");
+        },
+        None => { return tb_s("(no output)"); }
+    };
+    return tb_s("(no output)");
+}
+
+fn tb_sr_output(out: &TbOutput, killed: Option<Str>) -> SrOutput {
+    return SrOutput {
+        output: out.output,
+        truncated: out.truncated,
+        exit: out.exit_code,
+        signal: out.signal,
+        timeout: out.timeout,
+        killed: killed,
+    };
+}
+
+fn tb_notice(out: &TbOutput, timeout_ms: i64, killed: Option<Str>) -> Option<Str> {
+    return sr_notice(tb_sr_output(out, killed), Some(timeout_ms));
+}
+
+fn tb_to_model_content(out: &TbOutput, timeout_ms: i64, wait_flag: bool, killed: Option<Str>) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    if out.status == 1 {
+        parts.push(out.output);
+        parts.push(tb_background_instruction(wait_flag));
+        return parts;
+    };
+    let text: Str = out.output;
+    if text.len == 0 {
+        text = tb_no_output(out.exit_code);
+    };
+    parts.push(text);
+    match tb_notice(out, timeout_ms, killed) {
+        Some(n) => { parts.push(n); },
+        None => {}
+    };
+    return parts;
+}
+
+fn tb_shell_id_of_pid(host: &TbHost, pid: i64) -> Str {
+    let counter: i64 = host.shell_counter;
+    host.shell_counter = counter + 1;
+    let v: i64 = ((pid & 16777215) << 24) | (counter & 16777215);
+    let digits: Vec<u8> = Vec::new();
+    let x: i64 = v;
+    let k: i64 = 0;
+    while k < 12 {
+        let d: i64 = x & 15;
+        let ch: i64 = 48 + d;
+        if d >= 10 { ch = 87 + d; };
+        digits.push(ch as u8);
+        x = x >> 4;
+        k = k + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    out.push(115 as u8);
+    out.push(104 as u8);
+    out.push(95 as u8);
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+struct TbDec {
+    cp: i64,
+    step: i64,
+}
+
+fn tb_tui_decode(s: Str, i: i64) -> TbDec {
+    let n: i64 = tb_len(s);
+    let c: i64 = tb_byte(s, i);
+    if c < 128 { return TbDec { cp: c, step: 1 }; };
+    let cont1: bool = i + 1 < n && tb_byte(s, i + 1) >= 128 && tb_byte(s, i + 1) < 192;
+    if c >= 194 && c < 224 && cont1 {
+        return TbDec { cp: ((c & 31) << 6) | (tb_byte(s, i + 1) & 63), step: 2 };
+    };
+    let cont2: bool = i + 2 < n && tb_byte(s, i + 2) >= 128 && tb_byte(s, i + 2) < 192;
+    if c >= 224 && c < 240 && i + 2 < n && cont1 && cont2 {
+        let ok: bool = true;
+        if c == 224 && tb_byte(s, i + 1) < 160 { ok = false; };
+        if c == 237 && tb_byte(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            return TbDec {
+                cp: ((c & 15) << 12) | ((tb_byte(s, i + 1) & 63) << 6) | (tb_byte(s, i + 2) & 63),
+                step: 3,
+            };
+        };
+    };
+    let cont3: bool = i + 3 < n && tb_byte(s, i + 3) >= 128 && tb_byte(s, i + 3) < 192;
+    if c >= 240 && c <= 244 && i + 3 < n && cont1 && cont2 && cont3 {
+        let ok: bool = true;
+        if c == 240 && tb_byte(s, i + 1) < 144 { ok = false; };
+        if c == 244 && tb_byte(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            return TbDec {
+                cp: ((c & 7) << 18) | ((tb_byte(s, i + 1) & 63) << 12) | ((tb_byte(s, i + 2) & 63) << 6) | (tb_byte(s, i + 3) & 63),
+                step: 4,
+            };
+        };
+    };
+    return TbDec { cp: 65533, step: 1 };
+}
+
+fn tb_utf8_prefix(s: Str, count: i64) -> Str {
+    if count <= 0 { return str_empty(); };
+    let n: i64 = tb_len(s);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let kept: i64 = 0;
+    while i < n && kept < count {
+        let dec: TbDec = tb_tui_decode(s, i);
+        if dec.cp == 65533 && dec.step == 1 && tb_byte(s, i) >= 128 {
+            tb_push_str_bytes(&out, tb_replacement());
+        } else {
+            tb_push_range_bytes(&out, s, i, dec.step);
+        };
+        i = i + dec.step;
+        kept = kept + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tb_timed_out_message(command: Str, timeout: i64, output: Str, full_output_path: Option<Str>, capped: bool) -> Str {
+    let trimmed: Str = tb_trim(command);
+    let lines: Vec<Str> = tb_split_char(trimmed, 10);
+    let line: Str = lines[0];
+    let shown: Str = line;
+    if sr_utf16_length(line) > 80 {
+        shown = str_cat(tb_utf8_prefix(line, 80), tb_ellipsis());
+    };
+    let seconds: i64 = timeout / 1000;
+    let head: Str = str_empty();
+    if !capped {
+        head = tb_cat4(tb_s("`"), shown, tb_s("` was stopped at its "), str_cat(tb_i64_str(seconds), tb_s("-second timeout. If it needs longer, pass a larger timeout.")));
+    } else if timeout >= tb_codemode_max_timeout_ms() {
+        head = tb_cat4(tb_s("`"), shown, tb_s("` was stopped at its "), str_cat(tb_i64_str(seconds), tb_s("-second timeout, the maximum.")));
+    } else {
+        head = tb_cat4(tb_s("`"), shown, tb_s("` was stopped at its "), tb_cat4(tb_i64_str(seconds), tb_s("-second timeout. If it needs longer, pass a larger timeout (max "), tb_i64_str(tb_codemode_max_timeout_ms()), tb_s(").")));
+    };
+    let body: Str = tb_s("It printed nothing.");
+    if output.len > 0 {
+        let stripped: Str = output;
+        if tb_byte(output, tb_len(output) - 1) == 10 {
+            stripped = tb_sub(output, 0, tb_len(output) - 1);
+        };
+        body = str_cat(tb_s("Output so far:\n"), stripped);
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(head);
+    parts.push(body);
+    match full_output_path {
+        Some(path) => { parts.push(str_cat(tb_s("Full output: "), path)); },
+        None => {}
+    };
+    return tb_join(&parts, tb_s("\n\n"));
+}
+
+fn tb_seconds_render(timeout_ms: i64) -> Str {
+    let seconds: f64 = (timeout_ms as f64) / 1000.0;
+    let ti: i64 = seconds as i64;
+    if (ti as f64) == seconds {
+        return tb_i64_str(ti);
+    };
+    return sr_g6(seconds);
+}
+
+fn tb_cancelled(host: &TbHost) -> bool {
+    let idx: i64 = host.cancel_calls;
+    host.cancel_calls = idx + 1;
+    return host.cancel_true_from >= 0 && idx >= host.cancel_true_from;
+}
+
+fn tb_authorize_all(host: &TbHost, requests: &Vec<TbPermRequest>) -> TbPermResult {
+    let i: i64 = 0;
+    while i < len(requests) {
+        host.auth_log = tb_push_perm_request(host.auth_log, requests[i]);
+        let is_error: bool = false;
+        let message: Str = str_empty();
+        if host.auth_idx < len(host.auth_script) {
+            is_error = host.auth_script[host.auth_idx].is_error;
+            message = host.auth_script[host.auth_idx].message;
+            host.auth_idx = host.auth_idx + 1;
+        };
+        if is_error {
+            return TbPermResult { ok: false, requests: Vec::new(), error: message };
+        };
+        i = i + 1;
+    }
+    return TbPermResult { ok: true, requests: Vec::new(), error: str_empty() };
+}
+
+fn tb_kill_group(host: &TbHost, signal_name_text: Str) {
+    host.kill_log.push(signal_name_text);
+}
+
+fn tb_wall_bits(host: &TbHost) -> u64 {
+    return f64_to_bits((host.wall_ms as f64) / 1000.0);
+}
+
+fn tb_background_result(host: &TbHost, params: &TbExecParams, input: TbInput, shell_id: Str, pid: i64, output_path: Str, timeout_ms: i64, has_deadline: bool, deadline_ms: i64, timed_out: bool) -> TbExecResult {
+    match params.session_id {
+        Some(session_id) => {
+            host.reg_log.push(tb_cat4(tb_s("register session="), session_id, tb_s(" kind=shell id="), shell_id));
+            host.reg_log.push(tb_cat4(tb_s("register cmd="), input.command, tb_s(" path="), output_path));
+            host.reg_log.push(str_cat(tb_s("watch id="), shell_id));
+            host.job = TbBgJob {
+                active: true,
+                shell_id: shell_id,
+                pid: pid,
+                command: input.command,
+                output_path: output_path,
+                has_deadline: has_deadline,
+                deadline_ms: deadline_ms,
+                timed_out: false,
+                timeout_ms: timeout_ms,
+                has_max_lines: params.has_max_lines,
+                max_lines: params.max_lines,
+                has_max_bytes: params.has_max_bytes,
+                max_bytes: params.max_bytes,
+                notice_metadata: Vec::new(),
+                done: false,
+                grace_pending: false,
+            };
+        },
+        None => {}
+    };
+    let text: Str = tb_cat4(
+        tb_cat3(tb_s("Command moved to the background (shell ID: "), shell_id, tb_s(").\n")),
+        tb_cat3(tb_s("PID: "), tb_i64_str(pid), tb_s("\n")),
+        tb_s("Output is streaming to: "),
+        output_path);
+    if timed_out {
+        text = str_cat(text, tb_cat3(
+            tb_s("\n\nThe command did not finish within its timeout of "),
+            tb_seconds_render(timeout_ms),
+            tb_s(" seconds and was moved to the background. Do not start another copy while it is running.")));
+    };
+    return tb_exec_ok(TbOutput {
+        status: 1,
+        exit_code: None,
+        signal: None,
+        truncated: false,
+        full_output_path: Some(output_path),
+        shell_id: Some(shell_id),
+        pid: Some(pid),
+        wall_bits: tb_wall_bits(host),
+        output: text,
+        timeout: false,
+    });
+}
+
+
+fn tb_compute_timeout_ms(params: &TbExecParams, input: TbInput, persistent: bool, stops: bool) -> i64 {
+    if persistent { return 0; };
+    if params.codemode && params.codemode_timeout {
+        let base: i64 = tb_codemode_timeout_ms();
+        match input.timeout {
+            Some(t) => { if t > 0 { base = t; }; },
+            None => {}
+        };
+        return tb_min_i(base, tb_codemode_max_timeout_ms());
+    };
+    if stops {
+        match input.timeout {
+            Some(t) => { return t; },
+            None => { return 0; }
+        };
+    };
+    let base: i64 = tb_default_timeout_ms();
+    match input.timeout {
+        Some(t) => { if t > 0 { base = t; }; },
+        None => {}
+    };
+    return tb_min_i(base, tb_max_timeout_ms());
+}
+
+fn tb_spawn_raise(host: &TbHost) -> TbExecResult {
+    if host.spawn_kind == 1 {
+        return tb_exec_raise(tb_s("ENOENT"), tb_s("execve"), str_empty());
+    };
+    if host.spawn_kind == 2 {
+        return tb_exec_raise(tb_s("EACCES"), tb_s("execve"), str_empty());
+    };
+    if host.spawn_kind == 3 {
+        return tb_exec_raise(tb_s("ENOTDIR"), tb_s("chdir"), str_empty());
+    };
+    if host.spawn_kind == 4 {
+        return tb_exec_raise(tb_s("EPERM"), tb_s("execve"), str_empty());
+    };
+    if host.spawn_kind == 5 {
+        return tb_exec_raise(tb_s("Failure"), str_cat(tb_s("shell spawn failed: "), tb_s("EIO\texecve\tspawn timed out")), str_empty());
+    };
+    return tb_exec_raise(tb_s("Failure"), str_cat(tb_s("shell spawn failed: "), host.spawn_report), str_empty());
+}
+
+fn tb_exec_interrupted(host: &TbHost, params: &TbExecParams, input: TbInput, workdir: Str, shell: Str, shell_id: Str, output_path: Str) -> TbExecResult {
+    tb_kill_group(host, tb_s("SIGTERM"));
+    if host.reap_grace_killed {
+        tb_kill_group(host, tb_s("SIGKILL"));
+    };
+    let trunc: TbTrunc = tb_truncate_file(params.has_max_lines, params.max_lines, params.has_max_bytes, params.max_bytes, output_path, host.file_content, host.file_missing);
+    let stopped: SrInterrupted = sr_interrupted(SrResult {
+        info: SrInfo {
+            id: shell_id,
+            status: tb_s("killed"),
+            command: input.command,
+            cwd: workdir,
+            shell: shell,
+            file: output_path,
+            exit: None,
+            signal: Some(tb_s("SIGTERM")),
+        },
+        capture: Some(SrCapture {
+            output: trunc.text,
+            truncated: trunc.truncated,
+            killed: Some(tb_s("interrupted")),
+        }),
+    });
+    host.interrupted_log.push(TbPair { k: tb_s("interrupted"), v: tb_s("true") });
+    host.interrupted_log.push(TbPair { k: tb_s("truncated"), v: tb_bool_str(trunc.truncated) });
+    host.interrupted_log.push(TbPair { k: tb_s("shellID"), v: shell_id });
+    host.interrupted_log.push(TbPair { k: tb_s("notice"), v: stopped.notice });
+    return tb_exec_error(stopped.message);
+}
+
+fn tb_exec_timeout_settle(host: &TbHost, params: &TbExecParams, input: TbInput, output_path: Str, timeout_ms: i64) -> TbExecResult {
+    tb_kill_group(host, tb_s("SIGTERM"));
+    if host.reap_grace_killed {
+        tb_kill_group(host, tb_s("SIGKILL"));
+    };
+    let trunc: TbTrunc = tb_truncate_file(params.has_max_lines, params.max_lines, params.has_max_bytes, params.max_bytes, output_path, host.file_content, host.file_missing);
+    if params.codemode || params.automation {
+        let full: Option<Str> = None;
+        if trunc.truncated { full = Some(output_path); };
+        return tb_exec_error(tb_timed_out_message(input.command, timeout_ms, trunc.text, full, params.codemode && params.codemode_timeout));
+    };
+    let reap_signal: Option<Str> = None;
+    match host.reap_signal_code {
+        Some(code) => { reap_signal = Some(tb_signal_name(code)); },
+        None => {}
+    };
+    let full2: Option<Str> = None;
+    if trunc.truncated { full2 = Some(output_path); };
+    return tb_exec_ok(TbOutput {
+        status: 0,
+        exit_code: host.reap_exit,
+        signal: reap_signal,
+        truncated: trunc.truncated,
+        full_output_path: full2,
+        shell_id: None,
+        pid: None,
+        wall_bits: tb_wall_bits(host),
+        output: trunc.text,
+        timeout: true,
+    });
+}
+
+fn tb_execute(host: &TbHost, params: TbExecParams, input: TbInput) -> TbExecResult {
+    if params.subagent_join && params.automation && params.persistent {
+        return tb_exec_error(tb_persistent_automation_error());
+    };
+    let persistent: bool = params.subagent_join && params.persistent;
+    let workdir_in: Str = params.cwd;
+    match input.workdir {
+        Some(w) => { workdir_in = w; },
+        None => {}
+    };
+    let workdir: Str = tb_resolve(host, params.cwd, workdir_in);
+    let perm: TbPermResult = tb_permission_requests_result(host, params.has_shell_deny, params.cwd, input);
+    if !perm.ok {
+        return tb_exec_error(perm.error);
+    };
+    let auth: TbPermResult = tb_authorize_all(host, &perm.requests);
+    if !auth.ok {
+        return tb_exec_error(auth.error);
+    };
+    if tb_cancelled(host) {
+        return tb_exec_error(tb_s("Command interrupted by the user before it started."));
+    };
+    if !fa_exists(&host.fs, workdir) {
+        return tb_exec_error(str_cat(tb_s("Working directory does not exist: "), workdir));
+    };
+    if fa_stat_kind(&host.fs, workdir) != 2 {
+        return tb_exec_error(str_cat(tb_s("Working directory is not a directory: "), workdir));
+    };
+    let input_bg: bool = false;
+    match input.background {
+        Some(b) => { input_bg = b; },
+        None => {}
+    };
+    let background: bool = persistent || (!params.codemode && input_bg);
+    let stops: bool = background || params.codemode || params.automation;
+    let timeout_ms: i64 = tb_compute_timeout_ms(&params, input, persistent, stops);
+    let shell: Str = str_empty();
+    match params.shell {
+        Some(sh) => { shell = sh; },
+        None => { shell = tb_select_shell(host); }
+    };
+    let output_path: Str = host.output_path;
+    host.file_created = true;
+    tb_shell_environment(host, params.session_id, &params.extra_env);
+    if host.spawn_kind != 0 {
+        return tb_spawn_raise(host);
+    };
+    let pid: i64 = host.spawn_pid;
+    let shell_id: Str = tb_shell_id_of_pid(host, pid);
+    let has_deadline: bool = background && timeout_ms > 0;
+    let deadline_ms: i64 = timeout_ms;
+    if background {
+        return tb_background_result(host, &params, input, shell_id, pid, output_path, timeout_ms, has_deadline, deadline_ms, false);
+    };
+    match params.session_id {
+        Some(session_id) => {
+            host.reg_log.push(tb_cat4(tb_cat3(tb_s("register_blocking session="), session_id, tb_s(" id=")), shell_id, tb_s(" type=shell title="), input.command));
+        },
+        None => {}
+    };
+    host.reg_log.push(str_cat(tb_s("unregister_blocking id="), shell_id));
+    if host.wait_kind == 2 {
+        return tb_background_result(host, &params, input, shell_id, pid, output_path, timeout_ms, has_deadline, deadline_ms, false);
+    };
+    if host.wait_kind == 3 {
+        return tb_exec_interrupted(host, &params, input, workdir, shell, shell_id, output_path);
+    };
+    if host.wait_kind == 1 {
+        if !stops {
+            return tb_background_result(host, &params, input, shell_id, pid, output_path, timeout_ms, has_deadline, deadline_ms, true);
+        };
+        return tb_exec_timeout_settle(host, &params, input, output_path, timeout_ms);
+    };
+    let exit_code: Option<i64> = host.wait_exit;
+    let signal: Option<Str> = None;
+    match host.wait_signal_code {
+        Some(code) => { signal = Some(tb_signal_name(code)); },
+        None => {}
+    };
+    if host.wait_kind == 4 {
+        exit_code = None;
+        signal = None;
+    };
+    let trunc: TbTrunc = tb_truncate_file(params.has_max_lines, params.max_lines, params.has_max_bytes, params.max_bytes, output_path, host.file_content, host.file_missing);
+    if !trunc.truncated {
+        if host.file_missing {
+            return tb_exec_raise(tb_s("Sys_error"), str_cat(output_path, tb_s(": No such file or directory")), str_empty());
+        };
+        host.file_removed = true;
+    };
+    let full: Option<Str> = None;
+    if trunc.truncated { full = Some(output_path); };
+    return tb_exec_ok(TbOutput {
+        status: 0,
+        exit_code: exit_code,
+        signal: signal,
+        truncated: trunc.truncated,
+        full_output_path: full,
+        shell_id: None,
+        pid: None,
+        wall_bits: tb_wall_bits(host),
+        output: trunc.text,
+        timeout: false,
+    });
+}
+
+fn tb_bg_finish(host: &TbHost, step: TbPollStep, exit_code: Option<i64>, signal: Option<Str>) -> TbPollResult {
+    let trunc: TbTrunc = tb_truncate_file(host.job.has_max_lines, host.job.max_lines, host.job.has_max_bytes, host.job.max_bytes, host.job.output_path, step.file_content, step.file_missing);
+    let out: TbOutput = TbOutput {
+        status: 0,
+        exit_code: exit_code,
+        signal: signal,
+        truncated: trunc.truncated,
+        full_output_path: Some(host.job.output_path),
+        shell_id: Some(host.job.shell_id),
+        pid: Some(host.job.pid),
+        wall_bits: f64_to_bits((step.now_ms as f64) / 1000.0),
+        output: trunc.text,
+        timeout: host.job.timed_out,
+    };
+    let sr_out: SrOutput = tb_sr_output(&out, None);
+    let meta: Vec<JsonEPair> = sr_metadata(sr_clone_output(&sr_out));
+    meta = sr_append_pairs(meta, sr_background_metadata(sr_out));
+    host.job.notice_metadata = meta;
+    host.job.done = true;
+    let content: Vec<Str> = tb_to_model_content(&out, host.job.timeout_ms, false, None);
+    return TbPollResult { settled: true, status: 1, text: tb_join(&content, tb_s("\n\n")) };
+}
+
+fn tb_bg_poll(host: &TbHost, step: TbPollStep) -> TbPollResult {
+    if host.job.has_deadline && !host.job.timed_out && step.now_ms >= host.job.deadline_ms {
+        host.job.timed_out = true;
+        tb_kill_group(host, tb_s("SIGTERM"));
+        host.job.grace_pending = true;
+    };
+    if step.wait_kind == 1 {
+        return tb_bg_finish(host, step, step.exit_code, None);
+    };
+    if step.wait_kind == 2 {
+        let signal: Option<Str> = None;
+        match step.signal_code {
+            Some(code) => { signal = Some(tb_signal_name(code)); },
+            None => {}
+        };
+        return tb_bg_finish(host, step, None, signal);
+    };
+    if step.wait_kind == 4 {
+        let trunc: TbTrunc = tb_truncate_file(host.job.has_max_lines, host.job.max_lines, host.job.has_max_bytes, host.job.max_bytes, host.job.output_path, step.file_content, step.file_missing);
+        let meta: Vec<JsonEPair> = Vec::new();
+        meta = sr_push_bool(meta, "truncated", trunc.truncated);
+        host.job.notice_metadata = meta;
+        host.job.done = true;
+        return TbPollResult { settled: true, status: 1, text: trunc.text };
+    };
+    return TbPollResult { settled: false, status: 0, text: str_empty() };
+}
+
+fn tb_bg_cancel(host: &TbHost) {
+    tb_kill_group(host, tb_s("SIGTERM"));
+    host.job.grace_pending = true;
+}

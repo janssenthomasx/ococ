@@ -1,0 +1,2145 @@
+// Differential harness for the tool_bash crate.
+// Mirrors tool_bash_oracle.ml line for line: same
+// scenarios, same canonical prints. The oracle runs the
+// real lib/tool_bash.ml against real /bin/sh children,
+// real temp dirs and a real /etc/passwd; this harness
+// scripts the same host outcomes as injected TbHost
+// facts (G235-G239). Paths, shell ids, pids and temp
+// file names are normalized identically on both sides.
+@import "../src/tool_bash.sla"
+
+fn hs(s: string) -> Str {
+    return tb_s(s);
+}
+
+fn dup(s: &Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    tb_push_range_bytes(&out, s, 0, tb_len(s));
+    return str_from_vec(out);
+}
+
+fn tb_work() -> Str {
+    match sys_getenv_opt(hs("TB_WORK")) {
+        Some(v) => { return v; },
+        None => { return hs("/tmp"); }
+    };
+    return hs("/tmp");
+}
+
+fn tb_w(suffix: string) -> Str {
+    return str_cat(tb_work(), hs(suffix));
+}
+
+// ---- canonical printing (mirrored in the oracle) ----
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tb_len(s) {
+        let b: i64 = tb_byte(s, i);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = b / 16;
+            let lo: i64 = b % 16;
+            let hc: i64 = 48 + hi;
+            if hi >= 10 { hc = 87 + hi; };
+            let lc: i64 = 48 + lo;
+            if lo >= 10 { lc = 87 + lo; };
+            out.push(hc as u8);
+            out.push(lc as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hash_s(s: Str) -> i64 {
+    let h: i64 = 5381;
+    let i: i64 = 0;
+    while i < tb_len(s) {
+        h = (h * 33 + tb_byte(s, i)) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn canon(s: Str) -> Str {
+    let n: i64 = tb_len(s);
+    if n <= 120 { return esc(s); };
+    return tb_cat4(
+        tb_cat3(hs("len="), tb_i64_str(n), hs(" h=")),
+        tb_i64_str(hash_s(s)),
+        hs(" head="),
+        tb_cat3(esc(tb_sub(s, 0, 40)), hs(" tail="), esc(tb_sub(s, n - 40, 40))));
+}
+
+fn replace_all(s: Str, needle: Str, repl: Str) -> Str {
+    if needle.len == 0 { return s; };
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = tb_len(s);
+    let m: i64 = tb_len(needle);
+    let i: i64 = 0;
+    while i < n {
+        if i + m <= n && str_equal(tb_sub(s, i, m), needle) {
+            tb_push_str_bytes(&out, repl);
+            i = i + m;
+        } else {
+            out.push(tb_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn is_hex(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+}
+
+fn norm_sh_paths(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = tb_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let matched: bool = false;
+        if i + 4 <= n && str_equal(tb_sub(s, i, 4), hs("/sh_")) {
+            let j: i64 = i + 4;
+            let scan: bool = true;
+            while scan && j + 4 <= n {
+                if str_equal(tb_sub(s, j, 4), hs(".out")) {
+                    tb_push_str_bytes(&out, hs("/<OUT>"));
+                    i = j + 4;
+                    matched = true;
+                    scan = false;
+                } else if tb_byte(s, j) == 47 || tb_byte(s, j) == 10 {
+                    scan = false;
+                } else {
+                    j = j + 1;
+                };
+            }
+        };
+        if !matched {
+            out.push(tb_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn norm_sh_ids(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = tb_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let matched: bool = false;
+        if i + 15 <= n && str_equal(tb_sub(s, i, 3), hs("sh_")) {
+            let ok: bool = true;
+            let k: i64 = 0;
+            while k < 12 {
+                if !is_hex(tb_byte(s, i + 3 + k)) { ok = false; };
+                k = k + 1;
+            }
+            if ok {
+                tb_push_str_bytes(&out, hs("<ID>"));
+                i = i + 15;
+                matched = true;
+            };
+        };
+        if !matched {
+            out.push(tb_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn norm_pid(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = tb_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let matched: bool = false;
+        if i + 5 <= n && str_equal(tb_sub(s, i, 5), hs("PID: ")) {
+            let j: i64 = i + 5;
+            if j < n && tb_byte(s, j) >= 48 && tb_byte(s, j) <= 57 {
+                while j < n && tb_byte(s, j) >= 48 && tb_byte(s, j) <= 57 {
+                    j = j + 1;
+                }
+                tb_push_str_bytes(&out, hs("PID: <PID>"));
+                i = j;
+                matched = true;
+            };
+        };
+        if !matched {
+            out.push(tb_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn norm(s: Str) -> Str {
+    let a: Str = replace_all(s, tb_work(), hs("<W>"));
+    let b: Str = norm_sh_paths(a);
+    let c: Str = norm_sh_ids(b);
+    return norm_pid(c);
+}
+
+fn pline(parts: Vec<Str>) {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    str_println(out);
+}
+
+fn out_s(label: Str, s: Str) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(canon(norm(s)));
+    pline(parts);
+}
+
+fn out_raw(label: Str, s: Str) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(s);
+    pline(parts);
+}
+
+fn out_i(label: Str, v: i64) {
+    out_raw(label, tb_i64_str(v));
+}
+
+fn out_b(label: Str, v: bool) {
+    out_raw(label, tb_bool_str(v));
+}
+
+fn out_opt_s(label: Str, v: Option<Str>) {
+    match v {
+        Some(s) => { out_s(label, s); },
+        None => { out_raw(label, hs("-")); }
+    };
+}
+
+fn out_opt_i(label: Str, v: Option<i64>) {
+    match v {
+        Some(n) => { out_i(label, n); },
+        None => { out_raw(label, hs("-")); }
+    };
+}
+
+fn strs_canon(v: &Vec<Str>) -> Str {
+    let out: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, hs(";")); };
+        out = str_cat(out, canon(norm(v[i])));
+        i = i + 1;
+    }
+    return str_cat(out, hs("]"));
+}
+
+fn jsone_json(v: JsonE) -> Str {
+    return match v {
+        JsonE::Null => { hs("null") },
+        JsonE::Bool(b) => { tb_bool_str(b) },
+        JsonE::Number(raw) => { raw },
+        JsonE::Text(s) => { canon(norm(s)) },
+        JsonE::Arr(items) => { hs("[arr]") },
+        JsonE::Obj(fields) => { hs("[obj]") }
+    };
+}
+
+fn meta_canon(meta: &Vec<JsonEPair>) -> Str {
+    let out: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(meta) {
+        if i > 0 { out = str_cat(out, hs(";")); };
+        out = str_cat(out, meta[i].key);
+        out = str_cat(out, hs(":"));
+        out = str_cat(out, jsone_json(meta[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, hs("]"));
+}
+
+fn perm_req_line(prefix: Str, idx: i64, r: &TbPermRequest) {
+    let save_s: Str = hs("-");
+    match r.save {
+        Some(sv) => { save_s = strs_canon(&sv); },
+        None => {}
+    };
+    let meta_s: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(r.metadata) {
+        if i > 0 { meta_s = str_cat(meta_s, hs(";")); };
+        meta_s = str_cat(meta_s, r.metadata[i].k);
+        meta_s = str_cat(meta_s, hs("="));
+        meta_s = str_cat(meta_s, canon(norm(r.metadata[i].v)));
+        i = i + 1;
+    }
+    meta_s = str_cat(meta_s, hs("]"));
+    let parts: Vec<Str> = Vec::new();
+    parts.push(prefix);
+    parts.push(hs(" r"));
+    parts.push(tb_i64_str(idx));
+    parts.push(hs(" action="));
+    parts.push(r.action);
+    parts.push(hs(" res="));
+    parts.push(strs_canon(&r.resources));
+    parts.push(hs(" save="));
+    parts.push(save_s);
+    parts.push(hs(" meta="));
+    parts.push(meta_s);
+    pline(parts);
+}
+
+fn pr(label: Str, r: TbPermResult) {
+    if r.ok {
+        out_raw(dup(&label), tb_cat3(hs("ok n="), tb_i64_str(len(r.requests)), hs("")));
+        let i: i64 = 0;
+        while i < len(r.requests) {
+            perm_req_line(dup(&label), i, &r.requests[i]);
+            i = i + 1;
+        }
+    } else {
+        out_s(label, str_cat(hs("err "), r.error));
+    };
+}
+
+fn prf(label: Str, reqs: &Vec<TbPermRequest>) {
+    out_raw(dup(&label), tb_cat3(hs("n="), tb_i64_str(len(reqs)), hs("")));
+    let i: i64 = 0;
+    while i < len(reqs) {
+        perm_req_line(dup(&label), i, &reqs[i]);
+        i = i + 1;
+    }
+}
+
+fn wall_bucket(ms: i64) -> Str {
+    if ms < 400 { return hs("fast"); };
+    if ms < 2000 { return hs("mid"); };
+    return hs("slow");
+}
+
+fn ex(label: Str, host: &TbHost, result: TbExecResult, timeout_ms: i64, wait_flag: bool) {
+    let pre: Str = label;
+    if result.kind == 0 {
+        let o: TbOutput = result.output;
+        let status_s: Str = hs("completed");
+        if o.status == 1 { status_s = hs("running"); };
+        let exit_s: Str = hs("-");
+        match o.exit_code {
+            Some(c) => { exit_s = tb_i64_str(c); },
+            None => {}
+        };
+        let sig_s: Str = hs("-");
+        match o.signal {
+            Some(s) => { sig_s = s; },
+            None => {}
+        };
+        let fop_s: Str = hs("-");
+        match o.full_output_path {
+            Some(p) => { fop_s = canon(norm(p)); },
+            None => {}
+        };
+        let sid_s: Str = hs("-");
+        match o.shell_id {
+            Some(_) => { sid_s = hs("<ID>"); },
+            None => {}
+        };
+        let pid_s: Str = hs("-");
+        match o.pid {
+            Some(_) => { pid_s = hs("pos"); },
+            None => {}
+        };
+        let parts: Vec<Str> = Vec::new();
+        parts.push(dup(&pre));
+        parts.push(hs(" kind=ok status="));
+        parts.push(status_s);
+        parts.push(hs(" exit="));
+        parts.push(exit_s);
+        parts.push(hs(" sig="));
+        parts.push(sig_s);
+        parts.push(hs(" trunc="));
+        parts.push(tb_bool_str(o.truncated));
+        parts.push(hs(" fop="));
+        parts.push(fop_s);
+        parts.push(hs(" sid="));
+        parts.push(sid_s);
+        parts.push(hs(" pid="));
+        parts.push(pid_s);
+        parts.push(hs(" wall="));
+        parts.push(wall_bucket(host.wall_ms));
+        parts.push(hs(" timeout="));
+        parts.push(tb_bool_str(o.timeout));
+        pline(parts);
+        out_s(dup(&pre), str_cat(hs("out "), o.output));
+        let content: Vec<Str> = tb_to_model_content(&o, timeout_ms, wait_flag, None);
+        out_raw(dup(&pre), tb_cat3(hs("content n="), tb_i64_str(len(content)), hs("")));
+        let i: i64 = 0;
+        while i < len(content) {
+            let parts2: Vec<Str> = Vec::new();
+            parts2.push(dup(&pre));
+            parts2.push(hs(" c"));
+            parts2.push(tb_i64_str(i));
+            parts2.push(hs(" "));
+            parts2.push(canon(norm(content[i])));
+            pline(parts2);
+            i = i + 1;
+        }
+    } else if result.kind == 1 {
+        out_s(dup(&pre), str_cat(hs("kind=err err="), result.error));
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(dup(&pre));
+        parts.push(hs(" kind=raise raise="));
+        parts.push(result.raise_kind);
+        parts.push(hs(" fn="));
+        parts.push(canon(norm(result.raise_fn)));
+        parts.push(hs(" arg="));
+        parts.push(canon(norm(result.raise_arg)));
+        pline(parts);
+    };
+    out_raw(dup(&pre), tb_cat3(hs("auth n="), tb_i64_str(len(host.auth_log)), hs("")));
+    let a: i64 = 0;
+    while a < len(host.auth_log) {
+        perm_req_line(dup(&pre), a, &host.auth_log[a]);
+        a = a + 1;
+    }
+    out_raw(dup(&pre), tb_cat3(hs("reg n="), tb_i64_str(len(host.reg_log)), hs("")));
+    let g: i64 = 0;
+    while g < len(host.reg_log) {
+        let parts3: Vec<Str> = Vec::new();
+        parts3.push(dup(&pre));
+        parts3.push(hs(" g"));
+        parts3.push(tb_i64_str(g));
+        parts3.push(hs(" "));
+        parts3.push(canon(norm(host.reg_log[g])));
+        pline(parts3);
+        g = g + 1;
+    }
+    out_raw(dup(&pre), tb_cat3(hs("intr n="), tb_i64_str(len(host.interrupted_log)), hs("")));
+    let t: i64 = 0;
+    while t < len(host.interrupted_log) {
+        let parts4: Vec<Str> = Vec::new();
+        parts4.push(dup(&pre));
+        parts4.push(hs(" i"));
+        parts4.push(tb_i64_str(t));
+        parts4.push(hs(" "));
+        parts4.push(host.interrupted_log[t].k);
+        parts4.push(hs("="));
+        parts4.push(canon(norm(host.interrupted_log[t].v)));
+        pline(parts4);
+        t = t + 1;
+    }
+    let files: i64 = 0;
+    if host.file_created && !host.file_removed && !host.file_missing {
+        files = 1;
+    };
+    out_raw(pre, tb_cat3(hs("files="), tb_i64_str(files), hs("")));
+}
+
+fn poll_line(label: Str, host: &TbHost, r: TbPollResult, now_ms: i64) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" settled="));
+    parts.push(tb_bool_str(r.settled));
+    parts.push(hs(" status="));
+    if r.settled { parts.push(hs("completed")); } else { parts.push(hs("-")); };
+    parts.push(hs(" pollwall="));
+    parts.push(wall_bucket(now_ms));
+    parts.push(hs(" meta="));
+    parts.push(meta_canon(&host.job.notice_metadata));
+    parts.push(hs(" text="));
+    parts.push(canon(norm(r.text)));
+    pline(parts);
+}
+
+// ---- host builders ----
+
+fn bytes_of(list: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rep_str(s: Str, n: i64) -> Str {
+    let out: Str = str_empty();
+    let chunk: Str = s;
+    let m: i64 = n;
+    while m > 0 {
+        if m % 2 == 1 {
+            out = str_cat(out, chunk);
+        };
+        m = m / 2;
+        if m > 0 {
+            chunk = str_cat(chunk, chunk);
+        };
+    }
+    return out;
+}
+
+fn cat_bytes(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn mk_passwd() -> Vec<TbPair> {
+    let out: Vec<TbPair> = Vec::new();
+    let spec: Str = hs("");
+    match sys_getenv_opt(hs("TB_PASSWD")) {
+        Some(v) => { spec = v; },
+        None => {}
+    };
+    if spec.len == 0 {
+        out.push(TbPair { k: hs("root"), v: hs("/root") });
+        return out;
+    };
+    let entries: Vec<Str> = tb_split_char(spec, 59);
+    let i: i64 = 0;
+    while i < len(entries) {
+        let eq: i64 = tb_index_of(entries[i], 61);
+        if eq > 0 {
+            out.push(TbPair {
+                k: tb_sub(entries[i], 0, eq),
+                v: tb_sub(entries[i], eq + 1, tb_len(entries[i]) - eq - 1),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fs_entry(entries: Vec<FaFsEntry>, path: Str, kind: i64) -> Vec<FaFsEntry> {
+    entries.push(FaFsEntry { path: path, kind: kind, target: str_empty(), has_real: true, real: path });
+    return entries;
+}
+
+fn mk_fs() -> FaFsFacts {
+    let w: Str = tb_work();
+    let entries: Vec<FaFsEntry> = Vec::new();
+    let comps: Vec<Str> = tb_split_char(w, 47);
+    let acc: Str = str_empty();
+    entries = fs_entry(entries, hs("/"), 2);
+    let i: i64 = 0;
+    while i < len(comps) {
+        if comps[i].len > 0 {
+            acc = tb_cat3(acc, hs("/"), comps[i]);
+            entries = fs_entry(entries, acc, 2);
+        };
+        i = i + 1;
+    }
+    entries = fs_entry(entries, tb_w("/proj"), 2);
+    entries = fs_entry(entries, tb_w("/proj/.git"), 2);
+    entries = fs_entry(entries, tb_w("/proj/sub"), 2);
+    entries = fs_entry(entries, tb_w("/proj/file.txt"), 1);
+    entries = fs_entry(entries, tb_w("/outside"), 2);
+    entries = fs_entry(entries, tb_w("/home"), 2);
+    entries = fs_entry(entries, tb_w("/tmp"), 2);
+    entries.push(FaFsEntry { path: tb_w("/proj/link"), kind: 3, target: tb_w("/outside"), has_real: true, real: tb_w("/outside") });
+    entries.push(FaFsEntry { path: tb_w("/proj/linkin"), kind: 3, target: tb_w("/proj/sub"), has_real: true, real: tb_w("/proj/sub") });
+    entries.push(FaFsEntry { path: tb_w("/proj/linkdangle"), kind: 3, target: tb_w("/nonexistent"), has_real: false, real: str_empty() });
+    let git_spec: Str = hs("");
+    match sys_getenv_opt(hs("TB_GIT_ANCESTORS")) {
+        Some(v) => { git_spec = v; },
+        None => {}
+    };
+    if git_spec.len > 0 {
+        let dirs: Vec<Str> = tb_split_char(git_spec, 58);
+        let j: i64 = 0;
+        while j < len(dirs) {
+            if dirs[j].len > 0 {
+                entries = fs_entry(entries, str_cat(dirs[j], hs("/.git")), 2);
+            };
+            j = j + 1;
+        }
+    };
+    return FaFsFacts { entries: entries };
+}
+
+fn mk_ss_facts() -> SsFacts {
+    let execs: Vec<Str> = Vec::new();
+    execs.push(hs("/bin/sh"));
+    execs.push(hs("/bin/bash"));
+    execs.push(hs("/usr/bin/bash"));
+    execs.push(hs("/usr/bin/dash"));
+    let files: Vec<SsFile> = Vec::new();
+    files.push(SsFile { path: hs("/bin/sh"), size: 100 });
+    files.push(SsFile { path: hs("/bin/bash"), size: 100 });
+    files.push(SsFile { path: hs("/usr/bin/bash"), size: 100 });
+    files.push(SsFile { path: hs("/usr/bin/dash"), size: 100 });
+    let realpaths: Vec<SsPair> = Vec::new();
+    realpaths.push(SsPair { path: hs("/bin/sh"), resolved: hs("/usr/bin/dash") });
+    realpaths.push(SsPair { path: hs("/bin/bash"), resolved: hs("/usr/bin/bash") });
+    return SsFacts {
+        path_env: Some(hs("/usr/bin:/bin")),
+        path_alt_env: None,
+        comspec_env: None,
+        shell_env: Some(hs("/bin/sh")),
+        etc_shells_text: hs(""),
+        execs: execs,
+        files: files,
+        realpaths: realpaths,
+    };
+}
+
+fn env_pairs_of(entries: &Vec<Str>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let eq: i64 = tb_index_of(entries[i], 61);
+        if eq >= 0 {
+            out.push(EnvPair {
+                key: tb_sub(entries[i], 0, eq),
+                value: tb_sub(entries[i], eq + 1, tb_len(entries[i]) - eq - 1),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn default_base_env() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_cat(hs("HOME="), tb_w("/home")));
+    v.push(hs("PATH=/usr/bin:/bin"));
+    v.push(str_cat(hs("TMPDIR="), tb_w("/tmp")));
+    return v;
+}
+
+fn mk_host() -> TbHost {
+    let base_env: Vec<Str> = default_base_env();
+    return TbHost {
+        home: Some(tb_w("/home")),
+        passwd: mk_passwd(),
+        fs: mk_fs(),
+        os_type: hs("Unix"),
+        platform: 0,
+        ss_facts: mk_ss_facts(),
+        base_env: base_env,
+        env_pairs: env_pairs_of(&base_env),
+        gp_cwd: tb_work(),
+        gp_passwd_home: hs("/nonexistent"),
+        auth_script: Vec::new(),
+        auth_idx: 0,
+        auth_log: Vec::new(),
+        cancel_true_from: -1,
+        cancel_calls: 0,
+        spawn_kind: 0,
+        spawn_pid: 4242,
+        spawn_report: str_empty(),
+        wait_kind: 0,
+        wait_exit: Some(0),
+        wait_signal_code: None,
+        reap_exit: None,
+        reap_signal_code: None,
+        reap_grace_killed: false,
+        file_content: str_empty(),
+        file_missing: false,
+        wall_ms: 5,
+        output_path: tb_w("/tmp/sh_000000.out"),
+        shell_counter: 0,
+        reg_log: Vec::new(),
+        interrupted_log: Vec::new(),
+        file_created: false,
+        file_removed: false,
+        kill_log: Vec::new(),
+        job: TbBgJob {
+            active: false,
+            shell_id: str_empty(),
+            pid: 0,
+            command: str_empty(),
+            output_path: str_empty(),
+            has_deadline: false,
+            deadline_ms: 0,
+            timed_out: false,
+            timeout_ms: 0,
+            has_max_lines: false,
+            max_lines: 0,
+            has_max_bytes: false,
+            max_bytes: 0,
+            notice_metadata: Vec::new(),
+            done: false,
+            grace_pending: false,
+        },
+    };
+}
+
+fn mk_params(cwd: Str) -> TbExecParams {
+    return TbExecParams {
+        cwd: cwd,
+        session_id: Some(hs("sess-main")),
+        extra_env: Vec::new(),
+        shell: Some(hs("/bin/sh")),
+        has_shell_deny: false,
+        persistent: false,
+        subagent_join: false,
+        automation: false,
+        codemode: false,
+        codemode_timeout: false,
+        wait_flag: false,
+        has_max_lines: false,
+        max_lines: 0,
+        has_max_bytes: false,
+        max_bytes: 0,
+    };
+}
+
+fn mk_input(command: Str) -> TbInput {
+    return TbInput { command: command, workdir: None, timeout: None, background: None };
+}
+
+fn proj() -> Str {
+    return tb_w("/proj");
+}
+
+// ---- C0 constants and descriptions ----
+
+fn c0() {
+    let host: TbHost = mk_host();
+    out_s(hs("C0 name"), tb_name());
+    out_s(hs("C0 id"), tb_id());
+    out_i(hs("C0 default_timeout_ms"), tb_default_timeout_ms());
+    out_i(hs("C0 max_timeout_ms"), tb_max_timeout_ms());
+    out_i(hs("C0 codemode_timeout_ms"), tb_codemode_timeout_ms());
+    out_i(hs("C0 codemode_max_timeout_ms"), tb_codemode_max_timeout_ms());
+    out_i(hs("C0 max_lines"), tb_max_lines());
+    out_i(hs("C0 max_bytes"), tb_max_bytes());
+    out_s(hs("C0 persistent_marker"), tb_persistent_marker());
+    out_s(hs("C0 persistent_cleanup"), tb_persistent_cleanup());
+    out_s(hs("C0 persistent_automation_error"), tb_persistent_automation_error());
+    out_s(hs("C0 os_name"), tb_os_name(&host));
+    out_s(hs("C0 desc_none"), tb_description(&host, None, false));
+    out_s(hs("C0 desc_shell"), tb_description(&host, Some(hs("/bin/bash")), false));
+    out_s(hs("C0 desc_persistent"), tb_description(&host, Some(hs("zsh")), true));
+    out_s(hs("C0 cm_desc"), tb_codemode_description(&host, None, false, false));
+    out_s(hs("C0 cm_desc_timeout"), tb_codemode_description(&host, Some(hs("/bin/sh")), true, false));
+    out_s(hs("C0 cm_desc_persistent"), tb_codemode_description(&host, None, true, true));
+    out_s(hs("C0 bg_param"), tb_background_parameter(false));
+    out_s(hs("C0 bg_param_wait"), tb_background_parameter(true));
+    out_s(hs("C0 bg_instr"), tb_background_instruction(false));
+    out_s(hs("C0 bg_instr_wait"), tb_background_instruction(true));
+    out_s(hs("C0 bg_instr_text"), tb_background_instruction_text());
+}
+
+// ---- C1 paths ----
+
+fn c1_one(label: Str, path: Str) {
+    let host: TbHost = mk_host();
+    out_s(label, tb_normalize(path));
+}
+
+fn c1_resolve(label: Str, path: Str) {
+    let host: TbHost = mk_host();
+    out_s(label, tb_resolve(&host, proj(), path));
+}
+
+fn c1_resolve_nohome(label: Str, path: Str) {
+    let host: TbHost = mk_host();
+    host.home = None;
+    out_s(label, tb_resolve(&host, proj(), path));
+}
+
+fn c1() {
+    c1_one(hs("C1 norm_abs"), hs("/a//b/./c/../d"));
+    c1_one(hs("C1 norm_rel_up"), hs("a/../../b"));
+    c1_one(hs("C1 norm_empty"), hs(""));
+    c1_one(hs("C1 norm_dot"), hs("."));
+    c1_one(hs("C1 norm_dotdot"), hs(".."));
+    c1_one(hs("C1 norm_root"), hs("/"));
+    c1_one(hs("C1 norm_trail"), hs("a/b/"));
+    c1_one(hs("C1 norm_double"), hs("//double//x"));
+    c1_one(hs("C1 norm_mid"), hs("/a/b/../../c"));
+    c1_one(hs("C1 norm_rel"), hs("x/y/./z"));
+    c1_resolve(hs("C1 res_tilde"), hs("~"));
+    c1_resolve(hs("C1 res_tilde_slash"), hs("~/"));
+    c1_resolve(hs("C1 res_tilde_x"), hs("~/x"));
+    c1_resolve(hs("C1 res_tildeuser"), hs("~x"));
+    c1_resolve(hs("C1 res_tilde_dslash"), hs("~//x"));
+    c1_resolve(hs("C1 res_local_abs"), hs("local:/a/b"));
+    c1_resolve(hs("C1 res_local_rel"), hs("local:rel"));
+    c1_resolve(hs("C1 res_local_empty"), hs("local:"));
+    c1_resolve(hs("C1 res_localx"), hs("localx:/a"));
+    c1_resolve(hs("C1 res_abs"), hs("/etc/passwd"));
+    c1_resolve(hs("C1 res_rel"), hs("sub/dir"));
+    c1_resolve(hs("C1 res_up"), hs("../outside"));
+    c1_resolve(hs("C1 res_tilde_up"), hs("~/../etc"));
+    c1_resolve_nohome(hs("C1 res_nh_tilde"), hs("~"));
+    c1_resolve_nohome(hs("C1 res_nh_tilde_x"), hs("~/x"));
+    c1_resolve_nohome(hs("C1 res_nh_tilde_slash"), hs("~/"));
+    c1_resolve_nohome(hs("C1 res_nh_local"), hs("local:/a"));
+    let host: TbHost = mk_host();
+    out_b(hs("C1 contains_eq"), tb_contains(proj(), proj()));
+    out_b(hs("C1 contains_child"), tb_contains(proj(), tb_w("/proj/sub")));
+    out_b(hs("C1 contains_sibling"), tb_contains(proj(), tb_w("/projx")));
+    out_b(hs("C1 contains_parent"), tb_contains(proj(), tb_work()));
+    out_b(hs("C1 contains_root"), tb_contains(hs("/"), hs("/etc")));
+    out_b(hs("C1 contains_root2"), tb_contains(hs("/"), hs("/")));
+    out_s(hs("C1 dirname_root"), tb_dirname(hs("/")));
+    out_s(hs("C1 dirname_a"), tb_dirname(hs("/a")));
+    out_s(hs("C1 dirname_ab"), tb_dirname(hs("a/b")));
+    out_s(hs("C1 dirname_plain"), tb_dirname(hs("a")));
+    out_s(hs("C1 dirname_empty"), tb_dirname(hs("")));
+    out_s(hs("C1 dirname_trail"), tb_dirname(hs("/a/")));
+    out_b(hs("C1 isabs_yes"), tb_is_absolute(hs("/x")));
+    out_b(hs("C1 isabs_no"), tb_is_absolute(hs("x")));
+    out_b(hs("C1 isabs_empty"), tb_is_absolute(hs("")));
+    out_s(hs("C1 resolve_target_sub"), tb_resolve_target(&host, proj(), tb_w("/proj/sub")).resource);
+    let t_out: FaTarget = tb_resolve_target(&host, proj(), tb_w("/outside"));
+    out_b(hs("C1 target_out_ext"), t_out.has_external);
+    out_s(hs("C1 target_out_res"), t_out.external_directory.resource);
+    out_s(hs("C1 target_out_save"), t_out.external_directory.save);
+    out_b(hs("C1 target_out_hassave"), t_out.external_directory.has_save);
+}
+
+// ---- C2 split_commands / save_pattern ----
+
+fn c2_one(label: Str, command: Str) {
+    let parts: Vec<Str> = tb_split_commands(command);
+    out_raw(label, strs_canon(&parts));
+}
+
+fn c2() {
+    c2_one(hs("C2 plain"), hs("ls -la"));
+    c2_one(hs("C2 and"), hs("ls && echo hi"));
+    c2_one(hs("C2 or"), hs("ls || echo hi"));
+    c2_one(hs("C2 pipe"), hs("ls | grep x"));
+    c2_one(hs("C2 semi"), hs("a;b"));
+    c2_one(hs("C2 newline"), hs("a\nb"));
+    c2_one(hs("C2 squote"), hs("echo 'x;y'"));
+    c2_one(hs("C2 dquote"), hs("echo \"a|b\""));
+    c2_one(hs("C2 empty"), hs(""));
+    c2_one(hs("C2 semis"), hs(";;"));
+    c2_one(hs("C2 amp3"), hs("a &&& b"));
+    c2_one(hs("C2 pipe2"), hs("a | | b"));
+    c2_one(hs("C2 amp1"), hs("a & b"));
+    c2_one(hs("C2 unterminated"), hs("echo 'abc"));
+    c2_one(hs("C2 mixed"), hs("ls; echo x && pwd | wc -l"));
+    c2_one(hs("C2 spaces"), hs("   ls   "));
+    c2_one(hs("C2 quote_and"), hs("echo \"a && b\" ; ls"));
+    out_s(hs("C2 save_plain"), tb_save_pattern(hs("ls -la")));
+    out_s(hs("C2 save_one"), tb_save_pattern(hs("ls")));
+    out_s(hs("C2 save_empty"), tb_save_pattern(hs("")));
+    out_s(hs("C2 save_lead"), tb_save_pattern(hs(" git status")));
+}
+
+// ---- C3 shell name / args / select ----
+
+fn c3_name(label: Str, path: Str) {
+    let host: TbHost = mk_host();
+    out_s(label, tb_shell_name(&host, path));
+}
+
+fn c3_args(label: Str, shell: Str) {
+    let host: TbHost = mk_host();
+    let args: Vec<Str> = tb_shell_args(&host, shell, hs("echo hi"));
+    out_raw(label, strs_canon(&args));
+}
+
+fn c3() {
+    c3_name(hs("C3 name_bash"), hs("/bin/bash"));
+    c3_name(hs("C3 name_plain"), hs("bash"));
+    c3_name(hs("C3 name_fish_upper"), hs("/usr/bin/FISH"));
+    c3_name(hs("C3 name_pwsh"), hs("pwsh"));
+    c3_name(hs("C3 name_exe"), hs("/opt/pwsh.exe"));
+    c3_name(hs("C3 name_win"), hs("C:\\tools\\pwsh.exe"));
+    c3_name(hs("C3 name_trail"), hs("/a/b/"));
+    c3_name(hs("C3 name_empty"), hs(""));
+    c3_name(hs("C3 name_custom"), hs("custom-shell"));
+    c3_name(hs("C3 name_dash"), hs("/usr/bin/dash"));
+    c3_args(hs("C3 args_bash"), hs("/bin/bash"));
+    c3_args(hs("C3 args_zsh"), hs("/bin/zsh"));
+    c3_args(hs("C3 args_sh"), hs("/bin/sh"));
+    c3_args(hs("C3 args_pwsh"), hs("pwsh"));
+    c3_args(hs("C3 args_cmd"), hs("cmd"));
+    c3_args(hs("C3 args_fish"), hs("/usr/bin/fish"));
+    c3_args(hs("C3 args_dash"), hs("/usr/bin/dash"));
+    let h1: TbHost = mk_host();
+    out_s(hs("C3 select_sh"), tb_select_shell(&h1));
+    let h2: TbHost = mk_host();
+    h2.ss_facts.shell_env = Some(hs("/bin/fish"));
+    h2.ss_facts.execs.push(hs("/bin/fish"));
+    h2.ss_facts.files.push(SsFile { path: hs("/bin/fish"), size: 100 });
+    out_s(hs("C3 select_fish_deny"), tb_select_shell(&h2));
+    let h3: TbHost = mk_host();
+    h3.ss_facts.shell_env = None;
+    out_s(hs("C3 select_unset"), tb_select_shell(&h3));
+    let h4: TbHost = mk_host();
+    h4.ss_facts.shell_env = Some(hs("customsh"));
+    h4.ss_facts.path_env = Some(hs("/opt/bin:/usr/bin"));
+    h4.ss_facts.execs.push(hs("/opt/bin/customsh"));
+    out_s(hs("C3 select_custom"), tb_select_shell(&h4));
+    let h5: TbHost = mk_host();
+    h5.ss_facts.shell_env = Some(hs("/nonexistent/sh"));
+    out_s(hs("C3 select_missing"), tb_select_shell(&h5));
+    let h6: TbHost = mk_host();
+    h6.ss_facts.shell_env = Some(hs("/bin/nu"));
+    h6.ss_facts.execs.push(hs("/bin/nu"));
+    h6.ss_facts.files.push(SsFile { path: hs("/bin/nu"), size: 100 });
+    out_s(hs("C3 select_nu_deny"), tb_select_shell(&h6));
+    let h7: TbHost = mk_host();
+    h7.ss_facts.shell_env = Some(hs(""));
+    out_s(hs("C3 select_empty"), tb_select_shell(&h7));
+    let h8: TbHost = mk_host();
+    h8.ss_facts.shell_env = Some(hs("/bin/bash"));
+    out_s(hs("C3 select_bash"), tb_select_shell(&h8));
+    let h9: TbHost = mk_host();
+    h9.ss_facts.shell_env = None;
+    h9.ss_facts.path_env = Some(hs("/nonexistent-bin"));
+    out_s(hs("C3 select_fallback_sh"), tb_select_shell(&h9));
+}
+
+// ---- C4 environment ----
+
+fn env_case(label: Str, entries: Vec<Str>, session_id: Option<Str>, extra: Vec<TbPair>) {
+    let host: TbHost = mk_host();
+    host.base_env = entries;
+    host.env_pairs = env_pairs_of(&host.base_env);
+    out_opt_s(dup(&label), tb_installed_rg(&host));
+    let env: Vec<Str> = tb_shell_environment(&host, session_id, &extra);
+    out_raw(label, tb_cat3(hs("n="), tb_i64_str(len(env)), hs("")));
+    let i: i64 = 0;
+    while i < len(env) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(dup(&label));
+        parts.push(hs(" e"));
+        parts.push(tb_i64_str(i));
+        parts.push(hs(" "));
+        parts.push(canon(norm(env[i])));
+        pline(parts);
+        i = i + 1;
+    }
+}
+
+fn ev1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs(a));
+    return v;
+}
+
+fn c4() {
+    let e1: Vec<Str> = Vec::new();
+    e1.push(hs("PATH=/usr/bin:/bin"));
+    e1.push(str_cat(hs("HOME="), tb_w("/home")));
+    e1.push(hs("FOO=bar"));
+    env_case(hs("C4 E1"), e1, None, Vec::new());
+    let e2: Vec<Str> = Vec::new();
+    e2.push(hs("PATH=/usr/bin:/bin"));
+    e2.push(str_cat(hs("HOME="), tb_w("/home")));
+    let extra2: Vec<TbPair> = Vec::new();
+    extra2.push(TbPair { k: hs("TERM"), v: hs("custom") });
+    extra2.push(TbPair { k: hs("NEWKEY"), v: hs("v") });
+    env_case(hs("C4 E2"), e2, Some(hs("sess-42")), extra2);
+    let e3: Vec<Str> = Vec::new();
+    e3.push(hs("AI_AGENT=preset"));
+    e3.push(hs("PATH=/usr/bin:/bin"));
+    e3.push(str_cat(hs("HOME="), tb_w("/home")));
+    env_case(hs("C4 E3"), e3, None, Vec::new());
+    let e4: Vec<Str> = Vec::new();
+    e4.push(hs("A=1"));
+    e4.push(hs("NOEQUALS"));
+    e4.push(hs("A=2"));
+    e4.push(hs("B=3"));
+    e4.push(str_cat(hs("HOME="), tb_w("/home")));
+    e4.push(hs("PATH=/usr/bin:/bin"));
+    env_case(hs("C4 E4"), e4, None, Vec::new());
+    let e5: Vec<Str> = Vec::new();
+    e5.push(hs("Path=/x/y"));
+    e5.push(str_cat(hs("HOME="), tb_w("/home")));
+    e5.push(str_cat(hs("OPENCODE_RIPGREP_PATH="), tb_w("/fakerg")));
+    env_case(hs("C4 E5"), e5, None, Vec::new());
+    let e6: Vec<Str> = Vec::new();
+    e6.push(str_cat(hs("PATH="), tb_w("/emptybin")));
+    e6.push(str_cat(hs("HOME="), tb_w("/home6")));
+    env_case(hs("C4 E6"), e6, None, Vec::new());
+    let e7: Vec<Str> = Vec::new();
+    e7.push(str_cat(hs("PATH="), tb_w("/emptybin")));
+    e7.push(str_cat(hs("HOME="), tb_w("/home7")));
+    env_case(hs("C4 E7"), e7, None, Vec::new());
+    let e8: Vec<Str> = Vec::new();
+    e8.push(str_cat(hs("PATH="), tb_w("/emptybin")));
+    e8.push(str_cat(hs("HOME="), tb_w("/home8")));
+    e8.push(hs("OPENCODE_RIPGREP_PATH="));
+    env_case(hs("C4 E8"), e8, None, Vec::new());
+    let e9: Vec<Str> = Vec::new();
+    e9.push(hs("PATH="));
+    e9.push(str_cat(hs("HOME="), tb_w("/home")));
+    e9.push(str_cat(hs("OPENCODE_RIPGREP_PATH="), tb_w("/fakerg")));
+    env_case(hs("C4 E9"), e9, None, Vec::new());
+    let e10: Vec<Str> = Vec::new();
+    e10.push(str_cat(hs("PATH="), tb_w("/pathbin")));
+    e10.push(str_cat(hs("HOME="), tb_w("/home")));
+    e10.push(str_cat(hs("OPENCODE_RIPGREP_PATH="), tb_w("/fakerg")));
+    env_case(hs("C4 E10"), e10, None, Vec::new());
+    let e11: Vec<Str> = Vec::new();
+    e11.push(str_cat(hs("HOME="), tb_w("/home")));
+    env_case(hs("C4 E11"), e11, None, Vec::new());
+    let e12: Vec<Str> = Vec::new();
+    e12.push(hs("PATH=/usr/bin:/bin"));
+    e12.push(str_cat(hs("HOME="), tb_w("/home")));
+    e12.push(hs("OPENCODE_SESSION_ID=old"));
+    env_case(hs("C4 E12a"), e12, Some(hs("new")), Vec::new());
+    let e12b: Vec<Str> = Vec::new();
+    e12b.push(hs("PATH=/usr/bin:/bin"));
+    e12b.push(str_cat(hs("HOME="), tb_w("/home")));
+    e12b.push(hs("OPENCODE_SESSION_ID=old"));
+    env_case(hs("C4 E12b"), e12b, None, Vec::new());
+    let e13: Vec<Str> = Vec::new();
+    e13.push(str_cat(hs("PATH="), tb_w("/emptybin")));
+    e13.push(str_cat(hs("HOME="), tb_w("/home")));
+    e13.push(hs("OPENCODE_RIPGREP_PATH=/nonexistent/rg"));
+    env_case(hs("C4 E13"), e13, None, Vec::new());
+}
+
+// ---- C5 utf8_lossy ----
+
+fn c5_one(label: Str, bytes: Vec<i64>) {
+    out_s(label, tb_utf8_lossy(bytes_of(bytes)));
+}
+
+fn blist1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn c5() {
+    c5_one(hs("C5 ascii"), blist1(97));
+    let v2: Vec<i64> = Vec::new();
+    v2.push(195); v2.push(169);
+    c5_one(hs("C5 valid2"), v2);
+    let v3: Vec<i64> = Vec::new();
+    v3.push(226); v3.push(130); v3.push(172);
+    c5_one(hs("C5 valid3"), v3);
+    let v4: Vec<i64> = Vec::new();
+    v4.push(240); v4.push(159); v4.push(152); v4.push(128);
+    c5_one(hs("C5 valid4"), v4);
+    c5_one(hs("C5 stray"), blist1(128));
+    let v6: Vec<i64> = Vec::new();
+    v6.push(192); v6.push(128);
+    c5_one(hs("C5 overlong_c0"), v6);
+    c5_one(hs("C5 trunc_c2"), blist1(194));
+    let v8: Vec<i64> = Vec::new();
+    v8.push(226); v8.push(130);
+    c5_one(hs("C5 trunc_e2"), v8);
+    let v9: Vec<i64> = Vec::new();
+    v9.push(226); v9.push(40);
+    c5_one(hs("C5 bad_cont"), v9);
+    let v10: Vec<i64> = Vec::new();
+    v10.push(237); v10.push(160); v10.push(128);
+    c5_one(hs("C5 surrogate"), v10);
+    let v11: Vec<i64> = Vec::new();
+    v11.push(244); v11.push(144); v11.push(128); v11.push(128);
+    c5_one(hs("C5 too_big"), v11);
+    let v12: Vec<i64> = Vec::new();
+    v12.push(97); v12.push(255); v12.push(98);
+    c5_one(hs("C5 mixed_ff"), v12);
+    let v13: Vec<i64> = Vec::new();
+    v13.push(224); v13.push(128); v13.push(128);
+    c5_one(hs("C5 e0_low"), v13);
+    let v14: Vec<i64> = Vec::new();
+    v14.push(240); v14.push(159); v14.push(152);
+    c5_one(hs("C5 trunc_f0"), v14);
+    let v15: Vec<i64> = Vec::new();
+    v15.push(194); v15.push(65);
+    c5_one(hs("C5 c2_ascii"), v15);
+    let v16: Vec<i64> = Vec::new();
+    v16.push(245); v16.push(128); v16.push(128); v16.push(128);
+    c5_one(hs("C5 f5"), v16);
+    let v17: Vec<i64> = Vec::new();
+    v17.push(237); v17.push(159); v17.push(191);
+    c5_one(hs("C5 ed_max"), v17);
+    let v18: Vec<i64> = Vec::new();
+    v18.push(244); v18.push(143); v18.push(191); v18.push(191);
+    c5_one(hs("C5 f4_max"), v18);
+    let v19: Vec<i64> = Vec::new();
+    v19.push(128); v19.push(128); v19.push(128);
+    c5_one(hs("C5 strays3"), v19);
+    let v20: Vec<i64> = Vec::new();
+    v20.push(226); v20.push(130); v20.push(65);
+    c5_one(hs("C5 e2_bad3"), v20);
+}
+
+// ---- C6 format_size / line_count ----
+
+fn c6() {
+    out_s(hs("C6 size_0"), tb_format_size(0));
+    out_s(hs("C6 size_1"), tb_format_size(1));
+    out_s(hs("C6 size_2"), tb_format_size(2));
+    out_s(hs("C6 size_100"), tb_format_size(100));
+    out_s(hs("C6 size_1023"), tb_format_size(1023));
+    out_s(hs("C6 size_1024"), tb_format_size(1024));
+    out_s(hs("C6 size_1025"), tb_format_size(1025));
+    out_s(hs("C6 size_1536"), tb_format_size(1536));
+    out_s(hs("C6 size_2560"), tb_format_size(2560));
+    out_s(hs("C6 size_512k"), tb_format_size(524288));
+    out_s(hs("C6 size_kb_edge1"), tb_format_size(1048063));
+    out_s(hs("C6 size_kb_edge2"), tb_format_size(1048575));
+    out_s(hs("C6 size_1mb_exact"), tb_format_size(1048576));
+    out_s(hs("C6 size_mb_over"), tb_format_size(1048577));
+    out_s(hs("C6 size_1_25mb"), tb_format_size(1310720));
+    out_s(hs("C6 size_1_5mb"), tb_format_size(1572864));
+    out_s(hs("C6 size_2_25mb"), tb_format_size(2359296));
+    out_s(hs("C6 size_1024mb"), tb_format_size(1073741824));
+    out_s(hs("C6 size_neg"), tb_format_size(-5));
+    out_i(hs("C6 lines_empty"), tb_line_count(hs("")));
+    out_i(hs("C6 lines_a"), tb_line_count(hs("a")));
+    out_i(hs("C6 lines_a_nl"), tb_line_count(hs("a\n")));
+    out_i(hs("C6 lines_ab"), tb_line_count(hs("a\nb")));
+    out_i(hs("C6 lines_nl"), tb_line_count(hs("\n")));
+    out_i(hs("C6 lines_nl2"), tb_line_count(hs("\n\n")));
+    out_i(hs("C6 lines_a_nl2"), tb_line_count(hs("a\n\n")));
+    out_i(hs("C6 nl_count"), tb_count_newlines(hs("a\nb\nc")));
+}
+
+// ---- C7 split_character ----
+
+fn c7_one(label: Str, bytes: Str, cut: i64, running: bool) {
+    let r: TbSplit = tb_split_character(bytes, cut, running);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" found="));
+    parts.push(tb_bool_str(r.found));
+    parts.push(hs(" start="));
+    parts.push(tb_i64_str(r.start));
+    parts.push(hs(" has_end="));
+    parts.push(tb_bool_str(r.has_end));
+    parts.push(hs(" finish="));
+    parts.push(tb_i64_str(r.finish));
+    pline(parts);
+}
+
+fn c7() {
+    let b1: Vec<i64> = Vec::new();
+    b1.push(97); b1.push(98); b1.push(195); b1.push(169); b1.push(99); b1.push(100);
+    let s1: Str = bytes_of(b1);
+    c7_one(hs("C7 e_cut3"), s1, 3, false);
+    c7_one(hs("C7 e_cut4"), s1, 4, false);
+    c7_one(hs("C7 e_cut2"), s1, 2, false);
+    c7_one(hs("C7 e_cut0"), s1, 0, false);
+    c7_one(hs("C7 e_cut6"), s1, 6, false);
+    c7_one(hs("C7 e_cut5"), s1, 5, false);
+    let b2: Vec<i64> = Vec::new();
+    b2.push(97); b2.push(98); b2.push(226); b2.push(130);
+    let s2: Str = bytes_of(b2);
+    c7_one(hs("C7 trunc_run"), s2, 4, true);
+    c7_one(hs("C7 trunc_norun"), s2, 4, false);
+    let b3: Vec<i64> = Vec::new();
+    b3.push(97); b3.push(98); b3.push(195); b3.push(40);
+    c7_one(hs("C7 invalid_slice"), bytes_of(b3), 3, false);
+    let b4: Vec<i64> = Vec::new();
+    b4.push(97); b4.push(240); b4.push(159); b4.push(152); b4.push(128); b4.push(98);
+    let s4: Str = bytes_of(b4);
+    c7_one(hs("C7 emoji_cut3"), s4, 3, false);
+    c7_one(hs("C7 emoji_cut5"), s4, 5, false);
+    c7_one(hs("C7 emoji_cut2"), s4, 2, false);
+    let b5: Vec<i64> = Vec::new();
+    b5.push(128); b5.push(128); b5.push(128); b5.push(128); b5.push(128); b5.push(120);
+    c7_one(hs("C7 cont_run"), bytes_of(b5), 5, false);
+    let b6: Vec<i64> = Vec::new();
+    b6.push(97); b6.push(98); b6.push(226); b6.push(130); b6.push(172);
+    c7_one(hs("C7 euro_cut3"), bytes_of(b6), 3, false);
+    c7_one(hs("C7 euro_cut4"), bytes_of(b6), 4, false);
+    let b7: Vec<i64> = Vec::new();
+    b7.push(97); b7.push(226); b7.push(40);
+    c7_one(hs("C7 trunc_invalid_run"), bytes_of(b7), 3, true);
+}
+
+// ---- C8 truncate_output ----
+
+fn c8_one(label: Str, has_ml: bool, ml: i64, has_mb: bool, mb: i64, text: Str) {
+    let r: TbTrunc = tb_truncate_output(has_ml, ml, has_mb, mb, hs("/tmp/sh_x.out"), text);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" trunc="));
+    parts.push(tb_bool_str(r.truncated));
+    parts.push(hs(" text="));
+    parts.push(canon(norm(r.text)));
+    pline(parts);
+}
+
+fn lines_text(n: i64, line: Str) -> Str {
+    return rep_str(line, n);
+}
+
+fn c8() {
+    c8_one(hs("C8 hello"), false, 0, false, 0, hs("hello"));
+    c8_one(hs("C8 empty"), false, 0, false, 0, hs(""));
+    c8_one(hs("C8 exact_bytes"), false, 0, false, 0, rep_str(hs("a"), 51200));
+    c8_one(hs("C8 over_bytes"), false, 0, false, 0, rep_str(hs("a"), 51201));
+    c8_one(hs("C8 exact_lines"), false, 0, false, 0, lines_text(2000, hs("x\n")));
+    c8_one(hs("C8 over_lines"), false, 0, false, 0, lines_text(2001, hs("x\n")));
+    c8_one(hs("C8 small_lines"), true, 4, true, 20, hs("l1\nl2\nl3\nl4\nl5\nl6\n"));
+    c8_one(hs("C8 crlf"), true, 100, true, 10, hs("aaaa\r\nbbbb\r\ncccc"));
+    c8_one(hs("C8 cr_split"), true, 100, true, 11, hs("abcde\r\nfghij"));
+    let eacute: Vec<i64> = Vec::new();
+    eacute.push(195); eacute.push(169);
+    c8_one(hs("C8 multibyte"), true, 100, true, 21, rep_str(bytes_of(eacute), 30));
+    let ff: Vec<i64> = Vec::new();
+    ff.push(255);
+    c8_one(hs("C8 invalid"), true, 100, true, 20, tb_cat3(rep_str(bytes_of(ff), 100), hs("\n"), hs("end")));
+    c8_one(hs("C8 line_end_half"), true, 100, true, 20, str_cat(hs("abcdefg\n"), rep_str(hs("x"), 50)));
+    c8_one(hs("C8 line_end_low"), true, 100, true, 20, str_cat(hs("abc\n"), rep_str(hs("x"), 50)));
+    c8_one(hs("C8 range_note"), true, 4, true, 1000, hs("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
+    c8_one(hs("C8 zero_limits"), true, 0, true, 0, hs("abc\ndef\n"));
+    c8_one(hs("C8 one_line_long"), true, 2, true, 40, str_cat(hs("0123456789\n"), rep_str(hs("a"), 100)));
+    c8_one(hs("C8 no_trail"), true, 3, true, 1000, hs("a\nb\nc\nd"));
+    c8_one(hs("C8 trail"), true, 3, true, 1000, hs("a\nb\nc\nd\n"));
+    c8_one(hs("C8 bytes_only"), true, 1000, true, 10, hs("0123456789ABCDEF"));
+    c8_one(hs("C8 emoji_cut"), true, 100, true, 25, rep_str(bytes_of(blist4()), 20));
+    c8_one(hs("C8 many_lines_small"), true, 6, true, 30, lines_text(20, hs("line\n")));
+    c8_one(hs("C8 single_nl"), true, 0, true, 100, hs("\n"));
+    c8_one(hs("C8 crlf_lines"), true, 2, true, 100, hs("a\r\nb\r\nc\r\nd\r\n"));
+    c8_one(hs("C8 exact_small"), true, 2, true, 4, hs("a\nb\n"));
+    c8_one(hs("C8 over_small1"), true, 2, true, 3, hs("a\nb\n"));
+}
+
+fn blist4() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(240); v.push(159); v.push(152); v.push(128);
+    return v;
+}
+
+// ---- C9 truncate_file ----
+
+fn c9_one(label: Str, content: Str, missing: bool) {
+    let r: TbTrunc = tb_truncate_file(false, 0, false, 0, hs("/tmp/sh_x.out"), content, missing);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" trunc="));
+    parts.push(tb_bool_str(r.truncated));
+    parts.push(hs(" text="));
+    parts.push(canon(norm(r.text)));
+    pline(parts);
+}
+
+fn c9() {
+    c9_one(hs("C9 missing"), hs(""), true);
+    c9_one(hs("C9 empty"), hs(""), false);
+    c9_one(hs("C9 small"), hs("hello\n"), false);
+    c9_one(hs("C9 big"), rep_str(hs("a"), 60000), false);
+    c9_one(hs("C9 lines"), lines_text(3000, hs("line\n")), false);
+    let inv: Vec<i64> = Vec::new();
+    inv.push(97); inv.push(255); inv.push(98); inv.push(10);
+    c9_one(hs("C9 invalid"), bytes_of(inv), false);
+    c9_one(hs("C9 exact"), rep_str(hs("b"), 51200), false);
+    let r: TbTrunc = tb_truncate_file(true, 2, true, 100, hs("/tmp/sh_x.out"), hs("1\n2\n3\n4\n"), false);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("C9 small_limits trunc="));
+    parts.push(tb_bool_str(r.truncated));
+    parts.push(hs(" text="));
+    parts.push(canon(norm(r.text)));
+    pline(parts);
+}
+
+// ---- C10 signal_name ----
+
+fn c10() {
+    let codes: Vec<i64> = Vec::new();
+    codes.push(-4); codes.push(-6); codes.push(-9); codes.push(-5); codes.push(-25);
+    codes.push(-1); codes.push(-22); codes.push(-3); codes.push(-7); codes.push(-12);
+    codes.push(-10); codes.push(-13); codes.push(-8); codes.push(-2); codes.push(-11);
+    codes.push(-14); codes.push(-15); codes.push(-16); codes.push(-17); codes.push(-18);
+    codes.push(-19); codes.push(-26); codes.push(-27); codes.push(-28); codes.push(-20);
+    codes.push(-21); codes.push(-23); codes.push(-24);
+    let i: i64 = 0;
+    while i < len(codes) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("C10 sig"));
+        parts.push(tb_i64_str(i));
+        parts.push(hs(" "));
+        parts.push(tb_signal_name(codes[i]));
+        pline(parts);
+        i = i + 1;
+    }
+    out_s(hs("C10 pos1"), tb_signal_name(1));
+    out_s(hs("C10 pos9"), tb_signal_name(9));
+    out_s(hs("C10 pos16"), tb_signal_name(16));
+    out_s(hs("C10 pos29"), tb_signal_name(29));
+    out_s(hs("C10 pos31"), tb_signal_name(31));
+    out_s(hs("C10 pos32"), tb_signal_name(32));
+    out_s(hs("C10 pos64"), tb_signal_name(64));
+    out_s(hs("C10 pos99"), tb_signal_name(99));
+    out_s(hs("C10 neg99"), tb_signal_name(-99));
+    out_s(hs("C10 neg30"), tb_signal_name(-30));
+    out_s(hs("C10 zero"), tb_signal_name(0));
+}
+
+// ---- C11 shell_id_of_pid ----
+
+fn c11() {
+    let host: TbHost = mk_host();
+    out_s(hs("C11 id0"), tb_shell_id_of_pid(&host, 0));
+    out_s(hs("C11 id1"), tb_shell_id_of_pid(&host, 1));
+    out_s(hs("C11 id42"), tb_shell_id_of_pid(&host, 42));
+    out_s(hs("C11 id_big"), tb_shell_id_of_pid(&host, 1193046));
+    out_s(hs("C11 id_bigger"), tb_shell_id_of_pid(&host, 19088743));
+    out_s(hs("C11 id_neg"), tb_shell_id_of_pid(&host, -1));
+    out_s(hs("C11 id_max"), tb_shell_id_of_pid(&host, 16777215));
+    out_i(hs("C11 counter"), host.shell_counter);
+}
+
+// ---- C12 notice / to_model_content ----
+
+fn mk_out(status: i64, exit_code: Option<i64>, signal: Option<Str>, output: Str, timeout: bool) -> TbOutput {
+    return TbOutput {
+        status: status,
+        exit_code: exit_code,
+        signal: signal,
+        truncated: false,
+        full_output_path: None,
+        shell_id: None,
+        pid: None,
+        wall_bits: 0,
+        output: output,
+        timeout: timeout,
+    };
+}
+
+fn c12_one(label: Str, out: TbOutput, timeout_ms: i64, wait_flag: bool, killed: Option<Str>) {
+    let content: Vec<Str> = tb_to_model_content(&out, timeout_ms, wait_flag, killed);
+    out_raw(dup(&label), strs_canon(&content));
+    out_opt_s(label, tb_notice(&out, timeout_ms, killed));
+}
+
+fn c12() {
+    c12_one(hs("C12 ok_hi"), mk_out(0, Some(0), None, hs("hi"), false), 120000, false, None);
+    c12_one(hs("C12 ok_empty"), mk_out(0, Some(0), None, hs(""), false), 120000, false, None);
+    c12_one(hs("C12 exit3_empty"), mk_out(0, Some(3), None, hs(""), false), 120000, false, None);
+    c12_one(hs("C12 exit3_out"), mk_out(0, Some(3), None, hs("oops\n"), false), 120000, false, None);
+    c12_one(hs("C12 sigterm"), mk_out(0, None, Some(hs("SIGTERM")), hs(""), false), 120000, false, None);
+    c12_one(hs("C12 sigfoo"), mk_out(0, None, Some(hs("SIGFOO")), hs("x"), false), 120000, false, None);
+    c12_one(hs("C12 none_none"), mk_out(0, None, None, hs(""), false), 120000, false, None);
+    c12_one(hs("C12 timeout_kill"), mk_out(0, None, Some(hs("SIGKILL")), hs("partial"), true), 1500, false, None);
+    c12_one(hs("C12 timeout_zero"), mk_out(0, None, Some(hs("SIGTERM")), hs(""), true), 0, false, None);
+    c12_one(hs("C12 timeout_60s"), mk_out(0, Some(3), None, hs(""), true), 60000, false, None);
+    c12_one(hs("C12 timeout_frac"), mk_out(0, None, None, hs(""), true), 50, false, None);
+    c12_one(hs("C12 killed"), mk_out(0, None, Some(hs("SIGTERM")), hs("out"), true), 5000, false, Some(hs("custom killed text")));
+    c12_one(hs("C12 running"), mk_out(1, None, None, hs("bg text"), false), 0, false, None);
+    c12_one(hs("C12 running_wait"), mk_out(1, None, None, hs("bg text"), false), 0, true, None);
+    c12_one(hs("C12 exit255"), mk_out(0, Some(255), None, hs(""), false), 120000, false, None);
+    out_s(hs("C12 no_output_0"), tb_no_output(Some(0)));
+    out_s(hs("C12 no_output_1"), tb_no_output(Some(1)));
+    out_s(hs("C12 no_output_none"), tb_no_output(None));
+}
+
+// ---- C13 timed_out_message ----
+
+fn c13() {
+    out_s(hs("C13 basic"), tb_timed_out_message(hs("sleep 5"), 100, hs(""), None, false));
+    out_s(hs("C13 secs2"), tb_timed_out_message(hs("sleep 5"), 2500, hs("partial\n"), None, false));
+    out_s(hs("C13 capped"), tb_timed_out_message(hs("sleep 5"), 100, hs(""), None, true));
+    out_s(hs("C13 capped_max"), tb_timed_out_message(hs("sleep 5"), 7200000, hs(""), None, true));
+    out_s(hs("C13 capped_below"), tb_timed_out_message(hs("sleep 5"), 7199999, hs("x"), None, true));
+    out_s(hs("C13 full_path"), tb_timed_out_message(hs("sleep 5"), 100, hs("out"), Some(hs("/tmp/sh_x.out")), false));
+    out_s(hs("C13 out_no_nl"), tb_timed_out_message(hs("sleep 5"), 100, hs("partial"), None, false));
+    out_s(hs("C13 out_multi"), tb_timed_out_message(hs("sleep 5"), 100, hs("a\nb\n"), None, false));
+    out_s(hs("C13 long_cmd"), tb_timed_out_message(rep_str(hs("a"), 100), 100, hs(""), None, false));
+    out_s(hs("C13 trim_cmd"), tb_timed_out_message(hs("  \n  sleep 5  \n echo x"), 100, hs(""), None, false));
+    let eacute: Vec<i64> = Vec::new();
+    eacute.push(195); eacute.push(169);
+    out_s(hs("C13 eacute50"), tb_timed_out_message(rep_str(bytes_of(eacute), 50), 100, hs(""), None, false));
+    let clef: Vec<i64> = Vec::new();
+    clef.push(240); clef.push(157); clef.push(132); clef.push(158);
+    out_s(hs("C13 clef41"), tb_timed_out_message(rep_str(bytes_of(clef), 41), 100, hs(""), None, false));
+    out_s(hs("C13 clef100"), tb_timed_out_message(rep_str(bytes_of(clef), 100), 100, hs(""), None, false));
+    let inv: Vec<i64> = Vec::new();
+    inv.push(97); inv.push(255);
+    out_s(hs("C13 invalid_line"), tb_timed_out_message(str_cat(bytes_of(inv), rep_str(hs("b"), 90)), 100, hs(""), None, false));
+    out_s(hs("C13 empty_cmd"), tb_timed_out_message(hs(""), 100, hs(""), None, false));
+    out_s(hs("C13 exact80"), tb_timed_out_message(rep_str(hs("a"), 80), 100, hs(""), None, false));
+    out_s(hs("C13 exact81"), tb_timed_out_message(rep_str(hs("a"), 81), 100, hs(""), None, false));
+}
+
+// ---- C14 permission_requests ----
+
+fn c14_one(label: Str, command: Str) {
+    let host: TbHost = mk_host();
+    let r: TbPermResult = tb_permission_requests_result(&host, false, proj(), mk_input(dup(&command)));
+    pr(dup(&label), r);
+    if !r.ok {
+        let fb: Vec<TbPermRequest> = tb_permission_requests(&host, false, proj(), mk_input(command));
+        prf(label, &fb);
+    };
+}
+
+fn c14_deny(label: Str, command: Str) {
+    let host: TbHost = mk_host();
+    let r: TbPermResult = tb_permission_requests_result(&host, true, proj(), mk_input(dup(&command)));
+    pr(dup(&label), r);
+    if !r.ok {
+        let fb: Vec<TbPermRequest> = tb_permission_requests(&host, true, proj(), mk_input(command));
+        prf(label, &fb);
+    };
+}
+
+fn c14_wd(label: Str, command: Str, workdir: Str) {
+    let host: TbHost = mk_host();
+    let input: TbInput = mk_input(command);
+    input.workdir = Some(workdir);
+    let r: TbPermResult = tb_permission_requests_result(&host, false, proj(), input);
+    pr(label, r);
+}
+
+fn c14() {
+    c14_one(hs("C14 P1"), hs("ls -la"));
+    c14_one(hs("C14 P2"), hs("git status"));
+    c14_one(hs("C14 P3"), hs("git remote -v"));
+    c14_one(hs("C14 P4"), hs("aws s3 ls"));
+    c14_one(hs("C14 P5"), hs("docker compose up"));
+    c14_one(hs("C14 P6"), hs("npm run build"));
+    c14_one(hs("C14 P7"), hs("cd sub"));
+    c14_one(hs("C14 P8"), hs("cd /etc"));
+    c14_one(hs("C14 P9"), hs("cd sub && ls"));
+    c14_one(hs("C14 P10"), hs("cd /etc && ls"));
+    c14_one(hs("C14 P11"), hs("cd .."));
+    c14_one(hs("C14 P12"), hs("cd ../outside"));
+    c14_one(hs("C14 P13"), hs("cd -"));
+    c14_one(hs("C14 P14"), hs("cd"));
+    c14_one(hs("C14 P15"), hs("cd -- sub"));
+    c14_one(hs("C14 P16"), hs("cd -P sub"));
+    c14_one(hs("C14 P17"), hs("export X=1"));
+    c14_one(hs("C14 P18"), hs("export X=1; ls"));
+    c14_one(hs("C14 P19"), hs("X=1 ls -la"));
+    c14_one(hs("C14 P20"), hs("echo $(rm -rf x)"));
+    c14_one(hs("C14 P21"), hs("echo `ls`"));
+    c14_one(hs("C14 P22"), hs("ls | grep x"));
+    c14_one(hs("C14 P23"), hs("ls > out.txt"));
+    c14_one(hs("C14 P24"), hs("> out.txt"));
+    c14_one(hs("C14 P25"), hs("ls 2>err.txt"));
+    c14_one(hs("C14 P26"), hs("ls >&2"));
+    c14_one(hs("C14 P27"), hs("echo hi >> /tmp/log"));
+    c14_one(hs("C14 P28"), hs("cat <<EOF\nhello\nEOF"));
+    c14_one(hs("C14 P29"), hs("cat <<'EOF'\n$(ls)\nEOF"));
+    c14_one(hs("C14 P30"), hs("cat <<EOF\n$(ls)\nEOF"));
+    c14_one(hs("C14 P31"), hs("alias ll='ls -l'"));
+    c14_deny(hs("C14 P31d"), hs("alias ll='ls -l'"));
+    c14_one(hs("C14 P32"), hs("compgen -F foo"));
+    c14_one(hs("C14 P33"), hs("set -k"));
+    c14_one(hs("C14 P34"), hs("builtin alias x=y"));
+    c14_one(hs("C14 P35"), hs("command -v ls"));
+    c14_one(hs("C14 P36"), hs("if ls; then echo ok; fi"));
+    c14_one(hs("C14 P37"), hs("for i in 1 2; do echo $i; done"));
+    c14_one(hs("C14 P38"), hs("while ls; do sleep 1; done"));
+    c14_one(hs("C14 P39"), hs("case $x in a) ls;; b) echo b;; esac"));
+    c14_one(hs("C14 P40"), hs("(cd /etc; ls)"));
+    c14_one(hs("C14 P41"), hs("{ ls; echo x; }"));
+    c14_one(hs("C14 P42"), hs("f() { ls; }; f"));
+    c14_one(hs("C14 P43"), hs("function f { ls; }; f"));
+    c14_one(hs("C14 P44"), hs("! ls"));
+    c14_one(hs("C14 P45"), hs("((x = 1 + 2))"));
+    c14_one(hs("C14 P46"), hs("[[ -f x ]]"));
+    c14_one(hs("C14 P47"), hs("[[ $(ls) == x ]]"));
+    c14_one(hs("C14 P48"), hs("diff <(ls a) <(ls b)"));
+    c14_one(hs("C14 P49"), hs("echo $((1 + $(ls)))"));
+    c14_one(hs("C14 P50"), hs("echo ${x:-$(ls)}"));
+    c14_one(hs("C14 P51"), hs("echo 'unterminated"));
+    c14_one(hs("C14 P52"), hs("echo \"unterminated"));
+    c14_one(hs("C14 P53"), hs("ls &&"));
+    c14_one(hs("C14 P54"), hs("ls |"));
+    c14_one(hs("C14 P55"), hs("if ls; then echo"));
+    c14_one(hs("C14 P56"), hs("cd $HOME"));
+    c14_one(hs("C14 P57"), hs("cd ~"));
+    c14_one(hs("C14 P58"), hs("cd ~/sub"));
+    c14_one(hs("C14 P59"), hs("cd ~root"));
+    c14_one(hs("C14 P60"), hs("cd ~nosuchuser42"));
+    c14_one(hs("C14 P61"), hs("cd ~+"));
+    c14_one(hs("C14 P62"), hs("cd ~-"));
+    c14_one(hs("C14 P63"), hs("cd '~'"));
+    c14_one(hs("C14 P64"), hs("cd \"~/x\""));
+    c14_one(hs("C14 P65"), hs("cd .git"));
+    c14_one(hs("C14 P66"), hs("pushd sub"));
+    c14_one(hs("C14 P67"), hs("popd"));
+    c14_one(hs("C14 P68"), hs("builtin cd /etc"));
+    c14_one(hs("C14 P69"), hs("command cd sub"));
+    c14_one(hs("C14 P70"), hs("cd sub extra"));
+    c14_one(hs("C14 P71"), hs("cd sub; cd /etc"));
+    c14_one(hs("C14 P72"), hs("ls; cd /etc; ls"));
+    c14_wd(hs("C14 P73"), hs("ls"), tb_w("/outside"));
+    c14_wd(hs("C14 P74"), hs("ls"), tb_w("/proj/link"));
+    c14_wd(hs("C14 P75"), hs("ls"), tb_w("/proj/linkin"));
+    c14_wd(hs("C14 P76"), hs("ls"), hs("sub"));
+    c14_wd(hs("C14 P77"), hs("ls"), hs("~"));
+    c14_wd(hs("C14 P78"), hs("ls"), tb_w("/proj/sub/.."));
+    c14_one(hs("C14 P79"), hs("echo x > /etc/passwd"));
+    c14_one(hs("C14 P80"), hs("sudo ls"));
+    c14_one(hs("C14 P81"), hs("env FOO=1 ls"));
+    c14_one(hs("C14 P82"), hs("FOO=1 BAR=2"));
+    c14_one(hs("C14 P83"), hs("FOO=1 > out"));
+    c14_one(hs("C14 P84"), hs("ls # comment\n echo x"));
+    c14_one(hs("C14 P85"), hs("echo a#b"));
+    c14_one(hs("C14 P86"), hs("echo $'a\\nb'"));
+    c14_one(hs("C14 P87"), hs("cd $'~'"));
+    c14_one(hs("C14 P88a"), hs("cd ./*.txt"));
+    c14_one(hs("C14 P88b"), hs("cd .hidden"));
+    c14_one(hs("C14 P88c"), hs("cd */sub"));
+    c14_one(hs("C14 P89a"), hs("cd {a,b}"));
+    c14_one(hs("C14 P89b"), hs("cd {a}"));
+    c14_one(hs("C14 P90"), hs("cd a\\ b"));
+    c14_one(hs("C14 P91"), hs("echo $(echo $(echo $(ls)))"));
+    let deep: Str = hs("ls");
+    let di: i64 = 0;
+    while di < 40 {
+        deep = tb_cat3(hs("echo $("), deep, hs(")"));
+        di = di + 1;
+    }
+    c14_one(hs("C14 P92"), deep);
+    c14_one(hs("C14 P93"), str_cat(hs("echo "), rep_str(hs("a"), 70000)));
+    c14_one(hs("C14 P93b"), str_cat(hs("echo "), rep_str(hs("a"), 65531)));
+    c14_one(hs("C14 P94"), hs("ls ;; echo"));
+    c14_one(hs("C14 P95"), hs("case x in (a) ls;; esac"));
+    c14_one(hs("C14 P96"), hs("for i; do ls; done"));
+    c14_one(hs("C14 P97"), hs("select opt in a b; do echo $opt; done"));
+    c14_one(hs("C14 P98"), hs("until ls; do sleep 1; done"));
+    c14_one(hs("C14 P99"), hs("time ls"));
+    c14_one(hs("C14 P100"), hs("coproc ls"));
+    c14_one(hs("C14 P101"), hs("ls & echo x"));
+    c14_one(hs("C14 P102"), hs("echo $(ls) > out"));
+    c14_one(hs("C14 P103"), hs("git -C /etc status"));
+    c14_one(hs("C14 P104"), hs("cd /etc; cd /var"));
+    c14_one(hs("C14 P105"), hs("cd /etc; cd /etc"));
+    c14_one(hs("C14 P106"), hs(""));
+    c14_one(hs("C14 P107"), hs("   "));
+    c14_one(hs("C14 P108"), hs("# comment only"));
+    c14_one(hs("C14 P109"), hs("ls\n\n\necho"));
+    c14_one(hs("C14 P110"), hs("echo \"a;b\""));
+    c14_one(hs("C14 P111"), hs("cd /etc && cd sub"));
+    c14_deny(hs("C14 P112"), hs("ls"));
+    c14_one(hs("C14 P113"), hs("echo $((x++))"));
+    c14_one(hs("C14 P114"), hs("((x++))"));
+    c14_one(hs("C14 P115"), hs("ls > >(cat)"));
+    c14_one(hs("C14 P116"), hs("cat <<-EOF\n\tbody\n\tEOF"));
+    c14_one(hs("C14 P117"), hs("cat <<EOF"));
+    c14_one(hs("C14 P118"), hs("cat <<EOF\nbody"));
+    c14_one(hs("C14 P119"), hs("echo hi >"));
+    c14_one(hs("C14 P120"), hs("ls <"));
+    c14_one(hs("C14 P121"), hs("echo \\"));
+    c14_one(hs("C14 P122"), hs("echo $(ls"));
+    c14_one(hs("C14 P123"), hs("echo ${x"));
+    c14_one(hs("C14 P124"), hs("echo `ls"));
+    c14_one(hs("C14 P125"), hs("cd \"sub dir\""));
+    c14_one(hs("C14 P126"), hs("cd 'sub'"));
+    c14_one(hs("C14 P127"), hs("cd sub/"));
+    c14_one(hs("C14 P128"), hs("cd ./sub/../sub"));
+    c14_one(hs("C14 P129"), hs("cd /"));
+    c14_one(hs("C14 P130"), hs("cd ''"));
+    c14_wd(hs("C14 P131"), hs("ls"), tb_w("/proj/linkdangle"));
+    c14_one(hs("C14 P132"), hs("cd /etc; ls; cd /var; pwd"));
+    c14_one(hs("C14 P133"), hs("echo $x"));
+    c14_one(hs("C14 P134"), hs("echo \"$HOME\""));
+    c14_one(hs("C14 P135"), hs("ls 2>&1 | tee log"));
+    c14_one(hs("C14 P136"), hs("cmd < in.txt > out.txt"));
+    c14_one(hs("C14 P137"), hs("x=$(ls); echo $x"));
+    c14_one(hs("C14 P138"), hs("declare -r X=1; ls"));
+    c14_one(hs("C14 P139"), hs("local x=1"));
+    c14_one(hs("C14 P140"), hs("typeset x=1; echo hi"));
+    c14_one(hs("C14 P141"), hs("readonly Y=2"));
+    c14_one(hs("C14 P142"), hs("export -p"));
+    c14_one(hs("C14 P143"), hs("cd sub && cd /etc && ls"));
+    c14_one(hs("C14 P144"), hs("echo one; echo two; echo three"));
+    c14_one(hs("C14 P145"), hs("FOO=$(ls) bar"));
+    c14_one(hs("C14 P146"), hs("echo $'\\x41\\x42'"));
+    c14_one(hs("C14 P147"), hs("echo $'\\x4'"));
+    c14_one(hs("C14 P148"), hs("echo $'a\\'b'"));
+    c14_one(hs("C14 P149"), hs("ls |& cat"));
+    c14_one(hs("C14 P150"), hs("ls >&-"));
+    c14_one(hs("C14 P151"), hs("exec 3<file; cat <&3"));
+    c14_one(hs("C14 P152"), hs("echo hi 1>&2"));
+    c14_one(hs("C14 P153"), hs("cd $'\\x7e'"));
+    c14_one(hs("C14 P154"), hs("a=1 b=2 cmd arg"));
+    c14_one(hs("C14 P155"), hs("! ! ls"));
+    c14_one(hs("C14 P156"), hs("time -p ls"));
+    c14_one(hs("C14 P157"), hs("command -p ls"));
+    c14_one(hs("C14 P158"), hs("builtin ls"));
+    c14_one(hs("C14 P159"), hs("set keyword"));
+    c14_one(hs("C14 P160"), hs("compgen -C foo bar"));
+}
+
+// ---- C15 execute ----
+
+fn auth_ok() -> TbAuthStep {
+    return TbAuthStep { is_error: false, message: str_empty() };
+}
+
+fn auth_err(message: Str) -> TbAuthStep {
+    return TbAuthStep { is_error: true, message: message };
+}
+
+fn poll_step(now_ms: i64, wait_kind: i64, exit_code: Option<i64>, signal_code: Option<i64>, content: Str) -> TbPollStep {
+    return TbPollStep {
+        now_ms: now_ms,
+        wait_kind: wait_kind,
+        exit_code: exit_code,
+        signal_code: signal_code,
+        file_content: content,
+        file_missing: false,
+    };
+}
+
+fn c15() {
+    let w: Str = tb_work();
+    {
+    // X1 echo hello
+    let h: TbHost = mk_host();
+    h.file_content = hs("hello\n");
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo hello"));
+    let r: TbExecResult = tb_execute(&h, p, inp);
+    ex(hs("C15 X1"), &h, r, 120000, false);
+    }
+    {
+    // X2 exit 3
+    let h: TbHost = mk_host();
+    h.wait_exit = Some(3);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("exit 3"));
+    ex(hs("C15 X2"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X3 true
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("true"));
+    ex(hs("C15 X3"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X4 false
+    let h: TbHost = mk_host();
+    h.wait_exit = Some(1);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("false"));
+    ex(hs("C15 X4"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X5 stderr merge
+    let h: TbHost = mk_host();
+    h.file_content = hs("err\nout\n");
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo err >&2; echo out"));
+    ex(hs("C15 X5"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X6 SIGTERM self
+    let h: TbHost = mk_host();
+    h.wait_exit = None;
+    h.wait_signal_code = Some(-11);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("kill -TERM $$"));
+    ex(hs("C15 X6"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X7 SIGSEGV self
+    let h: TbHost = mk_host();
+    h.wait_exit = None;
+    h.wait_signal_code = Some(-10);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("kill -SEGV $$"));
+    ex(hs("C15 X7"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X8 workdir missing
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("ls"));
+    inp.workdir = Some(tb_w("/nope"));
+    ex(hs("C15 X8"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X9 workdir is file
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("ls"));
+    inp.workdir = Some(tb_w("/proj/file.txt"));
+    ex(hs("C15 X9"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X10 workdir sub pwd
+    let h: TbHost = mk_host();
+    h.file_content = str_cat(tb_w("/proj/sub"), hs("\n"));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("pwd"));
+    inp.workdir = Some(hs("sub"));
+    ex(hs("C15 X10"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X11 authorize deny shell (workdir outside -> external first)
+    let h: TbHost = mk_host();
+    h.auth_script.push(auth_ok());
+    h.auth_script.push(auth_err(hs("Permission denied: shell")));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("ls"));
+    inp.workdir = Some(tb_w("/outside"));
+    ex(hs("C15 X11"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X12 authorize deny external
+    let h: TbHost = mk_host();
+    h.auth_script.push(auth_err(hs("no external")));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("ls"));
+    inp.workdir = Some(tb_w("/outside"));
+    ex(hs("C15 X12"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X13 opaque + deny
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.has_shell_deny = true;
+    let inp: TbInput = mk_input(hs("alias x=y"));
+    ex(hs("C15 X13"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X14 cancelled pre-start
+    let h: TbHost = mk_host();
+    h.cancel_true_from = 0;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo hi"));
+    ex(hs("C15 X14"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X15 foreground timeout -> background -> poll done
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.wall_ms = 55;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 0.3; echo done"));
+    inp.timeout = Some(50);
+    ex(hs("C15 X15"), &h, tb_execute(&h, p, inp), 50, false);
+    let pr15: TbPollResult = tb_bg_poll(&h, poll_step(320, 1, Some(0), None, hs("done\n")));
+    poll_line(hs("C15 X15poll"), &h, pr15, 320);
+    }
+    {
+    // X16 background immediate -> poll
+    let h: TbHost = mk_host();
+    h.wall_ms = 5;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo bg; sleep 0.2"));
+    inp.background = Some(true);
+    ex(hs("C15 X16"), &h, tb_execute(&h, p, inp), 0, false);
+    let pr16: TbPollResult = tb_bg_poll(&h, poll_step(220, 1, Some(0), None, hs("bg\n")));
+    poll_line(hs("C15 X16poll"), &h, pr16, 220);
+    }
+    {
+    // X17 background timeout kill
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 5"));
+    inp.background = Some(true);
+    inp.timeout = Some(50);
+    ex(hs("C15 X17"), &h, tb_execute(&h, p, inp), 50, false);
+    let pr17a: TbPollResult = tb_bg_poll(&h, poll_step(60, 0, None, None, hs("")));
+    poll_line(hs("C15 X17pollA"), &h, pr17a, 60);
+    let pr17: TbPollResult = tb_bg_poll(&h, poll_step(80, 2, None, Some(-11), hs("")));
+    poll_line(hs("C15 X17poll"), &h, pr17, 80);
+    }
+    {
+    // X18 background cancel
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 5"));
+    inp.background = Some(true);
+    ex(hs("C15 X18"), &h, tb_execute(&h, p, inp), 0, false);
+    tb_bg_cancel(&h);
+    let pr18: TbPollResult = tb_bg_poll(&h, poll_step(30, 2, None, Some(-11), hs("")));
+    poll_line(hs("C15 X18poll"), &h, pr18, 30);
+    }
+    {
+    // X19 codemode timeout capped
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.wall_ms = 110;
+    let p: TbExecParams = mk_params(proj());
+    p.codemode = true;
+    p.codemode_timeout = true;
+    let inp: TbInput = mk_input(hs("sleep 5; echo late"));
+    inp.timeout = Some(100);
+    ex(hs("C15 X19"), &h, tb_execute(&h, p, inp), 100, false);
+    }
+    {
+    // X20 codemode timeout uncapped flag
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.file_content = hs("early\n");
+    h.wall_ms = 110;
+    let p: TbExecParams = mk_params(proj());
+    p.codemode = true;
+    let inp: TbInput = mk_input(hs("echo early; sleep 5"));
+    inp.timeout = Some(100);
+    ex(hs("C15 X20"), &h, tb_execute(&h, p, inp), 100, false);
+    }
+    {
+    // X21 automation timeout
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.wall_ms = 1510;
+    let p: TbExecParams = mk_params(proj());
+    p.automation = true;
+    let inp: TbInput = mk_input(hs("sleep 5"));
+    inp.timeout = Some(1500);
+    ex(hs("C15 X21"), &h, tb_execute(&h, p, inp), 1500, false);
+    }
+    {
+    // X22 interrupted with output
+    let h: TbHost = mk_host();
+    h.wait_kind = 3;
+    h.file_content = hs("partial\n");
+    h.wall_ms = 120;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo partial; sleep 5"));
+    ex(hs("C15 X22"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X23 interrupted no output
+    let h: TbHost = mk_host();
+    h.wait_kind = 3;
+    h.wall_ms = 120;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 5"));
+    ex(hs("C15 X23"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X24 bg flag backgrounded
+    let h: TbHost = mk_host();
+    h.wait_kind = 2;
+    h.wall_ms = 70;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 0.3; echo done2"));
+    ex(hs("C15 X24"), &h, tb_execute(&h, p, inp), 120000, false);
+    let pr24: TbPollResult = tb_bg_poll(&h, poll_step(320, 1, Some(0), None, hs("done2\n")));
+    poll_line(hs("C15 X24poll"), &h, pr24, 320);
+    }
+    {
+    // X25 truncated big output
+    let h: TbHost = mk_host();
+    h.file_content = rep_str(hs("a"), 60000);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("head -c 60000 /dev/zero | tr '\\0' 'a'"));
+    ex(hs("C15 X25"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X26 spawn ENOENT
+    let h: TbHost = mk_host();
+    h.spawn_kind = 1;
+    let p: TbExecParams = mk_params(proj());
+    p.shell = Some(hs("/nonexistent/sh"));
+    let inp: TbInput = mk_input(hs("echo hi"));
+    ex(hs("C15 X26"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X27 spawn EACCES
+    let h: TbHost = mk_host();
+    h.spawn_kind = 2;
+    let p: TbExecParams = mk_params(proj());
+    p.shell = Some(tb_w("/notexec"));
+    let inp: TbInput = mk_input(hs("echo hi"));
+    ex(hs("C15 X27"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X28 persistent with subagent join
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.persistent = true;
+    p.subagent_join = true;
+    let inp: TbInput = mk_input(hs("echo pers"));
+    inp.timeout = Some(50);
+    ex(hs("C15 X28"), &h, tb_execute(&h, p, inp), 0, false);
+    let pr28: TbPollResult = tb_bg_poll(&h, poll_step(20, 1, Some(0), None, hs("pers\n")));
+    poll_line(hs("C15 X28poll"), &h, pr28, 20);
+    }
+    {
+    // X29 persistent without subagent join -> foreground
+    let h: TbHost = mk_host();
+    h.file_content = hs("fg\n");
+    let p: TbExecParams = mk_params(proj());
+    p.persistent = true;
+    let inp: TbInput = mk_input(hs("echo fg"));
+    ex(hs("C15 X29"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X30 subagent + automation + persistent
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.persistent = true;
+    p.subagent_join = true;
+    p.automation = true;
+    let inp: TbInput = mk_input(hs("echo hi"));
+    ex(hs("C15 X30"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X31 env echo
+    let h: TbHost = mk_host();
+    h.file_content = hs("custom|1|sess-42|1");
+    let p: TbExecParams = mk_params(proj());
+    p.session_id = Some(hs("sess-42"));
+    p.extra_env.push(TbPair { k: hs("TERM"), v: hs("custom") });
+    let inp: TbInput = mk_input(hs("printf '%s|%s|%s|%s' \"$TERM\" \"$OPENCODE\" \"$OPENCODE_SESSION_ID\" \"$AGENT\""));
+    ex(hs("C15 X31"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X32 codemode ignores background param
+    let h: TbHost = mk_host();
+    h.file_content = hs("cm\n");
+    let p: TbExecParams = mk_params(proj());
+    p.codemode = true;
+    let inp: TbInput = mk_input(hs("echo cm"));
+    inp.background = Some(true);
+    ex(hs("C15 X32"), &h, tb_execute(&h, p, inp), 0, false);
+    }
+    {
+    // X33 max_bytes param truncation
+    let h: TbHost = mk_host();
+    h.file_content = str_cat(rep_str(hs("a"), 200), hs("\n"));
+    let p: TbExecParams = mk_params(proj());
+    p.has_max_bytes = true;
+    p.max_bytes = 100;
+    let inp: TbInput = mk_input(hs("head -c 200 /dev/zero | tr '\\0' 'a'; echo"));
+    ex(hs("C15 X33"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X34 ECHILD poll
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo ech"));
+    inp.background = Some(true);
+    ex(hs("C15 X34"), &h, tb_execute(&h, p, inp), 0, false);
+    let pr34: TbPollResult = tb_bg_poll(&h, poll_step(220, 4, None, None, hs("ech\n")));
+    poll_line(hs("C15 X34poll"), &h, pr34, 220);
+    }
+    {
+    // X35 output file deleted mid-run
+    let h: TbHost = mk_host();
+    h.file_missing = true;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 0.4; echo hi"));
+    ex(hs("C15 X35"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X36 trap exit 3 on TERM (background deadline)
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("trap 'exit 3' TERM; sleep 5"));
+    inp.background = Some(true);
+    inp.timeout = Some(50);
+    ex(hs("C15 X36"), &h, tb_execute(&h, p, inp), 50, false);
+    let pr36a: TbPollResult = tb_bg_poll(&h, poll_step(60, 0, None, None, hs("")));
+    poll_line(hs("C15 X36pollA"), &h, pr36a, 60);
+    let pr36: TbPollResult = tb_bg_poll(&h, poll_step(90, 1, Some(3), None, hs("Terminated\n")));
+    poll_line(hs("C15 X36poll"), &h, pr36, 90);
+    }
+    {
+    // X37 grace KILL after ignored TERM
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("trap '' TERM; sleep 5"));
+    inp.background = Some(true);
+    inp.timeout = Some(50);
+    ex(hs("C15 X37"), &h, tb_execute(&h, p, inp), 50, false);
+    let pr37a: TbPollResult = tb_bg_poll(&h, poll_step(60, 0, None, None, hs("")));
+    poll_line(hs("C15 X37pollA"), &h, pr37a, 60);
+    let pr37: TbPollResult = tb_bg_poll(&h, poll_step(3200, 2, None, Some(-7), hs("")));
+    poll_line(hs("C15 X37poll"), &h, pr37, 3200);
+    }
+    {
+    // X38 session None background
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.session_id = None;
+    let inp: TbInput = mk_input(hs("echo nosess"));
+    inp.background = Some(true);
+    ex(hs("C15 X38"), &h, tb_execute(&h, p, inp), 0, false);
+    out_b(hs("C15 X38 job_active"), h.job.active);
+    }
+    {
+    // X39 negative timeout background
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 0.2; echo neg"));
+    inp.background = Some(true);
+    inp.timeout = Some(-5);
+    ex(hs("C15 X39"), &h, tb_execute(&h, p, inp), -5, false);
+    let pr39: TbPollResult = tb_bg_poll(&h, poll_step(220, 1, Some(0), None, hs("neg\n")));
+    poll_line(hs("C15 X39poll"), &h, pr39, 220);
+    }
+    {
+    // X40 timeout 0 foreground -> default
+    let h: TbHost = mk_host();
+    h.file_content = hs("zero\n");
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo zero"));
+    inp.timeout = Some(0);
+    ex(hs("C15 X40"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X41 select_shell execute
+    let h: TbHost = mk_host();
+    h.file_content = hs("via-select\n");
+    let p: TbExecParams = mk_params(proj());
+    p.shell = None;
+    let inp: TbInput = mk_input(hs("echo via-select"));
+    ex(hs("C15 X41"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X42 workdir ~
+    let h: TbHost = mk_host();
+    h.file_content = str_cat(tb_w("/home"), hs("\n"));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("pwd"));
+    inp.workdir = Some(hs("~"));
+    ex(hs("C15 X42"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X43 foreground timeout note 1.5s
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.wall_ms = 1510;
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("sleep 2; echo slow"));
+    inp.timeout = Some(1500);
+    ex(hs("C15 X43"), &h, tb_execute(&h, p, inp), 1500, false);
+    let pr43: TbPollResult = tb_bg_poll(&h, poll_step(2100, 1, Some(0), None, hs("slow\n")));
+    poll_line(hs("C15 X43poll"), &h, pr43, 590);
+    }
+    {
+    // X44 codemode timeout with truncated output
+    let h: TbHost = mk_host();
+    h.wait_kind = 1;
+    h.file_content = rep_str(hs("b"), 60000);
+    h.wall_ms = 210;
+    let p: TbExecParams = mk_params(proj());
+    p.codemode = true;
+    p.codemode_timeout = true;
+    let inp: TbInput = mk_input(hs("head -c 60000 /dev/zero | tr '\\0' 'b'; sleep 5"));
+    inp.timeout = Some(200);
+    ex(hs("C15 X44"), &h, tb_execute(&h, p, inp), 200, false);
+    }
+    {
+    // X45 opaque without deny, authorize denies shell
+    let h: TbHost = mk_host();
+    h.auth_script.push(auth_ok());
+    h.auth_script.push(auth_err(hs("denied shell")));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("alias x=y"));
+    ex(hs("C15 X45"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X46 exit 255
+    let h: TbHost = mk_host();
+    h.wait_exit = Some(255);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("exit 255"));
+    ex(hs("C15 X46"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X47 SIGABRT self
+    let h: TbHost = mk_host();
+    h.wait_exit = None;
+    h.wait_signal_code = Some(-1);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("kill -ABRT $$"));
+    ex(hs("C15 X47"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X48 invalid UTF-8 output
+    let h: TbHost = mk_host();
+    let inv: Vec<i64> = Vec::new();
+    inv.push(97); inv.push(255); inv.push(98); inv.push(10);
+    h.file_content = bytes_of(inv);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("printf 'a\\377b\\n'"));
+    ex(hs("C15 X48"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X49 max_lines param
+    let h: TbHost = mk_host();
+    h.file_content = hs("1\n2\n3\n4\n");
+    let p: TbExecParams = mk_params(proj());
+    p.has_max_lines = true;
+    p.max_lines = 2;
+    let inp: TbInput = mk_input(hs("printf '1\n2\n3\n4\n'"));
+    ex(hs("C15 X49"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X50 wait_flag running content
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.wait_flag = true;
+    let inp: TbInput = mk_input(hs("echo waited"));
+    inp.background = Some(true);
+    ex(hs("C15 X50"), &h, tb_execute(&h, p, inp), 0, true);
+    }
+    {
+    // X51 foreground ECHILD wait
+    let h: TbHost = mk_host();
+    h.wait_kind = 4;
+    h.file_content = hs("echfg\n");
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("echo echfg"));
+    ex(hs("C15 X51"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X52 background with max_bytes truncation in poll
+    let h: TbHost = mk_host();
+    let p: TbExecParams = mk_params(proj());
+    p.has_max_bytes = true;
+    p.max_bytes = 50;
+    let inp: TbInput = mk_input(hs("head -c 500 /dev/zero | tr '\\0' 'c'"));
+    inp.background = Some(true);
+    ex(hs("C15 X52"), &h, tb_execute(&h, p, inp), 0, false);
+    let pr52: TbPollResult = tb_bg_poll(&h, poll_step(30, 1, Some(0), None, rep_str(hs("c"), 500)));
+    poll_line(hs("C15 X52poll"), &h, pr52, 30);
+    }
+    {
+    // X53 timeout settle reap signal (automation false codemode false stops via automation? use codemode=false automation=true covered; here stops=false path covered X15; timeout+stops Ok arm is dead in OCaml, skip)
+    }
+    {
+    // X54 output exactly at limits via execute
+    let h: TbHost = mk_host();
+    h.file_content = rep_str(hs("d"), 51200);
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("head -c 51200 /dev/zero | tr '\\0' 'd'"));
+    ex(hs("C15 X54"), &h, tb_execute(&h, p, inp), 120000, false);
+    }
+    {
+    // X55 command with workdir relative escape
+    let h: TbHost = mk_host();
+    h.file_content = str_cat(tb_w("/outside"), hs("\n"));
+    let p: TbExecParams = mk_params(proj());
+    let inp: TbInput = mk_input(hs("pwd"));
+    inp.workdir = Some(hs("../outside"));
+    ex(hs("C15 X55"), &h, tb_execute(&h, p, inp), 120000, false);
+}
+
+    }
+fn main() {
+    c11();
+    c0();
+    c1();
+    c2();
+    c3();
+    c4();
+    c5();
+    c6();
+    c7();
+    c8();
+    c9();
+    c10();
+    c12();
+    c13();
+    c14();
+    c15();
+    str_println(hs("HARNESS DONE"));
+}
