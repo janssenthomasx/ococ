@@ -1,0 +1,2261 @@
+// Differential harness for v1_migration: mirrors
+// oracle_v1_migration.ml case-for-case. Canonical lines:
+// strings escaped (\" \\ \n \r \t, other bytes <0x20 or >=0x7f
+// as \xNN), floats as unsigned IEEE bits decimal. The fixture
+// directory is the literal "/cwd" (the oracle's canon maps its
+// real fixture path to /cwd). Float inputs are IEEE bit
+// constants, never float literals.
+@import "../src/v1_migration.sla";
+
+fn h_hex2(b: i64) -> Str {
+    let digits: Str = vm_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    out.push(vm_byte(digits, b >> 4) as u8);
+    out.push(vm_byte(digits, b & 15) as u8);
+    return str_from_vec(out);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: i64 = 0;
+    while i < vm_len(s) {
+        let b: i64 = vm_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b < 32 || b >= 127 {
+            out.push(92);
+            out.push(120);
+            let h: Str = h_hex2(b);
+            out.push(vm_byte(h, 0) as u8);
+            out.push(vm_byte(h, 1) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn h_line(s: Str) { str_println(s); }
+fn h_b(b: bool) -> Str { if b { return vm_s("1"); }; return vm_s("0"); }
+fn h_opt(o: Option<Str>) -> Str {
+    return match o { None => { vm_s("-") }, Some(v) => { h_esc(v) } };
+}
+fn h_ob(o: Option<bool>) -> Str {
+    return match o { None => { vm_s("-") }, Some(v) => { h_b(v) } };
+}
+fn h_oi(o: Option<i64>) -> Str {
+    return match o { None => { vm_s("-") }, Some(v) => { vm_i64_str(v) } };
+}
+fn h_obits(o: Option<u64>) -> Str {
+    return match o { None => { vm_s("-") }, Some(v) => { vm_u64_str(v) } };
+}
+fn h_jshow(j: &JsonT) -> Str { return h_esc(jsonm_to_string(j)); }
+fn h_jshow_v(j: JsonT) -> Str { return h_jshow(&j); }
+fn h_status_json(status: VmStatus) -> Str {
+    let j: JsonT = vm_status_to_json(&status);
+    return h_jshow(&j);
+}
+fn h_oj(o: Option<JsonT>) -> Str {
+    return match o { None => { vm_s("-") }, Some(v) => { h_jshow(&v) } };
+}
+fn h_parse(s: Str) -> JsonT {
+    return match jsonm_parse(s) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+fn h_cat(parts: Vec<Str>) -> Str {
+    let out: Str = vm_s("");
+    let i: i64 = 0;
+    while i < len(parts) { out = str_cat(out, parts[i]); i = i + 1; }
+    return out;
+}
+fn h_parts2(a: Str, b: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+fn h_parts3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+fn h_parts4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    return out;
+}
+fn h_parts5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    out.push(e);
+    return out;
+}
+fn h_parts6(a: Str, b: Str, c: Str, d: Str, e: Str, f: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    out.push(e);
+    out.push(f);
+    return out;
+}
+
+// ---------- A: direct helpers ----------
+
+fn h_a1() {
+    h_line(vm_cat(vm_s("A1.req "), h_status_json(VmStatus::Required)));
+    h_line(vm_cat(vm_s("A1.comp "), h_status_json(VmStatus::Completed)));
+    let p0: VmProgress = VmProgress { label: vm_s("L"), numerator: None, denominator: None };
+    h_line(vm_cat(vm_s("A1.run0 "), h_status_json(VmStatus::Running(p0))));
+    let p1: VmProgress = VmProgress { label: vm_s("L\"x"), numerator: Some(3), denominator: None };
+    h_line(vm_cat(vm_s("A1.run1 "), h_status_json(VmStatus::Running(p1))));
+    let p2: VmProgress = VmProgress { label: vm_s(""), numerator: Some(-1), denominator: Some(0) };
+    h_line(vm_cat(vm_s("A1.run2 "), h_status_json(VmStatus::Running(p2))));
+    h_line(vm_cat(vm_s("A1.err "), h_status_json(VmStatus::Error(vm_s("boom\n\"x\"")))));
+}
+
+fn h_a2() {
+    let cases: Vec<u64> = Vec::new();
+    cases.push(0);
+    cases.push(9223372036854775808);
+    cases.push(4607182418800017408);
+    cases.push(13832806255468478464);
+    cases.push(4591870180066957722);
+    cases.push(4831355200913801216);
+    cases.push(4845873199050653695);
+    cases.push(4845873199050653696);
+    cases.push(4921056587992461136);
+    cases.push(4502148214488346440);
+    cases.push(1);
+    cases.push(9218868437227405311);
+    cases.push(9218868437227405312);
+    cases.push(18442240474082181120);
+    cases.push(9221120237041090561);
+    cases.push(4728057454355442549);
+    cases.push(4613205983301625446);
+    cases.push(4906019910204099648);
+    cases.push(4547007122018943789);
+    cases.push(4532020583610935537);
+    cases.push(4599075939470750516);
+    cases.push(4614256656552045848);
+    cases.push(4532020583610935537);
+    cases.push(4862596447618666293);
+    cases.push(4463399334375249557);
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_line(h_cat(h_parts5(vm_s("A2."), vm_i64_str(i), vm_s(" "), vm_u64_str(cases[i]), vm_cat(vm_s(" -> "), h_jshow_v(vm_json_float(cases[i]))))));
+        i = i + 1;
+    }
+    let nnan: u64 = 18444492273895866368;
+    h_line(h_cat(h_parts3(vm_s("A2.nan "), vm_u64_str(nnan), vm_cat(vm_s(" -> "), h_jshow_v(vm_json_float(nnan))))));
+}
+
+fn h_a3() {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(vm_s("1e2"));
+    raws.push(vm_s("1.5"));
+    raws.push(vm_s("-0"));
+    raws.push(vm_s("9007199254740993"));
+    raws.push(vm_s("9007199254740991"));
+    raws.push(vm_s("-9007199254740992"));
+    raws.push(vm_s("1e999"));
+    raws.push(vm_s("1e-999"));
+    raws.push(vm_s("5e-324"));
+    raws.push(vm_s("2.675"));
+    raws.push(vm_s("0.30000000000000004"));
+    raws.push(vm_s("123456789.123456789"));
+    raws.push(vm_s("1E+5"));
+    raws.push(vm_s("0"));
+    raws.push(vm_s("-1"));
+    raws.push(vm_s("3.0"));
+    raws.push(vm_s("1e21"));
+    raws.push(vm_s("0.1"));
+    raws.push(vm_s("2.5e-10"));
+    raws.push(vm_s("1.7976931348623157e308"));
+    raws.push(vm_s("1.8e308"));
+    raws.push(vm_s("4.9e-324"));
+    raws.push(vm_s("2.4e-324"));
+    raws.push(vm_s("1e-323"));
+    let i: i64 = 0;
+    while i < len(raws) {
+        let v: JsonT = JsonT::JNumber(raws[i]);
+        h_line(h_cat(h_parts6(
+            vm_s("A3."),
+            vm_i64_str(i),
+            vm_cat(vm_s(" "), h_esc(raws[i])),
+            vm_cat(vm_s(" f="), h_obits(vm_as_float_bits(&v))),
+            vm_cat(vm_s(" i="), h_oi(vm_as_int(&v))),
+            vm_s(""))));
+        i = i + 1;
+    }
+    let obj: JsonT = h_parse(vm_s("{\"a\":1.5,\"b\":true,\"c\":\"x\",\"d\":-3,\"e\":null}"));
+    h_line(h_cat(h_parts6(
+        vm_s("A3.obj fs="),
+        h_opt(vm_fstring(vm_s("c"), &obj)),
+        vm_cat(vm_s(" fb="), h_ob(vm_fbool(vm_s("b"), &obj))),
+        vm_cat(vm_s(" ff="), h_obits(vm_ffloat(vm_s("a"), &obj))),
+        vm_cat(vm_s(" fi="), h_oi(vm_fint(vm_s("d"), &obj))),
+        vm_cat(vm_s(" nn="), h_oi(vm_nonneg_int(vm_s("d"), &obj))))));
+    h_line(h_cat(h_parts5(
+        vm_s("A3.miss fs="),
+        h_opt(vm_fstring(vm_s("z"), &obj)),
+        vm_cat(vm_s(" fb="), h_ob(vm_fbool(vm_s("z"), &obj))),
+        vm_cat(vm_s(" ff="), h_obits(vm_ffloat(vm_s("z"), &obj))),
+        vm_cat(vm_s(" fi="), h_oi(vm_fint(vm_s("z"), &obj))))));
+    let arr: JsonT = h_parse(vm_s("[1,2]"));
+    h_line(h_cat(h_parts3(
+        vm_s("A3.arr fs="),
+        h_opt(vm_fstring(vm_s("a"), &arr)),
+        vm_cat(vm_s(" isobj="), h_b(vm_is_object(&arr))))));
+    h_line(vm_cat(vm_s("A3.isobj2 "), h_b(vm_is_object(&obj))));
+}
+
+fn h_a4() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s(""));
+    cases.push(vm_s("abc"));
+    cases.push(vm_s("%41%42"));
+    cases.push(vm_s("%4"));
+    cases.push(vm_s("%"));
+    cases.push(vm_s("%%41"));
+    cases.push(vm_s("%zz"));
+    cases.push(vm_s("%2G"));
+    cases.push(vm_s("a%20b"));
+    cases.push(vm_s("%e2%9c%93"));
+    cases.push(vm_s("%FF"));
+    cases.push(vm_s("%ff"));
+    cases.push(vm_s("100%"));
+    cases.push(vm_s("%4a%4A"));
+    cases.push(vm_s("a+b"));
+    cases.push(vm_s("%25"));
+    cases.push(vm_s("%252"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_line(h_cat(h_parts5(vm_s("A4."), vm_i64_str(i), vm_cat(vm_s(" "), h_esc(cases[i])), vm_s(" -> "), h_esc(vm_percent_decode(cases[i])))));
+        i = i + 1;
+    }
+}
+
+fn h_a5() {
+    let sources: Vec<Str> = Vec::new();
+    sources.push(vm_s(""));
+    sources.push(vm_s("a"));
+    sources.push(vm_s("msg_1234567890abcdef"));
+    sources.push(vm_s("x"));
+    sources.push(vm_s("msg_aaaaaaaaaaaaaaaaaaaa"));
+    let i: i64 = 0;
+    while i < len(sources) {
+        let used: Vec<Str> = Vec::new();
+        let id: Str = vm_synthetic_id(sources[i], &used);
+        h_line(h_cat(h_parts5(vm_s("A5."), vm_i64_str(i), vm_cat(vm_s(" "), h_esc(sources[i])), vm_s(" -> "), h_esc(id))));
+        let id2: Str = vm_synthetic_id(sources[i], &used);
+        h_line(h_cat(h_parts4(vm_s("A5."), vm_i64_str(i), vm_s(".salt "), h_esc(id2))));
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts6(
+        vm_s("A5.sw "),
+        h_b(vm_starts_with(vm_s("ab"), vm_s("abc"))),
+        vm_cat(vm_s(" "), h_b(vm_starts_with(vm_s("abc"), vm_s("ab")))),
+        vm_cat(vm_s(" "), h_b(vm_starts_with(vm_s(""), vm_s("ab")))),
+        vm_s(""),
+        vm_s(""))));
+}
+
+fn h_a6() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("{\"name\":\"MessageOutputLengthError\",\"data\":{}}"));
+    cases.push(vm_s("{\"name\":\"MessageOutputLengthError\"}"));
+    cases.push(vm_s("{\"name\":\"MessageOutputLengthError\",\"data\":[]}"));
+    cases.push(vm_s("{\"name\":\"ProviderAuthError\",\"data\":{\"providerID\":\"p\",\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"name\":\"ProviderAuthError\",\"data\":{\"providerID\":\"p\"}}"));
+    cases.push(vm_s("{\"name\":\"ProviderAuthError\",\"data\":{\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"name\":\"MessageAbortedError\",\"data\":{\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"name\":\"ContextOverflowError\",\"data\":{}}"));
+    cases.push(vm_s("{\"name\":\"ContentFilterError\",\"data\":{\"message\":3}}"));
+    cases.push(vm_s("{\"name\":\"UnknownError\",\"data\":{\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"name\":\"StructuredOutputError\",\"data\":{\"message\":\"m\",\"retries\":2}}"));
+    cases.push(vm_s("{\"name\":\"StructuredOutputError\",\"data\":{\"message\":\"m\",\"retries\":-1}}"));
+    cases.push(vm_s("{\"name\":\"StructuredOutputError\",\"data\":{\"message\":\"m\",\"retries\":1.5}}"));
+    cases.push(vm_s("{\"name\":\"StructuredOutputError\",\"data\":{\"message\":\"m\",\"retries\":1e2}}"));
+    cases.push(vm_s("{\"name\":\"APIError\",\"data\":{\"message\":\"m\",\"isRetryable\":false}}"));
+    cases.push(vm_s("{\"name\":\"APIError\",\"data\":{\"message\":\"m\",\"isRetryable\":\"yes\"}}"));
+    cases.push(vm_s("{\"name\":\"Nope\",\"data\":{\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"data\":{\"message\":\"m\"}}"));
+    cases.push(vm_s("{\"name\":3,\"data\":{}}"));
+    cases.push(vm_s("[]"));
+    cases.push(vm_s("\"str\""));
+    cases.push(vm_s("null"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let parsed_case: JsonT = h_parse(cases[i]);
+        let out: Str = match vm_decode_error(&parsed_case) {
+            Some(v) => { h_jshow(&v) },
+            None => { vm_s("-") }
+        };
+        h_line(h_cat(h_parts4(vm_s("A6."), vm_i64_str(i), vm_s(" "), out)));
+        i = i + 1;
+    }
+}
+
+fn h_a7() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("{\"type\":\"text\",\"text\":\"hi\"}"));
+    cases.push(vm_s("{\"type\":\"text\"}"));
+    cases.push(vm_s("{\"type\":\"text\",\"text\":\"hi\",\"metadata\":{}}"));
+    cases.push(vm_s("{\"type\":\"text\",\"text\":\"hi\",\"metadata\":[]}"));
+    cases.push(vm_s("{\"type\":\"reasoning\",\"text\":\"r\",\"time\":{\"start\":5}}"));
+    cases.push(vm_s("{\"type\":\"reasoning\",\"text\":\"r\",\"time\":{\"start\":-1}}"));
+    cases.push(vm_s("{\"type\":\"reasoning\",\"text\":\"r\"}"));
+    cases.push(vm_s("{\"type\":\"file\",\"mime\":\"image/png\",\"url\":\"data:,x\"}"));
+    cases.push(vm_s("{\"type\":\"file\",\"mime\":\"image/png\"}"));
+    cases.push(vm_s("{\"type\":\"agent\",\"name\":\"a\"}"));
+    cases.push(vm_s("{\"type\":\"agent\"}"));
+    cases.push(vm_s("{\"type\":\"compaction\",\"auto\":true}"));
+    cases.push(vm_s("{\"type\":\"compaction\",\"auto\":\"x\"}"));
+    cases.push(vm_s("{\"type\":\"subtask\",\"prompt\":\"p\",\"description\":\"d\",\"agent\":\"a\"}"));
+    cases.push(vm_s("{\"type\":\"subtask\",\"prompt\":\"p\",\"agent\":\"a\"}"));
+    cases.push(vm_s("{\"type\":\"retry\",\"attempt\":1,\"error\":{\"name\":\"UnknownError\",\"data\":{\"message\":\"m\"}},\"time\":{\"created\":3}}"));
+    cases.push(vm_s("{\"type\":\"retry\",\"attempt\":-1,\"error\":{\"name\":\"UnknownError\",\"data\":{\"message\":\"m\"}},\"time\":{\"created\":3}}"));
+    cases.push(vm_s("{\"type\":\"retry\",\"attempt\":1,\"error\":{\"name\":\"Nope\",\"data\":{}},\"time\":{\"created\":3}}"));
+    cases.push(vm_s("{\"type\":\"step-start\"}"));
+    cases.push(vm_s("{\"type\":\"step-start\",\"snapshot\":\"s\"}"));
+    cases.push(vm_s("{\"type\":\"step-finish\",\"reason\":\"stop\",\"cost\":1.5,\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}}}"));
+    cases.push(vm_s("{\"type\":\"step-finish\",\"reason\":\"stop\",\"cost\":1.5,\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4}}}"));
+    cases.push(vm_s("{\"type\":\"snapshot\",\"snapshot\":\"abc\"}"));
+    cases.push(vm_s("{\"type\":\"patch\",\"hash\":\"h\",\"files\":[\"a\",\"b\"]}"));
+    cases.push(vm_s("{\"type\":\"patch\",\"hash\":\"h\",\"files\":[\"a\",3]}"));
+    cases.push(vm_s("{\"type\":\"patch\",\"hash\":\"h\",\"files\":\"a\"}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"pending\",\"raw\":\"r\",\"input\":{}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"pending\",\"input\":{}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"running\",\"input\":{},\"time\":{\"start\":1}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":1,\"end\":2}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":[],\"time\":{\"start\":1,\"end\":2}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":\"e\",\"time\":{\"start\":1,\"end\":2}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":\"e\",\"time\":{\"start\":1}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"weird\",\"input\":{}}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"pending\",\"raw\":\"r\",\"input\":[]}}"));
+    cases.push(vm_s("{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"pending\",\"raw\":\"r\",\"input\":{}}}"));
+    cases.push(vm_s("{\"type\":\"unknown\"}"));
+    cases.push(vm_s("{\"text\":\"hi\"}"));
+    cases.push(vm_s("{\"type\":42,\"text\":\"hi\"}"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let parsed_case: JsonT = h_parse(cases[i]);
+        h_line(h_cat(h_parts4(vm_s("A7."), vm_i64_str(i), vm_s(" "), h_b(vm_valid_part(&parsed_case)))));
+        i = i + 1;
+    }
+}
+
+fn h_a8() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"https://x/y\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,SGVsbG8=\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,SGVsbG8\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,!!bad!!\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,Q\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,QQ\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,QQ==\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain;base64,S G V s\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain,Hello%20World\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:,a%2fb\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:text/plain\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:\"}"));
+    cases.push(vm_s("{\"url\":\"data:,x\"}"));
+    cases.push(vm_s("{\"mime\":\"image/png\",\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"filename\":\"a.png\",\"source\":{\"type\":\"resource\",\"uri\":\"file:///a.png\",\"text\":{\"value\":\"@a.png\",\"start\":2,\"end\":8}}}"));
+    cases.push(vm_s("{\"mime\":\"image/png\",\"url\":\"data:,x\",\"source\":{\"type\":\"file\",\"uri\":\"file:///a\"}}"));
+    cases.push(vm_s("{\"mime\":\"image/png\",\"url\":\"data:,x\",\"source\":{\"type\":\"resource\"}}"));
+    cases.push(vm_s("{\"mime\":\"image/png\",\"url\":\"data:,x\",\"source\":{\"text\":{\"value\":\"v\",\"start\":\"s\",\"end\":3}}}"));
+    cases.push(vm_s("{\"mime\":\"image/png\",\"url\":\"data:,x\",\"source\":{\"text\":{\"value\":\"v\",\"start\":1.5,\"end\":3}}}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:;base64,AAEC\"}"));
+    cases.push(vm_s("{\"mime\":\"text/plain\",\"url\":\"data:x;base64;charset=utf-8,SGVsbG8=\"}"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let part: JsonT = h_parse(cases[i]);
+        let migrated: Vec<JsonT> = vm_migrate_file(&part);
+        let texts: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(migrated) { texts.push(jsonm_to_string(&migrated[j])); j = j + 1; }
+        h_line(h_cat(h_parts6(
+            vm_s("A8."),
+            vm_i64_str(i),
+            vm_s(" files="),
+            h_esc(vm_join_strs(&texts, vm_s(","))),
+            vm_s(" unavail="),
+            h_esc(vm_unavailable_file(&part)))));
+        i = i + 1;
+    }
+    let unavail: Vec<Str> = Vec::new();
+    unavail.push(vm_s("{\"mime\":\"m\",\"url\":\"u\",\"filename\":\"f.txt\"}"));
+    unavail.push(vm_s("{\"mime\":\"m\",\"url\":\"u\",\"source\":{\"type\":\"resource\",\"uri\":\"file:///x\"}}"));
+    unavail.push(vm_s("{\"url\":\"u\"}"));
+    unavail.push(vm_s("{}"));
+    i = 0;
+    while i < len(unavail) {
+        let parsed_case: JsonT = h_parse(unavail[i]);
+        h_line(h_cat(h_parts4(vm_s("A8u."), vm_i64_str(i), vm_s(" "), h_esc(vm_unavailable_file(&parsed_case)))));
+        i = i + 1;
+    }
+}
+
+fn h_a9_with_json(name: Str) -> JsonT {
+    let data_fields: Vec<JsonTField> = Vec::new();
+    data_fields.push(vm_jfield(vm_s("message"), vm_jstr(vm_s("msg!"))));
+    let with_fields: Vec<JsonTField> = Vec::new();
+    with_fields.push(vm_jfield(vm_s("name"), vm_jstr(name)));
+    with_fields.push(vm_jfield(vm_s("data"), JsonT::JObject(data_fields)));
+    return JsonT::JObject(with_fields);
+}
+
+fn h_a9_without_json(name: Str) -> JsonT {
+    let without_fields: Vec<JsonTField> = Vec::new();
+    without_fields.push(vm_jfield(vm_s("name"), vm_jstr(name)));
+    let empty_fields: Vec<JsonTField> = Vec::new();
+    without_fields.push(vm_jfield(vm_s("data"), JsonT::JObject(empty_fields)));
+    return JsonT::JObject(without_fields);
+}
+
+fn h_a9_error_case(i: i64, name: Str) {
+    let with_json: JsonT = h_a9_with_json(name);
+    let without_json: JsonT = h_a9_without_json(name);
+    let left: Str = h_jshow_v(vm_migrate_error(&with_json));
+    let right: Str = h_jshow_v(vm_migrate_error(&without_json));
+    h_line(h_cat(h_parts5(
+        vm_s("A9."),
+        vm_i64_str(i),
+        vm_cat(vm_s(" "), left),
+        vm_s(" | "),
+        right)));
+}
+
+fn h_a9_errors() {
+    let names: Vec<Str> = Vec::new();
+    names.push(vm_s("ProviderAuthError"));
+    names.push(vm_s("ContentFilterError"));
+    names.push(vm_s("ContextOverflowError"));
+    names.push(vm_s("StructuredOutputError"));
+    names.push(vm_s("MessageOutputLengthError"));
+    names.push(vm_s("MessageAbortedError"));
+    names.push(vm_s("APIError"));
+    names.push(vm_s("UnknownError"));
+    names.push(vm_s("Other"));
+    names.push(vm_s(""));
+    let i: i64 = 0;
+    while i < len(names) {
+        h_a9_error_case(i, names[i]);
+        i = i + 1;
+    }
+    let null_json: JsonT = JsonT::JNull;
+    h_line(vm_cat(vm_s("A9.bare "), h_jshow_v(vm_migrate_error(&null_json))));
+}
+
+fn h_a9_finishes() {
+    let finishes: Vec<Option<Str>> = Vec::new();
+    let none_finish: Option<Str> = None;
+    finishes.push(none_finish);
+    finishes.push(Some(vm_s("stop")));
+    finishes.push(Some(vm_s("length")));
+    finishes.push(Some(vm_s("tool-calls")));
+    finishes.push(Some(vm_s("content-filter")));
+    finishes.push(Some(vm_s("error")));
+    finishes.push(Some(vm_s("unknown")));
+    finishes.push(Some(vm_s("bogus")));
+    finishes.push(Some(vm_s("")));
+    let i: i64 = 0;
+    while i < len(finishes) {
+        h_line(h_cat(h_parts4(vm_s("A9f."), vm_i64_str(i), vm_s(" "), h_opt(vm_normalize_finish(finishes[i])))));
+        i = i + 1;
+    }
+}
+
+fn h_a9() {
+    h_a9_errors();
+    h_a9_finishes();
+}
+
+fn h_a10() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("{\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"cmd\":\"ls\"},\"output\":\"out\",\"metadata\":{\"k\":1},\"time\":{\"start\":10,\"end\":20}}}"));
+    cases.push(vm_s("{\"callID\":\"c1\",\"tool\":\"bash\",\"metadata\":{\"native\":true},\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"out\",\"time\":{\"start\":10,\"end\":20,\"compacted\":5}}}"));
+    cases.push(vm_s("{\"callID\":\"c1\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"attachments\":[{\"url\":\"data:,x\",\"mime\":\"text/plain\",\"filename\":\"a.txt\"},{\"url\":\"u2\",\"mime\":\"m2\"},{\"mime\":\"m3\"}],\"time\":{\"start\":1,\"end\":2}}}"));
+    cases.push(vm_s("{\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"attachments\":\"nope\",\"time\":{}}}"));
+    cases.push(vm_s("{\"callID\":\"c2\",\"tool\":\"edit\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":\"bad\",\"metadata\":{\"output\":\"partial\"},\"time\":{\"start\":3,\"end\":4}}}"));
+    cases.push(vm_s("{\"callID\":\"c2\",\"tool\":\"edit\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":\"bad\",\"time\":{\"start\":3,\"end\":4}}}"));
+    cases.push(vm_s("{\"callID\":\"c2\",\"tool\":\"edit\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":\"bad\",\"metadata\":{},\"time\":{}}}"));
+    cases.push(vm_s("{\"callID\":\"c3\",\"tool\":\"write\",\"state\":{\"status\":\"running\",\"input\":{},\"metadata\":{\"m\":2},\"time\":{\"start\":7}}}"));
+    cases.push(vm_s("{\"callID\":\"c3\",\"tool\":\"write\",\"state\":{\"status\":\"running\",\"input\":{},\"time\":{}}}"));
+    cases.push(vm_s("{\"callID\":\"c4\",\"tool\":\"task\",\"state\":{\"status\":\"pending\",\"input\":{},\"raw\":\"r\"}}"));
+    cases.push(vm_s("{\"callID\":\"c5\",\"tool\":\"skill\",\"state\":{\"status\":\"weird\",\"input\":{}}}"));
+    cases.push(vm_s("{\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"time\":{\"start\":1,\"end\":2}}}"));
+    cases.push(vm_s("{}"));
+    cases.push(vm_s("{\"callID\":\"c6\",\"tool\":\"bash\"}"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let parsed_case: JsonT = h_parse(cases[i]);
+        h_line(h_cat(h_parts4(vm_s("A10."), vm_i64_str(i), vm_s(" "), h_jshow_v(vm_migrate_tool(&parsed_case, 999)))));
+        i = i + 1;
+    }
+}
+
+fn h_projected(id: Str, type_: Str, data: JsonT) -> VmProjected {
+    return VmProjected {
+        id: id,
+        session_id: vm_s("ses"),
+        type_: type_,
+        seq: 0,
+        time_created: 100,
+        time_updated: 100,
+        data: data,
+    };
+}
+
+fn h_tool_item(name: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vm_jfield(vm_s("type"), vm_jstr(vm_s("tool"))));
+    fields.push(vm_jfield(vm_s("name"), vm_jstr(name)));
+    return JsonT::JObject(fields);
+}
+
+fn h_assistant_with_tools(names: &Vec<Str>) -> VmProjected {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        items.push(h_tool_item(names[i]));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vm_jfield(vm_s("content"), JsonT::JArray(items)));
+    return h_projected(vm_s("a1"), vm_s("assistant"), JsonT::JObject(fields));
+}
+
+fn h_names(list: &Vec<Str>) -> Vec<Str> { return list; }
+
+fn h_a11_case(label: Str, cases: &Vec<VmProjected>) {
+    h_line(h_cat(h_parts3(label, h_opt(vm_legacy_tool_notice(cases)), vm_s(""))));
+}
+
+fn h_names1(a: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_names2(a: Str, b: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_names3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_names4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    return out;
+}
+
+fn h_names5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    out.push(e);
+    return out;
+}
+
+fn h_a11_tools_case(label: Str, names: &Vec<Str>) {
+    let cases: Vec<VmProjected> = Vec::new();
+    cases.push(h_assistant_with_tools(names));
+    h_a11_case(label, &cases);
+}
+
+fn h_compaction_row(id: Str) -> VmProjected {
+    let empty_fields: Vec<JsonTField> = Vec::new();
+    return h_projected(id, vm_s("compaction"), JsonT::JObject(empty_fields));
+}
+
+fn h_a11_part1() {
+    let cases: Vec<VmProjected> = Vec::new();
+    h_line(h_cat(h_parts4(vm_s("A11.0 empty "), h_opt(vm_legacy_tool_notice(&cases)), vm_s(""), vm_s(""))));
+    let n1: Vec<Str> = h_names1(vm_s("read"));
+    h_a11_tools_case(vm_s("A11.1 none "), &n1);
+    let n2: Vec<Str> = h_names1(vm_s("bash"));
+    h_a11_tools_case(vm_s("A11.2 bash "), &n2);
+    let n3: Vec<Str> = h_names2(vm_s("task"), vm_s("bash"));
+    h_a11_tools_case(vm_s("A11.3 rename2 "), &n3);
+    let n4: Vec<Str> = h_names3(vm_s("apply_patch"), vm_s("bash"), vm_s("task"));
+    h_a11_tools_case(vm_s("A11.4 rename3 "), &n4);
+    let n5: Vec<Str> = h_names1(vm_s("task"));
+    h_a11_tools_case(vm_s("A11.5 taskonly "), &n5);
+    let n6: Vec<Str> = h_names1(vm_s("edit"));
+    h_a11_tools_case(vm_s("A11.6 path1 "), &n6);
+    let n7: Vec<Str> = h_names3(vm_s("write"), vm_s("read"), vm_s("edit"));
+    h_a11_tools_case(vm_s("A11.7 path3 "), &n7);
+    let n8: Vec<Str> = h_names1(vm_s("skill"));
+    h_a11_tools_case(vm_s("A11.8 skill "), &n8);
+    let n9: Vec<Str> = h_names1(vm_s("todowrite"));
+    h_a11_tools_case(vm_s("A11.9 removed "), &n9);
+    let n10: Vec<Str> = h_names5(vm_s("bash"), vm_s("read"), vm_s("skill"), vm_s("todowrite"), vm_s("task"));
+    h_a11_tools_case(vm_s("A11.10 all "), &n10);
+    let n11: Vec<Str> = h_names4(vm_s("bash"), vm_s("bash"), vm_s("read"), vm_s("read"));
+    h_a11_tools_case(vm_s("A11.11 dup "), &n11);
+}
+
+fn h_push_assistant(cases: &Vec<VmProjected>, names: &Vec<Str>) {
+    cases.push(h_assistant_with_tools(names));
+}
+
+fn h_push_compaction(cases: &Vec<VmProjected>, id: Str) {
+    cases.push(h_compaction_row(id));
+}
+
+fn h_a11_case12() {
+    let n2: Vec<Str> = h_names1(vm_s("bash"));
+    let names: Vec<Str> = h_names1(vm_s("read"));
+    let c12: Vec<VmProjected> = Vec::new();
+    h_push_assistant(&c12, &n2);
+    h_push_compaction(&c12, vm_s("c1"));
+    h_push_assistant(&c12, &names);
+    h_a11_case(vm_s("A11.12 before-compaction "), &c12);
+}
+
+fn h_a11_case13() {
+    let n2: Vec<Str> = h_names1(vm_s("bash"));
+    let c13: Vec<VmProjected> = Vec::new();
+    h_push_compaction(&c13, vm_s("c1"));
+    h_push_assistant(&c13, &n2);
+    h_a11_case(vm_s("A11.13 after-compaction "), &c13);
+}
+
+fn h_a11_case14() {
+    let n2: Vec<Str> = h_names1(vm_s("bash"));
+    let c14: Vec<VmProjected> = Vec::new();
+    let assistant14: VmProjected = h_assistant_with_tools(&n2);
+    c14.push(h_projected(vm_s("u1"), vm_s("user"), assistant14.data));
+    h_a11_case(vm_s("A11.14 user-tools-ignored "), &c14);
+}
+
+fn h_a11_case15() {
+    let c15: Vec<VmProjected> = Vec::new();
+    let ef15: Vec<JsonTField> = Vec::new();
+    c15.push(h_projected(vm_s("a1"), vm_s("assistant"), JsonT::JObject(ef15)));
+    h_a11_case(vm_s("A11.15 no-content "), &c15);
+}
+
+fn h_a11_case16() {
+    let c16: Vec<VmProjected> = Vec::new();
+    let f16: Vec<JsonTField> = Vec::new();
+    f16.push(vm_jfield(vm_s("content"), vm_jstr(vm_s("x"))));
+    c16.push(h_projected(vm_s("a1"), vm_s("assistant"), JsonT::JObject(f16)));
+    h_a11_case(vm_s("A11.16 content-not-array "), &c16);
+}
+
+fn h_a11_case17_data() -> JsonT {
+    let item_fields: Vec<JsonTField> = Vec::new();
+    item_fields.push(vm_jfield(vm_s("type"), vm_jstr(vm_s("tool"))));
+    let items17: Vec<JsonT> = Vec::new();
+    items17.push(JsonT::JObject(item_fields));
+    let f17: Vec<JsonTField> = Vec::new();
+    f17.push(vm_jfield(vm_s("content"), JsonT::JArray(items17)));
+    return JsonT::JObject(f17);
+}
+
+fn h_a11_case17() {
+    let c17: Vec<VmProjected> = Vec::new();
+    c17.push(h_projected(vm_s("a1"), vm_s("assistant"), h_a11_case17_data()));
+    h_a11_case(vm_s("A11.17 tool-no-name "), &c17);
+}
+
+fn h_a11_case18() {
+    let n2: Vec<Str> = h_names1(vm_s("bash"));
+    let n5: Vec<Str> = h_names1(vm_s("task"));
+    let n8: Vec<Str> = h_names1(vm_s("skill"));
+    let c18: Vec<VmProjected> = Vec::new();
+    h_push_assistant(&c18, &n2);
+    h_push_compaction(&c18, vm_s("c1"));
+    h_push_assistant(&c18, &n5);
+    h_push_compaction(&c18, vm_s("c2"));
+    h_push_assistant(&c18, &n8);
+    h_a11_case(vm_s("A11.18 two-compactions "), &c18);
+}
+
+fn h_a11_part2() {
+    h_a11_case12();
+    h_a11_case13();
+    h_a11_case14();
+    h_a11_case15();
+    h_a11_case16();
+    h_a11_case17();
+    h_a11_case18();
+}
+
+fn h_a11() {
+    h_a11_part1();
+    h_a11_part2();
+}
+
+fn h_a12() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("0x10"));
+    cases.push(vm_s("0o17"));
+    cases.push(vm_s("0b101"));
+    cases.push(vm_s("1_000"));
+    cases.push(vm_s("0x_1"));
+    cases.push(vm_s("1__2"));
+    cases.push(vm_s("_1"));
+    cases.push(vm_s("1_"));
+    cases.push(vm_s("+5"));
+    cases.push(vm_s("-0"));
+    cases.push(vm_s(" 5"));
+    cases.push(vm_s("5 "));
+    cases.push(vm_s("4611686018427387903"));
+    cases.push(vm_s("4611686018427387904"));
+    cases.push(vm_s("-4611686018427387904"));
+    cases.push(vm_s("-4611686018427387905"));
+    cases.push(vm_s("0XFF"));
+    cases.push(vm_s("08"));
+    cases.push(vm_s("0b2"));
+    cases.push(vm_s(""));
+    cases.push(vm_s("-"));
+    cases.push(vm_s("0x"));
+    cases.push(vm_s("0o8"));
+    cases.push(vm_s("99999999999999999999999999"));
+    cases.push(vm_s("0b_101"));
+    cases.push(vm_s("0o_7"));
+    cases.push(vm_s("+0x1f"));
+    cases.push(vm_s("-0b11"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let row: Vec<Option<Str>> = Vec::new();
+        row.push(Some(cases[i]));
+        h_line(h_cat(h_parts5(vm_s("A12."), vm_i64_str(i), vm_cat(vm_s(" "), h_esc(cases[i])), vm_s(" "), h_oi(vm_int_of_row(Some(row))))));
+        i = i + 1;
+    }
+    h_line(vm_cat(vm_s("A12.none "), h_oi(vm_int_of_row(None))));
+    let empty_row: Vec<Option<Str>> = Vec::new();
+    h_line(vm_cat(vm_s("A12.empty "), h_oi(vm_int_of_row(Some(empty_row)))));
+    let two_row: Vec<Option<Str>> = Vec::new();
+    two_row.push(Some(vm_s("1")));
+    two_row.push(Some(vm_s("2")));
+    h_line(vm_cat(vm_s("A12.two "), h_oi(vm_int_of_row(Some(two_row)))));
+    let null_row: Vec<Option<Str>> = Vec::new();
+    let none_cell: Option<Str> = None;
+    null_row.push(none_cell);
+    h_line(vm_cat(vm_s("A12.null "), h_oi(vm_int_of_row(Some(null_row)))));
+}
+
+// ---------- C: transform_session ----------
+
+fn h_sm(id: Str, tc: i64, tu: i64, data: Str) -> VmSourceMessage {
+    return VmSourceMessage {
+        id: id,
+        session_id: vm_s("ses1"),
+        time_created: tc,
+        time_updated: tu,
+        data: data,
+    };
+}
+
+fn h_sp(pid: Str, mid: Str, tc: i64, tu: i64, data: Str) -> VmSourcePart {
+    return VmSourcePart {
+        part_id: pid,
+        message_id: mid,
+        part_session_id: vm_s("ses1"),
+        part_time_created: tc,
+        part_time_updated: tu,
+        part_data: data,
+    };
+}
+
+fn h_user_json(agent: Str, provider: Str, model: Str, created: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(vm_s("{\"role\":\"user\",\"time\":{\"created\":"));
+    parts.push(created);
+    parts.push(vm_s("},\"agent\":"));
+    parts.push(h_esc(agent));
+    parts.push(vm_s(",\"model\":{\"providerID\":"));
+    parts.push(h_esc(provider));
+    parts.push(vm_s(",\"modelID\":"));
+    parts.push(h_esc(model));
+    parts.push(vm_s("}}"));
+    return h_cat(parts);
+}
+
+fn h_user_json_variant(agent: Str, provider: Str, model: Str, created: Str, variant: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(vm_s("{\"role\":\"user\",\"time\":{\"created\":"));
+    parts.push(created);
+    parts.push(vm_s("},\"agent\":"));
+    parts.push(h_esc(agent));
+    parts.push(vm_s(",\"model\":{\"providerID\":"));
+    parts.push(h_esc(provider));
+    parts.push(vm_s(",\"modelID\":"));
+    parts.push(h_esc(model));
+    parts.push(vm_s(",\"variant\":"));
+    parts.push(h_esc(variant));
+    parts.push(vm_s("}}"));
+    return h_cat(parts);
+}
+
+fn h_tokens_json(i: Str, o: Str, r: Str, cr: Str, cw: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(vm_s("{\"input\":"));
+    parts.push(i);
+    parts.push(vm_s(",\"output\":"));
+    parts.push(o);
+    parts.push(vm_s(",\"reasoning\":"));
+    parts.push(r);
+    parts.push(vm_s(",\"cache\":{\"read\":"));
+    parts.push(cr);
+    parts.push(vm_s(",\"write\":"));
+    parts.push(cw);
+    parts.push(vm_s("}}"));
+    return h_cat(parts);
+}
+
+fn h_assistant_json(parent: Str, model: Str, provider: Str, agent: Str, cost: Str, tokens: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(vm_s("{\"role\":\"assistant\",\"time\":{\"created\":100},\"parentID\":"));
+    parts.push(h_esc(parent));
+    parts.push(vm_s(",\"modelID\":"));
+    parts.push(h_esc(model));
+    parts.push(vm_s(",\"providerID\":"));
+    parts.push(h_esc(provider));
+    parts.push(vm_s(",\"mode\":\"primary\",\"agent\":"));
+    parts.push(h_esc(agent));
+    parts.push(vm_s(",\"path\":{\"cwd\":\"/w\",\"root\":\"/w\"},\"cost\":"));
+    parts.push(cost);
+    parts.push(vm_s(",\"tokens\":"));
+    parts.push(tokens);
+    parts.push(vm_s("}"));
+    return h_cat(parts);
+}
+
+fn h_assistant_full(parent: Str, model: Str, provider: Str, agent: Str, cost: Str, tokens: Str, summary: Str, finish: Str, error: Str, completed: Str, variant: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(vm_s("{\"role\":\"assistant\",\"time\":{\"created\":100"));
+    if !vm_eq(completed, vm_s("")) {
+        parts.push(vm_s(",\"completed\":"));
+        parts.push(completed);
+    };
+    parts.push(vm_s("},\"parentID\":"));
+    parts.push(h_esc(parent));
+    parts.push(vm_s(",\"modelID\":"));
+    parts.push(h_esc(model));
+    parts.push(vm_s(",\"providerID\":"));
+    parts.push(h_esc(provider));
+    parts.push(vm_s(",\"mode\":\"primary\",\"agent\":"));
+    parts.push(h_esc(agent));
+    parts.push(vm_s(",\"path\":{\"cwd\":\"/w\",\"root\":\"/w\"},\"cost\":"));
+    parts.push(cost);
+    parts.push(vm_s(",\"tokens\":"));
+    parts.push(tokens);
+    if !vm_eq(summary, vm_s("")) {
+        parts.push(vm_s(",\"summary\":"));
+        parts.push(summary);
+    };
+    if !vm_eq(finish, vm_s("")) {
+        parts.push(vm_s(",\"finish\":"));
+        parts.push(h_esc(finish));
+    };
+    if !vm_eq(error, vm_s("")) {
+        parts.push(vm_s(",\"error\":"));
+        parts.push(error);
+    };
+    if !vm_eq(variant, vm_s("")) {
+        parts.push(vm_s(",\"variant\":"));
+        parts.push(h_esc(variant));
+    };
+    parts.push(vm_s("}"));
+    return h_cat(parts);
+}
+
+fn h_print_transform_message(tag: Str, m: &VmProjected) {
+    let line_parts: Vec<Str> = Vec::new();
+    line_parts.push(tag);
+    line_parts.push(vm_s(".msg "));
+    line_parts.push(h_esc(m.id));
+    line_parts.push(vm_s(" "));
+    line_parts.push(m.type_);
+    line_parts.push(vm_s(" "));
+    line_parts.push(vm_i64_str(m.seq));
+    line_parts.push(vm_s(" "));
+    line_parts.push(vm_i64_str(m.time_created));
+    line_parts.push(vm_s(" "));
+    line_parts.push(vm_i64_str(m.time_updated));
+    line_parts.push(vm_s(" "));
+    line_parts.push(h_jshow(&m.data));
+    h_line(h_cat(line_parts));
+}
+
+fn h_print_transform_session(tag: Str, s: &VmSessionUpdate) {
+    let line_parts: Vec<Str> = Vec::new();
+    line_parts.push(tag);
+    line_parts.push(vm_s(".session agent="));
+    line_parts.push(h_opt(s.agent));
+    line_parts.push(vm_s(" model="));
+    line_parts.push(h_oj(s.model));
+    line_parts.push(vm_s(" cost="));
+    line_parts.push(vm_u64_str(s.cost));
+    line_parts.push(vm_s(" in="));
+    line_parts.push(vm_u64_str(s.tokens_input));
+    line_parts.push(vm_s(" out="));
+    line_parts.push(vm_u64_str(s.tokens_output));
+    line_parts.push(vm_s(" reas="));
+    line_parts.push(vm_u64_str(s.tokens_reasoning));
+    line_parts.push(vm_s(" cr="));
+    line_parts.push(vm_u64_str(s.tokens_cache_read));
+    line_parts.push(vm_s(" cw="));
+    line_parts.push(vm_u64_str(s.tokens_cache_write));
+    h_line(h_cat(line_parts));
+}
+
+fn h_print_transform_warning(tag: Str, w: &VmWarning) {
+    let wp: Vec<Str> = Vec::new();
+    wp.push(tag);
+    wp.push(vm_s(".warn "));
+    wp.push(w.reason);
+    wp.push(vm_s(" "));
+    wp.push(h_esc(w.session_id));
+    wp.push(vm_s(" "));
+    wp.push(h_opt(w.message_id));
+    wp.push(vm_s(" "));
+    wp.push(h_opt(w.part_id));
+    wp.push(vm_s(" "));
+    wp.push(h_opt(w.observed_type));
+    h_line(h_cat(wp));
+}
+
+fn h_print_transform(tag: Str, session: VmSessionRow, messages: &Vec<VmSourceMessage>, parts: &Vec<VmSourcePart>) {
+    let result: VmTransformResult = vm_transform_session(&session, messages, parts);
+    let i: i64 = 0;
+    while i < len(result.messages) {
+        h_print_transform_message(tag, &result.messages[i]);
+        i = i + 1;
+    }
+    h_print_transform_session(tag, &result.session);
+    h_line(h_cat(h_parts3(tag, vm_s(".wm "), vm_i64_str(result.watermark))));
+    i = 0;
+    while i < len(result.warnings) {
+        h_print_transform_warning(tag, &result.warnings[i]);
+        i = i + 1;
+    }
+}
+
+fn h_ses_none() -> VmSessionRow {
+    return VmSessionRow { id: vm_s("ses1"), agent: None, model: None };
+}
+
+fn h_c1_c4() {
+    let no_msgs: Vec<VmSourceMessage> = Vec::new();
+    let no_parts: Vec<VmSourcePart> = Vec::new();
+    h_print_transform(vm_s("C1"), h_ses_none(), &no_msgs, &no_parts);
+    let msgs: Vec<VmSourceMessage> = Vec::new();
+    msgs.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    let parts: Vec<VmSourcePart> = Vec::new();
+    parts.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"hello\"}")));
+    h_print_transform(vm_s("C2"), h_ses_none(), &msgs, &parts);
+    let msgs3: Vec<VmSourceMessage> = Vec::new();
+    msgs3.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json_variant(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"), vm_s("fast"))));
+    let parts3: Vec<VmSourcePart> = Vec::new();
+    parts3.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"ignored\",\"ignored\":true}")));
+    parts3.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"kept\"}")));
+    parts3.push(h_sp(vm_s("prt3"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"synth\",\"synthetic\":true}")));
+    h_print_transform(vm_s("C3a"), h_ses_none(), &msgs3, &parts3);
+    let parts3b: Vec<VmSourcePart> = Vec::new();
+    parts3b.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"only synth\",\"synthetic\":true}")));
+    parts3b.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"more\",\"synthetic\":true}")));
+    h_print_transform(vm_s("C3b"), h_ses_none(), &msgs, &parts3b);
+    let parts3c: Vec<VmSourcePart> = Vec::new();
+    parts3c.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"subtask\",\"prompt\":\"p\",\"description\":\"d\",\"agent\":\"a\"}")));
+    h_print_transform(vm_s("C3c"), h_ses_none(), &msgs, &parts3c);
+    let parts3d: Vec<VmSourcePart> = Vec::new();
+    parts3d.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"subtask\",\"prompt\":\"p\",\"description\":\"d\",\"agent\":\"a\"}")));
+    parts3d.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    h_print_transform(vm_s("C3d"), h_ses_none(), &msgs, &parts3d);
+    let parts3e: Vec<VmSourcePart> = Vec::new();
+    parts3e.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"synth\",\"synthetic\":true}")));
+    parts3e.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"file\",\"mime\":\"text/plain\",\"url\":\"data:,x\"}")));
+    h_print_transform(vm_s("C3e"), h_ses_none(), &msgs, &parts3e);
+    let parts4: Vec<VmSourcePart> = Vec::new();
+    parts4.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"see files\"}")));
+    parts4.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"file\",\"mime\":\"image/png\",\"url\":\"data:image/png;base64,iVBORw0KGgo=\",\"filename\":\"a.png\",\"source\":{\"type\":\"resource\",\"uri\":\"file:///a.png\",\"text\":{\"value\":\"@a.png\",\"start\":2,\"end\":8}}}")));
+    parts4.push(h_sp(vm_s("prt3"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"file\",\"mime\":\"text/plain\",\"url\":\"https://example.com/f.txt\"}")));
+    parts4.push(h_sp(vm_s("prt4"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"agent\",\"name\":\"explore\",\"source\":{\"value\":\"@explore\",\"start\":0,\"end\":8}}")));
+    parts4.push(h_sp(vm_s("prt5"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"agent\",\"name\":\"plan\"}")));
+    parts4.push(h_sp(vm_s("prt6"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"file\",\"mime\":\"text/plain\",\"url\":\"data:,plain%20text\"}")));
+    h_print_transform(vm_s("C4"), h_ses_none(), &msgs, &parts4);
+}
+
+fn h_c5_summary_ok() -> Str {
+    return h_assistant_full(vm_s("msg_u2"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.5"), h_tokens_json(vm_s("10"), vm_s("5"), vm_s("1"), vm_s("2"), vm_s("3")), vm_s("true"), vm_s(""), vm_s(""), vm_s("44"), vm_s(""));
+}
+
+fn h_c5_parts_c() -> Vec<VmSourcePart> {
+    let parts_c: Vec<VmSourcePart> = Vec::new();
+    parts_c.push(h_sp(vm_s("prt5"), vm_s("msg_u2"), 30, 30, vm_s("{\"type\":\"compaction\",\"auto\":true}")));
+    parts_c.push(h_sp(vm_s("prt6"), vm_s("msg_a2"), 40, 40, vm_s("{\"type\":\"text\",\"text\":\"summary\"}")));
+    return parts_c;
+}
+
+fn h_c5a() {
+    let msgs: Vec<VmSourceMessage> = Vec::new();
+    msgs.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs.push(h_sm(vm_s("msg_a1"), 20, 21, h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("1"), vm_s("2"), vm_s("3"), vm_s("4"), vm_s("5")))));
+    msgs.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    msgs.push(h_sm(vm_s("msg_a2"), 40, 45, h_c5_summary_ok()));
+    let parts: Vec<VmSourcePart> = Vec::new();
+    parts.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"first question\"}")));
+    parts.push(h_sp(vm_s("prt2"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"first answer\"}")));
+    parts.push(h_sp(vm_s("prt3"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"reasoning\",\"text\":\"thinking\",\"time\":{\"start\":20,\"end\":21}}")));
+    parts.push(h_sp(vm_s("prt4"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"reasoning\",\"text\":\"\",\"time\":{\"start\":20}}")));
+    parts.push(h_sp(vm_s("prt5"), vm_s("msg_u2"), 30, 30, vm_s("{\"type\":\"compaction\",\"auto\":true,\"tail_start_id\":\"msg_u1\"}")));
+    parts.push(h_sp(vm_s("prt6"), vm_s("msg_a2"), 40, 40, vm_s("{\"type\":\"text\",\"text\":\"summary text\"}")));
+    h_print_transform(vm_s("C5a"), h_ses_none(), &msgs, &parts);
+}
+
+fn h_c5b() {
+    let msgs_b: Vec<VmSourceMessage> = Vec::new();
+    msgs_b.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    msgs_b.push(h_sm(vm_s("msg_a2"), 40, 45, h_c5_summary_ok()));
+    let parts_b: Vec<VmSourcePart> = Vec::new();
+    parts_b.push(h_sp(vm_s("prt5"), vm_s("msg_u2"), 30, 30, vm_s("{\"type\":\"compaction\",\"auto\":false}")));
+    parts_b.push(h_sp(vm_s("prt6"), vm_s("msg_a2"), 40, 40, vm_s("{\"type\":\"text\",\"text\":\"manual summary\"}")));
+    h_print_transform(vm_s("C5b"), h_ses_none(), &msgs_b, &parts_b);
+}
+
+fn h_c5c() {
+    let summary_err: Str = h_assistant_full(vm_s("msg_u2"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.5"), h_tokens_json(vm_s("10"), vm_s("5"), vm_s("1"), vm_s("2"), vm_s("3")), vm_s("true"), vm_s(""), vm_s("{\"name\":\"UnknownError\",\"data\":{\"message\":\"x\"}}"), vm_s("44"), vm_s(""));
+    let msgs_c: Vec<VmSourceMessage> = Vec::new();
+    msgs_c.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    msgs_c.push(h_sm(vm_s("msg_a2"), 40, 45, summary_err));
+    let parts_c: Vec<VmSourcePart> = h_c5_parts_c();
+    h_print_transform(vm_s("C5c"), h_ses_none(), &msgs_c, &parts_c);
+}
+
+fn h_c5d() {
+    let summary_incomplete: Str = h_assistant_full(vm_s("msg_u2"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.5"), h_tokens_json(vm_s("10"), vm_s("5"), vm_s("1"), vm_s("2"), vm_s("3")), vm_s("true"), vm_s(""), vm_s(""), vm_s(""), vm_s(""));
+    let msgs_d: Vec<VmSourceMessage> = Vec::new();
+    msgs_d.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    msgs_d.push(h_sm(vm_s("msg_a2"), 40, 45, summary_incomplete));
+    let parts_c: Vec<VmSourcePart> = h_c5_parts_c();
+    h_print_transform(vm_s("C5d"), h_ses_none(), &msgs_d, &parts_c);
+}
+
+fn h_c5e() {
+    let msgs_e: Vec<VmSourceMessage> = Vec::new();
+    msgs_e.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    let parts_e: Vec<VmSourcePart> = Vec::new();
+    parts_e.push(h_sp(vm_s("prt5"), vm_s("msg_u2"), 30, 30, vm_s("{\"type\":\"compaction\",\"auto\":true}")));
+    h_print_transform(vm_s("C5e"), h_ses_none(), &msgs_e, &parts_e);
+}
+
+fn h_c5f() {
+    let msgs_f: Vec<VmSourceMessage> = Vec::new();
+    msgs_f.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs_f.push(h_sm(vm_s("msg_u2"), 30, 35, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("30"))));
+    msgs_f.push(h_sm(vm_s("msg_a2"), 40, 45, h_c5_summary_ok()));
+    let parts_f: Vec<VmSourcePart> = Vec::new();
+    parts_f.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"q\"}")));
+    parts_f.push(h_sp(vm_s("prt5"), vm_s("msg_u2"), 30, 30, vm_s("{\"type\":\"compaction\",\"auto\":true,\"tail_start_id\":\"msg_missing\"}")));
+    parts_f.push(h_sp(vm_s("prt6"), vm_s("msg_a2"), 40, 40, vm_s("{\"type\":\"text\",\"text\":\"summary\"}")));
+    h_print_transform(vm_s("C5f"), h_ses_none(), &msgs_f, &parts_f);
+}
+
+fn h_c5() {
+    h_c5a();
+    h_c5b();
+    h_c5c();
+    h_c5d();
+    h_c5e();
+    h_c5f();
+}
+
+fn h_c6() {
+    let msgs: Vec<VmSourceMessage> = Vec::new();
+    msgs.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs.push(h_sm(vm_s("msg_a1"), 20, 25, h_assistant_full(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("0.1"), vm_s("2.675"), vm_s("5e-324"), vm_s("1e21"), vm_s("123456789.123456789")), vm_s(""), vm_s("bogus"), vm_s("{\"name\":\"APIError\",\"data\":{\"message\":\"rate\",\"isRetryable\":true}}"), vm_s("24"), vm_s("fast"))));
+    msgs.push(h_sm(vm_s("msg_a2"), 30, 35, h_assistant_full(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.2"), h_tokens_json(vm_s("0.2"), vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1")), vm_s(""), vm_s("stop"), vm_s(""), vm_s(""), vm_s(""))));
+    let parts: Vec<VmSourcePart> = Vec::new();
+    parts.push(h_sp(vm_s("prt01"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"q\"}")));
+    parts.push(h_sp(vm_s("prt02"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"step-start\",\"snapshot\":\"snap-start\"}")));
+    parts.push(h_sp(vm_s("prt03"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"reasoning\",\"text\":\"r1\",\"metadata\":{\"sig\":\"x\"},\"time\":{\"start\":20,\"end\":22}}")));
+    parts.push(h_sp(vm_s("prt04"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"answer\",\"metadata\":{\"m\":1}}")));
+    parts.push(h_sp(vm_s("prt05"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"done\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":21,\"end\":22}}}")));
+    parts.push(h_sp(vm_s("prt06"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"patch\",\"hash\":\"hash1\",\"files\":[\"a.txt\",\"b.txt\",\"a.txt\"]}")));
+    parts.push(h_sp(vm_s("prt07"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"step-finish\",\"reason\":\"stop\",\"snapshot\":\"snap-end\",\"cost\":0.1,\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}}}")));
+    parts.push(h_sp(vm_s("prt08"), vm_s("msg_a2"), 30, 30, vm_s("{\"type\":\"text\",\"text\":\"second\"}")));
+    parts.push(h_sp(vm_s("prt09"), vm_s("msg_a2"), 30, 30, vm_s("{\"type\":\"snapshot\",\"snapshot\":\"snap-only\"}")));
+    parts.push(h_sp(vm_s("prt10"), vm_s("msg_a2"), 30, 30, vm_s("{\"type\":\"step-finish\",\"reason\":\"stop\",\"cost\":0.2,\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}}}")));
+    h_print_transform(vm_s("C6"), h_ses_none(), &msgs, &parts);
+}
+
+fn h_c7() {
+    let msgs7: Vec<VmSourceMessage> = Vec::new();
+    msgs7.push(h_sm(vm_s("msg_bad1"), 10, 10, vm_s("not json")));
+    msgs7.push(h_sm(vm_s("msg_bad2"), 11, 11, vm_s("[1,2]")));
+    msgs7.push(h_sm(vm_s("msg_bad3"), 12, 12, vm_s("{\"role\":\"system\"}")));
+    msgs7.push(h_sm(vm_s("msg_u1"), 13, 13, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("13"))));
+    let parts7: Vec<VmSourcePart> = Vec::new();
+    parts7.push(h_sp(vm_s("prt1"), vm_s("msg_ghost"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"orphan\"}")));
+    parts7.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":42}")));
+    parts7.push(h_sp(vm_s("prt3"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":true}")));
+    parts7.push(h_sp(vm_s("prt4"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":null}")));
+    parts7.push(h_sp(vm_s("prt5"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":[1]}")));
+    parts7.push(h_sp(vm_s("prt6"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":{\"x\":1}}")));
+    parts7.push(h_sp(vm_s("prt7"), vm_s("msg_u1"), 10, 10, vm_s("{\"text\":\"no type\"}")));
+    parts7.push(h_sp(vm_s("prt8"), vm_s("msg_u1"), 10, 10, vm_s("broken")));
+    parts7.push(h_sp(vm_s("prt9"), vm_s("msg_bad1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"for bad msg\"}")));
+    parts7.push(h_sp(vm_s("prta"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"kept\"}")));
+    h_print_transform(vm_s("C7"), h_ses_none(), &msgs7, &parts7);
+}
+
+fn h_c8() {
+    let msgs8: Vec<VmSourceMessage> = Vec::new();
+    msgs8.push(h_sm(vm_s("msg_b"), 20, 20, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("20"))));
+    msgs8.push(h_sm(vm_s("msg_a"), 20, 20, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("20"))));
+    msgs8.push(h_sm(vm_s("msg_c"), 10, 10, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    let parts8: Vec<VmSourcePart> = Vec::new();
+    parts8.push(h_sp(vm_s("prt2"), vm_s("msg_a"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"a-second\"}")));
+    parts8.push(h_sp(vm_s("prt10"), vm_s("msg_a"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"a-first\"}")));
+    parts8.push(h_sp(vm_s("prt1"), vm_s("msg_b"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"b text\"}")));
+    parts8.push(h_sp(vm_s("prt0"), vm_s("msg_c"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"c text\"}")));
+    h_print_transform(vm_s("C8"), h_ses_none(), &msgs8, &parts8);
+}
+
+fn h_c9() {
+    let msgs9: Vec<VmSourceMessage> = Vec::new();
+    msgs9.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs9.push(h_sm(vm_s("msg_a1"), 20, 25, h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1")))));
+    let parts9: Vec<VmSourcePart> = Vec::new();
+    parts9.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"q\"}")));
+    parts9.push(h_sp(vm_s("prt2"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":20,\"end\":21}}}")));
+    parts9.push(h_sp(vm_s("prt3"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c2\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":20,\"end\":21}}}")));
+    parts9.push(h_sp(vm_s("prt4"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c3\",\"tool\":\"skill\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":20,\"end\":21}}}")));
+    parts9.push(h_sp(vm_s("prt5"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c4\",\"tool\":\"todowrite\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":20,\"end\":21}}}")));
+    h_print_transform(vm_s("C9"), h_ses_none(), &msgs9, &parts9);
+}
+
+fn h_c6_c9() {
+    h_c6();
+    h_c7();
+    h_c8();
+    h_c9();
+}
+
+fn h_hi_parts() -> Vec<VmSourcePart> {
+    let parts: Vec<VmSourcePart> = Vec::new();
+    parts.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    return parts;
+}
+
+fn h_c10a() {
+    let preset: VmSessionRow = VmSessionRow {
+        id: vm_s("ses1"),
+        agent: Some(vm_s("preset")),
+        model: Some(h_parse(vm_s("{\"id\":\"pm\",\"providerID\":\"pp\"}"))),
+    };
+    let msgs: Vec<VmSourceMessage> = Vec::new();
+    msgs.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    let parts: Vec<VmSourcePart> = h_hi_parts();
+    h_print_transform(vm_s("C10a"), preset, &msgs, &parts);
+}
+
+fn h_c10b() {
+    let msgs_b: Vec<VmSourceMessage> = Vec::new();
+    msgs_b.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("first"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs_b.push(h_sm(vm_s("msg_u2"), 20, 21, h_user_json(vm_s("second"), vm_s("prov2"), vm_s("mod2"), vm_s("20"))));
+    let parts_b: Vec<VmSourcePart> = Vec::new();
+    parts_b.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    parts_b.push(h_sp(vm_s("prt2"), vm_s("msg_u2"), 20, 20, vm_s("{\"type\":\"compaction\",\"auto\":true}")));
+    h_print_transform(vm_s("C10b"), h_ses_none(), &msgs_b, &parts_b);
+}
+
+fn h_c11() {
+    let msgs11: Vec<VmSourceMessage> = Vec::new();
+    msgs11.push(h_sm(vm_s("msg_u1"), 10, 11, vm_s("{\"role\":\"assistant\",\"role\":\"user\",\"time\":{\"created\":10},\"agent\":\"build\",\"model\":{\"providerID\":\"prov\",\"modelID\":\"mod1\"}}")));
+    let parts: Vec<VmSourcePart> = h_hi_parts();
+    h_print_transform(vm_s("C11"), h_ses_none(), &msgs11, &parts);
+}
+
+fn h_c12() {
+    let msgs12: Vec<VmSourceMessage> = Vec::new();
+    msgs12.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs12.push(h_sm(vm_s("msg_a1"), 20, 25, h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1")))));
+    msgs12.push(h_sm(vm_s("msg_a2"), 30, 35, h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1"), vm_s("1")))));
+    let parts12: Vec<VmSourcePart> = Vec::new();
+    parts12.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"subtask\",\"prompt\":\"p\",\"description\":\"d\",\"agent\":\"a\"}")));
+    parts12.push(h_sp(vm_s("prt2"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"with text\"}")));
+    parts12.push(h_sp(vm_s("prt3"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"tool\",\"callID\":\"c1\",\"tool\":\"task\",\"state\":{\"status\":\"completed\",\"input\":{},\"output\":\"o\",\"title\":\"t\",\"metadata\":{},\"time\":{\"start\":20,\"end\":21}}}")));
+    parts12.push(h_sp(vm_s("prt4"), vm_s("msg_a2"), 30, 30, vm_s("{\"type\":\"text\",\"text\":\"kept assistant\"}")));
+    h_print_transform(vm_s("C12"), h_ses_none(), &msgs12, &parts12);
+}
+
+fn h_c13() {
+    let msgs13: Vec<VmSourceMessage> = Vec::new();
+    msgs13.push(h_sm(vm_s("u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs13.push(h_sm(vm_s("u1"), 20, 21, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("20"))));
+    let parts13: Vec<VmSourcePart> = Vec::new();
+    parts13.push(h_sp(vm_s("prt1"), vm_s("u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"first\"}")));
+    parts13.push(h_sp(vm_s("prt2"), vm_s("u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"synth\",\"synthetic\":true}")));
+    h_print_transform(vm_s("C13"), h_ses_none(), &msgs13, &parts13);
+}
+
+fn h_c14a() {
+    let msgs14a: Vec<VmSourceMessage> = Vec::new();
+    msgs14a.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("1e999"))));
+    let parts: Vec<VmSourcePart> = h_hi_parts();
+    h_print_transform(vm_s("C14a"), h_ses_none(), &msgs14a, &parts);
+}
+
+fn h_c14b() {
+    let msgs14b: Vec<VmSourceMessage> = Vec::new();
+    msgs14b.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("-0"))));
+    let parts: Vec<VmSourcePart> = h_hi_parts();
+    h_print_transform(vm_s("C14b"), h_ses_none(), &msgs14b, &parts);
+}
+
+fn h_c14c() {
+    let msgs14c: Vec<VmSourceMessage> = Vec::new();
+    msgs14c.push(h_sm(vm_s("msg_u1"), 10, 11, h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    msgs14c.push(h_sm(vm_s("msg_a1"), 20, 25, h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("1e999"), h_tokens_json(vm_s("1e-999"), vm_s("5e-324"), vm_s("0"), vm_s("0"), vm_s("0")))));
+    let parts14c: Vec<VmSourcePart> = Vec::new();
+    parts14c.push(h_sp(vm_s("prt1"), vm_s("msg_u1"), 10, 10, vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    parts14c.push(h_sp(vm_s("prt2"), vm_s("msg_a1"), 20, 20, vm_s("{\"type\":\"text\",\"text\":\"a\"}")));
+    h_print_transform(vm_s("C14c"), h_ses_none(), &msgs14c, &parts14c);
+}
+
+fn h_c14d() {
+    let msgs14d: Vec<VmSourceMessage> = Vec::new();
+    msgs14d.push(h_sm(vm_s("msg_a1"), 20, 25, vm_s("{\"role\":\"assistant\",\"time\":{\"created\":9007199254740992},\"parentID\":\"msg_u1\",\"modelID\":\"m\",\"providerID\":\"p\",\"mode\":\"primary\",\"agent\":\"a\",\"path\":{\"cwd\":\"/\",\"root\":\"/\"},\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}")));
+    msgs14d.push(h_sm(vm_s("msg_a2"), 30, 35, vm_s("{\"role\":\"assistant\",\"time\":{\"created\":9007199254740991},\"parentID\":\"msg_u1\",\"modelID\":\"m\",\"providerID\":\"p\",\"mode\":\"primary\",\"agent\":\"a\",\"path\":{\"cwd\":\"/\",\"root\":\"/\"},\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}")));
+    let parts14d: Vec<VmSourcePart> = Vec::new();
+    parts14d.push(h_sp(vm_s("prt1"), vm_s("msg_a2"), 30, 30, vm_s("{\"type\":\"text\",\"text\":\"ok\"}")));
+    h_print_transform(vm_s("C14d"), h_ses_none(), &msgs14d, &parts14d);
+}
+
+fn h_c15() {
+    let msgs15: Vec<VmSourceMessage> = Vec::new();
+    msgs15.push(h_sm(vm_s("msg_u1"), 10, 11, vm_s("{\"role\":\"user\",\"time\":{\"created\":-1},\"agent\":\"a\",\"model\":{\"providerID\":\"p\",\"modelID\":\"m\"}}")));
+    msgs15.push(h_sm(vm_s("msg_u2"), 12, 12, vm_s("{\"role\":\"user\",\"time\":{\"created\":1.5},\"agent\":\"a\",\"model\":{\"providerID\":\"p\",\"modelID\":\"m\"}}")));
+    msgs15.push(h_sm(vm_s("msg_a1"), 13, 13, vm_s("{\"role\":\"assistant\",\"time\":{\"created\":100},\"parentID\":\"xyz\",\"modelID\":\"m\",\"providerID\":\"p\",\"mode\":\"primary\",\"agent\":\"a\",\"path\":{\"cwd\":\"/\",\"root\":\"/\"},\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}")));
+    msgs15.push(h_sm(vm_s("msg_a2"), 14, 14, vm_s("{\"role\":\"assistant\",\"time\":{\"created\":100},\"parentID\":\"msg_u1\",\"modelID\":\"m\",\"providerID\":\"p\",\"mode\":\"primary\",\"agent\":\"a\",\"path\":{\"cwd\":\"/\"},\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}")));
+    msgs15.push(h_sm(vm_s("msg_a3"), 15, 15, vm_s("{\"role\":\"assistant\",\"time\":{\"created\":100},\"parentID\":\"msg_u1\",\"modelID\":\"m\",\"providerID\":\"p\",\"mode\":\"primary\",\"agent\":\"a\",\"path\":{\"cwd\":\"/\",\"root\":\"/\"},\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"error\":{\"name\":\"Nope\",\"data\":{}}}")));
+    let no_parts: Vec<VmSourcePart> = Vec::new();
+    h_print_transform(vm_s("C15"), h_ses_none(), &msgs15, &no_parts);
+}
+
+fn h_c10_c15() {
+    h_c10a();
+    h_c10b();
+    h_c11();
+    h_c12();
+    h_c13();
+    h_c14a();
+    h_c14b();
+    h_c14c();
+    h_c14d();
+    h_c15();
+}
+
+// ---------- D: database face scenarios ----------
+
+fn h_cell(col: Str, val: Option<Str>) -> VmCell {
+    return VmCell { col: col, val: val };
+}
+
+fn h_srow(id: Str, project_id: Str, workspace: Option<Str>, directory: Str, path: Option<Str>, updated: Str, agent: Option<Str>, model: Option<Str>) -> Vec<VmCell> {
+    let row: Vec<VmCell> = Vec::new();
+    row.push(h_cell(vm_s("id"), Some(id)));
+    row.push(h_cell(vm_s("project_id"), Some(project_id)));
+    row.push(h_cell(vm_s("workspace_id"), workspace));
+    row.push(h_cell(vm_s("directory"), Some(directory)));
+    row.push(h_cell(vm_s("path"), path));
+    row.push(h_cell(vm_s("time_updated"), Some(updated)));
+    row.push(h_cell(vm_s("agent"), agent));
+    row.push(h_cell(vm_s("model"), model));
+    return row;
+}
+
+fn h_mrow(id: Str, sid: Str, created: Str, updated: Str, data: Str) -> Vec<VmCell> {
+    let row: Vec<VmCell> = Vec::new();
+    row.push(h_cell(vm_s("id"), Some(id)));
+    row.push(h_cell(vm_s("session_id"), Some(sid)));
+    row.push(h_cell(vm_s("time_created"), Some(created)));
+    row.push(h_cell(vm_s("time_updated"), Some(updated)));
+    row.push(h_cell(vm_s("data"), Some(data)));
+    return row;
+}
+
+fn h_prow(id: Str, mid: Str, sid: Str, created: Str, updated: Str, data: Str) -> Vec<VmCell> {
+    let row: Vec<VmCell> = Vec::new();
+    row.push(h_cell(vm_s("id"), Some(id)));
+    row.push(h_cell(vm_s("message_id"), Some(mid)));
+    row.push(h_cell(vm_s("session_id"), Some(sid)));
+    row.push(h_cell(vm_s("time_created"), Some(created)));
+    row.push(h_cell(vm_s("time_updated"), Some(updated)));
+    row.push(h_cell(vm_s("data"), Some(data)));
+    return row;
+}
+
+fn h_base_tables() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(vm_s("session"));
+    out.push(vm_s("kv"));
+    out.push(vm_s("project"));
+    out.push(vm_s("session_v2"));
+    out.push(vm_s("session_message"));
+    out.push(vm_s("event"));
+    out.push(vm_s("event_sequence"));
+    out.push(vm_s("message"));
+    out.push(vm_s("part"));
+    return out;
+}
+
+fn h_mkdb(tables: Vec<Str>) -> VmDb {
+    let db: VmDb = vm_db_new();
+    let i: i64 = 0;
+    while i < len(tables) { db.tables.push(tables[i]); i = i + 1; }
+    return db;
+}
+
+fn h_options(data_dir: Str, next_path: Option<Str>, resolve: Vec<VmResolveEntry>, now: Vec<i64>) -> VmOptions {
+    return VmOptions {
+        data_dir: data_dir,
+        next_database_path: next_path,
+        resolve: resolve,
+        now_values: now,
+    };
+}
+
+fn h_now(list: &Vec<i64>) -> Vec<i64> { return list; }
+
+fn h_print_status_only(tag: Str, rt: &VmRuntime, db: &VmDb) {
+    match vm_status(rt, db) {
+        Ok(status) => {
+            h_line(h_cat(h_parts3(tag, vm_s(".status "), h_status_json(status))));
+        },
+        Err(error) => {
+            h_line(h_cat(h_parts3(tag, vm_s(".status err "), h_esc(vm_error_to_string(&error)))));
+        }
+    }
+}
+
+fn h_print_db(tag: Str, rt: &VmRuntime, db: &VmDb, next_index: i64, result: Result<VmStatus, VmError>) {
+    match result {
+        Ok(status) => {
+            match status {
+                VmStatus::Completed => { h_line(h_cat(h_parts2(tag, vm_s(".result ok-completed")))); },
+                _ => { h_line(h_cat(h_parts2(tag, vm_s(".result ok-other")))); }
+            }
+        },
+        Err(error) => {
+            h_line(h_cat(h_parts3(tag, vm_s(".result err "), h_esc(vm_error_to_string(&error)))));
+        }
+    }
+    h_print_status_only(tag, rt, db);
+    let i: i64 = 0;
+    while i < len(rt.warnings) {
+        let wp: Vec<Str> = Vec::new();
+        wp.push(tag);
+        wp.push(vm_s(".warn "));
+        wp.push(vm_i64_str(i));
+        wp.push(vm_s(" "));
+        wp.push(h_esc(rt.warnings[i].message));
+        wp.push(vm_s(" | "));
+        wp.push(h_esc(rt.warnings[i].snapshot));
+        h_line(h_cat(wp));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(db.exec_log) {
+        h_line(h_cat(h_parts5(tag, vm_s(".exec "), vm_i64_str(i), vm_s(" "), h_esc(db.exec_log[i]))));
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts5(tag, vm_s(".counts exec="), vm_i64_str(db.exec_count[0]), vm_s(" query="), vm_i64_str(db.query_count[0]))));
+    let kv_value: Option<Str> = None;
+    i = 0;
+    let seen: bool = false;
+    while i < len(db.kv) && !seen {
+        if vm_eq(db.kv[i].key, vm_s("migration.v1-v2")) {
+            kv_value = Some(db.kv[i].value);
+            seen = true;
+        };
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts3(tag, vm_s(".kv "), h_opt(kv_value))));
+    let v2_ids: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(db.session_v2) {
+        match vm_row_get(&db.session_v2[i], vm_s("id")) {
+            Some(id) => { v2_ids.push(id); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts3(tag, vm_s(".v2 "), h_esc(vm_join_strs(&v2_ids, vm_s(","))))));
+    let project_strs: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(db.projects) {
+        let id: Str = match vm_row_get(&db.projects[i], vm_s("id")) { Some(s) => { s }, None => { vm_s("?") } };
+        let worktree: Str = match vm_row_get(&db.projects[i], vm_s("worktree")) { Some(s) => { s }, None => { vm_s("?") } };
+        project_strs.push(vm_cat3(id, vm_s("="), worktree));
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts3(tag, vm_s(".projects "), h_esc(vm_join_strs(&project_strs, vm_s(";"))))));
+    h_line(h_cat(h_parts3(tag, vm_s(".events "), vm_i64_str(db.events[0]))));
+    h_line(h_cat(h_parts5(tag, vm_s(".resolve calls="), vm_i64_str(len(rt.resolve_calls)), vm_s(" dirs="), h_esc(vm_join_strs(&rt.resolve_calls, vm_s(","))))));
+    if next_index >= 0 {
+        let ndb: VmDb = rt.next_dbs[next_index].db;
+        h_line(h_cat(h_parts6(tag, vm_s(".next closed="), h_b(ndb.closed[0] == 1), vm_s(" exec="), vm_i64_str(ndb.exec_count[0]), vm_cat(vm_s(" query="), vm_i64_str(ndb.query_count[0])))));
+        i = 0;
+        while i < len(ndb.exec_log) {
+            h_line(h_cat(h_parts5(tag, vm_s(".nexec "), vm_i64_str(i), vm_s(" "), h_esc(ndb.exec_log[i]))));
+            i = i + 1;
+        }
+    };
+}
+
+fn h_d1() {
+    let rt: VmRuntime = vm_runtime_new();
+    let no_tables: Vec<Str> = Vec::new();
+    let db1a: VmDb = h_mkdb(no_tables);
+    h_print_status_only(vm_s("D1a"), &rt, &db1a);
+    let t1: Vec<Str> = Vec::new();
+    t1.push(vm_s("session"));
+    let db1b: VmDb = h_mkdb(t1);
+    h_print_status_only(vm_s("D1b"), &rt, &db1b);
+    let t2: Vec<Str> = Vec::new();
+    t2.push(vm_s("session"));
+    t2.push(vm_s("kv"));
+    let db: VmDb = h_mkdb(t2);
+    db.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"completed\"}") });
+    h_print_status_only(vm_s("D1c"), &rt, &db);
+    let db2: VmDb = h_mkdb(t2);
+    db2.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"sessions\",\"cursor\":\"ses9\"}") });
+    h_print_status_only(vm_s("D1d"), &rt, &db2);
+    let db3: VmDb = h_mkdb(t2);
+    db3.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("garbage") });
+    h_print_status_only(vm_s("D1e"), &rt, &db3);
+    let db4: VmDb = h_mkdb(t2);
+    db4.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"sessions\",\"cursor\":3}") });
+    h_print_status_only(vm_s("D1f"), &rt, &db4);
+    let db5: VmDb = h_mkdb(t2);
+    db5.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"other\"}") });
+    h_print_status_only(vm_s("D1g"), &rt, &db5);
+    let t3: Vec<Str> = Vec::new();
+    t3.push(vm_s("kv"));
+    let db6: VmDb = h_mkdb(t3);
+    db6.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"sessions\"}") });
+    h_print_status_only(vm_s("D1h"), &rt, &db6);
+    let db7: VmDb = h_mkdb(t2);
+    db7.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("[1]") });
+    h_print_status_only(vm_s("D1i"), &rt, &db7);
+    let db8: VmDb = h_mkdb(t2);
+    db8.kv.push(VmKv { key: vm_s("other-key"), value: vm_s("{\"phase\":\"completed\"}") });
+    h_print_status_only(vm_s("D1j"), &rt, &db8);
+}
+
+fn h_d2_d4() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(vm_s("{\"phase\":\"completed\"}"));
+    cases.push(vm_s("{\"phase\":\"sessions\"}"));
+    cases.push(vm_s("{\"phase\":\"sessions\",\"cursor\":\"x\"}"));
+    cases.push(vm_s("{\"phase\":\"sessions\",\"cursor\":null}"));
+    cases.push(vm_s("{\"phase\":\"sessions\",\"cursor\":3}"));
+    cases.push(vm_s("{\"phase\":\"x\"}"));
+    cases.push(vm_s("{}"));
+    cases.push(vm_s("[]"));
+    cases.push(vm_s("\"sessions\""));
+    cases.push(vm_s("3"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let parsed_case: JsonT = h_parse(cases[i]);
+        let out: Str = match vm_parse_state(&parsed_case) {
+            Some(state) => {
+                match state {
+                    VmMigrationState::CompletedState => { vm_s("completed") },
+                    VmMigrationState::Sessions(cursor) => {
+                        match cursor {
+                            Some(c) => { vm_cat(vm_s("sessions "), h_esc(c)) },
+                            None => { vm_s("sessions-none") }
+                        }
+                    }
+                }
+            },
+            None => { vm_s("-") }
+        };
+        h_line(h_cat(h_parts4(vm_s("D2."), vm_i64_str(i), vm_s(" "), out)));
+        i = i + 1;
+    }
+    let paths: Vec<Str> = Vec::new();
+    paths.push(vm_s("/abs"));
+    paths.push(vm_s("/"));
+    paths.push(vm_s("rel"));
+    paths.push(vm_s(""));
+    paths.push(vm_s("C:/win"));
+    paths.push(vm_s("c:\\win"));
+    paths.push(vm_s("C:win"));
+    paths.push(vm_s("1:/x"));
+    paths.push(vm_s("\\\\server\\share"));
+    paths.push(vm_s("\\single"));
+    paths.push(vm_s("ab:/x"));
+    paths.push(vm_s("Z:/"));
+    i = 0;
+    while i < len(paths) {
+        h_line(h_cat(h_parts4(vm_s("D3."), vm_i64_str(i), vm_s(" "), h_opt(vm_stored_absolute_path(paths[i])))));
+        i = i + 1;
+    }
+    let rt: VmRuntime = vm_runtime_new();
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now1: Vec<i64> = Vec::new();
+    now1.push(1000);
+    let opt_a: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.a "), h_opt(vm_next_path(&rt, &opt_a))));
+    let opt_b: VmOptions = h_options(vm_s("rel/sub"), None, no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.b "), h_opt(vm_next_path(&rt, &opt_b))));
+    let opt_c: VmOptions = h_options(vm_s(""), None, no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.c "), h_opt(vm_next_path(&rt, &opt_c))));
+    let opt_d: VmOptions = h_options(vm_s("rel/"), None, no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.d "), h_opt(vm_next_path(&rt, &opt_d))));
+    let opt_e: VmOptions = h_options(vm_s("/cwd"), Some(vm_s("/explicit/next.db")), no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.e "), h_opt(vm_next_path(&rt, &opt_e))));
+    let opt_f: VmOptions = h_options(vm_s("."), None, no_resolve, now1);
+    h_line(vm_cat(vm_s("D4.f "), h_opt(vm_next_path(&rt, &opt_f))));
+}
+
+fn h_d5_d8() {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    db.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"completed\"}") });
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now1: Vec<i64> = Vec::new();
+    now1.push(1000);
+    let options: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now1);
+    h_print_db(vm_s("D5"), &rt, &db, -1, vm_run(&rt, &db, &options));
+    let rt6: VmRuntime = vm_runtime_new();
+    let t: Vec<Str> = Vec::new();
+    t.push(vm_s("kv"));
+    let db6: VmDb = h_mkdb(t);
+    h_print_db(vm_s("D6"), &rt6, &db6, -1, vm_run(&rt6, &db6, &options));
+    let rt7: VmRuntime = vm_runtime_new();
+    let db7: VmDb = h_mkdb(h_base_tables());
+    let now3: Vec<i64> = Vec::new();
+    now3.push(1000);
+    now3.push(2000);
+    now3.push(3000);
+    let options7: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now3);
+    h_print_db(vm_s("D7"), &rt7, &db7, -1, vm_run(&rt7, &db7, &options7));
+    let rt8: VmRuntime = vm_runtime_new();
+    let db8: VmDb = h_mkdb(h_base_tables());
+    db8.events[0] = 2500;
+    h_print_db(vm_s("D8"), &rt8, &db8, -1, vm_run(&rt8, &db8, &options7));
+}
+
+fn h_d9() {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    let prow_cells: Vec<VmCell> = Vec::new();
+    prow_cells.push(h_cell(vm_s("id"), Some(vm_s("p1"))));
+    prow_cells.push(h_cell(vm_s("worktree"), Some(vm_s("/work"))));
+    db.projects.push(prow_cells);
+    db.sessions.push(h_srow(vm_s("sesA"), vm_s("missing"), None, vm_s("rel/dir"), Some(vm_s("sub")), vm_s("500"), None, None));
+    db.sessions.push(h_srow(vm_s("sesB"), vm_s("p1"), None, vm_s("/work"), None, vm_s("600"), Some(vm_s("agentB")), Some(vm_s("{\"id\":\"modB\",\"providerID\":\"provB\"}"))));
+    db.messages.push(h_mrow(vm_s("msg_u1"), vm_s("sesB"), vm_s("10"), vm_s("11"), h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db.messages.push(h_mrow(vm_s("msg_a1"), vm_s("sesB"), vm_s("20"), vm_s("25"), h_assistant_json(vm_s("msg_u1"), vm_s("mod1"), vm_s("prov"), vm_s("build"), vm_s("0.1"), h_tokens_json(vm_s("1"), vm_s("2"), vm_s("3"), vm_s("4"), vm_s("5")))));
+    db.messages.push(h_mrow(vm_s("msg_u2"), vm_s("sesA"), vm_s("10"), vm_s("11"), h_user_json(vm_s("plan"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db.messages.push(h_mrow(vm_s("msg_bad"), vm_s("sesA"), vm_s("12"), vm_s("12"), vm_s("broken")));
+    db.parts.push(h_prow(vm_s("prt1"), vm_s("msg_u1"), vm_s("sesB"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hello B\"}")));
+    db.parts.push(h_prow(vm_s("prt2"), vm_s("msg_a1"), vm_s("sesB"), vm_s("20"), vm_s("20"), vm_s("{\"type\":\"text\",\"text\":\"answer B\"}")));
+    db.parts.push(h_prow(vm_s("prt3"), vm_s("msg_u2"), vm_s("sesA"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hello A\"}")));
+    db.parts.push(h_prow(vm_s("prt4"), vm_s("msg_bad"), vm_s("sesA"), vm_s("12"), vm_s("12"), vm_s("{\"type\":\"text\",\"text\":\"orphan-ish\"}")));
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now: Vec<i64> = Vec::new();
+    now.push(1000);
+    now.push(2000);
+    now.push(3000);
+    now.push(4000);
+    now.push(5000);
+    now.push(6000);
+    let options: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now);
+    h_print_db(vm_s("D9"), &rt, &db, -1, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_no_resolve() -> Vec<VmResolveEntry> {
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    return no_resolve;
+}
+
+fn h_options_now3() -> VmOptions {
+    let now3: Vec<i64> = Vec::new();
+    now3.push(1000);
+    now3.push(2000);
+    now3.push(3000);
+    return h_options(vm_s("/cwd"), None, h_no_resolve(), now3);
+}
+
+fn h_options_now2() -> VmOptions {
+    let now2: Vec<i64> = Vec::new();
+    now2.push(5000);
+    now2.push(6000);
+    return h_options(vm_s("/cwd"), None, h_no_resolve(), now2);
+}
+
+fn h_d10() {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    db.kv.push(VmKv { key: vm_s("migration.v1-v2"), value: vm_s("{\"phase\":\"sessions\",\"cursor\":\"sesB\"}") });
+    db.sessions.push(h_srow(vm_s("sesA"), vm_s("global"), None, vm_s("/a"), None, vm_s("100"), None, None));
+    db.sessions.push(h_srow(vm_s("sesB"), vm_s("global"), None, vm_s("/b"), None, vm_s("100"), None, None));
+    db.sessions.push(h_srow(vm_s("sesC"), vm_s("global"), None, vm_s("/c"), None, vm_s("100"), None, None));
+    db.messages.push(h_mrow(vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("11"), h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db.parts.push(h_prow(vm_s("prt1"), vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    let options: VmOptions = h_options_now3();
+    h_print_db(vm_s("D10"), &rt, &db, -1, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_api_row(sid: Str, seq: Str) -> Vec<VmCell> {
+    let api: Vec<VmCell> = Vec::new();
+    api.push(h_cell(vm_s("session_id"), Some(sid)));
+    api.push(h_cell(vm_s("seq"), Some(seq)));
+    return api;
+}
+
+fn h_d11() {
+    let rt11: VmRuntime = vm_runtime_new();
+    let tables11: Vec<Str> = h_base_tables();
+    tables11.push(vm_s("migration_v1_api_message"));
+    let db11: VmDb = h_mkdb(tables11);
+    db11.sessions.push(h_srow(vm_s("sesA"), vm_s("global"), None, vm_s("/a"), None, vm_s("100"), None, None));
+    db11.sessions.push(h_srow(vm_s("sesB"), vm_s("global"), None, vm_s("/b"), None, vm_s("100"), None, None));
+    db11.api_messages.push(h_api_row(vm_s("sesA"), vm_s("3")));
+    db11.api_messages.push(h_api_row(vm_s("sesA"), vm_s("7")));
+    db11.api_messages.push(h_api_row(vm_s("sesA"), vm_s("5")));
+    db11.messages.push(h_mrow(vm_s("msg_u1"), vm_s("sesB"), vm_s("10"), vm_s("11"), h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db11.parts.push(h_prow(vm_s("prt1"), vm_s("msg_u1"), vm_s("sesB"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hi B\"}")));
+    let now4: Vec<i64> = Vec::new();
+    now4.push(1000);
+    now4.push(2000);
+    now4.push(3000);
+    now4.push(4000);
+    let options11: VmOptions = h_options(vm_s("/cwd"), None, h_no_resolve(), now4);
+    h_print_db(vm_s("D11"), &rt11, &db11, -1, vm_run_layer(&rt11, &db11, &options11));
+}
+
+fn h_d12() {
+    let rt12: VmRuntime = vm_runtime_new();
+    let db12: VmDb = h_mkdb(h_base_tables());
+    db12.sessions.push(h_srow(vm_s("sesA"), vm_s("global"), None, vm_s("/a"), None, vm_s("100"), None, None));
+    db12.sessions.push(h_srow(vm_s("sesX"), vm_s("global"), None, vm_s("/x"), None, vm_s("100"), None, None));
+    db12.fail_copy_ids.push(vm_s("sesX"));
+    let options: VmOptions = h_options_now3();
+    h_print_db(vm_s("D12"), &rt12, &db12, -1, vm_run_layer(&rt12, &db12, &options));
+    while len(db12.fail_copy_ids) > 0 { db12.fail_copy_ids.pop().unwrap(); }
+    let rt12b: VmRuntime = vm_runtime_new();
+    let options12b: VmOptions = h_options_now2();
+    h_print_db(vm_s("D12b"), &rt12b, &db12, -1, vm_run_layer(&rt12b, &db12, &options12b));
+}
+
+fn h_d13() {
+    let rt13: VmRuntime = vm_runtime_new();
+    let db13: VmDb = h_mkdb(h_base_tables());
+    db13.events[0] = 5;
+    db13.fail_exec_at[0] = 4;
+    let now13: Vec<i64> = Vec::new();
+    now13.push(1000);
+    now13.push(2000);
+    let options13: VmOptions = h_options(vm_s("/cwd"), None, h_no_resolve(), now13);
+    h_print_db(vm_s("D13"), &rt13, &db13, -1, vm_run_layer(&rt13, &db13, &options13));
+}
+
+fn h_d10_d13() {
+    h_d10();
+    h_d11();
+    h_d12();
+    h_d13();
+}
+
+fn h_d14() {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    db.sessions.push(h_srow(vm_s("sesA"), vm_s("missing"), None, vm_s("/some/dir"), Some(vm_s("orig")), vm_s("100"), None, None));
+    db.sessions.push(h_srow(vm_s("sesB"), vm_s("missing"), None, vm_s("/some/dir"), None, vm_s("100"), None, None));
+    db.sessions.push(h_srow(vm_s("sesC"), vm_s("missing"), None, vm_s("/other/dir"), None, vm_s("100"), None, None));
+    db.sessions.push(h_srow(vm_s("sesD"), vm_s("missing"), None, vm_s("/third/dir"), None, vm_s("100"), None, None));
+    let resolve: Vec<VmResolveEntry> = Vec::new();
+    resolve.push(VmResolveEntry {
+        directory: vm_s("/some/dir"),
+        resolved: Some(VmResolvedDirectory {
+            project_id: vm_s("pnew"),
+            project_canonical: vm_s("/some/dir"),
+            project_vcs: Some(vm_s("git")),
+            path: vm_s("sub"),
+        }),
+    });
+    resolve.push(VmResolveEntry { directory: vm_s("/other/dir"), resolved: None });
+    let now: Vec<i64> = Vec::new();
+    now.push(1000);
+    now.push(2000);
+    now.push(3000);
+    now.push(4000);
+    now.push(5000);
+    now.push(6000);
+    now.push(7000);
+    let options: VmOptions = h_options(vm_s("/cwd"), None, resolve, now);
+    h_print_db(vm_s("D14"), &rt, &db, -1, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_d15() {
+    let rt15: VmRuntime = vm_runtime_new();
+    let db15: VmDb = h_mkdb(h_base_tables());
+    db15.sessions.push(h_srow(vm_s("sesA"), vm_s("missing"), None, vm_s(""), Some(vm_s("p")), vm_s("100"), None, None));
+    let options15: VmOptions = h_options_now3();
+    h_print_db(vm_s("D15"), &rt15, &db15, -1, vm_run_layer(&rt15, &db15, &options15));
+}
+
+fn h_d16() {
+    let rt16: VmRuntime = vm_runtime_new();
+    let db16: VmDb = h_mkdb(h_base_tables());
+    db16.sessions.push(h_srow(vm_s("sesA"), vm_s("missing"), Some(vm_s("ws1")), vm_s("/a"), None, vm_s("100"), Some(vm_s("agentA")), Some(vm_s("{\"id\":\"m\",\"providerID\":\"p\"}"))));
+    let v2row: Vec<VmCell> = Vec::new();
+    v2row.push(h_cell(vm_s("id"), Some(vm_s("sesA"))));
+    v2row.push(h_cell(vm_s("agent"), Some(vm_s("agentA"))));
+    v2row.push(h_cell(vm_s("model"), Some(vm_s("{\"id\":\"m\",\"providerID\":\"p\"}"))));
+    v2row.push(h_cell(vm_s("time_updated"), Some(vm_s("100"))));
+    db16.session_v2.push(v2row);
+    db16.messages.push(h_mrow(vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("11"), h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db16.parts.push(h_prow(vm_s("prt1"), vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    let options15: VmOptions = h_options_now3();
+    h_print_db(vm_s("D16"), &rt16, &db16, -1, vm_run_layer(&rt16, &db16, &options15));
+}
+
+fn h_d14_d17() {
+    h_d14();
+    h_d15();
+    h_d16();
+    h_d17_case(vm_s("D17a"), vm_s("rel/sub"));
+    h_d17_case(vm_s("D17b"), vm_s("rel"));
+    h_d17_case(vm_s("D17c"), vm_s(""));
+    h_d17_case(vm_s("D17d"), vm_s("/abs/dir"));
+    h_d17_case(vm_s("D17e"), vm_s("a//b"));
+}
+
+fn h_d17_case(tag: Str, data_dir: Str) {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    db.sessions.push(h_srow(vm_s("sesA"), vm_s("missing"), None, vm_s("x/y"), None, vm_s("100"), None, None));
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now3: Vec<i64> = Vec::new();
+    now3.push(1000);
+    now3.push(2000);
+    now3.push(3000);
+    let options: VmOptions = h_options(data_dir, None, no_resolve, now3);
+    h_print_db(tag, &rt, &db, -1, vm_run(&rt, &db, &options));
+}
+
+fn h_d25_d27() {
+    let rt: VmRuntime = vm_runtime_new();
+    let db: VmDb = h_mkdb(h_base_tables());
+    db.fail_query_at[0] = 1;
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now1: Vec<i64> = Vec::new();
+    now1.push(1000);
+    let options: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now1);
+    h_print_db(vm_s("D25"), &rt, &db, -1, vm_run_layer(&rt, &db, &options));
+    // D27
+    let db27: VmDb = h_mkdb(h_base_tables());
+    let pcols: Vec<Str> = Vec::new();
+    pcols.push(vm_s("id"));
+    pcols.push(vm_s("worktree"));
+    db27.pragma.push(VmPragma { table: vm_s("project"), cols: pcols });
+    let scols: Vec<Str> = Vec::new();
+    scols.push(vm_s("id"));
+    scols.push(vm_s("slug"));
+    db27.pragma.push(VmPragma { table: vm_s("session"), cols: scols });
+    match vm_table_columns(&db27, vm_s("project")) {
+        Ok(cols) => {
+            h_line(vm_cat(vm_s("D27.cols "), h_esc(vm_join_strs(&cols, vm_s(",")))));
+        },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.cols err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    let session_defs27: Vec<VmColumnDef> = vm_next_session_columns();
+    match vm_select_next_rows(&db27, vm_s("session"), &session_defs27) {
+        Ok(_) => { h_line(vm_s("D27.sel ok")); },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.sel err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    let project_defs27: Vec<VmColumnDef> = vm_next_project_columns();
+    match vm_select_next_rows(&db27, vm_s("project"), &project_defs27) {
+        Ok(_) => { h_line(vm_s("D27.selp ok")); },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.selp err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    match vm_count(&db27, vm_s("FROM session")) {
+        Ok(n) => { h_line(vm_cat(vm_s("D27.count "), vm_i64_str(n))); },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.count err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    let wstate: VmMigrationState = VmMigrationState::Sessions(Some(vm_s("cur\"sor")));
+    match vm_write_state(&db27, 4242, &wstate) {
+        Ok(_) => { h_line(vm_s("D27.write ok")); },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.write err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    match vm_read_state(&db27) {
+        Ok(state) => {
+            match state {
+                Some(state_value) => {
+                    match state_value {
+                        VmMigrationState::Sessions(cursor) => {
+                            match cursor {
+                                Some(c) => { h_line(vm_cat(vm_s("D27.read "), h_esc(c))); },
+                                None => { h_line(vm_s("D27.read other")); }
+                            }
+                        },
+                        VmMigrationState::CompletedState => { h_line(vm_s("D27.read other")); }
+                    }
+                },
+                None => { h_line(vm_s("D27.read other")); }
+            }
+        },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.read err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    match vm_upsert_event_sequence(&db27, vm_s("ses'quote"), 42, true) {
+        Ok(_) => { h_line(vm_s("D27.upsert ok")); },
+        Err(error) => {
+            h_line(vm_cat(vm_s("D27.upsert err "), h_esc(vm_error_to_string(&error))));
+        }
+    }
+    let i: i64 = 0;
+    while i < len(db27.exec_log) {
+        h_line(h_cat(h_parts5(vm_s("D27.exec "), vm_i64_str(i), vm_s(" "), h_esc(db27.exec_log[i]), vm_s(""))));
+        i = i + 1;
+    }
+    h_line(h_cat(h_parts5(vm_s("D27.counts exec="), vm_i64_str(db27.exec_count[0]), vm_s(" query="), vm_i64_str(db27.query_count[0]), vm_s(""))));
+}
+
+// ---------- next-db import cases ----------
+
+fn h_full_project_row(id: Str, worktree: Str) -> Vec<VmCell> {
+    let defs: Vec<VmColumnDef> = vm_next_project_columns();
+    let row: Vec<VmCell> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) {
+        let name: Str = defs[i].name;
+        let value: Option<Str> = None;
+        if vm_eq(name, vm_s("id")) { value = Some(id); };
+        if vm_eq(name, vm_s("worktree")) { value = Some(worktree); };
+        if vm_eq(name, vm_s("time_created")) { value = Some(vm_s("111")); };
+        if vm_eq(name, vm_s("time_updated")) { value = Some(vm_s("222")); };
+        if vm_eq(name, vm_s("sandboxes")) { value = Some(vm_s("[]")); };
+        row.push(h_cell(name, value));
+        i = i + 1;
+    }
+    return row;
+}
+
+fn h_full_session_row(id: Str, project_id: Str) -> Vec<VmCell> {
+    let defs: Vec<VmColumnDef> = vm_next_session_columns();
+    let row: Vec<VmCell> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) {
+        let name: Str = defs[i].name;
+        let value: Option<Str> = None;
+        if vm_eq(name, vm_s("id")) { value = Some(id); };
+        if vm_eq(name, vm_s("project_id")) { value = Some(project_id); };
+        if vm_eq(name, vm_s("slug")) { value = Some(vm_cat(vm_s("slug-"), id)); };
+        if vm_eq(name, vm_s("directory")) { value = Some(vm_cat(vm_s("/dir/"), id)); };
+        if vm_eq(name, vm_s("version")) { value = Some(vm_s("2.5.1")); };
+        if vm_eq(name, vm_s("cost")) { value = Some(vm_s("0.25")); };
+        if vm_eq(name, vm_s("tokens_input")) { value = Some(vm_s("10")); };
+        if vm_eq(name, vm_s("tokens_output")) { value = Some(vm_s("20")); };
+        if vm_eq(name, vm_s("tokens_reasoning")) { value = Some(vm_s("3")); };
+        if vm_eq(name, vm_s("tokens_cache_read")) { value = Some(vm_s("4")); };
+        if vm_eq(name, vm_s("tokens_cache_write")) { value = Some(vm_s("5")); };
+        if vm_eq(name, vm_s("time_created")) { value = Some(vm_s("1000")); };
+        if vm_eq(name, vm_s("time_updated")) { value = Some(vm_s("2000")); };
+        if vm_eq(name, vm_s("agent")) { value = Some(vm_s("build")); };
+        row.push(h_cell(name, value));
+        i = i + 1;
+    }
+    return row;
+}
+
+fn h_next_msg(id: Str, sid: Str, seq: Str, data: Str) -> Vec<VmCell> {
+    let row: Vec<VmCell> = Vec::new();
+    row.push(h_cell(vm_s("id"), Some(id)));
+    row.push(h_cell(vm_s("session_id"), Some(sid)));
+    row.push(h_cell(vm_s("type"), Some(vm_s("user"))));
+    row.push(h_cell(vm_s("seq"), Some(seq)));
+    row.push(h_cell(vm_s("time_created"), Some(vm_s("1000"))));
+    row.push(h_cell(vm_s("time_updated"), Some(vm_s("2000"))));
+    row.push(h_cell(vm_s("data"), Some(data)));
+    return row;
+}
+
+fn h_def_names(defs: &Vec<VmColumnDef>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) { out.push(defs[i].name); i = i + 1; }
+    return out;
+}
+
+fn h_project_col_names() -> Vec<Str> {
+    let defs: Vec<VmColumnDef> = vm_next_project_columns();
+    return h_def_names(&defs);
+}
+
+fn h_session_col_names() -> Vec<Str> {
+    let defs: Vec<VmColumnDef> = vm_next_session_columns();
+    return h_def_names(&defs);
+}
+
+fn h_mk_next_db(project_cols: Vec<Str>, session_cols: Vec<Str>) -> VmDb {
+    let db: VmDb = vm_db_new();
+    db.tables.push(vm_s("project"));
+    db.tables.push(vm_s("session"));
+    db.tables.push(vm_s("session_message"));
+    db.pragma.push(VmPragma { table: vm_s("project"), cols: project_cols });
+    db.pragma.push(VmPragma { table: vm_s("session"), cols: session_cols });
+    return db;
+}
+
+fn h_d18_nm4() -> Vec<VmCell> {
+    let nm4: Vec<VmCell> = Vec::new();
+    nm4.push(h_cell(vm_s("id"), Some(vm_s("nm4"))));
+    nm4.push(h_cell(vm_s("session_id"), Some(vm_s("nses1"))));
+    nm4.push(h_cell(vm_s("type"), Some(vm_s("user"))));
+    nm4.push(h_cell(vm_s("seq"), Some(vm_s("1"))));
+    nm4.push(h_cell(vm_s("time_created"), Some(vm_s("1000"))));
+    nm4.push(h_cell(vm_s("time_updated"), Some(vm_s("2000"))));
+    nm4.push(h_cell(vm_s("data"), None));
+    return nm4;
+}
+
+fn h_d18_fill_next(ndb: &VmDb) {
+    ndb.projects.push(h_full_project_row(vm_s("p1"), vm_s("/work")));
+    ndb.sessions.push(h_full_session_row(vm_s("nses1"), vm_s("missingp")));
+    ndb.sessions.push(h_full_session_row(vm_s("nses2"), vm_s("p1")));
+    ndb.messages.push(h_next_msg(vm_s("nm2"), vm_s("nses2"), vm_s("1"), vm_s("{\"text\":\"second\"}")));
+    ndb.messages.push(h_next_msg(vm_s("nm1"), vm_s("nses2"), vm_s("0"), vm_s("{\"text\":\"first\"}")));
+    ndb.messages.push(h_next_msg(vm_s("nm3"), vm_s("nses1"), vm_s("0"), vm_s("{\"text\":\"only\"}")));
+    ndb.messages.push(h_d18_nm4());
+}
+
+fn h_make_db_entry(path: Str) -> VmDbEntry {
+    return VmDbEntry { path: path, db: vm_db_new() };
+}
+
+fn h_register_next_db(rt: &VmRuntime, path: Str) {
+    rt.next_dbs.push(h_make_db_entry(path));
+}
+
+fn h_setup_next_tables(db: &VmDb, project_cols: Vec<Str>, session_cols: Vec<Str>) {
+    db.tables.push(vm_s("project"));
+    db.tables.push(vm_s("session"));
+    db.tables.push(vm_s("session_message"));
+    db.pragma.push(VmPragma { table: vm_s("project"), cols: project_cols });
+    db.pragma.push(VmPragma { table: vm_s("session"), cols: session_cols });
+}
+
+fn h_d18_setup_next(rt: &VmRuntime) {
+    h_register_next_db(rt, vm_s("/cwd/opencode-next.db"));
+    let idx: i64 = len(rt.next_dbs) - 1;
+    h_setup_next_tables(&rt.next_dbs[idx].db, h_project_col_names(), h_session_col_names());
+    h_d18_fill_next(&rt.next_dbs[idx].db);
+}
+
+fn h_d18_main_db() -> VmDb {
+    let db: VmDb = h_mkdb(h_base_tables());
+    let v2row: Vec<VmCell> = Vec::new();
+    v2row.push(h_cell(vm_s("id"), Some(vm_s("nses2"))));
+    v2row.push(h_cell(vm_s("agent"), None));
+    v2row.push(h_cell(vm_s("model"), None));
+    v2row.push(h_cell(vm_s("time_updated"), Some(vm_s("9"))));
+    db.session_v2.push(v2row);
+    db.sessions.push(h_srow(vm_s("sesA"), vm_s("global"), None, vm_s("/a"), None, vm_s("100"), None, None));
+    db.messages.push(h_mrow(vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("11"), h_user_json(vm_s("build"), vm_s("prov"), vm_s("mod1"), vm_s("10"))));
+    db.parts.push(h_prow(vm_s("prt1"), vm_s("msg_u1"), vm_s("sesA"), vm_s("10"), vm_s("10"), vm_s("{\"type\":\"text\",\"text\":\"hi\"}")));
+    return db;
+}
+
+fn h_d18() {
+    let rt: VmRuntime = vm_runtime_new();
+    h_d18_setup_next(&rt);
+    let db: VmDb = h_d18_main_db();
+    let no_resolve: Vec<VmResolveEntry> = Vec::new();
+    let now: Vec<i64> = Vec::new();
+    now.push(1000);
+    now.push(2000);
+    now.push(3000);
+    now.push(4000);
+    now.push(5000);
+    let options: VmOptions = h_options(vm_s("/cwd"), None, no_resolve, now);
+    h_print_db(vm_s("D18"), &rt, &db, 0, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_filter_cols(names: &Vec<Str>, exclude: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        if !vm_str_mem(names[i], exclude) { out.push(names[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_trim_row(row: &Vec<VmCell>, cols: &Vec<Str>) -> Vec<VmCell> {
+    let out: Vec<VmCell> = Vec::new();
+    let i: i64 = 0;
+    while i < len(row) {
+        if vm_str_mem(row[i].col, cols) { out.push(row[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_d19_project_cols() -> Vec<Str> {
+    let pex: Vec<Str> = Vec::new();
+    pex.push(vm_s("icon_url_override"));
+    pex.push(vm_s("commands"));
+    let all_project_names: Vec<Str> = h_project_col_names();
+    return h_filter_cols(&all_project_names, &pex);
+}
+
+fn h_d19_session_cols() -> Vec<Str> {
+    let sex: Vec<Str> = Vec::new();
+    sex.push(vm_s("workspace_id"));
+    sex.push(vm_s("path"));
+    sex.push(vm_s("title"));
+    sex.push(vm_s("fork_session_id"));
+    sex.push(vm_s("time_suspended"));
+    let all_session_names: Vec<Str> = h_session_col_names();
+    return h_filter_cols(&all_session_names, &sex);
+}
+
+fn h_d19_fill_next(ndb: &VmDb) {
+    let prow_full: Vec<VmCell> = h_full_project_row(vm_s("p1"), vm_s("/work"));
+    let prow_trimmed: Vec<VmCell> = h_trim_row(&prow_full, &ndb.pragma[0].cols);
+    let i: i64 = 0;
+    while i < len(prow_trimmed) {
+        if vm_eq(prow_trimmed[i].col, vm_s("icon_url")) {
+            prow_trimmed[i] = h_cell(vm_s("icon_url"), Some(vm_s("icon.png")));
+        };
+        i = i + 1;
+    }
+    ndb.projects.push(prow_trimmed);
+    let srow_full: Vec<VmCell> = h_full_session_row(vm_s("nses1"), vm_s("p1"));
+    ndb.sessions.push(h_trim_row(&srow_full, &ndb.pragma[1].cols));
+    ndb.messages.push(h_next_msg(vm_s("nm1"), vm_s("nses1"), vm_s("0"), vm_s("{\"text\":\"x\"}")));
+}
+
+fn h_d19() {
+    let rt: VmRuntime = vm_runtime_new();
+    h_register_next_db(&rt, vm_s("/cwd/opencode-next.db"));
+    let idx: i64 = len(rt.next_dbs) - 1;
+    h_setup_next_tables(&rt.next_dbs[idx].db, h_d19_project_cols(), h_d19_session_cols());
+    h_d19_fill_next(&rt.next_dbs[idx].db);
+    let db: VmDb = h_mkdb(h_base_tables());
+    let options: VmOptions = h_options_now3();
+    h_print_db(vm_s("D19"), &rt, &db, 0, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_d20_fill(ndb: &VmDb) {
+    ndb.projects.push(h_full_project_row(vm_s("p1"), vm_s("/work")));
+    ndb.sessions.push(h_full_session_row(vm_s("nses1"), vm_s("p1")));
+}
+
+fn h_d20_options() -> VmOptions {
+    let now2: Vec<i64> = Vec::new();
+    now2.push(1000);
+    now2.push(2000);
+    return h_options(vm_s("/cwd"), None, h_no_resolve(), now2);
+}
+
+fn h_d20a() {
+    let rt: VmRuntime = vm_runtime_new();
+    let sex: Vec<Str> = Vec::new();
+    sex.push(vm_s("slug"));
+    let all_session_names: Vec<Str> = h_session_col_names();
+    let session_cols: Vec<Str> = h_filter_cols(&all_session_names, &sex);
+    h_register_next_db(&rt, vm_s("/cwd/opencode-next.db"));
+    let idx: i64 = len(rt.next_dbs) - 1;
+    h_setup_next_tables(&rt.next_dbs[idx].db, h_project_col_names(), session_cols);
+    h_d20_fill(&rt.next_dbs[idx].db);
+    let db: VmDb = h_mkdb(h_base_tables());
+    let options: VmOptions = h_d20_options();
+    h_print_db(vm_s("D20"), &rt, &db, 0, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_d20b() {
+    let rt2: VmRuntime = vm_runtime_new();
+    let pex: Vec<Str> = Vec::new();
+    pex.push(vm_s("sandboxes"));
+    let all_project_names: Vec<Str> = h_project_col_names();
+    let project_cols: Vec<Str> = h_filter_cols(&all_project_names, &pex);
+    h_register_next_db(&rt2, vm_s("/cwd/opencode-next.db"));
+    let idx: i64 = len(rt2.next_dbs) - 1;
+    h_setup_next_tables(&rt2.next_dbs[idx].db, project_cols, h_session_col_names());
+    h_d20_fill(&rt2.next_dbs[idx].db);
+    let db2: VmDb = h_mkdb(h_base_tables());
+    let options: VmOptions = h_d20_options();
+    h_print_db(vm_s("D20b"), &rt2, &db2, 0, vm_run_layer(&rt2, &db2, &options));
+}
+
+fn h_d20() {
+    h_d20a();
+    h_d20b();
+}
+
+fn h_options_dir_now2(dir: Str) -> VmOptions {
+    let now2: Vec<i64> = Vec::new();
+    now2.push(1000);
+    now2.push(2000);
+    return h_options(dir, None, h_no_resolve(), now2);
+}
+
+fn h_options_now1(dir: Str, next_path: Option<Str>) -> VmOptions {
+    let now1: Vec<i64> = Vec::new();
+    now1.push(1000);
+    return h_options(dir, next_path, h_no_resolve(), now1);
+}
+
+fn h_d21() {
+    let rt: VmRuntime = vm_runtime_new();
+    h_register_next_db(&rt, vm_s("/cwd/opencode-next.db"));
+    let idx: i64 = len(rt.next_dbs) - 1;
+    h_setup_next_tables(&rt.next_dbs[idx].db, h_project_col_names(), h_session_col_names());
+    while len(rt.next_dbs[idx].db.tables) > 0 { rt.next_dbs[idx].db.tables.pop().unwrap(); }
+    rt.next_dbs[idx].db.tables.push(vm_s("project"));
+    rt.next_dbs[idx].db.tables.push(vm_s("session"));
+    rt.next_dbs[idx].db.sessions.push(h_full_session_row(vm_s("nses1"), vm_s("p1")));
+    let db: VmDb = h_mkdb(h_base_tables());
+    let options: VmOptions = h_options_now3();
+    h_print_db(vm_s("D21"), &rt, &db, 0, vm_run_layer(&rt, &db, &options));
+}
+
+fn h_d22() {
+    let rt22: VmRuntime = vm_runtime_new();
+    let db22: VmDb = h_mkdb(h_base_tables());
+    let now3: Vec<i64> = Vec::new();
+    now3.push(1000);
+    now3.push(2000);
+    now3.push(3000);
+    let options22: VmOptions = h_options(vm_s("/cwd/absent"), None, h_no_resolve(), now3);
+    h_print_db(vm_s("D22"), &rt22, &db22, -1, vm_run_layer(&rt22, &db22, &options22));
+}
+
+fn h_d23() {
+    let rt23: VmRuntime = vm_runtime_new();
+    h_register_next_db(&rt23, vm_s("/cwd/failopen/opencode-next.db"));
+    let idx: i64 = len(rt23.next_dbs) - 1;
+    h_setup_next_tables(&rt23.next_dbs[idx].db, h_project_col_names(), h_session_col_names());
+    rt23.open_fail_paths.push(vm_s("/cwd/failopen/opencode-next.db"));
+    let db23: VmDb = h_mkdb(h_base_tables());
+    let options23: VmOptions = h_options_dir_now2(vm_s("/cwd/failopen"));
+    h_print_db(vm_s("D23"), &rt23, &db23, -1, vm_run_layer(&rt23, &db23, &options23));
+}
+
+fn h_d24() {
+    let rt24: VmRuntime = vm_runtime_new();
+    rt24.env_opencode_db = Some(vm_s(":memory:"));
+    let opt24: VmOptions = h_options_now1(vm_s("/cwd"), None);
+    h_line(vm_cat(vm_s("D24.path "), h_opt(vm_next_path(&rt24, &opt24))));
+    let db24: VmDb = h_mkdb(h_base_tables());
+    let options: VmOptions = h_options_now3();
+    h_print_db(vm_s("D24"), &rt24, &db24, -1, vm_run_layer(&rt24, &db24, &options));
+}
+
+fn h_d26() {
+    let rt26: VmRuntime = vm_runtime_new();
+    rt26.env_opencode_db = Some(vm_s("somewhere.db"));
+    let opt26: VmOptions = h_options_now1(vm_s("/cwd"), None);
+    h_line(vm_cat(vm_s("D26.path "), h_opt(vm_next_path(&rt26, &opt26))));
+    let rt26b: VmRuntime = vm_runtime_new();
+    rt26b.env_opencode_db = Some(vm_s(":memory:"));
+    let opt26b: VmOptions = h_options_now1(vm_s("/cwd"), Some(vm_s("/cwd/opencode-next.db")));
+    h_line(vm_cat(vm_s("D26.explicit "), h_opt(vm_next_path(&rt26b, &opt26b))));
+}
+
+fn h_d21_d24() {
+    h_d21();
+    h_d22();
+    h_d23();
+    h_d24();
+    h_d26();
+}
+
+fn main() {
+    h_a1();
+    h_a2();
+    h_a3();
+    h_a4();
+    h_a5();
+    h_a6();
+    h_a7();
+    h_a8();
+    h_a9();
+    h_a10();
+    h_a11();
+    h_a12();
+    h_c1_c4();
+    h_c5();
+    h_c6_c9();
+    h_c10_c15();
+    h_d1();
+    h_d2_d4();
+    h_d5_d8();
+    h_d9();
+    h_d10_d13();
+    h_d14_d17();
+    h_d25_d27();
+    h_d18();
+    h_d19();
+    h_d20();
+    h_d21_d24();
+}

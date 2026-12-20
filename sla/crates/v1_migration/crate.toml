@@ -1,0 +1,4 @@
+name = "v1_migration"
+deps = ["str_util", "float_bits_util", "json"]
+entry = "src/v1_migration.sla"
+oracle = "lib/v1_migration.ml (transformSession projection, status/run/run_layer over a scripted Sqlite_store face, opencode-next.db import; oracle_src verbatim lib/json.ml + lib/v1_migration.ml; faces: Provider_bedrock sha256/base64 extracted verbatim, Sqlite_store error/SQL-literal/encoding helpers verbatim + scripted in-memory store mirrored in SLA)"
