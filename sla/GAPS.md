@@ -1088,3 +1088,116 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
 - Workaround: `Config.t` is reduced to the fields this
   module reads (`CoConfig`: shell, snapshots, extra); the
   oracle's stub config face exposes the same fields.
+## G61. Session_runner loop and Compaction planner scripted (batch L)
+
+- Construct: Session_runner.create/admit/drain (the
+  execution loop: steps, tool continuation, retry, title)
+  and Compaction.plan/estimate_prompt (ceiling, due,
+  split, prompt building).
+- Repro: runner_multistep ports the wiring layer only:
+  ask_of_mode settling, emit stats counting,
+  maybe_compact's decision flow over a scripted plan +
+  summarizer, prompt/drain ordering, exit-code and ACP
+  stop-reason mapping. The runner is a scripted
+  admit/drain/event source; sessions are an existence
+  table.
+- Expected: session_runner and compaction crate ports
+  replace the scripts.
+- Workaround: differential oracle stubs both modules with
+  the same scripts and drives the real
+  lib/runner_multistep.ml.
+
+## G62. Aggregate JSON fields stored as printed text (batch L, G9/G21 pressure)
+
+- Construct: Mcp.tool input_schema/output_schema/
+  annotations/meta and Mcp.skill frontmatter/raw are
+  Json.t aggregates.
+- Repro: a struct carrying four JsonT aggregates
+  deep-copies at roughly 5800 SA instructions per
+  by-value return/push, over the referee limit; any
+  function returning or pushing it traps.
+- Expected: shared deep-copy helpers (G9) or Box
+  aggregates (G5) would keep the native representation.
+- Workaround: schemas/frontmatter/raw are stored as
+  their Json.to_string text and re-parsed on emit. The
+  printer/parser round trip is exact for parser-produced
+  values (Number raw text and field order preserved;
+  dedup already applied by Json.parse upstream in both
+  implementations), and the mcp_resilience differential
+  covers encode/decode round trips.
+
+## G63. OCaml 63-bit int wrap in shift arithmetic (batch L)
+
+- Construct: `min (1000 * (1 lsl (failures - 1))) 10000`
+  in Mcp_resilience.next_retry.
+- Repro: OCaml 63-bit ints mask the shift count to 6 bits
+  and wrap the product mod 2^63 (signed), so failures
+  54..69 yield negative or zero delays; a naive
+  "cap at 5" port diverges there (verified against
+  OCaml 4.14.1).
+- Expected: ports of shift/min patterns must emulate the
+  63-bit semantics explicitly.
+- Workaround: mcp_retry_delay emulates s = (f-1) mod 64,
+  63-bit masking and sign extension; the differential
+  probes failures up to 200 and negative counts.
+## G57. Exceptions carried as Result payloads (batch L)
+
+- Construct: OCaml exceptions with structured payloads --
+  Repository.Invalid_reference / Unsupported_local /
+  Invalid_branch (input + message), Json parse errors,
+  Identity token errors.
+- Repro: SLA has no exception surface with payloads (G3
+  covers message-less panic). Ports return
+  Result<T, ErrorStruct> carrying the exception payload
+  verbatim (kind code + input + message).
+- Expected: callers that catch by exception identity in
+  OCaml map to matching on the kind code.
+- Workaround: batch L ports (repository_surface,
+  identity_wire) reproduce payload text exactly; the
+  differential oracles print kind + payload.
+
+## G58. Environment-variable reads are host state (batch L)
+
+- Construct: Sys.getenv_opt inside pure-looking functions
+  (Repository.github_remote reads
+  OPENCODE_REPO_CLONE_GITHUB_BASE_URL).
+- Repro: SLA ports cannot read process env; the value is
+  threaded as an explicit Option<Str> parameter
+  (github_base) through repo_parse/repo_parse_remote.
+- Expected: host supplies the env value at the boundary.
+- Workaround: differential covers None / Some "" / Some
+  base with and without trailing slash.
+
+## G59. Plugin_transform.State batching, shutdown and groups not modeled (batch L)
+
+- Construct: State.run_batch coalesces notifications,
+  shutdown batches close states permanently, grouped
+  transforms disable whole groups on throw.
+- Repro: the reference crate models the single-state,
+  non-batched path: rebuild-on-dirty replay, State.changes
+  projection dedup, invalidate+notify on
+  transform/unregister/reload. Transforms are data-coded
+  editor-op lists (G10/G12), so grouped-throw behavior has
+  no scripted equivalent yet.
+- Expected: batch/group semantics join when the
+  plugin_transform crate is ported.
+- Workaround: reference differential drives the real State
+  module (extracted verbatim) on the same non-batched
+  scenarios.
+
+## G60. Identity token service behavior scripted (batch L)
+
+- Construct: Identity.create_service token/headers --
+  OIDC discovery, token refresh classification, command
+  token spawn, header filling against live credentials.
+- Repro: identity_wire's service is scripted (per-identity
+  token results, one headers result); provider_headers
+  error propagation and Identity.request_headers
+  composition are ported exactly. claims.exp is kept as
+  raw Number text (Identity.expiry stays with the
+  Identity port).
+- Expected: the identity crate port replaces the script
+  with the real service.
+- Workaround: differential oracle stubs create_service
+  with the same script tables.
+
