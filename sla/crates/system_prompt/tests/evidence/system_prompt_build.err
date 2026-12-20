@@ -1,0 +1,16 @@
+fn-size-guard: warning: function 'json_find' has 2399 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jval_find' has 2118 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'json_value_find' has 2118 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsonb_find' has 2118 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsone_find' has 2118 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'json_t_escape_into' has 2011 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jval_clone' has 3425 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsonm_array_items' has 3357 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsonm_object_fields' has 3367 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'json_t_clone' has 3425 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'json_value_clone' has 3425 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsonb_clone' has 3425 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'jsone_clone' has 3425 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'h_combine' has 2022 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'h_catalog' has 2162 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units
+fn-size-guard: warning: function 'h_catalog_b' has 3370 instructions (limit 2000; effective thresholds warn=2000/error=5000); split the function into smaller units

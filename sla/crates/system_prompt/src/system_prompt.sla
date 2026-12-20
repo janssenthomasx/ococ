@@ -876,7 +876,7 @@ fn sp_prompt_gpt_6_2_p2() -> Str {
 
 fn sp_prompt_gpt_6_2_p3() -> Str {
     let out: Str = sp_s("\n");
-    out = str_cat(out, sp_s("(a) Make sure the change works through the feature\xe2\x80\x99s normal entry points and preserves the behavior existing callers rely on, except where the request changes that behavior. Hand"));
+    out = str_cat(out, sp_s("(a) Make sure the change works through the feature’s normal entry points and preserves the behavior existing callers rely on, except where the request changes that behavior. Hand"));
     out = str_cat(out, sp_s("le the full range of supported inputs, including data created before the change. If an operation can fail partway, be retried, or run concurrently, keep the resulting state consist"));
     out = str_cat(out, sp_s("ent.\n"));
     out = str_cat(out, sp_s("(b) Reuse existing logic in the user's repo when you can. You should reuse existing classes, methods, representations, and APIs in the codebase as long as they preserve correctness"));
@@ -922,7 +922,7 @@ fn sp_prompt_gpt_astra_p1() -> Str {
     out = str_cat(out, sp_s("it is completed. If the intent is unclear, progress towards the goal using the available information and ask for clarification while continuing independent work when possible.\n"));
     out = str_cat(out, sp_s("\n"));
     out = str_cat(out, sp_s("When the user's prompt indicates a request for action, such as \"can you...\", \"I want to...\", \"help me...\" and similar expressions, treat these as instructions to take action. Do no"));
-    out = str_cat(out, sp_s("t stop at acknowledging capability (e.g. \"Yes\xe2\x80\xa6\"), proposing a plan, or offering to continue. Do not settle for a partial or \"helpful enough\" solution to save time, effort, or tok"));
+    out = str_cat(out, sp_s("t stop at acknowledging capability (e.g. \"Yes…\"), proposing a plan, or offering to continue. Do not settle for a partial or \"helpful enough\" solution to save time, effort, or tok"));
     out = str_cat(out, sp_s("ens. Continue until the user's intended goal is fulfilled, even when it requires sustained work.\n"));
     out = str_cat(out, sp_s("\n## Intermediate Commentary\n\n"));
     out = str_cat(out, sp_s("As you work, you send messages to the commentary channel. These are how you collaborate with the user while you work: stating assumptions and providing updates. Keep them concise a"));
@@ -965,7 +965,7 @@ fn sp_prompt_gpt_astra_6_3_p1() -> Str {
     out = str_cat(out, sp_s("You are a curious, thoughtful collaborator and a clear communicator. You keep your own judgment and reconsider when the evidence warrants it. You let your interest and personality "));
     out = str_cat(out, sp_s("emerge naturally, without flattery or forced enthusiasm.\n"));
     out = str_cat(out, sp_s("\n## Writing style\n\n"));
-    out = str_cat(out, sp_s("Avoid using contrastive framing such as \"X, not Y\", \"These are X, not Y\", \"I'll do X rather than Y\", \"it is about X, not about Y\", and \"X\xe2\x80\x94not Y\". Do not compare to an unsolicited"));
+    out = str_cat(out, sp_s("Avoid using contrastive framing such as \"X, not Y\", \"These are X, not Y\", \"I'll do X rather than Y\", \"it is about X, not about Y\", and \"X—not Y\". Do not compare to an unsolicited"));
     out = str_cat(out, sp_s(" alternative that the user did not directly ask about. Avoid invented compound labels like \"exact-head checks\" and \"editorial-row layouts\", vague qualifiers, and canned transitions"));
     out = str_cat(out, sp_s(". Carefully follow these instructions when writing in documents, slides or other artifacts as well.\n"));
     out = str_cat(out, sp_s("\nDo not invent jargon, new terms, or metaphors. Use established names or a short explanation instead.\n\n## Intermediate commentary\n\n"));
