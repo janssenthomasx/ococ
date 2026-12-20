@@ -1,0 +1,4 @@
+[crate]
+name = "ai_freeform"
+version = "0.1.0"
+entry = "src/ai_freeform.sla"

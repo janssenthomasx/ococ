@@ -1,0 +1,1410 @@
+// Differential harness for the ai_freeform crate. Mirrors
+// ai_freeform_oracle.ml line for line.
+@import "../src/ai_freeform.sla"
+
+fn hs(s: string) -> Str {
+    return af_s(s);
+}
+
+fn hs_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn hs_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92);
+            out.push(120);
+            out.push(hs_hex_digit((b >> 4) as u64));
+            out.push(hs_hex_digit((b & 15) as u64));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        out.push(hs_hex_digit((v >> (shift as u64)) & 15));
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_pj(j: &JsonT) -> Str {
+    return hs_esc(af_encode(j));
+}
+
+fn hs_p(s: string) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(af_s(s));
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn hs_bool(b: bool) -> Str {
+    if b { return hs("true"); };
+    return hs("false");
+}
+
+fn hs_opt_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { hs_esc(s) },
+        None => { hs("-") }
+    };
+}
+
+fn hs_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn hs_obj1(k1: string, v1: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: af_s(k1), value: v1 });
+    return JsonT::JObject(fields);
+}
+
+fn hs_obj2(k1: string, v1: JsonT, k2: string, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: af_s(k1), value: v1 });
+    fields.push(JsonTField { key: af_s(k2), value: v2 });
+    return JsonT::JObject(fields);
+}
+
+fn hs_fmt(kind: i64, text: string, has_field: bool, field: string) -> AfFormat {
+    return AfFormat {
+        kind: kind,
+        text: af_s(text),
+        has_field: has_field,
+        field: af_s(field),
+    };
+}
+
+fn hs_field(name: string, schema: JsonT, required: bool) -> AfOptionField {
+    return AfOptionField { name: af_s(name), schema: schema, required: required };
+}
+
+
+fn hs_push_json(out: &Vec<JsonT>, v: JsonT) {
+    out.push(v);
+}
+
+fn hs_push_p(out: &Vec<JsonT>, s: string) {
+    hs_push_json(out, hs_p(s));
+}
+
+fn hs_push_field(out: &Vec<AfOptionField>, name: string, schema: JsonT, required: bool) {
+    out.push(hs_field(name, schema, required));
+}
+
+fn hs_entry(key: string, pend: AfPending) -> AfStateEntry {
+    return AfStateEntry { key: af_s(key), pending: pend };
+}
+
+fn hs_push_entry(out: &Vec<AfStateEntry>, key: string, pend: AfPending) {
+    out.push(hs_entry(key, pend));
+}
+
+// ---- format_of_json ----
+
+fn hs_foj_cases() -> Vec<JsonT> {
+    let cases: Vec<JsonT> = Vec::new();
+    hs_push_p(&cases, "{\"type\":\"text\"}");
+    hs_push_p(&cases, "{\"type\":\"text\",\"field\":\"cmd\"}");
+    hs_push_p(&cases, "{\"type\":\"lark\",\"grammar\":\"start: x\"}");
+    hs_push_p(&cases, "{\"type\":\"lark\"}");
+    hs_push_p(&cases, "{\"type\":\"lark\",\"grammar\":5}");
+    hs_push_p(&cases, "{\"type\":\"regex\",\"pattern\":\"a/b\",\"field\":\"f\"}");
+    hs_push_p(&cases, "{\"type\":\"regex\"}");
+    hs_push_p(&cases, "{\"type\":\"bogus\"}");
+    hs_push_p(&cases, "{\"field\":\"x\"}");
+    hs_push_p(&cases, "{}");
+    hs_push_p(&cases, "{\"type\":\"text\",\"field\":7}");
+    hs_push_p(&cases, "{\"type\":3}");
+    hs_push_p(&cases, "\"text\"");
+    hs_push_p(&cases, "42");
+    hs_push_p(&cases, "null");
+    hs_push_p(&cases, "[1]");
+    hs_push_p(&cases, "{\"type\":\"lark\",\"grammar\":\"\",\"field\":\"\"}");
+    hs_push_p(&cases, "{\"type\":\"regex\",\"pattern\":\"\"}");
+    hs_push_p(&cases, "{\"type\":\"text\",\"type\":\"lark\",\"grammar\":\"g\"}");
+    hs_push_p(&cases, "{\"type\":\"text\",\"field\":\"a\",\"field\":\"b\"}");
+    hs_push_p(&cases, "{\"type\":\"lark\",\"grammar\":\"g\",\"field\":\"cmd\",\"extra\":[1]}");
+    hs_push_p(&cases, "{\"type\":\"TEXT\"}");
+    hs_push_p(&cases, "{\"type\":\"lark\",\"grammar\":\"g\",\"field\":5}");
+    hs_push_p(&cases, "{\"type\":\"regex\",\"pattern\":\"p\",\"field\":null}");
+    return cases;
+}
+
+fn hs_foj_line(i: i64, json: &JsonT) {
+    let out: Str = hs_cat3(hs("foj "), af_i64_str(i), hs(" => "));
+    let f: Option<AfFormat> = af_format_of_json(json);
+    match f {
+        Some(fmt) => {
+            out = str_cat(out, af_format_type(&fmt));
+            out = str_cat(out, hs(" field="));
+            out = str_cat(out, hs_opt_str(af_format_field(&fmt)));
+            out = str_cat(out, hs(" text="));
+            if fmt.kind == 0 {
+                out = str_cat(out, hs("-"));
+            } else {
+                out = str_cat(out, hs_esc(fmt.text));
+            };
+        },
+        None => { out = str_cat(out, hs("none")); }
+    }
+    str_println(out);
+}
+
+fn hs_foj() {
+    let cases: Vec<JsonT> = hs_foj_cases();
+    let i: i64 = 0;
+    while i < len(cases) {
+        hs_foj_line(i, &cases[i]);
+        i = i + 1;
+    }
+}
+
+// ---- freeform_field ----
+
+fn hs_ff_schemas() -> Vec<JsonT> {
+    let cases: Vec<JsonT> = Vec::new();
+    hs_push_p(&cases, "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\"}}}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"integer\"}},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":\"string\"},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{}");
+    hs_push_p(&cases, "{\"properties\":[]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"other\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\",5,\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":[\"string\"]}},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\",\"type\":\"integer\"}},\"required\":[\"cmd\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"]}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":\"cmd\"}");
+    hs_push_p(&cases, "{\"properties\":{\"cmd\":{}},\"required\":[\"cmd\"]}");
+    return cases;
+}
+
+fn hs_ff_has(i: i64) -> bool {
+    return i > 0;
+}
+
+fn hs_ff_format(i: i64) -> AfFormat {
+    if i == 1 { return hs_fmt(0, "", false, ""); };
+    if i == 2 { return hs_fmt(0, "", true, "cmd"); };
+    if i == 3 { return hs_fmt(0, "", true, "missing"); };
+    if i == 4 { return hs_fmt(1, "g", true, "b"); };
+    if i == 5 { return hs_fmt(2, "p", false, ""); };
+    if i == 6 { return hs_fmt(0, "", true, "a"); };
+    return hs_fmt(0, "", false, "");
+}
+
+fn hs_join_esc(items: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, hs_esc(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_prop_keys(schema: &JsonT) -> Vec<Str> {
+    let props: Vec<JsonTField> = af_properties(schema);
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(props) {
+        keys.push(props[i].key);
+        i = i + 1;
+    }
+    return keys;
+}
+
+fn hs_ff() {
+    let schemas: Vec<JsonT> = hs_ff_schemas();
+    let si: i64 = 0;
+    while si < len(schemas) {
+        let keys: Vec<Str> = hs_prop_keys(&schemas[si]);
+        str_println(hs_cat3(hs_cat3(hs("props "), af_i64_str(si), hs(" => ")), hs_join_esc(&keys), hs("")));
+        let req: Vec<Str> = af_required_names(&schemas[si]);
+        str_println(hs_cat3(hs_cat3(hs("req "), af_i64_str(si), hs(" => ")), hs_join_esc(&req), hs("")));
+        let fi: i64 = 0;
+        while fi < 7 {
+            let fmt: AfFormat = hs_ff_format(fi);
+            let result: Option<Str> = af_freeform_field(&schemas[si], hs_ff_has(fi), &fmt);
+            let out: Str = hs("ff ");
+            out = str_cat(out, af_i64_str(si));
+            out = str_cat(out, hs(" "));
+            out = str_cat(out, af_i64_str(fi));
+            out = str_cat(out, hs(" => "));
+            match result {
+                Some(name) => { out = str_cat(out, hs_esc(name)); },
+                None => { out = str_cat(out, hs("none")); }
+            }
+            str_println(out);
+            fi = fi + 1;
+        }
+        si = si + 1;
+    }
+}
+
+// ---- schema_number / minimum / value_rule / sample ----
+
+fn hs_num_schema(key: string, raw: string) -> JsonT {
+    return hs_obj2("type", JsonT::JString(hs("integer")), key, JsonT::JNumber(af_s(raw)));
+}
+
+fn hs_num_schema_typed(ty: string, key: string, raw: string) -> JsonT {
+    return hs_obj2("type", JsonT::JString(af_s(ty)), key, JsonT::JNumber(af_s(raw)));
+}
+
+fn hs_sn_cases_a() -> Vec<JsonT> {
+    let cases: Vec<JsonT> = Vec::new();
+    hs_push_p(&cases, "{}");
+    hs_push_p(&cases, "{\"type\":\"boolean\"}");
+    hs_push_p(&cases, "{\"type\":\"number\"}");
+    hs_push_p(&cases, "{\"type\":\"string\"}");
+    hs_push_p(&cases, "{\"type\":\"integer\"}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":0}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":1}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":2}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":0.5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":-3}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":0.9999999999999999}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"exclusiveMinimum\":0}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"exclusiveMinimum\":-1}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"exclusiveMinimum\":0.5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":5,\"exclusiveMinimum\":3}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":3,\"exclusiveMinimum\":5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":\"5\"}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":true}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":null}");
+    hs_push_json(&cases, hs_num_schema("minimum", "nan"));
+    hs_push_json(&cases, hs_num_schema("exclusiveMinimum", "nan"));
+    hs_push_json(&cases, hs_num_schema("minimum", "inf"));
+    hs_push_json(&cases, hs_num_schema("minimum", "1e999"));
+    hs_push_json(&cases, hs_num_schema("minimum", "1_0"));
+    hs_push_json(&cases, hs_num_schema("minimum", "0x1p4"));
+    hs_push_json(&cases, hs_num_schema("minimum", " 2.5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "2.5 "));
+    hs_push_json(&cases, hs_num_schema("minimum", ""));
+    hs_push_json(&cases, hs_num_schema("minimum", "abc"));
+    hs_push_json(&cases, hs_num_schema("minimum", "-0"));
+    hs_push_json(&cases, hs_num_schema("minimum", "9007199254740993"));
+    hs_push_json(&cases, hs_num_schema("minimum", "4611686018427387904"));
+    hs_push_json(&cases, hs_num_schema("minimum", "4611686018427388928"));
+    hs_push_json(&cases, hs_num_schema("minimum", "1e20"));
+    hs_push_json(&cases, hs_num_schema("minimum", "0.1"));
+    return cases;
+}
+
+fn hs_sn_cases_b() -> Vec<JsonT> {
+    let cases: Vec<JsonT> = Vec::new();
+    hs_push_json(&cases, hs_num_schema("minimum", "2.5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "123456789.123"));
+    hs_push_json(&cases, hs_num_schema("minimum", "5e-324"));
+    hs_push_json(&cases, hs_num_schema("minimum", "1e-5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "999999.5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "1000000"));
+    hs_push_json(&cases, hs_num_schema("minimum", "0.000012345678"));
+    hs_push_json(&cases, hs_num_schema("minimum", "-5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "100000.5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "123.456"));
+    hs_push_json(&cases, hs_num_schema("minimum", "9999999"));
+    hs_push_json(&cases, hs_num_schema("minimum", "0.30000000000000004"));
+    hs_push_json(&cases, hs_num_schema_typed("number", "minimum", "2.5"));
+    hs_push_json(&cases, hs_num_schema_typed("string", "minimum", "2.5"));
+    hs_push_json(&cases, hs_num_schema_typed("boolean", "minimum", "2.5"));
+    hs_push_p(&cases, "{\"enum\":[]}");
+    hs_push_p(&cases, "{\"enum\":[\"a\",\"b\"]}");
+    hs_push_p(&cases, "{\"enum\":[1,\"x\",true,null,{\"k\":1},[1,2]]}");
+    hs_push_p(&cases, "{\"enum\":\"nope\",\"type\":\"boolean\"}");
+    hs_push_p(&cases, "{\"enum\":5}");
+    hs_push_p(&cases, "{\"enum\":[\"a\\\"b\",\"c\\\\d\",\"e\\nf\",\"\\u00e9\"]}");
+    hs_push_p(&cases, "{\"type\":\"object\"}");
+    hs_push_p(&cases, "{\"type\":\"array\"}");
+    hs_push_p(&cases, "{\"type\":\"null\"}");
+    hs_push_p(&cases, "{\"type\":5}");
+    hs_push_p(&cases, "{\"type\":[\"string\"]}");
+    hs_push_p(&cases, "{\"enum\":[null]}");
+    hs_push_p(&cases, "{\"enum\":[[]]}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":1.5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"exclusiveMinimum\":-0.5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":-0.5}");
+    hs_push_p(&cases, "{\"enum\":[\"a\"],\"type\":\"integer\",\"minimum\":5}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":-9223372036854775808}");
+    hs_push_p(&cases, "{\"type\":\"integer\",\"minimum\":9223372036854775807}");
+    hs_push_p(&cases, "{\"enum\":5,\"type\":\"integer\",\"minimum\":0}");
+    hs_push_p(&cases, "{\"enum\":[5],\"type\":\"boolean\"}");
+    hs_push_json(&cases, hs_num_schema("exclusiveMinimum", "1e999"));
+    hs_push_json(&cases, hs_num_schema("minimum", "-1e999"));
+    hs_push_json(&cases, hs_num_schema("minimum", "4503599627370496.5"));
+    hs_push_json(&cases, hs_num_schema("minimum", "0.49999999999999994"));
+    return cases;
+}
+
+fn hs_opt_bits(o: AfOptF) -> Str {
+    if o.has { return hs_hex16(o.bits); };
+    return hs("none");
+}
+
+fn hs_sn_line(i: i64, schema: &JsonT) {
+    let out: Str = hs_cat3(hs("sn "), af_i64_str(i), hs(" min="));
+    out = str_cat(out, hs_opt_bits(af_schema_number(schema, hs("minimum"))));
+    out = str_cat(out, hs(" excl="));
+    out = str_cat(out, hs_opt_bits(af_schema_number(schema, hs("exclusiveMinimum"))));
+    out = str_cat(out, hs(" minimum="));
+    out = str_cat(out, hs_hex16(f64_to_bits(af_minimum(schema))));
+    out = str_cat(out, hs(" rule="));
+    let rule: Option<Str> = af_value_rule(schema);
+    match rule {
+        Some(r) => { out = str_cat(out, hs_esc(r)); },
+        None => { out = str_cat(out, hs("none")); }
+    }
+    out = str_cat(out, hs(" sample="));
+    let sample: JsonT = af_sample(schema);
+    out = str_cat(out, hs_pj(&sample));
+    str_println(out);
+}
+
+fn hs_sn() {
+    let a: Vec<JsonT> = hs_sn_cases_a();
+    let i: i64 = 0;
+    while i < len(a) {
+        hs_sn_line(i, &a[i]);
+        i = i + 1;
+    }
+    let b: Vec<JsonT> = hs_sn_cases_b();
+    let j: i64 = 0;
+    while j < len(b) {
+        hs_sn_line(len(a) + j, &b[j]);
+        j = j + 1;
+    }
+}
+
+// ---- describe ----
+
+fn hs_desc_field(i: i64) -> Str {
+    if i == 11 { return hs("f`x"); };
+    return hs("cmd");
+}
+
+fn hs_desc_fields(i: i64) -> Vec<AfOptionField> {
+    let fields: Vec<AfOptionField> = Vec::new();
+    if i == 0 {
+        hs_push_field(&fields, "timeout", hs_p("{\"type\":\"integer\",\"minimum\":1}"), false);
+    } else if i == 1 {
+        hs_push_field(&fields, "timeout", hs_p("{\"type\":\"integer\"}"), true);
+        hs_push_field(&fields, "verbose", hs_p("{\"type\":\"boolean\",\"description\":\"loud\"}"), false);
+    } else if i == 2 {
+        hs_push_field(&fields, "mode", hs_p("{\"enum\":[\"a\",\"b\",3]}"), false);
+        hs_push_field(&fields, "n", hs_p("{\"type\":\"number\"}"), false);
+    } else if i == 3 {
+        hs_push_field(&fields, "mode", hs_p("{\"enum\":[]}"), false);
+    } else if i == 4 {
+        hs_push_field(&fields, "x", hs_p("{\"type\":5}"), true);
+    } else if i == 5 {
+        hs_push_field(&fields, "x", hs_p("{}"), false);
+    } else if i == 6 {
+        hs_push_field(&fields, "x", hs_p("{\"enum\":\"s\",\"type\":\"string\"}"), false);
+    } else if i == 7 {
+        hs_push_field(&fields, "a", hs_p("{\"type\":\"string\",\"description\":\"\"}"), false);
+        hs_push_field(&fields, "b", hs_p("{\"type\":\"boolean\"}"), false);
+    } else if i == 8 {
+        hs_push_field(&fields, "a", hs_p("{\"type\":\"integer\",\"minimum\":2.5,\"description\":\"n\\nl\"}"), true);
+    } else if i == 9 {
+    } else if i == 10 {
+        hs_push_field(&fields, "x", hs_p("{\"type\":\"boolean\"}"), true);
+        hs_push_field(&fields, "y", hs_p("{\"enum\":[true,false]}"), true);
+    } else if i == 11 {
+        hs_push_field(&fields, "a b`c", hs_p("{\"type\":\"string\"}"), false);
+    } else if i == 12 {
+        hs_push_field(&fields, "s", hs_p("{\"type\":\"string\"}"), false);
+        hs_push_field(&fields, "i", hs_p("{\"type\":\"integer\",\"exclusiveMinimum\":0}"), false);
+        hs_push_field(&fields, "n", hs_p("{\"type\":\"number\"}"), false);
+        hs_push_field(&fields, "e", hs_p("{\"enum\":[1.5,\"x\"]}"), true);
+    } else if i == 13 {
+        hs_push_field(&fields, "x", hs_p("{\"type\":[\"a\"],\"description\":5}"), false);
+    } else if i == 14 {
+        hs_push_field(&fields, "x", hs_p("{\"enum\":[{\"a\":1},[1,2]],\"description\":\"d\"}"), false);
+    };
+    return fields;
+}
+
+fn hs_desc() {
+    let i: i64 = 0;
+    while i < 15 {
+        let fields: Vec<AfOptionField> = hs_desc_fields(i);
+        let result: AfText = af_describe(hs_desc_field(i), &fields);
+        let out: Str = hs_cat3(hs("desc "), af_i64_str(i), hs(" => "));
+        if result.raised {
+            out = str_cat(out, hs("EXC"));
+        } else {
+            out = str_cat(out, hs_esc(result.text));
+        };
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+// ---- escape / not_starting_with ----
+
+fn hs_escape() {
+    let b: i64 = 0;
+    while b < 256 {
+        str_println(hs_cat3(hs_cat3(hs("er "), af_i64_str(b), hs(" => ")), hs_esc(af_escape_regex(b)), hs("")));
+        str_println(hs_cat3(hs_cat3(hs("ec "), af_i64_str(b), hs(" => ")), hs_esc(af_escape_class(b)), hs("")));
+        b = b + 1;
+    }
+}
+
+fn hs_e9x() -> Str {
+    let out: Str = af_byte_str(195);
+    out = str_cat(out, af_byte_str(169));
+    return str_cat(out, hs("x"));
+}
+
+fn hs_nsw_cases() -> Vec<Str> {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hs("a"));
+    cases.push(hs("ab"));
+    cases.push(hs("// @options:"));
+    cases.push(hs("a/b"));
+    cases.push(hs("x]y"));
+    cases.push(hs("^$-"));
+    cases.push(hs("aaa"));
+    cases.push(hs("\\"));
+    cases.push(hs("/"));
+    cases.push(hs("a.c"));
+    cases.push(hs(""));
+    cases.push(hs("0123456789"));
+    cases.push(hs("a|b(c)[d]{e}*+?"));
+    cases.push(hs("aa"));
+    cases.push(hs("//"));
+    cases.push(hs_e9x());
+    return cases;
+}
+
+fn hs_nsw() {
+    let cases: Vec<Str> = hs_nsw_cases();
+    let i: i64 = 0;
+    while i < len(cases) {
+        let result: AfText = af_not_starting_with(cases[i]);
+        let out: Str = hs_cat3(hs("nsw "), af_i64_str(i), hs(" => "));
+        if result.raised {
+            out = str_cat(out, hs("EXC"));
+        } else {
+            out = str_cat(out, hs_esc(result.text));
+        };
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+// ---- line_grammar ----
+
+fn hs_lg_fields1() -> Vec<AfOptionField> {
+    let fields: Vec<AfOptionField> = Vec::new();
+    hs_push_field(&fields, "timeout", hs_p("{\"type\":\"integer\"}"), false);
+    return fields;
+}
+
+fn hs_lg_fields2() -> Vec<AfOptionField> {
+    let fields: Vec<AfOptionField> = Vec::new();
+    hs_push_field(&fields, "a", hs_p("{\"type\":\"boolean\"}"), true);
+    hs_push_field(&fields, "b", hs_p("{\"type\":\"string\"}"), false);
+    return fields;
+}
+
+fn hs_lg_fields(i: i64) -> Vec<AfOptionField> {
+    if i == 2 || i == 12 || i == 26 || i == 27 { return hs_lg_fields2(); };
+    if i == 22 || i == 23 || i == 24 { return Vec::new(); };
+    return hs_lg_fields1();
+}
+
+fn hs_lg_rules(i: i64) -> Vec<Str> {
+    let rules: Vec<Str> = Vec::new();
+    if i == 2 || i == 12 || i == 25 || i == 27 {
+        rules.push(hs("(\"true\" | \"false\")"));
+        rules.push(hs("/\"x\"/"));
+        return rules;
+    };
+    if i == 22 || i == 23 || i == 24 { return rules; };
+    rules.push(hs("/[1-9][0-9]*/"));
+    return rules;
+}
+
+fn hs_lg_format(i: i64) -> AfFormat {
+    if i == 0 { return hs_fmt(0, "", false, ""); };
+    if i == 1 { return hs_fmt(0, "", true, "cmd"); };
+    if i == 2 { return hs_fmt(0, "", false, ""); };
+    if i == 3 { return hs_fmt(2, "a/b", false, ""); };
+    if i == 4 { return hs_fmt(2, "a\\/b", false, ""); };
+    if i == 5 { return hs_fmt(2, "\\\\/x", false, ""); };
+    if i == 6 { return hs_fmt(2, "/", false, ""); };
+    if i == 7 { return hs_fmt(2, "", false, ""); };
+    if i == 8 { return hs_fmt(2, "a\\\\", false, ""); };
+    if i == 9 { return hs_fmt(2, "\\\\\\//", true, "f"); };
+    if i == 10 { return hs_fmt(1, "start: x\nx: \"a\"", false, ""); };
+    if i == 11 { return hs_fmt(1, "  start : x", false, ""); };
+    if i == 12 { return hs_fmt(1, "\tstart:x\ny: z\n", false, ""); };
+    if i == 13 { return hs_fmt(1, "startx: a\nstart: b", false, ""); };
+    if i == 14 { return hs_fmt(1, "no start here", false, ""); };
+    if i == 15 { return hs_fmt(1, "", false, ""); };
+    if i == 16 { return hs_fmt(1, "start: a\nstart: b", false, ""); };
+    if i == 17 { return hs_fmt(1, "x: y\n\nstart: z\n", false, ""); };
+    if i == 18 { return hs_fmt(1, "start", false, ""); };
+    if i == 19 { return hs_fmt(1, "start :", false, ""); };
+    if i == 20 { return hs_fmt(1, "\nstart: q", false, ""); };
+    if i == 21 { return hs_fmt(1, "sta rt: q\nstart: q", false, ""); };
+    if i == 22 { return hs_fmt(0, "", false, ""); };
+    if i == 23 { return hs_fmt(2, "p", false, ""); };
+    if i == 24 { return hs_fmt(1, "start: q", false, ""); };
+    if i == 25 { return hs_fmt(0, "", false, ""); };
+    if i == 26 { return hs_fmt(0, "", false, ""); };
+    return hs_fmt(2, "[a-z]+", true, "b");
+}
+
+fn hs_lg() {
+    let i: i64 = 0;
+    while i < 28 {
+        let fields: Vec<AfOptionField> = hs_lg_fields(i);
+        let rules: Vec<Str> = hs_lg_rules(i);
+        let format: AfFormat = hs_lg_format(i);
+        let result: AfText = af_line_grammar(&fields, &rules, &format);
+        let out: Str = hs_cat3(hs("lg "), af_i64_str(i), hs(" => "));
+        if result.raised {
+            out = str_cat(out, hs("EXC"));
+        } else {
+            out = str_cat(out, hs_esc(result.text));
+        };
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+// ---- resolve / grammar / description ----
+
+fn hs_schema_cmd_timeout() -> JsonT {
+    return hs_p("{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"cmd\"]}");
+}
+
+fn hs_schema_cmd_only() -> JsonT {
+    return hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}");
+}
+
+fn hs_tool(name: string, description: string, schema: JsonT, has_freeform: bool, format: AfFormat, native: bool) -> AfTool {
+    return AfTool {
+        name: af_s(name),
+        description: af_s(description),
+        input_schema: schema,
+        has_freeform: has_freeform,
+        freeform: format,
+        native: native,
+    };
+}
+
+fn hs_nan_schema() -> JsonT {
+    let cmd: JsonT = hs_obj1("type", JsonT::JString(hs("string")));
+    let timeout: JsonT = hs_obj2("type", JsonT::JString(hs("integer")), "minimum", JsonT::JNumber(hs("nan")));
+    let props: JsonT = hs_obj2("cmd", cmd, "timeout", timeout);
+    let req_items: Vec<JsonT> = Vec::new();
+    req_items.push(JsonT::JString(hs("cmd")));
+    return hs_obj2("properties", props, "required", JsonT::JArray(req_items));
+}
+
+fn hs_res_tool_a(i: i64) -> AfTool {
+    if i == 0 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", true, "cmd"), false); };
+    if i == 1 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", false, ""), false); };
+    if i == 2 { return hs_tool("run", "Run it", hs_schema_cmd_only(), true, hs_fmt(0, "", false, ""), false); };
+    if i == 3 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"verbose\":{\"type\":\"boolean\"}},\"required\":[\"cmd\"]}"), true, hs_fmt(0, "", true, "cmd"), false); };
+    if i == 4 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"mode\":{\"enum\":[\"a\",\"b\"]}},\"required\":[\"cmd\",\"mode\"]}"), true, hs_fmt(0, "", true, "cmd"), false); };
+    if i == 5 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"opts\":{\"type\":\"object\"}},\"required\":[\"cmd\"]}"), true, hs_fmt(0, "", true, "cmd"), false); };
+    return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", true, "cmd"), false);
+}
+
+fn hs_res_tool_b(i: i64) -> AfTool {
+    if i == 6 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), false, hs_fmt(0, "", false, ""), false); };
+    if i == 7 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", false, ""), true); };
+    if i == 8 { return hs_tool("run", "Run it", hs_schema_cmd_only(), true, hs_fmt(1, "start: x", false, ""), false); };
+    if i == 9 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(2, "a/b", true, "cmd"), false); };
+    if i == 10 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"cmd\",\"timeout\"]}"), true, hs_fmt(1, "start: x", true, "cmd"), false); };
+    if i == 11 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}"), true, hs_fmt(0, "", true, "cmd"), false); };
+    return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", true, "cmd"), false);
+}
+
+fn hs_res_tool_c(i: i64) -> AfTool {
+    if i == 12 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"cmd\":{\"type\":\"string\"},\"opts\":\"x\"},\"required\":[\"cmd\"]}"), true, hs_fmt(0, "", true, "cmd"), false); };
+    if i == 13 { return hs_tool("run", "Run it", hs_nan_schema(), true, hs_fmt(0, "", true, "cmd"), false); };
+    if i == 14 { return hs_tool("run", "Run it", hs_p("{\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"]}"), true, hs_fmt(0, "", true, "b"), false); };
+    if i == 15 { return hs_tool("run", "Run it", hs_schema_cmd_timeout(), true, hs_fmt(0, "", true, "missing"), false); };
+    if i == 16 { return hs_tool("run", "", hs_schema_cmd_only(), true, hs_fmt(2, "[0-9]+", true, "cmd"), false); };
+    return hs_tool("run", "Multi\nline\ndesc", hs_schema_cmd_timeout(), true, hs_fmt(0, "", true, "cmd"), false);
+}
+
+fn hs_res_tool(i: i64) -> AfTool {
+    if i < 6 { return hs_res_tool_a(i); };
+    if i < 12 { return hs_res_tool_b(i); };
+    return hs_res_tool_c(i);
+}
+
+fn hs_res_formats(i: i64) -> Vec<Str> {
+    let formats: Vec<Str> = Vec::new();
+    if i == 1 { formats.push(hs("text")); };
+    if i == 2 { formats.push(hs("lark")); };
+    if i == 3 { formats.push(hs("regex")); };
+    if i == 4 { formats.push(hs("text")); formats.push(hs("lark")); };
+    if i == 5 { formats.push(hs("lark")); formats.push(hs("regex")); formats.push(hs("text")); };
+    if i == 6 { formats.push(hs("bogus")); };
+    if i == 7 { formats.push(hs("regex")); formats.push(hs("lark")); };
+    return formats;
+}
+
+fn hs_print_custom(tag: Str, tool: &AfTool, custom: &AfCustom) {
+    let g: AfGrammar = af_grammar(custom);
+    let out: Str = str_cat(tag, hs(" grm => "));
+    if g.has {
+        out = str_cat(out, g.kind);
+        out = str_cat(out, hs(":"));
+        out = str_cat(out, hs_esc(g.definition));
+    } else {
+        out = str_cat(out, hs("none"));
+    };
+    str_println(out);
+    str_println(hs_cat3(str_cat(tag, hs(" dsc => ")), hs_esc(af_description(tool, custom)), hs("")));
+}
+
+fn hs_fields_tag(fields: &Vec<AfOptionField>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, hs_esc(fields[i].name));
+        if fields[i].required {
+            out = str_cat(out, hs(":req"));
+        } else {
+            out = str_cat(out, hs(":opt"));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_res_line(ti: i64, fi: i64) {
+    let tool: AfTool = hs_res_tool(ti);
+    let formats: Vec<Str> = hs_res_formats(fi);
+    let tag: Str = hs_cat3(hs("res "), af_i64_str(ti), hs(" "));
+    tag = str_cat(tag, af_i64_str(fi));
+    let resolved: Option<AfCustom> = af_resolve(&tool, &formats);
+    match resolved {
+        Some(custom) => {
+            let out: Str = str_cat(tag, hs(" => field="));
+            out = str_cat(out, hs_esc(custom.field));
+            out = str_cat(out, hs(" fmt="));
+            out = str_cat(out, af_format_type(&custom.format));
+            if custom.has_options {
+                out = str_cat(out, hs(" opts fields=["));
+                out = str_cat(out, hs_fields_tag(&custom.options.fields));
+                out = str_cat(out, hs("] grammar="));
+                if custom.options.has_grammar {
+                    out = str_cat(out, hs_esc(custom.options.grammar));
+                } else {
+                    out = str_cat(out, hs("none"));
+                };
+                out = str_cat(out, hs(" desc="));
+                out = str_cat(out, hs_esc(custom.options.description));
+            } else {
+                out = str_cat(out, hs(" opts=none"));
+            };
+            str_println(out);
+            hs_print_custom(tag, &tool, &custom);
+        },
+        None => { str_println(str_cat(tag, hs(" => none"))); }
+    }
+}
+
+fn hs_res() {
+    let ti: i64 = 0;
+    while ti < 18 {
+        let fi: i64 = 0;
+        while fi < 8 {
+            hs_res_line(ti, fi);
+            fi = fi + 1;
+        }
+        ti = ti + 1;
+    }
+}
+
+fn hs_hand_tool() -> AfTool {
+    return hs_tool("run", "Run it", hs_schema_cmd_only(), true, hs_fmt(0, "", false, ""), false);
+}
+
+fn hs_hand_custom_0() -> AfCustom {
+        return AfCustom {
+            field: hs("cmd"),
+            format: hs_fmt(1, "start: x", false, ""),
+            has_options: true,
+            options: AfOptions {
+                fields: hs_lg_fields1(),
+                description: hs("D"),
+                has_grammar: true,
+                grammar: hs("G"),
+            },
+        };
+}
+
+fn hs_hand_custom_1() -> AfCustom {
+        return AfCustom {
+            field: hs("cmd"),
+            format: hs_fmt(2, "p", false, ""),
+            has_options: true,
+            options: AfOptions {
+                fields: hs_lg_fields1(),
+                description: hs("D"),
+                has_grammar: false,
+                grammar: str_empty(),
+            },
+        };
+}
+
+fn hs_hand_custom_2() -> AfCustom {
+        return AfCustom {
+            field: hs("cmd"),
+            format: hs_fmt(0, "", false, ""),
+            has_options: false,
+            options: af_options_empty(),
+        };
+}
+
+fn hs_hand_custom_3() -> AfCustom {
+    let fields: Vec<AfOptionField> = Vec::new();
+    hs_push_field(&fields, "a", hs_p("{\"type\":\"integer\"}"), false);
+    hs_push_field(&fields, "b", hs_p("{\"type\":\"string\"}"), true);
+    return AfCustom {
+        field: hs("input"),
+        format: hs_fmt(0, "", true, "input"),
+        has_options: true,
+        options: AfOptions {
+            fields: fields,
+            description: hs("DD"),
+            has_grammar: false,
+            grammar: str_empty(),
+        },
+    };
+}
+
+fn hs_hand_custom_4() -> AfCustom {
+    let fields: Vec<AfOptionField> = Vec::new();
+    hs_push_field(&fields, "a", hs_p("{\"type\":\"integer\"}"), false);
+    hs_push_field(&fields, "a", hs_p("{\"type\":\"string\"}"), false);
+    return AfCustom {
+        field: hs("cmd"),
+        format: hs_fmt(0, "", false, ""),
+        has_options: true,
+        options: AfOptions {
+            fields: fields,
+            description: hs("DUP"),
+            has_grammar: false,
+            grammar: str_empty(),
+        },
+    };
+}
+
+fn hs_hand_custom(i: i64) -> AfCustom {
+    if i == 0 { return hs_hand_custom_0(); };
+    if i == 1 { return hs_hand_custom_1(); };
+    if i == 2 { return hs_hand_custom_2(); };
+    if i == 3 { return hs_hand_custom_3(); };
+    return hs_hand_custom_4();
+}
+
+fn hs_hand() {
+    let tool: AfTool = hs_hand_tool();
+    let i: i64 = 0;
+    while i < 5 {
+        let custom: AfCustom = hs_hand_custom(i);
+        hs_print_custom(hs_cat3(hs("hand "), af_i64_str(i), hs("")), &tool, &custom);
+        i = i + 1;
+    }
+}
+
+// ---- pick / decode_line ----
+
+fn hs_pick_fields() -> Vec<AfOptionField> {
+    let fields: Vec<AfOptionField> = Vec::new();
+    hs_push_field(&fields, "timeout", hs_p("{}"), false);
+    hs_push_field(&fields, "verbose", hs_p("{}"), true);
+    return fields;
+}
+
+fn hs_pick() {
+    let fields: Vec<AfOptionField> = hs_pick_fields();
+    let inputs: Vec<JsonT> = Vec::new();
+    hs_push_p(&inputs, "{\"timeout\":5,\"verbose\":true,\"x\":1}");
+    hs_push_p(&inputs, "{}");
+    hs_push_p(&inputs, "{\"verbose\":false}");
+    hs_push_p(&inputs, "5");
+    hs_push_p(&inputs, "\"s\"");
+    hs_push_p(&inputs, "null");
+    hs_push_p(&inputs, "[1]");
+    hs_push_p(&inputs, "{\"timeout\":null,\"timeout\":7}");
+    let i: i64 = 0;
+    while i < len(inputs) {
+        let picked: JsonT = af_pick(&fields, &inputs[i]);
+        str_println(hs_cat3(hs_cat3(hs("pick "), af_i64_str(i), hs(" => ")), hs_pj(&picked), hs("")));
+        i = i + 1;
+    }
+}
+
+fn hs_bom_text(with_space: bool) -> Str {
+    let out: Str = hs("// @options:");
+    if with_space { out = str_cat(out, hs(" ")); };
+    out = str_cat(out, af_byte_str(239));
+    out = str_cat(out, af_byte_str(187));
+    out = str_cat(out, af_byte_str(191));
+    return str_cat(out, hs("{}"));
+}
+
+fn hs_dec_cases() -> Vec<Str> {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hs("// @options: {\"a\":1}"));
+    cases.push(hs("// @options:{}"));
+    cases.push(hs("// @options: [1]"));
+    cases.push(hs("// @options: x"));
+    cases.push(hs("// @options:"));
+    cases.push(hs("// @options: "));
+    cases.push(hs("// @options: {\"a\":1} trailing"));
+    cases.push(hs("// @options: {\"a\":1,}"));
+    cases.push(hs("// @options: {/*c*/\"a\":1}"));
+    cases.push(hs("// @options: {\"a\":1,\"a\":2}"));
+    cases.push(hs("xxxxxxxxxxxx{\"a\":1}"));
+    cases.push(hs("// @options:{\"a\":{\"b\":[1,2]}}"));
+    cases.push(hs("// @opt"));
+    cases.push(hs(""));
+    cases.push(hs("// @options"));
+    cases.push(hs("// @options: \"str\""));
+    cases.push(hs("// @options: null"));
+    cases.push(hs("// @options: {bad}"));
+    cases.push(hs_bom_text(true));
+    cases.push(hs_bom_text(false));
+    cases.push(hs("// @options: 42"));
+    cases.push(hs("// @options: {\"a\":1} "));
+    cases.push(hs("// @options: {\"a\":1}x"));
+    cases.push(hs("012345678901"));
+    cases.push(hs("0123456789012"));
+    return cases;
+}
+
+fn hs_dec() {
+    let cases: Vec<Str> = hs_dec_cases();
+    let i: i64 = 0;
+    while i < len(cases) {
+        let decoded: AfDecode = af_decode_line(cases[i]);
+        let out: Str = hs_cat3(hs("dec "), af_i64_str(i), hs(" => "));
+        if decoded.raised {
+            out = str_cat(out, hs("EXC"));
+        } else if decoded.has {
+            out = str_cat(out, hs_pj(&decoded.value));
+        } else {
+            out = str_cat(out, hs("none"));
+        };
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+// ---- to_raw / parse ----
+
+fn hs_resolved(ti: i64, fi: i64) -> AfCustom {
+    let tool: AfTool = hs_res_tool(ti);
+    let formats: Vec<Str> = hs_res_formats(fi);
+    let resolved: Option<AfCustom> = af_resolve(&tool, &formats);
+    return match resolved {
+        Some(c) => { c },
+        None => { hs_hand_custom(2) }
+    };
+}
+
+fn hs_raw_custom(i: i64) -> AfCustom {
+    if i == 0 { return hs_resolved(0, 5); };
+    if i == 1 { return hs_resolved(2, 5); };
+    if i == 2 { return hs_resolved(4, 5); };
+    if i == 3 { return hs_hand_custom(3); };
+    return hs_hand_custom(4);
+}
+
+fn hs_raw_inputs() -> Vec<JsonT> {
+    let inputs: Vec<JsonT> = Vec::new();
+    hs_push_p(&inputs, "{\"cmd\":\"ls -la\",\"timeout\":5000}");
+    hs_push_p(&inputs, "{\"cmd\":\"ls\"}");
+    hs_push_p(&inputs, "{\"cmd\":\"ls\",\"timeout\":0,\"extra\":1}");
+    hs_push_p(&inputs, "{\"cmd\":5,\"timeout\":1}");
+    hs_push_p(&inputs, "{\"timeout\":1}");
+    hs_push_p(&inputs, "null");
+    hs_push_p(&inputs, "\"str\"");
+    hs_push_p(&inputs, "42");
+    hs_push_p(&inputs, "{\"cmd\":\"multi\\nline\",\"timeout\":3}");
+    hs_push_p(&inputs, "{\"cmd\":\"\",\"timeout\":2}");
+    hs_push_p(&inputs, "{\"input\":\"hello\",\"a\":1,\"b\":\"x\"}");
+    hs_push_p(&inputs, "{\"input\":\"hello\",\"a\":1}");
+    hs_push_p(&inputs, "{\"cmd\":\"ls\",\"mode\":\"a\"}");
+    hs_push_p(&inputs, "{\"cmd\":\"ls\",\"mode\":\"b\",\"timeout\":9}");
+    hs_push_p(&inputs, "[1,2]");
+    hs_push_p(&inputs, "{\"cmd\":null}");
+    return inputs;
+}
+
+fn hs_header_has(i: i64) -> bool {
+    return i > 0;
+}
+
+fn hs_header(i: i64) -> JsonT {
+    if i == 1 { return JsonT::JString(hs("// @options: {\"timeout\":5000}")); };
+    if i == 2 { return JsonT::JString(hs("// @options: {\"timeout\": 5000}")); };
+    if i == 3 { return JsonT::JString(hs("// @options: {\"timeout\":9999}")); };
+    if i == 4 { return JsonT::JString(hs("// @options: {}")); };
+    if i == 5 { return JsonT::JString(hs("garbage header text")); };
+    if i == 6 { return JsonT::JString(hs("short")); };
+    if i == 7 { return JsonT::JNumber(hs("5")); };
+    if i == 8 { return JsonT::JString(hs("// @options: {\"timeout\":5000,\"zzz\":1}")); };
+    if i == 9 { return JsonT::JString(hs("// @options: {\"a\":1,\"b\":\"x\"}")); };
+    if i == 10 { return JsonT::JString(hs("// @options: {\"mode\":\"a\"}")); };
+    return JsonT::JNull;
+}
+
+fn hs_raw() {
+    let inputs: Vec<JsonT> = hs_raw_inputs();
+    let ci: i64 = 0;
+    while ci < 5 {
+        let custom: AfCustom = hs_raw_custom(ci);
+        let ii: i64 = 0;
+        while ii < len(inputs) {
+            let hi: i64 = 0;
+            while hi < 12 {
+                let header: JsonT = hs_header(hi);
+                let result: AfText = af_to_raw(&custom, &inputs[ii], hs_header_has(hi), &header);
+                let out: Str = hs("raw ");
+                out = str_cat(out, af_i64_str(ci));
+                out = str_cat(out, hs(" "));
+                out = str_cat(out, af_i64_str(ii));
+                out = str_cat(out, hs(" "));
+                out = str_cat(out, af_i64_str(hi));
+                out = str_cat(out, hs(" => "));
+                if result.raised {
+                    out = str_cat(out, hs("EXC"));
+                } else {
+                    out = str_cat(out, hs_esc(result.text));
+                };
+                str_println(out);
+                hi = hi + 1;
+            }
+            ii = ii + 1;
+        }
+        ci = ci + 1;
+    }
+}
+
+fn hs_parse_has(i: i64) -> bool {
+    return i != 2;
+}
+
+fn hs_parse_custom(i: i64) -> AfCustom {
+    if i == 0 { return hs_resolved(0, 5); };
+    if i == 1 { return hs_resolved(2, 5); };
+    if i == 3 { return hs_resolved(4, 5); };
+    return hs_hand_custom(2);
+}
+
+fn hs_parse_raws() -> Vec<Str> {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(hs("// @options: {\"timeout\":5}\nls -la"));
+    raws.push(hs("// @options: {\"timeout\":5}\n"));
+    raws.push(hs("// @options: bad\nbody"));
+    raws.push(hs("// @options: [1]\nbody"));
+    raws.push(hs("// @options: {\"cmd\":\"x\",\"timeout\":5}\nbody"));
+    raws.push(hs("plain text"));
+    raws.push(hs("plain\nmultiline"));
+    raws.push(hs("// @options: {\"timeout\":5}"));
+    raws.push(hs("// @options:{\"timeout\":5}\nbody"));
+    raws.push(hs("// @options: {\"timeout\":5,}\nbody"));
+    raws.push(hs("// @options: {\"timeout\":5} \nbody"));
+    raws.push(hs("// @options: {\"timeout\":5}x\nbody"));
+    raws.push(hs(""));
+    raws.push(hs("\nbody"));
+    raws.push(hs("// @options:\nbody"));
+    raws.push(hs("// @options: {}\nbody"));
+    raws.push(hs("// @options: {\"a\":1,\"a\":2}\nbody"));
+    raws.push(hs("// @options: {\"timeout\":5}\nline1\nline2"));
+    raws.push(hs("// @options: {\"mode\":\"b\"}\nls"));
+    raws.push(hs("// @options: {\"timeout\":5}\r\nbody"));
+    raws.push(hs("//@options: {\"timeout\":5}\nbody"));
+    raws.push(hs(" // @options: {\"timeout\":5}\nbody"));
+    raws.push(hs("// @options: {\"cmd\":\"x\",\"cmd\":\"y\",\"timeout\":1}\nbody"));
+    raws.push(hs("// @options: {\"timeout\":5}\n// @options: {\"timeout\":6}\nbody"));
+    return raws;
+}
+
+fn hs_parsed_tag(parsed: &AfParsed) -> Str {
+    let out: Str = hs_esc(parsed.input);
+    out = str_cat(out, hs(" header="));
+    if parsed.has_header {
+        out = str_cat(out, hs_esc(parsed.header));
+    } else {
+        out = str_cat(out, hs("none"));
+    };
+    return out;
+}
+
+fn hs_parse() {
+    let raws: Vec<Str> = hs_parse_raws();
+    let ci: i64 = 0;
+    while ci < 4 {
+        let custom: AfCustom = hs_parse_custom(ci);
+        let ri: i64 = 0;
+        while ri < len(raws) {
+            let parsed: AfParsed = af_parse(hs_parse_has(ci), &custom, raws[ri]);
+            let out: Str = hs("prs ");
+            out = str_cat(out, af_i64_str(ci));
+            out = str_cat(out, hs(" "));
+            out = str_cat(out, af_i64_str(ri));
+            out = str_cat(out, hs(" => input="));
+            out = str_cat(out, hs_parsed_tag(&parsed));
+            str_println(out);
+            ri = ri + 1;
+        }
+        ci = ci + 1;
+    }
+}
+
+fn hs_rt() {
+    let inputs: Vec<JsonT> = hs_raw_inputs();
+    let dummy: JsonT = JsonT::JNull;
+    let i: i64 = 0;
+    while i < len(inputs) {
+        let custom: AfCustom = hs_raw_custom(i % 5);
+        let raw: AfText = af_to_raw(&custom, &inputs[i], false, &dummy);
+        let out: Str = hs_cat3(hs("rt "), af_i64_str(i), hs(" => "));
+        if raw.raised {
+            out = str_cat(out, hs("EXC"));
+        } else {
+            let parsed: AfParsed = af_parse(true, &custom, raw.text);
+            out = str_cat(out, hs("raw="));
+            out = str_cat(out, hs_esc(raw.text));
+            out = str_cat(out, hs(" input="));
+            out = str_cat(out, hs_parsed_tag(&parsed));
+        };
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+// ---- stream ----
+
+fn hs_ctrl_raw() -> Str {
+    let out: Str = af_byte_str(1);
+    return str_cat(out, af_byte_str(31));
+}
+
+fn hs_stream_raws() -> Vec<Str> {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(hs(""));
+    raws.push(hs("abc"));
+    raws.push(hs("a\"b"));
+    raws.push(hs("a\\b"));
+    raws.push(hs("a\nb"));
+    raws.push(str_cat(af_byte_str(195), af_byte_str(169)));
+    raws.push(hs_ctrl_raw());
+    raws.push(hs("tab\there"));
+    raws.push(hs("x"));
+    raws.push(str_cat(af_byte_str(0), af_byte_str(127)));
+    raws.push(hs("a/b"));
+    return raws;
+}
+
+fn hs_stream() {
+    let raws: Vec<Str> = hs_stream_raws();
+    let i: i64 = 0;
+    while i < len(raws) {
+        str_println(hs_cat3(hs_cat3(hs("sd "), af_i64_str(i), hs(" => ")), hs_esc(af_stream_delta(raws[i])), hs("")));
+        i = i + 1;
+    }
+    let ci: i64 = 0;
+    while ci < 4 {
+        let custom: AfCustom = hs_parse_custom(ci);
+        let j: i64 = 0;
+        while j < len(raws) {
+            let out: Str = hs("ss ");
+            out = str_cat(out, af_i64_str(ci));
+            out = str_cat(out, hs(" "));
+            out = str_cat(out, af_i64_str(j));
+            out = str_cat(out, hs(" => "));
+            out = str_cat(out, hs_esc(af_stream_start(hs_parse_has(ci), &custom, raws[j])));
+            str_println(out);
+            j = j + 1;
+        }
+        ci = ci + 1;
+    }
+    str_println(hs_cat3(hs("se => "), hs_esc(af_stream_end()), hs("")));
+}
+
+// ---- settle / close ----
+
+fn hs_pending(id: string, name: string, input: Str, has_native: bool, native: JsonT) -> AfPending {
+    return AfPending {
+        id: af_s(id),
+        name: af_s(name),
+        input: input,
+        has_native: has_native,
+        native: native,
+    };
+}
+
+fn hs_print_pending(tag: Str, pend: &AfPending) {
+    let out: Str = str_cat(tag, hs(" id="));
+    out = str_cat(out, hs_esc(pend.id));
+    out = str_cat(out, hs(" name="));
+    out = str_cat(out, hs_esc(pend.name));
+    out = str_cat(out, hs(" input="));
+    out = str_cat(out, hs_esc(pend.input));
+    out = str_cat(out, hs(" native="));
+    if pend.has_native {
+        out = str_cat(out, hs_pj(&pend.native));
+    } else {
+        out = str_cat(out, hs("none"));
+    };
+    str_println(out);
+}
+
+fn hs_settle_pending(i: i64) -> AfPending {
+    if i == 0 { return hs_pending("i1", "run", hs(""), false, JsonT::JNull); };
+    if i == 1 { return hs_pending("i2", "run", hs("old"), true, hs_p("{\"meta\":{\"header\":\"old\",\"x\":1},\"other\":2}")); };
+    if i == 2 { return hs_pending("i3", "run", hs("old"), true, hs_p("5")); };
+    if i == 3 { return hs_pending("i4", "run", hs("old"), true, hs_p("{\"meta\":\"str\"}")); };
+    return hs_pending("i5", "run", hs("old"), true, hs_p("{\"meta\":{\"header\":\"h\"}}"));
+}
+
+fn hs_settle() {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(hs("// @options: {\"timeout\":5}\nls"));
+    raws.push(hs("ls"));
+    raws.push(hs("// @options: bad\nls"));
+    let pi: i64 = 0;
+    while pi < 5 {
+        let pend: AfPending = hs_settle_pending(pi);
+        let ci: i64 = 0;
+        while ci < 2 {
+            let custom: AfCustom = hs_resolved(0, 5);
+            let ri: i64 = 0;
+            while ri < len(raws) {
+                let settled: AfPending = af_settle(&pend, ci == 0, &custom, hs("meta"), raws[ri]);
+                let tag: Str = hs("set ");
+                tag = str_cat(tag, af_i64_str(pi));
+                tag = str_cat(tag, hs(" "));
+                tag = str_cat(tag, af_i64_str(ci));
+                tag = str_cat(tag, hs(" "));
+                tag = str_cat(tag, af_i64_str(ri));
+                hs_print_pending(tag, &settled);
+                ri = ri + 1;
+            }
+            ci = ci + 1;
+        }
+        pi = pi + 1;
+    }
+}
+
+fn hs_close_state(i: i64) -> Vec<AfStateEntry> {
+    let state: Vec<AfStateEntry> = Vec::new();
+    if i == 0 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("{\"cmd\":\"ls"), false, JsonT::JNull));
+        hs_push_entry(&state, "k2", hs_pending("i2", "other", hs("{\"input\":\"hi"), false, JsonT::JNull));
+    } else if i == 1 || i == 2 || i == 3 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("{\"cmd\":\"ls"), false, JsonT::JNull));
+    } else if i == 4 {
+        let custom: AfCustom = hs_resolved(0, 5);
+        let input: Str = af_stream_start(true, &custom, hs("// @options: {\"timeout\":5}\nls"));
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", input, false, JsonT::JNull));
+    } else if i == 5 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("garbage"), false, JsonT::JNull));
+    } else if i == 6 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("{\"cmd\":5"), false, JsonT::JNull));
+    } else if i == 7 {
+        hs_push_entry(&state, "k", hs_pending("ia", "run", hs("{\"cmd\":\"a"), false, JsonT::JNull));
+        hs_push_entry(&state, "k", hs_pending("ib", "run", hs("{\"cmd\":\"b"), false, JsonT::JNull));
+    } else if i == 8 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "zzz", hs("{\"input\":\"x"), false, JsonT::JNull));
+    } else if i == 9 {
+        let custom: AfCustom = hs_resolved(0, 5);
+        let input: Str = af_stream_start(true, &custom, hs("// @options: {\"timeout\":7}\nls"));
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", input, true, hs_p("{\"meta\":{\"header\":\"old\",\"keep\":1}}")));
+    } else if i == 10 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("{\"cmd\":\"ls"), true, hs_p("{\"meta\":{\"header\":\"old\"}}")));
+    } else if i == 11 {
+    } else if i == 12 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs(""), false, JsonT::JNull));
+    } else if i == 13 {
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", hs("{\"cmd\":\"a\\\"b"), false, JsonT::JNull));
+    } else if i == 14 {
+        let custom: AfCustom = hs_resolved(0, 5);
+        let input: Str = af_stream_start(true, &custom, hs("// @options: {\"timeout\":5}\nls"));
+        hs_push_entry(&state, "k1", hs_pending("i1", "run", input, false, JsonT::JNull));
+    };
+    return state;
+}
+
+fn hs_close_keys(i: i64) -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    if i == 0 {
+        keys.push(hs("k1"));
+        keys.push(hs("k2"));
+        keys.push(hs("missing"));
+    } else if i == 7 {
+        keys.push(hs("k"));
+    } else if i == 13 {
+        keys.push(hs("k1"));
+        keys.push(hs("k1"));
+    } else {
+        keys.push(hs("k1"));
+    };
+    return keys;
+}
+
+fn hs_close_final_has(i: i64) -> bool {
+    return i == 1 || i == 2 || i == 3 || i == 8 || i == 10 || i == 14;
+}
+
+fn hs_close_final(i: i64) -> Str {
+    if i == 1 { return hs("ls"); };
+    if i == 2 { return hs("different"); };
+    if i == 8 { return hs("y"); };
+    if i == 10 { return hs("// @options: {\"timeout\":3}\nls"); };
+    if i == 14 { return hs("// @options: {\"timeout\":5}\nls"); };
+    return hs("");
+}
+
+fn hs_close() {
+    let customs: Vec<AfCustomEntry> = Vec::new();
+    customs.push(AfCustomEntry { name: hs("run"), custom: hs_resolved(0, 5) });
+    let i: i64 = 0;
+    while i < 15 {
+        let state: Vec<AfStateEntry> = hs_close_state(i);
+        let keys: Vec<Str> = hs_close_keys(i);
+        let result: AfCloseResult = af_close(&state, &keys, &customs, hs("meta"), hs_close_final_has(i), hs_close_final(i));
+        let j: i64 = 0;
+        while j < len(result.state) {
+            let tag: Str = hs("close ");
+            tag = str_cat(tag, af_i64_str(i));
+            tag = str_cat(tag, hs(" state "));
+            tag = str_cat(tag, af_i64_str(j));
+            tag = str_cat(tag, hs(" "));
+            tag = str_cat(tag, hs_esc(result.state[j].key));
+            hs_print_pending(tag, &result.state[j].pending);
+            j = j + 1;
+        }
+        let e: i64 = 0;
+        while e < len(result.events) {
+            let ev: AtEvent = result.events[e];
+            let out: Str = hs("close ");
+            out = str_cat(out, af_i64_str(i));
+            out = str_cat(out, hs(" ev "));
+            out = str_cat(out, af_i64_str(e));
+            if ev.kind == 1 {
+                out = str_cat(out, hs(" delta id="));
+                out = str_cat(out, hs_esc(ev.id));
+                out = str_cat(out, hs(" name="));
+                out = str_cat(out, hs_esc(ev.name));
+                out = str_cat(out, hs(" text="));
+                out = str_cat(out, hs_esc(ev.text));
+                out = str_cat(out, hs(" input="));
+                out = str_cat(out, hs_pj(&ev.input));
+            } else {
+                out = str_cat(out, hs(" other"));
+            };
+            str_println(out);
+            e = e + 1;
+        }
+        let done: Str = hs("close ");
+        done = str_cat(done, af_i64_str(i));
+        done = str_cat(done, hs(" done state="));
+        done = str_cat(done, af_i64_str(len(result.state)));
+        done = str_cat(done, hs(" events="));
+        done = str_cat(done, af_i64_str(len(result.events)));
+        str_println(done);
+        i = i + 1;
+    }
+}
+
+// ---- metadata / keeps_item_id ----
+
+fn hs_meta() {
+    let m0: JsonT = af_metadata(hs("item1"), true);
+    str_println(hs_cat3(hs("meta 0 => "), hs_pj(&m0), hs("")));
+    let m1: JsonT = af_metadata(hs("item1"), false);
+    str_println(hs_cat3(hs("meta 1 => "), hs_pj(&m1), hs("")));
+    let m2: JsonT = af_metadata(hs(""), true);
+    str_println(hs_cat3(hs("meta 2 => "), hs_pj(&m2), hs("")));
+}
+
+fn hs_keeps_native(i: i64) -> JsonT {
+    if i == 1 { return hs_p("{\"m\":{\"custom\":true}}"); };
+    if i == 2 { return hs_p("{\"m\":{\"custom\":false}}"); };
+    if i == 3 { return hs_p("{\"m\":{}}"); };
+    if i == 4 { return hs_p("{\"m\":{\"custom\":1}}"); };
+    if i == 5 { return hs_p("{\"x\":{\"custom\":true}}"); };
+    if i == 6 { return hs_p("5"); };
+    if i == 7 { return hs_p("{\"m\":{\"custom\":true,\"custom\":false}}"); };
+    return JsonT::JNull;
+}
+
+fn hs_keeps() {
+    let i: i64 = 0;
+    while i < 8 {
+        let native: JsonT = hs_keeps_native(i);
+        let c: i64 = 0;
+        while c < 2 {
+            let custom: bool = c == 0;
+            let out: Str = hs_cat3(hs("keep "), af_i64_str(i), hs(" "));
+            out = str_cat(out, hs_bool(custom));
+            out = str_cat(out, hs(" => "));
+            out = str_cat(out, hs_bool(af_keeps_item_id(i > 0, &native, hs("m"), custom)));
+            str_println(out);
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn main() {
+    hs_foj();
+    hs_ff();
+    hs_sn();
+    hs_desc();
+    hs_escape();
+    hs_nsw();
+    hs_lg();
+    hs_res();
+    hs_hand();
+    hs_pick();
+    hs_dec();
+    hs_raw();
+    hs_parse();
+    hs_rt();
+    hs_stream();
+    hs_settle();
+    hs_close();
+    hs_meta();
+    hs_keeps();
+}

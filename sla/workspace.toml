@@ -132,4 +132,5 @@ members = [
     "worktree_wire",
     "tool_cd_classify",
     "server_sse",
+    "ai_freeform",
 ]
