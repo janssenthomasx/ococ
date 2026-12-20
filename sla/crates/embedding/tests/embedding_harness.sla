@@ -340,8 +340,10 @@ fn h_dup_obj() -> JsonT {
 fn h_merge_a() {
     h_merge_show("merge-empty", Vec::new());
     let nones: Vec<Option<JsonT>> = Vec::new();
-    nones.push(None);
-    nones.push(None);
+    let n1: Option<JsonT> = None;
+    nones.push(n1);
+    let n2: Option<JsonT> = None;
+    nones.push(n2);
     h_merge_show("merge-nones", nones);
     h_merge_show("merge-nonobject", h_items1(h_j("1")));
     h_merge_show("merge-emptyobj", h_items1(h_j("{}")));
