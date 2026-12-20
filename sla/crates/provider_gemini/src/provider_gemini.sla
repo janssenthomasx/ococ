@@ -1,0 +1,3081 @@
+// provider_gemini: SLA port of lib/provider_gemini.ml (Gemini
+// generate-content protocol adapter: request lowering, thought
+// signatures, stream parser state machine, finish/usage mapping,
+// prompt-feedback blocking, error finish reasons), complete
+// behavior equivalence with the OCaml module.
+//
+// Dependency surfaces (mirrored / injected, see report):
+// - Message.json is the message crate's Json (Float carries bits).
+// - Provider_openai.tool is provider3_wire's PwTool (incl. the
+//   Ai_freeform.format descriptor PwFreeform); obj/str/field/
+//   string_field/float_field/int_field/json_to_string/sum_tokens/
+//   framing_error are mirrored locally below (pg_*), and classify
+//   is built on ai_executor's mirrored
+//   Provider_error.classify_provider_failure (ae_*) plus
+//   ae_problem_of_reason, exactly as Provider_openai.classify
+//   composes them.
+// - Ai_core.Media.asset / Content_part.t are PgAsset/PgPart;
+//   Media.inline (with base64_encode) is mirrored locally.
+// - Turn finish_reason/usage/event are PgFinishDetails/PgUsage/
+//   PgEvent covering the variants this module constructs (text,
+//   reasoning, tool-call, finish, raw); Turn.with_raw /
+//   raw_of_payload are mirrored locally.
+// - Stream.Json.parse_opt and Stream.parse_all (whole-body SSE
+//   framing incl. default_terminal sniffing and the 64MiB caps)
+//   are mirrored locally as pg_stream_json_parse_opt /
+//   pg_stream_parse_all; Framing_error becomes the raised field
+//   of PgSseOut / the framing_error PgError, as in parse_sse.
+// - Host surfaces injected: Unix.gettimeofday (parser.now_micros,
+//   set by the host at create_parser time; generated tool ids are
+//   tool_<now_micros>_<n>), Hashtbl seen_call_ids (Vec<Str> set),
+//   failwith in media_part (PgJsonOut raised, cf. G81), and the
+//   mutable parser record (field mutation through &PgParser).
+// - Float option fields carry f64 bits (u64), cf. G6.
+@import "../../str_util/src/str_util.sla";
+@import "../../message/src/message.sla";
+@import "../../generation/src/generation.sla";
+@import "../../provider3_wire/src/provider3_wire.sla";
+@import "../../ai_executor/src/ai_executor.sla";
+
+// ---------- small helpers ----------
+
+fn pg_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pg_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn pg_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pg_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn pg_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn pg_mem_str(list: &Vec<Str>, v: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pg_join_strs(list: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = pg_s("");
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pg_opt_str_or(v: Option<Str>, fallback: Str) -> Str {
+    match v {
+        Some(s) => { return s; },
+        None => { return fallback; },
+    }
+    return fallback;
+}
+
+// ---------- constants and model predicates ----------
+
+fn pg_adapter() -> Str {
+    return pg_s("gemini");
+}
+
+fn pg_api_name() -> Str {
+    return pg_s("generate-content");
+}
+
+fn pg_default_base_url() -> Str {
+    return pg_s("https://generativelanguage.googleapis.com/v1beta");
+}
+
+// Gemini's path embeds the model id and pins SSE framing at the URL.
+fn pg_path(model: Str) -> Str {
+    return pg_cat3(pg_s("/models/"), model, pg_s(":streamGenerateContent?alt=sse"));
+}
+
+fn pg_skip_thought_signature_validator() -> Str {
+    return pg_s("skip_thought_signature_validator");
+}
+
+fn pg_min_thinking_budget() -> i64 {
+    return 512;
+}
+
+fn pg_native_keys() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pg_s("cachedContent"));
+    v.push(pg_s("safetySettings"));
+    v.push(pg_s("serviceTier"));
+    v.push(pg_s("thinkingConfig"));
+    return v;
+}
+
+fn pg_lower(s: Str) -> Str {
+    return pw_lower(s);
+}
+
+fn pg_starts_with(prefix: Str, s: Str) -> bool {
+    let lp: i64 = pg_len(prefix);
+    if pg_len(s) < lp { return false; };
+    return str_equal(pg_sub(s, 0, lp), prefix);
+}
+
+// Original regex: /gemini-2[.-]5(?:[.-]|$)/i
+fn pg_routes_legacy_tool_media(model_id: Str) -> bool {
+    let s: Str = pg_lower(model_id);
+    let n: i64 = pg_len(s);
+    let i: i64 = 0;
+    while i + 10 <= n {
+        if str_equal(pg_sub(s, i, 8), pg_s("gemini-2"))
+            && (pg_byte(s, i + 8) == 46 || pg_byte(s, i + 8) == 45)
+            && pg_byte(s, i + 9) == 53
+            && (i + 10 == n || pg_byte(s, i + 10) == 46 || pg_byte(s, i + 10) == 45) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Original regex: /^gemini(?:-live)?-(\d+)/i, major < 3.
+fn pg_omits_function_call_ids(model_id: Str) -> bool {
+    let s: Str = pg_lower(model_id);
+    let rest: Str = pg_s("");
+    let has_rest: bool = false;
+    if pg_starts_with(pg_s("gemini-live-"), s) {
+        rest = pg_sub(s, 12, pg_len(s) - 12);
+        has_rest = true;
+    } else if pg_starts_with(pg_s("gemini-"), s) {
+        rest = pg_sub(s, 7, pg_len(s) - 7);
+        has_rest = true;
+    };
+    if !has_rest { return false; };
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i < pg_len(rest) && pg_byte(rest, i) >= 48 && pg_byte(rest, i) <= 57 {
+        acc = acc * 10 + pg_byte(rest, i) - 48;
+        i = i + 1;
+    }
+    return i > 0 && acc < 3;
+}
+
+// ---------- types ----------
+
+// Ai_core.Media.source; kind: 0 Bytes, 1 Base64, 2 Url, 3 Ref.
+// declared_media_type is the source's own media_type (Some for
+// Bytes/Base64, the option for Url/Ref); expires_at is Url's.
+struct PgMediaSource {
+    kind: i64,
+    data: Str,
+    url: Str,
+    provider: Str,
+    id: Str,
+    declared_media_type: Option<Str>,
+    expires_at: Option<u64>,
+}
+
+struct PgAsset {
+    source: PgMediaSource,
+    media_type: Str,
+}
+
+fn pg_media_source_empty() -> PgMediaSource {
+    return PgMediaSource {
+        kind: 0,
+        data: pg_s(""),
+        url: pg_s(""),
+        provider: pg_s(""),
+        id: pg_s(""),
+        declared_media_type: None,
+        expires_at: None,
+    };
+}
+
+fn pg_asset_empty() -> PgAsset {
+    return PgAsset { source: pg_media_source_empty(), media_type: pg_s("") };
+}
+
+// Ai_core.Content_part.t; kind: 0 Text, 1 Media. asset/native are
+// 0-or-1-element Vecs (empty = absent) for the fn budget (G9).
+struct PgPart {
+    kind: i64,
+    text: Str,
+    asset: Vec<PgAsset>,
+    filename: Option<Str>,
+    native: Vec<Json>,
+}
+
+fn pg_part_text(text: Str) -> PgPart {
+    return PgPart {
+        kind: 0,
+        text: text,
+        asset: Vec::new(),
+        filename: None,
+        native: pg_empty_jsons(),
+    };
+}
+
+fn pg_part_media(asset: PgAsset, filename: Option<Str>, native: Option<Json>) -> PgPart {
+    let part: PgPart = PgPart {
+        kind: 1,
+        text: pg_s(""),
+        asset: Vec::new(),
+        filename: filename,
+        native: pg_empty_jsons(),
+    };
+    part.asset.push(asset);
+    match native {
+        Some(value) => { part.native.push(value); },
+        None => { },
+    }
+    return part;
+}
+
+fn pg_part_asset(part: &PgPart) -> PgAsset {
+    if len(part.asset) == 0 { return pg_asset_empty(); };
+    return part.asset[0];
+}
+
+struct PgToolCall {
+    id: Str,
+    name: Str,
+    input: Json,
+    signature: Option<Str>,
+}
+
+// message; kind: 0 System, 1 User, 2 User_content, 3 Assistant,
+// 4 Tool_result, 5 Tool_result_content, 6 Assistant_content.
+struct PgMessage {
+    kind: i64,
+    text: Str,
+    parts: Vec<PgPart>,
+    text_signature: Option<Str>,
+    reasoning: Option<Str>,
+    reasoning_signature: Option<Str>,
+    tool_calls: Vec<PgToolCall>,
+    id: Str,
+    name: Str,
+    content: Str,
+}
+
+fn pg_empty_parts() -> Vec<PgPart> { return Vec::new(); }
+fn pg_empty_tool_calls() -> Vec<PgToolCall> { return Vec::new(); }
+
+fn pg_message_empty(kind: i64) -> PgMessage {
+    return PgMessage {
+        kind: kind,
+        text: pg_s(""),
+        parts: pg_empty_parts(),
+        text_signature: None,
+        reasoning: None,
+        reasoning_signature: None,
+        tool_calls: pg_empty_tool_calls(),
+        id: pg_s(""),
+        name: pg_s(""),
+        content: pg_s(""),
+    };
+}
+
+fn pg_msg_system(text: Str) -> PgMessage {
+    let m: PgMessage = pg_message_empty(0);
+    m.text = text;
+    return m;
+}
+
+fn pg_msg_user(text: Str) -> PgMessage {
+    let m: PgMessage = pg_message_empty(1);
+    m.text = text;
+    return m;
+}
+
+fn pg_msg_user_content(parts: Vec<PgPart>) -> PgMessage {
+    let m: PgMessage = pg_message_empty(2);
+    m.parts = parts;
+    return m;
+}
+
+fn pg_msg_assistant_content(parts: Vec<PgPart>) -> PgMessage {
+    let m: PgMessage = pg_message_empty(6);
+    m.parts = parts;
+    return m;
+}
+
+fn pg_msg_assistant(text: Str, text_signature: Option<Str>, reasoning: Option<Str>, reasoning_signature: Option<Str>, tool_calls: Vec<PgToolCall>) -> PgMessage {
+    let m: PgMessage = pg_message_empty(3);
+    m.text = text;
+    m.text_signature = text_signature;
+    m.reasoning = reasoning;
+    m.reasoning_signature = reasoning_signature;
+    m.tool_calls = tool_calls;
+    return m;
+}
+
+fn pg_msg_tool_result(id: Str, name: Str, content: Str) -> PgMessage {
+    let m: PgMessage = pg_message_empty(4);
+    m.id = id;
+    m.name = name;
+    m.content = content;
+    return m;
+}
+
+fn pg_msg_tool_result_content(id: Str, name: Str, parts: Vec<PgPart>) -> PgMessage {
+    let m: PgMessage = pg_message_empty(5);
+    m.id = id;
+    m.name = name;
+    m.parts = parts;
+    return m;
+}
+
+// tool_choice; kind: 0 Auto, 1 None_choice, 2 Required, 3 Function.
+struct PgToolChoice {
+    kind: i64,
+    name: Str,
+}
+
+struct PgThinkingConfig {
+    thinking_budget: Option<i64>,
+    include_thoughts: Option<bool>,
+    thinking_level: Option<Str>,
+}
+
+struct PgPair {
+    key: Str,
+    value: Str,
+}
+
+struct PgOptions {
+    cached_content: Option<Str>,
+    safety_settings: Option<Json>,
+    service_tier: Option<Str>,
+    thinking_config: Option<PgThinkingConfig>,
+    labels: Vec<PgPair>,
+    continuation_token: Option<Str>,
+}
+
+
+fn pg_empty_strs() -> Vec<Str> { return Vec::new(); }
+fn pg_empty_jsons() -> Vec<Json> { return Vec::new(); }
+fn pg_empty_messages() -> Vec<PgMessage> { return Vec::new(); }
+fn pg_empty_tools() -> Vec<PwTool> { return Vec::new(); }
+fn pg_empty_pairs() -> Vec<PgPair> { return Vec::new(); }
+fn pg_empty_fields() -> Vec<JsonField> { return Vec::new(); }
+
+fn pg_default_options() -> PgOptions {
+    return PgOptions {
+        cached_content: None,
+        safety_settings: None,
+        service_tier: None,
+        thinking_config: None,
+        labels: pg_empty_pairs(),
+        continuation_token: None,
+    };
+}
+
+struct PgRequest {
+    provider: Str,
+    model: Str,
+    system: Vec<Str>,
+    messages: Vec<PgMessage>,
+    tools: Vec<PwTool>,
+    tool_choice: Option<PgToolChoice>,
+    max_tokens: Option<i64>,
+    temperature: Option<u64>,
+    top_p: Option<u64>,
+    top_k: Option<i64>,
+    frequency_penalty: Option<u64>,
+    presence_penalty: Option<u64>,
+    seed: Option<i64>,
+    stop: Option<Vec<Str>>,
+    options: PgOptions,
+}
+
+// PgRequest is too large to return by value under the
+// 5000-instruction fn budget (G9): construction is the caller's
+// literal, pg_default_request_into fills it through a borrow
+// (field assignment writes through), mirroring default_request.
+fn pg_default_request_into_a(r: &PgRequest, provider: Str, model: Str, messages: Vec<PgMessage>) {
+    r.provider = provider;
+    r.model = model;
+    r.system = pg_empty_strs();
+    r.messages = messages;
+    r.tools = pg_empty_tools();
+}
+
+fn pg_default_request_into_b(r: &PgRequest) {
+    r.tool_choice = None;
+    r.max_tokens = None;
+    r.temperature = None;
+    r.top_p = None;
+    r.top_k = None;
+}
+
+fn pg_default_request_into_c(r: &PgRequest) {
+    r.frequency_penalty = None;
+    r.presence_penalty = None;
+    r.seed = None;
+    r.stop = None;
+    r.options = pg_default_options();
+}
+
+fn pg_default_request_into(r: &PgRequest, provider: Str, model: Str, messages: Vec<PgMessage>) {
+    pg_default_request_into_a(r, provider, model, messages);
+    pg_default_request_into_b(r);
+    pg_default_request_into_c(r);
+}
+
+// failwith mirror (cf. G81): ok=false carries the Failure message.
+struct PgJsonOut {
+    ok: bool,
+    value: Json,
+    raised: Str,
+}
+
+fn pg_json_ok(value: Json) -> PgJsonOut {
+    return PgJsonOut { ok: true, value: value, raised: pg_s("") };
+}
+
+fn pg_json_raised(message: Str) -> PgJsonOut {
+    return PgJsonOut { ok: false, value: Json::Null, raised: message };
+}
+
+// ---------- Provider_openai JSON helpers (mirrored) ----------
+
+fn pg_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn pg_str_json(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+
+fn pg_json_clone_arr(items: &Vec<Json>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pg_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn pg_json_clone_obj(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        pg_push_field(&out, fields[i].key, pg_json_clone(&fields[i].value));
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn pg_json_clone(json: &Json) -> Json {
+    return match json {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(i) => { Json::Int(i) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(t) => { Json::Text(t) },
+        Json::Arr(items) => {
+            let items: Vec<Json> = items;
+            pg_json_clone_arr(&items)
+        },
+        Json::Obj(fields) => {
+            let fields: Vec<JsonField> = fields;
+            pg_json_clone_obj(&fields)
+        },
+    };
+}
+
+fn pg_opt_json_clone(v: &Option<Json>) -> Option<Json> {
+    return match v {
+        Some(inner) => { Some(pg_json_clone(&inner)) },
+        None => { None },
+    };
+}
+
+fn pg_opt_string_field(v: &Option<Json>, name: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match v {
+        Some(inner) => { out = pg_string_field(name, &inner); },
+        None => { },
+    }
+    return out;
+}
+
+fn pg_opt_field(v: &Option<Json>, name: Str) -> Option<Json> {
+    let out: Option<Json> = None;
+    match v {
+        Some(inner) => { out = pg_field(name, &inner); },
+        None => { },
+    }
+    return out;
+}
+
+fn pg_json_is_object(json: &Json) -> bool {
+    return match json {
+        Json::Obj(_) => { true },
+        _ => { false },
+    };
+}
+
+fn pg_field(name: Str, json: &Json) -> Option<Json> {
+    match json {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            let i: i64 = 0;
+            while i < len(fs) {
+                if str_equal(fs[i].key, name) { return Some(pg_json_clone(&fs[i].value)); };
+                i = i + 1;
+            }
+            return None;
+        },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pg_string_field(name: Str, json: &Json) -> Option<Str> {
+    let v: Option<Json> = pg_field(name, &json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Text(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// float_field, as f64 bits.
+fn pg_float_field(name: Str, json: &Json) -> Option<u64> {
+    let v: Option<Json> = pg_field(name, &json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Int(i) => { return Some(f64_to_bits(i as f64)); },
+                Json::Float(bits) => { return Some(bits); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_int_field(name: Str, json: &Json) -> Option<i64> {
+    let v: Option<Json> = pg_field(name, &json);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Int(i) => { return Some(i); },
+                Json::Float(bits) => { return Some(f64_from_bits(bits) as i64); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Json.escape_into (lib/json.ml), returning the quoted string.
+fn pg_escape_json_string(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    let hex: Str = pg_s("0123456789abcdef");
+    let i: i64 = 0;
+    while i < pg_len(s) {
+        let c: i64 = pg_byte(s, i);
+        if c == 34 {
+            out.push(92 as u8);
+            out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if c == 8 {
+            out.push(92 as u8);
+            out.push(98 as u8);
+        } else if c == 12 {
+            out.push(92 as u8);
+            out.push(102 as u8);
+        } else if c < 32 {
+            out.push(92 as u8);
+            out.push(117 as u8);
+            out.push(48 as u8);
+            out.push(48 as u8);
+            out.push(pg_byte(hex, c / 16) as u8);
+            out.push(pg_byte(hex, c % 16) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+fn pg_float_is_integer(bits: u64) -> bool {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return false; };
+    if exp_field == 0 {
+        // Zero or subnormal: only zero is an integer.
+        return (bits & 4503599627370495) == 0;
+    };
+    let shift: i64 = (exp_field as i64) - 1023 - 52;
+    if shift >= 0 { return true; };
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = frac | 4503599627370496;
+    let k: u64 = (0 - shift) as u64;
+    if k >= 64 { return false; };
+    let mask: u64 = ((1 as u64) << k) - 1;
+    return (m & mask) == 0;
+}
+
+// Printf "%.1f" for an integer-valued finite float: exact decimal
+// expansion of m * 2^shift, then ".0" (sign kept, incl. -0.0).
+fn pg_format_float_1f(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    let out: Str = pg_s("");
+    if neg { out = pg_s("-"); };
+    if exp_field == 0 {
+        return str_cat(out, pg_s("0.0"));
+    };
+    let m: u64 = frac | 4503599627370496;
+    let shift: i64 = (exp_field as i64) - 1023 - 52;
+    let mag: u64 = m;
+    let doublings: i64 = 0;
+    if shift >= 0 {
+        doublings = shift;
+    } else {
+        mag = m >> ((0 - shift) as u64);
+    };
+    // Decimal digits of mag, little-endian.
+    let digits: Vec<u8> = Vec::new();
+    if mag == 0 {
+        digits.push(0 as u8);
+    } else {
+        let v: u64 = mag;
+        while v > 0 {
+            digits.push((v % 10) as u8);
+            v = v / 10;
+        }
+    };
+    let d: i64 = 0;
+    while d < doublings {
+        let carry: i64 = 0;
+        let i: i64 = 0;
+        while i < len(digits) {
+            let cur: i64 = (digits[i] as i64) * 2 + carry;
+            digits[i] = (cur % 10) as u8;
+            carry = cur / 10;
+            i = i + 1;
+        }
+        if carry > 0 { digits.push(carry as u8); };
+        d = d + 1;
+    }
+    let rev: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        rev.push((48 + (digits[i] as i64)) as u8);
+        i = i - 1;
+    }
+    return pg_cat3(out, str_from_vec(rev), pg_s(".0"));
+}
+
+// Provider_openai.json_to_string.
+fn pg_json_to_string(json: &Json) -> Str {
+    match json {
+        Json::Null => { return pg_s("null"); },
+        Json::Bool(b) => {
+            if b { return pg_s("true"); };
+            return pg_s("false");
+        },
+        Json::Int(i) => { return pw_int_to_str(i); },
+        Json::Float(bits) => {
+            if pg_float_is_integer(bits) { return pg_format_float_1f(bits); };
+            return gn_format_g(f64_from_bits(bits));
+        },
+        Json::Text(s) => { return pg_escape_json_string(s); },
+        Json::Arr(items) => {
+            let items: Vec<Json> = items;
+            let out: Str = pg_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, pg_s(",")); };
+                out = str_cat(out, pg_json_to_string(&items[i]));
+                i = i + 1;
+            }
+            return str_cat(out, pg_s("]"));
+        },
+        Json::Obj(fields) => {
+            let fields: Vec<JsonField> = fields;
+            let out: Str = pg_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, pg_s(",")); };
+                out = str_cat(out, pg_escape_json_string(fields[i].key));
+                out = str_cat(out, pg_s(":"));
+                out = str_cat(out, pg_json_to_string(&fields[i].value));
+                i = i + 1;
+            }
+            return str_cat(out, pg_s("}"));
+        },
+    }
+    return pg_s("");
+}
+
+// opt_field name value fields = fields @ [(name, value)] when Some;
+// here it appends in place to the fields vec being built.
+fn pg_opt_field_into(fields: &Vec<JsonField>, name: Str, value: Option<Json>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: v }); },
+        None => { },
+    }
+}
+
+fn pg_opt_str_json(v: Option<Str>) -> Option<Json> {
+    match v {
+        Some(s) => { return Some(Json::Text(s)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_push_field(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+fn pg_field1(key: Str, value: Json) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    pg_push_field(&v, key, value);
+    return v;
+}
+
+// ---------- request lowering pieces ----------
+
+fn pg_escape_system_update_text(text: Str) -> Str {
+    let out: Str = pg_s("");
+    let i: i64 = 0;
+    while i < pg_len(text) {
+        let c: i64 = pg_byte(text, i);
+        if c == 38 {
+            out = str_cat(out, pg_s("&amp;"));
+        } else if c == 60 {
+            out = str_cat(out, pg_s("&lt;"));
+        } else if c == 62 {
+            out = str_cat(out, pg_s("&gt;"));
+        } else {
+            out = str_cat(out, pg_sub(text, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pg_wrap_system_update(text: Str) -> Str {
+    return pg_cat3(
+        pg_s("<system-update>\n"),
+        pg_escape_system_update_text(text),
+        pg_s("\n</system-update>"));
+}
+
+// ProviderShared.fitThinkingBudget
+fn pg_fit_thinking_budget(budget: i64, max_tokens: Option<i64>) -> i64 {
+    match max_tokens {
+        None => { return budget; },
+        Some(mt) => {
+            if (budget as f64) <= (mt as f64) / 2.0 { return budget; };
+            let half: i64 = mt / 2;
+            if half > pg_min_thinking_budget() { return half; };
+            return pg_min_thinking_budget();
+        },
+    }
+    return budget;
+}
+
+fn pg_text_part(signature: Option<Str>, text: Str) -> Json {
+    let fields: Vec<JsonField> = pg_field1(pg_s("text"), pg_str_json(text));
+    pg_opt_field_into(&fields, pg_s("thoughtSignature"), pg_opt_str_json(signature));
+    return pg_obj(fields);
+}
+
+fn pg_lower_tool(tool: PwTool) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pg_push_field(&fields, pg_s("name"), pg_str_json(tool.name));
+    pg_push_field(&fields, pg_s("description"), pg_str_json(tool.description));
+    pg_push_field(&fields, pg_s("parametersJsonSchema"), tool.input_schema);
+    return pg_obj(fields);
+}
+
+fn pg_lower_tool_config(choice: PgToolChoice) -> Json {
+    if choice.kind == 0 {
+        return pg_obj(pg_field1(pg_s("functionCallingConfig"),
+            pg_obj(pg_field1(pg_s("mode"), pg_str_json(pg_s("AUTO"))))));
+    };
+    if choice.kind == 1 {
+        return pg_obj(pg_field1(pg_s("functionCallingConfig"),
+            pg_obj(pg_field1(pg_s("mode"), pg_str_json(pg_s("NONE"))))));
+    };
+    if choice.kind == 2 {
+        return pg_obj(pg_field1(pg_s("functionCallingConfig"),
+            pg_obj(pg_field1(pg_s("mode"), pg_str_json(pg_s("ANY"))))));
+    };
+    let inner: Vec<JsonField> = Vec::new();
+    pg_push_field(&inner, pg_s("mode"), pg_str_json(pg_s("ANY")));
+    let names: Vec<Json> = Vec::new();
+    names.push(pg_str_json(choice.name));
+    pg_push_field(&inner, pg_s("allowedFunctionNames"), Json::Arr(names));
+    return pg_obj(pg_field1(pg_s("functionCallingConfig"), pg_obj(inner)));
+}
+
+// Ai_core.Media.base64_encode (mirrored).
+fn pg_base64_encode(data: Str) -> Str {
+    let alphabet: Str = pg_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = pg_len(data);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pg_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pg_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pg_byte(data, i + 2); };
+        out.push(pg_byte(alphabet, a / 4) as u8);
+        out.push(pg_byte(alphabet, ((a % 4) * 16) + b / 16) as u8);
+        if i + 1 < n {
+            out.push(pg_byte(alphabet, ((b % 16) * 4) + c / 64) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        if i + 2 < n {
+            out.push(pg_byte(alphabet, c % 64) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+struct PgInline {
+    media_type: Str,
+    data: Str,
+    data_url: Str,
+}
+
+// Ai_core.Media.inline (mirrored).
+fn pg_media_inline(asset: PgAsset) -> Option<PgInline> {
+    if asset.source.kind == 0 {
+        let media_type: Str = pg_lower(asset.media_type);
+        let encoded: Str = pg_base64_encode(asset.source.data);
+        return Some(PgInline {
+            media_type: media_type,
+            data: encoded,
+            data_url: pg_cat3(pg_cat3(pg_s("data:"), media_type, pg_s(";base64,")), encoded, pg_s("")),
+        });
+    };
+    if asset.source.kind == 1 {
+        let media_type: Str = pg_lower(asset.media_type);
+        return Some(PgInline {
+            media_type: media_type,
+            data: asset.source.data,
+            data_url: pg_cat3(pg_cat3(pg_s("data:"), media_type, pg_s(";base64,")), asset.source.data, pg_s("")),
+        });
+    };
+    return None;
+}
+
+fn pg_file_data_part(media_type: Str, uri: Str) -> PgJsonOut {
+    let inner: Vec<JsonField> = Vec::new();
+    pg_push_field(&inner, pg_s("mimeType"), pg_str_json(media_type));
+    pg_push_field(&inner, pg_s("fileUri"), pg_str_json(uri));
+    return pg_json_ok(pg_obj(pg_field1(pg_s("fileData"), pg_obj(inner))));
+}
+
+fn pg_inline_data_part(inl: PgInline) -> PgJsonOut {
+    let inner: Vec<JsonField> = Vec::new();
+    pg_push_field(&inner, pg_s("mimeType"), pg_str_json(inl.media_type));
+    pg_push_field(&inner, pg_s("data"), pg_str_json(inl.data));
+    return pg_json_ok(pg_obj(pg_field1(pg_s("inlineData"), pg_obj(inner))));
+}
+
+fn pg_media_part_raised(kind: i64) -> PgJsonOut {
+    let source: Str = pg_s("url");
+    if kind == 3 { source = pg_s("ref"); };
+    // The OCaml format string carries a run of spaces before "must"
+    // (line-wrap artifact in the original); reproduced verbatim.
+    return pg_json_raised(pg_cat3(
+        pg_s("Gemini requires inline media (bytes or base64); "),
+        source,
+        pg_s(" sources                 must be materialized first")));
+}
+
+// GeminiGenerateContent.mediaPart: video http(s) urls and google
+// refs lower as fileData, everything else must be inline.
+fn pg_media_part(asset: PgAsset) -> PgJsonOut {
+    let media_type: Str = asset.media_type;
+    let file_uri: Option<Str> = None;
+    if asset.source.kind == 2
+        && pg_starts_with(pg_s("video/"), media_type)
+        && (pg_starts_with(pg_s("http://"), pg_lower(asset.source.url))
+            || pg_starts_with(pg_s("https://"), pg_lower(asset.source.url))
+            || pg_starts_with(pg_s("gs://"), pg_lower(asset.source.url))) {
+        file_uri = Some(asset.source.url);
+    } else if asset.source.kind == 3 && str_equal(asset.source.provider, pg_s("google")) {
+        file_uri = Some(asset.source.id);
+    };
+    match file_uri {
+        Some(uri) => { return pg_file_data_part(media_type, uri); },
+        None => { },
+    }
+    match pg_media_inline(asset) {
+        Some(inl) => { return pg_inline_data_part(inl); },
+        None => { },
+    }
+    return pg_media_part_raised(asset.source.kind);
+}
+
+fn pg_lower_content_part(part: PgPart) -> PgJsonOut {
+    if part.kind == 0 {
+        return pg_json_ok(pg_text_part(None, part.text));
+    };
+    return pg_media_part(pg_part_asset(&part));
+}
+
+// ---------- contents lowering ----------
+
+struct PgContent {
+    role: Str,
+    parts: Vec<Json>,
+}
+
+fn pg_has_function_response(parts: &Vec<Json>) -> bool {
+    let i: i64 = 0;
+    while i < len(parts) {
+        match pg_field(pg_s("functionResponse"), &parts[i]) {
+            Some(_) => { return true; },
+            None => { },
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pg_contents_push(contents: &Vec<PgContent>, role: Str, parts: Vec<Json>) {
+    contents.push(PgContent { role: role, parts: parts });
+}
+
+fn pg_flush_media(contents: &Vec<PgContent>, pending_media: &Vec<Json>) {
+    if len(pending_media) > 0 {
+        let parts: Vec<Json> = Vec::new();
+        parts.push(pg_text_part(None, pg_s("Attached media from tool result:")));
+        let i: i64 = 0;
+        while i < len(pending_media) {
+            parts.push(pending_media[i]);
+            i = i + 1;
+        }
+        pg_contents_push(contents, pg_s("user"), parts);
+        while len(pending_media) > 0 {
+            let dropped: Json = pending_media.pop().unwrap();
+        }
+    };
+}
+
+fn pg_merge_or_push(contents: &Vec<PgContent>, parts: Vec<Json>) {
+    let n: i64 = len(contents);
+    if n > 0 && str_equal(contents[n - 1].role, pg_s("user"))
+        && pg_has_function_response(&contents[n - 1].parts) {
+        let i: i64 = 0;
+        while i < len(parts) {
+            contents[n - 1].parts.push(parts[i]);
+            i = i + 1;
+        }
+    } else {
+        pg_contents_push(contents, pg_s("user"), parts);
+    };
+}
+
+fn pg_lower_parts(parts: &Vec<PgPart>) -> PgJsonOut {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let lowered: PgJsonOut = pg_lower_content_part(parts[i]);
+        if !lowered.ok { return lowered; };
+        out.push(lowered.value);
+        i = i + 1;
+    }
+    return pg_json_ok(Json::Arr(out));
+}
+
+fn pg_reasoning_part(reasoning_text: Str, reasoning_signature: Option<Str>) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pg_push_field(&fields, pg_s("text"), pg_str_json(reasoning_text));
+    pg_push_field(&fields, pg_s("thought"), Json::Bool(true));
+    pg_opt_field_into(&fields, pg_s("thoughtSignature"),
+        pg_opt_str_json(reasoning_signature));
+    return pg_obj(fields);
+}
+
+fn pg_tool_call_part(call: PgToolCall, omit_ids: bool, signature: Option<Str>) -> Json {
+    let function_call_fields: Vec<JsonField> = Vec::new();
+    if !omit_ids {
+        pg_push_field(&function_call_fields, pg_s("id"), pg_str_json(call.id));
+    };
+    pg_push_field(&function_call_fields, pg_s("name"), pg_str_json(call.name));
+    pg_push_field(&function_call_fields, pg_s("args"), call.input);
+    let fields: Vec<JsonField> = pg_field1(pg_s("functionCall"), pg_obj(function_call_fields));
+    pg_opt_field_into(&fields, pg_s("thoughtSignature"), pg_opt_str_json(signature));
+    return pg_obj(fields);
+}
+
+fn pg_assistant_parts(message: PgMessage, omit_ids: bool) -> Vec<Json> {
+    let parts: Vec<Json> = Vec::new();
+    match message.reasoning {
+        Some(reasoning_text) => {
+            parts.push(pg_reasoning_part(reasoning_text, message.reasoning_signature));
+        },
+        None => { },
+    }
+    if pg_len(message.text) > 0 {
+        parts.push(pg_text_part(message.text_signature, message.text));
+    };
+    pg_assistant_tool_parts(&parts, message, omit_ids);
+    return parts;
+}
+
+fn pg_assistant_tool_parts(parts: &Vec<Json>, message: PgMessage, omit_ids: bool) {
+    // Parallel Gemini 3 calls may carry one signature on the first
+    // call; unsigned sibling calls are valid. The first unsigned
+    // call before any signed one gets the skip sentinel.
+    let has_signed: bool = false;
+    let i: i64 = 0;
+    while i < len(message.tool_calls) {
+        let call: PgToolCall = message.tool_calls[i];
+        let signature: Option<Str> = None;
+        match call.signature {
+            Some(_) => { signature = call.signature; },
+            None => {
+                if !has_signed {
+                    signature = Some(pg_skip_thought_signature_validator());
+                };
+            },
+        }
+        match call.signature {
+            Some(_) => { has_signed = true; },
+            None => { },
+        }
+        parts.push(pg_tool_call_part(call, omit_ids, signature));
+        i = i + 1;
+    }
+}
+
+fn pg_response_obj(name: Str, content: Str) -> Json {
+    let response_fields: Vec<JsonField> = Vec::new();
+    pg_push_field(&response_fields, pg_s("name"), pg_str_json(name));
+    pg_push_field(&response_fields, pg_s("content"), pg_str_json(content));
+    return pg_obj(response_fields);
+}
+
+fn pg_function_response_part(omit_ids: bool, id: Str, name: Str, content: Str, media: &Vec<Json>) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if !omit_ids {
+        pg_push_field(&fields, pg_s("id"), pg_str_json(id));
+    };
+    pg_push_field(&fields, pg_s("name"), pg_str_json(name));
+    pg_push_field(&fields, pg_s("response"), pg_response_obj(name, content));
+    if len(media) > 0 {
+        let items: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(media) {
+            items.push(media[i]);
+            i = i + 1;
+        }
+        pg_push_field(&fields, pg_s("parts"), Json::Arr(items));
+    };
+    return pg_obj(pg_field1(pg_s("functionResponse"), pg_obj(fields)));
+}
+
+// Contents lowering. Consecutive tool results join the open
+// function-response user turn, and a system update merges into the
+// previous user turn unless that turn carries function responses.
+// Returns the contents array as Json (raised on media failwith).
+struct PgLowerState {
+    contents: Vec<PgContent>,
+    pending_media: Vec<Json>,
+    omit_ids: bool,
+    legacy_tool_media: bool,
+}
+
+fn pg_lower_tool_result(state: &PgLowerState, message: PgMessage) {
+    let media: Vec<Json> = Vec::new();
+    let parts: Vec<Json> = Vec::new();
+    parts.push(pg_function_response_part(state.omit_ids, message.id, message.name, message.content, &media));
+    pg_merge_or_push(&state.contents, parts);
+}
+
+fn pg_tool_media_route(state: &PgLowerState, media: &Vec<Json>, value: Json) {
+    let is_file_data: bool = false;
+    match pg_field(pg_s("fileData"), &value) {
+        Some(_) => { is_file_data = true; },
+        None => { },
+    }
+    if state.legacy_tool_media || is_file_data {
+        state.pending_media.push(value);
+    } else {
+        media.push(value);
+    };
+}
+
+fn pg_lower_tool_result_content(state: &PgLowerState, message: PgMessage) -> PgJsonOut {
+    let texts: Vec<Str> = Vec::new();
+    let media: Vec<Json> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(message.parts) {
+        let part: PgPart = message.parts[pi];
+        if part.kind == 0 {
+            texts.push(part.text);
+        } else {
+            let lowered: PgJsonOut = pg_media_part(pg_part_asset(&part));
+            if !lowered.ok { return lowered; };
+            pg_tool_media_route(state, &media, lowered.value);
+        };
+        pi = pi + 1;
+    }
+    let parts: Vec<Json> = Vec::new();
+    parts.push(pg_function_response_part(state.omit_ids, message.id, message.name,
+        pg_join_strs(&texts, pg_s("\n")), &media));
+    pg_merge_or_push(&state.contents, parts);
+    return pg_json_ok(Json::Null);
+}
+
+fn pg_lower_system(state: &PgLowerState, message: PgMessage) {
+    let part: Json = pg_text_part(None, pg_wrap_system_update(message.text));
+    let n: i64 = len(state.contents);
+    if n > 0 && str_equal(state.contents[n - 1].role, pg_s("user"))
+        && !pg_has_function_response(&state.contents[n - 1].parts) {
+        state.contents[n - 1].parts.push(part);
+    } else {
+        let parts: Vec<Json> = Vec::new();
+        parts.push(part);
+        pg_contents_push(&state.contents, pg_s("user"), parts);
+    };
+}
+
+fn pg_lower_plain(state: &PgLowerState, message: PgMessage) -> PgJsonOut {
+    if message.kind == 0 {
+        pg_lower_system(state, message);
+    } else if message.kind == 1 {
+        let parts: Vec<Json> = Vec::new();
+        parts.push(pg_text_part(None, message.text));
+        pg_contents_push(&state.contents, pg_s("user"), parts);
+    } else if message.kind == 2 {
+        let lowered: PgJsonOut = pg_lower_parts(&message.parts);
+        if !lowered.ok { return lowered; };
+        match lowered.value {
+            Json::Arr(items) => { pg_contents_push(&state.contents, pg_s("user"), items); },
+            _ => { },
+        }
+    } else if message.kind == 6 {
+        let lowered: PgJsonOut = pg_lower_parts(&message.parts);
+        if !lowered.ok { return lowered; };
+        match lowered.value {
+            Json::Arr(items) => { pg_contents_push(&state.contents, pg_s("model"), items); },
+            _ => { },
+        }
+    } else {
+        pg_contents_push(&state.contents, pg_s("model"),
+            pg_assistant_parts(message, state.omit_ids));
+    };
+    return pg_json_ok(Json::Null);
+}
+
+fn pg_contents_to_json(contents: &Vec<PgContent>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(contents) {
+        let fields: Vec<JsonField> = Vec::new();
+        pg_push_field(&fields, pg_s("role"), pg_str_json(contents[i].role));
+        pg_push_field(&fields, pg_s("parts"), Json::Arr(contents[i].parts));
+        out.push(pg_obj(fields));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn pg_lower_contents(request: &PgRequest) -> PgJsonOut {
+    let state: PgLowerState = PgLowerState {
+        contents: Vec::new(),
+        pending_media: Vec::new(),
+        omit_ids: pg_omits_function_call_ids(request.model),
+        legacy_tool_media: pg_routes_legacy_tool_media(request.model),
+    };
+    let mi: i64 = 0;
+    while mi < len(request.messages) {
+        let message: PgMessage = request.messages[mi];
+        if message.kind == 4 {
+            pg_lower_tool_result(&state, message);
+        } else if message.kind == 5 {
+            let lowered: PgJsonOut = pg_lower_tool_result_content(&state, message);
+            if !lowered.ok { return lowered; };
+        } else {
+            pg_flush_media(&state.contents, &state.pending_media);
+            let lowered: PgJsonOut = pg_lower_plain(&state, message);
+            if !lowered.ok { return lowered; };
+        };
+        mi = mi + 1;
+    }
+    pg_flush_media(&state.contents, &state.pending_media);
+    return pg_json_ok(pg_contents_to_json(&state.contents));
+}
+
+fn pg_opt_int_json(v: Option<i64>) -> Option<Json> {
+    match v {
+        Some(i) => { return Some(Json::Int(i)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_opt_float_json(v: Option<u64>) -> Option<Json> {
+    match v {
+        Some(bits) => { return Some(Json::Float(bits)); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_thinking_config_json(request: &PgRequest) -> Option<Json> {
+    match request.options.thinking_config {
+        Some(config) => {
+            // A thinkingConfig object that omits includeThoughts
+            // asks for thoughts. Gemini accepts a budget above
+            // maxOutputTokens, but thinking then leaves the answer
+            // empty, so fit it.
+            let fields: Vec<JsonField> = Vec::new();
+            let budget_json: Option<Json> = None;
+            match config.thinking_budget {
+                Some(budget) => {
+                    budget_json = Some(Json::Int(
+                        pg_fit_thinking_budget(budget, request.max_tokens)));
+                },
+                None => { },
+            }
+            pg_opt_field_into(&fields, pg_s("thinkingBudget"), budget_json);
+            let include_thoughts: bool = true;
+            match config.include_thoughts {
+                Some(v) => { include_thoughts = v; },
+                None => { },
+            }
+            pg_push_field(&fields, pg_s("includeThoughts"), Json::Bool(include_thoughts));
+            pg_opt_field_into(&fields, pg_s("thinkingLevel"),
+                pg_opt_str_json(config.thinking_level));
+            return Some(pg_obj(fields));
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_stop_json(request: &PgRequest) -> Option<Json> {
+    match request.stop {
+        Some(stops) => {
+            let items: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(stops) {
+                items.push(pg_str_json(stops[i]));
+                i = i + 1;
+            }
+            return Some(Json::Arr(items));
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_generation_config(request: &PgRequest) -> Option<Json> {
+    let fields: Vec<JsonField> = Vec::new();
+    pg_opt_field_into(&fields, pg_s("maxOutputTokens"), pg_opt_int_json(request.max_tokens));
+    pg_opt_field_into(&fields, pg_s("temperature"), pg_opt_float_json(request.temperature));
+    pg_opt_field_into(&fields, pg_s("topP"), pg_opt_float_json(request.top_p));
+    pg_opt_field_into(&fields, pg_s("topK"), pg_opt_int_json(request.top_k));
+    pg_opt_field_into(&fields, pg_s("frequencyPenalty"), pg_opt_float_json(request.frequency_penalty));
+    pg_opt_field_into(&fields, pg_s("presencePenalty"), pg_opt_float_json(request.presence_penalty));
+    pg_opt_field_into(&fields, pg_s("seed"), pg_opt_int_json(request.seed));
+    pg_opt_field_into(&fields, pg_s("stopSequences"), pg_stop_json(request));
+    pg_opt_field_into(&fields, pg_s("thinkingConfig"), pg_thinking_config_json(request));
+    if len(fields) == 0 { return None; };
+    return Some(pg_obj(fields));
+}
+
+fn pg_body_labels(request: &PgRequest, fields: &Vec<JsonField>) {
+    if len(request.options.labels) > 0 {
+        let label_fields: Vec<JsonField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(request.options.labels) {
+            pg_push_field(&label_fields, request.options.labels[i].key,
+                pg_str_json(request.options.labels[i].value));
+            i = i + 1;
+        }
+        pg_push_field(fields, pg_s("labels"), pg_obj(label_fields));
+    };
+}
+
+fn pg_body_system(request: &PgRequest, fields: &Vec<JsonField>) {
+    if len(request.system) > 0 {
+        let parts: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(request.system) {
+            parts.push(pg_obj(pg_field1(pg_s("text"), pg_str_json(request.system[i]))));
+            i = i + 1;
+        }
+        pg_push_field(fields, pg_s("systemInstruction"),
+            pg_obj(pg_field1(pg_s("parts"), Json::Arr(parts))));
+    };
+}
+
+fn pg_body_tools(request: &PgRequest, fields: &Vec<JsonField>) {
+    if len(request.tools) > 0 {
+        let declarations: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(request.tools) {
+            declarations.push(pg_lower_tool(request.tools[i]));
+            i = i + 1;
+        }
+        let tool_obj: Json = pg_obj(pg_field1(pg_s("functionDeclarations"), Json::Arr(declarations)));
+        let tools_arr: Vec<Json> = Vec::new();
+        tools_arr.push(tool_obj);
+        pg_push_field(fields, pg_s("tools"), Json::Arr(tools_arr));
+        match request.tool_choice {
+            Some(choice) => {
+                pg_push_field(fields, pg_s("toolConfig"), pg_lower_tool_config(choice));
+            },
+            None => { },
+        }
+    };
+}
+
+fn pg_body(request: &PgRequest) -> PgJsonOut {
+    let fields: Vec<JsonField> = Vec::new();
+    pg_opt_field_into(&fields, pg_s("cachedContent"),
+        pg_opt_str_json(request.options.cached_content));
+    let contents: PgJsonOut = pg_lower_contents(request);
+    if !contents.ok { return contents; };
+    pg_push_field(&fields, pg_s("contents"), contents.value);
+    pg_body_labels(request, &fields);
+    pg_opt_field_into(&fields, pg_s("safetySettings"), pg_opt_json_clone(&request.options.safety_settings));
+    pg_opt_field_into(&fields, pg_s("serviceTier"),
+        pg_opt_str_json(request.options.service_tier));
+    pg_body_system(request, &fields);
+    pg_body_tools(request, &fields);
+    pg_opt_field_into(&fields, pg_s("generationConfig"), pg_generation_config(request));
+    pg_opt_field_into(&fields, pg_s("continuationToken"),
+        pg_opt_str_json(request.options.continuation_token));
+    return pg_json_ok(pg_obj(fields));
+}
+
+// ---------- error classification ----------
+
+// Provider_error.http_context
+struct PgHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<PgPair>,
+}
+
+// Provider_openai.error
+struct PgError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    http: Option<PgHttp>,
+    cause: Option<Str>,
+}
+
+fn pg_error_make(message: Str, problem: Str) -> PgError {
+    return PgError {
+        message: message,
+        problem: problem,
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: None,
+        http: None,
+        cause: None,
+    };
+}
+
+// Provider_openai.framing_error
+fn pg_framing_error(message: Str) -> PgError {
+    return pg_error_make(message, pg_s("invalid-output"));
+}
+
+// Provider_openai.classify (full labeled surface; url/headers only
+// feed the http context, as in the original).
+fn pg_classify(message: Str, status: Option<i64>, code: Option<Str>, raw_body: Option<Str>, url: Option<Str>, headers: Option<Vec<PgPair>>, retry_after_ms: Option<i64>, cause: Option<Str>) -> PgError {
+    let http: Option<PgHttp> = None;
+    let ae_http: Option<AeHttp> = None;
+    match status {
+        Some(status_value) => {
+            match headers {
+                Some(header_list) => {
+                    let lowered: Vec<PgPair> = Vec::new();
+                    let ae_headers: Vec<AePair> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(header_list) {
+                        let key: Str = pg_lower(header_list[i].key);
+                        lowered.push(PgPair { key: key, value: header_list[i].value });
+                        ae_headers.push(AePair { key: key, value: header_list[i].value });
+                        i = i + 1;
+                    }
+                    let url_value: Str = pg_opt_str_or(url, pg_s(""));
+                    http = Some(PgHttp { url: url_value, status: status_value, headers: lowered });
+                    ae_http = Some(AeHttp { url: url_value, status: status_value, headers: ae_headers });
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    let reason: AeReason = ae_classify_provider_failure(
+        message, status, raw_body, ae_http, None, None, retry_after_ms);
+    let final_code: Option<Str> = code;
+    match reason.code {
+        Some(_) => { final_code = reason.code; },
+        None => { },
+    }
+    return PgError {
+        message: message,
+        problem: ae_problem_of_reason(reason),
+        status: status,
+        code: final_code,
+        retry_after_ms: reason.retry_after_ms,
+        body: raw_body,
+        http: http,
+        cause: cause,
+    };
+}
+
+fn pg_error_of_event(raw: Option<Str>, json: Json) -> PgError {
+    let error_json: Json = Json::Obj(Vec::new());
+    match pg_field(pg_s("error"), &json) {
+        Some(v) => { error_json = v; },
+        None => { },
+    }
+    let message: Str = pg_s("Gemini provider error");
+    let from_message: Option<Str> = pg_string_field(pg_s("message"), &error_json);
+    let picked: bool = false;
+    match from_message {
+        Some(m) => {
+            if pg_len(m) > 0 {
+                message = m;
+                picked = true;
+            };
+        },
+        None => { },
+    }
+    if !picked {
+        match pg_string_field(pg_s("status"), &error_json) {
+            Some(status) => {
+                if pg_len(status) > 0 { message = status; };
+            },
+            None => { },
+        }
+    };
+    let raw_body: Str = pg_json_to_string(&json);
+    match raw {
+        Some(r) => { raw_body = r; },
+        None => { },
+    }
+    return pg_classify(
+        message,
+        pg_int_field(pg_s("code"), &error_json),
+        pg_string_field(pg_s("status"), &error_json),
+        Some(raw_body),
+        None, None, None, None);
+}
+
+// ---------- finish / usage mapping ----------
+
+fn pg_content_filter_reasons() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pg_s("IMAGE_SAFETY"));
+    v.push(pg_s("RECITATION"));
+    v.push(pg_s("SAFETY"));
+    v.push(pg_s("BLOCKLIST"));
+    v.push(pg_s("PROHIBITED_CONTENT"));
+    v.push(pg_s("SPII"));
+    v.push(pg_s("MODEL_ARMOR"));
+    v.push(pg_s("IMAGE_PROHIBITED_CONTENT"));
+    v.push(pg_s("IMAGE_RECITATION"));
+    v.push(pg_s("LANGUAGE"));
+    return v;
+}
+
+fn pg_content_filtered(reason: Option<Str>) -> bool {
+    match reason {
+        Some(r) => {
+            let reasons: Vec<Str> = pg_content_filter_reasons();
+            return pg_mem_str(&reasons, r);
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pg_recoverable_finish_reasons() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pg_s("MALFORMED_RESPONSE"));
+    v.push(pg_s("MALFORMED_FUNCTION_CALL"));
+    v.push(pg_s("UNEXPECTED_TOOL_CALL"));
+    return v;
+}
+
+fn pg_error_finish_reasons() -> Vec<Str> {
+    let v: Vec<Str> = pg_recoverable_finish_reasons();
+    v.push(pg_s("NO_IMAGE"));
+    v.push(pg_s("TOO_MANY_TOOL_CALLS"));
+    v.push(pg_s("MISSING_THOUGHT_SIGNATURE"));
+    return v;
+}
+
+// Turn.finish_reason as its finish_reason_to_string name.
+fn pg_map_finish_reason(finish_reason: Option<Str>, has_tool_calls: bool) -> Str {
+    match finish_reason {
+        None => {
+            if has_tool_calls { return pg_s("tool-calls"); };
+            return pg_s("unknown");
+        },
+        Some(reason) => {
+            if str_equal(reason, pg_s("STOP")) {
+                if has_tool_calls { return pg_s("tool-calls"); };
+                return pg_s("stop");
+            };
+            if str_equal(reason, pg_s("MAX_TOKENS")) { return pg_s("length"); };
+            if pg_content_filtered(Some(reason)) { return pg_s("content-filter"); };
+            let error_reasons: Vec<Str> = pg_error_finish_reasons();
+            if pg_mem_str(&error_reasons, reason) { return pg_s("error"); };
+            return pg_s("unknown");
+        },
+    }
+    return pg_s("unknown");
+}
+
+fn pg_terminal_finish_reason(reason: Option<Str>) -> Option<Str> {
+    match reason {
+        Some(r) => {
+            if str_equal(r, pg_s("FINISH_REASON_UNSPECIFIED")) { return None; };
+            return Some(r);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Provider_openai.sum_tokens over f64-bit options.
+fn pg_sum_tokens(values: &Vec<Option<u64>>) -> Option<u64> {
+    let present: bool = false;
+    let total: f64 = 0.0;
+    let i: i64 = 0;
+    while i < len(values) {
+        match values[i] {
+            Some(bits) => {
+                present = true;
+                total = total + f64_from_bits(bits);
+            },
+            None => { },
+        }
+        i = i + 1;
+    }
+    if !present { return None; };
+    return Some(f64_to_bits(total));
+}
+
+fn pg_sum2(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let v: Vec<Option<u64>> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return pg_sum_tokens(&v);
+}
+
+// Turn.usage; float fields carry bits.
+struct PgUsage {
+    context_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    non_cached_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+}
+
+fn pg_empty_usage() -> PgUsage {
+    return PgUsage {
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+        non_cached_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: None,
+        cost_usd: None,
+        cost_source: None,
+    };
+}
+
+// Gemini reports promptTokenCount with a cachedContentTokenCount
+// subset; toolUsePromptTokenCount is additional billed input.
+// candidatesTokenCount is exclusive of thoughtsTokenCount, so sum
+// the two for the inclusive outputTokens.
+fn pg_map_usage(usage_json: Option<Json>) -> Option<PgUsage> {
+    let usage: Json = Json::Null;
+    match usage_json {
+        None => { return None; },
+        Some(inner) => {
+            match inner {
+                Json::Null => { return None; },
+                _ => { usage = inner; },
+            }
+        },
+    }
+    let prompt: Option<u64> = pg_sum2(
+        pg_float_field(pg_s("promptTokenCount"), &usage),
+        pg_float_field(pg_s("toolUsePromptTokenCount"), &usage));
+    let cached: Option<u64> = pg_float_field(pg_s("cachedContentTokenCount"), &usage);
+    let thoughts: Option<u64> = pg_float_field(pg_s("thoughtsTokenCount"), &usage);
+    let visible: Option<u64> = pg_float_field(pg_s("candidatesTokenCount"), &usage);
+    let non_cached: Option<u64> = None;
+    match prompt {
+        Some(prompt_bits) => {
+            match cached {
+                Some(cached_bits) => {
+                    let diff: f64 = f64_from_bits(prompt_bits) - f64_from_bits(cached_bits);
+                    let clamped: f64 = 0.0;
+                    if diff > 0.0 || diff != diff { clamped = diff; };
+                    non_cached = Some(f64_to_bits(clamped));
+                },
+                None => { non_cached = Some(prompt_bits); },
+            }
+        },
+        None => { },
+    }
+    let output: Option<u64> = None;
+    match visible {
+        Some(visible_bits) => {
+            let thoughts_value: f64 = 0.0;
+            match thoughts {
+                Some(t) => { thoughts_value = f64_from_bits(t); },
+                None => { },
+            }
+            output = Some(f64_to_bits(f64_from_bits(visible_bits) + thoughts_value));
+        },
+        None => { },
+    }
+    let total: Option<u64> = pg_float_field(pg_s("totalTokenCount"), &usage);
+    match total {
+        Some(_) => { },
+        None => { total = pg_sum2(prompt, output); },
+    }
+    let cost_usd: Option<u64> = None;
+    let cost_source: Option<Str> = None;
+    match pg_float_field(pg_s("cost"), &usage) {
+        Some(cost_bits) => {
+            let cost: f64 = f64_from_bits(cost_bits);
+            let finite: bool = cost == cost && cost < 1.0 / 0.0 && cost > -1.0 / 0.0;
+            if finite && cost >= 0.0 {
+                cost_usd = Some(cost_bits);
+                cost_source = Some(pg_s("provider"));
+            };
+        },
+        None => { },
+    }
+    let result: PgUsage = pg_empty_usage();
+    result.input_tokens = prompt;
+    result.output_tokens = output;
+    result.non_cached_input_tokens = non_cached;
+    result.cache_read_input_tokens = cached;
+    result.reasoning_tokens = thoughts;
+    result.total_tokens = total;
+    result.cost_usd = cost_usd;
+    result.cost_source = cost_source;
+    return Some(result);
+}
+
+// Continued requests retain the first request's input instead of
+// summing re-billed prompts; output and cost sum across requests.
+fn pg_map_continued_usage(usages: &Vec<Json>) -> Option<PgUsage> {
+    if len(usages) == 0 { return None; };
+    let first: Json = usages[0];
+    let fields: Vec<JsonField> = Vec::new();
+    pg_opt_field_into(&fields, pg_s("promptTokenCount"),
+        pg_opt_float_json(pg_float_field(pg_s("promptTokenCount"), &first)));
+    pg_opt_field_into(&fields, pg_s("toolUsePromptTokenCount"),
+        pg_opt_float_json(pg_float_field(pg_s("toolUsePromptTokenCount"), &first)));
+    pg_opt_field_into(&fields, pg_s("cachedContentTokenCount"),
+        pg_opt_float_json(pg_float_field(pg_s("cachedContentTokenCount"), &first)));
+    let sum_names: Vec<Str> = Vec::new();
+    sum_names.push(pg_s("candidatesTokenCount"));
+    sum_names.push(pg_s("thoughtsTokenCount"));
+    sum_names.push(pg_s("cost"));
+    let ni: i64 = 0;
+    while ni < len(sum_names) {
+        let values: Vec<Option<u64>> = Vec::new();
+        let i: i64 = 0;
+        while i < len(usages) {
+            values.push(pg_float_field(sum_names[ni], &usages[i]));
+            i = i + 1;
+        }
+        pg_opt_field_into(&fields, sum_names[ni],
+            pg_opt_float_json(pg_sum_tokens(&values)));
+        ni = ni + 1;
+    }
+    return pg_map_usage(Some(pg_obj(fields)));
+}
+
+// ---------- Stream.Json mirror (lib/stream.ml) ----------
+
+struct PgJsonParse {
+    pos: i64,
+    ok: bool,
+    value: Json,
+    text: Str,
+}
+
+fn pg_jp_fail(pos: i64) -> PgJsonParse {
+    return PgJsonParse { pos: pos, ok: false, value: Json::Null, text: pg_s("") };
+}
+
+fn pg_jp_skip_ws(input: Str, pos: i64) -> i64 {
+    let p: i64 = pos;
+    while p < pg_len(input) {
+        let c: i64 = pg_byte(input, p);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p = p + 1;
+        } else {
+            return p;
+        };
+    }
+    return p;
+}
+
+fn pg_jp_peek(input: Str, pos: i64) -> i64 {
+    if pos < pg_len(input) { return pg_byte(input, pos); };
+    return -1;
+}
+
+fn pg_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+// int_of_string ("0x" ^ hex4): Failure on a non-hex digit.
+fn pg_jp_hex4(input: Str, start: i64) -> i64 {
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let d: i64 = pg_hex_value(pg_byte(input, start + i));
+        if d < 0 { return -1; };
+        value = value * 16 + d;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn pg_utf8_push(out: &Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        let b0: i64 = 192 + code / 64;
+        let b1: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+    } else if code < 65536 {
+        let b0: i64 = 224 + code / 4096;
+        let b1: i64 = 128 + (code / 64) % 64;
+        let b2: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+        out.push(b2 as u8);
+    } else {
+        let b0: i64 = 240 + code / 262144;
+        let b1: i64 = 128 + (code / 4096) % 64;
+        let b2: i64 = 128 + (code / 64) % 64;
+        let b3: i64 = 128 + code % 64;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+        out.push(b2 as u8);
+        out.push(b3 as u8);
+    };
+}
+
+// \uXXXX escape; pos is at the 'u'. On success pos is at the last
+// hex digit consumed (the caller bumps past it).
+fn pg_jp_unicode(input: Str, start: i64, out: &Vec<u8>) -> PgJsonParse {
+    let pos: i64 = start;
+    if pos + 4 >= pg_len(input) { return pg_jp_fail(pos); };
+    let code: i64 = pg_jp_hex4(input, pos + 1);
+    if code < 0 { return pg_jp_fail(pos); };
+    pos = pos + 4;
+    let final_code: i64 = code;
+    if code >= 55296 && code <= 56319 {
+        final_code = 65533;
+        if pos + 6 < pg_len(input)
+            && pg_byte(input, pos + 1) == 92
+            && pg_byte(input, pos + 2) == 117 {
+            let low: i64 = pg_jp_hex4(input, pos + 3);
+            if low < 0 { return pg_jp_fail(pos); };
+            if low >= 56320 && low <= 57343 {
+                pos = pos + 6;
+                final_code = 65536 + (code - 55296) * 1024 + (low - 56320);
+            };
+        };
+    } else if code >= 56320 && code <= 57343 {
+        final_code = 65533;
+    };
+    pg_utf8_push(out, final_code);
+    return PgJsonParse { pos: pos, ok: true, value: Json::Null, text: pg_s("") };
+}
+
+// Stream.Json.string; pos is at the opening quote.
+fn pg_jp_string(input: Str, start: i64) -> PgJsonParse {
+    let pos: i64 = start + 1;
+    let out: Vec<u8> = Vec::new();
+    while true {
+        let c: i64 = pg_jp_peek(input, pos);
+        if c < 0 { return pg_jp_fail(pos); };
+        if c == 34 {
+            return PgJsonParse {
+                pos: pos + 1,
+                ok: true,
+                value: Json::Null,
+                text: str_from_vec(out),
+            };
+        };
+        if c == 92 {
+            pos = pos + 1;
+            let e: i64 = pg_jp_peek(input, pos);
+            if e == 34 {
+                out.push(34 as u8);
+            } else if e == 92 {
+                out.push(92 as u8);
+            } else if e == 47 {
+                out.push(47 as u8);
+            } else if e == 98 {
+                out.push(8 as u8);
+            } else if e == 102 {
+                out.push(12 as u8);
+            } else if e == 110 {
+                out.push(10 as u8);
+            } else if e == 114 {
+                out.push(13 as u8);
+            } else if e == 116 {
+                out.push(9 as u8);
+            } else if e == 117 {
+                let parsed: PgJsonParse = pg_jp_unicode(input, pos, &out);
+                if !parsed.ok { return parsed; };
+                pos = parsed.pos;
+            } else {
+                return pg_jp_fail(pos);
+            };
+            pos = pos + 1;
+        } else {
+            out.push(c as u8);
+            pos = pos + 1;
+        };
+    }
+    return pg_jp_fail(pos);
+}
+
+// float_of_string_opt over the number-token charset, value via
+// generation's exact parser.
+fn pg_float_token_bits(token: Str) -> Option<u64> {
+    let n: i64 = pg_len(token);
+    let i: i64 = 0;
+    if i < n && pg_byte(token, i) == 45 { i = i + 1; };
+    let int_digits: i64 = 0;
+    while i < n && pg_byte(token, i) >= 48 && pg_byte(token, i) <= 57 {
+        int_digits = int_digits + 1;
+        i = i + 1;
+    }
+    let frac_digits: i64 = 0;
+    let has_dot: bool = false;
+    if i < n && pg_byte(token, i) == 46 {
+        has_dot = true;
+        i = i + 1;
+        while i < n && pg_byte(token, i) >= 48 && pg_byte(token, i) <= 57 {
+            frac_digits = frac_digits + 1;
+            i = i + 1;
+        }
+    };
+    if int_digits == 0 && frac_digits == 0 { return None; };
+    if i < n && (pg_byte(token, i) == 101 || pg_byte(token, i) == 69) {
+        i = i + 1;
+        if i < n && (pg_byte(token, i) == 43 || pg_byte(token, i) == 45) {
+            i = i + 1;
+        };
+        let exp_digits: i64 = 0;
+        while i < n && pg_byte(token, i) >= 48 && pg_byte(token, i) <= 57 {
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 { return None; };
+    };
+    if i != n { return None; };
+    let parsed: GnParse = gn_float_of_string(token);
+    if !parsed.ok { return None; };
+    return Some(parsed.bits);
+}
+
+fn pg_jp_number(input: Str, start: i64) -> PgJsonParse {
+    let pos: i64 = start;
+    while pos < pg_len(input) {
+        let c: i64 = pg_byte(input, pos);
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            pos = pos + 1;
+        } else {
+            break;
+        };
+    }
+    let token: Str = pg_sub(input, start, pos - start);
+    match pw_int_of_string_opt(token) {
+        Some(i) => {
+            return PgJsonParse { pos: pos, ok: true, value: Json::Int(i), text: pg_s("") };
+        },
+        None => { },
+    }
+    match pg_float_token_bits(token) {
+        Some(bits) => {
+            return PgJsonParse { pos: pos, ok: true, value: Json::Float(bits), text: pg_s("") };
+        },
+        None => { return pg_jp_fail(pos); },
+    }
+    return pg_jp_fail(pos);
+}
+
+fn pg_jp_literal(input: Str, start: i64, word: Str, value: Json) -> PgJsonParse {
+    let n: i64 = pg_len(word);
+    if start + n <= pg_len(input) && str_equal(pg_sub(input, start, n), word) {
+        return PgJsonParse { pos: start + n, ok: true, value: value, text: pg_s("") };
+    };
+    return pg_jp_fail(start);
+}
+
+fn pg_jp_scalar(input: Str, pos: i64, c: i64) -> PgJsonParse {
+    if c == 34 {
+        let parsed: PgJsonParse = pg_jp_string(input, pos);
+        if !parsed.ok { return parsed; };
+        return PgJsonParse {
+            pos: parsed.pos,
+            ok: true,
+            value: Json::Text(parsed.text),
+            text: pg_s(""),
+        };
+    };
+    if c == 116 {
+        return pg_jp_literal(input, pos, pg_s("true"), Json::Bool(true));
+    };
+    if c == 102 {
+        return pg_jp_literal(input, pos, pg_s("false"), Json::Bool(false));
+    };
+    if c == 110 {
+        return pg_jp_literal(input, pos, pg_s("null"), Json::Null);
+    };
+    if c == 45 || (c >= 48 && c <= 57) {
+        return pg_jp_number(input, pos);
+    };
+    return pg_jp_fail(pos);
+}
+
+fn pg_jp_value(input: Str, start: i64) -> PgJsonParse {
+    let pos: i64 = pg_jp_skip_ws(input, start);
+    let c: i64 = pg_jp_peek(input, pos);
+    if c == 123 {
+        return pg_jp_object(input, pos);
+    };
+    if c == 91 {
+        return pg_jp_array(input, pos);
+    };
+    return pg_jp_scalar(input, pos, c);
+}
+
+fn pg_jp_expect(input: Str, start: i64, wanted: i64) -> PgJsonParse {
+    let pos: i64 = pg_jp_skip_ws(input, start);
+    if pg_jp_peek(input, pos) == wanted {
+        return PgJsonParse { pos: pos + 1, ok: true, value: Json::Null, text: pg_s("") };
+    };
+    return pg_jp_fail(pos);
+}
+
+fn pg_jp_member(input: Str, pos: i64, fields: &Vec<JsonField>) -> PgJsonParse {
+    let key_parse: PgJsonParse = pg_jp_value(input, pos);
+    if !key_parse.ok { return key_parse; };
+    let key: Str = pg_s("");
+    let key_ok: bool = false;
+    match key_parse.value {
+        Json::Text(t) => {
+            key = t;
+            key_ok = true;
+        },
+        _ => { },
+    }
+    if !key_ok { return pg_jp_fail(key_parse.pos); };
+    let colon: PgJsonParse = pg_jp_expect(input, key_parse.pos, 58);
+    if !colon.ok { return colon; };
+    let value_parse: PgJsonParse = pg_jp_value(input, colon.pos);
+    if !value_parse.ok { return value_parse; };
+    pg_push_field(fields, key, value_parse.value);
+    return PgJsonParse { pos: value_parse.pos, ok: true, value: Json::Null, text: pg_s("") };
+}
+
+fn pg_jp_object(input: Str, start: i64) -> PgJsonParse {
+    let pos: i64 = pg_jp_skip_ws(input, start + 1);
+    let fields: Vec<JsonField> = Vec::new();
+    if pg_jp_peek(input, pos) == 125 {
+        return PgJsonParse { pos: pos + 1, ok: true, value: Json::Obj(fields), text: pg_s("") };
+    };
+    while true {
+        let member: PgJsonParse = pg_jp_member(input, pos, &fields);
+        if !member.ok { return member; };
+        let sep: i64 = pg_jp_skip_ws(input, member.pos);
+        let c: i64 = pg_jp_peek(input, sep);
+        if c == 44 {
+            pos = sep + 1;
+        } else if c == 125 {
+            return PgJsonParse { pos: sep + 1, ok: true, value: Json::Obj(fields), text: pg_s("") };
+        } else {
+            return pg_jp_fail(sep);
+        };
+    }
+    return pg_jp_fail(pos);
+}
+
+fn pg_jp_array(input: Str, start: i64) -> PgJsonParse {
+    let pos: i64 = pg_jp_skip_ws(input, start + 1);
+    let items: Vec<Json> = Vec::new();
+    if pg_jp_peek(input, pos) == 93 {
+        return PgJsonParse { pos: pos + 1, ok: true, value: Json::Arr(items), text: pg_s("") };
+    };
+    while true {
+        let value_parse: PgJsonParse = pg_jp_value(input, pos);
+        if !value_parse.ok { return value_parse; };
+        items.push(value_parse.value);
+        let sep: i64 = pg_jp_skip_ws(input, value_parse.pos);
+        let c: i64 = pg_jp_peek(input, sep);
+        if c == 44 {
+            pos = sep + 1;
+        } else if c == 93 {
+            return PgJsonParse { pos: sep + 1, ok: true, value: Json::Arr(items), text: pg_s("") };
+        } else {
+            return pg_jp_fail(sep);
+        };
+    }
+    return pg_jp_fail(pos);
+}
+
+// Stream.Json.parse_opt
+fn pg_stream_json_parse_opt(input: Str) -> Option<Json> {
+    let parsed: PgJsonParse = pg_jp_value(input, 0);
+    if !parsed.ok { return None; };
+    let pos: i64 = pg_jp_skip_ws(input, parsed.pos);
+    if pos != pg_len(input) { return None; };
+    return Some(parsed.value);
+}
+
+// ---------- Stream framing mirror (whole-body parse_all) ----------
+
+fn pg_mentions_quoted(payload: Str, literals: &Vec<Str>) -> bool {
+    let n: i64 = pg_len(payload);
+    let i: i64 = 0;
+    while i < n {
+        if pg_byte(payload, i) == 34 {
+            let li: i64 = 0;
+            while li < len(literals) {
+                let literal: Str = literals[li];
+                let m: i64 = pg_len(literal);
+                if i + m <= n && str_equal(pg_sub(payload, i, m), literal) {
+                    return true;
+                };
+                li = li + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pg_responses_terminal_types() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pg_s("error"));
+    v.push(pg_s("response.completed"));
+    v.push(pg_s("response.incomplete"));
+    v.push(pg_s("response.failed"));
+    return v;
+}
+
+// Stream.default_terminal
+fn pg_default_terminal(payload: Str) -> bool {
+    if str_equal(payload, pg_s("[DONE]")) { return true; };
+    let literals: Vec<Str> = Vec::new();
+    literals.push(pg_s("\"error\""));
+    literals.push(pg_s("\"response.completed\""));
+    literals.push(pg_s("\"response.incomplete\""));
+    literals.push(pg_s("\"response.failed\""));
+    literals.push(pg_s("\"message-end\""));
+    literals.push(pg_s("\"interaction.completed\""));
+    if !pg_mentions_quoted(payload, &literals) { return false; };
+    match pg_stream_json_parse_opt(payload) {
+        None => { return false; },
+        Some(json) => {
+            let type_value: Option<Str> = pg_string_field(pg_s("type"), &json);
+            match type_value {
+                Some(t) => {
+                    let terminal_types: Vec<Str> = pg_responses_terminal_types();
+                    if pg_mem_str(&terminal_types, t) { return true; };
+                    if str_equal(t, pg_s("message-end")) { return true; };
+                },
+                None => { },
+            }
+            match pg_string_field(pg_s("event_type"), &json) {
+                Some(event_type) => {
+                    if str_equal(event_type, pg_s("interaction.completed")) {
+                        let status: Option<Str> = None;
+                        match pg_field(pg_s("interaction"), &json) {
+                            Some(interaction) => {
+                                status = pg_string_field(pg_s("status"), &interaction);
+                            },
+                            None => { },
+                        }
+                        match status {
+                            Some(s) => {
+                                return !str_equal(s, pg_s("requires_continuation"));
+                            },
+                            None => { return true; },
+                        }
+                    };
+                },
+                None => { },
+            }
+            return false;
+        },
+    }
+    return false;
+}
+
+struct PgSseOut {
+    ok: bool,
+    payloads: Vec<Str>,
+    raised: Str,
+}
+
+fn pg_sse_raised(message: Str) -> PgSseOut {
+    return PgSseOut { ok: false, payloads: Vec::new(), raised: message };
+}
+
+// Stream.parse_all with default options (include_done=false,
+// events=None, terminal=None -> default_terminal), whole body in
+// one feed: BOM strip, CR/LF/CRLF lines, trailing CR held, partial
+// final line discarded, 64MiB line/event caps as Framing_error.
+fn pg_stream_parse_all(body: Str) -> PgSseOut {
+    let max_line_bytes: i64 = 67108864;
+    let text: Str = body;
+    let bom: Vec<u8> = Vec::new();
+    bom.push(239 as u8);
+    bom.push(187 as u8);
+    bom.push(191 as u8);
+    let bom_str: Str = str_from_vec(bom);
+    if pg_len(text) < 3 && str_equal(pg_sub(bom_str, 0, pg_len(text)), text) {
+        return PgSseOut { ok: true, payloads: Vec::new(), raised: pg_s("") };
+    };
+    if pg_len(text) >= 3 && str_equal(pg_sub(text, 0, 3), bom_str) {
+        text = pg_sub(text, 3, pg_len(text) - 3);
+    };
+    let out: Vec<Str> = Vec::new();
+    let data_lines: Vec<Str> = Vec::new();
+    let data_bytes: i64 = 0;
+    let event_name: Str = pg_s("message");
+    let stopped: bool = false;
+    let pos: i64 = 0;
+    let n: i64 = pg_len(text);
+    while !stopped && pos < n {
+        // Find the next line terminator at or after pos.
+        let i: i64 = pos;
+        let term: i64 = -1;
+        while i < n {
+            let c: i64 = pg_byte(text, i);
+            if c == 13 || c == 10 {
+                term = i;
+                break;
+            };
+            i = i + 1;
+        }
+        if term < 0 {
+            if n - pos > max_line_bytes {
+                return pg_sse_raised(pg_cat3(
+                    pg_s("SSE line exceeds "), pw_int_to_str(max_line_bytes), pg_s(" bytes")));
+            };
+            break;
+        };
+        if pg_byte(text, term) == 13 && term + 1 == n {
+            // Held trailing CR: the line is not dispatched.
+            if term - pos > max_line_bytes {
+                return pg_sse_raised(pg_cat3(
+                    pg_s("SSE line exceeds "), pw_int_to_str(max_line_bytes), pg_s(" bytes")));
+            };
+            break;
+        };
+        if term - pos > max_line_bytes {
+            return pg_sse_raised(pg_cat3(
+                pg_s("SSE line exceeds "), pw_int_to_str(max_line_bytes), pg_s(" bytes")));
+        };
+        let line: Str = pg_sub(text, pos, term - pos);
+        let next_pos: i64 = term + 1;
+        if pg_byte(text, term) == 13 && term + 1 < n && pg_byte(text, term + 1) == 10 {
+            next_pos = term + 2;
+        };
+        pos = next_pos;
+        // handle_line
+        if pg_len(line) == 0 {
+            // dispatch
+            let lines: Vec<Str> = Vec::new();
+            let li: i64 = 0;
+            while li < len(data_lines) {
+                lines.push(data_lines[li]);
+                li = li + 1;
+            }
+            while len(data_lines) > 0 {
+                let dropped: Str = data_lines.pop().unwrap();
+            }
+            data_bytes = 0;
+            event_name = pg_s("message");
+            if len(lines) > 0 {
+                let data: Str = pg_join_strs(&lines, pg_s("\n"));
+                if pg_len(data) > 0
+                    && !str_equal(data, pg_s("null"))
+                    && !str_equal(data, pg_s(": keepalive"))
+                    && !str_equal(data, pg_s("[DONE]")) {
+                    out.push(data);
+                    if pg_default_terminal(data) { stopped = true; };
+                };
+            };
+        } else if pg_byte(line, 0) == 58 {
+            // comment / keepalive
+        } else {
+            let colon: i64 = -1;
+            let ci: i64 = 0;
+            while ci < pg_len(line) {
+                if pg_byte(line, ci) == 58 {
+                    colon = ci;
+                    break;
+                };
+                ci = ci + 1;
+            }
+            if colon < 0 {
+                if str_equal(line, pg_s("data")) {
+                    data_bytes = data_bytes + 1;
+                    if data_bytes > max_line_bytes {
+                        return pg_sse_raised(pg_cat3(
+                            pg_s("SSE event exceeds "), pw_int_to_str(max_line_bytes), pg_s(" bytes")));
+                    };
+                    data_lines.push(pg_s(""));
+                } else if str_equal(line, pg_s("event")) {
+                    event_name = pg_s("");
+                };
+            } else {
+                let field_name: Str = pg_sub(line, 0, colon);
+                let value: Str = pg_sub(line, colon + 1, pg_len(line) - colon - 1);
+                if pg_len(value) > 0 && pg_byte(value, 0) == 32 {
+                    value = pg_sub(value, 1, pg_len(value) - 1);
+                };
+                if str_equal(field_name, pg_s("data")) {
+                    data_bytes = data_bytes + pg_len(value) + 1;
+                    if data_bytes > max_line_bytes {
+                        return pg_sse_raised(pg_cat3(
+                            pg_s("SSE event exceeds "), pw_int_to_str(max_line_bytes), pg_s(" bytes")));
+                    };
+                    data_lines.push(value);
+                } else if str_equal(field_name, pg_s("event")) {
+                    event_name = value;
+                };
+            };
+        };
+    }
+    return PgSseOut { ok: true, payloads: out, raised: pg_s("") };
+}
+
+// ---------- Turn event surface (variants this module emits) ----------
+
+struct PgFinishDetails {
+    reason: Str,
+    detail: Option<Str>,
+    raw: Option<Str>,
+}
+
+// kind: text-start, text-delta, text-end, reasoning-start,
+// reasoning-delta, reasoning-end, tool-call, finish, raw
+// (Turn.event_type names). Tool_call namespace/providerExecuted
+// and finish detail are always None in this module and are not
+// carried (see report). input/usage/raw are 0-or-1-element Vecs
+// (empty = absent) so event copies stay under the fn budget (G9);
+// native empty = None (Some [] never occurs in this module).
+struct PgEvent {
+    kind: Str,
+    id: Str,
+    text: Option<Str>,
+    native: Vec<JsonField>,
+    name: Str,
+    input: Vec<Json>,
+    finish_reason: Str,
+    finish_raw: Option<Str>,
+    usage: Vec<PgUsage>,
+    raw: Vec<Json>,
+}
+
+fn pg_event_native(event: &PgEvent) -> Option<Vec<JsonField>> {
+    if len(event.native) == 0 { return None; };
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(event.native) {
+        fields.push(event.native[i]);
+        i = i + 1;
+    }
+    return Some(fields);
+}
+
+fn pg_event_set_native(event: &PgEvent, native: Option<Vec<JsonField>>) {
+    match native {
+        Some(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                event.native.push(fields[i]);
+                i = i + 1;
+            }
+        },
+        None => { },
+    }
+}
+
+fn pg_event_input(event: &PgEvent) -> Json {
+    if len(event.input) == 0 { return Json::Null; };
+    return pg_json_clone(&event.input[0]);
+}
+
+fn pg_event_raw(event: &PgEvent) -> Json {
+    if len(event.raw) == 0 { return Json::Null; };
+    return pg_json_clone(&event.raw[0]);
+}
+
+fn pg_event_usage(event: &PgEvent) -> Option<PgUsage> {
+    if len(event.usage) == 0 { return None; };
+    return Some(event.usage[0]);
+}
+
+fn pg_event_empty(kind: Str) -> PgEvent {
+    return PgEvent {
+        kind: kind,
+        id: pg_s(""),
+        text: None,
+        native: pg_empty_fields(),
+        name: pg_s(""),
+        input: pg_empty_jsons(),
+        finish_reason: pg_s("unknown"),
+        finish_raw: None,
+        usage: Vec::new(),
+        raw: pg_empty_jsons(),
+    };
+}
+
+struct PgResult {
+    ok: bool,
+    events: Vec<PgEvent>,
+    error: PgError,
+}
+
+fn pg_empty_events() -> Vec<PgEvent> { return Vec::new(); }
+
+// PgResult is filled through a borrow (G9 fn budget), like
+// PgRequest: the caller owns the literal.
+fn pg_result_set_ok(out: &PgResult, events: Vec<PgEvent>) {
+    out.ok = true;
+    out.events = events;
+    out.error = pg_error_make(pg_s(""), pg_s(""));
+}
+
+fn pg_result_set_error(out: &PgResult, error: PgError) {
+    out.ok = false;
+    out.events = pg_empty_events();
+    out.error = error;
+}
+
+// Turn.raw_of_payload
+fn pg_raw_of_payload(payload: Str) -> PgEvent {
+    let event: PgEvent = pg_event_empty(pg_s("raw"));
+    match pg_stream_json_parse_opt(payload) {
+        Some(json) => { event.raw.push(json); },
+        None => { event.raw.push(Json::Text(payload)); },
+    }
+    return event;
+}
+
+// Turn.with_raw
+fn pg_events_copy_into(dst: &Vec<PgEvent>, src: &Vec<PgEvent>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn pg_result_set_events(out: &PgResult, events: Vec<PgEvent>) {
+    out.events = events;
+}
+
+fn pg_with_raw(include_raw: bool, payload: Str, out: &PgResult) {
+    if out.ok && include_raw {
+        let events: Vec<PgEvent> = Vec::new();
+        events.push(pg_raw_of_payload(payload));
+        pg_events_copy_into(&events, &out.events);
+        pg_result_set_events(out, events);
+    };
+}
+
+// ---------- stream parser ----------
+
+struct PgParser {
+    route: Str,
+    metadata_key: Str,
+    include_raw: bool,
+    finish_reason: Option<Str>,
+    has_tool_calls: bool,
+    prompt_feedback: Option<Json>,
+    usage: Option<Json>,
+    continued_usage: Vec<Json>,
+    reasoning_id: Option<Str>,
+    reasoning_signature: Option<Str>,
+    text_id: Option<Str>,
+    text_signature: Option<Str>,
+    next_reasoning_id: i64,
+    next_text_id: i64,
+    seen_call_ids: Vec<Str>,
+    generated_ids: i64,
+    finished: bool,
+    // Injected Unix.gettimeofday () *. 1e6 (host clock surface).
+    now_micros: i64,
+}
+
+fn pg_create_parser(metadata_key: Option<Str>, route: Option<Str>, include_raw: bool, now_micros: i64) -> PgParser {
+    return PgParser {
+        route: pg_opt_str_or(route, pg_s("google/generate-content")),
+        metadata_key: pg_opt_str_or(metadata_key, pg_s("google")),
+        include_raw: include_raw,
+        finish_reason: None,
+        has_tool_calls: false,
+        prompt_feedback: None,
+        usage: None,
+        continued_usage: pg_empty_jsons(),
+        reasoning_id: None,
+        reasoning_signature: None,
+        text_id: None,
+        text_signature: None,
+        next_reasoning_id: 0,
+        next_text_id: 0,
+        seen_call_ids: pg_empty_strs(),
+        generated_ids: 0,
+        finished: false,
+        now_micros: now_micros,
+    };
+}
+
+fn pg_native_signature(parser: &PgParser, signature: Option<Str>) -> Option<Vec<JsonField>> {
+    match signature {
+        None => { return None; },
+        Some(sig) => {
+            let fields: Vec<JsonField> = Vec::new();
+            fields.push(JsonField {
+                key: parser.metadata_key,
+                value: pg_obj(pg_field1(pg_s("thoughtSignature"), pg_str_json(sig))),
+            });
+            return Some(fields);
+        },
+    }
+    return None;
+}
+
+// Marks where the transport starts another request for the same
+// response (continuationToken checkpoint).
+fn pg_next_request(parser: &PgParser) -> Vec<PgEvent> {
+    parser.finish_reason = None;
+    parser.prompt_feedback = None;
+    let usage_value: Json = Json::Obj(Vec::new());
+    match pg_opt_json_clone(&parser.usage) {
+        Some(u) => { usage_value = u; },
+        None => { },
+    }
+    parser.continued_usage.push(usage_value);
+    parser.usage = None;
+    return Vec::new();
+}
+
+fn pg_finish_usage(parser: &PgParser) -> Option<PgUsage> {
+    if len(parser.continued_usage) == 0 {
+        return pg_map_usage(pg_opt_json_clone(&parser.usage));
+    };
+    let all: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parser.continued_usage) {
+        all.push(parser.continued_usage[i]);
+        i = i + 1;
+    }
+    let last: Json = Json::Obj(Vec::new());
+    match pg_opt_json_clone(&parser.usage) {
+        Some(u) => { last = u; },
+        None => { },
+    }
+    all.push(last);
+    return pg_map_continued_usage(&all);
+}
+
+fn pg_finish_native(parser: &PgParser) -> Option<Vec<JsonField>> {
+    match pg_opt_json_clone(&parser.prompt_feedback) {
+        Some(feedback) => {
+            let fields: Vec<JsonField> = Vec::new();
+            pg_push_field(&fields, parser.metadata_key,
+                pg_obj(pg_field1(pg_s("promptFeedback"), feedback)));
+            return Some(fields);
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_finish_event(parser: &PgParser, finish_reason: Option<Str>, prompt_block_reason: Option<Str>) -> PgEvent {
+    let reason: Str = pg_s("unknown");
+    match prompt_block_reason {
+        Some(_) => { reason = pg_s("content-filter"); },
+        None => { reason = pg_map_finish_reason(finish_reason, parser.has_tool_calls); },
+    }
+    let event: PgEvent = pg_event_empty(pg_s("finish"));
+    event.finish_reason = reason;
+    event.finish_raw = finish_reason;
+    match pg_finish_usage(parser) {
+        Some(u) => { event.usage.push(u); },
+        None => { },
+    }
+    pg_event_set_native(&event, pg_finish_native(parser));
+    return event;
+}
+
+struct PgFinishReasons {
+    finish_reason: Option<Str>,
+    prompt_block_reason: Option<Str>,
+    has_finish: bool,
+    has_usage: bool,
+}
+
+fn pg_finish_reasons(parser: &PgParser) -> PgFinishReasons {
+    let prompt_block_reason: Option<Str> = None;
+    match parser.finish_reason {
+        Some(_) => { },
+        None => {
+            prompt_block_reason = pg_opt_string_field(&parser.prompt_feedback, pg_s("blockReason"));
+        },
+    }
+    let finish_reason: Option<Str> = parser.finish_reason;
+    match finish_reason {
+        Some(_) => { },
+        None => { finish_reason = prompt_block_reason; },
+    }
+    let has_finish: bool = false;
+    match finish_reason {
+        Some(_) => { has_finish = true; },
+        None => { },
+    }
+    let has_usage: bool = false;
+    match pg_opt_json_clone(&parser.usage) {
+        Some(_) => { has_usage = true; },
+        None => { },
+    }
+    return PgFinishReasons {
+        finish_reason: finish_reason,
+        prompt_block_reason: prompt_block_reason,
+        has_finish: has_finish,
+        has_usage: has_usage,
+    };
+}
+
+fn pg_finish_events_tail(parser: &PgParser, events: &Vec<PgEvent>, reasons: PgFinishReasons) {
+    pg_end_reasoning(parser, events);
+    pg_end_text(parser, events);
+    parser.finished = true;
+    events.push(pg_finish_event(parser, reasons.finish_reason, reasons.prompt_block_reason));
+}
+
+fn pg_finish_events(parser: &PgParser) -> Vec<PgEvent> {
+    let reasons: PgFinishReasons = pg_finish_reasons(parser);
+    if !reasons.has_finish && !reasons.has_usage && len(parser.continued_usage) == 0 {
+        return pg_empty_events();
+    };
+    let events: Vec<PgEvent> = Vec::new();
+    pg_finish_events_tail(parser, &events, reasons);
+    return events;
+}
+
+fn pg_invalid_event_error(parser: &PgParser) -> PgError {
+    return pg_error_make(
+        pg_cat3(pg_s("Invalid "), parser.route, pg_s(" stream event")),
+        pg_s("unknown"));
+}
+
+fn pg_end_reasoning(parser: &PgParser, events: &Vec<PgEvent>) {
+    match parser.reasoning_id {
+        Some(id) => {
+            let event: PgEvent = pg_event_empty(pg_s("reasoning-end"));
+            event.id = id;
+            pg_event_set_native(&event, pg_native_signature(parser, parser.reasoning_signature));
+            events.push(event);
+            parser.reasoning_id = None;
+            parser.reasoning_signature = None;
+        },
+        None => { },
+    }
+}
+
+fn pg_end_text(parser: &PgParser, events: &Vec<PgEvent>) {
+    match parser.text_id {
+        Some(id) => {
+            let event: PgEvent = pg_event_empty(pg_s("text-end"));
+            event.id = id;
+            pg_event_set_native(&event, pg_native_signature(parser, parser.text_signature));
+            events.push(event);
+            parser.text_id = None;
+            parser.text_signature = None;
+        },
+        None => { },
+    }
+}
+
+fn pg_step_error_field(parser: &PgParser, payload: Str, json: &Json, out: &PgResult) -> bool {
+    match pg_field(pg_s("error"), json) {
+        Some(error_value) => {
+            if pg_json_is_object(&error_value) {
+                pg_result_set_error(out, pg_error_of_event(Some(payload), pg_json_clone(json)));
+                return true;
+            };
+            // A non-record error is a malformed frame, InvalidOutput
+            // with the raw body retained, not a provider error.
+            let error: PgError = pg_error_make(
+                pg_cat3(pg_s("Invalid "), parser.route, pg_s(" stream event")),
+                pg_s("invalid-output"));
+            error.body = Some(payload);
+            error.cause = Some(pg_s("error: expected record"));
+            pg_result_set_error(out, error);
+            return true;
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pg_step_candidate(json: &Json) -> Option<Json> {
+    match pg_field(pg_s("candidates"), json) {
+        Some(candidates) => {
+            match candidates {
+                Json::Arr(items) => {
+                    if len(items) > 0 { return Some(pg_json_clone(&items[0])); };
+                    return None;
+                },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pg_step_update_state(parser: &PgParser, json: &Json, finish_reason: Option<Str>) {
+    // optionalNull: explicit null keeps the previous value.
+    match pg_field(pg_s("promptFeedback"), json) {
+        Some(feedback) => {
+            if pg_json_is_object(&feedback) {
+                parser.prompt_feedback = Some(feedback);
+            };
+        },
+        None => { },
+    }
+    match pg_field(pg_s("usageMetadata"), json) {
+        Some(usage) => {
+            if pg_json_is_object(&usage) {
+                parser.usage = Some(usage);
+            };
+        },
+        None => { },
+    }
+    match finish_reason {
+        Some(_) => { parser.finish_reason = finish_reason; },
+        None => { },
+    }
+}
+
+fn pg_step_finish_error(parser: &PgParser, finish_reason: Option<Str>, out: &PgResult) -> bool {
+    match finish_reason {
+        Some(reason) => {
+            if str_equal(pg_map_finish_reason(Some(reason), parser.has_tool_calls), pg_s("error")) {
+                let problem: Str = pg_s("invalid-output");
+                let recoverable: Vec<Str> = pg_recoverable_finish_reasons();
+                if pg_mem_str(&recoverable, reason) {
+                    problem = pg_s("incomplete-stream");
+                };
+                let error: PgError = pg_error_make(
+                    pg_cat3(pg_s("Gemini stopped with "), reason, pg_s("")),
+                    problem);
+                error.code = Some(reason);
+                pg_result_set_error(out, error);
+                return true;
+            };
+            return false;
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pg_reasoning_id(parser: &PgParser, events: &Vec<PgEvent>) -> Str {
+    match parser.reasoning_id {
+        Some(existing) => { return existing; },
+        None => {
+            let id: Str = str_cat(pg_s("reasoning-"), pw_int_to_str(parser.next_reasoning_id));
+            parser.next_reasoning_id = parser.next_reasoning_id + 1;
+            parser.reasoning_id = Some(id);
+            let start_event: PgEvent = pg_event_empty(pg_s("reasoning-start"));
+            start_event.id = id;
+            events.push(start_event);
+            return id;
+        },
+    }
+    return pg_s("");
+}
+
+fn pg_text_id(parser: &PgParser, events: &Vec<PgEvent>) -> Str {
+    match parser.text_id {
+        Some(existing) => { return existing; },
+        None => {
+            let id: Str = str_cat(pg_s("text-"), pw_int_to_str(parser.next_text_id));
+            parser.next_text_id = parser.next_text_id + 1;
+            parser.text_id = Some(id);
+            let start_event: PgEvent = pg_event_empty(pg_s("text-start"));
+            start_event.id = id;
+            events.push(start_event);
+            return id;
+        },
+    }
+    return pg_s("");
+}
+
+fn pg_step_reasoning_part(parser: &PgParser, events: &Vec<PgEvent>, text: Str, signature: Option<Str>) {
+    pg_end_text(parser, events);
+    let event: PgEvent = pg_event_empty(pg_s("reasoning-delta"));
+    event.id = pg_reasoning_id(parser, events);
+    event.text = Some(text);
+    pg_event_set_native(&event, pg_native_signature(parser, signature));
+    events.push(event);
+}
+
+fn pg_step_plain_text_part(parser: &PgParser, events: &Vec<PgEvent>, text: Str) {
+    pg_end_reasoning(parser, events);
+    let event: PgEvent = pg_event_empty(pg_s("text-delta"));
+    event.id = pg_text_id(parser, events);
+    event.text = Some(text);
+    pg_event_set_native(&event, pg_native_signature(parser, parser.text_signature));
+    events.push(event);
+    parser.text_signature = None;
+}
+
+fn pg_step_text_part(parser: &PgParser, events: &Vec<PgEvent>, text: Str, thought: bool, signature: Option<Str>) {
+    if thought {
+        pg_step_reasoning_part(parser, events, text, signature);
+    } else {
+        pg_step_plain_text_part(parser, events, text);
+    };
+}
+
+fn pg_step_call_id(parser: &PgParser, call: &Json) -> Str {
+    // A repeated supplier id would replay as two identical calls,
+    // so only the first occurrence keeps it; omitted ids get a
+    // generated unique id.
+    let supplied: Option<Str> = pg_string_field(pg_s("id"), call);
+    let duplicate: bool = false;
+    match supplied {
+        Some(supplied_id) => {
+            duplicate = pg_mem_str(&parser.seen_call_ids, supplied_id);
+            if !duplicate {
+                parser.seen_call_ids.push(supplied_id);
+            };
+        },
+        None => { },
+    }
+    match supplied {
+        Some(supplied_id) => {
+            if !duplicate { return supplied_id; };
+        },
+        None => { },
+    }
+    parser.generated_ids = parser.generated_ids + 1;
+    return pg_cat3(
+        str_cat(pg_s("tool_"), pw_int_to_str(parser.now_micros)),
+        pg_s("_"),
+        pw_int_to_str(parser.generated_ids));
+}
+
+// Returns true when the part is invalid (empty function name).
+fn pg_step_call_part(parser: &PgParser, events: &Vec<PgEvent>, call: Json, signature: Option<Str>) -> bool {
+    let name: Str = pg_opt_str_or(pg_string_field(pg_s("name"), &call), pg_s(""));
+    if pg_len(name) == 0 { return true; };
+    let input: Json = Json::Obj(Vec::new());
+    match pg_field(pg_s("args"), &call) {
+        Some(args) => { input = args; },
+        None => { },
+    }
+    let id: Str = pg_step_call_id(parser, &call);
+    pg_end_reasoning(parser, events);
+    pg_end_text(parser, events);
+    let event: PgEvent = pg_event_empty(pg_s("tool-call"));
+    event.id = id;
+    event.name = name;
+    event.input.push(input);
+    pg_event_set_native(&event, pg_native_signature(parser, signature));
+    events.push(event);
+    parser.has_tool_calls = true;
+    return false;
+}
+
+fn pg_part_known(part: &Json) -> bool {
+    let known: bool = false;
+    match pg_field(pg_s("text"), part) {
+        Some(_) => { known = true; },
+        None => { },
+    }
+    match pg_field(pg_s("inlineData"), part) {
+        Some(_) => { known = true; },
+        None => { },
+    }
+    match pg_field(pg_s("functionCall"), part) {
+        Some(_) => { known = true; },
+        None => { },
+    }
+    match pg_field(pg_s("functionResponse"), part) {
+        Some(_) => { known = true; },
+        None => { },
+    }
+    return known;
+}
+
+fn pg_part_thought(part: &Json) -> bool {
+    match pg_field(pg_s("thought"), part) {
+        Some(thought_value) => {
+            match thought_value {
+                Json::Bool(b) => { return b; },
+                _ => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+// Each block kind retains the signature attached to its own parts.
+fn pg_part_signature_update(parser: &PgParser, part: &Json, thought: bool, signature: Option<Str>) {
+    match signature {
+        Some(_) => {
+            if thought {
+                parser.reasoning_signature = signature;
+            } else {
+                match pg_field(pg_s("text"), part) {
+                    Some(_) => { parser.text_signature = signature; },
+                    None => { },
+                }
+            };
+        },
+        None => { },
+    }
+}
+
+// Returns true when the part is invalid.
+fn pg_step_part(parser: &PgParser, events: &Vec<PgEvent>, part: Json) -> bool {
+    if !pg_part_known(&part) { return false; };
+    let signature: Option<Str> = pg_string_field(pg_s("thoughtSignature"), &part);
+    let thought: bool = pg_part_thought(&part);
+    pg_part_signature_update(parser, &part, thought, signature);
+    match pg_field(pg_s("inlineData"), &part) {
+        Some(_) => {
+            // Generated media: the neutral event set has no media
+            // event, so keep the raw part.
+            let event: PgEvent = pg_event_empty(pg_s("raw"));
+            event.raw.push(part);
+            events.push(event);
+            return false;
+        },
+        None => { },
+    }
+    let text_value: Option<Str> = pg_string_field(pg_s("text"), &part);
+    match text_value {
+        Some(text) => {
+            if pg_len(text) > 0 {
+                pg_step_text_part(parser, events, text, thought, signature);
+                return false;
+            };
+        },
+        None => { },
+    }
+    match pg_field(pg_s("functionCall"), &part) {
+        Some(call) => {
+            return pg_step_call_part(parser, events, call, signature);
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pg_step_parts(parser: &PgParser, content: &Json, events: &Vec<PgEvent>) -> bool {
+    let parts: Vec<Json> = Vec::new();
+    match pg_field(pg_s("parts"), content) {
+        Some(parts_value) => {
+            match parts_value {
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        parts.push(pg_json_clone(&items[i]));
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    let invalid: bool = false;
+    let pi: i64 = 0;
+    while pi < len(parts) {
+        if pg_step_part(parser, events, parts[pi]) {
+            invalid = true;
+        };
+        pi = pi + 1;
+    }
+    return invalid;
+}
+
+fn pg_step_content(parser: &PgParser, candidate: &Option<Json>, out: &PgResult) {
+    let content: Option<Json> = pg_opt_field(candidate, pg_s("content"));
+    let content_value: Json = Json::Null;
+    match content {
+        None => { pg_result_set_ok(out, pg_empty_events()); return; },
+        Some(value) => { content_value = value; },
+    }
+    // Response content role is intentionally strict in the
+    // original: only "user" | "model".
+    match pg_string_field(pg_s("role"), &content_value) {
+        Some(r) => {
+            if !str_equal(r, pg_s("user")) && !str_equal(r, pg_s("model")) {
+                pg_result_set_error(out, pg_invalid_event_error(parser));
+                return;
+            };
+        },
+        None => { },
+    }
+    let events: Vec<PgEvent> = Vec::new();
+    if pg_step_parts(parser, &content_value, &events) {
+        pg_result_set_error(out, pg_invalid_event_error(parser));
+        return;
+    };
+    pg_result_set_ok(out, events);
+}
+
+fn pg_step_inner(parser: &PgParser, payload: Str, out: &PgResult) {
+    let json: Json = Json::Null;
+    match pg_stream_json_parse_opt(payload) {
+        None => { pg_result_set_error(out, pg_invalid_event_error(parser)); return; },
+        Some(value) => { json = value; },
+    }
+    if pg_step_error_field(parser, payload, &json, out) { return; };
+    let candidate: Option<Json> = pg_step_candidate(&json);
+    let finish_reason: Option<Str> = pg_terminal_finish_reason(
+        pg_opt_string_field(&candidate, pg_s("finishReason")));
+    pg_step_update_state(parser, &json, finish_reason);
+    if pg_step_finish_error(parser, finish_reason, out) { return; };
+    pg_step_content(parser, &candidate, out);
+}
+
+// Parse a whole SSE body; finish events flush at halt, as the
+// original onHalt does.
+fn pg_step(parser: &PgParser, payload: Str, out: &PgResult) {
+    pg_step_inner(parser, payload, out);
+    pg_with_raw(parser.include_raw, payload, out);
+}
+
+fn pg_parse_sse_loop(parser: &PgParser, payloads: &Vec<Str>, events: &Vec<PgEvent>, out: &PgResult) -> bool {
+    let step_out: PgResult = PgResult {
+        ok: false,
+        events: pg_empty_events(),
+        error: pg_error_make(pg_s(""), pg_s("")),
+    };
+    let i: i64 = 0;
+    while i < len(payloads) {
+        pg_step(parser, payloads[i], &step_out);
+        if !step_out.ok {
+            pg_result_set_error(out, step_out.error);
+            step_out.error = pg_error_make(pg_s(""), pg_s(""));
+            return false;
+        };
+        pg_events_copy_into(events, &step_out.events);
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pg_parse_sse(metadata_key: Option<Str>, route: Option<Str>, include_raw: bool, now_micros: i64, body: Str, out: &PgResult) {
+    let parser: PgParser = pg_create_parser(metadata_key, route, include_raw, now_micros);
+    let framed: PgSseOut = pg_stream_parse_all(body);
+    if !framed.ok {
+        pg_result_set_error(out, pg_framing_error(framed.raised));
+        return;
+    };
+    let events: Vec<PgEvent> = Vec::new();
+    if !pg_parse_sse_loop(&parser, &framed.payloads, &events, out) {
+        return;
+    };
+    let finish: Vec<PgEvent> = pg_finish_events(&parser);
+    pg_events_copy_into(&events, &finish);
+    pg_result_set_ok(out, events);
+}

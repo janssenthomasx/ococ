@@ -1,0 +1,1599 @@
+// Differential harness for provider_gemini: mirrors
+// oracle_provider_gemini.ml case by case.
+@import "../src/provider_gemini.sla";
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn h3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn h4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(a, b), str_cat(c, d));
+}
+
+fn h5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), str_cat(c, d)), e);
+}
+
+fn h_print(line: Str) {
+    str_println(line);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let hex: Str = h_s("0123456789abcdef");
+    let i: i64 = 0;
+    while i < pg_len(s) {
+        let c: i64 = pg_byte(s, i);
+        if c == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if c < 32 || c >= 127 {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(pg_byte(hex, c / 16) as u8);
+            out.push(pg_byte(hex, c % 16) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(s) => { return h_esc(s); },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_opt_int(v: Option<i64>) -> Str {
+    match v {
+        Some(i) => { return pw_int_to_str(i); },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let digit: u64 = (v >> (shift as u64)) & 15;
+        out.push(pg_byte(hex, digit as i64) as u8);
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn h_show_float_bits(bits: u64) -> Str {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 && frac != 0 { return h_s("nan"); };
+    if exp_field == 2047 {
+        if (bits >> 63) == 1 { return h_s("-inf"); };
+        return h_s("inf");
+    };
+    return h_hex64(bits);
+}
+
+fn h_opt_float(v: Option<u64>) -> Str {
+    match v {
+        Some(bits) => { return h_show_float_bits(bits); },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_json_s(json: &Json) -> Str {
+    return h_esc(pg_json_to_string(json));
+}
+
+fn h_opt_json(v: &Option<Json>) -> Str {
+    match pg_opt_json_clone(v) {
+        Some(json) => { return h_json_s(&json); },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_j(s: string) -> Json {
+    match pg_stream_json_parse_opt(h_s(s)) {
+        Some(value) => { return value; },
+        None => { return Json::Null; },
+    }
+    return Json::Null;
+}
+
+fn h_show_http(http: &Option<PgHttp>) -> Str {
+    let out: Str = h_s("-");
+    match http {
+        Some(h) => {
+            let headers: Str = h_s("");
+            let i: i64 = 0;
+            while i < len(h.headers) {
+                if i > 0 { headers = h2(headers, h_s(";")); };
+                headers = h4(headers, h_esc(h.headers[i].key), h_s("="), h_esc(h.headers[i].value));
+                i = i + 1;
+            }
+            out = h5(h_esc(h.url), h_s(","), pw_int_to_str(h.status), h_s(",["), h2(headers, h_s("]")));
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn h_show_error(e: &PgError) -> Str {
+    let out: Str = h_esc(e.message);
+    out = h3(out, h_s("|"), h_esc(e.problem));
+    out = h3(out, h_s("|"), h_opt_int(e.status));
+    out = h3(out, h_s("|"), h_opt_str(e.code));
+    out = h3(out, h_s("|"), h_opt_int(e.retry_after_ms));
+    out = h3(out, h_s("|"), h_opt_str(e.body));
+    out = h3(out, h_s("|"), h_show_http(&e.http));
+    out = h3(out, h_s("|"), h_opt_str(e.cause));
+    return out;
+}
+
+fn h_show_usage(u: PgUsage) -> Str {
+    let out: Str = h_opt_float(u.context_tokens);
+    out = h3(out, h_s("|"), h_opt_float(u.input_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.output_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.non_cached_input_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.cache_read_input_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.cache_write_input_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.reasoning_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.total_tokens));
+    out = h3(out, h_s("|"), h_opt_float(u.cost_usd));
+    out = h3(out, h_s("|"), h_opt_str(u.cost_source));
+    return out;
+}
+
+fn h_opt_usage(v: Option<PgUsage>) -> Str {
+    match v {
+        Some(u) => { return h_show_usage(u); },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_mask_id(id: Str) -> Str {
+    let n: i64 = pg_len(id);
+    if n > 5 && str_equal(pg_sub(id, 0, 5), h_s("tool_")) {
+        let idx: i64 = -1;
+        let i: i64 = n - 1;
+        while i >= 0 {
+            if pg_byte(id, i) == 95 {
+                idx = i;
+                break;
+            };
+            i = i - 1;
+        }
+        if idx > 5 {
+            let digits: bool = true;
+            let k: i64 = 5;
+            while k < idx {
+                let c: i64 = pg_byte(id, k);
+                if c < 48 || c > 57 { digits = false; };
+                k = k + 1;
+            }
+            if digits {
+                return h3(h_s("tool_T_"), pg_sub(id, idx + 1, n - idx - 1), h_s(""));
+            };
+        };
+    };
+    return id;
+}
+
+fn h_show_native(native: Option<Vec<JsonField>>) -> Str {
+    match native {
+        Some(fields) => {
+            let json: Json = Json::Obj(fields);
+            return h_json_s(&json);
+        },
+        None => { return h_s("-"); },
+    }
+    return h_s("-");
+}
+
+fn h_show_event(event: &PgEvent) -> Str {
+    let kind: Str = event.kind;
+    if str_equal(kind, h_s("finish")) {
+        let out: Str = h3(h_s("finish|"), event.finish_reason, h_s("|-"));
+        out = h3(out, h_s("|"), h_opt_str(event.finish_raw));
+        out = h3(out, h_s("|"), h_opt_usage(pg_event_usage(event)));
+        out = h3(out, h_s("|"), h_show_native(pg_event_native(event)));
+        return out;
+    };
+    if str_equal(kind, h_s("raw")) {
+        let raw: Json = pg_event_raw(event);
+        return h2(h_s("raw|"), h_json_s(&raw));
+    };
+    if str_equal(kind, h_s("tool-call")) {
+        let input: Json = pg_event_input(event);
+        let out: Str = h3(h_s("tool-call|"), h_esc(h_mask_id(event.id)), h_s("|"));
+        out = h3(out, h_esc(event.name), h_s("|-"));
+        out = h3(out, h_s("|"), h_json_s(&input));
+        out = h4(out, h_s("|-"), h_s("|"), h_show_native(pg_event_native(event)));
+        return out;
+    };
+    if str_equal(kind, h_s("text-delta")) || str_equal(kind, h_s("reasoning-delta")) {
+        let out: Str = h4(kind, h_s("|"), h_esc(h_mask_id(event.id)), h_s("|"));
+        out = h3(out, h_opt_str(event.text), h_s("|"));
+        out = h2(out, h_show_native(pg_event_native(event)));
+        return out;
+    };
+    if str_equal(kind, h_s("text-end")) || str_equal(kind, h_s("reasoning-end")) {
+        let out: Str = h4(kind, h_s("|"), h_esc(h_mask_id(event.id)), h_s("|"));
+        out = h3(out, h_opt_str(event.text), h_s("|"));
+        out = h2(out, h_show_native(pg_event_native(event)));
+        return out;
+    };
+    let out: Str = h4(kind, h_s("|"), h_esc(h_mask_id(event.id)), h_s("|"));
+    out = h2(out, h_show_native(pg_event_native(event)));
+    return out;
+}
+
+fn h_show_events(label: Str, events: &Vec<PgEvent>) {
+    h_print(h4(label, h_s(" events "), pw_int_to_str(len(events)), h_s("")));
+    let i: i64 = 0;
+    while i < len(events) {
+        h_print(h4(label, h_s(" ev "), h_show_event(&events[i]), h_s("")));
+        i = i + 1;
+    }
+}
+
+fn h_show_result(label: Str, result: &PgResult) {
+    if result.ok {
+        h_print(h4(label, h_s(" ok "), pw_int_to_str(len(result.events)), h_s("")));
+        let i: i64 = 0;
+        while i < len(result.events) {
+            h_print(h4(label, h_s(" ev "), h_show_event(&result.events[i]), h_s("")));
+            i = i + 1;
+        }
+    } else {
+        h_print(h3(label, h_s(" error "), h_show_error(&result.error)));
+    };
+}
+
+fn h_new_result() -> PgResult {
+    return PgResult {
+        ok: false,
+        events: pg_empty_events(),
+        error: pg_error_make(h_s(""), h_s("")),
+    };
+}
+
+fn h_tool(name: string, description: string, schema: string) -> PwTool {
+    return PwTool {
+        name: h_s(name),
+        description: h_s(description),
+        input_schema: h_j(schema),
+        async_: None,
+        native: None,
+        freeform: None,
+    };
+}
+
+fn h_source(kind: i64) -> PgMediaSource {
+    let source: PgMediaSource = pg_media_source_empty();
+    source.kind = kind;
+    return source;
+}
+
+fn h_asset_bytes(data: Str, media_type: string) -> PgAsset {
+    let source: PgMediaSource = h_source(0);
+    let mt: Str = h_s(media_type);
+    source.data = data;
+    source.declared_media_type = Some(mt);
+    return PgAsset { source: source, media_type: mt };
+}
+
+fn h_asset_base64(data: string, media_type: string) -> PgAsset {
+    let source: PgMediaSource = h_source(1);
+    let mt: Str = h_s(media_type);
+    source.data = h_s(data);
+    source.declared_media_type = Some(mt);
+    return PgAsset { source: source, media_type: mt };
+}
+
+fn h_asset_url(url: string, media_type: string) -> PgAsset {
+    let source: PgMediaSource = h_source(2);
+    let mt: Str = h_s(media_type);
+    source.url = h_s(url);
+    source.declared_media_type = Some(mt);
+    return PgAsset { source: source, media_type: mt };
+}
+
+fn h_asset_ref(provider: string, id: string, media_type: string) -> PgAsset {
+    let source: PgMediaSource = h_source(3);
+    let mt: Str = h_s(media_type);
+    source.provider = h_s(provider);
+    source.id = h_s(id);
+    source.declared_media_type = Some(mt);
+    return PgAsset { source: source, media_type: mt };
+}
+
+fn h_call(id: string, name: string, input: string, signature: Option<Str>) -> PgToolCall {
+    return PgToolCall {
+        id: h_s(id),
+        name: h_s(name),
+        input: h_j(input),
+        signature: signature,
+    };
+}
+
+fn h_push_msg(v: &Vec<PgMessage>, m: PgMessage) {
+    v.push(m);
+}
+
+fn h_push_part(v: &Vec<PgPart>, part: PgPart) {
+    v.push(part);
+}
+
+fn h_push_call(v: &Vec<PgToolCall>, call: PgToolCall) {
+    v.push(call);
+}
+
+fn h_msgs1(a: PgMessage) -> Vec<PgMessage> {
+    let v: Vec<PgMessage> = Vec::new();
+    h_push_msg(&v, a);
+    return v;
+}
+
+fn h_msgs2(a: PgMessage, b: PgMessage) -> Vec<PgMessage> {
+    let v: Vec<PgMessage> = h_msgs1(a);
+    h_push_msg(&v, b);
+    return v;
+}
+
+fn h_msgs3(a: PgMessage, b: PgMessage, c: PgMessage) -> Vec<PgMessage> {
+    let v: Vec<PgMessage> = h_msgs2(a, b);
+    h_push_msg(&v, c);
+    return v;
+}
+
+fn h_parts1(a: PgPart) -> Vec<PgPart> {
+    let v: Vec<PgPart> = Vec::new();
+    h_push_part(&v, a);
+    return v;
+}
+
+fn h_parts2(a: PgPart, b: PgPart) -> Vec<PgPart> {
+    let v: Vec<PgPart> = h_parts1(a);
+    h_push_part(&v, b);
+    return v;
+}
+
+fn h_parts3(a: PgPart, b: PgPart, c: PgPart) -> Vec<PgPart> {
+    let v: Vec<PgPart> = h_parts2(a, b);
+    h_push_part(&v, c);
+    return v;
+}
+
+fn h_calls1(a: PgToolCall) -> Vec<PgToolCall> {
+    let v: Vec<PgToolCall> = Vec::new();
+    h_push_call(&v, a);
+    return v;
+}
+
+fn h_calls2(a: PgToolCall, b: PgToolCall) -> Vec<PgToolCall> {
+    let v: Vec<PgToolCall> = h_calls1(a);
+    h_push_call(&v, b);
+    return v;
+}
+
+fn h_calls3(a: PgToolCall, b: PgToolCall, c: PgToolCall) -> Vec<PgToolCall> {
+    let v: Vec<PgToolCall> = h_calls2(a, b);
+    h_push_call(&v, c);
+    return v;
+}
+
+fn h_no_calls() -> Vec<PgToolCall> {
+    return Vec::new();
+}
+
+fn h_show_body(label: string, request: &PgRequest) {
+    let out: PgJsonOut = pg_body(request);
+    if out.ok {
+        h_print(h3(h_s(label), h_s(" body "), h_json_s(&out.value)));
+    } else {
+        h_print(h3(h_s(label), h_s(" raised "), h_esc(out.raised)));
+    };
+}
+
+fn h_basic_cases() {
+    h_print(h2(h_s("adapter "), pg_adapter()));
+    h_print(h2(h_s("api_name "), pg_api_name()));
+    h_print(h2(h_s("default_base_url "), pg_default_base_url()));
+    h_print(h2(h_s("skip "), pg_skip_thought_signature_validator()));
+    h_print(h2(h_s("min_budget "), pw_int_to_str(pg_min_thinking_budget())));
+    let keys: Vec<Str> = pg_native_keys();
+    h_print(h2(h_s("native_keys "), pg_join_strs(&keys, h_s(","))));
+    let paths: Vec<Str> = Vec::new();
+    paths.push(h_s("gemini-2.5-flash"));
+    paths.push(h_s(""));
+    paths.push(h_s("a/b c"));
+    paths.push(h_s("gemini-3-pro-preview"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        h_print(h4(h_s("path "), h_esc(paths[i]), h_s(" "), h_esc(pg_path(paths[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_model_case(model: string) {
+    let m: Str = h_s(model);
+    let out: Str = h3(h_s("model "), h_esc(m), h_s(" legacy="));
+    out = h3(out, h_bool(pg_routes_legacy_tool_media(m)), h_s(" omits="));
+    out = h2(out, h_bool(pg_omits_function_call_ids(m)));
+    h_print(out);
+}
+
+fn h_model_cases() {
+    h_model_case("gemini-2.5-flash");
+    h_model_case("gemini-2.5");
+    h_model_case("gemini-2-5-pro");
+    h_model_case("GEMINI-2.5-FLASH");
+    h_model_case("x-gemini-2.5");
+    h_model_case("gemini-2.50");
+    h_model_case("gemini-25-flash");
+    h_model_case("gemini-2.5x");
+    h_model_case("gemini-3-flash");
+    h_model_case("gemini-1.5-pro");
+    h_model_case("gemini-2.0-flash");
+    h_model_case("gemini-10-x");
+    h_model_case("gemini-live-2.5-flash");
+    h_model_case("gemini-live-3");
+    h_model_case("gemini-");
+    h_model_case("gemini-x");
+    h_model_case("gemma-3-27b");
+    h_model_case("models/gemini-2.5-flash");
+    h_model_case("gemini-02-flash");
+    h_model_case("gemini-2");
+    h_model_case("gemini-3");
+    h_model_case("other");
+    h_model_case("");
+    h_model_case("gemini-2.5.1");
+    h_model_case("a gemini-2-5 b");
+    h_model_case("gemini-live-");
+    h_model_case("gemini-999999999999999999999-x");
+}
+
+fn h_escape_case(text: string) {
+    let t: Str = h_s(text);
+    let out: Str = h3(h_s("escape "), h_esc(t), h_s(" -> "));
+    out = h3(out, h_esc(pg_escape_system_update_text(t)), h_s(" | "));
+    out = h2(out, h_esc(pg_wrap_system_update(t)));
+    h_print(out);
+}
+
+fn h_fit_case(budget: i64, max_tokens: Option<i64>) {
+    let out: Str = h3(h_s("fit "), pw_int_to_str(budget), h_s(" "));
+    out = h3(out, h_opt_int(max_tokens), h_s(" -> "));
+    out = h2(out, pw_int_to_str(pg_fit_thinking_budget(budget, max_tokens)));
+    h_print(out);
+}
+
+fn h_small_cases() {
+    h_escape_case("");
+    h_escape_case("plain");
+    h_escape_case("a<b>&c");
+    h_escape_case("<<>>&amp;");
+    h_escape_case("line1\nline2 <tag>");
+    h_fit_case(1024, None);
+    h_fit_case(1024, Some(4096));
+    h_fit_case(1024, Some(2048));
+    h_fit_case(1024, Some(2047));
+    h_fit_case(128, Some(100));
+    h_fit_case(512, Some(100));
+    h_fit_case(10000, Some(1000));
+    h_fit_case(0, Some(0));
+    h_fit_case(-5, Some(100));
+    h_fit_case(513, Some(1024));
+    h_fit_case(512, Some(1024));
+    h_fit_case(2048, Some(4097));
+    let tp: Json = pg_text_part(None, h_s("hello"));
+    h_print(h2(h_s("text_part "), h_json_s(&tp)));
+    let tps: Json = pg_text_part(Some(h_s("sig1")), h_s("hello"));
+    h_print(h2(h_s("text_part_sig "), h_json_s(&tps)));
+    let lt: Json = pg_lower_tool(h_tool("search", "Search the web", "{\"type\":\"object\"}"));
+    h_print(h2(h_s("lower_tool "), h_json_s(&lt)));
+}
+
+fn h_tool_config_case(label: string, kind: i64, name: string) {
+    let choice: PgToolChoice = PgToolChoice { kind: kind, name: h_s(name) };
+    let json: Json = pg_lower_tool_config(choice);
+    h_print(h4(h_s("tool_config "), h_s(label), h_s(" "), h_json_s(&json)));
+}
+
+fn h_media_case(label: string, asset: PgAsset) {
+    let out: PgJsonOut = pg_media_part(asset);
+    if out.ok {
+        h_print(h4(h_s("media "), h_s(label), h_s(" "), h_json_s(&out.value)));
+    } else {
+        h_print(h4(h_s("media "), h_s(label), h_s(" raised "), h_esc(out.raised)));
+    };
+}
+
+fn h_all_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        v.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_png_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(137 as u8);
+    v.push(80 as u8);
+    v.push(78 as u8);
+    v.push(71 as u8);
+    v.push(13 as u8);
+    v.push(10 as u8);
+    v.push(26 as u8);
+    v.push(10 as u8);
+    v.push(97 as u8);
+    v.push(98 as u8);
+    v.push(99 as u8);
+    return str_from_vec(v);
+}
+
+fn h_media_cases() {
+    h_tool_config_case("auto", 0, "");
+    h_tool_config_case("none", 1, "");
+    h_tool_config_case("required", 2, "");
+    h_tool_config_case("function", 3, "search");
+    h_tool_config_case("function-empty", 3, "");
+    h_media_case("bytes-png", h_asset_bytes(h_png_bytes(), "image/png"));
+    h_media_case("bytes-all", h_asset_bytes(h_all_bytes(), "application/octet-stream"));
+    h_media_case("bytes-empty", h_asset_bytes(h_s(""), "image/png"));
+    h_media_case("bytes-upper", h_asset_bytes(h_s("xy"), "IMAGE/PNG"));
+    h_media_case("base64", h_asset_base64("aGVsbG8=", "image/jpeg"));
+    h_media_case("base64-upper", h_asset_base64("aGVsbG8=", "Image/JPEG"));
+    h_media_case("url-video-http", h_asset_url("http://x.test/v.mp4", "video/mp4"));
+    h_media_case("url-video-https-upper", h_asset_url("HTTPS://x.test/v.mp4", "video/mp4"));
+    h_media_case("url-video-gs", h_asset_url("gs://bucket/v.mp4", "video/mp4"));
+    h_media_case("url-video-ftp", h_asset_url("ftp://x.test/v.mp4", "video/mp4"));
+    h_media_case("url-image", h_asset_url("https://x.test/i.png", "image/png"));
+    h_media_case("url-video-upper-type", h_asset_url("https://x.test/v.mp4", "VIDEO/MP4"));
+    h_media_case("ref-google", h_asset_ref("google", "files/abc", "video/mp4"));
+    h_media_case("ref-google-image", h_asset_ref("google", "files/abc", "image/png"));
+    h_media_case("ref-other", h_asset_ref("openai", "file-1", "image/png"));
+    let cp: PgJsonOut = pg_lower_content_part(pg_part_text(h_s("hi <there>")));
+    h_print(h2(h_s("content_part_text "), h_json_s(&cp.value)));
+    let cpm: PgJsonOut = pg_lower_content_part(
+        pg_part_media(h_asset_base64("AA==", "image/png"), None, None));
+    h_print(h2(h_s("content_part_media "), h_json_s(&cpm.value)));
+}
+
+fn h_body_simple(label: string, model: string, messages: Vec<PgMessage>) {
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s(model), messages);
+    h_show_body(label, &r);
+}
+
+fn h_body_cases_a() {
+    h_body_simple("b-empty", "gemini-3-flash", Vec::new());
+    h_body_simple("b-user", "gemini-3-flash", h_msgs1(pg_msg_user(h_s("hello"))));
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    let system: Vec<Str> = Vec::new();
+    system.push(h_s("You are helpful."));
+    system.push(h_s("Be terse."));
+    r.system = system;
+    h_show_body("b-system-user", &r);
+    h_body_simple("b-sysupdate-first", "gemini-3-flash",
+        h_msgs2(pg_msg_system(h_s("mode <on> & ready")), pg_msg_user(h_s("hi"))));
+    h_body_simple("b-sysupdate-merge", "gemini-3-flash",
+        h_msgs3(pg_msg_user(h_s("hi")), pg_msg_system(h_s("update")), pg_msg_user(h_s("again"))));
+    h_body_simple("b-sysupdate-after-tool", "gemini-3-flash",
+        h_msgs2(
+            pg_msg_tool_result(h_s("c1"), h_s("search"), h_s("found")),
+            pg_msg_system(h_s("update"))));
+}
+
+fn h_assistant(text: string, calls: Vec<PgToolCall>) -> PgMessage {
+    return pg_msg_assistant(h_s(text), None, None, None, calls);
+}
+
+fn h_body_cases_b() {
+    h_body_simple("b-assistant-plain", "gemini-3-flash",
+        h_msgs2(pg_msg_user(h_s("hi")), h_assistant("hello", h_no_calls())));
+    h_body_simple("b-assistant-empty", "gemini-3-flash",
+        h_msgs1(h_assistant("", h_no_calls())));
+    h_body_simple("b-assistant-reasoning", "gemini-3-flash",
+        h_msgs1(pg_msg_assistant(h_s("answer"), Some(h_s("tsig")),
+            Some(h_s("thinking")), Some(h_s("rsig")), h_no_calls())));
+    h_body_simple("b-assistant-reasoning-only", "gemini-3-flash",
+        h_msgs1(pg_msg_assistant(h_s(""), None, Some(h_s("thinking")), None, h_no_calls())));
+    h_body_simple("b-calls-unsigned", "gemini-3-flash",
+        h_msgs1(h_assistant("", h_calls2(
+            h_call("c1", "search", "{\"q\":\"x\"}", None),
+            h_call("c2", "fetch", "{}", None)))));
+    h_body_simple("b-calls-signed-first", "gemini-3-flash",
+        h_msgs1(h_assistant("", h_calls3(
+            h_call("c1", "search", "{}", Some(h_s("sig1"))),
+            h_call("c2", "fetch", "{}", None),
+            h_call("c3", "fetch", "{}", None)))));
+    h_body_simple("b-calls-signed-second", "gemini-3-flash",
+        h_msgs1(h_assistant("", h_calls3(
+            h_call("c1", "search", "{}", None),
+            h_call("c2", "fetch", "{}", Some(h_s("sig2"))),
+            h_call("c3", "fetch", "{}", None)))));
+    h_body_simple("b-calls-omit-ids", "gemini-2.5-flash",
+        h_msgs1(h_assistant("", h_calls1(h_call("c1", "search", "{}", None)))));
+}
+
+fn h_body_cases_c() {
+    let merge_msgs: Vec<PgMessage> = Vec::new();
+    h_push_msg(&merge_msgs, pg_msg_tool_result(h_s("c1"), h_s("search"), h_s("one")));
+    h_push_msg(&merge_msgs, pg_msg_tool_result(h_s("c2"), h_s("fetch"), h_s("two")));
+    h_push_msg(&merge_msgs, pg_msg_user(h_s("next")));
+    h_push_msg(&merge_msgs, pg_msg_tool_result(h_s("c3"), h_s("fetch"), h_s("three")));
+    h_body_simple("b-tool-results-merge", "gemini-3-flash", merge_msgs);
+    h_body_simple("b-user-content", "gemini-3-flash",
+        h_msgs1(pg_msg_user_content(h_parts3(
+            pg_part_text(h_s("look")),
+            pg_part_media(h_asset_base64("AA==", "image/png"), None, None),
+            pg_part_media(h_asset_url("https://x.test/v.mp4", "video/mp4"), None, None)))));
+    h_body_simple("b-assistant-content", "gemini-3-flash",
+        h_msgs1(pg_msg_assistant_content(h_parts2(
+            pg_part_text(h_s("generated")),
+            pg_part_media(h_asset_bytes(h_s("zz"), "image/png"), None, None)))));
+    h_body_simple("b-tool-content-nested", "gemini-3-flash",
+        h_msgs1(pg_msg_tool_result_content(h_s("c1"), h_s("shot"), h_parts3(
+            pg_part_text(h_s("done")),
+            pg_part_media(h_asset_base64("AA==", "image/png"), None, None),
+            pg_part_text(h_s("note"))))));
+}
+
+fn h_body_cases_d() {
+    h_body_simple("b-tool-content-legacy", "gemini-2.5-flash",
+        h_msgs2(
+            pg_msg_tool_result_content(h_s("c1"), h_s("shot"), h_parts2(
+                pg_part_text(h_s("done")),
+                pg_part_media(h_asset_base64("AA==", "image/png"), None, None))),
+            pg_msg_user(h_s("after"))));
+    h_body_simple("b-tool-content-filedata", "gemini-3-flash",
+        h_msgs3(
+            pg_msg_tool_result_content(h_s("c1"), h_s("clip"), h_parts2(
+                pg_part_media(h_asset_url("https://x.test/v.mp4", "video/mp4"), None, None),
+                pg_part_media(h_asset_base64("AA==", "image/png"), None, None))),
+            pg_msg_tool_result(h_s("c2"), h_s("fetch"), h_s("two")),
+            h_assistant("ok", h_no_calls())));
+    h_body_simple("b-tool-content-pending-order", "gemini-2.5-flash",
+        h_msgs2(
+            pg_msg_tool_result_content(h_s("c1"), h_s("a"),
+                h_parts1(pg_part_media(h_asset_base64("QQ==", "image/png"), None, None))),
+            pg_msg_tool_result_content(h_s("c2"), h_s("b"),
+                h_parts1(pg_part_media(h_asset_base64("Qg==", "image/png"), None, None)))));
+    h_body_simple("b-tool-content-raised", "gemini-3-flash",
+        h_msgs1(pg_msg_tool_result_content(h_s("c1"), h_s("a"),
+            h_parts1(pg_part_media(h_asset_url("https://x.test/i.png", "image/png"), None, None)))));
+}
+
+fn h_push_tool(tools: &Vec<PwTool>, tool: PwTool) {
+    tools.push(tool);
+}
+
+fn h_setup_tools_a(r: &PgRequest) {
+    h_push_tool(&r.tools, h_tool("search", "Search", "{\"type\":\"object\",\"properties\":{}}"));
+}
+
+fn h_setup_tools_b(r: &PgRequest) {
+    h_push_tool(&r.tools, h_tool("fetch", "Fetch", "{\"type\":\"object\"}"));
+    r.tool_choice = Some(PgToolChoice { kind: 3, name: h_s("search") });
+}
+
+fn h_setup_tools(r: &PgRequest) {
+    h_setup_tools_a(r);
+    h_setup_tools_b(r);
+}
+
+fn h_body_tools_case() {
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    h_setup_tools(&r);
+    h_show_body("b-tools", &r);
+}
+
+fn h_body_tools_case2() {
+    let r2: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r2, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    h_push_tool(&r2.tools, h_tool("search", "Search", "{}"));
+    h_show_body("b-tools-no-choice", &r2);
+}
+
+fn h_body_tools_case3() {
+    let r3: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r3, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    r3.tool_choice = Some(PgToolChoice { kind: 2, name: h_s("") });
+    h_show_body("b-choice-no-tools", &r3);
+}
+
+fn h_body_generation_case() {
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    r.max_tokens = Some(1024);
+    r.temperature = Some(f64_to_bits(0.7));
+    r.top_p = Some(f64_to_bits(0.95));
+    r.top_k = Some(40);
+    r.frequency_penalty = Some(f64_to_bits(0.1));
+    r.presence_penalty = Some(f64_to_bits(-0.2));
+    r.seed = Some(42);
+    let stop: Vec<Str> = Vec::new();
+    stop.push(h_s("END"));
+    stop.push(h_s("STOP"));
+    r.stop = Some(stop);
+    h_show_body("b-generation", &r);
+}
+
+fn h_body_generation_case2() {
+    let r2: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r2, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    let stop2: Vec<Str> = Vec::new();
+    r2.stop = Some(stop2);
+    h_show_body("b-generation-empty-stop", &r2);
+}
+
+fn h_body_thinking_case() {
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    r.max_tokens = Some(1000);
+    let options: PgOptions = pg_default_options();
+    options.thinking_config = Some(PgThinkingConfig {
+        thinking_budget: Some(8192),
+        include_thoughts: None,
+        thinking_level: Some(h_s("high")),
+    });
+    r.options = options;
+    h_show_body("b-thinking", &r);
+}
+
+fn h_body_thinking_case2() {
+    let r2: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r2, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    let options2: PgOptions = pg_default_options();
+    options2.thinking_config = Some(PgThinkingConfig {
+        thinking_budget: None,
+        include_thoughts: Some(false),
+        thinking_level: None,
+    });
+    r2.options = options2;
+    h_show_body("b-thinking-no-budget", &r2);
+}
+
+fn h_setup_options(r: &PgRequest) {
+    let labels: Vec<PgPair> = Vec::new();
+    labels.push(PgPair { key: h_s("team"), value: h_s("core") });
+    labels.push(PgPair { key: h_s("env"), value: h_s("test") });
+    let options: PgOptions = PgOptions {
+        cached_content: Some(h_s("cachedContents/abc")),
+        safety_settings: Some(h_j("[{\"category\":\"HARM\",\"threshold\":\"BLOCK\"}]")),
+        service_tier: Some(h_s("flex")),
+        thinking_config: None,
+        labels: labels,
+        continuation_token: Some(h_s("tok-1")),
+    };
+    r.options = options;
+}
+
+fn h_body_options_case() {
+    let r: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    h_setup_options(&r);
+    h_show_body("b-options-full", &r);
+}
+
+fn h_body_options_case2() {
+    let r2: PgRequest = PgRequest {
+        provider: str_empty(),
+        model: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pg_default_options(),
+    };
+    pg_default_request_into(&r2, h_s("google"), h_s("gemini-3-flash"),
+        h_msgs1(pg_msg_user(h_s("hi"))));
+    let labels2: Vec<PgPair> = Vec::new();
+    labels2.push(PgPair { key: h_s("a"), value: h_s("1") });
+    labels2.push(PgPair { key: h_s("a"), value: h_s("2") });
+    let options2: PgOptions = pg_default_options();
+    options2.labels = labels2;
+    r2.options = options2;
+    h_show_body("b-labels-dup", &r2);
+}
+
+fn h_error_case(label: string, json: string) {
+    let e: PgError = pg_error_of_event(None, h_j(json));
+    h_print(h3(h_s(label), h_s(" "), h_show_error(&e)));
+}
+
+fn h_error_cases() {
+    h_error_case("e-basic", "{\"error\":{\"code\":400,\"message\":\"API key not valid\",\"status\":\"INVALID_ARGUMENT\"}}");
+    h_error_case("e-rate", "{\"error\":{\"code\":429,\"message\":\"Quota exceeded for quota metric\",\"status\":\"RESOURCE_EXHAUSTED\"}}");
+    h_error_case("e-auth", "{\"error\":{\"code\":403,\"message\":\"Permission denied\",\"status\":\"PERMISSION_DENIED\"}}");
+    h_error_case("e-server", "{\"error\":{\"code\":500,\"message\":\"Internal error encountered\",\"status\":\"INTERNAL\"}}");
+    h_error_case("e-no-message", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}");
+    h_error_case("e-empty-message", "{\"error\":{\"code\":400,\"message\":\"\",\"status\":\"INVALID_ARGUMENT\"}}");
+    h_error_case("e-no-error", "{\"candidates\":[]}");
+    h_error_case("e-error-string", "{\"error\":\"boom\"}");
+    h_error_case("e-error-null", "{\"error\":null}");
+    h_error_case("e-code-float", "{\"error\":{\"code\":429.9,\"message\":\"slow down\",\"status\":\"RESOURCE_EXHAUSTED\"}}");
+    h_error_case("e-code-string", "{\"error\":{\"code\":\"429\",\"message\":\"slow down\"}}");
+    let e: PgError = pg_error_of_event(Some(h_s("RAW-BODY")),
+        h_j("{\"error\":{\"code\":503,\"message\":\"unavailable\"}}"));
+    h_print(h2(h_s("e-raw "), h_show_error(&e)));
+}
+
+fn h_classify_case(label: string, message: string, status: Option<i64>, code: Option<Str>, raw_body: Option<Str>, url: Option<Str>, headers: Option<Vec<PgPair>>, retry: Option<i64>, cause: Option<Str>) {
+    let e: PgError = pg_classify(h_s(message), status, code, raw_body, url, headers, retry, cause);
+    h_print(h3(h_s(label), h_s(" "), h_show_error(&e)));
+}
+
+fn h_classify_cases() {
+    h_classify_case("c-plain", "something broke", None, None, None, None, None, None, None);
+    h_classify_case("c-429", "rate limit exceeded", Some(429), None, None, None, None, Some(1500), None);
+    h_classify_case("c-401", "unauthorized", Some(401), Some(h_s("auth_code")), None, None, None, None, None);
+    h_classify_case("c-raw-code", "failure", Some(400), Some(h_s("fallback")),
+        Some(h_s("{\"error\":{\"code\":\"context_length_exceeded\"}}")), None, None, None, None);
+    let headers: Vec<PgPair> = Vec::new();
+    headers.push(PgPair { key: h_s("X-Should-Retry"), value: h_s("true") });
+    headers.push(PgPair { key: h_s("Content-Type"), value: h_s("application/json") });
+    h_classify_case("c-http", "failure", Some(503), None, Some(h_s("body text")),
+        Some(h_s("https://x.test/v1")), Some(headers), Some(2000), Some(h_s("cause-x")));
+    let headers2: Vec<PgPair> = Vec::new();
+    headers2.push(PgPair { key: h_s("a"), value: h_s("b") });
+    h_classify_case("c-headers-no-status", "failure", None, None, None,
+        Some(h_s("https://x.test")), Some(headers2), None, None);
+    h_classify_case("c-quota-text", "You exceeded your current quota", Some(429), None, None, None, None, Some(60000), None);
+    h_classify_case("c-content", "content policy violation", Some(400), None, None, None, None, None, None);
+    h_classify_case("c-overflow", "maximum context length exceeded", None, None, None, None, None, None, None);
+    h_classify_case("c-thinking-sig", "thinking signature is invalid", Some(400), None, None, None, None, None, None);
+}
+
+fn h_finish_case(reason: Option<Str>) {
+    let out: Str = h3(h_s("finish "), h_opt_str(reason), h_s(" tools="));
+    out = h3(out, pg_map_finish_reason(reason, true), h_s(" plain="));
+    out = h3(out, pg_map_finish_reason(reason, false), h_s(" filtered="));
+    out = h3(out, h_bool(pg_content_filtered(reason)), h_s(" terminal="));
+    out = h2(out, h_opt_str(pg_terminal_finish_reason(reason)));
+    h_print(out);
+}
+
+fn h_finish_cases() {
+    let filter_reasons: Vec<Str> = pg_content_filter_reasons();
+    h_print(h2(h_s("filter_reasons "), pg_join_strs(&filter_reasons, h_s(","))));
+    let recoverable: Vec<Str> = pg_recoverable_finish_reasons();
+    h_print(h2(h_s("recoverable "), pg_join_strs(&recoverable, h_s(","))));
+    let error_reasons: Vec<Str> = pg_error_finish_reasons();
+    h_print(h2(h_s("error_reasons "), pg_join_strs(&error_reasons, h_s(","))));
+    h_finish_case(None);
+    h_finish_case(Some(h_s("STOP")));
+    h_finish_case(Some(h_s("MAX_TOKENS")));
+    h_finish_case(Some(h_s("SAFETY")));
+    h_finish_case(Some(h_s("RECITATION")));
+    h_finish_case(Some(h_s("IMAGE_SAFETY")));
+    h_finish_case(Some(h_s("BLOCKLIST")));
+    h_finish_case(Some(h_s("PROHIBITED_CONTENT")));
+    h_finish_case(Some(h_s("SPII")));
+    h_finish_case(Some(h_s("MODEL_ARMOR")));
+    h_finish_case(Some(h_s("IMAGE_PROHIBITED_CONTENT")));
+    h_finish_case(Some(h_s("IMAGE_RECITATION")));
+    h_finish_case(Some(h_s("LANGUAGE")));
+    h_finish_case(Some(h_s("MALFORMED_RESPONSE")));
+    h_finish_case(Some(h_s("MALFORMED_FUNCTION_CALL")));
+    h_finish_case(Some(h_s("UNEXPECTED_TOOL_CALL")));
+    h_finish_case(Some(h_s("NO_IMAGE")));
+    h_finish_case(Some(h_s("TOO_MANY_TOOL_CALLS")));
+    h_finish_case(Some(h_s("MISSING_THOUGHT_SIGNATURE")));
+    h_finish_case(Some(h_s("FINISH_REASON_UNSPECIFIED")));
+    h_finish_case(Some(h_s("OTHER")));
+    h_finish_case(Some(h_s("")));
+}
+
+fn h_usage_case(label: string, json: Option<Str>) {
+    let usage_json: Option<Json> = None;
+    match json {
+        Some(text) => {
+            match pg_stream_json_parse_opt(text) {
+                Some(value) => { usage_json = Some(value); },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    h_print(h3(h_s(label), h_s(" "), h_opt_usage(pg_map_usage(usage_json))));
+}
+
+fn h_usage_cases() {
+    h_usage_case("u-none", None);
+    h_usage_case("u-null", Some(h_s("null")));
+    h_usage_case("u-empty", Some(h_s("{}")));
+    h_usage_case("u-basic", Some(h_s("{\"promptTokenCount\":100,\"candidatesTokenCount\":50,\"totalTokenCount\":150}")));
+    h_usage_case("u-cached-thoughts", Some(h_s("{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"toolUsePromptTokenCount\":10,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":20}")));
+    h_usage_case("u-cached-over", Some(h_s("{\"promptTokenCount\":10,\"cachedContentTokenCount\":30}")));
+    h_usage_case("u-no-total", Some(h_s("{\"promptTokenCount\":10,\"candidatesTokenCount\":5}")));
+    h_usage_case("u-thoughts-only", Some(h_s("{\"thoughtsTokenCount\":7}")));
+    h_usage_case("u-cost", Some(h_s("{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"cost\":0.25}")));
+    h_usage_case("u-cost-negative", Some(h_s("{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"cost\":-1}")));
+    h_usage_case("u-cost-string", Some(h_s("{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"cost\":\"1\"}")));
+    h_usage_case("u-floats", Some(h_s("{\"promptTokenCount\":10.5,\"candidatesTokenCount\":2.25,\"totalTokenCount\":12.75}")));
+    h_usage_case("u-nonobject", Some(h_s("[1,2]")));
+    h_usage_case("u-string", Some(h_s("\"usage\"")));
+}
+
+fn h_continued_case(label: string, jsons: Vec<Str>) {
+    let usages: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(jsons) {
+        match pg_stream_json_parse_opt(jsons[i]) {
+            Some(value) => { usages.push(value); },
+            None => { },
+        }
+        i = i + 1;
+    }
+    h_print(h3(h_s(label), h_s(" "), h_opt_usage(pg_map_continued_usage(&usages))));
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    return v;
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    return v;
+}
+
+fn h_continued_cases() {
+    let empty: Vec<Str> = Vec::new();
+    h_continued_case("uc-empty", empty);
+    h_continued_case("uc-one",
+        h_strs1("{\"promptTokenCount\":100,\"candidatesTokenCount\":50,\"totalTokenCount\":999}"));
+    h_continued_case("uc-two", h_strs2(
+        "{\"promptTokenCount\":100,\"cachedContentTokenCount\":10,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":5,\"cost\":0.1}",
+        "{\"promptTokenCount\":200,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":2,\"cost\":0.2}"));
+    h_continued_case("uc-empty-first", h_strs2(
+        "{}", "{\"promptTokenCount\":5,\"candidatesTokenCount\":3}"));
+    let sums0: Vec<Option<u64>> = Vec::new();
+    h_print(h2(h_s("sum 0 "), h_opt_float(pg_sum_tokens(&sums0))));
+    let sums1: Vec<Option<u64>> = Vec::new();
+    let none_bits: Option<u64> = None;
+    sums1.push(none_bits);
+    h_print(h2(h_s("sum 1 "), h_opt_float(pg_sum_tokens(&sums1))));
+    let sums2: Vec<Option<u64>> = Vec::new();
+    sums2.push(Some(f64_to_bits(1.5)));
+    h_print(h2(h_s("sum 2 "), h_opt_float(pg_sum_tokens(&sums2))));
+    let sums3: Vec<Option<u64>> = Vec::new();
+    sums3.push(Some(f64_to_bits(1.5)));
+    sums3.push(none_bits);
+    sums3.push(Some(f64_to_bits(2.25)));
+    h_print(h2(h_s("sum 3 "), h_opt_float(pg_sum_tokens(&sums3))));
+    let sums4: Vec<Option<u64>> = Vec::new();
+    sums4.push(Some(f64_to_bits(0.0)));
+    h_print(h2(h_s("sum 4 "), h_opt_float(pg_sum_tokens(&sums4))));
+    let sums5: Vec<Option<u64>> = Vec::new();
+    sums5.push(none_bits);
+    sums5.push(none_bits);
+    h_print(h2(h_s("sum 5 "), h_opt_float(pg_sum_tokens(&sums5))));
+}
+
+fn h_ctrl_string() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let prefix: Str = h_s("ctrl");
+    let i: i64 = 0;
+    while i < pg_len(prefix) {
+        v.push(pg_byte(prefix, i) as u8);
+        i = i + 1;
+    }
+    v.push(1 as u8);
+    v.push(8 as u8);
+    v.push(12 as u8);
+    v.push(10 as u8);
+    v.push(13 as u8);
+    v.push(9 as u8);
+    v.push(31 as u8);
+    return str_from_vec(v);
+}
+
+fn h_utf8_string() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let prefix: Str = h_s("utf8 ");
+    let i: i64 = 0;
+    while i < pg_len(prefix) {
+        v.push(pg_byte(prefix, i) as u8);
+        i = i + 1;
+    }
+    v.push(195 as u8);
+    v.push(169 as u8);
+    v.push(228 as u8);
+    v.push(184 as u8);
+    v.push(173 as u8);
+    return str_from_vec(v);
+}
+
+fn h_json_case(index: i64, value: Json) {
+    h_print(h4(h_s("json "), pw_int_to_str(index), h_s(" "), h_json_s(&value)));
+}
+
+fn h_json_cases() {
+    h_json_case(0, Json::Null);
+    h_json_case(1, Json::Bool(true));
+    h_json_case(2, Json::Bool(false));
+    h_json_case(3, Json::Int(0));
+    h_json_case(4, Json::Int(-4611686018427387904));
+    h_json_case(5, json_float(1.0));
+    h_json_case(6, json_float(-0.0));
+    h_json_case(7, json_float(0.5));
+    h_json_case(8, json_float(1e20));
+    h_json_case(9, json_float(1.0 / 0.0));
+    h_json_case(10, json_float(-1.0 / 0.0));
+    h_json_case(11, json_float(0.0 / 0.0));
+    h_json_case(12, json_float(123456789.0));
+    h_json_case(13, json_float(1e15));
+    h_json_case(14, json_float(0.1));
+    h_json_case(15, json_float(2.5e-7));
+    h_json_case(16, json_float(9007199254740992.0));
+    h_json_case(17, json_float(123.456));
+    h_json_case(18, Json::Text(h_s("plain")));
+    h_json_case(19, Json::Text(h_s("quote\" back\\ slash/")));
+    h_json_case(20, Json::Text(h_ctrl_string()));
+    h_json_case(21, Json::Text(h_utf8_string()));
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Int(1));
+    arr.push(Json::Text(h_s("x")));
+    arr.push(Json::Null);
+    h_json_case(22, Json::Arr(arr));
+    let fields: Vec<JsonField> = Vec::new();
+    pg_push_field(&fields, h_s("a"), Json::Int(1));
+    let empty_arr: Vec<Json> = Vec::new();
+    pg_push_field(&fields, h_s("b"), Json::Arr(empty_arr));
+    h_json_case(23, Json::Obj(fields));
+    let empty_fields: Vec<JsonField> = Vec::new();
+    h_json_case(24, Json::Obj(empty_fields));
+    let empty_items: Vec<Json> = Vec::new();
+    h_json_case(25, Json::Arr(empty_items));
+}
+
+fn h_parse_case(payload: string) {
+    let p: Str = h_s(payload);
+    let out: Str = h3(h_s("parse "), h_esc(p), h_s(" -> "));
+    match pg_stream_json_parse_opt(p) {
+        Some(value) => { out = h2(out, h_json_s(&value)); },
+        None => { out = h2(out, h_s("none")); },
+    }
+    h_print(out);
+}
+
+fn h_parse_cases() {
+    h_parse_case("{}");
+    h_parse_case("[]");
+    h_parse_case("null");
+    h_parse_case("true");
+    h_parse_case("false");
+    h_parse_case("123");
+    h_parse_case("-0");
+    h_parse_case("1.50");
+    h_parse_case("1e3");
+    h_parse_case("1E+3");
+    h_parse_case("1.e5");
+    h_parse_case("-.5");
+    h_parse_case("1e999");
+    h_parse_case("4611686018427387903");
+    h_parse_case("4611686018427387904");
+    h_parse_case("\"text\"");
+    h_parse_case("\"a\\nb\\u0041\"");
+    h_parse_case("\"\\ud83d\\ude00\"");
+    h_parse_case("\"\\ud83dx\"");
+    h_parse_case("\"\\ude00\"");
+    h_parse_case("\"\\u00e9\"");
+    h_parse_case("\"\\u004\"");
+    h_parse_case("\"bad\\q\"");
+    h_parse_case("{\"a\":1,\"a\":2}");
+    h_parse_case("{\"a\":[1,2,]}");
+    h_parse_case("[1 2]");
+    h_parse_case("{\"a\" 1}");
+    h_parse_case("{a:1}");
+    h_parse_case("tru");
+    h_parse_case("truex");
+    h_parse_case("01");
+    h_parse_case("1_0");
+    h_parse_case("0x10");
+    h_parse_case("  { \"a\" : 1 }  ");
+    h_parse_case("");
+    h_parse_case("   ");
+    h_parse_case("\"unterminated");
+    h_parse_case("[[]]");
+    h_parse_case("{\"\":null}");
+    h_parse_case("1+2");
+    h_parse_case("-");
+    h_parse_case("+1");
+    h_parse_case(".5");
+    h_parse_case("\"\\ud83d\\u0041\"");
+    h_parse_case("\"\\ud83d\\ude0\"");
+}
+
+fn h_parser_state(label: Str, parser: &PgParser) {
+    let out: Str = h3(label, h_s(" state finished="), h_bool(parser.finished));
+    out = h3(out, h_s(" tools="), h_bool(parser.has_tool_calls));
+    out = h3(out, h_s(" finish="), h_opt_str(parser.finish_reason));
+    out = h3(out, h_s(" next_r="), pw_int_to_str(parser.next_reasoning_id));
+    out = h3(out, h_s(" next_t="), pw_int_to_str(parser.next_text_id));
+    out = h3(out, h_s(" gen="), pw_int_to_str(parser.generated_ids));
+    h_print(out);
+}
+
+fn h_step_case(label: string, metadata_key: Option<Str>, route: Option<Str>, include_raw: bool, payloads: Vec<Str>) {
+    let label_str: Str = h_s(label);
+    let parser: PgParser = pg_create_parser(metadata_key, route, include_raw, 1700000000000000);
+    let i: i64 = 0;
+    while i < len(payloads) {
+        let result: PgResult = h_new_result();
+        pg_step(&parser, payloads[i], &result);
+        h_show_result(h4(label_str, h_s(" step"), pw_int_to_str(i), h_s("")), &result);
+        i = i + 1;
+    }
+    let finish: Vec<PgEvent> = pg_finish_events(&parser);
+    h_show_events(h2(label_str, h_s(" finish")), &finish);
+    h_parser_state(label_str, &parser);
+}
+
+fn h_strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    v.push(h_s(c));
+    return v;
+}
+
+fn h_strs4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    v.push(h_s(c));
+    v.push(h_s(d));
+    return v;
+}
+
+fn h_parser_cases_a() {
+    h_step_case("p-text", None, None, false, h_strs2(
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hel\"}]}}]}",
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}"));
+    h_step_case("p-reasoning-text", None, None, false, h_strs2(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true,\"thoughtSignature\":\"rs1\"},{\"text\":\"more\",\"thought\":true}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\",\"thoughtSignature\":\"ts1\"}]},\"finishReason\":\"STOP\"}]}"));
+    h_step_case("p-text-then-reasoning", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"},{\"text\":\"t\",\"thought\":true},{\"text\":\"b\"}]}}]}"));
+    h_step_case("p-tool-calls", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"checking\"},{\"functionCall\":{\"id\":\"c1\",\"name\":\"search\",\"args\":{\"q\":\"x\"}},\"thoughtSignature\":\"sig1\"},{\"functionCall\":{\"name\":\"fetch\"}},{\"functionCall\":{\"id\":\"c1\",\"name\":\"search\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}"));
+    h_step_case("p-tool-empty-name", None, None, false, h_strs2(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"},{\"functionCall\":{\"args\":{}}}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"again\"}]},\"finishReason\":\"STOP\"}]}"));
+    h_step_case("p-inline", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AA==\"}},{\"text\":\"done\"}]}}]}"));
+    h_step_case("p-unknown-parts", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"executableCode\":{\"code\":\"x\"}},{\"functionResponse\":{\"name\":\"f\"}},{\"text\":\"\"},{\"thought\":true},{\"text\":\"real\"}]}}]}"));
+}
+
+fn h_parser_cases_b() {
+    h_step_case("p-no-candidate", None, None, false, h_strs4(
+        "{}", "{\"candidates\":[]}", "{\"candidates\":\"nope\"}",
+        "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}"));
+    h_step_case("p-role", None, None, false, h_strs2(
+        "{\"candidates\":[{\"content\":{\"role\":\"user\",\"parts\":[{\"text\":\"u\"}]}}]}",
+        "{\"candidates\":[{\"content\":{\"role\":\"system\",\"parts\":[{\"text\":\"s\"}]}}]}"));
+    h_step_case("p-error-object", None, None, false, h_strs1(
+        "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}"));
+    h_step_case("p-error-string", None, None, false, h_strs1("{\"error\":\"boom\"}"));
+    h_step_case("p-error-null", None, None, false, h_strs1("{\"error\":null}"));
+    h_step_case("p-error-number", None, None, false, h_strs1("{\"error\":42}"));
+    h_step_case("p-invalid-json", None, None, false, h_strs2("not json", "{\"candidates\":[}"));
+    h_step_case("p-finish-error-recoverable", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}"));
+    h_step_case("p-finish-error-hard", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"MISSING_THOUGHT_SIGNATURE\"}]}"));
+    h_step_case("p-finish-safety", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"SAFETY\"}]}"));
+}
+
+fn h_parser_cases_c() {
+    h_step_case("p-prompt-feedback", None, None, false, h_strs1(
+        "{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"safetyRatings\":[]}}"));
+    h_step_case("p-prompt-feedback-then-stop", None, None, false, h_strs2(
+        "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}"));
+    h_step_case("p-feedback-null-keeps", None, None, false, h_strs2(
+        "{\"promptFeedback\":{\"blockReason\":\"BLOCKLIST\"}}",
+        "{\"promptFeedback\":null,\"usageMetadata\":null}"));
+    h_step_case("p-usage-only", None, None, false, h_strs1(
+        "{\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1}}"));
+    h_step_case("p-unspecified", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}"));
+    h_step_case("p-include-raw", None, None, true, h_strs2(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}",
+        "not-json-frame"));
+    h_step_case("p-custom-keys", Some(h_s("vertex")), Some(h_s("vertex/generate")), false, h_strs2(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\",\"thoughtSignature\":\"s1\"}]},\"finishReason\":\"STOP\"}]}",
+        "garbage"));
+    h_step_case("p-dup-keys", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\",\"text\":\"second\"}]}}],\"candidates\":[]}"));
+    h_step_case("p-numbers", None, None, true, h_strs1(
+        "{\"x\":1.e5,\"y\":1e999,\"z\":-0,\"w\":4611686018427387904,\"v\":1.50}"));
+    h_step_case("p-unicode", None, None, false, h_strs1(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\\ud83d\\ude00\\u00e9\"}]}}]}"));
+}
+
+fn h_parser_cases_d() {
+    let parser: PgParser = pg_create_parser(None, None, false, 1700000000000000);
+    let result: PgResult = h_new_result();
+    pg_step(&parser, h_s("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10,\"cost\":0.1}}"), &result);
+    h_show_result(h_s("p-continued step0"), &result);
+    let next_events: Vec<PgEvent> = pg_next_request(&parser);
+    h_show_events(h_s("p-continued next"), &next_events);
+    let result2: PgResult = h_new_result();
+    pg_step(&parser, h_s("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":150,\"candidatesTokenCount\":5,\"cost\":0.2}}"), &result2);
+    h_show_result(h_s("p-continued step1"), &result2);
+    let finish: Vec<PgEvent> = pg_finish_events(&parser);
+    h_show_events(h_s("p-continued finish"), &finish);
+    h_parser_state(h_s("p-continued"), &parser);
+    let parser2: PgParser = pg_create_parser(None, None, false, 1700000000000000);
+    let finish1: Vec<PgEvent> = pg_finish_events(&parser2);
+    h_show_events(h_s("p-empty finish1"), &finish1);
+    let result3: PgResult = h_new_result();
+    pg_step(&parser2, h_s("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]}}]}"), &result3);
+    h_show_result(h_s("p-empty step"), &result3);
+    let finish2: Vec<PgEvent> = pg_finish_events(&parser2);
+    h_show_events(h_s("p-empty finish2"), &finish2);
+    let finish3: Vec<PgEvent> = pg_finish_events(&parser2);
+    h_show_events(h_s("p-empty finish3"), &finish3);
+}
+
+fn h_sse_case(label: string, body: Str) {
+    let framed: PgSseOut = pg_stream_parse_all(body);
+    let payloads: Vec<Str> = Vec::new();
+    if framed.ok {
+        let i: i64 = 0;
+        while i < len(framed.payloads) {
+            payloads.push(h_esc(framed.payloads[i]));
+            i = i + 1;
+        }
+    } else {
+        payloads.push(h2(h_s("RAISED:"), h_esc(framed.raised)));
+    };
+    h_print(h3(h_s(label), h_s(" payloads "), pg_join_strs(&payloads, h_s(" ;; "))));
+}
+
+fn h_bom_body() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(187 as u8);
+    v.push(191 as u8);
+    let rest: Str = h_s("data: x\n\n");
+    let i: i64 = 0;
+    while i < pg_len(rest) {
+        v.push(pg_byte(rest, i) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_bom_partial() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(187 as u8);
+    return str_from_vec(v);
+}
+
+fn h_sse_cases_a() {
+    h_sse_case("sse-basic", h_s("data: {\"a\":1}\n\ndata: {\"b\":2}\n\n"));
+    h_sse_case("sse-crlf", h_s("data: one\r\n\r\ndata: two\r\n\r\n"));
+    h_sse_case("sse-cr", h_s("data: one\r\rdata: two\r\r"));
+    h_sse_case("sse-comment", h_s(": keepalive\ndata: x\n\n: another\n\ndata: y\n\n"));
+    h_sse_case("sse-multiline", h_s("data: line1\ndata: line2\n\n"));
+    h_sse_case("sse-fields", h_s("event: message\nid: 7\nretry: 100\ndata: x\n\n"));
+    h_sse_case("sse-event-name", h_s("event: update\ndata: x\n\n"));
+    h_sse_case("sse-no-space", h_s("data:x\n\ndata:  y\n\ndata:\tz\n\n"));
+    h_sse_case("sse-field-only", h_s("data\n\nevent\n\ndata: x\n\n"));
+    h_sse_case("sse-drops", h_s("data: [DONE]\n\ndata: null\n\ndata: : keepalive\n\ndata:\n\ndata: real\n\n"));
+    h_sse_case("sse-partial", h_s("data: complete\n\ndata: partial\n"));
+    h_sse_case("sse-partial-nolf", h_s("data: complete\n\ndata: partial"));
+    h_sse_case("sse-trailing-cr", h_s("data: x\r"));
+    h_sse_case("sse-bom", h_bom_body());
+    h_sse_case("sse-bom-partial", h_bom_partial());
+    h_sse_case("sse-empty", h_s(""));
+    h_sse_case("sse-blank-lines", h_s("\n\n\n"));
+}
+
+fn h_sse_cases_b() {
+    h_sse_case("sse-terminal-error", h_s("data: {\"candidates\":[]}\n\ndata: {\"error\":{\"code\":500,\"message\":\"x\"}}\n\ndata: {\"candidates\":[1]}\n\n"));
+    h_sse_case("sse-terminal-completed", h_s("data: {\"type\":\"response.completed\"}\n\ndata: {\"type\":\"response.output_text.delta\"}\n\n"));
+    h_sse_case("sse-terminal-message-end", h_s("data: {\"type\":\"message-end\"}\n\ndata: {\"type\":\"x\"}\n\n"));
+    h_sse_case("sse-interaction-continuation", h_s("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"done\"}}\n\ndata: {\"x\":1}\n\n"));
+    h_sse_case("sse-done-in-json", h_s("data: {\"type\":\"error\"}\n\ndata: after\n\n"));
+}
+
+fn h_terminal_case(payload: string) {
+    let p: Str = h_s(payload);
+    h_print(h4(h_s("terminal "), h_esc(p), h_s(" "), h_bool(pg_default_terminal(p))));
+}
+
+fn h_terminal_cases() {
+    h_terminal_case("[DONE]");
+    h_terminal_case("{\"type\":\"error\"}");
+    h_terminal_case("{\"type\":\"response.failed\"}");
+    h_terminal_case("{\"type\":\"message-end\"}");
+    h_terminal_case("{\"event_type\":\"interaction.completed\"}");
+    h_terminal_case("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}");
+    h_terminal_case("{\"type\":\"response.output_text.delta\"}");
+    h_terminal_case("plain");
+    h_terminal_case("{\"error\":{}}");
+    h_terminal_case("{\"type\":\"error\",\"x\":\"\\\"response.completed\\\"\"}");
+}
+
+fn h_parse_sse_case(label: string, metadata_key: Option<Str>, route: Option<Str>, include_raw: bool, body: string) {
+    let result: PgResult = h_new_result();
+    pg_parse_sse(metadata_key, route, include_raw, 1700000000000000, h_s(body), &result);
+    h_show_result(h_s(label), &result);
+}
+
+fn h_parse_sse_cases() {
+    h_parse_sse_case("ps-basic", None, None, false,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1}}\n\n");
+    h_parse_sse_case("ps-multi", None, None, false,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\",\"thought\":true}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n");
+    h_parse_sse_case("ps-error-mid", None, None, false,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}\n\ndata: {\"error\":\"boom\"}\n\ndata: {\"candidates\":[]}\n\n");
+    h_parse_sse_case("ps-raw", None, None, true,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}\n\n");
+    h_parse_sse_case("ps-empty", None, None, false, "");
+    h_parse_sse_case("ps-done-only", None, None, false, "data: [DONE]\n\n");
+    h_parse_sse_case("ps-custom", Some(h_s("vertex")), Some(h_s("vertex/generate")), false,
+        "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n");
+}
+
+fn main() -> i64 {
+    h_basic_cases();
+    h_model_cases();
+    h_small_cases();
+    h_media_cases();
+    h_body_cases_a();
+    h_body_cases_b();
+    h_body_cases_c();
+    h_body_cases_d();
+    h_body_tools_case();
+    h_body_tools_case2();
+    h_body_tools_case3();
+    h_body_generation_case();
+    h_body_generation_case2();
+    h_body_thinking_case();
+    h_body_thinking_case2();
+    h_body_options_case();
+    h_body_options_case2();
+    h_error_cases();
+    h_classify_cases();
+    h_finish_cases();
+    h_usage_cases();
+    h_continued_cases();
+    h_json_cases();
+    h_parse_cases();
+    h_parser_cases_a();
+    h_parser_cases_b();
+    h_parser_cases_c();
+    h_parser_cases_d();
+    h_sse_cases_a();
+    h_sse_cases_b();
+    h_terminal_cases();
+    h_parse_sse_cases();
+    return 0;
+}
