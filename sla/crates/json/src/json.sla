@@ -640,3 +640,161 @@ fn jsong_canon_obj(fields: Vec<JsonGField>) -> Str {
     }
     return str_cat(s, str_from_string("}"));
 }
+fn json_t_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b == 8 {
+            out.push(92);
+            out.push(98);
+        } else if b == 12 {
+            out.push(92);
+            out.push(102);
+        } else if b < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn json_t_push_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_t_push_spaces(out: Vec<u8>, n: i64) -> Vec<u8> {
+    let i: i64 = 0;
+    while i < n {
+        out.push(32);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_t_write(out: Vec<u8>, v: JsonT) -> Vec<u8> {
+    return match v {
+        JsonT::JNull => { json_t_push_str(out, str_from_string("null")) },
+        JsonT::JBool(b) => {
+            if b { json_t_push_str(out, str_from_string("true")) } else { json_t_push_str(out, str_from_string("false")) }
+        },
+        JsonT::JNumber(raw) => { json_t_push_str(out, raw) },
+        JsonT::JString(s) => { json_t_escape_into(out, s) },
+        JsonT::JArray(items) => { json_t_write_array(out, items) },
+        JsonT::JObject(fields) => { json_t_write_object(out, fields) }
+    };
+}
+
+fn json_t_write_array(out: Vec<u8>, items: Vec<JsonT>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = json_t_write(out, items[i]);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn json_t_write_object(out: Vec<u8>, fields: Vec<JsonTField>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = json_t_escape_into(out, fields[i].key);
+        out.push(58);
+        out = json_t_write(out, fields[i].value);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn json_t_to_string(v: JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out = json_t_write(out, v);
+    return str_from_vec(out);
+}
+
+fn json_t_write_pretty(out: Vec<u8>, indent: i64, v: JsonT) -> Vec<u8> {
+    return match v {
+        JsonT::JArray(items) => { json_t_write_pretty_array(out, indent, items) },
+        JsonT::JObject(fields) => { json_t_write_pretty_object(out, indent, fields) },
+        _ => { json_t_write(out, v) }
+    };
+}
+
+fn json_t_write_pretty_array(out: Vec<u8>, indent: i64, items: Vec<JsonT>) -> Vec<u8> {
+    if len(items) == 0 {
+        return json_t_push_str(out, str_from_string("[]"));
+    };
+    out = json_t_push_str(out, str_from_string("[\n"));
+    let i: i64 = 0;
+    while i < len(items) {
+        out = json_t_push_spaces(out, indent + 2);
+        out = json_t_write_pretty(out, indent + 2, items[i]);
+        if i < len(items) - 1 { out.push(44); };
+        out.push(10);
+        i = i + 1;
+    }
+    out = json_t_push_spaces(out, indent);
+    out.push(93);
+    return out;
+}
+
+fn json_t_write_pretty_object(out: Vec<u8>, indent: i64, fields: Vec<JsonTField>) -> Vec<u8> {
+    if len(fields) == 0 {
+        return json_t_push_str(out, str_from_string("{}"));
+    };
+    out = json_t_push_str(out, str_from_string("{\n"));
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = json_t_push_spaces(out, indent + 2);
+        out = json_t_escape_into(out, fields[i].key);
+        out = json_t_push_str(out, str_from_string(": "));
+        out = json_t_write_pretty(out, indent + 2, fields[i].value);
+        if i < len(fields) - 1 { out.push(44); };
+        out.push(10);
+        i = i + 1;
+    }
+    out = json_t_push_spaces(out, indent);
+    out.push(125);
+    return out;
+}
+
+fn json_t_to_string_pretty(v: JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out = json_t_write_pretty(out, 0, v);
+    return str_from_vec(out);
+}
