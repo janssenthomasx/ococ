@@ -1,0 +1,4 @@
+name = "tui_notty"
+deps = ["tui"]
+entry = "src/tui_notty.sla"
+oracle = "tests/tui_notty_oracle.ml (real lib/tui_notty.ml + real lib/tui.ml/lib/tui_theme.ml/lib/tui_util.ml + real Notty over message/session/tui_themes/tui_dialog/notty_unix/term_restore stub faces)"

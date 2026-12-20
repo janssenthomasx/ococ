@@ -1,0 +1,4688 @@
+// Tui_notty -- SLA port of lib/tui_notty.ml (2090 lines): the
+// notty adapter for the opencode TUI. Render lines -> notty
+// image (SGR parse-back with segment nesting stack, sanitize,
+// line/dim caches, hyperlink ranges, dialog dimming), frame
+// row/span diff renderer with DEC 2026 sync-output and
+// truecolor/quantize policy, terminal capability reply
+// tracking, notty/kitty event decoding into Tui/Tui_dialog
+// keys, app step (dialog/leader/paste/mouse/resize), Term
+// run loop, incremental input decoder (kitty CSI, caps
+// replies, SGR hover) and the SIGWINCH input reader.
+//
+// Representation / host-injection mapping (behavior identical
+// for the modeled surface; see sla/GAPS.md AD3-tui_notty-*):
+//   - OCaml string -> Str (str_util, via the tui crate);
+//     lists -> Vec, order kept; optional arguments -> Option
+//     parameters; float deadline/clock -> u64 f64 bits (G6).
+//   - Tui (state/step/render_lines/text_width/theme/input,
+//     Tui_util grapheme_width/clamp_terminal_size, Tui_theme
+//     color) comes from the ported tui crate. Tui_themes
+//     ansi_to_rgba, Tui_util utf8_sanitize/map_tail and the
+//     Notty A/I/Render/Cap/Unescape faces are mirrored
+//     locally (tn_ansi_to_rgba, tn_utf8_sanitize, TnAttr /
+//     TnImage / tn_render_to_buffer / tn_unescape_*).
+//     Tui_dialog is a scripted face (TnDialogState /
+//     tn_dialog_step / tn_dialog_global_step /
+//     tn_dialog_command_palette / tn_dialog_render_lines):
+//     leader_commands + global_step are verbatim, step and
+//     render_lines are the deterministic stub semantics the
+//     oracle's tui_dialog_stub.ml implements identically.
+//   - Host effects are injected through TnHost: environment
+//     (Sys.getenv_opt), stdout Unix.write (chunking/failure
+//     knobs, every write logged), stdin (isatty, input_line
+//     text, reader read chunks, select script, clock),
+//     termios tcgetattr/tcsetattr, Notty_unix.Term (size,
+//     scripted event queue, winsize, Winch registration,
+//     image/cursor/release/refresh log), the C
+//     term_restore_install/set_active externals, at_exit
+//     registration, Session.add_user through TuSession, the
+//     Tui.create Random placeholder index, on_command /
+//     on_submit callbacks (scripted results, logged), and
+//     the git-branch filesystem / HOME the tui crate's
+//     render_lines reaches. Module globals (caps state,
+//     caches, saved_tc, term_active, restore_installed)
+//     live in TnHost, as in the blob_store BsHost model.
+//   - Escaping exceptions are modeled as raised flags where
+//     the original lets them escape modeled inputs:
+//     Notty.A.rgb_888 channel range (unreachable after
+//     clamp_channel; tn_rgb_888 returns the raised shape),
+//     Notty.I.string control/malformed text (sanitize makes
+//     it unreachable from image_of_line), quantize_sgr
+//     int_of_string (caught inside, as in the original),
+//     and the run loop's re-raise after cleanup
+//     (TnRunResult.raised).
+@import "../../tui/src/tui.sla"
+
+// ---------- small helpers ----------
+
+fn tn_s(s: string) -> Str { return str_from_string(s); }
+fn tn_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn tn_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+fn tn_len(s: Str) -> i64 { return s.len as i64; }
+fn tn_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn tn_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+fn tn_slice(s: Str, start: i64, stop: i64) -> Str {
+    return str_sub(s, start as u64, (stop - start) as u64);
+}
+fn tn_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn tn_max(a: i64, b: i64) -> i64 { if a > b { return a; }; return b; }
+fn tn_min(a: i64, b: i64) -> i64 { if a < b { return a; }; return b; }
+fn tn_i64_str(n: i64) -> Str { return tu_i64_str(n); }
+
+fn tn_esc() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(27 as u8);
+    return str_from_vec(out);
+}
+
+fn tn_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn tn_repeat_byte(c: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tn_spaces(n: i64) -> Str { return tn_repeat_byte(32, n); }
+
+fn tn_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = tn_cat(out, sep); };
+        out = tn_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_starts_with(s: Str, prefix: Str) -> bool {
+    if tn_len(s) < tn_len(prefix) { return false; };
+    return tn_eq(tn_sub(s, 0, tn_len(prefix)), prefix);
+}
+
+fn tn_contains(s: Str, sub: Str) -> bool {
+    let n: i64 = tn_len(s);
+    let m: i64 = tn_len(sub);
+    let i: i64 = 0;
+    while i + m <= n {
+        if tn_eq(tn_sub(s, i, m), sub) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.split_on_char: empty fields kept, "" -> [""].
+fn tn_split_on_char(sep: i64, s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        if tn_byte(s, i) == sep {
+            out.push(tn_slice(s, start, i));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tn_slice(s, start, tn_len(s)));
+    return out;
+}
+
+// int_of_string_opt (OCaml syntax via the tui crate mirror).
+fn tn_int_opt(s: Str) -> Option<i64> { return tu_int_of_string_opt(s); }
+
+// String.trim (space, tab, newline, CR).
+fn tn_trim(s: Str) -> Str { return tu_trim(s); }
+
+fn tn_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        let c: i64 = tn_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tn_clone_opt_str(v: Option<Str>) -> Option<Str> {
+    return tu_clone_opt_str(v);
+}
+
+fn tn_clone_opt_i64(v: Option<i64>) -> Option<i64> {
+    match v {
+        Option::Some(x) => { return Option::Some(x); },
+        Option::None => { return Option::None; }
+    };
+}
+
+fn tn_clone_opt_bool(v: Option<bool>) -> Option<bool> {
+    match v {
+        Option::Some(x) => { return Option::Some(x); },
+        Option::None => { return Option::None; }
+    };
+}
+
+// ---------- core value types ----------
+
+struct TnSize {
+    w: i64,
+    h: i64,
+}
+
+fn tn_size(w: i64, h: i64) -> TnSize { return TnSize { w: w, h: h }; }
+
+// Notty.A.t: fg/bg are notty color ints (tag in bits 24-25),
+// st is the style bitmask (bold 1 italic 2 underline 4
+// blink 8 reverse 16).
+struct TnAttr {
+    fg: i64,
+    bg: i64,
+    st: i64,
+}
+
+fn tn_attr_empty() -> TnAttr { return TnAttr { fg: 0, bg: 0, st: 0 }; }
+
+// Image piece: kind 0 = void (skip), 1 = text segment.
+struct TnPiece {
+    kind: i64,
+    attr: TnAttr,
+    text: Str,
+    width: i64,
+}
+
+// Notty.I.t as normalized rows: height rows, each row's piece
+// widths sum to width. Segment boundaries (and therefore
+// Render SGR restatements) are preserved; void padding is
+// explicit, exactly where Operation.scan would skip.
+struct TnRow {
+    pieces: Vec<TnPiece>,
+}
+
+struct TnImage {
+    rows: Vec<TnRow>,
+    width: i64,
+    height: i64,
+}
+
+fn tn_image_empty() -> TnImage {
+    return TnImage { rows: Vec::new(), width: 0, height: 0 };
+}
+
+fn tn_clone_image(img: &TnImage) -> TnImage {
+    let rows: Vec<TnRow> = Vec::new();
+    let y: i64 = 0;
+    while y < len(img.rows) {
+        let pieces: Vec<TnPiece> = Vec::new();
+        let x: i64 = 0;
+        while x < len(img.rows[y].pieces) {
+            pieces.push(img.rows[y].pieces[x]);
+            x = x + 1;
+        }
+        rows.push(TnRow { pieces: pieces });
+        y = y + 1;
+    }
+    return TnImage { rows: rows, width: img.width, height: img.height };
+}
+
+// Event: kind 0 Key 1 Mouse 2 Paste 3 Resize 4 End 5 Hover.
+// key_kind: 0 Escape 1 Enter 2 Tab 3 Backspace 4 Insert
+// 5 Delete 6 Home 7 End 8 Arrow 9 Page 10 Function 11 Uchar
+// 12 ASCII. arg: arrow dir 0 Up 1 Down 2 Left 3 Right, page
+// dir 0 Up 1 Down, function number, uchar codepoint, ASCII
+// byte. mods entries: 0 Shift 1 Meta 2 Ctrl, order kept.
+// mouse_kind: 0 Press 1 Drag 2 Release; button: 0 Left
+// 1 Middle 2 Right 3 ScrollUp 4 ScrollDown. paste_kind:
+// 0 Start 1 End.
+struct TnEvent {
+    kind: i64,
+    key_kind: i64,
+    arg: i64,
+    mods: Vec<i64>,
+    mouse_kind: i64,
+    button: i64,
+    x: i64,
+    y: i64,
+    paste_kind: i64,
+    width: i64,
+    height: i64,
+}
+
+fn tn_event_new(kind: i64) -> TnEvent {
+    return TnEvent {
+        kind: kind, key_kind: 0, arg: 0, mods: Vec::new(),
+        mouse_kind: 0, button: 0, x: 0, y: 0, paste_kind: 0,
+        width: 0, height: 0,
+    };
+}
+
+fn tn_clone_event(e: &TnEvent) -> TnEvent {
+    let mods: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(e.mods) {
+        mods.push(e.mods[i]);
+        i = i + 1;
+    }
+    return TnEvent {
+        kind: e.kind, key_kind: e.key_kind, arg: e.arg, mods: mods,
+        mouse_kind: e.mouse_kind, button: e.button, x: e.x, y: e.y,
+        paste_kind: e.paste_kind, width: e.width, height: e.height,
+    };
+}
+
+fn tn_key_event(key_kind: i64, arg: i64, mods: Vec<i64>) -> TnEvent {
+    let e: TnEvent = tn_event_new(0);
+    e.key_kind = key_kind;
+    e.arg = arg;
+    e.mods = mods;
+    return e;
+}
+
+fn tn_mods0() -> Vec<i64> { return Vec::new(); }
+
+fn tn_mods1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn tn_mods2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn tn_mods3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn tn_has_mod(mods: &Vec<i64>, m: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(mods) {
+        if mods[i] == m { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tn_mods_eq(a: &Vec<i64>, b: &Vec<i64>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Tui_dialog scripted face state. theme_bg is
+// dialog.theme.background_base; the remaining fields are the
+// stub's deterministic step/render state.
+struct TnDialogState {
+    name: Str,
+    filter: Str,
+    selected: i64,
+    theme_bg: TuColor,
+    color_enabled: bool,
+}
+
+fn tn_clone_dialog(d: &TnDialogState) -> TnDialogState {
+    return TnDialogState {
+        name: d.name, filter: d.filter, selected: d.selected,
+        theme_bg: d.theme_bg, color_enabled: d.color_enabled,
+    };
+}
+
+// Dialog key kind: 0 Char 1 Enter 2 Escape 3 Up 4 Down
+// 5 Left 6 Right 7 Ctrl_p 8 Ctrl_n 9 Page_up 10 Page_down
+// 11 Home 12 End 13 Backspace 14 Ctrl_c 15 Ctrl_r 16 Ctrl_d
+// 17 Tab 18 Other.
+struct TnDialogKey {
+    kind: i64,
+    text: Str,
+}
+
+fn tn_dialog_key(kind: i64) -> TnDialogKey {
+    return TnDialogKey { kind: kind, text: str_empty() };
+}
+
+// Dialog action kind: 0 Continue 1 Close 2 Select.
+struct TnDialogAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnDialogStep {
+    state: TnDialogState,
+    action: TnDialogAction,
+}
+
+// leader_state: kind 0 Idle 1 Leader_pending; deadline_bits
+// is the f64 deadline (gettimeofday + 2.0) as u64 bits.
+struct TnLeader {
+    kind: i64,
+    deadline_bits: u64,
+}
+
+// global_action kind: 0 Open_palette 1 Run_command
+// 2 Leader_armed 3 Noop.
+struct TnGlobalStep {
+    leader: TnLeader,
+    action_kind: i64,
+    command: Str,
+}
+
+struct TnTc {
+    icrnl: bool,
+    inlcr: bool,
+    igncr: bool,
+}
+
+struct TnEnvEntry {
+    name: Str,
+    value: Str,
+}
+
+struct TnModeEntry {
+    mode: i64,
+    supported: bool,
+}
+
+struct TnLineCacheEntry {
+    line: Str,
+    bg: Option<i64>,
+    image: TnImage,
+}
+
+struct TnDimEntry {
+    line: Str,
+    dimmed: Str,
+}
+
+struct TnSelect {
+    ready: bool,
+    eintr: bool,
+    advance_bits: u64,
+}
+
+struct TnTerm {
+    id: i64,
+}
+
+// ---------- host model ----------
+
+struct TnHost {
+    env: Vec<TnEnvEntry>,
+    fs: Vec<TuFsEntry>,
+    home: Option<Str>,
+    cwd: Str,
+    isatty_stdin: bool,
+    stdin_text: Str,
+    stdin_pos: i64,
+    write_log: Vec<Str>,
+    write_fail: bool,
+    write_chunk: i64,
+    write_zero_after: i64,
+    write_count: i64,
+    tc_present: bool,
+    tc: TnTc,
+    tcget_fail: bool,
+    tcset_log: Vec<Str>,
+    tcset_fail: bool,
+    term_next_id: i64,
+    term_size: TnSize,
+    term_events: Vec<TnEvent>,
+    term_event_pos: i64,
+    term_event_fail_at: i64,
+    term_log: Vec<Str>,
+    winsize: Option<TnSize>,
+    winch_fail: bool,
+    restore_log: Vec<Str>,
+    restore_install_fail: bool,
+    restore_active_fail: bool,
+    now_bits: u64,
+    select_script: Vec<TnSelect>,
+    select_pos: i64,
+    read_chunks: Vec<Str>,
+    read_pos: i64,
+    read_fail: bool,
+    stdin_readable: bool,
+    on_command_results: Vec<bool>,
+    on_command_pos: i64,
+    command_log: Vec<Str>,
+    submit_log: Vec<Str>,
+    placeholder_index: i64,
+    sync_reported: Option<bool>,
+    caps_answered: bool,
+    caps_modes: Vec<TnModeEntry>,
+    truecolor_reported: bool,
+    terminal_version: Option<Str>,
+    kitty_keyboard_flags: Option<i64>,
+    kitty_graphics_reported: bool,
+    terminal_focused: bool,
+    focus_repaint_pending: bool,
+    color_scheme_reported: Option<i64>,
+    saved_tc: Option<TnTc>,
+    term_active: bool,
+    restore_installed: bool,
+    at_exit_registered: bool,
+    line_cache: Vec<TnLineCacheEntry>,
+    dim_cache: Vec<TnDimEntry>,
+}
+
+fn tn_host_new() -> TnHost {
+    return TnHost {
+        env: Vec::new(),
+        fs: Vec::new(),
+        home: Option::None,
+        cwd: tn_s("/"),
+        isatty_stdin: false,
+        stdin_text: str_empty(),
+        stdin_pos: 0,
+        write_log: Vec::new(),
+        write_fail: false,
+        write_chunk: 0,
+        write_zero_after: -1,
+        write_count: 0,
+        tc_present: true,
+        tc: TnTc { icrnl: true, inlcr: true, igncr: true },
+        tcget_fail: false,
+        tcset_log: Vec::new(),
+        tcset_fail: false,
+        term_next_id: 1,
+        term_size: tn_size(80, 24),
+        term_events: Vec::new(),
+        term_event_pos: 0,
+        term_event_fail_at: -1,
+        term_log: Vec::new(),
+        winsize: Option::None,
+        winch_fail: false,
+        restore_log: Vec::new(),
+        restore_install_fail: false,
+        restore_active_fail: false,
+        now_bits: f64_to_bits(0.0),
+        select_script: Vec::new(),
+        select_pos: 0,
+        read_chunks: Vec::new(),
+        read_pos: 0,
+        read_fail: false,
+        stdin_readable: false,
+        on_command_results: Vec::new(),
+        on_command_pos: 0,
+        command_log: Vec::new(),
+        submit_log: Vec::new(),
+        placeholder_index: 0,
+        sync_reported: Option::None,
+        caps_answered: false,
+        caps_modes: Vec::new(),
+        truecolor_reported: false,
+        terminal_version: Option::None,
+        kitty_keyboard_flags: Option::None,
+        kitty_graphics_reported: false,
+        terminal_focused: true,
+        focus_repaint_pending: false,
+        color_scheme_reported: Option::None,
+        saved_tc: Option::None,
+        term_active: false,
+        restore_installed: false,
+        at_exit_registered: false,
+        line_cache: Vec::new(),
+        dim_cache: Vec::new(),
+    };
+}
+
+fn tn_env_set(host: &TnHost, name: Str, value: Str) {
+    let i: i64 = 0;
+    while i < len(host.env) {
+        if tn_eq(host.env[i].name, name) {
+            host.env[i] = TnEnvEntry { name: name, value: value };
+            return;
+        };
+        i = i + 1;
+    }
+    host.env.push(TnEnvEntry { name: name, value: value });
+}
+
+fn tn_getenv(host: &TnHost, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(host.env) {
+        if tn_eq(host.env[i].name, name) {
+            return Option::Some(host.env[i].value);
+        };
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn tn_now(host: &TnHost) -> f64 { return f64_from_bits(host.now_bits); }
+
+// One Unix.write call: returns bytes written, or -1 for the
+// Unix_error the callers catch. Chunking/zero/failure knobs
+// script partial writes; every call is logged.
+fn tn_unix_write(host: &TnHost, text: Str, offset: i64) -> i64 {
+    if host.write_fail { return -1; };
+    if host.write_zero_after >= 0
+        && host.write_count >= host.write_zero_after {
+        host.write_log.push(str_empty());
+        host.write_count = host.write_count + 1;
+        return 0;
+    };
+    let remaining: i64 = tn_len(text) - offset;
+    let n: i64 = remaining;
+    if host.write_chunk > 0 && n > host.write_chunk {
+        n = host.write_chunk;
+    };
+    host.write_log.push(tn_sub(text, offset, n));
+    host.write_count = host.write_count + 1;
+    return n;
+}
+
+// Notty_unix.Term face (scripted): create/release/refresh/
+// image/cursor/size/event/winsize/Winch.add, all logged.
+fn tn_term_create(host: &TnHost, mouse: bool, bpaste: bool) -> TnTerm {
+    let id: i64 = host.term_next_id;
+    host.term_next_id = id + 1;
+    host.term_log.push(tn_cat3(
+        tn_s("create mouse="),
+        tn_s(if mouse { "true" } else { "false" }),
+        tn_cat3(tn_s(" bpaste="),
+            tn_s(if bpaste { "true" } else { "false" }),
+            tn_s(""))));
+    return TnTerm { id: id };
+}
+
+fn tn_term_release(host: &TnHost, term: TnTerm) {
+    host.term_log.push(tn_cat(tn_s("release "), tn_i64_str(term.id)));
+}
+
+fn tn_term_refresh(host: &TnHost, term: TnTerm) {
+    host.term_log.push(tn_cat(tn_s("refresh "), tn_i64_str(term.id)));
+}
+
+fn tn_term_size(host: &TnHost, term: TnTerm) -> TnSize {
+    return host.term_size;
+}
+
+fn tn_term_image(host: &TnHost, term: TnTerm, image: &TnImage) {
+    host.term_log.push(tn_cat3(
+        tn_s("image "), tn_i64_str(image.width),
+        tn_cat3(tn_s("x"), tn_i64_str(image.height), tn_s(""))));
+}
+
+fn tn_term_cursor(host: &TnHost, term: TnTerm, cursor: Option<TnSize>) {
+    match cursor {
+        Option::Some(pos) => {
+            host.term_log.push(tn_cat3(
+                tn_s("cursor "), tn_i64_str(pos.w),
+                tn_cat3(tn_s(","), tn_i64_str(pos.h), tn_s(""))));
+        },
+        Option::None => { host.term_log.push(tn_s("cursor none")); }
+    };
+}
+
+// Term.event result: raised models an exception escaping
+// Term.event (the run loop cleans up and re-raises).
+struct TnTermEventResult {
+    raised: bool,
+    event: TnEvent,
+}
+
+fn tn_term_event(host: &TnHost, term: TnTerm) -> TnTermEventResult {
+    if host.term_event_fail_at >= 0
+        && host.term_event_pos >= host.term_event_fail_at {
+        return TnTermEventResult {
+            raised: true, event: tn_event_new(4),
+        };
+    };
+    if host.term_event_pos >= len(host.term_events) {
+        return TnTermEventResult {
+            raised: true, event: tn_event_new(4),
+        };
+    };
+    let event: TnEvent = tn_clone_event(&host.term_events[host.term_event_pos]);
+    host.term_event_pos = host.term_event_pos + 1;
+    return TnTermEventResult { raised: false, event: event };
+}
+
+fn tn_winsize(host: &TnHost) -> Option<TnSize> {
+    match host.winsize {
+        Option::Some(size) => {
+            return Option::Some(tn_size(size.w, size.h));
+        },
+        Option::None => { return Option::None; }
+    };
+}
+
+// C externals: logged, failure knobs model the catch-all
+// handlers in install_term_restore / create_term.
+fn tn_term_restore_install(host: &TnHost, seq: Str) -> bool {
+    host.restore_log.push(tn_cat(tn_s("install "), seq));
+    return !host.restore_install_fail;
+}
+
+fn tn_term_restore_set_active(host: &TnHost, active: bool) -> bool {
+    host.restore_log.push(tn_cat(
+        tn_s("active "),
+        tn_s(if active { "true" } else { "false" })));
+    return !host.restore_active_fail;
+}
+
+// ---------- dependency faces: Tui_util / Tui_themes ----------
+
+// Tui_util.decode (lib/tui_util.ml:101-133): codepoint and
+// step, (0xFFFD, 1) for malformed.
+struct TnDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn tn_cont(s: Str, j: i64) -> bool {
+    let b: i64 = tn_byte(s, j);
+    return b >= 0x80 && b < 0xC0;
+}
+
+fn tn_decode(s: Str, i: i64) -> TnDecode {
+    let n: i64 = tn_len(s);
+    let c: i64 = tn_byte(s, i);
+    if c < 0x80 { return TnDecode { cp: c, step: 1 }; };
+    if c >= 0xC2 && c < 0xE0 && i + 1 < n && tn_cont(s, i + 1) {
+        return TnDecode {
+            cp: ((c & 0x1F) << 6) | (tn_byte(s, i + 1) & 0x3F),
+            step: 2,
+        };
+    };
+    if c >= 0xE0 && c < 0xF0 && i + 2 < n && tn_cont(s, i + 1)
+        && tn_cont(s, i + 2)
+        && (c != 0xE0 || tn_byte(s, i + 1) >= 0xA0)
+        && (c != 0xED || tn_byte(s, i + 1) < 0xA0) {
+        return TnDecode {
+            cp: ((c & 0x0F) << 12) | ((tn_byte(s, i + 1) & 0x3F) << 6)
+                | (tn_byte(s, i + 2) & 0x3F),
+            step: 3,
+        };
+    };
+    if c >= 0xF0 && c <= 0xF4 && i + 3 < n && tn_cont(s, i + 1)
+        && tn_cont(s, i + 2) && tn_cont(s, i + 3)
+        && (c != 0xF0 || tn_byte(s, i + 1) >= 0x90)
+        && (c != 0xF4 || tn_byte(s, i + 1) < 0x90) {
+        return TnDecode {
+            cp: ((c & 0x07) << 18) | ((tn_byte(s, i + 1) & 0x3F) << 12)
+                | ((tn_byte(s, i + 2) & 0x3F) << 6)
+                | (tn_byte(s, i + 3) & 0x3F),
+            step: 4,
+        };
+    };
+    return TnDecode { cp: 0xFFFD, step: 1 };
+}
+
+fn tn_truncated_tail(s: Str, i: i64) -> bool {
+    let n: i64 = tn_len(s);
+    let c: i64 = tn_byte(s, i);
+    let need: i64 = 0;
+    if c >= 0xC2 && c < 0xE0 { need = 2; }
+    else if c >= 0xE0 && c < 0xF0 { need = 3; }
+    else if c >= 0xF0 && c <= 0xF4 { need = 4; };
+    if need == 0 || i + need <= n { return false; };
+    let j: i64 = i + 1;
+    while j < n {
+        let b: i64 = tn_byte(s, j);
+        if b < 0x80 || b >= 0xC0 { return false; };
+        if j == i + 1 {
+            if c == 0xE0 && b < 0xA0 { return false; };
+            if c == 0xED && b >= 0xA0 { return false; };
+            if c == 0xF0 && b < 0x90 { return false; };
+            if c == 0xF4 && b >= 0x90 { return false; };
+        };
+        j = j + 1;
+    }
+    return true;
+}
+
+// Tui_util.utf8_sanitize (lib/tui_util.ml:171-193).
+fn tn_utf8_sanitize(s: Str) -> Str {
+    let n: i64 = tn_len(s);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        let d: TnDecode = tn_decode(s, i);
+        if d.cp == 0xFFFD && d.step == 1 && tn_byte(s, i) >= 0x80 {
+            if tn_truncated_tail(s, i) {
+                i = n;
+            } else {
+                out = tn_cat(out, tn_cat3(tn_byte_str(0xEF), tn_byte_str(0xBF), tn_byte_str(0xBD)));
+                i = i + 1;
+            };
+        } else {
+            out = tn_cat(out, tn_sub(s, i, d.step));
+            i = i + d.step;
+        };
+    }
+    return out;
+}
+
+// Tui_themes.ansi_to_rgba (lib/tui_themes.ml:97-114), with
+// Tui_theme.of_hex/rgb through the tui crate mirror.
+fn tn_ansi_to_rgba(code: i64) -> TuColor {
+    if code < 16 {
+        let hexes: Vec<Str> = Vec::new();
+        hexes.push(tn_s("#000000")); hexes.push(tn_s("#800000"));
+        hexes.push(tn_s("#008000")); hexes.push(tn_s("#808000"));
+        hexes.push(tn_s("#000080")); hexes.push(tn_s("#800080"));
+        hexes.push(tn_s("#008080")); hexes.push(tn_s("#c0c0c0"));
+        hexes.push(tn_s("#808080")); hexes.push(tn_s("#ff0000"));
+        hexes.push(tn_s("#00ff00")); hexes.push(tn_s("#ffff00"));
+        hexes.push(tn_s("#0000ff")); hexes.push(tn_s("#ff00ff"));
+        hexes.push(tn_s("#00ffff")); hexes.push(tn_s("#ffffff"));
+        match tu_of_hex(hexes[tn_max(0, code)]) {
+            Option::Some(c) => { return c; },
+            Option::None => { return tu_rgb(0, 0, 0); }
+        };
+    };
+    if code < 232 {
+        let index: i64 = code - 16;
+        let r: i64 = index / 36;
+        let g: i64 = (index / 6) % 6;
+        let b: i64 = index % 6;
+        return tu_rgb(
+            if r == 0 { 0 } else { r * 40 + 55 },
+            if g == 0 { 0 } else { g * 40 + 55 },
+            if b == 0 { 0 } else { b * 40 + 55 });
+    };
+    if code < 256 {
+        let gray: i64 = ((code - 232) * 10) + 8;
+        return tu_rgb(gray, gray, gray);
+    };
+    return tu_rgb(0, 0, 0);
+}
+
+// ---------- Notty A / I / Render mirror ----------
+
+// Notty.A.rgb_888: raised models the Invalid_argument for a
+// channel out of range (clamp_channel makes it unreachable
+// from this module).
+struct TnColorResult {
+    raised: bool,
+    color: i64,
+}
+
+fn tn_rgb_888(r: i64, g: i64, b: i64) -> TnColorResult {
+    if r < 0 || g < 0 || b < 0 || r > 255 || g > 255 || b > 255 {
+        return TnColorResult { raised: true, color: 0 };
+    };
+    return TnColorResult {
+        raised: false,
+        color: 0x02000000 | ((r << 16) | (g << 8) | b),
+    };
+}
+
+fn tn_attr_fg(color: i64) -> TnAttr {
+    return TnAttr { fg: color, bg: 0, st: 0 };
+}
+
+fn tn_attr_bg(color: i64) -> TnAttr {
+    return TnAttr { fg: 0, bg: color, st: 0 };
+}
+
+fn tn_attr_st(st: i64) -> TnAttr {
+    return TnAttr { fg: 0, bg: 0, st: st };
+}
+
+// Notty.A.(++).
+fn tn_attr_cat(a1: TnAttr, a2: TnAttr) -> TnAttr {
+    return TnAttr {
+        fg: if a2.fg == 0 { a1.fg } else { a2.fg },
+        bg: if a2.bg == 0 { a1.bg } else { a2.bg },
+        st: a1.st | a2.st,
+    };
+}
+
+// Grapheme clusters of a segment with cell widths, through
+// the tui crate's Tui_util mirror. Zero-width clusters merge
+// into the following cluster (notty's grapheme index has no
+// boundary for a zero-width cluster); a trailing zero-width
+// run merges into the last cluster.
+struct TnCluster {
+    text: Str,
+    width: i64,
+}
+
+fn tn_clusters(s: Str) -> Vec<TnCluster> {
+    let gs: Vec<Str> = tu_graphemes(s);
+    let out: Vec<TnCluster> = Vec::new();
+    let pending: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(gs) {
+        let w: i64 = tu_grapheme_width(gs[i]);
+        if w == 0 {
+            pending = tn_cat(pending, gs[i]);
+        } else {
+            out.push(TnCluster {
+                text: tn_cat(pending, gs[i]), width: w,
+            });
+            pending = str_empty();
+        };
+        i = i + 1;
+    }
+    if tn_len(pending) > 0 {
+        if len(out) > 0 {
+            let last: TnCluster = out[len(out) - 1];
+            out[len(out) - 1] = TnCluster {
+                text: tn_cat(last.text, pending), width: last.width,
+            };
+        } else {
+            out.push(TnCluster { text: pending, width: 0 });
+        };
+    };
+    return out;
+}
+
+fn tn_text_width(s: Str) -> i64 {
+    let clusters: Vec<TnCluster> = tn_clusters(s);
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < len(clusters) {
+        total = total + clusters[i].width;
+        i = i + 1;
+    }
+    return total;
+}
+
+// Notty.I.string: empty/zero-width text is void 0 1. Control
+// or malformed text raises in notty; sanitize_segment makes
+// that unreachable from image_of_line, and the modeled
+// callers never pass such text.
+fn tn_image_string(attr: TnAttr, s: Str) -> TnImage {
+    let w: i64 = tn_text_width(s);
+    let pieces: Vec<TnPiece> = Vec::new();
+    if w > 0 {
+        pieces.push(TnPiece {
+            kind: 1, attr: attr, text: s, width: w,
+        });
+    };
+    let rows: Vec<TnRow> = Vec::new();
+    rows.push(TnRow { pieces: pieces });
+    return TnImage { rows: rows, width: w, height: 1 };
+}
+
+// Notty.I.void.
+fn tn_image_void(w: i64, h: i64) -> TnImage {
+    if w < 1 && h < 1 { return tn_image_empty(); };
+    let width: i64 = tn_max(0, w);
+    let height: i64 = tn_max(0, h);
+    let rows: Vec<TnRow> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        let pieces: Vec<TnPiece> = Vec::new();
+        if width > 0 {
+            pieces.push(TnPiece {
+                kind: 0, attr: tn_attr_empty(),
+                text: str_empty(), width: width,
+            });
+        };
+        rows.push(TnRow { pieces: pieces });
+        y = y + 1;
+    }
+    return TnImage { rows: rows, width: width, height: height };
+}
+
+// Notty.I.char: w<1 or h<1 is void w h, else h rows of the
+// replicated character (tabulate).
+fn tn_image_char(attr: TnAttr, c: i64, w: i64, h: i64) -> TnImage {
+    if w < 1 || h < 1 { return tn_image_void(w, h); };
+    let text: Str = tn_repeat_byte(c, w);
+    let rows: Vec<TnRow> = Vec::new();
+    let y: i64 = 0;
+    while y < h {
+        let pieces: Vec<TnPiece> = Vec::new();
+        pieces.push(TnPiece {
+            kind: 1, attr: attr, text: text, width: w,
+        });
+        rows.push(TnRow { pieces: pieces });
+        y = y + 1;
+    }
+    return TnImage { rows: rows, width: w, height: h };
+}
+
+fn tn_row_padded(row: &TnRow, width: i64) -> TnRow {
+    let pieces: Vec<TnPiece> = Vec::new();
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < len(row.pieces) {
+        pieces.push(row.pieces[i]);
+        total = total + row.pieces[i].width;
+        i = i + 1;
+    }
+    if total < width {
+        pieces.push(TnPiece {
+            kind: 0, attr: tn_attr_empty(),
+            text: str_empty(), width: width - total,
+        });
+    };
+    return TnRow { pieces: pieces };
+}
+
+// Notty.I.(<|>).
+fn tn_hcat(a: &TnImage, b: &TnImage) -> TnImage {
+    if a.height == 0 && a.width == 0 { return tn_clone_image(b); };
+    if b.height == 0 && b.width == 0 { return tn_clone_image(a); };
+    let width: i64 = a.width + b.width;
+    let height: i64 = tn_max(a.height, b.height);
+    let rows: Vec<TnRow> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        let pieces: Vec<TnPiece> = Vec::new();
+        if y < a.height {
+            let left: TnRow = tn_row_padded(&a.rows[y], a.width);
+            let i: i64 = 0;
+            while i < len(left.pieces) {
+                pieces.push(left.pieces[i]);
+                i = i + 1;
+            }
+        } else if a.width > 0 {
+            pieces.push(TnPiece {
+                kind: 0, attr: tn_attr_empty(),
+                text: str_empty(), width: a.width,
+            });
+        };
+        if y < b.height {
+            let right: TnRow = tn_row_padded(&b.rows[y], b.width);
+            let i: i64 = 0;
+            while i < len(right.pieces) {
+                pieces.push(right.pieces[i]);
+                i = i + 1;
+            }
+        } else if b.width > 0 {
+            pieces.push(TnPiece {
+                kind: 0, attr: tn_attr_empty(),
+                text: str_empty(), width: b.width,
+            });
+        };
+        rows.push(TnRow { pieces: pieces });
+        y = y + 1;
+    }
+    return TnImage { rows: rows, width: width, height: height };
+}
+
+// Notty.I.(<->).
+fn tn_vcat(a: &TnImage, b: &TnImage) -> TnImage {
+    if a.height == 0 && a.width == 0 { return tn_clone_image(b); };
+    if b.height == 0 && b.width == 0 { return tn_clone_image(a); };
+    let width: i64 = tn_max(a.width, b.width);
+    let rows: Vec<TnRow> = Vec::new();
+    let y: i64 = 0;
+    while y < a.height {
+        rows.push(tn_row_padded(&a.rows[y], width));
+        y = y + 1;
+    }
+    y = 0;
+    while y < b.height {
+        rows.push(tn_row_padded(&b.rows[y], width));
+        y = y + 1;
+    }
+    return TnImage {
+        rows: rows, width: width, height: a.height + b.height,
+    };
+}
+
+// Cap.sgr for ansi; dumb emits nothing.
+fn tn_cap_sgr(cap: i64, attr: TnAttr) -> Str {
+    if cap != 0 { return str_empty(); };
+    let out: Str = tn_cat(tn_esc(), tn_s("[0"));
+    let tag_fg: i64 = (attr.fg & 0x03000000) >> 24;
+    if tag_fg == 1 {
+        let c: i64 = attr.fg & 0xFF;
+        if c < 8 {
+            out = tn_cat3(out, tn_s(";"), tn_i64_str(c + 30));
+        } else if c < 16 {
+            out = tn_cat3(out, tn_s(";"), tn_i64_str(c + 82));
+        } else {
+            out = tn_cat3(out, tn_s(";38;5;"), tn_i64_str(c));
+        };
+    } else if tag_fg != 0 {
+        out = tn_cat3(out, tn_s(";38;2;"), tn_i64_str((attr.fg >> 16) & 0xFF));
+        out = tn_cat3(out, tn_s(";"), tn_i64_str((attr.fg >> 8) & 0xFF));
+        out = tn_cat3(out, tn_s(";"), tn_i64_str(attr.fg & 0xFF));
+    };
+    let tag_bg: i64 = (attr.bg & 0x03000000) >> 24;
+    if tag_bg == 1 {
+        let c: i64 = attr.bg & 0xFF;
+        if c < 8 {
+            out = tn_cat3(out, tn_s(";"), tn_i64_str(c + 40));
+        } else if c < 16 {
+            out = tn_cat3(out, tn_s(";"), tn_i64_str(c + 92));
+        } else {
+            out = tn_cat3(out, tn_s(";48;5;"), tn_i64_str(c));
+        };
+    } else if tag_bg != 0 {
+        out = tn_cat3(out, tn_s(";48;2;"), tn_i64_str((attr.bg >> 16) & 0xFF));
+        out = tn_cat3(out, tn_s(";"), tn_i64_str((attr.bg >> 8) & 0xFF));
+        out = tn_cat3(out, tn_s(";"), tn_i64_str(attr.bg & 0xFF));
+    };
+    if attr.st != 0 {
+        let sts: Vec<Str> = Vec::new();
+        sts.push(tn_s(";1")); sts.push(tn_s(";3"));
+        sts.push(tn_s(";4")); sts.push(tn_s(";5"));
+        sts.push(tn_s(";7"));
+        let f: i64 = attr.st;
+        let i: i64 = 0;
+        while f != 0 && i < len(sts) {
+            if (f & 1) != 0 { out = tn_cat(out, sts[i]); };
+            f = f >> 1;
+            i = i + 1;
+        }
+    };
+    return tn_cat(out, tn_s("m"));
+}
+
+// Text.sub + Text.to_buffer cell slice [x, x+w) of a segment:
+// a wide cluster cut by either edge renders as spaces.
+fn tn_text_slice(text: Str, x: i64, w: i64) -> Str {
+    let clusters: Vec<TnCluster> = tn_clusters(text);
+    let out: Str = str_empty();
+    let pos: i64 = 0;
+    let i: i64 = 0;
+    while i < len(clusters) {
+        let cw: i64 = clusters[i].width;
+        if cw == 0 {
+            if pos >= x && pos < x + w {
+                out = tn_cat(out, clusters[i].text);
+            };
+        } else if pos >= x && pos + cw <= x + w {
+            out = tn_cat(out, clusters[i].text);
+        } else {
+            let cell: i64 = pos;
+            while cell < pos + cw {
+                if cell >= x && cell < x + w {
+                    out = tn_cat(out, tn_s(" "));
+                };
+                cell = cell + 1;
+            }
+        };
+        pos = pos + cw;
+        i = i + 1;
+    }
+    return out;
+}
+
+// Render op: kind 0 End 1 Skip 2 Text.
+struct TnOp {
+    kind: i64,
+    n: i64,
+    attr: TnAttr,
+    text: Str,
+}
+
+// Operation.scan at x=0 (the only offset this module uses),
+// then Render.line. cap: 0 ansi, 1 dumb.
+fn tn_render_row(cap: i64, width: i64, image: &TnImage, y: i64) -> Str {
+    let ops: Vec<TnOp> = Vec::new();
+    if y >= 0 && y < image.height {
+        let row: TnRow = image.rows[y];
+        let pos: i64 = 0;
+        let i: i64 = 0;
+        while i < len(row.pieces) && pos < width {
+            let piece: TnPiece = row.pieces[i];
+            let take: i64 = tn_min(piece.width, width - pos);
+            if piece.kind == 0 {
+                if take > 0 {
+                    ops.push(TnOp {
+                        kind: 1, n: take,
+                        attr: tn_attr_empty(), text: str_empty(),
+                    });
+                };
+            } else if take > 0 {
+                ops.push(TnOp {
+                    kind: 2, n: take, attr: piece.attr,
+                    text: tn_text_slice(piece.text, 0, take),
+                });
+            };
+            pos = pos + piece.width;
+            i = i + 1;
+        }
+    };
+    // Operation.skip drops a trailing skip into End and merges
+    // adjacent skips; Render.line erases before the final op.
+    let merged: Vec<TnOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ops) {
+        if ops[i].kind == 1 && len(merged) > 0
+            && merged[len(merged) - 1].kind == 1 {
+            let prev: TnOp = merged[len(merged) - 1];
+            merged[len(merged) - 1] = TnOp {
+                kind: 1, n: prev.n + ops[i].n,
+                attr: prev.attr, text: prev.text,
+            };
+        } else {
+            merged.push(ops[i]);
+        };
+        i = i + 1;
+    }
+    let last_text: i64 = -1;
+    i = 0;
+    while i < len(merged) {
+        if merged[i].kind == 2 { last_text = i; };
+        i = i + 1;
+    }
+    let out: Str = str_empty();
+    if last_text < 0 {
+        // line End: erase only.
+        out = tn_cat(out, tn_cap_sgr(cap, tn_attr_empty()));
+        if cap == 0 { out = tn_cat3(out, tn_esc(), tn_s("[K")); };
+        return out;
+    };
+    i = 0;
+    while i <= last_text {
+        if i == last_text {
+            out = tn_cat(out, tn_cap_sgr(cap, tn_attr_empty()));
+            if cap == 0 { out = tn_cat3(out, tn_esc(), tn_s("[K")); };
+        };
+        if merged[i].kind == 1 {
+            if cap == 0 {
+                out = tn_cat3(out, tn_esc(), tn_s("[0m"));
+            };
+            out = tn_cat(out, tn_spaces(merged[i].n));
+        } else {
+            out = tn_cat(out, tn_cap_sgr(cap, merged[i].attr));
+            out = tn_cat(out, merged[i].text);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Notty.Render.to_buffer at offset (0,0): lines joined by
+// cap.newline, final sgr empty. Height 0 renders "".
+fn tn_render_to_buffer(cap: i64, width: i64, height: i64,
+                       image: &TnImage) -> Str {
+    let out: Str = str_empty();
+    let y: i64 = 0;
+    while y < height {
+        if y > 0 {
+            if cap == 0 {
+                out = tn_cat3(out, tn_esc(), tn_s("E"));
+            } else {
+                out = tn_cat(out, tn_s("\n"));
+            };
+        };
+        out = tn_cat(out, tn_render_row(cap, width, image, y));
+        y = y + 1;
+    }
+    if height > 0 {
+        out = tn_cat(out, tn_cap_sgr(cap, tn_attr_empty()));
+    };
+    return out;
+}
+
+// ---------- render lines -> image (lib/tui_notty.ml:24-573) ----------
+
+fn tn_clamp_channel(v: i64) -> i64 { return tn_max(0, tn_min(255, v)); }
+
+fn tn_sgr_num(p: Str) -> i64 {
+    if tn_len(p) == 0 { return 0; };
+    match tn_int_opt(p) {
+        Option::Some(n) => { return n; },
+        Option::None => { return -1; }
+    };
+}
+
+fn tn_parse_sgr_params(raw: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let segments: Vec<Str> = tn_split_on_char(59, raw);
+    let i: i64 = 0;
+    while i < len(segments) {
+        let segment: Str = segments[i];
+        if tn_contains(segment, tn_s(":")) {
+            let parts: Vec<Str> = tn_split_on_char(58, segment);
+            let nums: Vec<i64> = Vec::new();
+            let j: i64 = 0;
+            while j < len(parts) {
+                nums.push(tn_sgr_num(parts[j]));
+                j = j + 1;
+            }
+            let normalized: bool = false;
+            if len(nums) == 6 && (nums[0] == 38 || nums[0] == 48)
+                && nums[1] == 2 {
+                out.push(nums[0]); out.push(2);
+                out.push(nums[3]); out.push(nums[4]); out.push(nums[5]);
+                normalized = true;
+            } else if len(nums) == 5 && (nums[0] == 38 || nums[0] == 48)
+                && nums[1] == 2 {
+                out.push(nums[0]); out.push(2);
+                out.push(nums[2]); out.push(nums[3]); out.push(nums[4]);
+                normalized = true;
+            } else if len(nums) == 3 && (nums[0] == 38 || nums[0] == 48)
+                && nums[1] == 5 {
+                out.push(nums[0]); out.push(5); out.push(nums[2]);
+                normalized = true;
+            };
+            if !normalized {
+                let k: i64 = 0;
+                while k < len(nums) {
+                    out.push(nums[k]);
+                    k = k + 1;
+                }
+            };
+        } else {
+            out.push(tn_sgr_num(segment));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TnSgrState {
+    fg: Option<i64>,
+    bg: Option<i64>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    blink: bool,
+    reverse: bool,
+}
+
+fn tn_sgr_empty() -> TnSgrState {
+    return TnSgrState {
+        fg: Option::None, bg: Option::None, bold: false,
+        italic: false, underline: false, blink: false,
+        reverse: false,
+    };
+}
+
+fn tn_clone_sgr(s: &TnSgrState) -> TnSgrState {
+    return TnSgrState {
+        fg: tn_clone_opt_i64(s.fg), bg: tn_clone_opt_i64(s.bg),
+        bold: s.bold, italic: s.italic, underline: s.underline,
+        blink: s.blink, reverse: s.reverse,
+    };
+}
+
+fn tn_attr_of_sgr_state(default_bg: Option<i64>,
+                        state: &TnSgrState) -> TnAttr {
+    let attr: TnAttr = tn_attr_empty();
+    match state.fg {
+        Option::Some(color) => {
+            attr = tn_attr_cat(attr, tn_attr_fg(color));
+        },
+        Option::None => {}
+    };
+    match state.bg {
+        Option::Some(color) => {
+            attr = tn_attr_cat(attr, tn_attr_bg(color));
+        },
+        Option::None => {
+            match default_bg {
+                Option::Some(color) => {
+                    attr = tn_attr_cat(attr, tn_attr_bg(color));
+                },
+                Option::None => {}
+            };
+        }
+    };
+    if state.bold { attr = tn_attr_cat(attr, tn_attr_st(1)); };
+    if state.italic { attr = tn_attr_cat(attr, tn_attr_st(2)); };
+    if state.underline { attr = tn_attr_cat(attr, tn_attr_st(4)); };
+    if state.blink { attr = tn_attr_cat(attr, tn_attr_st(8)); };
+    if state.reverse { attr = tn_attr_cat(attr, tn_attr_st(16)); };
+    return attr;
+}
+
+fn tn_sgr_ansi_color(n: i64) -> i64 {
+    let c: TuColor = tn_ansi_to_rgba(tn_clamp_channel(n));
+    return tn_rgb_888(c.r, c.g, c.b).color;
+}
+
+fn tn_sgr_rgb(r: i64, g: i64, b: i64) -> i64 {
+    return tn_rgb_888(
+        tn_clamp_channel(r), tn_clamp_channel(g),
+        tn_clamp_channel(b)).color;
+}
+
+fn tn_sgr_apply(current: &TnSgrState, params: &Vec<i64>) -> TnSgrState {
+    let state: TnSgrState = tn_clone_sgr(current);
+    let i: i64 = 0;
+    while i < len(params) {
+        let p: i64 = params[i];
+        let step: i64 = 1;
+        if p == 0 { state = tn_sgr_empty(); }
+        else if p == 1 { state.bold = true; }
+        else if p == 2 {}
+        else if p == 3 { state.italic = true; }
+        else if p == 4 { state.underline = true; }
+        else if p == 5 { state.blink = true; }
+        else if p == 7 { state.reverse = true; }
+        else if p == 9 {}
+        else if p == 22 { state.bold = false; }
+        else if p == 23 { state.italic = false; }
+        else if p == 24 { state.underline = false; }
+        else if p == 25 { state.blink = false; }
+        else if p == 27 { state.reverse = false; }
+        else if p == 39 { state.fg = Option::None; }
+        else if p == 49 { state.bg = Option::None; }
+        else if (p == 38 || p == 48) && i + 4 < len(params)
+            && params[i + 1] == 2 {
+            let color: i64 = tn_sgr_rgb(
+                params[i + 2], params[i + 3], params[i + 4]);
+            if p == 38 { state.fg = Option::Some(color); }
+            else { state.bg = Option::Some(color); };
+            step = 5;
+        }
+        else if (p == 38 || p == 48) && i + 2 < len(params)
+            && params[i + 1] == 5 {
+            let color: i64 = tn_sgr_ansi_color(params[i + 2]);
+            if p == 38 { state.fg = Option::Some(color); }
+            else { state.bg = Option::Some(color); };
+            step = 3;
+        }
+        else if p >= 30 && p <= 37 {
+            state.fg = Option::Some(tn_sgr_ansi_color(p - 30));
+        }
+        else if p >= 40 && p <= 47 {
+            state.bg = Option::Some(tn_sgr_ansi_color(p - 40));
+        }
+        else if p >= 90 && p <= 97 {
+            state.fg = Option::Some(tn_sgr_ansi_color(p - 90 + 8));
+        }
+        else if p >= 100 && p <= 107 {
+            state.bg = Option::Some(tn_sgr_ansi_color(p - 100 + 8));
+        };
+        i = i + step;
+    }
+    return state;
+}
+
+struct TnSanitized {
+    text: Str,
+    col: i64,
+}
+
+fn tn_sanitize_segment(col_in: i64, text_in: Str) -> TnSanitized {
+    let text: Str = tn_utf8_sanitize(text_in);
+    let out: Str = str_empty();
+    let col: i64 = col_in;
+    let i: i64 = 0;
+    let n: i64 = tn_len(text);
+    while i < n {
+        let c: i64 = tn_byte(text, i);
+        if c == 9 {
+            let spaces: i64 = 8 - (col % 8);
+            out = tn_cat(out, tn_spaces(spaces));
+            col = col + spaces;
+            i = i + 1;
+        } else if c < 0x20 || c == 0x7F {
+            i = i + 1;
+        } else if c >= 0xC2 && c < 0xE0 && i + 1 < n
+            && tn_byte(text, i + 1) >= 0x80
+            && tn_byte(text, i + 1) < 0xA0 {
+            i = i + 2;
+        } else {
+            let size: i64 = 1;
+            if c < 0x80 { size = 1; }
+            else if c < 0xE0 { size = 2; }
+            else if c < 0xF0 { size = 3; }
+            else { size = 4; };
+            size = tn_min(size, n - i);
+            out = tn_cat(out, tn_sub(text, i, size));
+            col = col + 1;
+            i = i + size;
+        };
+    }
+    return TnSanitized { text: out, col: col };
+}
+
+// cat_balanced with join kind 0 = vcat (<->), 1 = hcat (<|>).
+fn tn_cat_balanced(join: i64, images: &Vec<TnImage>) -> TnImage {
+    let current: Vec<TnImage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(images) {
+        current.push(tn_clone_image(&images[i]));
+        i = i + 1;
+    }
+    if len(current) == 0 { return tn_image_empty(); };
+    while len(current) > 1 {
+        let next: Vec<TnImage> = Vec::new();
+        let j: i64 = 0;
+        while j < len(current) {
+            if j + 1 < len(current) {
+                if join == 0 {
+                    next.push(tn_vcat(&current[j], &current[j + 1]));
+                } else {
+                    next.push(tn_hcat(&current[j], &current[j + 1]));
+                };
+                j = j + 2;
+            } else {
+                next.push(tn_clone_image(&current[j]));
+                j = j + 1;
+            };
+        }
+        current = next;
+    }
+    return current[0];
+}
+
+fn tn_vcat_balanced(images: &Vec<TnImage>) -> TnImage {
+    return tn_cat_balanced(0, images);
+}
+
+fn tn_hcat_balanced(images: &Vec<TnImage>) -> TnImage {
+    return tn_cat_balanced(1, images);
+}
+
+fn tn_image_of_line_uncached(default_bg: Option<i64>,
+                             line: Str) -> TnImage {
+    let len_line: i64 = tn_len(line);
+    let col: i64 = 0;
+    let segments: Vec<TnImage> = Vec::new();
+    let state: TnSgrState = tn_sgr_empty();
+    let stack: Vec<TnSgrState> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < len_line {
+        if tn_byte(line, i) == 27 && i + 1 < len_line
+            && tn_byte(line, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < len_line && tn_byte(line, j) != 109 {
+                j = j + 1;
+            }
+            if j < len_line {
+                if i > start {
+                    let s: TnSanitized = tn_sanitize_segment(
+                        col, tn_slice(line, start, i));
+                    col = s.col;
+                    if tn_len(s.text) > 0 {
+                        segments.push(tn_image_string(
+                            tn_attr_of_sgr_state(default_bg, &state),
+                            s.text));
+                    };
+                };
+                let params: Vec<i64> = tn_parse_sgr_params(
+                    tn_slice(line, i + 2, j));
+                if len(params) == 1 && params[0] == 0 {
+                    if len(stack) > 0 {
+                        state = tn_clone_sgr(&stack[len(stack) - 1]);
+                        let kept: Vec<TnSgrState> = Vec::new();
+                        let k: i64 = 0;
+                        while k < len(stack) - 1 {
+                            kept.push(tn_clone_sgr(&stack[k]));
+                            k = k + 1;
+                        }
+                        stack = kept;
+                    } else {
+                        state = tn_sgr_empty();
+                    };
+                } else {
+                    let all_toggles: bool = len(params) > 0;
+                    let k: i64 = 0;
+                    while k < len(params) {
+                        let p: i64 = params[k];
+                        if p != 7 && p != 22 && p != 23 && p != 24
+                            && p != 25 && p != 27 && p != 39
+                            && p != 49 {
+                            all_toggles = false;
+                        };
+                        k = k + 1;
+                    }
+                    if all_toggles {
+                        state = tn_sgr_apply(&state, &params);
+                        let mapped: Vec<TnSgrState> = Vec::new();
+                        let m: i64 = 0;
+                        while m < len(stack) {
+                            mapped.push(tn_sgr_apply(&stack[m], &params));
+                            m = m + 1;
+                        }
+                        stack = mapped;
+                    } else {
+                        stack.push(tn_clone_sgr(&state));
+                        state = tn_sgr_apply(&state, &params);
+                    };
+                };
+                start = j + 1;
+                i = j + 1;
+            } else {
+                i = i + 1;
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+    if len_line > start {
+        let s: TnSanitized = tn_sanitize_segment(
+            col, tn_slice(line, start, len_line));
+        col = s.col;
+        if tn_len(s.text) > 0 {
+            segments.push(tn_image_string(
+                tn_attr_of_sgr_state(default_bg, &state), s.text));
+        };
+    };
+    if len(segments) == 0 { return tn_image_empty(); };
+    return tn_hcat_balanced(&segments);
+}
+
+fn tn_opt_i64_eq(a: Option<i64>, b: Option<i64>) -> bool {
+    match a {
+        Option::Some(x) => {
+            match b {
+                Option::Some(y) => { return x == y; },
+                Option::None => { return false; }
+            };
+        },
+        Option::None => {
+            match b {
+                Option::Some(y) => { return false; },
+                Option::None => { return true; }
+            };
+        }
+    };
+}
+
+fn tn_image_of_line(host: &TnHost, default_bg: Option<i64>,
+                    line: Str) -> TnImage {
+    if tn_len(line) > 4096 {
+        return tn_image_of_line_uncached(default_bg, line);
+    };
+    let i: i64 = 0;
+    while i < len(host.line_cache) {
+        if tn_eq(host.line_cache[i].line, line)
+            && tn_opt_i64_eq(host.line_cache[i].bg, default_bg) {
+            return tn_clone_image(&host.line_cache[i].image);
+        };
+        i = i + 1;
+    }
+    let image: TnImage = tn_image_of_line_uncached(default_bg, line);
+    if len(host.line_cache) >= 4096 {
+        // Evict half. The original iterates the Hashtbl in
+        // unspecified order; the model drops the oldest half
+        // (cache contents are not observable in output).
+        let kept: Vec<TnLineCacheEntry> = Vec::new();
+        let k: i64 = 2048;
+        while k < len(host.line_cache) {
+            kept.push(host.line_cache[k]);
+            k = k + 1;
+        }
+        host.line_cache = kept;
+    };
+    let replaced: bool = false;
+    i = 0;
+    while i < len(host.line_cache) {
+        if tn_eq(host.line_cache[i].line, line) {
+            host.line_cache[i] = TnLineCacheEntry {
+                line: line, bg: tn_clone_opt_i64(default_bg),
+                image: tn_clone_image(&image),
+            };
+            replaced = true;
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        host.line_cache.push(TnLineCacheEntry {
+            line: line, bg: tn_clone_opt_i64(default_bg),
+            image: tn_clone_image(&image),
+        });
+    };
+    return image;
+}
+
+fn tn_notty_color(c: TuColor) -> i64 {
+    return tn_rgb_888(
+        tn_clamp_channel(c.r), tn_clamp_channel(c.g),
+        tn_clamp_channel(c.b)).color;
+}
+
+struct TnUrlRange {
+    start: i64,
+    stop: i64,
+    href: Str,
+}
+
+fn tn_url_ranges(text: Str) -> Vec<TnUrlRange> {
+    let n: i64 = tn_len(text);
+    let out: Vec<TnUrlRange> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let is_https: bool = tn_starts_with(
+            tn_slice(text, i, n), tn_s("https://"));
+        let is_http: bool = tn_starts_with(
+            tn_slice(text, i, n), tn_s("http://"));
+        if is_http || is_https {
+            let raw_end: i64 = i;
+            while raw_end < n {
+                let c: i64 = tn_byte(text, raw_end);
+                if c == 32 || c == 9 || c == 10 || c == 13
+                    || c == 60 || c == 62 || c == 34 || c == 39
+                    || c == 96 {
+                    raw_end = n + 1;
+                } else {
+                    raw_end = raw_end + 1;
+                };
+            }
+            if raw_end > n { raw_end = tn_min(raw_end, n); };
+            // recompute: extend stopped at first non-url char
+            raw_end = i;
+            let extending: bool = true;
+            while extending && raw_end < n {
+                let c: i64 = tn_byte(text, raw_end);
+                if c == 32 || c == 9 || c == 10 || c == 13
+                    || c == 60 || c == 62 || c == 34 || c == 39
+                    || c == 96 {
+                    extending = false;
+                } else {
+                    raw_end = raw_end + 1;
+                };
+            }
+            let stop: i64 = raw_end;
+            while stop > i {
+                let c: i64 = tn_byte(text, stop - 1);
+                if c == 41 || c == 44 || c == 46 || c == 59
+                    || c == 58 || c == 33 || c == 63 || c == 93 {
+                    stop = stop - 1;
+                } else {
+                    stop = -stop;
+                };
+            }
+            if stop < 0 { stop = -stop; };
+            let href: Str = tn_slice(text, i, stop);
+            let host_start: i64 = i + 7;
+            if is_https { host_start = i + 8; };
+            if stop > host_start {
+                out.push(TnUrlRange {
+                    start: i, stop: stop, href: href,
+                });
+            };
+            i = raw_end;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn tn_osc8(href: Str, text: Str) -> Str {
+    return tn_cat3(
+        tn_cat3(tn_esc(), tn_s("]8;;"), href),
+        tn_cat3(tn_esc(), tn_s("\\"), text),
+        tn_cat3(tn_esc(), tn_s("]8;;"), tn_cat(tn_esc(), tn_s("\\"))));
+}
+
+fn tn_link_at_lines(lines: &Vec<Str>, x: i64, y: i64) -> Option<Str> {
+    if y < 0 || y >= len(lines) { return Option::None; };
+    let line: Str = lines[y];
+    let ranges: Vec<TnUrlRange> = tn_url_ranges(line);
+    let i: i64 = 0;
+    while i < len(ranges) {
+        let col_start: i64 = tu_text_width(
+            tn_slice(line, 0, ranges[i].start));
+        let col_stop: i64 = col_start + tu_text_width(
+            tn_slice(line, ranges[i].start, ranges[i].stop));
+        if x >= col_start && x < col_stop {
+            return Option::Some(ranges[i].href);
+        };
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn tn_image_of_lines(host: &TnHost, default_bg: Option<i64>,
+                     width_in: Option<i64>, height_in: Option<i64>,
+                     lines: &Vec<Str>) -> TnImage {
+    let images: Vec<TnImage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        images.push(tn_image_of_line(host, default_bg, lines[i]));
+        i = i + 1;
+    }
+    let width: i64 = 0;
+    match width_in {
+        Option::Some(w) => { width = tn_max(0, w); },
+        Option::None => {
+            let k: i64 = 0;
+            while k < len(images) {
+                width = tn_max(width, images[k].width);
+                k = k + 1;
+            }
+        }
+    };
+    let fill_attr: TnAttr = tn_attr_empty();
+    match default_bg {
+        Option::Some(color) => {
+            fill_attr = tn_attr_cat(
+                tn_attr_empty(), tn_attr_bg(color));
+        },
+        Option::None => {}
+    };
+    let padded: Vec<TnImage> = Vec::new();
+    i = 0;
+    while i < len(images) {
+        let missing: i64 = width - images[i].width;
+        if missing <= 0 {
+            padded.push(tn_clone_image(&images[i]));
+        } else {
+            let fill: TnImage = tn_image_char(fill_attr, 32, missing, 1);
+            padded.push(tn_hcat(&images[i], &fill));
+        };
+        i = i + 1;
+    }
+    let image: TnImage = tn_vcat_balanced(&padded);
+    match height_in {
+        Option::Some(frame_height) => {
+            if image.height < frame_height {
+                let missing: i64 = frame_height - image.height;
+                let fill: TnImage = tn_image_char(
+                    fill_attr, 32, width, missing);
+                return tn_vcat(&image, &fill);
+            };
+            return image;
+        },
+        Option::None => { return image; }
+    };
+}
+
+fn tn_dim_channel(c: i64) -> i64 {
+    return tn_clamp_channel(c) * (255 - 150) / 255;
+}
+
+fn tn_dim_color(c: TuColor) -> TuColor {
+    return TuColor {
+        r: tn_dim_channel(c.r), g: tn_dim_channel(c.g),
+        b: tn_dim_channel(c.b), a: c.a,
+    };
+}
+
+fn tn_dim_line(line: Str) -> Str {
+    let len_line: i64 = tn_len(line);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len_line {
+        if tn_byte(line, i) == 27 && i + 1 < len_line
+            && tn_byte(line, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < len_line && tn_byte(line, j) != 109 {
+                j = j + 1;
+            }
+            if j < len_line {
+                let params: Vec<i64> = tn_parse_sgr_params(
+                    tn_slice(line, i + 2, j));
+                let dimmed: Vec<i64> = Vec::new();
+                let k: i64 = 0;
+                while k < len(params) {
+                    if (params[k] == 38 || params[k] == 48)
+                        && k + 4 < len(params) && params[k + 1] == 2 {
+                        dimmed.push(params[k]);
+                        dimmed.push(2);
+                        dimmed.push(tn_dim_channel(params[k + 2]));
+                        dimmed.push(tn_dim_channel(params[k + 3]));
+                        dimmed.push(tn_dim_channel(params[k + 4]));
+                        k = k + 5;
+                    } else {
+                        dimmed.push(params[k]);
+                        k = k + 1;
+                    };
+                }
+                let parts: Vec<Str> = Vec::new();
+                let m: i64 = 0;
+                while m < len(dimmed) {
+                    parts.push(tn_i64_str(dimmed[m]));
+                    m = m + 1;
+                }
+                out = tn_cat3(out, tn_esc(), tn_s("["));
+                out = tn_cat(out, tn_join(&parts, tn_s(";")));
+                out = tn_cat(out, tn_s("m"));
+                i = j + 1;
+            } else {
+                out = tn_cat(out, tn_byte_str(tn_byte(line, i)));
+                i = i + 1;
+            };
+        } else {
+            out = tn_cat(out, tn_byte_str(tn_byte(line, i)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn tn_dim_line_cached(host: &TnHost, line: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(host.dim_cache) {
+        if tn_eq(host.dim_cache[i].line, line) {
+            return host.dim_cache[i].dimmed;
+        };
+        i = i + 1;
+    }
+    let dimmed: Str = tn_dim_line(line);
+    if tn_len(line) <= 4096 {
+        if len(host.dim_cache) >= 1024 {
+            host.dim_cache = Vec::new();
+        };
+        host.dim_cache.push(TnDimEntry { line: line, dimmed: dimmed });
+    };
+    return dimmed;
+}
+
+fn tn_dim_lines(host: &TnHost, lines: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        out.push(tn_dim_line_cached(host, lines[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_dim_image_of_lines(host: &TnHost, default_bg: Option<TuColor>,
+                         width_in: Option<i64>,
+                         height_in: Option<i64>,
+                         lines: &Vec<Str>) -> TnImage {
+    let bg: Option<i64> = Option::None;
+    match default_bg {
+        Option::Some(c) => {
+            bg = Option::Some(tn_notty_color(tn_dim_color(c)));
+        },
+        Option::None => {}
+    };
+    let dimmed: Vec<Str> = tn_dim_lines(host, lines);
+    return tn_image_of_lines(host, bg, width_in, height_in, &dimmed);
+}
+
+fn tn_image_of_state(host: &TnHost, width: i64, height: i64,
+                     state: &TuState) -> TnImage {
+    let lines: Vec<Str> = tu_render_lines(
+        Option::None, width, height, state, &host.fs, host.home);
+    return tn_image_of_lines(
+        host,
+        Option::Some(tn_notty_color(state.theme.background_base)),
+        Option::Some(width), Option::Some(height), &lines);
+}
+
+fn tn_image_of_dialog(host: &TnHost, width: i64, height: i64,
+                      dialog: &TnDialogState) -> TnImage {
+    let lines: Vec<Str> = tn_dialog_render_lines(width, height, dialog);
+    return tn_image_of_lines(
+        host, Option::Some(tn_notty_color(dialog.theme_bg)),
+        Option::Some(width), Option::Some(height), &lines);
+}
+
+// cap: 0 ansi, 1 dumb (the original default).
+fn tn_render_to_string(cap: i64, width: i64, height: i64,
+                       image: &TnImage) -> Str {
+    return tn_render_to_buffer(cap, width, height, image);
+}
+
+// ---------- frame diff renderer (lib/tui_notty.ml:575-1153) ----------
+
+fn tn_env_set(host: &TnHost, name: Str) -> bool {
+    match tn_getenv(host, name) {
+        Option::Some(value) => { return tn_len(value) > 0; },
+        Option::None => { return false; }
+    };
+}
+
+fn tn_term_name(host: &TnHost) -> Str {
+    match tn_getenv(host, tn_s("TERM")) {
+        Option::Some(value) => { return value; },
+        Option::None => { return str_empty(); }
+    };
+}
+
+fn tn_term_has(host: &TnHost, prefix: Str) -> bool {
+    return tn_starts_with(tn_term_name(host), prefix);
+}
+
+fn tn_remote_session(host: &TnHost) -> bool {
+    return tn_env_set(host, tn_s("SSH_CONNECTION"))
+        || tn_env_set(host, tn_s("SSH_CLIENT"))
+        || tn_env_set(host, tn_s("SSH_TTY"))
+        || tn_env_set(host, tn_s("MOSH_CONNECTION"));
+}
+
+fn tn_multiplexer_session(host: &TnHost) -> bool {
+    return tn_env_set(host, tn_s("TMUX"))
+        || tn_env_set(host, tn_s("STY"))
+        || tn_env_set(host, tn_s("ZELLIJ"))
+        || tn_term_has(host, tn_s("tmux"))
+        || tn_term_has(host, tn_s("screen"))
+        || tn_term_has(host, tn_s("zellij"));
+}
+
+fn tn_caps_mode_supported(host: &TnHost, mode: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(host.caps_modes) {
+        if host.caps_modes[i].mode == mode {
+            return host.caps_modes[i].supported;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tn_take_focus_repaint(host: &TnHost) -> bool {
+    let pending: bool = host.focus_repaint_pending;
+    host.focus_repaint_pending = false;
+    return pending;
+}
+
+fn tn_note_caps_mode(host: &TnHost, mode: i64, ps: i64) {
+    let supported: bool = ps != 0;
+    let replaced: bool = false;
+    let i: i64 = 0;
+    while i < len(host.caps_modes) {
+        if host.caps_modes[i].mode == mode {
+            host.caps_modes[i] = TnModeEntry {
+                mode: mode, supported: supported,
+            };
+            replaced = true;
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        host.caps_modes.push(TnModeEntry {
+            mode: mode, supported: supported,
+        });
+    };
+    host.caps_answered = true;
+    if mode == 2026 {
+        host.sync_reported = Option::Some(supported);
+    };
+}
+
+fn tn_note_sync_reported(host: &TnHost, supported: bool) {
+    host.sync_reported = Option::Some(supported);
+    host.caps_answered = true;
+}
+
+fn tn_note_caps_answered(host: &TnHost) {
+    host.caps_answered = true;
+}
+
+fn tn_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return -1;
+}
+
+fn tn_hex_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i + 1 < tn_len(text) {
+        let hi: i64 = tn_hex_value(tn_byte(text, i));
+        let lo: i64 = tn_hex_value(tn_byte(text, i + 1));
+        if hi >= 0 && lo >= 0 {
+            out.push((hi * 16 + lo) as u8);
+        };
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn tn_note_xtgettcap(host: &TnHost, body: Str) {
+    host.caps_answered = true;
+    if tn_len(body) > 3 && tn_eq(tn_sub(body, 0, 3), tn_s("1+r")) {
+        let rest: Str = tn_slice(body, 3, tn_len(body));
+        let entries: Vec<Str> = tn_split_on_char(59, rest);
+        let i: i64 = 0;
+        while i < len(entries) {
+            let entry: Str = entries[i];
+            let key: Str = entry;
+            let j: i64 = 0;
+            while j < tn_len(entry) {
+                if tn_byte(entry, j) == 61 {
+                    key = tn_slice(entry, 0, j);
+                    j = tn_len(entry);
+                } else {
+                    j = j + 1;
+                };
+            }
+            let decoded: Str = tn_hex_decode(key);
+            if tn_eq(decoded, tn_s("RGB")) || tn_eq(decoded, tn_s("Tc")) {
+                host.truecolor_reported = true;
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn tn_note_xtversion(host: &TnHost, body: Str) {
+    host.caps_answered = true;
+    if tn_len(body) > 2 && tn_eq(tn_sub(body, 0, 2), tn_s(">|")) {
+        let name: Str = tn_slice(body, 2, tn_len(body));
+        host.terminal_version = Option::Some(name);
+        let lower: Str = tn_lower(name);
+        let names: Vec<Str> = Vec::new();
+        names.push(tn_s("kitty")); names.push(tn_s("ghostty"));
+        names.push(tn_s("wezterm")); names.push(tn_s("foot"));
+        names.push(tn_s("xterm")); names.push(tn_s("iterm"));
+        names.push(tn_s("tmux")); names.push(tn_s("contour"));
+        names.push(tn_s("rio")); names.push(tn_s("alacritty"));
+        names.push(tn_s("tabby"));
+        let i: i64 = 0;
+        while i < len(names) {
+            if tn_contains(lower, names[i]) {
+                host.truecolor_reported = true;
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn tn_caps_query() -> Str {
+    let e: Str = tn_esc();
+    let out: Str = tn_cat3(e, tn_s("[?1016$p"), tn_cat3(e, tn_s("[?2027$p"), tn_s("")));
+    out = tn_cat3(out, e, tn_s("[?2031$p"));
+    out = tn_cat3(out, e, tn_s("[?1004$p"));
+    out = tn_cat3(out, e, tn_s("[?2004$p"));
+    out = tn_cat3(out, e, tn_s("[?2026$p"));
+    out = tn_cat3(out, e, tn_s("P+q524742;5463"));
+    out = tn_cat3(out, e, tn_s("\\"));
+    out = tn_cat3(out, e, tn_s("[>q"));
+    out = tn_cat3(out, e, tn_s("[?u"));
+    out = tn_cat3(out, e, tn_s("_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA"));
+    out = tn_cat3(out, e, tn_s("\\"));
+    out = tn_cat3(out, e, tn_s("[c"));
+    return out;
+}
+
+fn tn_synchronized_output(host: &TnHost) -> bool {
+    match tn_getenv(host, tn_s("OPENCODE_SYNC_OUTPUT")) {
+        Option::Some(value) => {
+            if tn_eq(value, tn_s("1")) || tn_eq(value, tn_s("true")) {
+                return true;
+            };
+            if tn_eq(value, tn_s("0")) || tn_eq(value, tn_s("false")) {
+                return false;
+            };
+        },
+        Option::None => {}
+    };
+    if tn_multiplexer_session(host) { return false; };
+    match host.sync_reported {
+        Option::Some(supported) => { return supported; },
+        Option::None => {}
+    };
+    if host.caps_answered { return false; };
+    let prefixes: Vec<Str> = Vec::new();
+    prefixes.push(tn_s("xterm-kitty")); prefixes.push(tn_s("wezterm"));
+    prefixes.push(tn_s("xterm-ghostty")); prefixes.push(tn_s("foot"));
+    prefixes.push(tn_s("contour")); prefixes.push(tn_s("rio"));
+    prefixes.push(tn_s("tabby"));
+    let i: i64 = 0;
+    while i < len(prefixes) {
+        if tn_term_has(host, prefixes[i]) { return true; };
+        i = i + 1;
+    }
+    if tn_env_set(host, tn_s("KITTY_WINDOW_ID"))
+        || tn_env_set(host, tn_s("WEZTERM_PANE"))
+        || tn_env_set(host, tn_s("GHOSTTY_RESOURCES_DIR"))
+        || tn_env_set(host, tn_s("WT_SESSION")) {
+        return true;
+    };
+    match tn_getenv(host, tn_s("TERM_PROGRAM")) {
+        Option::Some(value) => {
+            return tn_eq(value, tn_s("iTerm.app"))
+                || tn_eq(value, tn_s("WezTerm"))
+                || tn_eq(value, tn_s("ghostty"))
+                || tn_eq(value, tn_s("vscode"));
+        },
+        Option::None => { return false; }
+    };
+}
+
+fn tn_truecolor_terminal(host: &TnHost) -> bool {
+    match tn_getenv(host, tn_s("OPENTUI_FORCE_TRUECOLOR")) {
+        Option::Some(value) => {
+            if tn_eq(value, tn_s("1")) || tn_eq(value, tn_s("true")) {
+                return true;
+            };
+        },
+        Option::None => {}
+    };
+    if (tn_env_set(host, tn_s("STY"))
+        || tn_term_has(host, tn_s("screen")))
+        && !tn_env_set(host, tn_s("TMUX")) {
+        return false;
+    };
+    if host.truecolor_reported { return true; };
+    match tn_getenv(host, tn_s("COLORTERM")) {
+        Option::Some(value) => {
+            if tn_eq(value, tn_s("truecolor"))
+                || tn_eq(value, tn_s("24bit"))
+                || tn_eq(value, tn_s("yes")) {
+                return true;
+            };
+        },
+        Option::None => {}
+    };
+    if tn_remote_session(host) { return false; };
+    let prefixes: Vec<Str> = Vec::new();
+    prefixes.push(tn_s("xterm-kitty"));
+    prefixes.push(tn_s("xterm-ghostty"));
+    prefixes.push(tn_s("wezterm")); prefixes.push(tn_s("foot"));
+    prefixes.push(tn_s("alacritty")); prefixes.push(tn_s("contour"));
+    prefixes.push(tn_s("rio")); prefixes.push(tn_s("tabby"));
+    prefixes.push(tn_s("mintty"));
+    let i: i64 = 0;
+    while i < len(prefixes) {
+        if tn_term_has(host, prefixes[i]) { return true; };
+        i = i + 1;
+    }
+    if tn_env_set(host, tn_s("KITTY_WINDOW_ID"))
+        || tn_env_set(host, tn_s("WEZTERM_PANE"))
+        || tn_env_set(host, tn_s("GHOSTTY_RESOURCES_DIR"))
+        || tn_env_set(host, tn_s("WT_SESSION"))
+        || tn_env_set(host, tn_s("ALACRITTY_WINDOW_ID"))
+        || tn_env_set(host, tn_s("ALACRITTY_SOCKET")) {
+        return true;
+    };
+    match tn_getenv(host, tn_s("TERM_PROGRAM")) {
+        Option::Some(value) => {
+            return tn_eq(value, tn_s("iTerm.app"))
+                || tn_eq(value, tn_s("WezTerm"))
+                || tn_eq(value, tn_s("ghostty"))
+                || tn_eq(value, tn_s("vscode"))
+                || tn_eq(value, tn_s("WarpTerminal"))
+                || tn_eq(value, tn_s("Tabby"));
+        },
+        Option::None => { return false; }
+    };
+}
+
+fn tn_quantize_component(v: i64) -> i64 {
+    if v < 48 { return 0; };
+    if v < 115 { return 1; };
+    return (v - 35) / 40;
+}
+
+fn tn_quantize_rgb(r: i64, g: i64, b: i64) -> i64 {
+    if r == g && g == b && r > 8 && r < 248 {
+        return 232 + ((r - 8) / 10);
+    };
+    return 16 + (36 * tn_quantize_component(r))
+        + (6 * tn_quantize_component(g))
+        + tn_quantize_component(b);
+}
+
+// quantize_sgr: int_of_string failure returns seq unchanged
+// (the original catches it).
+fn tn_quantize_sgr(host: &TnHost, seq: Str) -> Str {
+    if tn_truecolor_terminal(host) { return seq; };
+    let body: Str = tn_slice(seq, 2, tn_len(seq) - 1);
+    let parts: Vec<Str> = tn_split_on_char(59, body);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if (tn_eq(parts[i], tn_s("38")) || tn_eq(parts[i], tn_s("48")))
+            && i + 4 < len(parts) && tn_eq(parts[i + 1], tn_s("2")) {
+            let r: Option<i64> = tn_int_opt(parts[i + 2]);
+            let g: Option<i64> = tn_int_opt(parts[i + 3]);
+            let b: Option<i64> = tn_int_opt(parts[i + 4]);
+            let ok: bool = true;
+            let rv: i64 = 0;
+            let gv: i64 = 0;
+            let bv: i64 = 0;
+            match r {
+                Option::Some(v) => { rv = v; },
+                Option::None => { ok = false; }
+            };
+            match g {
+                Option::Some(v) => { gv = v; },
+                Option::None => { ok = false; }
+            };
+            match b {
+                Option::Some(v) => { bv = v; },
+                Option::None => { ok = false; }
+            };
+            if !ok { return seq; };
+            out.push(parts[i]);
+            out.push(tn_s("5"));
+            out.push(tn_i64_str(tn_quantize_rgb(rv, gv, bv)));
+            i = i + 5;
+        } else {
+            out.push(parts[i]);
+            i = i + 1;
+        };
+    }
+    return tn_cat3(
+        tn_cat(tn_esc(), tn_s("[")),
+        tn_join(&out, tn_s(";")), tn_s("m"));
+}
+
+fn tn_dedup_sgr(host: &TnHost, text: Str) -> Str {
+    let len_text: i64 = tn_len(text);
+    let out: Str = str_empty();
+    let last: Str = str_empty();
+    let i: i64 = 0;
+    while i < len_text {
+        if tn_byte(text, i) == 27 && i + 1 < len_text
+            && tn_byte(text, i + 1) == 91 {
+            let stop: i64 = i + 2;
+            let scanning: bool = true;
+            while scanning && stop < len_text {
+                let c: i64 = tn_byte(text, stop);
+                if c >= 0x40 && c <= 0x7E {
+                    stop = stop + 1;
+                    scanning = false;
+                } else {
+                    stop = stop + 1;
+                };
+            }
+            let seq: Str = tn_slice(text, i, stop);
+            if stop > i + 2 && tn_byte(text, stop - 1) == 109 {
+                seq = tn_quantize_sgr(host, seq);
+                if !tn_eq(seq, last) {
+                    out = tn_cat(out, seq);
+                    last = seq;
+                };
+            } else {
+                out = tn_cat(out, seq);
+            };
+            i = stop;
+        } else {
+            out = tn_cat(out, tn_byte_str(tn_byte(text, i)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+struct TnFrameDiff {
+    prev_rows: Vec<Str>,
+    prev_w: i64,
+    prev_h: i64,
+    prev_cursor: Option<TnSize>,
+    prev_cursor_style: Option<i64>,
+    force_full: bool,
+}
+
+fn tn_create_frame_diff() -> TnFrameDiff {
+    return TnFrameDiff {
+        prev_rows: Vec::new(), prev_w: 0, prev_h: 0,
+        prev_cursor: Option::None, prev_cursor_style: Option::None,
+        force_full: true,
+    };
+}
+
+fn tn_invalidate_frame(diff: &TnFrameDiff) {
+    diff.force_full = true;
+}
+
+fn tn_strip_erase(row: Str) -> Str {
+    let len_row: i64 = tn_len(row);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len_row {
+        if i + 2 < len_row && tn_byte(row, i) == 27
+            && tn_byte(row, i + 1) == 91 && tn_byte(row, i + 2) == 75 {
+            i = i + 3;
+        } else {
+            out = tn_cat(out, tn_byte_str(tn_byte(row, i)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn tn_frame_rows(width: i64, height: i64, image: &TnImage) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        out.push(tn_strip_erase(tn_cat(
+            tn_render_row(0, width, image, y),
+            tn_cap_sgr(0, tn_attr_empty()))));
+        y = y + 1;
+    }
+    return out;
+}
+
+struct TnRowToken {
+    text: Str,
+    cells: i64,
+    escape: bool,
+}
+
+fn tn_row_tokens(row: Str) -> Vec<TnRowToken> {
+    let len_row: i64 = tn_len(row);
+    let out: Vec<TnRowToken> = Vec::new();
+    let i: i64 = 0;
+    while i < len_row {
+        if tn_byte(row, i) == 27 && i + 1 < len_row
+            && tn_byte(row, i + 1) == 91 {
+            let stop: i64 = i + 2;
+            let scanning: bool = true;
+            while scanning && stop < len_row {
+                let c: i64 = tn_byte(row, stop);
+                if c >= 0x40 && c <= 0x7E {
+                    stop = stop + 1;
+                    scanning = false;
+                } else {
+                    stop = stop + 1;
+                };
+            }
+            out.push(TnRowToken {
+                text: tn_slice(row, i, stop), cells: 0, escape: true,
+            });
+            i = stop;
+        } else {
+            let lead: i64 = tn_byte(row, i);
+            let size: i64 = 1;
+            if lead < 0x80 { size = 1; }
+            else if lead >= 0xF0 { size = 4; }
+            else if lead >= 0xE0 { size = 3; }
+            else if lead >= 0xC0 { size = 2; }
+            else { size = 1; };
+            size = tn_min(size, len_row - i);
+            let text: Str = tn_sub(row, i, size);
+            out.push(TnRowToken {
+                text: text, cells: tu_grapheme_width(text),
+                escape: false,
+            });
+            i = i + size;
+        };
+    }
+    return out;
+}
+
+struct TnRowCell {
+    text: Str,
+    style: Str,
+    wide: bool,
+}
+
+struct TnRowCells {
+    ok: bool,
+    cells: Vec<TnRowCell>,
+}
+
+fn tn_row_cells(row: Str, width: i64) -> TnRowCells {
+    let tokens: Vec<TnRowToken> = tn_row_tokens(row);
+    let cells: Vec<TnRowCell> = Vec::new();
+    let i: i64 = 0;
+    while i < width {
+        cells.push(TnRowCell {
+            text: tn_s(" "), style: str_empty(), wide: false,
+        });
+        i = i + 1;
+    }
+    let style: Str = str_empty();
+    let x: i64 = 0;
+    let ok: bool = true;
+    i = 0;
+    while i < len(tokens) {
+        let token: TnRowToken = tokens[i];
+        if token.escape {
+            style = token.text;
+        } else if token.cells == 0 {
+            if x > 0 {
+                let prev: TnRowCell = cells[x - 1];
+                cells[x - 1] = TnRowCell {
+                    text: tn_cat(prev.text, token.text),
+                    style: prev.style, wide: prev.wide,
+                };
+            } else {
+                ok = false;
+            };
+        } else if x + token.cells > width {
+            ok = false;
+        } else {
+            cells[x] = TnRowCell {
+                text: token.text, style: style,
+                wide: token.cells > 1,
+            };
+            if token.cells > 1 {
+                cells[x + 1] = TnRowCell {
+                    text: str_empty(), style: style, wide: true,
+                };
+            };
+            x = x + token.cells;
+        };
+        i = i + 1;
+    }
+    return TnRowCells { ok: ok && x == width, cells: cells };
+}
+
+fn tn_cell_changed(a: &TnRowCell, b: &TnRowCell) -> bool {
+    return !tn_eq(a.text, b.text) || !tn_eq(a.style, b.style);
+}
+
+fn tn_row_span_output(width: i64, y: i64, prev: Str, row: Str) -> Str {
+    let full_row: Str = tn_cat3(
+        tn_esc(), tn_s("["),
+        tn_cat3(tn_i64_str(y + 1), tn_s(";1H"), row));
+    let prev_cells: TnRowCells = tn_row_cells(prev, width);
+    let cells: TnRowCells = tn_row_cells(row, width);
+    if !prev_cells.ok || !cells.ok { return full_row; };
+    let starts: Vec<i64> = Vec::new();
+    let stops: Vec<i64> = Vec::new();
+    let x: i64 = 0;
+    while x < width {
+        if tn_cell_changed(&prev_cells.cells[x], &cells.cells[x]) {
+            let start: i64 = x;
+            let stop: i64 = x + 1;
+            let gap: i64 = 0;
+            while stop < width && gap <= 4 {
+                if tn_cell_changed(
+                    &prev_cells.cells[stop], &cells.cells[stop]) {
+                    gap = 0;
+                } else {
+                    gap = gap + 1;
+                };
+                stop = stop + 1;
+            }
+            stop = stop - gap;
+            if start > 0 && tn_len(cells.cells[start].text) == 0 {
+                start = start - 1;
+            };
+            if stop < width && tn_len(cells.cells[stop].text) == 0 {
+                stop = stop + 1;
+            };
+            starts.push(start);
+            stops.push(stop);
+            x = stop;
+        } else {
+            x = x + 1;
+        };
+    }
+    if len(starts) == 0 { return str_empty(); };
+    let out: Str = str_empty();
+    let r: i64 = 0;
+    while r < len(starts) {
+        let start: i64 = starts[r];
+        let stop: i64 = stops[r];
+        out = tn_cat3(out, tn_esc(), tn_s("["));
+        out = tn_cat3(out, tn_i64_str(y + 1), tn_s(";"));
+        out = tn_cat3(out, tn_i64_str(start + 1), tn_s("H"));
+        let style: Str = str_empty();
+        let cx: i64 = start;
+        while cx < stop {
+            let cell: TnRowCell = cells.cells[cx];
+            if tn_len(cell.text) > 0 {
+                if !tn_eq(cell.style, style) {
+                    out = tn_cat(out, cell.style);
+                    style = cell.style;
+                };
+                out = tn_cat(out, cell.text);
+            };
+            cx = cx + 1;
+        }
+        if stop < width && !tn_eq(cells.cells[stop].style, style) {
+            out = tn_cat(out, cells.cells[stop].style);
+        };
+        r = r + 1;
+    }
+    if tn_len(out) < tn_len(row) { return out; };
+    return full_row;
+}
+
+fn tn_cursor_eq(a: Option<TnSize>, b: Option<TnSize>) -> bool {
+    match a {
+        Option::Some(x) => {
+            match b {
+                Option::Some(y) => {
+                    return x.w == y.w && x.h == y.h;
+                },
+                Option::None => { return false; }
+            };
+        },
+        Option::None => {
+            match b {
+                Option::Some(y) => { return false; },
+                Option::None => { return true; }
+            };
+        }
+    };
+}
+
+fn tn_diff_frame_output(host: &TnHost, cursor_style: Option<i64>,
+                        diff: &TnFrameDiff, width: i64, height: i64,
+                        image: &TnImage,
+                        cursor: Option<TnSize>) -> Str {
+    let rows: Vec<Str> = tn_frame_rows(width, height, image);
+    let full: bool = diff.force_full
+        || diff.prev_w != width || diff.prev_h != height
+        || len(diff.prev_rows) != height;
+    let changed: Vec<i64> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        if full || !tn_eq(diff.prev_rows[y], rows[y]) {
+            changed.push(y);
+        };
+        y = y + 1;
+    }
+    if len(changed) == 0 && tn_cursor_eq(cursor, diff.prev_cursor)
+        && tn_opt_i64_eq(cursor_style, diff.prev_cursor_style)
+        && !full {
+        return str_empty();
+    };
+    let out: Str = str_empty();
+    let sync: bool = tn_synchronized_output(host);
+    if sync {
+        out = tn_cat3(out, tn_esc(), tn_s("[?2026h"));
+    };
+    out = tn_cat3(out, tn_esc(), tn_s("[?25l"));
+    let i: i64 = 0;
+    while i < len(changed) {
+        let row_y: i64 = changed[i];
+        if full {
+            out = tn_cat3(out, tn_esc(), tn_s("["));
+            out = tn_cat3(out, tn_i64_str(row_y + 1), tn_s(";1H"));
+            out = tn_cat(out, rows[row_y]);
+        } else {
+            out = tn_cat(out, tn_row_span_output(
+                width, row_y, diff.prev_rows[row_y], rows[row_y]));
+        };
+        i = i + 1;
+    }
+    match cursor {
+        Option::Some(pos) => {
+            match cursor_style {
+                Option::Some(style) => {
+                    out = tn_cat3(out, tn_esc(), tn_s("["));
+                    out = tn_cat3(out, tn_i64_str(style), tn_s(" q"));
+                },
+                Option::None => {}
+            };
+            out = tn_cat3(out, tn_esc(), tn_s("["));
+            out = tn_cat3(out, tn_i64_str(pos.h + 1), tn_s(";"));
+            out = tn_cat3(out, tn_i64_str(pos.w + 1), tn_s("H"));
+            out = tn_cat3(out, tn_esc(), tn_s("[?25h"));
+        },
+        Option::None => {
+            out = tn_cat3(out, tn_esc(), tn_s("[?25l"));
+        }
+    };
+    if sync {
+        out = tn_cat3(out, tn_esc(), tn_s("[?2026l"));
+    };
+    diff.prev_rows = rows;
+    diff.prev_w = width;
+    diff.prev_h = height;
+    diff.prev_cursor = cursor;
+    diff.prev_cursor_style = tn_clone_opt_i64(cursor_style);
+    diff.force_full = false;
+    return tn_dedup_sgr(host, out);
+}
+
+fn tn_write_frame(host: &TnHost, text: Str) {
+    if tn_len(text) > 0 {
+        let offset: i64 = 0;
+        let going: bool = true;
+        while going && offset < tn_len(text) {
+            let written: i64 = tn_unix_write(host, text, offset);
+            if written < 0 {
+                going = false;
+            } else if written > 0 {
+                offset = offset + written;
+            } else {
+                going = false;
+            };
+        }
+    };
+}
+
+// ---------- term lifecycle + keys (lib/tui_notty.ml:1155-1353) ----------
+
+fn tn_utf8_of_uchar(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push((0xF0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    };
+    return str_from_vec(out);
+}
+
+fn tn_disable_cr_translation(host: &TnHost) {
+    if host.tcget_fail || !host.tc_present { return; };
+    let tc: TnTc = host.tc;
+    match host.saved_tc {
+        Option::Some(saved) => {},
+        Option::None => { host.saved_tc = Option::Some(tc); }
+    };
+    let next: TnTc = TnTc {
+        icrnl: false, inlcr: false, igncr: false,
+    };
+    if !host.tcset_fail {
+        host.tc = next;
+        host.tcset_log.push(tn_s("icrnl=false inlcr=false igncr=false"));
+    };
+}
+
+fn tn_write_stdout_early(host: &TnHost, text: Str) {
+    let written: i64 = tn_unix_write(host, text, 0);
+    if written < 0 { return; };
+}
+
+fn tn_restore_sequence() -> Str {
+    let e: Str = tn_esc();
+    let out: Str = tn_cat3(e, tn_s("[<u"), tn_s(""));
+    out = tn_cat3(out, e, tn_s("[?1003l"));
+    out = tn_cat3(out, e, tn_s("[?1002l"));
+    out = tn_cat3(out, e, tn_s("[?1000l"));
+    out = tn_cat3(out, e, tn_s("[?1005l"));
+    out = tn_cat3(out, e, tn_s("[?1015l"));
+    out = tn_cat3(out, e, tn_s("[?1006l"));
+    out = tn_cat3(out, e, tn_s("[?2004l"));
+    out = tn_cat3(out, e, tn_s("[?1004l"));
+    out = tn_cat3(out, e, tn_s("[?2026l"));
+    out = tn_cat3(out, e, tn_s("[?1049l"));
+    out = tn_cat3(out, e, tn_s("[0 q"));
+    out = tn_cat3(out, e, tn_s("[?25h"));
+    out = tn_cat3(out, e, tn_s("[0m"));
+    return out;
+}
+
+fn tn_install_term_restore(host: &TnHost) {
+    if !host.restore_installed {
+        host.restore_installed = true;
+        let ok: bool = tn_term_restore_install(
+            host, tn_restore_sequence());
+        if ok || !ok { host.at_exit_registered = true; };
+    };
+}
+
+// The at_exit callback install_term_restore registers.
+fn tn_at_exit(host: &TnHost) {
+    if host.at_exit_registered && host.term_active {
+        host.term_active = false;
+        tn_write_stdout_early(host, tn_restore_sequence());
+    };
+}
+
+fn tn_create_term(host: &TnHost, mouse: bool) -> TnTerm {
+    tn_install_term_restore(host);
+    tn_disable_cr_translation(host);
+    let term: TnTerm = tn_term_create(host, mouse, true);
+    if mouse {
+        tn_write_stdout_early(
+            host, tn_cat(tn_esc(), tn_s("[?1003h")));
+    };
+    host.term_active = true;
+    let ok: bool = tn_term_restore_set_active(host, true);
+    if !ok { return term; };
+    return term;
+}
+
+fn tn_release_term(host: &TnHost, term: TnTerm) {
+    host.term_active = false;
+    let ok: bool = tn_term_restore_set_active(host, false);
+    if ok || !ok {
+        tn_write_stdout_early(host, tn_restore_sequence());
+    };
+    tn_term_release(host, term);
+    match host.saved_tc {
+        Option::Some(tc) => {
+            host.saved_tc = Option::None;
+            if !host.tcset_fail {
+                host.tc = tc;
+                host.tcset_log.push(tn_cat3(
+                    tn_s("restore icrnl="),
+                    tn_s(if tc.icrnl { "true" } else { "false" }),
+                    tn_cat3(tn_s(" inlcr="),
+                        tn_s(if tc.inlcr { "true" } else { "false" }),
+                        tn_cat3(tn_s(" igncr="),
+                            tn_s(if tc.igncr { "true" } else { "false" }),
+                            tn_s("")))));
+            };
+        },
+        Option::None => {}
+    };
+}
+
+fn tn_resume_term(host: &TnHost, term: TnTerm) {
+    tn_disable_cr_translation(host);
+    tn_term_refresh(host, term);
+    tn_write_stdout_early(host, tn_cat(tn_esc(), tn_s("[?1003h")));
+    host.term_active = true;
+    let ok: bool = tn_term_restore_set_active(host, true);
+    if !ok { return; };
+}
+
+fn tn_is_return(event: &TnEvent) -> bool {
+    let ctrl: Vec<i64> = tn_mods1(2);
+    return event.kind == 0 && event.key_kind == 12
+        && (event.arg == 77 || event.arg == 109)
+        && tn_mods_eq(&event.mods, &ctrl);
+}
+
+fn tn_is_newline(event: &TnEvent) -> bool {
+    return event.kind == 0 && event.key_kind == 1;
+}
+
+fn tn_is_ctrl(letter: i64, event: &TnEvent) -> bool {
+    if event.kind != 0 || event.key_kind != 12 { return false; };
+    let c: i64 = event.arg;
+    if c >= 65 && c <= 90 { c = c + 32; };
+    return tn_has_mod(&event.mods, 2) && c == letter;
+}
+
+fn tn_is_shift_tab(event: &TnEvent) -> bool {
+    return event.kind == 0 && event.key_kind == 2
+        && tn_has_mod(&event.mods, 0);
+}
+
+fn tn_text_of_event(event: &TnEvent) -> Option<Str> {
+    if event.kind != 0 { return Option::None; };
+    if tn_has_mod(&event.mods, 2) || tn_has_mod(&event.mods, 1) {
+        return Option::None;
+    };
+    if event.key_kind == 12 {
+        return Option::Some(tn_byte_str(event.arg));
+    };
+    if event.key_kind == 11 {
+        return Option::Some(tn_utf8_of_uchar(event.arg));
+    };
+    return Option::None;
+}
+
+// Tui.key kind: 0 Char 1 Enter 2 Backspace 3 Ctrl_c
+// 4 Ctrl_d 5 Ctrl_l 6 Escape 7 Other (tui crate TuKey).
+fn tn_tui_key_of_event(event: &TnEvent) -> Option<TuKey> {
+    if event.kind == 1 || event.kind == 2 {
+        return Option::None;
+    };
+    if event.kind != 0 { return Option::None; };
+    if tn_is_return(event) { return Option::Some(tu_key(1)); };
+    if tn_is_newline(event) {
+        return Option::Some(tu_key_char(tn_s("\n")));
+    };
+    if tn_is_ctrl(99, event) { return Option::Some(tu_key(3)); };
+    if tn_is_ctrl(100, event) { return Option::Some(tu_key(4)); };
+    if tn_is_ctrl(108, event) { return Option::Some(tu_key(5)); };
+    if event.key_kind == 0 && len(event.mods) == 0 {
+        return Option::Some(tu_key(6));
+    };
+    if event.key_kind == 3 { return Option::Some(tu_key(2)); };
+    match tn_text_of_event(event) {
+        Option::Some(text) => {
+            return Option::Some(tu_key_char(text));
+        },
+        Option::None => { return Option::Some(tu_key(7)); }
+    };
+}
+
+fn tn_dialog_key_of_event(event: &TnEvent) -> TnDialogKey {
+    if tn_is_return(event) { return tn_dialog_key(1); };
+    if tn_is_ctrl(112, event) { return tn_dialog_key(7); };
+    if tn_is_ctrl(110, event) { return tn_dialog_key(8); };
+    if tn_is_ctrl(99, event) { return tn_dialog_key(14); };
+    if tn_is_ctrl(114, event) { return tn_dialog_key(15); };
+    if tn_is_ctrl(100, event) { return tn_dialog_key(16); };
+    if event.kind == 0 && event.key_kind == 2 {
+        return tn_dialog_key(17);
+    };
+    if event.kind == 0 && event.key_kind == 0
+        && len(event.mods) == 0 {
+        return tn_dialog_key(2);
+    };
+    if event.kind == 0 && event.key_kind == 8 {
+        if event.arg == 0 { return tn_dialog_key(3); };
+        if event.arg == 1 { return tn_dialog_key(4); };
+        if event.arg == 2 { return tn_dialog_key(5); };
+        return tn_dialog_key(6);
+    };
+    if event.kind == 0 && event.key_kind == 9 {
+        if event.arg == 0 { return tn_dialog_key(9); };
+        return tn_dialog_key(10);
+    };
+    if event.kind == 0 && event.key_kind == 6 {
+        return tn_dialog_key(11);
+    };
+    if event.kind == 0 && event.key_kind == 7 {
+        return tn_dialog_key(12);
+    };
+    if event.kind == 0 && event.key_kind == 3 {
+        return tn_dialog_key(13);
+    };
+    match tn_text_of_event(event) {
+        Option::Some(text) => {
+            return TnDialogKey { kind: 0, text: text };
+        },
+        Option::None => { return tn_dialog_key(18); }
+    };
+}
+
+fn tn_global_key_of_event(event: &TnEvent) -> TnDialogKey {
+    if tn_is_ctrl(112, event) { return tn_dialog_key(7); };
+    if tn_is_ctrl(120, event) {
+        return TnDialogKey { kind: 0, text: tn_byte_str(24) };
+    };
+    return tn_dialog_key_of_event(event);
+}
+
+// ---------- Tui_dialog scripted face ----------
+
+fn tn_dialog_options() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(tn_s("alpha"));
+    out.push(tn_s("beta"));
+    out.push(tn_s("gamma"));
+    return out;
+}
+
+fn tn_dialog_command_palette(theme_bg: TuColor,
+                             color_enabled: bool) -> TnDialogState {
+    return TnDialogState {
+        name: tn_s("palette"), filter: str_empty(), selected: 0,
+        theme_bg: theme_bg, color_enabled: color_enabled,
+    };
+}
+
+fn tn_dialog_step(state: &TnDialogState,
+                  key: &TnDialogKey) -> TnDialogStep {
+    let next: TnDialogState = tn_clone_dialog(state);
+    let action: TnDialogAction = TnDialogAction {
+        kind: 0, text: str_empty(),
+    };
+    if key.kind == 2 {
+        action = TnDialogAction { kind: 1, text: str_empty() };
+    } else if key.kind == 14 && tn_len(state.filter) > 0 {
+        next.filter = str_empty();
+        next.selected = 0;
+    } else if key.kind == 14 {
+        action = TnDialogAction { kind: 1, text: str_empty() };
+    } else if key.kind == 3 || key.kind == 7 {
+        next.selected = state.selected - 1;
+        if next.selected < 0 { next.selected = 2; };
+    } else if key.kind == 4 || key.kind == 8 {
+        next.selected = state.selected + 1;
+        if next.selected > 2 { next.selected = 0; };
+    } else if key.kind == 9 {
+        next.selected = state.selected - 10;
+        if next.selected < 0 { next.selected = 2; };
+    } else if key.kind == 10 {
+        next.selected = state.selected + 10;
+        if next.selected > 2 { next.selected = 0; };
+    } else if key.kind == 11 {
+        next.selected = 0;
+    } else if key.kind == 12 {
+        next.selected = 2;
+    } else if key.kind == 1 {
+        let options: Vec<Str> = tn_dialog_options();
+        let selected: i64 = tn_max(0, tn_min(2, state.selected));
+        action = TnDialogAction {
+            kind: 2, text: options[selected],
+        };
+    } else if key.kind == 13 {
+        let gs: Vec<Str> = tu_graphemes(state.filter);
+        if len(gs) > 0 {
+            next.filter = tn_sub(
+                state.filter, 0,
+                tn_len(state.filter) - tn_len(gs[len(gs) - 1]));
+        };
+        next.selected = 0;
+    } else if key.kind == 0 {
+        next.filter = tn_cat(state.filter, key.text);
+        next.selected = 0;
+    };
+    return TnDialogStep { state: next, action: action };
+}
+
+fn tn_leader_command(text: Str) -> Option<Str> {
+    let keys: Vec<Str> = Vec::new();
+    let values: Vec<Str> = Vec::new();
+    keys.push(tn_s("q")); values.push(tn_s("app.exit"));
+    keys.push(tn_s("n")); values.push(tn_s("session.new"));
+    keys.push(tn_s("l")); values.push(tn_s("session.list"));
+    keys.push(tn_s("m")); values.push(tn_s("model.list"));
+    keys.push(tn_s("a")); values.push(tn_s("agent.list"));
+    keys.push(tn_s("b")); values.push(tn_s("session.sidebar.toggle"));
+    keys.push(tn_s("s")); values.push(tn_s("opencode.status"));
+    keys.push(tn_s("x")); values.push(tn_s("session.export"));
+    keys.push(tn_s("g")); values.push(tn_s("session.timeline"));
+    keys.push(tn_s("c")); values.push(tn_s("session.compact"));
+    keys.push(tn_s("u")); values.push(tn_s("session.undo"));
+    keys.push(tn_s("r")); values.push(tn_s("session.redo"));
+    keys.push(tn_s("e")); values.push(tn_s("prompt.editor"));
+    keys.push(tn_s("t")); values.push(tn_s("terminal.toggle"));
+    keys.push(tn_s("f")); values.push(tn_s("session.find"));
+    keys.push(tn_s("y")); values.push(tn_s("messages.copy"));
+    let i: i64 = 0;
+    while i < len(keys) {
+        if tn_eq(keys[i], text) {
+            return Option::Some(values[i]);
+        };
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn tn_dialog_global_step(host: &TnHost, leader: TnLeader,
+                         key: &TnDialogKey) -> TnGlobalStep {
+    let idle: TnLeader = TnLeader {
+        kind: 0, deadline_bits: f64_to_bits(0.0),
+    };
+    if leader.kind == 0 && key.kind == 7 {
+        return TnGlobalStep {
+            leader: idle, action_kind: 0, command: str_empty(),
+        };
+    };
+    if leader.kind == 0 && key.kind == 0
+        && tn_eq(key.text, tn_byte_str(24)) {
+        return TnGlobalStep {
+            leader: TnLeader {
+                kind: 1,
+                deadline_bits: f64_to_bits(tn_now(host) + 2.0),
+            },
+            action_kind: 2, command: str_empty(),
+        };
+    };
+    if leader.kind == 1 && key.kind == 0 {
+        match tn_leader_command(key.text) {
+            Option::Some(command) => {
+                return TnGlobalStep {
+                    leader: idle, action_kind: 1, command: command,
+                };
+            },
+            Option::None => {
+                return TnGlobalStep {
+                    leader: idle, action_kind: 3,
+                    command: str_empty(),
+                };
+            }
+        };
+    };
+    return TnGlobalStep {
+        leader: idle, action_kind: 3, command: str_empty(),
+    };
+}
+
+fn tn_dialog_render_lines(width: i64, height: i64,
+                          dialog: &TnDialogState) -> Vec<Str> {
+    let size: TuSize = tu_clamp_terminal_size(width, height);
+    let lines: Vec<Str> = Vec::new();
+    let title: Str = tu_style(
+        dialog.color_enabled,
+        Option::Some(tu_rgb(255, 255, 255)),
+        Option::Some(dialog.theme_bg), true,
+        tn_cat(tn_s("dialog:"), dialog.name));
+    lines.push(tu_pad(size.width, title));
+    lines.push(tu_pad(size.width, tn_cat3(
+        tn_s("filter="), dialog.filter,
+        tn_cat3(tn_s(" selected="), tn_i64_str(dialog.selected),
+            tn_s("")))));
+    let options: Vec<Str> = tn_dialog_options();
+    let i: i64 = 0;
+    while i < len(options) {
+        let marker: Str = tn_s("  ");
+        if i == dialog.selected { marker = tn_s("> "); };
+        lines.push(tu_pad(
+            size.width, tn_cat(marker, options[i])));
+        i = i + 1;
+    }
+    while len(lines) < size.height {
+        lines.push(tu_pad(size.width, str_empty()));
+    }
+    let out: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(lines) && i < size.height {
+        out.push(lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- app state (lib/tui_notty.ml:1354-1490) ----------
+
+struct TnApp {
+    tui: TuState,
+    dialog: Option<TnDialogState>,
+    leader: TnLeader,
+    width: i64,
+    height: i64,
+    pasting: bool,
+    mouse: Option<TnSize>,
+}
+
+fn tn_clone_app(app: &TnApp) -> TnApp {
+    let dialog: Option<TnDialogState> = Option::None;
+    match app.dialog {
+        Option::Some(d) => {
+            dialog = Option::Some(tn_clone_dialog(&d));
+        },
+        Option::None => {}
+    };
+    let mouse: Option<TnSize> = Option::None;
+    match app.mouse {
+        Option::Some(pos) => {
+            mouse = Option::Some(tn_size(pos.w, pos.h));
+        },
+        Option::None => {}
+    };
+    return TnApp {
+        tui: tu_clone_state(&app.tui), dialog: dialog,
+        leader: app.leader, width: app.width, height: app.height,
+        pasting: app.pasting, mouse: mouse,
+    };
+}
+
+// app_action kind: 0 Continue 1 Exit 2 Submit 3 Command.
+struct TnAppAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnStepApp {
+    app: TnApp,
+    action: TnAppAction,
+}
+
+fn tn_create_app(width: i64, height: i64, tui: TuState) -> TnApp {
+    let size: TuSize = tu_clamp_terminal_size(width, height);
+    return TnApp {
+        tui: tui, dialog: Option::None,
+        leader: TnLeader { kind: 0, deadline_bits: f64_to_bits(0.0) },
+        width: size.width, height: size.height,
+        pasting: false, mouse: Option::None,
+    };
+}
+
+fn tn_image_of_app(host: &TnHost, app: &TnApp) -> TnImage {
+    match app.dialog {
+        Option::Some(dialog) => {
+            return tn_image_of_dialog(
+                host, app.width, app.height, &dialog);
+        },
+        Option::None => {
+            return tn_image_of_state(
+                host, app.width, app.height, &app.tui);
+        }
+    };
+}
+
+fn tn_command_action(command: Str) -> TnAppAction {
+    if tn_eq(command, tn_s("app.exit")) {
+        return TnAppAction { kind: 1, text: str_empty() };
+    };
+    return TnAppAction { kind: 3, text: command };
+}
+
+// step_app branch helpers mutate the cloned app in place
+// and return the action (fn-size decomposition; the clone in
+// tn_step_app keeps the original pure semantics).
+fn tn_continue_action() -> TnAppAction {
+    return TnAppAction { kind: 0, text: str_empty() };
+}
+
+fn tn_step_app_paste(app: &TnApp, event: &TnEvent) -> TnAppAction {
+    let text: Option<Str> = Option::None;
+    if tn_is_return(event) || tn_is_newline(event) {
+        text = Option::Some(tn_s("\n"));
+    } else {
+        text = tn_text_of_event(event);
+    };
+    match text {
+        Option::Some(value) => {
+            match app.dialog {
+                Option::Some(dialog) => {
+                    let pkey: TnDialogKey = TnDialogKey {
+                        kind: 0, text: value,
+                    };
+                    let stepped: TnDialogStep =
+                        tn_dialog_step(&dialog, &pkey);
+                    app.dialog = Option::Some(stepped.state);
+                },
+                Option::None => {
+                    let stepped: TuStepResult =
+                        tu_step(&app.tui, tu_key_char(value));
+                    app.tui = stepped.state;
+                }
+            };
+        },
+        Option::None => {}
+    };
+    return tn_continue_action();
+}
+
+fn tn_step_app_dialog(app: &TnApp, event: &TnEvent) -> TnAppAction {
+    match app.dialog {
+        Option::Some(dialog) => {
+            let dkey: TnDialogKey = tn_dialog_key_of_event(event);
+            let stepped: TnDialogStep =
+                tn_dialog_step(&dialog, &dkey);
+            if stepped.action.kind == 0 {
+                app.dialog = Option::Some(stepped.state);
+                return tn_continue_action();
+            };
+            app.dialog = Option::None;
+            if stepped.action.kind == 1 {
+                return tn_continue_action();
+            };
+            return tn_command_action(stepped.action.text);
+        },
+        Option::None => { return tn_continue_action(); }
+    };
+}
+
+struct TnGlobalOutcome {
+    handled: bool,
+    action: TnAppAction,
+}
+
+fn tn_step_app_global(host: &TnHost, app: &TnApp,
+                      event: &TnEvent) -> TnGlobalOutcome {
+    let leader_before: i64 = app.leader.kind;
+    let gkey: TnDialogKey = tn_global_key_of_event(event);
+    let global: TnGlobalStep =
+        tn_dialog_global_step(host, app.leader, &gkey);
+    app.leader = global.leader;
+    if global.action_kind == 0 {
+        app.dialog = Option::Some(tn_dialog_command_palette(
+            app.tui.theme.background_base, app.tui.color_enabled));
+        return TnGlobalOutcome {
+            handled: true, action: tn_continue_action(),
+        };
+    };
+    if global.action_kind == 2 {
+        return TnGlobalOutcome {
+            handled: true, action: tn_continue_action(),
+        };
+    };
+    if global.action_kind == 1 {
+        return TnGlobalOutcome {
+            handled: true,
+            action: tn_command_action(global.command),
+        };
+    };
+    if leader_before == 1 {
+        return TnGlobalOutcome {
+            handled: true, action: tn_continue_action(),
+        };
+    };
+    return TnGlobalOutcome {
+        handled: false, action: tn_continue_action(),
+    };
+}
+
+fn tn_step_app_key(app: &TnApp, event: &TnEvent) -> TnAppAction {
+    if tn_is_shift_tab(event) {
+        return TnAppAction { kind: 3, text: tn_s("agent.cycle") };
+    };
+    match tn_tui_key_of_event(event) {
+        Option::Some(key) => {
+            let stepped: TuStepResult = tu_step(&app.tui, key);
+            app.tui = stepped.state;
+            if stepped.action.kind == 1 {
+                return TnAppAction { kind: 1, text: str_empty() };
+            };
+            if stepped.action.kind == 2 {
+                return TnAppAction {
+                    kind: 2, text: stepped.action.text,
+                };
+            };
+            return tn_continue_action();
+        },
+        Option::None => { return tn_continue_action(); }
+    };
+}
+
+fn tn_step_app(host: &TnHost, app_in: &TnApp,
+               event: &TnEvent) -> TnStepApp {
+    let app: TnApp = tn_clone_app(app_in);
+    if event.kind == 3 {
+        app.width = tn_max(1, event.width);
+        app.height = tn_max(1, event.height);
+        return TnStepApp {
+            app: app, action: tn_continue_action(),
+        };
+    };
+    if event.kind == 4 {
+        return TnStepApp {
+            app: app,
+            action: TnAppAction { kind: 1, text: str_empty() },
+        };
+    };
+    if event.kind == 1 || event.kind == 5 {
+        app.mouse = Option::Some(tn_size(event.x, event.y));
+        return TnStepApp {
+            app: app, action: tn_continue_action(),
+        };
+    };
+    if event.kind == 2 {
+        if event.paste_kind == 0 { app.pasting = true; }
+        else { app.pasting = false; };
+        return TnStepApp {
+            app: app, action: tn_continue_action(),
+        };
+    };
+    if app.pasting {
+        let action: TnAppAction = tn_step_app_paste(&app, event);
+        return TnStepApp { app: app, action: action };
+    };
+    match app.dialog {
+        Option::Some(dialog) => {
+            let action: TnAppAction =
+                tn_step_app_dialog(&app, event);
+            return TnStepApp { app: app, action: action };
+        },
+        Option::None => {}
+    };
+    let global: TnGlobalOutcome =
+        tn_step_app_global(host, &app, event);
+    if global.handled {
+        return TnStepApp { app: app, action: global.action };
+    };
+    let action: TnAppAction = tn_step_app_key(&app, event);
+    return TnStepApp { app: app, action: action };
+}
+
+fn tn_cursor_of_app(app: &TnApp) -> Option<TnSize> {
+    match app.dialog {
+        Option::Some(dialog) => { return Option::None; },
+        Option::None => {}
+    };
+    let padding: i64 = 2;
+    if app.width < 44 { padding = 1; };
+    let input_width: i64 = 0;
+    if tn_len(app.tui.input) > 0 {
+        input_width = tu_text_width(app.tui.input);
+    };
+    let x: i64 = padding + 1 + input_width;
+    return Option::Some(tn_size(
+        tn_min(x, tn_max(0, app.width - 1)),
+        tn_max(0, app.height - 5)));
+}
+
+// ---------- Term run loop (lib/tui_notty.ml:1491-1561) ----------
+
+struct TnRunOpts {
+    agent: Option<Str>,
+    model: Option<Str>,
+    provider: Option<Str>,
+    variant: Option<Str>,
+    directory: Option<Str>,
+    theme_light: Option<bool>,
+    color_enabled: Option<bool>,
+}
+
+fn tn_run_opts() -> TnRunOpts {
+    return TnRunOpts {
+        agent: Option::None, model: Option::None,
+        provider: Option::None, variant: Option::None,
+        directory: Option::None, theme_light: Option::None,
+        color_enabled: Option::None,
+    };
+}
+
+struct TnRunResult {
+    code: i64,
+    raised: bool,
+    session: TuSession,
+}
+
+fn tn_on_command(host: &TnHost, command: Str) -> bool {
+    host.command_log.push(command);
+    if host.on_command_pos < len(host.on_command_results) {
+        let result: bool =
+            host.on_command_results[host.on_command_pos];
+        host.on_command_pos = host.on_command_pos + 1;
+        return result;
+    };
+    return true;
+}
+
+fn tn_on_submit(host: &TnHost, text: Str) {
+    host.submit_log.push(text);
+}
+
+// input_line stdin: None at EOF with no bytes; a final
+// partial line is returned once.
+fn tn_input_line(host: &TnHost) -> Option<Str> {
+    if host.stdin_pos >= tn_len(host.stdin_text) {
+        return Option::None;
+    };
+    let i: i64 = host.stdin_pos;
+    while i < tn_len(host.stdin_text)
+        && tn_byte(host.stdin_text, i) != 10 {
+        i = i + 1;
+    }
+    let line: Str = tn_slice(host.stdin_text, host.stdin_pos, i);
+    if i < tn_len(host.stdin_text) {
+        host.stdin_pos = i + 1;
+    } else {
+        host.stdin_pos = i;
+    };
+    return Option::Some(line);
+}
+
+fn tn_run(host: &TnHost, opts: TnRunOpts,
+          session_in: TuSession) -> TnRunResult {
+    let session: TuSession = session_in;
+    let directory: Str = host.cwd;
+    match opts.directory {
+        Option::Some(d) => { directory = d; },
+        Option::None => {}
+    };
+    if !host.isatty_stdin {
+        let going: bool = true;
+        while going {
+            match tn_input_line(host) {
+                Option::Some(line) => {
+                    let text: Str = tn_trim(line);
+                    if tn_len(text) > 0 {
+                        tu_session_add_user(&session, text);
+                        tn_on_submit(host, text);
+                    };
+                },
+                Option::None => { going = false; }
+            };
+        }
+        return TnRunResult {
+            code: 0, raised: false, session: session,
+        };
+    };
+    let create_opts: TuCreateOpts = tu_create_opts();
+    match opts.agent {
+        Option::Some(v) => { create_opts.agent = v; },
+        Option::None => {}
+    };
+    match opts.model {
+        Option::Some(v) => { create_opts.model = v; },
+        Option::None => {}
+    };
+    match opts.provider {
+        Option::Some(v) => { create_opts.provider = v; },
+        Option::None => {}
+    };
+    create_opts.variant = tn_clone_opt_str(opts.variant);
+    create_opts.directory = directory;
+    match opts.theme_light {
+        Option::Some(light) => {
+            if light { create_opts.theme = tu_theme_light(); }
+            else { create_opts.theme = tu_theme_default(); };
+        },
+        Option::None => {}
+    };
+    match opts.color_enabled {
+        Option::Some(v) => { create_opts.color_enabled = v; },
+        Option::None => {}
+    };
+    create_opts.placeholder_index = host.placeholder_index;
+    let tui: TuState = tu_create(create_opts, session);
+    let term: TnTerm = tn_create_term(host, true);
+    let size: TnSize = tn_term_size(host, term);
+    let app: TnApp = tn_create_app(size.w, size.h, tui);
+    let raised: bool = false;
+    let looping: bool = true;
+    while looping {
+        let frame: TnImage = tn_image_of_app(host, &app);
+        tn_term_image(host, term, &frame);
+        tn_term_cursor(host, term, tn_cursor_of_app(&app));
+        let result: TnTermEventResult = tn_term_event(host, term);
+        if result.raised {
+            raised = true;
+            looping = false;
+        } else {
+            let stepped: TnStepApp = tn_step_app(
+                host, &app, &result.event);
+            app = stepped.app;
+            if stepped.action.kind == 1 {
+                looping = false;
+            } else if stepped.action.kind == 2 {
+                tn_on_submit(host, stepped.action.text);
+            } else if stepped.action.kind == 3 {
+                if !tn_on_command(host, stepped.action.text) {
+                    looping = false;
+                };
+            };
+        };
+    }
+    tn_release_term(host, term);
+    return TnRunResult {
+        code: 0, raised: raised, session: app.tui.session,
+    };
+}
+
+// ---------- kitty keyboard (lib/tui_notty.ml:1562-1716) ----------
+
+// mods order: Shift, Meta (alt), Ctrl, Meta (super/hyper/meta).
+fn tn_kitty_mods(wire: i64) -> Vec<i64> {
+    let bits: i64 = tn_max(0, wire - 1);
+    let mods: Vec<i64> = Vec::new();
+    if (bits & 1) != 0 { mods.push(0); };
+    if (bits & 2) != 0 { mods.push(1); };
+    if (bits & 4) != 0 { mods.push(2); };
+    if (bits & (8 + 16 + 32)) != 0 { mods.push(1); };
+    return mods;
+}
+
+fn tn_kitty_key_event(codepoint: i64,
+                      wire_mods: i64) -> Option<TnEvent> {
+    let mods: Vec<i64> = tn_kitty_mods(wire_mods);
+    if codepoint == 27 {
+        return Option::Some(tn_key_event(0, 0, mods));
+    };
+    if codepoint == 13 || codepoint == 57414 {
+        if len(mods) == 0 {
+            return Option::Some(tn_key_event(12, 77, tn_mods1(2)));
+        };
+        return Option::Some(tn_key_event(1, 0, mods));
+    };
+    if codepoint == 9 {
+        return Option::Some(tn_key_event(2, 0, mods));
+    };
+    if codepoint == 127 {
+        return Option::Some(tn_key_event(3, 0, mods));
+    };
+    if codepoint == 57399 {
+        return Option::Some(tn_key_event(12, 48, mods));
+    };
+    if codepoint >= 57400 && codepoint <= 57408 {
+        return Option::Some(tn_key_event(
+            12, 49 + codepoint - 57400, mods));
+    };
+    if codepoint == 57409 {
+        return Option::Some(tn_key_event(12, 46, mods));
+    };
+    if codepoint == 57410 {
+        return Option::Some(tn_key_event(12, 47, mods));
+    };
+    if codepoint == 57411 {
+        return Option::Some(tn_key_event(12, 42, mods));
+    };
+    if codepoint == 57412 {
+        return Option::Some(tn_key_event(12, 45, mods));
+    };
+    if codepoint == 57413 {
+        return Option::Some(tn_key_event(12, 43, mods));
+    };
+    if codepoint == 57415 {
+        return Option::Some(tn_key_event(12, 61, mods));
+    };
+    if codepoint == 57416 {
+        return Option::Some(tn_key_event(12, 44, mods));
+    };
+    if codepoint == 57344 {
+        return Option::Some(tn_key_event(0, 0, mods));
+    };
+    if codepoint == 57345 {
+        return Option::Some(tn_key_event(1, 0, mods));
+    };
+    if codepoint == 57346 {
+        return Option::Some(tn_key_event(2, 0, mods));
+    };
+    if codepoint == 57347 {
+        return Option::Some(tn_key_event(3, 0, mods));
+    };
+    if codepoint == 57348 {
+        return Option::Some(tn_key_event(4, 0, mods));
+    };
+    if codepoint == 57349 {
+        return Option::Some(tn_key_event(5, 0, mods));
+    };
+    if codepoint >= 57350 && codepoint <= 57353 {
+        let dir: i64 = 2;
+        if codepoint == 57350 { dir = 2; }
+        else if codepoint == 57351 { dir = 3; }
+        else if codepoint == 57352 { dir = 0; }
+        else { dir = 1; };
+        return Option::Some(tn_key_event(8, dir, mods));
+    };
+    if codepoint == 57354 {
+        return Option::Some(tn_key_event(9, 0, mods));
+    };
+    if codepoint == 57355 {
+        return Option::Some(tn_key_event(9, 1, mods));
+    };
+    if codepoint == 57356 {
+        return Option::Some(tn_key_event(6, 0, mods));
+    };
+    if codepoint == 57357 {
+        return Option::Some(tn_key_event(7, 0, mods));
+    };
+    if codepoint >= 57364 && codepoint <= 57398 {
+        return Option::Some(tn_key_event(
+            10, codepoint - 57363, mods));
+    };
+    if codepoint >= 32 && codepoint < 127 {
+        if tn_has_mod(&mods, 2) {
+            let c: i64 = codepoint;
+            if c >= 97 && c <= 122 { c = c - 32; };
+            return Option::Some(tn_key_event(12, c, mods));
+        };
+        let kept: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(mods) {
+            if mods[i] != 0 { kept.push(mods[i]); };
+            i = i + 1;
+        }
+        return Option::Some(tn_key_event(12, codepoint, kept));
+    };
+    if codepoint > 127 && codepoint <= 0x10FFFF
+        && !(codepoint >= 0xD800 && codepoint <= 0xDFFF) {
+        return Option::Some(tn_key_event(11, codepoint, mods));
+    };
+    return Option::None;
+}
+
+struct TnKittyFields {
+    fields: Vec<Vec<i64>>,
+}
+
+fn tn_kitty_field(fields: &Vec<Vec<i64>>, index: i64,
+                  sub: i64) -> i64 {
+    if index >= len(fields) { return 0; };
+    if sub >= len(fields[index]) { return 0; };
+    return fields[index][sub];
+}
+
+fn tn_parse_kitty_csi(body: Str, final_byte: i64) -> Option<TnEvent> {
+    let raw_fields: Vec<Str> = tn_split_on_char(59, body);
+    let fields: Vec<Vec<i64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_fields) {
+        let parts: Vec<Str> = tn_split_on_char(58, raw_fields[i]);
+        let nums: Vec<i64> = Vec::new();
+        let j: i64 = 0;
+        while j < len(parts) {
+            if tn_len(parts[j]) == 0 {
+                nums.push(0);
+            } else {
+                match tn_int_opt(parts[j]) {
+                    Option::Some(n) => { nums.push(n); },
+                    Option::None => { nums.push(-1); }
+                };
+            };
+            j = j + 1;
+        }
+        fields.push(nums);
+        i = i + 1;
+    }
+    let event_type: i64 = tn_kitty_field(&fields, 1, 1);
+    if event_type == 3 {
+        return Option::Some(tn_key_event(12, 0, tn_mods0()));
+    };
+    if final_byte == 117 {
+        let codepoint: i64 = tn_kitty_field(&fields, 0, 0);
+        let wire: i64 = tn_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let shifted: i64 = tn_kitty_field(&fields, 0, 1);
+        if shifted > 0 && codepoint >= 32 && codepoint < 127 {
+            codepoint = shifted;
+        };
+        return tn_kitty_key_event(codepoint, wire);
+    };
+    let letter_form: bool = final_byte == 65 || final_byte == 66
+        || final_byte == 67 || final_byte == 68 || final_byte == 69
+        || final_byte == 70 || final_byte == 72 || final_byte == 80
+        || final_byte == 81 || final_byte == 82 || final_byte == 83
+        || final_byte == 90;
+    if letter_form
+        && (tn_contains(body, tn_s(":"))
+            || tn_kitty_field(&fields, 0, 0) == 1) {
+        let wire: i64 = tn_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let mods: Vec<i64> = tn_kitty_mods(wire);
+        let key_kind: i64 = -1;
+        let arg: i64 = 0;
+        if final_byte == 65 { key_kind = 8; arg = 0; }
+        else if final_byte == 66 { key_kind = 8; arg = 1; }
+        else if final_byte == 67 { key_kind = 8; arg = 3; }
+        else if final_byte == 68 { key_kind = 8; arg = 2; }
+        else if final_byte == 70 { key_kind = 7; }
+        else if final_byte == 72 { key_kind = 6; }
+        else if final_byte == 80 { key_kind = 10; arg = 1; }
+        else if final_byte == 81 { key_kind = 10; arg = 2; }
+        else if final_byte == 82 { key_kind = 10; arg = 3; }
+        else if final_byte == 83 { key_kind = 10; arg = 4; }
+        else if final_byte == 90 { key_kind = 2; };
+        if key_kind < 0 { return Option::None; };
+        if final_byte == 90 && !tn_has_mod(&mods, 0) {
+            let with_shift: Vec<i64> = Vec::new();
+            with_shift.push(0);
+            let k: i64 = 0;
+            while k < len(mods) {
+                with_shift.push(mods[k]);
+                k = k + 1;
+            }
+            mods = with_shift;
+        };
+        return Option::Some(tn_key_event(key_kind, arg, mods));
+    };
+    if final_byte == 126 && tn_contains(body, tn_s(":")) {
+        let wire: i64 = tn_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let mods: Vec<i64> = tn_kitty_mods(wire);
+        let code: i64 = tn_kitty_field(&fields, 0, 0);
+        let key_kind: i64 = -1;
+        let arg: i64 = 0;
+        if code == 2 { key_kind = 4; }
+        else if code == 3 { key_kind = 5; }
+        else if code == 5 { key_kind = 9; arg = 0; }
+        else if code == 6 { key_kind = 9; arg = 1; }
+        else if code == 7 { key_kind = 6; }
+        else if code == 8 { key_kind = 7; }
+        else if code >= 11 && code <= 14 {
+            key_kind = 10; arg = code - 10;
+        }
+        else if code == 15 { key_kind = 10; arg = 5; }
+        else if code == 17 { key_kind = 10; arg = 6; }
+        else if code >= 18 && code <= 21 {
+            key_kind = 10; arg = code - 11;
+        }
+        else if code == 23 || code == 24 {
+            key_kind = 10; arg = code - 12;
+        };
+        if key_kind < 0 { return Option::None; };
+        return Option::Some(tn_key_event(key_kind, arg, mods));
+    };
+    return Option::None;
+}
+
+fn tn_is_release_sentinel(event: &TnEvent) -> bool {
+    return event.kind == 0 && event.key_kind == 12
+        && event.arg == 0 && len(event.mods) == 0;
+}
+
+// ---------- Notty.Unescape mirror ----------
+
+// esc token kind: 0 C0 1 C1 2 SS2 3 CSI 4 Esc_M 5 Uchar.
+struct TnEsc {
+    kind: i64,
+    arg: i64,
+    priv: Str,
+    params: Vec<i64>,
+    final_byte: i64,
+    x: i64,
+    y: i64,
+}
+
+fn tn_esc_new(kind: i64, arg: i64) -> TnEsc {
+    return TnEsc {
+        kind: kind, arg: arg, priv: str_empty(),
+        params: Vec::new(), final_byte: 0, x: 0, y: 0,
+    };
+}
+
+struct TnCsiParse {
+    ok: bool,
+    priv: Str,
+    params: Vec<i64>,
+    final_byte: i64,
+    next: i64,
+}
+
+fn tn_unescape_csi(cps: &Vec<i64>, start: i64) -> TnCsiParse {
+    let i: i64 = start;
+    let priv: Str = str_empty();
+    while i < len(cps) && cps[i] >= 0x3C && cps[i] <= 0x3F {
+        priv = tn_cat(priv, tn_byte_str(cps[i]));
+        i = i + 1;
+    }
+    let ps_rev: Vec<i64> = Vec::new();
+    let p: i64 = -1;
+    let scanning: bool = true;
+    while scanning && i < len(cps) {
+        let x: i64 = cps[i];
+        if x >= 0x30 && x <= 0x39 {
+            let base: i64 = 0;
+            if p >= 0 { base = p; };
+            p = base * 10 + x - 0x30;
+            i = i + 1;
+        } else if x == 0x3B {
+            let value: i64 = 0;
+            if p >= 0 { value = p; };
+            ps_rev.push(value);
+            p = -1;
+            i = i + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    if i >= len(cps) {
+        return TnCsiParse {
+            ok: false, priv: priv, params: Vec::new(),
+            final_byte: 0, next: i,
+        };
+    };
+    let code: i64 = cps[i];
+    if !((code >= 0x20 && code <= 0x2F)
+        || (code >= 0x40 && code <= 0x7E)) {
+        return TnCsiParse {
+            ok: false, priv: priv, params: Vec::new(),
+            final_byte: 0, next: i,
+        };
+    };
+    let combined: Vec<i64> = Vec::new();
+    if p >= 0 { combined.push(p); };
+    let j: i64 = 0;
+    while j < len(ps_rev) {
+        combined.push(ps_rev[j]);
+        j = j + 1;
+    }
+    let params: Vec<i64> = Vec::new();
+    j = len(combined) - 1;
+    while j >= 0 {
+        params.push(combined[j]);
+        j = j - 1;
+    }
+    return TnCsiParse {
+        ok: true, priv: priv, params: params,
+        final_byte: code, next: i + 1,
+    };
+}
+
+fn tn_demux(cps: &Vec<i64>) -> Vec<TnEsc> {
+    let out: Vec<TnEsc> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = len(cps);
+    while i < n {
+        let x: i64 = cps[i];
+        if x == 0x1B && i + 5 < n && cps[i + 1] == 0x5B
+            && cps[i + 2] == 0x4D {
+            let token: TnEsc = tn_esc_new(4, cps[i + 3]);
+            token.x = cps[i + 4];
+            token.y = cps[i + 5];
+            out.push(token);
+            i = i + 6;
+        } else if (x == 0x1B && i + 1 < n && cps[i + 1] == 0x5B)
+            || x == 0x9B {
+            let start: i64 = i + 1;
+            if x == 0x1B { start = i + 2; };
+            let parsed: TnCsiParse = tn_unescape_csi(cps, start);
+            if parsed.ok {
+                let token: TnEsc = tn_esc_new(3, 0);
+                token.priv = parsed.priv;
+                token.params = parsed.params;
+                token.final_byte = parsed.final_byte;
+                out.push(token);
+                i = parsed.next;
+            } else {
+                out.push(tn_esc_new(1, 0x5B));
+                i = start;
+            };
+        } else if ((x == 0x1B && i + 2 < n && cps[i + 1] == 0x4F)
+            || (x == 0x8F && i + 1 < n))
+            && cps[if x == 0x1B { i + 2 } else { i + 1 }] < 0x80 {
+            if x == 0x1B {
+                out.push(tn_esc_new(2, cps[i + 2]));
+                i = i + 3;
+            } else {
+                out.push(tn_esc_new(2, cps[i + 1]));
+                i = i + 2;
+            };
+        } else if x == 0x1B && i + 1 < n
+            && cps[i + 1] + 0x40 >= 0x80
+            && cps[i + 1] + 0x40 < 0xA0 {
+            out.push(tn_esc_new(1, cps[i + 1]));
+            i = i + 2;
+        } else if x >= 0x80 && x < 0xA0 {
+            out.push(tn_esc_new(1, x - 0x40));
+            i = i + 1;
+        } else if x < 0x20 || x == 0x7F {
+            out.push(tn_esc_new(0, x));
+            i = i + 1;
+        } else {
+            out.push(tn_esc_new(5, x));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn tn_xtrm_mod_flags(p: i64) -> Option<Vec<i64>> {
+    if p == 2 { return Option::Some(tn_mods1(0)); };
+    if p == 3 { return Option::Some(tn_mods1(1)); };
+    if p == 4 { return Option::Some(tn_mods2(0, 1)); };
+    if p == 5 { return Option::Some(tn_mods1(2)); };
+    if p == 6 { return Option::Some(tn_mods2(0, 2)); };
+    if p == 7 { return Option::Some(tn_mods2(1, 2)); };
+    if p == 8 { return Option::Some(tn_mods3(0, 1, 2)); };
+    return Option::None;
+}
+
+fn tn_mods_xtrm(params: &Vec<i64>) -> Option<Vec<i64>> {
+    if len(params) == 0 { return Option::Some(tn_mods0()); };
+    if len(params) == 2 && params[0] == 1 {
+        return tn_xtrm_mod_flags(params[1]);
+    };
+    return Option::None;
+}
+
+fn tn_mods_rxvt(code: i64) -> Option<Vec<i64>> {
+    if code == 126 { return Option::Some(tn_mods0()); };
+    if code == 36 { return Option::Some(tn_mods1(0)); };
+    if code == 94 { return Option::Some(tn_mods1(2)); };
+    if code == 64 { return Option::Some(tn_mods2(2, 0)); };
+    return Option::None;
+}
+
+// mods_common on the parameter tail after the first param.
+fn tn_mods_common(tail: &Vec<i64>, code: i64) -> Option<Vec<i64>> {
+    if len(tail) == 0 && code == 126 {
+        return Option::Some(tn_mods0());
+    };
+    if len(tail) == 0 { return tn_mods_rxvt(code); };
+    if len(tail) == 1 && code == 126 {
+        return tn_xtrm_mod_flags(tail[0]);
+    };
+    return Option::None;
+}
+
+fn tn_params_tail(params: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 1;
+    while i < len(params) {
+        out.push(params[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TnMouseP {
+    button: i64,
+    all: bool,
+    drag: bool,
+    mods: Vec<i64>,
+}
+
+fn tn_mouse_p(p: i64) -> TnMouseP {
+    let low: i64 = p & 3;
+    let button: i64 = 0;
+    let all: bool = false;
+    if low == 0 && (p & 64) != 0 { button = 3; }
+    else if low == 0 { button = 0; }
+    else if low == 1 && (p & 64) != 0 { button = 4; }
+    else if low == 1 { button = 1; }
+    else if low == 2 && (p & 64) != 0 { all = true; }
+    else if low == 2 { button = 2; }
+    else { all = true; };
+    let mods: Vec<i64> = Vec::new();
+    if (p & 8) != 0 { mods.push(1); };
+    if (p & 16) != 0 { mods.push(2); };
+    return TnMouseP {
+        button: button, all: all, drag: (p & 32) != 0, mods: mods,
+    };
+}
+
+fn tn_mouse_event(mouse_kind: i64, button: i64, x: i64, y: i64,
+                  mods: Vec<i64>) -> TnEvent {
+    let e: TnEvent = tn_event_new(1);
+    e.mouse_kind = mouse_kind;
+    e.button = button;
+    e.x = x;
+    e.y = y;
+    e.mods = mods;
+    return e;
+}
+
+fn tn_key_with_mods(key_kind: i64, arg: i64,
+                    mods_opt: Option<Vec<i64>>) -> Option<TnEvent> {
+    match mods_opt {
+        Option::Some(mods) => {
+            return Option::Some(tn_key_event(key_kind, arg, mods));
+        },
+        Option::None => { return Option::None; }
+    };
+}
+
+fn tn_event_of_esc(token: &TnEsc) -> Option<TnEvent> {
+    if token.kind == 5 {
+        if token.arg < 0x80 {
+            return Option::Some(
+                tn_key_event(12, token.arg, tn_mods0()));
+        };
+        return Option::Some(tn_key_event(11, token.arg, tn_mods0()));
+    };
+    if token.kind == 0 {
+        if token.arg == 0x1B {
+            return Option::Some(tn_key_event(0, 0, tn_mods0()));
+        };
+        if token.arg == 8 || token.arg == 0x7F {
+            return Option::Some(tn_key_event(3, 0, tn_mods0()));
+        };
+        if token.arg == 10 {
+            return Option::Some(tn_key_event(1, 0, tn_mods0()));
+        };
+        if token.arg == 9 {
+            return Option::Some(tn_key_event(2, 0, tn_mods0()));
+        };
+        return Option::Some(tn_key_event(
+            12, token.arg + 0x40, tn_mods1(2)));
+    };
+    if token.kind == 1 {
+        return Option::Some(
+            tn_key_event(12, token.arg, tn_mods1(1)));
+    };
+    if token.kind == 2 {
+        let c: i64 = token.arg;
+        if c == 65 || c == 97 {
+            return Option::Some(tn_key_event(8, 0, tn_mods1(2)));
+        };
+        if c == 66 || c == 98 {
+            return Option::Some(tn_key_event(8, 1, tn_mods1(2)));
+        };
+        if c == 67 || c == 99 {
+            return Option::Some(tn_key_event(8, 3, tn_mods1(2)));
+        };
+        if c == 68 || c == 100 {
+            return Option::Some(tn_key_event(8, 2, tn_mods1(2)));
+        };
+        if c >= 80 && c <= 83 {
+            return Option::Some(
+                tn_key_event(10, c - 0x4F, tn_mods0()));
+        };
+        return Option::None;
+    };
+    if token.kind == 4 {
+        let mp: TnMouseP = tn_mouse_p(token.arg - 32);
+        let x: i64 = token.x - 32;
+        let y: i64 = token.y - 32;
+        if !mp.all && !mp.drag {
+            return Option::Some(tn_mouse_event(
+                0, mp.button, x - 1, y - 1, mp.mods));
+        };
+        if !mp.all && mp.drag {
+            return Option::Some(tn_mouse_event(
+                1, mp.button, x - 1, y - 1, mp.mods));
+        };
+        if mp.all && !mp.drag {
+            return Option::Some(tn_mouse_event(
+                2, mp.button, x - 1, y - 1, mp.mods));
+        };
+        return Option::None;
+    };
+    return tn_event_of_csi(token);
+}
+
+fn tn_event_of_csi(token: &TnEsc) -> Option<TnEvent> {
+    // CSI.
+    let params: Vec<i64> = token.params;
+    let code: i64 = token.final_byte;
+    if tn_len(token.priv) == 0 {
+        if len(params) == 0 && code == 90 {
+            return Option::Some(tn_key_event(2, 0, tn_mods1(0)));
+        };
+        if code == 65 {
+            return tn_key_with_mods(8, 0, tn_mods_xtrm(&params));
+        };
+        if code == 66 {
+            return tn_key_with_mods(8, 1, tn_mods_xtrm(&params));
+        };
+        if code == 67 {
+            return tn_key_with_mods(8, 3, tn_mods_xtrm(&params));
+        };
+        if code == 68 {
+            return tn_key_with_mods(8, 2, tn_mods_xtrm(&params));
+        };
+        if len(params) == 0 && code >= 97 && code <= 100 {
+            let dir: i64 = 0;
+            if code == 97 { dir = 0; }
+            else if code == 98 { dir = 1; }
+            else if code == 99 { dir = 3; }
+            else { dir = 2; };
+            return Option::Some(tn_key_event(8, dir, tn_mods1(0)));
+        };
+        if len(params) > 0 {
+            let tail: Vec<i64> = tn_params_tail(&params);
+            if params[0] == 5 {
+                return tn_key_with_mods(
+                    9, 0, tn_mods_common(&tail, code));
+            };
+            if params[0] == 6 {
+                return tn_key_with_mods(
+                    9, 1, tn_mods_common(&tail, code));
+            };
+            if params[0] == 2 {
+                return tn_key_with_mods(
+                    4, 0, tn_mods_common(&tail, code));
+            };
+            if params[0] == 3 {
+                return tn_key_with_mods(
+                    5, 0, tn_mods_common(&tail, code));
+            };
+        };
+        if len(params) == 1 && params[0] == 4 && code == 104 {
+            return Option::Some(tn_key_event(4, 0, tn_mods0()));
+        };
+        if len(params) == 0 && code == 76 {
+            return Option::Some(tn_key_event(4, 0, tn_mods1(2)));
+        };
+        if len(params) == 0 && code == 80 {
+            return Option::Some(tn_key_event(5, 0, tn_mods0()));
+        };
+        if len(params) == 0 && code == 77 {
+            return Option::Some(tn_key_event(5, 0, tn_mods1(2)));
+        };
+        if code == 72 {
+            let xtrm: Option<TnEvent> = tn_key_with_mods(
+                6, 0, tn_mods_xtrm(&params));
+            match xtrm {
+                Option::Some(e) => { return Option::Some(e); },
+                Option::None => {}
+            };
+            if len(params) == 1
+                && (params[0] == 7 || params[0] == 1) {
+                return tn_key_with_mods(
+                    6, 0, tn_mods_rxvt(code));
+            };
+            return Option::None;
+        };
+        if len(params) == 1 && (params[0] == 7 || params[0] == 1) {
+            return tn_key_with_mods(6, 0, tn_mods_rxvt(code));
+        };
+        if code == 70 {
+            let xtrm: Option<TnEvent> = tn_key_with_mods(
+                7, 0, tn_mods_xtrm(&params));
+            match xtrm {
+                Option::Some(e) => { return Option::Some(e); },
+                Option::None => {}
+            };
+            if len(params) == 1
+                && (params[0] == 8 || params[0] == 4) {
+                return tn_key_with_mods(
+                    7, 0, tn_mods_rxvt(code));
+            };
+            return Option::None;
+        };
+        if len(params) == 1 && (params[0] == 8 || params[0] == 4) {
+            return tn_key_with_mods(7, 0, tn_mods_rxvt(code));
+        };
+        if len(params) == 0 && code == 74 {
+            return Option::Some(tn_key_event(7, 0, tn_mods1(2)));
+        };
+        if code >= 80 && code <= 83 {
+            return tn_key_with_mods(
+                10, code - 0x4F, tn_mods_xtrm(&params));
+        };
+        if len(params) > 0 {
+            let k: i64 = params[0];
+            if (k >= 11 && k <= 15) || (k >= 17 && k <= 21)
+                || (k >= 23 && k <= 26) {
+                let tail: Vec<i64> = tn_params_tail(&params);
+                return tn_key_with_mods(
+                    10, (k - 10) - (k - 10) / 6,
+                    tn_mods_common(&tail, code));
+            };
+        };
+        if len(params) == 3 && code == 77 {
+            let mp: TnMouseP = tn_mouse_p(params[0] - 32);
+            if !mp.all && !mp.drag {
+                return Option::Some(tn_mouse_event(
+                    0, mp.button, params[1] - 1, params[2] - 1,
+                    mp.mods));
+            };
+            if !mp.all && mp.drag {
+                return Option::Some(tn_mouse_event(
+                    1, mp.button, params[1] - 1, params[2] - 1,
+                    mp.mods));
+            };
+            if mp.all && !mp.drag {
+                return Option::Some(tn_mouse_event(
+                    2, mp.button, params[1] - 1, params[2] - 1,
+                    mp.mods));
+            };
+            return Option::None;
+        };
+        if len(params) == 1 && params[0] == 200 && code == 126 {
+            let e: TnEvent = tn_event_new(2);
+            e.paste_kind = 0;
+            return Option::Some(e);
+        };
+        if len(params) == 1 && params[0] == 201 && code == 126 {
+            let e: TnEvent = tn_event_new(2);
+            e.paste_kind = 1;
+            return Option::Some(e);
+        };
+        return Option::None;
+    };
+    if tn_eq(token.priv, tn_s("<")) && len(params) == 3
+        && (code == 77 || code == 109) {
+        let mp: TnMouseP = tn_mouse_p(params[0]);
+        if code == 77 && !mp.all && !mp.drag {
+            return Option::Some(tn_mouse_event(
+                0, mp.button, params[1] - 1, params[2] - 1, mp.mods));
+        };
+        if code == 77 && !mp.all && mp.drag {
+            return Option::Some(tn_mouse_event(
+                1, mp.button, params[1] - 1, params[2] - 1, mp.mods));
+        };
+        if code == 109 && !mp.all && !mp.drag {
+            return Option::Some(tn_mouse_event(
+                2, mp.button, params[1] - 1, params[2] - 1, mp.mods));
+        };
+        return Option::None;
+    };
+    return Option::None;
+}
+
+fn tn_unescape_decode(bytes: Str) -> Vec<TnEvent> {
+    // list_of_utf8: malformed bytes dropped (Uutf fold).
+    let cps: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < tn_len(bytes) {
+        let d: TnDecode = tn_decode(bytes, i);
+        if d.cp == 0xFFFD && d.step == 1 && tn_byte(bytes, i) >= 0x80 {
+            i = i + 1;
+        } else {
+            cps.push(d.cp);
+            i = i + d.step;
+        };
+    }
+    let tokens: Vec<TnEsc> = tn_demux(&cps);
+    let out: Vec<TnEvent> = Vec::new();
+    i = 0;
+    while i < len(tokens) {
+        if tokens[i].kind == 0 && tokens[i].arg == 0x1B
+            && i + 1 < len(tokens) {
+            match tn_event_of_esc(&tokens[i + 1]) {
+                Option::Some(event) => {
+                    if event.kind == 0 {
+                        let mods: Vec<i64> = Vec::new();
+                        mods.push(1);
+                        let k: i64 = 0;
+                        while k < len(event.mods) {
+                            mods.push(event.mods[k]);
+                            k = k + 1;
+                        }
+                        event.mods = mods;
+                        out.push(event);
+                    } else {
+                        out.push(tn_key_event(0, 0, tn_mods0()));
+                        out.push(event);
+                    };
+                },
+                Option::None => {}
+            };
+            i = i + 2;
+        } else {
+            match tn_event_of_esc(&tokens[i]) {
+                Option::Some(event) => { out.push(event); },
+                Option::None => {}
+            };
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// ---------- input decoder (lib/tui_notty.ml:1717-2090) ----------
+
+struct TnDecoder {
+    filter_events: Vec<TnEvent>,
+    filter_eof: bool,
+    pending: Str,
+    queue: Vec<TnEvent>,
+}
+
+fn tn_create_input_decoder() -> TnDecoder {
+    return TnDecoder {
+        filter_events: Vec::new(), filter_eof: false,
+        pending: str_empty(), queue: Vec::new(),
+    };
+}
+
+fn tn_decoder_enqueue(decoder: &TnDecoder, event: TnEvent) {
+    decoder.queue.push(event);
+}
+
+fn tn_decoder_enqueue_hover(decoder: &TnDecoder, x: i64, y: i64) {
+    let hover: TnEvent = tn_event_new(5);
+    hover.x = x;
+    hover.y = y;
+    if len(decoder.queue) > 0
+        && decoder.queue[len(decoder.queue) - 1].kind == 5 {
+        decoder.queue[len(decoder.queue) - 1] = hover;
+        return;
+    };
+    // replace_last only replaces a trailing Hover; a Hover
+    // earlier in the queue is kept and the new one appended
+    // after the following events, as in the original.
+    decoder.queue.push(hover);
+}
+
+fn tn_unescape_input(decoder: &TnDecoder, chunk: Str) {
+    if !decoder.filter_eof && tn_len(chunk) > 0 {
+        let events: Vec<TnEvent> = tn_unescape_decode(chunk);
+        let i: i64 = 0;
+        while i < len(events) {
+            decoder.filter_events.push(events[i]);
+            i = i + 1;
+        }
+    } else {
+        decoder.filter_eof = true;
+    };
+}
+
+// Unescape.next: kind 0 Await 1 End 2 event.
+struct TnNext {
+    kind: i64,
+    event: TnEvent,
+}
+
+fn tn_unescape_next(decoder: &TnDecoder) -> TnNext {
+    if len(decoder.filter_events) > 0 {
+        let event: TnEvent = tn_clone_event(&decoder.filter_events[0]);
+        let kept: Vec<TnEvent> = Vec::new();
+        let i: i64 = 1;
+        while i < len(decoder.filter_events) {
+            kept.push(tn_clone_event(&decoder.filter_events[i]));
+            i = i + 1;
+        }
+        decoder.filter_events = kept;
+        return TnNext { kind: 2, event: event };
+    };
+    if !decoder.filter_eof {
+        return TnNext { kind: 0, event: tn_event_new(4) };
+    };
+    return TnNext { kind: 1, event: tn_event_new(4) };
+}
+
+fn tn_flush_plain(host: &TnHost, decoder: &TnDecoder,
+                  text: Str, plain_start: i64, upto: i64) {
+    if upto > plain_start {
+        let chunk: Str = tn_slice(text, plain_start, upto);
+        tn_unescape_input(decoder, chunk);
+        let draining: bool = true;
+        while draining {
+            let next: TnNext = tn_unescape_next(decoder);
+            if next.kind == 0 {
+                draining = false;
+            } else if next.kind == 1 {
+                tn_decoder_enqueue(
+                    decoder, tn_key_event(12, 4, tn_mods1(2)));
+                draining = false;
+            } else {
+                tn_decoder_enqueue(decoder, next.event);
+            };
+        }
+    };
+}
+
+fn tn_decoder_feed(host: &TnHost, decoder: &TnDecoder, bytes: Str) {
+    let text: Str = tn_cat(decoder.pending, bytes);
+    decoder.pending = str_empty();
+    let n: i64 = tn_len(text);
+    let i: i64 = 0;
+    let plain_start: i64 = 0;
+    while i < n {
+        if tn_byte(text, i) == 27 && i + 1 < n
+            && (tn_byte(text, i + 1) == 80
+                || tn_byte(text, i + 1) == 95) {
+            let kind: i64 = tn_byte(text, i + 1);
+            let stop: i64 = -1;
+            let j: i64 = i + 2;
+            while j + 1 < n && stop < 0 {
+                if tn_byte(text, j) == 27
+                    && tn_byte(text, j + 1) == 92 {
+                    stop = j;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if stop < 0 {
+                tn_flush_plain(host, decoder, text, plain_start, i);
+                decoder.pending = tn_slice(text, i, n);
+                plain_start = n;
+                i = n;
+            } else {
+                tn_flush_plain(host, decoder, text, plain_start, i);
+                let body: Str = tn_slice(text, i + 2, stop);
+                if kind == 80 {
+                    if tn_len(body) > 2
+                        && (tn_eq(tn_sub(body, 0, 3), tn_s("1+r"))
+                            || tn_eq(tn_sub(body, 0, 3), tn_s("0+r"))) {
+                        tn_note_xtgettcap(host, body);
+                    } else {
+                        tn_note_xtversion(host, body);
+                    };
+                } else if tn_len(body) > 0
+                    && tn_byte(body, 0) == 71 {
+                    host.kitty_graphics_reported = true;
+                    host.caps_answered = true;
+                };
+                i = stop + 2;
+                plain_start = i;
+            };
+        } else if tn_byte(text, i) == 27 && i + 1 < n
+            && tn_byte(text, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n
+                && !(tn_byte(text, j) >= 64 && tn_byte(text, j) <= 126) {
+                j = j + 1;
+            }
+            if j >= n {
+                tn_flush_plain(host, decoder, text, plain_start, i);
+                decoder.pending = tn_slice(text, i, n);
+                plain_start = n;
+                i = n;
+            } else {
+                let body: Str = tn_slice(text, i + 2, j);
+                let final_byte: i64 = tn_byte(text, j);
+                let is_caps: bool = tn_decoder_caps_reply(
+                    host, body, final_byte);
+                if is_caps {
+                    tn_flush_plain(
+                        host, decoder, text, plain_start, i);
+                    i = j + 1;
+                    plain_start = i;
+                } else if tn_len(body) > 0 && tn_byte(body, 0) == 60
+                    && (final_byte == 77 || final_byte == 109) {
+                    let fields: Vec<Str> = tn_split_on_char(
+                        59, tn_slice(body, 1, tn_len(body)));
+                    let handled: bool = false;
+                    if len(fields) == 3 {
+                        let button: Option<i64> =
+                            tn_int_opt(fields[0]);
+                        let fx: Option<i64> = tn_int_opt(fields[1]);
+                        let fy: Option<i64> = tn_int_opt(fields[2]);
+                        let bv: i64 = -1;
+                        let xv: i64 = 0;
+                        let yv: i64 = 0;
+                        match button {
+                            Option::Some(v) => { bv = v; },
+                            Option::None => {}
+                        };
+                        match fx {
+                            Option::Some(v) => { xv = v; },
+                            Option::None => { bv = -1; }
+                        };
+                        match fy {
+                            Option::Some(v) => { yv = v; },
+                            Option::None => { bv = -1; }
+                        };
+                        if bv >= 0 && (bv & 32) != 0
+                            && (bv & 3) == 3 && (bv & 64) == 0 {
+                            tn_flush_plain(
+                                host, decoder, text, plain_start, i);
+                            tn_decoder_enqueue_hover(
+                                decoder, xv - 1, yv - 1);
+                            i = j + 1;
+                            plain_start = i;
+                            handled = true;
+                        };
+                    };
+                    if !handled { i = j + 1; };
+                } else {
+                    match tn_parse_kitty_csi(body, final_byte) {
+                        Option::Some(event) => {
+                            tn_flush_plain(
+                                host, decoder, text, plain_start, i);
+                            if !tn_is_release_sentinel(&event) {
+                                tn_decoder_enqueue(decoder, event);
+                            };
+                            i = j + 1;
+                            plain_start = i;
+                        },
+                        Option::None => { i = j + 1; }
+                    };
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+    tn_flush_plain(host, decoder, text, plain_start, n);
+}
+
+// Capability-reply recognition inside decoder_feed; returns
+// true when the sequence is consumed as a caps reply.
+fn tn_decoder_caps_reply(host: &TnHost, body: Str,
+                         final_byte: i64) -> bool {
+    let blen: i64 = tn_len(body);
+    if blen == 0 && (final_byte == 73 || final_byte == 79) {
+        host.terminal_focused = final_byte == 73;
+        if final_byte == 73 {
+            host.focus_repaint_pending = true;
+        };
+        return true;
+    };
+    if blen > 0 && tn_byte(body, 0) == 63 {
+        if final_byte == 99 {
+            tn_note_caps_answered(host);
+            return true;
+        };
+        if final_byte == 117 {
+            host.kitty_keyboard_flags = tn_int_opt(
+                tn_slice(body, 1, blen));
+            host.caps_answered = true;
+            return true;
+        };
+        if final_byte == 110 {
+            let parts: Vec<Str> = tn_split_on_char(
+                59, tn_slice(body, 1, blen));
+            if len(parts) == 2 && tn_eq(parts[0], tn_s("997")) {
+                host.color_scheme_reported = tn_int_opt(parts[1]);
+            };
+            return true;
+        };
+        if final_byte == 121 && blen > 1
+            && tn_byte(body, blen - 1) == 36 {
+            let parts: Vec<Str> = tn_split_on_char(
+                59, tn_slice(body, 1, blen - 1));
+            if len(parts) == 2 {
+                let mode: Option<i64> = tn_int_opt(parts[0]);
+                let ps: Option<i64> = tn_int_opt(parts[1]);
+                let done: bool = false;
+                match mode {
+                    Option::Some(m) => {
+                        match ps {
+                            Option::Some(p) => {
+                                tn_note_caps_mode(host, m, p);
+                                done = true;
+                            },
+                            Option::None => {}
+                        };
+                    },
+                    Option::None => {}
+                };
+                if !done { tn_note_caps_answered(host); };
+            } else {
+                tn_note_caps_answered(host);
+            };
+            return true;
+        };
+        return false;
+    };
+    return false;
+}
+
+fn tn_decoder_next(decoder: &TnDecoder) -> Option<TnEvent> {
+    if len(decoder.queue) > 0 {
+        let event: TnEvent = tn_clone_event(&decoder.queue[0]);
+        let kept: Vec<TnEvent> = Vec::new();
+        let i: i64 = 1;
+        while i < len(decoder.queue) {
+            kept.push(tn_clone_event(&decoder.queue[i]));
+            i = i + 1;
+        }
+        decoder.queue = kept;
+        return Option::Some(event);
+    };
+    let next: TnNext = tn_unescape_next(decoder);
+    if next.kind == 0 { return Option::None; };
+    if next.kind == 1 {
+        return Option::Some(tn_key_event(12, 4, tn_mods1(2)));
+    };
+    return Option::Some(next.event);
+}
+
+fn tn_decoder_pending(decoder: &TnDecoder) -> bool {
+    return len(decoder.queue) > 0
+        || len(decoder.filter_events) > 0
+        || decoder.filter_eof;
+}
+
+fn tn_kitty_push() -> Str {
+    return tn_cat(tn_esc(), tn_s("[>3u"));
+}
+
+fn tn_kitty_pop() -> Str {
+    return tn_cat(tn_esc(), tn_s("[<u"));
+}
+
+fn tn_write_stdout(host: &TnHost, text: Str) {
+    let written: i64 = tn_unix_write(host, text, 0);
+    if written < 0 { return; };
+}
+
+struct TnReader {
+    decoder: TnDecoder,
+    resized: bool,
+    pending_size: Option<TnSize>,
+    last_size: TnSize,
+    unwinch: bool,
+}
+
+fn tn_create_input_reader(host: &TnHost, term: TnTerm) -> TnReader {
+    let reader: TnReader = TnReader {
+        decoder: tn_create_input_decoder(),
+        resized: false,
+        pending_size: Option::None,
+        last_size: tn_term_size(host, term),
+        unwinch: false,
+    };
+    if !host.winch_fail {
+        reader.unwinch = true;
+        host.term_log.push(tn_s("winch add"));
+    };
+    tn_write_stdout(host, tn_cat(tn_kitty_push(), tn_caps_query()));
+    return reader;
+}
+
+fn tn_release_input_reader(host: &TnHost, reader: &TnReader) {
+    if reader.unwinch {
+        reader.unwinch = false;
+        host.term_log.push(tn_s("winch revert"));
+    };
+    tn_write_stdout(host, tn_kitty_pop());
+}
+
+fn tn_current_size(host: &TnHost, term: TnTerm) -> TnSize {
+    match tn_winsize(host) {
+        Option::Some(size) => { return size; },
+        Option::None => { return tn_term_size(host, term); }
+    };
+}
+
+fn tn_take_resize(host: &TnHost, reader: &TnReader,
+                  term: TnTerm) -> Option<TnEvent> {
+    let size: TnSize = tn_current_size(host, term);
+    match reader.pending_size {
+        Option::Some(pending) => { size = pending; },
+        Option::None => {}
+    };
+    reader.resized = false;
+    reader.pending_size = Option::None;
+    if size.w != reader.last_size.w || size.h != reader.last_size.h {
+        reader.last_size = size;
+        let event: TnEvent = tn_event_new(3);
+        event.width = size.w;
+        event.height = size.h;
+        return Option::Some(event);
+    };
+    return Option::None;
+}
+
+// The Winch callback create_input_reader registers.
+fn tn_reader_winch(reader: &TnReader, size: TnSize) {
+    reader.pending_size = Option::Some(size);
+    reader.resized = true;
+}
+
+fn tn_reader_pending(host: &TnHost, reader: &TnReader) -> bool {
+    if tn_decoder_pending(&reader.decoder) { return true; };
+    if reader.resized { return true; };
+    match tn_winsize(host) {
+        Option::Some(size) => {
+            if size.w != reader.last_size.w
+                || size.h != reader.last_size.h {
+                return true;
+            };
+        },
+        Option::None => {}
+    };
+    return host.stdin_readable;
+}
+
+// reader_event: timeout_bits is Option<f64> as u64 bits.
+// Select/read/clock are scripted through TnHost; a select
+// with no script left reports not-ready (the harness always
+// scripts enough entries for the modeled paths).
+fn tn_reader_event(host: &TnHost, timeout_bits: Option<u64>,
+                   reader: &TnReader,
+                   term: TnTerm) -> Option<TnEvent> {
+    let has_deadline: bool = false;
+    let deadline: f64 = 0.0;
+    match timeout_bits {
+        Option::Some(bits) => {
+            has_deadline = true;
+            deadline = tn_now(host) + f64_from_bits(bits);
+        },
+        Option::None => {}
+    };
+    let looping: bool = true;
+    while looping {
+        match tn_decoder_next(&reader.decoder) {
+            Option::Some(event) => {
+                return Option::Some(event);
+            },
+            Option::None => {}
+        };
+        match tn_take_resize(host, reader, term) {
+            Option::Some(event) => {
+                return Option::Some(event);
+            },
+            Option::None => {}
+        };
+        let wait: f64 = -1.0;
+        if has_deadline {
+            wait = deadline - tn_now(host);
+            if wait < 0.0 { wait = 0.0; };
+        };
+        if wait == 0.0 && has_deadline {
+            return Option::None;
+        };
+        let ready: bool = false;
+        let eintr: bool = false;
+        if host.select_pos < len(host.select_script) {
+            let entry: TnSelect =
+                host.select_script[host.select_pos];
+            host.select_pos = host.select_pos + 1;
+            host.now_bits = f64_to_bits(
+                tn_now(host) + f64_from_bits(entry.advance_bits));
+            ready = entry.ready;
+            eintr = entry.eintr;
+        };
+        if eintr {
+            // loop back to take_resize
+        } else if !ready {
+            return tn_take_resize(host, reader, term);
+        } else {
+            let chunk: Str = str_empty();
+            if !host.read_fail
+                && host.read_pos < len(host.read_chunks) {
+                chunk = host.read_chunks[host.read_pos];
+                host.read_pos = host.read_pos + 1;
+            };
+            if tn_len(chunk) == 0 {
+                return Option::Some(tn_event_new(4));
+            };
+            tn_decoder_feed(host, &reader.decoder, chunk);
+        };
+    }
+    return Option::None;
+}
