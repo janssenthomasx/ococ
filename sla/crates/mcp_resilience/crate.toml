@@ -1,0 +1,4 @@
+name = "mcp_resilience"
+deps = ["str_util", "json", "kv", "shared_cache", "float_bits_util"]
+entry = "src/mcp_resilience.sla"
+oracle = "lib/mcp_resilience.ml"

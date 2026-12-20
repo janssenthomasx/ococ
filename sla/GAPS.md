@@ -1201,3 +1201,36 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
 - Workaround: differential oracle stubs create_service
   with the same script tables.
 
+## G38. Aggregate JSON fields stored as printed text (batch L, G9/G21 pressure)
+
+- Construct: Mcp.tool input_schema/output_schema/
+  annotations/meta and Mcp.skill frontmatter/raw are
+  Json.t aggregates.
+- Repro: a struct carrying four JsonT aggregates
+  deep-copies at roughly 5800 SA instructions per
+  by-value return/push, over the referee limit; any
+  function returning or pushing it traps.
+- Expected: shared deep-copy helpers (G9) or Box
+  aggregates (G5) would keep the native representation.
+- Workaround: schemas/frontmatter/raw are stored as
+  their Json.to_string text and re-parsed on emit. The
+  printer/parser round trip is exact for parser-produced
+  values (Number raw text and field order preserved;
+  dedup already applied by Json.parse upstream in both
+  implementations), and the mcp_resilience differential
+  covers encode/decode round trips.
+
+## G39. OCaml 63-bit int wrap in shift arithmetic (batch L)
+
+- Construct: `min (1000 * (1 lsl (failures - 1))) 10000`
+  in Mcp_resilience.next_retry.
+- Repro: OCaml 63-bit ints mask the shift count to 6 bits
+  and wrap the product mod 2^63 (signed), so failures
+  54..69 yield negative or zero delays; a naive
+  "cap at 5" port diverges there (verified against
+  OCaml 4.14.1).
+- Expected: ports of shift/min patterns must emulate the
+  63-bit semantics explicitly.
+- Workaround: mcp_retry_delay emulates s = (f-1) mod 64,
+  63-bit masking and sign extension; the differential
+  probes failures up to 200 and negative counts.

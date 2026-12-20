@@ -1,0 +1,1098 @@
+// Mcp_resilience -- SLA port of lib/mcp_resilience.ml (retry
+// backoff for dropped/never-connected MCP servers, and the saved
+// tool listing codec + prune SQL).
+//
+// Ported surface:
+//   - next_retry / next_cold_start_retry backoff schedules
+//     (exact integer arithmetic, including OCaml's 63-bit
+//     shift semantics for the capped exponential).
+//   - canonical_json (recursive key sort; scalar rendering via
+//     a local JsonT printer mirroring lib/json.ml Json.to_string
+//     + escape_into exactly -- the json crate printer is a
+//     later slice, GAPS.md G14/G20 family).
+//   - saved_key (field selection per server kind + sha256_hex
+//     from shared_cache's sha256_util, the Provider_bedrock
+//     surface).
+//   - encode_saved / tool_to_json / decode_saved / tool_of_json
+//     over local mirrors of Mcp.tool / Mcp.skill /
+//     Mcp.server_config (the Mcp module itself is a later
+//     slice; decode_skill is ported here as the dependency
+//     surface decode_saved needs, including Json.as_int).
+//   - prune SQL text builder (Kv.prefix_end + Sqlite_store
+//     sql_text from the kv crate); the store exec and clock
+//     stay host-side: prune_sql takes scanned_at explicitly
+//     and the caller executes, mirroring the original's
+//     ignore (exec ...) shape.
+//
+// Json values are JsonT (json crate), lib/json.ml's Json.t.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../kv/src/kv.sla"
+@import "../../shared_cache/src/sha256_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// ---- Mcp dependency mirrors (lib/mcp.ml surfaces used here)
+
+// Mcp.tool mirror. Schema/annotations/meta JsonT values are
+// stored as their printed text (Json.to_string form): a
+// McpTool carrying four JsonT aggregates deep-copies at
+// ~5800 SA instructions per by-value return/push, over the
+// referee limit (GAPS.md G9/G21). The printer/parser round
+// trip is exact for parser-produced values (Number raw text
+// and field order preserved; dedup already applied by
+// Json.parse upstream in both implementations), and
+// tool_to_json re-parses on emit.
+struct McpToolCore {
+    server: Str,
+    name: Str,
+    title: Option<Str>,
+    description: Option<Str>,
+    input_schema: Str,
+    codemode: bool,
+}
+
+struct McpToolExtras {
+    output_schema: Option<Str>,
+    annotations: Option<Str>,
+    meta: Option<Str>,
+}
+
+struct McpTool {
+    core: McpToolCore,
+    extras: McpToolExtras,
+}
+
+struct McpSkillFile {
+    uri: Str,
+    digest: Str,
+    size: i64,
+}
+
+enum McpSkillResources {
+    Dynamic,
+    Files(Vec<McpSkillFile>),
+}
+
+// frontmatter/raw stored as printed text (same G9/G21
+// instruction-limit reasoning as McpTool schemas).
+struct McpSkill {
+    uri: Str,
+    frontmatter: Str,
+    resources: McpSkillResources,
+    raw: Str,
+}
+
+struct McpStrPair {
+    key: Str,
+    value: Str,
+}
+
+struct McpLocal {
+    command: Vec<Str>,
+    cwd: Option<Str>,
+    environment: Option<Vec<McpStrPair>>,
+    disabled: Option<bool>,
+    codemode: Option<bool>,
+}
+
+struct McpRemote {
+    url: Str,
+    headers: Option<Vec<McpStrPair>>,
+    codemode: Option<bool>,
+    identity: Option<Str>,
+}
+
+enum McpServerConfig {
+    Local(McpLocal),
+    Remote(McpRemote),
+}
+
+// ---- retry backoff
+
+struct McpRetry {
+    failures: i64,
+    retry_at: i64,
+}
+
+fn mcp_backoff_ms() -> i64 { return 1000; }
+fn mcp_max_backoff_ms() -> i64 { return 10000; }
+fn mcp_cold_start_backoff_ms() -> i64 { return 2000; }
+fn mcp_cold_start_retries() -> i64 { return 6; }
+
+fn mcp_next_retry(previous: Option<McpRetry>, now: i64) -> McpRetry {
+    let prev_failures: i64 = 0;
+    match previous {
+        Some(r) => { prev_failures = r.failures; },
+        None => { prev_failures = 0; }
+    }
+    let failures: i64 = prev_failures + 1;
+    // OCaml: min (1000 * (1 lsl (failures-1))) 10000 in 63-bit
+    // int arithmetic. The shift count is masked to 6 bits and
+    // the product wraps mod 2^63 (signed), so failures 54..69
+    // yield negative or zero delays in the original (verified
+    // against OCaml 4.14.1). Emulate exactly: s = (f-1) mod 64,
+    // t = 1000 << s (i64 wrap), keep 63 bits, sign-extend bit
+    // 62, then min with 10000.
+    let delay: i64 = mcp_retry_delay(failures);
+    return McpRetry { failures: failures, retry_at: now + delay };
+}
+
+fn mcp_retry_delay(failures: i64) -> i64 {
+    let shift: i64 = (failures - 1) & 63;
+    let t: i64 = 1000 << shift;
+    let v: i64 = t & 9223372036854775807;
+    if (t & 4611686018427387904) != 0 {
+        v = v - 4611686018427387904;
+        v = v - 4611686018427387904;
+    };
+    if v > 10000 { v = 10000; };
+    return v;
+}
+
+struct McpPow4In {
+    n: i64,
+}
+
+fn mcp_pow4(input: McpPow4In) -> i64 {
+    let out: i64 = 1;
+    let i: i64 = 0;
+    while i < input.n { out = out * 4; i = i + 1; }
+    return out;
+}
+
+fn mcp_next_cold_start_retry(previous: Option<McpRetry>, now: i64) -> Option<McpRetry> {
+    let prev_failures: i64 = 0;
+    match previous {
+        Some(r) => { prev_failures = r.failures; },
+        None => { prev_failures = 0; }
+    }
+    let failures: i64 = prev_failures + 1;
+    if failures > 6 { return None; };
+    return Some(McpRetry {
+        failures: failures,
+        retry_at: now + (2000 * mcp_pow4(McpPow4In { n: failures - 1 })),
+    });
+}
+
+// ---- JsonT printer (lib/json.ml Json.to_string + escape_into)
+
+fn json_t_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        if c == 34 { out.push(92); out.push(34); }
+        else if c == 92 { out.push(92); out.push(92); }
+        else if c == 10 { out.push(92); out.push(110); }
+        else if c == 13 { out.push(92); out.push(114); }
+        else if c == 9 { out.push(92); out.push(116); }
+        else if c == 8 { out.push(92); out.push(98); }
+        else if c == 12 { out.push(92); out.push(102); }
+        else if c < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = c >> 4;
+            let lo: i64 = c & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn json_t_write(out: Vec<u8>, v: JsonT) -> Vec<u8> {
+    return match v {
+        JsonT::JNull => { json_t_push_lit(out, "null") },
+        JsonT::JBool(b) => {
+            if b { json_t_push_lit(out, "true") } else { json_t_push_lit(out, "false") }
+        },
+        JsonT::JNumber(raw) => { json_t_push_str(out, raw) },
+        JsonT::JString(s) => { json_t_escape_into(out, s) },
+        JsonT::JArray(items) => { json_t_write_array(out, items) },
+        JsonT::JObject(fields) => { json_t_write_object(out, fields) }
+    };
+}
+
+fn json_t_push_lit(out: Vec<u8>, s: string) -> Vec<u8> {
+    let v: Str = str_from_string(s);
+    return json_t_push_str(out, v);
+}
+
+fn json_t_push_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(PTR_BYTE_AT(s.ptr as ptr, i as i64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_t_write_array(out: Vec<u8>, items: Vec<JsonT>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = json_t_write(out, items[i]);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn json_t_write_object(out: Vec<u8>, fields: Vec<JsonTField>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = json_t_escape_into(out, fields[i].key);
+        out.push(58);
+        out = json_t_write(out, fields[i].value);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn json_t_to_string(v: JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    return str_from_vec(json_t_write(out, v));
+}
+
+// Re-parse printed schema text (kv crate JsonVal parser +
+// conversion to JsonT). Input is printer output, always
+// well-formed; a parse failure yields JNull (unreachable for
+// values this crate printed).
+fn mcp_parse_json_t(text: Str) -> JsonT {
+    return match json_parse(text) {
+        Ok(v) => { mcp_json_val_to_t(v) },
+        Err(_e) => { JsonT::JNull }
+    };
+}
+
+fn mcp_json_val_to_t(v: JsonVal) -> JsonT {
+    return match v {
+        JsonVal::Null => { JsonT::JNull },
+        JsonVal::Bool(b) => { JsonT::JBool(b) },
+        JsonVal::Number(raw) => { JsonT::JNumber(raw) },
+        JsonVal::JString(s) => { JsonT::JString(s) },
+        JsonVal::Array(items) => { JsonT::JArray(mcp_json_val_items_to_t(items)) },
+        JsonVal::Object(fields) => { JsonT::JObject(mcp_json_val_fields_to_t(fields)) }
+    };
+}
+
+fn mcp_json_val_items_to_t(items: Vec<JsonVal>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out = mcp_push_json(out, mcp_json_val_to_t(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mcp_json_val_fields_to_t(fields: Vec<JsonValField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = mcp_push_field_str(out, fields[i].key, mcp_json_val_to_t(fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- canonical JSON (object keys sorted recursively)
+
+fn mcp_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let out: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ca: i64 = PTR_BYTE_AT(a.ptr as ptr, i as i64) as i64;
+        let cb: i64 = PTR_BYTE_AT(b.ptr as ptr, i as i64) as i64;
+        if ca != cb {
+            if ca < cb { out = 0 - 1; } else { out = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done {
+        if a.len < b.len { out = 0 - 1; }
+        else if a.len > b.len { out = 1; }
+        else { out = 0; };
+    };
+    return out;
+}
+
+// Stable insertion sort by key (OCaml List.sort is stable).
+fn mcp_sort_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 1;
+    while i < len(fields) {
+        let j: i64 = i;
+        while j > 0 && mcp_str_cmp(fields[j - 1].key, fields[j].key) > 0 {
+            let tmp: JsonTField = fields[j - 1];
+            fields[j - 1] = fields[j];
+            fields[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn mcp_canonical_json(v: JsonT) -> Str {
+    return match v {
+        JsonT::JArray(items) => {
+            let out: Str = str_from_string("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, str_from_string(",")); };
+                out = str_cat(out, mcp_canonical_json(items[i]));
+                i = i + 1;
+            }
+            str_cat(out, str_from_string("]"))
+        },
+        JsonT::JObject(fields) => {
+            let sorted: Vec<JsonTField> = mcp_sort_fields(fields);
+            let out: Str = str_from_string("{");
+            let i: i64 = 0;
+            while i < len(sorted) {
+                if i > 0 { out = str_cat(out, str_from_string(",")); };
+                out = str_cat(out, json_t_to_string(JsonT::JString(sorted[i].key)));
+                out = str_cat(out, str_from_string(":"));
+                out = str_cat(out, mcp_canonical_json(sorted[i].value));
+                i = i + 1;
+            }
+            str_cat(out, str_from_string("}"))
+        },
+        _ => { json_t_to_string(v) }
+    };
+}
+
+// ---- saved key
+
+fn mcp_saved_prefix() -> Str { return str_from_string("mcp/tools/"); }
+fn mcp_saved_ttl_ms() -> i64 { return 2592000000; }
+
+fn mcp_opt_string(o: Option<Str>) -> JsonT {
+    let out: JsonT = JsonT::JNull;
+    match o {
+        Some(text) => { out = JsonT::JString(text); },
+        None => { out = JsonT::JNull; }
+    }
+    return out;
+}
+
+fn mcp_non_empty(o: Option<Vec<McpStrPair>>) -> JsonT {
+    let out: JsonT = JsonT::JNull;
+    match o {
+        Some(pairs) => {
+            if len(pairs) > 0 {
+                let fields: Vec<JsonTField> = Vec::new();
+                let i: i64 = 0;
+                while i < len(pairs) {
+                    fields.push(JsonTField { key: pairs[i].key, value: JsonT::JString(pairs[i].value) });
+                    i = i + 1;
+                }
+                out = JsonT::JObject(fields);
+            };
+        },
+        None => { out = JsonT::JNull; }
+    }
+    return out;
+}
+
+fn mcp_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: str_from_string(key), value: value };
+}
+
+// One push per helper: each Vec<JsonTField> push inlines a
+// recursive deep copy (GAPS.md G9), so bulk field assembly
+// chains these instead of pushing inline.
+fn mcp_push_field(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(mcp_field(key, value));
+    return fields;
+}
+
+fn mcp_push_field_str(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+
+fn mcp_push_json(items: Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    items.push(value);
+    return items;
+}
+
+fn mcp_remote_fields_a(workspace_id: Option<Str>, remote: McpRemote) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "workspaceID", mcp_opt_string(workspace_id));
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "type", JsonT::JString(str_from_string("remote")));
+    return mcp_push_field(f2, "url", JsonT::JString(remote.url));
+}
+
+struct McpRemoteFieldsBIn {
+    fields: Vec<JsonTField>,
+    credential: Option<Str>,
+    remote: McpRemote,
+}
+
+fn mcp_remote_fields_b(input: McpRemoteFieldsBIn) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = input.fields;
+    let credential: Option<Str> = input.credential;
+    let remote: McpRemote = input.remote;
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "credential", mcp_opt_string(credential));
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "headers", mcp_non_empty(remote.headers));
+    let codemode: bool = true;
+    match remote.codemode {
+        Some(b) => { if !b { codemode = false; }; },
+        None => { codemode = true; }
+    }
+    return mcp_push_field(f2, "codemode", JsonT::JBool(codemode));
+}
+
+fn mcp_remote_fields_c(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "timeout", JsonT::JNull);
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "protocol", JsonT::JNull);
+    return mcp_push_field(f2, "oauth", JsonT::JNull);
+}
+
+fn mcp_remote_fields_d(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "disabled", JsonT::JNull);
+    return mcp_push_field(f1, "pool", JsonT::JNull);
+}
+
+fn mcp_saved_key_body_remote(workspace_id: Option<Str>, credential: Option<Str>, remote: McpRemote) -> JsonT {
+    let a: Vec<JsonTField> = mcp_remote_fields_a(workspace_id, remote);
+    let b: Vec<JsonTField> = mcp_remote_fields_b(McpRemoteFieldsBIn { fields: a, credential: credential, remote: remote });
+    let c: Vec<JsonTField> = mcp_remote_fields_c(b);
+    return JsonT::JObject(mcp_remote_fields_d(c));
+}
+
+fn mcp_local_fields_a(workspace_id: Option<Str>, local: McpLocal) -> Vec<JsonTField> {
+    let cmd: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(local.command) {
+        cmd = mcp_push_json(cmd, JsonT::JString(local.command[i]));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "workspaceID", mcp_opt_string(workspace_id));
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "type", JsonT::JString(str_from_string("local")));
+    return mcp_push_field(f2, "command", JsonT::JArray(cmd));
+}
+
+fn mcp_local_fields_b(fields: Vec<JsonTField>, cwd: Option<Str>, local: McpLocal) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "cwd", mcp_opt_string(cwd));
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "environment", mcp_non_empty(local.environment));
+    return mcp_push_field(f2, "timeout", JsonT::JNull);
+}
+
+fn mcp_local_fields_c(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "protocol", JsonT::JNull);
+    let f2: Vec<JsonTField> = mcp_push_field(f1, "disabled", JsonT::JNull);
+    return mcp_push_field(f2, "pool", JsonT::JNull);
+}
+
+fn mcp_saved_key_body_local(workspace_id: Option<Str>, cwd: Option<Str>, local: McpLocal) -> JsonT {
+    let a: Vec<JsonTField> = mcp_local_fields_a(workspace_id, local);
+    let b: Vec<JsonTField> = mcp_local_fields_b(a, cwd, local);
+    let c: Vec<JsonTField> = mcp_local_fields_c(b);
+    return JsonT::JObject(mcp_push_field(c, "codemode", JsonT::JNull));
+}
+
+struct McpSavedKeyIn {
+    workspace_id: Option<Str>,
+    credential: Option<Str>,
+    cwd: Option<Str>,
+    config: McpServerConfig,
+}
+
+fn mcp_saved_key(input: McpSavedKeyIn) -> Str {
+    let body: JsonT = match input.config {
+        McpServerConfig::Remote(remote) => {
+            mcp_saved_key_body_remote(input.workspace_id, input.credential, remote)
+        },
+        McpServerConfig::Local(local) => {
+            mcp_saved_key_body_local(input.workspace_id, input.cwd, local)
+        }
+    };
+    return str_cat(mcp_saved_prefix(), sha256_hex(mcp_canonical_json(body)));
+}
+
+// ---- saved listing codec
+
+struct McpRetained {
+    tools: Vec<McpTool>,
+    instructions: Option<Str>,
+    skills: Vec<McpSkill>,
+}
+
+fn mcp_tool_fields_a(tool: McpTool) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "name", JsonT::JString(tool.core.name));
+    let f2: Vec<JsonTField> = f1;
+    match tool.core.title {
+        Some(title) => { f2 = mcp_push_field(f2, "title", JsonT::JString(title)); },
+        None => { f2 = f2; }
+    }
+    let f3: Vec<JsonTField> = f2;
+    match tool.core.description {
+        Some(description) => { f3 = mcp_push_field(f3, "description", JsonT::JString(description)); },
+        None => { f3 = f3; }
+    }
+    return f3;
+}
+
+fn mcp_tool_fields_b(fields: Vec<JsonTField>, tool: McpTool) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "inputSchema", mcp_parse_json_t(tool.core.input_schema));
+    let f2: Vec<JsonTField> = f1;
+    match tool.extras.output_schema {
+        Some(schema) => { f2 = mcp_push_field(f2, "outputSchema", mcp_parse_json_t(schema)); },
+        None => { f2 = f2; }
+    }
+    return f2;
+}
+
+fn mcp_tool_fields_c(fields: Vec<JsonTField>, tool: McpTool) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = fields;
+    match tool.extras.annotations {
+        Some(annotations) => { f1 = mcp_push_field(f1, "annotations", mcp_parse_json_t(annotations)); },
+        None => { f1 = f1; }
+    }
+    let f2: Vec<JsonTField> = f1;
+    match tool.extras.meta {
+        Some(meta) => { f2 = mcp_push_field(f2, "_meta", mcp_parse_json_t(meta)); },
+        None => { f2 = f2; }
+    }
+    return f2;
+}
+
+fn mcp_tool_to_json(tool: McpTool) -> JsonT {
+    let a: Vec<JsonTField> = mcp_tool_fields_a(tool);
+    let b: Vec<JsonTField> = mcp_tool_fields_b(a, tool);
+    return JsonT::JObject(mcp_tool_fields_c(b, tool));
+}
+
+fn mcp_encode_fields_a(updated: i64, retained: McpRetained) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = mcp_push_field(fields, "updated", JsonT::JNumber(str_from_string(format("{}", updated))));
+    let f2: Vec<JsonTField> = f1;
+    match retained.instructions {
+        Some(instructions) => { f2 = mcp_push_field(f2, "instructions", JsonT::JString(instructions)); },
+        None => { f2 = f2; }
+    }
+    return f2;
+}
+
+fn mcp_encode_skills(retained: McpRetained) -> JsonT {
+    let skills: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(retained.skills) {
+        skills = mcp_push_json(skills, mcp_parse_json_t(retained.skills[i].raw));
+        i = i + 1;
+    }
+    return JsonT::JArray(skills);
+}
+
+fn mcp_encode_tools(retained: McpRetained) -> JsonT {
+    let tools: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(retained.tools) {
+        tools = mcp_push_json(tools, mcp_tool_to_json(retained.tools[j]));
+        j = j + 1;
+    }
+    return JsonT::JArray(tools);
+}
+
+fn mcp_encode_saved(updated: i64, retained: McpRetained) -> JsonT {
+    let a: Vec<JsonTField> = mcp_encode_fields_a(updated, retained);
+    let f1: Vec<JsonTField> = mcp_push_field(a, "skills", mcp_encode_skills(retained));
+    return JsonT::JObject(mcp_push_field(f1, "tools", mcp_encode_tools(retained)));
+}
+
+fn mcp_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    return match json_find_in_fields(name, fields) {
+        Some(v) => {
+            let vv: JsonT = v;
+            json_t_as_string(&vv)
+        },
+        None => { None }
+    };
+}
+
+fn mcp_object_field(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match json_find_in_fields(name, fields) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(_f) => { out = Some(v); },
+                _ => { out = None; }
+            }
+        },
+        None => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_tool_schema_ok(input_schema: &JsonT) -> bool {
+    let ok: bool = false;
+    match input_schema {
+        JsonT::JObject(schema_fields) => {
+            let fs: Vec<JsonTField> = schema_fields;
+            match mcp_string_field(&fs, str_from_string("type")) {
+                Some(t) => { if str_equal(t, str_from_string("object")) { ok = true; }; },
+                None => { ok = false; }
+            }
+        },
+        _ => { ok = false; }
+    }
+    return ok;
+}
+
+fn mcp_tool_core(server: Str, tool_name: Str, fields: &Vec<JsonTField>, input_schema: JsonT) -> McpToolCore {
+    return McpToolCore {
+        server: server,
+        name: tool_name,
+        title: mcp_string_field(fields, str_from_string("title")),
+        description: mcp_string_field(fields, str_from_string("description")),
+        input_schema: json_t_to_string(input_schema),
+        codemode: true,
+    };
+}
+
+fn mcp_object_field_text(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match mcp_object_field(fields, name) {
+        Some(v) => { out = Some(json_t_to_string(v)); },
+        None => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_tool_from_fields(server: Str, fields: &Vec<JsonTField>) -> Option<McpTool> {
+    let out: Option<McpTool> = None;
+    let name: Option<Str> = mcp_string_field(fields, str_from_string("name"));
+    let schema: Option<JsonT> = mcp_object_field(fields, str_from_string("inputSchema"));
+    match name {
+        Some(tool_name) => {
+            match schema {
+                Some(input_schema) => {
+                    if mcp_tool_schema_ok(&input_schema) {
+                        out = Some(mcp_tool_assemble(server, tool_name, fields, input_schema));
+                    };
+                },
+                None => { out = None; }
+            }
+        },
+        None => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_tool_assemble(server: Str, tool_name: Str, fields: &Vec<JsonTField>, input_schema: JsonT) -> McpTool {
+    let core: McpToolCore = mcp_tool_core(server, tool_name, fields, input_schema);
+    let output_schema: Option<Str> = mcp_object_field_text(fields, str_from_string("outputSchema"));
+    let annotations: Option<Str> = mcp_object_field_text(fields, str_from_string("annotations"));
+    let meta: Option<Str> = mcp_object_field_text(fields, str_from_string("_meta"));
+    return McpTool {
+        core: core,
+        extras: McpToolExtras { output_schema: output_schema, annotations: annotations, meta: meta },
+    };
+}
+
+fn mcp_tool_of_json(server: Str, value: &JsonT) -> Option<McpTool> {
+    let out: Option<McpTool> = None;
+    match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            out = mcp_tool_from_fields(server, &fs);
+        },
+        _ => { out = None; }
+    }
+    return out;
+}
+
+// Json.as_int over Number text (lib/json.ml): float_of_string_opt,
+// integer-valued, |f| < 2^53. The float parse here covers the
+// JSON number grammar the parser produces (sign, digits,
+// fraction, exponent); float_of_string_opt also accepts forms
+// like "1_000" / "0x1p4" / "nan" that Json.parse never emits,
+// so on parser-produced Number text the two agree. Integer
+// exactness: values are accumulated in f64 exactly like
+// float_of_string's correctly-rounded result for the digit
+// counts JSON sizes carry (skill file sizes).
+fn mcp_json_as_int(value: JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => { mcp_number_as_int(raw) },
+        _ => { None }
+    };
+}
+
+struct McpNumParse {
+    ok: bool,
+    bits: u64,
+    pos: u64,
+}
+
+fn mcp_num_digits(raw: Str, pos: u64) -> McpNumParse {
+    let acc: f64 = 0.0;
+    let count: i64 = 0;
+    let p: u64 = pos;
+    let scanning: bool = true;
+    while p < raw.len && scanning {
+        let c: i64 = PTR_BYTE_AT(raw.ptr as ptr, p as i64) as i64;
+        if c >= 48 && c <= 57 {
+            acc = acc * 10.0 + ((c - 48) as f64);
+            count = count + 1;
+            p = p + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    return McpNumParse { ok: count > 0, bits: f64_to_bits(acc), pos: p };
+}
+
+fn mcp_number_as_int(raw: Str) -> Option<i64> {
+    let pos: u64 = 0;
+    let neg: bool = false;
+    if raw.len > 0 && PTR_BYTE_AT(raw.ptr as ptr, 0) == 45 {
+        neg = true;
+        pos = 1;
+    };
+    let int_part: McpNumParse = mcp_num_digits(raw, pos);
+    if !int_part.ok { return None; };
+    let value: f64 = f64_from_bits(int_part.bits);
+    let p: u64 = int_part.pos;
+    let frac_scale: f64 = 1.0;
+    if p < raw.len && PTR_BYTE_AT(raw.ptr as ptr, p as i64) == 46 {
+        let frac: McpNumParse = mcp_num_digits(raw, p + 1);
+        if !frac.ok { return None; };
+        let digits: u64 = frac.pos - (p + 1);
+        let d: u64 = 0;
+        while d < digits { frac_scale = frac_scale * 10.0; d = d + 1; }
+        value = value + f64_from_bits(frac.bits) / frac_scale;
+        p = frac.pos;
+    };
+    if p < raw.len {
+        let c: i64 = PTR_BYTE_AT(raw.ptr as ptr, p as i64) as i64;
+        if c == 101 || c == 69 {
+            let ep: u64 = p + 1;
+            let eneg: bool = false;
+            if ep < raw.len {
+                let sc: i64 = PTR_BYTE_AT(raw.ptr as ptr, ep as i64) as i64;
+                if sc == 45 { eneg = true; ep = ep + 1; }
+                else if sc == 43 { ep = ep + 1; };
+            };
+            let exp_part: McpNumParse = mcp_num_digits(raw, ep);
+            if !exp_part.ok { return None; };
+            let e: f64 = f64_from_bits(exp_part.bits);
+            let mult: f64 = 1.0;
+            let ei: f64 = 0.0;
+            while ei < e { mult = mult * 10.0; ei = ei + 1.0; }
+            if eneg { value = value / mult; } else { value = value * mult; };
+            p = exp_part.pos;
+        };
+    };
+    if p != raw.len { return None; };
+    if neg { value = 0.0 - value; };
+    // Float.is_integer f && abs f < 2^53
+    let iv: i64 = value as i64;
+    if (iv as f64) != value { return None; };
+    let av: f64 = value;
+    if av < 0.0 { av = 0.0 - av; };
+    if av >= 9007199254740992.0 { return None; };
+    return Some(iv);
+}
+
+// Mcp.decode_skill (lib/mcp.ml) dependency surface.
+fn mcp_skill_fm_ok(fields: &Vec<JsonTField>) -> bool {
+    let ok: bool = false;
+    match mcp_object_field(fields, str_from_string("frontmatter")) {
+        Some(fm) => {
+            match fm {
+                JsonT::JObject(fm_fields) => {
+                    let fs: Vec<JsonTField> = fm_fields;
+                    let has_name: bool = false;
+                    match mcp_string_field(&fs, str_from_string("name")) {
+                        Some(_n) => { has_name = true; },
+                        None => { has_name = false; }
+                    }
+                    let has_desc: bool = false;
+                    match mcp_string_field(&fs, str_from_string("description")) {
+                        Some(_d) => { has_desc = true; },
+                        None => { has_desc = false; }
+                    }
+                    ok = has_name && has_desc;
+                },
+                _ => { ok = false; }
+            }
+        },
+        None => { ok = false; }
+    }
+    return ok;
+}
+
+fn mcp_decode_skill(value: JsonT) -> Option<McpSkill> {
+    let out: Option<McpSkill> = None;
+    match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match mcp_string_field(&fs, str_from_string("uri")) {
+                Some(skill_uri) => {
+                    if mcp_skill_fm_ok(&fs) {
+                        out = mcp_decode_skill_resources(skill_uri, &fs, &value);
+                    };
+                },
+                None => { out = None; }
+            }
+        },
+        _ => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_decode_skill_file(file: &Vec<JsonTField>) -> Option<McpSkillFile> {
+    let out: Option<McpSkillFile> = None;
+    let fu: Option<Str> = mcp_string_field(file, str_from_string("uri"));
+    let fd: Option<Str> = mcp_string_field(file, str_from_string("digest"));
+    let fs: Option<i64> = None;
+    match json_find_in_fields(str_from_string("size"), file) {
+        Some(sv) => { fs = mcp_json_as_int(sv); },
+        None => { fs = None; }
+    }
+    match fu {
+        Some(file_uri) => {
+            match fd {
+                Some(digest) => {
+                    match fs {
+                        Some(size) => { out = Some(McpSkillFile { uri: file_uri, digest: digest, size: size }); },
+                        None => { out = None; }
+                    }
+                },
+                None => { out = None; }
+            }
+        },
+        None => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_decode_skill_files(items: Vec<JsonT>) -> Option<Vec<McpSkillFile>> {
+    let files: Vec<McpSkillFile> = Vec::new();
+    let bad: bool = false;
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            JsonT::JObject(file) => {
+                let fs: Vec<JsonTField> = file;
+                match mcp_decode_skill_file(&fs) {
+                    Some(entry) => { files.push(entry); },
+                    None => { bad = true; }
+                }
+            },
+            _ => { bad = true; }
+        }
+        i = i + 1;
+    }
+    if bad { return None; };
+    return Some(files);
+}
+
+enum McpResKind {
+    Dynamic,
+    Files(Vec<McpSkillFile>),
+    Invalid,
+}
+
+fn mcp_skill_resources_kind(fields: &Vec<JsonTField>) -> McpResKind {
+    let out: McpResKind = McpResKind::Invalid;
+    match json_find_in_fields(str_from_string("resources"), fields) {
+        Some(res) => {
+            match res {
+                JsonT::JString(s) => {
+                    if str_equal(s, str_from_string("dynamic")) { out = McpResKind::Dynamic; };
+                },
+                JsonT::JArray(items) => {
+                    match mcp_decode_skill_files(items) {
+                        Some(files) => { out = McpResKind::Files(files); },
+                        None => { out = McpResKind::Invalid; }
+                    }
+                },
+                _ => { out = McpResKind::Invalid; }
+            }
+        },
+        None => { out = McpResKind::Invalid; }
+    }
+    return out;
+}
+
+fn mcp_skill_fill(skill: &McpSkill, uri: Str, fields: &Vec<JsonTField>, raw: &JsonT) {
+    skill.uri = uri;
+    match mcp_object_field(fields, str_from_string("frontmatter")) {
+        Some(fm) => { skill.frontmatter = json_t_to_string(fm); },
+        None => { skill.frontmatter = str_from_string("null"); }
+    }
+    skill.raw = json_t_to_string(mcp_clone_json_t(raw));
+}
+
+fn mcp_clone_json_t(v: &JsonT) -> JsonT {
+    return match v {
+        JsonT::JNull => { JsonT::JNull },
+        JsonT::JBool(b) => { JsonT::JBool(b) },
+        JsonT::JNumber(raw) => { JsonT::JNumber(raw) },
+        JsonT::JString(s) => { JsonT::JString(s) },
+        JsonT::JArray(items) => {
+            let fs: Vec<JsonT> = items;
+            JsonT::JArray(mcp_clone_json_items(&fs))
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            JsonT::JObject(mcp_clone_json_fields(&fs))
+        }
+    };
+}
+
+fn mcp_clone_json_items(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out = mcp_push_json(out, mcp_clone_json_t(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mcp_clone_json_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = mcp_push_field_str(out, fields[i].key, mcp_clone_json_t(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mcp_decode_skill_resources(uri: Str, fields: &Vec<JsonTField>, raw: &JsonT) -> Option<McpSkill> {
+    let out: Option<McpSkill> = None;
+    match mcp_skill_resources_kind(fields) {
+        McpResKind::Dynamic => {
+            let skill: McpSkill = McpSkill { uri: str_empty(), frontmatter: str_empty(), resources: McpSkillResources::Dynamic, raw: str_empty() };
+            mcp_skill_fill(&skill, uri, fields, raw);
+            out = Some(skill);
+        },
+        McpResKind::Files(files) => {
+            let skill: McpSkill = McpSkill { uri: str_empty(), frontmatter: str_empty(), resources: McpSkillResources::Files(files), raw: str_empty() };
+            mcp_skill_fill(&skill, uri, fields, raw);
+            out = Some(skill);
+        },
+        McpResKind::Invalid => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_decode_saved(server: Str, value: Option<JsonT>) -> Option<McpRetained> {
+    let out: Option<McpRetained> = None;
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    let has_updated: bool = false;
+                    match json_find_in_fields(str_from_string("updated"), &fields) {
+                        Some(u) => {
+                            match u {
+                                JsonT::JNumber(_n) => { has_updated = true; },
+                                _ => { has_updated = false; }
+                            }
+                        },
+                        None => { has_updated = false; }
+                    }
+                    if has_updated {
+                        out = mcp_decode_saved_tools(server, &fields);
+                    };
+                },
+                _ => { out = None; }
+            }
+        },
+        None => { out = None; }
+    }
+    return out;
+}
+
+fn mcp_decode_saved_tools(server: Str, fields: &Vec<JsonTField>) -> Option<McpRetained> {
+    let out: Option<McpRetained> = None;
+    match json_find_in_fields(str_from_string("tools"), fields) {
+        Some(tools_v) => {
+            match tools_v {
+                JsonT::JArray(items) => {
+                    let tools: Vec<McpTool> = Vec::new();
+                    let bad: bool = false;
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match mcp_tool_of_json(server, &items[i]) {
+                            Some(tool) => { tools.push(tool); },
+                            None => { bad = true; }
+                        }
+                        i = i + 1;
+                    }
+                    if !bad {
+                        let skills: Vec<McpSkill> = Vec::new();
+                        match json_find_in_fields(str_from_string("skills"), fields) {
+                            Some(skills_v) => {
+                                match skills_v {
+                                    JsonT::JArray(entries) => {
+                                        let j: i64 = 0;
+                                        while j < len(entries) {
+                                            match mcp_decode_skill(entries[j]) {
+                                                Some(skill) => { skills.push(skill); },
+                                                None => { skills = skills; }
+                                            }
+                                            j = j + 1;
+                                        }
+                                    },
+                                    _ => { skills = skills; }
+                                }
+                            },
+                            None => { skills = skills; }
+                        }
+                        out = Some(McpRetained {
+                            tools: tools,
+                            instructions: mcp_string_field(fields, str_from_string("instructions")),
+                            skills: skills,
+                        });
+                    };
+                },
+                _ => { out = None; }
+            }
+        },
+        None => { out = None; }
+    }
+    return out;
+}
+
+// ---- prune SQL (Sqlite_store.exec / now_ms stay host-side)
+
+fn mcp_prune_sql(scanned_at: i64) -> Str {
+    let before: i64 = scanned_at - mcp_saved_ttl_ms();
+    let end_condition: Str = str_empty();
+    match kv_prefix_end(mcp_saved_prefix()) {
+        Some(end_) => {
+            end_condition = str_cat(str_from_string(" AND key < "), kv_sql_text(end_));
+        },
+        None => { end_condition = str_empty(); }
+    }
+    let sql: Str = str_cat(str_from_string("DELETE FROM kv WHERE key >= "), kv_sql_text(mcp_saved_prefix()));
+    sql = str_cat(sql, end_condition);
+    sql = str_cat(sql, str_from_string(" AND time_updated <= "));
+    sql = str_cat(sql, str_from_string(format("{}", scanned_at)));
+    sql = str_cat(sql, str_from_string(" AND (time_updated < "));
+    sql = str_cat(sql, str_from_string(format("{}", before)));
+    sql = str_cat(sql, str_from_string(" OR json_extract(value, '$.updated') IS NULL);"));
+    return sql;
+}
