@@ -1,0 +1,4 @@
+name = "turn"
+deps = ["str_util", "float_bits_util", "message", "json", "session_usage", "shell_result"]
+entry = "src/turn.sla"
+oracle = "lib/turn.ml (+ Message.json/assistant_content/tokens from lib/message.ml, Json.to_string from lib/json.ml, Stream.Json/parse_all from lib/stream.ml)"

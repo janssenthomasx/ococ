@@ -1,0 +1,1868 @@
+// Differential harness for turn: mirrors oracle_turn.ml
+// case-for-case. Canonical lines: strings escaped (\" \\ \n
+// \r \t, other bytes <0x20 or >=0x7f as \xNN), floats as
+// 16-digit lowercase IEEE bits hex.
+@import "../src/turn.sla";
+
+fn h_hex16(bits: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (bits >> ((i * 4) as u64)) & 15;
+        if nib < 10 {
+            out.push((48 + nib) as u8);
+        } else {
+            out.push((87 + nib) as u8);
+        };
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b < 32 || b >= 127 {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn h_opt_bits(o: &Option<u64>) -> Str {
+    return match o {
+        Some(bits) => { h_hex16(bits) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_opt_str(o: &Option<Str>) -> Str {
+    return match o {
+        Some(s) => { h_esc(s) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_opt_bool(o: &Option<bool>) -> Str {
+    return match o {
+        Some(b) => { if b { tn_s("true") } else { tn_s("false") } },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_opt_i64(o: &Option<i64>) -> Str {
+    return match o {
+        Some(v) => { tn_i64_to_str(v) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_json_items(items: &Vec<Json>) -> Str {
+    let out: Str = tn_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, tn_s(",")); };
+        out = str_cat(out, h_json(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_fields_obj(fields: &Vec<JsonField>) -> Str {
+    let out: Str = tn_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, tn_s(",")); };
+        out = str_cat(out, str_cat(h_esc(fields[i].key), str_cat(tn_s(":"), h_json(&fields[i].value))));
+        i = i + 1;
+    }
+    return str_cat(out, tn_s("}"));
+}
+
+fn h_json(j: &Json) -> Str {
+    return match j {
+        Json::Null => { tn_s("null") },
+        Json::Bool(b) => { if b { tn_s("true") } else { tn_s("false") } },
+        Json::Int(v) => { str_cat(tn_s("i:"), tn_i64_to_str(v)) },
+        Json::Float(bits) => { str_cat(tn_s("f:"), h_hex16(bits)) },
+        Json::Text(s) => { str_cat(tn_s("s:"), h_esc(s)) },
+        Json::Arr(items) => { str_cat(tn_s("a:"), h_json_items(&items)) },
+        Json::Obj(fields) => { str_cat(tn_s("o:"), h_fields_obj(&fields)) }
+    };
+}
+
+fn h_opt_fields(o: &Option<Vec<JsonField>>) -> Str {
+    return match o {
+        Some(fields) => { h_fields_obj(&fields) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_usage(u: &TnUsage) -> Str {
+    let out: Str = tn_s("u[ctx=");
+    out = str_cat(out, h_opt_bits(&u.context_tokens));
+    out = str_cat(out, tn_s(" in="));
+    out = str_cat(out, h_opt_bits(&u.input_tokens));
+    out = str_cat(out, tn_s(" out="));
+    out = str_cat(out, h_opt_bits(&u.output_tokens));
+    out = str_cat(out, tn_s(" nc="));
+    out = str_cat(out, h_opt_bits(&u.non_cached_input_tokens));
+    out = str_cat(out, tn_s(" cr="));
+    out = str_cat(out, h_opt_bits(&u.cache_read_input_tokens));
+    out = str_cat(out, tn_s(" cw="));
+    out = str_cat(out, h_opt_bits(&u.cache_write_input_tokens));
+    out = str_cat(out, tn_s(" rs="));
+    out = str_cat(out, h_opt_bits(&u.reasoning_tokens));
+    out = str_cat(out, tn_s(" tot="));
+    out = str_cat(out, h_opt_bits(&u.total_tokens));
+    out = str_cat(out, tn_s(" cost="));
+    out = str_cat(out, h_opt_bits(&u.cost_usd));
+    out = str_cat(out, tn_s(" src="));
+    out = str_cat(out, h_opt_str(&u.cost_source));
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_opt_usage(o: &Option<TnUsage>) -> Str {
+    return match o {
+        Some(u) => { h_usage(u) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_finish(f: &TnFinishDetails) -> Str {
+    let out: Str = str_cat(tn_s("fin["), tn_finish_reason_to_string(f.reason));
+    out = str_cat(out, tn_s(" detail="));
+    out = str_cat(out, h_opt_str(&f.detail));
+    out = str_cat(out, tn_s(" raw="));
+    out = str_cat(out, h_opt_str(&f.raw));
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_tokens(t: &MsgTokens) -> Str {
+    let out: Str = str_cat(tn_s("tok[in="), h_hex16(t.input));
+    out = str_cat(out, tn_s(" out="));
+    out = str_cat(out, h_hex16(t.output));
+    out = str_cat(out, tn_s(" rs="));
+    out = str_cat(out, h_hex16(t.reasoning));
+    out = str_cat(out, tn_s(" cr="));
+    out = str_cat(out, h_hex16(t.cache_read));
+    out = str_cat(out, tn_s(" cw="));
+    out = str_cat(out, h_hex16(t.cache_write));
+    return str_cat(out, tn_s("]"));
+}
+
+// --- Json builders ---
+
+fn h_sv(s: string) -> Json {
+    return Json::Text(tn_s(s));
+}
+
+fn h_iv(i: i64) -> Json {
+    return Json::Int(i);
+}
+
+fn h_bv(b: bool) -> Json {
+    return Json::Bool(b);
+}
+
+fn h_fb(text: string) -> u64 {
+    return match tn_parse_opt(tn_s(text)) {
+        Some(j) => {
+            match j {
+                Json::Float(bits) => { bits },
+                Json::Int(i) => { f64_to_bits(i as f64) },
+                _ => { 0 }
+            }
+        },
+        None => { 0 }
+    };
+}
+
+fn h_fv(text: string) -> Json {
+    return Json::Float(h_fb(text));
+}
+
+fn h_fbits(bits: u64) -> Json {
+    return Json::Float(bits);
+}
+
+fn h_f(key: string, v: Json) -> JsonField {
+    return JsonField { key: tn_s(key), value: v };
+}
+
+fn h_obj1(a: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    return Json::Obj(v);
+}
+
+fn h_obj2(a: JsonField, b: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return Json::Obj(v);
+}
+
+fn h_obj3(a: JsonField, b: JsonField, c: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return Json::Obj(v);
+}
+
+fn h_obj4(a: JsonField, b: JsonField, c: JsonField, d: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return Json::Obj(v);
+}
+
+fn h_obj5(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    return Json::Obj(v);
+}
+
+fn h_obj6(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField, f: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    v.push(f);
+    return Json::Obj(v);
+}
+
+fn h_obj8(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField, f: JsonField, g: JsonField, h: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    v.push(f);
+    v.push(g);
+    v.push(h);
+    return Json::Obj(v);
+}
+
+fn h_obj0() -> Json {
+    return Json::Obj(Vec::new());
+}
+
+fn h_arr0() -> Json {
+    return Json::Arr(Vec::new());
+}
+
+fn h_arr1(a: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    return Json::Arr(v);
+}
+
+fn h_arr2(a: Json, b: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return Json::Arr(v);
+}
+
+fn h_arr3(a: Json, b: Json, c: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return Json::Arr(v);
+}
+
+fn h_pushj(v: Vec<Json>, x: Json) -> Vec<Json> {
+    v.push(x);
+    return v;
+}
+
+// --- event canonical ---
+
+fn h_ev_id_native(d: &TnIdNative) -> Str {
+    return str_cat(str_cat(tn_s("id="), h_esc(d.id)), str_cat(tn_s("|nat="), h_opt_fields(&d.native)));
+}
+
+fn h_ev_id_text_native(d: &TnIdTextNative) -> Str {
+    let out: Str = str_cat(tn_s("id="), h_esc(d.id));
+    out = str_cat(out, tn_s("|text="));
+    out = str_cat(out, h_esc(d.text));
+    out = str_cat(out, tn_s("|nat="));
+    return str_cat(out, h_opt_fields(&d.native));
+}
+
+fn h_ev_id_opt_text_native(d: &TnIdOptTextNative) -> Str {
+    let out: Str = str_cat(tn_s("id="), h_esc(d.id));
+    out = str_cat(out, tn_s("|text="));
+    out = str_cat(out, h_opt_str(&d.text));
+    out = str_cat(out, tn_s("|nat="));
+    return str_cat(out, h_opt_fields(&d.native));
+}
+
+fn h_ev_tool_head(id: Str, name: Str, ns: &Option<Str>) -> Str {
+    let out: Str = str_cat(tn_s("id="), h_esc(id));
+    out = str_cat(out, tn_s("|name="));
+    out = str_cat(out, h_esc(name));
+    out = str_cat(out, tn_s("|ns="));
+    return str_cat(out, h_opt_str(ns));
+}
+
+fn h_ev_g1(ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepStart(d) => { str_cat(tn_s("idx="), tn_i64_to_str(d.index)) },
+        TnEvent::TextStart(d) => { h_ev_id_native(&d) },
+        TnEvent::TextDelta(d) => { h_ev_id_text_native(&d) },
+        TnEvent::TextEnd(d) => { h_ev_id_opt_text_native(&d) },
+        TnEvent::ReasoningStart(d) => { h_ev_id_native(&d) },
+        TnEvent::ReasoningDelta(d) => { h_ev_id_text_native(&d) },
+        TnEvent::ReasoningEnd(d) => { h_ev_id_opt_text_native(&d) },
+        _ => { tn_s("") }
+    };
+}
+
+fn h_ev_g2(ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolInputStart(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|pe="));
+            out = str_cat(out, h_opt_bool(&d.provider_executed));
+            out = str_cat(out, tn_s("|nat="));
+            str_cat(out, h_opt_fields(&d.native))
+        },
+        TnEvent::ToolInputDelta(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|text="));
+            str_cat(out, h_esc(d.text))
+        },
+        TnEvent::ToolInputEnd(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|nat="));
+            str_cat(out, h_opt_fields(&d.native))
+        },
+        TnEvent::ToolInputError(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|raw="));
+            str_cat(out, h_esc(d.raw))
+        },
+        _ => { tn_s("") }
+    };
+}
+
+fn h_ev_g3(ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolCall(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|input="));
+            out = str_cat(out, h_json(&d.input));
+            out = str_cat(out, tn_s("|pe="));
+            out = str_cat(out, h_opt_bool(&d.provider_executed));
+            out = str_cat(out, tn_s("|nat="));
+            str_cat(out, h_opt_fields(&d.native))
+        },
+        TnEvent::ToolResult(d) => {
+            let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
+            out = str_cat(out, tn_s("|result="));
+            out = str_cat(out, h_json(&d.result));
+            out = str_cat(out, tn_s("|pe="));
+            out = str_cat(out, h_opt_bool(&d.provider_executed));
+            out = str_cat(out, tn_s("|nat="));
+            out = str_cat(out, h_opt_fields(&d.native));
+            out = str_cat(out, tn_s("|meta="));
+            str_cat(out, h_opt_fields(&d.metadata))
+        },
+        TnEvent::ToolProgress(d) => {
+            let out: Str = str_cat(tn_s("id="), h_esc(d.id));
+            out = str_cat(out, tn_s("|meta="));
+            str_cat(out, h_fields_obj(&d.metadata))
+        },
+        _ => { tn_s("") }
+    };
+}
+
+fn h_ev_g4(ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepFinish(d) => {
+            let out: Str = str_cat(tn_s("idx="), tn_i64_to_str(d.index));
+            out = str_cat(out, tn_s("|"));
+            out = str_cat(out, h_finish(&d.finish));
+            out = str_cat(out, tn_s("|usage="));
+            out = str_cat(out, h_opt_usage(&d.usage));
+            out = str_cat(out, tn_s("|nat="));
+            str_cat(out, h_opt_fields(&d.native))
+        },
+        TnEvent::Finish(d) => {
+            let out: Str = h_finish(&d.finish);
+            out = str_cat(out, tn_s("|usage="));
+            out = str_cat(out, h_opt_usage(&d.usage));
+            out = str_cat(out, tn_s("|nat="));
+            str_cat(out, h_opt_fields(&d.native))
+        },
+        TnEvent::Compaction(d) => {
+            let out: Str = str_cat(tn_s("prov="), h_esc(d.provider));
+            out = str_cat(out, tn_s("|id="));
+            out = str_cat(out, h_opt_str(&d.id));
+            out = str_cat(out, tn_s("|repr="));
+            match d.representation {
+                TnCompactionRepresentation::Encrypted(s) => { str_cat(out, str_cat(tn_s("enc:"), h_esc(s))) },
+                TnCompactionRepresentation::Summary(t) => { str_cat(out, str_cat(tn_s("sum:"), h_opt_str(&t))) }
+            }
+        },
+        TnEvent::Raw(j) => { h_json(&j) },
+        _ => { tn_s("") }
+    };
+}
+
+fn h_event(ev: &TnEvent) -> Str {
+    let head: Str = str_cat(tn_event_type(ev), tn_s("|"));
+    let kind: i64 = tn_event_kind(ev);
+    if kind == 2 {
+        return str_cat(head, h_ev_g2(ev));
+    };
+    if kind == 3 {
+        return str_cat(head, h_ev_g3(ev));
+    };
+    if kind == 4 || kind == 5 {
+        return str_cat(head, h_ev_g4(ev));
+    };
+    return str_cat(head, h_ev_g1(ev));
+}
+
+fn h_opt_event(o: &Option<TnEvent>) -> Str {
+    return match o {
+        Some(ev) => { h_event(ev) },
+        None => { tn_s("none") }
+    };
+}
+
+// --- finish reason section ---
+
+fn h_fr_one(s: string) {
+    let r: TnFinishReason = tn_finish_reason_of_string(tn_s(s));
+    str_println(str_cat(str_cat(tn_s("fr:"), h_esc(tn_s(s))), str_cat(tn_s("="), tn_finish_reason_to_string(r))));
+}
+
+fn h_fr() {
+    h_fr_one("stop");
+    h_fr_one("length");
+    h_fr_one("tool-calls");
+    h_fr_one("content-filter");
+    h_fr_one("error");
+    h_fr_one("unknown");
+    h_fr_one("STOP");
+    h_fr_one("");
+    h_fr_one("tool_calls");
+    h_fr_one(" stop");
+    h_fr_one("stop ");
+    h_fr_one("tool");
+    str_println(str_cat(tn_s("frv:0="), tn_finish_reason_to_string(TnFinishReason::Stop)));
+    str_println(str_cat(tn_s("frv:1="), tn_finish_reason_to_string(TnFinishReason::Length)));
+    str_println(str_cat(tn_s("frv:2="), tn_finish_reason_to_string(TnFinishReason::ToolCalls)));
+    str_println(str_cat(tn_s("frv:3="), tn_finish_reason_to_string(TnFinishReason::ContentFilter)));
+    str_println(str_cat(tn_s("frv:4="), tn_finish_reason_to_string(TnFinishReason::Error)));
+    str_println(str_cat(tn_s("frv:5="), tn_finish_reason_to_string(TnFinishReason::Unknown)));
+}
+
+// --- billing section ---
+
+fn h_inf() -> u64 { return 9218868437227405312; }
+fn h_ninf() -> u64 { return 18442240474082181120; }
+fn h_nan() -> u64 { return 9221120237041090560; }
+fn h_nzero() -> u64 { return 9223372036854775808; }
+fn h_minsub() -> u64 { return 1; }
+
+fn h_bill_one(i: i64, cost: Option<u64>, cop: Option<u64>) {
+    let b: TnBilling = tn_reported_billing(cost, cop);
+    let src: Str = tn_s("-");
+    match b.source {
+        Some(s) => { src = s; },
+        None => {}
+    }
+    let out: Str = str_cat(tn_s("bill:"), tn_i64_to_str(i));
+    out = str_cat(out, tn_s("="));
+    out = str_cat(out, h_opt_bits(&b.amount));
+    out = str_cat(out, tn_s("/"));
+    str_println(str_cat(out, src));
+}
+
+fn h_bill() {
+    h_bill_one(0, None, None);
+    h_bill_one(1, Some(h_fb("1.5")), None);
+    h_bill_one(2, Some(h_nzero()), None);
+    h_bill_one(3, Some(h_fb("-1")), Some(h_fb("2.5e11")));
+    h_bill_one(4, Some(h_inf()), Some(h_fb("1e11")));
+    h_bill_one(5, Some(h_nan()), None);
+    h_bill_one(6, None, Some(h_fb("0")));
+    h_bill_one(7, None, Some(h_fb("-5")));
+    h_bill_one(8, None, Some(h_fb("123456789")));
+    h_bill_one(9, Some(h_fb("0")), Some(h_fb("5e11")));
+    h_bill_one(10, None, Some(h_inf()));
+    h_bill_one(11, None, Some(h_fb("1e308")));
+    h_bill_one(12, Some(h_minsub()), None);
+    h_bill_one(13, Some(h_ninf()), Some(h_nzero()));
+    h_bill_one(14, None, Some(h_minsub()));
+    str_println(str_cat(tn_s("empty_usage="), h_usage(&tn_empty_usage())));
+}
+
+// --- decode section ---
+
+fn h_dec(i: i64, j: Json) {
+    let o: Option<TnEvent> = tn_decode(&j);
+    str_println(str_cat(str_cat(tn_s("dec:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_opt_event(&o))));
+}
+
+fn h_dec_a() {
+    h_dec(0, h_obj1(h_f("type", h_sv("step-start"))));
+    h_dec(1, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_iv(5))));
+    h_dec(2, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_fv("3.9"))));
+    h_dec(3, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_fv("-3.9"))));
+    h_dec(4, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_fbits(h_nan()))));
+    h_dec(5, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_fv("4.611686018427388e18"))));
+    h_dec(6, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_sv("5"))));
+    h_dec(7, h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_bv(true))));
+    h_dec(8, h_obj2(h_f("type", h_sv("text-start")), h_f("id", h_sv("a"))));
+    h_dec(9, h_obj1(h_f("type", h_sv("text-start"))));
+    h_dec(10, h_obj2(h_f("type", h_sv("text-start")), h_f("id", h_iv(5))));
+    h_dec(11, h_obj3(h_f("type", h_sv("text-start")), h_f("id", h_sv("a")), h_f("native", h_obj1(h_f("x", h_iv(1))))));
+    h_dec(12, h_obj3(h_f("type", h_sv("text-start")), h_f("id", h_sv("a")), h_f("native", h_arr1(h_iv(1)))));
+    h_dec(13, h_obj3(h_f("type", h_sv("text-start")), h_f("id", h_sv("a")), h_f("native", Json::Null)));
+    h_dec(14, h_obj3(h_f("type", h_sv("text-delta")), h_f("id", h_sv("a")), h_f("text", h_sv("hi"))));
+    h_dec(15, h_obj3(h_f("type", h_sv("text-delta")), h_f("id", h_sv("a")), h_f("text", h_iv(5))));
+    h_dec(16, h_obj3(h_f("type", h_sv("text-end")), h_f("id", h_sv("a")), h_f("text", h_sv("x"))));
+    h_dec(17, h_obj2(h_f("type", h_sv("text-end")), h_f("id", h_sv("a"))));
+    h_dec(18, h_obj3(h_f("type", h_sv("text-end")), h_f("id", h_sv("a")), h_f("text", Json::Null)));
+    h_dec(19, h_obj3(h_f("type", h_sv("text-end")), h_f("id", h_sv("a")), h_f("text", h_iv(5))));
+    h_dec(20, h_obj3(h_f("type", h_sv("reasoning-delta")), h_f("id", h_sv("r")), h_f("text", h_sv("th"))));
+    h_dec(21, h_obj2(h_f("type", h_sv("reasoning-end")), h_f("id", h_sv("r"))));
+    h_dec(22, h_obj2(h_f("type", h_sv("reasoning-start")), h_f("id", h_sv("r"))));
+}
+
+fn h_dec_b() {
+    h_dec(23, h_obj6(h_f("type", h_sv("tool-input-start")), h_f("id", h_sv("t1")), h_f("name", h_sv("read")), h_f("namespace", h_sv("ns")), h_f("providerExecuted", h_bv(true)), h_f("native", h_obj1(h_f("n", h_iv(1))))));
+    h_dec(24, h_obj3(h_f("type", h_sv("tool-input-start")), h_f("id", h_sv("t1")), h_f("providerExecuted", h_sv("yes"))));
+    h_dec(25, h_obj3(h_f("type", h_sv("tool-input-start")), h_f("id", h_sv("t1")), h_f("providerExecuted", h_bv(false))));
+    h_dec(26, h_obj4(h_f("type", h_sv("tool-input-delta")), h_f("id", h_sv("t1")), h_f("name", h_sv("read")), h_f("text", h_sv("{"))));
+    h_dec(27, h_obj2(h_f("type", h_sv("tool-input-end")), h_f("id", h_sv("t1"))));
+    h_dec(28, h_obj3(h_f("type", h_sv("tool-input-error")), h_f("id", h_sv("t1")), h_f("raw", h_sv("r"))));
+    h_dec(29, h_obj2(h_f("type", h_sv("tool-input-error")), h_f("id", h_sv("t1"))));
+    h_dec(30, h_obj4(h_f("type", h_sv("tool-call")), h_f("id", h_sv("t1")), h_f("name", h_sv("read")), h_f("input", h_obj1(h_f("a", h_iv(1))))));
+    h_dec(31, h_obj2(h_f("type", h_sv("tool-call")), h_f("id", h_sv("t1"))));
+    h_dec(32, h_obj3(h_f("type", h_sv("tool-call")), h_f("id", h_sv("t1")), h_f("input", h_arr2(h_iv(1), h_iv(2)))));
+    h_dec(33, h_obj4(h_f("type", h_sv("tool-result")), h_f("id", h_sv("t1")), h_f("result", h_sv("ok")), h_f("metadata", h_obj1(h_f("m", h_iv(1))))));
+    h_dec(34, h_obj3(h_f("type", h_sv("tool-result")), h_f("id", h_sv("t1")), h_f("metadata", h_arr1(h_iv(1)))));
+    h_dec(35, h_obj2(h_f("type", h_sv("tool-result")), h_f("id", h_sv("t1"))));
+    h_dec(36, h_obj3(h_f("type", h_sv("tool-progress")), h_f("id", h_sv("t1")), h_f("metadata", h_obj1(h_f("a", h_iv(1))))));
+    h_dec(37, h_obj3(h_f("type", h_sv("tool-progress")), h_f("id", h_sv("t1")), h_f("metadata", h_iv(5))));
+    h_dec(38, h_obj2(h_f("type", h_sv("tool-progress")), h_f("id", h_sv("t1"))));
+}
+
+fn h_dec_c() {
+    let full_usage: Json = h_obj8(
+        h_f("contextTokens", h_fv("999")),
+        h_f("inputTokens", h_iv(115)),
+        h_f("outputTokens", h_iv(50)),
+        h_f("nonCachedInputTokens", h_iv(100)),
+        h_f("cacheReadInputTokens", h_iv(10)),
+        h_f("cacheWriteInputTokens", h_iv(5)),
+        h_f("reasoningTokens", h_fv("20")),
+        h_f("totalTokens", h_iv(175))
+    );
+    h_dec(39, h_obj5(h_f("type", h_sv("step-finish")), h_f("index", h_iv(2)), h_f("reason", h_sv("length")), h_f("detail", h_sv("d")), h_f("raw", h_sv("r"))));
+    h_dec(40, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", full_usage)));
+    h_dec(41, h_obj2(h_f("type", h_sv("step-finish")), h_f("reason", h_sv("bogus"))));
+    h_dec(42, h_obj1(h_f("type", h_sv("step-finish"))));
+    h_dec(43, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", h_iv(5))));
+    h_dec(44, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", h_obj4(h_f("cost", h_obj2(h_f("usd", h_fv("1.25")), h_f("source", h_sv("p")))), h_f("outputTokens", h_iv(10)), h_f("reasoningTokens", h_fv("2.5")), h_f("inputTokens", h_iv(3))))));
+    h_dec(45, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", h_obj1(h_f("cost", h_iv(5))))));
+    h_dec(46, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", h_obj1(h_f("cost", h_obj1(h_f("usd", h_sv("x"))))))));
+    h_dec(47, h_obj2(h_f("type", h_sv("step-finish")), h_f("usage", h_obj1(h_f("outputTokens", h_sv("10"))))));
+    h_dec(48, h_obj2(h_f("type", h_sv("finish")), h_f("reason", h_sv("stop"))));
+    h_dec(49, h_obj2(h_f("type", h_sv("finish")), h_f("usage", Json::Null)));
+    h_dec(50, h_obj3(h_f("type", h_sv("finish")), h_f("reason", h_sv("error")), h_f("native", h_obj0())));
+}
+
+fn h_dec_d() {
+    h_dec(51, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("encrypted", h_sv("e"))));
+    h_dec(52, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("text", h_sv("t"))));
+    h_dec(53, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("text", Json::Null)));
+    h_dec(54, h_obj2(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p"))));
+    h_dec(55, h_obj2(h_f("type", h_sv("compaction")), h_f("encrypted", h_sv("e"))));
+    h_dec(56, h_obj4(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("encrypted", h_sv("e")), h_f("text", h_sv("t"))));
+    h_dec(57, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("encrypted", h_iv(5))));
+    h_dec(58, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("text", h_iv(5))));
+    h_dec(59, h_obj4(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("id", h_sv("i1")), h_f("text", h_sv("t"))));
+    h_dec(60, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_iv(5)), h_f("text", h_sv("t"))));
+    h_dec(61, h_obj2(h_f("type", h_sv("raw")), h_f("data", h_obj1(h_f("x", h_iv(1))))));
+    h_dec(62, h_obj1(h_f("type", h_sv("raw"))));
+    h_dec(63, h_obj2(h_f("type", h_sv("raw")), h_f("data", h_sv("s"))));
+    h_dec(64, h_obj1(h_f("type", h_sv("bogus"))));
+    h_dec(65, h_obj0());
+    h_dec(66, h_obj1(h_f("type", h_iv(5))));
+    h_dec(67, h_arr1(h_iv(1)));
+    h_dec(68, h_sv("text-delta"));
+    h_dec(69, h_iv(42));
+    h_dec(70, h_obj4(h_f("type", h_sv("text-delta")), h_f("id", h_sv("first")), h_f("id", h_sv("second")), h_f("text", h_sv("x"))));
+    h_dec(71, h_obj1(h_f("type", h_sv("Text-Delta"))));
+    h_dec(72, h_obj2(h_f("type", h_sv("step-finish")), h_f("index", h_fv("-1e30"))));
+    h_dec(73, h_obj2(h_f("type", h_sv("step-finish")), h_f("index", h_fv("4.7e18"))));
+    h_dec(74, h_obj2(h_f("type", h_sv("step-finish")), h_f("index", h_fv("4.5e18"))));
+}
+
+fn h_dec_all() {
+    h_dec_a();
+    h_dec_b();
+    h_dec_c();
+    h_dec_d();
+}
+
+// --- strict parser section ---
+
+fn h_parse(i: i64, text: Str) {
+    let o: Option<Json> = tn_parse_opt(text);
+    let out: Str = str_cat(tn_s("parse:"), tn_i64_to_str(i));
+    out = str_cat(out, tn_s("="));
+    match o {
+        Some(j) => { out = str_cat(out, h_json(&j)); },
+        None => { out = str_cat(out, tn_s("none")); }
+    }
+    str_println(out);
+}
+
+fn h_pdec(i: i64, text: Str) {
+    let out: Str = str_cat(tn_s("pdec:"), tn_i64_to_str(i));
+    out = str_cat(out, tn_s("="));
+    match tn_parse_opt(text) {
+        Some(j) => {
+            let ev: Option<TnEvent> = tn_decode(&j);
+            out = str_cat(out, h_opt_event(&ev));
+        },
+        None => { out = str_cat(out, tn_s("none")); }
+    }
+    str_println(out);
+}
+
+fn h_str_bytes(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+
+fn h_repeat(ch: u8, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(ch);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_parse_nums() {
+    h_parse(0, tn_s("0"));
+    h_parse(1, tn_s("-0"));
+    h_parse(2, tn_s("+5"));
+    h_parse(3, tn_s("007"));
+    h_parse(4, tn_s("5."));
+    h_parse(5, tn_s(".5"));
+    h_parse(6, tn_s("5.e3"));
+    h_parse(7, tn_s("1e999"));
+    h_parse(8, tn_s("-1e-999"));
+    h_parse(9, tn_s("0.1"));
+    h_parse(10, tn_s("2.5"));
+    h_parse(11, tn_s("4611686018427387903"));
+    h_parse(12, tn_s("4611686018427387904"));
+    h_parse(13, tn_s("-4611686018427387904"));
+    h_parse(14, tn_s("-4611686018427387905"));
+    h_parse(15, tn_s("9007199254740993"));
+    h_parse(16, tn_s("1.7976931348623157e308"));
+    h_parse(17, tn_s("1.7976931348623159e308"));
+    h_parse(18, tn_s("2.2250738585072014e-308"));
+    h_parse(19, tn_s("5e-324"));
+    h_parse(20, tn_s("2.4703282292062327e-324"));
+    h_parse(21, tn_s("2.4703282292062328e-324"));
+    h_parse(22, tn_s("0.30000000000000004"));
+    h_parse(23, tn_s("123456789012345678901234567890"));
+    h_parse(24, tn_s("1e-320"));
+    h_parse(25, tn_s("-0.0"));
+    h_parse(26, tn_s("0e999"));
+    h_parse(27, tn_s("5e-1"));
+    h_parse(28, tn_s(" 42 "));
+    h_parse(29, tn_s("42x"));
+    h_parse(30, tn_s("4 2"));
+    h_parse(31, tn_s("-"));
+    h_parse(32, tn_s("- 5"));
+    h_parse(33, tn_s("1e"));
+    h_parse(34, tn_s("1e+"));
+    h_parse(35, tn_s(".e5"));
+    h_parse(36, tn_s("00.5"));
+    h_parse(37, tn_s("5e007"));
+    h_parse(38, tn_s("1E5"));
+    h_parse(39, tn_s("--5"));
+    h_parse(40, tn_s("5-3"));
+    h_parse(41, tn_s("1.2.3"));
+    h_parse(42, tn_s("1e5e6"));
+    h_parse(43, tn_s("123456789.123456789"));
+    h_parse(44, tn_s("0.5e-324"));
+    h_parse(45, tn_s("2.5e-324"));
+    h_parse(46, tn_s("1.5e-323"));
+    h_parse(47, tn_s("4.9406564584124654e-324"));
+    h_parse(48, tn_s("3.141592653589793238462643383279"));
+    h_parse(49, tn_s("1e100"));
+    h_parse(50, tn_s("9.99999999999999999999999999999e99"));
+}
+
+fn h_parse_strs() {
+    h_parse(51, tn_s("\"abc\""));
+    h_parse(52, tn_s("\"a\\nb\""));
+    h_parse(53, tn_s("\"\\u0041\""));
+    h_parse(54, tn_s("\"\\uD83D\\uDE00\""));
+    h_parse(55, tn_s("\"\\uD83Dx\""));
+    h_parse(56, tn_s("\"\\uDE00\""));
+    h_parse(57, tn_s("\"\\uD83D\\u0041\""));
+    h_parse(58, tn_s("\"\\u12\""));
+    h_parse(59, tn_s("\"\\u12g4\""));
+    h_parse(60, tn_s("\"\\u1_23\""));
+    h_parse(61, tn_s("\"\\u_123\""));
+    h_parse(62, tn_s("\"\\u123_\""));
+    h_parse(63, tn_s("\"\\u1__2\""));
+    let raw_tab: Vec<u8> = Vec::new();
+    raw_tab.push(34);
+    raw_tab.push(97);
+    raw_tab.push(9);
+    raw_tab.push(98);
+    raw_tab.push(34);
+    h_parse(64, h_str_bytes(raw_tab));
+    let raw_ctl: Vec<u8> = Vec::new();
+    raw_ctl.push(34);
+    raw_ctl.push(97);
+    raw_ctl.push(1);
+    raw_ctl.push(98);
+    raw_ctl.push(34);
+    h_parse(65, h_str_bytes(raw_ctl));
+    h_parse(66, tn_s("\"unterminated"));
+    h_parse(67, tn_s("\"bad\\xescape\""));
+    h_parse(68, tn_s("\"\\ud83d\\ude00\""));
+    h_parse(69, tn_s("\"\\uD83D\\uDE0\""));
+    h_parse(70, tn_s("\"\\u004\""));
+    h_parse(71, tn_s("\"a\\/b\\\\c\\\"d\""));
+    h_parse(72, tn_s("\"\\b\\f\\r\\t\""));
+    h_parse(73, tn_s("\"\\u0000\""));
+    h_parse(74, tn_s("\"\\u001f\""));
+    h_parse(75, tn_s("\"\\uD83D\\uD83D\""));
+    h_parse(76, tn_s("\"\\uDBFF\\uDFFF\""));
+    h_parse(77, tn_s("\"\\uD800\\uDC00\""));
+    h_parse(78, tn_s("\"\""));
+    h_parse(79, tn_s("\"\\uD83D\""));
+}
+
+fn h_parse_structs() {
+    h_parse(80, tn_s("{}"));
+    h_parse(81, tn_s("[]"));
+    h_parse(82, tn_s("{\"a\":1,\"a\":2}"));
+    h_parse(83, tn_s("{\"a\"}"));
+    h_parse(84, tn_s("{a:1}"));
+    h_parse(85, tn_s("[1,]"));
+    h_parse(86, tn_s("{\"a\":1,}"));
+    h_parse(87, tn_s("[1 2]"));
+    h_parse(88, tn_s("true"));
+    h_parse(89, tn_s("tru"));
+    h_parse(90, tn_s("truex"));
+    h_parse(91, tn_s("null"));
+    h_parse(92, tn_s("nulL"));
+    h_parse(93, tn_s("[[[[1]]]]"));
+    h_parse(94, tn_s("{\"a\":{\"b\":[1,2,{\"c\":null}]}}"));
+    h_parse(95, tn_s("false"));
+    h_parse(96, tn_s(" [ 1 , 2 ] "));
+    h_parse(97, tn_s(""));
+    h_parse(98, tn_s("   "));
+    h_parse(99, tn_s("[[]]"));
+    h_parse(100, tn_s("{ }"));
+    h_parse(101, tn_s("[ ]"));
+    h_parse(102, tn_s("{\"a\":1}extra"));
+    h_parse(103, tn_s("[[1],[2,3],[]]"));
+    let deep1: Str = str_cat(h_repeat(91, 512), h_repeat(93, 512));
+    h_parse(104, deep1);
+    let deep2: Str = str_cat(str_cat(h_repeat(91, 512), tn_s("1")), h_repeat(93, 512));
+    h_parse(105, deep2);
+    let deep3: Str = str_cat(str_cat(h_repeat(91, 300), tn_s("\"x\"")), h_repeat(93, 300));
+    h_parse(106, deep3);
+    h_parse(107, tn_s("[true,false,null,\"s\",1.5,-2]"));
+    h_parse(108, tn_s("{\"k\":{}}"));
+    h_parse(109, tn_s("[\"a\",\"b\"]"));
+}
+
+fn h_pdec_all() {
+    h_pdec(0, tn_s("{\"type\":\"text-delta\",\"id\":\"a\",\"text\":\"hi\"}"));
+    h_pdec(1, tn_s("{\"type\":\"step-finish\",\"index\":1e2}"));
+    h_pdec(2, tn_s("{\"type\":\"step-finish\",\"index\":1e30}"));
+    h_pdec(3, tn_s("{\"type\":\"step-finish\",\"index\":-1e30}"));
+    h_pdec(4, tn_s("{\"type\":\"step-finish\",\"index\":4.5e18}"));
+    h_pdec(5, tn_s("{\"type\":\"step-finish\",\"index\":4.7e18}"));
+    h_pdec(6, tn_s("{\"type\":\"finish\",\"reason\":\"tool-calls\",\"usage\":{\"outputTokens\":10,\"reasoningTokens\":2.5}}"));
+    h_pdec(7, tn_s("{\"type\":\"tool-call\",\"id\":\"t\",\"name\":\"n\",\"input\":{\"a\":[1,2.5]}}"));
+    h_pdec(8, tn_s("not json"));
+    h_pdec(9, tn_s("[1,2]"));
+    h_pdec(10, tn_s("{\"type\":\"compaction\",\"provider\":\"p\",\"text\":null}"));
+    h_pdec(11, tn_s("{\"type\":\"text-delta\",\"id\":\"a\",\"text\":\"\\uD83D\\uDE00\"}"));
+    h_pdec(12, tn_s("{\"type\":\"step-start\",\"index\":4611686018427387904}"));
+    h_pdec(13, tn_s("{\"type\":\"step-start\",\"index\":-4611686018427387904}"));
+}
+
+// --- content canonical ---
+
+fn h_tool_content(c: &TnToolContent) -> Str {
+    return match c {
+        TnToolContent::ToolText(t) => { str_cat(str_cat(tn_s("tt["), h_esc(t)), tn_s("]")) },
+        TnToolContent::ToolFile(f) => {
+            let out: Str = str_cat(tn_s("tf[uri="), h_esc(f.uri));
+            out = str_cat(out, tn_s("|mime="));
+            out = str_cat(out, h_esc(f.mime));
+            out = str_cat(out, tn_s("|name="));
+            out = str_cat(out, h_opt_str(&f.name));
+            str_cat(out, tn_s("]"))
+        }
+    };
+}
+
+fn h_tool_contents(v: &Vec<TnToolContent>) -> Str {
+    let out: Str = tn_s("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, tn_s(",")); };
+        out = str_cat(out, h_tool_content(&v[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_opt_tool_contents(o: &Option<Vec<TnToolContent>>) -> Str {
+    return match o {
+        Some(v) => { h_tool_contents(v) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_opt_json(o: &Option<Json>) -> Str {
+    return match o {
+        Some(j) => { h_json(&j) },
+        None => { tn_s("-") }
+    };
+}
+
+fn h_tool_state(s: &TnToolState) -> Str {
+    return match s {
+        TnToolState::Streaming(input) => { str_cat(str_cat(tn_s("streaming["), h_esc(input)), tn_s("]")) },
+        TnToolState::Running(r) => {
+            let out: Str = str_cat(tn_s("running[in="), h_fields_obj(&r.input));
+            out = str_cat(out, tn_s("|meta="));
+            out = str_cat(out, h_fields_obj(&r.metadata));
+            out = str_cat(out, tn_s("|data="));
+            out = str_cat(out, h_opt_json(&r.data));
+            str_cat(out, tn_s("]"))
+        },
+        TnToolState::Completed(c) => {
+            let out: Str = str_cat(tn_s("completed[in="), h_fields_obj(&c.input));
+            out = str_cat(out, tn_s("|ct="));
+            out = str_cat(out, h_tool_contents(&c.content));
+            out = str_cat(out, tn_s("|meta="));
+            out = str_cat(out, h_opt_fields(&c.metadata));
+            str_cat(out, tn_s("]"))
+        },
+        TnToolState::Error(e) => {
+            let out: Str = str_cat(tn_s("error[in="), h_fields_obj(&e.input));
+            out = str_cat(out, tn_s("|err="));
+            out = str_cat(out, h_esc(e.error.type_));
+            out = str_cat(out, tn_s("/"));
+            out = str_cat(out, h_esc(e.error.message));
+            out = str_cat(out, tn_s("/"));
+            out = str_cat(out, h_opt_i64(&e.error.status));
+            out = str_cat(out, tn_s("/"));
+            out = str_cat(out, h_opt_i64(&e.error.retry_after_ms));
+            out = str_cat(out, tn_s("|ct="));
+            out = str_cat(out, h_opt_tool_contents(&e.content));
+            out = str_cat(out, tn_s("|meta="));
+            out = str_cat(out, h_opt_fields(&e.metadata));
+            str_cat(out, tn_s("]"))
+        }
+    };
+}
+
+fn h_tool_part(p: &TnToolPart) -> Str {
+    let out: Str = str_cat(tn_s("tool[id="), h_esc(p.id));
+    out = str_cat(out, tn_s("|name="));
+    out = str_cat(out, h_esc(p.name));
+    out = str_cat(out, tn_s("|ex="));
+    out = str_cat(out, h_opt_bool(&p.executed));
+    out = str_cat(out, tn_s("|nat="));
+    out = str_cat(out, h_opt_fields(&p.native));
+    out = str_cat(out, tn_s("|st="));
+    out = str_cat(out, h_tool_state(&p.state));
+    out = str_cat(out, tn_s("|tc="));
+    out = str_cat(out, tn_i64_to_str(p.time_created));
+    out = str_cat(out, tn_s("|tr="));
+    out = str_cat(out, h_opt_i64(&p.time_ran));
+    out = str_cat(out, tn_s("|td="));
+    out = str_cat(out, h_opt_i64(&p.time_completed));
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_content(c: &TnContent) -> Str {
+    return match c {
+        TnContent::Text(t) => {
+            let out: Str = str_cat(tn_s("text["), h_esc(t.text));
+            out = str_cat(out, tn_s("|nat="));
+            out = str_cat(out, h_opt_fields(&t.native));
+            str_cat(out, tn_s("]"))
+        },
+        TnContent::Reasoning(r) => {
+            let out: Str = str_cat(tn_s("rsn["), h_esc(r.text));
+            out = str_cat(out, tn_s("|nat="));
+            out = str_cat(out, h_opt_fields(&r.native));
+            out = str_cat(out, tn_s("|tc="));
+            out = str_cat(out, h_opt_i64(&r.time_created));
+            out = str_cat(out, tn_s("|td="));
+            out = str_cat(out, h_opt_i64(&r.time_completed));
+            str_cat(out, tn_s("]"))
+        },
+        TnContent::CompactionPart(cp) => {
+            let out: Str = str_cat(tn_s("cmp[prov="), h_esc(cp.provider));
+            out = str_cat(out, tn_s("|id="));
+            out = str_cat(out, h_opt_str(&cp.id));
+            out = str_cat(out, tn_s("|enc="));
+            out = str_cat(out, h_opt_str(&cp.encrypted));
+            out = str_cat(out, tn_s("|txt="));
+            out = str_cat(out, h_opt_str(&cp.text));
+            str_cat(out, tn_s("]"))
+        },
+        TnContent::Tool(p) => { h_tool_part(p) }
+    };
+}
+
+fn h_print_complete(prefix: Str, r: &TnCompleteResult) {
+    match r {
+        TnCompleteResult::Err(e) => {
+            str_println(str_cat(str_cat(prefix, tn_s("err=")), h_esc(e)));
+        },
+        TnCompleteResult::Ok(res) => {
+            str_println(str_cat(prefix, tn_s("ok")));
+            let i: i64 = 0;
+            while i < len(res.content) {
+                let line: Str = str_cat(prefix, tn_s("c:"));
+                line = str_cat(line, tn_i64_to_str(i));
+                line = str_cat(line, tn_s("="));
+                str_println(str_cat(line, h_content(&res.content[i])));
+                i = i + 1;
+            }
+            str_println(str_cat(str_cat(prefix, tn_s("usage=")), h_opt_usage(&res.usage)));
+            str_println(str_cat(str_cat(prefix, tn_s("tok=")), h_tokens(&res.tokens)));
+            str_println(str_cat(str_cat(prefix, tn_s("fin=")), h_finish(&res.finish)));
+            let j: i64 = 0;
+            while j < len(res.invalid) {
+                let line: Str = str_cat(prefix, tn_s("inv:"));
+                line = str_cat(line, tn_i64_to_str(j));
+                line = str_cat(line, tn_s("="));
+                line = str_cat(line, h_esc(res.invalid[j].id));
+                line = str_cat(line, tn_s("|"));
+                line = str_cat(line, h_esc(res.invalid[j].name));
+                line = str_cat(line, tn_s("|"));
+                str_println(str_cat(line, h_esc(res.invalid[j].raw)));
+                j = j + 1;
+            }
+            str_println(str_cat(str_cat(prefix, tn_s("tft=")), h_opt_i64(&res.time_first_token)));
+            str_println(str_cat(str_cat(prefix, tn_s("ts=")), h_opt_i64(&res.time_streamed)));
+        }
+    }
+}
+
+// --- fold driver ---
+
+fn h_fold(seq: i64, jsons: Vec<Json>) {
+    let state: TnState = tn_empty();
+    let ev_idx: i64 = 0;
+    let i: i64 = 0;
+    while i < len(jsons) {
+        match tn_decode(&jsons[i]) {
+            Some(ev) => {
+                tn_reduce(&state, &ev, 10000 + ev_idx * 100);
+                let line: Str = str_cat(tn_s("fp:"), tn_i64_to_str(seq));
+                line = str_cat(line, tn_s(":"));
+                line = str_cat(line, tn_i64_to_str(ev_idx));
+                line = str_cat(line, tn_s("="));
+                line = str_cat(line, h_opt_str(&tn_partial_text(&state)));
+                str_println(line);
+                ev_idx = ev_idx + 1;
+            },
+            None => {
+                let line: Str = str_cat(tn_s("fev:"), tn_i64_to_str(seq));
+                line = str_cat(line, tn_s(":"));
+                line = str_cat(line, tn_i64_to_str(i));
+                str_println(str_cat(line, tn_s("=none")));
+            }
+        }
+        i = i + 1;
+    }
+    let prefix: Str = str_cat(str_cat(tn_s("fc:"), tn_i64_to_str(seq)), tn_s(":"));
+    str_println(str_cat(str_cat(prefix, tn_s("text=")), h_esc(tn_text(&state))));
+    str_println(str_cat(str_cat(prefix, tn_s("partial=")), h_opt_str(&tn_partial_text(&state))));
+    h_print_complete(prefix, &tn_complete(&state));
+}
+
+// --- fold event builders ---
+
+fn h_ej1(t: string) -> Json {
+    return h_obj1(h_f("type", h_sv(t)));
+}
+
+fn h_ej_text_start(id: string) -> Json {
+    return h_obj2(h_f("type", h_sv("text-start")), h_f("id", h_sv(id)));
+}
+
+fn h_ej_text_delta(id: string, text: string) -> Json {
+    return h_obj3(h_f("type", h_sv("text-delta")), h_f("id", h_sv(id)), h_f("text", h_sv(text)));
+}
+
+fn h_ej_text_delta_nat(id: string, text: string, nat: Json) -> Json {
+    return h_obj4(h_f("type", h_sv("text-delta")), h_f("id", h_sv(id)), h_f("text", h_sv(text)), h_f("native", nat));
+}
+
+fn h_ej_text_end(id: string) -> Json {
+    return h_obj2(h_f("type", h_sv("text-end")), h_f("id", h_sv(id)));
+}
+
+fn h_ej_text_end_t(id: string, text: string) -> Json {
+    return h_obj3(h_f("type", h_sv("text-end")), h_f("id", h_sv(id)), h_f("text", h_sv(text)));
+}
+
+fn h_ej_text_end_nat(id: string, nat: Json) -> Json {
+    return h_obj3(h_f("type", h_sv("text-end")), h_f("id", h_sv(id)), h_f("native", nat));
+}
+
+fn h_ej_rsn_start(id: string) -> Json {
+    return h_obj2(h_f("type", h_sv("reasoning-start")), h_f("id", h_sv(id)));
+}
+
+fn h_ej_rsn_delta(id: string, text: string) -> Json {
+    return h_obj3(h_f("type", h_sv("reasoning-delta")), h_f("id", h_sv(id)), h_f("text", h_sv(text)));
+}
+
+fn h_ej_rsn_end_t(id: string, text: string) -> Json {
+    return h_obj3(h_f("type", h_sv("reasoning-end")), h_f("id", h_sv(id)), h_f("text", h_sv(text)));
+}
+
+fn h_ej_step_start(idx: i64) -> Json {
+    return h_obj2(h_f("type", h_sv("step-start")), h_f("index", h_iv(idx)));
+}
+
+fn h_ej_finish(reason: string) -> Json {
+    return h_obj2(h_f("type", h_sv("finish")), h_f("reason", h_sv(reason)));
+}
+
+fn h_ej_step_finish(reason: string) -> Json {
+    return h_obj2(h_f("type", h_sv("step-finish")), h_f("reason", h_sv(reason)));
+}
+
+fn h_ej_step_finish_u(reason: string, usage: Json) -> Json {
+    return h_obj3(h_f("type", h_sv("step-finish")), h_f("reason", h_sv(reason)), h_f("usage", usage));
+}
+
+fn h_ej_finish_u(reason: string, usage: Json) -> Json {
+    return h_obj3(h_f("type", h_sv("finish")), h_f("reason", h_sv(reason)), h_f("usage", usage));
+}
+
+fn h_ej_ti_start(id: string, name: string) -> Json {
+    return h_obj3(h_f("type", h_sv("tool-input-start")), h_f("id", h_sv(id)), h_f("name", h_sv(name)));
+}
+
+fn h_ej_ti_delta(id: string, name: string, text: string) -> Json {
+    return h_obj4(h_f("type", h_sv("tool-input-delta")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("text", h_sv(text)));
+}
+
+fn h_ej_ti_error(id: string, name: string, raw: string) -> Json {
+    return h_obj4(h_f("type", h_sv("tool-input-error")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("raw", h_sv(raw)));
+}
+
+fn h_ej_tool_call(id: string, name: string, input: Json) -> Json {
+    return h_obj4(h_f("type", h_sv("tool-call")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("input", input));
+}
+
+fn h_ej_tool_call_nat(id: string, name: string, input: Json, nat: Json) -> Json {
+    return h_obj5(h_f("type", h_sv("tool-call")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("input", input), h_f("native", nat));
+}
+
+fn h_ej_tool_result(id: string, name: string, result: Json) -> Json {
+    return h_obj4(h_f("type", h_sv("tool-result")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("result", result));
+}
+
+fn h_ej_tool_result_m(id: string, name: string, result: Json, meta: Json) -> Json {
+    return h_obj5(h_f("type", h_sv("tool-result")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("result", result), h_f("metadata", meta));
+}
+
+fn h_ej_tool_result_nm(id: string, name: string, result: Json, nat: Json, meta: Json) -> Json {
+    return h_obj6(h_f("type", h_sv("tool-result")), h_f("id", h_sv(id)), h_f("name", h_sv(name)), h_f("result", result), h_f("native", nat), h_f("metadata", meta));
+}
+
+fn h_ej_tool_progress(id: string, meta: Json) -> Json {
+    return h_obj3(h_f("type", h_sv("tool-progress")), h_f("id", h_sv(id)), h_f("metadata", meta));
+}
+
+fn h_seq_push(v: Vec<Json>, j: Json) -> Vec<Json> {
+    v.push(j);
+    return v;
+}
+
+fn h_seq1() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_start("a"));
+    v = h_seq_push(v, h_ej_text_delta("a", "hel"));
+    v = h_seq_push(v, h_ej_text_delta("a", "lo"));
+    v = h_seq_push(v, h_ej_text_end_t("a", "hello!"));
+    v = h_seq_push(v, h_ej_step_finish("stop"));
+    return v;
+}
+
+fn h_seq2() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("a", "x"));
+    v = h_seq_push(v, h_ej_text_delta("a", "y"));
+    v = h_seq_push(v, h_ej_text_end("a"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq3() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_end_t("a", "solo"));
+    v = h_seq_push(v, h_ej_finish("length"));
+    return v;
+}
+
+fn h_seq4() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_end("a"));
+    v = h_seq_push(v, h_ej_text_delta("b", "z"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq5() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_rsn_start("r"));
+    v = h_seq_push(v, h_ej_rsn_delta("r", "th"));
+    v = h_seq_push(v, h_ej_text_delta("a", "hi"));
+    v = h_seq_push(v, h_ej_rsn_delta("r", "ink"));
+    v = h_seq_push(v, h_ej_rsn_end_t("r", "thought"));
+    v = h_seq_push(v, h_ej_text_end("a"));
+    v = h_seq_push(v, h_ej_finish("length"));
+    return v;
+}
+
+fn h_seq6() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_end_t("a", "first"));
+    v = h_seq_push(v, h_ej_text_delta("a", "second"));
+    v = h_seq_push(v, h_ej_text_delta("a", ""));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq7() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_obj3(h_f("type", h_sv("text-start")), h_f("id", h_sv("a")), h_f("native", h_obj1(h_f("x", h_iv(1))))));
+    v = h_seq_push(v, h_ej_text_delta_nat("a", "t", h_obj1(h_f("y", h_iv(2)))));
+    v = h_seq_push(v, h_ej_text_delta("a", "u"));
+    v = h_seq_push(v, h_ej_text_end_nat("a", h_obj1(h_f("z", h_iv(3)))));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq8() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_obj6(h_f("type", h_sv("tool-input-start")), h_f("id", h_sv("t1")), h_f("name", h_sv("read")), h_f("namespace", h_sv("ns")), h_f("providerExecuted", h_bv(true)), h_f("native", h_obj1(h_f("n", h_iv(1))))));
+    v = h_seq_push(v, h_ej_ti_delta("t1", "read", "{\"a\""));
+    v = h_seq_push(v, h_ej_ti_delta("t1", "read", ":1}"));
+    v = h_seq_push(v, h_ej_tool_call("t1", "read", h_obj1(h_f("a", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_progress("t1", h_obj1(h_f("p", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_result_m("t1", "read", h_sv("done"), h_obj1(h_f("m", h_iv(2)))));
+    v = h_seq_push(v, h_ej_finish("tool-calls"));
+    return v;
+}
+
+fn h_seq9() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_tool_call("t1", "f", h_obj1(h_f("a", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_result("t1", "f", h_obj2(h_f("type", h_sv("error")), h_f("value", h_sv("boom")))));
+    v = h_seq_push(v, h_ej_tool_call("t2", "g", h_arr2(h_iv(1), h_iv(2))));
+    v = h_seq_push(v, h_ej_tool_result("t2", "g", h_obj2(h_f("type", h_sv("error")), h_f("value", h_obj1(h_f("code", h_iv(42)))))));
+    v = h_seq_push(v, h_ej_tool_call("t3", "h", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t3", "h", h_obj1(h_f("type", h_sv("error")))));
+    v = h_seq_push(v, h_ej_tool_call("t4", "i", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t4", "i", h_obj2(h_f("type", h_sv("error")), h_f("value", h_iv(5)))));
+    v = h_seq_push(v, h_ej_tool_call("t5", "j", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t5", "j", h_obj2(h_f("type", h_sv("error")), h_f("value", h_fv("1.5")))));
+    v = h_seq_push(v, h_ej_finish("error"));
+    return v;
+}
+
+fn h_seq10() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_tool_call_nat("t1", "f", h_obj1(h_f("a", h_iv(1))), h_obj1(h_f("orig", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_result("t1", "f", h_obj2(h_f("type", h_sv("json")), h_f("value", h_obj1(h_f("deep", h_arr3(h_iv(1), h_fv("2.5"), h_sv("x"))))))));
+    v = h_seq_push(v, h_ej_tool_call("t2", "g", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result_nm("t2", "g", h_obj1(h_f("type", h_sv("json"))), h_obj1(h_f("ev", h_iv(1))), h_obj1(h_f("m", h_iv(9)))));
+    v = h_seq_push(v, h_ej_tool_call("t3", "h", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t3", "h", h_obj2(h_f("type", h_sv("json")), h_f("value", h_sv("str")))));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq11() -> Vec<Json> {
+    let items: Vec<Json> = Vec::new();
+    items = h_pushj(items, h_obj2(h_f("type", h_sv("text")), h_f("text", h_sv("hi"))));
+    items = h_pushj(items, h_obj3(h_f("type", h_sv("file")), h_f("uri", h_sv("u")), h_f("mime", h_sv("text/plain"))));
+    items = h_pushj(items, h_obj1(h_f("type", h_sv("text"))));
+    items = h_pushj(items, h_obj2(h_f("type", h_sv("file")), h_f("uri", h_sv("u"))));
+    items = h_pushj(items, h_obj2(h_f("type", h_sv("file")), h_f("mime", h_sv("m"))));
+    items = h_pushj(items, h_obj2(h_f("type", h_sv("other")), h_f("text", h_sv("x"))));
+    items = h_pushj(items, h_sv("raw"));
+    items = h_pushj(items, h_obj2(h_f("type", h_sv("text")), h_f("text", h_iv(5))));
+    items = h_pushj(items, h_obj3(h_f("type", h_sv("file")), h_f("uri", h_iv(5)), h_f("mime", h_sv("m"))));
+    items = h_pushj(items, h_iv(5));
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_tool_call("t1", "f", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t1", "f", h_obj2(h_f("type", h_sv("content")), h_f("value", Json::Arr(items)))));
+    v = h_seq_push(v, h_ej_tool_call("t2", "g", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t2", "g", h_obj2(h_f("type", h_sv("content")), h_f("value", h_sv("notarray")))));
+    v = h_seq_push(v, h_ej_tool_call("t3", "h", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t3", "h", h_obj1(h_f("type", h_sv("content")))));
+    v = h_seq_push(v, h_ej_tool_call("t4", "i", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t4", "i", h_obj2(h_f("type", h_sv("weird")), h_f("value", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_call("t5", "j", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t5", "j", h_iv(42)));
+    v = h_seq_push(v, h_ej_tool_call("t6", "k", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_result("t6", "k", Json::Null));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq12() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_tool_result("t9", "orphan", h_sv("orphan-result")));
+    v = h_seq_push(v, h_ej_tool_result("t9", "orphan", h_obj2(h_f("type", h_sv("error")), h_f("value", h_sv("e2")))));
+    v = h_seq_push(v, h_ej_tool_progress("t9", h_obj1(h_f("x", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_progress("nope", h_obj1(h_f("x", h_iv(2)))));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq13() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_ti_start("t1", "f"));
+    v = h_seq_push(v, h_ej_tool_progress("t1", h_obj1(h_f("p", h_iv(1)))));
+    v = h_seq_push(v, h_ej_tool_call("t1", "f", h_obj0()));
+    v = h_seq_push(v, h_ej_tool_progress("t1", h_obj1(h_f("p", h_iv(2)))));
+    v = h_seq_push(v, h_ej_tool_progress("t1", h_obj2(h_f("p", h_iv(3)), h_f("q", h_iv(4)))));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq14() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("a", "step1"));
+    v = h_seq_push(v, h_ej_step_finish_u("stop", h_obj1(h_f("outputTokens", h_iv(5)))));
+    v = h_seq_push(v, h_ej_step_start(1));
+    v = h_seq_push(v, h_ej_text_delta("b", "step2"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq15() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_start(0));
+    v = h_seq_push(v, h_ej_text_delta("a", "x"));
+    v = h_seq_push(v, h_ej_step_start(1));
+    v = h_seq_push(v, h_ej_text_delta("a", "y"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq16() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_start(0));
+    v = h_seq_push(v, h_ej1("raw"));
+    return v;
+}
+
+fn h_seq17() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_ti_error("t1", "f", "{bad"));
+    v = h_seq_push(v, h_ej_ti_error("t2", "g", ""));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq18() -> Vec<Json> {
+    let u1: Json = h_obj8(
+        h_f("contextTokens", h_iv(999)),
+        h_f("inputTokens", h_iv(115)),
+        h_f("outputTokens", h_iv(50)),
+        h_f("nonCachedInputTokens", h_iv(100)),
+        h_f("cacheReadInputTokens", h_iv(10)),
+        h_f("cacheWriteInputTokens", h_iv(5)),
+        h_f("reasoningTokens", h_iv(20)),
+        h_f("totalTokens", h_iv(175))
+    );
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_finish_u("stop", u1));
+    v = h_seq_push(v, h_ej_finish_u("stop", h_obj1(h_f("outputTokens", h_iv(7)))));
+    return v;
+}
+
+fn h_seq19() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_finish_u("stop", h_obj1(h_f("outputTokens", h_iv(9)))));
+    v = h_seq_push(v, h_ej_finish("length"));
+    return v;
+}
+
+fn h_seq20() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_finish_u("stop", h_obj2(h_f("outputTokens", h_fv("-5")), h_f("reasoningTokens", h_iv(3)))));
+    v = h_seq_push(v, h_ej_finish_u("stop", h_obj2(h_f("outputTokens", h_fv("2.5")), h_f("reasoningTokens", h_iv(5)))));
+    return v;
+}
+
+fn h_seq21() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_step_finish_u("stop", h_obj2(h_f("outputTokens", h_fbits(h_inf())), h_f("reasoningTokens", h_fbits(h_inf())))));
+    v = h_seq_push(v, h_ej_finish_u("stop", h_obj2(h_f("outputTokens", h_iv(10)), h_f("reasoningTokens", h_fbits(h_nan())))));
+    return v;
+}
+
+fn h_seq22() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("a", "x"));
+    return v;
+}
+
+fn h_seq23() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_obj2(h_f("type", h_sv("raw")), h_f("data", h_iv(1))));
+    v = h_seq_push(v, h_obj3(h_f("type", h_sv("compaction")), h_f("provider", h_sv("p")), h_f("text", h_sv("sum"))));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq24() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_ti_delta("t1", "f", ""));
+    v = h_seq_push(v, h_ej_text_delta("a", ""));
+    v = h_seq_push(v, h_ej_rsn_delta("r", "r"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq25() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_rsn_delta("r", "R"));
+    v = h_seq_push(v, h_ej_text_delta("a", "A"));
+    v = h_seq_push(v, h_ej_tool_call("t", "f", h_obj0()));
+    v = h_seq_push(v, h_ej_text_delta("b", "B"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq26() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("a", "one"));
+    v = h_seq_push(v, h_ej_step_finish("stop"));
+    v = h_seq_push(v, h_ej_step_start(1));
+    v = h_seq_push(v, h_ej_text_delta("a", "two"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq27() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_ti_start("t", "f"));
+    v = h_seq_push(v, h_ej_ti_delta("t", "f", "ab"));
+    v = h_seq_push(v, h_ej_ti_start("t", "f"));
+    v = h_seq_push(v, h_ej_ti_delta("t", "f", "c"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq28() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_ti_delta("t9", "zz-tool", "zz"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_seq29() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("a", "x"));
+    v = h_seq_push(v, h_ej_text_end_nat("a", h_obj1(h_f("n", h_iv(1)))));
+    v = h_seq_push(v, h_obj4(h_f("type", h_sv("step-finish")), h_f("reason", h_sv("content-filter")), h_f("detail", h_sv("d")), h_f("raw", h_sv("r"))));
+    return v;
+}
+
+fn h_seq30() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v = h_seq_push(v, h_ej_text_delta("x", "T"));
+    v = h_seq_push(v, h_ej_rsn_delta("x", "R"));
+    v = h_seq_push(v, h_ej_finish("stop"));
+    return v;
+}
+
+fn h_fold_all() {
+    h_fold(1, h_seq1());
+    h_fold(2, h_seq2());
+    h_fold(3, h_seq3());
+    h_fold(4, h_seq4());
+    h_fold(5, h_seq5());
+    h_fold(6, h_seq6());
+    h_fold(7, h_seq7());
+    h_fold(8, h_seq8());
+    h_fold(9, h_seq9());
+    h_fold(10, h_seq10());
+    h_fold(11, h_seq11());
+    h_fold(12, h_seq12());
+    h_fold(13, h_seq13());
+    h_fold(14, h_seq14());
+    h_fold(15, h_seq15());
+    h_fold(16, h_seq16());
+    h_fold(17, h_seq17());
+    h_fold(18, h_seq18());
+    h_fold(19, h_seq19());
+    h_fold(20, h_seq20());
+    h_fold(21, h_seq21());
+    h_fold(22, h_seq22());
+    h_fold(23, h_seq23());
+    h_fold(24, h_seq24());
+    h_fold(25, h_seq25());
+    h_fold(26, h_seq26());
+    h_fold(27, h_seq27());
+    h_fold(28, h_seq28());
+    h_fold(29, h_seq29());
+    h_fold(30, h_seq30());
+}
+
+// --- raw frames section ---
+
+fn h_wr_one(i: i64, payload: string) {
+    let ev: TnEvent = tn_raw_of_payload(tn_s(payload));
+    str_println(str_cat(str_cat(tn_s("wr:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_event(&ev))));
+}
+
+fn h_events_join(events: &Vec<TnEvent>) -> Str {
+    let out: Str = tn_s("[");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { out = str_cat(out, tn_s(";")); };
+        out = str_cat(out, h_event(&events[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tn_s("]"));
+}
+
+fn h_ww_one(i: i64, include_raw: bool, payload: string, result: TnEventsResult) {
+    let r: TnEventsResult = tn_with_raw(include_raw, tn_s(payload), result);
+    let out: Str = str_cat(tn_s("ww:"), tn_i64_to_str(i));
+    out = str_cat(out, tn_s("="));
+    match r {
+        TnEventsResult::Ok(events) => { out = str_cat(out, str_cat(tn_s("ok"), h_events_join(&events))); },
+        TnEventsResult::Err(e) => { out = str_cat(out, str_cat(tn_s("err:"), h_esc(e))); }
+    }
+    str_println(out);
+}
+
+fn h_wr() {
+    h_wr_one(0, "{\"a\":1}");
+    h_wr_one(1, "[DONE]");
+    h_wr_one(2, "not json");
+    h_wr_one(3, "42");
+    h_wr_one(4, "");
+    h_wr_one(5, " null ");
+    h_wr_one(6, "[1,2]");
+    let evs: Vec<TnEvent> = Vec::new();
+    evs.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: None }));
+    let evs2: Vec<TnEvent> = Vec::new();
+    evs2.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: None }));
+    h_ww_one(0, true, "{\"x\":1}", TnEventsResult::Ok(evs));
+    h_ww_one(1, false, "{\"x\":1}", TnEventsResult::Ok(evs2));
+    h_ww_one(2, true, "{\"x\":1}", TnEventsResult::Err(tn_s("boom")));
+    h_ww_one(3, false, "{\"x\":1}", TnEventsResult::Err(tn_s("boom")));
+    h_ww_one(4, true, "[DONE]", TnEventsResult::Ok(Vec::new()));
+}
+
+// --- SSE section ---
+
+fn h_sse(i: i64, include_done: bool, body: Str) {
+    let r: TnOfSseResult = tn_of_sse(include_done, body, 777000);
+    let prefix: Str = str_cat(str_cat(tn_s("sse:"), tn_i64_to_str(i)), tn_s(":"));
+    match r {
+        TnOfSseResult::FramingError(msg) => {
+            str_println(str_cat(str_cat(prefix, tn_s("framing=")), h_esc(msg)));
+        },
+        TnOfSseResult::Completed(cr) => {
+            h_print_complete(prefix, &cr);
+        }
+    }
+}
+
+fn h_p_delta() -> Str {
+    return tn_s("{\"type\":\"text-delta\",\"id\":\"a\",\"text\":\"hi\"}");
+}
+
+fn h_p_finish() -> Str {
+    return tn_s("{\"type\":\"finish\",\"reason\":\"stop\"}");
+}
+
+fn h_data(payload: Str) -> Str {
+    return str_cat(str_cat(tn_s("data: "), payload), tn_s("\n\n"));
+}
+
+fn h_sse_a() {
+    h_sse(0, false, str_cat(h_data(h_p_delta()), h_data(h_p_finish())));
+    h_sse(1, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("[DONE]"))), h_data(h_p_finish())));
+    h_sse(2, true, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("[DONE]"))), h_data(h_p_finish())));
+    h_sse(3, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"type\":\"response.completed\"}"))), h_data(h_p_finish())));
+    h_sse(4, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"type\":\"error\"}"))), h_data(h_p_finish())));
+    h_sse(5, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"type\":\"message-end\"}"))), h_data(h_p_finish())));
+    h_sse(6, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"done\"}}"))), h_data(h_p_finish())));
+    h_sse(7, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}"))), h_data(h_p_finish())));
+    h_sse(8, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"event_type\":\"interaction.completed\"}"))), h_data(h_p_finish())));
+    h_sse(9, false, str_cat(str_cat(h_data(tn_s("{\"type\":\"text-delta\",\"id\":\"a\",\"text\":\"hi\",\"meta\":{\"error\":1}}")), h_data(h_p_delta())), h_data(h_p_finish())));
+}
+
+fn h_sse_b() {
+    h_sse(10, false, str_cat(tn_s("data: {\"type\":\"text-delta\",\ndata: \"id\":\"a\",\"text\":\"hi\"}\n\n"), h_data(h_p_finish())));
+    h_sse(11, false, str_cat(str_cat(tn_s(": ping\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(12, false, str_cat(str_cat(tn_s("event: foo\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(13, false, str_cat(str_cat(tn_s("retry: 100\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(14, false, str_cat(str_cat(tn_s("data\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(15, false, str_cat(str_cat(tn_s("data:\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(16, false, str_cat(str_cat(tn_s("data: \n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(17, false, str_cat(str_cat(tn_s("data:  x\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(18, false, str_cat(str_cat(str_cat(tn_s("data:"), h_p_delta()), tn_s("\n\n")), h_data(h_p_finish())));
+    h_sse(19, false, str_cat(str_cat(tn_s("data: null\n\ndata: : keepalive\n\n"), h_data(h_p_finish())), tn_s("")));
+    h_sse(20, false, str_cat(str_cat(tn_s("data: nullx\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(21, false, str_cat(str_cat(h_data(tn_s("{\"type\":\"future-thing\"}")), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_sse(22, false, str_cat(str_cat(tn_s("data: {oops}\n\n"), h_data(h_p_delta())), h_data(h_p_finish())));
+}
+
+fn h_sse_c() {
+    let crlf: Str = str_cat(str_cat(str_cat(tn_s("data: "), h_p_delta()), tn_s("\r\n\r\n")), str_cat(str_cat(tn_s("data: "), h_p_finish()), tn_s("\r\n\r\n")));
+    h_sse(23, false, crlf);
+    let cr: Str = str_cat(str_cat(str_cat(tn_s("data: "), h_p_delta()), tn_s("\r\r")), str_cat(str_cat(tn_s("data: "), h_p_finish()), tn_s("\r\r")));
+    h_sse(24, false, cr);
+    h_sse(25, false, str_cat(str_cat(tn_s("data: "), h_p_delta()), tn_s("\r")));
+    h_sse(26, false, str_cat(h_data(h_p_delta()), str_cat(str_cat(tn_s("data: "), h_p_finish()), tn_s("\r"))));
+    h_sse(27, false, str_cat(str_cat(tn_s("data: "), h_p_delta()), tn_s("\n")));
+    h_sse(28, false, str_cat(tn_s("data: "), h_p_delta()));
+    h_sse(29, false, tn_s(""));
+    h_sse(30, false, tn_s("\n\n\n"));
+    h_sse(31, true, h_data(tn_s("[DONE]")));
+    h_sse(32, false, h_data(tn_s("{\"type\":\"step-finish\",\"reason\":\"stop\",\"usage\":{\"outputTokens\":10,\"reasoningTokens\":3}}")));
+}
+
+fn h_sse_d() {
+    let bom: Vec<u8> = Vec::new();
+    bom.push(239);
+    bom.push(187);
+    bom.push(191);
+    let bom_body: Str = str_cat(h_str_bytes(bom), str_cat(h_data(h_p_delta()), h_data(h_p_finish())));
+    h_sse(33, false, bom_body);
+    let bom_only: Vec<u8> = Vec::new();
+    bom_only.push(239);
+    bom_only.push(187);
+    bom_only.push(191);
+    h_sse(34, false, h_str_bytes(bom_only));
+    let bom2: Vec<u8> = Vec::new();
+    bom2.push(239);
+    bom2.push(187);
+    h_sse(35, false, h_str_bytes(bom2));
+    let bomx: Vec<u8> = Vec::new();
+    bomx.push(239);
+    bomx.push(187);
+    bomx.push(88);
+    h_sse(36, false, str_cat(h_str_bytes(bomx), str_cat(h_data(h_p_delta()), h_data(h_p_finish()))));
+    h_sse(37, false, str_cat(str_cat(h_data(h_p_delta()), h_data(h_p_finish())), str_cat(h_data(tn_s("{\"type\":\"text-delta\",\"id\":\"b\",\"text\":\"more\"}")), h_data(tn_s("{\"type\":\"finish\",\"reason\":\"length\"}")))));
+    h_sse(38, false, str_cat(str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("{\"type\":\"step-finish\",\"reason\":\"stop\"}"))), h_data(tn_s("{\"type\":\"step-start\",\"index\":1}"))), str_cat(h_data(tn_s("{\"type\":\"text-delta\",\"id\":\"b\",\"text\":\"two\"}")), h_data(h_p_finish()))));
+    h_sse(39, false, str_cat(str_cat(tn_s("data:  "), h_p_delta()), str_cat(tn_s("\n\n"), h_data(h_p_finish()))));
+    h_sse(40, false, str_cat(h_data(tn_s("{\"type\":\"response.failed\"}")), h_data(h_p_finish())));
+    h_sse(41, false, str_cat(h_data(tn_s("{\"type\":\"response.incomplete\"}")), h_data(h_p_finish())));
+    h_sse(42, false, str_cat(str_cat(h_data(tn_s("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":5}}")), h_data(h_p_delta())), h_data(h_p_finish())));
+}
+
+fn h_sse_all() {
+    h_sse_a();
+    h_sse_b();
+    h_sse_c();
+    h_sse_d();
+}
+
+// --- json_text section ---
+
+fn h_jt(i: i64, j: Json) {
+    str_println(str_cat(str_cat(tn_s("jt:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_esc(tn_json_text(&j)))));
+}
+
+fn h_jt_floats() {
+    h_jt(0, Json::Null);
+    h_jt(1, h_bv(true));
+    h_jt(2, h_bv(false));
+    h_jt(3, h_iv(0));
+    h_jt(4, h_iv(0 - 5));
+    h_jt(5, h_iv(4611686018427387903));
+    h_jt(6, h_fv("0"));
+    h_jt(7, h_fbits(h_nzero()));
+    h_jt(8, h_fv("1.5"));
+    h_jt(9, h_fv("100000"));
+    h_jt(10, h_fv("1000000"));
+    h_jt(11, h_fv("0.0001"));
+    h_jt(12, h_fv("0.00001"));
+    h_jt(13, h_fv("1234567"));
+    h_jt(14, h_fv("1e20"));
+    h_jt(15, h_fbits(h_minsub()));
+    h_jt(16, h_fbits(h_inf()));
+    h_jt(17, h_fbits(h_ninf()));
+    h_jt(18, h_fbits(h_nan()));
+    h_jt(19, h_fv("1234565"));
+    h_jt(20, h_fv("999999.5"));
+    h_jt(21, h_fv("0.1"));
+    h_jt(22, h_fv("0.333333333333333333333"));
+    h_jt(23, h_fv("2.5e-5"));
+    h_jt(24, h_fv("123.456"));
+    h_jt(25, h_fv("1e15"));
+    h_jt(26, h_fv("123456789"));
+    h_jt(27, h_fv("-2.5"));
+    h_jt(28, h_fv("6.02e23"));
+    h_jt(29, h_fv("999999"));
+    h_jt(30, h_fv("9999999"));
+    h_jt(31, h_fv("0.000123456"));
+    h_jt(32, h_fv("1.000001"));
+    h_jt(33, h_fv("5e-324"));
+    h_jt(34, h_fv("2.2250738585072014e-308"));
+    h_jt(35, h_fv("1.7976931348623157e308"));
+    h_jt(36, h_fv("100"));
+    h_jt(37, h_fv("0.5"));
+    h_jt(38, h_fv("123456789012345678"));
+}
+
+fn h_jt_strings() {
+    h_jt(40, h_sv("a\"b"));
+    h_jt(41, h_sv("a\\b"));
+    h_jt(42, h_sv("a\nb"));
+    h_jt(43, h_sv("a\rb"));
+    h_jt(44, h_sv("a\tb"));
+    let bs: Vec<u8> = Vec::new();
+    bs.push(97);
+    bs.push(8);
+    bs.push(98);
+    h_jt(45, Json::Text(h_str_bytes(bs)));
+    let ff: Vec<u8> = Vec::new();
+    ff.push(97);
+    ff.push(12);
+    ff.push(98);
+    h_jt(46, Json::Text(h_str_bytes(ff)));
+    let c1: Vec<u8> = Vec::new();
+    c1.push(97);
+    c1.push(1);
+    c1.push(98);
+    h_jt(47, Json::Text(h_str_bytes(c1)));
+    let c31: Vec<u8> = Vec::new();
+    c31.push(97);
+    c31.push(31);
+    c31.push(98);
+    h_jt(48, Json::Text(h_str_bytes(c31)));
+    let del: Vec<u8> = Vec::new();
+    del.push(97);
+    del.push(127);
+    del.push(98);
+    h_jt(49, Json::Text(h_str_bytes(del)));
+    let utf: Vec<u8> = Vec::new();
+    utf.push(104);
+    utf.push(195);
+    utf.push(169);
+    utf.push(108);
+    utf.push(108);
+    utf.push(111);
+    h_jt(50, Json::Text(h_str_bytes(utf)));
+    h_jt(51, h_sv(""));
+    h_jt(52, h_sv("/slash/"));
+    let c0: Vec<u8> = Vec::new();
+    c0.push(0);
+    h_jt(53, Json::Text(h_str_bytes(c0)));
+}
+
+fn h_jt_structs() {
+    h_jt(60, h_obj0());
+    h_jt(61, h_arr0());
+    h_jt(62, h_obj2(h_f("a", h_iv(1)), h_f("a", h_iv(2))));
+    h_jt(63, h_obj1(h_f("a", h_arr3(h_iv(1), h_fv("2.5"), h_sv("x")))));
+    h_jt(64, h_arr2(h_obj1(h_f("k", Json::Null)), h_bv(true)));
+    h_jt(65, h_obj1(h_f("a\"b", h_iv(1))));
+    h_jt(66, h_obj1(h_f("deep", h_obj1(h_f("deeper", h_arr1(h_obj0()))))));
+    h_jt(67, h_arr3(h_fv("0.1"), h_fbits(h_inf()), h_fbits(h_nan())));
+    h_jt(68, h_obj3(h_f("n", Json::Null), h_f("b", h_bv(false)), h_f("s", h_sv(""))));
+}
+
+fn h_jt_all() {
+    h_jt_floats();
+    h_jt_strings();
+    h_jt_structs();
+}
+
+// --- tokens section ---
+
+fn h_toku(nc: Option<u64>, out: Option<u64>, rs: Option<u64>, cr: Option<u64>, cw: Option<u64>) -> TnUsage {
+    return TnUsage {
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: out,
+        non_cached_input_tokens: nc,
+        cache_read_input_tokens: cr,
+        cache_write_input_tokens: cw,
+        reasoning_tokens: rs,
+        total_tokens: None,
+        cost_usd: None,
+        cost_source: None
+    };
+}
+
+fn h_tok(i: i64, u: Option<TnUsage>) {
+    let t: MsgTokens = tn_tokens_of_usage(&u);
+    str_println(str_cat(str_cat(tn_s("tok:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_tokens(&t))));
+}
+
+fn h_tok_all() {
+    h_tok(0, None);
+    h_tok(1, Some(h_toku(None, None, None, None, None)));
+    h_tok(2, Some(h_toku(None, Some(h_fb("10")), Some(h_fb("3")), None, None)));
+    h_tok(3, Some(h_toku(None, Some(h_fb("3")), Some(h_fb("10")), None, None)));
+    h_tok(4, Some(h_toku(None, Some(h_nan()), None, None, None)));
+    h_tok(5, Some(h_toku(None, Some(h_inf()), Some(h_inf()), None, None)));
+    h_tok(6, Some(h_toku(None, Some(h_inf()), None, None, None)));
+    h_tok(7, Some(h_toku(Some(h_nzero()), None, None, None, None)));
+    h_tok(8, Some(h_toku(Some(h_fb("-5")), None, None, None, None)));
+    h_tok(9, Some(h_toku(Some(h_fb("2.5")), None, None, None, None)));
+    h_tok(10, Some(h_toku(None, None, None, Some(h_fb("1e300")), None)));
+    h_tok(11, Some(h_toku(None, Some(h_fb("0.1")), Some(h_fb("0.2")), None, None)));
+    h_tok(12, Some(h_toku(None, Some(h_minsub()), Some(h_fb("0")), None, None)));
+    h_tok(13, Some(h_toku(Some(h_fb("100")), Some(h_fb("50")), Some(h_fb("20")), Some(h_fb("10")), Some(h_fb("5")))));
+    h_tok(14, Some(h_toku(None, Some(h_fb("0")), Some(h_nzero()), None, None)));
+    h_tok(15, Some(h_toku(Some(h_nan()), Some(h_ninf()), Some(h_fb("-1")), Some(h_nan()), Some(h_inf()))));
+    h_tok(16, Some(h_toku(None, Some(h_fb("5e-324")), Some(h_fb("5e-324")), None, None)));
+    h_tok(17, Some(h_toku(None, Some(h_fb("1e308")), Some(h_fb("-1e308")), None, None)));
+}
+
+// --- direct fold / parse_all surfaces ---
+
+fn h_fold_direct() {
+    let jsons: Vec<Json> = h_seq8();
+    let events: Vec<TnEvent> = Vec::new();
+    let nows: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(jsons) {
+        match tn_decode(&jsons[i]) {
+            Some(ev) => {
+                events.push(ev);
+                nows.push(50000 + i * 7);
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    let state: TnState = tn_fold(&events, &nows);
+    str_println(str_cat(tn_s("fd:text="), h_esc(tn_text(&state))));
+    h_print_complete(tn_s("fd:"), &tn_complete(&state));
+    let no_events: Vec<TnEvent> = Vec::new();
+    let no_nows: Vec<i64> = Vec::new();
+    let empty_state: TnState = tn_fold(&no_events, &no_nows);
+    str_println(str_cat(tn_s("fd:empty_partial="), h_opt_str(&tn_partial_text(&empty_state))));
+    h_print_complete(tn_s("fd:empty:"), &tn_complete(&empty_state));
+}
+
+fn h_pa(i: i64, include_done: bool, body: Str) {
+    let o: TnSseOutcome = tn_parse_all(include_done, body);
+    let out: Str = str_cat(tn_s("pa:"), tn_i64_to_str(i));
+    out = str_cat(out, tn_s("="));
+    match o.framing_error {
+        Some(msg) => { out = str_cat(out, str_cat(tn_s("framing:"), h_esc(msg))); },
+        None => {
+            out = str_cat(out, tn_s("["));
+            let j: i64 = 0;
+            while j < len(o.payloads) {
+                if j > 0 { out = str_cat(out, tn_s(";")); };
+                out = str_cat(out, h_esc(o.payloads[j]));
+                j = j + 1;
+            }
+            out = str_cat(out, tn_s("]"));
+        }
+    }
+    str_println(out);
+}
+
+fn h_pa_all() {
+    h_pa(0, false, str_cat(h_data(h_p_delta()), h_data(h_p_finish())));
+    h_pa(1, true, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("[DONE]"))), h_data(h_p_finish())));
+    h_pa(2, false, str_cat(str_cat(h_data(h_p_delta()), h_data(tn_s("[DONE]"))), h_data(h_p_finish())));
+    h_pa(3, false, str_cat(str_cat(h_data(tn_s("{\"type\":\"error\"}")), h_data(h_p_delta())), h_data(h_p_finish())));
+    h_pa(4, false, tn_s("data: a\ndata: b\n\ndata: c\n\n"));
+    h_pa(5, false, tn_s("event: x\ndata: [DONE]\n\ndata: after\n\n"));
+    h_pa(6, true, tn_s("event: x\ndata: [DONE]\n\ndata: after\n\n"));
+    h_pa(7, false, tn_s("data: {\"type\":\"text-delta\",\"id\":\"a\",\"text\":\"hi\"}\n\ndata: {\"type\":\"finish\",\"reason\":\"stop\"}\n\ndata: extra\n\n"));
+}
+
+fn main() {
+    h_fr();
+    h_bill();
+    h_dec_all();
+    h_parse_nums();
+    h_parse_strs();
+    h_parse_structs();
+    h_pdec_all();
+    h_fold_all();
+    h_fold_direct();
+    h_pa_all();
+    h_wr();
+    h_sse_all();
+    h_jt_all();
+    h_tok_all();
+}

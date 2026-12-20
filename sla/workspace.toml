@@ -172,4 +172,5 @@ members = [
     "machine",
     "embedding",
     "session_asset",
+    "turn",
 ]
