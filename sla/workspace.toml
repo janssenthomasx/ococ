@@ -198,4 +198,5 @@ members = [
     "tool_bash",
     "connect",
     "provider_mistral",
+    "plugin_wiring",
 ]

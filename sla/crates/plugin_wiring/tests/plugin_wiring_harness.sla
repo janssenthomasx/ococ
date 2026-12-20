@@ -1,0 +1,1940 @@
+// Differential harness for the plugin_wiring crate.
+// Mirrors plugin_wiring_oracle.ml line for line: same
+// scripted file tree, plugin scripts and scenarios,
+// same canonical prints.
+
+@import "../src/plugin_wiring.sla"
+
+fn hs(s: string) -> Str {
+    return pw_s(s);
+}
+
+fn esc(s: Str) -> Str {
+    let hexd: Str = hs("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(str_byte(hexd, (b / 16) as u64) as u8);
+            out.push(str_byte(hexd, (b % 16) as u64) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn cat_all(parts: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pline(parts: Vec<Str>) {
+    str_println(esc(cat_all(&parts)));
+}
+
+fn parts1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn jp(s: string) -> JsonT {
+    let r: Option<JsonT> = jsonm_parse(pw_s(s));
+    let out: JsonT = match r {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+    return out;
+}
+
+fn msg_of(s: string) -> Json {
+    let v: JsonT = jp(s);
+    return pw_message_of_json(&v, 0);
+}
+
+fn p2(a: Str, b: Str) {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    pline(v);
+}
+
+fn p3(a: Str, b: Str, c: Str) {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    pline(v);
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return hs("1"); };
+    return hs("0");
+}
+
+fn istr(x: i64) -> Str {
+    return pw_i64_str(x);
+}
+
+fn jstr(v: JsonT) -> Str {
+    return json_t_to_string(v);
+}
+
+fn opt_str(has: bool, value: Str) -> Str {
+    if has { return value; };
+    return hs("-");
+}
+
+fn log_mark(fs_env: &PwFsEnv) -> i64 {
+    return len(fs_env.log);
+}
+
+fn print_log(fs_env: &PwFsEnv, mark: i64) {
+    let i: i64 = mark;
+    while i < len(fs_env.log) {
+        p2(hs("LOG "), fs_env.log[i]);
+        i = i + 1;
+    }
+}
+
+fn hex64(bits: i64) -> Str {
+    let hexd: Str = hs("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nib: i64 = (bits >> shift) & 15;
+        out.push(str_byte(hexd, nib as u64) as u8);
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn msg_str(v: &Json) -> Str {
+    let r: Str = match v {
+        Json::Null => { hs("null") },
+        Json::Bool(b) => { if b { hs("true") } else { hs("false") } },
+        Json::Int(x) => { pw_cat(hs("i:"), istr(x)) },
+        Json::Float(bits) => { pw_cat3(hs("f:"), hex64(bits), pw_cat(hs(":"), pw_format_g(bits, 0))) },
+        Json::Text(s) => { jstr(JsonT::JString(s)) },
+        Json::Arr(items) => { msg_arr_str(&items) },
+        Json::Obj(fields) => { msg_obj_str(&fields) }
+    };
+    return r;
+}
+
+fn msg_arr_str(items: &Vec<Json>) -> Str {
+    let out: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat(out, msg_str(&items[i]));
+        i = i + 1;
+    }
+    return pw_cat(out, hs("]"));
+}
+
+fn msg_obj_str(fields: &Vec<JsonField>) -> Str {
+    let out: Str = hs("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat3(out, jstr(JsonT::JString(fields[i].key)), pw_cat(hs(":"), msg_str(&fields[i].value)));
+        i = i + 1;
+    }
+    return pw_cat(out, hs("}"));
+}
+
+fn part_str(part: &PwToolContent) -> Str {
+    if part.kind == 0 {
+        return pw_cat(hs("text:"), part.text);
+    };
+    let out: Str = pw_cat3(hs("file:"), part.uri, pw_cat(hs(":"), part.mime));
+    if part.has_name {
+        out = pw_cat3(out, hs(":"), part.name);
+    };
+    return out;
+}
+
+fn content_str(content: &Vec<PwToolContent>) -> Str {
+    let out: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(content) {
+        if i > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat(out, part_str(&content[i]));
+        i = i + 1;
+    }
+    return pw_cat(out, hs("]"));
+}
+
+fn err_str(e: &PwMsgError) -> Str {
+    let out: Str = pw_cat3(e.type_, hs(":"), e.message);
+    if e.has_status {
+        out = pw_cat3(out, hs(":st="), istr(e.status));
+    };
+    if e.has_retry {
+        out = pw_cat3(out, hs(":rt="), istr(e.retry));
+    };
+    return out;
+}
+
+fn source_str(s: &PwSource) -> Str {
+    let out: Str = pw_cat3(istr(s.kind), hs(":"), s.target);
+    if s.has_version {
+        out = pw_cat3(out, hs("@"), s.version);
+    };
+    if s.outdated { out = pw_cat(out, hs("o")); };
+    if s.updating { out = pw_cat(out, hs("u")); };
+    return out;
+}
+
+fn feat_str(f: &PwFeatures) -> Str {
+    let out: Str = hs("");
+    if f.server { out = pw_cat(out, hs("s")); } else { out = pw_cat(out, hs("-")); };
+    if f.tui { out = pw_cat(out, hs("t")); } else { out = pw_cat(out, hs("-")); };
+    if f.rpc { out = pw_cat(out, hs("r")); } else { out = pw_cat(out, hs("-")); };
+    if f.gui { out = pw_cat(out, hs("g")); } else { out = pw_cat(out, hs("-")); };
+    return out;
+}
+
+fn info_str(info: &PwInfo) -> Str {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("info id="));
+    v.push(opt_str(info.has_id, info.id));
+    v.push(hs(" src="));
+    v.push(source_str(&info.source));
+    v.push(hs(" feat="));
+    v.push(feat_str(&info.features));
+    v.push(hs(" failed="));
+    v.push(bstr(info.failed));
+    v.push(hs(" err="));
+    v.push(info.error);
+    v.push(hs(" ref="));
+    v.push(opt_str(info.has_ref, info.ref_));
+    return cat_all(&v);
+}
+
+fn print_infos(wiring: &PwWiring) {
+    let infos: Vec<PwInfo> = Vec::new();
+    pw_infos(wiring, &infos);
+    let i: i64 = 0;
+    while i < len(infos) {
+        pline(parts1(info_str(&infos[i])));
+        i = i + 1;
+    }
+}
+
+fn print_wiring(fs_env: &PwFsEnv, wiring: &PwWiring, mark: i64) {
+    print_log(fs_env, mark);
+    print_infos(wiring);
+    let i: i64 = 0;
+    while i < len(wiring.diagnostics) {
+        p2(hs("diag "), wiring.diagnostics[i]);
+        i = i + 1;
+    }
+    p2(hs("retained="), bstr(wiring.retained));
+}
+
+fn print_events(pub_: &PwRegistryPub) {
+    let out: Str = hs("events [");
+    let i: i64 = 0;
+    while i < len(pub_.events) {
+        if i > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat(out, pub_.events[i]);
+        i = i + 1;
+    }
+    pline(parts1(pw_cat(out, hs("]"))));
+}
+
+fn item_str(item: &PwPlanItem) -> Str {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("item target="));
+    v.push(item.target);
+    v.push(hs(" kind="));
+    v.push(istr(item.kind));
+    v.push(hs(" opts="));
+    v.push(jstr(pw_jobj(json_t_clone_fields(&item.options), 0)));
+    v.push(hs(" name="));
+    v.push(opt_str(item.has_name, item.name));
+    return cat_all(&v);
+}
+
+fn print_plan(plan: &PwPlan) {
+    let i: i64 = 0;
+    while i < len(plan.items) {
+        pline(parts1(item_str(&plan.items[i])));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(plan.diagnostics) {
+        p2(hs("diag "), plan.diagnostics[j]);
+        j = j + 1;
+    }
+}
+
+fn freeform_str(f: &PwFreeform) -> Str {
+    let out: Str = pw_cat3(istr(f.kind), hs(":"), f.text);
+    if f.has_field {
+        out = pw_cat3(out, hs(":"), f.field);
+    };
+    return out;
+}
+
+fn def_str(def: &PwDefinition) -> Str {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("def name="));
+    v.push(def.name);
+    v.push(hs(" id="));
+    v.push(def.id);
+    v.push(hs(" desc="));
+    v.push(def.description);
+    v.push(hs(" cdesc="));
+    v.push(opt_str(def.has_codemode_description, def.codemode_description));
+    v.push(hs(" perm="));
+    v.push(def.permission_action);
+    v.push(hs(" codemode="));
+    v.push(istr(def.codemode));
+    v.push(hs(" ns="));
+    v.push(opt_str(def.has_namespace, def.namespace));
+    v.push(hs(" leaf="));
+    v.push(def.leaf_name);
+    v.push(hs(" idem="));
+    v.push(bstr(def.idempotent));
+    v.push(hs(" pinned="));
+    v.push(bstr(def.pinned));
+    v.push(hs(" async="));
+    if def.has_async { v.push(bstr(def.async_val)); } else { v.push(hs("-")); };
+    v.push(hs(" native="));
+    if def.has_native { v.push(msg_str(&def.native)); } else { v.push(hs("-")); };
+    v.push(hs(" freeform="));
+    if def.has_freeform { v.push(freeform_str(&def.freeform)); } else { v.push(hs("-")); };
+    return cat_all(&v);
+}
+
+fn print_defs(defs: &Vec<PwDefinition>) {
+    let i: i64 = 0;
+    while i < len(defs) {
+        pline(parts1(def_str(&defs[i])));
+        i = i + 1;
+    }
+}
+
+fn settled_str(list: &PwSettledList, idx: i64) -> Str {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("settled call="));
+    v.push(list.cores[idx].call.id);
+    v.push(hs("/"));
+    v.push(list.cores[idx].call.name);
+    v.push(hs(" pe="));
+    v.push(bstr(list.cores[idx].call.provider_executed));
+    v.push(hs(" input="));
+    v.push(msg_str(&list.cores[idx].call.input));
+    v.push(hs(" outcome="));
+    v.push(istr(list.outcomes[idx].kind));
+    v.push(hs(" content="));
+    v.push(content_str(&list.outcomes[idx].content));
+    v.push(hs(" meta="));
+    if list.outcomes[idx].has_metadata { v.push(msg_obj_str(&list.outcomes[idx].metadata)); } else { v.push(hs("-")); };
+    v.push(hs(" output="));
+    if list.outcomes[idx].has_output { v.push(msg_str(&list.outcomes[idx].output)); } else { v.push(hs("-")); };
+    v.push(hs(" err="));
+    v.push(err_str(&list.outcomes[idx].error));
+    v.push(hs(" state="));
+    v.push(istr(list.states[idx].kind));
+    v.push(hs(" sinput="));
+    v.push(msg_obj_str(&list.states[idx].input));
+    v.push(hs(" scontent="));
+    if list.states[idx].has_content { v.push(content_str(&list.states[idx].content)); } else { v.push(hs("-")); };
+    v.push(hs(" serr="));
+    v.push(err_str(&list.states[idx].error));
+    v.push(hs(" smeta="));
+    if list.states[idx].has_metadata { v.push(msg_obj_str(&list.states[idx].metadata)); } else { v.push(hs("-")); };
+    v.push(hs(" exec="));
+    if list.cores[idx].has_executed { v.push(bstr(list.cores[idx].executed)); } else { v.push(hs("-")); };
+    v.push(hs(" errmeta="));
+    if list.cores[idx].has_error_metadata { v.push(msg_obj_str(&list.cores[idx].error_metadata)); } else { v.push(hs("-")); };
+    return cat_all(&v);
+}
+
+fn print_settled(list: &PwSettledList) {
+    let i: i64 = 0;
+    while i < len(list.cores) {
+        pline(parts1(settled_str(list, i)));
+        i = i + 1;
+    }
+}
+
+fn gen_str(g: &PwGeneration) -> Str {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("gen id="));
+    v.push(g.id);
+    v.push(hs(" rev="));
+    v.push(g.revision);
+    v.push(hs(" src="));
+    if g.has_source {
+        v.push(pw_cat3(istr(g.source_kind), hs(":"), g.source_target));
+        if g.has_version { v.push(pw_cat(hs("@"), g.source_version)); };
+        if g.source_outdated { v.push(hs("o")); };
+        if g.source_updating { v.push(hs("u")); };
+    } else {
+        v.push(hs("-"));
+    };
+    v.push(hs(" feat="));
+    if g.has_features {
+        let f: PwFeatures = PwFeatures { server: g.f_server, tui: g.f_tui, rpc: g.f_rpc, gui: g.f_gui };
+        v.push(feat_str(&f));
+    } else {
+        v.push(hs("-"));
+    };
+    return cat_all(&v);
+}
+
+fn print_resolve(res: &PwResolveResult) {
+    let i: i64 = 0;
+    while i < len(res.plugins) {
+        p2(hs("plugin "), gen_str(&res.plugins[i]));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(res.packages) {
+        p3(hs("pkg "), res.packages[j].target, pw_cat(hs("="), gen_str(&res.packages[j].generation)));
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(res.failures) {
+        p2(hs("failure "), info_str(&res.failures[k]));
+        k = k + 1;
+    }
+    let out: Str = hs("pending [");
+    let m: i64 = 0;
+    while m < len(res.pending) {
+        if m > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat(out, res.pending[m]);
+        m = m + 1;
+    }
+    pline(parts1(pw_cat(out, hs("]"))));
+}
+
+// ---- setup helpers ----
+
+fn fs_add(fs_env: &PwFsEnv, path: Str, kind: i64, content: Str, link_target: Str) {
+    fs_env.fs.push(PwFsEntry { path: path, kind: kind, content: content, link_target: link_target });
+}
+
+fn fs_dir(fs_env: &PwFsEnv, path: Str) {
+    fs_add(fs_env, path, 1, hs(""), hs(""));
+}
+
+fn fs_file(fs_env: &PwFsEnv, path: Str, content: Str) {
+    fs_add(fs_env, path, 0, content, hs(""));
+}
+
+fn fs_exec(fs_env: &PwFsEnv, path: Str, content: Str) {
+    fs_add(fs_env, path, 2, content, hs(""));
+}
+
+fn fs_link(fs_env: &PwFsEnv, path: Str, target: Str) {
+    fs_add(fs_env, path, 3, hs(""), target);
+}
+
+fn row_add(fs_env: &PwFsEnv, directory: Str, server: Str, tui: Str, rpc: Str, gui: Str, gui_error: Str) {
+    fs_env.entrypoint_rows.push(PwEntrypointRow {
+        directory: directory,
+        entrypoints: PwEntrypoints {
+            has_server: server.len > 0,
+            server: server,
+            has_tui: tui.len > 0,
+            tui: tui,
+            has_rpc: rpc.len > 0,
+            rpc: rpc,
+            has_gui: gui.len > 0,
+            gui: gui,
+            has_gui_error: gui_error.len > 0,
+            gui_error: gui_error,
+        },
+    });
+}
+
+fn spawn_ok(script_a: &PwScriptEnvA, program: Str, pid: i64) {
+    script_a.spawn_steps.push(PwSpawnStep { program: program, used: false, ok: true, pid: pid, err: hs("") });
+}
+
+fn spawn_err(script_a: &PwScriptEnvA, program: Str, err: Str) {
+    script_a.spawn_steps.push(PwSpawnStep { program: program, used: false, ok: false, pid: 0, err: err });
+}
+
+fn load_ok(script_a: &PwScriptEnvA, program: Str, result: JsonT) {
+    script_a.load_steps.push(PwLoadStep {
+        program: program,
+        used: false,
+        is_err: false,
+        err: hs(""),
+        result: result,
+        first_reverse: len(script_a.load_reverses),
+        reverse_count: 0,
+    });
+}
+
+fn load_err(script_a: &PwScriptEnvA, program: Str, err: Str) {
+    script_a.load_steps.push(PwLoadStep {
+        program: program,
+        used: false,
+        is_err: true,
+        err: err,
+        result: JsonT::JNull,
+        first_reverse: len(script_a.load_reverses),
+        reverse_count: 0,
+    });
+}
+
+fn load_reverse(script_a: &PwScriptEnvA, method_name: Str, params: JsonT) {
+    script_a.load_reverses.push(PwReverseCall { method_name: method_name, params: params });
+    let idx: i64 = len(script_a.load_steps) - 1;
+    script_a.load_steps[idx].reverse_count = script_a.load_steps[idx].reverse_count + 1;
+}
+
+fn hook_ok(script_a: &PwScriptEnvA, plugin_id: Str, domain: Str, name: Str, mode: i64, event: JsonT, set_key: Str, set_value: JsonT) {
+    script_a.hook_steps.push(PwHookStep {
+        plugin_id: plugin_id,
+        domain: domain,
+        name: name,
+        used: false,
+        is_err: false,
+        err: hs(""),
+        mode: mode,
+        event: event,
+        set_key: set_key,
+        set_value: set_value,
+    });
+}
+
+fn hook_err(script_a: &PwScriptEnvA, plugin_id: Str, domain: Str, name: Str, err: Str) {
+    script_a.hook_steps.push(PwHookStep {
+        plugin_id: plugin_id,
+        domain: domain,
+        name: name,
+        used: false,
+        is_err: true,
+        err: err,
+        mode: 1,
+        event: JsonT::JNull,
+        set_key: hs(""),
+        set_value: JsonT::JNull,
+    });
+}
+
+fn tool_ok(script_b: &PwScriptEnvB, plugin_id: Str, name: Str, result: JsonT) {
+    script_b.tool_steps.push(PwToolStep { plugin_id: plugin_id, name: name, used: false, is_err: false, err: hs(""), result: result });
+}
+
+fn tool_err(script_b: &PwScriptEnvB, plugin_id: Str, name: Str, err: Str) {
+    script_b.tool_steps.push(PwToolStep { plugin_id: plugin_id, name: name, used: false, is_err: true, err: err, result: JsonT::JNull });
+}
+
+fn artifact_ok(script_b: &PwScriptEnvB, plugin_id: Str, provider_id: Str, op: Str, result: JsonT) {
+    script_b.artifact_steps.push(PwArtifactStep { plugin_id: plugin_id, provider_id: provider_id, op: op, used: false, is_err: false, err: hs(""), result: result });
+}
+
+fn artifact_err(script_b: &PwScriptEnvB, plugin_id: Str, provider_id: Str, op: Str, err: Str) {
+    script_b.artifact_steps.push(PwArtifactStep { plugin_id: plugin_id, provider_id: provider_id, op: op, used: false, is_err: true, err: err, result: JsonT::JNull });
+}
+
+fn dispose_ok(script_b: &PwScriptEnvB, plugin_id: Str) {
+    script_b.dispose_steps.push(PwDisposeStep { plugin_id: plugin_id, used: false, ok: true, err: hs("") });
+}
+
+fn dispose_err(script_b: &PwScriptEnvB, plugin_id: Str, err: Str) {
+    script_b.dispose_steps.push(PwDisposeStep { plugin_id: plugin_id, used: false, ok: false, err: err });
+}
+
+fn def_add(script_c: &PwScriptEnvC, name: Str, description: Str, codemode: i64) {
+    script_c.builtin_defs.push(PwDefinition {
+        name: name,
+        id: name,
+        description: description,
+        has_codemode_description: false,
+        codemode_description: hs(""),
+        permission_action: name,
+        codemode: codemode,
+        has_namespace: false,
+        namespace: hs(""),
+        leaf_name: name,
+        idempotent: false,
+        pinned: false,
+        has_async: false,
+        async_val: false,
+        has_native: false,
+        native: Json::Null,
+        has_freeform: false,
+        freeform: PwFreeform { kind: -1, text: hs(""), has_field: false, field: hs("") },
+    });
+}
+
+fn outcome_completed(content: Vec<PwToolContent>, has_output: bool, output: Json) -> PwOutcome {
+    return PwOutcome {
+        kind: 0,
+        content: content,
+        has_metadata: false,
+        metadata: Vec::new(),
+        has_output: has_output,
+        output: output,
+        error: pw_msg_error(hs(""), hs("")),
+    };
+}
+
+fn outcome_completed_meta(content: Vec<PwToolContent>, metadata: Vec<JsonField>) -> PwOutcome {
+    return PwOutcome {
+        kind: 0,
+        content: content,
+        has_metadata: true,
+        metadata: metadata,
+        has_output: false,
+        output: Json::Null,
+        error: pw_msg_error(hs(""), hs("")),
+    };
+}
+
+fn outcome_failed(type_: Str, message: Str) -> PwOutcome {
+    return PwOutcome {
+        kind: 1,
+        content: Vec::new(),
+        has_metadata: false,
+        metadata: Vec::new(),
+        has_output: false,
+        output: Json::Null,
+        error: pw_msg_error(type_, message),
+    };
+}
+
+fn outcome_declined() -> PwOutcome {
+    return PwOutcome {
+        kind: 2,
+        content: Vec::new(),
+        has_metadata: false,
+        metadata: Vec::new(),
+        has_output: false,
+        output: Json::Null,
+        error: pw_msg_error(hs(""), hs("")),
+    };
+}
+
+fn builtin_add(script_c: &PwScriptEnvC, name: Str, outcome: PwOutcome) {
+    script_c.builtin_outcomes.push(PwBuiltinOutcome { name: name, used: false, outcome: outcome });
+}
+
+fn gen_blank(id: Str, revision: Str) -> PwGeneration {
+    return PwGeneration {
+        id: id,
+        revision: revision,
+        has_source: false,
+        source_kind: 0,
+        source_target: hs(""),
+        has_version: false,
+        source_version: hs(""),
+        source_outdated: false,
+        source_updating: false,
+        has_features: false,
+        f_server: false,
+        f_tui: false,
+        f_rpc: false,
+        f_gui: false,
+    };
+}
+
+fn resolve_add(script_c: &PwScriptEnvC, target: Str, kind: i64, generation: PwGeneration, error: Str) {
+    script_c.resolve_outcomes.push(PwResolveOutcome {
+        target: target,
+        used: false,
+        outcome: PwLoadOutcome { kind: kind, generation: generation, error: error },
+    });
+}
+
+fn gen_def_add(script_c: &PwScriptEnvC, id: Str, revision: Str, close_raises: bool) -> i64 {
+    let idx: i64 = len(script_c.gen_defs);
+    script_c.gen_defs.push(PwGenDef { id: id, revision: revision, close_raises: close_raises });
+    return idx;
+}
+
+fn gen_step_ok(script_c: &PwScriptEnvC, def_idx: i64, value: Str) {
+    script_c.gen_steps.push(PwGenLoadStep { def_idx: def_idx, used: false, is_err: false, err: hs(""), value: value });
+}
+
+fn gen_step_err(script_c: &PwScriptEnvC, def_idx: i64, err: Str) {
+    script_c.gen_steps.push(PwGenLoadStep { def_idx: def_idx, used: false, is_err: true, err: err, value: hs("") });
+}
+
+fn entry_add(entries: &Vec<PwEntry>, kind: i64, target: Str, options: JsonT) {
+    let fields: Vec<JsonTField> = Vec::new();
+    match options {
+        JsonT::JObject(f) => {
+            let i: i64 = 0;
+            while i < len(f) {
+                fields.push(f[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+    entries.push(PwEntry { kind: kind, target: target, options: fields });
+}
+
+fn item_add(items: &Vec<PwPlanItem>, target: Str, kind: i64) {
+    items.push(PwPlanItem { target: target, options: Vec::new(), kind: kind, has_name: false, name: hs("") });
+}
+
+fn item_add_opts(items: &Vec<PwPlanItem>, target: Str, kind: i64, options: JsonT) {
+    let fields: Vec<JsonTField> = Vec::new();
+    match options {
+        JsonT::JObject(f) => {
+            let i: i64 = 0;
+            while i < len(f) {
+                fields.push(f[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+    items.push(PwPlanItem { target: target, options: fields, kind: kind, has_name: false, name: hs("") });
+}
+
+fn plan_of(items: Vec<PwPlanItem>) -> PwPlan {
+    return PwPlan { items: items, diagnostics: Vec::new() };
+}
+
+fn call_of(id: Str, name: Str, input: Json, provider_executed: bool) -> PwCall {
+    return PwCall { id: id, name: name, input: input, provider_executed: provider_executed };
+}
+
+fn ctx_of(cwd: Str, session_id: Str, last_step: bool, ends_turn_tool: Str) -> PwContext {
+    return PwContext {
+        cwd: cwd,
+        session_id: session_id,
+        declined: false,
+        last_step: last_step,
+        has_ends_turn: ends_turn_tool.len > 0,
+        ends_turn_tool: ends_turn_tool,
+    };
+}
+
+fn text_content(text: Str) -> Vec<PwToolContent> {
+    let v: Vec<PwToolContent> = Vec::new();
+    v.push(PwToolContent { kind: 0, text: text, uri: hs(""), mime: hs(""), has_name: false, name: hs("") });
+    return v;
+}
+
+fn setup_fs(fs_env: &PwFsEnv) {
+    fs_dir(fs_env, hs("fs"));
+    fs_dir(fs_env, hs("fs/cfg1"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/alpha"));
+    fs_exec(fs_env, hs("fs/cfg1/plugin/alpha/server"), hs("alpha-server-v1"));
+    fs_exec(fs_env, hs("fs/cfg1/plugin/alpha/tui"), hs("alpha-tui"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/beta"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/beta/index.js"), hs("beta-js"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/gamma"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/gamma/server.ml"), hs("gamma-ml"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/gamma/index.js"), hs("gamma-js"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/delta"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/epsilon"));
+    fs_exec(fs_env, hs("fs/cfg1/plugin/epsilon/plugin"), hs("epsilon-plugin"));
+    fs_dir(fs_env, hs("fs/cfg1/plugin/zeta"));
+    fs_exec(fs_env, hs("fs/cfg1/plugin/zeta/index"), hs("zeta-index"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/legacy.ts"), hs("legacy-ts"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/tool.ml"), hs("tool-ml"));
+    fs_exec(fs_env, hs("fs/cfg1/plugin/runner"), hs("runner-bin"));
+    fs_file(fs_env, hs("fs/cfg1/plugin/notes.txt"), hs("notes"));
+    fs_dir(fs_env, hs("fs/cfg1/plugins"));
+    fs_dir(fs_env, hs("fs/cfg1/plugins/extra"));
+    fs_exec(fs_env, hs("fs/cfg1/plugins/extra/server"), hs("extra-server"));
+    fs_dir(fs_env, hs("fs/cfg2"));
+    fs_dir(fs_env, hs("fs/cfg2/plugin"));
+    fs_dir(fs_env, hs("fs/cfg2/plugin/mine"));
+    fs_exec(fs_env, hs("fs/cfg2/plugin/mine/server"), hs("mine-v1"));
+    fs_link(fs_env, hs("fs/cfg2/plugin/linkdir"), hs("fs/cfg1/plugin/alpha"));
+    fs_link(fs_env, hs("fs/cfg2/plugin/linkts"), hs("fs/cfg1/plugin/legacy.ts"));
+    fs_link(fs_env, hs("fs/cfg2/plugin/linkmissing"), hs("fs/nope"));
+    fs_link(fs_env, hs("fs/cfg2/plugin/linktxt"), hs("fs/cfg1/plugin/notes.txt"));
+    fs_add(fs_env, hs("fs/cfg2/plugin/fifo1"), 4, hs(""), hs(""));
+    fs_dir(fs_env, hs("fs/confdir"));
+    fs_dir(fs_env, hs("fs/confdir/mine"));
+    fs_exec(fs_env, hs("fs/confdir/mine/server"), hs("confmine"));
+    fs_dir(fs_env, hs("fs/shared"));
+    fs_exec(fs_env, hs("fs/shared/server"), hs("shared-v1"));
+    fs_dir(fs_env, hs("fs/pkgdir"));
+    fs_file(fs_env, hs("fs/pkgdir/main.js"), hs("pkg-main"));
+    fs_file(fs_env, hs("fs/single.ml"), hs("single-ml"));
+    fs_file(fs_env, hs("fs/single.js"), hs("single-js"));
+    fs_file(fs_env, hs("fs/plain.txt"), hs("plain"));
+    row_add(fs_env, hs("fs/cfg1/plugin/alpha"), hs("fs/cfg1/plugin/alpha/server"), hs("fs/cfg1/plugin/alpha/tui"), hs("alpha.rpc"), hs(""), hs(""));
+    row_add(fs_env, hs("fs/cfg1/plugin/beta"), hs("fs/cfg1/plugin/beta/index.js"), hs(""), hs(""), hs(""), hs(""));
+    row_add(fs_env, hs("fs/cfg1/plugin/gamma"), hs("fs/cfg1/plugin/gamma/index.js"), hs(""), hs(""), hs(""), hs(""));
+    row_add(fs_env, hs("fs/cfg1/plugin/delta"), hs(""), hs(""), hs(""), hs(""), hs(""));
+    row_add(fs_env, hs("fs/cfg1/plugin/epsilon"), hs(""), hs(""), hs(""), hs(""), hs(""));
+    row_add(fs_env, hs("fs/pkgdir"), hs("fs/pkgdir/main.js"), hs(""), hs("pkg.rpc"), hs("pkg.gui"), hs(""));
+    row_add(fs_env, hs("fs/cfg2/plugin/linkdir"), hs("fs/cfg2/plugin/linkdir/server"), hs(""), hs(""), hs(""), hs(""));
+}
+
+fn setup_defs(script_c: &PwScriptEnvC) {
+    def_add(script_c, hs("search"), hs("builtin search"), 0);
+    def_add(script_c, hs("question"), hs("builtin question"), 0);
+    def_add(script_c, hs("read"), hs("builtin read"), 2);
+}
+
+// ---- scenarios ----
+
+fn s01(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    p2(hs("S01 normalize "), pw_normalize_path(hs("a/./b/../c"), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs("/a//b///c/"), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs("../x/../../y"), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs(""), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs("a/b/../../.."), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs("./"), 0));
+    p2(hs("S01 normalize "), pw_normalize_path(hs("fs/cfg1/plugin/alpha/"), 0));
+    p3(hs("S01 local "), hs("fs/cfg1/plugin/alpha"), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/alpha")))));
+    p3(hs("S01 local "), hs("pkg-one"), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("pkg-one")))));
+    p3(hs("S01 local "), hs("./rel"), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("./rel")))));
+    p3(hs("S01 local "), hs("/abs"), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("/abs")))));
+    p3(hs("S01 local "), hs("fs/nope"), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/nope")))));
+    p3(hs("S01 local "), hs(".."), pw_cat(hs("="), bstr(pw_is_local_path(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("..")))));
+    p3(hs("S01 sel "), hs("*|anything"), pw_cat(hs("="), bstr(pw_selector_matches(hs("*"), hs("anything")))));
+    p3(hs("S01 sel "), hs("foo.*|foo.bar"), pw_cat(hs("="), bstr(pw_selector_matches(hs("foo.*"), hs("foo.bar")))));
+    p3(hs("S01 sel "), hs("foo.*|foobar"), pw_cat(hs("="), bstr(pw_selector_matches(hs("foo.*"), hs("foobar")))));
+    p3(hs("S01 sel "), hs("foo.*|foo."), pw_cat(hs("="), bstr(pw_selector_matches(hs("foo.*"), hs("foo.")))));
+    p3(hs("S01 sel "), hs("exact|exact"), pw_cat(hs("="), bstr(pw_selector_matches(hs("exact"), hs("exact")))));
+    p3(hs("S01 sel "), hs("exact|exact2"), pw_cat(hs("="), bstr(pw_selector_matches(hs("exact"), hs("exact2")))));
+    p3(hs("S01 sel "), hs(".*|x"), pw_cat(hs("="), bstr(pw_selector_matches(hs(".*"), hs("x")))));
+    p3(hs("S01 mayfail "), hs("tool/execute.before"), pw_cat(hs("="), bstr(pw_hook_may_fail(hs("tool"), hs("execute.before")))));
+    p3(hs("S01 mayfail "), hs("tool/execute.after"), pw_cat(hs("="), bstr(pw_hook_may_fail(hs("tool"), hs("execute.after")))));
+    p3(hs("S01 hookpoint "), hs("session/title"), pw_cat(hs("="), bstr(pw_is_hook_point(hs("session"), hs("title")))));
+    p3(hs("S01 hookpoint "), hs("session/nope"), pw_cat(hs("="), bstr(pw_is_hook_point(hs("session"), hs("nope")))));
+}
+
+fn s02(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(hs("fs/cfg1"));
+    dirs.push(hs("fs/cfg2"));
+    let entries: Vec<PwEntry> = Vec::new();
+    entry_add(&entries, 1, hs("./mine"), jp("{\"x\":1}"));
+    entry_add(&entries, 0, hs("../shared"), jp("{}"));
+    entry_add(&entries, 1, hs("pkg-one"), jp("{\"v\":\"2\"}"));
+    entry_add(&entries, 0, hs("-fs/cfg1/plugin/beta"), jp("{}"));
+    entry_add(&entries, 0, hs("-"), jp("{}"));
+    entry_add(&entries, 0, hs("-fs/cfg1/plugin/zeta"), jp("{}"));
+    entry_add(&entries, 0, hs("fs/cfg1/plugin/notes.txt"), jp("{}"));
+    entry_add(&entries, 1, hs("fs/cfg1/plugin/alpha"), jp("{\"mode\":\"fast\"}"));
+    entry_add(&entries, 0, hs("foo.*"), jp("{}"));
+    entry_add(&entries, 0, hs("opencode.bar"), jp("{}"));
+    entry_add(&entries, 0, hs("file://fs/cfg1/plugin/epsilon"), jp("{}"));
+    entry_add(&entries, 0, hs("-*"), jp("{}"));
+    entry_add(&entries, 1, hs("fs/cfg1/plugin/zeta"), jp("{\"z\":true}"));
+    let plan: PwPlan = PwPlan { items: Vec::new(), diagnostics: Vec::new() };
+    pw_plan_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &dirs, hs("fs/confdir"), &entries, &plan);
+    pline(parts1(hs("S02 plan1")));
+    print_plan(&plan);
+    let dirs2: Vec<Str> = Vec::new();
+    dirs2.push(hs("fs/cfg1"));
+    let entries2: Vec<PwEntry> = Vec::new();
+    let plan2: PwPlan = PwPlan { items: Vec::new(), diagnostics: Vec::new() };
+    pw_plan_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &dirs2, hs("fs/confdir"), &entries2, &plan2);
+    pline(parts1(hs("S02 plan2")));
+    print_plan(&plan2);
+    let entries3: Vec<PwEntry> = Vec::new();
+    entry_add(&entries3, 0, hs("fs/cfg2/plugin/mine"), jp("{}"));
+    entry_add(&entries3, 0, hs("-fs/cfg2/plugin/mine"), jp("{}"));
+    entry_add(&entries3, 1, hs("fs/cfg2/plugin/mine"), jp("{\"again\":1}"));
+    let plan3: PwPlan = PwPlan { items: Vec::new(), diagnostics: Vec::new() };
+    pw_plan_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &dirs2, hs("fs/confdir"), &entries3, &plan3);
+    pline(parts1(hs("S02 plan3")));
+    print_plan(&plan3);
+}
+
+fn s03_one(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, target: Str, kind: i64) {
+    let item: PwPlanItem = PwPlanItem { target: target, options: Vec::new(), kind: kind, has_name: false, name: hs("") };
+    let ep: PwResStr = pw_entrypoint_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &item);
+    let ep_str: Str = hs("");
+    if ep.ok { ep_str = pw_cat(hs("ok "), ep.value); } else { ep_str = pw_cat(hs("err "), ep.err); };
+    let feat: PwFeatures = pw_features_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &item);
+    let src: PwSource = pw_source_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &item);
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("S03 "));
+    v.push(target);
+    v.push(hs(" ep="));
+    v.push(ep_str);
+    v.push(hs(" feat="));
+    v.push(feat_str(&feat));
+    v.push(hs(" src="));
+    v.push(source_str(&src));
+    v.push(hs(" rev="));
+    v.push(pw_revision(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &item));
+    pline(v);
+}
+
+fn s03(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/alpha"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/beta"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/gamma"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/delta"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/epsilon"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/zeta"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/legacy.ts"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/tool.ml"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/runner"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg1/plugin/notes.txt"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("pkg-one"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/nope"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/pkgdir"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/cfg2/plugin/linkdir"), 0);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/single.ml"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/single.js"), 1);
+    s03_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, hs("fs/plain.txt"), 1);
+    let pkg_item: PwPlanItem = PwPlanItem { target: hs("pkg-one"), options: Vec::new(), kind: 1, has_name: false, name: hs("") };
+    let inst: PwPlanItem = pw_installed(&pkg_item, hs("fs/pkgdir"), hs("pkg-one"));
+    p2(hs("S03 installed "), item_str(&inst));
+    let ep: PwResStr = pw_entrypoint_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &inst);
+    if ep.ok { p2(hs("S03 installed ep=ok "), ep.value); } else { p2(hs("S03 installed ep=err "), ep.err); };
+    let feat: PwFeatures = pw_features_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &inst);
+    p2(hs("S03 installed feat="), feat_str(&feat));
+}
+
+fn alpha_result() -> JsonT {
+    return jp("{\"id\":\"alpha\",\"hooks\":[{\"domain\":\"tool\",\"name\":\"execute.before\"},{\"domain\":\"tool\",\"name\":\"execute.after\"},{\"domain\":\"session\",\"name\":\"title\"},{\"domain\":\"bogus\",\"name\":\"nope\"}],\"tools\":[{\"name\":\"greet\",\"description\":\"Greet someone\",\"input\":{\"type\":\"object\",\"properties\":{\"who\":{\"type\":\"string\"}}},\"async\":true},{\"name\":\"echo\",\"description\":\"Echo native\",\"native\":{\"kind\":\"native\",\"x\":1}},{\"name\":\"search\",\"description\":\"plugin search\"},{\"name\":\"writer\",\"description\":\"Freeform writer\",\"freeform\":{\"type\":\"lark\",\"grammar\":\"start: WORD\",\"field\":\"text\"}},{\"name\":\"badtool\",\"input\":null,\"native\":\"x\",\"freeform\":{\"type\":\"bogus\"}},{\"description\":\"nameless\"}],\"rpcs\":[\"alpha.rpc\",42,\"alpha.other\"],\"commands\":[{\"name\":\"alpha-cmd\",\"description\":\"Alpha command\"},{\"name\":\"bare-cmd\"},{\"description\":\"no name\"}],\"transforms\":{\"agent\":{\"agents\":[{\"id\":\"build\",\"mode\":\"primary\"},{\"id\":\"custom\",\"mode\":\"subagent\"}],\"default\":\"custom\"},\"provider\":{\"providers\":[{\"provider\":{\"id\":\"p1\"},\"models\":[{\"id\":\"pm1\"}]}]}},\"artifactProviders\":[{\"id\":\"alpha-art\",\"name\":\"Alpha Art\",\"capabilities\":[\"publish\"],\"audiences\":[\"public\"],\"defaultAudience\":\"public\",\"prompt\":\"Publish alpha\",\"hasRead\":true},{\"id\":\"alpha-art2\",\"name\":\"Second\"}],\"artifactDefault\":\"alpha-art\",\"vcsProviders\":[{\"id\":\"alpha-vcs\",\"name\":\"Alpha VCS\"}],\"vcsDefault\":\"alpha-vcs\",\"worktreeProviders\":[{\"id\":\"alpha-wt\"}]}");
+}
+
+fn s04(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 101);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), alpha_result());
+    spawn_err(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), hs("epsilon spawn boom"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/runner"), 108);
+    load_err(script_a, hs("fs/cfg1/plugin/runner"), hs("runner load boom"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 103);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta\"}"));
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    let seed_json_s04: JsonT = jp("{\"agent\":{\"agents\":[{\"id\":\"build\",\"mode\":\"primary\"},{\"id\":\"plan\",\"mode\":\"primary\"}],\"default\":\"plan\"},\"command\":[{\"name\":\"seedcmd\"}],\"provider\":[{\"provider\":{\"id\":\"seedprov\"},\"models\":[{\"id\":\"m1\"}]}]}");
+    pw_registry_init(seed, snaps, pub_, &seed_json_s04);
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add_opts(&items, hs("fs/cfg1/plugin/alpha"), 0, jp("{\"mode\":\"fast\"}"));
+    item_add(&items, hs("fs/cfg1/plugin/beta"), 0);
+    item_add(&items, hs("fs/cfg1/plugin/gamma"), 0);
+    item_add(&items, hs("fs/cfg1/plugin/delta"), 0);
+    item_add(&items, hs("fs/cfg1/plugin/epsilon"), 1);
+    item_add(&items, hs("fs/cfg1/plugin/runner"), 0);
+    item_add(&items, hs("pkg-one"), 1);
+    item_add(&items, hs("fs/cfg1/plugin/zeta"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, true, 5000, jp("{\"directory\":\"fs/cfg1\"}"), jp("{}"), &plan, wiring);
+    pline(parts1(hs("S04 load")));
+    print_wiring(fs_env, wiring, mark);
+    print_events(pub_);
+    p2(hs("S04 seedjson "), jstr(pw_registry_seed_json(seed, snaps, 0)));
+    let active: Vec<i64> = pw_active_indices(wiring, 0);
+    p2(hs("S04 active="), istr(len(active)));
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 203);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta2\"}"));
+    let items2: Vec<PwPlanItem> = Vec::new();
+    item_add(&items2, hs("fs/cfg1/plugin/zeta"), 1);
+    let plan2: PwPlan = plan_of(items2);
+    let mark2: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{\"directory\":\"fs/cfg2\"}"), jp("{\"given\":true}"), &plan2, wiring);
+    pline(parts1(hs("S04 load2")));
+    print_wiring(fs_env, wiring, mark2);
+    print_events(pub_);
+}
+
+fn s05(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), 102);
+    load_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), jp("{\"id\":\"epsilon\",\"hooks\":[{\"domain\":\"tool\",\"name\":\"execute.before\",\"providerID\":\"prov1\"},{\"domain\":\"tool\",\"name\":\"execute.after\"},{\"domain\":\"session\",\"name\":\"title\"}]}"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/cfg1/plugin/epsilon"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    p2(hs("S05 has_hook_point before="), bstr(pw_has_hook_point(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("tool"), hs("execute.before"))));
+    p2(hs("S05 has_hook_point title="), bstr(pw_has_hook_point(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("session"), hs("title"))));
+    p2(hs("S05 has_hook_point fork="), bstr(pw_has_hook_point(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("session"), hs("fork"))));
+    hook_ok(script_a, hs("epsilon"), hs("tool"), hs("execute.before"), 2, JsonT::JNull, hs("input"), jp("{\"mutated\":1}"));
+    let m1: i64 = log_mark(fs_env);
+    let r1: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, true, hs("prov1"), hs("tool"), hs("execute.before"), jp("{\"input\":{\"a\":1}}"));
+    print_log(fs_env, m1);
+    if r1.ok { p2(hs("S05 trig1 ok "), jstr(r1.value)); } else { p2(hs("S05 trig1 err "), r1.err); };
+    let m2: i64 = log_mark(fs_env);
+    let r2: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, true, hs("other"), hs("tool"), hs("execute.before"), jp("{\"input\":{\"a\":2}}"));
+    print_log(fs_env, m2);
+    if r2.ok { p2(hs("S05 trig2 ok "), jstr(r2.value)); } else { p2(hs("S05 trig2 err "), r2.err); };
+    hook_err(script_a, hs("epsilon"), hs("tool"), hs("execute.after"), hs("after boom"));
+    let m3: i64 = log_mark(fs_env);
+    let r3: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, true, 250, false, hs(""), hs("tool"), hs("execute.after"), jp("{\"output\":\"x\"}"));
+    print_log(fs_env, m3);
+    if r3.ok { p2(hs("S05 trig3 ok "), jstr(r3.value)); } else { p2(hs("S05 trig3 err "), r3.err); };
+    hook_err(script_a, hs("epsilon"), hs("tool"), hs("execute.before"), hs("before boom"));
+    let m4: i64 = log_mark(fs_env);
+    let r4: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, true, hs("prov1"), hs("tool"), hs("execute.before"), jp("{\"input\":{}}"));
+    print_log(fs_env, m4);
+    if r4.ok { p2(hs("S05 trig4 ok "), jstr(r4.value)); } else { p2(hs("S05 trig4 err "), r4.err); };
+    hook_ok(script_a, hs("epsilon"), hs("session"), hs("title"), 0, jp("{\"title\":\"New\"}"), hs(""), JsonT::JNull);
+    let m5: i64 = log_mark(fs_env);
+    let r5: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, false, hs(""), hs("session"), hs("title"), jp("{\"title\":\"Old\"}"));
+    print_log(fs_env, m5);
+    if r5.ok { p2(hs("S05 trig5 ok "), jstr(r5.value)); } else { p2(hs("S05 trig5 err "), r5.err); };
+    wiring.plugins[0].host_idx = -1;
+    let m6: i64 = log_mark(fs_env);
+    let r6: PwResJson = pw_trigger(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, false, hs(""), hs("session"), hs("title"), jp("{\"title\":\"Old\"}"));
+    print_log(fs_env, m6);
+    if r6.ok { p2(hs("S05 trig6 ok "), jstr(r6.value)); } else { p2(hs("S05 trig6 err "), r6.err); };
+    p2(hs("S05 has_hook_point title after host-1="), bstr(pw_has_hook_point(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("session"), hs("title"))));
+}
+
+fn s06(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 301);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), alpha_result());
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/cfg1/plugin/alpha"), 0);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    let tools: Vec<PwPluginTool> = Vec::new();
+    pw_plugin_tools_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &tools);
+    let i: i64 = 0;
+    while i < len(tools) {
+        let v: Vec<Str> = Vec::new();
+        v.push(hs("S06 tool plugin="));
+        v.push(tools[i].plugin_id);
+        v.push(hs(" name="));
+        v.push(tool_env.tool_store[tools[i].loaded_idx].tools[tools[i].tool_idx].name);
+        v.push(hs(" pid="));
+        v.push(istr(store_a.hosts[tools[i].host_idx].pid));
+        pline(v);
+        i = i + 1;
+    }
+    let defs: Vec<PwDefinition> = Vec::new();
+    pw_definitions_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &defs);
+    print_defs(&defs);
+    let found: PwPluginTool = PwPluginTool { plugin_id: hs(""), loaded_idx: -1, tool_idx: -1, host_idx: -1 };
+    p2(hs("S06 find greet="), bstr(pw_find_plugin_tool(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("greet"), &found)));
+    p2(hs("S06 find search="), bstr(pw_find_plugin_tool(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("search"), &found)));
+    p2(hs("S06 find missing="), bstr(pw_find_plugin_tool(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("missing"), &found)));
+}
+
+fn extra_result() -> JsonT {
+    return jp("{\"id\":\"extra\",\"hooks\":[{\"domain\":\"tool\",\"name\":\"execute.before\"},{\"domain\":\"tool\",\"name\":\"execute.after\"}],\"tools\":[{\"name\":\"greet\",\"description\":\"Greet\"},{\"name\":\"echo\",\"description\":\"Echo\"}]}");
+}
+
+fn load_extra(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals, pid: i64) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugins/extra/server"), pid);
+    load_ok(script_a, hs("fs/cfg1/plugins/extra/server"), extra_result());
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/cfg1/plugins/extra"), 0);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+}
+
+fn exec_one(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, wiring: &PwWiring, ctx: &PwContext, call: PwCall, label: Str) {
+    let list: PwSettledList = PwSettledList { cores: Vec::new(), outcomes: Vec::new(), states: Vec::new() };
+    let idx: i64 = pw_push_settled_blank(&list);
+    let mark: i64 = log_mark(fs_env);
+    pw_execute_call(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, true, 750, ctx, call, &list, idx);
+    print_log(fs_env, mark);
+    p2(label, settled_str(&list, idx));
+}
+
+fn s07(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    load_extra(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals, 104);
+    let ctx: PwContext = ctx_of(hs("fs/cfg1"), hs("sess1"), false, hs(""));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("{\"output\":{\"msg\":\"hi\"}}"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c1"), hs("greet"), msg_of("{\"who\":\"amy\"}"), false), hs("S07.1 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("\"plain text\""));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c2"), hs("greet"), msg_of("{}"), false), hs("S07.2 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("{\"content\":[{\"type\":\"text\",\"text\":\"t1\"},{\"type\":\"file\",\"uri\":\"file:///x\",\"mime\":\"text/plain\",\"name\":\"x\"},{\"type\":\"bogus\"},{\"type\":\"file\",\"uri\":\"file:///y\"}]}"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c3"), hs("greet"), msg_of("{}"), false), hs("S07.3 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_err(script_b, hs("extra"), hs("greet"), hs("tool boom"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c4"), hs("greet"), msg_of("{}"), false), hs("S07.4 "));
+    hook_err(script_a, hs("extra"), hs("tool"), hs("execute.before"), hs("before boom"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c5"), hs("greet"), msg_of("{}"), false), hs("S07.5 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 2, JsonT::JNull, hs("input"), jp("{\"who\":\"bob\"}"));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("{\"content\":\"done\"}"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c6"), hs("greet"), msg_of("{\"who\":\"amy\"}"), false), hs("S07.6 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c7"), hs("greet"), msg_of("{}"), true), hs("S07.7 "));
+    let ctx_last: PwContext = ctx_of(hs("fs/cfg1"), hs("sess1"), true, hs(""));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx_last, call_of(hs("c8"), hs("greet"), msg_of("{}"), false), hs("S07.8 "));
+    let ctx_ends: PwContext = ctx_of(hs("fs/cfg1"), hs("sess1"), true, hs("greet"));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("{\"output\":42}"));
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx_ends, call_of(hs("c9"), hs("greet"), msg_of("{}"), false), hs("S07.9 "));
+    let meta: Vec<JsonField> = Vec::new();
+    meta.push(JsonField { key: hs("hits"), value: Json::Int(3) });
+    builtin_add(script_c, hs("search"), outcome_completed_meta(text_content(hs("found it")), meta));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c10"), hs("search"), msg_of("{\"q\":\"x\"}"), false), hs("S07.10 "));
+    builtin_add(script_c, hs("question"), outcome_declined());
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c11"), hs("question"), msg_of("{\"q\":\"why\"}"), false), hs("S07.11 "));
+    builtin_add(script_c, hs("read"), outcome_failed(hs("io.error"), hs("no such file")));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c12"), hs("read"), msg_of("{\"path\":\"x\"}"), false), hs("S07.12 "));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c13"), hs("nope"), msg_of("{}"), false), hs("S07.13 "));
+    wiring.plugins[0].host_idx = -1;
+    exec_one(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, call_of(hs("c14"), hs("greet"), msg_of("{}"), false), hs("S07.14 "));
+}
+
+fn s08_calls_a(calls: &Vec<PwCall>) {
+    calls.push(call_of(hs("d1"), hs("search"), msg_of("{}"), false));
+    calls.push(call_of(hs("d2"), hs("question"), msg_of("{}"), false));
+}
+
+fn s08_calls_b(calls: &Vec<PwCall>) {
+    calls.push(call_of(hs("d3"), hs("greet"), msg_of("{}"), false));
+    calls.push(call_of(hs("d4"), hs("read"), msg_of("{}"), false));
+}
+
+fn s08_run(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, wiring: &PwWiring, ctx: &PwContext, calls: &Vec<PwCall>) {
+    let list: PwSettledList = PwSettledList { cores: Vec::new(), outcomes: Vec::new(), states: Vec::new() };
+    let mark: i64 = log_mark(fs_env);
+    pw_execute_calls(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, false, 0, ctx, calls, &list);
+    print_log(fs_env, mark);
+    print_settled(&list);
+}
+
+fn s08(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    load_extra(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals, 204);
+    let ctx: PwContext = ctx_of(hs("fs/cfg1"), hs("sess2"), false, hs(""));
+    builtin_add(script_c, hs("search"), outcome_completed(text_content(hs("s1")), false, Json::Null));
+    builtin_add(script_c, hs("question"), outcome_declined());
+    builtin_add(script_c, hs("read"), outcome_completed(text_content(hs("r1")), false, Json::Null));
+    let hi: i64 = 0;
+    while hi < 4 {
+        hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+        hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+        hi = hi + 1;
+    }
+    tool_ok(script_b, hs("extra"), hs("greet"), jp("{\"output\":\"g1\"}"));
+    let calls: Vec<PwCall> = Vec::new();
+    s08_calls_a(&calls);
+    s08_calls_b(&calls);
+    s08_run(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, &calls);
+    let calls2: Vec<PwCall> = Vec::new();
+    calls2.push(call_of(hs("e1"), hs("search"), msg_of("{}"), false));
+    builtin_add(script_c, hs("search"), outcome_completed(text_content(hs("s2")), false, Json::Null));
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    s08_run(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &ctx, &calls2);
+}
+
+fn s09(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    load_extra(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals, 304);
+    let hooks: PwCodemodeHooks = pw_codemode_hooks(0);
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("S09 hooks before="));
+    v.push(bstr(hooks.has_before));
+    v.push(hs(" after="));
+    v.push(bstr(hooks.has_after));
+    v.push(hs(" ext_before="));
+    v.push(bstr(hooks.has_ext_before));
+    v.push(hs(" ext_after="));
+    v.push(bstr(hooks.has_ext_after));
+    pline(v);
+    let inv: PwInvocation = PwInvocation { name: hs("greet"), input: msg_of("{\"who\":\"amy\"}"), key: hs("k1") };
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.before"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    let m1: i64 = log_mark(fs_env);
+    let r1: PwResUnit = pw_codemode_tool_before(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("sess3"), &inv);
+    print_log(fs_env, m1);
+    if r1.ok { pline(parts1(hs("S09 before1 ok"))); } else { p2(hs("S09 before1 err "), r1.err); };
+    hook_err(script_a, hs("extra"), hs("tool"), hs("execute.before"), hs("cm boom"));
+    let m2: i64 = log_mark(fs_env);
+    let r2: PwResUnit = pw_codemode_tool_before(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("sess3"), &inv);
+    print_log(fs_env, m2);
+    if r2.ok { pline(parts1(hs("S09 before2 ok"))); } else { p2(hs("S09 before2 err "), r2.err); };
+    let diag: PwDiagnostic = PwDiagnostic { kind: hs(""), message: hs(""), has_line: false, line: 0, has_column: false, column: 0, suggestions: Vec::new() };
+    let res_ok: PwCodemodeResult = PwCodemodeResult { kind: 0, value: msg_of("{\"v\":7}"), diagnostic: diag };
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    let m3: i64 = log_mark(fs_env);
+    pw_codemode_tool_after(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("sess3"), &inv, &res_ok);
+    print_log(fs_env, m3);
+    let diag2: PwDiagnostic = PwDiagnostic { kind: hs("error"), message: hs("bad input"), has_line: true, line: 3, has_column: true, column: 9, suggestions: Vec::new() };
+    let res_fail: PwCodemodeResult = PwCodemodeResult { kind: 1, value: Json::Null, diagnostic: diag2 };
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    let m4: i64 = log_mark(fs_env);
+    pw_codemode_tool_after(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("sess3"), &inv, &res_fail);
+    print_log(fs_env, m4);
+    let diag3: PwDiagnostic = PwDiagnostic { kind: hs("error"), message: hs(""), has_line: false, line: 0, has_column: false, column: 0, suggestions: Vec::new() };
+    let res_int: PwCodemodeResult = PwCodemodeResult { kind: 2, value: Json::Null, diagnostic: diag3 };
+    hook_ok(script_a, hs("extra"), hs("tool"), hs("execute.after"), 1, JsonT::JNull, hs(""), JsonT::JNull);
+    let m5: i64 = log_mark(fs_env);
+    pw_codemode_tool_after(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("sess3"), &inv, &res_int);
+    print_log(fs_env, m5);
+}
+
+fn png_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(137 as u8);
+    v.push(80 as u8);
+    v.push(78 as u8);
+    v.push(71 as u8);
+    v.push(13 as u8);
+    v.push(10 as u8);
+    v.push(26 as u8);
+    v.push(10 as u8);
+    v.push(1 as u8);
+    v.push(2 as u8);
+    return str_from_vec(v);
+}
+
+fn bin_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(0 as u8);
+    v.push(1 as u8);
+    v.push(2 as u8);
+    return str_from_vec(v);
+}
+
+fn s10(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/confdir/mine/server"), 106);
+    load_ok(script_a, hs("fs/confdir/mine/server"), jp("{\"id\":\"confmine\",\"artifactProviders\":[{\"id\":\"art1\",\"name\":\"Art One\",\"capabilities\":[\"publish\",\"read\"],\"audiences\":[\"public\",\"team\"],\"defaultAudience\":\"team\",\"prompt\":\"Publish it\",\"hasRead\":true},{\"id\":\"art2\",\"name\":\"Art Two\"}],\"artifactDefault\":\"art2\"}"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/confdir/mine"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    let providers: Vec<PwArtifactProvider> = Vec::new();
+    pw_wiring_artifact_providers(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &providers);
+    let i: i64 = 0;
+    while i < len(providers) {
+        let info: PwArtifactInfo = store_a.provider_store[providers[i].loaded_idx].artifact_providers[providers[i].info_idx];
+        let v: Vec<Str> = Vec::new();
+        v.push(hs("S10 provider plugin="));
+        v.push(providers[i].plugin_id);
+        v.push(hs(" id="));
+        v.push(info.artifact_id);
+        v.push(hs(" name="));
+        v.push(info.artifact_name);
+        v.push(hs(" read="));
+        v.push(bstr(info.has_read));
+        v.push(hs(" caps="));
+        v.push(pw_join_strs(&info.capabilities, hs(",")));
+        v.push(hs(" aud="));
+        v.push(pw_join_strs(&info.audiences, hs(",")));
+        v.push(hs(" defaud="));
+        v.push(info.default_audience);
+        v.push(hs(" prompt="));
+        v.push(info.prompt);
+        pline(v);
+        i = i + 1;
+    }
+    let dflt: PwOptStr = pw_artifact_default(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring);
+    p2(hs("S10 default="), opt_str(dflt.has, dflt.value));
+    let target: PwTarget = PwTarget { id: hs("t1"), title: hs("Title One"), has_receipt: true, receipt: jp("{\"r\":9}") };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("destination"), jp("{\"destination\":\"dest-1\"}"));
+    let m1: i64 = log_mark(fs_env);
+    let d1: PwResStr = pw_artifact_destination(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], &target);
+    print_log(fs_env, m1);
+    if d1.ok { p2(hs("S10 dest1 ok "), d1.value); } else { p2(hs("S10 dest1 err "), d1.err); };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("destination"), jp("{}"));
+    let m2: i64 = log_mark(fs_env);
+    let d2: PwResStr = pw_artifact_destination(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], &target);
+    print_log(fs_env, m2);
+    if d2.ok { p2(hs("S10 dest2 ok "), d2.value); } else { p2(hs("S10 dest2 err "), d2.err); };
+    artifact_err(script_b, hs("confmine"), hs("art1"), hs("destination"), hs("dest boom"));
+    let m3: i64 = log_mark(fs_env);
+    let d3: PwResStr = pw_artifact_destination(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], &target);
+    print_log(fs_env, m3);
+    if d3.ok { p2(hs("S10 dest3 ok "), d3.value); } else { p2(hs("S10 dest3 err "), d3.err); };
+    let assets: Vec<PwAsset> = Vec::new();
+    assets.push(PwAsset { path: hs("a.txt"), bytes: hs("hi") });
+    assets.push(PwAsset { path: hs("img.png"), bytes: png_bytes() });
+    assets.push(PwAsset { path: hs("data.bin"), bytes: bin_bytes() });
+    let server_files: Vec<PwAsset> = Vec::new();
+    server_files.push(PwAsset { path: hs("srv.txt"), bytes: hs("server-bytes") });
+    let input: PwPublishInput = PwPublishInput {
+        id: hs("t1"),
+        title: hs("Title One"),
+        entry: hs("index.html"),
+        visibility: hs("public"),
+        destination: hs("dest-1"),
+        manifest: jp("{\"m\":1}"),
+        assets: assets,
+        server_files: server_files,
+        has_receipt: true,
+        receipt: jp("{\"r\":9}"),
+        has_session: true,
+        session_id: hs("sess1"),
+    };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("create"), jp("{\"url\":\"https://x/1\",\"receipt\":{\"r\":10}}"));
+    let m4: i64 = log_mark(fs_env);
+    let c1: PwResPublished = pw_artifact_create(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], &input);
+    print_log(fs_env, m4);
+    if c1.ok { p3(hs("S10 create ok url="), opt_str(c1.published.has_url, c1.published.url), pw_cat(hs(" receipt="), if c1.published.has_receipt { jstr(c1.published.receipt) } else { hs("-") })); } else { p2(hs("S10 create err "), c1.err); };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("update"), jp("{}"));
+    let m5: i64 = log_mark(fs_env);
+    let u1: PwResPublished = pw_artifact_update(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], hs("t1"), &input);
+    print_log(fs_env, m5);
+    if u1.ok { p3(hs("S10 update ok url="), opt_str(u1.published.has_url, u1.published.url), pw_cat(hs(" receipt="), if u1.published.has_receipt { jstr(u1.published.receipt) } else { hs("-") })); } else { p2(hs("S10 update err "), u1.err); };
+    artifact_err(script_b, hs("confmine"), hs("art1"), hs("create"), hs("create boom"));
+    let m6: i64 = log_mark(fs_env);
+    let c2: PwResPublished = pw_artifact_create(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], &input);
+    print_log(fs_env, m6);
+    if c2.ok { pline(parts1(hs("S10 create2 ok"))); } else { p2(hs("S10 create2 err "), c2.err); };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("read"), jp("{\"files\":{\"a.txt\":\"aGk=\",\"b.bin\":\"!!!\",\"c\":42,\"d.txt\":\"\"}}"));
+    let m7: i64 = log_mark(fs_env);
+    let r1: PwResFiles = pw_artifact_read(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], hs("t1"), true, jp("{\"r\":10}"));
+    print_log(fs_env, m7);
+    if r1.ok {
+        let j: i64 = 0;
+        while j < len(r1.files) {
+            p3(hs("S10 file "), r1.files[j].path, pw_cat(hs("="), r1.files[j].bytes));
+            j = j + 1;
+        }
+    } else { p2(hs("S10 read err "), r1.err); };
+    let m8: i64 = log_mark(fs_env);
+    let r2: PwResFiles = pw_artifact_read(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[1], hs("t1"), false, JsonT::JNull);
+    print_log(fs_env, m8);
+    if r2.ok { pline(parts1(hs("S10 read2 ok"))); } else { p2(hs("S10 read2 err "), r2.err); };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("read"), jp("{\"nofiles\":true}"));
+    let m9: i64 = log_mark(fs_env);
+    let r3: PwResFiles = pw_artifact_read(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], hs("t1"), false, JsonT::JNull);
+    print_log(fs_env, m9);
+    if r3.ok { p2(hs("S10 read3 ok files="), istr(len(r3.files))); } else { p2(hs("S10 read3 err "), r3.err); };
+    artifact_ok(script_b, hs("confmine"), hs("art1"), hs("delete"), jp("{}"));
+    let m10: i64 = log_mark(fs_env);
+    let del1: PwResUnit = pw_artifact_delete(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], hs("t1"), true, jp("{\"r\":10}"));
+    print_log(fs_env, m10);
+    if del1.ok { pline(parts1(hs("S10 delete ok"))); } else { p2(hs("S10 delete err "), del1.err); };
+    artifact_err(script_b, hs("confmine"), hs("art1"), hs("delete"), hs("delete boom"));
+    let m11: i64 = log_mark(fs_env);
+    let del2: PwResUnit = pw_artifact_delete(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[0], hs("t1"), false, JsonT::JNull);
+    print_log(fs_env, m11);
+    if del2.ok { pline(parts1(hs("S10 delete2 ok"))); } else { p2(hs("S10 delete2 err "), del2.err); };
+}
+
+fn print_providers(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, wiring: &PwWiring, globals: &PwGlobals, label: Str) {
+    let providers: Vec<PwArtifactProvider> = Vec::new();
+    pw_wiring_artifact_providers(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, &providers);
+    let out: Str = pw_cat(label, hs(" providers=["));
+    let i: i64 = 0;
+    while i < len(providers) {
+        if i > 0 { out = pw_cat(out, hs(",")); };
+        out = pw_cat(out, pw_provider_artifact_id(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &providers[i]));
+        i = i + 1;
+    }
+    out = pw_cat(out, hs("]"));
+    let dflt: PwOptStr = pw_artifact_default(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring);
+    out = pw_cat3(out, hs(" default="), opt_str(dflt.has, dflt.value));
+    out = pw_cat3(out, hs(" listener="), istr(globals.listener_calls));
+    out = pw_cat3(out, hs(" pending="), istr(len(globals.pending)));
+    pline(parts1(out));
+}
+
+fn s11(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    pw_on_artifact_reload(globals, 0);
+    spawn_ok(script_a, hs("fs/shared/server"), 107);
+    load_ok(script_a, hs("fs/shared/server"), jp("{\"id\":\"shared\",\"artifactProviders\":[{\"id\":\"sart\"}],\"vcsProviders\":[{\"id\":\"vcs1\"}]}"));
+    load_reverse(script_a, hs("artifact.reload"), jp("{\"pluginID\":\"shared\",\"artifactProviders\":[{\"id\":\"sart2\"}],\"artifactDefault\":\"sart2\"}"));
+    load_reverse(script_a, hs("vcs.reload"), jp("{\"pluginID\":\"shared\",\"vcsProviders\":[{\"id\":\"vcs2\"}]}"));
+    load_reverse(script_a, hs("bogus.method"), jp("{\"pluginID\":\"shared\"}"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/shared"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    print_providers(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, globals, hs("S11 after-load"));
+    let m1: i64 = log_mark(fs_env);
+    let r1: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("artifact.reload"), jp("{\"pluginID\":\"shared\",\"artifactProviders\":[{\"id\":\"sart3\"}]}"));
+    print_log(fs_env, m1);
+    if r1.ok { p2(hs("S11 rev1 ok "), jstr(r1.value)); } else { p2(hs("S11 rev1 err "), r1.err); };
+    print_providers(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, globals, hs("S11 after-rev1"));
+    let m2: i64 = log_mark(fs_env);
+    let r2: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("vcs.reload"), jp("{\"pluginID\":\"shared\",\"vcsProviders\":[{\"id\":\"vcs3\"}],\"vcsDefault\":\"vcs3\"}"));
+    print_log(fs_env, m2);
+    if r2.ok { p2(hs("S11 rev2 ok "), jstr(r2.value)); } else { p2(hs("S11 rev2 err "), r2.err); };
+    let loaded_idx: i64 = wiring.plugins[0].loaded_idx;
+    p3(hs("S11 vcs default="), opt_str(store_a.provider_store[loaded_idx].has_vcs_default, store_a.provider_store[loaded_idx].vcs_default), pw_cat(hs(" vcs=[") , pw_cat(store_a.provider_store[loaded_idx].vcs_providers[0].provider_id, hs("]"))));
+    let m3: i64 = log_mark(fs_env);
+    let r3: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("vcs.reload"), jp("{\"pluginID\":\"shared\"}"));
+    print_log(fs_env, m3);
+    if r3.ok { p2(hs("S11 rev3 ok "), jstr(r3.value)); } else { p2(hs("S11 rev3 err "), r3.err); };
+    p2(hs("S11 vcs still="), store_a.provider_store[loaded_idx].vcs_providers[0].provider_id);
+    let m4: i64 = log_mark(fs_env);
+    let r4: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("worktree.reload"), jp("{\"pluginID\":\"shared\",\"worktreeProviders\":[{\"id\":\"wt1\"}],\"worktreeDefault\":\"wt1\"}"));
+    print_log(fs_env, m4);
+    if r4.ok { p2(hs("S11 rev4 ok "), jstr(r4.value)); } else { p2(hs("S11 rev4 err "), r4.err); };
+    p2(hs("S11 wt default="), opt_str(store_a.provider_store[loaded_idx].has_worktree_default, store_a.provider_store[loaded_idx].worktree_default));
+    let m5: i64 = log_mark(fs_env);
+    let r5: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("unknown.method"), jp("{\"pluginID\":\"shared\"}"));
+    print_log(fs_env, m5);
+    if r5.ok { p2(hs("S11 rev5 ok "), jstr(r5.value)); } else { p2(hs("S11 rev5 err "), r5.err); };
+    let m6: i64 = log_mark(fs_env);
+    let r6: PwResJson = pw_on_reverse(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, hs("artifact.reload"), jp("{\"pluginID\":\"ghost\",\"artifactProviders\":[{\"id\":\"gart\"}]}"));
+    print_log(fs_env, m6);
+    if r6.ok { p2(hs("S11 rev6 ok "), jstr(r6.value)); } else { p2(hs("S11 rev6 err "), r6.err); };
+    print_providers(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, globals, hs("S11 final"));
+}
+
+fn s12(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 401);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), jp("{\"id\":\"alpha\"}"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 402);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta\"}"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/cfg1/plugin/alpha"), 0);
+    item_add(&items, hs("fs/cfg1/plugin/zeta"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    pw_retain(wiring, 0);
+    p2(hs("S12 retained="), bstr(wiring.retained));
+    let m1: i64 = log_mark(fs_env);
+    pw_shutdown(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring);
+    print_log(fs_env, m1);
+    pline(parts1(hs("S12 shutdown-retained done")));
+    let m2: i64 = log_mark(fs_env);
+    pw_dispose_wiring(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring);
+    print_log(fs_env, m2);
+    p2(hs("S12 retained after dispose="), bstr(wiring.retained));
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 501);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), jp("{\"id\":\"alpha\"}"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 501);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta\"}"));
+    let mark3: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark3);
+    let m4: i64 = log_mark(fs_env);
+    pw_shutdown(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring);
+    print_log(fs_env, m4);
+    pline(parts1(hs("S12 shutdown-dedup done")));
+}
+
+fn op_add(ops: &Vec<PwOperation>, kind: i64, target: Str) {
+    ops.push(PwOperation { kind: kind, target: target, options: Vec::new() });
+}
+
+fn s13(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    let pre: Vec<PwGeneration> = Vec::new();
+    pre.push(gen_blank(hs("a1"), hs("r1")));
+    pre.push(gen_blank(hs("b1"), hs("r1")));
+    pre.push(gen_blank(hs("opencode.core"), hs("r1")));
+    let post: Vec<PwGeneration> = Vec::new();
+    post.push(gen_blank(hs("c1"), hs("r1")));
+    post.push(gen_blank(hs("a1"), hs("r2")));
+    let guarded: Vec<Str> = Vec::new();
+    guarded.push(hs("b1"));
+    let running: Vec<PwAssocGen> = Vec::new();
+    running.push(PwAssocGen { target: hs("pkgx"), generation: gen_blank(hs("px"), hs("r1")) });
+    running.push(PwAssocGen { target: hs("pkgy"), generation: gen_blank(hs("py"), hs("r1")) });
+    resolve_add(script_c, hs("pkgx"), 0, gen_blank(hs("px"), hs("r2")), hs(""));
+    resolve_add(script_c, hs("pkgy"), 3, gen_blank(hs(""), hs("")), hs("py failed"));
+    resolve_add(script_c, hs("pkgz"), 1, gen_blank(hs(""), hs("")), hs(""));
+    resolve_add(script_c, hs("pkgw"), 2, gen_blank(hs(""), hs("")), hs(""));
+    resolve_add(script_c, hs("pkgx"), 0, gen_blank(hs("px"), hs("r3")), hs(""));
+    let ops: Vec<PwOperation> = Vec::new();
+    op_add(&ops, 1, hs("a1"));
+    op_add(&ops, 1, hs("b1"));
+    op_add(&ops, 0, hs("pkgx"));
+    op_add(&ops, 0, hs("pkgy"));
+    op_add(&ops, 0, hs("pkgz"));
+    op_add(&ops, 0, hs("pkgw"));
+    op_add(&ops, 0, hs("a1"));
+    op_add(&ops, 0, hs("opencode.*"));
+    op_add(&ops, 1, hs("*"));
+    op_add(&ops, 0, hs("c1"));
+    op_add(&ops, 0, hs("pkgx"));
+    let res: PwResolveResult = PwResolveResult { plugins: Vec::new(), packages: Vec::new(), failures: Vec::new(), pending: Vec::new() };
+    pw_resolve_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &pre, &post, &guarded, &running, &ops, &res);
+    pline(parts1(hs("S13 resolve1")));
+    print_resolve(&res);
+    let pre2: Vec<PwGeneration> = Vec::new();
+    pre2.push(gen_blank(hs("a1"), hs("r1")));
+    let post2: Vec<PwGeneration> = Vec::new();
+    post2.push(gen_blank(hs("a1"), hs("r2")));
+    let ops2: Vec<PwOperation> = Vec::new();
+    let res2: PwResolveResult = PwResolveResult { plugins: Vec::new(), packages: Vec::new(), failures: Vec::new(), pending: Vec::new() };
+    pw_resolve_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &pre2, &post2, &guarded, &running, &ops2, &res2);
+    pline(parts1(hs("S13 resolve2")));
+    print_resolve(&res2);
+    resolve_add(script_c, hs("pkgq"), 0, gen_blank(hs("q1"), hs("r1")), hs(""));
+    resolve_add(script_c, hs("pkgq"), 3, gen_blank(hs(""), hs("")), hs("q failed"));
+    resolve_add(script_c, hs("pkgr"), 3, gen_blank(hs(""), hs("")), hs("r failed"));
+    let ops3: Vec<PwOperation> = Vec::new();
+    op_add(&ops3, 0, hs("pkgq"));
+    op_add(&ops3, 0, hs("pkgq"));
+    op_add(&ops3, 0, hs("pkgr"));
+    let res3: PwResolveResult = PwResolveResult { plugins: Vec::new(), packages: Vec::new(), failures: Vec::new(), pending: Vec::new() };
+    pw_resolve_fill(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &pre2, &post2, &guarded, &running, &ops3, &res3);
+    pline(parts1(hs("S13 resolve3")));
+    print_resolve(&res3);
+}
+
+fn print_slots(script_c: &PwScriptEnvC, registry: &PwGenRegistry) {
+    let i: i64 = 0;
+    while i < len(registry.slots) {
+        let slot: PwSlot = registry.slots[i];
+        let def: PwGenDef = script_c.gen_defs[slot.def_idx];
+        let v: Vec<Str> = Vec::new();
+        v.push(hs("slot def="));
+        v.push(def.id);
+        v.push(hs("@"));
+        v.push(def.revision);
+        v.push(hs(" value="));
+        v.push(opt_str(slot.has_value, slot.value));
+        v.push(hs(" err="));
+        v.push(opt_str(slot.has_error, slot.error));
+        v.push(hs(" failed_rev="));
+        v.push(bstr(slot.failed_revision));
+        pline(v);
+        i = i + 1;
+    }
+}
+
+fn activate_print(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, registry: &PwGenRegistry, def_idxs: &Vec<i64>, label: Str) {
+    let mark: i64 = log_mark(fs_env);
+    let r: PwResUnit = pw_activate(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, registry, def_idxs);
+    print_log(fs_env, mark);
+    if r.ok { p2(label, hs(" ok")); } else { p3(label, hs(" err "), r.err); };
+    print_slots(script_c, registry);
+}
+
+fn s14(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    let d1: i64 = gen_def_add(script_c, hs("g1"), hs("r1"), false);
+    gen_step_ok(script_c, d1, hs("v1"));
+    gen_step_ok(script_c, d1, hs("v2"));
+    let d2: i64 = gen_def_add(script_c, hs("g2"), hs("r1"), false);
+    gen_step_err(script_c, d2, hs("g2 boom"));
+    let d2b: i64 = gen_def_add(script_c, hs("g2"), hs("r2"), false);
+    gen_step_ok(script_c, d2b, hs("g2v2"));
+    let d3: i64 = gen_def_add(script_c, hs("g1"), hs("r2"), false);
+    gen_step_ok(script_c, d3, hs("v3"));
+    let d4: i64 = gen_def_add(script_c, hs("g4"), hs("r1"), true);
+    gen_step_ok(script_c, d4, hs("g4v"));
+    let d5: i64 = gen_def_add(script_c, hs("g5"), hs("r1"), false);
+    gen_step_ok(script_c, d5, hs("g5v"));
+    gen_step_ok(script_c, d5, hs("g5v-restored"));
+    let d5b: i64 = gen_def_add(script_c, hs("g5"), hs("r2"), false);
+    gen_step_err(script_c, d5b, hs("g5 r2 boom"));
+    gen_step_ok(script_c, d5b, hs("g5v2"));
+    let registry: PwGenRegistry = pw_create_gen_registry(0);
+    let defs1: Vec<i64> = Vec::new();
+    defs1.push(d1);
+    defs1.push(d2);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs1, hs("S14.1"));
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs1, hs("S14.2"));
+    let defs2: Vec<i64> = Vec::new();
+    defs2.push(d1);
+    defs2.push(d2b);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs2, hs("S14.3"));
+    let defs3: Vec<i64> = Vec::new();
+    defs3.push(d4);
+    defs3.push(d1);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs3, hs("S14.4"));
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs3, hs("S14.5"));
+    let defs4: Vec<i64> = Vec::new();
+    defs4.push(d5);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs4, hs("S14.6"));
+    let defs5: Vec<i64> = Vec::new();
+    defs5.push(d5b);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs5, hs("S14.7"));
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs5, hs("S14.8"));
+    let defs6: Vec<i64> = Vec::new();
+    defs6.push(d1);
+    defs6.push(d3);
+    activate_print(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &registry, &defs6, hs("S14.9"));
+}
+
+fn s15(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 601);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), jp("{\"id\":\"alpha\",\"transforms\":{\"agent\":{\"agents\":[{\"id\":\"build\",\"mode\":\"primary\"}]}}}"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 602);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta\",\"transforms\":{\"command\":[{\"name\":\"zcmd\"}]}}"));
+    let items_a: Vec<PwPlanItem> = Vec::new();
+    item_add(&items_a, hs("fs/cfg1/plugin/alpha"), 0);
+    item_add(&items_a, hs("fs/cfg1/plugin/zeta"), 1);
+    let plan_a: PwPlan = plan_of(items_a);
+    let m0: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan_a, wiring);
+    pline(parts1(hs("S15 loadA")));
+    print_wiring(fs_env, wiring, m0);
+    print_events(pub_);
+    dispose_ok(script_b, hs("zeta"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), 603);
+    load_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), jp("{\"id\":\"epsilon\"}"));
+    let items_b: Vec<PwPlanItem> = Vec::new();
+    item_add(&items_b, hs("fs/cfg1/plugin/alpha"), 0);
+    item_add(&items_b, hs("fs/cfg1/plugin/epsilon"), 1);
+    let plan_b: PwPlan = plan_of(items_b);
+    let m1: i64 = log_mark(fs_env);
+    pw_reload(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), wiring, &plan_b);
+    pline(parts1(hs("S15 reloadB")));
+    print_wiring(fs_env, wiring, m1);
+    print_events(pub_);
+    let m2: i64 = log_mark(fs_env);
+    pw_reload(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), wiring, &plan_b);
+    pline(parts1(hs("S15 reloadB2")));
+    print_wiring(fs_env, wiring, m2);
+    dispose_ok(script_b, hs("alpha"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 604);
+    load_err(script_a, hs("fs/cfg1/plugin/zeta/index"), hs("zeta fresh boom"));
+    let items_d: Vec<PwPlanItem> = Vec::new();
+    item_add(&items_d, hs("fs/cfg1/plugin/zeta"), 1);
+    item_add(&items_d, hs("fs/cfg1/plugin/epsilon"), 1);
+    let plan_d: PwPlan = plan_of(items_d);
+    let m3: i64 = log_mark(fs_env);
+    pw_reload(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), wiring, &plan_d);
+    pline(parts1(hs("S15 reloadD")));
+    print_wiring(fs_env, wiring, m3);
+    print_events(pub_);
+    dispose_ok(script_b, hs("epsilon"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), 605);
+    load_err(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), hs("epsilon fresh boom"));
+    let items_e: Vec<PwPlanItem> = Vec::new();
+    item_add_opts(&items_e, hs("fs/cfg1/plugin/epsilon"), 1, jp("{\"changed\":true}"));
+    let plan_e: PwPlan = plan_of(items_e);
+    let m4: i64 = log_mark(fs_env);
+    pw_reload(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), wiring, &plan_e);
+    pline(parts1(hs("S15 reloadE")));
+    print_wiring(fs_env, wiring, m4);
+    print_events(pub_);
+}
+
+fn s16(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 701);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), jp("{\"id\":\"alpha\",\"rpcs\":[\"shared.rpc\",\"alpha.rpc\"]}"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), 702);
+    load_ok(script_a, hs("fs/cfg1/plugin/epsilon/plugin"), jp("{\"id\":\"epsilon\",\"rpcs\":[\"shared.rpc\",\"eps.rpc\"]}"));
+    spawn_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), 703);
+    load_ok(script_a, hs("fs/cfg1/plugin/zeta/index"), jp("{\"id\":\"zeta\",\"rpcs\":[\"zeta.rpc\"]}"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    item_add(&items, hs("fs/cfg1/plugin/alpha"), 0);
+    item_add(&items, hs("fs/cfg1/plugin/epsilon"), 1);
+    item_add(&items, hs("fs/cfg1/plugin/zeta"), 1);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    print_wiring(fs_env, wiring, mark);
+    let h1: i64 = pw_host_for_rpc(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("shared.rpc"));
+    p2(hs("S16 shared pid="), if h1 >= 0 { istr(store_a.hosts[h1].pid) } else { hs("-") });
+    let h2: i64 = pw_host_for_rpc(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("zeta.rpc"));
+    p2(hs("S16 zeta pid="), if h2 >= 0 { istr(store_a.hosts[h2].pid) } else { hs("-") });
+    let h3: i64 = pw_host_for_rpc(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("nope.rpc"));
+    p2(hs("S16 nope pid="), if h3 >= 0 { istr(store_a.hosts[h3].pid) } else { hs("-") });
+    wiring.plugins[0].host_idx = -1;
+    let h4: i64 = pw_host_for_rpc(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("shared.rpc"));
+    p2(hs("S16 shared-after-alpha-down pid="), if h4 >= 0 { istr(store_a.hosts[h4].pid) } else { hs("-") });
+    wiring.plugins[2].host_idx = -1;
+    let h5: i64 = pw_host_for_rpc(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, wiring, hs("zeta.rpc"));
+    p2(hs("S16 zeta-after-down pid="), if h5 >= 0 { istr(store_a.hosts[h5].pid) } else { hs("-") });
+}
+
+fn s17_one(text: Str) {
+    let v: JsonT = JsonT::JNumber(text);
+    let m: Json = pw_message_of_json(&v, 0);
+    let back: JsonT = pw_json_of_message(&m, 0);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("S17 "));
+    parts.push(text);
+    parts.push(hs(" -> "));
+    parts.push(msg_str(&m));
+    parts.push(hs(" -> "));
+    parts.push(jstr(back));
+    pline(parts);
+}
+
+fn s17_g(text: Str) {
+    let fv: PwOptBits = pw_float_of_string_opt(text, 0);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("S17g "));
+    parts.push(text);
+    parts.push(hs(" -> "));
+    if fv.has {
+        parts.push(hex64(fv.bits));
+        parts.push(hs(":"));
+        parts.push(pw_format_g(fv.bits, 0));
+    } else {
+        parts.push(hs("none"));
+    };
+    pline(parts);
+}
+
+fn s17(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    s17_one(hs("5"));
+    s17_one(hs("-3"));
+    s17_one(hs("5.0"));
+    s17_one(hs("1e3"));
+    s17_one(hs("0x10"));
+    s17_one(hs("0o17"));
+    s17_one(hs("0b101"));
+    s17_one(hs("1_000"));
+    s17_one(hs("9007199254740993"));
+    s17_one(hs("4611686018427387904"));
+    s17_one(hs("-4611686018427387904"));
+    s17_one(hs("0.1"));
+    s17_one(hs("2.4703282292062327e-324"));
+    s17_one(hs("1e999"));
+    s17_one(hs("nan"));
+    s17_one(hs("inf"));
+    s17_one(hs("0x1.00000000000008p0"));
+    s17_one(hs("1_0.5_0"));
+    s17_one(hs(""));
+    s17_one(hs("abc"));
+    s17_one(hs("12e"));
+    s17_one(hs("+7"));
+    s17_one(hs("007"));
+    s17_g(hs("999999.5"));
+    s17_g(hs("0.000099999999"));
+    s17_g(hs("-0"));
+    s17_g(hs("1e21"));
+    s17_g(hs("123456789"));
+    s17_g(hs("0.0000123456789"));
+    s17_g(hs("5e-324"));
+    s17_g(hs("1.7976931348623157e308"));
+    s17_g(hs("inf"));
+    s17_g(hs("-inf"));
+    s17_g(hs("nan"));
+    s17_g(hs("-nan"));
+    s17_g(hs("2.5"));
+    s17_g(hs("100000"));
+    s17_g(hs("1000000"));
+    s17_g(hs("0.0001"));
+    s17_g(hs("0.00001"));
+    s17_g(hs("3.14159265358979"));
+    s17_g(hs("1.5e-7"));
+    let nested: Json = msg_of("{\"a\":[1,2.5,\"x\\n\\\"y\",true,null],\"b\":{\"c\":-0.0}}");
+    p2(hs("S17 nested "), msg_str(&nested));
+    p2(hs("S17 nested back "), jstr(pw_json_of_message(&nested, 0)));
+    let md5a: Str = pw_md5_hex(hs("abc"), 0);
+    p2(hs("S17 md5 abc="), md5a);
+    p2(hs("S17 md5 empty="), pw_md5_hex(hs(""), 0));
+    p2(hs("S17 b64 hi="), pw_b64_encode(hs("hi"), 0));
+    p2(hs("S17 b64 long="), pw_b64_encode(hs("hello world, this is a longer string!"), 0));
+}
+
+fn s18_one(result: JsonT, label: Str) {
+    let norm: PwNormResult = PwNormResult { content: Vec::new(), has_output: false, output: Json::Null };
+    pw_normalize_result_fill(&result, &norm);
+    let v: Vec<Str> = Vec::new();
+    v.push(label);
+    v.push(hs(" content="));
+    v.push(content_str(&norm.content));
+    v.push(hs(" output="));
+    if norm.has_output { v.push(msg_str(&norm.output)); } else { v.push(hs("-")); };
+    pline(v);
+}
+
+fn s18(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    s18_one(jp("\"text\""), hs("S18.1"));
+    s18_one(jp("42"), hs("S18.2"));
+    s18_one(jp("true"), hs("S18.3"));
+    s18_one(jp("null"), hs("S18.4"));
+    s18_one(jp("[1,2]"), hs("S18.5"));
+    s18_one(jp("{\"output\":{\"a\":1}}"), hs("S18.6"));
+    s18_one(jp("{\"output\":null}"), hs("S18.7"));
+    s18_one(jp("{\"content\":\"str\"}"), hs("S18.8"));
+    s18_one(jp("{\"content\":[{\"type\":\"text\",\"text\":\"t\"},{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\"},{\"type\":\"file\",\"uri\":\"u\"},{\"type\":\"text\"},{\"type\":\"other\",\"text\":\"x\"},42]}"), hs("S18.9"));
+    s18_one(jp("{\"content\":42}"), hs("S18.10"));
+    s18_one(jp("{\"other\":1}"), hs("S18.11"));
+    s18_one(jp("{\"output\":\"o\",\"content\":\"c\"}"), hs("S18.12"));
+    s18_one(jp("{\"content\":[]}"), hs("S18.13"));
+    s18_one(jp("{\"output\":[1,\"x\"],\"content\":[{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\",\"name\":\"n\"}]}"), hs("S18.14"));
+}
+
+fn s19(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    let pkg_item: PwPlanItem = PwPlanItem { target: hs("pkg-one"), options: Vec::new(), kind: 1, has_name: false, name: hs("") };
+    let inst: PwPlanItem = pw_installed(&pkg_item, hs("fs/pkgdir"), hs("pkg-one"));
+    let items: Vec<PwPlanItem> = Vec::new();
+    items.push(inst);
+    let plan: PwPlan = plan_of(items);
+    let mark: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan, wiring);
+    pline(parts1(hs("S19 load-pkg")));
+    print_wiring(fs_env, wiring, mark);
+    pw_wiring_reset(wiring, seed, snaps, pub_);
+    spawn_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), 801);
+    load_ok(script_a, hs("fs/cfg1/plugin/alpha/server"), jp("{\"id\":\"alpha\"}"));
+    let inst2: PwPlanItem = pw_installed(&pkg_item, hs("fs/cfg1/plugin/alpha"), hs("alpha-pkg"));
+    let items2: Vec<PwPlanItem> = Vec::new();
+    items2.push(inst2);
+    let plan2: PwPlan = plan_of(items2);
+    let mark2: i64 = log_mark(fs_env);
+    pw_load(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, globals, seed, snaps, pub_, false, 0, jp("{}"), jp("{}"), &plan2, wiring);
+    pline(parts1(hs("S19 load-alpha-pkg")));
+    print_wiring(fs_env, wiring, mark2);
+}
+
+fn run_all(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring, globals: &PwGlobals) {
+    setup_fs(fs_env);
+    setup_defs(script_c);
+    s01(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s02(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s03(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s04(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s05(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s06(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s07(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s08(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s09(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s10(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s11(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s12(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s13(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s14(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s15(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s16(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s17(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s18(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+    s19(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, globals);
+}
+
+fn run_globals(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub, wiring: &PwWiring) {
+    let globals: PwGlobals = pw_globals_new(0);
+    run_all(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, wiring, &globals);
+}
+
+fn run_wiring(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore, pub_: &PwRegistryPub) {
+    let wiring: PwWiring = PwWiring {
+        plugins: Vec::new(),
+        diagnostics: Vec::new(),
+        retained: false,
+    };
+    run_globals(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, pub_, &wiring);
+}
+
+fn run_pub(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates, snaps: &PwSnapStore) {
+    let pub_: PwRegistryPub = PwRegistryPub {
+        events: Vec::new(),
+        pub_agent: PwOptStr { has: false, value: str_empty() },
+        pub_command: PwOptStr { has: false, value: str_empty() },
+        pub_skill: PwOptStr { has: false, value: str_empty() },
+    };
+    run_wiring(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, snaps, &pub_);
+}
+
+fn run_snaps(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, seed: &PwRegStates) {
+    let snaps: PwSnapStore = PwSnapStore {
+        snaps: Vec::new(),
+        snap_agent: Vec::new(),
+        snap_command: Vec::new(),
+        snap_skill: Vec::new(),
+        snap_provider: Vec::new(),
+        snap_model: Vec::new(),
+        next_snap_id: 1,
+    };
+    run_pub(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, seed, &snaps);
+}
+
+fn run_seed(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv) {
+    let seed: PwRegStates = PwRegStates {
+        agents: Vec::new(),
+        has_agent_default: false,
+        agent_default: str_empty(),
+        commands: Vec::new(),
+        skills: Vec::new(),
+        providers: Vec::new(),
+        models: Vec::new(),
+        has_default_model: false,
+        dm_provider: str_empty(),
+        dm_model: str_empty(),
+    };
+    run_snaps(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, &seed);
+}
+
+fn run_transform(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv) {
+    let transform_env: PwTransformEnv = PwTransformEnv { transform_store: Vec::new() };
+    run_seed(fs_env, script_a, script_b, script_c, store_a, tool_env, &transform_env);
+}
+
+fn run_tool(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA) {
+    let tool_env: PwToolEnv = PwToolEnv { tool_store: Vec::new() };
+    run_transform(fs_env, script_a, script_b, script_c, store_a, &tool_env);
+}
+
+fn run_store(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC) {
+    let store_a: PwStoreEnvA = PwStoreEnvA {
+        hosts: Vec::new(),
+        loaded_store: Vec::new(),
+        provider_store: Vec::new(),
+    };
+    run_tool(fs_env, script_a, script_b, script_c, &store_a);
+}
+
+fn run_script_c(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB) {
+    let script_c: PwScriptEnvC = PwScriptEnvC {
+        builtin_defs: Vec::new(),
+        builtin_outcomes: Vec::new(),
+        resolve_outcomes: Vec::new(),
+        gen_defs: Vec::new(),
+        gen_steps: Vec::new(),
+    };
+    run_store(fs_env, script_a, script_b, &script_c);
+}
+
+fn run_script_b(fs_env: &PwFsEnv, script_a: &PwScriptEnvA) {
+    let script_b: PwScriptEnvB = PwScriptEnvB {
+        tool_steps: Vec::new(),
+        artifact_steps: Vec::new(),
+        dispose_steps: Vec::new(),
+    };
+    run_script_c(fs_env, script_a, &script_b);
+}
+
+fn run_script_a(fs_env: &PwFsEnv) {
+    let script_a: PwScriptEnvA = PwScriptEnvA {
+        spawn_steps: Vec::new(),
+        load_steps: Vec::new(),
+        load_reverses: Vec::new(),
+        hook_steps: Vec::new(),
+    };
+    run_script_b(fs_env, &script_a);
+}
+
+fn main() {
+    let fs_env: PwFsEnv = PwFsEnv {
+        fs: Vec::new(),
+        entrypoint_rows: Vec::new(),
+        log: Vec::new(),
+    };
+    run_script_a(&fs_env);
+}
