@@ -1,0 +1,500 @@
+@import "../src/fs_search.sla"
+@import "fs_fuzzy_rank.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, fs_lit("=")), value));
+}
+
+fn i64_s(n: i64) -> Str {
+    if n == 0 { return fs_lit("0"); };
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn bool_s(b: bool) -> Str {
+    if b { return fs_lit("true"); };
+    return fs_lit("false");
+}
+
+fn score_line(label: string, query: string, path: string) {
+    let label_s: Str = fs_lit(label);
+    match fs_fff_score(fs_lit(query), fs_lit(path)) {
+        Some(score) => { line(str_sub(label_s, 0, label_s.len), i64_s(score)); },
+        None => { line(str_sub(label_s, 0, label_s.len), fs_lit("none")); },
+    };
+}
+
+fn join_strs(items: &Vec<Str>, sep: string) -> Str {
+    let out: Str = fs_lit("");
+    let i: u64 = 0;
+    while i < items.len() {
+        if i > 0 { out = str_cat(out, fs_lit(sep)); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn entries_s(entries: &Vec<FsEntry>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < entries.len() {
+        parts.push(str_cat(str_cat(entries[i].path, fs_lit("|")), entries[i].kind));
+        i = i + 1;
+    }
+    return join_strs(&parts, ";");
+}
+
+fn sort_strs(items: Vec<Str>) -> Vec<Str> {
+    let i: u64 = 1;
+    while i < items.len() {
+        let key: Str = items[i];
+        let j: u64 = i;
+        while j > 0 && fs_str_cmp(items[j - 1], key) > 0 {
+            items[j] = items[j - 1];
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+    return items;
+}
+
+fn lines_of(a: string, b: string, c: string, _t: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fs_lit(a));
+    out.push(fs_lit(b));
+    out.push(fs_lit(c));
+    return out;
+}
+
+fn build_tree() -> Vec<FsNode> {
+    let nodes: Vec<FsNode> = Vec::new();
+    nodes.push(FsNode { name: fs_lit("root"), kind: 0, size: 42 });
+    nodes.push(FsNode { name: fs_lit("a.ml"), kind: 1, size: 1 });
+    nodes.push(FsNode { name: fs_lit("sub"), kind: 0, size: 2 });
+    nodes.push(FsNode { name: fs_lit("b.ml"), kind: 1, size: 1 });
+    nodes.push(FsNode { name: fs_lit(".git"), kind: 0, size: 2 });
+    nodes.push(FsNode { name: fs_lit("config"), kind: 1, size: 1 });
+    nodes.push(FsNode { name: fs_lit("link"), kind: 2, size: 1 });
+    let d: i64 = 1;
+    while d <= 31 {
+        nodes.push(FsNode { name: str_cat(fs_lit("d"), i64_s(d)), kind: 0, size: (36 - d) as u64 });
+        d = d + 1;
+    }
+    nodes.push(FsNode { name: fs_lit("d32"), kind: 0, size: 4 });
+    nodes.push(FsNode { name: fs_lit("f32.txt"), kind: 1, size: 1 });
+    nodes.push(FsNode { name: fs_lit("d33"), kind: 0, size: 2 });
+    nodes.push(FsNode { name: fs_lit("f33.txt"), kind: 1, size: 1 });
+    return nodes;
+}
+
+fn env_fff() -> FsEnv {
+    return FsEnv { disable: None, win32: false, git_exists: true, home: Some(fs_lit("/nonexistent-home")), directory: fs_lit("/proj") };
+}
+
+fn env_rg() -> FsEnv {
+    return FsEnv { disable: None, win32: false, git_exists: false, home: Some(fs_lit("/nonexistent-home")), directory: fs_lit("/proj") };
+}
+
+fn rg_lines() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fs_lit("src/main.ml"));
+    out.push(fs_lit("src/util.ml"));
+    out.push(fs_lit("README.md"));
+    out.push(fs_lit("src/foo/bar.ml"));
+    out.push(fs_lit("test/test_main.ml"));
+    out.push(fs_lit(".gitignore"));
+    out.push(fs_lit("a/b/c/deep.txt"));
+    return out;
+}
+
+fn rg_ok() -> FsRg {
+    return FsRg { present: true, error: false, code: 0, lines: rg_lines() };
+}
+
+fn empty_nodes() -> Vec<FsNode> {
+    return Vec::new();
+}
+
+fn empty_rank() -> Vec<i64> {
+    return Vec::new();
+}
+
+fn main() {
+    s01();
+}
+
+fn s01() -> i64 {
+    score_line("sc01", "main", "src/main.ml");
+    score_line("sc02", "main", ".gitignore");
+    score_line("sc03", "mn", "src/main.ml");
+    return s02(0);
+}
+
+fn s02(_t: i64) -> i64 {
+    score_line("sc04", "Main", "src/Main.ml");
+    score_line("sc05", "MAIN", "src/main.ml");
+    score_line("sc06", "foo", "src/foo/bar.ml");
+    return s03(0, true);
+}
+
+fn s03(_t: i64, _b: bool) -> i64 {
+    score_line("sc07", "bar", "src/foo/bar.ml");
+    score_line("sc08", "fb", "foo/bar");
+    score_line("sc09", "", "a/b/c");
+    return s04(0, true, 0);
+}
+
+fn s04(_t: i64, _b: bool, _u: i64) -> i64 {
+    score_line("sc10", "xyz", "abc");
+    score_line("sc11", "abc", "a/b/c");
+    score_line("sc12", "abc", "xabc");
+    return s05(0, true, 0, true);
+}
+
+fn s05(_t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    score_line("sc13", "test", "test");
+    score_line("sc14", "test", "tests/test_main.ml");
+    score_line("sc15", "a", "A");
+    return s06(0, true, 0, true, 0);
+}
+
+fn s06(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    score_line("sc16", "z", "src/zoo.ml");
+    score_line("sc17", "oo", "src/zoo.ml");
+    score_line("sc18", "sml", "src/main.ml");
+    return s07(0, true, 0, true, 0, true);
+}
+
+fn s07(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool) -> i64 {
+    score_line("sc19", "ml", "src/main.ml");
+    score_line("sc20", "src", "src/main.ml");
+    score_line("sc21", "aaaa", "aa");
+    return s08(0, true, 0, true, 0, true, 0);
+}
+
+fn s08(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64) -> i64 {
+    score_line("sc22", "ab", "ba");
+    score_line("sc23", "ab", "aab");
+    score_line("sc24", "camel", "camelCase");
+    return s09(0, true, 0, true, 0, true, 0, true);
+}
+
+fn s09(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool) -> i64 {
+    score_line("sc25", "cc", "camelCase");
+    score_line("sc26", "CC", "camelCase");
+    score_line("sc27", "longquery", "short");
+    return s10(0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s10(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64) -> i64 {
+    score_line("sc28", "q", "a/q");
+    score_line("sc29", "deep", "a/b/c/d/deep.txt");
+    score_line("sc30", "txt", "a/b/c/d/deep.txt");
+    return s11(0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s11(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool) -> i64 {
+    score_line("sc31", "main", "a/very/long/path/to/main.ml");
+    score_line("sc32", "i", ".gitignore");
+    score_line("sc33", "git", ".gitignore");
+    return s12(0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s12(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64) -> i64 {
+    score_line("sc34", "ign", ".gitignore");
+    score_line("sc35", "e", "README");
+    score_line("sc36", "readme", "README.md");
+    return s13(0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s13(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool) -> i64 {
+    score_line("sc37", "md", "README.md");
+    score_line("sc38", "x", "");
+    score_line("sc39", "", "");
+    return s14(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s14(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64) -> i64 {
+    score_line("sc40", "ab", "ab");
+    score_line("sc41", "ba", "ab");
+    score_line("sc42", "aaa", "aaaa");
+    return s15(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s15(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool) -> i64 {
+    score_line("sc43", "abc", "acb");
+    score_line("sc44", "acb", "abc");
+    score_line("sc45", "mian", "main");
+    return s16(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s16(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64) -> i64 {
+    score_line("sc46", "mian", "src/main.ml");
+    score_line("sc47", "tset", "test");
+    score_line("sc48", "usr", "usr/bin");
+    return s17(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s17(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool) -> i64 {
+    score_line("sc49", "bin", "usr/bin");
+    score_line("sc50", "ub", "usr/bin");
+    score_line("sc51", "util", "src/util.ml");
+    return s18(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s18(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64) -> i64 {
+    score_line("sc52", "utl", "src/util.ml");
+    score_line("sc53", "zzz", "src/main.ml");
+    score_line("sc54", "s", "s");
+    return s19(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s19(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool) -> i64 {
+    score_line("sc55", "ss", "s");
+    score_line("sc56", "-", "a-b");
+    score_line("sc57", "_", "a_b");
+    return s20(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s20(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64) -> i64 {
+    score_line("sc58", ".", "a.b");
+    score_line("sc59", "/", "a/b");
+    let files1: Vec<Str> = lines_of("a/b/c.ml", "a/d.ml", "e.ml", 0);
+    let dirs1_sorted: Vec<Str> = sort_strs(fs_directories_of(&files1));
+    line(fs_lit("dirs1"), join_strs(&dirs1_sorted, ";"));
+    return s21(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s21(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool) -> i64 {
+    let files2: Vec<Str> = lines_of("/abs/x", "a//b", "/", 0);
+    let dirs2_sorted: Vec<Str> = sort_strs(fs_directories_of(&files2));
+    line(fs_lit("dirs2"), join_strs(&dirs2_sorted, ";"));
+    let files3: Vec<Str> = Vec::new();
+    let dirs3_sorted: Vec<Str> = sort_strs(fs_directories_of(&files3));
+    line(fs_lit("dirs3"), join_strs(&dirs3_sorted, ";"));
+    let files4: Vec<Str> = lines_of("x/y/z/w", "x/y/q", "x/r", 0);
+    let dirs4_sorted: Vec<Str> = sort_strs(fs_directories_of(&files4));
+    line(fs_lit("dirs4"), join_strs(&dirs4_sorted, ";"));
+    return s22(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s22(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64) -> i64 {
+    line(fs_lit("trim1"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit("  hi  ")), fs_lit("]"))));
+    line(fs_lit("trim2"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit("\t\tx\t")), fs_lit("]"))));
+    line(fs_lit("trim3"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit("   ")), fs_lit("]"))));
+    return s23(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s23(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool) -> i64 {
+    line(fs_lit("trim4"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit("")), fs_lit("]"))));
+    line(fs_lit("trim5"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit("a b")), fs_lit("]"))));
+    line(fs_lit("trim6"), str_cat(fs_lit("["), str_cat(fs_trim(fs_lit(" x")), fs_lit("]"))));
+    return s24(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn env_line(label: string, env: FsEnv) {
+    line(fs_lit(label), bool_s(fs_fff_enabled(&env)));
+}
+
+fn s24(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64) -> i64 {
+    env_line("env4", FsEnv { disable: None, win32: false, git_exists: true, home: None, directory: fs_lit("") });
+    env_line("env1", FsEnv { disable: None, win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    env_line("env2", FsEnv { disable: None, win32: false, git_exists: false, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    env_line("env3", FsEnv { disable: None, win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/home/u") });
+    return s25(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s25(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool) -> i64 {
+    env_line("env5", FsEnv { disable: Some(fs_lit("1")), win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    env_line("env6", FsEnv { disable: Some(fs_lit("true")), win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    return s26(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s26(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64) -> i64 {
+    env_line("env7", FsEnv { disable: Some(fs_lit("TRUE")), win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    env_line("env8", FsEnv { disable: Some(fs_lit("0")), win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    env_line("env9", FsEnv { disable: Some(fs_lit("yes")), win32: false, git_exists: true, home: Some(fs_lit("/home/u")), directory: fs_lit("/proj") });
+    return s27(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s27(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool) -> i64 {
+    let tree: Vec<FsNode> = build_tree();
+    let walk_sorted: Vec<Str> = sort_strs(fs_walk_files(&tree));
+    line(fs_lit("walk1"), join_strs(&walk_sorted, ";"));
+    let cache: FsCache = FsCache { entries: Vec::new() };
+    let rg1: FsRg = FsRg { present: true, error: false, code: 0, lines: lines_of("a.ml", "b/c.ml", "d.ml", 0) };
+    let out1: FsIndexOut = fs_index(cache, 1000, &rg1, &tree, fs_lit("/p1"));
+    line(fs_lit("idx1"), join_strs(&out1.files, ";"));
+    return s28(out1.cache, 0, true);
+}
+
+fn s28(cache: FsCache, _t: i64, _b: bool) -> i64 {
+    let tree: Vec<FsNode> = build_tree();
+    let rg2: FsRg = FsRg { present: true, error: false, code: 0, lines: lines_of("z.ml", "y.ml", "x.ml", 0) };
+    let out2: FsIndexOut = fs_index(cache, 6000, &rg2, &tree, fs_lit("/p1"));
+    line(fs_lit("idx2"), join_strs(&out2.files, ";"));
+    let out3: FsIndexOut = fs_index(out2.cache, 11000, &rg2, &tree, fs_lit("/p1"));
+    line(fs_lit("idx3"), join_strs(&out3.files, ";"));
+    return s29(out3.cache, 0, true, 0);
+}
+
+fn s29(cache: FsCache, _t: i64, _b: bool, _u: i64) -> i64 {
+    let tree: Vec<FsNode> = build_tree();
+    let rg3: FsRg = FsRg { present: true, error: false, code: 2, lines: lines_of("only.ml", "two.ml", "three.ml", 0) };
+    let out4: FsIndexOut = fs_index(cache, 12000, &rg3, &tree, fs_lit("/p2"));
+    line(fs_lit("idx4"), join_strs(&out4.files, ";"));
+    let rg4: FsRg = FsRg { present: true, error: false, code: 2, lines: Vec::new() };
+    let out5: FsIndexOut = fs_index(out4.cache, 13000, &rg4, &tree, fs_lit("/p3"));
+    let idx5_sorted: Vec<Str> = sort_strs(out5.files);
+    line(fs_lit("idx5"), join_strs(&idx5_sorted, ";"));
+    return s30(out5.cache, 0, true, 0, true);
+}
+
+fn s30(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    let tree: Vec<FsNode> = build_tree();
+    let rg5: FsRg = FsRg { present: true, error: true, code: 0, lines: lines_of("e.ml", "f.ml", "g.ml", 0) };
+    let out6: FsIndexOut = fs_index(cache, 14000, &rg5, &tree, fs_lit("/p4"));
+    let idx6_sorted: Vec<Str> = sort_strs(out6.files);
+    line(fs_lit("idx6"), join_strs(&idx6_sorted, ";"));
+    let rg6: FsRg = FsRg { present: false, error: false, code: 0, lines: Vec::new() };
+    let out7: FsIndexOut = fs_index(out6.cache, 15000, &rg6, &tree, fs_lit("/p5"));
+    let idx7_sorted: Vec<Str> = sort_strs(out7.files);
+    line(fs_lit("idx7"), join_strs(&idx7_sorted, ";"));
+    return s31(0, true);
+}
+
+fn find_line(label: string, out: FsFindOut) -> FsCache {
+    line(fs_lit(label), entries_s(&out.entries));
+    return out.cache;
+}
+
+fn s31(_t: i64, _b: bool) -> i64 {
+    let cache: FsCache = FsCache { entries: Vec::new() };
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit(""), None, 100, &rank);
+    cache = find_line("find1", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit(""), Some(fs_lit("file")), 3, &rank);
+    cache = find_line("find2", out);
+    return s32(cache, 0, true, 0);
+}
+
+fn s32(cache: FsCache, _t: i64, _b: bool, _u: i64) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit(""), Some(fs_lit("directory")), 100, &rank);
+    cache = find_line("find3", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit(""), Some(fs_lit("other")), 2, &rank);
+    cache = find_line("find4", out);
+    return s33(cache, 0, true, 0, true);
+}
+
+fn s33(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("main"), None, 10, &rank);
+    cache = find_line("find5", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("  main  "), None, 10, &rank);
+    cache = find_line("find6", out);
+    return s34(cache, 0, true, 0, true, 0);
+}
+
+fn s34(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("ml"), None, 3, &rank);
+    cache = find_line("find7", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("zzz"), None, 10, &rank);
+    cache = find_line("find8", out);
+    return s35(cache, 0, true, 0, true, 0, true);
+}
+
+fn s35(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("test"), Some(fs_lit("file")), 10, &rank);
+    cache = find_line("find9", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("src"), Some(fs_lit("directory")), 10, &rank);
+    cache = find_line("find10", out);
+    return s36(cache, 0, true, 0, true, 0, true, 0);
+}
+
+fn s36(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("a"), None, 0, &rank);
+    cache = find_line("find11", out);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("a"), None, -1, &rank);
+    cache = find_line("find12", out);
+    return s37(cache, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s37(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool) -> i64 {
+    let env: FsEnv = env_fff();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank: Vec<i64> = empty_rank();
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("   "), None, 4, &rank);
+    cache = find_line("find13", out);
+    let env2: FsEnv = env_rg();
+    out = fs_find(cache, 1000, &rg, &nodes, &env2, fs_lit(""), None, 10, &rank);
+    cache = find_line("find14", out);
+    return s38(cache, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s38(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64) -> i64 {
+    let env: FsEnv = env_rg();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank1: Vec<i64> = fs_rank_for(fs_lit("main"), 3);
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("main"), None, 3, &rank1);
+    cache = find_line("find15", out);
+    let rank2: Vec<i64> = fs_rank_for(fs_lit("util"), 2);
+    out = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("util"), None, 2, &rank2);
+    cache = find_line("find16", out);
+    return s39(cache, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s39(cache: FsCache, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool) -> i64 {
+    let env: FsEnv = env_rg();
+    let rg: FsRg = rg_ok();
+    let nodes: Vec<FsNode> = empty_nodes();
+    let rank3: Vec<i64> = fs_rank_for(fs_lit("zzz"), 10);
+    let out: FsFindOut = fs_find(cache, 1000, &rg, &nodes, &env, fs_lit("zzz"), None, 10, &rank3);
+    cache = find_line("find17", out);
+    let tree: Vec<FsNode> = build_tree();
+    let rg_absent: FsRg = FsRg { present: false, error: false, code: 0, lines: Vec::new() };
+    let env3: FsEnv = env_fff();
+    let cache2: FsCache = FsCache { entries: Vec::new() };
+    out = fs_find(cache2, 1000, &rg_absent, &tree, &env3, fs_lit(""), None, 100, &rank3);
+    cache = find_line("find18", out);
+    return 0;
+}

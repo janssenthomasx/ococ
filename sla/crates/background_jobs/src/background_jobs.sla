@@ -17,11 +17,11 @@
 // (bj_set_now); started/completed stamps and the 3s blocking
 // hint read it. watch is one loop iteration (bj_watch_step)
 // returning whether the thread would continue; the 0.2s delay
-// and thread scheduling are not modeled (GAPS.md G37).
+// and thread scheduling are not modeled (GAPS.md G46).
 // notice_metadata values are stored as canonical JSON text
 // rendered by the caller: this module never reads them, and
 // external mutation of the original's ref after registration
-// is not modeled (G37).
+// is not modeled (G46).
 
 @import "../../str_util/src/str_util.sla"
 

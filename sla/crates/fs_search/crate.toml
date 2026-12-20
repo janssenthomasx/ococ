@@ -1,0 +1,4 @@
+name = "fs_search"
+deps = ["str_util"]
+entry = "src/fs_search.sla"
+oracle = "lib/fs_search.ml (+ lib/fuzzy.ml, lib/fuzzy_accents.ml, stub tool_glob/tui_util)"

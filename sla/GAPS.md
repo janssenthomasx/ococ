@@ -912,3 +912,179 @@ accumulator made it worse (extra subtree copies per level) and was
 replaced with inline loops + place pushes in jsonm_array_items /
 jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
 (object mode, run_jsonm_objdiff.sh).
+
+## G46. Watch thread timing and metadata ref mutation (background_jobs)
+
+- Construct: a background watch thread polls jobs and fires
+  completion notices; `notice_metadata` is a mutable ref
+  cell the caller may update after registration
+  (lib/background_jobs.ml).
+- Repro (2026-12-20): no threads (G29) and no shared
+  mutable cells; wall-clock poll cadence and external
+  metadata mutation are not expressible.
+- Expected: threads plus shared mutable state.
+- Workaround: the watch loop is modeled as a single
+  explicit step (refresh, then claim+notify settled jobs);
+  poll/cancel behavior is injected per job as descriptors;
+  notice metadata is stored as pre-rendered JSON text at
+  registration (the module itself never reads the values,
+  so only external mutation after registration is
+  unmodeled). Time is an injected millisecond clock;
+  canonical lines record timestamp presence and state
+  transitions, not raw times.
+## G45. Unported dependency type face mirrored locally (tui_slash)
+
+- Construct: `Tui_slash` returns `Tui_input.completion_option`
+  values; `Tui_input` itself is not ported yet
+  (lib/tui_slash.ml).
+- Repro (2026-12-20): the completion option type and its
+  constructor defaults live in an unported module, so the
+  port cannot import the real face.
+- Expected: the dependency ported, or a shared face crate.
+- Workaround: `Tui_input.completion_option` is mirrored as a
+  local face (`TsCompletionOption` plus constructor defaults)
+  inside the tui_slash crate; the differential oracle compiles
+  the real `lib/tui_slash.ml` against a face file with the
+  same type and defaults. Replace the mirror when Tui_input
+  is ported.
+
+
+## G47. Environment facts injected, not read from the OS (fs_search)
+
+- Construct: `Fs_search` reads `OPENCODE_DISABLE_FFF`, `HOME`,
+  the Win32 platform flag, and `.git` existence to pick its
+  search backend (lib/fs_search.ml).
+- Repro (2026-12-20): the SLA subset has no getenv / platform
+  / stat host surface (G26/G32), so these facts cannot be
+  read directly.
+- Expected: host environment and filesystem stat surfaces.
+- Workaround: environment facts are injected via `FsEnv`;
+  the differential oracle runs with `HOME` and
+  `OPENCODE_DISABLE_FFF` unset so both arms see the same
+  facts.
+
+## G48. Ripgrep subprocess and directory walk injected (fs_search)
+
+- Construct: `Fs_search` shells out to ripgrep and falls back
+  to a recursive readdir/lstat walk (lib/fs_search.ml).
+- Repro (2026-12-20): no subprocess or directory-listing
+  host surface (G13/G26); walk output order in the original
+  is readdir-defined.
+- Expected: subprocess execution plus readdir/lstat.
+- Workaround: the ripgrep result is injected via `FsRg`
+  (present/code/lines or error); the walk runs over a flat
+  DFS pre-order node list (`FsNode` with subtree sizes) and
+  follows the injected child order. The oracle drives the
+  real module over a fixed temp tree so both arms observe
+  the same order.
+
+## G49. Injected clock and fuzzy ranking (fs_search)
+
+- Construct: the per-directory index cache has a 10s TTL
+  driven by wall time, and the ripgrep branch ranks hits
+  with `Fuzzy.go` (lib/fs_search.ml, lib/fuzzy.ml).
+- Repro (2026-12-20): no wall-clock surface (G17), and
+  fuzzysort ranking is a separate module not ported here.
+- Expected: a millisecond clock surface; Fuzzy ported.
+- Workaround: time is an injected millisecond clock
+  (`now_ms`) for the cache TTL; the ripgrep branch ranking
+  is injected as a rank index list generated from the
+  oracle's `fuzzy|` lines (the runner strips those lines
+  from the canonical comparison and feeds the ranks to the
+  harness).
+
+## G50. TUI harness callbacks injected as facts (drive_ui)
+
+- Construct: `Drive_ui` dispatches JSON-RPC calls into TUI
+  harness callbacks (capture/state/snapshot, matches,
+  execute) (lib/drive_ui.ml).
+- Repro (2026-12-20): no first-class closures or callback
+  values (G22/G30), so harness behavior cannot be passed
+  as functions.
+- Expected: first-class functions, or the harness ported
+  behind a descriptor interface.
+- Workaround: harness behavior is injected as facts
+  (`DuHarness`: capture/state/snapshot values, matches
+  rules, execute rules); results are rendered to JSON text
+  at the handle boundary so dispatch output is
+  byte-identical to the original's `Json.to_string`
+  responses. `failwith` becomes `Result Err` with the
+  verbatim message; dispatch's try/with becomes a match.
+
+## G51. Socket serve loop modeled over injected chunks (drive_ui)
+
+- Construct: `serve_client` reads WebSocket frames from a
+  socket, writes replies under a send mutex, and runs on a
+  thread per client (lib/drive_ui.ml).
+- Repro (2026-12-20): no sockets, threads, or mutexes
+  (G29); blocking reads are not expressible.
+- Expected: socket and thread surfaces.
+- Workaround: `serve_client` runs over an injected
+  read-chunk sequence (`DuRead`) and returns the write
+  sequence plus an exit reason; sockets, threads, and the
+  send mutex are not modeled because writes are sequential
+  in the original's observable behavior.
+
+## G52. Socket bind and accept loop injected (drive_ui)
+
+- Construct: `start` binds a listening socket and loops on
+  accept, spawning a client thread per connection
+  (lib/drive_ui.ml).
+- Repro (2026-12-20): no socket bind/accept surface (G51).
+- Expected: listening-socket surface.
+- Workaround: the bind outcome is injected (`bind_error` /
+  `actual_port`) and the accept loop is modeled as a single
+  accept step; bind-failure and port-reporting behavior is
+  differentially covered, connection fan-out is not.
+
+## G53. Entry/load/subscribe callbacks scripted (config_observers)
+
+- Construct: config observers are driven by entries/load/
+  subscribe callbacks over config entries
+  (lib/config_observers.ml).
+- Repro (2026-12-20): no first-class closures (G22/G30);
+  subscription timing cannot be expressed.
+- Expected: first-class functions, or the config store
+  ported behind a descriptor interface.
+- Workaround: the callbacks become scripted sequences with
+  cursors; the oracle compiles the real module against stub
+  faces (`stub_*.ml`) with verbatim create/transform/reload
+  semantics so both arms replay the same script.
+
+## G54. Domain editor lists as descriptor enums (config_observers)
+
+- Construct: observers apply Shell_select / Tool_output /
+  Snapshot transforms and the websearch editor list to the
+  latest loaded entries (lib/config_observers.ml).
+- Repro (2026-12-20): the editor functions are closures
+  over domain modules (G53); only Shell_select is ported.
+- Expected: the domain modules ported with callable faces.
+- Workaround: editor lists become descriptor enums replayed
+  over the latest loaded entries; each descriptor names the
+  transform the oracle's stub face performs, so observable
+  entry results match.
+
+## G55. Reload side effects as counters and traces (config_observers)
+
+- Construct: reloads fire `on_updated` callbacks and call
+  the location watcher / worktree configure hooks
+  (lib/config_observers.ml).
+- Repro (2026-12-20): side-effecting callbacks cannot be
+  invoked (G53); watcher state lives outside the module.
+- Expected: callable hooks, or the watcher ported.
+- Workaround: reload side effects become counters
+  (`on_updated`) and returned traces (location watcher /
+  worktree configure calls); the differential compares the
+  traces against the oracle's recorded calls.
+
+## G56. Config.t reduced to the fields read (config_observers)
+
+- Construct: observers read `Config.t` fields (shell,
+  snapshots, extra) from the full config record
+  (lib/config_observers.ml, lib/config.ml).
+- Repro (2026-12-20): `Config` is not ported yet; the full
+  record shape is unavailable (G36 pattern).
+- Expected: Config ported, or a shared face crate.
+- Workaround: `Config.t` is reduced to the fields this
+  module reads (`CoConfig`: shell, snapshots, extra); the
+  oracle's stub config face exposes the same fields.

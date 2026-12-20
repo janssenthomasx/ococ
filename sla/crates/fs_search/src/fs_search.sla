@@ -1,0 +1,619 @@
+// fs_search: SLA port of lib/fs_search.ml (fff DP scoring, ripgrep
+// index layer, walk fallback, per-directory 10s index cache).
+//
+// Modeling notes (see sla/GAPS.md G47-G49):
+// - Environment facts (OPENCODE_DISABLE_FFF, HOME, Win32, .git
+//   existence) are injected via FsEnv instead of read from the OS.
+// - The ripgrep subprocess is injected via FsRg (present/code/lines
+//   or error); the filesystem walk runs over a flat DFS pre-order
+//   node list (FsNode with subtree sizes) instead of readdir/lstat.
+//   Walk output order follows the injected child order; the
+//   original order is readdir-defined.
+// - Time is an injected millisecond clock (now_ms) for the cache TTL.
+// - The ripgrep branch ranking (Fuzzy.go) is injected as a rank
+//   index list; fuzzysort itself is not ported here.
+
+@import "../../str_util/src/str_util.sla"
+
+fn fs_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn fs_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: u64 = str_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out.push((c + 32) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fs_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ca: u64 = str_byte(a, i);
+        let cb: u64 = str_byte(b, i);
+        if ca < cb { return -1; };
+        if ca > cb { return 1; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn fs_contains(hay: Str, needle: Str) -> bool {
+    if needle.len == 0 { return false; };
+    if needle.len > hay.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= hay.len {
+        if str_equal(str_sub(hay, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fs_boundary(path: Str, pos: u64) -> bool {
+    if pos == 0 { return true; };
+    let prev: u64 = str_byte(path, pos - 1);
+    if prev == 47 || prev == 46 || prev == 45 || prev == 95 || prev == 32 {
+        return true;
+    };
+    let cur: u64 = str_byte(path, pos);
+    return prev >= 97 && prev <= 122 && cur >= 65 && cur <= 90;
+}
+
+fn fs_dp_at(dp: &Vec<i64>, width: u64, qi: u64, pi: u64) -> i64 {
+    return dp[qi * width + pi];
+}
+
+fn fs_fff_dp_best(q: Str, p: Str, query: Str, path: Str) -> i64 {
+    let qn: u64 = q.len;
+    let pn: u64 = p.len;
+    let width: u64 = pn + 1;
+    let neg: i64 = -1000000;
+    let dp: Vec<i64> = Vec::new();
+    let total: u64 = (qn + 1) * width;
+    let t: u64 = 0;
+    while t < total {
+        dp.push(neg);
+        t = t + 1;
+    }
+    let pi0: u64 = 0;
+    while pi0 <= pn {
+        dp[pi0] = 0;
+        pi0 = pi0 + 1;
+    }
+    let qi: u64 = 1;
+    while qi <= qn {
+        let pi: u64 = 1;
+        while pi <= pn {
+            if str_byte(q, qi - 1) == str_byte(p, pi - 1) {
+                let bonus: i64 = 10;
+                if fs_boundary(path, pi - 1) { bonus = bonus + 18; };
+                if str_byte(query, qi - 1) == str_byte(path, pi - 1) { bonus = bonus + 2; };
+                let from_gap: i64 = neg;
+                if qi == 1 {
+                    let lead: i64 = (pi - 1) as i64;
+                    if lead > 20 { lead = 20; };
+                    from_gap = bonus - lead;
+                } else {
+                    let best: i64 = neg;
+                    let prev: u64 = qi - 1;
+                    while prev + 1 < pi {
+                        let cell: i64 = fs_dp_at(&dp, width, qi - 1, prev);
+                        if cell > neg / 2 {
+                            let gap: i64 = (pi - 1 - prev) as i64;
+                            if gap > 12 { gap = 12; };
+                            if cell - gap > best { best = cell - gap; };
+                        };
+                        prev = prev + 1;
+                    }
+                    if best > neg / 2 { from_gap = best + bonus; };
+                };
+                let from_consecutive: i64 = neg;
+                if qi > 1 {
+                    let cell: i64 = fs_dp_at(&dp, width, qi - 1, pi - 1);
+                    if cell > neg / 2 { from_consecutive = cell + bonus + 14; };
+                };
+                let cell_best: i64 = from_gap;
+                if from_consecutive > cell_best { cell_best = from_consecutive; };
+                dp[qi * width + pi] = cell_best;
+            };
+            pi = pi + 1;
+        }
+        qi = qi + 1;
+    }
+    let best: i64 = neg;
+    let pi: u64 = qn;
+    while pi <= pn {
+        let cell: i64 = fs_dp_at(&dp, width, qn, pi);
+        if cell > best { best = cell; };
+        pi = pi + 1;
+    }
+    return best;
+}
+
+fn fs_lcs_len(q: Str, p: Str) -> i64 {
+    let qn: u64 = q.len;
+    let pn: u64 = p.len;
+    let prev: Vec<i64> = Vec::new();
+    let t: u64 = 0;
+    while t <= pn {
+        prev.push(0);
+        t = t + 1;
+    }
+    let qi: u64 = 0;
+    while qi < qn {
+        let cur: Vec<i64> = Vec::new();
+        let u: u64 = 0;
+        while u <= pn {
+            cur.push(0);
+            u = u + 1;
+        }
+        let pi: u64 = 0;
+        while pi < pn {
+            if str_byte(q, qi) == str_byte(p, pi) {
+                cur[pi + 1] = prev[pi] + 1;
+            } else {
+                let m: i64 = prev[pi + 1];
+                if cur[pi] > m { m = cur[pi]; };
+                cur[pi + 1] = m;
+            };
+            pi = pi + 1;
+        }
+        let v: u64 = 0;
+        while v <= pn {
+            prev[v] = cur[v];
+            v = v + 1;
+        }
+        qi = qi + 1;
+    }
+    return prev[pn];
+}
+
+fn fs_basename(p: Str) -> Str {
+    let pn: u64 = p.len;
+    let slash: i64 = -1;
+    let i: u64 = 0;
+    while i < pn {
+        if str_byte(p, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash >= 0 && (slash as u64) + 1 < pn {
+        return str_sub(p, (slash as u64) + 1, pn - (slash as u64) - 1);
+    };
+    return str_sub(p, 0, pn);
+}
+
+fn fs_stem(basename: Str) -> Str {
+    let n: u64 = basename.len;
+    let dot: i64 = -1;
+    let i: u64 = 0;
+    while i < n {
+        if str_byte(basename, i) == 46 { dot = i as i64; };
+        i = i + 1;
+    }
+    if dot > 0 {
+        return str_sub(basename, 0, dot as u64);
+    };
+    return str_sub(basename, 0, n);
+}
+
+fn fs_fff_score(query: Str, path: Str) -> Option<i64> {
+    let q: Str = fs_lower(query);
+    let p: Str = fs_lower(path);
+    let qn: u64 = q.len;
+    let pn: u64 = p.len;
+    let neg: i64 = -1000000;
+    let base: Option<i64> = None;
+    if qn == 0 {
+        base = Some(0);
+    } else {
+        let best: i64 = fs_fff_dp_best(str_sub(q, 0, q.len), str_sub(p, 0, p.len), str_sub(query, 0, query.len), str_sub(path, 0, path.len));
+        if best > neg / 2 { base = Some(best); };
+    };
+    match base {
+        None => {
+            let matched: i64 = fs_lcs_len(str_sub(q, 0, q.len), str_sub(p, 0, p.len));
+            if qn >= 3 && matched * 2 >= (qn as i64) {
+                return Some(matched * 2 - 50);
+            };
+            return None;
+        },
+        Some(score) => {
+            let basename: Str = fs_basename(str_sub(p, 0, p.len));
+            let stem: Str = fs_stem(str_sub(basename, 0, basename.len));
+            let total: i64 = score;
+            if str_equal(basename, q) || str_equal(stem, q) { total = total + 220; };
+            if basename.len >= qn && str_equal(str_sub(basename, 0, qn), q) { total = total + 90; };
+            if fs_contains(str_sub(basename, 0, basename.len), str_sub(q, 0, q.len)) { total = total + 60; };
+            if fs_contains(str_sub(p, 0, p.len), str_sub(q, 0, q.len)) { total = total + 25; };
+            let depth: i64 = 0;
+            let i: u64 = 0;
+            while i < pn {
+                if str_byte(p, i) == 47 { depth = depth + 1; };
+                i = i + 1;
+            }
+            let len_pen: i64 = (pn / 8) as i64;
+            if len_pen > 12 { len_pen = 12; };
+            return Some(total - depth * 4 - len_pen);
+        },
+    };
+    return None;
+}
+
+fn fs_seen_contains(seen: &Vec<Str>, dir: Str) -> bool {
+    let i: u64 = 0;
+    while i < seen.len() {
+        if str_equal(seen[i], dir) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fs_directories_of(files: &Vec<Str>) -> Vec<Str> {
+    let seen: Vec<Str> = Vec::new();
+    let dirs: Vec<Str> = Vec::new();
+    let fi: u64 = 0;
+    while fi < files.len() {
+        let file: Str = files[fi];
+        let acc: Str = fs_lit("");
+        let start: u64 = 0;
+        let i: u64 = 0;
+        while i < file.len {
+            if str_byte(file, i) == 47 {
+                let part: Str = str_sub(file, start, i - start);
+                acc = str_cat(acc, part);
+                acc = str_cat(acc, fs_lit("/"));
+                if !fs_seen_contains(&seen, str_sub(acc, 0, acc.len)) {
+                    seen.push(str_sub(acc, 0, acc.len));
+                    dirs.push(str_sub(acc, 0, acc.len));
+                };
+                start = i + 1;
+            };
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+    return dirs;
+}
+
+fn fs_trim(text: Str) -> Str {
+    let n: u64 = text.len;
+    let a: u64 = 0;
+    while a < n && (str_byte(text, a) == 32 || str_byte(text, a) == 9) {
+        a = a + 1;
+    }
+    let b: u64 = n;
+    while b > 0 && (str_byte(text, b - 1) == 32 || str_byte(text, b - 1) == 9) {
+        b = b - 1;
+    }
+    if b <= a { return fs_lit(""); };
+    return str_sub(text, a, b - a);
+}
+
+fn fs_truthy(value: Str) -> bool {
+    if str_equal(value, fs_lit("1")) { return true; };
+    return str_equal(fs_lower(str_sub(value, 0, value.len)), fs_lit("true"));
+}
+
+struct FsEnv {
+    disable: Option<Str>,
+    win32: bool,
+    git_exists: bool,
+    home: Option<Str>,
+    directory: Str,
+}
+
+fn fs_fff_enabled(env: &FsEnv) -> bool {
+    let gate: bool = false;
+    match env.disable {
+        None => { gate = !env.win32; },
+        Some(value) => { gate = !fs_truthy(value); },
+    };
+    if !gate { return false; };
+    if !env.git_exists { return false; };
+    let home: Str = fs_lit("");
+    match env.home {
+        None => {},
+        Some(h) => { home = h; },
+    };
+    return !str_equal(env.directory, home);
+}
+
+struct FsRg {
+    present: bool,
+    error: bool,
+    code: i64,
+    lines: Vec<Str>,
+}
+
+fn fs_clone_lines(lines: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < lines.len() {
+        out.push(lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fs_rg_files(rg: &FsRg) -> Option<Vec<Str>> {
+    if !rg.present { return None; };
+    if rg.error { return None; };
+    if rg.code == 0 || rg.lines.len() > 0 {
+        return Some(fs_clone_lines(&rg.lines));
+    };
+    return None;
+}
+
+struct FsNode {
+    name: Str,
+    kind: i64,
+    size: u64,
+}
+
+fn fs_walk_dir(nodes: &Vec<FsNode>, idx: u64, relative: Str, depth: i64, files: Vec<Str>) -> Vec<Str> {
+    if depth > 32 { return files; };
+    if files.len() >= 100000 { return files; };
+    let end: u64 = idx + nodes[idx].size;
+    let child: u64 = idx + 1;
+    while child < end {
+        let node_name: Str = nodes[child].name;
+        if !str_equal(node_name, fs_lit(".git")) {
+            let child_rel: Str = node_name;
+            if relative.len > 0 {
+                child_rel = str_cat(relative, fs_lit("/"));
+                child_rel = str_cat(child_rel, node_name);
+            };
+            if nodes[child].kind == 0 {
+                files = fs_walk_dir(nodes, child, child_rel, depth + 1, files);
+            } else if nodes[child].kind == 1 {
+                files.push(child_rel);
+            };
+        };
+        child = child + nodes[child].size;
+    }
+    return files;
+}
+
+fn fs_walk_files(nodes: &Vec<FsNode>) -> Vec<Str> {
+    let files: Vec<Str> = Vec::new();
+    if nodes.len() == 0 { return files; };
+    return fs_walk_dir(nodes, 0, fs_lit(""), 0, files);
+}
+
+struct FsCacheEntry {
+    dir: Str,
+    at_ms: i64,
+    files: Vec<Str>,
+}
+
+struct FsCache {
+    entries: Vec<FsCacheEntry>,
+}
+
+struct FsIndexOut {
+    cache: FsCache,
+    files: Vec<Str>,
+}
+
+fn fs_index(cache: FsCache, now_ms: i64, rg: &FsRg, nodes: &Vec<FsNode>, directory: Str) -> FsIndexOut {
+    let i: u64 = 0;
+    while i < cache.entries.len() {
+        if str_equal(cache.entries[i].dir, directory) {
+            if now_ms - cache.entries[i].at_ms < 10000 {
+                let hit_files: Vec<Str> = fs_clone_lines(&cache.entries[i].files);
+                return FsIndexOut { cache: cache, files: hit_files };
+            };
+        };
+        i = i + 1;
+    }
+    let files: Vec<Str> = Vec::new();
+    match fs_rg_files(rg) {
+        Some(rg_lines) => { files = rg_lines; },
+        None => { files = fs_walk_files(nodes); },
+    };
+    let replaced: bool = false;
+    let j: u64 = 0;
+    while j < cache.entries.len() {
+        if str_equal(cache.entries[j].dir, directory) {
+            cache.entries[j].at_ms = now_ms;
+            cache.entries[j].files = fs_clone_lines(&files);
+            replaced = true;
+        };
+        j = j + 1;
+    }
+    if !replaced {
+        cache.entries.push(FsCacheEntry { dir: directory, at_ms: now_ms, files: fs_clone_lines(&files) });
+    };
+    return FsIndexOut { cache: cache, files: files };
+}
+
+struct FsEntry {
+    path: Str,
+    kind: Str,
+}
+
+fn fs_entry_depth(path: Str) -> i64 {
+    let depth: i64 = 1;
+    let i: u64 = 0;
+    while i < path.len {
+        if str_byte(path, i) == 47 { depth = depth + 1; };
+        i = i + 1;
+    }
+    return depth;
+}
+
+fn fs_empty_cmp(a: &FsEntry, b: &FsEntry) -> i64 {
+    let da: i64 = fs_entry_depth(a.path);
+    let db: i64 = fs_entry_depth(b.path);
+    if da < db { return -1; };
+    if da > db { return 1; };
+    if a.path.len < b.path.len { return -1; };
+    if a.path.len > b.path.len { return 1; };
+    return fs_str_cmp(a.path, b.path);
+}
+
+fn fs_sort_empty(items: Vec<FsEntry>) -> Vec<FsEntry> {
+    let i: u64 = 1;
+    while i < items.len() {
+        let key: FsEntry = items[i];
+        let j: u64 = i;
+        while j > 0 && fs_empty_cmp(&items[j - 1], &key) > 0 {
+            items[j] = items[j - 1];
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+    return items;
+}
+
+struct FsScored {
+    score: i64,
+    entry: FsEntry,
+}
+
+fn fs_scored_cmp(a: &FsScored, b: &FsScored) -> i64 {
+    if a.score > b.score { return -1; };
+    if a.score < b.score { return 1; };
+    if a.entry.path.len < b.entry.path.len { return -1; };
+    if a.entry.path.len > b.entry.path.len { return 1; };
+    return fs_str_cmp(a.entry.path, b.entry.path);
+}
+
+fn fs_sort_scored(items: Vec<FsScored>) -> Vec<FsScored> {
+    let i: u64 = 1;
+    while i < items.len() {
+        let key: FsScored = items[i];
+        let j: u64 = i;
+        while j > 0 && fs_scored_cmp(&items[j - 1], &key) > 0 {
+            items[j] = items[j - 1];
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+    return items;
+}
+
+fn fs_take(items: Vec<FsEntry>, limit: i64) -> Vec<FsEntry> {
+    let out: Vec<FsEntry> = Vec::new();
+    if limit <= 0 { return out; };
+    let i: u64 = 0;
+    while i < items.len() && (i as i64) < limit {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fs_clone_entry(entry: &FsEntry) -> FsEntry {
+    return FsEntry { path: entry.path, kind: entry.kind };
+}
+
+fn fs_build_items(files: &Vec<Str>, directories: &Vec<Str>, kind: Option<Str>) -> Vec<FsEntry> {
+    let items: Vec<FsEntry> = Vec::new();
+    let want_files: bool = true;
+    let want_dirs: bool = true;
+    match kind {
+        Some(k) => {
+            if str_equal(k, fs_lit("file")) { want_dirs = false; };
+            if str_equal(k, fs_lit("directory")) { want_files = false; };
+        },
+        None => {},
+    };
+    if want_files {
+        let i: u64 = 0;
+        while i < files.len() {
+            items.push(FsEntry { path: files[i], kind: fs_lit("file") });
+            i = i + 1;
+        }
+    };
+    if want_dirs {
+        let i: u64 = 0;
+        while i < directories.len() {
+            items.push(FsEntry { path: directories[i], kind: fs_lit("directory") });
+            i = i + 1;
+        }
+    };
+    return items;
+}
+
+struct FsFindOut {
+    cache: FsCache,
+    entries: Vec<FsEntry>,
+}
+
+fn fs_find(cache: FsCache, now_ms: i64, rg: &FsRg, nodes: &Vec<FsNode>, env: &FsEnv, query: Str, kind: Option<Str>, limit: i64, fuzzy_rank: &Vec<i64>) -> FsFindOut {
+    let idx: FsIndexOut = fs_index(cache, now_ms, rg, nodes, str_sub(env.directory, 0, env.directory.len));
+    cache = idx.cache;
+    let files: Vec<Str> = idx.files;
+    let directories: Vec<Str> = fs_directories_of(&files);
+    let items: Vec<FsEntry> = fs_build_items(&files, &directories, kind);
+    if fs_fff_enabled(env) {
+        let trimmed: Str = fs_trim(str_sub(query, 0, query.len));
+        if trimmed.len == 0 {
+            let sorted: Vec<FsEntry> = fs_sort_empty(items);
+            let with_root: Vec<FsEntry> = Vec::new();
+            let is_file_kind: bool = false;
+            match kind {
+                Some(k) => {
+                    if str_equal(k, fs_lit("file")) { is_file_kind = true; };
+                },
+                None => {},
+            };
+            if !is_file_kind {
+                with_root.push(FsEntry { path: fs_lit("/"), kind: fs_lit("directory") });
+            };
+            let i: u64 = 0;
+            while i < sorted.len() {
+                with_root.push(fs_clone_entry(&sorted[i]));
+                i = i + 1;
+            }
+            return FsFindOut { cache: cache, entries: fs_take(with_root, limit) };
+        };
+        let scored: Vec<FsScored> = Vec::new();
+        let i: u64 = 0;
+        while i < items.len() {
+            match fs_fff_score(str_sub(trimmed, 0, trimmed.len), str_sub(items[i].path, 0, items[i].path.len)) {
+                Some(score) => {
+                    scored.push(FsScored { score: score, entry: fs_clone_entry(&items[i]) });
+                },
+                None => {},
+            };
+            i = i + 1;
+        }
+        let sorted: Vec<FsScored> = fs_sort_scored(scored);
+        let out: Vec<FsEntry> = Vec::new();
+        let j: u64 = 0;
+        while j < sorted.len() {
+            out.push(fs_clone_entry(&sorted[j].entry));
+            j = j + 1;
+        }
+        return FsFindOut { cache: cache, entries: fs_take(out, limit) };
+    };
+    if query.len == 0 {
+        return FsFindOut { cache: cache, entries: Vec::new() };
+    };
+    let out: Vec<FsEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < fuzzy_rank.len() {
+        let at: i64 = fuzzy_rank[i];
+        if at >= 0 && (at as u64) < items.len() {
+            out.push(fs_clone_entry(&items[at as u64]));
+        };
+        i = i + 1;
+    }
+    return FsFindOut { cache: cache, entries: out };
+}
