@@ -1,0 +1,4 @@
+name = "provider_alibaba"
+deps = ["str_util", "float_bits_util", "message"]
+entry = "src/provider_alibaba.sla"
+oracle = "lib/provider_alibaba.ml (+ mirror stubs for provider_openai/provider_anthropic/provider_responses/ai_core/stream/turn/message in tests/stubs/)"

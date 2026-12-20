@@ -201,4 +201,5 @@ members = [
     "plugin_wiring",
     "effort_updates",
     "aisdk_native",
+    "provider_alibaba",
 ]

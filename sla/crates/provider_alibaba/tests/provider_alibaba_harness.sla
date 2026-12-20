@@ -1,0 +1,1645 @@
+// Differential harness: prints the same canonical lines as
+// provider_alibaba_oracle.ml (real lib/provider_alibaba.ml
+// against tests/stubs/ mirrors).
+@import "../src/provider_alibaba.sla"
+
+fn h_s(s: string) -> Str { return pa_s(s); }
+
+fn h_out(label: string, value: Str) {
+    str_println(pa_cat3(pa_s(label), pa_s(" "), value));
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        out = h_esc_byte(out, b);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_esc_byte(out: Vec<u8>, b: i64) -> Vec<u8> {
+    if b == 34 {
+        out = pa_push_byte(out, 92);
+        return pa_push_byte(out, 34);
+    };
+    if b == 92 {
+        out = pa_push_byte(out, 92);
+        return pa_push_byte(out, 92);
+    };
+    if b < 32 || b == 127 {
+        return h_esc_unicode(out, b);
+    };
+    return pa_push_byte(out, b);
+}
+
+fn h_hex_digit(n: i64) -> i64 {
+    if n < 10 { return 48 + n; };
+    return 97 + n - 10;
+}
+
+fn h_esc_unicode(out: Vec<u8>, b: i64) -> Vec<u8> {
+    out = pa_push_byte(out, 92);
+    out = pa_push_byte(out, 117);
+    out = pa_push_byte(out, 48);
+    out = pa_push_byte(out, 48);
+    out = pa_push_byte(out, h_hex_digit(b >> 4));
+    out = pa_push_byte(out, h_hex_digit(b & 15));
+    return out;
+}
+
+fn h_bits_hex(bits: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nibble: i64 = ((bits >> ((4 * i) as u64)) & 15) as i64;
+        out = pa_push_byte(out, h_hex_digit(nibble));
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_i64_str(v: i64) -> Str {
+    if v == 0 { return h_s("0"); };
+    let negative: bool = v < 0;
+    let n: i64 = v;
+    if negative { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits = pa_push_byte(digits, 48 + (n % 10));
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if negative { out = pa_push_byte(out, 45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out = pa_push_byte(out, digits[i] as i64);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_json(j: Json) -> Str {
+    return match j {
+        Json::Null => { h_s("null") },
+        Json::Bool(b) => { h_bool_str(b) },
+        Json::Int(i) => { h_i64_str(i) },
+        Json::Float(bits) => { pa_cat(h_s("f:"), h_bits_hex(bits)) },
+        Json::Text(s) => { h_quoted(s) },
+        Json::Arr(items) => { h_json_arr(&items) },
+        Json::Obj(fields) => { h_json_obj(&fields) }
+    };
+}
+
+fn h_bool_str(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+
+fn h_quoted(s: Str) -> Str {
+    return pa_cat3(h_s("\""), h_esc(s), h_s("\""));
+}
+
+fn h_json_arr(items: &Vec<Json>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = pa_cat(out, h_s(",")); };
+        out = pa_cat(out, h_json(pa_clone(&items[i])));
+        i = i + 1;
+    }
+    return pa_cat(out, h_s("]"));
+}
+
+fn h_json_obj(fields: &Vec<JsonField>) -> Str {
+    let out: Str = h_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = pa_cat(out, h_s(",")); };
+        out = pa_cat(out, h_quoted(fields[i].key));
+        out = pa_cat(out, h_s(":"));
+        out = pa_cat(out, h_json(pa_clone(&fields[i].value)));
+        i = i + 1;
+    }
+    return pa_cat(out, h_s("}"));
+}
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { h_esc(s) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_opt_int(v: Option<i64>) -> Str {
+    return match v {
+        Some(i) => { h_i64_str(i) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_opt_bool(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => {
+            if b { h_s("1") } else { h_s("0") }
+        },
+        None => { h_s("-") }
+    };
+}
+
+fn h_join(parts: Vec<Str>, sep: string) -> Str {
+    let sep_str: Str = pa_s(sep);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = pa_cat(out, sep_str); };
+        out = pa_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_strs(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn h_error(e: &PaError) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, h_esc(e.message));
+    parts = pa_spush(parts, h_esc(e.problem));
+    parts = pa_spush(parts, h_opt_int(e.status));
+    parts = pa_spush(parts, h_opt_str(e.code));
+    parts = pa_spush(parts, h_opt_int(e.retry_after_ms));
+    parts = pa_spush(parts, h_opt_str(e.body));
+    parts = pa_spush(parts, h_opt_str(e.http));
+    parts = pa_spush(parts, h_opt_str(e.cause));
+    return h_join(parts, "|");
+}
+
+fn h_result_json(result: Result<Json, PaError>) -> Str {
+    return match result {
+        Ok(j) => { pa_cat(h_s("Ok "), h_json(j)) },
+        Err(e) => { pa_cat(h_s("Err "), h_error(&e)) }
+    };
+}
+
+fn h_event_field(event: &Json, name: string) -> Json {
+    return match pa_field(name, event) {
+        Some(v) => { v },
+        None => { Json::Null }
+    };
+}
+
+fn h_event_str_field(event: &Json, name: string) -> Str {
+    return match pa_string_field(name, event) {
+        Some(v) => { h_esc(v) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_event_opt_str_field(event: &Json, name: string) -> Str {
+    return match h_event_field(event, name) {
+        Json::Text(v) => { h_esc(v) },
+        _ => { h_s("-") }
+    };
+}
+
+fn h_event_opt_bool_field(event: &Json, name: string) -> Str {
+    return match h_event_field(event, name) {
+        Json::Bool(b) => {
+            if b { h_s("1") } else { h_s("0") }
+        },
+        _ => { h_s("-") }
+    };
+}
+
+fn h_event_native_field(event: &Json, name: string) -> Str {
+    return match h_event_field(event, name) {
+        Json::Obj(fields) => { h_json_obj(&fields) },
+        _ => { h_s("-") }
+    };
+}
+
+fn h_event(event: &Json) -> Str {
+    let kind: Str = match pa_string_field("kind", event) {
+        Some(k) => { k },
+        None => { h_s("") }
+    };
+    if str_equal(kind, pa_s("tool-call")) {
+        return h_event_call(event);
+    };
+    if str_equal(kind, pa_s("tool-result")) {
+        return h_event_result(event);
+    };
+    return pa_cat(h_s("raw|"), h_json(h_event_field(event, "value")));
+}
+
+fn h_event_call(event: &Json) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, h_s("tool-call"));
+    parts = pa_spush(parts, h_event_str_field(event, "id"));
+    parts = pa_spush(parts, h_event_str_field(event, "name"));
+    parts = pa_spush(parts, h_event_opt_str_field(event, "namespace"));
+    parts = pa_spush(parts, h_json(h_event_field(event, "input")));
+    parts = pa_spush(parts,
+        h_event_opt_bool_field(event, "providerExecuted"));
+    parts = pa_spush(parts, h_event_native_field(event, "native"));
+    return h_join(parts, "|");
+}
+
+fn h_event_result(event: &Json) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, h_s("tool-result"));
+    parts = pa_spush(parts, h_event_str_field(event, "id"));
+    parts = pa_spush(parts, h_event_str_field(event, "name"));
+    parts = pa_spush(parts, h_event_opt_str_field(event, "namespace"));
+    parts = pa_spush(parts, h_json(h_event_field(event, "result")));
+    parts = pa_spush(parts,
+        h_event_opt_bool_field(event, "providerExecuted"));
+    parts = pa_spush(parts, h_event_native_field(event, "native"));
+    parts = pa_spush(parts, h_event_native_field(event, "metadata"));
+    return h_join(parts, "|");
+}
+
+fn h_result_events(result: Result<Vec<Json>, PaError>) -> Str {
+    return match result {
+        Ok(events) => { h_events_ok(&events) },
+        Err(e) => { pa_cat(h_s("Err "), h_error(&e)) }
+    };
+}
+
+fn h_events_ok(events: &Vec<Json>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(events) {
+        parts = pa_spush(parts, h_event(&events[i]));
+        i = i + 1;
+    }
+    return pa_cat3(h_s("Ok ["), h_join(parts, ";"), h_s("]"));
+}
+
+// --- construction helpers ---
+
+fn h_obj1(k1: string, v1: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, k1, v1);
+    return pa_jobj(fields);
+}
+
+fn h_obj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, k1, v1);
+    fields = pa_fpush(fields, k2, v2);
+    return pa_jobj(fields);
+}
+
+fn h_obj3(k1: string, v1: Json, k2: string, v2: Json, k3: string, v3: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, k1, v1);
+    fields = pa_fpush(fields, k2, v2);
+    fields = pa_fpush(fields, k3, v3);
+    return pa_jobj(fields);
+}
+
+fn h_str(s: string) -> Json { return pa_jstr_lit(s); }
+fn h_int(i: i64) -> Json { return Json::Int(i); }
+fn h_bool(b: bool) -> Json { return Json::Bool(b); }
+fn h_float(f: f64) -> Json { return Json::Float(f64_to_bits(f)); }
+
+fn h_arr1(v1: Json) -> Json {
+    let items: Vec<Json> = Vec::new();
+    items = pa_jpush(items, v1);
+    return pa_jarr(items);
+}
+
+fn h_arr2(v1: Json, v2: Json) -> Json {
+    let items: Vec<Json> = Vec::new();
+    items = pa_jpush(items, v1);
+    items = pa_jpush(items, v2);
+    return pa_jarr(items);
+}
+
+fn h_tool(name: string, freeform: Option<Str>) -> PaTool {
+    let name_str: Str = pa_s(name);
+    return pa_tool(name_str, pa_cat(h_s("desc-"), name_str),
+        h_obj1("type", h_str("object")), None, None, freeform);
+}
+
+fn h_call(id: string, name: string) -> PaToolCall {
+    let id_str: Str = pa_s(id);
+    return pa_tool_call(id_str, pa_s(name),
+        h_obj1("q", pa_jstr(id_str)), None);
+}
+
+fn h_text_part(s: string) -> PaContentPart {
+    return pa_text_part(pa_s(s));
+}
+
+fn h_media_part(source: string, media_type: string, filename: Option<Str>, native: Option<Json>) -> PaContentPart {
+    return pa_media_part(pa_s(source), pa_s(media_type), filename, native);
+}
+
+fn h_push_chat(items: Vec<PaChatMessage>, item: PaChatMessage) -> Vec<PaChatMessage> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_messages(items: Vec<PaMessagesMessage>, item: PaMessagesMessage) -> Vec<PaMessagesMessage> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_po(items: Vec<PoMessage>, item: PoMessage) -> Vec<PoMessage> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_tool(items: Vec<PaTool>, item: PaTool) -> Vec<PaTool> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_call(items: Vec<PaToolCall>, item: PaToolCall) -> Vec<PaToolCall> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_part(items: Vec<PaContentPart>, item: PaContentPart) -> Vec<PaContentPart> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_reasoning(items: Vec<PaReasoningPart>, item: PaReasoningPart) -> Vec<PaReasoningPart> {
+    items.push(item);
+    return items;
+}
+
+fn h_push_hosted(items: Vec<PaHostedTool>, item: PaHostedTool) -> Vec<PaHostedTool> {
+    items.push(item);
+    return items;
+}
+
+fn h_hint(ttl: Option<Str>) -> PaHint { return PaHint { ttl: ttl }; }
+
+fn h_some_str(s: string) -> Option<Str> { return Some(pa_s(s)); }
+
+fn h_const() {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, pa_provider_id());
+    parts = pa_spush(parts, pa_chat_adapter());
+    parts = pa_spush(parts, pa_messages_adapter());
+    parts = pa_spush(parts, pa_responses_adapter());
+    parts = pa_spush(parts, pa_responses_name());
+    parts = pa_spush(parts, pa_chat_api_name());
+    parts = pa_spush(parts, pa_messages_api_name());
+    parts = pa_spush(parts, pa_responses_api_name());
+    parts = pa_spush(parts, pa_chat_path());
+    parts = pa_spush(parts, pa_messages_path());
+    parts = pa_spush(parts, pa_responses_path());
+    parts = pa_spush(parts, h_join(pa_env_keys(), ","));
+    parts = pa_spush(parts, pa_max_tokens_field());
+    parts = pa_spush(parts, pa_reasoning_field());
+    parts = pa_spush(parts, h_s("false"));
+    parts = pa_spush(parts, h_s("false"));
+    h_out("const", h_join(parts, "|"));
+}
+
+fn h_cache_targets_one(model: string) {
+    let model_str: Str = pa_s(model);
+    let value: Str = match pa_cache_targets(model_str) {
+        Some(xs) => { h_join(xs, ",") },
+        None => { h_s("-") }
+    };
+    h_out2(h_s("cache-targets"), h_esc(model_str), value);
+}
+
+fn h_out2(a: Str, b: Str, value: Str) {
+    str_println(pa_cat3(pa_cat3(a, h_s(" "), b), h_s(" "), value));
+}
+
+fn h_cache_targets() {
+    h_cache_targets_one("qwen");
+    h_cache_targets_one("QWEN3-coder");
+    h_cache_targets_one("qwe");
+    h_cache_targets_one("qwenx");
+    h_cache_targets_one("xqwen");
+    h_cache_targets_one("");
+    h_cache_targets_one("QwEn-");
+    h_cache_targets_one("qw");
+}
+
+fn h_placement(label: string, region: Option<Str>, workspace_id: Option<Str>, base_url: Option<Str>) {
+    let value: Str = match pa_resolve_placement(region, workspace_id, base_url) {
+        Ok(p) => { h_placement_value(&p) },
+        Err(e) => { pa_cat(h_s("Err "), h_error(&e)) }
+    };
+    h_out2(h_s("placement"), pa_s(label), value);
+}
+
+fn h_placement_value(p: &PaPlacement) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, p.chat_base_url);
+    parts = pa_spush(parts, p.messages_base_url);
+    parts = pa_spush(parts, p.responses_base_url);
+    parts = pa_spush(parts, p.image_base_url);
+    parts = pa_spush(parts, pa_base_url_of(p, pa_s("messages")));
+    parts = pa_spush(parts, pa_base_url_of(p, pa_s("responses")));
+    parts = pa_spush(parts, pa_base_url_of(p, pa_s("chat")));
+    parts = pa_spush(parts, pa_base_url_of(p, pa_s("bogus")));
+    parts = pa_spush(parts, pa_base_url_of(p, pa_s("")));
+    return h_join(parts, "|");
+}
+
+fn h_placements() {
+    h_placement("base", None, None, h_some_str("https://example.test/v1"));
+    h_placement("base-wins", h_some_str("nowhere"), h_some_str("ws"),
+        h_some_str(""));
+    h_placement("intl", h_some_str("ap-southeast-1"), None, None);
+    h_placement("beijing", h_some_str("cn-beijing"), None, None);
+    h_placement("hongkong", h_some_str("cn-hongkong"), None, None);
+    h_placement("us", h_some_str("us-east-1"), None, None);
+    h_placement("ws-known", h_some_str("cn-beijing"), h_some_str("ws42"),
+        None);
+    h_placement("ws-unknown", h_some_str("eu-west-1"), h_some_str("ws42"),
+        None);
+    h_placement("unknown", h_some_str("eu-west-1"), None, None);
+    h_placement("empty-region", h_some_str(""), None, None);
+    h_placement("none", None, None, None);
+    h_placement("ws-no-region", None, h_some_str("ws42"), None);
+}
+
+fn h_env1(k1: string, v1: string) -> Vec<PaEnvPair> {
+    let env: Vec<PaEnvPair> = Vec::new();
+    env.push(PaEnvPair { key: pa_s(k1), value: pa_s(v1) });
+    return env;
+}
+
+fn h_env2(k1: string, v1: string, k2: string, v2: string) -> Vec<PaEnvPair> {
+    let env: Vec<PaEnvPair> = h_env1(k1, v1);
+    env.push(PaEnvPair { key: pa_s(k2), value: pa_s(v2) });
+    return env;
+}
+
+fn h_headers_str(headers: Vec<PaHeader>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        parts = pa_spush(parts,
+            pa_cat3(headers[i].name, h_s("="), headers[i].value));
+        i = i + 1;
+    }
+    return h_join(parts, ";");
+}
+
+fn h_auth(label: string, api_key: Option<Str>, custom: Option<PaHeader>, env: Vec<PaEnvPair>) {
+    let first: Str = h_headers_str(
+        pa_auth_headers(api_key, h_clone_custom(&custom), &env));
+    let second: Str = h_headers_str(
+        pa_messages_headers(api_key, custom, &env));
+    h_out2(h_s("auth"), pa_s(label),
+        pa_cat3(first, h_s(" || "), second));
+}
+
+fn h_clone_custom(custom: &Option<PaHeader>) -> Option<PaHeader> {
+    return match custom {
+        Some(header) => {
+            Some(PaHeader { name: header.name, value: header.value })
+        },
+        None => { None }
+    };
+}
+
+fn h_header(name: string, value: string) -> Option<PaHeader> {
+    return Some(PaHeader { name: pa_s(name), value: pa_s(value) });
+}
+
+fn h_auths() {
+    h_auth("custom", h_some_str("k"), h_header("x-key", "v"),
+        h_env1("DASHSCOPE_API_KEY", "d"));
+    h_auth("explicit", h_some_str("k"), None,
+        h_env1("DASHSCOPE_API_KEY", "d"));
+    h_auth("explicit-empty", h_some_str(""), None,
+        h_env1("DASHSCOPE_API_KEY", "d"));
+    h_auth("dash", None, None,
+        h_env2("DASHSCOPE_API_KEY", "d", "ALIBABA_API_KEY", "a"));
+    h_auth("ali", None, None, h_env1("ALIBABA_API_KEY", "a"));
+    h_auth("dash-empty", None, None,
+        h_env2("DASHSCOPE_API_KEY", "", "ALIBABA_API_KEY", "a"));
+    h_auth("both-empty", None, None,
+        h_env2("DASHSCOPE_API_KEY", "", "ALIBABA_API_KEY", ""));
+    h_auth("none", None, None, Vec::new());
+    h_auth("custom-empty", None, h_header("", ""), Vec::new());
+}
+
+fn h_hosted_one(tool: PaHostedTool) {
+    let value: Str = pa_cat3(pa_hosted_tool_description(
+        h_clone_hosted(tool)), h_s(" "),
+        h_json(pa_hosted_tool_definition(tool)));
+    h_out2(h_s("hosted"), pa_hosted_tool_type(
+        h_clone_hosted(tool)), value);
+}
+
+fn h_clone_hosted(tool: PaHostedTool) -> PaHostedTool {
+    return match tool {
+        PaHostedTool::WebSearch => { PaHostedTool::WebSearch },
+        PaHostedTool::WebExtractor => { PaHostedTool::WebExtractor },
+        PaHostedTool::CodeInterpreter => { PaHostedTool::CodeInterpreter }
+    };
+}
+
+fn h_hosted() {
+    h_hosted_one(PaHostedTool::WebSearch);
+    h_hosted_one(PaHostedTool::WebExtractor);
+    h_hosted_one(PaHostedTool::CodeInterpreter);
+}
+
+fn h_fit_one(budget: i64, max_tokens: Option<i64>) {
+    let label: Str = pa_cat3(h_s("fit "), h_i64_str(budget),
+        pa_cat(h_s(" "), h_opt_int(max_tokens)));
+    str_println(pa_cat3(label, h_s(" "),
+        h_i64_str(pa_fit_thinking_budget(budget, max_tokens))));
+}
+
+fn h_fits() {
+    h_fit_one(100, None);
+    h_fit_one(100, Some(300));
+    h_fit_one(100, Some(200));
+    h_fit_one(100, Some(199));
+    h_fit_one(1, Some(1));
+    h_fit_one(0, Some(0));
+    h_fit_one(-5, Some(10));
+    h_fit_one(10, Some(-3));
+    h_fit_one(3, Some(7));
+    h_fit_one(4, Some(7));
+}
+
+fn h_opt_case(idx: i64, native: Json) {
+    let parts: Vec<Str> = Vec::new();
+    parts = pa_spush(parts, h_show_bool("b", pa_opt_bool(&native, "b")));
+    parts = pa_spush(parts, h_show_int("i", pa_opt_int(&native, "i")));
+    parts = pa_spush(parts, h_show_float("f", pa_opt_float(&native, "f")));
+    parts = pa_spush(parts, h_show_float("fi", pa_opt_float(&native, "fi")));
+    parts = pa_spush(parts, h_show_str("s", pa_opt_string(&native, "s")));
+    parts = pa_spush(parts, h_show_obj("o", pa_opt_object(&native, "o")));
+    parts = pa_spush(parts, h_show_int("dup", pa_opt_int(&native, "dup")));
+    parts = pa_spush(parts,
+        h_show_bool("missing", pa_opt_bool(&native, "zz")));
+    h_out2(h_s("opts"), h_i64_str(idx), h_join(parts, " "));
+}
+
+fn h_show_bool(label: string, result: Result<Option<bool>, PaError>) -> Str {
+    let label_str: Str = pa_s(label);
+    return match result {
+        Ok(v) => { pa_cat3(label_str, h_s("=Ok "), h_opt_bool(v)) },
+        Err(e) => { pa_cat3(label_str, h_s("=Err "), h_error(&e)) }
+    };
+}
+
+fn h_show_int(label: string, result: Result<Option<i64>, PaError>) -> Str {
+    let label_str: Str = pa_s(label);
+    return match result {
+        Ok(v) => { pa_cat3(label_str, h_s("=Ok "), h_opt_int(v)) },
+        Err(e) => { pa_cat3(label_str, h_s("=Err "), h_error(&e)) }
+    };
+}
+
+fn h_show_float(label: string, result: Result<Option<u64>, PaError>) -> Str {
+    let label_str: Str = pa_s(label);
+    return match result {
+        Ok(v) => { pa_cat3(label_str, h_s("=Ok "), h_opt_bits(v)) },
+        Err(e) => { pa_cat3(label_str, h_s("=Err "), h_error(&e)) }
+    };
+}
+
+fn h_opt_bits(v: Option<u64>) -> Str {
+    return match v {
+        Some(bits) => { h_bits_hex(bits) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_show_str(label: string, result: Result<Option<Str>, PaError>) -> Str {
+    let label_str: Str = pa_s(label);
+    return match result {
+        Ok(v) => { pa_cat3(label_str, h_s("=Ok "), h_opt_str(v)) },
+        Err(e) => { pa_cat3(label_str, h_s("=Err "), h_error(&e)) }
+    };
+}
+
+fn h_show_obj(label: string, result: Result<Option<Json>, PaError>) -> Str {
+    let label_str: Str = pa_s(label);
+    return match result {
+        Ok(v) => { pa_cat3(label_str, h_s("=Ok "), h_opt_json_str(&v)) },
+        Err(e) => { pa_cat3(label_str, h_s("=Err "), h_error(&e)) }
+    };
+}
+
+fn h_opt_json_str(v: &Option<Json>) -> Str {
+    return match v {
+        Some(j) => { h_json(j) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_opts_native0() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "b", h_bool(true));
+    fields = pa_fpush(fields, "i", h_int(7));
+    fields = pa_fpush(fields, "f", h_float(1.5));
+    fields = h_opts_native0_rest(fields);
+    return pa_jobj(fields);
+}
+
+fn h_opts_native0_rest(fields: Vec<JsonField>) -> Vec<JsonField> {
+    fields = pa_fpush(fields, "fi", h_int(2));
+    fields = pa_fpush(fields, "s", h_str("x"));
+    fields = pa_fpush(fields, "o", h_obj1("k", h_int(1)));
+    fields = pa_fpush(fields, "dup", h_int(1));
+    fields = pa_fpush(fields, "dup", h_int(2));
+    return fields;
+}
+
+fn h_opts_native1() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "b", h_int(1));
+    fields = pa_fpush(fields, "i", h_str("x"));
+    fields = pa_fpush(fields, "f", h_str("x"));
+    fields = pa_fpush(fields, "s", h_int(1));
+    fields = pa_fpush(fields, "o", pa_jarr(Vec::new()));
+    return pa_jobj(fields);
+}
+
+fn h_opts() {
+    h_opt_case(0, h_opts_native0());
+    h_opt_case(1, h_opts_native1());
+    h_opt_case(2, pa_jobj(Vec::new()));
+    h_opt_case(3, pa_jarr(Vec::new()));
+    h_opt_case(4, h_str("nope"));
+}
+
+fn h_set_field_case() {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "a", h_int(1));
+    fields = pa_fpush(fields, "b", h_int(2));
+    fields = pa_fpush(fields, "c", h_int(3));
+    let first: Str = h_json(pa_jobj(
+        pa_set_field("b", Some(h_int(9)), fields)));
+    let fields2: Vec<JsonField> = Vec::new();
+    fields2 = pa_fpush(fields2, "a", h_int(1));
+    let second: Str = h_json(pa_jobj(
+        pa_set_field("b", None, fields2)));
+    let third_obj: Json = h_obj1("a", h_int(1));
+    let third: Str = h_json(pa_jobj(pa_body_fields(&third_obj)));
+    let fourth_arr: Json = pa_jarr(Vec::new());
+    let fourth: Str = h_json(pa_jobj(pa_body_fields(&fourth_arr)));
+    h_out("set-field", pa_cat3(pa_cat3(first, h_s(" "), second),
+        h_s(" "), pa_cat3(third, h_s(" "), fourth)));
+}
+
+fn h_audio_format_one(media_type: string) {
+    let mt: Str = pa_s(media_type);
+    h_out2(h_s("audio-format"), h_esc(mt), pa_audio_format(mt));
+}
+
+fn h_audio_formats() {
+    h_audio_format_one("audio/wav");
+    h_audio_format_one("audio/mpeg");
+    h_audio_format_one("wav");
+    h_audio_format_one("a/b/c");
+    h_audio_format_one("");
+    h_audio_format_one("/");
+    h_audio_format_one("audio/");
+}
+
+fn h_chat(label: string, request: &PaChatRequest) {
+    h_out2(h_s("chat"), pa_s(label),
+        h_result_json(pa_chat_body(request)));
+}
+
+fn h_chat_default() {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_system(pa_s("sys")));
+    messages = h_push_chat(messages, pa_chat_user(pa_s("hi")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("qwen-plus"), messages);
+    h_chat("default", &request);
+    let empty: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&empty, pa_s(""), Vec::new());
+    h_chat("empty", &empty);
+}
+
+fn h_all_chat_a() -> Vec<PaChatMessage> {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_system(pa_s("s")));
+    messages = h_push_chat(messages,
+        pa_chat_system_update(pa_s("su")));
+    messages = h_push_chat(messages, pa_chat_user(pa_s("u")));
+    messages = h_push_chat(messages, pa_chat_user_audio(pa_s("audio/wav"), pa_s("AAA")));
+    return messages;
+}
+
+fn h_all_chat_b(messages: Vec<PaChatMessage>) -> Vec<PaChatMessage> {
+    messages = h_push_chat(messages, pa_chat_user_audio(pa_s("raw"), pa_s("BBB")));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("t1"));
+    parts = h_push_part(parts, h_media_part("url", "image/png",
+        h_some_str("f.png"), Some(h_obj1("detail", h_str("low")))));
+    messages = h_push_chat(messages, pa_chat_user_content(parts));
+    return messages;
+}
+
+fn h_all_chat_c(messages: Vec<PaChatMessage>) -> Vec<PaChatMessage> {
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c1", "read"));
+    calls = h_push_call(calls, h_call("c2", "write"));
+    messages = h_push_chat(messages, pa_chat_assistant(pa_s("ans"), h_some_str("think"), calls));
+    messages = h_push_chat(messages, pa_chat_assistant(pa_s(""), None, Vec::new()));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("ac"));
+    messages = h_push_chat(messages,
+        pa_chat_assistant_content(parts));
+    return messages;
+}
+
+fn h_all_chat_d(messages: Vec<PaChatMessage>) -> Vec<PaChatMessage> {
+    messages = h_push_chat(messages, pa_chat_compaction(pa_s("alibaba"), h_some_str("cmp1"), h_some_str("enc"), None));
+    messages = h_push_chat(messages, pa_chat_compaction(pa_s("other"), None, None, h_some_str("sum")));
+    messages = h_push_chat(messages, pa_chat_tool_result(pa_s("c1"), pa_s("done")));
+    return messages;
+}
+
+fn h_all_chat_e(messages: Vec<PaChatMessage>) -> Vec<PaChatMessage> {
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("r"));
+    messages = h_push_chat(messages, pa_chat_tool_result_content(pa_s("c2"), parts));
+    let parts2: Vec<PaContentPart> = Vec::new();
+    parts2 = h_push_part(parts2,
+        h_media_part("bytes", "image/jpeg", None, None));
+    parts2 = h_push_part(parts2, h_text_part("x"));
+    messages = h_push_chat(messages, pa_chat_tool_result_content(pa_s("c3"), parts2));
+    return messages;
+}
+
+fn h_chat_all() {
+    let messages: Vec<PaChatMessage> =
+        h_all_chat_e(h_all_chat_d(h_all_chat_c(
+            h_all_chat_b(h_all_chat_a()))));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("qwen-omni"), messages);
+    h_chat("all-messages", &request);
+}
+
+fn h_chat_tools() {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("hi")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("m"), messages);
+    let tools: Vec<PaTool> = Vec::new();
+    tools = h_push_tool(tools, h_tool("read", None));
+    let patch: PaTool = pa_tool(pa_s("patch"), pa_s("desc-patch"),
+        h_obj1("type", h_str("object")), Some(true),
+        Some(h_obj1("alibaba", h_obj1("type", h_str("x")))),
+        h_some_str("grammar"));
+    tools = h_push_tool(tools, patch);
+    tools = h_push_tool(tools, h_tool("shell", h_some_str("grammar")));
+    request.tools = tools;
+    request.tool_choice = Some(PaToolChoice::Function(pa_s("read")));
+    let formats: Vec<Str> = Vec::new();
+    formats = pa_spush(formats, pa_s("grammar"));
+    request.freeform_formats = formats;
+    request.max_tokens = Some(512);
+    request.temperature_bits = Some(f64_to_bits(0.25));
+    request.top_p_bits = Some(f64_to_bits(0.9));
+    request.top_k = Some(40);
+    h_chat("tools", &request);
+}
+
+fn h_chat_choice(label: string, choice: Option<PaToolChoice>) {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("hi")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("m"), messages);
+    request.tool_choice = choice;
+    h_out2(h_s("chat"), pa_cat(h_s("choice-"), pa_s(label)),
+        h_result_json(pa_chat_body(&request)));
+}
+
+fn h_chat_choices() {
+    h_chat_choice("auto", Some(PaToolChoice::Auto));
+    h_chat_choice("none", Some(PaToolChoice::NoneChoice));
+    h_chat_choice("required", Some(PaToolChoice::Required));
+    h_chat_choice("unset", None);
+}
+
+fn h_chat_native_all_obj() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "reasoningEffort", h_str("high"));
+    fields = pa_fpush(fields, "enableThinking", h_bool(true));
+    fields = pa_fpush(fields, "thinkingBudget", h_int(80));
+    fields = pa_fpush(fields, "preserveThinking", h_bool(false));
+    return pa_jobj(h_chat_native_all_rest(fields));
+}
+
+fn h_chat_native_all_rest(fields: Vec<JsonField>) -> Vec<JsonField> {
+    fields = pa_fpush(fields, "clearThinking", h_bool(true));
+    fields = pa_fpush(fields, "thinking", h_obj1("type", h_str("enabled")));
+    fields = pa_fpush(fields, "toolStream", h_bool(true));
+    fields = pa_fpush(fields, "parallelToolCalls", h_bool(false));
+    return h_chat_native_all_rest2(fields);
+}
+
+fn h_chat_native_all_rest2(fields: Vec<JsonField>) -> Vec<JsonField> {
+    fields = pa_fpush(fields, "repetitionPenalty", h_float(1.1));
+    fields = pa_fpush(fields, "responseFormat",
+        h_obj1("type", h_str("json_object")));
+    fields = pa_fpush(fields, "enableSearch", h_bool(true));
+    fields = pa_fpush(fields, "searchOptions",
+        h_obj1("forced", h_bool(true)));
+    return fields;
+}
+
+fn h_chat_native(label: string, native: Json, max_tokens: Option<i64>, disable_parallel: Option<bool>) {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("hi")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("m"), messages);
+    request.native = native;
+    request.max_tokens = max_tokens;
+    request.disable_parallel_tool_use = disable_parallel;
+    h_chat(label, &request);
+}
+
+fn h_chat_natives() {
+    h_chat_native("native-all", h_chat_native_all_obj(), Some(100),
+        Some(true));
+    h_chat_native("native-int-float",
+        h_obj2("repetitionPenalty", h_int(2), "thinking",
+            pa_jobj(Vec::new())),
+        None, Some(false));
+}
+
+fn h_chat_native_bad(label: string, native: Json) {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("hi")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("m"), messages);
+    request.native = native;
+    h_out2(h_s("chat"), pa_cat(h_s("native-bad-"), pa_s(label)),
+        h_result_json(pa_chat_body(&request)));
+}
+
+fn h_chat_native_bads() {
+    h_chat_native_bad("effort", h_obj1("reasoningEffort", h_int(1)));
+    h_chat_native_bad("enable", h_obj1("enableThinking", h_str("yes")));
+    h_chat_native_bad("budget", h_obj1("thinkingBudget", h_float(1.5)));
+    h_chat_native_bad("preserve", h_obj1("preserveThinking", h_int(0)));
+    h_chat_native_bad("clear", h_obj1("clearThinking", h_int(0)));
+    h_chat_native_bad("thinking", h_obj1("thinking", h_str("on")));
+    h_chat_native_bad("thinking-type",
+        h_obj1("thinking", h_obj1("type", h_int(3))));
+    h_chat_native_bad("toolstream", h_obj1("toolStream", h_int(1)));
+    h_chat_native_bad("parallel", h_obj1("parallelToolCalls", h_int(1)));
+    h_chat_native_bad("repetition",
+        h_obj1("repetitionPenalty", h_str("x")));
+    h_chat_native_bad("format",
+        h_obj1("responseFormat", pa_jarr(Vec::new())));
+    h_chat_native_bad("search", h_obj1("enableSearch", h_int(1)));
+    h_chat_native_bad("searchopts", h_obj1("searchOptions", h_bool(true)));
+    h_chat_native_bad("nonobject", pa_jarr(Vec::new()));
+}
+
+fn h_manual(tool_hints: Vec<PaIndexHint>, system_hints: Vec<PaIndexHint>, message_hints: Vec<PaMessageHint>) -> PaManual {
+    return PaManual {
+        tool_hints: tool_hints,
+        system_hints: system_hints,
+        message_hints: message_hints,
+    };
+}
+
+fn h_index_hints1(index: i64, ttl: Option<Str>) -> Vec<PaIndexHint> {
+    let hints: Vec<PaIndexHint> = Vec::new();
+    hints.push(PaIndexHint { index: index, hint: h_hint(ttl) });
+    return hints;
+}
+
+fn h_message_hints3(i1: i64, p1: i64, t1: Option<Str>, i2: i64, p2: i64, t2: Option<Str>, i3: i64, p3: i64, t3: Option<Str>) -> Vec<PaMessageHint> {
+    let hints: Vec<PaMessageHint> = Vec::new();
+    hints.push(PaMessageHint { index: i1, part: p1, hint: h_hint(t1) });
+    hints.push(PaMessageHint { index: i2, part: p2, hint: h_hint(t2) });
+    hints.push(PaMessageHint { index: i3, part: p3, hint: h_hint(t3) });
+    return hints;
+}
+
+fn h_explicit_targets(targets: Vec<Str>, max_breakpoints: Option<i64>) -> Option<PaExplicit> {
+    return Some(PaExplicit::ExplicitTargets(PaExplicitTargets {
+        targets: targets,
+        max_breakpoints: max_breakpoints,
+    }));
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let items: Vec<Str> = Vec::new();
+    items = pa_spush(items, pa_s(a));
+    items = pa_spush(items, pa_s(b));
+    return items;
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let items: Vec<Str> = Vec::new();
+    items = pa_spush(items, pa_s(a));
+    return items;
+}
+
+fn h_chat_cache_manual() {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_system(pa_s("s")));
+    messages = h_push_chat(messages, pa_chat_user_audio(pa_s("audio/wav"), pa_s("A")));
+    messages = h_push_chat(messages, pa_chat_user(pa_s("u")));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts,
+        h_media_part("url", "image/png", None, None));
+    messages = h_push_chat(messages, pa_chat_tool_result_content(pa_s("c"), parts));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("qwen3"), messages);
+    let tools: Vec<PaTool> = Vec::new();
+    tools = h_push_tool(tools, h_tool("read", None));
+    request.tools = tools;
+    request.cache = Some(PaCachePolicy::Auto);
+    request.cache_explicit = h_explicit_targets(
+        h_strs2("system", "messages"), Some(4));
+    request.cache_manual = h_manual(
+        h_index_hints1(0, h_some_str("1h")),
+        h_index_hints1(0, None),
+        h_message_hints3(0, 0, h_some_str("5m"), 1, 0, None,
+            3, 0, h_some_str("1h")));
+    h_chat("cache-manual", &request);
+}
+
+fn h_chat_cache_explicit() {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("a")));
+    messages = h_push_chat(messages, pa_chat_user(pa_s("b")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("qwen3"), messages);
+    request.cache = Some(PaCachePolicy::Object(PaCacheObject {
+        tools: Some(false),
+        system: None,
+        messages: PaCacheMessages::Present(
+            PaMessagesStrategy::Tail(2)),
+        ttl: h_some_str("1h"),
+    }));
+    request.cache_explicit = h_explicit_targets(
+        h_strs1("messages"), None);
+    h_chat("cache-explicit-last", &request);
+}
+
+fn h_chat_cache_none() {
+    let messages: Vec<PaChatMessage> = Vec::new();
+    messages = h_push_chat(messages, pa_chat_user(pa_s("a")));
+    let request: PaChatRequest = pa_chat_request_blank();
+    pa_default_chat_request_into(&request, pa_s("m"), messages);
+    request.cache = Some(PaCachePolicy::NonePolicy);
+    request.cache_explicit = Some(PaExplicit::NoExplicit);
+    h_chat("cache-none-policy", &request);
+}
+
+fn h_lower_chat_direct() {
+    let custom: Vec<Str> = h_strs1("patch");
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c", "patch"));
+    let message: PaChatMessage = pa_chat_assistant(pa_s("t"), None, calls);
+    h_out("lower-chat", h_json(pa_lower_chat_message(&custom, &message)));
+    let marker: Json = h_obj1("type", h_str("cache_control"));
+    let audio: PaChatMessage = pa_chat_user_audio(pa_s("audio/mp3"), pa_s("Z"));
+    let empty_custom: Vec<Str> = Vec::new();
+    let marker_opt: Option<Json> = Some(marker);
+    h_out("lower-chat-cached-audio", h_json(
+        pa_lower_chat_message_cached(&empty_custom, &marker_opt, &audio)));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts,
+        h_media_part("ref", "application/pdf", None, None));
+    let tool_result: PaChatMessage = pa_chat_tool_result_content(pa_s("c"), parts);
+    let no_marker: Option<Json> = None;
+    h_out("lower-chat-messages-hoist", h_json(pa_jarr(
+        pa_lower_chat_messages_cached(&empty_custom, &no_marker, &tool_result))));
+}
+
+fn h_messages(label: string, request: &PaMessagesRequest) {
+    h_out2(h_s("messages"), pa_s(label),
+        h_result_json(pa_messages_body(request)));
+}
+
+fn h_messages_default() {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("hi")));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("qwen-plus"), messages);
+    h_messages("default", &request);
+    let empty: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&empty, pa_s(""), Vec::new());
+    h_messages("empty", &empty);
+}
+
+fn h_all_messages_a() -> Vec<PaMessagesMessage> {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_system_update(pa_s("su")));
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("u")));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("t"));
+    parts = h_push_part(parts,
+        h_media_part("url", "image/png", None, None));
+    messages = h_push_messages(messages,
+        pa_messages_user_content(parts));
+    return messages;
+}
+
+fn h_reasoning2() -> Vec<PaReasoningPart> {
+    let reasoning: Vec<PaReasoningPart> = Vec::new();
+    reasoning = h_push_reasoning(reasoning, PaReasoningPart {
+        text: pa_s("think1"),
+        signature: h_some_str("sig"),
+    });
+    reasoning = h_push_reasoning(reasoning, PaReasoningPart {
+        text: pa_s("think2"),
+        signature: None,
+    });
+    return reasoning;
+}
+
+fn h_all_messages_b(messages: Vec<PaMessagesMessage>) -> Vec<PaMessagesMessage> {
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c1", "read"));
+    messages = h_push_messages(messages, pa_messages_assistant(pa_s("ans"), h_reasoning2(), calls));
+    messages = h_push_messages(messages, pa_messages_assistant(pa_s(""), Vec::new(), Vec::new()));
+    return messages;
+}
+
+fn h_all_messages_c(messages: Vec<PaMessagesMessage>) -> Vec<PaMessagesMessage> {
+    let reasoning: Vec<PaReasoningPart> = Vec::new();
+    reasoning = h_push_reasoning(reasoning, PaReasoningPart {
+        text: pa_s("only"),
+        signature: None,
+    });
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c2", "write"));
+    messages = h_push_messages(messages, pa_messages_assistant(pa_s(""), reasoning, calls));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("ac"));
+    messages = h_push_messages(messages,
+        pa_messages_assistant_content(parts));
+    return messages;
+}
+
+fn h_all_messages_d(messages: Vec<PaMessagesMessage>) -> Vec<PaMessagesMessage> {
+    messages = h_push_messages(messages,
+        pa_messages_compaction(pa_s("alibaba"), h_some_str("sum")));
+    messages = h_push_messages(messages,
+        pa_messages_compaction(pa_s("other"), None));
+    messages = h_push_messages(messages, pa_messages_tool_result(pa_s("c1"), pa_s("done"), false));
+    return messages;
+}
+
+fn h_all_messages_e(messages: Vec<PaMessagesMessage>) -> Vec<PaMessagesMessage> {
+    messages = h_push_messages(messages, pa_messages_tool_result(pa_s("c2"), pa_s("bad"), true));
+    let parts: Vec<PaContentPart> = Vec::new();
+    parts = h_push_part(parts, h_text_part("r"));
+    messages = h_push_messages(messages,
+        pa_messages_tool_result_content(pa_s("c3"), parts, true));
+    return messages;
+}
+
+fn h_messages_all() {
+    let messages: Vec<PaMessagesMessage> =
+        h_all_messages_e(h_all_messages_d(h_all_messages_c(
+            h_all_messages_b(h_all_messages_a()))));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("qwen-max"), messages);
+    request.system = h_strs2("sys1", "sys2");
+    let tools: Vec<PaTool> = Vec::new();
+    tools = h_push_tool(tools, h_tool("read", None));
+    request.tools = tools;
+    request.tool_choice = Some(PanToolChoice::Tool(pa_s("read")));
+    request.max_tokens = Some(1024);
+    request.temperature_bits = Some(f64_to_bits(0.5));
+    request.top_p_bits = Some(f64_to_bits(0.95));
+    request.top_k = Some(20);
+    h_messages("all", &request);
+}
+
+fn h_messages_choice(label: string, choice: Option<PanToolChoice>) {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("hi")));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("m"), messages);
+    request.tool_choice = choice;
+    h_out2(h_s("messages"), pa_cat(h_s("choice-"), pa_s(label)),
+        h_result_json(pa_messages_body(&request)));
+}
+
+fn h_messages_choices() {
+    h_messages_choice("auto", Some(PanToolChoice::Auto));
+    h_messages_choice("any", Some(PanToolChoice::Any));
+    h_messages_choice("none", Some(PanToolChoice::NoneChoice));
+    h_messages_choice("unset", None);
+}
+
+fn h_messages_native(label: string, native: Json, max_tokens: Option<i64>) {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("hi")));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("m"), messages);
+    request.native = native;
+    request.max_tokens = max_tokens;
+    h_messages(label, &request);
+}
+
+fn h_messages_natives() {
+    h_messages_native("native-thinking",
+        h_obj2("effort", h_str("max"), "thinking",
+            h_obj2("type", h_str("enabled"), "budgetTokens", h_int(80))),
+        Some(100));
+    h_messages_native("native-thinking-snake",
+        h_obj1("thinking",
+            h_obj2("type", h_str("enabled"), "budget_tokens", h_int(99999))),
+        None);
+    h_messages_native("native-thinking-both",
+        h_obj1("thinking", h_obj3("type", h_str("adaptive"),
+            "budgetTokens", h_int(3), "budget_tokens", h_int(9))),
+        Some(10));
+    h_messages_native("native-thinking-no-type",
+        h_obj1("thinking", h_obj1("budgetTokens", h_int(5))),
+        None);
+}
+
+fn h_messages_native_bad(label: string, native: Json) {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("hi")));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("m"), messages);
+    request.native = native;
+    h_out2(h_s("messages"), pa_cat(h_s("native-bad-"), pa_s(label)),
+        h_result_json(pa_messages_body(&request)));
+}
+
+fn h_messages_native_bads() {
+    h_messages_native_bad("effort", h_obj1("effort", h_int(1)));
+    h_messages_native_bad("thinking", h_obj1("thinking", h_str("on")));
+    h_messages_native_bad("thinking-type",
+        h_obj1("thinking", h_obj1("type", h_bool(true))));
+    h_messages_native_bad("budget",
+        h_obj1("thinking", h_obj1("budgetTokens", h_str("x"))));
+    h_messages_native_bad("budget-snake",
+        h_obj1("thinking", h_obj1("budget_tokens", h_float(1.5))));
+}
+
+fn h_message_hints5() -> Vec<PaMessageHint> {
+    let hints: Vec<PaMessageHint> = Vec::new();
+    hints.push(PaMessageHint {
+        index: 0, part: 2, hint: h_hint(h_some_str("5m")),
+    });
+    hints.push(PaMessageHint {
+        index: 1, part: 1, hint: h_hint(h_some_str("1h")),
+    });
+    hints.push(PaMessageHint { index: 1, part: 3, hint: h_hint(None) });
+    hints.push(PaMessageHint {
+        index: 2, part: 0, hint: h_hint(h_some_str("5m")),
+    });
+    hints.push(PaMessageHint { index: 2, part: 1, hint: h_hint(None) });
+    return hints;
+}
+
+fn h_cache_assistant_messages() -> Vec<PaMessagesMessage> {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("u")));
+    let reasoning: Vec<PaReasoningPart> = Vec::new();
+    reasoning = h_push_reasoning(reasoning, PaReasoningPart {
+        text: pa_s("t"),
+        signature: None,
+    });
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c1", "read"));
+    calls = h_push_call(calls, h_call("c2", "write"));
+    messages = h_push_messages(messages,
+        pa_messages_assistant(pa_s("ans"), reasoning, calls));
+    return h_cache_assistant_messages2(messages);
+}
+
+fn h_cache_assistant_messages2(messages: Vec<PaMessagesMessage>) -> Vec<PaMessagesMessage> {
+    let calls2: Vec<PaToolCall> = Vec::new();
+    calls2 = h_push_call(calls2, h_call("c3", "x"));
+    messages = h_push_messages(messages,
+        pa_messages_assistant(pa_s("plain"), Vec::new(), calls2));
+    return messages;
+}
+
+fn h_messages_cache_assistant() {
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("qwen3"),
+        h_cache_assistant_messages());
+    request.system = h_strs1("sys");
+    let tools: Vec<PaTool> = Vec::new();
+    tools = h_push_tool(tools, h_tool("read", None));
+    request.tools = tools;
+    request.cache_manual = h_manual(
+        h_index_hints1(0, None),
+        h_index_hints1(0, h_some_str("1h")),
+        h_message_hints5());
+    h_messages("cache-assistant", &request);
+}
+
+fn h_messages_cache_explicit() {
+    let messages: Vec<PaMessagesMessage> = Vec::new();
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("a")));
+    messages = h_push_messages(messages,
+        pa_messages_user(pa_s("b")));
+    let request: PaMessagesRequest = pa_messages_request_blank();
+    pa_default_messages_request_into(&request, pa_s("qwen3"), messages);
+    request.cache_explicit = h_explicit_targets(
+        h_strs2("system", "messages"), None);
+    h_messages("cache-explicit", &request);
+}
+
+fn h_lower_messages_direct() {
+    let reasoning: Vec<PaReasoningPart> = Vec::new();
+    reasoning = h_push_reasoning(reasoning, PaReasoningPart {
+        text: pa_s("t"),
+        signature: None,
+    });
+    let calls: Vec<PaToolCall> = Vec::new();
+    calls = h_push_call(calls, h_call("c", "read"));
+    let message: PaMessagesMessage = pa_messages_assistant(pa_s("a"), reasoning, calls);
+    h_out("lower-messages-direct",
+        h_json(pa_lower_messages_message(&message)));
+}
+
+fn h_responses(label: string, request: &PaResponsesRequest) {
+    h_out2(h_s("responses"), pa_s(label),
+        h_result_json(pa_responses_body(request)));
+}
+
+fn h_po_user(text: string) -> Vec<PoMessage> {
+    let messages: Vec<PoMessage> = Vec::new();
+    messages = h_push_po(messages, pa_po_user(pa_s(text)));
+    return messages;
+}
+
+fn h_responses_defaults() {
+    let empty: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&empty, pa_s("qwen-plus"), Vec::new());
+    h_responses("default-empty", &empty);
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("qwen-plus"), h_po_user("hi"));
+    h_responses("default", &request);
+    let hosted: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&hosted, pa_s("m"), h_po_user("hi"));
+    let tools: Vec<PaHostedTool> = Vec::new();
+    tools = h_push_hosted(tools, PaHostedTool::WebSearch);
+    tools = h_push_hosted(tools, PaHostedTool::WebExtractor);
+    tools = h_push_hosted(tools, PaHostedTool::CodeInterpreter);
+    hosted.hosted_tools = tools;
+    h_responses("hosted-tools", &hosted);
+}
+
+fn h_responses_hosted_existing() {
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("m"), h_po_user("hi"));
+    let tools: Vec<PaTool> = Vec::new();
+    tools = h_push_tool(tools, h_tool("read", None));
+    request.base.tools = tools;
+    request.base.tool_choice = Some(PaToolChoice::Function(pa_s("read")));
+    request.base.system = h_strs1("sys");
+    request.base.max_output_tokens = Some(777);
+    request.base.temperature_bits = Some(f64_to_bits(0.125));
+    request.base.options.store = Some(true);
+    request.base.options.reasoning_effort = h_some_str("low");
+    request.base.options.service_tier = h_some_str("flex");
+    let hosted: Vec<PaHostedTool> = Vec::new();
+    hosted = h_push_hosted(hosted, PaHostedTool::WebSearch);
+    request.hosted_tools = hosted;
+    let items: Vec<Json> = Vec::new();
+    items = pa_jpush(items,
+        h_obj2("type", h_str("web_search_call"), "id", h_str("h1")));
+    request.hosted_items = items;
+    request.native = h_responses_native_obj();
+    h_responses("hosted-tools-existing", &request);
+}
+
+fn h_responses_native_obj() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "reasoningEffort", h_str("high"));
+    fields = pa_fpush(fields, "enableThinking", h_bool(true));
+    fields = pa_fpush(fields, "previousResponseId", h_str("resp_1"));
+    fields = pa_fpush(fields, "conversation", h_str("conv_1"));
+    return pa_jobj(fields);
+}
+
+fn h_responses_hosted_no_input() {
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("m"), Vec::new());
+    let items: Vec<Json> = Vec::new();
+    items = pa_jpush(items, h_obj1("type", h_str("web_extractor_call")));
+    items = pa_jpush(items, h_int(3));
+    request.hosted_items = items;
+    let hosted: Vec<PaHostedTool> = Vec::new();
+    hosted = h_push_hosted(hosted, PaHostedTool::WebExtractor);
+    request.hosted_tools = hosted;
+    h_responses("hosted-items-no-input", &request);
+}
+
+fn h_responses_choice(label: string, choice: Option<PaToolChoice>) {
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("m"), h_po_user("hi"));
+    request.base.tool_choice = choice;
+    h_out2(h_s("responses"), pa_cat(h_s("choice-"), pa_s(label)),
+        h_result_json(pa_responses_body(&request)));
+}
+
+fn h_responses_choices() {
+    h_responses_choice("auto", Some(PaToolChoice::Auto));
+    h_responses_choice("none", Some(PaToolChoice::NoneChoice));
+    h_responses_choice("required", Some(PaToolChoice::Required));
+    h_responses_choice("function",
+        Some(PaToolChoice::Function(pa_s("search"))));
+}
+
+fn h_responses_native_bad(label: string, native: Json) {
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("m"), h_po_user("hi"));
+    request.native = native;
+    h_out2(h_s("responses"), pa_cat(h_s("native-bad-"), pa_s(label)),
+        h_result_json(pa_responses_body(&request)));
+}
+
+fn h_responses_natives() {
+    let request: PaResponsesRequest = pa_responses_request_blank();
+    pa_default_responses_request_into(&request, pa_s("m"), h_po_user("hi"));
+    request.native = h_obj1("store", h_bool(false));
+    h_responses("native-store", &request);
+    h_responses_native_bad("effort",
+        h_obj1("reasoningEffort", h_bool(true)));
+    h_responses_native_bad("thinking", h_obj1("enableThinking", h_int(1)));
+    h_responses_native_bad("store", h_obj1("store", h_str("yes")));
+    h_responses_native_bad("prev", h_obj1("previousResponseId", h_int(4)));
+    h_responses_native_bad("conv",
+        h_obj1("conversation", pa_jarr(Vec::new())));
+}
+
+fn h_chat_sse(label: string, include_raw: Option<bool>, body: string) {
+    h_out2(h_s("chat-sse"), pa_s(label),
+        h_result_events(pa_parse_chat_sse(include_raw, pa_s(body))));
+}
+
+fn h_chat_sses() {
+    h_chat_sse("empty", None, "");
+    h_chat_sse("done", None, "data: hello\n\ndata: [DONE]\n\n");
+    h_chat_sse("no-done", None, "data: hello\n\n");
+    h_chat_sse("finish-done", None, "data: FINISH\n\ndata: [DONE]\n\n");
+    h_chat_sse("finish-no-done", None, "data: FINISH\n\n");
+    h_chat_sse("err", None, "data: ERR\n\n");
+    h_chat_sse("err-after", None,
+        "data: ok\n\ndata: ERR\n\ndata: later\n\n");
+    h_chat_sse("done-first", None, "data: [DONE]\n\ndata: later\n\n");
+    h_chat_sse("raw-done", Some(true),
+        "data: hello\n\ndata: [DONE]\n\n");
+    h_chat_sse("raw-no-done", Some(true), "data: hello\n\n");
+    h_chat_sse("multi-data", None, "data: line1\ndata: line2\n\n");
+    h_chat_sse("drops", None,
+        "data: null\n\ndata: : keepalive\n\ndata: real\n\ndata: [DONE]\n\n");
+    h_chat_sse("incomplete", None, "data: hello\n\ndata: trailing");
+    h_chat_sse("crlf", None,
+        "data: hello\r\n\r\ndata: [DONE]\r\n\r\n");
+    h_chat_sse("frame-error", None, "data: hello\n\nFRAME-ERROR\n");
+    h_chat_sse("no-space", None, "data:hello\n\ndata:[DONE]\n\n");
+    h_chat_sse("junk-lines", None,
+        ": comment\nevent: message\ndata: hi\n\n\n");
+}
+
+fn h_frames(label: string, body: string) {
+    let frames: Vec<PaSseFrame> = pa_parse_sse_frames(pa_s(body));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(frames) {
+        parts = pa_spush(parts, pa_cat3(
+            h_opt_str(frames[i].event), h_s("="),
+            h_esc(frames[i].payload)));
+        i = i + 1;
+    }
+    h_out2(h_s("frames"), pa_s(label), h_join(parts, ";"));
+}
+
+fn h_frames_all() {
+    h_frames("basic",
+        "event: message_start\ndata: {\"a\":1}\n\ndata: plain\n\n");
+    h_frames("crlf-trim", "event:  ping \r\ndata:   spaced  \r\n\r\n");
+    h_frames("multi", "data: a\ndata: b\nevent: late\n\n");
+    h_frames("no-trailing", "event: x\ndata: y");
+    h_frames("event-no-data", "event: ping\n\ndata: z\n\n");
+    h_frames("junk", "retry: 100\n: comment\ndata:z\n\n");
+    h_frames("empty", "");
+    h_frames("blank-only", "\n\n\n");
+}
+
+fn h_messages_sse(label: string, include_raw: Option<bool>, body: string) {
+    h_out2(h_s("messages-sse"), pa_s(label),
+        h_result_events(pa_parse_messages_sse(include_raw, pa_s(body))));
+}
+
+fn h_messages_sses() {
+    h_messages_sse("known", None,
+        "event: message_start\ndata: a\n\nevent: ping\ndata: b\n\nevent: message_stop\ndata: c\n\n");
+    h_messages_sse("unknown", None,
+        "event: bogus\ndata: a\n\nevent: error\ndata: b\n\n");
+    h_messages_sse("no-event", None, "data: a\n\ndata: b\n\n");
+    h_messages_sse("err-known", None, "event: message_delta\ndata: ERR\n\n");
+    h_messages_sse("err-unknown", None,
+        "event: bogus\ndata: ERR\n\ndata: ok\n\n");
+    h_messages_sse("raw", Some(true),
+        "event: content_block_delta\ndata: x\n\n");
+    h_messages_sse("all-known", None, h_all_known_body());
+}
+
+fn h_all_known_body() -> string {
+    return "event: message_start\ndata: message_start\n\nevent: content_block_start\ndata: content_block_start\n\nevent: content_block_delta\ndata: content_block_delta\n\nevent: content_block_stop\ndata: content_block_stop\n\nevent: message_delta\ndata: message_delta\n\nevent: message_stop\ndata: message_stop\n\nevent: ping\ndata: ping\n\nevent: error\ndata: error\n\n";
+}
+
+fn h_hosted_item(label: string, item: Json) {
+    let value: Str = match pa_hosted_item_events(&item) {
+        None => { h_s("-") },
+        Some(events) => { h_events_join(&events) }
+    };
+    h_out2(h_s("hosted-item"), pa_s(label), value);
+}
+
+fn h_events_join(events: &Vec<Json>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(events) {
+        parts = pa_spush(parts, h_event(&events[i]));
+        i = i + 1;
+    }
+    return h_join(parts, ";");
+}
+
+fn h_hosted_items() {
+    h_hosted_item("search", h_obj3("type", h_str("web_search_call"),
+        "id", h_str("s1"), "action", h_obj1("query", h_str("qwen"))));
+    h_hosted_item("search-no-action",
+        h_obj2("type", h_str("web_search_call"), "id", h_str("s2")));
+    h_hosted_items_code();
+    h_hosted_items_extractor();
+    h_hosted_items_rest();
+}
+
+fn h_hosted_items_code() {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "type", h_str("code_interpreter_call"));
+    fields = pa_fpush(fields, "id", h_str("c1"));
+    fields = pa_fpush(fields, "container_id", h_str("box"));
+    fields = pa_fpush(fields, "code", h_str("print(1)"));
+    h_hosted_item("code", pa_jobj(fields));
+    h_hosted_item("code-only",
+        h_obj2("type", h_str("code_interpreter_call"),
+            "code", h_str("x=1")));
+    h_hosted_item("code-neither",
+        h_obj1("type", h_str("code_interpreter_call")));
+}
+
+fn h_hosted_items_extractor() {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = pa_fpush(fields, "type", h_str("web_extractor_call"));
+    fields = pa_fpush(fields, "id", h_str("e1"));
+    fields = pa_fpush(fields, "urls",
+        h_arr2(h_str("https://a.test"), h_str("https://b.test")));
+    fields = pa_fpush(fields, "goal", h_str("summarize"));
+    h_hosted_item("extractor", pa_jobj(fields));
+    h_hosted_item("extractor-urls",
+        h_obj2("type", h_str("web_extractor_call"),
+            "urls", pa_jarr(Vec::new())));
+    h_hosted_item("extractor-goal",
+        h_obj2("type", h_str("web_extractor_call"), "goal", h_str("g")));
+    h_hosted_item("extractor-neither",
+        h_obj1("type", h_str("web_extractor_call")));
+}
+
+fn h_hosted_items_rest() {
+    h_hosted_item("unknown",
+        h_obj2("type", h_str("function_call"), "id", h_str("f")));
+    h_hosted_item("no-type", h_obj1("id", h_str("x")));
+    h_hosted_item("error-null", h_obj3("type", h_str("web_search_call"),
+        "id", h_str("s3"), "error", Json::Null));
+    h_hosted_item("error-obj", h_obj3("type", h_str("web_search_call"),
+        "id", h_str("s4"), "error", h_obj1("message", h_str("boom"))));
+    h_hosted_item("error-str",
+        h_obj3("type", h_str("code_interpreter_call"),
+            "id", h_str("c9"), "error", h_str("bad")));
+    h_hosted_item("non-object", pa_jarr(Vec::new()));
+    h_hosted_item("id-nonstring",
+        h_obj2("type", h_str("web_search_call"), "id", h_int(5)));
+}
+
+fn h_responses_sse(label: string, include_raw: Option<bool>, custom_tools: Option<Vec<Str>>, body: string) {
+    h_out2(h_s("responses-sse"), pa_s(label), h_result_events(
+        pa_parse_responses_sse(include_raw, custom_tools, pa_s(body))));
+}
+
+fn h_responses_sses() {
+    h_responses_sse("plain", None, None, "data: hello\n\ndata: world\n\n");
+    h_responses_sse("hosted", None, None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"s1\",\"action\":{\"query\":\"q\"}}}\n\n");
+    h_responses_sse("hosted-extractor", None, None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_extractor_call\",\"id\":\"e1\",\"urls\":[\"u\"],\"goal\":\"g\"}}\n\n");
+    h_responses_sse("done-nonhosted", None, None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\"}}\n\n");
+    h_responses_sse("done-no-item", None, None,
+        "data: {\"type\":\"response.output_item.done\"}\n\n");
+    h_responses_sse("other-type", None, None,
+        "data: {\"type\":\"response.created\",\"id\":\"r1\"}\n\n");
+    h_responses_sse("bad-json", None, None, "data: {not json\n\n");
+    h_responses_sse("err", None, None,
+        "data: ok\n\ndata: ERR\n\ndata: later\n\n");
+    h_responses_sses_rest();
+}
+
+fn h_responses_sses_rest() {
+    h_responses_sse("raw-hosted", Some(true), None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"code_interpreter_call\",\"id\":\"c1\",\"code\":\"x\"}}\n\n");
+    h_responses_sse("raw-plain", Some(true), None, "data: hello\n\n");
+    h_responses_sse("custom", None, Some(h_strs2("patch", "shell")),
+        "data: hello\n\n");
+    h_responses_sse("done-dropped", None, None,
+        "data: hello\n\ndata: [DONE]\n\ndata: later\n\n");
+    h_responses_sse("frame-error", None, None,
+        "data: hello\n\nFRAME-ERROR\n");
+    h_responses_sse("unicode", None, None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"s\\u00e9\",\"action\":{\"query\":\"a\\ud83d\\ude00b\\ud800c\"}}}\n\n");
+    h_responses_sse("numbers", None, None,
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_extractor_call\",\"id\":\"e\",\"urls\":[1,1.5,1e3,-2]}}\n\n");
+}
+
+fn h_responses_steps() {
+    let parser: PaResponsesParser =
+        pa_create_responses_parser(false, h_strs1("patch"));
+    let step1: PaResponsesStepResult =
+        pa_responses_step(parser, pa_s("hello"));
+    h_out("responses-step-1", h_result_events(step1.result));
+    let step2: PaResponsesStepResult = pa_responses_step(step1.parser,
+        pa_s("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"s\"}}"));
+    h_out("responses-step-2", h_result_events(step2.result));
+    let step3: PaResponsesStepResult =
+        pa_responses_step(step2.parser, pa_s("ERR"));
+    h_out("responses-step-3", h_result_events(step3.result));
+    let parser_raw: PaResponsesParser =
+        pa_create_responses_parser(true, Vec::new());
+    let step_raw: PaResponsesStepResult =
+        pa_responses_step(parser_raw, pa_s("[DONE]"));
+    h_out("responses-step-raw", h_result_events(step_raw.result));
+}
+
+fn main() {
+    h_const();
+    h_cache_targets();
+    h_placements();
+    h_auths();
+    h_hosted();
+    h_fits();
+    h_opts();
+    h_set_field_case();
+    h_audio_formats();
+    h_chat_default();
+    h_chat_all();
+    h_chat_tools();
+    h_chat_choices();
+    h_chat_natives();
+    h_chat_native_bads();
+    h_chat_cache_manual();
+    h_chat_cache_explicit();
+    h_chat_cache_none();
+    h_lower_chat_direct();
+    h_messages_default();
+    h_messages_all();
+    h_messages_choices();
+    h_messages_natives();
+    h_messages_native_bads();
+    h_messages_cache_assistant();
+    h_messages_cache_explicit();
+    h_lower_messages_direct();
+    h_responses_defaults();
+    h_responses_hosted_existing();
+    h_responses_hosted_no_input();
+    h_responses_choices();
+    h_responses_natives();
+    h_chat_sses();
+    h_frames_all();
+    h_messages_sses();
+    h_hosted_items();
+    h_responses_sses();
+    h_responses_steps();
+}
