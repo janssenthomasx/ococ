@@ -1,0 +1,4 @@
+name = "ai_http_runtime"
+deps = ["str_util", "json", "float_bits_util", "generation", "provider_error"]
+entry = "src/ai_http_runtime.sla"
+oracle = "tests/ai_http_runtime_oracle.ml"

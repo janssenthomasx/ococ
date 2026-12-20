@@ -1,0 +1,304 @@
+@import "../src/ai_http_runtime.sla";
+fn h_b01(b: bool) -> Str { if b { return hr_s("1"); }; return hr_s("0"); }
+fn h_opt(v: Option<Str>) -> Str { return match v { Some(s) => { s }, None => { hr_s("-") } }; }
+fn h_line(label: string, v: Str) { str_println(str_cat(hr_s(label), v)); }
+fn h_fnum(f: f64) -> Str { if hr_is_infinite(f) { if f > 0.0 { return hr_s("inf"); }; return hr_s("-inf"); }; if f != f { return hr_s("nan"); }; let i: i64 = f as i64; if (i as f64) == f { return pe_int_to_str(i); }; return str_cat(hr_s("frac:"), pe_int_to_str((f * 1000000000.0) as i64)); }
+fn h_fopt(v: HrOptF) -> Str { if v.has { return h_fnum(f64_from_bits(v.bits)); }; return hr_s("-"); }
+fn h_jopt(v: Option<JsonT>) -> Str { return match v { Some(j) => { h_js(j) }, None => { hr_s("-") } }; }
+fn h_j(s: string) -> JsonT { return match jsonm_parse(hr_s(s)) { Some(j) => { j }, None => { JsonT::JNull } }; }
+fn h_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(str_cat(a, hr_s("|")), b), str_cat(hr_s("|"), c)); }
+fn h_oi(v: Option<i64>) -> Str { return match v { Some(n) => { pe_int_to_str(n) }, None => { hr_s("-") } }; }
+fn h_js(j: JsonT) -> Str { let c: JsonT = json_t_clone(&j); return jsonm_to_string(&c); }
+fn h_http() -> PeHttp { let hs: Vec<PePair> = Vec::new(); hs.push(pe_pair(hr_s("x"), hr_s("y"))); return PeHttp { url: hr_s("u"), status: 500, headers: hs }; }
+fn h_t1() -> HrTimeouts { return HrTimeouts { total_bits: f64_to_bits(1000.0), headers_bits: f64_to_bits(5000.0), chunk_bits: f64_to_bits(2000.0) }; }
+fn h_t2() -> HrTimeouts { return HrTimeouts { total_bits: f64_to_bits(hr_inf()), headers_bits: f64_to_bits(300000.0), chunk_bits: f64_to_bits(900000.0) }; }
+fn h_tool_echo() -> HrRuntimeTool { let t: HrRuntimeTool = hr_runtime_tool(hr_s("echo"), hr_s("echoes"), hr_s("{}")); t.execute_kind = 1; return t; }
+fn h_tool_failer() -> HrRuntimeTool { let t: HrRuntimeTool = hr_runtime_tool(hr_s("ns.fail"), hr_s("fails"), hr_s("{}")); t.execute_kind = 2; t.execute_msg = hr_s("boom"); return t; }
+fn h_tool_nohandler() -> HrRuntimeTool { return hr_runtime_tool(hr_s("nohandler"), hr_s("none"), hr_s("{}")); }
+fn h_tool_bd() -> HrRuntimeTool { let t: HrRuntimeTool = hr_runtime_tool(hr_s("baddecode"), hr_s("bd"), hr_s("{}")); t.decode_kind = 1; t.decode_msg = hr_s("nope"); t.execute_kind = 1; return t; }
+fn h_tool_be() -> HrRuntimeTool { let t: HrRuntimeTool = hr_runtime_tool(hr_s("badencode"), hr_s("be"), hr_s("{}")); t.encode_kind = 1; t.encode_msg = hr_s("shape"); t.execute_kind = 1; return t; }
+fn h_tool_at_lo(i: i64) -> HrRuntimeTool {
+    if i == 0 { return h_tool_echo(); };
+    return h_tool_failer();
+}
+fn h_tool_at_hi2(i: i64) -> HrRuntimeTool {
+    if i == 3 { return h_tool_bd(); };
+    return h_tool_be();
+}
+fn h_tool_at_hi(i: i64) -> HrRuntimeTool {
+    if i == 2 { return h_tool_nohandler(); };
+    return h_tool_at_hi2(i);
+}
+fn h_tool_at(i: i64) -> HrRuntimeTool {
+    if i < 2 { return h_tool_at_lo(i); };
+    return h_tool_at_hi(i);
+}
+fn h_push_tool(tools: Vec<HrRuntimeTool>, t: HrRuntimeTool) -> Vec<HrRuntimeTool> {
+    tools.push(t);
+    return tools;
+}
+fn h_copy_tools(rest: &Vec<HrRuntimeTool>, j: i64, tools: Vec<HrRuntimeTool>) -> Vec<HrRuntimeTool> {
+    if j >= len(rest) { return tools; };
+    return h_copy_tools(rest, j + 1, h_push_tool(tools, rest[j]));
+}
+fn h_tools_from(i: i64) -> Vec<HrRuntimeTool> {
+    if i >= 5 { return Vec::new(); };
+    let tools: Vec<HrRuntimeTool> = h_push_tool(Vec::new(), h_tool_at(i));
+    let rest: Vec<HrRuntimeTool> = h_tools_from(i + 1);
+    return h_copy_tools(&rest, 0, tools);
+}
+fn h_tools() -> Vec<HrRuntimeTool> { return h_tools_from(0); }
+fn h_push_item(v: Vec<Option<JsonT>>, s: string) -> Vec<Option<JsonT>> {
+    v.push(Some(h_j(s)));
+    return v;
+}
+fn h_items2(a: string, b: string) -> Vec<Option<JsonT>> {
+    return h_push_item(h_push_item(Vec::new(), a), b);
+}
+fn h_pend0() -> HrPendingCall {
+    return HrPendingCall { call: hr_tool_call(hr_s("1"), hr_s("echo"), None, None, false, hr_s("\"hi\"")), error: None };
+}
+fn h_pend1() -> HrPendingCall {
+    return HrPendingCall { call: hr_tool_call(hr_s("2"), hr_s("missing"), None, None, false, hr_s("null")), error: Some(hr_s("invalid args")) };
+}
+fn h_push_pend(pend: Vec<HrPendingCall>, p: HrPendingCall) -> Vec<HrPendingCall> {
+    pend.push(p);
+    return pend;
+}
+fn h_pend() -> Vec<HrPendingCall> {
+    return h_push_pend(h_push_pend(Vec::new(), h_pend0()), h_pend1());
+}
+fn h_sec0() {
+    h_line("dur0=", h_fopt(hr_parse_duration_string(hr_s("30 seconds"))));
+    h_line("dur1=", h_fopt(hr_parse_duration_string(hr_s("1.5 hours"))));
+    h_line("dur2=", h_fopt(hr_parse_duration_string(hr_s("20 millis"))));
+    h_line("dur3=", h_fopt(hr_parse_duration_string(hr_s("Infinity"))));
+    h_line("dur4=", h_fopt(hr_parse_duration_string(hr_s("-Infinity"))));
+    h_line("dur5=", h_fopt(hr_parse_duration_string(hr_s(""))));
+}
+fn h_sec1() {
+    h_line("dur6=", h_fopt(hr_parse_duration_string(hr_s("5"))));
+    h_line("dur7=", h_fopt(hr_parse_duration_string(hr_s("2 days 3 hours"))));
+    h_line("dur8=", h_fopt(hr_parse_duration_string(hr_s("-5 seconds"))));
+    h_line("dur9=", h_fopt(hr_parse_duration_string(hr_s("1.5.2 seconds"))));
+}
+fn h_sec2() {
+    h_line("dur10=", h_fopt(hr_parse_duration_string(hr_s("10 parsecs"))));
+    h_line("dur11=", h_fopt(hr_parse_duration_string(hr_s("  45s  "))));
+    h_line("dur12=", h_fopt(hr_parse_duration_string(hr_s("100ms"))));
+    h_line("dur13=", h_fopt(hr_parse_duration_string(hr_s("2w"))));
+    h_line("dur14=", h_fopt(hr_parse_duration_string(hr_s("3 microseconds"))));
+    h_line("dur15=", h_fopt(hr_parse_duration_string(hr_s("7 ns"))));
+}
+fn h_sec3() {
+    let to0: Option<JsonT> = None; let tp0: HrOptTimeouts = hr_parse_timeouts(&to0); if tp0.has { h_line("to0=", h_cat3(h_fnum(f64_from_bits(tp0.timeouts.total_bits)), h_fnum(f64_from_bits(tp0.timeouts.headers_bits)), h_fnum(f64_from_bits(tp0.timeouts.chunk_bits)))); } else { h_line("to0=", hr_s("-")); }
+    let to1: Option<JsonT> = Some(h_j("5000")); let tp1: HrOptTimeouts = hr_parse_timeouts(&to1); if tp1.has { h_line("to1=", h_cat3(h_fnum(f64_from_bits(tp1.timeouts.total_bits)), h_fnum(f64_from_bits(tp1.timeouts.headers_bits)), h_fnum(f64_from_bits(tp1.timeouts.chunk_bits)))); } else { h_line("to1=", hr_s("-")); }
+    let to2: Option<JsonT> = Some(h_j("false")); let tp2: HrOptTimeouts = hr_parse_timeouts(&to2); if tp2.has { h_line("to2=", h_cat3(h_fnum(f64_from_bits(tp2.timeouts.total_bits)), h_fnum(f64_from_bits(tp2.timeouts.headers_bits)), h_fnum(f64_from_bits(tp2.timeouts.chunk_bits)))); } else { h_line("to2=", hr_s("-")); }
+    let to3: Option<JsonT> = Some(h_j("\"30 seconds\"")); let tp3: HrOptTimeouts = hr_parse_timeouts(&to3); if tp3.has { h_line("to3=", h_cat3(h_fnum(f64_from_bits(tp3.timeouts.total_bits)), h_fnum(f64_from_bits(tp3.timeouts.headers_bits)), h_fnum(f64_from_bits(tp3.timeouts.chunk_bits)))); } else { h_line("to3=", hr_s("-")); }
+}
+fn h_sec4() {
+    let to4: Option<JsonT> = Some(h_j("\"-5 seconds\"")); let tp4: HrOptTimeouts = hr_parse_timeouts(&to4); if tp4.has { h_line("to4=", h_cat3(h_fnum(f64_from_bits(tp4.timeouts.total_bits)), h_fnum(f64_from_bits(tp4.timeouts.headers_bits)), h_fnum(f64_from_bits(tp4.timeouts.chunk_bits)))); } else { h_line("to4=", hr_s("-")); }
+    let to5: Option<JsonT> = Some(h_j("[2,500000000]")); let tp5: HrOptTimeouts = hr_parse_timeouts(&to5); if tp5.has { h_line("to5=", h_cat3(h_fnum(f64_from_bits(tp5.timeouts.total_bits)), h_fnum(f64_from_bits(tp5.timeouts.headers_bits)), h_fnum(f64_from_bits(tp5.timeouts.chunk_bits)))); } else { h_line("to5=", hr_s("-")); }
+    let to6: Option<JsonT> = Some(h_j("{\"seconds\":30,\"millis\":5}")); let tp6: HrOptTimeouts = hr_parse_timeouts(&to6); if tp6.has { h_line("to6=", h_cat3(h_fnum(f64_from_bits(tp6.timeouts.total_bits)), h_fnum(f64_from_bits(tp6.timeouts.headers_bits)), h_fnum(f64_from_bits(tp6.timeouts.chunk_bits)))); } else { h_line("to6=", hr_s("-")); }
+    let to7: Option<JsonT> = Some(h_j("{\"seconds\":30,\"milliseconds\":5}")); let tp7: HrOptTimeouts = hr_parse_timeouts(&to7); if tp7.has { h_line("to7=", h_cat3(h_fnum(f64_from_bits(tp7.timeouts.total_bits)), h_fnum(f64_from_bits(tp7.timeouts.headers_bits)), h_fnum(f64_from_bits(tp7.timeouts.chunk_bits)))); } else { h_line("to7=", hr_s("-")); }
+    let to8: Option<JsonT> = Some(h_j("{\"total\":1000,\"headers\":false,\"chunk\":\"2 seconds\"}")); let tp8: HrOptTimeouts = hr_parse_timeouts(&to8); if tp8.has { h_line("to8=", h_cat3(h_fnum(f64_from_bits(tp8.timeouts.total_bits)), h_fnum(f64_from_bits(tp8.timeouts.headers_bits)), h_fnum(f64_from_bits(tp8.timeouts.chunk_bits)))); } else { h_line("to8=", hr_s("-")); }
+    let to9: Option<JsonT> = Some(h_j("{\"total\":0}")); let tp9: HrOptTimeouts = hr_parse_timeouts(&to9); if tp9.has { h_line("to9=", h_cat3(h_fnum(f64_from_bits(tp9.timeouts.total_bits)), h_fnum(f64_from_bits(tp9.timeouts.headers_bits)), h_fnum(f64_from_bits(tp9.timeouts.chunk_bits)))); } else { h_line("to9=", hr_s("-")); }
+}
+fn h_sec5() {
+    let to10: Option<JsonT> = Some(h_j("-1")); let tp10: HrOptTimeouts = hr_parse_timeouts(&to10); if tp10.has { h_line("to10=", h_cat3(h_fnum(f64_from_bits(tp10.timeouts.total_bits)), h_fnum(f64_from_bits(tp10.timeouts.headers_bits)), h_fnum(f64_from_bits(tp10.timeouts.chunk_bits)))); } else { h_line("to10=", hr_s("-")); }
+    let to11: Option<JsonT> = Some(h_j("true")); let tp11: HrOptTimeouts = hr_parse_timeouts(&to11); if tp11.has { h_line("to11=", h_cat3(h_fnum(f64_from_bits(tp11.timeouts.total_bits)), h_fnum(f64_from_bits(tp11.timeouts.headers_bits)), h_fnum(f64_from_bits(tp11.timeouts.chunk_bits)))); } else { h_line("to11=", hr_s("-")); }
+    let to12: Option<JsonT> = Some(h_j("\"junk\"")); let tp12: HrOptTimeouts = hr_parse_timeouts(&to12); if tp12.has { h_line("to12=", h_cat3(h_fnum(f64_from_bits(tp12.timeouts.total_bits)), h_fnum(f64_from_bits(tp12.timeouts.headers_bits)), h_fnum(f64_from_bits(tp12.timeouts.chunk_bits)))); } else { h_line("to12=", hr_s("-")); }
+    let to13: Option<JsonT> = Some(h_j("{}")); let tp13: HrOptTimeouts = hr_parse_timeouts(&to13); if tp13.has { h_line("to13=", h_cat3(h_fnum(f64_from_bits(tp13.timeouts.total_bits)), h_fnum(f64_from_bits(tp13.timeouts.headers_bits)), h_fnum(f64_from_bits(tp13.timeouts.chunk_bits)))); } else { h_line("to13=", hr_s("-")); }
+}
+fn h_sec6() {
+    let dv0: Option<JsonT> = None; let dd0: HrDecodeTimeout = hr_decode_timeout(&dv0, 123.0); if dd0.ok { h_line("dec0=", h_fnum(f64_from_bits(dd0.bits))); } else { h_line("dec0=", dd0.error); }
+    let dv1: Option<JsonT> = Some(h_j("false")); let dd1: HrDecodeTimeout = hr_decode_timeout(&dv1, 1.0); if dd1.ok { h_line("dec1=", h_fnum(f64_from_bits(dd1.bits))); } else { h_line("dec1=", dd1.error); }
+    let dv2: Option<JsonT> = Some(h_j("\"junk\"")); let dd2: HrDecodeTimeout = hr_decode_timeout(&dv2, 1.0); if dd2.ok { h_line("dec2=", h_fnum(f64_from_bits(dd2.bits))); } else { h_line("dec2=", dd2.error); }
+    let dv3: Option<JsonT> = Some(h_j("-2")); let dd3: HrDecodeTimeout = hr_decode_timeout(&dv3, 1.0); if dd3.ok { h_line("dec3=", h_fnum(f64_from_bits(dd3.bits))); } else { h_line("dec3=", dd3.error); }
+    let dv4: Option<JsonT> = Some(h_j("{\"x\":1}")); let dd4: HrDecodeTimeout = hr_decode_timeout(&dv4, 1.0); if dd4.ok { h_line("dec4=", h_fnum(f64_from_bits(dd4.bits))); } else { h_line("dec4=", dd4.error); }
+    h_line("ttm0=", pe_int_to_str(hr_to_timeout_ms(0.0)));
+}
+fn h_sec7() {
+    h_line("ttm1=", pe_int_to_str(hr_to_timeout_ms(0.1)));
+    h_line("ttm2=", pe_int_to_str(hr_to_timeout_ms(1.5)));
+    h_line("ttm3=", pe_int_to_str(hr_to_timeout_ms(-5.0)));
+    h_line("ttm4=", pe_int_to_str(hr_to_timeout_ms(hr_inf())));
+}
+fn h_sec8() {
+    h_line("ttm5=", pe_int_to_str(hr_to_timeout_ms(10000000000000000.0)));
+    let tt0: HrTransportTimeouts = hr_transport_timeouts(h_t1()); h_line("tt0=", h_cat3(h_oi(tt0.total_ms), h_oi(tt0.headers_ms), h_oi(tt0.chunk_ms)));
+    let tt1: HrTransportTimeouts = hr_transport_timeouts(h_t2()); h_line("tt1=", h_cat3(h_oi(tt1.total_ms), h_oi(tt1.headers_ms), h_oi(tt1.chunk_ms)));
+    let hl0: HrHeadersLimit = hr_headers_limit(h_t1()); h_line("hl0=", str_cat(str_cat(h_fnum(f64_from_bits(hl0.limit_bits)), hr_s("|")), hl0.scope));
+    let hl1: HrHeadersLimit = hr_headers_limit(h_t2()); h_line("hl1=", str_cat(str_cat(h_fnum(f64_from_bits(hl1.limit_bits)), hr_s("|")), hl1.scope));
+    let ft0: HrFirstTimeout = hr_first_timeout(h_t1(), 2000.0, 0.0); if ft0.has { h_line("ft0=", h_cat3(ft0.operation, ft0.scope, pe_int_to_str(ft0.timeout_ms))); } else { h_line("ft0=", hr_s("-")); }
+}
+fn h_sec9() {
+    let ft1: HrFirstTimeout = hr_first_timeout(h_t1(), 100.0, 3000.0); if ft1.has { h_line("ft1=", h_cat3(ft1.operation, ft1.scope, pe_int_to_str(ft1.timeout_ms))); } else { h_line("ft1=", hr_s("-")); }
+    let ft2: HrFirstTimeout = hr_first_timeout(h_t1(), 900.0, 500.0); if ft2.has { h_line("ft2=", h_cat3(ft2.operation, ft2.scope, pe_int_to_str(ft2.timeout_ms))); } else { h_line("ft2=", hr_s("-")); }
+    let ft3: HrFirstTimeout = hr_first_timeout(h_t1(), 100.0, 100.0); if ft3.has { h_line("ft3=", h_cat3(ft3.operation, ft3.scope, pe_int_to_str(ft3.timeout_ms))); } else { h_line("ft3=", hr_s("-")); }
+    let ft4: HrFirstTimeout = hr_first_timeout(h_t2(), 100.0, 1000000.0); if ft4.has { h_line("ft4=", h_cat3(ft4.operation, ft4.scope, pe_int_to_str(ft4.timeout_ms))); } else { h_line("ft4=", hr_s("-")); }
+}
+fn h_sec10() {
+    h_line("bt0=", str_cat(h_b01(hr_no_body_status(200)), h_b01(hr_body_timeouts_apply(h_t2(), 200))));
+    h_line("bt1=", str_cat(h_b01(hr_no_body_status(204)), h_b01(hr_body_timeouts_apply(h_t2(), 204))));
+    h_line("bt2=", str_cat(h_b01(hr_no_body_status(304)), h_b01(hr_body_timeouts_apply(h_t2(), 304))));
+    h_line("bt3=", str_cat(h_b01(hr_no_body_status(101)), h_b01(hr_body_timeouts_apply(h_t2(), 101))));
+    let tr: PeReason = hr_timeout_reason(hr_s("http://x"), hr_s("request"), hr_s("headers"), 5000, None);
+    h_line("tr=", str_cat(h_cat3(tr.tag, tr.message, h_opt(tr.operation)), str_cat(hr_s("|"), h_opt(tr.route))));
+}
+fn h_sec11() {
+    let mg0: Vec<Option<JsonT>> = Vec::new();
+    let nj0: Option<JsonT> = None; mg0.push(nj0);
+    let nj0b: Option<JsonT> = None; mg0.push(nj0b);
+    h_line("merge0=", h_jopt(hr_merge_transport(&mg0)));
+}
+fn h_sec12() {
+    let mg1: Vec<Option<JsonT>> = h_items2("{\"http\":{\"headers\":{\"a\":\"1\"}}}", "{\"http\":{\"headers\":{\"b\":\"2\",\"a\":\"3\"},\"timeout\":1000}}");
+    h_line("merge1=", h_jopt(hr_merge_transport(&mg1)));
+}
+fn h_sec13() {
+    let mg2: Vec<Option<JsonT>> = h_items2("{\"http\":{\"timeout\":{\"headers\":5},\"body\":{\"x\":{\"p\":1}},\"encoding\":\"gzip\"}}", "{\"http\":{\"timeout\":2000,\"body\":{\"x\":{\"q\":2},\"y\":3},\"query\":{\"k\":\"v\"}}}");
+    h_line("merge2=", h_jopt(hr_merge_transport(&mg2)));
+}
+fn h_sec14() {
+    let mg3: Vec<Option<JsonT>> = Vec::new();
+    mg3.push(Some(h_j("{\"other\":1}")));
+    h_line("merge3=", h_jopt(hr_merge_transport(&mg3)));
+}
+fn h_sec15() {
+    let pcm: Vec<Str> = hr_provider_call_methods(); let lm: Vec<Str> = hr_local_methods(); let elm: Vec<Str> = hr_effect_local_methods();
+    let allm: Vec<Str> = hr_provider_call_methods(); let ami: i64 = 0; while ami < len(lm) { allm.push(lm[ami]); ami = ami + 1; }
+    h_line("methods=", str_cat(h_cat3(pe_int_to_str(len(pcm)), pe_int_to_str(len(lm)), pe_int_to_str(len(elm))), str_cat(hr_s("|"), str_cat(h_b01(hr_methods_complete(allm, lm)), h_b01(hr_methods_complete(pcm, lm))))));
+    h_line("feb1=", h_opt(hr_frame_error_body(Some(hr_s("semantic")), hr_s("{\"a\":1}"), hr_s("wire"), Some(hr_s("exec")))));
+    h_line("feb2=", h_opt(hr_frame_error_body(Some(hr_s("{\"a\":1}")), hr_s("{\"a\":1}"), hr_s("wire"), None)));
+}
+fn h_sec16() {
+    let isr: PeReason = hr_incomplete_stream_reason(hr_s("chat"), Some(h_http()));
+    let isr_status: Str = match isr.http { Some(h) => { pe_int_to_str(h.status) }, None => { hr_s("-") } };
+    h_line("isr=", str_cat(h_cat3(isr.tag, isr.message, h_opt(isr.problem)), str_cat(hr_s("|"), isr_status)));
+    let nrr: PeReason = hr_network_read_reason(hr_s("reset"), None);
+    h_line("nrr=", str_cat(str_cat(nrr.tag, hr_s("|")), h_opt(nrr.operation)));
+    let ier: PeReason = hr_invalid_event_reason(hr_s("chat"), hr_s("{bad"));
+    h_line("ier=", h_cat3(ier.tag, ier.message, h_opt(ier.body)));
+}
+fn h_sec17() {
+    let hta1: HrHostedArgs = hr_hosted_tool_arguments(hr_s("anthropic"), hr_s("search"), hr_s("{\"q\":1}"));
+    if hta1.ok { h_line("hta1=", h_js(hta1.value)); } else { h_line("hta1=", hta1.error.tag); }
+    let hta2: HrHostedArgs = hr_hosted_tool_arguments(hr_s("anthropic"), hr_s("search"), hr_s("{bad"));
+    if hta2.ok { h_line("hta2=", h_js(hta2.value)); } else { h_line("hta2=", h_cat3(hta2.error.tag, hta2.error.message, h_opt(hta2.error.body))); }
+}
+fn h_sec18() {
+    let ce1: HrClientError = hr_client_error(pe_make_reason(hr_s("Network"), hr_s("down")));
+    if ce1.is_transport { h_line("ce1=", str_cat(hr_s("T|"), ce1.description)); } else { h_line("ce1=", hr_s("S")); }
+    let cer: PeReason = pe_make_reason(hr_s("Provider"), hr_s("oops")); cer.http = Some(h_http()); cer.body = Some(hr_s("errbody"));
+    let ce2: HrClientError = hr_client_error(cer);
+    if ce2.is_transport { h_line("ce2=", str_cat(hr_s("T|"), ce2.description)); } else { h_line("ce2=", h_cat3(hr_s("S"), pe_int_to_str(ce2.status), h_opt(ce2.body))); }
+    h_line("sse0=", h_b01(hr_sse_data_kept(None, false, hr_s("message"), hr_s("hello"))));
+}
+fn h_sec19() {
+    h_line("sse1=", h_b01(hr_sse_data_kept(None, false, hr_s("message"), hr_s(""))));
+    h_line("sse2=", h_b01(hr_sse_data_kept(None, false, hr_s("message"), hr_s("null"))));
+    h_line("sse3=", h_b01(hr_sse_data_kept(None, false, hr_s("message"), hr_s(": keepalive"))));
+    h_line("sse4=", h_b01(hr_sse_data_kept(None, false, hr_s("message"), hr_s("[DONE]"))));
+}
+fn h_sec20() {
+    h_line("sse5=", h_b01(hr_sse_data_kept(None, true, hr_s("message"), hr_s("[DONE]"))));
+    let ev6: Vec<Str> = Vec::new(); ev6.push(hr_s("delta"));
+    h_line("sse6=", h_b01(hr_sse_data_kept(Some(ev6), false, hr_s("delta"), hr_s("[DONE]"))));
+    let ev7: Vec<Str> = Vec::new(); ev7.push(hr_s("delta"));
+    h_line("sse7=", h_b01(hr_sse_data_kept(Some(ev7), false, hr_s("message"), hr_s("hello"))));
+    h_line("line0=", h_b01(hr_lines_kept(hr_s("x"))));
+}
+fn h_sec21() {
+    h_line("line1=", h_b01(hr_lines_kept(hr_s("  "))));
+    h_line("line2=", h_b01(hr_lines_kept(hr_s(""))));
+    h_line("line3=", h_b01(hr_lines_kept(hr_s("\t y"))));
+    let tv0: JsonT = h_j("{\"type\":\"json\",\"value\":1}"); let tm0: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv0)); h_line("trv0=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv0)), hr_s("|")), h_js(tm0)));
+}
+fn h_sec22() {
+    let tv1: JsonT = h_j("{\"type\":\"text\"}"); let tm1: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv1)); h_line("trv1=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv1)), hr_s("|")), h_js(tm1)));
+    let tv2: JsonT = h_j("{\"type\":\"content\",\"value\":[{\"type\":\"text\",\"text\":\"hi\"}]}"); let tm2: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv2)); h_line("trv2=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv2)), hr_s("|")), h_js(tm2)));
+    let tv3: JsonT = h_j("{\"type\":\"content\",\"value\":[{\"type\":\"file\",\"uri\":\"u\"}]}"); let tm3: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv3)); h_line("trv3=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv3)), hr_s("|")), h_js(tm3)));
+    let tv4: JsonT = h_j("\"plain\""); let tm4: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv4)); h_line("trv4=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv4)), hr_s("|")), h_js(tm4)));
+    let tv5: JsonT = h_j("3"); let tm5: JsonT = hr_tool_result_value_make(None, json_t_clone(&tv5)); h_line("trv5=", str_cat(str_cat(h_b01(hr_is_tool_result_value(&tv5)), hr_s("|")), h_js(tm5)));
+    let trvm: JsonT = hr_tool_result_value_make(Some(hr_s("content")), JsonT::JString(hr_s("x"))); h_line("trvm=", h_js(trvm));
+}
+fn h_sec23() {
+    let pj1: JsonT = hr_project(HrProjector { kind: 0, text: hr_s("") }, hr_s("1"), JsonT::JNull, JsonT::JString(hr_s("out"))); h_line("proj1=", h_js(pj1));
+    let pj2: JsonT = hr_project(HrProjector { kind: 2, text: hr_s("t") }, hr_s("1"), JsonT::JNull, JsonT::JNull); h_line("proj2=", h_js(pj2));
+    let pj3: JsonT = hr_project(HrProjector { kind: 3, text: hr_s("") }, hr_s("1"), JsonT::JNull, JsonT::JNull); h_line("proj3=", h_js(pj3));
+}
+fn h_sec24() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let defs: JsonT = JsonT::JArray(hr_to_definitions(&tools)); h_line("defs=", h_js(defs));
+}
+fn h_sec25() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call0: HrToolCall = hr_tool_call(hr_s("1"), hr_s("echo"), None, None, false, hr_s("\"hi\""));
+    let disp0: HrDispatchOutcome = hr_dispatch(&tools, call0); if disp0.ok { let evj0: JsonT = JsonT::JArray(disp0.result.events); h_line("disp0=", str_cat(str_cat(h_js(disp0.result.result), hr_s("|")), h_js(evj0))); } else { h_line("disp0=", h_cat3(hr_s("ERR"), disp0.error.tag, disp0.error.message)); }
+}
+fn h_sec26() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call1: HrToolCall = hr_tool_call(hr_s("2"), hr_s("missing"), None, None, false, hr_s("null"));
+    let disp1: HrDispatchOutcome = hr_dispatch(&tools, call1); if disp1.ok { let evj1: JsonT = JsonT::JArray(disp1.result.events); h_line("disp1=", str_cat(str_cat(h_js(disp1.result.result), hr_s("|")), h_js(evj1))); } else { h_line("disp1=", h_cat3(hr_s("ERR"), disp1.error.tag, disp1.error.message)); }
+}
+fn h_sec27() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call2: HrToolCall = hr_tool_call(hr_s("3"), hr_s("fail"), Some(hr_s("ns")), None, false, hr_s("null"));
+    let disp2: HrDispatchOutcome = hr_dispatch(&tools, call2); if disp2.ok { let evj2: JsonT = JsonT::JArray(disp2.result.events); h_line("disp2=", str_cat(str_cat(h_js(disp2.result.result), hr_s("|")), h_js(evj2))); } else { h_line("disp2=", h_cat3(hr_s("ERR"), disp2.error.tag, disp2.error.message)); }
+}
+fn h_sec28() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call3: HrToolCall = hr_tool_call(hr_s("4"), hr_s("nohandler"), None, None, false, hr_s("null"));
+    let disp3: HrDispatchOutcome = hr_dispatch(&tools, call3); if disp3.ok { let evj3: JsonT = JsonT::JArray(disp3.result.events); h_line("disp3=", str_cat(str_cat(h_js(disp3.result.result), hr_s("|")), h_js(evj3))); } else { h_line("disp3=", h_cat3(hr_s("ERR"), disp3.error.tag, disp3.error.message)); }
+}
+fn h_sec29() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call4: HrToolCall = hr_tool_call(hr_s("5"), hr_s("baddecode"), None, None, false, hr_s("null"));
+    let disp4: HrDispatchOutcome = hr_dispatch(&tools, call4); if disp4.ok { let evj4: JsonT = JsonT::JArray(disp4.result.events); h_line("disp4=", str_cat(str_cat(h_js(disp4.result.result), hr_s("|")), h_js(evj4))); } else { h_line("disp4=", h_cat3(hr_s("ERR"), disp4.error.tag, disp4.error.message)); }
+}
+fn h_sec30() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let call5: HrToolCall = hr_tool_call(hr_s("6"), hr_s("badencode"), None, None, false, hr_s("null"));
+    let disp5: HrDispatchOutcome = hr_dispatch(&tools, call5); if disp5.ok { let evj5: JsonT = JsonT::JArray(disp5.result.events); h_line("disp5=", str_cat(str_cat(h_js(disp5.result.result), hr_s("|")), h_js(evj5))); } else { h_line("disp5=", h_cat3(hr_s("ERR"), disp5.error.tag, disp5.error.message)); }
+}
+fn h_sec31() {
+    let tools: Vec<HrRuntimeTool> = h_tools();
+    let pend: Vec<HrPendingCall> = h_pend();
+    let run: HrRunToolsOutcome = hr_run_tools(&tools, &pend);
+    if run.ok { h_line("run=", str_cat(str_cat(h_js(run.results[0]), hr_s(";")), h_js(run.results[1]))); } else { h_line("run=", str_cat(hr_s("ERR|"), run.error.tag)); }
+}
+fn main() {
+    h_sec0();
+    h_sec1();
+    h_sec2();
+    h_sec3();
+    h_sec4();
+    h_sec5();
+    h_sec6();
+    h_sec7();
+    h_sec8();
+    h_sec9();
+    h_sec10();
+    h_sec11();
+    h_sec12();
+    h_sec13();
+    h_sec14();
+    h_sec15();
+    h_sec16();
+    h_sec17();
+    h_sec18();
+    h_sec19();
+    h_sec20();
+    h_sec21();
+    h_sec22();
+    h_sec23();
+    h_sec24();
+    h_sec25();
+    h_sec26();
+    h_sec27();
+    h_sec28();
+    h_sec29();
+    h_sec30();
+    h_sec31();
+}

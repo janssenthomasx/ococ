@@ -1,0 +1,1351 @@
+// ai_http_runtime.sla - SLA port of lib/ai_http_runtime.ml
+// (parseTimeouts/mergeTransport, executor timeout scopes,
+// middleware composition, stream diagnostics, SSE framing,
+// ToolResultValue, tool project/dispatch/runTools).
+// Representation: string -> Str, Json.t -> JsonT, float fields ->
+// u64 IEEE-754 bits (G6), reason -> PeReason (provider_error
+// crate). Host function values (middleware, tool decode/encode/
+// execute/toModelOutput) become scripted descriptors: middleware
+// is an ordered chain of HrMiddleware steps (rewrite/short-
+// circuit/error), composition is chain concatenation in wrap
+// order; runtime tools carry codec/execute/project kinds.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../../provider_error/src/provider_error.sla";
+
+fn hr_s(s: string) -> Str { return str_from_string(s); }
+
+fn hr_inf() -> f64 { return 1.0 / 0.0; }
+
+fn hr_is_finite(f: f64) -> bool {
+    let exp: u64 = (f64_to_bits(f) >> 52) & 2047;
+    return exp != 2047;
+}
+
+fn hr_is_infinite(f: f64) -> bool {
+    return !hr_is_finite(f) && f == f;
+}
+
+struct HrOptF { has: bool, bits: u64 }
+
+fn hr_some_f(f: f64) -> HrOptF { return HrOptF { has: true, bits: f64_to_bits(f) }; }
+fn hr_none_f() -> HrOptF { return HrOptF { has: false, bits: 0 }; }
+
+fn hr_float_of_string_opt(s: Str) -> HrOptF {
+    let p: GnParse = gn_float_bits_of_string(s);
+    if !p.ok { return hr_none_f(); };
+    return HrOptF { has: true, bits: p.bits };
+}
+
+fn hr_json_as_float(j: &JsonT) -> HrOptF {
+    return match j {
+        JsonT::JNumber(raw) => { hr_float_of_string_opt(raw) },
+        _ => { hr_none_f() }
+    };
+}
+
+fn hr_trim(s: Str) -> Str { return pe_trim(s); }
+
+// --- Duration.Input parsing ---
+fn hr_unit_ms(unit: Str) -> HrOptF {
+    if str_equal(unit, hr_s("week")) || str_equal(unit, hr_s("weeks")) || str_equal(unit, hr_s("w")) { return hr_some_f(604800000.0); };
+    if str_equal(unit, hr_s("day")) || str_equal(unit, hr_s("days")) || str_equal(unit, hr_s("d")) { return hr_some_f(86400000.0); };
+    if str_equal(unit, hr_s("hour")) || str_equal(unit, hr_s("hours")) || str_equal(unit, hr_s("hr")) || str_equal(unit, hr_s("hrs")) || str_equal(unit, hr_s("h")) { return hr_some_f(3600000.0); };
+    if str_equal(unit, hr_s("minute")) || str_equal(unit, hr_s("minutes")) || str_equal(unit, hr_s("min")) || str_equal(unit, hr_s("mins")) || str_equal(unit, hr_s("m")) { return hr_some_f(60000.0); };
+    if str_equal(unit, hr_s("second")) || str_equal(unit, hr_s("seconds")) || str_equal(unit, hr_s("sec")) || str_equal(unit, hr_s("secs")) || str_equal(unit, hr_s("s")) { return hr_some_f(1000.0); };
+    if str_equal(unit, hr_s("millisecond")) || str_equal(unit, hr_s("milliseconds")) || str_equal(unit, hr_s("millis")) || str_equal(unit, hr_s("milli")) || str_equal(unit, hr_s("ms")) { return hr_some_f(1.0); };
+    if str_equal(unit, hr_s("microsecond")) || str_equal(unit, hr_s("microseconds")) || str_equal(unit, hr_s("micros")) || str_equal(unit, hr_s("micro")) || str_equal(unit, hr_s("us")) { return hr_some_f(0.001); };
+    // µs as UTF-8 bytes c2 b5 73
+    if unit.len == 3 && str_byte(unit, 0) == 194 && str_byte(unit, 1) == 181 && str_byte(unit, 2) == 115 { return hr_some_f(0.001); };
+    if str_equal(unit, hr_s("nanosecond")) || str_equal(unit, hr_s("nanoseconds")) || str_equal(unit, hr_s("nanos")) || str_equal(unit, hr_s("nano")) || str_equal(unit, hr_s("ns")) { return hr_some_f(0.000001); };
+    return hr_none_f();
+}
+
+fn hr_duration_field_ms(key: Str) -> HrOptF {
+    if str_equal(key, hr_s("weeks")) { return hr_some_f(604800000.0); };
+    if str_equal(key, hr_s("days")) { return hr_some_f(86400000.0); };
+    if str_equal(key, hr_s("hours")) { return hr_some_f(3600000.0); };
+    if str_equal(key, hr_s("minutes")) { return hr_some_f(60000.0); };
+    if str_equal(key, hr_s("seconds")) { return hr_some_f(1000.0); };
+    if str_equal(key, hr_s("milliseconds")) { return hr_some_f(1.0); };
+    if str_equal(key, hr_s("microseconds")) { return hr_some_f(0.001); };
+    if str_equal(key, hr_s("nanoseconds")) { return hr_some_f(0.000001); };
+    return hr_none_f();
+}
+
+fn hr_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+
+fn hr_parse_duration_string(text0: Str) -> HrOptF {
+    let text: Str = hr_trim(text0);
+    if str_equal(text, hr_s("Infinity")) { return hr_some_f(hr_inf()); };
+    if str_equal(text, hr_s("-Infinity")) { return hr_some_f(0.0 - hr_inf()); };
+    if text.len == 0 { return hr_none_f(); };
+    let n: i64 = text.len as i64;
+    let i: i64 = 0;
+    let total: f64 = 0.0;
+    let bad: bool = false;
+    let done: bool = false;
+    while !done && !bad {
+        while i < n && (str_byte(text, i as u64) == 32 || str_byte(text, i as u64) == 9) { i = i + 1; }
+        if i >= n {
+            done = true;
+        } else {
+            let start: i64 = i;
+            if str_byte(text, i as u64) == 45 || str_byte(text, i as u64) == 43 { i = i + 1; };
+            let seen_dot: bool = false;
+            let scanning: bool = true;
+            while scanning && i < n {
+                let b: i64 = str_byte(text, i as u64);
+                if hr_is_digit(b) { i = i + 1; }
+                else if b == 46 && !seen_dot { seen_dot = true; i = i + 1; }
+                else { scanning = false; }
+            }
+            if i == start || (i == start + 1 && !hr_is_digit(str_byte(text, start as u64))) {
+                bad = true;
+            } else {
+                let amt: HrOptF = hr_float_of_string_opt(str_sub(text, start as u64, (i - start) as u64));
+                if !amt.has {
+                    bad = true;
+                } else {
+                    while i < n && (str_byte(text, i as u64) == 32 || str_byte(text, i as u64) == 9) { i = i + 1; }
+                    let ustart: i64 = i;
+                    let scanning2: bool = true;
+                    while scanning2 && i < n {
+                        let b: i64 = str_byte(text, i as u64);
+                        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b >= 128 { i = i + 1; }
+                        else { scanning2 = false; }
+                    }
+                    if i == ustart {
+                        bad = true;
+                    } else {
+                        let unit: Str = pe_lower(str_sub(text, ustart as u64, (i - ustart) as u64));
+                        let factor: HrOptF = hr_unit_ms(unit);
+                        if !factor.has { bad = true; }
+                        else { total = total + (f64_from_bits(amt.bits) * f64_from_bits(factor.bits)); }
+                    }
+                }
+            }
+        }
+    }
+    if bad { return hr_none_f(); };
+    return hr_some_f(total);
+}
+
+// --- parseTimeouts ---
+struct HrTimeouts { total_bits: u64, headers_bits: u64, chunk_bits: u64 }
+
+fn hr_default_timeouts() -> HrTimeouts {
+    return HrTimeouts {
+        total_bits: f64_to_bits(hr_inf()),
+        headers_bits: f64_to_bits(300000.0),
+        chunk_bits: f64_to_bits(900000.0),
+    };
+}
+
+fn hr_is_finite_non_negative(v: f64) -> bool {
+    return hr_is_finite(v) && v >= 0.0;
+}
+
+fn hr_parse_duration_object(fields: &Vec<JsonTField>) -> HrOptF {
+    if len(fields) == 0 { return hr_none_f(); };
+    let total: f64 = 0.0;
+    let i: i64 = 0;
+    let bad: bool = false;
+    while i < len(fields) && !bad {
+        let factor: HrOptF = hr_duration_field_ms(fields[i].key);
+        let amt: HrOptF = hr_json_as_float(&fields[i].value);
+        let is_num: bool = false;
+        match fields[i].value { JsonT::JNumber(r) => { is_num = true; }, _ => { } }
+        if factor.has && is_num && amt.has && hr_is_finite_non_negative(f64_from_bits(amt.bits)) {
+            total = total + (f64_from_bits(amt.bits) * f64_from_bits(factor.bits));
+        } else { bad = true; }
+        i = i + 1;
+    }
+    if bad { return hr_none_f(); };
+    return hr_some_f(total);
+}
+
+fn hr_parse_timeout_value(value: &Option<JsonT>, fallback: f64) -> HrOptF {
+    return match value {
+        None => { hr_some_f(fallback) },
+        Some(j) => {
+            match j {
+                JsonT::JBool(b) => {
+                    if b { hr_none_f() } else { hr_some_f(hr_inf()) }
+                },
+                JsonT::JNumber(r) => {
+                    let amt: HrOptF = hr_float_of_string_opt(r);
+                    if amt.has && hr_is_finite_non_negative(f64_from_bits(amt.bits)) { amt } else { hr_none_f() }
+                },
+                JsonT::JString(text) => {
+                    let ms: HrOptF = hr_parse_duration_string(text);
+                    if ms.has && f64_from_bits(ms.bits) >= 0.0 { ms } else { hr_none_f() }
+                },
+                JsonT::JArray(items) => {
+                    if len(items) == 2 {
+                        let s: HrOptF = hr_json_as_float(&items[0]);
+                        let nn: HrOptF = hr_json_as_float(&items[1]);
+                        if s.has && nn.has && hr_is_finite_non_negative(f64_from_bits(s.bits)) && hr_is_finite_non_negative(f64_from_bits(nn.bits)) {
+                            hr_some_f((f64_from_bits(s.bits) * 1000.0) + (f64_from_bits(nn.bits) / 1000000.0))
+                        } else { hr_none_f() }
+                    } else { hr_none_f() }
+                },
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    hr_parse_duration_object(&fs)
+                },
+                _ => { hr_none_f() }
+            }
+        }
+    };
+}
+
+fn hr_is_timeout_config(j: JsonT) -> bool {
+    return match j {
+        JsonT::JObject(fields) => {
+            let ok: bool = true;
+            let i: i64 = 0;
+            while i < len(fields) {
+                let k: Str = fields[i].key;
+                if !str_equal(k, hr_s("total")) && !str_equal(k, hr_s("headers")) && !str_equal(k, hr_s("chunk")) { ok = false; };
+                i = i + 1;
+            }
+            ok
+        },
+        _ => { false }
+    };
+}
+
+struct HrTimeoutConfig { total: Option<JsonT>, headers: Option<JsonT>, chunk: Option<JsonT> }
+
+fn hr_timeout_config_field(timeout: &Option<JsonT>, index: i64) -> Option<JsonT> {
+    let is_some: bool = false;
+    match timeout { Some(j) => { is_some = true; }, None => { } }
+    if !is_some { return None; };
+    let jj: JsonT = match timeout {
+        Some(j) => { j },
+        None => { JsonT::JNull }
+    };
+    if hr_is_timeout_config(jj) {
+        if index == 0 { return json_find(hr_s("total"), &jj); };
+        if index == 1 { return json_find(hr_s("headers"), &jj); };
+        return json_find(hr_s("chunk"), &jj);
+    };
+    if index == 0 { return Some(jj); };
+    return None;
+}
+
+struct HrOptTimeouts { has: bool, timeouts: HrTimeouts }
+
+fn hr_parse_timeouts(timeout: &Option<JsonT>) -> HrOptTimeouts {
+    let dflt: HrTimeouts = hr_default_timeouts();
+    return match timeout {
+        None => { HrOptTimeouts { has: true, timeouts: dflt } },
+        Some(j) => {
+            let cfg_total: Option<JsonT> = hr_timeout_config_field(timeout, 0);
+            let cfg_headers: Option<JsonT> = hr_timeout_config_field(timeout, 1);
+            let cfg_chunk: Option<JsonT> = hr_timeout_config_field(timeout, 2);
+            let total: HrOptF = hr_parse_timeout_value(&cfg_total, hr_inf());
+            let headers: HrOptF = hr_parse_timeout_value(&cfg_headers, 300000.0);
+            let chunk: HrOptF = hr_parse_timeout_value(&cfg_chunk, 900000.0);
+            if total.has && headers.has && chunk.has {
+                let t: f64 = f64_from_bits(total.bits);
+                HrOptTimeouts { has: true, timeouts: HrTimeouts {
+                    total_bits: f64_to_bits(if t == 0.0 { hr_inf() } else { t }),
+                    headers_bits: headers.bits,
+                    chunk_bits: chunk.bits,
+                } }
+            } else {
+                HrOptTimeouts { has: false, timeouts: dflt }
+            }
+        }
+    };
+}
+
+fn hr_invalid_timeout_error() -> PeReason {
+    return pe_make_reason(hr_s("InvalidRequest"), hr_s("http.timeout is not a valid timeout"));
+}
+
+struct HrDecodeTimeout { ok: bool, bits: u64, error: Str }
+
+fn hr_decode_timeout(value: &Option<JsonT>, fallback: f64) -> HrDecodeTimeout {
+    let ms: HrOptF = hr_parse_timeout_value(value, fallback);
+    if ms.has { return HrDecodeTimeout { ok: true, bits: ms.bits, error: hr_s("") }; };
+    let shown: Str = match value {
+        None => { hr_s("undefined") },
+        Some(j) => {
+            match j {
+                JsonT::JString(text) => { text },
+                _ => { let jj: JsonT = j; jsonm_to_string(&jj) }
+            }
+        }
+    };
+    return HrDecodeTimeout { ok: false, bits: 0, error: str_cat(hr_s("Invalid timeout: "), shown) };
+}
+
+fn hr_to_timeout_ms(ms: f64) -> i64 {
+    if hr_is_infinite(ms) { return 9007199254740991; };
+    let i: i64 = ms as i64;
+    let ceiled: f64 = if (i as f64) < ms { (i + 1) as f64 } else { i as f64 };
+    if ceiled <= 0.0 { return 0; };
+    if ceiled >= 9007199254740991.0 { return 9007199254740991; };
+    return ceiled as i64;
+}
+
+struct HrTransportTimeouts { total_ms: Option<i64>, headers_ms: Option<i64>, chunk_ms: Option<i64> }
+
+fn hr_phase(ms: f64) -> Option<i64> {
+    if hr_is_infinite(ms) { return None; };
+    return Some(hr_to_timeout_ms(ms));
+}
+
+fn hr_transport_timeouts(t: HrTimeouts) -> HrTransportTimeouts {
+    return HrTransportTimeouts {
+        total_ms: hr_phase(f64_from_bits(t.total_bits)),
+        headers_ms: hr_phase(f64_from_bits(t.headers_bits)),
+        chunk_ms: hr_phase(f64_from_bits(t.chunk_bits)),
+    };
+}
+
+// --- timeout scope decisions ---
+struct HrHeadersLimit { limit_bits: u64, scope: Str }
+
+fn hr_headers_limit(t: HrTimeouts) -> HrHeadersLimit {
+    let headers: f64 = f64_from_bits(t.headers_bits);
+    let total: f64 = f64_from_bits(t.total_bits);
+    let limit: f64 = if headers < total { headers } else { total };
+    let scope: Str = if total < headers { hr_s("total") } else { hr_s("headers") };
+    return HrHeadersLimit { limit_bits: f64_to_bits(limit), scope: scope };
+}
+
+fn hr_timeout_reason(url: Str, operation: Str, scope: Str, timeout_ms: i64, http: Option<PeHttp>) -> PeReason {
+    let message: Str = if str_equal(operation, hr_s("request")) {
+        hr_s("Timed out waiting for response headers")
+    } else {
+        hr_s("Timed out waiting for response data")
+    };
+    let r: PeReason = pe_make_reason(hr_s("Timeout"), message);
+    r.operation = Some(operation);
+    r.scope = Some(scope);
+    r.timeout_ms = Some(timeout_ms);
+    r.http = http;
+    r.route = Some(url);
+    return r;
+}
+
+struct HrFirstTimeout { has: bool, operation: Str, scope: Str, timeout_ms: i64 }
+
+fn hr_first_timeout(t: HrTimeouts, headers_after_ms: f64, body_stall_ms: f64) -> HrFirstTimeout {
+    let hl: HrHeadersLimit = hr_headers_limit(t);
+    let limit: f64 = f64_from_bits(hl.limit_bits);
+    let chunk: f64 = f64_from_bits(t.chunk_bits);
+    let total: f64 = f64_from_bits(t.total_bits);
+    if headers_after_ms > limit {
+        return HrFirstTimeout { has: true, operation: hr_s("request"), scope: hl.scope, timeout_ms: hr_to_timeout_ms(limit) };
+    };
+    let chunk_deadline: f64 = headers_after_ms + chunk;
+    if body_stall_ms > chunk && chunk_deadline <= total {
+        return HrFirstTimeout { has: true, operation: hr_s("read"), scope: hr_s("chunk"), timeout_ms: hr_to_timeout_ms(chunk) };
+    };
+    if headers_after_ms + body_stall_ms > total {
+        return HrFirstTimeout { has: true, operation: hr_s("read"), scope: hr_s("total"), timeout_ms: hr_to_timeout_ms(total) };
+    };
+    return HrFirstTimeout { has: false, operation: hr_s(""), scope: hr_s(""), timeout_ms: 0 };
+}
+
+fn hr_no_body_status(status: i64) -> bool {
+    return status == 101 || status == 204 || status == 205 || status == 304;
+}
+
+fn hr_body_timeouts_apply(t: HrTimeouts, status: i64) -> bool {
+    return !hr_no_body_status(status)
+        && (hr_is_finite(f64_from_bits(t.chunk_bits)) || hr_is_finite(f64_from_bits(t.total_bits)));
+}
+
+// --- mergeTransport ---
+fn hr_remove_assoc(fields: Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !str_equal(fields[i].key, key) { out.push(fields[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hr_assoc(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    return json_find_in_fields(key, fields);
+}
+
+fn hr_merge_value(old: JsonT, value: JsonT) -> JsonT {
+    return match old {
+        JsonT::JObject(old_fields) => {
+            match value {
+                JsonT::JObject(next_fields) => {
+                    let nf: Vec<JsonTField> = next_fields;
+                    JsonT::JObject(hr_merge_into(old_fields, &nf))
+                },
+                _ => { value }
+            }
+        },
+        _ => { value }
+    };
+}
+
+fn hr_merge_into(acc0: Vec<JsonTField>, fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let acc: Vec<JsonTField> = acc0;
+    let i: i64 = 0;
+    while i < len(fields) {
+        let key: Str = fields[i].key;
+        let value: JsonT = fields[i].value;
+        let old_idx: i64 = -1;
+        let k: i64 = 0;
+        while k < len(acc) && old_idx < 0 {
+            if str_equal(acc[k].key, key) { old_idx = k; };
+            k = k + 1;
+        }
+        let merged_value: JsonT = if old_idx >= 0 {
+            hr_merge_value(acc[old_idx].value, value)
+        } else { value };
+        let rest: Vec<JsonTField> = hr_remove_assoc(acc, key);
+        let next: Vec<JsonTField> = Vec::new();
+        next.push(JsonTField { key: key, value: merged_value });
+        let j: i64 = 0;
+        while j < len(rest) { next.push(rest[j]); j = j + 1; }
+        acc = next;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn hr_rev_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = len(fields) - 1;
+    while i >= 0 { out.push(fields[i]); i = i - 1; }
+    return out;
+}
+
+fn hr_defined(items: &Vec<Option<JsonT>>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            Some(j) => { out.push(j); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hr_merge_json_records(items: &Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = hr_defined(items);
+    if len(defined) == 0 { return None; };
+    let acc: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defined) {
+        match defined[i] {
+            JsonT::JObject(fields) => {
+                let fs: Vec<JsonTField> = fields;
+                acc = hr_merge_into(acc, &fs);
+            },
+            _ => { }
+        }
+        i = i + 1;
+    }
+    if len(acc) == 0 { return None; };
+    return Some(JsonT::JObject(hr_rev_fields(acc)));
+}
+
+fn hr_merge_string_step(acc0: Vec<JsonTField>, fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let acc: Vec<JsonTField> = acc0;
+    let j: i64 = 0;
+    while j < len(fields) {
+        let rest: Vec<JsonTField> = hr_remove_assoc(acc, fields[j].key);
+        let next: Vec<JsonTField> = Vec::new();
+        next.push(fields[j]);
+        let k: i64 = 0;
+        while k < len(rest) { next.push(rest[k]); k = k + 1; }
+        acc = next;
+        j = j + 1;
+    }
+    return acc;
+}
+
+fn hr_merge_string_records(items: &Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = hr_defined(items);
+    if len(defined) == 0 { return None; };
+    if len(defined) == 1 { return Some(defined[0]); };
+    let acc: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defined) {
+        match defined[i] {
+            JsonT::JObject(fields) => {
+                let fs: Vec<JsonTField> = fields;
+                acc = hr_merge_string_step(acc, &fs);
+            },
+            _ => { }
+        }
+        i = i + 1;
+    }
+    if len(acc) == 0 { return None; };
+    return Some(JsonT::JObject(hr_rev_fields(acc)));
+}
+
+fn hr_last_defined(values: &Vec<Option<JsonT>>) -> Option<JsonT> {
+    let acc: Option<JsonT> = None;
+    let i: i64 = 0;
+    while i < len(values) {
+        match values[i] {
+            Some(j) => { acc = Some(j); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn hr_mt_string_field(https: &Vec<JsonT>, name: Str) -> Option<JsonTField> {
+    let v: Vec<Option<JsonT>> = hr_http_field(https, name);
+    return match hr_merge_string_records(&v) {
+        Some(x) => { Some(JsonTField { key: name, value: x }) },
+        None => { None }
+    };
+}
+
+fn hr_mt_timeout_field(https: &Vec<JsonT>) -> Option<JsonTField> {
+    let timeout_fields: Vec<JsonTField> = Vec::new();
+    let names: Vec<Str> = Vec::new();
+    names.push(hr_s("total")); names.push(hr_s("headers")); names.push(hr_s("chunk"));
+    let idx: i64 = 0;
+    while idx < 3 {
+        match hr_pick_timeout(https, idx) {
+            Some(v) => { timeout_fields.push(JsonTField { key: names[idx], value: v }); },
+            None => { }
+        }
+        idx = idx + 1;
+    }
+    if len(timeout_fields) == 0 { return None; };
+    return Some(JsonTField { key: hr_s("timeout"), value: JsonT::JObject(timeout_fields) });
+}
+
+fn hr_mt_body_field(https: &Vec<JsonT>) -> Option<JsonTField> {
+    let v: Vec<Option<JsonT>> = hr_http_field(https, hr_s("body"));
+    return match hr_merge_json_records(&v) {
+        Some(x) => { Some(JsonTField { key: hr_s("body"), value: x }) },
+        None => { None }
+    };
+}
+
+fn hr_mt_last_field(https: &Vec<JsonT>, name: Str) -> Option<JsonTField> {
+    let v: Vec<Option<JsonT>> = hr_http_field(https, name);
+    return match hr_last_defined(&v) {
+        Some(x) => { Some(JsonTField { key: name, value: x }) },
+        None => { None }
+    };
+}
+
+fn hr_push_opt_field(fields: Vec<JsonTField>, f: Option<JsonTField>) -> Vec<JsonTField> {
+    match f {
+        Some(x) => { fields.push(x); },
+        None => { }
+    }
+    return fields;
+}
+
+fn hr_mt_field_at(https: &Vec<JsonT>, idx: i64) -> Option<JsonTField> {
+    if idx == 0 { return hr_mt_string_field(https, hr_s("headers")); };
+    if idx == 1 { return hr_mt_timeout_field(https); };
+    if idx == 2 { return hr_mt_string_field(https, hr_s("query")); };
+    if idx == 3 { return hr_mt_body_field(https); };
+    if idx == 4 { return hr_mt_last_field(https, hr_s("encoding")); };
+    return hr_mt_last_field(https, hr_s("tls"));
+}
+
+fn hr_http_of(j: JsonT) -> Option<JsonT> {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let i: i64 = 0;
+            let found: Option<JsonT> = None;
+            while i < len(fs) {
+                if str_equal(fs[i].key, hr_s("http")) { found = Some(fs[i].value); };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { None }
+    };
+}
+
+fn hr_mt_https(items: &Vec<Option<JsonT>>) -> Vec<JsonT> {
+    let https: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            Some(j) => {
+                match hr_http_of(j) {
+                    Some(h) => { https.push(h); },
+                    None => { https.push(JsonT::JNull); }
+                }
+            },
+            None => { https.push(JsonT::JNull); }
+        }
+        i = i + 1;
+    }
+    return https;
+}
+
+fn hr_mt_fields(https: &Vec<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let idx: i64 = 0;
+    while idx < 6 {
+        fields = hr_push_opt_field(fields, hr_mt_field_at(https, idx));
+        idx = idx + 1;
+    }
+    return fields;
+}
+
+fn hr_merge_transport(items: &Vec<Option<JsonT>>) -> Option<JsonT> {
+    let https: Vec<JsonT> = hr_mt_https(items);
+    let fields: Vec<JsonTField> = hr_mt_fields(&https);
+    if len(fields) == 0 { return None; };
+    let outer: Vec<JsonTField> = Vec::new();
+    outer.push(JsonTField { key: hr_s("http"), value: JsonT::JObject(fields) });
+    return Some(JsonT::JObject(outer));
+}
+
+fn hr_http_field(https: &Vec<JsonT>, name: Str) -> Vec<Option<JsonT>> {
+    let out: Vec<Option<JsonT>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(https) {
+        out.push(hr_field_of(https[i], name));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hr_field_of(j: JsonT, name: Str) -> Option<JsonT> {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let i: i64 = 0;
+            let found: Option<JsonT> = None;
+            while i < len(fs) {
+                if str_equal(fs[i].key, name) { found = Some(fs[i].value); };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { None }
+    };
+}
+
+fn hr_pick_timeout(https: &Vec<JsonT>, index: i64) -> Option<JsonT> {
+    let values: Vec<Option<JsonT>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(https) {
+        let timeout: Option<JsonT> = hr_field_of(https[i], hr_s("timeout"));
+        values.push(hr_timeout_config_field(&timeout, index));
+        i = i + 1;
+    }
+    return hr_last_defined(&values);
+}
+
+// --- middleware composition (scripted chain) ---
+struct HrHttpRequest { url: Str, method: Str, headers: Vec<PePair>, body: Str }
+struct HrHttpResponse { status: i64, headers: Vec<PePair>, body: Str, body_used: bool }
+
+struct HrMiddleware {
+    name: Str,
+    rewrite_url: Option<Str>,
+    short_circuit: Option<HrHttpResponse>,
+    error: Option<Str>,
+}
+
+fn hr_middleware(name: Str) -> HrMiddleware {
+    return HrMiddleware { name: name, rewrite_url: None, short_circuit: None, error: None };
+}
+
+fn hr_compose_middleware(outer: Option<Vec<HrMiddleware>>, inner: Option<Vec<HrMiddleware>>) -> Option<Vec<HrMiddleware>> {
+    return match outer {
+        None => { inner },
+        Some(o) => {
+            match inner {
+                None => { Some(o) },
+                Some(n) => {
+                    let out: Vec<HrMiddleware> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(o) { out.push(o[i]); i = i + 1; }
+                    let j: i64 = 0;
+                    while j < len(n) { out.push(n[j]); j = j + 1; }
+                    Some(out)
+                }
+            }
+        }
+    };
+}
+
+fn hr_effective_middleware(client: Option<Vec<HrMiddleware>>, scoped: Option<Vec<HrMiddleware>>, next: Option<Vec<HrMiddleware>>) -> Option<Vec<HrMiddleware>> {
+    return hr_compose_middleware(client, hr_compose_middleware(scoped, next));
+}
+
+struct HrMwResult { ok: bool, response: HrHttpResponse, error: Str, seen_url: Str, visited: Vec<Str> }
+
+fn hr_run_middleware(chain: &Vec<HrMiddleware>, request: HrHttpRequest, handler: HrHttpResponse) -> HrMwResult {
+    let req: HrHttpRequest = request;
+    let visited: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(chain) {
+        visited.push(chain[i].name);
+        match chain[i].error {
+            Some(e) => {
+                return HrMwResult { ok: false, response: handler, error: e, seen_url: req.url, visited: visited };
+            },
+            None => { }
+        }
+        match chain[i].rewrite_url {
+            Some(u) => { req.url = u; },
+            None => { }
+        }
+        match chain[i].short_circuit {
+            Some(resp) => {
+                return HrMwResult { ok: true, response: resp, error: hr_s(""), seen_url: req.url, visited: visited };
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return HrMwResult { ok: true, response: handler, error: hr_s(""), seen_url: req.url, visited: visited };
+}
+
+fn hr_provider_call_methods() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hr_s("generate")); v.push(hr_s("text")); v.push(hr_s("stream"));
+    v.push(hr_s("loop")); v.push(hr_s("compact")); v.push(hr_s("image.generate"));
+    v.push(hr_s("image.stream")); v.push(hr_s("image.start")); v.push(hr_s("image.status"));
+    v.push(hr_s("image.result")); v.push(hr_s("image.cancel")); v.push(hr_s("decision.generate"));
+    v.push(hr_s("embedding.generate")); v.push(hr_s("video.generate")); v.push(hr_s("video.stream"));
+    v.push(hr_s("video.start")); v.push(hr_s("video.status")); v.push(hr_s("video.result"));
+    v.push(hr_s("video.cancel")); v.push(hr_s("speech.generate")); v.push(hr_s("speech.stream"));
+    v.push(hr_s("transcription.generate")); v.push(hr_s("transcription.stream"));
+    v.push(hr_s("transcription.start")); v.push(hr_s("transcription.status"));
+    v.push(hr_s("transcription.result")); v.push(hr_s("transcription.cancel"));
+    return v;
+}
+
+fn hr_local_methods() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hr_s("bytes")); v.push(hr_s("base64")); v.push(hr_s("dataUrl"));
+    v.push(hr_s("chunks")); v.push(hr_s("materialize")); v.push(hr_s("file"));
+    v.push(hr_s("write")); v.push(hr_s("request")); v.push(hr_s("collect"));
+    v.push(hr_s("canCompact")); v.push(hr_s("image.request")); v.push(hr_s("decision.request"));
+    v.push(hr_s("embedding.request")); v.push(hr_s("video.request")); v.push(hr_s("speech.request"));
+    v.push(hr_s("transcription.request")); v.push(hr_s("dispose"));
+    return v;
+}
+
+fn hr_effect_local_methods() -> Vec<Str> {
+    let all: Vec<Str> = hr_local_methods();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        if !str_equal(all[i], hr_s("dispose")) { out.push(all[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hr_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len };
+    let i: u64 = 0;
+    while i < n {
+        let d: i64 = str_byte(a, i) - str_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn hr_sort_strs(v0: Vec<Str>) -> Vec<Str> {
+    let v: Vec<Str> = v0;
+    let i: i64 = 1;
+    while i < len(v) {
+        let key: Str = v[i];
+        let j: i64 = i - 1;
+        let shifting: bool = true;
+        while shifting && j >= 0 {
+            if hr_str_cmp(v[j], key) > 0 { v[j + 1] = v[j]; j = j - 1; }
+            else { shifting = false; }
+        }
+        v[j + 1] = key;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn hr_methods_complete(methods: Vec<Str>, local: Vec<Str>) -> bool {
+    let expected: Vec<Str> = hr_provider_call_methods();
+    let i: i64 = 0;
+    while i < len(local) { expected.push(local[i]); i = i + 1; }
+    let a: Vec<Str> = hr_sort_strs(methods);
+    let b: Vec<Str> = hr_sort_strs(expected);
+    if len(a) != len(b) { return false; };
+    let j: i64 = 0;
+    while j < len(a) {
+        if !str_equal(a[j], b[j]) { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+// --- stream diagnostics ---
+fn hr_frame_error_body(reason_body: Option<Str>, event_json: Str, frame: Str, execution_body: Option<Str>) -> Option<Str> {
+    return match reason_body {
+        Some(body) => {
+            if !str_equal(body, event_json) { Some(body) }
+            else {
+                match execution_body {
+                    Some(b) => { Some(b) },
+                    None => { Some(frame) }
+                }
+            }
+        },
+        None => {
+            match execution_body {
+                Some(b) => { Some(b) },
+                None => { Some(frame) }
+            }
+        }
+    };
+}
+
+fn hr_attach_http(reason: PeReason, http: Option<PeHttp>) -> PeReason {
+    let has_http: bool = false;
+    match reason.http { Some(h) => { has_http = true; }, None => { } }
+    if has_http { return reason; };
+    return match http {
+        None => { reason },
+        Some(h) => { pe_with_context(reason, None, Some(h)) }
+    };
+}
+
+fn hr_incomplete_stream_reason(route: Str, http: Option<PeHttp>) -> PeReason {
+    let r: PeReason = pe_make_reason(hr_s("Provider"),
+        str_cat(str_cat(hr_s("The "), route), hr_s(" stream ended without a terminal event")));
+    r.problem = Some(hr_s("incomplete-stream"));
+    r.route = Some(route);
+    return hr_attach_http(r, http);
+}
+
+fn hr_network_read_reason(message: Str, http: Option<PeHttp>) -> PeReason {
+    let r: PeReason = pe_make_reason(hr_s("Network"), message);
+    r.operation = Some(hr_s("read"));
+    return hr_attach_http(r, http);
+}
+
+fn hr_invalid_event_reason(route: Str, frame: Str) -> PeReason {
+    let r: PeReason = pe_make_reason(hr_s("InvalidOutput"),
+        str_cat(str_cat(hr_s("Invalid "), route), hr_s(" stream event")));
+    r.body = Some(frame);
+    r.route = Some(route);
+    return r;
+}
+
+struct HrHostedArgs { ok: bool, value: JsonT, error: PeReason }
+
+fn hr_hosted_tool_arguments(protocol: Str, name: Str, assembled: Str) -> HrHostedArgs {
+    return match jsonm_parse(assembled) {
+        Some(j) => {
+            HrHostedArgs { ok: true, value: j, error: pe_make_reason(hr_s(""), hr_s("")) }
+        },
+        None => {
+            let r: PeReason = pe_make_reason(hr_s("InvalidOutput"),
+                str_cat(str_cat(str_cat(hr_s("Invalid JSON input for "), protocol), hr_s(" tool call ")), name));
+            r.body = Some(assembled);
+            HrHostedArgs { ok: false, value: JsonT::JNull, error: r }
+        }
+    };
+}
+
+struct HrClientError {
+    is_transport: bool,
+    description: Str,
+    status: i64,
+    headers: Vec<PePair>,
+    body: Option<Str>,
+}
+
+fn hr_client_error(reason: PeReason) -> HrClientError {
+    let drop_http: bool = str_equal(reason.tag, hr_s("Network")) || str_equal(reason.tag, hr_s("Timeout"));
+    if drop_http {
+        return HrClientError { is_transport: true, description: reason.message, status: 0, headers: Vec::new(), body: None };
+    };
+    let body: Option<Str> = reason.body;
+    return match reason.http {
+        None => {
+            HrClientError { is_transport: true, description: reason.message, status: 0, headers: Vec::new(), body: None }
+        },
+        Some(http) => {
+            HrClientError { is_transport: false, description: hr_s(""), status: http.status, headers: http.headers, body: body }
+        }
+    };
+}
+
+// --- SSE framing ---
+fn hr_sse_data_kept(events: Option<Vec<Str>>, include_done: bool, event: Str, data: Str) -> bool {
+    let event_ok: bool = match events {
+        None => { true },
+        Some(names) => { pe_mem_code(names, event) }
+    };
+    let has_events: bool = false;
+    match events { Some(n) => { has_events = true; }, None => { } }
+    return event_ok
+        && !str_equal(data, hr_s(""))
+        && !str_equal(data, hr_s("null"))
+        && !str_equal(data, hr_s(": keepalive"))
+        && (!str_equal(data, hr_s("[DONE]")) || include_done
+            || (has_events && !str_equal(event, hr_s("message"))));
+}
+
+fn hr_lines_kept(line: Str) -> bool {
+    return !str_equal(hr_trim(line), hr_s(""));
+}
+
+// --- tool result values ---
+fn hr_field_str(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    return match hr_assoc(fields, key) {
+        Some(j) => { json_as_string(&j) },
+        None => { None }
+    };
+}
+
+fn hr_is_content(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match hr_field_str(&fs, hr_s("type")) {
+                Some(t) => {
+                    if str_equal(t, hr_s("text")) {
+                        match hr_field_str(&fs, hr_s("text")) {
+                            Some(x) => { true },
+                            None => { false }
+                        }
+                    } else if str_equal(t, hr_s("file")) {
+                        let uri_ok: bool = false;
+                        match hr_field_str(&fs, hr_s("uri")) { Some(x) => { uri_ok = true; }, None => { } }
+                        let mime_ok: bool = false;
+                        match hr_field_str(&fs, hr_s("mime")) { Some(x) => { mime_ok = true; }, None => { } }
+                        uri_ok && mime_ok
+                    } else { false }
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn hr_is_tool_result_value(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let value: Option<JsonT> = hr_assoc(&fs, hr_s("value"));
+            let has_value: bool = false;
+            match value { Some(v) => { has_value = true; }, None => { } }
+            match hr_field_str(&fs, hr_s("type")) {
+                Some(t) => {
+                    if str_equal(t, hr_s("json")) || str_equal(t, hr_s("text")) || str_equal(t, hr_s("error")) {
+                        has_value
+                    } else if str_equal(t, hr_s("content")) {
+                        match value {
+                            Some(v) => {
+                                match v {
+                                    JsonT::JArray(items) => {
+                                        let ok: bool = true;
+                                        let i: i64 = 0;
+                                        while i < len(items) {
+                                            if !hr_is_content(&items[i]) { ok = false; };
+                                            i = i + 1;
+                                        }
+                                        ok
+                                    },
+                                    _ => { false }
+                                }
+                            },
+                            None => { false }
+                        }
+                    } else { false }
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn hr_tagged(kind: Str, value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: hr_s("type"), value: JsonT::JString(kind) });
+    fields.push(JsonTField { key: hr_s("value"), value: value });
+    return JsonT::JObject(fields);
+}
+
+fn hr_default_tool_result_value(value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JString(s) => { hr_tagged(hr_s("text"), JsonT::JString(s)) },
+        _ => { hr_tagged(hr_s("json"), value) }
+    };
+}
+
+fn hr_tool_result_value_make(type_: Option<Str>, value: JsonT) -> JsonT {
+    if hr_is_tool_result_value(&value) { return value; };
+    return match type_ {
+        None => { hr_default_tool_result_value(value) },
+        Some(kind) => {
+            if str_equal(kind, hr_s("content")) {
+                let items: JsonT = match value {
+                    JsonT::JArray(a) => { JsonT::JArray(a) },
+                    _ => { JsonT::JArray(Vec::new()) }
+                };
+                hr_tagged(hr_s("content"), items)
+            } else {
+                hr_tagged(kind, value)
+            }
+        }
+    };
+}
+
+// project: scripted toModelOutput kinds: 0 none, 1 [output],
+// 2 [text item with scripted text], 3 [], 4 fixed content list.
+struct HrProjector { kind: i64, text: Str }
+
+fn hr_text_item(text: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: hr_s("type"), value: JsonT::JString(hr_s("text")) });
+    fields.push(JsonTField { key: hr_s("text"), value: JsonT::JString(text) });
+    return JsonT::JObject(fields);
+}
+
+fn hr_project_content(projector: HrProjector, output: JsonT) -> Vec<JsonT> {
+    let content: Vec<JsonT> = Vec::new();
+    if projector.kind == 1 {
+        content.push(output);
+    } else if projector.kind == 2 {
+        content.push(hr_text_item(projector.text));
+    };
+    return content;
+}
+
+fn hr_project_single_text(content: &Vec<JsonT>) -> Option<Str> {
+    if len(content) != 1 { return None; };
+    return match content[0] {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let is_text: bool = false;
+            match hr_field_str(&fs, hr_s("type")) {
+                Some(t) => { is_text = str_equal(t, hr_s("text")); },
+                None => { }
+            }
+            if is_text { hr_field_str(&fs, hr_s("text")) } else { None }
+        },
+        _ => { None }
+    };
+}
+
+fn hr_project(projector: HrProjector, id: Str, input: JsonT, output: JsonT) -> JsonT {
+    if projector.kind == 0 { return hr_default_tool_result_value(output); };
+    let content: Vec<JsonT> = hr_project_content(projector, output);
+    match hr_project_single_text(&content) {
+        Some(text) => { return hr_tagged(hr_s("text"), JsonT::JString(text)); },
+        None => { }
+    }
+    return hr_tagged(hr_s("content"), JsonT::JArray(content));
+}
+
+// --- tool dispatch (scripted runtime tools) ---
+struct HrToolCall {
+    id: Str,
+    name: Str,
+    namespace: Option<Str>,
+    input: Str,
+    native: Option<Str>,
+    provider_executed: bool,
+}
+
+fn hr_tool_call(id: Str, name: Str, namespace: Option<Str>, native: Option<Str>, provider_executed: bool, input: Str) -> HrToolCall {
+    return HrToolCall { id: id, name: name, namespace: namespace, input: input, native: native, provider_executed: provider_executed };
+}
+
+// codec kinds: 0 identity, 1 fail with message
+// execute kinds: 0 none, 1 identity, 2 Tool_failure msg,
+// 3 Failure msg, 4 fixed value, 5 other exception text msg
+struct HrRuntimeTool {
+    name: Str,
+    description: Str,
+    input_schema: Str,
+    output_schema: Option<Str>,
+    decode_kind: i64,
+    decode_msg: Str,
+    encode_kind: i64,
+    encode_msg: Str,
+    legacy_result: bool,
+    projector: HrProjector,
+    execute_kind: i64,
+    execute_msg: Str,
+    execute_value: Str,
+}
+
+fn hr_runtime_tool(name: Str, description: Str, input_schema: Str) -> HrRuntimeTool {
+    return HrRuntimeTool {
+        name: name, description: description, input_schema: input_schema,
+        output_schema: None, decode_kind: 0, decode_msg: hr_s(""),
+        encode_kind: 0, encode_msg: hr_s(""), legacy_result: false,
+        projector: HrProjector { kind: 0, text: hr_s("") },
+        execute_kind: 0, execute_msg: hr_s(""), execute_value: hr_s("null"),
+    };
+}
+
+fn hr_push_field(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+
+fn hr_parse_json_or_null(s: Str) -> JsonT {
+    return match jsonm_parse(s) {
+        Some(j) => { j },
+        None => { JsonT::JNull }
+    };
+}
+
+fn hr_definition_of(tool: HrRuntimeTool) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = hr_push_field(fields, hr_s("name"), JsonT::JString(tool.name));
+    fields = hr_push_field(fields, hr_s("description"), JsonT::JString(tool.description));
+    fields = hr_push_field(fields, hr_s("inputSchema"), hr_parse_json_or_null(tool.input_schema));
+    match tool.output_schema {
+        Some(schema) => {
+            fields = hr_push_field(fields, hr_s("outputSchema"), hr_parse_json_or_null(schema));
+        },
+        None => { }
+    }
+    return JsonT::JObject(fields);
+}
+
+fn hr_to_definitions(tools: &Vec<HrRuntimeTool>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        out.push(hr_definition_of(tools[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct HrDispatchResult { result: JsonT, events: Vec<JsonT> }
+
+fn hr_result_field_lo(call: HrToolCall, idx: i64) -> Option<JsonTField> {
+    if idx == 0 { return Some(JsonTField { key: hr_s("type"), value: JsonT::JString(hr_s("tool-result")) }); };
+    if idx == 1 { return Some(JsonTField { key: hr_s("id"), value: JsonT::JString(call.id) }); };
+    return Some(JsonTField { key: hr_s("name"), value: JsonT::JString(call.name) });
+}
+
+fn hr_result_field_ns(call: HrToolCall) -> Option<JsonTField> {
+    return match call.namespace {
+        Some(ns) => { Some(JsonTField { key: hr_s("namespace"), value: JsonT::JString(ns) }) },
+        None => { None }
+    };
+}
+
+fn hr_result_field_native(call: HrToolCall) -> Option<JsonTField> {
+    return match call.native {
+        Some(native) => { Some(JsonTField { key: hr_s("native"), value: hr_parse_json_or_null(native) }) },
+        None => { None }
+    };
+}
+
+fn hr_result_field_hi(call: HrToolCall, value: JsonT, idx: i64) -> Option<JsonTField> {
+    if idx == 3 { return hr_result_field_ns(call); };
+    if idx == 4 { return Some(JsonTField { key: hr_s("result"), value: value }); };
+    return hr_result_field_native(call);
+}
+
+fn hr_result_field_at(call: HrToolCall, value: JsonT, idx: i64) -> Option<JsonTField> {
+    if idx < 3 { return hr_result_field_lo(call, idx); };
+    return hr_result_field_hi(call, value, idx);
+}
+
+fn hr_result_event(call: HrToolCall, value: JsonT) -> HrDispatchResult {
+    let fields: Vec<JsonTField> = Vec::new();
+    let idx: i64 = 0;
+    while idx < 6 {
+        fields = hr_push_opt_field(fields, hr_result_field_at(call, value, idx));
+        idx = idx + 1;
+    }
+    let events: Vec<JsonT> = Vec::new();
+    events.push(JsonT::JObject(fields));
+    return HrDispatchResult { result: value, events: events };
+}
+
+fn hr_error_result(call: HrToolCall, message: Str) -> HrDispatchResult {
+    return hr_result_event(call, hr_tagged(hr_s("error"), JsonT::JString(message)));
+}
+
+struct HrDispatchOutcome { ok: bool, result: HrDispatchResult, error: PeReason }
+
+fn hr_dispatch_ok(r: HrDispatchResult) -> HrDispatchOutcome {
+    return HrDispatchOutcome { ok: true, result: r, error: pe_make_reason(hr_s(""), hr_s("")) };
+}
+
+fn hr_qualified(call: HrToolCall) -> Str {
+    return match call.namespace {
+        Some(ns) => { str_cat(str_cat(ns, hr_s(".")), call.name) },
+        None => { call.name }
+    };
+}
+
+fn hr_dispatch_err(call: HrToolCall, message: Str) -> HrDispatchOutcome {
+    return hr_dispatch_ok(hr_error_result(call, message));
+}
+
+fn hr_dispatch_fail(r: PeReason) -> HrDispatchOutcome {
+    return HrDispatchOutcome {
+        ok: false,
+        result: HrDispatchResult { result: JsonT::JNull, events: Vec::new() },
+        error: r,
+    };
+}
+
+fn hr_encode_fail_reason(name: Str, msg: Str) -> PeReason {
+    return pe_make_reason(hr_s("InvalidOutput"),
+        str_cat(str_cat(str_cat(hr_s("Tool "), name),
+            hr_s(" returned a value that doesn't match its output schema: ")), msg));
+}
+
+fn hr_dispatch_encode_fail(name: Str, msg: Str) -> HrDispatchOutcome {
+    return hr_dispatch_fail(hr_encode_fail_reason(name, msg));
+}
+
+fn hr_projected_value(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall, decoded: JsonT, value: JsonT) -> JsonT {
+    if tools[found].legacy_result && hr_is_tool_result_value(&value) {
+        return value;
+    };
+    return hr_project(tools[found].projector, call.id, decoded, value);
+}
+
+fn hr_dispatch_project(call: HrToolCall, projected: JsonT) -> HrDispatchOutcome {
+    return hr_dispatch_ok(hr_result_event(call, projected));
+}
+
+fn hr_dispatch_run(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall) -> HrDispatchOutcome {
+    let kind: i64 = tools[found].execute_kind;
+    if kind == 2 || kind == 3 || kind == 5 {
+        return hr_dispatch_err(call, tools[found].execute_msg);
+    };
+    return hr_dispatch_run2(tools, found, call);
+}
+
+fn hr_dispatch_run2(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall) -> HrDispatchOutcome {
+    if tools[found].encode_kind == 1 {
+        return hr_dispatch_encode_fail(tools[found].name, tools[found].encode_msg);
+    };
+    return hr_dispatch_run3(tools, found, call);
+}
+
+fn hr_dispatch_run3(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall) -> HrDispatchOutcome {
+    let decoded: JsonT = hr_parse_json_or_null(call.input);
+    let value: JsonT = if tools[found].execute_kind == 4 {
+        hr_parse_json_or_null(tools[found].execute_value)
+    } else { decoded };
+    let projected: JsonT = hr_projected_value(tools, found, call, decoded, value);
+    return hr_dispatch_project(call, projected);
+}
+
+fn hr_dispatch_found(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall, qualified: Str) -> HrDispatchOutcome {
+    if tools[found].execute_kind == 0 {
+        return hr_dispatch_err(call,
+            str_cat(hr_s("Tool has no execute handler: "), qualified));
+    };
+    return hr_dispatch_found2(tools, found, call);
+}
+
+fn hr_dispatch_found2(tools: &Vec<HrRuntimeTool>, found: i64, call: HrToolCall) -> HrDispatchOutcome {
+    if tools[found].decode_kind == 1 {
+        return hr_dispatch_err(call,
+            str_cat(hr_s("Invalid tool input: "), tools[found].decode_msg));
+    };
+    return hr_dispatch_run(tools, found, call);
+}
+
+fn hr_dispatch(tools: &Vec<HrRuntimeTool>, call: HrToolCall) -> HrDispatchOutcome {
+    let qualified: Str = hr_qualified(call);
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(tools) && found < 0 {
+        if str_equal(tools[i].name, qualified) { found = i; };
+        i = i + 1;
+    }
+    if found < 0 {
+        return hr_dispatch_err(call,
+            str_cat(str_cat(hr_s("No tool named \""), qualified),
+                hr_s("\" is currently available. Please use a tool from the available tool list.")));
+    };
+    return hr_dispatch_found(tools, found, call, qualified);
+}
+
+struct HrPendingCall { call: HrToolCall, error: Option<Str> }
+
+struct HrRunToolsOutcome { ok: bool, results: Vec<JsonT>, events: Vec<JsonT>, error: PeReason }
+
+fn hr_run_one_err(pending: HrPendingCall, message: Str) -> HrDispatchOutcome {
+    return hr_dispatch_ok(hr_error_result(pending.call, message));
+}
+
+fn hr_run_one(tools: &Vec<HrRuntimeTool>, calls: &Vec<HrPendingCall>, i: i64) -> HrDispatchOutcome {
+    return match calls[i].error {
+        Some(message) => { hr_run_one_err(calls[i], message) },
+        None => { hr_dispatch(tools, calls[i].call) }
+    };
+}
+
+fn hr_run_tools_done() -> HrRunToolsOutcome {
+    return HrRunToolsOutcome { ok: true, results: Vec::new(), events: Vec::new(), error: pe_make_reason(hr_s(""), hr_s("")) };
+}
+
+fn hr_prepend_json(item: JsonT, rest: Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    out.push(item);
+    let i: i64 = 0;
+    while i < len(rest) { out.push(rest[i]); i = i + 1; }
+    return out;
+}
+
+fn hr_append_json(head: Vec<JsonT>, tail: Vec<JsonT>) -> Vec<JsonT> {
+    let i: i64 = 0;
+    while i < len(tail) { head.push(tail[i]); i = i + 1; }
+    return head;
+}
+
+fn hr_run_tools_prepend(result: HrDispatchResult, rest: HrRunToolsOutcome) -> HrRunToolsOutcome {
+    if !rest.ok { return rest; };
+    return HrRunToolsOutcome { ok: true, results: hr_prepend_json(result.result, rest.results), events: hr_append_json(result.events, rest.events), error: rest.error };
+}
+
+fn hr_run_tools_from(tools: &Vec<HrRuntimeTool>, calls: &Vec<HrPendingCall>, i: i64) -> HrRunToolsOutcome {
+    if i >= len(calls) {
+        return hr_run_tools_done();
+    };
+    let outcome: HrDispatchOutcome = hr_run_one(tools, calls, i);
+    if !outcome.ok {
+        return HrRunToolsOutcome { ok: false, results: Vec::new(), events: Vec::new(), error: outcome.error };
+    };
+    return hr_run_tools_prepend(outcome.result, hr_run_tools_from(tools, calls, i + 1));
+}
+
+fn hr_run_tools(tools: &Vec<HrRuntimeTool>, calls: &Vec<HrPendingCall>) -> HrRunToolsOutcome {
+    return hr_run_tools_from(tools, calls, 0);
+}
