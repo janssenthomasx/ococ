@@ -1,0 +1,609 @@
+// Differential harness for mcp_skill: mirrors
+// oracle_mcp_skill.ml and prints the identical canonical
+// trace. read_skill / get_skill are scripted in MsEnv;
+// origin-version registrations are logged like the oracle
+// stub.
+
+@import "../src/mcp_skill.sla"
+
+fn h_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_served_canon(s: &MsServed) -> Str {
+    let files: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.files) {
+        files.push(str_cat(str_cat(s.files[i].file, h_lit("=")), s.files[i].digest));
+        i = i + 1;
+    }
+    let out: Str = str_cat(h_lit("s("), s.server);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, s.entry.uri);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, s.name);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, s.description);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, s.manifest);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, ms_join(&files, h_lit(",")));
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, s.version);
+    return str_cat(out, h_lit(")"));
+}
+
+fn h_reason_canon(reason: i64) -> Str {
+    if reason == 0 { return h_lit("dynamic"); };
+    return h_lit("no_manifest");
+}
+
+fn h_parsed_canon(p: &MsParsed) -> Str {
+    if p.served_ok {
+        return h_served_canon(&p.served);
+    };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("rej("), p.rej_server), h_lit("|")), p.rej_uri), h_lit("|")), str_cat(h_reason_canon(p.rej_reason), h_lit(")")));
+}
+
+fn h_record_canon(r: &MsSkillRecord) -> Str {
+    let desc: Str = match r.description {
+        Some(d) => { d },
+        None => { h_lit("-") }
+    };
+    let origin: Str = match r.origin_server {
+        Some(o) => { o },
+        None => { h_lit("-") }
+    };
+    let files: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.files) {
+        files.push(str_cat(str_cat(r.files[i].file, h_lit("=")), r.files[i].digest));
+        i = i + 1;
+    }
+    let out: Str = str_cat(h_lit("r("), r.id);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, r.name);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, desc);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, r.path);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, r.content);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, ms_join(&files, h_lit(",")));
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, origin);
+    return str_cat(out, h_lit(")"));
+}
+
+fn h_sorted_reg(registered: &Vec<MsRegEntry>) -> Str {
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registered) {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(order) {
+        let cur: i64 = order[i];
+        let j: i64 = i - 1;
+        while j >= 0 && ms_str_compare(registered[order[j]].key, registered[cur].key) > 0 {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = cur;
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(order) {
+        parts.push(str_cat(str_cat(registered[order[i]].key, h_lit("=")), registered[order[i]].id));
+        i = i + 1;
+    }
+    return ms_join(&parts, h_lit(";"));
+}
+
+fn h_sorted_cache_keys(cache: &Vec<MsCacheEntry>) -> Str {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cache) {
+        keys.push(cache[i].key);
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = ms_sort_strings(keys);
+    return ms_join(&sorted, h_lit(";"));
+}
+
+fn h_sorted_origin(versions: &Vec<MsOriginVersion>) -> Str {
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(versions) {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(order) {
+        let cur: i64 = order[i];
+        let j: i64 = i - 1;
+        while j >= 0 && ms_str_compare(versions[order[j]].id, versions[cur].id) > 0 {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = cur;
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(order) {
+        parts.push(str_cat(str_cat(versions[order[i]].id, h_lit("=")), versions[order[i]].version));
+        i = i + 1;
+    }
+    return ms_join(&parts, h_lit(";"));
+}
+
+fn h_state_canon(reg: &MsRegistry) -> Str {
+    let listed: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(reg.listed) {
+        listed.push(reg.listed[i].version);
+        i = i + 1;
+    }
+    let confirmed: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(reg.confirmed) {
+        confirmed.push(reg.confirmed[i].entry.uri);
+        i = i + 1;
+    }
+    let out: Str = str_cat(h_lit("listed=["), ms_join(&listed, h_lit(";")));
+    out = str_cat(out, h_lit("] confirmed=["));
+    out = str_cat(out, ms_join(&confirmed, h_lit(";")));
+    out = str_cat(out, h_lit("] reg=["));
+    out = str_cat(out, h_sorted_reg(&reg.registered));
+    out = str_cat(out, h_lit("] cache=["));
+    out = str_cat(out, h_sorted_cache_keys(&reg.cache));
+    out = str_cat(out, h_lit("] origin=["));
+    out = str_cat(out, h_sorted_origin(&reg.env.origin_versions));
+    out = str_cat(out, h_lit("] log=["));
+    out = str_cat(out, ms_join(&reg.env.log, h_lit(";")));
+    return str_cat(out, h_lit("]"));
+}
+
+fn h_step(label: Str, result: Str, reg: &MsRegistry) {
+    h_print(str_cat(str_cat(str_cat(str_cat(h_lit("S "), label), h_lit(" :: ")), result), str_cat(h_lit(" :: "), h_state_canon(reg))));
+}
+
+fn h_pairs_canon(pairs: &Vec<MsIdPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        parts.push(str_cat(str_cat(pairs[i].skill.entry.uri, h_lit("->")), pairs[i].id));
+        i = i + 1;
+    }
+    return str_cat(str_cat(h_lit("["), ms_join(&parts, h_lit(";"))), h_lit("]"));
+}
+
+fn h_read_canon(ok: bool, err: Str, result: &MsReadResult) -> Str {
+    if !ok {
+        return str_cat(str_cat(h_lit("err("), err), h_lit(")"));
+    };
+    let body: Str = match result.body {
+        Some(b) => { b },
+        None => { h_lit("-") }
+    };
+    return str_cat(str_cat(str_cat(str_cat(h_lit("ok(body="), body), h_lit(",bytes=")), result.bytes), h_lit(")"));
+}
+
+fn h_resolve_canon(outcome: &MsResolveOutcome) -> Str {
+    if !outcome.ok {
+        return str_cat(str_cat(h_lit("err("), outcome.err), h_lit(")"));
+    };
+    return match outcome.id {
+        Some(id) => { str_cat(str_cat(h_lit("ok("), id), h_lit(")")) },
+        None => { h_lit("ok(-)") }
+    };
+}
+
+fn h_bool_str(v: bool) -> Str {
+    if v { return h_lit("true"); };
+    return h_lit("false");
+}
+
+fn h_fe(uri: Str, digest: Str) -> MsFileEntry {
+    return MsFileEntry { uri: uri, digest: digest, size: 0 };
+}
+
+fn h_entry(uri: Str, frontmatter: Str, dynamic: bool, files: Vec<MsFileEntry>) -> MsSkill {
+    return MsSkill { uri: uri, frontmatter_text: frontmatter, dynamic: dynamic, files: files, raw_text: h_lit("null") };
+}
+
+fn h_fm(name: Str, description: Str) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(h_lit("{\"name\":\""), name), h_lit("\",\"description\":\"")), description), h_lit("\"}"));
+}
+
+fn h_std_files(uri: Str) -> Vec<MsFileEntry> {
+    let files: Vec<MsFileEntry> = Vec::new();
+    files.push(h_fe(str_cat(uri, h_lit("/SKILL.md")), h_lit("d-manifest")));
+    files.push(h_fe(str_cat(uri, h_lit("/docs/guide.md")), h_lit("d-guide")));
+    files.push(h_fe(str_cat(uri, h_lit("/scripts/run.sh")), h_lit("d-run")));
+    return files;
+}
+
+fn h_std_entry(uri: Str, name: Str) -> MsSkill {
+    return h_entry(str_cat(uri, h_lit("/SKILL.md")), h_fm(name, str_cat(h_lit("About "), name)), false, h_std_files(uri));
+}
+
+fn h_pair(server: Str, entry: MsSkill) -> MsEntryPair {
+    return MsEntryPair { server: server, entry: entry };
+}
+
+fn h_env() -> MsEnv {
+    return MsEnv { reads: Vec::new(), gets: Vec::new(), origin_versions: Vec::new(), log: Vec::new() };
+}
+
+fn h_script_read(env: MsEnv, server: Str, uri: Str, file_key: Str, kind: i64, body: Option<Str>, bytes: Str, detail: Str) -> MsEnv {
+    env.reads.push(MsReadScript { server: server, uri: uri, file_key: file_key, kind: kind, body: body, bytes: bytes, check: h_lit(""), detail: detail });
+    return env;
+}
+
+fn h_script_get(env: MsEnv, server: Str, uri: Str, ok: bool, entry: MsSkill, err: Str) -> MsEnv {
+    env.gets.push(MsGetScript { server: server, uri: uri, ok: ok, entry: entry, err: err });
+    return env;
+}
+
+fn h_repeat(byte: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_sha() {
+    h_print(str_cat(h_lit("SHA empty "), ms_sha256_hex(h_lit(""))));
+    h_print(str_cat(h_lit("SHA abc "), ms_sha256_hex(h_lit("abc"))));
+    h_print(str_cat(h_lit("SHA 56 "), ms_sha256_hex(h_repeat(97, 56))));
+    h_print(str_cat(h_lit("SHA 64 "), ms_sha256_hex(h_repeat(98, 64))));
+    h_print(str_cat(h_lit("SHA 1000 "), ms_sha256_hex(h_repeat(99, 1000))));
+}
+
+fn h_p_step(label: Str, server: Str, entry: MsSkill) {
+    let parsed: MsParsed = ms_parse_entry(server, entry);
+    h_print(str_cat(str_cat(str_cat(h_lit("P "), label), h_lit(" ")), h_parsed_canon(&parsed)));
+}
+
+fn h_files1(a: MsFileEntry) -> Vec<MsFileEntry> {
+    let v: Vec<MsFileEntry> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_parse_a() {
+    h_p_step(h_lit("dynamic"), h_lit("srv"), h_entry(h_lit("https://h/skills/x"), h_fm(h_lit("x"), h_lit("d")), true, Vec::new()));
+    h_p_step(h_lit("std"), h_lit("srv"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha")));
+    let files: Vec<MsFileEntry> = Vec::new();
+    files.push(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")));
+    files.push(h_fe(h_lit("https://h/skills/other/x.md"), h_lit("o")));
+    files.push(h_fe(h_lit("https://h/skills/alphabet/y.md"), h_lit("p")));
+    h_p_step(h_lit("outside-root"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, files));
+}
+
+fn h_unsafe_files() -> Vec<MsFileEntry> {
+    let files: Vec<MsFileEntry> = Vec::new();
+    files.push(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/../secret"), h_lit("s1")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/a//b"), h_lit("s2")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/%2e%2e/x"), h_lit("s3")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/a%2Fb"), h_lit("s4")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/back\\slash"), h_lit("s5")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/q?x"), h_lit("s6")));
+    files.push(h_fe(h_lit("https://h/skills/alpha/ok%20name.md"), h_lit("s7")));
+    files.push(h_fe(h_lit("https://h/skills/alpha//abs"), h_lit("s8")));
+    return files;
+}
+
+fn h_parse_b() {
+    h_p_step(h_lit("unsafe-paths"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, h_unsafe_files()));
+    h_p_step(h_lit("no-manifest"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, h_files1(h_fe(h_lit("https://h/skills/alpha/readme.md"), h_lit("r")))));
+    h_p_step(h_lit("manifest-only"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, h_files1(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")))));
+    h_p_step(h_lit("fm-missing"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("{}"), false, h_files1(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")))));
+    h_p_step(h_lit("fm-nonstring"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("{\"name\":3,\"description\":[1]}"), false, h_files1(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")))));
+    h_p_step(h_lit("fm-nonobject"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("[1]"), false, h_files1(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")))));
+}
+
+fn h_parse_c() {
+    let files: Vec<MsFileEntry> = Vec::new();
+    files.push(h_fe(h_lit("SKILL.md"), h_lit("m")));
+    files.push(h_fe(h_lit("docs/a.md"), h_lit("a")));
+    h_p_step(h_lit("no-slash-uri"), h_lit("srv"), h_entry(h_lit("SKILL.md"), h_fm(h_lit("x"), h_lit("d")), false, files));
+    let dup: Vec<MsFileEntry> = Vec::new();
+    dup.push(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("first")));
+    dup.push(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("second")));
+    h_p_step(h_lit("dup-manifest"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, dup));
+    let vsort: Vec<MsFileEntry> = Vec::new();
+    vsort.push(h_fe(h_lit("https://h/skills/alpha/z.md"), h_lit("z")));
+    vsort.push(h_fe(h_lit("https://h/skills/alpha/SKILL.md"), h_lit("m")));
+    vsort.push(h_fe(h_lit("https://h/skills/alpha/a.md"), h_lit("a")));
+    h_p_step(h_lit("version-sort"), h_lit("srv"), h_entry(h_lit("https://h/skills/alpha/SKILL.md"), h_fm(h_lit("alpha"), h_lit("d")), false, vsort));
+}
+
+fn h_accept() {
+    let entries: Vec<MsEntryPair> = Vec::new();
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    entries.push(h_pair(h_lit("s1"), h_entry(h_lit("https://h/skills/dyn/SKILL.md"), h_fm(h_lit("dyn"), h_lit("d")), true, Vec::new())));
+    entries.push(h_pair(h_lit("s2"), h_std_entry(h_lit("https://h2/skills/beta"), h_lit("beta"))));
+    entries.push(h_pair(h_lit("s2"), h_entry(h_lit("https://h2/skills/none"), h_fm(h_lit("none"), h_lit("d")), false, h_files1(h_fe(h_lit("https://h2/skills/none/x.md"), h_lit("x"))))));
+    let accepted: MsAccept = ms_accept(&entries);
+    let served: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(accepted.served) {
+        served.push(h_served_canon(&accepted.served[i]));
+        i = i + 1;
+    }
+    let rej: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(accepted.rejected) {
+        rej.push(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("rej("), accepted.rejected[i].server), h_lit("|")), accepted.rejected[i].uri), h_lit("|")), str_cat(h_reason_canon(accepted.rejected[i].reason), h_lit(")"))));
+        i = i + 1;
+    }
+    h_print(str_cat(str_cat(str_cat(h_lit("A mixed served=["), ms_join(&served, h_lit(";"))), h_lit("] rej=[")), str_cat(ms_join(&rej, h_lit(";")), h_lit("]"))));
+}
+
+fn h_label_step(value: Str) {
+    h_print(str_cat(str_cat(str_cat(h_lit("L "), value), h_lit(" -> ")), ms_label(value)));
+}
+
+fn h_labels() {
+    h_label_step(h_lit("uber/gateway"));
+    h_label_step(h_lit("a\\b"));
+    h_label_step(h_lit("a/b\\c"));
+    h_label_step(h_lit("plain"));
+    h_label_step(h_lit("/lead"));
+    h_label_step(h_lit("trail/"));
+}
+
+fn h_ps_step(uri: Str) {
+    let segments: Vec<Str> = ms_path_segments(uri);
+    h_print(str_cat(str_cat(str_cat(h_lit("PS "), uri), h_lit(" -> [")), str_cat(ms_join(&segments, h_lit(",")), h_lit("]"))));
+}
+
+fn h_path_segments() {
+    h_ps_step(h_lit("https://h/skills/alpha/SKILL.md"));
+    h_ps_step(h_lit("https://h/skills/alpha"));
+    h_ps_step(h_lit("skill://x/y/SKILL.md"));
+    h_ps_step(h_lit("noscheme/path"));
+    h_ps_step(h_lit("https://h/SKILL.md"));
+    h_ps_step(h_lit("https://h/a/b/c/"));
+    h_ps_step(h_lit("a://b"));
+}
+
+fn h_ids_step(label: Str, entries: Vec<MsEntryPair>) {
+    let accepted: MsAccept = ms_accept(&entries);
+    let pairs: Vec<MsIdPair> = ms_ids(&accepted.served);
+    h_print(str_cat(str_cat(str_cat(h_lit("I "), label), h_lit(" ")), h_pairs_canon(&pairs)));
+}
+
+fn h_ids() {
+    let e1: Vec<MsEntryPair> = Vec::new();
+    e1.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    e1.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/beta"), h_lit("beta"))));
+    h_ids_step(h_lit("unique"), e1);
+    let e2: Vec<MsEntryPair> = Vec::new();
+    e2.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/one/tools"), h_lit("tools"))));
+    e2.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/two/tools"), h_lit("tools"))));
+    h_ids_step(h_lit("same-name"), e2);
+    h_ids_b();
+}
+
+fn h_ids_b() {
+    let e3: Vec<MsEntryPair> = Vec::new();
+    e3.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/x/a/tools"), h_lit("tools"))));
+    e3.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/y/a/tools"), h_lit("tools"))));
+    e3.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/y/b/tools"), h_lit("tools"))));
+    h_ids_step(h_lit("same-name-deep"), e3);
+    let e4: Vec<MsEntryPair> = Vec::new();
+    e4.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/tools"), h_lit("tools"))));
+    e4.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/tools"), h_lit("tools"))));
+    h_ids_step(h_lit("identical"), e4);
+    let e5: Vec<MsEntryPair> = Vec::new();
+    e5.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/tools"), h_lit("tools"))));
+    e5.push(h_pair(h_lit("s2"), h_std_entry(h_lit("https://h/skills/tools"), h_lit("tools"))));
+    h_ids_step(h_lit("two-servers"), e5);
+}
+
+fn h_ad_step(value: Str) {
+    let addr: MsAddress = ms_address(value);
+    let out: Str = h_lit("-");
+    if addr.ok {
+        out = str_cat(str_cat(addr.server, h_lit("|")), addr.uri);
+    };
+    h_print(str_cat(str_cat(str_cat(h_lit("AD "), value), h_lit(" -> ")), out));
+}
+
+fn h_addresses() {
+    h_ad_step(h_lit("srv:https://h/skills/x/SKILL.md"));
+    h_ad_step(h_lit(":https://h/x/SKILL.md"));
+    h_ad_step(h_lit("nocolon"));
+    h_ad_step(h_lit("srv:https://h/skills/x"));
+    h_ad_step(h_lit("srv:1http://h/x/SKILL.md"));
+    h_ad_step(h_lit("srv:a:b/SKILL.md"));
+    h_ad_step(h_lit("srv:SKILL.md"));
+    h_ad_step(h_lit("srv:HTTPS://h/x/SKILL.md"));
+    h_ad_step(h_lit("srv:https://h/x/SKILL.md/extra"));
+    h_ad_step(h_lit("a/b:https://h/x/SKILL.md"));
+}
+
+fn h_skills_canon(records: &Vec<MsSkillRecord>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(records) {
+        parts.push(h_record_canon(&records[i]));
+        i = i + 1;
+    }
+    return str_cat(str_cat(h_lit("["), ms_join(&parts, h_lit(";"))), h_lit("]"));
+}
+
+fn h_alpha_served() -> MsServed {
+    let entries: Vec<MsEntryPair> = Vec::new();
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    let accepted: MsAccept = ms_accept(&entries);
+    return accepted.served[0];
+}
+
+fn h_registry_a() -> MsRegistry {
+    let entries: Vec<MsEntryPair> = Vec::new();
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/beta"), h_lit("beta"))));
+    let reg: MsRegistry = ms_create(h_env(), &entries);
+    h_step(h_lit("create"), h_lit("-"), &reg);
+    let registrations: MsRegistrations = ms_registrations(reg);
+    reg = registrations.registry;
+    h_step(h_lit("registrations"), h_pairs_canon(&registrations.pairs), &reg);
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/alpha/SKILL.md"), h_lit("-"), 0, Some(h_lit("# Alpha")), h_lit("# Alpha"), h_lit(""));
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/beta/SKILL.md"), h_lit("-"), 0, Some(h_lit("# Beta")), h_lit("# Beta"), h_lit(""));
+    return h_registry_a_skills(reg);
+}
+
+fn h_registry_a_skills(reg: MsRegistry) -> MsRegistry {
+    let skills: MsSkillsOutcome = ms_skills(reg);
+    reg = skills.registry;
+    h_step(h_lit("skills"), h_skills_canon(&skills.records), &reg);
+    return h_registry_a_cached(reg);
+}
+
+fn h_registry_a_cached(reg: MsRegistry) -> MsRegistry {
+    let skills: MsSkillsOutcome = ms_skills(reg);
+    reg = skills.registry;
+    h_step(h_lit("skills-cached"), h_skills_canon(&skills.records), &reg);
+    return reg;
+}
+
+fn h_read_step(label: Str, reg: MsRegistry, alpha: &MsServed, digest: Str, file: Str) -> MsRegistry {
+    let outcome: MsReadOutcome = ms_read(reg, alpha, h_lit("s1:alpha"), digest, Some(file));
+    let canon: Str = h_read_canon(outcome.ok, outcome.err, &outcome.result);
+    reg = outcome.registry;
+    h_step(label, canon, &reg);
+    return reg;
+}
+
+fn h_registry_b(reg: MsRegistry) -> MsRegistry {
+    let alpha: MsServed = h_alpha_served();
+    reg = h_read_step(h_lit("read-file"), reg, &alpha, h_lit("d-guide"), h_lit("docs/guide.md"));
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/alpha/SKILL.md"), h_lit("docs/guide.md"), 0, Some(h_lit("guide body")), h_lit("guide body"), h_lit(""));
+    return h_registry_b2(reg);
+}
+
+fn h_registry_b2(reg: MsRegistry) -> MsRegistry {
+    let alpha: MsServed = h_alpha_served();
+    reg = h_read_step(h_lit("read-file-ok"), reg, &alpha, h_lit("d-guide"), h_lit("docs/guide.md"));
+    reg = h_read_step(h_lit("read-file-cached"), reg, &alpha, h_lit("d-guide"), h_lit("docs/guide.md"));
+    return h_registry_b3(reg);
+}
+
+fn h_registry_b3(reg: MsRegistry) -> MsRegistry {
+    let alpha: MsServed = h_alpha_served();
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/alpha/SKILL.md"), h_lit("scripts/run.sh"), 1, None, h_lit(""), h_lit("digest mismatch"));
+    reg = h_read_step(h_lit("read-mismatch"), reg, &alpha, h_lit("d-run"), h_lit("scripts/run.sh"));
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/alpha/SKILL.md"), h_lit("other.md"), 2, None, h_lit(""), h_lit("transport down"));
+    reg = h_read_step(h_lit("read-failed"), reg, &alpha, h_lit("d-other"), h_lit("other.md"));
+    return reg;
+}
+
+fn h_changed_step(label: Str, reg: MsRegistry, server: Str, entries: Vec<MsEntryPair>) -> MsRegistry {
+    let outcome: MsChangedResult = ms_skills_changed(reg, server, &entries);
+    reg = outcome.registry;
+    h_step(label, h_bool_str(outcome.changed), &reg);
+    return reg;
+}
+
+fn h_registry_c(reg: MsRegistry) {
+    let e1: Vec<MsEntryPair> = Vec::new();
+    e1.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    e1.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/beta"), h_lit("beta"))));
+    reg = h_changed_step(h_lit("changed-same"), reg, h_lit("s1"), e1);
+    let e2: Vec<MsEntryPair> = Vec::new();
+    e2.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    e2.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/gamma"), h_lit("gamma"))));
+    reg = h_changed_step(h_lit("changed-new"), reg, h_lit("s1"), e2);
+    h_registry_c2(reg);
+}
+
+fn h_registry_c2(reg: MsRegistry) {
+    reg = h_changed_step(h_lit("changed-empty"), reg, h_lit("s1"), Vec::new());
+    let e3: Vec<MsEntryPair> = Vec::new();
+    e3.push(h_pair(h_lit("s9"), h_std_entry(h_lit("https://h9/skills/x"), h_lit("x"))));
+    reg = h_changed_step(h_lit("changed-other-server"), reg, h_lit("s9"), e3);
+}
+
+fn h_registry_d() {
+    let entries: Vec<MsEntryPair> = Vec::new();
+    entries.push(h_pair(h_lit("s1"), h_entry(h_lit("https://h/skills/weird/SKILL.md"), h_fm(h_lit("a/b"), h_lit("d")), false, h_files1(h_fe(h_lit("https://h/skills/weird/SKILL.md"), h_lit("m"))))));
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/ok"), h_lit("ok"))));
+    let reg: MsRegistry = ms_create(h_env(), &entries);
+    let registrations: MsRegistrations = ms_registrations(reg);
+    reg = registrations.registry;
+    h_step(h_lit("registrations-unsafe"), h_pairs_canon(&registrations.pairs), &reg);
+    reg.env = h_script_read(reg.env, h_lit("s1"), h_lit("https://h/skills/ok/SKILL.md"), h_lit("-"), 2, None, h_lit(""), h_lit("cannot load"));
+    let skills: MsSkillsOutcome = ms_skills(reg);
+    reg = skills.registry;
+    h_step(h_lit("skills-read-error"), h_skills_canon(&skills.records), &reg);
+}
+
+fn h_resolve_step(label: Str, reg: MsRegistry, id: Str) -> MsRegistry {
+    let outcome: MsResolveOutcome = ms_resolve(reg, id);
+    let canon: Str = h_resolve_canon(&outcome);
+    reg = outcome.registry;
+    h_step(label, canon, &reg);
+    return reg;
+}
+
+fn h_registry_e() {
+    let entries: Vec<MsEntryPair> = Vec::new();
+    entries.push(h_pair(h_lit("s1"), h_std_entry(h_lit("https://h/skills/alpha"), h_lit("alpha"))));
+    let reg: MsRegistry = ms_create(h_env(), &entries);
+    reg = h_resolve_step(h_lit("resolve-not-address"), reg, h_lit("alpha"));
+    reg = h_resolve_step(h_lit("resolve-listed"), reg, h_lit("s1:https://h/skills/alpha/SKILL.md"));
+    h_registry_e2(reg);
+}
+
+fn h_registry_e2(reg: MsRegistry) {
+    reg.env = h_script_get(reg.env, h_lit("s1"), h_lit("https://h/skills/delta/SKILL.md"), true, h_std_entry(h_lit("https://h/skills/delta"), h_lit("delta")), h_lit(""));
+    reg = h_resolve_step(h_lit("resolve-confirm"), reg, h_lit("s1:https://h/skills/delta/SKILL.md"));
+    reg = h_resolve_step(h_lit("resolve-confirmed-again"), reg, h_lit("s1:https://h/skills/delta/SKILL.md"));
+    reg.env = h_script_get(reg.env, h_lit("s1"), h_lit("https://h/skills/ghost/SKILL.md"), false, ms_empty_skill(), h_lit("not found"));
+    reg = h_resolve_step(h_lit("resolve-get-error"), reg, h_lit("s1:https://h/skills/ghost/SKILL.md"));
+    h_registry_e3(reg);
+}
+
+fn h_registry_e3(reg: MsRegistry) {
+    reg.env = h_script_get(reg.env, h_lit("s1"), h_lit("https://h/skills/dyn/SKILL.md"), true, h_entry(h_lit("https://h/skills/dyn/SKILL.md"), h_fm(h_lit("dyn"), h_lit("d")), true, Vec::new()), h_lit(""));
+    reg = h_resolve_step(h_lit("resolve-get-dynamic"), reg, h_lit("s1:https://h/skills/dyn/SKILL.md"));
+    reg.env = h_script_get(reg.env, h_lit("s1"), h_lit("https://h/skills/req/SKILL.md"), true, h_std_entry(h_lit("https://h/skills/other"), h_lit("other")), h_lit(""));
+    reg = h_resolve_step(h_lit("resolve-get-different-uri"), reg, h_lit("s1:https://h/skills/req/SKILL.md"));
+    let registrations: MsRegistrations = ms_registrations(reg);
+    reg = registrations.registry;
+    h_step(h_lit("registrations-final"), h_pairs_canon(&registrations.pairs), &reg);
+}
+
+fn main() {
+    h_sha();
+    h_parse_a();
+    h_parse_b();
+    h_parse_c();
+    h_accept();
+    h_labels();
+    h_path_segments();
+    h_ids();
+    h_addresses();
+    let reg: MsRegistry = h_registry_a();
+    reg = h_registry_b(reg);
+    h_registry_c(reg);
+    h_registry_d();
+    h_registry_e();
+    h_print(h_lit("END"));
+}

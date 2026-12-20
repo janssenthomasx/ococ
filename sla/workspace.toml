@@ -128,4 +128,5 @@ members = [
     "connect_exec",
     "wellknown",
     "qr",
+    "mcp_skill",
 ]

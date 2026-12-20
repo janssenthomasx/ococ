@@ -1,0 +1,1434 @@
+// Mcp_skill -- SLA port of lib/mcp_skill.ml: MCP-origin
+// skills register as [<server>:<name>], and
+// [<server>:<SKILL.md uri>] resolves through skills/get
+// without listing. Verified files are kept in memory by
+// server, skill and digest.
+//
+// Port notes:
+// - Mcp.skill / Instructions surfaces are mirrored locally
+//   (G72): skill records, is_safe_segment /
+//   is_safe_relative_path (with URI-component decoding),
+//   the skill:// URI form, and the origin-version table.
+// - Provider_bedrock.sha256_hex is mirrored by a local
+//   SHA-256 (G72); the differential pins it against the
+//   real implementation and known vectors.
+// - read_skill / get_skill are host effects (G72):
+//   scripted in MsEnv with a call log. Entry frontmatter
+//   and raw JSON are stored as printed text (G62).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct MsFileEntry {
+    uri: Str,
+    digest: Str,
+    size: i64,
+}
+
+struct MsSkill {
+    uri: Str,
+    frontmatter_text: Str,
+    dynamic: bool,
+    files: Vec<MsFileEntry>,
+    raw_text: Str,
+}
+
+struct MsFileDigest {
+    file: Str,
+    digest: Str,
+}
+
+struct MsServed {
+    server: Str,
+    entry: MsSkill,
+    name: Str,
+    description: Str,
+    manifest: Str,
+    files: Vec<MsFileDigest>,
+    version: Str,
+}
+
+struct MsParsed {
+    served_ok: bool,
+    served: MsServed,
+    rej_server: Str,
+    rej_uri: Str,
+    rej_reason: i64,
+}
+
+struct MsRejection {
+    server: Str,
+    uri: Str,
+    reason: i64,
+}
+
+struct MsEntryPair {
+    server: Str,
+    entry: MsSkill,
+}
+
+struct MsAccept {
+    served: Vec<MsServed>,
+    rejected: Vec<MsRejection>,
+}
+
+struct MsIdPair {
+    skill: MsServed,
+    id: Str,
+}
+
+struct MsReadResult {
+    body: Option<Str>,
+    bytes: Str,
+}
+
+struct MsReadScript {
+    server: Str,
+    uri: Str,
+    file_key: Str,
+    kind: i64,
+    body: Option<Str>,
+    bytes: Str,
+    check: Str,
+    detail: Str,
+}
+
+struct MsGetScript {
+    server: Str,
+    uri: Str,
+    ok: bool,
+    entry: MsSkill,
+    err: Str,
+}
+
+struct MsRegEntry {
+    key: Str,
+    id: Str,
+}
+
+struct MsCacheEntry {
+    key: Str,
+    result: MsReadResult,
+}
+
+struct MsOriginVersion {
+    id: Str,
+    version: Str,
+}
+
+struct MsEnv {
+    reads: Vec<MsReadScript>,
+    gets: Vec<MsGetScript>,
+    origin_versions: Vec<MsOriginVersion>,
+    log: Vec<Str>,
+}
+
+struct MsRegistry {
+    listed: Vec<MsServed>,
+    confirmed: Vec<MsServed>,
+    registered: Vec<MsRegEntry>,
+    cache: Vec<MsCacheEntry>,
+    env: MsEnv,
+}
+
+struct MsSkillRecord {
+    id: Str,
+    name: Str,
+    description: Option<Str>,
+    path: Str,
+    content: Str,
+    files: Vec<MsFileDigest>,
+    origin_server: Option<Str>,
+}
+
+fn ms_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ms_str_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn ms_i64_str(n: i64) -> Str {
+    if n == 0 { return ms_lit("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let m: i64 = n;
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ms_empty_skill() -> MsSkill {
+    return MsSkill { uri: ms_lit(""), frontmatter_text: ms_lit("null"), dynamic: false, files: Vec::new(), raw_text: ms_lit("null") };
+}
+
+fn ms_empty_served() -> MsServed {
+    return MsServed {
+        server: ms_lit(""), entry: ms_empty_skill(), name: ms_lit(""),
+        description: ms_lit(""), manifest: ms_lit(""), files: Vec::new(), version: ms_lit(""),
+    };
+}
+
+// --- SHA-256 (mirror of Provider_bedrock.sha256_hex) ---
+
+fn ms_sha_k(index: i64) -> i64 {
+    if index < 16 { return ms_sha_k_lo(index); };
+    if index < 32 { return ms_sha_k_mid(index); };
+    if index < 48 { return ms_sha_k_hi(index); };
+    return ms_sha_k_top(index);
+}
+
+fn ms_sha_k_lo(index: i64) -> i64 {
+    if index == 0 { return 0x428a2f98; };
+    if index == 1 { return 0x71374491; };
+    if index == 2 { return 0xb5c0fbcf; };
+    if index == 3 { return 0xe9b5dba5; };
+    if index == 4 { return 0x3956c25b; };
+    if index == 5 { return 0x59f111f1; };
+    if index == 6 { return 0x923f82a4; };
+    if index == 7 { return 0xab1c5ed5; };
+    if index == 8 { return 0xd807aa98; };
+    if index == 9 { return 0x12835b01; };
+    if index == 10 { return 0x243185be; };
+    if index == 11 { return 0x550c7dc3; };
+    if index == 12 { return 0x72be5d74; };
+    if index == 13 { return 0x80deb1fe; };
+    if index == 14 { return 0x9bdc06a7; };
+    return 0xc19bf174;
+}
+
+fn ms_sha_k_mid(index: i64) -> i64 {
+    if index == 16 { return 0xe49b69c1; };
+    if index == 17 { return 0xefbe4786; };
+    if index == 18 { return 0x0fc19dc6; };
+    if index == 19 { return 0x240ca1cc; };
+    if index == 20 { return 0x2de92c6f; };
+    if index == 21 { return 0x4a7484aa; };
+    if index == 22 { return 0x5cb0a9dc; };
+    if index == 23 { return 0x76f988da; };
+    if index == 24 { return 0x983e5152; };
+    if index == 25 { return 0xa831c66d; };
+    if index == 26 { return 0xb00327c8; };
+    if index == 27 { return 0xbf597fc7; };
+    if index == 28 { return 0xc6e00bf3; };
+    if index == 29 { return 0xd5a79147; };
+    if index == 30 { return 0x06ca6351; };
+    return 0x14292967;
+}
+
+fn ms_sha_k_hi(index: i64) -> i64 {
+    if index == 32 { return 0x27b70a85; };
+    if index == 33 { return 0x2e1b2138; };
+    if index == 34 { return 0x4d2c6dfc; };
+    if index == 35 { return 0x53380d13; };
+    if index == 36 { return 0x650a7354; };
+    if index == 37 { return 0x766a0abb; };
+    if index == 38 { return 0x81c2c92e; };
+    if index == 39 { return 0x92722c85; };
+    if index == 40 { return 0xa2bfe8a1; };
+    if index == 41 { return 0xa81a664b; };
+    if index == 42 { return 0xc24b8b70; };
+    if index == 43 { return 0xc76c51a3; };
+    if index == 44 { return 0xd192e819; };
+    if index == 45 { return 0xd6990624; };
+    if index == 46 { return 0xf40e3585; };
+    return 0x106aa070;
+}
+
+fn ms_sha_k_top(index: i64) -> i64 {
+    if index == 48 { return 0x19a4c116; };
+    if index == 49 { return 0x1e376c08; };
+    if index == 50 { return 0x2748774c; };
+    if index == 51 { return 0x34b0bcb5; };
+    if index == 52 { return 0x391c0cb3; };
+    if index == 53 { return 0x4ed8aa4a; };
+    if index == 54 { return 0x5b9cca4f; };
+    if index == 55 { return 0x682e6ff3; };
+    if index == 56 { return 0x748f82ee; };
+    if index == 57 { return 0x78a5636f; };
+    if index == 58 { return 0x84c87814; };
+    if index == 59 { return 0x8cc70208; };
+    if index == 60 { return 0x90befffa; };
+    if index == 61 { return 0xa4506ceb; };
+    if index == 62 { return 0xbef9a3f7; };
+    return 0xc67178f2;
+}
+
+fn ms_rotr(x: i64, n: i64) -> i64 {
+    return ((x >> n) | (x << (32 - n))) & 0xffffffff;
+}
+
+fn ms_sha256_padded(text: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        out.push(str_byte(text, i));
+        i = i + 1;
+    }
+    out.push(128);
+    while len(out) % 64 != 56 {
+        out.push(0);
+    }
+    let bit_len: i64 = (text.len as i64) * 8;
+    let shift: i64 = 56;
+    while shift >= 0 {
+        out.push((bit_len >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+
+fn ms_sha256_schedule(padded: &Vec<i64>, block: i64) -> Vec<i64> {
+    let w: Vec<i64> = Vec::new();
+    let t: i64 = 0;
+    while t < 16 {
+        let at: i64 = block * 64 + t * 4;
+        w.push((padded[at] << 24) | (padded[at + 1] << 16) | (padded[at + 2] << 8) | padded[at + 3]);
+        t = t + 1;
+    }
+    while t < 64 {
+        let s0: i64 = ms_rotr(w[t - 15], 7) ^ ms_rotr(w[t - 15], 18) ^ (w[t - 15] >> 3);
+        let s1: i64 = ms_rotr(w[t - 2], 17) ^ ms_rotr(w[t - 2], 19) ^ (w[t - 2] >> 10);
+        w.push((w[t - 16] + s0 + w[t - 7] + s1) & 0xffffffff);
+        t = t + 1;
+    }
+    return w;
+}
+
+struct MsShaState {
+    h: Vec<i64>,
+}
+
+fn ms_sha256_block(state: MsShaState, padded: &Vec<i64>, block: i64) -> MsShaState {
+    let w: Vec<i64> = ms_sha256_schedule(padded, block);
+    let a: i64 = state.h[0];
+    let b: i64 = state.h[1];
+    let c: i64 = state.h[2];
+    let d: i64 = state.h[3];
+    let e: i64 = state.h[4];
+    let f: i64 = state.h[5];
+    let g: i64 = state.h[6];
+    let h: i64 = state.h[7];
+    let t: i64 = 0;
+    while t < 64 {
+        let s1: i64 = ms_rotr(e, 6) ^ ms_rotr(e, 11) ^ ms_rotr(e, 25);
+        let ch: i64 = (e & f) ^ ((e ^ 0xffffffff) & g);
+        let temp1: i64 = (h + s1 + ch + ms_sha_k(t) + w[t]) & 0xffffffff;
+        let s0: i64 = ms_rotr(a, 2) ^ ms_rotr(a, 13) ^ ms_rotr(a, 22);
+        let maj: i64 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: i64 = (s0 + maj) & 0xffffffff;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) & 0xffffffff;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) & 0xffffffff;
+        t = t + 1;
+    }
+    state.h[0] = (state.h[0] + a) & 0xffffffff;
+    state.h[1] = (state.h[1] + b) & 0xffffffff;
+    state.h[2] = (state.h[2] + c) & 0xffffffff;
+    state.h[3] = (state.h[3] + d) & 0xffffffff;
+    state.h[4] = (state.h[4] + e) & 0xffffffff;
+    state.h[5] = (state.h[5] + f) & 0xffffffff;
+    state.h[6] = (state.h[6] + g) & 0xffffffff;
+    state.h[7] = (state.h[7] + h) & 0xffffffff;
+    return state;
+}
+
+fn ms_hex8(value: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 28;
+    while shift >= 0 {
+        let digit: i64 = (value >> shift) & 15;
+        if digit < 10 {
+            out.push((48 + digit) as u8);
+        } else {
+            out.push((97 + digit - 10) as u8);
+        };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn ms_sha256_hex(text: Str) -> Str {
+    let h: Vec<i64> = Vec::new();
+    h.push(0x6a09e667); h.push(0xbb67ae85); h.push(0x3c6ef372); h.push(0xa54ff53a);
+    h.push(0x510e527f); h.push(0x9b05688c); h.push(0x1f83d9ab); h.push(0x5be0cd19);
+    let state: MsShaState = MsShaState { h: h };
+    let padded: Vec<i64> = ms_sha256_padded(text);
+    let blocks: i64 = len(padded) / 64;
+    let block: i64 = 0;
+    while block < blocks {
+        state = ms_sha256_block(state, &padded, block);
+        block = block + 1;
+    }
+    let out: Str = ms_lit("");
+    let i: i64 = 0;
+    while i < 8 {
+        out = str_cat(out, ms_hex8(state.h[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- Instructions mirrors ---
+
+fn ms_is_safe_segment(value: Str) -> bool {
+    if value.len == 0 { return false; };
+    if ms_str_eq(value, ms_lit(".")) { return false; };
+    if ms_str_eq(value, ms_lit("..")) { return false; };
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 47 || b == 92 || b == 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ms_hex_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return 0 - 1;
+}
+
+struct MsDecodeResult {
+    ok: bool,
+    value: Str,
+}
+
+fn ms_decode_uri_component(value: Str) -> MsDecodeResult {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < value.len {
+        if str_byte(value, i) == 37 {
+            if i + 2 < value.len {
+                let high: i64 = ms_hex_digit(str_byte(value, i + 1));
+                let low: i64 = ms_hex_digit(str_byte(value, i + 2));
+                if high < 0 || low < 0 {
+                    return MsDecodeResult { ok: false, value: ms_lit("") };
+                };
+                out.push((high * 16 + low) as u8);
+                i = i + 3;
+            } else {
+                return MsDecodeResult { ok: false, value: ms_lit("") };
+            };
+        } else {
+            out.push(str_byte(value, i) as u8);
+            i = i + 1;
+        };
+    }
+    return MsDecodeResult { ok: true, value: str_from_vec(out) };
+}
+
+fn ms_is_alpha(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+}
+
+fn ms_index_of(value: Str, byte: i64) -> i64 {
+    let i: u64 = 0;
+    while i < value.len {
+        if str_byte(value, i) == byte { return i as i64; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ms_has_url_scheme(value: Str) -> bool {
+    let colon: i64 = ms_index_of(value, 58);
+    if colon <= 0 { return false; };
+    if !ms_is_alpha(str_byte(value, 0)) { return false; };
+    let i: u64 = 0;
+    while i < colon as u64 {
+        let b: i64 = str_byte(value, i);
+        if !(ms_is_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ms_is_win32_absolute(value: Str) -> bool {
+    if value.len < 3 { return false; };
+    return str_byte(value, 1) == 58 && str_byte(value, 2) == 47 && ms_is_alpha(str_byte(value, 0));
+}
+
+fn ms_split_char(value: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < value.len {
+        if str_byte(value, i) == byte {
+            out.push(str_sub(value, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(value, start, value.len - start));
+    return out;
+}
+
+fn ms_segments_safe(segments: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(segments) {
+        let decoded: MsDecodeResult = ms_decode_uri_component(segments[i]);
+        if !decoded.ok { return false; };
+        if !ms_is_safe_segment(decoded.value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ms_is_safe_relative_path(value: Str) -> bool {
+    if value.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 92 || b == 0 || b == 63 || b == 35 { return false; };
+        i = i + 1;
+    }
+    if ms_has_url_scheme(value) { return false; };
+    if ms_is_win32_absolute(value) { return false; };
+    if str_byte(value, 0) == 47 { return false; };
+    let segments: Vec<Str> = ms_split_char(value, 47);
+    return ms_segments_safe(&segments);
+}
+
+fn ms_parse_file_path(value: Str) -> Option<Str> {
+    if ms_is_safe_relative_path(value) {
+        return Some(value);
+    };
+    return None;
+}
+
+fn ms_skill_uri(file: Str, id: Str) -> Str {
+    return str_cat(str_cat(str_cat(ms_lit("skill://"), id), ms_lit("/")), file);
+}
+
+// --- parse_entry / accept ---
+
+fn ms_manifest_name() -> Str { return ms_lit("SKILL.md"); }
+
+fn ms_rindex_of(value: Str, byte: i64) -> i64 {
+    let i: i64 = (value.len as i64) - 1;
+    while i >= 0 {
+        if str_byte(value, i as u64) == byte { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn ms_starts_with(value: Str, prefix: Str) -> bool {
+    if value.len < prefix.len { return false; };
+    return ms_str_eq(str_sub(value, 0, prefix.len), prefix);
+}
+
+fn ms_listed_files(entry: &MsSkill, root: Str) -> Vec<MsFileDigest> {
+    let out: Vec<MsFileDigest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entry.files) {
+        let resource: MsFileEntry = entry.files[i];
+        if ms_starts_with(resource.uri, root) {
+            let rel: Str = str_sub(resource.uri, root.len, resource.uri.len - root.len);
+            match ms_parse_file_path(rel) {
+                Some(file) => { out.push(MsFileDigest { file: file, digest: resource.digest }); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_frontmatter_string(entry: &MsSkill, key: Str) -> Str {
+    match jsonm_parse(entry.frontmatter_text) {
+        Some(parsed) => {
+            match json_find(key, &parsed) {
+                Some(value) => {
+                    return match value {
+                        JsonT::JString(s) => { s },
+                        _ => { ms_lit("") }
+                    };
+                },
+                None => { return ms_lit(""); }
+            };
+        },
+        None => { return ms_lit(""); }
+    };
+}
+
+fn ms_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x - y; };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return 0 - 1; };
+    return 1;
+}
+
+fn ms_sort_strings(values: Vec<Str>) -> Vec<Str> {
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(order) {
+        let cur: i64 = order[i];
+        let j: i64 = i - 1;
+        while j >= 0 && ms_str_compare(values[order[j]], values[cur]) > 0 {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = cur;
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(order) {
+        out.push(values[order[i]]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_version_input(server: Str, entry: &MsSkill) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entry.files) {
+        lines.push(str_cat(str_cat(entry.files[i].uri, ms_lit(" ")), entry.files[i].digest));
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = ms_sort_strings(lines);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(server);
+    parts.push(entry.uri);
+    i = 0;
+    while i < len(sorted) {
+        parts.push(sorted[i]);
+        i = i + 1;
+    }
+    let out: Str = ms_lit("");
+    i = 0;
+    while i < len(parts) {
+        out = str_cat(out, str_cat(str_cat(ms_i64_str(parts[i].len as i64), ms_lit(":")), parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_find_manifest(listed: &Vec<MsFileDigest>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(listed) {
+        if ms_str_eq(listed[i].file, ms_manifest_name()) {
+            return Some(listed[i].digest);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ms_served_files(listed: &Vec<MsFileDigest>) -> Vec<MsFileDigest> {
+    let out: Vec<MsFileDigest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(listed) {
+        if !ms_str_eq(listed[i].file, ms_manifest_name()) {
+            out.push(listed[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_rejected(server: Str, uri: Str, reason: i64) -> MsParsed {
+    return MsParsed { served_ok: false, served: ms_empty_served(), rej_server: server, rej_uri: uri, rej_reason: reason };
+}
+
+fn ms_parse_entry(server: Str, entry: MsSkill) -> MsParsed {
+    if entry.dynamic {
+        return ms_rejected(server, entry.uri, 0);
+    };
+    let slash: i64 = ms_rindex_of(entry.uri, 47);
+    let root: Str = ms_lit("");
+    if slash >= 0 {
+        root = str_sub(entry.uri, 0, (slash as u64) + 1);
+    };
+    let listed: Vec<MsFileDigest> = ms_listed_files(&entry, root);
+    match ms_find_manifest(&listed) {
+        None => { return ms_rejected(server, entry.uri, 1); },
+        Some(manifest) => {
+            let name: Str = ms_frontmatter_string(&entry, ms_lit("name"));
+            let description: Str = ms_frontmatter_string(&entry, ms_lit("description"));
+            let version: Str = str_cat(ms_lit("sha256:"), ms_sha256_hex(ms_version_input(server, &entry)));
+            let served: MsServed = MsServed {
+                server: server,
+                entry: entry,
+                name: name,
+                description: description,
+                manifest: manifest,
+                files: ms_served_files(&listed),
+                version: version,
+            };
+            return MsParsed { served_ok: true, served: served, rej_server: ms_lit(""), rej_uri: ms_lit(""), rej_reason: 0 };
+        }
+    };
+}
+
+fn ms_accept(entries: &Vec<MsEntryPair>) -> MsAccept {
+    let served: Vec<MsServed> = Vec::new();
+    let rejected: Vec<MsRejection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let parsed: MsParsed = ms_parse_entry(entries[i].server, entries[i].entry);
+        if parsed.served_ok {
+            served.push(parsed.served);
+        } else {
+            rejected.push(MsRejection { server: parsed.rej_server, uri: parsed.rej_uri, reason: parsed.rej_reason });
+        };
+        i = i + 1;
+    }
+    return MsAccept { served: served, rejected: rejected };
+}
+
+// --- ids ---
+
+fn ms_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ms_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_label(server: Str) -> Str {
+    let slashed: Vec<Str> = ms_split_char(server, 47);
+    let joined: Str = ms_join(&slashed, ms_lit("%2F"));
+    let backed: Vec<Str> = ms_split_char(joined, 92);
+    return ms_join(&backed, ms_lit("%5C"));
+}
+
+fn ms_scheme_start(uri: Str) -> i64 {
+    let i: u64 = 0;
+    while i + 2 < uri.len {
+        if ms_str_eq(str_sub(uri, i, 3), ms_lit("://")) {
+            return (i as i64) + 3;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ms_ends_with(value: Str, suffix: Str) -> bool {
+    if value.len < suffix.len { return false; };
+    return ms_str_eq(str_sub(value, value.len - suffix.len, suffix.len), suffix);
+}
+
+fn ms_path_segments(uri: Str) -> Vec<Str> {
+    let rest: Str = uri;
+    let start: i64 = ms_scheme_start(uri);
+    if start >= 0 {
+        rest = str_sub(uri, start as u64, uri.len - (start as u64));
+    };
+    let suffix: Str = ms_lit("/SKILL.md");
+    if ms_ends_with(rest, suffix) {
+        rest = str_sub(rest, 0, rest.len - suffix.len);
+    };
+    return ms_split_char(rest, 47);
+}
+
+struct MsGroup {
+    id: Str,
+    members: Vec<MsServed>,
+}
+
+fn ms_group_index(groups: &Vec<MsGroup>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(groups) {
+        if ms_str_eq(groups[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ms_group_listed(listed: &Vec<MsServed>) -> Vec<MsGroup> {
+    let groups: Vec<MsGroup> = Vec::new();
+    let i: i64 = 0;
+    while i < len(listed) {
+        let id: Str = str_cat(str_cat(ms_label(listed[i].server), ms_lit(":")), listed[i].name);
+        let at: i64 = ms_group_index(&groups, id);
+        if at >= 0 {
+            groups[at].members.push(listed[i]);
+        } else {
+            let members: Vec<MsServed> = Vec::new();
+            members.push(listed[i]);
+            groups.push(MsGroup { id: id, members: members });
+        };
+        i = i + 1;
+    }
+    return groups;
+}
+
+fn ms_trailing(parts: &Vec<Str>, count: i64) -> Str {
+    let drop: i64 = len(parts) - count;
+    if drop < 0 { drop = 0; };
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = drop;
+    while i < len(parts) {
+        kept.push(parts[i]);
+        i = i + 1;
+    }
+    return ms_join(&kept, ms_lit("."));
+}
+
+fn ms_labels_unique(labels: &Vec<Str>) -> bool {
+    let sorted: Vec<Str> = ms_sort_strings(ms_clone_strs(labels));
+    let uniq: i64 = 0;
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if i == 0 || !ms_str_eq(sorted[i], sorted[i - 1]) {
+            uniq = uniq + 1;
+        };
+        i = i + 1;
+    }
+    return uniq == len(labels);
+}
+
+fn ms_clone_strs(values: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MsSegments {
+    parts: Vec<Str>,
+}
+
+fn ms_group_segments(group: &MsGroup) -> Vec<MsSegments> {
+    let out: Vec<MsSegments> = Vec::new();
+    let i: i64 = 0;
+    while i < len(group.members) {
+        out.push(MsSegments { parts: ms_path_segments(group.members[i].entry.uri) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_longest(segments: &Vec<MsSegments>) -> i64 {
+    let longest: i64 = 0;
+    let i: i64 = 0;
+    while i < len(segments) {
+        if len(segments[i].parts) > longest {
+            longest = len(segments[i].parts);
+        };
+        i = i + 1;
+    }
+    return longest;
+}
+
+struct MsCandidate {
+    found: bool,
+    labels: Vec<Str>,
+}
+
+fn ms_candidate(segments: &Vec<MsSegments>, longest: i64, index: i64) -> MsCandidate {
+    if index >= longest {
+        return MsCandidate { found: false, labels: Vec::new() };
+    };
+    let labels: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        labels.push(ms_trailing(&segments[i].parts, index + 2));
+        i = i + 1;
+    }
+    if ms_labels_unique(&labels) {
+        return MsCandidate { found: true, labels: labels };
+    };
+    return ms_candidate(segments, longest, index + 1);
+}
+
+fn ms_group_labels(group: &MsGroup) -> Vec<Str> {
+    let segments: Vec<MsSegments> = ms_group_segments(group);
+    let longest: i64 = ms_longest(&segments);
+    let candidate: MsCandidate = ms_candidate(&segments, longest, 0);
+    if candidate.found {
+        return candidate.labels;
+    };
+    let labels: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(group.members) {
+        let hash: Str = str_sub(ms_sha256_hex(group.members[i].entry.uri), 0, 8);
+        labels.push(str_cat(str_cat(ms_join(&segments[i].parts, ms_lit(".")), ms_lit(".")), hash));
+        i = i + 1;
+    }
+    return labels;
+}
+
+fn ms_group_pairs(group: MsGroup) -> Vec<MsIdPair> {
+    let out: Vec<MsIdPair> = Vec::new();
+    if len(group.members) == 1 {
+        out.push(MsIdPair { skill: group.members[0], id: group.id });
+        return out;
+    };
+    let labels: Vec<Str> = ms_group_labels(&group);
+    let i: i64 = 0;
+    while i < len(group.members) {
+        let id: Str = str_cat(str_cat(ms_label(group.members[i].server), ms_lit(":")), labels[i]);
+        out.push(MsIdPair { skill: group.members[i], id: id });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_ids(listed: &Vec<MsServed>) -> Vec<MsIdPair> {
+    let groups: Vec<MsGroup> = ms_group_listed(listed);
+    let out: Vec<MsIdPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(groups) {
+        let pairs: Vec<MsIdPair> = ms_group_pairs(groups[i]);
+        let j: i64 = 0;
+        while j < len(pairs) {
+            out.push(pairs[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- address ---
+
+struct MsAddress {
+    ok: bool,
+    server: Str,
+    uri: Str,
+}
+
+fn ms_scheme_ok(uri: Str) -> bool {
+    let index: i64 = ms_index_of(uri, 58);
+    if index <= 0 { return false; };
+    if uri.len <= (index as u64) + 1 { return false; };
+    let first: i64 = str_byte(uri, 0);
+    if first < 65 { return false; };
+    if !(first <= 90 || first >= 97) { return false; };
+    if first > 122 { return false; };
+    let i: u64 = 0;
+    while i < index as u64 {
+        let b: i64 = str_byte(uri, i);
+        if !(ms_is_alpha(b) || (b >= 48 && b <= 57) || b == 43 || b == 46 || b == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ms_address(value: Str) -> MsAddress {
+    let colon: i64 = ms_index_of(value, 58);
+    if colon <= 0 {
+        return MsAddress { ok: false, server: ms_lit(""), uri: ms_lit("") };
+    };
+    let uri: Str = str_sub(value, (colon as u64) + 1, value.len - (colon as u64) - 1);
+    if uri.len >= 9 && ms_ends_with(uri, ms_lit("/SKILL.md")) && ms_scheme_ok(uri) {
+        return MsAddress { ok: true, server: str_sub(value, 0, colon as u64), uri: uri };
+    };
+    return MsAddress { ok: false, server: ms_lit(""), uri: ms_lit("") };
+}
+
+// --- registry ---
+
+fn ms_key(server: Str, uri: Str) -> Str {
+    return str_cat(str_cat(server, ms_lit(" ")), uri);
+}
+
+fn ms_cache_key(skill: &MsServed, digest: Str, file: Option<Str>) -> Str {
+    let name: Str = match file {
+        Some(f) => { f },
+        None => { ms_manifest_name() }
+    };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(skill.server, ms_lit(" ")), skill.entry.uri), ms_lit(" ")), name), ms_lit(" ")), digest);
+}
+
+fn ms_create(env: MsEnv, entries: &Vec<MsEntryPair>) -> MsRegistry {
+    let accepted: MsAccept = ms_accept(entries);
+    return MsRegistry {
+        listed: accepted.served,
+        confirmed: Vec::new(),
+        registered: Vec::new(),
+        cache: Vec::new(),
+        env: env,
+    };
+}
+
+fn ms_confirmed_pairs(confirmed: &Vec<MsServed>) -> Vec<MsIdPair> {
+    let out: Vec<MsIdPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(confirmed) {
+        let segments: Vec<Str> = ms_path_segments(confirmed[i].entry.uri);
+        let id: Str = str_cat(str_cat(ms_label(confirmed[i].server), ms_lit(":")), ms_join(&segments, ms_lit(".")));
+        out.push(MsIdPair { skill: confirmed[i], id: id });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_id_taken(taken: &Vec<Str>, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(taken) {
+        if ms_str_eq(taken[i], id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ms_registered_set(registered: Vec<MsRegEntry>, key: Str, id: Str) -> Vec<MsRegEntry> {
+    let i: i64 = 0;
+    while i < len(registered) {
+        if ms_str_eq(registered[i].key, key) {
+            registered[i].id = id;
+            return registered;
+        };
+        i = i + 1;
+    }
+    registered.push(MsRegEntry { key: key, id: id });
+    return registered;
+}
+
+struct MsRegistrations {
+    registry: MsRegistry,
+    pairs: Vec<MsIdPair>,
+}
+
+fn ms_registrations(registry: MsRegistry) -> MsRegistrations {
+    registry.registered = Vec::new();
+    let all: Vec<MsIdPair> = ms_ids(&registry.listed);
+    let confirmed: Vec<MsIdPair> = ms_confirmed_pairs(&registry.confirmed);
+    let i: i64 = 0;
+    while i < len(confirmed) {
+        all.push(confirmed[i]);
+        i = i + 1;
+    }
+    return ms_registrations_filter(registry, all);
+}
+
+fn ms_registrations_filter(registry: MsRegistry, all: Vec<MsIdPair>) -> MsRegistrations {
+    let taken: Vec<Str> = Vec::new();
+    let out: Vec<MsIdPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        let id: Str = all[i].id;
+        if ms_is_safe_segment(id) && !ms_id_taken(&taken, id) {
+            taken.push(id);
+            registry.registered = ms_registered_set(registry.registered, ms_key(all[i].skill.server, all[i].skill.entry.uri), id);
+            out.push(all[i]);
+        };
+        i = i + 1;
+    }
+    return MsRegistrations { registry: registry, pairs: out };
+}
+
+fn ms_registered_find(registered: &Vec<MsRegEntry>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(registered) {
+        if ms_str_eq(registered[i].key, key) {
+            return Some(registered[i].id);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ms_filter_server(skills: &Vec<MsServed>, server: Str, keep_matching: bool) -> Vec<MsServed> {
+    let out: Vec<MsServed> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skills) {
+        let matches: bool = ms_str_eq(skills[i].server, server);
+        if matches == keep_matching {
+            out.push(skills[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_versions(skills: &Vec<MsServed>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skills) {
+        out.push(skills[i].version);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_strs_equal(a: &Vec<Str>, b: &Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !ms_str_eq(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct MsChangedResult {
+    registry: MsRegistry,
+    changed: bool,
+}
+
+fn ms_skills_changed(registry: MsRegistry, server: Str, entries: &Vec<MsEntryPair>) -> MsChangedResult {
+    let accepted: MsAccept = ms_accept(entries);
+    let next: Vec<MsServed> = ms_filter_server(&accepted.served, server, true);
+    let before_skills: Vec<MsServed> = ms_filter_server(&registry.listed, server, true);
+    let before: Vec<Str> = ms_versions(&before_skills);
+    let next_versions: Vec<Str> = ms_versions(&next);
+    if len(next) > 0 && ms_strs_equal(&next_versions, &before) {
+        return MsChangedResult { registry: registry, changed: false };
+    };
+    return ms_skills_replace(registry, server, next);
+}
+
+fn ms_skills_replace(registry: MsRegistry, server: Str, next: Vec<MsServed>) -> MsChangedResult {
+    registry.confirmed = ms_filter_server(&registry.confirmed, server, false);
+    let kept: Vec<MsServed> = ms_filter_server(&registry.listed, server, false);
+    let i: i64 = 0;
+    while i < len(next) {
+        kept.push(next[i]);
+        i = i + 1;
+    }
+    registry.listed = kept;
+    return MsChangedResult { registry: registry, changed: true };
+}
+
+fn ms_log(env: MsEnv, entry: Str) -> MsEnv {
+    env.log.push(entry);
+    return env;
+}
+
+struct MsReadCall {
+    env: MsEnv,
+    kind: i64,
+    result: MsReadResult,
+    detail: Str,
+}
+
+fn ms_read_skill(env: MsEnv, server: Str, entry: &MsSkill, file: Option<Str>) -> MsReadCall {
+    let file_key: Str = match file {
+        Some(f) => { f },
+        None => { ms_lit("-") }
+    };
+    env = ms_log(env, str_cat(str_cat(str_cat(str_cat(str_cat(ms_lit("read("), server), ms_lit("|")), entry.uri), ms_lit("|")), str_cat(file_key, ms_lit(")"))));
+    let i: i64 = 0;
+    while i < len(env.reads) {
+        if ms_str_eq(env.reads[i].server, server) && ms_str_eq(env.reads[i].uri, entry.uri) && ms_str_eq(env.reads[i].file_key, file_key) {
+            let script: MsReadScript = env.reads[i];
+            return MsReadCall { env: env, kind: script.kind, result: MsReadResult { body: script.body, bytes: script.bytes }, detail: script.detail };
+        };
+        i = i + 1;
+    }
+    return MsReadCall { env: env, kind: 2, result: MsReadResult { body: None, bytes: ms_lit("") }, detail: ms_lit("no scripted read") };
+}
+
+fn ms_cache_find(cache: &Vec<MsCacheEntry>, key: Str) -> Option<MsReadResult> {
+    let i: i64 = 0;
+    while i < len(cache) {
+        if ms_str_eq(cache[i].key, key) {
+            return Some(cache[i].result);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ms_cache_set(cache: Vec<MsCacheEntry>, key: Str, result: MsReadResult) -> Vec<MsCacheEntry> {
+    let i: i64 = 0;
+    while i < len(cache) {
+        if ms_str_eq(cache[i].key, key) {
+            cache[i].result = result;
+            return cache;
+        };
+        i = i + 1;
+    }
+    cache.push(MsCacheEntry { key: key, result: result });
+    return cache;
+}
+
+struct MsReadOutcome {
+    registry: MsRegistry,
+    ok: bool,
+    err: Str,
+    result: MsReadResult,
+}
+
+fn ms_read(registry: MsRegistry, skill: &MsServed, id: Str, digest: Str, file: Option<Str>) -> MsReadOutcome {
+    let key: Str = ms_cache_key(skill, digest, file);
+    match ms_cache_find(&registry.cache, key) {
+        Some(cached) => {
+            return MsReadOutcome { registry: registry, ok: true, err: ms_lit(""), result: cached };
+        },
+        None => {
+            return ms_read_miss(registry, skill, id, key, file);
+        }
+    };
+}
+
+fn ms_read_miss(registry: MsRegistry, skill: &MsServed, id: Str, key: Str, file: Option<Str>) -> MsReadOutcome {
+    let call: MsReadCall = ms_read_skill(registry.env, skill.server, &skill.entry, file);
+    registry.env = call.env;
+    if call.kind == 0 {
+        registry.cache = ms_cache_set(registry.cache, key, call.result);
+        return MsReadOutcome { registry: registry, ok: true, err: ms_lit(""), result: call.result };
+    };
+    return ms_read_error(registry, id, file, call.detail);
+}
+
+fn ms_read_error(registry: MsRegistry, id: Str, file: Option<Str>, detail: Str) -> MsReadOutcome {
+    let name: Str = match file {
+        Some(f) => { f },
+        None => { ms_manifest_name() }
+    };
+    let err: Str = str_cat(str_cat(str_cat(str_cat(str_cat(ms_lit("Failed to load "), name), ms_lit(" of skill ")), id), ms_lit(": ")), detail);
+    return MsReadOutcome { registry: registry, ok: false, err: err, result: MsReadResult { body: None, bytes: ms_lit("") } };
+}
+
+fn ms_register_origin_version(env: MsEnv, id: Str, version: Str) -> MsEnv {
+    env = ms_log(env, str_cat(str_cat(str_cat(ms_lit("origin("), id), ms_lit("|")), str_cat(version, ms_lit(")"))));
+    let i: i64 = 0;
+    while i < len(env.origin_versions) {
+        if ms_str_eq(env.origin_versions[i].id, id) {
+            env.origin_versions[i].version = version;
+            return env;
+        };
+        i = i + 1;
+    }
+    env.origin_versions.push(MsOriginVersion { id: id, version: version });
+    return env;
+}
+
+struct MsMaterializeOutcome {
+    registry: MsRegistry,
+    ok: bool,
+    err: Str,
+    record: MsSkillRecord,
+}
+
+fn ms_empty_record() -> MsSkillRecord {
+    return MsSkillRecord {
+        id: ms_lit(""), name: ms_lit(""), description: None, path: ms_lit(""),
+        content: ms_lit(""), files: Vec::new(), origin_server: None,
+    };
+}
+
+fn ms_record_files(files: &Vec<MsFileDigest>) -> Vec<MsFileDigest> {
+    let out: Vec<MsFileDigest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        out.push(MsFileDigest { file: files[i].file, digest: ms_lit("") });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_make_record(skill: &MsServed, id: Str, content: Str) -> MsSkillRecord {
+    let description: Option<Str> = None;
+    if skill.description.len > 0 {
+        description = Some(skill.description);
+    };
+    return MsSkillRecord {
+        id: id,
+        name: id,
+        description: description,
+        path: ms_skill_uri(ms_manifest_name(), id),
+        content: content,
+        files: ms_record_files(&skill.files),
+        origin_server: Some(skill.server),
+    };
+}
+
+fn ms_body_or_empty(body: Option<Str>) -> Str {
+    return match body {
+        Some(text) => { text },
+        None => { ms_lit("") }
+    };
+}
+
+fn ms_materialize_finish(registry: MsRegistry, skill: &MsServed, id: Str, content: Str) -> MsMaterializeOutcome {
+    registry.env = ms_register_origin_version(registry.env, id, skill.version);
+    return MsMaterializeOutcome { registry: registry, ok: true, err: ms_lit(""), record: ms_make_record(skill, id, content) };
+}
+
+fn ms_materialize_fail(registry: MsRegistry, err: Str) -> MsMaterializeOutcome {
+    return MsMaterializeOutcome { registry: registry, ok: false, err: err, record: ms_empty_record() };
+}
+
+fn ms_materialize_read(registry: MsRegistry, skill: MsServed, id: Str) -> MsMaterializeOutcome {
+    let read: MsReadOutcome = ms_read(registry, &skill, id, skill.manifest, None);
+    registry = read.registry;
+    if !read.ok {
+        return ms_materialize_fail(registry, read.err);
+    };
+    return ms_materialize_finish(registry, &skill, id, ms_body_or_empty(read.result.body));
+}
+
+fn ms_materialize(registry: MsRegistry, skill: MsServed, id: Str) -> MsMaterializeOutcome {
+    let key: Str = ms_cache_key(&skill, skill.manifest, None);
+    match ms_cache_find(&registry.cache, key) {
+        Some(cached) => {
+            return ms_materialize_finish(registry, &skill, id, ms_body_or_empty(cached.body));
+        },
+        None => {
+            return ms_materialize_read(registry, skill, id);
+        }
+    };
+}
+
+struct MsSkillsOutcome {
+    registry: MsRegistry,
+    records: Vec<MsSkillRecord>,
+}
+
+fn ms_skills(registry: MsRegistry) -> MsSkillsOutcome {
+    let registrations: MsRegistrations = ms_registrations(registry);
+    registry = registrations.registry;
+    return ms_skills_loop(registry, registrations.pairs, 0, Vec::new());
+}
+
+struct MsSkillsStep {
+    registry: MsRegistry,
+    records: Vec<MsSkillRecord>,
+}
+
+fn ms_skills_push(records: Vec<MsSkillRecord>, ok: bool, record: MsSkillRecord) -> Vec<MsSkillRecord> {
+    if ok {
+        records.push(record);
+    };
+    return records;
+}
+
+fn ms_skills_step(registry: MsRegistry, pair: MsIdPair, records: Vec<MsSkillRecord>) -> MsSkillsStep {
+    let outcome: MsMaterializeOutcome = ms_materialize(registry, pair.skill, pair.id);
+    registry = outcome.registry;
+    records = ms_skills_push(records, outcome.ok, outcome.record);
+    return MsSkillsStep { registry: registry, records: records };
+}
+
+fn ms_skills_loop(registry: MsRegistry, pairs: Vec<MsIdPair>, index: i64, records: Vec<MsSkillRecord>) -> MsSkillsOutcome {
+    if index >= len(pairs) {
+        return MsSkillsOutcome { registry: registry, records: records };
+    };
+    let step: MsSkillsStep = ms_skills_step(registry, pairs[index], records);
+    return ms_skills_loop(step.registry, pairs, index + 1, step.records);
+}
+
+struct MsGetCall {
+    env: MsEnv,
+    ok: bool,
+    entry: MsSkill,
+    err: Str,
+}
+
+fn ms_get_skill(env: MsEnv, server: Str, uri: Str) -> MsGetCall {
+    env = ms_log(env, str_cat(str_cat(str_cat(ms_lit("get("), server), ms_lit("|")), str_cat(uri, ms_lit(")"))));
+    let i: i64 = 0;
+    while i < len(env.gets) {
+        if ms_str_eq(env.gets[i].server, server) && ms_str_eq(env.gets[i].uri, uri) {
+            let script: MsGetScript = env.gets[i];
+            return MsGetCall { env: env, ok: script.ok, entry: script.entry, err: script.err };
+        };
+        i = i + 1;
+    }
+    return MsGetCall { env: env, ok: false, entry: ms_empty_skill(), err: ms_lit("no scripted get") };
+}
+
+struct MsResolveOutcome {
+    registry: MsRegistry,
+    ok: bool,
+    err: Str,
+    id: Option<Str>,
+}
+
+fn ms_resolve(registry: MsRegistry, id: Str) -> MsResolveOutcome {
+    let addr: MsAddress = ms_address(id);
+    if !addr.ok {
+        return MsResolveOutcome { registry: registry, ok: true, err: ms_lit(""), id: None };
+    };
+    return ms_resolve_known(registry, addr.server, addr.uri);
+}
+
+fn ms_resolve_known(registry: MsRegistry, server: Str, uri: Str) -> MsResolveOutcome {
+    let registrations: MsRegistrations = ms_registrations(registry);
+    registry = registrations.registry;
+    match ms_registered_find(&registry.registered, ms_key(server, uri)) {
+        Some(known) => {
+            return ms_resolve_found(registry, known);
+        },
+        None => {
+            return ms_resolve_confirm(registry, server, uri);
+        }
+    };
+}
+
+fn ms_resolve_found(registry: MsRegistry, known: Str) -> MsResolveOutcome {
+    return MsResolveOutcome { registry: registry, ok: true, err: ms_lit(""), id: Some(known) };
+}
+
+fn ms_resolve_confirm(registry: MsRegistry, server: Str, uri: Str) -> MsResolveOutcome {
+    let call: MsGetCall = ms_get_skill(registry.env, server, uri);
+    registry.env = call.env;
+    if !call.ok {
+        let err: Str = str_cat(str_cat(str_cat(str_cat(str_cat(ms_lit("MCP server \""), server), ms_lit("\" did not confirm ")), uri), ms_lit(": ")), call.err);
+        return MsResolveOutcome { registry: registry, ok: false, err: err, id: None };
+    };
+    return ms_resolve_register(registry, server, call.entry);
+}
+
+fn ms_append_confirmed(registry: MsRegistry, served: Vec<MsServed>) -> MsRegistry {
+    let i: i64 = 0;
+    while i < len(served) {
+        registry.confirmed.push(served[i]);
+        i = i + 1;
+    }
+    return registry;
+}
+
+fn ms_resolve_register(registry: MsRegistry, server: Str, entry: MsSkill) -> MsResolveOutcome {
+    let entry_uri: Str = entry.uri;
+    let pairs: Vec<MsEntryPair> = Vec::new();
+    pairs.push(MsEntryPair { server: server, entry: entry });
+    let accepted: MsAccept = ms_accept(&pairs);
+    registry = ms_append_confirmed(registry, accepted.served);
+    return ms_resolve_finish(registry, server, entry_uri);
+}
+
+fn ms_resolve_finish(registry: MsRegistry, server: Str, entry_uri: Str) -> MsResolveOutcome {
+    let registrations: MsRegistrations = ms_registrations(registry);
+    registry = registrations.registry;
+    let found: Option<Str> = ms_registered_find(&registry.registered, ms_key(server, entry_uri));
+    return MsResolveOutcome { registry: registry, ok: true, err: ms_lit(""), id: found };
+}
