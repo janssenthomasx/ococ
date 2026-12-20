@@ -1,0 +1,2392 @@
+// Js_subset -- SLA port of lib/js_subset.ml (680 lines: the
+// minimal JavaScript subset evaluator for automation "code"
+// actions: lexer, recursive-descent parser, tree-walking
+// evaluator over Message.json values, with Math/JSON/String/
+// Number/Boolean builtins; anything else is a loud error).
+//
+// Behavior-equivalent: same tokenization (comments, string
+// and template escapes, number scanning), same grammar and
+// precedence, same evaluation order and short-circuiting,
+// same truthiness / to_number / to_string coercions, same
+// error messages, same JSON.parse (lib/json.ml JSONC parser,
+// including its error messages and depth cap) and
+// JSON.stringify (Json.to_string over json_of_value).
+//
+// Representation mappings (behavior identical, see GAPS.md
+// AE5-js_subset-*):
+//   - Message.json -> Json (message crate; Float carries the
+//     u64 bit pattern, so NaN sign/payload, -0 and subnormals
+//     survive exactly). string -> Str; string list -> Vec<Str>.
+//   - token / expr / stmt variants -> kind-tagged structs;
+//     the AST lives in a Vec<JsNode> arena referenced by i64
+//     index (kids/keys), the parser and lexer state in
+//     single-element holder Vecs, the environment (the
+//     original's Hashtbl) in a Vec<JsBinding> holder with
+//     replace-on-write, exactly one binding per name.
+//   - Js_error -> ok=false + error on result structs; the
+//     one uncaught exception the original can raise
+//     (Invalid_argument from Uchar.of_int on a surrogate
+//     \u escape) -> the raised field, carrying the
+//     Printexc.to_string text. Stack_overflow (caught by the
+//     original as "automation code: stack overflow") has no
+//     fixed threshold to mirror; see GAPS.
+//   - float_of_string_opt -> fe_parse_f64_bits and
+//     Float.is_integer / int_of_float -> fe_is_integer /
+//     fe_int_of_float (form_elicitation); string_of_float
+//     (%.12g + trailing dot) -> fp_string_of_float
+//     (form_present); Json.to_string -> jsonm_to_string and
+//     duplicate-key dedup -> jsonm_dedup_fields (json crate).
+//     Json.parse is a local exact copy of lib/json.ml's
+//     parser because the jsonm face exposes no error message
+//     and js_subset surfaces e.Json.message.
+//   - Float arithmetic runs on f64 (same IEEE operations as
+//     the original) but NaN results are reconstructed on bit
+//     patterns with x86 propagation rules (first NaN operand
+//     quieted, invalid operations yield the indefinite QNaN),
+//     since f64_to_bits canonicalizes NaNs and the sign is
+//     observable through String()/JSON.stringify.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../message/src/message.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+@import "../../form_present/src/form_present.sla";
+
+// ---------- small helpers ----------
+
+fn js_s(s: string) -> Str { return str_from_string(s); }
+fn js_len(s: Str) -> i64 { return s.len as i64; }
+fn js_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn js_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn js_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn js_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn js_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn js_eq_lit(a: Str, b: string) -> bool { return str_equal(a, js_s(b)); }
+fn js_int_str(v: i64) -> Str { return js_s(format("{}", v)); }
+
+fn js_byte_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+// Buffer.add_utf_8_uchar for a valid scalar value.
+fn js_utf8_str(code: i64) -> Str {
+    if code < 128 { return js_byte_str(code); };
+    if code < 2048 {
+        return js_cat(js_byte_str(192 | (code >> 6)),
+                      js_byte_str(128 | (code & 63)));
+    };
+    if code < 65536 {
+        return js_cat3(js_byte_str(224 | (code >> 12)),
+                       js_byte_str(128 | ((code >> 6) & 63)),
+                       js_byte_str(128 | (code & 63)));
+    }
+    return js_cat(js_cat(js_byte_str(240 | (code >> 18)),
+                         js_byte_str(128 | ((code >> 12) & 63))),
+                  js_cat(js_byte_str(128 | ((code >> 6) & 63)),
+                         js_byte_str(128 | (code & 63))));
+}
+
+fn js_is_digit(c: i64) -> bool { return c >= 48 && c <= 57; }
+fn js_is_ident_start(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        || c == 95 || c == 36;
+}
+fn js_is_ident(c: i64) -> bool {
+    return js_is_ident_start(c) || js_is_digit(c);
+}
+fn js_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return 0 - 1;
+}
+
+// ---------- float bit helpers ----------
+
+fn js_sign_bit() -> u64 { return 9223372036854775808; }
+fn js_mag_mask() -> u64 { return 9223372036854775807; }
+fn js_frac_mask() -> u64 { return 4503599627370495; }
+// OCaml Float.nan: 0x7ff0000000000001.
+fn js_nan_bits() -> u64 { return ((2047 as u64) << 52) | 1; }
+// x86 indefinite QNaN: 0xfff8000000000000.
+fn js_indefinite_bits() -> u64 {
+    return js_sign_bit() | ((2047 as u64) << 52) | ((1 as u64) << 51);
+}
+fn js_inf_bits(neg: bool) -> u64 {
+    let bits: u64 = (2047 as u64) << 52;
+    if neg { return js_sign_bit() | bits; };
+    return bits;
+}
+fn js_exp_field(bits: u64) -> i64 {
+    return ((bits >> 52) & 2047) as i64;
+}
+fn js_is_nan_bits(bits: u64) -> bool {
+    return js_exp_field(bits) == 2047 && (bits & js_frac_mask()) != 0;
+}
+fn js_is_inf_bits(bits: u64) -> bool {
+    return js_exp_field(bits) == 2047 && (bits & js_frac_mask()) == 0;
+}
+fn js_is_zero_bits(bits: u64) -> bool {
+    return (bits & js_mag_mask()) == 0;
+}
+fn js_quiet(bits: u64) -> u64 { return bits | ((1 as u64) << 51); }
+
+// Binary + - * / on bit patterns: f64 arithmetic for the
+// value, x86 NaN propagation for the bits (first NaN operand
+// quieted; an invalid operation yields the indefinite QNaN).
+fn js_arith(op: i64, a: u64, b: u64) -> u64 {
+    if js_is_nan_bits(a) { return js_quiet(a); };
+    if js_is_nan_bits(b) { return js_quiet(b); };
+    let fa: f64 = f64_from_bits(a);
+    let fb: f64 = f64_from_bits(b);
+    let r: f64 = 0.0;
+    if op == 43 { r = fa + fb; }
+    else if op == 45 { r = fa - fb; }
+    else if op == 42 { r = fa * fb; }
+    else { r = fa / fb; };
+    if r != r { return js_indefinite_bits(); };
+    return f64_to_bits(r);
+}
+
+// Float.rem (C fmod): exact remainder, sign of the dividend.
+// A NaN operand is returned quieted (glibc fmod); an
+// infinite dividend or zero divisor yields the indefinite
+// QNaN.
+fn js_rem_bits(a: u64, b: u64) -> u64 {
+    if js_is_nan_bits(a) { return js_quiet(a); };
+    if js_is_nan_bits(b) { return js_quiet(b); };
+    if js_is_inf_bits(a) || js_is_zero_bits(b) {
+        return js_indefinite_bits();
+    };
+    if js_is_inf_bits(b) || js_is_zero_bits(a) { return a; };
+    let sign: u64 = a & js_sign_bit();
+    let ma: u64 = js_mantissa(a);
+    let ea: i64 = js_mantissa_exp(a);
+    let mb: u64 = js_mantissa(b);
+    let eb: i64 = js_mantissa_exp(b);
+    if ea < eb { return a; };
+    let r: u64 = ma % mb;
+    let steps: i64 = ea - eb;
+    let i: i64 = 0;
+    while i < steps {
+        r = (r * 2) % mb;
+        i = i + 1;
+    }
+    if r == 0 { return sign; };
+    // Result magnitude is r * 2^eb; normalize r into [2^52, 2^53).
+    let e: i64 = eb;
+    while r < 4503599627370496 {
+        r = r << 1;
+        e = e - 1;
+    }
+    let biased: i64 = e + 1075;
+    if biased >= 1 {
+        return sign | ((biased as u64) << 52) | (r - 4503599627370496);
+    }
+    // Subnormal: fraction is r >> (1 - biased), exact because
+    // the fmod result is representable.
+    let frac: u64 = r;
+    let k: i64 = 1 - biased;
+    while k > 0 {
+        frac = frac >> 1;
+        k = k - 1;
+    }
+    return sign | frac;
+}
+
+// Normalized 53-bit mantissa: |value| = m * 2^e, m in
+// [2^52, 2^53). Only called for finite nonzero values.
+fn js_mantissa(bits: u64) -> u64 {
+    let exp: i64 = js_exp_field(bits);
+    if exp != 0 { return (bits & js_frac_mask()) | 4503599627370496; };
+    let m: u64 = bits & js_frac_mask();
+    while m < 4503599627370496 { m = m << 1; }
+    return m;
+}
+fn js_mantissa_exp(bits: u64) -> i64 {
+    let exp: i64 = js_exp_field(bits);
+    if exp != 0 { return exp - 1075; };
+    let m: u64 = bits & js_frac_mask();
+    let e: i64 = 0 - 1074;
+    while m < 4503599627370496 {
+        m = m << 1;
+        e = e - 1;
+    }
+    return e;
+}
+
+// Float.floor / ceil / round on bit patterns. Infinite and
+// zero inputs pass through unchanged; floor/ceil return a
+// NaN unchanged, round quiets it (libm behavior). Round is
+// half away from zero (OCaml Float.round).
+fn js_floor_ceil_round(mode: i64, bits: u64) -> u64 {
+    // mode: 0 floor, 1 ceil, 2 round
+    let exp: i64 = js_exp_field(bits);
+    if js_is_nan_bits(bits) {
+        if mode == 2 { return js_quiet(bits); };
+        return bits;
+    };
+    if exp == 2047 || js_is_zero_bits(bits) { return bits; };
+    let sign: u64 = bits & js_sign_bit();
+    let neg: bool = sign != 0;
+    let e: i64 = exp - 1023;
+    if e >= 52 { return bits; };
+    let one: u64 = (1023 as u64) << 52;
+    if e < 0 {
+        // |x| < 1 (subnormals have exp 0, e = -1023).
+        if mode == 0 {
+            if neg { return sign | one; };
+            return sign;
+        };
+        if mode == 1 {
+            if neg { return sign; };
+            return one;
+        };
+        if e == 0 - 1 { return sign | one; };
+        return sign;
+    }
+    let shift: i64 = 52 - e;
+    let mask: u64 = ((1 as u64) << (shift as u64)) - 1;
+    let trunc: u64 = (bits & (js_mag_mask() ^ mask)) | sign;
+    let rem: u64 = bits & mask;
+    if rem == 0 { return bits; };
+    let away: bool = false;
+    if mode == 0 { away = neg; }
+    else if mode == 1 { away = !neg; }
+    else {
+        let half: u64 = (1 as u64) << ((shift - 1) as u64);
+        away = rem >= half;
+    };
+    if !away { return trunc; };
+    let t: f64 = f64_from_bits(trunc);
+    if neg { return f64_to_bits(t - 1.0); };
+    return f64_to_bits(t + 1.0);
+}
+
+// OCaml max / min on floats: max a b = if a >= b then a
+// else b; min a b = if a <= b then a else b (so a NaN second
+// operand wins, a NaN first operand loses).
+fn js_max_bits(a: u64, b: u64) -> u64 {
+    if f64_from_bits(a) >= f64_from_bits(b) { return a; };
+    return b;
+}
+fn js_min_bits(a: u64, b: u64) -> u64 {
+    if f64_from_bits(a) <= f64_from_bits(b) { return a; };
+    return b;
+}
+
+// ---------- value semantics ----------
+// Json kinds: 0 Null, 1 Bool, 2 Int, 3 Float, 4 Text,
+// 5 Arr, 6 Obj (message crate constructors in order).
+
+fn js_kind(v: &Json) -> i64 {
+    return match v {
+        Json::Null => { 0 },
+        Json::Bool(x) => { 1 },
+        Json::Int(x) => { 2 },
+        Json::Float(x) => { 3 },
+        Json::Text(x) => { 4 },
+        Json::Arr(x) => { 5 },
+        Json::Obj(x) => { 6 }
+    };
+}
+fn js_as_bool(v: &Json) -> bool {
+    return match v { Json::Bool(x) => { x }, _ => { false } };
+}
+fn js_as_int(v: &Json) -> i64 {
+    return match v { Json::Int(x) => { x }, _ => { 0 } };
+}
+fn js_as_float_bits(v: &Json) -> u64 {
+    return match v { Json::Float(x) => { x }, _ => { 0 } };
+}
+fn js_as_text(v: &Json) -> Str {
+    return match v { Json::Text(x) => { x }, _ => { js_s("") } };
+}
+fn js_as_arr(v: &Json) -> Vec<Json> {
+    return match v { Json::Arr(x) => { x }, _ => { Vec::new() } };
+}
+fn js_as_obj(v: &Json) -> Vec<JsonField> {
+    return match v { Json::Obj(x) => { x }, _ => { Vec::new() } };
+}
+
+fn js_truthy(v: &Json) -> bool {
+    let k: i64 = js_kind(v);
+    if k == 0 { return false; };
+    if k == 1 { return js_as_bool(v); };
+    if k == 2 { return js_as_int(v) != 0; };
+    if k == 3 {
+        let bits: u64 = js_as_float_bits(v);
+        return !js_is_zero_bits(bits) && !js_is_nan_bits(bits);
+    };
+    if k == 4 { return js_len(js_as_text(v)) != 0; };
+    return true;
+}
+
+// to_number, as f64 bits. String: float_of_string_opt of the
+// trimmed text, Float.nan on failure; Array/Object: nan.
+fn js_to_number_bits(v: &Json) -> u64 {
+    let k: i64 = js_kind(v);
+    if k == 2 { return f64_to_bits(js_as_int(v) as f64); };
+    if k == 3 { return js_as_float_bits(v); };
+    if k == 1 {
+        if js_as_bool(v) { return f64_to_bits(1.0); };
+        return 0;
+    };
+    if k == 0 { return 0; };
+    if k == 4 {
+        let parsed: Option<u64> =
+            fe_parse_f64_bits(fe_trim(js_as_text(v)));
+        return match parsed {
+            Some(bits) => { bits },
+            None => { js_nan_bits() }
+        };
+    }
+    return js_nan_bits();
+}
+
+// to_string. Float: integer-valued goes through
+// string_of_int (int_of_float), so 1e21 renders "0" and
+// 2^62 wraps; otherwise string_of_float.
+fn js_to_string(v: &Json) -> Str {
+    let k: i64 = js_kind(v);
+    if k == 0 { return js_s("null"); };
+    if k == 1 {
+        if js_as_bool(v) { return js_s("true"); };
+        return js_s("false");
+    };
+    if k == 2 { return js_int_str(js_as_int(v)); };
+    if k == 3 {
+        let bits: u64 = js_as_float_bits(v);
+        if fe_is_integer(bits) {
+            return js_int_str(fe_int_of_float(bits));
+        };
+        return fp_string_of_float(bits);
+    };
+    if k == 4 { return js_as_text(v); };
+    if k == 5 {
+        let items: Vec<Json> = js_as_arr(v);
+        let out: Str = js_s("");
+        let i: i64 = 0;
+        while i < len(items) {
+            if i > 0 { out = js_cat(out, js_s(",")); };
+            if js_kind(&items[i]) != 0 {
+                out = js_cat(out, js_to_string(&items[i]));
+            };
+            i = i + 1;
+        }
+        return out;
+    }
+    return js_s("[object Object]");
+}
+
+// num_result: Int when integer-valued and |f| < 2^53.
+fn js_num_result(bits: u64) -> Json {
+    if fe_is_integer(bits)
+        && (bits & js_mag_mask()) < ((1076 as u64) << 52) {
+        return Json::Int(fe_int_of_float(bits));
+    };
+    return Json::Float(bits);
+}
+
+// Structural equality (OCaml polymorphic = on Message.json):
+// Float NaN is unequal to everything including itself,
+// -0.0 = 0.0, constructors must match, object field order
+// and duplicates matter.
+fn js_float_eq(a: u64, b: u64) -> bool {
+    if js_is_nan_bits(a) || js_is_nan_bits(b) { return false; };
+    if a == b { return true; };
+    return js_is_zero_bits(a) && js_is_zero_bits(b);
+}
+fn js_value_eq(a: &Json, b: &Json) -> bool {
+    let ka: i64 = js_kind(a);
+    if ka != js_kind(b) { return false; };
+    if ka == 0 { return true; };
+    if ka == 1 { return js_as_bool(a) == js_as_bool(b); };
+    if ka == 2 { return js_as_int(a) == js_as_int(b); };
+    if ka == 3 {
+        return js_float_eq(js_as_float_bits(a), js_as_float_bits(b));
+    };
+    if ka == 4 { return js_eq(js_as_text(a), js_as_text(b)); };
+    if ka == 5 {
+        let xs: Vec<Json> = js_as_arr(a);
+        let ys: Vec<Json> = js_as_arr(b);
+        if len(xs) != len(ys) { return false; };
+        let i: i64 = 0;
+        while i < len(xs) {
+            if !js_value_eq(&xs[i], &ys[i]) { return false; };
+            i = i + 1;
+        }
+        return true;
+    }
+    let xs: Vec<JsonField> = js_as_obj(a);
+    let ys: Vec<JsonField> = js_as_obj(b);
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !js_eq(xs[i].key, ys[i].key) { return false; };
+        if !js_value_eq(&xs[i].value, &ys[i].value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// List.assoc_opt over object fields: first match wins.
+struct JsOptValue {
+    has: bool,
+    value: Json,
+}
+fn js_assoc(fields: &Vec<JsonField>, key: Str) -> JsOptValue {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if found < 0 && js_eq(fields[i].key, key) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        return JsOptValue { has: true, value: fields[found].value };
+    };
+    return JsOptValue { has: false, value: Json::Null };
+}
+
+// ---------- Json.t conversion (json_of_value/value_of_json) ----------
+
+fn js_json_of_value(v: &Json) -> JsonT {
+    let k: i64 = js_kind(v);
+    if k == 0 { return JsonT::JNull; };
+    if k == 1 { return JsonT::JBool(js_as_bool(v)); };
+    if k == 2 { return JsonT::JNumber(js_int_str(js_as_int(v))); };
+    if k == 3 {
+        return JsonT::JNumber(fp_string_of_float(js_as_float_bits(v)));
+    };
+    if k == 4 { return JsonT::JString(js_as_text(v)); };
+    if k == 5 {
+        let items: Vec<Json> = js_as_arr(v);
+        let out: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(js_json_of_value(&items[i]));
+            i = i + 1;
+        }
+        return JsonT::JArray(out);
+    }
+    let fields: Vec<JsonField> = js_as_obj(v);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: js_json_of_value(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+struct JsOptInt {
+    has: bool,
+    value: i64,
+}
+
+// int_of_string_opt on a Json Number text (grammar:
+// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?): Some
+// only for a plain integer literal inside the 63-bit range.
+fn js_int_of_number_text(s: Str) -> JsOptInt {
+    let n: i64 = js_len(s);
+    let i: i64 = 0;
+    let neg: bool = false;
+    if i < n && js_byte(s, i) == 45 {
+        neg = true;
+        i = i + 1;
+    };
+    if i >= n { return JsOptInt { has: false, value: 0 }; };
+    // Accumulate negatively so the -2^62 bound is reachable.
+    let limit: i64 = 0 - 4611686018427387903;
+    if neg { limit = 0 - 4611686018427387904; };
+    let acc: i64 = 0;
+    while i < n {
+        let c: i64 = js_byte(s, i);
+        if !js_is_digit(c) { return JsOptInt { has: false, value: 0 }; };
+        let d: i64 = c - 48;
+        if acc < (limit + d) / 10 {
+            return JsOptInt { has: false, value: 0 };
+        };
+        acc = acc * 10 - d;
+        i = i + 1;
+    }
+    if neg { return JsOptInt { has: true, value: acc }; };
+    return JsOptInt { has: true, value: 0 - acc };
+}
+
+fn js_value_of_json_number(text: Str) -> Json {
+    let parsed: JsOptInt = js_int_of_number_text(text);
+    if parsed.has { return Json::Int(parsed.value); };
+    let bits: Option<u64> = fe_parse_f64_bits(text);
+    return match bits {
+        Some(b) => { Json::Float(b) },
+        None => { Json::Float(0) }
+    };
+}
+fn js_value_of_json_array(items: &Vec<JsonT>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(js_value_of_json(&items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+fn js_value_of_json_object(fields: &Vec<JsonTField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField {
+            key: fields[i].key,
+            value: js_value_of_json(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+fn js_value_of_json(j: &JsonT) -> Json {
+    return match j {
+        JsonT::JNull => { Json::Null },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNumber(text) => { js_value_of_json_number(text) },
+        JsonT::JString(s) => { Json::Text(s) },
+        JsonT::JArray(items) => { js_value_of_json_array(&items) },
+        JsonT::JObject(fields) => { js_value_of_json_object(&fields) }
+    };
+}
+
+// ---------- Json.parse: local exact copy of lib/json.ml ----------
+// JSONC: comments and trailing commas accepted, leading BOM
+// skipped, duplicate keys keep first position / last value,
+// nesting depth cap 512. Only the error message is kept
+// (js_subset surfaces e.Json.message; offset/line/column are
+// not observable through it).
+
+struct JsJParser {
+    input: Str,
+    pos: i64,
+    failed: bool,
+    error: Str,
+}
+struct JsJsonResult {
+    ok: bool,
+    value: JsonT,
+    error: Str,
+}
+
+fn jsj_fail(st: &Vec<JsJParser>, message: Str) {
+    st[0].failed = true;
+    st[0].error = message;
+}
+fn jsj_peek(st: &Vec<JsJParser>) -> i64 {
+    if st[0].pos >= js_len(st[0].input) { return 0 - 1; };
+    return js_byte(st[0].input, st[0].pos);
+}
+fn jsj_peek_at(st: &Vec<JsJParser>, at: i64) -> i64 {
+    if at >= js_len(st[0].input) { return 0 - 1; };
+    return js_byte(st[0].input, at);
+}
+
+fn jsj_skip(st: &Vec<JsJParser>) {
+    let again: bool = true;
+    while again && !st[0].failed {
+        again = false;
+        let input: Str = st[0].input;
+        let n: i64 = js_len(input);
+        if st[0].pos == 0 && n >= 3
+            && js_byte(input, 0) == 239 && js_byte(input, 1) == 187
+            && js_byte(input, 2) == 191 {
+            st[0].pos = 3;
+            again = true;
+        } else if jsj_peek(st) == 32 || jsj_peek(st) == 9
+            || jsj_peek(st) == 10 || jsj_peek(st) == 13 {
+            st[0].pos = st[0].pos + 1;
+            again = true;
+        } else if jsj_peek(st) == 47
+            && jsj_peek_at(st, st[0].pos + 1) == 47 {
+            while st[0].pos < n && js_byte(input, st[0].pos) != 10 {
+                st[0].pos = st[0].pos + 1;
+            }
+            again = true;
+        } else if jsj_peek(st) == 47
+            && jsj_peek_at(st, st[0].pos + 1) == 42 {
+            st[0].pos = st[0].pos + 2;
+            let closed: bool = false;
+            while !closed && !st[0].failed {
+                if st[0].pos + 1 >= n {
+                    jsj_fail(st, js_s("Unterminated comment"));
+                } else if js_byte(input, st[0].pos) == 42
+                    && js_byte(input, st[0].pos + 1) == 47 {
+                    st[0].pos = st[0].pos + 2;
+                    closed = true;
+                } else {
+                    st[0].pos = st[0].pos + 1;
+                };
+            }
+            again = true;
+        };
+    }
+}
+
+fn jsj_expect(st: &Vec<JsJParser>, c: i64) {
+    if jsj_peek(st) == c {
+        st[0].pos = st[0].pos + 1;
+    } else {
+        jsj_fail(st, js_cat3(js_s("Expected '"), js_byte_str(c),
+                             js_s("'")));
+    };
+}
+
+fn jsj_hex4(st: &Vec<JsJParser>) -> i64 {
+    let input: Str = st[0].input;
+    if st[0].pos + 4 > js_len(input) {
+        jsj_fail(st, js_s("Invalid unicode escape"));
+        return 0;
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 && !st[0].failed {
+        let digit: i64 = js_hex_val(js_byte(input, st[0].pos + i));
+        if digit < 0 {
+            jsj_fail(st, js_s("Invalid unicode escape"));
+        } else {
+            value = value * 16 + digit;
+        };
+        i = i + 1;
+    }
+    if st[0].failed { return 0; };
+    st[0].pos = st[0].pos + 4;
+    return value;
+}
+
+// The \u escape body after the 'u' has been consumed;
+// returns the text to append (surrogates become U+FFFD,
+// a high surrogate followed by \uDC00-\uDFFF combines).
+fn jsj_unicode_escape(st: &Vec<JsJParser>) -> Str {
+    let code: i64 = jsj_hex4(st);
+    if st[0].failed { return js_s(""); };
+    if code >= 55296 && code <= 56319 {
+        let input: Str = st[0].input;
+        if st[0].pos + 1 < js_len(input)
+            && js_byte(input, st[0].pos) == 92
+            && js_byte(input, st[0].pos + 1) == 117 {
+            st[0].pos = st[0].pos + 2;
+            let low: i64 = jsj_hex4(st);
+            if st[0].failed { return js_s(""); };
+            if low >= 56320 && low <= 57343 {
+                return js_utf8_str(
+                    65536 + ((code - 55296) << 10) + (low - 56320));
+            };
+            return js_utf8_str(65533);
+        };
+        return js_utf8_str(65533);
+    };
+    if code >= 56320 && code <= 57343 {
+        return js_utf8_str(65533);
+    };
+    return js_utf8_str(code);
+}
+
+fn jsj_string(st: &Vec<JsJParser>) -> Str {
+    jsj_expect(st, 34);
+    let input: Str = st[0].input;
+    let n: i64 = js_len(input);
+    let out: Str = js_s("");
+    let done: bool = false;
+    while !done && !st[0].failed {
+        let start: i64 = st[0].pos;
+        while st[0].pos < n {
+            let c: i64 = js_byte(input, st[0].pos);
+            if c == 34 || c == 92 || c < 32 {
+                break;
+            };
+            st[0].pos = st[0].pos + 1;
+        }
+        if st[0].pos > start {
+            out = js_cat(out, js_sub(input, start, st[0].pos - start));
+        };
+        if st[0].pos >= n {
+            jsj_fail(st, js_s("Unterminated string"));
+        } else {
+            let c: i64 = js_byte(input, st[0].pos);
+            if c == 34 {
+                st[0].pos = st[0].pos + 1;
+                done = true;
+            } else if c == 92 {
+                st[0].pos = st[0].pos + 1;
+                if st[0].pos >= n {
+                    jsj_fail(st, js_s("Unterminated string"));
+                } else {
+                    let esc: i64 = js_byte(input, st[0].pos);
+                    st[0].pos = st[0].pos + 1;
+                    if esc == 34 { out = js_cat(out, js_byte_str(34)); }
+                    else if esc == 92 { out = js_cat(out, js_byte_str(92)); }
+                    else if esc == 47 { out = js_cat(out, js_byte_str(47)); }
+                    else if esc == 98 { out = js_cat(out, js_byte_str(8)); }
+                    else if esc == 102 { out = js_cat(out, js_byte_str(12)); }
+                    else if esc == 110 { out = js_cat(out, js_byte_str(10)); }
+                    else if esc == 114 { out = js_cat(out, js_byte_str(13)); }
+                    else if esc == 116 { out = js_cat(out, js_byte_str(9)); }
+                    else if esc == 117 {
+                        out = js_cat(out, jsj_unicode_escape(st));
+                    } else {
+                        jsj_fail(st, js_s("Invalid escape sequence"));
+                    };
+                };
+            } else {
+                jsj_fail(st, js_s("Control character in string"));
+            };
+        };
+    }
+    return out;
+}
+
+fn jsj_number(st: &Vec<JsJParser>) -> JsonT {
+    let input: Str = st[0].input;
+    let start: i64 = st[0].pos;
+    if jsj_peek(st) == 45 { st[0].pos = st[0].pos + 1; };
+    let c: i64 = jsj_peek(st);
+    if c == 48 {
+        st[0].pos = st[0].pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while js_is_digit(jsj_peek(st)) {
+            st[0].pos = st[0].pos + 1;
+        }
+    } else {
+        jsj_fail(st, js_s("Invalid number"));
+        return JsonT::JNull;
+    };
+    if jsj_peek(st) == 46 {
+        st[0].pos = st[0].pos + 1;
+        if !js_is_digit(jsj_peek(st)) {
+            jsj_fail(st, js_s("Invalid number"));
+            return JsonT::JNull;
+        };
+        while js_is_digit(jsj_peek(st)) {
+            st[0].pos = st[0].pos + 1;
+        }
+    };
+    let e: i64 = jsj_peek(st);
+    if e == 101 || e == 69 {
+        st[0].pos = st[0].pos + 1;
+        if jsj_peek(st) == 43 || jsj_peek(st) == 45 {
+            st[0].pos = st[0].pos + 1;
+        };
+        if !js_is_digit(jsj_peek(st)) {
+            jsj_fail(st, js_s("Invalid number"));
+            return JsonT::JNull;
+        };
+        while js_is_digit(jsj_peek(st)) {
+            st[0].pos = st[0].pos + 1;
+        }
+    };
+    return JsonT::JNumber(js_sub(input, start, st[0].pos - start));
+}
+
+fn jsj_literal(st: &Vec<JsJParser>, word: string, value: JsonT) -> JsonT {
+    let w: Str = js_s(word);
+    let input: Str = st[0].input;
+    if st[0].pos + js_len(w) <= js_len(input)
+        && js_eq(js_sub(input, st[0].pos, js_len(w)), w) {
+        st[0].pos = st[0].pos + js_len(w);
+        return value;
+    };
+    jsj_fail(st, js_cat(js_s("Expected "), w));
+    return JsonT::JNull;
+}
+
+fn jsj_value(st: &Vec<JsJParser>, depth: i64) -> JsonT {
+    if depth > 512 {
+        jsj_fail(st, js_s("Maximum JSON nesting depth exceeded"));
+        return JsonT::JNull;
+    };
+    jsj_skip(st);
+    if st[0].failed { return JsonT::JNull; };
+    let c: i64 = jsj_peek(st);
+    if c < 0 {
+        jsj_fail(st, js_s("Unexpected end of input"));
+        return JsonT::JNull;
+    };
+    if c == 123 { return jsj_object(st, depth); };
+    if c == 91 { return jsj_array(st, depth); };
+    if c == 34 { return JsonT::JString(jsj_string(st)); };
+    if c == 116 { return jsj_literal(st, "true", JsonT::JBool(true)); };
+    if c == 102 { return jsj_literal(st, "false", JsonT::JBool(false)); };
+    if c == 110 { return jsj_literal(st, "null", JsonT::JNull); };
+    if c == 45 || js_is_digit(c) { return jsj_number(st); };
+    jsj_fail(st, js_cat3(js_s("Unexpected character '"),
+                         js_byte_str(c), js_s("'")));
+    return JsonT::JNull;
+}
+
+fn jsj_array(st: &Vec<JsJParser>, depth: i64) -> JsonT {
+    jsj_expect(st, 91);
+    jsj_skip(st);
+    let items: Vec<JsonT> = Vec::new();
+    if jsj_peek(st) == 93 {
+        st[0].pos = st[0].pos + 1;
+        return JsonT::JArray(items);
+    };
+    let done: bool = false;
+    while !done && !st[0].failed {
+        let value: JsonT = jsj_value(st, depth + 1);
+        if st[0].failed { return JsonT::JNull; };
+        items.push(value);
+        jsj_skip(st);
+        if st[0].failed { return JsonT::JNull; };
+        let c: i64 = jsj_peek(st);
+        if c == 44 {
+            st[0].pos = st[0].pos + 1;
+            jsj_skip(st);
+            if jsj_peek(st) == 93 {
+                st[0].pos = st[0].pos + 1;
+                done = true;
+            };
+        } else if c == 93 {
+            st[0].pos = st[0].pos + 1;
+            done = true;
+        } else {
+            jsj_fail(st, js_s("Expected ',' or ']'"));
+        };
+    }
+    return JsonT::JArray(items);
+}
+
+fn jsj_object(st: &Vec<JsJParser>, depth: i64) -> JsonT {
+    jsj_expect(st, 123);
+    jsj_skip(st);
+    let fields: Vec<JsonTField> = Vec::new();
+    if jsj_peek(st) == 125 {
+        st[0].pos = st[0].pos + 1;
+        return JsonT::JObject(fields);
+    };
+    let done: bool = false;
+    while !done && !st[0].failed {
+        jsj_skip(st);
+        if st[0].failed { return JsonT::JNull; };
+        let key: Str = js_s("");
+        if jsj_peek(st) == 34 {
+            key = jsj_string(st);
+        } else {
+            jsj_fail(st, js_s("Expected string key"));
+            return JsonT::JNull;
+        };
+        if st[0].failed { return JsonT::JNull; };
+        jsj_skip(st);
+        jsj_expect(st, 58);
+        if st[0].failed { return JsonT::JNull; };
+        let value: JsonT = jsj_value(st, depth + 1);
+        if st[0].failed { return JsonT::JNull; };
+        fields.push(JsonTField { key: key, value: value });
+        jsj_skip(st);
+        if st[0].failed { return JsonT::JNull; };
+        let c: i64 = jsj_peek(st);
+        if c == 44 {
+            st[0].pos = st[0].pos + 1;
+            jsj_skip(st);
+            if jsj_peek(st) == 125 {
+                st[0].pos = st[0].pos + 1;
+                done = true;
+            };
+        } else if c == 125 {
+            st[0].pos = st[0].pos + 1;
+            done = true;
+        } else {
+            jsj_fail(st, js_s("Expected ',' or '}'"));
+        };
+    }
+    return JsonT::JObject(jsonm_dedup_fields(fields));
+}
+
+fn js_json_parse(input: Str) -> JsJsonResult {
+    let st: Vec<JsJParser> = Vec::new();
+    st.push(JsJParser {
+        input: input, pos: 0, failed: false, error: js_s(""),
+    });
+    let value: JsonT = jsj_value(&st, 0);
+    if !st[0].failed {
+        jsj_skip(&st);
+        if !st[0].failed && st[0].pos != js_len(input) {
+            jsj_fail(&st, js_s("Unexpected trailing content"));
+        };
+    };
+    if st[0].failed {
+        return JsJsonResult {
+            ok: false, value: JsonT::JNull, error: st[0].error,
+        };
+    };
+    return JsJsonResult { ok: true, value: value, error: js_s("") };
+}
+
+// ---------- lexer ----------
+// Token kinds: 0 TNum(bits), 1 TStr(text), 2 TIdent(text),
+// 3 TPunct(text), 4 TTemplate(parts), 5 TEof.
+
+struct JsTplPart {
+    lit: Str,
+    src: Str,
+}
+struct JsTok {
+    kind: i64,
+    num_bits: u64,
+    text: Str,
+    parts: Vec<JsTplPart>,
+}
+struct JsLexState {
+    src: Str,
+    pos: i64,
+    toks: Vec<JsTok>,
+    failed: bool,
+    error: Str,
+    raised: Str,
+}
+struct JsLexResult {
+    ok: bool,
+    error: Str,
+    raised: Str,
+    toks: Vec<JsTok>,
+}
+
+fn js_tok(kind: i64, text: Str) -> JsTok {
+    return JsTok {
+        kind: kind, num_bits: 0, text: text, parts: Vec::new(),
+    };
+}
+fn jsl_fail(st: &Vec<JsLexState>, message: Str) {
+    st[0].failed = true;
+    st[0].error = message;
+}
+// peek_at: byte at pos+k, or 0 past the end (the original's
+// '\000' sentinel, indistinguishable from a real NUL byte).
+fn jsl_peek_at(st: &Vec<JsLexState>, k: i64) -> i64 {
+    let at: i64 = st[0].pos + k;
+    if at >= js_len(st[0].src) { return 0; };
+    return js_byte(st[0].src, at);
+}
+
+// int_of_string_opt ("0x" ^ hex) for the 4-char \u window:
+// first char a hex digit, the rest hex digits or underscores
+// (trailing underscores included), value of the digits.
+// -1 when invalid.
+fn js_u_escape_value(hex: Str) -> i64 {
+    if js_hex_val(js_byte(hex, 0)) < 0 { return 0 - 1; };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let c: i64 = js_byte(hex, i);
+        if c == 95 {
+            i = i + 1;
+        } else if js_hex_val(c) >= 0 {
+            value = value * 16 + js_hex_val(c);
+            i = i + 1;
+        } else {
+            return 0 - 1;
+        };
+    }
+    return value;
+}
+
+fn js_hex_upper(v: i64) -> Str {
+    let digits: Str = js_s("0123456789ABCDEF");
+    if v == 0 { return js_s("0"); };
+    let out: Str = js_s("");
+    let n: i64 = v;
+    while n > 0 {
+        out = js_cat(js_sub(digits, n % 16, 1), out);
+        n = n / 16;
+    }
+    return out;
+}
+
+fn jsl_read_string(st: &Vec<JsLexState>, quote: i64) -> Str {
+    let src: Str = st[0].src;
+    let n: i64 = js_len(src);
+    st[0].pos = st[0].pos + 1;
+    let buf: Str = js_s("");
+    let done: bool = false;
+    while !done && !st[0].failed {
+        if st[0].pos >= n {
+            jsl_fail(st, js_s("unterminated string"));
+        } else {
+            let c: i64 = js_byte(src, st[0].pos);
+            if c == quote {
+                st[0].pos = st[0].pos + 1;
+                done = true;
+            } else if c == 92 {
+                st[0].pos = st[0].pos + 1;
+                if st[0].pos >= n {
+                    jsl_fail(st, js_s("unterminated escape"));
+                } else {
+                    buf = js_cat(buf, jsl_escape_char(st));
+                };
+            } else {
+                buf = js_cat(buf, js_byte_str(c));
+                st[0].pos = st[0].pos + 1;
+            };
+        };
+    }
+    return buf;
+}
+
+// One escape sequence; st pos is at the escape character and
+// advances past it (past the 4 hex digits for a valid \u).
+fn jsl_escape_char(st: &Vec<JsLexState>) -> Str {
+    let src: Str = st[0].src;
+    let n: i64 = js_len(src);
+    let c: i64 = js_byte(src, st[0].pos);
+    let out: Str = js_s("");
+    if c == 110 { out = js_byte_str(10); }
+    else if c == 116 { out = js_byte_str(9); }
+    else if c == 114 { out = js_byte_str(13); }
+    else if c == 98 { out = js_byte_str(8); }
+    else if c == 102 { out = js_byte_str(12); }
+    else if c == 48 { out = js_byte_str(0); }
+    else if c == 117 && st[0].pos + 4 < n {
+        let hex: Str = js_sub(src, st[0].pos + 1, 4);
+        let code: i64 = js_u_escape_value(hex);
+        if code >= 0 {
+            if code >= 55296 && code <= 57343 {
+                // Uchar.of_int raises; eval_program does not
+                // catch Invalid_argument.
+                st[0].failed = true;
+                st[0].raised = js_cat3(
+                    js_s("Invalid_argument(\""),
+                    js_hex_upper(code),
+                    js_s(" is not an Unicode scalar value\")"));
+                return js_s("");
+            };
+            out = js_utf8_str(code);
+            st[0].pos = st[0].pos + 4;
+        } else {
+            out = js_s("u");
+        };
+    } else {
+        out = js_byte_str(c);
+    };
+    st[0].pos = st[0].pos + 1;
+    return out;
+}
+
+fn jsl_read_template(st: &Vec<JsLexState>) -> Vec<JsTplPart> {
+    let src: Str = st[0].src;
+    let n: i64 = js_len(src);
+    st[0].pos = st[0].pos + 1;
+    let parts: Vec<JsTplPart> = Vec::new();
+    let buf: Str = js_s("");
+    let done: bool = false;
+    while !done && !st[0].failed {
+        if st[0].pos >= n {
+            jsl_fail(st, js_s("unterminated template literal"));
+        } else {
+            let c: i64 = js_byte(src, st[0].pos);
+            if c == 96 {
+                st[0].pos = st[0].pos + 1;
+                parts.push(JsTplPart { lit: buf, src: js_s("") });
+                done = true;
+            } else if c == 36 && jsl_peek_at(st, 1) == 123 {
+                let lit: Str = buf;
+                buf = js_s("");
+                st[0].pos = st[0].pos + 2;
+                let depth: i64 = 1;
+                let start: i64 = st[0].pos;
+                while depth > 0 && st[0].pos < n {
+                    let d: i64 = js_byte(src, st[0].pos);
+                    if d == 123 { depth = depth + 1; }
+                    else if d == 125 { depth = depth - 1; };
+                    if depth > 0 { st[0].pos = st[0].pos + 1; };
+                }
+                if depth != 0 {
+                    jsl_fail(st,
+                             js_s("unterminated template substitution"));
+                } else {
+                    let expr: Str =
+                        js_sub(src, start, st[0].pos - start);
+                    st[0].pos = st[0].pos + 1;
+                    parts.push(JsTplPart { lit: lit, src: expr });
+                };
+            } else if c == 92 && st[0].pos + 1 < n {
+                buf = js_cat(buf,
+                             js_byte_str(js_byte(src, st[0].pos + 1)));
+                st[0].pos = st[0].pos + 2;
+            } else {
+                buf = js_cat(buf, js_byte_str(c));
+                st[0].pos = st[0].pos + 1;
+            };
+        };
+    }
+    return parts;
+}
+
+fn jsl_number(st: &Vec<JsLexState>) {
+    let src: Str = st[0].src;
+    let n: i64 = js_len(src);
+    let start: i64 = st[0].pos;
+    let scanning: bool = true;
+    while scanning && st[0].pos < n {
+        let c: i64 = js_byte(src, st[0].pos);
+        let take: bool = js_is_digit(c) || c == 46 || c == 101
+            || c == 69
+            || ((c == 43 || c == 45) && st[0].pos > start
+                && (js_byte(src, st[0].pos - 1) == 101
+                    || js_byte(src, st[0].pos - 1) == 69));
+        if take {
+            st[0].pos = st[0].pos + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    let text: Str = js_sub(src, start, st[0].pos - start);
+    let parsed: Option<u64> = fe_parse_f64_bits(text);
+    match parsed {
+        Some(bits) => {
+            st[0].toks.push(JsTok {
+                kind: 0, num_bits: bits, text: js_s(""),
+                parts: Vec::new(),
+            });
+        },
+        None => {
+            jsl_fail(st, js_cat(js_s("bad number "), text));
+        }
+    };
+}
+
+fn jsl_punct(st: &Vec<JsLexState>) {
+    let src: Str = st[0].src;
+    let n: i64 = js_len(src);
+    let three: Str = js_s("");
+    if st[0].pos + 2 < n {
+        three = js_sub(src, st[0].pos, 3);
+    };
+    let two: Str = js_s("");
+    if st[0].pos + 1 < n {
+        two = js_sub(src, st[0].pos, 2);
+    };
+    if js_eq_lit(three, "===") || js_eq_lit(three, "!==")
+        || js_eq_lit(three, "...") {
+        st[0].toks.push(js_tok(3, three));
+        st[0].pos = st[0].pos + 3;
+        return;
+    };
+    if js_eq_lit(two, "??") || js_eq_lit(two, "?.")
+        || js_eq_lit(two, "||") || js_eq_lit(two, "&&")
+        || js_eq_lit(two, "==") || js_eq_lit(two, "!=")
+        || js_eq_lit(two, "<=") || js_eq_lit(two, ">=")
+        || js_eq_lit(two, "=>") || js_eq_lit(two, "+=")
+        || js_eq_lit(two, "-=") || js_eq_lit(two, "*=")
+        || js_eq_lit(two, "/=") || js_eq_lit(two, "++")
+        || js_eq_lit(two, "--") {
+        st[0].toks.push(js_tok(3, two));
+        st[0].pos = st[0].pos + 2;
+        return;
+    };
+    st[0].toks.push(js_tok(3, js_byte_str(js_byte(src, st[0].pos))));
+    st[0].pos = st[0].pos + 1;
+}
+
+fn js_lex(src: Str) -> JsLexResult {
+    let st: Vec<JsLexState> = Vec::new();
+    st.push(JsLexState {
+        src: src, pos: 0, toks: Vec::new(), failed: false,
+        error: js_s(""), raised: js_s(""),
+    });
+    let n: i64 = js_len(src);
+    while st[0].pos < n && !st[0].failed {
+        let c: i64 = js_byte(src, st[0].pos);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            st[0].pos = st[0].pos + 1;
+        } else if c == 47 && jsl_peek_at(&st, 1) == 47 {
+            while st[0].pos < n && js_byte(src, st[0].pos) != 10 {
+                st[0].pos = st[0].pos + 1;
+            }
+        } else if c == 47 && jsl_peek_at(&st, 1) == 42 {
+            st[0].pos = st[0].pos + 2;
+            while st[0].pos + 1 < n
+                && !(js_byte(src, st[0].pos) == 42
+                     && js_byte(src, st[0].pos + 1) == 47) {
+                st[0].pos = st[0].pos + 1;
+            }
+            let next: i64 = st[0].pos + 2;
+            if next < n { st[0].pos = next; } else { st[0].pos = n; };
+        } else if js_is_digit(c)
+            || (c == 46 && js_is_digit(jsl_peek_at(&st, 1))) {
+            jsl_number(&st);
+        } else if c == 34 || c == 39 {
+            let text: Str = jsl_read_string(&st, c);
+            if !st[0].failed {
+                st[0].toks.push(js_tok(1, text));
+            };
+        } else if c == 96 {
+            let parts: Vec<JsTplPart> = jsl_read_template(&st);
+            if !st[0].failed {
+                st[0].toks.push(JsTok {
+                    kind: 4, num_bits: 0, text: js_s(""), parts: parts,
+                });
+            };
+        } else if js_is_ident_start(c) {
+            let start: i64 = st[0].pos;
+            while st[0].pos < n && js_is_ident(js_byte(src, st[0].pos)) {
+                st[0].pos = st[0].pos + 1;
+            }
+            st[0].toks.push(js_tok(
+                2, js_sub(src, start, st[0].pos - start)));
+        } else {
+            jsl_punct(&st);
+        };
+    }
+    st[0].toks.push(js_tok(5, js_s("")));
+    return JsLexResult {
+        ok: !st[0].failed, error: st[0].error,
+        raised: st[0].raised, toks: st[0].toks,
+    };
+}
+
+// ---------- parser ----------
+// Node kinds: 0 Lit(lit), 1 Var(name), 2 Member(kids[0],
+// name, flag=optional), 3 Index(kids[0], kids[1], flag),
+// 4 Call(kids = callee, args...), 5 Unary(op, kids[0]),
+// 6 Binary(op, kids[0], kids[1]), 7 Ternary(kids[0..2]),
+// 8 Object(keys, kids), 9 Array(kids), 10 Template(keys =
+// literals, kids = expr index or -1 per part),
+// 20 Decl(name, kids[0]), 21 Assign(name, op, kids[0]),
+// 22 Return(kids empty or [expr]), 23 If(kids = cond,
+// yes..., no...; aux = yes count), 24 Expr_stmt(kids[0]),
+// 25 Block(kids = stmts).
+
+struct JsNode {
+    kind: i64,
+    op: Str,
+    name: Str,
+    kids: Vec<i64>,
+    keys: Vec<Str>,
+    flag: bool,
+    aux: i64,
+    // Lit payload (kind 0; the parser only builds scalar
+    // literals): lit_kind 0 Null, 1 Bool (lit_int 0/1),
+    // 2 Int (lit_int), 3 Float (lit_bits), 4 Text (lit_text).
+    lit_kind: i64,
+    lit_int: i64,
+    lit_bits: u64,
+    lit_text: Str,
+}
+struct JsParserState {
+    toks: Vec<JsTok>,
+    i: i64,
+    nodes: Vec<JsNode>,
+    stmts: Vec<i64>,
+    failed: bool,
+    error: Str,
+    raised: Str,
+}
+
+fn jsp_fail(st: &Vec<JsParserState>, message: Str) {
+    st[0].failed = true;
+    st[0].error = message;
+}
+fn jsp_peek(st: &Vec<JsParserState>) -> JsTok {
+    return st[0].toks[st[0].i];
+}
+fn jsp_advance(st: &Vec<JsParserState>) -> JsTok {
+    let tok: JsTok = st[0].toks[st[0].i];
+    if st[0].i < len(st[0].toks) - 1 {
+        st[0].i = st[0].i + 1;
+    };
+    return tok;
+}
+fn jsp_accept_punct(st: &Vec<JsParserState>, s: string) -> bool {
+    let tok: JsTok = jsp_peek(st);
+    if tok.kind == 3 && js_eq_lit(tok.text, s) {
+        jsp_advance(st);
+        return true;
+    };
+    return false;
+}
+fn jsp_expect_punct(st: &Vec<JsParserState>, s: string) {
+    let want: Str = js_s(s);
+    let tok: JsTok = jsp_advance(st);
+    if tok.kind != 3 || !js_eq(tok.text, want) {
+        jsp_fail(st, js_cat(js_s("expected "), want));
+    };
+}
+fn jsp_node(st: &Vec<JsParserState>, kind: i64, op: Str, name: Str,
+            kids: Vec<i64>, keys: Vec<Str>,
+            flag: bool, aux: i64) -> i64 {
+    st[0].nodes.push(JsNode {
+        kind: kind, op: op, name: name, kids: kids,
+        keys: keys, flag: flag, aux: aux, lit_kind: 0,
+        lit_int: 0, lit_bits: 0, lit_text: js_s(""),
+    });
+    return len(st[0].nodes) - 1;
+}
+fn jsp_lit(st: &Vec<JsParserState>, value: Json) -> i64 {
+    let idx: i64 = jsp_node(st, 0, js_s(""), js_s(""), Vec::new(),
+                            Vec::new(), false, 0);
+    let k: i64 = js_kind(&value);
+    st[0].nodes[idx].lit_kind = k;
+    if k == 1 {
+        if js_as_bool(&value) { st[0].nodes[idx].lit_int = 1; };
+    };
+    if k == 2 { st[0].nodes[idx].lit_int = js_as_int(&value); };
+    if k == 3 { st[0].nodes[idx].lit_bits = js_as_float_bits(&value); };
+    if k == 4 { st[0].nodes[idx].lit_text = js_as_text(&value); };
+    return idx;
+}
+fn js_lit_value(nodes: &Vec<JsNode>, idx: i64) -> Json {
+    let k: i64 = nodes[idx].lit_kind;
+    if k == 1 { return Json::Bool(nodes[idx].lit_int != 0); };
+    if k == 2 { return Json::Int(nodes[idx].lit_int); };
+    if k == 3 { return Json::Float(nodes[idx].lit_bits); };
+    if k == 4 { return Json::Text(nodes[idx].lit_text); };
+    return Json::Null;
+}
+fn jsp_kids1(a: i64) -> Vec<i64> {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(a);
+    return kids;
+}
+fn jsp_kids2(a: i64, b: i64) -> Vec<i64> {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(a);
+    kids.push(b);
+    return kids;
+}
+fn jsp_simple(st: &Vec<JsParserState>, kind: i64, op: Str,
+              name: Str, kids: Vec<i64>) -> i64 {
+    return jsp_node(st, kind, op, name, kids,
+                    Vec::new(), false, 0);
+}
+
+fn jsp_parse_expr(st: &Vec<JsParserState>) -> i64 {
+    return jsp_parse_ternary(st);
+}
+
+fn jsp_parse_ternary(st: &Vec<JsParserState>) -> i64 {
+    let cond: i64 = jsp_parse_binary(st, 0);
+    if st[0].failed { return 0 - 1; };
+    if jsp_accept_punct(st, "?") {
+        let yes: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        jsp_expect_punct(st, ":");
+        if st[0].failed { return 0 - 1; };
+        let no: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        let kids: Vec<i64> = Vec::new();
+        kids.push(cond);
+        kids.push(yes);
+        kids.push(no);
+        return jsp_simple(st, 7, js_s(""), js_s(""), kids);
+    };
+    return cond;
+}
+
+// binary_ops levels: 0 ??, 1 ||, 2 &&, 3 equality,
+// 4 relational, 5 additive, 6 multiplicative.
+fn jsp_bin_level(op: Str) -> i64 {
+    if js_eq_lit(op, "??") { return 0; };
+    if js_eq_lit(op, "||") { return 1; };
+    if js_eq_lit(op, "&&") { return 2; };
+    if js_eq_lit(op, "===") || js_eq_lit(op, "!==")
+        || js_eq_lit(op, "==") || js_eq_lit(op, "!=") { return 3; };
+    if js_eq_lit(op, "<") || js_eq_lit(op, ">")
+        || js_eq_lit(op, "<=") || js_eq_lit(op, ">=") { return 4; };
+    if js_eq_lit(op, "+") || js_eq_lit(op, "-") { return 5; };
+    if js_eq_lit(op, "*") || js_eq_lit(op, "/")
+        || js_eq_lit(op, "%") { return 6; };
+    return 0 - 1;
+}
+
+fn jsp_parse_binary(st: &Vec<JsParserState>, level: i64) -> i64 {
+    if level >= 7 { return jsp_parse_unary(st); };
+    let left: i64 = jsp_parse_binary(st, level + 1);
+    let looping: bool = true;
+    while looping && !st[0].failed {
+        let tok: JsTok = jsp_peek(st);
+        if tok.kind == 3 && jsp_bin_level(tok.text) == level {
+            jsp_advance(st);
+            let right: i64 = jsp_parse_binary(st, level + 1);
+            if st[0].failed { return 0 - 1; };
+            left = jsp_simple(st, 6, tok.text, js_s(""),
+                              jsp_kids2(left, right));
+        } else {
+            looping = false;
+        };
+    }
+    return left;
+}
+
+fn jsp_parse_unary(st: &Vec<JsParserState>) -> i64 {
+    let tok: JsTok = jsp_peek(st);
+    if tok.kind == 3 && (js_eq_lit(tok.text, "!")
+        || js_eq_lit(tok.text, "-") || js_eq_lit(tok.text, "+")) {
+        jsp_advance(st);
+        let inner: i64 = jsp_parse_unary(st);
+        if st[0].failed { return 0 - 1; };
+        return jsp_simple(st, 5, tok.text, js_s(""), jsp_kids1(inner));
+    };
+    if tok.kind == 2 && js_eq_lit(tok.text, "typeof") {
+        jsp_advance(st);
+        let inner: i64 = jsp_parse_unary(st);
+        if st[0].failed { return 0 - 1; };
+        return jsp_simple(st, 5, js_s("typeof"), js_s(""),
+                          jsp_kids1(inner));
+    };
+    return jsp_parse_postfix(st);
+}
+
+fn jsp_parse_postfix(st: &Vec<JsParserState>) -> i64 {
+    let e: i64 = jsp_parse_primary(st);
+    let looping: bool = true;
+    while looping && !st[0].failed {
+        if jsp_accept_punct(st, "?.") {
+            if jsp_accept_punct(st, "[") {
+                let idx: i64 = jsp_parse_expr(st);
+                if st[0].failed { return 0 - 1; };
+                jsp_expect_punct(st, "]");
+                if st[0].failed { return 0 - 1; };
+                e = jsp_node(st, 3, js_s(""), js_s(""),
+                             jsp_kids2(e, idx), Vec::new(), true, 0);
+            } else {
+                let tok: JsTok = jsp_advance(st);
+                if tok.kind == 2 {
+                    e = jsp_node(st, 2, js_s(""), tok.text,
+                                 jsp_kids1(e), Vec::new(), true, 0);
+                } else {
+                    jsp_fail(st, js_s("expected property after ?."));
+                    return 0 - 1;
+                };
+            };
+        } else if jsp_accept_punct(st, ".") {
+            let tok: JsTok = jsp_advance(st);
+            if tok.kind == 2 {
+                e = jsp_node(st, 2, js_s(""), tok.text,
+                             jsp_kids1(e), Vec::new(), false, 0);
+            } else {
+                jsp_fail(st, js_s("expected property after ."));
+                return 0 - 1;
+            };
+        } else if jsp_accept_punct(st, "[") {
+            let idx: i64 = jsp_parse_expr(st);
+            if st[0].failed { return 0 - 1; };
+            jsp_expect_punct(st, "]");
+            if st[0].failed { return 0 - 1; };
+            e = jsp_node(st, 3, js_s(""), js_s(""),
+                         jsp_kids2(e, idx), Vec::new(), false, 0);
+        } else if jsp_accept_punct(st, "(") {
+            let kids: Vec<i64> = Vec::new();
+            kids.push(e);
+            let done: bool = false;
+            while !done && !st[0].failed {
+                if jsp_accept_punct(st, ")") {
+                    done = true;
+                } else {
+                    let arg: i64 = jsp_parse_expr(st);
+                    if st[0].failed { return 0 - 1; };
+                    kids.push(arg);
+                    if jsp_accept_punct(st, ",") {
+                        done = false;
+                    } else {
+                        jsp_expect_punct(st, ")");
+                        if st[0].failed { return 0 - 1; };
+                        done = true;
+                    };
+                };
+            }
+            e = jsp_simple(st, 4, js_s(""), js_s(""), kids);
+        } else {
+            looping = false;
+        };
+    }
+    return e;
+}
+
+// Template substitution source: lexed and parsed as a fresh
+// expression (trailing tokens ignored, as in the original),
+// sharing this parser's node arena.
+fn jsp_parse_template_part(st: &Vec<JsParserState>,
+                           src: Str) -> i64 {
+    let lexed: JsLexResult = js_lex(src);
+    if !lexed.ok {
+        st[0].failed = true;
+        st[0].error = lexed.error;
+        st[0].raised = lexed.raised;
+        return 0 - 1;
+    };
+    let saved_toks: Vec<JsTok> = st[0].toks;
+    let saved_i: i64 = st[0].i;
+    st[0].toks = lexed.toks;
+    st[0].i = 0;
+    let node: i64 = jsp_parse_expr(st);
+    st[0].toks = saved_toks;
+    st[0].i = saved_i;
+    return node;
+}
+
+fn jsp_parse_primary(st: &Vec<JsParserState>) -> i64 {
+    let tok: JsTok = jsp_advance(st);
+    if tok.kind == 0 {
+        return jsp_lit(st, js_num_result(tok.num_bits));
+    };
+    if tok.kind == 1 {
+        return jsp_lit(st, Json::Text(tok.text));
+    };
+    if tok.kind == 4 {
+        let keys: Vec<Str> = Vec::new();
+        let kids: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(tok.parts) && !st[0].failed {
+            keys.push(tok.parts[i].lit);
+            if js_len(tok.parts[i].src) == 0 {
+                kids.push(0 - 1);
+            } else {
+                let node: i64 =
+                    jsp_parse_template_part(st, tok.parts[i].src);
+                if st[0].failed { return 0 - 1; };
+                kids.push(node);
+            };
+            i = i + 1;
+        }
+        return jsp_node(st, 10, js_s(""), js_s(""),
+                        kids, keys, false, 0);
+    };
+    if tok.kind == 2 {
+        if js_eq_lit(tok.text, "true") {
+            return jsp_lit(st, Json::Bool(true));
+        };
+        if js_eq_lit(tok.text, "false") {
+            return jsp_lit(st, Json::Bool(false));
+        };
+        if js_eq_lit(tok.text, "null")
+            || js_eq_lit(tok.text, "undefined") {
+            return jsp_lit(st, Json::Null);
+        };
+        return jsp_simple(st, 1, js_s(""), tok.text, Vec::new());
+    };
+    if tok.kind == 3 && js_eq_lit(tok.text, "(") {
+        let e: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        jsp_expect_punct(st, ")");
+        if st[0].failed { return 0 - 1; };
+        return e;
+    };
+    if tok.kind == 3 && js_eq_lit(tok.text, "[") {
+        let kids: Vec<i64> = Vec::new();
+        let done: bool = false;
+        while !done && !st[0].failed {
+            if jsp_accept_punct(st, "]") {
+                done = true;
+            } else {
+                let item: i64 = jsp_parse_expr(st);
+                if st[0].failed { return 0 - 1; };
+                kids.push(item);
+                if jsp_accept_punct(st, ",") {
+                    done = false;
+                } else {
+                    jsp_expect_punct(st, "]");
+                    if st[0].failed { return 0 - 1; };
+                    done = true;
+                };
+            };
+        }
+        return jsp_simple(st, 9, js_s(""), js_s(""), kids);
+    };
+    if tok.kind == 3 && js_eq_lit(tok.text, "{") {
+        let keys: Vec<Str> = Vec::new();
+        let kids: Vec<i64> = Vec::new();
+        let done: bool = false;
+        while !done && !st[0].failed {
+            if jsp_accept_punct(st, "}") {
+                done = true;
+            } else {
+                let key_tok: JsTok = jsp_advance(st);
+                let key: Str = js_s("");
+                if key_tok.kind == 2 || key_tok.kind == 1 {
+                    key = key_tok.text;
+                } else if key_tok.kind == 0 {
+                    key = fp_string_of_float(key_tok.num_bits);
+                } else {
+                    jsp_fail(st, js_s("expected object key"));
+                    return 0 - 1;
+                };
+                let value: i64 = 0 - 1;
+                if jsp_accept_punct(st, ":") {
+                    value = jsp_parse_expr(st);
+                    if st[0].failed { return 0 - 1; };
+                } else {
+                    value = jsp_simple(st, 1, js_s(""), key,
+                                       Vec::new());
+                };
+                keys.push(key);
+                kids.push(value);
+                if jsp_accept_punct(st, ",") {
+                    done = false;
+                } else {
+                    jsp_expect_punct(st, "}");
+                    if st[0].failed { return 0 - 1; };
+                    done = true;
+                };
+            };
+        }
+        return jsp_node(st, 8, js_s(""), js_s(""),
+                        kids, keys, false, 0);
+    };
+    jsp_fail(st, js_s("unexpected token in expression"));
+    return 0 - 1;
+}
+
+fn jsp_parse_stmts(st: &Vec<JsParserState>, top: bool) -> Vec<i64> {
+    let stmts: Vec<i64> = Vec::new();
+    let done: bool = false;
+    while !done && !st[0].failed {
+        let tok: JsTok = jsp_peek(st);
+        if tok.kind == 5 {
+            if top {
+                done = true;
+            } else {
+                jsp_fail(st, js_s("unterminated block"));
+            };
+        } else if tok.kind == 3 && js_eq_lit(tok.text, "}") {
+            if top {
+                jsp_fail(st, js_s("unexpected }"));
+            } else {
+                done = true;
+            };
+        } else if tok.kind == 3 && js_eq_lit(tok.text, ";") {
+            jsp_advance(st);
+        } else {
+            let stmt: i64 = jsp_parse_stmt(st);
+            if st[0].failed { return stmts; };
+            stmts.push(stmt);
+        };
+    }
+    return stmts;
+}
+
+fn jsp_parse_block_or_stmt(st: &Vec<JsParserState>) -> Vec<i64> {
+    if jsp_accept_punct(st, "{") {
+        let body: Vec<i64> = jsp_parse_stmts(st, false);
+        if st[0].failed { return body; };
+        jsp_expect_punct(st, "}");
+        return body;
+    };
+    let stmts: Vec<i64> = Vec::new();
+    let stmt: i64 = jsp_parse_stmt(st);
+    if !st[0].failed { stmts.push(stmt); };
+    return stmts;
+}
+
+fn jsp_is_assign_op(tok: JsTok) -> bool {
+    return tok.kind == 3
+        && (js_eq_lit(tok.text, "=") || js_eq_lit(tok.text, "+=")
+            || js_eq_lit(tok.text, "-=") || js_eq_lit(tok.text, "*=")
+            || js_eq_lit(tok.text, "/="));
+}
+
+fn jsp_parse_stmt(st: &Vec<JsParserState>) -> i64 {
+    let tok: JsTok = jsp_peek(st);
+    if tok.kind == 2 && (js_eq_lit(tok.text, "const")
+        || js_eq_lit(tok.text, "let") || js_eq_lit(tok.text, "var")) {
+        jsp_advance(st);
+        let name_tok: JsTok = jsp_advance(st);
+        if name_tok.kind != 2 {
+            jsp_fail(st, js_s("expected variable name"));
+            return 0 - 1;
+        };
+        jsp_expect_punct(st, "=");
+        if st[0].failed { return 0 - 1; };
+        let value: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        jsp_accept_punct(st, ";");
+        return jsp_simple(st, 20, js_s(""), name_tok.text,
+                          jsp_kids1(value));
+    };
+    if tok.kind == 2 && js_eq_lit(tok.text, "return") {
+        jsp_advance(st);
+        let next: JsTok = jsp_peek(st);
+        if next.kind == 5
+            || (next.kind == 3 && (js_eq_lit(next.text, ";")
+                                   || js_eq_lit(next.text, "}"))) {
+            jsp_accept_punct(st, ";");
+            return jsp_simple(st, 22, js_s(""), js_s(""), Vec::new());
+        };
+        let value: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        jsp_accept_punct(st, ";");
+        return jsp_simple(st, 22, js_s(""), js_s(""), jsp_kids1(value));
+    };
+    if tok.kind == 2 && js_eq_lit(tok.text, "if") {
+        jsp_advance(st);
+        jsp_expect_punct(st, "(");
+        if st[0].failed { return 0 - 1; };
+        let cond: i64 = jsp_parse_expr(st);
+        if st[0].failed { return 0 - 1; };
+        jsp_expect_punct(st, ")");
+        if st[0].failed { return 0 - 1; };
+        let yes: Vec<i64> = jsp_parse_block_or_stmt(st);
+        if st[0].failed { return 0 - 1; };
+        let no: Vec<i64> = Vec::new();
+        let next: JsTok = jsp_peek(st);
+        if next.kind == 2 && js_eq_lit(next.text, "else") {
+            jsp_advance(st);
+            no = jsp_parse_block_or_stmt(st);
+            if st[0].failed { return 0 - 1; };
+        };
+        let kids: Vec<i64> = Vec::new();
+        kids.push(cond);
+        let i: i64 = 0;
+        while i < len(yes) { kids.push(yes[i]); i = i + 1; }
+        i = 0;
+        while i < len(no) { kids.push(no[i]); i = i + 1; }
+        return jsp_node(st, 23, js_s(""), js_s(""),
+                        kids, Vec::new(), false, len(yes));
+    };
+    if tok.kind == 3 && js_eq_lit(tok.text, "{") {
+        let body: Vec<i64> = jsp_parse_block_or_stmt(st);
+        if st[0].failed { return 0 - 1; };
+        return jsp_simple(st, 25, js_s(""), js_s(""), body);
+    };
+    if tok.kind == 2 {
+        let at: i64 = st[0].i + 1;
+        if at > len(st[0].toks) - 1 { at = len(st[0].toks) - 1; };
+        if jsp_is_assign_op(st[0].toks[at]) {
+            jsp_advance(st);
+            let op_tok: JsTok = jsp_advance(st);
+            let value: i64 = jsp_parse_expr(st);
+            if st[0].failed { return 0 - 1; };
+            jsp_accept_punct(st, ";");
+            return jsp_simple(st, 21, op_tok.text, tok.text,
+                              jsp_kids1(value));
+        };
+    };
+    let e: i64 = jsp_parse_expr(st);
+    if st[0].failed { return 0 - 1; };
+    jsp_accept_punct(st, ";");
+    return jsp_simple(st, 24, js_s(""), js_s(""), jsp_kids1(e));
+}
+
+// lex + parse_stmts ~top:true, filling the caller's parser
+// holder (st[0].nodes / st[0].stmts / failed / error /
+// raised). The holder form avoids returning the node arena
+// by value.
+fn js_parse_program_into(st: &Vec<JsParserState>, code: Str) {
+    let lexed: JsLexResult = js_lex(code);
+    if !lexed.ok {
+        st[0].failed = true;
+        st[0].error = lexed.error;
+        st[0].raised = lexed.raised;
+        return;
+    };
+    st[0].toks = lexed.toks;
+    st[0].i = 0;
+    st[0].stmts = jsp_parse_stmts(st, true);
+}
+
+// ---------- evaluator ----------
+
+struct JsBinding {
+    name: Str,
+    value: Json,
+}
+struct JsEval {
+    ok: bool,
+    value: Json,
+    error: Str,
+}
+struct JsExec {
+    // kind: 0 completed, 1 return, 2 error
+    kind: i64,
+    value: Json,
+    error: Str,
+}
+struct JsResult {
+    ok: bool,
+    value: Json,
+    error: Str,
+    raised: Str,
+}
+
+fn js_eval_ok(value: Json) -> JsEval {
+    return JsEval { ok: true, value: value, error: js_s("") };
+}
+fn js_eval_err(message: Str) -> JsEval {
+    return JsEval { ok: false, value: Json::Null, error: message };
+}
+
+fn js_env_lookup(env: &Vec<JsBinding>, name: Str) -> JsOptValue {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(env) {
+        if found < 0 && js_eq(env[i].name, name) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        return JsOptValue { has: true, value: env[found].value };
+    };
+    return JsOptValue { has: false, value: Json::Null };
+}
+fn js_env_replace(env: &Vec<JsBinding>, name: Str, value: Json) {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(env) {
+        if found < 0 && js_eq(env[i].name, name) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        env[found].value = value;
+    } else {
+        env.push(JsBinding { name: name, value: value });
+    };
+}
+
+// The non-short-circuit binary operators over evaluated
+// operands (also the compound-assignment core).
+fn js_binary_arith(op: Str, va: &Json, vb: &Json) -> JsEval {
+    if js_eq_lit(op, "+") {
+        if js_kind(va) == 4 || js_kind(vb) == 4 {
+            return js_eval_ok(Json::Text(
+                js_cat(js_to_string(va), js_to_string(vb))));
+        };
+        return js_eval_ok(js_num_result(js_arith(
+            43, js_to_number_bits(va), js_to_number_bits(vb))));
+    };
+    if js_eq_lit(op, "-") {
+        return js_eval_ok(js_num_result(js_arith(
+            45, js_to_number_bits(va), js_to_number_bits(vb))));
+    };
+    if js_eq_lit(op, "*") {
+        return js_eval_ok(js_num_result(js_arith(
+            42, js_to_number_bits(va), js_to_number_bits(vb))));
+    };
+    if js_eq_lit(op, "/") {
+        return js_eval_ok(js_num_result(js_arith(
+            47, js_to_number_bits(va), js_to_number_bits(vb))));
+    };
+    return js_eval_ok(js_num_result(js_rem_bits(
+        js_to_number_bits(va), js_to_number_bits(vb))));
+}
+
+fn js_binary_compare(op: Str, va: &Json, vb: &Json) -> JsEval {
+    if js_eq_lit(op, "===") || js_eq_lit(op, "==") {
+        return js_eval_ok(Json::Bool(js_value_eq(va, vb)));
+    };
+    if js_eq_lit(op, "!==") || js_eq_lit(op, "!=") {
+        return js_eval_ok(Json::Bool(!js_value_eq(va, vb)));
+    };
+    let fa: f64 = f64_from_bits(js_to_number_bits(va));
+    let fb: f64 = f64_from_bits(js_to_number_bits(vb));
+    if js_eq_lit(op, "<") { return js_eval_ok(Json::Bool(fa < fb)); };
+    if js_eq_lit(op, ">") { return js_eval_ok(Json::Bool(fa > fb)); };
+    if js_eq_lit(op, "<=") { return js_eval_ok(Json::Bool(fa <= fb)); };
+    if js_eq_lit(op, ">=") { return js_eval_ok(Json::Bool(fa >= fb)); };
+    return js_eval_err(js_cat(js_s("unsupported operator "), op));
+}
+
+fn js_binary_values(op: Str, va: &Json, vb: &Json) -> JsEval {
+    if js_eq_lit(op, "+") || js_eq_lit(op, "-")
+        || js_eq_lit(op, "*") || js_eq_lit(op, "/")
+        || js_eq_lit(op, "%") {
+        return js_binary_arith(op, va, vb);
+    };
+    return js_binary_compare(op, va, vb);
+}
+
+fn js_eval_member(base: &Json, name: Str, optional: bool) -> JsEval {
+    let k: i64 = js_kind(base);
+    if k == 0 {
+        if optional { return js_eval_ok(Json::Null); };
+        return js_eval_err(js_cat3(
+            js_s("TypeError: cannot read properties of null (reading '"),
+            name, js_s("')")));
+    };
+    if k == 6 {
+        let fields: Vec<JsonField> = js_as_obj(base);
+        let found: JsOptValue = js_assoc(&fields, name);
+        return js_eval_ok(found.value);
+    };
+    if k == 5 && js_eq_lit(name, "length") {
+        return js_eval_ok(Json::Int(len(js_as_arr(base))));
+    };
+    if k == 4 && js_eq_lit(name, "length") {
+        return js_eval_ok(Json::Int(js_len(js_as_text(base))));
+    };
+    return js_eval_ok(Json::Null);
+}
+
+fn js_eval_index(base: &Json, key: &Json, optional: bool) -> JsEval {
+    let k: i64 = js_kind(base);
+    if k == 0 {
+        if optional { return js_eval_ok(Json::Null); };
+        return js_eval_err(
+            js_s("TypeError: cannot read properties of null"));
+    };
+    if k == 6 && js_kind(key) == 4 {
+        let fields: Vec<JsonField> = js_as_obj(base);
+        let found: JsOptValue = js_assoc(&fields, js_as_text(key));
+        return js_eval_ok(found.value);
+    };
+    if k == 5 {
+        let items: Vec<Json> = js_as_arr(base);
+        let i: i64 = fe_int_of_float(js_to_number_bits(key));
+        if i >= 0 && i < len(items) {
+            return js_eval_ok(items[i]);
+        };
+        return js_eval_ok(Json::Null);
+    };
+    if k == 4 {
+        let s: Str = js_as_text(base);
+        let i: i64 = fe_int_of_float(js_to_number_bits(key));
+        if i >= 0 && i < js_len(s) {
+            return js_eval_ok(Json::Text(js_sub(s, i, 1)));
+        };
+        return js_eval_ok(Json::Null);
+    };
+    return js_eval_ok(Json::Null);
+}
+
+fn js_typeof(v: &Json) -> Str {
+    let k: i64 = js_kind(v);
+    if k == 1 { return js_s("boolean"); };
+    if k == 2 || k == 3 { return js_s("number"); };
+    if k == 4 { return js_s("string"); };
+    return js_s("object");
+}
+
+fn js_eval_var(env: &Vec<JsBinding>, name: Str) -> JsEval {
+    let found: JsOptValue = js_env_lookup(env, name);
+    if found.has { return js_eval_ok(found.value); };
+    return js_eval_err(js_cat3(js_s("ReferenceError: "), name,
+                               js_s(" is not defined")));
+}
+
+fn js_eval_unary(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                 idx: i64) -> JsEval {
+    let inner: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !inner.ok { return inner; };
+    let op: Str = nodes[idx].op;
+    if js_eq_lit(op, "!") {
+        return js_eval_ok(Json::Bool(!js_truthy(&inner.value)));
+    };
+    if js_eq_lit(op, "-") {
+        let bits: u64 = js_to_number_bits(&inner.value);
+        return js_eval_ok(js_num_result(bits ^ js_sign_bit()));
+    };
+    if js_eq_lit(op, "+") {
+        return js_eval_ok(
+            js_num_result(js_to_number_bits(&inner.value)));
+    };
+    if js_eq_lit(op, "typeof") {
+        return js_eval_ok(Json::Text(js_typeof(&inner.value)));
+    };
+    return js_eval_err(js_cat(js_s("unsupported unary "), op));
+}
+
+fn js_eval_short_circuit(env: &Vec<JsBinding>,
+                         nodes: &Vec<JsNode>, idx: i64,
+                         op: Str) -> JsEval {
+    let left: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !left.ok { return left; };
+    if js_eq_lit(op, "??") {
+        if js_kind(&left.value) == 0 {
+            return js_eval(env, nodes, nodes[idx].kids[1]);
+        };
+        return left;
+    };
+    if js_eq_lit(op, "||") {
+        if js_truthy(&left.value) { return left; };
+        return js_eval(env, nodes, nodes[idx].kids[1]);
+    };
+    if js_truthy(&left.value) {
+        return js_eval(env, nodes, nodes[idx].kids[1]);
+    };
+    return left;
+}
+
+fn js_eval_binary(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                  idx: i64) -> JsEval {
+    let op: Str = nodes[idx].op;
+    if js_eq_lit(op, "??") || js_eq_lit(op, "||")
+        || js_eq_lit(op, "&&") {
+        return js_eval_short_circuit(env, nodes, idx, op);
+    };
+    let va: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !va.ok { return va; };
+    let vb: JsEval = js_eval(env, nodes, nodes[idx].kids[1]);
+    if !vb.ok { return vb; };
+    return js_binary_values(op, &va.value, &vb.value);
+}
+
+fn js_eval_object(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                  idx: i64) -> JsEval {
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(nodes[idx].kids) {
+        let value: JsEval = js_eval(env, nodes, nodes[idx].kids[i]);
+        if !value.ok { return value; };
+        fields.push(JsonField {
+            key: nodes[idx].keys[i], value: value.value,
+        });
+        i = i + 1;
+    }
+    return js_eval_ok(Json::Obj(fields));
+}
+
+fn js_eval_array(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                 idx: i64) -> JsEval {
+    let items: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(nodes[idx].kids) {
+        let value: JsEval = js_eval(env, nodes, nodes[idx].kids[i]);
+        if !value.ok { return value; };
+        items.push(value.value);
+        i = i + 1;
+    }
+    return js_eval_ok(Json::Arr(items));
+}
+
+fn js_eval_template(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                    idx: i64) -> JsEval {
+    let out: Str = js_s("");
+    let i: i64 = 0;
+    while i < len(nodes[idx].keys) {
+        out = js_cat(out, nodes[idx].keys[i]);
+        if nodes[idx].kids[i] >= 0 {
+            let value: JsEval =
+                js_eval(env, nodes, nodes[idx].kids[i]);
+            if !value.ok { return value; };
+            out = js_cat(out, js_to_string(&value.value));
+        };
+        i = i + 1;
+    }
+    return js_eval_ok(Json::Text(out));
+}
+
+fn js_eval_call_args(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                     idx: i64) -> JsEval {
+    let argv: Vec<Json> = Vec::new();
+    let i: i64 = 1;
+    while i < len(nodes[idx].kids) {
+        let value: JsEval = js_eval(env, nodes, nodes[idx].kids[i]);
+        if !value.ok { return value; };
+        argv.push(value.value);
+        i = i + 1;
+    }
+    return js_eval_call(nodes, nodes[idx].kids[0], &argv);
+}
+
+fn js_eval_ternary(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                   idx: i64) -> JsEval {
+    let cond: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !cond.ok { return cond; };
+    if js_truthy(&cond.value) {
+        return js_eval(env, nodes, nodes[idx].kids[1]);
+    };
+    return js_eval(env, nodes, nodes[idx].kids[2]);
+}
+
+fn js_eval_access(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                  idx: i64) -> JsEval {
+    let base: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !base.ok { return base; };
+    if nodes[idx].kind == 2 {
+        return js_eval_member(&base.value, nodes[idx].name,
+                              nodes[idx].flag);
+    };
+    let key: JsEval = js_eval(env, nodes, nodes[idx].kids[1]);
+    if !key.ok { return key; };
+    return js_eval_index(&base.value, &key.value, nodes[idx].flag);
+}
+
+fn js_eval_a(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+             idx: i64) -> JsEval {
+    let kind: i64 = nodes[idx].kind;
+    if kind == 0 { return js_eval_ok(js_lit_value(nodes, idx)); };
+    if kind == 1 { return js_eval_var(env, nodes[idx].name); };
+    if kind == 2 || kind == 3 {
+        return js_eval_access(env, nodes, idx);
+    };
+    if kind == 4 { return js_eval_call_args(env, nodes, idx); };
+    return js_eval_unary(env, nodes, idx);
+}
+
+fn js_eval_b(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+             idx: i64) -> JsEval {
+    let kind: i64 = nodes[idx].kind;
+    if kind == 6 { return js_eval_binary(env, nodes, idx); };
+    if kind == 7 { return js_eval_ternary(env, nodes, idx); };
+    if kind == 8 { return js_eval_object(env, nodes, idx); };
+    if kind == 9 { return js_eval_array(env, nodes, idx); };
+    if kind == 10 { return js_eval_template(env, nodes, idx); };
+    return js_eval_err(js_s("unsupported operator "));
+}
+
+fn js_eval(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+           idx: i64) -> JsEval {
+    if nodes[idx].kind <= 5 { return js_eval_a(env, nodes, idx); };
+    return js_eval_b(env, nodes, idx);
+}
+
+fn js_arg_num_bits(argv: &Vec<Json>, i: i64) -> u64 {
+    if i < len(argv) { return js_to_number_bits(&argv[i]); };
+    return js_nan_bits();
+}
+
+fn js_call_json(name: Str, argv: &Vec<Json>) -> JsEval {
+    if js_eq_lit(name, "stringify") {
+        if len(argv) == 0 {
+            return js_eval_ok(Json::Text(js_s("undefined")));
+        };
+        let json: JsonT = js_json_of_value(&argv[0]);
+        return js_eval_ok(Json::Text(jsonm_to_string(&json)));
+    };
+    if js_eq_lit(name, "parse") {
+        if len(argv) > 0 && js_kind(&argv[0]) == 4 {
+            let parsed: JsJsonResult =
+                js_json_parse(js_as_text(&argv[0]));
+            if parsed.ok {
+                return js_eval_ok(js_value_of_json(&parsed.value));
+            };
+            return js_eval_err(js_cat(
+                js_s("JSON.parse: "), parsed.error));
+        };
+        return js_eval_err(js_s("JSON.parse expects a string"));
+    };
+    return js_eval_err(js_s(
+        "function calls are not supported in automation code (only Math/JSON/String/Number/Boolean)"));
+}
+
+fn js_call_member(nodes: &Vec<JsNode>, callee_idx: i64,
+                  argv: &Vec<Json>) -> JsEval {
+    let base_idx: i64 = nodes[callee_idx].kids[0];
+    if nodes[base_idx].kind == 1
+        && js_eq_lit(nodes[base_idx].name, "Math") {
+        return js_call_math(nodes[callee_idx].name, argv);
+    };
+    if nodes[base_idx].kind == 1
+        && js_eq_lit(nodes[base_idx].name, "JSON") {
+        return js_call_json(nodes[callee_idx].name, argv);
+    };
+    return js_eval_err(js_s(
+        "function calls are not supported in automation code (only Math/JSON/String/Number/Boolean)"));
+}
+
+fn js_call_var(name: Str, argv: &Vec<Json>) -> JsEval {
+    if js_eq_lit(name, "String") {
+        if len(argv) == 0 {
+            return js_eval_ok(Json::Text(js_s("")));
+        };
+        return js_eval_ok(Json::Text(js_to_string(&argv[0])));
+    };
+    if js_eq_lit(name, "Number") {
+        return js_eval_ok(js_num_result(js_arg_num_bits(argv, 0)));
+    };
+    if js_eq_lit(name, "Boolean") {
+        if len(argv) == 0 {
+            return js_eval_ok(Json::Bool(false));
+        };
+        return js_eval_ok(Json::Bool(js_truthy(&argv[0])));
+    };
+    return js_eval_err(js_s(
+        "function calls are not supported in automation code (only Math/JSON/String/Number/Boolean)"));
+}
+
+fn js_eval_call(nodes: &Vec<JsNode>, callee_idx: i64,
+                argv: &Vec<Json>) -> JsEval {
+    if nodes[callee_idx].kind == 2 {
+        return js_call_member(nodes, callee_idx, argv);
+    };
+    if nodes[callee_idx].kind == 1 {
+        return js_call_var(nodes[callee_idx].name, argv);
+    };
+    return js_eval_err(js_s(
+        "function calls are not supported in automation code (only Math/JSON/String/Number/Boolean)"));
+}
+
+fn js_call_math(name: Str, argv: &Vec<Json>) -> JsEval {
+    if js_eq_lit(name, "max") {
+        let acc: u64 = js_inf_bits(true);
+        let i: i64 = 0;
+        while i < len(argv) {
+            acc = js_max_bits(acc, js_to_number_bits(&argv[i]));
+            i = i + 1;
+        }
+        return js_eval_ok(js_num_result(acc));
+    };
+    if js_eq_lit(name, "min") {
+        let acc: u64 = js_inf_bits(false);
+        let i: i64 = 0;
+        while i < len(argv) {
+            acc = js_min_bits(acc, js_to_number_bits(&argv[i]));
+            i = i + 1;
+        }
+        return js_eval_ok(js_num_result(acc));
+    };
+    if js_eq_lit(name, "floor") {
+        return js_eval_ok(js_num_result(
+            js_floor_ceil_round(0, js_arg_num_bits(argv, 0))));
+    };
+    if js_eq_lit(name, "ceil") {
+        return js_eval_ok(js_num_result(
+            js_floor_ceil_round(1, js_arg_num_bits(argv, 0))));
+    };
+    if js_eq_lit(name, "round") {
+        return js_eval_ok(js_num_result(
+            js_floor_ceil_round(2, js_arg_num_bits(argv, 0))));
+    };
+    if js_eq_lit(name, "abs") {
+        let bits: u64 = js_arg_num_bits(argv, 0);
+        return js_eval_ok(js_num_result(bits & js_mag_mask()));
+    };
+    return js_eval_err(js_cat3(js_s("Math."), name,
+        js_s(" is not supported in automation code")));
+}
+
+fn js_exec(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+           stmts: &Vec<i64>) -> JsExec {
+    let i: i64 = 0;
+    while i < len(stmts) {
+        let outcome: JsExec = js_exec_stmt(env, nodes, stmts[i]);
+        if outcome.kind != 0 { return outcome; };
+        i = i + 1;
+    }
+    return JsExec { kind: 0, value: Json::Null, error: js_s("") };
+}
+
+fn js_exec_range(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                 kids: &Vec<i64>, from: i64, count: i64) -> JsExec {
+    let i: i64 = 0;
+    while i < count {
+        let outcome: JsExec =
+            js_exec_stmt(env, nodes, kids[from + i]);
+        if outcome.kind != 0 { return outcome; };
+        i = i + 1;
+    }
+    return JsExec { kind: 0, value: Json::Null, error: js_s("") };
+}
+
+fn js_exec_done() -> JsExec {
+    return JsExec { kind: 0, value: Json::Null, error: js_s("") };
+}
+fn js_exec_fail(error: Str) -> JsExec {
+    return JsExec { kind: 2, value: Json::Null, error: error };
+}
+
+fn js_exec_decl(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                idx: i64) -> JsExec {
+    let value: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !value.ok { return js_exec_fail(value.error); };
+    js_env_replace(env, nodes[idx].name, value.value);
+    return js_exec_done();
+}
+
+fn js_exec_assign(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                  idx: i64) -> JsExec {
+    let value: JsEval = js_eval_ok(Json::Null);
+    if js_eq_lit(nodes[idx].op, "=") {
+        value = js_eval(env, nodes, nodes[idx].kids[0]);
+    } else {
+        let current: JsOptValue =
+            js_env_lookup(env, nodes[idx].name);
+        let rhs: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+        if !rhs.ok { value = rhs; }
+        else {
+            value = js_binary_values(
+                js_sub(nodes[idx].op, 0, 1), &current.value,
+                &rhs.value);
+        };
+    };
+    if !value.ok { return js_exec_fail(value.error); };
+    js_env_replace(env, nodes[idx].name, value.value);
+    return js_exec_done();
+}
+
+fn js_exec_return(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                  idx: i64) -> JsExec {
+    if len(nodes[idx].kids) == 0 {
+        return JsExec {
+            kind: 1, value: Json::Null, error: js_s(""),
+        };
+    };
+    let value: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !value.ok { return js_exec_fail(value.error); };
+    return JsExec { kind: 1, value: value.value, error: js_s("") };
+}
+
+fn js_exec_if(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+              idx: i64) -> JsExec {
+    let cond: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+    if !cond.ok { return js_exec_fail(cond.error); };
+    if js_truthy(&cond.value) {
+        return js_exec_range(env, nodes, &nodes[idx].kids, 1,
+                             nodes[idx].aux);
+    };
+    return js_exec_range(env, nodes, &nodes[idx].kids,
+                         1 + nodes[idx].aux,
+                         len(nodes[idx].kids) - 1 - nodes[idx].aux);
+}
+
+fn js_exec_stmt(env: &Vec<JsBinding>, nodes: &Vec<JsNode>,
+                idx: i64) -> JsExec {
+    let kind: i64 = nodes[idx].kind;
+    if kind == 20 { return js_exec_decl(env, nodes, idx); };
+    if kind == 21 { return js_exec_assign(env, nodes, idx); };
+    if kind == 22 { return js_exec_return(env, nodes, idx); };
+    if kind == 23 { return js_exec_if(env, nodes, idx); };
+    if kind == 24 {
+        let value: JsEval = js_eval(env, nodes, nodes[idx].kids[0]);
+        if !value.ok { return js_exec_fail(value.error); };
+        return js_exec_done();
+    };
+    if kind == 25 {
+        return js_exec(env, nodes, &nodes[idx].kids);
+    };
+    return js_exec_done();
+}
+
+// eval_program: [input] is bound as the [input] variable,
+// matching the automation code contract.
+fn js_eval_program(input: Json, code: Str) -> JsResult {
+    let st: Vec<JsParserState> = Vec::new();
+    st.push(JsParserState {
+        toks: Vec::new(), i: 0, nodes: Vec::new(),
+        stmts: Vec::new(), failed: false, error: js_s(""),
+        raised: js_s(""),
+    });
+    js_parse_program_into(&st, code);
+    return js_eval_parsed(&st, input);
+}
+
+fn js_result_of_exec(outcome: JsExec) -> JsResult {
+    if outcome.kind == 2 {
+        return JsResult {
+            ok: false, value: Json::Null, error: outcome.error,
+            raised: js_s(""),
+        };
+    };
+    if outcome.kind == 1 {
+        return JsResult {
+            ok: true, value: outcome.value, error: js_s(""),
+            raised: js_s(""),
+        };
+    };
+    return JsResult {
+        ok: true, value: Json::Null, error: js_s(""), raised: js_s(""),
+    };
+}
+
+fn js_eval_parsed(st: &Vec<JsParserState>, input: Json) -> JsResult {
+    if st[0].failed {
+        return JsResult {
+            ok: false, value: Json::Null, error: st[0].error,
+            raised: st[0].raised,
+        };
+    };
+    let env: Vec<JsBinding> = Vec::new();
+    env.push(JsBinding { name: js_s("input"), value: input });
+    let outcome: JsExec =
+        js_exec(&env, &st[0].nodes, &st[0].stmts);
+    return js_result_of_exec(outcome);
+}
