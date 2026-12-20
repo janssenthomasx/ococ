@@ -87,4 +87,5 @@ members = [
     "ai_request_transport",
     "ai_tool_stream",
     "tui_keybind",
+    "shell_registry",
 ]

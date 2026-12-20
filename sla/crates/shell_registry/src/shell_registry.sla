@@ -1,0 +1,1272 @@
+// shell_registry.sla — SLA port of lib/shell_registry.ml
+// (444 lines): location-scoped shell command registry.
+//
+// Host boundary model (G10): process spawn/wait/kill, the wall
+// clock, output-file reads, directory listing and the on_event
+// callback live at the caller boundary. This crate ports the
+// registry state machine exactly: create/list/get/stop/
+// set_timeout/release/remove/output/cleanup decisions, the
+// exited-cap eviction (25), timeout/stop escalation (SIGTERM,
+// SIGKILL after 3s), ECHILD handling, event payloads, output
+// paging, and the 7-day retention decision. Time is injected
+// as now_ms (deadlines/kill times are millisecond instants;
+// the original compares float seconds, equivalent at the
+// scenario margins). waitpid results are injected per run id.
+// SrInfo.metadata and SrEvent.payload carry rendered JSON text
+// (jsonm_to_string of the original Json.t values) so the
+// by-value registry state contains no JsonT aggregates.
+// Kills and file removals are recorded as SrAction values in
+// order; events are recorded in the registry in order.
+// create takes the caller-resolved shell (Shell_select face),
+// the caller-generated id (Message.Identifier face), the spawn
+// outcome (pid or OS error message), and the start timestamp.
+
+@import "../../json/src/json.sla"
+
+fn sr_lit(s: string) -> Str { return str_from_string(s); }
+
+enum SrOptStr {
+    SrNone,
+    SrSome(Str),
+}
+
+enum SrOptI64 {
+    SrNoI64,
+    SrSomeI64(i64),
+}
+
+struct SrInfo {
+    id: Str,
+    status: Str,
+    command: Str,
+    cwd: Str,
+    shell: Str,
+    file: Str,
+    pid: SrOptI64,
+    exit: SrOptI64,
+    signal: SrOptStr,
+    killed: SrOptStr,
+    metadata: Str,
+    started: i64,
+    completed: SrOptI64,
+}
+
+enum SrOptInfo {
+    SrNoInfo,
+    SrSomeInfo(SrInfo),
+}
+
+struct SrRun {
+    info: SrInfo,
+    pid: i64,
+    stop_reason: SrOptStr,
+    deadline_ms: SrOptI64,
+    kill_at_ms: SrOptI64,
+    retain: i64,
+}
+
+struct SrEvent {
+    name: Str,
+    payload: Str,
+}
+
+enum SrAction {
+    SrKillGroup(i64, i64),
+    SrKillPid(i64, i64),
+    SrRemoveFile(Str),
+}
+
+struct SrRegistry {
+    runs: Vec<SrRun>,
+    exit_order: Vec<Str>,
+    output_dir: Str,
+    directory: Str,
+    events: Vec<SrEvent>,
+    actions: Vec<SrAction>,
+}
+
+enum SrWait {
+    SrWaitRunning,
+    SrWaitExited(i64),
+    SrWaitSignaled(i64),
+    SrWaitStopped,
+    SrWaitEchild,
+    SrWaitError,
+}
+
+struct SrWaitEntry {
+    id: Str,
+    wait: SrWait,
+}
+
+struct SrListResult {
+    reg: SrRegistry,
+    infos: Vec<SrInfo>,
+}
+
+struct SrGetResult {
+    reg: SrRegistry,
+    info: SrOptInfo,
+}
+
+struct SrBoolResult {
+    reg: SrRegistry,
+    value: i64,
+}
+
+struct SrOutputResult {
+    reg: SrRegistry,
+    json: SrOptStr,
+}
+
+struct SrCreateInput {
+    command: Str,
+    cwd: SrOptStr,
+    timeout_ms: SrOptI64,
+    metadata: JsonT,
+}
+
+enum SrSpawn {
+    SrSpawnOk(i64),
+    SrSpawnError(Str),
+}
+
+struct SrCreateResult {
+    reg: SrRegistry,
+    ok: i64,
+    info: SrOptInfo,
+    error: Str,
+}
+
+struct SrEntry {
+    name: Str,
+    mtime_ms: SrOptI64,
+}
+
+struct SrCleanupResult {
+    reg: SrRegistry,
+    removed: Vec<Str>,
+}
+
+fn sr_exited_limit() -> i64 { return 25; }
+fn sr_stop_grace_ms() -> i64 { return 3000; }
+fn sr_retention_ms() -> i64 { return 604800000; }
+fn sr_sigterm() -> i64 { return 15; }
+fn sr_sigkill() -> i64 { return 9; }
+
+fn sr_i64_str(n: i64) -> Str {
+    if n == 0 { return sr_lit("0"); };
+    let neg: i64 = if n < 0 { 1 } else { 0 };
+    let v: u64 = if n < 0 { (0 - n) as u64 } else { n as u64 };
+    let digits: Vec<u8> = Vec::new();
+    let x: u64 = v;
+    while x > 0 { digits.push((48 + (x % 10)) as u8); x = x / 10; }
+    let out: Vec<u8> = Vec::new();
+    if neg != 0 { out.push(45); };
+    let i: u64 = len(digits);
+    while i > 0 { i = i - 1; out.push(digits[i]); }
+    return str_from_vec(out);
+}
+
+fn sr_concat(dir: Str, file: Str) -> Str {
+    if dir.len == 0 { return file; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, file); };
+    return str_cat(str_cat(dir, sr_lit("/")), file);
+}
+
+fn sr_is_relative(path: Str) -> i64 {
+    if path.len == 0 { return 1; };
+    if str_byte(path, 0) == 47 { return 0; };
+    return 1;
+}
+
+fn sr_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn sr_clone_json_arr(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: u64 = 0;
+    while i < len(items) { out.push(sr_clone_json(&items[i])); i = i + 1; }
+    return out;
+}
+
+fn sr_clone_json_obj(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: u64 = 0;
+    while i < len(fields) {
+        let f: JsonTField = fields[i];
+        out.push(JsonTField { key: f.key, value: sr_clone_json(&f.value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sr_clone_json_arr_value(items: &Vec<JsonT>) -> JsonT {
+    return JsonT::JArray(sr_clone_json_arr(items));
+}
+
+fn sr_clone_json_obj_value(fields: &Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(sr_clone_json_obj(fields));
+}
+
+fn sr_clone_json(j: &JsonT) -> JsonT {
+    match j {
+        JsonT::JArray(items) => { return sr_clone_json_arr_value(&items); },
+        JsonT::JObject(fields) => { return sr_clone_json_obj_value(&fields); },
+        JsonT::JBool(b) => { return JsonT::JBool(b); },
+        JsonT::JNumber(n) => { return JsonT::JNumber(n); },
+        JsonT::JString(t) => { return JsonT::JString(t); },
+        JsonT::JNull => { return JsonT::JNull; },
+    }
+    return JsonT::JNull;
+}
+
+
+fn sr_clone_info(info: &SrInfo) -> SrInfo {
+    return SrInfo {
+        id: info.id,
+        status: info.status,
+        command: info.command,
+        cwd: info.cwd,
+        shell: info.shell,
+        file: info.file,
+        pid: info.pid,
+        exit: info.exit,
+        signal: info.signal,
+        killed: info.killed,
+        metadata: info.metadata,
+        started: info.started,
+        completed: info.completed,
+    };
+}
+
+fn sr_parse_or_null(text: Str) -> JsonT {
+    match jsonm_parse(text) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; },
+    }
+    return JsonT::JNull;
+}
+
+fn sr_ij_str(fields: Vec<JsonTField>, info: &SrInfo, which: i64) -> Vec<JsonTField> {
+    let key: Str = sr_lit("file");
+    let val: Str = info.file;
+    if which == 0 { key = sr_lit("id"); val = info.id; };
+    if which == 1 { key = sr_lit("status"); val = info.status; };
+    if which == 2 { key = sr_lit("command"); val = info.command; };
+    if which == 3 { key = sr_lit("cwd"); val = info.cwd; };
+    if which == 4 { key = sr_lit("shell"); val = info.shell; };
+    fields.push(sr_field(key, JsonT::JString(val)));
+    return fields;
+}
+
+
+
+
+fn sr_ij_a(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_str(fields, info, 0);
+    fields = sr_ij_str(fields, info, 1);
+    return fields;
+}
+
+
+
+
+
+
+
+fn sr_ij_b(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_str(fields, info, 2);
+    fields = sr_ij_str(fields, info, 3);
+    return fields;
+}
+
+
+
+
+
+
+
+fn sr_ij_c(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_str(fields, info, 4);
+    fields = sr_ij_str(fields, info, 5);
+    return fields;
+}
+
+
+
+fn sr_ij_opt_i64(fields: Vec<JsonTField>, key: Str, v: &SrOptI64) -> Vec<JsonTField> {
+    match v {
+        SrOptI64::SrSomeI64(n) => { fields.push(sr_field(key, JsonT::JNumber(sr_i64_str(n)))); },
+        SrOptI64::SrNoI64 => { },
+    }
+    return fields;
+}
+
+
+
+
+fn sr_ij_d(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_opt_i64(fields, sr_lit("pid"), &info.pid);
+    fields = sr_ij_opt_i64(fields, sr_lit("exit"), &info.exit);
+    return fields;
+}
+
+
+
+fn sr_ij_signal(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    match info.signal {
+        SrOptStr::SrSome(sig) => { fields.push(sr_field(sr_lit("signal"), JsonT::JString(sig))); },
+        SrOptStr::SrNone => { },
+    }
+    return fields;
+}
+
+fn sr_ij_metadata(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields.push(sr_field(sr_lit("metadata"), sr_parse_or_null(info.metadata)));
+    return fields;
+}
+
+fn sr_ij_e(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_signal(fields, info);
+    fields = sr_ij_metadata(fields, info);
+    return fields;
+}
+
+
+fn sr_ij_started(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields.push(sr_field(sr_lit("started"), JsonT::JNumber(sr_i64_str(info.started))));
+    return fields;
+}
+
+
+
+fn sr_ij_time(info: &SrInfo) -> JsonT {
+    let time_fields: Vec<JsonTField> = Vec::new();
+    time_fields = sr_ij_started(time_fields, info);
+    time_fields = sr_ij_opt_i64(time_fields, sr_lit("completed"), &info.completed);
+    return JsonT::JObject(time_fields);
+}
+
+
+fn sr_ij_abc(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_a(fields, info);
+    fields = sr_ij_b(fields, info);
+    fields = sr_ij_c(fields, info);
+    return fields;
+}
+
+fn sr_ij_time_field(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields.push(sr_field(sr_lit("time"), sr_ij_time(info)));
+    return fields;
+}
+
+fn sr_ij_def(fields: Vec<JsonTField>, info: &SrInfo) -> Vec<JsonTField> {
+    fields = sr_ij_d(fields, info);
+    fields = sr_ij_e(fields, info);
+    fields = sr_ij_time_field(fields, info);
+    return fields;
+}
+
+
+fn sr_info_json(info: SrInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = sr_ij_abc(fields, &info);
+    fields = sr_ij_def(fields, &info);
+    return JsonT::JObject(fields);
+}
+
+
+
+
+
+// Tool_bash.signal_name (lib/tool_bash.ml:699): OCaml Sys codes
+// (negative, verified against OCaml 4.14.1 Sys values) map via
+// the Sys table; positive OS numbers via the Linux table.
+fn sr_signal_name(signal: i64) -> Str {
+    if signal == -1 { return sr_lit("SIGABRT"); };
+    if signal == -2 { return sr_lit("SIGALRM"); };
+    if signal == -3 { return sr_lit("SIGFPE"); };
+    if signal == -4 { return sr_lit("SIGHUP"); };
+    if signal == -5 { return sr_lit("SIGILL"); };
+    if signal == -6 { return sr_lit("SIGINT"); };
+    if signal == -7 { return sr_lit("SIGKILL"); };
+    if signal == -8 { return sr_lit("SIGPIPE"); };
+    if signal == -9 { return sr_lit("SIGQUIT"); };
+    if signal == -10 { return sr_lit("SIGSEGV"); };
+    if signal == -11 { return sr_lit("SIGTERM"); };
+    if signal == -12 { return sr_lit("SIGUSR1"); };
+    if signal == -13 { return sr_lit("SIGUSR2"); };
+    if signal == -14 { return sr_lit("SIGCHLD"); };
+    if signal == -15 { return sr_lit("SIGCONT"); };
+    if signal == -16 { return sr_lit("SIGSTOP"); };
+    if signal == -17 { return sr_lit("SIGTSTP"); };
+    if signal == -18 { return sr_lit("SIGTTIN"); };
+    if signal == -19 { return sr_lit("SIGTTOU"); };
+    if signal == -20 { return sr_lit("SIGVTALRM"); };
+    if signal == -21 { return sr_lit("SIGPROF"); };
+    if signal == -22 { return sr_lit("SIGBUS"); };
+    if signal == -23 { return sr_lit("SIGPOLL"); };
+    if signal == -24 { return sr_lit("SIGSYS"); };
+    if signal == -25 { return sr_lit("SIGTRAP"); };
+    if signal == -26 { return sr_lit("SIGURG"); };
+    if signal == -27 { return sr_lit("SIGXCPU"); };
+    if signal == -28 { return sr_lit("SIGXFSZ"); };
+    if signal > 0 { return sr_signal_linux(signal); };
+    return str_cat(sr_lit("SIG"), sr_i64_str(0 - signal));
+}
+
+fn sr_signal_linux(signal: i64) -> Str {
+    if signal == 1 { return sr_lit("SIGHUP"); };
+    if signal == 2 { return sr_lit("SIGINT"); };
+    if signal == 3 { return sr_lit("SIGQUIT"); };
+    if signal == 4 { return sr_lit("SIGILL"); };
+    if signal == 5 { return sr_lit("SIGTRAP"); };
+    if signal == 6 { return sr_lit("SIGABRT"); };
+    if signal == 7 { return sr_lit("SIGBUS"); };
+    if signal == 8 { return sr_lit("SIGFPE"); };
+    if signal == 9 { return sr_lit("SIGKILL"); };
+    if signal == 10 { return sr_lit("SIGUSR1"); };
+    if signal == 11 { return sr_lit("SIGSEGV"); };
+    if signal == 12 { return sr_lit("SIGUSR2"); };
+    if signal == 13 { return sr_lit("SIGPIPE"); };
+    if signal == 14 { return sr_lit("SIGALRM"); };
+    if signal == 15 { return sr_lit("SIGTERM"); };
+    if signal == 16 { return sr_lit("SIGSTKFLT"); };
+    if signal == 17 { return sr_lit("SIGCHLD"); };
+    if signal == 18 { return sr_lit("SIGCONT"); };
+    if signal == 19 { return sr_lit("SIGSTOP"); };
+    if signal == 20 { return sr_lit("SIGTSTP"); };
+    if signal == 21 { return sr_lit("SIGTTIN"); };
+    if signal == 22 { return sr_lit("SIGTTOU"); };
+    if signal == 23 { return sr_lit("SIGURG"); };
+    if signal == 24 { return sr_lit("SIGXCPU"); };
+    if signal == 25 { return sr_lit("SIGXFSZ"); };
+    if signal == 26 { return sr_lit("SIGVTALRM"); };
+    if signal == 27 { return sr_lit("SIGPROF"); };
+    if signal == 28 { return sr_lit("SIGWINCH"); };
+    if signal == 29 { return sr_lit("SIGIO"); };
+    if signal == 30 { return sr_lit("SIGPWR"); };
+    if signal == 31 { return sr_lit("SIGSYS"); };
+    return str_cat(sr_lit("SIG"), sr_i64_str(signal));
+}
+
+fn sr_get_result(reg: SrRegistry, info: SrOptInfo) -> SrGetResult {
+    return SrGetResult { reg: reg, info: info };
+}
+
+fn sr_bool_result(reg: SrRegistry, value: i64) -> SrBoolResult {
+    return SrBoolResult { reg: reg, value: value };
+}
+
+fn sr_list_result(reg: SrRegistry, infos: Vec<SrInfo>) -> SrListResult {
+    return SrListResult { reg: reg, infos: infos };
+}
+
+fn sr_create_result(reg: SrRegistry, ok: i64, info: SrOptInfo, error: Str) -> SrCreateResult {
+    return SrCreateResult { reg: reg, ok: ok, info: info, error: error };
+}
+
+
+
+
+
+fn sr_output_result(reg: SrRegistry, json: SrOptStr) -> SrOutputResult {
+    return SrOutputResult { reg: reg, json: json };
+}
+
+
+
+fn sr_make_empty() -> SrRegistry {
+    return SrRegistry { runs: Vec::new(), exit_order: Vec::new(), output_dir: sr_lit(""), directory: sr_lit(""), events: Vec::new(), actions: Vec::new() };
+}
+
+
+fn sr_cleanup_result(reg: SrRegistry, removed: Vec<Str>) -> SrCleanupResult {
+    return SrCleanupResult { reg: reg, removed: removed };
+}
+
+fn sr_make(output_dir: Str, directory: Str) -> SrRegistry {
+    return SrRegistry {
+        runs: Vec::new(),
+        exit_order: Vec::new(),
+        output_dir: output_dir,
+        directory: directory,
+        events: Vec::new(),
+        actions: Vec::new(),
+    };
+}
+
+fn sr_find_index(reg: &SrRegistry, id: Str) -> i64 {
+    let i: u64 = 0;
+    while i < len(reg.runs) {
+        if str_equal(reg.runs[i].info.id, id) { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+
+fn sr_event(reg: SrRegistry, name: Str, payload: JsonT) -> SrRegistry {
+    reg.events.push(SrEvent { name: name, payload: jsonm_to_string(&payload) });
+    return reg;
+}
+
+fn sr_kill(reg: SrRegistry, pid: i64, sig: i64) -> SrRegistry {
+    reg.actions.push(SrAction::SrKillGroup(pid, sig));
+    reg.actions.push(SrAction::SrKillPid(pid, sig));
+    return reg;
+}
+
+fn sr_clone_run(run: &SrRun) -> SrRun {
+    return SrRun {
+        info: sr_clone_info(&run.info),
+        pid: run.pid,
+        stop_reason: run.stop_reason,
+        deadline_ms: run.deadline_ms,
+        kill_at_ms: run.kill_at_ms,
+        retain: run.retain,
+    };
+}
+
+fn sr_forget_filter_runs(reg: SrRegistry, id: Str) -> SrRegistry {
+    let kept_runs: Vec<SrRun> = Vec::new();
+    let i: u64 = 0;
+    while i < len(reg.runs) {
+        if str_equal(reg.runs[i].info.id, id) == false { kept_runs.push(sr_clone_run(&reg.runs[i])); };
+        i = i + 1;
+    }
+    reg.runs = kept_runs;
+    return reg;
+}
+
+fn sr_forget_filter_order(reg: SrRegistry, id: Str) -> SrRegistry {
+    let kept_order: Vec<Str> = Vec::new();
+    let j: u64 = 0;
+    while j < len(reg.exit_order) {
+        if str_equal(reg.exit_order[j], id) == false { kept_order.push(reg.exit_order[j]); };
+        j = j + 1;
+    }
+    reg.exit_order = kept_order;
+    return reg;
+}
+
+fn sr_fk_fields(id: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = sr_fe_id(fields, id);
+    fields.push(sr_field(sr_lit("status"), JsonT::JString(sr_lit("killed"))));
+    return fields;
+}
+
+fn sr_forget_killed_event(reg: SrRegistry, id: Str) -> SrRegistry {
+    return sr_event(reg, sr_lit("shell.exited"), JsonT::JObject(sr_fk_fields(id)));
+}
+
+
+fn sr_fd_fields(id: Str) -> Vec<JsonTField> {
+    let dfields: Vec<JsonTField> = Vec::new();
+    dfields.push(sr_field(sr_lit("id"), JsonT::JString(id)));
+    return dfields;
+}
+
+fn sr_forget_deleted_event(reg: SrRegistry, id: Str) -> SrRegistry {
+    return sr_event(reg, sr_lit("shell.deleted"), JsonT::JObject(sr_fd_fields(id)));
+}
+
+
+fn sr_forget_kill(reg: SrRegistry, pid: i64, id: Str) -> SrRegistry {
+    reg = sr_kill(reg, pid, sr_sigterm());
+    reg = sr_forget_killed_event(reg, id);
+    return reg;
+}
+
+fn sr_forget_filter(reg: SrRegistry, id: Str) -> SrRegistry {
+    reg = sr_forget_filter_runs(reg, id);
+    reg = sr_forget_filter_order(reg, id);
+    return reg;
+}
+
+fn sr_forget_rm(reg: SrRegistry, file: Str, remove_file: i64) -> SrRegistry {
+    if remove_file != 0 {
+        reg.actions.push(SrAction::SrRemoveFile(file));
+    };
+    return reg;
+}
+
+fn sr_forget_mid(reg: SrRegistry, id: Str, running: bool, pid: i64) -> SrRegistry {
+    reg = sr_forget_filter(reg, id);
+    if running {
+        reg = sr_forget_kill(reg, pid, id);
+    };
+    return reg;
+}
+
+fn sr_forget_after(reg: SrRegistry, id: Str, running: bool, pid: i64, file: Str, remove_file: i64) -> SrRegistry {
+    reg = sr_forget_mid(reg, id, running, pid);
+    reg = sr_forget_rm(reg, file, remove_file);
+    reg = sr_forget_deleted_event(reg, id);
+    return reg;
+}
+
+fn sr_forget(reg: SrRegistry, idx: u64, remove_file: i64) -> SrRegistry {
+    let id: Str = reg.runs[idx].info.id;
+    let running: bool = str_equal(reg.runs[idx].info.status, sr_lit("running"));
+    let pid: i64 = reg.runs[idx].pid;
+    let file: Str = reg.runs[idx].info.file;
+    return sr_forget_after(reg, id, running, pid, file, remove_file);
+}
+
+
+
+
+
+fn sr_evict(reg: SrRegistry) -> SrRegistry {
+    let evictable: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < len(reg.exit_order) {
+        let id: Str = reg.exit_order[i];
+        let idx: i64 = sr_find_index(&reg, id);
+        if idx >= 0 {
+            if reg.runs[idx as u64].retain == 0 { evictable.push(id); };
+        };
+        i = i + 1;
+    }
+    let n: i64 = len(evictable) as i64;
+    if n > sr_exited_limit() {
+        let excess: i64 = n - sr_exited_limit();
+        let k: u64 = 0;
+        while (k as i64) < excess {
+            let idx: i64 = sr_find_index(&reg, evictable[k]);
+            if idx >= 0 { reg = sr_forget(reg, idx as u64, 0); };
+            k = k + 1;
+        }
+    };
+    return reg;
+}
+
+
+fn sr_fe_id(fields: Vec<JsonTField>, id: Str) -> Vec<JsonTField> {
+    fields.push(sr_field(sr_lit("id"), JsonT::JString(id)));
+    return fields;
+}
+
+fn sr_fe_exit(fields: Vec<JsonTField>, exit: SrOptI64) -> Vec<JsonTField> {
+    match exit {
+        SrOptI64::SrSomeI64(code) => { fields.push(sr_field(sr_lit("exit"), JsonT::JNumber(sr_i64_str(code)))); },
+        SrOptI64::SrNoI64 => { },
+    }
+    return fields;
+}
+
+fn sr_fe_a(fields: Vec<JsonTField>, id: Str, exit: SrOptI64) -> Vec<JsonTField> {
+    fields = sr_fe_id(fields, id);
+    fields = sr_fe_exit(fields, exit);
+    return fields;
+}
+
+
+fn sr_fe_status(fields: Vec<JsonTField>, status: Str) -> Vec<JsonTField> {
+    fields.push(sr_field(sr_lit("status"), JsonT::JString(status)));
+    return fields;
+}
+
+fn sr_finish_event(reg: SrRegistry, id: Str, status: Str, exit: SrOptI64) -> SrRegistry {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = sr_fe_a(fields, id, exit);
+    fields = sr_fe_status(fields, status);
+    return sr_event(reg, sr_lit("shell.exited"), JsonT::JObject(fields));
+}
+
+
+fn sr_finish_mark(reg: SrRegistry, idx: u64, status: Str, exit: SrOptI64, signal: SrOptStr, now_ms: i64) -> SrRegistry {
+    reg.runs[idx].info.status = status;
+    reg.runs[idx].info.exit = exit;
+    reg.runs[idx].info.signal = signal;
+    reg.runs[idx].info.completed = SrOptI64::SrSomeI64(now_ms);
+    reg.runs[idx].deadline_ms = SrOptI64::SrNoI64;
+    reg.runs[idx].kill_at_ms = SrOptI64::SrNoI64;
+    return reg;
+}
+
+fn sr_finish_tail(reg: SrRegistry, id: Str, status: Str, exit: SrOptI64) -> SrRegistry {
+    reg = sr_finish_event(reg, id, status, exit);
+    reg.exit_order.push(id);
+    reg = sr_evict(reg);
+    return reg;
+}
+
+fn sr_finish(reg: SrRegistry, idx: u64, status: Str, exit: SrOptI64, signal: SrOptStr, now_ms: i64) -> SrRegistry {
+    let running: bool = str_equal(reg.runs[idx].info.status, sr_lit("running"));
+    if running == false { return reg; };
+    let id: Str = reg.runs[idx].info.id;
+    reg = sr_finish_mark(reg, idx, status, exit, signal, now_ms);
+    reg = sr_finish_tail(reg, id, status, exit);
+    return reg;
+}
+
+
+
+
+fn sr_stop_mark(reg: SrRegistry, idx: u64, reason: Str, now_ms: i64) -> SrRegistry {
+    reg.runs[idx].stop_reason = SrOptStr::SrSome(reason);
+    reg.runs[idx].deadline_ms = SrOptI64::SrNoI64;
+    reg.runs[idx].kill_at_ms = SrOptI64::SrSomeI64(now_ms + sr_stop_grace_ms());
+    return reg;
+}
+
+fn sr_stop_guard(reg: &SrRegistry, idx: u64) -> i64 {
+    match reg.runs[idx].stop_reason {
+        SrOptStr::SrSome(r) => { return 0; },
+        SrOptStr::SrNone => { },
+    }
+    if str_equal(reg.runs[idx].info.status, sr_lit("running")) { return 1; };
+    return 0;
+}
+
+fn sr_stop_kill(reg: SrRegistry, idx: u64) -> SrRegistry {
+    let pid: i64 = reg.runs[idx].pid;
+    return sr_kill(reg, pid, sr_sigterm());
+}
+
+fn sr_stop_run(reg: SrRegistry, idx: u64, reason: Str, now_ms: i64) -> SrRegistry {
+    if sr_stop_guard(&reg, idx) == 0 { return reg; };
+    reg = sr_stop_mark(reg, idx, reason, now_ms);
+    return sr_stop_kill(reg, idx);
+}
+
+
+
+
+fn sr_wait_of(waits: &Vec<SrWaitEntry>, id: Str) -> SrWait {
+    let i: u64 = 0;
+    while i < len(waits) {
+        let e: SrWaitEntry = waits[i];
+        if str_equal(e.id, id) { return e.wait; };
+        i = i + 1;
+    }
+    return SrWait::SrWaitRunning;
+}
+
+fn sr_status_or(run: &SrRun, default_status: Str) -> Str {
+    match run.stop_reason {
+        SrOptStr::SrSome(r) => { return r; },
+        SrOptStr::SrNone => { return default_status; },
+    }
+    return default_status;
+}
+
+
+fn sr_poll_deadline(reg: SrRegistry, idx: u64, now_ms: i64) -> SrRegistry {
+    match reg.runs[idx].deadline_ms {
+        SrOptI64::SrSomeI64(deadline) => {
+            if now_ms >= deadline { reg = sr_stop_run(reg, idx, sr_lit("timeout"), now_ms); };
+        },
+        SrOptI64::SrNoI64 => { },
+    }
+    return reg;
+}
+
+fn sr_poll_kill(reg: SrRegistry, idx: u64, now_ms: i64) -> SrRegistry {
+    match reg.runs[idx].kill_at_ms {
+        SrOptI64::SrSomeI64(kill_at) => {
+            if now_ms >= kill_at {
+                reg.runs[idx].kill_at_ms = SrOptI64::SrNoI64;
+                let pid: i64 = reg.runs[idx].pid;
+                reg = sr_kill(reg, pid, sr_sigkill());
+            };
+        },
+        SrOptI64::SrNoI64 => { },
+    }
+    return reg;
+}
+
+fn sr_poll_wait_exited(reg: SrRegistry, idx: u64, code: i64, now_ms: i64) -> SrRegistry {
+    return sr_finish(reg, idx, sr_status_or(&reg.runs[idx], sr_lit("exited")), SrOptI64::SrSomeI64(code), SrOptStr::SrNone, now_ms);
+}
+
+fn sr_poll_wait_signaled(reg: SrRegistry, idx: u64, sig: i64, now_ms: i64) -> SrRegistry {
+    return sr_finish(reg, idx, sr_status_or(&reg.runs[idx], sr_lit("exited")), SrOptI64::SrNoI64, SrOptStr::SrSome(sr_signal_name(sig)), now_ms);
+}
+
+fn sr_poll_wait_echild(reg: SrRegistry, idx: u64, now_ms: i64) -> SrRegistry {
+    match reg.runs[idx].stop_reason {
+        SrOptStr::SrNone => {
+            reg.runs[idx].info.killed = SrOptStr::SrSome(sr_lit("Command was killed: the process daemon stopped"));
+        },
+        SrOptStr::SrSome(r) => { },
+    }
+    return sr_finish(reg, idx, sr_status_or(&reg.runs[idx], sr_lit("killed")), SrOptI64::SrNoI64, SrOptStr::SrNone, now_ms);
+}
+
+fn sr_poll_wait_a(reg: SrRegistry, idx: u64, now_ms: i64, w: SrWait) -> SrRegistry {
+    match w {
+        SrWait::SrWaitRunning => { return reg; },
+        SrWait::SrWaitExited(code) => { return sr_poll_wait_exited(reg, idx, code, now_ms); },
+        SrWait::SrWaitSignaled(sig) => { return sr_poll_wait_signaled(reg, idx, sig, now_ms); },
+        _ => { return sr_poll_wait_b(reg, idx, now_ms, w); },
+    }
+    return reg;
+}
+
+fn sr_poll_wait_b(reg: SrRegistry, idx: u64, now_ms: i64, w: SrWait) -> SrRegistry {
+    match w {
+        SrWait::SrWaitEchild => { return sr_poll_wait_echild(reg, idx, now_ms); },
+        _ => { return reg; },
+    }
+    return reg;
+}
+
+fn sr_poll_wait(reg: SrRegistry, idx: u64, now_ms: i64, waits: &Vec<SrWaitEntry>) -> SrRegistry {
+    let w: SrWait = sr_wait_of(waits, reg.runs[idx].info.id);
+    return sr_poll_wait_a(reg, idx, now_ms, w);
+}
+
+
+
+fn sr_poll_one_run(reg: SrRegistry, idx: u64, now_ms: i64, waits: &Vec<SrWaitEntry>) -> SrRegistry {
+    reg = sr_poll_deadline(reg, idx, now_ms);
+    reg = sr_poll_kill(reg, idx, now_ms);
+    reg = sr_poll_wait(reg, idx, now_ms, waits);
+    return reg;
+}
+
+fn sr_poll_one(reg: SrRegistry, id: Str, now_ms: i64, waits: &Vec<SrWaitEntry>) -> SrRegistry {
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return reg; };
+    if str_equal(reg.runs[idx as u64].info.status, sr_lit("running")) == false { return reg; };
+    return sr_poll_one_run(reg, idx as u64, now_ms, waits);
+}
+
+
+
+fn sr_poll(reg: SrRegistry, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrRegistry {
+    let ids: Vec<Str> = Vec::new();
+    let i: u64 = len(reg.runs);
+    while i > 0 {
+        i = i - 1;
+        ids.push(reg.runs[i].info.id);
+    }
+    let j: u64 = 0;
+    while j < len(ids) {
+        reg = sr_poll_one(reg, ids[j], now_ms, &waits);
+        j = j + 1;
+    }
+    return reg;
+}
+
+
+
+
+
+fn sr_list_step(infos: Vec<SrInfo>, reg: &SrRegistry, i: u64) -> Vec<SrInfo> {
+    if str_equal(reg.runs[i].info.status, sr_lit("running")) { infos.push(sr_clone_info(&reg.runs[i].info)); };
+    return infos;
+}
+
+fn sr_list_collect(reg: &SrRegistry) -> Vec<SrInfo> {
+    let infos: Vec<SrInfo> = Vec::new();
+    let i: u64 = 0;
+    while i < len(reg.runs) {
+        infos = sr_list_step(infos, reg, i);
+        i = i + 1;
+    }
+    return infos;
+}
+
+fn sr_list(reg: SrRegistry, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrListResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let infos: Vec<SrInfo> = sr_list_collect(&reg);
+    return sr_list_result(reg, infos);
+}
+
+
+fn sr_get_apply(reg: SrRegistry, idx: u64) -> SrGetResult {
+    let info: SrInfo = sr_clone_info(&reg.runs[idx].info);
+    return sr_get_result(reg, SrOptInfo::SrSomeInfo(info));
+}
+
+fn sr_get(reg: SrRegistry, id: Str, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrGetResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_get_result(reg, SrOptInfo::SrNoInfo); };
+    return sr_get_apply(reg, idx as u64);
+}
+
+
+
+
+fn sr_create_info(input: SrCreateInput, cwd: Str, shell: Str, id: Str, file: Str, pid: i64, started_ms: i64) -> SrInfo {
+    return SrInfo {
+        id: id,
+        status: sr_lit("running"),
+        command: input.command,
+        cwd: cwd,
+        shell: shell,
+        file: file,
+        pid: SrOptI64::SrSomeI64(pid),
+        exit: SrOptI64::SrNoI64,
+        signal: SrOptStr::SrNone,
+        killed: SrOptStr::SrNone,
+        metadata: jsonm_to_string(&input.metadata),
+        started: started_ms,
+        completed: SrOptI64::SrNoI64,
+    };
+}
+
+fn sr_create_ok2(reg: SrRegistry, info: SrInfo, pid: i64, deadline: SrOptI64) -> SrCreateResult {
+    reg = sr_create_push(reg, &info, pid, deadline);
+    reg = sr_create_event(reg, &info);
+    return sr_create_result(reg, 1, SrOptInfo::SrSomeInfo(info), sr_lit(""));
+}
+
+fn sr_create_info_full(reg: &SrRegistry, input: SrCreateInput, shell: Str, id: Str, pid: i64, started_ms: i64) -> SrInfo {
+    let cwd: Str = sr_create_cwd(reg, input.cwd);
+    let file: Str = sr_concat(reg.output_dir, str_cat(id, sr_lit(".out")));
+    return sr_create_info(input, cwd, shell, id, file, pid, started_ms);
+}
+
+fn sr_create_ok(reg: SrRegistry, input: SrCreateInput, shell: Str, id: Str, pid: i64, started_ms: i64, now_ms: i64) -> SrCreateResult {
+    let deadline: SrOptI64 = sr_create_deadline(input.timeout_ms, now_ms);
+    let info: SrInfo = sr_create_info_full(&reg, input, shell, id, pid, started_ms);
+    return sr_create_ok2(reg, info, pid, deadline);
+}
+
+
+
+fn sr_create_err(reg: SrRegistry, msg: Str) -> SrCreateResult {
+    return sr_create_result(reg, 0, SrOptInfo::SrNoInfo, msg);
+}
+
+fn sr_create(reg: SrRegistry, input: SrCreateInput, shell: Str, id: Str, spawn: SrSpawn, started_ms: i64, now_ms: i64) -> SrCreateResult {
+    let failed: i64 = 0;
+    let pid: i64 = 0;
+    let msg: Str = sr_lit("");
+    match spawn {
+        SrSpawn::SrSpawnError(m) => { failed = 1; msg = m; },
+        SrSpawn::SrSpawnOk(p) => { pid = p; },
+    }
+    if failed != 0 { return sr_create_err(reg, msg); };
+    return sr_create_ok(reg, input, shell, id, pid, started_ms, now_ms);
+}
+
+
+
+
+fn sr_create_push(reg: SrRegistry, info: &SrInfo, pid: i64, deadline: SrOptI64) -> SrRegistry {
+    reg.runs.push(SrRun {
+        info: sr_clone_info(info),
+        pid: pid,
+        stop_reason: SrOptStr::SrNone,
+        deadline_ms: deadline,
+        kill_at_ms: SrOptI64::SrNoI64,
+        retain: 0,
+    });
+    return reg;
+}
+
+fn sr_create_event_fields(info: &SrInfo) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sr_field(sr_lit("info"), sr_info_json(sr_clone_info(info))));
+    return fields;
+}
+
+fn sr_create_event(reg: SrRegistry, info: &SrInfo) -> SrRegistry {
+    return sr_event(reg, sr_lit("shell.created"), JsonT::JObject(sr_create_event_fields(info)));
+}
+
+
+fn sr_create_cwd(reg: &SrRegistry, cwd: SrOptStr) -> Str {
+    match cwd {
+        SrOptStr::SrSome(c) => {
+            if c.len > 0 {
+                if sr_is_relative(c) != 0 { return sr_concat(reg.directory, c); };
+                return c;
+            };
+            return reg.directory;
+        },
+        SrOptStr::SrNone => { return reg.directory; },
+    }
+    return reg.directory;
+}
+
+
+fn sr_create_deadline(timeout_ms: SrOptI64, now_ms: i64) -> SrOptI64 {
+    match timeout_ms {
+        SrOptI64::SrSomeI64(t) => {
+            if t > 0 { return SrOptI64::SrSomeI64(now_ms + t); };
+            return SrOptI64::SrNoI64;
+        },
+        SrOptI64::SrNoI64 => { return SrOptI64::SrNoI64; },
+    }
+    return SrOptI64::SrNoI64;
+}
+
+fn sr_stop_apply(reg: SrRegistry, idx: u64, reason: Str, now_ms: i64) -> SrGetResult {
+    reg = sr_stop_run(reg, idx, reason, now_ms);
+    let info: SrInfo = sr_clone_info(&reg.runs[idx].info);
+    return sr_get_result(reg, SrOptInfo::SrSomeInfo(info));
+}
+
+fn sr_stop(reg: SrRegistry, id: Str, reason: Str, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrGetResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_get_result(reg, SrOptInfo::SrNoInfo); };
+    return sr_stop_apply(reg, idx as u64, reason, now_ms);
+}
+
+
+
+
+fn sr_set_timeout_apply(reg: SrRegistry, idx: u64, duration_ms: i64, now_ms: i64) -> SrRegistry {
+    match reg.runs[idx].stop_reason {
+        SrOptStr::SrNone => {
+            if str_equal(reg.runs[idx].info.status, sr_lit("running")) {
+                if duration_ms > 0 {
+                    reg.runs[idx].deadline_ms = SrOptI64::SrSomeI64(now_ms + duration_ms);
+                } else {
+                    reg.runs[idx].deadline_ms = SrOptI64::SrNoI64;
+                };
+            };
+        },
+        SrOptStr::SrSome(r) => { },
+    }
+    return reg;
+}
+
+fn sr_set_timeout_result(reg: SrRegistry, idx: u64, duration_ms: i64, now_ms: i64) -> SrGetResult {
+    reg = sr_set_timeout_apply(reg, idx, duration_ms, now_ms);
+    let info: SrInfo = sr_clone_info(&reg.runs[idx].info);
+    return sr_get_result(reg, SrOptInfo::SrSomeInfo(info));
+}
+
+fn sr_set_timeout(reg: SrRegistry, id: Str, duration_ms: i64, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrGetResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_get_result(reg, SrOptInfo::SrNoInfo); };
+    return sr_set_timeout_result(reg, idx as u64, duration_ms, now_ms);
+}
+
+
+
+
+fn sr_release_apply(reg: SrRegistry, idx: u64) -> SrBoolResult {
+    if reg.runs[idx].retain != 0 {
+        reg.runs[idx].retain = 0;
+        reg = sr_evict(reg);
+    };
+    return sr_bool_result(reg, 1);
+}
+
+fn sr_release(reg: SrRegistry, id: Str, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrBoolResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_bool_result(reg, 0); };
+    return sr_release_apply(reg, idx as u64);
+}
+
+
+
+
+fn sr_remove_apply(reg: SrRegistry, idx: u64) -> SrBoolResult {
+    reg = sr_forget(reg, idx, 1);
+    return sr_bool_result(reg, 1);
+}
+
+fn sr_remove(reg: SrRegistry, id: Str, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrBoolResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_bool_result(reg, 0); };
+    return sr_remove_apply(reg, idx as u64);
+}
+
+
+
+fn sr_output_page_body(contents: Str, from: i64, limit: i64, size: i64) -> JsonT {
+    let raw_end: i64 = if from + limit < size { from + limit } else { size };
+    let upto0: i64 = if raw_end < size { sr_last_noncont(contents, raw_end, from, size) } else { raw_end };
+    let upto: i64 = if upto0 <= from { raw_end } else { upto0 };
+    return sr_output_json(str_sub(contents, from as u64, (upto - from) as u64), upto, size);
+}
+
+
+
+
+fn sr_output_page(contents: Str, cursor_opt: SrOptI64, limit_opt: SrOptI64) -> JsonT {
+    let cursor: i64 = sr_opt_or(cursor_opt, 0);
+    let limit: i64 = sr_opt_or(limit_opt, 65536);
+    let size: i64 = contents.len as i64;
+    if cursor >= size {
+        return sr_output_json(sr_lit(""), size, size);
+    };
+    if limit <= 0 {
+        let c: i64 = if cursor > 0 { cursor } else { 0 };
+        return sr_output_json(sr_lit(""), c, size);
+    };
+    let from: i64 = if cursor > 0 { cursor } else { 0 };
+    while from < size && (str_byte(contents, from as u64) & 192) == 128 { from = from + 1; }
+    return sr_output_page_body(contents, from, limit, size);
+}
+
+
+
+fn sr_opt_or(v: SrOptI64, default: i64) -> i64 {
+    match v {
+        SrOptI64::SrSomeI64(n) => { return n; },
+        SrOptI64::SrNoI64 => { return default; },
+    }
+    return default;
+}
+
+
+
+fn sr_first_noncont(contents: Str, i: i64, size: i64) -> i64 {
+    let cur: i64 = i;
+    while cur < size && (str_byte(contents, cur as u64) & 192) == 128 { cur = cur + 1; }
+    return cur;
+}
+
+
+fn sr_last_noncont(contents: Str, i: i64, from: i64, size: i64) -> i64 {
+    let cur: i64 = i;
+    while cur > from && cur < size && (str_byte(contents, cur as u64) & 192) == 128 { cur = cur - 1; }
+    return cur;
+}
+
+
+fn sr_oj_push_a(fields: Vec<JsonTField>, output: Str, cursor: i64, which: i64) -> Vec<JsonTField> {
+    if which == 0 {
+        fields.push(sr_field(sr_lit("output"), JsonT::JString(output)));
+        return fields;
+    };
+    fields.push(sr_field(sr_lit("cursor"), JsonT::JNumber(sr_i64_str(cursor))));
+    return fields;
+}
+
+fn sr_oj_push_b(fields: Vec<JsonTField>, size: i64, which: i64) -> Vec<JsonTField> {
+    if which == 2 {
+        fields.push(sr_field(sr_lit("size"), JsonT::JNumber(sr_i64_str(size))));
+        return fields;
+    };
+    fields.push(sr_field(sr_lit("truncated"), JsonT::JBool(false)));
+    return fields;
+}
+
+fn sr_oj_push(fields: Vec<JsonTField>, output: Str, cursor: i64, size: i64, which: i64) -> Vec<JsonTField> {
+    if which < 2 { return sr_oj_push_a(fields, output, cursor, which); };
+    return sr_oj_push_b(fields, size, which);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+fn sr_output_json(output: Str, cursor: i64, size: i64) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = sr_oj_push(fields, output, cursor, size, 0);
+    fields = sr_oj_push(fields, output, cursor, size, 1);
+    fields = sr_oj_push(fields, output, cursor, size, 2);
+    fields = sr_oj_push(fields, output, cursor, size, 3);
+    return JsonT::JObject(fields);
+}
+
+
+
+
+fn sr_output_page_result(reg: SrRegistry, contents: Str, cursor_opt: SrOptI64, limit_opt: SrOptI64) -> SrOutputResult {
+    let page: JsonT = sr_output_page(contents, cursor_opt, limit_opt);
+    let text: Str = jsonm_to_string(&page);
+    return sr_output_result(reg, SrOptStr::SrSome(text));
+}
+
+
+fn sr_output_dispatch(reg: SrRegistry, id: Str, cursor_opt: SrOptI64, limit_opt: SrOptI64, contents: Str) -> SrOutputResult {
+    let idx: i64 = sr_find_index(&reg, id);
+    if idx < 0 { return sr_output_result(reg, SrOptStr::SrNone); };
+    return sr_output_page_result(reg, contents, cursor_opt, limit_opt);
+}
+
+fn sr_output(reg: SrRegistry, id: Str, cursor_opt: SrOptI64, limit_opt: SrOptI64, contents: Str, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrOutputResult {
+    reg = sr_poll(reg, now_ms, waits);
+    return sr_output_dispatch(reg, id, cursor_opt, limit_opt, contents);
+}
+
+
+
+
+fn sr_cleanup_decide(entries: Vec<SrEntry>, running_files: Vec<Str>, output_dir: Str, now_ms: i64) -> Vec<Str> {
+    let cutoff: i64 = now_ms - sr_retention_ms();
+    let removed: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < len(entries) {
+        let e: SrEntry = entries[i];
+        let path: Str = sr_concat(output_dir, e.name);
+        if sr_cleanup_match(e.name) != 0 && sr_str_in(running_files, path) == 0 {
+            match e.mtime_ms {
+                SrOptI64::SrSomeI64(mtime) => {
+                    if mtime < cutoff { removed.push(path); };
+                },
+                SrOptI64::SrNoI64 => { },
+            }
+        };
+        i = i + 1;
+    }
+    return removed;
+}
+
+fn sr_cleanup_match(entry: Str) -> i64 {
+    if entry.len <= 15 { return 0; };
+    if str_equal(str_sub(entry, 0, 3), sr_lit("sh_")) == false { return 0; };
+    if str_equal(str_sub(entry, entry.len - 4, 4), sr_lit(".out")) == false { return 0; };
+    return 1;
+}
+
+fn sr_str_in(list: Vec<Str>, value: Str) -> i64 {
+    let i: u64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], value) { return 1; };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn sr_cleanup_running(reg: &SrRegistry) -> Vec<Str> {
+    let running_files: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < len(reg.runs) {
+        if str_equal(reg.runs[i].info.status, sr_lit("running")) { running_files.push(reg.runs[i].info.file); };
+        i = i + 1;
+    }
+    return running_files;
+}
+
+fn sr_cleanup_apply(reg: SrRegistry, removed: &Vec<Str>) -> SrRegistry {
+    let j: u64 = 0;
+    while j < len(removed) {
+        reg.actions.push(SrAction::SrRemoveFile(removed[j]));
+        j = j + 1;
+    }
+    return reg;
+}
+
+
+
+fn sr_cleanup(reg: SrRegistry, entries: Vec<SrEntry>, now_ms: i64, waits: Vec<SrWaitEntry>) -> SrCleanupResult {
+    reg = sr_poll(reg, now_ms, waits);
+    let running_files: Vec<Str> = sr_cleanup_running(&reg);
+    let removed: Vec<Str> = sr_cleanup_decide(entries, running_files, reg.output_dir, now_ms);
+    reg = sr_cleanup_apply(reg, &removed);
+    return sr_cleanup_result(reg, removed);
+}
+
+
