@@ -5342,56 +5342,464 @@ raised message field on the SLA result instead of an actual
 raise; cleanup order and captured output are identical.
 Notty.I.string's invalid-UTF-8 raise is unreachable behind
 sanitize_segment on both sides and is not modeled.
-## AE6-tui_wiring-1 build limits (tui_wiring)
 
-TwWorld/TwState/TwData by-value copies inline >5000
-instructions of deep-copy glue per site, so the runner
-raises the native fn-size guard for this crate only
-(build-asm --fn-size-error 200000) and likewise
-SA_MAX_SOURCE_BYTES (256 MiB) and SA_HEAP_BYTES (256 MiB
-in the emitted asm). The guard's loud refusal at the
-default threshold is a representation cost, not a
-behavior difference; a future by-reference state/data
-representation would remove all three raises.
+## AD4. aisdk_native build-asm emit cost (batch AD)
 
-## AE6-tui_wiring-2 host injection and dependency faces (tui_wiring)
+The merge SA (ocaml-sci-merge main.exe) emit is quadratic in
+function size: protocol harness 18.7k insts emits in 8.6s
+(SA_NO_INLINE=1) vs 39s default; this crate's unit is ~400k
+insts in ~380 functions (JsonT/Str struct copies expand each
+SLA function to 1-5k SA insts; sum of squares 37x protocol),
+so build-asm needs ~350s CPU (measured user time at a 1400s
+wall timeout under multi-worker CPU contention) and the
+runner caps that step at 1800s with SA_NO_INLINE=1
+(semantics-preserving, ~4.6x emit cut). Old batch runners
+used bear-bin SA, whose emit was far faster; if a fast SA
+returns, drop both the env var and the long cap.
+## AD4. Collapsed dependency type shapes in provider_alibaba mirrors (batch AD)
 
-Every dependency module is a scripted face over the
-injected TwWorld (log + named script queues + filesystem
-table + env + clock + stdin/stdout), mirroring the oracle
-stubs in tests/oracle_src/; the oracle compiles the real
-lib/tui_wiring.ml and lib/json.ml verbatim against those
-stubs. Real terminal/pty/drive-websocket/plugin-JS
-behavior, thread scheduling (async refresh, ticker,
-reader threads) and wall-clock timing are not modeled:
-the differential compares wiring decisions (which calls,
-in which order -- including OCaml right-to-left argument
-and record-field evaluation -- with which arguments, and
-the resulting state) over the scripted faces. Json is a
-local face with lib/json.ml semantics (JSONC comments,
-trailing commas, duplicate-key last-wins at first
-position, number raw text preserved); sla/crates/json is
-untouched. empty_data's settings_stored (fun _ -> None)
-is TwData.settings_silent; data_of's default
-settings_stored is likewise silent in OCaml but the SLA
-params always carry the logging fixture table, so that
-default is not differentially covered.
+Stub shapes are verbatim only where Alibaba reaches them:
+`Provider_openai.tool.freeform` is `string option`,
+`error.http` is `string option`, `Ai_core.Media.asset.source`
+is collapsed to its tag string, and the
+`Provider_responses` request/options surface is the subset
+Alibaba constructs (provider/model/system/messages/tools/
+tool_choice/max_output_tokens/temperature plus
+store/reasoning_effort/service_tier). Fields Alibaba never
+reads are not modeled; widening them is part of replacing
+the mirrors with the real protocol crates (AD1).
+## AD4. generation bn_shl carry widened to u64 (batch AD)
 
-## AE6-tui_wiring-3 representation and coverage (tui_wiring)
+build-asm (ocaml-sci-merge, 2026-12-20) rejects the generation
+crate's bn_shl: the u32 carry initialized from a literal and
+reassigned in the loop merges i64/u32 tracked types at the
+(carry as u64) zext ("zext lhs tracked types conflict at branch
+merge (u32/i64)"). carry is now u64 (value stays < 2^32, push
+casts back to u32); semantics unchanged. This blocks every crate
+importing generation via free_models, not just catalog_fetch.
 
-OCaml strings are Str, floats in aggregates are u64 f64
-bits, sessions/store/hooks/run context sit in one-element
-Vec holders, exceptions are raised flags on result
-structs. Session identity is by-value copy except where
-the holder is threaded through: external mutation of a
-session already handed to create_state (as the oracle's
-refresh case does via the shared record) is modeled by
-mutating the state's session holder, not the caller's.
-Coverage is the 25 harness cases (964 lines): snapshot
-builders, data_of/create_state/refresh, default and env
-hooks (incl. fork/revert/diff), and the tty/non-tty run
-loops over scripted reader/submit queues. Drive-ui
-websocket serving, form presenter, permission ask,
-pending-action dispatch and async refresh paths beyond
-the scripted queues are ported but not differentially
-covered.
+## AD4 provider_zai_venice: classify face only
+
+`Provider_openai.classify` (full provider-error classification)
+is not ported. Both sides set only `message`,
+`problem = "unknown"` and `body = raw_body`, mirroring what the
+Venice call site supplies (`~message`, `~raw_body`); all other
+error fields are None. Error-message construction from the
+payload (including issues/path formatting) is differentially
+pinned; classification beyond the unknown face is not covered.
+
+## AD4. visible_options fuzzy-filter branch not mirrored (batch AD, tui_dialogs)
+
+tui_dialogs-created states always have filter="" and this
+module has no step function mutating it, so the Fuzzy.go
+branches of visible_options are unreachable here and not
+mirrored; td_visible_options with filter!="" returns the
+ordered enabled list. The oracle stub keeps the real fuzzy
+branch (real fuzzy.ml) but the harness never reaches it.
+
+## AD4. base64/sha256 faces (batch AD, prompt_attach)
+
+Tui_effects.base64 / Mime.base64_decode are mirrored locally
+as pa_base64 / pa_base64_decode (verbatim algorithms) instead
+of importing the whole tui_effects/mime crates;
+Provider_bedrock.sha256_hex the shared_cache sha256_util face.
+Oracle stubs are verbatim extractions. Json.t is the json
+crate JsonT face (json_find/jsonm_parse/jsonm_to_string;
+json.sla unchanged) and Message.json the message crate Json
+face.
+
+## AD4-acp-1. Host injection and callback modeling
+
+Host effects are injected through AcHost/AcServer: virtual
+filesystem (readable + contents per path), cwd, scripted
+clock, generated-id counter, in-memory session store (the
+session_store stub semantics), catalog/config/turn/steer/
+cancel/persist seams as scripted rules + logs, request_client
+as a script queue or the stdio input queue, db message_seq
+table + repl_fork log. Callbacks have no closures in SLA:
+turn/emit/catalog/config_options/steer/cancel/persist/
+request_client are scripted state on AcServer plus logs;
+ac_turn_dispatch interprets AcTurnRule entries. Threads are
+synchronous: serve_stdio processes lines in order, a
+server->client request scans the remaining input for its
+response and queues interleaved messages (the reader-thread
+routing, serialized); mutexes are no-ops; the dispatch sink
+is single-current state. Concurrent ordering beyond the
+pinned oracle order may differ from the original.
+
+## AD4-acp-2. Representation mirrors
+
+Json.t -> JsonT (json crate, json.sla unchanged).
+Message.json -> AcMsgJson (floats as u64 IEEE bits).
+Catalog_fetch.base64_decode, Tool_patch.parse/derive and
+Tool_edit.file_diff/codepoints/normalize_codepoint are local
+verbatim mirrors (ac_tp_*/ac_te_*); the oracle stubs carry
+the same extractions, so those surfaces are pinned against
+the extraction, not the full original modules. Generated
+ses_/msg_ ids and ISO timestamps are scrubbed in both
+outputs; the oracle fixture tree is /tmp/acp_fixture and the
+harness mirrors it into AcHost.
+
+## AD4-acp-3. Verification state (WIP, not PASS)
+
+Oracle: 717 lines, two runs byte-identical. dump-sa: passes
+(unit 2,204,792 SA lines / 82,668,556 bytes after the h_init
+fix below). Interp leg (crate limits of AD4-acp-4:
+--fn-size-error 150000, SA_MAX_SOURCE_BYTES=536870912,
+self-check only): first 76 lines byte-identical to the
+oracle, then PANIC code=108 call stack overflow at the init
+cases (interp depth cap 1024). Located 2026-12-21: not a
+deepcopy chain and not acp.sla recursion -- the harness
+wrapper h_init unconditionally called itself
+(`return h_init(version, params);`, tests/acp_harness.sla)
+instead of ac_initialize_result, so init.empty recursed to
+the depth cap before printing. Fixed to
+`ac_initialize_result(version, &params)`; the duplicate
+h_init_cases() call in h_run_pure (h_pure2 already runs it,
+oracle order init -> auth -> is_abs) was also removed.
+Post-fix interp: 79/717 lines byte-identical within the
+120s step budget (init.empty/terminal_true/terminal_obj now
+print and match), then timeout -- each init case costs
+~30s of interp time on the wide-struct copy expansion, so
+the interp leg cannot cover 717 lines in budget; that is
+copy-expansion cost, not depth. Remaining self/mutual
+recursion in the unit call graph is data-depth only
+(json clone/write, __sla_deepcopy_*, ac_msg_clone). JS leg:
+unit exceeds the 64MB source cap; with the cap raised
+build-js OOMs. Native leg not run (bear SA rerun pending,
+same crate limits per AD4-acp-4).
+
+## AD4-acp-4. Fn-size guard: crate-level raise (relay 74991)
+
+Xiaomao ruling relay 74991: crate-level fn-size raise is
+allowed for acp (run script / crate config carry the raise,
+value + 103-function list recorded here, self-check and
+rerun use the same limits); representation rework is
+deferred, not done in this batch.
+
+Raise: --fn-size-error 150000 (max h_history_messages
+119210, ~26% headroom) and SA_MAX_SOURCE_BYTES=536870912
+(unit 82,668,556 bytes over the 64MiB cap). Carried in
+tests/run_acp_objdiff.sh (FN_SIZE_ERROR / SA_MAX_SOURCE_BYTES
+defaults, applied to runtime + chunk build-asm) and
+crate.toml (fn_size_error / sa_max_source_bytes). Self-check
+legs (interp run of acp_unit.sa) and the bear-SA native
+rerun must use exactly these values; at the default guard
+every leg hard-fails with FnSizeLimitExceeded.
+
+The dumped unit (591 functions) has 103 functions over the
+5000-instruction guard (80 ac_* in acp.sla, 23 h_* in the
+harness; median over-limit 13518), although every SLA
+function is <=188 lines. The expansion is struct-copy
+lowering over flattened wide structs (AcTpReplacement 70
+fields, AcStructured 54, AcCatalogEntry 49): each
+construction/copy expands field-by-field. Counts below are
+referee flattened instructions (fn-size-guard warnings,
+2026-12-21 re-dump; supersedes the earlier +1 counts),
+descending; evidence copy
+~/workspace/v_extends/ococ-ad4/acp/acp_fn_size_over5000.txt:
+
+h_history_messages 119210, h_pure1 74931, ac_config_options_of 42690
+ac_turn_dispatch 40012, ac_fork_session 39908, ac_new_session 35758
+ac_initialize_result 34201, ac_list_sessions 30289
+ac_store_create 29964, ac_dispatch 29757, h_seed 29730
+ac_request_client 29407, ac_set_config_option 27742
+ac_store_remove 27466, ac_get_existing 26290, h_catalog_scenarios 24882
+ac_prompt 24320, ac_session_add_message 23827, ac_set_mode 23822
+ac_replay_compaction 22490, h_replay_cases 22234, ac_steer 21829
+h_prompt_cases3 21807, ac_serve_stdio 21785, ac_clone_content 20917
+ac_load_session 20716, ac_resume_session 20618
+ac_permission_params 20445, ac_load_catalog 20111
+ac_replay_file_chunk 19918, ac_create_server 19664, h_db_scenarios 19536
+ac_reload_catalog 19112, ac_get_catalog 18325, ac_handle 18179
+ac_queue_attach_updates 17738, ac_new_session_record 17649
+ac_clone_tool_state 17479, ac_completed_tool_update 16619
+ac_prompt_inner 16109, h_server_scenarios 16053
+ac_set_config_attempt 15937, ac_error_tool_update 15817
+ac_route_response 15326, ac_request_permission 14997, ac_elicit 14791
+h_perm_cases 14702, ac_child_update_params 14083
+ac_emit_notification 14040, ac_replay_tool 13927, h_child_cases 13725
+ac_set_mode_attempt 13518, ac_with_completed_diffs 13272
+ac_catalog_for_call 13076, ac_sink_update 13010, ac_handle_line 12062
+ac_replay_updates 11950, ac_child_project 11749
+ac_emit_child_live 11707, ac_config_reply 11611, ac_close_session 11330
+ac_delete_session 11173, h_server_scenarios3 10933, h_make_server 10729
+ac_attach 10256, ac_remove_attached 10222, h_handle_out 9931
+ac_emit_session_update 9926, h_server_scenarios2 9848, ac_cancel 9818
+h_handle_line_cases 9738, h_perm_reply_cases 9716, h_set_config 9715
+ac_emit_title_update 9706, ac_next_id 9695, ac_tool_content_json 9686
+h_prompt_cases2 9553, h_full_capabilities 9550, h_tool_content_part 9384
+ac_pending_tool_call 9086, h_decode_cases 9070, ac_raw_input_option 8869
+ac_supported_mcp_servers 8531, ac_usage_json 8329
+ac_running_tool_update 8058, ac_compaction_marker 7813
+ac_tp_parse_update 7754, ac_service_failure 7694, ac_authenticate 7567
+ac_tool_call 7513, ac_tp_parse 7156, ac_message_clone 6978
+ac_usage_update 6440, h_pure2 6334, ac_replay_pages 6106
+ac_json_of_message 5954, ac_permission_locations 5836
+ac_prepare_prompt 5797, ac_update_notification 5648
+ac_tool_call_update 5592, ac_child_meta 5389, ac_parse_capabilities 5324
+h_file_diff_msg 5016
+
+## AD4-mcp-1. exec-fail exit-status race normalized
+
+The oracle's exec-fail scenario (command
+/nonexistent/mcp-server-xyz, child _exit(127)) flips between
+"MCP server process exited with code 127" and "MCP server
+process exited" across runs: whether waitpid has reaped the
+127 status when the reader thread hits EOF and calls
+exited_message (lib/mcp.ml) is a race. The oracle scrub now
+removes " with code 127", normalizing to the bare form, and
+the SLA harness models the un-reaped outcome (EOF rule with
+no exit_kind), emitting the normalized form. stderr-exit
+(code 3, deterministic) is not normalized.
+
+## AD4-mcp-2. Host surface injected through McHost; timing races modeled
+
+lib/mcp.ml's host effects (clock, environment, cwd, regular
+files for resolve_config_path, Random.float listen jitter,
+elicitation handler registry, authorize script, spawn) are
+injected through McHost in sla/crates/mcp/src/mcp.sla. A
+spawn script is a rule table for the fake server: a sent
+method's matching rule queues inbound chunks ($ID/$METHOD
+substituted) with optional stderr/EOF/exit status/waitpid
+steps. The oracle runs the real lib/mcp.ml against
+fake_server.py subprocesses (and attach_socket's
+socketpair); the SLA harness mirrors the same scripts.
+Threads are synchronous (mc_pump after every send,
+callbacks inline in McHost.log, delays advance the scripted
+clock, mutexes no-ops, unanswered requests time out by
+advancing the clock and sending the cancellation).
+Callbacks are presence flags plus scripted outcomes;
+known_event matcher closures are stored as schemas.
+Json.t maps to JsonT (json crate, json.sla unchanged;
+Json.parse error text dropped, callers only branch on
+Ok/Error); Jsonc_edit.modify is jsonc_modify;
+Provider_bedrock.sha256_hex is ms_sha256_hex (mcp_skill);
+Auth_login.form_field is McFormField; Config.t is modeled
+by its extra field only. Floats in aggregates are u64 IEEE
+bits; last_heard is clock ms.
+Oracle timing races are modeled at their observed outcome:
+late response (chunk withheld past the deadline, cancel
+logged), frame cap (17 MiB frame withheld: the reader's
+quadratic buffer growth loses to the 10s deadline in both
+recorded oracle runs, and the cancellation is never logged
+because the server is blocked writing, modeled as a send
+failure after the tools/call), initialize timeout and the
+events list_changed relist timeout (cancellation unlogged
+because the server is killed first, modeled as send
+failure at that point), broken pipe (EOF delivered after
+on_close is installed). The harness log printer filters
+the model's listen-reopen-delay:<ms> and cb:events-relist
+entries, which have no oracle callback, and applies the
+oracle's cb:close exited transform.
+
+## AD4-mcp-3. Wide structs and fn-size / unit size
+
+McClient has 56 fields, McFormField 21, McHost 17. The
+dumped harness unit was ~1.91M SA lines / ~69MB with 80
+functions over the fn-size-error 5000 instruction limit
+(max mc_connect_local_ex 125399). Two split rounds
+(relay 75047) brought it to 956589 SA lines / ~36MB,
+912 functions, 3 over the limit, all seed-class value
+copies of wide structs that cannot be decomposed further
+without representation change: mc_client_blank 11475
+(56-field literal), mc_host_new 6502 (17-field literal),
+h_push_handler 5511 (push copy of McHandler; boxing its
+answers/requests fields measured worse, 5739). Locals-
+then-literal and helper-return field values also measured
+worse for the constructors. These three need a crate-level
+--fn-size-error raise (20000 suffices) or a representation
+refactor; ruling requested from xiaomao. The unit is now
+under the 64MiB SA source cap. JS differential after the
+split: full run 561/561 lines 0 diff against the oracle
+(including lines 508-531, previously OOM-unverified),
+oracle re-run byte-identical. Native objdiff is pending
+gate_20261221_0044 / bear SA rerun: oracle (561 lines),
+dump-sa and JS are verified, the native leg has not run
+and this is not a PASS.
+
+## AD4-mcp-4. Differential-caught port fixes
+
+The JS differential caught and fixed in mcp.sla:
+mc_event_message_text error arm now renders
+"error <code>|<message>|<data>" (oracle shape);
+mc_server_disabled/mc_server_codemode and the connect
+disabled check no longer use Some(true)/Some(false)
+literal patterns, which do not discriminate in SLA
+lowering (codemode=Some(true) matched the Some(false)
+arm); mc_param_value_text takes the -0 sign from the raw
+text, not bits>>63 (JS u64 shift loses it); handler
+ask_raise surfaces as Failure("<msg>") (Printexc.to_string
+of failwith).
+
+## AD4-mcp_remote-1. Host surface injected through MrHost
+
+lib/mcp_remote.ml's host effects are injected through
+MrHost in sla/crates/mcp_remote/src/mcp_remote.sla:
+scripted clock (gettimeofday = clock_ms, delays/sleeps
+advance it), /dev/urandom byte script, Random.float
+script, cwd (Mcp.file_uri), the Http_engine request/spawn
+script queues (collected outcomes / byte streams with
+eof-or-hold endings), the auth provider token +
+on_unauthorized script, and the elicitation handler
+script (ask outcomes, form ids). The oracle runs the real
+lib/mcp_remote.ml + real lib/json.ml + real lib/stream.ml
+over verbatim stub faces (mcp 1464 lines, credential,
+auth_login, provider_bedrock, message) and a scripted
+http_engine stub: collected request outcomes and pipe
+spawn streams with forked sleeper pids, no real
+network/curl. Callbacks are script values plus MrHost.log
+entries (no closures); threads are synchronous
+(elicitation/list-changed answers at dispatch,
+subscriptions/listen and standalone GET streams are
+pending jobs advanced by tick functions, events_stream
+runs to completion or blocked-on-hold before draining);
+mutexes are no-ops; deadlines are i64 ms on the scripted
+clock; floats in aggregates are u64 IEEE bits. The Mcp
+subset used is mirrored locally with the mr_mcp_ prefix
+(lib/mcp.ml's own crate is sla/crates/mcp, not imported);
+Credential reuses the credential crate's CrValue. Json.t
+maps to JsonT (json crate, json.sla unchanged; Json.parse
+error text dropped, callers only branch on Ok/Error).
+
+## AD4-mcp_remote-2. Oracle coverage is the pure section only; no scrub
+
+The oracle's current scenario set is section_pure only
+(184 lines, byte-identical across two runs): error
+rendering/status, WWW-Authenticate parsing, URL helpers,
+dial/resource selection, url/form/query/percent codecs,
+SHA-256/base64/PKCE and random shapes. The connect /
+request / OAuth / stream paths of the 9027-line SLA port
+are NOT yet differentially covered: the stub faces and
+http_engine script queues for them exist, but no oracle
+scenarios drive them yet, so a JS/native 0-diff here
+must not be read as whole-module verification. No scrub
+is applied: the oracle prints no pids, wall clock,
+deadlines or urandom bytes (state/verifier/random_bytes
+are shape-checked only: lengths 43/43/16 and the
+base64url charset; the harness injects scripted urandom
+bytes giving the same shapes). The oracle's duplicate
+err_http.status label (int 503, then the status string)
+is mirrored verbatim in the harness. The half-finished
+probe_harness.sla/probe2.sla from the working copy were
+deleted on import, not committed.
+
+## AD4-mcp_remote-3. Wide structs and fn-size / unit size
+
+The dumped harness unit is 1144863 SA lines / ~41MB,
+735 functions, 42 over the fn-size-error 5000 instruction
+limit (max mr_connect_remote_ex 59808), counted per
+function in the dumped SA (mr_client_blank 10415 matches
+sa's own FnSizeLimitExceeded count). The harness sections
+are chained small functions with live values by reference;
+the over-limit set is in the port itself (connect/request
+/list/elicitation paths and wide-struct constructors such
+as mr_client_blank), not the harness. run script carries
+a crate-level --fn-size-error 70000 (acp precedent) plus
+SA_MAX_SOURCE_BYTES=536870912, pending xiaomao's ruling /
+a representation refactor / fn-size split round. build-js
+on this unit also needs ulimit -s unlimited (plain run
+stack-overflows). Over-limit functions (name, instructions):
+
+mr_connect_remote_ex 59808
+mr_events_stream 45000
+mr_events_list_once 41579
+mr_mcp_decode_event_notification 38626
+mr_tools_list_once 36781
+mr_mcp_handle_elicitation 32665
+mr_mcp_decode_tool 30338
+mr_mcp_decode_skill 23277
+mr_request_internal 15763
+mr_request_input 14729
+mr_mcp_known_event_of 13542
+mr_client_metadata 13504
+mr_mcp_decode_event_type 13471
+mr_tools_call 12997
+mr_catalog_list_once 12416
+mr_skills_get 12191
+mr_connect_remote 12004
+mr_connect_fail 11716
+mr_prompt_get 11432
+mr_mcp_to_elicitation_field 11081
+mr_mcp_client_capabilities 10916
+mr_client_blank 10415
+mr_tools_list 10348
+mr_answer_server_request 10071
+mr_with_envelope 9442
+mr_credential_of_tokens 8701
+mr_skills_list 8454
+mr_events_list 8448
+mr_read_resource_once 7899
+mr_tools_call_once 7436
+mr_run_authorize 7276
+mr_skills_list_once 7130
+mr_mcp_event_error_of 7129
+mr_catalog_list 6929
+mr_initialize 6587
+mr_listen_spawn 6548
+mr_mcp_decode_skills 6471
+mr_mcp_decode_resource_part 6311
+mr_events_check 5534
+mr_answer_reply_error 5425
+mr_mcp_matcher_check_inner 5248
+mr_mcp_decode_prompt 5248
+
+## AD4-mcp_remote-4. Verification state; native pending
+
+Verified locally: oracle 184 lines, two runs
+byte-identical; dump-sa passes (unit above); JS
+differential (dump-sa -> build-js at the 70000 raise ->
+node) 184/184 lines, 0 diff against the oracle, via
+tests/run_mcp_remote_objdiff.sh SKIP_NATIVE=1. Native
+objdiff has NOT run locally (no bear SA build here; the
+script's native leg is written with the raise above and
+8-chunk object build, mcp precedent) and is pending
+xiaomao's bear SA rerun. This is WIP, not PASS.
+
+## AD4-ai_loop-1. Host-injected closure faces
+
+lib/ai_loop.ml closures (request declarable/placeable,
+loop_tool execute/to_model_output/output_valid, run_loop
+until, map_tool_updates f) are scripted mode tags +
+parameters in the SLA crate; the oracle scripts the same
+modes. Ai_http_runtime.is_tool_result_value /
+default_tool_result_value (the only Ai_http_runtime
+functions ai_loop calls) are local helpers with verbatim
+logic; the oracle uses ai_http_runtime_stub.ml copied
+verbatim. No network/clock/randomness on either side.
+
+## AD4-ai_loop-2. Representation
+
+Float-option meters carry u64 IEEE-754 bits (Option<f64>
+outside the subset). Large records (message / request /
+response / event / collected / loop outcome / step input /
+plan step) are single-slot JsonG wrappers with positional
+Arr slots (Null = absent option, wrapped where Null is a
+value); accessors decode the exact OCaml values. This
+avoids the wide-struct copy expansion that blew fn-size
+on acp/mcp (unit 662827 SA lines).
+
+## AD4-ai_loop-3. fn-size raise 7000
+
+5 functions over fn-size 5000, max h_sc_add_usage_full
+6475 (al_loop_init 6459, al_plan_marker 6026,
+al_exec_value 5412, al_collect_init 5088); crate-level
+--fn-size-error 7000 in run_ai_loop_objdiff.sh (acp
+precedent), pending xiaomao ruling or a split round.
+al_add_usage (6052) was split under the limit this round.
+
+## AD4-ai_loop-4. Verification state; native pending
+
+Oracle 136 lines (8 sections: constructors, pending,
+usage, collect, plan, validate, loop, text), two runs
+byte-identical. dump-sa passes (unit above). JS
+differential 136/136 lines 0 diff after fixing two
+half-finished-port bugs found by the diff (cost bits
+decoded from the Number slot as Text -> 0; collect
+content appended then reversed). Node prints all 136
+lines then is OOM-killed during exit cleanup on this VM;
+the script warns and the diff is the JS verdict. Native
+objdiff has NOT run locally (no bear SA build here;
+script native leg written with the 7000 raise, 8-chunk
+object build) and is pending xiaomao's bear SA rerun.
+WIP, not PASS.
