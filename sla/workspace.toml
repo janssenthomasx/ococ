@@ -221,8 +221,4 @@ members = [
   "compaction",
   "server_events",
   "provider_responses",
-  "provider_openai",
-  "tui_dialog",
-  "tui_input",
-  "tui_notty",
 ]
