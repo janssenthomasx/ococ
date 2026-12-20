@@ -2,7 +2,7 @@
 // mirroring lib/tool_task.ml (opencode tool/plugin/subagent.ts,
 // question.ts, todo.ts).
 //
-// Host surface modeling (TODO G177): Agent/Permission/Session/
+// Host surface modeling (TODO G213): Agent/Permission/Session/
 // Session_store/Message are mirrored locally until those crates
 // land (agent and session_store are in flight in other batches);
 // the Permission wildcard matcher is reproduced from
@@ -17,7 +17,7 @@
 // (TtExecScript / TtQFormState); their observable calls are
 // recorded as log lines in the result. Question.Cancelled (a
 // raised exception in the original) surfaces as result kind 2
-// (TODO G178).
+// (TODO G214).
 
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
@@ -285,7 +285,7 @@ fn tt_first_issue_error(issues: &Vec<TtIssue>) -> Str {
     return str_cat(str_cat(issues[0].path, tt_s(": ")), issues[0].message);
 }
 
-// ---------- Permission mirror (TODO G177) ----------
+// ---------- Permission mirror (TODO G213) ----------
 
 // effect: 0 allow, 1 deny, 2 ask
 struct TtRule {
@@ -620,7 +620,7 @@ fn tt_evaluate(rules: &Vec<TtRule>, action: Str, resource: Str) -> i64 {
     return found;
 }
 
-// ---------- Agent mirror (TODO G177) ----------
+// ---------- Agent mirror (TODO G213) ----------
 
 // mode: 0 subagent, 1 primary, 2 all
 struct TtAgent {
@@ -714,7 +714,7 @@ fn tt_agent_list(reg: &TtRegistry) -> Vec<i64> {
     return out;
 }
 
-// ---------- Session / Session_store / Message mirrors (TODO G177) ----------
+// ---------- Session / Session_store / Message mirrors (TODO G213) ----------
 
 struct TtModelRef {
     id: Str,
@@ -1740,7 +1740,7 @@ fn tt_q_form_request(session_id: Str, message_id: Option<Str>, parent_id: Option
 }
 
 // Form state kinds: 0 answered, 1 cancelled with message,
-// 2 cancelled bare (raises Cancelled in the original, TODO G178).
+// 2 cancelled bare (raises Cancelled in the original, TODO G214).
 struct TtQAnswerValue {
     multiple: bool,
     values: Vec<Str>,

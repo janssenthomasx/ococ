@@ -10,18 +10,18 @@
 // and request round-trips (dispatch, slot_render, cleanup) with mid-run
 // dialog search/action round-trips and panel events.
 //
-// Host surface modeling (TODO G174): process spawn, pipes, select and
+// Host surface modeling (TODO G210): process spawn, pipes, select and
 // the wall clock become a scripted host: read events (chunk / EOF /
 // timeout / read error) plus a write-failure point whose Sys_error text
 // is the modeled "Broken pipe" (the differential pins the SIGPIPE-
 // ignoring embedding the module's own Sys_error catches imply). The
 // stderr drain thread and waitpid reaping are unobservable and modeled
 // as no-ops. Plugin_ocaml (classify / resolve_tui_entry / error texts)
-// is mirrored locally until its crate lands (TODO G173); filesystem
+// is mirrored locally until its crate lands (TODO G209); filesystem
 // stat/access/read outcomes are injected facts, with Sys.is_directory's
-// ENOENT Sys_error modeled (TODO G176). Dialog closures (search_fn,
+// ENOENT Sys_error modeled (TODO G212). Dialog closures (search_fn,
 // action_fn, clear_poll, on_dialog) become descriptors executed by a
-// scripted handler step vocabulary (TODO G175).
+// scripted handler step vocabulary (TODO G211).
 
 // ---------- small helpers ----------
 
@@ -825,7 +825,7 @@ fn tpj_fs_read_file(fs: &TpjFs, path: Str) -> Option<Str> {
     return Some(fs.entries[idx].content);
 }
 
-// Plugin_ocaml mirror (TODO G173).
+// Plugin_ocaml mirror (TODO G209).
 fn tpj_has_js_extension(path: Str) -> bool {
     let lower: Str = tpj_lowercase_ascii(path);
     if tpj_ends_with(lower, tpj_s(".js")) { return true; };

@@ -2919,3 +2919,178 @@ lib/plugin.ml and lib/ai_freeform.ml.
 
 load takes a path_exists fact instead of stat-ing the
 path; the oracle creates a real file (plug1) and a real
+## G209 tui_plugin_js 的 Plugin_ocaml 本地镜像与 fs 事实注入
+
+`tui_plugin_js.ml` 依赖 `Plugin_ocaml`（classify/resolve_tui_entry 与
+错误文案）与真实文件系统（Sys.file_exists/is_directory、Unix.stat
+exec 位、open_in 读 package.json）。plugin_ocaml crate 尚未落地，
+故本 crate 内以 tpj_classify/tpj_resolve_tui_entry 等本地镜像逐行
+复刻其逻辑（扩展名分类、exports "./tui" 字符串/条件对象解析、
+main、index 回退），oracle 侧编译真实 plugin_ocaml.ml 差分覆盖。
+文件系统以 TpjFs 事实表注入（kind 0=dir 1=reg 2=other
+3=dangling、exec 位、内容）；符号链接跟随在事实表层预解，EACCES
+等权限臂未建模（见 G212）。plugin_ocaml 落地后须对齐删除镜像。
+TODO 引用：文件头与 Plugin_ocaml mirror 段落注释。
+
+## G210 tui_plugin_js 的进程/管道/select/时钟脚本化
+
+原版以 Unix.create_process_env 拉起 node/bun/ocaml 插件进程，
+经管道做阻塞/非阻塞读（Unix.select + 截止时间）、写与
+waitpid 回收。本 crate 以 TpjHost 脚本事件注入：chunk/EOF/
+timeout/read-error 事件序列、pending 行队列、写失败点
+（write_fails_at）与 Broken pipe 文案；host_read_line 的
+remaining<=0 不读、pending 先行、EOF 语义与 host_poll_dialog
+的单次 select+read、inbuf 不预查均逐控制流镜像。oracle 侧以
+bash 假插件（tests/fake_plugin.sh）走真实管道并钉
+Sys.sigpipe=Signal_ignore（默认 SIGPIPE 杀进程 rc141，模块内
+Sys_error 捕获面要求忽略后写失败为 "Broken pipe"）。未建模：
+stderr 排空与 waitpid 的时序观测、load 的 TOCTOU 复查臂
+（resolve 后 file_exists 再查在事实表下恒真）、真实时钟的
+截止时间算术（脚本以 timeout_positive 布尔注入）。进程面
+统一后复核。TODO 引用：文件头注释。
+
+## G211 tui_plugin_js 的 dialog 闭包描述符化
+
+原版 dialog_request 携带 search_fn/action_fn 闭包，宿主在
+handler 内调用并经 dialog_search/dialog_action 往返。SLA 子集
+无一等闭包，故 TpjDialogRequest 以 has_search/has_action 布尔
+描述，宿主侧以 TpjHandler 脚本步骤词汇注入（kind 0=poll
+1=search 2=action、query/index/selected），handler 日志行由
+crate 内 tpj_dump_* 格式化与 oracle 同文。嵌套 dialog 的递归
+handler 调用与 dialog_result 应答顺序逐行镜像。闭包面统一后
+复核。TODO 引用：文件头注释。
+
+## G212 Sys.is_directory 仅建模 ENOENT 臂
+
+OCaml Sys.is_directory 对不存在路径抛
+Sys_error("<path>: No such file or directory")（resolve_entry
+缺失路径抛错而非返回 None，差分已钉）。本 crate 的
+tpj_fs_is_dir 以 TpjFs 事实表镜像：缺失条目返回 raised 与
+逐字文案；EACCES/ENOTDIR 等其他 errno 臂在 root 差分环境下
+不可观测，未建模。TODO 引用：文件头注释。
+
+## G213 tool_task 的 Agent/Permission/Session 镜像与回调脚本化
+
+lib/tool_task.ml 依赖 Agent（registry/get/list）、Permission
+（from_rules/evaluate 的 wildcard 机器）、Session/Session_store
+与 Message（id/clock）。agent 与 session_store crate 在其他批次
+在飞，故本 crate 本地镜像同面：Permission 逐字复刻
+code_units/fold_unit/match_tokens、" *" 后缀可选组、
+artifact_publish explicit 怪癖与 ignores_case 的
+windows/machine/workspace 判定（platform_ignores_case 在
+Linux 差分宿主恒假、macOS /System 探针未建模）；Session 以
+确定性计数器建模（ses_stub_N/msg_N/now_ms 自 1001），与
+oracle 桩同口径。execute 的 authorize/resolve_model/
+is_running/admit/switch/create_child 与 question 的 ask 以
+脚本描述符注入（TtExecScript/TtQFormState），可观测调用以
+log 行记录与 oracle 同文。真 crate 落地后复核替换。TODO
+引用：文件头注释与各镜像段头。
+
+## G214 Question.Cancelled 异常以结果 kind 镜像
+
+原版 Question.execute 在 Cancelled None 时抛 Cancelled 异常
+（无消息的驳回是 defect、非模型面输出）。SLA 子集无异常，
+故 TtQResult 以 kind 2 表示 raised，harness 打印
+"raised cancelled" 与 oracle 的 try/with 同文。异常面统一后
+复核。TODO 引用：文件头注释与 TtQFormState 注释。
+
+- G179 (codemode_ocaml): expr/value arenas with index handles and
+  env snapshots (Vec<CoBinding>, newest last) model the OCaml
+  recursive AST/value/closure types; closure capture copies the env
+  vector (behavior-equal since bindings are immutable).
+- G180 (codemode_ocaml): host surface (call_tool/search/log/host_call)
+  is a scripted CoHost with the same rule table as the oracle driver
+  (tool read/grep/echo/fail, fetch h1 handles, agent/worker/bun
+  rules); re-verify when the real host layer unifies. Thread-based
+  `all` is sequentialized (G181).
+- G181 (codemode_ocaml): `all` runs thunks sequentially in index
+  order instead of Thread.create per thunk; observable results and
+  first-failure (lowest index) match, but hostlog interleaving under
+  real concurrency is not modeled.
+- G182 (codemode_ocaml): lexer crash arms modeled as parse errors:
+  integer literal overflow (OCaml int_of_string Failure) yields
+  error "int_of_string", and a trailing backslash in a string
+  literal (OCaml out-of-bounds) yields "unterminated string"; the
+  differential avoids both arms. JSON parse errors use a local
+  mirror of lib/json.ml (jsonm has no error detail); float NaN
+  results canonicalized to the x86 indefinite QNaN sign OCaml
+  prints (-nan).
+
+- G183 (variant): protocol/spell closures modeled as protocol and
+  spell ids dispatched by va_protocol_run / va_spell_into /
+  va_budget_spell_into (overlay written field-wise into &VaOverlay
+  to stay under the fn-size limit). parse_digits overflow (OCaml
+  int_of_string Failure on absurd digit runs in model ids) is
+  modeled as no match; the differential avoids such ids.
+
+- G184: server_seed mirrors the Config / Config_load /
+  Instructions (frontmatter YAML incl. flow parsing, anchors,
+  merge keys, block scalars) / Mcp / Mcp_wiring / Plugin
+  (builtin gating + info JSON) / Permission
+  (policy_blocked_message) / Auth_login / Server_gap surfaces
+  locally (SsConfig/SsCfgEntry/SsYaml arena/SsPrompt/
+  ss_plugin_builtin_enabled/SsFormField/SsState); the oracle
+  compiles the real server_seed against stub surfaces extracted
+  verbatim from the lib modules. Re-verify against the real
+  modules once they land as crates. Config.info_to_json covers
+  only the modeled Config fields (enterprise/automations/
+  policies/watcher/lsp/media/tool_output/mcp/compaction/
+  commands/references/websearch/plugins/worktree/warming/
+  experimental, in real order); the remaining Config fields
+  (shell/model/agents/...) are not modeled in SsConfig.
+- G185: server_seed host surfaces are injected models:
+  scan_markdown_commands runs over SsFs facts (readdir order =
+  fact order; stat/read failures modeled as not-a-directory /
+  skipped file), git_worktrees parses injected porcelain lines
+  (the git subprocess, Filename.quote and Unix_error arms are
+  not modeled), evaluate_template's run_shell is the scripted
+  SsShell rule table, and resolve_flags takes the
+  OPENCODE_FLAGS value directly instead of Sys.getenv_opt.
+- G186: server_seed YAML double-quoted scalars mirror
+  Scanf.unescaped (decimal/hex/octal escapes); on an invalid
+  escape the original falls back to the raw inner text, which
+  the port reproduces. YAML numbers mirror the original float
+  accumulation (base/sexagesimal paths compute in f64, final
+  path uses exact decimal parsing); %.15g / string_of_float
+  use exact bignum rounding (ss_format_g_prec).
+- G187: server_seed form-field/method/integration shapes are
+  local mirrors (SsFormField with core/limits split and a
+  form-field arena referenced by index from SsMethod, because
+  by-value aggregate moves of the full record exceed the
+  fn-size limit); connections reuse the auth_models crate
+  types. Seed input is passed as split core/lists parts for
+  the same fn-size reason.
+- G188: provider_cohere dependency surfaces are local mirrors:
+  Provider_openai (error type, JSON helpers, contains_ci,
+  classify, framing_error), Provider_error (classify_failure
+  and its regex pattern tables), Turn (finish_reason/usage/
+  event types, with_raw), Stream (Json decoder, terminal
+  predicates, SSE parser) and Ai_core (media source/asset
+  types, base64_encode, Content_part). The oracle compiles
+  the real provider_cohere against stub surfaces extracted
+  verbatim from the lib modules. Re-verify against the real
+  modules once they land as crates.
+- G189: Provider_openai.request/body is reduced to a body
+  carrier ({ body_json }) in the oracle stub, so
+  compatibility_body's field filtering (max_completion_tokens
+  rename, store/parallel_tool_calls/prompt_cache_key removal)
+  is pinned exactly, but the real request-body construction
+  inside Provider_openai is not modeled by this crate.
+- G190: provider_cohere mirrors Provider_error's regex
+  engine (parse_re quirks, greedy Rep with empty-iteration
+  guard, capture completion order, lookahead/lookbehind via
+  continuation frames); an unsupported group construct that
+  the original rejects with failwith is modeled as Empty
+  (the pattern tables never use it). int_of_float conversion
+  clamps to the OCaml int range (out-of-range inputs are
+  avoided by the differential). The SSE 64MiB line/event
+  limits are modeled with the original framing messages but
+  are not exercised by the differential.
+- G191: Stream.Json numbers mirror int_of_string_opt
+  (63-bit range, underscores after the first digit) with a
+  float_of_string fallback via exact decimal parsing
+  (gn_float_bits_of_string); hex-float and inf/nan word
+  forms cannot occur inside the Stream number token charset.
+  Provider_cohere's request record is passed as split
+  core/tools/opts parts because by-value aggregate moves of
+  the full record exceed the fn-size limit.
