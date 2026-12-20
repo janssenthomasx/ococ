@@ -239,8 +239,10 @@ fn sr_big_mul_small(limbs: Vec<u64>, n: u64) -> Vec<u64> {
 }
 
 fn sr_big_digits(limbs: Vec<u64>) -> Str {
-    let out: Str = sr_i64_s(limbs[len(limbs) - 1] as i64);
-    let i: i64 = len(limbs) - 2;
+    let top: i64 = len(limbs) - 1;
+    while top > 0 && limbs[top] == 0 { top = top - 1; };
+    let out: Str = sr_i64_s(limbs[top] as i64);
+    let i: i64 = top - 1;
     while i >= 0 {
         let part: Str = sr_i64_s(limbs[i] as i64);
         let pad: i64 = 9 - (part.len as i64);
