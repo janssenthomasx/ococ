@@ -798,3 +798,42 @@ fn json_t_to_string_pretty(v: JsonT) -> Str {
     out = json_t_write_pretty(out, 0, v);
     return str_from_vec(out);
 }
+fn jval_clone_items(items: &Vec<JVal>) -> Vec<JVal> {
+    let out: Vec<JVal> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(jval_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jval_clone_fields(fields: &Vec<JField>) -> Vec<JField> {
+    let out: Vec<JField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JField { key: fields[i].key, value: jval_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Owned deep copy of a JVal, for callers that must keep using
+// the original after handing a copy to a by-value consumer.
+fn jval_clone(j: &JVal) -> JVal {
+    return match j {
+        JVal::JNull => { JVal::JNull },
+        JVal::JBool(b) => { JVal::JBool(b) },
+        JVal::JNumber(s) => { JVal::JNumber(s) },
+        JVal::JString(s) => { JVal::JString(s) },
+        JVal::JArray(items) => {
+            let its: Vec<JVal> = items;
+            JVal::JArray(jval_clone_items(&its))
+        },
+        JVal::JObject(fields) => {
+            let fs: Vec<JField> = fields;
+            JVal::JObject(jval_clone_fields(&fs))
+        }
+    };
+}
+
