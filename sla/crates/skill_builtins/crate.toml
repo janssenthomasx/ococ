@@ -1,0 +1,4 @@
+name = "skill_builtins"
+deps = ["str_util"]
+entry = "src/skill_builtins.sla"
+oracle = "lib/skill_builtins.ml"

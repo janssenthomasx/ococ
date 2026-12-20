@@ -1,0 +1,275 @@
+// Differential harness for skill_builtins: mirrors
+// oracle_skill_builtins.ml case-for-case. Canonical form
+// for a string s: len <= 200 -> "T:" + esc(s); else
+// "L:<len>:H:<fnv1a64 hex>:F:<esc first 40 bytes>
+// :E:<esc last 40 bytes>:S:<esc '#' header lines,
+// ';'-joined>". esc maps bytes < 32, > 126, and backslash
+// to \xNN.
+@import "../src/skill_builtins.sla";
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// sla string literals have no \x escape; build raw bytes.
+fn h_byte_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn h_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn h_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn h_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn h_hex_digit(n: i64) -> i64 {
+    if n < 10 { return 48 + n; };
+    return 87 + n;
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < h_len(s) {
+        let b: i64 = h_byte(s, i);
+        if b < 32 || b > 126 || b == 92 {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(h_hex_digit(b / 16) as u8);
+            out.push(h_hex_digit(b % 16) as u8);
+        };
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_fnv(s: Str) -> Str {
+    // FNV-1a 64 offset basis 14695981039346656037, composed
+    // from i64-range halves (SLA literals are i64-bounded).
+    let h: u64 = ((3421674724 as u64) << 32) | 2216829733;
+    let i: i64 = 0;
+    while i < h_len(s) {
+        h = (h ^ (h_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let k: i64 = 15;
+    while k >= 0 {
+        let nib: u64 = (h >> ((k * 4) as u64)) & 15;
+        out.push(h_hex_digit(nib as i64) as u8);
+        k = k - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_headers(s: Str) -> Str {
+    let out: Str = h_s("");
+    let first: bool = true;
+    let i: i64 = 0;
+    let n: i64 = h_len(s);
+    while i < n {
+        let j: i64 = i;
+        while j < n && h_byte(s, j) != 10 {
+            j = j + 1;
+        }
+        if j > i && h_byte(s, i) == 35 {
+            if !first { out = str_cat(out, h_s(";")); };
+            first = false;
+            out = str_cat(out, h_esc(h_sub(s, i, j - i)));
+        };
+        i = j + 1;
+    }
+    return out;
+}
+
+fn h_int_to_str(v: i64) -> Str {
+    if v == 0 { return h_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn h_canon(s: Str) -> Str {
+    let n: i64 = h_len(s);
+    if n <= 200 {
+        return str_cat(h_s("T:"), h_esc(s));
+    };
+    let out: Str = str_cat(h_s("L:"), h_int_to_str(n));
+    out = str_cat(out, h_s(":H:"));
+    out = str_cat(out, h_fnv(s));
+    out = str_cat(out, h_s(":F:"));
+    out = str_cat(out, h_esc(h_sub(s, 0, 40)));
+    out = str_cat(out, h_s(":E:"));
+    out = str_cat(out, h_esc(h_sub(s, n - 40, 40)));
+    out = str_cat(out, h_s(":S:"));
+    out = str_cat(out, h_headers(s));
+    return out;
+}
+
+fn h_line(tag: Str, value: Str) {
+    str_println(str_cat(tag, str_cat(h_s("="), h_canon(value))));
+}
+
+fn h_bline(tag: Str, b: bool) {
+    let v: Str = h_s("false");
+    if b { v = h_s("true"); };
+    str_println(str_cat(tag, str_cat(h_s("="), v)));
+}
+
+fn h_iline(tag: Str, v: i64) {
+    str_println(str_cat(tag, str_cat(h_s("="), h_int_to_str(v))));
+}
+
+fn h_oline(tag: Str, value: Option<Str>) {
+    match value {
+        None => { str_println(str_cat(tag, h_s("=none"))); },
+        Some(v) => {
+            str_println(str_cat(tag, str_cat(h_s("=some:"), h_canon(v))));
+        },
+    }
+}
+
+fn h_tag_idx(prefix: string, i: i64) -> Str {
+    return str_cat(h_s(prefix), h_int_to_str(i));
+}
+
+fn h_opt_equal(value: Option<Str>, want: Str) -> bool {
+    match value {
+        None => { return false; },
+        Some(v) => { return str_equal(v, want); },
+    }
+}
+
+fn h_texts() {
+    h_line(h_s("md:opencode_md"), sb_opencode_md());
+    h_line(h_s("md:opencode_api_md"), sb_opencode_api_md());
+    h_line(h_s("md:report_md"), sb_report_md());
+    h_line(h_s("md:codemode_agents_md"), sb_codemode_agents_md());
+    h_line(h_s("md:browser_md"), sb_browser_md());
+    h_line(h_s("desc:opencode"), sb_opencode_description());
+    h_line(h_s("desc:report"), sb_report_description());
+    h_line(h_s("desc:codemode_agents"), sb_codemode_agents_description());
+    h_line(h_s("desc:browser"), sb_browser_description());
+}
+
+fn h_files() {
+    let files: Vec<SbApiFile> = sb_api_files();
+    h_iline(h_s("count"), sb_api_file_count());
+    let i: i64 = 0;
+    while i < len(files) {
+        h_line(str_cat(h_tag_idx("f", i), h_s("p")), files[i].path);
+        h_line(str_cat(h_tag_idx("f", i), h_s("c")), files[i].content);
+        i = i + 1;
+    }
+    let joined: Str = h_s("");
+    let j: i64 = 0;
+    while j < len(files) {
+        if j > 0 { joined = str_cat(joined, h_s(";")); };
+        joined = str_cat(joined, files[j].path);
+        j = j + 1;
+    }
+    h_line(h_s("paths"), joined);
+    let total: i64 = 0;
+    let k: i64 = 0;
+    while k < len(files) {
+        total = total + h_len(files[k].path) + h_len(files[k].content);
+        k = k + 1;
+    }
+    h_iline(h_s("total"), total);
+}
+
+fn h_lookups() {
+    let files: Vec<SbApiFile> = sb_api_files();
+    let i: i64 = 0;
+    while i < len(files) {
+        h_oline(h_tag_idx("lk", i), sb_api_lookup(files[i].path));
+        i = i + 1;
+    }
+    let misses: Vec<Str> = Vec::new();
+    misses.push(h_s(""));
+    misses.push(h_s("api.md "));
+    misses.push(h_s("API.md"));
+    misses.push(h_s("api/agent"));
+    misses.push(h_s("api//agent.md"));
+    misses.push(h_s("/api/agent.md"));
+    misses.push(h_s("api/agent.md/"));
+    misses.push(h_s("api/session.md"));
+    misses.push(h_s("opencode/api.md"));
+    misses.push(h_s("api/session/index"));
+    misses.push(h_s("api/worktree.mdx"));
+    misses.push(h_s(" api.md"));
+    misses.push(h_s("api\\agent.md"));
+    misses.push(str_cat(h_s("api.md"), h_byte_str(10)));
+    misses.push(h_s("api/session/message.md "));
+    misses.push(h_s("api/session/messag.md"));
+    misses.push(h_s("api/session/message.mdd"));
+    misses.push(h_s("API/AGENT.MD"));
+    misses.push(str_cat(h_s("api.md"), h_byte_str(0)));
+    let m: i64 = 0;
+    while m < len(misses) {
+        h_oline(h_tag_idx("lk-miss", m), sb_api_lookup(misses[m]));
+        m = m + 1;
+    }
+    let uniq: i64 = 0;
+    let u: i64 = 0;
+    while u < len(files) {
+        if h_opt_equal(sb_api_lookup(files[u].path), files[u].content) {
+            uniq = uniq + 1;
+        };
+        u = u + 1;
+    }
+    h_iline(h_s("uniq"), uniq);
+}
+
+fn h_bounds() {
+    h_oline(h_s("at-1p"), sb_api_path_at(-1));
+    h_oline(h_s("at-1c"), sb_api_content_at(-1));
+    h_oline(h_s("at0p"), sb_api_path_at(0));
+    h_oline(h_s("at0c"), sb_api_content_at(0));
+    h_oline(h_s("at33p"), sb_api_path_at(33));
+    h_oline(h_s("at33c"), sb_api_content_at(33));
+    h_oline(h_s("at34p"), sb_api_path_at(34));
+    h_oline(h_s("at34c"), sb_api_content_at(34));
+    h_oline(h_s("at100p"), sb_api_path_at(100));
+    h_oline(h_s("at100c"), sb_api_content_at(100));
+    h_oline(h_s("at-100p"), sb_api_path_at(-100));
+    let files: Vec<SbApiFile> = sb_api_files();
+    let i: i64 = 0;
+    while i < len(files) {
+        let ok: bool = h_opt_equal(sb_api_path_at(i), files[i].path)
+            && h_opt_equal(sb_api_content_at(i), files[i].content);
+        h_bline(h_tag_idx("eq", i), ok);
+        i = i + 1;
+    }
+}
+
+fn main() {
+    h_texts();
+    h_files();
+    h_lookups();
+    h_bounds();
+}
