@@ -4752,3 +4752,54 @@ never sets one). Namespace tool entries are not
 mirrored (unreachable from provider_meta's own face).
 When the dependency crates land, rewire to them and
 rerun the differential.
+
+## AE4-credential_chain-1 host face (batch AE4)
+credential_chain's host faces are injected through CcWorld:
+getenv pairs, file contents (has=false models a read
+failure, including read of a directory), directory listings
+(ok=false models Sys.readdir raising; entry order is the
+injected order, where the oracle's real readdir order is
+filesystem-dependent -- the SSO cache scan result is
+order-independent in the differential because exactly one
+cache file matches), scripted Http_engine.request outcomes
+(Error message, or collected raw/stderr/exited0), scripted
+process outcomes (WEXITED 0 / other status / Unix_error
+message), the clock (now_sec for Unix.time and
+datetime_now's gmtime), and modeled temp files
+(/tmp/opencode-cred-<n>.tmp, content recorded, removal
+counted; the oracle verifies the real 0o600 mode and
+removal). Popping an empty queue yields Error "" for both
+http and run. The Http_engine deadline argument
+(gettimeofday + timeout) is not recorded; the timeout
+itself is observable in the curl argv (--max-time) and is
+compared there. Http/run call logs are compared grouped
+(http lines, then run lines), not interleaved.
+
+## AE4-credential_chain-2 signing face (batch AE4)
+Provider_bedrock.sign_request (with sha256_raw/hex,
+hmac_sha256, split_url, uri_encode, canonical_query) is
+ported locally in the credential_chain crate, since
+provider_bedrock is not a ported crate yet; the oracle
+compiles the verbatim extract. Pure sign_request cases
+compare headers byte-exactly (including signature);
+assume-role flow cases canonicalize the wall-clock
+datetime, scope date and signature in the http log
+because the oracle signs with real time while the SLA
+world clock is fixed. When provider_bedrock lands, rewire
+to it and rerun the differential.
+
+## AE4-credential_chain-3 process/JWT face (batch AE4)
+run's pipe/thread plumbing is modeled by the scripted
+outcome; the oracle really executes /bin/sh
+credential_process commands (recording the canonical run
+line through the command itself) and a fake openssl on
+PATH that records argv/stdin/key-file and prints fixed
+signature bytes, so argv, stdin, key content/mode/removal
+and exit-status handling are compared, while a real RSA
+signature is not. The JWT signing input is compared via
+its decoded header (exact) and claims (iss/scope/aud and
+exp-iat=3600); the absolute iat/exp and the assertion in
+the token POST body are canonicalized because the oracle
+uses real time. write_temp failure modes (temp_file /
+openfile raising) are not modeled; the original lets them
+propagate.

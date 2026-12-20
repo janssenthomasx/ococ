@@ -222,4 +222,5 @@ members = [
     "server_events",
     "provider_responses",
     "server_media",
+    "credential_chain",
 ]
