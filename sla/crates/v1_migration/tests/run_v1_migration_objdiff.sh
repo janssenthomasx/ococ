@@ -85,9 +85,6 @@ step "native run"
 (ulimit -s unlimited; timeout 300 "$WORK/unit.bin" > "$EVIDENCE/v1_migration_sla.txt" 2> "$EVIDENCE/v1_migration_run.err") \
   || { echo "RUN FAILED"; tail -5 "$EVIDENCE/v1_migration_run.err"; exit 1; }
 step "sla lines: $(wc -l < "$EVIDENCE/v1_migration_sla.txt")"
-for f in v1_migration_ocaml v1_migration_sla; do
-  sed -i -E 's/ [0-9]+ -> "nan"/ NANBITS -> "nan"/' "$EVIDENCE/$f.txt"
-done
 
 if diff -u "$EVIDENCE/v1_migration_ocaml.txt" "$EVIDENCE/v1_migration_sla.txt" > "$EVIDENCE/v1_migration_diff.txt"; then
   echo "PASS v1_migration object-mode differential: $(wc -l < "$EVIDENCE/v1_migration_ocaml.txt") lines, 0 diff" | tee "$EVIDENCE/v1_migration_verdict.txt"
@@ -106,7 +103,6 @@ if timeout 300 "$SA" build-asm "$WORK/unit.sa" -o "$WORK/unit_whole.s" 2> "$EVID
   if as -o "$WORK/unit_whole.o" "$WORK/unit_whole.s" 2>> "$EVIDENCE/v1_migration_whole_build.err" \
      && ld -o "$WORK/unit_whole.bin" "$WORK/unit_whole.o" 2>> "$EVIDENCE/v1_migration_whole_build.err"; then
     if (ulimit -s unlimited; timeout 300 "$WORK/unit_whole.bin" > "$EVIDENCE/v1_migration_whole.txt" 2> "$EVIDENCE/v1_migration_whole_run.err"); then
-      sed -i -E 's/ [0-9]+ -> "nan"/ NANBITS -> "nan"/' "$EVIDENCE/v1_migration_whole.txt"
       if diff -u "$EVIDENCE/v1_migration_ocaml.txt" "$EVIDENCE/v1_migration_whole.txt" > "$EVIDENCE/v1_migration_whole_diff.txt"; then
         whole_note="whole-program leg PASS: $(wc -l < "$EVIDENCE/v1_migration_whole.txt") lines, 0 diff"
       else

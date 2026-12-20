@@ -98,7 +98,10 @@ let float_cases =
     1.7976931348623157e308;
     infinity;
     neg_infinity;
-    nan;
+    (* nan pinned by bits: bare [nan] payload differs by OCaml
+       version (4.14.1: 0x7ff0000000000001, 5.3.0: 0x7ff8000000000001);
+       pin to the 4.14.1 payload so the probe is platform-stable *)
+    Int64.float_of_bits 0x7ff0000000000001L;
     123456789.123456789;
     2.675;
     1e20;
