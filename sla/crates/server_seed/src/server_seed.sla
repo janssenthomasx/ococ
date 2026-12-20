@@ -1,0 +1,4299 @@
+// Port of lib/server_seed.ml: server list-endpoint seeding.
+// Encodes config commands/references/policies, discovered skills,
+// MCP statuses, plugin inventory, integrations, git worktrees into
+// the schema Info shapes and seeds the server collections.
+//
+// Modeling notes (TODO G184-G187):
+// - Dependency surfaces without crates yet (Config, Config_load,
+//   Instructions frontmatter YAML, Mcp/Mcp_wiring, Plugin builtin
+//   gating, Auth_login, Server_gap state) are mirrored locally;
+//   the differential oracle compiles the real server_seed against
+//   stub surfaces extracted verbatim from the lib modules.
+// - scan_markdown_commands runs over injected fs facts (SsFs);
+//   git_worktrees parses injected porcelain lines; the git
+//   subprocess and Sys.readdir/stat are host surfaces.
+// - evaluate_template's run_shell is a scripted runner (SsShell).
+// - resolve_flags takes the OPENCODE_FLAGS value directly.
+
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../generation/src/generation.sla";
+@import "../../repository/src/repository.sla";
+@import "../../auth_models/src/auth_models.sla";
+
+fn ss_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ss_int_to_str(n: i64) -> Str {
+    if n == 0 {
+        return ss_s("0");
+    };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg {
+        m = 0 - n;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_byte(s: Str, i: i64) -> i64 {
+    if i < 0 || i >= s.len as i64 {
+        return 0 - 1;
+    };
+    return str_byte(s, i as u64);
+}
+
+fn ss_sub(s: Str, start: i64, count: i64) -> Str {
+    if count <= 0 {
+        return ss_s("");
+    };
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn ss_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    let stop: i64 = s.len as i64;
+    while start < stop && ss_is_space_byte(ss_byte(s, start)) {
+        start = start + 1;
+    }
+    while stop > start && ss_is_space_byte(ss_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return ss_sub(s, start, stop - start);
+}
+
+fn ss_is_space_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+}
+
+fn ss_contains(s: Str, needle: Str) -> bool {
+    if needle.len == 0 {
+        return true;
+    };
+    if needle.len > s.len {
+        return false;
+    };
+    let n: i64 = needle.len as i64;
+    let i: i64 = 0;
+    while i + n <= s.len as i64 {
+        if str_equal(ss_sub(s, i, n), needle) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_contains_byte(s: Str, b: i64) -> bool {
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        if ss_byte(s, i) == b {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len {
+        return false;
+    };
+    return str_equal(ss_sub(s, 0, prefix.len as i64), prefix);
+}
+
+fn ss_ends_with(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len {
+        return false;
+    };
+    return str_equal(ss_sub(s, s.len as i64 - suffix.len as i64, suffix.len as i64), suffix);
+}
+
+fn ss_index_of(s: Str, b: i64) -> i64 {
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        if ss_byte(s, i) == b {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ss_index_from(s: Str, from: i64, b: i64) -> i64 {
+    let i: i64 = from;
+    while i < s.len as i64 {
+        if ss_byte(s, i) == b {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ss_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= s.len as i64 {
+        if i == s.len as i64 || ss_byte(s, i) == sep {
+            out.push(ss_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ss_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 {
+            out = str_cat(out, sep);
+        };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = ss_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = a.len as i64;
+    if b.len as i64 < n {
+        n = b.len as i64;
+    };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = ss_byte(a, i) - ss_byte(b, i);
+        if d != 0 {
+            return d;
+        };
+        i = i + 1;
+    }
+    return (a.len as i64) - (b.len as i64);
+}
+
+// ---------- float formatting (Printf %.*g, string_of_float) ----------
+
+fn ss_digits_of(m: i64, prec: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 1;
+    let i: i64 = 0;
+    while i < prec - 1 {
+        div = div * 10;
+        i = i + 1;
+    }
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_trim_zeros(s: Str) -> Str {
+    let stop: i64 = s.len as i64;
+    while stop > 0 && ss_byte(s, stop - 1) == 48 {
+        stop = stop - 1;
+    }
+    return ss_sub(s, 0, stop);
+}
+
+fn ss_format_g_prec(bits: i64, prec: i64) -> Str {
+    let neg: bool = bits < 0;
+    let exp_field: i64 = (bits >> 52) & 2047;
+    let frac_field: i64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg {
+                return ss_s("-nan");
+            };
+            return ss_s("nan");
+        };
+        if neg {
+            return ss_s("-inf");
+        };
+        return ss_s("inf");
+    };
+    let f: f64 = f64_from_bits(bits);
+    if f == 0.0 {
+        if neg {
+            return ss_s("-0");
+        };
+        return ss_s("0");
+    };
+    let a: f64 = f;
+    if neg {
+        a = 0.0 - f;
+    };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: GnParts = gn_f64_parts(a);
+    let lo: i64 = 1;
+    let i: i64 = 0;
+    while i < prec - 1 {
+        lo = lo * 10;
+        i = i + 1;
+    }
+    let m: i64 = gn_round_scaled_int(parts.m, parts.e, (prec - 1) - e10);
+    if m >= lo * 10 {
+        m = lo;
+        e10 = e10 + 1;
+    } else if m < lo {
+        e10 = e10 - 1;
+        m = gn_round_scaled_int(parts.m, parts.e, (prec - 1) - e10);
+        if m >= lo * 10 {
+            m = lo;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = ss_digits_of(m, prec);
+    let out: Str = ss_s("");
+    if neg {
+        out = ss_s("-");
+    };
+    if e10 >= -4 && e10 < prec {
+        if e10 >= 0 {
+            out = str_cat(out, ss_sub(digits, 0, e10 + 1));
+            let frac: Str = ss_trim_zeros(ss_sub(digits, e10 + 1, prec - e10 - 1));
+            if frac.len > 0 {
+                out = str_cat(out, ss_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, ss_s("0."));
+            let zi: i64 = 0;
+            while zi < 0 - e10 - 1 {
+                out = str_cat(out, ss_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, ss_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, ss_sub(digits, 0, 1));
+    let frac: Str = ss_trim_zeros(ss_sub(digits, 1, prec - 1));
+    if frac.len > 0 {
+        out = str_cat(out, ss_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, ss_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, ss_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, ss_s("+"));
+    };
+    if e10 < 10 {
+        out = str_cat(out, ss_s("0"));
+    };
+    out = str_cat(out, ss_int_to_str(e10));
+    return out;
+}
+
+fn ss_string_of_float(bits: i64) -> Str {
+    let text: Str = ss_format_g_prec(bits, 12);
+    if ss_contains_byte(text, 46) || ss_contains_byte(text, 101) || ss_contains_byte(text, 110) {
+        return text;
+    };
+    return str_cat(text, ss_s("."));
+}
+
+fn ss_float_is_integer(bits: i64) -> bool {
+    let exp_field: i64 = (bits >> 52) & 2047;
+    if exp_field == 2047 {
+        return false;
+    };
+    let f: f64 = f64_from_bits(bits);
+    if exp_field == 0 {
+        return f == 0.0;
+    };
+    let e: i64 = exp_field - 1023;
+    if e < 0 {
+        return false;
+    };
+    if e >= 52 {
+        return true;
+    };
+    let frac: i64 = bits & 4503599627370495;
+    let mask: i64 = (1 << (52 - e)) - 1;
+    return (frac & mask) == 0;
+}
+
+fn ss_yaml_number_json(bits: i64) -> Str {
+    let f: f64 = f64_from_bits(bits);
+    let af: f64 = f;
+    if af < 0.0 {
+        af = 0.0 - af;
+    };
+    if ss_float_is_integer(bits) && af < 1000000000000000.0 {
+        return ss_int_to_str(f as i64);
+    };
+    return ss_format_g_prec(bits, 15);
+}
+
+// ---------- YAML values (Instructions frontmatter mirror) ----------
+
+struct SsYamlField {
+    key: Str,
+    value: i64,
+}
+
+struct SsYaml {
+    kind: i64,
+    s: Str,
+    b: bool,
+    bits: i64,
+    items: Vec<i64>,
+    fields: Vec<SsYamlField>,
+}
+
+struct SsAnchor {
+    name: Str,
+    value: i64,
+}
+
+struct SsYamlState {
+    nodes: Vec<SsYaml>,
+    anchors: Vec<SsAnchor>,
+}
+
+fn ss_yaml_new(state: &SsYamlState, kind: i64) -> i64 {
+    state.nodes.push(SsYaml { kind: kind, s: ss_s(""), b: false, bits: 0, items: Vec::new(), fields: Vec::new() });
+    return len(state.nodes) - 1;
+}
+
+fn ss_yaml_str(state: &SsYamlState, s: Str) -> i64 {
+    let v: i64 = ss_yaml_new(state, 0);
+    state.nodes[v].s = s;
+    return v;
+}
+
+fn ss_yaml_bool(state: &SsYamlState, b: bool) -> i64 {
+    let v: i64 = ss_yaml_new(state, 1);
+    state.nodes[v].b = b;
+    return v;
+}
+
+fn ss_yaml_num(state: &SsYamlState, bits: i64) -> i64 {
+    let v: i64 = ss_yaml_new(state, 2);
+    state.nodes[v].bits = bits;
+    return v;
+}
+
+fn ss_yaml_anchor_get(state: &SsYamlState, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.anchors) {
+        if str_equal(state.anchors[i].name, name) {
+            return state.anchors[i].value;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ss_yaml_anchor_set(state: &SsYamlState, name: Str, value: i64) {
+    let i: i64 = 0;
+    while i < len(state.anchors) {
+        if str_equal(state.anchors[i].name, name) {
+            state.anchors[i].value = value;
+            return;
+        };
+        i = i + 1;
+    }
+    state.anchors.push(SsAnchor { name: name, value: value });
+}
+
+struct SsOptStr {
+    has: bool,
+    value: Str,
+}
+
+fn ss_unescaped(inner: Str) -> SsOptStr {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < inner.len as i64 {
+        let c: i64 = ss_byte(inner, i);
+        if c != 92 {
+            out.push(c as u8);
+            i = i + 1;
+            continue;
+        };
+        if i + 1 >= inner.len as i64 {
+            return SsOptStr { has: false, value: ss_s("") };
+        };
+        let e: i64 = ss_byte(inner, i + 1);
+        if e == 110 {
+            out.push(10);
+            i = i + 2;
+        } else if e == 116 {
+            out.push(9);
+            i = i + 2;
+        } else if e == 114 {
+            out.push(13);
+            i = i + 2;
+        } else if e == 98 {
+            out.push(8);
+            i = i + 2;
+        } else if e == 115 {
+            out.push(32);
+            i = i + 2;
+        } else if e == 92 || e == 34 || e == 39 {
+            out.push(e as u8);
+            i = i + 2;
+        } else if e >= 48 && e <= 57 {
+            if i + 3 >= inner.len as i64 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            let d1: i64 = ss_byte(inner, i + 2);
+            let d2: i64 = ss_byte(inner, i + 3);
+            if d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            let v: i64 = (e - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
+            if v > 255 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            out.push(v as u8);
+            i = i + 4;
+        } else if e == 120 {
+            if i + 3 >= inner.len as i64 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            let h1: i64 = ss_hex_val(ss_byte(inner, i + 2));
+            let h2: i64 = ss_hex_val(ss_byte(inner, i + 3));
+            if h1 < 0 || h2 < 0 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            out.push((h1 * 16 + h2) as u8);
+            i = i + 4;
+        } else if e == 111 {
+            if i + 4 >= inner.len as i64 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            let o1: i64 = ss_byte(inner, i + 2) - 48;
+            let o2: i64 = ss_byte(inner, i + 3) - 48;
+            let o3: i64 = ss_byte(inner, i + 4) - 48;
+            if o1 < 0 || o1 > 7 || o2 < 0 || o2 > 7 || o3 < 0 || o3 > 7 {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            out.push((o1 * 64 + o2 * 8 + o3) as u8);
+            i = i + 5;
+        } else {
+            return SsOptStr { has: false, value: ss_s("") };
+        };
+    }
+    return SsOptStr { has: true, value: str_from_vec(out) };
+}
+
+fn ss_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    };
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    };
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    };
+    return 0 - 1;
+}
+
+fn ss_yaml_unquote(value: Str) -> SsOptStr {
+    if value.len >= 2 && ss_byte(value, 0) == 34 && ss_byte(value, value.len as i64 - 1) == 34 {
+        let inner: Str = ss_sub(value, 1, value.len as i64 - 2);
+        let unescaped: SsOptStr = ss_unescaped(inner);
+        if unescaped.has {
+            return unescaped;
+        };
+        return SsOptStr { has: true, value: inner };
+    };
+    if value.len >= 2 && ss_byte(value, 0) == 39 && ss_byte(value, value.len as i64 - 1) == 39 {
+        let inner: Str = ss_sub(value, 1, value.len as i64 - 2);
+        let out: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < inner.len as i64 {
+            if ss_byte(inner, i) == 39 && i + 1 < inner.len as i64 && ss_byte(inner, i + 1) == 39 {
+                out.push(39);
+                i = i + 2;
+            } else {
+                out.push(ss_byte(inner, i) as u8);
+                i = i + 1;
+            };
+        }
+        return SsOptStr { has: true, value: str_from_vec(out) };
+    };
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+// ---------- YAML number / timestamp / plain resolution ----------
+
+struct SsNumResult {
+    ok: bool,
+    bits: i64,
+}
+
+fn ss_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn ss_all_digits(s: Str) -> bool {
+    if s.len == 0 {
+        return false;
+    };
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        if !ss_is_digit(ss_byte(s, i)) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ss_yaml_of_base(s: Str, base: f64, signed: i64) -> SsNumResult {
+    let acc: f64 = 0.0;
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let c: i64 = ss_byte(s, i);
+        let d: i64 = ss_hex_val(c);
+        if d < 0 || (d as f64) >= base {
+            return SsNumResult { ok: false, bits: 0 };
+        };
+        acc = acc * base + (d as f64);
+        i = i + 1;
+    }
+    if signed < 0 {
+        acc = 0.0 - acc;
+    };
+    return SsNumResult { ok: true, bits: f64_to_bits(acc) };
+}
+
+fn ss_yaml_sexagesimal(text: Str, signed: i64) -> SsNumResult {
+    let parts: Vec<Str> = ss_split(text, 58);
+    if len(parts) < 2 {
+        return SsNumResult { ok: false, bits: 0 };
+    };
+    let total: f64 = 0.0;
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 {
+            return SsNumResult { ok: false, bits: 0 };
+        };
+        let j: i64 = 0;
+        while j < part.len as i64 {
+            let c: i64 = ss_byte(part, j);
+            if !ss_is_digit(c) && c != 46 {
+                return SsNumResult { ok: false, bits: 0 };
+            };
+            j = j + 1;
+        }
+        let parsed: GnParse = gn_float_bits_of_string(part);
+        if !parsed.ok {
+            return SsNumResult { ok: false, bits: 0 };
+        };
+        total = total * 60.0 + f64_from_bits(parsed.bits as i64);
+        i = i + 1;
+    }
+    if signed < 0 {
+        total = 0.0 - total;
+    };
+    return SsNumResult { ok: true, bits: f64_to_bits(total) };
+}
+
+fn ss_yaml_number(value: Str) -> SsNumResult {
+    let cleaned: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < value.len as i64 {
+        let c: i64 = ss_byte(value, i);
+        if c != 95 {
+            cleaned.push(c as u8);
+        };
+        i = i + 1;
+    }
+    let text: Str = str_from_vec(cleaned);
+    let signed: i64 = 1;
+    let body: Str = text;
+    if body.len > 0 && ss_byte(body, 0) == 45 {
+        signed = 0 - 1;
+        body = ss_sub(body, 1, body.len as i64 - 1);
+    } else if body.len > 0 && ss_byte(body, 0) == 43 {
+        body = ss_sub(body, 1, body.len as i64 - 1);
+    };
+    if str_equal(body, ss_s(".inf")) || str_equal(body, ss_s(".Inf")) || str_equal(body, ss_s(".INF")) {
+        return SsNumResult { ok: true, bits: signed * 9218868437227405312 };
+    };
+    if body.len > 2 && ss_byte(body, 0) == 48 && (ss_byte(body, 1) == 120 || ss_byte(body, 1) == 88) {
+        return ss_yaml_of_base(ss_sub(body, 2, body.len as i64 - 2), 16.0, signed);
+    };
+    if body.len > 2 && ss_byte(body, 0) == 48 && (ss_byte(body, 1) == 111 || ss_byte(body, 1) == 79) {
+        return ss_yaml_of_base(ss_sub(body, 2, body.len as i64 - 2), 8.0, signed);
+    };
+    if body.len > 2 && ss_byte(body, 0) == 48 && (ss_byte(body, 1) == 98 || ss_byte(body, 1) == 66) {
+        return ss_yaml_of_base(ss_sub(body, 2, body.len as i64 - 2), 2.0, signed);
+    };
+    if body.len > 1 && ss_byte(body, 0) == 48 && ss_all_digits(body) {
+        return ss_yaml_of_base(body, 8.0, signed);
+    };
+    if ss_contains_byte(body, 58) {
+        return ss_yaml_sexagesimal(body, signed);
+    };
+    let parsed: GnParse = gn_float_bits_of_string(text);
+    if !parsed.ok {
+        return SsNumResult { ok: false, bits: 0 };
+    };
+    let has_digit_or_dot: bool = false;
+    let j: i64 = 0;
+    while j < text.len as i64 {
+        let c: i64 = ss_byte(text, j);
+        if ss_is_digit(c) || c == 46 {
+            has_digit_or_dot = true;
+        };
+        if !ss_is_digit(c) && c != 46 && c != 45 && c != 43 && c != 101 && c != 69 {
+            return SsNumResult { ok: false, bits: 0 };
+        };
+        j = j + 1;
+    }
+    if !has_digit_or_dot {
+        return SsNumResult { ok: false, bits: 0 };
+    };
+    return SsNumResult { ok: true, bits: parsed.bits as i64 };
+}
+
+fn ss_yaml_digits_at(value: Str, start: i64, count: i64) -> bool {
+    if start + count > value.len as i64 {
+        return false;
+    };
+    let i: i64 = 0;
+    while i < count {
+        if !ss_is_digit(ss_byte(value, start + i)) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ss_yaml_timestamp(value: Str) -> SsOptStr {
+    if !ss_yaml_digits_at(value, 0, 4) {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if ss_byte(value, 4) != 45 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if !ss_yaml_digits_at(value, 5, 2) {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if ss_byte(value, 7) != 45 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if !ss_yaml_digits_at(value, 8, 2) {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    let date: Str = ss_sub(value, 0, 10);
+    if value.len == 10 {
+        return SsOptStr { has: true, value: str_cat(date, ss_s("T00:00:00.000Z")) };
+    };
+    if value.len < 16 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    let sep: i64 = ss_byte(value, 10);
+    if sep != 84 && sep != 116 && sep != 32 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    let time: Str = ss_sub(value, 11, value.len as i64 - 11);
+    if !ss_yaml_digits_at(time, 0, 2) {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if ss_byte(time, 2) != 58 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if !ss_yaml_digits_at(time, 3, 2) {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    if time.len == 5 {
+        return SsOptStr { has: true, value: str_cat(str_cat(date, ss_s("T")), str_cat(time, ss_s(":00.000Z"))) };
+    };
+    if time.len >= 8 && ss_byte(time, 5) == 58 && ss_yaml_digits_at(time, 6, 2) {
+        let rest: Str = ss_sub(time, 8, time.len as i64 - 8);
+        if rest.len == 0 {
+            return SsOptStr { has: true, value: str_cat(str_cat(date, ss_s("T")), str_cat(time, ss_s(".000Z"))) };
+        };
+        if ss_byte(rest, 0) == 46 {
+            if ss_contains_byte(rest, 90) || ss_contains_byte(rest, 43) {
+                return SsOptStr { has: true, value: str_cat(str_cat(date, ss_s("T")), time) };
+            };
+            return SsOptStr { has: true, value: str_cat(str_cat(date, ss_s("T")), time) };
+        };
+        if ss_byte(rest, 0) == 90 || ss_byte(rest, 0) == 43 || ss_byte(rest, 0) == 45 {
+            return SsOptStr { has: true, value: str_cat(str_cat(date, ss_s("T")), time) };
+        };
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+fn ss_yaml_resolve_plain(state: &SsYamlState, value: Str) -> i64 {
+    if value.len == 0 || str_equal(value, ss_s("~")) || str_equal(value, ss_s("null")) || str_equal(value, ss_s("Null")) || str_equal(value, ss_s("NULL")) {
+        return ss_yaml_new(state, 3);
+    };
+    if str_equal(value, ss_s("true")) || str_equal(value, ss_s("True")) || str_equal(value, ss_s("TRUE")) || str_equal(value, ss_s("yes")) || str_equal(value, ss_s("Yes")) || str_equal(value, ss_s("YES")) || str_equal(value, ss_s("on")) || str_equal(value, ss_s("On")) || str_equal(value, ss_s("ON")) || str_equal(value, ss_s("y")) || str_equal(value, ss_s("Y")) {
+        return ss_yaml_bool(state, true);
+    };
+    if str_equal(value, ss_s("false")) || str_equal(value, ss_s("False")) || str_equal(value, ss_s("FALSE")) || str_equal(value, ss_s("no")) || str_equal(value, ss_s("No")) || str_equal(value, ss_s("NO")) || str_equal(value, ss_s("off")) || str_equal(value, ss_s("Off")) || str_equal(value, ss_s("OFF")) || str_equal(value, ss_s("n")) || str_equal(value, ss_s("N")) {
+        return ss_yaml_bool(state, false);
+    };
+    if str_equal(value, ss_s(".nan")) || str_equal(value, ss_s(".NaN")) || str_equal(value, ss_s(".NAN")) {
+        return ss_yaml_num(state, 9218868437227405312);
+    };
+    let ts: SsOptStr = ss_yaml_timestamp(value);
+    if ts.has {
+        return ss_yaml_str(state, ts.value);
+    };
+    let num: SsNumResult = ss_yaml_number(value);
+    if num.ok {
+        return ss_yaml_num(state, num.bits);
+    };
+    return ss_yaml_str(state, value);
+}
+
+struct SsPrefix {
+    has_anchor: bool,
+    anchor: Str,
+    has_tag: bool,
+    tag: Str,
+    rest: Str,
+}
+
+fn ss_yaml_split_prefix(value: Str) -> SsPrefix {
+    let out: SsPrefix = SsPrefix { has_anchor: false, anchor: ss_s(""), has_tag: false, tag: ss_s(""), rest: ss_trim(value) };
+    let go_on: bool = true;
+    while go_on {
+        let text: Str = ss_trim(out.rest);
+        if text.len == 0 || (ss_byte(text, 0) != 38 && ss_byte(text, 0) != 33) {
+            out.rest = text;
+            go_on = false;
+            continue;
+        };
+        let stop: i64 = 1;
+        while stop < text.len as i64 && !ss_yaml_prefix_stop(ss_byte(text, stop)) {
+            stop = stop + 1;
+        }
+        let token: Str = ss_sub(text, 0, stop);
+        if ss_byte(text, 0) == 38 {
+            out.has_anchor = true;
+            out.anchor = ss_sub(token, 1, token.len as i64 - 1);
+        } else {
+            out.has_tag = true;
+            out.tag = token;
+        };
+        out.rest = ss_sub(text, stop, text.len as i64 - stop);
+    }
+    return out;
+}
+
+fn ss_yaml_prefix_stop(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 91 || b == 123 || b == 44 || b == 93 || b == 125;
+}
+
+fn ss_yaml_str_tag_value(state: &SsYamlState, v: i64) -> i64 {
+    let kind: i64 = state.nodes[v].kind;
+    if kind == 0 {
+        return v;
+    };
+    if kind == 1 {
+        if state.nodes[v].b {
+            return ss_yaml_str(state, ss_s("true"));
+        };
+        return ss_yaml_str(state, ss_s("false"));
+    };
+    if kind == 2 {
+        let bits: i64 = state.nodes[v].bits;
+        if ss_float_is_integer(bits) {
+            let f: f64 = f64_from_bits(bits);
+            return ss_yaml_str(state, ss_int_to_str(f as i64));
+        };
+        return ss_yaml_str(state, ss_format_g_prec(bits, 6));
+    };
+    if kind == 3 {
+        return ss_yaml_str(state, ss_s("null"));
+    };
+    return v;
+}
+
+fn ss_yaml_apply_tag(state: &SsYamlState, prefix: &SsPrefix, v: i64) -> i64 {
+    if !prefix.has_tag {
+        return v;
+    };
+    let tag: Str = prefix.tag;
+    if str_equal(tag, ss_s("!!str")) || str_equal(tag, ss_s("!<tag:yaml.org,2002:str>")) {
+        return ss_yaml_str_tag_value(state, v);
+    };
+    if (str_equal(tag, ss_s("!!int")) || str_equal(tag, ss_s("!!float"))) && state.nodes[v].kind == 0 {
+        let num: SsNumResult = ss_yaml_number(state.nodes[v].s);
+        if num.ok {
+            return ss_yaml_num(state, num.bits);
+        };
+        return ss_yaml_new(state, 7);
+    };
+    if str_equal(tag, ss_s("!!bool")) && state.nodes[v].kind == 0 {
+        let resolved: i64 = ss_yaml_resolve_plain(state, state.nodes[v].s);
+        if state.nodes[resolved].kind == 1 {
+            return resolved;
+        };
+        return ss_yaml_new(state, 7);
+    };
+    if str_equal(tag, ss_s("!!null")) {
+        return ss_yaml_new(state, 3);
+    };
+    return v;
+}
+
+fn ss_yaml_finish(state: &SsYamlState, prefix: &SsPrefix, v: i64) -> i64 {
+    let out: i64 = ss_yaml_apply_tag(state, prefix, v);
+    if prefix.has_anchor {
+        ss_yaml_anchor_set(state, prefix.anchor, out);
+    };
+    return out;
+}
+
+fn ss_yaml_finish_map(state: &SsYamlState, entries: &Vec<SsYamlField>) -> SsOptStr {
+    let explicit: Vec<SsYamlField> = Vec::new();
+    let merged: Vec<SsYamlField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(entries[i].key, ss_s("<<")) {
+            let v: i64 = entries[i].value;
+            if state.nodes[v].kind == 5 {
+                let j: i64 = 0;
+                while j < len(state.nodes[v].fields) {
+                    merged.push(SsYamlField { key: state.nodes[v].fields[j].key, value: state.nodes[v].fields[j].value });
+                    j = j + 1;
+                }
+            } else if state.nodes[v].kind == 4 {
+                let j: i64 = 0;
+                while j < len(state.nodes[v].items) {
+                    let item: i64 = state.nodes[v].items[j];
+                    if state.nodes[item].kind == 5 {
+                        let k: i64 = 0;
+                        while k < len(state.nodes[item].fields) {
+                            merged.push(SsYamlField { key: state.nodes[item].fields[k].key, value: state.nodes[item].fields[k].value });
+                            k = k + 1;
+                        }
+                    };
+                    j = j + 1;
+                }
+            };
+        } else {
+            explicit.push(SsYamlField { key: entries[i].key, value: entries[i].value });
+        };
+        i = i + 1;
+    }
+    let a: i64 = 0;
+    while a < len(explicit) {
+        let b: i64 = a + 1;
+        while b < len(explicit) {
+            if str_equal(explicit[a].key, explicit[b].key) {
+                return SsOptStr { has: false, value: ss_s("") };
+            };
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let out: i64 = ss_yaml_new(state, 5);
+    let e: i64 = 0;
+    while e < len(explicit) {
+        state.nodes[out].fields.push(SsYamlField { key: explicit[e].key, value: explicit[e].value });
+        e = e + 1;
+    }
+    let m: i64 = 0;
+    while m < len(merged) {
+        let present: bool = false;
+        let p: i64 = 0;
+        while p < len(state.nodes[out].fields) {
+            if str_equal(state.nodes[out].fields[p].key, merged[m].key) {
+                present = true;
+            };
+            p = p + 1;
+        }
+        if !present {
+            state.nodes[out].fields.push(SsYamlField { key: merged[m].key, value: merged[m].value });
+        };
+        m = m + 1;
+    }
+    return SsOptStr { has: true, value: ss_int_to_str(out) };
+}
+
+// ---------- flow parsing ----------
+
+struct SsFlowScan {
+    kind: i64,
+    index: i64,
+}
+
+fn ss_scan_flow(text: Str) -> SsFlowScan {
+    let stack: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < text.len as i64 {
+        let c: i64 = ss_byte(text, i);
+        let prev_ok: bool = i == 0 || ss_yaml_quote_prev(ss_byte(text, i - 1));
+        if (c == 34 || c == 39) && prev_ok {
+            let j: i64 = i + 1;
+            let closed: bool = false;
+            while j < text.len as i64 && !closed {
+                let cj: i64 = ss_byte(text, j);
+                if c == 34 && cj == 92 {
+                    j = j + 2;
+                } else if c == 39 && cj == 39 && j + 1 < text.len as i64 && ss_byte(text, j + 1) == 39 {
+                    j = j + 2;
+                } else if cj == c {
+                    closed = true;
+                    j = j + 1;
+                } else {
+                    j = j + 1;
+                };
+            }
+            i = j;
+            continue;
+        };
+        if c == 35 && (i == 0 || ss_byte(text, i - 1) == 32 || ss_byte(text, i - 1) == 9 || ss_byte(text, i - 1) == 10) {
+            while i < text.len as i64 && ss_byte(text, i) != 10 {
+                i = i + 1;
+            }
+            continue;
+        };
+        if c == 91 || c == 123 {
+            stack.push(c);
+            i = i + 1;
+            continue;
+        };
+        if c == 93 || c == 125 {
+            if len(stack) == 0 {
+                return SsFlowScan { kind: 1, index: 0 };
+            };
+            let top: i64 = stack[len(stack) - 1];
+            if (c == 93 && top != 91) || (c == 125 && top != 123) {
+                return SsFlowScan { kind: 1, index: 0 };
+            };
+            let kept: Vec<i64> = Vec::new();
+            let k: i64 = 0;
+            while k < len(stack) - 1 {
+                kept.push(stack[k]);
+                k = k + 1;
+            }
+            stack = kept;
+            if len(stack) == 0 {
+                return SsFlowScan { kind: 2, index: i };
+            };
+            i = i + 1;
+            continue;
+        };
+        i = i + 1;
+    }
+    return SsFlowScan { kind: 0, index: 0 };
+}
+
+fn ss_yaml_quote_prev(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 91 || b == 123 || b == 44 || b == 58;
+}
+
+fn ss_flow_open(text: Str) -> bool {
+    let t: Str = ss_trim(text);
+    if t.len == 0 {
+        return false;
+    };
+    let c: i64 = ss_byte(t, 0);
+    if c != 91 && c != 123 {
+        return false;
+    };
+    let scan: SsFlowScan = ss_scan_flow(t);
+    return scan.kind == 0;
+}
+
+struct SsFlowParser {
+    text: Str,
+    pos: i64,
+}
+
+struct SsFlowResult {
+    ok: bool,
+    value: i64,
+    rest: Str,
+}
+
+fn ss_flow_peek(p: &SsFlowParser) -> i64 {
+    return ss_byte(p.text, p.pos);
+}
+
+fn ss_flow_skip_space(p: &SsFlowParser) {
+    let go_on: bool = true;
+    while go_on {
+        while p.pos < p.text.len as i64 && (ss_byte(p.text, p.pos) == 32 || ss_byte(p.text, p.pos) == 9 || ss_byte(p.text, p.pos) == 10 || ss_byte(p.text, p.pos) == 13) {
+            p.pos = p.pos + 1;
+        }
+        if p.pos < p.text.len as i64 && ss_byte(p.text, p.pos) == 35 {
+            while p.pos < p.text.len as i64 && ss_byte(p.text, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else {
+            go_on = false;
+        };
+    }
+}
+
+fn ss_flow_quoted(p: &SsFlowParser) -> SsOptStr {
+    let quote: i64 = ss_flow_peek(p);
+    let start: i64 = p.pos;
+    let i: i64 = start + 1;
+    while i < p.text.len as i64 {
+        let c: i64 = ss_byte(p.text, i);
+        if quote == 34 && c == 92 {
+            i = i + 2;
+            continue;
+        };
+        if quote == 39 && c == 39 && i + 1 < p.text.len as i64 && ss_byte(p.text, i + 1) == 39 {
+            i = i + 2;
+            continue;
+        };
+        if c == quote {
+            let raw: Str = ss_sub(p.text, start, i - start + 1);
+            p.pos = i + 1;
+            let unq: SsOptStr = ss_yaml_unquote(raw);
+            if unq.has {
+                return unq;
+            };
+            return SsOptStr { has: true, value: raw };
+        };
+        i = i + 1;
+    }
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+fn ss_flow_plain(p: &SsFlowParser, stop_chars: Str) -> Str {
+    let start: i64 = p.pos;
+    let i: i64 = start;
+    while i < p.text.len as i64 {
+        let c: i64 = ss_byte(p.text, i);
+        if ss_contains_byte(stop_chars, c) {
+            break;
+        };
+        if c == 35 && i > start && (ss_byte(p.text, i - 1) == 32 || ss_byte(p.text, i - 1) == 9) {
+            break;
+        };
+        i = i + 1;
+    }
+    p.pos = i;
+    return ss_trim(ss_sub(p.text, start, i - start));
+}
+
+fn ss_flow_name_stop(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 44 || b == 93 || b == 125;
+}
+
+fn ss_flow_value(state: &SsYamlState, p: &SsFlowParser) -> SsFlowResult {
+    ss_flow_skip_space(p);
+    if p.pos >= p.text.len as i64 {
+        return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+    };
+    let c: i64 = ss_flow_peek(p);
+    if c == 42 {
+        p.pos = p.pos + 1;
+        let start: i64 = p.pos;
+        while p.pos < p.text.len as i64 && !ss_flow_name_stop(ss_byte(p.text, p.pos)) {
+            p.pos = p.pos + 1;
+        }
+        let name: Str = ss_sub(p.text, start, p.pos - start);
+        let found: i64 = ss_yaml_anchor_get(state, name);
+        if found < 0 {
+            return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+        };
+        return SsFlowResult { ok: true, value: found, rest: ss_s("") };
+    };
+    if c == 38 || c == 33 {
+        let start: i64 = p.pos;
+        while p.pos < p.text.len as i64 && !ss_yaml_prefix_stop(ss_byte(p.text, p.pos)) {
+            p.pos = p.pos + 1;
+        }
+        let token: Str = ss_sub(p.text, start, p.pos - start);
+        let inner: SsFlowResult = ss_flow_value(state, p);
+        if !inner.ok {
+            return inner;
+        };
+        let prefix: SsPrefix = SsPrefix { has_anchor: c == 38, anchor: ss_sub(token, 1, token.len as i64 - 1), has_tag: c == 33, tag: token, rest: ss_s("") };
+        let applied: i64 = ss_yaml_apply_tag(state, &prefix, inner.value);
+        if prefix.has_anchor {
+            ss_yaml_anchor_set(state, prefix.anchor, applied);
+        };
+        return SsFlowResult { ok: true, value: applied, rest: ss_s("") };
+    };
+    if c == 91 {
+        return ss_flow_sequence(state, p);
+    };
+    if c == 123 {
+        return ss_flow_mapping(state, p);
+    };
+    if c == 34 || c == 39 {
+        let quoted: SsOptStr = ss_flow_quoted(p);
+        if !quoted.has {
+            return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+        };
+        return SsFlowResult { ok: true, value: ss_yaml_str(state, quoted.value), rest: ss_s("") };
+    };
+    let plain: Str = ss_flow_plain(p, ss_s(",]}:"));
+    return SsFlowResult { ok: true, value: ss_yaml_resolve_plain(state, plain), rest: ss_s("") };
+}
+
+fn ss_flow_sequence(state: &SsYamlState, p: &SsFlowParser) -> SsFlowResult {
+    p.pos = p.pos + 1;
+    let out: i64 = ss_yaml_new(state, 4);
+    ss_flow_skip_space(p);
+    if ss_flow_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        return SsFlowResult { ok: true, value: out, rest: ss_s("") };
+    };
+    let go_on: bool = true;
+    while go_on {
+        let item: SsFlowResult = ss_flow_value(state, p);
+        if !item.ok {
+            return item;
+        };
+        state.nodes[out].items.push(item.value);
+        ss_flow_skip_space(p);
+        let c: i64 = ss_flow_peek(p);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            ss_flow_skip_space(p);
+            if ss_flow_peek(p) == 93 {
+                p.pos = p.pos + 1;
+                return SsFlowResult { ok: true, value: out, rest: ss_s("") };
+            };
+            continue;
+        };
+        if c == 93 {
+            p.pos = p.pos + 1;
+            return SsFlowResult { ok: true, value: out, rest: ss_s("") };
+        };
+        return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+    }
+    return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+}
+
+fn ss_flow_key(p: &SsFlowParser) -> SsOptStr {
+    ss_flow_skip_space(p);
+    let c: i64 = ss_flow_peek(p);
+    if c == 34 || c == 39 {
+        return ss_flow_quoted(p);
+    };
+    let plain: Str = ss_flow_plain(p, ss_s(":,}"));
+    if plain.len == 0 {
+        return SsOptStr { has: false, value: ss_s("") };
+    };
+    return SsOptStr { has: true, value: plain };
+}
+
+fn ss_flow_mapping(state: &SsYamlState, p: &SsFlowParser) -> SsFlowResult {
+    p.pos = p.pos + 1;
+    let entries: Vec<SsYamlField> = Vec::new();
+    ss_flow_skip_space(p);
+    if ss_flow_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        let finished: SsOptStr = ss_yaml_finish_map(state, &entries);
+        if !finished.has {
+            return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+        };
+        return SsFlowResult { ok: true, value: ss_parse_i64(finished.value), rest: ss_s("") };
+    };
+    let go_on: bool = true;
+    while go_on {
+        let key: SsOptStr = ss_flow_key(p);
+        if !key.has {
+            return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+        };
+        ss_flow_skip_space(p);
+        if ss_flow_peek(p) != 58 {
+            return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+        };
+        p.pos = p.pos + 1;
+        let value: SsFlowResult = ss_flow_value(state, p);
+        if !value.ok {
+            return value;
+        };
+        entries.push(SsYamlField { key: key.value, value: value.value });
+        ss_flow_skip_space(p);
+        let c: i64 = ss_flow_peek(p);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            ss_flow_skip_space(p);
+            if ss_flow_peek(p) == 125 {
+                p.pos = p.pos + 1;
+                let finished: SsOptStr = ss_yaml_finish_map(state, &entries);
+                if !finished.has {
+                    return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+                };
+                return SsFlowResult { ok: true, value: ss_parse_i64(finished.value), rest: ss_s("") };
+            };
+            continue;
+        };
+        if c == 125 {
+            p.pos = p.pos + 1;
+            let finished: SsOptStr = ss_yaml_finish_map(state, &entries);
+            if !finished.has {
+                return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+            };
+            return SsFlowResult { ok: true, value: ss_parse_i64(finished.value), rest: ss_s("") };
+        };
+        return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+    }
+    return SsFlowResult { ok: false, value: 0, rest: ss_s("") };
+}
+
+fn ss_parse_i64(s: Str) -> i64 {
+    let neg: bool = s.len > 0 && ss_byte(s, 0) == 45;
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    if neg {
+        i = 1;
+    };
+    while i < s.len as i64 {
+        let c: i64 = ss_byte(s, i);
+        if ss_is_digit(c) {
+            acc = acc * 10 + (c - 48);
+        };
+        i = i + 1;
+    }
+    if neg {
+        return 0 - acc;
+    };
+    return acc;
+}
+
+fn ss_parse_flow(state: &SsYamlState, text: Str) -> SsFlowResult {
+    let p: SsFlowParser = SsFlowParser { text: text, pos: 0 };
+    let value: SsFlowResult = ss_flow_value(state, &p);
+    if !value.ok {
+        return value;
+    };
+    ss_flow_skip_space(&p);
+    let rest: Str = ss_trim(ss_sub(text, p.pos, text.len as i64 - p.pos));
+    if rest.len > 0 && ss_byte(rest, 0) == 35 {
+        return SsFlowResult { ok: true, value: value.value, rest: ss_s("") };
+    };
+    return SsFlowResult { ok: true, value: value.value, rest: rest };
+}
+
+fn ss_yaml_scalar(state: &SsYamlState, value: Str) -> i64 {
+    let prefix: SsPrefix = ss_yaml_split_prefix(value);
+    let bare: Str = prefix.rest;
+    if bare.len == 0 {
+        return ss_yaml_finish(state, &prefix, ss_yaml_new(state, 3));
+    };
+    if ss_byte(bare, 0) == 42 {
+        let name: Str = ss_trim(ss_sub(bare, 1, bare.len as i64 - 1));
+        let found: i64 = ss_yaml_anchor_get(state, name);
+        if found < 0 {
+            return ss_yaml_finish(state, &prefix, ss_yaml_new(state, 7));
+        };
+        return ss_yaml_finish(state, &prefix, found);
+    };
+    let first: i64 = ss_byte(bare, 0);
+    if first == 91 || first == 123 {
+        let scan: SsFlowScan = ss_scan_flow(bare);
+        if scan.kind != 2 {
+            return ss_yaml_finish(state, &prefix, ss_yaml_new(state, 7));
+        };
+        let rest: Str = ss_trim(ss_sub(bare, scan.index + 1, bare.len as i64 - scan.index - 1));
+        if rest.len > 0 && ss_byte(rest, 0) != 35 {
+            return ss_yaml_str(state, value);
+        };
+        let parsed: SsFlowResult = ss_parse_flow(state, bare);
+        if !parsed.ok || parsed.rest.len > 0 {
+            return ss_yaml_finish(state, &prefix, ss_yaml_new(state, 7));
+        };
+        return ss_yaml_finish(state, &prefix, parsed.value);
+    };
+    let unq: SsOptStr = ss_yaml_unquote(bare);
+    let resolved: i64 = 0;
+    if unq.has {
+        resolved = ss_yaml_str(state, unq.value);
+    } else {
+        let plain: Str = bare;
+        let cut: i64 = 0 - 1;
+        let i: i64 = 1;
+        while i < bare.len as i64 {
+            if ss_byte(bare, i - 1) == 32 && ss_byte(bare, i) == 35 {
+                cut = i - 1;
+                i = bare.len as i64;
+            } else {
+                i = i + 1;
+            };
+        }
+        if cut >= 0 {
+            plain = ss_trim(ss_sub(bare, 0, cut));
+        };
+        resolved = ss_yaml_resolve_plain(state, plain);
+    };
+    if prefix.has_tag && str_equal(prefix.tag, ss_s("!!str")) && (first == 91 || first == 123) {
+        return ss_yaml_finish(state, &prefix, ss_yaml_str(state, value));
+    };
+    return ss_yaml_finish(state, &prefix, resolved);
+}
+
+fn ss_yaml_list_to_json(state: &SsYamlState, v: i64) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.nodes[v].items) {
+        let item: JsonT = ss_yaml_to_json(state, state.nodes[v].items[i]);
+        items.push(item);
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn ss_yaml_map_to_json(state: &SsYamlState, v: i64) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.nodes[v].fields) {
+        let key: Str = state.nodes[v].fields[i].key;
+        let val: JsonT = ss_yaml_to_json(state, state.nodes[v].fields[i].value);
+        fields.push(JsonTField { key: key, value: val });
+        i = i + 1;
+    }
+    return JsonT::JObject(fields);
+}
+
+fn ss_yaml_to_json(state: &SsYamlState, v: i64) -> JsonT {
+    let kind: i64 = state.nodes[v].kind;
+    if kind == 0 {
+        return JsonT::JString(state.nodes[v].s);
+    };
+    if kind == 1 {
+        return JsonT::JBool(state.nodes[v].b);
+    };
+    if kind == 2 {
+        return JsonT::JNumber(ss_yaml_number_json(state.nodes[v].bits));
+    };
+    if kind == 4 {
+        return ss_yaml_list_to_json(state, v);
+    };
+    if kind == 5 {
+        return ss_yaml_map_to_json(state, v);
+    };
+    return JsonT::JNull;
+}
+
+// ---------- markdown frontmatter block parser ----------
+
+struct SsMdParser {
+    lines: Vec<Str>,
+    pos: i64,
+}
+
+struct SsNodeResult {
+    ok: bool,
+    value: i64,
+}
+
+struct SsPeek {
+    has: bool,
+    index: i64,
+    indent: i64,
+    text: Str,
+}
+
+fn ss_strip_cr(s: Str) -> Str {
+    if s.len > 0 && ss_byte(s, s.len as i64 - 1) == 13 {
+        return ss_sub(s, 0, s.len as i64 - 1);
+    };
+    return s;
+}
+
+fn ss_indent_of(s: Str) -> i64 {
+    let i: i64 = 0;
+    while i < s.len as i64 && ss_byte(s, i) == 32 {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn ss_is_blank_line(s: Str) -> bool {
+    let t: Str = ss_trim(s);
+    if t.len == 0 {
+        return true;
+    };
+    return ss_byte(t, 0) == 35;
+}
+
+fn ss_md_peek(p: &SsMdParser) -> SsPeek {
+    let i: i64 = p.pos;
+    while i < len(p.lines) {
+        if !ss_is_blank_line(p.lines[i]) {
+            p.pos = i;
+            return SsPeek { has: true, index: i, indent: ss_indent_of(p.lines[i]), text: ss_trim(p.lines[i]) };
+        };
+        i = i + 1;
+    }
+    p.pos = i;
+    return SsPeek { has: false, index: i, indent: 0, text: ss_s("") };
+}
+
+struct SsMdEntry {
+    has: bool,
+    key: Str,
+    raw_value: Str,
+}
+
+fn ss_md_entry_of(text: Str) -> SsMdEntry {
+    if text.len == 0 {
+        return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+    };
+    let first: i64 = ss_byte(text, 0);
+    if first == 34 || first == 39 {
+        let i: i64 = 1;
+        while i < text.len as i64 && ss_byte(text, i) != first {
+            i = i + 1;
+        }
+        if i + 1 < text.len as i64 && ss_byte(text, i + 1) == 58 {
+            let quoted: Str = ss_sub(text, 0, i + 1);
+            let unq: SsOptStr = ss_yaml_unquote(quoted);
+            let key: Str = ss_s("");
+            if unq.has {
+                key = unq.value;
+            };
+            return SsMdEntry { has: true, key: key, raw_value: ss_sub(text, i + 2, text.len as i64 - i - 2) };
+        };
+        return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+    };
+    let i: i64 = 0;
+    while i < text.len as i64 {
+        if ss_byte(text, i) == 58 {
+            if i + 1 == text.len as i64 || ss_byte(text, i + 1) == 32 || ss_byte(text, i + 1) == 9 {
+                let key: Str = ss_trim(ss_sub(text, 0, i));
+                if key.len == 0 {
+                    return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+                };
+                let kf: i64 = ss_byte(key, 0);
+                if kf == 91 || kf == 123 {
+                    return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+                };
+                if key.len >= 2 && ss_byte(key, 0) == 45 && ss_byte(key, 1) == 32 {
+                    return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+                };
+                return SsMdEntry { has: true, key: key, raw_value: ss_sub(text, i + 1, text.len as i64 - i - 1) };
+            };
+        };
+        i = i + 1;
+    }
+    return SsMdEntry { has: false, key: ss_s(""), raw_value: ss_s("") };
+}
+
+fn ss_block_scalar(p: &SsMdParser, header: Str, indent: i64) -> Str {
+    let folded: bool = header.len > 0 && ss_byte(header, 0) == 62;
+    let chomp: i64 = 0;
+    if ss_contains_byte(header, 45) {
+        chomp = 1;
+    } else if ss_contains_byte(header, 43) {
+        chomp = 2;
+    };
+    let explicit: i64 = 0 - 1;
+    let hi: i64 = 1;
+    while hi < header.len as i64 {
+        let c: i64 = ss_byte(header, hi);
+        if c == 35 {
+            hi = header.len as i64;
+        } else if c >= 49 && c <= 57 {
+            explicit = indent + (c - 48);
+            hi = header.len as i64;
+        } else {
+            hi = hi + 1;
+        };
+    }
+    let block_indent: i64 = explicit;
+    let collected: Vec<Str> = Vec::new();
+    let go_on: bool = true;
+    while go_on {
+        if p.pos >= len(p.lines) {
+            go_on = false;
+            continue;
+        };
+        let line: Str = p.lines[p.pos];
+        if ss_trim(line).len == 0 {
+            collected.push(ss_s(""));
+            p.pos = p.pos + 1;
+            continue;
+        };
+        let li: i64 = ss_indent_of(line);
+        if li <= indent {
+            go_on = false;
+            continue;
+        };
+        if block_indent < 0 {
+            block_indent = li;
+        };
+        collected.push(line);
+        p.pos = p.pos + 1;
+    }
+    let dedent: i64 = block_indent;
+    if dedent < 0 {
+        dedent = indent + 2;
+    };
+    let mapped: Vec<Str> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(collected) {
+        let line: Str = collected[mi];
+        if line.len == 0 {
+            mapped.push(ss_s(""));
+        } else if line.len as i64 >= dedent {
+            mapped.push(ss_sub(line, dedent, line.len as i64 - dedent));
+        } else {
+            mapped.push(ss_sub(line, ss_indent_of(line), line.len as i64 - ss_indent_of(line)));
+        };
+        mi = mi + 1;
+    }
+    let trailing: i64 = 0;
+    let ti: i64 = len(mapped) - 1;
+    while ti >= 0 && mapped[ti].len == 0 {
+        trailing = trailing + 1;
+        ti = ti - 1;
+    }
+    let core: Vec<Str> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(mapped) - trailing {
+        core.push(mapped[ci]);
+        ci = ci + 1;
+    }
+    let text: Str = ss_s("");
+    if !folded {
+        text = ss_join(&core, ss_s("\n"));
+    } else {
+        let fi: i64 = 0;
+        while fi < len(core) {
+            let line: Str = core[fi];
+            if fi == 0 {
+                text = line;
+            } else if line.len == 0 {
+                text = str_cat(text, ss_s("\n"));
+            } else if core[fi - 1].len == 0 {
+                text = str_cat(text, line);
+            } else if ss_indent_of(line) > 0 || ss_indent_of(core[fi - 1]) > 0 {
+                text = str_cat(str_cat(text, ss_s("\n")), line);
+            } else {
+                text = str_cat(str_cat(text, ss_s(" ")), line);
+            };
+            fi = fi + 1;
+        }
+    };
+    if chomp == 1 {
+        return text;
+    };
+    if chomp == 0 {
+        if text.len == 0 {
+            return text;
+        };
+        return str_cat(text, ss_s("\n"));
+    };
+    if text.len == 0 {
+        let out: Str = ss_s("");
+        let ki: i64 = 0;
+        while ki < trailing {
+            out = str_cat(out, ss_s("\n"));
+            ki = ki + 1;
+        }
+        return out;
+    };
+    let out: Str = str_cat(text, ss_s("\n"));
+    let ki: i64 = 0;
+    while ki < trailing {
+        out = str_cat(out, ss_s("\n"));
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn ss_md_parse_value(state: &SsYamlState, p: &SsMdParser, indent: i64, raw: Str) -> SsNodeResult {
+    let prefix: SsPrefix = ss_yaml_split_prefix(raw);
+    let bare: Str = prefix.rest;
+    if bare.len == 0 {
+        let peek: SsPeek = ss_md_peek(p);
+        if peek.has && peek.indent > indent {
+            let node: SsNodeResult = ss_md_parse_node(state, p, peek.indent);
+            if !node.ok {
+                return node;
+            };
+            return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, node.value) };
+        };
+        return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, ss_yaml_new(state, 3)) };
+    };
+    let first: i64 = ss_byte(bare, 0);
+    if (first == 124 || first == 62) && (bare.len == 1 || ss_block_header_second(ss_byte(bare, 1))) {
+        let text: Str = ss_block_scalar(p, bare, indent);
+        return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, ss_yaml_str(state, text)) };
+    };
+    if ss_flow_open(bare) {
+        let text: Str = bare;
+        let go_on: bool = true;
+        while go_on {
+            if p.pos >= len(p.lines) {
+                go_on = false;
+                continue;
+            };
+            text = str_cat(str_cat(text, ss_s("\n")), p.lines[p.pos]);
+            p.pos = p.pos + 1;
+            if !ss_flow_open(text) {
+                go_on = false;
+            };
+        }
+        let v: i64 = ss_yaml_scalar(state, text);
+        if state.nodes[v].kind == 7 {
+            return SsNodeResult { ok: false, value: 0 };
+        };
+        return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, v) };
+    };
+    if (first == 34 || first == 39) && !ss_yaml_unquote(bare).has {
+        let text: Str = bare;
+        let go_on: bool = true;
+        while go_on {
+            if p.pos >= len(p.lines) {
+                go_on = false;
+                continue;
+            };
+            text = str_cat(str_cat(text, ss_s(" ")), ss_trim(p.lines[p.pos]));
+            p.pos = p.pos + 1;
+            if ss_yaml_unquote(text).has {
+                go_on = false;
+            };
+        }
+        let v: i64 = ss_yaml_scalar(state, text);
+        if state.nodes[v].kind == 7 {
+            return SsNodeResult { ok: false, value: 0 };
+        };
+        return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, v) };
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(bare);
+    if first != 34 && first != 39 && first != 91 && first != 123 && first != 42 {
+        let go_on: bool = true;
+        while go_on {
+            if p.pos >= len(p.lines) {
+                go_on = false;
+                continue;
+            };
+            let line: Str = p.lines[p.pos];
+            let trimmed: Str = ss_trim(line);
+            let li: i64 = ss_indent_of(line);
+            if trimmed.len > 0 && li > indent && !ss_md_entry_of(trimmed).has && !(trimmed.len >= 2 && ss_byte(trimmed, 0) == 45 && ss_byte(trimmed, 1) == 32) {
+                parts.push(trimmed);
+                p.pos = p.pos + 1;
+                continue;
+            };
+            if trimmed.len == 0 && p.pos + 1 < len(p.lines) {
+                let next_trim: Str = ss_trim(p.lines[p.pos + 1]);
+                let next_indent: i64 = ss_indent_of(p.lines[p.pos + 1]);
+                if next_trim.len > 0 && next_indent > indent {
+                    parts.push(ss_s(""));
+                    p.pos = p.pos + 1;
+                    continue;
+                };
+            };
+            go_on = false;
+        }
+    };
+    let text: Str = ss_s("");
+    let pi: i64 = 0;
+    while pi < len(parts) {
+        let part: Str = parts[pi];
+        if text.len == 0 {
+            text = part;
+        } else if part.len == 0 {
+            text = str_cat(text, ss_s("\n"));
+        } else if ss_byte(text, text.len as i64 - 1) == 10 {
+            text = str_cat(text, part);
+        } else {
+            text = str_cat(str_cat(text, ss_s(" ")), part);
+        };
+        pi = pi + 1;
+    }
+    let v: i64 = ss_yaml_scalar(state, text);
+    if state.nodes[v].kind == 7 {
+        return SsNodeResult { ok: false, value: 0 };
+    };
+    return SsNodeResult { ok: true, value: ss_yaml_finish(state, &prefix, v) };
+}
+
+fn ss_block_header_second(b: i64) -> bool {
+    return b == 45 || b == 43 || b == 32 || b == 35 || (b >= 49 && b <= 57);
+}
+
+fn ss_md_key_string(state: &SsYamlState, v: i64, fallback: Str) -> Str {
+    let kind: i64 = state.nodes[v].kind;
+    if kind == 0 {
+        return state.nodes[v].s;
+    };
+    if kind == 1 {
+        if state.nodes[v].b {
+            return ss_s("true");
+        };
+        return ss_s("false");
+    };
+    if kind == 2 {
+        let bits: i64 = state.nodes[v].bits;
+        if ss_float_is_integer(bits) {
+            return ss_int_to_str(f64_from_bits(bits) as i64);
+        };
+        return ss_format_g_prec(bits, 6);
+    };
+    return fallback;
+}
+
+fn ss_md_parse_mapping(state: &SsYamlState, p: &SsMdParser, indent: i64) -> SsNodeResult {
+    let entries: Vec<SsYamlField> = Vec::new();
+    let go_on: bool = true;
+    while go_on {
+        let peek: SsPeek = ss_md_peek(p);
+        if !peek.has || peek.indent != indent {
+            go_on = false;
+            continue;
+        };
+        let text: Str = peek.text;
+        if str_equal(text, ss_s("?")) || ss_starts_with(text, ss_s("? ")) {
+            p.pos = p.pos + 1;
+            let key_text: Str = ss_trim(ss_sub(text, 1, text.len as i64 - 1));
+            let key_node: i64 = ss_yaml_scalar(state, key_text);
+            let key: Str = ss_md_key_string(state, key_node, key_text);
+            let colon_peek: SsPeek = ss_md_peek(p);
+            if colon_peek.has && colon_peek.indent == indent && (str_equal(colon_peek.text, ss_s(":")) || ss_starts_with(colon_peek.text, ss_s(": "))) {
+                p.pos = p.pos + 1;
+                let rest: Str = ss_trim(ss_sub(colon_peek.text, 1, colon_peek.text.len as i64 - 1));
+                let value: SsNodeResult = ss_md_parse_value(state, p, indent, rest);
+                if !value.ok {
+                    return value;
+                };
+                entries.push(SsYamlField { key: key, value: value.value });
+            } else {
+                entries.push(SsYamlField { key: key, value: ss_yaml_new(state, 3) });
+            };
+            continue;
+        };
+        let entry: SsMdEntry = ss_md_entry_of(text);
+        if !entry.has {
+            go_on = false;
+            continue;
+        };
+        p.pos = p.pos + 1;
+        let value: SsNodeResult = ss_md_parse_value(state, p, indent, ss_trim(entry.raw_value));
+        if !value.ok {
+            return value;
+        };
+        entries.push(SsYamlField { key: entry.key, value: value.value });
+    }
+    let finished: SsOptStr = ss_yaml_finish_map(state, &entries);
+    if !finished.has {
+        return SsNodeResult { ok: false, value: 0 };
+    };
+    return SsNodeResult { ok: true, value: ss_parse_i64(finished.value) };
+}
+
+fn ss_md_parse_sequence(state: &SsYamlState, p: &SsMdParser, indent: i64) -> SsNodeResult {
+    let out: i64 = ss_yaml_new(state, 4);
+    let go_on: bool = true;
+    while go_on {
+        let peek: SsPeek = ss_md_peek(p);
+        if !peek.has || peek.indent != indent {
+            go_on = false;
+            continue;
+        };
+        let text: Str = peek.text;
+        if !str_equal(text, ss_s("-")) && !ss_starts_with(text, ss_s("- ")) {
+            go_on = false;
+            continue;
+        };
+        p.pos = p.pos + 1;
+        let item_text: Str = ss_s("");
+        if !str_equal(text, ss_s("-")) {
+            item_text = ss_trim(ss_sub(text, 2, text.len as i64 - 2));
+        };
+        if item_text.len == 0 {
+            let node: SsNodeResult = ss_md_parse_node(state, p, indent + 1);
+            if !node.ok {
+                return node;
+            };
+            state.nodes[out].items.push(node.value);
+            continue;
+        };
+        if ss_md_entry_of(item_text).has {
+            let pad: Str = ss_s("");
+            let pad_i: i64 = 0;
+            while pad_i < indent + 2 {
+                pad = str_cat(pad, ss_s(" "));
+                pad_i = pad_i + 1;
+            }
+            let pushed: Vec<Str> = Vec::new();
+            let li: i64 = 0;
+            while li < p.pos {
+                pushed.push(p.lines[li]);
+                li = li + 1;
+            }
+            pushed.push(str_cat(pad, item_text));
+            while li < len(p.lines) {
+                pushed.push(p.lines[li]);
+                li = li + 1;
+            }
+            p.lines = pushed;
+            let mapping: SsNodeResult = ss_md_parse_mapping(state, p, indent + 2);
+            if !mapping.ok {
+                return mapping;
+            };
+            state.nodes[out].items.push(mapping.value);
+            continue;
+        };
+        let value: SsNodeResult = ss_md_parse_value(state, p, indent, item_text);
+        if !value.ok {
+            return value;
+        };
+        state.nodes[out].items.push(value.value);
+    }
+    return SsNodeResult { ok: true, value: out };
+}
+
+fn ss_md_parse_node(state: &SsYamlState, p: &SsMdParser, indent: i64) -> SsNodeResult {
+    let peek: SsPeek = ss_md_peek(p);
+    if !peek.has {
+        return SsNodeResult { ok: true, value: ss_yaml_new(state, 3) };
+    };
+    if peek.indent < indent {
+        return SsNodeResult { ok: true, value: ss_yaml_new(state, 3) };
+    };
+    let text: Str = peek.text;
+    if str_equal(text, ss_s("-")) || ss_starts_with(text, ss_s("- ")) {
+        return ss_md_parse_sequence(state, p, peek.indent);
+    };
+    if ss_md_entry_of(text).has || str_equal(text, ss_s("?")) || ss_starts_with(text, ss_s("? ")) {
+        return ss_md_parse_mapping(state, p, peek.indent);
+    };
+    return SsNodeResult { ok: false, value: 0 };
+}
+
+struct SsFrontmatter {
+    ok: bool,
+    fields: Vec<SsYamlField>,
+    body: Str,
+}
+
+fn ss_parse_markdown(state: &SsYamlState, content: Str) -> SsFrontmatter {
+    let text: Str = content;
+    if text.len >= 3 && ss_byte(text, 0) == 239 && ss_byte(text, 1) == 187 && ss_byte(text, 2) == 191 {
+        text = ss_sub(text, 3, text.len as i64 - 3);
+    };
+    let lines: Vec<Str> = ss_split(text, 10);
+    if len(lines) == 0 || !str_equal(ss_strip_cr(lines[0]), ss_s("---")) {
+        return SsFrontmatter { ok: true, fields: Vec::new(), body: content };
+    };
+    let close: i64 = 0 - 1;
+    let i: i64 = 1;
+    while i < len(lines) {
+        let stripped: Str = ss_strip_cr(lines[i]);
+        if str_equal(stripped, ss_s("---")) || str_equal(stripped, ss_s("...")) {
+            close = i;
+            i = len(lines);
+        } else {
+            i = i + 1;
+        };
+    }
+    if close < 0 {
+        return SsFrontmatter { ok: true, fields: Vec::new(), body: content };
+    };
+    let yaml_lines: Vec<Str> = Vec::new();
+    let j: i64 = 1;
+    while j < close {
+        yaml_lines.push(ss_strip_cr(lines[j]));
+        j = j + 1;
+    }
+    let body_lines: Vec<Str> = Vec::new();
+    let k: i64 = close + 1;
+    while k < len(lines) {
+        body_lines.push(lines[k]);
+        k = k + 1;
+    }
+    let body: Str = ss_join(&body_lines, ss_s("\n"));
+    let all_blank: bool = true;
+    let bi: i64 = 0;
+    while bi < len(yaml_lines) {
+        if !ss_is_blank_line(yaml_lines[bi]) {
+            all_blank = false;
+        };
+        bi = bi + 1;
+    }
+    let p: SsMdParser = SsMdParser { lines: yaml_lines, pos: 0 };
+    let node: SsNodeResult = ss_md_parse_node(state, &p, 0);
+    if !node.ok {
+        return SsFrontmatter { ok: false, fields: Vec::new(), body: ss_s("") };
+    };
+    if state.nodes[node.value].kind == 5 {
+        let fields: Vec<SsYamlField> = Vec::new();
+        let fi: i64 = 0;
+        while fi < len(state.nodes[node.value].fields) {
+            fields.push(SsYamlField { key: state.nodes[node.value].fields[fi].key, value: state.nodes[node.value].fields[fi].value });
+            fi = fi + 1;
+        }
+        return SsFrontmatter { ok: true, fields: fields, body: body };
+    };
+    if state.nodes[node.value].kind == 3 && all_blank {
+        return SsFrontmatter { ok: true, fields: Vec::new(), body: body };
+    };
+    return SsFrontmatter { ok: false, fields: Vec::new(), body: ss_s("") };
+}
+
+// ---------- markdown commands ----------
+
+struct SsMarkdownCommand {
+    name: Str,
+    has_description: bool,
+    description: Str,
+    template: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: Str,
+    has_subagent: bool,
+    subagent: bool,
+    info: JsonT,
+}
+
+struct SsDecodeResult {
+    ok: bool,
+    command: SsMarkdownCommand,
+}
+
+fn ss_json_find(fields: &Vec<JsonTField>, name: Str) -> JsonT {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    match found {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    }
+    return JsonT::JNull;
+}
+
+struct SsOptJson {
+    has: bool,
+    value: JsonT,
+}
+
+fn ss_json_string_opt(fields: &Vec<JsonTField>, name: Str) -> SsOptStr {
+    let v: JsonT = ss_json_find(fields, name);
+    match json_t_clone(&v) {
+        JsonT::JString(s) => { return SsOptStr { has: true, value: s }; },
+        _ => { return SsOptStr { has: false, value: ss_s("") }; }
+    }
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+struct SsOptBool {
+    has: bool,
+    value: bool,
+}
+
+fn ss_json_bool_opt(fields: &Vec<JsonTField>, name: Str) -> SsOptBool {
+    let v: JsonT = ss_json_find(fields, name);
+    match json_t_clone(&v) {
+        JsonT::JBool(b) => { return SsOptBool { has: true, value: b }; },
+        _ => { return SsOptBool { has: false, value: false }; }
+    }
+    return SsOptBool { has: false, value: false };
+}
+
+fn ss_json_type_error(fields: &Vec<JsonTField>, name: Str, want_string: bool) -> bool {
+    let v: JsonT = ss_json_find(fields, name);
+    match json_t_clone(&v) {
+        JsonT::JNull => { return false; },
+        JsonT::JString(s) => { return !want_string; },
+        JsonT::JBool(b) => { return want_string; },
+        _ => { return true; }
+    }
+    return true;
+}
+
+fn ss_decode_fields(state: &SsYamlState, front: &SsFrontmatter) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(front.fields) {
+        let key: Str = front.fields[i].key;
+        let value: JsonT = ss_yaml_to_json(state, front.fields[i].value);
+        fields.push(JsonTField { key: key, value: value });
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn ss_decode_joined_model(fields: &Vec<JsonTField>) -> SsOptStr {
+    let model: SsOptStr = ss_json_string_opt(fields, ss_s("model"));
+    let variant: SsOptStr = ss_json_string_opt(fields, ss_s("variant"));
+    if model.has && variant.has && variant.value.len > 0 && !ss_contains_byte(model.value, 35) && !ss_contains_byte(variant.value, 35) {
+        return SsOptStr { has: true, value: str_cat(str_cat(model.value, ss_s("#")), variant.value) };
+    };
+    return model;
+}
+
+fn ss_decode_bad(fields: &Vec<JsonTField>) -> bool {
+    if ss_json_type_error(fields, ss_s("description"), true) {
+        return true;
+    };
+    if ss_json_type_error(fields, ss_s("agent"), true) {
+        return true;
+    };
+    if ss_json_type_error(fields, ss_s("model"), true) {
+        return true;
+    };
+    if ss_json_type_error(fields, ss_s("subagent"), false) {
+        return true;
+    };
+    if ss_json_type_error(fields, ss_s("subtask"), false) {
+        return true;
+    };
+    return false;
+}
+
+fn ss_decode_info(fields: &Vec<JsonTField>, template: Str, joined: &SsOptStr) -> JsonT {
+    let info_fields: Vec<JsonTField> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(fields) {
+        if !str_equal(fields[fi].key, ss_s("template")) {
+            let key: Str = fields[fi].key;
+            let value: JsonT = json_t_clone(&fields[fi].value);
+            if str_equal(key, ss_s("model")) && joined.has {
+                value = JsonT::JString(joined.value);
+            };
+            info_fields.push(JsonTField { key: key, value: value });
+        };
+        fi = fi + 1;
+    }
+    info_fields.push(JsonTField { key: ss_s("template"), value: JsonT::JString(template) });
+    return JsonT::JObject(info_fields);
+}
+
+fn ss_decode_sub(fields: &Vec<JsonTField>) -> SsOptBool {
+    let subagent: SsOptBool = ss_json_bool_opt(fields, ss_s("subagent"));
+    if subagent.has {
+        return subagent;
+    };
+    return ss_json_bool_opt(fields, ss_s("subtask"));
+}
+
+fn ss_decode_markdown_command(name: Str, content: Str) -> SsDecodeResult {
+    let state: SsYamlState = SsYamlState { nodes: Vec::new(), anchors: Vec::new() };
+    let front: SsFrontmatter = ss_parse_markdown(&state, content);
+    let empty_cmd: SsMarkdownCommand = SsMarkdownCommand { name: name, has_description: false, description: ss_s(""), template: ss_s(""), has_agent: false, agent: ss_s(""), has_model: false, model: ss_s(""), has_subagent: false, subagent: false, info: JsonT::JNull };
+    if !front.ok {
+        return SsDecodeResult { ok: false, command: empty_cmd };
+    };
+    let fields: Vec<JsonTField> = ss_decode_fields(&state, &front);
+    if ss_decode_bad(&fields) {
+        return SsDecodeResult { ok: false, command: empty_cmd };
+    };
+    let joined: SsOptStr = ss_decode_joined_model(&fields);
+    let description: SsOptStr = ss_json_string_opt(&fields, ss_s("description"));
+    let agent: SsOptStr = ss_json_string_opt(&fields, ss_s("agent"));
+    let sub: SsOptBool = ss_decode_sub(&fields);
+    let template: Str = ss_trim(front.body);
+    let info: JsonT = ss_decode_info(&fields, template, &joined);
+    let cmd: SsMarkdownCommand = SsMarkdownCommand { name: name, has_description: description.has, description: description.value, template: template, has_agent: agent.has, agent: agent.value, has_model: joined.has, model: joined.value, has_subagent: sub.has, subagent: sub.value, info: info };
+    return SsDecodeResult { ok: true, command: cmd };
+}
+
+struct SsFsEntry {
+    path: Str,
+    is_dir: bool,
+    has_content: bool,
+    content: Str,
+}
+
+struct SsFs {
+    entries: Vec<SsFsEntry>,
+}
+
+fn ss_fs_lookup(fs: &SsFs, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(fs.entries[i].path, path) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ss_fs_children(fs: &SsFs, dir: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let prefix: Str = str_cat(dir, ss_s("/"));
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        let path: Str = fs.entries[i].path;
+        if ss_starts_with(path, prefix) {
+            let rest: Str = ss_sub(path, prefix.len as i64, path.len as i64 - prefix.len as i64);
+            if !ss_contains_byte(rest, 47) {
+                out.push(rest);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_filename_concat(a: Str, b: Str) -> Str {
+    if a.len == 0 {
+        return b;
+    };
+    if ss_byte(a, a.len as i64 - 1) == 47 {
+        return str_cat(a, b);
+    };
+    return str_cat(str_cat(a, ss_s("/")), b);
+}
+
+fn ss_check_suffix(s: Str, suffix: Str) -> bool {
+    return ss_ends_with(s, suffix);
+}
+
+fn ss_drop_suffix(s: Str, suffix: Str) -> Str {
+    if ss_ends_with(s, suffix) {
+        return ss_sub(s, 0, s.len as i64 - suffix.len as i64);
+    };
+    return s;
+}
+
+struct SsFound {
+    relative: Str,
+    path: Str,
+}
+
+fn ss_scan_walk(fs: &SsFs, dir: Str, relative: Str, out: &Vec<SsFound>) {
+    let children: Vec<Str> = ss_fs_children(fs, dir);
+    let ci: i64 = 0;
+    while ci < len(children) {
+        let name: Str = children[ci];
+        let path: Str = ss_filename_concat(dir, name);
+        let child_relative: Str = ss_filename_concat(relative, name);
+        let idx: i64 = ss_fs_lookup(fs, path);
+        let is_dir: bool = false;
+        if idx >= 0 {
+            is_dir = fs.entries[idx].is_dir;
+        };
+        if is_dir {
+            ss_scan_walk(fs, path, child_relative, out);
+        } else if ss_check_suffix(name, ss_s(".md")) {
+            out.push(SsFound { relative: child_relative, path: path });
+        };
+        ci = ci + 1;
+    }
+}
+
+fn ss_command_name(relative: Str) -> Str {
+    let rest: Str = relative;
+    let slash: i64 = ss_index_of(rest, 47);
+    if slash >= 0 {
+        rest = ss_sub(rest, slash + 1, rest.len as i64 - slash - 1);
+    };
+    return ss_drop_suffix(rest, ss_s(".md"));
+}
+
+fn ss_scan_markdown_commands(fs: &SsFs, directory: Str) -> Vec<SsMarkdownCommand> {
+    let found: Vec<SsFound> = Vec::new();
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(ss_s("command"));
+    dirs.push(ss_s("commands"));
+    let di: i64 = 0;
+    while di < len(dirs) {
+        let subdir: Str = ss_filename_concat(directory, dirs[di]);
+        ss_scan_walk(fs, subdir, dirs[di], &found);
+        di = di + 1;
+    }
+    let order: Vec<i64> = Vec::new();
+    let oi: i64 = 0;
+    while oi < len(found) {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    let a: i64 = 1;
+    while a < len(order) {
+        let cur: i64 = order[a];
+        let b: i64 = a - 1;
+        while b >= 0 && ss_str_cmp(found[order[b]].path, found[cur].path) > 0 {
+            order[b + 1] = order[b];
+            b = b - 1;
+        }
+        order[b + 1] = cur;
+        a = a + 1;
+    }
+    let out: Vec<SsMarkdownCommand> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        let entry: SsFound = SsFound { relative: found[order[i]].relative, path: found[order[i]].path };
+        let idx: i64 = ss_fs_lookup(fs, entry.path);
+        if idx >= 0 && fs.entries[idx].has_content {
+            let decoded: SsDecodeResult = ss_decode_markdown_command(ss_command_name(entry.relative), fs.entries[idx].content);
+            if decoded.ok {
+                out.push(decoded.command);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- template evaluation ----------
+
+fn ss_arg_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn ss_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    };
+    return b;
+}
+
+fn ss_image_placeholder(input: Str, start: i64) -> i64 {
+    let n: i64 = input.len as i64;
+    let prefix: Str = ss_s("[image");
+    let i: i64 = 0;
+    while i < 6 {
+        if start + i >= n || ss_lower_byte(ss_byte(input, start + i)) != ss_byte(prefix, i) {
+            return 0 - 1;
+        };
+        i = i + 1;
+    }
+    let index: i64 = start + 6;
+    let spaces: i64 = 0;
+    while index < n && ss_arg_space(ss_byte(input, index)) {
+        spaces = spaces + 1;
+        index = index + 1;
+    }
+    let digits: i64 = 0;
+    while index < n && ss_is_digit(ss_byte(input, index)) {
+        digits = digits + 1;
+        index = index + 1;
+    }
+    if spaces > 0 && digits > 0 && index < n && ss_byte(input, index) == 93 {
+        return index + 1;
+    };
+    return 0 - 1;
+}
+
+fn ss_trim_quotes(token: Str) -> Str {
+    let start: i64 = 0;
+    if token.len > 0 && (ss_byte(token, 0) == 34 || ss_byte(token, 0) == 39) {
+        start = 1;
+    };
+    let stop: i64 = token.len as i64;
+    if token.len as i64 > start && (ss_byte(token, token.len as i64 - 1) == 34 || ss_byte(token, token.len as i64 - 1) == 39) {
+        stop = token.len as i64 - 1;
+    };
+    return ss_sub(token, start, stop - start);
+}
+
+fn ss_parse_arguments(input: Str) -> Vec<Str> {
+    let args: Vec<Str> = Vec::new();
+    let n: i64 = input.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        if ss_arg_space(ss_byte(input, i)) {
+            i = i + 1;
+            continue;
+        };
+        let image_stop: i64 = ss_image_placeholder(input, i);
+        if image_stop > 0 {
+            args.push(ss_trim_quotes(ss_sub(input, i, image_stop - i)));
+            i = image_stop;
+            continue;
+        };
+        let stop: i64 = i;
+        let c: i64 = ss_byte(input, i);
+        if c == 34 || c == 39 {
+            let j: i64 = i + 1;
+            let found: bool = false;
+            while j < n && !found {
+                if ss_byte(input, j) == c {
+                    found = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if found {
+                stop = j + 1;
+            } else {
+                stop = n;
+            };
+        } else {
+            while stop < n && !ss_arg_space(ss_byte(input, stop)) && ss_byte(input, stop) != 34 && ss_byte(input, stop) != 39 {
+                stop = stop + 1;
+            }
+        };
+        args.push(ss_trim_quotes(ss_sub(input, i, stop - i)));
+        i = stop;
+    }
+    return args;
+}
+
+fn ss_is_alpha_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+struct SsShellRule {
+    cmd: Str,
+    ok: bool,
+    output: Str,
+}
+
+struct SsShell {
+    rules: Vec<SsShellRule>,
+    log: Vec<Str>,
+}
+
+struct SsTemplateResult {
+    ok: bool,
+    text: Str,
+}
+
+fn ss_shell_run(shell: &SsShell, source: Str) -> SsTemplateResult {
+    shell.log.push(source);
+    let i: i64 = 0;
+    while i < len(shell.rules) {
+        if str_equal(shell.rules[i].cmd, source) {
+            return SsTemplateResult { ok: shell.rules[i].ok, text: shell.rules[i].output };
+        };
+        i = i + 1;
+    }
+    return SsTemplateResult { ok: true, text: str_cat(ss_s("ran:"), source) };
+}
+
+fn ss_template_placeholders(template: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let n: i64 = template.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        if ss_byte(template, i) == 36 {
+            if i + 10 <= n && str_equal(ss_sub(template, i + 1, 9), ss_s("ARGUMENTS")) {
+                out.push(0 - 1);
+                i = i + 10;
+                continue;
+            };
+            if i + 1 < n && ss_byte(template, i + 1) >= 49 && ss_byte(template, i + 1) <= 57 {
+                let j: i64 = i + 1;
+                let pos: i64 = 0;
+                while j < n && ss_is_digit(ss_byte(template, j)) {
+                    pos = pos * 10 + (ss_byte(template, j) - 48);
+                    j = j + 1;
+                }
+                out.push(pos);
+                i = j;
+                continue;
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_template_has_arguments(template: Str) -> bool {
+    let n: i64 = template.len as i64;
+    let i: i64 = 0;
+    while i + 9 <= n {
+        if str_equal(ss_sub(template, i, 9), ss_s("ARGUMENTS")) && i > 0 && ss_byte(template, i - 1) == 36 {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_evaluate_template(shell: &SsShell, template: Str, input: Str) -> SsTemplateResult {
+    let args: Vec<Str> = ss_parse_arguments(input);
+    let placeholders: Vec<i64> = ss_template_placeholders(template);
+    let last: i64 = 0;
+    let pi: i64 = 0;
+    while pi < len(placeholders) {
+        if placeholders[pi] > last {
+            last = placeholders[pi];
+        };
+        pi = pi + 1;
+    }
+    let with_arguments: Str = ss_s("");
+    if len(placeholders) == 0 {
+        with_arguments = template;
+    } else {
+        let out: Str = ss_s("");
+        let n: i64 = template.len as i64;
+        let i: i64 = 0;
+        while i < n {
+            if ss_byte(template, i) == 36 && i + 10 <= n && str_equal(ss_sub(template, i + 1, 9), ss_s("ARGUMENTS")) {
+                out = str_cat(out, input);
+                i = i + 10;
+                continue;
+            };
+            if ss_byte(template, i) == 36 && i + 1 < n && ss_byte(template, i + 1) >= 49 && ss_byte(template, i + 1) <= 57 {
+                let j: i64 = i + 1;
+                let pos: i64 = 0;
+                while j < n && ss_is_digit(ss_byte(template, j)) {
+                    pos = pos * 10 + (ss_byte(template, j) - 48);
+                    j = j + 1;
+                }
+                if pos == last {
+                    let ai: i64 = pos - 1;
+                    let first: bool = true;
+                    while ai < len(args) {
+                        if !first {
+                            out = str_cat(out, ss_s(" "));
+                        };
+                        out = str_cat(out, args[ai]);
+                        first = false;
+                        ai = ai + 1;
+                    }
+                } else if pos - 1 < len(args) {
+                    out = str_cat(out, args[pos - 1]);
+                };
+                i = j;
+                continue;
+            };
+            let one: Vec<u8> = Vec::new();
+            one.push(ss_byte(template, i) as u8);
+            out = str_cat(out, str_from_vec(one));
+            i = i + 1;
+        }
+        with_arguments = out;
+    };
+    let result: Str = with_arguments;
+    let has_positions: bool = false;
+    let hp: i64 = 0;
+    while hp < len(placeholders) {
+        if placeholders[hp] > 0 {
+            has_positions = true;
+        };
+        hp = hp + 1;
+    }
+    if !has_positions && !ss_template_has_arguments(template) && ss_trim(input).len > 0 {
+        result = ss_trim(str_cat(str_cat(with_arguments, ss_s("\n\n")), input));
+    } else {
+        result = ss_trim(with_arguments);
+    };
+    return ss_template_shell(shell, result);
+}
+
+fn ss_template_shell(shell: &SsShell, text: Str) -> SsTemplateResult {
+    let n: i64 = text.len as i64;
+    let out: Str = ss_s("");
+    let last_end: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if ss_byte(text, i) == 33 && i + 2 < n && ss_byte(text, i + 1) == 96 {
+            let stop: i64 = ss_index_from(text, i + 2, 96);
+            if stop > i + 2 {
+                let source: Str = ss_sub(text, i + 2, stop - i - 2);
+                let ran: SsTemplateResult = ss_shell_run(shell, source);
+                if !ran.ok {
+                    let source_json: JsonT = JsonT::JString(source);
+                    let quoted: Str = jsonm_to_string(&source_json);
+                    return SsTemplateResult { ok: false, text: str_cat(str_cat(str_cat(ss_s("Shell interpolation failed for "), quoted), ss_s(": ")), ran.text) };
+                };
+                out = str_cat(str_cat(out, ss_sub(text, last_end, i - last_end)), ran.text);
+                last_end = stop + 1;
+                i = stop + 1;
+                continue;
+            };
+        };
+        i = i + 1;
+    }
+    out = str_cat(out, ss_sub(text, last_end, n - last_end));
+    return SsTemplateResult { ok: true, text: out };
+}
+
+// ---------- config / entries / plugin gating mirrors ----------
+
+struct SsConfig {
+    has_automations: bool,
+    automations: bool,
+    has_policies: bool,
+    policies: Vec<JsonT>,
+    has_commands: bool,
+    commands: Vec<JsonTField>,
+    has_plugins: bool,
+    plugins: Vec<JsonT>,
+    extra: Vec<JsonTField>,
+}
+
+fn ss_empty_config() -> SsConfig {
+    return SsConfig { has_automations: false, automations: false, has_policies: false, policies: Vec::new(), has_commands: false, commands: Vec::new(), has_plugins: false, plugins: Vec::new(), extra: Vec::new() };
+}
+
+fn ss_config_extra(config: &SsConfig, name: Str) -> JsonT {
+    return ss_json_find(&config.extra, name);
+}
+
+fn ss_config_push_policies(fields: &Vec<JsonTField>, config: &SsConfig) {
+    if config.has_policies {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(config.policies) {
+            let item: JsonT = json_t_clone(&config.policies[i]);
+            items.push(item);
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: ss_s("policies"), value: JsonT::JArray(items) });
+    };
+}
+
+fn ss_config_push_commands(fields: &Vec<JsonTField>, config: &SsConfig) {
+    if config.has_commands {
+        let cmd_fields: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(config.commands) {
+            let key: Str = config.commands[i].key;
+            let value: JsonT = json_t_clone(&config.commands[i].value);
+            cmd_fields.push(JsonTField { key: key, value: value });
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: ss_s("commands"), value: JsonT::JObject(cmd_fields) });
+    };
+}
+
+fn ss_config_push_plugins(fields: &Vec<JsonTField>, config: &SsConfig) {
+    if config.has_plugins {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(config.plugins) {
+            let item: JsonT = json_t_clone(&config.plugins[i]);
+            items.push(item);
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: ss_s("plugins"), value: JsonT::JArray(items) });
+    };
+}
+
+fn ss_config_info_to_json(config: &SsConfig) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_push_extra(&fields, config, ss_s("enterprise"));
+    if config.has_automations {
+        fields.push(JsonTField { key: ss_s("automations"), value: JsonT::JBool(config.automations) });
+    };
+    ss_config_push_policies(&fields, config);
+    ss_push_extra(&fields, config, ss_s("watcher"));
+    ss_push_extra(&fields, config, ss_s("lsp"));
+    ss_push_extra(&fields, config, ss_s("media"));
+    ss_push_extra(&fields, config, ss_s("tool_output"));
+    ss_push_extra(&fields, config, ss_s("mcp"));
+    ss_push_extra(&fields, config, ss_s("compaction"));
+    ss_config_push_commands(&fields, config);
+    ss_push_extra(&fields, config, ss_s("references"));
+    ss_push_extra(&fields, config, ss_s("websearch"));
+    ss_config_push_plugins(&fields, config);
+    ss_push_extra(&fields, config, ss_s("worktree"));
+    ss_push_extra(&fields, config, ss_s("warming"));
+    ss_push_extra(&fields, config, ss_s("experimental"));
+    return JsonT::JObject(fields);
+}
+
+fn ss_jf_str(fields: &Vec<JsonTField>, key: Str, value: Str) {
+    fields.push(JsonTField { key: key, value: JsonT::JString(value) });
+}
+
+fn ss_jf_bool(fields: &Vec<JsonTField>, key: Str, value: bool) {
+    fields.push(JsonTField { key: key, value: JsonT::JBool(value) });
+}
+
+fn ss_jf_num(fields: &Vec<JsonTField>, key: Str, raw: Str) {
+    fields.push(JsonTField { key: key, value: JsonT::JNumber(raw) });
+}
+
+fn ss_jf_json(fields: &Vec<JsonTField>, key: Str, value: JsonT) {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn ss_push_extra(fields: &Vec<JsonTField>, config: &SsConfig, name: Str) {
+    let v: JsonT = ss_json_find(&config.extra, name);
+    match json_t_clone(&v) {
+        JsonT::JNull => { return; },
+        _ => { fields.push(JsonTField { key: name, value: v }); }
+    }
+}
+
+struct SsCfgEntry {
+    kind: i64,
+    has_path: bool,
+    path: Str,
+    integration_id: Str,
+    has_org: bool,
+    organization: Str,
+    info: SsConfig,
+}
+
+struct SsPluginOp {
+    is_remove: bool,
+    target: Str,
+}
+
+fn ss_plugin_decode_entry(value: &JsonT) -> SsOptStr {
+    match json_t_clone(value) {
+        JsonT::JString(s) => { return SsOptStr { has: true, value: s }; },
+        JsonT::JObject(fields) => {
+            let pkg: JsonT = ss_json_find(&fields, ss_s("package"));
+            match json_t_clone(&pkg) {
+                JsonT::JString(s) => {
+                    let opts: JsonT = ss_json_find(&fields, ss_s("options"));
+                    match json_t_clone(&opts) {
+                        JsonT::JNull => { return SsOptStr { has: true, value: s }; },
+                        JsonT::JObject(ofields) => { return SsOptStr { has: true, value: s }; },
+                        _ => { return SsOptStr { has: false, value: ss_s("") }; }
+                    }
+                },
+                _ => { return SsOptStr { has: false, value: ss_s("") }; }
+            }
+        },
+        _ => { return SsOptStr { has: false, value: ss_s("") }; }
+    }
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+fn ss_plugin_operations(config: &SsConfig) -> Vec<SsPluginOp> {
+    let ops: Vec<SsPluginOp> = Vec::new();
+    if !config.has_plugins {
+        return ops;
+    };
+    let i: i64 = 0;
+    while i < len(config.plugins) {
+        let value: JsonT = json_t_clone(&config.plugins[i]);
+        let is_object: bool = false;
+        let spec: Str = ss_s("");
+        let decoded: SsOptStr = ss_plugin_decode_entry(&value);
+        match json_t_clone(&value) {
+            JsonT::JObject(fields) => { is_object = true; },
+            _ => { is_object = false; }
+        }
+        if decoded.has {
+            if is_object {
+                ops.push(SsPluginOp { is_remove: false, target: decoded.value });
+            } else {
+                spec = decoded.value;
+                if !ss_starts_with(spec, ss_s("-")) {
+                    ops.push(SsPluginOp { is_remove: false, target: spec });
+                } else if spec.len > 1 {
+                    ops.push(SsPluginOp { is_remove: true, target: ss_sub(spec, 1, spec.len as i64 - 1) });
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return ops;
+}
+
+fn ss_plugin_remove_matches(target: Str, id: Str) -> bool {
+    if str_equal(id, ss_s("opencode.provider.opencode")) || str_equal(id, ss_s("opencode.config.policy")) {
+        return false;
+    };
+    if str_equal(target, ss_s("*")) {
+        return true;
+    };
+    if ss_ends_with(target, ss_s(".*")) {
+        let prefix: Str = ss_sub(target, 0, target.len as i64 - 1);
+        return ss_starts_with(id, prefix);
+    };
+    return str_equal(target, id);
+}
+
+fn ss_plugin_builtin_enabled(config: &SsConfig, id: Str) -> bool {
+    if str_equal(id, ss_s("opencode.provider.opencode")) || str_equal(id, ss_s("opencode.config.policy")) {
+        return true;
+    };
+    let ops: Vec<SsPluginOp> = ss_plugin_operations(config);
+    let enabled: bool = true;
+    let i: i64 = 0;
+    while i < len(ops) {
+        if ss_plugin_remove_matches(ops[i].target, id) {
+            enabled = !ops[i].is_remove;
+        };
+        i = i + 1;
+    }
+    return enabled;
+}
+
+// ---------- commands ----------
+
+struct SsNamedDesc {
+    name: Str,
+    has_description: bool,
+    description: Str,
+}
+
+fn ss_command_info(name: Str, has_description: bool, description: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("name"), name);
+    if has_description {
+        ss_jf_str(&fields, ss_s("description"), description);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_builtin_commands(config: &SsConfig) -> Vec<SsNamedDesc> {
+    let out: Vec<SsNamedDesc> = Vec::new();
+    out.push(SsNamedDesc { name: ss_s("init"), has_description: true, description: ss_s("guided AGENTS.md setup") });
+    out.push(SsNamedDesc { name: ss_s("review"), has_description: true, description: ss_s("review changes [commit|branch|pr], defaults to uncommitted") });
+    if ss_plugin_builtin_enabled(config, ss_s("opencode.goal")) {
+        out.push(SsNamedDesc { name: ss_s("goal"), has_description: true, description: ss_s("keep working until an objective is met [pause|resume|clear]") });
+    };
+    out.push(SsNamedDesc { name: ss_s("automation"), has_description: true, description: ss_s("create an automation, or list, pause, resume and delete this project's automations") });
+    return out;
+}
+
+fn ss_configured_of(config: &SsConfig) -> Vec<SsNamedDesc> {
+    let out: Vec<SsNamedDesc> = Vec::new();
+    if !config.has_commands {
+        return out;
+    };
+    let i: i64 = 0;
+    while i < len(config.commands) {
+        let name: Str = config.commands[i].key;
+        let value: JsonT = json_t_clone(&config.commands[i].value);
+        let desc: SsOptStr = SsOptStr { has: false, value: ss_s("") };
+        match json_t_clone(&value) {
+            JsonT::JObject(fields) => { desc = ss_json_string_opt(&fields, ss_s("description")); },
+            _ => { desc = SsOptStr { has: false, value: ss_s("") }; }
+        }
+        out.push(SsNamedDesc { name: name, has_description: desc.has, description: desc.value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_sanitize_command_part(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < value.len as i64 {
+        let c: i64 = ss_byte(value, i);
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || ss_is_digit(c) || c == 95 || c == 45 {
+            out.push(c as u8);
+        } else {
+            out.push(95);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct SsPrompt {
+    server: Str,
+    name: Str,
+    has_description: bool,
+    description: Str,
+}
+
+fn ss_merge_named(acc: &Vec<SsNamedDesc>, items: &Vec<SsNamedDesc>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        let found: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(acc) {
+            if str_equal(acc[j].name, items[i].name) {
+                found = j;
+            };
+            j = j + 1;
+        }
+        if found >= 0 {
+            acc[found].has_description = items[i].has_description;
+            acc[found].description = items[i].description;
+        } else {
+            acc.push(SsNamedDesc { name: items[i].name, has_description: items[i].has_description, description: items[i].description });
+        };
+        i = i + 1;
+    }
+}
+
+fn ss_commands_with(fs: &SsFs, config: &SsConfig, entries: &Vec<SsCfgEntry>, mcp_prompts: &Vec<SsPrompt>, plugin_commands: &Vec<SsNamedDesc>) -> Vec<JsonT> {
+    let configured: Vec<SsNamedDesc> = ss_configured_of(config);
+    let ei: i64 = 0;
+    while ei < len(entries) {
+        let kind: i64 = entries[ei].kind;
+        if kind == 1 {
+            let scanned: Vec<SsMarkdownCommand> = ss_scan_markdown_commands(fs, entries[ei].path);
+            let si: i64 = 0;
+            while si < len(scanned) {
+                configured.push(SsNamedDesc { name: scanned[si].name, has_description: scanned[si].has_description, description: scanned[si].description });
+                si = si + 1;
+            }
+        } else {
+            let from_entry: Vec<SsNamedDesc> = ss_configured_of(&entries[ei].info);
+            let si: i64 = 0;
+            while si < len(from_entry) {
+                configured.push(from_entry[si]);
+                si = si + 1;
+            }
+        };
+        ei = ei + 1;
+    }
+    let acc: Vec<SsNamedDesc> = ss_builtin_commands(config);
+    let mi: i64 = 0;
+    while mi < len(mcp_prompts) {
+        let name: Str = str_cat(str_cat(ss_sanitize_command_part(mcp_prompts[mi].server), ss_s(":")), ss_sanitize_command_part(mcp_prompts[mi].name));
+        acc.push(SsNamedDesc { name: name, has_description: mcp_prompts[mi].has_description, description: mcp_prompts[mi].description });
+        mi = mi + 1;
+    }
+    ss_merge_named(&acc, &configured);
+    ss_merge_named(&acc, plugin_commands);
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(acc) {
+        let item: JsonT = ss_command_info(acc[i].name, acc[i].has_description, acc[i].description);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- references ----------
+
+fn ss_valid_alias(name: Str) -> bool {
+    if name.len == 0 {
+        return false;
+    };
+    let i: i64 = 0;
+    while i < name.len as i64 {
+        let c: i64 = ss_byte(name, i);
+        if c == 47 || c == 92 || c == 32 || c == 9 || c == 96 || c == 44 {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ss_is_local_entry(value: &JsonT) -> bool {
+    match json_t_clone(value) {
+        JsonT::JString(s) => {
+            if s.len == 0 {
+                return false;
+            };
+            let c: i64 = ss_byte(s, 0);
+            return c == 46 || c == 47 || c == 126;
+        },
+        JsonT::JObject(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, ss_s("path")) {
+                    return true;
+                };
+                i = i + 1;
+            }
+            return false;
+        },
+        _ => { return false; }
+    }
+    return false;
+}
+
+fn ss_filename_is_relative(s: Str) -> bool {
+    if s.len == 0 {
+        return true;
+    };
+    return ss_byte(s, 0) != 47;
+}
+
+fn ss_filename_dirname(s: Str) -> Str {
+    let stop: i64 = s.len as i64;
+    while stop > 0 && ss_byte(s, stop - 1) == 47 {
+        stop = stop - 1;
+    }
+    if stop == 0 {
+        return ss_s("/");
+    };
+    let i: i64 = stop - 1;
+    while i >= 0 && ss_byte(s, i) != 47 {
+        i = i - 1;
+    }
+    if i < 0 {
+        return ss_s(".");
+    };
+    let dstop: i64 = i;
+    while dstop > 0 && ss_byte(s, dstop - 1) == 47 {
+        dstop = dstop - 1;
+    }
+    if dstop == 0 {
+        return ss_s("/");
+    };
+    return ss_sub(s, 0, dstop);
+}
+
+fn ss_local_path(directory: Str, home: Str, value: Str) -> Str {
+    if value.len >= 2 && str_equal(ss_sub(value, 0, 2), ss_s("~/")) {
+        return ss_filename_concat(home, ss_sub(value, 2, value.len as i64 - 2));
+    };
+    if ss_filename_is_relative(value) {
+        let joined: Str = ss_filename_concat(directory, value);
+        let parts: Vec<Str> = ss_split(joined, 47);
+        let acc: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(parts) {
+            let part: Str = parts[i];
+            if part.len == 0 || str_equal(part, ss_s(".")) {
+                i = i + 1;
+                continue;
+            };
+            if str_equal(part, ss_s("..")) {
+                if len(acc) > 0 {
+                    let kept: Vec<Str> = Vec::new();
+                    let k: i64 = 0;
+                    while k < len(acc) - 1 {
+                        kept.push(acc[k]);
+                        k = k + 1;
+                    }
+                    acc = kept;
+                };
+                i = i + 1;
+                continue;
+            };
+            acc.push(part);
+            i = i + 1;
+        }
+        return str_cat(ss_s("/"), ss_join(&acc, ss_s("/")));
+    };
+    return value;
+}
+
+fn ss_repository_cache_path(repos: Str, repository: Str, has_branch: bool, branch: Str) -> SsOptStr {
+    let parsed: Option<RepositoryReference> = repository_parse(repository, None);
+    match parsed {
+        Some(reference) => {
+            if repository_is_remote(&reference) {
+                let branch_opt: Option<Str> = None;
+                if has_branch {
+                    branch_opt = Some(branch);
+                };
+                return SsOptStr { has: true, value: repository_cache_path(repos, &reference, branch_opt) };
+            };
+            return SsOptStr { has: false, value: ss_s("") };
+        },
+        None => { return SsOptStr { has: false, value: ss_s("") }; }
+    }
+    return SsOptStr { has: false, value: ss_s("") };
+}
+
+fn ss_ref_common(fields: &Vec<JsonTField>, value: &JsonT) {
+    let desc: SsOptStr = SsOptStr { has: false, value: ss_s("") };
+    let hidden: SsOptBool = SsOptBool { has: false, value: false };
+    match json_t_clone(value) {
+        JsonT::JObject(vfields) => {
+            desc = ss_json_string_opt(&vfields, ss_s("description"));
+            hidden = ss_json_bool_opt(&vfields, ss_s("hidden"));
+        },
+        _ => { }
+    }
+    if desc.has {
+        fields.push(JsonTField { key: ss_s("description"), value: JsonT::JString(desc.value) });
+    };
+    if hidden.has {
+        fields.push(JsonTField { key: ss_s("hidden"), value: JsonT::JBool(hidden.value) });
+    };
+}
+
+fn ss_reference_raw_path(value: &JsonT) -> Str {
+    match json_t_clone(value) {
+        JsonT::JString(s) => { return s; },
+        JsonT::JObject(vfields) => {
+            let p: SsOptStr = ss_json_string_opt(&vfields, ss_s("path"));
+            if p.has {
+                return p.value;
+            };
+            return ss_s("");
+        },
+        _ => { return ss_s(""); }
+    }
+    return ss_s("");
+}
+
+fn ss_reference_local_source(resolved: Str, value: &JsonT) -> JsonT {
+    let source_fields: Vec<JsonTField> = Vec::new();
+    source_fields.push(JsonTField { key: ss_s("type"), value: JsonT::JString(ss_s("local")) });
+    source_fields.push(JsonTField { key: ss_s("path"), value: JsonT::JString(resolved) });
+    ss_ref_common(&source_fields, value);
+    return JsonT::JObject(source_fields);
+}
+
+fn ss_reference_local(fields: &Vec<JsonTField>, base: Str, home: Str, value: &JsonT) {
+    let raw: Str = ss_reference_raw_path(value);
+    let resolved: Str = ss_local_path(base, home, raw);
+    fields.push(JsonTField { key: ss_s("path"), value: JsonT::JString(resolved) });
+    ss_ref_common(fields, value);
+    let source: JsonT = ss_reference_local_source(resolved, value);
+    fields.push(JsonTField { key: ss_s("source"), value: source });
+}
+
+fn ss_reference_repo_branch(value: &JsonT, out: &SsRepoBranch) {
+    match json_t_clone(value) {
+        JsonT::JString(s) => { out.repository = s; },
+        JsonT::JObject(vfields) => {
+            let r: SsOptStr = ss_json_string_opt(&vfields, ss_s("repository"));
+            if r.has {
+                out.repository = r.value;
+            };
+            let b: SsOptStr = ss_json_string_opt(&vfields, ss_s("branch"));
+            out.has_branch = b.has;
+            out.branch = b.value;
+        },
+        _ => { }
+    }
+}
+
+struct SsRepoBranch {
+    repository: Str,
+    has_branch: bool,
+    branch: Str,
+}
+
+fn ss_reference_git_source(repository: Str, has_branch: bool, branch: Str, value: &JsonT) -> JsonT {
+    let source_fields: Vec<JsonTField> = Vec::new();
+    source_fields.push(JsonTField { key: ss_s("type"), value: JsonT::JString(ss_s("git")) });
+    source_fields.push(JsonTField { key: ss_s("repository"), value: JsonT::JString(repository) });
+    if has_branch {
+        source_fields.push(JsonTField { key: ss_s("branch"), value: JsonT::JString(branch) });
+    };
+    ss_ref_common(&source_fields, value);
+    return JsonT::JObject(source_fields);
+}
+
+fn ss_reference_git(fields: &Vec<JsonTField>, repos: Str, value: &JsonT) -> bool {
+    let rb: SsRepoBranch = SsRepoBranch { repository: ss_s(""), has_branch: false, branch: ss_s("") };
+    ss_reference_repo_branch(value, &rb);
+    let cache: SsOptStr = ss_repository_cache_path(repos, rb.repository, rb.has_branch, rb.branch);
+    if !cache.has {
+        return false;
+    };
+    fields.push(JsonTField { key: ss_s("path"), value: JsonT::JString(cache.value) });
+    ss_ref_common(fields, value);
+    let source: JsonT = ss_reference_git_source(rb.repository, rb.has_branch, rb.branch, value);
+    fields.push(JsonTField { key: ss_s("source"), value: source });
+    return true;
+}
+
+fn ss_reference_one(directory: Str, home: Str, repos: Str, base: Str, name: Str, value: &JsonT) -> SsOptJson {
+    if !ss_valid_alias(name) {
+        return SsOptJson { has: false, value: JsonT::JNull };
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ss_s("name"), value: JsonT::JString(name) });
+    let ok: bool = false;
+    if ss_is_local_entry(value) {
+        ss_reference_local(&fields, base, home, value);
+        ok = true;
+    } else {
+        ok = ss_reference_git(&fields, repos, value);
+    };
+    if ok {
+        return SsOptJson { has: true, value: JsonT::JObject(fields) };
+    };
+    return SsOptJson { has: false, value: JsonT::JNull };
+}
+
+fn ss_references(directory: Str, home: Str, repos: Str, entries: &Vec<SsCfgEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let ei: i64 = 0;
+    while ei < len(entries) {
+        let kind: i64 = entries[ei].kind;
+        if kind == 0 || kind == 3 {
+            let base: Str = directory;
+            if kind == 0 && entries[ei].has_path {
+                base = ss_filename_dirname(entries[ei].path);
+            };
+            let refs: JsonT = ss_config_extra(&entries[ei].info, ss_s("references"));
+            match json_t_clone(&refs) {
+                JsonT::JObject(rfields) => {
+                    let i: i64 = 0;
+                    while i < len(rfields) {
+                        let name: Str = rfields[i].key;
+                        let value: JsonT = json_t_clone(&rfields[i].value);
+                        let one: SsOptJson = ss_reference_one(directory, home, repos, base, name, &value);
+                        if one.has {
+                            ss_ref_merge(&out, name, one.value);
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        };
+        ei = ei + 1;
+    }
+    return out;
+}
+
+fn ss_ref_merge(out: &Vec<JsonT>, name: Str, item: JsonT) {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(out) {
+        let existing: JsonT = json_t_clone(&out[i]);
+        match json_t_clone(&existing) {
+            JsonT::JObject(fields) => {
+                let n: SsOptStr = ss_json_string_opt(&fields, ss_s("name"));
+                if n.has && str_equal(n.value, name) {
+                    found = i;
+                };
+            },
+            _ => { }
+        }
+        i = i + 1;
+    }
+    if found >= 0 {
+        out[found] = item;
+    } else {
+        out.push(item);
+    };
+}
+
+// ---------- skills / mcp / plugins ----------
+
+struct SsSkill {
+    id: Str,
+    name: Str,
+    has_description: bool,
+    description: Str,
+    has_autoinvoke: bool,
+    autoinvoke: bool,
+    path: Str,
+    content: Str,
+}
+
+fn ss_skill_info(skill: &SsSkill) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("id"), skill.id);
+    ss_jf_str(&fields, ss_s("name"), skill.name);
+    if skill.has_description {
+        ss_jf_str(&fields, ss_s("description"), skill.description);
+    };
+    if skill.has_autoinvoke {
+        ss_jf_bool(&fields, ss_s("autoinvoke"), skill.autoinvoke);
+    };
+    ss_jf_str(&fields, ss_s("path"), skill.path);
+    ss_jf_str(&fields, ss_s("content"), skill.content);
+    return JsonT::JObject(fields);
+}
+
+fn ss_skills(list: &Vec<SsSkill>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: JsonT = ss_skill_info(&list[i]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SsMcpServer {
+    name: Str,
+    status_kind: i64,
+    error: Str,
+    has_title: bool,
+    title: Str,
+    has_integration: bool,
+    integration_id: Str,
+}
+
+fn ss_mcp_status(kind: i64, error: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if kind == 0 {
+        ss_jf_str(&fields, ss_s("status"), ss_s("connected"));
+    } else if kind == 1 {
+        ss_jf_str(&fields, ss_s("status"), ss_s("pending"));
+    } else if kind == 2 {
+        ss_jf_str(&fields, ss_s("status"), ss_s("disabled"));
+    } else if kind == 3 {
+        ss_jf_str(&fields, ss_s("status"), ss_s("failed"));
+        ss_jf_str(&fields, ss_s("error"), error);
+    } else {
+        ss_jf_str(&fields, ss_s("status"), ss_s("needs_auth"));
+        ss_jf_str(&fields, ss_s("error"), error);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_mcp_server_json(server: &SsMcpServer) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("name"), server.name);
+    let status: JsonT = ss_mcp_status(server.status_kind, server.error);
+    ss_jf_json(&fields, ss_s("status"), status);
+    if server.has_title {
+        ss_jf_str(&fields, ss_s("title"), server.title);
+    };
+    if server.has_integration {
+        ss_jf_str(&fields, ss_s("integrationID"), server.integration_id);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_mcp_order(list: &Vec<SsMcpServer>) -> Vec<i64> {
+    let order: Vec<i64> = Vec::new();
+    let oi: i64 = 0;
+    while oi < len(list) {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    let a: i64 = 1;
+    while a < len(order) {
+        let cur: i64 = order[a];
+        let b: i64 = a - 1;
+        while b >= 0 && ss_str_cmp(list[order[b]].name, list[cur].name) > 0 {
+            order[b + 1] = order[b];
+            b = b - 1;
+        }
+        order[b + 1] = cur;
+        a = a + 1;
+    }
+    return order;
+}
+
+fn ss_mcp_servers(list: &Vec<SsMcpServer>) -> Vec<JsonT> {
+    let order: Vec<i64> = ss_mcp_order(list);
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        let item: JsonT = ss_mcp_server_json(&list[order[i]]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SsPluginInfo {
+    has_id: bool,
+    id: Str,
+    source_kind: i64,
+    source_path: Str,
+    has_version: bool,
+    version: Str,
+    outdated: bool,
+    updating: bool,
+    f_server: bool,
+    f_tui: bool,
+    f_rpc: bool,
+    f_gui: bool,
+    state_kind: i64,
+    error: Str,
+    has_ref: bool,
+    ref_: Str,
+}
+
+fn ss_plugin_source_json(info: &SsPluginInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if info.source_kind == 0 {
+        ss_jf_str(&fields, ss_s("type"), ss_s("builtin"));
+    } else if info.source_kind == 1 {
+        ss_jf_str(&fields, ss_s("type"), ss_s("sdk"));
+    } else if info.source_kind == 2 {
+        ss_jf_str(&fields, ss_s("type"), ss_s("local"));
+        ss_jf_str(&fields, ss_s("path"), info.source_path);
+    } else {
+        ss_jf_str(&fields, ss_s("type"), ss_s("package"));
+        ss_jf_str(&fields, ss_s("target"), info.source_path);
+        if info.has_version {
+            ss_jf_str(&fields, ss_s("version"), info.version);
+        };
+        if info.outdated {
+            ss_jf_bool(&fields, ss_s("outdated"), true);
+        };
+        if info.updating {
+            ss_jf_bool(&fields, ss_s("updating"), true);
+        };
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_plugin_features_json(info: &SsPluginInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if info.f_server {
+        ss_jf_bool(&fields, ss_s("server"), true);
+    };
+    if info.f_tui {
+        ss_jf_bool(&fields, ss_s("tui"), true);
+    };
+    if info.f_rpc {
+        ss_jf_bool(&fields, ss_s("rpc"), true);
+    };
+    if info.f_gui {
+        ss_jf_bool(&fields, ss_s("gui"), true);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_plugin_state_json(info: &SsPluginInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if info.state_kind == 0 {
+        ss_jf_str(&fields, ss_s("status"), ss_s("active"));
+    } else {
+        ss_jf_str(&fields, ss_s("status"), ss_s("failed"));
+        ss_jf_str(&fields, ss_s("error"), info.error);
+        if info.has_ref {
+            ss_jf_str(&fields, ss_s("ref"), info.ref_);
+        };
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_plugin_info_to_json(info: &SsPluginInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if info.has_id {
+        ss_jf_str(&fields, ss_s("id"), info.id);
+    };
+    let source: JsonT = ss_plugin_source_json(info);
+    ss_jf_json(&fields, ss_s("source"), source);
+    let features: JsonT = ss_plugin_features_json(info);
+    ss_jf_json(&fields, ss_s("features"), features);
+    let state: JsonT = ss_plugin_state_json(info);
+    ss_jf_json(&fields, ss_s("state"), state);
+    return JsonT::JObject(fields);
+}
+
+fn ss_plugins(list: &Vec<SsPluginInfo>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: JsonT = ss_plugin_info_to_json(&list[i]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- integrations ----------
+
+struct SsWhen {
+    key: Str,
+    op: Str,
+    value: JsonT,
+}
+
+struct SsFormOption {
+    value: Str,
+    label: Str,
+    has_desc: bool,
+    desc: Str,
+}
+
+struct SsFormCore {
+    key: Str,
+    has_title: bool,
+    title: Str,
+    has_description: bool,
+    description: Str,
+    required: bool,
+    hidden: bool,
+    when_: Vec<SsWhen>,
+    field_type: Str,
+    has_format: bool,
+    format: Str,
+    has_pattern: bool,
+    pattern: Str,
+    has_placeholder: bool,
+    placeholder: Str,
+    has_default: bool,
+    default_value: JsonT,
+    custom: bool,
+    has_url: bool,
+    url: Str,
+}
+
+struct SsFormLimits {
+    has_min_length: bool,
+    min_length: i64,
+    has_max_length: bool,
+    max_length: i64,
+    has_minimum: bool,
+    minimum_bits: i64,
+    has_maximum: bool,
+    maximum_bits: i64,
+    has_min_items: bool,
+    min_items: i64,
+    has_max_items: bool,
+    max_items: i64,
+}
+
+struct SsFormField {
+    core: SsFormCore,
+    limits: SsFormLimits,
+    options: Vec<SsFormOption>,
+}
+
+fn ss_form_core_blank() -> SsFormCore {
+    return SsFormCore { key: str_empty(), has_title: false, title: str_empty(), has_description: false, description: str_empty(), required: false, hidden: false, when_: Vec::new(), field_type: str_empty(), has_format: false, format: str_empty(), has_pattern: false, pattern: str_empty(), has_placeholder: false, placeholder: str_empty(), has_default: false, default_value: JsonT::JNull, custom: false, has_url: false, url: str_empty() };
+}
+
+fn ss_form_limits_blank() -> SsFormLimits {
+    return SsFormLimits { has_min_length: false, min_length: 0, has_max_length: false, max_length: 0, has_minimum: false, minimum_bits: 0, has_maximum: false, maximum_bits: 0, has_min_items: false, min_items: 0, has_max_items: false, max_items: 0 };
+}
+
+fn ss_form_field_blank() -> SsFormField {
+    return SsFormField { core: ss_form_core_blank(), limits: ss_form_limits_blank(), options: Vec::new() };
+}
+
+fn ss_form_field_head(fields: &Vec<JsonTField>, field: &SsFormField) {
+    ss_jf_str(fields, ss_s("key"), field.core.key);
+    if field.core.has_title {
+        ss_jf_str(fields, ss_s("title"), field.core.title);
+    };
+    if field.core.has_description {
+        ss_jf_str(fields, ss_s("description"), field.core.description);
+    };
+    if field.core.required {
+        ss_jf_bool(fields, ss_s("required"), true);
+    };
+    if field.core.hidden {
+        ss_jf_bool(fields, ss_s("hidden"), true);
+    };
+    if len(field.core.when_) > 0 {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(field.core.when_) {
+            let item: JsonT = ss_form_when_json(&field.core.when_[i]);
+            items.push(item);
+            i = i + 1;
+        }
+        ss_jf_json(fields, ss_s("when"), JsonT::JArray(items));
+    };
+    ss_jf_str(fields, ss_s("type"), field.core.field_type);
+}
+
+fn ss_form_when_json(when_: &SsWhen) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("key"), when_.key);
+    ss_jf_str(&fields, ss_s("op"), when_.op);
+    let value: JsonT = json_t_clone(&when_.value);
+    ss_jf_json(&fields, ss_s("value"), value);
+    return JsonT::JObject(fields);
+}
+
+fn ss_form_field_limits(fields: &Vec<JsonTField>, field: &SsFormField) {
+    if field.core.has_format {
+        ss_jf_str(fields, ss_s("format"), field.core.format);
+    };
+    if field.limits.has_min_length {
+        ss_jf_num(fields, ss_s("minLength"), ss_int_to_str(field.limits.min_length));
+    };
+    if field.limits.has_max_length {
+        ss_jf_num(fields, ss_s("maxLength"), ss_int_to_str(field.limits.max_length));
+    };
+    if field.core.has_pattern {
+        ss_jf_str(fields, ss_s("pattern"), field.core.pattern);
+    };
+    if field.limits.has_minimum {
+        ss_jf_num(fields, ss_s("minimum"), ss_string_of_float(field.limits.minimum_bits));
+    };
+    if field.limits.has_maximum {
+        ss_jf_num(fields, ss_s("maximum"), ss_string_of_float(field.limits.maximum_bits));
+    };
+    if field.limits.has_min_items {
+        ss_jf_num(fields, ss_s("minItems"), ss_int_to_str(field.limits.min_items));
+    };
+    if field.limits.has_max_items {
+        ss_jf_num(fields, ss_s("maxItems"), ss_int_to_str(field.limits.max_items));
+    };
+}
+
+fn ss_form_field_tail(fields: &Vec<JsonTField>, field: &SsFormField) {
+    if field.core.has_placeholder {
+        ss_jf_str(fields, ss_s("placeholder"), field.core.placeholder);
+    };
+    if field.core.has_default {
+        let value: JsonT = json_t_clone(&field.core.default_value);
+        ss_jf_json(fields, ss_s("default"), value);
+    };
+    ss_form_field_options(fields, field);
+    if field.core.custom {
+        ss_jf_bool(fields, ss_s("custom"), true);
+    };
+    if field.core.has_url {
+        ss_jf_str(fields, ss_s("url"), field.core.url);
+    };
+}
+
+fn ss_form_option_json(field: &SsFormField, index: i64) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("value"), field.options[index].value);
+    ss_jf_str(&fields, ss_s("label"), field.options[index].label);
+    if field.options[index].has_desc {
+        ss_jf_str(&fields, ss_s("description"), field.options[index].desc);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_form_field_options(fields: &Vec<JsonTField>, field: &SsFormField) {
+    if len(field.options) == 0 && field.core.custom {
+        ss_jf_json(fields, ss_s("options"), JsonT::JArray(Vec::new()));
+        return;
+    };
+    if len(field.options) == 0 {
+        return;
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(field.options) {
+        let item: JsonT = ss_form_option_json(field, i);
+        items.push(item);
+        i = i + 1;
+    }
+    ss_jf_json(fields, ss_s("options"), JsonT::JArray(items));
+}
+
+fn ss_form_field_json(field: &SsFormField) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_form_field_head(&fields, field);
+    ss_form_field_limits(&fields, field);
+    ss_form_field_tail(&fields, field);
+    return JsonT::JObject(fields);
+}
+
+struct SsMethod {
+    kind: i64,
+    id: Str,
+    has_label: bool,
+    label: Str,
+    has_form: bool,
+    form: Vec<i64>,
+    command: Vec<Str>,
+    names: Vec<Str>,
+}
+
+fn ss_method_blank() -> SsMethod {
+    return SsMethod { kind: 0, id: str_empty(), has_label: false, label: str_empty(), has_form: false, form: Vec::new(), command: Vec::new(), names: Vec::new() };
+}
+
+fn ss_form_json(fields: &Vec<JsonTField>, method: &SsMethod, form_fields: &Vec<SsFormField>) {
+    if method.has_form {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(method.form) {
+            let item: JsonT = ss_form_field_json(&form_fields[method.form[i]]);
+            items.push(item);
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: ss_s("form"), value: JsonT::JArray(items) });
+    };
+}
+
+fn ss_method_str_array(items: &Vec<Str>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(JsonT::JString(items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn ss_method_key_json(method: &SsMethod, form_fields: &Vec<SsFormField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("type"), ss_s("key"));
+    if method.has_label {
+        ss_jf_str(&fields, ss_s("label"), method.label);
+    };
+    ss_form_json(&fields, method, form_fields);
+    return JsonT::JObject(fields);
+}
+
+fn ss_method_id_json(method: &SsMethod, type_name: Str, form_fields: &Vec<SsFormField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("id"), method.id);
+    ss_jf_str(&fields, ss_s("type"), type_name);
+    ss_jf_str(&fields, ss_s("label"), method.label);
+    ss_form_json(&fields, method, form_fields);
+    return JsonT::JObject(fields);
+}
+
+fn ss_method_command_json(method: &SsMethod) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("id"), method.id);
+    ss_jf_str(&fields, ss_s("type"), ss_s("command"));
+    ss_jf_str(&fields, ss_s("label"), method.label);
+    let command: JsonT = ss_method_str_array(&method.command);
+    ss_jf_json(&fields, ss_s("command"), command);
+    return JsonT::JObject(fields);
+}
+
+fn ss_method_env_json(method: &SsMethod) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("type"), ss_s("env"));
+    let names: JsonT = ss_method_str_array(&method.names);
+    ss_jf_json(&fields, ss_s("names"), names);
+    return JsonT::JObject(fields);
+}
+
+fn ss_method_json(method: &SsMethod, form_fields: &Vec<SsFormField>) -> JsonT {
+    if method.kind == 0 {
+        return ss_method_key_json(method, form_fields);
+    };
+    if method.kind == 1 {
+        return ss_method_id_json(method, ss_s("oauth"), form_fields);
+    };
+    if method.kind == 2 {
+        return ss_method_command_json(method);
+    };
+    if method.kind == 3 {
+        return ss_method_id_json(method, ss_s("external"), form_fields);
+    };
+    return ss_method_env_json(method);
+}
+
+fn ss_connection_status_json(status: &AuthStatus) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("status"), ss_s("needs_auth"));
+    ss_jf_str(&fields, ss_s("message"), status.message);
+    match status.url {
+        Some(url) => { ss_jf_str(&fields, ss_s("url"), url); },
+        None => { }
+    }
+    return JsonT::JObject(fields);
+}
+
+fn ss_connection_cred_json(cred: &AuthCredConn) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("type"), ss_s("credential"));
+    ss_jf_str(&fields, ss_s("id"), cred.id);
+    ss_jf_str(&fields, ss_s("label"), cred.label);
+    ss_jf_str(&fields, ss_s("method"), cred.method_name);
+    match cred.status {
+        Some(status) => {
+            let sj: JsonT = ss_connection_status_json(&status);
+            ss_jf_json(&fields, ss_s("status"), sj);
+        },
+        None => { }
+    }
+    match cred.identity {
+        Some(identity) => {
+            let inner: Vec<JsonTField> = Vec::new();
+            ss_jf_str(&inner, ss_s("identity"), identity);
+            ss_jf_json(&fields, ss_s("experimental"), JsonT::JObject(inner));
+        },
+        None => { }
+    }
+    return JsonT::JObject(fields);
+}
+
+fn ss_connection_env_json(env: &AuthEnvConn) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("type"), ss_s("env"));
+    ss_jf_str(&fields, ss_s("name"), env.name);
+    match env.status {
+        Some(status) => {
+            let sj: JsonT = ss_connection_status_json(&status);
+            ss_jf_json(&fields, ss_s("status"), sj);
+        },
+        None => { }
+    }
+    return JsonT::JObject(fields);
+}
+
+fn ss_connection_json(connection: &AuthConnection) -> JsonT {
+    match connection {
+        AuthConnection::Credential(cred) => { return ss_connection_cred_json(&cred); },
+        AuthConnection::Env(env) => { return ss_connection_env_json(&env); }
+    }
+    return JsonT::JNull;
+}
+
+struct SsFormArena {
+    fields: Vec<SsFormField>,
+}
+
+struct SsIntegration {
+    id: Str,
+    name: Str,
+    has_metadata_source: bool,
+    metadata_source: Str,
+    methods: Vec<SsMethod>,
+    connections: Vec<AuthConnection>,
+    has_experimental_status: bool,
+    experimental_status: AuthStatus,
+}
+
+fn ss_integration_blank() -> SsIntegration {
+    return SsIntegration { id: str_empty(), name: str_empty(), has_metadata_source: false, metadata_source: str_empty(), methods: Vec::new(), connections: Vec::new(), has_experimental_status: false, experimental_status: AuthStatus { message: str_empty(), url: None } };
+}
+
+fn ss_integration_methods_json(item: &SsIntegration, arena: &SsFormArena) -> JsonT {
+    let methods: Vec<JsonT> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(item.methods) {
+        let method: JsonT = ss_method_json(&item.methods[mi], &arena.fields);
+        methods.push(method);
+        mi = mi + 1;
+    }
+    return JsonT::JArray(methods);
+}
+
+fn ss_integration_connections_json(item: &SsIntegration) -> JsonT {
+    let connections: Vec<JsonT> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(item.connections) {
+        let connection: JsonT = ss_connection_json(&item.connections[ci]);
+        connections.push(connection);
+        ci = ci + 1;
+    }
+    return JsonT::JArray(connections);
+}
+
+fn ss_integration_info(item: &SsIntegration, arena: &SsFormArena) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("id"), item.id);
+    ss_jf_str(&fields, ss_s("name"), item.name);
+    if item.has_metadata_source {
+        let inner: Vec<JsonTField> = Vec::new();
+        ss_jf_str(&inner, ss_s("source"), item.metadata_source);
+        ss_jf_json(&fields, ss_s("metadata"), JsonT::JObject(inner));
+    };
+    let methods: JsonT = ss_integration_methods_json(item, arena);
+    ss_jf_json(&fields, ss_s("methods"), methods);
+    let connections: JsonT = ss_integration_connections_json(item);
+    ss_jf_json(&fields, ss_s("connections"), connections);
+    if item.has_experimental_status {
+        let sj: JsonT = ss_connection_status_json(&item.experimental_status);
+        let inner: Vec<JsonTField> = Vec::new();
+        ss_jf_json(&inner, ss_s("status"), sj);
+        ss_jf_json(&fields, ss_s("experimental"), JsonT::JObject(inner));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_integrations(list: &Vec<SsIntegration>, arena: &SsFormArena) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: JsonT = ss_integration_info(&list[i], arena);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- worktrees / permission_saved ----------
+
+fn ss_git_worktrees(lines: &Vec<Str>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if line.len > 9 && str_equal(ss_sub(line, 0, 9), ss_s("worktree ")) {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(JsonTField { key: ss_s("directory"), value: JsonT::JString(ss_sub(line, 9, line.len as i64 - 9)) });
+            out.push(JsonT::JObject(fields));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_permission_saved_one(project_id: Str, index: i64, action: Str, resource: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("id"), str_cat(ss_s("psv_"), ss_int_to_str(index + 1)));
+    ss_jf_str(&fields, ss_s("projectID"), project_id);
+    ss_jf_str(&fields, ss_s("action"), action);
+    ss_jf_str(&fields, ss_s("resource"), resource);
+    let time_fields: Vec<JsonTField> = Vec::new();
+    ss_jf_num(&time_fields, ss_s("created"), ss_s("0"));
+    ss_jf_num(&time_fields, ss_s("updated"), ss_s("0"));
+    ss_jf_json(&fields, ss_s("time"), JsonT::JObject(time_fields));
+    return JsonT::JObject(fields);
+}
+
+fn ss_permission_saved(project_id: Str, saved: &Vec<JsonTField>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(saved) {
+        let resource: Str = ss_s("");
+        match json_t_clone(&saved[i].value) {
+            JsonT::JString(s) => { resource = s; },
+            _ => { }
+        }
+        let item: JsonT = ss_permission_saved_one(project_id, i, saved[i].key, resource);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_policy_action_known(action: Str) -> bool {
+    return str_equal(action, ss_s("provider.use")) || str_equal(action, ss_s("tool.use")) || str_equal(action, ss_s("experimental.tool.auto")) || str_equal(action, ss_s("experimental.permission.save")) || str_equal(action, ss_s("experimental.server.pair")) || str_equal(action, ss_s("integration.connect")) || str_equal(action, ss_s("integration.use")) || str_equal(action, ss_s("mcp.use")) || str_equal(action, ss_s("skill.use")) || str_equal(action, ss_s("plugin.use")) || str_equal(action, ss_s("websearch.use"));
+}
+
+fn ss_policy_blocked_message(has_org: bool, organization: Str) -> Str {
+    if has_org {
+        if organization.len > 0 {
+            return str_cat(str_cat(ss_s("Blocked by "), organization), ss_s("'s policy"));
+        };
+        return ss_s("Blocked by your organization's policy");
+    };
+    return ss_s("Blocked by your organization's policy");
+}
+
+fn ss_normalize_legacy(action: Str, resource: Str, out: &SsRepoBranch) {
+    out.repository = action;
+    out.branch = resource;
+    out.has_branch = false;
+    if str_equal(action, ss_s("integration.use")) {
+        let colon: i64 = ss_index_of(resource, 58);
+        if colon >= 0 {
+            let prefix: Str = ss_sub(resource, 0, colon);
+            let rest: Str = ss_sub(resource, colon + 1, resource.len as i64 - colon - 1);
+            if str_equal(prefix, ss_s("mcp")) {
+                out.repository = ss_s("mcp.use");
+                out.branch = rest;
+            } else if str_equal(prefix, ss_s("skill")) {
+                out.repository = ss_s("skill.use");
+                out.branch = rest;
+            } else if str_equal(prefix, ss_s("plugin")) {
+                out.repository = ss_s("plugin.use");
+                out.branch = rest;
+            };
+        };
+    };
+}
+
+fn ss_normalize_policy_json(action: Str, resource: Str, effect: Str, value_message: &SsOptStr, has_message: bool, message: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_jf_str(&fields, ss_s("action"), action);
+    ss_jf_str(&fields, ss_s("resource"), resource);
+    ss_jf_str(&fields, ss_s("effect"), effect);
+    if value_message.has {
+        ss_jf_str(&fields, ss_s("message"), value_message.value);
+    } else if has_message {
+        ss_jf_str(&fields, ss_s("message"), message);
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_normalize_policy(value: &JsonT, has_message: bool, message: Str) -> SsOptJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    match json_t_clone(value) {
+        JsonT::JObject(vfields) => { fields = vfields; },
+        _ => { return SsOptJson { has: false, value: JsonT::JNull }; }
+    }
+    let action: SsOptStr = ss_json_string_opt(&fields, ss_s("action"));
+    let resource: SsOptStr = ss_json_string_opt(&fields, ss_s("resource"));
+    let effect: SsOptStr = ss_json_string_opt(&fields, ss_s("effect"));
+    if !action.has || !resource.has || !effect.has {
+        return SsOptJson { has: false, value: JsonT::JNull };
+    };
+    if !ss_policy_action_known(action.value) {
+        return SsOptJson { has: false, value: JsonT::JNull };
+    };
+    if !str_equal(effect.value, ss_s("allow")) && !str_equal(effect.value, ss_s("deny")) {
+        return SsOptJson { has: false, value: JsonT::JNull };
+    };
+    let legacy: SsRepoBranch = SsRepoBranch { repository: ss_s(""), has_branch: false, branch: ss_s("") };
+    ss_normalize_legacy(action.value, resource.value, &legacy);
+    let value_message: SsOptStr = ss_json_string_opt(&fields, ss_s("message"));
+    let json: JsonT = ss_normalize_policy_json(legacy.repository, legacy.branch, effect.value, &value_message, has_message, message);
+    return SsOptJson { has: true, value: json };
+}
+
+fn ss_policies_of(entries: &Vec<SsCfgEntry>, reverse_each: bool) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let ei: i64 = 0;
+    while ei < len(entries) {
+        let kind: i64 = entries[ei].kind;
+        if kind != 1 && entries[ei].info.has_policies {
+            let has_message: bool = kind == 2;
+            let message: Str = ss_s("");
+            if kind == 2 {
+                message = ss_policy_blocked_message(entries[ei].has_org, entries[ei].organization);
+            };
+            let local: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries[ei].info.policies) {
+                let value: JsonT = json_t_clone(&entries[ei].info.policies[i]);
+                let normalized: SsOptJson = ss_normalize_policy(&value, has_message, message);
+                if normalized.has {
+                    local.push(normalized.value);
+                };
+                i = i + 1;
+            }
+            if reverse_each {
+                let ri: i64 = len(local) - 1;
+                while ri >= 0 {
+                    out.push(json_t_clone(&local[ri]));
+                    ri = ri - 1;
+                }
+            } else {
+                let ri: i64 = 0;
+                while ri < len(local) {
+                    out.push(json_t_clone(&local[ri]));
+                    ri = ri + 1;
+                }
+            };
+        };
+        ei = ei + 1;
+    }
+    return out;
+}
+
+fn ss_policies(entries: &Vec<SsCfgEntry>) -> Vec<JsonT> {
+    return ss_policies_of(entries, false);
+}
+
+fn ss_policies_evaluation(entries: &Vec<SsCfgEntry>) -> Vec<JsonT> {
+    return ss_policies_of(entries, true);
+}
+
+// ---------- flags ----------
+
+struct SsFlagState {
+    key: Str,
+    enabled: bool,
+    source: Str,
+}
+
+fn ss_flag_registry() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ss_s("todo"));
+    out.push(ss_s("media_blob"));
+    out.push(ss_s("session_asset"));
+    out.push(ss_s("artifacts"));
+    out.push(ss_s("console_watches"));
+    out.push(ss_s("model_promotions"));
+    out.push(ss_s("model_speeds"));
+    out.push(ss_s("full_codemode"));
+    out.push(ss_s("codemode_wait"));
+    out.push(ss_s("subagent_join"));
+    out.push(ss_s("codemode_repl"));
+    out.push(ss_s("codemode_shell_timeout"));
+    out.push(ss_s("codemode_agents"));
+    out.push(ss_s("machines"));
+    out.push(ss_s("home_memory"));
+    out.push(ss_s("project_overlay"));
+    out.push(ss_s("opencode_api"));
+    out.push(ss_s("idle_compaction"));
+    out.push(ss_s("compaction_jobs"));
+    out.push(ss_s("sqlite_fts"));
+    out.push(ss_s("portkey"));
+    out.push(ss_s("bifrost"));
+    out.push(ss_s("gateway_discovery"));
+    out.push(ss_s("identity_status"));
+    out.push(ss_s("browser_stream_tunnel"));
+    out.push(ss_s("rich_media"));
+    out.push(ss_s("mcp_apps"));
+    out.push(ss_s("no_project"));
+    out.push(ss_s("sidebar_multi_select"));
+    out.push(ss_s("env_secrets"));
+    return out;
+}
+
+fn ss_flag_opt_in(key: Str) -> bool {
+    return str_equal(key, ss_s("todo")) || str_equal(key, ss_s("codemode_wait")) || str_equal(key, ss_s("env_secrets")) || str_equal(key, ss_s("model_speeds")) || str_equal(key, ss_s("idle_compaction"));
+}
+
+fn ss_resolve_flags(flags_value: Str, channel: Str, entries: &Vec<SsCfgEntry>) -> Vec<SsFlagState> {
+    let env: Vec<JsonTField> = Vec::new();
+    let items: Vec<Str> = ss_split(flags_value, 44);
+    let ii: i64 = 0;
+    while ii < len(items) {
+        let item: Str = ss_trim(items[ii]);
+        if item.len > 0 {
+            if ss_byte(item, 0) == 45 {
+                env.push(JsonTField { key: ss_sub(item, 1, item.len as i64 - 1), value: JsonT::JBool(false) });
+            } else {
+                env.push(JsonTField { key: item, value: JsonT::JBool(true) });
+            };
+        };
+        ii = ii + 1;
+    }
+    let all: SsOptBool = ss_env_lookup(&env, ss_s("all"));
+    let all_on: bool = all.has && all.value;
+    let has_last_experimental: bool = false;
+    let last_experimental: JsonT = JsonT::JNull;
+    let all_flags: bool = false;
+    let ei: i64 = 0;
+    while ei < len(entries) {
+        if entries[ei].kind != 1 {
+            let exp: JsonT = ss_config_extra(&entries[ei].info, ss_s("experimental"));
+            match json_t_clone(&exp) {
+                JsonT::JNull => { },
+                _ => {
+                    has_last_experimental = true;
+                    last_experimental = exp;
+                    match json_t_clone(&exp) {
+                        JsonT::JObject(efields) => {
+                            let af: SsOptBool = ss_json_bool_opt(&efields, ss_s("all_flags"));
+                            if af.has {
+                                all_flags = af.value;
+                            };
+                        },
+                        _ => { }
+                    }
+                }
+            }
+        };
+        ei = ei + 1;
+    }
+    let on_by_default: bool = str_equal(channel, ss_s("local")) || str_equal(channel, ss_s("dev"));
+    let registry: Vec<Str> = ss_flag_registry();
+    let out: Vec<SsFlagState> = Vec::new();
+    let ki: i64 = 0;
+    while ki < len(registry) {
+        let key: Str = registry[ki];
+        let state: SsFlagState = ss_flag_state_one(key, &env, all_on, has_last_experimental, &last_experimental, all_flags, on_by_default);
+        out.push(state);
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn ss_env_lookup(env: &Vec<JsonTField>, key: Str) -> SsOptBool {
+    let i: i64 = len(env) - 1;
+    while i >= 0 {
+        if str_equal(env[i].key, key) {
+            match json_t_clone(&env[i].value) {
+                JsonT::JBool(b) => { return SsOptBool { has: true, value: b }; },
+                _ => { return SsOptBool { has: false, value: false }; }
+            }
+        };
+        i = i - 1;
+    }
+    return SsOptBool { has: false, value: false };
+}
+
+fn ss_flag_state_one(key: Str, env: &Vec<JsonTField>, all_on: bool, has_last_experimental: bool, last_experimental: &JsonT, all_flags: bool, on_by_default: bool) -> SsFlagState {
+    if str_equal(key, ss_s("opencode_api")) && !on_by_default {
+        return SsFlagState { key: key, enabled: false, source: ss_s("default") };
+    };
+    let opt_in: bool = ss_flag_opt_in(key);
+    let override_: SsOptBool = ss_env_lookup(env, key);
+    if !override_.has && all_on && !opt_in {
+        override_ = SsOptBool { has: true, value: true };
+    };
+    let configured: SsOptBool = SsOptBool { has: false, value: false };
+    if has_last_experimental {
+        match json_t_clone(last_experimental) {
+            JsonT::JObject(efields) => { configured = ss_json_bool_opt(&efields, key); },
+            _ => { }
+        }
+    };
+    if !configured.has && all_flags && !opt_in {
+        configured = SsOptBool { has: true, value: true };
+    };
+    if override_.has {
+        return SsFlagState { key: key, enabled: override_.value, source: ss_s("env") };
+    };
+    if configured.has {
+        return SsFlagState { key: key, enabled: configured.value, source: ss_s("config") };
+    };
+    return SsFlagState { key: key, enabled: !opt_in && on_by_default, source: ss_s("default") };
+}
+
+fn ss_flag_ui_json(states: &Vec<SsFlagState>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let ui_keys: Vec<Str> = Vec::new();
+    ui_keys.push(ss_s("full_codemode"));
+    ui_keys.push(ss_s("mcp_apps"));
+    ui_keys.push(ss_s("env_secrets"));
+    let i: i64 = 0;
+    while i < len(ui_keys) {
+        let enabled: bool = false;
+        let j: i64 = 0;
+        while j < len(states) {
+            if str_equal(states[j].key, ui_keys[i]) {
+                enabled = states[j].enabled;
+            };
+            j = j + 1;
+        }
+        fields.push(JsonTField { key: ui_keys[i], value: JsonT::JBool(enabled) });
+        i = i + 1;
+    }
+    return JsonT::JObject(fields);
+}
+
+// ---------- seeding ----------
+
+struct SsInputCore {
+    config: SsConfig,
+    entries: Vec<SsCfgEntry>,
+    directory: Str,
+    home: Str,
+    repos: Str,
+    project_id: Str,
+    channel: Str,
+    flags_value: Str,
+}
+
+struct SsInputListsA {
+    skills: Vec<SsSkill>,
+    mcp_statuses: Vec<SsMcpServer>,
+    plugin_infos: Vec<SsPluginInfo>,
+}
+
+struct SsInputListsB {
+    integrations: Vec<SsIntegration>,
+}
+
+struct SsInputListsD {
+    form_arena: SsFormArena,
+}
+
+struct SsInputListsC {
+    permission_saved: Vec<JsonTField>,
+    permission_requests: Vec<JsonT>,
+    forms: Vec<JsonT>,
+    shells: Vec<JsonT>,
+    ptys: Vec<JsonT>,
+    worktree_lines: Vec<Str>,
+}
+
+struct SsCollection {
+    name: Str,
+    items: Vec<JsonT>,
+}
+
+struct SsState {
+    collections: Vec<SsCollection>,
+    project_id: Str,
+    policies: Vec<JsonT>,
+    flags: JsonT,
+}
+
+fn ss_input_core_blank() -> SsInputCore {
+    return SsInputCore { config: ss_empty_config(), entries: Vec::new(), directory: str_empty(), home: str_empty(), repos: str_empty(), project_id: str_empty(), channel: str_empty(), flags_value: str_empty() };
+}
+
+fn ss_input_lists_a_blank() -> SsInputListsA {
+    return SsInputListsA { skills: Vec::new(), mcp_statuses: Vec::new(), plugin_infos: Vec::new() };
+}
+
+fn ss_input_lists_b_blank() -> SsInputListsB {
+    return SsInputListsB { integrations: Vec::new() };
+}
+
+fn ss_input_lists_d_blank() -> SsInputListsD {
+    return SsInputListsD { form_arena: SsFormArena { fields: Vec::new() } };
+}
+
+fn ss_input_lists_c_blank() -> SsInputListsC {
+    return SsInputListsC { permission_saved: Vec::new(), permission_requests: Vec::new(), forms: Vec::new(), shells: Vec::new(), ptys: Vec::new(), worktree_lines: Vec::new() };
+}
+
+fn ss_state_new() -> SsState {
+    return SsState { collections: Vec::new(), project_id: ss_s(""), policies: Vec::new(), flags: JsonT::JObject(Vec::new()) };
+}
+
+fn ss_state_seed(state: &SsState, name: Str, items: Vec<JsonT>) {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(state.collections) {
+        if str_equal(state.collections[i].name, name) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    if found >= 0 {
+        state.collections[found].items = items;
+    } else {
+        state.collections.push(SsCollection { name: name, items: items });
+    };
+}
+
+fn ss_seed_with_mcp_prompts(state: &SsState, fs: &SsFs, core: &SsInputCore, a: &SsInputListsA, b: &SsInputListsB, c: &SsInputListsC, d: &SsInputListsD, mcp_prompts: &Vec<SsPrompt>, plugin_commands: &Vec<SsNamedDesc>) {
+    ss_state_seed(state, ss_s("command"), ss_commands_with(fs, &core.config, &core.entries, mcp_prompts, plugin_commands));
+    ss_state_seed(state, ss_s("reference"), ss_references(core.directory, core.home, core.repos, &core.entries));
+    ss_state_seed(state, ss_s("skill"), ss_skills(&a.skills));
+    ss_state_seed(state, ss_s("form"), ss_clone_json_list(&c.forms));
+    ss_state_seed(state, ss_s("mcp"), ss_mcp_servers(&a.mcp_statuses));
+    ss_state_seed(state, ss_s("plugin"), ss_plugins(&a.plugin_infos));
+    ss_state_seed(state, ss_s("shell"), ss_clone_json_list(&c.shells));
+    ss_state_seed(state, ss_s("pty"), ss_clone_json_list(&c.ptys));
+    state.project_id = core.project_id;
+    ss_state_seed(state, ss_s("worktree"), ss_git_worktrees(&c.worktree_lines));
+    ss_state_seed(state, ss_s("permission"), ss_clone_json_list(&c.permission_requests));
+    ss_state_seed(state, ss_s("permission_saved"), ss_permission_saved(core.project_id, &c.permission_saved));
+    ss_state_seed(state, ss_s("integration"), ss_integrations(&b.integrations, &d.form_arena));
+    state.policies = ss_policies_evaluation(&core.entries);
+    let states: Vec<SsFlagState> = ss_resolve_flags(core.flags_value, core.channel, &core.entries);
+    let flag_fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(states) {
+        flag_fields.push(JsonTField { key: states[i].key, value: JsonT::JBool(states[i].enabled) });
+        i = i + 1;
+    }
+    let automations: bool = true;
+    if core.config.has_automations {
+        automations = core.config.automations;
+    };
+    flag_fields.push(JsonTField { key: ss_s("automations"), value: JsonT::JBool(automations) });
+    state.flags = JsonT::JObject(flag_fields);
+}
+
+fn ss_clone_json_list(list: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: JsonT = json_t_clone(&list[i]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_entry_json(entry: &SsCfgEntry) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if entry.kind == 1 {
+        ss_jf_str(&fields, ss_s("type"), ss_s("directory"));
+        ss_jf_str(&fields, ss_s("path"), entry.path);
+        return JsonT::JObject(fields);
+    };
+    ss_jf_str(&fields, ss_s("type"), ss_s("document"));
+    if entry.kind == 0 && entry.has_path {
+        ss_jf_str(&fields, ss_s("path"), entry.path);
+    };
+    let info: JsonT = ss_config_info_to_json(&entry.info);
+    ss_jf_json(&fields, ss_s("info"), info);
+    return JsonT::JObject(fields);
+}
+
+fn ss_entries_json(entries: &Vec<SsCfgEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let item: JsonT = ss_entry_json(&entries[i]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}

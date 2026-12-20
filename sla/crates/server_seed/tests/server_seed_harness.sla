@@ -1,0 +1,1178 @@
+// Differential harness for server_seed: mirrors oracle_server_seed.ml.
+@import "../src/server_seed.sla";
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_scenario(name: Str) {
+    str_println(str_cat(h_s("== "), name));
+}
+
+fn h_squote(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 34 {
+            out.push(92);
+            out.push(34);
+        } else if c == 92 {
+            out.push(92);
+            out.push(92);
+        } else if c == 10 {
+            out.push(92);
+            out.push(110);
+        } else if c == 9 {
+            out.push(92);
+            out.push(116);
+        } else if c == 13 {
+            out.push(92);
+            out.push(114);
+        } else if c >= 32 && c < 127 {
+            out.push(c as u8);
+        } else {
+            out.push(92);
+            out.push((48 + c / 100) as u8);
+            out.push((48 + (c / 10) % 10) as u8);
+            out.push((48 + c % 10) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn h_opt_str(has: bool, value: Str) -> Str {
+    if has == false {
+        return h_s("-");
+    };
+    return h_squote(value);
+}
+
+fn h_opt_bool(has: bool, value: bool) -> Str {
+    if has == false {
+        return h_s("-");
+    };
+    if value {
+        return h_s("true");
+    };
+    return h_s("false");
+}
+
+fn h_json(text: Str) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    }
+    return JsonT::JNull;
+}
+
+fn h_cfg() -> SsConfig {
+    return ss_empty_config();
+}
+
+fn h_decode_case(label: Str, name: Str, content: Str) {
+    h_scenario(label);
+    let decoded: SsDecodeResult = ss_decode_markdown_command(name, content);
+    if decoded.ok == false {
+        str_println(h_s("none"));
+        return;
+    };
+    let c: SsMarkdownCommand = decoded.command;
+    let info: JsonT = json_t_clone(&c.info);
+    let line: Str = h_s("cmd name=");
+    line = str_cat(line, h_squote(c.name));
+    line = str_cat(line, h_s(" desc="));
+    line = str_cat(line, h_opt_str(c.has_description, c.description));
+    line = str_cat(line, h_s(" template="));
+    line = str_cat(line, h_squote(c.template));
+    line = str_cat(line, h_s(" agent="));
+    line = str_cat(line, h_opt_str(c.has_agent, c.agent));
+    line = str_cat(line, h_s(" model="));
+    line = str_cat(line, h_opt_str(c.has_model, c.model));
+    line = str_cat(line, h_s(" sub="));
+    line = str_cat(line, h_opt_bool(c.has_subagent, c.subagent));
+    line = str_cat(line, h_s(" info="));
+    line = str_cat(line, jsonm_to_string(&info));
+    str_println(line);
+}
+
+fn h_decode_0() {
+    h_decode_case(h_s("dec_plain"), h_s("greet"), h_s("---\ndescription: Say hi\nagent: build\n---\nHello $ARGUMENTS\n"));
+    h_decode_case(h_s("dec_no_frontmatter"), h_s("plain"), h_s("Just a body\nline2\n"));
+    h_decode_case(h_s("dec_unclosed"), h_s("unclosed"), h_s("---\ndescription: x\nbody without close\n"));
+    h_decode_case(h_s("dec_empty_fm"), h_s("emptyfm"), h_s("---\n---\nBody\n"));
+    h_decode_case(h_s("dec_dots_close"), h_s("dots"), h_s("---\ndescription: d\n...\nBody\n"));
+    let bom_bytes: Vec<u8> = Vec::new();
+    bom_bytes.push(239);
+    bom_bytes.push(187);
+    bom_bytes.push(191);
+    h_decode_case(h_s("dec_bom"), h_s("bom"), str_cat(str_from_vec(bom_bytes), h_s("---\ndescription: bomd\n---\nB\n")));
+    h_decode_case(h_s("dec_quoted"), h_s("q"), h_s("---\ndescription: \"quoted: value\"\nagent: 'single ''q'''\n---\nT\n"));
+    h_decode_case(h_s("dec_bool_variants"), h_s("b"), h_s("---\nsubagent: yes\n---\nT\n"));
+    h_decode_case(h_s("dec_bool_off"), h_s("b2"), h_s("---\nsubagent: Off\n---\nT\n"));
+    h_decode_case(h_s("dec_subtask_fallback"), h_s("st"), h_s("---\nsubtask: true\n---\nT\n"));
+}
+
+fn h_decode_1() {
+    h_decode_case(h_s("dec_subagent_wins"), h_s("sw"), h_s("---\nsubagent: false\nsubtask: true\n---\nT\n"));
+    h_decode_case(h_s("dec_wrong_type"), h_s("wt"), h_s("---\ndescription: 42\n---\nT\n"));
+    h_decode_case(h_s("dec_wrong_bool"), h_s("wb"), h_s("---\nsubagent: maybe\n---\nT\n"));
+    h_decode_case(h_s("dec_model_variant"), h_s("mv"), h_s("---\nmodel: openai/gpt-5\nvariant: high\n---\nT\n"));
+    h_decode_case(h_s("dec_model_hash"), h_s("mh"), h_s("---\nmodel: openai/gpt-5#low\nvariant: high\n---\nT\n"));
+    h_decode_case(h_s("dec_variant_empty"), h_s("ve"), h_s("---\nmodel: m\nvariant: ''\n---\nT\n"));
+    h_decode_case(h_s("dec_variant_hash"), h_s("vh"), h_s("---\nmodel: m\nvariant: a#b\n---\nT\n"));
+    h_decode_case(h_s("dec_template_field"), h_s("tf"), h_s("---\ntemplate: from fm\ndescription: d\n---\nbody text\n"));
+    h_decode_case(h_s("dec_flow_list"), h_s("fl"), h_s("---\ndescription: d\ntags: [a, b, 3]\n---\nT\n"));
+    h_decode_case(h_s("dec_flow_map"), h_s("fm"), h_s("---\nmeta: {a: 1, b: [x, y]}\n---\nT\n"));
+    h_decode_case(h_s("dec_flow_invalid"), h_s("fi"), h_s("---\ntags: [a, b\n---\nT\n"));
+    h_decode_case(h_s("dec_flow_trailing"), h_s("ft"), h_s("---\ndescription: [tag] rest\n---\nT\n"));
+    h_decode_case(h_s("dec_block_scalar"), h_s("bs"), h_s("---\ndescription: |\n  line1\n  line2\n---\nT\n"));
+    h_decode_case(h_s("dec_block_folded"), h_s("bf"), h_s("---\ndescription: >\n  word1\n  word2\n\n  para2\n---\nT\n"));
+}
+
+fn h_decode_2() {
+    h_decode_case(h_s("dec_block_strip"), h_s("bst"), h_s("---\ndescription: |-\n  x\n---\nT\n"));
+    h_decode_case(h_s("dec_block_keep"), h_s("bk"), h_s("---\ndescription: |+\n  x\n\n\n---\nT\n"));
+    h_decode_case(h_s("dec_nested_map"), h_s("nm"), h_s("---\nouter:\n  inner: v\n  n: 3\ndescription: d\n---\nT\n"));
+    h_decode_case(h_s("dec_seq"), h_s("sq"), h_s("---\nitems:\n  - one\n  - two\n---\nT\n"));
+    h_decode_case(h_s("dec_seq_maps"), h_s("sm"), h_s("---\nitems:\n  - name: a\n    v: 1\n  - name: b\n---\nT\n"));
+    h_decode_case(h_s("dec_anchor"), h_s("an"), h_s("---\ndescription: &d anchored\nagent: *d\n---\nT\n"));
+    h_decode_case(h_s("dec_anchor_missing"), h_s("am"), h_s("---\nagent: *nope\n---\nT\n"));
+    h_decode_case(h_s("dec_merge_key"), h_s("mk"), h_s("---\nbase: &b\n  agent: build\n  model: m1\n<<: *b\ndescription: d\n---\nT\n"));
+    h_decode_case(h_s("dec_duplicate"), h_s("dup"), h_s("---\ndescription: a\ndescription: b\n---\nT\n"));
+    h_decode_case(h_s("dec_numbers"), h_s("num"), h_s("---\na: 0x10\nb: 0o17\nc: 017\nd: 1_000\ne: 1:30\nf: .inf\ng: 1.5e3\nh: 9007199254740993\n---\nT\n"));
+    h_decode_case(h_s("dec_timestamp"), h_s("ts"), h_s("---\ndescription: 2024-01-15\nwhen: 2024-01-15 10:30\n---\nT\n"));
+    h_decode_case(h_s("dec_nulls"), h_s("nu"), h_s("---\na: ~\nb: null\nc:\n---\nT\n"));
+    h_decode_case(h_s("dec_tag_str"), h_s("tg"), h_s("---\ndescription: !!str 42\n---\nT\n"));
+    h_decode_case(h_s("dec_tag_int"), h_s("ti"), h_s("---\na: !!int \"42\"\n---\nT\n"));
+}
+
+fn h_decode_3() {
+    h_decode_case(h_s("dec_tag_bad"), h_s("tb"), h_s("---\na: !!int abc\n---\nT\n"));
+    h_decode_case(h_s("dec_multiline_plain"), h_s("mp"), h_s("---\ndescription: first\n  second part\n---\nT\n"));
+    h_decode_case(h_s("dec_multiline_quoted"), h_s("mq"), h_s("---\ndescription: \"first\n  second\"\n---\nT\n"));
+    h_decode_case(h_s("dec_explicit_key"), h_s("ek"), h_s("---\n? description\n: explicit\n---\nT\n"));
+    h_decode_case(h_s("dec_comment"), h_s("cm"), h_s("---\n# comment\ndescription: d # trailing\n---\nT\n"));
+    h_decode_case(h_s("dec_key_colon_nospace"), h_s("kc"), h_s("---\ndescription:d\n---\nT\n"));
+    h_decode_case(h_s("dec_body_trim"), h_s("bt"), h_s("---\ndescription: d\n---\n\n\n  spaced body  \n\n"));
+    h_decode_case(h_s("dec_not_map"), h_s("nmap"), h_s("---\n- just\n- a list\n---\nT\n"));
+    h_decode_case(h_s("dec_scalar_doc"), h_s("sd"), h_s("---\njust text\n---\nT\n"));
+    h_decode_case(h_s("dec_metadata"), h_s("md"), h_s("---\ndescription: d\nmetadata:\n  a: 1\n---\nT\n"));
+    h_decode_case(h_s("dec_crlf"), h_s("crlf"), h_s("---\r\ndescription: d\r\n---\r\nBody\r\n"));
+    h_decode_case(h_s("dec_flow_multiline"), h_s("fml"), h_s("---\ntags: [a,\n  b]\n---\nT\n"));
+    h_decode_case(h_s("dec_quoted_key"), h_s("qk"), h_s("---\n\"description\": quoted key\n---\nT\n"));
+    h_decode_case(h_s("dec_escape"), h_s("esc"), h_s("---\ndescription: \"a\\nb\\t\\\"q\\\"\"\n---\nT\n"));
+}
+
+fn h_decode_4() {
+    h_decode_case(h_s("dec_bad_escape"), h_s("besc"), h_s("---\ndescription: \"a\\qb\"\n---\nT\n"));
+}
+
+fn h_decode() {
+    h_decode_0();
+    h_decode_1();
+    h_decode_2();
+    h_decode_3();
+    h_decode_4();
+}
+fn h_fs() -> SsFs {
+    let entries: Vec<SsFsEntry> = Vec::new();
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command"), is_dir: true, has_content: false, content: h_s("") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command/greet.md"), is_dir: false, has_content: true, content: h_s("---\ndescription: Greet someone\nagent: build\n---\nHello $ARGUMENTS\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command/nested"), is_dir: true, has_content: false, content: h_s("") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command/nested/deep.md"), is_dir: false, has_content: true, content: h_s("---\ndescription: Deep one\n---\nDeep body\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command/sub"), is_dir: true, has_content: false, content: h_s("") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/command/sub/skip.txt"), is_dir: false, has_content: true, content: h_s("skip me\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/commands"), is_dir: true, has_content: false, content: h_s("") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/commands/broken.md"), is_dir: false, has_content: true, content: h_s("---\ndescription: a\ndescription: b\n---\nBroken\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/commands/deploy.md"), is_dir: false, has_content: true, content: h_s("---\ndescription: Deploy it\nsubagent: true\nmodel: openai/gpt-5\nvariant: high\n---\nDeploy $1\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/commands/notmd.txt"), is_dir: false, has_content: true, content: h_s("not markdown\n") });
+    entries.push(SsFsEntry { path: h_s("W/fixdir/commands/plain.md"), is_dir: false, has_content: true, content: h_s("Plain body only\n") });
+    return SsFs { entries: entries };
+}
+
+fn h_scan(fs: &SsFs) {
+    h_scenario(h_s("scan"));
+    let commands: Vec<SsMarkdownCommand> = ss_scan_markdown_commands(fs, h_s("W/fixdir"));
+    let i: i64 = 0;
+    while i < len(commands) {
+        let line: Str = h_s("cmd ");
+        line = str_cat(line, h_squote(commands[i].name));
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, h_opt_str(commands[i].has_description, commands[i].description));
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, h_squote(commands[i].template));
+        str_println(line);
+        i = i + 1;
+    }
+    h_scenario(h_s("scan_missing"));
+    let missing: Vec<SsMarkdownCommand> = ss_scan_markdown_commands(fs, h_s("W/nope"));
+    str_println(str_cat(h_s("count "), ss_int_to_str(len(missing))));
+}
+
+fn h_shell() -> SsShell {
+    let rules: Vec<SsShellRule> = Vec::new();
+    rules.push(SsShellRule { cmd: h_s("echo hi"), ok: true, output: h_s("hi") });
+    rules.push(SsShellRule { cmd: h_s("date"), ok: true, output: h_s("2024-01-01") });
+    rules.push(SsShellRule { cmd: h_s("fail"), ok: false, output: h_s("boom") });
+    return SsShell { rules: rules, log: Vec::new() };
+}
+
+fn h_template_case(shell: &SsShell, label: Str, template: Str, input: Str) {
+    h_scenario(label);
+    shell.log = Vec::new();
+    let result: SsTemplateResult = ss_evaluate_template(shell, template, input);
+    if result.ok {
+        str_println(str_cat(h_s("ok "), h_squote(result.text)));
+    } else {
+        str_println(str_cat(h_s("err "), h_squote(result.text)));
+    };
+    let i: i64 = 0;
+    while i < len(shell.log) {
+        str_println(str_cat(h_s("sh "), h_squote(shell.log[i])));
+        i = i + 1;
+    }
+}
+
+fn h_template_0() {
+    let shell: SsShell = h_shell();
+    h_template_case(&shell, h_s("tpl_plain"), h_s("Hello"), h_s(""));
+    h_template_case(&shell, h_s("tpl_arguments"), h_s("Say $ARGUMENTS please"), h_s("hi there"));
+    h_template_case(&shell, h_s("tpl_positional"), h_s("$1 and $2"), h_s("a b c"));
+    h_template_case(&shell, h_s("tpl_last_rest"), h_s("$1 then $2"), h_s("a b c d"));
+    h_template_case(&shell, h_s("tpl_missing"), h_s("$3"), h_s("a b"));
+    h_template_case(&shell, h_s("tpl_append"), h_s("Base text"), h_s("extra input"));
+    h_template_case(&shell, h_s("tpl_append_empty"), h_s("Base"), h_s("   "));
+    h_template_case(&shell, h_s("tpl_quoted_args"), h_s("$1|$2"), h_s("\"a b\" c"));
+    h_template_case(&shell, h_s("tpl_single_quotes"), h_s("$1|$2"), h_s("'x y' z"));
+    h_template_case(&shell, h_s("tpl_image"), h_s("$1|$2"), h_s("[Image 1] rest"));
+    h_template_case(&shell, h_s("tpl_image_lower"), h_s("$1"), h_s("[image 12]"));
+    h_template_case(&shell, h_s("tpl_dollar_zero"), h_s("$0 $1"), h_s("a"));
+    h_template_case(&shell, h_s("tpl_dollar_dollar"), h_s("$$1"), h_s("a"));
+    h_template_case(&shell, h_s("tpl_trailing_dollar"), h_s("cost $"), h_s("x"));
+}
+
+fn h_template_1() {
+    let shell: SsShell = h_shell();
+    h_template_case(&shell, h_s("tpl_multi_digit"), h_s("$10 $2"), h_s("a b c d e f g h i j k"));
+    h_template_case(&shell, h_s("tpl_shell"), h_s("Today is !`date` ok"), h_s(""));
+    h_template_case(&shell, h_s("tpl_shell_two"), h_s("!`echo hi` and !`date`"), h_s(""));
+    h_template_case(&shell, h_s("tpl_shell_fail"), h_s("!`fail` x"), h_s(""));
+    h_template_case(&shell, h_s("tpl_shell_unclosed"), h_s("!`date"), h_s(""));
+    h_template_case(&shell, h_s("tpl_shell_empty"), h_s("!``"), h_s(""));
+    h_template_case(&shell, h_s("tpl_shell_after_args"), h_s("$1 !`echo hi`"), h_s("go"));
+    h_template_case(&shell, h_s("tpl_arguments_twice"), h_s("$ARGUMENTS / $ARGUMENTS"), h_s("x y"));
+    h_template_case(&shell, h_s("tpl_trim"), h_s("  padded  "), h_s(""));
+    h_template_case(&shell, h_s("tpl_unterminated_quote"), h_s("$1|$2"), h_s("\"abc def"));
+    h_template_case(&shell, h_s("tpl_mid_word_quote"), h_s("$1|$2"), h_s("a\"b\" c"));
+    h_template_case(&shell, h_s("tpl_arguments_suffix"), h_s("$ARGUMENTSX"), h_s("in"));
+    h_template_case(&shell, h_s("tpl_positional_repeat"), h_s("$2 $2 $1"), h_s("a b"));
+}
+
+fn h_template() {
+    h_template_0();
+    h_template_1();
+}
+fn h_commands_case(fs: &SsFs, label: Str, config: &SsConfig, entries: &Vec<SsCfgEntry>, prompts: &Vec<SsPrompt>, plugin_commands: &Vec<SsNamedDesc>) {
+    h_scenario(label);
+    let result: Vec<JsonT> = ss_commands_with(fs, config, entries, prompts, plugin_commands);
+    let i: i64 = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("c "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_doc(info: SsConfig) -> SsCfgEntry {
+    return SsCfgEntry { kind: 0, has_path: false, path: h_s(""), integration_id: h_s(""), has_org: false, organization: h_s(""), info: info };
+}
+
+fn h_commands_a(fs: &SsFs) {
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    let no_prompts: Vec<SsPrompt> = Vec::new();
+    let no_plugin: Vec<SsNamedDesc> = Vec::new();
+    let cfg1: SsConfig = h_cfg();
+    h_commands_case(fs, h_s("cmd_default"), &cfg1, &no_entries, &no_prompts, &no_plugin);
+    let cfg2: SsConfig = h_cfg();
+    cfg2.has_commands = true;
+    cfg2.commands.push(JsonTField { key: h_s("deploy"), value: h_json(h_s("{\"description\":\"Deploy it\"}")) });
+    cfg2.commands.push(JsonTField { key: h_s("plain"), value: h_json(h_s("{}")) });
+    h_commands_case(fs, h_s("cmd_config"), &cfg2, &no_entries, &no_prompts, &no_plugin);
+    let cfg3: SsConfig = h_cfg();
+    cfg3.has_plugins = true;
+    cfg3.plugins.push(JsonT::JString(h_s("-opencode.goal")));
+    h_commands_case(fs, h_s("cmd_goal_off"), &cfg3, &no_entries, &no_prompts, &no_plugin);
+}
+
+fn h_commands_a2(fs: &SsFs) {
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    let no_prompts: Vec<SsPrompt> = Vec::new();
+    let no_plugin: Vec<SsNamedDesc> = Vec::new();
+    let cfg4: SsConfig = h_cfg();
+    cfg4.has_plugins = true;
+    cfg4.plugins.push(JsonT::JString(h_s("-opencode.goal")));
+    cfg4.plugins.push(JsonT::JString(h_s("opencode.goal")));
+    h_commands_case(fs, h_s("cmd_goal_readd"), &cfg4, &no_entries, &no_prompts, &no_plugin);
+}
+
+
+fn h_commands_b(fs: &SsFs) {
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    let no_prompts: Vec<SsPrompt> = Vec::new();
+    let no_plugin: Vec<SsNamedDesc> = Vec::new();
+    let cfg5: SsConfig = h_cfg();
+    cfg5.has_plugins = true;
+    cfg5.plugins.push(JsonT::JString(h_s("-opencode.*")));
+    h_commands_case(fs, h_s("cmd_goal_wildcard"), &cfg5, &no_entries, &no_prompts, &no_plugin);
+    let prompts: Vec<SsPrompt> = Vec::new();
+    prompts.push(SsPrompt { server: h_s("srv one"), name: h_s("do it"), has_description: true, description: h_s("Does") });
+    prompts.push(SsPrompt { server: h_s("s"), name: h_s("n"), has_description: false, description: h_s("") });
+    let cfg_mcp: SsConfig = h_cfg();
+    h_commands_case(fs, h_s("cmd_mcp"), &cfg_mcp, &no_entries, &prompts, &no_plugin);
+}
+
+fn h_cmd_doc_cfg() -> SsConfig {
+    let cfg: SsConfig = h_cfg();
+    cfg.has_commands = true;
+    cfg.commands.push(JsonTField { key: h_s("shared"), value: h_json(h_s("{\"description\":\"from doc\"}")) });
+    cfg.commands.push(JsonTField { key: h_s("doconly"), value: h_json(h_s("{}")) });
+    return cfg;
+}
+
+fn h_cmd_named_cfg(name: Str) -> SsConfig {
+    let cfg: SsConfig = h_cfg();
+    cfg.has_commands = true;
+    cfg.commands.push(JsonTField { key: name, value: h_json(h_s("{}")) });
+    return cfg;
+}
+
+fn h_entry(kind: i64, info: SsConfig) -> SsCfgEntry {
+    return SsCfgEntry { kind: kind, has_path: false, path: h_s(""), integration_id: h_s(""), has_org: false, organization: h_s(""), info: info };
+}
+
+fn h_push_entry(entries: &Vec<SsCfgEntry>, entry: SsCfgEntry) {
+    entries.push(entry);
+}
+
+fn h_cmd_entries() -> Vec<SsCfgEntry> {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, h_doc(h_cmd_doc_cfg()));
+    let dir_entry: SsCfgEntry = h_entry(1, h_cfg());
+    dir_entry.has_path = true;
+    dir_entry.path = h_s("W/fixdir");
+    h_push_entry(&entries, dir_entry);
+    let wk_entry: SsCfgEntry = h_entry(3, h_cmd_named_cfg(h_s("wkcmd")));
+    wk_entry.integration_id = h_s("wk");
+    h_push_entry(&entries, wk_entry);
+    let int_entry: SsCfgEntry = h_entry(2, h_cmd_named_cfg(h_s("intcmd")));
+    int_entry.integration_id = h_s("i");
+    h_push_entry(&entries, int_entry);
+    return entries;
+}
+
+fn h_cmd_plugin_commands() -> Vec<SsNamedDesc> {
+    let plugin_commands: Vec<SsNamedDesc> = Vec::new();
+    plugin_commands.push(SsNamedDesc { name: h_s("plugcmd"), has_description: true, description: h_s("plugin one") });
+    plugin_commands.push(SsNamedDesc { name: h_s("init"), has_description: true, description: h_s("replaced") });
+    return plugin_commands;
+}
+
+fn h_commands_c(fs: &SsFs) {
+    let no_prompts: Vec<SsPrompt> = Vec::new();
+    let cfg6: SsConfig = h_cfg();
+    cfg6.has_commands = true;
+    cfg6.commands.push(JsonTField { key: h_s("shared"), value: h_json(h_s("{\"description\":\"from config\"}")) });
+    let entries: Vec<SsCfgEntry> = h_cmd_entries();
+    let plugin_commands: Vec<SsNamedDesc> = h_cmd_plugin_commands();
+    h_commands_case(fs, h_s("cmd_entries"), &cfg6, &entries, &no_prompts, &plugin_commands);
+    let cfg7: SsConfig = h_cfg();
+    cfg7.has_commands = true;
+    cfg7.commands.push(JsonTField { key: h_s("x"), value: h_json(h_s("{\"description\":5}")) });
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    let no_plugin: Vec<SsNamedDesc> = Vec::new();
+    h_commands_case(fs, h_s("cmd_desc_nonstr"), &cfg7, &no_entries, &no_prompts, &no_plugin);
+}
+
+fn h_commands(fs: &SsFs) {
+    h_commands_a(fs);
+    h_commands_a2(fs);
+    h_commands_b(fs);
+    h_commands_c(fs);
+}
+
+fn h_refs_case(label: Str, entries: &Vec<SsCfgEntry>) {
+    h_scenario(label);
+    let result: Vec<JsonT> = ss_references(h_s("/work/proj"), h_s("/home/u"), h_s("/repos"), entries);
+    let i: i64 = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("r "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_refs_doc(has_path: bool, path: Str, references: Str) -> SsCfgEntry {
+    let cfg: SsConfig = h_cfg();
+    cfg.extra.push(JsonTField { key: h_s("references"), value: h_json(references) });
+    return SsCfgEntry { kind: 0, has_path: has_path, path: path, integration_id: h_s(""), has_org: false, organization: h_s(""), info: cfg };
+}
+
+fn h_refs_one(label: Str, entry: SsCfgEntry) {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, entry);
+    h_refs_case(label, &entries);
+}
+
+fn h_references_0() {
+    h_refs_one(h_s("ref_local_str"), h_refs_doc(false, h_s(""), h_s("{\"docs\":\"./docs\"}")));
+    h_refs_one(h_s("ref_local_abs"), h_refs_doc(false, h_s(""), h_s("{\"docs\":\"/abs/path\"}")));
+    h_refs_one(h_s("ref_local_tilde"), h_refs_doc(false, h_s(""), h_s("{\"docs\":\"~/notes\"}")));
+    h_refs_one(h_s("ref_local_obj"), h_refs_doc(false, h_s(""), h_s("{\"docs\":{\"path\":\"../up\",\"description\":\"Up\",\"hidden\":true}}")));
+    h_refs_one(h_s("ref_git"), h_refs_doc(false, h_s(""), h_s("{\"lib\":\"github:owner/repo\"}")));
+    h_refs_one(h_s("ref_git_branch"), h_refs_doc(false, h_s(""), h_s("{\"lib\":{\"repository\":\"https://github.com/o/r.git\",\"branch\":\"feat/x\"}}")));
+}
+
+fn h_references_1() {
+    h_refs_one(h_s("ref_git_scp"), h_refs_doc(false, h_s(""), h_s("{\"lib\":\"git@gitlab.com:o/r.git\"}")));
+    h_refs_one(h_s("ref_file_dropped"), h_refs_doc(false, h_s(""), h_s("{\"lib\":\"file:///tmp/x\"}")));
+    h_refs_one(h_s("ref_invalid_alias"), h_refs_doc(false, h_s(""), h_s("{\"bad name\":\"./x\",\"ok\":\"./y\",\"a/b\":\"./z\",\"\":\"./e\"}")));
+    h_refs_one(h_s("ref_doc_path_base"), h_refs_doc(true, h_s("/cfg/sub/opencode.json"), h_s("{\"docs\":\"./docs\"}")));
+}
+
+fn h_references_2() {
+    let wk_cfg: SsConfig = h_cfg();
+    wk_cfg.extra.push(JsonTField { key: h_s("references"), value: h_json(h_s("{\"docs\":\"./docs\"}")) });
+    h_refs_one(h_s("ref_wellknown"), SsCfgEntry { kind: 3, has_path: false, path: h_s(""), integration_id: h_s("wk"), has_org: false, organization: h_s(""), info: wk_cfg });
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, h_refs_doc(false, h_s(""), h_s("{\"a\":\"./one\"}")));
+    h_push_entry(&entries, h_refs_doc(false, h_s(""), h_s("{\"a\":\"./two\",\"b\":\"./bee\"}")));
+    h_refs_case(h_s("ref_replace"), &entries);
+    h_refs_one(h_s("ref_dotdot"), h_refs_doc(false, h_s(""), h_s("{\"x\":\"a/../../b/./c\"}")));
+}
+
+fn h_references_3() {
+    h_refs_one(h_s("ref_nonstring"), h_refs_doc(false, h_s(""), h_s("{\"n\":5,\"o\":{\"other\":1},\"arr\":[1]}")));
+    h_refs_one(h_s("ref_no_refs"), h_doc(h_cfg()));
+    h_refs_one(h_s("ref_dir_entry"), SsCfgEntry { kind: 1, has_path: true, path: h_s("/x"), integration_id: h_s(""), has_org: false, organization: h_s(""), info: h_cfg() });
+}
+
+fn h_references() {
+    h_references_0();
+    h_references_1();
+    h_references_2();
+    h_references_3();
+}
+
+fn h_lists() {
+    h_scenario(h_s("skills"));
+    let skills: Vec<SsSkill> = Vec::new();
+    skills.push(SsSkill { id: h_s("a"), name: h_s("Alpha"), has_description: true, description: h_s("first"), has_autoinvoke: true, autoinvoke: true, path: h_s("/p/a.md"), content: h_s("body") });
+    skills.push(SsSkill { id: h_s("b"), name: h_s("Beta"), has_description: false, description: h_s(""), has_autoinvoke: false, autoinvoke: false, path: h_s("/p/b.md"), content: h_s("") });
+    let skill_json: Vec<JsonT> = ss_skills(&skills);
+    let i: i64 = 0;
+    while i < len(skill_json) {
+        let item: JsonT = json_t_clone(&skill_json[i]);
+        str_println(str_cat(h_s("s "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    h_scenario(h_s("mcp"));
+    let servers: Vec<SsMcpServer> = Vec::new();
+    servers.push(SsMcpServer { name: h_s("zeta"), status_kind: 0, error: h_s(""), has_title: true, title: h_s("Z"), has_integration: false, integration_id: h_s("") });
+    servers.push(SsMcpServer { name: h_s("alpha"), status_kind: 3, error: h_s("nope"), has_title: false, title: h_s(""), has_integration: true, integration_id: h_s("int1") });
+    servers.push(SsMcpServer { name: h_s("mid"), status_kind: 4, error: h_s("login"), has_title: false, title: h_s(""), has_integration: false, integration_id: h_s("") });
+    servers.push(SsMcpServer { name: h_s("pend"), status_kind: 1, error: h_s(""), has_title: false, title: h_s(""), has_integration: false, integration_id: h_s("") });
+    servers.push(SsMcpServer { name: h_s("dis"), status_kind: 2, error: h_s(""), has_title: false, title: h_s(""), has_integration: false, integration_id: h_s("") });
+    let mcp_json: Vec<JsonT> = ss_mcp_servers(&servers);
+    i = 0;
+    while i < len(mcp_json) {
+        let item: JsonT = json_t_clone(&mcp_json[i]);
+        str_println(str_cat(h_s("m "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    h_scenario(h_s("plugins"));
+    let infos: Vec<SsPluginInfo> = Vec::new();
+    infos.push(SsPluginInfo { has_id: true, id: h_s("a"), source_kind: 0, source_path: h_s(""), has_version: false, version: h_s(""), outdated: false, updating: false, f_server: true, f_tui: false, f_rpc: true, f_gui: false, state_kind: 0, error: h_s(""), has_ref: false, ref_: h_s("") });
+    infos.push(SsPluginInfo { has_id: false, id: h_s(""), source_kind: 1, source_path: h_s(""), has_version: false, version: h_s(""), outdated: false, updating: false, f_server: false, f_tui: false, f_rpc: false, f_gui: false, state_kind: 1, error: h_s("bad"), has_ref: true, ref_: h_s("r1") });
+    infos.push(SsPluginInfo { has_id: true, id: h_s("loc"), source_kind: 2, source_path: h_s("/x/p.ts"), has_version: false, version: h_s(""), outdated: false, updating: false, f_server: false, f_tui: true, f_rpc: false, f_gui: false, state_kind: 1, error: h_s("e"), has_ref: false, ref_: h_s("") });
+    infos.push(SsPluginInfo { has_id: true, id: h_s("pkg"), source_kind: 3, source_path: h_s("pkg@1"), has_version: true, version: h_s("1.0"), outdated: true, updating: true, f_server: true, f_tui: true, f_rpc: true, f_gui: true, state_kind: 0, error: h_s(""), has_ref: false, ref_: h_s("") });
+    let plugin_json: Vec<JsonT> = ss_plugins(&infos);
+    i = 0;
+    while i < len(plugin_json) {
+        let item: JsonT = json_t_clone(&plugin_json[i]);
+        str_println(str_cat(h_s("p "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_field(key: Str, field_type: Str) -> SsFormField {
+    let field: SsFormField = ss_form_field_blank();
+    field.core.key = key;
+    field.core.field_type = field_type;
+    return field;
+}
+
+fn h_method(kind: i64) -> SsMethod {
+    return SsMethod { kind: kind, id: h_s(""), has_label: false, label: h_s(""), has_form: false, form: Vec::new(), command: Vec::new(), names: Vec::new() };
+}
+
+fn h_bits(text: Str) -> i64 {
+    let parsed: GnParse = gn_float_bits_of_string(text);
+    return parsed.bits as i64;
+}
+
+fn h_form_add(form: &Vec<SsFormField>, key: Str, field_type: Str) -> i64 {
+    form.push(ss_form_field_blank());
+    let i: i64 = len(form) - 1;
+    form[i].core.key = key;
+    form[i].core.field_type = field_type;
+    return i;
+}
+
+fn h_method_add(methods: &Vec<SsMethod>, kind: i64) -> i64 {
+    methods.push(ss_method_blank());
+    let i: i64 = len(methods) - 1;
+    methods[i].kind = kind;
+    return i;
+}
+
+fn h_field_api_key(arena: &Vec<SsFormField>, form: &Vec<i64>) {
+    let i: i64 = h_form_add(arena, h_s("apiKey"), h_s("string"));
+    arena[i].core.has_title = true;
+    arena[i].core.title = h_s("API Key");
+    arena[i].core.has_description = true;
+    arena[i].core.description = h_s("Your key");
+    arena[i].core.required = true;
+    arena[i].core.has_format = true;
+    arena[i].core.format = h_s("password");
+    arena[i].limits.has_min_length = true;
+    arena[i].limits.min_length = 3;
+    arena[i].limits.has_max_length = true;
+    arena[i].limits.max_length = 64;
+    arena[i].core.has_pattern = true;
+    arena[i].core.pattern = h_s("^sk-");
+    arena[i].core.has_placeholder = true;
+    arena[i].core.placeholder = h_s("sk-...");
+    arena[i].core.has_default = true;
+    arena[i].core.default_value = JsonT::JString(h_s("sk-x"));
+    form.push(i);
+}
+
+fn h_field_temp(arena: &Vec<SsFormField>, form: &Vec<i64>) {
+    let i: i64 = h_form_add(arena, h_s("temp"), h_s("number"));
+    arena[i].limits.has_minimum = true;
+    arena[i].limits.minimum_bits = h_bits(h_s("0.5"));
+    arena[i].limits.has_maximum = true;
+    arena[i].limits.maximum_bits = h_bits(h_s("2.0"));
+    arena[i].limits.has_min_items = true;
+    arena[i].limits.min_items = 1;
+    arena[i].limits.has_max_items = true;
+    arena[i].limits.max_items = 5;
+    arena[i].core.hidden = true;
+    arena[i].core.when_.push(SsWhen { key: h_s("mode"), op: h_s("eq"), value: JsonT::JString(h_s("adv")) });
+    form.push(i);
+}
+
+fn h_field_choice(arena: &Vec<SsFormField>, form: &Vec<i64>) {
+    let i: i64 = h_form_add(arena, h_s("model"), h_s("multiselect"));
+    arena[i].options.push(SsFormOption { value: h_s("a"), label: h_s("A"), has_desc: true, desc: h_s("first") });
+    arena[i].options.push(SsFormOption { value: h_s("b"), label: h_s("B"), has_desc: false, desc: h_s("") });
+    arena[i].core.custom = true;
+    form.push(i);
+}
+
+fn h_field_ext(arena: &Vec<SsFormField>, form: &Vec<i64>) {
+    let i: i64 = h_form_add(arena, h_s("ext"), h_s("external"));
+    arena[i].core.has_url = true;
+    arena[i].core.url = h_s("https://x.test");
+    form.push(i);
+}
+
+fn h_field_ratio(arena: &Vec<SsFormField>, form: &Vec<i64>) {
+    let i: i64 = h_form_add(arena, h_s("ratio"), h_s("number"));
+    arena[i].limits.has_minimum = true;
+    arena[i].limits.minimum_bits = h_bits(h_s("1e15"));
+    arena[i].limits.has_maximum = true;
+    arena[i].limits.maximum_bits = h_bits(h_s("0.1"));
+    form.push(i);
+}
+
+fn h_methods_prov(arena: &Vec<SsFormField>) -> Vec<SsMethod> {
+    let methods: Vec<SsMethod> = Vec::new();
+    let k: i64 = h_method_add(&methods, 0);
+    methods[k].has_label = true;
+    methods[k].label = h_s("Key");
+    methods[k].has_form = true;
+    h_field_api_key(arena, &methods[k].form);
+    h_field_temp(arena, &methods[k].form);
+    let o: i64 = h_method_add(&methods, 1);
+    methods[o].id = h_s("oauth");
+    methods[o].has_label = true;
+    methods[o].label = h_s("OAuth");
+    let c: i64 = h_method_add(&methods, 2);
+    methods[c].id = h_s("cmd");
+    methods[c].has_label = true;
+    methods[c].label = h_s("Cmd");
+    methods[c].command.push(h_s("login"));
+    methods[c].command.push(h_s("--x"));
+    let e: i64 = h_method_add(&methods, 3);
+    methods[e].id = h_s("ext");
+    methods[e].has_label = true;
+    methods[e].label = h_s("Ext");
+    methods[e].has_form = true;
+    h_field_ext(arena, &methods[e].form);
+    let n: i64 = h_method_add(&methods, 4);
+    methods[n].names.push(h_s("API_KEY"));
+    methods[n].names.push(h_s("OTHER"));
+    return methods;
+}
+
+fn h_methods_plain(arena: &Vec<SsFormField>) -> Vec<SsMethod> {
+    let methods: Vec<SsMethod> = Vec::new();
+    let k: i64 = h_method_add(&methods, 0);
+    methods[k].has_form = true;
+    h_field_choice(arena, &methods[k].form);
+    let f: i64 = h_form_add(arena, h_s("free"), h_s("string"));
+    arena[f].core.custom = true;
+    methods[k].form.push(f);
+    h_field_ratio(arena, &methods[k].form);
+    return methods;
+}
+
+fn h_connections_prov() -> Vec<AuthConnection> {
+    let connections: Vec<AuthConnection> = Vec::new();
+    connections.push(AuthConnection::Credential(AuthCredConn { id: h_s("c1"), label: h_s("Main"), method_name: h_s("key"), status: Some(AuthStatus { message: h_s("expired"), url: Some(h_s("https://x.test/login")) }), identity: Some(h_s("user@x")) }));
+    connections.push(AuthConnection::Env(AuthEnvConn { name: h_s("API_KEY"), status: None }));
+    return connections;
+}
+
+fn h_integration_add(list: &Vec<SsIntegration>) -> i64 {
+    list.push(ss_integration_blank());
+    return len(list) - 1;
+}
+
+fn h_integration_prov(integrations: &Vec<SsIntegration>, arena: &SsFormArena) {
+    let p: i64 = h_integration_add(integrations);
+    integrations[p].id = h_s("prov");
+    integrations[p].name = h_s("Provider");
+    integrations[p].has_metadata_source = true;
+    integrations[p].metadata_source = h_s("models.dev");
+    integrations[p].methods = h_methods_prov(&arena.fields);
+    integrations[p].connections = h_connections_prov();
+    integrations[p].has_experimental_status = true;
+    integrations[p].experimental_status = AuthStatus { message: h_s("beta"), url: None };
+}
+
+fn h_integration_plain(integrations: &Vec<SsIntegration>, arena: &SsFormArena) {
+    let q: i64 = h_integration_add(integrations);
+    integrations[q].id = h_s("plain");
+    integrations[q].name = h_s("Plain");
+    integrations[q].methods = h_methods_plain(&arena.fields);
+}
+
+fn h_integrations() {
+    h_scenario(h_s("integrations"));
+    let integrations: Vec<SsIntegration> = Vec::new();
+    let arena: SsFormArena = SsFormArena { fields: Vec::new() };
+    h_integration_prov(&integrations, &arena);
+    h_integration_plain(&integrations, &arena);
+    let result: Vec<JsonT> = ss_integrations(&integrations, &arena);
+    let i: i64 = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("i "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_misc() {
+    h_scenario(h_s("worktrees"));
+    let lines: Vec<Str> = Vec::new();
+    lines.push(h_s("worktree W/gitrepo"));
+    lines.push(h_s("HEAD abc123"));
+    lines.push(h_s("branch refs/heads/main"));
+    lines.push(h_s(""));
+    lines.push(h_s("worktree W/gitrepo-wt"));
+    lines.push(h_s("HEAD abc123"));
+    lines.push(h_s("detached"));
+    let worktrees: Vec<JsonT> = ss_git_worktrees(&lines);
+    let i: i64 = 0;
+    while i < len(worktrees) {
+        let item: JsonT = json_t_clone(&worktrees[i]);
+        str_println(str_cat(h_s("w "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    h_scenario(h_s("worktrees_none"));
+    let none_lines: Vec<Str> = Vec::new();
+    let none_worktrees: Vec<JsonT> = ss_git_worktrees(&none_lines);
+    i = 0;
+    while i < len(none_worktrees) {
+        let item: JsonT = json_t_clone(&none_worktrees[i]);
+        str_println(str_cat(h_s("w "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    h_scenario(h_s("permission_saved"));
+    let saved: Vec<JsonTField> = Vec::new();
+    saved.push(JsonTField { key: h_s("read"), value: JsonT::JString(h_s("/a")) });
+    saved.push(JsonTField { key: h_s("edit"), value: JsonT::JString(h_s("/b")) });
+    let result: Vec<JsonT> = ss_permission_saved(h_s("proj1"), &saved);
+    i = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("ps "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_policy(action: Str, resource: Str, effect: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_s("action"), value: JsonT::JString(action) });
+    fields.push(JsonTField { key: h_s("resource"), value: JsonT::JString(resource) });
+    fields.push(JsonTField { key: h_s("effect"), value: JsonT::JString(effect) });
+    return JsonT::JObject(fields);
+}
+
+fn h_pol_doc(policies: Vec<JsonT>) -> SsCfgEntry {
+    let cfg: SsConfig = h_cfg();
+    cfg.has_policies = true;
+    cfg.policies = policies;
+    return h_doc(cfg);
+}
+
+fn h_policies_case(label: Str, entries: &Vec<SsCfgEntry>) {
+    h_scenario(label);
+    let result: Vec<JsonT> = ss_policies(entries);
+    let i: i64 = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("pol "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    str_println(h_s("-- eval"));
+    let eval_result: Vec<JsonT> = ss_policies_evaluation(entries);
+    i = 0;
+    while i < len(eval_result) {
+        let item: JsonT = json_t_clone(&eval_result[i]);
+        str_println(str_cat(h_s("pol "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn h_one_entry(entry: SsCfgEntry) -> Vec<SsCfgEntry> {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, entry);
+    return entries;
+}
+
+fn h_policies_one(label: Str, entry: SsCfgEntry) {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, entry);
+    h_policies_case(label, &entries);
+}
+
+fn h_flags_one(label: Str, channel: Str, env: Str, entry: SsCfgEntry) {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, entry);
+    h_flags_case(label, channel, env, &entries);
+}
+
+fn h_push_policy(list: &Vec<JsonT>, action: Str, resource: Str, effect: Str) {
+    list.push(h_policy(action, resource, effect));
+}
+
+fn h_policies_basic() {
+    let p1: Vec<JsonT> = Vec::new();
+    h_push_policy(&p1, h_s("tool.use"), h_s("bash"), h_s("deny"));
+    h_push_policy(&p1, h_s("provider.use"), h_s("*"), h_s("allow"));
+    h_policies_one(h_s("pol_basic"), h_pol_doc(p1));
+}
+
+fn h_policies_legacy() {
+    let p2: Vec<JsonT> = Vec::new();
+    h_push_policy(&p2, h_s("integration.use"), h_s("mcp:server1"), h_s("allow"));
+    h_push_policy(&p2, h_s("integration.use"), h_s("skill:s1"), h_s("deny"));
+    h_push_policy(&p2, h_s("integration.use"), h_s("plugin:p1"), h_s("allow"));
+    h_push_policy(&p2, h_s("integration.use"), h_s("other:x"), h_s("allow"));
+    h_push_policy(&p2, h_s("integration.use"), h_s("nocolon"), h_s("deny"));
+    h_policies_one(h_s("pol_legacy"), h_pol_doc(p2));
+}
+
+fn h_policies_invalid() {
+    let p3: Vec<JsonT> = Vec::new();
+    h_push_policy(&p3, h_s("bogus"), h_s("x"), h_s("allow"));
+    h_push_policy(&p3, h_s("tool.use"), h_s("x"), h_s("maybe"));
+    p3.push(h_json(h_s("{\"action\":\"tool.use\"}")));
+    p3.push(h_json(h_s("\"str\"")));
+    h_policies_one(h_s("pol_invalid"), h_pol_doc(p3));
+    let p4: Vec<JsonT> = Vec::new();
+    p4.push(h_json(h_s("{\"action\":\"tool.use\",\"resource\":\"x\",\"effect\":\"deny\",\"message\":\"custom\"}")));
+    h_policies_one(h_s("pol_message"), h_pol_doc(p4));
+}
+
+fn h_policies_org_entry(id: Str, has_org: bool, org: Str, resource: Str) -> SsCfgEntry {
+    let cfg: SsConfig = h_cfg();
+    cfg.has_policies = true;
+    cfg.policies.push(h_policy(h_s("tool.use"), resource, h_s("deny")));
+    let entry: SsCfgEntry = h_entry(2, cfg);
+    entry.integration_id = id;
+    entry.has_org = has_org;
+    entry.organization = org;
+    return entry;
+}
+
+fn h_policies_org() {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&entries, h_policies_org_entry(h_s("i"), true, h_s("Acme"), h_s("x")));
+    h_push_entry(&entries, h_policies_org_entry(h_s("j"), false, h_s(""), h_s("y")));
+    h_push_entry(&entries, h_policies_org_entry(h_s("k"), true, h_s(""), h_s("z")));
+    h_policies_case(h_s("pol_integration_org"), &entries);
+}
+
+fn h_policies_order() {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    let p6: Vec<JsonT> = Vec::new();
+    h_push_policy(&p6, h_s("tool.use"), h_s("a"), h_s("allow"));
+    h_push_policy(&p6, h_s("tool.use"), h_s("b"), h_s("deny"));
+    h_push_entry(&entries, h_pol_doc(p6));
+    let wk_cfg: SsConfig = h_cfg();
+    wk_cfg.has_policies = true;
+    wk_cfg.policies.push(h_policy(h_s("tool.use"), h_s("c"), h_s("allow")));
+    let wk_entry: SsCfgEntry = h_entry(3, wk_cfg);
+    wk_entry.integration_id = h_s("w");
+    h_push_entry(&entries, wk_entry);
+    let dir_entry: SsCfgEntry = h_entry(1, h_cfg());
+    dir_entry.has_path = true;
+    dir_entry.path = h_s("/d");
+    h_push_entry(&entries, dir_entry);
+    h_policies_case(h_s("pol_order"), &entries);
+}
+
+fn h_policies() {
+    h_policies_basic();
+    h_policies_legacy();
+    h_policies_invalid();
+    h_policies_org();
+    h_policies_order();
+}
+
+fn h_flags_case(label: Str, channel: Str, env: Str, entries: &Vec<SsCfgEntry>) {
+    h_scenario(label);
+    let states: Vec<SsFlagState> = ss_resolve_flags(env, channel, entries);
+    let i: i64 = 0;
+    while i < len(states) {
+        let enabled: Str = h_s("0");
+        if states[i].enabled {
+            enabled = h_s("1");
+        };
+        let line: Str = h_s("f ");
+        line = str_cat(line, states[i].key);
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, enabled);
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, states[i].source);
+        str_println(line);
+        i = i + 1;
+    }
+    let ui: JsonT = ss_flag_ui_json(&states);
+    str_println(str_cat(h_s("ui "), jsonm_to_string(&ui)));
+}
+
+fn h_exp_doc(experimental: Str) -> SsCfgEntry {
+    let cfg: SsConfig = h_cfg();
+    cfg.extra.push(JsonTField { key: h_s("experimental"), value: h_json(experimental) });
+    return h_doc(cfg);
+}
+
+fn h_flags_a() {
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    h_flags_case(h_s("flags_local"), h_s("local"), h_s(""), &no_entries);
+    h_flags_case(h_s("flags_stable"), h_s("stable"), h_s(""), &no_entries);
+    h_flags_case(h_s("flags_dev"), h_s("dev"), h_s(""), &no_entries);
+    h_flags_case(h_s("flags_env"), h_s("stable"), h_s("todo, -artifacts, machines"), &no_entries);
+}
+
+fn h_flags_b() {
+    let no_entries: Vec<SsCfgEntry> = Vec::new();
+    h_flags_case(h_s("flags_env_all"), h_s("stable"), h_s("all"), &no_entries);
+    h_flags_case(h_s("flags_env_dup"), h_s("stable"), h_s("todo, -todo"), &no_entries);
+    h_flags_case(h_s("flags_env_spaces"), h_s("stable"), h_s(" todo ,,-machines,, "), &no_entries);
+    h_flags_case(h_s("flags_env_opencode_api"), h_s("stable"), h_s("opencode_api"), &no_entries);
+}
+
+fn h_flags_c() {
+    h_flags_one(h_s("flags_config"), h_s("stable"), h_s(""), h_exp_doc(h_s("{\"todo\":true,\"artifacts\":false}")));
+    h_flags_one(h_s("flags_config_all"), h_s("stable"), h_s(""), h_exp_doc(h_s("{\"all_flags\":true}")));
+    let last_entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&last_entries, h_exp_doc(h_s("{\"todo\":true}")));
+    h_push_entry(&last_entries, h_exp_doc(h_s("{\"machines\":true}")));
+    h_flags_case(h_s("flags_config_last"), h_s("stable"), h_s(""), &last_entries);
+}
+
+fn h_flags_d() {
+    h_flags_one(h_s("flags_env_beats_config"), h_s("local"), h_s("-todo"), h_exp_doc(h_s("{\"todo\":true}")));
+    let af_entries: Vec<SsCfgEntry> = Vec::new();
+    h_push_entry(&af_entries, h_exp_doc(h_s("{\"all_flags\":true}")));
+    h_push_entry(&af_entries, h_exp_doc(h_s("{\"all_flags\":false}")));
+    h_flags_case(h_s("flags_all_flags_last_wins"), h_s("stable"), h_s(""), &af_entries);
+}
+
+fn h_flags() {
+    h_flags_a();
+    h_flags_b();
+    h_flags_c();
+    h_flags_d();
+}
+
+fn h_dump_state(state: &SsState) {
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("command"));
+    names.push(h_s("reference"));
+    names.push(h_s("skill"));
+    names.push(h_s("form"));
+    names.push(h_s("mcp"));
+    names.push(h_s("plugin"));
+    names.push(h_s("shell"));
+    names.push(h_s("pty"));
+    names.push(h_s("worktree"));
+    names.push(h_s("permission"));
+    names.push(h_s("permission_saved"));
+    names.push(h_s("integration"));
+    let ni: i64 = 0;
+    while ni < len(names) {
+        let found: i64 = 0 - 1;
+        let ci: i64 = 0;
+        while ci < len(state.collections) {
+            if str_equal(state.collections[ci].name, names[ni]) {
+                found = ci;
+            };
+            ci = ci + 1;
+        }
+        let count: i64 = 0;
+        if found >= 0 {
+            count = len(state.collections[found].items);
+        };
+        str_println(str_cat(str_cat(h_s("seed "), names[ni]), str_cat(h_s(" "), ss_int_to_str(count))));
+        if found >= 0 {
+            let i: i64 = 0;
+            while i < len(state.collections[found].items) {
+                let item: JsonT = json_t_clone(&state.collections[found].items[i]);
+                str_println(str_cat(h_s("  "), jsonm_to_string(&item)));
+                i = i + 1;
+            }
+        };
+        ni = ni + 1;
+    }
+    str_println(str_cat(h_s("project "), h_squote(state.project_id)));
+    str_println(str_cat(h_s("policies "), ss_int_to_str(len(state.policies))));
+    let i: i64 = 0;
+    while i < len(state.policies) {
+        let item: JsonT = json_t_clone(&state.policies[i]);
+        str_println(str_cat(h_s("  "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+    let flags: JsonT = json_t_clone(&state.flags);
+    str_println(str_cat(h_s("flags "), jsonm_to_string(&flags)));
+}
+
+fn h_seed_config() -> SsConfig {
+    let config: SsConfig = h_cfg();
+    config.has_commands = true;
+    config.commands.push(JsonTField { key: h_s("deploy"), value: h_json(h_s("{\"description\":\"D\"}")) });
+    config.has_automations = true;
+    config.automations = false;
+    return config;
+}
+
+fn h_seed_entries() -> Vec<SsCfgEntry> {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    let doc_cfg: SsConfig = h_cfg();
+    doc_cfg.extra.push(JsonTField { key: h_s("references"), value: h_json(h_s("{\"docs\":\"./docs\"}")) });
+    doc_cfg.extra.push(JsonTField { key: h_s("experimental"), value: h_json(h_s("{\"todo\":true}")) });
+    doc_cfg.has_policies = true;
+    doc_cfg.policies.push(h_policy(h_s("tool.use"), h_s("bash"), h_s("deny")));
+    let doc_entry: SsCfgEntry = h_entry(0, doc_cfg);
+    doc_entry.has_path = true;
+    doc_entry.path = h_s("/cfg/opencode.json");
+    h_push_entry(&entries, doc_entry);
+    let dir_entry: SsCfgEntry = h_entry(1, h_cfg());
+    dir_entry.has_path = true;
+    dir_entry.path = h_s("W/fixdir");
+    h_push_entry(&entries, dir_entry);
+    return entries;
+}
+
+fn h_seed_skills() -> Vec<SsSkill> {
+    let skills: Vec<SsSkill> = Vec::new();
+    skills.push(SsSkill { id: h_s("s1"), name: h_s("Skill One"), has_description: false, description: h_s(""), has_autoinvoke: false, autoinvoke: false, path: h_s("/p/s.md"), content: h_s("content") });
+    return skills;
+}
+
+fn h_seed_mcp() -> Vec<SsMcpServer> {
+    let servers: Vec<SsMcpServer> = Vec::new();
+    servers.push(SsMcpServer { name: h_s("srv"), status_kind: 0, error: h_s(""), has_title: false, title: h_s(""), has_integration: true, integration_id: h_s("int") });
+    return servers;
+}
+
+fn h_seed_plugins() -> Vec<SsPluginInfo> {
+    let infos: Vec<SsPluginInfo> = Vec::new();
+    infos.push(SsPluginInfo { has_id: true, id: h_s("p1"), source_kind: 0, source_path: h_s(""), has_version: false, version: h_s(""), outdated: false, updating: false, f_server: true, f_tui: false, f_rpc: false, f_gui: false, state_kind: 0, error: h_s(""), has_ref: false, ref_: h_s("") });
+    return infos;
+}
+
+fn h_seed_integrations() -> Vec<SsIntegration> {
+    let integrations: Vec<SsIntegration> = Vec::new();
+    let ip: i64 = h_integration_add(&integrations);
+    integrations[ip].id = h_s("prov");
+    integrations[ip].name = h_s("Provider");
+    let methods: Vec<SsMethod> = Vec::new();
+    let n: i64 = h_method_add(&methods, 4);
+    methods[n].names.push(h_s("K"));
+    integrations[ip].methods = methods;
+    return integrations;
+}
+
+fn h_seed_json_list(text: Str) -> Vec<JsonT> {
+    let list: Vec<JsonT> = Vec::new();
+    list.push(h_json(text));
+    return list;
+}
+
+fn h_seed_saved() -> Vec<JsonTField> {
+    let saved: Vec<JsonTField> = Vec::new();
+    saved.push(JsonTField { key: h_s("read"), value: JsonT::JString(h_s("/a")) });
+    return saved;
+}
+
+fn h_seed_worktree_lines() -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(h_s("worktree W/gitrepo"));
+    lines.push(h_s("HEAD abc123"));
+    lines.push(h_s("branch refs/heads/main"));
+    lines.push(h_s(""));
+    lines.push(h_s("worktree W/gitrepo-wt"));
+    lines.push(h_s("HEAD abc123"));
+    lines.push(h_s("detached"));
+    return lines;
+}
+
+fn h_seed_core() -> SsInputCore {
+    let core: SsInputCore = ss_input_core_blank();
+    core.config = h_seed_config();
+    core.entries = h_seed_entries();
+    core.directory = h_s("W/gitrepo");
+    core.home = h_s("/home/u");
+    core.repos = h_s("/repos");
+    core.project_id = h_s("proj9");
+    core.channel = h_s("local");
+    return core;
+}
+
+fn h_seed_lists_a() -> SsInputListsA {
+    let a: SsInputListsA = ss_input_lists_a_blank();
+    a.skills = h_seed_skills();
+    a.mcp_statuses = h_seed_mcp();
+    a.plugin_infos = h_seed_plugins();
+    return a;
+}
+
+fn h_seed_lists_b() -> SsInputListsB {
+    let b: SsInputListsB = ss_input_lists_b_blank();
+    b.integrations = h_seed_integrations();
+    return b;
+}
+
+fn h_seed_lists_c() -> SsInputListsC {
+    let c: SsInputListsC = ss_input_lists_c_blank();
+    c.permission_saved = h_seed_saved();
+    c.permission_requests = h_seed_json_list(h_s("{\"id\":\"r1\"}"));
+    c.forms = h_seed_json_list(h_s("{\"id\":\"f1\"}"));
+    c.shells = h_seed_json_list(h_s("{\"id\":\"sh1\"}"));
+    c.ptys = h_seed_json_list(h_s("{\"id\":\"pty1\"}"));
+    c.worktree_lines = h_seed_worktree_lines();
+    return c;
+}
+
+fn h_seed(fs: &SsFs) {
+    h_scenario(h_s("seed"));
+    let state: SsState = ss_state_new();
+    let core: SsInputCore = h_seed_core();
+    let lists_a: SsInputListsA = h_seed_lists_a();
+    let lists_b: SsInputListsB = h_seed_lists_b();
+    let lists_c: SsInputListsC = h_seed_lists_c();
+    let lists_d: SsInputListsD = ss_input_lists_d_blank();
+    let prompts: Vec<SsPrompt> = Vec::new();
+    prompts.push(SsPrompt { server: h_s("srv"), name: h_s("greet"), has_description: true, description: h_s("Greet") });
+    let no_plugin: Vec<SsNamedDesc> = Vec::new();
+    ss_seed_with_mcp_prompts(&state, fs, &core, &lists_a, &lists_b, &lists_c, &lists_d, &prompts, &no_plugin);
+    h_dump_state(&state);
+    h_entries_json();
+}
+
+fn h_ej_cfg1() -> SsConfig {
+    let cfg: SsConfig = h_cfg();
+    cfg.has_automations = true;
+    cfg.automations = true;
+    cfg.extra.push(JsonTField { key: h_s("experimental"), value: h_json(h_s("{\"x\":1}")) });
+    cfg.extra.push(JsonTField { key: h_s("watcher"), value: h_json(h_s("{\"ignore\":[\"a\"]}")) });
+    return cfg;
+}
+
+fn h_ej_entries() -> Vec<SsCfgEntry> {
+    let entries: Vec<SsCfgEntry> = Vec::new();
+    let doc1: SsCfgEntry = h_entry(0, h_ej_cfg1());
+    doc1.has_path = true;
+    doc1.path = h_s("/a/b.json");
+    h_push_entry(&entries, doc1);
+    h_push_entry(&entries, h_doc(h_cfg()));
+    let dir_entry: SsCfgEntry = h_entry(1, h_cfg());
+    dir_entry.has_path = true;
+    dir_entry.path = h_s("/some/dir");
+    h_push_entry(&entries, dir_entry);
+    let cfg4: SsConfig = h_cfg();
+    cfg4.has_plugins = true;
+    cfg4.plugins.push(JsonT::JString(h_s("p")));
+    let int_entry: SsCfgEntry = h_entry(2, cfg4);
+    int_entry.integration_id = h_s("i");
+    int_entry.has_org = true;
+    int_entry.organization = h_s("Org");
+    h_push_entry(&entries, int_entry);
+    let cfg5: SsConfig = h_cfg();
+    cfg5.has_policies = true;
+    cfg5.policies.push(h_policy(h_s("tool.use"), h_s("x"), h_s("allow")));
+    let wk_entry: SsCfgEntry = h_entry(3, cfg5);
+    wk_entry.integration_id = h_s("w");
+    h_push_entry(&entries, wk_entry);
+    return entries;
+}
+
+fn h_entries_json() {
+    h_scenario(h_s("entries_json"));
+    let entries: Vec<SsCfgEntry> = h_ej_entries();
+    let result: Vec<JsonT> = ss_entries_json(&entries);
+    let i: i64 = 0;
+    while i < len(result) {
+        let item: JsonT = json_t_clone(&result[i]);
+        str_println(str_cat(h_s("e "), jsonm_to_string(&item)));
+        i = i + 1;
+    }
+}
+
+fn main() {
+    let fs: SsFs = h_fs();
+    h_decode();
+    h_scan(&fs);
+    h_template();
+    h_commands(&fs);
+    h_references();
+    h_lists();
+    h_integrations();
+    h_misc();
+    h_policies();
+    h_flags();
+    h_seed(&fs);
+    h_scenario(h_s("done"));
+}
