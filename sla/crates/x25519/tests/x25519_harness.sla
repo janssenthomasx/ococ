@@ -1,0 +1,129 @@
+// Differential harness for the x25519 crate. Mirrors
+// x25519_oracle.ml line for line: RFC 7748 known answers plus
+// deterministic generated vectors and error-message cases.
+@import "../src/x25519.sla"
+
+fn hex_of(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn unhex(h: string) -> Str {
+    let s: Str = str_from_string(h);
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i + 1 < s.len {
+        let hi: i64 = nibble(PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64);
+        let lo: i64 = nibble(PTR_BYTE_AT(s.ptr as ptr, (i + 1) as i64) as i64);
+        out.push(((hi << 4) | lo) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return c - 55;
+}
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    l = str_cat(l, hex_of(value));
+    str_println(l);
+}
+
+fn gen_key(i: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < 32 {
+        let v: i64 = (i * 37 + j * 11 + 5) % 256;
+        out.push(v as u8);
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn gen_u(i: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < 32 {
+        let v: i64 = (i * 91 + j * 7 + 3) % 256;
+        out.push(v as u8);
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn main() {
+    // RFC 7748 section 6.1: Alice.
+    let alice_priv: Str = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    line("rfc_alice_pub", x25519_derive_public_key(alice_priv));
+    // RFC 7748 section 5.2 vector 1.
+    let v1k: Str = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    let v1u: Str = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    line("rfc_v1", x25519_scalar_mult(v1k, v1u));
+    // RFC 7748 iterated vector, first two iterations.
+    let base: Str = x25519_base_point();
+    let iter1: Str = x25519_scalar_mult(base, base);
+    line("rfc_iter1", iter1);
+    line("rfc_iter2", x25519_scalar_mult(iter1, base));
+    // Deterministic generated vectors.
+    let i: i64 = 0;
+    while i < 4 {
+        let name1: Str = str_cat(str_from_string("pub"), str_from_string(format("{}", i)));
+        line_str(name1, x25519_derive_public_key(gen_key(i)));
+        let name2: Str = str_cat(str_from_string("mult"), str_from_string(format("{}", i)));
+        line_str(name2, x25519_scalar_mult(gen_key(i), gen_u(i)));
+        i = i + 1;
+    }
+    // Cross-check: shared secret from both sides.
+    let pub0: Str = x25519_derive_public_key(gen_key(0));
+    let pub1: Str = x25519_derive_public_key(gen_key(1));
+    line("shared_a", x25519_scalar_mult(gen_key(0), pub1));
+    line("shared_b", x25519_scalar_mult(gen_key(1), pub0));
+    // Edge u-coordinates: zero, all-ones (top bit masked), p-1.
+    let zero_u: Vec<u8> = Vec::new();
+    let z: i64 = 0;
+    while z < 32 { zero_u.push(0); z = z + 1; }
+    line("edge_zero_u", x25519_scalar_mult(gen_key(2), str_from_vec(zero_u)));
+    let ones_u: Vec<u8> = Vec::new();
+    let o: i64 = 0;
+    while o < 32 { ones_u.push(255); o = o + 1; }
+    line("edge_ones_u", x25519_scalar_mult(gen_key(2), str_from_vec(ones_u)));
+    let pm1_u: Vec<u8> = Vec::new();
+    pm1_u.push(236);
+    let q: i64 = 0;
+    while q < 30 { pm1_u.push(255); q = q + 1; }
+    pm1_u.push(127);
+    line("edge_pm1_u", x25519_scalar_mult(gen_key(2), str_from_vec(pm1_u)));
+    // Error messages (checked forms).
+    err_line("err_scalar", x25519_scalar_mult_checked(str_from_string("short"), gen_u(0)));
+    err_line("err_u", x25519_scalar_mult_checked(gen_key(0), str_from_string("short")));
+    err_line("err_priv", x25519_derive_public_key_checked(str_from_string("short")));
+    err_line("err_scalar_first", x25519_scalar_mult_checked(str_from_string("x"), str_from_string("y")));
+}
+
+fn line_str(name: Str, value: Str) {
+    let l: Str = str_cat(name, str_from_string(" "));
+    l = str_cat(l, hex_of(value));
+    str_println(l);
+}
+
+fn err_line(name: string, r: Result<Str, Str>) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    match r {
+        Ok(_v) => { l = str_cat(l, str_from_string("ok")); },
+        Err(e) => { l = str_cat(l, e); }
+    }
+    str_println(l);
+}

@@ -1,0 +1,87 @@
+// Differential harness for the x25519 crate. Mirrors
+// x25519_oracle.ml line for line: RFC 7748 known answers plus
+// deterministic generated vectors and error-message cases.
+@import "../src/x25519.sla"
+
+fn hex_of(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn unhex(h: string) -> Str {
+    let s: Str = str_from_string(h);
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i + 1 < s.len {
+        let hi: i64 = nibble(PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64);
+        let lo: i64 = nibble(PTR_BYTE_AT(s.ptr as ptr, (i + 1) as i64) as i64);
+        out.push(((hi << 4) | lo) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return c - 55;
+}
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    l = str_cat(l, hex_of(value));
+    str_println(l);
+}
+
+fn gen_key(i: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < 32 {
+        let v: i64 = (i * 37 + j * 11 + 5) % 256;
+        out.push(v as u8);
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn gen_u(i: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < 32 {
+        let v: i64 = (i * 91 + j * 7 + 3) % 256;
+        out.push(v as u8);
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn main() {
+    let pub0: Str = x25519_derive_public_key(gen_key(0));
+    let pub1: Str = x25519_derive_public_key(gen_key(1));
+    line("shared_a", x25519_scalar_mult(gen_key(0), pub1));
+    line("shared_b", x25519_scalar_mult(gen_key(1), pub0));
+}
+
+fn line_str(name: Str, value: Str) {
+    let l: Str = str_cat(name, str_from_string(" "));
+    l = str_cat(l, hex_of(value));
+    str_println(l);
+}
+
+fn err_line(name: string, r: Result<Str, Str>) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    match r {
+        Ok(_v) => { l = str_cat(l, str_from_string("ok")); },
+        Err(e) => { l = str_cat(l, e); }
+    }
+    str_println(l);
+}

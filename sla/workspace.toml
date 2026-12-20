@@ -95,4 +95,6 @@ members = [
     "tui_keybind",
     "shell_registry",
     "runner_multistep",
+    "x25519",
+    "runner_multistep",
 ]
