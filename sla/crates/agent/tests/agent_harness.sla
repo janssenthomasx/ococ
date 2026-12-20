@@ -1,0 +1,1566 @@
+// Differential harness for agent: mirrors
+// oracle_agent.ml case for case. The host table models
+// the same fixed filesystem tree the oracle builds under
+// /tmp/ae5-agent-oracle.
+@import "../src/agent.sla";
+
+fn h_s(s: string) -> Str { return ag_s(s); }
+fn h_cat(a: Str, b: Str) -> Str { return ag_cat(a, b); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < ag_len(s) {
+        let c: i64 = ag_byte(s, i);
+        if c == 92 { out = h_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = h_cat(out, h_s("\\n")); }
+        else if c == 13 { out = h_cat(out, h_s("\\r")); }
+        else if c == 9 { out = h_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = h_cat(out, h_cat(h_cat(h_s("\\x"),
+                ag_sub(hex, c / 16, 1)), ag_sub(hex, c % 16, 1)));
+        }
+        else { out = h_cat(out, ag_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(h_cat(h_cat(h_s(label), h_s("=")), h_esc(value)));
+}
+fn h_raw(label: string, value: Str) {
+    str_println(h_cat(h_cat(h_s(label), h_s("=")), value));
+}
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+fn h_opt_s(value: Option<Str>) -> Str {
+    return match value {
+        Some(text) => { h_esc(text) },
+        None => { h_s("-") }
+    };
+}
+fn h_opt_i(value: Option<i64>) -> Str {
+    return match value {
+        Some(n) => { h_s(format("{}", n)) },
+        None => { h_s("-") }
+    };
+}
+fn h_opt_b(value: Option<bool>) -> Str {
+    return match value {
+        Some(b) => { h_bool(b) },
+        None => { h_s("-") }
+    };
+}
+fn h_join(parts: &Vec<Str>, sep: string) -> Str {
+    return ins_join(parts, h_s(sep));
+}
+
+fn h_effect(effect: i64) -> Str {
+    if effect == 0 { return h_s("allow"); };
+    if effect == 1 { return h_s("deny"); };
+    return h_s("ask");
+}
+fn h_rule(rule: &PermRule) -> Str {
+    return h_cat(h_cat(h_cat(h_esc(rule.action), h_s(":")),
+                       h_cat(h_esc(rule.resource), h_s(":"))),
+                 h_effect(rule.effect));
+}
+fn h_rules(rules: &Vec<PermRule>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        parts.push(h_rule(&rules[i]));
+        i = i + 1;
+    }
+    return h_join(&parts, ";");
+}
+fn h_model(model: Option<ModelRef>) -> Str {
+    return match model {
+        Some(ref) => {
+            h_cat(h_cat(h_cat(h_esc(ref.provider_id), h_s("/")),
+                        h_cat(h_esc(ref.model_id), h_s("#"))),
+                  h_opt_s(ref.variant))
+        },
+        None => { h_s("-") }
+    };
+}
+fn h_instr(instructions: Option<AgInstr>) -> Str {
+    return match instructions {
+        Some(instr) => {
+            if instr.kind == 1 {
+                h_cat(h_cat(h_s("sel:"), h_esc(instr.selected)),
+                      h_cat(h_s("|unsel:"),
+                            h_esc(instr.unselected)))
+            } else {
+                h_cat(h_s("text:"), h_esc(instr.text))
+            }
+        },
+        None => { h_s("-") }
+    };
+}
+fn h_json(value: &JsonT) -> Str {
+    return h_esc(jsonm_to_string(value));
+}
+fn h_headers(headers: &Vec<AgPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        parts.push(h_cat(h_cat(h_esc(headers[i].key), h_s(":")),
+                         h_esc(headers[i].value)));
+        i = i + 1;
+    }
+    return h_join(&parts, ";");
+}
+fn h_info(info: &AgInfo) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_esc(info.id));
+    parts.push(h_esc(info.name));
+    parts.push(h_model(info.model));
+    parts.push(ag_mode_to_string(info.mode));
+    parts.push(h_bool(info.hidden));
+    parts.push(h_opt_s(info.description));
+    parts.push(h_opt_s(info.system));
+    parts.push(h_instr(info.instructions));
+    parts.push(h_opt_s(info.color));
+    parts.push(h_opt_i(info.steps));
+    parts.push(h_json(&info.request.settings));
+    parts.push(h_headers(&info.request.headers));
+    parts.push(h_json(&info.request.body));
+    parts.push(h_rules(&info.permissions));
+    return h_join(&parts, "|");
+}
+fn h_info_opt(info: AgInfoOpt) -> Str {
+    if info.has { return h_info(&info.value); };
+    return h_s("-");
+}
+fn h_infos(infos: &Vec<AgInfo>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos) {
+        parts.push(h_info(&infos[i]));
+        i = i + 1;
+    }
+    return h_join(&parts, ";;");
+}
+fn h_info_ids(infos: &Vec<AgInfo>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos) {
+        parts.push(infos[i].id);
+        i = i + 1;
+    }
+    return h_join(&parts, ",");
+}
+fn h_registry(registry: AgRegistry) -> Str {
+    return h_cat(
+        h_cat(h_cat(h_s("default="), h_opt_s(registry.default_id)),
+              h_s(" agents=[")),
+        h_cat(h_infos(&registry.agents), h_s("]")));
+}
+fn h_cfg_effect(effect: CfgPermEffect) -> Str {
+    return match effect {
+        CfgPermEffect::Allow => { h_s("allow") },
+        CfgPermEffect::Deny => { h_s("deny") },
+        CfgPermEffect::Ask => { h_s("ask") }
+    };
+}
+fn h_cfg_rule(rule: &CfgPermRule) -> Str {
+    return h_cat(h_cat(h_cat(h_esc(rule.action), h_s(":")),
+                       h_cat(h_esc(rule.resource), h_s(":"))),
+                 h_cfg_effect(rule.effect));
+}
+fn h_cfg_rules(rules: &Vec<CfgPermRule>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        parts.push(h_cfg_rule(&rules[i]));
+        i = i + 1;
+    }
+    return h_join(&parts, ";");
+}
+fn h_cfg_agent(agent: &CfgAgent) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_model(agent.model));
+    parts.push(match agent.request {
+        Some(text) => { h_esc(text) },
+        None => { h_s("-") }
+    });
+    parts.push(h_opt_s(agent.system));
+    parts.push(h_opt_s(agent.description));
+    parts.push(h_opt_s(agent.mode));
+    parts.push(h_opt_b(agent.hidden));
+    parts.push(h_opt_s(agent.color));
+    parts.push(h_opt_i(agent.steps));
+    parts.push(h_opt_b(agent.disabled));
+    parts.push(match agent.permissions {
+        Some(rules) => { h_cfg_rules(&rules) },
+        None => { h_s("-") }
+    });
+    return h_join(&parts, "|");
+}
+fn h_cfg_info(config: &CfgInfo) -> Str {
+    let permissions: Str = h_s("-");
+    if config.has_permissions {
+        permissions = h_cfg_rules(&config.permissions);
+    };
+    let agents: Str = h_s("-");
+    if config.has_agents {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(config.agents) {
+            parts.push(h_cat(
+                h_cat(h_esc(config.agents[i].name), h_s("=")),
+                h_cfg_agent(&config.agents[i].agent)));
+            i = i + 1;
+        }
+        agents = h_join(&parts, ";;");
+    };
+    let default_agent: Str = h_s("-");
+    if config.has_default_agent {
+        default_agent = h_esc(config.default_agent);
+    };
+    return h_cat(
+        h_cat(h_cat(h_s("default_agent="), default_agent),
+              h_cat(h_s(" permissions="), permissions)),
+        h_cat(h_s(" agents="), agents));
+}
+fn h_float_bits(value: Option<u64>) -> Str {
+    return match value {
+        Some(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            if f != f { h_s("nan") } else { h_hex64(bits) }
+        },
+        None => { h_s("-") }
+    };
+}
+fn h_hex64(bits: u64) -> Str {
+    if bits == 0 { return h_s("0"); };
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let value: u64 = bits;
+    while value != 0 {
+        let digit: i64 = (value & 15) as i64;
+        out = h_cat(ag_sub(hex, digit, 1), out);
+        value = value >> 4;
+    }
+    return out;
+}
+fn h_fields(fields: &Vec<JsonTField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(h_cat(h_cat(h_esc(fields[i].key), h_s("=")),
+                         h_json(&fields[i].value)));
+        i = i + 1;
+    }
+    return h_join(&parts, ";");
+}
+
+// Json construction helpers.
+fn h_f(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: h_s(key), value: value };
+}
+fn h_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+fn h_jstr(text: string) -> JsonT { return JsonT::JString(h_s(text)); }
+fn h_jnum(text: string) -> JsonT { return JsonT::JNumber(h_s(text)); }
+fn h_jbool(value: bool) -> JsonT { return JsonT::JBool(value); }
+fn h_fields_of(items: &Vec<JsonTField>) -> Vec<JsonTField> {
+    return ag_clone_fields(items);
+}
+
+fn h_mk_info(id: string, mode: i64, hidden: bool) -> AgInfo {
+    let info: AgInfo = ag_default_info(h_s(id));
+    info.mode = mode;
+    info.hidden = hidden;
+    return info;
+}
+fn h_named_info(id: string, name: string) -> AgInfo {
+    let info: AgInfo = h_mk_info(id, ag_mode_primary(), false);
+    info.name = h_s(name);
+    return info;
+}
+fn h_registry_of(infos: Vec<AgInfo>) -> AgRegistry {
+    return ag_registry_of(infos);
+}
+fn h_cfg_agent_empty() -> CfgAgent {
+    return CfgAgent {
+        model: None,
+        request: None,
+        system: None,
+        description: None,
+        mode: None,
+        hidden: None,
+        color: None,
+        steps: None,
+        disabled: None,
+        permissions: None,
+    };
+}
+fn h_prule(action: string, resource: string,
+           effect: CfgPermEffect) -> CfgPermRule {
+    return CfgPermRule {
+        action: h_s(action),
+        resource: h_s(resource),
+        effect: effect,
+    };
+}
+fn h_cfg_doc(default_agent: Option<Str>,
+             permissions: Option<Vec<CfgPermRule>>,
+             agents: Option<Vec<CfgAgentNamed>>) -> CfgInfo {
+    let doc: CfgInfo = cfg_empty();
+    match default_agent {
+        Some(text) => {
+            doc.has_default_agent = true;
+            doc.default_agent = text;
+        },
+        None => {}
+    }
+    match permissions {
+        Some(rules) => {
+            doc.has_permissions = true;
+            doc.permissions = rules;
+        },
+        None => {}
+    }
+    match agents {
+        Some(named) => {
+            doc.has_agents = true;
+            doc.agents = named;
+        },
+        None => {}
+    }
+    return doc;
+}
+fn h_named_agent(name: string, agent: CfgAgent) -> CfgAgentNamed {
+    return CfgAgentNamed { name: h_s(name), agent: agent };
+}
+
+fn h_section_basics() {
+    h_line("mode_to_string", ag_mode_to_string(ag_mode_subagent()));
+    h_line("mode_to_string", ag_mode_to_string(ag_mode_primary()));
+    h_line("mode_to_string", ag_mode_to_string(ag_mode_all()));
+    let mode_inputs: Vec<Str> = Vec::new();
+    mode_inputs.push(h_s("subagent"));
+    mode_inputs.push(h_s("primary"));
+    mode_inputs.push(h_s("all"));
+    mode_inputs.push(h_s(""));
+    mode_inputs.push(h_s("Primary"));
+    mode_inputs.push(h_s("all "));
+    mode_inputs.push(h_s("sub"));
+    let i: i64 = 0;
+    while i < len(mode_inputs) {
+        let label: Str = h_cat(h_s("mode_of_string:"),
+                               mode_inputs[i]);
+        let value: Str = match ag_mode_of_string(mode_inputs[i]) {
+            Some(mode) => { ag_mode_to_string(mode) },
+            None => { h_s("-") }
+        };
+        str_println(h_cat(h_cat(label, h_s("=")), h_esc(value)));
+        i = i + 1;
+    }
+    h_line("default_id", ag_default_id());
+    let defaults: Vec<PermRule> = ag_default_permissions();
+    h_raw("default_permissions", h_rules(&defaults));
+    let custom: AgInfo = ag_default_info(h_s("custom"));
+    h_raw("default_info", h_info(&custom));
+    let empty_info: AgInfo = ag_default_info(h_s(""));
+    h_raw("default_info_empty", h_info(&empty_info));
+    let empty_request: AgRequest = ag_empty_request();
+    h_raw("empty_request_settings", h_json(&empty_request.settings));
+    h_raw("empty_request_body", h_json(&empty_request.body));
+    h_raw("empty_request_headers",
+          h_s(format("{}", len(empty_request.headers))));
+    let rule: PermRule = ag_rule(h_s("edit"), h_s("~/x"),
+                                 perm_effect_ask());
+    h_raw("rule", h_rule(&rule));
+}
+
+fn h_temp_case(label: string, settings: JsonT, body: JsonT) {
+    let agent: AgInfo = ag_default_info(h_s("t"));
+    agent.request = AgRequest {
+        settings: settings,
+        headers: Vec::new(),
+        body: body,
+    };
+    h_raw(label, h_float_bits(ag_temperature(&agent)));
+}
+
+fn h_temp_object(raw: Option<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    match raw {
+        Some(text) => {
+            fields.push(JsonTField {
+                key: h_s("temperature"),
+                value: JsonT::JNumber(text),
+            });
+        },
+        None => {}
+    }
+    return h_obj(fields);
+}
+
+fn h_temp_numbers(label: string, settings: Option<Str>,
+                  body: Option<Str>) {
+    h_temp_case(label, h_temp_object(settings),
+                h_temp_object(body));
+}
+
+fn h_section_temperature() {
+    let none_raw: Option<Str> = None;
+    h_temp_numbers("temp_body", none_raw, Some(h_s("0.7")));
+    h_temp_numbers("temp_settings", Some(h_s("1.25")), none_raw);
+    h_temp_numbers("temp_body_wins", Some(h_s("9")),
+                   Some(h_s("2")));
+    h_temp_body_string();
+    h_temp_numbers("temp_none", none_raw, none_raw);
+    h_temp_numbers("temp_body_bad_raw", Some(h_s("4")),
+                   Some(h_s("abc")));
+    h_temp_numbers("temp_exp", none_raw, Some(h_s("1e2")));
+    h_temp_numbers("temp_neg_zero", none_raw, Some(h_s("-0")));
+    h_temp_numbers("temp_inf", none_raw, Some(h_s("inf")));
+    h_temp_case("temp_non_object", h_jnum("5"), h_jstr("x"));
+    h_temp_dup_body();
+}
+
+fn h_temp_body_string() {
+    let settings: Vec<JsonTField> = Vec::new();
+    settings.push(h_f("temperature", h_jnum("3.5")));
+    let body: Vec<JsonTField> = Vec::new();
+    body.push(h_f("temperature", h_jstr("0.7")));
+    h_temp_case("temp_body_string", h_obj(settings), h_obj(body));
+}
+
+fn h_temp_dup_body() {
+    let body: Vec<JsonTField> = Vec::new();
+    body.push(h_f("temperature", h_jnum("1")));
+    body.push(h_f("temperature", h_jnum("2")));
+    h_temp_case("temp_dup_body", h_obj(Vec::new()), h_obj(body));
+}
+
+fn h_section_prompts() {
+    h_line("prompt_explore", ag_prompt_explore());
+    h_line("prompt_title", ag_prompt_title());
+    h_line("prompt_summary", ag_prompt_summary());
+    let homes: Vec<Str> = Vec::new();
+    homes.push(h_s("/home/u"));
+    homes.push(h_s(""));
+    homes.push(h_s("/"));
+    homes.push(h_s("rel/dir"));
+    let i: i64 = 0;
+    while i < len(homes) {
+        str_println(h_cat(
+            h_cat(h_cat(h_s("plan_directory:"), homes[i]), h_s("=")),
+            h_esc(ag_plan_directory(homes[i]))));
+        str_println(h_cat(
+            h_cat(h_cat(h_s("plan_selected:"), homes[i]), h_s("=")),
+            h_esc(ag_plan_selected(homes[i]))));
+        i = i + 1;
+    }
+    h_line("plan_unselected", ag_plan_unselected());
+}
+
+fn h_dump_builtins(label: string, home: string, full: bool) {
+    let infos: Vec<AgInfo> = ag_builtins(h_s(home), full);
+    let i: i64 = 0;
+    while i < len(infos) {
+        str_println(h_cat(
+            h_cat(h_cat(h_s(label), h_s(format("{}", i))), h_s("=")),
+            h_info(&infos[i])));
+        i = i + 1;
+    }
+}
+
+fn h_section_builtins() {
+    h_dump_builtins("builtin_", "/home/u", false);
+    h_dump_builtins("builtin_full_", "/home/u", true);
+    h_dump_builtins("builtin_empty_home_", "", false);
+}
+
+fn h_select_s(selection: AgSelection) -> Str {
+    return h_cat(h_cat(h_esc(selection.id), h_s("|")),
+                 h_info_opt(selection.info));
+}
+
+fn h_push_info(infos: &Vec<AgInfo>, id: string, mode: i64,
+               hidden: bool) {
+    let info: AgInfo = h_mk_info(id, mode, hidden);
+    ag_push_clone(infos, &info);
+}
+fn h_push_named(infos: &Vec<AgInfo>, id: string, name: string) {
+    let info: AgInfo = h_named_info(id, name);
+    ag_push_clone(infos, &info);
+}
+fn h_custom_registry() -> AgRegistry {
+    let infos: Vec<AgInfo> = Vec::new();
+    h_push_info(&infos, "first", ag_mode_primary(), false);
+    h_push_info(&infos, "build", ag_mode_subagent(), false);
+    h_push_info(&infos, "second", ag_mode_all(), false);
+    h_push_info(&infos, "ghost", ag_mode_primary(), true);
+    return h_registry_of(infos);
+}
+fn h_dup_registry() -> AgRegistry {
+    let infos: Vec<AgInfo> = Vec::new();
+    h_push_named(&infos, "dup", "One");
+    h_push_named(&infos, "dup", "Two");
+    h_push_info(&infos, "other", ag_mode_primary(), false);
+    return h_registry_of(infos);
+}
+fn h_builtins_registry() -> AgRegistry {
+    return h_registry_of(ag_builtins(h_s("/home/u"), false));
+}
+
+fn h_section_registry() {
+    h_registry_empty();
+    h_registry_builtins();
+    h_registry_custom();
+    h_registry_dup();
+}
+
+fn h_registry_empty() {
+    let reg_empty: AgRegistry = h_registry_of(Vec::new());
+    h_raw("reg_empty", h_registry(reg_empty));
+    let empty_list: Vec<AgInfo> = ag_list(&reg_empty);
+    h_raw("reg_empty_list", h_infos(&empty_list));
+    h_raw("reg_empty_selected",
+          h_info_opt(ag_selected_default(&reg_empty)));
+    h_raw("reg_empty_resolve_none",
+          h_info_opt(ag_resolve(&reg_empty, None)));
+    h_raw("reg_empty_resolve_some",
+          h_info_opt(ag_resolve(&reg_empty, Some(h_s("build")))));
+    h_raw("reg_empty_select",
+          h_select_s(ag_select(&reg_empty, None)));
+    h_raw("reg_empty_select_some",
+          h_select_s(ag_select(&reg_empty, Some(h_s("ghost")))));
+}
+
+fn h_registry_builtins() {
+    let builtins_reg: AgRegistry = h_builtins_registry();
+    let builtins_list: Vec<AgInfo> = ag_list(&builtins_reg);
+    h_raw("reg_builtins_list_ids", h_info_ids(&builtins_list));
+    h_raw("reg_builtins_selected",
+          h_info_opt(ag_selected_default(&builtins_reg)));
+    h_raw("reg_get_plan",
+          h_info_opt(ag_get(&builtins_reg, h_s("plan"))));
+    h_raw("reg_get_missing",
+          h_info_opt(ag_get(&builtins_reg, h_s("nope"))));
+    let general_opt: AgInfoOpt =
+        ag_get(&builtins_reg, h_s("general"));
+    h_raw("reg_selectable_subagent",
+          h_info_opt(ag_selectable(&general_opt)));
+    let title_opt: AgInfoOpt = ag_get(&builtins_reg, h_s("title"));
+    h_raw("reg_selectable_hidden",
+          h_info_opt(ag_selectable(&title_opt)));
+    let none_opt: AgInfoOpt = ag_info_none();
+    h_raw("reg_selectable_none",
+          h_info_opt(ag_selectable(&none_opt)));
+    let any_info: AgInfo = h_mk_info("any", ag_mode_all(), false);
+    let any_opt: AgInfoOpt = ag_info_some(&any_info);
+    h_raw("reg_selectable_all",
+          h_info_opt(ag_selectable(&any_opt)));
+}
+
+fn h_registry_custom() {
+    let custom: AgRegistry = h_custom_registry();
+    h_raw("reg_custom_selected",
+          h_info_opt(ag_selected_default(&custom)));
+    let custom_list: Vec<AgInfo> = ag_list(&custom);
+    h_raw("reg_custom_list_ids", h_info_ids(&custom_list));
+    let defaults: Vec<Option<Str>> = Vec::new();
+    defaults.push(Some(h_s("second")));
+    defaults.push(Some(h_s("build")));
+    defaults.push(Some(h_s("ghost")));
+    defaults.push(Some(h_s("missing")));
+    let no_default: Option<Str> = None;
+    defaults.push(no_default);
+    let i: i64 = 0;
+    while i < len(defaults) {
+        let label: Str = h_s("reg_default_none");
+        match defaults[i] {
+            Some(text) => {
+                label = h_cat(h_s("reg_default_"), text);
+            },
+            None => {}
+        }
+        let with_default: AgRegistry =
+            ag_set_default(&custom, defaults[i]);
+        str_println(h_cat(h_cat(label, h_s("=")),
+            h_info_opt(ag_selected_default(&with_default))));
+        i = i + 1;
+    }
+}
+
+fn h_registry_dup() {
+    let dup: AgRegistry = h_dup_registry();
+    h_raw("reg_dup_get", h_info_opt(ag_get(&dup, h_s("dup"))));
+    let dup_list: Vec<AgInfo> = ag_list(&dup);
+    let dup_parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(dup_list) {
+        dup_parts.push(h_cat(h_cat(dup_list[j].id, h_s("/")),
+                             dup_list[j].name));
+        j = j + 1;
+    }
+    h_raw("reg_dup_list_ids", h_join(&dup_parts, ","));
+    let only_sub_infos: Vec<AgInfo> = Vec::new();
+    h_push_info(&only_sub_infos, "a", ag_mode_subagent(), false);
+    h_push_info(&only_sub_infos, "b", ag_mode_primary(), true);
+    let only_sub: AgRegistry = h_registry_of(only_sub_infos);
+    h_raw("reg_only_sub_selected",
+          h_info_opt(ag_selected_default(&only_sub)));
+    let only_sub_list: Vec<AgInfo> = ag_list(&only_sub);
+    h_raw("reg_only_sub_list_ids", h_info_ids(&only_sub_list));
+    h_raw("reg_only_sub_select",
+          h_select_s(ag_select(&only_sub, None)));
+}
+
+fn h_update(kind: i64, text: string, num: i64) -> AgUpdate {
+    return AgUpdate { kind: kind, text: h_s(text), num: num };
+}
+
+fn h_base_registry() -> AgRegistry {
+    let infos: Vec<AgInfo> = Vec::new();
+    h_push_info(&infos, "a", ag_mode_primary(), false);
+    h_push_info(&infos, "b", ag_mode_all(), false);
+    return h_registry_of(infos);
+}
+
+fn h_update_case(label: string, registry: &AgRegistry, id: string,
+                 kind: i64, text: string, num: i64) {
+    let update: AgUpdate = h_update(kind, text, num);
+    h_raw(label, h_registry(ag_update(registry, h_s(id), &update)));
+}
+
+fn h_section_update() {
+    let base: AgRegistry = h_base_registry();
+    let dup: AgRegistry = h_dup_registry();
+    h_update_case("update_name", &base, "a", 1, "Renamed", 0);
+    h_update_case("update_unknown", &base, "new", 1, "Fresh", 0);
+    h_update_case("update_id_forced", &base, "a", 2, "hijack", 0);
+    h_update_case("update_dup", &dup, "dup", 1, "Both", 0);
+    h_update_fields_case(&base);
+    h_update_case("update_append_rule", &base, "a", 7, "shell",
+                  perm_effect_deny());
+    h_update_case("update_name_append", &base, "a", 10, "!", 0);
+    h_remove_cases(&base, &dup);
+}
+
+fn h_apply_update(registry: &AgRegistry, id: string, kind: i64,
+                  text: string, num: i64) -> AgRegistry {
+    let update: AgUpdate = h_update(kind, text, num);
+    return ag_update(registry, h_s(id), &update);
+}
+
+fn h_update_fields_a(base: &AgRegistry) -> AgRegistry {
+    let registry: AgRegistry =
+        h_apply_update(base, "b", 3, "desc", 0);
+    registry = h_apply_update(&registry, "b", 4, "", 1);
+    registry = h_apply_update(&registry, "b", 5, "",
+                              ag_mode_subagent());
+    return registry;
+}
+
+fn h_update_fields_b(base: &AgRegistry) -> AgRegistry {
+    let registry: AgRegistry =
+        h_apply_update(base, "b", 8, "", 7);
+    registry = h_apply_update(&registry, "b", 9, "sys", 0);
+    registry = h_apply_update(&registry, "b", 6, "", 0);
+    return registry;
+}
+
+fn h_update_fields_case(base: &AgRegistry) {
+    // update_fields in the oracle sets description, hidden,
+    // mode, steps, system and clears permissions in one
+    // closure; the dispatch kinds compose to the same
+    // result field by field.
+    let half: AgRegistry = h_update_fields_a(base);
+    let registry: AgRegistry = h_update_fields_b(&half);
+    h_raw("update_fields", h_registry(registry));
+}
+
+fn h_remove_cases(base: &AgRegistry, dup: &AgRegistry) {
+    h_raw("remove_existing",
+          h_registry(ag_remove(base, h_s("a"))));
+    h_raw("remove_missing",
+          h_registry(ag_remove(base, h_s("zz"))));
+    h_raw("remove_dup", h_registry(ag_remove(dup, h_s("dup"))));
+    h_raw("set_default_some", h_registry(ag_set_default(
+        base, Some(h_s("b")))));
+    let with_default: AgRegistry =
+        ag_set_default(base, Some(h_s("b")));
+    h_raw("set_default_none",
+          h_registry(ag_set_default(&with_default, None)));
+}
+
+fn h_section_overlay() {
+    h_overlay_permissions();
+    h_overlay_merge();
+    h_overlay_apply_req();
+}
+
+fn h_overlay_permissions() {
+    let effects: Vec<CfgPermEffect> = Vec::new();
+    effects.push(CfgPermEffect::Allow);
+    effects.push(CfgPermEffect::Deny);
+    effects.push(CfgPermEffect::Ask);
+    let i: i64 = 0;
+    while i < len(effects) {
+        let rule: CfgPermRule = h_prule("read", "~/x", effects[i]);
+        let converted: PermRule = ag_permission_of_config(&rule);
+        h_raw("permission_of_config", h_rule(&converted));
+        i = i + 1;
+    }
+}
+
+fn h_obj1(key: string, value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f(key, value));
+    return h_obj(fields);
+}
+
+fn h_overlay_merge() {
+    h_merge_case("merge_obj", h_merge_base1(), h_merge_over1());
+    h_merge_dup_overlay();
+    h_merge_dup_base();
+    h_merge_case("merge_base_nonobj", h_jstr("x"),
+                 h_obj1("a", h_jnum("1")));
+    h_merge_case("merge_overlay_nonobj",
+                 h_obj1("a", h_jnum("1")), h_jstr("x"));
+    h_merge_case("merge_both_nonobj", h_jnum("1"), h_jbool(true));
+    h_merge_case("merge_empty", h_obj(Vec::new()),
+                 h_obj(Vec::new()));
+}
+
+fn h_merge_dup_overlay() {
+    let dup_over: Vec<JsonTField> = Vec::new();
+    dup_over.push(h_f("a", h_jnum("2")));
+    dup_over.push(h_f("a", h_jnum("3")));
+    h_merge_case("merge_dup_overlay", h_obj1("a", h_jnum("1")),
+                 h_obj(dup_over));
+}
+
+fn h_merge_dup_base() {
+    let dup_base: Vec<JsonTField> = Vec::new();
+    dup_base.push(h_f("a", h_jnum("1")));
+    dup_base.push(h_f("a", h_jnum("9")));
+    h_merge_case("merge_dup_base", h_obj(dup_base),
+                 h_obj1("b", h_jnum("2")));
+}
+
+fn h_overlay_apply_req() {
+    let agent: AgInfo = h_req_agent();
+    h_apply_req("apply_req_headers", &agent, h_req_headers());
+    h_apply_req("apply_req_headers_dup", &agent,
+                h_req_headers_dup());
+    let nonobj_headers: Vec<JsonTField> = Vec::new();
+    nonobj_headers.push(h_f("headers", h_jstr("no")));
+    h_apply_req("apply_req_headers_nonobj", &agent,
+                h_obj(nonobj_headers));
+    h_apply_req("apply_req_body", &agent, h_req_body());
+    let nonobj_body: Vec<JsonTField> = Vec::new();
+    nonobj_body.push(h_f("body", h_jstr("no")));
+    h_apply_req("apply_req_body_nonobj", &agent, h_obj(nonobj_body));
+    h_apply_req("apply_req_raw_nonobj", &agent, h_jstr("no"));
+    h_apply_req("apply_req_empty", &agent, h_obj(Vec::new()));
+}
+
+fn h_merge_base1() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("a", h_jnum("1")));
+    fields.push(h_f("b", h_jnum("2")));
+    return h_obj(fields);
+}
+fn h_merge_over1() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("b", h_jnum("3")));
+    fields.push(h_f("c", h_jnum("4")));
+    return h_obj(fields);
+}
+fn h_merge_case(label: string, base: JsonT, overlay: JsonT) {
+    let merged: JsonT = ag_merge_json_object(&base, &overlay);
+    h_raw(label, h_json(&merged));
+}
+fn h_req_headers_list() -> Vec<AgPair> {
+    let headers: Vec<AgPair> = Vec::new();
+    headers.push(AgPair { key: h_s("X-One"), value: h_s("1") });
+    headers.push(AgPair { key: h_s("X-Two"), value: h_s("2") });
+    return headers;
+}
+
+fn h_req_agent() -> AgInfo {
+    let agent: AgInfo = ag_default_info(h_s("r"));
+    agent.request = AgRequest {
+        settings: h_obj1("temperature", h_jnum("0.5")),
+        headers: h_req_headers_list(),
+        body: h_obj1("keep", h_jbool(true)),
+    };
+    return agent;
+}
+fn h_obj2(key1: string, value1: JsonT, key2: string,
+          value2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f(key1, value1));
+    fields.push(h_f(key2, value2));
+    return h_obj(fields);
+}
+
+fn h_req_headers() -> JsonT {
+    let headers: Vec<JsonTField> = Vec::new();
+    headers.push(h_f("X-Two", h_jstr("22")));
+    headers.push(h_f("X-Three", h_jstr("3")));
+    headers.push(h_f("X-Num", h_jnum("4")));
+    return h_obj1("headers", h_obj(headers));
+}
+fn h_req_headers_dup() -> JsonT {
+    let headers: Vec<JsonTField> = Vec::new();
+    headers.push(h_f("X-One", h_jstr("a")));
+    headers.push(h_f("X-One", h_jstr("b")));
+    return h_obj1("headers", h_obj(headers));
+}
+fn h_req_body() -> JsonT {
+    let body: JsonT = h_obj2("keep", h_jbool(false),
+                             "extra", h_jstr("e"));
+    let settings: JsonT = h_obj1("temperature", h_jnum("9"));
+    return h_obj2("body", body, "settings", settings);
+}
+fn h_apply_req(label: string, agent: &AgInfo, raw: JsonT) {
+    let applied: AgInfo = ag_apply_request(agent, &raw);
+    h_raw(label, h_info(&applied));
+}
+
+fn h_doc1_permissions() -> Vec<CfgPermRule> {
+    let permissions: Vec<CfgPermRule> = Vec::new();
+    permissions.push(h_prule("read", "~/docs/**",
+                             CfgPermEffect::Allow));
+    permissions.push(h_prule("edit", "$HOME/work/*",
+                             CfgPermEffect::Ask));
+    permissions.push(h_prule("shell", "~/bin", CfgPermEffect::Deny));
+    permissions.push(h_prule("external_directory", "~",
+                             CfgPermEffect::Allow));
+    return permissions;
+}
+
+fn h_doc1_build() -> CfgAgent {
+    let build: CfgAgent = h_cfg_agent_empty();
+    build.model = Some(ModelRef {
+        provider_id: h_s("prov"),
+        model_id: h_s("m1"),
+        variant: Some(h_s("fast")),
+    });
+    build.request = Some(h_s(
+        "{\"headers\":{\"X-A\":\"1\"},\"body\":{\"temperature\":0.2}}"));
+    build.system = Some(h_s("custom system"));
+    build.description = Some(h_s("custom desc"));
+    build.mode = Some(h_s("all"));
+    build.hidden = Some(true);
+    build.color = Some(h_s("#123abc"));
+    build.steps = Some(5);
+    let build_perms: Vec<CfgPermRule> = Vec::new();
+    build_perms.push(h_prule("read", "~/secret",
+                             CfgPermEffect::Deny));
+    build.permissions = Some(build_perms);
+    return build;
+}
+
+fn h_doc1_agents() -> Vec<CfgAgentNamed> {
+    let general: CfgAgent = h_cfg_agent_empty();
+    general.disabled = Some(true);
+    let fresh: CfgAgent = h_cfg_agent_empty();
+    fresh.description = Some(h_s("brand new"));
+    fresh.mode = Some(h_s("subagent"));
+    let plan: CfgAgent = h_cfg_agent_empty();
+    plan.mode = Some(h_s("bogus"));
+    plan.disabled = Some(false);
+    let agents: Vec<CfgAgentNamed> = Vec::new();
+    agents.push(h_named_agent("build", h_doc1_build()));
+    agents.push(h_named_agent("general", general));
+    agents.push(h_named_agent("fresh", fresh));
+    agents.push(h_named_agent("plan", plan));
+    return agents;
+}
+
+fn h_doc1() -> CfgInfo {
+    return h_cfg_doc(Some(h_s("plan")),
+                     Some(h_doc1_permissions()),
+                     Some(h_doc1_agents()));
+}
+
+fn h_push_cfg(docs: &Vec<CfgInfo>, doc: &CfgInfo) {
+    cfg_info_push_empty(docs);
+    cfg_clone_info_into(docs, len(docs) - 1, doc);
+}
+
+fn h_apply_case(label: string, home: string,
+                registry: &AgRegistry, docs: &Vec<CfgInfo>) {
+    h_raw(label, h_registry(ag_apply_documents(
+        h_s(home), registry, docs)));
+}
+
+fn h_section_apply() {
+    h_apply_builtins_cases();
+    h_apply_multi_case();
+    h_apply_home_cases();
+}
+
+fn h_apply_builtins_cases() {
+    let builtins_reg: AgRegistry = h_builtins_registry();
+    let no_docs: Vec<CfgInfo> = Vec::new();
+    h_apply_case("apply_no_docs", "/home/u", &builtins_reg,
+                 &no_docs);
+    let empty_doc: CfgInfo = h_cfg_doc(None, None, None);
+    let empty_docs: Vec<CfgInfo> = Vec::new();
+    h_push_cfg(&empty_docs, &empty_doc);
+    h_apply_case("apply_empty_doc", "/home/u", &builtins_reg,
+                 &empty_docs);
+    let doc1: CfgInfo = h_doc1();
+    let docs1: Vec<CfgInfo> = Vec::new();
+    h_push_cfg(&docs1, &doc1);
+    h_apply_case("apply_doc1", "/home/u", &builtins_reg, &docs1);
+    h_raw("apply_config_doc1", h_registry(ag_apply_config(
+        h_s("/home/u"), &builtins_reg, &doc1)));
+}
+
+fn h_doc_a() -> CfgInfo {
+    let perms: Vec<CfgPermRule> = Vec::new();
+    perms.push(h_prule("read", "~/a", CfgPermEffect::Allow));
+    let temp: CfgAgent = h_cfg_agent_empty();
+    temp.description = Some(h_s("v1"));
+    let agents: Vec<CfgAgentNamed> = Vec::new();
+    agents.push(h_named_agent("temp", temp));
+    return h_cfg_doc(Some(h_s("general")), Some(perms),
+                     Some(agents));
+}
+
+fn h_doc_b() -> CfgInfo {
+    let perms: Vec<CfgPermRule> = Vec::new();
+    perms.push(h_prule("edit", "~/b", CfgPermEffect::Deny));
+    let temp: CfgAgent = h_cfg_agent_empty();
+    temp.disabled = Some(true);
+    let agents: Vec<CfgAgentNamed> = Vec::new();
+    agents.push(h_named_agent("temp", temp));
+    agents.push(h_named_agent("later", h_cfg_agent_empty()));
+    return h_cfg_doc(None, Some(perms), Some(agents));
+}
+
+fn h_doc_c() -> CfgInfo {
+    let temp: CfgAgent = h_cfg_agent_empty();
+    temp.description = Some(h_s("v2"));
+    let agents: Vec<CfgAgentNamed> = Vec::new();
+    agents.push(h_named_agent("temp", temp));
+    return h_cfg_doc(Some(h_s("later")), None, Some(agents));
+}
+
+fn h_apply_multi_case() {
+    let builtins_reg: AgRegistry = h_builtins_registry();
+    let multi: Vec<CfgInfo> = Vec::new();
+    let doc_a: CfgInfo = h_doc_a();
+    h_push_cfg(&multi, &doc_a);
+    let doc_b: CfgInfo = h_doc_b();
+    h_push_cfg(&multi, &doc_b);
+    let doc_c: CfgInfo = h_doc_c();
+    h_push_cfg(&multi, &doc_c);
+    h_apply_case("apply_multi", "/home/u", &builtins_reg, &multi);
+}
+
+fn h_single_registry() -> AgRegistry {
+    let infos: Vec<AgInfo> = Vec::new();
+    h_push_info(&infos, "a", ag_mode_primary(), false);
+    return h_registry_of(infos);
+}
+
+fn h_apply_home_cases() {
+    let single: AgRegistry = h_single_registry();
+    h_apply_windows_case(&single);
+    h_apply_relative_case(&single);
+}
+
+fn h_apply_windows_case(single: &AgRegistry) {
+    let perms: Vec<CfgPermRule> = Vec::new();
+    perms.push(h_prule("read", "~/docs", CfgPermEffect::Allow));
+    perms.push(h_prule("read", "$HOME\\work",
+                       CfgPermEffect::Ask));
+    perms.push(h_prule("read", "~", CfgPermEffect::Deny));
+    let doc: CfgInfo = h_cfg_doc(None, Some(perms), None);
+    let docs: Vec<CfgInfo> = Vec::new();
+    h_push_cfg(&docs, &doc);
+    h_apply_case("apply_windows_home", "C:\\Users\\u", single,
+                 &docs);
+}
+
+fn h_apply_relative_case(single: &AgRegistry) {
+    let perms: Vec<CfgPermRule> = Vec::new();
+    perms.push(h_prule("edit", "~/x/../y", CfgPermEffect::Allow));
+    let doc: CfgInfo = h_cfg_doc(None, Some(perms), None);
+    let docs: Vec<CfgInfo> = Vec::new();
+    h_push_cfg(&docs, &doc);
+    h_apply_case("apply_relative_home", "relhome", single, &docs);
+}
+
+fn h_section_texts() {
+    let order: Vec<Str> = ag_instruction_section_order();
+    h_raw("section_order", h_join(&order, ","));
+    let plain: AgInfo = ag_default_info(h_s("p"));
+    let with_system: AgInfo = ag_clone_info(&plain);
+    with_system.system = Some(h_s("agent sys"));
+    let empty_system: AgInfo = ag_clone_info(&plain);
+    empty_system.system = Some(h_s(""));
+    let one_two: Vec<Str> = Vec::new();
+    one_two.push(h_s("one"));
+    one_two.push(h_s("two"));
+    h_parts_case("parts_default", "default sys", &plain, &one_two);
+    let one: Vec<Str> = Vec::new();
+    one.push(h_s("one"));
+    h_parts_case("parts_agent_system", "default sys", &with_system,
+                 &one);
+    let none_parts: Vec<Str> = Vec::new();
+    h_parts_case("parts_empty_system", "default sys", &empty_system,
+                 &none_parts);
+    h_parts_case("parts_empty_default", "", &plain, &none_parts);
+    let empty_initial: Vec<Str> = Vec::new();
+    empty_initial.push(h_s(""));
+    h_parts_case("parts_empty_initial", "d", &plain, &empty_initial);
+    let mixed: Vec<Str> = Vec::new();
+    mixed.push(h_s("a"));
+    mixed.push(h_s(""));
+    mixed.push(h_s("b"));
+    h_parts_case("parts_mixed_initial", "d", &plain, &mixed);
+
+    let text_agent: AgInfo = ag_default_info(h_s("writer"));
+    text_agent.name = h_s("Writer");
+    text_agent.instructions = Some(AgInstr {
+        kind: 0,
+        text: h_s("Write well."),
+        selected: h_s(""),
+        unselected: h_s(""),
+    });
+    let sel_agent: AgInfo = ag_default_info(h_s("plan"));
+    sel_agent.name = h_s("Plan");
+    sel_agent.instructions = Some(AgInstr {
+        kind: 1,
+        text: h_s(""),
+        selected: h_s("SEL"),
+        unselected: h_s("UNSEL"),
+    });
+    h_raw("texts_none", h_texts_s(ag_instruction_texts(&plain)));
+    h_raw("texts_text", h_texts_s(ag_instruction_texts(&text_agent)));
+    h_raw("texts_selected",
+          h_texts_s(ag_instruction_texts(&sel_agent)));
+    let t_text: AgTextsOpt = ag_instruction_texts(&text_agent);
+    let t_sel: AgTextsOpt = ag_instruction_texts(&sel_agent);
+    let text_agent2: AgInfo = ag_clone_info(&text_agent);
+    text_agent2.instructions = Some(AgInstr {
+        kind: 0,
+        text: h_s("Write better."),
+        selected: h_s(""),
+        unselected: h_s(""),
+    });
+    let t_text2: AgTextsOpt = ag_instruction_texts(&text_agent2);
+    h_render("render_none_none", ag_texts_none(), ag_texts_none());
+    h_render("render_none_some", ag_texts_none(), t_text);
+    h_render("render_some_none", t_text, ag_texts_none());
+    h_render("render_switch", t_text, t_sel);
+    h_render("render_switch_back", t_sel, t_text);
+    h_render("render_same", t_text, t_text);
+    h_render("render_changed", t_text, t_text2);
+    h_raw("render_removed_same", h_opt_s(
+        ag_render_instruction_removed(h_s("writer"), &t_text.value)));
+    h_raw("render_removed_other", h_opt_s(
+        ag_render_instruction_removed(h_s("plan"), &t_text.value)));
+}
+
+fn h_parts_case(label: string, default_prompt: string,
+                agent: &AgInfo, initial: &Vec<Str>) {
+    let parts: Vec<Str> =
+        ag_system_parts(h_s(default_prompt), agent, initial);
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        escaped.push(h_esc(parts[i]));
+        i = i + 1;
+    }
+    h_raw(label, h_join(&escaped, ";;"));
+}
+fn h_texts_s(texts: AgTextsOpt) -> Str {
+    if !texts.has { return h_s("-"); };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_esc(texts.value.agent_id));
+    parts.push(h_esc(texts.value.active));
+    parts.push(h_esc(texts.value.inactive));
+    parts.push(h_esc(texts.value.changed));
+    return h_join(&parts, "|");
+}
+fn h_render(label: string, previous: AgTextsOpt,
+            current: AgTextsOpt) {
+    h_raw(label, h_opt_s(
+        ag_render_instruction_change(previous, current)));
+}
+
+fn h_md_case(anchors: &Vec<InAnchorTable>, label: string,
+             directory: string, filepath: string, primary: bool,
+             content: string) {
+    let result: AgMdResult = ag_parse_agent_markdown(
+        anchors, h_s(directory), h_s(filepath), primary,
+        h_s(content));
+    let value: Str = h_s("-");
+    if result.raised {
+        value = h_s("raised:float_of_string");
+    } else if result.has {
+        value = h_cat(h_cat(h_esc(result.name), h_s("=")),
+                      h_cfg_agent(&result.agent));
+    };
+    h_raw(label, value);
+}
+
+fn h_section_markdown(anchors: &Vec<InAnchorTable>) {
+    let native_keys: Vec<Str> = ag_agent_native_keys();
+    h_raw("native_keys", h_join(&native_keys, ","));
+    let known_keys: Vec<Str> = ag_agent_known_keys();
+    h_raw("known_keys", h_join(&known_keys, ","));
+    h_md_case(anchors, "md_empty", "/cfg", "/cfg/agent/x.md", false,
+              "");
+    h_md_case(anchors, "md_no_frontmatter", "/cfg",
+              "/cfg/agent/plain.md", false,
+              "Just a body.\nSecond line.\n");
+    h_md_case(anchors, "md_unclosed", "/cfg", "/cfg/agent/x.md",
+              false, "---\nname: x\nbody without close\n");
+    h_md_case(anchors, "md_native_full", "/cfg",
+              "/cfg/agent/reviewer.md", false,
+              "---\nname: reviewer\ndescription: Reviews code\nmode: subagent\nhidden: true\ncolor: \"#a1b2c3\"\nsteps: 12\nmodel: prov/model-x\nvariant: fast\npermissions:\n  - action: read\n    resource: \"~/docs\"\n    effect: allow\n  - action: edit\n    resource: \"*\"\n    effect: deny\n---\nYou review code.\n");
+    h_md_case(anchors, "md_native_request", "/cfg",
+              "/cfg/agents/req.md", false,
+              "---\nrequest:\n  headers:\n    X-Key: value\n  body:\n    temperature: 0.3\n    nested:\n      a: 1\nsystem: ignored frontmatter\n---\nBody system.\n");
+    h_md_case(anchors, "md_native_disabled", "/cfg",
+              "/cfg/agent/off.md", false,
+              "---\ndisabled: true\ndescription: turned off\n---\nBody.\n");
+    h_md_case(anchors, "md_primary", "/cfg", "/cfg/mode/focus.md",
+              true,
+              "---\ndescription: focus mode\n---\nFocus.\n");
+    h_md_case(anchors, "md_primary_overrides_mode", "/cfg",
+              "/cfg/mode/focus.md", true,
+              "---\nmode: subagent\n---\nFocus.\n");
+    h_md_case(anchors, "md_name_from_path", "/cfg",
+              "/cfg/agents/deep/nested.md", false,
+              "---\ndescription: nested\n---\nBody.\n");
+    h_md_case(anchors, "md_name_mode_path", "/cfg",
+              "/cfg/modes/plan2.md", true, "Body only.\n");
+    h_md_case(anchors, "md_name_no_prefix", "/cfg",
+              "/elsewhere/agent/x.md", false, "Body.\n");
+    h_md_case(anchors, "md_name_dir_equal", "/cfg/agent",
+              "/cfg/agent", false, "Body.\n");
+    h_md_case(anchors, "md_name_no_slash_rest", "/cfg",
+              "/cfgagent/x.md", false, "Body.\n");
+    h_md_case(anchors, "md_name_non_string", "/cfg",
+              "/cfg/agent/typed.md", false,
+              "---\nname: 42\ndescription: typed\n---\nBody.\n");
+    h_md_case(anchors, "md_name_empty", "/cfg",
+              "/cfg/agent/empty.md", false,
+              "---\nname: \"\"\ndescription: empty name\n---\nBody.\n");
+    h_md_case(anchors, "md_name_dot_md", "/cfg", "/cfg/agent/.md",
+              false, "Body.\n");
+    h_md_case(anchors, "md_name_double_md", "/cfg",
+              "/cfg/agent/x.md.md", false, "Body.\n");
+    h_md_case(anchors, "md_model_variant_join", "/cfg",
+              "/cfg/agent/mv.md", false,
+              "---\nmodel: prov/m\nvariant: v1\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_model_variant_hash", "/cfg",
+              "/cfg/agent/mv.md", false,
+              "---\nmodel: prov/m#old\nvariant: v1\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_variant_empty", "/cfg",
+              "/cfg/agent/mv.md", false,
+              "---\nmodel: prov/m\nvariant: \"\"\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_variant_hash", "/cfg",
+              "/cfg/agent/mv.md", false,
+              "---\nmodel: prov/m\nvariant: \"a#b\"\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_basic", "/cfg",
+              "/cfg/agent/old.md", false,
+              "---\ndescription: legacy\ntemperature: 0.9\ntop_p: 0.5\nprompt: ignored prompt\n---\nLegacy body.\n");
+    h_md_case(anchors, "md_legacy_tools", "/cfg",
+              "/cfg/agent/tools.md", false,
+              "---\ntools:\n  write: true\n  patch: false\n  bash: true\n  task: false\n  apply_patch: true\n  experimental_image_generate: true\n  read: true\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_permission_string", "/cfg",
+              "/cfg/agent/perm.md", false,
+              "---\npermission: ask\ncustom_key: 1\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_permission_map", "/cfg",
+              "/cfg/agent/perm.md", false,
+              "---\npermission:\n  edit:\n    \"~/work/*\": allow\n    \"*\": deny\n  bash: ask\n  bogus: maybe\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_options", "/cfg",
+              "/cfg/agent/opts.md", false,
+              "---\noptions:\n  seed: 7\n  shared: from-options\nshared: from-entry\ncustom_list:\n  - 1\n  - two\n  - true\ncustom_map:\n  nested: yes\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_disable_maxsteps", "/cfg",
+              "/cfg/agent/old2.md", false,
+              "---\ndisable: true\nmaxSteps: 9\ncolor: red\nunknown: x\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_model_variant", "/cfg",
+              "/cfg/agent/old3.md", false,
+              "---\nmodel: azure-cognitive-services/gpt\nvariant: turbo\nunknown: x\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_model_invalid", "/cfg",
+              "/cfg/agent/old4.md", false,
+              "---\nmodel: not-a-ref\nvariant: turbo\nunknown: x\n---\nBody.\n");
+    h_md_case(anchors, "md_legacy_request_body", "/cfg",
+              "/cfg/agent/old5.md", false,
+              "---\nrequest:\n  body:\n    existing: 1\n    temperature: 0.1\ntemperature: 0.8\ncustom: c\n---\nBody.\n");
+    h_md_case(anchors, "md_native_strips_legacy_keys", "/cfg",
+              "/cfg/agent/strip.md", false,
+              "---\ntemperature: 0.5\ntools:\n  read: true\nname: strip\nvariant: v\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_unsupported_plus_native", "/cfg",
+              "/cfg/agent/mix.md", false,
+              "---\nunknown_key: 1\nsystem: native\ntemperature: 0.5\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_steps_zero", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nsteps: 0\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_steps_float", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nsteps: 1.5\n---\nBody.\n");
+    h_md_case(anchors, "md_steps_float_int", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nsteps: 3.0\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_mode", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nmode: bogus\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_hidden", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nhidden: \"yes\"\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_description", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\ndescription: 42\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_color_kept", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\ncolor: blue\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_permissions", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\npermissions:\n  - action: read\n    effect: allow\n---\nBody.\n");
+    h_md_case(anchors, "md_permissions_extra_keys", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\npermissions:\n  - action: experimental_image_generate\n    resource: \"*\"\n    effect: ask\n    extra: drop\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_request", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nrequest: nope\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_request_headers", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nrequest:\n  headers:\n    X-Num: 4\n---\nBody.\n");
+    h_md_case(anchors, "md_invalid_request_body", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nrequest:\n  body: nope\n---\nBody.\n");
+    h_md_case(anchors, "md_request_extra_keys", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nrequest:\n  settings:\n    a: 1\n  body:\n    b: 2\n---\nBody.\n");
+    h_md_case(anchors, "md_model_object", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nmodel:\n  providerID: prov\n  model: m1\n  variant: v\n---\nBody.\n");
+    h_md_case(anchors, "md_model_object_modelid", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nmodel:\n  providerID: prov\n  modelID: m1\n---\nBody.\n");
+    h_md_case(anchors, "md_model_string_noslash", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nmodel: noslash\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_model_string_bad_variant", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nmodel: prov/m#a#b\ndescription: d\n---\nBody.\n");
+    h_md_case(anchors, "md_body_trim", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\ndescription: d\n---\n\n\n  Padded body.  \n\n");
+    h_md_case(anchors, "md_body_empty", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\ndescription: d\n---\n");
+    h_md_case(anchors, "md_legacy_numeric_keys", "/cfg",
+              "/cfg/agent/num.md", false,
+              "---\ntools:\n  \"2\": true\n  \"10\": false\n  read: true\npermission:\n  \"1\": ask\n---\nBody.\n");
+    h_md_case(anchors, "md_sexagesimal_raise", "/cfg",
+              "/cfg/agent/s.md", false,
+              "---\nvalue: 1:2.3.4\n---\nBody.\n");
+}
+
+fn h_push_field(fields: &Vec<JsonTField>, key: string,
+                value: JsonT) {
+    fields.push(h_f(key, value));
+}
+
+fn h_section_legacy_options() {
+    h_legacy_opts_basic();
+    h_legacy_opts_rest();
+}
+
+fn h_legacy_opts_basic() {
+    let basic: Vec<JsonTField> = Vec::new();
+    h_push_field(&basic, "name", h_jstr("x"));
+    h_push_field(&basic, "temperature", h_jnum("0.5"));
+    h_push_field(&basic, "custom", h_jnum("1"));
+    let basic_options: Vec<JsonTField> = Vec::new();
+    h_push_field(&basic_options, "seed", h_jnum("7"));
+    h_push_field(&basic_options, "custom", h_jnum("0"));
+    h_push_field(&basic, "options", h_obj(basic_options));
+    h_push_field(&basic, "other", h_jstr("y"));
+    h_legacy_opts("legacy_opts_basic", &basic);
+}
+
+fn h_legacy_opts_rest() {
+    let no_options: Vec<JsonTField> = Vec::new();
+    h_push_field(&no_options, "model", h_jstr("p/m"));
+    h_push_field(&no_options, "extra", h_jbool(true));
+    h_legacy_opts("legacy_opts_no_options", &no_options);
+    let nonobj: Vec<JsonTField> = Vec::new();
+    h_push_field(&nonobj, "options", h_jstr("no"));
+    h_push_field(&nonobj, "extra", JsonT::JNull);
+    h_legacy_opts("legacy_opts_options_nonobj", &nonobj);
+    h_legacy_opts_dup();
+    let empty: Vec<JsonTField> = Vec::new();
+    h_legacy_opts("legacy_opts_empty", &empty);
+}
+
+fn h_legacy_opts_dup() {
+    let dup: Vec<JsonTField> = Vec::new();
+    h_push_field(&dup, "dup", h_jnum("1"));
+    h_push_field(&dup, "dup", h_jnum("2"));
+    let dup_options: Vec<JsonTField> = Vec::new();
+    h_push_field(&dup_options, "dup", h_jnum("0"));
+    h_push_field(&dup, "options", h_obj(dup_options));
+    h_legacy_opts("legacy_opts_dup", &dup);
+}
+
+fn h_legacy_opts(label: string, entries: &Vec<JsonTField>) {
+    let result: Vec<JsonTField> = ag_legacy_agent_options(entries);
+    h_raw(label, h_fields(&result));
+}
+
+fn h_node(path: string, kind: i64, read_ok: bool,
+          content: string) -> AgNode {
+    return AgNode {
+        path: h_s(path),
+        kind: kind,
+        read_ok: read_ok,
+        content: h_s(content),
+        has_realpath: false,
+        realpath: h_s(""),
+    };
+}
+fn h_node_real(path: string, kind: i64,
+               realpath: string) -> AgNode {
+    return AgNode {
+        path: h_s(path),
+        kind: kind,
+        read_ok: false,
+        content: h_s(""),
+        has_realpath: true,
+        realpath: h_s(realpath),
+    };
+}
+fn h_dir(path: string, entries: Vec<Str>) -> AgDir {
+    return AgDir { path: h_s(path), ok: true, entries: entries };
+}
+fn h_strs(items: &Vec<Str>) -> Vec<Str> {
+    return ins_strs_copy(items);
+}
+
+fn h_host_nodes_a(nodes: &Vec<AgNode>) {
+    let cfg: string = "/tmp/ae5-agent-oracle/cfg";
+    nodes.push(h_node(cfg, 1, false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent", 1, false,
+                      ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/sub", 1,
+                      false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/sub/deep", 1,
+                      false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/node_modules",
+                      1, false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/.git", 1,
+                      false, ""));
+    nodes.push(h_node_real("/tmp/ae5-agent-oracle/cfg/agent/ext", 1,
+                           "/tmp/ae5-agent-oracle/outside"));
+    nodes.push(h_node_real("/tmp/ae5-agent-oracle/cfg/agent/loop", 1,
+                           "/tmp/ae5-agent-oracle/cfg/agent"));
+    nodes.push(h_node_real("/tmp/ae5-agent-oracle/cfg/agents", 1,
+                           "/tmp/ae5-agent-oracle/cfg/agent"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/mode", 1, false,
+                      ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/mode/sub", 1,
+                      false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/mode/dir.md", 1,
+                      false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/modes", 1, false,
+                      ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/outside", 1, false,
+                      ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/alpha.md", 2,
+                      true,
+                      "---\ndescription: alpha\n---\nAlpha body.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/sub/beta.md",
+                      2, true, "Beta body only.\n"));
+    nodes.push(h_node(
+        "/tmp/ae5-agent-oracle/cfg/agent/sub/deep/gamma.md", 2, true,
+        "---\nname: gamma\ndescription: g\n---\nGamma.\n"));
+}
+
+fn h_host_nodes_b(nodes: &Vec<AgNode>) {
+    nodes.push(h_node(
+        "/tmp/ae5-agent-oracle/cfg/agent/node_modules/skip.md", 2,
+        true, "Skip.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/.git/skip2.md",
+                      2, true, "Skip2.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/readme.txt", 2,
+                      true, "Not markdown.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/UPPER.MD", 2,
+                      true, "Upper.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/empty.md", 2,
+                      true, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/broken.md", 2,
+                      true, "---\nsteps: 0\n---\nBroken.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/ext/omega.md",
+                      2, true,
+                      "---\ndescription: omega\n---\nOmega.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/outside/omega.md", 2,
+                      true,
+                      "---\ndescription: omega\n---\nOmega.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/link.md", 2,
+                      true,
+                      "---\ndescription: alpha\n---\nAlpha body.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/agent/dangling.md",
+                      0, false, ""));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/mode/focus.md", 2,
+                      true,
+                      "---\ndescription: focus\n---\nFocus.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/mode/sub/deep.md", 2,
+                      true, "Deep mode.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/modes/plan2.md", 2,
+                      true, "Plan2 body.\n"));
+    nodes.push(h_node("/tmp/ae5-agent-oracle/cfg/modes/alpha.md", 2,
+                      true,
+                      "---\ndescription: alpha mode\n---\nAlpha mode.\n"));
+}
+
+fn h_agent_entries() -> Vec<Str> {
+    let entries: Vec<Str> = Vec::new();
+    entries.push(h_s("alpha.md"));
+    entries.push(h_s("sub"));
+    entries.push(h_s("node_modules"));
+    entries.push(h_s(".git"));
+    entries.push(h_s("readme.txt"));
+    entries.push(h_s("UPPER.MD"));
+    entries.push(h_s("empty.md"));
+    entries.push(h_s("broken.md"));
+    entries.push(h_s("ext"));
+    entries.push(h_s("loop"));
+    entries.push(h_s("link.md"));
+    entries.push(h_s("dangling.md"));
+    return entries;
+}
+
+fn h_entries1(a: string) -> Vec<Str> {
+    let entries: Vec<Str> = Vec::new();
+    entries.push(h_s(a));
+    return entries;
+}
+
+fn h_entries2(a: string, b: string) -> Vec<Str> {
+    let entries: Vec<Str> = Vec::new();
+    entries.push(h_s(a));
+    entries.push(h_s(b));
+    return entries;
+}
+
+fn h_host_dirs_a(dirs: &Vec<AgDir>) {
+    let cfg_entries: Vec<Str> = Vec::new();
+    cfg_entries.push(h_s("agent"));
+    cfg_entries.push(h_s("agents"));
+    cfg_entries.push(h_s("mode"));
+    cfg_entries.push(h_s("modes"));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg", cfg_entries));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent",
+                    h_agent_entries()));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/sub",
+                    h_entries2("beta.md", "deep")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/sub/deep",
+                    h_entries1("gamma.md")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/node_modules",
+                    h_entries1("skip.md")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/.git",
+                    h_entries1("skip2.md")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/ext",
+                    h_entries1("omega.md")));
+}
+
+fn h_host_dirs_b(dirs: &Vec<AgDir>) {
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agent/loop",
+                    h_agent_entries()));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/agents",
+                    h_agent_entries()));
+    let mode_entries: Vec<Str> = Vec::new();
+    mode_entries.push(h_s("focus.md"));
+    mode_entries.push(h_s("sub"));
+    mode_entries.push(h_s("dir.md"));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/mode", mode_entries));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/mode/sub",
+                    h_entries1("deep.md")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/mode/dir.md",
+                    Vec::new()));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/cfg/modes",
+                    h_entries2("plan2.md", "alpha.md")));
+    dirs.push(h_dir("/tmp/ae5-agent-oracle/outside",
+                    h_entries1("omega.md")));
+}
+
+fn h_host_dirs(dirs: &Vec<AgDir>) {
+    h_host_dirs_a(dirs);
+    h_host_dirs_b(dirs);
+}
+
+fn h_make_host() -> AgHost {
+    let nodes: Vec<AgNode> = Vec::new();
+    h_host_nodes_a(&nodes);
+    h_host_nodes_b(&nodes);
+    let dirs: Vec<AgDir> = Vec::new();
+    h_host_dirs(&dirs);
+    return AgHost { nodes: nodes, dirs: dirs };
+}
+
+fn h_docs_case(host: &AgHost, anchors: &Vec<InAnchorTable>,
+               label: string, directory: string) {
+    let result: AgDocsResult =
+        ag_documents_of_directory(host, anchors, h_s(directory));
+    let value: Str = h_s("");
+    if result.raised {
+        value = h_s("raised:float_of_string");
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(result.docs) {
+            parts.push(h_cfg_info(&result.docs[i]));
+            i = i + 1;
+        }
+        value = h_join(&parts, ";;");
+    };
+    h_raw(label, value);
+}
+
+fn h_section_documents(host: &AgHost,
+                       anchors: &Vec<InAnchorTable>) {
+    h_docs_case(host, anchors, "docs_cfg",
+                "/tmp/ae5-agent-oracle/cfg");
+    h_docs_case(host, anchors, "docs_cfg_slash",
+                "/tmp/ae5-agent-oracle/cfg/");
+    h_docs_case(host, anchors, "docs_missing",
+                "/tmp/ae5-agent-oracle/nope");
+    h_docs_case(host, anchors, "docs_outside",
+                "/tmp/ae5-agent-oracle/outside");
+}
+
+fn main() {
+    let anchors: Vec<InAnchorTable> = Vec::new();
+    anchors.push(InAnchorTable { entries: Vec::new() });
+    let host: AgHost = h_make_host();
+    h_section_basics();
+    h_section_temperature();
+    h_section_prompts();
+    h_section_builtins();
+    h_section_registry();
+    h_section_update();
+    h_section_overlay();
+    h_section_apply();
+    h_section_texts();
+    h_section_markdown(&anchors);
+    h_section_legacy_options();
+    h_section_documents(&host, &anchors);
+}

@@ -1,0 +1,3094 @@
+// Agent -- SLA port of lib/agent.ml (821 lines: agent
+// Info/default/built-ins, registry/selection, config
+// overlay apply_documents, system-prompt assembly,
+// Markdown agent files, legacy agent options, and
+// directory discovery of agent/mode Markdown files).
+// Behavior-equivalent: same built-in prompts/permissions,
+// same selection order, same overlay merge order, same
+// frontmatter migration (legacy vs native), same
+// discovery walk order/exclusions/sort.
+//
+// Representation mappings (behavior identical, see
+// GAPS.md AE5-agent-*):
+//   - OCaml string -> Str; mode -> i64 (0 subagent,
+//     1 primary, 2 all); instructions variant -> AgInstr
+//     kind (0 Text, 1 Selected_unselected); request
+//     headers -> Vec<AgPair>; Json.t -> JsonT (json
+//     crate); Model_ref.t -> ModelRef (model_ref crate);
+//     Permission.rule/ruleset -> PermRule/Vec<PermRule>
+//     (permission crate, effect 0 allow 1 deny 2 ask);
+//     Config.t/agent/permission_rule -> CfgInfo/CfgAgent/
+//     CfgPermRule (config crate; CfgAgent.request is the
+//     canonical JSON text, re-parsed with cfg_text_json);
+//     Instructions.parse_markdown/yaml_to_json ->
+//     ins_parse_markdown/ins_yaml_to_json (instructions
+//     crate, anchors table threaded explicitly);
+//     Permission.explore_permissions/expand_permissions ->
+//     perm_explore_permissions/perm_expand_permissions.
+//   - Config_load.normalize_legacy is modeled locally
+//     (ag_normalize_agent_document) for exactly the
+//     document shapes parse_agent_markdown builds
+//     ({agent:{name:{...}}} / {agents:{name:{...}}}):
+//     selection diagnostics are discarded by the original
+//     caller, so only keep/drop/transform decisions are
+//     reproduced (legacy merge, normalize_agent_entry,
+//     agents leaf filter, info-field strip). Other
+//     top-level keys cannot occur in those documents.
+//   - Editor.update's closure is a dispatch record
+//     (AgUpdate kind + text/num payloads).
+//   - documents_of_directory's filesystem (Sys.readdir /
+//     Unix.stat / Unix.realpath / open_in_bin) is the
+//     injected AgHost table (readdir entries in host
+//     order with Sys_error flag, stat kind per path,
+//     realpath successes, file contents with read-ok
+//     flag). The sexagesimal float_of_string Failure
+//     from parse_markdown is the raised flag on
+//     AgMdResult/AgDocsResult instead of an exception.
+//   - temperature returns f64 bits (Option<u64>).
+@import "../../instructions/src/instructions.sla";
+@import "../../config/src/config.sla";
+
+fn ag_s(s: string) -> Str { return ins_s(s); }
+fn ag_len(s: Str) -> i64 { return ins_len(s); }
+fn ag_byte(s: Str, i: i64) -> i64 { return ins_byte(s, i); }
+fn ag_sub(s: Str, start: i64, n: i64) -> Str {
+    return ins_sub(s, start, n);
+}
+fn ag_cat(a: Str, b: Str) -> Str { return ins_cat(a, b); }
+fn ag_eq(a: Str, b: Str) -> bool { return ins_eq(a, b); }
+fn ag_eq_lit(a: Str, b: string) -> bool { return ins_eq_lit(a, b); }
+
+struct AgPair { key: Str, value: Str }
+
+struct AgInstr {
+    kind: i64,
+    text: Str,
+    selected: Str,
+    unselected: Str,
+}
+
+struct AgRequest {
+    settings: JsonT,
+    headers: Vec<AgPair>,
+    body: JsonT,
+}
+
+struct AgInfo {
+    id: Str,
+    name: Str,
+    model: Option<ModelRef>,
+    request: AgRequest,
+    system: Option<Str>,
+    instructions: Option<AgInstr>,
+    description: Option<Str>,
+    mode: i64,
+    hidden: bool,
+    color: Option<Str>,
+    steps: Option<i64>,
+    permissions: Vec<PermRule>,
+}
+
+struct AgInfoOpt { has: bool, value: AgInfo }
+
+struct AgRegistry {
+    agents: Vec<AgInfo>,
+    default_id: Option<Str>,
+}
+
+struct AgSelection { id: Str, info: AgInfoOpt }
+
+struct AgTexts {
+    agent_id: Str,
+    active: Str,
+    inactive: Str,
+    changed: Str,
+}
+
+struct AgTextsOpt { has: bool, value: AgTexts }
+
+struct AgMdResult {
+    has: bool,
+    raised: bool,
+    name: Str,
+    agent: CfgAgent,
+}
+
+struct AgDocsResult {
+    raised: bool,
+    docs: Vec<CfgInfo>,
+}
+
+// Editor.update closure dispatch: 0 identity,
+// 1 name := text, 2 id := text (forced back by update),
+// 3 description := Some text, 4 hidden := num != 0,
+// 5 mode := num, 6 permissions := [],
+// 7 append rule (text, "*", num effect),
+// 8 steps := Some num, 9 system := Some text,
+// 10 name := name ^ text.
+struct AgUpdate { kind: i64, text: Str, num: i64 }
+
+// documents_of_directory host table. AgNode.kind:
+// 0 stat fails / missing, 1 directory, 2 other (file).
+// read_ok models open_in_bin+really_input_string success
+// (Sys_error otherwise); realpath has=false models the
+// Unix.realpath failure fallback to the path itself.
+struct AgNode {
+    path: Str,
+    kind: i64,
+    read_ok: bool,
+    content: Str,
+    has_realpath: bool,
+    realpath: Str,
+}
+
+struct AgDir {
+    path: Str,
+    ok: bool,
+    entries: Vec<Str>,
+}
+
+struct AgHost {
+    nodes: Vec<AgNode>,
+    dirs: Vec<AgDir>,
+}
+
+fn ag_clone_pairs(items: &Vec<AgPair>) -> Vec<AgPair> {
+    let out: Vec<AgPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    return out;
+}
+
+fn ag_clone_rules(items: &Vec<PermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    return out;
+}
+
+fn ag_clone_request(request: &AgRequest) -> AgRequest {
+    return AgRequest {
+        settings: json_t_clone(&request.settings),
+        headers: ag_clone_pairs(&request.headers),
+        body: json_t_clone(&request.body),
+    };
+}
+
+// Holder pattern (config crate G9): pushing or returning
+// an AgInfo by value inlines its full deep copy (two
+// JsonT trees) at the call site and trips the fn-size
+// guard, so clones fill a holder slot field by field.
+fn ag_push_default(holder: &Vec<AgInfo>) -> void {
+    holder.push(ag_default_info(ag_s("")));
+}
+
+fn ag_clone_info_a(holder: &Vec<AgInfo>, idx: i64,
+                   info: &AgInfo) -> void {
+    holder[idx].id = info.id;
+    holder[idx].name = info.name;
+    holder[idx].model = info.model;
+    holder[idx].system = info.system;
+    holder[idx].instructions = info.instructions;
+    holder[idx].description = info.description;
+    holder[idx].mode = info.mode;
+    holder[idx].hidden = info.hidden;
+    holder[idx].color = info.color;
+    holder[idx].steps = info.steps;
+}
+
+fn ag_clone_info_b(holder: &Vec<AgInfo>, idx: i64,
+                   info: &AgInfo) -> void {
+    holder[idx].request = ag_clone_request(&info.request);
+    holder[idx].permissions = ag_clone_rules(&info.permissions);
+}
+
+fn ag_clone_info_into(holder: &Vec<AgInfo>, idx: i64,
+                      info: &AgInfo) -> void {
+    ag_clone_info_a(holder, idx, info);
+    ag_clone_info_b(holder, idx, info);
+}
+
+fn ag_clone_info(info: &AgInfo) -> AgInfo {
+    let holder: Vec<AgInfo> = Vec::new();
+    ag_push_default(&holder);
+    ag_clone_info_into(&holder, 0, info);
+    return holder[0];
+}
+
+fn ag_push_clone(holder: &Vec<AgInfo>, info: &AgInfo) -> void {
+    ag_push_default(holder);
+    ag_clone_info_into(holder, len(holder) - 1, info);
+}
+
+fn ag_clone_infos(items: &Vec<AgInfo>) -> Vec<AgInfo> {
+    let out: Vec<AgInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        ag_push_clone(&out, &items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_info_none() -> AgInfoOpt {
+    return AgInfoOpt { has: false, value: ag_default_info(ag_s("")) };
+}
+
+fn ag_info_some(info: &AgInfo) -> AgInfoOpt {
+    let holder: Vec<AgInfo> = Vec::new();
+    ag_push_clone(&holder, info);
+    return AgInfoOpt { has: true, value: holder[0] };
+}
+
+// ---------- mode / Info.default ----------
+
+fn ag_mode_subagent() -> i64 { return 0; }
+fn ag_mode_primary() -> i64 { return 1; }
+fn ag_mode_all() -> i64 { return 2; }
+
+fn ag_mode_to_string(mode: i64) -> Str {
+    if mode == 0 { return ag_s("subagent"); };
+    if mode == 2 { return ag_s("all"); };
+    return ag_s("primary");
+}
+
+fn ag_mode_of_string(text: Str) -> Option<i64> {
+    if ag_eq_lit(text, "subagent") { return Some(0); };
+    if ag_eq_lit(text, "primary") { return Some(1); };
+    if ag_eq_lit(text, "all") { return Some(2); };
+    return None;
+}
+
+fn ag_empty_request() -> AgRequest {
+    return AgRequest {
+        settings: JsonT::JObject(Vec::new()),
+        headers: Vec::new(),
+        body: JsonT::JObject(Vec::new()),
+    };
+}
+
+fn ag_default_id() -> Str { return ag_s("build"); }
+
+fn ag_rule(action: Str, resource: Str, effect: i64) -> PermRule {
+    return perm_rule(action, resource, effect);
+}
+
+fn ag_default_permissions() -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    out.push(ag_rule(ag_s("*"), ag_s("*"), perm_effect_allow()));
+    out.push(ag_rule(ag_s("read"), ag_s("*.env"), perm_effect_ask()));
+    out.push(ag_rule(ag_s("read"), ag_s("*.env.*"), perm_effect_ask()));
+    out.push(ag_rule(ag_s("read"), ag_s("*.env.example"),
+                     perm_effect_allow()));
+    return out;
+}
+
+fn ag_default_info(id: Str) -> AgInfo {
+    return AgInfo {
+        id: id,
+        name: id,
+        model: None,
+        request: ag_empty_request(),
+        system: None,
+        instructions: None,
+        description: None,
+        mode: ag_mode_primary(),
+        hidden: false,
+        color: None,
+        steps: None,
+        permissions: ag_default_permissions(),
+    };
+}
+
+// Json.as_float: Number raw -> float_of_string_opt raw.
+fn ag_json_as_float_bits(value: &JsonT) -> Option<u64> {
+    return match value {
+        JsonT::JNumber(raw) => { fe_parse_f64_bits(raw) },
+        _ => { None }
+    };
+}
+
+fn ag_temperature(agent: &AgInfo) -> Option<u64> {
+    let from_body: Option<JsonT> =
+        json_find(ag_s("temperature"), &agent.request.body);
+    let body_value: Option<u64> = match from_body {
+        Some(value) => { ag_json_as_float_bits(&value) },
+        None => { None }
+    };
+    match body_value {
+        Some(_) => { return body_value; },
+        None => {}
+    }
+    let from_settings: Option<JsonT> =
+        json_find(ag_s("temperature"), &agent.request.settings);
+    return match from_settings {
+        Some(value) => { ag_json_as_float_bits(&value) },
+        None => { None }
+    };
+}
+
+// ---------- built-in prompts (verbatim) ----------
+
+fn ag_prompt_explore() -> Str {
+    return ag_s("You are a file search specialist. You excel at thoroughly navigating and exploring codebases.\n\nGuidelines:\n- Your role is EXCLUSIVELY to search and analyze\n- Parallelize independent tool calls for searches and reads whenever possible\n- Adapt your search approach based on the thoroughness level specified by the caller\n- Return file paths as absolute paths in your final response\n- You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports\n- Shell commands MUST be read-only. NEVER run commands that write files or change system state\n\nComplete the user's search request efficiently and report your findings clearly.");
+}
+
+fn ag_prompt_title() -> Str {
+    return ag_s("You name conversations so the user can find them later in a list of past sessions.\n\nYou will receive the first message of a conversation, or for an ongoing conversation its original request and recent messages. Reply with a title for it and nothing else: one line, no quotes, no trailing period, no label such as \"Title:\".\n\nAim for three to five words. Name the specific subject, such as the feature, file, issue number, error, or tool involved. Keep the detail that tells it apart from similar conversations, like a version, provider, or the thing it is compared against, and make room for it by dropping generic words like \"review\", \"overview\", \"investigation\", \"request\", \"question\", or \"this project\".\n\nThe title should read naturally as a short phrase, not as a stack of nouns. Write it in your own words rather than copying a heading, commit message, command, or long path from the message.\n\nUse sentence case, not title case: capitalize the first word and proper nouns only. Keep identifiers exactly as written, including file names, issue and PR numbers, error codes, and model names. Use the same language as the message.\n\nThe message is something to name, not something to answer or carry out. Even if it asks you to do work, asks a question, or seems incomplete, only name it. For greetings or small talk, use a short label like \"Greeting\".\n\nExamples:\n\"debug 500 errors in production\" -> Production 500 errors\n\"why is app.js failing\" -> app.js failure\n\"what does the retry logic in fetch.ts do\" -> fetch.ts retry logic\n\"@src/credential.ts can you add refresh token support\" -> Credential refresh tokens\n\"compare the new cache layer with the v1 one in packages/legacy\" -> New cache layer vs v1\n\"Investigate https://github.com/acme/app/issues/412, don't make edits\" -> Issue #412\n\"hey\" -> Greeting");
+}
+
+fn ag_prompt_summary() -> Str {
+    return ag_s("Summarize what was done in this conversation. Write like a pull request description.\n\nRules:\n- 2-3 sentences max\n- Describe the changes made, not the process\n- Do not mention running tests, builds, or other validation steps\n- Do not explain what the user asked for\n- Write in first person (I added..., I fixed...)\n- Never ask questions or add new questions\n- If the conversation ends with an unanswered question to the user, preserve that exact question\n- If the conversation ends with an imperative statement or request to the user (e.g. \"Now please run the command and paste the console output\"), always include that exact request in the summary");
+}
+
+fn ag_plan_directory(home: Str) -> Str {
+    return ag_cat(home, ag_s("/.opencode/plan"));
+}
+
+fn ag_plan_selected(home: Str) -> Str {
+    let head: Str = ag_s("You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n");
+    let tail: Str = ag_s("\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.");
+    return ag_cat(ag_cat(head, ag_plan_directory(home)), tail);
+}
+
+fn ag_plan_unselected() -> Str {
+    return ag_s("You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.");
+}
+
+fn ag_rules_append(base: &Vec<PermRule>,
+                   extra: &Vec<PermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = ag_clone_rules(base);
+    let i: i64 = 0;
+    while i < len(extra) { out.push(extra[i]); i = i + 1; }
+    return out;
+}
+
+fn ag_fill_default(holder: &Vec<AgInfo>, idx: i64,
+                   id: Str) -> void {
+    let fresh: AgInfo = ag_default_info(id);
+    ag_clone_info_into(holder, idx, &fresh);
+}
+
+fn ag_builtin_build(holder: &Vec<AgInfo>, idx: i64) -> void {
+    ag_fill_default(holder, idx, ag_s("build"));
+    holder[idx].name = ag_s("Build");
+    holder[idx].description = Some(ag_s("The default agent. Executes tools based on configured permissions."));
+    holder[idx].mode = ag_mode_primary();
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("question"), ag_s("*"), perm_effect_allow()));
+    holder[idx].permissions =
+        ag_rules_append(&holder[idx].permissions, &extra);
+}
+
+fn ag_builtin_general(holder: &Vec<AgInfo>, idx: i64) -> void {
+    ag_fill_default(holder, idx, ag_s("general"));
+    holder[idx].name = ag_s("General");
+    holder[idx].description = Some(ag_s("General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel."));
+    holder[idx].mode = ag_mode_subagent();
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("question"), ag_s("*"), perm_effect_deny()));
+    extra.push(ag_rule(ag_s("subagent"), ag_s("*"), perm_effect_deny()));
+    holder[idx].permissions =
+        ag_rules_append(&holder[idx].permissions, &extra);
+}
+
+fn ag_builtin_explore(holder: &Vec<AgInfo>, idx: i64,
+                      full_codemode: bool) -> void {
+    ag_fill_default(holder, idx, ag_s("explore"));
+    holder[idx].name = ag_s("Explore");
+    holder[idx].description = Some(ag_s("Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions."));
+    holder[idx].system = Some(ag_prompt_explore());
+    holder[idx].mode = ag_mode_subagent();
+    let explore_rules: Vec<PermRule> = perm_explore_permissions();
+    let perms: Vec<PermRule> =
+        ag_rules_append(&holder[idx].permissions, &explore_rules);
+    if full_codemode {
+        perms.push(ag_rule(ag_s("execute"), ag_s("*"),
+                           perm_effect_allow()));
+    };
+    holder[idx].permissions = perms;
+}
+
+fn ag_builtin_compaction(holder: &Vec<AgInfo>, idx: i64) -> void {
+    ag_fill_default(holder, idx, ag_s("compaction"));
+    holder[idx].name = ag_s("Compaction");
+    holder[idx].mode = ag_mode_primary();
+    holder[idx].hidden = true;
+}
+
+fn ag_builtin_title(holder: &Vec<AgInfo>, idx: i64) -> void {
+    ag_fill_default(holder, idx, ag_s("title"));
+    holder[idx].name = ag_s("Title");
+    holder[idx].mode = ag_mode_primary();
+    holder[idx].hidden = true;
+    holder[idx].system = Some(ag_prompt_title());
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("*"), ag_s("*"), perm_effect_deny()));
+    holder[idx].permissions =
+        ag_rules_append(&holder[idx].permissions, &extra);
+}
+
+fn ag_builtin_summary(holder: &Vec<AgInfo>, idx: i64) -> void {
+    ag_fill_default(holder, idx, ag_s("summary"));
+    holder[idx].name = ag_s("Summary");
+    holder[idx].mode = ag_mode_primary();
+    holder[idx].hidden = true;
+    holder[idx].system = Some(ag_prompt_summary());
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("*"), ag_s("*"), perm_effect_deny()));
+    holder[idx].permissions =
+        ag_rules_append(&holder[idx].permissions, &extra);
+}
+
+fn ag_builtin_plan(holder: &Vec<AgInfo>, idx: i64,
+                   home: Str) -> void {
+    ag_fill_default(holder, idx, ag_s("plan"));
+    holder[idx].name = ag_s("Plan");
+    holder[idx].description = Some(ag_s("Read-only agent for exploring the codebase and planning work before implementation."));
+    holder[idx].mode = ag_mode_primary();
+    holder[idx].instructions = Some(AgInstr {
+        kind: 1,
+        text: ag_s(""),
+        selected: ag_plan_selected(home),
+        unselected: ag_plan_unselected(),
+    });
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("question"), ag_s("*"), perm_effect_allow()));
+    extra.push(ag_rule(ag_s("edit"), ag_s("*"), perm_effect_deny()));
+    extra.push(ag_rule(ag_s("edit"),
+                       ag_cat(ag_plan_directory(home), ag_s("/*")),
+                       perm_effect_allow()));
+    holder[idx].permissions =
+        ag_rules_append(&holder[idx].permissions, &extra);
+}
+
+fn ag_builtins(home: Str, full_codemode: bool) -> Vec<AgInfo> {
+    let out: Vec<AgInfo> = Vec::new();
+    ag_push_default(&out);
+    ag_builtin_build(&out, 0);
+    ag_push_default(&out);
+    ag_builtin_general(&out, 1);
+    ag_push_default(&out);
+    ag_builtin_explore(&out, 2, full_codemode);
+    ag_push_default(&out);
+    ag_builtin_compaction(&out, 3);
+    ag_push_default(&out);
+    ag_builtin_title(&out, 4);
+    ag_push_default(&out);
+    ag_builtin_summary(&out, 5);
+    ag_push_default(&out);
+    ag_builtin_plan(&out, 6, home);
+    return out;
+}
+
+// ---------- registry / selection ----------
+
+fn ag_registry_of(agents: Vec<AgInfo>) -> AgRegistry {
+    return AgRegistry { agents: agents, default_id: None };
+}
+
+fn ag_clone_registry(registry: &AgRegistry) -> AgRegistry {
+    return AgRegistry {
+        agents: ag_clone_infos(&registry.agents),
+        default_id: registry.default_id,
+    };
+}
+
+fn ag_get(registry: &AgRegistry, id: Str) -> AgInfoOpt {
+    let i: i64 = 0;
+    while i < len(registry.agents) {
+        if ag_eq(registry.agents[i].id, id) {
+            return ag_info_some(&registry.agents[i]);
+        };
+        i = i + 1;
+    }
+    return ag_info_none();
+}
+
+fn ag_selectable(agent: &AgInfoOpt) -> AgInfoOpt {
+    if agent.has && agent.value.mode != ag_mode_subagent()
+        && !agent.value.hidden {
+        return ag_info_some(&agent.value);
+    };
+    return ag_info_none();
+}
+
+fn ag_selectable_id(registry: &AgRegistry, id: Str) -> AgInfoOpt {
+    let found: AgInfoOpt = ag_get(registry, id);
+    return ag_selectable(&found);
+}
+
+fn ag_first_selectable(registry: &AgRegistry) -> AgInfoOpt {
+    let i: i64 = 0;
+    while i < len(registry.agents) {
+        if registry.agents[i].mode != ag_mode_subagent()
+            && !registry.agents[i].hidden {
+            return ag_info_some(&registry.agents[i]);
+        };
+        i = i + 1;
+    }
+    return ag_info_none();
+}
+
+fn ag_selected_default(registry: &AgRegistry) -> AgInfoOpt {
+    match registry.default_id {
+        Some(id) => {
+            let configured: AgInfoOpt =
+                ag_selectable_id(registry, id);
+            if configured.has { return configured; };
+        },
+        None => {}
+    }
+    let fallback: AgInfoOpt =
+        ag_selectable_id(registry, ag_default_id());
+    if fallback.has { return fallback; };
+    return ag_first_selectable(registry);
+}
+
+fn ag_list(registry: &AgRegistry) -> Vec<AgInfo> {
+    let selected: AgInfoOpt = ag_selected_default(registry);
+    if !selected.has { return ag_clone_infos(&registry.agents); };
+    let out: Vec<AgInfo> = Vec::new();
+    ag_push_clone(&out, &selected.value);
+    let i: i64 = 0;
+    while i < len(registry.agents) {
+        if !ag_eq(registry.agents[i].id, selected.value.id) {
+            ag_push_clone(&out, &registry.agents[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_resolve(registry: &AgRegistry, id: Option<Str>) -> AgInfoOpt {
+    return match id {
+        Some(wanted) => { ag_get(registry, wanted) },
+        None => { ag_selected_default(registry) }
+    };
+}
+
+fn ag_select_some(registry: &AgRegistry, id: Str) -> AgSelection {
+    return AgSelection { id: id, info: ag_get(registry, id) };
+}
+
+fn ag_select_none(registry: &AgRegistry) -> AgSelection {
+    let info: AgInfoOpt = ag_selected_default(registry);
+    let chosen: Str = ag_default_id();
+    if info.has { chosen = info.value.id; };
+    return AgSelection { id: chosen, info: info };
+}
+
+fn ag_select(registry: &AgRegistry, id: Option<Str>) -> AgSelection {
+    return match id {
+        Some(wanted) => { ag_select_some(registry, wanted) },
+        None => { ag_select_none(registry) }
+    };
+}
+
+fn ag_apply_update_fn(current: AgInfo, update: &AgUpdate) -> AgInfo {
+    let info: AgInfo = ag_clone_info(&current);
+    if update.kind == 1 { info.name = update.text; };
+    if update.kind == 2 { info.id = update.text; };
+    if update.kind == 3 { info.description = Some(update.text); };
+    if update.kind == 4 { info.hidden = update.num != 0; };
+    if update.kind == 5 { info.mode = update.num; };
+    if update.kind == 6 { info.permissions = Vec::new(); };
+    if update.kind == 7 {
+        info.permissions.push(
+            ag_rule(update.text, ag_s("*"), update.num));
+    };
+    if update.kind == 8 { info.steps = Some(update.num); };
+    if update.kind == 9 { info.system = Some(update.text); };
+    if update.kind == 10 {
+        info.name = ag_cat(info.name, update.text);
+    };
+    return info;
+}
+
+fn ag_update(registry: &AgRegistry, id: Str,
+             update: &AgUpdate) -> AgRegistry {
+    let found: AgInfoOpt = ag_get(registry, id);
+    let current: AgInfo = ag_default_info(id);
+    if found.has { current = found.value; };
+    let updated: AgInfo = ag_apply_update_fn(current, update);
+    updated.id = id;
+    let agents: Vec<AgInfo> = Vec::new();
+    let exists: bool = found.has;
+    let i: i64 = 0;
+    while i < len(registry.agents) {
+        if exists && ag_eq(registry.agents[i].id, id) {
+            ag_push_clone(&agents, &updated);
+        } else {
+            ag_push_clone(&agents, &registry.agents[i]);
+        };
+        i = i + 1;
+    }
+    if !exists { ag_push_clone(&agents, &updated); };
+    return AgRegistry {
+        agents: agents,
+        default_id: registry.default_id,
+    };
+}
+
+fn ag_remove(registry: &AgRegistry, id: Str) -> AgRegistry {
+    let agents: Vec<AgInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registry.agents) {
+        if !ag_eq(registry.agents[i].id, id) {
+            ag_push_clone(&agents, &registry.agents[i]);
+        };
+        i = i + 1;
+    }
+    return AgRegistry {
+        agents: agents,
+        default_id: registry.default_id,
+    };
+}
+
+fn ag_set_default(registry: &AgRegistry,
+                  default_id: Option<Str>) -> AgRegistry {
+    return AgRegistry {
+        agents: ag_clone_infos(&registry.agents),
+        default_id: default_id,
+    };
+}
+
+// ---------- Json field helpers (List assoc semantics) ----------
+
+fn ag_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: json_t_clone(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Some(fields) clone when Object, else None marker via has.
+struct AgFieldsOpt { has: bool, fields: Vec<JsonTField> }
+
+fn ag_object_fields(value: &JsonT) -> AgFieldsOpt {
+    return match value {
+        JsonT::JObject(fields) => {
+            AgFieldsOpt { has: true, fields: ag_clone_fields(&fields) }
+        },
+        _ => { AgFieldsOpt { has: false, fields: Vec::new() } }
+    };
+}
+
+fn ag_is_object(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ag_assoc(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ag_eq(fields[i].key, key) {
+            return Some(json_t_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ag_assoc_lit(fields: &Vec<JsonTField>,
+                key: string) -> Option<JsonT> {
+    return ag_assoc(fields, ag_s(key));
+}
+
+fn ag_mem_assoc(fields: &Vec<JsonTField>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ag_eq(fields[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ag_mem_assoc_lit(fields: &Vec<JsonTField>, key: string) -> bool {
+    return ag_mem_assoc(fields, ag_s(key));
+}
+
+// List.remove_assoc removes the first matching entry only.
+fn ag_remove_assoc(fields: &Vec<JsonTField>,
+                   key: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !removed && ag_eq(fields[i].key, key) {
+            removed = true;
+        } else {
+            out.push(JsonTField {
+                key: fields[i].key,
+                value: json_t_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_remove_assoc_lit(fields: &Vec<JsonTField>,
+                       key: string) -> Vec<JsonTField> {
+    return ag_remove_assoc(fields, ag_s(key));
+}
+
+// (key, value) :: List.remove_assoc key fields
+fn ag_cons_field(key: Str, value: JsonT,
+                 fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let rest: Vec<JsonTField> = ag_remove_assoc(fields, key);
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(JsonTField { key: key, value: value });
+    let i: i64 = 0;
+    while i < len(rest) { out.push(rest[i]); i = i + 1; }
+    return out;
+}
+
+fn ag_cons_field_lit(key: string, value: JsonT,
+                     fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    return ag_cons_field(ag_s(key), value, fields);
+}
+
+fn ag_rev_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = len(fields) - 1;
+    while i >= 0 {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: json_t_clone(&fields[i].value),
+        });
+        i = i - 1;
+    }
+    return out;
+}
+
+fn ag_str_in(items: &Vec<Str>, value: Str) -> bool {
+    return ins_str_in(items, value);
+}
+
+fn ag_str_lit_in(items: &Vec<Str>, value: string) -> bool {
+    return ins_str_in(items, ag_s(value));
+}
+
+fn ag_key_in_lits(key: Str, lits: &Vec<Str>) -> bool {
+    return ins_str_in(lits, key);
+}
+
+// Json.equal (object: same length, every left key finds an
+// equal value on the right; number: float equality when
+// both parse, else raw text equality).
+fn ag_json_equal(a: &JsonT, b: &JsonT) -> bool {
+    return match a {
+        JsonT::JNull => {
+            match b { JsonT::JNull => { true }, _ => { false } }
+        },
+        JsonT::JBool(x) => {
+            match b {
+                JsonT::JBool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        JsonT::JNumber(x) => {
+            match b {
+                JsonT::JNumber(y) => {
+                    ag_number_text_equal(x, y)
+                },
+                _ => { false }
+            }
+        },
+        JsonT::JString(x) => {
+            match b {
+                JsonT::JString(y) => { ag_eq(x, y) },
+                _ => { false }
+            }
+        },
+        JsonT::JArray(xs) => {
+            match b {
+                JsonT::JArray(ys) => {
+                    ag_json_items_equal(&xs, &ys)
+                },
+                _ => { false }
+            }
+        },
+        JsonT::JObject(xs) => {
+            match b {
+                JsonT::JObject(ys) => {
+                    ag_json_fields_equal(&xs, &ys)
+                },
+                _ => { false }
+            }
+        }
+    };
+}
+
+fn ag_number_text_equal(x: Str, y: Str) -> bool {
+    let fx: Option<u64> = fe_parse_f64_bits(x);
+    let fy: Option<u64> = fe_parse_f64_bits(y);
+    match fx {
+        Some(bx) => {
+            match fy {
+                Some(by) => {
+                    return f64_from_bits(bx) == f64_from_bits(by);
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return ag_eq(x, y);
+}
+
+fn ag_json_items_equal(xs: &Vec<JsonT>, ys: &Vec<JsonT>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !ag_json_equal(&xs[i], &ys[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ag_json_fields_equal(xs: &Vec<JsonTField>,
+                        ys: &Vec<JsonTField>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        let other: Option<JsonT> = ag_assoc(ys, xs[i].key);
+        match other {
+            Some(value) => {
+                if !ag_json_equal(&xs[i].value, &value) {
+                    return false;
+                };
+            },
+            None => { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- config overlay ----------
+
+fn ag_permission_of_config(rule: &CfgPermRule) -> PermRule {
+    let effect: i64 = perm_effect_ask();
+    match rule.effect {
+        CfgPermEffect::Allow => { effect = perm_effect_allow(); },
+        CfgPermEffect::Deny => { effect = perm_effect_deny(); },
+        CfgPermEffect::Ask => { effect = perm_effect_ask(); }
+    }
+    return perm_rule(rule.action, rule.resource, effect);
+}
+
+fn ag_permissions_of_config(
+    rules: &Vec<CfgPermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        out.push(ag_permission_of_config(&rules[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_merge_json_object(base: &JsonT, overlay: &JsonT) -> JsonT {
+    let base_fields: AgFieldsOpt = ag_object_fields(base);
+    let overlay_fields: AgFieldsOpt = ag_object_fields(overlay);
+    if base_fields.has && overlay_fields.has {
+        let acc: Vec<JsonTField> = base_fields.fields;
+        let i: i64 = 0;
+        while i < len(overlay_fields.fields) {
+            acc = ag_cons_field(overlay_fields.fields[i].key,
+                                json_t_clone(
+                                    &overlay_fields.fields[i].value),
+                                &acc);
+            i = i + 1;
+        }
+        return JsonT::JObject(ag_rev_fields(&acc));
+    };
+    if overlay_fields.has { return json_t_clone(overlay); };
+    return json_t_clone(base);
+}
+
+fn ag_remove_pair(pairs: &Vec<AgPair>, key: Str) -> Vec<AgPair> {
+    let out: Vec<AgPair> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if !removed && ag_eq(pairs[i].key, key) {
+            removed = true;
+        } else {
+            out.push(pairs[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_rev_pairs(pairs: &Vec<AgPair>) -> Vec<AgPair> {
+    let out: Vec<AgPair> = Vec::new();
+    let i: i64 = len(pairs) - 1;
+    while i >= 0 { out.push(pairs[i]); i = i - 1; }
+    return out;
+}
+
+fn ag_apply_request(agent: &AgInfo, raw: &JsonT) -> AgInfo {
+    let info: AgInfo = ag_clone_info(agent);
+    let headers: Vec<AgPair> = ag_clone_pairs(&info.request.headers);
+    let raw_headers: Option<JsonT> = json_find(ag_s("headers"), raw);
+    match raw_headers {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has {
+                let acc: Vec<AgPair> = headers;
+                let i: i64 = 0;
+                while i < len(fields.fields) {
+                    match fields.fields[i].value {
+                        JsonT::JString(text) => {
+                            let rest: Vec<AgPair> = ag_remove_pair(
+                                &acc, fields.fields[i].key);
+                            let next: Vec<AgPair> = Vec::new();
+                            next.push(AgPair {
+                                key: fields.fields[i].key,
+                                value: text,
+                            });
+                            let j: i64 = 0;
+                            while j < len(rest) {
+                                next.push(rest[j]);
+                                j = j + 1;
+                            }
+                            acc = next;
+                        },
+                        _ => {}
+                    }
+                    i = i + 1;
+                }
+                headers = ag_rev_pairs(&acc);
+            };
+        },
+        None => {}
+    }
+    let body: JsonT = json_t_clone(&info.request.body);
+    let raw_body: Option<JsonT> = json_find(ag_s("body"), raw);
+    match raw_body {
+        Some(overlay) => {
+            body = ag_merge_json_object(&info.request.body, &overlay);
+        },
+        None => {}
+    }
+    info.request.headers = headers;
+    info.request.body = body;
+    return info;
+}
+
+fn ag_apply_item_a(holder: &Vec<AgInfo>, item: &CfgAgent,
+                   exists: bool,
+                   global_permissions: &Vec<PermRule>) -> void {
+    if !exists {
+        holder[0].permissions =
+            ag_rules_append(&holder[0].permissions,
+                            global_permissions);
+    };
+    match item.model {
+        Some(model) => { holder[0].model = Some(model); },
+        None => {}
+    }
+    match item.request {
+        Some(raw_text) => {
+            let raw: JsonT = cfg_text_json(raw_text);
+            let applied: AgInfo = ag_apply_request(&holder[0], &raw);
+            ag_clone_info_into(holder, 0, &applied);
+        },
+        None => {}
+    }
+    match item.system {
+        Some(system) => { holder[0].system = Some(system); },
+        None => {}
+    }
+    match item.description {
+        Some(description) => {
+            holder[0].description = Some(description);
+        },
+        None => {}
+    }
+}
+
+fn ag_apply_item_b(holder: &Vec<AgInfo>, item: &CfgAgent,
+                   home: Str) -> void {
+    match item.mode {
+        Some(mode_text) => {
+            match ag_mode_of_string(mode_text) {
+                Some(mode) => { holder[0].mode = mode; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    match item.hidden {
+        Some(hidden) => { holder[0].hidden = hidden; },
+        None => {}
+    }
+    match item.color {
+        Some(color) => { holder[0].color = Some(color); },
+        None => {}
+    }
+    match item.steps {
+        Some(steps) => { holder[0].steps = Some(steps); },
+        None => {}
+    }
+    match item.permissions {
+        Some(rules) => {
+            let converted: Vec<PermRule> =
+                ag_permissions_of_config(&rules);
+            let expanded: Vec<PermRule> =
+                perm_expand_permissions(home, &converted);
+            holder[0].permissions =
+                ag_rules_append(&holder[0].permissions, &expanded);
+        },
+        None => {}
+    }
+}
+
+fn ag_apply_agent_item(agent: &AgInfo, item: &CfgAgent, home: Str,
+                       exists: bool,
+                       global_permissions: &Vec<PermRule>) -> AgInfo {
+    let holder: Vec<AgInfo> = Vec::new();
+    ag_push_clone(&holder, agent);
+    ag_apply_item_a(&holder, item, exists, global_permissions);
+    ag_apply_item_b(&holder, item, home);
+    return holder[0];
+}
+
+fn ag_global_permissions(home: Str,
+                         documents: &Vec<CfgInfo>) -> Vec<PermRule> {
+    let global_raw: Vec<PermRule> = Vec::new();
+    let d: i64 = 0;
+    while d < len(documents) {
+        if documents[d].has_permissions {
+            let converted: Vec<PermRule> =
+                ag_permissions_of_config(&documents[d].permissions);
+            let i: i64 = 0;
+            while i < len(converted) {
+                global_raw.push(converted[i]);
+                i = i + 1;
+            }
+        };
+        d = d + 1;
+    }
+    return perm_expand_permissions(home, &global_raw);
+}
+
+fn ag_final_default(registry: &AgRegistry,
+                    documents: &Vec<CfgInfo>) -> Option<Str> {
+    let default_id: Option<Str> = registry.default_id;
+    let d: i64 = 0;
+    while d < len(documents) {
+        if documents[d].has_default_agent {
+            default_id = Some(documents[d].default_agent);
+        };
+        d = d + 1;
+    }
+    return default_id;
+}
+
+fn ag_append_rules_all(agents: &Vec<AgInfo>,
+                       extra: &Vec<PermRule>) -> void {
+    let a: i64 = 0;
+    while a < len(agents) {
+        agents[a].permissions =
+            ag_rules_append(&agents[a].permissions, extra);
+        a = a + 1;
+    }
+}
+
+fn ag_remove_in_place(agents: &Vec<AgInfo>, id: Str) -> void {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(agents) {
+        if !ag_eq(agents[read].id, id) {
+            if write != read {
+                ag_clone_info_into(agents, write, &agents[read]);
+            };
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(agents) > write {
+        let _popped: AgInfo = agents.pop().unwrap();
+    }
+}
+
+fn ag_apply_one_entry(agents: &Vec<AgInfo>,
+                      entry: &CfgAgentNamed, home: Str,
+                      global_permissions: &Vec<PermRule>) -> void {
+    let id: Str = entry.name;
+    let item: CfgAgent = cfg_clone_agent(&entry.agent);
+    let disabled: bool = match item.disabled {
+        Some(v) => { v },
+        None => { false }
+    };
+    if disabled {
+        ag_remove_in_place(agents, id);
+        return;
+    };
+    let exists: bool = false;
+    let current_holder: Vec<AgInfo> = Vec::new();
+    ag_push_default(&current_holder);
+    let i: i64 = 0;
+    while i < len(agents) && !exists {
+        if ag_eq(agents[i].id, id) {
+            exists = true;
+            ag_clone_info_into(&current_holder, 0, &agents[i]);
+        };
+        i = i + 1;
+    }
+    if !exists {
+        let fresh: AgInfo = ag_default_info(id);
+        ag_clone_info_into(&current_holder, 0, &fresh);
+    };
+    let updated: AgInfo = ag_apply_agent_item(
+        &current_holder[0], &item, home, exists,
+        global_permissions);
+    updated.id = id;
+    if exists {
+        let j: i64 = 0;
+        while j < len(agents) {
+            if ag_eq(agents[j].id, id) {
+                ag_clone_info_into(agents, j, &updated);
+            };
+            j = j + 1;
+        }
+    } else {
+        ag_push_clone(agents, &updated);
+    };
+}
+
+fn ag_apply_doc_agents(agents: &Vec<AgInfo>,
+                       documents: &Vec<CfgInfo>, home: Str,
+                       global_permissions: &Vec<PermRule>) -> void {
+    let d: i64 = 0;
+    while d < len(documents) {
+        if documents[d].has_agents {
+            let e: i64 = 0;
+            while e < len(documents[d].agents) {
+                ag_apply_one_entry(agents,
+                                   &documents[d].agents[e], home,
+                                   global_permissions);
+                e = e + 1;
+            }
+        };
+        d = d + 1;
+    }
+}
+
+fn ag_browser_rules() -> Vec<PermRule> {
+    let extra: Vec<PermRule> = Vec::new();
+    extra.push(ag_rule(ag_s("browser"), ag_s("*"),
+                       perm_effect_deny()));
+    extra.push(ag_rule(ag_s("skill"), ag_s("browser"),
+                       perm_effect_deny()));
+    return extra;
+}
+
+fn ag_apply_documents(home: Str, registry_in: &AgRegistry,
+                      documents: &Vec<CfgInfo>) -> AgRegistry {
+    let global_permissions: Vec<PermRule> =
+        ag_global_permissions(home, documents);
+    let agents: Vec<AgInfo> = ag_clone_infos(&registry_in.agents);
+    ag_append_rules_all(&agents, &global_permissions);
+    ag_apply_doc_agents(&agents, documents, home,
+                        &global_permissions);
+    let browser_extra: Vec<PermRule> = ag_browser_rules();
+    ag_append_rules_all(&agents, &browser_extra);
+    return AgRegistry {
+        agents: agents,
+        default_id: ag_final_default(registry_in, documents),
+    };
+}
+
+fn ag_apply_config(home: Str, registry: &AgRegistry,
+                   config: &CfgInfo) -> AgRegistry {
+    let documents: Vec<CfgInfo> = Vec::new();
+    cfg_info_push_empty(&documents);
+    cfg_clone_info_into(&documents, 0, config);
+    return ag_apply_documents(home, registry, &documents);
+}
+
+// ---------- system prompt assembly ----------
+
+fn ag_instruction_section_order() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ag_s("codemode-catalog"));
+    out.push(ag_s("codemode-agents"));
+    out.push(ag_s("mcp"));
+    out.push(ag_s("references"));
+    out.push(ag_s("skills"));
+    out.push(ag_s("machines"));
+    out.push(ag_s("discovery"));
+    out.push(ag_s("builtins"));
+    out.push(ag_s("cwd"));
+    out.push(ag_s("secrets"));
+    out.push(ag_s("entries"));
+    out.push(ag_s("agent"));
+    return out;
+}
+
+fn ag_system_parts(default_prompt: Str, agent: &AgInfo,
+                   initial_instructions: &Vec<Str>) -> Vec<Str> {
+    let first: Str = default_prompt;
+    match agent.system {
+        Some(system) => { first = system; },
+        None => {}
+    }
+    let second: Str = ins_join(initial_instructions, ag_s("\n\n"));
+    let out: Vec<Str> = Vec::new();
+    if ag_len(first) != 0 { out.push(first); };
+    if ag_len(second) != 0 { out.push(second); };
+    return out;
+}
+
+fn ag_texts_none() -> AgTextsOpt {
+    return AgTextsOpt {
+        has: false,
+        value: AgTexts {
+            agent_id: ag_s(""),
+            active: ag_s(""),
+            inactive: ag_s(""),
+            changed: ag_s(""),
+        },
+    };
+}
+
+fn ag_instruction_texts(agent: &AgInfo) -> AgTextsOpt {
+    match agent.instructions {
+        Some(instr) => {
+            if instr.kind == 1 {
+                return AgTextsOpt {
+                    has: true,
+                    value: AgTexts {
+                        agent_id: agent.id,
+                        active: instr.selected,
+                        inactive: instr.unselected,
+                        changed: instr.selected,
+                    },
+                };
+            };
+            let active: Str = ag_cat(
+                ag_cat(ag_cat(ag_s("You are the "), agent.name),
+                       ag_cat(ag_s(" agent. Follow these instructions while you are the "),
+                              agent.name)),
+                ag_cat(ag_s(" agent:\n\n"), instr.text));
+            let changed: Str = ag_cat(
+                ag_cat(ag_s("Your instructions as the "), agent.name),
+                ag_cat(ag_s(" agent changed. These replace the previous ones:\n\n"),
+                       instr.text));
+            let inactive: Str = ag_cat(
+                ag_cat(ag_cat(ag_s("You are no longer the "),
+                              agent.name),
+                       ag_cat(ag_s(" agent. Stop following the instructions you were given as the "),
+                              agent.name)),
+                ag_s(" agent. Keep following anything the user asked for."));
+            return AgTextsOpt {
+                has: true,
+                value: AgTexts {
+                    agent_id: agent.id,
+                    active: active,
+                    inactive: inactive,
+                    changed: changed,
+                },
+            };
+        },
+        None => { return ag_texts_none(); }
+    }
+    return ag_texts_none();
+}
+
+fn ag_render_instruction_change(previous: AgTextsOpt,
+                                current: AgTextsOpt) -> Option<Str> {
+    if !previous.has && !current.has { return None; };
+    if !previous.has { return Some(current.value.active); };
+    if !current.has { return Some(previous.value.inactive); };
+    if !ag_eq(previous.value.agent_id, current.value.agent_id) {
+        return Some(ag_cat(
+            ag_cat(previous.value.inactive, ag_s("\n\n")),
+            current.value.active));
+    };
+    if ag_eq(previous.value.active, current.value.active) {
+        return None;
+    };
+    return Some(current.value.changed);
+}
+
+fn ag_render_instruction_removed(selected_id: Str,
+                                 previous: &AgTexts) -> Option<Str> {
+    if ag_eq(previous.agent_id, selected_id) { return None; };
+    return Some(previous.inactive);
+}
+
+// ---------- Config_load.normalize_legacy (agent documents) ----------
+// Only the paths reachable from {agent:{name:{...}}} /
+// {agents:{name:{...}}} documents are modeled; diagnostics
+// are discarded by parse_agent_markdown, so diagnose calls
+// are omitted and only keep/drop/transform effects remain.
+
+fn ag_normalize_action(action: Str) -> Str {
+    if ag_eq_lit(action, "write") || ag_eq_lit(action, "patch")
+        || ag_eq_lit(action, "apply_patch") {
+        return ag_s("edit");
+    };
+    if ag_eq_lit(action, "task") { return ag_s("subagent"); };
+    if ag_eq_lit(action, "bash") { return ag_s("shell"); };
+    return ag_renamed_tool(action);
+}
+
+fn ag_renamed_tool(action: Str) -> Str {
+    if ag_eq_lit(action, "experimental_image_generate") {
+        return ag_s("generate_image");
+    };
+    if ag_eq_lit(action, "experimental_video_generate") {
+        return ag_s("generate_video");
+    };
+    return action;
+}
+
+fn ag_provider_id(id: Str) -> Str {
+    if ag_eq_lit(id, "azure-cognitive-services") {
+        return ag_s("azure");
+    };
+    if ag_eq_lit(id, "google-vertex-anthropic") {
+        return ag_s("google-vertex");
+    };
+    return id;
+}
+
+fn ag_rule_json(action: Str, resource: Str, effect: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField {
+        key: ag_s("action"), value: JsonT::JString(action) });
+    fields.push(JsonTField {
+        key: ag_s("resource"), value: JsonT::JString(resource) });
+    fields.push(JsonTField {
+        key: ag_s("effect"), value: JsonT::JString(effect) });
+    return JsonT::JObject(fields);
+}
+
+fn ag_valid_effect(effect: Str) -> bool {
+    return ag_eq_lit(effect, "allow") || ag_eq_lit(effect, "deny")
+        || ag_eq_lit(effect, "ask");
+}
+
+// JS Object.entries order: canonical integer-index keys
+// first ascending, the rest in insertion order.
+fn ag_index_key(key: Str) -> i64 {
+    let n: i64 = ag_len(key);
+    if n == 0 || n > 10 { return 0 - 1; };
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = ag_byte(key, i);
+        if c < 48 || c > 57 { return 0 - 1; };
+        i = i + 1;
+    }
+    if n > 1 && ag_byte(key, 0) == 48 { return 0 - 1; };
+    let value: i64 = 0;
+    let j: i64 = 0;
+    while j < n {
+        value = value * 10 + (ag_byte(key, j) - 48);
+        j = j + 1;
+    }
+    if value >= 4294967295 { return 0 - 1; };
+    return value;
+}
+
+struct AgJsPartition {
+    indexed: Vec<JsonTField>,
+    indexes: Vec<i64>,
+    rest: Vec<JsonTField>,
+}
+
+fn ag_js_partition(entries: &Vec<JsonTField>) -> AgJsPartition {
+    let indexed: Vec<JsonTField> = Vec::new();
+    let indexes: Vec<i64> = Vec::new();
+    let rest: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let index: i64 = ag_index_key(entries[i].key);
+        if index >= 0 {
+            indexed.push(JsonTField {
+                key: entries[i].key,
+                value: json_t_clone(&entries[i].value),
+            });
+            indexes.push(index);
+        } else {
+            rest.push(JsonTField {
+                key: entries[i].key,
+                value: json_t_clone(&entries[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return AgJsPartition {
+        indexed: indexed,
+        indexes: indexes,
+        rest: rest,
+    };
+}
+
+fn ag_js_sort_indexed(indexed: &Vec<JsonTField>,
+                      indexes: &Vec<i64>) -> void {
+    // Stable insertion sort by index (List.sort).
+    let a: i64 = 1;
+    while a < len(indexed) {
+        let cur: JsonTField = indexed[a];
+        let cur_index: i64 = indexes[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if indexes[b] > cur_index {
+                indexed[b + 1] = indexed[b];
+                indexes[b + 1] = indexes[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        indexed[b + 1] = cur;
+        indexes[b + 1] = cur_index;
+        a = a + 1;
+    }
+}
+
+fn ag_js_order(entries: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let partition: AgJsPartition = ag_js_partition(entries);
+    ag_js_sort_indexed(&partition.indexed, &partition.indexes);
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(partition.indexed) {
+        out.push(partition.indexed[k]);
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < len(partition.rest) {
+        out.push(partition.rest[m]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ag_selection_json(rename: bool, variant: Option<Str>,
+                     provider: Str, model_id: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let provider_out: Str = provider;
+    if rename { provider_out = ag_provider_id(provider); };
+    fields.push(JsonTField {
+        key: ag_s("providerID"),
+        value: JsonT::JString(provider_out),
+    });
+    fields.push(JsonTField {
+        key: ag_s("model"),
+        value: JsonT::JString(model_id),
+    });
+    match variant {
+        Some(text) => {
+            if ag_len(text) != 0 && !ins_contains_byte(text, 35) {
+                fields.push(JsonTField {
+                    key: ag_s("variant"),
+                    value: JsonT::JString(text),
+                });
+            };
+        },
+        None => {}
+    }
+    return JsonT::JObject(fields);
+}
+
+fn ag_normalize_selection_string(rename: bool,
+                                 separate_variant: Option<Str>,
+                                 text: Str) -> Option<JsonT> {
+    let parsed: Result<ModelRef, Str> = model_ref_parse(text);
+    if parsed.is_ok() {
+        let ref: ModelRef = parsed.unwrap();
+        let variant: Option<Str> = separate_variant;
+        match ref.variant {
+            Some(_) => { variant = ref.variant; },
+            None => {}
+        }
+        return Some(ag_selection_json(
+            rename, variant, ref.provider_id, ref.model_id));
+    };
+    return None;
+}
+
+fn ag_selection_variant(rename: bool,
+                        separate_variant: Option<Str>,
+                        value: &JsonT, provider_text: Str,
+                        model_text: Str) -> Option<JsonT> {
+    let variant_field: Option<JsonT> =
+        json_find(ag_s("variant"), value);
+    match variant_field {
+        Some(raw) => {
+            match raw {
+                JsonT::JString(variant) => {
+                    if ag_len(variant) != 0
+                        && !ins_contains_byte(variant, 35) {
+                        return Some(ag_selection_json(
+                            rename, Some(variant), provider_text,
+                            model_text));
+                    };
+                    return None;
+                },
+                _ => { return None; }
+            }
+        },
+        None => {
+            return Some(ag_selection_json(
+                rename, separate_variant, provider_text,
+                model_text));
+        }
+    }
+    return None;
+}
+
+fn ag_normalize_selection_object(rename: bool,
+                                 separate_variant: Option<Str>,
+                                 value: &JsonT) -> Option<JsonT> {
+    let provider: Option<Str> = match json_find(
+        ag_s("providerID"), value) {
+        Some(found) => { json_as_string(&found) },
+        None => { None }
+    };
+    let model: Option<Str> = match json_find(
+        ag_s("model"), value) {
+        Some(found) => { json_as_string(&found) },
+        None => { None }
+    };
+    match provider {
+        Some(provider_text) => {
+            match model {
+                Some(model_text) => {
+                    if ag_len(provider_text) == 0
+                        || ag_len(model_text) == 0
+                        || ins_contains_byte(provider_text, 47)
+                        || ins_contains_byte(provider_text, 35)
+                        || ins_contains_byte(model_text, 35) {
+                        return None;
+                    };
+                    return ag_selection_variant(
+                        rename, separate_variant, value,
+                        provider_text, model_text);
+                },
+                None => { return None; }
+            }
+        },
+        None => { return None; }
+    }
+    return None;
+}
+
+fn ag_normalize_selection(rename: bool,
+                          separate_variant: Option<Str>,
+                          value: &JsonT) -> Option<JsonT> {
+    return match value {
+        JsonT::JString(text) => {
+            ag_normalize_selection_string(rename, separate_variant,
+                                          text)
+        },
+        JsonT::JObject(_) => {
+            ag_normalize_selection_object(rename, separate_variant,
+                                          value)
+        },
+        _ => { None }
+    };
+}
+
+// agent_rules: tools first, permission overrides in place,
+// then actions rename to v2 names.
+fn ag_rules_collect_tools(entries: &Vec<JsonTField>,
+                          order: &Vec<Str>,
+                          by_key: &Vec<JsonTField>) -> void {
+    let tools: Option<JsonT> = ag_assoc_lit(entries, "tools");
+    match tools {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has {
+                let ordered: Vec<JsonTField> =
+                    ag_js_order(&fields.fields);
+                let i: i64 = 0;
+                while i < len(ordered) {
+                    match ordered[i].value {
+                        JsonT::JBool(enabled) => {
+                            let key: Str = ordered[i].key;
+                            if ag_eq_lit(key, "write")
+                                || ag_eq_lit(key, "patch") {
+                                key = ag_s("edit");
+                            };
+                            let effect: Str = ag_s("deny");
+                            if enabled { effect = ag_s("allow"); };
+                            ag_rules_put(&order, &by_key, key,
+                                         JsonT::JString(effect));
+                        },
+                        _ => {}
+                    }
+                    i = i + 1;
+                }
+            };
+        },
+        None => {}
+    }
+}
+
+fn ag_rules_collect_permission(entries: &Vec<JsonTField>,
+                               order: &Vec<Str>,
+                               by_key: &Vec<JsonTField>) -> void {
+    let permission: Option<JsonT> =
+        ag_assoc_lit(entries, "permission");
+    match permission {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has {
+                let ordered: Vec<JsonTField> =
+                    ag_js_order(&fields.fields);
+                let i: i64 = 0;
+                while i < len(ordered) {
+                    ag_rules_put(&order, &by_key, ordered[i].key,
+                                 json_t_clone(&ordered[i].value));
+                    i = i + 1;
+                }
+            } else {
+                match value {
+                    JsonT::JString(effect) => {
+                        ag_rules_put(&order, &by_key, ag_s("*"),
+                                     JsonT::JString(effect));
+                    },
+                    _ => {}
+                }
+            };
+        },
+        None => {}
+    }
+}
+
+fn ag_rules_emit(order: &Vec<Str>,
+                 by_key: &Vec<JsonTField>) -> Vec<JsonT> {
+    let order_fields: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(order) {
+        order_fields.push(JsonTField {
+            key: order[k], value: JsonT::JNull });
+        k = k + 1;
+    }
+    let ordered_keys: Vec<JsonTField> = ag_js_order(&order_fields);
+    let out: Vec<JsonT> = Vec::new();
+    let m: i64 = 0;
+    while m < len(ordered_keys) {
+        let key: Str = ordered_keys[m].key;
+        let found: Option<JsonT> = ag_assoc(&by_key, key);
+        match found {
+            Some(value) => {
+                match value {
+                    JsonT::JString(effect) => {
+                        if ag_valid_effect(effect) {
+                            out.push(ag_rule_json(
+                                ag_normalize_action(key), ag_s("*"),
+                                effect));
+                        };
+                    },
+                    JsonT::JObject(resources) => {
+                        let ordered: Vec<JsonTField> =
+                            ag_js_order(&resources);
+                        let r: i64 = 0;
+                        while r < len(ordered) {
+                            match ordered[r].value {
+                                JsonT::JString(effect) => {
+                                    if ag_valid_effect(effect) {
+                                        out.push(ag_rule_json(
+                                            ag_normalize_action(key),
+                                            ordered[r].key, effect));
+                                    };
+                                },
+                                _ => {}
+                            }
+                            r = r + 1;
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            None => {}
+        }
+        m = m + 1;
+    }
+    return out;
+}
+fn ag_agent_rules(entries: &Vec<JsonTField>) -> Vec<JsonT> {
+    let order: Vec<Str> = Vec::new();
+    let by_key: Vec<JsonTField> = Vec::new();
+    ag_rules_collect_tools(entries, &order, &by_key);
+    ag_rules_collect_permission(entries, &order, &by_key);
+    return ag_rules_emit(&order, &by_key);
+}
+
+
+fn ag_rules_put(order: &Vec<Str>, by_key: &Vec<JsonTField>,
+                key: Str, value: JsonT) -> void {
+    if !ag_str_in(order, key) { order.push(key); };
+    // by_key := (key, value) :: remove_assoc key by_key,
+    // done in place on the owning holder.
+    let next: Vec<JsonTField> = ag_cons_field(key, value, by_key);
+    while len(by_key) > 0 {
+        let _popped: JsonTField = by_key.pop().unwrap();
+    }
+    let i: i64 = 0;
+    while i < len(next) { by_key.push(next[i]); i = i + 1; }
+}
+
+fn ag_legacy_body_fields(entries: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let options: Vec<JsonTField> = Vec::new();
+    let raw_options: Option<JsonT> = ag_assoc_lit(entries, "options");
+    match raw_options {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has { options = fields.fields; };
+        },
+        None => {}
+    }
+    let known: Vec<Str> = Vec::new();
+    known.push(ag_s("name"));
+    known.push(ag_s("model"));
+    known.push(ag_s("variant"));
+    known.push(ag_s("temperature"));
+    known.push(ag_s("top_p"));
+    known.push(ag_s("prompt"));
+    known.push(ag_s("system"));
+    known.push(ag_s("tools"));
+    known.push(ag_s("disable"));
+    known.push(ag_s("disabled"));
+    known.push(ag_s("description"));
+    known.push(ag_s("mode"));
+    known.push(ag_s("hidden"));
+    known.push(ag_s("options"));
+    known.push(ag_s("color"));
+    known.push(ag_s("steps"));
+    known.push(ag_s("maxSteps"));
+    known.push(ag_s("permission"));
+    known.push(ag_s("request"));
+    let fields: Vec<JsonTField> = options;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !ag_str_in(&known, entries[i].key) {
+            fields = ag_cons_field(entries[i].key,
+                                   json_t_clone(&entries[i].value),
+                                   &fields);
+        };
+        i = i + 1;
+    }
+    let temperature: Option<JsonT> =
+        ag_assoc_lit(entries, "temperature");
+    match temperature {
+        Some(value) => {
+            match value {
+                JsonT::JNumber(_) => {
+                    fields = ag_cons_field_lit(
+                        "temperature", json_t_clone(&value), &fields);
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    let top_p: Option<JsonT> = ag_assoc_lit(entries, "top_p");
+    match top_p {
+        Some(value) => {
+            match value {
+                JsonT::JNumber(_) => {
+                    fields = ag_cons_field_lit(
+                        "top_p", json_t_clone(&value), &fields);
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return fields;
+}
+
+fn ag_entry_permissions(legacy: bool, entries: &Vec<JsonTField>,
+                        rules: &Vec<JsonT>) -> Vec<JsonTField> {
+    let existing: Vec<JsonT> = Vec::new();
+    if !legacy {
+        let raw: Option<JsonT> = ag_assoc_lit(entries, "permissions");
+        match raw {
+            Some(value) => {
+                match value {
+                    JsonT::JArray(items) => {
+                        let i: i64 = 0;
+                        while i < len(items) {
+                            existing.push(
+                                ag_rename_rule_action(&items[i]));
+                            i = i + 1;
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            None => {}
+        }
+    };
+    if len(rules) == 0 && len(existing) == 0 {
+        if legacy {
+            return ag_remove_assoc_lit(entries, "permissions");
+        };
+        return ag_clone_fields(entries);
+    };
+    let merged: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        merged.push(json_t_clone(&rules[i]));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(existing) {
+        merged.push(json_t_clone(&existing[j]));
+        j = j + 1;
+    }
+    return ag_cons_field_lit("permissions", JsonT::JArray(merged),
+                             entries);
+}
+
+fn ag_rename_rule_action(item: &JsonT) -> JsonT {
+    let fields: AgFieldsOpt = ag_object_fields(item);
+    if !fields.has { return json_t_clone(item); };
+    let action: Option<JsonT> = ag_assoc_lit(&fields.fields, "action");
+    match action {
+        Some(value) => {
+            match value {
+                JsonT::JString(text) => {
+                    return JsonT::JObject(ag_cons_field_lit(
+                        "action",
+                        JsonT::JString(ag_renamed_tool(text)),
+                        &fields.fields));
+                },
+                _ => { return json_t_clone(item); }
+            }
+        },
+        None => { return json_t_clone(item); }
+    }
+    return json_t_clone(item);
+}
+
+fn ag_entry_request_body(entries: &Vec<JsonTField>,
+                         body_fields: &Vec<JsonTField>)
+    -> Vec<JsonTField> {
+    if len(body_fields) == 0 { return ag_clone_fields(entries); };
+    let request: Vec<JsonTField> = Vec::new();
+    let raw_request: Option<JsonT> = ag_assoc_lit(entries, "request");
+    match raw_request {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has { request = fields.fields; };
+        },
+        None => {}
+    }
+    let existing_body: Vec<JsonTField> = Vec::new();
+    let raw_body: Option<JsonT> = ag_assoc_lit(&request, "body");
+    match raw_body {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has { existing_body = fields.fields; };
+        },
+        None => {}
+    }
+    let body: Vec<JsonTField> = ag_clone_fields(body_fields);
+    let i: i64 = 0;
+    while i < len(existing_body) {
+        body = ag_cons_field(existing_body[i].key,
+                             json_t_clone(&existing_body[i].value),
+                             &body);
+        i = i + 1;
+    }
+    let new_request: Vec<JsonTField> = ag_cons_field_lit(
+        "body", JsonT::JObject(ag_rev_fields(&body)), &request);
+    return ag_cons_field_lit("request", JsonT::JObject(new_request),
+                             entries);
+}
+
+fn ag_entry_model(legacy: bool,
+                  entries_in: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let entries: Vec<JsonTField> = ag_clone_fields(entries_in);
+    let separate_variant: Option<Str> = None;
+    if legacy {
+        let raw_variant: Option<JsonT> =
+            ag_assoc_lit(&entries, "variant");
+        match raw_variant {
+            Some(found) => {
+                separate_variant = json_as_string(&found);
+            },
+            None => {}
+        }
+    };
+    entries = ag_remove_assoc_lit(&entries, "variant");
+    let raw_model: Option<JsonT> = ag_assoc_lit(&entries, "model");
+    match raw_model {
+        Some(model) => {
+            let selection: Option<JsonT> = ag_normalize_selection(
+                false, separate_variant, &model);
+            match selection {
+                Some(selected) => {
+                    entries = ag_cons_field_lit("model", selected,
+                                                &entries);
+                },
+                None => {
+                    if legacy {
+                        entries =
+                            ag_remove_assoc_lit(&entries, "model");
+                    };
+                }
+            }
+        },
+        None => {}
+    }
+    return entries;
+}
+
+fn ag_entry_prompt(entries_in: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let entries: Vec<JsonTField> = ag_clone_fields(entries_in);
+    let prompt: Option<JsonT> = ag_assoc_lit(&entries, "prompt");
+    let system: Option<JsonT> = ag_assoc_lit(&entries, "system");
+    match prompt {
+        Some(prompt_value) => {
+            match system {
+                Some(_) => {
+                    entries = ag_remove_assoc_lit(&entries, "prompt");
+                },
+                None => {
+                    let without_prompt: Vec<JsonTField> =
+                        ag_remove_assoc_lit(&entries, "prompt");
+                    entries = ag_cons_field_lit(
+                        "system", prompt_value, &without_prompt);
+                }
+            }
+        },
+        None => {}
+    }
+    return entries;
+}
+
+fn ag_entry_legacy_fields(
+    entries_in: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let entries: Vec<JsonTField> = ag_legacy_rename_field(
+        entries_in, ag_s("disable"), ag_s("disabled"));
+    entries = ag_legacy_rename_field(&entries, ag_s("maxSteps"),
+                                     ag_s("steps"));
+    let color: Option<JsonT> = ag_assoc_lit(&entries, "color");
+    match color {
+        Some(value) => {
+            match value {
+                JsonT::JString(text) => {
+                    if !cfg_valid_color(text) {
+                        entries = ag_cons_field_lit(
+                            "color",
+                            JsonT::JString(ag_s("#aaaaaa")),
+                            &entries);
+                    };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return entries;
+}
+
+fn ag_entry_strip(entries_in: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let entries: Vec<JsonTField> =
+        ag_remove_assoc_lit(entries_in, "temperature");
+    entries = ag_remove_assoc_lit(&entries, "top_p");
+    entries = ag_remove_assoc_lit(&entries, "options");
+    entries = ag_remove_assoc_lit(&entries, "name");
+    return entries;
+}
+
+fn ag_normalize_agent_entry(legacy: bool, value: &JsonT) -> JsonT {
+    let object: AgFieldsOpt = ag_object_fields(value);
+    if !object.has { return json_t_clone(value); };
+    let entries: Vec<JsonTField> =
+        ag_entry_model(legacy, &object.fields);
+    if legacy { entries = ag_entry_prompt(&entries); };
+    let body_fields: Vec<JsonTField> = Vec::new();
+    if legacy { body_fields = ag_legacy_body_fields(&entries); };
+    entries = ag_entry_strip(&entries);
+    if legacy { entries = ag_entry_legacy_fields(&entries); };
+    let rules: Vec<JsonT> = Vec::new();
+    if legacy { rules = ag_agent_rules(&entries); };
+    let without_permission: Vec<JsonTField> =
+        ag_remove_assoc_lit(&entries, "permission");
+    entries = ag_remove_assoc_lit(&without_permission, "tools");
+    entries = ag_entry_permissions(legacy, &entries, &rules);
+    entries = ag_entry_request_body(&entries, &body_fields);
+    return JsonT::JObject(entries);
+}
+
+fn ag_legacy_rename_field(entries: &Vec<JsonTField>, from: Str,
+                          to: Str) -> Vec<JsonTField> {
+    let raw: Option<JsonT> = ag_assoc(entries, from);
+    match raw {
+        Some(value) => {
+            let existing: Option<JsonT> = ag_assoc(entries, to);
+            let missing: bool = match existing {
+                Some(_) => { false },
+                None => { true }
+            };
+            if missing {
+                let without_from: Vec<JsonTField> =
+                    ag_remove_assoc(entries, from);
+                return ag_cons_field(to, value, &without_from);
+            };
+            return ag_remove_assoc(entries, from);
+        },
+        None => { return ag_clone_fields(entries); }
+    }
+    return ag_clone_fields(entries);
+}
+
+// Agents leaf filter: any invalid leaf drops the whole
+// agent; color alone is dropped silently first; unknown
+// keys are stripped; request keeps headers/body only.
+fn ag_positive_int(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JNumber(text) => {
+            match fe_parse_f64_bits(text) {
+                Some(bits) => {
+                    let number: f64 = f64_from_bits(bits);
+                    let magnitude: f64 = number;
+                    if magnitude < 0.0 {
+                        magnitude = 0.0 - magnitude;
+                    };
+                    number >= 1.0 && fe_is_integer(bits)
+                        && magnitude <= 9007199254740991.0
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn ag_selection_leaf(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JString(text) => { ins_contains_byte(text, 47) },
+        JsonT::JObject(fields) => {
+            let provider_ok: bool = match ag_assoc_lit(
+                &fields, "providerID") {
+                Some(found) => {
+                    match found {
+                        JsonT::JString(_) => { true },
+                        _ => { false }
+                    }
+                },
+                None => { false }
+            };
+            let model_ok: bool = match ag_assoc_lit(
+                &fields, "modelID") {
+                Some(found) => {
+                    match found {
+                        JsonT::JString(_) => { true },
+                        _ => { ag_model_string_leaf(&fields) }
+                    }
+                },
+                None => { ag_model_string_leaf(&fields) }
+            };
+            provider_ok && model_ok
+        },
+        _ => { false }
+    };
+}
+
+fn ag_model_string_leaf(fields: &Vec<JsonTField>) -> bool {
+    return match ag_assoc_lit(fields, "model") {
+        Some(found) => {
+            match found {
+                JsonT::JString(_) => { true },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn ag_rules_leaf(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JArray(items) => {
+            let ok: bool = true;
+            let i: i64 = 0;
+            while i < len(items) && ok {
+                if !ag_rule_leaf(&items[i]) { ok = false; };
+                i = i + 1;
+            }
+            ok
+        },
+        _ => { false }
+    };
+}
+
+fn ag_rule_leaf(item: &JsonT) -> bool {
+    let fields: AgFieldsOpt = ag_object_fields(item);
+    if !fields.has { return false; };
+    let action_ok: bool = ag_string_field(&fields.fields, "action");
+    let resource_ok: bool =
+        ag_string_field(&fields.fields, "resource");
+    let effect: Option<JsonT> =
+        ag_assoc_lit(&fields.fields, "effect");
+    let effect_ok: bool = match effect {
+        Some(found) => {
+            match found {
+                JsonT::JString(text) => { ag_valid_effect(text) },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    return action_ok && resource_ok && effect_ok;
+}
+
+fn ag_string_field(fields: &Vec<JsonTField>, key: string) -> bool {
+    return match ag_assoc_lit(fields, key) {
+        Some(found) => {
+            match found {
+                JsonT::JString(_) => { true },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn ag_leaf_valid(key: Str, value: &JsonT) -> bool {
+    if ag_eq_lit(key, "model") { return ag_selection_leaf(value); };
+    if ag_eq_lit(key, "system") || ag_eq_lit(key, "description") {
+        return match value {
+            JsonT::JString(_) => { true },
+            _ => { false }
+        };
+    };
+    if ag_eq_lit(key, "mode") {
+        return match value {
+            JsonT::JString(text) => {
+                ag_eq_lit(text, "subagent")
+                    || ag_eq_lit(text, "primary")
+                    || ag_eq_lit(text, "all")
+            },
+            _ => { false }
+        };
+    };
+    if ag_eq_lit(key, "hidden") || ag_eq_lit(key, "disabled") {
+        return match value {
+            JsonT::JBool(_) => { true },
+            _ => { false }
+        };
+    };
+    if ag_eq_lit(key, "color") {
+        return match value {
+            JsonT::JString(text) => { cfg_valid_color(text) },
+            _ => { false }
+        };
+    };
+    if ag_eq_lit(key, "steps") { return ag_positive_int(value); };
+    if ag_eq_lit(key, "permissions") {
+        return ag_rules_leaf(value);
+    };
+    return true;
+}
+
+struct AgLeafResult { valid: bool, fields: Vec<JsonTField> }
+
+fn ag_leaf_known_keys() -> Vec<Str> {
+    let known: Vec<Str> = Vec::new();
+    known.push(ag_s("model"));
+    known.push(ag_s("request"));
+    known.push(ag_s("system"));
+    known.push(ag_s("description"));
+    known.push(ag_s("mode"));
+    known.push(ag_s("hidden"));
+    known.push(ag_s("color"));
+    known.push(ag_s("steps"));
+    known.push(ag_s("disabled"));
+    known.push(ag_s("permissions"));
+    return known;
+}
+
+fn ag_leaf_stage_a(fields_in: &Vec<JsonTField>) -> AgLeafResult {
+    let fields: Vec<JsonTField> = ag_clone_fields(fields_in);
+    let color: Option<JsonT> = ag_assoc_lit(&fields, "color");
+    match color {
+        Some(value) => {
+            let color_ok: bool = match value {
+                JsonT::JString(text) => { cfg_valid_color(text) },
+                _ => { false }
+            };
+            if !color_ok {
+                fields = ag_remove_assoc_lit(&fields, "color");
+            };
+        },
+        None => {}
+    }
+    let known: Vec<Str> = ag_leaf_known_keys();
+    let kept: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ag_str_in(&known, fields[i].key) {
+            kept.push(JsonTField {
+                key: fields[i].key,
+                value: json_t_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    fields = kept;
+    let valid: bool = true;
+    let filtered: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(fields) {
+        if ag_eq_lit(fields[j].key, "request")
+            || ag_leaf_valid(fields[j].key, &fields[j].value) {
+            filtered.push(JsonTField {
+                key: fields[j].key,
+                value: json_t_clone(&fields[j].value),
+            });
+        } else {
+            valid = false;
+        };
+        j = j + 1;
+    }
+    return AgLeafResult { valid: valid, fields: filtered };
+}
+
+fn ag_leaf_stage_b(fields_in: &Vec<JsonTField>,
+                   valid_in: bool) -> AgLeafResult {
+    let fields: Vec<JsonTField> = ag_clone_fields(fields_in);
+    let valid: bool = valid_in;
+    // nested_filter request
+    let request: Option<JsonT> = ag_assoc_lit(&fields, "request");
+    match request {
+        Some(value) => {
+            let inner: AgFieldsOpt = ag_object_fields(&value);
+            if inner.has {
+                let inner_kept: Vec<JsonTField> = Vec::new();
+                let k: i64 = 0;
+                while k < len(inner.fields) {
+                    let key: Str = inner.fields[k].key;
+                    if ag_eq_lit(key, "headers") {
+                        if ag_string_record(&inner.fields[k].value) {
+                            inner_kept.push(JsonTField {
+                                key: key,
+                                value: json_t_clone(
+                                    &inner.fields[k].value),
+                            });
+                        } else {
+                            valid = false;
+                        };
+                    } else if ag_eq_lit(key, "body") {
+                        if ag_is_object(&inner.fields[k].value) {
+                            inner_kept.push(JsonTField {
+                                key: key,
+                                value: json_t_clone(
+                                    &inner.fields[k].value),
+                            });
+                        } else {
+                            valid = false;
+                        };
+                    };
+                    k = k + 1;
+                }
+                fields = ag_cons_field_lit(
+                    "request", JsonT::JObject(inner_kept), &fields);
+            } else {
+                valid = false;
+                fields = ag_remove_assoc_lit(&fields, "request");
+            };
+        },
+        None => {}
+    }
+    return AgLeafResult { valid: valid, fields: fields };
+}
+
+fn ag_leaf_stage_c(fields_in: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = ag_clone_fields(fields_in);
+    let permissions: Option<JsonT> =
+        ag_assoc_lit(&fields, "permissions");
+    match permissions {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => {
+                    let stripped: Vec<JsonT> = Vec::new();
+                    let m: i64 = 0;
+                    while m < len(items) {
+                        stripped.push(
+                            ag_strip_rule_keys(&items[m]));
+                        m = m + 1;
+                    }
+                    fields = ag_cons_field_lit(
+                        "permissions", JsonT::JArray(stripped),
+                        &fields);
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return fields;
+}
+
+
+fn ag_agent_leaf_filter(fields_in: &Vec<JsonTField>) -> AgLeafResult {
+    let stage_a: AgLeafResult = ag_leaf_stage_a(fields_in);
+    let stage_b: AgLeafResult =
+        ag_leaf_stage_b(&stage_a.fields, stage_a.valid);
+    if !stage_b.valid {
+        return AgLeafResult { valid: false, fields: Vec::new() };
+    };
+    return AgLeafResult {
+        valid: true,
+        fields: ag_leaf_stage_c(&stage_b.fields),
+    };
+}
+
+fn ag_string_record(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JObject(fields) => {
+            let ok: bool = true;
+            let i: i64 = 0;
+            while i < len(fields) && ok {
+                match fields[i].value {
+                    JsonT::JString(_) => {},
+                    _ => { ok = false; }
+                }
+                i = i + 1;
+            }
+            ok
+        },
+        _ => { false }
+    };
+}
+
+fn ag_strip_rule_keys(item: &JsonT) -> JsonT {
+    let fields: AgFieldsOpt = ag_object_fields(item);
+    if !fields.has { return json_t_clone(item); };
+    let kept: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields.fields) {
+        let key: Str = fields.fields[i].key;
+        if ag_eq_lit(key, "action") || ag_eq_lit(key, "resource")
+            || ag_eq_lit(key, "effect") {
+            kept.push(JsonTField {
+                key: key,
+                value: json_t_clone(&fields.fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return JsonT::JObject(kept);
+}
+
+// normalize_legacy restricted to agent documents: the
+// legacy "agent" map merges into "agents" (native wins in
+// place), each entry normalizes (legacy flag from origin),
+// then the agents leaf filter runs and only Info fields
+// survive at the top level (here: "agents" alone).
+struct AgDocState {
+    fields: Vec<JsonTField>,
+    legacy_names: Vec<Str>,
+    native_names: Vec<Str>,
+}
+
+fn ag_doc_names(entries: &Vec<JsonTField>) -> Vec<Str> {
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        names.push(entries[i].key);
+        i = i + 1;
+    }
+    return names;
+}
+
+fn ag_replace_field(fields: &Vec<JsonTField>, key: Str,
+                    value: &JsonT) -> Vec<JsonTField> {
+    let replaced: Vec<JsonTField> = Vec::new();
+    let m: i64 = 0;
+    while m < len(fields) {
+        if ag_eq(fields[m].key, key) {
+            replaced.push(JsonTField {
+                key: key,
+                value: json_t_clone(value),
+            });
+        } else {
+            replaced.push(JsonTField {
+                key: fields[m].key,
+                value: json_t_clone(&fields[m].value),
+            });
+        };
+        m = m + 1;
+    }
+    return replaced;
+}
+
+fn ag_doc_merge_legacy(fields_in: &Vec<JsonTField>,
+                       legacy_agents: &Vec<JsonTField>)
+    -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = ag_clone_fields(fields_in);
+    if len(legacy_agents) == 0 { return fields; };
+    let native: Vec<JsonTField> = Vec::new();
+    let raw: Option<JsonT> = ag_assoc_lit(&fields, "agents");
+    match raw {
+        Some(value) => {
+            let entries: AgFieldsOpt = ag_object_fields(&value);
+            if entries.has { native = entries.fields; };
+        },
+        None => {}
+    }
+    let merged: Vec<JsonTField> = ag_clone_fields(legacy_agents);
+    let k: i64 = 0;
+    while k < len(native) {
+        if ag_mem_assoc(&merged, native[k].key) {
+            merged = ag_replace_field(&merged, native[k].key,
+                                      &native[k].value);
+        } else {
+            merged.push(JsonTField {
+                key: native[k].key,
+                value: json_t_clone(&native[k].value),
+            });
+        };
+        k = k + 1;
+    }
+    return ag_cons_field_lit("agents", JsonT::JObject(merged),
+                             &fields);
+}
+
+fn ag_doc_prepare(document: &JsonT) -> AgDocState {
+    let object: AgFieldsOpt = ag_object_fields(document);
+    let fields: Vec<JsonTField> = object.fields;
+    let legacy_agents: Vec<JsonTField> = Vec::new();
+    let legacy_raw: Option<JsonT> = ag_assoc_lit(&fields, "agent");
+    match legacy_raw {
+        Some(value) => {
+            let entries: AgFieldsOpt = ag_object_fields(&value);
+            if entries.has { legacy_agents = entries.fields; };
+        },
+        None => {}
+    }
+    fields = ag_remove_assoc_lit(&fields, "agent");
+    fields = ag_remove_assoc_lit(&fields, "mode");
+    fields = ag_remove_assoc_lit(&fields, "small_model");
+    let native_names: Vec<Str> = Vec::new();
+    let native_raw: Option<JsonT> = ag_assoc_lit(&fields, "agents");
+    match native_raw {
+        Some(value) => {
+            let entries: AgFieldsOpt = ag_object_fields(&value);
+            if entries.has {
+                native_names = ag_doc_names(&entries.fields);
+            };
+        },
+        None => {}
+    }
+    return AgDocState {
+        fields: ag_doc_merge_legacy(&fields, &legacy_agents),
+        legacy_names: ag_doc_names(&legacy_agents),
+        native_names: native_names,
+    };
+}
+
+fn ag_doc_normalize_entries(state: &AgDocState) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = ag_clone_fields(&state.fields);
+    let agents_raw: Option<JsonT> = ag_assoc_lit(&fields, "agents");
+    match agents_raw {
+        Some(value) => {
+            let entries: AgFieldsOpt = ag_object_fields(&value);
+            if entries.has {
+                let normalized: Vec<JsonTField> = Vec::new();
+                let k: i64 = 0;
+                while k < len(entries.fields) {
+                    let name: Str = entries.fields[k].key;
+                    let legacy: bool =
+                        ag_str_in(&state.legacy_names, name)
+                        && !ag_str_in(&state.native_names, name);
+                    normalized.push(JsonTField {
+                        key: name,
+                        value: ag_normalize_agent_entry(
+                            legacy, &entries.fields[k].value),
+                    });
+                    k = k + 1;
+                }
+                return ag_cons_field_lit(
+                    "agents", JsonT::JObject(normalized), &fields);
+            };
+        },
+        None => {}
+    }
+    return fields;
+}
+
+fn ag_doc_leaf_entries(fields_in: &Vec<JsonTField>)
+    -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = ag_clone_fields(fields_in);
+    // Malformed collection roots are omitted.
+    let agents_check: Option<JsonT> = ag_assoc_lit(&fields, "agents");
+    match agents_check {
+        Some(value) => {
+            if !ag_is_object(&value) {
+                return ag_remove_assoc_lit(&fields, "agents");
+            };
+        },
+        None => {}
+    }
+    let agents_leaf: Option<JsonT> = ag_assoc_lit(&fields, "agents");
+    match agents_leaf {
+        Some(value) => {
+            let entries: AgFieldsOpt = ag_object_fields(&value);
+            if entries.has {
+                let kept: Vec<JsonTField> = Vec::new();
+                let k: i64 = 0;
+                while k < len(entries.fields) {
+                    let entry: AgFieldsOpt =
+                        ag_object_fields(&entries.fields[k].value);
+                    if entry.has {
+                        let result: AgLeafResult =
+                            ag_agent_leaf_filter(&entry.fields);
+                        if result.valid {
+                            kept.push(JsonTField {
+                                key: entries.fields[k].key,
+                                value: JsonT::JObject(result.fields),
+                            });
+                        };
+                    };
+                    k = k + 1;
+                }
+                return ag_cons_field_lit(
+                    "agents", JsonT::JObject(kept), &fields);
+            };
+        },
+        None => {}
+    }
+    return fields;
+}
+
+fn ag_normalize_agent_document(document: &JsonT) -> JsonT {
+    if !ag_is_object(document) {
+        return JsonT::JObject(Vec::new());
+    };
+    let state: AgDocState = ag_doc_prepare(document);
+    let fields: Vec<JsonTField> = ag_doc_normalize_entries(&state);
+    let leafed: Vec<JsonTField> = ag_doc_leaf_entries(&fields);
+    // Info-field strip: only "agents" can be present here.
+    let out: Vec<JsonTField> = Vec::new();
+    let m: i64 = 0;
+    while m < len(leafed) {
+        if ag_eq_lit(leafed[m].key, "agents") {
+            out.push(JsonTField {
+                key: leafed[m].key,
+                value: json_t_clone(&leafed[m].value),
+            });
+        };
+        m = m + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+// ---------- Markdown agent files ----------
+
+fn ag_agent_native_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ag_s("permissions"));
+    out.push(ag_s("request"));
+    out.push(ag_s("system"));
+    out.push(ag_s("disabled"));
+    return out;
+}
+
+fn ag_agent_known_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ag_s("name"));
+    out.push(ag_s("variant"));
+    out.push(ag_s("model"));
+    out.push(ag_s("request"));
+    out.push(ag_s("system"));
+    out.push(ag_s("description"));
+    out.push(ag_s("mode"));
+    out.push(ag_s("hidden"));
+    out.push(ag_s("color"));
+    out.push(ag_s("steps"));
+    out.push(ag_s("disabled"));
+    out.push(ag_s("permissions"));
+    return out;
+}
+
+fn ag_md_none(raised: bool) -> AgMdResult {
+    let empty_agent: CfgAgent = CfgAgent {
+        model: None,
+        request: None,
+        system: None,
+        description: None,
+        mode: None,
+        hidden: None,
+        color: None,
+        steps: None,
+        disabled: None,
+        permissions: None,
+    };
+    return AgMdResult {
+        has: false,
+        raised: raised,
+        name: ag_s(""),
+        agent: empty_agent,
+    };
+}
+
+fn ag_md_name_from_path(directory: Str, filepath: Str) -> Str {
+    let relative: Str = filepath;
+    if ag_len(filepath) > ag_len(directory)
+        && ag_eq(ag_sub(filepath, 0, ag_len(directory)), directory) {
+        let rest: Str = ag_sub(filepath, ag_len(directory),
+                               ag_len(filepath) - ag_len(directory));
+        if ag_len(rest) != 0 && ag_byte(rest, 0) == 47 {
+            relative = ag_sub(rest, 1, ag_len(rest) - 1);
+        } else {
+            relative = rest;
+        };
+    };
+    let prefixes: Vec<Str> = Vec::new();
+    prefixes.push(ag_s("agent/"));
+    prefixes.push(ag_s("agents/"));
+    prefixes.push(ag_s("mode/"));
+    prefixes.push(ag_s("modes/"));
+    let i: i64 = 0;
+    while i < len(prefixes) {
+        let prefix: Str = prefixes[i];
+        if ag_len(relative) > ag_len(prefix)
+            && ag_eq(ag_sub(relative, 0, ag_len(prefix)), prefix) {
+            relative = ag_sub(relative, ag_len(prefix),
+                              ag_len(relative) - ag_len(prefix));
+        };
+        i = i + 1;
+    }
+    if ins_check_suffix(relative, ag_s(".md")) {
+        return ag_sub(relative, 0, ag_len(relative) - 3);
+    };
+    return relative;
+}
+
+fn ag_md_name(fields: &Vec<InYamlField>, directory: Str,
+              filepath: Str) -> Str {
+    // List.assoc_opt "name": the first name field decides;
+    // a non-string first name falls back to the path even
+    // if a later name is a string.
+    let j: i64 = 0;
+    while j < len(fields) {
+        if ag_eq_lit(fields[j].key, "name") {
+            if fields[j].value.kind == 0 {
+                return fields[j].value.s;
+            };
+            return ag_md_name_from_path(directory, filepath);
+        };
+        j = j + 1;
+    }
+    return ag_md_name_from_path(directory, filepath);
+}
+
+fn ag_md_is_legacy(fields: &Vec<InYamlField>) -> bool {
+    let known: Vec<Str> = ag_agent_known_keys();
+    let native_keys: Vec<Str> = ag_agent_native_keys();
+    let has_unsupported: bool = false;
+    let has_native: bool = false;
+    let k: i64 = 0;
+    while k < len(fields) {
+        if !ag_str_in(&known, fields[k].key) {
+            has_unsupported = true;
+        };
+        if ag_str_in(&native_keys, fields[k].key) {
+            has_native = true;
+        };
+        k = k + 1;
+    }
+    return has_unsupported && !has_native;
+}
+
+fn ag_md_entries(fields: &Vec<InYamlField>) -> Vec<JsonTField> {
+    let entries: Vec<JsonTField> = Vec::new();
+    let m: i64 = 0;
+    while m < len(fields) {
+        entries.push(JsonTField {
+            key: fields[m].key,
+            value: ins_yaml_to_json(&fields[m].value),
+        });
+        m = m + 1;
+    }
+    return ag_join_legacy_variant(&entries);
+}
+
+fn ag_md_lookup(decoded: &CfgDecodeResult, name: Str,
+                primary: bool) -> AgMdResult {
+    if !decoded.ok { return ag_md_none(false); };
+    if !decoded.info.has_agents { return ag_md_none(false); };
+    let a: i64 = 0;
+    while a < len(decoded.info.agents) {
+        if ag_eq(decoded.info.agents[a].name, name) {
+            let agent: CfgAgent =
+                cfg_clone_agent(&decoded.info.agents[a].agent);
+            if primary { agent.mode = Some(ag_s("primary")); };
+            return AgMdResult {
+                has: true,
+                raised: false,
+                name: name,
+                agent: agent,
+            };
+        };
+        a = a + 1;
+    }
+    return ag_md_none(false);
+}
+
+fn ag_parse_agent_markdown(anchors: &Vec<InAnchorTable>,
+                           directory: Str, filepath: Str,
+                           primary: bool,
+                           content: Str) -> AgMdResult {
+    if ag_len(content) == 0 { return ag_md_none(false); };
+    let parsed: InMarkdown = ins_parse_markdown(anchors, content);
+    if parsed.raised { return ag_md_none(true); };
+    if !parsed.has { return ag_md_none(false); };
+    let fields: Vec<InYamlField> = parsed.frontmatter.fields;
+    let name: Str = ag_md_name(&fields, directory, filepath);
+    let legacy: bool = ag_md_is_legacy(&fields);
+    let entries: Vec<JsonTField> = ag_md_entries(&fields);
+    let document: JsonT = ag_md_document(name, legacy, &entries,
+                                         parsed.body);
+    let normalized: JsonT = ag_normalize_agent_document(&document);
+    let decoded: CfgDecodeResult = cfg_decode(&normalized);
+    return ag_md_lookup(&decoded, name, primary);
+}
+
+fn ag_join_legacy_variant(entries: &Vec<JsonTField>)
+    -> Vec<JsonTField> {
+    let model: Option<JsonT> = ag_assoc_lit(entries, "model");
+    let variant: Option<JsonT> = ag_assoc_lit(entries, "variant");
+    match model {
+        Some(model_value) => {
+            match variant {
+                Some(variant_value) => {
+                    match model_value {
+                        JsonT::JString(model_text) => {
+                            match variant_value {
+                                JsonT::JString(variant_text) => {
+                                    if !ins_contains_byte(
+                                            model_text, 35)
+                                        && ag_len(variant_text) != 0
+                                        && !ins_contains_byte(
+                                            variant_text, 35) {
+                                        return ag_cons_field_lit(
+                                            "model",
+                                            JsonT::JString(ag_cat(
+                                                ag_cat(model_text,
+                                                       ag_s("#")),
+                                                variant_text)),
+                                            entries);
+                                    };
+                                },
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return ag_clone_fields(entries);
+}
+
+fn ag_md_inner(legacy: bool, entries: &Vec<JsonTField>,
+               body: Str) -> Vec<JsonTField> {
+    let trimmed: Str = ins_trim(body);
+    if legacy {
+        let without_prompt: Vec<JsonTField> =
+            ag_remove_assoc_lit(entries, "prompt");
+        return ag_cons_field_lit(
+            "prompt", JsonT::JString(trimmed), &without_prompt);
+    };
+    let without_system: Vec<JsonTField> =
+        ag_remove_assoc_lit(entries, "system");
+    return ag_cons_field_lit(
+        "system", JsonT::JString(trimmed), &without_system);
+}
+
+fn ag_wrap_agents(legacy: bool,
+                  named: Vec<JsonTField>) -> JsonT {
+    let outer: Vec<JsonTField> = Vec::new();
+    if legacy {
+        outer.push(JsonTField {
+            key: ag_s("agent"), value: JsonT::JObject(named) });
+    } else {
+        outer.push(JsonTField {
+            key: ag_s("agents"), value: JsonT::JObject(named) });
+    };
+    return JsonT::JObject(outer);
+}
+
+fn ag_md_document(name: Str, legacy: bool,
+                  entries: &Vec<JsonTField>, body: Str) -> JsonT {
+    let inner: Vec<JsonTField> = ag_md_inner(legacy, entries, body);
+    let named: Vec<JsonTField> = Vec::new();
+    named.push(JsonTField {
+        key: name, value: JsonT::JObject(inner) });
+    return ag_wrap_agents(legacy, named);
+}
+
+fn ag_legacy_agent_options(entries: &Vec<JsonTField>)
+    -> Vec<JsonTField> {
+    let known: Vec<Str> = Vec::new();
+    known.push(ag_s("name"));
+    known.push(ag_s("model"));
+    known.push(ag_s("variant"));
+    known.push(ag_s("temperature"));
+    known.push(ag_s("top_p"));
+    known.push(ag_s("prompt"));
+    known.push(ag_s("tools"));
+    known.push(ag_s("disable"));
+    known.push(ag_s("description"));
+    known.push(ag_s("mode"));
+    known.push(ag_s("hidden"));
+    known.push(ag_s("options"));
+    known.push(ag_s("color"));
+    known.push(ag_s("steps"));
+    known.push(ag_s("maxSteps"));
+    known.push(ag_s("permission"));
+    let options: Vec<JsonTField> = Vec::new();
+    let raw: Option<JsonT> = ag_assoc_lit(entries, "options");
+    match raw {
+        Some(value) => {
+            let fields: AgFieldsOpt = ag_object_fields(&value);
+            if fields.has { options = fields.fields; };
+        },
+        None => {}
+    }
+    let acc: Vec<JsonTField> = options;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !ag_str_in(&known, entries[i].key) {
+            acc = ag_cons_field(entries[i].key,
+                                json_t_clone(&entries[i].value),
+                                &acc);
+        };
+        i = i + 1;
+    }
+    return ag_rev_fields(&acc);
+}
+
+// ---------- documents_of_directory (host table) ----------
+
+fn ag_host_node(host: &AgHost, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.nodes) {
+        if ag_eq(host.nodes[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ag_host_read(host: &AgHost, path: Str) -> InStrOpt {
+    let index: i64 = ag_host_node(host, path);
+    if index < 0 { return ins_none(); };
+    if !host.nodes[index].read_ok { return ins_none(); };
+    return ins_some(host.nodes[index].content);
+}
+
+fn ag_host_is_dir(host: &AgHost, path: Str) -> bool {
+    let index: i64 = ag_host_node(host, path);
+    if index < 0 { return false; };
+    return host.nodes[index].kind == 1;
+}
+
+fn ag_host_realpath(host: &AgHost, path: Str) -> Str {
+    let index: i64 = ag_host_node(host, path);
+    if index >= 0 && host.nodes[index].has_realpath {
+        return host.nodes[index].realpath;
+    };
+    return path;
+}
+
+fn ag_host_readdir(host: &AgHost, dir: Str) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(host.dirs) {
+        if ag_eq(host.dirs[i].path, dir) {
+            if !host.dirs[i].ok { return Vec::new(); };
+            return ins_strs_copy(&host.dirs[i].entries);
+        };
+        i = i + 1;
+    }
+    return Vec::new();
+}
+
+struct AgWalkState {
+    visited: Vec<Str>,
+    files: Vec<Str>,
+    raised: bool,
+}
+
+fn ag_walk(host: &AgHost, state: &Vec<AgWalkState>,
+           dir: Str) -> void {
+    let real: Str = ag_host_realpath(host, dir);
+    if ag_str_in(&state[0].visited, real) { return; };
+    state[0].visited.push(real);
+    let entries: Vec<Str> = ag_host_readdir(host, dir);
+    let i: i64 = 0;
+    while i < len(entries) {
+        let entry: Str = entries[i];
+        if !ag_eq_lit(entry, "node_modules")
+            && !ag_eq_lit(entry, ".git") {
+            let path: Str = ins_join_path(dir, entry);
+            if ag_host_is_dir(host, path) {
+                ag_walk(host, state, path);
+            } else if ins_check_suffix(entry, ag_s(".md")) {
+                // path :: acc (prepend)
+                let next: Vec<Str> = Vec::new();
+                next.push(path);
+                let j: i64 = 0;
+                while j < len(state[0].files) {
+                    next.push(state[0].files[j]);
+                    j = j + 1;
+                }
+                state[0].files = next;
+            };
+        };
+        i = i + 1;
+    }
+}
+
+fn ag_shallow(host: &AgHost, dir: Str) -> Vec<Str> {
+    let entries: Vec<Str> = ag_host_readdir(host, dir);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if ins_check_suffix(entries[i], ag_s(".md")) {
+            out.push(ins_join_path(dir, entries[i]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ag_collect_one(host: &AgHost, anchors: &Vec<InAnchorTable>,
+                  directory: Str, primary: bool, filepath: Str,
+                  docs: &Vec<CfgInfo>) -> bool {
+    let content: InStrOpt = ag_host_read(host, filepath);
+    if !content.has { return false; };
+    let parsed: AgMdResult = ag_parse_agent_markdown(
+        anchors, directory, filepath, primary, content.value);
+    if parsed.raised { return true; };
+    if parsed.has {
+        cfg_info_push_empty(docs);
+        let idx: i64 = len(docs) - 1;
+        docs[idx].has_agents = true;
+        let named: Vec<CfgAgentNamed> = Vec::new();
+        named.push(CfgAgentNamed {
+            name: parsed.name,
+            agent: parsed.agent,
+        });
+        docs[idx].agents = named;
+    };
+    return false;
+}
+
+fn ag_collect(host: &AgHost, anchors: &Vec<InAnchorTable>,
+              directory: Str, primary: bool,
+              files: &Vec<Str>, docs: &Vec<CfgInfo>) -> bool {
+    let sorted: Vec<Str> = ins_sort_strs(files);
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if ag_collect_one(host, anchors, directory, primary,
+                          sorted[i], docs) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ag_strs_concat(a: &Vec<Str>, b: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(b) { out.push(b[j]); j = j + 1; }
+    return out;
+}
+
+fn ag_walk_files(host: &AgHost, directory: Str) -> Vec<Str> {
+    let state: Vec<AgWalkState> = Vec::new();
+    state.push(AgWalkState {
+        visited: Vec::new(),
+        files: Vec::new(),
+        raised: false,
+    });
+    ag_walk(host, &state, ins_join_path(directory, ag_s("agent")));
+    let agent_files: Vec<Str> = ins_strs_copy(&state[0].files);
+    state[0].files = Vec::new();
+    ag_walk(host, &state, ins_join_path(directory, ag_s("agents")));
+    let agents_files: Vec<Str> = ins_strs_copy(&state[0].files);
+    return ag_strs_concat(&agent_files, &agents_files);
+}
+
+fn ag_shallow_files(host: &AgHost, directory: Str) -> Vec<Str> {
+    let mode_files: Vec<Str> =
+        ag_shallow(host, ins_join_path(directory, ag_s("mode")));
+    let modes_files: Vec<Str> =
+        ag_shallow(host, ins_join_path(directory, ag_s("modes")));
+    return ag_strs_concat(&mode_files, &modes_files);
+}
+
+fn ag_docs_result(raised: bool,
+                  docs: &Vec<CfgInfo>) -> AgDocsResult {
+    let cloned: Vec<CfgInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(docs) {
+        cfg_info_push_empty(&cloned);
+        cfg_clone_info_into(&cloned, i, &docs[i]);
+        i = i + 1;
+    }
+    return AgDocsResult { raised: raised, docs: cloned };
+}
+
+fn ag_documents_walk(host: &AgHost,
+                     anchors: &Vec<InAnchorTable>,
+                     directory: Str,
+                     docs: &Vec<CfgInfo>) -> bool {
+    let walk_files: Vec<Str> = ag_walk_files(host, directory);
+    return ag_collect(host, anchors, directory, false,
+                      &walk_files, docs);
+}
+
+fn ag_documents_shallow(host: &AgHost,
+                        anchors: &Vec<InAnchorTable>,
+                        directory: Str,
+                        docs: &Vec<CfgInfo>) -> bool {
+    let shallow_files: Vec<Str> = ag_shallow_files(host, directory);
+    return ag_collect(host, anchors, directory, true,
+                      &shallow_files, docs);
+}
+
+fn ag_documents_of_directory(host: &AgHost,
+                             anchors: &Vec<InAnchorTable>,
+                             directory: Str) -> AgDocsResult {
+    let docs: Vec<CfgInfo> = Vec::new();
+    let raised: bool =
+        ag_documents_walk(host, anchors, directory, &docs);
+    if !raised {
+        raised = ag_documents_shallow(host, anchors, directory,
+                                      &docs);
+    };
+    return ag_docs_result(raised, &docs);
+}
