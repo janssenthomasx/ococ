@@ -1,0 +1,485 @@
+// Differential harness for codemode_ocaml: mirrors
+// oracle_codemode_ocaml.ml case by case with the scripted CoHost.
+@import "../src/codemode_ocaml.sla";
+
+fn h_scenario(name: Str) {
+    str_println(str_cat(co_s("== "), name));
+}
+
+fn h_dump_str(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92);
+            out.push((48 + (b / 100)) as u8);
+            out.push((48 + ((b / 10) % 10)) as u8);
+            out.push((48 + (b % 10)) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn h_ctx(state: &CoState, kind: i64) -> CoContext {
+    let extensions: Vec<Str> = Vec::new();
+    if kind != 1 {
+        extensions.push(co_s("fetch"));
+    };
+    if kind == 0 || kind == 3 || kind == 4 || kind == 5 {
+        extensions.push(co_s("agents"));
+        extensions.push(co_s("bun"));
+        extensions.push(co_s("path"));
+    };
+    let inputs: Vec<CoInputPair> = Vec::new();
+    inputs.push(CoInputPair { name: co_s("name"), value: co_s("world") });
+    inputs.push(CoInputPair { name: co_s("n"), value: co_s("42") });
+    let bindings: Vec<CoBinding> = Vec::new();
+    if kind == 3 {
+        let v: i64 = co_value_json(state, Json::Int(10));
+        bindings.push(CoBinding { name: co_s("seeded"), value: v });
+    };
+    if kind == 4 {
+        let v: i64 = co_value_builtin(state, co_s("lostNative"));
+        bindings.push(CoBinding { name: co_s("oldfn"), value: v });
+    };
+    let directory: Str = co_s("/work/dir");
+    if kind == 5 {
+        directory = co_s("");
+    };
+    return CoContext { extensions: extensions, inputs: inputs, session_id: co_s("ses_test"), directory: directory, bindings: bindings };
+}
+
+fn h_dump_value(state: &CoState, v: i64) -> Str {
+    let val: CoValue = state.values[v];
+    if val.kind == 0 {
+        return co_json_to_string(&val.json);
+    };
+    if val.kind == 1 {
+        return co_s("<closure>");
+    };
+    if val.kind == 2 {
+        return str_cat(str_cat(co_s("<builtin "), val.name), co_s(">"));
+    };
+    return str_cat(str_cat(co_s("<response "), val.handle), co_s(">"));
+}
+
+fn h_print_result(state: &CoState, r: &CoRunResult) {
+    if r.ok {
+        str_println(str_cat(co_s("ok "), co_json_to_string(&r.value)));
+    } else {
+        str_println(str_cat(co_s("err "), h_dump_str(r.error)));
+    };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.bindings) {
+        parts.push(str_cat(str_cat(r.bindings[i].name, co_s("=")), h_dump_value(state, r.bindings[i].value)));
+        i = i + 1;
+    }
+    let joined: Str = co_s("");
+    i = 0;
+    while i < len(parts) {
+        if i > 0 {
+            joined = str_cat(joined, co_s(";"));
+        };
+        joined = str_cat(joined, parts[i]);
+        i = i + 1;
+    }
+    str_println(str_cat(str_cat(co_s("bindings ["), joined), co_s("]")));
+    i = 0;
+    while i < len(state.hostlog) {
+        str_println(str_cat(co_s("h "), state.hostlog[i]));
+        i = i + 1;
+    }
+}
+
+// kind: 0 full, 1 no extensions, 2 fetch only, 3 seeded,
+// 4 lostNative, 5 no directory
+fn h_case(label: Str, code: Str, kind: i64) {
+    h_scenario(label);
+    let state: CoState = co_state_new();
+    let ctx: CoContext = h_ctx(&state, kind);
+    let r: CoRunResult = co_run_with_bindings(&state, &ctx, code);
+    h_print_result(&state, &r);
+}
+
+fn h_run_only(label: Str, code: Str) {
+    h_scenario(label);
+    let state: CoState = co_state_new();
+    let ctx: CoContext = h_ctx(&state, 0);
+    let r: CoRunResult = co_run(&state, &ctx, code);
+    if r.ok {
+        str_println(str_cat(co_s("ok "), co_json_to_string(&r.value)));
+    } else {
+        str_println(str_cat(co_s("err "), h_dump_str(r.error)));
+    };
+    let i: i64 = 0;
+    while i < len(state.hostlog) {
+        str_println(str_cat(co_s("h "), state.hostlog[i]));
+        i = i + 1;
+    }
+}
+
+fn h_cases_0() {
+    h_case(co_s("lit_int"), co_s("42"), 0);
+    h_case(co_s("lit_str"), co_s("\"hi\""), 0);
+    h_case(co_s("lit_bool_null"), co_s("true"), 0);
+    h_case(co_s("arith_prec"), co_s("1 + 2 * 3 - 4 / 2"), 0);
+    h_case(co_s("arith_paren"), co_s("(1 + 2) * 3"), 0);
+    h_case(co_s("arith_mod"), co_s("17 mod 5"), 0);
+    h_case(co_s("arith_neg"), co_s("-5 + 3"), 0);
+    h_case(co_s("arith_unary_app"), co_s("-x"), 0);
+    h_case(co_s("div_zero"), co_s("1 / 0"), 0);
+    h_case(co_s("mod_zero"), co_s("1 mod 0"), 0);
+    h_case(co_s("int_div_trunc"), co_s("-7 / 2"), 0);
+    h_case(co_s("int_mod_sign"), co_s("-7 mod 3"), 0);
+    h_case(co_s("float_arith"), co_s("1.5 + 2.25"), 0);
+    h_case(co_s("float_div"), co_s("7.0 / 2"), 0);
+}
+
+fn h_cases_1() {
+    h_case(co_s("float_mod"), co_s("5.5 mod 2.0"), 0);
+    h_case(co_s("float_mod_neg"), co_s("-5.5 mod 2.0"), 0);
+    h_case(co_s("float_mixed"), co_s("1 + 0.5"), 0);
+    h_case(co_s("float_big"), co_s("1.0 / 3.0"), 0);
+    h_case(co_s("float_inf"), co_s("1.0 / 0.0"), 0);
+    h_case(co_s("float_nan"), co_s("0.0 / 0.0"), 0);
+    h_case(co_s("float_nan_eq"), co_s("0.0 / 0.0 = 0.0 / 0.0"), 0);
+    h_case(co_s("float_negzero_eq"), co_s("-0.0 = 0.0"), 0);
+    h_case(co_s("float_g_format"), co_s("\"\" ^ 0.00001234"), 0);
+    h_case(co_s("float_g_exp"), co_s("\"\" ^ 1234567.0"), 0);
+    h_case(co_s("cmp_ops"), co_s("3 < 4"), 0);
+    h_case(co_s("cmp_eq_str"), co_s("\"a\" = \"a\""), 0);
+    h_case(co_s("cmp_neq"), co_s("1 <> 2"), 0);
+    h_case(co_s("cmp_float"), co_s("2.5 >= 2.5"), 0);
+}
+
+fn h_cases_2() {
+    h_case(co_s("cmp_nonnum"), co_s("\"a\" < 1"), 0);
+    h_case(co_s("eq_array"), co_s("[1; 2] = [1; 2]"), 0);
+    h_case(co_s("eq_object"), co_s("{a = 1} = {a = 1}"), 0);
+    h_case(co_s("eq_mixed"), co_s("1 = 1.0"), 0);
+    h_case(co_s("concat_str"), co_s("\"a\" ^ \"b\" ^ \"c\""), 0);
+    h_case(co_s("concat_coerce"), co_s("\"n=\" ^ 42 ^ \" f=\" ^ 1.5 ^ \" b=\" ^ true"), 0);
+    h_case(co_s("concat_list"), co_s("\"\" ^ [1; 2]"), 0);
+    h_case(co_s("logic_and"), co_s("true && false"), 0);
+    h_case(co_s("logic_or"), co_s("false || true"), 0);
+    h_case(co_s("logic_short_and"), co_s("false && (1 / 0 = 0)"), 0);
+    h_case(co_s("logic_short_or"), co_s("true || (1 / 0 = 0)"), 0);
+    h_case(co_s("logic_truthy"), co_s("1 && \"x\""), 0);
+    h_case(co_s("not_op"), co_s("not false"), 0);
+    h_case(co_s("not_zero"), co_s("not 0"), 0);
+}
+
+fn h_cases_3() {
+    h_case(co_s("if_then"), co_s("if 1 < 2 then \"y\" else \"n\""), 0);
+    h_case(co_s("if_no_else"), co_s("if false then 1"), 0);
+    h_case(co_s("if_truthy_str"), co_s("if \"\" then 1 else 2"), 0);
+    h_case(co_s("if_truthy_null"), co_s("if null then 1 else 2"), 0);
+    h_case(co_s("let_in"), co_s("let x = 3 in x * x"), 0);
+    h_case(co_s("let_shadow"), co_s("let x = 1 in let x = 2 in x"), 0);
+    h_case(co_s("seq_semi"), co_s("let x = 1 ;; x + 1"), 0);
+    h_case(co_s("seq_expr"), co_s("1 ;; 2 ;; 3"), 0);
+    h_case(co_s("return_kw"), co_s("let x = 5 in return x"), 0);
+    h_case(co_s("return_top"), co_s("return 9"), 0);
+    h_case(co_s("empty_program"), co_s(""), 0);
+    h_case(co_s("only_let_eof"), co_s("let x = 7"), 0);
+    h_case(co_s("trailing_ignored"), co_s("1 )"), 0);
+    h_case(co_s("cmp_chain_trailing"), co_s("1 < 2 < 3"), 0);
+}
+
+fn h_cases_4() {
+    h_case(co_s("list_lit"), co_s("[1; 2; 3]"), 0);
+    h_case(co_s("list_empty"), co_s("[]"), 0);
+    h_case(co_s("tuple_lit"), co_s("(1, \"a\", true)"), 0);
+    h_case(co_s("record_lit"), co_s("{a = 1; b = \"x\"}"), 0);
+    h_case(co_s("record_str_key"), co_s("{\"k 1\" = 5}"), 0);
+    h_case(co_s("field_access"), co_s("let r = {a = 1; b = 2} in r.b"), 0);
+    h_case(co_s("field_missing"), co_s("let r = {a = 1} in r.zzz"), 0);
+    h_case(co_s("field_nonobj"), co_s("let r = 5 in r.a"), 0);
+    h_case(co_s("index_array"), co_s("[10; 20; 30].(1)"), 0);
+    h_case(co_s("index_array_oob"), co_s("[10].(5)"), 0);
+    h_case(co_s("index_string"), co_s("\"abc\".(1)"), 0);
+    h_case(co_s("index_object"), co_s("{a = 9}.[\"a\"]"), 0);
+    h_case(co_s("index_bad"), co_s("5.(0)"), 0);
+    h_case(co_s("json_literal"), co_s("{|{\"a\":[1,2.5,\"x\",true,null]}|}"), 0);
+}
+
+fn h_cases_5() {
+    h_case(co_s("json_literal_tag"), co_s("{|tag|{\"k\":1}|tag|}"), 0);
+    h_case(co_s("json_literal_bad"), co_s("{|{bad}|}"), 0);
+    h_case(co_s("fun_apply"), co_s("let f = fun x -> x + 1 in f 4"), 0);
+    h_case(co_s("fun_closure"), co_s("let a = 10 in let f = fun x -> x + a in f 5"), 0);
+    h_case(co_s("fun_unit"), co_s("let f = fun () -> 3 in f ()"), 0);
+    h_case(co_s("fun_curry"), co_s("let add = fun a -> fun b -> a + b in add 2 3"), 0);
+    h_case(co_s("call_nonfn"), co_s("let x = 5 in x 1"), 0);
+    h_case(co_s("unbound"), co_s("nosuchvar"), 0);
+    h_case(co_s("list_length"), co_s("List.length [1; 2; 3]"), 0);
+    h_case(co_s("list_length_bad"), co_s("List.length 5"), 0);
+    h_case(co_s("list_map"), co_s("List.map (fun x -> x * 2) [1; 2; 3]"), 0);
+    h_case(co_s("list_filter"), co_s("List.filter (fun x -> x > 1) [1; 2; 3]"), 0);
+    h_case(co_s("list_map_partial"), co_s("let d = List.map (fun x -> x + 1) in d [10]"), 0);
+    h_case(co_s("string_length"), co_s("String.length \"hello\""), 0);
+}
+
+fn h_cases_6() {
+    h_case(co_s("string_concat"), co_s("String.concat \", \" [\"a\"; \"b\"]"), 0);
+    h_case(co_s("string_concat_partial"), co_s("let j = String.concat \"-\" in j [\"x\"; \"y\"]"), 0);
+    h_case(co_s("unknown_builtin"), co_s("Json.length [1]"), 0);
+    h_case(co_s("session_id"), co_s("session_id"), 0);
+    h_case(co_s("sessionID"), co_s("sessionID"), 0);
+    h_case(co_s("inputs_field"), co_s("inputs.name"), 0);
+    h_case(co_s("inputs_all"), co_s("inputs"), 0);
+    h_case(co_s("log_call"), co_s("log \"hello\""), 0);
+    h_case(co_s("comment_nested"), co_s("(* outer (* inner *) still *) 5"), 0);
+    h_case(co_s("string_escapes"), co_s("\"a\\nb\\t\\\"q\\\"\\\\\""), 0);
+    h_case(co_s("string_unknown_escape"), co_s("\"a\\qb\""), 0);
+    h_case(co_s("number_underscore"), co_s("1_000 + 1"), 0);
+    h_case(co_s("number_float_underscore"), co_s("1.5_0"), 0);
+    h_case(co_s("ident_prime"), co_s("let x' = 3 in x'"), 0);
+    h_case(co_s("tool_read"), co_s("tools.read {|{\"path\":\"README.md\"}|}"), 0);
+}
+
+fn h_cases_7() {
+    h_case(co_s("tool_read_field"), co_s("let a = tools.read {|{\"path\":\"x\"}|} in a.content"), 0);
+    h_case(co_s("tool_grep_record"), co_s("tools.grep {pattern = \"TODO\"; path = \".\"}"), 0);
+    h_case(co_s("tool_echo"), co_s("tools.echo {n = 1; s = \"v\"}"), 0);
+    h_case(co_s("tool_fail"), co_s("tools.fail {}"), 0);
+    h_case(co_s("tool_unknown"), co_s("tools.nothere {}"), 0);
+    h_case(co_s("tool_ns_bracket"), co_s("tools.ns.[\"my-tool\"] {x = 1}"), 0);
+    h_case(co_s("tool_capital"), co_s("Tools.read {}"), 0);
+    h_case(co_s("tool_var_input"), co_s("let inp = {path = \"y\"} in tools.read inp"), 0);
+    h_case(co_s("search_call"), co_s("search \"cats\""), 0);
+    h_case(co_s("search_field"), co_s("let r = search \"cats\" in r.count"), 0);
+    h_case(co_s("json_of_string"), co_s("json_of_string \"{\\\"a\\\": 1}\""), 0);
+    h_case(co_s("json_of_string_jsonc"), co_s("json_of_string \"{// c\\n\\\"a\\\": [1,2,],}\""), 0);
+    h_case(co_s("json_of_string_dup"), co_s("json_of_string \"{\\\"a\\\":1,\\\"a\\\":2}\""), 0);
+    h_case(co_s("json_of_string_err"), co_s("json_of_string \"{bad\""), 0);
+}
+
+fn h_cases_8() {
+    h_case(co_s("json_of_string_err2"), co_s("json_of_string \"[1,2\""), 0);
+    h_case(co_s("json_of_string_num"), co_s("json_of_string \"1e3\""), 0);
+    h_case(co_s("json_of_string_bignum"), co_s("json_of_string \"9007199254740993\""), 0);
+    h_case(co_s("string_of_json"), co_s("string_of_json {a = [1; 2.5]}"), 0);
+    h_case(co_s("string_of_json_float"), co_s("string_of_json 0.1"), 0);
+    h_case(co_s("all_pure"), co_s("all [fun () -> 1 + 1; fun () -> 2 * 3]"), 0);
+    h_case(co_s("all_fail"), co_s("all [fun () -> 1; fun () -> 1 / 0; fun () -> 3]"), 0);
+    h_case(co_s("all_fail_first"), co_s("all [fun () -> 1 / 0; fun () -> nosuchvar]"), 0);
+    h_case(co_s("all_nonlist"), co_s("all 5"), 0);
+    h_case(co_s("all_nonfn"), co_s("all [5]"), 0);
+    h_case(co_s("all_empty"), co_s("all []"), 0);
+    h_case(co_s("fetch_string"), co_s("fetch \"http://x.test/ok\""), 0);
+    h_case(co_s("fetch_status"), co_s("let r = fetch \"http://x.test/ok\" in r.status"), 0);
+    h_case(co_s("fetch_body"), co_s("let r = fetch \"http://x.test/ok\" in r.body"), 0);
+}
+
+fn h_cases_9() {
+    h_case(co_s("fetch_text_field"), co_s("let r = fetch \"http://x.test/ok\" in r.text ()"), 0);
+    h_case(co_s("fetch_json_field"), co_s("let r = fetch \"http://x.test/ok\" in r.json ()"), 0);
+    h_case(co_s("fetch_read_field"), co_s("let r = fetch \"http://x.test/ok\" in r.read ()"), 0);
+    h_case(co_s("fetch_cancel_field"), co_s("let r = fetch \"http://x.test/ok\" in r.cancel ()"), 0);
+    h_case(co_s("fetch_plain"), co_s("let r = fetch \"http://x.test/plain\" in r.status"), 0);
+    h_case(co_s("fetch_object"), co_s("fetch {url = \"http://x.test/ok\"; method = \"POST\"}"), 0);
+    h_case(co_s("fetch_no_url"), co_s("fetch {method = \"GET\"}"), 0);
+    h_case(co_s("fetch_bad_arg"), co_s("fetch 5"), 0);
+    h_case(co_s("fetch_failed"), co_s("fetch \"http://x.test/nope\""), 0);
+    h_case(co_s("fetch_read_builtin"), co_s("let r = fetch \"http://x.test/ok\" in fetch_read r"), 0);
+    h_case(co_s("fetch_text_builtin_str"), co_s("fetch_text \"h1\""), 0);
+    h_case(co_s("fetch_text_builtin_bad"), co_s("fetch_text \"zz\""), 0);
+    h_case(co_s("fetch_json_builtin_obj"), co_s("fetch_json {|{\"__handle\":\"h1\"}|}"), 0);
+    h_case(co_s("fetch_cancel_builtin"), co_s("let r = fetch \"http://x.test/ok\" in fetch_cancel r"), 0);
+}
+
+fn h_cases_10() {
+    h_case(co_s("fetch_absent_ext"), co_s("fetch \"http://x.test/ok\""), 1);
+    h_case(co_s("fetch_missing_field"), co_s("let r = fetch \"http://x.test/ok\" in r.nope"), 0);
+    h_case(co_s("agent_string"), co_s("agent \"do it\""), 0);
+    h_case(co_s("agent_object"), co_s("agent {prompt = \"go\"; label = \"L\"}"), 0);
+    h_case(co_s("agent_no_prompt"), co_s("agent {label = \"L\"}"), 0);
+    h_case(co_s("llm_string"), co_s("llm \"summarize\""), 0);
+    h_case(co_s("agent_start_null"), co_s("agent_start null"), 0);
+    h_case(co_s("agent_start_obj"), co_s("agent_start {label = \"w\"}"), 0);
+    h_case(co_s("agent_dot_start"), co_s("agent.start {label = \"w\"}"), 0);
+    h_case(co_s("worker_ask"), co_s("worker_ask {id = \"w1\"; prompt = \"hi\"}"), 0);
+    h_case(co_s("worker_ask_no_prompt"), co_s("worker_ask {id = \"w1\"}"), 0);
+    h_case(co_s("worker_jobs"), co_s("worker_jobs {id = \"w1\"}"), 0);
+    h_case(co_s("worker_stop"), co_s("worker_stop {id = \"w1\"}"), 0);
+    h_case(co_s("worker_close_no_id"), co_s("worker_close {}"), 0);
+}
+
+fn h_cases_11() {
+    h_case(co_s("agents_absent"), co_s("agent \"x\""), 2);
+    h_case(co_s("bun_file_text"), co_s("Bun.file_text \"a.txt\""), 0);
+    h_case(co_s("bun_file_exists"), co_s("Bun.file_exists \"a.txt\""), 0);
+    h_case(co_s("bun_write"), co_s("Bun.write {path = \"a\"; data = \"x\"}"), 0);
+    h_case(co_s("bun_glob"), co_s("Bun.glob {pattern = \"*.txt\"}"), 0);
+    h_case(co_s("bun_delete"), co_s("Bun.delete \"a.txt\""), 0);
+    h_case(co_s("bun_absent"), co_s("Bun.file_text \"a\""), 2);
+    h_case(co_s("path_join"), co_s("Path.join [\"a\"; \"b\"; \"c\"]"), 0);
+    h_case(co_s("path_resolve"), co_s("Path.resolve [\"sub\"; \"f.txt\"]"), 0);
+    h_case(co_s("path_relative"), co_s("Path.relative (\"a/b\", \"a/c\")"), 0);
+    h_case(co_s("path_normalize"), co_s("Path.normalize \"a/./b/../c\""), 0);
+    h_case(co_s("path_dirname"), co_s("Path.dirname \"/a/b/c.txt\""), 0);
+    h_case(co_s("path_basename"), co_s("Path.basename \"/a/b/c.txt\""), 0);
+    h_case(co_s("path_extname"), co_s("Path.extname \"c.txt\""), 0);
+}
+
+fn h_cases_12() {
+    h_case(co_s("path_parse"), co_s("Path.parse \"/a/b.txt\""), 0);
+    h_case(co_s("path_format"), co_s("Path.format {dir = \"/a\"; base = \"b.txt\"}"), 0);
+    h_case(co_s("path_is_absolute"), co_s("Path.isAbsolute \"/x\""), 0);
+    h_case(co_s("path_glob"), co_s("Path.matchesGlob (\"src/a.ml\", \"src/*.ml\")"), 0);
+    h_case(co_s("path_sep"), co_s("Path.sep"), 0);
+    h_case(co_s("path_delimiter"), co_s("Path.delimiter"), 0);
+    h_case(co_s("path_win32_sep"), co_s("Path.win32.sep"), 0);
+    h_case(co_s("path_win32_join"), co_s("Path.win32.join [\"a\"; \"b\"]"), 0);
+    h_case(co_s("path_posix_resolve"), co_s("Path.posix.resolve [\"x\"]"), 0);
+    h_case(co_s("path_lower"), co_s("path.join [\"a\"]"), 0);
+    h_case(co_s("path_no_location"), co_s("Path.resolve [\"x\"]"), 5);
+    h_case(co_s("path_absent"), co_s("Path.join [\"a\"]"), 2);
+    h_case(co_s("path_sep_absent"), co_s("Path.sep"), 2);
+    h_case(co_s("path_unknown_fn"), co_s("Path.frobnicate \"x\""), 0);
+}
+
+fn h_cases_13() {
+    h_case(co_s("repl_collect"), co_s("let a = 1 ;; let b = a + 1 ;; b"), 0);
+    h_case(co_s("repl_redeclare"), co_s("let a = 1 ;; let a = 2 ;; a"), 0);
+    h_case(co_s("repl_closure_binding"), co_s("let f = fun x -> x * 3 ;; f 2"), 0);
+    h_case(co_s("repl_builtin_binding"), co_s("let m = List.map ;; m (fun x -> x) [1]"), 0);
+    h_case(co_s("repl_runtime_err_keeps"), co_s("let a = 1 ;; a + nosuchvar"), 0);
+    h_case(co_s("repl_parse_err_none"), co_s("let a = 1 ;; let b = "), 0);
+    h_case(co_s("repl_seeded"), co_s("seeded + 5"), 3);
+    h_case(co_s("repl_seeded_shadow"), co_s("let seeded = 1 ;; seeded"), 3);
+    h_case(co_s("repl_lost_native"), co_s("oldfn 1"), 4);
+    h_case(co_s("repl_result_closure_err"), co_s("let f = fun x -> x in f"), 0);
+    h_run_only_cases();
+    h_case(co_s("err_unterminated_string"), co_s("\"abc"), 0);
+    h_case(co_s("err_unterminated_json"), co_s("{|{\"a\":1}"), 0);
+    h_case(co_s("err_expected_in"), co_s("let x = 1 y"), 0);
+    h_case(co_s("err_expected_ident"), co_s("let = 1"), 0);
+}
+
+fn h_cases_14() {
+    h_case(co_s("err_expected_eq"), co_s("let x 1"), 0);
+    h_case(co_s("err_field_after_dot"), co_s("let r = {} in r."), 0);
+    h_case(co_s("err_unexpected_token"), co_s("@"), 0);
+    h_case(co_s("err_expected_then"), co_s("if true 1"), 0);
+    h_case(co_s("err_bracket_string"), co_s("tools.ns.[5]"), 0);
+    h_case(co_s("err_unclosed_paren"), co_s("(1 + 2"), 0);
+    h_case(co_s("err_unclosed_list"), co_s("[1; 2"), 0);
+    h_case(co_s("err_record_field"), co_s("{= 1}"), 0);
+    h_case(co_s("err_fun_arrow"), co_s("fun x x"), 0);
+}
+
+fn h_run_only_cases() {
+    h_run_only(co_s("run_only_ok"), co_s("let a = 2 in a * 3"));
+    h_run_only(co_s("run_only_err"), co_s("1 / 0"));
+}
+
+fn h_looks(src: Str) {
+    let v: Str = co_s("0");
+    if co_looks_like_ocaml(src) {
+        v = co_s("1");
+    };
+    str_println(str_cat(str_cat(str_cat(co_s("looks "), h_dump_str(src)), co_s(" ")), v));
+}
+
+fn h_direct() {
+    h_scenario(co_s("looks_like_ocaml"));
+    h_looks(co_s("let a = tools.read {|{}|} in a"));
+    h_looks(co_s("const x = 1; x + 1"));
+    h_looks(co_s("let x = 1 in x"));
+    h_looks(co_s("tools.read({})"));
+    h_looks(co_s("session_id"));
+    h_looks(co_s("a ^ b"));
+    h_looks(co_s("Path.join []"));
+    h_looks(co_s("fetch \"http://x\""));
+    h_looks(co_s("agent {prompt = \"x\"}"));
+    h_looks(co_s("inputs.name"));
+    h_looks(co_s("x ;; y"));
+    h_looks(co_s(""));
+    h_scenario(co_s("parse_json_message"));
+    h_pjm(co_s("1"));
+    h_pjm(co_s("-0"));
+    h_pjm(co_s("1.50"));
+    h_pjm(co_s("1e999"));
+    h_pjm(co_s("\"a\\u0041\""));
+    h_pjm(co_s("\"\\ud83d\\ude00\""));
+    h_pjm(co_s("\"\\ud800\""));
+    h_pjm(co_s("{bad}"));
+    h_pjm(co_s("[1,]"));
+    h_pjm(co_s("tru"));
+    h_pjm(co_s("01"));
+    h_pjm(co_s("1."));
+    h_pjm(co_s("\"unterminated"));
+    h_pjm(co_s("\"bad\\q\""));
+    h_pjm(co_s("/* c */ 5"));
+    h_pjm(co_s("/* unterminated"));
+    h_pjm(co_s("[[[[[[[[[[1]]]]]]]]]]"));
+    h_pjm(co_s(""));
+    h_pjm(co_s("  {\"a\":1} extra"));
+    h_scenario(co_s("string_of_json_message"));
+    h_sjm(Json::Float(f64_to_bits(0.1)));
+    h_sjm(Json::Float(f64_to_bits(100000000000000000000.0)));
+    h_sjm(Json::Float(9223372036854775808));
+    h_sjm(Json::Int(0 - 5));
+    h_sjm(Json::Text(co_s("a\"b\nc")));
+    let items: Vec<Json> = Vec::new();
+    items.push(Json::Int(1));
+    items.push(Json::Float(f64_to_bits(2.5)));
+    h_sjm(Json::Arr(items));
+}
+
+fn h_pjm(src: Str) {
+    let r: CoJsonResult = co_json_parse(src);
+    if r.ok {
+        str_println(str_cat(str_cat(str_cat(co_s("pjm "), h_dump_str(src)), co_s(" ok ")), co_json_to_string(&r.value)));
+    } else {
+        str_println(str_cat(str_cat(str_cat(co_s("pjm "), h_dump_str(src)), co_s(" err ")), h_dump_str(r.error)));
+    };
+}
+
+fn h_sjm(j: Json) {
+    str_println(str_cat(co_s("sjm "), co_json_to_string(&j)));
+}
+
+fn main() {
+    h_cases_0();
+    h_cases_1();
+    h_cases_2();
+    h_cases_3();
+    h_cases_4();
+    h_cases_5();
+    h_cases_6();
+    h_cases_7();
+    h_cases_8();
+    h_cases_9();
+    h_cases_10();
+    h_cases_11();
+    h_cases_12();
+    h_cases_13();
+    h_cases_14();
+    h_direct();
+    str_println(co_s("== done"));
+}

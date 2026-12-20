@@ -1,0 +1,3475 @@
+// codemode_ocaml: the Code Mode OCaml executor (confined OCaml
+// subset interpreter: lexer, precedence-climbing parser,
+// tree-walking evaluator with scripted host surface), mirroring
+// lib/codemode_ocaml.ml.
+//
+// Modeling notes:
+// - Values/AST live in arenas (CoState.exprs / CoState.values);
+//   closures capture env snapshots of (name, value-index)
+//   bindings, most recent binding last (TODO G179).
+// - Host surface (call_tool/search/host_call/log) is the scripted
+//   CoHost rule set mirrored from the oracle driver; every call
+//   is journaled into CoState.hostlog (TODO G180).
+// - `all` runs thunks sequentially in order instead of on
+//   threads; the first failure by index is reported, matching
+//   the original's find_map over the failures array. Host-call
+//   interleaving under true concurrency is unobservable in the
+//   differential (TODO G181).
+// - Lexer int_of_string overflow raises Failure in the original
+//   (process crash, outside run_with_bindings' handlers); the
+//   port reports it as a parse error "int_of_string" and the
+//   differential avoids overflowing literals. A string ending
+//   in a lone backslash likewise crashes the original lexer
+//   (index out of bounds) and is excluded (TODO G182).
+// - JSON parsing mirrors lib/json.ml's JSONC parser including
+//   error messages and line/column (parse_json_message /
+//   TJson literals / json_of_string depend on them).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../message/src/message.sla"
+@import "../../generation/src/generation.sla"
+@import "../../codemode_path/src/codemode_path.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn co_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn co_int_to_str(n: i64) -> Str {
+    if n == 0 {
+        return co_s("0");
+    };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg {
+        v = 0 - v;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn co_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn co_byte(s: Str, i: i64) -> i64 {
+    if i < 0 || i >= s.len as i64 {
+        return 0 - 1;
+    };
+    return str_byte(s, i as u64);
+}
+
+fn co_contains(src: Str, needle: Str) -> bool {
+    let n: i64 = src.len as i64;
+    let m: i64 = needle.len as i64;
+    let i: i64 = 0;
+    while i + m <= n {
+        if str_equal(co_sub(src, i, m), needle) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- float helpers ----------
+
+fn co_is_nan_bits(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    return exp == 2047 && frac != 0;
+}
+
+fn co_is_zero_bits(bits: u64) -> bool {
+    return (bits & 9223372036854775807) == 0;
+}
+
+fn co_float_eq(a: u64, b: u64) -> bool {
+    if co_is_nan_bits(a) || co_is_nan_bits(b) {
+        return false;
+    };
+    if a == b {
+        return true;
+    };
+    return co_is_zero_bits(a) && co_is_zero_bits(b);
+}
+
+// Exact fmod (C fmod / OCaml mod_float) on bit patterns.
+fn co_fmod_bits(a_bits: u64, b_bits: u64) -> u64 {
+    let a_sign: u64 = a_bits & 9223372036854775808;
+    let a_exp: i64 = ((a_bits >> 52) & 2047) as i64;
+    let b_exp: i64 = ((b_bits >> 52) & 2047) as i64;
+    let a_frac: u64 = a_bits & 4503599627370495;
+    let b_frac: u64 = b_bits & 4503599627370495;
+    if a_exp == 2047 || b_exp == 2047 && b_frac != 0 {
+        return 9218868437227405312;
+    };
+    if b_exp == 2047 {
+        return a_bits;
+    };
+    if co_is_zero_bits(b_bits) {
+        return 9218868437227405312;
+    };
+    if co_is_zero_bits(a_bits) {
+        return a_bits;
+    };
+    // normalize mantissas to 53 bits: value = m * 2^(e-52)
+    let ma: u64 = a_frac;
+    let ea: i64 = 0 - 1022;
+    if a_exp == 0 {
+        let sh: i64 = 0;
+        while (ma >> 52) == 0 {
+            ma = ma << 1;
+            sh = sh + 1;
+        }
+        ea = ea - sh;
+    } else {
+        ma = ma | 4503599627370496;
+        ea = a_exp - 1023;
+    };
+    let mb: u64 = b_frac;
+    let eb: i64 = 0 - 1022;
+    if b_exp == 0 {
+        let sh: i64 = 0;
+        while (mb >> 52) == 0 {
+            mb = mb << 1;
+            sh = sh + 1;
+        }
+        eb = eb - sh;
+    } else {
+        mb = mb | 4503599627370496;
+        eb = b_exp - 1023;
+    };
+    if ea < eb {
+        return a_bits;
+    };
+    let r: u64 = ma % mb;
+    let k: i64 = ea - eb;
+    while k > 0 {
+        r = (r << 1) % mb;
+        k = k - 1;
+    }
+    if r == 0 {
+        return a_sign;
+    };
+    // result = r * 2^(eb-52); encode
+    let e2: i64 = eb - 52;
+    let l: i64 = 0;
+    let t: u64 = r;
+    while t > 0 {
+        t = t >> 1;
+        l = l + 1;
+    }
+    let exp: i64 = e2 + l - 1;
+    if exp >= 0 - 1022 {
+        let frac: u64 = (r << (53 - l)) & 4503599627370495;
+        return a_sign | (((exp + 1023) as u64) << 52) | frac;
+    };
+    let shift: i64 = e2 + 1074;
+    let frac: u64 = 0;
+    if shift >= 0 {
+        frac = r << shift;
+    } else {
+        frac = r >> (0 - shift);
+    };
+    return a_sign | frac;
+}
+
+// ---------- Message Json helpers ----------
+
+fn co_json_eq(a: &Json, b: &Json) -> bool {
+    match a {
+        Json::Null => {
+            match b {
+                Json::Null => { return true; },
+                _ => { return false; },
+            }
+        },
+        Json::Bool(x) => {
+            match b {
+                Json::Bool(y) => { return x == y; },
+                _ => { return false; },
+            }
+        },
+        Json::Int(x) => {
+            match b {
+                Json::Int(y) => { return x == y; },
+                _ => { return false; },
+            }
+        },
+        Json::Float(x) => {
+            match b {
+                Json::Float(y) => { return co_float_eq(x, y); },
+                _ => { return false; },
+            }
+        },
+        Json::Text(x) => {
+            match b {
+                Json::Text(y) => { return str_equal(x, y); },
+                _ => { return false; },
+            }
+        },
+        Json::Arr(xs) => {
+            match b {
+                Json::Arr(ys) => {
+                    if len(xs) != len(ys) {
+                        return false;
+                    };
+                    let i: i64 = 0;
+                    while i < len(xs) {
+                        if co_json_eq(&xs[i], &ys[i]) == false {
+                            return false;
+                        };
+                        i = i + 1;
+                    }
+                    return true;
+                },
+                _ => { return false; },
+            }
+        },
+        Json::Obj(xs) => {
+            match b {
+                Json::Obj(ys) => {
+                    if len(xs) != len(ys) {
+                        return false;
+                    };
+                    let i: i64 = 0;
+                    while i < len(xs) {
+                        if str_equal(xs[i].key, ys[i].key) == false {
+                            return false;
+                        };
+                        if co_json_eq(&xs[i].value, &ys[i].value) == false {
+                            return false;
+                        };
+                        i = i + 1;
+                    }
+                    return true;
+                },
+                _ => { return false; },
+            }
+        },
+    }
+    return false;
+}
+
+fn co_json_clone(j: &Json) -> Json {
+    match j {
+        Json::Null => { return Json::Null; },
+        Json::Bool(b) => { return Json::Bool(b); },
+        Json::Int(i) => { return Json::Int(i); },
+        Json::Float(bits) => { return Json::Float(bits); },
+        Json::Text(s) => { return Json::Text(s); },
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(co_json_clone(&items[i]));
+                i = i + 1;
+            }
+            return Json::Arr(out);
+        },
+        Json::Obj(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(JsonField { key: fields[i].key, value: co_json_clone(&fields[i].value) });
+                i = i + 1;
+            }
+            return Json::Obj(out);
+        },
+    }
+    return Json::Null;
+}
+
+fn co_json_assoc(fields: &Vec<JsonField>, name: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return Some(co_json_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn co_json_remove_assoc(fields: &Vec<JsonField>, name: Str) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) == false {
+            out.push(JsonField { key: fields[i].key, value: co_json_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_jt_item(items: &Vec<Json>, out: &Vec<JsonT>, i: i64) {
+    out.push(co_json_to_json_t(&items[i]));
+}
+
+fn co_jt_field(fields: &Vec<JsonField>, out: &Vec<JsonTField>, i: i64) {
+    out.push(JsonTField { key: fields[i].key, value: co_json_to_json_t(&fields[i].value) });
+}
+
+fn co_format_g_bits(bits: i64) -> Str {
+    if co_is_nan_bits(bits) {
+        if bits < 0 {
+            return co_s("-nan");
+        };
+        return co_s("nan");
+    };
+    return gn_format_g(f64_from_bits(bits));
+}
+
+fn co_json_to_json_t(j: &Json) -> JsonT {
+    match j {
+        Json::Null => { return JsonT::JNull; },
+        Json::Bool(b) => { return JsonT::JBool(b); },
+        Json::Int(i) => { return JsonT::JNumber(co_int_to_str(i)); },
+        Json::Float(bits) => { return JsonT::JNumber(co_format_g_bits(bits)); },
+        Json::Text(s) => { return JsonT::JString(s); },
+        Json::Arr(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                co_jt_item(&items, &out, i);
+                i = i + 1;
+            }
+            return JsonT::JArray(out);
+        },
+        Json::Obj(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                co_jt_field(&fields, &out, i);
+                i = i + 1;
+            }
+            return JsonT::JObject(out);
+        },
+    }
+    return JsonT::JNull;
+}
+
+fn co_json_to_string(j: &Json) -> Str {
+    let jt: JsonT = co_json_to_json_t(j);
+    return jsonm_to_string(&jt);
+}
+
+// int_of_string_opt restricted to JSON number raws: optional '-',
+// digits only, OCaml 63-bit range.
+fn co_int_of_json_raw(raw: Str) -> Option<i64> {
+    let n: i64 = raw.len as i64;
+    let i: i64 = 0;
+    let neg: bool = false;
+    if n > 0 && str_byte(raw, 0) == 45 {
+        neg = true;
+        i = 1;
+    };
+    if i >= n {
+        return None;
+    };
+    let limit: u64 = 4611686018427387903;
+    if neg {
+        limit = 4611686018427387904;
+    };
+    let acc: u64 = 0;
+    while i < n {
+        let c: i64 = str_byte(raw, i as u64);
+        if c < 48 || c > 57 {
+            return None;
+        };
+        let d: u64 = (c - 48) as u64;
+        if acc > (limit - d) / 10 {
+            return None;
+        };
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        return Some(0 - (acc as i64));
+    };
+    return Some(acc as i64);
+}
+
+fn co_number_of_raw(raw: Str) -> Json {
+    let v: Option<i64> = co_int_of_json_raw(raw);
+    match v {
+        Option::Some(i) => { return Json::Int(i); },
+        Option::None => {
+            let p: GnParse = gn_float_bits_of_string(raw);
+            return Json::Float(p.bits);
+        },
+    }
+    return Json::Null;
+}
+
+// ---------- JSONC parser mirror (lib/json.ml) ----------
+
+struct CoJsonParser {
+    input: Str,
+    pos: i64,
+    failed: bool,
+    err: Str,
+}
+
+struct CoJsonResult {
+    ok: bool,
+    value: Json,
+    error: Str,
+}
+
+fn co_jp_fail_at(p: &CoJsonParser, offset: i64, message: Str) {
+    if p.failed {
+        return;
+    };
+    let len_s: i64 = p.input.len as i64;
+    let line: i64 = 1;
+    let line_start: i64 = 0;
+    let upto: i64 = offset;
+    if upto > len_s {
+        upto = len_s;
+    };
+    let i: i64 = 0;
+    while i < upto {
+        if str_byte(p.input, i as u64) == 10 {
+            line = line + 1;
+            line_start = i + 1;
+        };
+        i = i + 1;
+    }
+    p.failed = true;
+    p.err = str_cat(str_cat(str_cat(message, co_s(" at line ")), co_int_to_str(line)), str_cat(co_s(" column "), co_int_to_str(offset - line_start + 1)));
+}
+
+fn co_jp_fail(p: &CoJsonParser, message: Str) {
+    co_jp_fail_at(p, p.pos, message);
+}
+
+fn co_jp_at_end(p: &CoJsonParser) -> bool {
+    return p.pos >= p.input.len as i64;
+}
+
+fn co_jp_peek_is(p: &CoJsonParser, c: i64) -> bool {
+    return p.pos < p.input.len as i64 && str_byte(p.input, p.pos as u64) == c;
+}
+
+fn co_jp_skip(p: &CoJsonParser) {
+    let len_s: i64 = p.input.len as i64;
+    let again: bool = true;
+    while again {
+        again = false;
+        if p.pos == 0 && len_s >= 3 && str_byte(p.input, 0) == 239 && str_byte(p.input, 1) == 187 && str_byte(p.input, 2) == 191 {
+            p.pos = 3;
+            again = true;
+        } else if co_jp_peek_is(p, 32) || co_jp_peek_is(p, 9) || co_jp_peek_is(p, 10) || co_jp_peek_is(p, 13) {
+            p.pos = p.pos + 1;
+            again = true;
+        } else if co_jp_peek_is(p, 47) && p.pos + 1 < len_s && str_byte(p.input, (p.pos + 1) as u64) == 47 {
+            while p.pos < len_s && str_byte(p.input, p.pos as u64) != 10 {
+                p.pos = p.pos + 1;
+            }
+            again = true;
+        } else if co_jp_peek_is(p, 47) && p.pos + 1 < len_s && str_byte(p.input, (p.pos + 1) as u64) == 42 {
+            let start: i64 = p.pos;
+            p.pos = p.pos + 2;
+            let scanning: bool = true;
+            while scanning {
+                if p.pos + 1 >= len_s {
+                    co_jp_fail_at(p, start, co_s("Unterminated comment"));
+                    scanning = false;
+                } else if str_byte(p.input, p.pos as u64) == 42 && str_byte(p.input, (p.pos + 1) as u64) == 47 {
+                    p.pos = p.pos + 2;
+                    scanning = false;
+                } else {
+                    p.pos = p.pos + 1;
+                };
+            }
+            again = true;
+        };
+    }
+}
+
+fn co_jp_expect(p: &CoJsonParser, c: i64) {
+    if co_jp_peek_is(p, c) {
+        p.pos = p.pos + 1;
+    } else {
+        let msg: Vec<u8> = Vec::new();
+        let prefix: Str = co_s("Expected '");
+        let i: i64 = 0;
+        while i < prefix.len as i64 {
+            msg.push(str_byte(prefix, i as u64) as u8);
+            i = i + 1;
+        }
+        msg.push(c as u8);
+        msg.push(39);
+        co_jp_fail(p, str_from_vec(msg));
+    };
+}
+
+fn co_jp_utf8_encode(out: &Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+}
+
+fn co_jp_hex4(p: &CoJsonParser) -> i64 {
+    let len_s: i64 = p.input.len as i64;
+    if p.pos + 4 > len_s {
+        co_jp_fail(p, co_s("Invalid unicode escape"));
+        return 0;
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let c: i64 = str_byte(p.input, (p.pos + i) as u64);
+        let digit: i64 = 0 - 1;
+        if c >= 48 && c <= 57 {
+            digit = c - 48;
+        } else if c >= 97 && c <= 102 {
+            digit = c - 97 + 10;
+        } else if c >= 65 && c <= 70 {
+            digit = c - 65 + 10;
+        };
+        if digit < 0 {
+            co_jp_fail(p, co_s("Invalid unicode escape"));
+            return 0;
+        };
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return value;
+}
+
+fn co_jp_parse_string(p: &CoJsonParser) -> Str {
+    co_jp_expect(p, 34);
+    let out: Vec<u8> = Vec::new();
+    let len_s: i64 = p.input.len as i64;
+    let done: bool = false;
+    while done == false && p.failed == false {
+        while p.pos < len_s {
+            let c: i64 = str_byte(p.input, p.pos as u64);
+            if c != 34 && c != 92 && c >= 32 {
+                out.push(c as u8);
+                p.pos = p.pos + 1;
+            } else {
+                break;
+            };
+        }
+        if co_jp_at_end(p) {
+            co_jp_fail(p, co_s("Unterminated string"));
+        } else {
+            let c: i64 = str_byte(p.input, p.pos as u64);
+            if c == 34 {
+                p.pos = p.pos + 1;
+                done = true;
+            } else if c == 92 {
+                p.pos = p.pos + 1;
+                if co_jp_at_end(p) {
+                    co_jp_fail(p, co_s("Unterminated string"));
+                } else {
+                    let esc: i64 = str_byte(p.input, p.pos as u64);
+                    p.pos = p.pos + 1;
+                    co_jp_escape(p, &out, esc);
+                };
+            } else {
+                co_jp_fail(p, co_s("Control character in string"));
+            };
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn co_jp_escape(p: &CoJsonParser, out: &Vec<u8>, esc: i64) {
+    if esc == 34 {
+        out.push(34);
+    } else if esc == 92 {
+        out.push(92);
+    } else if esc == 47 {
+        out.push(47);
+    } else if esc == 98 {
+        out.push(8);
+    } else if esc == 102 {
+        out.push(12);
+    } else if esc == 110 {
+        out.push(10);
+    } else if esc == 114 {
+        out.push(13);
+    } else if esc == 116 {
+        out.push(9);
+    } else if esc == 117 {
+        let code: i64 = co_jp_hex4(p);
+        if p.failed == false {
+            co_jp_unicode(p, out, code);
+        };
+    } else {
+        co_jp_fail(p, co_s("Invalid escape sequence"));
+    };
+}
+
+fn co_jp_unicode(p: &CoJsonParser, out: &Vec<u8>, code: i64) {
+    let len_s: i64 = p.input.len as i64;
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 1 < len_s && str_byte(p.input, p.pos as u64) == 92 && str_byte(p.input, (p.pos + 1) as u64) == 117 {
+            p.pos = p.pos + 2;
+            let low: i64 = co_jp_hex4(p);
+            if p.failed == false {
+                if low >= 56320 && low <= 57343 {
+                    co_jp_utf8_encode(out, 65536 + ((code - 55296) << 10) + (low - 56320));
+                } else {
+                    co_jp_utf8_encode(out, 65533);
+                };
+            };
+        } else {
+            co_jp_utf8_encode(out, 65533);
+        };
+    } else if code >= 56320 && code <= 57343 {
+        co_jp_utf8_encode(out, 65533);
+    } else {
+        co_jp_utf8_encode(out, code);
+    };
+}
+
+fn co_jp_parse_number(p: &CoJsonParser) -> Json {
+    let start: i64 = p.pos;
+    let len_s: i64 = p.input.len as i64;
+    if co_jp_peek_is(p, 45) {
+        p.pos = p.pos + 1;
+    };
+    if co_jp_at_end(p) {
+        co_jp_fail_at(p, start, co_s("Invalid number"));
+        return Json::Null;
+    };
+    let c: i64 = str_byte(p.input, p.pos as u64);
+    if c == 48 {
+        p.pos = p.pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while p.pos < len_s {
+            let d: i64 = str_byte(p.input, p.pos as u64);
+            if d >= 48 && d <= 57 {
+                p.pos = p.pos + 1;
+            } else {
+                break;
+            };
+        }
+    } else {
+        co_jp_fail_at(p, start, co_s("Invalid number"));
+        return Json::Null;
+    };
+    if co_jp_peek_is(p, 46) {
+        p.pos = p.pos + 1;
+        if co_jp_at_end(p) || str_byte(p.input, p.pos as u64) < 48 || str_byte(p.input, p.pos as u64) > 57 {
+            co_jp_fail(p, co_s("Invalid number"));
+            return Json::Null;
+        };
+        while p.pos < len_s {
+            let d: i64 = str_byte(p.input, p.pos as u64);
+            if d >= 48 && d <= 57 {
+                p.pos = p.pos + 1;
+            } else {
+                break;
+            };
+        }
+    };
+    let ec: i64 = 0;
+    if co_jp_at_end(p) == false {
+        ec = str_byte(p.input, p.pos as u64);
+    };
+    if ec == 101 || ec == 69 {
+        p.pos = p.pos + 1;
+        if co_jp_peek_is(p, 43) || co_jp_peek_is(p, 45) {
+            p.pos = p.pos + 1;
+        };
+        if co_jp_at_end(p) || str_byte(p.input, p.pos as u64) < 48 || str_byte(p.input, p.pos as u64) > 57 {
+            co_jp_fail(p, co_s("Invalid number"));
+            return Json::Null;
+        };
+        while p.pos < len_s {
+            let d: i64 = str_byte(p.input, p.pos as u64);
+            if d >= 48 && d <= 57 {
+                p.pos = p.pos + 1;
+            } else {
+                break;
+            };
+        }
+    };
+    return co_number_of_raw(co_sub(p.input, start, p.pos - start));
+}
+
+fn co_jp_parse_literal(p: &CoJsonParser, word: Str, value: Json) -> Json {
+    let start: i64 = p.pos;
+    let len_s: i64 = p.input.len as i64;
+    if p.pos + word.len as i64 <= len_s && str_equal(co_sub(p.input, p.pos, word.len as i64), word) {
+        p.pos = p.pos + word.len as i64;
+        return value;
+    };
+    co_jp_fail_at(p, start, str_cat(co_s("Expected "), word));
+    return Json::Null;
+}
+
+fn co_jp_dedup(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let found: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j].key, fields[i].key) {
+                found = j;
+            };
+            j = j + 1;
+        }
+        if found >= 0 {
+            out[found].value = co_json_clone(&fields[i].value);
+        } else {
+            out.push(JsonField { key: fields[i].key, value: co_json_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_jp_parse_value(p: &CoJsonParser, depth: i64) -> Json {
+    if depth > 512 {
+        co_jp_fail(p, co_s("Maximum JSON nesting depth exceeded"));
+        return Json::Null;
+    };
+    co_jp_skip(p);
+    if p.failed {
+        return Json::Null;
+    };
+    if co_jp_at_end(p) {
+        co_jp_fail(p, co_s("Unexpected end of input"));
+        return Json::Null;
+    };
+    let c: i64 = str_byte(p.input, p.pos as u64);
+    if c == 123 {
+        return co_jp_parse_object(p, depth);
+    };
+    if c == 91 {
+        return co_jp_parse_array(p, depth);
+    };
+    if c == 34 {
+        return Json::Text(co_jp_parse_string(p));
+    };
+    if c == 116 {
+        return co_jp_parse_literal(p, co_s("true"), Json::Bool(true));
+    };
+    if c == 102 {
+        return co_jp_parse_literal(p, co_s("false"), Json::Bool(false));
+    };
+    if c == 110 {
+        return co_jp_parse_literal(p, co_s("null"), Json::Null);
+    };
+    if c == 45 || (c >= 48 && c <= 57) {
+        return co_jp_parse_number(p);
+    };
+    let msg: Vec<u8> = Vec::new();
+    let prefix: Str = co_s("Unexpected character '");
+    let i: i64 = 0;
+    while i < prefix.len as i64 {
+        msg.push(str_byte(prefix, i as u64) as u8);
+        i = i + 1;
+    }
+    msg.push(c as u8);
+    msg.push(39);
+    co_jp_fail(p, str_from_vec(msg));
+    return Json::Null;
+}
+
+fn co_jp_parse_array(p: &CoJsonParser, depth: i64) -> Json {
+    co_jp_expect(p, 91);
+    co_jp_skip(p);
+    if co_jp_peek_is(p, 93) {
+        p.pos = p.pos + 1;
+        return Json::Arr(Vec::new());
+    };
+    let items: Vec<Json> = Vec::new();
+    let done: bool = false;
+    while done == false && p.failed == false {
+        let value: Json = co_jp_parse_value(p, depth + 1);
+        if p.failed {
+            return Json::Null;
+        };
+        items.push(value);
+        co_jp_skip(p);
+        if co_jp_at_end(p) {
+            co_jp_fail(p, co_s("Expected ',' or ']'"));
+            return Json::Null;
+        };
+        let c: i64 = str_byte(p.input, p.pos as u64);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            co_jp_skip(p);
+            if co_jp_peek_is(p, 93) {
+                p.pos = p.pos + 1;
+                done = true;
+            };
+        } else if c == 93 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            co_jp_fail(p, co_s("Expected ',' or ']'"));
+            return Json::Null;
+        };
+    }
+    return Json::Arr(items);
+}
+
+fn co_jp_parse_object(p: &CoJsonParser, depth: i64) -> Json {
+    co_jp_expect(p, 123);
+    co_jp_skip(p);
+    if co_jp_peek_is(p, 125) {
+        p.pos = p.pos + 1;
+        return Json::Obj(Vec::new());
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    let done: bool = false;
+    while done == false && p.failed == false {
+        co_jp_skip(p);
+        if co_jp_peek_is(p, 34) == false {
+            co_jp_fail(p, co_s("Expected string key"));
+            return Json::Null;
+        };
+        let key: Str = co_jp_parse_string(p);
+        if p.failed {
+            return Json::Null;
+        };
+        co_jp_skip(p);
+        co_jp_expect(p, 58);
+        if p.failed {
+            return Json::Null;
+        };
+        let value: Json = co_jp_parse_value(p, depth + 1);
+        if p.failed {
+            return Json::Null;
+        };
+        fields.push(JsonField { key: key, value: value });
+        co_jp_skip(p);
+        if co_jp_at_end(p) {
+            co_jp_fail(p, co_s("Expected ',' or '}'"));
+            return Json::Null;
+        };
+        let c: i64 = str_byte(p.input, p.pos as u64);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            co_jp_skip(p);
+            if co_jp_peek_is(p, 125) {
+                p.pos = p.pos + 1;
+                done = true;
+            };
+        } else if c == 125 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            co_jp_fail(p, co_s("Expected ',' or '}'"));
+            return Json::Null;
+        };
+    }
+    return Json::Obj(co_jp_dedup(&fields));
+}
+
+fn co_json_parse(input: Str) -> CoJsonResult {
+    let p: CoJsonParser = CoJsonParser { input: input, pos: 0, failed: false, err: co_s("") };
+    let value: Json = co_jp_parse_value(&p, 0);
+    if p.failed == false {
+        co_jp_skip(&p);
+    };
+    if p.failed == false && p.pos != input.len as i64 {
+        co_jp_fail(&p, co_s("Unexpected trailing content"));
+    };
+    if p.failed {
+        return CoJsonResult { ok: false, value: Json::Null, error: p.err };
+    };
+    return CoJsonResult { ok: true, value: value, error: co_s("") };
+}
+
+// ---------- lexer ----------
+
+// token kinds: 0 ident, 1 string, 2 json, 3 int, 4 float,
+// 5 symbol, 6 eof
+struct CoToken {
+    kind: i64,
+    text: Str,
+    int_val: i64,
+    float_bits: u64,
+}
+
+struct CoLexResult {
+    ok: bool,
+    toks: Vec<CoToken>,
+    error: Str,
+}
+
+fn co_is_ident_start(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+fn co_is_ident(c: i64) -> bool {
+    return co_is_ident_start(c) || (c >= 48 && c <= 57) || c == 39;
+}
+
+fn co_lex(src: Str) -> CoLexResult {
+    let toks: Vec<CoToken> = Vec::new();
+    let n: i64 = src.len as i64;
+    let pos: i64 = 0;
+    let error: Str = co_s("");
+    while pos < n && error.len == 0 {
+        let c: i64 = str_byte(src, pos as u64);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos = pos + 1;
+        } else if c == 40 && co_byte(src, pos + 1) == 42 {
+            let depth: i64 = 1;
+            pos = pos + 2;
+            while depth > 0 && pos < n {
+                if str_byte(src, pos as u64) == 40 && co_byte(src, pos + 1) == 42 {
+                    depth = depth + 1;
+                    pos = pos + 2;
+                } else if str_byte(src, pos as u64) == 42 && co_byte(src, pos + 1) == 41 {
+                    depth = depth - 1;
+                    pos = pos + 2;
+                } else {
+                    pos = pos + 1;
+                };
+            }
+        } else if c == 123 && co_byte(src, pos + 1) == 124 {
+            pos = co_lex_json_lit(src, &toks, pos);
+            if pos < 0 {
+                error = co_s("unterminated {| |} literal");
+            };
+        } else if c == 34 {
+            pos = co_lex_string(src, &toks, pos);
+            if pos < 0 {
+                error = co_s("unterminated string");
+            };
+        } else if c >= 48 && c <= 57 {
+            let r: CoLexNum = co_lex_number(src, pos);
+            if r.ok == false {
+                error = r.error;
+            } else {
+                toks.push(r.tok);
+                pos = r.pos;
+            };
+        } else if co_is_ident_start(c) {
+            let start: i64 = pos;
+            while pos < n && co_is_ident(str_byte(src, pos as u64)) {
+                pos = pos + 1;
+            }
+            toks.push(CoToken { kind: 0, text: co_sub(src, start, pos - start), int_val: 0, float_bits: 0 });
+        } else {
+            let two: Str = co_sub(src, pos, 2);
+            if pos + 2 > n {
+                two = co_sub(src, pos, n - pos);
+            };
+            if co_is_two_sym(two) {
+                toks.push(CoToken { kind: 5, text: two, int_val: 0, float_bits: 0 });
+                pos = pos + 2;
+            } else {
+                toks.push(CoToken { kind: 5, text: co_sub(src, pos, 1), int_val: 0, float_bits: 0 });
+                pos = pos + 1;
+            };
+        };
+    }
+    if error.len > 0 {
+        return CoLexResult { ok: false, toks: toks, error: error };
+    };
+    toks.push(CoToken { kind: 6, text: co_s(""), int_val: 0, float_bits: 0 });
+    return CoLexResult { ok: true, toks: toks, error: co_s("") };
+}
+
+fn co_is_two_sym(two: Str) -> bool {
+    if two.len != 2 {
+        return false;
+    };
+    return str_equal(two, co_s("->")) || str_equal(two, co_s(";;")) || str_equal(two, co_s("<>")) || str_equal(two, co_s("<=")) || str_equal(two, co_s(">=")) || str_equal(two, co_s("&&")) || str_equal(two, co_s("||")) || str_equal(two, co_s(".(")) || str_equal(two, co_s(".[")) || str_equal(two, co_s(":="));
+}
+
+// returns new pos, or -1 on unterminated literal
+fn co_lex_json_lit(src: Str, toks: &Vec<CoToken>, pos0: i64) -> i64 {
+    let n: i64 = src.len as i64;
+    let start: i64 = pos0 + 2;
+    let j: i64 = start;
+    while j < n && co_is_ident_start(str_byte(src, j as u64)) {
+        j = j + 1;
+    }
+    let tag: Str = co_sub(src, start, j - start);
+    if (j < n && str_byte(src, j as u64) == 124) || tag.len == 0 {
+        let body_start: i64 = start;
+        if tag.len > 0 {
+            body_start = j + 1;
+        };
+        let closer: Str = str_cat(str_cat(co_s("|"), tag), co_s("}"));
+        let clen: i64 = closer.len as i64;
+        let k: i64 = body_start;
+        let found: bool = false;
+        while found == false && k + clen <= n {
+            if str_equal(co_sub(src, k, clen), closer) {
+                found = true;
+            } else {
+                k = k + 1;
+            };
+        }
+        if found == false {
+            return 0 - 1;
+        };
+        toks.push(CoToken { kind: 2, text: co_sub(src, body_start, k - body_start), int_val: 0, float_bits: 0 });
+        return k + clen;
+    };
+    toks.push(CoToken { kind: 5, text: co_s("{"), int_val: 0, float_bits: 0 });
+    return pos0 + 1;
+}
+
+// returns new pos, or -1 on unterminated string
+fn co_lex_string(src: Str, toks: &Vec<CoToken>, pos0: i64) -> i64 {
+    let n: i64 = src.len as i64;
+    let pos: i64 = pos0 + 1;
+    let out: Vec<u8> = Vec::new();
+    let done: bool = false;
+    while done == false {
+        if pos >= n {
+            return 0 - 1;
+        };
+        let c: i64 = str_byte(src, pos as u64);
+        if c == 34 {
+            pos = pos + 1;
+            done = true;
+        } else if c == 92 {
+            pos = pos + 1;
+            if pos >= n {
+                return 0 - 1;
+            };
+            let esc: i64 = str_byte(src, pos as u64);
+            if esc == 110 {
+                out.push(10);
+            } else if esc == 116 {
+                out.push(9);
+            } else if esc == 114 {
+                out.push(13);
+            } else if esc == 92 {
+                out.push(92);
+            } else if esc == 34 {
+                out.push(34);
+            } else {
+                out.push(esc as u8);
+            };
+            pos = pos + 1;
+        } else {
+            out.push(c as u8);
+            pos = pos + 1;
+        };
+    }
+    toks.push(CoToken { kind: 1, text: str_from_vec(out), int_val: 0, float_bits: 0 });
+    return pos;
+}
+
+struct CoLexNum {
+    ok: bool,
+    tok: CoToken,
+    pos: i64,
+    error: Str,
+}
+
+fn co_lex_number(src: Str, pos0: i64) -> CoLexNum {
+    let n: i64 = src.len as i64;
+    let start: i64 = pos0;
+    let pos: i64 = pos0;
+    while pos < n {
+        let c: i64 = str_byte(src, pos as u64);
+        if (c >= 48 && c <= 57) || c == 95 {
+            pos = pos + 1;
+        } else {
+            break;
+        };
+    }
+    let is_float: bool = false;
+    if pos < n && str_byte(src, pos as u64) == 46 {
+        let nx: i64 = co_byte(src, pos + 1);
+        if nx >= 48 && nx <= 57 {
+            is_float = true;
+            pos = pos + 1;
+            while pos < n {
+                let c: i64 = str_byte(src, pos as u64);
+                if c >= 48 && c <= 57 {
+                    pos = pos + 1;
+                } else {
+                    break;
+                };
+            }
+        };
+    };
+    let text: Vec<u8> = Vec::new();
+    let i: i64 = start;
+    while i < pos {
+        let c: i64 = str_byte(src, i as u64);
+        if c != 95 {
+            text.push(c as u8);
+        };
+        i = i + 1;
+    }
+    let text_s: Str = str_from_vec(text);
+    if is_float {
+        let p: GnParse = gn_float_bits_of_string(text_s);
+        return CoLexNum { ok: true, tok: CoToken { kind: 4, text: text_s, int_val: 0, float_bits: p.bits }, pos: pos, error: co_s("") };
+    };
+    let v: Option<i64> = co_int_of_json_raw(text_s);
+    match v {
+        Option::Some(x) => {
+            return CoLexNum { ok: true, tok: CoToken { kind: 3, text: text_s, int_val: x, float_bits: 0 }, pos: pos, error: co_s("") };
+        },
+        Option::None => {
+            return CoLexNum { ok: false, tok: CoToken { kind: 6, text: co_s(""), int_val: 0, float_bits: 0 }, pos: pos, error: co_s("int_of_string") };
+        },
+    }
+    return CoLexNum { ok: false, tok: CoToken { kind: 6, text: co_s(""), int_val: 0, float_bits: 0 }, pos: pos, error: co_s("int_of_string") };
+}
+
+// ---------- AST / values ----------
+
+// expr kinds: 0 lit, 1 var, 2 tool, 3 field, 4 index, 5 list,
+// 6 tuple, 7 record, 8 let, 9 if, 10 fun, 11 app, 12 binop,
+// 13 unop, 14 seq, 15 builtin_expr
+struct CoExprField {
+    name: Str,
+    expr: i64,
+}
+
+struct CoExpr {
+    kind: i64,
+    name: Str,
+    lit: Json,
+    a: i64,
+    b: i64,
+    c: i64,
+    items: Vec<i64>,
+    fields: Vec<CoExprField>,
+}
+
+struct CoBinding {
+    name: Str,
+    value: i64,
+}
+
+// value kinds: 0 json, 1 closure, 2 builtin, 3 response
+struct CoValue {
+    kind: i64,
+    json: Json,
+    param: Str,
+    body: i64,
+    env: Vec<CoBinding>,
+    name: Str,
+    handle: Str,
+}
+
+struct CoState {
+    exprs: Vec<CoExpr>,
+    values: Vec<CoValue>,
+    hostlog: Vec<Str>,
+}
+
+fn co_state_new() -> CoState {
+    return CoState { exprs: Vec::new(), values: Vec::new(), hostlog: Vec::new() };
+}
+
+fn co_expr(state: &CoState, kind: i64, name: Str, lit: Json, a: i64, b: i64, c: i64, items: Vec<i64>, fields: Vec<CoExprField>) -> i64 {
+    state.exprs.push(CoExpr { kind: kind, name: name, lit: lit, a: a, b: b, c: c, items: items, fields: fields });
+    return len(state.exprs) - 1;
+}
+
+fn co_lit(state: &CoState, json: Json) -> i64 {
+    return co_expr(state, 0, co_s(""), json, 0 - 1, 0 - 1, 0 - 1, Vec::new(), Vec::new());
+}
+
+fn co_named(state: &CoState, kind: i64, name: Str) -> i64 {
+    return co_expr(state, kind, name, Json::Null, 0 - 1, 0 - 1, 0 - 1, Vec::new(), Vec::new());
+}
+
+fn co_unary(state: &CoState, kind: i64, name: Str, a: i64) -> i64 {
+    return co_expr(state, kind, name, Json::Null, a, 0 - 1, 0 - 1, Vec::new(), Vec::new());
+}
+
+fn co_binary(state: &CoState, kind: i64, name: Str, a: i64, b: i64) -> i64 {
+    return co_expr(state, kind, name, Json::Null, a, b, 0 - 1, Vec::new(), Vec::new());
+}
+
+fn co_value_json(state: &CoState, json: Json) -> i64 {
+    state.values.push(CoValue { kind: 0, json: json, param: co_s(""), body: 0 - 1, env: Vec::new(), name: co_s(""), handle: co_s("") });
+    return len(state.values) - 1;
+}
+
+fn co_value_closure(state: &CoState, param: Str, body: i64, env: Vec<CoBinding>) -> i64 {
+    state.values.push(CoValue { kind: 1, json: Json::Null, param: param, body: body, env: env, name: co_s(""), handle: co_s("") });
+    return len(state.values) - 1;
+}
+
+fn co_value_builtin(state: &CoState, name: Str) -> i64 {
+    state.values.push(CoValue { kind: 2, json: Json::Null, param: co_s(""), body: 0 - 1, env: Vec::new(), name: name, handle: co_s("") });
+    return len(state.values) - 1;
+}
+
+fn co_value_response(state: &CoState, json: Json, handle: Str) -> i64 {
+    state.values.push(CoValue { kind: 3, json: json, param: co_s(""), body: 0 - 1, env: Vec::new(), name: co_s(""), handle: handle });
+    return len(state.values) - 1;
+}
+
+fn co_env_lookup(env: &Vec<CoBinding>, name: Str) -> Option<i64> {
+    let i: i64 = len(env) - 1;
+    while i >= 0 {
+        if str_equal(env[i].name, name) {
+            return Some(env[i].value);
+        };
+        i = i - 1;
+    }
+    return None;
+}
+
+fn co_env_extend(env: &Vec<CoBinding>, name: Str, value: i64) -> Vec<CoBinding> {
+    let out: Vec<CoBinding> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        out.push(CoBinding { name: env[i].name, value: env[i].value });
+        i = i + 1;
+    }
+    out.push(CoBinding { name: name, value: value });
+    return out;
+}
+
+fn co_env_clone(env: &Vec<CoBinding>) -> Vec<CoBinding> {
+    let out: Vec<CoBinding> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        out.push(CoBinding { name: env[i].name, value: env[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- parser ----------
+
+struct CoParser {
+    toks: Vec<CoToken>,
+    i: i64,
+}
+
+struct CoParseResult {
+    ok: bool,
+    expr: i64,
+    error: Str,
+}
+
+fn co_pr_ok(expr: i64) -> CoParseResult {
+    return CoParseResult { ok: true, expr: expr, error: co_s("") };
+}
+
+fn co_pr_err(error: Str) -> CoParseResult {
+    return CoParseResult { ok: false, expr: 0 - 1, error: error };
+}
+
+fn co_peek(p: &CoParser) -> CoToken {
+    return p.toks[p.i];
+}
+
+fn co_next(p: &CoParser) -> CoToken {
+    let t: CoToken = p.toks[p.i];
+    if p.i < len(p.toks) - 1 {
+        p.i = p.i + 1;
+    };
+    return t;
+}
+
+fn co_peek_is_sym(p: &CoParser, s: Str) -> bool {
+    let t: CoToken = p.toks[p.i];
+    return t.kind == 5 && str_equal(t.text, s);
+}
+
+fn co_peek_is_ident(p: &CoParser, s: Str) -> bool {
+    let t: CoToken = p.toks[p.i];
+    return t.kind == 0 && str_equal(t.text, s);
+}
+
+fn co_expect_sym(p: &CoParser, s: Str) -> CoParseResult {
+    let t: CoToken = co_next(p);
+    if t.kind == 5 && str_equal(t.text, s) {
+        return co_pr_ok(0 - 1);
+    };
+    return co_pr_err(str_cat(co_s("expected "), s));
+}
+
+fn co_expect_ident(p: &CoParser) -> CoParseResult {
+    let t: CoToken = co_next(p);
+    if t.kind == 0 {
+        return CoParseResult { ok: true, expr: 0 - 1, error: t.text };
+    };
+    return co_pr_err(co_s("expected identifier"));
+}
+
+fn co_parse_program(state: &CoState, p: &CoParser) -> CoParseResult {
+    let t: CoToken = co_peek(p);
+    if t.kind == 6 {
+        return co_pr_ok(co_lit(state, Json::Null));
+    };
+    if t.kind == 0 && str_equal(t.text, co_s("return")) {
+        co_next(p);
+        return co_parse_expr(state, p);
+    };
+    if t.kind == 0 && str_equal(t.text, co_s("let")) {
+        co_next(p);
+        let name_r: CoParseResult = co_expect_ident(p);
+        if name_r.ok == false {
+            return name_r;
+        };
+        let name: Str = name_r.error;
+        let eq: CoParseResult = co_expect_sym(p, co_s("="));
+        if eq.ok == false {
+            return eq;
+        };
+        let bound: CoParseResult = co_parse_expr(state, p);
+        if bound.ok == false {
+            return bound;
+        };
+        let pk: CoToken = co_peek(p);
+        if pk.kind == 0 && str_equal(pk.text, co_s("in")) {
+            co_next(p);
+            let body: CoParseResult = co_parse_program(state, p);
+            if body.ok == false {
+                return body;
+            };
+            return co_pr_ok(co_expr(state, 8, name, Json::Null, bound.expr, body.expr, 0 - 1, Vec::new(), Vec::new()));
+        };
+        if pk.kind == 5 && str_equal(pk.text, co_s(";;")) {
+            co_next(p);
+            let body: CoParseResult = co_parse_program(state, p);
+            if body.ok == false {
+                return body;
+            };
+            return co_pr_ok(co_expr(state, 8, name, Json::Null, bound.expr, body.expr, 0 - 1, Vec::new(), Vec::new()));
+        };
+        if pk.kind == 6 {
+            let var_e: i64 = co_named(state, 1, name);
+            return co_pr_ok(co_expr(state, 8, name, Json::Null, bound.expr, var_e, 0 - 1, Vec::new(), Vec::new()));
+        };
+        return co_pr_err(co_s("expected in or ;; after let binding"));
+    };
+    let e: CoParseResult = co_parse_expr(state, p);
+    if e.ok == false {
+        return e;
+    };
+    let pk: CoToken = co_peek(p);
+    if pk.kind == 5 && str_equal(pk.text, co_s(";;")) {
+        co_next(p);
+        let pk2: CoToken = co_peek(p);
+        if pk2.kind == 6 {
+            return e;
+        };
+        let rest: CoParseResult = co_parse_program(state, p);
+        if rest.ok == false {
+            return rest;
+        };
+        return co_pr_ok(co_binary(state, 14, co_s(""), e.expr, rest.expr));
+    };
+    if pk.kind == 5 && str_equal(pk.text, co_s(";")) {
+        co_next(p);
+        let rest: CoParseResult = co_parse_program(state, p);
+        if rest.ok == false {
+            return rest;
+        };
+        return co_pr_ok(co_binary(state, 14, co_s(""), e.expr, rest.expr));
+    };
+    if pk.kind == 6 {
+        return e;
+    };
+    if pk.kind == 0 && str_equal(pk.text, co_s("return")) {
+        let rest: CoParseResult = co_parse_program(state, p);
+        if rest.ok == false {
+            return rest;
+        };
+        return co_pr_ok(co_binary(state, 14, co_s(""), e.expr, rest.expr));
+    };
+    return e;
+}
+
+fn co_parse_expr(state: &CoState, p: &CoParser) -> CoParseResult {
+    return co_parse_or(state, p);
+}
+
+fn co_parse_or(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_and(state, p);
+    if left.ok == false {
+        return left;
+    };
+    while co_peek_is_sym(p, co_s("||")) {
+        co_next(p);
+        let right: CoParseResult = co_parse_and(state, p);
+        if right.ok == false {
+            return right;
+        };
+        left = co_pr_ok(co_binary(state, 12, co_s("||"), left.expr, right.expr));
+    }
+    return left;
+}
+
+fn co_parse_and(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_cmp(state, p);
+    if left.ok == false {
+        return left;
+    };
+    while co_peek_is_sym(p, co_s("&&")) {
+        co_next(p);
+        let right: CoParseResult = co_parse_cmp(state, p);
+        if right.ok == false {
+            return right;
+        };
+        left = co_pr_ok(co_binary(state, 12, co_s("&&"), left.expr, right.expr));
+    }
+    return left;
+}
+
+fn co_is_cmp_op(s: Str) -> bool {
+    return str_equal(s, co_s("=")) || str_equal(s, co_s("<>")) || str_equal(s, co_s("<")) || str_equal(s, co_s(">")) || str_equal(s, co_s("<=")) || str_equal(s, co_s(">="));
+}
+
+fn co_parse_cmp(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_concat(state, p);
+    if left.ok == false {
+        return left;
+    };
+    let t: CoToken = co_peek(p);
+    if t.kind == 5 && co_is_cmp_op(t.text) {
+        co_next(p);
+        let right: CoParseResult = co_parse_concat(state, p);
+        if right.ok == false {
+            return right;
+        };
+        return co_pr_ok(co_binary(state, 12, t.text, left.expr, right.expr));
+    };
+    return left;
+}
+
+fn co_parse_concat(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_add(state, p);
+    if left.ok == false {
+        return left;
+    };
+    if co_peek_is_sym(p, co_s("^")) {
+        co_next(p);
+        let right: CoParseResult = co_parse_concat(state, p);
+        if right.ok == false {
+            return right;
+        };
+        return co_pr_ok(co_binary(state, 12, co_s("^"), left.expr, right.expr));
+    };
+    return left;
+}
+
+fn co_parse_add(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_mul(state, p);
+    if left.ok == false {
+        return left;
+    };
+    let go_on: bool = true;
+    while go_on {
+        let t: CoToken = co_peek(p);
+        if t.kind == 5 && (str_equal(t.text, co_s("+")) || str_equal(t.text, co_s("-"))) {
+            co_next(p);
+            let right: CoParseResult = co_parse_mul(state, p);
+            if right.ok == false {
+                return right;
+            };
+            left = co_pr_ok(co_binary(state, 12, t.text, left.expr, right.expr));
+        } else {
+            go_on = false;
+        };
+    }
+    return left;
+}
+
+fn co_parse_mul(state: &CoState, p: &CoParser) -> CoParseResult {
+    let left: CoParseResult = co_parse_app(state, p);
+    if left.ok == false {
+        return left;
+    };
+    let go_on: bool = true;
+    while go_on {
+        let t: CoToken = co_peek(p);
+        if t.kind == 5 && (str_equal(t.text, co_s("*")) || str_equal(t.text, co_s("/"))) {
+            co_next(p);
+            let right: CoParseResult = co_parse_app(state, p);
+            if right.ok == false {
+                return right;
+            };
+            left = co_pr_ok(co_binary(state, 12, t.text, left.expr, right.expr));
+        } else if t.kind == 0 && str_equal(t.text, co_s("mod")) {
+            co_next(p);
+            let right: CoParseResult = co_parse_app(state, p);
+            if right.ok == false {
+                return right;
+            };
+            left = co_pr_ok(co_binary(state, 12, co_s("mod"), left.expr, right.expr));
+        } else {
+            go_on = false;
+        };
+    }
+    return left;
+}
+
+fn co_starts_atom(t: &CoToken) -> bool {
+    if t.kind == 1 || t.kind == 2 || t.kind == 3 || t.kind == 4 {
+        return true;
+    };
+    if t.kind == 5 {
+        return str_equal(t.text, co_s("(")) || str_equal(t.text, co_s("[")) || str_equal(t.text, co_s("{"));
+    };
+    if t.kind == 0 {
+        if str_equal(t.text, co_s("let")) || str_equal(t.text, co_s("if")) || str_equal(t.text, co_s("fun")) || str_equal(t.text, co_s("in")) || str_equal(t.text, co_s("then")) || str_equal(t.text, co_s("else")) || str_equal(t.text, co_s("mod")) {
+            return false;
+        };
+        return true;
+    };
+    return false;
+}
+
+fn co_parse_app(state: &CoState, p: &CoParser) -> CoParseResult {
+    let f: CoParseResult = co_parse_postfix(state, p);
+    if f.ok == false {
+        return f;
+    };
+    let go_on: bool = true;
+    while go_on {
+        let t: CoToken = co_peek(p);
+        if co_starts_atom(&t) {
+            let arg: CoParseResult = co_parse_postfix(state, p);
+            if arg.ok == false {
+                return arg;
+            };
+            f = co_pr_ok(co_binary(state, 11, co_s(""), f.expr, arg.expr));
+        } else {
+            go_on = false;
+        };
+    }
+    return f;
+}
+
+fn co_parse_postfix(state: &CoState, p: &CoParser) -> CoParseResult {
+    let e: CoParseResult = co_parse_atom(state, p);
+    if e.ok == false {
+        return e;
+    };
+    let go_on: bool = true;
+    while go_on {
+        if co_peek_is_sym(p, co_s(".")) {
+            co_next(p);
+            let r: CoParseResult = co_postfix_dot(state, p, e.expr);
+            if r.ok == false {
+                return r;
+            };
+            e = r;
+        } else if co_peek_is_sym(p, co_s(".(")) {
+            co_next(p);
+            let idx: CoParseResult = co_parse_expr(state, p);
+            if idx.ok == false {
+                return idx;
+            };
+            let cl: CoParseResult = co_expect_sym(p, co_s(")"));
+            if cl.ok == false {
+                return cl;
+            };
+            e = co_pr_ok(co_binary(state, 4, co_s(""), e.expr, idx.expr));
+        } else if co_peek_is_sym(p, co_s(".[")) {
+            co_next(p);
+            let idx: CoParseResult = co_parse_expr(state, p);
+            if idx.ok == false {
+                return idx;
+            };
+            let cl: CoParseResult = co_expect_sym(p, co_s("]"));
+            if cl.ok == false {
+                return cl;
+            };
+            e = co_pr_ok(co_postfix_bracket(state, e.expr, idx.expr));
+        } else {
+            go_on = false;
+        };
+    }
+    return e;
+}
+
+fn co_postfix_bracket(state: &CoState, e: i64, idx: i64) -> i64 {
+    let idx_e: CoExpr = state.exprs[idx];
+    if idx_e.kind == 0 {
+        match idx_e.lit {
+            Json::Text(name) => {
+                let ee: CoExpr = state.exprs[e];
+                if ee.kind == 2 {
+                    return co_named(state, 2, str_cat(str_cat(ee.name, co_s(".")), name));
+                };
+                if ee.kind == 1 && (str_equal(ee.name, co_s("tools")) || str_equal(ee.name, co_s("Tools"))) {
+                    return co_named(state, 2, name);
+                };
+            },
+            _ => { },
+        }
+    };
+    return co_binary(state, 4, co_s(""), e, idx);
+}
+
+fn co_postfix_dot(state: &CoState, p: &CoParser, e: i64) -> CoParseResult {
+    let t: CoToken = co_peek(p);
+    if t.kind == 5 && str_equal(t.text, co_s("[")) {
+        co_next(p);
+        let nt: CoToken = co_next(p);
+        if nt.kind != 1 {
+            return co_pr_err(co_s("expected string in .[ ]"));
+        };
+        let cl: CoParseResult = co_expect_sym(p, co_s("]"));
+        if cl.ok == false {
+            return cl;
+        };
+        let ee: CoExpr = state.exprs[e];
+        if ee.kind == 2 {
+            return co_pr_ok(co_named(state, 2, str_cat(str_cat(ee.name, co_s(".")), nt.text)));
+        };
+        return co_pr_ok(co_unary(state, 3, nt.text, e));
+    };
+    if t.kind == 0 {
+        co_next(p);
+        return co_pr_ok(co_postfix_field(state, e, t.text));
+    };
+    return co_pr_err(co_s("expected field after ."));
+}
+
+fn co_postfix_field(state: &CoState, e: i64, field: Str) -> i64 {
+    let ee: CoExpr = state.exprs[e];
+    if ee.kind == 2 {
+        return co_named(state, 2, str_cat(str_cat(ee.name, co_s(".")), field));
+    };
+    if ee.kind == 1 {
+        if str_equal(ee.name, co_s("tools")) || str_equal(ee.name, co_s("Tools")) {
+            return co_named(state, 2, field);
+        };
+        if str_equal(ee.name, co_s("List")) || str_equal(ee.name, co_s("String")) || str_equal(ee.name, co_s("Json")) {
+            return co_named(state, 15, str_cat(str_cat(ee.name, co_s(".")), field));
+        };
+        if str_equal(ee.name, co_s("Bun")) {
+            return co_named(state, 15, str_cat(co_s("bun_"), field));
+        };
+        if str_equal(ee.name, co_s("Path")) || str_equal(ee.name, co_s("path")) {
+            return co_named(state, 15, str_cat(co_s("path_"), field));
+        };
+        if str_equal(ee.name, co_s("agent")) && str_equal(field, co_s("start")) {
+            return co_named(state, 15, co_s("agent_start"));
+        };
+    };
+    if ee.kind == 15 && (str_equal(ee.name, co_s("path_posix")) || str_equal(ee.name, co_s("path_win32"))) {
+        return co_named(state, 15, str_cat(str_cat(ee.name, co_s("_")), field));
+    };
+    return co_unary(state, 3, field, e);
+}
+
+fn co_parse_atom(state: &CoState, p: &CoParser) -> CoParseResult {
+    let t: CoToken = co_next(p);
+    if t.kind == 1 {
+        return co_pr_ok(co_lit(state, Json::Text(t.text)));
+    };
+    if t.kind == 2 {
+        let r: CoJsonResult = co_json_parse(t.text);
+        if r.ok == false {
+            return co_pr_err(str_cat(co_s("invalid JSON literal: "), r.error));
+        };
+        return co_pr_ok(co_lit(state, r.value));
+    };
+    if t.kind == 3 {
+        return co_pr_ok(co_lit(state, Json::Int(t.int_val)));
+    };
+    if t.kind == 4 {
+        return co_pr_ok(co_lit(state, Json::Float(t.float_bits)));
+    };
+    if t.kind == 0 {
+        return co_parse_atom_ident(state, p, t.text);
+    };
+    if t.kind == 5 {
+        return co_parse_atom_sym(state, p, t.text);
+    };
+    return co_pr_err(co_s("unexpected token in codemode program"));
+}
+
+fn co_parse_atom_ident(state: &CoState, p: &CoParser, name: Str) -> CoParseResult {
+    if str_equal(name, co_s("true")) {
+        return co_pr_ok(co_lit(state, Json::Bool(true)));
+    };
+    if str_equal(name, co_s("false")) {
+        return co_pr_ok(co_lit(state, Json::Bool(false)));
+    };
+    if str_equal(name, co_s("null")) {
+        return co_pr_ok(co_lit(state, Json::Null));
+    };
+    if str_equal(name, co_s("let")) {
+        let name_r: CoParseResult = co_expect_ident(p);
+        if name_r.ok == false {
+            return name_r;
+        };
+        let eq: CoParseResult = co_expect_sym(p, co_s("="));
+        if eq.ok == false {
+            return eq;
+        };
+        let bound: CoParseResult = co_parse_expr(state, p);
+        if bound.ok == false {
+            return bound;
+        };
+        let nt: CoToken = co_next(p);
+        if nt.kind == 0 && str_equal(nt.text, co_s("in")) {
+            let body: CoParseResult = co_parse_expr(state, p);
+            if body.ok == false {
+                return body;
+            };
+            return co_pr_ok(co_expr(state, 8, name_r.error, Json::Null, bound.expr, body.expr, 0 - 1, Vec::new(), Vec::new()));
+        };
+        return co_pr_err(co_s("expected in"));
+    };
+    if str_equal(name, co_s("if")) {
+        let cond: CoParseResult = co_parse_expr(state, p);
+        if cond.ok == false {
+            return cond;
+        };
+        let nt: CoToken = co_next(p);
+        if nt.kind != 0 || str_equal(nt.text, co_s("then")) == false {
+            return co_pr_err(co_s("expected then"));
+        };
+        let then_e: CoParseResult = co_parse_expr(state, p);
+        if then_e.ok == false {
+            return then_e;
+        };
+        if co_peek_is_ident(p, co_s("else")) {
+            co_next(p);
+            let else_e: CoParseResult = co_parse_expr(state, p);
+            if else_e.ok == false {
+                return else_e;
+            };
+            return co_pr_ok(co_expr(state, 9, co_s(""), Json::Null, cond.expr, then_e.expr, else_e.expr, Vec::new(), Vec::new()));
+        };
+        let null_e: i64 = co_lit(state, Json::Null);
+        return co_pr_ok(co_expr(state, 9, co_s(""), Json::Null, cond.expr, then_e.expr, null_e, Vec::new(), Vec::new()));
+    };
+    if str_equal(name, co_s("fun")) {
+        let param: Str = co_s("");
+        if co_peek_is_sym(p, co_s("(")) {
+            co_next(p);
+            let cl: CoParseResult = co_expect_sym(p, co_s(")"));
+            if cl.ok == false {
+                return cl;
+            };
+            param = co_s("()");
+        } else {
+            let pr: CoParseResult = co_expect_ident(p);
+            if pr.ok == false {
+                return pr;
+            };
+            param = pr.error;
+        };
+        let ar: CoParseResult = co_expect_sym(p, co_s("->"));
+        if ar.ok == false {
+            return ar;
+        };
+        let body: CoParseResult = co_parse_expr(state, p);
+        if body.ok == false {
+            return body;
+        };
+        return co_pr_ok(co_unary(state, 10, param, body.expr));
+    };
+    if str_equal(name, co_s("not")) {
+        let e: CoParseResult = co_parse_postfix(state, p);
+        if e.ok == false {
+            return e;
+        };
+        return co_pr_ok(co_unary(state, 13, co_s("not"), e.expr));
+    };
+    return co_pr_ok(co_named(state, 1, name));
+}
+
+fn co_parse_atom_sym(state: &CoState, p: &CoParser, sym: Str) -> CoParseResult {
+    if str_equal(sym, co_s("(")) {
+        return co_parse_paren(state, p);
+    };
+    if str_equal(sym, co_s("[")) {
+        return co_parse_list(state, p);
+    };
+    if str_equal(sym, co_s("{")) {
+        return co_parse_record(state, p);
+    };
+    if str_equal(sym, co_s("-")) {
+        let e: CoParseResult = co_parse_atom(state, p);
+        if e.ok == false {
+            return e;
+        };
+        return co_pr_ok(co_unary(state, 13, co_s("-"), e.expr));
+    };
+    return co_pr_err(co_s("unexpected token in codemode program"));
+}
+
+fn co_parse_paren(state: &CoState, p: &CoParser) -> CoParseResult {
+    if co_peek_is_sym(p, co_s(")")) {
+        co_next(p);
+        return co_pr_ok(co_lit(state, Json::Null));
+    };
+    let first: CoParseResult = co_parse_expr(state, p);
+    if first.ok == false {
+        return first;
+    };
+    if co_peek_is_sym(p, co_s(",")) {
+        let items: Vec<i64> = Vec::new();
+        items.push(first.expr);
+        while co_peek_is_sym(p, co_s(",")) {
+            co_next(p);
+            let e: CoParseResult = co_parse_expr(state, p);
+            if e.ok == false {
+                return e;
+            };
+            items.push(e.expr);
+        }
+        let cl: CoParseResult = co_expect_sym(p, co_s(")"));
+        if cl.ok == false {
+            return cl;
+        };
+        return co_pr_ok(co_expr(state, 6, co_s(""), Json::Null, 0 - 1, 0 - 1, 0 - 1, items, Vec::new()));
+    };
+    let cl: CoParseResult = co_expect_sym(p, co_s(")"));
+    if cl.ok == false {
+        return cl;
+    };
+    return first;
+}
+
+fn co_parse_list(state: &CoState, p: &CoParser) -> CoParseResult {
+    let items: Vec<i64> = Vec::new();
+    let done: bool = false;
+    while done == false {
+        if co_peek_is_sym(p, co_s("]")) {
+            co_next(p);
+            done = true;
+        } else {
+            let e: CoParseResult = co_parse_expr(state, p);
+            if e.ok == false {
+                return e;
+            };
+            items.push(e.expr);
+            if co_peek_is_sym(p, co_s(";")) {
+                co_next(p);
+            };
+        };
+    }
+    return co_pr_ok(co_expr(state, 5, co_s(""), Json::Null, 0 - 1, 0 - 1, 0 - 1, items, Vec::new()));
+}
+
+fn co_parse_record(state: &CoState, p: &CoParser) -> CoParseResult {
+    let fields: Vec<CoExprField> = Vec::new();
+    let done: bool = false;
+    while done == false {
+        if co_peek_is_sym(p, co_s("}")) {
+            co_next(p);
+            done = true;
+        } else {
+            let nt: CoToken = co_next(p);
+            let name: Str = co_s("");
+            if nt.kind == 0 || nt.kind == 1 {
+                name = nt.text;
+            } else {
+                return co_pr_err(co_s("expected record field name"));
+            };
+            let eq: CoParseResult = co_expect_sym(p, co_s("="));
+            if eq.ok == false {
+                return eq;
+            };
+            let e: CoParseResult = co_parse_expr(state, p);
+            if e.ok == false {
+                return e;
+            };
+            fields.push(CoExprField { name: name, expr: e.expr });
+            if co_peek_is_sym(p, co_s(";")) {
+                co_next(p);
+            };
+        };
+    }
+    return co_pr_ok(co_expr(state, 7, co_s(""), Json::Null, 0 - 1, 0 - 1, 0 - 1, Vec::new(), fields));
+}
+
+fn co_parse(state: &CoState, src: Str) -> CoParseResult {
+    let lexed: CoLexResult = co_lex(src);
+    if lexed.ok == false {
+        return co_pr_err(lexed.error);
+    };
+    let p: CoParser = CoParser { toks: lexed.toks, i: 0 };
+    return co_parse_program(state, &p);
+}
+
+fn co_looks_like_ocaml(src: Str) -> bool {
+    if co_contains(src, co_s("{|")) {
+        return true;
+    };
+    if co_contains(src, co_s(" ;;")) {
+        return true;
+    };
+    if co_contains(src, co_s("let ")) && (co_contains(src, co_s(" in\n")) || co_contains(src, co_s(" in "))) {
+        return true;
+    };
+    if co_contains(src, co_s("session_id")) {
+        return true;
+    };
+    if co_contains(src, co_s("fetch {")) {
+        return true;
+    };
+    if co_contains(src, co_s("fetch \"")) {
+        return true;
+    };
+    if co_contains(src, co_s("agent {")) {
+        return true;
+    };
+    if co_contains(src, co_s("llm {")) {
+        return true;
+    };
+    if co_contains(src, co_s("agent_start")) {
+        return true;
+    };
+    if co_contains(src, co_s("Bun.file_")) || co_contains(src, co_s("Bun.write {")) {
+        return true;
+    };
+    if co_contains(src, co_s("Bun.glob {")) || co_contains(src, co_s("Bun.delete ")) {
+        return true;
+    };
+    if co_contains(src, co_s("inputs.")) {
+        return true;
+    };
+    if co_contains(src, co_s("Path.")) {
+        return true;
+    };
+    return co_contains(src, co_s(" ^ "));
+}
+
+// ---------- scripted host (TODO G180) ----------
+
+struct CoInputPair {
+    name: Str,
+    value: Str,
+}
+
+struct CoContext {
+    extensions: Vec<Str>,
+    inputs: Vec<CoInputPair>,
+    session_id: Str,
+    directory: Str,
+    bindings: Vec<CoBinding>,
+}
+
+struct CoHostResult {
+    ok: bool,
+    value: Json,
+    error: Str,
+}
+
+fn co_host_ok(value: Json) -> CoHostResult {
+    return CoHostResult { ok: true, value: value, error: co_s("") };
+}
+
+fn co_host_err(error: Str) -> CoHostResult {
+    return CoHostResult { ok: false, value: Json::Null, error: error };
+}
+
+fn co_obj1(k1: string, v1: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: co_s(k1), value: v1 });
+    return Json::Obj(fields);
+}
+
+fn co_obj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: co_s(k1), value: v1 });
+    fields.push(JsonField { key: co_s(k2), value: v2 });
+    return Json::Obj(fields);
+}
+
+fn co_host_call_tool(state: &CoState, path: Str, input: Json) -> CoHostResult {
+    state.hostlog.push(str_cat(str_cat(str_cat(co_s("tool "), path), co_s(" ")), co_json_to_string(&input)));
+    if str_equal(path, co_s("read")) {
+        return co_host_ok(co_obj1("content", Json::Text(co_s("file-body"))));
+    };
+    if str_equal(path, co_s("grep")) {
+        return co_host_ok(co_obj1("output", Json::Text(co_s("3 matches"))));
+    };
+    if str_equal(path, co_s("echo")) {
+        return co_host_ok(input);
+    };
+    if str_equal(path, co_s("fail")) {
+        return co_host_err(co_s("tool exploded"));
+    };
+    return co_host_err(str_cat(co_s("no such tool: "), path));
+}
+
+fn co_host_search(state: &CoState, input: Json) -> Json {
+    state.hostlog.push(str_cat(co_s("search "), co_json_to_string(&input)));
+    match input {
+        Json::Text(q) => {
+            return co_obj2("query", Json::Text(q), "count", Json::Int(2));
+        },
+        _ => {
+            return co_obj1("count", Json::Int(0));
+        },
+    }
+    return Json::Null;
+}
+
+fn co_host_log(state: &CoState, msg: Str) {
+    state.hostlog.push(str_cat(co_s("log "), msg));
+}
+
+fn co_arg0_str(args: &Vec<Json>) -> Str {
+    if len(args) == 0 {
+        return co_s("");
+    };
+    match args[0] {
+        Json::Text(s) => { return s; },
+        _ => { return co_s(""); },
+    }
+    return co_s("");
+}
+
+fn co_fpush(fields: &Vec<JsonField>, key: string, value: Json) {
+    fields.push(JsonField { key: co_s(key), value: value });
+}
+
+fn co_hf_ok_obj() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    co_fpush(&fields, "status", Json::Int(200));
+    co_fpush(&fields, "statusText", Json::Text(co_s("OK")));
+    co_fpush(&fields, "ok", Json::Bool(true));
+    co_fpush(&fields, "url", Json::Text(co_s("http://x.test/ok")));
+    co_fpush(&fields, "__handle", Json::Text(co_s("h1")));
+    return Json::Obj(fields);
+}
+
+fn co_hf_fetch(a0: Str) -> CoHostResult {
+    if str_equal(a0, co_s("http://x.test/ok")) {
+        return co_host_ok(co_hf_ok_obj());
+    };
+    if str_equal(a0, co_s("http://x.test/plain")) {
+        return co_host_ok(co_obj2("status", Json::Int(404), "ok", Json::Bool(false)));
+    };
+    return co_host_err(co_s("fetch failed"));
+}
+
+fn co_hf_text(a0: Str) -> CoHostResult {
+    if str_equal(a0, co_s("h1")) {
+        return co_host_ok(Json::Text(co_s("BODY-TEXT")));
+    };
+    return co_host_err(co_s("bad handle"));
+}
+
+fn co_hf_read(a0: Str) -> CoHostResult {
+    if str_equal(a0, co_s("h1")) {
+        return co_host_ok(Json::Text(co_s("chunk1")));
+    };
+    return co_host_err(co_s("bad handle"));
+}
+
+fn co_hf_json(a0: Str) -> CoHostResult {
+    if str_equal(a0, co_s("h1")) {
+        return co_host_ok(co_obj1("a", Json::Int(1)));
+    };
+    return co_host_err(co_s("bad handle"));
+}
+
+fn co_host_fetch(meth: Str, a0: Str) -> CoHostResult {
+    if str_equal(meth, co_s("fetch")) {
+        return co_hf_fetch(a0);
+    };
+    if str_equal(meth, co_s("fetch_text")) {
+        return co_hf_text(a0);
+    };
+    if str_equal(meth, co_s("fetch_read")) {
+        return co_hf_read(a0);
+    };
+    if str_equal(meth, co_s("fetch_json")) {
+        return co_hf_json(a0);
+    };
+    return co_host_ok(Json::Null);
+}
+
+fn co_ha_agent(a0: Str) -> CoHostResult {
+    return co_host_ok(co_obj1("text", Json::Text(str_cat(co_s("agent:"), a0))));
+}
+
+fn co_ha_llm(a0: Str) -> CoHostResult {
+    return co_host_ok(co_obj1("text", Json::Text(str_cat(co_s("llm:"), a0))));
+}
+
+fn co_ha_start() -> CoHostResult {
+    return co_host_ok(co_obj1("id", Json::Text(co_s("w1"))));
+}
+
+fn co_ha_ask(a0: Str, args: &Vec<Json>) -> CoHostResult {
+    let a1: Str = co_s("");
+    if len(args) > 1 {
+        match args[1] {
+            Json::Text(s) => { a1 = s; },
+            _ => { },
+        }
+    };
+    return co_host_ok(co_obj1("text", Json::Text(str_cat(str_cat(a0, co_s(":")), a1))));
+}
+
+fn co_ha_worker(a0: Str) -> CoHostResult {
+    return co_host_ok(co_obj2("id", Json::Text(a0), "state", Json::Text(co_s("done"))));
+}
+
+fn co_host_agents(meth: Str, a0: Str, args: &Vec<Json>) -> CoHostResult {
+    if str_equal(meth, co_s("agent")) {
+        return co_ha_agent(a0);
+    };
+    if str_equal(meth, co_s("llm")) {
+        return co_ha_llm(a0);
+    };
+    if str_equal(meth, co_s("agent_start")) {
+        return co_ha_start();
+    };
+    if str_equal(meth, co_s("worker_ask")) {
+        return co_ha_ask(a0, args);
+    };
+    return co_ha_worker(a0);
+}
+
+fn co_hb_bytes() -> CoHostResult {
+    let items: Vec<Json> = Vec::new();
+    items.push(Json::Int(65));
+    return co_host_ok(Json::Arr(items));
+}
+
+fn co_hb_glob() -> CoHostResult {
+    let items: Vec<Json> = Vec::new();
+    items.push(Json::Text(co_s("a.txt")));
+    return co_host_ok(Json::Arr(items));
+}
+
+fn co_host_bun(meth: Str, a0: Str) -> CoHostResult {
+    if str_equal(meth, co_s("bun_file_text")) {
+        return co_host_ok(Json::Text(str_cat(co_s("text:"), a0)));
+    };
+    if str_equal(meth, co_s("bun_file_bytes")) {
+        return co_hb_bytes();
+    };
+    if str_equal(meth, co_s("bun_file_stat")) {
+        return co_host_ok(co_obj1("size", Json::Int(3)));
+    };
+    if str_equal(meth, co_s("bun_write")) {
+        return co_host_ok(co_obj1("written", Json::Int(5)));
+    };
+    if str_equal(meth, co_s("bun_glob")) {
+        return co_hb_glob();
+    };
+    return co_host_ok(Json::Bool(true));
+}
+
+fn co_host_call(state: &CoState, meth: Str, args: Vec<Json>) -> CoHostResult {
+    let args_j: Json = Json::Arr(args);
+    state.hostlog.push(str_cat(str_cat(str_cat(co_s("host "), meth), co_s(" ")), co_json_to_string(&args_j)));
+    let a0: Str = co_arg0_str(&args);
+    if str_equal(meth, co_s("fetch")) || str_equal(meth, co_s("fetch_text")) || str_equal(meth, co_s("fetch_read")) || str_equal(meth, co_s("fetch_json")) || str_equal(meth, co_s("fetch_cancel")) {
+        return co_host_fetch(meth, a0);
+    };
+    if str_equal(meth, co_s("agent")) || str_equal(meth, co_s("llm")) || str_equal(meth, co_s("agent_start")) || str_equal(meth, co_s("worker_ask")) || str_equal(meth, co_s("worker_jobs")) || str_equal(meth, co_s("worker_stop")) || str_equal(meth, co_s("worker_close")) {
+        return co_host_agents(meth, a0, &args);
+    };
+    if co_starts_with(meth, co_s("bun_")) {
+        return co_host_bun(meth, a0);
+    };
+    return co_host_err(co_s("host: unknown method"));
+}
+
+// ---------- evaluator ----------
+
+struct CoEvalResult {
+    ok: bool,
+    value: i64,
+    error: Str,
+}
+
+fn co_ev_ok(value: i64) -> CoEvalResult {
+    return CoEvalResult { ok: true, value: value, error: co_s("") };
+}
+
+fn co_ev_err(error: Str) -> CoEvalResult {
+    return CoEvalResult { ok: false, value: 0 - 1, error: error };
+}
+
+struct CoJsonOfResult {
+    ok: bool,
+    value: Json,
+    error: Str,
+}
+
+fn co_json_of_value(state: &CoState, v: i64) -> CoJsonOfResult {
+    let val: CoValue = state.values[v];
+    if val.kind == 0 || val.kind == 3 {
+        return CoJsonOfResult { ok: true, value: co_json_clone(&val.json), error: co_s("") };
+    };
+    return CoJsonOfResult { ok: false, value: Json::Null, error: co_s("function value is not JSON data") };
+}
+
+fn co_truthy(j: &Json) -> bool {
+    match j {
+        Json::Bool(b) => { return b; },
+        Json::Null => { return false; },
+        Json::Int(i) => { return i != 0; },
+        Json::Text(s) => { return s.len > 0; },
+        _ => { return true; },
+    }
+    return true;
+}
+
+struct CoFloatResult {
+    ok: bool,
+    bits: i64,
+    error: Str,
+}
+
+fn co_as_float(j: &Json) -> CoFloatResult {
+    match j {
+        Json::Int(i) => { return CoFloatResult { ok: true, bits: f64_to_bits(i as f64), error: co_s("") }; },
+        Json::Float(bits) => { return CoFloatResult { ok: true, bits: bits, error: co_s("") }; },
+        _ => { return CoFloatResult { ok: false, bits: 0, error: co_s("expected a number") }; },
+    }
+    return CoFloatResult { ok: false, bits: 0, error: co_s("expected a number") };
+}
+
+fn co_as_string(j: &Json) -> Str {
+    match j {
+        Json::Text(s) => { return s; },
+        Json::Int(i) => { return co_int_to_str(i); },
+        Json::Float(bits) => { return co_format_g_bits(bits); },
+        Json::Bool(b) => {
+            if b {
+                return co_s("true");
+            };
+            return co_s("false");
+        },
+        _ => { return co_json_to_string(j); },
+    }
+    return co_s("");
+}
+
+fn co_has_ext(ctx: &CoContext, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(ctx.extensions) {
+        if str_equal(ctx.extensions[i], name) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn co_eval(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, expr: i64) -> CoEvalResult {
+    let e: CoExpr = state.exprs[expr];
+    if e.kind == 0 {
+        return co_ev_ok(co_value_json(state, co_json_clone(&e.lit)));
+    };
+    if e.kind == 1 {
+        return co_eval_var(state, ctx, env, e.name);
+    };
+    if e.kind == 2 {
+        return co_ev_ok(co_value_builtin(state, str_cat(co_s("tool:"), e.name)));
+    };
+    if e.kind == 15 {
+        return co_eval_builtin_expr(state, ctx, e.name);
+    };
+    if e.kind == 3 {
+        return co_eval_field(state, ctx, env, e.a, e.name);
+    };
+    if e.kind == 4 {
+        return co_eval_index(state, ctx, env, e.a, e.b);
+    };
+    if e.kind == 5 || e.kind == 6 {
+        return co_eval_list(state, ctx, env, &e.items);
+    };
+    if e.kind == 7 {
+        return co_eval_record(state, ctx, env, &e.fields);
+    };
+    if e.kind == 8 {
+        let bound: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if bound.ok == false {
+            return bound;
+        };
+        let env2: Vec<CoBinding> = co_env_extend(env, e.name, bound.value);
+        return co_eval(state, ctx, &env2, e.b);
+    };
+    if e.kind == 9 {
+        let cond: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if cond.ok == false {
+            return cond;
+        };
+        let cj: CoJsonOfResult = co_json_of_value(state, cond.value);
+        if cj.ok == false {
+            return co_ev_err(cj.error);
+        };
+        if co_truthy(&cj.value) {
+            return co_eval(state, ctx, env, e.b);
+        };
+        return co_eval(state, ctx, env, e.c);
+    };
+    if e.kind == 10 {
+        return co_ev_ok(co_value_closure(state, e.name, e.a, co_env_clone(env)));
+    };
+    if e.kind == 14 {
+        let first: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if first.ok == false {
+            return first;
+        };
+        return co_eval(state, ctx, env, e.b);
+    };
+    if e.kind == 13 {
+        return co_eval_unop(state, ctx, env, e.name, e.a);
+    };
+    if e.kind == 12 {
+        return co_eval_binop(state, ctx, env, e.name, e.a, e.b);
+    };
+    if e.kind == 11 {
+        let f: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if f.ok == false {
+            return f;
+        };
+        return co_apply(state, ctx, env, f.value, e.b);
+    };
+    return co_ev_err(co_s("unknown expr"));
+}
+
+fn co_eval_var(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, name: Str) -> CoEvalResult {
+    let found: Option<i64> = co_env_lookup(env, name);
+    match found {
+        Option::Some(v) => { return co_ev_ok(v); },
+        Option::None => { },
+    }
+    if str_equal(name, co_s("search")) || str_equal(name, co_s("all")) || str_equal(name, co_s("log")) || str_equal(name, co_s("json_of_string")) || str_equal(name, co_s("string_of_json")) {
+        return co_ev_ok(co_value_builtin(state, name));
+    };
+    if str_equal(name, co_s("fetch")) && co_has_ext(ctx, co_s("fetch")) {
+        return co_ev_ok(co_value_builtin(state, name));
+    };
+    if (str_equal(name, co_s("fetch_read")) || str_equal(name, co_s("fetch_text")) || str_equal(name, co_s("fetch_json")) || str_equal(name, co_s("fetch_cancel"))) && co_has_ext(ctx, co_s("fetch")) {
+        return co_ev_ok(co_value_builtin(state, name));
+    };
+    if (str_equal(name, co_s("agent")) || str_equal(name, co_s("llm")) || str_equal(name, co_s("agent_start")) || str_equal(name, co_s("worker_ask")) || str_equal(name, co_s("worker_jobs")) || str_equal(name, co_s("worker_stop")) || str_equal(name, co_s("worker_close"))) && co_has_ext(ctx, co_s("agents")) {
+        return co_ev_ok(co_value_builtin(state, name));
+    };
+    if str_equal(name, co_s("session_id")) || str_equal(name, co_s("sessionID")) {
+        return co_ev_ok(co_value_json(state, Json::Text(ctx.session_id)));
+    };
+    if str_equal(name, co_s("inputs")) {
+        let fields: Vec<JsonField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(ctx.inputs) {
+            fields.push(JsonField { key: ctx.inputs[i].name, value: Json::Text(ctx.inputs[i].value) });
+            i = i + 1;
+        }
+        return co_ev_ok(co_value_json(state, Json::Obj(fields)));
+    };
+    return co_ev_err(str_cat(co_s("unbound value "), name));
+}
+
+fn co_eval_builtin_expr(state: &CoState, ctx: &CoContext, name: Str) -> CoEvalResult {
+    if str_equal(name, co_s("path_sep")) || str_equal(name, co_s("path_delimiter")) || str_equal(name, co_s("path_posix_sep")) || str_equal(name, co_s("path_posix_delimiter")) || str_equal(name, co_s("path_win32_sep")) || str_equal(name, co_s("path_win32_delimiter")) {
+        if co_has_ext(ctx, co_s("path")) == false {
+            return co_ev_err(co_s("unbound value Path"));
+        };
+        let flavor: i64 = 0;
+        if name.len > 11 && str_equal(co_sub(name, 5, 6), co_s("win32_")) {
+            flavor = 1;
+        };
+        let is_delim: bool = false;
+        if name.len >= 9 && str_equal(co_sub(name, name.len as i64 - 9, 9), co_s("delimiter")) {
+            is_delim = true;
+        };
+        if is_delim {
+            return co_ev_ok(co_value_json(state, Json::Text(cp_delimiter(flavor))));
+        };
+        return co_ev_ok(co_value_json(state, Json::Text(cp_sep(flavor))));
+    };
+    return co_ev_ok(co_value_builtin(state, name));
+}
+
+fn co_eval_field(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, e: i64, field: Str) -> CoEvalResult {
+    let v: CoEvalResult = co_eval(state, ctx, env, e);
+    if v.ok == false {
+        return v;
+    };
+    let val: CoValue = state.values[v.value];
+    if val.kind == 3 {
+        if str_equal(field, co_s("body")) {
+            let args: Vec<Json> = Vec::new();
+            args.push(Json::Text(val.handle));
+            let r: CoHostResult = co_host_call(state, co_s("fetch_text"), args);
+            if r.ok == false {
+                return co_ev_err(r.error);
+            };
+            return co_ev_ok(co_value_json(state, r.value));
+        };
+        if str_equal(field, co_s("text")) || str_equal(field, co_s("json")) || str_equal(field, co_s("read")) || str_equal(field, co_s("cancel")) {
+            return co_ev_ok(co_value_builtin(state, str_cat(str_cat(str_cat(co_s("fetch_"), field), co_s(":")), val.handle)));
+        };
+        match val.json {
+            Json::Obj(fields) => {
+                let found: Option<Json> = co_json_assoc(&fields, field);
+                match found {
+                    Option::Some(j) => { return co_ev_ok(co_value_json(state, j)); },
+                    Option::None => { return co_ev_ok(co_value_json(state, Json::Null)); },
+                }
+            },
+            _ => { return co_ev_ok(co_value_json(state, Json::Null)); },
+        }
+    };
+    let j: CoJsonOfResult = co_json_of_value(state, v.value);
+    if j.ok == false {
+        return co_ev_err(j.error);
+    };
+    match j.value {
+        Json::Obj(fields) => {
+            let found: Option<Json> = co_json_assoc(&fields, field);
+            match found {
+                Option::Some(x) => { return co_ev_ok(co_value_json(state, x)); },
+                Option::None => { return co_ev_ok(co_value_json(state, Json::Null)); },
+            }
+        },
+        _ => {
+            return co_ev_err(str_cat(str_cat(co_s("field access ."), field), co_s(" on a non-object")));
+        },
+    }
+    return co_ev_err(co_s("field access"));
+}
+
+fn co_eval_index(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, e: i64, idx: i64) -> CoEvalResult {
+    let t: CoEvalResult = co_eval(state, ctx, env, e);
+    if t.ok == false {
+        return t;
+    };
+    let tj: CoJsonOfResult = co_json_of_value(state, t.value);
+    if tj.ok == false {
+        return co_ev_err(tj.error);
+    };
+    let iv: CoEvalResult = co_eval(state, ctx, env, idx);
+    if iv.ok == false {
+        return iv;
+    };
+    let ij: CoJsonOfResult = co_json_of_value(state, iv.value);
+    if ij.ok == false {
+        return co_ev_err(ij.error);
+    };
+    match tj.value {
+        Json::Arr(items) => {
+            match ij.value {
+                Json::Int(i) => {
+                    if i >= 0 && i < len(items) {
+                        return co_ev_ok(co_value_json(state, co_json_clone(&items[i])));
+                    };
+                    return co_ev_ok(co_value_json(state, Json::Null));
+                },
+                _ => { },
+            }
+        },
+        Json::Obj(fields) => {
+            match ij.value {
+                Json::Text(key) => {
+                    let found: Option<Json> = co_json_assoc(&fields, key);
+                    match found {
+                        Option::Some(x) => { return co_ev_ok(co_value_json(state, x)); },
+                        Option::None => { return co_ev_ok(co_value_json(state, Json::Null)); },
+                    }
+                },
+                _ => { },
+            }
+        },
+        Json::Text(s) => {
+            match ij.value {
+                Json::Int(i) => {
+                    if i >= 0 && i < s.len as i64 {
+                        return co_ev_ok(co_value_json(state, Json::Text(co_sub(s, i, 1))));
+                    };
+                    return co_ev_ok(co_value_json(state, Json::Null));
+                },
+                _ => { },
+            }
+        },
+        _ => { },
+    }
+    return co_ev_err(co_s("invalid index operation"));
+}
+
+fn co_eval_list(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, items: &Vec<i64>) -> CoEvalResult {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let v: CoEvalResult = co_eval(state, ctx, env, items[i]);
+        if v.ok == false {
+            return v;
+        };
+        let j: CoJsonOfResult = co_json_of_value(state, v.value);
+        if j.ok == false {
+            return co_ev_err(j.error);
+        };
+        out.push(j.value);
+        i = i + 1;
+    }
+    return co_ev_ok(co_value_json(state, Json::Arr(out)));
+}
+
+fn co_eval_record(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, fields: &Vec<CoExprField>) -> CoEvalResult {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let v: CoEvalResult = co_eval(state, ctx, env, fields[i].expr);
+        if v.ok == false {
+            return v;
+        };
+        let j: CoJsonOfResult = co_json_of_value(state, v.value);
+        if j.ok == false {
+            return co_ev_err(j.error);
+        };
+        out.push(JsonField { key: fields[i].name, value: j.value });
+        i = i + 1;
+    }
+    return co_ev_ok(co_value_json(state, Json::Obj(out)));
+}
+
+fn co_eval_unop(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, op: Str, e: i64) -> CoEvalResult {
+    if str_equal(op, co_s("not")) {
+        let v: CoEvalResult = co_eval(state, ctx, env, e);
+        if v.ok == false {
+            return v;
+        };
+        let j: CoJsonOfResult = co_json_of_value(state, v.value);
+        if j.ok == false {
+            return co_ev_err(j.error);
+        };
+        return co_ev_ok(co_value_json(state, Json::Bool(co_truthy(&j.value) == false)));
+    };
+    if str_equal(op, co_s("-")) {
+        let v: CoEvalResult = co_eval(state, ctx, env, e);
+        if v.ok == false {
+            return v;
+        };
+        let j: CoJsonOfResult = co_json_of_value(state, v.value);
+        if j.ok == false {
+            return co_ev_err(j.error);
+        };
+        match j.value {
+            Json::Int(i) => { return co_ev_ok(co_value_json(state, Json::Int(0 - i))); },
+            Json::Float(bits) => { return co_ev_ok(co_value_json(state, Json::Float(bits ^ 9223372036854775808))); },
+            _ => { return co_ev_err(co_s("unary - on a non-number")); },
+        }
+    };
+    return co_ev_err(str_cat(co_s("unknown unary operator "), op));
+}
+
+fn co_eval_binop(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, op: Str, left: i64, right: i64) -> CoEvalResult {
+    if str_equal(op, co_s("&&")) {
+        let l: CoEvalResult = co_eval(state, ctx, env, left);
+        if l.ok == false {
+            return l;
+        };
+        let lj: CoJsonOfResult = co_json_of_value(state, l.value);
+        if lj.ok == false {
+            return co_ev_err(lj.error);
+        };
+        if co_truthy(&lj.value) == false {
+            return co_ev_ok(co_value_json(state, Json::Bool(false)));
+        };
+        let r: CoEvalResult = co_eval(state, ctx, env, right);
+        if r.ok == false {
+            return r;
+        };
+        let rj: CoJsonOfResult = co_json_of_value(state, r.value);
+        if rj.ok == false {
+            return co_ev_err(rj.error);
+        };
+        return co_ev_ok(co_value_json(state, Json::Bool(co_truthy(&rj.value))));
+    };
+    if str_equal(op, co_s("||")) {
+        let l: CoEvalResult = co_eval(state, ctx, env, left);
+        if l.ok == false {
+            return l;
+        };
+        let lj: CoJsonOfResult = co_json_of_value(state, l.value);
+        if lj.ok == false {
+            return co_ev_err(lj.error);
+        };
+        if co_truthy(&lj.value) {
+            return co_ev_ok(co_value_json(state, Json::Bool(true)));
+        };
+        let r: CoEvalResult = co_eval(state, ctx, env, right);
+        if r.ok == false {
+            return r;
+        };
+        let rj: CoJsonOfResult = co_json_of_value(state, r.value);
+        if rj.ok == false {
+            return co_ev_err(rj.error);
+        };
+        return co_ev_ok(co_value_json(state, Json::Bool(co_truthy(&rj.value))));
+    };
+    let l: CoEvalResult = co_eval(state, ctx, env, left);
+    if l.ok == false {
+        return l;
+    };
+    let lj: CoJsonOfResult = co_json_of_value(state, l.value);
+    if lj.ok == false {
+        return co_ev_err(lj.error);
+    };
+    let r: CoEvalResult = co_eval(state, ctx, env, right);
+    if r.ok == false {
+        return r;
+    };
+    let rj: CoJsonOfResult = co_json_of_value(state, r.value);
+    if rj.ok == false {
+        return co_ev_err(rj.error);
+    };
+    let res: CoJsonOfResult = co_binop(op, &lj.value, &rj.value);
+    if res.ok == false {
+        return co_ev_err(res.error);
+    };
+    return co_ev_ok(co_value_json(state, res.value));
+}
+
+fn co_binop(op: Str, l: &Json, r: &Json) -> CoJsonOfResult {
+    if str_equal(op, co_s("^")) {
+        return CoJsonOfResult { ok: true, value: Json::Text(str_cat(co_as_string(l), co_as_string(r))), error: co_s("") };
+    };
+    if str_equal(op, co_s("+")) || str_equal(op, co_s("-")) || str_equal(op, co_s("*")) || str_equal(op, co_s("/")) || str_equal(op, co_s("mod")) {
+        return co_binop_arith(op, l, r);
+    };
+    if str_equal(op, co_s("=")) {
+        return CoJsonOfResult { ok: true, value: Json::Bool(co_json_eq(l, r)), error: co_s("") };
+    };
+    if str_equal(op, co_s("<>")) {
+        return CoJsonOfResult { ok: true, value: Json::Bool(co_json_eq(l, r) == false), error: co_s("") };
+    };
+    if str_equal(op, co_s("<")) || str_equal(op, co_s(">")) || str_equal(op, co_s("<=")) || str_equal(op, co_s(">=")) {
+        return co_binop_cmp(op, l, r);
+    };
+    return CoJsonOfResult { ok: false, value: Json::Null, error: str_cat(co_s("unknown operator "), op) };
+}
+
+fn co_binop_cmp(op: Str, l: &Json, r: &Json) -> CoJsonOfResult {
+    let a: CoFloatResult = co_as_float(l);
+    if a.ok == false {
+        return CoJsonOfResult { ok: false, value: Json::Null, error: a.error };
+    };
+    let b: CoFloatResult = co_as_float(r);
+    if b.ok == false {
+        return CoJsonOfResult { ok: false, value: Json::Null, error: b.error };
+    };
+    let res: bool = false;
+    let af: f64 = f64_from_bits(a.bits);
+    let bf: f64 = f64_from_bits(b.bits);
+    if str_equal(op, co_s("<")) {
+        res = af < bf;
+    } else if str_equal(op, co_s(">")) {
+        res = af > bf;
+    } else if str_equal(op, co_s("<=")) {
+        res = af <= bf;
+    } else {
+        res = af >= bf;
+    };
+    return CoJsonOfResult { ok: true, value: Json::Bool(res), error: co_s("") };
+}
+
+fn co_jok(value: Json) -> CoJsonOfResult {
+    return CoJsonOfResult { ok: true, value: value, error: co_s("") };
+}
+
+fn co_jerr(error: Str) -> CoJsonOfResult {
+    return CoJsonOfResult { ok: false, value: Json::Null, error: error };
+}
+
+fn co_binop_int(op: Str, ai: i64, bi: i64) -> CoJsonOfResult {
+    if str_equal(op, co_s("+")) {
+        return co_jok(Json::Int(ai + bi));
+    };
+    if str_equal(op, co_s("-")) {
+        return co_jok(Json::Int(ai - bi));
+    };
+    if str_equal(op, co_s("*")) {
+        return co_jok(Json::Int(ai * bi));
+    };
+    if str_equal(op, co_s("/")) {
+        if bi == 0 {
+            return co_jerr(co_s("division by zero"));
+        };
+        return co_jok(Json::Int(ai / bi));
+    };
+    if bi == 0 {
+        return co_jerr(co_s("mod by zero"));
+    };
+    return co_jok(Json::Int(ai % bi));
+}
+
+fn co_binop_float(op: Str, l: &Json, r: &Json) -> CoJsonOfResult {
+    let a: CoFloatResult = co_as_float(l);
+    if a.ok == false {
+        return co_jerr(a.error);
+    };
+    let b: CoFloatResult = co_as_float(r);
+    if b.ok == false {
+        return co_jerr(b.error);
+    };
+    if str_equal(op, co_s("mod")) {
+        return co_jok(Json::Float(co_fmod_bits(a.bits, b.bits)));
+    };
+    let af: f64 = f64_from_bits(a.bits);
+    let bf: f64 = f64_from_bits(b.bits);
+    let res: f64 = 0.0;
+    if str_equal(op, co_s("+")) {
+        res = af + bf;
+    } else if str_equal(op, co_s("-")) {
+        res = af - bf;
+    } else if str_equal(op, co_s("*")) {
+        res = af * bf;
+    } else {
+        res = af / bf;
+    };
+    let bits: i64 = f64_to_bits(res);
+    if co_is_nan_bits(bits) {
+        // OCaml/x86 indefinite QNaN carries the sign bit; operand
+        // NaNs propagate with the quiet bit set.
+        if co_is_nan_bits(a.bits) {
+            bits = a.bits | 2251799813685248;
+        } else if co_is_nan_bits(b.bits) {
+            bits = b.bits | 2251799813685248;
+        } else {
+            bits = 0 - 2251799813685248;
+        };
+    };
+    return co_jok(Json::Float(bits));
+}
+
+fn co_binop_arith(op: Str, l: &Json, r: &Json) -> CoJsonOfResult {
+    let both_int: bool = false;
+    let ai: i64 = 0;
+    let bi: i64 = 0;
+    match l {
+        Json::Int(x) => {
+            match r {
+                Json::Int(y) => {
+                    both_int = true;
+                    ai = x;
+                    bi = y;
+                },
+                _ => { },
+            }
+        },
+        _ => { },
+    }
+    if both_int {
+        return co_binop_int(op, ai, bi);
+    };
+    return co_binop_float(op, l, r);
+}
+
+fn co_apply(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, fn_v: i64, arg_expr: i64) -> CoEvalResult {
+    let f: CoValue = state.values[fn_v];
+    if f.kind == 1 {
+        let arg: CoEvalResult = co_eval(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return arg;
+        };
+        let env2: Vec<CoBinding> = co_env_extend(&f.env, f.param, arg.value);
+        return co_eval(state, ctx, &env2, f.body);
+    };
+    if f.kind == 2 {
+        return co_apply_builtin(state, ctx, env, f.name, arg_expr);
+    };
+    return co_ev_err(co_s("attempt to call a non-function value"));
+}
+
+struct CoArgResult {
+    ok: bool,
+    value: i64,
+    json: Json,
+    error: Str,
+}
+
+fn co_arg_json(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, arg_expr: i64) -> CoArgResult {
+    let v: CoEvalResult = co_eval(state, ctx, env, arg_expr);
+    if v.ok == false {
+        return CoArgResult { ok: false, value: 0 - 1, json: Json::Null, error: v.error };
+    };
+    let j: CoJsonOfResult = co_json_of_value(state, v.value);
+    if j.ok == false {
+        return CoArgResult { ok: false, value: 0 - 1, json: Json::Null, error: j.error };
+    };
+    return CoArgResult { ok: true, value: v.value, json: j.value, error: co_s("") };
+}
+
+fn co_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len {
+        return false;
+    };
+    return str_equal(co_sub(s, 0, prefix.len as i64), prefix);
+}
+
+fn co_apply_builtin(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, name: Str, arg_expr: i64) -> CoEvalResult {
+    if name.len > 5 && co_starts_with(name, co_s("tool:")) {
+        let path: Str = co_sub(name, 5, name.len as i64 - 5);
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        let r: CoHostResult = co_host_call_tool(state, path, arg.json);
+        if r.ok == false {
+            return co_ev_err(r.error);
+        };
+        return co_ev_ok(co_value_json(state, r.value));
+    };
+    if str_equal(name, co_s("lostNative")) {
+        return co_ev_err(co_s("This binding was a function saved from an earlier session and            cannot be called; redefine it."));
+    };
+    if str_equal(name, co_s("search")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        return co_ev_ok(co_value_json(state, co_host_search(state, arg.json)));
+    };
+    if str_equal(name, co_s("log")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        co_host_log(state, co_as_string(&arg.json));
+        return co_ev_ok(co_value_json(state, Json::Null));
+    };
+    if str_equal(name, co_s("json_of_string")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        let r: CoJsonResult = co_json_parse(co_as_string(&arg.json));
+        if r.ok == false {
+            return co_ev_err(str_cat(co_s("json_of_string: "), r.error));
+        };
+        return co_ev_ok(co_value_json(state, r.value));
+    };
+    if str_equal(name, co_s("string_of_json")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        return co_ev_ok(co_value_json(state, Json::Text(co_json_to_string(&arg.json))));
+    };
+    if str_equal(name, co_s("all")) {
+        return co_apply_all(state, ctx, env, arg_expr);
+    };
+    if co_is_host_method(name) {
+        return co_apply_host_method(state, ctx, env, name, arg_expr);
+    };
+    if str_equal(name, co_s("fetch_read")) || str_equal(name, co_s("fetch_text")) || str_equal(name, co_s("fetch_json")) || str_equal(name, co_s("fetch_cancel")) {
+        return co_apply_fetch_op(state, ctx, env, name, arg_expr);
+    };
+    if co_is_fetch_handle_builtin(name) {
+        return co_apply_fetch_handle(state, name);
+    };
+    if name.len > 5 && co_starts_with(name, co_s("path_")) {
+        return co_apply_path(state, ctx, env, name, arg_expr);
+    };
+    if name.len > 4 && co_starts_with(name, co_s("bun_")) {
+        if co_has_ext(ctx, co_s("bun")) == false {
+            return co_ev_err(co_s("unbound value Bun"));
+        };
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        let args: Vec<Json> = Vec::new();
+        args.push(arg.json);
+        let r: CoHostResult = co_host_call(state, name, args);
+        if r.ok == false {
+            return co_ev_err(r.error);
+        };
+        return co_ev_ok(co_value_json(state, r.value));
+    };
+    if str_equal(name, co_s("List.length")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        match arg.json {
+            Json::Arr(items) => {
+                return co_ev_ok(co_value_json(state, Json::Int(len(items))));
+            },
+            _ => {
+                return co_ev_err(co_s("List.length on a non-list"));
+            },
+        }
+    };
+    if str_equal(name, co_s("String.length")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        return co_ev_ok(co_value_json(state, Json::Int(co_as_string(&arg.json).len as i64)));
+    };
+    if str_equal(name, co_s("List.map")) || str_equal(name, co_s("List.filter")) {
+        let arg: CoEvalResult = co_eval(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return arg;
+        };
+        return co_ev_ok(co_partial_list(state, name, arg.value));
+    };
+    if str_equal(name, co_s("String.concat")) {
+        let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+        if arg.ok == false {
+            return co_ev_err(arg.error);
+        };
+        return co_ev_ok(co_partial_concat(state, co_as_string(&arg.json)));
+    };
+    if str_equal(name, co_s("__apply_concat")) {
+        return co_apply_concat(state, ctx, env, arg_expr);
+    };
+    if name.len > 13 && co_starts_with(name, co_s("__apply_list:")) {
+        return co_apply_list(state, ctx, env, name, arg_expr);
+    };
+    return co_ev_err(str_cat(co_s("unknown builtin "), name));
+}
+
+fn co_partial_list(state: &CoState, name: Str, fn_v: i64) -> i64 {
+    let var_e: i64 = co_named(state, 1, co_s("__items"));
+    let be: i64 = co_named(state, 15, str_cat(co_s("__apply_list:"), name));
+    let app: i64 = co_binary(state, 11, co_s(""), be, var_e);
+    let env: Vec<CoBinding> = Vec::new();
+    env.push(CoBinding { name: co_s("__fn"), value: fn_v });
+    return co_value_closure(state, co_s("__items"), app, env);
+}
+
+fn co_partial_concat(state: &CoState, sep: Str) -> i64 {
+    let var_e: i64 = co_named(state, 1, co_s("__items"));
+    let be: i64 = co_named(state, 15, co_s("__apply_concat"));
+    let app: i64 = co_binary(state, 11, co_s(""), be, var_e);
+    let sep_v: i64 = co_value_json(state, Json::Text(sep));
+    let env: Vec<CoBinding> = Vec::new();
+    env.push(CoBinding { name: co_s("__sep"), value: sep_v });
+    return co_value_closure(state, co_s("__items"), app, env);
+}
+
+fn co_apply_concat(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, arg_expr: i64) -> CoEvalResult {
+    let sep: Str = co_s("");
+    let found: Option<i64> = co_env_lookup(env, co_s("__sep"));
+    match found {
+        Option::Some(v) => {
+            match state.values[v].json {
+                Json::Text(s) => { sep = s; },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+    if arg.ok == false {
+        return co_ev_err(arg.error);
+    };
+    match arg.json {
+        Json::Arr(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(co_as_string(&items[i]));
+                i = i + 1;
+            }
+            let out: Str = co_s("");
+            i = 0;
+            while i < len(parts) {
+                if i > 0 {
+                    out = str_cat(out, sep);
+                };
+                out = str_cat(out, parts[i]);
+                i = i + 1;
+            }
+            return co_ev_ok(co_value_json(state, Json::Text(out)));
+        },
+        _ => {
+            return co_ev_err(co_s("String.concat on a non-list"));
+        },
+    }
+    return co_ev_err(co_s("String.concat on a non-list"));
+}
+
+fn co_apply_list(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, name: Str, arg_expr: i64) -> CoEvalResult {
+    let kind: Str = co_sub(name, 13, name.len as i64 - 13);
+    let fn_found: Option<i64> = co_env_lookup(env, co_s("__fn"));
+    let fn_v: i64 = 0 - 1;
+    match fn_found {
+        Option::Some(v) => { fn_v = v; },
+        Option::None => {
+            return co_ev_err(co_s("internal partial state lost"));
+        },
+    }
+    let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+    if arg.ok == false {
+        return co_ev_err(arg.error);
+    };
+    match arg.json {
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                let lit: i64 = co_lit(state, co_json_clone(&items[i]));
+                let applied: CoEvalResult = co_apply(state, ctx, env, fn_v, lit);
+                if applied.ok == false {
+                    return applied;
+                };
+                let j: CoJsonOfResult = co_json_of_value(state, applied.value);
+                if j.ok == false {
+                    return co_ev_err(j.error);
+                };
+                if str_equal(kind, co_s("List.map")) {
+                    out.push(j.value);
+                } else if co_truthy(&j.value) {
+                    out.push(co_json_clone(&items[i]));
+                };
+                i = i + 1;
+            }
+            return co_ev_ok(co_value_json(state, Json::Arr(out)));
+        },
+        _ => {
+            return co_ev_err(str_cat(kind, co_s(" on a non-list")));
+        },
+    }
+    return co_ev_err(str_cat(kind, co_s(" on a non-list")));
+}
+
+fn co_apply_all(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, arg_expr: i64) -> CoEvalResult {
+    let e: CoExpr = state.exprs[arg_expr];
+    if e.kind != 5 {
+        return co_ev_err(co_s("all takes a list of fun () -> .. thunks"));
+    };
+    let results: Vec<Json> = Vec::new();
+    let first_error: Str = co_s("");
+    let i: i64 = 0;
+    while i < len(e.items) {
+        let thunk: CoEvalResult = co_eval(state, ctx, env, e.items[i]);
+        let item_error: Str = co_s("");
+        let item_json: Json = Json::Null;
+        if thunk.ok == false {
+            item_error = thunk.error;
+        } else {
+            let null_lit: i64 = co_lit(state, Json::Null);
+            let applied: CoEvalResult = co_apply(state, ctx, env, thunk.value, null_lit);
+            if applied.ok == false {
+                item_error = applied.error;
+            } else {
+                let j: CoJsonOfResult = co_json_of_value(state, applied.value);
+                if j.ok == false {
+                    item_error = j.error;
+                } else {
+                    item_json = j.value;
+                };
+            };
+        };
+        if item_error.len > 0 && first_error.len == 0 {
+            first_error = item_error;
+        };
+        results.push(item_json);
+        i = i + 1;
+    }
+    if first_error.len > 0 {
+        return co_ev_err(first_error);
+    };
+    return co_ev_ok(co_value_json(state, Json::Arr(results)));
+}
+
+fn co_is_host_method(name: Str) -> bool {
+    return str_equal(name, co_s("fetch")) || str_equal(name, co_s("agent")) || str_equal(name, co_s("llm")) || str_equal(name, co_s("agent_start")) || str_equal(name, co_s("worker_ask")) || str_equal(name, co_s("worker_jobs")) || str_equal(name, co_s("worker_stop")) || str_equal(name, co_s("worker_close"));
+}
+
+struct CoArgsResult {
+    ok: bool,
+    args: Vec<Json>,
+    error: Str,
+}
+
+fn co_args_ok(args: Vec<Json>) -> CoArgsResult {
+    return CoArgsResult { ok: true, args: args, error: co_s("") };
+}
+
+fn co_args_err(error: Str) -> CoArgsResult {
+    return CoArgsResult { ok: false, args: Vec::new(), error: error };
+}
+
+fn co_args1(a: Json) -> Vec<Json> {
+    let args: Vec<Json> = Vec::new();
+    args.push(a);
+    return args;
+}
+
+fn co_args2(a: Json, b: Json) -> Vec<Json> {
+    let args: Vec<Json> = Vec::new();
+    args.push(a);
+    args.push(b);
+    return args;
+}
+
+fn co_args3(a: Json, b: Json, c: Json) -> Vec<Json> {
+    let args: Vec<Json> = Vec::new();
+    args.push(a);
+    args.push(b);
+    args.push(c);
+    return args;
+}
+
+fn co_str_field(fields: &Vec<JsonField>, key: string) -> Str {
+    let v: Option<Json> = co_json_assoc(fields, co_s(key));
+    match v {
+        Option::Some(j) => {
+            match j {
+                Json::Text(s) => { return s; },
+                _ => { return co_s(""); },
+            }
+        },
+        Option::None => { return co_s(""); },
+    }
+    return co_s("");
+}
+
+fn co_has_str_field(fields: &Vec<JsonField>, key: string) -> bool {
+    let v: Option<Json> = co_json_assoc(fields, co_s(key));
+    match v {
+        Option::Some(j) => {
+            match j {
+                Json::Text(_) => { return true; },
+                _ => { return false; },
+            }
+        },
+        Option::None => { return false; },
+    }
+    return false;
+}
+
+fn co_host_args_fetch(arg: Json) -> CoArgsResult {
+    match arg {
+        Json::Text(url) => {
+            return co_args_ok(co_args1(Json::Text(url)));
+        },
+        Json::Obj(fields) => {
+            if co_has_str_field(&fields, "url") == false {
+                return co_args_err(co_s("fetch needs a url string"));
+            };
+            let url: Str = co_str_field(&fields, "url");
+            return co_args_ok(co_args2(Json::Text(url), Json::Obj(co_json_remove_assoc(&fields, co_s("url")))));
+        },
+        _ => {
+            return co_args_err(co_s("fetch: invalid argument"));
+        },
+    }
+    return co_args_err(co_s("fetch: invalid argument"));
+}
+
+fn co_host_args_prompt(name: Str, arg: Json) -> CoArgsResult {
+    match arg {
+        Json::Text(prompt) => {
+            return co_args_ok(co_args1(Json::Text(prompt)));
+        },
+        Json::Obj(fields) => {
+            if co_has_str_field(&fields, "prompt") == false {
+                return co_args_err(str_cat(name, co_s(" needs a prompt string")));
+            };
+            let prompt: Str = co_str_field(&fields, "prompt");
+            return co_args_ok(co_args2(Json::Text(prompt), Json::Obj(co_json_remove_assoc(&fields, co_s("prompt")))));
+        },
+        _ => {
+            return co_args_err(str_cat(name, co_s(": invalid argument")));
+        },
+    }
+    return co_args_err(str_cat(name, co_s(": invalid argument")));
+}
+
+fn co_host_args_start(arg: Json) -> CoArgsResult {
+    match arg {
+        Json::Null => {
+            return co_args_ok(co_args1(Json::Obj(Vec::new())));
+        },
+        Json::Obj(_) => {
+            return co_args_ok(co_args1(arg));
+        },
+        _ => {
+            return co_args_err(co_s("agent_start: invalid argument"));
+        },
+    }
+    return co_args_err(co_s("agent_start: invalid argument"));
+}
+
+fn co_host_args_worker(name: Str, arg: Json) -> CoArgsResult {
+    match arg {
+        Json::Obj(fields) => {
+            if co_has_str_field(&fields, "id") == false {
+                return co_args_err(str_cat(name, co_s(" needs an id string")));
+            };
+            let id: Str = co_str_field(&fields, "id");
+            if str_equal(name, co_s("worker_ask")) {
+                let rest: Vec<JsonField> = co_json_remove_assoc(&fields, co_s("id"));
+                if co_has_str_field(&rest, "prompt") == false {
+                    return co_args_err(co_s("worker_ask needs a prompt string"));
+                };
+                let prompt: Str = co_str_field(&rest, "prompt");
+                return co_args_ok(co_args3(Json::Text(id), Json::Text(prompt), Json::Obj(co_json_remove_assoc(&rest, co_s("prompt")))));
+            };
+            return co_args_ok(co_args1(Json::Text(id)));
+        },
+        _ => {
+            return co_args_err(str_cat(name, co_s(": invalid argument")));
+        },
+    }
+    return co_args_err(str_cat(name, co_s(": invalid argument")));
+}
+
+fn co_host_args(name: Str, arg: Json) -> CoArgsResult {
+    if str_equal(name, co_s("fetch")) {
+        return co_host_args_fetch(arg);
+    };
+    if str_equal(name, co_s("agent")) || str_equal(name, co_s("llm")) {
+        return co_host_args_prompt(name, arg);
+    };
+    if str_equal(name, co_s("agent_start")) {
+        return co_host_args_start(arg);
+    };
+    return co_host_args_worker(name, arg);
+}
+
+fn co_apply_host_method(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, name: Str, arg_expr: i64) -> CoEvalResult {
+    let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+    if arg.ok == false {
+        return co_ev_err(arg.error);
+    };
+    let shaped: CoArgsResult = co_host_args(name, arg.json);
+    if shaped.ok == false {
+        return co_ev_err(shaped.error);
+    };
+    let r: CoHostResult = co_host_call(state, name, shaped.args);
+    if r.ok == false {
+        return co_ev_err(r.error);
+    };
+    if str_equal(name, co_s("fetch")) {
+        match r.value {
+            Json::Obj(fields) => {
+                let handle_v: Option<Json> = co_json_assoc(&fields, co_s("__handle"));
+                match handle_v {
+                    Option::Some(h) => {
+                        match h {
+                            Json::Text(handle) => {
+                                return co_ev_ok(co_value_response(state, r.value, handle));
+                            },
+                            _ => { },
+                        }
+                    },
+                    Option::None => { },
+                }
+            },
+            _ => { },
+        }
+    };
+    return co_ev_ok(co_value_json(state, r.value));
+}
+
+fn co_apply_fetch_op(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, op: Str, arg_expr: i64) -> CoEvalResult {
+    let arg: CoEvalResult = co_eval(state, ctx, env, arg_expr);
+    if arg.ok == false {
+        return arg;
+    };
+    let val: CoValue = state.values[arg.value];
+    let handle: Str = co_s("");
+    let have: bool = false;
+    if val.kind == 3 {
+        handle = val.handle;
+        have = true;
+    } else if val.kind == 0 {
+        match val.json {
+            Json::Text(s) => {
+                handle = s;
+                have = true;
+            },
+            Json::Obj(fields) => {
+                let hv: Option<Json> = co_json_assoc(&fields, co_s("__handle"));
+                match hv {
+                    Option::Some(h) => {
+                        match h {
+                            Json::Text(s) => {
+                                handle = s;
+                                have = true;
+                            },
+                            _ => { },
+                        }
+                    },
+                    Option::None => { },
+                }
+            },
+            _ => { },
+        }
+    };
+    if have == false {
+        return co_ev_err(str_cat(op, co_s(" needs a fetch response")));
+    };
+    let args: Vec<Json> = Vec::new();
+    args.push(Json::Text(handle));
+    let r: CoHostResult = co_host_call(state, op, args);
+    if r.ok == false {
+        return co_ev_err(r.error);
+    };
+    return co_ev_ok(co_value_json(state, r.value));
+}
+
+fn co_is_fetch_handle_builtin(name: Str) -> bool {
+    if name.len > 11 && (co_starts_with(name, co_s("fetch_text:")) || co_starts_with(name, co_s("fetch_json:")) || co_starts_with(name, co_s("fetch_read:"))) {
+        return true;
+    };
+    if name.len > 13 && co_starts_with(name, co_s("fetch_cancel:")) {
+        return true;
+    };
+    return false;
+}
+
+fn co_apply_fetch_handle(state: &CoState, name: Str) -> CoEvalResult {
+    let colon: i64 = str_find_byte(name, 0, 58);
+    let op: Str = co_sub(name, 0, colon);
+    let handle: Str = co_sub(name, colon + 1, name.len as i64 - colon - 1);
+    let args: Vec<Json> = Vec::new();
+    args.push(Json::Text(handle));
+    let r: CoHostResult = co_host_call(state, op, args);
+    if r.ok == false {
+        return co_ev_err(r.error);
+    };
+    return co_ev_ok(co_value_json(state, r.value));
+}
+
+fn co_apply_path(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, name: Str, arg_expr: i64) -> CoEvalResult {
+    if co_has_ext(ctx, co_s("path")) == false {
+        return co_ev_err(co_s("unbound value Path"));
+    };
+    let rest: Str = co_sub(name, 5, name.len as i64 - 5);
+    let flavor: i64 = 0;
+    let fn_name: Str = rest;
+    let base: Str = ctx.directory;
+    if rest.len > 6 && co_starts_with(rest, co_s("posix_")) {
+        flavor = 0;
+        fn_name = co_sub(rest, 6, rest.len as i64 - 6);
+        base = co_s("/");
+    } else if rest.len > 6 && co_starts_with(rest, co_s("win32_")) {
+        flavor = 1;
+        fn_name = co_sub(rest, 6, rest.len as i64 - 6);
+        base = co_s("\\");
+    };
+    if (str_equal(fn_name, co_s("resolve")) || str_equal(fn_name, co_s("relative"))) && base.len == 0 {
+        return co_ev_err(co_s("Code Mode path needs a Location."));
+    };
+    let arg: CoArgResult = co_arg_json(state, ctx, env, arg_expr);
+    if arg.ok == false {
+        return co_ev_err(arg.error);
+    };
+    let r: CpResult = cp_call(flavor, base, fn_name, arg.json);
+    match r {
+        CpResult::Ok(json) => {
+            return co_ev_ok(co_value_json(state, json));
+        },
+        CpResult::Err(message) => {
+            return co_ev_err(message);
+        },
+    }
+    return co_ev_err(co_s("path error"));
+}
+
+// ---------- run ----------
+
+struct CoRunResult {
+    ok: bool,
+    value: Json,
+    error: Str,
+    bindings: Vec<CoBinding>,
+}
+
+fn co_collect(collected: &Vec<CoBinding>, name: Str, value: i64) {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(collected) {
+        if str_equal(collected[i].name, name) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    if found >= 0 {
+        let j: i64 = found;
+        while j < len(collected) - 1 {
+            collected[j] = collected[j + 1];
+            j = j + 1;
+        }
+        collected[len(collected) - 1] = CoBinding { name: name, value: value };
+    } else {
+        collected.push(CoBinding { name: name, value: value });
+    };
+}
+
+fn co_run_with_bindings(state: &CoState, ctx: &CoContext, code: Str) -> CoRunResult {
+    let parsed: CoParseResult = co_parse(state, code);
+    if parsed.ok == false {
+        return CoRunResult { ok: false, value: Json::Null, error: parsed.error, bindings: Vec::new() };
+    };
+    let collected: Vec<CoBinding> = Vec::new();
+    let r: CoEvalResult = co_top(state, ctx, &ctx.bindings, &collected, parsed.expr);
+    if r.ok == false {
+        return CoRunResult { ok: false, value: Json::Null, error: r.error, bindings: collected };
+    };
+    let j: CoJsonOfResult = co_json_of_value(state, r.value);
+    if j.ok == false {
+        return CoRunResult { ok: false, value: Json::Null, error: j.error, bindings: collected };
+    };
+    return CoRunResult { ok: true, value: j.value, error: co_s(""), bindings: collected };
+}
+
+fn co_top(state: &CoState, ctx: &CoContext, env: &Vec<CoBinding>, collected: &Vec<CoBinding>, expr: i64) -> CoEvalResult {
+    let e: CoExpr = state.exprs[expr];
+    if e.kind == 8 {
+        let bound: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if bound.ok == false {
+            return bound;
+        };
+        co_collect(collected, e.name, bound.value);
+        let env2: Vec<CoBinding> = co_env_extend(env, e.name, bound.value);
+        return co_top(state, ctx, &env2, collected, e.b);
+    };
+    if e.kind == 14 {
+        let first: CoEvalResult = co_eval(state, ctx, env, e.a);
+        if first.ok == false {
+            return first;
+        };
+        return co_top(state, ctx, env, collected, e.b);
+    };
+    return co_eval(state, ctx, env, expr);
+}
+
+fn co_run(state: &CoState, ctx: &CoContext, code: Str) -> CoRunResult {
+    let r: CoRunResult = co_run_with_bindings(state, ctx, code);
+    return CoRunResult { ok: r.ok, value: r.value, error: r.error, bindings: Vec::new() };
+}

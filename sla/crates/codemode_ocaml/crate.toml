@@ -1,0 +1,4 @@
+name = "codemode_ocaml"
+deps = ["str_util", "json", "message", "generation", "codemode_path", "float_bits_util"]
+entry = "src/codemode_ocaml.sla"
+oracle = "lib/codemode_ocaml.ml"
