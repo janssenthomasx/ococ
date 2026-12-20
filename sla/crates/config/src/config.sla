@@ -1,0 +1,4031 @@
+// Config -- SLA port of lib/config.ml (Config.Info decoding and
+// merging, mirroring opencode). Behavior-equivalent: same decode
+// accept/drop decisions, same diagnostics (kind, path, message
+// and ORDER), same merge overlay semantics, same info_to_json
+// field order, same {env:VAR} substitution and parse_text error
+// values (message/offset/line/column).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS G1); string list ->
+//     Vec<Str>; (string * string) list -> Vec<CfgStrPair>;
+//     (string * Json.t) list -> Vec<JsonTField>; Json.t -> JsonT
+//     (json crate); Model_ref.t -> ModelRef (model_ref crate).
+//   - The module-global diagnostics ref becomes an explicit
+//     &Vec<CfgDiagnostic> accumulator threaded through the decode
+//     helpers (no module-level mutable state, GAPS G15). OCaml
+//     record fields evaluate right-to-left, diagnose prepends,
+//     and decode returns List.rev of the stack, so the returned
+//     diagnostic order is exactly the evaluation order: fields
+//     are therefore decoded below in reverse source order and
+//     diagnostics appended in that order.
+//   - (t * diagnostic list, diagnostic list) result ->
+//     CfgDecodeResult { ok, info, diagnostics }; (t *
+//     diagnostic list, Json.error) result -> CfgParseResult
+//     { ok, info, diagnostics, error } (info is cfg_empty()
+//     when ok is false). CfgInfo's option fields are has_<field>
+//     bool + <field> value pairs (the SeSession pattern): the
+//     22-field aggregate with Option<Vec<...>> fields deep-copies
+//     over the fn-size limit on holder push (G9), while the
+//     has/value form stays under it. cfg_decode_append /
+//     cfg_merge_into write into a caller-owned Vec<CfgInfo> at an
+//     index so entry lists never push-copy a built config.
+//   - substitute_env / parse_text ?getenv: the default is the
+//     real process environment (env_util sys_getenv_opt, the
+//     sa_std env surface); an explicit getenv callback becomes a
+//     Vec<EnvPair> table (cfg_substitute_env_with /
+//     cfg_parse_text_with, first match wins, GAPS G12).
+//   - Json.t aggregate fields (agent request, provider
+//     settings/body/discovery/compatibility/models, policies,
+//     plugins, commands, identities, extra) are stored as their
+//     Json.to_string text (Str / CfgStrPair values) and re-parsed
+//     where merge/encode need structure (GAPS G62: a struct
+//     carrying several JsonT aggregates deep-copies over the
+//     fn-size limit). The print/parse round trip is exact for
+//     parser-produced values (Number raw text and field order
+//     preserved, dedup already applied upstream); a hand-built
+//     text that is not valid JSON re-parses as Null.
+//   - Json.parse error detail is not carried by the json crate's
+//     jsonm_parse (Option<JsonT>), so a local validating scanner
+//     (cfg_json_error_of) mirrors lib/json.ml's parser control
+//     flow to recover the exact first error; jsonm_parse itself
+//     produces the value. Json.as_int for JsonT is likewise a
+//     local helper (cfg_json_as_int) over the json crate's
+//     decimal number-bits parser, extended to the full
+//     float_of_string grammar (sign, leading whitespace,
+//     underscores, inf/nan, hex floats) that a hand-built
+//     Json.Number can carry.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../model_ref/src/model_ref.sla";
+@import "../../env_util/src/env_util.sla";
+
+fn cfg_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn cfg_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn cfg_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn cfg_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn cfg_int_to_str(v: i64) -> Str {
+    if v == 0 { return cfg_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Str = cfg_s("");
+    while n > 0 {
+        out = str_cat(cfg_byte_str(48 + (n % 10)), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(cfg_s("-"), out); };
+    return out;
+}
+
+enum CfgDiagKind {
+    Conflict,
+    Invalid,
+    Removed,
+    Unsupported,
+}
+
+struct CfgDiagnostic {
+    kind: CfgDiagKind,
+    path: Vec<Str>,
+    message: Str,
+}
+
+enum CfgPermEffect {
+    Allow,
+    Deny,
+    Ask,
+}
+
+struct CfgPermRule {
+    action: Str,
+    resource: Str,
+    effect: CfgPermEffect,
+}
+
+struct CfgStrPair {
+    key: Str,
+    value: Str,
+}
+
+struct CfgAgent {
+    model: Option<ModelRef>,
+    request: Option<Str>,
+    system: Option<Str>,
+    description: Option<Str>,
+    mode: Option<Str>,
+    hidden: Option<bool>,
+    color: Option<Str>,
+    steps: Option<i64>,
+    disabled: Option<bool>,
+    permissions: Option<Vec<CfgPermRule>>,
+}
+
+struct CfgAgentNamed {
+    name: Str,
+    agent: CfgAgent,
+}
+
+struct CfgProvider {
+    canonical: Option<Str>,
+    name: Option<Str>,
+    env: Option<Vec<Str>>,
+    package: Option<Str>,
+    settings: Option<Str>,
+    headers: Option<Vec<CfgStrPair>>,
+    body: Option<Str>,
+    identity: Option<Str>,
+    discovery: Option<Str>,
+    models: Option<Vec<CfgStrPair>>,
+    compatibility: Option<Str>,
+}
+
+struct CfgProviderNamed {
+    name: Str,
+    provider: CfgProvider,
+}
+
+struct CfgFormatterEntry {
+    disabled: Option<bool>,
+    command: Option<Vec<Str>>,
+    environment: Option<Vec<CfgStrPair>>,
+    extensions: Option<Vec<Str>>,
+}
+
+struct CfgFormatterNamed {
+    name: Str,
+    entry: CfgFormatterEntry,
+}
+
+enum CfgFormatter {
+    Bool(bool),
+    Entries(Vec<CfgFormatterNamed>),
+}
+
+struct CfgInfo {
+    has_schema: bool, schema: Str,
+    has_shell: bool, shell: Str,
+    has_model: bool, model: ModelRef,
+    has_default_agent: bool, default_agent: Str,
+    has_update: bool, update: Str,
+    has_share: bool, share: Str,
+    has_enterprise_url: bool, enterprise_url: Str,
+    has_username: bool, username: Str,
+    has_timezone: bool, timezone: Str,
+    has_automations: bool, automations: bool,
+    has_permissions: bool, permissions: Vec<CfgPermRule>,
+    has_policies: bool, policies: Vec<Str>,
+    has_agents: bool, agents: Vec<CfgAgentNamed>,
+    has_snapshots: bool, snapshots: bool,
+    has_skills: bool, skills: Vec<Str>,
+    has_commands: bool, commands: Vec<CfgStrPair>,
+    has_instructions: bool, instructions: Vec<Str>,
+    has_plugins: bool, plugins: Vec<Str>,
+    has_providers: bool, providers: Vec<CfgProviderNamed>,
+    has_identities: bool, identities: Vec<CfgStrPair>,
+    has_formatter: bool, formatter: CfgFormatter,
+    extra: Vec<CfgStrPair>,
+}
+
+struct CfgDecodeResult {
+    ok: bool,
+    info: CfgInfo,
+    diagnostics: Vec<CfgDiagnostic>,
+}
+
+struct CfgJsonError {
+    message: Str,
+    offset: i64,
+    line: i64,
+    column: i64,
+}
+
+struct CfgParseResult {
+    ok: bool,
+    info: CfgInfo,
+    diagnostics: Vec<CfgDiagnostic>,
+    error: CfgJsonError,
+}
+
+fn cfg_empty() -> CfgInfo {
+    let e: Str = cfg_s("");
+    return CfgInfo {
+        has_schema: false, schema: e,
+        has_shell: false, shell: e,
+        has_model: false,
+        model: ModelRef { provider_id: e, model_id: e, variant: None },
+        has_default_agent: false, default_agent: e,
+        has_update: false, update: e,
+        has_share: false, share: e,
+        has_enterprise_url: false, enterprise_url: e,
+        has_username: false, username: e,
+        has_timezone: false, timezone: e,
+        has_automations: false, automations: false,
+        has_permissions: false, permissions: Vec::new(),
+        has_policies: false, policies: Vec::new(),
+        has_agents: false, agents: Vec::new(),
+        has_snapshots: false, snapshots: false,
+        has_skills: false, skills: Vec::new(),
+        has_commands: false, commands: Vec::new(),
+        has_instructions: false, instructions: Vec::new(),
+        has_plugins: false, plugins: Vec::new(),
+        has_providers: false, providers: Vec::new(),
+        has_identities: false, identities: Vec::new(),
+        has_formatter: false, formatter: CfgFormatter::Bool(false),
+        extra: Vec::new(),
+    };
+}
+
+fn cfg_info_push_empty(holder: &Vec<CfgInfo>) -> void {
+    holder.push(cfg_empty());
+}
+
+// Option-field setters/getters over the has/value pairs.
+// String codes: 0 schema, 1 shell, 2 default_agent, 3 update,
+// 4 share, 5 enterprise_url, 6 username, 7 timezone.
+fn cfg_info_set_opt_str(holder: &Vec<CfgInfo>, idx: i64, code: i64,
+                        value: Option<Str>) -> void {
+    let has: bool = false;
+    let v: Str = cfg_s("");
+    match value {
+        Some(x) => { has = true; v = x; },
+        None => {}
+    }
+    if code == 0 { holder[idx].has_schema = has; holder[idx].schema = v; };
+    if code == 1 { holder[idx].has_shell = has; holder[idx].shell = v; };
+    if code == 2 { holder[idx].has_default_agent = has; holder[idx].default_agent = v; };
+    if code == 3 { holder[idx].has_update = has; holder[idx].update = v; };
+    if code == 4 { holder[idx].has_share = has; holder[idx].share = v; };
+    if code == 5 { holder[idx].has_enterprise_url = has; holder[idx].enterprise_url = v; };
+    if code == 6 { holder[idx].has_username = has; holder[idx].username = v; };
+    if code == 7 { holder[idx].has_timezone = has; holder[idx].timezone = v; };
+}
+
+fn cfg_info_opt_str(info: &CfgInfo, code: i64) -> Option<Str> {
+    if code == 0 && info.has_schema { return Some(info.schema); };
+    if code == 1 && info.has_shell { return Some(info.shell); };
+    if code == 2 && info.has_default_agent { return Some(info.default_agent); };
+    if code == 3 && info.has_update { return Some(info.update); };
+    if code == 4 && info.has_share { return Some(info.share); };
+    if code == 5 && info.has_enterprise_url { return Some(info.enterprise_url); };
+    if code == 6 && info.has_username { return Some(info.username); };
+    if code == 7 && info.has_timezone { return Some(info.timezone); };
+    return None;
+}
+
+// Bool codes: 0 automations, 1 snapshots.
+fn cfg_info_set_opt_bool(holder: &Vec<CfgInfo>, idx: i64, code: i64,
+                         value: Option<bool>) -> void {
+    let has: bool = false;
+    let v: bool = false;
+    match value {
+        Some(x) => { has = true; v = x; },
+        None => {}
+    }
+    if code == 0 { holder[idx].has_automations = has; holder[idx].automations = v; };
+    if code == 1 { holder[idx].has_snapshots = has; holder[idx].snapshots = v; };
+}
+
+fn cfg_info_opt_bool(info: &CfgInfo, code: i64) -> Option<bool> {
+    if code == 0 && info.has_automations { return Some(info.automations); };
+    if code == 1 && info.has_snapshots { return Some(info.snapshots); };
+    return None;
+}
+
+fn cfg_info_set_opt_model(holder: &Vec<CfgInfo>, idx: i64,
+                          value: Option<ModelRef>) -> void {
+    match value {
+        Some(m) => { holder[idx].has_model = true; holder[idx].model = m; },
+        None => { holder[idx].has_model = false; }
+    }
+}
+
+// Str-list codes: 0 skills, 1 instructions, 2 policies, 3 plugins.
+fn cfg_info_set_opt_strs(holder: &Vec<CfgInfo>, idx: i64, code: i64,
+                         value: Option<Vec<Str>>) -> void {
+    match value {
+        Some(items) => {
+            if code == 0 { holder[idx].has_skills = true; holder[idx].skills = items; };
+            if code == 1 { holder[idx].has_instructions = true; holder[idx].instructions = items; };
+            if code == 2 { holder[idx].has_policies = true; holder[idx].policies = items; };
+            if code == 3 { holder[idx].has_plugins = true; holder[idx].plugins = items; };
+        },
+        None => {
+            if code == 0 { holder[idx].has_skills = false; };
+            if code == 1 { holder[idx].has_instructions = false; };
+            if code == 2 { holder[idx].has_policies = false; };
+            if code == 3 { holder[idx].has_plugins = false; };
+        }
+    }
+}
+
+// Pair-list codes: 0 commands, 1 identities.
+fn cfg_info_set_opt_pairs(holder: &Vec<CfgInfo>, idx: i64, code: i64,
+                          value: Option<Vec<CfgStrPair>>) -> void {
+    match value {
+        Some(items) => {
+            if code == 0 { holder[idx].has_commands = true; holder[idx].commands = items; };
+            if code == 1 { holder[idx].has_identities = true; holder[idx].identities = items; };
+        },
+        None => {
+            if code == 0 { holder[idx].has_commands = false; };
+            if code == 1 { holder[idx].has_identities = false; };
+        }
+    }
+}
+
+fn cfg_info_set_opt_perms(holder: &Vec<CfgInfo>, idx: i64,
+                          value: Option<Vec<CfgPermRule>>) -> void {
+    match value {
+        Some(items) => {
+            holder[idx].has_permissions = true;
+            holder[idx].permissions = items;
+        },
+        None => { holder[idx].has_permissions = false; }
+    }
+}
+
+fn cfg_info_set_opt_agents(holder: &Vec<CfgInfo>, idx: i64,
+                           value: Option<Vec<CfgAgentNamed>>) -> void {
+    match value {
+        Some(items) => {
+            holder[idx].has_agents = true;
+            holder[idx].agents = items;
+        },
+        None => { holder[idx].has_agents = false; }
+    }
+}
+
+fn cfg_info_set_opt_providers(holder: &Vec<CfgInfo>, idx: i64,
+                              value: Option<Vec<CfgProviderNamed>>) -> void {
+    match value {
+        Some(items) => {
+            holder[idx].has_providers = true;
+            holder[idx].providers = items;
+        },
+        None => { holder[idx].has_providers = false; }
+    }
+}
+
+fn cfg_info_set_opt_formatter(holder: &Vec<CfgInfo>, idx: i64,
+                              value: Option<CfgFormatter>) -> void {
+    match value {
+        Some(f) => {
+            holder[idx].has_formatter = true;
+            holder[idx].formatter = f;
+        },
+        None => { holder[idx].has_formatter = false; }
+    }
+}
+
+fn cfg_extra_fields() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cfg_s("enterprise"));
+    v.push(cfg_s("watcher"));
+    v.push(cfg_s("formatter"));
+    v.push(cfg_s("lsp"));
+    v.push(cfg_s("media"));
+    v.push(cfg_s("tool_output"));
+    v.push(cfg_s("mcp"));
+    v.push(cfg_s("compaction"));
+    v.push(cfg_s("references"));
+    v.push(cfg_s("websearch"));
+    v.push(cfg_s("worktree"));
+    v.push(cfg_s("warming"));
+    v.push(cfg_s("experimental"));
+    return v;
+}
+
+fn cfg_mem_str(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- clone helpers (borrowed aggregates are copied out) ---
+
+fn cfg_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_clone_opt_strs(v: &Option<Vec<Str>>) -> Option<Vec<Str>> {
+    return match v {
+        Some(items) => { Some(cfg_clone_strs(&items)) },
+        None => { None }
+    };
+}
+
+fn cfg_clone_pairs(v: &Vec<CfgStrPair>) -> Vec<CfgStrPair> {
+    let out: Vec<CfgStrPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(CfgStrPair { key: v[i].key, value: v[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_clone_opt_pairs(v: &Option<Vec<CfgStrPair>>) -> Option<Vec<CfgStrPair>> {
+    return match v {
+        Some(items) => { Some(cfg_clone_pairs(&items)) },
+        None => { None }
+    };
+}
+
+fn cfg_clone_perms(v: &Vec<CfgPermRule>) -> Vec<CfgPermRule> {
+    let out: Vec<CfgPermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(CfgPermRule { action: v[i].action, resource: v[i].resource, effect: v[i].effect });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_clone_opt_perms(v: &Option<Vec<CfgPermRule>>) -> Option<Vec<CfgPermRule>> {
+    return match v {
+        Some(items) => { Some(cfg_clone_perms(&items)) },
+        None => { None }
+    };
+}
+
+fn cfg_clone_opt_json(v: &Option<JsonT>) -> Option<JsonT> {
+    return match v {
+        Some(value) => { Some(json_t_clone(&value)) },
+        None => { None }
+    };
+}
+
+fn cfg_clone_jsons(v: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(json_t_clone(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_clone_agent(a: &CfgAgent) -> CfgAgent {
+    return CfgAgent {
+        model: a.model,
+        request: a.request,
+        system: a.system,
+        description: a.description,
+        mode: a.mode,
+        hidden: a.hidden,
+        color: a.color,
+        steps: a.steps,
+        disabled: a.disabled,
+        permissions: cfg_clone_opt_perms(&a.permissions),
+    };
+}
+
+fn cfg_clone_provider(p: &CfgProvider) -> CfgProvider {
+    return CfgProvider {
+        canonical: p.canonical,
+        name: p.name,
+        env: cfg_clone_opt_strs(&p.env),
+        package: p.package,
+        settings: p.settings,
+        headers: cfg_clone_opt_pairs(&p.headers),
+        body: p.body,
+        identity: p.identity,
+        discovery: p.discovery,
+        models: cfg_clone_opt_pairs(&p.models),
+        compatibility: p.compatibility,
+    };
+}
+
+fn cfg_clone_formatter_entry(e: &CfgFormatterEntry) -> CfgFormatterEntry {
+    return CfgFormatterEntry {
+        disabled: e.disabled,
+        command: cfg_clone_opt_strs(&e.command),
+        environment: cfg_clone_opt_pairs(&e.environment),
+        extensions: cfg_clone_opt_strs(&e.extensions),
+    };
+}
+
+fn cfg_clone_formatter(f: &CfgFormatter) -> CfgFormatter {
+    return match f {
+        CfgFormatter::Bool(b) => { CfgFormatter::Bool(b) },
+        CfgFormatter::Entries(entries) => {
+            let out: Vec<CfgFormatterNamed> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries) {
+                out.push(CfgFormatterNamed {
+                    name: entries[i].name,
+                    entry: cfg_clone_formatter_entry(&entries[i].entry),
+                });
+                i = i + 1;
+            }
+            CfgFormatter::Entries(out)
+        }
+    };
+}
+
+fn cfg_clone_opt_formatter(v: &Option<CfgFormatter>) -> Option<CfgFormatter> {
+    return match v {
+        Some(f) => { Some(cfg_clone_formatter(&f)) },
+        None => { None }
+    };
+}
+
+// --- Json.t aggregate fields as printed text (G62) ---
+
+fn cfg_json_text(value: &JsonT) -> Str {
+    return jsonm_to_string(value);
+}
+
+// Duplicate-preserving re-parse of stored printed JSON. The json
+// crate parser dedups object keys (first position, last value),
+// but OCaml Json.t values built by hand can carry duplicate keys
+// and Config preserves them through extra/aggregate fields, so
+// the text round-trip must not dedup. Input is canonical printed
+// JSON (cfg_json_text output); anything malformed yields JNull,
+// as before. state[0] = offset, state[1] = error flag.
+fn cfgd_skip_ws(text: Str, state: &Vec<i64>) -> void {
+    let done: bool = false;
+    while !done {
+        if state[0] >= text.len as i64 {
+            done = true;
+        } else {
+            let c: i64 = cfg_byte(text, state[0]);
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                state[0] = state[0] + 1;
+            } else {
+                done = true;
+            };
+        };
+    }
+}
+
+fn cfgd_hex4(text: Str, state: &Vec<i64>) -> i64 {
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        if state[0] >= text.len as i64 {
+            state[1] = 1;
+            return 0;
+        };
+        let c: i64 = cfg_byte(text, state[0]);
+        let digit: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { digit = c - 48; };
+        if c >= 97 && c <= 102 { digit = c - 87; };
+        if c >= 65 && c <= 70 { digit = c - 55; };
+        if digit < 0 {
+            state[1] = 1;
+            return 0;
+        };
+        value = value * 16 + digit;
+        state[0] = state[0] + 1;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn cfgd_utf8(out: Str, cp: i64) -> Str {
+    if cp < 128 {
+        return str_cat(out, cfg_byte_str(cp));
+    };
+    if cp < 2048 {
+        let a: Str = str_cat(out, cfg_byte_str(192 + cp / 64));
+        return str_cat(a, cfg_byte_str(128 + cp % 64));
+    };
+    if cp < 65536 {
+        let a: Str = str_cat(out, cfg_byte_str(224 + cp / 4096));
+        let b: Str = str_cat(a, cfg_byte_str(128 + (cp / 64) % 64));
+        return str_cat(b, cfg_byte_str(128 + cp % 64));
+    };
+    let a: Str = str_cat(out, cfg_byte_str(240 + cp / 262144));
+    let b: Str = str_cat(a, cfg_byte_str(128 + (cp / 4096) % 64));
+    let c: Str = str_cat(b, cfg_byte_str(128 + (cp / 64) % 64));
+    return str_cat(c, cfg_byte_str(128 + cp % 64));
+}
+
+fn cfgd_unicode_escape(text: Str, state: &Vec<i64>, out: Str) -> Str {
+    let cp: i64 = cfgd_hex4(text, state);
+    if state[1] != 0 { return out; };
+    if cp >= 55296 && cp <= 56319 {
+        // high surrogate: pair with a following \uDC00-\uDFFF
+        if state[0] + 1 < text.len as i64
+            && cfg_byte(text, state[0]) == 92
+            && cfg_byte(text, state[0] + 1) == 117 {
+            state[0] = state[0] + 2;
+            let low: i64 = cfgd_hex4(text, state);
+            if state[1] != 0 { return out; };
+            if low >= 56320 && low <= 57343 {
+                let full: i64 = 65536 + (cp - 55296) * 1024 + (low - 56320);
+                return cfgd_utf8(out, full);
+            };
+            let a: Str = cfgd_utf8(out, 65533);
+            return cfgd_utf8(a, low);
+        };
+        return cfgd_utf8(out, 65533);
+    };
+    if cp >= 56320 && cp <= 57343 {
+        return cfgd_utf8(out, 65533);
+    };
+    return cfgd_utf8(out, cp);
+}
+
+fn cfgd_escape(text: Str, state: &Vec<i64>, out: Str) -> Str {
+    // state[0] is just past the backslash.
+    if state[0] >= text.len as i64 {
+        state[1] = 1;
+        return out;
+    };
+    let c: i64 = cfg_byte(text, state[0]);
+    state[0] = state[0] + 1;
+    if c == 34 { return str_cat(out, cfg_byte_str(34)); };
+    if c == 92 { return str_cat(out, cfg_byte_str(92)); };
+    if c == 47 { return str_cat(out, cfg_byte_str(47)); };
+    if c == 98 { return str_cat(out, cfg_byte_str(8)); };
+    if c == 102 { return str_cat(out, cfg_byte_str(12)); };
+    if c == 110 { return str_cat(out, cfg_byte_str(10)); };
+    if c == 114 { return str_cat(out, cfg_byte_str(13)); };
+    if c == 116 { return str_cat(out, cfg_byte_str(9)); };
+    if c == 117 { return cfgd_unicode_escape(text, state, out); };
+    state[1] = 1;
+    return out;
+}
+
+fn cfgd_string(text: Str, state: &Vec<i64>) -> Str {
+    // state[0] at the opening quote.
+    state[0] = state[0] + 1;
+    let out: Str = cfg_s("");
+    let run_start: i64 = state[0];
+    let done: bool = false;
+    while !done {
+        if state[0] >= text.len as i64 {
+            state[1] = 1;
+            done = true;
+        } else {
+            let c: i64 = cfg_byte(text, state[0]);
+            if c == 34 {
+                out = str_cat(out, cfg_sub(text, run_start, state[0] - run_start));
+                state[0] = state[0] + 1;
+                done = true;
+            } else if c == 92 {
+                out = str_cat(out, cfg_sub(text, run_start, state[0] - run_start));
+                state[0] = state[0] + 1;
+                out = cfgd_escape(text, state, out);
+                run_start = state[0];
+                if state[1] != 0 { done = true; };
+            } else if c < 32 {
+                state[1] = 1;
+                done = true;
+            } else {
+                state[0] = state[0] + 1;
+            };
+        };
+    }
+    return out;
+}
+
+fn cfgd_literal(text: Str, state: &Vec<i64>, word: string,
+                value: JsonT) -> JsonT {
+    let w: Str = cfg_s(word);
+    let n: i64 = w.len as i64;
+    if state[0] + n > text.len as i64 {
+        state[1] = 1;
+        return JsonT::JNull;
+    };
+    let slice: Str = cfg_sub(text, state[0], n);
+    if !str_equal(slice, w) {
+        state[1] = 1;
+        return JsonT::JNull;
+    };
+    state[0] = state[0] + n;
+    return value;
+}
+
+fn cfgd_number(text: Str, state: &Vec<i64>) -> JsonT {
+    let start: i64 = state[0];
+    let done: bool = false;
+    while !done {
+        if state[0] >= text.len as i64 {
+            done = true;
+        } else {
+            let c: i64 = cfg_byte(text, state[0]);
+            if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46
+                || c == 101 || c == 69 {
+                state[0] = state[0] + 1;
+            } else {
+                done = true;
+            };
+        };
+    }
+    if state[0] == start {
+        state[1] = 1;
+        return JsonT::JNull;
+    };
+    return JsonT::JNumber(cfg_sub(text, start, state[0] - start));
+}
+
+fn cfgd_value(text: Str, state: &Vec<i64>) -> JsonT {
+    cfgd_skip_ws(text, state);
+    if state[0] >= text.len as i64 {
+        state[1] = 1;
+        return JsonT::JNull;
+    };
+    let c: i64 = cfg_byte(text, state[0]);
+    if c == 123 { return cfgd_object(text, state); };
+    if c == 91 { return cfgd_array(text, state); };
+    if c == 34 { return JsonT::JString(cfgd_string(text, state)); };
+    if c == 116 { return cfgd_literal(text, state, "true", JsonT::JBool(true)); };
+    if c == 102 { return cfgd_literal(text, state, "false", JsonT::JBool(false)); };
+    if c == 110 { return cfgd_literal(text, state, "null", JsonT::JNull); };
+    return cfgd_number(text, state);
+}
+
+fn cfgd_array(text: Str, state: &Vec<i64>) -> JsonT {
+    state[0] = state[0] + 1;
+    let items: Vec<JsonT> = Vec::new();
+    cfgd_skip_ws(text, state);
+    if state[0] < text.len as i64 && cfg_byte(text, state[0]) == 93 {
+        state[0] = state[0] + 1;
+        return JsonT::JArray(items);
+    };
+    let done: bool = false;
+    while !done {
+        items.push(cfgd_value(text, state));
+        if state[1] != 0 { return JsonT::JNull; };
+        cfgd_skip_ws(text, state);
+        if state[0] >= text.len as i64 {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+        let c: i64 = cfg_byte(text, state[0]);
+        if c == 44 {
+            state[0] = state[0] + 1;
+        } else if c == 93 {
+            state[0] = state[0] + 1;
+            done = true;
+        } else {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+    }
+    return JsonT::JArray(items);
+}
+
+fn cfgd_object(text: Str, state: &Vec<i64>) -> JsonT {
+    state[0] = state[0] + 1;
+    let fields: Vec<JsonTField> = Vec::new();
+    cfgd_skip_ws(text, state);
+    if state[0] < text.len as i64 && cfg_byte(text, state[0]) == 125 {
+        state[0] = state[0] + 1;
+        return JsonT::JObject(fields);
+    };
+    let done: bool = false;
+    while !done {
+        cfgd_skip_ws(text, state);
+        if state[0] >= text.len as i64 || cfg_byte(text, state[0]) != 34 {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+        let key: Str = cfgd_string(text, state);
+        if state[1] != 0 { return JsonT::JNull; };
+        cfgd_skip_ws(text, state);
+        if state[0] >= text.len as i64 || cfg_byte(text, state[0]) != 58 {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+        state[0] = state[0] + 1;
+        let value: JsonT = cfgd_value(text, state);
+        if state[1] != 0 { return JsonT::JNull; };
+        fields.push(JsonTField { key: key, value: value });
+        cfgd_skip_ws(text, state);
+        if state[0] >= text.len as i64 {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+        let c: i64 = cfg_byte(text, state[0]);
+        if c == 44 {
+            state[0] = state[0] + 1;
+        } else if c == 125 {
+            state[0] = state[0] + 1;
+            done = true;
+        } else {
+            state[1] = 1;
+            return JsonT::JNull;
+        };
+    }
+    return JsonT::JObject(fields);
+}
+
+fn cfg_text_json(text: Str) -> JsonT {
+    let state: Vec<i64> = Vec::new();
+    state.push(0);
+    state.push(0);
+    let value: JsonT = cfgd_value(text, &state);
+    if state[1] != 0 { return JsonT::JNull; };
+    cfgd_skip_ws(text, &state);
+    if state[0] != text.len as i64 { return JsonT::JNull; };
+    return value;
+}
+
+fn cfg_opt_json_text(value: Option<JsonT>) -> Option<Str> {
+    return match value {
+        Some(v) => { Some(cfg_json_text(&v)) },
+        None => { None }
+    };
+}
+
+fn cfg_fields_to_pairs(fields: &Vec<JsonTField>) -> Vec<CfgStrPair> {
+    let out: Vec<CfgStrPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(CfgStrPair {
+            key: fields[i].key,
+            value: cfg_json_text(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_pairs_to_fields(pairs: &Vec<CfgStrPair>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        out.push(JsonTField {
+            key: pairs[i].key,
+            value: cfg_text_json(pairs[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_jsons_to_texts(items: &Vec<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(cfg_json_text(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- local Json helpers (missing from the json crate face) ---
+
+// Remove every occurrence of byte b (run-accumulated).
+fn cfg_remove_byte(s: Str, b: i64) -> Str {
+    let out: Str = cfg_s("");
+    let n: i64 = s.len as i64;
+    let run: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if cfg_byte(s, i) == b {
+            if i > run { out = str_cat(out, cfg_sub(s, run, i - run)); };
+            run = i + 1;
+        };
+        i = i + 1;
+    }
+    if n > run { out = str_cat(out, cfg_sub(s, run, n - run)); };
+    return out;
+}
+
+fn cfg_lower_ascii(s: Str) -> Str {
+    let out: Str = cfg_s("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let c: i64 = cfg_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out = str_cat(out, cfg_byte_str(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Case-insensitive equality against a lowercase literal.
+fn cfg_eq_ci(s: Str, lower: string) -> bool {
+    return str_equal(cfg_lower_ascii(s), cfg_s(lower));
+}
+
+fn cfg_is_space(c: i64) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+fn cfg_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return 0 - 1;
+}
+
+struct CfgHexScan {
+    mantissa: u64,
+    digits: i64,
+    dropped: i64,
+    next: i64,
+}
+
+fn cfg_scan_hex(s: Str, from: i64, mantissa: u64, dropped: i64) -> CfgHexScan {
+    let i: i64 = from;
+    let m: u64 = mantissa;
+    let digits: i64 = 0;
+    let dr: i64 = dropped;
+    let scanning: bool = true;
+    while scanning && i < s.len as i64 {
+        let d: i64 = cfg_hex_digit(cfg_byte(s, i));
+        if d < 0 {
+            scanning = false;
+        } else {
+            if m <= 1152921504606846975 {
+                m = m * 16 + (d as u64);
+            } else {
+                dr = dr + 1;
+            };
+            digits = digits + 1;
+            i = i + 1;
+        };
+    }
+    return CfgHexScan { mantissa: m, digits: digits, dropped: dr, next: i };
+}
+
+fn cfg_scale_pow2(value: f64, exp: i64) -> f64 {
+    let v: f64 = value;
+    let e: i64 = exp;
+    while e > 0 {
+        let step: i64 = 22;
+        if e < 22 { step = e; };
+        let factor: f64 = 1.0;
+        let k: i64 = 0;
+        while k < step { factor = factor * 2.0; k = k + 1; }
+        v = v * factor;
+        e = e - step;
+        if v > 1.7976931348623157e308 { e = 0; };
+    }
+    while e < 0 {
+        let step: i64 = 22;
+        if e > 0 - 22 { step = 0 - e; };
+        let factor: f64 = 1.0;
+        let k: i64 = 0;
+        while k < step { factor = factor * 2.0; k = k + 1; }
+        v = v / factor;
+        e = e + step;
+        if v == 0.0 { e = 0; };
+    }
+    return v;
+}
+
+// Hex float body after the 0x prefix; None when malformed.
+fn cfg_hex_float_bits(s: Str, neg: bool) -> Option<u64> {
+    let int_scan: CfgHexScan = cfg_scan_hex(s, 2, 0, 0);
+    let mantissa: u64 = int_scan.mantissa;
+    let digits: i64 = int_scan.digits;
+    let dropped: i64 = int_scan.dropped;
+    let i: i64 = int_scan.next;
+    let frac_digits: i64 = 0;
+    if i < s.len as i64 && cfg_byte(s, i) == 46 {
+        let frac_scan: CfgHexScan = cfg_scan_hex(s, i + 1, mantissa, dropped);
+        mantissa = frac_scan.mantissa;
+        digits = digits + frac_scan.digits;
+        dropped = frac_scan.dropped;
+        frac_digits = frac_scan.digits;
+        i = frac_scan.next;
+    };
+    if digits == 0 { return None; };
+    let p_exp: i64 = 0;
+    if i < s.len as i64 && (cfg_byte(s, i) == 112 || cfg_byte(s, i) == 80) {
+        i = i + 1;
+        let p_neg: bool = false;
+        if i < s.len as i64 && cfg_byte(s, i) == 43 { i = i + 1; };
+        if i < s.len as i64 && cfg_byte(s, i) == 45 { p_neg = true; i = i + 1; };
+        let exp_digits: i64 = 0;
+        let scanning: bool = true;
+        while scanning && i < s.len as i64 {
+            let c: i64 = cfg_byte(s, i);
+            if c >= 48 && c <= 57 {
+                if p_exp < 100000 { p_exp = p_exp * 10 + (c - 48); };
+                exp_digits = exp_digits + 1;
+                i = i + 1;
+            } else {
+                scanning = false;
+            };
+        }
+        if exp_digits == 0 { return None; };
+        if p_neg { p_exp = 0 - p_exp; };
+    };
+    if i != s.len as i64 { return None; };
+    if mantissa == 0 {
+        if neg { return Some(f64_to_bits(0.0 - 0.0)); };
+        return Some(f64_to_bits(0.0));
+    };
+    let exp: i64 = p_exp - 4 * frac_digits + 4 * dropped;
+    let value: f64 = cfg_scale_pow2(mantissa as f64, exp);
+    if neg { value = 0.0 - value; };
+    return Some(f64_to_bits(value));
+}
+
+fn cfg_nan_tail_ok(s: Str) -> bool {
+    // s is the text after "nan" (any case): "" or "(alnum*)".
+    let n: i64 = s.len as i64;
+    if n == 0 { return true; };
+    if n < 2 { return false; };
+    if cfg_byte(s, 0) != 40 { return false; };
+    if cfg_byte(s, n - 1) != 41 { return false; };
+    let i: i64 = 1;
+    while i < n - 1 {
+        let c: i64 = cfg_byte(s, i);
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+            || (c >= 65 && c <= 90);
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// float_of_string_opt, as f64 bits: underscores are stripped
+// anywhere, leading isspace is skipped, then an optional sign and
+// inf / infinity / nan[(...)] (case-insensitive), a hex float, or
+// a decimal float (the json crate's decimal parser). No trailing
+// characters are allowed.
+fn cfg_float_of_string_bits(raw: Str) -> Option<u64> {
+    let s: Str = cfg_remove_byte(raw, 95);
+    let n: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < n && cfg_is_space(cfg_byte(s, i)) { i = i + 1; }
+    let neg: bool = false;
+    if i < n && cfg_byte(s, i) == 43 { i = i + 1; };
+    if i < n && cfg_byte(s, i) == 45 { neg = true; i = i + 1; };
+    if i >= n { return None; };
+    let rest: Str = cfg_sub(s, i, n - i);
+    if cfg_eq_ci(rest, "inf") || cfg_eq_ci(rest, "infinity") {
+        let value: f64 = 1.0e308 * 10.0;
+        if neg { value = 0.0 - value; };
+        return Some(f64_to_bits(value));
+    };
+    if rest.len as i64 >= 3 && cfg_eq_ci(cfg_sub(rest, 0, 3), "nan") {
+        if cfg_nan_tail_ok(cfg_sub(rest, 3, rest.len as i64 - 3)) {
+            let value: f64 = 0.0 / 0.0;
+            if neg { value = 0.0 - value; };
+            return Some(f64_to_bits(value));
+        };
+        return None;
+    };
+    if rest.len as i64 >= 2 && cfg_byte(rest, 0) == 48
+        && (cfg_byte(rest, 1) == 120 || cfg_byte(rest, 1) == 88) {
+        return cfg_hex_float_bits(rest, neg);
+    };
+    let signed: Str = rest;
+    if neg { signed = str_cat(cfg_s("-"), rest); };
+    return jsone_parse_number_bits(signed);
+}
+
+// Json.as_int for JsonT: Some (int_of_float f) when f is
+// integer-valued and |f| < 2^53, else None.
+fn cfg_json_as_int(value: &JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => {
+            match cfg_float_of_string_bits(raw) {
+                Some(bits) => {
+                    let f: f64 = f64_from_bits(bits);
+                    let bound: f64 = 9007199254740992.0;
+                    if f < bound && f > (0.0 - bound) {
+                        let i: i64 = f as i64;
+                        if (i as f64) == f { Some(i) } else { None }
+                    } else {
+                        None
+                    }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+// --- Json.parse first-error locator (mirrors lib/json.ml) ---
+
+struct CfgP {
+    input: Str,
+    pos: i64,
+    failed: bool,
+    err_offset: i64,
+    err_msg: Str,
+}
+
+struct CfgPHex {
+    p: CfgP,
+    value: i64,
+}
+
+fn cfgp_fail(p: CfgP, offset: i64, msg: Str) -> CfgP {
+    p.failed = true;
+    p.err_offset = offset;
+    p.err_msg = msg;
+    return p;
+}
+
+fn cfgp_byte(p: CfgP, at: i64) -> i64 {
+    if at < 0 || at >= p.input.len as i64 { return 0 - 1; };
+    return cfg_byte(p.input, at);
+}
+
+fn cfgp_peek_is(p: CfgP, b: i64) -> bool {
+    return cfgp_byte(p, p.pos) == b;
+}
+
+fn cfgp_skip_block_comment(p: CfgP) -> CfgP {
+    let start: i64 = p.pos;
+    p.pos = p.pos + 2;
+    let done: bool = false;
+    while !done {
+        if p.pos + 1 >= p.input.len as i64 {
+            return cfgp_fail(p, start, cfg_s("Unterminated comment"));
+        } else if cfg_byte(p.input, p.pos) == 42
+            && cfg_byte(p.input, p.pos + 1) == 47 {
+            p.pos = p.pos + 2;
+            done = true;
+        } else {
+            p.pos = p.pos + 1;
+        };
+    }
+    return p;
+}
+
+fn cfgp_skip(p: CfgP) -> CfgP {
+    let again: bool = true;
+    while again && !p.failed {
+        again = false;
+        if p.pos == 0 && p.input.len as i64 >= 3
+            && cfg_byte(p.input, 0) == 239 && cfg_byte(p.input, 1) == 187
+            && cfg_byte(p.input, 2) == 191 {
+            p.pos = 3;
+            again = true;
+        } else if cfgp_peek_is(p, 32) || cfgp_peek_is(p, 9)
+            || cfgp_peek_is(p, 10) || cfgp_peek_is(p, 13) {
+            p.pos = p.pos + 1;
+            again = true;
+        } else if cfgp_peek_is(p, 47) && p.pos + 1 < p.input.len as i64
+            && cfg_byte(p.input, p.pos + 1) == 47 {
+            while p.pos < p.input.len as i64
+                && cfg_byte(p.input, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+            again = true;
+        } else if cfgp_peek_is(p, 47) && p.pos + 1 < p.input.len as i64
+            && cfg_byte(p.input, p.pos + 1) == 42 {
+            p = cfgp_skip_block_comment(p);
+            again = true;
+        };
+    }
+    return p;
+}
+
+fn cfgp_hex4(p: CfgP) -> CfgPHex {
+    if p.pos + 4 > p.input.len as i64 {
+        return CfgPHex { p: cfgp_fail(p, p.pos, cfg_s("Invalid unicode escape")), value: 0 };
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let d: i64 = cfg_hex_digit(cfg_byte(p.input, p.pos + i));
+        if d < 0 {
+            return CfgPHex { p: cfgp_fail(p, p.pos, cfg_s("Invalid unicode escape")), value: 0 };
+        };
+        value = value * 16 + d;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return CfgPHex { p: p, value: value };
+}
+
+fn cfgp_string_unicode(p: CfgP) -> CfgP {
+    let h: CfgPHex = cfgp_hex4(p);
+    p = h.p;
+    if p.failed { return p; };
+    if h.value >= 55296 && h.value <= 56319 {
+        if p.pos + 1 < p.input.len as i64
+            && cfg_byte(p.input, p.pos) == 92
+            && cfg_byte(p.input, p.pos + 1) == 117 {
+            p.pos = p.pos + 2;
+            let h2: CfgPHex = cfgp_hex4(p);
+            p = h2.p;
+        };
+    };
+    return p;
+}
+
+fn cfgp_string(p: CfgP) -> CfgP {
+    if !cfgp_peek_is(p, 34) {
+        return cfgp_fail(p, p.pos, cfg_s("Expected '\"'"));
+    };
+    p.pos = p.pos + 1;
+    let done: bool = false;
+    while !done && !p.failed {
+        while p.pos < p.input.len as i64 {
+            let c: i64 = cfg_byte(p.input, p.pos);
+            if c == 34 || c == 92 || c < 32 {
+                p.pos = p.pos;
+                break;
+            };
+            p.pos = p.pos + 1;
+        }
+        if p.pos >= p.input.len as i64 {
+            return cfgp_fail(p, p.pos, cfg_s("Unterminated string"));
+        };
+        let c: i64 = cfg_byte(p.input, p.pos);
+        if c == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if c == 92 {
+            p.pos = p.pos + 1;
+            if p.pos >= p.input.len as i64 {
+                return cfgp_fail(p, p.pos, cfg_s("Unterminated string"));
+            };
+            let esc: i64 = cfg_byte(p.input, p.pos);
+            p.pos = p.pos + 1;
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98
+                || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                p.pos = p.pos;
+            } else if esc == 117 {
+                p = cfgp_string_unicode(p);
+            } else {
+                return cfgp_fail(p, p.pos, cfg_s("Invalid escape sequence"));
+            };
+        } else {
+            return cfgp_fail(p, p.pos, cfg_s("Control character in string"));
+        };
+    }
+    return p;
+}
+
+fn cfgp_number(p: CfgP) -> CfgP {
+    let start: i64 = p.pos;
+    if cfgp_peek_is(p, 45) { p.pos = p.pos + 1; };
+    if p.pos >= p.input.len as i64 {
+        return cfgp_fail(p, start, cfg_s("Invalid number"));
+    };
+    let c: i64 = cfg_byte(p.input, p.pos);
+    if c == 48 {
+        p.pos = p.pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while p.pos < p.input.len as i64 {
+            let d: i64 = cfg_byte(p.input, p.pos);
+            if d >= 48 && d <= 57 { p.pos = p.pos + 1; } else { break; };
+        }
+    } else {
+        return cfgp_fail(p, start, cfg_s("Invalid number"));
+    };
+    if cfgp_peek_is(p, 46) {
+        p.pos = p.pos + 1;
+        let d: i64 = cfgp_byte(p, p.pos);
+        if d < 48 || d > 57 {
+            return cfgp_fail(p, p.pos, cfg_s("Invalid number"));
+        };
+        while p.pos < p.input.len as i64 {
+            let d2: i64 = cfg_byte(p.input, p.pos);
+            if d2 >= 48 && d2 <= 57 { p.pos = p.pos + 1; } else { break; };
+        }
+    };
+    let e: i64 = cfgp_byte(p, p.pos);
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1;
+        if cfgp_peek_is(p, 43) || cfgp_peek_is(p, 45) { p.pos = p.pos + 1; };
+        let d: i64 = cfgp_byte(p, p.pos);
+        if d < 48 || d > 57 {
+            return cfgp_fail(p, p.pos, cfg_s("Invalid number"));
+        };
+        while p.pos < p.input.len as i64 {
+            let d2: i64 = cfg_byte(p.input, p.pos);
+            if d2 >= 48 && d2 <= 57 { p.pos = p.pos + 1; } else { break; };
+        }
+    };
+    return p;
+}
+
+fn cfgp_literal(p: CfgP, word: Str) -> CfgP {
+    let start: i64 = p.pos;
+    let ok: bool = true;
+    let i: i64 = 0;
+    while i < word.len as i64 {
+        if cfgp_byte(p, p.pos + i) != cfg_byte(word, i) { ok = false; };
+        i = i + 1;
+    }
+    if ok {
+        p.pos = p.pos + word.len as i64;
+        return p;
+    };
+    return cfgp_fail(p, start, str_cat(cfg_s("Expected "), word));
+}
+
+fn cfgp_array(p: CfgP, depth: i64) -> CfgP {
+    p.pos = p.pos + 1;
+    p = cfgp_skip(p);
+    if p.failed { return p; };
+    if cfgp_peek_is(p, 93) {
+        p.pos = p.pos + 1;
+        return p;
+    };
+    let done: bool = false;
+    while !done && !p.failed {
+        p = cfgp_value(p, depth + 1);
+        if p.failed { return p; };
+        p = cfgp_skip(p);
+        if p.failed { return p; };
+        if p.pos >= p.input.len as i64 {
+            return cfgp_fail(p, p.pos, cfg_s("Expected ',' or ']'"));
+        };
+        let c: i64 = cfg_byte(p.input, p.pos);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            p = cfgp_skip(p);
+            if p.failed { return p; };
+            if cfgp_peek_is(p, 93) {
+                p.pos = p.pos + 1;
+                done = true;
+            };
+        } else if c == 93 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            return cfgp_fail(p, p.pos, cfg_s("Expected ',' or ']'"));
+        };
+    }
+    return p;
+}
+
+fn cfgp_object(p: CfgP, depth: i64) -> CfgP {
+    p.pos = p.pos + 1;
+    p = cfgp_skip(p);
+    if p.failed { return p; };
+    if cfgp_peek_is(p, 125) {
+        p.pos = p.pos + 1;
+        return p;
+    };
+    let done: bool = false;
+    while !done && !p.failed {
+        p = cfgp_skip(p);
+        if p.failed { return p; };
+        if !cfgp_peek_is(p, 34) {
+            return cfgp_fail(p, p.pos, cfg_s("Expected string key"));
+        };
+        p = cfgp_string(p);
+        if p.failed { return p; };
+        p = cfgp_skip(p);
+        if p.failed { return p; };
+        if !cfgp_peek_is(p, 58) {
+            return cfgp_fail(p, p.pos, cfg_s("Expected ':'"));
+        };
+        p.pos = p.pos + 1;
+        p = cfgp_value(p, depth + 1);
+        if p.failed { return p; };
+        p = cfgp_skip(p);
+        if p.failed { return p; };
+        if p.pos >= p.input.len as i64 {
+            return cfgp_fail(p, p.pos, cfg_s("Expected ',' or '}'"));
+        };
+        let c: i64 = cfg_byte(p.input, p.pos);
+        if c == 44 {
+            p.pos = p.pos + 1;
+            p = cfgp_skip(p);
+            if p.failed { return p; };
+            if cfgp_peek_is(p, 125) {
+                p.pos = p.pos + 1;
+                done = true;
+            };
+        } else if c == 125 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            return cfgp_fail(p, p.pos, cfg_s("Expected ',' or '}'"));
+        };
+    }
+    return p;
+}
+
+fn cfgp_value(p: CfgP, depth: i64) -> CfgP {
+    if depth > 512 {
+        return cfgp_fail(p, p.pos, cfg_s("Maximum JSON nesting depth exceeded"));
+    };
+    p = cfgp_skip(p);
+    if p.failed { return p; };
+    if p.pos >= p.input.len as i64 {
+        return cfgp_fail(p, p.pos, cfg_s("Unexpected end of input"));
+    };
+    let c: i64 = cfg_byte(p.input, p.pos);
+    if c == 123 { return cfgp_object(p, depth); };
+    if c == 91 { return cfgp_array(p, depth); };
+    if c == 34 { return cfgp_string(p); };
+    if c == 116 { return cfgp_literal(p, cfg_s("true")); };
+    if c == 102 { return cfgp_literal(p, cfg_s("false")); };
+    if c == 110 { return cfgp_literal(p, cfg_s("null")); };
+    if c == 45 || (c >= 48 && c <= 57) { return cfgp_number(p); };
+    let msg: Str = str_cat(cfg_s("Unexpected character '"),
+        str_cat(cfg_byte_str(c), cfg_s("'")));
+    return cfgp_fail(p, p.pos, msg);
+}
+
+// The Json.error lib/json.ml's parse would return for text.
+// Callers use it only when jsonm_parse has already failed; if
+// the locator nevertheless accepts (it should not), a trailing-
+// content error at the end is returned rather than fabricating
+// success.
+fn cfg_json_error_of(text: Str) -> CfgJsonError {
+    let p: CfgP = CfgP {
+        input: text, pos: 0, failed: false,
+        err_offset: 0, err_msg: cfg_s(""),
+    };
+    p = cfgp_value(p, 0);
+    if !p.failed {
+        p = cfgp_skip(p);
+    };
+    if !p.failed && p.pos != text.len as i64 {
+        p = cfgp_fail(p, p.pos, cfg_s("Unexpected trailing content"));
+    };
+    if !p.failed {
+        p = cfgp_fail(p, text.len as i64, cfg_s("Unexpected trailing content"));
+    };
+    let offset: i64 = p.err_offset;
+    let line: i64 = 1;
+    let line_start: i64 = 0;
+    let upto: i64 = offset;
+    if upto > text.len as i64 { upto = text.len as i64; };
+    let i: i64 = 0;
+    while i < upto {
+        if cfg_byte(text, i) == 10 {
+            line = line + 1;
+            line_start = i + 1;
+        };
+        i = i + 1;
+    }
+    return CfgJsonError {
+        message: p.err_msg,
+        offset: offset,
+        line: line,
+        column: offset - line_start + 1,
+    };
+}
+
+// --- decoding helpers: invalid values drop with a diagnostic ---
+
+fn cfg_path1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cfg_s(a));
+    return v;
+}
+
+fn cfg_path_push(path: &Vec<Str>, name: Str) -> Vec<Str> {
+    let v: Vec<Str> = cfg_clone_strs(path);
+    v.push(name);
+    return v;
+}
+
+fn cfg_diagnose(diags: &Vec<CfgDiagnostic>, kind: CfgDiagKind,
+                path: Vec<Str>, message: Str) -> void {
+    diags.push(CfgDiagnostic {
+        kind: kind,
+        path: cfg_clone_strs(&path),
+        message: message,
+    });
+}
+
+fn cfg_invalid(diags: &Vec<CfgDiagnostic>, path: Vec<Str>) -> void {
+    cfg_diagnose(diags, CfgDiagKind::Invalid, path,
+        cfg_s("skipped malformed recognized value"));
+}
+
+fn cfg_field(fields: &Vec<JsonTField>, name: string) -> Option<JsonT> {
+    return json_find_in_fields(cfg_s(name), fields);
+}
+
+fn cfg_field_by_str(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    return json_find_in_fields(name, fields);
+}
+
+fn cfg_path1_str(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn cfg_decode_string(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                     value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JString(s) => { Some(s) },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_bool(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                   value: &JsonT) -> Option<bool> {
+    return match value {
+        JsonT::JBool(b) => { Some(b) },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_literals3(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                        a: string, b: string, c: string,
+                        value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JString(s) => {
+            if str_equal(s, cfg_s(a)) || str_equal(s, cfg_s(b))
+                || str_equal(s, cfg_s(c)) {
+                Some(s)
+            } else {
+                cfg_invalid(diags, path);
+                None
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_string_list(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                          value: &JsonT) -> Option<Vec<Str>> {
+    return match value {
+        JsonT::JArray(items) => {
+            let all_strings: bool = true;
+            let i: i64 = 0;
+            while i < len(items) {
+                match items[i] {
+                    JsonT::JString(s) => { s = s; },
+                    _ => { all_strings = false; }
+                }
+                i = i + 1;
+            }
+            if all_strings {
+                let out: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(items) {
+                    match items[j] {
+                        JsonT::JString(s) => { out.push(s); },
+                        _ => {}
+                    }
+                    j = j + 1;
+                }
+                Some(out)
+            } else {
+                cfg_invalid(diags, path);
+                None
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_model(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                    value: &JsonT) -> Option<ModelRef> {
+    return match value {
+        JsonT::JString(s) => {
+            match model_ref_parse(s) {
+                Ok(r) => { Some(r) },
+                Err(e) => { cfg_invalid(diags, path); None }
+            }
+        },
+        JsonT::JObject(fields) => {
+            let provider_id: Option<Str> = match cfg_field(&fields, "providerID") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            };
+            let model_id: Option<Str> = match cfg_field(&fields, "model") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            };
+            match provider_id {
+                Some(pid) => {
+                    match model_id {
+                        Some(mid) => {
+                            if pid.len != 0 && mid.len != 0
+                                && !str_contains_byte(pid, 47)
+                                && !str_contains_byte(pid, 35)
+                                && !str_contains_byte(mid, 35) {
+                                match cfg_field(&fields, "variant") {
+                                    None => {
+                                        Some(ModelRef { provider_id: pid, model_id: mid, variant: None })
+                                    },
+                                    Some(raw) => {
+                                        match raw {
+                                            JsonT::JString(variant) => {
+                                                if variant.len != 0
+                                                    && !str_contains_byte(variant, 35) {
+                                                    Some(ModelRef { provider_id: pid, model_id: mid, variant: Some(variant) })
+                                                } else {
+                                                    cfg_invalid(diags, path);
+                                                    None
+                                                }
+                                            },
+                                            _ => { cfg_invalid(diags, path); None }
+                                        }
+                                    }
+                                }
+                            } else {
+                                cfg_invalid(diags, path);
+                                None
+                            }
+                        },
+                        None => { cfg_invalid(diags, path); None }
+                    }
+                },
+                None => { cfg_invalid(diags, path); None }
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_permission_rule(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                              value: &JsonT) -> Option<CfgPermRule> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let action: Option<Str> = match cfg_field(&fields, "action") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            };
+            let resource: Option<Str> = match cfg_field(&fields, "resource") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            };
+            let effect: Option<Str> = match cfg_field(&fields, "effect") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            };
+            match action {
+                Some(a) => {
+                    match resource {
+                        Some(r) => {
+                            match effect {
+                                Some(e) => {
+                                    if str_equal(e, cfg_s("allow")) {
+                                        Some(CfgPermRule { action: a, resource: r, effect: CfgPermEffect::Allow })
+                                    } else if str_equal(e, cfg_s("deny")) {
+                                        Some(CfgPermRule { action: a, resource: r, effect: CfgPermEffect::Deny })
+                                    } else if str_equal(e, cfg_s("ask")) {
+                                        Some(CfgPermRule { action: a, resource: r, effect: CfgPermEffect::Ask })
+                                    } else {
+                                        cfg_invalid(diags, path);
+                                        None
+                                    }
+                                },
+                                None => { cfg_invalid(diags, path); None }
+                            }
+                        },
+                        None => { cfg_invalid(diags, path); None }
+                    }
+                },
+                None => { cfg_invalid(diags, path); None }
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_permissions(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                          value: &JsonT) -> Option<Vec<CfgPermRule>> {
+    return match value {
+        JsonT::JArray(items) => {
+            let out: Vec<CfgPermRule> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                match cfg_decode_permission_rule(diags, path, &items[i]) {
+                    Some(rule) => { out.push(rule); },
+                    None => {}
+                }
+                i = i + 1;
+            }
+            Some(out)
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_valid_color(s: Str) -> bool {
+    if s.len as i64 != 7 { return false; };
+    if cfg_byte(s, 0) != 35 { return false; };
+    let i: i64 = 1;
+    while i < 7 {
+        if cfg_hex_digit(cfg_byte(s, i)) < 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cfg_empty_agent() -> CfgAgent {
+    return CfgAgent {
+        model: None, request: None, system: None, description: None,
+        mode: None, hidden: None, color: None, steps: None,
+        disabled: None, permissions: None,
+    };
+}
+
+// Field decoders over an object's fields (None when absent).
+fn cfg_field_string(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                    fields: &Vec<JsonTField>, name: string) -> Option<Str> {
+    let name_str: Str = cfg_s(name);
+    let subpath: Vec<Str> = cfg_path_push(&path, name_str);
+    return match cfg_field_by_str(fields, name_str) {
+        Some(raw) => { cfg_decode_string(diags, subpath, &raw) },
+        None => { None }
+    };
+}
+
+fn cfg_field_bool(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                  fields: &Vec<JsonTField>, name: string) -> Option<bool> {
+    let name_str: Str = cfg_s(name);
+    let subpath: Vec<Str> = cfg_path_push(&path, name_str);
+    return match cfg_field_by_str(fields, name_str) {
+        Some(raw) => { cfg_decode_bool(diags, subpath, &raw) },
+        None => { None }
+    };
+}
+
+fn cfg_field_string_list(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                          fields: &Vec<JsonTField>,
+                          name: string) -> Option<Vec<Str>> {
+    let name_str: Str = cfg_s(name);
+    let subpath: Vec<Str> = cfg_path_push(&path, name_str);
+    return match cfg_field_by_str(fields, name_str) {
+        Some(raw) => { cfg_decode_string_list(diags, subpath, &raw) },
+        None => { None }
+    };
+}
+
+fn cfg_decode_agent(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                    value: &JsonT) -> Option<CfgAgent> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let before: i64 = len(diags);
+            let holder: Vec<CfgAgent> = cfg_agent_holder();
+            match cfg_field(&fields, "permissions") {
+                Some(raw) => {
+                    holder[0].permissions = cfg_decode_permissions(
+                        diags, cfg_path_push(&path, cfg_s("permissions")), &raw);
+                },
+                None => {}
+            }
+            holder[0].disabled = cfg_field_bool(diags, path, &fields, "disabled");
+            match cfg_field(&fields, "steps") {
+                Some(raw) => {
+                    match cfg_json_as_int(&raw) {
+                        Some(n) => {
+                            if n > 0 {
+                                holder[0].steps = Some(n);
+                            } else {
+                                cfg_invalid(diags, cfg_path_push(&path, cfg_s("steps")));
+                            };
+                        },
+                        None => {
+                            cfg_invalid(diags, cfg_path_push(&path, cfg_s("steps")));
+                        }
+                    }
+                },
+                None => {}
+            }
+            match cfg_field_string(diags, path, &fields, "color") {
+                Some(color) => {
+                    if cfg_valid_color(color) { holder[0].color = Some(color); };
+                },
+                None => {}
+            }
+            holder[0].hidden = cfg_field_bool(diags, path, &fields, "hidden");
+            match cfg_field(&fields, "mode") {
+                Some(raw) => {
+                    holder[0].mode = cfg_decode_literals3(
+                        diags, cfg_path_push(&path, cfg_s("mode")),
+                        "subagent", "primary", "all", &raw);
+                },
+                None => {}
+            }
+            holder[0].description = cfg_field_string(diags, path, &fields, "description");
+            holder[0].system = cfg_field_string(diags, path, &fields, "system");
+            holder[0].request = cfg_opt_json_text(cfg_field(&fields, "request"));
+            match cfg_field(&fields, "model") {
+                Some(raw) => {
+                    holder[0].model = cfg_decode_model(
+                        diags, cfg_path_push(&path, cfg_s("model")), &raw);
+                },
+                None => {}
+            }
+            if len(diags) > before {
+                None
+            } else {
+                Some(cfg_clone_agent(&holder[0]))
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_agent_holder() -> Vec<CfgAgent> {
+    let holder: Vec<CfgAgent> = Vec::new();
+    holder.push(cfg_empty_agent());
+    return holder;
+}
+
+fn cfg_empty_provider() -> CfgProvider {
+    return CfgProvider {
+        canonical: None, name: None, env: None, package: None,
+        settings: None, headers: None, body: None, identity: None,
+        discovery: None, models: None, compatibility: None,
+    };
+}
+
+fn cfg_provider_holder() -> Vec<CfgProvider> {
+    let holder: Vec<CfgProvider> = Vec::new();
+    holder.push(cfg_empty_provider());
+    return holder;
+}
+
+fn cfg_decode_provider(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                       value: &JsonT) -> Option<CfgProvider> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let before: i64 = len(diags);
+            let holder: Vec<CfgProvider> = cfg_provider_holder();
+            holder[0].compatibility = cfg_opt_json_text(cfg_field(&fields, "compatibility"));
+            match cfg_field(&fields, "models") {
+                Some(raw) => {
+                    match raw {
+                        JsonT::JObject(model_fields) => {
+                            holder[0].models = Some(cfg_fields_to_pairs(&model_fields));
+                        },
+                        _ => {
+                            cfg_invalid(diags, cfg_path_push(&path, cfg_s("models")));
+                        }
+                    }
+                },
+                None => {}
+            }
+            holder[0].discovery = cfg_opt_json_text(cfg_field(&fields, "discovery"));
+            holder[0].identity = cfg_field_string(diags, path, &fields, "identity");
+            holder[0].body = cfg_opt_json_text(cfg_field(&fields, "body"));
+            match cfg_field(&fields, "headers") {
+                Some(raw) => {
+                    match raw {
+                        JsonT::JObject(header_fields) => {
+                            let out: Vec<CfgStrPair> = Vec::new();
+                            let i: i64 = 0;
+                            while i < len(header_fields) {
+                                match header_fields[i].value {
+                                    JsonT::JString(s) => {
+                                        out.push(CfgStrPair { key: header_fields[i].key, value: s });
+                                    },
+                                    _ => {}
+                                }
+                                i = i + 1;
+                            }
+                            holder[0].headers = Some(out);
+                        },
+                        _ => {
+                            cfg_invalid(diags, cfg_path_push(&path, cfg_s("headers")));
+                        }
+                    }
+                },
+                None => {}
+            }
+            cfg_decode_provider_tail(&holder, diags, path, &fields);
+            if len(diags) > before {
+                None
+            } else {
+                Some(cfg_clone_provider(&holder[0]))
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_provider_tail(holder: &Vec<CfgProvider>,
+                            diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                            fields: &Vec<JsonTField>) -> void {
+    holder[0].settings = cfg_opt_json_text(cfg_field(fields, "settings"));
+    holder[0].package = cfg_field_string(diags, path, fields, "package");
+    holder[0].env = cfg_field_string_list(diags, path, fields, "env");
+    holder[0].name = cfg_field_string(diags, path, fields, "name");
+    holder[0].canonical = cfg_field_string(diags, path, fields, "canonical");
+}
+
+fn cfg_decode_formatter_entry(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                              value: &JsonT) -> Option<CfgFormatterEntry> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let before: i64 = len(diags);
+            let holder: Vec<CfgFormatterEntry> = Vec::new();
+            holder.push(CfgFormatterEntry {
+                disabled: None, command: None,
+                environment: None, extensions: None,
+            });
+            holder[0].extensions = cfg_field_string_list(diags, path, &fields, "extensions");
+            match cfg_field(&fields, "environment") {
+                Some(raw) => {
+                    match raw {
+                        JsonT::JObject(env_fields) => {
+                            let all_strings: bool = true;
+                            let i: i64 = 0;
+                            while i < len(env_fields) {
+                                match env_fields[i].value {
+                                    JsonT::JString(s) => { s = s; },
+                                    _ => { all_strings = false; }
+                                }
+                                i = i + 1;
+                            }
+                            if all_strings {
+                                let out: Vec<CfgStrPair> = Vec::new();
+                                let j: i64 = 0;
+                                while j < len(env_fields) {
+                                    match env_fields[j].value {
+                                        JsonT::JString(s) => {
+                                            out.push(CfgStrPair { key: env_fields[j].key, value: s });
+                                        },
+                                        _ => {}
+                                    }
+                                    j = j + 1;
+                                }
+                                holder[0].environment = Some(out);
+                            } else {
+                                cfg_invalid(diags, cfg_path_push(&path, cfg_s("environment")));
+                            };
+                        },
+                        _ => {
+                            cfg_invalid(diags, cfg_path_push(&path, cfg_s("environment")));
+                        }
+                    }
+                },
+                None => {}
+            }
+            holder[0].command = cfg_field_string_list(diags, path, &fields, "command");
+            holder[0].disabled = cfg_field_bool(diags, path, &fields, "disabled");
+            if len(diags) > before {
+                None
+            } else {
+                Some(cfg_clone_formatter_entry(&holder[0]))
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_formatter(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                        value: &JsonT) -> Option<CfgFormatter> {
+    return match value {
+        JsonT::JBool(b) => { Some(CfgFormatter::Bool(b)) },
+        JsonT::JObject(fields) => {
+            let entries: Vec<CfgFormatterNamed> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                match cfg_decode_formatter_entry(
+                    diags, cfg_path_push(&path, fields[i].key),
+                    &fields[i].value) {
+                    Some(entry) => {
+                        entries.push(CfgFormatterNamed { name: fields[i].key, entry: entry });
+                    },
+                    None => {}
+                }
+                i = i + 1;
+            }
+            if len(fields) != 0 && len(entries) == 0 {
+                None
+            } else {
+                Some(CfgFormatter::Entries(entries))
+            }
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_agents_map(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                         value: &JsonT) -> Option<Vec<CfgAgentNamed>> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let out: Vec<CfgAgentNamed> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                match cfg_decode_agent(diags, cfg_path_push(&path, fields[i].key),
+                                       &fields[i].value) {
+                    Some(agent) => {
+                        out.push(CfgAgentNamed { name: fields[i].key, agent: agent });
+                    },
+                    None => {}
+                }
+                i = i + 1;
+            }
+            Some(out)
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_decode_providers_map(diags: &Vec<CfgDiagnostic>, path: Vec<Str>,
+                            value: &JsonT) -> Option<Vec<CfgProviderNamed>> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let out: Vec<CfgProviderNamed> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                match cfg_decode_provider(diags, cfg_path_push(&path, fields[i].key),
+                                          &fields[i].value) {
+                    Some(provider) => {
+                        out.push(CfgProviderNamed { name: fields[i].key, provider: provider });
+                    },
+                    None => {}
+                }
+                i = i + 1;
+            }
+            Some(out)
+        },
+        _ => { cfg_invalid(diags, path); None }
+    };
+}
+
+fn cfg_top_json_array(diags: &Vec<CfgDiagnostic>,
+                      fields: &Vec<JsonTField>,
+                      name: string) -> Option<Vec<Str>> {
+    let name_str: Str = cfg_s(name);
+    return match cfg_field_by_str(fields, name_str) {
+        Some(raw) => {
+            match raw {
+                JsonT::JArray(items) => { Some(cfg_jsons_to_texts(&items)) },
+                _ => { cfg_invalid(diags, cfg_path1_str(name_str)); None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn cfg_top_json_object(diags: &Vec<CfgDiagnostic>,
+                       fields: &Vec<JsonTField>,
+                       name: string) -> Option<Vec<CfgStrPair>> {
+    let name_str: Str = cfg_s(name);
+    return match cfg_field_by_str(fields, name_str) {
+        Some(raw) => {
+            match raw {
+                JsonT::JObject(entries) => { Some(cfg_fields_to_pairs(&entries)) },
+                _ => { cfg_invalid(diags, cfg_path1_str(name_str)); None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// Top-level fields decode in reverse source order (OCaml record
+// evaluation order), so diagnostics append in that order.
+fn cfg_decode_top_a(holder: &Vec<CfgInfo>, idx: i64,
+                    diags: &Vec<CfgDiagnostic>,
+                    fields: &Vec<JsonTField>) -> void {
+    let extra_names: Vec<Str> = cfg_extra_fields();
+    let extra: Vec<CfgStrPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if cfg_mem_str(&extra_names, fields[i].key) {
+            extra.push(CfgStrPair {
+                key: fields[i].key,
+                value: cfg_json_text(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    holder[idx].extra = extra;
+    match cfg_field(fields, "formatter") {
+        Some(raw) => {
+            cfg_info_set_opt_formatter(holder, idx,
+                cfg_decode_formatter(diags, cfg_path1("formatter"), &raw));
+        },
+        None => {}
+    }
+    cfg_info_set_opt_pairs(holder, idx, 1,
+        cfg_top_json_object(diags, fields, "identities"));
+    match cfg_field(fields, "providers") {
+        Some(raw) => {
+            cfg_info_set_opt_providers(holder, idx,
+                cfg_decode_providers_map(diags, cfg_path1("providers"), &raw));
+        },
+        None => {}
+    }
+    cfg_info_set_opt_strs(holder, idx, 3,
+        cfg_top_json_array(diags, fields, "plugins"));
+    let root: Vec<Str> = Vec::new();
+    cfg_info_set_opt_strs(holder, idx, 1,
+        cfg_field_string_list(diags, root, fields, "instructions"));
+    cfg_info_set_opt_pairs(holder, idx, 0,
+        cfg_top_json_object(diags, fields, "commands"));
+}
+
+fn cfg_decode_top_b(holder: &Vec<CfgInfo>, idx: i64,
+                    diags: &Vec<CfgDiagnostic>,
+                    fields: &Vec<JsonTField>) -> void {
+    let root: Vec<Str> = Vec::new();
+    cfg_info_set_opt_strs(holder, idx, 0,
+        cfg_field_string_list(diags, root, fields, "skills"));
+    cfg_info_set_opt_bool(holder, idx, 1,
+        cfg_field_bool(diags, root, fields, "snapshots"));
+    match cfg_field(fields, "agents") {
+        Some(raw) => {
+            cfg_info_set_opt_agents(holder, idx,
+                cfg_decode_agents_map(diags, cfg_path1("agents"), &raw));
+        },
+        None => {}
+    }
+    cfg_info_set_opt_strs(holder, idx, 2,
+        cfg_top_json_array(diags, fields, "policies"));
+    match cfg_field(fields, "permissions") {
+        Some(raw) => {
+            cfg_info_set_opt_perms(holder, idx,
+                cfg_decode_permissions(diags, cfg_path1("permissions"), &raw));
+        },
+        None => {}
+    }
+    cfg_info_set_opt_bool(holder, idx, 0,
+        cfg_field_bool(diags, root, fields, "automations"));
+    cfg_info_set_opt_str(holder, idx, 7,
+        cfg_field_string(diags, root, fields, "timezone"));
+    cfg_info_set_opt_str(holder, idx, 6,
+        cfg_field_string(diags, root, fields, "username"));
+}
+
+fn cfg_decode_top_c(holder: &Vec<CfgInfo>, idx: i64,
+                    diags: &Vec<CfgDiagnostic>,
+                    fields: &Vec<JsonTField>) -> void {
+    match cfg_field(fields, "enterprise") {
+        Some(raw) => {
+            match raw {
+                JsonT::JObject(enterprise) => {
+                    match cfg_field(&enterprise, "url") {
+                        Some(url_raw) => {
+                            cfg_info_set_opt_str(holder, idx, 5,
+                                json_as_string(&url_raw));
+                        },
+                        None => {}
+                    }
+                },
+                _ => { cfg_invalid(diags, cfg_path1("enterprise")); }
+            }
+        },
+        None => {}
+    }
+    match cfg_field(fields, "share") {
+        Some(raw) => {
+            cfg_info_set_opt_str(holder, idx, 4,
+                cfg_decode_literals3(diags, cfg_path1("share"),
+                    "manual", "auto", "disabled", &raw));
+        },
+        None => {}
+    }
+    match cfg_field(fields, "update") {
+        Some(raw) => {
+            cfg_info_set_opt_str(holder, idx, 3,
+                cfg_decode_literals3(diags, cfg_path1("update"),
+                    "disable", "notify", "auto", &raw));
+        },
+        None => {}
+    }
+    let root: Vec<Str> = Vec::new();
+    cfg_info_set_opt_str(holder, idx, 2,
+        cfg_field_string(diags, root, fields, "default_agent"));
+    match cfg_field(fields, "model") {
+        Some(raw) => {
+            cfg_info_set_opt_model(holder, idx,
+                cfg_decode_model(diags, cfg_path1("model"), &raw));
+        },
+        None => {}
+    }
+    cfg_info_set_opt_str(holder, idx, 1,
+        cfg_field_string(diags, root, fields, "shell"));
+    cfg_info_set_opt_str(holder, idx, 0,
+        cfg_field_string(diags, root, fields, "$schema"));
+}
+
+fn cfg_clone_info_a(holder: &Vec<CfgInfo>, idx: i64, info: &CfgInfo) -> void {
+    holder[idx].has_schema = info.has_schema;
+    holder[idx].schema = info.schema;
+    holder[idx].has_shell = info.has_shell;
+    holder[idx].shell = info.shell;
+    holder[idx].has_model = info.has_model;
+    holder[idx].model = info.model;
+    holder[idx].has_default_agent = info.has_default_agent;
+    holder[idx].default_agent = info.default_agent;
+    holder[idx].has_update = info.has_update;
+    holder[idx].update = info.update;
+    holder[idx].has_share = info.has_share;
+    holder[idx].share = info.share;
+    holder[idx].has_enterprise_url = info.has_enterprise_url;
+    holder[idx].enterprise_url = info.enterprise_url;
+    holder[idx].has_username = info.has_username;
+    holder[idx].username = info.username;
+    holder[idx].has_timezone = info.has_timezone;
+    holder[idx].timezone = info.timezone;
+    holder[idx].has_automations = info.has_automations;
+    holder[idx].automations = info.automations;
+    holder[idx].has_permissions = info.has_permissions;
+    holder[idx].permissions = cfg_clone_perms(&info.permissions);
+    holder[idx].has_policies = info.has_policies;
+    holder[idx].policies = cfg_clone_strs(&info.policies);
+}
+
+fn cfg_clone_info_b(holder: &Vec<CfgInfo>, idx: i64, info: &CfgInfo) -> void {
+    holder[idx].has_snapshots = info.has_snapshots;
+    holder[idx].snapshots = info.snapshots;
+    holder[idx].has_skills = info.has_skills;
+    holder[idx].skills = cfg_clone_strs(&info.skills);
+    holder[idx].has_commands = info.has_commands;
+    holder[idx].commands = cfg_clone_pairs(&info.commands);
+    holder[idx].has_instructions = info.has_instructions;
+    holder[idx].instructions = cfg_clone_strs(&info.instructions);
+    holder[idx].has_plugins = info.has_plugins;
+    holder[idx].plugins = cfg_clone_strs(&info.plugins);
+    holder[idx].has_identities = info.has_identities;
+    holder[idx].identities = cfg_clone_pairs(&info.identities);
+    holder[idx].has_formatter = info.has_formatter;
+    holder[idx].formatter = cfg_clone_formatter(&info.formatter);
+    holder[idx].extra = cfg_clone_pairs(&info.extra);
+}
+
+fn cfg_clone_info_agents(holder: &Vec<CfgInfo>, idx: i64,
+                         info: &CfgInfo) -> void {
+    holder[idx].has_agents = info.has_agents;
+    let out: Vec<CfgAgentNamed> = Vec::new();
+    let i: i64 = 0;
+    while i < len(info.agents) {
+        out.push(CfgAgentNamed {
+            name: info.agents[i].name,
+            agent: cfg_clone_agent(&info.agents[i].agent),
+        });
+        i = i + 1;
+    }
+    holder[idx].agents = out;
+}
+
+fn cfg_clone_info_providers(holder: &Vec<CfgInfo>, idx: i64,
+                            info: &CfgInfo) -> void {
+    holder[idx].has_providers = info.has_providers;
+    let out: Vec<CfgProviderNamed> = Vec::new();
+    let i: i64 = 0;
+    while i < len(info.providers) {
+        out.push(CfgProviderNamed {
+            name: info.providers[i].name,
+            provider: cfg_clone_provider(&info.providers[i].provider),
+        });
+        i = i + 1;
+    }
+    holder[idx].providers = out;
+}
+
+fn cfg_clone_info_into(holder: &Vec<CfgInfo>, idx: i64,
+                       info: &CfgInfo) -> void {
+    cfg_clone_info_a(holder, idx, info);
+    cfg_clone_info_b(holder, idx, info);
+    cfg_clone_info_agents(holder, idx, info);
+    cfg_clone_info_providers(holder, idx, info);
+}
+
+fn cfg_clone_info(info: &CfgInfo) -> CfgInfo {
+    let holder: Vec<CfgInfo> = Vec::new();
+    cfg_info_push_empty(&holder);
+    cfg_clone_info_into(&holder, 0, info);
+    return holder[0];
+}
+
+fn cfg_decode_into(value: &JsonT, holder: &Vec<CfgInfo>, idx: i64,
+                   diags: &Vec<CfgDiagnostic>) -> bool {
+    return match value {
+        JsonT::JObject(fields) => {
+            cfg_decode_top_a(holder, idx, diags, &fields);
+            cfg_decode_top_b(holder, idx, diags, &fields);
+            cfg_decode_top_c(holder, idx, diags, &fields);
+            true
+        },
+        _ => {
+            cfg_diagnose(diags, CfgDiagKind::Invalid, cfg_path1("$"),
+                cfg_s("rejected configuration because its root is not an object"));
+            false
+        }
+    };
+}
+
+fn cfg_decode(value: &JsonT) -> CfgDecodeResult {
+    let holder: Vec<CfgInfo> = Vec::new();
+    cfg_info_push_empty(&holder);
+    let diags: Vec<CfgDiagnostic> = Vec::new();
+    let ok: bool = cfg_decode_into(value, &holder, 0, &diags);
+    return CfgDecodeResult { ok: ok, info: holder[0], diagnostics: diags };
+}
+
+// Decode and append to an entry list (no push-copy of the built
+// config); returns false when the root is not an object, in
+// which case the appended entry is cfg_empty().
+fn cfg_decode_append(value: &JsonT, entries: &Vec<CfgInfo>,
+                     diags: &Vec<CfgDiagnostic>) -> bool {
+    cfg_info_push_empty(entries);
+    return cfg_decode_into(value, entries, len(entries) - 1, diags);
+}
+
+// --- {env:VAR} substitution ---
+
+// One substitution pass. env is the injected table when use_env
+// is true, else the real process environment. Run-accumulated:
+// literal runs between placeholders append as substrings.
+fn cfg_substitute_pass(env: &Vec<EnvPair>, use_env: bool,
+                       text: Str, escape: bool) -> Str {
+    let out: Str = cfg_s("");
+    let n: i64 = text.len as i64;
+    let run: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let is_placeholder: bool = false;
+        let close: i64 = 0 - 1;
+        if i + 5 <= n && str_equal(cfg_sub(text, i, 5), cfg_s("{env:")) {
+            close = str_find_byte(text, (i + 5) as u64, 125);
+            if close > i + 5 { is_placeholder = true; };
+        };
+        if is_placeholder {
+            if i > run { out = str_cat(out, cfg_sub(text, run, i - run)); };
+            let name: Str = cfg_sub(text, i + 5, close - i - 5);
+            let value: Str = cfg_s("");
+            if use_env {
+                match cfg_env_lookup(env, name) {
+                    Some(v) => { value = v; },
+                    None => {}
+                }
+            } else {
+                match sys_getenv_opt(name) {
+                    Some(v) => { value = v; },
+                    None => {}
+                }
+            };
+            if escape {
+                let wrapped: JsonT = JsonT::JString(value);
+                let printed: Str = jsonm_to_string(&wrapped);
+                value = cfg_sub(printed, 1, printed.len as i64 - 2);
+            };
+            out = str_cat(out, value);
+            i = close + 1;
+            run = i;
+        } else {
+            i = i + 1;
+        };
+    }
+    if n > run { out = str_cat(out, cfg_sub(text, run, n - run)); };
+    return out;
+}
+
+fn cfg_env_lookup(env: &Vec<EnvPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(env) {
+        if str_equal(env[i].key, name) { return Some(env[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cfg_substitute_env_impl(env: &Vec<EnvPair>, use_env: bool,
+                           text: Str) -> Str {
+    if !str_contains_byte(text, 123) { return text; };
+    let raw: Str = cfg_substitute_pass(env, use_env, text, false);
+    match jsonm_parse(raw) {
+        Some(value) => { return raw; },
+        None => { return cfg_substitute_pass(env, use_env, text, true); }
+    }
+    return raw;
+}
+
+fn cfg_substitute_env(text: Str) -> Str {
+    let env: Vec<EnvPair> = Vec::new();
+    return cfg_substitute_env_impl(&env, false, text);
+}
+
+fn cfg_substitute_env_with(env: &Vec<EnvPair>, text: Str) -> Str {
+    return cfg_substitute_env_impl(env, true, text);
+}
+
+fn cfg_parse_result_of(present: bool, value: &JsonT,
+                       substituted: Str) -> CfgParseResult {
+    let holder: Vec<CfgInfo> = Vec::new();
+    cfg_info_push_empty(&holder);
+    let diags: Vec<CfgDiagnostic> = Vec::new();
+    let ok: bool = false;
+    let error: CfgJsonError = CfgJsonError {
+        message: cfg_s(""), offset: 0, line: 1, column: 1,
+    };
+    if present {
+        ok = cfg_decode_into(value, &holder, 0, &diags);
+        if !ok {
+            if len(diags) > 0 {
+                error.message = diags[0].message;
+            } else {
+                error.message = cfg_s("rejected configuration");
+            };
+            while len(diags) > 0 {
+                let _popped: CfgDiagnostic = diags.pop().unwrap();
+            }
+        };
+    } else {
+        error = cfg_json_error_of(substituted);
+    };
+    return CfgParseResult {
+        ok: ok, info: holder[0], diagnostics: diags, error: error,
+    };
+}
+
+fn cfg_opt_json_clone_unwrap(value: &Option<JsonT>) -> JsonT {
+    return match value {
+        Some(v) => { json_t_clone(&v) },
+        None => { JsonT::JNull }
+    };
+}
+
+fn cfg_parse_text_impl(env: &Vec<EnvPair>, use_env: bool,
+                       text: Str) -> CfgParseResult {
+    let substituted: Str = cfg_substitute_env_impl(env, use_env, text);
+    let parsed: Option<JsonT> = jsonm_parse(substituted);
+    let present: bool = cfg_opt_json_present(&parsed);
+    let value: JsonT = cfg_opt_json_clone_unwrap(&parsed);
+    return cfg_parse_result_of(present, &value, substituted);
+}
+
+fn cfg_parse_text(text: Str) -> CfgParseResult {
+    let env: Vec<EnvPair> = Vec::new();
+    return cfg_parse_text_impl(&env, false, text);
+}
+
+fn cfg_parse_text_with(env: &Vec<EnvPair>, text: Str) -> CfgParseResult {
+    return cfg_parse_text_impl(env, true, text);
+}
+
+// --- merging entries, lowest to highest priority ---
+
+fn cfg_prefer_str(newer: Option<Str>, older: Option<Str>) -> Option<Str> {
+    return match newer {
+        Some(v) => { Some(v) },
+        None => { older }
+    };
+}
+
+fn cfg_prefer_bool(newer: Option<bool>, older: Option<bool>) -> Option<bool> {
+    return match newer {
+        Some(v) => { Some(v) },
+        None => { older }
+    };
+}
+
+// assoc_overlay over JsonTField lists, in place: an overwritten
+// key keeps its first-insertion position (every duplicate in acc
+// is replaced, as List.map does); new keys append.
+fn cfg_overlay_field(fields: &Vec<JsonTField>, name: Str, value: JsonT) -> void {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            fields[i] = JsonTField { key: fields[i].key, value: json_t_clone(&value) };
+            found = true;
+        };
+        i = i + 1;
+    }
+    if !found {
+        fields.push(JsonTField { key: name, value: value });
+    };
+}
+
+fn cfg_shallow_assign_fields(a: &Vec<JsonTField>,
+                             b: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = json_t_clone_fields(a);
+    let i: i64 = 0;
+    while i < len(b) {
+        cfg_overlay_field(&out, b[i].key, json_t_clone(&b[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_fields_has(fields: &Vec<JsonTField>, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cfg_request_keys(a: &Vec<JsonTField>, b: &Vec<JsonTField>) -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) {
+        keys.push(a[i].key);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(b) {
+        if !cfg_fields_has(a, b[j].key) {
+            keys.push(b[j].key);
+        };
+        j = j + 1;
+    }
+    return keys;
+}
+
+fn cfg_request_push(out: &Vec<JsonTField>, key: Str, value: JsonT) -> void {
+    out.push(JsonTField { key: key, value: value });
+}
+
+fn cfg_request_assign_both(out: &Vec<JsonTField>, key: Str,
+                           avv: &JsonT, bvv: &JsonT) -> void {
+    match avv {
+        JsonT::JObject(x) => {
+            match bvv {
+                JsonT::JObject(y) => {
+                    let merged: Vec<JsonTField> = cfg_shallow_assign_fields(&x, &y);
+                    cfg_request_push(out, key, JsonT::JObject(merged));
+                },
+                _ => { cfg_request_push(out, key, json_t_clone(bvv)); }
+            }
+        },
+        _ => { cfg_request_push(out, key, json_t_clone(bvv)); }
+    }
+}
+
+fn cfg_request_assign(out: &Vec<JsonTField>, key: Str,
+                      a: &Vec<JsonTField>, b: &Vec<JsonTField>) -> void {
+    let av: Option<JsonT> = json_find_in_fields(key, a);
+    let bv: Option<JsonT> = json_find_in_fields(key, b);
+    match av {
+        Some(avv) => {
+            match bv {
+                Some(bvv) => { cfg_request_assign_both(out, key, &avv, &bvv); },
+                None => { cfg_request_push(out, key, json_t_clone(&avv)); }
+            }
+        },
+        None => {
+            match bv {
+                Some(bvv) => { cfg_request_push(out, key, json_t_clone(&bvv)); },
+                None => {}
+            }
+        }
+    }
+}
+
+fn cfg_merge_request_objects(a: &Vec<JsonTField>,
+                             b: &Vec<JsonTField>) -> JsonT {
+    let keys: Vec<Str> = cfg_request_keys(a, b);
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(keys) {
+        cfg_request_assign(&out, keys[k], a, b);
+        k = k + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn cfg_opt_json_present(value: &Option<JsonT>) -> bool {
+    return match value {
+        Some(v) => { true },
+        None => { false }
+    };
+}
+
+fn cfg_opt_json_object_fields(value: &Option<JsonT>) -> Option<Vec<JsonTField>> {
+    return match value {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => { Some(json_t_clone_fields(&fields)) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn cfg_merge_request_both(older: &Option<JsonT>,
+                          newer: &Option<JsonT>) -> Option<JsonT> {
+    let a_fields: Option<Vec<JsonTField>> = cfg_opt_json_object_fields(older);
+    let b_fields: Option<Vec<JsonTField>> = cfg_opt_json_object_fields(newer);
+    return match a_fields {
+        Some(a) => {
+            match b_fields {
+                Some(b) => { Some(cfg_merge_request_objects(&a, &b)) },
+                None => { cfg_clone_opt_json(newer) }
+            }
+        },
+        None => { cfg_clone_opt_json(newer) }
+    };
+}
+
+fn cfg_merge_request(older: &Option<JsonT>,
+                     newer: &Option<JsonT>) -> Option<JsonT> {
+    if !cfg_opt_json_present(older) { return cfg_clone_opt_json(newer); };
+    if !cfg_opt_json_present(newer) { return cfg_clone_opt_json(older); };
+    return cfg_merge_request_both(older, newer);
+}
+
+fn cfg_merge_agent(older: &CfgAgent, newer: &CfgAgent) -> CfgAgent {
+    let holder: Vec<CfgAgent> = cfg_agent_holder();
+    holder[0].model = match newer.model {
+        Some(m) => { Some(m) },
+        None => { older.model }
+    };
+    holder[0].request = cfg_merge_request_text(&older.request, &newer.request);
+    holder[0].system = cfg_prefer_str(newer.system, older.system);
+    holder[0].description = cfg_prefer_str(newer.description, older.description);
+    holder[0].mode = cfg_prefer_str(newer.mode, older.mode);
+    holder[0].hidden = cfg_prefer_bool(newer.hidden, older.hidden);
+    holder[0].color = cfg_prefer_str(newer.color, older.color);
+    holder[0].steps = match newer.steps {
+        Some(n) => { Some(n) },
+        None => { older.steps }
+    };
+    holder[0].disabled = cfg_prefer_bool(newer.disabled, older.disabled);
+    match older.permissions {
+        None => { holder[0].permissions = cfg_clone_opt_perms(&newer.permissions); },
+        Some(a) => {
+            match newer.permissions {
+                None => { holder[0].permissions = Some(cfg_clone_perms(&a)); },
+                Some(b) => {
+                    let out: Vec<CfgPermRule> = cfg_clone_perms(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        out.push(CfgPermRule {
+                            action: b[i].action,
+                            resource: b[i].resource,
+                            effect: b[i].effect,
+                        });
+                        i = i + 1;
+                    }
+                    holder[0].permissions = Some(out);
+                }
+            }
+        }
+    }
+    return cfg_clone_agent(&holder[0]);
+}
+
+fn cfg_merge_overlay_json(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    let out: Vec<JsonTField> = json_t_clone_fields(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let merged: JsonT = match json_find_in_fields(b[i].key, &out) {
+                            Some(existing) => {
+                                cfg_merge_overlay_json(&existing, &b[i].value)
+                            },
+                            None => { json_t_clone(&b[i].value) }
+                        };
+                        cfg_overlay_field(&out, b[i].key, merged);
+                        i = i + 1;
+                    }
+                    JsonT::JObject(out)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_shallow_assign_json(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    JsonT::JObject(cfg_shallow_assign_fields(&a, &b))
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+// Text-field variants: a None side keeps the other side's text
+// verbatim; both present re-parse, merge, and re-print.
+fn cfg_merge_request_text(older: &Option<Str>,
+                          newer: &Option<Str>) -> Option<Str> {
+    return match older {
+        None => { match newer { Some(v) => { Some(v) }, None => { None } } },
+        Some(a) => {
+            match newer {
+                None => { Some(a) },
+                Some(b) => {
+                    let av: JsonT = cfg_text_json(a);
+                    let bv: JsonT = cfg_text_json(b);
+                    let a_opt: Option<JsonT> = Some(av);
+                    let b_opt: Option<JsonT> = Some(bv);
+                    cfg_opt_json_text(cfg_merge_request(&a_opt, &b_opt))
+                }
+            }
+        }
+    };
+}
+
+fn cfg_merge_overlay_text(older: &Option<Str>,
+                          newer: &Option<Str>) -> Option<Str> {
+    return match older {
+        None => { match newer { Some(v) => { Some(v) }, None => { None } } },
+        Some(a) => {
+            match newer {
+                None => { Some(a) },
+                Some(b) => {
+                    let av: JsonT = cfg_text_json(a);
+                    let bv: JsonT = cfg_text_json(b);
+                    let merged: JsonT = cfg_merge_overlay_json(&av, &bv);
+                    Some(cfg_json_text(&merged))
+                }
+            }
+        }
+    };
+}
+
+fn cfg_shallow_assign_text(older: &Option<Str>,
+                           newer: &Option<Str>) -> Option<Str> {
+    return match older {
+        None => { match newer { Some(v) => { Some(v) }, None => { None } } },
+        Some(a) => {
+            match newer {
+                None => { Some(a) },
+                Some(b) => {
+                    let av: JsonT = cfg_text_json(a);
+                    let bv: JsonT = cfg_text_json(b);
+                    let merged: JsonT = cfg_shallow_assign_json(&av, &bv);
+                    Some(cfg_json_text(&merged))
+                }
+            }
+        }
+    };
+}
+
+fn cfg_merge_headers(older: &Option<Vec<CfgStrPair>>,
+                     newer: &Option<Vec<CfgStrPair>>) -> Option<Vec<CfgStrPair>> {
+    return match older {
+        None => { cfg_clone_opt_pairs(newer) },
+        Some(a) => {
+            match newer {
+                None => { Some(cfg_clone_pairs(&a)) },
+                Some(b) => {
+                    let out: Vec<CfgStrPair> = cfg_clone_pairs(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let lower: Str = cfg_lower_ascii(b[i].key);
+                        let found: bool = false;
+                        let j: i64 = 0;
+                        while j < len(out) {
+                            if str_equal(cfg_lower_ascii(out[j].key), lower) {
+                                out[j] = CfgStrPair { key: b[i].key, value: b[i].value };
+                                found = true;
+                            };
+                            j = j + 1;
+                        }
+                        if !found {
+                            out.push(CfgStrPair { key: b[i].key, value: b[i].value });
+                        };
+                        i = i + 1;
+                    }
+                    Some(out)
+                }
+            }
+        }
+    };
+}
+
+fn cfg_headers_of_json(value: &JsonT) -> Option<Vec<CfgStrPair>> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let out: Vec<CfgStrPair> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                match fields[i].value {
+                    JsonT::JString(s) => {
+                        out.push(CfgStrPair { key: fields[i].key, value: s });
+                    },
+                    _ => {}
+                }
+                i = i + 1;
+            }
+            Some(out)
+        },
+        _ => { None }
+    };
+}
+
+fn cfg_json_of_headers(fields: &Vec<CfgStrPair>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: JsonT::JString(fields[i].value) });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+// mergeHeaders over JSON values, as in merge_model_config: when
+// the merged header list exists it re-encodes, else the newer
+// value stands.
+fn cfg_merge_headers_json(existing: &JsonT, value: &JsonT) -> JsonT {
+    let older_headers: Option<Vec<CfgStrPair>> = cfg_headers_of_json(existing);
+    let newer_headers: Option<Vec<CfgStrPair>> = cfg_headers_of_json(value);
+    let merged: Option<Vec<CfgStrPair>> = cfg_merge_headers(
+        &older_headers, &newer_headers);
+    return match merged {
+        Some(fields) => { cfg_json_of_headers(&fields) },
+        None => { json_t_clone(value) }
+    };
+}
+
+fn cfg_merge_variant(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    let out: Vec<JsonTField> = json_t_clone_fields(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let key: Str = b[i].key;
+                        let merged: JsonT = match json_find_in_fields(key, &out) {
+                            Some(existing) => {
+                                if str_equal(key, cfg_s("settings"))
+                                    || str_equal(key, cfg_s("body")) {
+                                    cfg_merge_overlay_json(&existing, &b[i].value)
+                                } else if str_equal(key, cfg_s("headers")) {
+                                    cfg_merge_headers_json(&existing, &b[i].value)
+                                } else {
+                                    json_t_clone(&b[i].value)
+                                }
+                            },
+                            None => { json_t_clone(&b[i].value) }
+                        };
+                        cfg_overlay_field(&out, key, merged);
+                        i = i + 1;
+                    }
+                    JsonT::JObject(out)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_variant_id(value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JObject(fields) => {
+            match cfg_field(&fields, "id") {
+                Some(raw) => { json_as_string(&raw) },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn cfg_merge_variants(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JArray(a) => {
+            match newer {
+                JsonT::JArray(b) => {
+                    let out: Vec<JsonT> = cfg_clone_jsons(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        match cfg_variant_id(&b[i]) {
+                            Some(id) => {
+                                let found: bool = false;
+                                let j: i64 = 0;
+                                while j < len(out) {
+                                    match cfg_variant_id(&out[j]) {
+                                        Some(existing_id) => {
+                                            if str_equal(existing_id, id) {
+                                                found = true;
+                                            };
+                                        },
+                                        None => {}
+                                    }
+                                    j = j + 1;
+                                }
+                                if found {
+                                    let k: i64 = 0;
+                                    while k < len(out) {
+                                        match cfg_variant_id(&out[k]) {
+                                            Some(existing_id) => {
+                                                if str_equal(existing_id, id) {
+                                                    out[k] = cfg_merge_variant(&out[k], &b[i]);
+                                                };
+                                            },
+                                            None => {}
+                                        }
+                                        k = k + 1;
+                                    }
+                                } else {
+                                    out.push(json_t_clone(&b[i]));
+                                };
+                            },
+                            None => { out.push(json_t_clone(&b[i])); }
+                        }
+                        i = i + 1;
+                    }
+                    JsonT::JArray(out)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_model_config_merged(key: Str, existing: &JsonT,
+                           value: &JsonT) -> JsonT {
+    if str_equal(key, cfg_s("name")) {
+        match value {
+            JsonT::JString(s) => {
+                if s.len == 0 { return json_t_clone(existing); };
+            },
+            _ => {}
+        }
+    };
+    if str_equal(key, cfg_s("settings")) || str_equal(key, cfg_s("body")) {
+        return cfg_merge_overlay_json(existing, value);
+    };
+    if str_equal(key, cfg_s("headers")) {
+        return cfg_merge_headers_json(existing, value);
+    };
+    if str_equal(key, cfg_s("compatibility"))
+        || str_equal(key, cfg_s("limit"))
+        || str_equal(key, cfg_s("capabilities")) {
+        return cfg_shallow_assign_json(existing, value);
+    };
+    if str_equal(key, cfg_s("variants")) {
+        return cfg_merge_variants(existing, value);
+    };
+    return json_t_clone(value);
+}
+
+fn cfg_model_config_base(a: &Vec<JsonTField>,
+                         reasoning_reset: bool) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(a) {
+        if reasoning_reset && !removed
+            && str_equal(a[i].key, cfg_s("variants")) {
+            removed = true;
+        } else {
+            out.push(JsonTField {
+                key: a[i].key,
+                value: json_t_clone(&a[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_merge_model_config_objects(a: &Vec<JsonTField>,
+                                  b: &Vec<JsonTField>) -> JsonT {
+    let reasoning_reset: bool = match json_find_in_fields(cfg_s("capabilities"), b) {
+        Some(capabilities) => {
+            match json_find(cfg_s("reasoning"), &capabilities) {
+                Some(found) => { true },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+    let out: Vec<JsonTField> = cfg_model_config_base(a, reasoning_reset);
+    let i: i64 = 0;
+    while i < len(b) {
+        let key: Str = b[i].key;
+        let merged: JsonT = match json_find_in_fields(key, &out) {
+            Some(existing) => {
+                cfg_model_config_merged(key, &existing, &b[i].value)
+            },
+            None => { json_t_clone(&b[i].value) }
+        };
+        cfg_overlay_field(&out, key, merged);
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn cfg_merge_model_config(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    cfg_merge_model_config_objects(&a, &b)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_pairs_find(pairs: &Vec<CfgStrPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if str_equal(pairs[i].key, name) { return Some(pairs[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cfg_overlay_pair(pairs: &Vec<CfgStrPair>, name: Str, value: Str) -> void {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if str_equal(pairs[i].key, name) {
+            pairs[i] = CfgStrPair { key: pairs[i].key, value: value };
+            found = true;
+        };
+        i = i + 1;
+    }
+    if !found {
+        pairs.push(CfgStrPair { key: name, value: value });
+    };
+}
+
+fn cfg_merge_models(a: &Vec<CfgStrPair>,
+                    b: &Vec<CfgStrPair>) -> Vec<CfgStrPair> {
+    let out: Vec<CfgStrPair> = cfg_clone_pairs(a);
+    let i: i64 = 0;
+    while i < len(b) {
+        let merged: Str = match cfg_pairs_find(&out, b[i].key) {
+            Some(existing) => {
+                let ev: JsonT = cfg_text_json(existing);
+                let nv: JsonT = cfg_text_json(b[i].value);
+                let merged: JsonT = cfg_merge_model_config(&ev, &nv);
+                cfg_json_text(&merged)
+            },
+            None => { b[i].value }
+        };
+        cfg_overlay_pair(&out, b[i].key, merged);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_provider_models(older: &CfgProvider,
+                       newer: &CfgProvider) -> Option<Vec<CfgStrPair>> {
+    return match older.models {
+        None => { cfg_clone_opt_pairs(&newer.models) },
+        Some(a) => {
+            match newer.models {
+                None => { Some(cfg_clone_pairs(&a)) },
+                Some(b) => { Some(cfg_merge_models(&a, &b)) }
+            }
+        }
+    };
+}
+
+fn cfg_merge_provider(older: &CfgProvider, newer: &CfgProvider) -> CfgProvider {
+    let name: Option<Str> = match newer.name {
+        Some(n) => {
+            if n.len != 0 { Some(n) } else { older.name }
+        },
+        None => { older.name }
+    };
+    let env: Option<Vec<Str>> = match newer.env {
+        Some(items) => { Some(cfg_clone_strs(&items)) },
+        None => { cfg_clone_opt_strs(&older.env) }
+    };
+    let discovery: Option<Str> = cfg_prefer_str(newer.discovery, older.discovery);
+    let canonical_reset: bool = match older.canonical {
+        Some(before) => {
+            match newer.canonical {
+                Some(after) => { !str_equal(before, after) },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+    if canonical_reset {
+        let holder: Vec<CfgProvider> = Vec::new();
+        holder.push(cfg_clone_provider(newer));
+        holder[0].name = name;
+        holder[0].env = env;
+        holder[0].discovery = discovery;
+        return cfg_clone_provider(&holder[0]);
+    };
+    let holder: Vec<CfgProvider> = cfg_provider_holder();
+    holder[0].canonical = cfg_prefer_str(newer.canonical, older.canonical);
+    holder[0].name = name;
+    holder[0].env = env;
+    holder[0].package = cfg_prefer_str(newer.package, older.package);
+    holder[0].settings = cfg_merge_overlay_text(&older.settings, &newer.settings);
+    holder[0].headers = cfg_merge_headers(&older.headers, &newer.headers);
+    holder[0].body = cfg_merge_overlay_text(&older.body, &newer.body);
+    holder[0].identity = cfg_prefer_str(newer.identity, older.identity);
+    holder[0].discovery = discovery;
+    holder[0].models = cfg_provider_models(older, newer);
+    holder[0].compatibility = cfg_shallow_assign_text(
+        &older.compatibility, &newer.compatibility);
+    return cfg_clone_provider(&holder[0]);
+}
+
+fn cfg_mcp_merged(key: Str, existing: &JsonT, value: &JsonT) -> JsonT {
+    if str_equal(key, cfg_s("timeout")) {
+        return cfg_shallow_assign_json(existing, value);
+    };
+    if str_equal(key, cfg_s("servers")) {
+        return match existing {
+            JsonT::JObject(servers) => {
+                match value {
+                    JsonT::JObject(later) => {
+                        JsonT::JObject(cfg_shallow_assign_fields(&servers, &later))
+                    },
+                    _ => { json_t_clone(value) }
+                }
+            },
+            _ => { json_t_clone(value) }
+        };
+    };
+    return json_t_clone(value);
+}
+
+fn cfg_merge_mcp_extra(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    let out: Vec<JsonTField> = json_t_clone_fields(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let key: Str = b[i].key;
+                        let merged: JsonT = match json_find_in_fields(key, &out) {
+                            Some(existing) => {
+                                cfg_mcp_merged(key, &existing, &b[i].value)
+                            },
+                            None => { json_t_clone(&b[i].value) }
+                        };
+                        cfg_overlay_field(&out, key, merged);
+                        i = i + 1;
+                    }
+                    JsonT::JObject(out)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_merge_compaction_extra(older: &JsonT, newer: &JsonT) -> JsonT {
+    return match older {
+        JsonT::JObject(a) => {
+            match newer {
+                JsonT::JObject(b) => {
+                    let out: Vec<JsonTField> = json_t_clone_fields(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let key: Str = b[i].key;
+                        let merged: JsonT = match json_find_in_fields(key, &out) {
+                            Some(existing) => {
+                                if str_equal(key, cfg_s("keep")) {
+                                    cfg_shallow_assign_json(&existing, &b[i].value)
+                                } else {
+                                    json_t_clone(&b[i].value)
+                                }
+                            },
+                            None => { json_t_clone(&b[i].value) }
+                        };
+                        cfg_overlay_field(&out, key, merged);
+                        i = i + 1;
+                    }
+                    JsonT::JObject(out)
+                },
+                _ => { json_t_clone(newer) }
+            }
+        },
+        _ => { json_t_clone(newer) }
+    };
+}
+
+fn cfg_merge_extra_entry(name: Str, older: &JsonT, newer: &JsonT) -> JsonT {
+    if str_equal(name, cfg_s("mcp")) {
+        return cfg_merge_mcp_extra(older, newer);
+    };
+    if str_equal(name, cfg_s("compaction")) {
+        return cfg_merge_compaction_extra(older, newer);
+    };
+    return json_t_clone(newer);
+}
+
+fn cfg_merge_formatter_entry(older: &CfgFormatterEntry,
+                             newer: &CfgFormatterEntry) -> CfgFormatterEntry {
+    let holder: Vec<CfgFormatterEntry> = Vec::new();
+    holder.push(CfgFormatterEntry {
+        disabled: None, command: None, environment: None, extensions: None,
+    });
+    holder[0].disabled = cfg_prefer_bool(newer.disabled, older.disabled);
+    holder[0].command = match newer.command {
+        Some(items) => { Some(cfg_clone_strs(&items)) },
+        None => { cfg_clone_opt_strs(&older.command) }
+    };
+    match older.environment {
+        None => { holder[0].environment = cfg_clone_opt_pairs(&newer.environment); },
+        Some(a) => {
+            match newer.environment {
+                None => { holder[0].environment = Some(cfg_clone_pairs(&a)); },
+                Some(b) => {
+                    let out: Vec<CfgStrPair> = cfg_clone_pairs(&a);
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        let found: bool = false;
+                        let j: i64 = 0;
+                        while j < len(out) {
+                            if str_equal(out[j].key, b[i].key) {
+                                out[j] = CfgStrPair { key: out[j].key, value: b[i].value };
+                                found = true;
+                            };
+                            j = j + 1;
+                        }
+                        if !found {
+                            out.push(CfgStrPair { key: b[i].key, value: b[i].value });
+                        };
+                        i = i + 1;
+                    }
+                    holder[0].environment = Some(out);
+                }
+            }
+        }
+    }
+    holder[0].extensions = match newer.extensions {
+        Some(items) => { Some(cfg_clone_strs(&items)) },
+        None => { cfg_clone_opt_strs(&older.extensions) }
+    };
+    return cfg_clone_formatter_entry(&holder[0]);
+}
+
+fn cfg_formatter_merge_configured(base: &Vec<CfgFormatterNamed>,
+                                  configured: &Vec<CfgFormatterNamed>) -> void {
+    let i: i64 = 0;
+    while i < len(configured) {
+        let found: bool = false;
+        let j: i64 = 0;
+        while j < len(base) {
+            if str_equal(base[j].name, configured[i].name) {
+                base[j] = CfgFormatterNamed {
+                    name: base[j].name,
+                    entry: cfg_merge_formatter_entry(
+                        &base[j].entry, &configured[i].entry),
+                };
+                found = true;
+            };
+            j = j + 1;
+        }
+        if !found {
+            base.push(CfgFormatterNamed {
+                name: configured[i].name,
+                entry: cfg_clone_formatter_entry(&configured[i].entry),
+            });
+        };
+        i = i + 1;
+    }
+}
+
+fn cfg_resolve_formatter(entries: &Vec<CfgInfo>) -> Option<CfgFormatter> {
+    // state: 0 = none yet, 1 = boolean, 2 = entries.
+    let state: i64 = 0;
+    let bool_value: bool = false;
+    let base: Vec<CfgFormatterNamed> = Vec::new();
+    let e: i64 = 0;
+    while e < len(entries) {
+        if entries[e].has_formatter {
+            match entries[e].formatter {
+                    CfgFormatter::Bool(b) => {
+                        state = 1;
+                        bool_value = b;
+                        while len(base) > 0 {
+                            let _popped: CfgFormatterNamed = base.pop().unwrap();
+                        }
+                    },
+                    CfgFormatter::Entries(configured) => {
+                        if state != 2 {
+                            state = 2;
+                            while len(base) > 0 {
+                                let _popped: CfgFormatterNamed = base.pop().unwrap();
+                            }
+                        };
+                        cfg_formatter_merge_configured(&base, &configured);
+                    }
+            }
+        };
+        e = e + 1;
+    }
+    if state == 1 { return Some(CfgFormatter::Bool(bool_value)); };
+    if state == 2 {
+        let out: Vec<CfgFormatterNamed> = Vec::new();
+        let i: i64 = 0;
+        while i < len(base) {
+            out.push(CfgFormatterNamed {
+                name: base[i].name,
+                entry: cfg_clone_formatter_entry(&base[i].entry),
+            });
+            i = i + 1;
+        }
+        return Some(CfgFormatter::Entries(out));
+    };
+    return None;
+}
+
+// Scalar field selectors for latest: 0 schema, 1 shell,
+// 2 default_agent, 3 update, 4 share, 5 enterprise_url,
+// 6 username, 7 timezone (cfg_info_opt_str codes).
+fn cfg_latest_str(entries: &Vec<CfgInfo>, code: i64) -> Option<Str> {
+    let result: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(entries) {
+        match cfg_info_opt_str(&entries[i], code) {
+            Some(v) => { result = Some(v); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+fn cfg_latest_bool(entries: &Vec<CfgInfo>, code: i64) -> Option<bool> {
+    let result: Option<bool> = None;
+    let i: i64 = 0;
+    while i < len(entries) {
+        match cfg_info_opt_bool(&entries[i], code) {
+            Some(v) => { result = Some(v); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+fn cfg_latest_model(entries: &Vec<CfgInfo>) -> Option<ModelRef> {
+    let result: Option<ModelRef> = None;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].has_model {
+            result = Some(entries[i].model);
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn cfg_concat_perms(entries: &Vec<CfgInfo>) -> Option<Vec<CfgPermRule>> {
+    let out: Vec<CfgPermRule> = Vec::new();
+    let any_some: bool = false;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].has_permissions {
+            any_some = true;
+            let j: i64 = 0;
+            while j < len(entries[i].permissions) {
+                out.push(CfgPermRule {
+                    action: entries[i].permissions[j].action,
+                    resource: entries[i].permissions[j].resource,
+                    effect: entries[i].permissions[j].effect,
+                });
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    if len(out) == 0 && !any_some { return None; };
+    return Some(out);
+}
+
+fn cfg_entry_strs_has(entry: &CfgInfo, code: i64) -> bool {
+    if code == 0 { return entry.has_skills; };
+    if code == 1 { return entry.has_instructions; };
+    if code == 2 { return entry.has_policies; };
+    return entry.has_plugins;
+}
+
+fn cfg_entry_strs_len(entry: &CfgInfo, code: i64) -> i64 {
+    if code == 0 { return len(entry.skills); };
+    if code == 1 { return len(entry.instructions); };
+    if code == 2 { return len(entry.policies); };
+    return len(entry.plugins);
+}
+
+fn cfg_entry_strs_at(entry: &CfgInfo, code: i64, j: i64) -> Str {
+    if code == 0 { return entry.skills[j]; };
+    if code == 1 { return entry.instructions[j]; };
+    if code == 2 { return entry.policies[j]; };
+    return entry.plugins[j];
+}
+
+// code: 0 skills, 1 instructions, 2 policies, 3 plugins.
+fn cfg_concat_strs(entries: &Vec<CfgInfo>, code: i64) -> Option<Vec<Str>> {
+    let out: Vec<Str> = Vec::new();
+    let any_some: bool = false;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if cfg_entry_strs_has(&entries[i], code) {
+            any_some = true;
+            let j: i64 = 0;
+            while j < cfg_entry_strs_len(&entries[i], code) {
+                out.push(cfg_entry_strs_at(&entries[i], code, j));
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    if len(out) == 0 && !any_some { return None; };
+    return Some(out);
+}
+
+fn cfg_overlay_agents(entries: &Vec<CfgInfo>) -> Option<Vec<CfgAgentNamed>> {
+    let out: Vec<CfgAgentNamed> = Vec::new();
+    let any_some: bool = false;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].has_agents {
+            any_some = true;
+            let j: i64 = 0;
+            while j < len(entries[i].agents) {
+                let found: bool = false;
+                let k: i64 = 0;
+                while k < len(out) {
+                    if str_equal(out[k].name, entries[i].agents[j].name) {
+                        out[k] = CfgAgentNamed {
+                            name: out[k].name,
+                            agent: cfg_merge_agent(
+                                &out[k].agent, &entries[i].agents[j].agent),
+                        };
+                        found = true;
+                    };
+                    k = k + 1;
+                }
+                if !found {
+                    out.push(CfgAgentNamed {
+                        name: entries[i].agents[j].name,
+                        agent: cfg_clone_agent(&entries[i].agents[j].agent),
+                    });
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    if len(out) == 0 && !any_some { return None; };
+    return Some(out);
+}
+
+fn cfg_overlay_providers(entries: &Vec<CfgInfo>) -> Option<Vec<CfgProviderNamed>> {
+    let out: Vec<CfgProviderNamed> = Vec::new();
+    let any_some: bool = false;
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].has_providers {
+            any_some = true;
+            let j: i64 = 0;
+            while j < len(entries[i].providers) {
+                let found: bool = false;
+                let k: i64 = 0;
+                while k < len(out) {
+                    if str_equal(out[k].name, entries[i].providers[j].name) {
+                        out[k] = CfgProviderNamed {
+                            name: out[k].name,
+                            provider: cfg_merge_provider(
+                                &out[k].provider, &entries[i].providers[j].provider),
+                        };
+                        found = true;
+                    };
+                    k = k + 1;
+                }
+                if !found {
+                    out.push(CfgProviderNamed {
+                        name: entries[i].providers[j].name,
+                        provider: cfg_clone_provider(&entries[i].providers[j].provider),
+                    });
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    if len(out) == 0 && !any_some { return None; };
+    return Some(out);
+}
+
+// code: 0 commands, 1 identities (later document replaces).
+fn cfg_overlay_pairs_map(entries: &Vec<CfgInfo>,
+                         code: i64) -> Option<Vec<CfgStrPair>> {
+    let out: Vec<CfgStrPair> = Vec::new();
+    let any_some: bool = false;
+    let i: i64 = 0;
+    while i < len(entries) {
+        let has: bool = entries[i].has_identities;
+        if code == 0 { has = entries[i].has_commands; };
+        if has {
+            any_some = true;
+            let count: i64 = len(entries[i].identities);
+            if code == 0 { count = len(entries[i].commands); };
+            let j: i64 = 0;
+            while j < count {
+                if code == 0 {
+                    cfg_overlay_pair(&out, entries[i].commands[j].key,
+                        entries[i].commands[j].value);
+                } else {
+                    cfg_overlay_pair(&out, entries[i].identities[j].key,
+                        entries[i].identities[j].value);
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    if len(out) == 0 && !any_some { return None; };
+    return Some(out);
+}
+
+fn cfg_merge_extra(entries: &Vec<CfgInfo>) -> Vec<CfgStrPair> {
+    // OCaml prepends each entry and removes the old association,
+    // then reverses: net effect is last-occurrence order with
+    // values folded by merge_extra_entry, which is what this
+    // remove-then-append fold computes directly.
+    let out: Vec<CfgStrPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let j: i64 = 0;
+        while j < len(entries[i].extra) {
+            let name: Str = entries[i].extra[j].key;
+            let value: Str = entries[i].extra[j].value;
+            let found_at: i64 = 0 - 1;
+            let k: i64 = 0;
+            while k < len(out) {
+                if found_at < 0 && str_equal(out[k].key, name) {
+                    found_at = k;
+                };
+                k = k + 1;
+            }
+            if found_at >= 0 {
+                let existing: JsonT = cfg_text_json(out[found_at].value);
+                let newer: JsonT = cfg_text_json(value);
+                let merged: JsonT = cfg_merge_extra_entry(name, &existing, &newer);
+                value = cfg_json_text(&merged);
+                let m: i64 = found_at;
+                while m + 1 < len(out) {
+                    out[m] = CfgStrPair {
+                        key: out[m + 1].key,
+                        value: out[m + 1].value,
+                    };
+                    m = m + 1;
+                }
+                let _popped: CfgStrPair = out.pop().unwrap();
+            };
+            out.push(CfgStrPair { key: name, value: value });
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cfg_merge_a(holder: &Vec<CfgInfo>, idx: i64,
+               entries: &Vec<CfgInfo>) -> void {
+    cfg_info_set_opt_str(holder, idx, 0, cfg_latest_str(entries, 0));
+    cfg_info_set_opt_str(holder, idx, 1, cfg_latest_str(entries, 1));
+    cfg_info_set_opt_model(holder, idx, cfg_latest_model(entries));
+    cfg_info_set_opt_str(holder, idx, 2, cfg_latest_str(entries, 2));
+    cfg_info_set_opt_str(holder, idx, 3, cfg_latest_str(entries, 3));
+    cfg_info_set_opt_str(holder, idx, 4, cfg_latest_str(entries, 4));
+    cfg_info_set_opt_str(holder, idx, 5, cfg_latest_str(entries, 5));
+    cfg_info_set_opt_str(holder, idx, 6, cfg_latest_str(entries, 6));
+    cfg_info_set_opt_str(holder, idx, 7, cfg_latest_str(entries, 7));
+    cfg_info_set_opt_bool(holder, idx, 0, cfg_latest_bool(entries, 0));
+    cfg_info_set_opt_perms(holder, idx, cfg_concat_perms(entries));
+    cfg_info_set_opt_strs(holder, idx, 2, cfg_concat_strs(entries, 2));
+}
+
+fn cfg_merge_b(holder: &Vec<CfgInfo>, idx: i64,
+               entries: &Vec<CfgInfo>) -> void {
+    cfg_info_set_opt_agents(holder, idx, cfg_overlay_agents(entries));
+    cfg_info_set_opt_bool(holder, idx, 1, cfg_latest_bool(entries, 1));
+    cfg_info_set_opt_strs(holder, idx, 0, cfg_concat_strs(entries, 0));
+    cfg_info_set_opt_pairs(holder, idx, 0, cfg_overlay_pairs_map(entries, 0));
+    match cfg_concat_strs(entries, 1) {
+        None => { holder[idx].has_instructions = false; },
+        Some(items) => {
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                if !cfg_mem_str(&out, items[i]) {
+                    out.push(items[i]);
+                };
+                i = i + 1;
+            }
+            holder[idx].has_instructions = true;
+            holder[idx].instructions = out;
+        }
+    }
+    cfg_info_set_opt_strs(holder, idx, 3, cfg_concat_strs(entries, 3));
+}
+
+fn cfg_merge_c(holder: &Vec<CfgInfo>, idx: i64,
+               entries: &Vec<CfgInfo>) -> void {
+    cfg_info_set_opt_providers(holder, idx, cfg_overlay_providers(entries));
+    cfg_info_set_opt_pairs(holder, idx, 1, cfg_overlay_pairs_map(entries, 1));
+    cfg_info_set_opt_formatter(holder, idx, cfg_resolve_formatter(entries));
+    holder[idx].extra = cfg_merge_extra(entries);
+}
+
+fn cfg_merge_into(entries: &Vec<CfgInfo>, holder: &Vec<CfgInfo>,
+                  idx: i64) -> void {
+    cfg_merge_a(holder, idx, entries);
+    cfg_merge_b(holder, idx, entries);
+    cfg_merge_c(holder, idx, entries);
+}
+
+fn cfg_merge(entries: &Vec<CfgInfo>) -> CfgInfo {
+    let holder: Vec<CfgInfo> = Vec::new();
+    cfg_info_push_empty(&holder);
+    cfg_merge_into(entries, &holder, 0);
+    return holder[0];
+}
+
+// --- Config.Info encode in schema field order ---
+
+fn cfg_push_str_field(fields: &Vec<JsonTField>, name: string,
+                      value: Str) -> void {
+    fields.push(JsonTField { key: cfg_s(name), value: JsonT::JString(value) });
+}
+
+fn cfg_selection_to_json(r: &ModelRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    cfg_push_str_field(&fields, "providerID", r.provider_id);
+    cfg_push_str_field(&fields, "model", r.model_id);
+    match r.variant {
+        Some(variant) => {
+            cfg_push_str_field(&fields, "variant", variant);
+        },
+        None => {}
+    }
+    return JsonT::JObject(fields);
+}
+
+fn cfg_permission_rule_to_json(rule: &CfgPermRule) -> JsonT {
+    let effect: Str = cfg_s("ask");
+    match rule.effect {
+        CfgPermEffect::Allow => { effect = cfg_s("allow"); },
+        CfgPermEffect::Deny => { effect = cfg_s("deny"); },
+        CfgPermEffect::Ask => { effect = cfg_s("ask"); }
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    cfg_push_str_field(&fields, "action", rule.action);
+    cfg_push_str_field(&fields, "resource", rule.resource);
+    cfg_push_str_field(&fields, "effect", effect);
+    return JsonT::JObject(fields);
+}
+
+fn cfg_push_opt_str(fields: &Vec<JsonTField>, name: string,
+                    value: Option<Str>) -> void {
+    match value {
+        Some(v) => {
+            fields.push(JsonTField { key: cfg_s(name), value: JsonT::JString(v) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_bool(fields: &Vec<JsonTField>, name: string,
+                     value: Option<bool>) -> void {
+    match value {
+        Some(v) => {
+            fields.push(JsonTField { key: cfg_s(name), value: JsonT::JBool(v) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_strs(fields: &Vec<JsonTField>, name: string,
+                     value: &Option<Vec<Str>>) -> void {
+    match value {
+        Some(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(JsonT::JString(items[i]));
+                i = i + 1;
+            }
+            fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_json(fields: &Vec<JsonTField>, name: string,
+                     value: &Option<JsonT>) -> void {
+    match value {
+        Some(v) => {
+            fields.push(JsonTField { key: cfg_s(name), value: json_t_clone(&v) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_json_texts(fields: &Vec<JsonTField>, name: string,
+                           value: &Option<Vec<Str>>) -> void {
+    match value {
+        Some(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(cfg_text_json(items[i]));
+                i = i + 1;
+            }
+            fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_pairs_json(fields: &Vec<JsonTField>, name: string,
+                           value: &Option<Vec<CfgStrPair>>) -> void {
+    match value {
+        Some(pairs) => {
+            fields.push(JsonTField {
+                key: cfg_s(name),
+                value: JsonT::JObject(cfg_pairs_to_fields(&pairs)),
+            });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_json_text(fields: &Vec<JsonTField>, name: string,
+                          value: Option<Str>) -> void {
+    match value {
+        Some(v) => {
+            fields.push(JsonTField { key: cfg_s(name), value: cfg_text_json(v) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_perms(fields: &Vec<JsonTField>, name: string,
+                      value: &Option<Vec<CfgPermRule>>) -> void {
+    match value {
+        Some(rules) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rules) {
+                out.push(cfg_permission_rule_to_json(&rules[i]));
+                i = i + 1;
+            }
+            fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_opt_pairs(fields: &Vec<JsonTField>, name: string,
+                      value: &Option<Vec<CfgStrPair>>) -> void {
+    match value {
+        Some(pairs) => {
+            fields.push(JsonTField {
+                key: cfg_s(name),
+                value: cfg_json_of_headers(&pairs),
+            });
+        },
+        None => {}
+    }
+}
+
+fn cfg_push_extra(fields: &Vec<JsonTField>, info: &CfgInfo,
+                  name: string) -> void {
+    let name_str: Str = cfg_s(name);
+    match cfg_pairs_find(&info.extra, name_str) {
+        Some(v) => {
+            fields.push(JsonTField { key: name_str, value: cfg_text_json(v) });
+        },
+        None => {}
+    }
+}
+
+fn cfg_agent_to_json(agent: &CfgAgent) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    match agent.model {
+        Some(m) => {
+            fields.push(JsonTField { key: cfg_s("model"), value: cfg_selection_to_json(&m) });
+        },
+        None => {}
+    }
+    cfg_push_opt_json_text(&fields, "request", agent.request);
+    cfg_push_opt_str(&fields, "system", agent.system);
+    cfg_push_opt_str(&fields, "description", agent.description);
+    cfg_push_opt_str(&fields, "mode", agent.mode);
+    cfg_push_opt_bool(&fields, "hidden", agent.hidden);
+    cfg_push_opt_str(&fields, "color", agent.color);
+    match agent.steps {
+        Some(n) => {
+            fields.push(JsonTField {
+                key: cfg_s("steps"),
+                value: JsonT::JNumber(cfg_int_to_str(n)),
+            });
+        },
+        None => {}
+    }
+    cfg_push_opt_bool(&fields, "disabled", agent.disabled);
+    cfg_push_opt_perms(&fields, "permissions", &agent.permissions);
+    return JsonT::JObject(fields);
+}
+
+fn cfg_provider_to_json(provider: &CfgProvider) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    cfg_push_opt_str(&fields, "canonical", provider.canonical);
+    cfg_push_opt_str(&fields, "name", provider.name);
+    cfg_push_opt_strs(&fields, "env", &provider.env);
+    cfg_push_opt_str(&fields, "package", provider.package);
+    cfg_push_opt_json_text(&fields, "compatibility", provider.compatibility);
+    cfg_push_opt_json_text(&fields, "settings", provider.settings);
+    cfg_push_opt_pairs(&fields, "headers", &provider.headers);
+    cfg_push_opt_json_text(&fields, "body", provider.body);
+    cfg_push_opt_str(&fields, "identity", provider.identity);
+    cfg_push_opt_json_text(&fields, "discovery", provider.discovery);
+    cfg_push_opt_pairs_json(&fields, "models", &provider.models);
+    return JsonT::JObject(fields);
+}
+
+fn cfg_formatter_entry_to_json(entry: &CfgFormatterEntry) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    cfg_push_opt_bool(&fields, "disabled", entry.disabled);
+    cfg_push_opt_strs(&fields, "command", &entry.command);
+    cfg_push_opt_pairs(&fields, "environment", &entry.environment);
+    cfg_push_opt_strs(&fields, "extensions", &entry.extensions);
+    return JsonT::JObject(fields);
+}
+
+fn cfg_formatter_to_json(formatter: &CfgFormatter) -> JsonT {
+    return match formatter {
+        CfgFormatter::Bool(b) => { JsonT::JBool(b) },
+        CfgFormatter::Entries(entries) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries) {
+                fields.push(JsonTField {
+                    key: entries[i].name,
+                    value: cfg_formatter_entry_to_json(&entries[i].entry),
+                });
+                i = i + 1;
+            }
+            JsonT::JObject(fields)
+        }
+    };
+}
+
+fn cfg_push_strs_if(fields: &Vec<JsonTField>, name: string,
+                    has: bool, items: &Vec<Str>) -> void {
+    if has {
+        let out: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(JsonT::JString(items[i]));
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+    };
+}
+
+fn cfg_push_perms_if(fields: &Vec<JsonTField>, name: string,
+                     has: bool, rules: &Vec<CfgPermRule>) -> void {
+    if has {
+        let out: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(rules) {
+            out.push(cfg_permission_rule_to_json(&rules[i]));
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+    };
+}
+
+fn cfg_push_json_texts_if(fields: &Vec<JsonTField>, name: string,
+                          has: bool, items: &Vec<Str>) -> void {
+    if has {
+        let out: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(cfg_text_json(items[i]));
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: cfg_s(name), value: JsonT::JArray(out) });
+    };
+}
+
+fn cfg_push_pairs_json_if(fields: &Vec<JsonTField>, name: string,
+                          has: bool, pairs: &Vec<CfgStrPair>) -> void {
+    if has {
+        fields.push(JsonTField {
+            key: cfg_s(name),
+            value: JsonT::JObject(cfg_pairs_to_fields(pairs)),
+        });
+    };
+}
+
+fn cfg_info_json_a(fields: &Vec<JsonTField>, info: &CfgInfo) -> void {
+    cfg_push_opt_str(fields, "$schema", cfg_info_opt_str(info, 0));
+    cfg_push_opt_str(fields, "shell", cfg_info_opt_str(info, 1));
+    if info.has_model {
+        fields.push(JsonTField {
+            key: cfg_s("model"),
+            value: cfg_selection_to_json(&info.model),
+        });
+    };
+    cfg_push_opt_str(fields, "default_agent", cfg_info_opt_str(info, 2));
+    cfg_push_opt_str(fields, "update", cfg_info_opt_str(info, 3));
+    cfg_push_opt_str(fields, "share", cfg_info_opt_str(info, 4));
+    cfg_push_extra(fields, info, "enterprise");
+    cfg_push_opt_str(fields, "username", cfg_info_opt_str(info, 6));
+    cfg_push_opt_str(fields, "timezone", cfg_info_opt_str(info, 7));
+    cfg_push_opt_bool(fields, "automations", cfg_info_opt_bool(info, 0));
+    cfg_push_perms_if(fields, "permissions",
+        info.has_permissions, &info.permissions);
+    cfg_push_json_texts_if(fields, "policies",
+        info.has_policies, &info.policies);
+}
+
+fn cfg_info_json_agents(fields: &Vec<JsonTField>, info: &CfgInfo) -> void {
+    if info.has_agents {
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(info.agents) {
+            out.push(JsonTField {
+                key: info.agents[i].name,
+                value: cfg_agent_to_json(&info.agents[i].agent),
+            });
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: cfg_s("agents"), value: JsonT::JObject(out) });
+    };
+}
+
+fn cfg_info_json_b(fields: &Vec<JsonTField>, info: &CfgInfo) -> void {
+    cfg_info_json_agents(fields, info);
+    cfg_push_opt_bool(fields, "snapshots", cfg_info_opt_bool(info, 1));
+    cfg_push_extra(fields, info, "watcher");
+    if info.has_formatter {
+        fields.push(JsonTField {
+            key: cfg_s("formatter"),
+            value: cfg_formatter_to_json(&info.formatter),
+        });
+    };
+    cfg_push_extra(fields, info, "lsp");
+    cfg_push_extra(fields, info, "media");
+    cfg_push_extra(fields, info, "tool_output");
+    cfg_push_extra(fields, info, "mcp");
+    cfg_push_extra(fields, info, "compaction");
+    cfg_push_strs_if(fields, "skills", info.has_skills, &info.skills);
+    cfg_push_pairs_json_if(fields, "commands",
+        info.has_commands, &info.commands);
+    cfg_push_strs_if(fields, "instructions",
+        info.has_instructions, &info.instructions);
+}
+
+fn cfg_info_json_providers(fields: &Vec<JsonTField>, info: &CfgInfo) -> void {
+    if info.has_providers {
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(info.providers) {
+            out.push(JsonTField {
+                key: info.providers[i].name,
+                value: cfg_provider_to_json(&info.providers[i].provider),
+            });
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: cfg_s("providers"), value: JsonT::JObject(out) });
+    };
+}
+
+fn cfg_info_json_c(fields: &Vec<JsonTField>, info: &CfgInfo) -> void {
+    cfg_push_extra(fields, info, "references");
+    cfg_push_extra(fields, info, "websearch");
+    cfg_push_json_texts_if(fields, "plugins",
+        info.has_plugins, &info.plugins);
+    cfg_push_extra(fields, info, "worktree");
+    cfg_push_extra(fields, info, "warming");
+    cfg_info_json_providers(fields, info);
+    cfg_push_pairs_json_if(fields, "identities",
+        info.has_identities, &info.identities);
+    cfg_push_extra(fields, info, "experimental");
+}
+
+fn cfg_info_to_json(info: &CfgInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    cfg_info_json_a(&fields, info);
+    cfg_info_json_b(&fields, info);
+    cfg_info_json_c(&fields, info);
+    return JsonT::JObject(fields);
+}

@@ -1,0 +1,1010 @@
+// Differential harness for config: mirrors oracle_config.ml.
+@import "../src/config.sla";
+
+fn h_s(s: string) -> Str { return cfg_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let c: i64 = cfg_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else { out = str_cat(out, cfg_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_env() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(env_pair("A", "alpha"));
+    env.push(env_pair("B", ""));
+    env.push(env_pair("C", "a\"b"));
+    env.push(env_pair("D", "x\\y"));
+    env.push(env_pair("E", "line1\nline2"));
+    env.push(env_pair("F", "{env:A}"));
+    env.push(env_pair("G", "}"));
+    env.push(env_pair("H", "{"));
+    env.push(env_pair("I", "123"));
+    env.push(env_pair("J", "true"));
+    env.push(env_pair("K", "null"));
+    env.push(env_pair("A", "second"));
+    return env;
+}
+
+fn h_kind(kind: CfgDiagKind) -> Str {
+    return match kind {
+        CfgDiagKind::Conflict => { h_s("conflict") },
+        CfgDiagKind::Invalid => { h_s("invalid") },
+        CfgDiagKind::Removed => { h_s("removed") },
+        CfgDiagKind::Unsupported => { h_s("unsupported") }
+    };
+}
+
+fn h_join_path(path: &Vec<Str>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(path) {
+        if i > 0 { out = str_cat(out, h_s(".")); };
+        out = str_cat(out, path[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_diags(diags: &Vec<CfgDiagnostic>) -> void {
+    let i: i64 = 0;
+    while i < len(diags) {
+        let line: Str = str_cat(h_s("d "), h_kind(diags[i].kind));
+        line = str_cat(line, h_s(":"));
+        line = str_cat(line, h_join_path(&diags[i].path));
+        line = str_cat(line, h_s(":"));
+        line = str_cat(line, diags[i].message);
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn h_extra_str(info: &CfgInfo) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(info.extra) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, info.extra[i].key);
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, info.extra[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_info(label: Str, info: &CfgInfo) -> void {
+    let j: JsonT = cfg_info_to_json(info);
+    let line: Str = str_cat(label, h_s(" info="));
+    line = str_cat(line, jsonm_to_string(&j));
+    line = str_cat(line, h_s(" eurl="));
+    if info.has_enterprise_url {
+        line = str_cat(line, info.enterprise_url);
+    } else {
+        line = str_cat(line, h_s("-"));
+    };
+    line = str_cat(line, h_s(" extra=["));
+    line = str_cat(line, h_extra_str(info));
+    line = str_cat(line, h_s("]"));
+    str_println(line);
+}
+
+fn h_decode_value(label: Str, value: &JsonT) -> void {
+    let r: CfgDecodeResult = cfg_decode(value);
+    let line: Str = str_cat(h_s("D "), label);
+    if r.ok {
+        line = str_cat(line, h_s(" ok=true diags="));
+    } else {
+        line = str_cat(line, h_s(" ok=false diags="));
+    };
+    line = str_cat(line, cfg_int_to_str(len(r.diagnostics)));
+    str_println(line);
+    if r.ok { h_show_info(label, &r.info); };
+    h_show_diags(&r.diagnostics);
+}
+
+fn h_decode_case(label: string, text: string) -> void {
+    let lab: Str = h_s(label);
+    match jsonm_parse(h_s(text)) {
+        Some(value) => { h_decode_value(lab, &value); },
+        None => {
+            str_println(str_cat(h_s("D "), str_cat(lab, h_s(" parse-error"))));
+        }
+    }
+}
+
+fn h_parse_case(label: string, text: Str) -> void {
+    let lab: Str = h_s(label);
+    let env: Vec<EnvPair> = h_env();
+    let r: CfgParseResult = cfg_parse_text_with(&env, text);
+    if r.ok {
+        let line: Str = str_cat(h_s("P "), lab);
+        line = str_cat(line, h_s(" ok=true diags="));
+        line = str_cat(line, cfg_int_to_str(len(r.diagnostics)));
+        str_println(line);
+        h_show_info(lab, &r.info);
+        h_show_diags(&r.diagnostics);
+    } else {
+        let line: Str = str_cat(h_s("P "), lab);
+        line = str_cat(line, h_s(" ok=false err="));
+        line = str_cat(line, r.error.message);
+        line = str_cat(line, h_s("|"));
+        line = str_cat(line, cfg_int_to_str(r.error.offset));
+        line = str_cat(line, h_s("|"));
+        line = str_cat(line, cfg_int_to_str(r.error.line));
+        line = str_cat(line, h_s("|"));
+        line = str_cat(line, cfg_int_to_str(r.error.column));
+        str_println(line);
+    };
+}
+
+fn h_subst_case(label: string, text: string) -> void {
+    let lab: Str = h_s(label);
+    let env: Vec<EnvPair> = h_env();
+    let result: Str = cfg_substitute_env_with(&env, h_s(text));
+    str_println(str_cat(h_s("S "), str_cat(lab,
+        str_cat(h_s(" ="), h_esc(result)))));
+}
+
+fn h_merge_case(label: string, texts: &Vec<Str>) -> void {
+    let lab: Str = h_s(label);
+    let entries: Vec<CfgInfo> = Vec::new();
+    let total_diags: i64 = 0;
+    let i: i64 = 0;
+    while i < len(texts) {
+        match jsonm_parse(texts[i]) {
+            Some(value) => {
+                let diags: Vec<CfgDiagnostic> = Vec::new();
+                if cfg_decode_append(&value, &entries, &diags) {
+                    total_diags = total_diags + len(diags);
+                } else {
+                    let _popped: CfgInfo = entries.pop().unwrap();
+                };
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    let line: Str = str_cat(h_s("M "), lab);
+    line = str_cat(line, h_s(" entries="));
+    line = str_cat(line, cfg_int_to_str(len(entries)));
+    line = str_cat(line, h_s(" diags="));
+    line = str_cat(line, cfg_int_to_str(total_diags));
+    str_println(line);
+    let merged: CfgInfo = cfg_merge(&entries);
+    h_show_info(lab, &merged);
+}
+
+fn h_decode_cases_0() -> void {
+    h_decode_case("empty", "{}");
+    h_decode_case("scalars", "{\"$schema\":\"https://x/schema.json\",\"shell\":\"bash\",\"default_agent\":\"build\",\"update\":\"auto\",\"share\":\"manual\",\"username\":\"u1\",\"timezone\":\"Asia/Shanghai\",\"automations\":true,\"snapshots\":false}");
+    h_decode_case("scalars-bad", "{\"$schema\":1,\"shell\":true,\"default_agent\":null,\"update\":\"sometimes\",\"share\":\"x\",\"username\":[],\"timezone\":{},\"automations\":\"yes\",\"snapshots\":0}");
+    h_decode_case("literals", "{\"update\":\"disable\",\"share\":\"disabled\"}");
+    h_decode_case("literals2", "{\"update\":\"notify\",\"share\":\"auto\"}");
+    h_decode_case("unknown", "{\"nope\":1,\"shell\":\"zsh\",\"also_unknown\":{\"a\":1}}");
+    h_decode_case("model-str", "{\"model\":\"anthropic/claude-sonnet-4\"}");
+    h_decode_case("model-variant", "{\"model\":\"openai/gpt-5#high\"}");
+}
+fn h_decode_cases_1() -> void {
+    h_decode_case("model-obj", "{\"model\":{\"providerID\":\"openai\",\"model\":\"gpt-5\",\"variant\":\"low\"}}");
+    h_decode_case("model-obj-novariant", "{\"model\":{\"providerID\":\"openai\",\"model\":\"gpt-5\"}}");
+    h_decode_case("model-bad1", "{\"model\":\"noslash\"}");
+    h_decode_case("model-bad2", "{\"model\":\"/model\"}");
+    h_decode_case("model-bad3", "{\"model\":\"prov/\"}");
+    h_decode_case("model-bad4", "{\"model\":\"prov/mod#\"}");
+    h_decode_case("model-bad5", "{\"model\":\"prov#x/mod\"}");
+    h_decode_case("model-bad6", "{\"model\":\"prov/mod#a#b\"}");
+}
+fn h_decode_cases_2() -> void {
+    h_decode_case("model-bad7", "{\"model\":{\"providerID\":\"p/x\",\"model\":\"m\"}}");
+    h_decode_case("model-bad8", "{\"model\":{\"providerID\":\"p\",\"model\":\"m#v\"}}");
+    h_decode_case("model-bad9", "{\"model\":{\"providerID\":\"\",\"model\":\"m\"}}");
+    h_decode_case("model-bad10", "{\"model\":{\"providerID\":\"p\",\"model\":\"m\",\"variant\":\"\"}}");
+    h_decode_case("model-bad11", "{\"model\":{\"providerID\":\"p\",\"model\":\"m\",\"variant\":3}}");
+    h_decode_case("model-bad12", "{\"model\":{\"providerID\":\"p\"}}");
+    h_decode_case("model-bad13", "{\"model\":42}");
+    h_decode_case("model-extra-keys", "{\"model\":{\"providerID\":\"p\",\"model\":\"m\",\"extra\":1}}");
+}
+fn h_decode_cases_3() -> void {
+    h_decode_case("perms", "{\"permissions\":[{\"action\":\"bash\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"edit\",\"resource\":\"src/*\",\"effect\":\"ask\"},{\"action\":\"web\",\"resource\":\"*\",\"effect\":\"deny\"}]}");
+    h_decode_case("perms-mixed", "{\"permissions\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"allow\"},42,{\"action\":\"a\",\"resource\":\"r\"},{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"maybe\"},{\"action\":1,\"resource\":\"r\",\"effect\":\"allow\"},\"x\"]}");
+    h_decode_case("perms-empty", "{\"permissions\":[]}");
+    h_decode_case("perms-bad", "{\"permissions\":{}}");
+    h_decode_case("policies", "{\"policies\":[{\"a\":1},\"x\",3,null,true]}");
+    h_decode_case("policies-bad", "{\"policies\":\"x\"}");
+    h_decode_case("skills", "{\"skills\":[\"a\",\"b\"]}");
+    h_decode_case("skills-bad-elem", "{\"skills\":[\"a\",1]}");
+}
+fn h_decode_cases_4() -> void {
+    h_decode_case("skills-bad", "{\"skills\":\"a\"}");
+    h_decode_case("instructions", "{\"instructions\":[\"AGENTS.md\",\"docs/x.md\"]}");
+    h_decode_case("commands", "{\"commands\":{\"test\":{\"template\":\"run\"},\"lint\":5}}");
+    h_decode_case("commands-bad", "{\"commands\":[]}");
+    h_decode_case("plugins", "{\"plugins\":[\"p1\",{\"name\":\"p2\"},3]}");
+    h_decode_case("plugins-bad", "{\"plugins\":{}}");
+    h_decode_case("identities", "{\"identities\":{\"id1\":{\"type\":\"oauth\"},\"id2\":null}}");
+    h_decode_case("identities-bad", "{\"identities\":\"x\"}");
+}
+fn h_decode_cases_5() -> void {
+    h_decode_case("enterprise", "{\"enterprise\":{\"url\":\"https://ent.example\",\"other\":1}}");
+    h_decode_case("enterprise-nourl", "{\"enterprise\":{\"other\":1}}");
+    h_decode_case("enterprise-url-bad", "{\"enterprise\":{\"url\":5}}");
+    h_decode_case("enterprise-bad", "{\"enterprise\":\"https://x\"}");
+    h_decode_case("extra", "{\"watcher\":{\"ignore\":[\"node_modules\"]},\"lsp\":true,\"media\":{\"x\":1},\"tool_output\":{\"max\":10},\"mcp\":{\"servers\":{}},\"compaction\":{\"keep\":{\"tokens\":5}},\"references\":{\"r\":1},\"websearch\":{\"provider\":\"exa\"},\"worktree\":{\"enabled\":true},\"warming\":{\"enabled\":false},\"experimental\":{\"flag\":1}}");
+    h_decode_case("extra-formatter", "{\"formatter\":false,\"watcher\":1}");
+    h_decode_case("agent-full", "{\"agents\":{\"build\":{\"model\":\"p/m#v\",\"request\":{\"headers\":{\"x\":\"1\"},\"body\":{\"temperature\":0.5}},\"system\":\"sys\",\"description\":\"desc\",\"mode\":\"primary\",\"hidden\":true,\"color\":\"#a1B2c3\",\"steps\":10,\"disabled\":false,\"permissions\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"deny\"}]}}}");
+    h_decode_case("agent-min", "{\"agents\":{\"a\":{}}}");
+}
+fn h_decode_cases_6() -> void {
+    h_decode_case("agent-color-bad", "{\"agents\":{\"a\":{\"color\":\"red\",\"system\":\"s\"}}}");
+    h_decode_case("agent-color-short", "{\"agents\":{\"a\":{\"color\":\"#12345\"}}}");
+    h_decode_case("agent-color-nonhex", "{\"agents\":{\"a\":{\"color\":\"#12345g\"}}}");
+    h_decode_case("agent-color-type", "{\"agents\":{\"a\":{\"color\":123,\"system\":\"s\"}}}");
+    h_decode_case("agent-mode-bad", "{\"agents\":{\"a\":{\"mode\":\"boss\"}}}");
+    h_decode_case("agent-steps-zero", "{\"agents\":{\"a\":{\"steps\":0}}}");
+    h_decode_case("agent-steps-neg", "{\"agents\":{\"a\":{\"steps\":-3}}}");
+    h_decode_case("agent-steps-float", "{\"agents\":{\"a\":{\"steps\":2.5}}}");
+}
+fn h_decode_cases_7() -> void {
+    h_decode_case("agent-steps-float-int", "{\"agents\":{\"a\":{\"steps\":3.0}}}");
+    h_decode_case("agent-steps-exp", "{\"agents\":{\"a\":{\"steps\":1e2}}}");
+    h_decode_case("agent-bad-field", "{\"agents\":{\"a\":{\"system\":1},\"b\":{\"system\":\"ok\"}}}");
+    h_decode_case("agent-nonobject", "{\"agents\":{\"a\":\"x\",\"b\":{}}}");
+    h_decode_case("agents-bad", "{\"agents\":[]}");
+    h_decode_case("agent-unknown-field", "{\"agents\":{\"a\":{\"unknown\":1,\"system\":\"s\"}}}");
+    h_decode_case("provider-full", "{\"providers\":{\"openai\":{\"canonical\":\"openai\",\"name\":\"OpenAI\",\"env\":[\"OPENAI_API_KEY\"],\"package\":\"@ai-sdk/openai\",\"settings\":{\"baseURL\":\"https://api\"},\"headers\":{\"x-a\":\"1\",\"x-b\":2},\"body\":{\"store\":false},\"identity\":\"id1\",\"discovery\":{\"enabled\":true},\"models\":{\"gpt-5\":{\"name\":\"GPT-5\"}},\"compatibility\":{\"supports\":true}}}}");
+    h_decode_case("provider-min", "{\"providers\":{\"p\":{}}}");
+}
+fn h_decode_cases_8() -> void {
+    h_decode_case("provider-headers-bad", "{\"providers\":{\"p\":{\"headers\":[]}}}");
+    h_decode_case("provider-models-bad", "{\"providers\":{\"p\":{\"models\":[]}}}");
+    h_decode_case("provider-env-bad", "{\"providers\":{\"p\":{\"env\":\"KEY\"}}}");
+    h_decode_case("provider-env-elem-bad", "{\"providers\":{\"p\":{\"env\":[\"A\",1]}}}");
+    h_decode_case("provider-bad-field", "{\"providers\":{\"p\":{\"name\":1},\"q\":{\"name\":\"Q\"}}}");
+    h_decode_case("providers-bad", "{\"providers\":\"x\"}");
+    h_decode_case("formatter-bool-true", "{\"formatter\":true}");
+    h_decode_case("formatter-entries", "{\"formatter\":{\"prettier\":{\"disabled\":false,\"command\":[\"prettier\",\"--write\"],\"environment\":{\"A\":\"1\"},\"extensions\":[\".js\",\".ts\"]},\"ruff\":{}}}");
+}
+fn h_decode_cases_9() -> void {
+    h_decode_case("formatter-empty", "{\"formatter\":{}}");
+    h_decode_case("formatter-all-invalid", "{\"formatter\":{\"a\":{\"disabled\":\"x\"},\"b\":5}}");
+    h_decode_case("formatter-some-invalid", "{\"formatter\":{\"a\":{\"disabled\":\"x\"},\"b\":{\"disabled\":true}}}");
+    h_decode_case("formatter-env-bad", "{\"formatter\":{\"a\":{\"environment\":{\"A\":1}}}}");
+    h_decode_case("formatter-env-bad2", "{\"formatter\":{\"a\":{\"environment\":[]}}}");
+    h_decode_case("formatter-bad", "{\"formatter\":\"prettier\"}");
+    h_decode_case("dup-keys", "{\"shell\":\"first\",\"shell\":\"second\",\"watcher\":1,\"watcher\":2}");
+    h_decode_case("nested-extra", "{\"mcp\":{\"servers\":{\"s1\":{\"command\":\"x\",\"args\":[\"-y\"],\"env\":{\"K\":\"V\"}}},\"timeout\":{\"connect\":5}}}");
+}
+fn h_decode_cases_10() -> void {
+    h_decode_case("numbers", "{\"watcher\":{\"a\":1e10,\"b\":-0.5,\"c\":12345678901234567890}}");
+    h_decode_case("unicode", "{\"shell\":\"caf\\u00e9\",\"username\":\"\\u7528\\u6237\"}");
+    h_decode_case("escapes", "{\"shell\":\"a\\nb\\t\\\"q\\\"\\\\\"}");
+    h_decode_case("surrogate", "{\"shell\":\"\\ud83d\\ude00\"}");
+    h_decode_case("lone-surrogate", "{\"shell\":\"\\ud83dx\"}");
+    h_decode_case("diag-order", "{\"shell\":1,\"model\":2,\"update\":\"x\",\"share\":\"y\",\"username\":3,\"formatter\":7,\"skills\":[1]}");
+    h_decode_case("diag-order-agent", "{\"agents\":{\"a\":{\"model\":1,\"system\":2,\"mode\":\"x\",\"steps\":0,\"hidden\":1}}}");
+    h_decode_case("diag-order-provider", "{\"providers\":{\"p\":{\"canonical\":1,\"env\":\"x\",\"headers\":2,\"models\":3}}}");
+}
+fn h_decode_cases_11() -> void {
+    h_decode_case("root-array", "[1,2]");
+    h_decode_case("root-string", "\"hello\"");
+    h_decode_case("root-number", "42");
+    h_decode_case("root-null", "null");
+    h_decode_case("root-bool", "true");
+}
+fn h_parse_cases_0() -> void {
+    h_parse_case("empty", h_s(""));
+    h_parse_case("spaces", h_s("  \n\t "));
+    h_parse_case("obj", h_s("{\"shell\":\"bash\"}"));
+    h_parse_case("jsonc-comment", h_s("// hello\n{\"shell\":\"bash\", /* mid */ \"username\":\"u\"}"));
+    h_parse_case("jsonc-trailing", h_s("{\"shell\":\"bash\",}"));
+    h_parse_case("jsonc-trailing-arr", h_s("{\"skills\":[\"a\",\"b\",],}"));
+    h_parse_case("unterminated-obj", h_s("{"));
+    h_parse_case("unterminated-arr", h_s("{\"skills\":[\"a\""));
+}
+fn h_parse_cases_1() -> void {
+    h_parse_case("missing-colon", h_s("{\"shell\" \"bash\"}"));
+    h_parse_case("missing-value", h_s("{\"shell\":}"));
+    h_parse_case("missing-comma", h_s("{\"shell\":\"bash\" \"username\":\"u\"}"));
+    h_parse_case("unquoted-key", h_s("{shell:\"bash\"}"));
+    h_parse_case("single-quote", h_s("{'shell':'bash'}"));
+    h_parse_case("trailing-content", h_s("{\"shell\":\"bash\"} extra"));
+    h_parse_case("trailing-obj", h_s("{}{}"));
+    h_parse_case("bad-literal", h_s("{\"automations\":tru}"));
+}
+fn h_parse_cases_2() -> void {
+    h_parse_case("bad-literal2", h_s("{\"automations\":truex}"));
+    h_parse_case("bad-null", h_s("{\"shell\":nul}"));
+    h_parse_case("bad-number-leading-zero", h_s("{\"watcher\":01}"));
+    h_parse_case("bad-number-dot", h_s("{\"watcher\":1.}"));
+    h_parse_case("bad-number-leading-dot", h_s("{\"watcher\":.5}"));
+    h_parse_case("bad-number-minus", h_s("{\"watcher\":-}"));
+    h_parse_case("bad-number-exp", h_s("{\"watcher\":1e}"));
+    h_parse_case("bad-number-plus", h_s("{\"watcher\":+1}"));
+}
+fn h_parse_cases_3() -> void {
+    h_parse_case("unterminated-string", h_s("{\"shell\":\"bash}"));
+    h_parse_case("bad-escape", h_s("{\"shell\":\"a\\qb\"}"));
+    h_parse_case("bad-unicode", h_s("{\"shell\":\"\\u00zz\"}"));
+    h_parse_case("short-unicode", h_s("{\"shell\":\"\\u041\"}"));
+    h_parse_case("control-in-string", h_s("{\"shell\":\"a\tb\"}"));
+    h_parse_case("unterminated-comment", h_s("{\"shell\":\"bash\"} /* oops"));
+    h_parse_case("unterminated-comment2", h_s("/* oops"));
+    h_parse_case("line-comment-eof", h_s("{\"shell\":\"bash\"} // done"));
+}
+fn h_parse_cases_4() -> void {
+    h_parse_case("root-array", h_s("[1,2,3]"));
+    h_parse_case("root-string", h_s("\"x\""));
+    h_parse_case("env-basic", h_s("{\"shell\":\"{env:A}\"}"));
+    h_parse_case("env-missing", h_s("{\"shell\":\"{env:NOPE}\"}"));
+    h_parse_case("env-empty", h_s("{\"shell\":\"pre{env:B}post\"}"));
+    h_parse_case("env-quote", h_s("{\"shell\":\"{env:C}\"}"));
+    h_parse_case("env-backslash", h_s("{\"shell\":\"{env:D}\"}"));
+    h_parse_case("env-newline", h_s("{\"shell\":\"{env:E}\"}"));
+}
+fn h_parse_cases_5() -> void {
+    h_parse_case("env-number", h_s("{\"watcher\":{env:I}}"));
+    h_parse_case("env-bool", h_s("{\"automations\":{env:J}}"));
+    h_parse_case("env-null", h_s("{\"shell\":{env:K}}"));
+    h_parse_case("env-key", h_s("{\"{env:A}\":\"v\"}"));
+    h_parse_case("env-multi", h_s("{\"shell\":\"{env:A}-{env:A}-{env:NOPE}\"}"));
+    h_parse_case("multiline-err", h_s("{\n  \"shell\": \"bash\",\n  \"username\": }"));
+    h_parse_case("crlf", h_s("{\r\n\"shell\":\"bash\"\r\n}"));
+    h_parse_case("deep-extra", h_s("{\"watcher\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"));
+}
+fn h_parse_special() -> void {
+    let bom: Str = str_cat(cfg_byte_str(239),
+        str_cat(cfg_byte_str(187),
+            str_cat(cfg_byte_str(191), h_s("{\"shell\":\"bash\"}"))));
+    h_parse_case("bom", bom);
+    let deep: Str = h_s("");
+    let i: i64 = 0;
+    while i < 600 { deep = str_cat(deep, h_s("[")); i = i + 1; }
+    h_parse_case("deep-600", deep);
+    let deep_obj: Str = h_s("");
+    let j: i64 = 0;
+    while j < 520 { deep_obj = str_cat(deep_obj, h_s("{\"a\":")); j = j + 1; }
+    deep_obj = str_cat(deep_obj, h_s("1"));
+    let k: i64 = 0;
+    while k < 520 { deep_obj = str_cat(deep_obj, h_s("}")); k = k + 1; }
+    h_parse_case("deep-obj-520", deep_obj);
+    let deep100: Str = h_s("");
+    let m: i64 = 0;
+    while m < 100 { deep100 = str_cat(deep100, h_s("{\"a\":")); m = m + 1; }
+    deep100 = str_cat(deep100, h_s("1"));
+    let n: i64 = 0;
+    while n < 100 { deep100 = str_cat(deep100, h_s("}")); n = n + 1; }
+    h_parse_case("deep-obj-100", deep100);
+}
+fn h_subst_cases_0() -> void {
+    h_subst_case("plain", "no placeholders here");
+    h_subst_case("basic", "{env:A}");
+    h_subst_case("embedded", "x{env:A}y");
+    h_subst_case("missing", "{env:NOPE}");
+    h_subst_case("empty-name", "{env:}");
+    h_subst_case("unclosed", "{env:A");
+    h_subst_case("extra-close", "{env:A}}");
+    h_subst_case("nested", "{env:{env:A}}");
+}
+fn h_subst_cases_1() -> void {
+    h_subst_case("value-env", "{env:F}");
+    h_subst_case("value-close", "{\"a\":\"{env:G}\"}");
+    h_subst_case("value-open", "{\"a\":\"{env:H}\"}");
+    h_subst_case("quote-raw", "{\"a\":\"{env:C}\"}");
+    h_subst_case("backslash-raw", "{\"a\":\"{env:D}\"}");
+    h_subst_case("newline-raw", "{\"a\":\"{env:E}\"}");
+    h_subst_case("number-raw", "{\"a\":{env:I}}");
+    h_subst_case("bool-raw", "{\"a\":{env:J}}");
+}
+fn h_subst_cases_2() -> void {
+    h_subst_case("null-raw", "{\"a\":{env:K}}");
+    h_subst_case("not-json", "hello {env:A} world");
+    h_subst_case("other-prefix", "{other:A}");
+    h_subst_case("space-prefix", "{env :A}");
+    h_subst_case("upper-prefix", "{ENV:A}");
+    h_subst_case("name-dash", "{env:A-B}");
+    h_subst_case("name-space", "{env:A B}");
+    h_subst_case("close-first", "}{env:A}");
+}
+fn h_subst_cases_3() -> void {
+    h_subst_case("multi", "{env:A}{env:B}{env:C}");
+    h_subst_case("dup-env", "{env:A}");
+    h_subst_case("json-escaped-needed", "{\"a\":\"{env:C}\",\"b\":1}");
+    h_subst_case("raw-valid-string", "{\"a\":\"{env:A}\"}");
+    h_subst_case("empty-text", "");
+    h_subst_case("just-brace", "{");
+    h_subst_case("env-colon-only", "{env:");
+}
+fn h_merge_cases_0() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        h_merge_case("none", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{}"));
+        h_merge_case("one-empty", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"shell\":\"bash\",\"username\":\"a\"}"));
+        texts.push(h_s("{\"shell\":\"zsh\"}"));
+        texts.push(h_s("{\"username\":\"b\"}"));
+        h_merge_case("scalar-latest", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"shell\":\"bash\"}"));
+        texts.push(h_s("{}"));
+        h_merge_case("scalar-none-keeps", &texts);
+    }
+}
+fn h_merge_cases_1() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"model\":\"p1/m1\"}"));
+        texts.push(h_s("{\"model\":{\"providerID\":\"p2\",\"model\":\"m2\",\"variant\":\"v\"}}"));
+        h_merge_case("model-latest", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"permissions\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"allow\"}],\"skills\":[\"s1\"],\"instructions\":[\"i1\",\"i2\"],\"plugins\":[\"p1\"],\"policies\":[1]}"));
+        texts.push(h_s("{\"permissions\":[{\"action\":\"b\",\"resource\":\"r\",\"effect\":\"deny\"}],\"skills\":[\"s2\"],\"instructions\":[\"i2\",\"i3\"],\"plugins\":[\"p2\"],\"policies\":[2]}"));
+        h_merge_case("concat", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"permissions\":[],\"skills\":[]}"));
+        texts.push(h_s("{}"));
+        h_merge_case("concat-empty-some", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"shell\":\"x\"}"));
+        texts.push(h_s("{\"shell\":\"y\"}"));
+        h_merge_case("concat-all-none", &texts);
+    }
+}
+fn h_merge_cases_2() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"instructions\":[\"a\",\"b\",\"a\"]}"));
+        texts.push(h_s("{\"instructions\":[\"b\",\"c\",\"a\"]}"));
+        h_merge_case("instructions-dedup", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"commands\":{\"a\":1,\"b\":2}}"));
+        texts.push(h_s("{\"commands\":{\"b\":3,\"c\":4}}"));
+        h_merge_case("commands-overlay", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"identities\":{\"a\":1,\"b\":2}}"));
+        texts.push(h_s("{\"identities\":{\"a\":9}}"));
+        h_merge_case("identities-overlay", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"agents\":{\"build\":{\"model\":\"p/m\",\"system\":\"s1\",\"mode\":\"primary\",\"steps\":5,\"permissions\":[{\"action\":\"a\",\"resource\":\"r\",\"effect\":\"allow\"}]}}}"));
+        texts.push(h_s("{\"agents\":{\"build\":{\"system\":\"s2\",\"hidden\":true,\"permissions\":[{\"action\":\"b\",\"resource\":\"r\",\"effect\":\"ask\"}]},\"plan\":{\"mode\":\"subagent\"}}}"));
+        h_merge_case("agents-merge", &texts);
+    }
+}
+fn h_merge_cases_3() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":{\"headers\":{\"x\":\"1\",\"y\":\"2\"},\"body\":{\"temperature\":0.5,\"max\":10},\"other\":1}}}}"));
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":{\"headers\":{\"y\":\"3\",\"z\":\"4\"},\"body\":{\"max\":20},\"extra\":2}}}}"));
+        h_merge_case("agent-request", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":{\"headers\":{\"x\":\"1\"}}}}}"));
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":\"raw\"}}}"));
+        h_merge_case("agent-request-replace", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":5}}}"));
+        texts.push(h_s("{\"agents\":{\"a\":{\"request\":{\"headers\":{\"x\":\"1\"}}}}}"));
+        h_merge_case("agent-request-scalar-older", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c1\",\"name\":\"P1\",\"env\":[\"A\"],\"package\":\"pkg1\",\"settings\":{\"a\":1,\"nested\":{\"x\":1,\"y\":2}},\"headers\":{\"X-A\":\"1\",\"x-b\":\"2\"},\"body\":{\"b\":1},\"identity\":\"i1\",\"discovery\":{\"d\":1},\"compatibility\":{\"c1\":1,\"c2\":2}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"name\":\"\",\"env\":[\"B\"],\"settings\":{\"nested\":{\"y\":3,\"z\":4}},\"headers\":{\"x-A\":\"9\",\"X-C\":\"3\"},\"body\":{\"b2\":2},\"compatibility\":{\"c2\":9,\"c3\":3}}}}"));
+        h_merge_case("providers-merge", &texts);
+    }
+}
+fn h_merge_cases_4() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"name\":\"First\"}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"name\":\"Second\"}}}"));
+        h_merge_case("provider-name", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c1\",\"name\":\"P1\",\"env\":[\"A\"],\"package\":\"pkg1\",\"settings\":{\"a\":1},\"discovery\":{\"d\":1},\"models\":{\"m\":{\"name\":\"M\"}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c2\",\"settings\":{\"b\":2}}}}"));
+        h_merge_case("provider-canonical-reset", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c1\",\"settings\":{\"a\":1}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c1\",\"settings\":{\"b\":2}}}}"));
+        h_merge_case("provider-canonical-same", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"settings\":{\"a\":1}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"canonical\":\"c2\",\"settings\":{\"b\":2}}}}"));
+        h_merge_case("provider-canonical-new", &texts);
+    }
+}
+fn h_merge_cases_5() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m1\":{\"name\":\"M1\",\"settings\":{\"a\":1},\"headers\":{\"X\":\"1\"}},\"m2\":{\"name\":\"M2\"}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m1\":{\"name\":\"\",\"settings\":{\"b\":2},\"headers\":{\"x\":\"9\"}},\"m3\":{\"name\":\"M3\"}}}}}"));
+        h_merge_case("models-overlay", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"name\":\"M\",\"compatibility\":{\"a\":1,\"b\":2},\"limit\":{\"context\":100,\"output\":10},\"capabilities\":{\"tools\":true,\"vision\":false},\"cost\":{\"input\":1},\"disabled\":false}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"compatibility\":{\"b\":9},\"limit\":{\"output\":20},\"capabilities\":{\"vision\":true},\"cost\":{\"input\":2},\"disabled\":true}}}}}"));
+        h_merge_case("model-config-fields", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":[{\"id\":\"low\",\"settings\":{\"a\":1},\"headers\":{\"X\":\"1\"}},{\"id\":\"high\",\"settings\":{\"b\":2}}]}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":[{\"id\":\"low\",\"settings\":{\"c\":3},\"headers\":{\"x\":\"9\"}},{\"id\":\"mid\"}]}}}}}"));
+        h_merge_case("model-variants", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":[{\"id\":\"low\"}],\"capabilities\":{\"tools\":true}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"capabilities\":{\"reasoning\":true}}}}}"));
+        h_merge_case("model-reasoning-reset", &texts);
+    }
+}
+fn h_merge_cases_6() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":[{\"settings\":{\"a\":1}}]}}}}}"));
+        texts.push(h_s("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":[{\"settings\":{\"b\":2}},{\"id\":\"x\"}]}}}}}"));
+        h_merge_case("model-variant-noid", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"formatter\":{\"prettier\":{\"disabled\":false}}}"));
+        texts.push(h_s("{\"formatter\":false}"));
+        h_merge_case("formatter-bool-reset", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"formatter\":false}"));
+        texts.push(h_s("{\"formatter\":{\"prettier\":{\"disabled\":true}}}"));
+        h_merge_case("formatter-bool-then-entries", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"formatter\":{\"prettier\":{\"disabled\":false,\"command\":[\"a\"],\"environment\":{\"A\":\"1\",\"B\":\"2\"},\"extensions\":[\".js\"]}}}"));
+        texts.push(h_s("{\"formatter\":{\"prettier\":{\"command\":[\"b\"],\"environment\":{\"B\":\"9\",\"C\":\"3\"}},\"ruff\":{\"disabled\":true}}}"));
+        h_merge_case("formatter-entries-merge", &texts);
+    }
+}
+fn h_merge_cases_7() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"formatter\":{\"prettier\":{\"disabled\":false}}}"));
+        texts.push(h_s("{\"formatter\":{}}"));
+        h_merge_case("formatter-empty-entries", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"watcher\":1,\"lsp\":2,\"media\":3}"));
+        texts.push(h_s("{\"lsp\":9,\"mcp\":4}"));
+        h_merge_case("extra-order", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"mcp\":{\"timeout\":{\"connect\":5,\"request\":10},\"servers\":{\"a\":{\"command\":\"x\"},\"b\":{\"command\":\"y\"}},\"other\":1}}"));
+        texts.push(h_s("{\"mcp\":{\"timeout\":{\"request\":20},\"servers\":{\"b\":{\"command\":\"z\"},\"c\":{\"command\":\"w\"}}}}"));
+        h_merge_case("extra-mcp", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"mcp\":{\"timeout\":5}}"));
+        texts.push(h_s("{\"mcp\":{\"timeout\":{\"connect\":1}}}"));
+        h_merge_case("extra-mcp-nonobject", &texts);
+    }
+}
+fn h_merge_cases_8() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"compaction\":{\"auto\":true,\"keep\":{\"tokens\":100,\"messages\":5}}}"));
+        texts.push(h_s("{\"compaction\":{\"keep\":{\"tokens\":200}}}"));
+        h_merge_case("extra-compaction", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"watcher\":{\"a\":1}}"));
+        texts.push(h_s("{\"watcher\":{\"b\":2}}"));
+        h_merge_case("extra-replace", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"enterprise\":{\"url\":\"https://a\"}}"));
+        texts.push(h_s("{\"enterprise\":{\"url\":\"https://b\"}}"));
+        h_merge_case("enterprise-merge", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"enterprise\":{\"url\":\"https://a\"}}"));
+        texts.push(h_s("{\"shell\":\"x\"}"));
+        h_merge_case("enterprise-url-only-first", &texts);
+    }
+}
+fn h_merge_cases_9() -> void {
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"shell\":\"a\",\"skills\":[\"s1\"],\"agents\":{\"x\":{\"system\":\"1\"}}}"));
+        texts.push(h_s("{\"shell\":\"b\",\"skills\":[\"s2\"],\"agents\":{\"x\":{\"description\":\"d\"},\"y\":{}}}"));
+        texts.push(h_s("{\"username\":\"u\",\"skills\":[\"s3\"]}"));
+        h_merge_case("three-docs", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{\"agents\":{},\"providers\":{},\"commands\":{}}"));
+        texts.push(h_s("{}"));
+        h_merge_case("empty-maps", &texts);
+    }
+    {
+        let texts: Vec<Str> = Vec::new();
+        texts.push(h_s("{}"));
+        texts.push(h_s("{\"agents\":{\"a\":{}}}"));
+        h_merge_case("empty-maps-then-full", &texts);
+    }
+}
+fn h_hand_steps(raw: string) -> void {
+    let raw_str: Str = h_s(raw);
+    let inner: Vec<JsonTField> = Vec::new();
+    inner.push(JsonTField { key: h_s("steps"), value: JsonT::JNumber(raw_str) });
+    let agent: Vec<JsonTField> = Vec::new();
+    agent.push(JsonTField { key: h_s("a"), value: JsonT::JObject(inner) });
+    let root: Vec<JsonTField> = Vec::new();
+    root.push(JsonTField { key: h_s("agents"), value: JsonT::JObject(agent) });
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(str_cat(h_s("steps:"), raw_str), &value);
+}
+fn h_hand_cases_0() -> void {
+    h_hand_steps("3");
+    h_hand_steps("3.0");
+    h_hand_steps("3.5");
+    h_hand_steps("0");
+    h_hand_steps("-2");
+    h_hand_steps("1e2");
+    h_hand_steps("+3");
+    h_hand_steps(" 3");
+}
+fn h_hand_cases_1() -> void {
+    h_hand_steps("3_0");
+    h_hand_steps("0x10");
+    h_hand_steps("0x1.8p1");
+    h_hand_steps("inf");
+    h_hand_steps("-infinity");
+    h_hand_steps("nan");
+    h_hand_steps("9007199254740991");
+    h_hand_steps("9007199254740992");
+}
+fn h_hand_cases_2() -> void {
+    h_hand_steps("2.5e1");
+    h_hand_steps(".5");
+    h_hand_steps("5.");
+    h_hand_steps("1e999");
+    h_hand_steps("0x0p999");
+    h_hand_steps("nan(x)");
+    h_hand_steps("infinity");
+    h_hand_steps("1__2");
+}
+fn h_hand_cases_3() -> void {
+    h_hand_steps("_7");
+    h_hand_steps("7_");
+    h_hand_steps("0b101");
+    h_hand_steps("");
+    h_hand_steps("1e-999");
+    h_hand_steps("0x1p-2");
+    h_hand_steps("  +4.0");
+    h_hand_steps("4 ");
+}
+fn h_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: h_s(key), value: value };
+}
+
+fn h_push_str(fields: &Vec<JsonTField>, key: string, value: string) -> void {
+    fields.push(h_field(key, JsonT::JString(h_s(value))));
+}
+
+fn h_push_num(fields: &Vec<JsonTField>, key: string, value: string) -> void {
+    fields.push(h_field(key, JsonT::JNumber(h_s(value))));
+}
+
+fn h_push_bool(fields: &Vec<JsonTField>, key: string, value: bool) -> void {
+    fields.push(h_field(key, JsonT::JBool(value)));
+}
+
+fn h_push_obj(fields: &Vec<JsonTField>, key: string,
+              inner: Vec<JsonTField>) -> void {
+    fields.push(h_field(key, JsonT::JObject(inner)));
+}
+
+fn h_one_str(key: string, value: string) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_str(&fields, key, value);
+    return fields;
+}
+
+fn h_hand_dup_agents() -> Vec<JsonTField> {
+    let agents: Vec<JsonTField> = Vec::new();
+    h_push_obj(&agents, "x", h_one_str("system", "s1"));
+    h_push_obj(&agents, "x", h_one_str("system", "s2"));
+    return agents;
+}
+
+fn h_hand_dup() -> void {
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_str(&root, "shell", "first");
+    h_push_str(&root, "shell", "second");
+    h_push_num(&root, "watcher", "1");
+    h_push_num(&root, "watcher", "2");
+    h_push_obj(&root, "agents", h_hand_dup_agents());
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup"), &value);
+}
+
+fn h_hand_dup_model_fields() -> Vec<JsonTField> {
+    let model: Vec<JsonTField> = Vec::new();
+    h_push_str(&model, "providerID", "p1");
+    h_push_str(&model, "providerID", "p2");
+    h_push_str(&model, "model", "m");
+    return model;
+}
+
+fn h_hand_dup_model() -> void {
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "model", h_hand_dup_model_fields());
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-model"), &value);
+}
+
+fn h_hand_dup_enterprise_fields() -> Vec<JsonTField> {
+    let ent: Vec<JsonTField> = Vec::new();
+    h_push_str(&ent, "url", "https://a");
+    h_push_str(&ent, "url", "https://b");
+    return ent;
+}
+
+fn h_hand_dup_enterprise() -> void {
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "enterprise", h_hand_dup_enterprise_fields());
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-enterprise"), &value);
+}
+
+fn h_steps_str() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_str(&fields, "steps", "3");
+    return fields;
+}
+
+fn h_steps_bool() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_bool(&fields, "steps", true);
+    return fields;
+}
+
+fn h_steps_null() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_field("steps", JsonT::JNull));
+    return fields;
+}
+
+fn h_hand_steps_types_agents() -> Vec<JsonTField> {
+    let agents: Vec<JsonTField> = Vec::new();
+    h_push_obj(&agents, "a", h_steps_str());
+    h_push_obj(&agents, "b", h_steps_bool());
+    h_push_obj(&agents, "c", h_steps_null());
+    return agents;
+}
+
+fn h_hand_steps_types() -> void {
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "agents", h_hand_steps_types_agents());
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-steps-types"), &value);
+}
+
+
+fn h_dup_num_fields(key: string) -> Vec<JsonTField> {
+    let k: Str = h_s(key);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: k, value: JsonT::JNumber(h_s("1")) });
+    fields.push(JsonTField { key: k, value: JsonT::JNumber(h_s("2")) });
+    return fields;
+}
+
+fn h_hand_dup_commands() -> void {
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "commands", h_dup_num_fields("a"));
+    let policies: Vec<JsonT> = Vec::new();
+    policies.push(JsonT::JObject(h_dup_num_fields("x")));
+    root.push(h_field("policies", JsonT::JArray(policies)));
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-commands"), &value);
+}
+
+fn h_dup_provider_fields() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_obj(&fields, "settings", h_dup_num_fields("k"));
+    h_push_str(&fields, "name", "first");
+    h_push_str(&fields, "name", "second");
+    return fields;
+}
+
+fn h_hand_dup_provider() -> void {
+    let providers: Vec<JsonTField> = Vec::new();
+    h_push_obj(&providers, "p", h_dup_provider_fields());
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "providers", providers);
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-provider"), &value);
+}
+
+fn h_dup_perm_fields() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_str(&fields, "action", "a");
+    h_push_str(&fields, "resource", "r");
+    h_push_str(&fields, "effect", "allow");
+    h_push_str(&fields, "effect", "deny");
+    return fields;
+}
+
+fn h_hand_dup_perm() -> void {
+    let perms: Vec<JsonT> = Vec::new();
+    perms.push(JsonT::JObject(h_dup_perm_fields()));
+    let root: Vec<JsonTField> = Vec::new();
+    root.push(h_field("permissions", JsonT::JArray(perms)));
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-perm"), &value);
+}
+
+fn h_dup_agent_fields() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_push_str(&fields, "system", "s1");
+    h_push_str(&fields, "system", "s2");
+    h_push_obj(&fields, "request", h_dup_num_fields("h"));
+    return fields;
+}
+
+fn h_hand_dup_agent() -> void {
+    let agents: Vec<JsonTField> = Vec::new();
+    h_push_obj(&agents, "a", h_dup_agent_fields());
+    let root: Vec<JsonTField> = Vec::new();
+    h_push_obj(&root, "agents", agents);
+    let value: JsonT = JsonT::JObject(root);
+    h_decode_value(h_s("hand-dup-agent"), &value);
+}
+
+
+fn h_head() -> void {
+    let empty: CfgInfo = cfg_empty();
+    let ej: JsonT = cfg_info_to_json(&empty);
+    str_println(str_cat(h_s("empty info="), jsonm_to_string(&ej)));
+    let fields: Vec<Str> = cfg_extra_fields();
+    let joined: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { joined = str_cat(joined, h_s(",")); };
+        joined = str_cat(joined, fields[i]);
+        i = i + 1;
+    }
+    str_println(str_cat(h_s("extra_fields="), joined));
+    let sel: ModelRef = ModelRef {
+        provider_id: h_s("p"), model_id: h_s("m"), variant: Some(h_s("v")),
+    };
+    let sj: JsonT = cfg_selection_to_json(&sel);
+    str_println(str_cat(h_s("selection="), jsonm_to_string(&sj)));
+    let sel2: ModelRef = ModelRef {
+        provider_id: h_s("p"), model_id: h_s("m"), variant: None,
+    };
+    let sj2: JsonT = cfg_selection_to_json(&sel2);
+    str_println(str_cat(h_s("selection-novariant="), jsonm_to_string(&sj2)));
+    let r1: CfgPermRule = CfgPermRule {
+        action: h_s("a"), resource: h_s("r"), effect: CfgPermEffect::Allow,
+    };
+    let pj1: JsonT = cfg_permission_rule_to_json(&r1);
+    str_println(str_cat(h_s("perm allow="), jsonm_to_string(&pj1)));
+    let r2: CfgPermRule = CfgPermRule {
+        action: h_s("a"), resource: h_s("r"), effect: CfgPermEffect::Deny,
+    };
+    let pj2: JsonT = cfg_permission_rule_to_json(&r2);
+    str_println(str_cat(h_s("perm deny="), jsonm_to_string(&pj2)));
+    let r3: CfgPermRule = CfgPermRule {
+        action: h_s("a"), resource: h_s("r"), effect: CfgPermEffect::Ask,
+    };
+    let pj3: JsonT = cfg_permission_rule_to_json(&r3);
+    str_println(str_cat(h_s("perm ask="), jsonm_to_string(&pj3)));
+}
+
+fn h_tail() -> void {
+    let a: Str = cfg_substitute_env(h_s("{env:CFG_DIFF_A}"));
+    str_println(str_cat(h_s("S default-a ="), h_esc(a)));
+    let missing: Str = cfg_substitute_env(h_s("{env:CFG_DIFF_MISSING_XYZ}"));
+    str_println(str_cat(h_s("S default-missing ="), h_esc(missing)));
+    let r: CfgParseResult = cfg_parse_text(h_s("{\"shell\":\"{env:CFG_DIFF_A}\"}"));
+    if r.ok {
+        h_show_info(h_s("default-parse"), &r.info);
+    } else {
+        str_println(str_cat(h_s("P default-parse err="), r.error.message));
+    };
+}
+
+fn main() {
+    h_head();
+    h_decode_cases_0();
+    h_decode_cases_1();
+    h_decode_cases_2();
+    h_decode_cases_3();
+    h_decode_cases_4();
+    h_decode_cases_5();
+    h_decode_cases_6();
+    h_decode_cases_7();
+    h_decode_cases_8();
+    h_decode_cases_9();
+    h_decode_cases_10();
+    h_decode_cases_11();
+    h_parse_cases_0();
+    h_parse_cases_1();
+    h_parse_cases_2();
+    h_parse_cases_3();
+    h_parse_cases_4();
+    h_parse_cases_5();
+    h_parse_special();
+    h_subst_cases_0();
+    h_subst_cases_1();
+    h_subst_cases_2();
+    h_subst_cases_3();
+    h_merge_cases_0();
+    h_merge_cases_1();
+    h_merge_cases_2();
+    h_merge_cases_3();
+    h_merge_cases_4();
+    h_merge_cases_5();
+    h_merge_cases_6();
+    h_merge_cases_7();
+    h_merge_cases_8();
+    h_merge_cases_9();
+    h_hand_cases_0();
+    h_hand_cases_1();
+    h_hand_cases_2();
+    h_hand_cases_3();
+    h_hand_dup();
+    h_hand_dup_model();
+    h_hand_dup_enterprise();
+    h_hand_steps_types();
+    h_hand_dup_commands();
+    h_hand_dup_provider();
+    h_hand_dup_perm();
+    h_hand_dup_agent();
+    h_tail();
+}
