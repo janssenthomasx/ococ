@@ -205,4 +205,5 @@ members = [
     "ai_media_jobs",
     "tui_feature",
     "tool_read",
+    "tui_live",
 ]

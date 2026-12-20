@@ -1,0 +1,2427 @@
+// Differential harness for the tui_live SLA port.  Drives the
+// port through the same scripted cases the OCaml oracle driver
+// (oracle_tui_live.ml) drives lib/tui_live.ml, printing
+// normalized descriptor lines that must match byte for byte.
+@import "../src/tui_live.sla"
+
+// ---------- printers ----------
+
+fn h_p(s: Str) { str_println(s); }
+fn h_s(s: string) -> Str { return tl_s(s); }
+fn h_i(n: i64) -> Str { return tl_i64_s(n); }
+fn h_b(b: bool) -> Str { if b { return tl_s("1"); }; return tl_s("0"); }
+fn h_q(s: Str) -> Str { return tl_quote(s); }
+fn h_opt_i(v: &Option<i64>) -> Str { return tl_opt_i64_s(v); }
+fn h_opt_i_v(v: Option<i64>) -> Str { return h_opt_i(&v); }
+fn h_opt_q(v: &Option<Str>) -> Str {
+    return match v { Some(s) => { tl_quote(s) }, None => { tl_s("-") } };
+}
+fn h_opt_s(v: &Option<Str>) -> Str { return tl_opt_str_s(v); }
+fn h_bits_opt(v: &Option<u64>) -> Str {
+    return match v { Some(b) => { tl_bits_s(b) }, None => { tl_s("-") } };
+}
+fn h_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn h_lines(tag: Str, lines: Vec<Str>) {
+    h_p(h_cat(tag, h_cat(h_s(" n="), h_i(len(lines)))));
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_p(h_cat(h_s("  "), h_q(lines[i])));
+        i = i + 1;
+    }
+}
+fn h_csv_q(items: Vec<Str>) -> Str {
+    let out: Str = tl_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, tl_s(";")); };
+        out = str_cat(out, tl_quote(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tl_s("]"));
+}
+fn h_csv_s(items: Vec<Str>) -> Str {
+    let out: Str = tl_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, tl_s(",")); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- descriptor printers ----------
+
+fn h_state_desc(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64) -> Str {
+    let st: TlStateInner = wb.states[si];
+    let tui: TlTui = st.app.tui;
+    let out: Str = h_cat(h_s("ST ph="), h_i(st.phase));
+    out = h_cat(out, h_cat(h_s(" fr="), h_i(st.frame)));
+    out = h_cat(out, h_cat(h_s(" st="), h_bits_opt(&st.started_bits)));
+    out = h_cat(out, h_cat(h_s(" ar="), h_bits_opt(&st.armed_bits)));
+    let perm: i64 = 0;
+    match st.permission { Some(_) => { perm = 1; }, None => { } }
+    out = h_cat(out, h_cat(h_s(" perm="), h_i(perm)));
+    out = h_cat(out, h_cat(h_s(" le="), h_opt_q(&st.last_error)));
+    let tses: Str = tl_s("-");
+    if st.turn_session_idx >= 0 { tses = wa.sessions[st.turn_session_idx].id; };
+    out = h_cat(out, h_cat(h_s(" tses="), tses));
+    out = h_cat(out, h_cat(h_s(" tag="), st.turn_agent));
+    out = h_cat(out, h_cat(h_s(" tmod="), tl_model_desc(st.turn_model)));
+    out = h_cat(out, h_cat(h_s(" aw="), h_i(st.app.width)));
+    out = h_cat(out, h_cat(h_s(" ah="), h_i(st.app.height)));
+    out = h_cat(out, h_cat(h_s(" inp="), h_q(tui.input)));
+    out = h_cat(out, h_cat(h_s(" mode="), h_i(tui.mode)));
+    out = h_cat(out, h_cat(h_s(" ses="), wa.sessions[tui.session_idx].id));
+    let dlg: Str = tl_s("-");
+    match st.app.dialog { Some(d) => { dlg = d.id; }, None => { } }
+    out = h_cat(out, h_cat(h_s(" dlg="), dlg));
+    out = h_cat(out, h_cat(h_s(" lead="), h_i(st.app.leader)));
+    out = h_cat(out, h_cat(h_s(" past="), h_b(st.app.pasting)));
+    let mou: Str = tl_s("-");
+    if st.app.mouse_has { mou = h_cat(h_i(st.app.mouse_x), h_cat(h_s(","), h_i(st.app.mouse_y))); };
+    out = h_cat(out, h_cat(h_s(" mou="), mou));
+    out = h_cat(out, h_cat(h_s(" ag="), tui.agent));
+    out = h_cat(out, h_cat(h_s(" mdl="), tui.model));
+    out = h_cat(out, h_cat(h_s(" prov="), tui.provider));
+    out = h_cat(out, h_cat(h_s(" mlab="), h_q(tui.model_label)));
+    out = h_cat(out, h_cat(h_s(" plab="), h_q(tui.provider_label)));
+    out = h_cat(out, h_cat(h_s(" var="), h_opt_q(&tui.variant)));
+    out = h_cat(out, h_cat(h_s(" dir="), h_q(tui.directory)));
+    out = h_cat(out, h_cat(h_s(" thm="), wd.themes[tui.theme_idx].name));
+    out = h_cat(out, h_cat(h_s(" col="), h_b(tui.color_enabled)));
+    out = h_cat(out, h_cat(h_s(" thk="), h_b(tui.thinking_show)));
+    out = h_cat(out, h_cat(h_s(" grp="), h_b(tui.session_grouping_auto)));
+    out = h_cat(out, h_cat(h_s(" vrb="), h_q(tui.session_verbosity)));
+    out = h_cat(out, h_cat(h_s(" mds="), h_b(tui.session_markdown_source)));
+    out = h_cat(out, h_cat(h_s(" tps="), h_b(tui.tps_show)));
+    out = h_cat(out, h_cat(h_s(" aco="), h_opt_q(&tui.agent_color_override)));
+    out = h_cat(out, h_cat(h_s(" aidx="), h_i(tui.agent_index)));
+    out = h_cat(out, h_cat(h_s(" auto="), h_b(tui.auto)));
+    out = h_cat(out, h_cat(h_s(" cl="), h_opt_i(&tui.context_limit)));
+    out = h_cat(out, h_cat(h_s(" phi="), h_i(tui.placeholder_index)));
+    out = h_cat(out, h_cat(h_s(" erg="), h_csv_s(st.expanded_reasoning_groups)));
+    return out;
+}
+fn h_sess_print(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, idx: i64) {
+    let s: TlSession = wa.sessions[idx];
+    let hist: Vec<TlMessage> = tl_session_history(&wa.sessions, idx);
+    let out: Str = h_cat(tag, h_cat(h_s(" SES id="), s.id));
+    out = h_cat(out, h_cat(h_s(" par="), h_opt_s(&s.parent_id)));
+    out = h_cat(out, h_cat(h_s(" proj="), s.project_id));
+    out = h_cat(out, h_cat(h_s(" dir="), h_q(s.location_dir)));
+    out = h_cat(out, h_cat(h_s(" ws="), h_opt_q(&s.location_ws)));
+    out = h_cat(out, h_cat(h_s(" tc="), h_i(s.time_created)));
+    out = h_cat(out, h_cat(h_s(" tu="), h_i(s.time_updated)));
+    out = h_cat(out, h_cat(h_s(" n="), h_i(len(hist))));
+    h_p(out);
+    let i: i64 = 0;
+    while i < len(hist) {
+        let descs: Vec<Str> = tl_message_desc_lines(wa, wb, wc, wd, we, wf, hist[i]);
+        let j: i64 = 0;
+        while j < len(descs) {
+            h_p(h_cat(h_s("  "), descs[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+fn h_action_desc(a: TlAction) -> Str {
+    match a {
+        TlAction::Continue => { return tl_s("CONT"); },
+        TlAction::Exit => { return tl_s("EXIT"); },
+        TlAction::Submit(s) => { return h_cat(h_s("SUB "), h_q(s)); },
+        TlAction::Command(s) => { return h_cat(h_s("CMD "), h_q(s)); },
+        TlAction::Interrupt => { return tl_s("INTR"); },
+        TlAction::PermissionReply(r) => {
+            let out: Str = h_cat(h_s("REPLY ses="), r.session_id);
+            out = h_cat(out, h_cat(h_s(" req="), r.request_id));
+            out = h_cat(out, h_cat(h_s(" dec="), tl_decision_s(r.decision)));
+            out = h_cat(out, h_cat(h_s(" msg="), h_opt_q(&r.message)));
+            return out;
+        }
+    }
+    return tl_s("?");
+}
+fn h_perm_desc(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64) -> Str {
+    match wb.states[si].permission {
+        None => { return tl_s("PERM none"); },
+        Some(p) => {
+            let f: TlPermFooter = p.footer;
+            let out: Str = h_cat(h_s("PERM stg="), h_i(f.stage));
+            out = h_cat(out, h_cat(h_s(" sel="), h_i(f.selected)));
+            out = h_cat(out, h_cat(h_s(" msg="), h_q(f.message)));
+            out = h_cat(out, h_cat(h_s(" exp="), h_b(p.expanded)));
+            out = h_cat(out, h_cat(h_s(" ca="), h_b(f.can_always)));
+            out = h_cat(out, h_cat(h_s(" sub="), h_b(f.submitting)));
+            out = h_cat(out, h_cat(h_s(" rid="), f.request_id));
+            out = h_cat(out, h_cat(h_s(" sid="), f.session_id));
+            out = h_cat(out, h_cat(h_s(" act="), p.request.action));
+            return out;
+        }
+    }
+    return tl_s("PERM none");
+}
+fn h_pres_desc(p: TlPresentation) -> Str {
+    let out: Str = h_cat(h_s("PRES icon="), h_q(p.icon));
+    out = h_cat(out, h_cat(h_s(" title="), h_q(p.title)));
+    out = h_cat(out, h_cat(h_s(" lines="), h_csv_q(p.lines)));
+    return out;
+}
+fn h_opt_str_print(tag: Str, v: Option<Str>) {
+    h_p(h_cat(tag, h_cat(h_s(" "), h_opt_q(&v))));
+}
+fn h_cursor_desc(c: TlCursor) -> Str {
+    if !c.has { return tl_s("CUR none"); };
+    return h_cat(h_s("CUR "), h_cat(h_i(c.x), h_cat(h_s(","), h_i(c.y))));
+}
+fn h_color_desc(c: TtColor) -> Str {
+    let out: Str = h_cat(h_s("rgb("), h_i(c.r));
+    out = h_cat(out, h_cat(h_s(","), h_i(c.g)));
+    out = h_cat(out, h_cat(h_s(","), h_i(c.b)));
+    out = h_cat(out, h_cat(h_s(","), h_i(c.a)));
+    return h_cat(out, h_s(")"));
+}
+
+// ---------- builders ----------
+
+fn h_host() -> TlHost { return tl_host_new(1000, 100.0); }
+fn h_set_now(host: &TlHost, now_ms: i64, now_f: f64) {
+    host.now_ms = now_ms;
+    host.now_f_bits = f64_to_bits(now_f);
+}
+fn h_worlds(wd: &TlWorldD) {
+    tl_world_push_theme(wd, 0);
+    tl_world_push_theme(wd, 1);
+}
+fn h_session(wa: &TlWorldA, host: &TlHost, id: Str, parent: Option<Str>) -> i64 {
+    let idx: i64 = len(wa.sessions);
+    wa.sessions.push(tl_session_create(host, id, parent, tl_s("proj"), tl_s("/work"), None));
+    return idx;
+}
+fn h_session_ws(wa: &TlWorldA, host: &TlHost, id: Str, parent: Option<Str>, ws: Str) -> i64 {
+    let idx: i64 = len(wa.sessions);
+    wa.sessions.push(tl_session_create(host, id, parent, tl_s("proj2"), tl_s("/else"), Some(ws)));
+    return idx;
+}
+fn h_state(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, session_idx: i64, opts: &TlTuiOpts) -> i64 {
+    let tui: TlTui = tl_tui_create(host, opts, session_idx);
+    return tl_create(wa, wb, wc, wd, we, wf, 80, 24, tui);
+}
+fn h_opts() -> TlTuiOpts {
+    let o: TlTuiOpts = tl_tui_opts_default();
+    o.model = tl_s("m1");
+    o.provider = tl_s("p1");
+    o.directory = tl_s("/work");
+    return o;
+}
+fn h_begin(host: &TlHost, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64, now_ms: i64, now_f: f64) {
+    h_set_now(host, now_ms, now_f);
+    tl_begin_turn(wa, wb, wc, wd, we, wf, si, now_f, tl_s("prompt"));
+}
+fn h_feed(host: &TlHost, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64, now_ms: i64, payload: Json) {
+    host.now_ms = now_ms;
+    if wb.states[si].has_turn {
+        match tn_decode(&wf.turns[wb.states[si].turn_idx], &payload) {
+            Some(ev) => { tl_on_turn_event(host, wa, wb, wc, wd, we, wf, si, ev); },
+            None => { h_p(tl_s("DECODE-NONE")); }
+        }
+    } else {
+        let scratch: TnState = tn_empty();
+        match tn_decode(&scratch, &payload) {
+            Some(ev) => { tl_on_turn_event(host, wa, wb, wc, wd, we, wf, si, ev); },
+            None => { h_p(tl_s("DECODE-NONE")); }
+        }
+    };
+}
+fn h_live_print(tag: Str, host: &TlHost, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64) {
+    match tl_live_message(host, wa, wb, wc, wd, we, wf, si) {
+        None => { h_p(h_cat(tag, h_s(" LIVE none"))); },
+        Some(m) => {
+            h_p(h_cat(tag, h_s(" LIVE")));
+            let descs: Vec<Str> = tl_message_desc_lines(wa, wb, wc, wd, we, wf, m);
+            let i: i64 = 0;
+            while i < len(descs) {
+                h_p(h_cat(h_s("  "), descs[i]));
+                i = i + 1;
+            }
+        }
+    }
+}
+
+// ---------- json / event payload builders ----------
+
+fn jf(key: Str, value: Json) -> JsonField { return JsonField { key: key, value: value }; }
+fn jstr(s: Str) -> Json { return Json::Text(s); }
+fn jint(n: i64) -> Json { return Json::Int(n); }
+fn jbool(b: bool) -> Json { return Json::Bool(b); }
+fn jfloat(f: f64) -> Json { return Json::Float(f64_to_bits(f)); }
+fn jobj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+fn jarr(items: Vec<Json>) -> Json { return Json::Arr(items); }
+fn jfields0() -> Vec<JsonField> { return Vec::new(); }
+fn jfields1(k1: Str, v1: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jf(k1, v1));
+    return f;
+}
+fn jfields2(k1: Str, v1: Json, k2: Str, v2: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jf(k1, v1));
+    f.push(jf(k2, v2));
+    return f;
+}
+fn jfields3(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jf(k1, v1));
+    f.push(jf(k2, v2));
+    f.push(jf(k3, v3));
+    return f;
+}
+fn jfields4(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jf(k1, v1));
+    f.push(jf(k2, v2));
+    f.push(jf(k3, v3));
+    f.push(jf(k4, v4));
+    return f;
+}
+fn jfields5(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = jfields4(k1, v1, k2, v2, k3, v3, k4, v4);
+    f.push(jf(k5, v5));
+    return f;
+}
+fn jfields6(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json, k6: Str, v6: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = jfields5(k1, v1, k2, v2, k3, v3, k4, v4, k5, v5);
+    f.push(jf(k6, v6));
+    return f;
+}
+fn jfields7(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json, k6: Str, v6: Json, k7: Str, v7: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = jfields6(k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6);
+    f.push(jf(k7, v7));
+    return f;
+}
+fn ev_step_start(index: i64) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("step-start")), tl_s("index"), jint(index)));
+}
+fn ev_text_start(id: Str) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("text-start")), tl_s("id"), jstr(id)));
+}
+fn ev_text_delta(id: Str, text: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("text-delta")), tl_s("id"), jstr(id), tl_s("text"), jstr(text)));
+}
+fn ev_text_delta_nat(id: Str, text: Str, nat: Vec<JsonField>) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("text-delta")), tl_s("id"), jstr(id), tl_s("text"), jstr(text), tl_s("native"), jobj(nat)));
+}
+fn ev_text_end(id: Str) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("text-end")), tl_s("id"), jstr(id)));
+}
+fn ev_text_end_t(id: Str, text: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("text-end")), tl_s("id"), jstr(id), tl_s("text"), jstr(text)));
+}
+fn ev_rsn_start(id: Str) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("reasoning-start")), tl_s("id"), jstr(id)));
+}
+fn ev_rsn_delta(id: Str, text: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("reasoning-delta")), tl_s("id"), jstr(id), tl_s("text"), jstr(text)));
+}
+fn ev_rsn_end(id: Str) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("reasoning-end")), tl_s("id"), jstr(id)));
+}
+fn ev_rsn_end_t(id: Str, text: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("reasoning-end")), tl_s("id"), jstr(id), tl_s("text"), jstr(text)));
+}
+fn ev_tis(id: Str, name: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("tool-input-start")), tl_s("id"), jstr(id), tl_s("name"), jstr(name)));
+}
+fn ev_tis_pe(id: Str, name: Str, pe: bool) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("tool-input-start")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("providerExecuted"), jbool(pe)));
+}
+fn ev_tid(id: Str, name: Str, text: Str) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("tool-input-delta")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("text"), jstr(text)));
+}
+fn ev_tie(id: Str, name: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("tool-input-end")), tl_s("id"), jstr(id), tl_s("name"), jstr(name)));
+}
+fn ev_tie_err(id: Str, name: Str, raw: Str) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("tool-input-error")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("raw"), jstr(raw)));
+}
+fn ev_tool_call(id: Str, name: Str, input: Json) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("tool-call")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("input"), input));
+}
+fn ev_tool_result(id: Str, name: Str, result: Json) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("tool-result")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("result"), result));
+}
+fn ev_tool_result_meta(id: Str, name: Str, result: Json, meta: Vec<JsonField>) -> Json {
+    return jobj(jfields5(tl_s("type"), jstr(tl_s("tool-result")), tl_s("id"), jstr(id), tl_s("name"), jstr(name), tl_s("result"), result, tl_s("metadata"), jobj(meta)));
+}
+fn ev_tool_progress(id: Str, meta: Vec<JsonField>) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("tool-progress")), tl_s("id"), jstr(id), tl_s("metadata"), jobj(meta)));
+}
+fn j_usage_full() -> Json {
+    let cost: Json = jobj(jfields2(tl_s("usd"), jfloat(0.25), tl_s("source"), jstr(tl_s("provider"))));
+    return jobj(jfields7(
+        tl_s("contextTokens"), jint(1000),
+        tl_s("inputTokens"), jint(120),
+        tl_s("outputTokens"), jint(30),
+        tl_s("nonCachedInputTokens"), jint(100),
+        tl_s("cacheReadInputTokens"), jint(20),
+        tl_s("cacheWriteInputTokens"), jint(5),
+        tl_s("reasoningTokens"), jint(7)));
+}
+fn j_usage_cost() -> Json {
+    let cost: Json = jobj(jfields2(tl_s("usd"), jfloat(0.25), tl_s("source"), jstr(tl_s("provider"))));
+    let f: Vec<JsonField> = jfields7(
+        tl_s("contextTokens"), jint(1000),
+        tl_s("inputTokens"), jint(120),
+        tl_s("outputTokens"), jint(30),
+        tl_s("nonCachedInputTokens"), jint(100),
+        tl_s("cacheReadInputTokens"), jint(20),
+        tl_s("cacheWriteInputTokens"), jint(5),
+        tl_s("reasoningTokens"), jint(7));
+    f.push(jf(tl_s("totalTokens"), jint(150)));
+    f.push(jf(tl_s("cost"), cost));
+    return jobj(f);
+}
+fn ev_finish(reason: Str) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("finish")), tl_s("reason"), jstr(reason)));
+}
+fn ev_finish_u(reason: Str, usage: Json) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("finish")), tl_s("reason"), jstr(reason), tl_s("usage"), usage));
+}
+fn ev_finish_full(reason: Str, detail: Str, raw: Str, usage: Json) -> Json {
+    return jobj(jfields5(tl_s("type"), jstr(tl_s("finish")), tl_s("reason"), jstr(reason), tl_s("detail"), jstr(detail), tl_s("raw"), jstr(raw), tl_s("usage"), usage));
+}
+fn ev_finish_detail(reason: Str, detail: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("finish")), tl_s("reason"), jstr(reason), tl_s("detail"), jstr(detail)));
+}
+fn ev_step_finish(index: i64, reason: Str, usage: Json) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("step-finish")), tl_s("index"), jint(index), tl_s("reason"), jstr(reason), tl_s("usage"), usage));
+}
+fn ev_compaction_enc(provider: Str, id: Str, enc: Str) -> Json {
+    return jobj(jfields4(tl_s("type"), jstr(tl_s("compaction")), tl_s("provider"), jstr(provider), tl_s("id"), jstr(id), tl_s("encrypted"), jstr(enc)));
+}
+fn ev_compaction_sum(provider: Str, text: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("compaction")), tl_s("provider"), jstr(provider), tl_s("text"), jstr(text)));
+}
+fn ev_compaction_null(provider: Str) -> Json {
+    return jobj(jfields3(tl_s("type"), jstr(tl_s("compaction")), tl_s("provider"), jstr(provider), tl_s("text"), Json::Null));
+}
+fn ev_raw(data: Json) -> Json {
+    return jobj(jfields2(tl_s("type"), jstr(tl_s("raw")), tl_s("data"), data));
+}
+fn ev_unknown() -> Json {
+    return jobj(jfields1(tl_s("type"), jstr(tl_s("future-thing"))));
+}
+
+// ---------- content builders (direct message construction) ----------
+
+fn h_store_fields(we: &TlWorldE, fields: Vec<JsonField>) -> i64 {
+    let idx: i64 = len(we.turn_store.fields);
+    we.turn_store.fields.push(fields);
+    return idx;
+}
+fn h_store_json(we: &TlWorldE, j: Json) -> i64 {
+    let idx: i64 = len(we.turn_store.jsons);
+    we.turn_store.jsons.push(j);
+    return idx;
+}
+fn c_text(text: Str) -> TnContent {
+    return TnContent::Text(TnTextPart { text: text, native: 0 - 1 });
+}
+fn c_text_nat(we: &TlWorldE, text: Str, nat: Vec<JsonField>) -> TnContent {
+    return TnContent::Text(TnTextPart { text: text, native: h_store_fields(we, nat) });
+}
+fn c_rsn(text: Str, tc: Option<i64>, tcomp: Option<i64>) -> TnContent {
+    return TnContent::Reasoning(TnReasoningPart { text: text, native: 0 - 1, time_created: tc, time_completed: tcomp });
+}
+fn c_cmp(provider: Str, id: Option<Str>, enc: Option<Str>, text: Option<Str>) -> TnContent {
+    return TnContent::CompactionPart(TnCompactionPart { provider: provider, id: id, encrypted: enc, text: text });
+}
+fn tc_text(s: Str) -> TnToolContent { return TnToolContent::ToolText(s); }
+fn tc_file(uri: Str, mime: Str, name: Option<Str>) -> TnToolContent {
+    return TnToolContent::ToolFile(TnToolFile { uri: uri, mime: mime, name: name });
+}
+fn c_tool_stream(id: Str, name: Str, input: Str, tc: i64) -> TnContent {
+    return TnContent::Tool(TnToolPart {
+        id: id, name: name, executed: None, native: 0 - 1,
+        state: TnToolState::Streaming(input),
+        time_created: tc, time_ran: None, time_completed: None,
+    });
+}
+fn c_tool_run(we: &TlWorldE, id: Str, name: Str, input: Vec<JsonField>, meta: Vec<JsonField>, tc: i64, tran: i64) -> TnContent {
+    return TnContent::Tool(TnToolPart {
+        id: id, name: name, executed: Some(true), native: 0 - 1,
+        state: TnToolState::Running(TnRunning { input: h_store_fields(we, input), metadata: h_store_fields(we, meta), data: 0 - 1 }),
+        time_created: tc, time_ran: Some(tran), time_completed: None,
+    });
+}
+fn c_tool_done(we: &TlWorldE, id: Str, name: Str, input: Vec<JsonField>, contents: Vec<TnToolContent>, meta: Option<Vec<JsonField>>, tc: i64, tran: i64, tcomp: i64) -> TnContent {
+    let meta_idx: i64 = 0 - 1;
+    match meta { Some(f) => { meta_idx = h_store_fields(we, f); }, None => { } }
+    return TnContent::Tool(TnToolPart {
+        id: id, name: name, executed: Some(false), native: 0 - 1,
+        state: TnToolState::Completed(TnCompleted { input: h_store_fields(we, input), content: contents, metadata: meta_idx }),
+        time_created: tc, time_ran: Some(tran), time_completed: Some(tcomp),
+    });
+}
+fn c_tool_err(we: &TlWorldE, id: Str, name: Str, input: Vec<JsonField>, err: TnError, contents: Option<Vec<TnToolContent>>, meta: Option<Vec<JsonField>>, tc: i64, tcomp: i64) -> TnContent {
+    let meta_idx: i64 = 0 - 1;
+    match meta { Some(f) => { meta_idx = h_store_fields(we, f); }, None => { } }
+    return TnContent::Tool(TnToolPart {
+        id: id, name: name, executed: None, native: 0 - 1,
+        state: TnToolState::Error(TnToolErrorState { input: h_store_fields(we, input), error: err, content: contents, metadata: meta_idx }),
+        time_created: tc, time_ran: None, time_completed: Some(tcomp),
+    });
+}
+fn h_asst(host: &TlHost, agent: Str, model: TlModelRef, content: Vec<TnContent>, tc: i64) -> TlMessage {
+    let opts: TlAssistantOpts = tl_assistant_opts_empty();
+    opts.time_created = Some(tc);
+    return tl_assistant(host, opts, agent, model, content);
+}
+fn h_model() -> TlModelRef { return tl_model_ref_make(tl_s("m1"), tl_s("p1"), None); }
+
+// ---------- permission builders ----------
+
+fn sp(key: Str, value: Str) -> TlStrPair { return TlStrPair { key: key, value: value }; }
+fn h_req(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, id: Str, action: Str) -> TlPermRequest {
+    return tl_perm_request(wa, wb, wc, wd, we, wf, id, tl_s("ses1"), action, Vec::new(), None, Vec::new(), None, None, None);
+}
+fn h_req_full(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, id: Str, action: Str, resources: Vec<Str>, save: Option<Vec<Str>>, metadata: Vec<TlStrPair>, metadata_json: Option<Vec<JsonField>>, tool_input: Option<Json>, files: Option<Json>) -> TlPermRequest {
+    return tl_perm_request(wa, wb, wc, wd, we, wf, id, tl_s("ses1"), action, resources, save, metadata, metadata_json, tool_input, files);
+}
+fn h_strs0() -> Vec<Str> { return Vec::new(); }
+fn h_strs1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn h_strs2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn h_strs3(a: Str, b: Str, c: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn h_pairs0() -> Vec<TlStrPair> { return Vec::new(); }
+fn h_pairs1(k1: Str, v1: Str) -> Vec<TlStrPair> { let v: Vec<TlStrPair> = Vec::new(); v.push(sp(k1, v1)); return v; }
+fn h_pairs2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<TlStrPair> { let v: Vec<TlStrPair> = Vec::new(); v.push(sp(k1, v1)); v.push(sp(k2, v2)); return v; }
+fn h_pairs3(k1: Str, v1: Str, k2: Str, v2: Str, k3: Str, v3: Str) -> Vec<TlStrPair> { let v: Vec<TlStrPair> = Vec::new(); v.push(sp(k1, v1)); v.push(sp(k2, v2)); v.push(sp(k3, v3)); return v; }
+fn h_perm_state(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, session_idx: i64, req: TlPermRequest) -> i64 {
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(wa, wb, wc, wd, we, wf, host, session_idx, &opts);
+    tl_request_permission(wa, wb, wc, wd, we, wf, si, req);
+    return si;
+}
+fn h_set_perm(wb: &TlWorldB, si: i64, stage: i64, selected: i64, message: Str, expanded: bool) {
+    match wb.states[si].permission {
+        Some(p) => {
+            let f: TlPermFooter = p.footer;
+            f.stage = stage;
+            f.selected = selected;
+            f.message = message;
+            wb.states[si].permission = Some(TlPermission { request: p.request, footer: f, expanded: expanded });
+        },
+        None => { }
+    }
+}
+
+// ---------- key event builders ----------
+
+fn m0() -> Vec<i64> { return tl_mods0(); }
+fn m_shift() -> Vec<i64> { return tl_mods1(0); }
+fn m_ctrl() -> Vec<i64> { return tl_mods1(1); }
+fn m_meta() -> Vec<i64> { return tl_mods1(2); }
+fn m_ctrl_shift() -> Vec<i64> { let v: Vec<i64> = Vec::new(); v.push(1); v.push(0); return v; }
+fn k_esc() -> TlTermEvent { return tl_key(0, 0, m0()); }
+fn k_esc_mods(mods: Vec<i64>) -> TlTermEvent { return tl_key(0, 0, mods); }
+fn k_bs() -> TlTermEvent { return tl_key(1, 0, m0()); }
+fn k_tab(mods: Vec<i64>) -> TlTermEvent { return tl_key(2, 0, mods); }
+fn k_enter() -> TlTermEvent { return tl_key(3, 0, m0()); }
+fn k_ascii(c: i64, mods: Vec<i64>) -> TlTermEvent { return tl_key(4, c, mods); }
+fn k_ret() -> TlTermEvent { return tl_key(4, 77, m_ctrl()); }
+fn k_uchar(cp: i64, mods: Vec<i64>) -> TlTermEvent { return tl_key(5, cp, mods); }
+fn k_arrow(dir: i64) -> TlTermEvent { return tl_key(6, dir, m0()); }
+fn k_page(dir: i64) -> TlTermEvent { return tl_key(7, dir, m0()); }
+fn k_home() -> TlTermEvent { return tl_key(8, 0, m0()); }
+fn k_end() -> TlTermEvent { return tl_key(9, 0, m0()); }
+fn k_other() -> TlTermEvent { return tl_key(10, 0, m0()); }
+
+// ---------- sections: create / lifecycle ----------
+
+fn sec_create() {
+    h_p(tl_s("== create"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    host.placeholder_index = 7;
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_p(h_cat(h_s("c1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_p(h_cat(h_s("c1 run="), h_b(tl_is_running(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    h_p(h_cat(h_s("c1 await="), h_b(tl_awaiting_permission(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    let mr: TlModelRef = tl_model_ref(&wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_s("c1 model_ref="), tl_model_desc(mr)));
+    let rq: TlRequest = tl_request_of_prompt(&wa, &wb, &wc, &wd, &we, &wf, si, tl_s("hello world"));
+    let out: Str = h_cat(h_s("c1 req ses="), rq.session_id);
+    out = h_cat(out, h_cat(h_s(" prompt="), h_q(rq.prompt)));
+    out = h_cat(out, h_cat(h_s(" agent="), rq.agent));
+    out = h_cat(out, h_cat(h_s(" model="), tl_model_desc(rq.model)));
+    out = h_cat(out, h_cat(h_s(" sidx="), h_i(rq.session_idx)));
+    h_p(out);
+    // plan agent -> agent_index 1; explicit index wins
+    let o2: TlTuiOpts = h_opts();
+    o2.agent = tl_s("plan");
+    o2.variant = Some(tl_s("fast"));
+    o2.model_label = tl_s("Big Model");
+    o2.provider_label = tl_s("Prov");
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o2);
+    h_p(h_cat(h_s("c2 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si2)));
+    let o3: TlTuiOpts = h_opts();
+    o3.agent = tl_s("plan");
+    o3.agent_index = Some(5);
+    o3.theme_idx = 1;
+    o3.color_enabled = false;
+    o3.thinking_show = true;
+    o3.session_grouping_auto = false;
+    o3.session_verbosity = tl_s("high");
+    o3.session_markdown_source = true;
+    o3.tps_show = false;
+    o3.agent_color_override = Some(tl_s("#12ab34"));
+    o3.auto = true;
+    o3.context_limit = Some(200000);
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o3);
+    h_p(h_cat(h_s("c3 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    // create with clamped sizes
+    let tui4: TlTui = tl_tui_create(&host, &opts, ses);
+    let si4: i64 = tl_create(&wa, &wb, &wc, &wd, &we, &wf, 0, 0, tui4);
+    h_p(h_cat(h_s("c4 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si4)));
+    let tui5: TlTui = tl_tui_create(&host, &opts, ses);
+    let si5: i64 = tl_create(&wa, &wb, &wc, &wd, &we, &wf, 5000, 2000, tui5);
+    h_p(h_cat(h_s("c5 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si5)));
+    // of_app
+    let app6: TlApp = tl_create_app(33, 9, tl_tui_create(&host, &o2, ses));
+    let si6: i64 = tl_of_app(&wa, &wb, &wc, &wd, &we, &wf, app6);
+    h_p(h_cat(h_s("c6 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si6)));
+    // state clone independence
+    let si7: i64 = tl_state_clone(&wa, &wb, &wc, &wd, &we, &wf, si2);
+    wb.states[si7].app.tui.input = tl_s("changed");
+    wb.states[si7].frame = 9;
+    h_p(h_cat(h_s("c7a "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si2)));
+    h_p(h_cat(h_s("c7b "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si7)));
+}
+
+fn sec_lifecycle() {
+    h_p(tl_s("== lifecycle"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    // no-turn guards
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 1100, ev_text_delta(tl_s("t1"), tl_s("ghost")));
+    h_live_print(tl_s("l0"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_s("l0 started="), h_opt_i_v(tl_started_ms(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    h_p(h_cat(h_s("l0 dur="), h_opt_i_v(tl_duration_ms(&wa, &wb, &wc, &wd, &we, &wf, si, 101.5))));
+    h_opt_str_print(tl_s("l0 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si));
+    h_p(h_cat(h_s("l0 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    // begin + timing
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2000, 100.25);
+    h_p(h_cat(h_s("l1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_p(h_cat(h_s("l1 started="), h_opt_i_v(tl_started_ms(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    h_p(h_cat(h_s("l1 dur0="), h_opt_i_v(tl_duration_ms(&wa, &wb, &wc, &wd, &we, &wf, si, 100.25))));
+    h_p(h_cat(h_s("l1 dur1="), h_opt_i_v(tl_duration_ms(&wa, &wb, &wc, &wd, &we, &wf, si, 101.5))));
+    h_p(h_cat(h_s("l1 dur2="), h_opt_i_v(tl_duration_ms(&wa, &wb, &wc, &wd, &we, &wf, si, 99.0))));
+    h_p(h_cat(h_s("l1 run="), h_b(tl_is_running(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    // feed events, live message twice (id increments)
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2100, ev_step_start(0));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2200, ev_rsn_start(tl_s("r1")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2300, ev_rsn_delta(tl_s("r1"), tl_s("thinking ")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2400, ev_rsn_delta(tl_s("r1"), tl_s("hard")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2500, ev_text_start(tl_s("t1")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2600, ev_text_delta(tl_s("t1"), tl_s("Hello")));
+    h_live_print(tl_s("l2"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2700, ev_text_delta_nat(tl_s("t1"), tl_s(" world"), jfields2(tl_s("sig"), jstr(tl_s("abc")), tl_s("n"), jint(3))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2800, ev_rsn_end(tl_s("r1")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2900, ev_text_end(tl_s("t1")));
+    h_live_print(tl_s("l3"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_live_print(tl_s("l4"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    // unknown event payload -> decode none
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2950, ev_unknown());
+    h_live_print(tl_s("l5"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    // finish stop with usage
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3000, ev_finish_u(tl_s("stop"), j_usage_cost()));
+    h_set_now(&host, 3100, 103.0);
+    h_opt_str_print(tl_s("l6 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si));
+    h_p(h_cat(h_s("l6 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("l6"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    h_live_print(tl_s("l6"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_s("l6 started="), h_opt_i_v(tl_started_ms(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    h_p(h_cat(h_s("l6 dur="), h_opt_i_v(tl_duration_ms(&wa, &wb, &wc, &wd, &we, &wf, si, 105.0))));
+}
+
+fn sec_finish() {
+    h_p(tl_s("== finish"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    // f1: no terminal finish -> complete Err, unsettled tools fail
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2000, 100.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2100, ev_text_delta(tl_s("t1"), tl_s("partial")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2200, ev_tis(tl_s("c1"), tl_s("read")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2300, ev_tid(tl_s("c1"), tl_s("read"), tl_s("{\"pa")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2400, ev_tool_call(tl_s("c2"), tl_s("shell"), jobj(jfields1(tl_s("command"), jstr(tl_s("ls"))))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2500, ev_tool_progress(tl_s("c2"), jfields1(tl_s("pid"), jint(42))));
+    h_set_now(&host, 2600, 101.0);
+    h_opt_str_print(tl_s("f1 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si));
+    h_p(h_cat(h_s("f1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("f1"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // f2: error finish with detail + raw + usage
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si2, 3000, 102.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si2, 3100, ev_text_delta(tl_s("t1"), tl_s("oops")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si2, 3200, ev_finish_full(tl_s("error"), tl_s("model exploded"), tl_s("ERR_RAW"), j_usage_full()));
+    h_set_now(&host, 3300, 103.0);
+    h_opt_str_print(tl_s("f2 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si2));
+    h_p(h_cat(h_s("f2 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si2)));
+    h_sess_print(tl_s("f2"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // f3: error finish without detail
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si3, 4000, 104.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si3, 4100, ev_finish(tl_s("error")));
+    h_set_now(&host, 4200, 105.0);
+    h_opt_str_print(tl_s("f3 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si3));
+    h_p(h_cat(h_s("f3 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    h_sess_print(tl_s("f3"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // f4: reason strings length/tool-calls/content-filter/unknown
+    let reasons: Vec<Str> = h_strs3(tl_s("length"), tl_s("tool-calls"), tl_s("content-filter"));
+    reasons.push(tl_s("weird-reason"));
+    let ri: i64 = 0;
+    while ri < len(reasons) {
+        let six: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+        h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, six, 5000 + ri * 100, 106.0);
+        h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, six, 5100 + ri * 100, ev_text_delta(tl_s("t1"), reasons[ri]));
+        h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, six, 5200 + ri * 100, ev_finish(reasons[ri]));
+        h_set_now(&host, 5300 + ri * 100, 107.0);
+        h_opt_str_print(h_cat(h_s("f4."), h_i(ri)), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, six));
+        ri = ri + 1;
+    }
+    h_sess_print(tl_s("f4"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // f5: step-finish usage then finish without usage; tool completed + result error json
+    let si5: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6000, 108.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6100, ev_tool_call(tl_s("c1"), tl_s("read"), jobj(jfields1(tl_s("path"), jstr(tl_s("/a.txt"))))));
+    let res1: Json = jobj(jfields2(tl_s("output"), jstr(tl_s("file body")), tl_s("lines"), jint(3)));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6200, ev_tool_result_meta(tl_s("c1"), tl_s("read"), res1, jfields1(tl_s("truncated"), jbool(false))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6300, ev_tool_call(tl_s("c2"), tl_s("shell"), jobj(jfields1(tl_s("command"), jstr(tl_s("false"))))));
+    let res2: Json = jobj(jfields2(tl_s("error"), jstr(tl_s("exit 1")), tl_s("code"), jint(1)));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6400, ev_tool_result(tl_s("c2"), tl_s("shell"), res2));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6500, ev_step_finish(0, tl_s("tool-calls"), j_usage_cost()));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6600, ev_text_delta(tl_s("t2"), tl_s("done")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, 6700, ev_finish(tl_s("stop")));
+    h_set_now(&host, 6800, 109.0);
+    h_opt_str_print(tl_s("f5 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si5));
+    h_sess_print(tl_s("f5"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // f6: compaction events + raw + tool-input-error
+    let si6: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7000, 110.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7100, ev_compaction_enc(tl_s("openai"), tl_s("cmp1"), tl_s("ENC==")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7200, ev_compaction_sum(tl_s("anthropic"), tl_s("summary text")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7300, ev_compaction_null(tl_s("anthropic")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7400, ev_raw(jobj(jfields1(tl_s("x"), jint(1)))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7500, ev_tis_pe(tl_s("c9"), tl_s("webfetch"), true));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7600, ev_tie_err(tl_s("c9"), tl_s("webfetch"), tl_s("{bad json")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 7700, ev_finish(tl_s("stop")));
+    h_set_now(&host, 7800, 111.0);
+    h_opt_str_print(tl_s("f6 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si6));
+    h_sess_print(tl_s("f6"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+}
+
+fn sec_fail() {
+    h_p(tl_s("== fail"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    // fail without turn: last_error only
+    h_set_now(&host, 2000, 100.0);
+    h_opt_str_print(tl_s("x0 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("boom")));
+    h_p(h_cat(h_s("x0 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("x0"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // fail with turn + streaming/running/completed tools
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2100, 101.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2200, ev_tis(tl_s("c1"), tl_s("read")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2300, ev_tool_call(tl_s("c2"), tl_s("shell"), jobj(jfields1(tl_s("command"), jstr(tl_s("sleep 9"))))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2400, ev_tool_call(tl_s("c3"), tl_s("glob"), jobj(jfields1(tl_s("pattern"), jstr(tl_s("*.ml"))))));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2500, ev_tool_result(tl_s("c3"), tl_s("glob"), jstr(tl_s("a.ml"))));
+    h_set_now(&host, 2600, 102.0);
+    h_opt_str_print(tl_s("x1 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("net down")));
+    h_p(h_cat(h_s("x1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("x1"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // structured error matching
+    tl_set_structured_error(&host, Some(TnError { type_: tl_s("provider.quota"), message: tl_s("quota hit"), status: Some(429), retry_after_ms: Some(60000) }));
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3000, 103.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3100, ev_text_delta(tl_s("t1"), tl_s("hi")));
+    h_set_now(&host, 3200, 104.0);
+    h_opt_str_print(tl_s("x2 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("quota hit")));
+    h_sess_print(tl_s("x2"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // structured error mismatching message -> error_of_message, and slot removed
+    tl_set_structured_error(&host, Some(TnError { type_: tl_s("provider.auth"), message: tl_s("other"), status: Some(401), retry_after_ms: None }));
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 4000, 105.0);
+    h_set_now(&host, 4100, 106.0);
+    h_opt_str_print(tl_s("x3 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("different")));
+    h_sess_print(tl_s("x3"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // slot was removed by the take: same message now plain
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 5000, 107.0);
+    h_set_now(&host, 5100, 108.0);
+    h_opt_str_print(tl_s("x4 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("other")));
+    h_sess_print(tl_s("x4"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // set None clears
+    tl_set_structured_error(&host, Some(TnError { type_: tl_s("provider.internal"), message: tl_s("srv"), status: Some(500), retry_after_ms: Some(5) }));
+    tl_set_structured_error(&host, None);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 6000, 109.0);
+    h_set_now(&host, 6100, 110.0);
+    h_opt_str_print(tl_s("x5 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("srv")));
+    h_sess_print(tl_s("x5"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // free usage classification
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 7000, 111.0);
+    h_set_now(&host, 7100, 112.0);
+    h_opt_str_print(tl_s("x6 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("429 FreeUsageLimitError: slow down")));
+    h_sess_print(tl_s("x6"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 8000, 113.0);
+    h_set_now(&host, 8100, 114.0);
+    h_opt_str_print(tl_s("x7 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("Free usage limit reached for today")));
+    h_sess_print(tl_s("x7"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // structured take with no turn still consumes slot
+    tl_set_structured_error(&host, Some(TnError { type_: tl_s("provider.transport"), message: tl_s("parked"), status: None, retry_after_ms: None }));
+    h_opt_str_print(tl_s("x8 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("parked")));
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 9000, 115.0);
+    h_set_now(&host, 9100, 116.0);
+    h_opt_str_print(tl_s("x9 fail"), tl_fail_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si, tl_s("parked")));
+    h_sess_print(tl_s("x9"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+}
+
+fn sec_interrupt() {
+    h_p(tl_s("== interrupt"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    // interrupt without turn: unchanged
+    h_set_now(&host, 2000, 100.0);
+    tl_interrupt_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_s("i0 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("i0"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    // interrupt with turn + permission up (permission cleared by settle)
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2100, 101.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2200, ev_text_delta(tl_s("t1"), tl_s("work")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2300, ev_tis(tl_s("c1"), tl_s("edit")));
+    let req: TlPermRequest = h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("per1"), tl_s("edit"));
+    tl_request_permission(&wa, &wb, &wc, &wd, &we, &wf, si, req);
+    h_p(h_cat(h_s("i1 await="), h_b(tl_awaiting_permission(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    h_set_now(&host, 2400, 102.0);
+    tl_interrupt_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_s("i1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_p(h_cat(h_s("i1 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("i1"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+}
+
+fn sec_settle_target() {
+    h_p(tl_s("== settle-target"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses_a: i64 = h_session(&wa, &host, tl_s("sesA"), None);
+    let ses_b: i64 = h_session_ws(&wa, &host, tl_s("sesB"), Some(tl_s("sesA")), tl_s("ws9"));
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses_a, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2000, 100.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2100, ev_text_delta(tl_s("t1"), tl_s("for A")));
+    // switch session + agent/model mid-turn
+    wb.states[si].app.tui.session_idx = ses_b;
+    wb.states[si].app.tui.agent = tl_s("plan");
+    wb.states[si].app.tui.model = tl_s("m2");
+    wb.states[si].app.tui.provider = tl_s("p2");
+    wb.states[si].app.tui.variant = Some(tl_s("v2"));
+    h_live_print(tl_s("s1"), &host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2200, ev_finish(tl_s("stop")));
+    h_set_now(&host, 2300, 101.0);
+    h_opt_str_print(tl_s("s1 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si));
+    h_p(h_cat(h_s("s1 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_sess_print(tl_s("s1A"), &wa, &wb, &wc, &wd, &we, &wf, ses_a);
+    h_sess_print(tl_s("s1B"), &wa, &wb, &wc, &wd, &we, &wf, ses_b);
+    // next turn on B settles to B
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3000, 102.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3100, ev_text_delta(tl_s("t1"), tl_s("for B")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 3200, ev_finish(tl_s("stop")));
+    h_set_now(&host, 3300, 103.0);
+    h_opt_str_print(tl_s("s2 finish"), tl_finish_turn(&host, &wa, &wb, &wc, &wd, &we, &wf, si));
+    h_sess_print(tl_s("s2A"), &wa, &wb, &wc, &wd, &we, &wf, ses_a);
+    h_sess_print(tl_s("s2B"), &wa, &wb, &wc, &wd, &we, &wf, ses_b);
+    // replace-by-id add_message + touch
+    let dup: TlMessage = TlMessage::User(TlUser { id: tl_s("msg_gen2"), time_created: 9999, text: tl_s("replaced") });
+    tl_session_add_message(&wa.sessions, ses_a, dup, 4242);
+    h_sess_print(tl_s("s3A"), &wa, &wb, &wc, &wd, &we, &wf, ses_a);
+}
+// ---------- sections: presentation / options / edit diff ----------
+
+fn h_pres_case(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, req: TlPermRequest) {
+    h_p(h_cat(tag, h_cat(h_s(" "), h_pres_desc(tl_permission_presentation(wa, wb, wc, wd, we, wf, &req)))));
+}
+fn sec_presentation_a() {
+    h_p(tl_s("== presentation"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    h_pres_case(tl_s("p01"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs1(tl_s("/res")), None, h_pairs0(), None, Some(jobj(jfields3(tl_s("path"), jstr(tl_s("/p1")), tl_s("filePath"), jstr(tl_s("/p2")), tl_s("filepath"), jstr(tl_s("/p3"))))), None));
+    h_pres_case(tl_s("p02"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("edit"), h_strs1(tl_s("/res")), None, h_pairs0(), None, Some(jobj(jfields2(tl_s("filePath"), jstr(tl_s("/p2")), tl_s("filepath"), jstr(tl_s("/p3"))))), None));
+    h_pres_case(tl_s("p03"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r3"), tl_s("edit"), h_strs1(tl_s("/res")), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("filepath"), jstr(tl_s("/p3"))))), None));
+    h_pres_case(tl_s("p04"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r4"), tl_s("edit"), h_strs1(tl_s("/res")), None, h_pairs0(), None, None, None));
+    h_pres_case(tl_s("p05"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r5"), tl_s("edit")));
+    h_pres_case(tl_s("p06"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r6"), tl_s("edit"), h_strs1(tl_s("/res")), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("path"), jint(7)))), None));
+    let dupf: Vec<JsonField> = Vec::new();
+    dupf.push(jf(tl_s("path"), jstr(tl_s("/first"))));
+    dupf.push(jf(tl_s("path"), jstr(tl_s("/second"))));
+    h_pres_case(tl_s("p07"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r7"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(dupf)), None));
+    h_pres_case(tl_s("p08"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r8"), tl_s("read"), h_strs1(tl_s("/f.txt")), None, h_pairs0(), None, None, None));
+    h_pres_case(tl_s("p09"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r9"), tl_s("read")));
+    h_pres_case(tl_s("p10"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r10"), tl_s("list"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("path"), jstr(tl_s("/dir"))))), None));
+    h_pres_case(tl_s("p11"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r11"), tl_s("glob"), h_strs1(tl_s("*.ml")), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("pattern"), jstr(tl_s("src/**"))))), None));
+    h_pres_case(tl_s("p12"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r12"), tl_s("grep"), h_strs1(tl_s("needle")), None, h_pairs0(), None, None, None));
+}
+fn sec_presentation_b() {
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    h_pres_case(tl_s("p13"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r13"), tl_s("grep")));
+    h_pres_case(tl_s("p14"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r14"), tl_s("bash"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("command"), jstr(tl_s("ls -la"))))), None));
+    h_pres_case(tl_s("p15"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r15"), tl_s("shell"), h_strs2(tl_s("git status"), tl_s("git diff")), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("command"), jstr(tl_s(""))))), None));
+    h_pres_case(tl_s("p16"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r16"), tl_s("shell")));
+    h_pres_case(tl_s("p17"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r17"), tl_s("task"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields2(tl_s("agent"), jstr(tl_s("explore")), tl_s("description"), jstr(tl_s("find files"))))), None));
+    h_pres_case(tl_s("p18"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r18"), tl_s("subagent"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("subagent_type"), jstr(tl_s("plan"))))), None));
+    h_pres_case(tl_s("p19"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r19"), tl_s("task")));
+    h_pres_case(tl_s("p20"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r20"), tl_s("webfetch"), h_strs0(), None, h_pairs1(tl_s("url"), tl_s("https://meta.example")), None, Some(jobj(jfields1(tl_s("url"), jstr(tl_s("https://field.example"))))), None));
+    h_pres_case(tl_s("p21"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r21"), tl_s("webfetch"), h_strs0(), None, h_pairs1(tl_s("url"), tl_s("https://meta.example")), None, None, None));
+    h_pres_case(tl_s("p22"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r22"), tl_s("webfetch"), h_strs0(), None, h_pairs0(), Some(jfields1(tl_s("url"), jstr(tl_s("https://json.example")))), None, None));
+}
+fn sec_presentation_c() {
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    h_pres_case(tl_s("p23"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r23"), tl_s("webfetch"), h_strs0(), None, h_pairs0(), Some(jfields1(tl_s("url"), jint(9))), None, None));
+    h_pres_case(tl_s("p24"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r24"), tl_s("webfetch")));
+    h_pres_case(tl_s("p25"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r25"), tl_s("websearch"), h_strs0(), None, h_pairs2(tl_s("query"), tl_s("ocaml"), tl_s("provider"), tl_s("exa")), None, None, None));
+    h_pres_case(tl_s("p26"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r26"), tl_s("websearch"), h_strs0(), None, h_pairs1(tl_s("provider"), tl_s("exa")), None, None, None));
+    h_pres_case(tl_s("p27"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r27"), tl_s("websearch")));
+    h_pres_case(tl_s("p28"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r28"), tl_s("lsp"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields2(tl_s("operation"), jstr(tl_s("hover")), tl_s("path"), jstr(tl_s("/x.ml"))))), None));
+    h_pres_case(tl_s("p29"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r29"), tl_s("lsp"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("path"), jstr(tl_s("/x.ml"))))), None));
+    h_pres_case(tl_s("p30"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r30"), tl_s("lsp")));
+    h_pres_case(tl_s("p31"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r31"), tl_s("external_directory"), h_strs2(tl_s("/ext/*"), tl_s("/ext/sub/*")), None, h_pairs1(tl_s("parentDir"), tl_s("/ext/*")), None, None, None));
+    h_pres_case(tl_s("p32"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r32"), tl_s("external_directory"), h_strs1(tl_s("/a/b/")), None, h_pairs1(tl_s("filepath"), tl_s("/a/b//*")), None, None, None));
+    h_pres_case(tl_s("p33"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r33"), tl_s("external_directory"), h_strs1(tl_s("/*")), None, h_pairs0(), None, None, None));
+    h_pres_case(tl_s("p34"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r34"), tl_s("external_directory"), h_strs1(tl_s("C:\\ext\\*")), None, h_pairs0(), None, None, None));
+    h_pres_case(tl_s("p35"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r35"), tl_s("external_directory"), h_strs1(tl_s("/plain/dir")), None, h_pairs0(), None, None, None));
+    h_pres_case(tl_s("p36"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r36"), tl_s("external_directory")));
+    h_pres_case(tl_s("p37"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r37"), tl_s("artifact_publish"), h_strs0(), None, h_pairs3(tl_s("title"), tl_s("Report"), tl_s("destination"), tl_s("web"), tl_s("visibility"), tl_s("public")), None, None, None));
+    h_pres_case(tl_s("p38"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r38"), tl_s("artifact_publish")));
+    h_pres_case(tl_s("p39"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r39"), tl_s("doom_loop")));
+    h_pres_case(tl_s("p40"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r40"), tl_s("apply_patch")));
+    h_pres_case(tl_s("p41"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r41"), tl_s("mystery_tool")));
+    h_pres_case(tl_s("p42"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r42"), tl_s("read"), h_strs1(tl_s("/res")), None, h_pairs0(), None, Some(jstr(tl_s("nope"))), None));
+    h_pres_case(tl_s("p43"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r43"), tl_s("webfetch"), h_strs0(), None, h_pairs1(tl_s("url"), tl_s("https://meta.example")), Some(jfields1(tl_s("url"), jstr(tl_s("https://json.example")))), None, None));
+}
+
+fn h_opts_desc(opts: Vec<i64>) -> Str {
+    let out: Str = tl_s("[");
+    let i: i64 = 0;
+    while i < len(opts) {
+        if i > 0 { out = str_cat(out, tl_s(",")); };
+        out = str_cat(out, h_i(opts[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tl_s("]"));
+}
+fn sec_options() {
+    h_p(tl_s("== options"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let r_none: TlPermRequest = h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"));
+    let r_empty: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("edit"), h_strs0(), Some(h_strs0()), h_pairs0(), None, None, None);
+    let r_save: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r3"), tl_s("edit"), h_strs0(), Some(h_strs1(tl_s("/a/*"))), h_pairs0(), None, None, None);
+    h_p(h_cat(h_s("o1 of_none="), h_opts_desc(tl_permission_options_of(&r_none))));
+    h_p(h_cat(h_s("o1 of_empty="), h_opts_desc(tl_permission_options_of(&r_empty))));
+    h_p(h_cat(h_s("o1 of_save="), h_opts_desc(tl_permission_options_of(&r_save))));
+    let f0: TlPermFooter = tl_permission_create(&r_save);
+    h_p(h_cat(h_s("o2 create_save ca="), h_b(f0.can_always)));
+    let f0b: TlPermFooter = tl_permission_create(&r_empty);
+    h_p(h_cat(h_s("o2 create_empty ca="), h_b(f0b.can_always)));
+    let f0c: TlPermFooter = tl_permission_create(&r_none);
+    h_p(h_cat(h_s("o2 create_none ca="), h_b(f0c.can_always)));
+    let f1: TlPermFooter = f0;
+    f1.stage = 1;
+    h_p(h_cat(h_s("o3 for_always="), h_opts_desc(tl_permission_options_for(&f1, &r_save))));
+    let f2: TlPermFooter = f0;
+    f2.stage = 2;
+    h_p(h_cat(h_s("o3 for_reject="), h_opts_desc(tl_permission_options_for(&f2, &r_save))));
+    h_p(h_cat(h_s("o3 for_perm="), h_opts_desc(tl_permission_options_for(&f0, &r_none))));
+    let li: i64 = 0;
+    while li < 5 {
+        h_p(h_cat(h_cat(h_s("o4 label"), h_i(li)), h_cat(h_s("="), h_q(tl_permission_label(li)))));
+        li = li + 1;
+    }
+    h_p(h_cat(h_s("o5 star="), h_csv_q(tl_permission_always_lines(tl_s("edit"), h_strs1(tl_s("*"))))));
+    h_p(h_cat(h_s("o5 empty="), h_csv_q(tl_permission_always_lines(tl_s("edit"), h_strs0()))));
+    h_p(h_cat(h_s("o5 two="), h_csv_q(tl_permission_always_lines(tl_s("shell"), h_strs2(tl_s("git *"), tl_s("ls"))))));
+    let rep_cases: Vec<Option<Str>> = Vec::new();
+    let none_str: Option<Str> = None; rep_cases.push(none_str);
+    rep_cases.push(Some(tl_s("")));
+    rep_cases.push(Some(tl_s("   ")));
+    rep_cases.push(Some(tl_s("  hi there  ")));
+    rep_cases.push(Some(tl_s("\t\nx\r\n")));
+    rep_cases.push(Some(str_cat(str_cat(tl_utf8(12), tl_s(" y ")), tl_utf8(12))));
+    let ci: i64 = 0;
+    while ci < len(rep_cases) {
+        let rep: TlPermReply = tl_make_reply(&f0, 2, rep_cases[ci]);
+        let out: Str = h_cat(h_s("o6."), h_i(ci));
+        out = h_cat(out, h_cat(h_s(" ses="), rep.session_id));
+        out = h_cat(out, h_cat(h_s(" req="), rep.request_id));
+        out = h_cat(out, h_cat(h_s(" dec="), tl_decision_s(rep.decision)));
+        out = h_cat(out, h_cat(h_s(" msg="), h_opt_q(&rep.message)));
+        h_p(out);
+        ci = ci + 1;
+    }
+}
+
+fn h_diff_case(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, req: TlPermRequest) {
+    match tl_permission_edit_diff(wa, wb, wc, wd, we, wf, &req) {
+        Some(d) => { h_p(h_cat(tag, h_cat(h_s(" DIFF "), h_q(d)))); },
+        None => { h_p(h_cat(tag, h_s(" DIFF none"))); }
+    }
+}
+fn h_jsons0() -> Vec<Json> { return Vec::new(); }
+fn h_jsons1(a: Json) -> Vec<Json> { let v: Vec<Json> = Vec::new(); v.push(a); return v; }
+fn h_jsons2(a: Json, b: Json) -> Vec<Json> { let v: Vec<Json> = Vec::new(); v.push(a); v.push(b); return v; }
+fn sec_edit_diff() {
+    h_p(tl_s("== edit-diff"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let f_patch: Json = jarr(h_jsons1(jobj(jfields2(tl_s("patch"), jstr(tl_s("PATCH")), tl_s("diff"), jstr(tl_s("DIFF"))))));
+    h_diff_case(tl_s("d01"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s("PT"))))), Some(f_patch)));
+    let f_diff: Json = jarr(h_jsons1(jobj(jfields1(tl_s("diff"), jstr(tl_s("DIFF"))))));
+    h_diff_case(tl_s("d02"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, None, Some(f_diff)));
+    let f_empty_patch: Json = jarr(h_jsons1(jobj(jfields2(tl_s("patch"), jstr(tl_s("")), tl_s("diff"), jstr(tl_s("DIFF"))))));
+    h_diff_case(tl_s("d03"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r3"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, None, Some(f_empty_patch)));
+    let f_both_empty: Json = jarr(h_jsons1(jobj(jfields2(tl_s("patch"), jstr(tl_s("")), tl_s("diff"), jstr(tl_s(""))))));
+    h_diff_case(tl_s("d04"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r4"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s("PT"))))), Some(f_both_empty)));
+    h_diff_case(tl_s("d05"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r5"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s("PT"))))), Some(jarr(h_jsons0()))));
+    h_diff_case(tl_s("d06"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r6"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s("PT"))))), Some(jobj(jfields1(tl_s("patch"), jstr(tl_s("P")))))));
+    h_diff_case(tl_s("d07"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r7"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s("PT"))))), Some(jarr(h_jsons1(jstr(tl_s("x")))))));
+    h_diff_case(tl_s("d08"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r8"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jstr(tl_s(""))))), None));
+    h_diff_case(tl_s("d09"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r9"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("patchText"), jint(3)))), None));
+    h_diff_case(tl_s("d10"), &wa, &wb, &wc, &wd, &we, &wf, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r10"), tl_s("edit")));
+    let f_two: Json = jarr(h_jsons2(jobj(jfields1(tl_s("diff"), jstr(tl_s("FIRST")))), jobj(jfields1(tl_s("patch"), jstr(tl_s("SECOND"))))));
+    h_diff_case(tl_s("d11"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r11"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, None, Some(f_two)));
+    let f_nonstring: Json = jarr(h_jsons1(jobj(jfields2(tl_s("patch"), jint(1), tl_s("diff"), jstr(tl_s("DIFF"))))));
+    h_diff_case(tl_s("d12"), &wa, &wb, &wc, &wd, &we, &wf, h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r12"), tl_s("edit"), h_strs0(), None, h_pairs0(), None, None, Some(f_nonstring)));
+}
+
+// ---------- sections: permission lines ----------
+
+fn h_pl_case(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, req: TlPermRequest, stage: i64, selected: i64, message: Str, expanded: bool, width: i64, color_opt: Option<bool>, diff_view: Str, diff_wrap: i64) {
+    let si: i64 = h_perm_state(wa, wb, wc, wd, we, wf, host, ses, req);
+    h_set_perm(wb, si, stage, selected, message, expanded);
+    h_lines(tag, tl_permission_lines(wa, wb, wc, wd, we, wf, si, color_opt, diff_view, diff_wrap, width));
+}
+fn h_edit_req(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, id: Str, diff: Str) -> TlPermRequest {
+    let files: Json = jarr(h_jsons1(jobj(jfields1(tl_s("patch"), jstr(diff)))));
+    return h_req_full(wa, wb, wc, wd, we, wf, id, tl_s("edit"), h_strs1(tl_s("/f.txt")), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("path"), jstr(tl_s("/f.txt"))))), Some(files));
+}
+fn sec_perm_lines_a() {
+    h_p(tl_s("== perm-lines-a"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let read_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("read"), h_strs1(tl_s("/some/file.txt")), None, h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl01"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl02"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 0, 0, tl_s(""), false, 40, Some(false), tl_s("auto"), 0);
+    let shell_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("shell"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields1(tl_s("command"), jstr(tl_s("git commit -m 'a fairly long commit message that should wrap across the permission body width'"))))), None);
+    h_pl_case(tl_s("pl03"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, shell_req, 0, 0, tl_s(""), false, 60, None, tl_s("auto"), 0);
+    let bash_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r3"), tl_s("bash"), h_strs2(tl_s("ls -la"), tl_s("pwd")), None, h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl04"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, bash_req, 0, 2, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    let diff_basic: Str = tl_s("diff --git a/f b/f\nindex 123..456\n--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n ctx\n-old\n+new\n+added\n");
+    h_pl_case(tl_s("pl05"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r5"), diff_basic), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    h_pl_case(tl_s("pl06"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r6"), diff_basic), 0, 0, tl_s(""), false, 80, None, tl_s("split"), 0);
+    h_pl_case(tl_s("pl07"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r7"), diff_basic), 0, 0, tl_s(""), false, 121, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl08"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r8"), diff_basic), 0, 0, tl_s(""), false, 120, None, tl_s("auto"), 0);
+    let diff_hunks: Str = tl_s("@@ -10,2 +20,2 @@\n-a\n+b\n@@ -30 +40 @@\n c\n@@-5,1+6,1@@\n-d\n+e\n");
+    h_pl_case(tl_s("pl09"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r9"), diff_hunks), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_bad: Str = tl_s("@@ -x +y @@\n-a\n@@ -1,3 +1,4\n+b\n@@ --5,1 +-3,1 @@\n ctx\n");
+    h_pl_case(tl_s("pl10"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r10"), diff_bad), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_overflow: Str = tl_s("@@ -99999999999999999999 +1 @@\n-a\n+b\n@@ -4611686018427387902 +1 @@\n c\n@@ -4611686018427387904 +1 @@\n d\n");
+    h_pl_case(tl_s("pl11"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r11"), diff_overflow), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_big: Str = tl_s("@@ -1000,1 +2000,1 @@\n-x\n+y\n");
+    h_pl_case(tl_s("pl12"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r12"), diff_big), 0, 0, tl_s(""), false, 100, None, tl_s("split"), 0);
+    let diff_long: Str = tl_s("@@ -1,2 +1,2 @@\n-removed line also quite long with several words inside it for wrapping purposes here\n+this is a very long added line with many words to wrap around the body width indeed yes\n");
+    h_pl_case(tl_s("pl13"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r13"), diff_long), 0, 0, tl_s(""), false, 60, None, tl_s("unified"), 0);
+    h_pl_case(tl_s("pl14"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r14"), diff_long), 0, 0, tl_s(""), false, 60, None, tl_s("unified"), 1);
+    let diff_many: Str = tl_s("@@ -1,20 +1,20 @@\n l01\n l02\n l03\n l04\n l05\n l06\n l07\n l08\n l09\n l10\n l11\n l12\n l13\n l14\n l15\n l16\n l17\n l18\n l19\n l20\n");
+    h_pl_case(tl_s("pl15"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r15"), diff_many), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    h_pl_case(tl_s("pl16"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r16"), diff_many), 0, 0, tl_s(""), true, 80, None, tl_s("unified"), 0);
+    h_pl_case(tl_s("pl17"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r17"), tl_s("edit")), 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    let diff_meta: Str = tl_s("new file mode 100644\ndeleted file mode 100644\n--- a\n+++ b\n@@ -0,0 +1 @@\n+only\n");
+    h_pl_case(tl_s("pl18"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r18"), diff_meta), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_cr: Str = tl_s("@@ -1,1 +1,1 @@\r\n-old\r\n+new\r\n");
+    h_pl_case(tl_s("pl19"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r19"), diff_cr), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_ctx: Str = tl_s("@@ -1,3 +1,3 @@\ncontext without space\n  indented context\n\ttab line\n");
+    h_pl_case(tl_s("pl20"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r20"), diff_ctx), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+    let diff_empty: Str = tl_s("@@ -1,3 +1,3 @@\n+\n-\n \n");
+    h_pl_case(tl_s("pl21"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r21"), diff_empty), 0, 0, tl_s(""), false, 80, None, tl_s("unified"), 0);
+}
+fn sec_perm_lines_b() {
+    h_p(tl_s("== perm-lines-b"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let diff_unicode: Str = tl_s("@@ -1,2 +1,2 @@\n-emoji test line\n+你好世界这是一个长行需要换行处理继续更多文字\n");
+    h_pl_case(tl_s("pl22"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r22"), diff_unicode), 0, 0, tl_s(""), false, 50, None, tl_s("unified"), 0);
+    let save_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r23"), tl_s("edit"), h_strs1(tl_s("/a/x")), Some(h_strs2(tl_s("/a/*"), tl_s("/b/*"))), h_pairs0(), None, Some(jobj(jfields1(tl_s("path"), jstr(tl_s("/a/x"))))), None);
+    h_pl_case(tl_s("pl23"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, save_req, 0, 1, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    let star_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r24"), tl_s("shell"), h_strs0(), Some(h_strs1(tl_s("*"))), h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl24"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, star_req, 1, 3, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl25"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, star_req, 1, 4, tl_s(""), false, 50, None, tl_s("auto"), 0);
+    let read_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r26"), tl_s("read"), h_strs1(tl_s("/f.txt")), None, h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl26"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 2, 2, tl_s("no way"), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl27"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 2, 2, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl28"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 2, 2, tl_s("this is a very long rejection message that exceeds the width"), false, 40, None, tl_s("auto"), 0);
+    let ext_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r29"), tl_s("external_directory"), h_strs2(tl_s("/ext/*"), tl_s("/ext/sub/*")), None, h_pairs1(tl_s("parentDir"), tl_s("/ext/*")), None, None, None);
+    h_pl_case(tl_s("pl29"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, ext_req, 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl30"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r30"), tl_s("external_directory")), 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl31"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 0, 0, tl_s(""), false, 9, None, tl_s("auto"), 0);
+    let diff_basic: Str = tl_s("diff --git a/f b/f\nindex 123..456\n--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n ctx\n-old\n+new\n+added\n");
+    h_pl_case(tl_s("pl32"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r32"), diff_basic), 0, 0, tl_s(""), false, 10, None, tl_s("unified"), 0);
+    let many_res: Vec<Str> = Vec::new();
+    let mi: i64 = 1;
+    while mi <= 12 {
+        many_res.push(h_cat(h_s("cmd"), h_i(mi)));
+        mi = mi + 1;
+    }
+    let many_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r33"), tl_s("shell"), many_res, None, h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl33"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, many_req, 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl34"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, many_req, 0, 0, tl_s(""), true, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl35"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r35"), diff_basic), 0, 0, tl_s(""), false, 80, Some(false), tl_s("unified"), 0);
+    h_pl_case(tl_s("pl36"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, read_req, 0, 2, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl37"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r37"), diff_basic), 0, 0, tl_s(""), false, 121, None, tl_s("weird"), 0);
+    let long_path_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r38"), tl_s("read"), h_strs1(tl_s("/a/very/long/path/that/keeps/going/on/and/on/file.txt")), None, h_pairs0(), None, None, None);
+    h_pl_case(tl_s("pl38"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, long_path_req, 0, 0, tl_s(""), false, 30, None, tl_s("auto"), 0);
+    let sub_req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r39"), tl_s("task"), h_strs0(), None, h_pairs0(), None, Some(jobj(jfields2(tl_s("agent"), jstr(tl_s("explore")), tl_s("description"), jstr(tl_s("search the codebase for the needle"))))), None);
+    h_pl_case(tl_s("pl39"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, sub_req, 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    h_pl_case(tl_s("pl40"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r40"), tl_s("doom_loop")), 0, 0, tl_s(""), false, 80, None, tl_s("auto"), 0);
+    let diff_uneven: Str = tl_s("@@ -1,5 +1,5 @@\n-d1\n-d2\n-d3\n+a1\n ctx\n-d4\n+a2\n+a3\n+a4\n");
+    h_pl_case(tl_s("pl41"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r41"), diff_uneven), 0, 0, tl_s(""), false, 100, None, tl_s("split"), 0);
+    let diff_splitwrap: Str = tl_s("@@ -1,2 +1,2 @@\n-a deleted line with quite a few words in it to wrap\n+an added line with quite a few words in it to wrap\n");
+    h_pl_case(tl_s("pl42"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r42"), diff_splitwrap), 0, 0, tl_s(""), false, 80, None, tl_s("split"), 0);
+    let opts: TlTuiOpts = h_opts();
+    let si_none: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_lines(tl_s("pl43"), tl_permission_lines(&wa, &wb, &wc, &wd, &we, &wf, si_none, None, tl_s("auto"), 0, 80));
+    let o_light: TlTuiOpts = h_opts();
+    o_light.theme_idx = 1;
+    let si_light: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o_light);
+    tl_request_permission(&wa, &wb, &wc, &wd, &we, &wf, si_light, h_edit_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r44"), diff_basic));
+    h_lines(tl_s("pl44"), tl_permission_lines(&wa, &wb, &wc, &wd, &we, &wf, si_light, None, tl_s("unified"), 0, 80));
+}
+
+// ---------- sections: option_at / paste / select / step_permission ----------
+
+fn sec_option_at() {
+    h_p(tl_s("== option-at"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let req3: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs0(), Some(h_strs1(tl_s("/a/*"))), h_pairs0(), None, None, None);
+    let si: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req3);
+    let xs: Vec<i64> = Vec::new();
+    xs.push(0 - 1); xs.push(0); xs.push(2); xs.push(3); xs.push(14); xs.push(15); xs.push(16); xs.push(29); xs.push(30); xs.push(31); xs.push(38); xs.push(39); xs.push(100);
+    let xi: i64 = 0;
+    while xi < len(xs) {
+        h_p(h_cat(h_cat(h_s("oa3 x="), h_i(xs[xi])), h_cat(h_s(" -> "), h_opt_i_v(tl_permission_option_at(&wa, &wb, &wc, &wd, &we, &wf, si, 80, xs[xi])))));
+        xi = xi + 1;
+    }
+    let req2: TlPermRequest = h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("read"));
+    let si2: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req2);
+    let xs2: Vec<i64> = Vec::new();
+    xs2.push(3); xs2.push(14); xs2.push(15); xs2.push(16); xs2.push(23); xs2.push(24);
+    let xi2: i64 = 0;
+    while xi2 < len(xs2) {
+        h_p(h_cat(h_cat(h_s("oa2 x="), h_i(xs2[xi2])), h_cat(h_s(" -> "), h_opt_i_v(tl_permission_option_at(&wa, &wb, &wc, &wd, &we, &wf, si2, 80, xs2[xi2])))));
+        xi2 = xi2 + 1;
+    }
+    h_set_perm(&wb, si, 1, 3, tl_s(""), false);
+    let xs3: Vec<i64> = Vec::new();
+    xs3.push(3); xs3.push(11); xs3.push(12); xs3.push(13); xs3.push(20); xs3.push(21);
+    let xi3: i64 = 0;
+    while xi3 < len(xs3) {
+        h_p(h_cat(h_cat(h_s("oaA x="), h_i(xs3[xi3])), h_cat(h_s(" -> "), h_opt_i_v(tl_permission_option_at(&wa, &wb, &wc, &wd, &we, &wf, si, 80, xs3[xi3])))));
+        xi3 = xi3 + 1;
+    }
+    h_set_perm(&wb, si, 2, 2, tl_s(""), false);
+    h_p(h_cat(h_s("oaR -> "), h_opt_i_v(tl_permission_option_at(&wa, &wb, &wc, &wd, &we, &wf, si, 80, 5))));
+    let opts: TlTuiOpts = h_opts();
+    let si_none: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_p(h_cat(h_s("oaN -> "), h_opt_i_v(tl_permission_option_at(&wa, &wb, &wc, &wd, &we, &wf, si_none, 80, 5))));
+    h_set_perm(&wb, si, 2, 2, tl_s("ab"), false);
+    tl_permission_paste(&wa, &wb, &wc, &wd, &we, &wf, si, tl_s("x\ny\rz"));
+    h_p(h_cat(h_s("pa1 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    h_set_perm(&wb, si, 0, 0, tl_s("ab"), false);
+    tl_permission_paste(&wa, &wb, &wc, &wd, &we, &wf, si, tl_s("zzz"));
+    h_p(h_cat(h_s("pa2 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    tl_permission_paste(&wa, &wb, &wc, &wd, &we, &wf, si_none, tl_s("zzz"));
+    h_p(h_cat(h_s("pa3 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si_none)));
+    tl_permission_select(&wa, &wb, &wc, &wd, &we, &wf, si, 4);
+    h_p(h_cat(h_s("pa4 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si)));
+    tl_permission_select(&wa, &wb, &wc, &wd, &we, &wf, si_none, 1);
+    h_p(h_cat(h_s("pa5 "), h_perm_desc(&wa, &wb, &wc, &wd, &we, &wf, si_none)));
+}
+
+fn h_step(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64, event: TlTermEvent) {
+    let a: TlAction = tl_step_permission(wa, wb, wc, wd, we, wf, si, event);
+    h_p(h_cat(tag, h_cat(h_s(" "), h_cat(h_action_desc(a), h_cat(h_s(" | "), h_perm_desc(wa, wb, wc, wd, we, wf, si))))));
+}
+fn sec_step_permission_a() {
+    h_p(tl_s("== step-permission-a"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs0(), Some(h_strs1(tl_s("/a/*"))), h_pairs0(), None, None, None);
+    let si: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_step(tl_s("sp01"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(1));
+    h_step(tl_s("sp02"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(1));
+    h_step(tl_s("sp03"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(1));
+    h_step(tl_s("sp04"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(0));
+    h_step(tl_s("sp05"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(104, m0()));
+    h_step(tl_s("sp06"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(108, m0()));
+    h_step(tl_s("sp07"), &wa, &wb, &wc, &wd, &we, &wf, si, k_tab(m0()));
+    h_step(tl_s("sp08"), &wa, &wb, &wc, &wd, &we, &wf, si, k_tab(m_shift()));
+    h_step(tl_s("sp09"), &wa, &wb, &wc, &wd, &we, &wf, si, k_uchar(104, m0()));
+    h_step(tl_s("sp10"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(72, m_shift()));
+    h_step(tl_s("sp11"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(2));
+    h_step(tl_s("sp12"), &wa, &wb, &wc, &wd, &we, &wf, si, k_other());
+    h_set_perm(&wb, si, 0, 0, tl_s(""), false);
+    h_step(tl_s("sp13"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ret());
+    let si2: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si2, 0, 1, tl_s(""), false);
+    h_step(tl_s("sp14"), &wa, &wb, &wc, &wd, &we, &wf, si2, k_ret());
+    let si3: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si3, 0, 2, tl_s(""), false);
+    h_step(tl_s("sp15"), &wa, &wb, &wc, &wd, &we, &wf, si3, k_ret());
+    let si4: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si4, 0, 3, tl_s(""), false);
+    h_step(tl_s("sp16"), &wa, &wb, &wc, &wd, &we, &wf, si4, k_ret());
+    h_set_perm(&wb, si4, 0, 4, tl_s(""), false);
+    h_step(tl_s("sp17"), &wa, &wb, &wc, &wd, &we, &wf, si4, k_arrow(1));
+    h_set_perm(&wb, si4, 0, 4, tl_s(""), false);
+    h_step(tl_s("sp18"), &wa, &wb, &wc, &wd, &we, &wf, si4, k_arrow(0));
+    let si5: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si5, 1, 3, tl_s(""), false);
+    h_step(tl_s("sp19"), &wa, &wb, &wc, &wd, &we, &wf, si5, k_arrow(1));
+    h_step(tl_s("sp20"), &wa, &wb, &wc, &wd, &we, &wf, si5, k_ret());
+    h_set_perm(&wb, si5, 1, 3, tl_s(""), false);
+    h_step(tl_s("sp21"), &wa, &wb, &wc, &wd, &we, &wf, si5, k_ret());
+    let si6: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_step(tl_s("sp22"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_ascii(102, m_ctrl()));
+    h_step(tl_s("sp23"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_ascii(99, m_ctrl()));
+    h_step(tl_s("sp24"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_ascii(99, m_ctrl()));
+    let si7: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si7, 0, 0, tl_s(""), true);
+    h_step(tl_s("sp25"), &wa, &wb, &wc, &wd, &we, &wf, si7, k_esc());
+    h_set_perm(&wb, si7, 1, 3, tl_s(""), false);
+    h_step(tl_s("sp26"), &wa, &wb, &wc, &wd, &we, &wf, si7, k_esc_mods(m_shift()));
+    h_set_perm(&wb, si7, 0, 0, tl_s(""), false);
+    h_step(tl_s("sp27"), &wa, &wb, &wc, &wd, &we, &wf, si7, k_esc());
+    let si8: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_set_perm(&wb, si8, 1, 4, tl_s(""), false);
+    h_step(tl_s("sp28"), &wa, &wb, &wc, &wd, &we, &wf, si8, k_ascii(100, m_ctrl()));
+    let si9: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_step(tl_s("sp29"), &wa, &wb, &wc, &wd, &we, &wf, si9, k_ascii(67, m_ctrl_shift()));
+    let opts: TlTuiOpts = h_opts();
+    let si_none: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_step(tl_s("sp30"), &wa, &wb, &wc, &wd, &we, &wf, si_none, k_ret());
+    let req2: TlPermRequest = h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r2"), tl_s("read"));
+    let si10: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req2);
+    h_step(tl_s("sp31"), &wa, &wb, &wc, &wd, &we, &wf, si10, k_arrow(1));
+    h_step(tl_s("sp32"), &wa, &wb, &wc, &wd, &we, &wf, si10, k_arrow(1));
+    h_step(tl_s("sp33"), &wa, &wb, &wc, &wd, &we, &wf, si10, k_arrow(0));
+}
+fn sec_step_permission_b() {
+    h_p(tl_s("== step-permission-b"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let child: i64 = h_session(&wa, &host, tl_s("sesC"), Some(tl_s("ses1")));
+    let req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs0(), Some(h_strs1(tl_s("/a/*"))), h_pairs0(), None, None, None);
+    let si: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si, 0, 2, tl_s(""), false);
+    h_step(tl_s("sq01"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ret());
+    h_step(tl_s("sq02"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(104, m0()));
+    h_step(tl_s("sq03"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(105, m0()));
+    h_step(tl_s("sq04"), &wa, &wb, &wc, &wd, &we, &wf, si, k_uchar(233, m0()));
+    h_step(tl_s("sq05"), &wa, &wb, &wc, &wd, &we, &wf, si, k_bs());
+    h_step(tl_s("sq06"), &wa, &wb, &wc, &wd, &we, &wf, si, k_bs());
+    h_step(tl_s("sq07"), &wa, &wb, &wc, &wd, &we, &wf, si, k_arrow(1));
+    h_step(tl_s("sq08"), &wa, &wb, &wc, &wd, &we, &wf, si, k_enter());
+    h_step(tl_s("sq09"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ascii(102, m_ctrl()));
+    h_step(tl_s("sq10"), &wa, &wb, &wc, &wd, &we, &wf, si, k_ret());
+    let si2: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si2, 2, 2, tl_s("  do it differently  "), false);
+    h_step(tl_s("sq11"), &wa, &wb, &wc, &wd, &we, &wf, si2, k_ret());
+    let si3: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si3, 2, 2, tl_s("   "), false);
+    h_step(tl_s("sq12"), &wa, &wb, &wc, &wd, &we, &wf, si3, k_ret());
+    let si4: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si4, 2, 2, tl_s("draft"), false);
+    h_step(tl_s("sq13"), &wa, &wb, &wc, &wd, &we, &wf, si4, k_ascii(99, m_ctrl()));
+    h_step(tl_s("sq14"), &wa, &wb, &wc, &wd, &we, &wf, si4, k_ascii(100, m_ctrl()));
+    let si5: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si5, 2, 2, tl_s("draft"), false);
+    h_step(tl_s("sq15"), &wa, &wb, &wc, &wd, &we, &wf, si5, k_esc_mods(m_meta()));
+    let si6: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    let comb: Str = str_cat(tl_s("e"), tl_utf8(769));
+    h_set_perm(&wb, si6, 2, 2, comb, false);
+    h_step(tl_s("sq16"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    let fam: Str = str_cat(str_cat(str_cat(tl_utf8(128104), tl_utf8(8205)), tl_utf8(128105)), str_cat(tl_utf8(8205), tl_utf8(128103)));
+    h_set_perm(&wb, si6, 2, 2, fam, false);
+    h_step(tl_s("sq17"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    let flag: Str = str_cat(tl_utf8(127482), tl_utf8(127480));
+    h_set_perm(&wb, si6, 2, 2, str_cat(tl_s("x"), flag), false);
+    h_step(tl_s("sq18"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    h_step(tl_s("sq19"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    h_step(tl_s("sq20"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    h_step(tl_s("sq21"), &wa, &wb, &wc, &wd, &we, &wf, si6, k_bs());
+    let si7: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_step(tl_s("sq22"), &wa, &wb, &wc, &wd, &we, &wf, si7, k_ascii(99, m_ctrl()));
+    let si8: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_step(tl_s("sq23"), &wa, &wb, &wc, &wd, &we, &wf, si8, k_esc());
+    let si9: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, child, req);
+    h_set_perm(&wb, si9, 2, 2, tl_s("msg"), false);
+    h_step(tl_s("sq24"), &wa, &wb, &wc, &wd, &we, &wf, si9, k_ascii(77, m0()));
+    h_step(tl_s("sq25"), &wa, &wb, &wc, &wd, &we, &wf, si9, k_ascii(109, m_ctrl()));
+}
+
+// ---------- sections: step_term_event / tick ----------
+
+fn h_app_host() -> TlAppHost { return TlAppHost { script: Vec::new(), pos: 0 }; }
+fn h_term(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, apphost: &TlAppHost, si: i64, event: TlTermEvent, now_f: f64) {
+    let a: TlAction = tl_step_term_event(apphost, wa, wb, wc, wd, we, wf, si, now_f, event);
+    h_p(h_cat(tag, h_cat(h_s(" "), h_cat(h_action_desc(a), h_cat(h_s(" | "), h_state_desc(wa, wb, wc, wd, we, wf, si))))));
+}
+fn h_script_push(host: &TlAppHost, kind: i64, text: Str) {
+    host.script.push(tl_app_script_entry(kind, text));
+}
+fn sec_step_term_a() {
+    h_p(tl_s("== step-term-a"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let apphost: TlAppHost = h_app_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_term(tl_s("st01"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_esc(), 100.0);
+    h_script_push(&apphost, 2, tl_s("hello"));
+    h_set_now(&host, 2000, 100.0);
+    h_term(tl_s("st02"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_enter(), 100.0);
+    h_script_push(&apphost, 2, tl_s("again"));
+    h_term(tl_s("st03"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_enter(), 100.5);
+    h_term(tl_s("st04"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_esc(), 101.0);
+    h_term(tl_s("st05"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_esc(), 105.5);
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si2, 2000, 100.0);
+    h_term(tl_s("st06"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si2, k_esc(), 101.0);
+    h_term(tl_s("st07"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si2, k_esc(), 106.0);
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si3, 2000, 100.0);
+    h_term(tl_s("st08"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si3, k_esc(), 101.0);
+    h_term(tl_s("st09"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si3, k_esc(), 106.5);
+    h_term(tl_s("st10"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si3, k_esc(), 107.0);
+    let si4: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si4, 2000, 100.0);
+    h_term(tl_s("st11"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si4, k_esc_mods(m_shift()), 101.0);
+    let si5: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_script_push(&apphost, 3, tl_s("theme"));
+    h_term(tl_s("st12"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si5, k_other(), 100.0);
+    h_script_push(&apphost, 1, tl_s(""));
+    h_term(tl_s("st13"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si5, k_other(), 100.0);
+    let si6: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_term(tl_s("st14"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::Resize(0, 0), 100.0);
+    h_term(tl_s("st15"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::Resize(120, 40), 100.0);
+    h_term(tl_s("st16"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::Mouse(5, 7), 100.0);
+    h_term(tl_s("st17"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::Hover(1, 2), 100.0);
+    h_term(tl_s("st18"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::PasteStart, 100.0);
+    h_term(tl_s("st19"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::PasteEnd, 100.0);
+    h_term(tl_s("st20"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si6, TlTermEvent::End, 100.0);
+}
+fn sec_step_term_b() {
+    h_p(tl_s("== step-term-b"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let apphost: TlAppHost = h_app_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("edit"), h_strs0(), Some(h_strs1(tl_s("/a/*"))), h_pairs0(), None, None, None);
+    let si: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_term(tl_s("st21"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_arrow(1), 100.0);
+    h_term(tl_s("st22"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, TlTermEvent::Resize(90, 30), 100.0);
+    h_term(tl_s("st23"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, TlTermEvent::Mouse(1, 1), 100.0);
+    h_term(tl_s("st24"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, TlTermEvent::End, 100.0);
+    h_term(tl_s("st25"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, TlTermEvent::PasteStart, 100.0);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si, 2000, 100.0);
+    h_term(tl_s("st26"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si, k_esc(), 101.0);
+    let opts: TlTuiOpts = h_opts();
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let e1: TlAppScriptEntry = tl_app_script_entry(0, tl_s(""));
+    e1.set_input = true;
+    e1.input = tl_s("typed");
+    e1.set_mode = 1;
+    e1.dialog_kind = 2;
+    e1.dialog = TlDialog { id: tl_s("dlg1"), lines: h_strs2(tl_s("line1"), tl_s("line2")) };
+    e1.leader = 2;
+    apphost.script.push(e1);
+    h_term(tl_s("st27"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si2, k_ascii(97, m0()), 100.0);
+    let e2: TlAppScriptEntry = tl_app_script_entry(0, tl_s(""));
+    e2.set_mode = 0;
+    e2.dialog_kind = 1;
+    e2.leader = 0;
+    apphost.script.push(e2);
+    h_term(tl_s("st28"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si2, k_ascii(98, m0()), 100.0);
+    h_term(tl_s("st29"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si2, k_ascii(99, m0()), 100.0);
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si3, 100.0);
+    h_p(h_cat(h_s("tk01 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si3, 2000, 100.0);
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si3, 100.5);
+    h_p(h_cat(h_s("tk02 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si3, 101.0);
+    h_p(h_cat(h_s("tk03 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    h_term(tl_s("tk04"), &wa, &wb, &wc, &wd, &we, &wf, &apphost, si3, k_esc(), 102.0);
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si3, 107.0);
+    h_p(h_cat(h_s("tk05 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si3, 107.5);
+    h_p(h_cat(h_s("tk06 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si3)));
+    let si4: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    wb.states[si4].armed_bits = Some(f64_to_bits(100.0));
+    tl_tick(&wa, &wb, &wc, &wd, &we, &wf, si4, 200.0);
+    h_p(h_cat(h_s("tk07 "), h_state_desc(&wa, &wb, &wc, &wd, &we, &wf, si4)));
+}
+
+// ---------- sections: transcript / body window / render ----------
+
+fn h_tcs1(a: TnToolContent) -> Vec<TnToolContent> { let v: Vec<TnToolContent> = Vec::new(); v.push(a); return v; }
+fn h_push_rsn(c: &Vec<TnContent>) { c.push(c_rsn(tl_s("thinking hard"), Some(1100), Some(1200))); }
+fn h_push_text(c: &Vec<TnContent>) { c.push(c_text(tl_s("answer one"))); }
+fn h_push_tool(c: &Vec<TnContent>, we: &TlWorldE) { c.push(c_tool_done(we, tl_s("t1"), tl_s("read"), jfields1(tl_s("path"), jstr(tl_s("/x"))), h_tcs1(tc_text(tl_s("file body"))), Some(jfields1(tl_s("lines"), jint(3))), 1300, 1350, 1400)); }
+fn h_hist_content(we: &TlWorldE) -> Vec<TnContent> {
+    let c1: Vec<TnContent> = Vec::new();
+    h_push_rsn(&c1);
+    h_push_text(&c1);
+    h_push_tool(&c1, we);
+    return c1;
+}
+fn h_hist_state(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts) -> i64 {
+    h_set_now(host, 1000, 100.0);
+    tl_session_add_user(host, &wa.sessions, ses, tl_s("first question"));
+    let c1: Vec<TnContent> = h_hist_content(we);
+    let m: TlModelRef = h_model();
+    tl_session_add_message(&wa.sessions, ses, h_asst(host, tl_s("build"), m, c1, 1500), 1500);
+    h_set_now(host, 1600, 100.0);
+    tl_session_add_user(host, &wa.sessions, ses, tl_s("second question"));
+    return h_state(wa, wb, wc, wd, we, wf, host, ses, opts);
+}
+fn sec_transcript() {
+    h_p(tl_s("== transcript"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si_home: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_lines(tl_s("tr01"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, None, None, 80, 24));
+    h_lines(tl_s("tr02"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, None, None, 80, 6));
+    h_lines(tl_s("tr03"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, None, None, 80, 3));
+    h_p(h_cat(h_s("tr04 total="), h_i(tl_transcript_total(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, None, None, 80, 24))));
+    let si: i64 = h_hist_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_lines(tl_s("tr05"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, 80, 24));
+    h_p(h_cat(h_s("tr06 total="), h_i(tl_transcript_total(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, 80, 24))));
+    let o2: TlTuiOpts = h_opts();
+    o2.model_label = tl_s("GPT-5");
+    o2.tps_show = false;
+    o2.thinking_show = true;
+    o2.session_verbosity = tl_s("medium");
+    o2.session_grouping_auto = false;
+    o2.session_markdown_source = true;
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o2);
+    h_lines(tl_s("tr07"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si2, None, Some(2), Some(1), 80, 24));
+    let o3: TlTuiOpts = h_opts();
+    o3.session_verbosity = tl_s("high");
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o3);
+    h_lines(tl_s("tr08"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si3, Some(false), Some(1), Some(0), 80, 24));
+    let o4: TlTuiOpts = h_opts();
+    o4.session_verbosity = tl_s("weird");
+    let si4: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o4);
+    h_lines(tl_s("tr09"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si4, None, Some(0), None, 80, 24));
+    let si5: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    wb.states[si5].expanded_reasoning_groups.push(tl_s("g1"));
+    wb.states[si5].expanded_reasoning_groups.push(tl_s("g2"));
+    h_lines(tl_s("tr10"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si5, None, None, None, 80, 24));
+    let si6: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2000, 100.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2100, ev_text_start(tl_s("x1")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2200, ev_text_delta(tl_s("x1"), tl_s("streaming answer")));
+    wb.states[si6].frame = 7;
+    h_lines(tl_s("tr11"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, None, None, None, 80, 24));
+    h_p(h_cat(h_s("tr12 total="), h_i(tl_transcript_total(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, None, None, None, 80, 24))));
+    h_lines(tl_s("tr13"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, 80, 5));
+    h_lines(tl_s("tr14"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, 1, 24));
+    h_lines(tl_s("tr15"), tl_transcript_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, 0, 24));
+}
+fn sec_body_window() {
+    h_p(tl_s("== body-window"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_hist_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let pending0: Vec<Str> = Vec::new();
+    h_lines(tl_s("bw01"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 10, None));
+    h_lines(tl_s("bw02"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 10, Some(0)));
+    h_lines(tl_s("bw03"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 10, Some(3)));
+    h_lines(tl_s("bw04"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 10, Some(999)));
+    h_lines(tl_s("bw05"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 0, None));
+    h_lines(tl_s("bw06"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending0, 80, 100, None));
+    let pending2: Vec<Str> = Vec::new();
+    pending2.push(tl_s("PENDING-1"));
+    pending2.push(tl_s("PENDING-2"));
+    h_lines(tl_s("bw07"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, None, None, None, pending2, 80, 10, None));
+    h_lines(tl_s("bw08"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, Some(tl_s("msg_gen2")), None, None, pending2, 80, 10, Some(0)));
+    let si6: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2000, 100.0);
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2100, ev_text_start(tl_s("x1")));
+    h_feed(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, 2200, ev_text_delta(tl_s("x1"), tl_s("live text")));
+    wb.states[si6].frame = 7;
+    h_lines(tl_s("bw09"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, None, None, None, None, pending0, 80, 10, None));
+    h_lines(tl_s("bw10"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si6, None, None, None, None, pending2, 80, 3, Some(2)));
+    let ses2: i64 = h_session(&wa, &host, tl_s("ses2"), None);
+    let si_home: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses2, &opts);
+    h_lines(tl_s("bw11"), tl_transcript_body_window(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, None, None, None, pending0, 80, 10, None));
+}
+
+fn sec_render_a() {
+    h_p(tl_s("== render-a"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_hist_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_lines(tl_s("rn01"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, 80, 24));
+    h_lines(tl_s("rn02"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, Some(false), 80, 24));
+    h_lines(tl_s("rn03"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, 40, 10));
+    let ses2: i64 = h_session(&wa, &host, tl_s("ses2"), None);
+    let si_home: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses2, &opts);
+    h_lines(tl_s("rn04"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home, None, 80, 24));
+    let si_dlg: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    wb.states[si_dlg].app.dialog = Some(TlDialog { id: tl_s("dlg1"), lines: h_strs2(tl_s("dialog line one"), tl_s("dialog line two")) });
+    h_lines(tl_s("rn05"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_dlg, None, 80, 24));
+    h_lines(tl_s("rn06"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_dlg, None, 30, 2));
+    let req: TlPermRequest = h_req_full(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("read"), h_strs1(tl_s("/f.txt")), None, h_pairs0(), None, None, None);
+    let si_perm: i64 = h_perm_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, req);
+    h_lines(tl_s("rn07"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_perm, None, 80, 24));
+    let frames: Vec<i64> = Vec::new();
+    frames.push(0); frames.push(1); frames.push(7); frames.push(8); frames.push(16); frames.push(17); frames.push(23); frames.push(24); frames.push(30); frames.push(53); frames.push(54); frames.push(55); frames.push(0 - 1);
+    let fi: i64 = 0;
+    while fi < len(frames) {
+        let si_r: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+        h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si_r, 2000, 100.0);
+        wb.states[si_r].frame = frames[fi];
+        h_lines(h_cat(h_s("rnF"), h_i(frames[fi])), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_r, None, 80, 24));
+        fi = fi + 1;
+    }
+    let si_armed: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_begin(&host, &wa, &wb, &wc, &wd, &we, &wf, si_armed, 2000, 100.0);
+    wb.states[si_armed].armed_bits = Some(f64_to_bits(101.0));
+    h_lines(tl_s("rn08"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_armed, None, 80, 24));
+    h_lines(tl_s("rn09"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si_armed, Some(false), 80, 24));
+    h_lines(tl_s("rn10"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, 2500, 30));
+    h_lines(tl_s("rn11"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, 80, 1));
+    h_lines(tl_s("rn12"), tl_render_lines(&host, &wa, &wb, &wc, &wd, &we, &wf, si, None, 80, 0));
+    let img: TlImage = tl_image_of_state(&host, &wa, &wb, &wc, &wd, &we, &wf, si);
+    h_p(h_cat(h_cat(h_s("rn13 IMG bg="), h_color_desc(img.bg)), h_cat(h_s(" w="), h_cat(h_i(img.width), h_cat(h_s(" h="), h_i(img.height))))));
+    h_lines(tl_s("rn13"), img.lines);
+    let img2: TlImage = tl_image_of_state(&host, &wa, &wb, &wc, &wd, &we, &wf, si_home);
+    h_p(h_cat(h_cat(h_s("rn14 IMG bg="), h_color_desc(img2.bg)), h_cat(h_s(" w="), h_cat(h_i(img2.width), h_cat(h_s(" h="), h_i(img2.height))))));
+    h_lines(tl_s("rn14"), img2.lines);
+}
+fn sec_render_b() {
+    h_p(tl_s("== render-b"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let si: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    h_p(h_cat(h_s("cu01 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.tui.input = tl_s("hello");
+    h_p(h_cat(h_s("cu02 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.tui.input = tl_s("你好");
+    h_p(h_cat(h_s("cu03 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.width = 43;
+    wb.states[si].app.tui.input = tl_s("ab");
+    h_p(h_cat(h_s("cu04 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.width = 44;
+    h_p(h_cat(h_s("cu05 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.height = 3;
+    h_p(h_cat(h_s("cu06 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.width = 10;
+    wb.states[si].app.height = 24;
+    wb.states[si].app.tui.input = tl_s("0123456789abcdef");
+    h_p(h_cat(h_s("cu07 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.dialog = Some(TlDialog { id: tl_s("d"), lines: h_strs0() });
+    h_p(h_cat(h_s("cu08 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    wb.states[si].app.dialog = None;
+    let req: TlPermRequest = h_req(&wa, &wb, &wc, &wd, &we, &wf, tl_s("r1"), tl_s("read"));
+    tl_request_permission(&wa, &wb, &wc, &wd, &we, &wf, si, req);
+    h_p(h_cat(h_s("cu09 "), h_cursor_desc(tl_cursor_of_state(&wa, &wb, &wc, &wd, &we, &wf, si))));
+    let ac_cases: Vec<Option<Str>> = Vec::new();
+    let none_str2: Option<Str> = None; ac_cases.push(none_str2);
+    ac_cases.push(Some(tl_s("#ff0000")));
+    ac_cases.push(Some(tl_s("#abc")));
+    ac_cases.push(Some(tl_s("#abcd")));
+    ac_cases.push(Some(tl_s("#aabbccdd")));
+    ac_cases.push(Some(tl_s("transparent")));
+    ac_cases.push(Some(tl_s("#xyz")));
+    ac_cases.push(Some(tl_s("red")));
+    ac_cases.push(Some(tl_s("")));
+    let ai: i64 = 0;
+    while ai < len(ac_cases) {
+        let o: TlTuiOpts = h_opts();
+        o.agent_color_override = ac_cases[ai];
+        let si_a: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o);
+        h_p(h_cat(h_cat(h_s("ac"), h_i(ai)), h_cat(h_s(" "), h_color_desc(tl_agent_color(&wb.states[si_a].app.tui, &wd.themes[wb.states[si_a].app.tui.theme_idx])))));
+        ai = ai + 1;
+    }
+    let idx_cases: Vec<i64> = Vec::new();
+    idx_cases.push(0); idx_cases.push(1); idx_cases.push(2); idx_cases.push(3); idx_cases.push(4); idx_cases.push(7);
+    let ii: i64 = 0;
+    while ii < len(idx_cases) {
+        let o: TlTuiOpts = h_opts();
+        o.agent_index = Some(idx_cases[ii]);
+        let si_a: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o);
+        h_p(h_cat(h_cat(h_s("acI"), h_i(idx_cases[ii])), h_cat(h_s(" "), h_color_desc(tl_agent_color(&wb.states[si_a].app.tui, &wd.themes[wb.states[si_a].app.tui.theme_idx])))));
+        ii = ii + 1;
+    }
+    let o_light: TlTuiOpts = h_opts();
+    o_light.theme_idx = 1;
+    let si_l: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &o_light);
+    h_p(h_cat(h_s("acL "), h_color_desc(tl_agent_color(&wb.states[si_l].app.tui, &wd.themes[1]))));
+    let kframes: Vec<i64> = Vec::new();
+    kframes.push(0); kframes.push(1); kframes.push(2); kframes.push(7); kframes.push(8); kframes.push(9); kframes.push(16); kframes.push(17); kframes.push(24); kframes.push(25); kframes.push(26); kframes.push(32); kframes.push(33); kframes.push(40); kframes.push(41); kframes.push(48); kframes.push(49); kframes.push(53); kframes.push(54); kframes.push(55); kframes.push(108); kframes.push(0 - 1); kframes.push(0 - 2);
+    let fg: TtColor = tl_agent_color(&wb.states[si].app.tui, &wd.themes[0]);
+    let ki: i64 = 0;
+    while ki < len(kframes) {
+        h_p(h_cat(h_cat(h_s("kr"), h_i(kframes[ki])), h_cat(h_s(" "), h_q(tl_knight_rider_line(true, &wd.themes[0], kframes[ki], fg)))));
+        ki = ki + 1;
+    }
+    let fg_l: TtColor = tl_agent_color(&wb.states[si_l].app.tui, &wd.themes[1]);
+    h_p(h_cat(h_s("krL "), h_q(tl_knight_rider_line(true, &wd.themes[1], 3, fg_l))));
+    h_p(h_cat(h_s("krN "), h_q(tl_knight_rider_line(false, &wd.themes[0], 3, fg))));
+    h_p(h_cat(h_s("ih1 "), h_q(tl_interrupt_hint(true, &wd.themes[0], false))));
+    h_p(h_cat(h_s("ih2 "), h_q(tl_interrupt_hint(true, &wd.themes[0], true))));
+    h_p(h_cat(h_s("ih3 "), h_q(tl_interrupt_hint(false, &wd.themes[0], true))));
+}
+
+// ---------- sections: drive / transport / run ----------
+
+fn h_req_desc(r: TlRequest) -> Str {
+    let out: Str = h_cat(h_s("ses="), r.session_id);
+    out = h_cat(out, h_cat(h_s(" prompt="), h_q(r.prompt)));
+    out = h_cat(out, h_cat(h_s(" agent="), r.agent));
+    out = h_cat(out, h_cat(h_s(" model="), tl_model_desc(r.model)));
+    return out;
+}
+fn h_drive_print(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, out: TlDriveOutcome) {
+    let line: Str = h_cat(tag, h_s(" DRIVE ok="));
+    line = h_cat(line, h_b(out.ok));
+    line = h_cat(line, h_cat(h_s(" err="), h_q(out.error)));
+    line = h_cat(line, h_cat(h_s(" renders="), h_i(out.renders)));
+    line = h_cat(line, h_cat(h_s(" settled="), out.settled_session_id));
+    line = h_cat(line, h_cat(h_s(" req="), h_req_desc(out.request)));
+    line = h_cat(line, h_cat(h_s(" asklog="), h_csv_s(out.ask_log)));
+    h_p(line);
+    h_p(h_cat(tag, h_cat(h_s(" "), h_state_desc(wa, wb, wc, wd, we, wf, out.state_idx))));
+}
+fn h_drive_host() -> TlDriveHost { return TlDriveHost { poll: Vec::new(), poll_pos: 0, asks: Vec::new(), ask_pos: 0 }; }
+fn h_run_host() -> TlRunHost {
+    return TlRunHost { isatty: false, cwd: tl_s("/work"), input_lines: Vec::new(), input_pos: 0, term_width: 80, term_height: 24, poll: TlPollHost { pending: Vec::new(), pending_pos: 0, term_events: Vec::new(), term_pos: 0 }, commands: Vec::new(), command_pos: 0, drive_steps: Vec::new(), drive_starts: Vec::new(), drive_lens: Vec::new(), drive_kinds: Vec::new(), drive_msgs: Vec::new(), drive_pos: 0 };
+}
+fn h_draw_log() -> TlDrawLog { return TlDrawLog { draws: 0, last_lines: Vec::new(), last_cursor: TlCursor { has: false, x: 0, y: 0 } }; }
+fn h_script() -> TlDriveScript { return TlDriveScript { steps: Vec::new(), result_kind: 0, result_msg: tl_s("") }; }
+fn h_s_emit_ts(s: &TlDriveScript, id: Str) { s.steps.push(TlDriveStep::Emit(TnEvent::TextStart(TnIdNative { id: id, native: 0 - 1 }))); }
+fn h_s_emit_td(s: &TlDriveScript, id: Str, text: Str) { s.steps.push(TlDriveStep::Emit(TnEvent::TextDelta(TnIdTextNative { id: id, text: text, native: 0 - 1 }))); }
+fn h_s_json(s: &TlDriveScript, j: Json) { s.steps.push(TlDriveStep::EmitJson(j)); }
+fn h_s_now(s: &TlDriveScript, ms: i64) { s.steps.push(TlDriveStep::SetNow(ms)); }
+fn h_s_ask(s: &TlDriveScript, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, id: Str, action: Str) {
+    s.steps.push(TlDriveStep::Ask(h_req(wa, wb, wc, wd, we, wf, id, action)));
+}
+fn h_ask(dh: &TlDriveHost, decision: i64, message: Option<Str>) {
+    let a: TlAskReply = TlAskReply { decision: decision, message: message };
+    dh.asks.push(a);
+}
+
+fn sec_drive_a() {
+    h_p(tl_s("== drive-a"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+    let drawlog: TlDrawLog = h_draw_log();
+    let si1: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc1: TlDriveScript = h_script();
+    h_s_now(&sc1, 2000);
+    h_s_json(&sc1, ev_text_start(tl_s("x1")));
+    h_s_now(&sc1, 2100);
+    h_s_json(&sc1, ev_text_delta(tl_s("x1"), tl_s("hi there")));
+    h_s_json(&sc1, ev_text_end(tl_s("x1")));
+    h_s_now(&sc1, 2200);
+    h_s_json(&sc1, ev_finish(tl_s("stop")));
+    h_set_now(&host, 2000, 100.0);
+    let out1: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc1.steps, 0, len(sc1.steps), sc1.result_kind, sc1.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si1, tl_s("prompt one"));
+    h_drive_print(tl_s("dv01"), &wa, &wb, &wc, &wd, &we, &wf, out1);
+    h_sess_print(tl_s("dv01"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    let si2: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc2: TlDriveScript = h_script();
+    h_s_now(&sc2, 2000);
+    h_s_json(&sc2, ev_text_start(tl_s("x1")));
+    h_s_json(&sc2, ev_text_delta(tl_s("x1"), tl_s("partial")));
+    sc2.result_kind = 1;
+    sc2.result_msg = tl_s("network down");
+    h_set_now(&host, 2000, 100.0);
+    let out2: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc2.steps, 0, len(sc2.steps), sc2.result_kind, sc2.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si2, tl_s("prompt two"));
+    h_drive_print(tl_s("dv02"), &wa, &wb, &wc, &wd, &we, &wf, out2);
+    let si3: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc3: TlDriveScript = h_script();
+    h_s_now(&sc3, 2000);
+    h_s_json(&sc3, ev_finish_detail(tl_s("error"), tl_s("quota exhausted")));
+    h_set_now(&host, 2000, 100.0);
+    let out3: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc3.steps, 0, len(sc3.steps), sc3.result_kind, sc3.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si3, tl_s("prompt three"));
+    h_drive_print(tl_s("dv03"), &wa, &wb, &wc, &wd, &we, &wf, out3);
+    let si4: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc4: TlDriveScript = h_script();
+    h_s_now(&sc4, 2000);
+    h_s_json(&sc4, ev_text_start(tl_s("x1")));
+    h_set_now(&host, 2000, 100.0);
+    let out4: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc4.steps, 0, len(sc4.steps), sc4.result_kind, sc4.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si4, tl_s("prompt four"));
+    h_drive_print(tl_s("dv04"), &wa, &wb, &wc, &wd, &we, &wf, out4);
+    let si5: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc5: TlDriveScript = h_script();
+    h_s_now(&sc5, 2000);
+    h_s_json(&sc5, ev_text_start(tl_s("x1")));
+    h_s_json(&sc5, ev_text_delta(tl_s("x1"), tl_s("before interrupt")));
+    h_s_json(&sc5, ev_text_delta(tl_s("x1"), tl_s("after")));
+    let dh5: TlDriveHost = h_drive_host();
+    dh5.poll.push(false);
+    dh5.poll.push(true);
+    h_set_now(&host, 2000, 100.0);
+    let out5: TlDriveOutcome = tl_drive(&host, &ah0, &dh5, &rh0.poll, &drawlog, 0, false, &sc5.steps, 0, len(sc5.steps), sc5.result_kind, sc5.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si5, tl_s("prompt five"));
+    h_drive_print(tl_s("dv05"), &wa, &wb, &wc, &wd, &we, &wf, out5);
+    h_sess_print(tl_s("dv05"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    let si6: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc6: TlDriveScript = h_script();
+    h_s_now(&sc6, 2000);
+    h_s_json(&sc6, ev_text_start(tl_s("x1")));
+    sc6.result_kind = 3;
+    h_set_now(&host, 2000, 100.0);
+    let out6: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc6.steps, 0, len(sc6.steps), sc6.result_kind, sc6.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si6, tl_s("prompt six"));
+    h_drive_print(tl_s("dv06"), &wa, &wb, &wc, &wd, &we, &wf, out6);
+    let si7: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc7: TlDriveScript = h_script();
+    h_s_now(&sc7, 2000);
+    h_s_json(&sc7, ev_text_start(tl_s("x1")));
+    sc7.result_kind = 2;
+    h_set_now(&host, 2000, 100.0);
+    let out7: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog, 0, false, &sc7.steps, 0, len(sc7.steps), sc7.result_kind, sc7.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si7, tl_s("prompt seven"));
+    h_drive_print(tl_s("dv07"), &wa, &wb, &wc, &wd, &we, &wf, out7);
+    h_sess_print(tl_s("dv07"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+}
+fn sec_drive_b() {
+    h_p(tl_s("== drive-b"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let drawlog8: TlDrawLog = h_draw_log();
+    dv08(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, &drawlog8);
+    dv09(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, &drawlog8);
+    dv10(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    dv11(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, &drawlog8);
+    dv12(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, &drawlog8);
+    dv13(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, &drawlog8);
+}
+fn dv08(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, drawlog8: &TlDrawLog) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let si8: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc8: TlDriveScript = h_script();
+    h_s_now(&sc8, 2000);
+    h_s_ask(&sc8, &wa, &wb, &wc, &wd, &we, &wf, tl_s("rq1"), tl_s("edit"));
+    h_s_ask(&sc8, &wa, &wb, &wc, &wd, &we, &wf, tl_s("rq2"), tl_s("shell"));
+    h_s_ask(&sc8, &wa, &wb, &wc, &wd, &we, &wf, tl_s("rq3"), tl_s("read"));
+    let dh8: TlDriveHost = h_drive_host();
+    h_ask(&dh8, 0, None);
+    h_ask(&dh8, 1, None);
+    h_ask(&dh8, 2, Some(tl_s("not now")));
+    h_s_json(&sc8, ev_finish(tl_s("stop")));
+    let drawlog8: TlDrawLog = h_draw_log();
+    h_set_now(&host, 2000, 100.0);
+    let out8: TlDriveOutcome = tl_drive(&host, &ah0, &dh8, &rh0.poll, &drawlog8, 0, false, &sc8.steps, 0, len(sc8.steps), sc8.result_kind, sc8.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si8, tl_s("prompt eight"));
+    h_drive_print(tl_s("dv08"), &wa, &wb, &wc, &wd, &we, &wf, out8);
+}
+fn dv09(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, drawlog8: &TlDrawLog) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let si9: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc9: TlDriveScript = h_script();
+    h_s_now(&sc9, 2000);
+    h_s_ask(&sc9, &wa, &wb, &wc, &wd, &we, &wf, tl_s("rq9"), tl_s("edit"));
+    h_s_json(&sc9, ev_finish(tl_s("stop")));
+    h_set_now(&host, 2000, 100.0);
+    let out9: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog8, 0, false, &sc9.steps, 0, len(sc9.steps), sc9.result_kind, sc9.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si9, tl_s("prompt nine"));
+    h_drive_print(tl_s("dv09"), &wa, &wb, &wc, &wd, &we, &wf, out9);
+}
+fn dv10(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let si10: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc10: TlDriveScript = h_script();
+    h_s_now(&sc10, 2000);
+    h_s_json(&sc10, ev_text_start(tl_s("x1")));
+    h_s_json(&sc10, ev_text_delta(tl_s("x1"), tl_s("drawn")));
+    h_s_json(&sc10, ev_finish(tl_s("stop")));
+    let drawlog10: TlDrawLog = h_draw_log();
+    h_set_now(&host, 2000, 100.0);
+    let out10: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog10, 0, true, &sc10.steps, 0, len(sc10.steps), sc10.result_kind, sc10.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si10, tl_s("prompt ten"));
+    h_drive_print(tl_s("dv10"), &wa, &wb, &wc, &wd, &we, &wf, out10);
+    h_p(h_cat(h_s("dv10 draws="), h_i(drawlog10.draws)));
+    h_lines(tl_s("dv10last"), drawlog10.last_lines);
+    h_p(h_cat(h_s("dv10cursor "), h_cursor_desc(drawlog10.last_cursor)));
+}
+fn dv11(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, drawlog8: &TlDrawLog) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let si11: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc11: TlDriveScript = h_script();
+    h_s_now(&sc11, 2000);
+    h_s_json(&sc11, ev_unknown());
+    h_s_json(&sc11, ev_tis(tl_s("t1"), tl_s("read")));
+    h_s_json(&sc11, ev_tid(tl_s("t1"), tl_s("read"), tl_s("{\"pa")));
+    h_s_json(&sc11, ev_tie(tl_s("t1"), tl_s("read")));
+    h_s_now(&sc11, 2100);
+    h_s_json(&sc11, ev_tool_result(tl_s("t1"), tl_s("read"), jstr(tl_s("ok"))));
+    h_s_json(&sc11, ev_finish_u(tl_s("stop"), j_usage_full()));
+    h_set_now(&host, 2000, 100.0);
+    let out11: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog8, 0, false, &sc11.steps, 0, len(sc11.steps), sc11.result_kind, sc11.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si11, tl_s("prompt eleven"));
+    h_drive_print(tl_s("dv11"), &wa, &wb, &wc, &wd, &we, &wf, out11);
+    h_sess_print(tl_s("dv11"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+}
+fn dv12(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, drawlog8: &TlDrawLog) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let si12: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc12: TlDriveScript = h_script();
+    h_s_now(&sc12, 2000);
+    h_s_emit_ts(&sc12, tl_s("x1"));
+    h_s_emit_td(&sc12, tl_s("x1"), tl_s("direct"));
+    h_s_json(&sc12, ev_finish(tl_s("stop")));
+    h_set_now(&host, 2000, 100.0);
+    let out12: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog8, 0, false, &sc12.steps, 0, len(sc12.steps), sc12.result_kind, sc12.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si12, tl_s("prompt twelve"));
+    h_drive_print(tl_s("dv12"), &wa, &wb, &wc, &wd, &we, &wf, out12);
+}
+fn dv13(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, drawlog8: &TlDrawLog) {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+
+    let ses_b: i64 = h_session(&wa, &host, tl_s("sesB"), None);
+    let si13: i64 = h_state(&wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts);
+    let sc13: TlDriveScript = h_script();
+    h_s_now(&sc13, 2000);
+    h_s_json(&sc13, ev_text_start(tl_s("x1")));
+    h_s_json(&sc13, ev_finish(tl_s("stop")));
+    wb.states[si13].app.tui.session_idx = ses_b;
+    h_set_now(&host, 2000, 100.0);
+    let out13: TlDriveOutcome = tl_drive(&host, &ah0, &dh0, &rh0.poll, &drawlog8, 0, false, &sc13.steps, 0, len(sc13.steps), sc13.result_kind, sc13.result_msg, &wa, &wb, &wc, &wd, &we, &wf, si13, tl_s("prompt thirteen"));
+    h_drive_print(tl_s("dv13"), &wa, &wb, &wc, &wd, &we, &wf, out13);
+    h_sess_print(tl_s("dv13A"), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    h_sess_print(tl_s("dv13B"), &wa, &wb, &wc, &wd, &we, &wf, ses_b);
+}
+fn h_tp_case(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, host: &TlHost, ses: i64, opts: &TlTuiOpts, stream_ok: bool, perr: TlProviderError) {
+    let si: i64 = h_state(wa, wb, wc, wd, we, wf, host, ses, opts);
+    let request: TlRequest = tl_request_of_prompt(wa, wb, wc, wd, we, wf, si, tl_s("tp prompt"));
+    let out: TlProviderOutcome = tl_transport_of_provider(host, request, stream_ok, perr);
+    let line: Str = h_cat(tag, h_s(" TP ok="));
+    line = h_cat(line, h_b(out.ok));
+    line = h_cat(line, h_cat(h_s(" err="), h_q(out.error)));
+    line = h_cat(line, h_cat(h_s(" built="), h_q(out.built)));
+    h_p(line);
+    if !stream_ok {
+        h_begin(host, wa, wb, wc, wd, we, wf, si, 2000, 100.0);
+        h_set_now(host, 2000, 100.0);
+        let _r: Option<Str> = tl_fail_turn(host, wa, wb, wc, wd, we, wf, si, perr.message);
+        h_sess_print(tag, wa, wb, wc, wd, we, wf, ses);
+    };
+}
+fn sec_transport() {
+    h_p(tl_s("== transport"));
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let opts: TlTuiOpts = h_opts();
+    let pe0: TlProviderError = TlProviderError { message: tl_s(""), problem: tl_s(""), status: None, retry_after_ms: None };
+    h_tp_case(tl_s("tp01"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, true, pe0);
+    let pe1: TlProviderError = TlProviderError { message: tl_s("quota hit"), problem: tl_s("quota"), status: Some(429), retry_after_ms: Some(5000) };
+    h_tp_case(tl_s("tp02"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe1);
+    let pe2: TlProviderError = TlProviderError { message: tl_s("bad key"), problem: tl_s("auth"), status: Some(401), retry_after_ms: Some(1000) };
+    h_tp_case(tl_s("tp03"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe2);
+    let pe3: TlProviderError = TlProviderError { message: tl_s("weird failure"), problem: tl_s("weird"), status: None, retry_after_ms: None };
+    h_tp_case(tl_s("tp04"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe3);
+    let pe4: TlProviderError = TlProviderError { message: tl_s("slow down"), problem: tl_s("rate-limit"), status: Some(429), retry_after_ms: Some(2000) };
+    h_tp_case(tl_s("tp05"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe4);
+    let pe5: TlProviderError = TlProviderError { message: tl_s("boom"), problem: tl_s("internal"), status: Some(500), retry_after_ms: Some(300) };
+    h_tp_case(tl_s("tp05b"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe5);
+    let pe6: TlProviderError = TlProviderError { message: tl_s("denied"), problem: tl_s("provider.auth"), status: Some(403), retry_after_ms: Some(50) };
+    h_tp_case(tl_s("tp06"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe6);
+    let pe7: TlProviderError = TlProviderError { message: tl_s("stopped"), problem: tl_s("aborted"), status: None, retry_after_ms: None };
+    h_tp_case(tl_s("tp06b"), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe7);
+    let probs: Vec<Str> = Vec::new();
+    probs.push(tl_s("provider-configuration")); probs.push(tl_s("timeout")); probs.push(tl_s("unknown-provider")); probs.push(tl_s("context-overflow")); probs.push(tl_s("content-filter")); probs.push(tl_s("invalid-output")); probs.push(tl_s("unsupported")); probs.push(tl_s("compaction.failed")); probs.push(tl_s("tool.broken")); probs.push(tl_s("output-limit"));
+    let pi: i64 = 0;
+    while pi < len(probs) {
+        let pe_p: TlProviderError = TlProviderError { message: h_cat(h_s("m"), h_i(pi)), problem: probs[pi], status: None, retry_after_ms: None };
+        h_tp_case(h_cat(h_s("tp07."), h_i(pi)), &wa, &wb, &wc, &wd, &we, &wf, &host, ses, &opts, false, pe_p);
+        pi = pi + 1;
+    }
+}
+
+fn h_new_drive(rh: &TlRunHost) -> i64 {
+    rh.drive_starts.push(len(rh.drive_steps));
+    rh.drive_lens.push(0);
+    rh.drive_kinds.push(0);
+    rh.drive_msgs.push(tl_s(""));
+    return len(rh.drive_starts) - 1;
+}
+fn h_r_now(rh: &TlRunHost, sidx: i64, ms: i64) {
+    rh.drive_steps.push(TlDriveStep::SetNow(ms));
+    rh.drive_lens[sidx] = rh.drive_lens[sidx] + 1;
+}
+fn h_r_json(rh: &TlRunHost, sidx: i64, j: Json) {
+    rh.drive_steps.push(TlDriveStep::EmitJson(j));
+    rh.drive_lens[sidx] = rh.drive_lens[sidx] + 1;
+}
+fn h_r_ask(rh: &TlRunHost, sidx: i64, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, id: Str, action: Str) {
+    rh.drive_steps.push(TlDriveStep::Ask(h_req(wa, wb, wc, wd, we, wf, id, action)));
+    rh.drive_lens[sidx] = rh.drive_lens[sidx] + 1;
+}
+fn h_r_result(rh: &TlRunHost, sidx: i64, kind: i64, msg: Str) {
+    rh.drive_kinds[sidx] = kind;
+    rh.drive_msgs[sidx] = msg;
+}
+fn h_run_opts() -> TlRunOpts {
+    return TlRunOpts { agent: None, model: Some(tl_s("m1")), provider: Some(tl_s("p1")), variant: None, directory: None, theme_idx: None, color_enabled: None };
+}
+fn h_run_print(tag: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, out: TlRunOutcome) {
+    let line: Str = h_cat(tag, h_s(" RUN rc="));
+    line = h_cat(line, h_i(out.code));
+    line = h_cat(line, h_cat(h_s(" drives="), h_i(out.drive_count)));
+    line = h_cat(line, h_cat(h_s(" draws="), h_i(out.draws)));
+    h_p(line);
+    h_p(h_cat(tag, h_cat(h_s(" "), h_state_desc(wa, wb, wc, wd, we, wf, out.state_idx))));
+    h_lines(h_cat(tag, h_s("last")), out.last_lines);
+    h_p(h_cat(tag, h_cat(h_s("cursor "), h_cursor_desc(out.last_cursor))));
+    let i: i64 = 0;
+    while i < len(wa.sessions) {
+        h_sess_print(h_cat(tag, h_cat(h_s("s"), h_i(i))), wa, wb, wc, wd, we, wf, i);
+        i = i + 1;
+    }
+}
+fn sec_run_nontty() {
+    h_p(tl_s("== run-nontty"));
+    run01();
+    run02();
+    run03();
+    run04();
+    run05();
+}
+fn run01() {
+
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+    let ropts: TlRunOpts = h_run_opts();
+    let rh1: TlRunHost = h_run_host();
+    rh1.input_lines.push(tl_s(""));
+    rh1.input_lines.push(tl_s("  hello world  "));
+    rh1.input_lines.push(tl_s("   "));
+    rh1.input_lines.push(tl_s("/clear"));
+    rh1.input_lines.push(tl_s("after clear"));
+    let sc1: i64 = h_new_drive(&rh1);
+    h_r_now(&rh1, sc1, 2000);
+    h_r_json(&rh1, sc1, ev_finish(tl_s("stop")));
+        let sc1b: i64 = h_new_drive(&rh1);
+    h_r_now(&rh1, sc1b, 3000);
+    h_r_json(&rh1, sc1b, ev_finish(tl_s("stop")));
+        h_set_now(&host, 1000, 100.0);
+    let out1: TlRunOutcome = tl_run(&host, &ah0, &dh0, &rh1, ropts, &wa, &wb, &wc, &wd, &we, &wf, ses);
+    h_run_print(tl_s("run01"), &wa, &wb, &wc, &wd, &we, &wf, out1);
+}
+fn run02() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa2: TlWorldA = tl_world_a_new();
+    let wb2: TlWorldB = tl_world_b_new();
+    let wc2: TlWorldC = tl_world_c_new();
+    let wd2: TlWorldD = tl_world_d_new();
+    let we2: TlWorldE = tl_world_e_new();
+    let wf2: TlWorldF = tl_world_f_new();
+    h_worlds(&wd2);
+    let host2: TlHost = h_host();
+    let ses2: i64 = h_session_ws(&wa2, &host2, tl_s("ses_existing"), None, tl_s("ws1"));
+    let ropts2: TlRunOpts = h_run_opts();
+    ropts2.directory = Some(tl_s("/elsewhere"));
+    ropts2.agent = Some(tl_s("plan"));
+    ropts2.variant = Some(tl_s("fast"));
+    ropts2.theme_idx = Some(1);
+    ropts2.color_enabled = Some(false);
+    let rh2: TlRunHost = h_run_host();
+    rh2.input_lines.push(tl_s("/new"));
+    rh2.input_lines.push(tl_s("in new session"));
+    let sc2: i64 = h_new_drive(&rh2);
+    h_r_now(&rh2, sc2, 2000);
+    h_r_json(&rh2, sc2, ev_finish(tl_s("stop")));
+        h_set_now(&host2, 1000, 100.0);
+    let out2: TlRunOutcome = tl_run(&host2, &ah0, &dh0, &rh2, ropts2, &wa2, &wb2, &wc2, &wd2, &we2, &wf2, ses2);
+    h_run_print(tl_s("run02"), &wa2, &wb2, &wc2, &wd2, &we2, &wf2, out2);
+}
+fn run03() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa3: TlWorldA = tl_world_a_new();
+    let wb3: TlWorldB = tl_world_b_new();
+    let wc3: TlWorldC = tl_world_c_new();
+    let wd3: TlWorldD = tl_world_d_new();
+    let we3: TlWorldE = tl_world_e_new();
+    let wf3: TlWorldF = tl_world_f_new();
+    h_worlds(&wd3);
+    let host3: TlHost = h_host();
+    let ses3: i64 = h_session(&wa3, &host3, tl_s("ses1"), None);
+    let rh3: TlRunHost = h_run_host();
+    h_set_now(&host3, 1000, 100.0);
+    let out3: TlRunOutcome = tl_run(&host3, &ah0, &dh0, &rh3, h_run_opts(), &wa3, &wb3, &wc3, &wd3, &we3, &wf3, ses3);
+    h_run_print(tl_s("run03"), &wa3, &wb3, &wc3, &wd3, &we3, &wf3, out3);
+}
+fn run04() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa4: TlWorldA = tl_world_a_new();
+    let wb4: TlWorldB = tl_world_b_new();
+    let wc4: TlWorldC = tl_world_c_new();
+    let wd4: TlWorldD = tl_world_d_new();
+    let we4: TlWorldE = tl_world_e_new();
+    let wf4: TlWorldF = tl_world_f_new();
+    h_worlds(&wd4);
+    let host4: TlHost = h_host();
+    let ses4: i64 = h_session(&wa4, &host4, tl_s("ses1"), None);
+    let rh4: TlRunHost = h_run_host();
+    rh4.input_lines.push(tl_s("  /clear  "));
+    rh4.input_lines.push(tl_s("/clear now"));
+    let sc4: i64 = h_new_drive(&rh4);
+    h_r_now(&rh4, sc4, 2000);
+    h_r_json(&rh4, sc4, ev_finish(tl_s("stop")));
+        h_set_now(&host4, 1000, 100.0);
+    let out4: TlRunOutcome = tl_run(&host4, &ah0, &dh0, &rh4, h_run_opts(), &wa4, &wb4, &wc4, &wd4, &we4, &wf4, ses4);
+    h_run_print(tl_s("run04"), &wa4, &wb4, &wc4, &wd4, &we4, &wf4, out4);
+}
+fn run05() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa5: TlWorldA = tl_world_a_new();
+    let wb5: TlWorldB = tl_world_b_new();
+    let wc5: TlWorldC = tl_world_c_new();
+    let wd5: TlWorldD = tl_world_d_new();
+    let we5: TlWorldE = tl_world_e_new();
+    let wf5: TlWorldF = tl_world_f_new();
+    h_worlds(&wd5);
+    let host5: TlHost = h_host();
+    let ses5: i64 = h_session(&wa5, &host5, tl_s("ses1"), None);
+    let rh5: TlRunHost = h_run_host();
+    rh5.input_lines.push(tl_s("will fail"));
+    rh5.input_lines.push(tl_s("second prompt"));
+    let sc5: i64 = h_new_drive(&rh5);
+    h_r_now(&rh5, sc5, 2000);
+    h_r_result(&rh5, sc5, 1, tl_s("boom"));
+        let sc5b: i64 = h_new_drive(&rh5);
+    h_r_now(&rh5, sc5b, 3000);
+    h_r_json(&rh5, sc5b, ev_finish(tl_s("stop")));
+        h_set_now(&host5, 1000, 100.0);
+    let out5: TlRunOutcome = tl_run(&host5, &ah0, &dh0, &rh5, h_run_opts(), &wa5, &wb5, &wc5, &wd5, &we5, &wf5, ses5);
+    h_run_print(tl_s("run05"), &wa5, &wb5, &wc5, &wd5, &we5, &wf5, out5);
+}
+fn sec_run_tty() {
+    h_p(tl_s("== run-tty"));
+    run10();
+    run11();
+    run12();
+    run13();
+    run14();
+    run15();
+}
+fn run10() {
+
+    let wa: TlWorldA = tl_world_a_new();
+    let wb: TlWorldB = tl_world_b_new();
+    let wc: TlWorldC = tl_world_c_new();
+    let wd: TlWorldD = tl_world_d_new();
+    let we: TlWorldE = tl_world_e_new();
+    let wf: TlWorldF = tl_world_f_new();
+    h_worlds(&wd);
+    let host: TlHost = h_host();
+    let ses: i64 = h_session(&wa, &host, tl_s("ses1"), None);
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+    let rh0: TlRunHost = h_run_host();
+    let rh10: TlRunHost = h_run_host();
+    rh10.isatty = true;
+    rh10.poll.term_events.push(k_enter());
+    rh10.poll.term_events.push(TlTermEvent::End);
+    let ah10: TlAppHost = h_app_host();
+    h_script_push(&ah10, 2, tl_s("tty prompt"));
+    let sc10: i64 = h_new_drive(&rh10);
+    h_r_now(&rh10, sc10, 2000);
+    h_r_json(&rh10, sc10, ev_text_start(tl_s("x1")));
+    h_r_json(&rh10, sc10, ev_finish(tl_s("stop")));
+        h_set_now(&host, 1000, 100.0);
+    let out10: TlRunOutcome = tl_run(&host, &ah10, &dh0, &rh10, h_run_opts(), &wa, &wb, &wc, &wd, &we, &wf, ses);
+    h_run_print(tl_s("run10"), &wa, &wb, &wc, &wd, &we, &wf, out10);
+}
+fn run11() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa11: TlWorldA = tl_world_a_new();
+    let wb11: TlWorldB = tl_world_b_new();
+    let wc11: TlWorldC = tl_world_c_new();
+    let wd11: TlWorldD = tl_world_d_new();
+    let we11: TlWorldE = tl_world_e_new();
+    let wf11: TlWorldF = tl_world_f_new();
+    h_worlds(&wd11);
+    let host11: TlHost = h_host();
+    let ses11: i64 = h_session(&wa11, &host11, tl_s("ses1"), None);
+    let rh11: TlRunHost = h_run_host();
+    rh11.isatty = true;
+    rh11.poll.term_events.push(k_other());
+    rh11.poll.term_events.push(k_other());
+    let ah11: TlAppHost = h_app_host();
+    h_script_push(&ah11, 3, tl_s("theme"));
+    h_script_push(&ah11, 3, tl_s("quit"));
+    rh11.commands.push(true);
+    rh11.commands.push(false);
+    h_set_now(&host11, 1000, 100.0);
+    let out11: TlRunOutcome = tl_run(&host11, &ah11, &dh0, &rh11, h_run_opts(), &wa11, &wb11, &wc11, &wd11, &we11, &wf11, ses11);
+    h_run_print(tl_s("run11"), &wa11, &wb11, &wc11, &wd11, &we11, &wf11, out11);
+}
+fn run12() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa12: TlWorldA = tl_world_a_new();
+    let wb12: TlWorldB = tl_world_b_new();
+    let wc12: TlWorldC = tl_world_c_new();
+    let wd12: TlWorldD = tl_world_d_new();
+    let we12: TlWorldE = tl_world_e_new();
+    let wf12: TlWorldF = tl_world_f_new();
+    h_worlds(&wd12);
+    let host12: TlHost = h_host();
+    let ses12: i64 = h_session(&wa12, &host12, tl_s("ses1"), None);
+    let rh12: TlRunHost = h_run_host();
+    rh12.isatty = true;
+    rh12.poll.term_events.push(TlTermEvent::Resize(100, 30));
+    rh12.poll.term_events.push(k_other());
+    let ah12: TlAppHost = h_app_host();
+    h_script_push(&ah12, 1, tl_s(""));
+    h_set_now(&host12, 1000, 100.0);
+    let out12: TlRunOutcome = tl_run(&host12, &ah12, &dh0, &rh12, h_run_opts(), &wa12, &wb12, &wc12, &wd12, &we12, &wf12, ses12);
+    h_run_print(tl_s("run12"), &wa12, &wb12, &wc12, &wd12, &we12, &wf12, out12);
+}
+fn run13() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa13: TlWorldA = tl_world_a_new();
+    let wb13: TlWorldB = tl_world_b_new();
+    let wc13: TlWorldC = tl_world_c_new();
+    let wd13: TlWorldD = tl_world_d_new();
+    let we13: TlWorldE = tl_world_e_new();
+    let wf13: TlWorldF = tl_world_f_new();
+    h_worlds(&wd13);
+    let host13: TlHost = h_host();
+    let ses13: i64 = h_session(&wa13, &host13, tl_s("ses1"), None);
+    let rh13: TlRunHost = h_run_host();
+    rh13.isatty = true;
+    rh13.poll.term_events.push(k_enter());
+    rh13.poll.term_events.push(k_esc());
+    rh13.poll.term_events.push(k_esc());
+    rh13.poll.term_events.push(TlTermEvent::End);
+    rh13.poll.pending.push(false);
+    rh13.poll.pending.push(true);
+    rh13.poll.pending.push(true);
+    let ah13: TlAppHost = h_app_host();
+    h_script_push(&ah13, 2, tl_s("interrupt me"));
+    let sc13: i64 = h_new_drive(&rh13);
+    h_r_now(&rh13, sc13, 2000);
+    h_r_json(&rh13, sc13, ev_text_start(tl_s("x1")));
+    h_r_json(&rh13, sc13, ev_text_delta(tl_s("x1"), tl_s("working")));
+    h_r_json(&rh13, sc13, ev_finish(tl_s("stop")));
+        h_set_now(&host13, 1000, 100.0);
+    let out13: TlRunOutcome = tl_run(&host13, &ah13, &dh0, &rh13, h_run_opts(), &wa13, &wb13, &wc13, &wd13, &we13, &wf13, ses13);
+    h_run_print(tl_s("run13"), &wa13, &wb13, &wc13, &wd13, &we13, &wf13, out13);
+}
+fn run14() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa14: TlWorldA = tl_world_a_new();
+    let wb14: TlWorldB = tl_world_b_new();
+    let wc14: TlWorldC = tl_world_c_new();
+    let wd14: TlWorldD = tl_world_d_new();
+    let we14: TlWorldE = tl_world_e_new();
+    let wf14: TlWorldF = tl_world_f_new();
+    h_worlds(&wd14);
+    let host14: TlHost = h_host();
+    let ses14: i64 = h_session(&wa14, &host14, tl_s("ses1"), None);
+    let rh14: TlRunHost = h_run_host();
+    rh14.isatty = true;
+    h_set_now(&host14, 1000, 100.0);
+    let out14: TlRunOutcome = tl_run(&host14, &ah0, &dh0, &rh14, h_run_opts(), &wa14, &wb14, &wc14, &wd14, &we14, &wf14, ses14);
+    h_run_print(tl_s("run14"), &wa14, &wb14, &wc14, &wd14, &we14, &wf14, out14);
+}
+fn run15() {
+    let ah0: TlAppHost = h_app_host();
+    let dh0: TlDriveHost = h_drive_host();
+
+    let wa15: TlWorldA = tl_world_a_new();
+    let wb15: TlWorldB = tl_world_b_new();
+    let wc15: TlWorldC = tl_world_c_new();
+    let wd15: TlWorldD = tl_world_d_new();
+    let we15: TlWorldE = tl_world_e_new();
+    let wf15: TlWorldF = tl_world_f_new();
+    h_worlds(&wd15);
+    let host15: TlHost = h_host();
+    let ses15: i64 = h_session(&wa15, &host15, tl_s("ses1"), None);
+    let rh15: TlRunHost = h_run_host();
+    rh15.isatty = true;
+    rh15.poll.term_events.push(k_enter());
+    rh15.poll.term_events.push(TlTermEvent::End);
+    let ah15: TlAppHost = h_app_host();
+    h_script_push(&ah15, 2, tl_s("needs perm"));
+    let sc15: i64 = h_new_drive(&rh15);
+    h_r_now(&rh15, sc15, 2000);
+    h_r_ask(&rh15, sc15, &wa15, &wb15, &wc15, &wd15, &we15, &wf15, tl_s("rq15"), tl_s("edit"));
+    h_r_json(&rh15, sc15, ev_finish(tl_s("stop")));
+        let dh15: TlDriveHost = h_drive_host();
+    h_ask(&dh15, 0, None);
+    h_set_now(&host15, 1000, 100.0);
+    let out15: TlRunOutcome = tl_run(&host15, &ah15, &dh15, &rh15, h_run_opts(), &wa15, &wb15, &wc15, &wd15, &we15, &wf15, ses15);
+    h_run_print(tl_s("run15"), &wa15, &wb15, &wc15, &wd15, &we15, &wf15, out15);
+}
+fn main() {
+    sec_create();
+    sec_lifecycle();
+    sec_finish();
+    sec_fail();
+    sec_interrupt();
+    sec_settle_target();
+    sec_presentation_a();
+    sec_presentation_b();
+    sec_presentation_c();
+    sec_options();
+    sec_edit_diff();
+    sec_perm_lines_a();
+    sec_perm_lines_b();
+    sec_option_at();
+    sec_step_permission_a();
+    sec_step_permission_b();
+    sec_step_term_a();
+    sec_step_term_b();
+    sec_transcript();
+    sec_body_window();
+    sec_render_a();
+    sec_render_b();
+    sec_drive_a();
+    sec_drive_b();
+    sec_transport();
+    sec_run_nontty();
+    sec_run_tty();
+    h_p(tl_s("== done"));
+}
