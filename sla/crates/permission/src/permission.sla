@@ -12,42 +12,42 @@
 //     0 Prompt, 1 Autoaccept).
 //   - The recursive policy type (Rules / Override / Fallback)
 //     is an arena: Vec<PermPolicyNode> plus a root index
-//     (TODO(G240): no aggregate Box payloads for the direct
+//     (TODO(G242): no aggregate Box payloads for the direct
 //     recursive Override/Fallback arms).
 //   - evaluate_options.machine_case_insensitive (a closure)
 //     is the MpOptions machine_rules table seam from the
-//     managed_policy crate (TODO(G241)).
+//     managed_policy crate (TODO(G243)).
 //   - Module-level refs (publish_authorizer, leaf_authorizer,
 //     pending_tool_content, event_hook, waiters table,
 //     waiter_seq) are explicit state structs threaded by the
 //     caller: PermGlobals and PermRegistry. Authorizers and
 //     the event hook are dispatch-kind seams with scripted
-//     tables (TODO(G242)).
+//     tables (TODO(G244)).
 //   - Mutex/Condition blocking (wait_reply) is modeled:
 //     perm_wait_reply returns answered=false when the ask is
 //     still pending (the caller would block), and the answer
-//     once resolved (TODO(G243)).
+//     once resolved (TODO(G245)).
 //   - Message.Identifier.ascending (wall clock + Random) is
 //     injected: PermIdGen carries last_timestamp/counter and
 //     each create takes now_ms + the 14 random chars
-//     (TODO(G244)).
+//     (TODO(G246)).
 //   - Sys.os_type Win32/Cygwin tests are the Unix constant
 //     false; platform_ignores_case keeps the real
 //     /System/Library/CoreServices probe via fs.sai
-//     (TODO(G245)).
+//     (TODO(G247)).
 //   - Hashtbl iteration order in resolve_pending cascades is
 //     modeled as seq (insertion) order; the answered set and
 //     answers are exact, cascade event emission order follows
 //     the original's prepend structure over that scan
-//     (TODO(G246)).
+//     (TODO(G248)).
 //   - Printf "%g" (json_of_message Float) is perm_g6: exact
 //     C %g (6 significant digits) via base-1e9 bignum
-//     expansion and half-to-even rounding (TODO(G247)).
+//     expansion and half-to-even rounding (TODO(G249)).
 //   - float_of_string_opt (webfetch timeout check) is
 //     perm_float_parse: OCaml's full grammar (underscore
 //     skipping, leading whitespace, hex floats, inf/nan with
 //     payload) with exact round-to-nearest-even conversion
-//     via bignum (TODO(G248)).
+//     via bignum (TODO(G250)).
 //
 // Wildcard matching and ignores_case reuse the managed_policy
 // crate's verified faces (mp_wildcard_match, mp_ignores_case)
@@ -225,7 +225,7 @@ fn perm_hex_char(nibble: i64) -> Str {
 // Identifier.create: 12 hex chars of (timestamp<<12)|counter
 // (lognot for descending) then 14 random base62 chars. The
 // wall-clock millisecond timestamp and the random chars are
-// injected (TODO(G244)); the counter discipline is exact.
+// injected (TODO(G246)); the counter discipline is exact.
 fn perm_identifier_create(gen: &PermIdGen, descending: bool, now_ms: i64, random14: Str) -> Str {
     if now_ms != gen.last_timestamp {
         gen.last_timestamp = now_ms;
@@ -636,7 +636,7 @@ struct PermAuthResult {
 fn perm_auth_ok() -> PermAuthResult { return PermAuthResult { ok: true, err: perm_lit("") }; }
 fn perm_auth_err(e: Str) -> PermAuthResult { return PermAuthResult { ok: false, err: e }; }
 
-// Scripted authorizer tables (TODO(G242)): kind 0 = no
+// Scripted authorizer tables (TODO(G244)): kind 0 = no
 // authorizer installed, 1 = always Ok, 2 = always Err(err),
 // 3 = table (first matching rule decides; no match = Ok).
 struct PermPublishRule {
@@ -738,7 +738,7 @@ fn perm_set_pending_tool_content(g: &PermGlobals, v: Option<Vec<PermToolContent>
 // C "%g" with default precision 6, computed exactly: the f64
 // is decomposed into m * 2^e and expanded to exact decimal
 // digits with a base-1e9 bignum, then rounded half-to-even
-// at 6 significant digits (TODO(G247)).
+// at 6 significant digits (TODO(G249)).
 fn perm_big_mul_small(limbs: &Vec<u64>, n: u64) {
     let carry: u64 = 0;
     let i: i64 = 0;
@@ -1499,7 +1499,7 @@ fn perm_ignores_case(options: &MpOptions, action: Str, resource: Option<Str>) ->
     return mp_ignores_case(options, action, resource);
 }
 
-// Policy arena (TODO(G240)): kind 0 Rules, 1 Override
+// Policy arena (TODO(G242)): kind 0 Rules, 1 Override
 // (base + rules), 2 Fallback (base + secondary).
 struct PermPolicyNode {
     kind: i64,
@@ -2949,7 +2949,7 @@ struct PermWaitResult {
     msg: Option<Str>,
 }
 
-// wait_reply, modeled (TODO(G243)): registers the ask when
+// wait_reply, modeled (TODO(G245)): registers the ask when
 // fresh (emitting Asked), then returns the answer when one
 // is present (removing the waiter, as the original does
 // after waking); answered=false models the blocked wait.

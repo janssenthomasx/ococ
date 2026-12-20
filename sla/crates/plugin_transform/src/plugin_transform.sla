@@ -5,14 +5,14 @@
 // (core/src/state.ts transcription), the domain registries over
 // State, and apply_snapshot. Port of lib/plugin_transform.ml.
 //
-// TODO(G210): State specialized to five domain pairs; codec-text
-//   state storage in arenas (see GAPS.md G210).
-// TODO(G211): editor/transform/batch callbacks data-coded as
-//   op lists in arenas (see GAPS.md G211).
-// TODO(G212): client scripted as rule table + call log
-//   (see GAPS.md G212).
-// TODO(G213): raised outcomes as PtRaised text (see GAPS.md G213).
-// Modeling (GAPS.md G210-G213): editor update callbacks and
+// TODO(G228): State specialized to five domain pairs; codec-text
+//   state storage in arenas (see GAPS.md G228).
+// TODO(G229): editor/transform/batch callbacks data-coded as
+//   op lists in arenas (see GAPS.md G229).
+// TODO(G230): client scripted as rule table + call log
+//   (see GAPS.md G230).
+// TODO(G231): raised outcomes as PtRaised text (see GAPS.md G231).
+// Modeling (GAPS.md G228-G231): editor update callbacks and
 // transform callbacks are data-coded op lists (G12); the generic
 // State machine is specialized to the five domain state/editor
 // pairs and driven through an explicit PtWorld carrying the
@@ -38,7 +38,7 @@ fn pt_ok() -> PtRaised {
 }
 
 // Printexc.to_string (Failure msg) for the simple messages the
-// scripted raise ops carry (no quotes/backslashes; see G213).
+// scripted raise ops carry (no quotes/backslashes; see G231).
 fn pt_failure_text(msg: Str) -> Str {
     return pt_cat(pt_cat(pt_lit("Failure(\""), msg), pt_lit("\")"));
 }

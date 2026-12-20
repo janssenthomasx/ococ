@@ -19,7 +19,7 @@
 // and scripted rules (G262/G263); the mutation lock runs
 // through the ported File_mutation state machine (G264).
 // Original bugs are copied bug-for-bug; the trim_diff
-// String.sub crash arm surfaces as a raised result kind (G265).
+// String.sub crash arm surfaces as a raised result kind (G251).
 @import "../../str_util/src/str_util.sla"
 @import "../../unicode_norm/src/unicode_norm.sla"
 @import "../../file_access/src/file_access.sla"
@@ -2475,7 +2475,7 @@ fn tp_is_content_line(line: Str) -> bool {
 
 // The original's String.sub raises Invalid_argument when a
 // blank-trim content line is shorter than the shared indent
-// (TODO(G265)); mirrored as a raised result.
+// (TODO(G251)); mirrored as a raised result.
 fn tp_trim_diff(diff: Str) -> TpTrimRes {
     let lines: Vec<Str> = tp_split_lines(diff);
     let content: Vec<Str> = Vec::new();

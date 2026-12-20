@@ -3194,3 +3194,302 @@ log 行记录与 oracle 同文。真 crate 落地后复核替换。TODO
   Provider_cohere's request record is passed as split
   core/tools/opts parts because by-value aggregate moves of
   the full record exceed the fn-size limit.
+## G251 - tool_patch trim_diff crash arm as raised result (batch AB2)
+
+trim_diff strips the shared indent from every content line of
+a diff; a blank-trim content line shorter than the indent
+(e.g. an added " " line next to an added "  x" line) makes
+the original's String.sub raise Invalid_argument, which
+propagates out of execute_locked during patch_file. The port
+mirrors the arm as a raised result kind
+(Invalid_argument "String.sub / Bytes.sub") rather than
+clamping, bug-for-bug; the differential compares the raised
+kind and message.
+## G242 - permission policy algebra as arena indices (batch AB2)
+
+lib/permission.ml's policy is a recursive variant
+(Rules | Override of policy * rules | Fallback of
+policy * policy). The SLA port stores policies in a
+Vec<PermPolicyNode> arena addressed by index, with
+constructors perm_policy_empty / perm_from_rules /
+perm_policy_rules / perm_override / perm_fallback
+reproducing the original's short-circuit shapes
+(override merges into a Rules node and returns the base
+for empty next rules; fallback short-circuits on
+is_empty, which holds only for Rules []). PermRequest's
+JSON payloads (metadata_json fields, tool_input, files)
+are flattened into a per-request node arena for the
+same reason: the native deep-copy glue for the nested
+Json values exceeds the per-function instruction limit
+when requests move by value, so the port keeps the
+observable Json values reconstructible on demand.
+
+## G243 - permission machine_case_insensitive closure as table (batch AB2)
+
+evaluate_options carries a machine_case_insensitive
+closure (machine prefix -> bool option). As in
+managed_policy (G52 family), the port models it with
+the MpOptions machine_rules table: the first matching
+prefix decides, no match yields None. The differential
+drives buildbox/quietbox/nullbox table entries against
+the oracle's assoc-list closure.
+
+## G244 - permission global refs as state structs (batch AB2)
+
+The module globals (publish_authorizer, leaf_authorizer,
+pending_tool_content, the waiter table and event hook)
+are refs holding closures/options. The port gathers
+them into PermGlobals and PermRegistry values passed
+explicitly; authorizers become kind enums (none / always
+ok / always err / exact-match table) and the event hook
+a kind (no-op / recording / raising, with raises
+swallowed exactly as the original's try-with does).
+
+## G245 - permission blocking wait_reply modelled non-blockingly (batch AB2)
+
+wait_reply registers the request and blocks on a
+Condition until resolve_pending answers it. The port
+models the two observable states: a fresh registration
+returns answered=false (the point where the original
+would block), and an already-answered waiter is removed
+and returns its answer. The differential covers the
+answered paths end-to-end and uses register_pending as
+the observable equivalent of the blocking entry, so no
+thread is spawned.
+
+## G246 - permission identifier clock/random injected (batch AB2)
+
+create_id reads the wall clock and a random suffix
+(Message.Identifier.create). The port takes now_ms and
+the 14-character random suffix as injected inputs to
+perm_identifier_create / perm_create_id, reproducing
+the timestamp/counter arithmetic exactly (counter reset
+on timestamp change, pre-increment, descending = lognot
+of the current value, 12 hex digits of the high 48
+bits). The differential checks injected sequences
+against an oracle replica and the real create_id only
+by shape (per_ prefix, length 30, charset).
+
+## G247 - permission platform_ignores_case fixed to Linux (batch AB2)
+
+platform_ignores_case lazily probes Sys.os_type
+(Win32/Cygwin). The port reuses managed_policy's
+constant false for the Linux target; Windows resource
+shapes are still detected syntactically (drive letters,
+UNC, workspace/machine prefixes) exactly as the
+original's path-shape heuristics do.
+
+## G248 - permission waiter table iteration order (batch AB2)
+
+The original keeps waiters in a Hashtbl, so
+pending_requests and event emission iterate in hash
+order. The port keeps waiters in a Vec with a monotone
+sequence number and emits cascade replies in the
+original's prepend-built order. The differential sorts
+drained event lines before comparing (the set of events
+is the observable contract) and compares
+pending_requests in sequence order, which the original
+also produces by sorting on its registration counter.
+
+## G249 - permission %g float formatting implemented exactly (batch AB2)
+
+json_of_message formats floats with Printf "%g". The
+port implements C %g at precision 6 exactly: the f64 is
+decomposed to m * 2^e, expanded to exact decimal digits
+with a base-1e9 bignum, rounded half-to-even at 6
+significant digits, and rendered in fixed or scientific
+form per the %g exponent rules (including inf/nan/-0).
+The differential checks bit-pattern cases and decimal
+tie boundaries against the oracle's Printf.
+
+## G250 - permission float_of_string_opt implemented exactly (batch AB2)
+
+metadata_json converts a webfetch timeout string with
+float_of_string_opt. The port reimplements OCaml's
+float parser exactly: underscores are dropped globally
+first, leading whitespace is skipped (trailing is
+rejected), hex floats may omit the p exponent,
+inf/infinity/nan are case-insensitive, nan(payload)
+parses the payload as a base-0 integer (saturating at
+2^64-1, invalid payloads yield 0) masked into the
+mantissa with the quiet bit set, and decimal/hex values
+convert with exact bignum arithmetic and
+round-half-to-even (including subnormals and overflow
+to infinity). The differential covers 197 syntax and
+rounding cases against float_of_string_opt.
+## G228 - plugin_transform State specialized to five domain pairs (batch AB2)
+
+lib/plugin_transform.ml's State module is generic over
+('state, 'editor) pairs with first-class closures (initial
+thunks, transform callbacks, notify projections, group
+report callbacks). The SLA subset has no generics over
+record shapes or first-class closures, so the port
+specializes State to the five domain state/editor pairs
+(agent, command, skill, provider, model) plus one custom
+no-notify slot. World storage is struct-of-arrays arenas
+indexed by a world id; state seeds and committed values
+are stored as bijective length-prefixed codec texts
+(preserving duplicate object keys and Number raw text
+byte-for-byte) and decoded through the same
+*_state_of_json decoders the seed path uses, so codec
+round-trips are exact by construction. Batch/group/
+notification semantics (insertion-ordered deduped
+notifications, run-error precedence, shutdown close,
+version restart, disable+report+refresh in encounter
+order) are mirrored directly on the arena scalars.
+Generic State instantiation beyond the six modeled slots
+would need a new slot kind.
+
+## G229 - plugin_transform callbacks data-coded as op lists (batch AB2)
+
+Editor update callbacks (Json.t -> Json.t), transform
+callbacks (editor -> unit), the simple registry's
+replayable callbacks, and State batch/group bodies are
+closures in the original. The port data-codes them:
+editor updates as PtUpdateOp lists (set_field /
+remove_field / replace / raise), transforms as
+PtEditorOp lists (kinds 0-21, recursive payloads via
+op-set arena indices), and batch/group bodies as
+PtWorldAction lists in action-set arenas. Registration,
+disposal, snapshot application and cross-state control
+ops (RegisterOn/ReloadOn/DisposeTransform) execute the
+data-coded ops in order, mirroring the original
+evaluation order including raised-callback arms (entry
+persistence, registration survival, no-op disposers for
+failed groups). A genuinely arbitrary closure would need
+a new op kind.
+
+## G230 - plugin_transform client scripted as rule table + call log (batch AB2)
+
+The reverse-RPC client record's method closures are
+host faces (session/provider/model/command services).
+The port models the client as a scripted rule table
+(PtClient {rules, log}): each rule is default-Ok,
+Ok(value), Error(message), or Ok(params), matched by the
+same call labels the original client dispatches on
+(session:<name>, session:form.<name>,
+session:instructions.entry.<name>, credential.activate,
+agent.list/get, provider.list/get, model.list/default,
+command.list, reload). Every call appends
+"label|params-json" to the log so routing, parameter
+rewriting (session.command name->command), and error
+surfaces are differentially checked against the real
+client record in the oracle. Wire PtClient to the real
+host services when the host layer is ported.
+
+## G231 - plugin_transform raised outcomes as PtRaised text (batch AB2)
+
+OCaml exceptions (Failure from update/transform/notify/
+report callbacks) propagate through State machinery in
+the original. The port carries them as PtRaised
+{raised, text} with text in Printexc.to_string form
+(Failure("<msg>")). Scripted raise messages are
+restricted to simple ASCII without quotes or backslashes
+so the %S-quoted Failure rendering matches byte-for-byte;
+a message needing %S escapes would need a full OCaml
+string-literal quoter. Crash arms (stack-overflow class
+recursion in the original, e.g. self-re-registering
+transforms) are mirrored as raised results and excluded
+from the differential per the porting rules.
+## G232 - cli_wire host face as scripted world (batch AB2)
+
+lib/cli_wire.ml wires already-ported subsystems to real
+host inputs (config entries, credential store, session
+store, sqlite db, plugin host, timers, clock, env,
+subprocesses). The SLA port models the whole host face as
+one scripted CwWorld: entries/credentials/sessions/inbox
+live in the world, host effects (save, refresh, command
+runs, installs, loads, db opens, goal sweeps) are script
+rows consumed in order, and every observable effect is
+recorded as a trace line. The differential oracle compiles
+the real cli_wire.ml against stub modules carrying the
+same script data, so the wiring decisions are checked
+against the original, not against the mirror. Wire the
+world to the real subsystems when the whole-program link
+lands.
+
+## G233 - Server_seed.resolve_flags registry mirror (batch AB2)
+
+cli_wire.flag_enabled delegates to
+Server_seed.resolve_flags. The port mirrors the 30-flag
+registry, opt-in/local-only sets, OPENCODE_FLAGS parsing
+(trim, '-' negation, last-wins, 'all'), last-experimental
+config values and all_flags, with channel defaults. The
+oracle copies the real resolve_flags into its stub, so
+flag outcomes are differentially checked.
+
+## G234 - Session_deep inbox mirror (batch AB2)
+
+Session_deep admit/commit_revert/admit_compaction/
+set_wake_on_restart/inbox_item_json are mirrored over the
+world inbox: idempotent admit by id, staged-revert
+truncation at the boundary message with admitted_after
+inbox drops, compaction pending/conflict/not-found
+outcomes, wake flags and the db UPDATE statement text.
+Tombstones (empty id) stand in for removals under the
+native Vec discipline.
+
+## G235 - Identity token service mirror (batch AB2)
+
+Identity.create_service is mirrored: info_of_json
+decoding, owns/rejected/invalidated, sign-in status and
+label (JWT claims via a local base64url decoder), oidc
+refresh/save scripting, command tokens (argv cache key,
+ISO8601/Unix expires_at parsing, exact error strings),
+header placeholder filling and bearer fallback.
+Identity_wire configured/providers/register_connect and
+Mcp_wiring.identity_provider are mirrored with the same
+shared-connection ordering (rev_map) as the original.
+
+## G236 - Models_catalog JSON round-trip mirror (batch AB2)
+
+provider/model records keep their source JSON text and
+to_json returns it verbatim; of_json requires id+name
+(models also providerID), matching the catalog decode
+the merge paths rely on. Full catalog normalization
+belongs to the models_catalog port.
+
+## G237 - Plugin_wiring plan/load/reload mirror (batch AB2)
+
+plan items, install mapping (local vs installed), the
+MD5 generation fingerprint (local Digest implementation),
+load/reload/dispose/retain generation handling, transform
+merge folding and the push/send hook (trigger chain,
+skip/edit/error outcomes) are mirrored over script rows.
+Hook registration state lives in the world wiring list.
+
+## G238 - Sqlite_store pattern-matched tables (batch AB2)
+
+goal_storage and worktree_project run over a
+pattern-matched sqlite face: exec/query/query_one decode
+CAST(x'..' AS TEXT) literals and apply kv/project table
+semantics (upsert keeping time_created, range scan,
+project commands lookup), tracing the exact SQL text
+cli_wire builds. Real sqlite3 execution belongs to the
+sqlite_store port.
+
+## G239 - V1_migration scripted status/run (batch AB2)
+
+resolve_directory (file/dir checks, git discover,
+project id), run_v1_migration, the double-fork
+start_v1_migration and v1_status_json are mirrored over
+scripted fs maps and run/status outcomes; the oracle
+runs the real fork path with grandchild traces reported
+through a trace file.
+
+## G240 - Session/Session_store/Message mirrors (batch AB2)
+
+Sessions, message append/replace, history order,
+find_message_owner and Message.create_id/now_ms are
+mirrored in the world (msg_N counter, scripted clock).
+Message.json conversion follows Runner_provider
+(int_of_string_opt then float, %g rendering via the
+exact form_elicitation formatter).
+
+## G241 - Server_gap/Formatter/runner creation traces (batch AB2)
+
+attach_serve_db (Server_gap.configure + deep attach
+idempotence), formatter_of_config and the session /
+multistep runner creations are modelled as trace
+effects carrying directory/project/db identity and the
+optional-argument presence flags the original forwards.

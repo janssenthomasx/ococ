@@ -13,7 +13,7 @@
 // the PTY handoff decode, the release identity, and the
 // handler error pretty print.
 //
-// Host face TODO(G230): every subsystem cli_wire wires is
+// Host face TODO(G232): every subsystem cli_wire wires is
 // injected through CwWorld with scripted state and an effect
 // trace (config entries, credential store, session store +
 // deep inbox, sqlite kv/project tables, wall clock + alarm,
@@ -21,15 +21,15 @@
 // trigger scripts, identity token machinery scripts, V1
 // migration scripts). Dependency faces whose home modules are
 // later slices are mirrored at the fidelity cli_wire observes
-// (TODO(G231) Server_seed.resolve_flags registry mirror,
-// TODO(G232) Session_deep inbox/commit_revert/admit_compaction
-// mirror, TODO(G233) Identity token service mirror,
-// TODO(G234) Models_catalog JSON round-trip mirror,
-// TODO(G235) Plugin_wiring plan/load/reload mirror,
-// TODO(G236) Sqlite_store pattern-matched kv/project tables,
-// TODO(G237) V1_migration status/run scripts,
-// TODO(G238) Session/Session_store/Message mirrors,
-// TODO(G239) Server_gap/Formatter/runner creation traces).
+// (TODO(G233) Server_seed.resolve_flags registry mirror,
+// TODO(G234) Session_deep inbox/commit_revert/admit_compaction
+// mirror, TODO(G235) Identity token service mirror,
+// TODO(G236) Models_catalog JSON round-trip mirror,
+// TODO(G237) Plugin_wiring plan/load/reload mirror,
+// TODO(G238) Sqlite_store pattern-matched kv/project tables,
+// TODO(G239) V1_migration status/run scripts,
+// TODO(G240) Session/Session_store/Message mirrors,
+// TODO(G241) Server_gap/Formatter/runner creation traces).
 
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
@@ -507,7 +507,7 @@ fn cw_experimental_of(entry: &CwEntry) -> Option<JsonT> {
     return cw_find_field(&extra, cw_lit("experimental"));
 }
 
-// ---------- Server_seed.resolve_flags mirror TODO(G231) ----------
+// ---------- Server_seed.resolve_flags mirror TODO(G233) ----------
 
 fn cw_flag_registry() -> Vec<Str> {
     let out: Vec<Str> = Vec::new();
@@ -780,7 +780,7 @@ fn cw_latest_credential_value(creds: &Vec<CwCredEntry>, integration_id: Str) -> 
     return CwOptCred { has: true, value: cw_cred_clone(&rows[len(rows) - 1].value) };
 }
 
-// ---------- Identity mirror TODO(G233) ----------
+// ---------- Identity mirror TODO(G235) ----------
 
 fn cw_integration_id(id: Str) -> Str { return cw_cat(cw_lit("identity:"), id); }
 
@@ -1437,7 +1437,7 @@ fn cw_register_one(
     return item;
 }
 
-// ---------- sessions / messages mirror TODO(G238) ----------
+// ---------- sessions / messages mirror TODO(G240) ----------
 
 struct CwMsg {
     id: Str,
@@ -1514,7 +1514,7 @@ fn cw_session_count(s: &CwSession) -> i64 {
     return n;
 }
 
-// ---------- deep inbox mirror TODO(G232) ----------
+// ---------- deep inbox mirror TODO(G234) ----------
 
 struct CwInbox {
     id: Str,
@@ -1556,7 +1556,7 @@ fn cw_inbox_item_json(item: &CwInbox) -> Str {
     return out;
 }
 
-// ---------- sqlite mirror TODO(G236) ----------
+// ---------- sqlite mirror TODO(G238) ----------
 
 // db rows: kind 0 kv (text=value, n1=created, n2=updated), kind 1 project (text=commands, b1=has_commands)
 struct CwDbRow { kind: i64, key: Str, text: Str, n1: i64, n2: i64, b1: bool }
@@ -1647,7 +1647,7 @@ fn cw_snapshot_clone(s: &CwSnapshot) -> CwSnapshot {
 }
 
 // Models_catalog.provider_of_json / model_of_json mirror
-// TODO(G234): id+name required; the record keeps its source
+// TODO(G236): id+name required; the record keeps its source
 // JSON so to_json round-trips byte-identical.
 struct CwOptProvider { has: bool, provider: CwProvider }
 struct CwOptModel { has: bool, model: CwModel }
@@ -1696,7 +1696,7 @@ fn cw_model_of_json(v: &JsonT) -> CwOptModel {
     };
 }
 
-// ---------- plugin wiring mirror TODO(G235) ----------
+// ---------- plugin wiring mirror TODO(G237) ----------
 
 struct CwPlanItem { target: Str, options_text: Str, kind: i64, has_name: bool, name: Str }
 
@@ -1951,7 +1951,7 @@ fn cw_deep_is_active(w: &CwWorld, session_id: Str) -> bool {
     return false;
 }
 
-// Session_deep.commit_revert mirror TODO(G232): busy when the
+// Session_deep.commit_revert mirror TODO(G234): busy when the
 // session is active; staged revert (deep table first, then the
 // session object) truncates history at the boundary message and
 // drops inbox items enqueued after it, then clears the stage.
@@ -2290,7 +2290,7 @@ fn cw_compact_admission(w: CwWorld, session_id: Str) -> CwWorld {
     return cw_admit_compaction(w, session_id);
 }
 
-// ---------- sqlite exec/query pattern mirror TODO(G236) ----------
+// ---------- sqlite exec/query pattern mirror TODO(G238) ----------
 
 fn cw_kv_idx(w: &CwWorld, key: Str) -> i64 {
     let i: i64 = 0;
@@ -3396,7 +3396,7 @@ fn cw_goal_sweep(w: CwWorld) -> CwWorld {
     return cw_sweep_rows(cur, scanned.rows);
 }
 
-// ---------- Identity token service mirror TODO(G233) ----------
+// ---------- Identity token service mirror TODO(G235) ----------
 
 fn cw_sign_in_required(id: Str, name: Str, has_reason: bool, reason: Str) -> CwTokenRes {
     return CwTokenRes {
@@ -5429,7 +5429,7 @@ fn cw_worktree_project(w: CwWorld, id: Str, worktree: Str) -> CwWorld {
     return cw_trace(w1, cw_cat(cw_cat(cw_cat(cw_cat(cw_lit("worktree.project|"), id), cw_lit("|")), worktree), cw_cat(cw_lit("|start="), start)));
 }
 
-// ---------- V1 migration startup TODO(G237) ----------
+// ---------- V1 migration startup TODO(G239) ----------
 
 fn cw_fs_is_dir(w: &CwWorld, path: Str) -> bool {
     let i: i64 = 0;
