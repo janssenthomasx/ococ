@@ -5,9 +5,9 @@
 //
 // Modeling notes:
 // - OCaml protocol functions become protocol ids dispatched by
-//   va_protocol_run; spell closures become spell ids (TODO G183).
+//   va_protocol_run; spell closures become spell ids (TODO G219).
 // - parse_digits overflow (OCaml int_of_string Failure on absurd
-//   digit runs in model ids) is modeled as no match (TODO G183);
+//   digit runs in model ids) is modeled as no match (TODO G219);
 //   the differential avoids such ids.
 
 @import "../../str_util/src/str_util.sla";

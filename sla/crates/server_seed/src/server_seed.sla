@@ -3,7 +3,7 @@
 // MCP statuses, plugin inventory, integrations, git worktrees into
 // the schema Info shapes and seeds the server collections.
 //
-// Modeling notes (TODO G184-G187):
+// Modeling notes (TODO G220-G223):
 // - Dependency surfaces without crates yet (Config, Config_load,
 //   Instructions frontmatter YAML, Mcp/Mcp_wiring, Plugin builtin
 //   gating, Auth_login, Server_gap state) are mirrored locally;

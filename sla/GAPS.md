@@ -3094,3 +3094,103 @@ log 行记录与 oracle 同文。真 crate 落地后复核替换。TODO
   Provider_cohere's request record is passed as split
   core/tools/opts parts because by-value aggregate moves of
   the full record exceed the fn-size limit.
+- G215 (codemode_ocaml): expr/value arenas with index handles and
+  env snapshots (Vec<CoBinding>, newest last) model the OCaml
+  recursive AST/value/closure types; closure capture copies the env
+  vector (behavior-equal since bindings are immutable).
+- G216 (codemode_ocaml): host surface (call_tool/search/log/host_call)
+  is a scripted CoHost with the same rule table as the oracle driver
+  (tool read/grep/echo/fail, fetch h1 handles, agent/worker/bun
+  rules); re-verify when the real host layer unifies. Thread-based
+  `all` is sequentialized (G217).
+- G217 (codemode_ocaml): `all` runs thunks sequentially in index
+  order instead of Thread.create per thunk; observable results and
+  first-failure (lowest index) match, but hostlog interleaving under
+  real concurrency is not modeled.
+- G218 (codemode_ocaml): lexer crash arms modeled as parse errors:
+  integer literal overflow (OCaml int_of_string Failure) yields
+  error "int_of_string", and a trailing backslash in a string
+  literal (OCaml out-of-bounds) yields "unterminated string"; the
+  differential avoids both arms. JSON parse errors use a local
+  mirror of lib/json.ml (jsonm has no error detail); float NaN
+  results canonicalized to the x86 indefinite QNaN sign OCaml
+  prints (-nan).
+
+- G219 (variant): protocol/spell closures modeled as protocol and
+  spell ids dispatched by va_protocol_run / va_spell_into /
+  va_budget_spell_into (overlay written field-wise into &VaOverlay
+  to stay under the fn-size limit). parse_digits overflow (OCaml
+  int_of_string Failure on absurd digit runs in model ids) is
+  modeled as no match; the differential avoids such ids.
+
+- G220: server_seed mirrors the Config / Config_load /
+  Instructions (frontmatter YAML incl. flow parsing, anchors,
+  merge keys, block scalars) / Mcp / Mcp_wiring / Plugin
+  (builtin gating + info JSON) / Permission
+  (policy_blocked_message) / Auth_login / Server_gap surfaces
+  locally (SsConfig/SsCfgEntry/SsYaml arena/SsPrompt/
+  ss_plugin_builtin_enabled/SsFormField/SsState); the oracle
+  compiles the real server_seed against stub surfaces extracted
+  verbatim from the lib modules. Re-verify against the real
+  modules once they land as crates. Config.info_to_json covers
+  only the modeled Config fields (enterprise/automations/
+  policies/watcher/lsp/media/tool_output/mcp/compaction/
+  commands/references/websearch/plugins/worktree/warming/
+  experimental, in real order); the remaining Config fields
+  (shell/model/agents/...) are not modeled in SsConfig.
+- G221: server_seed host surfaces are injected models:
+  scan_markdown_commands runs over SsFs facts (readdir order =
+  fact order; stat/read failures modeled as not-a-directory /
+  skipped file), git_worktrees parses injected porcelain lines
+  (the git subprocess, Filename.quote and Unix_error arms are
+  not modeled), evaluate_template's run_shell is the scripted
+  SsShell rule table, and resolve_flags takes the
+  OPENCODE_FLAGS value directly instead of Sys.getenv_opt.
+- G222: server_seed YAML double-quoted scalars mirror
+  Scanf.unescaped (decimal/hex/octal escapes); on an invalid
+  escape the original falls back to the raw inner text, which
+  the port reproduces. YAML numbers mirror the original float
+  accumulation (base/sexagesimal paths compute in f64, final
+  path uses exact decimal parsing); %.15g / string_of_float
+  use exact bignum rounding (ss_format_g_prec).
+- G223: server_seed form-field/method/integration shapes are
+  local mirrors (SsFormField with core/limits split and a
+  form-field arena referenced by index from SsMethod, because
+  by-value aggregate moves of the full record exceed the
+  fn-size limit); connections reuse the auth_models crate
+  types. Seed input is passed as split core/lists parts for
+  the same fn-size reason.
+- G224: provider_cohere dependency surfaces are local mirrors:
+  Provider_openai (error type, JSON helpers, contains_ci,
+  classify, framing_error), Provider_error (classify_failure
+  and its regex pattern tables), Turn (finish_reason/usage/
+  event types, with_raw), Stream (Json decoder, terminal
+  predicates, SSE parser) and Ai_core (media source/asset
+  types, base64_encode, Content_part). The oracle compiles
+  the real provider_cohere against stub surfaces extracted
+  verbatim from the lib modules. Re-verify against the real
+  modules once they land as crates.
+- G225: Provider_openai.request/body is reduced to a body
+  carrier ({ body_json }) in the oracle stub, so
+  compatibility_body's field filtering (max_completion_tokens
+  rename, store/parallel_tool_calls/prompt_cache_key removal)
+  is pinned exactly, but the real request-body construction
+  inside Provider_openai is not modeled by this crate.
+- G226: provider_cohere mirrors Provider_error's regex
+  engine (parse_re quirks, greedy Rep with empty-iteration
+  guard, capture completion order, lookahead/lookbehind via
+  continuation frames); an unsupported group construct that
+  the original rejects with failwith is modeled as Empty
+  (the pattern tables never use it). int_of_float conversion
+  clamps to the OCaml int range (out-of-range inputs are
+  avoided by the differential). The SSE 64MiB line/event
+  limits are modeled with the original framing messages but
+  are not exercised by the differential.
+- G227: Stream.Json numbers mirror int_of_string_opt
+  (63-bit range, underscores after the first digit) with a
+  float_of_string fallback via exact decimal parsing
+  (gn_float_bits_of_string); hex-float and inf/nan word
+  forms cannot occur inside the Stream number token charset.
+  Provider_cohere's request record is passed as split
+  core/tools/opts parts because by-value aggregate moves of
+  the full record exceed the fn-size limit.

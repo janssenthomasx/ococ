@@ -6,21 +6,21 @@
 // Modeling notes:
 // - Values/AST live in arenas (CoState.exprs / CoState.values);
 //   closures capture env snapshots of (name, value-index)
-//   bindings, most recent binding last (TODO G179).
+//   bindings, most recent binding last (TODO G215).
 // - Host surface (call_tool/search/host_call/log) is the scripted
 //   CoHost rule set mirrored from the oracle driver; every call
-//   is journaled into CoState.hostlog (TODO G180).
+//   is journaled into CoState.hostlog (TODO G216).
 // - `all` runs thunks sequentially in order instead of on
 //   threads; the first failure by index is reported, matching
 //   the original's find_map over the failures array. Host-call
 //   interleaving under true concurrency is unobservable in the
-//   differential (TODO G181).
+//   differential (TODO G217).
 // - Lexer int_of_string overflow raises Failure in the original
 //   (process crash, outside run_with_bindings' handlers); the
 //   port reports it as a parse error "int_of_string" and the
 //   differential avoids overflowing literals. A string ending
 //   in a lone backslash likewise crashes the original lexer
-//   (index out of bounds) and is excluded (TODO G182).
+//   (index out of bounds) and is excluded (TODO G218).
 // - JSON parsing mirrors lib/json.ml's JSONC parser including
 //   error messages and line/column (parse_json_message /
 //   TJson literals / json_of_string depend on them).
@@ -1968,7 +1968,7 @@ fn co_looks_like_ocaml(src: Str) -> bool {
     return co_contains(src, co_s(" ^ "));
 }
 
-// ---------- scripted host (TODO G180) ----------
+// ---------- scripted host (TODO G216) ----------
 
 struct CoInputPair {
     name: Str,

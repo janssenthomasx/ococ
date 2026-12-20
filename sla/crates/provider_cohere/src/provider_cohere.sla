@@ -1,6 +1,6 @@
 // Provider_cohere -- SLA port of lib/provider_cohere.ml (Cohere
 // native v2 Chat protocol adapter + compatibility endpoint + native
-// /v2/embed). Behavior-equivalent port; see sla/GAPS.md G188-G191
+// /v2/embed). Behavior-equivalent port; see sla/GAPS.md G224-G227
 // for the mirrored dependency surfaces (Provider_openai error
 // classification incl. the Provider_error regex engine, Turn
 // events/usage, Stream JSON + SSE framing, Ai_core Media).
