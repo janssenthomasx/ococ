@@ -1,0 +1,1149 @@
+// Artifact_provider -- SLA port of lib/artifact_provider.ml
+// (artifact provider registry mirroring opencode's
+// artifact.ts: providers register with capabilities /
+// audiences / prompt, one is the default, the
+// artifact_create description renders from the active set;
+// the Console provider publishes to OpenCode Console:
+// prepare -> missing blobs -> publish, slug from title).
+//
+// Representation mappings (behavior identical):
+//   - provider function fields (destination/create/update/
+//     read/delete closures) -> ApProvider descriptor with a
+//     kind tag (0 = console); the console closures take an
+//     explicit ApConsole state threading the transport,
+//     storage, credential and wakes flag (GAPS.md G72).
+//   - registry mutable fields -> ApRegistry threaded
+//     functionally (add/remove/set_default return the new
+//     registry); provider lookup returns an index
+//     (ap_get_idx / ap_default_idx, -1 = none).
+//   - console transport (method/path/body callback) ->
+//     ApTransport: a scripted response queue consumed in
+//     order plus a request log (method/path/body) the
+//     differential compares (GAPS.md G73).
+//   - Credential.value -> ApCredValue mirror (kind 0 Key,
+//     1 OAuth, 2 External; metadata as Vec<JsonTField>),
+//     pending the credential crate merge (GAPS.md G73).
+//   - Connect.console_server -> ap_console_server local
+//     mirror (metadata server or default, retired
+//     console.opencode.ai host maps onto the default),
+//     pending the connect crate (GAPS.md G73).
+//   - storage get/set/remove callbacks -> ApStorage KV
+//     table threaded through the console operations.
+//   - Json.t -> JsonT (json crate); Json.parse ->
+//     jsonm_parse (None = parse error), Json.to_string ->
+//     jsonm_to_string, Json.find -> json_find.
+//   - Provider_bedrock.sha256_hex -> sha256_hex
+//     (shared_cache sha256_util).
+//   - (string, string) result -> ApStrRes { ok, text }
+//     (text is the value on ok, the error otherwise).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../shared_cache/src/sha256_util.sla"
+
+fn ap_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ap_i64_str(v: i64) -> Str {
+    if v == 0 { return ap_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ap_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+// String.lowercase_ascii.
+fn ap_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(ap_lower_byte(str_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn ap_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    let hi: u64 = s.len;
+    let scanning: bool = true;
+    while scanning && lo < hi {
+        let c: i64 = str_byte(s, lo);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { lo = lo + 1; }
+        else { scanning = false; };
+    }
+    scanning = true;
+    while scanning && hi > lo {
+        let c: i64 = str_byte(s, hi - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { hi = hi - 1; }
+        else { scanning = false; };
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn ap_strip_trailing_dash(s: Str) -> Str {
+    let n: u64 = s.len;
+    let scanning: bool = true;
+    while scanning && n > 0 {
+        if str_byte(s, n - 1) == 45 { n = n - 1; }
+        else { scanning = false; };
+    }
+    return str_sub(s, 0, n);
+}
+
+// String.concat sep items.
+fn ap_concat(sep: Str, items: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) {
+        let piece: Str = items[i];
+        if i > 0 { piece = str_cat(sep, piece); };
+        out = str_cat(out, piece);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ap_str_vec_copy(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ap_str_mem(v: &Vec<Str>, x: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], x) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// ---- types ----
+
+struct ApFile {
+    path: Str,
+    bytes: Str,
+}
+
+struct ApPublishInput {
+    id: Str,
+    title: Str,
+    entry: Str,
+    visibility: Str,
+    destination: Str,
+    manifest: JsonT,
+    assets: Vec<ApFile>,
+    server_files: Vec<ApFile>,
+    receipt: Option<JsonT>,
+    session_id: Option<Str>,
+}
+
+struct ApTarget {
+    id: Str,
+    title: Str,
+    receipt: Option<JsonT>,
+}
+
+struct ApPublished {
+    url: Option<Str>,
+    receipt: Option<JsonT>,
+}
+
+// Credential.value mirror. kind: 0 Key, 1 OAuth, 2 External.
+struct ApCredValue {
+    kind: i64,
+    key: Str,
+    method_id: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    has_metadata: bool,
+    metadata: Vec<JsonTField>,
+}
+
+fn ap_cred_copy(c: &ApCredValue) -> ApCredValue {
+    return ApCredValue {
+        kind: c.kind, key: c.key, method_id: c.method_id,
+        refresh: c.refresh, access: c.access, expires: c.expires,
+        has_metadata: c.has_metadata,
+        metadata: json_t_clone_fields(&c.metadata),
+    };
+}
+
+fn ap_cred_key(key: Str, has_metadata: bool, metadata: Vec<JsonTField>) -> ApCredValue {
+    return ApCredValue { kind: 0, key: key, method_id: str_empty(), refresh: str_empty(), access: str_empty(), expires: 0, has_metadata: has_metadata, metadata: metadata };
+}
+
+fn ap_cred_oauth(method_id: Str, refresh: Str, access: Str, expires: i64, has_metadata: bool, metadata: Vec<JsonTField>) -> ApCredValue {
+    return ApCredValue { kind: 1, key: str_empty(), method_id: method_id, refresh: refresh, access: access, expires: expires, has_metadata: has_metadata, metadata: metadata };
+}
+
+fn ap_cred_external(method_id: Str, has_metadata: bool, metadata: Vec<JsonTField>) -> ApCredValue {
+    return ApCredValue { kind: 2, key: str_empty(), method_id: method_id, refresh: str_empty(), access: str_empty(), expires: 0, has_metadata: has_metadata, metadata: metadata };
+}
+
+// kind: 0 console provider (behavior in ap_console_*).
+struct ApProvider {
+    id: Str,
+    name: Str,
+    capabilities: Vec<Str>,
+    audiences: Vec<Str>,
+    default_audience: Str,
+    prompt: Str,
+    kind: i64,
+}
+
+fn ap_provider_copy(p: &ApProvider) -> ApProvider {
+    return ApProvider {
+        id: p.id, name: p.name,
+        capabilities: ap_str_vec_copy(&p.capabilities),
+        audiences: ap_str_vec_copy(&p.audiences),
+        default_audience: p.default_audience, prompt: p.prompt,
+        kind: p.kind,
+    };
+}
+
+struct ApRegistry {
+    providers: Vec<ApProvider>,
+    default_id: Option<Str>,
+}
+
+struct ApStrRes {
+    ok: bool,
+    text: Str,
+}
+
+fn ap_ok(text: Str) -> ApStrRes {
+    return ApStrRes { ok: true, text: text };
+}
+
+fn ap_err(text: Str) -> ApStrRes {
+    return ApStrRes { ok: false, text: text };
+}
+
+// ---- registry ----
+
+fn ap_create_registry() -> ApRegistry {
+    return ApRegistry { providers: Vec::new(), default_id: None };
+}
+
+fn ap_registry_copy(r: &ApRegistry) -> ApRegistry {
+    let providers: Vec<ApProvider> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.providers) {
+        providers.push(ap_provider_copy(&r.providers[i]));
+        i = i + 1;
+    }
+    return ApRegistry { providers: providers, default_id: r.default_id };
+}
+
+// add: drop any provider with the same id, append.
+fn ap_add(r: ApRegistry, p: ApProvider) -> ApRegistry {
+    let providers: Vec<ApProvider> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.providers) {
+        if !str_equal(r.providers[i].id, p.id) {
+            providers.push(ap_provider_copy(&r.providers[i]));
+        };
+        i = i + 1;
+    }
+    providers.push(ap_provider_copy(&p));
+    return ApRegistry { providers: providers, default_id: r.default_id };
+}
+
+fn ap_remove(r: ApRegistry, id: Str) -> ApRegistry {
+    let providers: Vec<ApProvider> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.providers) {
+        if !str_equal(r.providers[i].id, id) {
+            providers.push(ap_provider_copy(&r.providers[i]));
+        };
+        i = i + 1;
+    }
+    let default_id: Option<Str> = r.default_id;
+    match default_id {
+        Some(d) => { if str_equal(d, id) { default_id = None; }; },
+        None => {},
+    }
+    return ApRegistry { providers: providers, default_id: default_id };
+}
+
+fn ap_set_default(r: ApRegistry, id: Str) -> ApRegistry {
+    let out: ApRegistry = ap_registry_copy(&r);
+    out.default_id = Some(id);
+    return out;
+}
+
+// get: index of the provider with this id, -1 when absent.
+fn ap_get_idx(r: &ApRegistry, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(r.providers) && found < 0 {
+        if str_equal(r.providers[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// default_provider: the named default when present, else
+// the first provider; -1 when the registry is empty.
+fn ap_default_idx(r: &ApRegistry) -> i64 {
+    let idx: i64 = -1;
+    match r.default_id {
+        Some(id) => { idx = ap_get_idx(r, id); },
+        None => {},
+    }
+    if idx < 0 && len(r.providers) > 0 { idx = 0; };
+    return idx;
+}
+
+fn ap_describe(p: &ApProvider) -> Str {
+    let out: Str = str_cat(p.id, ap_s(" ["));
+    out = str_cat(out, ap_concat(ap_s(", "), &p.capabilities));
+    out = str_cat(out, ap_s("; "));
+    out = str_cat(out, ap_concat(ap_s(", "), &p.audiences));
+    out = str_cat(out, ap_s("]"));
+    return out;
+}
+
+// render_create_description.
+fn ap_render_create_description(r: &ApRegistry) -> Option<Str> {
+    let didx: i64 = ap_default_idx(r);
+    if didx < 0 { return None; };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ap_s("Publish a new artifact to the default artifact provider or a named override."));
+    let dline: Str = str_cat(ap_s("Default provider ("), ap_describe(&r.providers[didx]));
+    dline = str_cat(dline, ap_s("): "));
+    dline = str_cat(dline, r.providers[didx].prompt);
+    lines.push(dline);
+    let others: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.providers) {
+        if !str_equal(r.providers[i].id, r.providers[didx].id) {
+            others.push(ap_describe(&r.providers[i]));
+        };
+        i = i + 1;
+    }
+    if len(others) > 0 {
+        let oline: Str = str_cat(ap_s("Other active providers (pass provider to override): "), ap_concat(ap_s(", "), &others));
+        oline = str_cat(oline, ap_s("."));
+        lines.push(oline);
+    };
+    lines.push(ap_s("Without artifact.json, every file is served as is. With it, only the assets folder is public: {\"assets\": \"dist\", \"spa\": true, \"server\": \"server.js\", \"bindings\": [{\"name\": \"DB\", \"kind\": \"sqlite\" | \"kv\" | \"blob\", \"migrations\": [\"migrations\"]}], \"crons\": [{\"schedule\": \"0 * * * *\", \"path\": \"/tasks/hourly\"}]}. Every key is optional, but name assets, server, or both, and keep them, migrations and artifact.json apart. A provider refuses what its capabilities lack."));
+    return Some(ap_concat(ap_s("\n"), &lines));
+}
+
+fn ap_local_prompt() -> Str {
+    return ap_s("Artifacts are served as HTML by this OpenCode server under a path of its own, so link assets relatively (./app.js, Vite's base: './'). Only people who can reach this server can open them.");
+}
+
+// ---- Console provider ----
+
+fn ap_console_header() -> Str {
+    return ap_s("x-opencode-artifacts");
+}
+
+fn ap_console_provider_id() -> Str {
+    return ap_s("console");
+}
+
+// slugify: lowercase letters, digits and single dashes,
+// at most 54 characters; empty becomes None.
+fn ap_slugify(name: Str) -> Option<Str> {
+    let buf: Vec<u8> = Vec::new();
+    let pending_dash: bool = false;
+    let i: u64 = 0;
+    while i < name.len {
+        let c: i64 = ap_lower_byte(str_byte(name, i));
+        let valid: bool = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+        if valid {
+            if pending_dash { buf.push(45 as u8); };
+            pending_dash = false;
+            buf.push(c as u8);
+        } else {
+            pending_dash = len(buf) > 0;
+        };
+        i = i + 1;
+    }
+    let slug: Str = str_from_vec(buf);
+    if slug.len > 54 { slug = str_sub(slug, 0, 54); };
+    slug = ap_strip_trailing_dash(slug);
+    if slug.len == 0 { return None; };
+    return Some(slug);
+}
+
+fn ap_console_default_server() -> Str {
+    return ap_s("https://opencode.ai/console");
+}
+
+// Connect.console_server mirror.
+fn ap_console_server(metadata: &Vec<JsonTField>) -> Str {
+    let server: Str = ap_console_default_server();
+    let server_found: Option<JsonT> = json_find_in_fields(ap_s("server"), metadata);
+    match server_found {
+        Some(v) => {
+            match v {
+                JsonT::JString(value) => { server = value; },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    let legacy: Str = ap_s("https://console.opencode.ai");
+    let legacy_hit: bool = false;
+    if server.len >= legacy.len {
+        if str_equal(str_sub(server, 0, legacy.len), legacy) {
+            if server.len == legacy.len { legacy_hit = true; };
+            if server.len > legacy.len && str_byte(server, legacy.len) == 47 { legacy_hit = true; };
+        };
+    };
+    if legacy_hit {
+        return str_cat(ap_console_default_server(), str_sub(server, legacy.len, server.len - legacy.len));
+    };
+    return server;
+}
+
+// workspace_of: the Console workspace a credential
+// publishes to, as "console:<workspace>" or
+// "console:<host>:<workspace>" for another server.
+fn ap_workspace_of(has_cred: bool, cred: &ApCredValue) -> ApStrRes {
+    if !has_cred || cred.kind == 2 {
+        return ap_err(ap_s("OpenCode Console is not connected"));
+    };
+    let has_ws: bool = false;
+    let ws: Str = str_empty();
+    if cred.has_metadata {
+        let org_found: Option<JsonT> = json_find_in_fields(ap_s("orgID"), &cred.metadata);
+        match org_found {
+            Some(v) => {
+                match v {
+                    JsonT::JString(org_id) => { ws = org_id; has_ws = true; },
+                    _ => {},
+                }
+            },
+            None => {},
+        }
+    };
+    if !has_ws {
+        if cred.kind == 0 {
+            let hex: Str = sha256_hex(cred.key);
+            ws = str_cat(ap_s("key-"), str_sub(hex, 0, 12));
+            has_ws = true;
+        } else if cred.has_metadata {
+            let acct_found: Option<JsonT> = json_find_in_fields(ap_s("accountID"), &cred.metadata);
+            match acct_found {
+                Some(v) => {
+                    match v {
+                        JsonT::JString(account_id) => { ws = str_cat(ap_s("account-"), account_id); has_ws = true; },
+                        _ => {},
+                    }
+                },
+                None => {},
+            }
+        };
+    };
+    if !has_ws {
+        return ap_err(ap_s("OpenCode Console's sign-in names no workspace"));
+    };
+    let empty_meta: Vec<JsonTField> = Vec::new();
+    let meta: Vec<JsonTField> = empty_meta;
+    if cred.has_metadata { meta = json_t_clone_fields(&cred.metadata); };
+    let server: Str = ap_console_server(&meta);
+    if str_equal(server, ap_console_default_server()) {
+        return ap_ok(str_cat(ap_s("console:"), ws));
+    };
+    let host: Str = server;
+    let slash: i64 = str_find_byte(server, 0, 47);
+    if slash >= 0 {
+        let sl: u64 = slash as u64;
+        if sl + 2 < server.len && str_equal(str_sub(server, sl, 3), ap_s("://")) {
+            host = str_sub(server, sl + 3, server.len - sl - 3);
+        };
+    };
+    let slash2: i64 = str_find_byte(host, 0, 47);
+    if slash2 >= 0 { host = str_sub(host, 0, slash2 as u64); };
+    let out: Str = str_cat(ap_s("console:"), host);
+    out = str_cat(out, ap_s(":"));
+    out = str_cat(out, ws);
+    return ap_ok(out);
+}
+
+// ---- transport ----
+
+struct ApResp {
+    is_err: bool,
+    status: i64,
+    body: Str,
+    error: Str,
+}
+
+struct ApReq {
+    method: Str,
+    path: Str,
+    has_body: bool,
+    body: Str,
+}
+
+struct ApTransport {
+    script: Vec<ApResp>,
+    pos: i64,
+    log: Vec<ApReq>,
+}
+
+fn ap_transport_copy(t: &ApTransport) -> ApTransport {
+    let script: Vec<ApResp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t.script) {
+        script.push(ApResp { is_err: t.script[i].is_err, status: t.script[i].status, body: t.script[i].body, error: t.script[i].error });
+        i = i + 1;
+    }
+    let log: Vec<ApReq> = Vec::new();
+    i = 0;
+    while i < len(t.log) {
+        log.push(ApReq { method: t.log[i].method, path: t.log[i].path, has_body: t.log[i].has_body, body: t.log[i].body });
+        i = i + 1;
+    }
+    return ApTransport { script: script, pos: t.pos, log: log };
+}
+
+struct ApSendOut {
+    transport: ApTransport,
+    ok: bool,
+    text: Str,
+}
+
+struct ApProblem {
+    message: Option<Str>,
+    owner: Option<Str>,
+}
+
+fn ap_json_string_field(j: &JsonT, key: Str) -> Option<Str> {
+    let found: Option<JsonT> = json_find(key, j);
+    let out: Option<Str> = None;
+    match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { out = Some(s); },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    return out;
+}
+
+fn ap_problem_of(body: Str) -> ApProblem {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    let out: ApProblem = ApProblem { message: None, owner: None };
+    match parsed {
+        Some(j) => {
+            out = ApProblem { message: ap_json_string_field(&j, ap_s("message")), owner: ap_json_string_field(&j, ap_s("owner")) };
+        },
+        None => {},
+    }
+    return out;
+}
+
+// console_send: a refusal fails in plain words about the
+// artifact slug. Deleting one Console no longer has
+// succeeds.
+fn ap_console_send(t: ApTransport, slug: Str, method: Str, path: Str, has_body: bool, body: Str) -> ApSendOut {
+    let out_t: ApTransport = ap_transport_copy(&t);
+    out_t.log.push(ApReq { method: method, path: path, has_body: has_body, body: body });
+    if out_t.pos >= len(out_t.script) {
+        return ApSendOut { transport: out_t, ok: false, text: ap_s("script exhausted") };
+    };
+    let resp: ApResp = out_t.script[out_t.pos];
+    out_t.pos = out_t.pos + 1;
+    if resp.is_err {
+        return ApSendOut { transport: out_t, ok: false, text: resp.error };
+    };
+    if resp.status < 300 || (str_equal(method, ap_s("DELETE")) && resp.status == 404) {
+        return ApSendOut { transport: out_t, ok: true, text: resp.body };
+    };
+    let problem: ApProblem = ap_problem_of(resp.body);
+    let result: ApSendOut = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: str_empty() };
+    let decided: bool = false;
+    match problem.owner {
+        Some(owner) => {
+            let msg: Str = str_cat(owner, ap_s(" already shared an OpenCode Console artifact named "));
+            msg = str_cat(msg, slug);
+            msg = str_cat(msg, ap_s("; give this one another title"));
+            result = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: msg };
+            decided = true;
+        },
+        None => {},
+    }
+    if !decided && resp.status == 404 {
+        if str_equal(method, ap_s("GET")) {
+            result = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: str_cat(ap_s("OpenCode Console has no artifact named "), slug) };
+        } else {
+            result = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: ap_s("Artifacts are off for this OpenCode Console workspace") };
+        };
+        decided = true;
+    };
+    if !decided {
+        match problem.message {
+            Some(message) => {
+                result = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: message };
+            },
+            None => {
+                result = ApSendOut { transport: ap_transport_copy(&out_t), ok: false, text: str_cat(ap_s("OpenCode Console answered "), ap_i64_str(resp.status)) };
+            },
+        }
+    };
+    return result;
+}
+
+struct ApFileSha {
+    path: Str,
+    bytes: Str,
+    sha: Str,
+}
+
+fn ap_publish_files(input: &ApPublishInput) -> Vec<ApFileSha> {
+    let files: Vec<ApFileSha> = Vec::new();
+    let i: i64 = 0;
+    while i < len(input.assets) {
+        files.push(ApFileSha { path: input.assets[i].path, bytes: input.assets[i].bytes, sha: sha256_hex(input.assets[i].bytes) });
+        i = i + 1;
+    }
+    return files;
+}
+
+fn ap_prepare_file_obj(f: &ApFileSha) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ap_s("path"), value: JsonT::JString(f.path) });
+    fields.push(JsonTField { key: ap_s("sha256"), value: JsonT::JString(f.sha) });
+    fields.push(JsonTField { key: ap_s("bytes"), value: JsonT::JNumber(ap_i64_str(f.bytes.len as i64)) });
+    return JsonT::JObject(fields);
+}
+
+fn ap_prepare_files_json(files: &Vec<ApFileSha>) -> JsonT {
+    let file_objs: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        file_objs.push(ap_prepare_file_obj(&files[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(file_objs);
+}
+
+fn ap_prepare_fields(slug: Str, files_json: JsonT, replace: bool) -> Vec<JsonTField> {
+    let prepare_fields: Vec<JsonTField> = Vec::new();
+    prepare_fields.push(JsonTField { key: ap_s("slug"), value: JsonT::JString(slug) });
+    prepare_fields.push(JsonTField { key: ap_s("files"), value: files_json });
+    if replace { prepare_fields.push(JsonTField { key: ap_s("replace"), value: JsonT::JBool(true) }); };
+    return prepare_fields;
+}
+
+fn ap_prepare_body(slug: Str, files: &Vec<ApFileSha>, replace: bool) -> JsonT {
+    let files_json: JsonT = ap_prepare_files_json(files);
+    return JsonT::JObject(ap_prepare_fields(slug, files_json, replace));
+}
+
+fn ap_missing_shas(body: Str) -> Vec<Str> {
+    let missing: Vec<Str> = Vec::new();
+    let parsed_sent: Option<JsonT> = jsonm_parse(body);
+    match parsed_sent {
+        Some(j) => {
+            let missing_found: Option<JsonT> = json_find(ap_s("missing"), &j);
+            match missing_found {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(items) => {
+                            let k: i64 = 0;
+                            while k < len(items) {
+                                let item_k: JsonT = items[k];
+                                match item_k {
+                                    JsonT::JString(sha) => { missing.push(sha); },
+                                    _ => {},
+                                }
+                                k = k + 1;
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return missing;
+}
+
+// uploads: files whose sha is missing, deduped by sha in
+// first-occurrence order.
+fn ap_uploads(files: &Vec<ApFileSha>, missing: &Vec<Str>) -> Vec<ApFileSha> {
+    let uploads: Vec<ApFileSha> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        if ap_str_mem(missing, files[i].sha) {
+            let seen: bool = false;
+            let k: i64 = 0;
+            while k < len(uploads) && !seen {
+                if str_equal(uploads[k].sha, files[i].sha) { seen = true; };
+                k = k + 1;
+            }
+            if !seen {
+                uploads.push(ApFileSha { path: files[i].path, bytes: files[i].bytes, sha: files[i].sha });
+            };
+        };
+        i = i + 1;
+    }
+    return uploads;
+}
+
+fn ap_upload_all(t: ApTransport, slug: Str, uploads: &Vec<ApFileSha>) -> ApSendOut {
+    let cur: ApTransport = ap_transport_copy(&t);
+    let i: i64 = 0;
+    while i < len(uploads) {
+        let up: ApSendOut = ap_console_send(cur, slug, ap_s("PUT"), str_cat(ap_s("/api/artifacts/blobs/"), uploads[i].sha), true, uploads[i].bytes);
+        if !up.ok { return up; };
+        cur = ap_transport_copy(&up.transport);
+        i = i + 1;
+    }
+    return ApSendOut { transport: cur, ok: true, text: str_empty() };
+}
+
+fn ap_publish_file_obj(f: &ApFileSha) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ap_s("path"), value: JsonT::JString(f.path) });
+    fields.push(JsonTField { key: ap_s("sha256"), value: JsonT::JString(f.sha) });
+    return JsonT::JObject(fields);
+}
+
+fn ap_publish_files_json(files: &Vec<ApFileSha>) -> JsonT {
+    let pub_files: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        pub_files.push(ap_publish_file_obj(&files[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(pub_files);
+}
+
+fn ap_publish_fields_base(title: Str, files_json: JsonT) -> Vec<JsonTField> {
+    let publish_fields: Vec<JsonTField> = Vec::new();
+    publish_fields.push(JsonTField { key: ap_s("title"), value: JsonT::JString(title) });
+    publish_fields.push(JsonTField { key: ap_s("files"), value: files_json });
+    return publish_fields;
+}
+
+fn ap_publish_fields_tail(publish_fields: Vec<JsonTField>, replace: bool, wakes_session: Option<Str>) -> Vec<JsonTField> {
+    if replace { publish_fields.push(JsonTField { key: ap_s("replace"), value: JsonT::JBool(true) }); };
+    match wakes_session {
+        Some(session_id) => { publish_fields.push(JsonTField { key: ap_s("sessionID"), value: JsonT::JString(session_id) }); },
+        None => {},
+    }
+    return publish_fields;
+}
+
+fn ap_publish_fields(title: Str, files_json: JsonT, replace: bool, wakes_session: Option<Str>) -> Vec<JsonTField> {
+    return ap_publish_fields_tail(ap_publish_fields_base(title, files_json), replace, wakes_session);
+}
+
+fn ap_publish_body(title: Str, files: &Vec<ApFileSha>, replace: bool, wakes_session: Option<Str>) -> JsonT {
+    let files_json: JsonT = ap_publish_files_json(files);
+    return JsonT::JObject(ap_publish_fields(title, files_json, replace, wakes_session));
+}
+
+fn ap_publish_title(input: &ApPublishInput) -> Str {
+    let title: Str = input.title;
+    if title.len > 200 { title = str_sub(title, 0, 200); };
+    return ap_trim(title);
+}
+
+fn ap_publish_url(pub_sent: &ApSendOut) -> ApSendOut {
+    let parsed_pub: Option<JsonT> = jsonm_parse(pub_sent.text);
+    let pub_result: ApSendOut = ApSendOut { transport: ap_transport_copy(&pub_sent.transport), ok: false, text: ap_s("OpenCode Console returned an invalid response") };
+    match parsed_pub {
+        Some(j) => {
+            let url_found: Option<Str> = ap_json_string_field(&j, ap_s("url"));
+            match url_found {
+                Some(url) => {
+                    pub_result = ApSendOut { transport: ap_transport_copy(&pub_sent.transport), ok: true, text: url };
+                },
+                None => {
+                    pub_result = ApSendOut { transport: ap_transport_copy(&pub_sent.transport), ok: false, text: ap_s("OpenCode Console returned no artifact URL") };
+                },
+            }
+        },
+        None => {},
+    }
+    return pub_result;
+}
+
+// console_publish: prepare -> upload missing blobs (same
+// bytes upload once) -> publish; returns the artifact URL.
+fn ap_console_publish(t: ApTransport, slug: Str, replace: bool, wakes_session: Option<Str>, input: &ApPublishInput) -> ApSendOut {
+    if !str_equal(input.entry, ap_s("index.html")) && !str_equal(input.entry, ap_s("index.md")) {
+        let msg: Str = str_cat(ap_s("OpenCode Console opens artifacts at index.html or index.md, not "), input.entry);
+        return ApSendOut { transport: ap_transport_copy(&t), ok: false, text: msg };
+    };
+    let files: Vec<ApFileSha> = ap_publish_files(input);
+    let prepare_body: JsonT = ap_prepare_body(slug, &files, replace);
+    let sent: ApSendOut = ap_console_send(t, slug, ap_s("POST"), ap_s("/api/artifacts/prepare"), true, jsonm_to_string(&prepare_body));
+    if !sent.ok { return sent; };
+    let missing: Vec<Str> = ap_missing_shas(sent.text);
+    let uploads: Vec<ApFileSha> = ap_uploads(&files, &missing);
+    let up: ApSendOut = ap_upload_all(sent.transport, slug, &uploads);
+    if !up.ok { return up; };
+    let title: Str = ap_publish_title(input);
+    let publish_body: JsonT = ap_publish_body(title, &files, replace, wakes_session);
+    let pub_sent: ApSendOut = ap_console_send(up.transport, slug, ap_s("PUT"), str_cat(ap_s("/api/artifacts/"), slug), true, jsonm_to_string(&publish_body));
+    if !pub_sent.ok { return pub_sent; };
+    return ap_publish_url(&pub_sent);
+}
+
+// ---- storage ----
+
+struct ApKv {
+    key: Str,
+    value: Str,
+}
+
+struct ApStorage {
+    entries: Vec<ApKv>,
+}
+
+fn ap_storage_copy(s: &ApStorage) -> ApStorage {
+    let entries: Vec<ApKv> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.entries) {
+        entries.push(ApKv { key: s.entries[i].key, value: s.entries[i].value });
+        i = i + 1;
+    }
+    return ApStorage { entries: entries };
+}
+
+fn ap_storage_get(s: &ApStorage, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let found: Option<Str> = None;
+    let done: bool = false;
+    while i < len(s.entries) && !done {
+        if str_equal(s.entries[i].key, key) {
+            found = Some(s.entries[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ap_storage_set(s: ApStorage, key: Str, value: Str) -> ApStorage {
+    let out: ApStorage = ap_storage_copy(&s);
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(out.entries) && !done {
+        if str_equal(out.entries[i].key, key) {
+            out.entries[i].value = value;
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done { out.entries.push(ApKv { key: key, value: value }); };
+    return out;
+}
+
+fn ap_storage_remove(s: ApStorage, key: Str) -> ApStorage {
+    let entries: Vec<ApKv> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.entries) {
+        if !str_equal(s.entries[i].key, key) {
+            entries.push(ApKv { key: s.entries[i].key, value: s.entries[i].value });
+        };
+        i = i + 1;
+    }
+    return ApStorage { entries: entries };
+}
+
+// ---- console provider operations ----
+
+struct ApConsole {
+    transport: ApTransport,
+    storage: ApStorage,
+    has_credential: bool,
+    credential: ApCredValue,
+    wakes: bool,
+}
+
+fn ap_console_copy(c: &ApConsole) -> ApConsole {
+    return ApConsole {
+        transport: ap_transport_copy(&c.transport),
+        storage: ap_storage_copy(&c.storage),
+        has_credential: c.has_credential,
+        credential: ap_cred_copy(&c.credential),
+        wakes: c.wakes,
+    };
+}
+
+struct ApConsoleOut {
+    console: ApConsole,
+    ok: bool,
+    url: Option<Str>,
+    receipt: Option<JsonT>,
+    error: Str,
+}
+
+struct ApConsoleFilesOut {
+    console: ApConsole,
+    ok: bool,
+    files: Vec<ApFile>,
+    error: Str,
+}
+
+fn ap_out_err(c: ApConsole, error: Str) -> ApConsoleOut {
+    return ApConsoleOut { console: c, ok: false, url: None, receipt: None, error: error };
+}
+
+fn ap_out_ok(c: ApConsole, url: Option<Str>) -> ApConsoleOut {
+    return ApConsoleOut { console: c, ok: true, url: url, receipt: None, error: str_empty() };
+}
+
+fn ap_slug_key(id: Str) -> Str {
+    return str_cat(ap_s("artifact-slug:"), id);
+}
+
+fn ap_slug_of(s: &ApStorage, id: Str) -> ApStrRes {
+    let slug_found: Option<Str> = ap_storage_get(s, ap_slug_key(id));
+    let out: ApStrRes = ap_err(str_cat(ap_s("No OpenCode Console artifact for "), id));
+    match slug_found {
+        Some(slug) => { out = ap_ok(slug); },
+        None => {},
+    }
+    return out;
+}
+
+fn ap_console_provider(wakes: bool) -> ApProvider {
+    let capabilities: Vec<Str> = Vec::new();
+    capabilities.push(ap_s("static"));
+    let audiences: Vec<Str> = Vec::new();
+    audiences.push(ap_s("private"));
+    let prompt: Str = ap_s("Artifacts are private pages the workspace's members open and comment on inside OpenCode Console. Each needs an index.html or index.md at its root.");
+    if wakes { prompt = str_cat(prompt, ap_s(" Comments wake this session.")); };
+    return ApProvider {
+        id: ap_console_provider_id(),
+        name: ap_s("OpenCode Console"),
+        capabilities: capabilities,
+        audiences: audiences,
+        default_audience: ap_s("private"),
+        prompt: prompt,
+        kind: 0,
+    };
+}
+
+fn ap_console_destination(c: &ApConsole, target: &ApTarget) -> ApStrRes {
+    return ap_workspace_of(c.has_credential, &c.credential);
+}
+
+fn ap_wakes_session(c: &ApConsole, input: &ApPublishInput) -> Option<Str> {
+    if c.wakes { return input.session_id; };
+    return None;
+}
+
+// create slug: slugified title (truncated to 47, dash
+// stripped) or "artifact", plus a suffix from the ID so
+// two artifacts with one title never publish over each
+// other.
+fn ap_create_slug(input: &ApPublishInput) -> Str {
+    let base: Str = ap_s("artifact");
+    let slug_found: Option<Str> = ap_slugify(input.title);
+    match slug_found {
+        Some(slug) => {
+            let trimmed: Str = slug;
+            if trimmed.len > 47 { trimmed = str_sub(trimmed, 0, 47); };
+            base = ap_strip_trailing_dash(trimmed);
+        },
+        None => {},
+    }
+    let tail: Str = input.id;
+    if tail.len > 6 { tail = str_sub(tail, tail.len - 6, 6); };
+    return str_cat(str_cat(base, ap_s("-")), ap_lowercase(tail));
+}
+
+fn ap_console_create(c: ApConsole, input: &ApPublishInput) -> ApConsoleOut {
+    let slug: Str = ap_create_slug(input);
+    let next: ApConsole = ap_console_copy(&c);
+    let ws: Option<Str> = ap_wakes_session(&next, input);
+    let out: ApSendOut = ap_console_publish(next.transport, slug, false, ws, input);
+    next.transport = ap_transport_copy(&out.transport);
+    if !out.ok {
+        return ap_out_err(next, out.text);
+    };
+    next.storage = ap_storage_set(next.storage, ap_slug_key(input.id), slug);
+    return ap_out_ok(next, Some(out.text));
+}
+
+fn ap_console_update(c: ApConsole, id: Str, input: &ApPublishInput) -> ApConsoleOut {
+    let slug_res: ApStrRes = ap_slug_of(&c.storage, id);
+    if !slug_res.ok {
+        return ap_out_err(ap_console_copy(&c), slug_res.text);
+    };
+    let next: ApConsole = ap_console_copy(&c);
+    let ws: Option<Str> = ap_wakes_session(&next, input);
+    let out: ApSendOut = ap_console_publish(next.transport, slug_res.text, true, ws, input);
+    next.transport = ap_transport_copy(&out.transport);
+    if !out.ok {
+        return ap_out_err(next, out.text);
+    };
+    return ap_out_ok(next, Some(out.text));
+}
+
+fn ap_files_err(c: ApConsole, error: Str) -> ApConsoleFilesOut {
+    return ApConsoleFilesOut { console: c, ok: false, files: Vec::new(), error: error };
+}
+
+fn ap_files_ok(c: ApConsole, files: Vec<ApFile>) -> ApConsoleFilesOut {
+    return ApConsoleFilesOut { console: c, ok: true, files: files, error: str_empty() };
+}
+
+fn ap_read_revision(j: &JsonT) -> Str {
+    let revision: Str = ap_s("0");
+    let rev_found: Option<JsonT> = json_find(ap_s("revision"), j);
+    match rev_found {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(text) => { revision = text; },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    return revision;
+}
+
+fn ap_read_collect(next: ApConsole, slug: Str, revision: Str, items: &Vec<JsonT>) -> ApConsoleFilesOut {
+    let files: Vec<ApFile> = Vec::new();
+    let failed: bool = false;
+    let fail_text: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) && !failed {
+        let item_i: JsonT = items[i];
+        match item_i {
+            JsonT::JObject(fields) => {
+                let path: Option<Str> = ap_json_string_field(&item_i, ap_s("path"));
+                let text: Option<Str> = ap_json_string_field(&item_i, ap_s("text"));
+                let sha: Option<Str> = ap_json_string_field(&item_i, ap_s("sha256"));
+                match path {
+                    Some(p) => {
+                        match text {
+                            Some(tx) => { files.push(ApFile { path: p, bytes: tx }); },
+                            None => {
+                                match sha {
+                                    Some(sh) => {
+                                        let blob_path: Str = str_cat(ap_s("/api/artifacts/"), slug);
+                                        blob_path = str_cat(blob_path, ap_s("/blobs/"));
+                                        blob_path = str_cat(blob_path, sh);
+                                        blob_path = str_cat(blob_path, ap_s("?revision="));
+                                        blob_path = str_cat(blob_path, revision);
+                                        let blob: ApSendOut = ap_console_send(next.transport, slug, ap_s("GET"), blob_path, false, str_empty());
+                                        next.transport = ap_transport_copy(&blob.transport);
+                                        if blob.ok {
+                                            files.push(ApFile { path: p, bytes: blob.text });
+                                        } else {
+                                            failed = true;
+                                            fail_text = blob.text;
+                                        };
+                                    },
+                                    None => {},
+                                }
+                            },
+                        }
+                    },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    if failed {
+        return ap_files_err(next, fail_text);
+    };
+    return ap_files_ok(next, files);
+}
+
+fn ap_read_finish(next: ApConsole, slug: Str, body: Str) -> ApConsoleFilesOut {
+    let parsed_sent: Option<JsonT> = jsonm_parse(body);
+    let parsed_ok: bool = false;
+    let j: JsonT = JsonT::JNull;
+    match parsed_sent {
+        Some(v) => { j = v; parsed_ok = true; },
+        None => {},
+    }
+    if !parsed_ok {
+        return ap_files_err(next, ap_s("OpenCode Console returned an invalid response"));
+    };
+    let revision: Str = ap_read_revision(&j);
+    let files_found: Option<JsonT> = json_find(ap_s("files"), &j);
+    let result: ApConsoleFilesOut = ap_files_ok(ap_console_copy(&next), Vec::new());
+    match files_found {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    result = ap_read_collect(ap_console_copy(&next), slug, revision, &items);
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    return result;
+}
+
+fn ap_console_read(c: ApConsole, id: Str, receipt: Option<JsonT>) -> ApConsoleFilesOut {
+    let slug_res: ApStrRes = ap_slug_of(&c.storage, id);
+    if !slug_res.ok {
+        return ap_files_err(ap_console_copy(&c), slug_res.text);
+    };
+    let slug: Str = slug_res.text;
+    let listing_path: Str = str_cat(str_cat(ap_s("/api/artifacts/"), slug), ap_s("/files"));
+    let next: ApConsole = ap_console_copy(&c);
+    let sent: ApSendOut = ap_console_send(next.transport, slug, ap_s("GET"), listing_path, false, str_empty());
+    next.transport = ap_transport_copy(&sent.transport);
+    if !sent.ok {
+        return ap_files_err(next, sent.text);
+    };
+    return ap_read_finish(next, slug, sent.text);
+}
+
+fn ap_console_delete(c: ApConsole, id: Str, receipt: Option<JsonT>) -> ApConsoleOut {
+    let slug_res: ApStrRes = ap_slug_of(&c.storage, id);
+    if !slug_res.ok {
+        return ap_out_err(ap_console_copy(&c), slug_res.text);
+    };
+    let next: ApConsole = ap_console_copy(&c);
+    let sent: ApSendOut = ap_console_send(next.transport, slug_res.text, ap_s("DELETE"), str_cat(ap_s("/api/artifacts/"), slug_res.text), false, str_empty());
+    next.transport = ap_transport_copy(&sent.transport);
+    if !sent.ok {
+        return ap_out_err(next, sent.text);
+    };
+    next.storage = ap_storage_remove(next.storage, ap_slug_key(id));
+    return ap_out_ok(next, None);
+}

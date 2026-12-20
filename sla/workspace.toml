@@ -136,4 +136,5 @@ members = [
     "sqrequest",
     "store_wiring",
     "free_models",
+    "artifact_provider",
 ]

@@ -1,0 +1,4 @@
+[crate]
+name = "artifact_provider"
+version = "0.1.0"
+entry = "src/artifact_provider.sla"
