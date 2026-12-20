@@ -1,0 +1,4995 @@
+// Instructions -- SLA port of lib/instructions.ml (2500
+// lines: instruction-file discovery/load/render/update,
+// configured sources with globs and remote fetch, skill
+// discovery with YAML frontmatter, the skill tool, and the
+// generic instruction-source framework with skill /
+// reference / MCP guidance sources).
+// Behavior-equivalent: same discovery order and exclusions,
+// same glob semantics, same frontmatter YAML subset
+// (anchors/tags/merge keys/flow/block scalars/plain-scalar
+// resolution), same skill merge/guidance/tool text, same
+// canonical-JSON hashing, delta and update rendering.
+//
+// Representation mappings (behavior identical, see
+// GAPS.md AE4-instructions-*):
+//   - OCaml string -> Str; string list -> Vec<Str>;
+//     (string * string) list -> Vec<InPair>; options are
+//     has_<f> + <f> pairs (autoinvoke / mcp_codemode are
+//     i64 -1=None 0=false 1=true); variants are kind-tagged
+//     structs (see each constructor); float -> u64 bits.
+//     Json.t -> JsonT (json crate; jsonm_to_string is
+//     Json.to_string). Tool_edit.file_diff -> te_file_diff
+//     (tool_edit crate). Permission.evaluate -> perm_evaluate
+//     (permission crate policy arena + default options).
+//     Provider_bedrock.sha256_hex -> sha256_hex
+//     (shared_cache sha256_util). float_of_string_opt /
+//     Printf "%g" -> fe_parse_f64_bits / fe_g6
+//     (form_elicitation), Printf "%.15g" -> fm_format_g15
+//     (free_models), Float.is_integer / int_of_float ->
+//     fe_is_integer / fe_int_of_float.
+//   - Host surface is injected as &Vec<InHost> (single
+//     element holder): cwd (Sys.getcwd in normalize), an
+//     lstat node table (path/kind/st_size/content plus
+//     stat/read error classes: 1 = the Missing class
+//     ENOENT/ENOTDIR/EISDIR/EACCES/EPERM/Sys_error,
+//     2 = any other Unix_error), readdir tables in host
+//     order (ok=false is the Sys_error case), a realpath
+//     table (Unix.realpath successes; misses fall back to
+//     normalize, exactly the original), fetch_remote and
+//     pull tables, and an authorize decision queue with a
+//     call log. Global_paths.join and
+//     Config_discovery.normalize are local exact copies.
+//   - Module globals are explicit state: origin_versions
+//     and yaml_anchors are &Vec<...> tables threaded by
+//     the caller (InOriginTable / InAnchorTable);
+//     parse_markdown clears the anchor table it is given,
+//     as the original clears the global.
+//   - Closures (make_source encode/decode/renderers,
+//     list_update key/changed/entries/render) become
+//     dispatch kinds: the three concrete guidance sources
+//     decode/render for real; a generic source carries
+//     scripted decode/render tables keyed by canonical
+//     JSON, and ins_make_source applies the original
+//     decode-branching and empty-render checks over them.
+//   - Exceptions are raised flags on result structs:
+//     Duplicate_instruction_key, Instruction_initialization_
+//     blocked, Empty_instruction_render, Filename.chop_suffix
+//     Invalid_argument, and the sexagesimal float_of_string
+//     Failure (InYaml kind 8, propagated by parse_markdown).
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+@import "../../free_models/src/free_models.sla";
+@import "../../tool_edit/src/tool_edit.sla";
+@import "../../permission/src/permission.sla";
+@import "../../shared_cache/src/sha256_util.sla";
+
+// ---------- small helpers ----------
+
+fn ins_s(s: string) -> Str { return str_from_string(s); }
+fn ins_len(s: Str) -> i64 { return s.len as i64; }
+fn ins_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn ins_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn ins_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn ins_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn ins_eq_lit(a: Str, b: string) -> bool { return str_equal(a, ins_s(b)); }
+fn ins_int_str(v: i64) -> Str { return ins_s(format("{}", v)); }
+
+fn ins_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn ins_repeat_byte(c: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { out.push(c as u8); i = i + 1; }
+    return str_from_vec(out);
+}
+
+// String.trim bytes: ' ', '\t', '\n', '\r', '\012'.
+fn ins_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn ins_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    while start < ins_len(s) && ins_is_trim_byte(ins_byte(s, start)) {
+        start = start + 1;
+    }
+    let stop: i64 = ins_len(s);
+    while stop > start && ins_is_trim_byte(ins_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return ins_sub(s, start, stop - start);
+}
+
+// String.split_on_char.
+fn ins_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < ins_len(s) {
+        if ins_byte(s, i) == sep {
+            out.push(ins_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(ins_sub(s, start, ins_len(s) - start));
+    return out;
+}
+
+fn ins_join(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ins_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = ins_cat(out, sep); };
+        out = ins_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.compare (byte lexicographic, length difference tail).
+fn ins_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = ins_len(a);
+    if ins_len(b) < n { n = ins_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let ca: i64 = ins_byte(a, i);
+        let cb: i64 = ins_byte(b, i);
+        if ca != cb { return ca - cb; };
+        i = i + 1;
+    }
+    return ins_len(a) - ins_len(b);
+}
+
+fn ins_lower_ascii(s: Str) -> Str {
+    let out: Str = ins_s("");
+    let i: i64 = 0;
+    while i < ins_len(s) {
+        let c: i64 = ins_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out = ins_cat(out, ins_byte_str(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_starts_with(s: Str, prefix: Str) -> bool {
+    if ins_len(s) < ins_len(prefix) { return false; };
+    return ins_eq(ins_sub(s, 0, ins_len(prefix)), prefix);
+}
+
+fn ins_ends_with(s: Str, suffix: Str) -> bool {
+    if ins_len(s) < ins_len(suffix) { return false; };
+    return ins_eq(ins_sub(s, ins_len(s) - ins_len(suffix), ins_len(suffix)),
+                  suffix);
+}
+
+fn ins_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < ins_len(s) {
+        if ins_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ins_contains_byte(s: Str, byte: i64) -> bool {
+    return ins_index_byte(s, byte) >= 0;
+}
+
+fn ins_str_in(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if ins_eq(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ins_strs_copy(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    return out;
+}
+
+fn ins_strs_concat(a: &Vec<Str>, b: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = ins_strs_copy(a);
+    let i: i64 = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+// Stable insertion sort by String.compare (List.sort).
+fn ins_sort_strs(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = ins_strs_copy(items);
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: Str = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if ins_compare(out[b], cur) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+struct InPair { key: Str, value: Str }
+
+struct InStrOpt { has: bool, value: Str }
+
+fn ins_none() -> InStrOpt { return InStrOpt { has: false, value: ins_s("") }; }
+fn ins_some(value: Str) -> InStrOpt {
+    return InStrOpt { has: true, value: value };
+}
+
+fn ins_pair_lookup(pairs: &Vec<InPair>, key: Str) -> InStrOpt {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if ins_eq(pairs[i].key, key) { return ins_some(pairs[i].value); };
+        i = i + 1;
+    }
+    return ins_none();
+}
+
+// ---------- host surface ----------
+
+// kind: 0 regular file, 1 directory, 2 other (Unix.st_kind).
+// size: Unix.st_size (-1 = content length). stat_err:
+// 0 none, 1 Missing class, 2 other Unix_error. read_err:
+// 0 none, 1 Sys_error while reading bytes.
+struct InFsNode {
+    path: Str,
+    kind: i64,
+    size: i64,
+    content: Str,
+    stat_err: i64,
+    read_err: i64,
+}
+
+struct InReaddir { dir: Str, ok: bool, names: Vec<Str> }
+struct InFetch { source: Str, has: bool, content: Str }
+struct InPull { url: Str, dirs: Vec<Str> }
+
+struct InHost {
+    cwd: Str,
+    nodes: Vec<InFsNode>,
+    readdirs: Vec<InReaddir>,
+    realpaths: Vec<InPair>,
+    fetches: Vec<InFetch>,
+    pulls: Vec<InPull>,
+    authorize_queue: Vec<bool>,
+    authorize_pos: i64,
+    log: Vec<Str>,
+}
+
+fn ins_host_empty(cwd: Str) -> InHost {
+    return InHost {
+        cwd: cwd,
+        nodes: Vec::new(),
+        readdirs: Vec::new(),
+        realpaths: Vec::new(),
+        fetches: Vec::new(),
+        pulls: Vec::new(),
+        authorize_queue: Vec::new(),
+        authorize_pos: 0,
+        log: Vec::new(),
+    };
+}
+
+fn ins_node_index(host: &Vec<InHost>, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host[0].nodes) {
+        if ins_eq(host[0].nodes[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Sys.is_directory (Sys_error -> false).
+fn ins_is_dir(host: &Vec<InHost>, path: Str) -> bool {
+    let idx: i64 = ins_node_index(host, path);
+    if idx < 0 { return false; };
+    if host[0].nodes[idx].stat_err != 0 { return false; };
+    return host[0].nodes[idx].kind == 1;
+}
+
+// Sys.file_exists.
+fn ins_exists(host: &Vec<InHost>, path: Str) -> bool {
+    let idx: i64 = ins_node_index(host, path);
+    if idx < 0 { return false; };
+    return host[0].nodes[idx].stat_err == 0;
+}
+
+// Sys.readdir (Sys_error -> [] at the call sites).
+fn ins_readdir(host: &Vec<InHost>, dir: Str) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(host[0].readdirs) {
+        if ins_eq(host[0].readdirs[i].dir, dir) {
+            if host[0].readdirs[i].ok {
+                return ins_strs_copy(&host[0].readdirs[i].names);
+            };
+            return Vec::new();
+        };
+        i = i + 1;
+    }
+    return Vec::new();
+}
+
+// Global_paths.join.
+fn ins_join_path(dir: Str, name: Str) -> Str {
+    if ins_len(dir) == 0 { return name; };
+    if ins_byte(dir, ins_len(dir) - 1) == 47 { return ins_cat(dir, name); };
+    return ins_cat(ins_cat(dir, ins_s("/")), name);
+}
+
+// Config_discovery.normalize with injected cwd.
+fn ins_normalize(host: &Vec<InHost>, path: Str) -> Str {
+    let absolute: Str = path;
+    if !(ins_len(path) > 0 && ins_byte(path, 0) == 47) {
+        absolute = ins_join_path(host[0].cwd, path);
+    };
+    let parts: Vec<Str> = ins_split_char(absolute, 47);
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if ins_eq_lit(part, "") || ins_eq_lit(part, ".") {
+            // skip
+        } else if ins_eq_lit(part, "..") {
+            if len(acc) > 0 {
+                let kept: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(acc) - 1 { kept.push(acc[j]); j = j + 1; }
+                acc = kept;
+            };
+        } else {
+            acc.push(part);
+        };
+        i = i + 1;
+    }
+    return ins_cat(ins_s("/"), ins_join(&acc, ins_s("/")));
+}
+
+// Config_discovery.resolve: Unix.realpath, normalize fallback.
+fn ins_resolve(host: &Vec<InHost>, path: Str) -> Str {
+    let found: InStrOpt = ins_pair_lookup(&host[0].realpaths, path);
+    if found.has { return found.value; };
+    return ins_normalize(host, path);
+}
+
+// Filename.dirname (Unix).
+fn ins_dirname(path: Str) -> Str {
+    let n: i64 = ins_len(path);
+    if n == 0 { return ins_s("."); };
+    let stop: i64 = n;
+    while stop > 1 && ins_byte(path, stop - 1) == 47 { stop = stop - 1; }
+    let slash: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < stop {
+        if ins_byte(path, i) == 47 { slash = i; };
+        i = i + 1;
+    }
+    if slash < 0 { return ins_s("."); };
+    if slash == 0 { return ins_s("/"); };
+    let end: i64 = slash;
+    while end > 1 && ins_byte(path, end - 1) == 47 { end = end - 1; }
+    return ins_sub(path, 0, end);
+}
+
+// Filename.basename (Unix).
+fn ins_basename(path: Str) -> Str {
+    let n: i64 = ins_len(path);
+    if n == 0 { return ins_s("."); };
+    let stop: i64 = n;
+    while stop > 1 && ins_byte(path, stop - 1) == 47 { stop = stop - 1; }
+    let slash: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < stop {
+        if ins_byte(path, i) == 47 { slash = i; };
+        i = i + 1;
+    }
+    if slash < 0 { return ins_sub(path, 0, stop); };
+    if stop == 1 { return ins_s("/"); };
+    return ins_sub(path, slash + 1, stop - slash - 1);
+}
+
+// Filename.check_suffix.
+fn ins_check_suffix(name: Str, suffix: Str) -> bool {
+    return ins_ends_with(name, suffix);
+}
+
+fn ins_contains_directory(host: &Vec<InHost>, parent: Str, child: Str) -> bool {
+    let parent_n: Str = ins_normalize(host, parent);
+    let child_n: Str = ins_normalize(host, child);
+    if ins_eq(child_n, parent_n) { return true; };
+    return ins_len(child_n) > ins_len(parent_n)
+        && ins_eq(ins_sub(child_n, 0, ins_len(parent_n) + 1),
+                  ins_cat(parent_n, ins_s("/")));
+}
+
+// ---------- instruction files ----------
+
+struct InFile { path: Str, content: Str }
+
+fn ins_max_bytes() -> i64 { return 512 * 1024; }
+
+// kind: 0 Found, 1 Missing, 2 Unavailable.
+struct InReadOutcome { kind: i64, file: InFile }
+
+fn ins_read_found(path: Str, content: Str) -> InReadOutcome {
+    return InReadOutcome {
+        kind: 0,
+        file: InFile { path: path, content: content },
+    };
+}
+fn ins_read_missing() -> InReadOutcome {
+    return InReadOutcome {
+        kind: 1,
+        file: InFile { path: ins_s(""), content: ins_s("") },
+    };
+}
+fn ins_read_unavailable() -> InReadOutcome {
+    return InReadOutcome {
+        kind: 2,
+        file: InFile { path: ins_s(""), content: ins_s("") },
+    };
+}
+
+// read_file with explicit display path option.
+fn ins_read_file(host: &Vec<InHost>, has_display: bool, display_path: Str,
+                 path: Str) -> InReadOutcome {
+    let display: Str = path;
+    if has_display { display = display_path; };
+    let idx: i64 = ins_node_index(host, path);
+    if idx < 0 { return ins_read_missing(); };
+    let node: InFsNode = host[0].nodes[idx];
+    if node.stat_err == 1 { return ins_read_missing(); };
+    if node.stat_err == 2 { return ins_read_unavailable(); };
+    if node.kind != 0 { return ins_read_missing(); };
+    let size: i64 = node.size;
+    if size < 0 { size = ins_len(node.content); };
+    if size > ins_max_bytes() { return ins_read_missing(); };
+    if node.read_err != 0 { return ins_read_missing(); };
+    if ins_len(node.content) > ins_max_bytes() {
+        return ins_read_missing();
+    };
+    return ins_read_found(display, node.content);
+}
+
+fn ins_filenames(claude: bool) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ins_s("AGENTS.md"));
+    if claude { out.push(ins_s("CLAUDE.md")); };
+    return out;
+}
+
+// ancestors: start upward, stopping inclusively at stop
+// (has_stop=false is None). Nearest first.
+fn ins_ancestors(host: &Vec<InHost>, start: Str, has_stop: bool,
+                 stop: Str) -> Vec<Str> {
+    let acc: Vec<Str> = Vec::new();
+    let dir: Str = start;
+    let done: bool = false;
+    while !done {
+        let normalized: Str = ins_normalize(host, dir);
+        acc.push(normalized);
+        if has_stop && ins_eq(ins_normalize(host, stop), normalized) {
+            done = true;
+        } else {
+            let parent: Str = ins_dirname(normalized);
+            if ins_eq(parent, normalized) {
+                done = true;
+            } else {
+                dir = parent;
+            };
+        };
+    }
+    return acc;
+}
+
+fn ins_read_first(host: &Vec<InHost>, targets: &Vec<Str>) -> InReadOutcome {
+    let i: i64 = 0;
+    while i < len(targets) {
+        let outcome: InReadOutcome =
+            ins_read_file(host, false, ins_s(""), targets[i]);
+        if outcome.kind != 1 { return outcome; };
+        i = i + 1;
+    }
+    return ins_read_missing();
+}
+
+struct InDiscovered { files: Vec<InFile>, unavailable: bool }
+
+fn ins_discover_up(host: &Vec<InHost>, start: Str, has_stop: bool,
+                   stop: Str, names: &Vec<Str>,
+                   exclude: &Vec<Str>) -> InDiscovered {
+    let dirs: Vec<Str> = ins_ancestors(host, start, has_stop, stop);
+    let files: Vec<InFile> = Vec::new();
+    let unavailable: bool = false;
+    let d: i64 = 0;
+    while d < len(dirs) {
+        let targets: Vec<Str> = Vec::new();
+        let n: i64 = 0;
+        while n < len(names) {
+            let target: Str = ins_join_path(dirs[d], names[n]);
+            if !ins_str_in(exclude, target) { targets.push(target); };
+            n = n + 1;
+        }
+        let outcome: InReadOutcome = ins_read_first(host, &targets);
+        if outcome.kind == 0 { files.push(outcome.file); };
+        if outcome.kind == 2 { unavailable = true; };
+        d = d + 1;
+    }
+    return InDiscovered { files: files, unavailable: unavailable };
+}
+
+fn ins_discover_after_read(host: &Vec<InHost>, cwd: Str, location: Str,
+                           target: Str, is_directory: bool,
+                           external_: bool, names: &Vec<Str>,
+                           already_injected: &Vec<Str>) -> Vec<InFile> {
+    let out: Vec<InFile> = Vec::new();
+    if external_ { return out; };
+    let resolved: Str = ins_resolve(host, target);
+    let start: Str = resolved;
+    if !is_directory { start = ins_dirname(resolved); };
+    let stops: Vec<Str> = Vec::new();
+    stops.push(ins_resolve(host, cwd));
+    stops.push(ins_resolve(host, location));
+    // walk: nearest first until an excluded dir (exclusive).
+    let walked: Vec<Str> = Vec::new();
+    let dir: Str = start;
+    let done: bool = false;
+    while !done {
+        let excluded: bool = false;
+        let s: i64 = 0;
+        while s < len(stops) {
+            if ins_contains_directory(host, dir, stops[s]) {
+                excluded = true;
+            };
+            s = s + 1;
+        }
+        if excluded {
+            done = true;
+        } else {
+            walked.push(dir);
+            let parent: Str = ins_dirname(dir);
+            if ins_eq(parent, dir) {
+                done = true;
+            } else {
+                dir = parent;
+            };
+        };
+    }
+    let d: i64 = 0;
+    while d < len(walked) {
+        let dir2: Str = walked[d];
+        let keep_dir: bool = is_directory || len(names) == 0
+            || !ins_eq(ins_normalize(host, ins_join_path(dir2, names[0])),
+                       ins_normalize(host, resolved));
+        if keep_dir {
+            let injected_index: i64 = 0 - 1;
+            let n: i64 = 0;
+            while n < len(names) && injected_index < 0 {
+                if ins_str_in(already_injected,
+                              ins_join_path(dir2, names[n])) {
+                    injected_index = n;
+                };
+                n = n + 1;
+            }
+            let targets: Vec<Str> = Vec::new();
+            let m: i64 = 0;
+            while m < len(names) {
+                let candidate: bool = injected_index < 0
+                    || m < injected_index;
+                if candidate {
+                    let target2: Str = ins_join_path(dir2, names[m]);
+                    if is_directory
+                        || !ins_eq(ins_normalize(host, target2),
+                                   ins_normalize(host, resolved)) {
+                        targets.push(target2);
+                    };
+                };
+                m = m + 1;
+            }
+            let outcome: InReadOutcome = ins_read_first(host, &targets);
+            if outcome.kind == 0 { out.push(outcome.file); };
+        };
+        d = d + 1;
+    }
+    return out;
+}
+
+fn ins_global_files(host: &Vec<InHost>, config_dir: Str, home: Str,
+                    claude: bool) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ins_resolve(host, ins_join_path(config_dir, ins_s("AGENTS.md"))));
+    if claude {
+        out.push(ins_resolve(host,
+                             ins_join_path(home, ins_s(".claude/CLAUDE.md"))));
+    };
+    return out;
+}
+
+fn ins_global_source(host: &Vec<InHost>, config_dir: Str, home: Str,
+                     claude: bool) -> InDiscovered {
+    let targets: Vec<Str> = ins_global_files(host, config_dir, home, claude);
+    let outcome: InReadOutcome = ins_read_first(host, &targets);
+    let files: Vec<InFile> = Vec::new();
+    if outcome.kind == 0 { files.push(outcome.file); };
+    return InDiscovered {
+        files: files,
+        unavailable: outcome.kind == 2,
+    };
+}
+
+fn ins_render(files: &Vec<InFile>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        parts.push(ins_cat(
+            ins_cat(ins_s("Instructions from: "), files[i].path),
+            ins_cat(ins_s("\n"), files[i].content)));
+        i = i + 1;
+    }
+    return ins_join(&parts, ins_s("\n\n"));
+}
+
+fn ins_removed_text() -> Str {
+    return ins_s("Previously loaded instructions no longer apply.");
+}
+
+fn ins_find_file(files: &Vec<InFile>, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(files) {
+        if ins_eq(files[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// render_update: None is has=false.
+fn ins_render_update(previous: &Vec<InFile>,
+                     current: &Vec<InFile>) -> InStrOpt {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(previous) {
+        if ins_find_file(current, previous[i].path) < 0 {
+            parts.push(ins_cat(
+                ins_cat(ins_s("The instructions from "), previous[i].path),
+                ins_s(" no longer apply.")));
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(current) {
+        if ins_find_file(previous, current[j].path) < 0 {
+            let one: Vec<InFile> = Vec::new();
+            one.push(current[j]);
+            parts.push(ins_cat(ins_s("New instructions apply from:\n"),
+                               ins_render(&one)));
+        };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(current) {
+        let before_idx: i64 = ins_find_file(previous, current[k].path);
+        if before_idx >= 0
+            && !ins_eq(previous[before_idx].content, current[k].content) {
+            let diff: TeFileDiff = te_file_diff(
+                TeStatus::Modified, current[k].path,
+                previous[before_idx].content, current[k].content);
+            let at: i64 = ins_index_byte(diff.patch, 64);
+            let hunk: Str = ins_trim(diff.patch);
+            if at >= 0 {
+                hunk = ins_trim(ins_sub(diff.patch, at,
+                                        ins_len(diff.patch) - at));
+            };
+            let diff_text: Str = ins_cat(
+                ins_cat(ins_s("The instructions from "), current[k].path),
+                ins_cat(ins_s(" changed. Here's the diff:\n```diff\n"),
+                        ins_cat(hunk, ins_s("\n```"))));
+            let one2: Vec<InFile> = Vec::new();
+            one2.push(current[k]);
+            let replacement: Str = ins_cat(
+                ins_s("The instructions changed:\n"), ins_render(&one2));
+            if ins_len(diff_text) < ins_len(replacement) {
+                parts.push(diff_text);
+            } else {
+                parts.push(replacement);
+            };
+        };
+        k = k + 1;
+    }
+    if len(parts) == 0 { return ins_none(); };
+    return ins_some(ins_join(&parts, ins_s("\n\n")));
+}
+
+// ---------- configured sources ----------
+
+fn ins_is_url(source: Str) -> bool {
+    let trimmed: Str = ins_trim(source);
+    let colon: i64 = ins_index_byte(trimmed, 58);
+    if colon > 0 {
+        let scheme: Str = ins_lower_ascii(ins_sub(trimmed, 0, colon));
+        return (ins_eq_lit(scheme, "http") || ins_eq_lit(scheme, "https"))
+            && colon + 1 < ins_len(trimmed);
+    };
+    return false;
+}
+
+fn ins_has_glob(text: Str) -> bool {
+    return ins_contains_byte(text, 42) || ins_contains_byte(text, 63)
+        || ins_contains_byte(text, 91);
+}
+
+// segment_match: '*' and '?' within a segment (recursive,
+// same exponential shape as the original).
+fn ins_segment_match_at(pattern: Str, text: Str, pi: i64, ti: i64) -> bool {
+    if pi == ins_len(pattern) { return ti == ins_len(text); };
+    let c: i64 = ins_byte(pattern, pi);
+    if c == 42 {
+        let k: i64 = ti;
+        while k <= ins_len(text) {
+            if ins_segment_match_at(pattern, text, pi + 1, k) {
+                return true;
+            };
+            k = k + 1;
+        }
+        return false;
+    };
+    if c == 63 {
+        return ti < ins_len(text)
+            && ins_segment_match_at(pattern, text, pi + 1, ti + 1);
+    };
+    return ti < ins_len(text) && ins_byte(text, ti) == c
+        && ins_segment_match_at(pattern, text, pi + 1, ti + 1);
+}
+
+fn ins_segment_match(pattern: Str, text: Str) -> bool {
+    return ins_segment_match_at(pattern, text, 0, 0);
+}
+
+fn ins_path_match_at(pattern: &Vec<Str>, pi: i64, path: &Vec<Str>,
+                     ti: i64) -> bool {
+    if pi >= len(pattern) { return ti >= len(path); };
+    if ins_eq_lit(pattern[pi], "**") {
+        if ins_path_match_at(pattern, pi + 1, path, ti) { return true; };
+        if ti >= len(path) { return false; };
+        return ins_path_match_at(pattern, pi, path, ti + 1);
+    };
+    if ti >= len(path) { return false; };
+    return ins_segment_match(pattern[pi], path[ti])
+        && ins_path_match_at(pattern, pi + 1, path, ti + 1);
+}
+
+fn ins_path_match(pattern: &Vec<Str>, path: &Vec<Str>) -> bool {
+    return ins_path_match_at(pattern, 0, path, 0);
+}
+
+fn ins_split_path(path: Str) -> Vec<Str> {
+    let parts: Vec<Str> = ins_split_char(path, 47);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if ins_len(parts[i]) > 0 { out.push(parts[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct InScanState {
+    found: Vec<Str>,
+    visited: Vec<Str>,
+}
+
+fn ins_scan_walk(host: &Vec<InHost>, state: &Vec<InScanState>,
+                 rest: &Vec<Str>, depth: i64, dir: Str,
+                 relative: &Vec<Str>) {
+    if depth > 32 { return; };
+    let key: Str = ins_resolve(host, dir);
+    if ins_str_in(&state[0].visited, key) { return; };
+    state[0].visited.push(key);
+    let entries: Vec<Str> = ins_readdir(host, dir);
+    let i: i64 = 0;
+    while i < len(entries) {
+        let target: Str = ins_join_path(dir, entries[i]);
+        let rel: Vec<Str> = ins_strs_copy(relative);
+        rel.push(entries[i]);
+        if ins_is_dir(host, target) {
+            ins_scan_walk(host, state, rest, depth + 1, target, &rel);
+        } else if ins_path_match(rest, &rel) {
+            state[0].found.push(target);
+        };
+        i = i + 1;
+    }
+}
+
+fn ins_scan_pattern(host: &Vec<InHost>, base: Str, pattern: Str) -> Vec<Str> {
+    let segments: Vec<Str> = ins_split_path(pattern);
+    let prefix: Vec<Str> = Vec::new();
+    let idx: i64 = 0;
+    let taking: bool = true;
+    while idx < len(segments) && taking {
+        if ins_has_glob(segments[idx]) {
+            taking = false;
+        } else {
+            prefix.push(segments[idx]);
+            idx = idx + 1;
+        };
+    }
+    let root: Str = base;
+    let p: i64 = 0;
+    while p < len(prefix) {
+        root = ins_join_path(root, prefix[p]);
+        p = p + 1;
+    }
+    let rest: Vec<Str> = Vec::new();
+    let r: i64 = idx;
+    while r < len(segments) { rest.push(segments[r]); r = r + 1; }
+    if len(rest) == 0 {
+        let out: Vec<Str> = Vec::new();
+        if ins_exists(host, root) && !ins_is_dir(host, root) {
+            out.push(root);
+        };
+        return out;
+    };
+    let state: Vec<InScanState> = Vec::new();
+    state.push(InScanState { found: Vec::new(), visited: Vec::new() });
+    if ins_is_dir(host, root) {
+        let empty: Vec<Str> = Vec::new();
+        ins_scan_walk(host, &state, &rest, 0, root, &empty);
+    };
+    return ins_sort_strs(&state[0].found);
+}
+
+fn ins_match_configured(host: &Vec<InHost>, home: Str, start: Str,
+                        root: Str, project: bool, global_enabled: bool,
+                        config_dir: Str, source: Str) -> Vec<Str> {
+    let expanded: Str = source;
+    if ins_len(source) >= 2 && ins_eq_lit(ins_sub(source, 0, 2), "~/") {
+        expanded = ins_join_path(home, ins_sub(source, 2, ins_len(source) - 2));
+    };
+    if ins_len(expanded) > 0 && ins_byte(expanded, 0) == 47 {
+        let directory: Str = ins_dirname(expanded);
+        if ins_is_dir(host, directory) {
+            return ins_scan_pattern(host, directory, ins_basename(expanded));
+        };
+        return ins_scan_pattern(host, ins_s("/"),
+                                ins_sub(expanded, 1, ins_len(expanded) - 1));
+    };
+    if project {
+        let dirs: Vec<Str> = ins_ancestors(host, start, true, root);
+        let out: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(dirs) {
+            let matches: Vec<Str> =
+                ins_scan_pattern(host, dirs[i], expanded);
+            let j: i64 = 0;
+            while j < len(matches) { out.push(matches[j]); j = j + 1; }
+            i = i + 1;
+        }
+        return out;
+    };
+    if !global_enabled { return Vec::new(); };
+    return ins_scan_pattern(host, config_dir, expanded);
+}
+
+struct InOptions { project: bool, global: bool, claude: bool }
+
+fn ins_default_options() -> InOptions {
+    return InOptions { project: true, global: true, claude: true };
+}
+
+// Global_paths.t face used by load.
+struct InPaths { home: Str, config: Str }
+
+// ok=false is Error `Unavailable.
+struct InLoadResult { ok: bool, files: Vec<InFile> }
+
+fn ins_fetch_remote(host: &Vec<InHost>, source: Str) -> InStrOpt {
+    host[0].log.push(ins_cat(ins_s("fetch:"), source));
+    let i: i64 = 0;
+    while i < len(host[0].fetches) {
+        if ins_eq(host[0].fetches[i].source, source) {
+            if host[0].fetches[i].has {
+                return ins_some(host[0].fetches[i].content);
+            };
+            return ins_none();
+        };
+        i = i + 1;
+    }
+    return ins_none();
+}
+
+fn ins_load(host: &Vec<InHost>, options: InOptions,
+            configured: &Vec<Str>, paths: InPaths, start_in: Str,
+            root_in: Str) -> InLoadResult {
+    let start: Str = ins_resolve(host, start_in);
+    let root: Str = ins_resolve(host, root_in);
+    let home: Str = ins_resolve(host, paths.home);
+    let project: bool = options.project
+        && ins_contains_directory(host, root, start);
+    let stop: Str = root;
+    if ins_contains_directory(host, home, start) { stop = home; };
+    let global: InDiscovered = InDiscovered {
+        files: Vec::new(),
+        unavailable: false,
+    };
+    if options.global {
+        global = ins_global_source(host, paths.config, home, options.claude);
+    };
+    let project_files: InDiscovered = InDiscovered {
+        files: Vec::new(),
+        unavailable: false,
+    };
+    if project {
+        let names: Vec<Str> = ins_filenames(options.claude);
+        let exclude: Vec<Str> = Vec::new();
+        if !options.global {
+            exclude = ins_global_files(host, paths.config, home,
+                                       options.claude);
+        };
+        project_files = ins_discover_up(host, start, true, stop, &names,
+                                        &exclude);
+    };
+    let seen: Vec<Str> = Vec::new();
+    let configured_files: Vec<InFile> = Vec::new();
+    let configured_unavailable: bool = false;
+    let sources: Vec<Str> = Vec::new();
+    let si: i64 = 0;
+    while si < len(configured) {
+        if !ins_str_in(&sources, configured[si]) {
+            sources.push(configured[si]);
+        };
+        si = si + 1;
+    }
+    let s: i64 = 0;
+    while s < len(sources) {
+        let source: Str = sources[s];
+        if ins_is_url(source) {
+            let fetched: InStrOpt = ins_fetch_remote(host, source);
+            if fetched.has {
+                configured_files.push(InFile {
+                    path: source,
+                    content: fetched.value,
+                });
+            };
+        } else {
+            let raw_matches: Vec<Str> = ins_match_configured(
+                host, home, start, root, project, options.global,
+                paths.config, source);
+            let matches: Vec<Str> = ins_sort_strs(&raw_matches);
+            let m: i64 = 0;
+            while m < len(matches) {
+                let resolved: Str = ins_resolve(host, matches[m]);
+                if !ins_str_in(&seen, resolved) {
+                    seen.push(resolved);
+                    let outcome: InReadOutcome = ins_read_file(
+                        host, false, ins_s(""), resolved);
+                    if outcome.kind == 0 {
+                        configured_files.push(outcome.file);
+                    };
+                    if outcome.kind == 2 {
+                        configured_unavailable = true;
+                    };
+                };
+                m = m + 1;
+            }
+        };
+        s = s + 1;
+    }
+    if global.unavailable || project_files.unavailable
+        || configured_unavailable {
+        return InLoadResult { ok: false, files: Vec::new() };
+    };
+    let all: Vec<InFile> = Vec::new();
+    let a: i64 = 0;
+    while a < len(global.files) { all.push(global.files[a]); a = a + 1; }
+    let b: i64 = 0;
+    while b < len(project_files.files) {
+        all.push(project_files.files[b]);
+        b = b + 1;
+    }
+    let c: i64 = 0;
+    while c < len(configured_files) {
+        all.push(configured_files[c]);
+        c = c + 1;
+    }
+    let order: Vec<Str> = Vec::new();
+    let by_path: Vec<InFile> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        let existing: i64 = ins_find_file(&by_path, all[i].path);
+        if existing < 0 {
+            order.push(all[i].path);
+            by_path.push(all[i]);
+        } else {
+            by_path[existing] = all[i];
+        };
+        i = i + 1;
+    }
+    let files: Vec<InFile> = Vec::new();
+    let j: i64 = 0;
+    while j < len(order) {
+        files.push(by_path[ins_find_file(&by_path, order[j])]);
+        j = j + 1;
+    }
+    return InLoadResult { ok: true, files: files };
+}
+
+// ---------- skills ----------
+
+struct InSkill {
+    id: Str,
+    name: Str,
+    has_description: bool,
+    description: Str,
+    autoinvoke: i64,
+    path: Str,
+    content: Str,
+    files: Vec<InPair>,
+    has_origin: bool,
+    origin_server: Str,
+}
+
+fn ins_skill_empty() -> InSkill {
+    return InSkill {
+        id: ins_s(""),
+        name: ins_s(""),
+        has_description: false,
+        description: ins_s(""),
+        autoinvoke: 0 - 1,
+        path: ins_s(""),
+        content: ins_s(""),
+        files: Vec::new(),
+        has_origin: false,
+        origin_server: ins_s(""),
+    };
+}
+
+// origin_versions table (explicit state).
+struct InOriginTable { entries: Vec<InPair> }
+
+fn ins_register_origin_version(table: &Vec<InOriginTable>, id: Str,
+                               version: Str) {
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(table[0].entries) && !done {
+        if ins_eq(table[0].entries[i].key, id) {
+            table[0].entries[i] = InPair { key: id, value: version };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done {
+        table[0].entries.push(InPair { key: id, value: version });
+    };
+}
+
+fn ins_origin_version_of(table: &Vec<InOriginTable>, id: Str) -> InStrOpt {
+    return ins_pair_lookup(&table[0].entries, id);
+}
+
+fn ins_instructions_text(skill: &InSkill) -> Str {
+    if skill.has_origin {
+        return ins_cat(
+            ins_cat(ins_s("This skill comes from MCP server \""),
+                    skill.origin_server),
+            ins_cat(ins_s("\", not from this machine.\n\n"),
+                    skill.content));
+    };
+    return skill.content;
+}
+
+// kind: 0 Directory_source, 1 Url_source, 2 Embedded_source.
+struct InSource { kind: i64, value: Str, skill: InSkill }
+
+fn ins_source_directory(path: Str) -> InSource {
+    return InSource { kind: 0, value: path, skill: ins_skill_empty() };
+}
+fn ins_source_url(url: Str) -> InSource {
+    return InSource { kind: 1, value: url, skill: ins_skill_empty() };
+}
+fn ins_source_embedded(skill: InSkill) -> InSource {
+    return InSource { kind: 2, value: ins_s(""), skill: skill };
+}
+
+fn ins_source_key(source: &InSource) -> Str {
+    if source.kind == 0 {
+        return ins_cat(ins_s("directory:"), source.value);
+    };
+    if source.kind == 1 { return ins_cat(ins_s("url:"), source.value); };
+    return ins_cat(ins_s("embedded:"), source.skill.id);
+}
+
+fn ins_is_safe_segment(value: Str) -> bool {
+    return ins_len(value) > 0 && !ins_eq_lit(value, ".")
+        && !ins_eq_lit(value, "..") && !ins_contains_byte(value, 47)
+        && !ins_contains_byte(value, 92) && !ins_contains_byte(value, 0);
+}
+
+fn ins_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return 0 - 1;
+}
+
+// decode_uri_component: None on a malformed % escape.
+fn ins_decode_uri_component(value: Str) -> InStrOpt {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ins_len(value) {
+        if ins_byte(value, i) == 37 {
+            if i + 2 >= ins_len(value) { return ins_none(); };
+            let high: i64 = ins_hex_digit(ins_byte(value, i + 1));
+            let low: i64 = ins_hex_digit(ins_byte(value, i + 2));
+            if high < 0 || low < 0 { return ins_none(); };
+            out.push((high * 16 + low) as u8);
+            i = i + 3;
+        } else {
+            out.push(ins_byte(value, i) as u8);
+            i = i + 1;
+        };
+    }
+    return ins_some(str_from_vec(out));
+}
+
+fn ins_has_url_scheme(value: Str) -> bool {
+    let colon: i64 = ins_index_byte(value, 58);
+    if colon <= 0 { return false; };
+    let first: i64 = ins_byte(value, 0);
+    let alpha0: bool = (first >= 97 && first <= 122)
+        || (first >= 65 && first <= 90);
+    if !alpha0 { return false; };
+    let i: i64 = 0;
+    while i < colon {
+        let c: i64 = ins_byte(value, i);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46;
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ins_is_win32_absolute(value: Str) -> bool {
+    if ins_len(value) < 3 { return false; };
+    let first: i64 = ins_byte(value, 0);
+    return ins_byte(value, 1) == 58 && ins_byte(value, 2) == 47
+        && ((first >= 97 && first <= 122)
+            || (first >= 65 && first <= 90));
+}
+
+fn ins_is_safe_relative_path(value: Str) -> bool {
+    if ins_len(value) == 0 { return false; };
+    if ins_contains_byte(value, 92) || ins_contains_byte(value, 0)
+        || ins_contains_byte(value, 63) || ins_contains_byte(value, 35) {
+        return false;
+    };
+    if ins_has_url_scheme(value) { return false; };
+    if ins_is_win32_absolute(value) { return false; };
+    if ins_byte(value, 0) == 47 { return false; };
+    let segments: Vec<Str> = ins_split_char(value, 47);
+    let i: i64 = 0;
+    while i < len(segments) {
+        let decoded: InStrOpt = ins_decode_uri_component(segments[i]);
+        if !decoded.has { return false; };
+        if !ins_is_safe_segment(decoded.value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ins_uri(has_file: bool, file: Str, id: Str) -> Str {
+    if !has_file { return ins_cat(ins_s("skill://"), id); };
+    return ins_cat(ins_cat(ins_s("skill://"), id),
+                   ins_cat(ins_s("/"), file));
+}
+
+fn ins_is_uri(value: Str) -> bool {
+    return ins_len(value) >= 8
+        && ins_eq_lit(ins_sub(value, 0, 8), "skill://");
+}
+
+struct InAddress {
+    has: bool,
+    id: Str,
+    has_file: bool,
+    file: Str,
+    uri: Str,
+}
+
+fn ins_address_none() -> InAddress {
+    return InAddress {
+        has: false,
+        id: ins_s(""),
+        has_file: false,
+        file: ins_s(""),
+        uri: ins_s(""),
+    };
+}
+
+fn ins_parse_address(value: Str) -> InAddress {
+    if !ins_is_uri(value) { return ins_address_none(); };
+    let trimmed: Str = ins_sub(value, 8, ins_len(value) - 8);
+    while ins_len(trimmed) > 0
+        && ins_byte(trimmed, ins_len(trimmed) - 1) == 47 {
+        trimmed = ins_sub(trimmed, 0, ins_len(trimmed) - 1);
+    }
+    let slash: i64 = ins_index_byte(trimmed, 47);
+    if slash < 0 {
+        if ins_is_safe_segment(trimmed) {
+            return InAddress {
+                has: true,
+                id: trimmed,
+                has_file: false,
+                file: ins_s(""),
+                uri: ins_uri(false, ins_s(""), trimmed),
+            };
+        };
+        return ins_address_none();
+    };
+    let id: Str = ins_sub(trimmed, 0, slash);
+    let file: Str = ins_sub(trimmed, slash + 1,
+                            ins_len(trimmed) - slash - 1);
+    if ins_is_safe_segment(id) && ins_is_safe_relative_path(file) {
+        return InAddress {
+            has: true,
+            id: id,
+            has_file: true,
+            file: file,
+            uri: ins_uri(true, file, id),
+        };
+    };
+    return ins_address_none();
+}
+
+fn ins_resolve_sources(config_directories: &Vec<Str>,
+                       configured: &Vec<Str>, home: Str,
+                       location: Str) -> Vec<InSource> {
+    let result: Vec<InSource> = Vec::new();
+    let i: i64 = 0;
+    while i < len(config_directories) {
+        let suffixes: Vec<Str> = Vec::new();
+        suffixes.push(ins_s("skill"));
+        suffixes.push(ins_s("skills"));
+        let j: i64 = 0;
+        while j < len(suffixes) {
+            let source: InSource = ins_source_directory(
+                ins_join_path(config_directories[i], suffixes[j]));
+            let key: Str = ins_source_key(&source);
+            let exists: bool = false;
+            let k: i64 = 0;
+            while k < len(result) {
+                let existing: InSource = result[k];
+                if ins_eq(ins_source_key(&existing), key) {
+                    exists = true;
+                };
+                k = k + 1;
+            }
+            if !exists { result.push(source); };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let c: i64 = 0;
+    while c < len(configured) {
+        let item: Str = configured[c];
+        let source: InSource = ins_source_directory(ins_s(""));
+        if ins_is_url(item) {
+            source = ins_source_url(item);
+        } else {
+            let expanded: Str = item;
+            if ins_len(item) >= 2
+                && ins_eq_lit(ins_sub(item, 0, 2), "~/") {
+                expanded = ins_join_path(
+                    home, ins_sub(item, 2, ins_len(item) - 2));
+            };
+            if ins_len(expanded) > 0 && ins_byte(expanded, 0) == 47 {
+                source = ins_source_directory(expanded);
+            } else {
+                source = ins_source_directory(
+                    ins_join_path(location, expanded));
+            };
+        };
+        let key2: Str = ins_source_key(&source);
+        let exists2: bool = false;
+        let k2: i64 = 0;
+        while k2 < len(result) {
+            let existing2: InSource = result[k2];
+            if ins_eq(ins_source_key(&existing2), key2) {
+                exists2 = true;
+            };
+            k2 = k2 + 1;
+        }
+        if !exists2 { result.push(source); };
+        c = c + 1;
+    }
+    return result;
+}
+
+fn ins_compatibility_directories(claude: &Vec<Str>,
+                                 agents: &Vec<Str>) -> Vec<Str> {
+    let roots: Vec<Str> = ins_strs_concat(claude, agents);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(roots) {
+        out.push(ins_join_path(roots[i], ins_s("skills")));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_ignored_directories() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ins_s("node_modules"));
+    out.push(ins_s(".git"));
+    out.push(ins_s(".venv"));
+    out.push(ins_s("venv"));
+    out.push(ins_s("__pycache__"));
+    return out;
+}
+
+struct InQueueItem { dir: Str, depth: i64 }
+struct InScanChild { name: Str, path: Str, is_dir: bool }
+
+fn ins_scan_skills(host: &Vec<InHost>, root: Str) -> Vec<Str> {
+    let files: Vec<Str> = Vec::new();
+    let queue: Vec<InQueueItem> = Vec::new();
+    queue.push(InQueueItem { dir: root, depth: 0 });
+    let head: i64 = 0;
+    let ignored: Vec<Str> = ins_ignored_directories();
+    while head < len(queue) {
+        let directory: Str = queue[head].dir;
+        let depth: i64 = queue[head].depth;
+        head = head + 1;
+        let entries: Vec<Str> = ins_readdir(host, directory);
+        let children: Vec<InScanChild> = Vec::new();
+        let i: i64 = 0;
+        while i < len(entries) {
+            let name: Str = entries[i];
+            if ins_len(name) > 0 && ins_byte(name, 0) != 46
+                && !ins_str_in(&ignored, name) {
+                let target: Str = ins_join_path(directory, name);
+                if ins_is_dir(host, target) {
+                    children.push(InScanChild {
+                        name: name,
+                        path: target,
+                        is_dir: true,
+                    });
+                } else if ins_exists(host, target) {
+                    children.push(InScanChild {
+                        name: name,
+                        path: target,
+                        is_dir: false,
+                    });
+                };
+            };
+            i = i + 1;
+        }
+        let skill_md: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(children) && skill_md < 0 {
+            if !children[j].is_dir
+                && ins_eq_lit(children[j].name, "SKILL.md") {
+                skill_md = j;
+            };
+            j = j + 1;
+        }
+        if skill_md >= 0 {
+            files.push(children[skill_md].path);
+        } else {
+            if depth == 0 {
+                let k: i64 = 0;
+                while k < len(children) {
+                    if !children[k].is_dir
+                        && ins_check_suffix(children[k].name, ins_s(".md")) {
+                        files.push(children[k].path);
+                    };
+                    k = k + 1;
+                }
+            };
+            if depth < 6 {
+                let m: i64 = 0;
+                while m < len(children) {
+                    if children[m].is_dir {
+                        queue.push(InQueueItem {
+                            dir: children[m].path,
+                            depth: depth + 1,
+                        });
+                    };
+                    m = m + 1;
+                }
+            };
+        };
+    }
+    return ins_sort_strs(&files);
+}
+
+// ---------- frontmatter YAML ----------
+
+// kind: 0 YString, 1 YBool, 2 YNumber (bits), 3 YNull,
+// 4 YList, 5 YMap, 6 YOther, 7 YInvalid,
+// 8 raised Failure("float_of_string") (sexagesimal part).
+struct InYaml {
+    kind: i64,
+    s: Str,
+    b: bool,
+    bits: u64,
+    items: Vec<InYaml>,
+    fields: Vec<InYamlField>,
+}
+
+struct InYamlField { key: Str, value: InYaml }
+
+struct InYamlOpt { has: bool, value: InYaml }
+
+fn ins_yaml(kind: i64) -> InYaml {
+    return InYaml {
+        kind: kind,
+        s: ins_s(""),
+        b: false,
+        bits: 0,
+        items: Vec::new(),
+        fields: Vec::new(),
+    };
+}
+fn ins_ystring(value: Str) -> InYaml {
+    let out: InYaml = ins_yaml(0);
+    out.s = value;
+    return out;
+}
+fn ins_ybool(value: bool) -> InYaml {
+    let out: InYaml = ins_yaml(1);
+    out.b = value;
+    return out;
+}
+fn ins_ynumber_bits(bits: u64) -> InYaml {
+    let out: InYaml = ins_yaml(2);
+    out.bits = bits;
+    return out;
+}
+fn ins_ynumber(value: f64) -> InYaml {
+    return ins_ynumber_bits(f64_to_bits(value));
+}
+fn ins_ylist(items: Vec<InYaml>) -> InYaml {
+    let out: InYaml = ins_yaml(4);
+    out.items = items;
+    return out;
+}
+fn ins_ymap(fields: Vec<InYamlField>) -> InYaml {
+    let out: InYaml = ins_yaml(5);
+    out.fields = fields;
+    return out;
+}
+fn ins_yaml_none() -> InYamlOpt {
+    return InYamlOpt { has: false, value: ins_yaml(3) };
+}
+fn ins_yaml_some(value: InYaml) -> InYamlOpt {
+    return InYamlOpt { has: true, value: value };
+}
+
+// yaml_anchors table (explicit state; parse_markdown clears).
+struct InAnchorTable { entries: Vec<InYamlField> }
+
+fn ins_anchor_lookup(table: &Vec<InAnchorTable>, name: Str) -> InYamlOpt {
+    let i: i64 = 0;
+    while i < len(table[0].entries) {
+        if ins_eq(table[0].entries[i].key, name) {
+            return ins_yaml_some(table[0].entries[i].value);
+        };
+        i = i + 1;
+    }
+    return ins_yaml_none();
+}
+
+fn ins_anchor_replace(table: &Vec<InAnchorTable>, name: Str,
+                      value: InYaml) {
+    let found: i64 = ins_yaml_field_index(&table[0].entries, name);
+    if found >= 0 {
+        table[0].entries[found] = InYamlField { key: name, value: value };
+    } else {
+        table[0].entries.push(InYamlField { key: name, value: value });
+    };
+}
+
+// Scanf.unescaped: \n \t \r \b \\ \' \" \ddd \xhh only;
+// anything else raises (the caller falls back to raw inner).
+fn ins_scanf_unescaped(value: Str) -> InStrOpt {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ins_len(value) {
+        let c: i64 = ins_byte(value, i);
+        if c != 92 {
+            out.push(c as u8);
+            i = i + 1;
+        } else {
+            if i + 1 >= ins_len(value) { return ins_none(); };
+            let e: i64 = ins_byte(value, i + 1);
+            if e == 110 { out.push(10); i = i + 2; }
+            else if e == 116 { out.push(9); i = i + 2; }
+            else if e == 114 { out.push(13); i = i + 2; }
+            else if e == 98 { out.push(8); i = i + 2; }
+            else if e == 92 { out.push(92); i = i + 2; }
+            else if e == 39 { out.push(39); i = i + 2; }
+            else if e == 34 { out.push(34); i = i + 2; }
+            else if e == 120 {
+                if i + 3 >= ins_len(value) { return ins_none(); };
+                let high: i64 = ins_hex_digit(ins_byte(value, i + 2));
+                let low: i64 = ins_hex_digit(ins_byte(value, i + 3));
+                if high < 0 || low < 0 { return ins_none(); };
+                out.push((high * 16 + low) as u8);
+                i = i + 4;
+            } else if e >= 48 && e <= 57 {
+                if i + 3 >= ins_len(value) { return ins_none(); };
+                let d1: i64 = ins_byte(value, i + 2);
+                let d2: i64 = ins_byte(value, i + 3);
+                if d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+                    return ins_none();
+                };
+                let code: i64 = (e - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
+                if code > 255 { return ins_none(); };
+                out.push(code as u8);
+                i = i + 4;
+            } else {
+                return ins_none();
+            };
+        };
+    }
+    return ins_some(str_from_vec(out));
+}
+
+fn ins_yaml_unquote(value: Str) -> InStrOpt {
+    if ins_len(value) >= 2 && ins_byte(value, 0) == 34
+        && ins_byte(value, ins_len(value) - 1) == 34 {
+        let inner: Str = ins_sub(value, 1, ins_len(value) - 2);
+        let unescaped: InStrOpt = ins_scanf_unescaped(inner);
+        if unescaped.has { return unescaped; };
+        return ins_some(inner);
+    };
+    if ins_len(value) >= 2 && ins_byte(value, 0) == 39
+        && ins_byte(value, ins_len(value) - 1) == 39 {
+        let inner2: Str = ins_sub(value, 1, ins_len(value) - 2);
+        let out: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < ins_len(inner2) {
+            if ins_byte(inner2, i) == 39 && i + 1 < ins_len(inner2)
+                && ins_byte(inner2, i + 1) == 39 {
+                out.push(39);
+                i = i + 2;
+            } else {
+                out.push(ins_byte(inner2, i) as u8);
+                i = i + 1;
+            };
+        }
+        return ins_some(str_from_vec(out));
+    };
+    return ins_none();
+}
+
+fn ins_yaml_is_digit(c: i64) -> bool { return c >= 48 && c <= 57; }
+
+struct InFloatOpt { has: bool, bits: u64, raised: bool }
+
+fn ins_float_none() -> InFloatOpt {
+    return InFloatOpt { has: false, bits: 0, raised: false };
+}
+
+fn ins_float_some(value: f64) -> InFloatOpt {
+    return InFloatOpt {
+        has: true,
+        bits: f64_to_bits(value),
+        raised: false,
+    };
+}
+
+fn ins_yaml_digits_ok(base: i64, body: Str) -> bool {
+    if ins_len(body) == 0 { return false; };
+    let i: i64 = 0;
+    while i < ins_len(body) {
+        let c: i64 = ins_byte(body, i);
+        let digit: bool = ins_yaml_is_digit(c);
+        let hex_letter: bool = base == 16
+            && ((c >= 97 && c <= 102) || (c >= 65 && c <= 70));
+        if !digit && !hex_letter { return false; };
+        if digit && c - 48 >= base { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ins_yaml_of_base(sign: f64, base: i64, body: Str) -> InFloatOpt {
+    if !ins_yaml_digits_ok(base, body) { return ins_float_none(); };
+    let acc: f64 = 0.0;
+    let i: i64 = 0;
+    while i < ins_len(body) {
+        let c: i64 = ins_byte(body, i);
+        let digit: i64 = 0;
+        if ins_yaml_is_digit(c) { digit = c - 48; }
+        else if c >= 97 { digit = c - 87; }
+        else { digit = c - 55; };
+        acc = acc * (base as f64) + (digit as f64);
+        i = i + 1;
+    }
+    return ins_float_some(sign * acc);
+}
+
+fn ins_yaml_starts(body: Str, prefix: Str) -> bool {
+    return ins_len(body) > ins_len(prefix)
+        && ins_eq(ins_sub(body, 0, ins_len(prefix)), prefix);
+}
+
+// yaml_number: raised=true is the sexagesimal float_of_string
+// Failure escaping the original.
+fn ins_yaml_number(raw: Str) -> InFloatOpt {
+    let parts: Vec<Str> = ins_split_char(raw, 95);
+    let text: Str = ins_join(&parts, ins_s(""));
+    let sign: f64 = 1.0;
+    let body: Str = text;
+    if ins_len(text) > 1 && ins_byte(text, 0) == 45 {
+        sign = 0.0 - 1.0;
+        body = ins_sub(text, 1, ins_len(text) - 1);
+    } else if ins_len(text) > 1 && ins_byte(text, 0) == 43 {
+        body = ins_sub(text, 1, ins_len(text) - 1);
+    };
+    if ins_eq_lit(body, ".inf") || ins_eq_lit(body, ".Inf")
+        || ins_eq_lit(body, ".INF") {
+        return ins_float_some(sign * (1.0 / 0.0));
+    };
+    if ins_yaml_starts(body, ins_s("0x")) {
+        return ins_yaml_of_base(sign, 16,
+                                ins_sub(body, 2, ins_len(body) - 2));
+    };
+    if ins_yaml_starts(body, ins_s("0o")) {
+        return ins_yaml_of_base(sign, 8,
+                                ins_sub(body, 2, ins_len(body) - 2));
+    };
+    if ins_yaml_starts(body, ins_s("0b")) {
+        return ins_yaml_of_base(sign, 2,
+                                ins_sub(body, 2, ins_len(body) - 2));
+    };
+    if ins_len(body) > 1 && ins_byte(body, 0) == 48 {
+        let all_digits: bool = true;
+        let i: i64 = 0;
+        while i < ins_len(body) {
+            if !ins_yaml_is_digit(ins_byte(body, i)) {
+                all_digits = false;
+            };
+            i = i + 1;
+        }
+        if all_digits { return ins_yaml_of_base(sign, 8, body); };
+    };
+    if ins_contains_byte(body, 58) {
+        let sexa: Vec<Str> = ins_split_char(body, 58);
+        let ok: bool = len(sexa) >= 2;
+        let i2: i64 = 0;
+        while i2 < len(sexa) {
+            if ins_len(sexa[i2]) == 0 { ok = false; };
+            let j: i64 = 0;
+            while j < ins_len(sexa[i2]) {
+                let c: i64 = ins_byte(sexa[i2], j);
+                if !ins_yaml_is_digit(c) && c != 46 { ok = false; };
+                j = j + 1;
+            }
+            i2 = i2 + 1;
+        }
+        if ok {
+            let acc: f64 = 0.0;
+            let k: i64 = 0;
+            while k < len(sexa) {
+                let parsed: Option<u64> = fe_parse_f64_bits(sexa[k]);
+                let part_value: f64 = match parsed {
+                    Some(bits) => { f64_from_bits(bits) },
+                    None => { 0.0 - 1.0 }
+                };
+                if part_value < 0.0 {
+                    return InFloatOpt {
+                        has: false,
+                        bits: 0,
+                        raised: true,
+                    };
+                };
+                acc = acc * 60.0 + part_value;
+                k = k + 1;
+            }
+            return ins_float_some(sign * acc);
+        };
+        return ins_float_none();
+    };
+    let parsed2: Option<u64> = fe_parse_f64_bits(text);
+    let has_digit_or_dot: bool = false;
+    let all_allowed: bool = true;
+    let m: i64 = 0;
+    while m < ins_len(text) {
+        let c2: i64 = ins_byte(text, m);
+        if ins_yaml_is_digit(c2) || c2 == 46 { has_digit_or_dot = true; };
+        if !ins_yaml_is_digit(c2) && c2 != 46 && c2 != 45 && c2 != 43
+            && c2 != 101 && c2 != 69 {
+            all_allowed = false;
+        };
+        m = m + 1;
+    }
+    let result: InFloatOpt = ins_float_none();
+    match parsed2 {
+        Some(bits) => {
+            if has_digit_or_dot && all_allowed {
+                result = InFloatOpt {
+                    has: true,
+                    bits: bits,
+                    raised: false,
+                };
+            };
+        },
+        None => {}
+    };
+    return result;
+}
+
+fn ins_yaml_timestamp(raw: Str) -> InStrOpt {
+    let length: i64 = ins_len(raw);
+    let digit_at: bool = length >= 10
+        && ins_yaml_is_digit(ins_byte(raw, 0))
+        && ins_yaml_is_digit(ins_byte(raw, 1))
+        && ins_yaml_is_digit(ins_byte(raw, 2))
+        && ins_yaml_is_digit(ins_byte(raw, 3))
+        && ins_byte(raw, 4) == 45
+        && ins_yaml_is_digit(ins_byte(raw, 5))
+        && ins_yaml_is_digit(ins_byte(raw, 6))
+        && ins_byte(raw, 7) == 45
+        && ins_yaml_is_digit(ins_byte(raw, 8))
+        && ins_yaml_is_digit(ins_byte(raw, 9));
+    if !digit_at { return ins_none(); };
+    let date: Str = ins_sub(raw, 0, 10);
+    if length == 10 {
+        return ins_some(ins_cat(date, ins_s("T00:00:00.000Z")));
+    };
+    let sep: i64 = ins_byte(raw, 10);
+    if (sep == 84 || sep == 116 || sep == 32) && length > 12
+        && ins_yaml_is_digit(ins_byte(raw, 11))
+        && ins_yaml_is_digit(ins_byte(raw, 12))
+        && length > 13 && ins_byte(raw, 13) == 58 {
+        let time: Str = ins_sub(raw, 11, length - 11);
+        if ins_len(time) == 5 { time = ins_cat(time, ins_s(":00")); };
+        if ins_len(time) == 8
+            || (ins_len(time) > 8 && ins_byte(time, 8) == 46) {
+            if ins_contains_byte(time, 90)
+                || ins_contains_byte(time, 43) {
+                // keep
+            } else if ins_len(time) == 8 {
+                time = ins_cat(time, ins_s(".000Z"));
+            };
+        };
+        return ins_some(ins_cat(ins_cat(date, ins_s("T")), time));
+    };
+    return ins_none();
+}
+
+fn ins_str_in_lits(value: Str, lits: &Vec<Str>) -> bool {
+    return ins_str_in(lits, value);
+}
+
+fn ins_yaml_resolve_plain(raw: Str) -> InYaml {
+    if ins_len(raw) == 0 || ins_eq_lit(raw, "~")
+        || ins_eq_lit(raw, "null") || ins_eq_lit(raw, "Null")
+        || ins_eq_lit(raw, "NULL") {
+        return ins_yaml(3);
+    };
+    let trues: Vec<Str> = Vec::new();
+    trues.push(ins_s("true")); trues.push(ins_s("True"));
+    trues.push(ins_s("TRUE")); trues.push(ins_s("yes"));
+    trues.push(ins_s("Yes")); trues.push(ins_s("YES"));
+    trues.push(ins_s("on")); trues.push(ins_s("On"));
+    trues.push(ins_s("ON")); trues.push(ins_s("y"));
+    trues.push(ins_s("Y"));
+    if ins_str_in(&trues, raw) { return ins_ybool(true); };
+    let falses: Vec<Str> = Vec::new();
+    falses.push(ins_s("false")); falses.push(ins_s("False"));
+    falses.push(ins_s("FALSE")); falses.push(ins_s("no"));
+    falses.push(ins_s("No")); falses.push(ins_s("NO"));
+    falses.push(ins_s("off")); falses.push(ins_s("Off"));
+    falses.push(ins_s("OFF")); falses.push(ins_s("n"));
+    falses.push(ins_s("N"));
+    if ins_str_in(&falses, raw) { return ins_ybool(false); };
+    if ins_eq_lit(raw, ".nan") || ins_eq_lit(raw, ".NaN")
+        || ins_eq_lit(raw, ".NAN") {
+        return ins_ynumber(0.0 / 0.0);
+    };
+    let stamp: InStrOpt = ins_yaml_timestamp(raw);
+    if stamp.has { return ins_ystring(stamp.value); };
+    let number: InFloatOpt = ins_yaml_number(raw);
+    if number.raised { return ins_yaml(8); };
+    if number.has { return ins_ynumber_bits(number.bits); };
+    return ins_ystring(raw);
+}
+
+struct InYamlPrefix {
+    has_anchor: bool,
+    anchor: Str,
+    has_tag: bool,
+    tag: Str,
+    rest: Str,
+}
+
+fn ins_yaml_split_prefix(raw: Str) -> InYamlPrefix {
+    let out: InYamlPrefix = InYamlPrefix {
+        has_anchor: false,
+        anchor: ins_s(""),
+        has_tag: false,
+        tag: ins_s(""),
+        rest: raw,
+    };
+    let done: bool = false;
+    while !done {
+        let text: Str = ins_trim(out.rest);
+        out.rest = text;
+        if ins_len(text) > 0
+            && (ins_byte(text, 0) == 38 || ins_byte(text, 0) == 33) {
+            let stop: i64 = 1;
+            let scanning: bool = true;
+            while stop < ins_len(text) && scanning {
+                let c: i64 = ins_byte(text, stop);
+                if c == 32 || c == 9 || c == 10 || c == 91 || c == 123
+                    || c == 44 || c == 93 {
+                    scanning = false;
+                } else {
+                    stop = stop + 1;
+                };
+            }
+            let token: Str = ins_sub(text, 0, stop);
+            let rest: Str = ins_trim(ins_sub(text, stop,
+                                             ins_len(text) - stop));
+            if ins_byte(text, 0) == 38 {
+                out.has_anchor = true;
+                out.anchor = ins_sub(token, 1, ins_len(token) - 1);
+            } else {
+                out.has_tag = true;
+                out.tag = token;
+            };
+            out.rest = rest;
+        } else {
+            done = true;
+        };
+    }
+    return out;
+}
+
+fn ins_yaml_apply_tag(has_tag: bool, tag: Str, value: InYaml) -> InYaml {
+    if !has_tag { return value; };
+    let is_str_tag: bool = ins_eq_lit(tag, "!!str")
+        || ins_eq_lit(tag, "!<tag:yaml.org,2002:str>");
+    if is_str_tag && value.kind == 0 { return value; };
+    if is_str_tag && value.kind == 1 {
+        if value.b { return ins_ystring(ins_s("true")); };
+        return ins_ystring(ins_s("false"));
+    };
+    if is_str_tag && value.kind == 2 {
+        if fe_is_integer(value.bits) {
+            return ins_ystring(ins_int_str(fe_int_of_float(value.bits)));
+        };
+        return ins_ystring(fe_g6(value.bits));
+    };
+    if is_str_tag && value.kind == 3 {
+        return ins_ystring(ins_s("null"));
+    };
+    if (ins_eq_lit(tag, "!!int") || ins_eq_lit(tag, "!!float"))
+        && value.kind == 0 {
+        let number: InFloatOpt = ins_yaml_number(value.s);
+        if number.raised { return ins_yaml(8); };
+        if number.has { return ins_ynumber_bits(number.bits); };
+        return ins_yaml(7);
+    };
+    if ins_eq_lit(tag, "!!bool") && value.kind == 0 {
+        let resolved: InYaml = ins_yaml_resolve_plain(value.s);
+        if resolved.kind == 1 || resolved.kind == 8 { return resolved; };
+        return ins_yaml(7);
+    };
+    if ins_eq_lit(tag, "!!null") { return ins_yaml(3); };
+    return value;
+}
+
+fn ins_yaml_field_index(fields: &Vec<InYamlField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ins_eq(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// yaml_finish_map: None on duplicate explicit keys.
+fn ins_yaml_explicit_entries(entries: &Vec<InYamlField>)
+    -> Vec<InYamlField> {
+    let explicit: Vec<InYamlField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !ins_eq_lit(entries[i].key, "<<") {
+            explicit.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    return explicit;
+}
+
+fn ins_yaml_has_duplicates(explicit: &Vec<InYamlField>) -> bool {
+    let seen: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(explicit) {
+        if ins_str_in(&seen, explicit[j].key) { return true; };
+        seen.push(explicit[j].key);
+        j = j + 1;
+    }
+    return false;
+}
+
+fn ins_yaml_merged_entries(entries: &Vec<InYamlField>)
+    -> Vec<InYamlField> {
+    let merged: Vec<InYamlField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(entries) {
+        if ins_eq_lit(entries[k].key, "<<") {
+            let value: InYaml = entries[k].value;
+            if value.kind == 5 {
+                let fields: Vec<InYamlField> = value.fields;
+                let m: i64 = 0;
+                while m < len(fields) {
+                    merged.push(fields[m]);
+                    m = m + 1;
+                }
+            } else if value.kind == 4 {
+                let items: Vec<InYaml> = value.items;
+                let n: i64 = 0;
+                while n < len(items) {
+                    if items[n].kind == 5 {
+                        let fields2: Vec<InYamlField> = items[n].fields;
+                        let q: i64 = 0;
+                        while q < len(fields2) {
+                            merged.push(fields2[q]);
+                            q = q + 1;
+                        }
+                    };
+                    n = n + 1;
+                }
+            };
+        };
+        k = k + 1;
+    }
+    return merged;
+}
+
+fn ins_yaml_finish_map(entries: &Vec<InYamlField>) -> InYamlOpt {
+    let explicit: Vec<InYamlField> = ins_yaml_explicit_entries(entries);
+    if ins_yaml_has_duplicates(&explicit) { return ins_yaml_none(); };
+    let merged: Vec<InYamlField> = ins_yaml_merged_entries(entries);
+    let filled: Vec<InYamlField> = Vec::new();
+    let f: i64 = 0;
+    while f < len(merged) {
+        if ins_yaml_field_index(&explicit, merged[f].key) < 0
+            && ins_yaml_field_index(&filled, merged[f].key) < 0 {
+            filled.push(merged[f]);
+        };
+        f = f + 1;
+    }
+    let out: Vec<InYamlField> = Vec::new();
+    let a: i64 = 0;
+    while a < len(explicit) { out.push(explicit[a]); a = a + 1; }
+    let b: i64 = 0;
+    while b < len(filled) { out.push(filled[b]); b = b + 1; }
+    return ins_yaml_some(ins_ymap(out));
+}
+
+// ---------- flow collections ----------
+
+struct InFlowState { text: Str, pos: i64 }
+
+fn ins_flow_skip_space(state: &Vec<InFlowState>) {
+    let done: bool = false;
+    while !done {
+        if state[0].pos >= ins_len(state[0].text) {
+            done = true;
+        } else {
+            let c: i64 = ins_byte(state[0].text, state[0].pos);
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                state[0].pos = state[0].pos + 1;
+            } else if c == 35 {
+                while state[0].pos < ins_len(state[0].text)
+                    && ins_byte(state[0].text, state[0].pos) != 10 {
+                    state[0].pos = state[0].pos + 1;
+                }
+            } else {
+                done = true;
+            };
+        };
+    }
+}
+
+fn ins_flow_quoted(state: &Vec<InFlowState>) -> InStrOpt {
+    let quote: i64 = ins_byte(state[0].text, state[0].pos);
+    state[0].pos = state[0].pos + 1;
+    let buffer: Vec<u8> = Vec::new();
+    let result: InStrOpt = ins_none();
+    let done: bool = false;
+    while !done {
+        if state[0].pos >= ins_len(state[0].text) {
+            done = true;
+        } else {
+            let c: i64 = ins_byte(state[0].text, state[0].pos);
+            if quote == 34 && c == 92
+                && state[0].pos + 1 < ins_len(state[0].text) {
+                buffer.push(c as u8);
+                buffer.push(ins_byte(state[0].text, state[0].pos + 1) as u8);
+                state[0].pos = state[0].pos + 2;
+            } else if c == quote {
+                if quote == 39 && state[0].pos + 1 < ins_len(state[0].text)
+                    && ins_byte(state[0].text, state[0].pos + 1) == 39 {
+                    buffer.push(39);
+                    buffer.push(39);
+                    state[0].pos = state[0].pos + 2;
+                } else {
+                    state[0].pos = state[0].pos + 1;
+                    result = ins_some(str_from_vec(buffer));
+                    done = true;
+                };
+            } else {
+                buffer.push(c as u8);
+                state[0].pos = state[0].pos + 1;
+            };
+        };
+    }
+    if !result.has { return ins_none(); };
+    let wrapped: Str = ins_cat(
+        ins_cat(ins_byte_str(quote), result.value), ins_byte_str(quote));
+    let unquoted: InStrOpt = ins_yaml_unquote(wrapped);
+    if unquoted.has { return unquoted; };
+    return result;
+}
+
+fn ins_flow_plain(state: &Vec<InFlowState>, stop_chars: Str) -> Str {
+    let start: i64 = state[0].pos;
+    let scanning: bool = true;
+    while state[0].pos < ins_len(state[0].text) && scanning {
+        let c: i64 = ins_byte(state[0].text, state[0].pos);
+        if ins_contains_byte(stop_chars, c) {
+            scanning = false;
+        } else if c == 35 && state[0].pos > start
+            && (ins_byte(state[0].text, state[0].pos - 1) == 32
+                || ins_byte(state[0].text, state[0].pos - 1) == 9) {
+            scanning = false;
+        } else {
+            state[0].pos = state[0].pos + 1;
+        };
+    }
+    return ins_trim(ins_sub(state[0].text, start, state[0].pos - start));
+}
+
+fn ins_flow_alias(anchors: &Vec<InAnchorTable>,
+                  state: &Vec<InFlowState>) -> InYamlOpt {
+    state[0].pos = state[0].pos + 1;
+    let start: i64 = state[0].pos;
+    while state[0].pos < ins_len(state[0].text)
+        && !ins_contains_byte(ins_s(" \t\n,]}"),
+                              ins_byte(state[0].text, state[0].pos)) {
+        state[0].pos = state[0].pos + 1;
+    }
+    return ins_anchor_lookup(
+        anchors, ins_sub(state[0].text, start, state[0].pos - start));
+}
+
+fn ins_flow_prefixed(anchors: &Vec<InAnchorTable>,
+                     state: &Vec<InFlowState>) -> InYamlOpt {
+    let start2: i64 = state[0].pos;
+    while state[0].pos < ins_len(state[0].text)
+        && !ins_contains_byte(ins_s(" \t\n[{,]}"),
+                              ins_byte(state[0].text, state[0].pos)) {
+        state[0].pos = state[0].pos + 1;
+    }
+    let token: Str = ins_sub(state[0].text, start2,
+                             state[0].pos - start2);
+    let parsed: InYamlOpt = ins_flow_value(anchors, state);
+    if !parsed.has { return ins_yaml_none(); };
+    let value: InYaml = parsed.value;
+    if ins_byte(token, 0) == 33 {
+        value = ins_yaml_apply_tag(true, token, value);
+    };
+    if ins_byte(token, 0) == 38 {
+        ins_anchor_replace(anchors,
+                           ins_sub(token, 1, ins_len(token) - 1), value);
+    };
+    return ins_yaml_some(value);
+}
+
+fn ins_flow_value(anchors: &Vec<InAnchorTable>,
+                  state: &Vec<InFlowState>) -> InYamlOpt {
+    ins_flow_skip_space(state);
+    if state[0].pos >= ins_len(state[0].text) {
+        return ins_yaml_none();
+    };
+    let c: i64 = ins_byte(state[0].text, state[0].pos);
+    if c == 42 { return ins_flow_alias(anchors, state); };
+    if c == 38 || c == 33 { return ins_flow_prefixed(anchors, state); };
+    if c == 91 { return ins_flow_sequence(anchors, state); };
+    if c == 123 { return ins_flow_mapping(anchors, state); };
+    if c == 34 || c == 39 {
+        let quoted: InStrOpt = ins_flow_quoted(state);
+        if !quoted.has { return ins_yaml_none(); };
+        return ins_yaml_some(ins_ystring(quoted.value));
+    };
+    return ins_yaml_some(ins_yaml_resolve_plain(
+        ins_flow_plain(state, ins_s(",]}:"))));
+}
+
+fn ins_flow_sequence(anchors: &Vec<InAnchorTable>,
+                     state: &Vec<InFlowState>) -> InYamlOpt {
+    state[0].pos = state[0].pos + 1;
+    ins_flow_skip_space(state);
+    if state[0].pos < ins_len(state[0].text)
+        && ins_byte(state[0].text, state[0].pos) == 93 {
+        state[0].pos = state[0].pos + 1;
+        return ins_yaml_some(ins_ylist(Vec::new()));
+    };
+    let items: Vec<InYaml> = Vec::new();
+    let done: bool = false;
+    let result: InYamlOpt = ins_yaml_none();
+    while !done {
+        let item: InYamlOpt = ins_flow_value(anchors, state);
+        if !item.has {
+            done = true;
+        } else {
+            items.push(item.value);
+            ins_flow_skip_space(state);
+            if state[0].pos >= ins_len(state[0].text) {
+                done = true;
+            } else {
+                let c: i64 = ins_byte(state[0].text, state[0].pos);
+                if c == 44 {
+                    state[0].pos = state[0].pos + 1;
+                    ins_flow_skip_space(state);
+                    if state[0].pos < ins_len(state[0].text)
+                        && ins_byte(state[0].text, state[0].pos) == 93 {
+                        state[0].pos = state[0].pos + 1;
+                        result = ins_yaml_some(ins_ylist(items));
+                        done = true;
+                    };
+                } else if c == 93 {
+                    state[0].pos = state[0].pos + 1;
+                    result = ins_yaml_some(ins_ylist(items));
+                    done = true;
+                } else {
+                    done = true;
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn ins_flow_mapping(anchors: &Vec<InAnchorTable>,
+                    state: &Vec<InFlowState>) -> InYamlOpt {
+    state[0].pos = state[0].pos + 1;
+    ins_flow_skip_space(state);
+    if state[0].pos < ins_len(state[0].text)
+        && ins_byte(state[0].text, state[0].pos) == 125 {
+        state[0].pos = state[0].pos + 1;
+        return ins_yaml_some(ins_ymap(Vec::new()));
+    };
+    let entries: Vec<InYamlField> = Vec::new();
+    let done: bool = false;
+    let result: InYamlOpt = ins_yaml_none();
+    while !done {
+        ins_flow_skip_space(state);
+        let key: InStrOpt = ins_none();
+        if state[0].pos < ins_len(state[0].text)
+            && (ins_byte(state[0].text, state[0].pos) == 34
+                || ins_byte(state[0].text, state[0].pos) == 39) {
+            key = ins_flow_quoted(state);
+        } else {
+            let raw: Str = ins_flow_plain(state, ins_s(":,}"));
+            if ins_len(raw) > 0 { key = ins_some(raw); };
+        };
+        if !key.has {
+            done = true;
+        } else {
+            ins_flow_skip_space(state);
+            if state[0].pos >= ins_len(state[0].text)
+                || ins_byte(state[0].text, state[0].pos) != 58 {
+                done = true;
+            } else {
+                state[0].pos = state[0].pos + 1;
+                let entry: InYamlOpt = ins_flow_value(anchors, state);
+                if !entry.has {
+                    done = true;
+                } else {
+                    entries.push(InYamlField {
+                        key: key.value,
+                        value: entry.value,
+                    });
+                    ins_flow_skip_space(state);
+                    if state[0].pos >= ins_len(state[0].text) {
+                        done = true;
+                    } else {
+                        let c: i64 =
+                            ins_byte(state[0].text, state[0].pos);
+                        if c == 44 {
+                            state[0].pos = state[0].pos + 1;
+                            ins_flow_skip_space(state);
+                            if state[0].pos < ins_len(state[0].text)
+                                && ins_byte(state[0].text,
+                                            state[0].pos) == 125 {
+                                state[0].pos = state[0].pos + 1;
+                                result = ins_yaml_finish_map(&entries);
+                                done = true;
+                            };
+                        } else if c == 125 {
+                            state[0].pos = state[0].pos + 1;
+                            result = ins_yaml_finish_map(&entries);
+                            done = true;
+                        } else {
+                            done = true;
+                        };
+                    };
+                };
+            };
+        };
+    }
+    return result;
+}
+
+struct InFlowResult { has: bool, value: InYaml, rest: Str }
+
+fn ins_parse_flow(anchors: &Vec<InAnchorTable>, text: Str) -> InFlowResult {
+    let state: Vec<InFlowState> = Vec::new();
+    state.push(InFlowState { text: text, pos: 0 });
+    let parsed: InYamlOpt = ins_flow_value(anchors, &state);
+    if !parsed.has {
+        return InFlowResult {
+            has: false,
+            value: ins_yaml(3),
+            rest: ins_s(""),
+        };
+    };
+    ins_flow_skip_space(&state);
+    let rest: Str = ins_s("");
+    if state[0].pos < ins_len(text) {
+        rest = ins_trim(ins_sub(text, state[0].pos,
+                                ins_len(text) - state[0].pos));
+    };
+    if ins_len(rest) > 0 && ins_byte(rest, 0) == 35 {
+        rest = ins_s("");
+    };
+    return InFlowResult { has: true, value: parsed.value, rest: rest };
+}
+
+// flow_status kind: 0 Flow_closed(index), 1 Flow_open,
+// 2 Flow_invalid.
+struct InFlowStatus { kind: i64, index: i64 }
+
+fn ins_scan_flow(text: Str) -> InFlowStatus {
+    let stack: Vec<i64> = Vec::new();
+    let quote: i64 = 0;
+    let result: InFlowStatus = InFlowStatus { kind: 1, index: 0 - 1 };
+    let index: i64 = 0;
+    while result.kind == 1 && index < ins_len(text) {
+        let c: i64 = ins_byte(text, index);
+        if quote == 34 {
+            if c == 92 {
+                index = index + 2;
+            } else {
+                if c == 34 { quote = 0; };
+                index = index + 1;
+            };
+        } else if quote == 39 {
+            if c == 39 && index + 1 < ins_len(text)
+                && ins_byte(text, index + 1) == 39 {
+                index = index + 2;
+            } else {
+                if c == 39 { quote = 0; };
+                index = index + 1;
+            };
+        } else if (c == 34 || c == 39)
+            && (index == 0
+                || ins_contains_byte(ins_s(" \t\n[{,:"),
+                                     ins_byte(text, index - 1))) {
+            quote = c;
+            index = index + 1;
+        } else if c == 35
+            && (index == 0
+                || ins_contains_byte(ins_s(" \t\n"),
+                                     ins_byte(text, index - 1))) {
+            while index < ins_len(text) && ins_byte(text, index) != 10 {
+                index = index + 1;
+            }
+        } else if c == 91 {
+            stack.push(93);
+            index = index + 1;
+        } else if c == 123 {
+            stack.push(125);
+            index = index + 1;
+        } else if c == 93 || c == 125 {
+            if len(stack) > 0 && stack[len(stack) - 1] == c {
+                let kept: Vec<i64> = Vec::new();
+                let i: i64 = 0;
+                while i < len(stack) - 1 { kept.push(stack[i]); i = i + 1; }
+                stack = kept;
+                if len(stack) == 0 {
+                    result = InFlowStatus { kind: 0, index: index };
+                } else {
+                    index = index + 1;
+                };
+            } else {
+                result = InFlowStatus { kind: 2, index: 0 - 1 };
+            };
+        } else {
+            index = index + 1;
+        };
+    }
+    return result;
+}
+
+fn ins_flow_open(value_in: Str) -> bool {
+    let value: Str = ins_trim(value_in);
+    if ins_len(value) == 0 { return false; };
+    if ins_byte(value, 0) != 91 && ins_byte(value, 0) != 123 {
+        return false;
+    };
+    return ins_scan_flow(value).kind == 1;
+}
+
+fn ins_yaml_scalar(anchors: &Vec<InAnchorTable>, raw: Str) -> InYaml {
+    let prefix: InYamlPrefix = ins_yaml_split_prefix(raw);
+    let value: Str = prefix.rest;
+    let parsed: InYaml = ins_yaml(3);
+    if ins_len(value) == 0 {
+        parsed = ins_yaml(3);
+    } else if ins_byte(value, 0) == 42 {
+        let aliased: InYamlOpt = ins_anchor_lookup(
+            anchors, ins_trim(ins_sub(value, 1, ins_len(value) - 1)));
+        if aliased.has {
+            parsed = aliased.value;
+        } else {
+            parsed = ins_yaml(7);
+        };
+    } else if ins_byte(value, 0) == 91 || ins_byte(value, 0) == 123 {
+        let status: InFlowStatus = ins_scan_flow(value);
+        if status.kind != 0 {
+            parsed = ins_yaml(7);
+        } else {
+            let rest: Str = ins_trim(ins_sub(
+                value, status.index + 1, ins_len(value) - status.index - 1));
+            if ins_len(rest) > 0 && ins_byte(rest, 0) != 35 {
+                parsed = ins_ystring(value);
+            } else {
+                let flow: InFlowResult = ins_parse_flow(anchors, value);
+                if flow.has && ins_len(flow.rest) == 0 {
+                    parsed = flow.value;
+                } else {
+                    parsed = ins_yaml(7);
+                };
+            };
+        };
+    } else {
+        let unquoted: InStrOpt = ins_yaml_unquote(value);
+        if unquoted.has {
+            parsed = ins_ystring(unquoted.value);
+        } else {
+            let plain: Str = value;
+            let comment: i64 = 0 - 1;
+            let i: i64 = 0;
+            while i + 1 < ins_len(value) && comment < 0 {
+                if ins_byte(value, i) == 32
+                    && ins_byte(value, i + 1) == 35 {
+                    comment = i;
+                };
+                i = i + 1;
+            }
+            if comment >= 0 {
+                plain = ins_trim(ins_sub(value, 0, comment));
+            };
+            parsed = ins_yaml_resolve_plain(plain);
+        };
+    };
+    let tagged: InYaml = parsed;
+    if prefix.has_tag && ins_eq_lit(prefix.tag, "!!str")
+        && ins_len(value) > 0
+        && (ins_byte(value, 0) == 91 || ins_byte(value, 0) == 123) {
+        tagged = ins_ystring(value);
+    } else {
+        tagged = ins_yaml_apply_tag(prefix.has_tag, prefix.tag, parsed);
+    };
+    if prefix.has_anchor {
+        ins_anchor_replace(anchors, prefix.anchor, tagged);
+    };
+    return tagged;
+}
+
+fn ins_yaml_number_json_text(bits: u64) -> Str {
+    let value: f64 = f64_from_bits(bits);
+    let magnitude: f64 = value;
+    if magnitude < 0.0 { magnitude = 0.0 - magnitude; };
+    if fe_is_integer(bits) && magnitude < 1000000000000000.0 {
+        return ins_int_str(fe_int_of_float(bits));
+    };
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 && mant != 0 {
+        if (bits >> 63) == 1 { return ins_s("-nan"); };
+        return ins_s("nan");
+    };
+    if exp == 2047 {
+        if (bits >> 63) == 1 { return ins_s("-inf"); };
+        return ins_s("inf");
+    };
+    if magnitude == 0.0 { return ins_s("0"); };
+    return fm_format_g15(bits);
+}
+
+fn ins_yaml_to_json(value: &InYaml) -> JsonT {
+    if value.kind == 0 { return JsonT::JString(value.s); };
+    if value.kind == 1 { return JsonT::JBool(value.b); };
+    if value.kind == 2 {
+        return JsonT::JNumber(ins_yaml_number_json_text(value.bits));
+    };
+    if value.kind == 4 {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(value.items) {
+            items.push(ins_yaml_to_json(&value.items[i]));
+            i = i + 1;
+        }
+        return JsonT::JArray(items);
+    };
+    if value.kind == 5 {
+        let fields: Vec<JsonTField> = Vec::new();
+        let j: i64 = 0;
+        while j < len(value.fields) {
+            fields.push(JsonTField {
+                key: value.fields[j].key,
+                value: ins_yaml_to_json(&value.fields[j].value),
+            });
+            j = j + 1;
+        }
+        return JsonT::JObject(fields);
+    };
+    return JsonT::JNull;
+}
+
+// ---------- parse_markdown ----------
+
+struct InFrontmatter {
+    fields: Vec<InYamlField>,
+    metadata: Vec<InYamlField>,
+}
+
+struct InMarkdown {
+    has: bool,
+    raised: bool,
+    frontmatter: InFrontmatter,
+    body: Str,
+}
+
+struct InMdState {
+    lines: Vec<Str>,
+    pos: i64,
+    raised: bool,
+}
+
+fn ins_md_indent_of(line: Str) -> i64 {
+    let index: i64 = 0;
+    while index < ins_len(line) && ins_byte(line, index) == 32 {
+        index = index + 1;
+    }
+    return index;
+}
+
+fn ins_md_is_blank(line: Str) -> bool {
+    let trimmed: Str = ins_trim(line);
+    return ins_len(trimmed) == 0 || ins_byte(trimmed, 0) == 35;
+}
+
+fn ins_md_peek(state: &Vec<InMdState>) -> InStrOpt {
+    while state[0].pos < len(state[0].lines)
+        && ins_md_is_blank(state[0].lines[state[0].pos]) {
+        state[0].pos = state[0].pos + 1;
+    }
+    if state[0].pos < len(state[0].lines) {
+        return ins_some(state[0].lines[state[0].pos]);
+    };
+    return ins_none();
+}
+
+fn ins_md_advance(state: &Vec<InMdState>) {
+    if state[0].pos < len(state[0].lines) {
+        state[0].pos = state[0].pos + 1;
+    };
+}
+
+struct InEntry { has: bool, key: Str, raw: Str }
+
+fn ins_md_entry_of(text: Str) -> InEntry {
+    let none: InEntry = InEntry {
+        has: false,
+        key: ins_s(""),
+        raw: ins_s(""),
+    };
+    let length: i64 = ins_len(text);
+    if length > 0 && (ins_byte(text, 0) == 34 || ins_byte(text, 0) == 39) {
+        let quote: i64 = ins_byte(text, 0);
+        let index: i64 = 1;
+        let close: i64 = 0 - 1;
+        while index < length && close < 0 {
+            if ins_byte(text, index) == quote { close = index; };
+            index = index + 1;
+        }
+        if close >= 0 && close + 1 < length
+            && ins_byte(text, close + 1) == 58 {
+            let unquoted: InStrOpt =
+                ins_yaml_unquote(ins_sub(text, 0, close + 1));
+            let key: Str = ins_s("");
+            if unquoted.has { key = unquoted.value; };
+            return InEntry {
+                has: true,
+                key: key,
+                raw: ins_sub(text, close + 2, length - close - 2),
+            };
+        };
+        return none;
+    };
+    let colon: i64 = 0 - 1;
+    let index2: i64 = 0;
+    while index2 < length && colon < 0 {
+        if ins_byte(text, index2) == 58
+            && (index2 + 1 == length || ins_byte(text, index2 + 1) == 32
+                || ins_byte(text, index2 + 1) == 9) {
+            colon = index2;
+        };
+        index2 = index2 + 1;
+    }
+    if colon < 0 { return none; };
+    let key2: Str = ins_trim(ins_sub(text, 0, colon));
+    if ins_len(key2) == 0 || ins_byte(key2, 0) == 91
+        || ins_byte(key2, 0) == 123
+        || (ins_byte(key2, 0) == 45 && ins_len(key2) > 1
+            && ins_byte(key2, 1) == 32) {
+        return none;
+    };
+    return InEntry {
+        has: true,
+        key: key2,
+        raw: ins_sub(text, colon + 1, length - colon - 1),
+    };
+}
+
+fn ins_md_block_scalar(state: &Vec<InMdState>, header: Str,
+                       indent: i64) -> Str {
+    let folded: bool = ins_len(header) > 0 && ins_byte(header, 0) == 62;
+    let chomp: i64 = 0;
+    if ins_contains_byte(header, 45) { chomp = 1; }
+    else if ins_contains_byte(header, 43) { chomp = 2; };
+    let explicit_indent: i64 = 0 - 1;
+    let scan: i64 = 1;
+    let scanning: bool = true;
+    while scan < ins_len(header) && scanning {
+        let c: i64 = ins_byte(header, scan);
+        if c >= 49 && c <= 57 {
+            explicit_indent = indent + (c - 48);
+            scanning = false;
+        } else if c == 35 {
+            scanning = false;
+        } else {
+            scan = scan + 1;
+        };
+    }
+    let collected: Vec<Str> = Vec::new();
+    let block_indent: i64 = explicit_indent;
+    let collecting: bool = true;
+    while collecting && state[0].pos < len(state[0].lines) {
+        let line: Str = state[0].lines[state[0].pos];
+        if ins_len(ins_trim(line)) == 0 {
+            collected.push(ins_s(""));
+            state[0].pos = state[0].pos + 1;
+        } else if ins_md_indent_of(line) > indent {
+            if block_indent < 0 {
+                block_indent = ins_md_indent_of(line);
+            };
+            collected.push(line);
+            state[0].pos = state[0].pos + 1;
+        } else {
+            collecting = false;
+        };
+    }
+    let dedent: i64 = indent + 2;
+    if block_indent >= 0 { dedent = block_indent; };
+    let body: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(collected) {
+        let line2: Str = collected[i];
+        if ins_len(line2) >= dedent {
+            body.push(ins_sub(line2, dedent, ins_len(line2) - dedent));
+        } else if ins_len(ins_trim(line2)) == 0 {
+            body.push(ins_s(""));
+        } else {
+            let ind: i64 = ins_md_indent_of(line2);
+            body.push(ins_sub(line2, ind, ins_len(line2) - ind));
+        };
+        i = i + 1;
+    }
+    let trailing_blanks: i64 = 0;
+    let seen_nonblank: bool = false;
+    let t: i64 = len(body) - 1;
+    while t >= 0 {
+        if ins_len(body[t]) == 0 && !seen_nonblank {
+            trailing_blanks = trailing_blanks + 1;
+        } else {
+            seen_nonblank = true;
+        };
+        t = t - 1;
+    }
+    let core: Vec<Str> = Vec::new();
+    let c2: i64 = 0;
+    let dropping: bool = true;
+    while c2 < len(body) {
+        let rest_all_blank: bool = true;
+        let r: i64 = c2 + 1;
+        while r < len(body) {
+            if ins_len(body[r]) > 0 { rest_all_blank = false; };
+            r = r + 1;
+        }
+        if dropping && ins_len(body[c2]) == 0 && rest_all_blank {
+            dropping = false;
+            c2 = len(body);
+        } else {
+            core.push(body[c2]);
+            c2 = c2 + 1;
+        };
+    }
+    let text: Str = ins_s("");
+    if folded {
+        let acc: Str = ins_s("");
+        let f: i64 = 0;
+        while f < len(core) {
+            let line3: Str = core[f];
+            if f == len(core) - 1 {
+                acc = ins_cat(acc, line3);
+                f = f + 1;
+            } else {
+                let next: Str = core[f + 1];
+                if ins_len(line3) == 0 {
+                    if ins_len(next) == 0 {
+                        acc = ins_cat(acc, ins_s("\n"));
+                    };
+                    f = f + 1;
+                } else if ins_len(next) == 0 {
+                    acc = ins_cat(acc, ins_cat(line3, ins_s("\n")));
+                    f = f + 1;
+                } else if (ins_len(line3) > 0
+                           && ins_byte(line3, 0) == 32)
+                    || (ins_len(next) > 0 && ins_byte(next, 0) == 32) {
+                    acc = ins_cat(acc, ins_cat(line3, ins_s("\n")));
+                    f = f + 1;
+                } else {
+                    acc = ins_cat(acc, ins_cat(line3, ins_s(" ")));
+                    f = f + 1;
+                };
+            };
+        }
+        text = acc;
+    } else {
+        text = ins_join(&core, ins_s("\n"));
+    };
+    if chomp == 1 { return text; };
+    if chomp == 0 {
+        if ins_len(text) == 0 { return text; };
+        return ins_cat(text, ins_s("\n"));
+    };
+    if ins_len(text) == 0 {
+        return ins_repeat_byte(10, trailing_blanks);
+    };
+    return ins_cat(ins_cat(text, ins_s("\n")),
+                   ins_repeat_byte(10, trailing_blanks));
+}
+
+fn ins_md_yaml_scalar(anchors: &Vec<InAnchorTable>,
+                      state: &Vec<InMdState>, raw: Str) -> InYaml {
+    let value: InYaml = ins_yaml_scalar(anchors, raw);
+    if value.kind == 8 { state[0].raised = true; };
+    return value;
+}
+
+fn ins_md_parse_node(anchors: &Vec<InAnchorTable>,
+                     state: &Vec<InMdState>, indent: i64) -> InYamlOpt {
+    let peeked: InStrOpt = ins_md_peek(state);
+    if !peeked.has { return ins_yaml_some(ins_yaml(3)); };
+    let line: Str = peeked.value;
+    let line_indent: i64 = ins_md_indent_of(line);
+    if line_indent < indent { return ins_yaml_some(ins_yaml(3)); };
+    let text: Str = ins_sub(line, line_indent, ins_len(line) - line_indent);
+    if ins_eq_lit(text, "-")
+        || (ins_len(text) >= 2 && ins_eq_lit(ins_sub(text, 0, 2), "- ")) {
+        return ins_md_parse_sequence(anchors, state, line_indent);
+    };
+    if ins_md_entry_of(text).has || ins_eq_lit(text, "?")
+        || (ins_len(text) >= 2 && ins_eq_lit(ins_sub(text, 0, 2), "? ")) {
+        return ins_md_parse_mapping(anchors, state, line_indent);
+    };
+    return ins_yaml_none();
+}
+
+struct InYamlFieldOpt { has: bool, field: InYamlField }
+
+fn ins_md_explicit_entry(anchors: &Vec<InAnchorTable>,
+                         state: &Vec<InMdState>, indent: i64,
+                         text: Str) -> InYamlFieldOpt {
+    ins_md_advance(state);
+    let key_text: Str = ins_s("");
+    if !ins_eq_lit(text, "?") {
+        key_text = ins_trim(ins_sub(text, 2, ins_len(text) - 2));
+    };
+    let key_value: InYaml = ins_md_yaml_scalar(anchors, state, key_text);
+    let key: Str = key_text;
+    if key_value.kind == 0 { key = key_value.s; }
+    else if key_value.kind == 1 {
+        if key_value.b { key = ins_s("true"); }
+        else { key = ins_s("false"); };
+    } else if key_value.kind == 2 {
+        if fe_is_integer(key_value.bits) {
+            key = ins_int_str(fe_int_of_float(key_value.bits));
+        } else {
+            key = fe_g6(key_value.bits);
+        };
+    };
+    let colon_peek: InStrOpt = ins_md_peek(state);
+    let has_colon: bool = false;
+    let colon_line: Str = ins_s("");
+    if colon_peek.has && ins_md_indent_of(colon_peek.value) == indent {
+        let trimmed: Str = ins_trim(colon_peek.value);
+        if ins_eq_lit(trimmed, ":")
+            || (ins_len(trimmed) >= 2
+                && ins_eq_lit(ins_sub(trimmed, 0, 2), ": ")) {
+            has_colon = true;
+            colon_line = colon_peek.value;
+        };
+    };
+    if !has_colon {
+        return InYamlFieldOpt {
+            has: true,
+            field: InYamlField { key: key, value: ins_yaml(3) },
+        };
+    };
+    ins_md_advance(state);
+    let trimmed2: Str = ins_trim(colon_line);
+    let raw_value: Str = ins_s("");
+    if !ins_eq_lit(trimmed2, ":") {
+        raw_value = ins_sub(trimmed2, 2, ins_len(trimmed2) - 2);
+    };
+    let value: InYamlOpt = ins_md_parse_value(
+        anchors, state, indent, ins_trim(raw_value));
+    if !value.has {
+        return InYamlFieldOpt {
+            has: false,
+            field: InYamlField { key: key, value: ins_yaml(3) },
+        };
+    };
+    return InYamlFieldOpt {
+        has: true,
+        field: InYamlField { key: key, value: value.value },
+    };
+}
+
+fn ins_md_parse_mapping(anchors: &Vec<InAnchorTable>,
+                        state: &Vec<InMdState>, indent: i64) -> InYamlOpt {
+    let entries: Vec<InYamlField> = Vec::new();
+    let done: bool = false;
+    let result: InYamlOpt = ins_yaml_none();
+    while !done {
+        let peeked: InStrOpt = ins_md_peek(state);
+        if !peeked.has {
+            result = ins_yaml_finish_map(&entries);
+            done = true;
+        } else {
+            let line: Str = peeked.value;
+            let line_indent: i64 = ins_md_indent_of(line);
+            if line_indent != indent {
+                result = ins_yaml_finish_map(&entries);
+                done = true;
+            } else {
+                let text: Str = ins_sub(line, line_indent,
+                                        ins_len(line) - line_indent);
+                if ins_eq_lit(text, "?")
+                    || (ins_len(text) >= 2
+                        && ins_eq_lit(ins_sub(text, 0, 2), "? ")) {
+                    let explicit: InYamlFieldOpt = ins_md_explicit_entry(
+                        anchors, state, indent, text);
+                    if !explicit.has {
+                        done = true;
+                    } else {
+                        entries.push(explicit.field);
+                    };
+                } else {
+                    let entry: InEntry = ins_md_entry_of(text);
+                    if !entry.has {
+                        done = true;
+                    } else {
+                        ins_md_advance(state);
+                        let value2: InYamlOpt = ins_md_parse_value(
+                            anchors, state, indent, ins_trim(entry.raw));
+                        if !value2.has {
+                            done = true;
+                        } else {
+                            entries.push(InYamlField {
+                                key: entry.key,
+                                value: value2.value,
+                            });
+                        };
+                    };
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn ins_md_sequence_item(anchors: &Vec<InAnchorTable>,
+                        state: &Vec<InMdState>, indent: i64,
+                        text: Str) -> InYamlOpt {
+    ins_md_advance(state);
+    let item_text: Str = ins_s("");
+    if !ins_eq_lit(text, "-") {
+        item_text = ins_trim(ins_sub(text, 2, ins_len(text) - 2));
+    };
+    let item_indent: i64 = indent + 2;
+    if ins_len(item_text) == 0 {
+        return ins_md_parse_node(anchors, state, indent + 1);
+    };
+    if ins_md_entry_of(item_text).has {
+        let synthetic: Str = ins_cat(
+            ins_repeat_byte(32, item_indent), item_text);
+        let rebuilt: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < state[0].pos {
+            rebuilt.push(state[0].lines[i]);
+            i = i + 1;
+        }
+        rebuilt.push(synthetic);
+        let j: i64 = state[0].pos;
+        while j < len(state[0].lines) {
+            rebuilt.push(state[0].lines[j]);
+            j = j + 1;
+        }
+        state[0].lines = rebuilt;
+        return ins_md_parse_mapping(anchors, state, item_indent);
+    };
+    return ins_md_parse_value(anchors, state, indent, item_text);
+}
+
+fn ins_md_parse_sequence(anchors: &Vec<InAnchorTable>,
+                         state: &Vec<InMdState>, indent: i64) -> InYamlOpt {
+    let items: Vec<InYaml> = Vec::new();
+    let done: bool = false;
+    let result: InYamlOpt = ins_yaml_none();
+    while !done {
+        let peeked: InStrOpt = ins_md_peek(state);
+        if !peeked.has {
+            result = ins_yaml_some(ins_ylist(items));
+            done = true;
+        } else {
+            let line: Str = peeked.value;
+            let line_indent: i64 = ins_md_indent_of(line);
+            let text: Str = ins_sub(line, line_indent,
+                                    ins_len(line) - line_indent);
+            if line_indent != indent
+                || !(ins_eq_lit(text, "-")
+                     || (ins_len(text) >= 2
+                         && ins_eq_lit(ins_sub(text, 0, 2), "- "))) {
+                result = ins_yaml_some(ins_ylist(items));
+                done = true;
+            } else {
+                let value: InYamlOpt = ins_md_sequence_item(
+                    anchors, state, indent, text);
+                if !value.has {
+                    done = true;
+                } else {
+                    items.push(value.value);
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn ins_md_finish(anchors: &Vec<InAnchorTable>, prefix: InYamlPrefix,
+                 value: InYaml) -> InYamlOpt {
+    let tagged: InYaml =
+        ins_yaml_apply_tag(prefix.has_tag, prefix.tag, value);
+    if prefix.has_anchor {
+        ins_anchor_replace(anchors, prefix.anchor, tagged);
+    };
+    return ins_yaml_some(tagged);
+}
+
+fn ins_md_join_flow(state: &Vec<InMdState>, bare: Str) -> Str {
+    let joined: Str = bare;
+    while ins_flow_open(joined) && state[0].pos < len(state[0].lines) {
+        joined = ins_cat(ins_cat(joined, ins_s("\n")),
+                         state[0].lines[state[0].pos]);
+        state[0].pos = state[0].pos + 1;
+    }
+    return joined;
+}
+
+fn ins_md_join_quoted(state: &Vec<InMdState>, bare: Str) -> Str {
+    let joined: Str = bare;
+    while !ins_yaml_unquote(joined).has
+        && state[0].pos < len(state[0].lines) {
+        joined = ins_cat(ins_cat(joined, ins_s(" ")),
+                         ins_trim(state[0].lines[state[0].pos]));
+        state[0].pos = state[0].pos + 1;
+    }
+    return joined;
+}
+
+fn ins_md_plain_parts(state: &Vec<InMdState>, indent: i64,
+                      bare: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(bare);
+    let first: i64 = ins_byte(bare, 0);
+    if first == 34 || first == 39 || first == 91 || first == 123
+        || first == 42 {
+        return parts;
+    };
+    let continuing: bool = true;
+    while continuing {
+        if state[0].pos < len(state[0].lines) {
+            let line: Str = state[0].lines[state[0].pos];
+            let trimmed: Str = ins_trim(line);
+            if ins_len(trimmed) > 0
+                && ins_md_indent_of(line) > indent
+                && !ins_md_entry_of(trimmed).has
+                && !(ins_len(trimmed) >= 2
+                     && ins_eq_lit(ins_sub(trimmed, 0, 2), "- ")) {
+                state[0].pos = state[0].pos + 1;
+                parts.push(trimmed);
+            } else if ins_len(line) == 0
+                && state[0].pos + 1 < len(state[0].lines)
+                && ins_len(ins_trim(state[0].lines[state[0].pos + 1])) > 0
+                && ins_md_indent_of(state[0].lines[state[0].pos + 1])
+                    > indent {
+                state[0].pos = state[0].pos + 1;
+                parts.push(ins_s(""));
+            } else {
+                continuing = false;
+            };
+        } else {
+            continuing = false;
+        };
+    }
+    return parts;
+}
+
+fn ins_md_fold_parts(parts: &Vec<Str>) -> Str {
+    let text: Str = ins_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if ins_len(text) == 0 {
+            text = part;
+        } else if ins_len(part) == 0 {
+            text = ins_cat(text, ins_s("\n"));
+        } else if ins_len(text) > 0
+            && ins_byte(text, ins_len(text) - 1) == 10 {
+            text = ins_cat(text, part);
+        } else {
+            text = ins_cat(ins_cat(text, ins_s(" ")), part);
+        };
+        i = i + 1;
+    }
+    return text;
+}
+
+fn ins_md_scalar_finish(anchors: &Vec<InAnchorTable>,
+                        state: &Vec<InMdState>, prefix: InYamlPrefix,
+                        text: Str) -> InYamlOpt {
+    let value: InYaml = ins_md_yaml_scalar(anchors, state, text);
+    if value.kind == 7 { return ins_yaml_none(); };
+    return ins_md_finish(anchors, prefix, value);
+}
+
+fn ins_md_parse_value(anchors: &Vec<InAnchorTable>,
+                      state: &Vec<InMdState>, indent: i64,
+                      raw: Str) -> InYamlOpt {
+    let prefix: InYamlPrefix = ins_yaml_split_prefix(raw);
+    let bare: Str = prefix.rest;
+    if ins_len(bare) == 0 {
+        let peeked: InStrOpt = ins_md_peek(state);
+        if peeked.has && ins_md_indent_of(peeked.value) > indent {
+            let node: InYamlOpt = ins_md_parse_node(
+                anchors, state, ins_md_indent_of(peeked.value));
+            if !node.has { return ins_yaml_none(); };
+            return ins_md_finish(anchors, prefix, node.value);
+        };
+        return ins_md_finish(anchors, prefix, ins_yaml(3));
+    };
+    let first: i64 = ins_byte(bare, 0);
+    if (first == 124 || first == 62)
+        && (ins_len(bare) == 1
+            || ins_contains_byte(ins_s("-+ #123456789"),
+                                 ins_byte(bare, 1))) {
+        let text: Str = ins_md_block_scalar(state, bare, indent);
+        return ins_md_finish(anchors, prefix, ins_ystring(text));
+    };
+    if ins_flow_open(bare) {
+        let joined: Str = ins_md_join_flow(state, bare);
+        return ins_md_scalar_finish(anchors, state, prefix, joined);
+    };
+    if (first == 34 || first == 39) && !ins_yaml_unquote(bare).has {
+        let joined2: Str = ins_md_join_quoted(state, bare);
+        return ins_md_scalar_finish(anchors, state, prefix, joined2);
+    };
+    let parts: Vec<Str> = ins_md_plain_parts(state, indent, bare);
+    let text2: Str = ins_md_fold_parts(&parts);
+    return ins_md_scalar_finish(anchors, state, prefix, text2);
+}
+
+fn ins_strip_cr(line: Str) -> Str {
+    if ins_len(line) > 0 && ins_byte(line, ins_len(line) - 1) == 13 {
+        return ins_sub(line, 0, ins_len(line) - 1);
+    };
+    return line;
+}
+
+fn ins_markdown_empty(has: bool, raised: bool, body: Str) -> InMarkdown {
+    return InMarkdown {
+        has: has,
+        raised: raised,
+        frontmatter: InFrontmatter {
+            fields: Vec::new(),
+            metadata: Vec::new(),
+        },
+        body: body,
+    };
+}
+
+struct InMdSplit {
+    close_index: i64,
+    yaml_lines: Vec<Str>,
+    body: Str,
+}
+
+fn ins_md_split(lines: &Vec<Str>) -> InMdSplit {
+    let yaml_lines: Vec<Str> = Vec::new();
+    let close_index: i64 = 0 - 1;
+    let i: i64 = 1;
+    while i < len(lines) && close_index < 0 {
+        let stripped: Str = ins_strip_cr(lines[i]);
+        if ins_eq_lit(stripped, "---") || ins_eq_lit(stripped, "...") {
+            close_index = i;
+        } else {
+            yaml_lines.push(stripped);
+            i = i + 1;
+        };
+    }
+    let body_lines: Vec<Str> = Vec::new();
+    if close_index >= 0 {
+        let b: i64 = close_index + 1;
+        while b < len(lines) { body_lines.push(lines[b]); b = b + 1; }
+    };
+    return InMdSplit {
+        close_index: close_index,
+        yaml_lines: yaml_lines,
+        body: ins_join(&body_lines, ins_s("\n")),
+    };
+}
+
+fn ins_md_parsed_result(parsed: InYamlOpt, yaml_lines: &Vec<Str>,
+                        body: Str) -> InMarkdown {
+    if parsed.has && parsed.value.kind == 5 {
+        let fields: Vec<InYamlField> = parsed.value.fields;
+        let metadata: Vec<InYamlField> = Vec::new();
+        let meta_index: i64 =
+            ins_yaml_field_index(&fields, ins_s("metadata"));
+        if meta_index >= 0 && fields[meta_index].value.kind == 5 {
+            metadata = fields[meta_index].value.fields;
+        };
+        return InMarkdown {
+            has: true,
+            raised: false,
+            frontmatter: InFrontmatter {
+                fields: fields,
+                metadata: metadata,
+            },
+            body: body,
+        };
+    };
+    if parsed.has && parsed.value.kind == 3 {
+        let all_blank: bool = true;
+        let j: i64 = 0;
+        while j < len(yaml_lines) {
+            if !ins_md_is_blank(yaml_lines[j]) { all_blank = false; };
+            j = j + 1;
+        }
+        if all_blank {
+            return ins_markdown_empty(true, false, body);
+        };
+    };
+    return ins_markdown_empty(false, false, ins_s(""));
+}
+
+fn ins_parse_markdown(anchors: &Vec<InAnchorTable>,
+                      content_in: Str) -> InMarkdown {
+    anchors[0].entries = Vec::new();
+    let content: Str = content_in;
+    if ins_len(content) >= 3 && ins_byte(content, 0) == 239
+        && ins_byte(content, 1) == 187 && ins_byte(content, 2) == 191 {
+        content = ins_sub(content, 3, ins_len(content) - 3);
+    };
+    let lines: Vec<Str> = ins_split_char(content, 10);
+    if len(lines) == 0 || !ins_eq_lit(ins_strip_cr(lines[0]), "---") {
+        return ins_markdown_empty(true, false, content);
+    };
+    let split: InMdSplit = ins_md_split(&lines);
+    if split.close_index < 0 {
+        return ins_markdown_empty(true, false, content);
+    };
+    let yaml_lines: Vec<Str> = split.yaml_lines;
+    let state: Vec<InMdState> = Vec::new();
+    state.push(InMdState {
+        lines: ins_strs_copy(&yaml_lines),
+        pos: 0,
+        raised: false,
+    });
+    let parsed: InYamlOpt = ins_md_parse_node(anchors, &state, 0);
+    if state[0].raised {
+        return ins_markdown_empty(false, true, ins_s(""));
+    };
+    return ins_md_parsed_result(parsed, &yaml_lines, split.body);
+}
+
+// ---------- skill files ----------
+
+// -1 None, 0 false, 1 true.
+fn ins_boolean_value(value: &InYaml) -> i64 {
+    if value.kind == 1 {
+        if value.b { return 1; };
+        return 0;
+    };
+    if value.kind == 2 {
+        let number: f64 = f64_from_bits(value.bits);
+        if number == 1.0 { return 1; };
+        if number == 0.0 { return 0; };
+        return 0 - 1;
+    };
+    if value.kind == 0 {
+        let lowered: Str = ins_lower_ascii(ins_trim(value.s));
+        if ins_eq_lit(lowered, "true") || ins_eq_lit(lowered, "yes")
+            || ins_eq_lit(lowered, "on") || ins_eq_lit(lowered, "1") {
+            return 1;
+        };
+        if ins_eq_lit(lowered, "false") || ins_eq_lit(lowered, "no")
+            || ins_eq_lit(lowered, "off") || ins_eq_lit(lowered, "0") {
+            return 0;
+        };
+        return 0 - 1;
+    };
+    return 0 - 1;
+}
+
+// kind: 0 Parsed, 1 Skipped_markdown, 2 Skipped_frontmatter,
+// 3 raised Invalid_argument (Filename.chop_suffix),
+// 4 raised Failure("float_of_string") via parse_markdown.
+struct InParseResult { kind: i64, skill: InSkill }
+
+fn ins_parse_skill_file(anchors: &Vec<InAnchorTable>, directory: Str,
+                        filepath: Str, content: Str) -> InParseResult {
+    let markdown: InMarkdown = ins_parse_markdown(anchors, content);
+    if markdown.raised {
+        return InParseResult { kind: 4, skill: ins_skill_empty() };
+    };
+    if !markdown.has {
+        return InParseResult { kind: 1, skill: ins_skill_empty() };
+    };
+    let fields: Vec<InYamlField> = markdown.frontmatter.fields;
+    let name_index: i64 = ins_yaml_field_index(&fields, ins_s("name"));
+    let desc_index: i64 =
+        ins_yaml_field_index(&fields, ins_s("description"));
+    let name_bad: bool = name_index >= 0
+        && fields[name_index].value.kind != 0;
+    let desc_bad: bool = desc_index >= 0
+        && fields[desc_index].value.kind != 0;
+    if name_bad || desc_bad {
+        return InParseResult { kind: 2, skill: ins_skill_empty() };
+    };
+    let id: Str = ins_s("");
+    if ins_eq(ins_dirname(filepath), directory)
+        && !ins_eq_lit(ins_basename(filepath), "SKILL.md") {
+        let base: Str = ins_basename(filepath);
+        if !ins_check_suffix(base, ins_s(".md")) {
+            return InParseResult { kind: 3, skill: ins_skill_empty() };
+        };
+        id = ins_sub(base, 0, ins_len(base) - 3);
+    } else {
+        id = ins_basename(ins_dirname(filepath));
+    };
+    let metadata: Vec<InYamlField> = markdown.frontmatter.metadata;
+    let opencode_index: i64 = ins_yaml_field_index(
+        &metadata, ins_s("opencode/autoinvoke"));
+    let opencode_autoinvoke: i64 = 0 - 1;
+    if opencode_index >= 0 {
+        opencode_autoinvoke =
+            ins_boolean_value(&metadata[opencode_index].value);
+    };
+    let disable_index: i64 = ins_yaml_field_index(
+        &fields, ins_s("disable-model-invocation"));
+    let disable_value: i64 = 0 - 1;
+    if disable_index >= 0 {
+        disable_value = ins_boolean_value(&fields[disable_index].value);
+    };
+    let autoinvoke: i64 = opencode_autoinvoke;
+    if autoinvoke < 0 && disable_value == 1 { autoinvoke = 0; };
+    let skill: InSkill = ins_skill_empty();
+    skill.id = id;
+    skill.name = id;
+    if name_index >= 0 { skill.name = fields[name_index].value.s; };
+    if desc_index >= 0 {
+        skill.has_description = true;
+        skill.description = fields[desc_index].value.s;
+    };
+    skill.autoinvoke = autoinvoke;
+    skill.path = filepath;
+    skill.content = markdown.body;
+    return InParseResult { kind: 0, skill: skill };
+}
+
+struct InSkillsResult { raised: bool, skills: Vec<InSkill> }
+
+fn ins_load_skill_directory(host: &Vec<InHost>,
+                            anchors: &Vec<InAnchorTable>,
+                            directory: Str) -> InSkillsResult {
+    let out: Vec<InSkill> = Vec::new();
+    let files: Vec<Str> = ins_scan_skills(host, directory);
+    let i: i64 = 0;
+    while i < len(files) {
+        let idx: i64 = ins_node_index(host, files[i]);
+        if idx >= 0 && host[0].nodes[idx].read_err == 0
+            && host[0].nodes[idx].stat_err == 0 {
+            let parsed: InParseResult = ins_parse_skill_file(
+                anchors, directory, files[i], host[0].nodes[idx].content);
+            if parsed.kind == 0 { out.push(parsed.skill); };
+            if parsed.kind == 3 || parsed.kind == 4 {
+                return InSkillsResult { raised: true, skills: out };
+            };
+        };
+        i = i + 1;
+    }
+    return InSkillsResult { raised: false, skills: out };
+}
+
+fn ins_merge_skills(groups: &Vec<Vec<InSkill>>) -> Vec<InSkill> {
+    let order: Vec<Str> = Vec::new();
+    let by_id: Vec<InSkill> = Vec::new();
+    let g: i64 = 0;
+    while g < len(groups) {
+        let i: i64 = 0;
+        while i < len(groups[g]) {
+            let skill: InSkill = groups[g][i];
+            let existing: i64 = 0 - 1;
+            let j: i64 = 0;
+            while j < len(by_id) {
+                if ins_eq(by_id[j].id, skill.id) { existing = j; };
+                j = j + 1;
+            }
+            if existing < 0 {
+                order.push(skill.id);
+                by_id.push(skill);
+            } else {
+                by_id[existing] = skill;
+            };
+            i = i + 1;
+        }
+        g = g + 1;
+    }
+    let out: Vec<InSkill> = Vec::new();
+    let k: i64 = 0;
+    while k < len(order) {
+        let j2: i64 = 0;
+        while j2 < len(by_id) {
+            if ins_eq(by_id[j2].id, order[k]) { out.push(by_id[j2]); };
+            j2 = j2 + 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn ins_pull(host: &Vec<InHost>, url: Str) -> Vec<Str> {
+    host[0].log.push(ins_cat(ins_s("pull:"), url));
+    let i: i64 = 0;
+    while i < len(host[0].pulls) {
+        if ins_eq(host[0].pulls[i].url, url) {
+            return ins_strs_copy(&host[0].pulls[i].dirs);
+        };
+        i = i + 1;
+    }
+    return Vec::new();
+}
+
+fn ins_load_skills(host: &Vec<InHost>, anchors: &Vec<InAnchorTable>,
+                   sources: &Vec<InSource>) -> InSkillsResult {
+    let groups: Vec<Vec<InSkill>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        if sources[i].kind == 0 {
+            let loaded_dir: InSkillsResult =
+                ins_load_skill_directory(host, anchors, sources[i].value);
+            if loaded_dir.raised { return loaded_dir; };
+            groups.push(loaded_dir.skills);
+        } else if sources[i].kind == 1 {
+            let dirs: Vec<Str> = ins_pull(host, sources[i].value);
+            let combined: Vec<InSkill> = Vec::new();
+            let d: i64 = 0;
+            while d < len(dirs) {
+                let loaded: InSkillsResult =
+                    ins_load_skill_directory(host, anchors, dirs[d]);
+                if loaded.raised { return loaded; };
+                let j: i64 = 0;
+                while j < len(loaded.skills) {
+                    combined.push(loaded.skills[j]);
+                    j = j + 1;
+                }
+                d = d + 1;
+            }
+            groups.push(combined);
+        } else {
+            let one: Vec<InSkill> = Vec::new();
+            one.push(sources[i].skill);
+            groups.push(one);
+        };
+        i = i + 1;
+    }
+    return InSkillsResult {
+        raised: false,
+        skills: ins_merge_skills(&groups),
+    };
+}
+
+// Permission policy arena face (permission crate).
+struct InPolicy { nodes: Vec<PermPolicyNode>, root: i64 }
+
+fn ins_available(policy: &InPolicy, skills: &Vec<InSkill>) -> Vec<InSkill> {
+    let out: Vec<InSkill> = Vec::new();
+    let options: MpOptions = mp_default_options();
+    let i: i64 = 0;
+    while i < len(skills) {
+        let rule: PermRule = perm_evaluate(&policy.nodes, policy.root,
+                                           &options, ins_s("skill"),
+                                           skills[i].id);
+        if rule.effect != 1 { out.push(skills[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_guidance_removed_text() -> Str {
+    return ins_s("Skill guidance is no longer available. Do not use any previously listed skill.");
+}
+
+struct InSkillSummary {
+    id: Str,
+    name: Str,
+    description: Str,
+}
+
+fn ins_sort_summaries(items: &Vec<InSkillSummary>) -> Vec<InSkillSummary> {
+    let out: Vec<InSkillSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: InSkillSummary = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if ins_compare(out[b].id, cur.id) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn ins_guidance_entries(summaries: &Vec<InSkillSummary>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summaries) {
+        out.push(ins_s("  <skill>"));
+        out.push(ins_cat(ins_cat(ins_s("    <id>"), summaries[i].id),
+                         ins_s("</id>")));
+        out.push(ins_cat(ins_cat(ins_s("    <name>"), summaries[i].name),
+                         ins_s("</name>")));
+        out.push(ins_cat(
+            ins_cat(ins_s("    <description>"), summaries[i].description),
+            ins_s("</description>")));
+        out.push(ins_s("  </skill>"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_render_guidance_summaries(summaries: &Vec<InSkillSummary>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ins_s("Skills provide specialized instructions and workflows for specific tasks."));
+    lines.push(ins_s("Use the skill tool to load a skill when a task matches its description."));
+    lines.push(ins_s("The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again."));
+    if len(summaries) == 0 {
+        lines.push(ins_s("No skills are currently available."));
+    } else {
+        lines.push(ins_s("<available_skills>"));
+        let entries: Vec<Str> = ins_guidance_entries(summaries);
+        let i: i64 = 0;
+        while i < len(entries) { lines.push(entries[i]); i = i + 1; }
+        lines.push(ins_s("</available_skills>"));
+    };
+    return ins_join(&lines, ins_s("\n"));
+}
+
+fn ins_render_guidance(skills: &Vec<InSkill>) -> Str {
+    let summaries: Vec<InSkillSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skills) {
+        if skills[i].has_description && skills[i].autoinvoke != 0 {
+            summaries.push(InSkillSummary {
+                id: skills[i].id,
+                name: skills[i].name,
+                description: skills[i].description,
+            });
+        };
+        i = i + 1;
+    }
+    let sorted: Vec<InSkillSummary> = ins_sort_summaries(&summaries);
+    return ins_render_guidance_summaries(&sorted);
+}
+
+// ---------- skill tool ----------
+
+fn ins_tool_name() -> Str { return ins_s("skill"); }
+fn ins_tool_id() -> Str { return ins_s("opencode.tool.skill"); }
+fn ins_tool_codemode() -> bool { return false; }
+fn ins_tool_description() -> Str {
+    return ins_s("Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.\n\nThe skill ID must match an available skill or a skill explicitly referenced by the user.");
+}
+fn ins_tool_input_description() -> Str {
+    return ins_s("The ID of an available skill or a skill explicitly referenced by the user");
+}
+
+fn ins_skill_directory(skill: &InSkill) -> Str {
+    if ins_is_uri(skill.path) {
+        return ins_uri(false, ins_s(""), skill.id);
+    };
+    return ins_dirname(skill.path);
+}
+
+fn ins_to_model_output(skill: &InSkill, files: &Vec<Str>) -> Str {
+    let directory: Str = ins_skill_directory(skill);
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ins_cat(ins_cat(ins_s("<skill_content name=\""), skill.name),
+                       ins_s("\">")));
+    lines.push(ins_cat(ins_s("# Skill: "), skill.name));
+    lines.push(ins_s(""));
+    lines.push(ins_trim(ins_instructions_text(skill)));
+    lines.push(ins_s(""));
+    lines.push(ins_cat(ins_s("Base directory for this skill: "), directory));
+    lines.push(ins_s("Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory."));
+    lines.push(ins_s("Note: file list is sampled."));
+    lines.push(ins_s(""));
+    lines.push(ins_s("<skill_files>"));
+    let i: i64 = 0;
+    while i < len(files) {
+        lines.push(ins_cat(ins_cat(ins_s("<file>"), files[i]),
+                           ins_s("</file>")));
+        i = i + 1;
+    }
+    lines.push(ins_s("</skill_files>"));
+    lines.push(ins_s("</skill_content>"));
+    return ins_join(&lines, ins_s("\n"));
+}
+
+struct InPrepare { directory: Str, content: Str }
+
+fn ins_take_strs(items: &Vec<Str>, count: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) && i < count {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_prepare(host: &Vec<InHost>, skill: &InSkill) -> InPrepare {
+    let directory: Str = ins_skill_directory(skill);
+    let files: Vec<Str> = Vec::new();
+    if len(skill.files) > 0 {
+        let names: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(skill.files) {
+            names.push(skill.files[i].key);
+            i = i + 1;
+        }
+        let sorted: Vec<Str> = ins_sort_strs(&names);
+        let taken: Vec<Str> = ins_take_strs(&sorted, 10);
+        let j: i64 = 0;
+        while j < len(taken) {
+            files.push(ins_cat(ins_cat(directory, ins_s("/")), taken[j]));
+            j = j + 1;
+        }
+    } else if ins_eq_lit(ins_basename(skill.path), "SKILL.md")
+        && !ins_is_uri(skill.path) {
+        let scanned: Vec<Str> =
+            ins_scan_pattern(host, directory, ins_s("**/*"));
+        let ignored: Vec<Str> = ins_ignored_directories();
+        let filtered: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(scanned) {
+            let file: Str = scanned[k];
+            let relative: Str = ins_sub(file, ins_len(directory),
+                                        ins_len(file) - ins_len(directory));
+            let parts: Vec<Str> = ins_split_path(relative);
+            let has_ignored: bool = false;
+            let p: i64 = 0;
+            while p < len(parts) {
+                if ins_str_in(&ignored, parts[p]) { has_ignored = true; };
+                p = p + 1;
+            }
+            if !ins_eq_lit(ins_basename(file), "SKILL.md")
+                && !has_ignored {
+                filtered.push(file);
+            };
+            k = k + 1;
+        }
+        let sorted2: Vec<Str> = ins_sort_strs(&filtered);
+        files = ins_take_strs(&sorted2, 10);
+    };
+    return InPrepare {
+        directory: directory,
+        content: ins_to_model_output(skill, &files),
+    };
+}
+
+struct InToolOutput {
+    ok: bool,
+    error: Str,
+    directory: Str,
+    content: Str,
+    metadata_name: Str,
+    metadata_directory: Str,
+}
+
+fn ins_execute_tool(host: &Vec<InHost>, skills: &Vec<InSkill>,
+                    id: Str) -> InToolOutput {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(skills) && found < 0 {
+        if ins_eq(skills[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    let failure: InToolOutput = InToolOutput {
+        ok: false,
+        error: ins_cat(ins_s("Unable to load skill "), id),
+        directory: ins_s(""),
+        content: ins_s(""),
+        metadata_name: ins_s(""),
+        metadata_directory: ins_s(""),
+    };
+    if found < 0 { return failure; };
+    let skill: InSkill = skills[found];
+    host[0].log.push(ins_cat(
+        ins_cat(ins_cat(ins_s("authorize:"), ins_tool_name()),
+                ins_cat(ins_s(":"), skill.id)),
+        ins_cat(ins_s(":"), skill.id)));
+    let authorized: bool = true;
+    if host[0].authorize_pos < len(host[0].authorize_queue) {
+        authorized = host[0].authorize_queue[host[0].authorize_pos];
+        host[0].authorize_pos = host[0].authorize_pos + 1;
+    };
+    if !authorized { return failure; };
+    let prepared: InPrepare = ins_prepare(host, &skill);
+    return InToolOutput {
+        ok: true,
+        error: ins_s(""),
+        directory: prepared.directory,
+        content: prepared.content,
+        metadata_name: skill.name,
+        metadata_directory: prepared.directory,
+    };
+}
+
+// ---------- generic instruction sources ----------
+
+// kind: 0 Observed_value, 1 Observed_unavailable,
+// 2 Observed_removed.
+struct InObserved { kind: i64, value: JsonT }
+
+fn ins_observed_value(value: JsonT) -> InObserved {
+    return InObserved { kind: 0, value: value };
+}
+fn ins_observed_unavailable() -> InObserved {
+    return InObserved { kind: 1, value: JsonT::JNull };
+}
+fn ins_observed_removed() -> InObserved {
+    return InObserved { kind: 2, value: JsonT::JNull };
+}
+
+// Scripted generic-source tables, keyed by canonical JSON.
+// initial/removed entry: decode_ok=false is decode None;
+// has_text=false is a renderer returning None (removed
+// also needs has_render for the optional renderer).
+struct InRenderEntry {
+    key: Str,
+    decode_ok: bool,
+    has_render: bool,
+    has_text: bool,
+    text: Str,
+}
+
+// changed entry keyed by canonical(prev) + "\n" +
+// canonical(current).
+struct InChangedEntry {
+    key: Str,
+    current_decode_ok: bool,
+    previous_decode_ok: bool,
+    has_text: bool,
+    text: Str,
+}
+
+struct InReferenceSummary {
+    name: Str,
+    path: Str,
+    has_description: bool,
+    description: Str,
+}
+
+struct InMcpSummary {
+    server: Str,
+    instructions: Str,
+    codemode: i64,
+}
+
+// kind: 0 generic scripted, 1 skill guidance,
+// 2 reference guidance, 3 MCP guidance. The guidance
+// kinds carry their summaries and decode/render for real.
+struct InInstrSource {
+    key: Str,
+    kind: i64,
+    read: InObserved,
+    initial_entries: Vec<InRenderEntry>,
+    changed_entries: Vec<InChangedEntry>,
+    removed_entries: Vec<InRenderEntry>,
+    skill_summaries: Vec<InSkillSummary>,
+    reference_summaries: Vec<InReferenceSummary>,
+    mcp_summaries: Vec<InMcpSummary>,
+}
+
+fn ins_source_empty(key: Str, kind: i64) -> InInstrSource {
+    return InInstrSource {
+        key: key,
+        kind: kind,
+        read: ins_observed_removed(),
+        initial_entries: Vec::new(),
+        changed_entries: Vec::new(),
+        removed_entries: Vec::new(),
+        skill_summaries: Vec::new(),
+        reference_summaries: Vec::new(),
+        mcp_summaries: Vec::new(),
+    };
+}
+
+// Text option plus Empty_instruction_render raise.
+struct InTextResult {
+    has: bool,
+    text: Str,
+    raised_empty: bool,
+    empty_key: Str,
+    empty_kind: Str,
+}
+
+fn ins_text_none() -> InTextResult {
+    return InTextResult {
+        has: false,
+        text: ins_s(""),
+        raised_empty: false,
+        empty_key: ins_s(""),
+        empty_kind: ins_s(""),
+    };
+}
+fn ins_text_some(text: Str) -> InTextResult {
+    let out: InTextResult = ins_text_none();
+    out.has = true;
+    out.text = text;
+    return out;
+}
+
+fn ins_require_instruction_text(key: Str, kind: Str,
+                                text: Str) -> InTextResult {
+    if ins_len(text) == 0 {
+        let out: InTextResult = ins_text_none();
+        out.raised_empty = true;
+        out.empty_key = key;
+        out.empty_kind = kind;
+        return out;
+    };
+    return ins_text_some(text);
+}
+
+fn ins_canonical_json(value: &JsonT) -> Str {
+    let kind: i64 = match value {
+        JsonT::JArray(items) => { 1 },
+        JsonT::JObject(fields) => { 2 },
+        _ => { 0 }
+    };
+    if kind == 1 {
+        let items: Vec<JsonT> = match value {
+            JsonT::JArray(items) => { items },
+            _ => { Vec::new() }
+        };
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            parts.push(ins_canonical_json(&items[i]));
+            i = i + 1;
+        }
+        return ins_cat(ins_cat(ins_s("["), ins_join(&parts, ins_s(","))),
+                       ins_s("]"));
+    };
+    if kind == 2 {
+        let fields: Vec<JsonTField> = match value {
+            JsonT::JObject(fields) => { fields },
+            _ => { Vec::new() }
+        };
+        let sorted: Vec<JsonTField> = Vec::new();
+        let a: i64 = 0;
+        while a < len(fields) { sorted.push(fields[a]); a = a + 1; }
+        let x: i64 = 1;
+        while x < len(sorted) {
+            let cur: JsonTField = sorted[x];
+            let y: i64 = x - 1;
+            let shifting: bool = true;
+            while y >= 0 && shifting {
+                if ins_compare(sorted[y].key, cur.key) > 0 {
+                    sorted[y + 1] = sorted[y];
+                    y = y - 1;
+                } else {
+                    shifting = false;
+                };
+            }
+            sorted[y + 1] = cur;
+            x = x + 1;
+        }
+        let parts2: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(sorted) {
+            let key_json: JsonT = JsonT::JString(sorted[j].key);
+            parts2.push(ins_cat(
+                ins_cat(jsonm_to_string(&key_json), ins_s(":")),
+                ins_canonical_json(&sorted[j].value)));
+            j = j + 1;
+        }
+        return ins_cat(ins_cat(ins_s("{"), ins_join(&parts2, ins_s(","))),
+                       ins_s("}"));
+    };
+    return jsonm_to_string(value);
+}
+
+fn ins_instruction_hash(value: &JsonT) -> Str {
+    return sha256_hex(ins_canonical_json(value));
+}
+
+// Guidance summary JSON faces (defined here; the guidance
+// constructors below use them).
+fn ins_summary_to_json(summary: &InSkillSummary) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField {
+        key: ins_s("id"),
+        value: JsonT::JString(summary.id),
+    });
+    fields.push(JsonTField {
+        key: ins_s("name"),
+        value: JsonT::JString(summary.name),
+    });
+    fields.push(JsonTField {
+        key: ins_s("description"),
+        value: JsonT::JString(summary.description),
+    });
+    return JsonT::JObject(fields);
+}
+
+struct InSkillSummaryOpt { has: bool, summary: InSkillSummary }
+
+fn ins_json_string_field(value: &JsonT, key: Str) -> InStrOpt {
+    let found: Option<JsonT> = json_find(key, value);
+    let result: InStrOpt = ins_none();
+    match found {
+        Some(inner) => {
+            let text: Option<Str> = json_as_string(&inner);
+            match text {
+                Some(s) => { result = ins_some(s); },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    return result;
+}
+
+fn ins_summary_of_json(value: &JsonT) -> InSkillSummaryOpt {
+    let id: InStrOpt = ins_json_string_field(value, ins_s("id"));
+    let name: InStrOpt = ins_json_string_field(value, ins_s("name"));
+    let description: InStrOpt =
+        ins_json_string_field(value, ins_s("description"));
+    if id.has && name.has && description.has {
+        return InSkillSummaryOpt {
+            has: true,
+            summary: InSkillSummary {
+                id: id.value,
+                name: name.value,
+                description: description.value,
+            },
+        };
+    };
+    return InSkillSummaryOpt {
+        has: false,
+        summary: InSkillSummary {
+            id: ins_s(""),
+            name: ins_s(""),
+            description: ins_s(""),
+        },
+    };
+}
+
+fn ins_reference_summary_to_json(summary: &InReferenceSummary) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField {
+        key: ins_s("name"),
+        value: JsonT::JString(summary.name),
+    });
+    fields.push(JsonTField {
+        key: ins_s("path"),
+        value: JsonT::JString(summary.path),
+    });
+    if summary.has_description {
+        fields.push(JsonTField {
+            key: ins_s("description"),
+            value: JsonT::JString(summary.description),
+        });
+    };
+    return JsonT::JObject(fields);
+}
+
+struct InReferenceSummaryOpt { has: bool, summary: InReferenceSummary }
+
+fn ins_reference_summary_of_json(value: &JsonT) -> InReferenceSummaryOpt {
+    let name: InStrOpt = ins_json_string_field(value, ins_s("name"));
+    let path: InStrOpt = ins_json_string_field(value, ins_s("path"));
+    if name.has && path.has {
+        let description: InStrOpt =
+            ins_json_string_field(value, ins_s("description"));
+        return InReferenceSummaryOpt {
+            has: true,
+            summary: InReferenceSummary {
+                name: name.value,
+                path: path.value,
+                has_description: description.has,
+                description: description.value,
+            },
+        };
+    };
+    return InReferenceSummaryOpt {
+        has: false,
+        summary: InReferenceSummary {
+            name: ins_s(""),
+            path: ins_s(""),
+            has_description: false,
+            description: ins_s(""),
+        },
+    };
+}
+
+fn ins_mcp_summary_to_json(summary: &InMcpSummary) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField {
+        key: ins_s("server"),
+        value: JsonT::JString(summary.server),
+    });
+    fields.push(JsonTField {
+        key: ins_s("instructions"),
+        value: JsonT::JString(summary.instructions),
+    });
+    if summary.codemode == 0 {
+        fields.push(JsonTField {
+            key: ins_s("codemode"),
+            value: JsonT::JBool(false),
+        });
+    };
+    return JsonT::JObject(fields);
+}
+
+struct InMcpSummaryOpt { has: bool, summary: InMcpSummary }
+
+fn ins_mcp_summary_of_json(value: &JsonT) -> InMcpSummaryOpt {
+    let server: InStrOpt = ins_json_string_field(value, ins_s("server"));
+    let instructions: InStrOpt =
+        ins_json_string_field(value, ins_s("instructions"));
+    if server.has && instructions.has {
+        let codemode: i64 = 0 - 1;
+        let found: Option<JsonT> = json_find(ins_s("codemode"), value);
+        match found {
+            Some(inner) => {
+                match inner {
+                    JsonT::JBool(b) => {
+                        if !b { codemode = 0; };
+                    },
+                    _ => {}
+                };
+            },
+            None => {}
+        };
+        return InMcpSummaryOpt {
+            has: true,
+            summary: InMcpSummary {
+                server: server.value,
+                instructions: instructions.value,
+                codemode: codemode,
+            },
+        };
+    };
+    return InMcpSummaryOpt {
+        has: false,
+        summary: InMcpSummary {
+            server: ins_s(""),
+            instructions: ins_s(""),
+            codemode: 0 - 1,
+        },
+    };
+}
+
+// Decode a guidance value: has=false is decode None.
+struct InDecodedSummaries {
+    has: bool,
+    skills: Vec<InSkillSummary>,
+    references: Vec<InReferenceSummary>,
+    mcps: Vec<InMcpSummary>,
+}
+
+fn ins_decoded_none() -> InDecodedSummaries {
+    return InDecodedSummaries {
+        has: false,
+        skills: Vec::new(),
+        references: Vec::new(),
+        mcps: Vec::new(),
+    };
+}
+
+fn ins_decode_summaries(kind: i64, value: &JsonT) -> InDecodedSummaries {
+    let items: Vec<JsonT> = Vec::new();
+    let is_array: bool = false;
+    match value {
+        JsonT::JArray(arr) => {
+            items = arr;
+            is_array = true;
+        },
+        _ => {}
+    };
+    if !is_array { return ins_decoded_none(); };
+    let out: InDecodedSummaries = ins_decoded_none();
+    out.has = true;
+    let i: i64 = 0;
+    while i < len(items) {
+        if kind == 1 {
+            let decoded: InSkillSummaryOpt =
+                ins_summary_of_json(&items[i]);
+            if !decoded.has { return ins_decoded_none(); };
+            out.skills.push(decoded.summary);
+        } else if kind == 2 {
+            let decoded2: InReferenceSummaryOpt =
+                ins_reference_summary_of_json(&items[i]);
+            if !decoded2.has { return ins_decoded_none(); };
+            out.references.push(decoded2.summary);
+        } else {
+            let decoded3: InMcpSummaryOpt =
+                ins_mcp_summary_of_json(&items[i]);
+            if !decoded3.has { return ins_decoded_none(); };
+            out.mcps.push(decoded3.summary);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_render_entry_lookup(entries: &Vec<InRenderEntry>,
+                           key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(entries) {
+        if ins_eq(entries[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// source.initial
+fn ins_source_initial(source: &InInstrSource, value: &JsonT) -> InTextResult {
+    if source.kind == 0 {
+        let idx: i64 = ins_render_entry_lookup(
+            &source.initial_entries, ins_canonical_json(value));
+        if idx < 0 { return ins_text_none(); };
+        let entry: InRenderEntry = source.initial_entries[idx];
+        if !entry.decode_ok { return ins_text_none(); };
+        return ins_require_instruction_text(source.key, ins_s("initial"),
+                                            entry.text);
+    };
+    let decoded: InDecodedSummaries =
+        ins_decode_summaries(source.kind, value);
+    if !decoded.has { return ins_text_none(); };
+    let text: Str = ins_s("");
+    if source.kind == 1 {
+        text = ins_render_guidance_summaries(&decoded.skills);
+    } else if source.kind == 2 {
+        text = ins_render_reference_summaries(&decoded.references);
+    } else {
+        text = ins_render_mcp_summaries(&decoded.mcps);
+    };
+    return ins_require_instruction_text(source.key, ins_s("initial"), text);
+}
+
+// source.changed
+fn ins_source_changed(source: &InInstrSource, previous: &JsonT,
+                      current: &JsonT) -> InTextResult {
+    if source.kind == 0 {
+        let key: Str = ins_cat(
+            ins_cat(ins_canonical_json(previous), ins_s("\n")),
+            ins_canonical_json(current));
+        let idx: i64 = 0 - 1;
+        let i: i64 = 0;
+        while i < len(source.changed_entries) {
+            if ins_eq(source.changed_entries[i].key, key) { idx = i; };
+            i = i + 1;
+        }
+        if idx < 0 { return ins_text_none(); };
+        let entry: InChangedEntry = source.changed_entries[idx];
+        if !entry.current_decode_ok { return ins_text_none(); };
+        if !entry.previous_decode_ok {
+            return ins_source_initial(source, current);
+        };
+        if !entry.has_text { return ins_text_none(); };
+        return ins_require_instruction_text(source.key, ins_s("changed"),
+                                            entry.text);
+    };
+    let after: InDecodedSummaries =
+        ins_decode_summaries(source.kind, current);
+    if !after.has { return ins_text_none(); };
+    let before: InDecodedSummaries =
+        ins_decode_summaries(source.kind, previous);
+    if !before.has { return ins_source_initial(source, current); };
+    let text: Str = ins_s("");
+    if source.kind == 1 {
+        text = ins_render_guidance_update(&before.skills, &after.skills);
+    } else if source.kind == 2 {
+        text = ins_render_reference_update(&before.references,
+                                           &after.references);
+    } else {
+        text = ins_render_mcp_update(&before.mcps, &after.mcps);
+    };
+    return ins_require_instruction_text(source.key, ins_s("changed"), text);
+}
+
+// source.removed
+fn ins_source_removed(source: &InInstrSource,
+                      previous: &JsonT) -> InTextResult {
+    if source.kind == 0 {
+        let idx: i64 = ins_render_entry_lookup(
+            &source.removed_entries, ins_canonical_json(previous));
+        if idx < 0 { return ins_text_none(); };
+        let entry: InRenderEntry = source.removed_entries[idx];
+        if !entry.decode_ok || !entry.has_render || !entry.has_text {
+            return ins_text_none();
+        };
+        return ins_require_instruction_text(source.key, ins_s("removed"),
+                                            entry.text);
+    };
+    let decoded: InDecodedSummaries =
+        ins_decode_summaries(source.kind, previous);
+    if !decoded.has { return ins_text_none(); };
+    let text: Str = ins_s("");
+    if source.kind == 1 {
+        text = ins_guidance_removed_text();
+    } else if source.kind == 2 {
+        text = ins_s("Project reference guidance is no longer available. Do not use previously listed references.");
+    } else {
+        text = ins_s("MCP server instructions are no longer available.");
+    };
+    return ins_require_instruction_text(source.key, ins_s("removed"), text);
+}
+
+// source.read
+fn ins_source_read_skills(source: &InInstrSource) -> InObserved {
+    if len(source.skill_summaries) == 0 {
+        return ins_observed_removed();
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(source.skill_summaries) {
+        items.push(ins_summary_to_json(&source.skill_summaries[i]));
+        i = i + 1;
+    }
+    return ins_observed_value(JsonT::JArray(items));
+}
+
+fn ins_source_read_references(source: &InInstrSource) -> InObserved {
+    if len(source.reference_summaries) == 0 {
+        return ins_observed_removed();
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(source.reference_summaries) {
+        items.push(ins_reference_summary_to_json(
+            &source.reference_summaries[i]));
+        i = i + 1;
+    }
+    return ins_observed_value(JsonT::JArray(items));
+}
+
+fn ins_source_read_mcps(source: &InInstrSource) -> InObserved {
+    if len(source.mcp_summaries) == 0 {
+        return ins_observed_removed();
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(source.mcp_summaries) {
+        items.push(ins_mcp_summary_to_json(&source.mcp_summaries[i]));
+        i = i + 1;
+    }
+    return ins_observed_value(JsonT::JArray(items));
+}
+
+fn ins_source_read(source: &InInstrSource) -> InObserved {
+    if source.kind == 0 { return source.read; };
+    if source.kind == 1 { return ins_source_read_skills(source); };
+    if source.kind == 2 { return ins_source_read_references(source); };
+    return ins_source_read_mcps(source);
+}
+
+struct InCombineResult {
+    raised_duplicate: bool,
+    duplicate_key: Str,
+    sources: Vec<InInstrSource>,
+}
+
+fn ins_sources_push(out: &Vec<InInstrSource>, source: InInstrSource) {
+    out.push(source);
+}
+
+fn ins_source_groups_push(out: &Vec<Vec<InInstrSource>>,
+                          group: Vec<InInstrSource>) {
+    out.push(group);
+}
+
+fn ins_flatten_sources(groups: &Vec<Vec<InInstrSource>>)
+    -> Vec<InInstrSource> {
+    let sources: Vec<InInstrSource> = Vec::new();
+    let g: i64 = 0;
+    while g < len(groups) {
+        let i: i64 = 0;
+        while i < len(groups[g]) {
+            ins_sources_push(&sources, groups[g][i]);
+            i = i + 1;
+        }
+        g = g + 1;
+    }
+    return sources;
+}
+
+fn ins_duplicate_source_key(sources: &Vec<InInstrSource>) -> InStrOpt {
+    let seen: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(sources) {
+        if ins_str_in(&seen, sources[j].key) {
+            return ins_some(sources[j].key);
+        };
+        seen.push(sources[j].key);
+        j = j + 1;
+    }
+    return ins_none();
+}
+
+fn ins_combine_sources(groups: &Vec<Vec<InInstrSource>>) -> InCombineResult {
+    let sources: Vec<InInstrSource> = ins_flatten_sources(groups);
+    let duplicate: InStrOpt = ins_duplicate_source_key(&sources);
+    if duplicate.has {
+        return InCombineResult {
+            raised_duplicate: true,
+            duplicate_key: duplicate.value,
+            sources: Vec::new(),
+        };
+    };
+    return InCombineResult {
+        raised_duplicate: false,
+        duplicate_key: ins_s(""),
+        sources: sources,
+    };
+}
+
+struct InKeyedObserved { key: Str, observed: InObserved }
+
+fn ins_keyed_observed_push(out: &Vec<InKeyedObserved>,
+                           entry: InKeyedObserved) {
+    out.push(entry);
+}
+
+fn ins_read_sources(sources: &Vec<InInstrSource>) -> Vec<InKeyedObserved> {
+    let out: Vec<InKeyedObserved> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        out.push(InKeyedObserved {
+            key: sources[i].key,
+            observed: ins_source_read(&sources[i]),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// delta entry kind: 0 Hash, 1 Removed.
+struct InDeltaEntry { key: Str, kind: i64, hash: Str }
+struct InBlob { hash: Str, value: JsonT }
+
+struct InAdmission {
+    raised_blocked: bool,
+    blocked: Vec<Str>,
+    delta: Vec<InDeltaEntry>,
+    blobs: Vec<InBlob>,
+}
+
+// diff_sources: has_previous=false is initialization (None).
+fn ins_blocked_keys(observed: &Vec<InKeyedObserved>) -> Vec<Str> {
+    let blocked: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(observed) {
+        if observed[i].observed.kind == 1 {
+            blocked.push(observed[i].key);
+        };
+        i = i + 1;
+    }
+    return blocked;
+}
+
+struct InAdmissionState {
+    delta: Vec<InDeltaEntry>,
+    blobs: Vec<InBlob>,
+}
+
+fn ins_diff_entry(state: &Vec<InAdmissionState>, entry: InKeyedObserved,
+                  has_previous: bool, previous: &Vec<InPair>) {
+    if entry.observed.kind == 2 {
+        if has_previous && ins_pair_lookup(previous, entry.key).has {
+            state[0].delta.push(InDeltaEntry {
+                key: entry.key,
+                kind: 1,
+                hash: ins_s(""),
+            });
+        };
+        return;
+    };
+    if entry.observed.kind != 0 { return; };
+    let hash: Str = ins_instruction_hash(&entry.observed.value);
+    let unchanged: bool = false;
+    if has_previous {
+        let stored: InStrOpt = ins_pair_lookup(previous, entry.key);
+        unchanged = stored.has && ins_eq(stored.value, hash);
+    };
+    if !unchanged {
+        state[0].delta.push(InDeltaEntry {
+            key: entry.key,
+            kind: 0,
+            hash: hash,
+        });
+        state[0].blobs.push(InBlob {
+            hash: hash,
+            value: entry.observed.value,
+        });
+    };
+}
+
+fn ins_admission_state_new() -> Vec<InAdmissionState> {
+    let state: Vec<InAdmissionState> = Vec::new();
+    state.push(InAdmissionState { delta: Vec::new(), blobs: Vec::new() });
+    return state;
+}
+
+fn ins_diff_all(state: &Vec<InAdmissionState>,
+                observed: &Vec<InKeyedObserved>, has_previous: bool,
+                previous: &Vec<InPair>) {
+    let j: i64 = 0;
+    while j < len(observed) {
+        ins_diff_entry(state, observed[j], has_previous, previous);
+        j = j + 1;
+    }
+}
+
+fn ins_admission(raised: bool, blocked: Vec<Str>,
+                 delta: Vec<InDeltaEntry>,
+                 blobs: Vec<InBlob>) -> InAdmission {
+    return InAdmission {
+        raised_blocked: raised,
+        blocked: blocked,
+        delta: delta,
+        blobs: blobs,
+    };
+}
+
+fn ins_admission_from_state(state: &Vec<InAdmissionState>) -> InAdmission {
+    return ins_admission(false, Vec::new(), state[0].delta,
+                         state[0].blobs);
+}
+
+fn ins_diff_sources(observed: &Vec<InKeyedObserved>, has_previous: bool,
+                    previous: &Vec<InPair>) -> InAdmission {
+    if !has_previous {
+        let blocked: Vec<Str> = ins_blocked_keys(observed);
+        if len(blocked) > 0 {
+            return ins_admission(true, blocked, Vec::new(), Vec::new());
+        };
+    };
+    let state: Vec<InAdmissionState> = ins_admission_state_new();
+    ins_diff_all(&state, observed, has_previous, previous);
+    return ins_admission_from_state(&state);
+}
+
+fn ins_apply_hash_delta(values: &Vec<InPair>,
+                        delta: &Vec<InDeltaEntry>) -> Vec<InPair> {
+    let acc: Vec<InPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) { acc.push(values[i]); i = i + 1; }
+    let d: i64 = 0;
+    while d < len(delta) {
+        let kept: Vec<InPair> = Vec::new();
+        let j: i64 = 0;
+        while j < len(acc) {
+            if !ins_eq(acc[j].key, delta[d].key) {
+                kept.push(acc[j]);
+            };
+            j = j + 1;
+        }
+        acc = kept;
+        if delta[d].kind == 0 {
+            let next: Vec<InPair> = Vec::new();
+            next.push(InPair { key: delta[d].key, value: delta[d].hash });
+            let k: i64 = 0;
+            while k < len(acc) { next.push(acc[k]); k = k + 1; }
+            acc = next;
+        };
+        d = d + 1;
+    }
+    return acc;
+}
+
+struct InKeyedJson { key: Str, value: JsonT }
+struct InRendered { key: Str, text: Str }
+
+struct InRenderInitialResult {
+    raised_empty: bool,
+    empty_key: Str,
+    empty_kind: Str,
+    rendered: Vec<InRendered>,
+}
+
+fn ins_keyed_json_push(out: &Vec<InKeyedJson>, entry: InKeyedJson) {
+    out.push(entry);
+}
+
+fn ins_keyed_delta_push(out: &Vec<InKeyedDelta>, entry: InKeyedDelta) {
+    out.push(entry);
+}
+
+fn ins_render_initial_sources(sources: &Vec<InInstrSource>,
+                              values: &Vec<InKeyedJson>)
+    -> InRenderInitialResult {
+    let rendered: Vec<InRendered> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        let found: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(values) {
+            if ins_eq(values[j].key, sources[i].key) && found < 0 {
+                found = j;
+            };
+            j = j + 1;
+        }
+        if found >= 0 {
+            let text: InTextResult =
+                ins_source_initial(&sources[i], &values[found].value);
+            if text.raised_empty {
+                return InRenderInitialResult {
+                    raised_empty: true,
+                    empty_key: text.empty_key,
+                    empty_kind: text.empty_kind,
+                    rendered: rendered,
+                };
+            };
+            if text.has {
+                rendered.push(InRendered {
+                    key: sources[i].key,
+                    text: text.text,
+                });
+            };
+        };
+        i = i + 1;
+    }
+    return InRenderInitialResult {
+        raised_empty: false,
+        empty_key: ins_s(""),
+        empty_kind: ins_s(""),
+        rendered: rendered,
+    };
+}
+
+fn ins_join_rendered(rendered: &Vec<InRendered>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rendered) { parts.push(rendered[i].text); i = i + 1; }
+    return ins_join(&parts, ins_s("\n\n"));
+}
+
+// delta entry: has_value=false is a removal (None).
+struct InKeyedDelta {
+    key: Str,
+    has_value: bool,
+    value: JsonT,
+}
+
+struct InRenderUpdateResult {
+    raised_empty: bool,
+    empty_key: Str,
+    empty_kind: Str,
+    text: Str,
+}
+
+fn ins_render_update_sources(sources: &Vec<InInstrSource>,
+                             previous: &Vec<InKeyedJson>,
+                             delta: &Vec<InKeyedDelta>)
+    -> InRenderUpdateResult {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sources) {
+        let delta_index: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(delta) {
+            if ins_eq(delta[j].key, sources[i].key) && delta_index < 0 {
+                delta_index = j;
+            };
+            j = j + 1;
+        }
+        if delta_index >= 0 {
+            let previous_index: i64 = 0 - 1;
+            let k: i64 = 0;
+            while k < len(previous) {
+                if ins_eq(previous[k].key, sources[i].key)
+                    && previous_index < 0 {
+                    previous_index = k;
+                };
+                k = k + 1;
+            }
+            let text: InTextResult = ins_text_none();
+            if !delta[delta_index].has_value {
+                if previous_index >= 0 {
+                    text = ins_source_removed(
+                        &sources[i], &previous[previous_index].value);
+                };
+            } else if previous_index >= 0 {
+                text = ins_source_changed(
+                    &sources[i], &previous[previous_index].value,
+                    &delta[delta_index].value);
+            } else {
+                text = ins_source_initial(&sources[i],
+                                          &delta[delta_index].value);
+            };
+            if text.raised_empty {
+                return InRenderUpdateResult {
+                    raised_empty: true,
+                    empty_key: text.empty_key,
+                    empty_kind: text.empty_kind,
+                    text: ins_s(""),
+                };
+            };
+            if text.has { parts.push(text.text); };
+        };
+        i = i + 1;
+    }
+    return InRenderUpdateResult {
+        raised_empty: false,
+        empty_key: ins_s(""),
+        empty_kind: ins_s(""),
+        text: ins_join(&parts, ins_s("\n\n")),
+    };
+}
+
+// ---------- keyed diff / list update core ----------
+
+struct InKeyedDiff {
+    added: Vec<i64>,
+    removed: Vec<i64>,
+    changed_previous: Vec<i64>,
+    changed_current: Vec<i64>,
+}
+
+// Index form of diff_by_key: changed_flags[i] is
+// changed(previous[match], current[i]).
+fn ins_diff_by_key_indices(previous_keys: &Vec<Str>,
+                           current_keys: &Vec<Str>,
+                           changed_flags: &Vec<bool>) -> InKeyedDiff {
+    let added: Vec<i64> = Vec::new();
+    let removed: Vec<i64> = Vec::new();
+    let changed_previous: Vec<i64> = Vec::new();
+    let changed_current: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(current_keys) {
+        let match_index: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(previous_keys) && match_index < 0 {
+            if ins_eq(previous_keys[j], current_keys[i]) {
+                match_index = j;
+            };
+            j = j + 1;
+        }
+        if match_index < 0 {
+            added.push(i);
+        } else if changed_flags[i] {
+            changed_previous.push(match_index);
+            changed_current.push(i);
+        };
+        i = i + 1;
+    }
+    let k: i64 = 0;
+    while k < len(previous_keys) {
+        if !ins_str_in(current_keys, previous_keys[k]) {
+            removed.push(k);
+        };
+        k = k + 1;
+    }
+    return InKeyedDiff {
+        added: added,
+        removed: removed,
+        changed_previous: changed_previous,
+        changed_current: changed_current,
+    };
+}
+
+// Concrete list_update over pre-rendered entry lines.
+fn ins_list_update(previous_keys: &Vec<Str>, current_keys: &Vec<Str>,
+                   changed_flags: &Vec<bool>,
+                   added_lines: &Vec<Str>, changed_lines: &Vec<Str>,
+                   rendered_current: Str, replaced: Str,
+                   added_text: Str, changed_text: Str,
+                   removed_prefix: Str, removed_suffix: Str) -> Str {
+    let diff: InKeyedDiff = ins_diff_by_key_indices(
+        previous_keys, current_keys, changed_flags);
+    if len(diff.added) == 0 && len(diff.changed_current) == 0
+        && len(diff.removed) == 0 {
+        return ins_cat(ins_cat(replaced, ins_s("\n")), rendered_current);
+    };
+    let lines: Vec<Str> = Vec::new();
+    if len(diff.added) > 0 {
+        lines.push(added_text);
+        let i: i64 = 0;
+        while i < len(added_lines) {
+            lines.push(added_lines[i]);
+            i = i + 1;
+        }
+    };
+    if len(diff.changed_current) > 0 {
+        lines.push(changed_text);
+        let j: i64 = 0;
+        while j < len(changed_lines) {
+            lines.push(changed_lines[j]);
+            j = j + 1;
+        }
+    };
+    if len(diff.removed) > 0 {
+        let keys: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(diff.removed) {
+            keys.push(previous_keys[diff.removed[k]]);
+            k = k + 1;
+        }
+        lines.push(ins_cat(
+            ins_cat(removed_prefix, ins_join(&keys, ins_s(", "))),
+            removed_suffix));
+    };
+    return ins_join(&lines, ins_s("\n"));
+}
+
+// ---------- skill guidance source ----------
+
+fn ins_guidance_summaries(policy: &InPolicy,
+                          skills: &Vec<InSkill>) -> Vec<InSkillSummary> {
+    let available: Vec<InSkill> = ins_available(policy, skills);
+    let summaries: Vec<InSkillSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(available) {
+        if available[i].has_description && available[i].autoinvoke != 0 {
+            summaries.push(InSkillSummary {
+                id: available[i].id,
+                name: available[i].name,
+                description: available[i].description,
+            });
+        };
+        i = i + 1;
+    }
+    return ins_sort_summaries(&summaries);
+}
+
+fn ins_render_guidance_update(previous: &Vec<InSkillSummary>,
+                              current: &Vec<InSkillSummary>) -> Str {
+    let previous_keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(previous) {
+        previous_keys.push(previous[i].id);
+        i = i + 1;
+    }
+    let current_keys: Vec<Str> = Vec::new();
+    let changed_flags: Vec<bool> = Vec::new();
+    let j: i64 = 0;
+    while j < len(current) {
+        current_keys.push(current[j].id);
+        let changed: bool = false;
+        let k: i64 = 0;
+        while k < len(previous) {
+            if ins_eq(previous[k].id, current[j].id)
+                && (!ins_eq(previous[k].name, current[j].name)
+                    || !ins_eq(previous[k].description,
+                               current[j].description)) {
+                changed = true;
+            };
+            k = k + 1;
+        }
+        changed_flags.push(changed);
+        j = j + 1;
+    }
+    let diff: InKeyedDiff = ins_diff_by_key_indices(
+        &previous_keys, &current_keys, &changed_flags);
+    let added_summaries: Vec<InSkillSummary> = Vec::new();
+    let a: i64 = 0;
+    while a < len(diff.added) {
+        added_summaries.push(current[diff.added[a]]);
+        a = a + 1;
+    }
+    let changed_summaries: Vec<InSkillSummary> = Vec::new();
+    let c: i64 = 0;
+    while c < len(diff.changed_current) {
+        changed_summaries.push(current[diff.changed_current[c]]);
+        c = c + 1;
+    }
+    let added_lines: Vec<Str> = ins_guidance_entries(&added_summaries);
+    let changed_lines: Vec<Str> = ins_guidance_entries(&changed_summaries);
+    return ins_list_update(
+        &previous_keys, &current_keys, &changed_flags,
+        &added_lines, &changed_lines,
+        ins_render_guidance_summaries(current),
+        ins_s("The available skills have changed. This list supersedes the previous available skills list."),
+        ins_s("New skills are available in addition to those previously listed:"),
+        ins_s("The following skills have changed. Each entry replaces the previously listed skill with the same ID:"),
+        ins_s("The following skill IDs are no longer available and must not be used: "),
+        ins_s("."));
+}
+
+fn ins_guidance_source(policy: &InPolicy,
+                       skills: &Vec<InSkill>) -> InInstrSource {
+    let source: InInstrSource =
+        ins_source_empty(ins_s("core/skill-guidance"), 1);
+    source.skill_summaries = ins_guidance_summaries(policy, skills);
+    return source;
+}
+
+// ---------- reference guidance source ----------
+
+// Reference.info face.
+struct InReferenceInfo {
+    name: Str,
+    path: Str,
+    has_description: bool,
+    description: Str,
+}
+
+fn ins_sort_reference_summaries(items: &Vec<InReferenceSummary>)
+    -> Vec<InReferenceSummary> {
+    let out: Vec<InReferenceSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: InReferenceSummary = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if ins_compare(out[b].name, cur.name) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn ins_reference_summaries(references: &Vec<InReferenceInfo>)
+    -> Vec<InReferenceSummary> {
+    let summaries: Vec<InReferenceSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(references) {
+        if references[i].has_description {
+            summaries.push(InReferenceSummary {
+                name: references[i].name,
+                path: references[i].path,
+                has_description: true,
+                description: references[i].description,
+            });
+        };
+        i = i + 1;
+    }
+    return ins_sort_reference_summaries(&summaries);
+}
+
+fn ins_reference_entries(summaries: &Vec<InReferenceSummary>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summaries) {
+        out.push(ins_s("  <reference>"));
+        out.push(ins_cat(ins_cat(ins_s("    <name>"), summaries[i].name),
+                         ins_s("</name>")));
+        out.push(ins_cat(ins_cat(ins_s("    <path>"), summaries[i].path),
+                         ins_s("</path>")));
+        if summaries[i].has_description {
+            out.push(ins_cat(
+                ins_cat(ins_s("    <description>"),
+                        summaries[i].description),
+                ins_s("</description>")));
+        };
+        out.push(ins_s("  </reference>"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_render_reference_summaries(summaries: &Vec<InReferenceSummary>)
+    -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ins_s("Project references provide additional directories that can be accessed when relevant."));
+    lines.push(ins_s("<available_references>"));
+    let entries: Vec<Str> = ins_reference_entries(summaries);
+    let i: i64 = 0;
+    while i < len(entries) { lines.push(entries[i]); i = i + 1; }
+    lines.push(ins_s("</available_references>"));
+    return ins_join(&lines, ins_s("\n"));
+}
+
+fn ins_render_reference_update(previous: &Vec<InReferenceSummary>,
+                               current: &Vec<InReferenceSummary>) -> Str {
+    let previous_keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(previous) {
+        previous_keys.push(previous[i].name);
+        i = i + 1;
+    }
+    let current_keys: Vec<Str> = Vec::new();
+    let changed_flags: Vec<bool> = Vec::new();
+    let j: i64 = 0;
+    while j < len(current) {
+        current_keys.push(current[j].name);
+        let changed: bool = false;
+        let k: i64 = 0;
+        while k < len(previous) {
+            if ins_eq(previous[k].name, current[j].name)
+                && (!ins_eq(previous[k].path, current[j].path)
+                    || previous[k].has_description
+                        != current[j].has_description
+                    || (previous[k].has_description
+                        && !ins_eq(previous[k].description,
+                                   current[j].description))) {
+                changed = true;
+            };
+            k = k + 1;
+        }
+        changed_flags.push(changed);
+        j = j + 1;
+    }
+    let diff: InKeyedDiff = ins_diff_by_key_indices(
+        &previous_keys, &current_keys, &changed_flags);
+    let added_summaries: Vec<InReferenceSummary> = Vec::new();
+    let a: i64 = 0;
+    while a < len(diff.added) {
+        added_summaries.push(current[diff.added[a]]);
+        a = a + 1;
+    }
+    let changed_summaries: Vec<InReferenceSummary> = Vec::new();
+    let c: i64 = 0;
+    while c < len(diff.changed_current) {
+        changed_summaries.push(current[diff.changed_current[c]]);
+        c = c + 1;
+    }
+    let added_lines: Vec<Str> = ins_reference_entries(&added_summaries);
+    let changed_lines: Vec<Str> = ins_reference_entries(&changed_summaries);
+    return ins_list_update(
+        &previous_keys, &current_keys, &changed_flags,
+        &added_lines, &changed_lines,
+        ins_render_reference_summaries(current),
+        ins_s("The available project references have changed. This list supersedes the previous reference list."),
+        ins_s("New project references are available in addition to those previously listed:"),
+        ins_s("The following project references have changed. Each entry replaces the previously listed reference with the same name:"),
+        ins_s("The following project references are no longer available and must not be used: "),
+        ins_s("."));
+}
+
+fn ins_reference_guidance_source(references: &Vec<InReferenceInfo>)
+    -> InInstrSource {
+    let source: InInstrSource =
+        ins_source_empty(ins_s("core/reference-guidance"), 2);
+    source.reference_summaries = ins_reference_summaries(references);
+    return source;
+}
+
+// ---------- MCP guidance source ----------
+
+fn ins_mcp_namespace(server: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ins_len(server) {
+        let c: i64 = ins_byte(server, i);
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95 || c == 45 {
+            out.push(c as u8);
+        } else {
+            out.push(95);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ins_mcp_entries(summaries: &Vec<InMcpSummary>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summaries) {
+        out.push(ins_cat(
+            ins_cat(ins_s("  <server name=\""), summaries[i].server),
+            ins_s("\">")));
+        if summaries[i].codemode != 0 {
+            let namespace_json: JsonT = JsonT::JString(
+                ins_mcp_namespace(summaries[i].server));
+            out.push(ins_cat(
+                ins_s("    Use tools from this server through `execute` under `tools["),
+                ins_cat(jsonm_to_string(&namespace_json),
+                        ins_s("]`."))));
+        };
+        let lines: Vec<Str> = ins_split_char(summaries[i].instructions, 10);
+        let j: i64 = 0;
+        while j < len(lines) {
+            out.push(ins_cat(ins_s("    "), lines[j]));
+            j = j + 1;
+        }
+        out.push(ins_s("  </server>"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ins_render_mcp_summaries(summaries: &Vec<InMcpSummary>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ins_s("<mcp_instructions>"));
+    let entries: Vec<Str> = ins_mcp_entries(summaries);
+    let i: i64 = 0;
+    while i < len(entries) { lines.push(entries[i]); i = i + 1; }
+    lines.push(ins_s("</mcp_instructions>"));
+    return ins_join(&lines, ins_s("\n"));
+}
+
+fn ins_sort_mcp_summaries(items: &Vec<InMcpSummary>) -> Vec<InMcpSummary> {
+    let out: Vec<InMcpSummary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: InMcpSummary = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if ins_compare(out[b].server, cur.server) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn ins_render_mcp_update(previous: &Vec<InMcpSummary>,
+                         current: &Vec<InMcpSummary>) -> Str {
+    let previous_keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(previous) {
+        previous_keys.push(previous[i].server);
+        i = i + 1;
+    }
+    let current_keys: Vec<Str> = Vec::new();
+    let changed_flags: Vec<bool> = Vec::new();
+    let j: i64 = 0;
+    while j < len(current) {
+        current_keys.push(current[j].server);
+        let changed: bool = false;
+        let k: i64 = 0;
+        while k < len(previous) {
+            if ins_eq(previous[k].server, current[j].server)
+                && (!ins_eq(previous[k].instructions,
+                            current[j].instructions)
+                    || previous[k].codemode != current[j].codemode) {
+                changed = true;
+            };
+            k = k + 1;
+        }
+        changed_flags.push(changed);
+        j = j + 1;
+    }
+    let diff: InKeyedDiff = ins_diff_by_key_indices(
+        &previous_keys, &current_keys, &changed_flags);
+    let added_summaries: Vec<InMcpSummary> = Vec::new();
+    let a: i64 = 0;
+    while a < len(diff.added) {
+        added_summaries.push(current[diff.added[a]]);
+        a = a + 1;
+    }
+    let changed_summaries: Vec<InMcpSummary> = Vec::new();
+    let c: i64 = 0;
+    while c < len(diff.changed_current) {
+        changed_summaries.push(current[diff.changed_current[c]]);
+        c = c + 1;
+    }
+    let added_lines: Vec<Str> = ins_mcp_entries(&added_summaries);
+    let changed_lines: Vec<Str> = ins_mcp_entries(&changed_summaries);
+    return ins_list_update(
+        &previous_keys, &current_keys, &changed_flags,
+        &added_lines, &changed_lines,
+        ins_render_mcp_summaries(current),
+        ins_s("The available MCP server instructions have changed. This list supersedes the previous one."),
+        ins_s("New MCP server instructions are available in addition to those previously listed:"),
+        ins_s("The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:"),
+        ins_s("Instructions for the following MCP servers are no longer available: "),
+        ins_s("."));
+}
+
+fn ins_mcp_guidance_source(summaries: &Vec<InMcpSummary>) -> InInstrSource {
+    let source: InInstrSource =
+        ins_source_empty(ins_s("core/mcp-guidance"), 3);
+    source.mcp_summaries = ins_sort_mcp_summaries(summaries);
+    return source;
+}

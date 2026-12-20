@@ -1,0 +1,2226 @@
+// Differential harness for instructions: mirrors
+// oracle_instructions.ml case for case. The host table
+// models the same fixed filesystem tree the oracle builds
+// under /tmp/ae4-instructions-oracle.
+@import "../src/instructions.sla";
+
+fn h_s(s: string) -> Str { return ins_s(s); }
+fn h_root() -> Str { return h_s("/tmp/ae4-instructions-oracle"); }
+fn h_r(path: string) -> Str { return ins_cat(h_root(), h_s(path)); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < ins_len(s) {
+        let c: i64 = ins_byte(s, i);
+        if c == 92 { out = ins_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = ins_cat(out, h_s("\\n")); }
+        else if c == 13 { out = ins_cat(out, h_s("\\r")); }
+        else if c == 9 { out = ins_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = ins_cat(out, ins_cat(ins_cat(h_s("\\x"),
+                ins_sub(hex, c / 16, 1)), ins_sub(hex, c % 16, 1)));
+        }
+        else { out = ins_cat(out, ins_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(ins_cat(ins_cat(h_s(label), h_s("=")), h_esc(value)));
+}
+fn h_raw(label: string, value: Str) {
+    str_println(ins_cat(ins_cat(h_s(label), h_s("=")), value));
+}
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+fn h_opt(opt: InStrOpt) -> Str {
+    if opt.has { return h_esc(opt.value); };
+    return h_s("-");
+}
+fn h_strs(items: &Vec<Str>) -> Str {
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { escaped.push(h_esc(items[i])); i = i + 1; }
+    return ins_join(&escaped, h_s(","));
+}
+fn h_files(files: &Vec<InFile>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        parts.push(ins_cat(ins_cat(h_esc(files[i].path), h_s(":")),
+                           h_esc(files[i].content)));
+        i = i + 1;
+    }
+    return ins_join(&parts, h_s(";"));
+}
+fn h_outcome(outcome: InReadOutcome) -> Str {
+    if outcome.kind == 0 {
+        return ins_cat(ins_cat(h_s("found:"), h_esc(outcome.file.path)),
+                       ins_cat(h_s(":"), h_esc(outcome.file.content)));
+    };
+    if outcome.kind == 1 { return h_s("missing"); };
+    return h_s("unavailable");
+}
+fn h_discovered(d: InDiscovered) -> Str {
+    return ins_cat(ins_cat(h_files(&d.files), h_s("|unavailable=")),
+                   h_bool(d.unavailable));
+}
+fn h_skill(skill: &InSkill) -> Str {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_esc(skill.id));
+    fields.push(h_esc(skill.name));
+    if skill.has_description {
+        fields.push(h_esc(skill.description));
+    } else {
+        fields.push(h_s("-"));
+    };
+    if skill.autoinvoke < 0 {
+        fields.push(h_s("-"));
+    } else {
+        fields.push(h_bool(skill.autoinvoke == 1));
+    };
+    fields.push(h_esc(skill.path));
+    fields.push(h_esc(skill.content));
+    let pairs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skill.files) {
+        pairs.push(ins_cat(ins_cat(h_esc(skill.files[i].key), h_s("=")),
+                           h_esc(skill.files[i].value)));
+        i = i + 1;
+    }
+    fields.push(ins_join(&pairs, h_s(",")));
+    if skill.has_origin {
+        fields.push(h_esc(skill.origin_server));
+    } else {
+        fields.push(h_s("-"));
+    };
+    return ins_join(&fields, h_s("|"));
+}
+fn h_skills(skills: &Vec<InSkill>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(skills) {
+        parts.push(h_skill(&skills[i]));
+        i = i + 1;
+    }
+    return ins_join(&parts, h_s(";"));
+}
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = ins_cat(out, ins_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+fn h_yaml(value: &InYaml) -> Str {
+    let kind: Str = h_s("invalid");
+    if value.kind == 0 { kind = h_s("str"); }
+    else if value.kind == 1 { kind = h_s("bool"); }
+    else if value.kind == 2 {
+        let exp: u64 = (value.bits >> 52) & 2047;
+        let mant: u64 = value.bits & 4503599627370495;
+        if exp == 2047 && mant != 0 {
+            kind = h_s("number:nan");
+        } else {
+            kind = ins_cat(h_s("number:"), h_hex64(value.bits));
+        };
+    }
+    else if value.kind == 3 { kind = h_s("null"); }
+    else if value.kind == 4 { kind = h_s("list"); }
+    else if value.kind == 5 { kind = h_s("map"); }
+    else if value.kind == 6 { kind = h_s("other"); }
+    else if value.kind == 8 { kind = h_s("raised:float_of_string"); };
+    if value.kind == 8 { return kind; };
+    let json: JsonT = ins_yaml_to_json(value);
+    return ins_cat(ins_cat(kind, h_s(":")),
+                   h_esc(jsonm_to_string(&json)));
+}
+fn h_str_list(items: Vec<Str>) -> Vec<Str> { return items; }
+fn h_mk_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    return out;
+}
+fn h_mk_strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = h_mk_strs1(a);
+    out.push(h_s(b));
+    return out;
+}
+fn h_empty_strs() -> Vec<Str> { return Vec::new(); }
+fn h_long_name() -> Str { return ins_repeat_byte(97, 300); }
+
+// ---------- host fixture ----------
+
+fn h_node(host: &Vec<InHost>, path: Str, kind: i64, content: Str) {
+    host[0].nodes.push(InFsNode {
+        path: path,
+        kind: kind,
+        size: 0 - 1,
+        content: content,
+        stat_err: 0,
+        read_err: 0,
+    });
+}
+fn h_dir(host: &Vec<InHost>, path: Str) {
+    h_node(host, path, 1, h_s(""));
+}
+fn h_file(host: &Vec<InHost>, path: Str, content: string) {
+    h_node(host, path, 0, h_s(content));
+}
+fn h_readdir(host: &Vec<InHost>, dir: Str, names: Vec<Str>) {
+    host[0].readdirs.push(InReaddir { dir: dir, ok: true, names: names });
+}
+
+fn h_make_host() -> Vec<InHost> {
+    let host: Vec<InHost> = Vec::new();
+    host.push(ins_host_empty(h_root()));
+    h_fixture_0(&host);
+    h_fixture_1(&host);
+    h_fixture_2(&host);
+    h_fixture_3(&host);
+    h_fixture_4(&host);
+    return host;
+}
+
+fn h_fixture_0(host: &Vec<InHost>) {
+    h_dir(host, h_r(""));
+    h_dir(host, h_r("/home"));
+    h_dir(host, h_r("/home/.claude"));
+    h_dir(host, h_r("/config"));
+    h_dir(host, h_r("/proj"));
+    h_dir(host, h_r("/proj/sub"));
+    h_dir(host, h_r("/proj/sub/deep"));
+    h_dir(host, h_r("/only-claude"));
+    h_dir(host, h_r("/empty"));
+    h_dir(host, h_r("/big"));
+    h_dir(host, h_r("/glob"));
+    h_dir(host, h_r("/glob/sub"));
+    h_dir(host, h_r("/glob/sub/deep"));
+    h_dir(host, h_r("/glob/.hidden"));
+    h_dir(host, h_r("/glob/node_modules"));
+    h_dir(host, h_r("/skills"));
+    h_dir(host, h_r("/skills/alpha"));
+    h_dir(host, h_r("/skills/alpha/scripts"));
+    h_dir(host, h_r("/skills/alpha/node_modules"));
+    h_dir(host, h_r("/skills/gamma"));
+    h_dir(host, h_r("/skills/bad"));
+    h_dir(host, h_r("/skills/.hidden"));
+    h_dir(host, h_r("/skills/node_modules"));
+    h_dir(host, h_r("/skills/node_modules/x"));
+    h_dir(host, h_r("/skills/plain"));
+    h_dir(host, h_r("/pulled"));
+    h_dir(host, h_r("/pulled/one"));
+    h_dir(host, h_r("/deep"));
+    h_dir(host, h_r("/deep/d1"));
+    h_dir(host, h_r("/deep/d1/d2"));
+    h_dir(host, h_r("/deep/d1/d2/d3"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12"));
+}
+
+fn h_fixture_1(host: &Vec<InHost>) {
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33/d34"));
+    h_dir(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33/d34/d35"));
+    h_dir(host, h_r("/skills/c1"));
+    h_dir(host, h_r("/skills/c1/c2"));
+    h_dir(host, h_r("/skills/c1/c2/c3"));
+    h_dir(host, h_r("/skills/c1/c2/c3/c4"));
+    h_dir(host, h_r("/skills/c1/c2/c3/c4/c5"));
+    h_dir(host, h_r("/skills/c1/c2/c3/c4/c5/c6"));
+    h_dir(host, h_r("/skills/e1"));
+    h_dir(host, h_r("/skills/e1/e2"));
+    h_dir(host, h_r("/skills/e1/e2/e3"));
+    h_dir(host, h_r("/skills/e1/e2/e3/e4"));
+    h_dir(host, h_r("/skills/e1/e2/e3/e4/e5"));
+    h_dir(host, h_r("/skills/e1/e2/e3/e4/e5/e6"));
+    h_dir(host, h_r("/skills/e1/e2/e3/e4/e5/e6/e7"));
+    h_file(host, h_r("/home/.claude/CLAUDE.md"), "global claude");
+    h_file(host, h_r("/config/AGENTS.md"), "global agents");
+    h_file(host, h_r("/proj/AGENTS.md"), "proj agents");
+    h_file(host, h_r("/proj/sub/CLAUDE.md"), "sub claude");
+}
+
+fn h_fixture_2(host: &Vec<InHost>) {
+    h_file(host, h_r("/proj/sub/deep/file.txt"), "deep file");
+    h_file(host, h_r("/only-claude/CLAUDE.md"), "only claude");
+    h_file(host, h_r("/glob/a.md"), "a");
+    h_file(host, h_r("/glob/b.txt"), "b");
+    h_file(host, h_r("/glob/sub/c.md"), "c");
+    h_file(host, h_r("/glob/sub/deep/d.md"), "d");
+    h_file(host, h_r("/glob/.hidden/e.md"), "e");
+    h_file(host, h_r("/glob/node_modules/f.md"), "f");
+    h_file(host, h_r("/deep/d1/d2/shallow.md"), "shallow");
+    h_file(host, h_r("/skills/alpha/SKILL.md"), "---\nname: Alpha Skill\ndescription: Does alpha things\n---\nAlpha body\n");
+    h_file(host, h_r("/skills/alpha/scripts/run.sh"), "echo alpha");
+    h_file(host, h_r("/skills/alpha/notes.md"), "notes");
+    h_file(host, h_r("/skills/alpha/node_modules/dep.js"), "dep");
+    h_file(host, h_r("/skills/beta.md"), "---\ndescription: Beta loose\n---\nBeta body");
+    h_file(host, h_r("/skills/gamma/SKILL.md"), "---\nname: gamma\ndescription: Gamma skill\nmetadata:\n  opencode/autoinvoke: false\n---\nGamma body");
+    h_file(host, h_r("/skills/bad/SKILL.md"), "---\nname: [unclosed\n---\nBad");
+    h_file(host, h_r("/skills/.hidden/SKILL.md"), "---\ndescription: Hidden\n---\nHidden body");
+    h_file(host, h_r("/skills/node_modules/x/SKILL.md"), "---\ndescription: NM\n---\nNM body");
+    h_file(host, h_r("/skills/plain/SKILL.md"), "No frontmatter body");
+    h_file(host, h_r("/skills/c1/c2/c3/c4/c5/c6/SKILL.md"), "---\ndescription: Chain6\n---\nChain6 body");
+    h_file(host, h_r("/skills/e1/e2/e3/e4/e5/e6/e7/SKILL.md"), "---\ndescription: Chain7\n---\nChain7 body");
+    h_file(host, h_r("/pulled/one/SKILL.md"), "---\ndescription: Pulled one\n---\nPulled body");
+    h_file(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33/d34/d35/x.md"), "deep x");
+    h_readdir_names(host, h_r(""),
+        "big,config,dangling,deep,empty,fifo,glob,home,linkdir,linkfile,only-claude,proj,pulled,skills");
+    h_readdir_names(host, h_r("/glob"), "a.md,b.txt,sub,.hidden,node_modules,loop");
+    h_readdir_names(host, h_r("/glob/sub"), "c.md,deep");
+    h_readdir_names(host, h_r("/glob/sub/deep"), "d.md");
+    h_readdir_names(host, h_r("/glob/.hidden"), "e.md");
+    h_readdir_names(host, h_r("/glob/node_modules"), "f.md");
+    h_readdir_names(host, h_r("/proj"), "AGENTS.md,sub");
+    h_readdir_names(host, h_r("/proj/sub"), "CLAUDE.md,deep");
+    h_readdir_names(host, h_r("/proj/sub/deep"), "file.txt");
+    h_readdir_names(host, h_r("/skills"), "alpha,beta.md,gamma,bad,.hidden,node_modules,plain,c1,e1,alphalink");
+    h_readdir_names(host, h_r("/skills/alpha"), "SKILL.md,scripts,notes.md,node_modules");
+    h_readdir_names(host, h_r("/skills/alpha/scripts"), "run.sh");
+    h_readdir_names(host, h_r("/skills/alpha/node_modules"), "dep.js");
+    h_readdir_names(host, h_r("/skills/alphalink"), "SKILL.md,scripts,notes.md,node_modules");
+    h_readdir_names(host, h_r("/skills/gamma"), "SKILL.md");
+    h_readdir_names(host, h_r("/skills/bad"), "SKILL.md");
+    h_readdir_names(host, h_r("/skills/plain"), "SKILL.md");
+    h_readdir_names(host, h_r("/pulled"), "one");
+}
+
+fn h_fixture_3(host: &Vec<InHost>) {
+    h_readdir_names(host, h_r("/pulled/one"), "SKILL.md");
+    h_readdir_names(host, h_r("/deep"), "d1");
+    h_readdir_names(host, h_r("/deep/d1"), "d2");
+    h_readdir_names(host, h_r("/deep/d1/d2"), "d3,shallow.md");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3"), "d4");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4"), "d5");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5"), "d6");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6"), "d7");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7"), "d8");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8"), "d9");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9"), "d10");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10"), "d11");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11"), "d12");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12"), "d13");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13"), "d14");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14"), "d15");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15"), "d16");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16"), "d17");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17"), "d18");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18"), "d19");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19"), "d20");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20"), "d21");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21"), "d22");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22"), "d23");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23"), "d24");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24"), "d25");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25"), "d26");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26"), "d27");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27"), "d28");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28"), "d29");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29"), "d30");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30"), "d31");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31"), "d32");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32"), "d33");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33"), "d34");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33/d34"), "d35");
+    h_readdir_names(host, h_r("/deep/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30/d31/d32/d33/d34/d35"), "x.md");
+    h_readdir_names(host, h_r("/skills/c1"), "c2");
+    h_readdir_names(host, h_r("/skills/c1/c2"), "c3");
+    h_readdir_names(host, h_r("/skills/c1/c2/c3"), "c4");
+}
+
+fn h_fixture_4(host: &Vec<InHost>) {
+    h_readdir_names(host, h_r("/skills/c1/c2/c3/c4"), "c5");
+    h_readdir_names(host, h_r("/skills/c1/c2/c3/c4/c5"), "c6");
+    h_readdir_names(host, h_r("/skills/c1/c2/c3/c4/c5/c6"), "SKILL.md");
+    h_readdir_names(host, h_r("/skills/e1"), "e2");
+    h_readdir_names(host, h_r("/skills/e1/e2"), "e3");
+    h_readdir_names(host, h_r("/skills/e1/e2/e3"), "e4");
+    h_readdir_names(host, h_r("/skills/e1/e2/e3/e4"), "e5");
+    h_readdir_names(host, h_r("/skills/e1/e2/e3/e4/e5"), "e6");
+    h_readdir_names(host, h_r("/skills/e1/e2/e3/e4/e5/e6"), "e7");
+    h_readdir_names(host, h_r("/skills/e1/e2/e3/e4/e5/e6/e7"), "SKILL.md");
+    h_node(host, h_r("/linkdir"), 1, h_s(""));
+    h_file(host, h_r("/linkfile"), "proj agents");
+    h_node(host, h_r("/fifo"), 2, h_s(""));
+    host[0].nodes.push(InFsNode { path: h_r("/big/AGENTS.md"), kind: 0, size: 524289, content: h_s(""), stat_err: 0, read_err: 0 });
+    host[0].nodes.push(InFsNode { path: h_r("/dangling"), kind: 0, size: 0 - 1, content: h_s(""), stat_err: 1, read_err: 0 });
+    host[0].nodes.push(InFsNode { path: h_r("/proj/AGENTS.md/inner"), kind: 0, size: 0 - 1, content: h_s(""), stat_err: 1, read_err: 0 });
+    host[0].nodes.push(InFsNode { path: ins_cat(h_cat_slash(), h_long_name()), kind: 0, size: 0 - 1, content: h_s(""), stat_err: 2, read_err: 0 });
+    host[0].nodes.push(InFsNode { path: ins_cat(ins_cat(h_cat_slash(), h_long_name()), h_s("/AGENTS.md")), kind: 0, size: 0 - 1, content: h_s(""), stat_err: 2, read_err: 0 });
+    h_dir(host, h_r("/glob/loop"));
+    h_dir(host, h_r("/skills/alphalink"));
+    h_file(host, h_r("/skills/alphalink/SKILL.md"), "---\nname: Alpha Skill\ndescription: Does alpha things\n---\nAlpha body\n");
+    h_file(host, h_r("/home/../config/AGENTS.md"), "global agents");
+    host[0].realpaths.push(InPair { key: h_r("/linkdir"), value: h_r("/proj") });
+    host[0].realpaths.push(InPair { key: h_r("/glob/loop"), value: h_r("/glob") });
+    host[0].realpaths.push(InPair { key: h_r("/skills/alphalink"), value: h_r("/skills/alpha") });
+    host[0].fetches.push(InFetch { source: h_s("https://example.com/AGENTS.md"), has: true, content: h_s("remote body") });
+    let pull_dirs: Vec<Str> = Vec::new();
+    pull_dirs.push(h_r("/pulled"));
+    host[0].pulls.push(InPull { url: h_s("https://example.com/skills"), dirs: pull_dirs });
+    host[0].authorize_queue.push(true);
+    host[0].authorize_queue.push(false);
+}
+
+fn h_cat_slash() -> Str { return ins_cat(h_root(), h_s("/")); }
+
+fn h_readdir_names(host: &Vec<InHost>, dir: Str, csv: string) {
+    let names: Vec<Str> = ins_split_char(h_s(csv), 44);
+    h_readdir(host, dir, names);
+}
+
+// ---------- sections ----------
+
+fn h_section_constants(host: &Vec<InHost>) {
+    h_raw("max_bytes", ins_int_str(ins_max_bytes()));
+    h_line("removed_text", ins_removed_text());
+    h_line("guidance_removed_text", ins_guidance_removed_text());
+    h_line("tool_name", ins_tool_name());
+    h_line("tool_id", ins_tool_id());
+    h_raw("tool_codemode", h_bool(ins_tool_codemode()));
+    h_line("tool_description", ins_tool_description());
+    h_line("tool_input_description", ins_tool_input_description());
+    let ignored: Vec<Str> = ins_ignored_directories();
+    h_raw("ignored", h_strs(&ignored));
+    let names_claude: Vec<Str> = ins_filenames(true);
+    h_raw("filenames_claude", h_strs(&names_claude));
+    let names_plain: Vec<Str> = ins_filenames(false);
+    h_raw("filenames_plain", h_strs(&names_plain));
+    let defaults: InOptions = ins_default_options();
+    h_raw("default_options",
+          ins_cat(ins_cat(h_bool(defaults.project), h_bool(defaults.global)),
+                  h_bool(defaults.claude)));
+    h_raw("contains_same",
+          h_bool(ins_contains_directory(host, h_s("/a/b"), h_s("/a/b"))));
+    h_raw("contains_child",
+          h_bool(ins_contains_directory(host, h_s("/a/b"), h_s("/a/b/c"))));
+    h_raw("contains_prefix",
+          h_bool(ins_contains_directory(host, h_s("/a/b"), h_s("/a/bc"))));
+    h_raw("contains_parent",
+          h_bool(ins_contains_directory(host, h_s("/a/b/c"), h_s("/a/b"))));
+    h_raw("contains_root",
+          h_bool(ins_contains_directory(host, h_s("/"), h_s("/a"))));
+    h_raw("contains_dots",
+          h_bool(ins_contains_directory(host, h_s("/a/./b"),
+                                        h_s("/a/b/c/"))));
+    let anc1: Vec<Str> = ins_ancestors(host, h_r("/proj/sub/deep"), true,
+                                       h_r("/proj"));
+    h_raw("ancestors_stop", h_strs(&anc1));
+    let anc2: Vec<Str> = ins_ancestors(host, h_s("/a/b"), false, h_s(""));
+    h_raw("ancestors_none", h_strs(&anc2));
+    let anc3: Vec<Str> = ins_ancestors(host, h_s("/"), false, h_s(""));
+    h_raw("ancestors_root", h_strs(&anc3));
+    let anc4: Vec<Str> = ins_ancestors(host, h_s("proj/sub"), true,
+                                       h_root());
+    h_raw("ancestors_relative", h_strs(&anc4));
+}
+
+fn h_section_read(host: &Vec<InHost>) {
+    h_raw("read_found", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/proj/AGENTS.md"))));
+    h_raw("read_display", h_outcome(ins_read_file(
+        host, true, h_s("DISPLAY"), h_r("/proj/AGENTS.md"))));
+    h_raw("read_missing", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/proj/NOPE.md"))));
+    h_raw("read_dir", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/proj"))));
+    h_raw("read_fifo", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/fifo"))));
+    h_raw("read_big", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/big/AGENTS.md"))));
+    h_raw("read_dangling", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/dangling"))));
+    h_raw("read_linkfile", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/linkfile"))));
+    h_raw("read_unavailable", h_outcome(ins_read_file(
+        host, false, h_s(""), ins_cat(h_cat_slash(), h_long_name()))));
+    h_raw("read_through_file", h_outcome(ins_read_file(
+        host, false, h_s(""), h_r("/proj/AGENTS.md/inner"))));
+    let names_claude: Vec<Str> = ins_filenames(true);
+    let names_plain: Vec<Str> = ins_filenames(false);
+    let empty: Vec<Str> = h_empty_strs();
+    h_raw("discover_claude", h_discovered(ins_discover_up(
+        host, h_r("/proj/sub/deep"), true, h_root(), &names_claude,
+        &empty)));
+    h_raw("discover_plain", h_discovered(ins_discover_up(
+        host, h_r("/proj/sub/deep"), true, h_root(), &names_plain,
+        &empty)));
+    let exclude: Vec<Str> = Vec::new();
+    exclude.push(h_r("/proj/sub/CLAUDE.md"));
+    h_raw("discover_exclude", h_discovered(ins_discover_up(
+        host, h_r("/proj/sub"), true, h_root(), &names_claude, &exclude)));
+    let long_names: Vec<Str> = Vec::new();
+    long_names.push(h_long_name());
+    h_raw("discover_unavailable", h_discovered(ins_discover_up(
+        host, h_root(), true, h_root(), &long_names, &empty)));
+    let gf1: Vec<Str> = ins_global_files(host, h_r("/config"), h_r("/home"),
+                                         true);
+    h_raw("global_files_claude", h_strs(&gf1));
+    let gf2: Vec<Str> = ins_global_files(host, h_r("/config"), h_r("/home"),
+                                         false);
+    h_raw("global_files_plain", h_strs(&gf2));
+    h_raw("global_source", h_discovered(ins_global_source(
+        host, h_r("/config"), h_r("/home"), true)));
+    h_raw("global_source_fallback", h_discovered(ins_global_source(
+        host, h_r("/empty"), h_r("/home"), true)));
+    h_raw("global_source_missing", h_discovered(ins_global_source(
+        host, h_r("/empty"), h_r("/empty"), true)));
+    h_raw("global_source_unavailable", h_discovered(ins_global_source(
+        host, ins_cat(h_cat_slash(), h_long_name()), h_r("/home"), false)));
+}
+
+fn h_after(host: &Vec<InHost>, is_directory: bool, external_: bool,
+           already: &Vec<Str>, target: Str) -> Str {
+    let names: Vec<Str> = ins_filenames(true);
+    let files: Vec<InFile> = ins_discover_after_read(
+        host, h_r("/proj"), h_r("/proj"), target, is_directory, external_,
+        &names, already);
+    return h_files(&files);
+}
+
+fn h_section_after(host: &Vec<InHost>) {
+    let empty: Vec<Str> = h_empty_strs();
+    h_raw("after_deep", h_after(host, false, false, &empty,
+                                h_r("/proj/sub/deep/file.txt")));
+    h_raw("after_external", h_after(host, false, true, &empty,
+                                    h_r("/proj/sub/deep/file.txt")));
+    h_raw("after_dir", h_after(host, true, false, &empty,
+                               h_r("/proj/sub/deep")));
+    h_raw("after_agents_itself", h_after(host, false, false, &empty,
+                                         h_r("/proj/AGENTS.md")));
+    h_raw("after_claude_itself", h_after(host, false, false, &empty,
+                                         h_r("/proj/sub/CLAUDE.md")));
+    let already: Vec<Str> = Vec::new();
+    already.push(h_r("/proj/sub/CLAUDE.md"));
+    h_raw("after_already", h_after(host, false, false, &already,
+                                   h_r("/proj/sub/deep/file.txt")));
+    h_raw("after_outside", h_after(host, false, false, &empty,
+                                   h_r("/only-claude/CLAUDE.md")));
+    let no_names: Vec<Str> = h_empty_strs();
+    let files: Vec<InFile> = ins_discover_after_read(
+        host, h_r("/proj"), h_r("/proj"), h_r("/proj/sub/deep/file.txt"),
+        false, false, &no_names, &empty);
+    h_raw("after_no_names", h_files(&files));
+}
+
+fn h_mk_file(path: string, content: string) -> InFile {
+    return InFile { path: h_s(path), content: h_s(content) };
+}
+
+fn h_section_render() {
+    let f1: InFile = h_mk_file("/a/AGENTS.md", "one\ntwo\nthree\n");
+    let f2: InFile = h_mk_file("/b/AGENTS.md", "bee");
+    let both: Vec<InFile> = Vec::new();
+    both.push(f1);
+    both.push(f2);
+    h_line("render", ins_render(&both));
+    let none: Vec<InFile> = Vec::new();
+    h_line("render_empty", ins_render(&none));
+    let both_copy: Vec<InFile> = Vec::new();
+    both_copy.push(f1);
+    both_copy.push(f2);
+    h_raw("update_none", h_opt(ins_render_update(&both, &both_copy)));
+    let only1: Vec<InFile> = Vec::new();
+    only1.push(f1);
+    h_raw("update_removed", h_opt(ins_render_update(&both, &only1)));
+    h_raw("update_added", h_opt(ins_render_update(&only1, &both)));
+    let changed: Vec<InFile> = Vec::new();
+    changed.push(h_mk_file("/a/AGENTS.md", "one\nTWO\nthree\n"));
+    h_raw("update_changed_diff",
+          h_opt(ins_render_update(&only1, &changed)));
+    let x_before: Vec<InFile> = Vec::new();
+    x_before.push(h_mk_file("/x", "a"));
+    let x_after: Vec<InFile> = Vec::new();
+    x_after.push(h_mk_file("/x", "completely different text here"));
+    h_raw("update_changed_replace",
+          h_opt(ins_render_update(&x_before, &x_after)));
+    let mixed: Vec<InFile> = Vec::new();
+    mixed.push(h_mk_file("/a/AGENTS.md", "one\ntwo\nTHREE\n"));
+    mixed.push(h_mk_file("/c", "see"));
+    h_raw("update_mixed", h_opt(ins_render_update(&both, &mixed)));
+}
+
+fn h_section_glob(host: &Vec<InHost>) {
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("http://x")); urls.push(h_s("https://x/y"));
+    urls.push(h_s("HTTP://x")); urls.push(h_s(" http://x "));
+    urls.push(h_s("http:x")); urls.push(h_s("http:"));
+    urls.push(h_s("ftp://x")); urls.push(h_s("://x"));
+    urls.push(h_s("example.com")); urls.push(h_s("https://"));
+    urls.push(h_s("httpa://x")); urls.push(h_s(""));
+    let i: i64 = 0;
+    while i < len(urls) {
+        h_raw2(ins_cat(h_s("is_url:"), h_esc(urls[i])),
+               h_bool(ins_is_url(urls[i])));
+        i = i + 1;
+    }
+    let globs: Vec<Str> = Vec::new();
+    globs.push(h_s("*.md")); globs.push(h_s("a?b"));
+    globs.push(h_s("[abc]")); globs.push(h_s("plain"));
+    globs.push(h_s(""));
+    let j: i64 = 0;
+    while j < len(globs) {
+        h_raw2(ins_cat(h_s("has_glob:"), h_esc(globs[j])),
+               h_bool(ins_has_glob(globs[j])));
+        j = j + 1;
+    }
+    h_segment_case("*.md", "a.md");
+    h_segment_case("*.md", "a.txt");
+    h_segment_case("a?c", "abc");
+    h_segment_case("a?c", "ac");
+    h_segment_case("*", "");
+    h_segment_case("*", "anything");
+    h_segment_case("a*c*e", "abcde");
+    h_segment_case("a*c*e", "ae");
+    h_segment_case("[a]", "[a]");
+    h_segment_case("[a]", "a");
+    h_segment_case("", "");
+    h_segment_case("", "x");
+    h_segment_case("**", "x/y");
+    h_pathmatch_case("**/*.md", "a.md");
+    h_pathmatch_case("**/*.md", "x/y/a.md");
+    h_pathmatch_case("*.md", "x/a.md");
+    h_pathmatch_case("a/**/c", "a/c");
+    h_pathmatch_case("a/**/c", "a/b/c");
+    h_pathmatch_case("a/**", "a");
+    h_pathmatch_case("**", "a/b");
+    h_pathmatch_case("a/*/c", "a/b/c");
+    let split1: Vec<Str> = ins_split_path(h_s("/a//b/./c/"));
+    h_raw("split_path", h_strs(&split1));
+    let split2: Vec<Str> = ins_split_path(h_s(""));
+    h_raw("split_path_empty", h_strs(&split2));
+    h_scan_case(host, "scan_literal", "/glob", "a.md");
+    h_scan_case(host, "scan_literal_missing", "/glob", "nope.md");
+    h_scan_case(host, "scan_literal_dir", "/glob", "sub");
+    h_scan_case(host, "scan_star", "/glob", "*.md");
+    h_scan_case(host, "scan_globstar", "/glob", "**/*.md");
+    h_scan_case(host, "scan_sub_globstar", "/glob", "sub/**");
+    h_scan_case(host, "scan_question", "/glob", "?.md");
+    h_scan_case(host, "scan_bracket", "/glob", "[a].md");
+    h_scan_case(host, "scan_prefix_glob", "/glob", "sub/*.md");
+    h_scan_case(host, "scan_missing_root", "/nope", "*.md");
+    h_scan_case(host, "scan_deep", "/deep", "**/x.md");
+    h_scan_case(host, "scan_deep_shallow", "/deep", "**/shallow.md");
+}
+
+fn h_raw2(label: Str, value: Str) {
+    str_println(ins_cat(ins_cat(label, h_s("=")), value));
+}
+fn h_segment_case(pattern: string, text: string) {
+    let p: Str = h_s(pattern);
+    let t: Str = h_s(text);
+    h_raw2(ins_cat(ins_cat(h_s("segment:"), h_esc(p)),
+                   ins_cat(h_s(":"), h_esc(t))),
+           h_bool(ins_segment_match(p, t)));
+}
+fn h_pathmatch_case(pattern: string, text: string) {
+    let pattern_str: Str = h_s(pattern);
+    let text_str: Str = h_s(text);
+    let p: Vec<Str> = ins_split_path(pattern_str);
+    let t: Vec<Str> = ins_split_path(text_str);
+    h_raw2(ins_cat(ins_cat(h_s("pathmatch:"), h_esc(pattern_str)),
+                   ins_cat(h_s(":"), h_esc(text_str))),
+           h_bool(ins_path_match(&p, &t)));
+}
+fn h_scan_case(host: &Vec<InHost>, label: string, base: string,
+               pattern: string) {
+    let found: Vec<Str> =
+        ins_scan_pattern(host, h_r(base), h_s(pattern));
+    h_raw(label, h_strs(&found));
+}
+
+fn h_mc(host: &Vec<InHost>, project: bool, global_enabled: bool,
+        source: Str) -> Str {
+    let found: Vec<Str> = ins_match_configured(
+        host, h_r("/home"), h_r("/proj/sub"), h_r("/proj"), project,
+        global_enabled, h_r("/config"), source);
+    return h_strs(&found);
+}
+
+fn h_section_load(host: &Vec<InHost>) {
+    h_raw("mc_tilde", h_mc(host, true, true, h_s("~/../config/AGENTS.md")));
+    h_raw("mc_absolute", h_mc(host, true, true, h_r("/glob/*.md")));
+    h_raw("mc_absolute_globdir", h_mc(host, true, true, h_r("/g*/a.md")));
+    h_raw("mc_relative_project", h_mc(host, true, true, h_s("AGENTS.md")));
+    h_raw("mc_relative_glob", h_mc(host, true, true, h_s("*.md")));
+    h_raw("mc_no_project_global",
+          h_mc(host, false, true, h_s("AGENTS.md")));
+    h_raw("mc_no_project_no_global",
+          h_mc(host, false, false, h_s("AGENTS.md")));
+    let paths: InPaths = InPaths { home: h_r("/home"),
+                                   config: h_r("/config") };
+    let empty: Vec<Str> = h_empty_strs();
+    h_raw("load_default", h_load_text(ins_load(
+        host, ins_default_options(), &empty, paths, h_r("/proj/sub"),
+        h_r("/proj"))));
+    let no_project: InOptions = ins_default_options();
+    no_project.project = false;
+    h_raw("load_no_project", h_load_text(ins_load(
+        host, no_project, &empty, paths, h_r("/proj/sub"), h_r("/proj"))));
+    let no_global: InOptions = ins_default_options();
+    no_global.global = false;
+    h_raw("load_no_global", h_load_text(ins_load(
+        host, no_global, &empty, paths, h_r("/proj/sub"), h_r("/proj"))));
+    let no_claude: InOptions = ins_default_options();
+    no_claude.claude = false;
+    h_raw("load_no_claude", h_load_text(ins_load(
+        host, no_claude, &empty, paths, h_r("/only-claude"),
+        h_r("/only-claude"))));
+    h_raw("load_outside_root", h_load_text(ins_load(
+        host, ins_default_options(), &empty, paths, h_r("/only-claude"),
+        h_r("/proj"))));
+    let configured: Vec<Str> = Vec::new();
+    configured.push(h_s("AGENTS.md"));
+    configured.push(h_s("https://example.com/AGENTS.md"));
+    configured.push(h_s("https://missing.example/x"));
+    configured.push(h_s("AGENTS.md"));
+    configured.push(h_r("/glob/*.md"));
+    h_raw("load_configured", h_load_text(ins_load(
+        host, ins_default_options(), &configured, paths, h_r("/proj/sub"),
+        h_r("/proj"))));
+    h_raw("load_fetch_log", h_strs(&host[0].log));
+    host[0].log = Vec::new();
+    let dup: Vec<Str> = Vec::new();
+    dup.push(h_r("/proj/AGENTS.md"));
+    h_raw("load_configured_dup_path", h_load_text(ins_load(
+        host, ins_default_options(), &dup, paths, h_r("/proj/sub"),
+        h_r("/proj"))));
+    let long_configured: Vec<Str> = Vec::new();
+    long_configured.push(h_long_name());
+    h_raw("load_unavailable", h_load_text(ins_load(
+        host, ins_default_options(), &long_configured, paths,
+        h_r("/proj/sub"), h_r("/proj"))));
+}
+
+fn h_load_text(result: InLoadResult) -> Str {
+    if result.ok {
+        return ins_cat(h_s("ok:"), h_files(&result.files));
+    };
+    return h_s("error:unavailable");
+}
+
+fn h_base_skill() -> InSkill {
+    let skill: InSkill = ins_skill_empty();
+    skill.id = h_s("s1");
+    skill.name = h_s("S One");
+    skill.has_description = true;
+    skill.description = h_s("desc");
+    skill.path = h_s("/skills/s1/SKILL.md");
+    skill.content = h_s("body text");
+    return skill;
+}
+
+fn h_section_sources(host: &Vec<InHost>) {
+    let table: Vec<InOriginTable> = Vec::new();
+    table.push(InOriginTable { entries: Vec::new() });
+    h_raw("origin_missing", h_opt(ins_origin_version_of(&table, h_s("nope"))));
+    ins_register_origin_version(&table, h_s("skill-a"), h_s("1.0"));
+    h_raw("origin_v1", h_opt(ins_origin_version_of(&table, h_s("skill-a"))));
+    ins_register_origin_version(&table, h_s("skill-a"), h_s("2.0"));
+    h_raw("origin_v2", h_opt(ins_origin_version_of(&table, h_s("skill-a"))));
+    let base: InSkill = h_base_skill();
+    h_line("instructions_text_local", ins_instructions_text(&base));
+    let mcp_skill: InSkill = h_base_skill();
+    mcp_skill.has_origin = true;
+    mcp_skill.origin_server = h_s("srv");
+    h_line("instructions_text_mcp", ins_instructions_text(&mcp_skill));
+    let dir_source: InSource = ins_source_directory(h_s("/a"));
+    h_raw("source_key_dir", h_esc(ins_source_key(&dir_source)));
+    let url_source: InSource = ins_source_url(h_s("https://x"));
+    h_raw("source_key_url", h_esc(ins_source_key(&url_source)));
+    let embedded: InSource = ins_source_embedded(base);
+    h_raw("source_key_embedded", h_esc(ins_source_key(&embedded)));
+    h_safe_segment_case("abc");
+    h_safe_segment_case("");
+    h_safe_segment_case(".");
+    h_safe_segment_case("..");
+    h_safe_segment_case("a/b");
+    h_safe_segment_case("a\\b");
+    h_raw2(ins_cat(h_s("safe_segment:"), h_esc(h_s("a\0b"))),
+           h_bool(ins_is_safe_segment(ins_cat(
+               ins_cat(h_s("a"), ins_byte_str(0)), h_s("b")))));
+    h_safe_segment_case(".hidden");
+    h_decode_case("abc");
+    h_decode_case("a%20b");
+    h_decode_case("%2F");
+    h_decode_case("%zz");
+    h_decode_case("%2");
+    h_decode_case("%");
+    h_decode_case("100%25");
+    h_scheme_case("http://x");
+    h_scheme_case("a:b");
+    h_scheme_case("1a:b");
+    h_scheme_case("a+b-c.d:e");
+    h_scheme_case("no-colon");
+    h_scheme_case(":x");
+    h_scheme_case("a b:c");
+    h_win32_case("C:/x");
+    h_win32_case("c:/");
+    h_win32_case("C:x");
+    h_win32_case("/x");
+    h_win32_case("CC:/x");
+    let rels: Vec<Str> = Vec::new();
+    rels.push(h_s("a/b.txt")); rels.push(h_s("a")); rels.push(h_s(""));
+    rels.push(h_s("/a")); rels.push(h_s("../a")); rels.push(h_s("a/../b"));
+    rels.push(h_s("a/./b")); rels.push(h_s("a%2Fb"));
+    rels.push(h_s("a%20b")); rels.push(h_s("a?b")); rels.push(h_s("a#b"));
+    rels.push(h_s("a\\b")); rels.push(h_s("http://x"));
+    rels.push(h_s("C:/x")); rels.push(h_s("a//b"));
+    rels.push(h_s("%2e%2e/x")); rels.push(h_s("a/%2e/b"));
+    let i: i64 = 0;
+    while i < len(rels) {
+        h_raw2(ins_cat(h_s("safe_rel:"), h_esc(rels[i])),
+               h_bool(ins_is_safe_relative_path(rels[i])));
+        i = i + 1;
+    }
+    h_line("uri_plain", ins_uri(false, h_s(""), h_s("abc")));
+    h_line("uri_file", ins_uri(true, h_s("ref/x.md"), h_s("abc")));
+    h_address_case("skill://abc");
+    h_address_case("skill://abc/ref/x.md");
+    h_address_case("skill://abc/");
+    h_address_case("skill://abc//");
+    h_address_case("skill://");
+    h_address_case("skill://a b");
+    h_address_case("skill://abc/../x");
+    h_address_case("http://abc");
+    h_address_case("skill://abc/%2e%2e/x");
+    h_address_case("skill://abc/a%20b.txt");
+    let config_dirs: Vec<Str> = Vec::new();
+    config_dirs.push(h_r("/config"));
+    config_dirs.push(h_r("/config"));
+    let configured: Vec<Str> = Vec::new();
+    configured.push(h_s("https://example.com/skills"));
+    configured.push(h_s("~/my-skills"));
+    configured.push(h_s("local/skills"));
+    configured.push(h_s("/abs/skills"));
+    configured.push(h_s("local/skills"));
+    let resolved: Vec<InSource> = ins_resolve_sources(
+        &config_dirs, &configured, h_r("/home"), h_r("/proj"));
+    let parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(resolved) {
+        let source: InSource = resolved[j];
+        if source.kind == 0 {
+            parts.push(ins_cat(h_s("dir:"), h_esc(source.value)));
+        } else if source.kind == 1 {
+            parts.push(ins_cat(h_s("url:"), h_esc(source.value)));
+        } else {
+            parts.push(ins_cat(h_s("embedded:"), h_esc(source.skill.id)));
+        };
+        j = j + 1;
+    }
+    h_raw("resolve_sources", ins_join(&parts, h_s(";")));
+    let claude_roots: Vec<Str> = Vec::new();
+    claude_roots.push(h_r("/home/.claude"));
+    let agent_roots: Vec<Str> = Vec::new();
+    agent_roots.push(h_r("/home/.agents"));
+    agent_roots.push(h_r("/proj/.agents"));
+    let compat: Vec<Str> =
+        ins_compatibility_directories(&claude_roots, &agent_roots);
+    h_raw("compatibility", h_strs(&compat));
+    let scanned: Vec<Str> = ins_scan_skills(host, h_r("/skills"));
+    h_raw("scan_skills", h_strs(&scanned));
+    let scanned_missing: Vec<Str> = ins_scan_skills(host, h_r("/nope"));
+    h_raw("scan_skills_missing", h_strs(&scanned_missing));
+    let scanned_file: Vec<Str> =
+        ins_scan_skills(host, h_r("/skills/beta.md"));
+    h_raw("scan_skills_file", h_strs(&scanned_file));
+    let scanned_alpha: Vec<Str> =
+        ins_scan_skills(host, h_r("/skills/alpha"));
+    h_raw("scan_skills_alpha", h_strs(&scanned_alpha));
+}
+
+fn h_safe_segment_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("safe_segment:"), h_esc(value_str)),
+           h_bool(ins_is_safe_segment(value_str)));
+}
+fn h_decode_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("decode_uri:"), h_esc(value_str)),
+           h_opt(ins_decode_uri_component(value_str)));
+}
+fn h_scheme_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("url_scheme:"), h_esc(value_str)),
+           h_bool(ins_has_url_scheme(value_str)));
+}
+fn h_win32_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("win32_abs:"), h_esc(value_str)),
+           h_bool(ins_is_win32_absolute(value_str)));
+}
+fn h_address_case(value: string) {
+    let value_str: Str = h_s(value);
+    let address: InAddress = ins_parse_address(value_str);
+    let text: Str = h_s("-");
+    if address.has {
+        let file_text: Str = h_s("-");
+        if address.has_file { file_text = h_esc(address.file); };
+        text = ins_cat(ins_cat(h_esc(address.id), h_s("|")),
+                       ins_cat(ins_cat(file_text, h_s("|")),
+                               h_esc(address.uri)));
+    };
+    h_raw2(ins_cat(h_s("parse_address:"), h_esc(value_str)), text);
+}
+
+fn h_anchors() -> Vec<InAnchorTable> {
+    let table: Vec<InAnchorTable> = Vec::new();
+    table.push(InAnchorTable { entries: Vec::new() });
+    return table;
+}
+
+fn h_yaml_case(anchors: &Vec<InAnchorTable>, value: string) {
+    let value_str: Str = h_s(value);
+    anchors[0].entries = Vec::new();
+    let parsed: InYaml = ins_yaml_scalar(anchors, value_str);
+    h_raw2(ins_cat(h_s("yaml_scalar:"), h_esc(value_str)),
+           h_yaml(&parsed));
+}
+
+fn h_section_yaml() {
+    let anchors: Vec<InAnchorTable> = h_anchors();
+    h_yaml_case(&anchors, "hello");
+    h_yaml_case(&anchors, "true");
+    h_yaml_case(&anchors, "Yes");
+    h_yaml_case(&anchors, "OFF");
+    h_yaml_case(&anchors, "n");
+    h_yaml_case(&anchors, "null");
+    h_yaml_case(&anchors, "~");
+    h_yaml_case(&anchors, "");
+    h_yaml_case(&anchors, "42");
+    h_yaml_case(&anchors, "-17");
+    h_yaml_case(&anchors, "+3");
+    h_yaml_case(&anchors, "3.14");
+    h_yaml_case(&anchors, "1e3");
+    h_yaml_case(&anchors, "1_000");
+    h_yaml_case(&anchors, "0x1F");
+    h_yaml_case(&anchors, "0o17");
+    h_yaml_case(&anchors, "0b101");
+    h_yaml_case(&anchors, "017");
+    h_yaml_case(&anchors, "08");
+    h_yaml_case(&anchors, "0xG");
+    h_yaml_case(&anchors, ".inf");
+    h_yaml_case(&anchors, "-.inf");
+    h_yaml_case(&anchors, ".nan");
+    h_yaml_case(&anchors, "1:30");
+    h_yaml_case(&anchors, "1:2:3.5");
+    h_yaml_case(&anchors, "1:2.3.4");
+    h_yaml_case(&anchors, "2024-01-15");
+    h_yaml_case(&anchors, "2024-01-15T10:30:00Z");
+    h_yaml_case(&anchors, "2024-01-15 10:30");
+    h_yaml_case(&anchors, "2024-01-15t10:30:00.5+02:00");
+    h_yaml_case(&anchors, "\"quoted\"");
+    h_yaml_case(&anchors, "\"esc\\nape\"");
+    h_yaml_case(&anchors, "\"bad\\qescape\"");
+    h_yaml_case(&anchors, "'single'");
+    h_yaml_case(&anchors, "'it''s'");
+    h_yaml_case(&anchors, "plain # comment");
+    h_yaml_case(&anchors, "plain#notcomment");
+    h_yaml_case(&anchors, "[1, two, true]");
+    h_yaml_case(&anchors, "[]");
+    h_yaml_case(&anchors, "{}");
+    h_yaml_case(&anchors, "{a: 1, b: [2, 3]}");
+    h_yaml_case(&anchors, "[1, 2");
+    h_yaml_case(&anchors, "[1, 2]]");
+    h_yaml_case(&anchors, "[1] trailing");
+    h_yaml_case(&anchors, "{a: 1, a: 2}");
+    h_yaml_case(&anchors, "!!str 42");
+    h_yaml_case(&anchors, "!!str true");
+    h_yaml_case(&anchors, "!!str 1.5");
+    h_yaml_case(&anchors, "!!int \"42\"");
+    h_yaml_case(&anchors, "!!int nope");
+    h_yaml_case(&anchors, "!!bool yes");
+    h_yaml_case(&anchors, "!!bool maybe");
+    h_yaml_case(&anchors, "!!null x");
+    h_yaml_case(&anchors, "!custom value");
+    h_yaml_case(&anchors, "*unknown");
+    h_yaml_case(&anchors, "&anchored value");
+    h_yaml_case(&anchors, "[&a 1, *a]");
+    h_yaml_case(&anchors, "{<<: {x: 1, y: 2}, y: 3}");
+    h_yaml_case(&anchors, "[{<<: [{x: 1}, {x: 2, z: 3}]}]");
+    h_yaml_case(&anchors, "\"unclosed");
+    h_yaml_case(&anchors, "'unclosed");
+    h_yaml_case(&anchors, "a: b");
+    h_yaml_case(&anchors, "- item");
+    anchors[0].entries = Vec::new();
+    let first: InYaml = ins_yaml_scalar(&anchors, h_s("&shared [1, 2]"));
+    let second: InYaml = ins_yaml_scalar(&anchors, h_s("*shared"));
+    h_raw("yaml_anchor_reuse",
+          ins_cat(ins_cat(h_yaml(&first), h_s(";")), h_yaml(&second)));
+    h_unquote_case("\"abc\"");
+    h_unquote_case("'abc'");
+    h_unquote_case("abc");
+    h_unquote_case("\"a\\x41b\"");
+    h_unquote_case("\"a\\066b\"");
+    h_unquote_case("\"a\\256b\"");
+    h_unquote_case("\"a\\sb\"");
+    h_unquote_case("'a''b'");
+    h_unquote_case("\"\"");
+    h_unquote_case("''");
+    h_unquote_case("\"");
+    h_scan_flow_case("[1, 2]");
+    h_scan_flow_case("[1, 2");
+    h_scan_flow_case("[1}");
+    h_scan_flow_case("{a: [1]}");
+    h_scan_flow_case("['a]b']");
+    h_scan_flow_case("[\"a\\\"]b\"]");
+    h_scan_flow_case("[1] # comment");
+    h_scan_flow_case("plain");
+    h_scan_flow_case("[a # ]\n]");
+    h_flow_open_case("[1,");
+    h_flow_open_case("[1]");
+    h_flow_open_case("{a:");
+    h_flow_open_case("plain");
+    h_flow_open_case("");
+    h_flow_open_case(" [1,");
+    anchors[0].entries = Vec::new();
+    h_parse_flow_case(&anchors, "[1, 2] rest");
+    h_parse_flow_case(&anchors, "{a: 1} # comment");
+    h_parse_flow_case(&anchors, "[1,");
+    h_parse_flow_case(&anchors, "'quoted'");
+    h_parse_flow_case(&anchors, "plain:rest");
+    h_parse_flow_case(&anchors, "[a, b,]");
+}
+
+fn h_unquote_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("yaml_unquote:"), h_esc(value_str)),
+           h_opt(ins_yaml_unquote(value_str)));
+}
+fn h_scan_flow_case(value: string) {
+    let value_str: Str = h_s(value);
+    let status: InFlowStatus = ins_scan_flow(value_str);
+    let text: Str = h_s("invalid");
+    if status.kind == 0 {
+        text = ins_cat(h_s("closed:"), ins_int_str(status.index));
+    } else if status.kind == 1 {
+        text = h_s("open");
+    };
+    h_raw2(ins_cat(h_s("scan_flow:"), h_esc(value_str)), text);
+}
+fn h_flow_open_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("flow_open:"), h_esc(value_str)),
+           h_bool(ins_flow_open(value_str)));
+}
+fn h_parse_flow_case(anchors: &Vec<InAnchorTable>, value: string) {
+    let value_str: Str = h_s(value);
+    let result: InFlowResult = ins_parse_flow(anchors, value_str);
+    let text: Str = h_s("-");
+    if result.has {
+        text = ins_cat(ins_cat(h_yaml(&result.value), h_s("|rest=")),
+                       h_esc(result.rest));
+    };
+    h_raw2(ins_cat(h_s("parse_flow:"), h_esc(value_str)), text);
+}
+
+fn h_yaml_fields(fields: &Vec<InYamlField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(ins_cat(ins_cat(h_esc(fields[i].key), h_s("=")),
+                           h_yaml(&fields[i].value)));
+        i = i + 1;
+    }
+    return ins_join(&parts, h_s(";"));
+}
+
+fn h_markdown_case(anchors: &Vec<InAnchorTable>, label: string,
+                   content: Str) {
+    let result: InMarkdown = ins_parse_markdown(anchors, content);
+    let text: Str = h_s("none");
+    if result.raised {
+        text = h_s("raised:float_of_string");
+    } else if result.has {
+        text = ins_cat(
+            ins_cat(ins_cat(h_s("fields="),
+                            h_yaml_fields(&result.frontmatter.fields)),
+                    ins_cat(h_s("|metadata="),
+                            h_yaml_fields(&result.frontmatter.metadata))),
+            ins_cat(h_s("|body="), h_esc(result.body)));
+    };
+    h_raw2(ins_cat(h_s("markdown:"), h_s(label)), text);
+}
+
+fn h_section_markdown() {
+    let anchors: Vec<InAnchorTable> = h_anchors();
+    h_markdown_case(&anchors, "none", h_s("just body\n"));
+    let bom: Str = ins_cat(
+        ins_cat(ins_byte_str(239), ins_byte_str(187)),
+        ins_cat(ins_byte_str(191), h_s("---\nname: Bom\n---\nBody")));
+    h_markdown_case(&anchors, "bom", bom);
+    h_markdown_case(&anchors, "unclosed", h_s("---\nname: X\nno close"));
+    h_markdown_case(&anchors, "empty", h_s("---\n---\nBody"));
+    h_markdown_case(&anchors, "dots_close",
+                    h_s("---\nname: Dots\n...\nBody"));
+    h_markdown_case(&anchors, "simple",
+        h_s("---\nname: Test\ndescription: A test\ncount: 3\n---\nBody text"));
+    h_markdown_case(&anchors, "nested",
+        h_s("---\nmetadata:\n  author: me\n  version: 2\nname: N\n---\nB"));
+    h_markdown_case(&anchors, "sequence",
+        h_s("---\ntags:\n  - alpha\n  - beta\nname: S\n---\nB"));
+    h_markdown_case(&anchors, "seq_maps",
+        h_s("---\nitems:\n  - name: one\n    value: 1\n  - name: two\n    value: 2\n---\nB"));
+    h_markdown_case(&anchors, "flow_multiline",
+        h_s("---\ntags: [alpha,\n  beta,\n  gamma]\n---\nB"));
+    h_markdown_case(&anchors, "block_literal",
+        h_s("---\ndescription: |\n  line one\n  line two\nname: L\n---\nB"));
+    h_markdown_case(&anchors, "block_folded",
+        h_s("---\ndescription: >\n  folded text\n  continues here\n\n  new para\n---\nB"));
+    h_markdown_case(&anchors, "block_strip",
+        h_s("---\ndescription: |-\n  stripped\n---\nB"));
+    h_markdown_case(&anchors, "block_keep",
+        h_s("---\ndescription: |+\n  kept\n\n\nname: K\n---\nB"));
+    h_markdown_case(&anchors, "block_indent",
+        h_s("---\ndescription: |2\n   indented\n---\nB"));
+    h_markdown_case(&anchors, "quoted_multiline",
+        h_s("---\ndescription: \"first\n  second\"\n---\nB"));
+    h_markdown_case(&anchors, "plain_continuation",
+        h_s("---\ndescription: first part\n  second part\nname: P\n---\nB"));
+    h_markdown_case(&anchors, "plain_blank_continuation",
+        h_s("---\ndescription: first\n\n  second\n---\nB"));
+    h_markdown_case(&anchors, "explicit_key",
+        h_s("---\n? complex key\n: value\nname: E\n---\nB"));
+    h_markdown_case(&anchors, "duplicate",
+                    h_s("---\nname: A\nname: B\n---\nB"));
+    h_markdown_case(&anchors, "anchors_merge",
+        h_s("---\nbase: &base\n  x: 1\n  y: 2\nderived:\n  <<: *base\n  y: 3\n---\nB"));
+    h_markdown_case(&anchors, "invalid_flow",
+                    h_s("---\nname: [unclosed\n---\nB"));
+    h_markdown_case(&anchors, "list_fm", h_s("---\n- one\n- two\n---\nB"));
+    h_markdown_case(&anchors, "comment_blank",
+                    h_s("---\n# just a comment\n\n---\nB"));
+    h_markdown_case(&anchors, "no_space_colon",
+                    h_s("---\nname:value\n---\nB"));
+    h_markdown_case(&anchors, "sexagesimal_raise",
+                    h_s("---\nvalue: 1:2.3.4\n---\nB"));
+    h_markdown_case(&anchors, "quoted_key",
+        h_s("---\n\"my key\": v1\n'other key': v2\n---\nB"));
+    h_markdown_case(&anchors, "empty_value",
+                    h_s("---\nname:\ndescription: d\n---\nB"));
+    h_markdown_case(&anchors, "crlf",
+                    h_s("---\r\nname: Crlf\r\n---\r\nBody"));
+    h_markdown_case(&anchors, "nested_seq",
+        h_s("---\nmatrix:\n  - [1, 2]\n  - - 3\n    - 4\n---\nB"));
+}
+
+fn h_boolean_case(label: string, value: InYaml) {
+    let result: i64 = ins_boolean_value(&value);
+    let text: Str = h_s("-");
+    if result >= 0 { text = h_bool(result == 1); };
+    h_raw2(ins_cat(h_s("boolean:"), h_s(label)), text);
+}
+
+fn h_parse_case(anchors: &Vec<InAnchorTable>, label: string,
+                directory: Str, filepath: Str, content: string) {
+    let result: InParseResult =
+        ins_parse_skill_file(anchors, directory, filepath, h_s(content));
+    let text: Str = h_s("skipped_frontmatter");
+    if result.kind == 0 {
+        text = ins_cat(h_s("parsed:"), h_skill(&result.skill));
+    } else if result.kind == 1 {
+        text = h_s("skipped_markdown");
+    } else if result.kind == 3 {
+        text = h_s("raised_invalid:Filename.chop_suffix");
+    } else if result.kind == 4 {
+        text = h_s("raised:float_of_string");
+    };
+    h_raw(label, text);
+}
+
+fn h_policy_rules(rules: Vec<PermRule>) -> InPolicy {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    nodes.push(perm_policy_node(0, rules, 0 - 1, 0 - 1));
+    return InPolicy { nodes: nodes, root: 0 };
+}
+fn h_rule(action: string, resource: string, effect: i64) -> PermRule {
+    return perm_rule(h_s(action), h_s(resource), effect);
+}
+
+fn h_section_skills(host: &Vec<InHost>) {
+    h_boolean_case("true", ins_ybool(true));
+    h_boolean_case("false", ins_ybool(false));
+    h_boolean_case("one", ins_ynumber(1.0));
+    h_boolean_case("zero", ins_ynumber(0.0));
+    h_boolean_case("two", ins_ynumber(2.0));
+    h_boolean_case("str_true", ins_ystring(h_s(" TRUE ")));
+    h_boolean_case("str_yes", ins_ystring(h_s("yes")));
+    h_boolean_case("str_1", ins_ystring(h_s("1")));
+    h_boolean_case("str_off", ins_ystring(h_s("off")));
+    h_boolean_case("str_0", ins_ystring(h_s("0")));
+    h_boolean_case("str_maybe", ins_ystring(h_s("maybe")));
+    h_boolean_case("null", ins_yaml(3));
+    h_boolean_case("list", ins_ylist(Vec::new()));
+    h_boolean_case("invalid", ins_yaml(7));
+    h_section_skill_parse(host);
+}
+
+fn h_section_skill_parse(host: &Vec<InHost>) {
+    let anchors: Vec<InAnchorTable> = h_anchors();
+    h_parse_case(&anchors, "parse_skill_dir", h_r("/skills"),
+                 h_r("/skills/alpha/SKILL.md"),
+                 "---\nname: Alpha\ndescription: D\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_loose", h_r("/skills"),
+                 h_r("/skills/beta.md"),
+                 "---\ndescription: D\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_defaults", h_r("/skills"),
+                 h_r("/skills/plain/SKILL.md"), "Body only");
+    h_parse_case(&anchors, "parse_skill_bad_name", h_r("/skills"),
+                 h_r("/skills/x/SKILL.md"), "---\nname: 42\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_bad_desc", h_r("/skills"),
+                 h_r("/skills/x/SKILL.md"),
+                 "---\ndescription: [a]\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_bad_md", h_r("/skills"),
+                 h_r("/skills/x/SKILL.md"),
+                 "---\nname: [unclosed\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_autoinvoke_meta", h_r("/skills"),
+                 h_r("/skills/x/SKILL.md"),
+                 "---\nmetadata:\n  opencode/autoinvoke: true\ndisable-model-invocation: true\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_disable", h_r("/skills"),
+                 h_r("/skills/x/SKILL.md"),
+                 "---\ndisable-model-invocation: true\n---\nBody");
+    h_parse_case(&anchors, "parse_skill_chop_raise", h_r("/skills"),
+                 h_r("/skills/foo.txt"), "Body");
+    h_section_skill_load(host, &anchors);
+}
+
+fn h_section_skill_load(host: &Vec<InHost>,
+                        anchors: &Vec<InAnchorTable>) {
+    let loaded: InSkillsResult =
+        ins_load_skill_directory(host, anchors, h_r("/skills"));
+    h_raw("load_skill_directory", h_skills(&loaded.skills));
+    let skill_a: InSkill = h_base_skill();
+    skill_a.id = h_s("a");
+    skill_a.name = h_s("A");
+    let skill_b: InSkill = h_base_skill();
+    skill_b.id = h_s("b");
+    skill_b.name = h_s("B");
+    let skill_a2: InSkill = h_base_skill();
+    skill_a2.id = h_s("a");
+    skill_a2.name = h_s("A2");
+    let group1: Vec<InSkill> = Vec::new();
+    group1.push(skill_a);
+    group1.push(skill_b);
+    let group2: Vec<InSkill> = Vec::new();
+    group2.push(skill_a2);
+    let groups: Vec<Vec<InSkill>> = Vec::new();
+    groups.push(group1);
+    groups.push(group2);
+    let merged: Vec<InSkill> = ins_merge_skills(&groups);
+    h_raw("merge_skills", h_skills(&merged));
+    h_section_load_skills(host, anchors, skill_a);
+}
+
+fn h_section_load_skills(host: &Vec<InHost>,
+                         anchors: &Vec<InAnchorTable>,
+                         skill_a: InSkill) {
+    host[0].log = Vec::new();
+    let sources: Vec<InSource> = Vec::new();
+    sources.push(ins_source_directory(h_r("/skills")));
+    sources.push(ins_source_url(h_s("https://example.com/skills")));
+    let embedded_skill: InSkill = h_base_skill();
+    embedded_skill.id = h_s("embedded");
+    sources.push(ins_source_embedded(embedded_skill));
+    let all_loaded: InSkillsResult = ins_load_skills(host, anchors,
+                                                     &sources);
+    h_raw("load_skills", h_skills(&all_loaded.skills));
+    h_raw("pull_log", h_strs(&host[0].log));
+    host[0].log = Vec::new();
+    h_section_available(skill_a);
+}
+
+fn h_section_available(skill_a: InSkill) {
+    let avail_skills: Vec<InSkill> = Vec::new();
+    avail_skills.push(skill_a);
+    let alpha_skill: InSkill = h_base_skill();
+    alpha_skill.id = h_s("alpha");
+    avail_skills.push(alpha_skill);
+    let beta_skill: InSkill = h_base_skill();
+    beta_skill.id = h_s("beta");
+    avail_skills.push(beta_skill);
+    let empty_policy: InPolicy = h_policy_rules(Vec::new());
+    h_raw("available_empty", h_avail_ids(&empty_policy, &avail_skills));
+    let deny_rules: Vec<PermRule> = Vec::new();
+    deny_rules.push(h_rule("skill", "alpha", 1));
+    let deny_policy: InPolicy = h_policy_rules(deny_rules);
+    h_raw("available_deny", h_avail_ids(&deny_policy, &avail_skills));
+    let override_nodes: Vec<PermPolicyNode> = Vec::new();
+    let base_rules: Vec<PermRule> = Vec::new();
+    base_rules.push(h_rule("skill", "alpha", 1));
+    override_nodes.push(perm_policy_node(0, base_rules, 0 - 1, 0 - 1));
+    let next_rules: Vec<PermRule> = Vec::new();
+    next_rules.push(h_rule("skill", "alpha", 0));
+    override_nodes.push(perm_policy_node(1, next_rules, 0, 0 - 1));
+    let override_policy: InPolicy = InPolicy {
+        nodes: override_nodes,
+        root: 1,
+    };
+    h_raw("available_override",
+          h_avail_ids(&override_policy, &avail_skills));
+    let fallback_nodes: Vec<PermPolicyNode> = Vec::new();
+    let primary_rules: Vec<PermRule> = Vec::new();
+    primary_rules.push(h_rule("skill", "beta", 2));
+    fallback_nodes.push(perm_policy_node(0, primary_rules, 0 - 1, 0 - 1));
+    let secondary_rules: Vec<PermRule> = Vec::new();
+    secondary_rules.push(h_rule("skill", "alpha", 1));
+    fallback_nodes.push(perm_policy_node(0, secondary_rules, 0 - 1, 0 - 1));
+    fallback_nodes.push(perm_policy_node(2, Vec::new(), 0, 1));
+    let fallback_policy: InPolicy = InPolicy {
+        nodes: fallback_nodes,
+        root: 2,
+    };
+    h_raw("available_fallback",
+          h_avail_ids(&fallback_policy, &avail_skills));
+    let wildcard_rules: Vec<PermRule> = Vec::new();
+    wildcard_rules.push(h_rule("*", "alp*", 1));
+    let wildcard_policy: InPolicy = h_policy_rules(wildcard_rules);
+    h_raw("available_wildcard",
+          h_avail_ids(&wildcard_policy, &avail_skills));
+}
+
+fn h_avail_ids(policy: &InPolicy, skills: &Vec<InSkill>) -> Str {
+    let available: Vec<InSkill> = ins_available(policy, skills);
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(available) { ids.push(available[i].id); i = i + 1; }
+    return h_strs(&ids);
+}
+
+fn h_guided_skills() -> Vec<InSkill> {
+    let guided: Vec<InSkill> = Vec::new();
+    let zeta: InSkill = h_base_skill();
+    zeta.id = h_s("zeta");
+    zeta.name = h_s("Zeta");
+    zeta.description = h_s("Z desc");
+    guided.push(zeta);
+    let alpha: InSkill = h_base_skill();
+    alpha.id = h_s("alpha");
+    alpha.name = h_s("Alpha");
+    alpha.description = h_s("A desc");
+    guided.push(alpha);
+    let hidden: InSkill = h_base_skill();
+    hidden.id = h_s("hidden");
+    hidden.name = h_s("Hidden");
+    hidden.description = h_s("H desc");
+    hidden.autoinvoke = 0;
+    guided.push(hidden);
+    let nodesc: InSkill = h_base_skill();
+    nodesc.id = h_s("nodesc");
+    nodesc.name = h_s("NoDesc");
+    nodesc.has_description = false;
+    guided.push(nodesc);
+    return guided;
+}
+
+fn h_section_tool(host: &Vec<InHost>) {
+    let guided: Vec<InSkill> = h_guided_skills();
+    h_line("render_guidance", ins_render_guidance(&guided));
+    let empty_skills: Vec<InSkill> = Vec::new();
+    h_line("render_guidance_empty", ins_render_guidance(&empty_skills));
+    let empty_policy: InPolicy = h_policy_rules(Vec::new());
+    let summaries: Vec<InSkillSummary> =
+        ins_guidance_summaries(&empty_policy, &guided);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summaries) {
+        parts.push(ins_cat(
+            ins_cat(ins_cat(h_esc(summaries[i].id), h_s("|")),
+                    h_esc(summaries[i].name)),
+            ins_cat(h_s("|"), h_esc(summaries[i].description))));
+        i = i + 1;
+    }
+    h_raw("guidance_summaries", ins_join(&parts, h_s(";")));
+    let base: InSkill = h_base_skill();
+    h_line("skill_directory_local", ins_skill_directory(&base));
+    let uri_skill: InSkill = h_base_skill();
+    uri_skill.path = h_s("skill://s1");
+    h_line("skill_directory_uri", ins_skill_directory(&uri_skill));
+    let model_files: Vec<Str> = Vec::new();
+    model_files.push(h_s("/skills/s1/a.txt"));
+    h_line("to_model_output", ins_to_model_output(&base, &model_files));
+    let many: InSkill = h_base_skill();
+    let n: i64 = 0;
+    while n < 12 {
+        let num: i64 = 11 - n;
+        let name: Str = ins_cat(h_s("f"),
+            ins_cat(if num < 10 { h_s("0") } else { h_s("") },
+                    ins_cat(ins_int_str(num), h_s(".txt"))));
+        many.files.push(InPair { key: name, value: h_s("c") });
+        n = n + 1;
+    }
+    let prepared: InPrepare = ins_prepare(host, &many);
+    h_line("prepare_files_dir", prepared.directory);
+    h_line("prepare_files_content", prepared.content);
+    let alpha_skill: InSkill = h_base_skill();
+    alpha_skill.id = h_s("alpha");
+    alpha_skill.name = h_s("Alpha Skill");
+    alpha_skill.path = h_r("/skills/alpha/SKILL.md");
+    alpha_skill.content = h_s("Alpha body");
+    let prepared2: InPrepare = ins_prepare(host, &alpha_skill);
+    h_line("prepare_scan_dir", prepared2.directory);
+    h_line("prepare_scan_content", prepared2.content);
+    let loose: InSkill = h_base_skill();
+    loose.path = h_r("/skills/beta.md");
+    let prepared3: InPrepare = ins_prepare(host, &loose);
+    h_line("prepare_loose_dir", prepared3.directory);
+    h_line("prepare_loose_content", prepared3.content);
+    host[0].log = Vec::new();
+    let skills: Vec<InSkill> = Vec::new();
+    skills.push(alpha_skill);
+    h_raw("execute_ok", h_exec_text(ins_execute_tool(
+        host, &skills, h_s("alpha"))));
+    h_raw("execute_denied", h_exec_text(ins_execute_tool(
+        host, &skills, h_s("alpha"))));
+    h_raw("execute_missing", h_exec_text(ins_execute_tool(
+        host, &skills, h_s("nope"))));
+    h_raw("authorize_log", h_strs(&host[0].log));
+    host[0].log = Vec::new();
+}
+
+fn h_exec_text(result: InToolOutput) -> Str {
+    if result.ok {
+        return ins_cat(
+            ins_cat(ins_cat(h_s("ok:"), h_esc(result.directory)),
+                    ins_cat(h_s("|"), h_esc(result.content))),
+            ins_cat(ins_cat(h_s("|"), h_esc(result.metadata_name)),
+                    ins_cat(h_s("|"), h_esc(result.metadata_directory))));
+    };
+    return ins_cat(h_s("error:"), h_esc(result.error));
+}
+
+fn h_json_str(value: string) -> JsonT { return JsonT::JString(h_s(value)); }
+fn h_json_text(value: &JsonT) -> Str {
+    return h_esc(jsonm_to_string(value));
+}
+fn h_observed_text(observed: InObserved) -> Str {
+    if observed.kind == 0 {
+        return ins_cat(h_s("value:"), h_json_text(&observed.value));
+    };
+    if observed.kind == 1 { return h_s("unavailable"); };
+    return h_s("removed");
+}
+fn h_text_result(result: InTextResult) -> Str {
+    if result.raised_empty {
+        return ins_cat(
+            ins_cat(h_s("raised_empty:"), h_esc(result.empty_key)),
+            ins_cat(h_s(":"), h_esc(result.empty_kind)));
+    };
+    if result.has { return h_esc(result.text); };
+    return h_s("-");
+}
+fn h_render_entry(key: string, decode_ok: bool, has_render: bool,
+                  has_text: bool, text: string) -> InRenderEntry {
+    return InRenderEntry {
+        key: h_s(key),
+        decode_ok: decode_ok,
+        has_render: has_render,
+        has_text: has_text,
+        text: h_s(text),
+    };
+}
+fn h_changed_entry(key: string, current_ok: bool, previous_ok: bool,
+                   has_text: bool, text: string) -> InChangedEntry {
+    return InChangedEntry {
+        key: h_s(key),
+        current_decode_ok: current_ok,
+        previous_decode_ok: previous_ok,
+        has_text: has_text,
+        text: h_s(text),
+    };
+}
+
+fn h_generic_source() -> InInstrSource {
+    let source: InInstrSource =
+        ins_source_empty(h_s("test/generic"), 0);
+    source.read = ins_observed_value(h_json_str("hello"));
+    source.initial_entries.push(
+        h_render_entry("\"x\"", true, true, true, "initial:x"));
+    source.initial_entries.push(
+        h_render_entry("\"hi\"", true, true, true, "initial:hi"));
+    source.initial_entries.push(
+        h_render_entry("\"new\"", true, true, true, "initial:new"));
+    source.initial_entries.push(
+        h_render_entry("\"b\"", true, true, true, "initial:b"));
+    source.initial_entries.push(
+        h_render_entry("3", false, true, false, ""));
+    source.changed_entries.push(
+        h_changed_entry("\"a\"\n\"b\"", true, true, true, "changed:a->b"));
+    source.changed_entries.push(
+        h_changed_entry("\"a\"\n\"a\"", true, true, false, ""));
+    source.changed_entries.push(
+        h_changed_entry("1\n\"b\"", true, false, false, ""));
+    source.changed_entries.push(
+        h_changed_entry("\"a\"\n1", false, true, false, ""));
+    source.changed_entries.push(h_changed_entry(
+        "\"old\"\n\"new\"", true, true, true, "changed:old->new"));
+    source.removed_entries.push(
+        h_render_entry("\"x\"", true, true, true, "removed:x"));
+    source.removed_entries.push(
+        h_render_entry("1", false, true, false, ""));
+    return source;
+}
+
+fn h_generic_empty_source() -> InInstrSource {
+    let source: InInstrSource = ins_source_empty(h_s("test/empty"), 0);
+    source.read = ins_observed_unavailable();
+    source.initial_entries.push(
+        h_render_entry("\"x\"", true, true, true, ""));
+    source.changed_entries.push(
+        h_changed_entry("\"a\"\n\"b\"", true, true, true, ""));
+    source.removed_entries.push(
+        h_render_entry("\"x\"", true, true, true, ""));
+    return source;
+}
+
+fn h_generic_no_removed_source() -> InInstrSource {
+    let source: InInstrSource =
+        ins_source_empty(h_s("test/no-removed"), 0);
+    source.read = ins_observed_removed();
+    source.initial_entries.push(
+        h_render_entry("\"x\"", true, true, true, "initial:x"));
+    source.removed_entries.push(
+        h_render_entry("\"x\"", true, false, false, ""));
+    return source;
+}
+
+fn h_section_generic() {
+    let generic: InInstrSource = h_generic_source();
+    let json_a: JsonT = h_json_str("a");
+    let json_b: JsonT = h_json_str("b");
+    let json_x: JsonT = h_json_str("x");
+    h_raw("generic_read", h_observed_text(ins_source_read(&generic)));
+    h_raw("generic_initial", h_text_result(ins_source_initial(
+        &generic, &json_x)));
+    let number3: JsonT = JsonT::JNumber(h_s("3"));
+    h_raw("generic_initial_decode_none", h_text_result(
+        ins_source_initial(&generic, &number3)));
+    h_raw("generic_changed", h_text_result(ins_source_changed(
+        &generic, &json_a, &json_b)));
+    h_raw("generic_changed_same", h_text_result(ins_source_changed(
+        &generic, &json_a, &json_a)));
+    let number1: JsonT = JsonT::JNumber(h_s("1"));
+    h_raw("generic_changed_prev_none", h_text_result(ins_source_changed(
+        &generic, &number1, &json_b)));
+    h_raw("generic_changed_cur_none", h_text_result(ins_source_changed(
+        &generic, &json_a, &number1)));
+    h_raw("generic_removed", h_text_result(ins_source_removed(
+        &generic, &json_x)));
+    h_raw("generic_removed_decode_none", h_text_result(
+        ins_source_removed(&generic, &number1)));
+    h_section_generic_empty();
+    h_section_generic_combine();
+    h_section_canonical();
+}
+
+fn h_section_generic_empty() {
+    let json_a: JsonT = h_json_str("a");
+    let json_b: JsonT = h_json_str("b");
+    let json_x: JsonT = h_json_str("x");
+    let generic_empty: InInstrSource = h_generic_empty_source();
+    h_raw("generic_empty_read",
+          h_observed_text(ins_source_read(&generic_empty)));
+    h_raw("generic_empty_initial", h_text_result(ins_source_initial(
+        &generic_empty, &json_x)));
+    h_raw("generic_empty_changed", h_text_result(ins_source_changed(
+        &generic_empty, &json_a, &json_b)));
+    h_raw("generic_empty_removed", h_text_result(ins_source_removed(
+        &generic_empty, &json_x)));
+    let no_removed: InInstrSource = h_generic_no_removed_source();
+    h_raw("generic_no_removed_read",
+          h_observed_text(ins_source_read(&no_removed)));
+    h_raw("generic_no_removed_removed", h_text_result(ins_source_removed(
+        &no_removed, &json_x)));
+}
+
+fn h_section_generic_combine() {
+    let generic: InInstrSource = h_generic_source();
+    let generic_empty: InInstrSource = h_generic_empty_source();
+    let no_removed: InInstrSource = h_generic_no_removed_source();
+    let group1: Vec<InInstrSource> = Vec::new();
+    ins_sources_push(&group1, generic);
+    let group2: Vec<InInstrSource> = Vec::new();
+    ins_sources_push(&group2, generic_empty);
+    let groups: Vec<Vec<InInstrSource>> = Vec::new();
+    ins_source_groups_push(&groups, group1);
+    ins_source_groups_push(&groups, group2);
+    let combined: InCombineResult = ins_combine_sources(&groups);
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(combined.sources) {
+        keys.push(combined.sources[i].key);
+        i = i + 1;
+    }
+    h_raw("combine_ok", h_strs(&keys));
+    let dup_group: Vec<InInstrSource> = Vec::new();
+    ins_sources_push(&dup_group, generic);
+    ins_sources_push(&dup_group, generic);
+    let dup_groups: Vec<Vec<InInstrSource>> = Vec::new();
+    ins_source_groups_push(&dup_groups, dup_group);
+    let dup_result: InCombineResult = ins_combine_sources(&dup_groups);
+    if dup_result.raised_duplicate {
+        h_raw("combine_duplicate",
+              ins_cat(h_s("raised_dup:"), h_esc(dup_result.duplicate_key)));
+    } else {
+        h_raw("combine_duplicate", h_s("no-raise"));
+    };
+    h_section_read_sources();
+}
+
+fn h_section_read_sources() {
+    let generic: InInstrSource = h_generic_source();
+    let generic_empty: InInstrSource = h_generic_empty_source();
+    let no_removed: InInstrSource = h_generic_no_removed_source();
+    let read_list: Vec<InInstrSource> = Vec::new();
+    ins_sources_push(&read_list, generic);
+    ins_sources_push(&read_list, generic_empty);
+    ins_sources_push(&read_list, no_removed);
+    let observed: Vec<InKeyedObserved> = ins_read_sources(&read_list);
+    let parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(observed) {
+        parts.push(ins_cat(ins_cat(h_esc(observed[j].key), h_s("=")),
+                           h_observed_text(observed[j].observed)));
+        j = j + 1;
+    }
+    h_raw("read_sources", ins_join(&parts, h_s(";")));
+}
+
+fn h_section_canonical() {
+    h_canonical_case("null", JsonT::JNull);
+    h_canonical_case("string", h_json_str("a\"b\\c\n"));
+    h_canonical_case("number", JsonT::JNumber(h_s("1.50")));
+    h_section_canonical_array();
+    h_section_canonical_object();
+    h_section_canonical_nested();
+    h_section_admission();
+}
+
+fn h_section_canonical_array() {
+    let array_items: Vec<JsonT> = Vec::new();
+    array_items.push(JsonT::JNumber(h_s("1")));
+    array_items.push(h_json_str("x"));
+    h_canonical_case("array", JsonT::JArray(array_items));
+}
+
+fn h_section_canonical_object() {
+    let object_fields: Vec<JsonTField> = Vec::new();
+    object_fields.push(JsonTField {
+        key: h_s("b"),
+        value: JsonT::JNumber(h_s("2")),
+    });
+    let inner_items: Vec<JsonT> = Vec::new();
+    inner_items.push(JsonT::JBool(true));
+    object_fields.push(JsonTField {
+        key: h_s("a"),
+        value: JsonT::JArray(inner_items),
+    });
+    h_canonical_case("object", JsonT::JObject(object_fields));
+}
+
+fn h_section_canonical_nested() {
+    let nested_inner: Vec<JsonTField> = Vec::new();
+    nested_inner.push(JsonTField { key: h_s("y"), value: JsonT::JNull });
+    nested_inner.push(JsonTField {
+        key: h_s("x"),
+        value: JsonT::JNumber(h_s("1")),
+    });
+    let nested_outer: Vec<JsonTField> = Vec::new();
+    nested_outer.push(JsonTField {
+        key: h_s("z"),
+        value: JsonT::JObject(nested_inner),
+    });
+    h_canonical_case("nested", JsonT::JObject(nested_outer));
+}
+
+fn h_canonical_case(label: string, value: JsonT) {
+    let label_str: Str = h_s(label);
+    h_line2(ins_cat(h_s("canonical:"), label_str),
+            ins_canonical_json(&value));
+    h_line2(ins_cat(h_s("hash:"), label_str),
+            ins_instruction_hash(&value));
+}
+fn h_line2(label: Str, value: Str) {
+    str_println(ins_cat(ins_cat(label, h_s("=")), h_esc(value)));
+}
+
+fn h_admission_text(admission: InAdmission) -> Str {
+    if admission.raised_blocked {
+        return ins_cat(h_s("raised_blocked:"),
+                       h_strs(&admission.blocked));
+    };
+    let delta_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(admission.delta) {
+        let entry: InDeltaEntry = admission.delta[i];
+        let value_text: Str = h_s("removed");
+        if entry.kind == 0 {
+            value_text = ins_cat(h_s("hash:"), entry.hash);
+        };
+        delta_parts.push(ins_cat(ins_cat(h_esc(entry.key), h_s("=")),
+                                 value_text));
+        i = i + 1;
+    }
+    let blob_parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(admission.blobs) {
+        blob_parts.push(ins_cat(
+            ins_cat(admission.blobs[j].hash, h_s("=")),
+            h_json_text(&admission.blobs[j].value)));
+        j = j + 1;
+    }
+    return ins_cat(ins_cat(h_s("delta="),
+                           ins_join(&delta_parts, h_s(";"))),
+                   ins_cat(h_s("|blobs="),
+                           ins_join(&blob_parts, h_s(";"))));
+}
+
+fn h_section_admission() {
+    let observed_all: Vec<InKeyedObserved> = Vec::new();
+    ins_keyed_observed_push(&observed_all, InKeyedObserved {
+        key: h_s("a"),
+        observed: ins_observed_value(h_json_str("1")),
+    });
+    ins_keyed_observed_push(&observed_all, InKeyedObserved {
+        key: h_s("b"),
+        observed: ins_observed_unavailable(),
+    });
+    ins_keyed_observed_push(&observed_all, InKeyedObserved {
+        key: h_s("c"),
+        observed: ins_observed_removed(),
+    });
+    ins_keyed_observed_push(&observed_all, InKeyedObserved {
+        key: h_s("d"),
+        observed: ins_observed_value(h_json_str("2")),
+    });
+    let no_previous: Vec<InPair> = Vec::new();
+    h_raw("diff_init_blocked", h_admission_text(ins_diff_sources(
+        &observed_all, false, &no_previous)));
+    let observed_init: Vec<InKeyedObserved> = Vec::new();
+    ins_keyed_observed_push(&observed_init, InKeyedObserved {
+        key: h_s("a"),
+        observed: ins_observed_value(h_json_str("1")),
+    });
+    ins_keyed_observed_push(&observed_init, InKeyedObserved {
+        key: h_s("c"),
+        observed: ins_observed_removed(),
+    });
+    h_raw("diff_init", h_admission_text(ins_diff_sources(
+        &observed_init, false, &no_previous)));
+    let json_one: JsonT = h_json_str("1");
+    let hash_a: Str = ins_instruction_hash(&json_one);
+    let previous: Vec<InPair> = Vec::new();
+    previous.push(InPair { key: h_s("a"), value: hash_a });
+    previous.push(InPair { key: h_s("c"), value: h_s("oldhash") });
+    previous.push(InPair { key: h_s("e"), value: h_s("keep") });
+    h_raw("diff_previous", h_admission_text(ins_diff_sources(
+        &observed_all, true, &previous)));
+    h_section_apply_delta();
+}
+
+fn h_section_apply_delta() {
+    let values: Vec<InPair> = Vec::new();
+    values.push(InPair { key: h_s("a"), value: h_s("1") });
+    values.push(InPair { key: h_s("b"), value: h_s("2") });
+    values.push(InPair { key: h_s("c"), value: h_s("3") });
+    let delta: Vec<InDeltaEntry> = Vec::new();
+    delta.push(InDeltaEntry { key: h_s("b"), kind: 1, hash: h_s("") });
+    delta.push(InDeltaEntry { key: h_s("a"), kind: 0, hash: h_s("9") });
+    delta.push(InDeltaEntry { key: h_s("d"), kind: 0, hash: h_s("4") });
+    let applied: Vec<InPair> = ins_apply_hash_delta(&values, &delta);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(applied) {
+        parts.push(ins_cat(ins_cat(h_esc(applied[i].key), h_s("=")),
+                           h_esc(applied[i].value)));
+        i = i + 1;
+    }
+    h_raw("apply_delta", ins_join(&parts, h_s(";")));
+    h_section_render_sources();
+}
+
+fn h_summary(id: string, name: string, description: string)
+    -> InSkillSummary {
+    return InSkillSummary {
+        id: h_s(id),
+        name: h_s(name),
+        description: h_s(description),
+    };
+}
+
+fn h_section_render_sources() {
+    let generic: InInstrSource = h_generic_source();
+    let empty_policy: InPolicy = h_policy_rules(Vec::new());
+    let guided: Vec<InSkill> = h_guided_skills();
+    let guidance: InInstrSource =
+        ins_guidance_source(&empty_policy, &guided);
+    let sources: Vec<InInstrSource> = Vec::new();
+    ins_sources_push(&sources, generic);
+    ins_sources_push(&sources, guidance);
+    let guidance_value: JsonT = h_guidance_value();
+    let values: Vec<InKeyedJson> = Vec::new();
+    ins_keyed_json_push(&values, InKeyedJson {
+        key: h_s("test/generic"),
+        value: h_json_str("hi"),
+    });
+    ins_keyed_json_push(&values, InKeyedJson {
+        key: h_s("core/skill-guidance"),
+        value: guidance_value,
+    });
+    h_raw("render_initial", h_render_initial_text(
+        ins_render_initial_sources(&sources, &values)));
+    let missing_values: Vec<InKeyedJson> = Vec::new();
+    ins_keyed_json_push(&missing_values, InKeyedJson {
+        key: h_s("test/generic"),
+        value: JsonT::JNumber(h_s("3")),
+    });
+    h_raw("render_initial_missing", h_render_initial_text(
+        ins_render_initial_sources(&sources, &missing_values)));
+    let rendered: Vec<InRendered> = Vec::new();
+    rendered.push(InRendered { key: h_s("a"), text: h_s("first") });
+    rendered.push(InRendered { key: h_s("b"), text: h_s("second") });
+    h_line("join_rendered", ins_join_rendered(&rendered));
+    let no_rendered: Vec<InRendered> = Vec::new();
+    h_line("join_rendered_empty", ins_join_rendered(&no_rendered));
+    h_section_render_update(&sources);
+    h_section_guidance_source(&guidance, h_guidance_value());
+}
+
+fn h_section_render_update(sources: &Vec<InInstrSource>) {
+    let previous: Vec<InKeyedJson> = Vec::new();
+    ins_keyed_json_push(&previous, InKeyedJson {
+        key: h_s("test/generic"),
+        value: h_json_str("old"),
+    });
+    ins_keyed_json_push(&previous, InKeyedJson {
+        key: h_s("core/skill-guidance"),
+        value: h_guidance_value(),
+    });
+    let delta: Vec<InKeyedDelta> = Vec::new();
+    ins_keyed_delta_push(&delta, InKeyedDelta {
+        key: h_s("test/generic"),
+        has_value: true,
+        value: h_json_str("new"),
+    });
+    ins_keyed_delta_push(&delta, InKeyedDelta {
+        key: h_s("core/skill-guidance"),
+        has_value: false,
+        value: JsonT::JNull,
+    });
+    let update_result: InRenderUpdateResult =
+        ins_render_update_sources(&sources, &previous, &delta);
+    h_raw("render_update_sources", h_esc(update_result.text));
+    let no_previous: Vec<InKeyedJson> = Vec::new();
+    let initial_delta: Vec<InKeyedDelta> = Vec::new();
+    ins_keyed_delta_push(&initial_delta, InKeyedDelta {
+        key: h_s("test/generic"),
+        has_value: true,
+        value: h_json_str("new"),
+    });
+    let initial_result: InRenderUpdateResult =
+        ins_render_update_sources(&sources, &no_previous, &initial_delta);
+    h_raw("render_update_sources_initial", h_esc(initial_result.text));
+    let no_delta: Vec<InKeyedDelta> = Vec::new();
+    let none_result: InRenderUpdateResult =
+        ins_render_update_sources(&sources, &no_previous, &no_delta);
+    h_raw("render_update_sources_none", h_esc(none_result.text));
+}
+
+fn h_guidance_value() -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let alpha_summary: InSkillSummary =
+        h_summary("alpha", "Alpha", "A desc");
+    items.push(ins_summary_to_json(&alpha_summary));
+    return JsonT::JArray(items);
+}
+
+fn h_render_initial_text(result: InRenderInitialResult) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.rendered) {
+        parts.push(ins_cat(
+            ins_cat(h_esc(result.rendered[i].key), h_s("=")),
+            h_esc(result.rendered[i].text)));
+        i = i + 1;
+    }
+    return ins_join(&parts, h_s(";"));
+}
+
+fn h_section_guidance_source(guidance: &InInstrSource,
+                             guidance_value: JsonT) {
+    h_raw("guidance_source_read",
+          h_observed_text(ins_source_read(guidance)));
+    let empty_policy: InPolicy = h_policy_rules(Vec::new());
+    let no_skills: Vec<InSkill> = Vec::new();
+    let empty_source: InInstrSource =
+        ins_guidance_source(&empty_policy, &no_skills);
+    h_raw("guidance_source_empty_read",
+          h_observed_text(ins_source_read(&empty_source)));
+    h_raw("guidance_source_initial", h_text_result(
+        ins_source_initial(guidance, &guidance_value)));
+    let bad_items: Vec<JsonT> = Vec::new();
+    bad_items.push(JsonT::JNumber(h_s("1")));
+    let bad_value: JsonT = JsonT::JArray(bad_items);
+    h_raw("guidance_source_initial_bad", h_text_result(
+        ins_source_initial(guidance, &bad_value)));
+    let changed_items: Vec<JsonT> = Vec::new();
+    let alpha2: InSkillSummary = h_summary("alpha", "Alpha2", "A desc");
+    changed_items.push(ins_summary_to_json(&alpha2));
+    let beta: InSkillSummary = h_summary("beta", "Beta", "B desc");
+    changed_items.push(ins_summary_to_json(&beta));
+    let changed_value: JsonT = JsonT::JArray(changed_items);
+    h_raw("guidance_source_changed", h_text_result(ins_source_changed(
+        guidance, &guidance_value, &changed_value)));
+    h_raw("guidance_source_removed", h_text_result(ins_source_removed(
+        guidance, &guidance_value)));
+    h_section_guidance_update();
+}
+
+fn h_section_guidance_update() {
+    let summary1: InSkillSummary = h_summary("a", "A", "da");
+    let summary2: InSkillSummary = h_summary("b", "B", "db");
+    let one: Vec<InSkillSummary> = Vec::new();
+    one.push(summary1);
+    let two: Vec<InSkillSummary> = Vec::new();
+    two.push(summary1);
+    two.push(summary2);
+    let one_copy: Vec<InSkillSummary> = Vec::new();
+    one_copy.push(summary1);
+    h_line("guidance_update_nochange",
+           ins_render_guidance_update(&one, &one_copy));
+    h_line("guidance_update_added", ins_render_guidance_update(&one, &two));
+    h_line("guidance_update_removed",
+           ins_render_guidance_update(&two, &one));
+    let summary_json: JsonT = ins_summary_to_json(&summary1);
+    h_line("summary_json", jsonm_to_string(&summary_json));
+    let decoded: InSkillSummaryOpt = ins_summary_of_json(&summary_json);
+    if decoded.has {
+        h_raw("summary_of_json",
+              ins_cat(ins_cat(h_esc(decoded.summary.id), h_s("|")),
+                      h_esc(decoded.summary.name)));
+    } else {
+        h_raw("summary_of_json", h_s("-"));
+    };
+    let bad_fields: Vec<JsonTField> = Vec::new();
+    bad_fields.push(JsonTField {
+        key: h_s("id"),
+        value: h_json_str("a"),
+    });
+    let bad_summary: JsonT = JsonT::JObject(bad_fields);
+    let decoded_bad: InSkillSummaryOpt =
+        ins_summary_of_json(&bad_summary);
+    if decoded_bad.has {
+        h_raw("summary_of_json_bad", h_s("some"));
+    } else {
+        h_raw("summary_of_json_bad", h_s("-"));
+    };
+    h_section_reference();
+}
+
+fn h_ref_info(name: string, path: string, has_description: bool,
+              description: string) -> InReferenceInfo {
+    return InReferenceInfo {
+        name: h_s(name),
+        path: h_s(path),
+        has_description: has_description,
+        description: h_s(description),
+    };
+}
+fn h_ref_summary(name: string, path: string, has_description: bool,
+                 description: string) -> InReferenceSummary {
+    return InReferenceSummary {
+        name: h_s(name),
+        path: h_s(path),
+        has_description: has_description,
+        description: h_s(description),
+    };
+}
+
+fn h_section_reference() {
+    let references: Vec<InReferenceInfo> = Vec::new();
+    references.push(h_ref_info("zeta", "/refs/zeta", true, "Z ref"));
+    references.push(h_ref_info("alpha", "/refs/alpha", true, "A ref"));
+    references.push(h_ref_info("nodesc", "/refs/nodesc", false, ""));
+    let summaries: Vec<InReferenceSummary> =
+        ins_reference_summaries(&references);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summaries) {
+        let desc: Str = h_s("-");
+        if summaries[i].has_description {
+            desc = h_esc(summaries[i].description);
+        };
+        parts.push(ins_cat(
+            ins_cat(ins_cat(h_esc(summaries[i].name), h_s("|")),
+                    h_esc(summaries[i].path)),
+            ins_cat(h_s("|"), desc)));
+        i = i + 1;
+    }
+    h_raw("reference_summaries", ins_join(&parts, h_s(";")));
+    h_line("render_reference", ins_render_reference_summaries(&summaries));
+    let no_summaries: Vec<InReferenceSummary> = Vec::new();
+    h_line("render_reference_empty",
+           ins_render_reference_summaries(&no_summaries));
+    let ref1: InReferenceSummary = h_ref_summary("a", "/a", true, "da");
+    let ref2: InReferenceSummary = h_ref_summary("b", "/b", false, "");
+    let one: Vec<InReferenceSummary> = Vec::new();
+    one.push(ref1);
+    let changed: Vec<InReferenceSummary> = Vec::new();
+    changed.push(h_ref_summary("a", "/a2", true, "da"));
+    changed.push(ref2);
+    let two: Vec<InReferenceSummary> = Vec::new();
+    two.push(ref1);
+    two.push(ref2);
+    let only2: Vec<InReferenceSummary> = Vec::new();
+    only2.push(ref2);
+    let one_copy: Vec<InReferenceSummary> = Vec::new();
+    one_copy.push(ref1);
+    h_line("reference_update_nochange",
+           ins_render_reference_update(&one, &one_copy));
+    h_line("reference_update_changed",
+           ins_render_reference_update(&one, &changed));
+    h_line("reference_update_removed",
+           ins_render_reference_update(&two, &only2));
+    let ref_json: JsonT = ins_reference_summary_to_json(&ref1);
+    h_line("reference_json", jsonm_to_string(&ref_json));
+    let ref2_json: JsonT = ins_reference_summary_to_json(&ref2);
+    h_line("reference_json_nodesc", jsonm_to_string(&ref2_json));
+    let decoded: InReferenceSummaryOpt =
+        ins_reference_summary_of_json(&ref2_json);
+    if decoded.has {
+        let desc2: Str = h_s("-");
+        if decoded.summary.has_description {
+            desc2 = h_esc(decoded.summary.description);
+        };
+        h_raw("reference_of_json",
+              ins_cat(ins_cat(h_esc(decoded.summary.name), h_s("|")),
+                      desc2));
+    } else {
+        h_raw("reference_of_json", h_s("-"));
+    };
+    let source: InInstrSource = ins_reference_guidance_source(&references);
+    h_raw("reference_source_read",
+          h_observed_text(ins_source_read(&source)));
+    let no_refs: Vec<InReferenceInfo> = Vec::new();
+    let empty_source: InInstrSource =
+        ins_reference_guidance_source(&no_refs);
+    h_raw("reference_source_empty_read",
+          h_observed_text(ins_source_read(&empty_source)));
+    let removed_items: Vec<JsonT> = Vec::new();
+    removed_items.push(ref_json);
+    let removed_value: JsonT = JsonT::JArray(removed_items);
+    h_raw("reference_source_removed", h_text_result(ins_source_removed(
+        &source, &removed_value)));
+    h_section_mcp();
+}
+
+fn h_mcp_summary(server: string, instructions: string, codemode: i64)
+    -> InMcpSummary {
+    return InMcpSummary {
+        server: h_s(server),
+        instructions: h_s(instructions),
+        codemode: codemode,
+    };
+}
+
+fn h_section_mcp() {
+    h_namespace_case("my server");
+    h_namespace_case("a.b/c");
+    h_namespace_case("ok_name-1");
+    let accented: Str = ins_cat(h_s("s"),
+        ins_cat(ins_cat(ins_byte_str(195), ins_byte_str(169)),
+                h_s("rver")));
+    h_raw2(ins_cat(h_s("mcp_namespace:"), h_esc(accented)),
+           h_esc(ins_mcp_namespace(accented)));
+    let mcp1: InMcpSummary =
+        h_mcp_summary("zeta", "Use zeta\ncarefully", 0 - 1);
+    let mcp2: InMcpSummary =
+        h_mcp_summary("alpha srv", "Alpha instructions", 0);
+    let mcp3: InMcpSummary = h_mcp_summary("beta", "Beta", 1);
+    let all: Vec<InMcpSummary> = Vec::new();
+    all.push(mcp1);
+    all.push(mcp2);
+    all.push(mcp3);
+    h_line("render_mcp", ins_render_mcp_summaries(&all));
+    let none: Vec<InMcpSummary> = Vec::new();
+    h_line("render_mcp_empty", ins_render_mcp_summaries(&none));
+    let one: Vec<InMcpSummary> = Vec::new();
+    one.push(mcp1);
+    let changed: Vec<InMcpSummary> = Vec::new();
+    changed.push(h_mcp_summary("zeta", "Use zeta\ncarefully", 0));
+    changed.push(mcp3);
+    let two: Vec<InMcpSummary> = Vec::new();
+    two.push(mcp1);
+    two.push(mcp3);
+    let only3: Vec<InMcpSummary> = Vec::new();
+    only3.push(mcp3);
+    let one_copy: Vec<InMcpSummary> = Vec::new();
+    one_copy.push(mcp1);
+    h_line("mcp_update_nochange", ins_render_mcp_update(&one, &one_copy));
+    h_line("mcp_update_changed", ins_render_mcp_update(&one, &changed));
+    h_line("mcp_update_removed", ins_render_mcp_update(&two, &only3));
+    let mcp2_json: JsonT = ins_mcp_summary_to_json(&mcp2);
+    h_line("mcp_json", jsonm_to_string(&mcp2_json));
+    let mcp3_json: JsonT = ins_mcp_summary_to_json(&mcp3);
+    h_line("mcp_json_codemode_true", jsonm_to_string(&mcp3_json));
+    let decoded: InMcpSummaryOpt = ins_mcp_summary_of_json(&mcp2_json);
+    if decoded.has {
+        let codemode_text: Str = h_s("-");
+        if decoded.summary.codemode >= 0 {
+            codemode_text = h_bool(decoded.summary.codemode == 1);
+        };
+        h_raw("mcp_of_json",
+              ins_cat(ins_cat(h_esc(decoded.summary.server), h_s("|")),
+                      codemode_text));
+    } else {
+        h_raw("mcp_of_json", h_s("-"));
+    };
+    let source_summaries: Vec<InMcpSummary> = Vec::new();
+    source_summaries.push(mcp1);
+    source_summaries.push(mcp2);
+    let source: InInstrSource = ins_mcp_guidance_source(&source_summaries);
+    h_raw("mcp_source_read", h_observed_text(ins_source_read(&source)));
+    let empty_source: InInstrSource = ins_mcp_guidance_source(&none);
+    h_raw("mcp_source_empty_read",
+          h_observed_text(ins_source_read(&empty_source)));
+    let items: Vec<JsonT> = Vec::new();
+    let mcp1_json: JsonT = ins_mcp_summary_to_json(&mcp1);
+    items.push(mcp1_json);
+    let value: JsonT = JsonT::JArray(items);
+    h_raw("mcp_source_initial",
+          h_text_result(ins_source_initial(&source, &value)));
+    h_raw("mcp_source_removed",
+          h_text_result(ins_source_removed(&source, &value)));
+    h_section_diff_by_key();
+}
+
+fn h_namespace_case(value: string) {
+    let value_str: Str = h_s(value);
+    h_raw2(ins_cat(h_s("mcp_namespace:"), h_esc(value_str)),
+           h_esc(ins_mcp_namespace(value_str)));
+}
+
+fn h_section_diff_by_key() {
+    let previous_keys: Vec<Str> = Vec::new();
+    previous_keys.push(h_s("a"));
+    previous_keys.push(h_s("b"));
+    previous_keys.push(h_s("c"));
+    let current_keys: Vec<Str> = Vec::new();
+    current_keys.push(h_s("b"));
+    current_keys.push(h_s("c"));
+    current_keys.push(h_s("d"));
+    let flags: Vec<bool> = Vec::new();
+    flags.push(false);
+    flags.push(true);
+    flags.push(false);
+    let diff: InKeyedDiff =
+        ins_diff_by_key_indices(&previous_keys, &current_keys, &flags);
+    let added_keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(diff.added) {
+        added_keys.push(current_keys[diff.added[i]]);
+        i = i + 1;
+    }
+    let removed_keys: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(diff.removed) {
+        removed_keys.push(previous_keys[diff.removed[j]]);
+        j = j + 1;
+    }
+    let changed_keys: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(diff.changed_current) {
+        changed_keys.push(ins_cat(
+            ins_cat(previous_keys[diff.changed_previous[k]], h_s(">")),
+            current_keys[diff.changed_current[k]]));
+        k = k + 1;
+    }
+    h_raw("diff_by_key",
+          ins_cat(ins_cat(h_s("added="), h_strs(&added_keys)),
+                  ins_cat(ins_cat(h_s("|removed="), h_strs(&removed_keys)),
+                          ins_cat(h_s("|changed="),
+                                  h_strs(&changed_keys)))));
+    let prev2: Vec<Str> = Vec::new();
+    prev2.push(h_s("a"));
+    prev2.push(h_s("b"));
+    let cur2: Vec<Str> = Vec::new();
+    cur2.push(h_s("b"));
+    cur2.push(h_s("c"));
+    let flags2: Vec<bool> = Vec::new();
+    flags2.push(true);
+    flags2.push(false);
+    let added_lines: Vec<Str> = Vec::new();
+    added_lines.push(h_s("c=3"));
+    let changed_lines: Vec<Str> = Vec::new();
+    changed_lines.push(h_s("b=20"));
+    h_line("list_update_direct", ins_list_update(
+        &prev2, &cur2, &flags2, &added_lines, &changed_lines,
+        h_s("b,c"), h_s("REPLACED"), h_s("ADDED:"), h_s("CHANGED:"),
+        h_s("REMOVED: "), h_s("")));
+    let prev3: Vec<Str> = Vec::new();
+    prev3.push(h_s("a"));
+    let cur3: Vec<Str> = Vec::new();
+    cur3.push(h_s("a"));
+    let flags3: Vec<bool> = Vec::new();
+    flags3.push(false);
+    let no_lines: Vec<Str> = Vec::new();
+    let no_lines2: Vec<Str> = Vec::new();
+    h_line("list_update_direct_nochange", ins_list_update(
+        &prev3, &cur3, &flags3, &no_lines, &no_lines2,
+        h_s("a"), h_s("REPLACED"), h_s("ADDED:"), h_s("CHANGED:"),
+        h_s("REMOVED: "), h_s("")));
+}
+
+fn main() {
+    let host: Vec<InHost> = h_make_host();
+    h_section_constants(&host);
+    h_section_read(&host);
+    h_section_after(&host);
+    h_section_render();
+    h_section_glob(&host);
+    h_section_load(&host);
+    h_section_sources(&host);
+    h_section_yaml();
+    h_section_markdown();
+    h_section_skills(&host);
+    h_section_tool(&host);
+    h_section_generic();
+    println("done=1");
+}
