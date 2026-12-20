@@ -1,0 +1,4 @@
+name = "tool_patch"
+deps = ["str_util", "unicode_norm", "file_access", "file_mutation"]
+entry = "src/tool_patch.sla"
+oracle = "lib/tool_patch.ml"

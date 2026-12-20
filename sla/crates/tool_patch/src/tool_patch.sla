@@ -1,0 +1,3505 @@
+// Tool_patch -- SLA port of lib/tool_patch.ml (the [patch] tool).
+//
+// Behavior-equivalent port of the OCaml module: patch parsing
+// (util/patch.ts), chunk seeking/derivation, the file-diff preview
+// (Tool_edit.file_diff), and the locked multi-file execute with
+// permission requests, moves, and formatter sync.
+//
+// Tool_edit is not ported yet, so its pure surface used here
+// (codepoints, normalize_codepoint, split_bom/join_bom,
+// is_valid_utf8, file_diff and its Hirschberg diff, target
+// resolution shape, external_request) is mirrored locally with
+// identical semantics (GAPS.md G260). Target resolution itself
+// runs through the ported File_access crate (fa_resolve with
+// kind File), exactly as Tool_read.resolve_target does; the
+// File_access context facts (project root, HOME, realpath facts)
+// are host inputs (G261). The filesystem (stat/read/write/
+// mkdir/unlink/rename), the authorize callback, and the
+// formatter callback are host faces injected as TpHost facts
+// and scripted rules (G262/G263); the mutation lock runs
+// through the ported File_mutation state machine (G264).
+// Original bugs are copied bug-for-bug; the trim_diff
+// String.sub crash arm surfaces as a raised result kind (G265).
+@import "../../str_util/src/str_util.sla"
+@import "../../unicode_norm/src/unicode_norm.sla"
+@import "../../file_access/src/file_access.sla"
+@import "../../file_mutation/src/file_mutation.sla"
+
+// ---------- small helpers ----------
+
+fn tp_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tp_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn tp_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn tp_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn tp_cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn tp_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn tp_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn tp_i64_str(v: i64) -> Str {
+    if v == 0 { return tp_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tp_starts_with(s: Str, prefix: Str) -> bool {
+    if tp_len(s) < tp_len(prefix) { return false; };
+    return str_equal(tp_sub(s, 0, tp_len(prefix)), prefix);
+}
+
+fn tp_ends_with(s: Str, suffix: Str) -> bool {
+    if tp_len(s) < tp_len(suffix) { return false; };
+    return str_equal(tp_sub(s, tp_len(s) - tp_len(suffix), tp_len(suffix)), suffix);
+}
+
+// OCaml String.split_on_char '\n': "" -> [""], "a\n" -> ["a", ""].
+fn tp_split_lines(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        if tp_byte(s, i) == 10 {
+            out.push(tp_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tp_sub(s, start, tp_len(s) - start));
+    return out;
+}
+
+fn tp_join(lines: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(lines) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tp_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Tool_edit.codepoints mirror (TODO(G260)): decode UTF-8 code
+// points with byte offsets; invalid bytes decode as their own
+// byte value. The length conditions check only that enough
+// bytes remain, not continuation validity (bug-for-bug).
+struct TpCp {
+    cp: i64,
+    off: i64,
+    len: i64,
+}
+
+fn tp_codepoints(s: Str) -> Vec<TpCp> {
+    let out: Vec<TpCp> = Vec::new();
+    let n: i64 = tp_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tp_byte(s, i);
+        let clen: i64 = 1;
+        let cp: i64 = c;
+        if c < 128 {
+            clen = 1;
+            cp = c;
+        } else if c >= 194 && c <= 223 && i + 1 < n {
+            clen = 2;
+            cp = ((c & 31) << 6) | (tp_byte(s, i + 1) & 63);
+        } else if c >= 224 && c <= 239 && i + 2 < n {
+            clen = 3;
+            cp = ((c & 15) << 12) | ((tp_byte(s, i + 1) & 63) << 6)
+                | (tp_byte(s, i + 2) & 63);
+        } else if c >= 240 && c <= 244 && i + 3 < n {
+            clen = 4;
+            cp = ((c & 7) << 18) | ((tp_byte(s, i + 1) & 63) << 12)
+                | ((tp_byte(s, i + 2) & 63) << 6) | (tp_byte(s, i + 3) & 63);
+        } else {
+            clen = 1;
+            cp = c;
+        };
+        out.push(TpCp { cp: cp, off: i, len: clen });
+        i = i + clen;
+    }
+    return out;
+}
+
+// JS String.trim / trimEnd whitespace.
+fn tp_is_js_space(cp: i64) -> bool {
+    if cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32
+        || cp == 160 || cp == 5760 || cp == 8192 || cp == 8193 || cp == 8194
+        || cp == 8195 || cp == 8196 || cp == 8197 || cp == 8198 || cp == 8199
+        || cp == 8200 || cp == 8201 || cp == 8202 || cp == 8232 || cp == 8233
+        || cp == 8239 || cp == 8287 || cp == 12288 || cp == 65279 {
+        return true;
+    };
+    return false;
+}
+
+fn tp_trim_end(s: Str) -> Str {
+    let cps: Vec<TpCp> = tp_codepoints(s);
+    let keep: i64 = 0;
+    let i: i64 = len(cps) - 1;
+    let done: bool = false;
+    while i >= 0 && !done {
+        if tp_is_js_space(cps[i].cp) {
+            i = i - 1;
+        } else {
+            keep = cps[i].off + cps[i].len;
+            done = true;
+        };
+    }
+    return tp_sub(s, 0, keep);
+}
+
+fn tp_trim(s: Str) -> Str {
+    let cps: Vec<TpCp> = tp_codepoints(s);
+    let start: i64 = tp_len(s);
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(cps) && !done {
+        if tp_is_js_space(cps[i].cp) {
+            i = i + 1;
+        } else {
+            start = cps[i].off;
+            done = true;
+        };
+    }
+    return tp_trim_end(tp_sub(s, start, tp_len(s) - start));
+}
+
+// Tool_edit.split_bom / join_bom mirrors (TODO(G260)): split_bom
+// strips *every* leading BOM (recursive strip), join_bom adds
+// exactly one back when bom holds.
+struct TpBom {
+    bom: bool,
+    text: Str,
+}
+
+fn tp_bom_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(187 as u8);
+    v.push(191 as u8);
+    return str_from_vec(v);
+}
+
+fn tp_split_bom(text: Str) -> TpBom {
+    let bom: Str = tp_bom_bytes();
+    let stripped: Str = text;
+    while tp_starts_with(stripped, bom) {
+        stripped = tp_sub(stripped, 3, tp_len(stripped) - 3);
+    }
+    return TpBom { bom: !str_equal(stripped, text), text: stripped };
+}
+
+fn tp_join_bom(text: Str, bom: bool) -> Str {
+    let split: TpBom = tp_split_bom(text);
+    if bom { return str_cat(tp_bom_bytes(), split.text); };
+    return split.text;
+}
+
+// Tool_edit.is_valid_utf8 mirror (TODO(G260)): strict ranges
+// (E0: A0-BF, ED: 80-9F, F0: 90-BF, F4: 80-8F second byte).
+fn tp_is_valid_utf8(s: Str) -> bool {
+    let n: i64 = tp_len(s);
+    let i: i64 = 0;
+    let valid: bool = true;
+    while i < n && valid {
+        let c: i64 = tp_byte(s, i);
+        if c < 128 {
+            i = i + 1;
+        } else if c >= 194 && c <= 223 {
+            if i + 1 < n && (tp_byte(s, i + 1) & 192) == 128 {
+                i = i + 2;
+            } else {
+                valid = false;
+            };
+        } else if c == 224 {
+            if i + 2 < n && tp_byte(s, i + 1) >= 160 && tp_byte(s, i + 1) <= 191
+                && (tp_byte(s, i + 2) & 192) == 128 {
+                i = i + 3;
+            } else {
+                valid = false;
+            };
+        } else if c >= 225 && c <= 236 {
+            if i + 1 < n && i + 2 < n && (tp_byte(s, i + 1) & 192) == 128
+                && (tp_byte(s, i + 2) & 192) == 128 {
+                i = i + 3;
+            } else {
+                valid = false;
+            };
+        } else if c == 237 {
+            if i + 2 < n && tp_byte(s, i + 1) >= 128 && tp_byte(s, i + 1) <= 159
+                && (tp_byte(s, i + 2) & 192) == 128 {
+                i = i + 3;
+            } else {
+                valid = false;
+            };
+        } else if c >= 238 && c <= 239 {
+            if i + 1 < n && i + 2 < n && (tp_byte(s, i + 1) & 192) == 128
+                && (tp_byte(s, i + 2) & 192) == 128 {
+                i = i + 3;
+            } else {
+                valid = false;
+            };
+        } else if c == 240 {
+            if i + 3 < n && tp_byte(s, i + 1) >= 144 && tp_byte(s, i + 1) <= 191
+                && (tp_byte(s, i + 2) & 192) == 128
+                && (tp_byte(s, i + 3) & 192) == 128 {
+                i = i + 4;
+            } else {
+                valid = false;
+            };
+        } else if c >= 241 && c <= 243 {
+            if i + 1 < n && i + 2 < n && i + 3 < n
+                && (tp_byte(s, i + 1) & 192) == 128
+                && (tp_byte(s, i + 2) & 192) == 128
+                && (tp_byte(s, i + 3) & 192) == 128 {
+                i = i + 4;
+            } else {
+                valid = false;
+            };
+        } else if c == 244 {
+            if i + 3 < n && tp_byte(s, i + 1) >= 128 && tp_byte(s, i + 1) <= 143
+                && (tp_byte(s, i + 2) & 192) == 128
+                && (tp_byte(s, i + 3) & 192) == 128 {
+                i = i + 4;
+            } else {
+                valid = false;
+            };
+        } else {
+            valid = false;
+        };
+    }
+    return valid;
+}
+
+// Lossy UTF-8 decode (TextDecoder): invalid sequences become
+// U+FFFD. Mirrors the original's continuation-only length
+// checks (overlong/surrogate sequences with valid continuation
+// bytes are copied verbatim, bug-for-bug).
+fn tp_decode_lossy(bytes: Str) -> Str {
+    if tp_is_valid_utf8(bytes) { return bytes; };
+    let out: Str = str_empty();
+    let n: i64 = tp_len(bytes);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tp_byte(bytes, i);
+        let clen: i64 = 0;
+        if c < 128 {
+            clen = 1;
+        } else if c >= 194 && c <= 223 && i + 1 < n
+            && (tp_byte(bytes, i + 1) & 192) == 128 {
+            clen = 2;
+        } else if c >= 224 && c <= 239 && i + 1 < n && i + 2 < n
+            && (tp_byte(bytes, i + 1) & 192) == 128
+            && (tp_byte(bytes, i + 2) & 192) == 128 {
+            clen = 3;
+        } else if c >= 240 && c <= 244 && i + 1 < n && i + 2 < n && i + 3 < n
+            && (tp_byte(bytes, i + 1) & 192) == 128
+            && (tp_byte(bytes, i + 2) & 192) == 128
+            && (tp_byte(bytes, i + 3) & 192) == 128 {
+            clen = 4;
+        };
+        if clen == 0 {
+            let rep: Vec<u8> = Vec::new();
+            rep.push(239 as u8);
+            rep.push(191 as u8);
+            rep.push(189 as u8);
+            out = str_cat(out, str_from_vec(rep));
+            i = i + 1;
+        } else {
+            out = str_cat(out, tp_sub(bytes, i, clen));
+            i = i + clen;
+        };
+    }
+    return out;
+}
+
+// Tool_edit.normalize_codepoint mirror (TODO(G260)): returns
+// the replacement char code, or -1 for None.
+fn tp_normalize_codepoint(cp: i64) -> i64 {
+    if cp == 8216 || cp == 8217 || cp == 8218 || cp == 8219 { return 39; };
+    if cp == 8220 || cp == 8221 || cp == 8222 || cp == 8223 { return 34; };
+    if cp == 8208 || cp == 8209 || cp == 8210 || cp == 8211 || cp == 8212
+        || cp == 8213 || cp == 8722 {
+        return 45;
+    };
+    if cp == 160 || cp == 8194 || cp == 8195 || cp == 8196 || cp == 8197
+        || cp == 8198 || cp == 8199 || cp == 8200 || cp == 8201 || cp == 8202
+        || cp == 8239 || cp == 8287 || cp == 12288 {
+        return 32;
+    };
+    return -1;
+}
+
+fn tp_normalize_line(s: Str) -> Vec<i64> {
+    let cps: Vec<TpCp> = tp_codepoints(tp_trim(s));
+    let mapped: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let rep: i64 = tp_normalize_codepoint(cps[i].cp);
+        if rep >= 0 {
+            mapped.push(rep);
+        } else {
+            mapped.push(cps[i].cp);
+        };
+        i = i + 1;
+    }
+    return unicode_norm_decompose(mapped);
+}
+
+fn tp_i64_vec_equal(a: &Vec<i64>, b: &Vec<i64>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    let eq: bool = true;
+    while i < len(a) && eq {
+        if a[i] != b[i] { eq = false; };
+        i = i + 1;
+    }
+    return eq;
+}
+
+// ---------- constants ----------
+
+fn tp_name() -> Str { return tp_s("patch"); }
+fn tp_id() -> Str { return tp_s("opencode.tool.patch"); }
+fn tp_permission_action() -> Str { return tp_s("edit"); }
+fn tp_codemode() -> bool { return false; }
+
+fn tp_codemode_description() -> Str {
+    return tp_s("Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes).");
+}
+
+// packages/core/src/tool/patch.txt, verbatim (the non-breaking
+// hyphens are U+2011, as in the original).
+fn tp_description() -> Str {
+    return tp_s("Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\nIt is important to remember:\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n");
+}
+
+// packages/core/src/tool/patch-grammar.txt, verbatim.
+fn tp_grammar() -> Str {
+    return tp_s("start: begin_patch hunk+ end_patch\nbegin_patch: \"*** Begin Patch\" LF\nend_patch: \"*** End Patch\" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: \"*** Add File: \" filename LF add_line+\ndelete_hunk: \"*** Delete File: \" filename LF\nupdate_hunk: \"*** Update File: \" filename LF change_move? change?\n\nfilename: /(.+)/\nadd_line: \"+\" /(.*)/ LF -> line\n\nchange_move: \"*** Move to: \" filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: (\"@@\" | \"@@ \" /(.+)/) LF\nchange_line: (\"+\" | \"-\" | \" \") /(.*)/ LF\neof_line: \"*** End of File\" LF\n\n%import common.LF\n");
+}
+
+// ---------- parse (util/patch.ts) ----------
+
+struct TpChunk {
+    old_lines: Vec<Str>,
+    new_lines: Vec<Str>,
+    has_context: bool,
+    context: Str,
+    end_of_file: bool,
+}
+
+// kind: 0 = Add, 1 = Delete, 2 = Update.
+struct TpHunk {
+    kind: i64,
+    path: Str,
+    contents: Str,
+    has_move: bool,
+    move_path: Str,
+    chunks: Vec<TpChunk>,
+}
+
+struct TpParseRes {
+    ok: bool,
+    error: Str,
+    hunks: Vec<TpHunk>,
+}
+
+fn tp_empty_chunk() -> TpChunk {
+    return TpChunk {
+        old_lines: Vec::new(),
+        new_lines: Vec::new(),
+        has_context: false,
+        context: str_empty(),
+        end_of_file: false,
+    };
+}
+
+fn tp_hunk_path(hunk: &TpHunk) -> Str {
+    return hunk.path;
+}
+
+fn tp_boundary_error(boundary: Str) -> Str {
+    let marker: Str = tp_s("*** End Patch");
+    if str_equal(boundary, tp_s("first")) { marker = tp_s("*** Begin Patch"); };
+    return tp_cat4(tp_s("The "), boundary, tp_s(" line of the patch must be '"), str_cat(marker, tp_s("'")));
+}
+
+fn tp_invalid_hunk_reason(reason: Str, line_number: i64) -> Str {
+    return tp_cat4(tp_s("Invalid hunk at line "), tp_i64_str(line_number), tp_s(": "), reason);
+}
+
+fn tp_invalid_hunk(line: Str, line_number: i64) -> Str {
+    return tp_cat4(
+        tp_s("Invalid hunk at line "),
+        tp_i64_str(line_number),
+        tp_s(": '"),
+        tp_cat3(line, tp_s("' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'"), tp_s("")));
+}
+
+fn tp_is_boundary(line: Str) -> bool {
+    if str_equal(line, tp_s("*** End Patch")) { return true; };
+    if tp_starts_with(line, tp_s("*** Add File: ")) { return true; };
+    if tp_starts_with(line, tp_s("*** Delete File: ")) { return true; };
+    if tp_starts_with(line, tp_s("*** Update File: ")) { return true; };
+    return false;
+}
+
+fn tp_is_word_byte(c: i64) -> bool {
+    if c >= 97 && c <= 122 { return true; };
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 48 && c <= 57 { return true; };
+    if c == 95 { return true; };
+    return false;
+}
+
+fn tp_is_ascii_space_byte(c: i64) -> bool {
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+        return true;
+    };
+    return false;
+}
+
+// stripHeredoc wrapper: optional cat, <<WORD or <<'WORD', body, WORD.
+fn tp_strip_heredoc(input: Str) -> Str {
+    let n: i64 = tp_len(input);
+    let start: i64 = 0;
+    if tp_starts_with(input, tp_s("cat")) {
+        let i: i64 = 3;
+        while i < n && tp_is_ascii_space_byte(tp_byte(input, i)) {
+            i = i + 1;
+        }
+        if i > 3 && tp_starts_with(tp_sub(input, i, n - i), tp_s("<<")) {
+            start = i;
+        };
+    };
+    if !tp_starts_with(tp_sub(input, start, n - start), tp_s("<<")) {
+        return input;
+    };
+    let i: i64 = start + 2;
+    let quote: i64 = -1;
+    if i < n && (tp_byte(input, i) == 39 || tp_byte(input, i) == 34) {
+        quote = tp_byte(input, i);
+        i = i + 1;
+    };
+    let word_start: i64 = i;
+    while i < n && tp_is_word_byte(tp_byte(input, i)) {
+        i = i + 1;
+    }
+    if i == word_start { return input; };
+    let word: Str = tp_sub(input, word_start, i - word_start);
+    let quote_ok: bool = true;
+    if quote >= 0 {
+        if i < n && tp_byte(input, i) == quote {
+            i = i + 1;
+        } else {
+            quote_ok = false;
+        };
+    };
+    if !quote_ok { return input; };
+    while i < n && tp_is_ascii_space_byte(tp_byte(input, i)) && tp_byte(input, i) != 10 {
+        i = i + 1;
+    }
+    if i >= n || tp_byte(input, i) != 10 { return input; };
+    let body_start: i64 = i + 1;
+    let tail: Str = str_cat(tp_s("\n"), word);
+    let pos: i64 = body_start;
+    let found: i64 = -1;
+    while pos + tp_len(tail) <= n && found < 0 {
+        if str_equal(tp_sub(input, pos, tp_len(tail)), tail) {
+            let rest: Str = tp_sub(input, pos + tp_len(tail), n - pos - tp_len(tail));
+            let all_space: bool = true;
+            let j: i64 = 0;
+            while j < tp_len(rest) && all_space {
+                if !tp_is_ascii_space_byte(tp_byte(rest, j)) { all_space = false; };
+                j = j + 1;
+            }
+            if all_space { found = pos; };
+        };
+        if found < 0 { pos = pos + 1; };
+    }
+    if found < 0 { return input; };
+    return tp_sub(input, body_start, found - body_start);
+}
+
+struct TpAddRes {
+    ok: bool,
+    error: Str,
+    contents: Str,
+    next: i64,
+}
+
+fn tp_parse_add(lines: &Vec<Str>, start: i64, end_: i64, path: Str) -> TpAddRes {
+    let content: Str = str_empty();
+    let index: i64 = start;
+    let failed: bool = false;
+    let error: Str = str_empty();
+    while !failed && index < end_ && !tp_is_boundary(tp_trim(lines[index])) {
+        if !tp_starts_with(lines[index], tp_s("+")) {
+            let line: Str = tp_trim(lines[index]);
+            error = tp_invalid_hunk_reason(
+                tp_cat4(
+                    tp_s("Invalid Add File line for '"),
+                    path,
+                    tp_s("': expected a line starting with '+', got '"),
+                    str_cat(line, tp_s("'"))),
+                index + 1);
+            failed = true;
+        } else {
+            content = str_cat(content, tp_sub(lines[index], 1, tp_len(lines[index]) - 1));
+            content = str_cat(content, tp_s("\n"));
+            index = index + 1;
+        };
+    }
+    return TpAddRes { ok: !failed, error: error, contents: content, next: index };
+}
+
+struct TpUpdRes {
+    ok: bool,
+    error: Str,
+    chunks: Vec<TpChunk>,
+    next: i64,
+}
+
+fn tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64, path: Str, hunk_index: i64) -> TpUpdRes {
+    let chunks: Vec<TpChunk> = Vec::new();
+    let have_chunk: bool = false;
+    let cur_old: Vec<Str> = Vec::new();
+    let cur_new: Vec<Str> = Vec::new();
+    let cur_has_context: bool = false;
+    let cur_context: Str = str_empty();
+    let cur_eof: bool = false;
+    let index: i64 = start;
+    let after_eof: bool = false;
+    let failed: bool = false;
+    let error: Str = str_empty();
+    let finished: bool = false;
+    while !failed && !finished {
+        if index >= end_ {
+            finished = true;
+        } else {
+            let line: Str = lines[index];
+            let update_line: Str = tp_trim_end(line);
+            if after_eof && tp_len(update_line) == 0 {
+                index = index + 1;
+            } else if after_eof
+                && !str_equal(update_line, tp_s("@@"))
+                && !tp_starts_with(update_line, tp_s("@@ "))
+                && !tp_is_boundary(update_line) {
+                error = tp_invalid_hunk_reason(
+                    tp_cat3(tp_s("Expected update hunk to start with a @@ context marker, got: '"), line, tp_s("'")),
+                    index + 1);
+                failed = true;
+            } else if str_equal(update_line, tp_s("*** End of File")) {
+                if have_chunk && len(cur_old) == 0 && len(cur_new) == 0 {
+                    error = tp_invalid_hunk_reason(tp_s("Update hunk does not contain any lines"), index + 1);
+                    failed = true;
+                } else if have_chunk {
+                    cur_eof = true;
+                    after_eof = true;
+                    index = index + 1;
+                } else {
+                    index = index + 1;
+                };
+            } else if tp_is_boundary(update_line) {
+                finished = true;
+            } else if str_equal(update_line, tp_s("@@")) || tp_starts_with(update_line, tp_s("@@ ")) {
+                if have_chunk && len(cur_old) == 0 && len(cur_new) == 0 {
+                    error = tp_invalid_hunk_reason(
+                        tp_cat3(tp_s("Unexpected line found in update hunk: '"), line, tp_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)")),
+                        index + 1);
+                    failed = true;
+                } else {
+                    if have_chunk {
+                        chunks.push(TpChunk {
+                            old_lines: tp_clone_strs(&cur_old),
+                            new_lines: tp_clone_strs(&cur_new),
+                            has_context: cur_has_context,
+                            context: cur_context,
+                            end_of_file: cur_eof,
+                        });
+                    };
+                    cur_old = Vec::new();
+                    cur_new = Vec::new();
+                    cur_eof = false;
+                    if str_equal(update_line, tp_s("@@")) {
+                        cur_has_context = false;
+                        cur_context = str_empty();
+                    } else {
+                        cur_has_context = true;
+                        cur_context = tp_sub(update_line, 3, tp_len(update_line) - 3);
+                    };
+                    have_chunk = true;
+                    after_eof = false;
+                    index = index + 1;
+                };
+            } else {
+                if !have_chunk {
+                    have_chunk = true;
+                    cur_old = Vec::new();
+                    cur_new = Vec::new();
+                    cur_has_context = false;
+                    cur_context = str_empty();
+                    cur_eof = false;
+                };
+                if tp_len(line) == 0 {
+                    cur_old.push(str_empty());
+                    cur_new.push(str_empty());
+                    after_eof = false;
+                    index = index + 1;
+                } else if tp_starts_with(line, tp_s(" ")) {
+                    let rest: Str = tp_sub(line, 1, tp_len(line) - 1);
+                    cur_old.push(rest);
+                    cur_new.push(rest);
+                    after_eof = false;
+                    index = index + 1;
+                } else if tp_starts_with(line, tp_s("-")) {
+                    cur_old.push(tp_sub(line, 1, tp_len(line) - 1));
+                    after_eof = false;
+                    index = index + 1;
+                } else if tp_starts_with(line, tp_s("+")) {
+                    cur_new.push(tp_sub(line, 1, tp_len(line) - 1));
+                    after_eof = false;
+                    index = index + 1;
+                } else {
+                    let populated: bool = len(cur_old) > 0 || len(cur_new) > 0;
+                    if populated {
+                        error = tp_invalid_hunk_reason(
+                            tp_cat3(tp_s("Expected update hunk to start with a @@ context marker, got: '"), line, tp_s("'")),
+                            index + 1);
+                    } else {
+                        error = tp_invalid_hunk_reason(
+                            tp_cat3(tp_s("Unexpected line found in update hunk: '"), line, tp_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)")),
+                            index + 1);
+                    };
+                    failed = true;
+                };
+            };
+        };
+    }
+    if failed {
+        return TpUpdRes { ok: false, error: error, chunks: Vec::new(), next: index };
+    };
+    // finish(index)
+    if !have_chunk {
+        let err: Str = tp_invalid_hunk_reason(
+            tp_cat3(tp_s("Update file hunk for path '"), path, tp_s("' is empty")),
+            hunk_index + 1);
+        return TpUpdRes { ok: false, error: err, chunks: Vec::new(), next: index };
+    };
+    if len(cur_old) == 0 && len(cur_new) == 0 {
+        let line: Str = tp_trim(lines[index]);
+        let reason: Str = str_empty();
+        if str_equal(line, tp_s("*** End Patch")) {
+            reason = tp_s("Update hunk does not contain any lines");
+        } else {
+            reason = tp_cat3(tp_s("Unexpected line found in update hunk: '"), line, tp_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"));
+        };
+        let err: Str = tp_invalid_hunk_reason(reason, index + 1);
+        return TpUpdRes { ok: false, error: err, chunks: Vec::new(), next: index };
+    };
+    chunks.push(TpChunk {
+        old_lines: tp_clone_strs(&cur_old),
+        new_lines: tp_clone_strs(&cur_new),
+        has_context: cur_has_context,
+        context: cur_context,
+        end_of_file: cur_eof,
+    });
+    return TpUpdRes { ok: true, error: str_empty(), chunks: chunks, next: index };
+}
+
+struct TpHunkRes {
+    ok: bool,
+    error: Str,
+    hunk: TpHunk,
+    next: i64,
+}
+
+fn tp_empty_hunk() -> TpHunk {
+    return TpHunk {
+        kind: 0, path: str_empty(), contents: str_empty(),
+        has_move: false, move_path: str_empty(), chunks: Vec::new(),
+    };
+}
+
+fn tp_parse_add_hunk(lines: &Vec<Str>, index: i64, end_: i64, header: Str) -> TpHunkRes {
+    let path: Str = tp_trim(tp_sub(header, 14, tp_len(header) - 14));
+    let res: TpAddRes = tp_parse_add(lines, index + 1, end_, path);
+    if !res.ok {
+        return TpHunkRes { ok: false, error: res.error, hunk: tp_empty_hunk(), next: index };
+    };
+    return TpHunkRes {
+        ok: true, error: str_empty(), next: res.next,
+        hunk: TpHunk {
+            kind: 0, path: path, contents: res.contents,
+            has_move: false, move_path: str_empty(), chunks: Vec::new(),
+        },
+    };
+}
+
+fn tp_parse_delete_hunk(lines: &Vec<Str>, index: i64, end_: i64, count: i64, header: Str) -> TpHunkRes {
+    let path: Str = tp_trim(tp_sub(header, 17, tp_len(header) - 17));
+    let has_next: bool = index + 1 < count;
+    let next: Str = str_empty();
+    if has_next { next = tp_trim(lines[index + 1]); };
+    if has_next && index + 1 < end_ && !tp_is_boundary(next) {
+        let error: Str = str_empty();
+        if tp_starts_with(next, tp_s("*** ")) {
+            error = tp_invalid_hunk(next, index + 2);
+        } else {
+            error = tp_invalid_hunk_reason(
+                tp_cat4(tp_s("Unexpected line after Delete File '"), path, tp_s("': '"), tp_cat3(next, tp_s("'. Delete hunks do not contain body lines"), tp_s(""))),
+                index + 2);
+        };
+        return TpHunkRes { ok: false, error: error, hunk: tp_empty_hunk(), next: index };
+    };
+    return TpHunkRes {
+        ok: true, error: str_empty(), next: index + 1,
+        hunk: TpHunk {
+            kind: 1, path: path, contents: str_empty(),
+            has_move: false, move_path: str_empty(), chunks: Vec::new(),
+        },
+    };
+}
+
+fn tp_parse_update_hunk(lines: &Vec<Str>, index: i64, end_: i64, count: i64, header: Str) -> TpHunkRes {
+    let path: Str = tp_trim(tp_sub(header, 17, tp_len(header) - 17));
+    let next: i64 = index + 1;
+    while next < count && str_equal(tp_trim_end(lines[next]), tp_s("*** End of File")) {
+        next = next + 1;
+    }
+    let has_move: bool = false;
+    let move_path: Str = str_empty();
+    if next < count {
+        let move_line: Str = tp_trim_end(lines[next]);
+        if str_equal(move_line, tp_s("*** Move to:"))
+            || tp_starts_with(move_line, tp_s("*** Move to: ")) {
+            let mp: Str = str_empty();
+            if tp_len(move_line) > 13 {
+                mp = tp_trim(tp_sub(move_line, 13, tp_len(move_line) - 13));
+            };
+            if tp_len(mp) == 0 {
+                let error: Str = tp_invalid_hunk_reason(
+                    tp_cat3(tp_s("Move destination for '"), path, tp_s("' must not be empty")),
+                    next + 1);
+                return TpHunkRes { ok: false, error: error, hunk: tp_empty_hunk(), next: index };
+            };
+            has_move = true;
+            move_path = mp;
+            next = next + 1;
+        };
+    };
+    let res: TpUpdRes = tp_parse_update(lines, next, end_, path, index);
+    if !res.ok {
+        return TpHunkRes { ok: false, error: res.error, hunk: tp_empty_hunk(), next: index };
+    };
+    return TpHunkRes {
+        ok: true, error: str_empty(), next: res.next,
+        hunk: TpHunk {
+            kind: 2, path: path, contents: str_empty(),
+            has_move: has_move, move_path: move_path, chunks: res.chunks,
+        },
+    };
+}
+
+fn tp_parse(patch_text: Str) -> TpParseRes {
+    let raw_lines: Vec<Str> = tp_split_lines(tp_strip_heredoc(tp_trim(patch_text)));
+    let lines: Vec<Str> = Vec::new();
+    let li: i64 = 0;
+    while li < len(raw_lines) {
+        let line: Str = raw_lines[li];
+        if tp_ends_with(line, tp_s("\r")) {
+            lines.push(tp_sub(line, 0, tp_len(line) - 1));
+        } else {
+            lines.push(line);
+        };
+        li = li + 1;
+    }
+    let count: i64 = len(lines);
+    let begin_: i64 = -1;
+    if count > 0 && str_equal(tp_trim(lines[0]), tp_s("*** Begin Patch")) {
+        begin_ = 0;
+    };
+    let end_: i64 = -1;
+    if count > 0 && str_equal(tp_trim(lines[count - 1]), tp_s("*** End Patch")) {
+        end_ = count - 1;
+    };
+    if begin_ == -1 {
+        return TpParseRes { ok: false, error: tp_boundary_error(tp_s("first")), hunks: Vec::new() };
+    };
+    if end_ == -1 || begin_ >= end_ {
+        return TpParseRes { ok: false, error: tp_boundary_error(tp_s("last")), hunks: Vec::new() };
+    };
+    let hunks: Vec<TpHunk> = Vec::new();
+    let index: i64 = begin_ + 1;
+    let failed: bool = false;
+    let error: Str = str_empty();
+    while !failed && index < end_ {
+        let header: Str = tp_trim(lines[index]);
+        if index == begin_ + 1 && tp_starts_with(header, tp_s("*** Environment ID:"))
+            && tp_len(tp_trim(tp_sub(header, 19, tp_len(header) - 19))) > 0 {
+            index = index + 1;
+        } else if tp_starts_with(header, tp_s("*** Add File: ")) {
+            let res: TpHunkRes = tp_parse_add_hunk(&lines, index, end_, header);
+            if !res.ok { error = res.error; failed = true; }
+            else { hunks.push(res.hunk); index = res.next; };
+        } else if tp_starts_with(header, tp_s("*** Delete File: ")) {
+            let res: TpHunkRes = tp_parse_delete_hunk(&lines, index, end_, count, header);
+            if !res.ok { error = res.error; failed = true; }
+            else { hunks.push(res.hunk); index = res.next; };
+        } else if tp_starts_with(header, tp_s("*** Update File: ")) {
+            let res: TpHunkRes = tp_parse_update_hunk(&lines, index, end_, count, header);
+            if !res.ok { error = res.error; failed = true; }
+            else { hunks.push(res.hunk); index = res.next; };
+        } else {
+            error = tp_invalid_hunk(header, index + 1);
+            failed = true;
+        };
+    }
+    return TpParseRes { ok: !failed, error: error, hunks: hunks };
+}
+
+// ---------- derive (util/patch.ts) ----------
+
+// tier: 0 exact, 1 trim_end, 2 trim, 3 normalize_line.
+fn tp_seek_cmp(a: Str, b: Str, tier: i64) -> bool {
+    if tier == 0 { return str_equal(a, b); };
+    if tier == 1 { return str_equal(tp_trim_end(a), tp_trim_end(b)); };
+    if tier == 2 { return str_equal(tp_trim(a), tp_trim(b)); };
+    let na: Vec<i64> = tp_normalize_line(a);
+    let nb: Vec<i64> = tp_normalize_line(b);
+    return tp_i64_vec_equal(&na, &nb);
+}
+
+fn tp_seek_matches(lines: &Vec<Str>, pattern: &Vec<Str>, offset: i64, tier: i64) -> bool {
+    let i: i64 = 0;
+    let ok: bool = true;
+    while i < len(pattern) && ok {
+        if !tp_seek_cmp(lines[offset + i], pattern[i], tier) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn tp_seek(lines: &Vec<Str>, pattern: &Vec<Str>, start: i64, eof: bool) -> i64 {
+    let n: i64 = len(lines);
+    let m: i64 = len(pattern);
+    if m == 0 { return -1; };
+    if eof {
+        let offset: i64 = n - m;
+        if offset < start { return -1; };
+        let tier: i64 = 0;
+        let found: bool = false;
+        while tier < 4 && !found {
+            if tp_seek_matches(lines, pattern, offset, tier) { found = true; };
+            tier = tier + 1;
+        }
+        if found { return offset; };
+        return -1;
+    };
+    let tier: i64 = 0;
+    let result: i64 = -1;
+    while tier < 4 && result < 0 {
+        let offset: i64 = start;
+        while offset <= n - m && result < 0 {
+            if tp_seek_matches(lines, pattern, offset, tier) {
+                result = offset;
+            } else {
+                offset = offset + 1;
+            };
+        }
+        tier = tier + 1;
+    }
+    return result;
+}
+
+fn tp_drop_last(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) - 1 {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TpRepl {
+    start: i64,
+    remove: i64,
+    insert: Vec<Str>,
+}
+
+struct TpReplRes {
+    ok: bool,
+    error: Str,
+    repls: Vec<TpRepl>,
+}
+
+fn tp_compute_replacements(lines: &Vec<Str>, path: Str, chunks: &Vec<TpChunk>) -> TpReplRes {
+    let repls: Vec<TpRepl> = Vec::new();
+    let line_index: i64 = 0;
+    let ci: i64 = 0;
+    let failed: bool = false;
+    let error: Str = str_empty();
+    while ci < len(chunks) && !failed {
+        let chunk: TpChunk = chunks[ci];
+        let ctx_failed: bool = false;
+        if chunk.has_context {
+            let single: Vec<Str> = Vec::new();
+            single.push(chunk.context);
+            let found: i64 = tp_seek(lines, &single, line_index, false);
+            if found == -1 {
+                error = tp_cat4(tp_s("Failed to find context '"), chunk.context, tp_s("' in "), path);
+                ctx_failed = true;
+                failed = true;
+            } else {
+                line_index = found + 1;
+            };
+        };
+        if !ctx_failed {
+            if len(chunk.old_lines) == 0 {
+                repls.push(TpRepl {
+                    start: len(lines),
+                    remove: 0,
+                    insert: tp_clone_strs(&chunk.new_lines),
+                });
+            } else {
+                let found: i64 = tp_seek(lines, &chunk.old_lines, line_index, chunk.end_of_file);
+                let old_lines: Vec<Str> = tp_clone_strs(&chunk.old_lines);
+                let new_lines: Vec<Str> = tp_clone_strs(&chunk.new_lines);
+                if found == -1 && len(chunk.old_lines) > 0
+                    && tp_len(chunk.old_lines[len(chunk.old_lines) - 1]) == 0 {
+                    old_lines = tp_drop_last(&chunk.old_lines);
+                    if len(chunk.new_lines) > 0
+                        && tp_len(chunk.new_lines[len(chunk.new_lines) - 1]) == 0 {
+                        new_lines = tp_drop_last(&chunk.new_lines);
+                    };
+                    found = tp_seek(lines, &old_lines, line_index, chunk.end_of_file);
+                };
+                if found == -1 {
+                    let all_blank: bool = true;
+                    let bi: i64 = 0;
+                    while bi < len(chunk.old_lines) && all_blank {
+                        if tp_len(chunk.old_lines[bi]) > 0 { all_blank = false; };
+                        bi = bi + 1;
+                    }
+                    if all_blank {
+                        let expected: Str = tp_s("an expected blank line");
+                        if len(chunk.old_lines) != 1 {
+                            expected = tp_cat3(tp_i64_str(len(chunk.old_lines)), tp_s(" consecutive blank lines"), tp_s(""));
+                        };
+                        error = tp_cat4(tp_s("Failed to find "), expected, tp_s(" in "), path);
+                    } else {
+                        error = tp_cat4(
+                            tp_s("Failed to find expected lines in "),
+                            path,
+                            tp_s(":\n"),
+                            tp_join(&chunk.old_lines, tp_s("\n")));
+                    };
+                    failed = true;
+                } else {
+                    line_index = found + len(old_lines);
+                    repls.push(TpRepl {
+                        start: found,
+                        remove: len(old_lines),
+                        insert: new_lines,
+                    });
+                };
+            };
+        };
+        ci = ci + 1;
+    }
+    if failed {
+        return TpReplRes { ok: false, error: error, repls: Vec::new() };
+    };
+    // List.stable_sort by start: stable bubble (swap only on >).
+    let swapped: bool = true;
+    while swapped {
+        swapped = false;
+        let i: i64 = 0;
+        while i < len(repls) - 1 {
+            if repls[i].start > repls[i + 1].start {
+                let tmp: TpRepl = repls[i];
+                repls[i] = repls[i + 1];
+                repls[i + 1] = tmp;
+                swapped = true;
+            };
+            i = i + 1;
+        }
+    }
+    return TpReplRes { ok: true, error: str_empty(), repls: repls };
+}
+
+struct TpDeriveRes {
+    ok: bool,
+    error: Str,
+    content: Str,
+    bom: bool,
+}
+
+fn tp_derive(path: Str, chunks: &Vec<TpChunk>, original: Str) -> TpDeriveRes {
+    let source: TpBom = tp_split_bom(original);
+    let lines: Vec<Str> = tp_split_lines(source.text);
+    if len(lines) > 0 && tp_len(lines[len(lines) - 1]) == 0 {
+        lines = tp_drop_last(&lines);
+    };
+    let res: TpReplRes = tp_compute_replacements(&lines, path, chunks);
+    if !res.ok {
+        return TpDeriveRes { ok: false, error: res.error, content: str_empty(), bom: false };
+    };
+    // Apply replacements in reverse order.
+    let ri: i64 = len(res.repls) - 1;
+    while ri >= 0 {
+        let start: i64 = res.repls[ri].start;
+        let remove: i64 = res.repls[ri].remove;
+        let next: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(lines) {
+            if i < start { next.push(lines[i]); };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(res.repls[ri].insert) {
+            next.push(res.repls[ri].insert[j]);
+            j = j + 1;
+        }
+        i = 0;
+        while i < len(lines) {
+            if i >= start + remove { next.push(lines[i]); };
+            i = i + 1;
+        }
+        lines = next;
+        ri = ri - 1;
+    }
+    let joined: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(lines) {
+        joined = str_cat(joined, lines[i]);
+        joined = str_cat(joined, tp_s("\n"));
+        i = i + 1;
+    }
+    let next_split: TpBom = tp_split_bom(joined);
+    return TpDeriveRes {
+        ok: true,
+        error: str_empty(),
+        content: next_split.text,
+        bom: source.bom || next_split.bom,
+    };
+}
+
+// ---------- Tool_edit.file_diff mirror (TODO(G260)) ----------
+
+// status: 0 Added, 1 Deleted, 2 Modified.
+struct TpFileDiff {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: i64,
+}
+
+fn tp_status_to_string(status: i64) -> Str {
+    if status == 0 { return tp_s("added"); };
+    if status == 1 { return tp_s("deleted"); };
+    return tp_s("modified");
+}
+
+struct TpSlice {
+    off: i64,
+    len: i64,
+    hash: i64,
+}
+
+fn tp_slice_lines(text: Str) -> Vec<TpSlice> {
+    let out: Vec<TpSlice> = Vec::new();
+    let n: i64 = tp_len(text);
+    let start: i64 = 0;
+    while start < n {
+        let nl: i64 = -1;
+        let i: i64 = start;
+        while i < n && nl < 0 {
+            if tp_byte(text, i) == 10 { nl = i; };
+            i = i + 1;
+        }
+        let slen: i64 = n - start;
+        if nl >= 0 { slen = nl + 1 - start; };
+        let hash: i64 = 2166136261;
+        let j: i64 = start;
+        while j < start + slen {
+            hash = ((hash ^ tp_byte(text, j)) * 16777619) & 1073741823;
+            j = j + 1;
+        }
+        out.push(TpSlice { off: start, len: slen, hash: hash });
+        start = start + slen;
+    }
+    return out;
+}
+
+fn tp_slice_equal(before: Str, after: Str, a: TpSlice, b: TpSlice) -> bool {
+    if a.len != b.len { return false; };
+    if a.hash != b.hash { return false; };
+    let i: i64 = 0;
+    let eq: bool = true;
+    while i < a.len && eq {
+        if tp_byte(before, a.off + i) != tp_byte(after, b.off + i) { eq = false; };
+        i = i + 1;
+    }
+    return eq;
+}
+
+// op kind: 0 Keep_i, 1 Add_i, 2 Remove_i.
+struct TpOp {
+    kind: i64,
+    idx: i64,
+}
+
+fn tp_lcs_row(before: Str, after: Str, sa: &Vec<TpSlice>, sb: &Vec<TpSlice>, alo: i64, ahi: i64, blo: i64, bhi: i64, reverse: bool) -> Vec<i64> {
+    let width: i64 = bhi - blo;
+    let row: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k <= width {
+        row.push(0);
+        k = k + 1;
+    }
+    let i: i64 = alo;
+    while i < ahi {
+        let ai: i64 = i;
+        if reverse { ai = ahi - 1 - (i - alo); };
+        let prev: i64 = 0;
+        let j: i64 = 1;
+        while j <= width {
+            let bj: i64 = blo + j - 1;
+            if reverse { bj = bhi - j; };
+            let tmp: i64 = row[j];
+            if tp_slice_equal(before, after, sa[ai], sb[bj]) {
+                row[j] = prev + 1;
+            } else if row[j] >= row[j - 1] {
+                row[j] = row[j];
+            } else {
+                row[j] = row[j - 1];
+            };
+            prev = tmp;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return row;
+}
+
+fn tp_diff_solve(before: Str, after: Str, sa: &Vec<TpSlice>, sb: &Vec<TpSlice>, alo: i64, ahi: i64, blo: i64, bhi: i64, ops: Vec<TpOp>) -> Vec<TpOp> {
+    let out: Vec<TpOp> = ops;
+    if alo >= ahi {
+        let j: i64 = blo;
+        while j < bhi {
+            out.push(TpOp { kind: 1, idx: j });
+            j = j + 1;
+        }
+        return out;
+    };
+    if blo >= bhi {
+        let i: i64 = alo;
+        while i < ahi {
+            out.push(TpOp { kind: 2, idx: i });
+            i = i + 1;
+        }
+        return out;
+    };
+    if ahi - alo == 1 {
+        let found: i64 = -1;
+        let j: i64 = blo;
+        while j < bhi && found < 0 {
+            if tp_slice_equal(before, after, sa[alo], sb[j]) { found = j; };
+            j = j + 1;
+        }
+        if found < 0 {
+            out.push(TpOp { kind: 2, idx: alo });
+            let k: i64 = blo;
+            while k < bhi {
+                out.push(TpOp { kind: 1, idx: k });
+                k = k + 1;
+            }
+        } else {
+            let k: i64 = blo;
+            while k < found {
+                out.push(TpOp { kind: 1, idx: k });
+                k = k + 1;
+            }
+            out.push(TpOp { kind: 0, idx: alo });
+            k = found + 1;
+            while k < bhi {
+                out.push(TpOp { kind: 1, idx: k });
+                k = k + 1;
+            }
+        };
+        return out;
+    };
+    let mid: i64 = (alo + ahi) / 2;
+    let left: Vec<i64> = tp_lcs_row(before, after, sa, sb, alo, mid, blo, bhi, false);
+    let right: Vec<i64> = tp_lcs_row(before, after, sa, sb, mid, ahi, blo, bhi, true);
+    let width: i64 = bhi - blo;
+    let best: i64 = 0;
+    let best_score: i64 = -1;
+    let k: i64 = 0;
+    while k <= width {
+        let score: i64 = left[k] + right[width - k];
+        if score > best_score {
+            best_score = score;
+            best = k;
+        };
+        k = k + 1;
+    }
+    let out2: Vec<TpOp> = tp_diff_solve(before, after, sa, sb, alo, mid, blo, blo + best, out);
+    return tp_diff_solve(before, after, sa, sb, mid, ahi, blo + best, bhi, out2);
+}
+
+fn tp_diff_index_ops(before: Str, after: Str, sa: &Vec<TpSlice>, sb: &Vec<TpSlice>) -> Vec<TpOp> {
+    let na: i64 = len(sa);
+    let nb: i64 = len(sb);
+    let prefix: i64 = 0;
+    while prefix < na && prefix < nb
+        && tp_slice_equal(before, after, sa[prefix], sb[prefix]) {
+        prefix = prefix + 1;
+    }
+    let suffix: i64 = 0;
+    while suffix < na - prefix && suffix < nb - prefix
+        && tp_slice_equal(before, after, sa[na - 1 - suffix], sb[nb - 1 - suffix]) {
+        suffix = suffix + 1;
+    }
+    let ops: Vec<TpOp> = Vec::new();
+    let i: i64 = 0;
+    while i < prefix {
+        ops.push(TpOp { kind: 0, idx: i });
+        i = i + 1;
+    }
+    let alo: i64 = prefix;
+    let ahi: i64 = na - suffix;
+    let blo: i64 = prefix;
+    let bhi: i64 = nb - suffix;
+    if ahi - alo > 0 && bhi - blo > 0 && (ahi - alo) * (bhi - blo) > 16000000 {
+        let r: i64 = alo;
+        while r < ahi {
+            ops.push(TpOp { kind: 2, idx: r });
+            r = r + 1;
+        }
+        let a: i64 = blo;
+        while a < bhi {
+            ops.push(TpOp { kind: 1, idx: a });
+            a = a + 1;
+        }
+    } else {
+        ops = tp_diff_solve(before, after, sa, sb, alo, ahi, blo, bhi, ops);
+    };
+    let s: i64 = 0;
+    while s < suffix {
+        ops.push(TpOp { kind: 0, idx: ahi + s });
+        s = s + 1;
+    }
+    return ops;
+}
+
+fn tp_patch_header(file: Str) -> Str {
+    let eqs: Str = str_empty();
+    let i: i64 = 0;
+    while i < 67 {
+        eqs = str_cat(eqs, tp_s("="));
+        i = i + 1;
+    }
+    return tp_cat4(tp_s("Index: "), file, tp_s("\n"), tp_cat4(eqs, tp_s("\n--- "), file, tp_cat3(tp_s("\n+++ "), file, tp_s("\n"))));
+}
+
+fn tp_range_text(start: i64, count: i64) -> Str {
+    if count == 1 { return tp_i64_str(start); };
+    return tp_cat3(tp_i64_str(start), tp_s(","), tp_i64_str(count));
+}
+
+struct TpGroup {
+    first: i64,
+    last: i64,
+}
+
+fn tp_structured_patch(file: Str, before: Str, after: Str) -> TpFileDiff {
+    let sa: Vec<TpSlice> = tp_slice_lines(before);
+    let sb: Vec<TpSlice> = tp_slice_lines(after);
+    let ops: Vec<TpOp> = tp_diff_index_ops(before, after, &sa, &sb);
+    let total: i64 = len(ops);
+    let old_no: Vec<i64> = Vec::new();
+    let new_no: Vec<i64> = Vec::new();
+    let additions: i64 = 0;
+    let deletions: i64 = 0;
+    let old_line: i64 = 1;
+    let new_line: i64 = 1;
+    let i: i64 = 0;
+    while i < total {
+        old_no.push(old_line);
+        new_no.push(new_line);
+        if ops[i].kind == 0 {
+            old_line = old_line + 1;
+            new_line = new_line + 1;
+        } else if ops[i].kind == 2 {
+            deletions = deletions + 1;
+            old_line = old_line + 1;
+        } else {
+            additions = additions + 1;
+            new_line = new_line + 1;
+        };
+        i = i + 1;
+    }
+    let changes: Vec<i64> = Vec::new();
+    i = 0;
+    while i < total {
+        if ops[i].kind != 0 { changes.push(i); };
+        i = i + 1;
+    }
+    if len(changes) == 0 {
+        return TpFileDiff {
+            file: file,
+            patch: tp_patch_header(file),
+            additions: 0,
+            deletions: 0,
+            status: 2,
+        };
+    };
+    let groups: Vec<TpGroup> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(changes) {
+        let index: i64 = changes[ci];
+        if len(groups) > 0 && index - groups[len(groups) - 1].last <= 9 {
+            groups[len(groups) - 1].last = index;
+        } else {
+            groups.push(TpGroup { first: index, last: index });
+        };
+        ci = ci + 1;
+    }
+    let buf: Str = tp_patch_header(file);
+    let gi: i64 = 0;
+    while gi < len(groups) {
+        let from: i64 = groups[gi].first - 4;
+        if from < 0 { from = 0; };
+        let upto: i64 = groups[gi].last + 4;
+        if upto > total - 1 { upto = total - 1; };
+        let old_count: i64 = 0;
+        let new_count: i64 = 0;
+        let j: i64 = from;
+        while j <= upto {
+            if ops[j].kind == 1 {
+                new_count = new_count + 1;
+            } else if ops[j].kind == 2 {
+                old_count = old_count + 1;
+            } else {
+                old_count = old_count + 1;
+                new_count = new_count + 1;
+            };
+            j = j + 1;
+        }
+        let old_start: i64 = old_no[from];
+        if old_count == 0 { old_start = old_no[from] - 1; };
+        let new_start: i64 = new_no[from];
+        if new_count == 0 { new_start = new_no[from] - 1; };
+        buf = str_cat(buf, tp_cat4(tp_s("@@ -"), tp_range_text(old_start, old_count), tp_s(" +"), tp_cat3(tp_range_text(new_start, new_count), tp_s(" @@\n"), tp_s(""))));
+        j = from;
+        while j <= upto {
+            let sign: Str = tp_s(" ");
+            let src: Str = before;
+            let slice: TpSlice = sa[0];
+            if ops[j].kind == 0 {
+                sign = tp_s(" ");
+                src = before;
+                slice = sa[ops[j].idx];
+            } else if ops[j].kind == 2 {
+                sign = tp_s("-");
+                src = before;
+                slice = sa[ops[j].idx];
+            } else {
+                sign = tp_s("+");
+                src = after;
+                slice = sb[ops[j].idx];
+            };
+            buf = str_cat(buf, sign);
+            buf = str_cat(buf, tp_sub(src, slice.off, slice.len));
+            if slice.len == 0 || tp_byte(src, slice.off + slice.len - 1) != 10 {
+                buf = str_cat(buf, tp_s("\n\\ No newline at end of file\n"));
+            };
+            j = j + 1;
+        }
+        gi = gi + 1;
+    }
+    return TpFileDiff {
+        file: file,
+        patch: buf,
+        additions: additions,
+        deletions: deletions,
+        status: 2,
+    };
+}
+
+fn tp_whole_diff(file: Str, before: Str, after: Str, status: i64) -> TpFileDiff {
+    let header: Str = tp_patch_header(file);
+    let added: bool = tp_len(before) == 0;
+    let text: Str = before;
+    if added { text = after; };
+    if tp_len(text) == 0 {
+        return TpFileDiff { file: file, patch: header, additions: 0, deletions: 0, status: status };
+    };
+    let sign: Str = tp_s("-");
+    if added { sign = tp_s("+"); };
+    let ended: bool = tp_byte(text, tp_len(text) - 1) == 10;
+    let body_len: i64 = tp_len(text);
+    if ended { body_len = tp_len(text) - 1; };
+    let count: i64 = 1;
+    let i: i64 = 0;
+    while i < body_len {
+        if tp_byte(text, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    let range: Str = str_empty();
+    if added {
+        range = tp_cat3(tp_s("@@ -0,0 +1,"), tp_i64_str(count), tp_s(" @@"));
+    } else {
+        range = tp_cat3(tp_s("@@ -1,"), tp_i64_str(count), tp_s(" +0,0 @@"));
+    };
+    let buf: Str = str_cat(str_cat(header, range), tp_s("\n"));
+    buf = str_cat(buf, sign);
+    let segment: i64 = 0;
+    i = 0;
+    while i < body_len {
+        if tp_byte(text, i) == 10 {
+            buf = str_cat(buf, tp_sub(text, segment, i + 1 - segment));
+            buf = str_cat(buf, sign);
+            segment = i + 1;
+        };
+        i = i + 1;
+    }
+    buf = str_cat(buf, tp_sub(text, segment, body_len - segment));
+    buf = str_cat(buf, tp_s("\n"));
+    if !ended {
+        buf = str_cat(buf, tp_s("\\ No newline at end of file\n"));
+    };
+    let additions: i64 = 0;
+    let deletions: i64 = 0;
+    if added { additions = count; } else { deletions = count; };
+    return TpFileDiff {
+        file: file,
+        patch: buf,
+        additions: additions,
+        deletions: deletions,
+        status: status,
+    };
+}
+
+fn tp_file_diff(status: i64, file: Str, before: Str, after: Str) -> TpFileDiff {
+    if tp_len(before) == 0 || tp_len(after) == 0 {
+        return tp_whole_diff(file, before, after, status);
+    };
+    let d: TpFileDiff = tp_structured_patch(file, before, after);
+    return TpFileDiff {
+        file: d.file,
+        patch: d.patch,
+        additions: d.additions,
+        deletions: d.deletions,
+        status: status,
+    };
+}
+
+// ---------- host faces (TODO(G262), TODO(G263)) ----------
+
+// Unix error codes used by the host face.
+fn tp_errno_enoent() -> i64 { return 1; }
+fn tp_errno_enotdir() -> i64 { return 2; }
+fn tp_errno_eisdir() -> i64 { return 3; }
+fn tp_errno_eacces() -> i64 { return 4; }
+fn tp_errno_eperm() -> i64 { return 5; }
+fn tp_errno_eexist() -> i64 { return 6; }
+fn tp_errno_enospc() -> i64 { return 7; }
+fn tp_errno_erofs() -> i64 { return 8; }
+fn tp_errno_eloop() -> i64 { return 9; }
+fn tp_errno_enametoolong() -> i64 { return 10; }
+fn tp_errno_eio() -> i64 { return 11; }
+fn tp_errno_enotempty() -> i64 { return 12; }
+fn tp_errno_einval() -> i64 { return 13; }
+fn tp_errno_exdev() -> i64 { return 14; }
+
+// Unix.error_message (libc strerror) mirror for host errors.
+fn tp_strerror(code: i64) -> Str {
+    if code == 1 { return tp_s("No such file or directory"); };
+    if code == 2 { return tp_s("Not a directory"); };
+    if code == 3 { return tp_s("Is a directory"); };
+    if code == 4 { return tp_s("Permission denied"); };
+    if code == 5 { return tp_s("Operation not permitted"); };
+    if code == 6 { return tp_s("File exists"); };
+    if code == 7 { return tp_s("No space left on device"); };
+    if code == 8 { return tp_s("Read-only file system"); };
+    if code == 9 { return tp_s("Too many levels of symbolic links"); };
+    if code == 10 { return tp_s("File name too long"); };
+    if code == 12 { return tp_s("Directory not empty"); };
+    if code == 13 { return tp_s("Invalid argument"); };
+    if code == 14 { return tp_s("Invalid cross-device link"); };
+    return tp_s("Input/output error");
+}
+
+fn tp_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        let c: i64 = tp_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Environment.Failed cause message, node:fs shaped:
+// "EACCES: permission denied, open '<path>'".
+fn tp_cause_message(code: i64, msg: Str, syscall: Str, path: Str) -> Str {
+    let name: Str = tp_s("EIO");
+    if code == 4 { name = tp_s("EACCES"); }
+    else if code == 5 { name = tp_s("EPERM"); }
+    else if code == 2 { name = tp_s("ENOTDIR"); }
+    else if code == 3 { name = tp_s("EISDIR"); }
+    else if code == 1 { name = tp_s("ENOENT"); }
+    else if code == 6 { name = tp_s("EEXIST"); }
+    else if code == 7 { name = tp_s("ENOSPC"); }
+    else if code == 8 { name = tp_s("EROFS"); }
+    else if code == 9 { name = tp_s("ELOOP"); }
+    else if code == 10 { name = tp_s("ENAMETOOLONG"); };
+    return tp_cat4(name, tp_s(": "), tp_lowercase_ascii(msg), tp_cat4(tp_s(", "), syscall, tp_s(" '"), str_cat(path, tp_s("'"))));
+}
+
+// Tool_read.dirname mirror (TODO(G260)).
+fn tp_dirname(path: Str) -> Str {
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < tp_len(path) {
+        if tp_byte(path, i) == 47 { idx = i; };
+        i = i + 1;
+    }
+    if idx < 0 { return tp_s("."); };
+    if idx == 0 { return tp_s("/"); };
+    return tp_sub(path, 0, idx);
+}
+
+fn tp_basename(path: Str) -> Str {
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < tp_len(path) {
+        if tp_byte(path, i) == 47 { idx = i; };
+        i = i + 1;
+    }
+    if idx < 0 { return path; };
+    return tp_sub(path, idx + 1, tp_len(path) - idx - 1);
+}
+
+// entry kind: 1 regular, 2 directory, 3 symlink, 4 other.
+// mode: owner permission bits (r=256, w=128, x=64); the host
+// process owns every entry, mirroring the differential's
+// unprivileged oracle user (TODO(G262)).
+struct TpFsEntry {
+    path: Str,
+    kind: i64,
+    target: Str,
+    content: Str,
+    mode: i64,
+}
+
+// scripted host error: op 1 stat, 2 lstat, 3 read, 4 write,
+// 5 mkdir, 6 unlink, 7 rename. is_sys selects the Sys_error
+// face (message "path: strerror") over the Unix_error face.
+struct TpScript {
+    op: i64,
+    path: Str,
+    is_sys: bool,
+    code: i64,
+}
+
+struct TpFs {
+    entries: Vec<TpFsEntry>,
+    scripts: Vec<TpScript>,
+}
+
+struct TpFsRes {
+    fs: TpFs,
+    ok: bool,
+    is_sys: bool,
+    code: i64,
+    msg: Str,
+    err_fn: Str,
+    err_arg: Str,
+    kind: i64,
+    content: Str,
+}
+
+fn tp_fs_ok(fs: TpFs) -> TpFsRes {
+    return TpFsRes {
+        fs: fs, ok: true, is_sys: false, code: 0, msg: str_empty(),
+        err_fn: str_empty(), err_arg: str_empty(), kind: 0, content: str_empty(),
+    };
+}
+
+fn tp_fs_unix_err(fs: TpFs, code: i64, fn_name: Str, arg: Str) -> TpFsRes {
+    return TpFsRes {
+        fs: fs, ok: false, is_sys: false, code: code, msg: tp_strerror(code),
+        err_fn: fn_name, err_arg: arg, kind: 0, content: str_empty(),
+    };
+}
+
+fn tp_fs_sys_err(fs: TpFs, path: Str, code: i64) -> TpFsRes {
+    return TpFsRes {
+        fs: fs, ok: false, is_sys: true, code: code,
+        msg: tp_cat3(path, tp_s(": "), tp_strerror(code)),
+        err_fn: str_empty(), err_arg: str_empty(), kind: 0, content: str_empty(),
+    };
+}
+
+fn tp_fs_find(fs: &TpFs, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(fs.entries[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tp_fs_script(fs: &TpFs, op: i64, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fs.scripts) {
+        if fs.scripts[i].op == op && str_equal(fs.scripts[i].path, path) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct TpScriptRes {
+    has: bool,
+    res: TpFsRes,
+}
+
+fn tp_fs_script_res(fs: TpFs, op: i64, path: Str, fn_name: Str) -> TpScriptRes {
+    let si: i64 = tp_fs_script(&fs, op, path);
+    if si < 0 {
+        return TpScriptRes { has: false, res: tp_fs_ok(fs) };
+    };
+    let code: i64 = fs.scripts[si].code;
+    if fs.scripts[si].is_sys {
+        return TpScriptRes { has: true, res: tp_fs_sys_err(fs, path, code) };
+    };
+    return TpScriptRes { has: true, res: tp_fs_unix_err(fs, code, fn_name, path) };
+}
+
+fn tp_fs_normalize(path: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= tp_len(path) {
+        if i == tp_len(path) || tp_byte(path, i) == 47 {
+            let part: Str = tp_sub(path, start, i - start);
+            if tp_len(part) == 0 || str_equal(part, tp_s(".")) {
+            } else if str_equal(part, tp_s("..")) {
+                if len(parts) > 0 {
+                    let dropped: Str = parts.pop().unwrap();
+                };
+            } else {
+                parts.push(part);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    let out: Str = tp_s("/");
+    let j: i64 = 0;
+    while j < len(parts) {
+        if j > 0 { out = str_cat(out, tp_s("/")); };
+        out = str_cat(out, parts[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn tp_fs_split(path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= tp_len(path) {
+        if i == tp_len(path) || tp_byte(path, i) == 47 {
+            let part: Str = tp_sub(path, start, i - start);
+            if tp_len(part) > 0 { out.push(part); };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TpLookup {
+    found: bool,
+    idx: i64,
+    final_path: Str,
+    err_code: i64,
+}
+
+fn tp_lookup_err(code: i64) -> TpLookup {
+    return TpLookup { found: false, idx: -1, final_path: str_empty(), err_code: code };
+}
+
+// One component walk of tp_fs_lookup: returns a lookup with
+// err_code -2 when a symlink restart is needed (final_path
+// holds the restarted path).
+fn tp_fs_walk(fs: &TpFs, current: Str, follow_final: bool, depth: i64) -> TpLookup {
+    let comps: Vec<Str> = tp_fs_split(current);
+    let cur: Str = str_empty();
+    let ci: i64 = 0;
+    while ci < len(comps) {
+        let comp: Str = comps[ci];
+        if tp_len(comp) > 255 {
+            return tp_lookup_err(10);
+        };
+        cur = str_cat(str_cat(cur, tp_s("/")), comp);
+        let idx: i64 = tp_fs_find(fs, cur);
+        if idx < 0 {
+            return tp_lookup_err(1);
+        };
+        let kind: i64 = fs.entries[idx].kind;
+        let last: bool = ci == len(comps) - 1;
+        if kind == 3 && (!last || follow_final) {
+            if depth + 1 > 40 {
+                return tp_lookup_err(9);
+            };
+            let target: Str = fs.entries[idx].target;
+            let resolved: Str = target;
+            if !tp_starts_with(target, tp_s("/")) {
+                resolved = tp_fs_normalize(tp_cat3(tp_dirname(cur), tp_s("/"), target));
+            } else {
+                resolved = tp_fs_normalize(target);
+            };
+            let rest: Str = str_empty();
+            let rj: i64 = ci + 1;
+            while rj < len(comps) {
+                rest = str_cat(str_cat(rest, tp_s("/")), comps[rj]);
+                rj = rj + 1;
+            }
+            return TpLookup { found: false, idx: -1, final_path: str_cat(resolved, rest), err_code: -2 };
+        };
+        if !last && kind != 2 {
+            return tp_lookup_err(2);
+        };
+        if !last && kind == 2 && (fs.entries[idx].mode & 64) == 0 {
+            return tp_lookup_err(4);
+        };
+        if last {
+            return TpLookup { found: true, idx: idx, final_path: cur, err_code: 0 };
+        };
+        ci = ci + 1;
+    }
+    return tp_lookup_err(1);
+}
+
+// Kernel-style lookup: intermediate symlinks always followed,
+// the final component followed only when follow_final holds.
+fn tp_fs_lookup(fs: &TpFs, path: Str, follow_final: bool) -> TpLookup {
+    let current: Str = path;
+    let depth: i64 = 0;
+    let done: bool = false;
+    let result: TpLookup = tp_lookup_err(1);
+    while !done {
+        if str_equal(current, tp_s("/")) {
+            let idx: i64 = tp_fs_find(fs, tp_s("/"));
+            if idx >= 0 {
+                result = TpLookup { found: true, idx: idx, final_path: tp_s("/"), err_code: 0 };
+            } else {
+                result = TpLookup { found: true, idx: -2, final_path: tp_s("/"), err_code: 0 };
+            };
+            done = true;
+        } else {
+            let walked: TpLookup = tp_fs_walk(fs, current, follow_final, depth);
+            if walked.err_code == -2 {
+                current = walked.final_path;
+                depth = depth + 1;
+            } else {
+                result = walked;
+                done = true;
+            };
+        };
+    }
+    return result;
+}
+
+struct TpParent {
+    ok: bool,
+    candidate: Str,
+    err_code: i64,
+    parent_mode: i64,
+}
+
+fn tp_fs_resolve_parent(fs: &TpFs, path: Str) -> TpParent {
+    let parent: Str = tp_dirname(path);
+    let base: Str = tp_basename(path);
+    if tp_len(base) > 255 {
+        return TpParent { ok: false, candidate: str_empty(), err_code: 10, parent_mode: 0 };
+    };
+    let look: TpLookup = tp_fs_lookup(fs, parent, true);
+    if !look.found {
+        return TpParent { ok: false, candidate: str_empty(), err_code: look.err_code, parent_mode: 0 };
+    };
+    let kind: i64 = 2;
+    let parent_mode: i64 = 493;
+    if look.idx >= 0 {
+        kind = fs.entries[look.idx].kind;
+        parent_mode = fs.entries[look.idx].mode;
+    };
+    if kind != 2 {
+        return TpParent { ok: false, candidate: str_empty(), err_code: 2, parent_mode: 0 };
+    };
+    if (parent_mode & 64) == 0 {
+        return TpParent { ok: false, candidate: str_empty(), err_code: 4, parent_mode: parent_mode };
+    };
+    let candidate: Str = tp_cat3(look.final_path, tp_s("/"), base);
+    if str_equal(look.final_path, tp_s("/")) {
+        candidate = str_cat(tp_s("/"), base);
+    };
+    return TpParent { ok: true, candidate: candidate, err_code: 0, parent_mode: parent_mode };
+}
+
+fn tp_fs_stat_like(fs: TpFs, path: Str, follow: bool, op: i64, fn_name: Str) -> TpFsRes {
+    let scripted: TpScriptRes = tp_fs_script_res(fs, op, path, fn_name);
+    if scripted.has { return scripted.res; };
+    let look: TpLookup = tp_fs_lookup(&scripted.res.fs, path, follow);
+    if !look.found {
+        return tp_fs_unix_err(scripted.res.fs, look.err_code, fn_name, path);
+    };
+    let res: TpFsRes = tp_fs_ok(scripted.res.fs);
+    res.kind = 2;
+    if look.idx >= 0 { res.kind = res.fs.entries[look.idx].kind; };
+    return res;
+}
+
+fn tp_fs_stat(fs: TpFs, path: Str) -> TpFsRes {
+    return tp_fs_stat_like(fs, path, true, 1, tp_s("stat"));
+}
+
+fn tp_fs_lstat(fs: TpFs, path: Str) -> TpFsRes {
+    return tp_fs_stat_like(fs, path, false, 2, tp_s("lstat"));
+}
+
+fn tp_fs_exists(fs: TpFs, path: Str) -> TpFsRes {
+    let res: TpFsRes = tp_fs_lstat(fs, path);
+    let out: TpFsRes = tp_fs_ok(res.fs);
+    out.kind = 0;
+    if res.ok { out.kind = 1; };
+    return out;
+}
+
+fn tp_fs_is_regular_file(fs: TpFs, path: Str) -> TpFsRes {
+    let res: TpFsRes = tp_fs_lstat(fs, path);
+    let out: TpFsRes = tp_fs_ok(res.fs);
+    out.kind = 0;
+    if res.ok && res.kind == 1 { out.kind = 1; };
+    return out;
+}
+
+fn tp_fs_read_whole_lookup(fs: TpFs, path: Str) -> TpFsRes {
+    let look: TpLookup = tp_fs_lookup(&fs, path, true);
+    if !look.found {
+        return tp_fs_sys_err(fs, path, look.err_code);
+    };
+    let kind: i64 = 2;
+    if look.idx >= 0 { kind = fs.entries[look.idx].kind; };
+    if kind == 2 {
+        // open_in_bin on a directory succeeds on Linux; the read
+        // then fails. read_bytes guards directories before this
+        // point, so this arm is unreachable in the ported flows.
+        return tp_fs_sys_err(fs, path, 3);
+    };
+    if kind != 1 {
+        return tp_fs_sys_err(fs, path, 11);
+    };
+    if (fs.entries[look.idx].mode & 256) == 0 {
+        return tp_fs_sys_err(fs, path, 4);
+    };
+    let res: TpFsRes = tp_fs_ok(fs);
+    res.content = res.fs.entries[look.idx].content;
+    res.kind = kind;
+    return res;
+}
+
+fn tp_fs_read_whole(fs: TpFs, path: Str) -> TpFsRes {
+    let scripted: TpScriptRes = tp_fs_script_res(fs, 3, path, tp_s("open"));
+    if scripted.has { return scripted.res; };
+    return tp_fs_read_whole_lookup(scripted.res.fs, path);
+}
+
+fn tp_fs_mkdir_one(fs: TpFs, dir: Str) -> TpFsRes {
+    let scripted: TpScriptRes = tp_fs_script_res(fs, 5, dir, tp_s("mkdir"));
+    if scripted.has { return scripted.res; };
+    let parent: TpParent = tp_fs_resolve_parent(&scripted.res.fs, dir);
+    if !parent.ok {
+        return tp_fs_unix_err(scripted.res.fs, parent.err_code, tp_s("mkdir"), dir);
+    };
+    if (parent.parent_mode & 128) == 0 {
+        return tp_fs_unix_err(scripted.res.fs, 4, tp_s("mkdir"), dir);
+    };
+    if tp_fs_find(&scripted.res.fs, parent.candidate) >= 0 {
+        return tp_fs_unix_err(scripted.res.fs, 6, tp_s("mkdir"), dir);
+    };
+    let out: TpFs = scripted.res.fs;
+    out.entries.push(TpFsEntry { path: parent.candidate, kind: 2, target: str_empty(), content: str_empty(), mode: 493 });
+    return tp_fs_ok(out);
+}
+
+// Tool_edit.mkdir_p mirror (TODO(G260)): Sys.file_exists follows
+// symlinks, so a dangling symlink at dir makes mkdir raise EEXIST.
+fn tp_fs_mkdir_p(fs: TpFs, dir: Str) -> TpFsRes {
+    if tp_len(dir) == 0 || str_equal(dir, tp_s(".")) || str_equal(dir, tp_s("/")) {
+        return tp_fs_ok(fs);
+    };
+    let look: TpLookup = tp_fs_lookup(&fs, dir, true);
+    if look.found {
+        return tp_fs_ok(fs);
+    };
+    let parent_res: TpFsRes = tp_fs_mkdir_p(fs, tp_dirname(dir));
+    if !parent_res.ok { return parent_res; };
+    return tp_fs_mkdir_one(parent_res.fs, dir);
+}
+
+fn tp_fs_open_write_create(fs: TpFs, parent: TpParent, orig_path: Str, content: Str) -> TpFsRes {
+    if (parent.parent_mode & 128) == 0 {
+        return tp_fs_sys_err(fs, orig_path, 4);
+    };
+    let out: TpFs = fs;
+    out.entries.push(TpFsEntry { path: parent.candidate, kind: 1, target: str_empty(), content: content, mode: 420 });
+    return tp_fs_ok(out);
+}
+
+fn tp_fs_open_write(fs: TpFs, path: Str, orig_path: Str, content: Str, depth: i64) -> TpFsRes {
+    let parent: TpParent = tp_fs_resolve_parent(&fs, path);
+    if !parent.ok {
+        return tp_fs_sys_err(fs, orig_path, parent.err_code);
+    };
+    let idx: i64 = tp_fs_find(&fs, parent.candidate);
+    if idx < 0 {
+        return tp_fs_open_write_create(fs, parent, orig_path, content);
+    };
+    let kind: i64 = fs.entries[idx].kind;
+    if kind == 1 {
+        if (fs.entries[idx].mode & 128) == 0 {
+            return tp_fs_sys_err(fs, orig_path, 4);
+        };
+        let out: TpFs = fs;
+        out.entries[idx].content = content;
+        return tp_fs_ok(out);
+    };
+    if kind == 2 {
+        return tp_fs_sys_err(fs, orig_path, 3);
+    };
+    if kind == 3 {
+        if depth >= 40 {
+            return tp_fs_sys_err(fs, orig_path, 9);
+        };
+        let target: Str = fs.entries[idx].target;
+        let resolved: Str = target;
+        if !tp_starts_with(target, tp_s("/")) {
+            resolved = tp_fs_normalize(tp_cat3(tp_dirname(parent.candidate), tp_s("/"), target));
+        } else {
+            resolved = tp_fs_normalize(target);
+        };
+        return tp_fs_open_write(fs, resolved, orig_path, content, depth + 1);
+    };
+    return tp_fs_sys_err(fs, orig_path, 11);
+}
+
+// Tool_edit.write_whole mirror (TODO(G260)).
+fn tp_fs_write_whole(fs: TpFs, path: Str, content: Str) -> TpFsRes {
+    let mk: TpFsRes = tp_fs_mkdir_p(fs, tp_dirname(path));
+    if !mk.ok { return mk; };
+    let scripted: TpScriptRes = tp_fs_script_res(mk.fs, 4, path, tp_s("open"));
+    if scripted.has { return scripted.res; };
+    return tp_fs_open_write(scripted.res.fs, path, path, content, 0);
+}
+
+fn tp_fs_remove_entry(fs: TpFs, idx: i64) -> TpFs {
+    let out: TpFs = fs;
+    let kept: Vec<TpFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(out.entries) {
+        if i != idx { kept.push(out.entries[i]); };
+        i = i + 1;
+    }
+    out.entries = kept;
+    return out;
+}
+
+fn tp_fs_unlink(fs: TpFs, path: Str) -> TpFsRes {
+    let scripted: TpScriptRes = tp_fs_script_res(fs, 6, path, tp_s("unlink"));
+    if scripted.has { return scripted.res; };
+    let parent: TpParent = tp_fs_resolve_parent(&scripted.res.fs, path);
+    if !parent.ok {
+        return tp_fs_unix_err(scripted.res.fs, parent.err_code, tp_s("unlink"), path);
+    };
+    if (parent.parent_mode & 128) == 0 {
+        return tp_fs_unix_err(scripted.res.fs, 4, tp_s("unlink"), path);
+    };
+    let idx: i64 = tp_fs_find(&scripted.res.fs, parent.candidate);
+    if idx < 0 {
+        return tp_fs_unix_err(scripted.res.fs, 1, tp_s("unlink"), path);
+    };
+    if scripted.res.fs.entries[idx].kind == 2 {
+        return tp_fs_unix_err(scripted.res.fs, 3, tp_s("unlink"), path);
+    };
+    return tp_fs_ok(tp_fs_remove_entry(scripted.res.fs, idx));
+}
+
+fn tp_fs_dir_has_children(fs: &TpFs, dir: Str) -> bool {
+    let prefix: Str = str_cat(dir, tp_s("/"));
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(fs.entries) && !found {
+        if tp_starts_with(fs.entries[i].path, prefix) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn tp_fs_rename(fs: TpFs, src: Str, dst: Str) -> TpFsRes {
+    let scripted: TpScriptRes = tp_fs_script_res(fs, 7, src, tp_s("rename"));
+    if scripted.has { return scripted.res; };
+    let work: TpFs = scripted.res.fs;
+    let sp: TpParent = tp_fs_resolve_parent(&work, src);
+    if !sp.ok {
+        return tp_fs_unix_err(work, sp.err_code, tp_s("rename"), src);
+    };
+    let sidx: i64 = tp_fs_find(&work, sp.candidate);
+    if sidx < 0 {
+        return tp_fs_unix_err(work, 1, tp_s("rename"), src);
+    };
+    let dp: TpParent = tp_fs_resolve_parent(&work, dst);
+    if !dp.ok {
+        return tp_fs_unix_err(work, dp.err_code, tp_s("rename"), src);
+    };
+    if str_equal(sp.candidate, dp.candidate) {
+        return tp_fs_ok(work);
+    };
+    if (sp.parent_mode & 128) == 0 || (dp.parent_mode & 128) == 0 {
+        return tp_fs_unix_err(work, 4, tp_s("rename"), src);
+    };
+    let skind: i64 = work.entries[sidx].kind;
+    let didx: i64 = tp_fs_find(&work, dp.candidate);
+    let out: TpFs = work;
+    if didx >= 0 {
+        let dkind: i64 = work.entries[didx].kind;
+        if dkind == 2 && skind != 2 {
+            return tp_fs_unix_err(work, 3, tp_s("rename"), src);
+        };
+        if skind == 2 && dkind != 2 {
+            return tp_fs_unix_err(work, 2, tp_s("rename"), src);
+        };
+        if skind == 2 && dkind == 2 && tp_fs_dir_has_children(&work, dp.candidate) {
+            return tp_fs_unix_err(work, 12, tp_s("rename"), src);
+        };
+        out = tp_fs_remove_entry(out, didx);
+        sidx = tp_fs_find(&out, sp.candidate);
+    };
+    out.entries[sidx].path = dp.candidate;
+    if skind == 2 {
+        let old_prefix: Str = str_cat(sp.candidate, tp_s("/"));
+        let i: i64 = 0;
+        while i < len(out.entries) {
+            if tp_starts_with(out.entries[i].path, old_prefix) {
+                let suffix: Str = tp_sub(out.entries[i].path, tp_len(sp.candidate), tp_len(out.entries[i].path) - tp_len(sp.candidate));
+                out.entries[i].path = str_cat(dp.candidate, suffix);
+            };
+            i = i + 1;
+        }
+    };
+    return tp_fs_ok(out);
+}
+
+// ---------- execute (tool/plugin/patch.ts) ----------
+
+// decision: 0 allow, 1 deny, 2 raise Failure(msg).
+struct TpAuthRule {
+    action: Str,
+    resource: Str,
+    decision: i64,
+    msg: Str,
+}
+
+// kind: 0 none, 1 write arg + true, 2 write arg + false,
+// 3 unlink + true, 4 unlink + false, 5 true,
+// 6 raise Sys_error(arg), 7 raise Unix_error(code, "open", path).
+struct TpFmtRule {
+    path: Str,
+    kind: i64,
+    arg: Str,
+    code: i64,
+}
+
+struct TpPair {
+    k: Str,
+    v: Str,
+}
+
+struct TpPermReq {
+    action: Str,
+    resources: Vec<Str>,
+    save: Vec<Str>,
+    has_files: bool,
+    files: Vec<TpFileDiff>,
+    has_metadata: bool,
+    metadata: Vec<TpPair>,
+}
+
+struct TpHost {
+    fs: TpFs,
+    auth_rules: Vec<TpAuthRule>,
+    fmt_rules: Vec<TpFmtRule>,
+    trace: Vec<TpPermReq>,
+    fa_entries: Vec<FaFsEntry>,
+    home: Str,
+    lock_state: FileMutationLockState,
+    thread_id: i64,
+}
+
+struct TpReadRes {
+    fs: TpFs,
+    ok: bool,
+    error: Str,
+    bom: bool,
+    text: Str,
+}
+
+fn tp_read_err(fs: TpFs, error: Str) -> TpReadRes {
+    return TpReadRes { fs: fs, ok: false, error: error, bom: false, text: str_empty() };
+}
+
+fn tp_read_bytes(fs: TpFs, path: Str) -> TpReadRes {
+    let st: TpFsRes = tp_fs_stat(fs, path);
+    if !st.ok {
+        if st.code == 1 || st.code == 2 {
+            return tp_read_err(st.fs, tp_s("file does not exist"));
+        };
+        return tp_read_err(st.fs, tp_cause_message(st.code, st.msg, tp_s("stat"), path));
+    };
+    if st.kind == 2 {
+        return tp_read_err(st.fs, tp_s("path is a directory"));
+    };
+    if st.kind == 1 || st.kind == 3 {
+        let rd: TpFsRes = tp_fs_read_whole(st.fs, path);
+        if rd.ok {
+            return TpReadRes { fs: rd.fs, ok: true, error: str_empty(), bom: false, text: rd.content };
+        };
+        if rd.is_sys {
+            return tp_read_err(rd.fs, rd.msg);
+        };
+        if rd.code == 1 || rd.code == 2 {
+            return tp_read_err(rd.fs, tp_s("file does not exist"));
+        };
+        if rd.code == 3 {
+            return tp_read_err(rd.fs, tp_s("path is a directory"));
+        };
+        return tp_read_err(rd.fs, tp_cause_message(rd.code, rd.msg, tp_s("open"), path));
+    };
+    return tp_read_err(st.fs, tp_s("path is other"));
+}
+
+fn tp_read_text(fs: TpFs, path: Str) -> TpReadRes {
+    let res: TpReadRes = tp_read_bytes(fs, path);
+    if !res.ok { return res; };
+    let split: TpBom = tp_split_bom(tp_decode_lossy(res.text));
+    return TpReadRes { fs: res.fs, ok: true, error: str_empty(), bom: split.bom, text: split.text };
+}
+
+fn tp_invalid_utf8_message() -> Str {
+    return tp_s("file is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first");
+}
+
+fn tp_read_editable(fs: TpFs, path: Str) -> TpReadRes {
+    let res: TpReadRes = tp_read_bytes(fs, path);
+    if !res.ok { return res; };
+    if !tp_is_valid_utf8(res.text) {
+        return tp_read_err(res.fs, tp_invalid_utf8_message());
+    };
+    let split: TpBom = tp_split_bom(res.text);
+    return TpReadRes { fs: res.fs, ok: true, error: str_empty(), bom: split.bom, text: split.text };
+}
+
+// Tool_edit.target mirror (TODO(G260), TODO(G261)).
+struct TpTarget {
+    absolute: Str,
+    resource: Str,
+    external_: bool,
+    has_ext: bool,
+    ext_directory: Str,
+    ext_resource: Str,
+    ext_has_save: bool,
+    ext_save: Str,
+}
+
+fn tp_empty_target() -> TpTarget {
+    return TpTarget {
+        absolute: str_empty(), resource: str_empty(), external_: false,
+        has_ext: false, ext_directory: str_empty(), ext_resource: str_empty(),
+        ext_has_save: false, ext_save: str_empty(),
+    };
+}
+
+fn tp_clone_fa_entries(entries: &Vec<FaFsEntry>) -> Vec<FaFsEntry> {
+    let out: Vec<FaFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(entries[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tp_resolve_target(host: &TpHost, cwd: Str, path: Str) -> TpTarget {
+    let facts: FaFsFacts = FaFsFacts { entries: tp_clone_fa_entries(&host.fa_entries) };
+    let project: Str = cwd;
+    match fa_project_root(&facts, cwd) {
+        Some(root) => { project = root; },
+        None => {}
+    }
+    let ctx: FaContext = FaContext {
+        directory: cwd,
+        project_directory: project,
+        home: host.home,
+        environment_id: tp_s("local"),
+        facts: facts,
+        ready: true,
+    };
+    let target: FaTarget = fa_resolve(&ctx, true, FaKind::FaFile, false, str_empty(), path);
+    return TpTarget {
+        absolute: target.absolute,
+        resource: target.resource,
+        external_: target.has_external,
+        has_ext: target.has_external,
+        ext_directory: target.external_directory.directory,
+        ext_resource: target.external_directory.resource,
+        ext_has_save: target.external_directory.has_save,
+        ext_save: target.external_directory.save,
+    };
+}
+
+struct TpPermOpt {
+    has: bool,
+    req: TpPermReq,
+}
+
+fn tp_empty_req() -> TpPermReq {
+    return TpPermReq {
+        action: str_empty(), resources: Vec::new(), save: Vec::new(),
+        has_files: false, files: Vec::new(), has_metadata: false, metadata: Vec::new(),
+    };
+}
+
+// Tool_edit.external_request mirror (TODO(G260)).
+fn tp_external_request(target: &TpTarget, has_metadata: bool, metadata: Vec<TpPair>) -> TpPermOpt {
+    if !target.has_ext {
+        return TpPermOpt { has: false, req: tp_empty_req() };
+    };
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.ext_resource);
+    let save: Vec<Str> = Vec::new();
+    if target.ext_has_save {
+        save.push(target.ext_save);
+    } else {
+        save.push(target.ext_resource);
+    };
+    return TpPermOpt {
+        has: true,
+        req: TpPermReq {
+            action: tp_s("external_directory"),
+            resources: resources,
+            save: save,
+            has_files: false,
+            files: Vec::new(),
+            has_metadata: has_metadata,
+            metadata: metadata,
+        },
+    };
+}
+
+// raised_kind: 0 Sys_error, 1 Unix_error, 2 Invalid_argument, 3 Failure.
+struct TpAuthRes {
+    trace: Vec<TpPermReq>,
+    allowed: bool,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+}
+
+fn tp_auth_decision(rules: &Vec<TpAuthRule>, req: &TpPermReq) -> TpAuthRes {
+    let i: i64 = 0;
+    while i < len(rules) {
+        let rule: TpAuthRule = rules[i];
+        if str_equal(rule.action, req.action) {
+            let resource_match: bool = tp_len(rule.resource) == 0;
+            let j: i64 = 0;
+            while j < len(req.resources) && !resource_match {
+                if str_equal(req.resources[j], rule.resource) { resource_match = true; };
+                j = j + 1;
+            }
+            if resource_match {
+                if rule.decision == 2 {
+                    return TpAuthRes { trace: Vec::new(), allowed: false, raised: true, raised_kind: 3, raised_msg: rule.msg };
+                };
+                return TpAuthRes { trace: Vec::new(), allowed: rule.decision == 0, raised: false, raised_kind: 0, raised_msg: str_empty() };
+            };
+        };
+        i = i + 1;
+    }
+    return TpAuthRes { trace: Vec::new(), allowed: true, raised: false, raised_kind: 0, raised_msg: str_empty() };
+}
+
+fn tp_authorize(trace: Vec<TpPermReq>, rules: &Vec<TpAuthRule>, req: TpPermReq) -> TpAuthRes {
+    let decision: TpAuthRes = tp_auth_decision(rules, &req);
+    let out: Vec<TpPermReq> = trace;
+    out.push(req);
+    return TpAuthRes {
+        trace: out, allowed: decision.allowed, raised: decision.raised,
+        raised_kind: decision.raised_kind, raised_msg: decision.raised_msg,
+    };
+}
+
+struct TpFmtRes {
+    fs: TpFs,
+    formatted: bool,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+}
+
+fn tp_fmt_raised(fs: TpFs, raised_kind: i64, raised_msg: Str) -> TpFmtRes {
+    return TpFmtRes { fs: fs, formatted: false, raised: true, raised_kind: raised_kind, raised_msg: raised_msg };
+}
+
+fn tp_fmt_fs_raised(res: TpFsRes) -> TpFmtRes {
+    if res.is_sys {
+        return tp_fmt_raised(res.fs, 0, res.msg);
+    };
+    return tp_fmt_raised(res.fs, 1, tp_cat4(res.msg, tp_s("|"), res.err_fn, tp_cat3(tp_s("|"), res.err_arg, tp_s(""))));
+}
+
+fn tp_format_file(fs: TpFs, rules: &Vec<TpFmtRule>, path: Str) -> TpFmtRes {
+    let rule_idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(rules) && rule_idx < 0 {
+        if str_equal(rules[i].path, path) { rule_idx = i; };
+        i = i + 1;
+    }
+    if rule_idx < 0 {
+        return TpFmtRes { fs: fs, formatted: false, raised: false, raised_kind: 0, raised_msg: str_empty() };
+    };
+    let kind: i64 = rules[rule_idx].kind;
+    let arg: Str = rules[rule_idx].arg;
+    let code: i64 = rules[rule_idx].code;
+    if kind == 1 || kind == 2 {
+        let wr: TpFsRes = tp_fs_write_whole(fs, path, arg);
+        if !wr.ok { return tp_fmt_fs_raised(wr); };
+        return TpFmtRes { fs: wr.fs, formatted: kind == 1, raised: false, raised_kind: 0, raised_msg: str_empty() };
+    };
+    if kind == 3 || kind == 4 {
+        let un: TpFsRes = tp_fs_unlink(fs, path);
+        if !un.ok { return tp_fmt_fs_raised(un); };
+        return TpFmtRes { fs: un.fs, formatted: kind == 3, raised: false, raised_kind: 0, raised_msg: str_empty() };
+    };
+    if kind == 5 {
+        return TpFmtRes { fs: fs, formatted: true, raised: false, raised_kind: 0, raised_msg: str_empty() };
+    };
+    if kind == 6 {
+        return tp_fmt_raised(fs, 0, arg);
+    };
+    if kind == 7 {
+        return tp_fmt_raised(fs, 1, tp_cat4(tp_strerror(code), tp_s("|open|"), path, tp_s("")));
+    };
+    return TpFmtRes { fs: fs, formatted: false, raised: false, raised_kind: 0, raised_msg: str_empty() };
+}
+
+struct TpTrimRes {
+    raised: bool,
+    value: Str,
+}
+
+fn tp_is_content_line(line: Str) -> bool {
+    let sign_ok: bool = tp_starts_with(line, tp_s("+")) || tp_starts_with(line, tp_s("-"))
+        || tp_starts_with(line, tp_s(" "));
+    if !sign_ok { return false; };
+    if tp_starts_with(line, tp_s("---")) { return false; };
+    if tp_starts_with(line, tp_s("+++")) { return false; };
+    return true;
+}
+
+// The original's String.sub raises Invalid_argument when a
+// blank-trim content line is shorter than the shared indent
+// (TODO(G265)); mirrored as a raised result.
+fn tp_trim_diff(diff: Str) -> TpTrimRes {
+    let lines: Vec<Str> = tp_split_lines(diff);
+    let content: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        if tp_is_content_line(lines[i]) { content.push(lines[i]); };
+        i = i + 1;
+    }
+    if len(content) == 0 {
+        return TpTrimRes { raised: false, value: diff };
+    };
+    let indent: i64 = -1;
+    i = 0;
+    while i < len(content) {
+        let line: Str = content[i];
+        let value: Str = tp_sub(line, 1, tp_len(line) - 1);
+        if tp_len(tp_trim(value)) > 0 {
+            let count: i64 = 0;
+            while count < tp_len(value) && (tp_byte(value, count) == 32 || tp_byte(value, count) == 9) {
+                count = count + 1;
+            }
+            if indent < 0 || count < indent { indent = count; };
+        };
+        i = i + 1;
+    }
+    if indent < 0 || indent == 0 {
+        return TpTrimRes { raised: false, value: diff };
+    };
+    let out: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if tp_is_content_line(line) {
+            if tp_len(line) - 1 - indent < 0 {
+                return TpTrimRes { raised: true, value: str_empty() };
+            };
+            let sign: Str = tp_sub(line, 0, 1);
+            out.push(str_cat(sign, tp_sub(line, 1 + indent, tp_len(line) - 1 - indent)));
+        } else {
+            out.push(line);
+        };
+        i = i + 1;
+    }
+    return TpTrimRes { raised: false, value: tp_join(&out, tp_s("\n")) };
+}
+
+// kind: 0 PAdd, 1 PDelete, 2 PUpdate.
+struct TpPrepared {
+    kind: i64,
+    target: TpTarget,
+    content: Str,
+    before: Str,
+    after: Str,
+    has_move: bool,
+    move_target: TpTarget,
+}
+
+struct TpPatchRes {
+    raised: bool,
+    diff: TpFileDiff,
+}
+
+fn tp_empty_diff() -> TpFileDiff {
+    return TpFileDiff { file: str_empty(), patch: str_empty(), additions: 0, deletions: 0, status: 2 };
+}
+
+fn tp_patch_file(change: &TpPrepared, has_override: bool, override_after: Str) -> TpPatchRes {
+    let target: TpTarget = change.target;
+    let before: Str = change.before;
+    let after: Str = str_empty();
+    let status: i64 = 2;
+    if change.kind == 0 {
+        target = change.target;
+        after = change.after;
+        if has_override { after = override_after; };
+        status = 0;
+    } else if change.kind == 1 {
+        target = change.target;
+        after = str_empty();
+        status = 1;
+    } else {
+        if change.has_move { target = change.move_target; } else { target = change.target; };
+        after = change.after;
+        if has_override { after = override_after; };
+        status = 2;
+    };
+    let diff: TpFileDiff = tp_file_diff(status, change.target.absolute, before, after);
+    let trimmed: TpTrimRes = tp_trim_diff(diff.patch);
+    if trimmed.raised {
+        return TpPatchRes { raised: true, diff: tp_empty_diff() };
+    };
+    return TpPatchRes {
+        raised: false,
+        diff: TpFileDiff {
+            file: target.resource,
+            patch: trimmed.value,
+            additions: diff.additions,
+            deletions: diff.deletions,
+            status: diff.status,
+        },
+    };
+}
+
+fn tp_dedup(list: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) && !seen {
+            if str_equal(out[j], list[i]) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TpUpdateEntry {
+    key: Str,
+    target: TpTarget,
+    has_content: bool,
+    content: Str,
+}
+
+struct TpFmtEntry {
+    key: Str,
+    text: Str,
+}
+
+// kind: 0 ok, 1 error, 2 raised.
+struct TpExecRes {
+    kind: i64,
+    error: Str,
+    raised_kind: i64,
+    raised_msg: Str,
+    output: Str,
+    files: Vec<TpFileDiff>,
+    fs: TpFs,
+    trace: Vec<TpPermReq>,
+    lock_keys: Vec<Str>,
+    lock_depths: Vec<i64>,
+}
+
+fn tp_exec_error(fs: TpFs, trace: Vec<TpPermReq>, error: Str) -> TpExecRes {
+    return TpExecRes {
+        kind: 1, error: error, raised_kind: 0, raised_msg: str_empty(),
+        output: str_empty(), files: Vec::new(), fs: fs, trace: trace,
+        lock_keys: Vec::new(), lock_depths: Vec::new(),
+    };
+}
+
+fn tp_exec_raised(fs: TpFs, trace: Vec<TpPermReq>, raised_kind: i64, raised_msg: Str) -> TpExecRes {
+    return TpExecRes {
+        kind: 2, error: str_empty(), raised_kind: raised_kind, raised_msg: raised_msg,
+        output: str_empty(), files: Vec::new(), fs: fs, trace: trace,
+        lock_keys: Vec::new(), lock_depths: Vec::new(),
+    };
+}
+
+struct TpResolveRes {
+    trace: Vec<TpPermReq>,
+    ok: bool,
+    error: Str,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+    target: TpTarget,
+}
+
+fn tp_resolve_authorized(host: &TpHost, trace: Vec<TpPermReq>, cwd: Str, value: Str) -> TpResolveRes {
+    let target: TpTarget = tp_resolve_target(host, cwd, value);
+    let has_metadata: bool = target.has_ext;
+    let metadata: Vec<TpPair> = Vec::new();
+    if target.has_ext {
+        metadata.push(TpPair { k: tp_s("filepath"), v: target.absolute });
+        metadata.push(TpPair { k: tp_s("parentDir"), v: target.ext_directory });
+    };
+    let opt: TpPermOpt = tp_external_request(&target, has_metadata, metadata);
+    if !opt.has {
+        return TpResolveRes {
+            trace: trace, ok: true, error: str_empty(), raised: false,
+            raised_kind: 0, raised_msg: str_empty(), target: target,
+        };
+    };
+    let action: Str = opt.req.action;
+    let auth: TpAuthRes = tp_authorize(trace, &host.auth_rules, opt.req);
+    if auth.raised {
+        return TpResolveRes {
+            trace: auth.trace, ok: false, error: str_empty(), raised: true,
+            raised_kind: auth.raised_kind, raised_msg: auth.raised_msg, target: target,
+        };
+    };
+    if !auth.allowed {
+        return TpResolveRes {
+            trace: auth.trace, ok: false,
+            error: str_cat(tp_s("Permission denied: "), action),
+            raised: false, raised_kind: 0, raised_msg: str_empty(), target: target,
+        };
+    };
+    return TpResolveRes {
+        trace: auth.trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), target: target,
+    };
+}
+
+fn tp_updates_get(updates: &Vec<TpUpdateEntry>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(updates) {
+        if str_equal(updates[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tp_updates_set(updates: Vec<TpUpdateEntry>, key: Str, target: TpTarget, has_content: bool, content: Str) -> Vec<TpUpdateEntry> {
+    let out: Vec<TpUpdateEntry> = updates;
+    let idx: i64 = tp_updates_get(&out, key);
+    if idx >= 0 {
+        out[idx].target = target;
+        out[idx].has_content = has_content;
+        out[idx].content = content;
+    } else {
+        out.push(TpUpdateEntry { key: key, target: target, has_content: has_content, content: content });
+    };
+    return out;
+}
+
+struct TpRemoveRes {
+    fs: TpFs,
+    ok: bool,
+    error: Str,
+}
+
+// fs.rm force: a file that already vanished is a successful delete.
+fn tp_remove_file(fs: TpFs, path: Str) -> TpRemoveRes {
+    let res: TpFsRes = tp_fs_unlink(fs, path);
+    if res.ok {
+        return TpRemoveRes { fs: res.fs, ok: true, error: str_empty() };
+    };
+    if res.is_sys {
+        return TpRemoveRes { fs: res.fs, ok: false, error: res.msg };
+    };
+    if res.code == 1 || res.code == 2 {
+        return TpRemoveRes { fs: res.fs, ok: true, error: str_empty() };
+    };
+    return TpRemoveRes {
+        fs: res.fs, ok: false,
+        error: tp_cause_message(res.code, res.msg, tp_s("unlink"), path),
+    };
+}
+
+fn tp_write_file(fs: TpFs, path: Str, content: Str) -> TpRemoveRes {
+    let res: TpFsRes = tp_fs_write_whole(fs, path, content);
+    if res.ok {
+        return TpRemoveRes { fs: res.fs, ok: true, error: str_empty() };
+    };
+    if res.is_sys {
+        return TpRemoveRes { fs: res.fs, ok: false, error: res.msg };
+    };
+    return TpRemoveRes {
+        fs: res.fs, ok: false,
+        error: tp_cause_message(res.code, res.msg, tp_s("open"), path),
+    };
+}
+
+fn tp_fail(completed: &Vec<Str>, operation: Str, message: Str) -> Str {
+    let out: Str = tp_cat3(operation, tp_s(": "), message);
+    if len(completed) > 0 {
+        out = str_cat(out, tp_s(". Completed before failure: "));
+        out = str_cat(out, tp_join(completed, tp_s(", ")));
+    };
+    return out;
+}
+
+// ---- prepare phase ----
+
+struct TpPrepareRes {
+    fs: TpFs,
+    trace: Vec<TpPermReq>,
+    ok: bool,
+    error: Str,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+    prepared: Vec<TpPrepared>,
+    updates: Vec<TpUpdateEntry>,
+}
+
+fn tp_prepare_fail(fs: TpFs, trace: Vec<TpPermReq>, error: Str, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: false, error: error, raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: prepared, updates: updates,
+    };
+}
+
+fn tp_prepare_raised(fs: TpFs, trace: Vec<TpPermReq>, raised_kind: i64, raised_msg: Str, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: false, error: str_empty(), raised: true,
+        raised_kind: raised_kind, raised_msg: raised_msg, prepared: prepared, updates: updates,
+    };
+}
+
+fn tp_prepare_add(fs: TpFs, trace: Vec<TpPermReq>, target: TpTarget, hunk: TpHunk, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let out_updates: Vec<TpUpdateEntry> = tp_updates_set(updates, target.absolute, target, true, hunk.contents);
+    let split: TpBom = tp_split_bom(hunk.contents);
+    let out_prepared: Vec<TpPrepared> = prepared;
+    out_prepared.push(TpPrepared {
+        kind: 0, target: target, content: hunk.contents,
+        before: str_empty(), after: split.text,
+        has_move: false, move_target: tp_empty_target(),
+    });
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: out_prepared, updates: out_updates,
+    };
+}
+
+fn tp_prepare_delete_prev(fs: TpFs, trace: Vec<TpPermReq>, target: TpTarget, previous: Str, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let out_updates: Vec<TpUpdateEntry> = tp_updates_set(updates, target.absolute, target, false, str_empty());
+    let split: TpBom = tp_split_bom(previous);
+    let out_prepared: Vec<TpPrepared> = prepared;
+    out_prepared.push(TpPrepared {
+        kind: 1, target: target, content: str_empty(),
+        before: split.text, after: str_empty(),
+        has_move: false, move_target: tp_empty_target(),
+    });
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: out_prepared, updates: out_updates,
+    };
+}
+
+fn tp_prepare_delete_read(fs: TpFs, trace: Vec<TpPermReq>, target: TpTarget, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let rd: TpReadRes = tp_read_text(fs, target.absolute);
+    if !rd.ok {
+        return tp_prepare_fail(rd.fs, trace, tp_cat4(tp_s("patch verification failed: Failed to delete "), target.resource, tp_s(": "), rd.error), prepared, updates);
+    };
+    let out_updates: Vec<TpUpdateEntry> = tp_updates_set(updates, target.absolute, target, false, str_empty());
+    let out_prepared: Vec<TpPrepared> = prepared;
+    out_prepared.push(TpPrepared {
+        kind: 1, target: target, content: str_empty(),
+        before: rd.text, after: str_empty(),
+        has_move: false, move_target: tp_empty_target(),
+    });
+    return TpPrepareRes {
+        fs: rd.fs, trace: trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: out_prepared, updates: out_updates,
+    };
+}
+
+fn tp_prepare_delete(fs: TpFs, trace: Vec<TpPermReq>, target: TpTarget, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let uidx: i64 = tp_updates_get(&updates, target.absolute);
+    if uidx >= 0 && !updates[uidx].has_content {
+        return tp_prepare_fail(fs, trace, tp_cat3(tp_s("patch verification failed: Failed to delete "), target.resource, tp_s(": file does not exist")), prepared, updates);
+    };
+    if uidx >= 0 {
+        let previous: Str = updates[uidx].content;
+        return tp_prepare_delete_prev(fs, trace, target, previous, prepared, updates);
+    };
+    return tp_prepare_delete_read(fs, trace, target, prepared, updates);
+}
+
+struct TpMoveRes {
+    trace: Vec<TpPermReq>,
+    ok: bool,
+    error: Str,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+    has_move: bool,
+    move_target: TpTarget,
+}
+
+fn tp_prepare_move_resolve(host: &TpHost, trace: Vec<TpPermReq>, cwd: Str, target: TpTarget, hunk: TpHunk) -> TpMoveRes {
+    if !hunk.has_move {
+        return TpMoveRes {
+            trace: trace, ok: true, error: str_empty(), raised: false,
+            raised_kind: 0, raised_msg: str_empty(), has_move: false, move_target: tp_empty_target(),
+        };
+    };
+    let mv: TpResolveRes = tp_resolve_authorized(host, trace, cwd, hunk.move_path);
+    if mv.raised {
+        return TpMoveRes {
+            trace: mv.trace, ok: false, error: str_empty(), raised: true,
+            raised_kind: mv.raised_kind, raised_msg: mv.raised_msg, has_move: false, move_target: tp_empty_target(),
+        };
+    };
+    if !mv.ok {
+        return TpMoveRes {
+            trace: mv.trace, ok: false, error: mv.error, raised: false,
+            raised_kind: 0, raised_msg: str_empty(), has_move: false, move_target: tp_empty_target(),
+        };
+    };
+    let has_move: bool = !str_equal(mv.target.absolute, target.absolute);
+    return TpMoveRes {
+        trace: mv.trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), has_move: has_move, move_target: mv.target,
+    };
+}
+
+fn tp_prepare_update_finish(trace: Vec<TpPermReq>, target: TpTarget, derived: TpDeriveRes, before: Str, move: TpMoveRes, fs: TpFs, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let next: Str = tp_join_bom(derived.content, derived.bom);
+    let out_updates: Vec<TpUpdateEntry> = updates;
+    if move.has_move {
+        out_updates = tp_updates_set(out_updates, target.absolute, target, false, str_empty());
+        out_updates = tp_updates_set(out_updates, move.move_target.absolute, move.move_target, true, next);
+    } else {
+        out_updates = tp_updates_set(out_updates, target.absolute, target, true, next);
+    };
+    let out_prepared: Vec<TpPrepared> = prepared;
+    out_prepared.push(TpPrepared {
+        kind: 2, target: target, content: next,
+        before: before, after: derived.content,
+        has_move: move.has_move, move_target: move.move_target,
+    });
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: out_prepared, updates: out_updates,
+    };
+}
+
+fn tp_prepare_update_move(host: &TpHost, trace: Vec<TpPermReq>, cwd: Str, target: TpTarget, hunk: TpHunk, derived: TpDeriveRes, before: Str, fs: TpFs, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let move: TpMoveRes = tp_prepare_move_resolve(host, trace, cwd, target, hunk);
+    let out_trace: Vec<TpPermReq> = move.trace;
+    let move_ok: bool = move.ok;
+    let move_raised: bool = move.raised;
+    let move_kind: i64 = move.raised_kind;
+    let move_msg: Str = move.raised_msg;
+    let move_error: Str = move.error;
+    if move_raised {
+        return tp_prepare_raised(fs, out_trace, move_kind, move_msg, prepared, updates);
+    };
+    if !move_ok {
+        return tp_prepare_fail(fs, out_trace, move_error, prepared, updates);
+    };
+    let move2: TpMoveRes = TpMoveRes {
+        trace: Vec::new(), ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), has_move: move.has_move, move_target: move.move_target,
+    };
+    return tp_prepare_update_finish(out_trace, target, derived, before, move2, fs, prepared, updates);
+}
+
+struct TpOriginalRes {
+    fs: TpFs,
+    ok: bool,
+    error: Str,
+    original: Str,
+}
+
+fn tp_prepare_original(fs: TpFs, target: TpTarget, updates: &Vec<TpUpdateEntry>) -> TpOriginalRes {
+    let uidx: i64 = tp_updates_get(updates, target.absolute);
+    if uidx >= 0 && !updates[uidx].has_content {
+        return TpOriginalRes {
+            fs: fs, ok: false,
+            error: tp_cat3(tp_s("patch verification failed: Failed to read file to update "), target.absolute, tp_s(": file does not exist")),
+            original: str_empty(),
+        };
+    };
+    if uidx >= 0 {
+        return TpOriginalRes { fs: fs, ok: true, error: str_empty(), original: updates[uidx].content };
+    };
+    let rd: TpReadRes = tp_read_editable(fs, target.absolute);
+    if !rd.ok {
+        return TpOriginalRes {
+            fs: rd.fs, ok: false,
+            error: tp_cat4(tp_s("patch verification failed: Failed to read file to update "), target.absolute, tp_s(": "), rd.error),
+            original: str_empty(),
+        };
+    };
+    return TpOriginalRes { fs: rd.fs, ok: true, error: str_empty(), original: tp_join_bom(rd.text, rd.bom) };
+}
+
+fn tp_prepare_update(host: &TpHost, fs: TpFs, trace: Vec<TpPermReq>, cwd: Str, target: TpTarget, hunk: TpHunk, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let orig: TpOriginalRes = tp_prepare_original(fs, target, &updates);
+    if !orig.ok {
+        return tp_prepare_fail(orig.fs, trace, orig.error, prepared, updates);
+    };
+    let before: Str = tp_split_bom(orig.original).text;
+    let derived: TpDeriveRes = tp_derive(hunk.path, &hunk.chunks, orig.original);
+    if !derived.ok {
+        return tp_prepare_fail(orig.fs, trace, str_cat(tp_s("patch verification failed: "), derived.error), prepared, updates);
+    };
+    return tp_prepare_update_move(host, trace, cwd, target, hunk, derived, before, orig.fs, prepared, updates);
+}
+
+fn tp_prepare_step(host: &TpHost, fs: TpFs, trace: Vec<TpPermReq>, cwd: Str, hunk: TpHunk, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpPrepareRes {
+    let resolved: TpResolveRes = tp_resolve_authorized(host, trace, cwd, hunk.path);
+    let out_trace: Vec<TpPermReq> = resolved.trace;
+    if resolved.raised {
+        return tp_prepare_raised(fs, out_trace, resolved.raised_kind, resolved.raised_msg, prepared, updates);
+    };
+    if !resolved.ok {
+        return tp_prepare_fail(fs, out_trace, resolved.error, prepared, updates);
+    };
+    if hunk.kind == 0 {
+        return tp_prepare_add(fs, out_trace, resolved.target, hunk, prepared, updates);
+    };
+    if hunk.kind == 1 {
+        return tp_prepare_delete(fs, out_trace, resolved.target, prepared, updates);
+    };
+    return tp_prepare_update(host, fs, out_trace, cwd, resolved.target, hunk, prepared, updates);
+}
+
+fn tp_prepare_all(host: &TpHost, fs_in: TpFs, trace_in: Vec<TpPermReq>, cwd: Str, hunks: &Vec<TpHunk>) -> TpPrepareRes {
+    let fs: TpFs = fs_in;
+    let trace: Vec<TpPermReq> = trace_in;
+    let prepared: Vec<TpPrepared> = Vec::new();
+    let updates: Vec<TpUpdateEntry> = Vec::new();
+    let hi: i64 = 0;
+    while hi < len(hunks) {
+        let step: TpPrepareRes = tp_prepare_step(host, fs, trace, cwd, hunks[hi], prepared, updates);
+        let step_ok: bool = step.ok;
+        let step_raised: bool = step.raised;
+        let step_kind: i64 = step.raised_kind;
+        let step_msg: Str = step.raised_msg;
+        let step_error: Str = step.error;
+        fs = step.fs;
+        trace = step.trace;
+        prepared = step.prepared;
+        updates = step.updates;
+        if step_raised {
+            return tp_prepare_raised(fs, trace, step_kind, step_msg, prepared, updates);
+        };
+        if !step_ok {
+            return tp_prepare_fail(fs, trace, step_error, prepared, updates);
+        };
+        hi = hi + 1;
+    }
+    return TpPrepareRes {
+        fs: fs, trace: trace, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), prepared: prepared, updates: updates,
+    };
+}
+
+// ---- apply phase ----
+
+struct TpApplyRes {
+    fs: TpFs,
+    ok: bool,
+    error: Str,
+    completed: Vec<Str>,
+}
+
+fn tp_apply_fail(fs: TpFs, error: Str, completed: Vec<Str>) -> TpApplyRes {
+    return TpApplyRes { fs: fs, ok: false, error: error, completed: completed };
+}
+
+fn tp_apply_move(fs: TpFs, change: TpPrepared, recased: bool, completed: Vec<Str>) -> TpApplyRes {
+    let source: TpTarget = change.target;
+    let move: TpTarget = change.move_target;
+    if recased {
+        let mk: TpFsRes = tp_fs_mkdir_p(fs, tp_dirname(move.absolute));
+        if !mk.ok {
+            if mk.is_sys {
+                return tp_apply_fail(mk.fs, tp_fail(&completed, str_cat(tp_s("Failed to rename "), source.resource), mk.msg), completed);
+            };
+            return tp_apply_fail(mk.fs, tp_fail(&completed, str_cat(tp_s("Failed to rename "), source.resource), tp_cause_message(mk.code, mk.msg, tp_s("rename"), source.absolute)), completed);
+        };
+        let rn: TpFsRes = tp_fs_rename(mk.fs, source.absolute, move.absolute);
+        if !rn.ok {
+            if rn.is_sys {
+                return tp_apply_fail(rn.fs, tp_fail(&completed, str_cat(tp_s("Failed to rename "), source.resource), rn.msg), completed);
+            };
+            return tp_apply_fail(rn.fs, tp_fail(&completed, str_cat(tp_s("Failed to rename "), source.resource), tp_cause_message(rn.code, rn.msg, tp_s("rename"), source.absolute)), completed);
+        };
+        return TpApplyRes { fs: rn.fs, ok: true, error: str_empty(), completed: completed };
+    };
+    let rm: TpRemoveRes = tp_remove_file(fs, source.absolute);
+    if !rm.ok {
+        return tp_apply_fail(rm.fs, tp_fail(&completed, tp_cat4(tp_s("Wrote "), move.resource, tp_s(" but failed to remove "), source.resource), rm.error), completed);
+    };
+    return TpApplyRes { fs: rm.fs, ok: true, error: str_empty(), completed: completed };
+}
+
+fn tp_apply_change(fs_in: TpFs, change: TpPrepared, completed: Vec<Str>) -> TpApplyRes {
+    let fs: TpFs = fs_in;
+    let source: TpTarget = change.target;
+    let target: TpTarget = source;
+    if change.kind == 2 && change.has_move { target = change.move_target; };
+    let recased: bool = false;
+    if change.kind == 2 && change.has_move
+        && str_equal(tp_lowercase_ascii(change.move_target.absolute), tp_lowercase_ascii(source.absolute)) {
+        let reg: TpFsRes = tp_fs_is_regular_file(fs, source.absolute);
+        fs = reg.fs;
+        if reg.kind == 1 {
+            let ex: TpFsRes = tp_fs_exists(fs, change.move_target.absolute);
+            fs = ex.fs;
+            if ex.kind == 1 { recased = true; };
+        };
+    };
+    if change.kind == 1 {
+        let rm: TpRemoveRes = tp_remove_file(fs, source.absolute);
+        if !rm.ok {
+            return tp_apply_fail(rm.fs, tp_fail(&completed, str_cat(tp_s("Failed to delete "), source.resource), rm.error), completed);
+        };
+        fs = rm.fs;
+    } else {
+        let written: TpTarget = target;
+        if recased { written = source; };
+        let wr: TpRemoveRes = tp_write_file(fs, written.absolute, change.content);
+        if !wr.ok {
+            return tp_apply_fail(wr.fs, tp_fail(&completed, str_cat(tp_s("Failed to write "), target.resource), wr.error), completed);
+        };
+        fs = wr.fs;
+    };
+    if change.kind == 2 && change.has_move {
+        let mv: TpApplyRes = tp_apply_move(fs, change, recased, completed);
+        if !mv.ok { return mv; };
+        fs = mv.fs;
+    };
+    let out_completed: Vec<Str> = completed;
+    out_completed.push(target.resource);
+    return TpApplyRes { fs: fs, ok: true, error: str_empty(), completed: out_completed };
+}
+
+fn tp_apply_all(fs_in: TpFs, prepared: &Vec<TpPrepared>) -> TpApplyRes {
+    let fs: TpFs = fs_in;
+    let completed: Vec<Str> = Vec::new();
+    let ai: i64 = 0;
+    while ai < len(prepared) {
+        let step: TpApplyRes = tp_apply_change(fs, prepared[ai], completed);
+        let step_ok: bool = step.ok;
+        let step_error: Str = step.error;
+        fs = step.fs;
+        completed = step.completed;
+        if !step_ok {
+            return tp_apply_fail(fs, step_error, completed);
+        };
+        ai = ai + 1;
+    }
+    return TpApplyRes { fs: fs, ok: true, error: str_empty(), completed: completed };
+}
+
+// ---- format phase ----
+
+struct TpFormatPhaseRes {
+    fs: TpFs,
+    ok: bool,
+    error: Str,
+    raised: bool,
+    raised_kind: i64,
+    raised_msg: Str,
+    formatted: Vec<TpFmtEntry>,
+}
+
+fn tp_format_one(fs: TpFs, rules: &Vec<TpFmtRule>, target: TpTarget, completed: &Vec<Str>, formatted: Vec<TpFmtEntry>) -> TpFormatPhaseRes {
+    let rd: TpReadRes = tp_read_text(fs, target.absolute);
+    if !rd.ok {
+        return TpFormatPhaseRes {
+            fs: rd.fs, ok: false,
+            error: tp_fail(completed, str_cat(tp_s("Failed to read "), target.absolute), rd.error),
+            raised: false, raised_kind: 0, raised_msg: str_empty(), formatted: formatted,
+        };
+    };
+    let fmt: TpFmtRes = tp_format_file(rd.fs, rules, target.absolute);
+    if fmt.raised {
+        return TpFormatPhaseRes {
+            fs: fmt.fs, ok: false, error: str_empty(), raised: true,
+            raised_kind: fmt.raised_kind, raised_msg: fmt.raised_msg, formatted: formatted,
+        };
+    };
+    let out_formatted: Vec<TpFmtEntry> = formatted;
+    if fmt.formatted {
+        let rd2: TpReadRes = tp_read_text(fmt.fs, target.absolute);
+        if !rd2.ok {
+            return TpFormatPhaseRes {
+                fs: rd2.fs, ok: false,
+                error: tp_fail(completed, str_cat(tp_s("Failed to sync "), target.absolute), rd2.error),
+                raised: false, raised_kind: 0, raised_msg: str_empty(), formatted: out_formatted,
+            };
+        };
+        let wr: TpRemoveRes = tp_write_file(rd2.fs, target.absolute, tp_join_bom(rd2.text, rd.bom));
+        if !wr.ok {
+            return TpFormatPhaseRes {
+                fs: wr.fs, ok: false,
+                error: tp_fail(completed, str_cat(tp_s("Failed to sync "), target.absolute), wr.error),
+                raised: false, raised_kind: 0, raised_msg: str_empty(), formatted: out_formatted,
+            };
+        };
+        out_formatted.push(TpFmtEntry { key: target.absolute, text: rd2.text });
+        return TpFormatPhaseRes {
+            fs: wr.fs, ok: true, error: str_empty(), raised: false,
+            raised_kind: 0, raised_msg: str_empty(), formatted: out_formatted,
+        };
+    };
+    out_formatted.push(TpFmtEntry { key: target.absolute, text: rd.text });
+    return TpFormatPhaseRes {
+        fs: fmt.fs, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), formatted: out_formatted,
+    };
+}
+
+fn tp_format_all(fs_in: TpFs, rules: &Vec<TpFmtRule>, updates: &Vec<TpUpdateEntry>, completed: &Vec<Str>) -> TpFormatPhaseRes {
+    let fs: TpFs = fs_in;
+    let formatted: Vec<TpFmtEntry> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(updates) {
+        if updates[fi].has_content {
+            let step: TpFormatPhaseRes = tp_format_one(fs, rules, updates[fi].target, completed, formatted);
+            let step_ok: bool = step.ok;
+            let step_raised: bool = step.raised;
+            let step_kind: i64 = step.raised_kind;
+            let step_msg: Str = step.raised_msg;
+            let step_error: Str = step.error;
+            fs = step.fs;
+            formatted = step.formatted;
+            if step_raised {
+                return TpFormatPhaseRes {
+                    fs: fs, ok: false, error: str_empty(), raised: true,
+                    raised_kind: step_kind, raised_msg: step_msg, formatted: formatted,
+                };
+            };
+            if !step_ok {
+                return TpFormatPhaseRes {
+                    fs: fs, ok: false, error: step_error, raised: false,
+                    raised_kind: 0, raised_msg: str_empty(), formatted: formatted,
+                };
+            };
+        };
+        fi = fi + 1;
+    }
+    return TpFormatPhaseRes {
+        fs: fs, ok: true, error: str_empty(), raised: false,
+        raised_kind: 0, raised_msg: str_empty(), formatted: formatted,
+    };
+}
+
+// ---- file list construction ----
+
+struct TpFilesRes {
+    raised: bool,
+    files: Vec<TpFileDiff>,
+}
+
+fn tp_preview_files(prepared: &Vec<TpPrepared>) -> TpFilesRes {
+    let files: Vec<TpFileDiff> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(prepared) {
+        let pf: TpPatchRes = tp_patch_file(&prepared[pi], false, str_empty());
+        if pf.raised {
+            return TpFilesRes { raised: true, files: Vec::new() };
+        };
+        files.push(pf.diff);
+        pi = pi + 1;
+    }
+    return TpFilesRes { raised: false, files: files };
+}
+
+fn tp_final_files(prepared: &Vec<TpPrepared>, formatted: &Vec<TpFmtEntry>) -> TpFilesRes {
+    let files: Vec<TpFileDiff> = Vec::new();
+    let gi: i64 = 0;
+    while gi < len(prepared) {
+        let change: TpPrepared = prepared[gi];
+        if change.kind == 1 {
+            let pf: TpPatchRes = tp_patch_file(&change, false, str_empty());
+            if pf.raised {
+                return TpFilesRes { raised: true, files: Vec::new() };
+            };
+            files.push(pf.diff);
+        } else {
+            let target: TpTarget = change.target;
+            if change.kind == 2 && change.has_move { target = change.move_target; };
+            let has_override: bool = false;
+            let override_after: Str = str_empty();
+            let oi: i64 = 0;
+            while oi < len(formatted) && !has_override {
+                if str_equal(formatted[oi].key, target.absolute) {
+                    has_override = true;
+                    override_after = formatted[oi].text;
+                };
+                oi = oi + 1;
+            }
+            let pf: TpPatchRes = tp_patch_file(&change, has_override, override_after);
+            if pf.raised {
+                return TpFilesRes { raised: true, files: Vec::new() };
+            };
+            files.push(pf.diff);
+        };
+        gi = gi + 1;
+    }
+    return TpFilesRes { raised: false, files: files };
+}
+
+fn tp_edit_request(prepared: &Vec<TpPrepared>, patch_files: Vec<TpFileDiff>) -> TpPermReq {
+    let resources: Vec<Str> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(prepared) {
+        resources.push(prepared[pi].target.resource);
+        if prepared[pi].kind == 2 && prepared[pi].has_move {
+            resources.push(prepared[pi].move_target.resource);
+        };
+        pi = pi + 1;
+    }
+    let save: Vec<Str> = Vec::new();
+    save.push(tp_s("*"));
+    return TpPermReq {
+        action: tp_s("edit"),
+        resources: tp_dedup(&resources),
+        save: save,
+        has_files: true,
+        files: patch_files,
+        has_metadata: false,
+        metadata: Vec::new(),
+    };
+}
+
+fn tp_output_of(files: &Vec<TpFileDiff>) -> Str {
+    let output: Str = tp_s("Success. Updated the following files:");
+    let gi: i64 = 0;
+    while gi < len(files) {
+        let prefix: Str = tp_s("M ");
+        if files[gi].status == 0 { prefix = tp_s("A "); }
+        else if files[gi].status == 1 { prefix = tp_s("D "); };
+        output = str_cat(output, tp_s("\n"));
+        output = str_cat(output, str_cat(prefix, files[gi].file));
+        gi = gi + 1;
+    }
+    return output;
+}
+
+fn tp_exec_fail_with(fs: TpFs, trace: Vec<TpPermReq>, error: Str) -> TpExecRes {
+    return tp_exec_error(fs, trace, error);
+}
+
+fn tp_exec_raised_with(fs: TpFs, trace: Vec<TpPermReq>, raised_kind: i64, raised_msg: Str) -> TpExecRes {
+    return tp_exec_raised(fs, trace, raised_kind, raised_msg);
+}
+
+fn tp_exec_files_finish(host: TpHost, fs: TpFs, trace: Vec<TpPermReq>, prepared: Vec<TpPrepared>, formatted: Vec<TpFmtEntry>) -> TpExecRes {
+    let files: TpFilesRes = tp_final_files(&prepared, &formatted);
+    if files.raised {
+        return tp_exec_raised_with(fs, trace, 2, tp_s("String.sub / Bytes.sub"));
+    };
+    return TpExecRes {
+        kind: 0, error: str_empty(), raised_kind: 0, raised_msg: str_empty(),
+        output: tp_output_of(&files.files), files: files.files,
+        fs: fs, trace: trace,
+        lock_keys: Vec::new(), lock_depths: Vec::new(),
+    };
+}
+
+fn tp_exec_format_finish(host: TpHost, fs: TpFs, trace: Vec<TpPermReq>, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>, completed: Vec<Str>) -> TpExecRes {
+    let formatted: TpFormatPhaseRes = tp_format_all(fs, &host.fmt_rules, &updates, &completed);
+    if formatted.raised {
+        return tp_exec_raised_with(formatted.fs, trace, formatted.raised_kind, formatted.raised_msg);
+    };
+    if !formatted.ok {
+        return tp_exec_fail_with(formatted.fs, trace, formatted.error);
+    };
+    return tp_exec_files_finish(host, formatted.fs, trace, prepared, formatted.formatted);
+}
+
+fn tp_exec_finish(host: TpHost, fs: TpFs, trace: Vec<TpPermReq>, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpExecRes {
+    let applied: TpApplyRes = tp_apply_all(fs, &prepared);
+    if !applied.ok {
+        return tp_exec_fail_with(applied.fs, trace, applied.error);
+    };
+    return tp_exec_format_finish(host, applied.fs, trace, prepared, updates, applied.completed);
+}
+
+fn tp_exec_authorize_edit(host: TpHost, fs: TpFs, trace: Vec<TpPermReq>, prepared: Vec<TpPrepared>, updates: Vec<TpUpdateEntry>) -> TpExecRes {
+    let preview: TpFilesRes = tp_preview_files(&prepared);
+    if preview.raised {
+        return tp_exec_raised_with(fs, trace, 2, tp_s("String.sub / Bytes.sub"));
+    };
+    let request: TpPermReq = tp_edit_request(&prepared, preview.files);
+    let auth: TpAuthRes = tp_authorize(trace, &host.auth_rules, request);
+    if auth.raised {
+        return tp_exec_raised_with(fs, auth.trace, auth.raised_kind, auth.raised_msg);
+    };
+    if !auth.allowed {
+        return tp_exec_fail_with(fs, auth.trace, tp_s("Permission denied: edit"));
+    };
+    return tp_exec_finish(host, fs, auth.trace, prepared, updates);
+}
+
+fn tp_execute_locked_parsed(host: TpHost, cwd: Str, parsed: TpParseRes) -> TpExecRes {
+    let fs0: TpFs = host.fs;
+    let trace0: Vec<TpPermReq> = host.trace;
+    let prep: TpPrepareRes = tp_prepare_all(&host, fs0, trace0, cwd, &parsed.hunks);
+    if prep.raised {
+        return tp_exec_raised_with(prep.fs, prep.trace, prep.raised_kind, prep.raised_msg);
+    };
+    if !prep.ok {
+        return tp_exec_fail_with(prep.fs, prep.trace, prep.error);
+    };
+    return tp_exec_authorize_edit(host, prep.fs, prep.trace, prep.prepared, prep.updates);
+}
+
+struct TpGateRes {
+    host: TpHost,
+    proceed: bool,
+    res: TpExecRes,
+    parsed: TpParseRes,
+}
+
+fn tp_gate_fail(host: TpHost, error: Str, parsed: TpParseRes) -> TpGateRes {
+    let fs: TpFs = host.fs;
+    let trace: Vec<TpPermReq> = host.trace;
+    return TpGateRes {
+        host: host, proceed: false,
+        res: tp_exec_error(fs, trace, error),
+        parsed: parsed,
+    };
+}
+
+fn tp_gate_proceed(host: TpHost, parsed: TpParseRes) -> TpGateRes {
+    let fs: TpFs = host.fs;
+    let trace: Vec<TpPermReq> = host.trace;
+    return TpGateRes {
+        host: host, proceed: true,
+        res: tp_exec_error(fs, trace, str_empty()),
+        parsed: parsed,
+    };
+}
+
+fn tp_exec_gate_nonempty(host: TpHost, parsed: TpParseRes) -> TpGateRes {
+    if len(parsed.hunks) == 0 {
+        return tp_gate_fail(host, tp_s("patch rejected: empty patch"), parsed);
+    };
+    return tp_gate_proceed(host, parsed);
+}
+
+fn tp_exec_gate_parsed(host: TpHost, parsed: TpParseRes) -> TpGateRes {
+    if !parsed.ok {
+        let error: Str = str_cat(tp_s("patch verification failed: "), parsed.error);
+        return tp_gate_fail(host, error, parsed);
+    };
+    return tp_exec_gate_nonempty(host, parsed);
+}
+
+fn tp_exec_gate(host: TpHost, patch_text: Str) -> TpGateRes {
+    if tp_len(patch_text) == 0 {
+        return tp_gate_fail(host, tp_s("patchText is required"), TpParseRes { ok: false, error: str_empty(), hunks: Vec::new() });
+    };
+    let parsed: TpParseRes = tp_parse(patch_text);
+    return tp_exec_gate_parsed(host, parsed);
+}
+
+fn tp_execute_locked(host_in: TpHost, cwd: Str, patch_text: Str) -> TpExecRes {
+    let gate: TpGateRes = tp_exec_gate(host_in, patch_text);
+    if !gate.proceed {
+        return gate.res;
+    };
+    return tp_execute_locked_parsed(gate.host, cwd, gate.parsed);
+}
+
+fn tp_clone_lock_state(state: &FileMutationLockState) -> FileMutationLockState {
+    let entries: Vec<FileMutationLockEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.entries) {
+        entries.push(FileMutationLockEntry {
+            key: state.entries[i].key,
+            owner: state.entries[i].owner,
+            depth: state.entries[i].depth,
+        });
+        i = i + 1;
+    }
+    return FileMutationLockState { entries: entries };
+}
+
+// file-mutation.ts withLock over every target (and move
+// destination), sorted inside File_mutation so concurrent
+// multi-file patches cannot deadlock (TODO(G264)).
+fn tp_lock_paths(host: &TpHost, cwd: Str, hunks: &Vec<TpHunk>) -> Vec<Str> {
+    let paths: Vec<Str> = Vec::new();
+    let hi: i64 = 0;
+    while hi < len(hunks) {
+        let target: TpTarget = tp_resolve_target(host, cwd, hunks[hi].path);
+        paths.push(target.absolute);
+        if hunks[hi].kind == 2 && hunks[hi].has_move {
+            let move: TpTarget = tp_resolve_target(host, cwd, hunks[hi].move_path);
+            paths.push(move.absolute);
+        };
+        hi = hi + 1;
+    }
+    return paths;
+}
+
+fn tp_lock_depths(released: &FileMutationLockState, keys: &Vec<Str>) -> Vec<i64> {
+    let depths: Vec<i64> = Vec::new();
+    let ki: i64 = 0;
+    while ki < len(keys) {
+        let idx: i64 = file_mutation_find_entry(tp_clone_lock_state(released), keys[ki]);
+        if idx >= 0 {
+            depths.push(released.entries[idx].depth);
+        } else {
+            depths.push(0);
+        };
+        ki = ki + 1;
+    }
+    return depths;
+}
+
+fn tp_execute_locked_with_keys(host: TpHost, cwd: Str, patch_text: Str, keys: Vec<Str>, saved_lock: FileMutationLockState, thread_id: i64) -> TpExecRes {
+    let res: TpExecRes = tp_execute_locked(host, cwd, patch_text);
+    let released: FileMutationLockState = file_mutation_release_keys(saved_lock, tp_clone_strs(&keys), len(keys), thread_id);
+    let depths: Vec<i64> = tp_lock_depths(&released, &keys);
+    return TpExecRes {
+        kind: res.kind, error: res.error, raised_kind: res.raised_kind,
+        raised_msg: res.raised_msg, output: res.output, files: res.files,
+        fs: res.fs, trace: res.trace, lock_keys: keys, lock_depths: depths,
+    };
+}
+
+fn tp_execute(host_in: TpHost, cwd: Str, patch_text: Str) -> TpExecRes {
+    let host: TpHost = host_in;
+    let parsed: TpParseRes = tp_parse(patch_text);
+    if !parsed.ok {
+        return tp_execute_locked(host, cwd, patch_text);
+    };
+    let paths: Vec<Str> = tp_lock_paths(&host, cwd, &parsed.hunks);
+    let keys: Vec<Str> = file_mutation_sorted_keys_from(cwd, paths);
+    let thread_id: i64 = host.thread_id;
+    let acquired: FileMutationAcquireKeysResult = file_mutation_acquire_keys(host.lock_state, tp_clone_strs(&keys), thread_id);
+    host.lock_state = acquired.state;
+    if acquired.blocked {
+        host.lock_state = file_mutation_release_keys(host.lock_state, tp_clone_strs(&keys), acquired.acquired, thread_id);
+        let fs: TpFs = host.fs;
+        let trace: Vec<TpPermReq> = host.trace;
+        return tp_exec_raised(fs, trace, 3, tp_s("WouldBlock"));
+    };
+    let saved_lock: FileMutationLockState = tp_clone_lock_state(&host.lock_state);
+    return tp_execute_locked_with_keys(host, cwd, patch_text, keys, saved_lock, thread_id);
+}
