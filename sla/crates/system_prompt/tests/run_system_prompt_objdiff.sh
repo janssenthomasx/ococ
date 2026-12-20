@@ -8,6 +8,7 @@
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/system_prompt"
+<<<<<<< HEAD
 EVIDENCE="${EVIDENCE:-$CRATE/tests/evidence}"
 # Toolchain resolution: explicit env wins (TEST_SLA/SA/OCAMLC/
 # OCAMLRUN/SA_STD_PATH), then sibling toolchain trees next to
@@ -24,6 +25,17 @@ OCAMLC="${OCAMLC:-ocamlc}"
 OCAMLRUN="${OCAMLRUN:-ocamlrun}"
 if [ -z "${SA_STD_PATH:-}" ] && [ -d "$SIBLING/sci-std" ]; then SA_STD_PATH="$SIBLING/sci-std"; fi
 export SA_STD_PATH="${SA_STD_PATH:-}"
+=======
+EVIDENCE="${EVIDENCE:-$HOME/workspace/goals/goal/hidden_files/ococ-port-aa-evidence}"
+HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
+OCAMLC="${OCAMLC:-$HOME_TC/bin/ocamlc.opt}"
+OCAMLRUN="${OCAMLRUN:-$HOME_TC/bin/ocamlrun}"
+TEST_SLA="${TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/sla-frontend-03c8688/_build/default/test/test_sla.exe}"
+SA="${SA:-$HOME/workspace/goals/goal/hidden_files/bear-bin-6cc121b/_build/default/bin/main.exe}"
+export OCAMLLIB="${OCAMLLIB:-$HOME_TC/lib/ocaml}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$OCAMLLIB/stublibs:$OCAMLLIB}"
+export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local}"
+>>>>>>> 689d5c6 (system_prompt: SLA port text (batch AA), differential pending lead rerun)
 export TZ="${TZ:-UTC0}"
 mkdir -p "$EVIDENCE"
 WORK="$(mktemp -d "$EVIDENCE/work.XXXXXX")"
@@ -36,7 +48,11 @@ cp "$CRATE/tests/oracle_src/json.ml" "$WORK/"
 cp "$CRATE/tests/oracle_src/instructions.ml" "$WORK/"
 cp "$CRATE/tests/oracle_src/system_prompt.ml" "$WORK/"
 cp "$CRATE/tests/oracle_system_prompt.ml" "$WORK/"
+<<<<<<< HEAD
 timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+=======
+timeout 120 "$OCAMLC" -I "$WORK" -o "$WORK/oracle" \
+>>>>>>> 689d5c6 (system_prompt: SLA port text (batch AA), differential pending lead rerun)
   "$WORK/json.ml" "$WORK/instructions.ml" "$WORK/system_prompt.ml" \
   "$WORK/oracle_system_prompt.ml" > "$EVIDENCE/system_prompt_oracle_build.log" 2>&1 \
   || { echo "ORACLE BUILD FAILED"; tail -20 "$EVIDENCE/system_prompt_oracle_build.log"; exit 1; }
