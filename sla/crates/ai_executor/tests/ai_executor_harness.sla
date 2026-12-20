@@ -1,0 +1,1204 @@
+// Differential harness for ai_executor: mirrors oracle_ai_executor.ml
+// case for case. The wall clock behind retry_after_ms is pinned to
+// now_ms = 1445412420000 (2015-10-21T07:27:00Z) on both sides; raised
+// exceptions carry the Printexc.to_string text (ae_s("Failure(\"boom\")")).
+// Handler/middleware/driver/connect descriptors script the same
+// behaviors the oracle implements with real functions.
+@import "../src/ai_executor.sla";
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = ae_s("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = ae_byte(s, i);
+        if b == 92 {
+            out = str_cat(out, ae_s("\\\\"));
+        } else {
+            if b == 10 {
+                out = str_cat(out, ae_s("\\n"));
+            } else {
+                if b == 13 {
+                    out = str_cat(out, ae_s("\\r"));
+                } else {
+                    if b == 9 {
+                        out = str_cat(out, ae_s("\\t"));
+                    } else {
+                        if b < 32 || b >= 127 {
+                            out = str_cat(out, str_cat(ae_s("\\x"), h_hex2(b)));
+                        } else {
+                            out = str_cat(out, h_bytes(b));
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_hex2(b: i64) -> Str {
+    let digits: Str = ae_s("0123456789abcdef");
+    return str_cat(h_bytes(ae_byte(digits, b / 16)), h_bytes(ae_byte(digits, b % 16)));
+}
+
+fn h_opt(o: Option<Str>) -> Str {
+    let out: Str = ae_s("none");
+    match o {
+        Some(s) => { out = str_cat(ae_s("some:"), h_esc(s)); },
+        None => { },
+    }
+    return out;
+}
+
+fn h_opt_int(o: Option<i64>) -> Str {
+    let out: Str = ae_s("none");
+    match o {
+        Some(v) => { out = str_cat(ae_s("some:"), h_int_to_str(v)); },
+        None => { },
+    }
+    return out;
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return ae_s("true"); };
+    return ae_s("false");
+}
+
+fn h_show_cause(c: AeCause) -> Str {
+    let out: Str = h_esc(c.message);
+    match c.code {
+        Some(cd) => { out = str_cat(out, str_cat(ae_s("("), str_cat(h_esc(cd), ae_s(")")))); },
+        None => { },
+    }
+    if len(c.inner) > 0 {
+        out = str_cat(out, str_cat(ae_s(">"), h_show_cause(c.inner[0])));
+    };
+    return out;
+}
+
+fn h_show_headers(headers: Vec<AePair>) -> Str {
+    let out: Str = ae_s("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, ae_s(",")); };
+        out = str_cat(out, str_cat(h_esc(headers[i].key), str_cat(ae_s("="), h_esc(headers[i].value))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_http(http: Option<AeHttp>) -> Str {
+    let out: Str = ae_s("-");
+    match http {
+        Some(h) => {
+            out = str_cat(h_esc(h.url), str_cat(ae_s("@"), str_cat(h_int_to_str(h.status), str_cat(ae_s("["), str_cat(h_show_headers(h.headers), ae_s("]"))))));
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn h_show_rate(rate: Option<Vec<AeRateGroup>>) -> Str {
+    let out: Str = ae_s("-");
+    match rate {
+        Some(groups) => {
+            out = ae_s("");
+            let i: i64 = 0;
+            while i < len(groups) {
+                if i > 0 { out = str_cat(out, ae_s(";")); };
+                out = str_cat(out, str_cat(groups[i].name, str_cat(ae_s(":["), str_cat(h_show_headers(groups[i].entries), ae_s("]")))));
+                i = i + 1;
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn h_show_error(e: AeError) -> Str {
+    let r: AeReason = e.reason;
+    let out: Str = str_cat(ae_s("ERR tag="), r.tag);
+    out = str_cat(out, str_cat(ae_s(" msg="), h_esc(r.message)));
+    out = str_cat(out, str_cat(ae_s(" code="), h_opt(r.code)));
+    out = str_cat(out, str_cat(ae_s(" problem="), ae_problem_of_reason(r)));
+    out = str_cat(out, str_cat(ae_s(" retry_after="), h_opt_int(r.retry_after_ms)));
+    out = str_cat(out, str_cat(ae_s(" body="), h_opt(r.body)));
+    out = str_cat(out, str_cat(ae_s(" http="), h_show_http(r.http)));
+    out = str_cat(out, str_cat(ae_s(" transport="), h_opt(r.transport)));
+    out = str_cat(out, str_cat(ae_s(" op="), h_opt(r.operation)));
+    out = str_cat(out, str_cat(ae_s(" delivery="), h_opt(r.delivery)));
+    out = str_cat(out, str_cat(ae_s(" phase="), h_opt(e.phase)));
+    out = str_cat(out, str_cat(ae_s(" retryable="), h_bool(ae_error_is_retryable(e))));
+    out = str_cat(out, str_cat(ae_s(" rate="), h_show_rate(e.rate_limit)));
+    let cause_s: Str = ae_s("-");
+    match e.cause {
+        Some(c) => { cause_s = h_show_cause(c); },
+        None => { },
+    }
+    out = str_cat(out, str_cat(ae_s(" cause="), cause_s));
+    return out;
+}
+
+fn h_case(label: Str) {
+    str_println(str_cat(ae_s("== "), label));
+}
+
+fn h_h1(k: Str, v: Str) -> Vec<AePair> {
+    let h: Vec<AePair> = Vec::new();
+    h.push(ae_pair(k, v));
+    return h;
+}
+
+fn h_h2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<AePair> {
+    let h: Vec<AePair> = Vec::new();
+    h.push(ae_pair(k1, v1));
+    h.push(ae_pair(k2, v2));
+    return h;
+}
+
+fn h_no_headers() -> Vec<AePair> {
+    return Vec::new();
+}
+
+fn h_hf(label: Str, message: Str, url: Option<Str>, status: Option<i64>, headers: Vec<AePair>, body: Option<Str>, cause: Option<AeCause>) {
+    h_case(label);
+    let e: AeError = ae_http_failure(message, url, status, headers, body, cause, 1445412420000);
+    str_println(h_show_error(e));
+}
+
+fn h_cases_a1() {
+    h_hf(ae_s("a01"), ae_s("slow down"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("1500")), Some(ae_s("{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow\"}}")), None);
+    h_hf(ae_s("a02"), ae_s("insufficient quota"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after"), ae_s("2")), Some(ae_s("{\"error\":{\"code\":\"insufficient_quota\"}}")), None);
+    h_hf(ae_s("a03"), ae_s("payment required"), Some(ae_s("https://api.example.com/v1")), Some(402), h_no_headers(), Some(ae_s("pay up")), None);
+    h_hf(ae_s("a04"), ae_s("Incorrect API key provided: sk-123"), Some(ae_s("https://api.example.com/v1")), Some(401), h_no_headers(), Some(ae_s("bad key")), None);
+    h_hf(ae_s("a05"), ae_s("Incorrect API key provided: sk-123"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("bad key")), None);
+    h_hf(ae_s("a06"), ae_s("request entity too large"), Some(ae_s("https://api.example.com/v1")), Some(413), h_no_headers(), Some(ae_s("big")), None);
+    h_hf(ae_s("a07"), ae_s("prompt is too long: 200000 tokens"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("prompt is too long")), None);
+    h_hf(ae_s("a08"), ae_s("rate limit: prompt is too long"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a09"), ae_s("too many images in request"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a10"), ae_s("too many images tokens in request"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a11"), ae_s("bad images"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"error\":{\"code\":\"too_many_images\"}}")), None);
+    h_hf(ae_s("a12"), ae_s("too many images"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), Some(ae_s("{\"__type\":\"com.amazonaws#ThrottlingException\"}")), None);
+}
+
+fn h_cases_a2() {
+    h_hf(ae_s("a13"), ae_s("overloaded"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), Some(ae_s("overloaded")), None);
+    h_hf(ae_s("a14"), ae_s("overloaded, try again later"), Some(ae_s("https://api.example.com/v1")), Some(200), h_no_headers(), None, None);
+    h_hf(ae_s("a15"), ae_s("overloaded"), Some(ae_s("https://api.example.com/v1")), Some(200), h_no_headers(), Some(ae_s("{\"error\":{\"code\":\"model_not_found\"}}")), None);
+    h_hf(ae_s("a16"), ae_s("invalid signature in thinking block"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a17"), ae_s("blocked by content filtering policy"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a18"), ae_s("filtered"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"error\":{\"code\":\"content_filter\"}}")), None);
+    h_hf(ae_s("a19"), ae_s("Gateway: [rate_limit_exceeded] slow down"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a20"), ae_s("gateway: [x] hi"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a21"), ae_s("validation failed"), Some(ae_s("https://api.example.com/v1")), Some(400), h_h1(ae_s("x-amzn-errortype"), ae_s("com.amazonaws#ValidationException:http://x")), None, None);
+    h_hf(ae_s("a22"), ae_s("timeout"), Some(ae_s("https://api.example.com/v1")), Some(408), h_no_headers(), None, None);
+    h_hf(ae_s("a23"), ae_s("conflict"), Some(ae_s("https://api.example.com/v1")), Some(409), h_no_headers(), None, None);
+    h_hf(ae_s("a24"), ae_s("service unavailable"), None, None, h_no_headers(), None, None);
+}
+
+fn h_cases_a3() {
+    h_hf(ae_s("a25"), ae_s("hello"), None, None, h_no_headers(), None, None);
+    h_hf(ae_s("a26"), ae_s("bad request"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a27"), ae_s("image count exceeds the maximum"), Some(ae_s("https://api.example.com/v1")), Some(422), h_no_headers(), None, None);
+    h_hf(ae_s("a28"), ae_s("request body too large"), Some(ae_s("https://api.example.com/v1")), Some(422), h_no_headers(), None, None);
+    h_hf(ae_s("a29"), ae_s("payload too large"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+    h_hf(ae_s("a30"), ae_s("too big"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"code\":\"request_too_large\"}")), None);
+    h_hf(ae_s("a31"), ae_s("timed out"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"code\":\"user_request_timeout\"}")), None);
+    h_hf(ae_s("a32"), ae_s("context_length_exceeded"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), Some(ae_s("{\"error\":{\"code\":\"context_length_exceeded\"}}")), None);
+    h_hf(ae_s("a33"), ae_s("prompt is too long"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), None, None);
+    h_hf(ae_s("a34"), ae_s("400 (no body)"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a35"), ae_s("Throttling error: prompt is too long"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a36"), ae_s("token_quota exceeded"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+}
+
+fn h_cases_a4() {
+    h_hf(ae_s("a37"), ae_s("quota exceeded"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+    h_hf(ae_s("a38"), ae_s("rate limit exhausted"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+    h_hf(ae_s("a39"), ae_s("limit exhausted"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+    h_hf(ae_s("a40"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("1.5")), None, None);
+    h_hf(ae_s("a41"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("-5")), None, None);
+    h_hf(ae_s("a42"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h2(ae_s("retry-after-ms"), ae_s("abc"), ae_s("retry-after"), ae_s("3")), None, None);
+    h_hf(ae_s("a43"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after"), ae_s("2.5")), None, None);
+    h_hf(ae_s("a44"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("1e30")), None, None);
+    h_hf(ae_s("a45"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("inf")), None, None);
+    h_hf(ae_s("a46"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after-ms"), ae_s("0x10")), None, None);
+    h_hf(ae_s("a47"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Oct 2015 07:26:00 GMT")), None, None);
+    h_hf(ae_s("a48"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), None, h_h1(ae_s("x-should-retry"), ae_s("false")), None, None);
+}
+
+fn h_cases_a5() {
+    h_hf(ae_s("a49"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), h_h1(ae_s("x-should-retry"), ae_s("false")), None, None);
+    h_hf(ae_s("a50"), ae_s("bad request"), Some(ae_s("https://api.example.com/v1")), Some(400), h_h1(ae_s("x-should-retry"), ae_s("true")), None, None);
+    h_hf(ae_s("a51"), ae_s("pay"), Some(ae_s("https://api.example.com/v1")), Some(402), h_h1(ae_s("x-should-retry"), ae_s("true")), Some(ae_s("FreeLimitGoActiveError: go plan")), None);
+    let rh: Vec<AePair> = Vec::new();
+    rh.push(ae_pair(ae_s("x-ratelimit-limit-tokens"), ae_s("100")));
+    rh.push(ae_pair(ae_s("x-ratelimit-remaining-tokens"), ae_s("5")));
+    rh.push(ae_pair(ae_s("anthropic-ratelimit-requests-limit"), ae_s("50")));
+    rh.push(ae_pair(ae_s("anthropic-ratelimit-requests-reset"), ae_s("2025-01-01")));
+    rh.push(ae_pair(ae_s("X-RateLimit-Limit-Requests"), ae_s("9")));
+    rh.push(ae_pair(ae_s("x-ratelimit-limit-"), ae_s("7")));
+    rh.push(ae_pair(ae_s("anthropic-ratelimit--limit"), ae_s("3")));
+    h_hf(ae_s("a52"), ae_s("slow"), Some(ae_s("https://api.example.com/v1")), Some(429), rh, None, None);
+    h_hf(ae_s("a53"), ae_s("wrapped"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("[{\"error\":{\"code\":\"model_not_found\"}}]")), None);
+    h_hf(ae_s("a54"), ae_s("details"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"error\":{\"details\":[{\"reason\":\"validationexception\"}]}}")), None);
+    h_hf(ae_s("a55"), ae_s("resp"), Some(ae_s("https://api.example.com/v1")), Some(200), h_no_headers(), Some(ae_s("{\"response\":{\"error\":{\"code\":\"api_error\"}}}")), None);
+    h_hf(ae_s("a56"), ae_s("inner"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"error\":{\"innererror\":{\"code\":\"content_filter\"}}}")), None);
+    h_hf(ae_s("a57"), ae_s("not json"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("not json")), None);
+    h_hf(ae_s("a58"), ae_s("numcode"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("{\"error\":{\"code\":123}}")), None);
+}
+
+fn h_cases_a6() {
+    let inner: AeCause = AeCause { message: ae_s("deep"), code: Some(ae_s("ECONNRESET")), inner: Vec::new() };
+    let mid: AeCause = AeCause { message: ae_s("mid"), code: None, inner: Vec::new() };
+    mid.inner.push(inner);
+    let outer: AeCause = AeCause { message: ae_s("outer"), code: None, inner: Vec::new() };
+    outer.inner.push(mid);
+    h_hf(ae_s("a59"), ae_s("boom"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), Some(ae_s("oops")), Some(outer));
+    h_hf(ae_s("a60"), ae_s("empty body"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), Some(ae_s("")), None);
+    h_hf(ae_s("a61"), ae_s("at most 5 images allowed"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a62"), ae_s("at most 5 images pixels wide"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a63"), ae_s("context length is only 4096 tokens"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a64"), ae_s("too many tokens per day, please wait"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a65"), ae_s("decoded body exceeds 1048576 bytes"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a66"), ae_s("request bodies must be at most 10 mb"), Some(ae_s("https://api.example.com/v1")), Some(400), h_no_headers(), None, None);
+    h_hf(ae_s("a67"), ae_s("invalid signature in thinking block"), Some(ae_s("https://api.example.com/v1")), Some(429), h_no_headers(), None, None);
+    h_hf(ae_s("a68"), ae_s("contains sensitive content"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), None, None);
+    h_hf(ae_s("a69"), ae_s("sensitive"), Some(ae_s("https://api.example.com/v1")), Some(500), h_no_headers(), Some(ae_s("{\"error\":{\"code\":\"sensitive_words_detected\"}}")), None);
+    h_hf(ae_s("a70"), ae_s("upstream connect error"), Some(ae_s("https://api.example.com/v1")), Some(200), h_no_headers(), None, None);
+}
+
+fn h_pm(label: Str, method: Str, url: Str, status: i64, body: Str) {
+    h_case(label);
+    str_println(h_esc(ae_status_error_message(method, url, status, body)));
+}
+
+fn h_repeat(s: Str, n: i64) -> Str {
+    let out: Str = ae_s("");
+    let chunk: Str = s;
+    let k: i64 = n;
+    while k > 0 {
+        if k % 2 == 1 { out = str_cat(out, chunk); };
+        k = k / 2;
+        if k > 0 { chunk = str_cat(chunk, chunk); };
+    }
+    return out;
+}
+
+fn h_emoji() -> Str {
+    return str_cat(h_bytes(240), str_cat(h_bytes(159), str_cat(h_bytes(152), h_bytes(128))));
+}
+
+fn h_cases_b() {
+    h_pm(ae_s("b01"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"error\":{\"message\":\"boom\"}}"));
+    h_pm(ae_s("b02"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"message\":\"  \"}"));
+    h_pm(ae_s("b03"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"error\":\"plain error\"}"));
+    h_pm(ae_s("b04"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"errors\":[{\"message\":\"first\"},{\"message\":\"second\"}]}"));
+    h_pm(ae_s("b05"), ae_s("POST"), ae_s("https://user:pass@api.example.com:443/v1/chat?x=1#frag"), 502, ae_s("<!DOCTYPE html><html><body>bad gateway</body></html>"));
+    h_pm(ae_s("b06"), ae_s("POST"), ae_s(""), 503, ae_s(""));
+    h_pm(ae_s("b07"), ae_s("GET"), ae_s("notaurl?x=1"), 404, ae_s("<html>err"));
+    h_pm(ae_s("b08"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, h_repeat(ae_s("a"), 2001));
+    h_pm(ae_s("b09"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, h_repeat(ae_s("a"), 2000));
+    h_pm(ae_s("b10"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, h_repeat(h_emoji(), 1001));
+    h_pm(ae_s("b11"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, str_cat(h_repeat(ae_s("a"), 1999), h_emoji()));
+    h_pm(ae_s("b12"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"Message\":\"cap\"}"));
+    h_pm(ae_s("b13"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"detail\":\"det\"}"));
+    h_pm(ae_s("b14"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("[{\"error\":{\"message\":\"wrapped\"}}]"));
+    h_pm(ae_s("b15"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"error\":{\"message\":\"\"}}"));
+    h_pm(ae_s("b16"), ae_s("POST"), ae_s("HTTPS://EXAMPLE.COM/path"), 502, ae_s("<html>x"));
+    h_pm(ae_s("b17"), ae_s("POST"), ae_s("https://@host/p"), 502, ae_s("<html>x"));
+    h_pm(ae_s("b18"), ae_s("POST"), ae_s("https:///path"), 502, ae_s("<html>x"));
+    h_pm(ae_s("b19"), ae_s("POST"), ae_s("https://host"), 502, ae_s("<html>x"));
+    h_pm(ae_s("b20"), ae_s("POST"), ae_s("https://host?x=1"), 502, ae_s("<html>x"));
+    h_pm(ae_s("b21"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("  plain text body  "));
+    h_pm(ae_s("b22"), ae_s("POST"), ae_s("https://api.example.com/v1"), 500, ae_s("{\"error\":{\"message\":\"  spaced  \"}}"));
+    h_pm(ae_s("b23"), ae_s("DELETE"), ae_s("https://api.example.com/v1"), 500, ae_s(""));
+}
+
+fn h_ra(label: Str, headers: Vec<AePair>) {
+    h_case(label);
+    str_println(h_opt_int(ae_retry_after_ms(1445412420000, headers)));
+}
+
+fn h_cases_c() {
+    h_ra(ae_s("c01"), h_h1(ae_s("retry-after-ms"), ae_s("0")));
+    h_ra(ae_s("c02"), h_h1(ae_s("retry-after-ms"), ae_s(" 42 ")));
+    h_ra(ae_s("c03"), h_h1(ae_s("Retry-After-Ms"), ae_s("7")));
+    h_ra(ae_s("c04"), h_h1(ae_s("retry-after"), ae_s("0")));
+    h_ra(ae_s("c05"), h_h1(ae_s("retry-after"), ae_s("-3")));
+    h_ra(ae_s("c06"), h_h1(ae_s("retry-after"), ae_s("1e2")));
+    h_ra(ae_s("c07"), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Oct 2015 07:26:00 GMT")));
+    h_ra(ae_s("c08"), h_h1(ae_s("retry-after"), ae_s("Wed, 32 Oct 2015 07:28:00 GMT")));
+    h_ra(ae_s("c09"), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Oct 2015 25:28:00 GMT")));
+    h_ra(ae_s("c10"), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Foo 2015 07:28:00 GMT")));
+    h_ra(ae_s("c11"), h_h1(ae_s("retry-after"), ae_s("Wed,  21 Oct 2015 07:28:00 GMT")));
+    h_ra(ae_s("c12"), h_h1(ae_s("retry-after"), ae_s("Wed, 0x15 Oct 2015 07:28:00 GMT")));
+    h_ra(ae_s("c13"), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Oct 99 07:28:00 GMT")));
+    h_ra(ae_s("c14"), h_h1(ae_s("retry-after"), ae_s("Mon, 21 Oct 2015 07:28:00 GMT")));
+    h_ra(ae_s("c15"), h_h1(ae_s("retry-after-ms"), ae_s("nan")));
+    h_ra(ae_s("c16"), h_h1(ae_s("retry-after"), ae_s("tomorrow")));
+    h_ra(ae_s("c17"), h_h1(ae_s("retry-after-ms"), ae_s("0.4")));
+    h_ra(ae_s("c18"), h_h1(ae_s("retry-after-ms"), ae_s("-0.4")));
+    h_ra(ae_s("c19"), h_h1(ae_s("retry-after"), ae_s("Wed, 21 Oct 2015 07:28:00")));
+    h_ra(ae_s("c20"), h_h1(ae_s("retry-after"), ae_s("21 Oct 2015 07:28:00 GMT")));
+    h_ra(ae_s("c21"), h_h2(ae_s("retry-after-ms"), ae_s(""), ae_s("retry-after"), ae_s("5")));
+    h_ra(ae_s("c22"), h_no_headers());
+}
+
+fn h_cases_d() {
+    h_case(ae_s("d01"));
+    let inner: AeCause = AeCause { message: ae_s("deep"), code: Some(ae_s("ECONNRESET")), inner: Vec::new() };
+    let mid: AeCause = AeCause { message: ae_s("mid"), code: Some(ae_s("E_MID")), inner: Vec::new() };
+    mid.inner.push(inner);
+    let outer: AeCause = AeCause { message: ae_s("outer"), code: None, inner: Vec::new() };
+    outer.inner.push(mid);
+    str_println(h_show_error(ae_transport_error(ae_s("https://x"), outer)));
+    h_case(ae_s("d02"));
+    let plain: AeCause = AeCause { message: ae_s("plain deep"), code: None, inner: Vec::new() };
+    let outer2: AeCause = AeCause { message: ae_s("outer"), code: Some(ae_s("E_OUT")), inner: Vec::new() };
+    outer2.inner.push(plain);
+    str_println(h_show_error(ae_transport_error(ae_s("https://x"), outer2)));
+    h_case(ae_s("d03"));
+    str_println(h_show_error(ae_network_read_error(ae_s("https://x/y"), 200, Some(outer))));
+    h_case(ae_s("d04"));
+    str_println(h_show_error(ae_network_read_error(ae_s("https://x/y"), 200, None)));
+    h_case(ae_s("d05"));
+    str_println(h_show_error(ae_network_read_error(ae_s("https://x/y"), 200, Some(ae_cause(ae_s("socket closed"))))));
+    h_case(ae_s("d06"));
+    str_println(h_show_error(ae_middleware_error(ae_s("mw fail"))));
+    h_case(ae_s("d07"));
+    str_println(h_show_error(ae_annotate_delivery(ae_s("rejected"), ae_transport_error(ae_s("https://x"), ae_cause(ae_s("c1"))))));
+    h_case(ae_s("d08"));
+    str_println(h_show_error(ae_annotate_delivery(ae_s("accepted"), ae_transport_error(ae_s("https://x"), ae_cause(ae_s("c1"))))));
+    h_case(ae_s("d09"));
+    str_println(h_show_error(ae_annotate_delivery(ae_s("accepted"), ae_network_read_error(ae_s("https://x"), 200, None))));
+    h_case(ae_s("d10"));
+    str_println(h_show_error(ae_annotate_delivery(ae_s("not-sent"), ae_transport_error(ae_s("https://x"), ae_cause(ae_s("c1"))))));
+}
+
+fn h_handler(kind: i64, tag: Str) -> AeHandler {
+    return AeHandler { kind: kind, tag: tag, response: ae_respond(ae_s("ok")), error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))), raise_message: ae_s("Failure(\"boom\")") };
+}
+
+fn h_req() -> AeRequest {
+    return AeRequest { method: ae_s("POST"), url: ae_s("https://api.example.com/v1"), headers: Vec::new(), tls: Some(ae_pair(ae_s("k"), ae_s("v"))) };
+}
+
+fn h_state() -> AeExecState {
+    return AeExecState { current_tls: None, in_scoped: false, log: Vec::new(), now_ms: 1445412420000 };
+}
+
+fn h_show_log(log: Vec<Str>) -> Str {
+    let out: Str = ae_s("");
+    let i: i64 = 0;
+    while i < len(log) {
+        if i > 0 { out = str_cat(out, ae_s(",")); };
+        out = str_cat(out, log[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_exec(out: AeExecOut) -> Str {
+    let s: Str = ae_s("");
+    if out.result.kind == 0 {
+        s = str_cat(ae_s("OK status="), str_cat(h_int_to_str(out.result.response.status), str_cat(ae_s(" body="), h_esc(out.result.response.body))));
+    } else {
+        s = h_show_error(out.result.error);
+    };
+    s = str_cat(s, str_cat(ae_s(" log=["), str_cat(h_show_log(out.state.log), ae_s("]"))));
+    let tls_s: Str = ae_s("none");
+    match out.state.current_tls {
+        Some(p) => { tls_s = str_cat(p.key, str_cat(ae_s("="), p.value)); },
+        None => { },
+    }
+    s = str_cat(s, str_cat(ae_s(" tls="), tls_s));
+    s = str_cat(s, str_cat(ae_s(" scoped="), h_bool(out.state.in_scoped)));
+    return s;
+}
+
+fn h_exec(label: Str, executor: AeExecutor, scoped: Vec<AeMiddleware>, per_call: AeMiddleware, has_per_call: bool, req: AeRequest, state: AeExecState) {
+    h_case(label);
+    let out: AeExecOut = ae_execute(executor, scoped, per_call, has_per_call, req, state);
+    str_println(h_show_exec(out));
+}
+
+fn h_cases_e1_0() {
+    let shared: Vec<AeMiddleware> = Vec::new();
+    shared.push(ae_mw_pass(ae_s("m1")));
+    shared.push(ae_mw_pass(ae_s("m2")));
+    let scoped: Vec<AeMiddleware> = Vec::new();
+    scoped.push(ae_mw_pass(ae_s("s1")));
+    let ex1: AeExecutor = AeExecutor { shared: shared, handler: h_handler(0, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e01"), ex1, scoped, ae_mw_pass(ae_s("p1")), true, h_req(), h_state());
+}
+
+fn h_ex_base(shared: Vec<AeMiddleware>, handler_kind: i64) -> AeExecutor {
+    return AeExecutor { shared: shared, handler: h_handler(handler_kind, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+}
+
+fn h_ex_with_response(shared: Vec<AeMiddleware>, handler_kind: i64, resp: AeResponse) -> AeExecutor {
+    let ex: AeExecutor = h_ex_base(shared, handler_kind);
+    ex.responses.push(resp);
+    return ex;
+}
+
+fn h_ex_push_error(ex: &AeExecutor, error: AeError) -> void {
+    ex.errors.push(error);
+}
+
+fn h_ex_with_error(shared: Vec<AeMiddleware>, handler_kind: i64, error: AeError) -> AeExecutor {
+    let ex: AeExecutor = h_ex_base(shared, handler_kind);
+    h_ex_push_error(&ex, error);
+    return ex;
+}
+
+fn h_cases_e1_1() {
+    let shared2: Vec<AeMiddleware> = Vec::new();
+    let sc: AeMiddleware = ae_mw_pass(ae_s("sc"));
+    sc.kind = 1;
+    sc.response_id = 0;
+    shared2.push(sc);
+    let ex2: AeExecutor = h_ex_with_response(shared2, 0, AeResponse { status: 201, headers: Vec::new(), body: ae_s("short"), read_failure: None, chunks: Vec::new() });
+    h_exec(ae_s("e02"), ex2, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e1_2() {
+    let scoped3: Vec<AeMiddleware> = Vec::new();
+    let se: AeMiddleware = ae_mw_pass(ae_s("se"));
+    se.kind = 2;
+    se.error_id = 0;
+    scoped3.push(se);
+    let ex3: AeExecutor = h_ex_with_error(Vec::new(), 0, ae_middleware_error(ae_s("scoped stop")));
+    h_exec(ae_s("e03"), ex3, scoped3, ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e1_3() {
+    let shared4: Vec<AeMiddleware> = Vec::new();
+    let mu: AeMiddleware = ae_mw_pass(ae_s("mu"));
+    mu.kind = 3;
+    mu.mutate_url = ae_s("https://new.example/x");
+    shared4.push(mu);
+    let ex4: AeExecutor = AeExecutor { shared: shared4, handler: h_handler(4, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e04"), ex4, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e1_4() {
+    let ex5: AeExecutor = AeExecutor { shared: Vec::new(), handler: h_handler(2, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e05"), ex5, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e1_5() {
+    let shared6: Vec<AeMiddleware> = Vec::new();
+    let mr: AeMiddleware = ae_mw_pass(ae_s("mr"));
+    mr.kind = 4;
+    mr.raise_message = ae_s("Failure(\"mw boom\")");
+    shared6.push(mr);
+    let ex6: AeExecutor = AeExecutor { shared: shared6, handler: h_handler(0, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e06"), ex6, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e1() {
+    h_cases_e1_0();
+    h_cases_e1_1();
+    h_cases_e1_2();
+    h_cases_e1_3();
+    h_cases_e1_4();
+    h_cases_e1_5();
+}
+
+fn h_cases_e2_0() {
+    let scoped7: Vec<AeMiddleware> = Vec::new();
+    let n1: AeMiddleware = ae_mw_pass(ae_s("n1"));
+    n1.kind = 5;
+    n1.nested_scoped.push(ae_mw_pass(ae_s("n2")));
+    scoped7.push(n1);
+    let ex7: AeExecutor = AeExecutor { shared: Vec::new(), handler: h_handler(3, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e07"), ex7, scoped7, ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2_1() {
+    let shared8: Vec<AeMiddleware> = Vec::new();
+    shared8.push(ae_mw_pass(ae_s("sh")));
+    let scoped8: Vec<AeMiddleware> = Vec::new();
+    let n1b: AeMiddleware = ae_mw_pass(ae_s("n1"));
+    n1b.kind = 5;
+    n1b.nested_scoped.push(ae_mw_pass(ae_s("n2")));
+    scoped8.push(n1b);
+    let ex8: AeExecutor = AeExecutor { shared: shared8, handler: h_handler(3, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e08"), ex8, scoped8, ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2_2() {
+    let h9: AeHandler = h_handler(0, ae_s("h1"));
+    h9.response = AeResponse { status: 500, headers: Vec::new(), body: ae_s("{\"error\":{\"message\":\"srv boom\"}}"), read_failure: None, chunks: Vec::new() };
+    let ex9: AeExecutor = AeExecutor { shared: Vec::new(), handler: h9, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e09"), ex9, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2_3() {
+    let h10: AeHandler = h_handler(0, ae_s("h1"));
+    h10.response = AeResponse { status: 429, headers: h_h1(ae_s("retry-after-ms"), ae_s("2000")), body: ae_s("slow down"), read_failure: None, chunks: Vec::new() };
+    let ex10: AeExecutor = AeExecutor { shared: Vec::new(), handler: h10, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e10"), ex10, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2_4() {
+    let h11: AeHandler = h_handler(0, ae_s("h1"));
+    let rf: AeCause = AeCause { message: ae_s("socket closed"), code: Some(ae_s("ECONNRESET")), inner: Vec::new() };
+    h11.response = AeResponse { status: 500, headers: Vec::new(), body: ae_s("partial"), read_failure: Some(rf), chunks: Vec::new() };
+    let ex11: AeExecutor = AeExecutor { shared: Vec::new(), handler: h11, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e11"), ex11, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2_5() {
+    let h12: AeHandler = h_handler(1, ae_s("h1"));
+    h12.error = ae_transport_error(ae_s("https://api.example.com/v1"), ae_cause(ae_s("conn refused")));
+    let ex12: AeExecutor = AeExecutor { shared: Vec::new(), handler: h12, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e12"), ex12, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e2() {
+    h_cases_e2_0();
+    h_cases_e2_1();
+    h_cases_e2_2();
+    h_cases_e2_3();
+    h_cases_e2_4();
+    h_cases_e2_5();
+}
+
+fn h_cases_e3_0() {
+    let shared13: Vec<AeMiddleware> = Vec::new();
+    let t2: AeMiddleware = ae_mw_pass(ae_s("t2"));
+    t2.kind = 6;
+    shared13.push(t2);
+    let ex13: AeExecutor = AeExecutor { shared: shared13, handler: h_handler(0, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e13"), ex13, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e3_1() {
+    let scoped14: Vec<AeMiddleware> = Vec::new();
+    scoped14.push(ae_mw_pass(ae_s("s1")));
+    let st14: AeExecState = h_state();
+    st14.in_scoped = true;
+    let ex14: AeExecutor = AeExecutor { shared: Vec::new(), handler: h_handler(0, ae_s("h1")), responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e14"), ex14, scoped14, ae_mw_pass(ae_s("")), false, h_req(), st14);
+}
+
+fn h_cases_e3_2() {
+    let h15: AeHandler = h_handler(0, ae_s("h1"));
+    h15.response = AeResponse { status: 404, headers: Vec::new(), body: ae_s("<html>not found"), read_failure: None, chunks: Vec::new() };
+    let ex15: AeExecutor = AeExecutor { shared: Vec::new(), handler: h15, responses: Vec::new(), errors: Vec::new() };
+    let req15: AeRequest = AeRequest { method: ae_s("GET"), url: ae_s("https://api.example.com/missing?x=1"), headers: Vec::new(), tls: None };
+    h_exec(ae_s("e15"), ex15, Vec::new(), ae_mw_pass(ae_s("")), false, req15, h_state());
+}
+
+fn h_cases_e3_3() {
+    let h16: AeHandler = h_handler(3, ae_s("h1"));
+    let ex16: AeExecutor = AeExecutor { shared: Vec::new(), handler: h16, responses: Vec::new(), errors: Vec::new() };
+    let req16: AeRequest = AeRequest { method: ae_s("POST"), url: ae_s("https://api.example.com/v1"), headers: Vec::new(), tls: None };
+    h_exec(ae_s("e16"), ex16, Vec::new(), ae_mw_pass(ae_s("")), false, req16, h_state());
+}
+
+fn h_cases_e3_4() {
+    let h17: AeHandler = h_handler(0, ae_s("h1"));
+    h17.response = AeResponse { status: 399, headers: Vec::new(), body: ae_s("edge"), read_failure: None, chunks: Vec::new() };
+    let ex17: AeExecutor = AeExecutor { shared: Vec::new(), handler: h17, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e17"), ex17, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e3_5() {
+    let h18: AeHandler = h_handler(0, ae_s("h1"));
+    h18.response = AeResponse { status: 400, headers: Vec::new(), body: ae_s("edge"), read_failure: None, chunks: Vec::new() };
+    let ex18: AeExecutor = AeExecutor { shared: Vec::new(), handler: h18, responses: Vec::new(), errors: Vec::new() };
+    h_exec(ae_s("e18"), ex18, Vec::new(), ae_mw_pass(ae_s("")), false, h_req(), h_state());
+}
+
+fn h_cases_e3() {
+    h_cases_e3_0();
+    h_cases_e3_1();
+    h_cases_e3_2();
+    h_cases_e3_3();
+    h_cases_e3_4();
+    h_cases_e3_5();
+}
+
+fn h_opt_len(o: Option<Str>) -> Str {
+    let out: Str = ae_s("-1");
+    match o {
+        Some(s) => { out = h_int_to_str(s.len as i64); },
+        None => { },
+    }
+    return out;
+}
+
+fn h_cases_f1() {
+    h_case(ae_s("f01"));
+    let resp: AeResponse = AeResponse { status: 200, headers: Vec::new(), body: ae_s("ab"), read_failure: None, chunks: Vec::new() };
+    resp.chunks.push(ae_s("a"));
+    resp.chunks.push(ae_s("b"));
+    let rb: AeReadBody = ae_read_body(h_req(), resp);
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(rb.ok), str_cat(ae_s(" chunks="), str_cat(h_show_log(rb.chunks), str_cat(ae_s(" body="), h_esc(rb.body)))))));
+    h_case(ae_s("f02"));
+    let rf: AeCause = AeCause { message: ae_s("reset"), code: Some(ae_s("ECONNRESET")), inner: Vec::new() };
+    let resp2: AeResponse = AeResponse { status: 200, headers: Vec::new(), body: ae_s("ab"), read_failure: Some(rf), chunks: Vec::new() };
+    let rb2: AeReadBody = ae_read_body(h_req(), resp2);
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(rb2.ok), str_cat(ae_s(" "), h_show_error(rb2.error)))));
+    h_case(ae_s("f03"));
+    let c1: AeConnection = ae_make_connection(0, None);
+    let s1: AeSendResult = ae_send_frame(c1, ae_s("f1"));
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(s1.ok), str_cat(ae_s(" "), h_show_error(s1.error)))));
+    h_case(ae_s("f04"));
+    let c2: AeConnection = ae_make_connection(1, None);
+    let s2: AeSendResult = ae_send_frame(c2, ae_s("f1"));
+    let s3: AeSendResult = ae_send_frame(s2.conn, ae_s("f2"));
+    str_println(str_cat(ae_s("sent="), h_show_log(s3.conn.sent)));
+    h_case(ae_s("f05"));
+    let c3: AeConnection = ae_make_connection(1, Some(ae_cause(ae_s("write failed"))));
+    let s4: AeSendResult = ae_send_frame(c3, ae_s("f1"));
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(s4.ok), str_cat(ae_s(" "), h_show_error(s4.error)))));
+    h_case(ae_s("f06"));
+    let c4: AeConnection = ae_make_connection(2, None);
+    let s5: AeSendResult = ae_send_frame(c4, ae_s("f1"));
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(s5.ok), str_cat(ae_s(" "), h_show_error(s5.error)))));
+}
+
+fn h_cases_f2() {
+    h_case(ae_s("f07"));
+    let c1: AeConnection = ae_make_connection(1, None);
+    let r1: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: true, text: ae_s("bin") });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r1.ok), str_cat(ae_s(" "), h_show_error(r1.error)))));
+    h_case(ae_s("f08"));
+    let r2: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: false, text: ae_s("hello") });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r2.ok), str_cat(ae_s(" text="), h_esc(r2.text)))));
+    h_case(ae_s("f09"));
+    let big: Str = h_repeat(ae_s("a"), 16777217);
+    let r3: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: false, text: big });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r3.ok), str_cat(ae_s(" closes="), str_cat(h_int_to_str(len(r3.conn.closes)), str_cat(ae_s(" bodylen="), str_cat(h_opt_len(r3.error.reason.body), str_cat(ae_s(" "), h_show_error(r3.error)))))))));
+    h_case(ae_s("f10"));
+    let exact: Str = h_repeat(ae_s("a"), 16777216);
+    let r4: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: false, text: exact });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r4.ok), str_cat(ae_s(" len="), h_int_to_str(r4.text.len as i64)))));
+    h_case(ae_s("f11"));
+    let eacute: Str = str_cat(h_bytes(195), h_bytes(169));
+    let big2: Str = h_repeat(eacute, 8388609);
+    let r5: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: false, text: big2 });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r5.ok), str_cat(ae_s(" "), h_show_error(r5.error)))));
+    h_case(ae_s("f12"));
+    let big3: Str = str_cat(h_bytes(255), h_repeat(ae_s("a"), 16777216));
+    let r6: AeRecvResult = ae_receive_frame(c1, AeWsFrame { is_binary: false, text: big3 });
+    str_println(str_cat(ae_s("ok="), str_cat(h_bool(r6.ok), str_cat(ae_s(" "), h_show_error(r6.error)))));
+    h_case(ae_s("f13"));
+    str_println(h_show_error(ae_close_event_error(1006, ae_s("abnormal"))));
+    h_case(ae_s("f14"));
+    str_println(h_show_error(ae_opening_error(ae_s("dial failed"), ae_cause(ae_s("refused")))));
+    h_case(ae_s("f15"));
+    str_println(h_show_error(ae_connect_timeout_error()));
+}
+
+fn h_driver() -> AeDriver {
+    let d: AeDriver = ae_driver_new();
+    d.create_none_msg = ae_s("full-1");
+    d.create_some_msg = ae_s("cont-1");
+    return d;
+}
+
+fn h_show_chan(r: AeChannelResult) -> Str {
+    if r.ok {
+        let cp: Str = ae_s("-");
+        match r.checkpoint {
+            Some(j) => { cp = jsonm_to_string(&j); },
+            None => { },
+        }
+        return str_cat(ae_s("OK frames=["), str_cat(h_show_log(r.frames), str_cat(ae_s("] checkpoint="), cp)));
+    };
+    return h_show_error(r.error);
+}
+
+fn h_chan(label: Str, http: Option<AeHttp>, driver: AeDriver, frames: Vec<Str>) {
+    h_case(label);
+    str_println(h_show_chan(ae_run_channel(http, &driver, frames)));
+}
+
+fn h_frames2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_frames3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn h_cases_f3() {
+    let d1: AeDriver = h_driver();
+    let cp: Option<JsonT> = jsonm_parse(ae_s("{\"id\":1}"));
+    let obs: AeObservation = AeObservation { kind: 1, frame: ae_s("B"), checkpoint: cp, recovery: ae_s(""), error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+    ae_driver_add_rule(&d1, ae_s("b"), obs);
+    h_chan(ae_s("f16"), None, d1, h_frames3(ae_s("a"), ae_s("b"), ae_s("c")));
+    let d2: AeDriver = h_driver();
+    let obs2: AeObservation = AeObservation { kind: 2, frame: ae_s(""), checkpoint: None, recovery: ae_s("retry-full"), error: ae_middleware_error(ae_s("rejected cont")) };
+    ae_driver_add_rule(&d2, ae_s("b"), obs2);
+    h_chan(ae_s("f17"), None, d2, h_frames3(ae_s("a"), ae_s("b"), ae_s("c")));
+    let d3: AeDriver = h_driver();
+    let obs3: AeObservation = AeObservation { kind: 3, frame: ae_s(""), checkpoint: None, recovery: ae_s(""), error: ae_http_failure(ae_s("prov fail"), Some(ae_s("https://old.example/x")), Some(500), Vec::new(), Some(ae_s("old body")), None, 1445412420000) };
+    ae_driver_add_rule(&d3, ae_s("b"), obs3);
+    let http3: AeHttp = AeHttp { url: ae_s("https://new.example/y"), status: 502, headers: Vec::new() };
+    h_chan(ae_s("f18"), Some(http3), d3, h_frames3(ae_s("a"), ae_s("b"), ae_s("c")));
+    h_chan(ae_s("f19"), None, d3, h_frames3(ae_s("a"), ae_s("b"), ae_s("c")));
+    h_chan(ae_s("f20"), None, h_driver(), h_frames2(ae_s("a"), ae_s("b")));
+    h_chan(ae_s("f21"), None, h_driver(), Vec::new());
+    h_case(ae_s("f22"));
+    let commits: i64 = 5;
+    commits = ae_commit_channel(commits, 0);
+    commits = ae_commit_channel(commits, 1);
+    commits = ae_commit_channel(commits, 2);
+    commits = ae_commit_channel(commits, 3);
+    commits = ae_commit_channel(commits, 0);
+    str_println(h_int_to_str(commits));
+}
+
+fn h_show_pool(pool: &AePool) -> Str {
+    let out: Str = str_cat(ae_s("events=["), str_cat(h_show_log(pool.events), ae_s("]")));
+    out = str_cat(out, str_cat(ae_s(" sticky=["), str_cat(h_show_log(pool.sticky_http), ae_s("]"))));
+    out = str_cat(out, str_cat(ae_s(" scope="), h_bool(pool.scope_closed)));
+    out = str_cat(out, str_cat(ae_s(" now="), h_int_to_str(pool.now_ms)));
+    out = str_cat(out, ae_s(" live=["));
+    let i: i64 = 0;
+    while i < len(pool.live) {
+        if i > 0 { out = str_cat(out, ae_s(",")); };
+        out = str_cat(out, h_int_to_str(pool.live[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, ae_s("] sockets=["));
+    i = 0;
+    while i < len(pool.all) {
+        if i > 0 { out = str_cat(out, ae_s(";")); };
+        let s: AePoolSocket = pool.all[i];
+        let cp: Str = ae_s("-");
+        if s.has_checkpoint { cp = s.checkpoint; };
+        out = str_cat(out, str_cat(ae_s("#"), str_cat(h_int_to_str(s.id), str_cat(ae_s(" "), str_cat(s.session, str_cat(ae_s(" closed="), str_cat(h_int_to_str(s.closed), str_cat(ae_s(" poisoned="), str_cat(h_bool(s.poisoned), str_cat(ae_s(" opened="), str_cat(h_int_to_str(s.opened_at), str_cat(ae_s(" cp="), str_cat(cp, str_cat(ae_s(" sent=["), str_cat(h_show_log(s.sent), ae_s("]"))))))))))))))));
+        i = i + 1;
+    }
+    out = str_cat(out, ae_s("]"));
+    return out;
+}
+
+fn h_show_serial(ser: &AeSerialOut, i: i64) -> Str {
+    if ser.oks[i] {
+        return str_cat(ae_s("OK ["), str_cat(h_show_log(ser.frames_list[i]), ae_s("]")));
+    };
+    return h_show_error(ser.errors[i]);
+}
+
+fn h_show_run(r: &AePoolRunOut) -> Str {
+    if r.ok {
+        return str_cat(ae_s("OK ["), str_cat(h_show_log(r.frames), ae_s("]")));
+    };
+    return h_show_error(r.error);
+}
+
+fn h_exchange(id: Str, driver: AeDriver, frames: Vec<AeWsFrame>) -> AeExchange {
+    return AeExchange { id: id, rotate_after_ms: None, driver: driver, frames: frames, idle_has: false, idle_value: None, request_chunk_timeout_ms: None, stall_ms: 0 };
+}
+
+fn h_text_frames2(a: Str, b: Str) -> Vec<AeWsFrame> {
+    let v: Vec<AeWsFrame> = Vec::new();
+    v.push(AeWsFrame { is_binary: false, text: a });
+    v.push(AeWsFrame { is_binary: false, text: b });
+    return v;
+}
+
+fn h_done_driver() -> AeDriver {
+    let d: AeDriver = h_driver();
+    let obs: AeObservation = AeObservation { kind: 1, frame: ae_s("done"), checkpoint: jsonm_parse(ae_s("{\"r\":1}")), recovery: ae_s(""), error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+    ae_driver_add_rule(&d, ae_s("done"), obs);
+    return d;
+}
+
+fn h_ok_outcomes() -> Vec<AeConnectOutcome> {
+    let v: Vec<AeConnectOutcome> = Vec::new();
+    v.push(AeConnectOutcome { ok: true, checkpoint: ae_s(""), has_checkpoint: false, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) });
+    return v;
+}
+
+fn h_cases_g1_0() {
+    h_case(ae_s("g01"));
+    let pool: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let r1: AePoolRunOut = ae_pool_run(pool, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("f1"), ae_s("done"))));
+    str_println(h_show_run(&r1));
+    str_println(h_show_pool(&r1.pool));
+    let r2: AePoolRunOut = ae_pool_run(r1.pool, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("extra"))));
+    str_println(h_show_run(&r2));
+    str_println(h_show_pool(&r2.pool));
+}
+
+fn h_cases_g1_1() {
+    h_case(ae_s("g02"));
+    let pool2: AePool = ae_make_pool(1, Some(1000), h_ok_outcomes());
+    let q1: AePoolRunOut = ae_pool_run(pool2, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let p2: AePool = q1.pool;
+    ae_advance_clock(&p2, 999);
+    let q2: AePoolRunOut = ae_pool_run(p2, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let p3: AePool = q2.pool;
+    ae_advance_clock(&p3, 1);
+    let q3: AePoolRunOut = ae_pool_run(p3, ae_s("s"), h_exchange(ae_s("x3"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&q3));
+    str_println(h_show_pool(&q3.pool));
+}
+
+fn h_cases_g1_2() {
+    h_case(ae_s("g03"));
+    let pool3: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex3: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    ex3.rotate_after_ms = Some(500);
+    let w1: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), ex3);
+    let wp: AePool = w1.pool;
+    ae_advance_clock(&wp, 500);
+    let w2: AePoolRunOut = ae_pool_run(wp, ae_s("s"), ex3);
+    str_println(h_show_run(&w2));
+    str_println(h_show_pool(&w2.pool));
+}
+
+fn h_cases_g1() {
+    h_cases_g1_0();
+    h_cases_g1_1();
+    h_cases_g1_2();
+}
+
+fn h_err_outcomes() -> Vec<AeConnectOutcome> {
+    let v: Vec<AeConnectOutcome> = Vec::new();
+    v.push(AeConnectOutcome { ok: false, checkpoint: ae_s(""), has_checkpoint: false, error: ae_opening_error(ae_s("dial failed"), ae_cause(ae_s("refused"))) });
+    return v;
+}
+
+fn h_cases_g2_0() {
+    h_case(ae_s("g04"));
+    let pool: AePool = ae_make_pool(2, None, h_err_outcomes());
+    let r1: AePoolRunOut = ae_pool_run(pool, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r1));
+    str_println(h_show_pool(&r1.pool));
+}
+
+fn h_cases_g2_1() {
+    h_case(ae_s("g05"));
+    let pool2: AePool = ae_make_pool(1, None, h_err_outcomes());
+    let r2: AePoolRunOut = ae_pool_run(pool2, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r2));
+    str_println(h_show_pool(&r2.pool));
+}
+
+fn h_cases_g2_2() {
+    h_case(ae_s("g06"));
+    let pool3: AePool = ae_make_pool(0, None, h_err_outcomes());
+    let r3: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r3));
+    let r4: AePoolRunOut = ae_pool_run(r3.pool, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r4));
+    str_println(h_show_pool(&r4.pool));
+}
+
+fn h_cases_g2_3() {
+    h_case(ae_s("g07"));
+    let pool4: AePool = ae_make_pool(0, None, h_ok_outcomes());
+    let r5: AePoolRunOut = ae_pool_run(pool4, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let p5: AePool = r5.pool;
+    ae_pool_server_close(&p5, ae_s("s"), 1009);
+    let r6: AePoolRunOut = ae_pool_run(p5, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r6));
+    str_println(h_show_pool(&r6.pool));
+}
+
+fn h_cases_g2_4() {
+    h_case(ae_s("g08"));
+    let pool5: AePool = ae_make_pool(0, None, h_ok_outcomes());
+    let r7: AePoolRunOut = ae_pool_run(pool5, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let p7: AePool = r7.pool;
+    ae_pool_server_close(&p7, ae_s("s"), 1000);
+    let r8: AePoolRunOut = ae_pool_run(p7, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r8));
+    str_println(h_show_pool(&r8.pool));
+}
+
+fn h_cases_g2() {
+    h_cases_g2_0();
+    h_cases_g2_1();
+    h_cases_g2_2();
+    h_cases_g2_3();
+    h_cases_g2_4();
+}
+
+fn h_cases_g3_0() {
+    h_case(ae_s("g09"));
+    let pool: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), Vec::new());
+    ex.idle_has = true;
+    ex.idle_value = Some(500);
+    ex.stall_ms = 500;
+    let r1: AePoolRunOut = ae_pool_run(pool, ae_s("s"), ex);
+    str_println(h_show_run(&r1));
+    str_println(h_show_pool(&r1.pool));
+}
+
+fn h_cases_g3_1() {
+    h_case(ae_s("g10"));
+    let pool2: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex2: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    ex2.idle_has = true;
+    ex2.idle_value = Some(500);
+    ex2.stall_ms = 500;
+    let r2: AePoolRunOut = ae_pool_run(pool2, ae_s("s"), ex2);
+    str_println(h_show_run(&r2));
+    str_println(h_show_pool(&r2.pool));
+}
+
+fn h_cases_g3_2() {
+    h_case(ae_s("g11"));
+    let pool3: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex3: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    ex3.idle_has = true;
+    ex3.idle_value = Some(500);
+    ex3.stall_ms = 499;
+    let r3: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), ex3);
+    str_println(h_show_run(&r3));
+    str_println(h_show_pool(&r3.pool));
+}
+
+fn h_cases_g3_3() {
+    h_case(ae_s("g12"));
+    let pool4: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex4: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    ex4.idle_has = true;
+    ex4.idle_value = None;
+    ex4.request_chunk_timeout_ms = Some(100);
+    ex4.stall_ms = 99999;
+    let r4: AePoolRunOut = ae_pool_run(pool4, ae_s("s"), ex4);
+    str_println(h_show_run(&r4));
+    str_println(h_show_pool(&r4.pool));
+}
+
+fn h_cases_g3_4() {
+    h_case(ae_s("g13"));
+    let pool5: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex5: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    ex5.request_chunk_timeout_ms = Some(300);
+    ex5.stall_ms = 300;
+    let r5: AePoolRunOut = ae_pool_run(pool5, ae_s("s"), ex5);
+    str_println(h_show_run(&r5));
+    str_println(h_show_pool(&r5.pool));
+}
+
+fn h_cases_g3() {
+    h_cases_g3_0();
+    h_cases_g3_1();
+    h_cases_g3_2();
+    h_cases_g3_3();
+    h_cases_g3_4();
+}
+
+fn h_cases_g4_0() {
+    h_case(ae_s("g14"));
+    let pool: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let frames: Vec<AeWsFrame> = Vec::new();
+    frames.push(AeWsFrame { is_binary: true, text: ae_s("bin") });
+    let r1: AePoolRunOut = ae_pool_run(pool, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), frames));
+    str_println(h_show_run(&r1));
+    let r2: AePoolRunOut = ae_pool_run(r1.pool, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r2));
+    str_println(h_show_pool(&r2.pool));
+}
+
+fn h_cases_g4_1() {
+    h_case(ae_s("g15"));
+    let pool2: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let big_frames: Vec<AeWsFrame> = Vec::new();
+    big_frames.push(AeWsFrame { is_binary: false, text: h_repeat(ae_s("a"), 16777217) });
+    let r3: AePoolRunOut = ae_pool_run(pool2, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), big_frames));
+    str_println(h_show_run(&r3));
+    str_println(h_show_pool(&r3.pool));
+}
+
+fn h_cases_g4_2() {
+    h_case(ae_s("g16"));
+    let pool3: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let r4: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let d_rej: AeDriver = h_driver();
+    let obs: AeObservation = AeObservation { kind: 2, frame: ae_s(""), checkpoint: None, recovery: ae_s("retry-full"), error: ae_middleware_error(ae_s("rejected cont")) };
+    ae_driver_add_rule(&d_rej, ae_s("done"), obs);
+    let r5: AePoolRunOut = ae_pool_run(r4.pool, ae_s("s"), h_exchange(ae_s("x2"), d_rej, h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r5));
+    let r6: AePoolRunOut = ae_pool_run(r5.pool, ae_s("s"), h_exchange(ae_s("x3"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r6));
+    str_println(h_show_pool(&r6.pool));
+}
+
+fn h_cases_g4_3() {
+    h_case(ae_s("g17"));
+    let pool4: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let d_pf: AeDriver = h_driver();
+    let obs2: AeObservation = AeObservation { kind: 3, frame: ae_s(""), checkpoint: None, recovery: ae_s(""), error: ae_middleware_error(ae_s("prov fail")) };
+    ae_driver_add_rule(&d_pf, ae_s("done"), obs2);
+    let r7: AePoolRunOut = ae_pool_run(pool4, ae_s("s"), h_exchange(ae_s("x1"), d_pf, h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r7));
+    str_println(h_show_pool(&r7.pool));
+}
+
+fn h_cases_g4() {
+    h_cases_g4_0();
+    h_cases_g4_1();
+    h_cases_g4_2();
+    h_cases_g4_3();
+}
+
+fn h_cases_g5_0() {
+    h_case(ae_s("g18"));
+    let pool: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let r1: AePoolRunOut = ae_pool_run(pool, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let p1: AePool = r1.pool;
+    ae_pool_close(&p1, ae_s("other"));
+    let r2: AePoolRunOut = ae_pool_run(p1, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_pool(&r2.pool));
+    let p2: AePool = r2.pool;
+    ae_pool_close(&p2, ae_s("s"));
+    let r3: AePoolRunOut = ae_pool_run(p2, ae_s("s"), h_exchange(ae_s("x3"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r3));
+    str_println(h_show_pool(&r3.pool));
+}
+
+fn h_cases_g5_1() {
+    h_case(ae_s("g19"));
+    let pool2: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let q1: AePoolRunOut = ae_pool_run(pool2, ae_s("s1"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let q2: AePoolRunOut = ae_pool_run(q1.pool, ae_s("s2"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let qp: AePool = q2.pool;
+    ae_pool_close_scope(&qp);
+    str_println(h_show_pool(&qp));
+    let q3: AePoolRunOut = ae_pool_run(qp, ae_s("s1"), h_exchange(ae_s("x3"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&q3));
+    str_println(h_show_pool(&q3.pool));
+}
+
+fn h_cases_g5_2() {
+    h_case(ae_s("g20"));
+    let pool3: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let w1: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    let wp: AePool = w1.pool;
+    ae_pool_interrupt(&wp, ae_s("s"));
+    let w2: AePoolRunOut = ae_pool_run(wp, ae_s("s"), h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&w2));
+    str_println(h_show_pool(&w2.pool));
+}
+
+fn h_cases_g5_3() {
+    h_case(ae_s("g21"));
+    let pool4: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let ex1: AeExchange = h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z")));
+    let ex2: AeExchange = h_exchange(ae_s("x2"), h_done_driver(), h_text_frames2(ae_s("f1"), ae_s("done")));
+    let ser: AeSerialOut = ae_pool_run_serial2(pool4, ae_s("s"), &ex1, &ex2);
+    str_println(h_show_serial(&ser, 0));
+    str_println(h_show_serial(&ser, 1));
+    str_println(h_show_pool(&ser.pool));
+}
+
+fn h_cases_g5() {
+    h_cases_g5_0();
+    h_cases_g5_1();
+    h_cases_g5_2();
+    h_cases_g5_3();
+}
+
+fn h_cases_g6_0() {
+    h_case(ae_s("g22"));
+    let input: JsonT = JsonT::JNull;
+    match jsonm_parse(ae_s("{\"x\":1}")) {
+        Some(j) => { input = j; },
+        None => { },
+    }
+    let cf: JsonT = ae_continuation_frame(ae_s("r1"), ae_json_clone(&input));
+    str_println(jsonm_to_string(&cf));
+    let ff: JsonT = ae_full_frame(input);
+    str_println(jsonm_to_string(&ff));
+}
+
+fn h_outcomes_push(v: &Vec<AeConnectOutcome>, o: AeConnectOutcome) -> void {
+    v.push(o);
+}
+
+fn h_outcomes_fail_ok() -> Vec<AeConnectOutcome> {
+    let v: Vec<AeConnectOutcome> = Vec::new();
+    h_outcomes_push(&v, AeConnectOutcome { ok: false, checkpoint: ae_s(""), has_checkpoint: false, error: ae_opening_error(ae_s("dial failed"), ae_cause(ae_s("refused"))) });
+    h_outcomes_push(&v, AeConnectOutcome { ok: true, checkpoint: ae_s(""), has_checkpoint: false, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) });
+    return v;
+}
+
+fn h_run_done(pool: AePool, id: Str) -> AePoolRunOut {
+    return ae_pool_run(pool, ae_s("s"), h_exchange(id, h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+}
+
+fn h_cases_g6_1() {
+    h_case(ae_s("g23"));
+    let pool: AePool = ae_make_pool(2, None, h_outcomes_fail_ok());
+    let r1: AePoolRunOut = h_run_done(pool, ae_s("x1"));
+    str_println(h_show_run(&r1));
+    let r2: AePoolRunOut = h_run_done(r1.pool, ae_s("x2"));
+    str_println(h_show_run(&r2));
+    let p2: AePool = r2.pool;
+    ae_pool_close(&p2, ae_s("s"));
+    let r3: AePoolRunOut = h_run_done(p2, ae_s("x3"));
+    str_println(h_show_run(&r3));
+    str_println(h_show_pool(&r3.pool));
+}
+
+fn h_cases_g6_2() {
+    h_case(ae_s("g24"));
+    let outcomes2: Vec<AeConnectOutcome> = Vec::new();
+    outcomes2.push(AeConnectOutcome { ok: true, checkpoint: ae_s("{\"seed\":1}"), has_checkpoint: true, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) });
+    let pool2: AePool = ae_make_pool(1, None, outcomes2);
+    let r4: AePoolRunOut = ae_pool_run(pool2, ae_s("s"), h_exchange(ae_s("x1"), h_done_driver(), h_text_frames2(ae_s("done"), ae_s("z"))));
+    str_println(h_show_run(&r4));
+    str_println(h_show_pool(&r4.pool));
+}
+
+fn h_cases_g6_3() {
+    h_case(ae_s("g25"));
+    let pool3: AePool = ae_make_pool(1, None, h_ok_outcomes());
+    let r5: AePoolRunOut = ae_pool_run(pool3, ae_s("s"), h_exchange(ae_s("x1"), h_driver(), h_text_frames2(ae_s("a"), ae_s("b"))));
+    str_println(h_show_run(&r5));
+    str_println(h_show_pool(&r5.pool));
+}
+
+fn h_cases_g6() {
+    h_cases_g6_0();
+    h_cases_g6_1();
+    h_cases_g6_2();
+    h_cases_g6_3();
+}
+
+fn main() {
+    h_cases_a1();
+    h_cases_a2();
+    h_cases_a3();
+    h_cases_a4();
+    h_cases_a5();
+    h_cases_a6();
+    h_cases_b();
+    h_cases_c();
+    h_cases_d();
+    h_cases_e1();
+    h_cases_e2();
+    h_cases_e3();
+    h_cases_f1();
+    h_cases_f2();
+    h_cases_f3();
+    h_cases_g1();
+    h_cases_g2();
+    h_cases_g3();
+    h_cases_g4();
+    h_cases_g5();
+    h_cases_g6();
+}

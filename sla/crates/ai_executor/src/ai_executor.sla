@@ -1,0 +1,3416 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../generation/src/generation.sla";
+
+// SLA port of ococ lib/ai_executor.ml (complete behavior equivalence).
+// The OCaml module delegates classification to Provider_error and
+// retry/message shaping to Provider_transport, plus Tui_util.utf8_prefix;
+// those surfaces are mirrored locally here (TODO G77): the reason record
+// and classify logic, the mini regex engine provider_error embeds
+// (case-insensitive byte matching with captures and lookaround), the
+// retry-after/header/utf16 helpers, and the UTF-8 prefix walker.
+// Host surface: handler/middleware/driver/connect are function values in
+// OCaml and become scripted descriptors here (TODO G78); the wall clock
+// behind retry_after_ms's default `now` is an injected now_ms; raised
+// exceptions become raised results carrying the Printexc.to_string text;
+// the module-level refs (current_tls, in_scoped, pool state, commit
+// counter) thread as explicit state values. OCaml's mktime-based HTTP
+// date parse is replaced by exact civil-date arithmetic (TODO G79).
+
+// ---------- small helpers ----------
+
+fn ae_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ae_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn ae_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn h_bytes(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn h_int_to_str(v: i64) -> Str {
+    if v == 0 { return ae_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg {
+        mag = (0 - (v + 1)) as u64 + 1;
+    } else {
+        mag = v as u64;
+    };
+    let digits: Str = ae_s("0123456789");
+    let out: Str = ae_s("");
+    while mag > 0 {
+        let d: u64 = mag % 10;
+        out = str_cat(h_bytes(ae_byte(digits, d as i64)), out);
+        mag = mag / 10;
+    }
+    if neg { return str_cat(ae_s("-"), out); };
+    return out;
+}
+
+fn ae_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn ae_lower(s: Str) -> Str {
+    let out: Str = ae_s("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        out = str_cat(out, h_bytes(ae_lower_byte(ae_byte(s, i))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ae_is_space(b: i64) -> bool {
+    if b == 32 || b == 12 || b == 10 || b == 13 || b == 9 || b == 11 { return true; };
+    return false;
+}
+
+fn ae_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    while lo < s.len as i64 && ae_is_space(ae_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = s.len as i64;
+    while hi > lo && ae_is_space(ae_byte(s, hi - 1)) { hi = hi - 1; }
+    return ae_sub(s, lo, hi - lo);
+}
+
+fn ae_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len as i64 > s.len as i64 { return false; };
+    let i: i64 = 0;
+    while i < prefix.len as i64 {
+        if ae_byte(s, i) != ae_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ae_contains_sub(s: Str, sub: Str) -> bool {
+    if sub.len as i64 == 0 { return true; };
+    if sub.len as i64 > s.len as i64 { return false; };
+    let i: i64 = 0;
+    while i + sub.len as i64 <= s.len as i64 {
+        let j: i64 = 0;
+        let ok: bool = true;
+        while j < sub.len as i64 {
+            if ae_byte(s, i + j) != ae_byte(sub, j) { ok = false; };
+            j = j + 1;
+        }
+        if ok { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_str_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn ae_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= s.len as i64 {
+        if i == s.len as i64 || ae_byte(s, i) == sep {
+            parts.push(ae_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn ae_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if ae_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    } else {
+        if ae_byte(s, 0) == 43 { i = 1; };
+    };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    let start: i64 = i;
+    if i + 1 < n && ae_byte(s, i) == 48 {
+        let c: i64 = ae_byte(s, i + 1);
+        if c == 120 || c == 88 { base = 16; start = i + 2; };
+        if c == 111 || c == 79 { base = 8; start = i + 2; };
+        if c == 98 || c == 66 { base = 2; start = i + 2; };
+    };
+    if start >= n { return None; };
+    let mag: u64 = 0;
+    let overflow: bool = false;
+    let saw_digit: bool = false;
+    let j: i64 = start;
+    while j < n {
+        let c: i64 = ae_byte(s, j);
+        if c == 95 {
+            if !saw_digit { return None; };
+        } else {
+            let d: i64 = -1;
+            if c >= 48 && c <= 57 { d = c - 48; };
+            if c >= 97 && c <= 102 { d = c - 97 + 10; };
+            if c >= 65 && c <= 70 { d = c - 65 + 10; };
+            if d < 0 || d >= base { return None; };
+            saw_digit = true;
+            if !overflow {
+                let limit: u64 = 9223372036854775807;
+                let bu: u64 = base as u64;
+                if mag > (limit - d as u64) / bu {
+                    overflow = true;
+                } else {
+                    mag = mag * bu + d as u64;
+                };
+            };
+        };
+        j = j + 1;
+    }
+    if !saw_digit { return None; };
+    if base == 10 {
+        if overflow { return None; };
+        if neg {
+            if mag > 4611686018427387904 { return None; };
+            return Some(0 - mag as i64);
+        };
+        if mag > 4611686018427387903 { return None; };
+        return Some(mag as i64);
+    };
+    if overflow {
+        let wrapped: u64 = 0;
+        let saw2: bool = false;
+        let k: i64 = start;
+        while k < n {
+            let c2: i64 = ae_byte(s, k);
+            if c2 != 95 {
+                let d2: i64 = -1;
+                if c2 >= 48 && c2 <= 57 { d2 = c2 - 48; };
+                if c2 >= 97 && c2 <= 102 { d2 = c2 - 97 + 10; };
+                if c2 >= 65 && c2 <= 70 { d2 = c2 - 65 + 10; };
+                saw2 = true;
+                wrapped = (wrapped * (base as u64) + d2 as u64) & 9223372036854775807;
+            };
+            k = k + 1;
+        }
+        if !saw2 { return None; };
+        let w: i64 = wrapped as i64;
+        if neg { return Some(0 - w); };
+        return Some(w);
+    };
+    if neg { return Some(0 - mag as i64); };
+    return Some(mag as i64);
+}
+
+fn ae_int_to_str(v: i64) -> Str {
+    return h_int_to_str(v);
+}
+
+struct AePair {
+    key: Str,
+    value: Str,
+}
+
+fn ae_pair(k: Str, v: Str) -> AePair {
+    return AePair { key: k, value: v };
+}
+
+fn ae_headers_lower(headers: Vec<AePair>) -> Vec<AePair> {
+    let out: Vec<AePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(AePair { key: ae_lower(headers[i].key), value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ae_assoc_opt(key: Str, headers: Vec<AePair>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(headers[i].key, key) { return Some(headers[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---------- mini regex engine (provider_error mirror) ----------
+
+struct AePred {
+    kind: i64,
+    lo: i64,
+    hi: i64,
+}
+
+struct AeClass {
+    negated: bool,
+    preds: Vec<AePred>,
+}
+
+// Regex AST as a kind-tagged struct (kind: 0 Empty, 1 Char, 2 Any,
+// 3 Class, 4 Seq, 5 Alt, 6 Rep, 7 Group, 8 Capture, 9 Lookahead,
+// 10 Lookbehind, 11 Start, 12 End, 13 WordBoundary). items holds
+// Seq/Alt children; inner holds the single child of Rep/Group/
+// Capture/Lookahead/Lookbehind.
+struct AeReNode {
+    kind: i64,
+    ch: i64,
+    cls: AeClass,
+    items: Vec<i64>,
+    inner: i64,
+    lo: i64,
+    hi: i64,
+    positive: bool,
+}
+
+fn ae_node_new(kind: i64) -> AeReNode {
+    return AeReNode { kind: kind, ch: 0, cls: AeClass { negated: false, preds: Vec::new() }, items: Vec::new(), inner: -1, lo: 0, hi: 0, positive: false };
+}
+
+fn ae_node_char(c: i64) -> AeReNode {
+    let r: AeReNode = ae_node_new(1);
+    r.ch = c;
+    return r;
+}
+
+struct AeReProg {
+    nodes: Vec<AeReNode>,
+    root: i64,
+}
+
+fn ae_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn ae_is_word(b: i64) -> bool {
+    if b >= 48 && b <= 57 { return true; };
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    return b == 95;
+}
+
+fn ae_pred_test(p: AePred, ch: i64) -> bool {
+    if p.kind == 0 { return ae_is_digit(ch); };
+    if p.kind == 1 { return ae_is_space(ch); };
+    if p.kind == 2 { return ae_is_word(ch); };
+    if p.kind == 3 { return !ae_is_digit(ch); };
+    if p.kind == 4 { return !ae_is_space(ch); };
+    if p.kind == 5 { return !ae_is_word(ch); };
+    if p.kind == 6 {
+        let c: i64 = ae_lower_byte(ch);
+        return c >= p.lo && c <= p.hi;
+    };
+    if p.kind == 7 { return ae_lower_byte(ch) == p.lo; };
+    return ae_lower_byte(ch) == p.lo || ch == 45;
+}
+
+fn ae_class_test(cls: AeClass, ch: i64) -> bool {
+    let hit: bool = false;
+    let i: i64 = 0;
+    while i < len(cls.preds) {
+        if ae_pred_test(cls.preds[i], ch) { hit = true; };
+        i = i + 1;
+    }
+    if hit != cls.negated { return true; };
+    return false;
+}
+
+struct AeCap {
+    start: i64,
+    stop: i64,
+}
+
+// Continuation frame (kind: 0 SeqRest, 1 RepMore, 2 CaptureEnd,
+// 3 EndAt, 4 Accept).
+struct AeFrame {
+    kind: i64,
+    items: Vec<i64>,
+    idx: i64,
+    inner: i64,
+    lo: i64,
+    hi: i64,
+    count: i64,
+    start_pos: i64,
+    cap_start: i64,
+    end_target: i64,
+    next: i64,
+}
+
+fn ae_frame_new(kind: i64) -> AeFrame {
+    return AeFrame { kind: kind, items: Vec::new(), idx: 0, inner: -1, lo: 0, hi: 0, count: 0, start_pos: 0, cap_start: 0, end_target: 0, next: -1 };
+}
+
+fn ae_cons_frame(frames: &Vec<AeFrame>, f: AeFrame, next: i64) -> i64 {
+    f.next = next;
+    let id: i64 = len(frames);
+    frames.push(f);
+    return id;
+}
+
+struct AeMatchResult {
+    ok: bool,
+    caps: Vec<AeCap>,
+}
+
+fn ae_match_fail() -> AeMatchResult {
+    return AeMatchResult { ok: false, caps: Vec::new() };
+}
+
+fn ae_match_ok(caps: Vec<AeCap>) -> AeMatchResult {
+    return AeMatchResult { ok: true, caps: caps };
+}
+
+fn ae_apply_seq_rest(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, frame0: AeFrame, s: Str, pos: i64, caps: Vec<AeCap>) -> AeMatchResult {
+    if frame0.idx >= len(frame0.items) { return ae_apply_cont(nodes, frames, frame0.next, s, pos, caps); };
+    let item: i64 = frame0.items[frame0.idx];
+    let nf: AeFrame = ae_frame_new(0);
+    nf.items = frame0.items;
+    nf.idx = frame0.idx + 1;
+    let ncont: i64 = ae_cons_frame(frames, nf, frame0.next);
+    return ae_match_at(nodes, frames, item, s, pos, caps, ncont);
+}
+
+fn ae_apply_capture(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, frame0: AeFrame, s: Str, pos: i64, caps: Vec<AeCap>) -> AeMatchResult {
+    let ncaps: Vec<AeCap> = Vec::new();
+    ncaps.push(AeCap { start: frame0.cap_start, stop: pos });
+    let j: i64 = 0;
+    while j < len(caps) {
+        ncaps.push(caps[j]);
+        j = j + 1;
+    }
+    return ae_apply_cont(nodes, frames, frame0.next, s, pos, ncaps);
+}
+
+fn ae_apply_cont(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, cont: i64, s: Str, pos: i64, caps: Vec<AeCap>) -> AeMatchResult {
+    if cont < 0 { return ae_match_ok(caps); };
+    let frame0: AeFrame = frames[cont];
+    if frame0.kind == 4 { return ae_match_ok(caps); };
+    if frame0.kind == 3 {
+        if pos == frame0.end_target { return ae_match_ok(caps); };
+        return ae_match_fail();
+    };
+    if frame0.kind == 2 {
+        return ae_apply_capture(nodes, frames, frame0, s, pos, caps);
+    };
+    if frame0.kind == 0 {
+        return ae_apply_seq_rest(nodes, frames, frame0, s, pos, caps);
+    };
+    if pos == frame0.start_pos { return ae_match_fail(); };
+    return ae_rep_match(nodes, frames, frame0.inner, frame0.lo, frame0.hi, frame0.count + 1, s, pos, caps, frame0.next);
+}
+
+fn ae_rep_match(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, inner: i64, lo: i64, hi: i64, count: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    let more: AeMatchResult = ae_match_fail();
+    if hi < 0 || count < hi {
+        let nf: AeFrame = ae_frame_new(1);
+        nf.inner = inner;
+        nf.lo = lo;
+        nf.hi = hi;
+        nf.count = count;
+        nf.start_pos = pos;
+        let ncont: i64 = ae_cons_frame(frames, nf, cont);
+        more = ae_match_at(nodes, frames, inner, s, pos, caps, ncont);
+    };
+    if more.ok { return more; };
+    if count >= lo { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return ae_match_fail();
+}
+
+fn ae_lookbehind_hit(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, inner: i64, s: Str, pos: i64, caps: Vec<AeCap>) -> bool {
+    let start: i64 = 0;
+    while start <= pos {
+        let nf: AeFrame = ae_frame_new(3);
+        nf.end_target = pos;
+        let cont: i64 = ae_cons_frame(frames, nf, -1);
+        let r: AeMatchResult = ae_match_at(nodes, frames, inner, s, start, caps, cont);
+        if r.ok { return true; };
+        start = start + 1;
+    }
+    return false;
+}
+
+fn ae_match_seq(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, id: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    if len(nodes[id].items) == 0 { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+    let first_item: i64 = nodes[id].items[0];
+    let nf: AeFrame = ae_frame_new(0);
+    nf.items = nodes[id].items;
+    nf.idx = 1;
+    let ncont: i64 = ae_cons_frame(frames, nf, cont);
+    return ae_match_at(nodes, frames, first_item, s, pos, caps, ncont);
+}
+
+fn ae_match_alt(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, id: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    let i: i64 = 0;
+    while i < len(nodes[id].items) {
+        let r: AeMatchResult = ae_match_at(nodes, frames, nodes[id].items[i], s, pos, caps, cont);
+        if r.ok { return r; };
+        i = i + 1;
+    }
+    return ae_match_fail();
+}
+
+fn ae_match_capture(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, id: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    let nf: AeFrame = ae_frame_new(2);
+    nf.cap_start = pos;
+    let ncont: i64 = ae_cons_frame(frames, nf, cont);
+    return ae_match_at(nodes, frames, nodes[id].inner, s, pos, caps, ncont);
+}
+
+fn ae_match_lookahead(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, id: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    let acont: i64 = ae_cons_frame(frames, ae_frame_new(4), -1);
+    let hit: AeMatchResult = ae_match_at(nodes, frames, nodes[id].inner, s, pos, caps, acont);
+    if hit.ok == nodes[id].positive { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return ae_match_fail();
+}
+
+fn ae_match_at(nodes: &Vec<AeReNode>, frames: &Vec<AeFrame>, id: i64, s: Str, pos: i64, caps: Vec<AeCap>, cont: i64) -> AeMatchResult {
+    let n: i64 = s.len as i64;
+    let kind: i64 = nodes[id].kind;
+    if kind == 0 { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+    if kind == 1 {
+        if pos < n && ae_lower_byte(ae_byte(s, pos)) == nodes[id].ch {
+            return ae_apply_cont(nodes, frames, cont, s, pos + 1, caps);
+        };
+        return ae_match_fail();
+    };
+    if kind == 2 {
+        if pos < n {
+            let b: i64 = ae_byte(s, pos);
+            if b != 10 && b != 13 { return ae_apply_cont(nodes, frames, cont, s, pos + 1, caps); };
+        };
+        return ae_match_fail();
+    };
+    if kind == 3 {
+        if pos < n && ae_class_test(nodes[id].cls, ae_byte(s, pos)) {
+            return ae_apply_cont(nodes, frames, cont, s, pos + 1, caps);
+        };
+        return ae_match_fail();
+    };
+    if kind == 4 { return ae_match_seq(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 5 { return ae_match_alt(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 6 {
+        return ae_rep_match(nodes, frames, nodes[id].inner, nodes[id].lo, nodes[id].hi, 0, s, pos, caps, cont);
+    };
+    if kind == 7 {
+        return ae_match_at(nodes, frames, nodes[id].inner, s, pos, caps, cont);
+    };
+    if kind == 8 { return ae_match_capture(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 9 { return ae_match_lookahead(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 10 {
+        let hit: bool = ae_lookbehind_hit(nodes, frames, nodes[id].inner, s, pos, caps);
+        if hit == nodes[id].positive { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return ae_match_fail();
+    };
+    if kind == 11 {
+        if pos == 0 { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return ae_match_fail();
+    };
+    if kind == 12 {
+        if pos == n { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+        if pos == n - 1 && ae_byte(s, pos) == 10 { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return ae_match_fail();
+    };
+    let before: bool = false;
+    if pos > 0 { before = ae_is_word(ae_byte(s, pos - 1)); };
+    let after: bool = false;
+    if pos < n { after = ae_is_word(ae_byte(s, pos)); };
+    if before != after { return ae_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return ae_match_fail();
+}
+
+fn ae_re_test(pattern: Str, s: Str) -> bool {
+    let prog: AeReProg = ae_parse_re(pattern);
+    let frames: Vec<AeFrame> = Vec::new();
+    let pos: i64 = 0;
+    while pos <= s.len as i64 {
+        let cont: i64 = ae_cons_frame(&frames, ae_frame_new(4), -1);
+        let r: AeMatchResult = ae_match_at(&prog.nodes, &frames, prog.root, s, pos, Vec::new(), cont);
+        if r.ok { return true; };
+        pos = pos + 1;
+    }
+    return false;
+}
+
+fn ae_re_exec_captures(pattern: Str, s: Str) -> Option<Vec<Str>> {
+    let prog: AeReProg = ae_parse_re(pattern);
+    let frames: Vec<AeFrame> = Vec::new();
+    let pos: i64 = 0;
+    while pos <= s.len as i64 {
+        let cont: i64 = ae_cons_frame(&frames, ae_frame_new(4), -1);
+        let r: AeMatchResult = ae_match_at(&prog.nodes, &frames, prog.root, s, pos, Vec::new(), cont);
+        if r.ok {
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = len(r.caps) - 1;
+            while i >= 0 {
+                out.push(ae_sub(s, r.caps[i].start, r.caps[i].stop - r.caps[i].start));
+                i = i - 1;
+            }
+            return Some(out);
+        };
+        pos = pos + 1;
+    }
+    return None;
+}
+
+// ---------- regex parser ----------
+
+struct AeParser {
+    src: Str,
+    i: i64,
+}
+
+struct AeParsed {
+    node: i64,
+    p: AeParser,
+}
+
+fn ae_parsed_push(nodes: &Vec<AeReNode>, node: AeReNode, p: AeParser) -> AeParsed {
+    let id: i64 = len(nodes);
+    nodes.push(node);
+    return AeParsed { node: id, p: p };
+}
+
+fn ae_parsed_wrap(nodes: &Vec<AeReNode>, kind: i64, inner: AeParsed, p: AeParser) -> AeParsed {
+    let n: AeReNode = ae_node_new(kind);
+    n.inner = inner.node;
+    return ae_parsed_push(nodes, n, p);
+}
+
+fn ae_parsed_look(nodes: &Vec<AeReNode>, kind: i64, positive: bool, inner: AeParsed, p: AeParser) -> AeParsed {
+    let n: AeReNode = ae_node_new(kind);
+    n.inner = inner.node;
+    n.positive = positive;
+    return ae_parsed_push(nodes, n, p);
+}
+
+fn ae_parsed_rep(nodes: &Vec<AeReNode>, a: AeParsed, lo: i64, hi: i64, p: AeParser) -> AeParsed {
+    let n: AeReNode = ae_node_new(6);
+    n.inner = a.node;
+    n.lo = lo;
+    n.hi = hi;
+    return ae_parsed_push(nodes, n, p);
+}
+
+fn ae_peek(p: AeParser) -> i64 {
+    if p.i < p.src.len as i64 { return ae_byte(p.src, p.i); };
+    return -1;
+}
+
+fn ae_bump(p: AeParser) -> AeParser {
+    return AeParser { src: p.src, i: p.i + 1 };
+}
+
+fn ae_expect(p: AeParser, c: i64) -> AeParser {
+    if ae_peek(p) == c { return ae_bump(p); };
+    return p;
+}
+
+fn ae_parse_re(src: Str) -> AeReProg {
+    let nodes: Vec<AeReNode> = Vec::new();
+    let r: AeParsed = ae_parse_alt(AeParser { src: src, i: 0 }, &nodes);
+    return AeReProg { nodes: nodes, root: r.node };
+}
+
+fn ae_parse_alt(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let first: AeParsed = ae_parse_seq(p, nodes);
+    if ae_peek(first.p) == 124 {
+        let items: Vec<i64> = Vec::new();
+        items.push(first.node);
+        let cur: AeParser = ae_bump(first.p);
+        let done: bool = false;
+        while !done {
+            let item: AeParsed = ae_parse_seq(cur, nodes);
+            items.push(item.node);
+            if ae_peek(item.p) == 124 {
+                cur = ae_bump(item.p);
+            } else {
+                cur = item.p;
+                done = true;
+            };
+        }
+        let n: AeReNode = ae_node_new(5);
+        n.items = items;
+        return ae_parsed_push(nodes, n, cur);
+    };
+    return first;
+}
+
+fn ae_parse_seq(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let items: Vec<i64> = Vec::new();
+    let cur: AeParser = p;
+    let done: bool = false;
+    while !done {
+        let c: i64 = ae_peek(cur);
+        if c < 0 || c == 124 || c == 41 {
+            done = true;
+        } else {
+            let q: AeParsed = ae_parse_quantified(cur, nodes);
+            items.push(q.node);
+            cur = q.p;
+        };
+    }
+    let n: AeReNode = ae_node_new(4);
+    n.items = items;
+    return ae_parsed_push(nodes, n, cur);
+}
+
+fn ae_maybe_lazy(p: AeParser) -> AeParser {
+    if ae_peek(p) == 63 { return ae_bump(p); };
+    return p;
+}
+
+struct AeNum {
+    ok: bool,
+    value: i64,
+    p: AeParser,
+}
+
+fn ae_parse_num(p: AeParser) -> AeNum {
+    let start: i64 = p.i;
+    let cur: AeParser = p;
+    while ae_peek(cur) >= 48 && ae_peek(cur) <= 57 {
+        cur = ae_bump(cur);
+    }
+    if cur.i == start { return AeNum { ok: false, value: 0, p: p }; };
+    let v: Option<i64> = ae_int_of_string_opt(ae_sub(p.src, start, cur.i - start));
+    let out: AeNum = AeNum { ok: false, value: 0, p: p };
+    match v {
+        Some(n) => { out = AeNum { ok: true, value: n, p: cur }; },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_parse_brace(nodes: &Vec<AeReNode>, a: AeParsed) -> AeParsed {
+    let after: AeParser = ae_bump(a.p);
+    let num: AeNum = ae_parse_num(after);
+    if !num.ok { return a; };
+    let c2: i64 = ae_peek(num.p);
+    if c2 == 125 {
+        return ae_parsed_rep(nodes, a, num.value, num.value, ae_maybe_lazy(ae_bump(num.p)));
+    };
+    if c2 == 44 {
+        let after_comma: AeParser = ae_bump(num.p);
+        if ae_peek(after_comma) == 125 {
+            return ae_parsed_rep(nodes, a, num.value, -1, ae_maybe_lazy(ae_bump(after_comma)));
+        };
+        let num2: AeNum = ae_parse_num(after_comma);
+        if num2.ok && ae_peek(num2.p) == 125 {
+            return ae_parsed_rep(nodes, a, num.value, num2.value, ae_maybe_lazy(ae_bump(num2.p)));
+        };
+        return a;
+    };
+    return a;
+}
+
+fn ae_parse_quantified(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let a: AeParsed = ae_parse_atom(p, nodes);
+    let c: i64 = ae_peek(a.p);
+    if c == 42 {
+        return ae_parsed_rep(nodes, a, 0, -1, ae_maybe_lazy(ae_bump(a.p)));
+    };
+    if c == 43 {
+        return ae_parsed_rep(nodes, a, 1, -1, ae_maybe_lazy(ae_bump(a.p)));
+    };
+    if c == 63 {
+        return ae_parsed_rep(nodes, a, 0, 1, ae_maybe_lazy(ae_bump(a.p)));
+    };
+    if c == 123 {
+        return ae_parse_brace(nodes, a);
+    };
+    return a;
+}
+
+fn ae_escape_class(kind: i64, negated: bool) -> AeReNode {
+    let r: AeReNode = ae_node_new(3);
+    r.cls.negated = negated;
+    r.cls.preds.push(AePred { kind: kind, lo: 0, hi: 0 });
+    return r;
+}
+
+fn ae_escape_node(c: i64) -> AeReNode {
+    if c == 100 { return ae_escape_class(0, false); };
+    if c == 68 { return ae_escape_class(0, true); };
+    if c == 115 { return ae_escape_class(1, false); };
+    if c == 83 { return ae_escape_class(1, true); };
+    if c == 119 { return ae_escape_class(2, false); };
+    if c == 87 { return ae_escape_class(2, true); };
+    if c == 98 { return ae_node_new(13); };
+    if c == 110 { return ae_node_char(10); };
+    if c == 114 { return ae_node_char(13); };
+    if c == 116 { return ae_node_char(9); };
+    return ae_node_char(ae_lower_byte(c));
+}
+
+fn ae_parse_escape(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let c: i64 = ae_peek(p);
+    if c < 0 { return ae_parsed_push(nodes, ae_node_char(92), p); };
+    return ae_parsed_push(nodes, ae_escape_node(c), ae_bump(p));
+}
+
+struct AeReadChar {
+    has: bool,
+    ch: i64,
+    has_pred: bool,
+    pred: AePred,
+    p: AeParser,
+}
+
+fn ae_read_char(p: AeParser) -> AeReadChar {
+    let c: i64 = ae_peek(p);
+    if c < 0 {
+        return AeReadChar { has: false, ch: 0, has_pred: false, pred: AePred { kind: 7, lo: 0, hi: 0 }, p: p };
+    };
+    if c == 92 {
+        let q: AeParser = ae_bump(p);
+        let c2: i64 = ae_peek(q);
+        if c2 == 100 || c2 == 115 || c2 == 119 || c2 == 68 || c2 == 83 || c2 == 87 {
+            let kind: i64 = 0;
+            if c2 == 115 || c2 == 83 { kind = 1; };
+            if c2 == 119 || c2 == 87 { kind = 2; };
+            let neg: bool = c2 == 68 || c2 == 83 || c2 == 87;
+            if neg { kind = kind + 3; };
+            return AeReadChar { has: false, ch: 0, has_pred: true, pred: AePred { kind: kind, lo: 0, hi: 0 }, p: ae_bump(q) };
+        };
+        if c2 < 0 {
+            return AeReadChar { has: false, ch: 0, has_pred: false, pred: AePred { kind: 7, lo: 0, hi: 0 }, p: q };
+        };
+        let mapped: i64 = ae_lower_byte(c2);
+        if c2 == 110 { mapped = 10; };
+        if c2 == 114 { mapped = 13; };
+        if c2 == 116 { mapped = 9; };
+        if c2 == 98 { mapped = 8; };
+        if c2 == 102 { mapped = 12; };
+        if c2 == 118 { mapped = 11; };
+        if c2 == 48 { mapped = 0; };
+        return AeReadChar { has: true, ch: mapped, has_pred: false, pred: AePred { kind: 7, lo: 0, hi: 0 }, p: ae_bump(q) };
+    };
+    return AeReadChar { has: true, ch: ae_lower_byte(c), has_pred: false, pred: AePred { kind: 7, lo: 0, hi: 0 }, p: ae_bump(p) };
+}
+
+fn ae_parse_class(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let cur: AeParser = ae_bump(p);
+    let negated: bool = false;
+    if ae_peek(cur) == 94 {
+        negated = true;
+        cur = ae_bump(cur);
+    };
+    let r: AeReNode = ae_node_new(3);
+    r.cls.negated = negated;
+    let first: bool = true;
+    let done: bool = false;
+    while !done {
+        let c: i64 = ae_peek(cur);
+        let cont: bool = true;
+        if c < 0 { cont = false; };
+        if c == 93 && !first { cont = false; };
+        if !cont {
+            done = true;
+        } else {
+            first = false;
+            let rc: AeReadChar = ae_read_char(cur);
+            cur = rc.p;
+            if rc.has_pred { r.cls.preds.push(rc.pred); };
+            if rc.has {
+                let lo: i64 = rc.ch;
+                let is_range: bool = false;
+                if ae_peek(cur) == 45 && cur.i + 1 < cur.src.len as i64 && ae_byte(cur.src, cur.i + 1) != 93 {
+                    is_range = true;
+                };
+                if is_range {
+                    cur = ae_bump(cur);
+                    let rc2: AeReadChar = ae_read_char(cur);
+                    cur = rc2.p;
+                    if rc2.has {
+                        r.cls.preds.push(AePred { kind: 6, lo: lo, hi: rc2.ch });
+                    } else {
+                        r.cls.preds.push(AePred { kind: 8, lo: lo, hi: 0 });
+                    };
+                } else {
+                    r.cls.preds.push(AePred { kind: 7, lo: lo, hi: 0 });
+                };
+            };
+        };
+    }
+    cur = ae_expect(cur, 93);
+    return ae_parsed_push(nodes, r, cur);
+}
+
+fn ae_parse_group(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let q: AeParser = ae_bump(p);
+    if q.i + 1 < q.src.len as i64 && ae_byte(q.src, q.i) == 63 {
+        let q2: AeParser = ae_bump(q);
+        let c2: i64 = ae_peek(q2);
+        if c2 == 58 {
+            let inner: AeParsed = ae_parse_alt(ae_bump(q2), nodes);
+            return ae_parsed_wrap(nodes, 7, inner, ae_expect(inner.p, 41));
+        };
+        if c2 == 61 {
+            let inner: AeParsed = ae_parse_alt(ae_bump(q2), nodes);
+            return ae_parsed_look(nodes, 9, true, inner, ae_expect(inner.p, 41));
+        };
+        if c2 == 33 {
+            let inner: AeParsed = ae_parse_alt(ae_bump(q2), nodes);
+            return ae_parsed_look(nodes, 9, false, inner, ae_expect(inner.p, 41));
+        };
+        if c2 == 60 {
+            let q3: AeParser = ae_bump(q2);
+            let positive: bool = ae_peek(q3) == 61;
+            let inner: AeParsed = ae_parse_alt(ae_bump(q3), nodes);
+            return ae_parsed_look(nodes, 10, positive, inner, ae_expect(inner.p, 41));
+        };
+        return ae_parsed_push(nodes, ae_node_new(0), q2);
+    };
+    let inner: AeParsed = ae_parse_alt(q, nodes);
+    return ae_parsed_wrap(nodes, 8, inner, ae_expect(inner.p, 41));
+}
+
+fn ae_parse_atom(p: AeParser, nodes: &Vec<AeReNode>) -> AeParsed {
+    let c: i64 = ae_peek(p);
+    if c < 0 { return ae_parsed_push(nodes, ae_node_new(0), p); };
+    if c == 40 { return ae_parse_group(p, nodes); };
+    if c == 91 { return ae_parse_class(p, nodes); };
+    if c == 46 { return ae_parsed_push(nodes, ae_node_new(2), ae_bump(p)); };
+    if c == 94 { return ae_parsed_push(nodes, ae_node_new(11), ae_bump(p)); };
+    if c == 36 { return ae_parsed_push(nodes, ae_node_new(12), ae_bump(p)); };
+    if c == 92 { return ae_parse_escape(ae_bump(p), nodes); };
+    return ae_parsed_push(nodes, ae_node_char(ae_lower_byte(c)), ae_bump(p));
+}
+
+// ---------- Provider_error mirror ----------
+
+struct AeHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<AePair>,
+}
+
+struct AeReason {
+    tag: Str,
+    message: Str,
+    body: Option<Str>,
+    http: Option<AeHttp>,
+    cause: Option<Str>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    problem: Option<Str>,
+    operation: Option<Str>,
+    scope: Option<Str>,
+    timeout_ms: Option<i64>,
+    transport: Option<Str>,
+    delivery: Option<Str>,
+    provider: Option<Str>,
+    route: Option<Str>,
+    state: Option<Str>,
+    job_id: Option<Str>,
+    parameter: Option<Str>,
+}
+
+fn ae_make_reason(tag: Str, message: Str) -> AeReason {
+    return AeReason {
+        tag: tag, message: message, body: None, http: None, cause: None,
+        code: None, retry_after_ms: None, problem: None, operation: None,
+        scope: None, timeout_ms: None, transport: None, delivery: None,
+        provider: None, route: None, state: None, job_id: None,
+        parameter: None,
+    };
+}
+
+fn ae_json_of_string(s: Str) -> Option<JsonT> {
+    return jsonm_parse(s);
+}
+
+fn ae_json_field(j: &JsonT, key: Str) -> Option<JsonT> {
+    return json_find(key, j);
+}
+
+fn ae_json_clone(j: &JsonT) -> JsonT {
+    let out: JsonT = JsonT::JNull;
+    match j {
+        JsonT::JNull => { },
+        JsonT::JBool(b) => { out = JsonT::JBool(b); },
+        JsonT::JNumber(n) => { out = JsonT::JNumber(n); },
+        JsonT::JString(s) => { out = JsonT::JString(s); },
+        JsonT::JArray(items) => {
+            let cloned: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                cloned.push(ae_json_clone(&items[i]));
+                i = i + 1;
+            }
+            out = JsonT::JArray(cloned);
+        },
+        JsonT::JObject(fields) => {
+            let cloned: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                cloned.push(JsonTField { key: fields[i].key, value: ae_json_clone(&fields[i].value) });
+                i = i + 1;
+            }
+            out = JsonT::JObject(cloned);
+        },
+    }
+    return out;
+}
+
+fn ae_string_field(j: &JsonT, key: Str) -> Option<Str> {
+    let v: Option<JsonT> = ae_json_field(j, key);
+    let out: Option<Str> = None;
+    match v {
+        Some(inner) => { out = json_as_string(&inner); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_record_field(j: &Option<JsonT>, key: Str) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match j {
+        Some(v) => { out = ae_json_field(&v, key); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_field_str(parent: &Option<JsonT>, key: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match parent {
+        Some(p) => { out = ae_string_field(&p, key); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_sub_obj(parent: &Option<JsonT>, key: Str) -> Option<JsonT> {
+    let v: Option<JsonT> = ae_record_field(parent, key);
+    let out: Option<JsonT> = None;
+    match v {
+        Some(inner) => {
+            match inner {
+                JsonT::JObject(fields) => { out = Some(inner); },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_error_root(decoded: &Option<JsonT>) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match decoded {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => { out = Some(ae_json_clone(&j)); },
+                JsonT::JArray(items) => {
+                    if len(items) == 1 {
+                        let item: JsonT = ae_json_clone(&items[0]);
+                        let e: Option<JsonT> = ae_json_field(&item, ae_s("error"));
+                        match e {
+                            Some(ev) => {
+                                match ev {
+                                    JsonT::JObject(f2) => { out = Some(item); },
+                                    _ => { },
+                                }
+                            },
+                            None => { },
+                        }
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_index_of_char(s: Str, c: i64, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < s.len as i64 {
+        if ae_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ae_aws_error_type(value: Option<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match value {
+        Some(v) => {
+            let colon: i64 = ae_index_of_char(v, 58, 0);
+            let no_suffix: Str = v;
+            if colon >= 0 { no_suffix = ae_sub(v, 0, colon); };
+            let hash: i64 = ae_index_of_char(no_suffix, 35, 0);
+            let name: Str = no_suffix;
+            if hash >= 0 { name = ae_sub(no_suffix, hash + 1, no_suffix.len as i64 - hash - 1); };
+            out.push(name);
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_push_opt(out: Vec<Str>, v: Option<Str>) -> Vec<Str> {
+    match v {
+        Some(s) => { out.push(s); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_provider_codes(value: &Option<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let decoded: Option<JsonT> = None;
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JString(sv) => { decoded = ae_json_of_string(sv); },
+                _ => { decoded = Some(ae_json_clone(&v)); },
+            }
+        },
+        None => { },
+    }
+    let root_opt: Option<JsonT> = ae_error_root(&decoded);
+    match root_opt {
+        Some(root) => {
+            let error: Option<JsonT> = ae_sub_obj(&root_opt, ae_s("error"));
+            let inner: Option<JsonT> = ae_sub_obj(&error, ae_s("innererror"));
+            let metadata: Option<JsonT> = ae_sub_obj(&error, ae_s("metadata"));
+            let response: Option<JsonT> = ae_sub_obj(&root_opt, ae_s("response"));
+            let response_error: Option<JsonT> = ae_sub_obj(&response, ae_s("error"));
+            let exception_: Option<JsonT> = ae_sub_obj(&root_opt, ae_s("exception"));
+            out = ae_push_opt(out, ae_string_field(&root, ae_s("code")));
+            let aws1: Vec<Str> = ae_aws_error_type(ae_string_field(&root, ae_s("__type")));
+            let i: i64 = 0;
+            while i < len(aws1) { out.push(aws1[i]); i = i + 1; }
+            let aws2: Vec<Str> = ae_aws_error_type(ae_string_field(&root, ae_s("code")));
+            i = 0;
+            while i < len(aws2) { out.push(aws2[i]); i = i + 1; }
+            out = ae_push_opt(out, ae_string_field(&root, ae_s("error_type")));
+            out = ae_push_opt(out, ae_field_str(&error, ae_s("code")));
+            out = ae_push_opt(out, ae_field_str(&error, ae_s("type")));
+            out = ae_push_opt(out, ae_field_str(&error, ae_s("status")));
+            out = ae_push_opt(out, ae_field_str(&error, ae_s("error_type")));
+            let details: Option<JsonT> = ae_record_field(&error, ae_s("details"));
+            match details {
+                Some(dv) => {
+                    match dv {
+                        JsonT::JArray(items) => {
+                            let j: i64 = 0;
+                            while j < len(items) {
+                                out = ae_push_opt(out, ae_string_field(&items[j], ae_s("reason")));
+                                j = j + 1;
+                            }
+                        },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+            out = ae_push_opt(out, ae_field_str(&inner, ae_s("code")));
+            out = ae_push_opt(out, ae_field_str(&metadata, ae_s("error_type")));
+            out = ae_push_opt(out, ae_field_str(&response_error, ae_s("code")));
+            out = ae_push_opt(out, ae_field_str(&response, ae_s("error_type")));
+            out = ae_push_opt(out, ae_field_str(&exception_, ae_s("type")));
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_http_header(http: Option<AeHttp>, key: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match http {
+        Some(h) => { out = ae_assoc_opt(key, h.headers); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_codes_of_body(body: Option<Str>) -> Vec<Str> {
+    match body {
+        Some(b) => {
+            let bv: Option<JsonT> = Some(JsonT::JString(b));
+            return ae_provider_codes(&bv);
+        },
+        None => { return Vec::new(); },
+    }
+}
+
+fn ae_reported_code(body: Option<Str>, http: Option<AeHttp>) -> Option<Str> {
+    let from_body: Vec<Str> = ae_codes_of_body(body);
+    let from_header: Vec<Str> = ae_aws_error_type(ae_http_header(http, ae_s("x-amzn-errortype")));
+    if len(from_body) > 0 { return Some(from_body[0]); };
+    if len(from_header) > 0 { return Some(from_header[0]); };
+    return None;
+}
+
+fn ae_mem_code(codes: Vec<Str>, code: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(codes) {
+        if str_equal(codes[i], code) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_any_in(codes: Vec<Str>, set: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(set) {
+        if ae_mem_code(codes, set[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn ae_media_limit_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("too_many_images"));
+    v.push(ae_s("too_many_videos"));
+    v.push(ae_s("too_many_pdfs"));
+    v.push(ae_s("too_many_audios"));
+    return v;
+}
+
+fn ae_media_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("\\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))"));
+    v.push(ae_s("\\btoo much media\\b"));
+    v.push(ae_s("\\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\\b"));
+    v.push(ae_s("\\brequest contains \\d+ (?:images?|pdfs?|videos?|audios?),?\\s*exceeding (?:the )?(?:max(?:imum)?|limit)\\b"));
+    v.push(ae_s("\\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\\bexceeds?\\b.{0,25}\\b(?:max(?:imum)?|limit)\\b"));
+    v.push(ae_s("\\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))"));
+    v.push(ae_s("\\bat most \\d+ (?:new )?(?:image|pdf|video|audio)(?:s|\\(s\\))?\\b(?!\\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))"));
+    v.push(ae_s("\\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\\b"));
+    v.push(ae_s("\\ba request may include (?:one|\\d+) (?:images?|pdfs?|videos?|audios?)\\b"));
+    return v;
+}
+
+fn ae_payload_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("request entity too large"));
+    v.push(ae_s("payload too large"));
+    v.push(ae_s("request too large"));
+    v.push(ae_s("\\bdecoded body exceeds \\d+ bytes\\b"));
+    v.push(ae_s("\\brequest bodies must be at most \\d+(?:\\.\\d+)?\\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\\b"));
+    v.push(ae_s("\\bmessage size \\(\\d+ bytes\\) exceeds [\\d.]+\\s*mb limit\\b"));
+    v.push(ae_s("\\brequest body(?: is)? too large\\b"));
+    v.push(ae_s("\\brequest size exceeds the limit of\\b"));
+    v.push(ae_s("\\bexceeds the body size limit\\b"));
+    v.push(ae_s("\\brequest exceeds the maximum (?:size|number of bytes)\\b"));
+    v.push(ae_s("\\buse a smaller request size\\b"));
+    return v;
+}
+
+fn ae_overflow_patterns_a() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("prompt is too long"));
+    v.push(ae_s("input is too long for (?:the )?(?:requested|selected) model"));
+    v.push(ae_s("too large for the model'?s configured input limit"));
+    v.push(ae_s("input tokens exceeds? the model'?s? context limit"));
+    v.push(ae_s("exceeded this model context window limit"));
+    v.push(ae_s("exceeds the context window"));
+    v.push(ae_s("exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))"));
+    v.push(ae_s("input token count.*exceeds the maximum"));
+    v.push(ae_s("number of input tokens exceeds maximum length"));
+    v.push(ae_s("tokens in request more than max tokens allowed"));
+    v.push(ae_s("maximum prompt length is \\d+"));
+    return v;
+}
+
+fn ae_overflow_patterns_b() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("reduce the length of the messages"));
+    v.push(ae_s("requested input length \\d+ exceeds maximum input length"));
+    v.push(ae_s("maximum context length is \\d+ tokens"));
+    v.push(ae_s("exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?"));
+    v.push(ae_s("input(?: \\(\\d+ tokens\\))? is longer than the model'?s context length"));
+    v.push(ae_s("exceeds the limit of \\d+"));
+    v.push(ae_s("exceeds the available context size"));
+    v.push(ae_s("greater than the context length"));
+    v.push(ae_s("`inputs` tokens \\+ `max_new_tokens` must be <= \\d+"));
+    v.push(ae_s("context window exceeds limit"));
+    v.push(ae_s("context window exceeded"));
+    return v;
+}
+
+fn ae_overflow_patterns_c() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("exceeded model token limit"));
+    v.push(ae_s("context[_ ]length[_ ]exceeded"));
+    v.push(ae_s("context length is only \\d+ tokens"));
+    v.push(ae_s("input length.*exceeds.*context length"));
+    let zh: Str = str_cat(h_bytes(232), str_cat(h_bytes(182), str_cat(h_bytes(133), str_cat(h_bytes(233), str_cat(h_bytes(149), h_bytes(191))))));
+    v.push(str_cat(ae_s("prompt (?:too long|exceeds max length|"), str_cat(zh, ae_s(")"))));
+    v.push(ae_s("too large for model with \\d+ maximum context length"));
+    v.push(ae_s("prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?"));
+    v.push(ae_s("model_context_window_exceeded"));
+    v.push(ae_s("range of input length should be"));
+    v.push(ae_s("too many tokens"));
+    v.push(ae_s("token limit exceeded"));
+    return v;
+}
+
+fn ae_overflow_exclusions() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("^(throttling error|service unavailable):"));
+    v.push(ae_s("rate limit"));
+    v.push(ae_s("too many requests"));
+    v.push(ae_s("\\brequest size exceeds the limit of\\b"));
+    v.push(ae_s("\\brequest bodies must be at most\\b"));
+    v.push(ae_s("max[_ ]tokens must be less than"));
+    v.push(ae_s("too many tokens(?: per day)?, please wait"));
+    return v;
+}
+
+fn ae_quota_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("insufficient_quota"));
+    v.push(ae_s("usage_not_included"));
+    v.push(ae_s("billing_error"));
+    v.push(ae_s("gousagelimiterror"));
+    v.push(ae_s("budgetlimiterror"));
+    v.push(ae_s("freeusagelimiterror"));
+    v.push(ae_s("freelimitgoactiveerror"));
+    v.push(ae_s("creditlimitexceeded"));
+    return v;
+}
+
+fn ae_auth_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("authentication_error"));
+    v.push(ae_s("permission_error"));
+    v.push(ae_s("permission_denied"));
+    v.push(ae_s("api_key_invalid"));
+    return v;
+}
+
+fn ae_server_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("api_error"));
+    v.push(ae_s("internal_error"));
+    v.push(ae_s("internalserverexception"));
+    v.push(ae_s("modelstreamerrorexception"));
+    v.push(ae_s("overloaded_error"));
+    v.push(ae_s("server_error"));
+    v.push(ae_s("server_is_overloaded"));
+    v.push(ae_s("slow_down"));
+    v.push(ae_s("serviceunavailableexception"));
+    return v;
+}
+
+fn ae_invalid_request_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("model_not_found"));
+    v.push(ae_s("invalid_prompt"));
+    v.push(ae_s("invalid_request"));
+    v.push(ae_s("invalid_request_error"));
+    v.push(ae_s("validationexception"));
+    return v;
+}
+
+fn ae_content_policy_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ae_s("content_filter"));
+    v.push(ae_s("content_moderation"));
+    v.push(ae_s("responsibleaipolicyviolation"));
+    v.push(ae_s("content_policy_violation"));
+    v.push(ae_s("image_content_policy_violation"));
+    v.push(ae_s("cyber_policy"));
+    v.push(ae_s("refusal"));
+    v.push(ae_s("datainspectionfailed"));
+    v.push(ae_s("moderation_blocked"));
+    v.push(ae_s("imagine:content-moderated"));
+    v.push(ae_s("safety"));
+    v.push(ae_s("prohibited_content"));
+    v.push(ae_s("blocklist"));
+    v.push(ae_s("image_safety"));
+    v.push(ae_s("content_blocked"));
+    v.push(ae_s("sensitive_words_detected"));
+    return v;
+}
+
+fn ae_any_pattern(patterns: Vec<Str>, text: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(patterns) {
+        if ae_re_test(patterns[i], text) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_is_context_overflow_message(text: Str) -> bool {
+    if ae_any_pattern(ae_overflow_exclusions(), text) { return false; };
+    if ae_any_pattern(ae_overflow_patterns_a(), text) { return true; };
+    if ae_any_pattern(ae_overflow_patterns_b(), text) { return true; };
+    if ae_any_pattern(ae_overflow_patterns_c(), text) { return true; };
+    return ae_re_test(ae_s("^4(?:00|13)\\s*(status code)?\\s*\\(no body\\)"), text);
+}
+
+fn ae_gateway_code_label() -> Str {
+    return ae_s("^[^:\\n]+: \\[([A-Za-z0-9_.-]+)\\]");
+}
+
+fn ae_classify_codes(data: Option<JsonT>, body: Str, message: Str, http: Option<AeHttp>) -> Vec<Str> {
+    let codes: Vec<Str> = Vec::new();
+    let c1: Vec<Str> = ae_provider_codes(&data);
+    let i: i64 = 0;
+    while i < len(c1) { codes.push(ae_lower(c1[i])); i = i + 1; }
+    let bv: Option<JsonT> = Some(JsonT::JString(body));
+    let c2: Vec<Str> = ae_provider_codes(&bv);
+    i = 0;
+    while i < len(c2) { codes.push(ae_lower(c2[i])); i = i + 1; }
+    let mv: Option<JsonT> = Some(JsonT::JString(message));
+    let c3: Vec<Str> = ae_provider_codes(&mv);
+    i = 0;
+    while i < len(c3) { codes.push(ae_lower(c3[i])); i = i + 1; }
+    let caps: Option<Vec<Str>> = ae_re_exec_captures(ae_gateway_code_label(), message);
+    match caps {
+        Some(cs) => {
+            i = 0;
+            while i < len(cs) { codes.push(ae_lower(cs[i])); i = i + 1; }
+        },
+        None => { },
+    }
+    let aws: Vec<Str> = ae_aws_error_type(ae_http_header(http, ae_s("x-amzn-errortype")));
+    i = 0;
+    while i < len(aws) { codes.push(ae_lower(aws[i])); i = i + 1; }
+    return codes;
+}
+
+fn ae_details_reason(tag: Str, message: Str, body: Option<Str>, http: Option<AeHttp>, cause: Option<Str>) -> AeReason {
+    let r: AeReason = ae_make_reason(tag, message);
+    r.body = body;
+    r.http = http;
+    r.cause = cause;
+    r.code = ae_reported_code(body, http);
+    return r;
+}
+
+fn ae_status_is(status: Option<i64>, v: i64) -> bool {
+    let out: bool = false;
+    match status {
+        Some(s) => { out = s == v; },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_rate_code_hit(codes: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(codes) {
+        if ae_contains_sub(codes[i], ae_s("rate_limit")) { return true; };
+        if str_equal(codes[i], ae_s("too_many_requests")) { return true; };
+        if str_equal(codes[i], ae_s("throttlingexception")) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_server_code_hit(codes: Vec<Str>) -> bool {
+    let set: Vec<Str> = ae_server_codes();
+    let i: i64 = 0;
+    while i < len(codes) {
+        if ae_mem_code(set, codes[i]) { return true; };
+        if ae_contains_sub(codes[i], ae_s("exhausted")) { return true; };
+        if ae_contains_sub(codes[i], ae_s("unavailable")) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct AeClassifyOut {
+    tag: Str,
+    problem: Option<Str>,
+    with_retry: bool,
+    decided: bool,
+}
+
+fn ae_classify_early(codes: Vec<Str>, text: Str, message: Str, status: Option<i64>, client_scoped: bool, media_status: bool) -> AeClassifyOut {
+    let out: AeClassifyOut = AeClassifyOut { tag: ae_s(""), problem: None, with_retry: false, decided: false };
+    let throttling: bool = ae_mem_code(codes, ae_s("throttlingexception"));
+    if media_status && !throttling {
+        if ae_any_in(codes, ae_media_limit_codes()) { out.tag = ae_s("MediaLimit"); out.decided = true; return out; };
+        if ae_any_pattern(ae_media_patterns(), text) { out.tag = ae_s("MediaLimit"); out.decided = true; return out; };
+    };
+    if !ae_status_is(status, 429) && !throttling {
+        if ae_mem_code(codes, ae_s("request_too_large")) || ae_mem_code(codes, ae_s("user_request_timeout")) || ae_any_pattern(ae_payload_patterns(), text) {
+            out.tag = ae_s("PayloadTooLarge");
+            out.decided = true;
+            return out;
+        };
+    };
+    if client_scoped {
+        if ae_mem_code(codes, ae_s("context_length_exceeded")) || ae_mem_code(codes, ae_s("model_context_window_exceeded")) {
+            out.tag = ae_s("ContextOverflow");
+            out.decided = true;
+            return out;
+        };
+        if !ae_status_is(status, 429) && !throttling && ae_is_context_overflow_message(text) {
+            out.tag = ae_s("ContextOverflow");
+            out.decided = true;
+            return out;
+        };
+    };
+    if ae_status_is(status, 413) {
+        out.tag = ae_s("PayloadTooLarge");
+        out.decided = true;
+        return out;
+    };
+    if client_scoped && !ae_status_is(status, 429) && ae_re_test(ae_s("invalid \\W?signature\\W? in \\W?thinking\\W? block"), message) {
+        out.tag = ae_s("InvalidReasoning");
+        out.decided = true;
+        return out;
+    };
+    if ae_any_in(codes, ae_content_policy_codes()) {
+        out.tag = ae_s("ContentFilter");
+        out.decided = true;
+        return out;
+    };
+    if client_scoped && ae_re_test(ae_s("violating our usage policy|blocked by content filtering policy|content[-_\\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use|contains sensitive content"), message) {
+        out.tag = ae_s("ContentFilter");
+        out.decided = true;
+        return out;
+    };
+    return out;
+}
+
+fn ae_classify_quota_auth(codes: Vec<Str>, text: Str, status: Option<i64>) -> AeClassifyOut {
+    let out: AeClassifyOut = AeClassifyOut { tag: ae_s(""), problem: None, with_retry: false, decided: false };
+    if ae_status_is(status, 402) || ae_any_in(codes, ae_quota_codes()) {
+        out.tag = ae_s("QuotaExceeded");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    if ae_status_is(status, 429) && ae_re_test(ae_s("insufficient[-_\\s]?(?:quota|balance)|(?<!token_)quota[-_\\s]?exceeded|budget exceeded|usage limit|(?<!rate[-_\\s]?)limit exhausted|package has expired|plan does not yet include"), text) {
+        out.tag = ae_s("QuotaExceeded");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    if ae_status_is(status, 401) || ae_status_is(status, 403) || ae_any_in(codes, ae_auth_codes()) {
+        out.tag = ae_s("Authentication");
+        out.decided = true;
+        return out;
+    };
+    if ae_status_is(status, 400) && ae_re_test(ae_s("incorrect api key provided"), text) {
+        out.tag = ae_s("Authentication");
+        out.decided = true;
+        return out;
+    };
+    if ae_status_is(status, 429) || ae_rate_code_hit(codes) || ae_re_test(ae_s("rate increased too quickly|rate[-_\\s]?limit|too[_\\s]?many[_\\s]?requests"), text) {
+        out.tag = ae_s("RateLimit");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    return out;
+}
+
+fn ae_classify_late(codes: Vec<Str>, text: Str, status: Option<i64>) -> AeClassifyOut {
+    let out: AeClassifyOut = AeClassifyOut { tag: ae_s("Provider"), problem: Some(ae_s("unknown")), with_retry: false, decided: true };
+    let internal: bool = false;
+    if ae_status_is(status, 408) || ae_status_is(status, 409) { internal = true; };
+    match status {
+        Some(sv) => { if sv >= 500 { internal = true; }; },
+        None => { },
+    }
+    let low_status: bool = false;
+    match status {
+        Some(sv) => { low_status = sv < 400; },
+        None => { low_status = true; },
+    }
+    if low_status {
+        let text_hit: bool = false;
+        if !ae_any_in(codes, ae_invalid_request_codes()) && ae_re_test(ae_s("\\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\\s]?unavailable|(?:server|internal)[-_\\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\\b"), text) {
+            text_hit = true;
+        };
+        if text_hit || ae_server_code_hit(codes) { internal = true; };
+    };
+    if internal {
+        out.problem = Some(ae_s("internal"));
+        out.with_retry = true;
+        return out;
+    };
+    if ae_any_in(codes, ae_invalid_request_codes()) {
+        out.tag = ae_s("InvalidRequest");
+        out.problem = None;
+        return out;
+    };
+    let client4xx: bool = false;
+    match status {
+        Some(sv) => { client4xx = sv >= 400 && sv < 500; },
+        None => { },
+    }
+    if client4xx {
+        out.tag = ae_s("InvalidRequest");
+        out.problem = None;
+        return out;
+    };
+    return out;
+}
+
+fn ae_classify_provider_failure(message: Str, status: Option<i64>, raw_body: Option<Str>, http: Option<AeHttp>, data: Option<JsonT>, cause: Option<Str>, retry_after_ms: Option<i64>) -> AeReason {
+    let body: Str = ae_s("");
+    match raw_body {
+        Some(b) => { body = b; },
+        None => { },
+    }
+    let codes: Vec<Str> = ae_classify_codes(data, body, message, http);
+    let text: Str = message;
+    if body.len as i64 > 0 {
+        if message.len as i64 > 0 {
+            text = str_cat(str_cat(message, h_bytes(10)), body);
+        } else {
+            text = body;
+        };
+    };
+    let client_scoped: bool = true;
+    match status {
+        Some(sv) => { client_scoped = sv >= 400 && sv < 500; },
+        None => { },
+    }
+    let media_status: bool = false;
+    match status {
+        Some(sv) => { media_status = sv == 400 || sv == 413 || sv == 422; },
+        None => { media_status = true; },
+    }
+    let verdict: AeClassifyOut = ae_classify_early(codes, text, message, status, client_scoped, media_status);
+    if !verdict.decided {
+        verdict = ae_classify_quota_auth(codes, text, status);
+    };
+    if !verdict.decided {
+        verdict = ae_classify_late(codes, text, status);
+    };
+    let r: AeReason = ae_details_reason(verdict.tag, message, raw_body, http, cause);
+    r.problem = verdict.problem;
+    if verdict.with_retry { r.retry_after_ms = retry_after_ms; };
+    return r;
+}
+
+fn ae_problem_of_reason(r: AeReason) -> Str {
+    if str_equal(r.tag, ae_s("ContextOverflow")) { return ae_s("context-overflow"); };
+    if str_equal(r.tag, ae_s("PayloadTooLarge")) { return ae_s("payload-too-large"); };
+    if str_equal(r.tag, ae_s("MediaLimit")) { return ae_s("media-limit"); };
+    if str_equal(r.tag, ae_s("InvalidReasoning")) { return ae_s("invalid-reasoning"); };
+    if str_equal(r.tag, ae_s("InvalidRequest")) { return ae_s("invalid-request"); };
+    if str_equal(r.tag, ae_s("Authentication")) { return ae_s("auth"); };
+    if str_equal(r.tag, ae_s("ContentFilter")) { return ae_s("content-policy"); };
+    if str_equal(r.tag, ae_s("QuotaExceeded")) { return ae_s("quota"); };
+    if str_equal(r.tag, ae_s("RateLimit")) { return ae_s("rate-limit"); };
+    if str_equal(r.tag, ae_s("Provider")) {
+        match r.problem {
+            Some(p) => { return p; },
+            None => { return ae_s("unknown"); },
+        }
+    };
+    if str_equal(r.tag, ae_s("InvalidOutput")) { return ae_s("invalid-output"); };
+    if str_equal(r.tag, ae_s("Unsupported")) { return ae_s("unsupported"); };
+    if str_equal(r.tag, ae_s("ProviderConfiguration")) { return ae_s("configuration"); };
+    return ae_s("unknown");
+}
+
+fn ae_non_blank(v: Option<JsonT>) -> Option<Str> {
+    let out: Option<Str> = None;
+    match v {
+        Some(j) => {
+            let sv: Option<Str> = json_as_string(&j);
+            match sv {
+                Some(s) => {
+                    if ae_re_test(ae_s("\\S"), s) { out = Some(s); };
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_nested_error_message(root: &JsonT) -> Option<Str> {
+    let root_opt: Option<JsonT> = Some(ae_json_clone(root));
+    let e: Option<JsonT> = ae_sub_obj(&root_opt, ae_s("error"));
+    let out: Option<Str> = None;
+    match e {
+        Some(ev) => { out = ae_non_blank(ae_json_field(&ev, ae_s("message"))); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_provider_error_message(body: Str) -> Option<Str> {
+    let parsed: Option<JsonT> = ae_json_of_string(body);
+    let out: Option<Str> = None;
+    match parsed {
+        Some(json) => {
+            match json {
+                JsonT::JObject(fields) => {
+                    let m1: Option<Str> = ae_nested_error_message(&json);
+                    match m1 {
+                        Some(sv) => { out = Some(sv); },
+                        None => { },
+                    }
+                    if out_is_none(&out) {
+                        out = ae_non_blank(ae_json_field(&json, ae_s("error")));
+                    };
+                    if out_is_none(&out) {
+                        out = ae_non_blank(ae_json_field(&json, ae_s("message")));
+                    };
+                    if out_is_none(&out) {
+                        out = ae_non_blank(ae_json_field(&json, ae_s("Message")));
+                    };
+                    if out_is_none(&out) {
+                        out = ae_non_blank(ae_json_field(&json, ae_s("detail")));
+                    };
+                    if out_is_none(&out) {
+                        let errors: Option<JsonT> = ae_json_field(&json, ae_s("errors"));
+                        match errors {
+                            Some(ev) => {
+                                match ev {
+                                    JsonT::JArray(items) => {
+                                        if len(items) > 0 {
+                                            let first: JsonT = ae_json_clone(&items[0]);
+                                            match first {
+                                                JsonT::JObject(f2) => {
+                                                    out = ae_non_blank(ae_json_field(&first, ae_s("message")));
+                                                },
+                                                _ => { },
+                                            }
+                                        };
+                                    },
+                                    _ => { },
+                                }
+                            },
+                            None => { },
+                        }
+                    };
+                },
+                JsonT::JArray(items) => {
+                    if len(items) == 1 {
+                        let item: JsonT = ae_json_clone(&items[0]);
+                        match item {
+                            JsonT::JObject(f2) => { out = ae_nested_error_message(&item); },
+                            _ => { },
+                        }
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn out_is_none(o: &Option<Str>) -> bool {
+    let none: bool = true;
+    match o {
+        Some(s) => { none = false; },
+        None => { },
+    }
+    return none;
+}
+
+fn ae_retry_hint(http: Option<AeHttp>) -> Option<bool> {
+    let out: Option<bool> = None;
+    match http {
+        Some(h) => {
+            if h.status >= 400 {
+                let v: Option<Str> = ae_assoc_opt(ae_s("x-should-retry"), h.headers);
+                match v {
+                    Some(s) => {
+                        if str_equal(s, ae_s("true")) { out = Some(true); };
+                        if str_equal(s, ae_s("false")) { out = Some(false); };
+                    },
+                    None => { },
+                }
+            };
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_hint_or(http: Option<AeHttp>, dflt: bool) -> bool {
+    let h: Option<bool> = ae_retry_hint(http);
+    let out: bool = dflt;
+    match h {
+        Some(b) => { out = b; },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_is_retryable(r: AeReason) -> bool {
+    if str_equal(r.tag, ae_s("ProviderConfiguration")) { return false; };
+    if str_equal(r.tag, ae_s("QuotaExceeded")) {
+        let free: bool = false;
+        match r.body {
+            Some(b) => { free = ae_contains_sub(b, ae_s("FreeLimitGoActiveError")); },
+            None => { },
+        }
+        if free { return false; };
+        return ae_hint_or(r.http, false);
+    };
+    if str_equal(r.tag, ae_s("RateLimit")) || str_equal(r.tag, ae_s("Provider")) {
+        return ae_hint_or(r.http, true);
+    };
+    if str_equal(r.tag, ae_s("Timeout")) {
+        let poll: bool = false;
+        match r.scope {
+            Some(s) => { poll = str_equal(s, ae_s("poll")); },
+            None => { },
+        }
+        return ae_hint_or(r.http, !poll);
+    };
+    if str_equal(r.tag, ae_s("Network")) {
+        let rejected: bool = false;
+        let accepted: bool = false;
+        match r.delivery {
+            Some(d) => {
+                rejected = str_equal(d, ae_s("rejected"));
+                accepted = str_equal(d, ae_s("accepted"));
+            },
+            None => { },
+        }
+        let read: bool = false;
+        match r.operation {
+            Some(o) => { read = str_equal(o, ae_s("read")); },
+            None => { },
+        }
+        return ae_hint_or(r.http, !rejected && (!accepted || read));
+    };
+    return ae_hint_or(r.http, false);
+}
+
+// ---------- Provider_transport mirror ----------
+
+fn ae_header_value(name: Str, headers: Vec<AePair>) -> Option<Str> {
+    let lname: Str = ae_lower(name);
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(ae_lower(headers[i].key), lname) { return Some(ae_trim(headers[i].value)); };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct AeOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn ae_float_of_string_opt(s: Str) -> AeOptF {
+    let p: GnParse = gn_float_bits_of_string(s);
+    if !p.ok { return AeOptF { has: false, bits: 0 }; };
+    return AeOptF { has: true, bits: p.bits };
+}
+
+fn ae_is_finite(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    let exp: u64 = (bits >> 52) & 2047;
+    return exp != 2047;
+}
+
+fn ae_clamp_retry_after(ms: f64) -> i64 {
+    if ms <= 0.0 { return 0; };
+    if ms >= 9007199254740991.0 { return 9007199254740991; };
+    let i: i64 = ms as i64;
+    if (i as f64) < ms { return i + 1; };
+    return i;
+}
+
+fn ae_month_of_name(m: Str) -> i64 {
+    if str_equal(m, ae_s("Jan")) { return 0; };
+    if str_equal(m, ae_s("Feb")) { return 1; };
+    if str_equal(m, ae_s("Mar")) { return 2; };
+    if str_equal(m, ae_s("Apr")) { return 3; };
+    if str_equal(m, ae_s("May")) { return 4; };
+    if str_equal(m, ae_s("Jun")) { return 5; };
+    if str_equal(m, ae_s("Jul")) { return 6; };
+    if str_equal(m, ae_s("Aug")) { return 7; };
+    if str_equal(m, ae_s("Sep")) { return 8; };
+    if str_equal(m, ae_s("Oct")) { return 9; };
+    if str_equal(m, ae_s("Nov")) { return 10; };
+    if str_equal(m, ae_s("Dec")) { return 11; };
+    return -1;
+}
+
+fn ae_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    let r: i64 = a - q * b;
+    if r != 0 && ((r < 0) != (b < 0)) { return q - 1; };
+    return q;
+}
+
+fn ae_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy: i64 = y;
+    if m <= 2 { yy = yy - 1; };
+    let era: i64 = ae_floor_div(yy, 400);
+    let yoe: i64 = yy - era * 400;
+    let mp: i64 = (m + 9) % 12;
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn ae_parse_http_date(value: Str) -> AeOptF {
+    let raw_parts: Vec<Str> = ae_split_char(value, 32);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_parts) {
+        if raw_parts[i].len as i64 > 0 { parts.push(raw_parts[i]); };
+        i = i + 1;
+    }
+    if len(parts) != 6 { return AeOptF { has: false, bits: 0 }; };
+    let tparts: Vec<Str> = ae_split_char(parts[4], 58);
+    if len(tparts) != 3 { return AeOptF { has: false, bits: 0 }; };
+    let mon: i64 = ae_month_of_name(parts[2]);
+    if mon < 0 { return AeOptF { has: false, bits: 0 }; };
+    let dv: i64 = -1;
+    let yv: i64 = -1;
+    let hv: i64 = -1;
+    let mv: i64 = -1;
+    let sv: i64 = -1;
+    let ok: bool = true;
+    match ae_int_of_string_opt(parts[1]) {
+        Some(v) => { dv = v; },
+        None => { ok = false; },
+    }
+    match ae_int_of_string_opt(parts[3]) {
+        Some(v) => { yv = v; },
+        None => { ok = false; },
+    }
+    match ae_int_of_string_opt(tparts[0]) {
+        Some(v) => { hv = v; },
+        None => { ok = false; },
+    }
+    match ae_int_of_string_opt(tparts[1]) {
+        Some(v) => { mv = v; },
+        None => { ok = false; },
+    }
+    match ae_int_of_string_opt(tparts[2]) {
+        Some(v) => { sv = v; },
+        None => { ok = false; },
+    }
+    if !ok { return AeOptF { has: false, bits: 0 }; };
+    let days: i64 = ae_days_from_civil(yv, mon + 1, 1) + (dv - 1);
+    let secs: i64 = days * 86400 + hv * 3600 + mv * 60 + sv;
+    return AeOptF { has: true, bits: f64_to_bits(secs as f64) };
+}
+
+fn ae_of_millis(raw: Str) -> Option<i64> {
+    let f: AeOptF = ae_float_of_string_opt(raw);
+    if f.has {
+        let ms: f64 = f64_from_bits(f.bits);
+        if ae_is_finite(ms) { return Some(ae_clamp_retry_after(ms)); };
+    };
+    return None;
+}
+
+fn ae_retry_after_from_retry_after(now_ms: i64, headers: Vec<AePair>) -> Option<i64> {
+    let out: Option<i64> = None;
+    let value: Option<Str> = ae_header_value(ae_s("retry-after"), headers);
+    match value {
+        Some(v) => {
+            let f: AeOptF = ae_float_of_string_opt(v);
+            if f.has {
+                let seconds: f64 = f64_from_bits(f.bits);
+                if ae_is_finite(seconds) { out = Some(ae_clamp_retry_after(seconds * 1000.0)); };
+            };
+            if out_is_none_i(&out) {
+                let date: AeOptF = ae_parse_http_date(v);
+                if date.has {
+                    let now: f64 = (now_ms as f64) / 1000.0;
+                    out = Some(ae_clamp_retry_after((f64_from_bits(date.bits) - now) * 1000.0));
+                };
+            };
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn out_is_none_i(o: &Option<i64>) -> bool {
+    let none: bool = true;
+    match o {
+        Some(v) => { none = false; },
+        None => { },
+    }
+    return none;
+}
+
+fn ae_retry_after_ms(now_ms: i64, headers: Vec<AePair>) -> Option<i64> {
+    let out: Option<i64> = None;
+    let ms_raw: Option<Str> = ae_header_value(ae_s("retry-after-ms"), headers);
+    match ms_raw {
+        Some(raw) => {
+            let v: Option<i64> = ae_of_millis(raw);
+            match v {
+                Some(x) => { out = Some(x); },
+                None => { out = ae_retry_after_from_retry_after(now_ms, headers); },
+            }
+        },
+        None => { out = ae_retry_after_from_retry_after(now_ms, headers); },
+    }
+    return out;
+}
+
+fn ae_strip_query(u: Str) -> Str {
+    let stop: i64 = u.len as i64;
+    let q: i64 = ae_index_of_char(u, 63, 0);
+    if q >= 0 && q < stop { stop = q; };
+    let h: i64 = ae_index_of_char(u, 35, 0);
+    if h >= 0 && h < stop { stop = h; };
+    return ae_sub(u, 0, stop);
+}
+
+fn ae_find_scheme_end(url: Str) -> i64 {
+    let i: i64 = 0;
+    while i + 3 <= url.len as i64 {
+        if ae_byte(url, i) == 58 && ae_byte(url, i + 1) == 47 && ae_byte(url, i + 2) == 47 {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ae_request_target(url: Str) -> Str {
+    let se: i64 = ae_find_scheme_end(url);
+    if se < 0 { return ae_strip_query(url); };
+    let scheme: Str = ae_lower(ae_sub(url, 0, se));
+    let rest: Str = ae_sub(url, se + 3, url.len as i64 - se - 3);
+    let authority_end: i64 = rest.len as i64;
+    let sl: i64 = ae_index_of_char(rest, 47, 0);
+    if sl >= 0 && sl < authority_end { authority_end = sl; };
+    let q: i64 = ae_index_of_char(rest, 63, 0);
+    if q >= 0 && q < authority_end { authority_end = q; };
+    let h: i64 = ae_index_of_char(rest, 35, 0);
+    if h >= 0 && h < authority_end { authority_end = h; };
+    let authority: Str = ae_sub(rest, 0, authority_end);
+    let at: i64 = -1;
+    let i: i64 = authority.len as i64 - 1;
+    while i >= 0 {
+        if ae_byte(authority, i) == 64 { at = i; i = -1; } else { i = i - 1; };
+    }
+    if at >= 0 { authority = ae_sub(authority, at + 1, authority.len as i64 - at - 1); };
+    if authority.len as i64 == 0 { return ae_strip_query(url); };
+    let path: Str = ae_s("/");
+    if authority_end < rest.len as i64 && ae_byte(rest, authority_end) == 47 {
+        path = ae_strip_query(ae_sub(rest, authority_end, rest.len as i64 - authority_end));
+    };
+    return str_cat(scheme, str_cat(ae_s("://"), str_cat(authority, path)));
+}
+
+fn ae_utf16_length(text: Str) -> i64 {
+    let i: i64 = 0;
+    let units: i64 = 0;
+    while i < text.len as i64 {
+        let b: i64 = ae_byte(text, i);
+        if b < 128 {
+            i = i + 1;
+            units = units + 1;
+        } else {
+            if b < 224 {
+                i = i + 2;
+                units = units + 1;
+            } else {
+                if b < 240 {
+                    i = i + 3;
+                    units = units + 1;
+                } else {
+                    i = i + 4;
+                    units = units + 2;
+                };
+            };
+        };
+    }
+    return units;
+}
+
+fn ae_utf16_slice(text: Str, max_units: i64) -> Str {
+    let i: i64 = 0;
+    let units: i64 = 0;
+    while i < text.len as i64 {
+        let b: i64 = ae_byte(text, i);
+        let width: i64 = 1;
+        let cost: i64 = 1;
+        if b >= 224 {
+            if b < 240 {
+                width = 3;
+            } else {
+                width = 4;
+                cost = 2;
+            };
+        } else {
+            if b >= 128 { width = 2; };
+        };
+        if units + cost > max_units { return ae_sub(text, 0, i); };
+        i = i + width;
+        units = units + cost;
+    }
+    return text;
+}
+
+fn ae_provider_message(method: Str, url: Str, status: i64, body: Str) -> Str {
+    let fallback: Str = str_cat(ae_s("Provider request failed with HTTP "), ae_int_to_str(status));
+    let text: Str = ae_trim(body);
+    let msg: Option<Str> = ae_provider_error_message(text);
+    match msg {
+        Some(m) => { return m; },
+        None => { },
+    }
+    let lower: Str = ae_lower(text);
+    let htmlish: bool = false;
+    if text.len as i64 == 0 { htmlish = true; };
+    if ae_starts_with(lower, ae_s("<!doctype")) { htmlish = true; };
+    if ae_starts_with(lower, ae_s("<html")) { htmlish = true; };
+    if htmlish {
+        if url.len as i64 == 0 { return fallback; };
+        return str_cat(fallback, str_cat(ae_s(" ("), str_cat(method, str_cat(ae_s(" "), str_cat(ae_request_target(url), ae_s(")"))))));
+    };
+    if ae_utf16_length(text) > 2000 {
+        let ellipsis: Str = str_cat(h_bytes(226), str_cat(h_bytes(128), h_bytes(166)));
+        return str_cat(fallback, str_cat(ae_s(": "), str_cat(ae_utf16_slice(text, 2000), ellipsis)));
+    };
+    return str_cat(fallback, str_cat(ae_s(": "), text));
+}
+
+// ---------- Tui_util.utf8_prefix mirror ----------
+
+struct AeDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn ae_utf8_cont(s: Str, j: i64) -> bool {
+    if j >= s.len as i64 { return false; };
+    let b: i64 = ae_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn ae_utf8_decode(s: Str, i: i64) -> AeDecode {
+    let n: i64 = s.len as i64;
+    let c: i64 = ae_byte(s, i);
+    if c < 128 { return AeDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && ae_utf8_cont(s, i + 1) {
+        return AeDecode { cp: ((c & 31) << 6) | (ae_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && ae_utf8_cont(s, i + 1) && ae_utf8_cont(s, i + 2) {
+        let ok: bool = true;
+        if c == 224 && ae_byte(s, i + 1) < 160 { ok = false; };
+        if c == 237 && ae_byte(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            return AeDecode { cp: ((c & 15) << 12) | ((ae_byte(s, i + 1) & 63) << 6) | (ae_byte(s, i + 2) & 63), step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && ae_utf8_cont(s, i + 1) && ae_utf8_cont(s, i + 2) && ae_utf8_cont(s, i + 3) {
+        let ok: bool = true;
+        if c == 240 && ae_byte(s, i + 1) < 144 { ok = false; };
+        if c == 244 && ae_byte(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            return AeDecode { cp: ((c & 7) << 18) | ((ae_byte(s, i + 1) & 63) << 12) | ((ae_byte(s, i + 2) & 63) << 6) | (ae_byte(s, i + 3) & 63), step: 4 };
+        };
+    };
+    return AeDecode { cp: 65533, step: 1 };
+}
+
+fn ae_utf8_prefix(s: Str, count: i64) -> Str {
+    if count <= 0 { return ae_s(""); };
+    let out: Str = ae_s("");
+    let replacement: Str = str_cat(h_bytes(239), str_cat(h_bytes(191), h_bytes(189)));
+    let i: i64 = 0;
+    let kept: i64 = 0;
+    while i < s.len as i64 && kept < count {
+        let d: AeDecode = ae_utf8_decode(s, i);
+        if d.cp == 65533 && d.step == 1 && ae_byte(s, i) >= 128 {
+            out = str_cat(out, replacement);
+        } else {
+            out = str_cat(out, ae_sub(s, i, d.step));
+        };
+        i = i + d.step;
+        kept = kept + 1;
+    }
+    return out;
+}
+
+// ---------- executor core ----------
+
+struct AeCause {
+    message: Str,
+    code: Option<Str>,
+    inner: Vec<AeCause>,
+}
+
+fn ae_cause(message: Str) -> AeCause {
+    return AeCause { message: message, code: None, inner: Vec::new() };
+}
+
+fn ae_deepest_cause(c: AeCause) -> AeCause {
+    let cur: AeCause = c;
+    while len(cur.inner) > 0 {
+        cur = cur.inner[0];
+    }
+    return cur;
+}
+
+struct AeRateGroup {
+    name: Str,
+    entries: Vec<AePair>,
+}
+
+struct AeError {
+    reason: AeReason,
+    cause: Option<AeCause>,
+    rate_limit: Option<Vec<AeRateGroup>>,
+    phase: Option<Str>,
+}
+
+fn ae_make_error(reason: AeReason) -> AeError {
+    return AeError { reason: reason, cause: None, rate_limit: None, phase: None };
+}
+
+fn ae_message_of_error(e: AeError) -> Str {
+    return e.reason.message;
+}
+
+fn ae_error_is_retryable(e: AeError) -> bool {
+    return ae_is_retryable(e.reason);
+}
+
+fn ae_collect_rate(headers: Vec<AePair>, prefix: Str, suffix: Str) -> Vec<AePair> {
+    let out: Vec<AePair> = Vec::new();
+    let lp: i64 = prefix.len as i64;
+    let ls: i64 = suffix.len as i64;
+    let i: i64 = 0;
+    while i < len(headers) {
+        let k: Str = headers[i].key;
+        if k.len as i64 > lp + ls && ae_starts_with(k, prefix) {
+            let ends: bool = true;
+            let j: i64 = 0;
+            while j < ls {
+                if ae_byte(k, k.len as i64 - ls + j) != ae_byte(suffix, j) { ends = false; };
+                j = j + 1;
+            }
+            if ends {
+                out.push(AePair { key: ae_sub(k, lp, k.len as i64 - lp - ls), value: headers[i].value });
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ae_concat_pairs(a: Vec<AePair>, b: Vec<AePair>) -> Vec<AePair> {
+    let out: Vec<AePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    i = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+fn ae_rate_limit_diagnostics(headers: Vec<AePair>) -> Option<Vec<AeRateGroup>> {
+    let lowered: Vec<AePair> = ae_headers_lower(headers);
+    let limit: Vec<AePair> = ae_concat_pairs(ae_collect_rate(lowered, ae_s("x-ratelimit-limit-"), ae_s("")), ae_collect_rate(lowered, ae_s("anthropic-ratelimit-"), ae_s("-limit")));
+    let remaining: Vec<AePair> = ae_concat_pairs(ae_collect_rate(lowered, ae_s("x-ratelimit-remaining-"), ae_s("")), ae_collect_rate(lowered, ae_s("anthropic-ratelimit-"), ae_s("-remaining")));
+    let reset: Vec<AePair> = ae_concat_pairs(ae_collect_rate(lowered, ae_s("x-ratelimit-reset-"), ae_s("")), ae_collect_rate(lowered, ae_s("anthropic-ratelimit-"), ae_s("-reset")));
+    if len(limit) == 0 && len(remaining) == 0 && len(reset) == 0 { return None; };
+    let groups: Vec<AeRateGroup> = Vec::new();
+    groups.push(AeRateGroup { name: ae_s("limit"), entries: limit });
+    groups.push(AeRateGroup { name: ae_s("remaining"), entries: remaining });
+    groups.push(AeRateGroup { name: ae_s("reset"), entries: reset });
+    return Some(groups);
+}
+
+fn ae_http_failure(message: Str, url: Option<Str>, status: Option<i64>, headers: Vec<AePair>, body: Option<Str>, cause: Option<AeCause>, now_ms: i64) -> AeError {
+    let lowered: Vec<AePair> = ae_headers_lower(headers);
+    let http: Option<AeHttp> = None;
+    match url {
+        Some(u) => {
+            match status {
+                Some(s) => { http = Some(AeHttp { url: u, status: s, headers: lowered }); },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    let reason: AeReason = ae_classify_provider_failure(message, status, body, http, None, None, ae_retry_after_ms(now_ms, lowered));
+    match body {
+        Some(b) => { reason.body = Some(b); },
+        None => { },
+    }
+    let e: AeError = ae_make_error(reason);
+    e.cause = cause;
+    e.rate_limit = ae_rate_limit_diagnostics(lowered);
+    return e;
+}
+
+fn ae_status_error_message(method: Str, url: Str, status: i64, body: Str) -> Str {
+    return ae_provider_message(method, url, status, body);
+}
+
+struct AeRequest {
+    method: Str,
+    url: Str,
+    headers: Vec<AePair>,
+    tls: Option<AePair>,
+}
+
+struct AeResponse {
+    status: i64,
+    headers: Vec<AePair>,
+    body: Str,
+    read_failure: Option<AeCause>,
+    chunks: Vec<Str>,
+}
+
+fn ae_respond(body: Str) -> AeResponse {
+    return AeResponse { status: 200, headers: Vec::new(), body: body, read_failure: None, chunks: Vec::new() };
+}
+
+fn ae_transport_error(url: Str, c: AeCause) -> AeError {
+    let deep: AeCause = ae_deepest_cause(c);
+    let message: Str = deep.message;
+    match deep.code {
+        Some(code) => { message = str_cat(code, str_cat(ae_s(": "), deep.message)); },
+        None => { },
+    }
+    let reason: AeReason = ae_make_reason(ae_s("Network"), message);
+    reason.transport = Some(ae_s("http"));
+    reason.operation = Some(ae_s("request"));
+    reason.code = deep.code;
+    let e: AeError = ae_make_error(reason);
+    e.cause = Some(c);
+    return e;
+}
+
+fn ae_network_read_error(url: Str, status: i64, c: Option<AeCause>) -> AeError {
+    let message: Str = ae_s("Connection lost while reading the response");
+    let code: Option<Str> = None;
+    match c {
+        Some(cc) => {
+            let deep: AeCause = ae_deepest_cause(cc);
+            code = deep.code;
+            match deep.code {
+                Some(cd) => {
+                    message = str_cat(ae_s("Connection lost while reading the response: "), str_cat(cd, str_cat(ae_s(": "), deep.message)));
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    let reason: AeReason = ae_make_reason(ae_s("Network"), message);
+    reason.transport = Some(ae_s("http"));
+    reason.operation = Some(ae_s("read"));
+    reason.code = code;
+    reason.http = Some(AeHttp { url: url, status: status, headers: Vec::new() });
+    let e: AeError = ae_make_error(reason);
+    e.cause = c;
+    return e;
+}
+
+struct AeExecResult {
+    kind: i64,
+    response: AeResponse,
+    error: AeError,
+    raised: Str,
+}
+
+fn ae_result_ok(resp: AeResponse) -> AeExecResult {
+    return AeExecResult { kind: 0, response: resp, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))), raised: ae_s("") };
+}
+
+fn ae_result_err(e: AeError) -> AeExecResult {
+    return AeExecResult { kind: 1, response: ae_respond(ae_s("")), error: e, raised: ae_s("") };
+}
+
+fn ae_result_raised(msg: Str) -> AeExecResult {
+    return AeExecResult { kind: 2, response: ae_respond(ae_s("")), error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))), raised: msg };
+}
+
+struct AeHandler {
+    kind: i64,
+    tag: Str,
+    response: AeResponse,
+    error: AeError,
+    raise_message: Str,
+}
+
+struct AeMiddleware {
+    kind: i64,
+    tag: Str,
+    raise_message: Str,
+    mutate_url: Str,
+    nested_scoped: Vec<AeMiddleware>,
+    response_id: i64,
+    error_id: i64,
+}
+
+fn ae_mw_pass(tag: Str) -> AeMiddleware {
+    return AeMiddleware { kind: 0, tag: tag, raise_message: ae_s(""), mutate_url: ae_s(""), nested_scoped: Vec::new(), response_id: -1, error_id: -1 };
+}
+
+struct AeExecutor {
+    shared: Vec<AeMiddleware>,
+    handler: AeHandler,
+    responses: Vec<AeResponse>,
+    errors: Vec<AeError>,
+}
+
+struct AeExecState {
+    current_tls: Option<AePair>,
+    in_scoped: bool,
+    log: Vec<Str>,
+    now_ms: i64,
+}
+
+struct AeExecOut {
+    result: AeExecResult,
+    state: AeExecState,
+}
+
+fn ae_handler_echo_tls(h: AeHandler, state: AeExecState) -> AeExecOut {
+    let body: Str = ae_s("none");
+    match state.current_tls {
+        Some(p) => { body = str_cat(p.key, str_cat(ae_s("="), p.value)); },
+        None => { },
+    }
+    return AeExecOut { result: ae_result_ok(ae_respond(body)), state: state };
+}
+
+fn ae_handler_respond(h: AeHandler, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_ok(h.response), state: state };
+}
+
+fn ae_handler_error(h: AeHandler, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_err(h.error), state: state };
+}
+
+fn ae_handler_raise(h: AeHandler, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_raised(h.raise_message), state: state };
+}
+
+fn ae_handler_echo_url(req: &AeRequest, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_ok(ae_respond(req.url)), state: state };
+}
+
+fn ae_run_handler_b(h: AeHandler, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    if h.kind == 2 { return ae_handler_raise(h, state); };
+    if h.kind == 3 { return ae_handler_echo_tls(h, state); };
+    return ae_handler_echo_url(req, state);
+}
+
+fn ae_run_handler(h: AeHandler, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    state.log.push(str_cat(ae_s("h:"), h.tag));
+    if h.kind == 0 { return ae_handler_respond(h, state); };
+    if h.kind == 1 { return ae_handler_error(h, state); };
+    return ae_run_handler_b(h, req, state);
+}
+
+fn ae_response_clone(r: AeResponse) -> AeResponse {
+    let headers: Vec<AePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.headers) { headers.push(r.headers[i]); i = i + 1; }
+    let chunks: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(r.chunks) { chunks.push(r.chunks[i]); i = i + 1; }
+    return AeResponse { status: r.status, headers: headers, body: r.body, read_failure: ae_opt_cause_clone(r.read_failure), chunks: chunks };
+}
+
+fn ae_handler_clone(h: &AeHandler) -> AeHandler {
+    return AeHandler { kind: h.kind, tag: h.tag, response: ae_response_clone(h.response), error: ae_error_clone(&h.error), raise_message: h.raise_message };
+}
+
+fn ae_mw_push(dst: Vec<AeMiddleware>, mw: AeMiddleware) -> Vec<AeMiddleware> {
+    dst.push(mw);
+    return dst;
+}
+
+fn ae_mw_clone_list(list: &Vec<AeMiddleware>) -> Vec<AeMiddleware> {
+    let nested: Vec<AeMiddleware> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        nested = ae_mw_push(nested, ae_mw_clone(&list[i]));
+        i = i + 1;
+    }
+    return nested;
+}
+
+fn ae_mw_clone(mw: &AeMiddleware) -> AeMiddleware {
+    let out: AeMiddleware = ae_mw_pass(mw.tag);
+    out.kind = mw.kind;
+    out.raise_message = mw.raise_message;
+    out.mutate_url = mw.mutate_url;
+    out.response_id = mw.response_id;
+    out.error_id = mw.error_id;
+    out.nested_scoped = ae_mw_clone_list(&mw.nested_scoped);
+    return out;
+}
+
+fn ae_responses_clone(list: &Vec<AeResponse>) -> Vec<AeResponse> {
+    let out: Vec<AeResponse> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(ae_response_clone(list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ae_errors_clone(list: &Vec<AeError>) -> Vec<AeError> {
+    let out: Vec<AeError> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(ae_error_clone(&list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ae_executor_clone(e: &AeExecutor) -> AeExecutor {
+    return AeExecutor { shared: ae_mw_clone_list(&e.shared), handler: ae_handler_clone(&e.handler), responses: ae_responses_clone(&e.responses), errors: ae_errors_clone(&e.errors) };
+}
+
+fn ae_chain_base(executor: &AeExecutor, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    state.current_tls = req.tls;
+    let out: AeExecOut = ae_run_handler(ae_handler_clone(&executor.handler), req, state);
+    if out.result.kind != 2 { out.state.current_tls = None; };
+    return out;
+}
+
+fn ae_chain_short_ok(mw: AeMiddleware, executor: &AeExecutor, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_ok(ae_response_clone(executor.responses[mw.response_id])), state: state };
+}
+
+fn ae_chain_short_err(mw: AeMiddleware, executor: &AeExecutor, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_err(ae_error_clone(&executor.errors[mw.error_id])), state: state };
+}
+
+fn ae_chain_raise(mw: AeMiddleware, state: AeExecState) -> AeExecOut {
+    return AeExecOut { result: ae_result_raised(mw.raise_message), state: state };
+}
+
+fn ae_chain_mutate(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState, url: Str) -> AeExecOut {
+    let headers: Vec<AePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.headers) { headers.push(req.headers[i]); i = i + 1; }
+    let req2: AeRequest = AeRequest { method: req.method, url: url, headers: headers, tls: req.tls };
+    return ae_run_chain(layers, idx + 1, executor, &req2, state);
+}
+
+fn ae_chain_twice_run(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    return ae_run_chain(layers, idx + 1, executor, req, state);
+}
+
+fn ae_chain_twice_second(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, first: AeExecOut) -> AeExecOut {
+    if first.result.kind == 2 { return first; };
+    return ae_chain_twice_run(layers, idx, executor, req, first.state);
+}
+
+fn ae_chain_twice(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    let first: AeExecOut = ae_run_chain(layers, idx + 1, executor, req, state);
+    return ae_chain_twice_second(layers, idx, executor, req, first);
+}
+
+fn ae_run_chain_b(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState, mw: AeMiddleware) -> AeExecOut {
+    if mw.kind == 3 {
+        return ae_chain_mutate(layers, idx, executor, req, state, mw.mutate_url);
+    };
+    if mw.kind == 4 {
+        return ae_chain_raise(mw, state);
+    };
+    if mw.kind == 5 {
+        let req2: AeRequest = AeRequest { method: req.method, url: req.url, headers: Vec::new(), tls: req.tls };
+        let i: i64 = 0;
+        while i < len(req.headers) { req2.headers.push(req.headers[i]); i = i + 1; }
+        return ae_execute(ae_executor_clone(executor), mw.nested_scoped, ae_mw_pass(ae_s("")), false, req2, state);
+    };
+    return ae_chain_twice(layers, idx, executor, req, state);
+}
+
+fn ae_run_chain_a(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState, mw: AeMiddleware) -> AeExecOut {
+    if mw.kind == 0 {
+        return ae_run_chain(layers, idx + 1, executor, req, state);
+    };
+    if mw.kind == 1 {
+        return ae_chain_short_ok(mw, executor, state);
+    };
+    if mw.kind == 2 {
+        return ae_chain_short_err(mw, executor, state);
+    };
+    return ae_run_chain_b(layers, idx, executor, req, state, mw);
+}
+
+fn ae_run_chain(layers: &Vec<AeMiddleware>, idx: i64, executor: &AeExecutor, req: &AeRequest, state: AeExecState) -> AeExecOut {
+    if idx >= len(layers) {
+        return ae_chain_base(executor, req, state);
+    };
+    let mw: AeMiddleware = ae_mw_clone(&layers[idx]);
+    state.log.push(str_cat(ae_s("m:"), mw.tag));
+    return ae_run_chain_a(layers, idx, executor, req, state, mw);
+}
+
+fn ae_build_layers(executor: AeExecutor, scoped: Vec<AeMiddleware>, per_call: AeMiddleware, has_per_call: bool, in_scoped: bool) -> Vec<AeMiddleware> {
+    let layers: Vec<AeMiddleware> = Vec::new();
+    let i: i64 = 0;
+    while i < len(executor.shared) { layers.push(executor.shared[i]); i = i + 1; }
+    if !in_scoped {
+        i = 0;
+        while i < len(scoped) { layers.push(scoped[i]); i = i + 1; }
+    };
+    if has_per_call { layers.push(per_call); };
+    return layers;
+}
+
+fn ae_execute_status_map(out: AeExecOut, req: AeRequest) -> AeExecOut {
+    let resp: AeResponse = out.result.response;
+    let message: Str = ae_status_error_message(req.method, req.url, resp.status, resp.body);
+    let body: Option<Str> = Some(resp.body);
+    let cause: Option<AeCause> = None;
+    match resp.read_failure {
+        Some(c) => {
+            body = None;
+            cause = Some(c);
+        },
+        None => { },
+    }
+    let e: AeError = ae_http_failure(message, Some(req.url), Some(resp.status), resp.headers, body, cause, out.state.now_ms);
+    out.result = ae_result_err(e);
+    return out;
+}
+
+fn ae_execute_raised(out: AeExecOut) -> AeExecOut {
+    out.result = ae_result_err(ae_make_error(ae_make_reason(ae_s("Provider"), out.result.raised)));
+    return out;
+}
+
+fn ae_execute_finish(out: AeExecOut, req: AeRequest) -> AeExecOut {
+    if out.result.kind == 2 {
+        return ae_execute_raised(out);
+    };
+    if out.result.kind == 0 && out.result.response.status >= 400 {
+        return ae_execute_status_map(out, req);
+    };
+    return out;
+}
+
+fn ae_execute(executor: AeExecutor, scoped: Vec<AeMiddleware>, per_call: AeMiddleware, has_per_call: bool, req: AeRequest, state: AeExecState) -> AeExecOut {
+    let layers: Vec<AeMiddleware> = ae_build_layers(executor, scoped, per_call, has_per_call, state.in_scoped);
+    let was_scoped: bool = state.in_scoped;
+    if len(scoped) > 0 { state.in_scoped = true; };
+    let out: AeExecOut = ae_run_chain(&layers, 0, &executor, &req, state);
+    out.state.in_scoped = was_scoped;
+    return ae_execute_finish(out, req);
+}
+
+struct AeReadBody {
+    ok: bool,
+    chunks: Vec<Str>,
+    body: Str,
+    error: AeError,
+}
+
+fn ae_read_body(req: AeRequest, resp: AeResponse) -> AeReadBody {
+    let out: AeReadBody = AeReadBody { ok: true, chunks: resp.chunks, body: resp.body, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+    match resp.read_failure {
+        Some(c) => {
+            out = AeReadBody { ok: false, chunks: Vec::new(), body: ae_s(""), error: ae_network_read_error(req.url, resp.status, Some(c)) };
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_middleware_error(message: Str) -> AeError {
+    let e: AeError = ae_make_error(ae_make_reason(ae_s("Provider"), message));
+    e.cause = Some(ae_cause(message));
+    return e;
+}
+
+fn ae_annotate_delivery(delivery: Str, e: AeError) -> AeError {
+    e.reason.delivery = Some(delivery);
+    return e;
+}
+
+// ---------- WebSocket ----------
+
+struct AeConnection {
+    state: i64,
+    closes: Vec<i64>,
+    sent: Vec<Str>,
+    send_failure: Option<AeCause>,
+}
+
+fn ae_make_connection(state: i64, send_failure: Option<AeCause>) -> AeConnection {
+    return AeConnection { state: state, closes: Vec::new(), sent: Vec::new(), send_failure: send_failure };
+}
+
+fn ae_ws_error(message: Str, code: Option<Str>, phase: Option<Str>, delivery: Option<Str>, body: Option<Str>, cause: Option<AeCause>) -> AeError {
+    let reason: AeReason = ae_make_reason(ae_s("Network"), message);
+    reason.transport = Some(ae_s("websocket"));
+    reason.code = code;
+    reason.delivery = delivery;
+    reason.body = body;
+    let e: AeError = ae_make_error(reason);
+    e.cause = cause;
+    e.phase = phase;
+    return e;
+}
+
+fn ae_close_event_error(code: i64, reason: Str) -> AeError {
+    return ae_ws_error(str_cat(ae_s("WebSocket closed with code "), ae_int_to_str(code)), Some(ae_int_to_str(code)), Some(ae_s("close")), None, Some(reason), Some(ae_cause(reason)));
+}
+
+fn ae_opening_error(message: Str, c: AeCause) -> AeError {
+    return ae_ws_error(message, None, Some(ae_s("connect")), Some(ae_s("not-sent")), None, Some(c));
+}
+
+fn ae_connect_timeout_error() -> AeError {
+    return ae_ws_error(ae_s("WebSocket connect timeout"), Some(ae_s("connect-timeout")), Some(ae_s("connect")), Some(ae_s("not-sent")), None, None);
+}
+
+struct AeSendResult {
+    ok: bool,
+    error: AeError,
+    conn: AeConnection,
+}
+
+fn ae_send_frame_result(conn: AeConnection, ok: bool, error: AeError) -> AeSendResult {
+    return AeSendResult { ok: ok, error: error, conn: conn };
+}
+
+fn ae_send_frame(conn: AeConnection, frame: Str) -> AeSendResult {
+    if conn.state != 1 {
+        return ae_send_frame_result(conn, false, ae_ws_error(ae_s("WebSocket is not open"), None, Some(ae_s("send")), Some(ae_s("not-sent")), None, None));
+    };
+    let failed: bool = false;
+    let fail_error: AeError = ae_make_error(ae_make_reason(ae_s(""), ae_s("")));
+    match conn.send_failure {
+        Some(c) => {
+            failed = true;
+            fail_error = ae_ws_error(c.message, None, Some(ae_s("send")), None, None, Some(c));
+        },
+        None => { },
+    }
+    if failed {
+        return ae_send_frame_result(conn, false, fail_error);
+    };
+    conn.sent.push(frame);
+    return ae_send_frame_result(conn, true, ae_make_error(ae_make_reason(ae_s(""), ae_s(""))));
+}
+
+struct AeWsFrame {
+    is_binary: bool,
+    text: Str,
+}
+
+struct AeRecvResult {
+    ok: bool,
+    text: Str,
+    error: AeError,
+    conn: AeConnection,
+}
+
+fn ae_recv_result(conn: AeConnection, ok: bool, text: Str, error: AeError) -> AeRecvResult {
+    return AeRecvResult { ok: ok, text: text, error: error, conn: conn };
+}
+
+fn ae_receive_frame(conn: AeConnection, frame: AeWsFrame) -> AeRecvResult {
+    if frame.is_binary {
+        return ae_recv_result(conn, false, ae_s(""), ae_ws_error(ae_s("Binary WebSocket frames are not supported"), Some(ae_s("message")), Some(ae_s("receive")), Some(ae_s("accepted")), None, None));
+    };
+    if frame.text.len as i64 > 16777216 {
+        conn.closes.push(1009);
+        return ae_recv_result(conn, false, ae_s(""), ae_ws_error(ae_s("WebSocket message too large"), Some(ae_s("message-too-large")), Some(ae_s("receive")), None, Some(ae_utf8_prefix(frame.text, 2000)), None));
+    };
+    return ae_recv_result(conn, true, frame.text, ae_make_error(ae_make_reason(ae_s(""), ae_s(""))));
+}
+
+// ---------- channel driver ----------
+
+struct AeObservation {
+    kind: i64,
+    frame: Str,
+    checkpoint: Option<JsonT>,
+    recovery: Str,
+    error: AeError,
+}
+
+fn ae_obs_frame(f: Str) -> AeObservation {
+    return AeObservation { kind: 0, frame: f, checkpoint: None, recovery: ae_s(""), error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+}
+
+struct AeDriver {
+    create_none_msg: Str,
+    create_some_msg: Str,
+    create_mode: Str,
+    rule_frames: Vec<Str>,
+    rule_obs_frames: Vec<Str>,
+    rule_kinds: Vec<i64>,
+    rule_checkpoints: Vec<Option<JsonT>>,
+    rule_recoveries: Vec<Str>,
+    rule_errors: Vec<AeError>,
+}
+
+fn ae_http_clone(h: AeHttp) -> AeHttp {
+    let headers: Vec<AePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(h.headers) { headers.push(h.headers[i]); i = i + 1; }
+    return AeHttp { url: h.url, status: h.status, headers: headers };
+}
+
+fn ae_opt_http_clone(h: Option<AeHttp>) -> Option<AeHttp> {
+    let out: Option<AeHttp> = None;
+    match h {
+        Some(x) => { out = Some(ae_http_clone(x)); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_reason_clone(r: AeReason) -> AeReason {
+    let out: AeReason = ae_make_reason(r.tag, r.message);
+    out.body = r.body;
+    out.http = ae_opt_http_clone(r.http);
+    out.cause = r.cause;
+    out.code = r.code;
+    out.retry_after_ms = r.retry_after_ms;
+    out.problem = r.problem;
+    out.operation = r.operation;
+    out.scope = r.scope;
+    out.timeout_ms = r.timeout_ms;
+    out.transport = r.transport;
+    out.delivery = r.delivery;
+    out.provider = r.provider;
+    out.route = r.route;
+    out.state = r.state;
+    out.job_id = r.job_id;
+    out.parameter = r.parameter;
+    return out;
+}
+
+fn ae_error_clone(&e: &AeError) -> AeError {
+    let out: AeError = ae_make_error(ae_reason_clone(e.reason));
+    out.cause = ae_opt_cause_clone(e.cause);
+    out.rate_limit = e.rate_limit;
+    out.phase = e.phase;
+    return out;
+}
+
+fn ae_cause_clone(c: &AeCause) -> AeCause {
+    let inner: Vec<AeCause> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c.inner) {
+        inner.push(ae_cause_clone(&c.inner[i]));
+        i = i + 1;
+    }
+    return AeCause { message: c.message, code: c.code, inner: inner };
+}
+
+fn ae_opt_cause_clone(c: Option<AeCause>) -> Option<AeCause> {
+    let out: Option<AeCause> = None;
+    match c {
+        Some(x) => { out = Some(ae_cause_clone(&x)); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_driver_new() -> AeDriver {
+    return AeDriver { create_none_msg: ae_s("create-none"), create_some_msg: ae_s("create-some"), create_mode: ae_s("m"), rule_frames: Vec::new(), rule_obs_frames: Vec::new(), rule_kinds: Vec::new(), rule_checkpoints: Vec::new(), rule_recoveries: Vec::new(), rule_errors: Vec::new() };
+}
+
+fn ae_driver_add_rule_a(d: &AeDriver, frame: Str, obs: AeObservation) -> void {
+    d.rule_frames.push(frame);
+    d.rule_obs_frames.push(obs.frame);
+    d.rule_kinds.push(obs.kind);
+    d.rule_recoveries.push(obs.recovery);
+}
+
+fn ae_driver_add_rule_b(d: &AeDriver, obs: AeObservation) -> void {
+    d.rule_checkpoints.push(obs.checkpoint);
+}
+
+fn ae_driver_add_rule_c(d: &AeDriver, obs: AeObservation) -> void {
+    d.rule_errors.push(obs.error);
+}
+
+fn ae_driver_add_rule(d: &AeDriver, frame: Str, obs: AeObservation) -> void {
+    ae_driver_add_rule_a(d, frame, obs);
+    ae_driver_add_rule_b(d, obs);
+    ae_driver_add_rule_c(d, obs);
+}
+
+fn ae_obs_at(d: &AeDriver, i: i64) -> AeObservation {
+    let out: AeObservation = ae_obs_frame(d.rule_obs_frames[i]);
+    out.kind = d.rule_kinds[i];
+    out.checkpoint = ae_opt_json_clone(d.rule_checkpoints[i]);
+    out.recovery = d.rule_recoveries[i];
+    out.error = ae_error_clone(&d.rule_errors[i]);
+    return out;
+}
+
+fn ae_opt_json_clone(cp: Option<JsonT>) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match cp {
+        Some(j) => { out = Some(ae_json_clone(&j)); },
+        None => { },
+    }
+    return out;
+}
+
+fn ae_obs_clone(obs: AeObservation) -> AeObservation {
+    let out: AeObservation = ae_obs_frame(obs.frame);
+    out.kind = obs.kind;
+    out.checkpoint = ae_opt_json_clone(obs.checkpoint);
+    out.recovery = obs.recovery;
+    out.error = ae_error_clone(&obs.error);
+    return out;
+}
+
+fn ae_strs_clone(list: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) { out.push(list[i]); i = i + 1; }
+    return out;
+}
+
+fn ae_i64s_clone(list: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) { out.push(list[i]); i = i + 1; }
+    return out;
+}
+
+fn ae_checkpoints_clone(list: &Vec<Option<JsonT>>) -> Vec<Option<JsonT>> {
+    let out: Vec<Option<JsonT>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) { out.push(ae_opt_json_clone(list[i])); i = i + 1; }
+    return out;
+}
+
+fn ae_driver_clone(d: &AeDriver) -> AeDriver {
+    let out: AeDriver = ae_driver_new();
+    out.create_none_msg = d.create_none_msg;
+    out.create_some_msg = d.create_some_msg;
+    out.create_mode = d.create_mode;
+    out.rule_frames = ae_strs_clone(&d.rule_frames);
+    out.rule_obs_frames = ae_strs_clone(&d.rule_obs_frames);
+    out.rule_kinds = ae_i64s_clone(&d.rule_kinds);
+    out.rule_checkpoints = ae_checkpoints_clone(&d.rule_checkpoints);
+    out.rule_recoveries = ae_strs_clone(&d.rule_recoveries);
+    out.rule_errors = ae_errors_clone(&d.rule_errors);
+    return out;
+}
+
+struct AeCreateOut {
+    message: Str,
+    mode: Str,
+}
+
+fn ae_driver_create(driver: &AeDriver, has_checkpoint: bool) -> AeCreateOut {
+    let msg: Str = driver.create_none_msg;
+    if has_checkpoint { msg = driver.create_some_msg; };
+    return AeCreateOut { message: msg, mode: driver.create_mode };
+}
+
+fn ae_driver_observe(driver: &AeDriver, frame: Str) -> AeObservation {
+    let i: i64 = 0;
+    while i < len(driver.rule_frames) {
+        if str_equal(driver.rule_frames[i], frame) { return ae_obs_at(driver, i); };
+        i = i + 1;
+    }
+    return ae_obs_frame(frame);
+}
+
+struct AeChannelResult {
+    ok: bool,
+    frames: Vec<Str>,
+    checkpoint: Option<JsonT>,
+    error: AeError,
+}
+
+fn ae_chan_ok(frames: Vec<Str>, checkpoint: Option<JsonT>) -> AeChannelResult {
+    return AeChannelResult { ok: true, frames: frames, checkpoint: checkpoint, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+}
+
+fn ae_chan_err(error: AeError) -> AeChannelResult {
+    return AeChannelResult { ok: false, frames: Vec::new(), checkpoint: None, error: error };
+}
+
+fn ae_chan_terminal(acc: Vec<Str>, obs: &AeObservation) -> AeChannelResult {
+    acc.push(obs.frame);
+    return ae_chan_ok(acc, ae_opt_json_clone(obs.checkpoint));
+}
+
+fn ae_chan_provider(http: Option<AeHttp>, frame: Str, obs: &AeObservation) -> AeChannelResult {
+    let e: AeError = ae_error_clone(&obs.error);
+    e.reason.body = Some(frame);
+    match http {
+        Some(h) => { e.reason.http = Some(h); },
+        None => { },
+    }
+    return ae_chan_err(e);
+}
+
+fn ae_chan_dispatch_err(http: Option<AeHttp>, frames: Vec<Str>, i: i64, obs: &AeObservation) -> AeChannelResult {
+    if obs.kind == 2 {
+        return ae_chan_err(ae_error_clone(&obs.error));
+    };
+    return ae_chan_provider(http, frames[i], obs);
+}
+
+fn ae_chan_dispatch(http: Option<AeHttp>, driver: &AeDriver, frames: Vec<Str>, i: i64, acc: Vec<Str>, obs: &AeObservation) -> AeChannelResult {
+    if obs.kind == 1 {
+        return ae_chan_terminal(acc, obs);
+    };
+    if obs.kind == 2 || obs.kind == 3 {
+        return ae_chan_dispatch_err(http, frames, i, obs);
+    };
+    return ae_chan_continue(http, driver, frames, i, acc, obs.frame);
+}
+
+fn ae_chan_continue(http: Option<AeHttp>, driver: &AeDriver, frames: Vec<Str>, i: i64, acc: Vec<Str>, frame: Str) -> AeChannelResult {
+    acc.push(frame);
+    return ae_run_channel_loop(http, driver, frames, i + 1, acc);
+}
+
+fn ae_run_channel_loop(http: Option<AeHttp>, driver: &AeDriver, frames: Vec<Str>, i: i64, acc: Vec<Str>) -> AeChannelResult {
+    if i >= len(frames) {
+        return ae_chan_ok(acc, None);
+    };
+    let obs: AeObservation = ae_driver_observe(driver, frames[i]);
+    return ae_chan_dispatch(http, driver, frames, i, acc, &obs);
+}
+
+fn ae_run_channel(http: Option<AeHttp>, driver: &AeDriver, frames: Vec<Str>) -> AeChannelResult {
+    return ae_run_channel_loop(http, driver, frames, 0, Vec::new());
+}
+
+fn ae_commit_channel(commits: i64, consumption: i64) -> i64 {
+    if consumption == 0 { return commits + 1; };
+    return commits;
+}
+
+// ---------- pool ----------
+
+struct AePoolSocket {
+    session: Str,
+    sent: Vec<Str>,
+    closed: i64,
+    checkpoint: Str,
+    has_checkpoint: bool,
+    opened_at: i64,
+    poisoned: bool,
+    id: i64,
+}
+
+struct AeConnectOutcome {
+    ok: bool,
+    checkpoint: Str,
+    has_checkpoint: bool,
+    error: AeError,
+}
+
+struct AePool {
+    now_ms: i64,
+    all: Vec<AePoolSocket>,
+    live: Vec<i64>,
+    sticky_http: Vec<Str>,
+    events: Vec<Str>,
+    fallback: i64,
+    rotate_after_ms: Option<i64>,
+    connect_outcomes: Vec<AeConnectOutcome>,
+    connect_idx: i64,
+    scope_closed: bool,
+}
+
+fn ae_pool_base() -> AePool {
+    return AePool { now_ms: 0, all: Vec::new(), live: Vec::new(), sticky_http: Vec::new(), events: Vec::new(), fallback: 1, rotate_after_ms: None, connect_outcomes: Vec::new(), connect_idx: 0, scope_closed: false };
+}
+
+fn ae_make_pool(fallback: i64, rotate_after_ms: Option<i64>, outcomes: Vec<AeConnectOutcome>) -> AePool {
+    let pool: AePool = ae_pool_base();
+    pool.fallback = fallback;
+    pool.rotate_after_ms = rotate_after_ms;
+    pool.connect_outcomes = outcomes;
+    return pool;
+}
+
+fn ae_pool_event(pool: &AePool, session: Str, kind: Str) -> void {
+    pool.events.push(str_cat(session, str_cat(ae_s(":"), kind)));
+}
+
+fn ae_advance_clock(pool: &AePool, ms: i64) -> void {
+    pool.now_ms = pool.now_ms + ms;
+}
+
+fn ae_close_socket(pool: &AePool, id: i64) -> void {
+    if pool.all[id].closed == 0 { pool.all[id].closed = 1; };
+    let nlive: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.live) {
+        if pool.live[i] != id { nlive.push(pool.live[i]); };
+        i = i + 1;
+    }
+    pool.live = nlive;
+}
+
+fn ae_pool_close(pool: &AePool, session: Str) -> void {
+    let targets: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.live) {
+        if str_equal(pool.all[pool.live[i]].session, session) { targets.push(pool.live[i]); };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(targets) {
+        ae_close_socket(pool, targets[i]);
+        i = i + 1;
+    }
+}
+
+fn ae_pool_close_all(pool: &AePool) -> void {
+    let targets: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.live) { targets.push(pool.live[i]); i = i + 1; }
+    i = 0;
+    while i < len(targets) {
+        ae_close_socket(pool, targets[i]);
+        i = i + 1;
+    }
+    pool.live = Vec::new();
+}
+
+fn ae_pool_close_scope(pool: &AePool) -> void {
+    ae_pool_close_all(pool);
+    pool.scope_closed = true;
+}
+
+fn ae_pool_prepend_sticky(pool: &AePool, session: Str) -> void {
+    let nsticky: Vec<Str> = Vec::new();
+    nsticky.push(session);
+    let i: i64 = 0;
+    while i < len(pool.sticky_http) { nsticky.push(pool.sticky_http[i]); i = i + 1; }
+    pool.sticky_http = nsticky;
+}
+
+fn ae_pool_server_close(pool: &AePool, session: Str, code: i64) -> void {
+    ae_pool_close(pool, session);
+    if code == 1009 && pool.fallback == 0 {
+        ae_pool_prepend_sticky(pool, session);
+    };
+}
+
+fn ae_pool_interrupt(pool: &AePool, session: Str) -> void {
+    let targets: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.live) { targets.push(pool.live[i]); i = i + 1; }
+    i = 0;
+    while i < len(targets) {
+        if str_equal(pool.all[targets[i]].session, session) {
+            pool.all[targets[i]].poisoned = true;
+            ae_close_socket(pool, targets[i]);
+        };
+        i = i + 1;
+    }
+}
+
+struct AeExchange {
+    id: Str,
+    rotate_after_ms: Option<i64>,
+    driver: AeDriver,
+    frames: Vec<AeWsFrame>,
+    idle_has: bool,
+    idle_value: Option<i64>,
+    request_chunk_timeout_ms: Option<i64>,
+    stall_ms: i64,
+}
+
+struct AePoolRunOut {
+    ok: bool,
+    frames: Vec<Str>,
+    error: AeError,
+    pool: AePool,
+}
+
+fn ae_pool_out_ok(pool: AePool, frames: Vec<Str>) -> AePoolRunOut {
+    return AePoolRunOut { ok: true, frames: frames, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))), pool: pool };
+}
+
+fn ae_pool_out_err(pool: AePool, error: AeError) -> AePoolRunOut {
+    let out: AePoolRunOut = ae_pool_out_ok(pool, Vec::new());
+    out.ok = false;
+    out.error = error;
+    return out;
+}
+
+fn ae_pool_fallback_frames(ex: &AeExchange) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_cat(ae_s("fallback:"), ex.id));
+    return v;
+}
+
+fn ae_pool_is_sticky(pool: &AePool, session: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(pool.sticky_http) {
+        if str_equal(pool.sticky_http[i], session) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ae_pool_find_existing(pool: &AePool, session: Str) -> i64 {
+    let existing: i64 = -1;
+    let i: i64 = 0;
+    while i < len(pool.live) {
+        let sid: i64 = pool.live[i];
+        if existing < 0 && str_equal(pool.all[sid].session, session) && !pool.all[sid].poisoned { existing = sid; };
+        i = i + 1;
+    }
+    return existing;
+}
+
+fn ae_pool_rotate_after(pool: &AePool, ex: &AeExchange) -> Option<i64> {
+    let rotate_after: Option<i64> = pool.rotate_after_ms;
+    match rotate_after {
+        Some(v) => { },
+        None => { rotate_after = ex.rotate_after_ms; },
+    }
+    return rotate_after;
+}
+
+fn ae_pool_maybe_rotate(pool: &AePool, session: Str, existing: i64, rotate_after: Option<i64>) -> i64 {
+    if existing >= 0 {
+        match rotate_after {
+            Some(limit) => {
+                if pool.now_ms - pool.all[existing].opened_at >= limit {
+                    ae_pool_event(pool, session, ae_s("rotation"));
+                    ae_close_socket(pool, existing);
+                    return -1;
+                };
+            },
+            None => { },
+        }
+    };
+    return existing;
+}
+
+struct AeAcquire {
+    socket_id: i64,
+    failed: bool,
+    error: AeError,
+}
+
+fn ae_pool_connect(pool: &AePool, session: Str) -> AeAcquire {
+    let idx: i64 = pool.connect_idx;
+    if idx >= len(pool.connect_outcomes) { idx = len(pool.connect_outcomes) - 1; };
+    pool.connect_idx = pool.connect_idx + 1;
+    let outcome: AeConnectOutcome = pool.connect_outcomes[idx];
+    if !outcome.ok {
+        return AeAcquire { socket_id: -1, failed: true, error: outcome.error };
+    };
+    let id: i64 = len(pool.all);
+    pool.all.push(AePoolSocket { session: session, sent: Vec::new(), closed: 0, checkpoint: outcome.checkpoint, has_checkpoint: outcome.has_checkpoint, opened_at: pool.now_ms, poisoned: false, id: id });
+    pool.live.push(id);
+    ae_pool_event(pool, session, ae_s("connect"));
+    return AeAcquire { socket_id: id, failed: false, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+}
+
+fn ae_pool_acquire(pool: &AePool, session: Str, existing: i64) -> AeAcquire {
+    if existing >= 0 {
+        ae_pool_event(pool, session, ae_s("reuse"));
+        return AeAcquire { socket_id: existing, failed: false, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+    };
+    return ae_pool_connect(pool, session);
+}
+
+fn ae_pool_connect_fail_fb(pool: AePool, session: Str, ex: &AeExchange) -> AePoolRunOut {
+    if pool.fallback == 0 {
+        ae_pool_prepend_sticky(&pool, session);
+    };
+    return ae_pool_out_ok(pool, ae_pool_fallback_frames(ex));
+}
+
+fn ae_pool_connect_fail(pool: AePool, session: Str, ex: &AeExchange, error: &AeError) -> AePoolRunOut {
+    if pool.fallback == 2 {
+        return ae_pool_out_err(pool, ae_error_clone(error));
+    };
+    return ae_pool_connect_fail_fb(pool, session, ex);
+}
+
+fn ae_pool_send_create(pool: &AePool, session: Str, socket_id: i64, ex: &AeExchange) -> void {
+    let created: AeCreateOut = ae_driver_create(&ex.driver, pool.all[socket_id].has_checkpoint);
+    pool.all[socket_id].sent.push(created.message);
+    ae_pool_event(pool, session, ae_s("send"));
+}
+
+struct AeFrameCheck {
+    has_err: bool,
+    error: AeError,
+}
+
+fn ae_pool_idle_timed_out(ex: &AeExchange) -> bool {
+    let idle: Option<i64> = ex.request_chunk_timeout_ms;
+    if ex.idle_has { idle = ex.idle_value; };
+    let timed_out: bool = false;
+    match idle {
+        Some(limit) => { if ex.stall_ms >= limit { timed_out = true; }; },
+        None => { },
+    }
+    return timed_out;
+}
+
+fn ae_pool_check_frames(pool: &AePool, socket_id: i64, ex: &AeExchange) -> AeFrameCheck {
+    if ae_pool_idle_timed_out(ex) {
+        let delivery: Str = ae_s("accepted");
+        if len(ex.frames) == 0 { delivery = ae_s("ambiguous"); };
+        pool.all[socket_id].poisoned = true;
+        ae_close_socket(pool, socket_id);
+        return AeFrameCheck { has_err: true, error: ae_ws_error(ae_s("WebSocket idle timeout"), Some(ae_s("idle-timeout")), Some(ae_s("receive")), Some(delivery), None, None) };
+    };
+    let conn: AeConnection = ae_make_connection(1, None);
+    let i: i64 = 0;
+    while i < len(ex.frames) {
+        let rr: AeRecvResult = ae_receive_frame(conn, ex.frames[i]);
+        conn = rr.conn;
+        if !rr.ok {
+            pool.all[socket_id].poisoned = true;
+            ae_close_socket(pool, socket_id);
+            return AeFrameCheck { has_err: true, error: rr.error };
+        };
+        i = i + 1;
+    }
+    return AeFrameCheck { has_err: false, error: ae_make_error(ae_make_reason(ae_s(""), ae_s(""))) };
+}
+
+fn ae_pool_store_checkpoint(pool: &AePool, socket_id: i64, checkpoint: Option<JsonT>) -> void {
+    pool.all[socket_id].has_checkpoint = false;
+    pool.all[socket_id].checkpoint = ae_s("");
+    match checkpoint {
+        Some(j) => {
+            pool.all[socket_id].checkpoint = jsonm_to_string(&j);
+            pool.all[socket_id].has_checkpoint = true;
+        },
+        None => { },
+    }
+}
+
+fn ae_pool_finish(pool: AePool, session: Str, socket_id: i64, ex: &AeExchange) -> AePoolRunOut {
+    let texts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ex.frames) {
+        if !ex.frames[i].is_binary { texts.push(ex.frames[i].text); };
+        i = i + 1;
+    }
+    let chan: AeChannelResult = ae_run_channel(None, &ex.driver, texts);
+    if chan.ok {
+        ae_pool_store_checkpoint(&pool, socket_id, chan.checkpoint);
+        ae_pool_event(&pool, session, ae_s("terminal"));
+        return ae_pool_out_ok(pool, chan.frames);
+    };
+    ae_pool_store_checkpoint(&pool, socket_id, None);
+    pool.all[socket_id].poisoned = true;
+    ae_close_socket(&pool, socket_id);
+    return ae_pool_out_err(pool, chan.error);
+}
+
+fn ae_pool_run_after_acquire(pool: AePool, session: Str, ex: &AeExchange, socket_id: i64) -> AePoolRunOut {
+    ae_pool_send_create(&pool, session, socket_id, ex);
+    let check: AeFrameCheck = ae_pool_check_frames(&pool, socket_id, ex);
+    if check.has_err {
+        return ae_pool_out_err(pool, check.error);
+    };
+    return ae_pool_finish(pool, session, socket_id, ex);
+}
+
+fn ae_pool_run(pool: AePool, session: Str, ex: AeExchange) -> AePoolRunOut {
+    return ae_pool_run_ref(pool, session, &ex);
+}
+
+fn ae_pool_run_ref2(pool: AePool, session: Str, ex: &AeExchange, existing: i64) -> AePoolRunOut {
+    let acq: AeAcquire = ae_pool_acquire(&pool, session, existing);
+    if acq.failed {
+        return ae_pool_connect_fail(pool, session, ex, &acq.error);
+    };
+    return ae_pool_run_after_acquire(pool, session, ex, acq.socket_id);
+}
+
+fn ae_pool_run_ref(pool: AePool, session: Str, ex: &AeExchange) -> AePoolRunOut {
+    if ae_pool_is_sticky(&pool, session) && pool.fallback == 0 {
+        return ae_pool_out_ok(pool, ae_pool_fallback_frames(ex));
+    };
+    let existing: i64 = ae_pool_maybe_rotate(&pool, session, ae_pool_find_existing(&pool, session), ae_pool_rotate_after(&pool, ex));
+    return ae_pool_run_ref2(pool, session, ex, existing);
+}
+
+struct AeSerialOut {
+    oks: Vec<bool>,
+    frames_list: Vec<Vec<Str>>,
+    errors: Vec<AeError>,
+    pool: AePool,
+}
+
+fn ae_serial_push(out: &AeSerialOut, r: AePoolRunOut) -> void {
+    out.oks.push(r.ok);
+    out.frames_list.push(r.frames);
+    out.errors.push(r.error);
+}
+
+fn ae_serial_new() -> AeSerialOut {
+    return AeSerialOut { oks: Vec::new(), frames_list: Vec::new(), errors: Vec::new(), pool: ae_pool_base() };
+}
+
+fn ae_serial_step(out: &AeSerialOut, pool: AePool, session: Str, ex: &AeExchange) -> AePool {
+    let r: AePoolRunOut = ae_pool_run_ref(pool, session, ex);
+    ae_serial_push(out, r);
+    return r.pool;
+}
+
+fn ae_serial2_b(out: &AeSerialOut, pool: AePool, session: Str, ex2: &AeExchange) -> AePool {
+    return ae_serial_step(out, pool, session, ex2);
+}
+
+fn ae_pool_run_serial2(pool: AePool, session: Str, ex1: &AeExchange, ex2: &AeExchange) -> AeSerialOut {
+    let out: AeSerialOut = ae_serial_new();
+    let p1: AePool = ae_serial_step(&out, pool, session, ex1);
+    out.pool = ae_serial2_b(&out, p1, session, ex2);
+    return out;
+}
+
+fn ae_continuation_frame(previous_response_id: Str, new_input: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ae_s("type"), value: JsonT::JString(ae_s("response.create")) });
+    fields.push(JsonTField { key: ae_s("previous_response_id"), value: JsonT::JString(previous_response_id) });
+    fields.push(JsonTField { key: ae_s("input"), value: new_input });
+    return JsonT::JObject(fields);
+}
+
+fn ae_full_frame(input: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ae_s("type"), value: JsonT::JString(ae_s("response.create")) });
+    fields.push(JsonTField { key: ae_s("input"), value: input });
+    return JsonT::JObject(fields);
+}

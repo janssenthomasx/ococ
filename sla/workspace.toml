@@ -139,4 +139,5 @@ members = [
     "artifact_provider",
     "tool_media",
     "http_engine",
+    "ai_executor",
 ]
