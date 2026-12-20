@@ -1,0 +1,1871 @@
+// Differential harness for provider_compact: mirrors
+// oracle_provider_compact.ml case for case.
+@import "../src/provider_compact.sla";
+
+fn h_s(s: string) -> Str { return pc_s(s); }
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < pc_len(s) {
+        let c: i64 = pc_byte(s, i);
+        if c == 92 { out = pc_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = pc_cat(out, h_s("\\n")); }
+        else if c == 13 { out = pc_cat(out, h_s("\\r")); }
+        else if c == 9 { out = pc_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = pc_cat(out, h_s("\\x"));
+            out = pc_cat(out, pc_sub(hex, c / 16, 1));
+            out = pc_cat(out, pc_sub(hex, c % 16, 1));
+        } else {
+            out = pc_cat(out, pc_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn h_line(label: Str, value: Str) {
+    str_println(pc_cat(pc_cat(label, h_s("=")), h_esc(value)));
+}
+fn h_raw(label: Str, value: Str) {
+    str_println(pc_cat(pc_cat(label, h_s("=")), value));
+}
+fn h_bool(b: bool) -> Str { if b { return h_s("1"); }; return h_s("0"); }
+fn h_opt_s(o: PcStrOpt) -> Str {
+    if o.has { return h_esc(o.value); };
+    return h_s("-");
+}
+fn h_opt_i(o: PcIntOpt) -> Str {
+    if o.has { return pc_int_str(o.value); };
+    return h_s("-");
+}
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nib: u64 = (v >> (shift as u64)) & 15;
+        out = pc_cat(out, pc_sub(hex, nib as i64, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+fn h_opt_f(o: PcFloatOpt) -> Str {
+    if !o.has { return h_s("-"); };
+    let exp_field: u64 = (o.bits >> 52) & 2047;
+    let mantissa: u64 = o.bits & 4503599627370495;
+    if exp_field == 2047 && mantissa != 0 { return h_s("nan"); };
+    return h_hex64(o.bits);
+}
+fn h_pairs(ps: &Vec<PcPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ps) {
+        parts.push(pc_cat(pc_cat(h_esc(ps[i].key), h_s(":")),
+            h_esc(ps[i].value)));
+        i = i + 1;
+    }
+    return pc_join(&parts, h_s(","));
+}
+fn h_http(has: bool, http: PcHttp) -> Str {
+    if !has { return h_s("-"); };
+    return pc_cat(pc_cat(pc_cat(pc_cat(h_esc(http.url), h_s("|")),
+        pc_int_str(http.status)), h_s("|")), h_pairs(&http.headers));
+}
+fn h_error(e: PcError) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_esc(e.message));
+    parts.push(h_esc(e.problem));
+    parts.push(h_opt_i(e.status));
+    parts.push(h_opt_s(e.code));
+    parts.push(h_opt_i(e.retry_after_ms));
+    parts.push(h_opt_s(e.body));
+    parts.push(h_http(e.has_http, e.http));
+    parts.push(h_opt_s(e.cause));
+    return pc_join(&parts, h_s("|"));
+}
+fn h_auth(a: PcAuth) -> Str {
+    if a.kind == 0 { return h_s("none"); };
+    if a.kind == 1 { return pc_cat(h_s("bearer:"), h_esc(a.a)); };
+    if a.kind == 2 {
+        return pc_cat(pc_cat(pc_cat(h_s("header:"), h_esc(a.a)), h_s(":")),
+            h_esc(a.b));
+    };
+    return pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(h_s("api_key:"),
+        h_esc(a.a)), h_s(":")), h_esc(a.b)), h_s(":")), h_esc(a.c));
+}
+fn h_timeouts(t: PcTimeouts) -> Str {
+    return pc_cat(pc_cat(pc_cat(pc_cat(h_opt_i(t.total), h_s(",")),
+        h_opt_i(t.headers)), h_s(",")), h_opt_i(t.chunk));
+}
+fn h_encoding(has: bool, encoding: i64) -> Str {
+    if !has { return h_s("-"); };
+    if encoding == 0 { return h_s("zstd"); };
+    if encoding == 1 { return h_s("gzip"); };
+    return h_s("none");
+}
+fn h_request(r: PcTransportRequest) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_esc(r.url));
+    parts.push(h_esc(r.body));
+    parts.push(h_pairs(&r.headers));
+    parts.push(h_auth(r.auth));
+    parts.push(h_timeouts(r.timeouts));
+    parts.push(h_esc(r.curl_path));
+    parts.push(h_esc(r.method));
+    parts.push(h_esc(r.content_type));
+    parts.push(h_encoding(r.has_encoding, r.encoding));
+    return pc_join(&parts, h_s("|"));
+}
+fn h_usage(has: bool, u: PcUsage) -> Str {
+    if !has { return h_s("-"); };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_opt_f(u.context));
+    parts.push(h_opt_f(u.input));
+    parts.push(h_opt_f(u.output));
+    parts.push(h_opt_f(u.non_cached));
+    parts.push(h_opt_f(u.cache_read));
+    parts.push(h_opt_f(u.cache_write));
+    parts.push(h_opt_f(u.reasoning));
+    parts.push(h_opt_f(u.total));
+    parts.push(h_opt_f(u.cost));
+    parts.push(h_opt_s(u.cost_source));
+    return pc_join(&parts, h_s(","));
+}
+fn h_part(p: PcPart) -> Str {
+    let repr: Str = h_s("");
+    if p.repr_kind == 0 {
+        repr = pc_cat(h_s("enc:"), h_esc(p.repr_text.value));
+    } else {
+        repr = pc_cat(h_s("sum:"), h_opt_s(p.repr_text));
+    };
+    return pc_cat(pc_cat(pc_cat(pc_cat(h_esc(p.provider), h_s("|")),
+        h_opt_s(p.id)), h_s("|")), repr);
+}
+fn h_asset(a: PcAsset) -> Str {
+    let src: Str = h_s("");
+    if (a.source_kind & 7) == 0 {
+        src = pc_cat(pc_cat(pc_cat(h_s("bytes:"), h_esc(a.data)),
+            h_s(":")), h_esc(a.src_media_type.value));
+    } else if (a.source_kind & 7) == 1 {
+        src = pc_cat(pc_cat(pc_cat(h_s("base64:"), h_esc(a.data)),
+            h_s(":")), h_esc(a.src_media_type.value));
+    } else if (a.source_kind & 7) == 2 {
+        src = pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(h_s("url:"),
+            h_esc(a.data)), h_s(":")), h_opt_s(a.src_media_type)),
+            h_s(":")), h_opt_f(PcFloatOpt { has: (a.source_kind & 8) != 0, bits: a.expires_bits }));
+    } else {
+        src = pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(h_s("ref:"),
+            h_esc(a.data)), h_s(":")), h_esc(a.extra)), h_s(":")),
+            h_opt_s(a.src_media_type));
+    };
+    return pc_cat(pc_cat(src, h_s("@")), h_esc(pc_asset_media_type(a)));
+}
+fn h_content_part(p: PcContentPart) -> Str {
+    if p.kind == 0 { return pc_cat(h_s("text:"), h_esc(p.text)); };
+    let native: Str = h_s("-");
+    if (p.kind & 4) != 0 { native = h_esc(pc_json_to_string(&p.native)); };
+    return pc_cat(pc_cat(pc_cat(pc_cat(h_s("media:"), h_asset(p.asset)),
+        h_s(":")), h_opt_s(pc_part_filename(p))), pc_cat(h_s(":"), native));
+}
+fn h_replacement(m: PcReplacement) -> Str {
+    if m.kind == 0 {
+        return pc_cat(h_s("compaction:"), h_part(m.part));
+    };
+    if m.kind == 1 {
+        return pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(h_s("reasoning:"),
+            h_esc(m.part.provider)), h_s(":")), h_opt_s(m.part.id)), h_s(":")),
+            h_opt_s(m.part.repr_text));
+    };
+    if m.kind == 2 {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(m.parts) {
+            parts.push(h_content_part(m.parts[i]));
+            i = i + 1;
+        }
+        return pc_cat(pc_cat(h_s("user:["),
+            pc_join(&parts, h_s(";"))), h_s("]"));
+    };
+    return pc_cat(h_s("assistant:"), h_esc(m.part.provider));
+}
+fn h_endpoint_resp(r: PcEndpointResponse) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.replacement) {
+        parts.push(h_replacement(r.replacement[i]));
+        i = i + 1;
+    }
+    let out: Str = pc_cat(h_s("["), pc_join(&parts, h_s(";")));
+    out = pc_cat(out, h_s("] usage="));
+    return pc_cat(out, h_usage(r.has_usage, r.usage));
+}
+fn h_trigger_resp(r: PcTriggerResponse) -> Str {
+    let out: Str = pc_cat(h_part(r.checkpoint), h_s(" id="));
+    out = pc_cat(out, h_esc(r.response_id));
+    out = pc_cat(out, h_s(" usage="));
+    return pc_cat(out, h_usage(r.has_usage, r.usage));
+}
+fn h_json(j: Json) -> Str { return h_esc(pc_json_to_string(&j)); }
+fn h_capture(calls: i64, has_request: bool, request: PcTransportRequest)
+    -> Str {
+    let req: Str = h_s("-");
+    if has_request { req = h_request(request); };
+    return pc_cat(pc_cat(pc_cat(h_s("calls="), pc_int_str(calls)),
+        h_s(" req=")), req);
+}
+
+// constructors
+fn h_str(s: string) -> Json { return Json::Text(h_s(s)); }
+fn h_field(key: string, value: Json) -> JsonField {
+    return JsonField { key: h_s(key), value: value };
+}
+fn h_obj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+fn h_req(body: Json) -> PcResponsesRequest {
+    return PcResponsesRequest { body: body };
+}
+fn h_endpoint_body(overlay: PcJsonOpt, body: Json) -> Json {
+    let request: PcResponsesRequest = h_req(body);
+    return pc_endpoint_body(overlay, &request);
+}
+fn h_trigger_body(overlay: PcJsonOpt, body: Json) -> PcBodyResult {
+    let request: PcResponsesRequest = h_req(body);
+    return pc_trigger_body(overlay, &request);
+}
+fn h_pair(k: string, v: string) -> PcPair {
+    return PcPair { key: h_s(k), value: h_s(v) };
+}
+fn h_full_transport_error() -> PcTransportError {
+    let headers: Vec<PcPair> = Vec::new();
+    headers.push(h_pair("retry-after", "2"));
+    let http_headers: Vec<PcPair> = Vec::new();
+    http_headers.push(h_pair("x-req", "r1"));
+    return PcTransportError {
+        message: h_s("boom\tmsg"), problem: h_s("rate-limit"),
+        status: pc_some_int(429), code: pc_some_str(h_s("slow_down")),
+        retry_after_ms: pc_some_int(1500), retryable: true,
+        scope: pc_some_str(h_s("headers")),
+        timeout_ms: pc_some_int(300000), headers: headers,
+        body: pc_some_str(h_s("{\"e\":1}")), has_http: true,
+        http: PcHttp {
+            url: h_s("https://api.example/v1/responses"), status: 429,
+            headers: http_headers,
+        },
+        cause: pc_some_str(h_s("curl exit 28")),
+        delivery: pc_some_str(h_s("ambiguous")),
+        operation: pc_some_str(h_s("read")),
+    };
+}
+fn h_collect_ok(status: i64, headers: Vec<PcPair>, text: Str)
+    -> PcCollectScript {
+    return PcCollectScript {
+        present: true, is_error: false, status: status,
+        resp_headers: headers, text: text,
+        error: pc_empty_transport_error(),
+    };
+}
+fn h_collect_err(e: PcTransportError) -> PcCollectScript {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcCollectScript {
+        present: true, is_error: true, status: 0,
+        resp_headers: headers, text: h_s(""), error: e,
+    };
+}
+fn h_payloads_ok(payloads: Vec<Str>) -> PcPayloadsScript {
+    return PcPayloadsScript {
+        present: true, is_error: false, payloads: payloads,
+        error: pc_empty_transport_error(),
+    };
+}
+fn h_payloads_err(e: PcTransportError) -> PcPayloadsScript {
+    let payloads: Vec<Str> = Vec::new();
+    return PcPayloadsScript {
+        present: true, is_error: true, payloads: payloads, error: e,
+    };
+}
+struct HApiCase { name: Str, api: PcApi }
+fn h_apis() -> Vec<HApiCase> {
+    let out: Vec<HApiCase> = Vec::new();
+    out.push(HApiCase { name: h_s("openai"), api: PcApi {
+        kind: 0, provider: h_s(""), route: h_s("") } });
+    out.push(HApiCase { name: h_s("xai"), api: PcApi {
+        kind: 1, provider: h_s(""), route: h_s("") } });
+    out.push(HApiCase { name: h_s("azure"), api: PcApi {
+        kind: 2, provider: h_s(""), route: h_s("") } });
+    out.push(HApiCase { name: h_s("unsup"), api: PcApi {
+        kind: 3, provider: h_s("acme"), route: h_s("chat") } });
+    out.push(HApiCase { name: h_s("unsup2"), api: PcApi {
+        kind: 3, provider: h_s(""), route: h_s("") } });
+    return out;
+}
+struct HMechCase { name: Str, mechanism: PcStrOpt }
+fn h_mechanisms() -> Vec<HMechCase> {
+    let out: Vec<HMechCase> = Vec::new();
+    out.push(HMechCase { name: h_s("none"), mechanism: pc_no_str() });
+    out.push(HMechCase { name: h_s("endpoint"),
+        mechanism: pc_some_str(h_s("endpoint")) });
+    out.push(HMechCase { name: h_s("trigger"),
+        mechanism: pc_some_str(h_s("trigger")) });
+    out.push(HMechCase { name: h_s("bogus"),
+        mechanism: pc_some_str(h_s("bogus")) });
+    out.push(HMechCase { name: h_s("empty"),
+        mechanism: pc_some_str(h_s("")) });
+    out.push(HMechCase { name: h_s("case"),
+        mechanism: pc_some_str(h_s("Trigger")) });
+    return out;
+}
+
+struct HAuthCase { name: Str, auth: PcAuth }
+struct HEncCase { name: Str, has: bool, encoding: i64 }
+struct HFloatCase { name: Str, bits: u64 }
+struct HShapeCase { name: Str, body: Json }
+struct HReplayCase { value: Str, fallback: Str }
+struct HShapeCase2 { name: Str, body: Json }
+struct HPartJsonCase { name: Str, part: PcPart }
+
+fn h_push_field(fields: Vec<JsonField>, field: JsonField)
+    -> Vec<JsonField> {
+    fields.push(field);
+    return fields;
+}
+fn h_full_body_a() -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = h_push_field(fields, h_field("model", h_str("m")));
+    fields = h_push_field(fields, h_field("stream", Json::Bool(true)));
+    let input: Vec<Json> = Vec::new();
+    let role_fields: Vec<JsonField> = Vec::new();
+    role_fields.push(h_field("role", h_str("user")));
+    input.push(Json::Obj(role_fields));
+    fields = h_push_field(fields, h_field("input", Json::Arr(input)));
+    fields = h_push_field(fields,
+        h_field("temperature", Json::Float(f64_to_bits(0.7))));
+    return fields;
+}
+fn h_full_body() -> Json {
+    let fields: Vec<JsonField> = h_full_body_a();
+    fields = h_push_field(fields,
+        h_field("instructions", h_str("be terse")));
+    fields = h_push_field(fields, h_field("store", Json::Bool(false)));
+    let tools: Vec<Json> = Vec::new();
+    fields = h_push_field(fields, h_field("tools", Json::Arr(tools)));
+    fields = h_push_field(fields, h_field("model", h_str("m-dup")));
+    let reasoning: Vec<JsonField> = Vec::new();
+    reasoning.push(h_field("effort", h_str("low")));
+    fields = h_push_field(fields,
+        h_field("reasoning", Json::Obj(reasoning)));
+    return Json::Obj(fields);
+}
+
+fn h_window_text() -> Str {
+    return h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"dev\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"q\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\"}]},{\"type\":\"reasoning\",\"id\":\"r1\",\"summary\":[{\"text\":\"th\"}],\"encrypted_content\":\"RE\"},{\"type\":\"compaction\",\"id\":\"c1\",\"encrypted_content\":\"ENC\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans\"}]}],\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":10},\"output_tokens_details\":{\"reasoning_tokens\":5}}}");
+}
+fn h_trigger_req_body() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = h_push_field(fields, h_field("model", h_str("m")));
+    let input: Vec<Json> = Vec::new();
+    let role_fields: Vec<JsonField> = Vec::new();
+    role_fields.push(h_field("role", h_str("user")));
+    input.push(Json::Obj(role_fields));
+    fields = h_push_field(fields, h_field("input", Json::Arr(input)));
+    fields = h_push_field(fields, h_field("stream", Json::Bool(true)));
+    fields = h_push_field(fields, h_field("store", Json::Bool(false)));
+    return Json::Obj(fields);
+}
+
+fn h_section_caps() {
+    let apis: Vec<HApiCase> = h_apis();
+    let mechs: Vec<HMechCase> = h_mechanisms();
+    let i: i64 = 0;
+    while i < len(apis) {
+        let caps: PcCaps = pc_capabilities(apis[i].api);
+        h_raw(pc_cat(h_s("caps_"), apis[i].name),
+            pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(
+                h_bool(caps.endpoint), h_s(",")), h_bool(caps.trigger)),
+                h_s(",")), h_esc(pc_provider_of(apis[i].api))), h_s(",")),
+                h_esc(pc_route_of(apis[i].api))));
+        let k: i64 = 0;
+        while k < len(mechs) {
+            h_raw(pc_cat(pc_cat(pc_cat(h_s("can_"), apis[i].name),
+                h_s("_")), mechs[k].name),
+                h_bool(pc_can_compact(mechs[k].mechanism, apis[i].api)));
+            h_raw(pc_cat(pc_cat(pc_cat(h_s("unsup_"), apis[i].name),
+                h_s("_")), mechs[k].name),
+                h_error(pc_unsupported_error(apis[i].api,
+                    mechs[k].mechanism)));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    h_raw(h_s("invalid_request"),
+        h_error(pc_invalid_request(h_s("bad\ninput"))));
+    h_raw(h_s("invalid_output_none"),
+        h_error(pc_invalid_output(pc_no_int(), h_s("oops"))));
+    h_raw(h_s("invalid_output_status"),
+        h_error(pc_invalid_output(pc_some_int(502), h_s("oops"))));
+    h_raw(h_s("transport_error"),
+        h_error(pc_transport_error(h_full_transport_error())));
+}
+
+fn h_transport_body_a() -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = h_push_field(fields, h_field("model", h_str("m-1")));
+    fields = h_push_field(fields,
+        h_field("temp", Json::Float(f64_to_bits(0.5))));
+    fields = h_push_field(fields,
+        h_field("whole", Json::Float(f64_to_bits(2.0))));
+    fields = h_push_field(fields,
+        h_field("big", Json::Float(f64_to_bits(1e30))));
+    fields = h_push_field(fields,
+        h_field("small", Json::Float(f64_to_bits(1e-7))));
+    fields = h_push_field(fields, h_field("negzero",
+        Json::Float(9223372036854775808)));
+    fields = h_push_field(fields, h_field("int", Json::Int(0 - 42)));
+    return fields;
+}
+fn h_transport_body() -> Json {
+    let fields: Vec<JsonField> = h_transport_body_a();
+    fields = h_push_field(fields, h_field("t", Json::Bool(true)));
+    fields = h_push_field(fields, h_field("f", Json::Bool(false)));
+    fields = h_push_field(fields, h_field("n", Json::Null));
+    let s_val: Str = pc_cat(h_s("a\"b\\c\nd\te"), pc_byte_str(1));
+    s_val = pc_cat(s_val, h_s("f"));
+    s_val = pc_cat(s_val, pc_byte_str(195));
+    s_val = pc_cat(s_val, pc_byte_str(169));
+    fields = h_push_field(fields,
+        JsonField { key: h_s("s"), value: Json::Text(s_val) });
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Int(1));
+    arr.push(h_str("x"));
+    fields = h_push_field(fields, h_field("arr", Json::Arr(arr)));
+    return Json::Obj(fields);
+}
+fn h_auth_cases() -> Vec<HAuthCase> {
+    let auths: Vec<HAuthCase> = Vec::new();
+    auths.push(HAuthCase { name: h_s("none"), auth: PcAuth {
+        kind: 0, a: h_s(""), b: h_s(""), c: h_s("") } });
+    auths.push(HAuthCase { name: h_s("bearer"), auth: PcAuth {
+        kind: 1, a: h_s("sk-secret"), b: h_s(""), c: h_s("") } });
+    auths.push(HAuthCase { name: h_s("header"), auth: PcAuth {
+        kind: 2, a: h_s("x-api-key"), b: h_s("k2"), c: h_s("") } });
+    auths.push(HAuthCase { name: h_s("apikey"), auth: PcAuth {
+        kind: 3, a: h_s("authorization"), b: h_s("Bearer "),
+        c: h_s("k3") } });
+    auths.push(HAuthCase { name: h_s("apikey2"), auth: PcAuth {
+        kind: 3, a: h_s("x-key"), b: h_s(""), c: h_s("") } });
+    return auths;
+}
+fn h_section_transport_auths() {
+    let body_json: Json = h_transport_body();
+    let auths: Vec<HAuthCase> = h_auth_cases();
+    let i: i64 = 0;
+    while i < len(auths) {
+        let config: PcConfig = pc_default_config(
+            h_s("https://api.example/v1"));
+        config.headers.push(h_pair("x-a", "1"));
+        config.headers.push(h_pair("x-b", "2"));
+        config.auth = auths[i].auth;
+        config.timeouts = PcTimeouts {
+            total: pc_some_int(5000), headers: pc_no_int(),
+            chunk: pc_some_int(0),
+        };
+        config.curl_path = h_s("/usr/bin/curl");
+        config.has_encoding = true;
+        config.encoding = 1;
+        h_raw(pc_cat(h_s("transport_"), auths[i].name),
+            h_request(pc_make_transport(&config,
+                h_s("https://u/v1/responses/compact"), body_json)));
+        i = i + 1;
+    }
+}
+fn h_section_transport_enc() {
+    let encs: Vec<HEncCase> = Vec::new();
+    encs.push(HEncCase { name: h_s("none"), has: false, encoding: 0 });
+    encs.push(HEncCase { name: h_s("zstd"), has: true, encoding: 0 });
+    encs.push(HEncCase { name: h_s("gzip"), has: true, encoding: 1 });
+    encs.push(HEncCase { name: h_s("none_enc"), has: true, encoding: 2 });
+    let k: i64 = 0;
+    while k < len(encs) {
+        let config: PcConfig = pc_default_config(
+            h_s("https://api.example/v1"));
+        config.has_encoding = encs[k].has;
+        config.encoding = encs[k].encoding;
+        let empty: Vec<JsonField> = Vec::new();
+        h_raw(pc_cat(h_s("transport_enc_"), encs[k].name),
+            h_request(pc_make_transport(&config, h_s("https://u"),
+                Json::Obj(empty))));
+        k = k + 1;
+    }
+}
+fn h_cesu_string() -> Str {
+    let out: Str = h_s("a");
+    let seq: Vec<i64> = Vec::new();
+    seq.push(237); seq.push(160); seq.push(128);
+    seq.push(98);
+    seq.push(237); seq.push(176); seq.push(128);
+    seq.push(99);
+    seq.push(237); seq.push(160); seq.push(128);
+    seq.push(237); seq.push(176); seq.push(128);
+    seq.push(100); seq.push(195); seq.push(169);
+    seq.push(101); seq.push(255); seq.push(32); seq.push(102);
+    let i: i64 = 0;
+    while i < len(seq) {
+        out = pc_cat(out, pc_byte_str(seq[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn h_section_transport_cesu() {
+    let dc: PcConfig = pc_default_config(h_s("https://api.example/v1"));
+    let cesu_fields: Vec<JsonField> = Vec::new();
+    cesu_fields.push(JsonField {
+        key: h_s("s"), value: Json::Text(h_cesu_string()),
+    });
+    h_raw(h_s("transport_cesu"),
+        h_request(pc_make_transport(&dc, h_s("https://u"),
+            Json::Obj(cesu_fields))));
+    h_raw(h_s("json_to_string"), h_json(h_transport_body()));
+}
+fn h_float_cases() -> Vec<HFloatCase> {
+    let floats: Vec<HFloatCase> = Vec::new();
+    floats.push(HFloatCase { name: h_s("zero"), bits: f64_to_bits(0.0) });
+    floats.push(HFloatCase { name: h_s("negzero"),
+        bits: 9223372036854775808 });
+    floats.push(HFloatCase { name: h_s("one"), bits: f64_to_bits(1.0) });
+    floats.push(HFloatCase { name: h_s("half"), bits: f64_to_bits(0.5) });
+    floats.push(HFloatCase { name: h_s("third"),
+        bits: f64_to_bits(1.0 / 3.0) });
+    floats.push(HFloatCase { name: h_s("big"), bits: f64_to_bits(1e30) });
+    floats.push(HFloatCase { name: h_s("huge"),
+        bits: f64_to_bits(1.7976931348623157e308) });
+    floats.push(HFloatCase { name: h_s("tiny"), bits: 1 });
+    return floats;
+}
+fn h_float_cases_b() -> Vec<HFloatCase> {
+    let floats: Vec<HFloatCase> = Vec::new();
+    floats.push(HFloatCase { name: h_s("exp"),
+        bits: f64_to_bits(1234567.0) });
+    floats.push(HFloatCase { name: h_s("exp2"),
+        bits: f64_to_bits(12345678.0) });
+    floats.push(HFloatCase { name: h_s("g1"), bits: f64_to_bits(0.0001) });
+    floats.push(HFloatCase { name: h_s("g2"),
+        bits: f64_to_bits(0.00001) });
+    floats.push(HFloatCase { name: h_s("inf"),
+        bits: f64_to_bits(1.0 / 0.0) });
+    floats.push(HFloatCase { name: h_s("neginf"),
+        bits: f64_to_bits(0.0 - 1.0 / 0.0) });
+    floats.push(HFloatCase { name: h_s("nan"),
+        bits: f64_to_bits(0.0 / 0.0) });
+    floats.push(HFloatCase { name: h_s("pi"),
+        bits: f64_to_bits(3.141592653589793) });
+    return floats;
+}
+fn h_run_float_cases(floats: Vec<HFloatCase>) {
+    let f: i64 = 0;
+    while f < len(floats) {
+        h_raw(pc_cat(h_s("json_float_"), floats[f].name),
+            h_json(Json::Float(floats[f].bits)));
+        f = f + 1;
+    }
+}
+fn h_section_transport() {
+    let dc: PcConfig = pc_default_config(h_s("https://api.example/v1"));
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_esc(dc.base_url));
+    parts.push(h_pairs(&dc.headers));
+    parts.push(h_auth(dc.auth));
+    parts.push(h_timeouts(dc.timeouts));
+    parts.push(h_esc(dc.curl_path));
+    parts.push(h_encoding(dc.has_encoding, dc.encoding));
+    parts.push(h_bool(dc.send_collect.present));
+    parts.push(h_bool(dc.send_payloads.present));
+    h_raw(h_s("default_config"), pc_join(&parts, h_s("|")));
+    h_section_transport_auths();
+    h_section_transport_enc();
+    h_section_transport_cesu();
+    h_run_float_cases(h_float_cases());
+    h_run_float_cases(h_float_cases_b());
+}
+
+fn h_section_urls() {
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("https://api.example/v1"));
+    urls.push(h_s("https://api.example/v1/"));
+    urls.push(h_s("https://api.example/v1///"));
+    urls.push(h_s("https://api.example/v1/responses"));
+    urls.push(h_s("https://api.example/v1/responses/"));
+    urls.push(h_s("  https://api.example/v1  "));
+    urls.push(h_s("\thttps://x/responses\n"));
+    urls.push(h_s(""));
+    urls.push(h_s("/"));
+    urls.push(h_s("///"));
+    urls.push(h_s("responses"));
+    urls.push(h_s("/responses"));
+    urls.push(h_s("https://x/Responses"));
+    urls.push(h_s("https://x/responses2"));
+    urls.push(h_s("https://x/a/responses/b"));
+    let i: i64 = 0;
+    while i < len(urls) {
+        h_line(pc_cat(h_s("compact_url_"), pc_int_str(i)),
+            pc_compact_url(urls[i]));
+        h_line(pc_cat(h_s("responses_url_"), pc_int_str(i)),
+            pc_responses_url(urls[i]));
+        i = i + 1;
+    }
+    let keys: Vec<Str> = Vec::new();
+    keys.push(h_s("model")); keys.push(h_s("input"));
+    keys.push(h_s("instructions")); keys.push(h_s("previous_response_id"));
+    keys.push(h_s("service_tier")); keys.push(h_s("reasoning"));
+    keys.push(h_s("text")); keys.push(h_s("include"));
+    keys.push(h_s("parallel_tool_calls")); keys.push(h_s("tools"));
+    keys.push(h_s("prompt_cache_key"));
+    keys.push(h_s("prompt_cache_retention"));
+    keys.push(h_s("prompt_cache_options")); keys.push(h_s("stream"));
+    keys.push(h_s("store")); keys.push(h_s("temperature"));
+    keys.push(h_s("model2")); keys.push(h_s("")); keys.push(h_s("MODEL"));
+    let k: i64 = 0;
+    while k < len(keys) {
+        h_raw(pc_cat(h_s("endpoint_field_"), keys[k]),
+            h_bool(pc_is_endpoint_field(keys[k])));
+        k = k + 1;
+    }
+}
+
+struct HOverlayCase { name: Str, overlay: PcJsonOpt }
+fn h_overlay_case(name: string, has: bool, value: Json) -> HOverlayCase {
+    return HOverlayCase {
+        name: h_s(name), overlay: PcJsonOpt { has: has, value: value },
+    };
+}
+fn h_push_overlay(out: Vec<HOverlayCase>, item: HOverlayCase)
+    -> Vec<HOverlayCase> {
+    out.push(item);
+    return out;
+}
+fn h_overlays_a() -> Vec<HOverlayCase> {
+    let out: Vec<HOverlayCase> = Vec::new();
+    out = h_push_overlay(out, h_overlay_case("none", false, Json::Null));
+    out = h_push_overlay(out, h_overlay_case("null", true, Json::Null));
+    let empty_arr: Vec<Json> = Vec::new();
+    out = h_push_overlay(out, h_overlay_case("arr", true, Json::Arr(empty_arr)));
+    out = h_push_overlay(out, h_overlay_case("str", true, h_str("x")));
+    return out;
+}
+fn h_overlay_obj_fields() -> Vec<JsonField> {
+    let obj_fields: Vec<JsonField> = Vec::new();
+    obj_fields = h_push_field(obj_fields,
+        h_field("stream", Json::Bool(true)));
+    obj_fields = h_push_field(obj_fields,
+        h_field("store", Json::Bool(true)));
+    obj_fields = h_push_field(obj_fields, h_field("model", h_str("m2")));
+    obj_fields = h_push_field(obj_fields,
+        h_field("temperature", Json::Float(f64_to_bits(1.0))));
+    let text_fields: Vec<JsonField> = Vec::new();
+    text_fields.push(h_field("format", h_str("json")));
+    obj_fields = h_push_field(obj_fields,
+        h_field("text", Json::Obj(text_fields)));
+    return obj_fields;
+}
+fn h_overlay_dup_fields() -> Vec<JsonField> {
+    let dup_fields: Vec<JsonField> = Vec::new();
+    dup_fields = h_push_field(dup_fields,
+        h_field("model", h_str("first")));
+    let dup_arr: Vec<Json> = Vec::new();
+    dup_fields = h_push_field(dup_fields,
+        h_field("input", Json::Arr(dup_arr)));
+    dup_fields = h_push_field(dup_fields,
+        h_field("model", h_str("second")));
+    return dup_fields;
+}
+fn h_overlays() -> Vec<HOverlayCase> {
+    let out: Vec<HOverlayCase> = h_overlays_a();
+    out = h_push_overlay(out, h_overlay_case("obj", true,
+        Json::Obj(h_overlay_obj_fields())));
+    out = h_push_overlay(out, h_overlay_case("dup", true,
+        Json::Obj(h_overlay_dup_fields())));
+    let empty_fields: Vec<JsonField> = Vec::new();
+    out = h_push_overlay(out,
+        h_overlay_case("empty", true, Json::Obj(empty_fields)));
+    return out;
+}
+fn h_section_endpoint_overlays() {
+    let overlays: Vec<HOverlayCase> = h_overlays();
+    let i: i64 = 0;
+    while i < len(overlays) {
+        h_raw(pc_cat(h_s("overlay_"), overlays[i].name),
+            h_json(Json::Obj(pc_compact_overlay(overlays[i].overlay))));
+        h_raw(pc_cat(h_s("endpoint_body_"), overlays[i].name),
+            h_json(h_endpoint_body(overlays[i].overlay, h_full_body())));
+        i = i + 1;
+    }
+}
+fn h_shape_case(name: string, body: Json) -> HShapeCase {
+    return HShapeCase { name: h_s(name), body: body };
+}
+fn h_push_shape(out: Vec<HShapeCase>, item: HShapeCase)
+    -> Vec<HShapeCase> {
+    out.push(item);
+    return out;
+}
+fn h_endpoint_shapes() -> Vec<HShapeCase> {
+    let shapes: Vec<HShapeCase> = Vec::new();
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Int(1));
+    shapes = h_push_shape(shapes, h_shape_case("arr", Json::Arr(arr)));
+    shapes = h_push_shape(shapes, h_shape_case("str", h_str("x")));
+    shapes = h_push_shape(shapes, h_shape_case("null", Json::Null));
+    return shapes;
+}
+fn h_endpoint_shapes_b(shapes: Vec<HShapeCase>) -> Vec<HShapeCase> {
+    shapes = h_push_shape(shapes, h_shape_case("int", Json::Int(3)));
+    let empty: Vec<JsonField> = Vec::new();
+    shapes = h_push_shape(shapes,
+        h_shape_case("empty_obj", Json::Obj(empty)));
+    return shapes;
+}
+fn h_section_endpoint_shapes() {
+    let shapes: Vec<HShapeCase> = h_endpoint_shapes_b(h_endpoint_shapes());
+    let k: i64 = 0;
+    while k < len(shapes) {
+        let overlay_fields: Vec<JsonField> = Vec::new();
+        overlay_fields.push(h_field("model", h_str("ov")));
+        h_raw(pc_cat(h_s("endpoint_body_shape_"), shapes[k].name),
+            h_json(h_endpoint_body(
+                PcJsonOpt { has: true, value: Json::Obj(overlay_fields) },
+                shapes[k].body)));
+        k = k + 1;
+    }
+}
+fn h_replay_case(value: string, fallback: string) -> HReplayCase {
+    return HReplayCase { value: h_s(value), fallback: h_s(fallback) };
+}
+fn h_push_replay(out: Vec<HReplayCase>, item: HReplayCase)
+    -> Vec<HReplayCase> {
+    out.push(item);
+    return out;
+}
+fn h_replay_cases_a() -> Vec<HReplayCase> {
+    let cases: Vec<HReplayCase> = Vec::new();
+    cases = h_push_replay(cases,
+        h_replay_case("data:image/png;base64,iVBORw==", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("DATA:IMAGE/PNG;BASE64,AAAA", "image/*"));
+    cases = h_push_replay(cases, h_replay_case(
+        "data:image/png;charset=utf-8;base64,AAAA", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("data:;base64,AAAA", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("data:image/png,AAAA", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("data:image/png;base64", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("data:image/png;;base64,AAAA", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("data:image/png;base64,", "image/*"));
+    return cases;
+}
+fn h_replay_cases() -> Vec<HReplayCase> {
+    let cases: Vec<HReplayCase> = h_replay_cases_a();
+    cases = h_push_replay(cases, h_replay_case("data:,AAAA", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("http://example.com/a.png", "image/*"));
+    cases = h_push_replay(cases, h_replay_case(
+        "HTTPS://example.com/a.png", "application/octet-stream"));
+    cases = h_push_replay(cases,
+        h_replay_case("http:/one-slash", "image/*"));
+    cases = h_push_replay(cases,
+        h_replay_case("ftp://example.com/a", "image/*"));
+    cases = h_push_replay(cases, h_replay_case("aGVsbG8=", "image/*"));
+    cases = h_push_replay(cases, h_replay_case("", "image/*"));
+    cases = h_push_replay(cases, h_replay_case(
+        "data:text/plain;base64;charset=x,SGVsbG8=", "text/*"));
+    return cases;
+}
+fn h_section_replay() {
+    let cases: Vec<HReplayCase> = h_replay_cases();
+    let r: i64 = 0;
+    while r < len(cases) {
+        h_raw(pc_cat(h_s("replay_"), pc_int_str(r)),
+            h_asset(pc_replay_media(cases[r].value, cases[r].fallback)));
+        r = r + 1;
+    }
+}
+fn h_section_endpoint_body() {
+    h_section_endpoint_overlays();
+    h_section_endpoint_shapes();
+    h_section_replay();
+}
+
+fn h_typed(ty: string) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(h_field("type", h_str(ty)));
+    return fields;
+}
+struct HPartCase { role: Str, part: Json }
+fn h_part_case(role: string, part: Json) -> HPartCase {
+    return HPartCase { role: h_s(role), part: part };
+}
+fn h_push_part_case(out: Vec<HPartCase>, item: HPartCase)
+    -> Vec<HPartCase> {
+    out.push(item);
+    return out;
+}
+fn h_typed_field(ty: string, key: string, value: Json) -> Json {
+    let fields: Vec<JsonField> = h_typed(ty);
+    fields = h_push_field(fields, h_field(key, value));
+    return Json::Obj(fields);
+}
+fn h_part_cases_a() -> Vec<HPartCase> {
+    let cases: Vec<HPartCase> = Vec::new();
+    cases = h_push_part_case(cases, h_part_case("user",
+        h_typed_field("input_text", "text", h_str("hi"))));
+    cases = h_push_part_case(cases, h_part_case("assistant",
+        h_typed_field("output_text", "text", h_str("yo"))));
+    cases = h_push_part_case(cases, h_part_case("user",
+        h_typed_field("output_text", "text", h_str("yo"))));
+    cases = h_push_part_case(cases, h_part_case("user",
+        Json::Obj(h_typed("input_text"))));
+    return cases;
+}
+fn h_part_cases_b(cases: Vec<HPartCase>) -> Vec<HPartCase> {
+    cases = h_push_part_case(cases, h_part_case("user",
+        h_typed_field("input_text", "text", Json::Int(1))));
+    cases = h_push_part_case(cases, h_part_case("user",
+        h_typed_field("input_image", "image_url",
+            h_str("data:image/gif;base64,R0lG"))));
+    cases = h_push_part_case(cases, h_part_case("assistant",
+        h_typed_field("input_image", "image_url",
+            h_str("http://x/y.png"))));
+    cases = h_push_part_case(cases, h_part_case("user",
+        Json::Obj(h_typed("input_image"))));
+    return cases;
+}
+fn h_file_part_a() -> Json {
+    let fields: Vec<JsonField> = h_typed("input_file");
+    fields = h_push_field(fields,
+        h_field("file_url", h_str("https://x/f.pdf")));
+    fields = h_push_field(fields, h_field("filename", h_str("f.pdf")));
+    return Json::Obj(fields);
+}
+fn h_file_part_b() -> Json {
+    let fields: Vec<JsonField> = h_typed("input_file");
+    fields = h_push_field(fields, h_field("file_data",
+        h_str("data:application/pdf;base64,JVBER")));
+    fields = h_push_field(fields, h_field("filename", Json::Int(3)));
+    return Json::Obj(fields);
+}
+fn h_file_part_c() -> Json {
+    let fields: Vec<JsonField> = h_typed("input_file");
+    fields = h_push_field(fields, h_field("file_url", Json::Int(1)));
+    fields = h_push_field(fields, h_field("file_data", h_str("QUJD")));
+    return Json::Obj(fields);
+}
+fn h_part_cases_c(cases: Vec<HPartCase>) -> Vec<HPartCase> {
+    cases = h_push_part_case(cases, h_part_case("user", h_file_part_a()));
+    cases = h_push_part_case(cases, h_part_case("user", h_file_part_b()));
+    cases = h_push_part_case(cases, h_part_case("user", h_file_part_c()));
+    cases = h_push_part_case(cases, h_part_case("user",
+        Json::Obj(h_typed("input_file"))));
+    return cases;
+}
+fn h_part_cases_d(cases: Vec<HPartCase>) -> Vec<HPartCase> {
+    cases = h_push_part_case(cases, h_part_case("assistant",
+        h_typed_field("input_file", "file_url", h_str("https://x/f"))));
+    cases = h_push_part_case(cases, h_part_case("user",
+        Json::Obj(h_typed("audio"))));
+    let empty: Vec<JsonField> = Vec::new();
+    cases = h_push_part_case(cases,
+        h_part_case("user", Json::Obj(empty)));
+    let empty_arr: Vec<Json> = Vec::new();
+    cases = h_push_part_case(cases,
+        h_part_case("user", Json::Arr(empty_arr)));
+    cases = h_push_part_case(cases, h_part_case("user", h_str("x")));
+    return cases;
+}
+fn h_section_replacement() {
+    let cases: Vec<HPartCase> = h_part_cases_d(h_part_cases_c(
+        h_part_cases_b(h_part_cases_a())));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: PcPartResult = pc_replacement_part(cases[i].role,
+            &cases[i].part);
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_esc(r.err_message));
+        } else {
+            rendered = pc_cat(h_s("ok:"), h_content_part(r.part));
+        };
+        h_raw(pc_cat(h_s("repl_part_"), pc_int_str(i)), rendered);
+        i = i + 1;
+    }
+}
+fn h_msg_item(role: Str, content: Json) -> Json {
+    let fields: Vec<JsonField> = h_typed("message");
+    if pc_len(role) > 0 { fields.push(h_field("role", Json::Text(role))); };
+    fields.push(JsonField { key: h_s("content"), value: content });
+    return Json::Obj(fields);
+}
+fn h_text_part(ty: string, text: string) -> Json {
+    let fields: Vec<JsonField> = h_typed(ty);
+    fields.push(h_field("text", h_str(text)));
+    return Json::Obj(fields);
+}
+fn h_push_json(out: Vec<Json>, item: Json) -> Vec<Json> {
+    out.push(item);
+    return out;
+}
+fn h_compaction_item_a() -> Json {
+    let fields: Vec<JsonField> = h_typed("compaction");
+    fields = h_push_field(fields, h_field("id", h_str("c1")));
+    fields = h_push_field(fields,
+        h_field("encrypted_content", h_str("ENC")));
+    return Json::Obj(fields);
+}
+fn h_item_cases_a() -> Vec<Json> {
+    let items: Vec<Json> = Vec::new();
+    items = h_push_json(items, h_compaction_item_a());
+    items = h_push_json(items, h_typed_field("compaction",
+        "encrypted_content", h_str("")));
+    items = h_push_json(items,
+        h_typed_field("compaction", "id", Json::Int(1)));
+    return items;
+}
+fn h_reasoning_summary_a() -> Vec<Json> {
+    let summary: Vec<Json> = Vec::new();
+    let sf: Vec<JsonField> = Vec::new();
+    sf.push(h_field("text", h_str("th")));
+    summary = h_push_json(summary, Json::Obj(sf));
+    summary = h_push_json(summary, Json::Obj(h_typed("summary_text")));
+    let sf2: Vec<JsonField> = Vec::new();
+    sf2.push(h_field("text", h_str("ink")));
+    summary = h_push_json(summary, Json::Obj(sf2));
+    summary = h_push_json(summary, Json::Int(1));
+    return summary;
+}
+fn h_reasoning_item_a() -> Json {
+    let summary: Vec<Json> = h_reasoning_summary_a();
+    let fields: Vec<JsonField> = h_typed("reasoning");
+    fields = h_push_field(fields, h_field("summary", Json::Arr(summary)));
+    fields = h_push_field(fields, h_field("id", h_str("r1")));
+    fields = h_push_field(fields,
+        h_field("encrypted_content", h_str("RENC")));
+    return Json::Obj(fields);
+}
+fn h_item_cases_b(items: Vec<Json>) -> Vec<Json> {
+    items = h_push_json(items, h_reasoning_item_a());
+    items = h_push_json(items, Json::Obj(h_typed("reasoning")));
+    let empty_summary: Vec<Json> = Vec::new();
+    items = h_push_json(items, h_typed_field("reasoning", "summary",
+        Json::Arr(empty_summary)));
+    let fields: Vec<JsonField> = h_typed("reasoning");
+    fields = h_push_field(fields, h_field("summary", h_str("nope")));
+    fields = h_push_field(fields, h_field("id", Json::Int(2)));
+    items = h_push_json(items, Json::Obj(fields));
+    return items;
+}
+fn h_content_of(parts: Vec<Json>) -> Json { return Json::Arr(parts); }
+fn h_item_cases_c(items: Vec<Json>) -> Vec<Json> {
+    let content: Vec<Json> = Vec::new();
+    content = h_push_json(content, h_text_part("input_text", "dev"));
+    items = h_push_json(items,
+        h_msg_item(h_s("developer"), h_content_of(content)));
+    let content2: Vec<Json> = Vec::new();
+    content2 = h_push_json(content2, h_text_part("input_text", "q"));
+    content2 = h_push_json(content2, h_typed_field("input_image",
+        "image_url", h_str("https://x/i.png")));
+    items = h_push_json(items,
+        h_msg_item(h_s("user"), h_content_of(content2)));
+    let content3: Vec<Json> = Vec::new();
+    content3 = h_push_json(content3, h_text_part("output_text", "a"));
+    content3 = h_push_json(content3, h_text_part("input_text", "b"));
+    items = h_push_json(items,
+        h_msg_item(h_s("assistant"), h_content_of(content3)));
+    return items;
+}
+fn h_item_cases_d(items: Vec<Json>) -> Vec<Json> {
+    let content: Vec<Json> = Vec::new();
+    content = h_push_json(content, h_text_part("input_text", "s"));
+    items = h_push_json(items,
+        h_msg_item(h_s("system"), h_content_of(content)));
+    let empty_content: Vec<Json> = Vec::new();
+    items = h_push_json(items,
+        h_msg_item(h_s("user"), h_content_of(empty_content)));
+    items = h_push_json(items,
+        h_typed_field("message", "role", h_str("user")));
+    items = h_push_json(items, h_msg_item(h_s("user"), h_str("x")));
+    let content2: Vec<Json> = Vec::new();
+    content2 = h_push_json(content2, h_text_part("input_text", "s"));
+    items = h_push_json(items,
+        h_msg_item(h_s(""), h_content_of(content2)));
+    return items;
+}
+fn h_item_cases_e(items: Vec<Json>) -> Vec<Json> {
+    items = h_push_json(items,
+        h_typed_field("function_call", "name", h_str("f")));
+    let empty: Vec<JsonField> = Vec::new();
+    items = h_push_json(items, Json::Obj(empty));
+    let empty_arr: Vec<Json> = Vec::new();
+    items = h_push_json(items, Json::Arr(empty_arr));
+    items = h_push_json(items, Json::Null);
+    let content: Vec<Json> = Vec::new();
+    content = h_push_json(content, h_typed_field("input_image",
+        "image_url", h_str("http://x")));
+    items = h_push_json(items,
+        h_msg_item(h_s("assistant"), h_content_of(content)));
+    return items;
+}
+fn h_section_replacement_items() {
+    let items: Vec<Json> = h_item_cases_e(h_item_cases_d(
+        h_item_cases_c(h_item_cases_b(h_item_cases_a()))));
+    let i: i64 = 0;
+    while i < len(items) {
+        let r: PcItemResult = pc_replacement_of_item(h_s("openai"),
+            &items[i]);
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_esc(r.err_message));
+        } else if !r.has_message {
+            rendered = h_s("none");
+        } else {
+            rendered = pc_cat(h_s("some:"), h_replacement(r.message));
+        };
+        h_raw(pc_cat(h_s("repl_item_"), pc_int_str(i)), rendered);
+        i = i + 1;
+    }
+}
+
+fn h_section_parse_endpoint() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_window_text());
+    texts.push(h_s(""));
+    texts.push(h_s("not json"));
+    texts.push(h_s("{}"));
+    texts.push(h_s("[]"));
+    texts.push(h_s("null"));
+    texts.push(h_s("42"));
+    texts.push(h_s("{\"object\":\"response\",\"output\":[]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\"}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":{}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"d\"}]}]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"bogus\"}]}"));
+    texts.push(pc_cat(h_window_text(), h_s(" trailing")));
+    texts.push(pc_cat(pc_cat(h_s("  "), h_window_text()), h_s("\n")));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"object\":\"other\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":null}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":\"x\"}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"input_tokens\":10.5,\"output_tokens\":\"x\",\"total_tokens\":99}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":25}}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"cost\":0.25,\"copilot_usage\":{\"total_nano_aiu\":50000000000}}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"cost\":-1,\"copilot_usage\":{\"total_nano_aiu\":50000000000}}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"copilot_usage\":{\"total_nano_aiu\":-5}}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"\\u0041\\ud83d\\ude00\\ud800x\\udc00\"}]},{\"type\":\"compaction\",\"encrypted_content\":\"E\"}]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"\\u00zz\"}]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"input_tokens\":9999999999999999999999,\"output_tokens\":1e999}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"input_tokens\":-0,\"output_tokens\":-0.0}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}],\"usage\":{\"input_tokens\":1_000}}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"\\u1_23\"}]}"));
+    texts.push(h_s("{\"object\":\"response.compaction\",\"output\":[[[[[[[[[[\"deep\"]]]]]]]]]]}"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let r: PcParseEndpointResult = pc_parse_endpoint_response(
+            h_s("xai"), pc_some_int(200), texts[i]);
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_error(r.error));
+        } else {
+            rendered = pc_cat(h_s("ok:"), h_endpoint_resp(r.response));
+        };
+        h_raw(pc_cat(h_s("parse_endpoint_"), pc_int_str(i)), rendered);
+        i = i + 1;
+    }
+    let r: PcParseEndpointResult = pc_parse_endpoint_response(
+        h_s("azure"), pc_no_int(), h_s("junk"));
+    let rendered: Str = h_s("");
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_endpoint_resp(r.response));
+    };
+    h_raw(h_s("parse_endpoint_nostatus"), rendered);
+}
+
+fn h_endpoint_config(script: PcCollectScript) -> PcConfig {
+    let config: PcConfig = pc_default_config(
+        h_s("https://api.example/v1/responses/"));
+    config.headers.push(h_pair("authorization", "Bearer x"));
+    config.send_collect = script;
+    return config;
+}
+fn h_run_endpoint(name: string, config: PcConfig, api: PcApi,
+    overlay: PcJsonOpt) {
+    let request: PcResponsesRequest = h_req(h_full_body());
+    let r: PcEndpointResult = pc_compact_endpoint(&config, api, overlay,
+        &request);
+    let rendered: Str = h_s("");
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_endpoint_resp(r.response));
+    };
+    h_raw(h_s(name), pc_cat(pc_cat(rendered, h_s(" ")),
+        h_capture(r.calls, r.has_request, r.request)));
+}
+fn h_api(kind: i64) -> PcApi {
+    return PcApi { kind: kind, provider: h_s(""), route: h_s("") };
+}
+fn h_section_compact_endpoint() {
+    let headers: Vec<PcPair> = Vec::new();
+    headers.push(h_pair("x", "y"));
+    let overlay_fields: Vec<JsonField> = Vec::new();
+    overlay_fields.push(h_field("model", h_str("m2")));
+    overlay_fields.push(h_field("stream", Json::Bool(true)));
+    h_run_endpoint("compact_endpoint_ok",
+        h_endpoint_config(h_collect_ok(200, headers, h_window_text())),
+        h_api(0),
+        PcJsonOpt { has: true, value: Json::Obj(overlay_fields) });
+    h_run_endpoint("compact_endpoint_err",
+        h_endpoint_config(h_collect_err(h_full_transport_error())),
+        h_api(1), PcJsonOpt { has: false, value: Json::Null });
+    let no_headers: Vec<PcPair> = Vec::new();
+    h_run_endpoint("compact_endpoint_azure",
+        h_endpoint_config(h_collect_ok(201, no_headers, h_window_text())),
+        h_api(2), PcJsonOpt { has: false, value: Json::Null });
+    h_run_endpoint("compact_endpoint_unsup",
+        h_endpoint_config(h_collect_ok(200, no_headers, h_window_text())),
+        PcApi { kind: 3, provider: h_s("acme"), route: h_s("chat") },
+        PcJsonOpt { has: false, value: Json::Null });
+    h_run_endpoint("compact_endpoint_badjson",
+        h_endpoint_config(h_collect_ok(500, no_headers, h_s("<html>"))),
+        h_api(0), PcJsonOpt { has: false, value: Json::Null });
+    h_section_compact_endpoint_default(no_headers);
+}
+fn h_section_compact_endpoint_default(no_headers: Vec<PcPair>) {
+    let config: PcConfig = pc_default_config(
+        h_s("https://api.example/v1"));
+    config.default_collect = h_collect_ok(200, no_headers,
+        h_window_text());
+    let request: PcResponsesRequest = h_req(h_full_body());
+    let r: PcEndpointResult = pc_compact_endpoint(&config, h_api(0),
+        PcJsonOpt { has: false, value: Json::Null }, &request);
+    let rendered: Str = h_s("");
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_endpoint_resp(r.response));
+    };
+    h_raw(h_s("compact_endpoint_default"),
+        pc_cat(pc_cat(rendered, h_s(" ")),
+            h_capture(r.calls, r.has_request, r.request)));
+    config.default_collect = h_collect_err(h_full_transport_error());
+    r = pc_compact_endpoint(&config, h_api(0),
+        PcJsonOpt { has: false, value: Json::Null }, &request);
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_endpoint_resp(r.response));
+    };
+    h_raw(h_s("compact_endpoint_default_err"),
+        pc_cat(pc_cat(rendered, h_s(" ")),
+            h_capture(r.calls, r.has_request, r.request)));
+}
+
+fn h_trigger_overlay_cases_a() -> Vec<HOverlayCase> {
+    let cases: Vec<HOverlayCase> = Vec::new();
+    cases = h_push_overlay(cases, h_overlay_case("none", false, Json::Null));
+    let empty: Vec<JsonField> = Vec::new();
+    cases = h_push_overlay(cases,
+        h_overlay_case("empty", true, Json::Obj(empty)));
+    let arr: Vec<Json> = Vec::new();
+    let f: Vec<JsonField> = Vec::new();
+    f = h_push_field(f, h_field("input", Json::Arr(arr)));
+    cases = h_push_overlay(cases,
+        h_overlay_case("input", true, Json::Obj(f)));
+    let f2: Vec<JsonField> = Vec::new();
+    f2 = h_push_field(f2, h_field("previous_response_id", h_str("r")));
+    cases = h_push_overlay(cases,
+        h_overlay_case("prev", true, Json::Obj(f2)));
+    return cases;
+}
+fn h_single_field_obj(key: string, value: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = h_push_field(fields, h_field(key, value));
+    return Json::Obj(fields);
+}
+fn h_trigger_overlay_cases_b(cases: Vec<HOverlayCase>)
+    -> Vec<HOverlayCase> {
+    cases = h_push_overlay(cases, h_overlay_case("conv", true,
+        h_single_field_obj("conversation", h_str("c"))));
+    cases = h_push_overlay(cases, h_overlay_case("stream_true", true,
+        h_single_field_obj("stream", Json::Bool(true))));
+    cases = h_push_overlay(cases, h_overlay_case("stream_false", true,
+        h_single_field_obj("stream", Json::Bool(false))));
+    cases = h_push_overlay(cases, h_overlay_case("stream_str", true,
+        h_single_field_obj("stream", h_str("yes"))));
+    return cases;
+}
+fn h_trigger_overlay_cases_c(cases: Vec<HOverlayCase>)
+    -> Vec<HOverlayCase> {
+    cases = h_push_overlay(cases, h_overlay_case("stream_null", true,
+        h_single_field_obj("stream", Json::Null)));
+    let empty_arr: Vec<Json> = Vec::new();
+    cases = h_push_overlay(cases,
+        h_overlay_case("nonobj", true, Json::Arr(empty_arr)));
+    let fields: Vec<JsonField> = Vec::new();
+    let arr: Vec<Json> = Vec::new();
+    fields = h_push_field(fields, h_field("input", Json::Arr(arr)));
+    fields = h_push_field(fields, h_field("stream", Json::Bool(false)));
+    cases = h_push_overlay(cases,
+        h_overlay_case("both_bad", true, Json::Obj(fields)));
+    return cases;
+}
+fn h_run_trigger_overlay_cases(cases: Vec<HOverlayCase>) {
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: PcBodyResult = h_trigger_body(cases[i].overlay,
+            h_trigger_req_body());
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_error(r.error));
+        } else {
+            rendered = pc_cat(h_s("ok:"), h_json(r.body));
+        };
+        h_raw(pc_cat(h_s("trigger_body_"), cases[i].name), rendered);
+        i = i + 1;
+    }
+}
+fn h_shape2_case(name: string, body: Json) -> HShapeCase2 {
+    return HShapeCase2 { name: h_s(name), body: body };
+}
+fn h_push_shape2(out: Vec<HShapeCase2>, item: HShapeCase2)
+    -> Vec<HShapeCase2> {
+    out.push(item);
+    return out;
+}
+fn h_dup_input_body() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    let a1: Vec<Json> = Vec::new();
+    a1.push(Json::Int(1));
+    fields = h_push_field(fields, h_field("input", Json::Arr(a1)));
+    let a2: Vec<Json> = Vec::new();
+    a2.push(Json::Int(2));
+    fields = h_push_field(fields, h_field("input", Json::Arr(a2)));
+    return Json::Obj(fields);
+}
+fn h_trigger_shapes_a() -> Vec<HShapeCase2> {
+    let shapes: Vec<HShapeCase2> = Vec::new();
+    shapes = h_push_shape2(shapes, h_shape2_case("no_input",
+        h_single_field_obj("model", h_str("m"))));
+    shapes = h_push_shape2(shapes, h_shape2_case("input_str",
+        h_single_field_obj("input", h_str("x"))));
+    shapes = h_push_shape2(shapes,
+        h_shape2_case("dup_input", h_dup_input_body()));
+    return shapes;
+}
+fn h_trigger_shapes_b(shapes: Vec<HShapeCase2>) -> Vec<HShapeCase2> {
+    let ea: Vec<Json> = Vec::new();
+    shapes = h_push_shape2(shapes, h_shape2_case("arr", Json::Arr(ea)));
+    shapes = h_push_shape2(shapes, h_shape2_case("str", h_str("x")));
+    shapes = h_push_shape2(shapes, h_shape2_case("null", Json::Null));
+    return shapes;
+}
+fn h_section_trigger_body() {
+    h_run_trigger_overlay_cases(h_trigger_overlay_cases_c(
+        h_trigger_overlay_cases_b(h_trigger_overlay_cases_a())));
+    let shapes: Vec<HShapeCase2> =
+        h_trigger_shapes_b(h_trigger_shapes_a());
+    let k: i64 = 0;
+    while k < len(shapes) {
+        let r: PcBodyResult = h_trigger_body(
+            PcJsonOpt { has: false, value: Json::Null },
+            shapes[k].body);
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_error(r.error));
+        } else {
+            rendered = pc_cat(h_s("ok:"), h_json(r.body));
+        };
+        h_raw(pc_cat(h_s("trigger_body_shape_"), shapes[k].name),
+            rendered);
+        k = k + 1;
+    }
+}
+
+fn h_created(id: string) -> Str {
+    return pc_cat(pc_cat(
+        h_s("{\"type\":\"response.created\",\"response\":{\"id\":\""),
+        h_s(id)), h_s("\"}}"));
+}
+fn h_done_item(index: i64, id: string, encrypted: string) -> Str {
+    return pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.output_item.done\",\"output_index\":"),
+        pc_int_str(index)),
+        h_s(",\"item\":{\"type\":\"compaction\",\"id\":\"")), h_s(id)),
+        h_s("\",\"encrypted_content\":\"")), h_s(encrypted)),
+        h_s("\"}}"));
+}
+fn h_completed(id: Str, output: Str, usage: Str) -> Str {
+    return pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.completed\",\"response\":{\"id\":\""),
+        id), h_s("\",\"status\":\"completed\",\"output\":")), output),
+        h_s(",\"usage\":")), usage), h_s("}}"));
+}
+fn h_comp_item(id: string, encrypted: string) -> Str {
+    return pc_cat(pc_cat(pc_cat(pc_cat(
+        h_s("{\"type\":\"compaction\",\"id\":\""), h_s(id)),
+        h_s("\",\"encrypted_content\":\"")), h_s(encrypted)),
+        h_s("\"}"));
+}
+struct HPayloadCase { name: Str, payloads: Vec<Str> }
+fn h_payload_case(name: string, payloads: Vec<Str>) -> HPayloadCase {
+    return HPayloadCase { name: h_s(name), payloads: payloads };
+}
+fn h_push_payload_case(out: Vec<HPayloadCase>, item: HPayloadCase)
+    -> Vec<HPayloadCase> {
+    out.push(item);
+    return out;
+}
+fn h_payload_cases_0() -> Vec<HPayloadCase> {
+    let cases: Vec<HPayloadCase> = Vec::new();
+    let p: Vec<Str> = Vec::new();
+    cases = h_push_payload_case(cases, h_payload_case("empty", p));
+    p = Vec::new();
+    p.push(h_s("junk")); p.push(h_s("")); p.push(h_s("[]"));
+    cases = h_push_payload_case(cases, h_payload_case("garbage", p));
+    p = Vec::new();
+    p.push(h_created("resp1"));
+    p.push(h_done_item(0, "c1", "ENC"));
+    p.push(h_completed(h_s("resp1"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c1", "ENC")), h_s("]")),
+        h_s("{\"input_tokens\":10,\"output_tokens\":2}")));
+    cases = h_push_payload_case(cases, h_payload_case("happy", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("resp2"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c9", "E9")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("completed_only", p));
+    p = Vec::new();
+    p.push(h_created("r"));
+    p.push(h_completed(h_s("r"), h_s("[]"), h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("no_checkpoint", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(pc_cat(pc_cat(h_s("["),
+            h_comp_item("a", "E1")), h_s(",")), h_comp_item("b", "E2")),
+            h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("two_checkpoints", p));
+    return cases;
+}
+fn h_payload_cases_1(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(h_done_item(0, "c1", "ENC1"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c1", "ENC2")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("changed", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c1\"}}"));
+    cases = h_push_payload_case(cases, h_payload_case("missing_enc", p));
+    p = Vec::new(); p.push(h_done_item(0, "c1", ""));
+    cases = h_push_payload_case(cases, h_payload_case("empty_enc", p));
+    p = Vec::new();
+    p.push(h_done_item(0, "c1", "ENC"));
+    p.push(h_done_item(1, "c1", "ENC"));
+    cases = h_push_payload_case(cases, h_payload_case("multi_slot", p));
+    p = Vec::new();
+    p.push(h_done_item(0, "c1", "ENC"));
+    p.push(h_done_item(0, "c1", "ENC"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c1", "ENC")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("same_slot_repeat", p));
+    p = Vec::new(); p.push(h_created("a")); p.push(h_created("b"));
+    cases = h_push_payload_case(cases, h_payload_case("id_change", p));
+    return cases;
+}
+fn h_payload_cases_2(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(h_created("a"));
+    p.push(h_completed(h_s("b"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("id_change_completed", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"error\",\"error\":{\"message\":\"kaput\"}}"));
+    cases = h_push_payload_case(cases, h_payload_case("error_event", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"error\":{\"message\":\"nope\"}}}"));
+    cases = h_push_payload_case(cases, h_payload_case("failed_resp_error", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.failed\",\"error\":{\"message\":\"top\"},\"response\":{\"error\":{\"message\":\"nested\"}}}"));
+    cases = h_push_payload_case(cases, h_payload_case("failed_both", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.failed\"}"));
+    cases = h_push_payload_case(cases, h_payload_case("failed_nomsg", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"error\",\"error\":{\"message\":42}}"));
+    cases = h_push_payload_case(cases, h_payload_case("error_nonstring", p));
+    return cases;
+}
+fn h_payload_cases_3(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"error\",\"error\":\"str\"}"));
+    cases = h_push_payload_case(cases, h_payload_case("error_nonobj", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.incomplete\"}"));
+    cases = h_push_payload_case(cases, h_payload_case("incomplete", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"E\"}}"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("added_ignored", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("unknown_type", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}"));
+    cases = h_push_payload_case(cases, h_payload_case("completed_noid", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("   "),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("completed_blankid", p));
+    return cases;
+}
+fn h_payload_cases_4(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"output\":[]}}"));
+    cases = h_push_payload_case(cases, h_payload_case("completed_badstatus", p));
+    p = Vec::new();
+    p.push(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":["),
+        h_comp_item("c", "E")), h_s("]}}")));
+    cases = h_push_payload_case(cases, h_payload_case("completed_nostatus", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":{}}}"));
+    cases = h_push_payload_case(cases, h_payload_case("completed_output_nonarr", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.completed\"}"));
+    cases = h_push_payload_case(cases, h_payload_case("completed_no_response", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.output_item.done\",\"output_index\":0}"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("done_no_item", p));
+    p = Vec::new();
+    p.push(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.output_item.done\",\"output_index\":0.0,\"item\":"),
+        h_comp_item("c", "E")), h_s("}")));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("done_float_index", p));
+    return cases;
+}
+fn h_payload_cases_5(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.output_item.done\",\"output_index\":\"0\",\"item\":"),
+        h_comp_item("c", "E")), h_s("}")));
+    cases = h_push_payload_case(cases, h_payload_case("done_str_index", p));
+    p = Vec::new();
+    p.push(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.output_item.done\",\"item\":"),
+        h_comp_item("c", "E")), h_s("}")));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("done_no_index", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\"}}"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("[{\"type\":\"message\",\"id\":\"m1\"},"),
+            h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("done_noncompaction", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("r"),
+        h_s("[{\"type\":\"compaction\",\"encrypted_content\":\"E\"}]"),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("empty_id_checkpoint", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    p.push(h_s("{\"type\":\"error\",\"error\":{\"message\":\"late\"}}"));
+    cases = h_push_payload_case(cases, h_payload_case("error_after_result", p));
+    p = Vec::new();
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("second_completed", p));
+    return cases;
+}
+fn h_payload_cases_6(cases: Vec<HPayloadCase>) -> Vec<HPayloadCase> {
+    let p: Vec<Str> = Vec::new();
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.created\",\"response\":{}}"));
+    p.push(h_completed(h_s("r"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("created_no_id", p));
+    p = Vec::new();
+    p.push(h_s("{\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}"));
+    p.push(pc_cat(pc_cat(
+        h_s("{\"type\":\"response.output_item.done\",\"response\":{\"id\":\"a\"},\"output_index\":0,\"item\":"),
+        h_comp_item("c", "E")), h_s("}")));
+    p.push(h_completed(h_s("a"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c", "E")), h_s("]")),
+        h_s("null")));
+    cases = h_push_payload_case(cases, h_payload_case("created_then_completed_other_id", p));
+    return cases;
+}
+fn h_section_trigger_payloads() {
+    let cases: Vec<HPayloadCase> = h_payload_cases_6(h_payload_cases_5(h_payload_cases_4(h_payload_cases_3(h_payload_cases_2(h_payload_cases_1(h_payload_cases_0()))))));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: PcParseTriggerResult = pc_parse_trigger_payloads(
+            h_s("openai"), &cases[i].payloads);
+        let rendered: Str = h_s("");
+        if r.is_error {
+            rendered = pc_cat(h_s("err:"), h_error(r.error));
+        } else {
+            rendered = pc_cat(h_s("ok:"), h_trigger_resp(r.response));
+        };
+        h_raw(pc_cat(h_s("trigger_payloads_"), cases[i].name), rendered);
+        i = i + 1;
+    }
+}
+
+fn h_happy_payloads() -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(h_created("resp1"));
+    p.push(h_done_item(0, "c1", "ENC"));
+    p.push(h_completed(h_s("resp1"),
+        pc_cat(pc_cat(h_s("["), h_comp_item("c1", "ENC")), h_s("]")),
+        h_s("{\"input_tokens\":3}")));
+    return p;
+}
+fn h_run_trigger(name: string, config: PcConfig, api: PcApi,
+    overlay: PcJsonOpt) {
+    let request: PcResponsesRequest = h_req(h_trigger_req_body());
+    let r: PcTriggerResult = pc_compact_trigger(&config, api, overlay,
+        &request);
+    let rendered: Str = h_s("");
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_trigger_resp(r.response));
+    };
+    h_raw(h_s(name), pc_cat(pc_cat(rendered, h_s(" ")),
+        h_capture(r.calls, r.has_request, r.request)));
+}
+fn h_trigger_config(script: PcPayloadsScript) -> PcConfig {
+    let config: PcConfig = pc_default_config(
+        h_s("https://api.example/v1/"));
+    config.send_payloads = script;
+    return config;
+}
+fn h_section_compact_trigger() {
+    let no_overlay: PcJsonOpt = PcJsonOpt {
+        has: false, value: Json::Null,
+    };
+    h_run_trigger("compact_trigger_ok",
+        h_trigger_config(h_payloads_ok(h_happy_payloads())),
+        h_api(0), no_overlay);
+    h_run_trigger("compact_trigger_err",
+        h_trigger_config(h_payloads_err(h_full_transport_error())),
+        h_api(0), no_overlay);
+    h_run_trigger("compact_trigger_xai",
+        h_trigger_config(h_payloads_ok(h_happy_payloads())),
+        h_api(1), no_overlay);
+    h_run_trigger("compact_trigger_azure",
+        h_trigger_config(h_payloads_ok(h_happy_payloads())),
+        h_api(2), no_overlay);
+    let overlay_fields: Vec<JsonField> = Vec::new();
+    overlay_fields.push(h_field("stream", Json::Bool(false)));
+    h_run_trigger("compact_trigger_body_err",
+        h_trigger_config(h_payloads_ok(h_happy_payloads())),
+        h_api(0),
+        PcJsonOpt { has: true, value: Json::Obj(overlay_fields) });
+    let config: PcConfig = pc_default_config(
+        h_s("https://api.example/v1"));
+    config.default_payloads = h_payloads_ok(h_happy_payloads());
+    let request: PcResponsesRequest = h_req(h_trigger_req_body());
+    let r: PcTriggerResult = pc_compact_trigger(&config, h_api(0),
+        no_overlay, &request);
+    let rendered: Str = h_s("");
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_trigger_resp(r.response));
+    };
+    h_raw(h_s("compact_trigger_default"),
+        pc_cat(pc_cat(rendered, h_s(" ")),
+            h_capture(r.calls, r.has_request, r.request)));
+    config.default_payloads =
+        h_payloads_err(h_full_transport_error());
+    r = pc_compact_trigger(&config, h_api(0), no_overlay, &request);
+    if r.is_error {
+        rendered = pc_cat(h_s("err:"), h_error(r.error));
+    } else {
+        rendered = pc_cat(h_s("ok:"), h_trigger_resp(r.response));
+    };
+    h_raw(h_s("compact_trigger_default_err"),
+        pc_cat(pc_cat(rendered, h_s(" ")),
+            h_capture(r.calls, r.has_request, r.request)));
+}
+
+fn h_section_dispatch() {
+    let apis: Vec<HApiCase> = h_apis();
+    let mechs: Vec<HMechCase> = h_mechanisms();
+    let i: i64 = 0;
+    while i < len(apis) {
+        let k: i64 = 0;
+        while k < len(mechs) {
+            let config: PcConfig = pc_default_config(
+                h_s("https://api.example/v1"));
+            let headers: Vec<PcPair> = Vec::new();
+            config.send_collect = h_collect_ok(200, headers,
+                h_window_text());
+            config.send_payloads = h_payloads_ok(h_happy_payloads());
+            let request: PcResponsesRequest =
+                h_req(h_trigger_req_body());
+            let overlay: PcJsonOpt = PcJsonOpt {
+                has: false, value: Json::Null,
+            };
+            let r: PcCompactResult = pc_compact(&config, &apis[i].api,
+                &mechs[k].mechanism, &overlay, &request);
+            let rendered: Str = h_s("");
+            if r.is_error {
+                rendered = pc_cat(h_s("err:"), h_error(r.error));
+            } else if r.kind == 0 {
+                rendered = pc_cat(h_s("endpoint:"),
+                    h_endpoint_resp(r.endpoint));
+            } else {
+                rendered = pc_cat(h_s("trigger:"),
+                    h_trigger_resp(r.trigger));
+            };
+            h_raw(pc_cat(pc_cat(pc_cat(h_s("dispatch_"), apis[i].name),
+                h_s("_")), mechs[k].name),
+                pc_cat(pc_cat(rendered, h_s(" ")),
+                    h_capture(r.calls, r.has_request, r.request)));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+struct HAssetCase { name: Str, asset: PcAsset, filename: PcStrOpt }
+fn h_bytes_asset(data: Str, media_type: Str) -> PcAsset {
+    let asset: PcAsset = pc_empty_asset();
+    asset.source_kind = 0;
+    asset.data = data;
+    asset.src_media_type = pc_some_str(media_type);
+    return asset;
+}
+fn h_push_asset_case(out: Vec<HAssetCase>, item: HAssetCase)
+    -> Vec<HAssetCase> {
+    out.push(item);
+    return out;
+}
+fn h_asset_cases_0() -> Vec<HAssetCase> {
+    let cases: Vec<HAssetCase> = Vec::new();
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes"),
+        asset: h_bytes_asset(h_s("hello"), h_s("text/plain")),
+        filename: pc_some_str(h_s("a.txt")) });
+    let bin: Str = pc_byte_str(0);
+    bin = pc_cat(bin, pc_byte_str(1));
+    bin = pc_cat(bin, pc_byte_str(2));
+    bin = pc_cat(bin, pc_byte_str(253));
+    bin = pc_cat(bin, pc_byte_str(254));
+    bin = pc_cat(bin, pc_byte_str(255));
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes_bin"),
+        asset: h_bytes_asset(bin, h_s("application/octet-stream")),
+        filename: pc_no_str() });
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes_empty"),
+        asset: h_bytes_asset(h_s(""), h_s("x/y")), filename: pc_no_str() });
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes_1"),
+        asset: h_bytes_asset(h_s("f"), h_s("x/y")), filename: pc_no_str() });
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes_2"),
+        asset: h_bytes_asset(h_s("fo"), h_s("x/y")), filename: pc_no_str() });
+    return cases;
+}
+fn h_asset_cases_1(cases: Vec<HAssetCase>) -> Vec<HAssetCase> {
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("bytes_4"),
+        asset: h_bytes_asset(h_s("foob"), h_s("x/y")),
+        filename: pc_no_str() });
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("base64"),
+        asset: pc_media_base64(h_s("aGVsbG8="), h_s("image/png")),
+        filename: pc_some_str(h_s("i.png")) });
+    let url_full: PcAsset = pc_media_url(
+        pc_some_str(h_s("image/png")), h_s("https://x/i.png"));
+    url_full.source_kind = url_full.source_kind + 8;
+    url_full.expires_bits = f64_to_bits(1893456000.5);
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("url_full"), asset: url_full,
+        filename: pc_no_str() });
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("url_bare"),
+        asset: pc_media_url(pc_no_str(), h_s("https://x/i.png")),
+        filename: pc_some_str(h_s("i.png")) });
+    let url_exp: PcAsset = pc_media_url(pc_no_str(), h_s("https://x"));
+    url_exp.source_kind = url_exp.source_kind + 8;
+    url_exp.expires_bits = f64_to_bits(100.0);
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("url_exp_int"), asset: url_exp,
+        filename: pc_no_str() });
+    let ref_full: PcAsset = pc_empty_asset();
+    ref_full.source_kind = 3;
+    ref_full.data = h_s("openai");
+    ref_full.extra = h_s("file-1");
+    ref_full.src_media_type = pc_some_str(h_s("image/png"));
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("ref_full"), asset: ref_full,
+        filename: pc_no_str() });
+    let ref_bare: PcAsset = pc_empty_asset();
+    ref_bare.source_kind = 3;
+    ref_bare.data = h_s("azure");
+    ref_bare.extra = h_s("file-2");
+    cases = h_push_asset_case(cases, HAssetCase { name: h_s("ref_bare"), asset: ref_bare,
+        filename: pc_some_str(h_s("f")) });
+    return cases;
+}
+fn h_asset_cases_2(cases: Vec<HAssetCase>) -> Vec<HAssetCase> {
+    return cases;
+}
+fn h_section_window_assets() {
+    let cases: Vec<HAssetCase> = h_asset_cases_2(h_asset_cases_1(h_asset_cases_0()));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_raw(pc_cat(h_s("media_json_"), cases[i].name),
+            h_json(pc_media_part_json(cases[i].asset,
+                cases[i].filename)));
+        let part: PcContentPart = pc_empty_content_part();
+        part.kind = 1;
+        part.asset = cases[i].asset;
+        if cases[i].filename.has {
+            part.kind = part.kind + 2;
+            part.text = cases[i].filename.value;
+        };
+        part.kind = part.kind + 4;
+        let native_fields: Vec<JsonField> = Vec::new();
+        native_fields.push(h_field("x", Json::Int(1)));
+        part.native = Json::Obj(native_fields);
+        h_raw(pc_cat(h_s("content_json_"), cases[i].name),
+            h_json(pc_content_part_json(part)));
+        i = i + 1;
+    }
+    let text_part: PcContentPart = pc_empty_content_part();
+    text_part.kind = 0;
+    text_part.text = h_s("hi\n");
+    h_raw(h_s("content_json_text"),
+        h_json(pc_content_part_json(text_part)));
+}
+fn h_section_window_parts() {
+    let part_cases: Vec<HPartJsonCase> = Vec::new();
+    part_cases.push(HPartJsonCase { name: h_s("enc_id"), part: PcPart {
+        provider: h_s("openai"), id: pc_some_str(h_s("c1")),
+        repr_kind: 0, repr_text: pc_some_str(h_s("ENC")) } });
+    part_cases.push(HPartJsonCase { name: h_s("enc_noid"), part: PcPart {
+        provider: h_s("xai"), id: pc_no_str(), repr_kind: 0,
+        repr_text: pc_some_str(h_s("")) } });
+    part_cases.push(HPartJsonCase { name: h_s("summary"), part: PcPart {
+        provider: h_s("azure"), id: pc_some_str(h_s("c2")),
+        repr_kind: 1, repr_text: pc_some_str(h_s("sum text")) } });
+    part_cases.push(HPartJsonCase { name: h_s("summary_none"),
+        part: PcPart {
+            provider: h_s("azure"), id: pc_no_str(), repr_kind: 1,
+            repr_text: pc_no_str() } });
+    let k: i64 = 0;
+    while k < len(part_cases) {
+        h_raw(pc_cat(h_s("checkpoint_json_"), part_cases[k].name),
+            h_json(pc_checkpoint_json(part_cases[k].part)));
+        k = k + 1;
+    }
+}
+fn h_window_user() -> PcReplacement {
+    let user: PcReplacement = pc_empty_replacement();
+    user.kind = 2;
+    let up1: PcContentPart = pc_empty_content_part();
+    up1.kind = 0;
+    up1.text = h_s("q");
+    user.parts = pc_push_content_part(user.parts, up1);
+    let up2: PcContentPart = pc_empty_content_part();
+    up2.kind = 1;
+    up2.asset = pc_media_base64(h_s("AA=="), h_s("image/png"));
+    user.parts = pc_push_content_part(user.parts, up2);
+    return user;
+}
+fn h_window_0() -> Vec<PcReplacement> {
+    let window: Vec<PcReplacement> = Vec::new();
+    window = pc_push_replacement(window, h_window_user());
+    let reasoning: PcReplacement = pc_empty_replacement();
+    reasoning.kind = 1;
+    reasoning.part.provider = h_s("think");
+    reasoning.part.id = pc_some_str(h_s("r1"));
+    reasoning.part.repr_text = pc_some_str(h_s("RE"));
+    window = pc_push_replacement(window, reasoning);
+    let reasoning2: PcReplacement = pc_empty_replacement();
+    reasoning2.kind = 1;
+    
+    window = pc_push_replacement(window, reasoning2);
+    return window;
+}
+fn h_window_1(window: Vec<PcReplacement>) -> Vec<PcReplacement> {
+    let compaction: PcReplacement = pc_empty_replacement();
+    compaction.kind = 0;
+    compaction.part = PcPart {
+        provider: h_s("openai"), id: pc_some_str(h_s("c1")),
+        repr_kind: 0, repr_text: pc_some_str(h_s("ENC")),
+    };
+    window = pc_push_replacement(window, compaction);
+    let assistant: PcReplacement = pc_empty_replacement();
+    assistant.kind = 3;
+    assistant.part.provider = h_s("final answer");
+    window = pc_push_replacement(window, assistant);
+    let empty_user: PcReplacement = pc_empty_replacement();
+    empty_user.kind = 2;
+    window = pc_push_replacement(window, empty_user);
+    return window;
+}
+fn h_window_2(window: Vec<PcReplacement>) -> Vec<PcReplacement> {
+    return window;
+}
+fn h_section_window() {
+    h_section_window_assets();
+    h_section_window_parts();
+    let window: Vec<PcReplacement> = h_window_2(h_window_1(h_window_0()));
+    h_raw(h_s("window_json"),
+        h_json(Json::Arr(pc_replacement_window_json(&window))));
+    let empty_window: Vec<PcReplacement> = Vec::new();
+    h_raw(h_s("window_json_empty"),
+        h_json(Json::Arr(pc_replacement_window_json(&empty_window))));
+}
+
+fn main() {
+    h_section_caps();
+    h_section_transport();
+    h_section_urls();
+    h_section_endpoint_body();
+    h_section_replacement();
+    h_section_replacement_items();
+    h_section_parse_endpoint();
+    h_section_compact_endpoint();
+    h_section_trigger_body();
+    h_section_trigger_payloads();
+    h_section_compact_trigger();
+    h_section_dispatch();
+    h_section_window();
+    println("done=1");
+}
