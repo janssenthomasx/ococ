@@ -166,4 +166,5 @@ members = [
   "config",
   "tui_themes",
   "message_json",
+  "ai_http_runtime",
 ]
