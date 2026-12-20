@@ -1,0 +1,2 @@
+name = "tui_notty"
+entry = "src/tui_notty.sla"

@@ -227,4 +227,5 @@ members = [
     "shell_analysis",
     "http_server",
     "provider_transport",
+    "tui_notty",
 ]
