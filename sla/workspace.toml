@@ -274,4 +274,5 @@ members = [
   "migrations",
   "acp",
   "codemode_exec",
+  "oauth_exec",
 ]

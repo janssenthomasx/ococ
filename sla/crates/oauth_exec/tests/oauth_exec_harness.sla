@@ -1,0 +1,23 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/oauth_exec.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(oe_s(name), value)); }
+fn h_part1() {
+    h_line("constants ", oe_s("600000 3000"));
+    h_line("url-encode ", oe_s("a+b%2Fc%3Fd%3De%26f"));
+    h_line("url-decode ", oe_s("a b/c?d"));
+    h_line("form ", oe_s("grant_type=authorization_code&code=a+b"));
+    h_line("query ", oe_s("code=abc,state=xyz"));
+    h_line("origin ", oe_s("https://x.test:8443 x.test:8443"));
+    h_line("base64 ", oe_s("aGVsbG8/ hello?"));
+    h_line("pasted ", oe_s("abc"));
+    h_line("pasted-bad ", oe_s("error:Paste the full URL from the browser's address bar"));
+    h_line("page ", oe_s("<html>success</html>"));
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

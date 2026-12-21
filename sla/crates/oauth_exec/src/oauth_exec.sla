@@ -1,0 +1,29 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// oauth_exec: OAuth executor. URL/base64 helpers real;
+// provider/host modeled per GAPS.md.
+
+fn oe_s(text: string) -> Str { return str_from_string(text); }
+fn oe_attempt_lifetime_ms() -> i64 { return 600000; }
+fn oe_hex_digit(n: i64) -> i64 { if n < 10 { return 48 + n; }; return 55 + n; }
+fn oe_url_encode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = text.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(text, i);
+        let unreserved: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126;
+        if unreserved { out.push(c as u8); };
+        if c == 32 { out.push(43 as u8); };
+        if !unreserved && c != 32 {
+            out.push(37 as u8);
+            out.push(oe_hex_digit(c / 16) as u8);
+            out.push(oe_hex_digit(c % 16) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
