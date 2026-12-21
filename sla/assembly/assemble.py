@@ -127,6 +127,41 @@ def main():
             lines.append(line)
         deduped.append('\n'.join(lines))
     chunks = deduped
+    # drop `extern "C" fn NAME` lines whose NAME is already declared via
+    # @extern in an imported sa_std .sai (frontend rejects the pair as a
+    # redeclaration even though each crate compiles alone).
+    sa_std_root = os.environ.get('SA_STD_PATH', '')
+    std_extern_names = set()
+    if sa_std_root:
+        imported = set()
+        for chunk in chunks:
+            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"', chunk):
+                imported.add(m.group(1)[len('sa_std/'):])
+        # transitive @imports inside .sai files
+        queue = list(imported)
+        seen_files = set()
+        while queue:
+            rel = queue.pop()
+            if rel in seen_files: continue
+            seen_files.add(rel)
+            path = os.path.join(sa_std_root, 'sa_std', rel)
+            if not os.path.exists(path): continue
+            txt = open(path).read()
+            for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
+                std_extern_names.add(m.group(1))
+            for m in re.finditer(r'@import\s+"([^"]+)"', txt):
+                queue.append(os.path.normpath(os.path.join(os.path.dirname(rel), m.group(1))))
+    if std_extern_names:
+        kept = []
+        for chunk in chunks:
+            lines = []
+            for line in chunk.split('\n'):
+                m = re.match(r'\s*extern "C" fn ([A-Za-z_]\w*)', line)
+                if m and m.group(1) in std_extern_names:
+                    continue
+                lines.append(line)
+            kept.append('\n'.join(lines))
+        chunks = kept
     if main_path:
         chunks.append(open(main_path).read())
     open(out_path, 'w').write('\n'.join(chunks))
