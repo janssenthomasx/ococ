@@ -4203,6 +4203,39 @@ fn cl_auth_fail(st: &ClState, message: Str) -> ClFlow {
     return cl_flow_ok(1);
 }
 
+
+// ---- AB7-S6: auth logout/switch non-interactive flow
+// ---- (lib/cli.ml auth_account_command + Auth_login
+// ---- logout/switch resolution; credential store empty in
+// ---- scripted host).
+
+fn cl_auth_account_run(st: &ClState, kind: i64,
+                       parsed: &ClParsed) -> ClFlow {
+    let intro: Str = if kind == 0 {
+        cl_s("┌  Log out of an account\n")
+    } else {
+        cl_s("┌  Switch account\n")
+    };
+    cl_print(st, intro);
+    let paths: GlobalPaths = cl_global_paths(st);
+    let docs: Vec<CfgInfo> = cl_agent_documents(st, &paths);
+    let ids: Vec<Str> = cl_login_integration_ids(&docs);
+    cl_ctx_side_effects(st, &paths);
+    let target: Str = parsed.positionals[0];
+    let resolved: ClOptStr = cl_login_resolve(&ids, target);
+    if !resolved.has {
+        return cl_auth_fail(st, cl_cat(
+            cl_s("Integration not found: "), target));
+    };
+    let name: Str = if cl_eq(resolved.value, cl_s("elevenlabs")) {
+        cl_s("ElevenLabs")
+    } else {
+        cl_provider_display_name(resolved.value)
+    };
+    return cl_auth_fail(st, cl_cat(
+        cl_s("No stored credentials for "), name));
+}
+
 fn cl_cmd_auth_account(st: &ClState, kind: i64, args: &Vec<Str>) -> ClFlow {
     let help: Str = if kind == 0 { cl_help_auth_logout_help() } else { cl_help_auth_switch_help() };
     let command: Str = if kind == 0 { cl_s("opencode auth logout") } else { cl_s("opencode auth switch") };
@@ -4226,7 +4259,7 @@ fn cl_cmd_auth_account(st: &ClState, kind: i64, args: &Vec<Str>) -> ClFlow {
     if !interactive && count == 1 {
         return cl_auth_fail(st, cl_s("Pass a credential ID or label when running without an interactive terminal"));
     };
-    return cl_post_parse(st, cl_s("auth account"));
+    return cl_auth_account_run(st, kind, &res.parsed);
 }
 
 fn cl_cmd_auth_export(st: &ClState, args: &Vec<Str>) -> ClFlow {

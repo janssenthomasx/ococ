@@ -624,6 +624,10 @@ let setups : (string * setup) list = [
   ("ab7-auth-login-answer", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-auth-login-key", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-auth-login-key-answer", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-logout", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-logout-bogus", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-switch", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-switch-bogus", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
 ]
 
 let bodies : (string * (unit -> int)) list = [
@@ -3369,5 +3373,17 @@ let bodies : (string * (unit -> int)) list = [
   );
   ("ab7-auth-login-key-answer", fun () ->
     Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "anthropic"; "--method"; "key"; "--answer"; "sk-ant-test"]))
+  );
+  ("ab7-auth-logout", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "logout"; "openai"; "cred-1"]))
+  );
+  ("ab7-auth-logout-bogus", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "logout"; "bogus-xyz"; "cred-1"]))
+  );
+  ("ab7-auth-switch", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "switch"; "openai"; "cred-1"]))
+  );
+  ("ab7-auth-switch-bogus", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "switch"; "bogus-xyz"; "cred-1"]))
   );
 ]
