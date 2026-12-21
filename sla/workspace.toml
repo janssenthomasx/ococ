@@ -278,4 +278,5 @@ members = [
   "runner_provider",
   "tui_screens",
   "tui_sidebar",
+  "cli",
 ]

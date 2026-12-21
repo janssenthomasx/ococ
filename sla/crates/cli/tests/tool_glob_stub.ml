@@ -1,0 +1,19 @@
+let default_search_limit = 100
+type permission_request = { action : string; resources : string list; save : string list option; metadata : (string * Message.json) list }
+let resolve ~cwd path = if String.length path > 0 && path.[0] = '/' then path else cwd ^ "/" ^ path
+let external_request ?project_directory:_ ~cwd:_ ~kind:_ _absolute = []
+let opt_text name = function Some v -> [(name, Message.String v)] | None -> []
+let opt_bool name = function Some v -> [(name, Message.Bool v)] | None -> []
+let opt_int name = function Some v -> [(name, Message.Int v)] | None -> []
+let basename path = match String.rindex_opt path '/' with Some i -> String.sub path (i+1) (String.length path - i - 1) | None -> path
+let dirname path = match String.rindex_opt path '/' with Some i -> String.sub path 0 i | None -> "."
+let trim = String.trim
+let normalize path = path
+let normalize_entry_path path = path
+let relative_to ~from:_ path = path
+let path_type _path = Some "directory"
+let invalid_glob_message _stderr = None
+let find_rg () = None
+type rg_outcome = { timed_out : bool; code : int; stderr : string; lines : string list }
+let run_rg ~cwd:_ ~args:_ ~max_items:_ ~is_item:_ : (rg_outcome, string) result = Error "stub"
+let timeout_message = "timed out"

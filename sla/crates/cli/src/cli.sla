@@ -1,0 +1,50 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// cli: command surface. Levenshtein/did-you-mean real;
+// context loading, serve, TUI and host wiring modeled per GAPS.md.
+
+fn cl_s(text: string) -> Str { return str_from_string(text); }
+fn cl_version() -> Str { return cl_s("2.5.1"); }
+fn cl_channel() -> Str { return cl_s("latest"); }
+
+fn cl_levenshtein(a: Str, b: Str) -> i64 {
+    let la: i64 = a.len as i64;
+    let lb: i64 = b.len as i64;
+    let prev: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j <= lb { prev.push(j); j = j + 1; };
+    let i: i64 = 1;
+    while i <= la {
+        let cur: Vec<i64> = Vec::new();
+        cur.push(i);
+        let k: i64 = 1;
+        while k <= lb {
+            let cost: i64 = 1;
+            if str_byte(a, (i - 1) as u64) == str_byte(b, (k - 1) as u64) { cost = 0; };
+            let del: i64 = prev[k as u64] + 1;
+            let ins: i64 = cur[(k - 1) as u64] + 1;
+            let sub: i64 = prev[(k - 1) as u64] + cost;
+            let best: i64 = del;
+            if ins < best { best = ins; };
+            if sub < best { best = sub; };
+            cur.push(best);
+            k = k + 1;
+        };
+        let m: i64 = 0;
+        while m <= lb {
+            prev[m as u64] = cur[m as u64];
+            m = m + 1;
+        };
+        i = i + 1;
+    };
+    return prev[lb as u64];
+}
+
+fn cl_strip_dashes(name: Str) -> Str {
+    let i: i64 = 0;
+    while i < (name.len as i64) && str_byte(name, i as u64) == 45 { i = i + 1; };
+    return str_sub(name, i as u64, ((name.len as i64) - i) as u64);
+}

@@ -1,0 +1,15 @@
+type delivery = Steer | Queue
+type pending_prompt = { pending_text : string; pending_files : Message.json list; pending_admitted_at : int64; pending_session_id : string; pending_id : string; pending_delivery : delivery }
+type state = { workspace_recovery : bool }
+type dialog = Connect | Mcps
+type action = Continue | Cancel
+let notify_goal_changed ~session_id:_ _goal = ()
+let open_after_sign_in state _integration_id = state
+let open_connect_auto state _integration = (state, Continue)
+let open_dialog state _dialog = state
+let pending_prompt _t = None
+let server_command_hook : (session_id:string -> name:string -> args:string -> (string option, string) result option) ref = ref (fun ~session_id:_ ~name:_ ~args:_ -> None)
+let set_goal_command_hook (_f : session_id:string -> text:string -> files:Message.json list -> mentions:Message.json list -> delivery:[`Steer|`Queue] -> (bool, string) result) = ()
+let set_integrations state _integrations = state
+let take_goal_submit ~session_id:_ = ([], [], `Steer)
+let workspace_recovery state = state.workspace_recovery

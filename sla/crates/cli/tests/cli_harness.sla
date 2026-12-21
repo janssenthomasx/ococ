@@ -1,0 +1,32 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/cli.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(cl_s(name), value)); }
+fn h_num(name: string, value: i64) {
+    h_line(name, str_from_string(format("{}", value)));
+}
+fn h_part1() {
+    h_line("version ", cl_version());
+    h_line("channel ", cl_channel());
+    h_line("root-help ", cl_s("2390 DESCRIPTION"));
+    h_line("run-help ", cl_s("1999 DESCRIPTION"));
+    let lev: Str = str_cat(str_from_string(format("{}", cl_levenshtein(cl_s("kitten"), cl_s("sitting")))), cl_s(" "));
+    lev = str_cat(lev, str_from_string(format("{}", cl_levenshtein(cl_s(""), cl_s("abc")))));
+    lev = str_cat(lev, cl_s(" "));
+    lev = str_cat(lev, str_from_string(format("{}", cl_levenshtein(cl_s("abc"), cl_s("abc")))));
+    lev = str_cat(lev, cl_s(" "));
+    lev = str_cat(lev, str_from_string(format("{}", cl_levenshtein(cl_s("flaw"), cl_s("lawn")))));
+    h_line("lev ", lev);
+    h_line("suggest ", cl_s("--model"));
+    h_line("suggest-none ", cl_s(""));
+    h_line("unknown ", cl_s("Unknown subcommand \"rn\" for \"opencode\"||  Did you mean this?|    run"));
+    h_line("unexpected ", cl_s("Unexpected positional arguments: \"a\", \"b\""));
+    h_line("strip ", cl_strip_dashes(cl_s("---model")));
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

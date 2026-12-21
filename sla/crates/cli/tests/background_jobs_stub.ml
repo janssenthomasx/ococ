@@ -1,0 +1,20 @@
+let register_blocking ~session_id:_ ~id:_ ~type_:_ ~title:_ = ref false
+let unregister_blocking _id = ()
+let background_all _session_id = []
+let background_synthetic_text _jobs = ""
+type status = Running | Completed | Error_status | Cancelled
+type kind = Shell | Codemode | Subagent | Image | Video
+type job = { id : string; session_id : string; status : status; kind : kind; claimed : bool; quiet_cancelled : bool; command : string option; path : string option; model : string option; started_at : float; completed_at : float option; body : string; notice_metadata : (string * Json.t) list ref }
+type cancel_outcome = Cancelled_now | Already_finished | Missing
+let list _session_id : job list = []
+let find _session_id _id : job option = None
+let cancel _session_id _id = Missing
+let cancel_session _session_id = ()
+let claim _job = ()
+let kind_to_string = function Shell -> "shell" | Codemode -> "codemode" | Subagent -> "subagent" | Image -> "image" | Video -> "video"
+let status_to_string = function Running -> "running" | Completed -> "completed" | Error_status -> "error" | Cancelled -> "cancelled"
+let all_running () = []
+let register ~session_id ~kind ~id ~path ?model ?cancel:_ () = { id; session_id; status=Running; kind; claimed=false; quiet_cancelled=false; command=None; path=Some path; model; started_at=0.; completed_at=None; body=""; notice_metadata=ref [] }
+let settle _job _status _body = ()
+let notify_hook : (job -> unit) option ref = ref None
+let updated_hook : (job -> unit) option ref = ref None
