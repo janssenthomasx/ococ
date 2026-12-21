@@ -270,4 +270,6 @@ members = [
   "sqlite_store",
   "tui_input",
   "ai_loop",
+  "oauth_exec",
+  "tui_message",
 ]
