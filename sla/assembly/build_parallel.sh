@@ -74,17 +74,21 @@ for i in $(seq 0 $((K-1))); do grep -q "FAILED" "$WORK/obj/unit$i.log" && FAIL=1
 tlog "units done"
 
 # 3. runtime.o (cached by extern-set hash)
-cat "$WORK"/obj/unit*.x.sa > "$WORK/all.sa"
-python3 - "$WORK/all.sa" "$WORK/runtime.sa" <<'PY'
-import re, sys
-src = open(sys.argv[1]).read()
+python3 - "$WORK" "$WORK/runtime.sa" <<'PY'
+import re, sys, glob
 externs, seen = [], set()
-for line in src.splitlines():
-    if line.startswith("@extern "):
-        name = line.split("(")[0].split()[-1]
-        if name not in seen: seen.add(name); externs.append(line)
-m = re.search(r"@main\(\)\s*->\s*(\w+)", src)
-sig = m.group(1) if m else "void"
+sig = "void"
+for path in sorted(glob.glob(sys.argv[1] + "/obj/unit*.x.sa")):
+    with open(path) as f:
+        for line in f:
+            if line.startswith("@extern "):
+                name = line.split("(")[0].split()[-1]
+                if name not in seen: seen.add(name); externs.append(line.rstrip("\n"))
+            elif line.startswith("@main"):
+                m = re.search(r"@main\(\)\s*->\s*(\w+)", line)
+                if m: sig = m.group(1)
+            elif line.strip() and not line.startswith("//"):
+                break
 open(sys.argv[2], "w").write("\n".join([f"@extern main() -> {sig}"] + externs) + "\n")
 PY
 rkey=$(sha256sum "$WORK/runtime.sa" | cut -c1-16)
