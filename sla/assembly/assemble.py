@@ -28,13 +28,14 @@ def defined_symbols(text):
 
 def rename_outside_strings(text, mapping):
     # split keeping string literals and line comments intact
+    if not mapping:
+        return text
+    pat = re.compile(r'\b(' + '|'.join(re.escape(s) for s in sorted(mapping, key=len, reverse=True)) + r')\b')
     parts = re.split(r'("(?:[^"\\]|\\.)*"|//[^\n]*)', text)
     for i, p in enumerate(parts):
         if p.startswith('"') or p.startswith('//'):
             continue
-        for sym, new in mapping.items():
-            p = re.sub(r'\b' + re.escape(sym) + r'\b', new, p)
-        parts[i] = p
+        parts[i] = pat.sub(lambda m: mapping[m.group(1)], p)
     return ''.join(parts)
 
 def main():
@@ -59,6 +60,13 @@ def main():
     def prefix(p):
         return os.path.splitext(os.path.basename(p))[0] + '__'
     chunks = []
+    # symbol -> defining files (precomputed once; was O(n^2) per file)
+    def_count = {}
+    unique_owner = {}
+    for q in order:
+        for s in defs[q]:
+            def_count[s] = def_count.get(s, 0) + 1
+            unique_owner[s] = q
     for p in order:
         text = re.sub(r'@import\s+"(?!(?:sa_std)/)[^"]+"\s*;?\n?', '', texts[p])
         mapping = {}
@@ -70,11 +78,12 @@ def main():
             for s in defs.get(imp, ()):
                 mapping.setdefault(s, prefix(imp) + s)
         # transitive: symbols defined exactly once in the closure
-        for q in order:
-            if q == p: continue
-            for s in defs[q]:
-                if sum(s in defs[r] for r in order) == 1:
-                    mapping.setdefault(s, prefix(q) + s)
+        for s, q in unique_owner.items():
+            if q != p and def_count[s] == 1:
+                mapping.setdefault(s, prefix(q) + s)
+        # restrict to words actually present in this file (big speedup)
+        words = set(re.findall(r'[A-Za-z_]\w*', text))
+        mapping = {s: n for s, n in mapping.items() if s in words}
         chunks.append('// ---- ' + os.path.relpath(p, ROOT) + ' ----\n' +
                       rename_outside_strings(text, mapping))
     if main_path:

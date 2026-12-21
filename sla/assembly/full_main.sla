@@ -1,0 +1,64 @@
+// Whole-program assembly entry (full link smoke).
+// Reads real argv/env via sa_std, builds the cli model state,
+// runs cli__cl_run, flushes modeled stdout/stderr to real fds.
+// Boundary: cli crate is a pure model (virtual fs/clock); real-fs
+// bridging is out of scope for this smoke. Help/version paths only
+// touch the virtual fs.
+@import "sa_std/env.sai"
+@import "sa_std/io/io.sai"
+
+fn fm_buf_str(h: u64) -> Str {
+    if h == 0 { return cli__cl_s(""); };
+    return Str { ptr: sa_env_buffer_data(h) as u64, len: sa_env_buffer_len(h) };
+}
+
+fn fm_env_or(name: Str, fallback: Str) -> Str {
+    let h: u64 = sa_env_get(name.ptr as ptr, name.len);
+    if h == 0 { return fallback; };
+    return fm_buf_str(h);
+}
+
+fn fm_write_err(s: Str) {
+    let h: u64 = sa_io_stderr();
+    let rc: i32 = sa_io_write_all(h, s.ptr as ptr, s.len);
+    let rc2: i32 = sa_io_flush(h);
+}
+
+fn fm_argv() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let raw: Str = fm_buf_str(sa_env_args_json());
+    let parsed: Option<json__JsonT> = json__jsonm_parse(raw);
+    match parsed {
+        Some(v) => {
+            match v {
+                json__JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < items.len() as i64 {
+                        match json__json_as_string(&items[i]) {
+                            Some(s) => { out.push(s); },
+                            None => { out.push(cli__cl_s("")); },
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {},
+            };
+        },
+        None => {},
+    };
+    if out.len() as i64 == 0 { out.push(cli__cl_s("opencode")); };
+    return out;
+}
+
+fn main() -> i64 {
+    let home: Str = fm_buf_str(sa_env_home_dir());
+    let st: cli__ClState = cli__cl_state_new(home);
+    cli__cl_env_set(&st, cli__cl_s("HOME"), home);
+    cli__cl_env_set(&st, cli__cl_s("PATH"), fm_env_or(cli__cl_s("PATH"), cli__cl_s("/usr/bin:/bin")));
+    cli__cl_env_set(&st, cli__cl_s("TMPDIR"), fm_env_or(cli__cl_s("TMPDIR"), cli__cl_s("/tmp")));
+    let argv: Vec<Str> = fm_argv();
+    let code: i64 = cli__cl_run(&st, &argv);
+    str_util__str_print(st.out);
+    fm_write_err(st.err);
+    return code;
+}
