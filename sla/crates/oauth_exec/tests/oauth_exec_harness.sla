@@ -1,0 +1,1934 @@
+// Differential harness for the oauth_exec crate. Mirrors
+// oauth_exec_oracle.ml line for line: same scenarios, same
+// printed lines, same normalization (generated state/nonce/
+// verifier/challenge/host-id/port/client-secret masked,
+// PKCE recomputed, DPoP signatures verified).
+@import "../src/oauth_exec.sla"
+@import "sa_std/env.sai"
+
+fn now0() -> i64 { return 1700000000000; }
+
+fn ln(name: Str, value: Str) {
+    str_println(oe_cat3(name, oe_s("="), value));
+}
+
+fn section(name: Str) {
+    str_println(oe_cat2(oe_s("## "), name));
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return oe_s("true"); };
+    return oe_s("false");
+}
+
+fn istr(v: i64) -> Str { return oe_int_str(v); }
+
+fn opt_str(o: Option<Str>) -> Str {
+    match o {
+        Some(v) => { return oe_cat2(oe_s("some:"), v); },
+        None => { return oe_s("none"); }
+    }
+    return oe_s("none");
+}
+
+fn delta(v: i64) -> Str {
+    if v == 0 { return oe_s("0"); };
+    return oe_cat2(oe_s("+"), istr(v - now0()));
+}
+
+fn mask_verifier_runs(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let needle: Str = oe_s("code_verifier=");
+    let nl: i64 = oe_len(needle);
+    let i: i64 = 0;
+    while i < oe_len(s) {
+        if i + nl <= oe_len(s) && oe_eq(oe_sub(s, i, nl), needle) {
+            let j: i64 = 0;
+            while j < nl {
+                out.push(oe_byte(needle, j) as u8);
+                j = j + 1;
+            }
+            i = i + nl;
+            let start: i64 = i;
+            while i < oe_len(s) && oe_is_b64url_char(oe_byte(s, i)) {
+                i = i + 1;
+            }
+            if i > start {
+                let tag: Str = oe_s("{verifier}");
+                let k: i64 = 0;
+                while k < oe_len(tag) {
+                    out.push(oe_byte(tag, k) as u8);
+                    k = k + 1;
+                }
+            };
+        } else {
+            out.push(oe_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn oe_is_b64url_char(c: i64) -> bool {
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 97 && c <= 122 { return true; };
+    if c >= 48 && c <= 57 { return true; };
+    if c == 45 || c == 95 { return true; };
+    return false;
+}
+
+fn mask(env: &OeEnv, s: Str) -> Str {
+    let out: Str = s;
+    if oe_len(env.sub.gen_state) > 0 {
+        out = oe_replace_all(out, env.sub.gen_state, oe_s("{state}"));
+    };
+    if oe_len(env.sub.gen_nonce) > 0 {
+        out = oe_replace_all(out, env.sub.gen_nonce, oe_s("{nonce}"));
+    };
+    if oe_len(env.sub.gen_verifier) > 0 {
+        out = oe_replace_all(out, env.sub.gen_verifier, oe_s("{verifier}"));
+    };
+    out = mask_verifier_runs(out);
+    if oe_len(env.sub.gen_challenge) > 0 {
+        out = oe_replace_all(out, env.sub.gen_challenge, oe_s("{challenge}"));
+    };
+    if oe_len(env.sub.gen_host_id) > 0 {
+        out = oe_replace_all(out, env.sub.gen_host_id, oe_s("{host_id}"));
+        out = oe_replace_all(out, oe_replace_all(env.sub.gen_host_id, oe_s(":"), oe_s("%3A")), oe_s("{host_id}"));
+    };
+    out = oe_replace_all(out, oe_google_client_secret(), oe_s("{secret}"));
+    let i: i64 = 0;
+    while i < len(env.sub.servers) {
+        let p: Str = istr(env.sub.servers[i].port);
+        out = oe_replace_all(out, oe_cat3(oe_s(":"), p, oe_s("/")), oe_s(":{port}/"));
+        out = oe_replace_all(out, oe_cat3(oe_s("%3A"), p, oe_s("%2F")), oe_s("%3A{port}%2F"));
+        out = oe_replace_all(out, oe_cat3(oe_s(":"), p, oe_s("\"")), oe_s(":{port}\""));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn show_meta(env: &OeEnv, has: bool, fields: &Vec<JsonTField>) -> Str {
+    if !has { return oe_s("-"); };
+    let out: Str = json_t_to_string(JsonT::JObject(json_t_clone_fields(fields)));
+    match json_find_in_fields(oe_s("dpopKey"), fields) {
+        Some(k) => {
+            match oe_jstring(&k, oe_s("x")) {
+                Some(x) => { out = oe_replace_all(out, x, oe_cat3(oe_s("{x"), istr(oe_len(x)), oe_s("}"))); },
+                None => {}
+            }
+            match oe_jstring(&k, oe_s("y")) {
+                Some(y) => { out = oe_replace_all(out, y, oe_cat3(oe_s("{y"), istr(oe_len(y)), oe_s("}"))); },
+                None => {}
+            }
+            match oe_jstring(&k, oe_s("d")) {
+                Some(d) => { out = oe_replace_all(out, d, oe_cat3(oe_s("{d"), istr(oe_len(d)), oe_s("}"))); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return mask(env, out);
+}
+
+fn show_cred(env: &OeEnv, v: &OeCredValue) -> Str {
+    if v.kind == 0 {
+        return oe_cat4(oe_s("key("), v.key, oe_s(","), oe_cat2(show_meta(env, v.has_metadata, &v.metadata), oe_s(")")));
+    };
+    if v.kind == 2 {
+        return oe_cat4(oe_s("external("), v.method_id, oe_s(","), oe_cat2(show_meta(env, v.has_metadata, &v.metadata), oe_s(")")));
+    };
+    let out: Str = oe_s("oauth(");
+    out = oe_cat2(out, v.method_id);
+    out = oe_cat2(out, oe_s(","));
+    out = oe_cat2(out, v.refresh);
+    out = oe_cat2(out, oe_s(","));
+    out = oe_cat2(out, v.access);
+    out = oe_cat2(out, oe_s(","));
+    out = oe_cat2(out, delta(v.expires));
+    out = oe_cat2(out, oe_s(","));
+    out = oe_cat2(out, show_meta(env, v.has_metadata, &v.metadata));
+    return oe_cat2(out, oe_s(")"));
+}
+
+fn show_attempt(env: &OeEnv, r: &OeAttemptResult) {
+    if !r.ok {
+        ln(oe_s("connect"), oe_cat3(oe_s("err:"), r.err, oe_cat2(oe_s("|raised="), bstr(r.raised))));
+        return;
+    };
+    ln(oe_s("connect"), oe_s("ok"));
+    ln(oe_s("attempt.id"), oe_cat3(oe_s("len"), istr(oe_len(r.attempt.attempt_id)), oe_cat2(oe_s("|prefix="), oe_sub(r.attempt.attempt_id, 0, 4))));
+    ln(oe_s("attempt.url"), mask(env, r.attempt.url));
+    ln(oe_s("attempt.instructions"), mask(env, r.attempt.instructions));
+    ln(oe_s("attempt.mode"), r.attempt.mode);
+    ln(oe_s("attempt.paste"), bstr(r.attempt.paste));
+    ln(oe_s("attempt.notice"), oe_cat3(bstr(r.attempt.has_notice), oe_s(":"), mask(env, r.attempt.notice)));
+    ln(oe_s("attempt.created"), delta(r.attempt.created_ms));
+    ln(oe_s("attempt.expires"), delta(r.attempt.expires_ms));
+}
+
+fn status_str(s: &AlAttemptStatus) -> Str {
+    if s.kind == 0 { return oe_s("pending"); };
+    if s.kind == 1 { return oe_s("complete"); };
+    if s.kind == 2 { return oe_cat2(oe_s("failed:"), s.message); };
+    return oe_s("expired");
+}
+
+fn show_status(env: &OeEnv, exec: &OeExecutor, integration_id: Str, attempt_id: Str, tag: Str) {
+    let r: AlAttemptStatusResult = oe_oauth_status(env, exec, integration_id, attempt_id);
+    if !r.ok {
+        ln(tag, oe_cat2(oe_s("err:"), oe_replace_all(r.err, attempt_id, oe_s("{attempt}"))));
+        return;
+    };
+    ln(tag, status_str(&r.status));
+}
+
+fn cmd_status_str(s: &AlCommandStatus) -> Str {
+    if s.kind == 0 {
+        if s.has_message { return oe_cat2(oe_s("pending:"), s.message); };
+        return oe_s("pending");
+    };
+    if s.kind == 1 { return oe_s("complete"); };
+    if s.kind == 2 { return oe_cat2(oe_s("failed:"), s.message); };
+    return oe_s("expired");
+}
+
+fn show_proof(env: &OeEnv, proof: Str) -> Str {
+    let parts: Vec<Str> = oe_split_on_char(proof, 46);
+    if len(parts) != 3 { return oe_s("bad-proof"); };
+    let header: JsonT = JsonT::JNull;
+    match oe_json_of_body(oe_base64url_decode(parts[0])) {
+        Some(j) => { header = j; },
+        None => {}
+    }
+    let claims: JsonT = JsonT::JNull;
+    match oe_json_of_body(oe_base64url_decode(parts[1])) {
+        Some(j) => { claims = j; },
+        None => {}
+    }
+    let x: Str = str_empty();
+    let y: Str = str_empty();
+    match json_find(oe_s("jwk"), &header) {
+        Some(jwk) => {
+            match oe_jstring(&jwk, oe_s("x")) {
+                Some(v) => { x = v; },
+                None => {}
+            }
+            match oe_jstring(&jwk, oe_s("y")) {
+                Some(v) => { y = v; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    let key: OeDpopKey = OeDpopKey { x: x, y: y, d: str_empty() };
+    let signing: Str = oe_cat3(parts[0], oe_s("."), parts[1]);
+    let valid: bool = oe_ecdsa_verify(&key, signing, oe_base64url_decode(parts[2]));
+    let jti: Str = str_empty();
+    match oe_jstring(&claims, oe_s("jti")) {
+        Some(v) => { jti = v; },
+        None => {}
+    }
+    let jti_show: Str = jti;
+    if oe_len(jti) != 43 { jti_show = oe_cat3(oe_s("{jti"), istr(oe_len(jti)), oe_s("}")); };
+    let htu: Str = str_empty();
+    match oe_jstring(&claims, oe_s("htu")) {
+        Some(v) => { htu = v; },
+        None => {}
+    }
+    let iat: i64 = 0;
+    match oe_jint(&claims, oe_s("iat")) {
+        Some(v) => { iat = v; },
+        None => {}
+    }
+    let nonce: Str = oe_s("-");
+    match oe_jstring(&claims, oe_s("nonce")) {
+        Some(v) => { nonce = v; },
+        None => {}
+    }
+    let out: Str = oe_s("dpop[");
+    out = oe_cat2(out, oe_cat2(oe_s("x="), istr(oe_len(x))));
+    out = oe_cat2(out, oe_cat2(oe_s(",y="), istr(oe_len(y))));
+    out = oe_cat2(out, oe_cat2(oe_s(",jti="), jti_show));
+    out = oe_cat2(out, oe_cat2(oe_s(",htu="), htu));
+    out = oe_cat2(out, oe_cat2(oe_s(",iat="), istr(iat)));
+    out = oe_cat2(out, oe_cat2(oe_s(",nonce="), nonce));
+    out = oe_cat2(out, oe_cat2(oe_s(",sig="), bstr(valid)));
+    return oe_cat2(out, oe_s("]"));
+}
+
+fn show_headers(env: &OeEnv, headers: &Vec<OePair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = oe_cat2(out, oe_s("; ")); };
+        let value: Str = headers[i].value;
+        if oe_eq(headers[i].key, oe_s("DPoP")) {
+            value = show_proof(env, value);
+        } else {
+            value = mask(env, value);
+        };
+        out = oe_cat2(out, oe_cat3(headers[i].key, oe_s(": "), value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dump_requests(env: &OeEnv, from: i64) {
+    let i: i64 = from;
+    while i < len(env.requests) {
+        let tag: Str = oe_cat2(oe_s("req"), istr(i));
+        ln(tag, oe_cat3(env.requests[i].meth, oe_s(" "), mask(env, env.requests[i].url)));
+        ln(oe_cat2(tag, oe_s(".headers")), show_headers(env, &env.requests[i].headers));
+        ln(oe_cat2(tag, oe_s(".body")), mask(env, env.requests[i].body));
+        i = i + 1;
+    }
+}
+
+fn dump_saved(env: &OeEnv) {
+    let i: i64 = 0;
+    while i < len(env.saved) {
+        let tag: Str = oe_cat2(oe_s("saved"), istr(i));
+        let label: Str = oe_s("-");
+        if env.saved[i].has_label { label = env.saved[i].label; };
+        ln(tag, oe_cat4(env.saved[i].integration_id, oe_s("|"), label, oe_cat2(oe_s("|"), show_cred(env, &env.saved[i].value))));
+        i = i + 1;
+    }
+    ln(oe_s("saved.count"), istr(len(env.saved)));
+}
+
+fn dump_sleeps(env: &OeEnv) {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(env.sleeps) {
+        if i > 0 { out = oe_cat2(out, oe_s(",")); };
+        out = oe_cat2(out, istr(env.sleeps[i]));
+        i = i + 1;
+    }
+    ln(oe_s("sleeps"), out);
+}
+
+fn dump_storage(env: &OeEnv) {
+    let i: i64 = 0;
+    while i < len(env.storage) {
+        let v: Str = json_t_to_string(json_t_clone(&env.storage[i].value));
+        if oe_contains(oe_s("urn:uuid:"), v) {
+            v = oe_s("{host_id}");
+        };
+        ln(oe_cat2(oe_s("storage."), env.storage[i].key), mask(env, v));
+        i = i + 1;
+    }
+}
+
+fn dump_responses(env: &OeEnv) {
+    ln(oe_s("resp.count"), istr(len(env.sub.responses)));
+    let i: i64 = 0;
+    while i < len(env.sub.responses) {
+        let tag: Str = oe_cat2(oe_s("resp"), istr(i));
+        ln(oe_cat2(tag, oe_s(".bodylen")), istr(oe_len(env.sub.responses[i].body)));
+        ln(tag, oe_cat4(istr(env.sub.responses[i].status), oe_s("|"), env.sub.responses[i].content_type, oe_cat2(oe_s("|"), mask(env, env.sub.responses[i].body))));
+        i = i + 1;
+    }
+}
+
+fn dump_cmdlog(env: &OeEnv) {
+    let i: i64 = 0;
+    while i < len(env.sub.cmd_log) {
+        ln(oe_cat2(oe_s("cmd"), istr(i)), env.sub.cmd_log[i]);
+        i = i + 1;
+    }
+}
+
+fn dump_curllog(env: &OeEnv) {
+    let i: i64 = 0;
+    while i < len(env.sub.curl_log) {
+        ln(oe_cat2(oe_s("curl"), istr(i)), mask(env, env.sub.curl_log[i]));
+        i = i + 1;
+    }
+}
+
+fn dump_all(env: &OeEnv) {
+    dump_requests(env, 0);
+    dump_saved(env);
+    dump_sleeps(env);
+    dump_storage(env);
+    dump_responses(env);
+}
+
+fn no_headers() -> Vec<OePair> { return Vec::new(); }
+
+fn hdrs1(k: Str, v: Str) -> Vec<OePair> {
+    let h: Vec<OePair> = Vec::new();
+    h.push(oe_pair(k, v));
+    return h;
+}
+
+fn push_step(env: &OeEnv, step: OeTransportStep) {
+    env.transport.push(step);
+}
+
+fn answer1(k: Str, v: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(oe_json_field(k, oe_json_string(v)));
+    return f;
+}
+
+fn no_answer() -> Vec<JsonTField> { return Vec::new(); }
+
+fn connect(env: &OeEnv, exec: &OeExecutor, integration: Str, method: Str) -> OeAttemptResult {
+    let empty_ans: Vec<JsonTField> = Vec::new();
+    let r: OeAttemptResult = oe_oauth_connect(env, exec, integration, method, &empty_ans, false, false, str_empty());
+    show_attempt(env, &r);
+    return r;
+}
+
+fn connect_answer(env: &OeEnv, exec: &OeExecutor, integration: Str, method: Str, answer: Vec<JsonTField>) -> OeAttemptResult {
+    let r: OeAttemptResult = oe_oauth_connect(env, exec, integration, method, &answer, true, false, str_empty());
+    show_attempt(env, &r);
+    return r;
+}
+
+fn inject(env: &OeEnv, server_idx: i64, raw: Str) {
+    env.sub.servers[server_idx].queue.push(OeCallbackScript { raw: raw });
+}
+
+fn callback_raw(path: Str) -> Str {
+    return oe_cat3(oe_s("GET "), path, oe_s(" HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\n\r\n"));
+}
+
+fn pkce_check(env: &OeEnv, attempt_url: Str) {
+    let params: Vec<OePair> = oe_query_params(attempt_url);
+    let challenge: Str = str_empty();
+    match oe_param(&params, oe_s("code_challenge")) {
+        Some(c) => { challenge = c; },
+        None => {}
+    }
+    let verifier: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(env.requests) {
+        let body_params: Vec<OePair> = oe_query_params(oe_cat2(oe_s("x?"), env.requests[i].body));
+        match oe_param(&body_params, oe_s("code_verifier")) {
+            Some(v) => { verifier = v; },
+            None => {}
+        }
+        i = i + 1;
+    }
+    if oe_len(verifier) > 0 && oe_len(challenge) > 0 {
+        ln(oe_s("pkce_ok"), bstr(oe_eq(oe_code_challenge(env, verifier), challenge)));
+    };
+}
+
+fn oauth_value(method: Str, refresh: Str, access: Str, expires: i64, has_meta: bool, meta: Vec<JsonTField>) -> OeCredValue {
+    return oe_oauth_credential(method, refresh, access, expires, has_meta, meta);
+}
+
+fn meta1(k: Str, v: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(oe_json_field(k, oe_json_string(v)));
+    return f;
+}
+fn rsa_n_hex() -> Str { return oe_s("C8725EF12317993A066E5BF99B400ED8D27028680D3B111F4DEA0477E39576514BEF2A374441648042082E5E8294953DFE98AB33EAD3669251FC661E14149CC39505F0971D84039BF49A8227354FE7CAA17D542F5EADAABA7BF104BD3FF160FF15D91459999D2D7D162718AFECEA814CF0732ABEBBD7F12DED1F973229D4B7DBF4CE266A92FEF24B1ACDA25F989B9DD1E5F2D0E51744FC080158FFB3B48719665779BDD464874017B80F703BC00E7E436F839F210E410841868CFF3AE1E18A5D820A454293B98D10D1B55CCA71EEB39542998DCD9193A6BDD33653F6FD16EC3D38A8223745DA4258D7B936CE99E6DF02AAE70E37BC5AB62BA75DD6716549593F"); }
+fn rsa_d_hex() -> Str { return oe_s("09ae888a722cfa2034de50bffa313a665ba7c233e06bb9747f216e0cd267ce3ab805b9cec893b60481ebfe3d5f6648dd2136839272e5ba1f1829ae4f069e464226290ec965ca12188ed485b3da1ddd6ecaa510936729d144c7a6c9195104da3008009fbc823076d9835fe90fda4c2b69a9758e9b7edc3bd08193148cfe3b41941ed2fcbac3a18380543b8e482446c9f11f9a2fea45ee4661e67beaf7c31979889617a73ef5d28d7a66b4d4e48dbe6a0b4f2d0845496f3a843bc02bf418fb7261e2893dcf56559b585007cc91019188a2346aaa2d7e07b56b7b5a0abfb3cc8cd24a0101ecf0ab47df8cd491d49fd3f6c8d37ea3b21fa5d1a1b60c003341b35f55"); }
+
+fn add_rsa_key(env: &OeEnv) {
+    env.sub.rsa_keys.push(OeRsaKey { kid: oe_s("test-key-1"), n_hex: rsa_n_hex(), d_hex: rsa_d_hex() });
+}
+
+fn hex_of(s: Str) -> Str {
+    let hex: Str = oe_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < oe_len(s) {
+        let b: i64 = oe_byte(s, i);
+        out.push(oe_byte(hex, b / 16) as u8);
+        out.push(oe_byte(hex, b % 16) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sc_helpers(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("helpers"));
+    ln(oe_s("url_encode.1"), oe_url_encode(oe_s("a b+c/d?e=f&g~h*i_j.k-l")));
+    ln(oe_s("url_encode.2"), oe_url_encode(oe_s("")));
+    ln(oe_s("url_encode.3"), oe_url_encode(oe_s("héllo")));
+    ln(oe_s("url_decode.1"), oe_url_decode(oe_s("a+b%20c%2Fd%zz%4")));
+    ln(oe_s("url_decode.2"), oe_url_decode(oe_s("%41%42%")));
+    let fields: Vec<OePair> = Vec::new();
+    fields.push(oe_pair(oe_s("a b"), oe_s("x&y")));
+    fields.push(oe_pair(oe_s("empty"), str_empty()));
+    fields.push(oe_pair(oe_s("uni"), oe_s("héllo")));
+    ln(oe_s("form_encode"), oe_form_encode(&fields));
+    let params: Vec<OePair> = oe_query_params(oe_s("http://x/cb?a=1&b&c=&a=2&d=x+y%26z#frag"));
+    let i: i64 = 0;
+    while i < len(params) {
+        ln(oe_cat2(oe_s("param."), istr(i)), oe_cat3(params[i].key, oe_s("="), params[i].value));
+        i = i + 1;
+    }
+    ln(oe_s("param.a"), opt_str(oe_param(&params, oe_s("a"))));
+    ln(oe_s("param.zz"), opt_str(oe_param(&params, oe_s("zz"))));
+    ln(oe_s("origin.1"), opt_str(oe_origin_of(oe_s("https://example.com:8443/path?q=1"))));
+    ln(oe_s("origin.2"), opt_str(oe_origin_of(oe_s("http://127.0.0.1:8080/cb"))));
+    ln(oe_s("origin.3"), opt_str(oe_origin_of(oe_s("not-a-url"))));
+    ln(oe_s("origin.4"), opt_str(oe_origin_of(oe_s("https://example.com"))));
+    ln(oe_s("host.1"), opt_str(oe_host_of(oe_s("https://user@example.com:8443/p"))));
+    ln(oe_s("host.2"), opt_str(oe_host_of(oe_s("http://127.0.0.1:8080/cb"))));
+    ln(oe_s("host.3"), opt_str(oe_host_of(oe_s("example.com/path"))));
+    ln(oe_s("b64.1"), oe_base64_encode(oe_s("hello world")));
+    ln(oe_s("b64.2"), oe_base64_encode(oe_s("")));
+    ln(oe_s("b64url_dec.1"), oe_base64url_decode(oe_s("aGVsbG8td29ybGQ")));
+    ln(oe_s("b64url_dec.2"), oe_base64url_decode(oe_s("aGVsbG8td29ybGQ=")));
+    ln(oe_s("b64url_dec.3"), oe_base64url_decode(oe_s("!!!")));
+    ln(oe_s("b64url_dec.4"), hex_of(oe_base64url_decode(oe_s("-_8"))));
+    ln(oe_s("sha256"), hex_of(oe_sha256(oe_s("abc"))));
+    let claims_tok: Str = oe_cat3(oe_base64url(oe_s("{\"alg\":\"none\"}")), oe_s("."), oe_cat2(oe_base64url(oe_s("{\"sub\":\"u1\",\"exp\":123}")), oe_s(".sig")));
+    match oe_jwt_claims(claims_tok) {
+        Some(c) => { ln(oe_s("jwt_claims.1"), json_t_to_string(c)); },
+        None => { ln(oe_s("jwt_claims.1"), oe_s("none")); }
+    }
+    match oe_jwt_claims(oe_s("only.two")) {
+        Some(c) => { ln(oe_s("jwt_claims.2"), json_t_to_string(c)); },
+        None => { ln(oe_s("jwt_claims.2"), oe_s("none")); }
+    }
+    match oe_jwt_claims(oe_s("a.!!!.c")) {
+        Some(c) => { ln(oe_s("jwt_claims.3"), json_t_to_string(c)); },
+        None => { ln(oe_s("jwt_claims.3"), oe_s("none")); }
+    }
+    let tok4: Str = oe_cat3(oe_s("h."), oe_base64url(oe_s("not json")), oe_s(".s"));
+    match oe_jwt_claims(tok4) {
+        Some(c) => { ln(oe_s("jwt_claims.4"), json_t_to_string(c)); },
+        None => { ln(oe_s("jwt_claims.4"), oe_s("none")); }
+    }
+    sc_pasted(env);
+    sc_der(env);
+    ln(oe_s("http_date.1"), opt_i64(oe_parse_http_date(oe_s("Wed, 21 Oct 2015 07:28:00 GMT"))));
+    ln(oe_s("http_date.2"), opt_i64(oe_parse_http_date(oe_s("Wednesday, 21-Oct-15 07:28:00 GMT"))));
+    ln(oe_s("http_date.3"), opt_i64(oe_parse_http_date(oe_s("Wed Oct 21 07:28:00 2015"))));
+    ln(oe_s("http_date.4"), opt_i64(oe_parse_http_date(oe_s("garbage"))));
+    ln(oe_s("http_date.5"), opt_i64(oe_parse_http_date(oe_s("Sun, 06 Nov 1994 08:49:37 GMT"))));
+    ln(oe_s("http_date.6"), opt_i64(oe_parse_http_date(oe_s("Wed, 32 Oct 2015 07:28:00 GMT"))));
+    let id1: Str = oe_identifier_ascending(env);
+    ln(oe_s("identifier"), oe_cat3(oe_s("len"), istr(oe_len(id1)), oe_cat2(oe_s("|hex12="), oe_sub(id1, 0, 12))));
+}
+
+fn opt_i64(o: Option<i64>) -> Str {
+    match o {
+        Some(v) => { return oe_cat2(oe_s("some:"), istr(v)); },
+        None => { return oe_s("none"); }
+    }
+    return oe_s("none");
+}
+
+fn pasted_str(p: OePasted) -> Str {
+    if p.kind == 2 {
+        return oe_cat3(oe_s("code:"), p.code, oe_cat3(oe_s("|params="), istr(len(p.params)), oe_cat2(oe_s("|state="), opt_str(oe_param(&p.params, oe_s("state"))))));
+    };
+    if p.kind == 1 {
+        return oe_cat2(oe_s("provider_error:"), p.err);
+    };
+    return oe_cat2(oe_s("err:"), p.err);
+}
+
+fn sc_pasted(env: &OeEnv) {
+    let st: Str = oe_s("state-123");
+    ln(oe_s("pasted.1"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?code=abc&state=state-123"))));
+    ln(oe_s("pasted.2"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?code=abc&state=wrong"))));
+    ln(oe_s("pasted.3"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?error=access_denied&error_description=Nope&state=state-123"))));
+    ln(oe_s("pasted.4"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?error=server_error&state=wrong"))));
+    ln(oe_s("pasted.5"), pasted_str(oe_pasted(st, oe_s("abc"))));
+    ln(oe_s("pasted.6"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?state=state-123"))));
+    ln(oe_s("pasted.7"), pasted_str(oe_pasted(st, oe_s("  http://127.0.0.1:8080/callback?code=xyz&state=state-123  "))));
+    ln(oe_s("pasted.8"), pasted_str(oe_pasted(st, oe_s(""))));
+    ln(oe_s("pasted.9"), pasted_str(oe_pasted(st, oe_s("http://127.0.0.1:8080/callback?code=&state=state-123"))));
+}
+
+fn sc_der(env: &OeEnv) {
+    let der1: Str = oe_der_tlv(2, oe_cat3(oe_byte_str(0), oe_byte_str(128), oe_byte_str(1)));
+    ln(oe_s("der_tlv.1"), hex_of(der1));
+    let body200: Str = oe_repeat_byte(65, 200);
+    ln(oe_s("der_tlv.2"), hex_of(oe_sub(oe_der_tlv(4, body200), 0, 6)));
+    ln(oe_s("pad32.1"), hex_of(oe_pad32(oe_cat2(oe_byte_str(1), oe_byte_str(2)))));
+    ln(oe_s("pad32.2"), istr(oe_len(oe_pad32(oe_repeat_byte(7, 40)))));
+    let der_sig: Str = oe_der_tlv(48, oe_cat2(oe_der_tlv(2, oe_cat3(oe_byte_str(0), oe_byte_str(255), oe_byte_str(1))), oe_der_tlv(2, oe_cat2(oe_byte_str(0), oe_byte_str(2)))));
+    match oe_der_to_raw_signature(der_sig) {
+        Some(raw) => { ln(oe_s("der_to_raw.1"), hex_of(raw)); },
+        None => { ln(oe_s("der_to_raw.1"), oe_s("none")); }
+    }
+    match oe_der_to_raw_signature(oe_s("junk")) {
+        Some(raw) => { ln(oe_s("der_to_raw.2"), hex_of(raw)); },
+        None => { ln(oe_s("der_to_raw.2"), oe_s("none")); }
+    }
+    let n_bn: Vec<u32> = oe_bn_from_hex(rsa_n_hex());
+    let n_bytes: Str = oe_bn_to_bytes(&n_bn, 256);
+    let e_bytes: Str = oe_cat3(oe_byte_str(1), oe_byte_str(0), oe_byte_str(1));
+    ln(oe_s("rsa_pem"), oe_rsa_public_pem(n_bytes, e_bytes));
+    ln(oe_s("pem_of_der"), oe_pem_of_der(oe_s("TEST"), oe_s("hello")));
+}
+
+fn oe_repeat_byte(b: i64, count: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        v.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn sc_dpop(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("dpop"));
+    match oe_dpop_generate(env) {
+        Ok(key) => {
+            ln(oe_s("key.x"), istr(oe_len(key.x)));
+            ln(oe_s("key.y"), istr(oe_len(key.y)));
+            ln(oe_s("key.d"), istr(oe_len(key.d)));
+            let kj: JsonT = oe_dpop_key_to_json(&key);
+            match oe_dpop_key_of_json(&kj) {
+                Some(k2) => {
+                    ln(oe_s("key.roundtrip"), bstr(oe_eq(k2.x, key.x) && oe_eq(k2.y, key.y) && oe_eq(k2.d, key.d)));
+                },
+                None => { ln(oe_s("key.roundtrip"), oe_s("none")); }
+            }
+            ln(oe_s("ec_der.len"), istr(oe_len(oe_ec_private_der(&key))));
+            ln(oe_s("ec_pem.head"), oe_sub(oe_pem_of_der(oe_s("EC PRIVATE KEY"), oe_ec_private_der(&key)), 0, 31));
+            let pr1: OeStrResult = oe_dpop_proof(env, &key, oe_s("https://oauth2.googleapis.com/token?x=1"), oe_s("test-jti-1"), 1700000000, None);
+            if pr1.ok {
+                ln(oe_s("proof.1"), show_proof(env, pr1.value));
+                let parts: Vec<Str> = oe_split_on_char(pr1.value, 46);
+                let header_s: Str = oe_base64url_decode(parts[0]);
+                header_s = oe_replace_all(header_s, key.x, oe_cat3(oe_s("{x"), istr(oe_len(key.x)), oe_s("}")));
+                header_s = oe_replace_all(header_s, key.y, oe_cat3(oe_s("{y"), istr(oe_len(key.y)), oe_s("}")));
+                ln(oe_s("proof.1.header"), header_s);
+                let claims_s: Str = oe_base64url_decode(parts[1]);
+                ln(oe_s("proof.1.claims"), oe_replace_all(claims_s, oe_s("test-jti-1"), oe_s("{jti}")));
+            } else {
+                ln(oe_s("proof.1"), oe_cat2(oe_s("err:"), pr1.err));
+            };
+            let pr2: OeStrResult = oe_dpop_proof(env, &key, oe_s("https://oauth2.googleapis.com/token"), oe_s("jti-2"), 1700000100, Some(oe_s("nonce-9")));
+            if pr2.ok {
+                ln(oe_s("proof.2"), show_proof(env, pr2.value));
+            } else {
+                ln(oe_s("proof.2"), oe_cat2(oe_s("err:"), pr2.err));
+            };
+            let bad_key: OeDpopKey = OeDpopKey { x: key.x, y: key.y, d: oe_base64url(oe_repeat_byte(0, 32)) };
+            let pr3: OeStrResult = oe_dpop_proof(env, &bad_key, oe_s("https://oauth2.googleapis.com/token"), oe_s("jti-3"), 1700000200, None);
+            if pr3.ok {
+                ln(oe_s("proof.bad_d"), show_proof(env, pr3.value));
+            } else {
+                ln(oe_s("proof.bad_d"), oe_cat2(oe_s("err:"), pr3.err));
+            };
+        },
+        Err(e) => { ln(oe_s("key"), oe_cat2(oe_s("err:"), e)); }
+    }
+    let null_j: JsonT = JsonT::JNull;
+    match oe_dpop_key_of_json(&null_j) {
+        Some(k) => { ln(oe_s("key_of_json.null"), oe_s("some")); },
+        None => { ln(oe_s("key_of_json.null"), oe_s("none")); }
+    }
+    let partial: Vec<JsonTField> = Vec::new();
+    partial.push(oe_json_field(oe_s("x"), oe_json_string(oe_s("xx"))));
+    let partial_obj: JsonT = oe_json_obj(partial);
+    match oe_dpop_key_of_json(&partial_obj) {
+        Some(k) => { ln(oe_s("key_of_json.partial"), oe_s("some")); },
+        None => { ln(oe_s("key_of_json.partial"), oe_s("none")); }
+    }
+}
+
+fn sc_rs256(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("rs256"));
+    add_rsa_key(env);
+    let jwks_s: Str = oe_jwks_json(env, oe_s("test-key-1"));
+    ln(oe_s("jwks"), jwks_s);
+    let jwks: JsonT = JsonT::JNull;
+    match oe_json_of_body(jwks_s) {
+        Some(j) => { jwks = j; },
+        None => {}
+    }
+    let claims: Str = oe_s("{\"iss\":\"https://auth.openai.com\",\"sub\":\"u1\",\"exp\":1700003600}");
+    let tok: Str = oe_mint_jwt_rs256(env, oe_s("test-key-1"), claims);
+    rs256_line(&jwks, tok, oe_s("valid"));
+    let parts: Vec<Str> = oe_split_on_char(tok, 46);
+    let tampered: Str = oe_cat3(parts[0], oe_s("."), oe_cat2(oe_base64url(oe_s("{\"iss\":\"evil\"}")), oe_cat2(oe_s("."), parts[2])));
+    rs256_line(&jwks, tampered, oe_s("tampered"));
+    let hs: Str = oe_cat3(oe_base64url(oe_s("{\"alg\":\"HS256\",\"kid\":\"test-key-1\"}")), oe_s("."), oe_cat2(parts[1], oe_cat2(oe_s("."), parts[2])));
+    rs256_line(&jwks, hs, oe_s("hs256"));
+    let nokid: Str = oe_cat3(oe_base64url(oe_s("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")), oe_s("."), oe_cat2(parts[1], oe_cat2(oe_s("."), parts[2])));
+    rs256_line(&jwks, nokid, oe_s("nokid"));
+    let badkid: Str = oe_cat3(oe_base64url(oe_s("{\"alg\":\"RS256\",\"kid\":\"other\"}")), oe_s("."), oe_cat2(parts[1], oe_cat2(oe_s("."), parts[2])));
+    rs256_line(&jwks, badkid, oe_s("badkid"));
+    rs256_line(&jwks, oe_s("two.parts"), oe_s("twoparts"));
+    rs256_line(&jwks, oe_s("a.b.c.d"), oe_s("fourparts"));
+    let jwks2: Str = oe_replace_all(jwks_s, oe_s("\"kty\":\"RSA\""), oe_s("\"kty\":\"EC\""));
+    match oe_json_of_body(jwks2) {
+        Some(j) => { rs256_line(&j, tok, oe_s("kty_ec")); },
+        None => {}
+    }
+    let jwks3: Str = oe_replace_all(jwks_s, oe_s("\"use\":\"sig\""), oe_s("\"use\":\"enc\""));
+    match oe_json_of_body(jwks3) {
+        Some(j) => { rs256_line(&j, tok, oe_s("use_enc")); },
+        None => {}
+    }
+    let jwks4: Str = oe_replace_all(jwks_s, oe_s("\"alg\":\"RS256\""), oe_s("\"alg\":\"RS384\""));
+    match oe_json_of_body(jwks4) {
+        Some(j) => { rs256_line(&j, tok, oe_s("alg384")); },
+        None => {}
+    }
+    let trunc_sig: Str = oe_cat3(parts[0], oe_s("."), oe_cat2(parts[1], oe_cat2(oe_s("."), oe_base64url(oe_s("short")))));
+    rs256_line(&jwks, trunc_sig, oe_s("shortsig"));
+}
+
+fn rs256_line(jwks: &JsonT, tok: Str, tag: Str) {
+    let r: OeUnitResult = oe_verify_rs256(jwks, tok);
+    if r.ok {
+        ln(oe_cat2(oe_s("rs256."), tag), oe_s("ok"));
+    } else {
+        ln(oe_cat2(oe_s("rs256."), tag), oe_cat2(oe_s("err:"), r.err));
+    };
+}
+
+fn sc_supported(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("supported"));
+    sup_line(oe_s("github-copilot"), oe_s("device"));
+    sup_line(oe_s("xai"), oe_s("device"));
+    sup_line(oe_s("xai"), oe_s("browser"));
+    sup_line(oe_s("gitlab"), oe_s("pkce"));
+    sup_line(oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    sup_line(oe_s("openai"), oe_s("chatgpt-browser"));
+    sup_line(oe_s("openai"), oe_s("chatgpt-headless"));
+    sup_line(oe_s("google-ai-plan"), oe_s("google"));
+    sup_line(oe_s("poe"), oe_s("browser"));
+    sup_line(oe_s("snowflake-cortex"), oe_s("browser"));
+    sup_line(oe_s("litellm"), oe_s("browser"));
+    sup_line(oe_s("digitalocean"), oe_s("browser"));
+    sup_line(oe_s("opencode"), oe_s("device"));
+    sup_line(oe_s("github-copilot"), oe_s("browser"));
+    sup_line(oe_s("xai"), oe_s("pkce"));
+    sup_line(oe_s("nope"), oe_s("browser"));
+    sup_line(oe_s("openai"), oe_s("device"));
+}
+
+fn sup_line(i: Str, m: Str) {
+    ln(oe_cat3(oe_s("supported."), i, oe_cat2(oe_s("/"), m)), bstr(oe_supported(i, m)));
+}
+
+fn copilot_steps(env: &OeEnv) {
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://github.com/login/device\",\"user_code\":\"ABCD-1234\",\"device_code\":\"dev1\",\"interval\":5}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"authorization_pending\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"slow_down\",\"interval\":7}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gho_token\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"chat_enabled\":true,\"endpoints\":{\"api\":\"https://api.example.com/\"}}")));
+}
+
+fn sc_copilot(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("copilot"));
+    copilot_steps(env);
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("github-copilot"), oe_s("device"), answer1(oe_s("deploymentType"), oe_s("github.com")));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status1"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status2"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status3"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status4"));
+    dump_all(env);
+}
+
+fn sc_copilot_enterprise(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("copilot_enterprise"));
+    let r0: OeAttemptResult = connect_answer(env, exec, oe_s("github-copilot"), oe_s("device"), answer1(oe_s("deploymentType"), oe_s("enterprise")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://ghe.example.com/login/device\",\"user_code\":\"WXYZ-9876\",\"device_code\":\"dev2\",\"interval\":2.5}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"ghe_token\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"chat_enabled\":true,\"can_signup_for_limited\":false}")));
+    let ans: Vec<JsonTField> = Vec::new();
+    ans.push(oe_json_field(oe_s("deploymentType"), oe_json_string(oe_s("enterprise"))));
+    ans.push(oe_json_field(oe_s("enterpriseUrl"), oe_json_string(oe_s("https://ghe.example.com/"))));
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("github-copilot"), oe_s("device"), ans);
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn sc_copilot_denied(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("copilot_denied"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://github.com/login/device\",\"user_code\":\"ABCD-1234\",\"device_code\":\"dev1\",\"interval\":5}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gho_token\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"chat_enabled\":false,\"can_signup_for_limited\":true}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn sc_copilot_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("copilot_errors"));
+    push_step(env, oe_step_err(oe_s("connection refused")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("oops")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("not json")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://github.com/login/device\"}")));
+    let r4: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://github.com/login/device\",\"user_code\":\"U\",\"device_code\":\"d\",\"interval\":5}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"expired_token\"}")));
+    let r5: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    show_status(env, exec, oe_s("github-copilot"), r5.attempt.attempt_id, oe_s("status5"));
+    dump_requests(env, 0);
+    dump_saved(env);
+}
+
+fn sc_copilot_save_fail(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("copilot_save_fail"));
+    env.save_steps.push(OeSaveStep { ok: false, err: oe_s("disk full") });
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"verification_uri\":\"https://github.com/login/device\",\"user_code\":\"ABCD-1234\",\"device_code\":\"dev1\",\"interval\":5}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gho_token\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"chat_enabled\":true}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("github-copilot"), oe_s("device"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status1"));
+    show_status(env, exec, oe_s("github-copilot"), r.attempt.attempt_id, oe_s("status2"));
+    dump_all(env);
+}
+
+fn sc_xai(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("xai"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"verification_uri_complete\":\"https://auth.x.ai/device?code=U1\",\"expires_in\":600,\"interval\":5}")));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"authorization_pending\"}")));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"slow_down\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    show_status(env, exec, oe_s("xai"), r.attempt.attempt_id, oe_s("status1"));
+    show_status(env, exec, oe_s("xai"), r.attempt.attempt_id, oe_s("status2"));
+    show_status(env, exec, oe_s("xai"), r.attempt.attempt_id, oe_s("status3"));
+    dump_all(env);
+}
+
+fn sc_xai_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("xai_errors"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("bad request body")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\"}")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":60,\"interval\":1}")));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"access_denied\"}")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("browser"));
+    show_status(env, exec, oe_s("xai"), r3.attempt.attempt_id, oe_s("status3"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":60,\"interval\":1}")));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"expired_token\"}")));
+    let r4: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    show_status(env, exec, oe_s("xai"), r4.attempt.attempt_id, oe_s("status4"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":60,\"interval\":1}")));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("{\"error\":\"server_error\",\"error_description\":\"boom\"}")));
+    let r5: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    show_status(env, exec, oe_s("xai"), r5.attempt.attempt_id, oe_s("status5"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":2,\"interval\":1}")));
+    let r6: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    env.now_val = env.now_val + 3000;
+    show_status(env, exec, oe_s("xai"), r6.attempt.attempt_id, oe_s("status6"));
+    dump_requests(env, 0);
+    dump_sleeps(env);
+}
+
+fn sc_openai_headless(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_headless"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_auth_id\":\"da1\",\"user_code\":\"UC1\",\"interval\":\"5\"}")));
+    push_step(env, oe_step_ok(404, no_headers(), oe_s("{}")));
+    push_step(env, oe_step_ok(403, no_headers(), oe_s("{}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"authorization_code\":\"ac1\",\"code_verifier\":\"v1\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"oa-at\",\"refresh_token\":\"oa-rt\",\"expires_in\":3600,\"id_token\":\"x.e30.y\"}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-headless"));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status2"));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status3"));
+    dump_all(env);
+}
+
+fn sc_openai_headless_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_headless_errors"));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("err")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-headless"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_auth_id\":\"da1\",\"user_code\":\"UC1\",\"interval\":\"5\"}")));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("{}")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-headless"));
+    show_status(env, exec, oe_s("openai"), r2.attempt.attempt_id, oe_s("status2"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_auth_id\":\"da1\",\"user_code\":\"UC1\",\"interval\":\"5\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"authorization_code\":\"ac1\",\"code_verifier\":\"v1\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"oa-at\",\"refresh_token\":\"oa-rt\",\"expires_in\":3600,\"id_token\":\"x.Y2xhaW1z.y\"}")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-headless"));
+    show_status(env, exec, oe_s("openai"), r3.attempt.attempt_id, oe_s("status3"));
+    dump_requests(env, 0);
+    dump_saved(env);
+}
+
+fn sc_openai_browser(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_browser"));
+    env.sub.listen_steps.push(oe_listen_ok(1455));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"oa-at\",\"refresh_token\":\"oa-rt\",\"expires_in\":3600,\"id_token\":\"x.e30.y\"}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-browser"));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status0"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=ac9&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_openai_browser_fallback(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_browser_fallback"));
+    env.sub.listen_steps.push(OeListenStep { kind: 1, ephemeral_port: 0, message: str_empty() });
+    env.sub.listen_steps.push(OeListenStep { kind: 1, ephemeral_port: 0, message: str_empty() });
+    env.sub.listen_steps.push(oe_listen_ok(1457));
+    push_step(env, oe_step_err(oe_s("cancel unreachable")));
+    push_step(env, oe_step_err(oe_s("cancel unreachable")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"oa-at\",\"refresh_token\":\"oa-rt\",\"expires_in\":3600,\"id_token\":\"x.e30.y\"}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-browser"));
+    let paste: Str = oe_cat3(oe_s("http://localhost:1457/auth/callback?code=ac7&state="), env.sub.gen_state, str_empty());
+    let c: OeUnitResult = oe_oauth_complete(exec, oe_s("openai"), r.attempt.attempt_id, paste);
+    ln(oe_s("complete"), oe_cat2(bstr(c.ok), oe_cat2(oe_s(":"), oe_replace_all(c.err, r.attempt.attempt_id, oe_s("{attempt}")))));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_openai_browser_denied(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_browser_denied"));
+    env.sub.listen_steps.push(oe_listen_ok(1455));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-browser"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?error=access_denied&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn sc_openai_browser_badstate(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("openai_browser_badstate"));
+    env.sub.listen_steps.push(oe_listen_ok(1455));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-browser"));
+    inject(env, 0, callback_raw(oe_s("/auth/callback?code=ac9&state=wrong")));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn complete_line(env: &OeEnv, exec: &OeExecutor, integration: Str, attempt_id: Str, code: Str, tag: Str) {
+    let c: OeUnitResult = oe_oauth_complete(exec, integration, attempt_id, code);
+    ln(tag, oe_cat2(bstr(c.ok), oe_cat2(oe_s(":"), oe_replace_all(c.err, attempt_id, oe_s("{attempt}")))));
+}
+
+fn sc_gitlab_paste(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("gitlab_paste"));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gl-at\",\"refresh_token\":\"gl-rt\",\"expires_in\":7200}")));
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("https://gitlab.com")));
+    complete_line(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("http://127.0.0.1:8080/callback?code=x&state=wrong"), oe_s("complete_wrong"));
+    complete_line(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("not a url"), oe_s("complete_noturl"));
+    complete_line(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:8080/callback?code=abc&state="), env.sub.gen_state, str_empty()), oe_s("complete_ok"));
+    show_status(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_gitlab_loopback(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("gitlab_loopback"));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gl-at\",\"refresh_token\":\"gl-rt\",\"expires_in\":7200}")));
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("https://gitlab.com/group/sub")));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/callback?code=glc&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn sc_gitlab_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("gitlab_errors"));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    let r1: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("https://git.example.com")));
+    let r2: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("not a url")));
+    let ans: Vec<JsonTField> = Vec::new();
+    ans.push(oe_json_field(oe_s("instanceUrl"), oe_json_string(oe_s("https://git.example.com"))));
+    ans.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("custom-client"))));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\",\"error_description\":\"code expired\"}")));
+    let r3: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), ans);
+    complete_line(env, exec, oe_s("gitlab"), r3.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:8080/callback?code=abc&state="), env.sub.gen_state, str_empty()), oe_s("complete3"));
+    show_status(env, exec, oe_s("gitlab"), r3.attempt.attempt_id, oe_s("status3"));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("{\"error\":\"server_error\"}")));
+    let r4: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("https://gitlab.com")));
+    complete_line(env, exec, oe_s("gitlab"), r4.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:8080/callback?code=abc&state="), env.sub.gen_state, str_empty()), oe_s("complete4"));
+    show_status(env, exec, oe_s("gitlab"), r4.attempt.attempt_id, oe_s("status4"));
+    dump_requests(env, 0);
+    dump_responses(env);
+}
+
+fn sc_gitlab_port_in_use(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("gitlab_port_in_use"));
+    env.sub.listen_steps.push(OeListenStep { kind: 1, ephemeral_port: 0, message: str_empty() });
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("gitlab"), oe_s("pkce"), answer1(oe_s("instanceUrl"), oe_s("https://gitlab.com")));
+    dump_requests(env, 0);
+}
+
+fn sc_poe(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("poe"));
+    env.sub.listen_steps.push(oe_listen_ok(49152));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"api_key\":\"poe-key\",\"api_key_expires_in\":3600}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("poe"), oe_s("browser"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/callback?code=poe-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("poe"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_poe_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("poe_errors"));
+    env.sub.listen_steps.push(oe_listen_ok(49152));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\",\"error_description\":\"bad code\"}")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("poe"), oe_s("browser"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/callback?code=poe-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("poe"), r1.attempt.attempt_id, oe_s("status1"));
+    env.sub.listen_steps.push(oe_listen_ok(49153));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("poe"), oe_s("browser"));
+    inject(env, 1, callback_raw(oe_cat3(oe_s("/callback?error=access_denied&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("poe"), r2.attempt.attempt_id, oe_s("status2"));
+    env.sub.listen_steps.push(oe_listen_ok(49154));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"nope\":true}")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("poe"), oe_s("browser"));
+    complete_line(env, exec, oe_s("poe"), r3.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:49154/callback?code=pc&state="), env.sub.gen_state, str_empty()), oe_s("complete3"));
+    show_status(env, exec, oe_s("poe"), r3.attempt.attempt_id, oe_s("status3"));
+    dump_requests(env, 0);
+    dump_responses(env);
+}
+
+fn sc_snowflake(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("snowflake"));
+    env.sub.listen_steps.push(oe_listen_ok(49160));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"sf-at\",\"refresh_token\":\"sf-rt\",\"expires_in\":600}")));
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("snowflake-cortex"), oe_s("browser"), answer1(oe_s("account"), oe_s("myorg-myaccount")));
+    complete_line(env, exec, oe_s("snowflake-cortex"), r.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:49160/?code=sf-code&state="), env.sub.gen_state, str_empty()), oe_s("complete1"));
+    show_status(env, exec, oe_s("snowflake-cortex"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_snowflake_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("snowflake_errors"));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("snowflake-cortex"), oe_s("browser"));
+    env.sub.listen_steps.push(oe_listen_ok(49161));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"sf-at\"}")));
+    let ans: Vec<JsonTField> = Vec::new();
+    ans.push(oe_json_field(oe_s("account"), oe_json_string(oe_s("https://MyOrg-MyAccount.snowflakecomputing.com/"))));
+    ans.push(oe_json_field(oe_s("role"), oe_json_string(oe_s("ANALYST"))));
+    let r2: OeAttemptResult = connect_answer(env, exec, oe_s("snowflake-cortex"), oe_s("browser"), ans);
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/?code=sf-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("snowflake-cortex"), r2.attempt.attempt_id, oe_s("status2"));
+    dump_requests(env, 0);
+    dump_responses(env);
+}
+
+fn google_id_token_claims() -> Str {
+    return oe_s("{\"iss\":\"https://accounts.google.com\",\"aud\":\"{client_id}\",\"nonce\":\"{nonce}\",\"exp\":1700003600,\"email\":\"g@example.com\",\"sub\":\"g-sub-1\"}");
+}
+
+fn google_tokens_body(scope: Str) -> Str {
+    return oe_cat3(oe_s("{\"access_token\":\"g-at\",\"refresh_token\":\"g-rt\",\"expires_in\":3600,\"scope\":\""), scope, oe_s("\",\"id_token\":\"{jwt_plain}\"}"));
+}
+
+fn sc_google(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("google"));
+    env.sub.listen_steps.push(oe_listen_ok(49170));
+    let scope: Str = oe_cat2(oe_s("openid email profile "), oe_google_quota_scope());
+    push_step(env, oe_step_jwt(200, no_headers(), google_tokens_body(scope), str_empty(), google_id_token_claims()));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"g-at2\",\"expires_in\":3600}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_google_nonce_retry(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("google_nonce_retry"));
+    env.sub.listen_steps.push(oe_listen_ok(49171));
+    push_step(env, oe_step_ok(400, hdrs1(oe_s("dpop-nonce"), oe_s("nonce-42")), oe_s("{\"error\":\"use_dpop_nonce\"}")));
+    let scope: Str = oe_cat2(oe_s("openid email profile "), oe_google_quota_scope());
+    push_step(env, oe_step_jwt(200, hdrs1(oe_s("dpop-nonce"), oe_s("nonce-43")), google_tokens_body(scope), str_empty(), google_id_token_claims()));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"g-at2\",\"expires_in\":3600}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r.attempt.attempt_id, oe_s("status1"));
+    dump_all(env);
+}
+
+fn sc_google_iat_retry(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("google_iat_retry"));
+    env.sub.listen_steps.push(oe_listen_ok(49172));
+    push_step(env, oe_step_ok(400, hdrs1(oe_s("date"), oe_s("Wed, 21 Oct 2015 07:28:00 GMT")), oe_s("{\"error\":\"invalid_dpop_proof\"}")));
+    let scope: Str = oe_cat2(oe_s("openid email profile "), oe_google_quota_scope());
+    push_step(env, oe_step_jwt(200, no_headers(), google_tokens_body(scope), str_empty(), google_id_token_claims()));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"g-at2\",\"expires_in\":3600}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r.attempt.attempt_id, oe_s("status1"));
+    dump_requests(env, 0);
+    dump_saved(env);
+}
+
+fn sc_google_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("google_errors"));
+    env.sub.listen_steps.push(oe_listen_ok(49173));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"g-at\",\"expires_in\":3600,\"scope\":\"openid\"}")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r1.attempt.attempt_id, oe_s("status1"));
+    env.sub.listen_steps.push(oe_listen_ok(49174));
+    push_step(env, oe_step_jwt(200, no_headers(), google_tokens_body(oe_s("openid email")), str_empty(), google_id_token_claims()));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 1, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r2.attempt.attempt_id, oe_s("status2"));
+    env.sub.listen_steps.push(oe_listen_ok(49175));
+    let scope: Str = oe_cat2(oe_s("openid email profile "), oe_google_quota_scope());
+    push_step(env, oe_step_jwt(200, no_headers(), google_tokens_body(scope), str_empty(), oe_s("{\"iss\":\"https://evil.example.com\",\"aud\":\"{client_id}\",\"nonce\":\"{nonce}\",\"exp\":1700003600,\"sub\":\"s\"}")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 2, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r3.attempt.attempt_id, oe_s("status3"));
+    env.sub.listen_steps.push(oe_listen_ok(49176));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("{\"error\":\"server_error\"}")));
+    let r4: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    inject(env, 3, callback_raw(oe_cat3(oe_s("/oauth2callback?code=g-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("google-ai-plan"), r4.attempt.attempt_id, oe_s("status4"));
+    dump_storage(env);
+    dump_responses(env);
+}
+
+fn sc_google_reconsent(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("google_reconsent"));
+    oe_storage_set(env, oe_s("google-ai-plan-reconsent"), JsonT::JBool(true));
+    env.sub.listen_steps.push(oe_listen_ok(49177));
+    let r: OeAttemptResult = connect(env, exec, oe_s("google-ai-plan"), oe_s("google"));
+    oe_oauth_cancel(env, exec, oe_s("google-ai-plan"), r.attempt.attempt_id);
+    show_status(env, exec, oe_s("google-ai-plan"), r.attempt.attempt_id, oe_s("status_after_cancel"));
+    dump_storage(env);
+}
+
+fn chatgpt_claims(aud: Str, exp: i64) -> Str {
+    return oe_cat4(oe_s("{\"iss\":\"https://auth.openai.com\",\"sub\":\"cg-sub\",\"aud\":"), aud, oe_s(",\"nonce\":\"{nonce}\",\"exp\":"), oe_cat3(istr(exp), oe_s(",\"email\":\"cg@example.com\"}"), str_empty()));
+}
+
+fn chatgpt_tokens_body(scope: Str) -> Str {
+    return oe_cat3(oe_s("{\"access_token\":\"cg-at\",\"refresh_token\":\"cg-rt\",\"expires_in\":3600,\"scope\":\""), scope, oe_s("\",\"id_token\":\"{jwt}\"}"));
+}
+
+fn chatgpt_scope() -> Str {
+    return oe_cat2(oe_s("openid profile email offline_access resource.invoke "), pp_chatgpt_token_sharing_scope());
+}
+
+fn sc_chatgpt(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("chatgpt"));
+    add_rsa_key(env);
+    env.sub.listen_steps.push(oe_listen_ok(49180));
+    push_step(env, oe_step_jwt(200, no_headers(), chatgpt_tokens_body(chatgpt_scope()), oe_s("test-key-1"), chatgpt_claims(oe_s("\"cg-client-1\""), 1700003600)));
+    push_step(env, oe_step_jwt(200, no_headers(), oe_s("{jwks}"), oe_s("test-key-1"), str_empty()));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_chatgpt_aud_array(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("chatgpt_aud_array"));
+    add_rsa_key(env);
+    env.sub.listen_steps.push(oe_listen_ok(49181));
+    push_step(env, oe_step_jwt(200, no_headers(), chatgpt_tokens_body(chatgpt_scope()), oe_s("test-key-1"), chatgpt_claims(oe_s("[\"other\",\"cg-client-1\"]"), 1700003600)));
+    push_step(env, oe_step_jwt(200, no_headers(), oe_s("{jwks}"), oe_s("test-key-1"), str_empty()));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    dump_saved(env);
+}
+
+fn sc_chatgpt_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("chatgpt_errors"));
+    add_rsa_key(env);
+    env.sub.listen_steps.push(oe_listen_ok(49182));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"cg-at\",\"refresh_token\":\"cg-rt\",\"scope\":\"openid\",\"id_token\":\"x.y.z\"}")));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r1.attempt.attempt_id, oe_s("status1"));
+    env.sub.listen_steps.push(oe_listen_ok(49183));
+    push_step(env, oe_step_jwt(200, no_headers(), chatgpt_tokens_body(chatgpt_scope()), oe_s("test-key-1"), chatgpt_claims(oe_s("\"cg-client-1\""), 1700003600)));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("jwks down")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 1, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r2.attempt.attempt_id, oe_s("status2"));
+    env.sub.listen_steps.push(oe_listen_ok(49184));
+    push_step(env, oe_step_jwt(200, no_headers(), chatgpt_tokens_body(chatgpt_scope()), oe_s("test-key-1"), chatgpt_claims(oe_s("\"cg-client-1\""), 1699990000)));
+    push_step(env, oe_step_jwt(200, no_headers(), oe_s("{jwks}"), oe_s("test-key-1"), str_empty()));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 2, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r3.attempt.attempt_id, oe_s("status3"));
+    env.sub.listen_steps.push(oe_listen_ok(49185));
+    let r4: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 3, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r4.attempt.attempt_id, oe_s("status4"));
+    env.sub.listen_steps.push(oe_listen_ok(49186));
+    let r5: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 4, callback_raw(oe_cat3(oe_s("/auth/callback?error=access_denied&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r5.attempt.attempt_id, oe_s("status5"));
+    dump_responses(env);
+    dump_storage(env);
+}
+
+fn chatgpt_reconnect_setup_a1(env: &OeEnv) {
+    add_rsa_key(env);
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("cg-client-1"))));
+    meta.push(oe_json_field(oe_s("email"), oe_json_string(oe_s("cg@example.com"))));
+    env.active_creds.push(OeActiveCred { integration_id: oe_s("openai"), has: true, value: oauth_value(oe_s("chatgpt-token-sharing"), oe_s("old-rt"), oe_s("old-at"), now0() + 3600000, true, meta) });
+}
+
+fn chatgpt_reconnect_setup_a2(env: &OeEnv) {
+    let expired: Vec<JsonT> = Vec::new();
+    expired.push(oe_json_string(oe_s("cg-client-1")));
+    expired.push(oe_json_string(oe_s("other-client")));
+    oe_storage_set(env, pp_chatgpt_expired_storage_key(), JsonT::JArray(expired));
+}
+
+fn chatgpt_reconnect_setup_a(env: &OeEnv) {
+    chatgpt_reconnect_setup_a1(env);
+    chatgpt_reconnect_setup_a2(env);
+}
+
+fn chatgpt_reconnect_setup_b(env: &OeEnv) {
+    env.sub.listen_steps.push(oe_listen_ok(49187));
+    push_step(env, oe_step_jwt(200, no_headers(), chatgpt_tokens_body(chatgpt_scope()), oe_s("test-key-1"), chatgpt_claims(oe_s("\"cg-client-1\""), 1700003600)));
+    push_step(env, oe_step_jwt(200, no_headers(), oe_s("{jwks}"), oe_s("test-key-1"), str_empty()));
+}
+
+fn chatgpt_reconnect_setup(env: &OeEnv) {
+    chatgpt_reconnect_setup_a(env);
+    chatgpt_reconnect_setup_b(env);
+}
+
+fn sc_chatgpt_reconnect(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("chatgpt_reconnect"));
+    chatgpt_reconnect_setup(env);
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=cg-client-1&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    dump_storage(env);
+    dump_saved(env);
+}
+
+fn sc_chatgpt_mismatch(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("chatgpt_mismatch"));
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("cg-client-1"))));
+    env.active_creds.push(OeActiveCred { integration_id: oe_s("openai"), has: true, value: oauth_value(oe_s("chatgpt-token-sharing"), oe_s("old-rt"), oe_s("old-at"), now0() + 3600000, true, meta) });
+    let expired: Vec<JsonT> = Vec::new();
+    expired.push(oe_json_string(oe_s("cg-client-1")));
+    oe_storage_set(env, pp_chatgpt_expired_storage_key(), JsonT::JArray(expired));
+    env.sub.listen_steps.push(oe_listen_ok(49188));
+    let r: OeAttemptResult = connect(env, exec, oe_s("openai"), oe_s("chatgpt-token-sharing"));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/auth/callback?code=cg-code&client_id=different&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("openai"), r.attempt.attempt_id, oe_s("status1"));
+    dump_responses(env);
+}
+
+fn litellm_contract(issuer: Str, methods: Str) -> Str {
+    let out: Str = oe_s("{\"contract_version\":1,\"issuer\":\"");
+    out = oe_cat2(out, issuer);
+    out = oe_cat2(out, oe_s("\",\"code_challenge_methods_supported\":"));
+    out = oe_cat2(out, methods);
+    out = oe_cat2(out, oe_s(",\"authorization_endpoint\":\"https://litellm.example.com/oauth/authorize\",\"token_endpoint\":\"https://litellm.example.com/oauth/token\",\"registration_endpoint\":\"https://litellm.example.com/oauth/register\",\"revocation_endpoint\":\"https://litellm.example.com/oauth/revoke\",\"resource\":\"https://litellm.example.com/v1\"}"));
+    return out;
+}
+
+fn sc_litellm(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("litellm"));
+    push_step(env, oe_step_ok(200, no_headers(), litellm_contract(oe_s("https://litellm.example.com"), oe_s("[\"S256\"]"))));
+    env.sub.listen_steps.push(oe_listen_ok(49190));
+    push_step(env, oe_step_ok(201, no_headers(), oe_s("{\"client_id\":\"ll-client\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"ll-at\",\"refresh_token\":\"ll-rt\",\"expires_in\":7200,\"user_id\":\"u-1\",\"team_id\":\"t-1\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"team_info\":{\"team_alias\":\"Team One\"}}")));
+    let r: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com/v1")));
+    inject(env, 0, callback_raw(oe_cat3(oe_s("/callback?code=ll-code&state="), env.sub.gen_state, str_empty())));
+    show_status(env, exec, oe_s("litellm"), r.attempt.attempt_id, oe_s("status1"));
+    pkce_check(env, r.attempt.url);
+    dump_all(env);
+}
+
+fn sc_litellm_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("litellm_errors"));
+    let r0: OeAttemptResult = connect(env, exec, oe_s("litellm"), oe_s("browser"));
+    push_step(env, oe_step_ok(404, no_headers(), oe_s("nope")));
+    let r1: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"contract_version\":2,\"issuer\":\"https://litellm.example.com\"}")));
+    let r2: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    push_step(env, oe_step_ok(200, no_headers(), litellm_contract(oe_s("https://litellm.example.com"), oe_s("[\"plain\"]"))));
+    let r3: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    push_step(env, oe_step_ok(200, no_headers(), litellm_contract(oe_s("https://other.example.com"), oe_s("[\"S256\"]"))));
+    let r4: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    let foreign: Str = oe_replace_all(litellm_contract(oe_s("https://litellm.example.com"), oe_s("[\"S256\"]")), oe_s("https://litellm.example.com/oauth/token"), oe_s("https://evil.example.com/token"));
+    push_step(env, oe_step_ok(200, no_headers(), foreign));
+    let r5: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    push_step(env, oe_step_err(oe_s("dns fail")));
+    let r6: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    dump_requests(env, 0);
+}
+
+fn sc_litellm_reg_fail(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("litellm_reg_fail"));
+    push_step(env, oe_step_ok(200, no_headers(), litellm_contract(oe_s("https://litellm.example.com"), oe_s("[\"S256\"]"))));
+    env.sub.listen_steps.push(oe_listen_ok(49191));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_client_metadata\",\"error_description\":\"bad metadata\"}")));
+    let r1: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    push_step(env, oe_step_ok(200, no_headers(), litellm_contract(oe_s("https://litellm.example.com"), oe_s("[\"S256\"]"))));
+    env.sub.listen_steps.push(oe_listen_ok(49192));
+    push_step(env, oe_step_ok(201, no_headers(), oe_s("{}")));
+    let r2: OeAttemptResult = connect_answer(env, exec, oe_s("litellm"), oe_s("browser"), answer1(oe_s("baseURL"), oe_s("https://litellm.example.com")));
+    dump_requests(env, 0);
+}
+
+fn sc_digitalocean(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("digitalocean"));
+    env.sub.listen_steps.push(oe_listen_ok(1456));
+    let r: OeAttemptResult = connect(env, exec, oe_s("digitalocean"), oe_s("browser"));
+    inject(env, 0, callback_raw(oe_s("/auth/callback")));
+    show_status(env, exec, oe_s("digitalocean"), r.attempt.attempt_id, oe_s("status1"));
+    let body: Str = oe_cat3(oe_s("{\"access_token\":\"do-token\",\"expires_in\":\"3600abc\",\"state\":\""), env.sub.gen_state, oe_s("\"}"));
+    inject(env, 0, oe_cat4(oe_s("POST /auth/token HTTP/1.1\r\nhost: localhost\r\nContent-Type: application/json\r\nContent-Length: "), istr(oe_len(body)), oe_s("\r\n\r\n"), body));
+    show_status(env, exec, oe_s("digitalocean"), r.attempt.attempt_id, oe_s("status2"));
+    dump_all(env);
+}
+
+fn sc_digitalocean_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("digitalocean_errors"));
+    env.sub.listen_steps.push(OeListenStep { kind: 1, ephemeral_port: 0, message: str_empty() });
+    let r0: OeAttemptResult = connect(env, exec, oe_s("digitalocean"), oe_s("browser"));
+    env.sub.listen_steps.push(oe_listen_ok(1456));
+    let r1: OeAttemptResult = connect(env, exec, oe_s("digitalocean"), oe_s("browser"));
+    let body1: Str = oe_s("{\"access_token\":\"do-token\",\"state\":\"wrong\"}");
+    inject(env, 0, oe_cat4(oe_s("POST /auth/token HTTP/1.1\r\nhost: localhost\r\nContent-Length: "), istr(oe_len(body1)), oe_s("\r\n\r\n"), body1));
+    show_status(env, exec, oe_s("digitalocean"), r1.attempt.attempt_id, oe_s("status1"));
+    env.sub.listen_steps.push(oe_listen_ok(1456));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("digitalocean"), oe_s("browser"));
+    let body2: Str = oe_cat3(oe_s("{\"error_description\":\"user said no\",\"state\":\""), env.sub.gen_state, oe_s("\"}"));
+    inject(env, 1, oe_cat4(oe_s("POST /auth/token HTTP/1.1\r\nhost: localhost\r\nContent-Length: "), istr(oe_len(body2)), oe_s("\r\n\r\n"), body2));
+    show_status(env, exec, oe_s("digitalocean"), r2.attempt.attempt_id, oe_s("status2"));
+    env.sub.listen_steps.push(oe_listen_ok(1456));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("digitalocean"), oe_s("browser"));
+    inject(env, 2, callback_raw(oe_s("/nope")));
+    show_status(env, exec, oe_s("digitalocean"), r3.attempt.attempt_id, oe_s("status3"));
+    let body3: Str = oe_cat3(oe_s("{\"access_token\":\"do-token\",\"expires_in\":\"abc\",\"state\":\""), env.sub.gen_state, oe_s("\"}"));
+    inject(env, 2, oe_cat4(oe_s("POST /auth/token HTTP/1.1\r\nhost: localhost\r\nContent-Length: "), istr(oe_len(body3)), oe_s("\r\n\r\n"), body3));
+    show_status(env, exec, oe_s("digitalocean"), r3.attempt.attempt_id, oe_s("status4"));
+    dump_responses(env);
+    dump_saved(env);
+}
+
+fn console_steps(env: &OeEnv) {
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"dc1\",\"user_code\":\"UC-1\",\"verification_uri_complete\":\"/auth/device?code=UC-1\",\"interval\":5,\"expires_in\":600}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"authorization_pending\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"slow_down\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"c-at\",\"refresh_token\":\"c-rt\",\"expires_in\":3600,\"org_id\":\"org-2\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"id\":\"acc-1\",\"email\":\"c@example.com\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("[{\"id\":\"org-1\",\"name\":\"Beta\"},{\"id\":\"org-2\",\"name\":\"Alpha\"}]")));
+}
+
+fn sc_console(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("console"));
+    console_steps(env);
+    let r: OeAttemptResult = connect(env, exec, oe_s("opencode"), oe_s("device"));
+    show_status(env, exec, oe_s("opencode"), r.attempt.attempt_id, oe_s("status1"));
+    env.now_val = env.now_val + 5000;
+    show_status(env, exec, oe_s("opencode"), r.attempt.attempt_id, oe_s("status2"));
+    env.now_val = env.now_val + 10000;
+    show_status(env, exec, oe_s("opencode"), r.attempt.attempt_id, oe_s("status3"));
+    dump_all(env);
+}
+
+fn sc_console_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("console_errors"));
+    let r0: OeAttemptResult = connect_answer(env, exec, oe_s("opencode"), oe_s("device"), answer1(oe_s("server"), oe_s("ftp://bad.example.com")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"dc1\",\"user_code\":\"UC-1\",\"verification_uri_complete\":\"https://console.example.com/auth/device?code=UC-1\",\"interval\":5,\"expires_in\":600}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"error\":\"access_denied\"}")));
+    let r1: OeAttemptResult = connect_answer(env, exec, oe_s("opencode"), oe_s("device"), answer1(oe_s("server"), oe_s("https://console.example.com/")));
+    env.now_val = env.now_val + 5000;
+    show_status(env, exec, oe_s("opencode"), r1.attempt.attempt_id, oe_s("status1"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"dc1\",\"user_code\":\"UC-1\",\"verification_uri_complete\":\"/auth/device?code=UC-1\",\"interval\":5,\"expires_in\":600}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"c-at\",\"refresh_token\":\"c-rt\",\"expires_in\":3600,\"org_id\":\"org-missing\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"id\":\"acc-1\",\"email\":\"c@example.com\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("[{\"id\":\"org-1\",\"name\":\"Beta\"}]")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("opencode"), oe_s("device"));
+    env.now_val = env.now_val + 5000;
+    show_status(env, exec, oe_s("opencode"), r2.attempt.attempt_id, oe_s("status2"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"dc1\"}")));
+    let r3: OeAttemptResult = connect(env, exec, oe_s("opencode"), oe_s("device"));
+    dump_requests(env, 0);
+    dump_saved(env);
+}
+
+fn sc_executor_misc(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("executor_misc"));
+    let r0: OeAttemptResult = connect(env, exec, oe_s("nope"), oe_s("browser"));
+    show_status(env, exec, oe_s("xai"), oe_s("con_missing"), oe_s("status_missing"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":60,\"interval\":1}")));
+    let r: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    complete_line(env, exec, oe_s("xai"), r.attempt.attempt_id, oe_s("http://x/cb?code=1"), oe_s("complete_nopaste"));
+    show_status(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("status_wrong_integration"));
+    oe_oauth_cancel(env, exec, oe_s("xai"), r.attempt.attempt_id);
+    show_status(env, exec, oe_s("xai"), r.attempt.attempt_id, oe_s("status_after_cancel"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"device_code\":\"d1\",\"user_code\":\"U1\",\"verification_uri\":\"https://auth.x.ai/device\",\"expires_in\":2,\"interval\":1}")));
+    let r2: OeAttemptResult = connect(env, exec, oe_s("xai"), oe_s("device"));
+    env.now_val = env.now_val + 2500;
+    show_status(env, exec, oe_s("xai"), r2.attempt.attempt_id, oe_s("status_expired"));
+    show_status(env, exec, oe_s("xai"), r2.attempt.attempt_id, oe_s("status_expired2"));
+    dump_requests(env, 0);
+}
+
+fn sc_label_override(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("label_override"));
+    env.sub.listen_steps.push(oe_listen_ok(8080));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gl-at\",\"refresh_token\":\"gl-rt\",\"expires_in\":7200}")));
+    let lab_ans: Vec<JsonTField> = answer1(oe_s("instanceUrl"), oe_s("https://gitlab.com"));
+    let r: OeAttemptResult = oe_oauth_connect(env, exec, oe_s("gitlab"), oe_s("pkce"), &lab_ans, true, true, oe_s("my-label"));
+    show_attempt(env, &r);
+    complete_line(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_cat3(oe_s("http://127.0.0.1:8080/callback?code=abc&state="), env.sub.gen_state, str_empty()), oe_s("complete1"));
+    show_status(env, exec, oe_s("gitlab"), r.attempt.attempt_id, oe_s("status1"));
+    dump_saved(env);
+}
+
+fn add_command(env: &OeEnv, integration: Str, method: Str, argv: Vec<Str>) {
+    env.commands.push(OeCommandSpec { integration_id: integration, method_id: method, has_argv: true, argv: argv });
+}
+
+fn argv3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn cmd_connect_line(env: &OeEnv, exec: &OeExecutor, integration: Str, method: Str) -> OeCommandAttemptResult {
+    let r: OeCommandAttemptResult = oe_command_connect(env, exec, integration, method);
+    if r.ok {
+        ln(oe_s("cmd_connect"), oe_cat3(oe_s("ok|created="), delta(r.attempt.command_created_ms), oe_cat2(oe_s("|expires="), delta(r.attempt.command_expires_ms))));
+    } else {
+        ln(oe_s("cmd_connect"), oe_cat2(oe_s("err:"), r.err));
+    };
+    return r;
+}
+
+fn cmd_status_line(env: &OeEnv, exec: &OeExecutor, integration: Str, attempt_id: Str, tag: Str) {
+    let r: AlCommandStatusResult = oe_command_status(env, exec, integration, attempt_id);
+    if !r.ok {
+        ln(tag, oe_cat2(oe_s("err:"), oe_replace_all(r.err, attempt_id, oe_s("{attempt}"))));
+        return;
+    };
+    ln(tag, cmd_status_str(&r.status));
+}
+
+fn sc_command(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("command"));
+    add_command(env, oe_s("wellknown"), oe_s("login"), argv3(oe_s("/bin/sh"), oe_s("-c"), oe_s("echo progress >&2; sleep 0.2; echo secret-key")));
+    env.sub.cmd_steps.push(oe_cmd_step(str_empty(), oe_s("progress\n"), 0, 0));
+    env.sub.cmd_steps.push(oe_cmd_step(oe_s("secret-key\n"), str_empty(), 1, 0));
+    let r: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("login"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r.attempt.command_attempt_id, oe_s("cmd_status1"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r.attempt.command_attempt_id, oe_s("cmd_status2"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r.attempt.command_attempt_id, oe_s("cmd_status3"));
+    dump_saved(env);
+    dump_cmdlog(env);
+}
+
+fn sc_command_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("command_errors"));
+    add_command(env, oe_s("wellknown"), oe_s("fail"), argv3(oe_s("/bin/sh"), oe_s("-c"), oe_s("echo nope >&2; exit 3")));
+    env.sub.cmd_steps.push(oe_cmd_step(str_empty(), oe_s("nope\n"), 1, 3));
+    let r1: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("fail"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r1.attempt.command_attempt_id, oe_s("cmd_status1"));
+    add_command(env, oe_s("wellknown"), oe_s("failquiet"), argv3(oe_s("/bin/sh"), oe_s("-c"), oe_s("exit 5")));
+    env.sub.cmd_steps.push(oe_cmd_step(str_empty(), str_empty(), 1, 5));
+    let r2: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("failquiet"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r2.attempt.command_attempt_id, oe_s("cmd_status2"));
+    add_command(env, oe_s("wellknown"), oe_s("empty"), argv3(oe_s("/bin/true"), str_empty(), str_empty()));
+    env.sub.cmd_steps.push(oe_cmd_step(str_empty(), str_empty(), 1, 0));
+    let r3: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("empty"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r3.attempt.command_attempt_id, oe_s("cmd_status3"));
+    let r4: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("missing"));
+    cmd_status_line(env, exec, oe_s("wellknown"), oe_s("con_nope"), oe_s("cmd_status_missing"));
+    add_command(env, oe_s("wellknown"), oe_s("slow"), argv3(oe_s("/bin/sh"), oe_s("-c"), oe_s("sleep 30")));
+    let r5: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("slow"));
+    cmd_status_line(env, exec, oe_s("wellknown"), r5.attempt.command_attempt_id, oe_s("cmd_status5"));
+    env.now_val = env.now_val + 600001;
+    cmd_status_line(env, exec, oe_s("wellknown"), r5.attempt.command_attempt_id, oe_s("cmd_status6"));
+    add_command(env, oe_s("wellknown"), oe_s("cancelme"), argv3(oe_s("/bin/sh"), oe_s("-c"), oe_s("sleep 30")));
+    let r6: OeCommandAttemptResult = cmd_connect_line(env, exec, oe_s("wellknown"), oe_s("cancelme"));
+    oe_command_cancel(env, exec, oe_s("wellknown"), r6.attempt.command_attempt_id);
+    cmd_status_line(env, exec, oe_s("wellknown"), r6.attempt.command_attempt_id, oe_s("cmd_status7"));
+    dump_cmdlog(env);
+}
+
+fn refresh_line_v(env: &OeEnv, integration: Str, value: OeCredValue, tag: Str) {
+    refresh_line(env, integration, &value, tag);
+}
+
+fn refresh_line(env: &OeEnv, integration: Str, value: &OeCredValue, tag: Str) {
+    let r: OeImplResult = oe_refresh_impl(env, integration, value);
+    if !r.has {
+        ln(tag, oe_s("none"));
+        return;
+    };
+    if r.result.ok {
+        ln(tag, oe_cat2(oe_s("ok:"), show_cred(env, &r.result.value)));
+    } else {
+        ln(tag, oe_cat2(oe_s("err:"), r.result.err));
+    };
+}
+
+fn revoke_line_v(env: &OeEnv, integration: Str, value: OeCredValue, tag: Str) {
+    revoke_line(env, integration, &value, tag);
+}
+
+fn revoke_line(env: &OeEnv, integration: Str, value: &OeCredValue, tag: Str) {
+    let r: OeRevokeImplResult = oe_revoke_impl(env, integration, value);
+    if !r.has {
+        ln(tag, oe_s("none"));
+        return;
+    };
+    ln(tag, oe_cat2(bstr(r.result.ok), oe_cat2(oe_s(":"), r.result.err)));
+}
+
+fn sc_refresh_dispatch(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_dispatch"));
+    let key_val: OeCredValue = oe_key_value(oe_s("k1"));
+    refresh_line(env, oe_s("xai"), &key_val, oe_s("refresh.key"));
+    refresh_line_v(env, oe_s("github-copilot"), oauth_value(oe_s("device"), oe_s("r"), oe_s("a"), 0, false, no_answer()), oe_s("refresh.copilot"));
+    refresh_line_v(env, oe_s("xai"), oauth_value(oe_s("pkce"), oe_s("r"), oe_s("a"), 0, false, no_answer()), oe_s("refresh.xai_wrong_method"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"expires_in\":3600}")));
+    refresh_line_v(env, oe_s("xai"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 1000, false, no_answer()), oe_s("refresh.xai"));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("server boom")));
+    refresh_line_v(env, oe_s("xai"), oauth_value(oe_s("browser"), oe_s("rt1"), oe_s("at1"), now0() + 1000, false, no_answer()), oe_s("refresh.xai_err"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at3\",\"expires_in\":3600}")));
+    refresh_line_v(env, oe_s("xai"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 1000, false, no_answer()), oe_s("refresh.xai_keep_refresh"));
+    dump_requests(env, 0);
+}
+
+fn sc_refresh_gitlab(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_gitlab"));
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(oe_json_field(oe_s("instanceUrl"), oe_json_string(oe_s("https://gitlab.com"))));
+    meta.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("gl-client"))));
+    let v: OeCredValue = oauth_value(oe_s("pkce"), oe_s("gl-rt1"), oe_s("gl-at1"), now0() + 1000, true, meta);
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gl-at2\",\"refresh_token\":\"gl-rt2\",\"expires_in\":7200}")));
+    refresh_line(env, oe_s("gitlab"), &v, oe_s("refresh.1"));
+    refresh_line(env, oe_s("gitlab"), &v, oe_s("refresh.2_cached"));
+    env.now_val = env.now_val + 61000;
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\",\"error_description\":\"revoked\"}")));
+    refresh_line(env, oe_s("gitlab"), &v, oe_s("refresh.3_revoked"));
+    let v2: OeCredValue = oauth_value(oe_s("pkce"), oe_s("gl-rt9"), oe_s("gl-at9"), now0() + 1000, false, no_answer());
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"gl-at3\",\"refresh_token\":\"gl-rt3\",\"expires_in\":7200}")));
+    refresh_line(env, oe_s("gitlab"), &v2, oe_s("refresh.4_nometa"));
+    dump_requests(env, 0);
+}
+
+fn sc_refresh_others(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_others"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"oa-at2\",\"refresh_token\":\"oa-rt2\",\"expires_in\":3600,\"id_token\":\"x.e30.y\"}")));
+    refresh_line_v(env, oe_s("openai"), oauth_value(oe_s("chatgpt-browser"), oe_s("oa-rt1"), oe_s("oa-at1"), now0() + 1000, false, no_answer()), oe_s("refresh.openai_legacy"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"sf-at2\",\"refresh_token\":\"sf-rt2\",\"expires_in\":600}")));
+    let sf_meta: Vec<JsonTField> = meta1(oe_s("account"), oe_s("myorg-myaccount"));
+    refresh_line_v(env, oe_s("snowflake-cortex"), oauth_value(oe_s("browser"), oe_s("sf-rt1"), oe_s("sf-at1"), now0() + 1000, true, sf_meta), oe_s("refresh.snowflake"));
+    refresh_line_v(env, oe_s("poe"), oauth_value(oe_s("browser"), oe_s(""), oe_s("poe-key"), now0() + 3600000, false, no_answer()), oe_s("refresh.poe_valid"));
+    refresh_line_v(env, oe_s("poe"), oauth_value(oe_s("browser"), oe_s(""), oe_s("poe-key"), now0() - 1000, false, no_answer()), oe_s("refresh.poe_expired"));
+    dump_requests(env, 0);
+}
+
+fn sc_refresh_chatgpt(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_chatgpt"));
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("cg-client-1"))));
+    meta.push(oe_json_field(oe_s("email"), oe_json_string(oe_s("cg@example.com"))));
+    let scopes: Vec<JsonT> = Vec::new();
+    scopes.push(oe_json_string(oe_s("openid")));
+    meta.push(oe_json_field(oe_s("scopes"), JsonT::JArray(scopes)));
+    let v: OeCredValue = oauth_value(oe_s("chatgpt-token-sharing"), oe_s("cg-rt1"), oe_s("cg-at1"), now0() + 1000, true, meta);
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"cg-at2\",\"refresh_token\":\"cg-rt2\",\"expires_in\":3600,\"scope\":\"openid profile\"}")));
+    refresh_line(env, oe_s("openai"), &v, oe_s("refresh.1"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\"}")));
+    refresh_line(env, oe_s("openai"), &v, oe_s("refresh.2_invalid_grant"));
+    dump_storage(env);
+    refresh_line_v(env, oe_s("openai"), oauth_value(oe_s("chatgpt-token-sharing"), oe_s("cg-rt1"), oe_s("cg-at1"), now0() + 1000, false, no_answer()), oe_s("refresh.3_nometa"));
+    dump_requests(env, 0);
+}
+
+fn google_meta_with_key(env: &OeEnv) -> Vec<JsonTField> {
+    let meta: Vec<JsonTField> = Vec::new();
+    match oe_dpop_generate(env) {
+        Ok(key) => {
+            meta.push(oe_json_field(oe_s("dpopKey"), oe_dpop_key_to_json(&key)));
+        },
+        Err(e) => {}
+    }
+    meta.push(oe_json_field(oe_s("email"), oe_json_string(oe_s("g@example.com"))));
+    meta.push(oe_json_field(oe_s("sub"), oe_json_string(oe_s("g-sub-1"))));
+    return meta;
+}
+
+fn sc_refresh_google(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_google"));
+    let meta: Vec<JsonTField> = google_meta_with_key(env);
+    let v: OeCredValue = oauth_value(oe_s("google"), oe_s("g-rt1"), oe_s("g-at1"), now0() + 1000, true, meta);
+    push_step(env, oe_step_ok(200, hdrs1(oe_s("dpop-nonce"), oe_s("nonce-7")), oe_s("{\"access_token\":\"g-at2\",\"expires_in\":3600}")));
+    refresh_line(env, oe_s("google-ai-plan"), &v, oe_s("refresh.1"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\"}")));
+    refresh_line(env, oe_s("google-ai-plan"), &v, oe_s("refresh.2_invalid_grant"));
+    refresh_line_v(env, oe_s("google-ai-plan"), oauth_value(oe_s("google"), oe_s("g-rt1"), oe_s("g-at1"), now0() + 1000, false, no_answer()), oe_s("refresh.3_nokey"));
+    push_step(env, oe_step_ok(400, hdrs1(oe_s("dpop-nonce"), oe_s("nonce-8")), oe_s("{\"error\":\"use_dpop_nonce\"}")));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"g-at3\",\"refresh_token\":\"g-rt3\",\"expires_in\":1800}")));
+    refresh_line(env, oe_s("google-ai-plan"), &v, oe_s("refresh.4_nonce_retry"));
+    dump_requests(env, 0);
+}
+
+fn sc_refresh_console_litellm(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("refresh_console_litellm"));
+    refresh_console_part(env);
+    refresh_litellm_part(env);
+    dump_requests(env, 0);
+}
+
+fn console_meta_a(m: &Vec<JsonTField>) {
+    m.push(oe_json_field(oe_s("server"), oe_json_string(oe_s("https://opencode.ai/console"))));
+    m.push(oe_json_field(oe_s("accountID"), oe_json_string(oe_s("acc-1"))));
+    m.push(oe_json_field(oe_s("email"), oe_json_string(oe_s("c@example.com"))));
+}
+
+fn console_meta_b(m: &Vec<JsonTField>) {
+    m.push(oe_json_field(oe_s("orgID"), oe_json_string(oe_s("org-1"))));
+    m.push(oe_json_field(oe_s("orgName"), oe_json_string(oe_s("Beta"))));
+}
+
+fn console_refresh_value() -> OeCredValue {
+    let cmeta: Vec<JsonTField> = Vec::new();
+    console_meta_a(&cmeta);
+    console_meta_b(&cmeta);
+    return oauth_value(oe_s("device"), oe_s("c-rt1"), oe_s("c-at1"), now0() + 1000, true, cmeta);
+}
+
+fn refresh_console_part(env: &OeEnv) {
+    let cv: OeCredValue = console_refresh_value();
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"c-at2\",\"refresh_token\":\"c-rt2\",\"expires_in\":3600,\"org_id\":\"org-1\"}")));
+    refresh_line(env, oe_s("opencode"), &cv, oe_s("refresh.console.1"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"c-at3\",\"refresh_token\":\"c-rt3\",\"expires_in\":3600,\"org_id\":\"org-9\"}")));
+    refresh_line(env, oe_s("opencode"), &cv, oe_s("refresh.console.2_neworg"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\"}")));
+    refresh_line(env, oe_s("opencode"), &cv, oe_s("refresh.console.3_signed_out"));
+}
+
+fn litellm_meta_a(m: &Vec<JsonTField>) {
+    m.push(oe_json_field(oe_s("baseURL"), oe_json_string(oe_s("https://litellm.example.com/v1"))));
+    m.push(oe_json_field(oe_s("clientID"), oe_json_string(oe_s("ll-client"))));
+    m.push(oe_json_field(oe_s("tokenEndpoint"), oe_json_string(oe_s("https://litellm.example.com/oauth/token"))));
+}
+
+fn litellm_meta_b(m: &Vec<JsonTField>) {
+    m.push(oe_json_field(oe_s("revocationEndpoint"), oe_json_string(oe_s("https://litellm.example.com/oauth/revoke"))));
+    m.push(oe_json_field(oe_s("resource"), oe_json_string(oe_s("https://litellm.example.com/v1"))));
+}
+
+fn litellm_refresh_value() -> OeCredValue {
+    let lmeta: Vec<JsonTField> = Vec::new();
+    litellm_meta_a(&lmeta);
+    litellm_meta_b(&lmeta);
+    return oauth_value(oe_s("browser"), oe_s("ll-rt1"), oe_s("ll-at1"), now0() + 1000, true, lmeta);
+}
+
+fn refresh_litellm_part(env: &OeEnv) {
+    let lv: OeCredValue = litellm_refresh_value();
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"ll-at2\",\"refresh_token\":\"ll-rt2\",\"expires_in\":7200,\"user_id\":\"u-2\"}")));
+    refresh_line(env, oe_s("litellm"), &lv, oe_s("refresh.litellm.1"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("{\"error\":\"invalid_grant\",\"error_description\":\"gone\"}")));
+    refresh_line(env, oe_s("litellm"), &lv, oe_s("refresh.litellm.2"));
+    refresh_line_v(env, oe_s("litellm"), oauth_value(oe_s("browser"), oe_s("ll-rt1"), oe_s("ll-at1"), now0() + 1000, false, no_answer()), oe_s("refresh.litellm.3_nometa"));
+}
+
+fn sc_revoke(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("revoke"));
+    revoke_line_v(env, oe_s("github-copilot"), oauth_value(oe_s("device"), oe_s("r"), oe_s("a"), 0, false, no_answer()), oe_s("revoke.copilot"));
+    revoke_line_v(env, oe_s("xai"), oe_key_value(oe_s("k")), oe_s("revoke.key"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("xai"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), 0, false, no_answer()), oe_s("revoke.xai"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("bad")));
+    revoke_line_v(env, oe_s("xai"), oauth_value(oe_s("browser"), oe_s("rt1"), oe_s("at1"), 0, false, no_answer()), oe_s("revoke.xai_fail"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("gitlab"), oauth_value(oe_s("pkce"), oe_s("gl-rt"), oe_s("gl-at"), 0, true, meta1(oe_s("instanceUrl"), oe_s("https://gitlab.com"))), oe_s("revoke.gitlab"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("google-ai-plan"), oauth_value(oe_s("google"), oe_s("g-rt"), oe_s("g-at"), 0, false, no_answer()), oe_s("revoke.google"));
+    push_step(env, oe_step_ok(400, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("google-ai-plan"), oauth_value(oe_s("google"), oe_s("g-rt"), oe_s("g-at"), 0, false, no_answer()), oe_s("revoke.google_fail"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("digitalocean"), oauth_value(oe_s("browser"), oe_s(""), oe_s("do-token"), 0, false, no_answer()), oe_s("revoke.do"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("opencode"), oauth_value(oe_s("device"), oe_s("c-rt"), oe_s("c-at"), 0, true, meta1(oe_s("server"), oe_s("https://opencode.ai/console"))), oe_s("revoke.console"));
+    dump_requests(env, 0);
+}
+
+fn sc_revoke_chatgpt_litellm(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("revoke_chatgpt_litellm"));
+    let meta: Vec<JsonTField> = meta1(oe_s("clientID"), oe_s("cg-client-1"));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("openai"), oauth_value(oe_s("chatgpt-token-sharing"), oe_s("cg-rt"), oe_s("cg-at"), 0, true, meta), oe_s("revoke.chatgpt"));
+    let lmeta: Vec<JsonTField> = Vec::new();
+    litellm_meta_a(&lmeta);
+    litellm_meta_b(&lmeta);
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    revoke_line_v(env, oe_s("litellm"), oauth_value(oe_s("browser"), oe_s("ll-rt"), oe_s("ll-at"), 0, true, lmeta), oe_s("revoke.litellm"));
+    dump_requests(env, 0);
+}
+
+fn store1(id: Str, integration: Str, label: Str, value: OeCredValue) -> OeStore {
+    let rows: Vec<OeEntry> = Vec::new();
+    rows.push(OeEntry { id: id, integration_id: integration, label: label, active: true, seq: 1, value: value });
+    return OeStore { rows: rows };
+}
+
+fn dump_store(env: &OeEnv, store: &OeStore) {
+    let i: i64 = 0;
+    while i < len(store.rows) {
+        ln(oe_cat2(oe_s("store."), store.rows[i].id), oe_cat4(store.rows[i].integration_id, oe_s("|"), store.rows[i].label, oe_cat3(oe_s("|active="), bstr(store.rows[i].active), oe_cat2(oe_s("|"), show_cred(env, &store.rows[i].value)))));
+        i = i + 1;
+    }
+    ln(oe_s("store.count"), istr(len(store.rows)));
+}
+
+fn resolve_line(env: &OeEnv, store: &OeStore, has_lock_dir: bool, id: Str, tag: Str) {
+    let r: OeResolveResult = oe_resolve_credential(env, store, has_lock_dir, id);
+    if !r.ok {
+        ln(tag, oe_cat3(oe_s("err:"), r.err, oe_cat2(oe_s("|raised="), bstr(r.raised))));
+        return;
+    };
+    if r.has_value {
+        ln(tag, oe_cat2(oe_s("ok:"), show_cred(env, &r.value)));
+    } else {
+        ln(tag, oe_s("ok:none"));
+    };
+}
+
+fn sc_resolve_basic(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("resolve_basic"));
+    let store: OeStore = store1(oe_s("id1"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 3600000, false, no_answer()));
+    resolve_line(env, &store, false, oe_s("missing"), oe_s("resolve.missing"));
+    resolve_line(env, &store, false, oe_s("id1"), oe_s("resolve.fresh"));
+    let store2: OeStore = store1(oe_s("id2"), oe_s("wellknown"), oe_s("default"), oe_key_value(oe_s("secret-key")));
+    resolve_line(env, &store2, false, oe_s("id2"), oe_s("resolve.key"));
+    let store3: OeStore = store1(oe_s("id3"), oe_s("github-copilot"), oe_s("default"), oauth_value(oe_s("device"), oe_s("gho"), oe_s("gho"), 0, false, no_answer()));
+    resolve_line(env, &store3, false, oe_s("id3"), oe_s("resolve.copilot_zero_exp"));
+    let store4: OeStore = store1(oe_s("id4"), oe_s("unknown-int"), oe_s("default"), oauth_value(oe_s("device"), oe_s("r"), oe_s("a"), now0() - 1000, false, no_answer()));
+    resolve_line(env, &store4, false, oe_s("id4"), oe_s("resolve.unregistered_expired"));
+    dump_requests(env, 0);
+    dump_store(env, &store4);
+}
+
+fn sc_resolve_refresh(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("resolve_refresh"));
+    let store: OeStore = store1(oe_s("id1"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 60000, false, no_answer()));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"expires_in\":3600}")));
+    resolve_line(env, &store, true, oe_s("id1"), oe_s("resolve.1"));
+    dump_store(env, &store);
+    let li: i64 = 0;
+    while li < len(env.sub.lock_log) {
+        ln(oe_cat2(oe_s("lock"), istr(li)), env.sub.lock_log[li]);
+        li = li + 1;
+    }
+    resolve_line(env, &store, true, oe_s("id1"), oe_s("resolve.2_fresh_now"));
+    dump_requests(env, 0);
+}
+
+fn sc_resolve_errors(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("resolve_errors"));
+    let store: OeStore = store1(oe_s("id1"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 60000, false, no_answer()));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("boom")));
+    resolve_line(env, &store, false, oe_s("id1"), oe_s("resolve.refresh_err"));
+    dump_store(env, &store);
+    env.sub.lock_dir_exists = false;
+    resolve_line(env, &store, true, oe_s("id1"), oe_s("resolve.no_lock_dir"));
+    env.sub.lock_dir_exists = true;
+    let slow: OeTransportStep = oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"expires_in\":3600}"));
+    slow.advance_ms = 31000;
+    push_step(env, slow);
+    resolve_line(env, &store, false, oe_s("id1"), oe_s("resolve.timeout"));
+    dump_store(env, &store);
+}
+
+fn sc_resolve_changed(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("resolve_changed"));
+    let store: OeStore = store1(oe_s("id1"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 60000, false, no_answer()));
+    let step: OeTransportStep = oe_step_ok(200, no_headers(), oe_s("{\"access_token\":\"at2\",\"refresh_token\":\"rt2\",\"expires_in\":3600}"));
+    step.mutate = true;
+    step.mutate_id = oe_s("id1");
+    step.mutate_access = oe_s("at-other");
+    step.mutate_refresh = oe_s("rt-other");
+    push_step(env, step);
+    resolve_line(env, &store, false, oe_s("id1"), oe_s("resolve.1"));
+    dump_store(env, &store);
+}
+
+fn sc_remove(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("remove"));
+    let store: OeStore = store1(oe_s("id1"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 3600000, false, no_answer()));
+    push_step(env, oe_step_ok(200, no_headers(), oe_s("")));
+    ln(oe_s("remove.1"), bstr(oe_remove_credential(env, &store, oe_s("id1"))));
+    dump_store(env, &store);
+    ln(oe_s("remove.2_missing"), bstr(oe_remove_credential(env, &store, oe_s("id1"))));
+    let store2: OeStore = store1(oe_s("id2"), oe_s("wellknown"), oe_s("default"), oe_key_value(oe_s("k")));
+    ln(oe_s("remove.3_key"), bstr(oe_remove_credential(env, &store2, oe_s("id2"))));
+    dump_store(env, &store2);
+    let store3: OeStore = store1(oe_s("id3"), oe_s("xai"), oe_s("default"), oauth_value(oe_s("device"), oe_s("rt1"), oe_s("at1"), now0() + 3600000, false, no_answer()));
+    push_step(env, oe_step_ok(500, no_headers(), oe_s("revoke boom")));
+    ln(oe_s("remove.4_revoke_fails"), bstr(oe_remove_credential(env, &store3, oe_s("id3"))));
+    dump_store(env, &store3);
+    dump_requests(env, 0);
+}
+
+fn curl_line(env: &OeEnv, req: OeHttpReq, tag: Str) {
+    let r: OeRespResult = oe_curl_transport(env, req);
+    if !r.ok {
+        ln(tag, oe_cat2(oe_s("err:"), r.err));
+        return;
+    };
+    ln(tag, oe_cat2(oe_s("status="), istr(r.resp.status)));
+    ln(oe_cat2(tag, oe_s(".headers")), show_headers(env, &r.resp.headers));
+    ln(oe_cat2(tag, oe_s(".body")), r.resp.body);
+}
+
+fn curl_req(meth: Str, url: Str, body: Str) -> OeHttpReq {
+    return OeHttpReq { meth: meth, url: url, headers: no_headers(), body: body };
+}
+
+fn sc_curl(env: &OeEnv, exec: &OeExecutor) {
+    section(oe_s("curl"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 0, raw: oe_s("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test: yes\r\n\r\n{\"ok\":true}") });
+    curl_line(env, curl_req(oe_s("GET"), oe_s("https://example.com/a"), str_empty()), oe_s("curl.get"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 0, raw: oe_s("HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\n\r\ncreated-body") });
+    let h: Vec<OePair> = Vec::new();
+    h.push(oe_pair(oe_s("Authorization"), oe_s("Bearer tok")));
+    h.push(oe_pair(oe_s("X-Custom"), oe_s("v1")));
+    curl_line(env, OeHttpReq { meth: oe_s("POST"), url: oe_s("https://example.com/b"), headers: h, body: oe_s("{\"a\":1}") }, oe_s("curl.post_body"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 0, raw: oe_s("HTTP/1.1 204 No Content\r\n\r\n") });
+    curl_line(env, curl_req(oe_s("POST"), oe_s("https://example.com/c"), str_empty()), oe_s("curl.post_empty"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 0, raw: oe_s("HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nvia-proxy") });
+    curl_line(env, curl_req(oe_s("GET"), oe_s("https://example.com/d"), str_empty()), oe_s("curl.connect"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 7, raw: str_empty() });
+    curl_line(env, curl_req(oe_s("GET"), oe_s("https://example.com/e"), str_empty()), oe_s("curl.exit7"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 1, exit_kind: 0, exit_code: 0, raw: str_empty() });
+    curl_line(env, curl_req(oe_s("DELETE"), oe_s("https://example.com/f"), str_empty()), oe_s("curl.transport_err"));
+    env.sub.curl_steps.push(OeCurlStep { kind: 0, exit_kind: 1, exit_code: 0, raw: oe_s("garbage without headers") });
+    curl_line(env, curl_req(oe_s("PUT"), oe_s("https://example.com/g"), oe_s("put-body")), oe_s("curl.garbage"));
+    dump_curllog(env);
+}
+
+fn fill_entropy(env: &OeEnv) {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 8192 {
+        v.push(((i * 37 + 11) & 255) as u8);
+        i = i + 1;
+    }
+    env.entropy = str_from_vec(v);
+    env.entropy_idx = 0;
+}
+
+fn run_scenario(id: i64) {
+    let env: OeEnv = OeEnv {
+        transport: Vec::new(), t_idx: 0, requests: Vec::new(),
+        user_agent: str_empty(), now_val: 0, sleeps: Vec::new(),
+        getenv_pairs: Vec::new(), save_steps: Vec::new(), save_idx: 0,
+        saved: Vec::new(), storage: Vec::new(), storage_log: Vec::new(),
+        active_creds: Vec::new(), commands: Vec::new(),
+        has_litellm_base_url: false, litellm_base_url: str_empty(),
+        entropy: str_empty(), entropy_idx: 0, id_counter: 0, id_last_ts: 0,
+        sub: oe_env_sub_new(),
+    };
+    oe_env_init(&env, oe_s("opencode/latest/2.5.1/cli"));
+    env.now_val = now0();
+    fill_entropy(&env);
+    let exec: OeExecutor = oe_executor_new();
+    if id == 1 { sc_helpers(&env, &exec); };
+    if id == 2 { sc_dpop(&env, &exec); };
+    if id == 3 { sc_rs256(&env, &exec); };
+    if id == 4 { sc_supported(&env, &exec); };
+    if id == 5 { sc_copilot(&env, &exec); };
+    if id == 6 { sc_copilot_enterprise(&env, &exec); };
+    if id == 7 { sc_copilot_denied(&env, &exec); };
+    if id == 8 { sc_copilot_errors(&env, &exec); };
+    if id == 9 { sc_copilot_save_fail(&env, &exec); };
+    if id == 10 { sc_xai(&env, &exec); };
+    if id == 11 { sc_xai_errors(&env, &exec); };
+    if id == 12 { sc_openai_headless(&env, &exec); };
+    if id == 13 { sc_openai_headless_errors(&env, &exec); };
+    if id == 14 { sc_openai_browser(&env, &exec); };
+    if id == 15 { sc_openai_browser_fallback(&env, &exec); };
+    if id == 16 { sc_openai_browser_denied(&env, &exec); };
+    if id == 17 { sc_openai_browser_badstate(&env, &exec); };
+    if id == 18 { sc_gitlab_paste(&env, &exec); };
+    if id == 19 { sc_gitlab_loopback(&env, &exec); };
+    if id == 20 { sc_gitlab_errors(&env, &exec); };
+    if id == 21 { sc_gitlab_port_in_use(&env, &exec); };
+    if id == 22 { sc_poe(&env, &exec); };
+    if id == 23 { sc_poe_errors(&env, &exec); };
+    if id == 24 { sc_snowflake(&env, &exec); };
+    if id == 25 { sc_snowflake_errors(&env, &exec); };
+    if id == 26 { sc_google(&env, &exec); };
+    if id == 27 { sc_google_nonce_retry(&env, &exec); };
+    if id == 28 { sc_google_iat_retry(&env, &exec); };
+    if id == 29 { sc_google_errors(&env, &exec); };
+    if id == 30 { sc_google_reconsent(&env, &exec); };
+    if id == 31 { sc_chatgpt(&env, &exec); };
+    if id == 32 { sc_chatgpt_aud_array(&env, &exec); };
+    if id == 33 { sc_chatgpt_errors(&env, &exec); };
+    if id == 34 { sc_chatgpt_reconnect(&env, &exec); };
+    if id == 35 { sc_chatgpt_mismatch(&env, &exec); };
+    if id == 36 { sc_litellm(&env, &exec); };
+    if id == 37 { sc_litellm_errors(&env, &exec); };
+    if id == 38 { sc_litellm_reg_fail(&env, &exec); };
+    if id == 39 { sc_digitalocean(&env, &exec); };
+    if id == 40 { sc_digitalocean_errors(&env, &exec); };
+    if id == 41 { sc_console(&env, &exec); };
+    if id == 42 { sc_console_errors(&env, &exec); };
+    if id == 43 { sc_executor_misc(&env, &exec); };
+    if id == 44 { sc_label_override(&env, &exec); };
+    if id == 45 { sc_command(&env, &exec); };
+    if id == 46 { sc_command_errors(&env, &exec); };
+    if id == 47 { sc_refresh_dispatch(&env, &exec); };
+    if id == 48 { sc_refresh_gitlab(&env, &exec); };
+    if id == 49 { sc_refresh_others(&env, &exec); };
+    if id == 50 { sc_refresh_chatgpt(&env, &exec); };
+    if id == 51 { sc_refresh_google(&env, &exec); };
+    if id == 52 { sc_refresh_console_litellm(&env, &exec); };
+    if id == 53 { sc_revoke(&env, &exec); };
+    if id == 54 { sc_revoke_chatgpt_litellm(&env, &exec); };
+    if id == 55 { sc_resolve_basic(&env, &exec); };
+    if id == 56 { sc_resolve_refresh(&env, &exec); };
+    if id == 57 { sc_resolve_errors(&env, &exec); };
+    if id == 58 { sc_resolve_changed(&env, &exec); };
+    if id == 59 { sc_remove(&env, &exec); };
+    if id == 60 { sc_curl(&env, &exec); };
+}
+
+fn scenario_from_env() -> i64 {
+    let name: Str = oe_s("OE_SCENARIO");
+    let h: u64 = sa_env_get(name.ptr as ptr, name.len);
+    if h == 0 { return 0; };
+    let v: Str = Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+    match oe_ocaml_int_of_string_opt(v) {
+        Some(n) => { return n; },
+        None => { return 0; }
+    }
+    return 0;
+}
+
+fn main() {
+    let only: i64 = scenario_from_env();
+    if only > 0 {
+        run_scenario(only);
+    } else {
+        let id: i64 = 1;
+        while id <= 60 {
+            run_scenario(id);
+            id = id + 1;
+        }
+    };
+    str_println(oe_s("DONE"));
+}

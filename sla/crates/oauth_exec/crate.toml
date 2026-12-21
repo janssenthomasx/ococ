@@ -1,0 +1,4 @@
+[crate]
+name = "oauth_exec"
+version = "0.1.0"
+entry = "src/oauth_exec.sla"
