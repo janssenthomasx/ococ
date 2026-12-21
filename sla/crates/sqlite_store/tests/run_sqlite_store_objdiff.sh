@@ -109,6 +109,9 @@ timeout 180 "$TEST_SLA" --dump-sa "$CRATE/tests/sqlite_store_harness.sla" \
   > "$EVIDENCE/sqlite_store_unit.sa" 2> "$EVIDENCE/sqlite_store_dump.err" \
   || { echo "DUMP FAILED"; tail -5 "$EVIDENCE/sqlite_store_dump.err"; exit 1; }
 step "unit lines: $(wc -l < "$EVIDENCE/sqlite_store_unit.sa")"
+if [ "${SKIP_JS:-0}" = "1" ]; then
+  step "JS leg skipped (SKIP_JS=1)"
+else
 step "JS leg (dump-sa -> build-js -> node)"
 # build-js needs the fn-size raise below and an unlimited
 # stack on this unit size (plain run stack-overflows).
@@ -134,6 +137,7 @@ else
   echo "FAIL sqlite_store JS differential"
   head -60 "$EVIDENCE/sqlite_store_js_diff.txt"
   exit 1
+fi
 fi
 if [ "${SKIP_NATIVE:-0}" = "1" ]; then
   echo "SKIP_NATIVE: oracle + dump-sa + JS verified; native leg pending bear SA rerun (WIP, not PASS)"
