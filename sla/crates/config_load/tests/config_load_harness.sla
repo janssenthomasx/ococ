@@ -1,0 +1,1768 @@
+// Differential harness for config_load: mirrors
+// oracle_config_load.ml case for case over the ClWorld
+// injected host table (same fixture paths/contents).
+@import "../src/config_load.sla";
+
+fn h_s(s: string) -> Str { return cfg_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < cl_len(s) {
+        let c: i64 = cl_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else { out = str_cat(out, cl_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(s: Str) -> void { str_println(s); }
+
+fn h_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn h_kind(kind: CfgDiagKind) -> Str {
+    return match kind {
+        CfgDiagKind::Conflict => { h_s("conflict") },
+        CfgDiagKind::Invalid => { h_s("invalid") },
+        CfgDiagKind::Removed => { h_s("removed") },
+        CfgDiagKind::Unsupported => { h_s("unsupported") }
+    };
+}
+
+fn h_join(list: &Vec<Str>, sep: string) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, h_s(sep)); };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_diag(diag: CfgDiagnostic) -> void {
+    let line: Str = h_cat3(h_s("d "), h_kind(diag.kind), h_s(":"));
+    line = str_cat(line, h_join(&diag.path, "."));
+    line = str_cat(line, h_s(":"));
+    line = str_cat(line, diag.message);
+    h_line(line);
+}
+
+fn h_show_sourced(sd: ClSourcedDiag) -> void {
+    let line: Str = h_cat3(h_s("sd "), sd.source, h_s(" "));
+    line = str_cat(line, h_kind(sd.diagnostic.kind));
+    line = str_cat(line, h_s(":"));
+    line = str_cat(line, h_join(&sd.diagnostic.path, "."));
+    line = str_cat(line, h_s(":"));
+    line = str_cat(line, sd.diagnostic.message);
+    h_line(line);
+}
+
+fn h_info_json(infos: &Vec<CfgInfo>, idx: i64) -> Str {
+    return json_t_to_string(cfg_info_to_json(&infos[idx]));
+}
+
+fn h_show_entry(entry: ClEntry, infos: &Vec<CfgInfo>) -> void {
+    if entry.kind == 0 {
+        let path: Str = match entry.path {
+            Some(p) => { p },
+            None => { h_s("-") }
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("entry doc path="), path, h_s(" info=")),
+            h_info_json(infos, entry.info_idx), h_s("")));
+    } else if entry.kind == 1 {
+        let path: Str = match entry.path {
+            Some(p) => { p },
+            None => { h_s("-") }
+        };
+        h_line(str_cat(h_s("entry dir path="), path));
+    } else if entry.kind == 2 {
+        let org: Str = match entry.organization {
+            Some(o) => { o },
+            None => { h_s("-") }
+        };
+        let line: Str = str_cat(h_s("entry integration id="),
+                                entry.integration_id);
+        line = h_cat3(line, h_s(" org="), org);
+        line = h_cat3(line, h_s(" info="),
+                      h_info_json(infos, entry.info_idx));
+        h_line(line);
+    } else {
+        let line: Str = str_cat(h_s("entry wellknown id="),
+                                entry.integration_id);
+        line = h_cat3(line, h_s(" info="),
+                      h_info_json(infos, entry.info_idx));
+        h_line(line);
+    };
+}
+
+fn h_env() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(env_pair("A", "alpha"));
+    env.push(env_pair("B", ""));
+    env.push(env_pair("C", "a\"b"));
+    env.push(env_pair("D", "x\\y"));
+    env.push(env_pair("E", "line1\nline2"));
+    return env;
+}
+
+fn h_world() -> ClWorld {
+    let project_id: Str =
+        pi_sha1_hex(h_s("directory:/tmp/ae7-cl/start"));
+    let world: ClWorld = cl_world(
+        h_env(), h_s("/tmp/ae7-cl/start"), project_id);
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/home/secret.txt"), h_s("  s3cr3t\n"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/home/sub/inner.txt"), h_s("inner-content"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/system/opencode.json"), h_s("{\"policies\":[{\"action\":\"provider.use\",\"resource\":\"*\",\"effect\":\"deny\"}],\"shell\":\"sys-shell\"}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/system/opencode.jsonc"), h_s("{\n// managed\n\"policies\":[{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"allow\"}],\n\"username\":\"sysuser\",\n}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/global/opencode.json"), h_s("{\"shell\":\"global-shell\",\"experimental\":{\"project_overlay\":true}}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/global/opencode.jsonc"), h_s("{\"default_agent\":\"global-agent\"}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/explicit.json"), h_s("{\"username\":\"explicit-user\",\"instructions\":[\"{file:home/secret.txt}\"]}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/direct1.json"), h_s("{\"timezone\":\"Europe/Berlin\"}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/proj/.opencode/opencode.json"), h_s("{\"shell\":\"project-shell\",\"model\":\"openai/gpt\"}"));
+    cl_world_add_file(&world, h_s("/tmp/ae7-cl/overlay.json"), h_s("{\"default_agent\":\"overlay-agent\"}"));
+    let overlay_path: Str = str_cat(
+        str_cat(h_s("/tmp/ae7-cl/config/project/"), project_id),
+        h_s("/opencode.json"));
+    cl_world_add_file(&world, overlay_path,
+                      h_s("{\"default_agent\":\"overlay-agent\"}"));
+    cl_world_add_error(&world, h_s("/tmp/ae7-cl/global"),
+                       h_s("EISDIR"), h_s("Is a directory"));
+    cl_world_add_error(&world,
+                       h_s("/tmp/ae7-cl/explicit.json/sub.json"),
+                       h_s("ENOTDIR"), h_s("Not a directory"));
+    return world;
+}
+
+fn h_paths() -> GlobalPaths {
+    return GlobalPaths {
+        home: h_s("/tmp/ae7-cl/home"), data: h_s("/tmp/ae7-cl/data"),
+        cache: h_s("/tmp/ae7-cl/cache"),
+        config: h_s("/tmp/ae7-cl/config"),
+        state: h_s("/tmp/ae7-cl/state"), tmp: h_s("/tmp/ae7-cl/tmp"),
+        bin: h_s("/tmp/ae7-cl/bin"), log: h_s("/tmp/ae7-cl/log"),
+        repos: h_s("/tmp/ae7-cl/repos"), db: h_s("/tmp/ae7-cl/db"),
+    };
+}
+
+fn h_sources() -> CdSources {
+    let direct: Vec<Str> = Vec::new();
+    direct.push(h_s("/tmp/ae7-cl/direct1.json"));
+    direct.push(h_s("/tmp/ae7-cl/missing.json"));
+    let project: Vec<CdProjectEntry> = Vec::new();
+    project.push(CdProjectEntry {
+        path: h_s("/tmp/ae7-cl/proj/.opencode"), present: true,
+    });
+    project.push(CdProjectEntry {
+        path: h_s("/tmp/ae7-cl/proj2/.opencode"), present: false,
+    });
+    return CdSources {
+        system: Some(CdSystemEntry {
+            path: h_s("/tmp/ae7-cl/system"), is_dir: true,
+        }),
+        global: Some(h_s("/tmp/ae7-cl/global")),
+        explicit: Some(h_s("/tmp/ae7-cl/explicit.json")),
+        direct: direct, project: project,
+        claude: Vec::new(), agents: Vec::new(),
+    };
+}
+
+fn h_show_loaded(loaded: ClLoaded) -> void {
+    let i: i64 = 0;
+    while i < len(loaded.entries) {
+        h_show_entry(loaded.entries[i], &loaded.infos);
+        i = i + 1;
+    }
+    h_line(str_cat(h_s("config "),
+                   h_info_json(&loaded.infos, loaded.config_idx)));
+    i = 0;
+    while i < len(loaded.diagnostics) {
+        h_show_sourced(loaded.diagnostics[i]);
+        i = i + 1;
+    }
+    h_line(h_cat3(h_s("refs ["), h_join(&loaded.references, ","),
+                  h_s("]")));
+}
+
+fn h_parse_json(text: string) -> JsonT {
+    return match jsonm_parse(h_s(text)) {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_info_of(text: string, infos: &Vec<CfgInfo>) -> i64 {
+    let value: JsonT = h_parse_json(text);
+    let diags: Vec<CfgDiagnostic> = Vec::new();
+    let ok: bool = cfg_decode_append(&value, infos, &diags);
+    if ok { return len(infos) - 1; };
+    cfg_info_push_empty(infos);
+    return len(infos) - 1;
+}
+
+fn main() {
+    let world: ClWorld = h_world();
+    h_line(h_s("== names"));
+    let actions: Vec<Str> = cl_lit_list(
+        "write|patch|apply_patch|task|bash|experimental_image_generate|experimental_video_generate|read");
+    let i: i64 = 0;
+    while i < len(actions) {
+        let line: Str = h_cat3(h_s("action "), actions[i],
+                               h_s(" -> "));
+        line = str_cat(line, cl_normalize_action(actions[i]));
+        line = str_cat(line, h_s(" / "));
+        line = str_cat(line, cl_renamed_tool(actions[i]));
+        h_line(line);
+        i = i + 1;
+    }
+    let provider_ids: Vec<Str> = cl_lit_list(
+        "azure-cognitive-services|google-vertex-anthropic|openai");
+    i = 0;
+    while i < len(provider_ids) {
+        h_line(h_cat3(
+            h_cat3(h_s("provider "), provider_ids[i], h_s(" -> ")),
+            cl_provider_id(provider_ids[i]), h_s("")));
+        i = i + 1;
+    }
+    h_line(h_s("== substitute"));
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{\"shell\":\"{env:A}\",\"x\":\"{env:MISSING}\",\"y\":\"{env:B}\"}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst env-only "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{\"shell\":\"{env:C}\",\"file\":\"{file:secret.txt}\"}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst env-escaped-needed "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{\"shell\":\"{env:A}\",\"file\":\"{file:secret.txt}\"}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst env-raw-ok "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("prefix {file:sub/inner.txt} suffix"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-relative "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{file:~/secret.txt}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-home "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{file:/tmp/ae7-cl/home/secret.txt}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-absolute "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{file:nope.txt} and {env:A}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-missing "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("// {file:secret.txt}\n{\"a\":1}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-comment "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("   // see {file:secret.txt} here\n{\"a\":2}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-comment-indent "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{env:} {file:} {env} {file}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst empty-tokens "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{env:A and {file:secret.txt"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst unterminated "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{\"x\":\"{env:D}\",\"f\":\"{file:secret.txt}\"}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst env-backslash "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{\"x\":\"{env:E}\",\"f\":\"{file:secret.txt}\"}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst env-newline "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("{file:sub/../secret.txt}"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst file-dotdot "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    {
+        let result: ClSubst = cl_substitute(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("no tokens here"));
+        h_line(h_cat3(
+            h_cat3(h_s("subst plain "), h_esc(result.text),
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+    }
+    h_line(h_s("== normalize"));
+    {
+        let value: JsonT = h_parse_json("{}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm empty "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("[1,2]");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm nonobject-array "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("\"hello\"");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm nonobject-string "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"logLevel\":\"debug\",\"server\":{\"port\":1},\"subagent_depth\":2,\"layout\":\"x\",\"shell\":\"zsh\",\"unknown_key\":true}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm unsupported-keys "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agent\":{\"a\":{\"name\":\"A\",\"model\":\"badmodel\",\"variant\":\"v#1\"},\"b\":{\"model\":\"p/m\",\"variant\":\"\"}},\"mode\":{\"c\":{\"model\":123}},\"command\":{\"d\":{\"name\":\"D\",\"model\":\"x\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm selection-diag "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"p1\":{\"id\":\"x\",\"whitelist\":[],\"blacklist\":[],\"models\":{\"m1\":{\"release_date\":\"2020\",\"attachment\":true,\"reasoning\":true,\"temperature\":0.5,\"experimental\":true,\"status\":\"active\",\"interleaved\":true},\"m2\":{\"status\":\"deprecated\",\"interleaved\":{\"field\":\"x\"}}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-diag "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"snapshots\":\"yes\",\"update\":\"later\",\"share\":\"sometimes\",\"media\":{\"image\":{\"max_width\":0}},\"snapshot\":true,\"autoupdate\":false,\"autoshare\":true}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm native-atomic-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"snapshot\":false,\"autoupdate\":\"notify\",\"autoshare\":false,\"attachment\":{\"image\":{\"auto_resize\":true}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm legacy-atomics "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"snapshots\":true,\"snapshot\":false,\"update\":\"auto\",\"autoupdate\":false,\"share\":\"manual\",\"autoshare\":true,\"media\":{\"image\":{}},\"attachment\":{\"image\":{\"max_width\":10}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm prefer-conflict "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"reference\":{\"a\":\"x\"},\"references\":{\"a\":\"y\",\"b\":\"z\"},\"command\":{\"c1\":{\"template\":\"t1\"},\"c2\":{\"template\":\"t2\"}},\"commands\":{\"c1\":{\"template\":\"native\"},\"bad\":{\"nope\":1}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm merge-reference-command "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"openai\":{\"api\":\"https://api.example.com\",\"npm\":\"@ai-sdk/openai\",\"env\":[\"OPENAI_KEY\"],\"options\":{\"apiKey\":\"k\",\"headers\":{\"X\":\"1\"},\"body\":{\"a\":1},\"setCacheKey\":true,\"enterpriseUrl\":\"https://e\",\"temperature\":0.5},\"models\":{\"gpt\":{\"id\":\"gpt-x\",\"tool_call\":true,\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"cost\":{\"input\":1,\"output\":2,\"cache_read\":0.1,\"cache_write\":0.2,\"context_over_200k\":{\"input\":3,\"output\":4}},\"status\":\"deprecated\",\"limit\":{\"context\":1000.7,\"input\":500,\"output\":100},\"variants\":{\"fast\":{\"disabled\":true,\"reasoningEffort\":\"low\",\"custom\":1}},\"options\":{\"apiKey\":\"mk\",\"extra\":2},\"provider\":{\"npm\":\"@ai-sdk/openai-compatible\",\"api\":\"https://m.example.com\"}}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-migrate "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"azure-cognitive-services\":{\"npm\":\"@ai-sdk/openai-compatible\",\"env\":[\"AZURE_COGNITIVE_SERVICES_RESOURCE_NAME\",\"OTHER\"],\"options\":{\"apiKey\":\"k\"}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-azure "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"azure-cognitive-services\":{\"npm\":\"@ai-sdk/openai-compatible\",\"api\":\"https://custom.example.com\",\"env\":[\"AZURE_COGNITIVE_SERVICES_RESOURCE_NAME\"]}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-azure-api "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"google-vertex-anthropic\":{\"npm\":\"@ai-sdk/google-vertex/anthropic\",\"models\":{\"claude\":{\"name\":\"Claude\"},\"other\":{\"package\":\"custom\"}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-vertex "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"azure-cognitive-services\":{\"name\":\"legacy\"},\"azure\":{\"name\":\"native\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-alias-blocked "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"bad1\":{\"options\":{\"headers\":{\"X\":1}}},\"bad2\":{\"options\":{\"body\":\"no\"}},\"bad3\":{\"env\":[1]},\"good\":{\"env\":[\"A\"]}},\"providers\":{\"native-bad\":{\"env\":\"no\"},\"native-good\":{\"name\":\"N\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"provider\":{\"p\":{\"npm\":\"@opencode/ai/custom\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm provider-package-prefix "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agent\":{\"build\":{\"prompt\":\"be helpful\",\"model\":\"openai/gpt#fast\"},\"title\":{\"description\":\"t\"}},\"mode\":{\"plan\":{\"description\":\"p\",\"mode\":\"subagent\"},\"build\":{\"prompt\":\"mode prompt\"}},\"small_model\":\"openai/gpt-mini\",\"agents\":{\"build\":{\"system\":\"be helpful\",\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\",\"variant\":\"fast\"}},\"extra\":{\"description\":\"e\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agents-merge "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"small_model\":\"noslash\",\"agent\":{\"a\":{\"description\":\"a\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agents-small-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"small_model\":42}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agents-small-nonstring "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"tools\":{\"write\":true,\"bash\":false,\"2\":true,\"10\":false,\"1\":true,\"bad\":\"yes\"},\"permission\":{\"edit\":\"allow\",\"task\":{\"*\":\"deny\",\"secret\":\"bogus\",\"a\":\"ask\"},\"experimental_image_generate\":\"allow\",\"weird\":\"maybe\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm tools-permission "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"permission\":\"ask\",\"permissions\":[{\"action\":\"experimental_video_generate\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"}]}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm permission-string "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"permission\":42,\"tools\":\"no\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm permission-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"plugin\":[\"pkg-a\",[\"pkg-b\",{\"opt\":1}],[\"pkg-c\"],42,[\"pkg-d\",\"notobject\"]],\"plugins\":[\"native\"],\"skills\":{\"paths\":[\"/a\",1,\"/b\"],\"urls\":[\"https://x\",null]}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm plugins-skills "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"plugin\":[],\"plugins\":\"bad\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm plugins-present-empty "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"model\":\"azure-cognitive-services/gpt#v1\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm model-selection "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\",\"variant\":\"fast\",\"extra\":1}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm model-selection-object "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"model\":{\"providerID\":\"a/b\",\"model\":\"gpt\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm model-selection-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\",\"variant\":\"a#b\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm model-selection-variant-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agent\":{\"coder\":{\"prompt\":\"sys\",\"model\":\"openai/gpt\",\"variant\":\"fast\",\"temperature\":0.7,\"top_p\":0.9,\"options\":{\"custom_opt\":1},\"my_custom\":\"yes\",\"disable\":true,\"maxSteps\":10,\"color\":\"red\",\"tools\":{\"write\":true,\"bash\":false},\"permission\":{\"edit\":\"deny\",\"read\":{\"*\":\"allow\"}},\"permissions\":[{\"action\":\"x\",\"resource\":\"*\",\"effect\":\"allow\"}],\"request\":{\"headers\":{\"A\":\"b\"},\"body\":{\"existing\":1}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agent-entry-legacy "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agents\":{\"coder\":{\"system\":\"sys\",\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\"},\"variant\":\"ignored\",\"temperature\":0.7,\"permissions\":[{\"action\":\"experimental_image_generate\",\"resource\":\"*\",\"effect\":\"ask\"}],\"unknown\":\"strip\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agent-entry-native "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agent\":{\"a\":{\"color\":\"#a1B2c3\",\"disabled\":false,\"steps\":3}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm agent-entry-legacy-color-ok "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"command\":{\"go\":{\"template\":\"run\",\"model\":\"openai/gpt\",\"variant\":\"fast\"},\"bad\":{\"template\":\"x\",\"model\":\"noslash\"}},\"commands\":{\"native\":{\"template\":\"n\",\"model\":\"openai/gpt\",\"variant\":\"v\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm commands-variant "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"enabled_providers\":[\"openai\",\"azure-cognitive-services\",42],\"disabled_providers\":[\"google\"],\"experimental\":{\"policies\":[{\"action\":\"integration.use\",\"resource\":\"mcp:server1\",\"effect\":\"allow\"},{\"action\":\"integration.use\",\"resource\":\"skill:s1\",\"effect\":\"deny\"},{\"action\":\"integration.use\",\"resource\":\"plugin:p1\",\"effect\":\"allow\"},{\"action\":\"integration.use\",\"resource\":\"other:x\",\"effect\":\"allow\"},{\"action\":\"bogus\",\"resource\":\"*\",\"effect\":\"allow\"}]},\"policies\":[{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"deny\"}]}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm policies-generated "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"enabled_providers\":[]}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm policies-empty-enabled "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"enabled_providers\":\"openai\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm policies-enabled-nonarray "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"instructions\":[\"a\",1,\"b\"],\"skills\":[\"s1\",null],\"permissions\":[{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"x\"},{\"bad\":1},\"nope\"]}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm instructions-recovery "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"references\":\"no\",\"commands\":[],\"agents\":42,\"providers\":true}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm collection-roots "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":{\"tail_turns\":3,\"prune\":true,\"preserve_recent_tokens\":1000,\"reserved\":200,\"buffer\":\"50%\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm compaction-legacy "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":{\"preserve_recent_tokens\":1000,\"keep\":{\"tokens\":2000},\"reserved\":200,\"buffer\":300}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm compaction-conflict "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":{\"buffer\":\"150%\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm compaction-buffer-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":{\"auto\":true,\"background\":\"yes\",\"keep\":{\"tokens\":500,\"extra\":1},\"buffer\":\"25.5%\",\"unknown\":1}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm compaction-second "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":{}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm compaction-empty "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"server1\":{\"type\":\"local\",\"command\":[\"run\"],\"enabled\":false,\"timeout\":5000,\"oauth\":{\"clientId\":\"cid\",\"clientSecret\":\"sec\",\"scope\":\"s\",\"callbackPort\":8080,\"redirectUri\":\"https://r\",\"extra\":\"drop\"}},\"server2\":{\"enabled\":true},\"timeout\":{\"startup\":1000,\"catalog\":\"bad\",\"execution\":2000,\"extra\":1}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-legacy "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"remote1\":{\"type\":\"remote\",\"url\":\"https://x\",\"timeout\":{\"startup\":100}}},\"timeout\":3000},\"experimental\":{\"mcp_timeout\":7000,\"todo\":true}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-native "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"type\":\"local\",\"command\":[\"x\"]},\"timeout\":{\"type\":\"remote\",\"url\":\"https://y\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-reserved "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"s1\":{\"type\":\"local\",\"command\":[\"a\"]},\"servers\":{\"s1\":{\"type\":\"local\",\"command\":[\"b\"]}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-conflict "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{\"mcp_timeout\":4000}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-timeout-only "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{\"mcp_timeout\":-5,\"todo\":false}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-timeout-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"bad\":\"nope\",\"badtimeout\":{\"type\":\"local\",\"timeout\":\"soon\"}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-server-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"s\":{\"type\":\"remote\",\"url\":\"https://x\",\"oauth\":{\"client_id\":\"snake\",\"clientId\":\"camel\"}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm mcp-oauth-snake "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"formatter\":{\"prettier\":{\"disabled\":false,\"command\":[\"prettier\"],\"extensions\":[\".js\"],\"environment\":{\"A\":\"b\"}},\"bad\":{\"command\":\"no\"},\"bad2\":\"no\"},\"lsp\":{\"ts\":{\"command\":[\"tsserver\"],\"extensions\":[\".ts\"],\"env\":{\"A\":\"b\"},\"initialization\":{}},\"off\":{\"disabled\":true},\"bad\":{\"extensions\":[]}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm formatter-lsp "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"formatter\":true,\"lsp\":false}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm formatter-bool "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"formatter\":{\"bad\":1},\"lsp\":{\"bad\":2}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm formatter-all-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{\"disable_paste_summary\":true,\"batch_tool\":true,\"automations\":true,\"schedules\":[],\"todo\":true,\"unknown\":1},\"watcher\":{\"ignore\":[\"node_modules\",42,\"dist\"],\"other\":1},\"identities\":\"bad\",\"skills\":42,\"mcp\":\"bad\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm experimental-watcher "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"watcher\":{\"ignore\":\"no\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm watcher-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"media\":{\"image\":{\"auto_resize\":true,\"max_width\":100,\"unknown\":1},\"other\":2},\"tool_output\":{\"max_lines\":10,\"max_bytes\":\"bad\"},\"websearch\":{\"provider\":\"exa\",\"extra\":1},\"worktree\":{\"directory\":\"  /tmp/wt  \"},\"warming\":{\"prompt\":\"hi\",\"interval\":\"5 minutes\",\"duration\":\"1.5 hours\",\"extra\":1},\"enterprise\":{\"url\":\"https://e.example.com\",\"extra\":1}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm atomic-fields "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"media\":{\"image\":{\"max_height\":0}},\"tool_output\":\"no\",\"websearch\":true,\"worktree\":{\"directory\":\"   \"},\"warming\":{\"interval\":\"soon\"},\"enterprise\":{\"url\":42}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm atomic-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"warming\":{\"interval\":\"auto\",\"duration\":\"30 seconds\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm warming-auto "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"websearch\":false,\"enterprise\":{},\"media\":{}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm websearch-false "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"commands\":{\"go\":{\"template\":\"run\",\"description\":\"d\",\"agent\":\"build\",\"subagent\":true,\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\"},\"unknown\":1},\"bad\":{\"description\":\"no template\"}},\"plugins\":[\"pkg\",{\"package\":\"p2\",\"options\":{\"a\":1},\"extra\":1},{\"options\":{}},42],\"identities\":{\"corp\":{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"https://i\",\"client_id\":\"cid\",\"token\":\"access\",\"callback_port\":8080,\"extra\":1},\"cmd\":{\"type\":\"command\",\"name\":\"Cmd\",\"command\":[\"get-token\"]},\"bad\":{\"type\":\"oidc\",\"name\":\"Bad\"}},\"references\":{\"repo\":{\"repository\":\"https://github.com/x/y\",\"branch\":\"main\",\"path\":\"/local\",\"hidden\":true},\"local\":{\"path\":\"/tmp/ref\",\"description\":\"d\"},\"plain\":\"https://example.com\",\"bad\":{\"branch\":\"main\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm entry-schemas "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{\"todo\":true,\"all_flags\":\"yes\",\"video_generate\":{\"model\":\"openai/sora\",\"duration\":10},\"image_generate\":true,\"subagent_depth\":2,\"location_idle_timeout\":\"10 minutes\",\"machine_relays\":[\"https://relay.example.com\",\"ftp://bad\"],\"unknown_flag\":true}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-experimental "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-experimental-empty "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"experimental\":{\"unknown_flag\":true}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-experimental-unknown-only "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"agents\":{\"good\":{\"model\":\"openai/gpt\",\"system\":\"s\",\"mode\":\"primary\",\"color\":\"#abcdef\",\"steps\":5,\"permissions\":[{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\",\"extra\":1}],\"request\":{\"headers\":{\"A\":\"b\"},\"body\":{},\"extra\":1},\"unknown\":\"strip\"},\"badcolor\":{\"color\":\"red\",\"system\":\"s\"},\"badmode\":{\"mode\":\"weird\"},\"badsteps\":{\"steps\":0},\"notobject\":\"no\"}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-agents "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"openai\":{\"name\":\"OpenAI\",\"env\":[\"OPENAI_KEY\"],\"package\":\"aisdk:@ai-sdk/openai\",\"settings\":{\"timeout\":1000,\"headerTimeout\":false,\"transport\":\"websocket\",\"tls\":{\"cert\":\"c\",\"key\":\"k\"},\"compaction\":{\"type\":\"summary\"},\"cache\":{\"ttl\":\"5m\",\"warming\":true},\"encoding\":\"gzip\",\"custom\":1},\"compatibility\":{\"requireReasoning\":true,\"maxTokensField\":\"max_tokens\",\"cacheFormat\":\"anthropic\",\"mediaInput\":\"assets\"},\"headers\":{\"X\":\"1\"},\"discovery\":{\"format\":\"openai\",\"path\":\"/v1/models\"},\"models\":{\"gpt\":{\"modelID\":\"gpt-x\",\"releaseDate\":\"2024-01-15\",\"capabilities\":{\"tools\":true,\"freeform\":[\"text\",\"regex\"],\"input\":[\"text\"],\"reasoning\":{\"supported\":true,\"toggle\":true,\"effort\":[\"low\",\"high\"],\"budget\":{\"min\":100,\"max\":1000}}},\"variants\":[{\"id\":\"fast\",\"settings\":{\"temperature\":0.5},\"headers\":{\"A\":\"b\"}}],\"cost\":[{\"input\":1,\"output\":2}],\"limit\":{\"context\":1000,\"input\":500},\"realtime\":{\"protocol\":\"webrtc\",\"transports\":[\"webrtc\"],\"auth\":\"ephemeral\"}}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-providers "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"bad\":{\"settings\":{\"transport\":\"carrier-pigeon\"}},\"badmodel\":{\"models\":{\"m\":{\"releaseDate\":\"Jan 2024\"}}},\"good\":{\"name\":\"Good\"}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-providers-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"p\":{\"models\":{\"m\":{\"variants\":{\"fast\":{\"temperature\":0.5},\"slow\":{\"settings\":{\"temperature\":0.1},\"headers\":{\"A\":\"b\"}}}}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-model-variants-legacy "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"p\":{\"models\":{\"m\":{\"cost\":{\"input\":1},\"limit\":{\"context\":-1},\"variants\":\"no\"}}}}}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm deep-model-cost-bad "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"$schema\":\"https://example.com/schema.json\",\"shell\":\"zsh\",\"default_agent\":\"build\",\"username\":\"user\",\"timezone\":\"UTC\",\"automations\":true}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm scalars "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"$schema\":1,\"shell\":2,\"default_agent\":3,\"username\":4,\"timezone\":5,\"automations\":\"yes\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm scalars-invalid "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let value: JsonT = h_parse_json("{\"shell\":\"first\",\"shell\":\"second\"}");
+        let result: ClNormalizeResult = cl_normalize_legacy(&value);
+        h_line(str_cat(h_s("norm dup-keys "),
+                       json_t_to_string(result.value)));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_diag(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    h_line(h_s("== parse"));
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-valid"), h_s("{\"shell\":\"zsh\",\"model\":\"openai/gpt\"}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse valid info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-jsonc"), h_s("{\n// comment\n\"shell\":\"bash\",\n}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse jsonc info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-malformed"), h_s("{\"shell\":}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse malformed info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-nonobject"), h_s("[1,2,3]"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse nonobject info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-legacy"), h_s("{\"snapshot\":true,\"tools\":{\"bash\":false}}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse legacy info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-env-file"), h_s("{\"shell\":\"{env:A}\",\"username\":\"{file:secret.txt}\"}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse env-file info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-decode-diag"), h_s("{\"shell\":42,\"update\":\"later\"}"), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse decode-diag info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    {
+        let infos: Vec<CfgInfo> = Vec::new();
+        let result: ClParseResult = cl_parse_document(&world,
+            h_s("/tmp/ae7-cl/home"), h_s("/tmp/ae7-cl/home"),
+            h_s("src-empty"), h_s(""), &infos);
+        let info_text: Str = h_s("-");
+        if result.has_info {
+            info_text = h_info_json(&infos, result.info_idx);
+        };
+        h_line(h_cat3(
+            h_cat3(h_s("parse empty info="), info_text,
+                   h_s(" refs=[")),
+            h_join(&result.references, ","), h_s("]")));
+        let j: i64 = 0;
+        while j < len(result.diagnostics) {
+            h_show_sourced(result.diagnostics[j]);
+            j = j + 1;
+        }
+    }
+    h_line(h_s("== load_file"));
+    h_load_file(&world, "explicit", "/tmp/ae7-cl/explicit.json");
+    h_load_file(&world, "missing", "/tmp/ae7-cl/missing.json");
+    h_load_file(&world, "directory", "/tmp/ae7-cl/global");
+    h_load_file(&world, "under-file",
+                "/tmp/ae7-cl/explicit.json/sub.json");
+    h_line(h_s("== load_directory"));
+    h_load_dir(&world, "global", "/tmp/ae7-cl/global");
+    h_load_dir(&world, "absent", "/tmp/ae7-cl/absent");
+    h_line(h_s("== overlay"));
+    h_overlay_cases();
+    h_line(h_s("== load"));
+    h_line(h_s("load full"));
+    h_show_loaded(cl_load(&world,
+        Some(h_s("{\"username\":\"content-user\"}")),
+        h_paths(), h_sources(), h_s("/tmp/ae7-cl/start")));
+    h_line(h_s("load overlay-off"));
+    {
+        let world2: ClWorld = h_world();
+        let env2: Vec<EnvPair> = Vec::new();
+        env2.push(env_pair("OPENCODE_FLAGS", "-project_overlay"));
+        let base_env: Vec<EnvPair> = h_env();
+        let j: i64 = 0;
+        while j < len(base_env) {
+            env2.push(base_env[j]);
+            j = j + 1;
+        }
+        world2.env = env2;
+        h_show_loaded(cl_load(&world2, None, h_paths(), h_sources(),
+                              h_s("/tmp/ae7-cl/start")));
+    }
+    h_line(h_s("load minimal"));
+    h_show_loaded(cl_load(&world, None, h_paths(),
+        CdSources {
+            system: None, global: None, explicit: None,
+            direct: Vec::new(), project: Vec::new(),
+            claude: Vec::new(), agents: Vec::new(),
+        }, h_s("/tmp/ae7-cl/start")));
+    h_line(h_s("load system-not-dir"));
+    {
+        let sources: CdSources = h_sources();
+        sources.system = Some(CdSystemEntry {
+            path: h_s("/tmp/ae7-cl/system"), is_dir: false,
+        });
+        h_show_loaded(cl_load(&world, None, h_paths(), sources,
+                              h_s("/tmp/ae7-cl/start")));
+    }
+    {
+        let loaded: ClLoaded = cl_load(&world, None, h_paths(),
+            CdSources {
+                system: None, global: None,
+                explicit: Some(h_s("/tmp/ae7-cl/global")),
+                direct: Vec::new(), project: Vec::new(),
+                claude: Vec::new(), agents: Vec::new(),
+            }, h_s("/tmp/ae7-cl/start"));
+        if loaded.raised {
+            h_line(str_cat(h_s("load raised "), loaded.raise_msg));
+        } else {
+            h_line(str_cat(h_s("load raised-case entries="),
+                           cfg_int_to_str(len(loaded.entries))));
+        };
+    }
+    h_line(h_s("== sanitize"));
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"openai\":{\"env\":[\"OPENAI_KEY\"],\"settings\":{\"apiKey\":\"secret\",\"temperature\":0.5},\"models\":{\"gpt\":{\"settings\":{\"authToken\":\"x\",\"temperature\":0.7},\"variants\":[{\"id\":\"fast\",\"settings\":{\"accessToken\":\"y\",\"effort\":\"low\"}}]}}}},\"model\":\"openai/gpt\",\"default_agent\":\"build\",\"compaction\":{\"auto\":true},\"tool_output\":{\"max_lines\":10},\"media\":{\"image\":{}},\"warming\":true,\"agents\":{\"coder\":{\"model\":\"openai/gpt\",\"system\":\"s\",\"mode\":\"primary\",\"hidden\":false,\"color\":\"#abcdef\",\"steps\":5,\"disabled\":false,\"request\":{\"headers\":{\"A\":\"b\"}},\"permissions\":[{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"bash\",\"resource\":\"*\",\"effect\":\"ask\"}]},\"bad\":\"nope\"},\"mcp\":{\"servers\":{\"remote1\":{\"type\":\"remote\",\"url\":\"https://x\"},\"local1\":{\"type\":\"local\",\"command\":[\"run\"]}},\"timeout\":1000},\"policies\":[{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"deny\"},{\"action\":\"future.action\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"tool.use\",\"resource\":\"*\",\"effect\":\"future\"}],\"websearch\":{\"provider\":\"exa\"},\"shell\":\"zsh\",\"plugins\":[\"evil\"],\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san full "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote full "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"bad\":\"nope\"}}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-providers "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-providers "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"p\":{\"models\":{\"m\":\"nope\"}}}}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-model "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-model "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"s\":{\"type\":\"weird\",\"url\":\"https://x\"}}}}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-mcp-type "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-mcp-type "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"mcp\":{\"servers\":{\"s\":{\"type\":\"remote\"}}}}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-mcp-nourl "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-mcp-nourl "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"websearch\":true}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-websearch "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-websearch "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"policies\":[{\"action\":\"tool.use\",\"effect\":\"deny\"}]}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san strict-policies "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote strict-policies "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("[1]");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san nonobject "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote nonobject "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"providers\":{\"openai\":{}},\"model\":\"anthropic/claude\",\"agents\":{\"a\":{\"model\":{\"providerID\":\"openai\",\"model\":\"gpt\",\"variant\":\"fast\"}}}}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san own-model-only "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote own-model-only "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{\"compaction\":\"no\",\"warming\":{\"prompt\":\"hi\"},\"agents\":\"no\",\"model\":42,\"default_agent\":42}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san lenient "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote lenient "), remote_text));
+    }
+    {
+        let value: JsonT = h_parse_json("{}");
+        let sanitized_text: Str = h_s("none");
+        match cl_sanitize_remote(&value) {
+            Some(sanitized) => {
+                sanitized_text = json_t_to_string(sanitized);
+            },
+            None => { }
+        }
+        h_line(str_cat(h_s("san empty "), sanitized_text));
+        let infos: Vec<CfgInfo> = Vec::new();
+        let idx: i64 = cl_remote_document(&value, &infos);
+        let remote_text: Str = h_s("none");
+        if idx >= 0 {
+            remote_text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("remote empty "), remote_text));
+    }
+    h_line(h_s("== entries"));
+    h_entries_cases();
+    h_line(h_s("== done"));
+}
+
+fn h_load_file(world: &ClWorld, label: string, path: string) -> void {
+    let infos: Vec<CfgInfo> = Vec::new();
+    let result: ClLoadFileResult = cl_load_file(
+        world, h_s("/tmp/ae7-cl/home"), h_s(path), &infos);
+    if result.raised {
+        let line: Str = h_cat3(h_s("load_file "), h_s(label),
+                               h_s(" raised "));
+        h_line(str_cat(line, result.raise_msg));
+        return;
+    };
+    h_line(h_cat3(
+        h_cat3(h_s("load_file "), h_s(label), h_s(" refs=[")),
+        h_join(&result.references, ","), h_s("]")));
+    if result.has_entry {
+        h_show_entry(result.entry, &infos);
+    };
+    let i: i64 = 0;
+    while i < len(result.diagnostics) {
+        h_show_sourced(result.diagnostics[i]);
+        i = i + 1;
+    }
+}
+
+fn h_load_dir(world: &ClWorld, label: string,
+              directory: string) -> void {
+    let infos: Vec<CfgInfo> = Vec::new();
+    let result: ClLoadDirResult = cl_load_directory(
+        world, h_s("/tmp/ae7-cl/home"), h_s(directory), &infos);
+    if result.raised {
+        let line: Str = h_cat3(h_s("load_dir "), h_s(label),
+                               h_s(" raised "));
+        h_line(str_cat(line, result.raise_msg));
+        return;
+    };
+    h_line(h_cat3(
+        h_cat3(h_s("load_dir "), h_s(label), h_s(" refs=[")),
+        h_join(&result.references, ","), h_s("]")));
+    let i: i64 = 0;
+    while i < len(result.entries) {
+        h_show_entry(result.entries[i], &infos);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(result.diagnostics) {
+        h_show_sourced(result.diagnostics[i]);
+        i = i + 1;
+    }
+}
+
+fn h_overlay_world(flags: Option<Str>) -> ClWorld {
+    let env: Vec<EnvPair> = Vec::new();
+    match flags {
+        Some(text) => {
+            env.push(EnvPair {
+                key: h_s("OPENCODE_FLAGS"), value: text,
+            });
+        },
+        None => { }
+    }
+    return cl_world(env, h_s("/tmp/ae7-cl/start"), h_s("pid"));
+}
+
+fn h_overlay_case(label: string, flags: Option<Str>,
+                  docs: Vec<Str>) -> void {
+    let world: ClWorld = h_overlay_world(flags);
+    let infos: Vec<CfgInfo> = Vec::new();
+    let entries: Vec<ClEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(docs) {
+        if cl_eq(docs[i], "DIRECTORY") {
+            entries.push(cl_entry_directory(h_s("/x")));
+        } else {
+            let idx: i64 = h_info_of_str(docs[i], &infos);
+            entries.push(cl_entry_document(None, idx));
+        };
+        i = i + 1;
+    }
+    let enabled: bool =
+        cl_project_overlay_enabled(&world, &entries, &infos);
+    let line: Str = h_cat3(h_s("overlay "), h_s(label), h_s(" "));
+    if enabled {
+        line = str_cat(line, h_s("true"));
+    } else {
+        line = str_cat(line, h_s("false"));
+    };
+    h_line(line);
+}
+
+fn h_info_of_str(text: Str, infos: &Vec<CfgInfo>) -> i64 {
+    let value: JsonT = match jsonm_parse(text) {
+        Some(parsed) => { parsed },
+        None => { JsonT::JNull }
+    };
+    let diags: Vec<CfgDiagnostic> = Vec::new();
+    let ok: bool = cfg_decode_append(&value, infos, &diags);
+    if ok { return len(infos) - 1; };
+    cfg_info_push_empty(infos);
+    return len(infos) - 1;
+}
+
+fn h_docs1(a: string) -> Vec<Str> {
+    let docs: Vec<Str> = Vec::new();
+    docs.push(h_s(a));
+    return docs;
+}
+
+fn h_docs2(a: string, b: string) -> Vec<Str> {
+    let docs: Vec<Str> = Vec::new();
+    docs.push(h_s(a));
+    docs.push(h_s(b));
+    return docs;
+}
+
+fn h_overlay_cases() -> void {
+    h_overlay_case("none", None, Vec::new());
+    h_overlay_case("env-on", Some(h_s("project_overlay")),
+                   Vec::new());
+    h_overlay_case("env-off", Some(h_s("-project_overlay")),
+        h_docs1("{\"experimental\":{\"project_overlay\":true}}"));
+    h_overlay_case("env-all", Some(h_s("all")), Vec::new());
+    h_overlay_case("env-all-off-project-on",
+                   Some(h_s("-all,project_overlay")), Vec::new());
+    h_overlay_case("env-last-wins",
+                   Some(h_s("project_overlay,-project_overlay")),
+                   Vec::new());
+    h_overlay_case("env-spaces",
+                   Some(h_s(" foo , project_overlay ,")),
+                   Vec::new());
+    h_overlay_case("experimental", None,
+        h_docs1("{\"experimental\":{\"project_overlay\":true}}"));
+    h_overlay_case("experimental-last", None,
+        h_docs2("{\"experimental\":{\"project_overlay\":true}}",
+                "{\"experimental\":{\"project_overlay\":false}}"));
+    h_overlay_case("all-flags", None,
+        h_docs1("{\"experimental\":{\"all_flags\":true}}"));
+    h_overlay_case("all-flags-then-off", None,
+        h_docs2("{\"experimental\":{\"all_flags\":true}}",
+                "{\"experimental\":{\"all_flags\":false}}"));
+    h_overlay_case("experimental-beats-all-flags", None,
+        h_docs1("{\"experimental\":{\"all_flags\":true,\"project_overlay\":false}}"));
+    h_overlay_case("directory-only", None, h_docs1("DIRECTORY"));
+}
+
+fn h_entries_cases() -> void {
+    let infos: Vec<CfgInfo> = Vec::new();
+    let idx1: i64 = h_info_of(
+        "{\"providers\":{\"openai\":{},\"anthropic\":{}},\"policies\":[{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"deny\"}]}",
+        &infos);
+    let idx2: i64 = h_info_of(
+        "{\"providers\":{\"openai\":{},\"google\":{}}}",
+        &infos);
+    let entries: Vec<ClEntry> = Vec::new();
+    entries.push(cl_entry_wellknown(
+        h_s("https://a.example.com"), idx1));
+    entries.push(cl_entry_document(Some(h_s("/x.json")), idx2));
+    entries.push(cl_entry_directory(h_s("/x")));
+    entries.push(cl_entry_wellknown(
+        h_s("https://b.example.com"), idx2));
+    entries.push(cl_entry_integration(
+        h_s("console"), Some(h_s("org")), idx1));
+    let suppliers: Vec<CfgStrPair> = cl_suppliers(&entries, &infos);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(suppliers) {
+        parts.push(h_cat3(suppliers[i].key, h_s("="),
+                          suppliers[i].value));
+        i = i + 1;
+    }
+    h_line(h_cat3(h_s("suppliers ["), h_join(&parts, ","),
+                  h_s("]")));
+    i = 0;
+    while i < len(entries) {
+        let idx: i64 = cl_entry_info_idx(entries[i]);
+        let text: Str = h_s("-");
+        if idx >= 0 {
+            text = h_info_json(&infos, idx);
+        };
+        h_line(str_cat(h_s("entry_info "), text));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(entries) {
+        let withheld: ClEntry = cl_withhold(entries[i], &infos);
+        h_show_entry(withheld, &infos);
+        i = i + 1;
+    }
+}
