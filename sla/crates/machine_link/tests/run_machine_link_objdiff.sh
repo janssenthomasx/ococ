@@ -5,16 +5,16 @@
 # oracle_src stubs, real threads/socketpairs/temp dirs/sqlite3/
 # openssl). WORK and TMPDIR live under the evidence dir.
 set -u
-REPO="$HOME/workspace/goals/goal/hidden_files/ah2work/machine_link"
+REPO="${REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 CRATE="$REPO/sla/crates/machine_link"
-EV="$HOME/workspace/goals/goal/hidden_files/ococ-port-ah2-evidence/machine_link"
+EV="${EVIDENCE:-$HOME/workspace/goals/goal/hidden_files/ococ-port-ah2-evidence/machine_link}"
 WORK="$EV/work/objdiff"
-source "$HOME/workspace/toolchain-ocaml-4.14.1/env.sh"
-HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
-OCAMLC="$HOME_TC/bin/ocamlc.opt"; OCAMLRUN="$HOME_TC/bin/ocamlrun"
+source "$HOME/workspace/toolchain-ocaml-4.14.1/env.sh" 2>/dev/null || true
+HOME_TC="${HOME_TC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr}"
+OCAMLC="${OCAMLC:-$HOME_TC/bin/ocamlc.opt}"; OCAMLRUN="${OCAMLRUN:-$HOME_TC/bin/ocamlrun}"
 TEST_SLA="${TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/sla-frontend-03c8688/_build/default/test/test_sla.exe}"
 SA="${SA:-$HOME/workspace/goals/goal/hidden_files/bear-bin-bce7ff5/_build/default/bin/main.exe}"
-export SA_STD_PATH="$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local"
+export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local}"
 export TMPDIR="$EV/tmp"
 export CAML_LD_LIBRARY_PATH="$HOME_TC/lib/ocaml/stublibs"
 mkdir -p "$WORK" "$TMPDIR" "$WORK/fix"
