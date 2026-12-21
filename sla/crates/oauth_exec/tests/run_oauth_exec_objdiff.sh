@@ -7,7 +7,7 @@
 # 6GB cell; see GAPS.md G410 note). Oracle runs under the home
 # ocamlrun with a fake curl pinned via OPENCODE_TRANSPORT=curl.
 set -u
-REPO="$HOME/workspace/goals/goal/hidden_files/ah2work/oauth_exec"
+REPO="${REPO:-$(cd "$(dirname "$0")/../../../.." && pwd)}"
 CRATE="$REPO/sla/crates/oauth_exec"
 EV="$HOME/workspace/goals/goal/hidden_files/ococ-port-ah2-evidence/oauth_exec"
 WORK="$EV/work"
