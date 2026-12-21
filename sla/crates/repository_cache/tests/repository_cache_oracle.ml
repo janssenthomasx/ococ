@@ -128,6 +128,33 @@ let () =
       Some (Json.Object [ ("attemptedAt", Json.Number "1e-3") ]);
       Some Json.Null;
       Some (Json.Object [ ("attemptedAt", Json.Number "123.456e2") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1e308") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1.7976931348623157e308") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "5e-324") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "2.4703282292062328e-324") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "-0") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "-0.0") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "-1e-999") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1e100") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "0.1") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "2.2250738585072009e-308") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "-nan") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "nan(1)") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "i_n_f") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "+42") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "0x1.fffffffffffffp1023") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1_000.5") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1e_5") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "9007199254740993") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "0.30000000000000004") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1e999") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "-inf") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "Infinity") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "  -0  ") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1e") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "0x") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "nan()") ]);
+      Some (Json.Object [ ("attemptedAt", Json.Number "1__2") ]);
     ];
   List.iteri
     (fun i f ->

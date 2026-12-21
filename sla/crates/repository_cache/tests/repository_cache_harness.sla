@@ -194,6 +194,34 @@ fn at_text(k: i64, unused: u64) -> Str {
     if k == 14 { return lit(".5"); };
     if k == 15 { return lit("5."); };
     if k == 16 { return lit("1e-3"); };
+    if k == 18 { return lit("123.456e2"); };
+    if k == 19 { return lit("1e308"); };
+    if k == 20 { return lit("1.7976931348623157e308"); };
+    if k == 21 { return lit("5e-324"); };
+    if k == 22 { return lit("2.4703282292062328e-324"); };
+    if k == 23 { return lit("-0"); };
+    if k == 24 { return lit("-0.0"); };
+    if k == 25 { return lit("-1e-999"); };
+    if k == 26 { return lit("1e100"); };
+    if k == 27 { return lit("0.1"); };
+    if k == 28 { return lit("2.2250738585072009e-308"); };
+    if k == 29 { return lit("-nan"); };
+    if k == 30 { return lit("nan(1)"); };
+    if k == 31 { return lit("i_n_f"); };
+    if k == 32 { return lit("+42"); };
+    if k == 33 { return lit("0x1.fffffffffffffp1023"); };
+    if k == 34 { return lit("1_000.5"); };
+    if k == 35 { return lit("1e_5"); };
+    if k == 36 { return lit("9007199254740993"); };
+    if k == 37 { return lit("0.30000000000000004"); };
+    if k == 38 { return lit("1e999"); };
+    if k == 39 { return lit("-inf"); };
+    if k == 40 { return lit("Infinity"); };
+    if k == 41 { return lit("  -0  "); };
+    if k == 42 { return lit("1e"); };
+    if k == 43 { return lit("0x"); };
+    if k == 44 { return lit("nan()"); };
+    if k == 45 { return lit("1__2"); };
     return lit("123.456e2");
 }
 
@@ -304,7 +332,7 @@ fn run_em_at_fm_tr(unused: i64) {
     str_println(str_cat(lit("EM1 "), esc(repository_cache_error_message(RcError::CloneFailed(lit("Failed to clone x: y"))))));
     str_println(str_cat(lit("EM2 "), esc(repository_cache_error_message(RcError::FetchFailed(lit("Failed to fetch x: y"))))));
     let k: i64 = 0;
-    while k < 19 {
+    while k < 46 {
         let line: Str = str_cat(str_cat(lit("AT"), i64s(k)), lit(" "));
         let at: Option<u64> = repository_cache_attempted_at(at_kv(k));
         line = str_cat(line, match at {
