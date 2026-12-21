@@ -1,0 +1,13 @@
+heap=1900000000 rc=0 lines=11290 run=5.15 510744 as=9.95 3691764 err=
+heap=512000000 rc=0 lines=11290 run=5.27 509284 as=11.84 3691644 err=
+heap=256000000 rc=235 lines=10836 run=4.48 347036 as=10.70 3691764 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+heap=128000000 rc=235 lines=10836 run=4.46 216800 as=11.89 3691888 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+heap=64000000 rc=235 lines=10836 run=4.36 151456 as=10.30 3691680 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+heap=32000000 rc=235 lines=10836 run=4.57 118396 as=11.08 3691892 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+text=36342591
+DONE
+heap=384000000 rc=235 lines=10836 run=5.48 474848 as=10.71 3691888 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+heap=320000000 rc=235 lines=10836 run=5.43 410704 as=11.99 3691648 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+heap=448000000 rc=0 lines=11290 run=5.48 509492 as=10.66 3691892 err=
+text=36342591
+DONE

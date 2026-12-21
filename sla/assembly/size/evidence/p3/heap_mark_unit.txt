@@ -1,0 +1,2 @@
+t: ok rc=0 
+tn:  rc=235 fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed

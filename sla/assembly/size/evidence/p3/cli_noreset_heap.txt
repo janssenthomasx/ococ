@@ -1,0 +1,5 @@
+heap=1900000000 rc=0 lines=11290 run=6.18 1352320 as=12.24 3689764 err=
+heap=1300000000 rc=0 lines=11290 run=6.20 1352260 as=13.18 3689888 err=
+heap=1000000000 rc=235 lines=10863 run=5.35 1097680 as=12.25 3689632 err=fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed 
+text=36316810
+DONE
