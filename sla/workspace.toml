@@ -258,4 +258,5 @@ members = [
   "tui_pixel",
   "v1_migration",
   "tool_namespace_wire",
+  "machine_link",
 ]
