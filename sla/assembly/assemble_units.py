@@ -201,6 +201,18 @@ def main():
         for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"\s*;?', texts[p]):
             if m.group(1) not in seen_imp:
                 seen_imp.add(m.group(1)); all_imports.append(f'@import "{m.group(1)}"')
+    # union of extern decls across all files, deduped by name,
+    # sa_std-visible names dropped (frontend redeclares them)
+    all_extern_decls = []
+    seen_extern = set()
+    for p in order:
+        for line in stripped[p].split('\n'):
+            s = line.strip()
+            m = re.match(r'extern\s+(?:"C"\s+)?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
+            if m and m.group(1) not in seen_extern and m.group(1) not in std_extern_names:
+                seen_extern.add(m.group(1))
+                all_extern_decls.append(s)
+    all_extern_decls = '\n'.join(all_extern_decls)
     os.makedirs(outdir, exist_ok=True)
     meta = {'units': []}
     for ui, ucrates in enumerate(units):
@@ -227,18 +239,18 @@ def main():
         # imports through stripped crate files must not be lost)
         imports = all_imports
         body = '\n'.join(stripped[p] for p in files)
-        # dedupe extern decls by name + drop sa_std conflicts
-        seen_extern = set(); lines = []
+        # strip extern decl lines from body; emit the deduped union of
+        # ALL files' extern decls (callers may live in another unit
+        # than the declaring file)
+        lines = []
         for line in body.split('\n'):
             s = line.strip()
-            m = re.match(r'extern\s+(?:"C"\s+)?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
-            if m:
-                if m.group(1) in seen_extern: continue
-                seen_extern.add(m.group(1))
-                if m.group(1) in std_extern_names: continue
+            if re.match(r'extern\s+(?:"C"\s+)?fn [A-Za-z_]\w*', s) or re.match(r'@extern [A-Za-z_]\w*', s):
+                continue
             lines.append(line)
         body = '\n'.join(lines)
-        chunks = ['\n'.join(imports), types_text, '\n'.join(stubs), body]
+        extern_decls = all_extern_decls
+        chunks = ['\n'.join(imports), types_text, extern_decls, '\n'.join(stubs), body]
         if ui == main_unit and main_path:
             chunks.append(open(main_path).read())
         open(os.path.join(outdir, f'unit{ui}.sla'), 'w').write('\n'.join(chunks))
