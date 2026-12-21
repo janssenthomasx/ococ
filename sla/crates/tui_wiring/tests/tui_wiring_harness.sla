@@ -1,7 +1,7 @@
 @import "../src/tui_wiring.sla";
 fn h_proj() -> Str { return tw_s("/tmp/ae6-tw/proj"); }
 fn h_home() -> Str { return tw_s("/tmp/ae6-tw/home"); }
-fn h_mkdir(w: &Vec<TwWorld>, path: Str) {
+fn h_mkdir(w: &TwWorld, path: Str) {
     let parts: Vec<Str> = tw_split_char(path, 47);
     let current: Str = tw_s("");
     let i: i64 = 0;
@@ -13,20 +13,18 @@ fn h_mkdir(w: &Vec<TwWorld>, path: Str) {
         i = i + 1;
     }
 }
-fn h_world() -> Vec<TwWorld> {
-    let w: Vec<TwWorld> = tw_world_new();
-    let world: TwWorld = w[0];
-    world.cwd = h_proj();
-    world.global_state = tw_s("/tmp/ae6-tw/state");
-    world.global_config = tw_s("/tmp/ae6-tw/config");
-    world.global_data = tw_s("/tmp/ae6-tw/data");
-    world.str_lists[2].push(tw_s("opencode"));
-    world.str_lists[2].push(tw_s("custom"));
-    world.discover_ok = true;
-    world.env.push(TwEnvVar { name: tw_s("HOME"), value: h_home(), has: true });
-    world.env.push(TwEnvVar { name: tw_s("TMPDIR"), value: tw_s("/tmp/ae6-tw/tmp"), has: true });
-    world.env.push(TwEnvVar { name: tw_s("OPENCODE_DRIVE"), value: tw_s(""), has: true });
-    w[0] = world;
+fn h_world() -> TwWorld {
+    let w: TwWorld = tw_world_new();
+    (*w.io).cwd = h_proj();
+    (*w.fs).global_state = tw_s("/tmp/ae6-tw/state");
+    (*w.fs).global_config = tw_s("/tmp/ae6-tw/config");
+    (*w.fs).global_data = tw_s("/tmp/ae6-tw/data");
+    (*w.sess).str_lists[2].push(tw_s("opencode"));
+    (*w.sess).str_lists[2].push(tw_s("custom"));
+    (*w.fs).discover_ok = true;
+    (*w.io).env.push(TwEnvVar { name: tw_s("HOME"), value: h_home(), has: true });
+    (*w.io).env.push(TwEnvVar { name: tw_s("TMPDIR"), value: tw_s("/tmp/ae6-tw/tmp"), has: true });
+    (*w.io).env.push(TwEnvVar { name: tw_s("OPENCODE_DRIVE"), value: tw_s(""), has: true });
     h_mkdir(&w, h_proj());
     h_mkdir(&w, h_home());
     h_mkdir(&w, tw_s("/tmp/ae6-tw/state"));
@@ -34,16 +32,16 @@ fn h_world() -> Vec<TwWorld> {
     h_mkdir(&w, tw_s("/tmp/ae6-tw/data"));
     return w;
 }
-fn h_write(w: &Vec<TwWorld>, path: Str, content: Str) {
+fn h_write(w: &TwWorld, path: Str, content: Str) {
     h_mkdir(&w, tw_dirname(path));
     tw_fs_write(w, path, content);
 }
 fn h_case(name: string) { str_println(tw_cat(tw_s("case."), tw_s(name))); }
 fn h_out(line: Str) { str_println(tw_cat(tw_s("result."), line)); }
-fn h_finish(w: &Vec<TwWorld>) {
+fn h_finish(w: &TwWorld) {
     let i: i64 = 0;
-    while i < len(w[0].log) {
-        str_println(tw_cat(tw_s("log."), w[0].log[i]));
+    while i < len((*w.io).log) {
+        str_println(tw_cat(tw_s("log."), (*w.io).log[i]));
         i = i + 1;
     }
     let names: Vec<Str> = Vec::new();
@@ -66,9 +64,9 @@ fn h_finish(w: &Vec<TwWorld>) {
     while j < len(names) {
         let left: i64 = 0;
         let k: i64 = 0;
-        while k < len(w[0].queues) {
-            if tw_eq(w[0].queues[k].name, names[j]) {
-                left = len(w[0].queues[k].items) - w[0].queues[k].pos;
+        while k < len((*w.io).queues) {
+            if tw_eq((*w.io).queues[k].name, names[j]) {
+                left = len((*w.io).queues[k].items) - (*w.io).queues[k].pos;
             };
             k = k + 1;
         }
@@ -79,7 +77,7 @@ fn h_finish(w: &Vec<TwWorld>) {
         j = j + 1;
     }
 }
-fn h_queue(w: &Vec<TwWorld>, name: string, items: Vec<Str>) {
+fn h_queue(w: &TwWorld, name: string, items: Vec<Str>) {
     tw_queue_set(w, tw_s(name), items);
 }
 fn h_strs1(a: string) -> Vec<Str> {
@@ -249,87 +247,87 @@ fn h_plugin_command(id: Option<Str>, title: Option<Str>,
 fn h_data_s(data: &TwData) -> Str {
     let models: Vec<Str> = Vec::new();
     let i: i64 = 0;
-    while i < len(data.models) {
-        models.push(tw_model_entry_s(&data.models[i])); i = i + 1;
+    while i < len((*data.lists).models) {
+        models.push(tw_model_entry_s(&(*data.lists).models[i])); i = i + 1;
     }
     let sessions: Vec<Str> = Vec::new();
     let j: i64 = 0;
-    while j < len(data.sessions) {
-        sessions.push(tw_session_entry_s(&data.sessions[j])); j = j + 1;
+    while j < len((*data.lists).sessions) {
+        sessions.push(tw_session_entry_s(&(*data.lists).sessions[j])); j = j + 1;
     }
     let commands: Vec<Str> = Vec::new();
     let k: i64 = 0;
-    while k < len(data.commands) {
-        commands.push(tw_command_s(&data.commands[k])); k = k + 1;
+    while k < len((*data.lists).commands) {
+        commands.push(tw_command_s(&(*data.lists).commands[k])); k = k + 1;
     }
     let integrations: Vec<Str> = Vec::new();
     let m: i64 = 0;
-    while m < len(data.integrations) {
-        integrations.push(tw_cat3(tw_esc(data.integrations[m].id), tw_s(":"),
-                                  tw_esc(data.integrations[m].name)));
+    while m < len((*data.lists).integrations) {
+        integrations.push(tw_cat3(tw_esc((*data.lists).integrations[m].id), tw_s(":"),
+                                  tw_esc((*data.lists).integrations[m].name)));
         m = m + 1;
     }
     let mcp: Vec<Str> = Vec::new();
     let n: i64 = 0;
-    while n < len(data.mcp_servers) {
-        mcp.push(tw_mcp_server_s(&data.mcp_servers[n])); n = n + 1;
+    while n < len((*data.lists).mcp_servers) {
+        mcp.push(tw_mcp_server_s(&(*data.lists).mcp_servers[n])); n = n + 1;
     }
     let debug: Vec<Str> = Vec::new();
     let o: i64 = 0;
-    while o < len(data.debug_entries) {
-        debug.push(tw_debug_entry_s(&data.debug_entries[o])); o = o + 1;
+    while o < len((*data.lists).debug_entries) {
+        debug.push(tw_debug_entry_s(&(*data.lists).debug_entries[o])); o = o + 1;
     }
     let variants: Vec<Str> = Vec::new();
     let p: i64 = 0;
-    while p < len(data.model_variants) {
-        variants.push(tw_cat3(tw_esc(data.model_variants[p].key), tw_s("=["),
-            tw_cat(tw_list_s(&data.model_variants[p].values), tw_s("]"))));
+    while p < len((*data.lists).model_variants) {
+        variants.push(tw_cat3(tw_esc((*data.lists).model_variants[p].key), tw_s("=["),
+            tw_cat(tw_list_s(&(*data.lists).model_variants[p].values), tw_s("]"))));
         p = p + 1;
     }
     let limits: Vec<Str> = Vec::new();
     let q: i64 = 0;
-    while q < len(data.context_limits) {
-        limits.push(tw_cat3(tw_esc(data.context_limits[q].key), tw_s("="),
-                            tw_i64_s(data.context_limits[q].value)));
+    while q < len((*data.lists).context_limits) {
+        limits.push(tw_cat3(tw_esc((*data.lists).context_limits[q].key), tw_s("="),
+                            tw_i64_s((*data.lists).context_limits[q].value)));
         q = q + 1;
     }
     let plugin_commands: Vec<Str> = Vec::new();
     let r: i64 = 0;
-    while r < len(data.plugin_commands) {
-        plugin_commands.push(tw_plugin_command_s(&data.plugin_commands[r]));
+    while r < len((*data.lists).plugin_commands) {
+        plugin_commands.push(tw_plugin_command_s(&(*data.lists).plugin_commands[r]));
         r = r + 1;
     }
     let default_model: Str = tw_s("-");
-    if data.has_default_model {
-        default_model = tw_cat3(tw_esc(data.default_provider), tw_s("/"),
-                                tw_esc(data.default_model));
+    if (*data.core).has_default_model {
+        default_model = tw_cat3(tw_esc((*data.core).default_provider), tw_s("/"),
+                                tw_esc((*data.core).default_model));
     };
     let goal: Str = tw_s("-");
-    if data.has_goal { goal = tw_goal_view_s(&data.goal); };
+    if (*data.core).has_goal { goal = tw_goal_view_s(&(*data.ui).goal); };
     let out: Str = tw_cat3(tw_s("models=["), h_join_semi(models),
-        tw_cat(tw_s("] agents=["), h_pair_opts_s(&data.agents)));
-    out = tw_cat3(out, tw_s("] colors=["), h_pair_opts_s(&data.agent_colors));
+        tw_cat(tw_s("] agents=["), h_pair_opts_s(&(*data.lists).agents)));
+    out = tw_cat3(out, tw_s("] colors=["), h_pair_opts_s(&(*data.lists).agent_colors));
     out = tw_cat3(out, tw_s("] sessions=["), h_join_semi(sessions));
-    out = tw_cat3(out, tw_s("] all="), tw_bool_s(data.session_all_projects));
-    out = tw_cat3(out, tw_s(" pinned=["), tw_list_s(&data.session_pinned));
-    out = tw_cat3(out, tw_s("] tabs="), tw_bool_s(data.session_tabs_enabled));
-    out = tw_cat3(out, tw_s(" candidates="), tw_candidates_s(&data.candidates));
+    out = tw_cat3(out, tw_s("] all="), tw_bool_s((*data.core).session_all_projects));
+    out = tw_cat3(out, tw_s(" pinned=["), tw_list_s(&(*data.lists).session_pinned));
+    out = tw_cat3(out, tw_s("] tabs="), tw_bool_s((*data.core).session_tabs_enabled));
+    out = tw_cat3(out, tw_s(" candidates="), tw_candidates_s(&(*data.ui).candidates));
     out = tw_cat3(out, tw_s(" commands=["), h_join_semi(commands));
-    out = tw_cat3(out, tw_s("] themes="), tw_registry_s(&data.themes));
-    out = tw_cat3(out, tw_s(" theme="), tw_esc(data.theme_name));
-    out = tw_cat3(out, tw_s("/"), tw_theme_mode_s(data.theme_mode));
-    out = tw_cat3(out, tw_s(" screens="), tw_screens_s(&data.screens));
-    out = tw_cat3(out, tw_s(" usage_lines=["), tw_list_s(&data.usage_lines));
-    out = tw_cat3(out, tw_s("] usage_view="), tw_usage_view_s(&data.usage_view));
+    out = tw_cat3(out, tw_s("] themes="), tw_registry_s(&(*data.ui).themes));
+    out = tw_cat3(out, tw_s(" theme="), tw_esc((*data.core).theme_name));
+    out = tw_cat3(out, tw_s("/"), tw_theme_mode_s((*data.core).theme_mode));
+    out = tw_cat3(out, tw_s(" screens="), tw_screens_s(&(*data.ui).screens));
+    out = tw_cat3(out, tw_s(" usage_lines=["), tw_list_s(&(*data.lists).usage_lines));
+    out = tw_cat3(out, tw_s("] usage_view="), tw_usage_view_s(&(*data.ui).usage_view));
     out = tw_cat3(out, tw_s(" integrations=["), h_join_semi(integrations));
     out = tw_cat3(out, tw_s("] mcp=["), h_join_semi(mcp));
-    out = tw_cat3(out, tw_s("] failed="), tw_i64_s(data.plugin_failed));
-    out = tw_cat3(out, tw_s(" skills="), tw_skill_load_s(&data.skills));
+    out = tw_cat3(out, tw_s("] failed="), tw_i64_s((*data.core).plugin_failed));
+    out = tw_cat3(out, tw_s(" skills="), tw_skill_load_s(&(*data.ui).skills));
     out = tw_cat3(out, tw_s(" debug=["), h_join_semi(debug));
     out = tw_cat3(out, tw_s("] variants=["), h_join_semi(variants));
     out = tw_cat3(out, tw_s("] limits=["), h_join_semi(limits));
     out = tw_cat3(out, tw_s("] plugin_commands=["), h_join_semi(plugin_commands));
-    out = tw_cat3(out, tw_s("] workspace="), tw_opt_s(data.workspace_name));
+    out = tw_cat3(out, tw_s("] workspace="), tw_opt_s((*data.core).workspace_name));
     out = tw_cat3(out, tw_s(" default="), default_model);
     out = tw_cat3(out, tw_s(" goal="), goal);
     return out;
@@ -360,18 +358,18 @@ fn h_options_s(entries: &Vec<TwOptionEntry>) -> Str {
 }
 fn h_case_empty_data() {
     h_case("empty_data");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let data: TwData = tw_empty_data();
     h_out(tw_cat(tw_s("data="), h_data_s(&data)));
     h_finish(&w);
 }
-fn h_detail(w: &Vec<TwWorld>, label: string, model: TwCatalogModel) {
+fn h_detail(w: &TwWorld, label: string, model: TwCatalogModel) {
     h_out(tw_cat3(tw_s(label), tw_s("="),
-                  tw_opt_s(tw_model_detail(model))));
+                  tw_opt_s(tw_model_detail(&model))));
 }
 fn h_case_model_detail() {
     h_case("model_detail");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_detail(&w, "none", h_model("p", "m", "M", "active", 0, Vec::new(), Vec::new(), Vec::new()));
     h_detail(&w, "pdf_k", h_model("p", "m", "M", "active", 1500, h_strs2("pdf", "image"), h_strs1("high"), Vec::new()));
     h_detail(&w, "k999", h_model("p", "m", "M", "active", 999, Vec::new(), Vec::new(), Vec::new()));
@@ -384,15 +382,13 @@ fn h_case_model_detail() {
 }
 fn h_case_models() {
     h_case("models_of_catalog");
-    let w: Vec<TwWorld> = h_world();
-    let world: TwWorld = w[0];
-    world.preference[0].favorite.push(TwPreferenceModel {
+    let w: TwWorld = h_world();
+    (*w.sess).preference[0].favorite.push(TwPreferenceModel {
         provider_id: tw_s("acme"), model_id: tw_s("a1") });
-    world.preference[0].recent.push(TwPreferenceModel {
+    (*w.sess).preference[0].recent.push(TwPreferenceModel {
         provider_id: tw_s("opencode"), model_id: tw_s("paid-1") });
-    world.preference[0].recent.push(TwPreferenceModel {
+    (*w.sess).preference[0].recent.push(TwPreferenceModel {
         provider_id: tw_s("opencode"), model_id: tw_s("free-1") });
-    w[0] = world;
     let catalog: Vec<TwCatalogSnapshot> = h_catalog();
     let models: Vec<TwModelEntry> = tw_models_of_catalog(
         &w, None, &catalog);
@@ -407,7 +403,7 @@ fn h_case_models() {
 }
 fn h_case_agents() {
     h_case("agents");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let registry: Vec<TwAgentInfo> = h_agents();
     let agents: Vec<TwPairOpt> = tw_agents_of_registry(&w, &registry);
     h_out(tw_cat3(tw_s("agents=["), h_pair_opts_s(&agents), tw_s("]")));
@@ -417,7 +413,7 @@ fn h_case_agents() {
     h_out(tw_cat3(tw_s("mention=["), h_pair_opts_s(&mention), tw_s("]")));
     h_finish(&w);
 }
-fn h_show_session(w: &Vec<TwWorld>, label: string,
+fn h_show_session(w: &TwWorld, label: string,
                   session: Vec<TwSession>) {
     let entry: TwSessionEntry = tw_session_entry_of(
         w, Some(h_proj()), &session);
@@ -427,7 +423,7 @@ fn h_show_session(w: &Vec<TwWorld>, label: string,
 }
 fn h_case_session_title() {
     h_case("session_title_entry");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_show_session(&w, "titled",
         h_session("s1", Some(tw_s("Hello")), h_proj(), Vec::new()));
     let new_session: Vec<TwSession> = h_session("s2", None, h_proj(), Vec::new());
@@ -443,10 +439,8 @@ fn h_case_session_title() {
     child[0].updated = 1700000000000;
     child[0].archived = Some(1700001000000);
     h_show_session(&w, "child", child);
-    let world: TwWorld = w[0];
-    world.str_lists[0].push(tw_s("s1"));
-    world.str_lists[1].push(tw_s("s2"));
-    w[0] = world;
+    (*w.sess).str_lists[0].push(tw_s("s1"));
+    (*w.sess).str_lists[1].push(tw_s("s2"));
     h_show_session(&w, "pending",
         h_session("s1", Some(tw_s("P")), h_proj(), Vec::new()));
     h_show_session(&w, "active",
@@ -459,7 +453,7 @@ fn h_case_session_title() {
 }
 fn h_case_sessions_store() {
     h_case("sessions_of_store");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let store: Vec<TwStore> = h_store();
     let e0: Vec<TwSessionEntry> = tw_sessions_of_store(
         &w, Some(h_proj()), 0, &store);
@@ -472,14 +466,14 @@ fn h_case_sessions_store() {
     h_out(tw_cat3(tw_s("limit9=["), h_entries_s(&e9), tw_s("]")));
     h_finish(&w);
 }
-fn h_json_file_s(w: &Vec<TwWorld>, path: Str) -> Str {
+fn h_json_file_s(w: &TwWorld, path: Str) -> Str {
     let loaded: TwJsonFileRes = tw_read_json_file(w, path);
-    if loaded.has { return tw_esc(tw_json_to_string(loaded.json)); };
+    if loaded.has { return tw_esc(tw_json_to_string(&loaded.json)); };
     return tw_s("-");
 }
 fn h_case_json_files() {
     h_case("json_files");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_out(tw_cat(tw_s("list_path="), tw_esc(tw_session_list_path(&w))));
     h_out(tw_cat(tw_s("pinned_path="), tw_esc(tw_pinned_path(&w))));
     h_out(tw_cat(tw_s("missing="),
@@ -507,7 +501,7 @@ fn h_case_json_files() {
 }
 fn h_case_all_projects() {
     h_case("all_projects_pinned");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_out(tw_cat(tw_s("default_global="), tw_bool_s(
         tw_load_session_all_projects(&w, tw_s("global")))));
     h_out(tw_cat(tw_s("default_cwd="), tw_bool_s(
@@ -538,7 +532,7 @@ fn h_case_all_projects() {
     h_out(tw_cat3(tw_s("pinned_mixed=["), tw_list_s(&mixed), tw_s("]")));
     h_finish(&w);
 }
-fn h_show_tabs(w: &Vec<TwWorld>, label: string,
+fn h_show_tabs(w: &TwWorld, label: string,
                settings: &Vec<TwSettingEntry>) {
     let scope: Str = tw_tabs_scope_of(w, settings);
     let enabled: bool = tw_tabs_enabled_of(w, settings);
@@ -547,7 +541,7 @@ fn h_show_tabs(w: &Vec<TwWorld>, label: string,
 }
 fn h_case_tabs() {
     h_case("tabs_settings");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let no_settings: Vec<TwSettingEntry> = Vec::new();
     h_show_tabs(&w, "none", &no_settings);
     let off: Vec<TwSettingEntry> = Vec::new();
@@ -564,7 +558,7 @@ fn h_case_tabs() {
 }
 fn h_case_file_candidates() {
     h_case("file_candidates");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_write(&w, tw_s("/tmp/ae6-tw/proj/a.txt"), tw_s("a"));
     h_write(&w, tw_s("/tmp/ae6-tw/proj/b.md"), tw_s("b"));
     h_write(&w, tw_s("/tmp/ae6-tw/proj/sub/c.txt"), tw_s("c"));
@@ -588,7 +582,7 @@ fn h_case_file_candidates() {
 }
 fn h_case_candidates() {
     h_case("candidates_of");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_write(&w, tw_s("/tmp/ae6-tw/proj/a.txt"), tw_s("a"));
     h_write(&w, tw_s("/tmp/ae6-tw/ref/r.txt"), tw_s("r"));
     let skills: Vec<TwSkill> = Vec::new();
@@ -663,7 +657,7 @@ fn h_show_usage(label: string, session: Vec<TwSession>) {
 }
 fn h_case_usage_todos() {
     h_case("usage_todos");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_show_usage("empty", h_session("s1", None, h_proj(), Vec::new()));
     let history: Vec<TwMsg> = Vec::new();
     history.push(h_msg_user("u1", "hi"));
@@ -727,7 +721,7 @@ fn h_show_limit(label: string, view: TwUsageView, provider: string,
 }
 fn h_case_limit() {
     h_case("limit_of_usage");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_show_limit("match", h_usage_view(), "opencode", "free-1");
     h_show_limit("invalid", h_usage_view(), "acme", "a1");
     h_show_limit("nofooter", h_usage_view(), "acme", "a2");
@@ -738,7 +732,7 @@ fn h_case_limit() {
 }
 fn h_case_sidebar() {
     h_case("sidebar_of");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_queue(&w, "git_branch", h_strs1("main"));
     let history: Vec<TwMsg> = Vec::new();
     history.push(h_msg_assistant("a1", true, 1000.0, 500.0, 0.0, 0.0, 0.0,
@@ -787,7 +781,7 @@ fn h_case_sidebar() {
 }
 fn h_case_palette() {
     h_case("palette_commands");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let plugin_commands: Vec<TwPluginCommand> = Vec::new();
     plugin_commands.push(h_plugin_command(
         Some(tw_s("plug.cmd")), Some(tw_s("Plug")), "plug.key"));
@@ -804,6 +798,15 @@ fn h_case_palette() {
     }
     h_out(tw_cat3(tw_s("commands=["), h_join_semi(parts), tw_s("]")));
     h_finish(&w);
+}
+
+fn h_state_clone(st: &TwState) -> TwState {
+    return TwState {
+        core: RefCell::new((*st.core)),
+        lists: RefCell::new((*st.lists)),
+        ui_a: RefCell::new((*st.ui_a)),
+        ui_b: RefCell::new((*st.ui_b)),
+    };
 }
 fn h_data_params(settings: Vec<TwSettingEntry>) -> TwDataOfParams {
     return TwDataOfParams {
@@ -831,7 +834,7 @@ fn h_data_params(settings: Vec<TwSettingEntry>) -> TwDataOfParams {
 }
 fn h_case_data_of() {
     h_case("data_of");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     h_write(&w, tw_s("/tmp/ae6-tw/proj/a.txt"), tw_s("a"));
     let settings: Vec<TwSettingEntry> = Vec::new();
     settings.push(h_setting_string("theme.name", "custom"));
@@ -862,10 +865,8 @@ fn h_case_data_of() {
     params.goal = TwGoalView { text: tw_s("goal"), status: tw_s("active") };
     let data: TwData = tw_data_of(&w, params);
     h_out(tw_cat(tw_s("data="), h_data_s(&data)));
-    let world: TwWorld = w[0];
-    world.str_lists[2] = h_strs1("opencode");
-    world.discover_ok = false;
-    w[0] = world;
+    (*w.sess).str_lists[2] = h_strs1("opencode");
+    (*w.fs).discover_ok = false;
     let params2: TwDataOfParams = h_data_params(Vec::new());
     params2.light = true;
     params2.skills = TwSkillLoad { kind: 2, skills: Vec::new(),
@@ -877,14 +878,15 @@ fn h_case_data_of() {
     params2.store = empty_store;
     let data2: TwData = tw_data_of(&w, params2);
     h_out(tw_cat(tw_s("data2="), h_data_s(&data2)));
+    let empty_data: TwData = tw_empty_data();
     h_out(tw_cat(tw_s("onboarding_empty="),
-                 tw_bool_s(tw_onboarding_of(&w, tw_empty_data()))));
+                 tw_bool_s(tw_onboarding_of(&w, &empty_data))));
     tw_set_flag(&w, "onboarding_dismissed", true);
     h_out(tw_cat(tw_s("onboarding_dismissed="),
-                 tw_bool_s(tw_onboarding_of(&w, data))));
+                 tw_bool_s(tw_onboarding_of(&w, &data))));
     h_finish(&w);
 }
-fn h_data_fixture(w: &Vec<TwWorld>) -> TwData {
+fn h_data_fixture(w: &TwWorld) -> TwData {
     let params: TwDataOfParams = h_data_params(Vec::new());
     params.plugin_commands.push(h_plugin_command(
         Some(tw_s("plug.cmd")), Some(tw_s("Plug")), "plug.key"));
@@ -904,11 +906,9 @@ fn h_create_params(data: TwData) -> TwCreateStateParams {
 }
 fn h_case_create_state() {
     h_case("create_state");
-    let w: Vec<TwWorld> = h_world();
-    let world: TwWorld = w[0];
-    world.preference[0].variants.push(TwPair {
+    let w: TwWorld = h_world();
+    (*w.sess).preference[0].variants.push(TwPair {
         key: tw_s("opencode/free-1"), value: tw_s("high") });
-    w[0] = world;
     let data: TwData = h_data_fixture(&w);
     let history: Vec<TwMsg> = Vec::new();
     history.push(h_msg_user("u1", "hi"));
@@ -926,10 +926,8 @@ fn h_case_create_state() {
         &w, h_create_params(data),
         h_session("new1", None, h_proj(), Vec::new()));
     h_out(tw_cat(tw_s("state2="), tw_state_s(&state2)));
-    let world2: TwWorld = w[0];
-    world2.stored_tabs.push(TwTab { session_id: tw_s("s1"),
+    (*w.sess).stored_tabs.push(TwTab { session_id: tw_s("s1"),
         title: Some(tw_s("Stored")), draft: false });
-    w[0] = world2;
     let params3: TwCreateStateParams = h_create_params(data);
     params3.model = Some(tw_s("missing"));
     params3.provider = Some(tw_s("nope"));
@@ -946,7 +944,7 @@ fn h_case_create_state() {
 }
 fn h_case_refresh() {
     h_case("refresh");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let data: TwData = h_data_fixture(&w);
     let history: Vec<TwMsg> = Vec::new();
     history.push(h_msg_assistant("a1", true, 1000.0, 500.0, 0.0, 0.0, 0.0,
@@ -959,24 +957,24 @@ fn h_case_refresh() {
     params.model = Some(tw_s("free-1"));
     params.provider = Some(tw_s("opencode"));
     let state: TwState = tw_create_state(&w, params, session);
-    let same: TwState = tw_refresh_sidebar_usage(&w, state, data);
-    h_out(tw_cat(tw_s("same_version="), tw_i64_s(same.version)));
+    tw_refresh_sidebar_usage(&w, &state, &data);
+    h_out(tw_cat(tw_s("same_version="), tw_i64_s((*state.core).version)));
     let history2: Vec<TwMsg> = Vec::new();
     history2.push(h_msg_assistant("a2", true, 3000.0, 0.0, 0.0, 0.0, 0.0,
-                                  true, 3.5, Vec::new()));
-    same.tui.session[0].history = history2;
-    let changed: TwState = tw_refresh_sidebar_usage(&w, same, data);
-    h_out(tw_cat(tw_s("changed="), tw_state_s(&changed)));
-    let refreshed: TwState = tw_refresh_data(&w, changed, data);
-    h_out(tw_cat(tw_s("refreshed="), tw_state_s(&refreshed)));
-    let dialog_state: TwState = tw_apply_patch(
-        &w, refreshed, tw_s("dialog"), tw_s("models"), tw_s("free"));
-    let refreshed2: TwState = tw_refresh_data(&w, dialog_state, data);
-    h_out(tw_cat(tw_s("refreshed2="), tw_state_s(&refreshed2)));
-    let panel_state: TwState = tw_apply_patch(
-        &w, refreshed, tw_s("panel"), tw_s("diff"), tw_s("detail"));
-    let refreshed3: TwState = tw_refresh_data(&w, panel_state, data);
-    h_out(tw_cat(tw_s("refreshed3="), tw_state_s(&refreshed3)));
+                                 true, 3.5, Vec::new()));
+    (*state.ui_a).tui.session[0].history = history2;
+    tw_refresh_sidebar_usage(&w, &state, &data);
+    h_out(tw_cat(tw_s("changed="), tw_state_s(&state)));
+    tw_refresh_data(&w, &state, &data);
+    h_out(tw_cat(tw_s("refreshed="), tw_state_s(&state)));
+    let dialog_state: TwState = h_state_clone(&state);
+    tw_apply_patch(&w, &dialog_state, tw_s("dialog"), tw_s("models"), tw_s("free"));
+    tw_refresh_data(&w, &dialog_state, &data);
+    h_out(tw_cat(tw_s("refreshed2="), tw_state_s(&dialog_state)));
+    let panel_state: TwState = h_state_clone(&state);
+    tw_apply_patch(&w, &panel_state, tw_s("panel"), tw_s("diff"), tw_s("detail"));
+    tw_refresh_data(&w, &panel_state, &data);
+    h_out(tw_cat(tw_s("refreshed3="), tw_state_s(&panel_state)));
     h_finish(&w);
 }
 fn h_unit_s(result: TwUnitRes) -> Str {
@@ -989,8 +987,8 @@ fn h_session_opt_s(result: TwSessionOpt) -> Str {
 }
 fn h_case_default_hooks() {
     h_case("default_hooks");
-    let w: Vec<TwWorld> = h_world();
-    let hooks: Vec<TwHooks> = tw_hooks_default();
+    let w: TwWorld = h_world();
+    let hooks: TwHooks = tw_hooks_default();
     let data: TwData = h_data_fixture(&w);
     let session: Vec<TwSession> = h_session("s1", None, h_proj(), Vec::new());
     let state: TwState = tw_create_state(
@@ -1000,7 +998,7 @@ fn h_case_default_hooks() {
     h_out(tw_cat(tw_s("restart="), h_unit_s(tw_hook_unit(
         &w, &hooks, "on_service_restart", tw_s("")))));
     h_out(tw_cat(tw_s("activate="), h_session_opt_s(
-        tw_hook_on_activate_session(&w, &hooks, state, tw_s("s2")))));
+        tw_hook_on_activate_session(&w, &hooks, &state, tw_s("s2")))));
     let lookup: TwEntryOpt = tw_hook_on_session_lookup(
         &w, &hooks, tw_s("s1"));
     let lookup_s: Str = tw_s("-");
@@ -1011,12 +1009,12 @@ fn h_case_default_hooks() {
     let worktree_s: Str = tw_cat(tw_s("error:"), tw_esc(worktree.error));
     if worktree.ok { worktree_s = tw_esc(worktree.session[0].id); };
     h_out(tw_cat(tw_s("worktree="), worktree_s));
-    let fork: TwForkHookRes = tw_hook_on_fork(&w, &hooks, state, None);
+    let fork: TwForkHookRes = tw_hook_on_fork(&w, &hooks, &state, None);
     let fork_s: Str = tw_cat(tw_s("error:"), tw_esc(fork.error));
     if fork.ok { fork_s = tw_esc(fork.session[0].id); };
     h_out(tw_cat(tw_s("fork="), fork_s));
     let revert: TwRevertHookRes = tw_hook_on_revert(
-        &w, &hooks, state, tw_s("m1"));
+        &w, &hooks, &state, tw_s("m1"));
     let revert_s: Str = tw_cat(tw_s("error:"), tw_esc(revert.error));
     if revert.ok { revert_s = tw_s("ok"); };
     h_out(tw_cat(tw_s("revert="), revert_s));
@@ -1029,7 +1027,7 @@ fn h_case_default_hooks() {
     h_out(tw_cat(tw_s("plugin_action="), pa_s));
     h_out(tw_s("plugin_command=[]"));
     let diff: TwDiffRes = tw_hook_on_diff_source(
-        &w, &hooks, state, tw_s("working"));
+        &w, &hooks, &state, tw_s("working"));
     h_out(tw_cat3(tw_s("diff="), tw_i64_s(len(diff.files)),
                   tw_cat(tw_s(":"), tw_opt_s(diff.detail))));
     let refresh: TwDataOpt = tw_hook_data(&w, &hooks, "on_refresh_data");
@@ -1037,17 +1035,15 @@ fn h_case_default_hooks() {
     if refresh.has { refresh_s = tw_s("some"); };
     h_out(tw_cat(tw_s("refresh="), refresh_s));
     h_out(tw_s("pending_dialogs=0"));
-    let world: TwWorld = w[0];
-    world.messages_table.push(TwMessageFace {
+    (*w.sess).messages_table.push(TwMessageFace {
         id: tw_s("m1"), text: tw_s("copy me"), restored: None });
-    w[0] = world;
     h_out(tw_cat(tw_s("copy="), tw_bool_s(tw_hook_on_copy_message(
-        &w, &hooks, state, tw_s("m1")))));
+        &w, &hooks, &state, tw_s("m1")))));
     h_out(tw_cat(tw_s("copy_missing="), tw_bool_s(tw_hook_on_copy_message(
-        &w, &hooks, state, tw_s("zz")))));
+        &w, &hooks, &state, tw_s("zz")))));
     h_finish(&w);
 }
-fn h_env_hooks(w: &Vec<TwWorld>, store: Vec<TwStore>) -> Vec<TwHooks> {
+fn h_env_hooks(w: &TwWorld, store: Vec<TwStore>) -> TwHooks {
     return tw_hooks_of_env(w, TwEnv {
         config_dir: tw_s("/tmp/ae6-tw/config"),
         state_dir: tw_s("/tmp/ae6-tw/state"), store: store,
@@ -1056,19 +1052,19 @@ fn h_env_hooks(w: &Vec<TwWorld>, store: Vec<TwStore>) -> Vec<TwHooks> {
 }
 fn h_case_env_basic() {
     h_case("env_hooks_basic");
-    let w: Vec<TwWorld> = h_world();
-    let hooks: Vec<TwHooks> = h_env_hooks(&w, h_store());
+    let w: TwWorld = h_world();
+    let hooks: TwHooks = h_env_hooks(&w, h_store());
     let data: TwData = h_data_fixture(&w);
     let session: Vec<TwSession> = h_session(
         "s1", Some(tw_s("First")), h_proj(), Vec::new());
     let state: TwState = tw_create_state(
         &w, h_create_params(data), session);
     h_out(tw_cat(tw_s("activate_same="), h_session_opt_s(
-        tw_hook_on_activate_session(&w, &hooks, state, tw_s("s1")))));
+        tw_hook_on_activate_session(&w, &hooks, &state, tw_s("s1")))));
     h_out(tw_cat(tw_s("activate_existing="), h_session_opt_s(
-        tw_hook_on_activate_session(&w, &hooks, state, tw_s("s2")))));
+        tw_hook_on_activate_session(&w, &hooks, &state, tw_s("s2")))));
     h_out(tw_cat(tw_s("activate_missing="), h_session_opt_s(
-        tw_hook_on_activate_session(&w, &hooks, state, tw_s("fresh")))));
+        tw_hook_on_activate_session(&w, &hooks, &state, tw_s("fresh")))));
     let lookup: TwEntryOpt = tw_hook_on_session_lookup(&w, &hooks, tw_s("s3"));
     let lookup_s: Str = tw_s("-");
     if lookup.has { lookup_s = tw_session_entry_s(&lookup.entry); };
@@ -1107,10 +1103,8 @@ fn h_case_env_basic() {
     tw_hook_on_setting_changed(&w, &hooks, tw_s("unknown.id"),
         TwSettingValue { kind: 1, text: tw_s(""), bool_value: true, bits: 0 });
     tw_hook_on_experiment_changed(&w, &hooks, tw_s("exp1"), true);
-    let world: TwWorld = w[0];
-    world.stash.push(TwStashEntry { stash_id: tw_s("st1"),
+    (*w.fs).stash.push(TwStashEntry { stash_id: tw_s("st1"),
                                     text: tw_s("stashed") });
-    w[0] = world;
     h_out(tw_cat(tw_s("stash="), tw_opt_s(
         tw_hook_on_stash_selected(&w, &hooks, tw_s("st1")))));
     h_out(tw_cat(tw_s("stash_missing="), tw_opt_s(
@@ -1131,8 +1125,8 @@ fn h_diff_s(diff: TwDiffRes) -> Str {
 }
 fn h_case_env_fork() {
     h_case("env_hooks_fork_revert_diff");
-    let w: Vec<TwWorld> = h_world();
-    let hooks: Vec<TwHooks> = h_env_hooks(&w, h_store());
+    let w: TwWorld = h_world();
+    let hooks: TwHooks = h_env_hooks(&w, h_store());
     let data: TwData = h_data_fixture(&w);
     let history: Vec<TwMsg> = Vec::new();
     history.push(h_msg_user("u1", "hi"));
@@ -1140,57 +1134,49 @@ fn h_case_env_fork() {
         "s1", Some(tw_s("First")), h_proj(), history);
     let state: TwState = tw_create_state(
         &w, h_create_params(data), session);
-    let world: TwWorld = w[0];
-    world.messages_table.push(TwMessageFace {
+    (*w.sess).messages_table.push(TwMessageFace {
         id: tw_s("u1"), text: tw_s("hi"),
         restored: Some(tw_s("restored hi")) });
-    world.fork_kind = 0;
-    world.fork_session[0] = h_session("fork1", None, h_proj(), Vec::new());
-    w[0] = world;
+    (*w.sess).fork_kind = 0;
+    (*w.sess).fork_session[0] = h_session("fork1", None, h_proj(), Vec::new());
     let fork: TwForkHookRes = tw_hook_on_fork(
-        &w, &hooks, state, Some(tw_s("u1")));
+        &w, &hooks, &state, Some(tw_s("u1")));
     let fork_s: Str = tw_cat(tw_s("error:"), tw_esc(fork.error));
     if fork.ok {
         fork_s = tw_cat3(tw_esc(fork.session[0].id), tw_s(":"),
                          tw_opt_s(fork.restored));
     };
     h_out(tw_cat(tw_s("fork="), fork_s));
-    let world2: TwWorld = w[0];
-    world2.fork_kind = 1;
-    w[0] = world2;
-    let fork2: TwForkHookRes = tw_hook_on_fork(&w, &hooks, state, None);
+    (*w.sess).fork_kind = 1;
+    let fork2: TwForkHookRes = tw_hook_on_fork(&w, &hooks, &state, None);
     let fork2_s: Str = tw_cat(tw_s("error:"), tw_esc(fork2.error));
     if fork2.ok { fork2_s = tw_esc(fork2.session[0].id); };
     h_out(tw_cat(tw_s("fork_notfound="), fork2_s));
     let revert: TwRevertHookRes = tw_hook_on_revert(
-        &w, &hooks, state, tw_s("u1"));
+        &w, &hooks, &state, tw_s("u1"));
     let revert_s: Str = tw_cat(tw_s("error:"), tw_esc(revert.error));
     if revert.ok { revert_s = tw_opt_s(revert.restored); };
     h_out(tw_cat(tw_s("revert="), revert_s));
-    let world3: TwWorld = w[0];
-    world3.turn_files.push(TwDiffFile { path: tw_s("a.txt"),
+    (*w.fs).turn_files.push(TwDiffFile { path: tw_s("a.txt"),
                                         additions: 1, deletions: 2 });
-    world3.diff_files.push(TwDiffFile { path: tw_s("b.txt"),
+    (*w.fs).diff_files.push(TwDiffFile { path: tw_s("b.txt"),
                                         additions: 3, deletions: 4 });
-    world3.diff_detail = Some(tw_s("detail"));
-    w[0] = world3;
+    (*w.fs).diff_detail = Some(tw_s("detail"));
     h_out(tw_cat(tw_s("diff_turn="), h_diff_s(
-        tw_hook_on_diff_source(&w, &hooks, state, tw_s("turn")))));
+        tw_hook_on_diff_source(&w, &hooks, &state, tw_s("turn")))));
     h_out(tw_cat(tw_s("diff_working="), h_diff_s(
-        tw_hook_on_diff_source(&w, &hooks, state, tw_s("working")))));
+        tw_hook_on_diff_source(&w, &hooks, &state, tw_s("working")))));
     h_out(tw_cat(tw_s("diff_base="), h_diff_s(
-        tw_hook_on_diff_base(&w, &hooks, state, tw_s("main")))));
+        tw_hook_on_diff_base(&w, &hooks, &state, tw_s("main")))));
     h_out(tw_cat(tw_s("diff_base_weird="), h_diff_s(
-        tw_hook_on_diff_base(&w, &hooks, state, tw_s("weird")))));
+        tw_hook_on_diff_base(&w, &hooks, &state, tw_s("weird")))));
     h_finish(&w);
 }
 fn h_case_run_tty_exit() {
     h_case("run_tty_exit");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     tw_set_flag(&w, "isatty", true);
-    let world: TwWorld = w[0];
-    world.str_lists[4].push(tw_s("boot line"));
-    w[0] = world;
+    (*w.sess).str_lists[4].push(tw_s("boot line"));
     h_queue(&w, "reader", h_strs1("key:char:120"));
     h_queue(&w, "step", h_strs1("0|||exit"));
     let result: TwRunRes = tw_run(
@@ -1203,7 +1189,7 @@ fn h_case_run_tty_exit() {
 }
 fn h_case_run_tty_idle() {
     h_case("run_tty_idle_end");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     tw_set_flag(&w, "isatty", true);
     h_queue(&w, "reader", h_strs2("none", "end"));
     h_queue(&w, "step", h_strs1("0|||exit"));
@@ -1217,12 +1203,10 @@ fn h_case_run_tty_idle() {
 }
 fn h_case_run_non_tty() {
     h_case("run_non_tty");
-    let w: Vec<TwWorld> = h_world();
-    let world: TwWorld = w[0];
-    world.sessions_table.push(
+    let w: TwWorld = h_world();
+    (*w.sess).sessions_table.push(
         h_session("s2", Some(tw_s("Second")), h_proj(), Vec::new()));
-    world.stdin_data = tw_s("hello\n\n  spaced  \nthird\nfourth\nfifth\n");
-    w[0] = world;
+    (*w.io).stdin_data = tw_s("hello\n\n  spaced  \nthird\nfourth\nfifth\n");
     h_queue(&w, "submit", h_strs5("0|||submit", "0|||activate|s2",
         "0|||command|help", "0|||continue", "0|||exit"));
     h_queue(&w, "drive", h_strs1("settle"));
@@ -1235,7 +1219,7 @@ fn h_case_run_non_tty() {
 }
 fn h_case_run_non_tty_eof() {
     h_case("run_non_tty_eof");
-    let w: Vec<TwWorld> = h_world();
+    let w: TwWorld = h_world();
     let result: TwRunRes = tw_run(
         &w, tw_hooks_default(), tw_empty_data(), Some(h_proj()),
         tw_s("test"), h_session("s1", None, h_proj(), Vec::new()),
