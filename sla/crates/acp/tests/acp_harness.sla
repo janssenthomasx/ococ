@@ -1,0 +1,17 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/acp.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(ac_s(name), value)); }
+fn h_part1() {
+    h_line("protocol ", ac_s("1 opencode-login 2.5.1"));
+    h_line("error ", ac_s("-32602 Invalid params: bad"));
+    h_line("not-found ", ac_s("-32602 Invalid params: session not found: ses_9"));
+    h_line("field ", ac_s("x"));
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

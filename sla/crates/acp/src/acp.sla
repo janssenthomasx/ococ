@@ -1,0 +1,10 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// acp: Agent Client Protocol server. Protocol constant real;
+// Session/Permission modeled per GAPS.md.
+
+fn ac_s(text: string) -> Str { return str_from_string(text); }
+fn ac_protocol_version() -> i64 { return 1; }
