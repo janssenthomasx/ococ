@@ -1,0 +1,4 @@
+name = "mini_live"
+deps = ["str_util", "form_present"]
+entry = "src/mini_live.sla"
+oracle = "lib/mini_live.ml"

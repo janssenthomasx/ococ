@@ -1,0 +1,1445 @@
+@import "../src/mini_live.sla"
+
+// Canonical differential harness for mini_live; mirrors
+// mini_live_oracle.ml scenario for scenario (real
+// lib/mini_live.ml + oracle_* host faces vs SLA port).
+// now_bits is fixed (1000.0) and turn_summary_show=false in
+// lifecycle scenarios, matching the oracle's wall-clock
+// settle with the summary hidden.
+
+fn h_now() -> u64 { return f64_to_bits(1000.0); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if b == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if b == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if b == 0 {
+            out.push(92 as u8);
+            out.push(48 as u8);
+        } else if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(ml_cat3(ml_lit(label), ml_lit("|"), h_esc(value)));
+}
+fn h_line_s(label: Str, value: Str) {
+    str_println(ml_cat3(label, ml_lit("|"), h_esc(value)));
+}
+fn h_lines(label: string, values: Vec<Str>) {
+    let lab: Str = ml_lit(label);
+    h_line_s(ml_cat(lab, ml_lit(".count")), ml_i64_s(len(values)));
+    let i: i64 = 0;
+    while i < len(values) {
+        h_line_s(ml_cat3(lab, ml_lit("."), ml_i64_s(i)), values[i]);
+        i = i + 1;
+    }
+}
+fn h_lines_s(label: Str, values: Vec<Str>) {
+    h_line_s(ml_cat(label, ml_lit(".count")), ml_i64_s(len(values)));
+    let i: i64 = 0;
+    while i < len(values) {
+        h_line_s(ml_cat3(label, ml_lit("."), ml_i64_s(i)), values[i]);
+        i = i + 1;
+    }
+}
+fn h_bool(v: bool) -> Str {
+    if v { return ml_lit("true"); };
+    return ml_lit("false");
+}
+fn h_opt(has: bool, v: Str) -> Str {
+    if has { return v; };
+    return ml_lit("<none>");
+}
+fn h_delivery(d: i64) -> Str {
+    if d == 0 { return ml_lit("queue"); };
+    return ml_lit("steer");
+}
+fn h_chip(c: &MlChip) -> Str {
+    return ml_cat3(c.label, ml_lit("@"),
+        ml_cat3(ml_i64_s(c.start), ml_lit("-"),
+            ml_cat3(ml_i64_s(c.stop), ml_lit(":"), c.uri)));
+}
+fn h_chips(v: &Vec<MlChip>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        parts.push(h_chip(&v[i]));
+        i = i + 1;
+    }
+    return ml_join(parts, ml_lit(","));
+}
+fn h_prompt(p: &MlPrompt) -> Str {
+    let delivery: Str = ml_lit("<none>");
+    if p.has_delivery { delivery = h_delivery(p.delivery); };
+    let admitted: Str = ml_lit("<none>");
+    if p.has_admitted_at { admitted = ml_i64_s(p.admitted_at); };
+    return ml_cat3(p.text, ml_lit("|shell="),
+        ml_cat3(h_bool(p.shell), ml_lit("|file="),
+        ml_cat3(h_bool(p.has_file), ml_lit("|files=["),
+        ml_cat3(h_chips(&p.files), ml_lit("]|delivery="),
+        ml_cat3(delivery, ml_lit("|skill="),
+        ml_cat3(h_bool(p.skill_command), ml_lit("|mid="),
+        ml_cat3(h_opt(p.has_message_id, p.message_id),
+            ml_lit("|admitted="), admitted)))))));
+}
+fn h_entry_kind(kind: i64) -> Str {
+    if kind == 0 { return ml_lit("user"); };
+    if kind == 1 { return ml_lit("assistant"); };
+    if kind == 2 { return ml_lit("reasoning"); };
+    if kind == 3 { return ml_lit("tool"); };
+    if kind == 4 { return ml_lit("system"); };
+    if kind == 5 { return ml_lit("error"); };
+    return ml_lit("summary");
+}
+fn h_entries(v: &Vec<MlEntry>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(ml_cat3(h_entry_kind(v[i].kind), ml_lit(":"),
+            v[i].text));
+        i = i + 1;
+    }
+    return out;
+}
+fn h_content(c: &MlContent) -> Str {
+    if c.kind == 0 { return ml_cat(ml_lit("text:"), c.text); };
+    if c.kind == 1 { return ml_cat(ml_lit("reasoning:"), c.text); };
+    if c.kind == 3 {
+        // compaction: provider in name, text optional in text
+        // (empty text renders <none> in these scenarios)
+        let t: Str = c.text;
+        if t.len == 0 { t = ml_lit("<none>"); };
+        return ml_cat3(ml_lit("compaction:"), c.name,
+            ml_cat(ml_lit(":"), t));
+    };
+    if c.tool_state == 0 {
+        return ml_cat3(ml_lit("tool:"), c.name, ml_lit(":streaming"));
+    };
+    if c.tool_state == 1 {
+        return ml_cat3(ml_lit("tool:"), c.name, ml_lit(":running"));
+    };
+    if c.tool_state == 3 {
+        return ml_cat3(ml_lit("tool:"), c.name,
+            ml_cat3(ml_lit(":error:"), c.error_message, ml_lit("")));
+    };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c.tool_content) {
+        let tc: MlToolContent = c.tool_content[i];
+        if tc.kind == 0 {
+            parts.push(ml_cat(ml_lit("text:"), tc.text));
+        } else {
+            parts.push(ml_cat3(ml_lit("file:"),
+                h_opt(tc.has_name, tc.name),
+                ml_cat(ml_lit(":"), tc.uri)));
+        };
+        i = i + 1;
+    }
+    return ml_cat3(ml_lit("tool:"), c.name,
+        ml_cat3(ml_lit(":completed:["), ml_join(parts, ml_lit(",")),
+            ml_lit("]")));
+}
+fn h_contents(v: &Vec<MlContent>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        parts.push(h_content(&v[i]));
+        i = i + 1;
+    }
+    return ml_join(parts, ml_lit(","));
+}
+fn h_msg(m: &MlMsg) -> Str {
+    if m.kind == 0 {
+        return ml_cat3(ml_lit("user|"), m.id,
+            ml_cat3(ml_lit("|"), ml_i64_s(m.time_created),
+                ml_cat(ml_lit("|"), m.text)));
+    };
+    if m.kind == 2 {
+        return ml_cat3(ml_lit("other|"), m.id,
+            ml_cat3(ml_lit("|"), ml_i64_s(m.time_created),
+                ml_cat(ml_lit("|"), m.text)));
+    };
+    let err: Str = ml_lit("<none>");
+    if m.has_error {
+        err = ml_cat3(m.error.type_, ml_lit(":"), m.error.message);
+    };
+    let completed: Str = ml_lit("<none>");
+    if m.has_time_completed {
+        completed = ml_i64_s(m.time_completed);
+    };
+    return ml_cat3(ml_lit("assistant|"), m.id,
+        ml_cat3(ml_lit("|"), ml_i64_s(m.time_created),
+        ml_cat3(ml_lit("|"), m.agent,
+        ml_cat3(ml_lit("|"), m.provider,
+        ml_cat3(ml_lit("/"), m.model_id,
+        ml_cat3(ml_lit("|err="), err,
+        ml_cat3(ml_lit("|completed="), completed,
+        ml_cat3(ml_lit("|["), h_contents(&m.content),
+            ml_lit("]")))))))));
+}
+fn h_form_value(v: &MlFormValue) -> Str {
+    if v.kind == 0 { return ml_cat(ml_lit("str:"), v.s); };
+    if v.kind == 1 {
+        // OCaml string_of_float for the integral values used
+        // here: "42." (%.12g + trailing dot).
+        let n: f64 = f64_from_bits(v.n_bits);
+        let whole: i64 = n as i64;
+        if (whole as f64) == n {
+            return ml_cat3(ml_lit("num:"), ml_i64_s(whole),
+                ml_lit("."));
+        };
+        return ml_cat(ml_lit("num:"),
+            str_from_string(format("{}", n)));
+    };
+    if v.kind == 2 {
+        return ml_cat(ml_lit("bool:"), h_bool(v.b));
+    };
+    return ml_cat3(ml_lit("list:["), ml_join(v.list, ml_lit(",")),
+        ml_lit("]"));
+}
+fn h_answers(v: &Vec<MlAnswer>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        parts.push(ml_cat3(v[i].key, ml_lit("="),
+            h_form_value(&v[i].value)));
+        i = i + 1;
+    }
+    return ml_join(parts, ml_lit(","));
+}
+fn h_json_answers(v: &Vec<JsonTField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        parts.push(ml_cat3(v[i].key, ml_lit("="),
+            json_t_to_string(json_t_clone(&v[i].value))));
+        i = i + 1;
+    }
+    return ml_join(parts, ml_lit(","));
+}
+fn h_decision(d: i64) -> Str {
+    if d == 0 { return ml_lit("once"); };
+    if d == 1 { return ml_lit("always"); };
+    return ml_lit("reject");
+}
+fn h_action(a: &MlAction) -> Str {
+    if a.kind == 0 { return ml_lit("continue"); };
+    if a.kind == 1 { return ml_lit("exit"); };
+    if a.kind == 2 { return ml_cat(ml_lit("submit:"), a.text); };
+    if a.kind == 3 {
+        return ml_cat(ml_lit("shell_submit:"), a.text);
+    };
+    if a.kind == 4 { return ml_lit("new_session"); };
+    if a.kind == 5 { return ml_lit("compact"); };
+    if a.kind == 6 { return ml_lit("settings"); };
+    if a.kind == 7 { return ml_lit("editor"); };
+    if a.kind == 8 { return ml_lit("interrupt"); };
+    if a.kind == 9 { return ml_lit("clear_screen"); };
+    if a.kind == 10 { return ml_lit("command_palette"); };
+    if a.kind == 11 { return ml_lit("agent_cycle"); };
+    if a.kind == 12 { return ml_lit("variant_cycle"); };
+    if a.kind == 13 { return ml_cat(ml_lit("status:"), a.text); };
+    if a.kind == 14 {
+        return ml_cat(ml_lit("queued:"), h_delivery(a.delivery));
+    };
+    if a.kind == 15 { return ml_lit("enqueued"); };
+    if a.kind == 16 {
+        let r: MlPermReply = a.perm_reply;
+        return ml_cat3(ml_lit("permission_reply:"), r.session_id,
+            ml_cat3(ml_lit(":"), r.request_id,
+            ml_cat3(ml_lit(":"), h_decision(r.decision),
+            ml_cat3(ml_lit(":"),
+                h_opt(r.has_message, r.message), ml_lit("")))));
+    };
+    if a.kind == 17 {
+        let r: MlFormReply = a.form_reply;
+        return ml_cat3(ml_lit("form_reply:"), r.session_id,
+            ml_cat3(ml_lit(":"), r.form_id,
+            ml_cat3(ml_lit(":["), h_answers(&r.answer),
+                ml_lit("]"))));
+    };
+    if a.kind == 18 {
+        if a.outcome_kind == 1 {
+            return ml_cat3(ml_lit("form_outcome:answered:["),
+                h_json_answers(&a.outcome_answers), ml_lit("]"));
+        };
+        return ml_lit("form_outcome:cancelled");
+    };
+    return ml_lit("form_cancelled");
+}
+
+fn h_dump(label: string, s: &MlState) {
+    h_dump_s(ml_lit(label), s);
+}
+fn h_dump_s(lab: Str, s: &MlState) {
+    h_line_s(ml_cat(lab, ml_lit(".running")),
+        h_bool(ml_is_running(s)));
+    h_line_s(ml_cat(lab, ml_lit(".pending_count")),
+        ml_i64_s(ml_pending_count(s)));
+    let footer: Str = ml_lit("prompt");
+    if ml_footer_view(s) == 1 { footer = ml_lit("permission"); };
+    if ml_footer_view(s) == 2 { footer = ml_lit("form"); };
+    h_line_s(ml_cat(lab, ml_lit(".footer_view")), footer);
+    h_line_s(ml_cat(lab, ml_lit(".awaiting")),
+        h_bool(ml_awaiting_blocker(s)));
+    h_line_s(ml_cat(lab, ml_lit(".leader")), h_bool(s.leader));
+    h_line_s(ml_cat(lab, ml_lit(".frame")), ml_i64_s(s.frame));
+    h_line_s(ml_cat(lab, ml_lit(".next_id")), ml_i64_s(s.next_id));
+    h_line_s(ml_cat(lab, ml_lit(".last_error")),
+        h_opt(s.has_last_error, s.last_error));
+    h_line_s(ml_cat(lab, ml_lit(".session")), s.mini.session.id);
+    h_line_s(ml_cat(lab, ml_lit(".input")), s.mini.input);
+    h_line_s(ml_cat(lab, ml_lit(".cursor")),
+        ml_i64_s(s.mini.cursor));
+    let mode: Str = ml_lit("normal");
+    if s.mini.mode == 1 { mode = ml_lit("shell"); };
+    h_line_s(ml_cat(lab, ml_lit(".mode")), mode);
+    let phase: Str = ml_lit("idle");
+    if s.mini.phase == 1 { phase = ml_lit("running"); };
+    h_line_s(ml_cat(lab, ml_lit(".phase")), phase);
+    h_line_s(ml_cat(lab, ml_lit(".first")), h_bool(s.mini.first));
+    h_line_s(ml_cat(lab, ml_lit(".agent")), s.mini.agent);
+    h_line_s(ml_cat(lab, ml_lit(".model")),
+        ml_cat3(s.mini.provider, ml_lit("/"), s.mini.model));
+    h_line_s(ml_cat(lab, ml_lit(".variant")),
+        h_opt(s.mini.has_variant, s.mini.variant));
+    h_line_s(ml_cat(lab, ml_lit(".status")), s.mini.status);
+    h_line_s(ml_cat(lab, ml_lit(".notice")), s.mini.notice);
+    h_line_s(ml_cat(lab, ml_lit(".interrupt_armed")),
+        h_bool(s.mini.interrupt_armed));
+    h_line_s(ml_cat(lab, ml_lit(".exit_armed")),
+        h_bool(s.mini.exit_armed));
+    h_lines_s(ml_cat(lab, ml_lit(".entries")), h_entries(&s.mini.entries));
+    h_lines_s(ml_cat(lab, ml_lit(".history")),
+        ml_clone_strs(s.mini.history));
+    let atts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.mini.attachments) {
+        atts.push(h_chip(&s.mini.attachments[i]));
+        i = i + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".attachments")), atts);
+    let active: Str = ml_lit("<none>");
+    if s.queue.has_active { active = h_prompt(&s.queue.active); };
+    h_line_s(ml_cat(lab, ml_lit(".queue.active")), active);
+    let queued: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(s.queue.queued) {
+        queued.push(h_prompt(&s.queue.queued[j]));
+        j = j + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".queue.queued")), queued);
+    h_line_s(ml_cat(lab, ml_lit(".queue.closed")),
+        h_bool(s.queue.closed));
+    let pending: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(s.pending) {
+        let q: MlQueued = s.pending[k];
+        pending.push(ml_cat3(q.message_id, ml_lit("|"),
+            ml_cat3(q.text, ml_lit("|"),
+            ml_cat3(h_delivery(q.delivery), ml_lit("|"),
+            ml_cat3(ml_i64_s(q.admitted_at), ml_lit("|["),
+            ml_cat3(h_chips(&q.files), ml_lit("]"),
+                ml_lit("")))))));
+        k = k + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".pending")), pending);
+    let turn: Str = ml_lit("<none>");
+    if s.has_turn {
+        turn = ml_cat3(ml_lit("["), h_contents(&s.turn.content),
+            ml_lit("]"));
+    };
+    h_line_s(ml_cat(lab, ml_lit(".turn")), turn);
+    let perm: Str = ml_lit("<none>");
+    if s.has_permission {
+        let stage: Str = ml_lit("permission");
+        if s.blockers.permission_state.stage == 1 {
+            stage = ml_lit("always");
+        };
+        if s.blockers.permission_state.stage == 2 {
+            stage = ml_lit("reject");
+        };
+        perm = ml_cat3(s.blockers.permission_req.id, ml_lit("|"),
+            ml_cat3(s.blockers.permission_req.action, ml_lit("|stage="),
+            ml_cat3(stage, ml_lit("|selected="),
+            ml_cat3(ml_permission_label(s.blockers.permission_state.selected),
+                ml_lit("|message="),
+            ml_cat3(s.blockers.permission_state.message,
+                ml_lit("|can_always="),
+                h_bool(s.blockers.permission_state.can_always))))));
+    };
+    h_line_s(ml_cat(lab, ml_lit(".permission")), perm);
+    let form: Str = ml_lit("<none>");
+    if s.has_form {
+        let customs: Vec<Str> = Vec::new();
+        let c: i64 = 0;
+        while c < len(s.blockers.form_state.custom_text) {
+            customs.push(ml_cat3(s.blockers.form_state.custom_text[c].key,
+                ml_lit("="), s.blockers.form_state.custom_text[c].text));
+            c = c + 1;
+        }
+        form = ml_cat3(s.blockers.form.id, ml_lit("|field="),
+            ml_cat3(ml_i64_s(s.blockers.form_state.field),
+                ml_lit("|selected="),
+            ml_cat3(ml_i64_s(s.blockers.form_state.selected),
+                ml_lit("|editing="),
+            ml_cat3(h_bool(s.blockers.form_state.editing),
+                ml_lit("|error="),
+            ml_cat3(s.blockers.form_state.error, ml_lit("|answers=["),
+            ml_cat3(h_answers(&s.blockers.form_state.answers),
+                ml_lit("]|custom=["),
+            ml_cat3(ml_join(customs, ml_lit(",")), ml_lit("]"),
+                ml_lit(""))))))));
+    };
+    h_line_s(ml_cat(lab, ml_lit(".form")), form);
+    let view: Str = ml_lit("<none>");
+    if s.has_form_view {
+        view = ml_cat3(s.blockers.form_view.title, ml_lit("|tab="),
+            ml_cat3(ml_i64_s(s.blockers.form_view.tab),
+                ml_lit("|selected="),
+            ml_cat3(ml_i64_s(s.blockers.form_view.selected),
+                ml_lit("|editing="),
+            ml_cat3(h_bool(s.blockers.form_view.editing),
+                ml_lit("|text="),
+            ml_cat3(s.blockers.form_view.text, ml_lit("|error="),
+            ml_cat3(s.blockers.form_view.error, ml_lit("|answers=["),
+            ml_cat3(h_json_answers(&s.blockers.form_view.answers),
+                ml_lit("]"), ml_lit(""))))))));
+    };
+    h_line_s(ml_cat(lab, ml_lit(".form_view")), view);
+    let msgs: Vec<Str> = Vec::new();
+    let m: i64 = 0;
+    while m < len(s.mini.session.messages) {
+        msgs.push(h_msg(&s.mini.session.messages[m]));
+        m = m + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".messages")), msgs);
+}
+
+fn h_options() -> MlOptions {
+    let o: MlOptions = ml_default_options();
+    o.turn_summary_show = false;
+    return o;
+}
+fn h_fresh(options: MlOptions) -> MlState {
+    return ml_create_state(options, MlSession {
+        id: ml_lit("ses_1"), directory: ml_lit("/work"),
+        messages: Vec::new() });
+}
+fn h_chip_make(label: string, uri: string) -> MlChip {
+    return MlChip { uri: ml_lit(uri), has_name: false,
+        name: ml_lit(""), has_path: false, path: ml_lit(""),
+        label: ml_lit(label), start: 0, stop: 0 };
+}
+fn h_perm_req(has_save: bool, save: Vec<Str>,
+              has_message: bool, message: Str) -> MlPermReq {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(ml_lit("src/a.ml"));
+    resources.push(ml_lit("src/b.ml"));
+    return MlPermReq { id: ml_lit("perm_1"),
+        session_id: ml_lit("ses_1"), action: ml_lit("edit"),
+        resources: resources, has_save: has_save, save: save,
+        has_message: has_message, message: message,
+        required: true };
+}
+fn h_perm_default() -> MlPermReq {
+    let save: Vec<Str> = Vec::new();
+    save.push(ml_lit("src/*"));
+    save.push(ml_lit("docs/*"));
+    return h_perm_req(true, save, true, ml_lit("needs it"));
+}
+fn h_submit(s: &MlState, text: string) -> MlAction {
+    return ml_submit_text(s, h_now(), false, 1, false, false,
+        Vec::new(), ml_lit(text));
+}
+fn h_step(label: string, s: &MlState, key: MlKey) -> bool {
+    let stepped_action: MlAction = ml_step_key(s, h_now(), false, key);
+    h_line_s(ml_cat(ml_lit(format("{}", label)), ml_lit(".action")), h_action(&stepped_action));
+    h_dump(label, s);
+    return true;
+}
+fn h_cursor(label: string, s: &MlState) {
+    let cursor: MlOptCursor = ml_footer_cursor(40, 10, s);
+    let text: Str = ml_lit("<none>");
+    if cursor.has {
+        text = ml_cat3(ml_i64_s(cursor.row), ml_lit(","),
+            ml_i64_s(cursor.col));
+    };
+    h_line(label, text);
+}
+fn h_cursor12(label: string, s: &MlState) {
+    let cursor: MlOptCursor = ml_footer_cursor(40, 12, s);
+    let text: Str = ml_lit("<none>");
+    if cursor.has {
+        text = ml_cat3(ml_i64_s(cursor.row), ml_lit(","),
+            ml_i64_s(cursor.col));
+    };
+    h_line(label, text);
+}
+fn h_event_text(text: string) -> MlTurnEvent {
+    return MlTurnEvent { kind: 0, text: ml_lit(text),
+        content: ml_empty_content(), finish_reason: 0,
+        has_detail: false, detail: ml_lit("") };
+}
+fn h_event_finish(reason: i64, has_detail: bool,
+                  detail: string) -> MlTurnEvent {
+    return MlTurnEvent { kind: 3, text: ml_lit(""),
+        content: ml_empty_content(), finish_reason: reason,
+        has_detail: has_detail, detail: ml_lit(detail) };
+}
+
+fn h_part_a() {
+    h_line("a.duration.0", ml_format_duration(f64_to_bits(0.0)));
+    h_line("a.duration.1", ml_format_duration(f64_to_bits(0.0004)));
+    h_line("a.duration.2", ml_format_duration(f64_to_bits(0.5)));
+    h_line("a.duration.3", ml_format_duration(f64_to_bits(0.9999)));
+    h_line("a.duration.4", ml_format_duration(f64_to_bits(1.0)));
+    h_line("a.duration.5", ml_format_duration(f64_to_bits(1.25)));
+    h_line("a.duration.6", ml_format_duration(f64_to_bits(59.95)));
+    h_line("a.duration.7", ml_format_duration(f64_to_bits(60.0)));
+    h_line("a.duration.8", ml_format_duration(f64_to_bits(61.0)));
+    h_line("a.duration.9", ml_format_duration(f64_to_bits(125.9)));
+    h_line("a.duration.10",
+        ml_format_duration(f64_to_bits(3600.0)));
+    h_line("a.blocker.permission", ml_blocker_status(1));
+    h_line("a.blocker.form", ml_blocker_status(2));
+    h_line("a.blocker.prompt", ml_blocker_status(0));
+    let ask: MlAskReply = ml_default_ask();
+    h_line("a.default_ask", ml_cat3(h_decision(ask.decision),
+        ml_lit(":"), h_opt(ask.has_message, ask.message)));
+    // structured slot carried in state: mismatch keeps slot,
+    // match consumes (take_structured_error semantics are
+    // exercised through ml_settle in d/k; here the slot face)
+    let s: MlState = h_fresh(h_options());
+    s.has_structured = true;
+    s.structured = MlError { type_: ml_lit("provider.auth"),
+        message: ml_lit("boom"), has_status: true, status: 401 };
+    // take with mismatch: slot cleared, no error returned
+    let taken: Str = ml_lit("<none>");
+    if s.has_structured && ml_eq(s.structured.message, ml_lit("other")) {
+        taken = s.structured.type_;
+    };
+    s.has_structured = false;
+    h_line("a.structured.mismatch", taken);
+    s.has_structured = true;
+    s.structured = MlError { type_: ml_lit("provider.auth"),
+        message: ml_lit("boom"), has_status: true, status: 401 };
+    let taken2: Str = ml_lit("<none>");
+    if s.has_structured && ml_eq(s.structured.message, ml_lit("boom")) {
+        taken2 = ml_cat3(s.structured.type_, ml_lit(":"),
+            s.structured.message);
+    };
+    s.has_structured = false;
+    h_line("a.structured.match", taken2);
+    let taken3: Str = ml_lit("<none>");
+    if s.has_structured && ml_eq(s.structured.message, ml_lit("boom")) {
+        taken3 = s.structured.type_;
+    };
+    h_line("a.structured.consumed", taken3);
+}
+
+fn h_part_b() {
+    let options: MlOptions = h_options();
+    options.has_agent = true;
+    options.agent = ml_lit("plan");
+    options.has_model = true;
+    options.model = ml_lit("openai/gpt-x");
+    let s: MlState = h_fresh(options);
+    h_dump("b.create", &s);
+    let files: Vec<MlChip> = Vec::new();
+    files.push(h_chip_make("@a.ml", "file:///a.ml"));
+    let prompt: MlPrompt = ml_prompt_make(ml_lit("hello @a.ml"),
+        false, false, false, files, true, 0, false, false,
+        ml_lit(""), false, 0);
+    let request: MlRequest = ml_request_of_prompt(&s, &prompt);
+    h_line("b.request", ml_cat3(request.session_id, ml_lit("|"),
+        ml_cat3(request.prompt, ml_lit("|shell="),
+        ml_cat3(h_bool(request.shell), ml_lit("|"),
+        ml_cat3(request.agent, ml_lit("|"),
+        ml_cat3(request.provider, ml_lit("/"),
+        ml_cat3(request.model_id, ml_lit("|"),
+        ml_cat3(h_delivery(request.delivery), ml_lit("|files=["),
+        ml_cat3(h_chips(&request.files), ml_lit("]"),
+            ml_lit(""))))))))));
+    let s2: MlState = ml_state_of_mini(&s.mini);
+    h_line("b.of_mini.next_id", ml_i64_s(s2.next_id));
+    let footer: Str = ml_lit("blocker");
+    if ml_footer_view(&s2) == 0 { footer = ml_lit("prompt"); };
+    h_line("b.of_mini.footer", footer);
+    // summary scenarios
+    let o1: MlOptions = h_options();
+    o1.turn_summary_show = true;
+    o1.has_agent = true;
+    o1.agent = ml_lit("build");
+    o1.has_model = true;
+    o1.model = ml_lit("openai/gpt-x");
+    let st1: MlState = h_fresh(o1);
+    ml_begin_prompt(&st1,
+        ml_prompt_make(ml_lit("hi"), false, false, false,
+            Vec::new(), false, 1, false, false, ml_lit(""),
+            false, 0),
+        f64_to_bits(100.0));
+    let sum_st1: Vec<MlEntry> = ml_turn_summary_entry(&st1, f64_to_bits(102.5));
+    h_lines("b.summary", h_entries(&sum_st1));
+    let o2: MlOptions = h_options();
+    o2.turn_summary_show = true;
+    o2.mono = true;
+    o2.has_agent = true;
+    o2.agent = ml_lit("opencode");
+    let st2: MlState = h_fresh(o2);
+    ml_begin_prompt(&st2,
+        ml_prompt_make(ml_lit("hi"), false, false, false,
+            Vec::new(), false, 1, false, false, ml_lit(""),
+            false, 0),
+        f64_to_bits(100.0));
+    let sum_st2: Vec<MlEntry> = ml_turn_summary_entry(&st2, f64_to_bits(100.0));
+    h_lines("b.summary.mono", h_entries(&sum_st2));
+    let o3: MlOptions = h_options();
+    o3.turn_summary_show = true;
+    let st3: MlState = h_fresh(o3);
+    ml_begin_prompt(&st3,
+        ml_prompt_make(ml_lit("hi"), false, false, false,
+            Vec::new(), false, 1, false, false, ml_lit(""),
+            false, 0),
+        f64_to_bits(100.0));
+    st3.queue.has_active = true;
+    st3.queue.active = ml_prompt_make(ml_lit("ls"), true, false,
+        false, Vec::new(), false, 1, false, false, ml_lit(""),
+        false, 0);
+    let sum_st3: Vec<MlEntry> = ml_turn_summary_entry(&st3, f64_to_bits(200.0));
+    h_lines("b.summary.shell", h_entries(&sum_st3));
+    let st4: MlState = h_fresh(h_options());
+    ml_begin_prompt(&st4,
+        ml_prompt_make(ml_lit("hi"), false, false, false,
+            Vec::new(), false, 1, false, false, ml_lit(""),
+            false, 0),
+        f64_to_bits(100.0));
+    let sum_st4: Vec<MlEntry> = ml_turn_summary_entry(&st4, f64_to_bits(200.0));
+    h_lines("b.summary.hidden", h_entries(&sum_st4));
+}
+
+fn h_content_make(kind: i64, text: string, name: string,
+                  tool_state: i64) -> MlContent {
+    return MlContent { kind: kind, text: ml_lit(text),
+        name: ml_lit(name), tool_state: tool_state,
+        tool_content: Vec::new(), error_message: ml_lit("") };
+}
+fn h_tool_completed() -> MlContent {
+    let tool_completed: MlContent = h_content_make(2, "", "edit", 2);
+    tool_completed.tool_content.push(MlToolContent { kind: 0,
+        text: ml_lit("done"), uri: ml_lit(""), has_name: false,
+        name: ml_lit("") });
+    tool_completed.tool_content.push(MlToolContent { kind: 1,
+        text: ml_lit(""), uri: ml_lit("file:///x"),
+        has_name: false, name: ml_lit("") });
+    tool_completed.tool_content.push(MlToolContent { kind: 1,
+        text: ml_lit(""), uri: ml_lit("file:///y"),
+        has_name: true, name: ml_lit("y.txt") });
+    return tool_completed;
+}
+fn h_content_list() -> Vec<MlContent> {
+    let tool_completed: MlContent = h_tool_completed();
+    let tool_error: MlContent = h_content_make(2, "", "bash", 3);
+    tool_error.error_message = ml_lit("failed hard");
+    let content: Vec<MlContent> = Vec::new();
+    content.push(h_content_make(0, "hello", "", 0));
+    content.push(h_content_make(0, "", "", 0));
+    content.push(h_content_make(1, "pondering", "", 0));
+    content.push(h_content_make(1, "Thinking: already", "", 0));
+    content.push(h_content_make(1, "  ", "", 0));
+    content.push(tool_completed);
+    content.push(tool_error);
+    content.push(h_content_make(2, "", "read", 0));
+    content.push(h_content_make(3, "sum", "openai", 0));
+    return content;
+}
+fn h_part_c() {
+    let content: Vec<MlContent> = h_content_list();
+    let o_def: MlOptions = h_options();
+    let e_def: Vec<MlEntry> =
+        ml_entries_of_content(&o_def, &content);
+    h_lines("c.entries.default", h_entries(&e_def));
+    let o_tools: MlOptions = h_options();
+    o_tools.tools_show = true;
+    let e_tools: Vec<MlEntry> =
+        ml_entries_of_content(&o_tools, &content);
+    h_lines("c.entries.tools", h_entries(&e_tools));
+    let o_nothink: MlOptions = h_options();
+    o_nothink.thinking_show = false;
+    let e_nothink: Vec<MlEntry> =
+        ml_entries_of_content(&o_nothink, &content);
+    h_lines("c.entries.nothink", h_entries(&e_nothink));
+    h_part_c2();
+}
+fn h_part_c2() {
+    let c_stream: MlContent = h_content_make(2, "", "read", 0);
+    h_line("c.tool_text.streaming", ml_tool_entry_text(
+        ml_lit("read"), &c_stream));
+    let c_run: MlContent = h_content_make(2, "", "read", 1);
+    h_line("c.tool_text.running", ml_tool_entry_text(
+        ml_lit("read"), &c_run));
+    let s: MlState = h_fresh(h_options());
+    let e_none: Vec<MlEntry> = ml_live_entries(&s);
+    h_lines("c.live_entries.none", h_entries(&e_none));
+    let live: MlLiveMsg = ml_live_message(&s);
+    let text: Str = ml_lit("<none>");
+    if live.has { text = h_msg(&live.msg); };
+    h_line("c.live_message.none", text);
+}
+
+fn h_part_d() {
+    let options: MlOptions = h_options();
+    options.has_model = true;
+    options.model = ml_lit("openai/gpt-x");
+    let s: MlState = h_fresh(options);
+    let act: MlAction = h_submit(&s, "first prompt");
+    h_line("d.submit.action", h_action(&act));
+    h_dump("d.submit", &s);
+    ml_on_turn_event(&s, h_event_text("partial "));
+    ml_on_turn_event(&s, h_event_text("answer"));
+    ml_on_turn_event(&s, h_event_finish(0, false, ""));
+    let e_live: Vec<MlEntry> = ml_live_entries(&s);
+    h_lines("d.live_entries", h_entries(&e_live));
+    act = h_submit(&s, "second");
+    h_line("d.admit.action", h_action(&act));
+    act = ml_submit_text(&s, h_now(), true, 0, false, false,
+        Vec::new(), ml_lit("third"));
+    h_line("d.admit_queue.action", h_action(&act));
+    act = ml_submit_text(&s, h_now(), false, 1, true, false,
+        Vec::new(), ml_lit("ls -la"));
+    h_line("d.enqueue_shell.action", h_action(&act));
+    act = h_submit(&s, "/compact");
+    h_line("d.enqueue_compact.action", h_action(&act));
+    h_dump("d.running", &s);
+    h_lines("d.footer", ml_footer_lines(40, 10, &s));
+    h_cursor("d.footer_cursor", &s);
+    let pending_id: Str = s.pending[0].message_id;
+    ml_queue_pending(&s, pending_id);
+    h_dump("d.queue_pending", &s);
+    ml_steer_pending(&s, pending_id);
+    ml_cancel_pending(&s, ml_lit("msg_missing"));
+    h_dump("d.steer_pending", &s);
+    let f: MlFinish = ml_finish_turn(&s, h_now());
+    let next: Str = ml_lit("<none>");
+    if f.has_next { next = h_prompt(&f.next); };
+    h_line("d.finish.next", next);
+    h_line("d.finish.error", h_opt(f.has_error, f.error));
+    h_dump("d.finish", &s);
+    f = ml_fail_turn(&s, h_now(), ml_lit("provider exploded"));
+    next = ml_lit("<none>");
+    if f.has_next { next = h_prompt(&f.next); };
+    h_line("d.fail.next", next);
+    h_line("d.fail.error", h_opt(f.has_error, f.error));
+    h_dump("d.fail", &s);
+    let p: MlPromote = ml_interrupt_turn(&s, h_now());
+    next = ml_lit("<none>");
+    if p.has_next { next = h_prompt(&p.next); };
+    h_line("d.interrupt.next", next);
+    h_dump("d.interrupt", &s);
+    f = ml_finish_turn(&s, h_now());
+    next = ml_lit("<none>");
+    if f.has_next { next = h_prompt(&f.next); };
+    h_line("d.finish2.next", next);
+    h_line("d.finish2.error", h_opt(f.has_error, f.error));
+    h_dump("d.finish2", &s);
+    f = ml_finish_turn(&s, h_now());
+    next = ml_lit("<none>");
+    if f.has_next { next = h_prompt(&f.next); };
+    h_line("d.finish3.next", next);
+    h_line("d.finish3.error", h_opt(f.has_error, f.error));
+    h_dump("d.finish3", &s);
+    f = ml_finish_turn(&s, h_now());
+    let next_text: Str = ml_lit("<none>");
+    if f.has_next { next_text = f.next.text; };
+    h_line("d.idle_finish", ml_cat3(next_text, ml_lit(":"),
+        h_opt(f.has_error, f.error)));
+    f = ml_fail_turn(&s, h_now(), ml_lit("idle fail"));
+    next_text = ml_lit("<none>");
+    if f.has_next { next_text = f.next.text; };
+    h_line("d.idle_fail", ml_cat3(next_text, ml_lit(":"),
+        h_opt(f.has_error, f.error)));
+    h_dump("d.idle_fail_state", &s);
+    p = ml_interrupt_turn(&s, h_now());
+    next_text = ml_lit("<none>");
+    if p.has_next { next_text = p.next.text; };
+    h_line("d.idle_interrupt", next_text);
+}
+
+fn h_submit_case(label: string, shell: bool, has_files: bool,
+                 files: Vec<MlChip>, text: string) {
+    let s: MlState = h_fresh(h_options());
+    let act: MlAction = ml_submit_text(&s, h_now(), false, 1,
+        shell, has_files, files, ml_lit(text));
+    h_line_s(ml_cat(ml_lit(format("{}", label)),
+        ml_lit(".action")), h_action(&act));
+    h_dump(label, &s);
+}
+fn h_part_e() {
+    h_submit_case("e.empty", false, false, Vec::new(), "");
+    h_submit_case("e.spaces", false, false, Vec::new(), "   ");
+    h_submit_case("e.settings", false, false, Vec::new(), "/settings");
+    h_submit_case("e.editor", false, false, Vec::new(), " /editor ");
+    h_submit_case("e.exit", false, false, Vec::new(), "/exit");
+    h_submit_case("e.new", false, false, Vec::new(), "/new");
+    h_submit_case("e.compact", false, false, Vec::new(), "/compact");
+    h_submit_case("e.goal", false, false, Vec::new(), "/goal ship it");
+    h_submit_case("e.shell", true, false, Vec::new(), "echo hi");
+    let files: Vec<MlChip> = Vec::new();
+    files.push(h_chip_make("@a.ml", "file:///a.ml"));
+    h_submit_case("e.files", false, true, files, "see @a.ml");
+    let s: MlState = h_fresh(h_options());
+    s.mini.attachments.push(h_chip_make("@a.ml", "file:///a.ml"));
+    s.mini.attachments.push(h_chip_make("@gone", "file:///gone"));
+    let act: MlAction = h_submit(&s, "see @a.ml please");
+    h_line("e.attach.action", h_action(&act));
+    h_dump("e.attach", &s);
+    let s2: MlState = h_fresh(h_options());
+    act = h_submit(&s2, "work");
+    h_line("e.close_submit.action", h_action(&act));
+    let abort: bool = ml_close_state(&s2);
+    h_line("e.close.abort", h_bool(abort));
+    h_dump("e.close", &s2);
+    act = h_submit(&s2, "again");
+    h_line("e.closed_submit.action", h_action(&act));
+    h_dump("e.closed_submit", &s2);
+    let s3: MlState = h_fresh(h_options());
+    act = ml_submit_text(&s3, h_now(), false, 1, true, false,
+        Vec::new(), ml_lit("sleep 9"));
+    let abort2: bool = ml_close_state(&s3);
+    h_line("e.close_shell.abort", h_bool(abort2));
+}
+
+fn h_part_f() {
+    let s: MlState = h_fresh(h_options());
+    h_lines("f.lines.none", ml_permission_lines(40, &s));
+    ml_request_permission(&s, h_perm_default());
+    h_dump("f.request", &s);
+    h_lines("f.lines", ml_permission_lines(40, &s));
+    h_lines("f.footer", ml_footer_lines(40, 10, &s));
+    h_cursor("f.footer_cursor", &s);
+    h_step("f.right", &s, ml_key(21));
+    h_lines("f.right.lines", ml_permission_lines(40, &s));
+    h_step("f.enter_always", &s, ml_key(2));
+    h_lines("f.always.lines", ml_permission_lines(40, &s));
+    h_step("f.right_cancel", &s, ml_key(21));
+    h_step("f.enter_cancel", &s, ml_key(2));
+    h_step("f.escape", &s, ml_key(17));
+    h_lines("f.reject.lines", ml_permission_lines(40, &s));
+    h_step("f.type_no", &s, ml_key_text(0, ml_lit("no")));
+    h_step("f.backspace", &s, ml_key(4));
+    h_step("f.enter_reject", &s, ml_key(2));
+    let s2: MlState = h_fresh(h_options());
+    ml_request_permission(&s2,
+        h_perm_req(false, Vec::new(), false, ml_lit("")));
+    h_lines("f.once.lines", ml_permission_lines(32, &s2));
+    h_step("f.once_enter", &s2, ml_key(2));
+    let save: Vec<Str> = Vec::new();
+    save.push(ml_lit("*"));
+    let s3: MlState = h_fresh(h_options());
+    ml_request_permission(&s3,
+        h_perm_req(true, save, true, ml_lit("needs it")));
+    h_step("f.star_right", &s3, ml_key(21));
+    h_step("f.star_enter", &s3, ml_key(2));
+    h_lines("f.star.lines", ml_permission_lines(48, &s3));
+    h_step("f.star_confirm", &s3, ml_key(2));
+    let s4: MlState = h_fresh(h_options());
+    ml_request_permission(&s4, h_perm_default());
+    h_step("f.left_wrap", &s4, ml_key(20));
+    h_step("f.ctrl_c", &s4, ml_key(7));
+}
+
+fn h_field(key: string, field_type: i64) -> MlFormField {
+    let f: MlFormField = ml_empty_form_field();
+    f.key = ml_lit(key);
+    f.field_type = field_type;
+    return f;
+}
+fn h_form_option(value: string, label: string) -> MlFormOption {
+    return MlFormOption { value: ml_lit(value),
+        label: ml_lit(label), has_description: false,
+        description: ml_lit("") };
+}
+fn h_form1() -> MlForm {
+    let color: MlFormField = h_field("color", 0);
+    color.has_title = true;
+    color.title = ml_lit("Color");
+    color.required = true;
+    color.has_options = true;
+    color.options.push(h_form_option("red", "Red"));
+    color.options.push(h_form_option("blue", "Blue"));
+    color.custom = true;
+    let count: MlFormField = h_field("count", 2);
+    count.has_title = true;
+    count.title = ml_lit("Count");
+    let ok: MlFormField = h_field("ok", 3);
+    ok.has_title = true;
+    ok.title = ml_lit("Ok?");
+    ok.has_default = true;
+    ok.default = ml_form_value_bool(true);
+    let fields: Vec<MlFormField> = Vec::new();
+    fields.push(color);
+    fields.push(count);
+    fields.push(ok);
+    return MlForm { id: ml_lit("form_1"),
+        session_id: ml_lit("ses_1"), fields: fields };
+}
+fn h_part_g() {
+    let s: MlState = h_fresh(h_options());
+    h_lines("g.lines.none", ml_form_lines(40, &s));
+    let req: MlReqForm = ml_request_form(&s, h_form1());
+    h_line("g.request.message",
+        h_opt(req.has_message, req.message));
+    h_dump("g.request", &s);
+    h_lines("g.lines", ml_form_lines(40, &s));
+    h_lines("g.footer", ml_footer_lines(40, 10, &s));
+    h_step("g.down", &s, ml_key(19));
+    h_step("g.enter_blue", &s, ml_key(2));
+    h_lines("g.count.lines", ml_form_lines(40, &s));
+    h_dump("g.count", &s);
+    h_step("g.type_42", &s, ml_key_text(0, ml_lit("42")));
+    h_step("g.enter_count", &s, ml_key(2));
+    h_lines("g.ok.lines", ml_form_lines(40, &s));
+    h_step("g.enter_ok", &s, ml_key(2));
+    h_dump("g.after_ok", &s);
+    h_step("g.enter_confirm", &s, ml_key(2));
+    let s2: MlState = h_fresh(h_options());
+    let req2: MlReqForm = ml_request_form(&s2, h_form1());
+    h_step("g.escape", &s2, ml_key(17));
+    h_part_g_unsupported();
+}
+fn h_part_g_unsupported() {
+    let u: MlState = h_fresh(h_options());
+    let ru: MlReqForm = ml_request_form(&u, MlForm {
+        id: ml_lit("f0"), session_id: ml_lit("ses_1"),
+        fields: Vec::new() });
+    h_line("g.unsupported.empty.message",
+        h_opt(ru.has_message, ru.message));
+    h_dump("g.unsupported.empty", &u);
+    let unknown: MlFormField = h_field("x", 6);
+    unknown.unknown_name = ml_lit("widget");
+    let fields1: Vec<MlFormField> = Vec::new();
+    fields1.push(unknown);
+    let u_unknown: MlState = h_fresh(h_options());
+    let ru2: MlReqForm = ml_request_form(&u_unknown,
+        MlForm { id: ml_lit("f1"), session_id: ml_lit("ses_1"),
+            fields: fields1 });
+    h_line("g.unsupported.unknown.message",
+        h_opt(ru2.has_message, ru2.message));
+    h_dump("g.unsupported.unknown", &u_unknown);
+    h_part_g_unsupported2();
+}
+fn h_part_g_unsupported2() {
+    let cond: MlFormField = h_field("x", 0);
+    cond.conditional = true;
+    let fields2: Vec<MlFormField> = Vec::new();
+    fields2.push(cond);
+    let u_conditional: MlState = h_fresh(h_options());
+    let ru3: MlReqForm = ml_request_form(&u_conditional,
+        MlForm { id: ml_lit("f2"), session_id: ml_lit("ses_1"),
+            fields: fields2 });
+    h_line("g.unsupported.conditional.message",
+        h_opt(ru3.has_message, ru3.message));
+    h_dump("g.unsupported.conditional", &u_conditional);
+    let pat: MlFormField = h_field("x", 0);
+    pat.has_pattern = true;
+    pat.pattern = ml_lit("^a");
+    let fields3: Vec<MlFormField> = Vec::new();
+    fields3.push(pat);
+    let u_pattern: MlState = h_fresh(h_options());
+    let ru4: MlReqForm = ml_request_form(&u_pattern,
+        MlForm { id: ml_lit("f3"), session_id: ml_lit("ses_1"),
+            fields: fields3 });
+    h_line("g.unsupported.pattern.message",
+        h_opt(ru4.has_message, ru4.message));
+    h_dump("g.unsupported.pattern", &u_pattern);
+    h_part_g_single();
+}
+fn h_part_g_single() {
+    let proceed: MlFormField = h_field("proceed", 3);
+    proceed.has_title = true;
+    proceed.title = ml_lit("Proceed?");
+    let sfields: Vec<MlFormField> = Vec::new();
+    sfields.push(proceed);
+    let ss: MlState = h_fresh(h_options());
+    let rs: MlReqForm = ml_request_form(&ss,
+        MlForm { id: ml_lit("form_single"),
+            session_id: ml_lit("ses_1"), fields: sfields });
+    h_step("g.single_down", &ss, ml_key(19));
+    h_step("g.single_enter", &ss, ml_key(2));
+    // multiselect + textual
+    let tags: MlFormField = h_field("tags", 4);
+    tags.has_title = true;
+    tags.title = ml_lit("Tags");
+    tags.has_options = true;
+    tags.options.push(h_form_option("a", "A"));
+    tags.options.push(h_form_option("b", "B"));
+    let name: MlFormField = h_field("name", 0);
+    name.has_title = true;
+    name.title = ml_lit("Name");
+    name.required = true;
+    let mfields: Vec<MlFormField> = Vec::new();
+    mfields.push(tags);
+    mfields.push(name);
+    let sm: MlState = h_fresh(h_options());
+    let rm: MlReqForm = ml_request_form(&sm,
+        MlForm { id: ml_lit("form_multi"),
+            session_id: ml_lit("ses_1"), fields: mfields });
+    h_lines("g.multi.lines", ml_form_lines(40, &sm));
+    h_step("g.multi_enter_a", &sm, ml_key(2));
+    h_dump("g.multi_after_a", &sm);
+    h_step("g.multi_down", &sm, ml_key(19));
+    h_step("g.multi_enter_b", &sm, ml_key(2));
+    h_dump("g.multi_after_b", &sm);
+}
+
+fn h_fp_field(key: string, title: string, type_: string)
+    -> FpField {
+    return FpField { key: ml_lit(key), has_title: true,
+        title: ml_lit(title), has_description: false,
+        description: ml_lit(""), type_: ml_lit(type_),
+        required: false, custom: false, has_default: false,
+        default: ml_lit(""), options: Vec::new() };
+}
+fn h_fp_option(value: string, label: string,
+               has_description: bool, description: string)
+    -> FpOption {
+    return FpOption { value: ml_lit(value), label: ml_lit(label),
+        has_description: has_description,
+        description: ml_lit(description) };
+}
+fn h_view() -> FpView {
+    let color: FpField = h_fp_field("color", "Color", "string");
+    color.required = true;
+    color.custom = true;
+    color.options.push(h_fp_option("red", "Red", true, "warm"));
+    color.options.push(h_fp_option("blue", "Blue", false, ""));
+    let count: FpField = h_fp_field("count", "Count", "integer");
+    count.has_default = true;
+    count.default = ml_lit("3");
+    let tags: FpField = h_fp_field("tags", "Tags", "multiselect");
+    tags.options.push(h_fp_option("a", "A", false, ""));
+    tags.options.push(h_fp_option("b", "B", false, ""));
+    let fields: Vec<FpField> = Vec::new();
+    fields.push(color);
+    fields.push(count);
+    fields.push(tags);
+    return fp_create_view(ml_lit("Pick things"), fields);
+}
+fn h_view_lines(label: string, s: &MlState) {
+    let out: Vec<Str> = Vec::new();
+    if s.has_form_view {
+        out = ml_form_view_lines(40, &s.blockers.form_view);
+    };
+    h_lines(label, out);
+}
+fn h_part_h() {
+    let view: FpView = h_view();
+    h_lines("h.view_lines", ml_form_view_lines(40, &view));
+    let s: MlState = h_fresh(h_options());
+    ml_set_form_view(&s, view);
+    h_dump("h.state", &s);
+    h_lines("h.footer", ml_footer_lines(40, 12, &s));
+    h_cursor12("h.cursor", &s);
+    h_step("h.down", &s, ml_key(19));
+    h_step("h.enter_blue", &s, ml_key(2));
+    h_view_lines("h.count_lines", &s);
+    h_cursor12("h.count_cursor", &s);
+    h_step("h.backspace", &s, ml_key(4));
+    h_step("h.type_7", &s, ml_key_text(0, ml_lit("7")));
+    h_step("h.tab", &s, ml_key(26));
+    h_view_lines("h.tags_lines", &s);
+    h_step("h.space_a", &s, ml_key_text(0, ml_lit(" ")));
+    h_step("h.down_b", &s, ml_key(19));
+    h_step("h.space_b", &s, ml_key_text(0, ml_lit(" ")));
+    h_step("h.enter_tags", &s, ml_key(2));
+    h_view_lines("h.review_lines", &s);
+    h_step("h.enter_submit", &s, ml_key(2));
+    let s2: MlState = h_fresh(h_options());
+    ml_set_form_view(&s2, h_view());
+    h_step("h.escape", &s2, ml_key(17));
+    let s3: MlState = h_fresh(h_options());
+    ml_set_form_view(&s3, h_view());
+    ml_request_permission(&s3, MlPermReq {
+        id: ml_lit("perm_9"), session_id: ml_lit("ses_1"),
+        action: ml_lit("bash"), resources: Vec::new(),
+        has_save: false, save: Vec::new(), has_message: false,
+        message: ml_lit(""), required: false });
+    let footer: Str = ml_lit("prompt");
+    if ml_footer_view(&s3) == 1 { footer = ml_lit("permission"); };
+    if ml_footer_view(&s3) == 2 { footer = ml_lit("form"); };
+    h_line("h.perm_wins.footer", footer);
+    h_lines("h.perm_wins.footer_lines",
+        ml_footer_lines(40, 12, &s3));
+}
+
+fn h_part_i() {
+    let s: MlState = h_fresh(h_options());
+    h_step("i.type_h", &s, ml_key_text(0, ml_lit("h")));
+    h_step("i.type_i", &s, ml_key_text(0, ml_lit("i")));
+    h_step("i.left", &s, ml_key(20));
+    h_step("i.type_X", &s, ml_key_text(0, ml_lit("X")));
+    h_step("i.backspace", &s, ml_key(4));
+    h_step("i.ctrl_a", &s, ml_key(6));
+    h_step("i.ctrl_e", &s, ml_key(9));
+    h_step("i.ctrl_w", &s, ml_key(15));
+    h_step("i.paste", &s, ml_key_text(1, ml_lit("hello world")));
+    h_step("i.ctrl_x", &s, ml_key(16));
+    h_step("i.enter_leader", &s, ml_key(2));
+    h_dump("i.after_leader_enter", &s);
+    let s2: MlState = h_fresh(h_options());
+    let act: MlAction = h_submit(&s2, "run me");
+    act = h_submit(&s2, "queued one");
+    h_step("i.empty_enter_steer", &s2, ml_key(2));
+    h_dump("i.steered", &s2);
+    let s3: MlState = h_fresh(ml_default_options());
+    act = h_submit(&s3, "run me");
+    ml_on_turn_event(&s3, h_event_text("partial"));
+    h_step("i.ctrl_c_sync", &s3, ml_key(7));
+    let s4: MlState = h_fresh(h_options());
+    act = h_submit(&s4, "run me");
+    let stepped_action: MlAction = ml_step_key(&s4, h_now(),
+        true, ml_key(17));
+    h_line("i.escape_async.action", h_action(&stepped_action));
+    h_dump("i.escape_async", &s4);
+    let s5: MlState = h_fresh(h_options());
+    h_step("i.tab", &s5, ml_key(26));
+    h_step("i.shift_tab", &s5, ml_key(27));
+    h_step("i.ctrl_l", &s5, ml_key(11));
+    h_step("i.ctrl_p", &s5, ml_key(12));
+    h_step("i.ctrl_t", &s5, ml_key(13));
+    h_step("i.ctrl_c_idle", &s5, ml_key(7));
+    h_step("i.ctrl_c_exit", &s5, ml_key(7));
+    h_dump("i.after_exit", &s5);
+    let s6: MlState = h_fresh(h_options());
+    h_step("i.eof", &s6, ml_key(28));
+    let s7: MlState = h_fresh(h_options());
+    h_step("i.type_settings", &s7,
+        ml_key_text(1, ml_lit("/settings")));
+    h_step("i.enter_settings", &s7, ml_key(2));
+}
+
+fn h_part_j() {
+    let s: MlState = h_fresh(ml_default_options());
+    let act: MlAction = h_submit(&s, "hello there");
+    ml_on_turn_event(&s, h_event_text("streaming\nanswer"));
+    h_lines("j.scrollback", ml_scrollback_lines_state(24, &s));
+    h_lines("j.render_lines", ml_render_lines(24, 8, &s));
+    h_line("j.render", ml_render(24, 8, &s));
+    h_lines("j.render_tiny", ml_render_lines(1, 1, &s));
+    ml_tick(&s);
+    h_line("j.tick.frame", ml_i64_s(s.frame));
+    ml_tick(&s);
+    h_line("j.tick2.frame", ml_i64_s(s.frame));
+    let f: MlFinish = ml_finish_turn(&s, h_now());
+    ml_tick(&s);
+    h_line("j.tick_idle.frame", ml_i64_s(s.frame));
+    h_dump("j.final", &s);
+}
+
+fn h_step_emit(event: MlTurnEvent) -> MlTransportStep {
+    let step: MlTransportStep = ml_empty_transport_step();
+    step.kind = 0;
+    step.event = event;
+    return step;
+}
+fn h_step_ask(keys: Vec<MlKey>) -> MlTransportStep {
+    let step: MlTransportStep = ml_empty_transport_step();
+    step.kind = 1;
+    step.perm_req = h_perm_default();
+    step.ask_keys = keys;
+    return step;
+}
+fn h_script(steps: Vec<MlTransportStep>, ok: bool,
+            error: string) -> MlTransportScript {
+    return MlTransportScript { steps: steps, ok: ok,
+        error: ml_lit(error), has_raise: false,
+        raise_text: ml_lit("") };
+}
+fn h_run_case(label: string, scripts: Vec<MlTransportScript>,
+              text: string) {
+    let options: MlOptions = h_options();
+    options.has_model = true;
+    options.model = ml_lit("openai/gpt-x");
+    let lab: Str = ml_lit(label);
+    let state: MlState = h_fresh(options);
+    let result: MlRunResult = ml_run_loop(&state,
+        h_now(), scripts, ml_lit(text));
+    h_line_s(ml_cat(lab, ml_lit(".action")),
+        h_action(&result.action));
+    h_line_s(ml_cat(lab, ml_lit(".frames")),
+        ml_i64_s(result.frame_count));
+    h_line_s(ml_cat(lab, ml_lit(".settles")),
+        ml_i64_s(result.settle_count));
+    h_line_s(ml_cat(lab, ml_lit(".scripts_left")),
+        ml_i64_s(result.scripts_left));
+    let requests: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.requests) {
+        let r: MlRequest = result.requests[i];
+        requests.push(ml_cat3(r.session_id, ml_lit("|"),
+            ml_cat3(r.prompt, ml_lit("|shell="),
+            ml_cat3(h_bool(r.shell), ml_lit("|"),
+            ml_cat3(r.agent, ml_lit("|"),
+            ml_cat3(r.provider, ml_lit("/"),
+            ml_cat3(r.model_id, ml_lit("|"),
+                h_delivery(r.delivery))))))));
+        i = i + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".requests")), requests);
+    let decisions: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(result.ask_decisions) {
+        let message: Str = result.ask_messages[j];
+        if message.len == 0 { message = ml_lit("<none>"); };
+        decisions.push(ml_cat3(
+            h_decision(result.ask_decisions[j]), ml_lit(":"),
+            message));
+        j = j + 1;
+    }
+    h_lines_s(ml_cat(lab, ml_lit(".ask_decisions")),
+        decisions);
+    h_dump_s(lab, &state);
+}
+fn h_push_emit(steps: &Vec<MlTransportStep>,
+               event: MlTurnEvent) -> bool {
+    steps.push(h_step_emit(event));
+    return true;
+}
+fn h_push_ask(steps: &Vec<MlTransportStep>,
+              keys: Vec<MlKey>) -> bool {
+    steps.push(h_step_ask(keys));
+    return true;
+}
+fn h_one_script(steps: Vec<MlTransportStep>, ok: bool,
+                error: string) -> Vec<MlTransportScript> {
+    let scripts: Vec<MlTransportScript> = Vec::new();
+    scripts.push(h_script(steps, ok, error));
+    return scripts;
+}
+fn h_part_k() {
+    let steps1: Vec<MlTransportStep> = Vec::new();
+    h_push_emit(&steps1, h_event_text("hello "));
+    h_push_emit(&steps1, h_event_text("world"));
+    h_push_emit(&steps1, h_event_finish(0, false, ""));
+    let scripts1: Vec<MlTransportScript> = h_one_script(steps1, true, "");
+    h_run_case("k.simple", scripts1, "say hi");
+    h_part_k2();
+}
+fn h_part_k2() {
+    let keys1: Vec<MlKey> = Vec::new();
+    keys1.push(ml_key(2));
+    let steps2: Vec<MlTransportStep> = Vec::new();
+    h_push_emit(&steps2, h_event_text("working"));
+    h_push_ask(&steps2, keys1);
+    h_push_emit(&steps2, h_event_finish(0, false, ""));
+    let scripts2: Vec<MlTransportScript> = h_one_script(steps2, true, "");
+    h_run_case("k.ask_once", scripts2, "do edit");
+    h_part_k3();
+}
+fn h_part_k3() {
+    let keys2: Vec<MlKey> = Vec::new();
+    keys2.push(ml_key(21));
+    let steps3: Vec<MlTransportStep> = Vec::new();
+    h_push_ask(&steps3, keys2);
+    h_push_emit(&steps3, h_event_finish(0, false, ""));
+    let scripts3: Vec<MlTransportScript> = h_one_script(steps3, true, "");
+    h_run_case("k.ask_default", scripts3, "do edit");
+    h_part_k4();
+}
+fn h_part_k4() {
+    let steps4: Vec<MlTransportStep> = Vec::new();
+    h_push_emit(&steps4, h_event_text("partial"));
+    let scripts4: Vec<MlTransportScript> = h_one_script(steps4, false, "Free usage limit reached");
+    h_run_case("k.error", scripts4, "say hi");
+    h_part_k5();
+}
+fn h_part_k5() {
+    let steps5: Vec<MlTransportStep> = Vec::new();
+    h_push_emit(&steps5, h_event_text("partial"));
+    let scripts5: Vec<MlTransportScript> = h_one_script(steps5, true, "");
+    h_run_case("k.no_finish", scripts5, "say hi");
+    h_part_k6();
+}
+fn h_part_k6() {
+    let steps6: Vec<MlTransportStep> = Vec::new();
+    h_push_emit(&steps6, h_event_finish(4, true,
+        "model blew up"));
+    let scripts6: Vec<MlTransportScript> = h_one_script(steps6, true, "");
+    h_run_case("k.finish_error", scripts6, "say hi");
+    h_part_k7();
+}
+fn h_part_k7() {
+    h_run_case("k.settings", Vec::new(), "/settings");
+    h_run_case("k.empty", Vec::new(), "");
+}
+
+fn h_part_l() {
+    let engine_state: MlState = h_fresh(h_options());
+    let engine: MlEngine = ml_create_engine(&engine_state);
+    h_line("l.create.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine)));
+    h_dump("l.create", &engine.state);
+    let drained_events: Vec<MlAction> =
+        ml_engine_drain_events(&engine);
+    let events: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(drained_events) {
+        events.push(h_action(&drained_events[i]));
+        i = i + 1;
+    }
+    h_lines("l.drain", events);
+    h_line("l.wait_idle", h_bool(ml_engine_wait_idle(&engine)));
+    ml_engine_tick(&engine);
+    h_line("l.tick_idle.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine)));
+    let interrupted: bool = ml_engine_interrupt(&engine);
+    h_line("l.interrupt_idle", h_bool(interrupted));
+    h_line("l.interrupt_idle.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine)));
+    h_dump("l.interrupt_idle", &engine.state);
+    ml_engine_close(&engine);
+    ml_engine_close(&engine);
+    h_line("l.close.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine)));
+    let s: MlState = h_fresh(h_options());
+    let act: MlAction = h_submit(&s, "run me");
+    let engine2: MlEngine = ml_create_engine(&s);
+    ml_engine_tick(&engine2);
+    h_line("l.tick_running.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine2)));
+    h_line("l.tick_running.frame",
+        ml_i64_s(engine2.state.frame));
+    let interrupted2: bool = ml_engine_interrupt(&engine2);
+    h_line("l.interrupt_running", h_bool(interrupted2));
+    h_line("l.interrupt_running.seq",
+        ml_i64_s(ml_engine_snapshot_seq(&engine2)));
+    h_dump("l.interrupt_running", &engine2.state);
+}
+
+fn h_event_s(event: &MlTurnEvent) -> Str {
+    if event.kind == 0 {
+        return ml_cat(ml_lit("text:"), event.text);
+    };
+    if event.kind == 1 {
+        return ml_cat(ml_lit("reasoning:"), event.text);
+    };
+    if event.kind == 2 {
+        return ml_cat(ml_lit("content:"), h_content(&event.content));
+    };
+    let reason: Str = ml_lit("unknown");
+    if event.finish_reason == 0 { reason = ml_lit("stop"); };
+    if event.finish_reason == 1 { reason = ml_lit("length"); };
+    if event.finish_reason == 2 { reason = ml_lit("tool_calls"); };
+    if event.finish_reason == 3 {
+        reason = ml_lit("content_filter");
+    };
+    if event.finish_reason == 4 { reason = ml_lit("error"); };
+    return ml_cat3(ml_lit("finish:"), reason,
+        ml_cat3(ml_lit(":"),
+            h_opt(event.has_detail, event.detail), ml_lit("")));
+}
+fn h_part_m() {
+    let options: MlOptions = h_options();
+    options.has_model = true;
+    options.model = ml_lit("openai/gpt-x");
+    let s: MlState = h_fresh(options);
+    let act: MlAction = h_submit(&s, "hello runner");
+    let prompt: MlPrompt = ml_prompt_make(ml_lit("hello runner"),
+        false, false, false, Vec::new(), false, 1, false, false,
+        ml_lit(""), false, 0);
+    let request: MlRequest = ml_request_of_prompt(&s, &prompt);
+    let events: Vec<MlTurnEvent> = Vec::new();
+    events.push(h_event_text("streamed"));
+    events.push(h_event_finish(0, false, ""));
+    let system: Vec<Str> = Vec::new();
+    system.push(ml_lit("sys prompt"));
+    let result: MlRunnerResult = ml_transport_of_runner(&s,
+        ml_lit("build"), system, &request,
+        MlRunnerScript { events: events, ok: true,
+            error: ml_empty_error() });
+    let text: Str = ml_lit("ok");
+    if !result.ok {
+        text = ml_cat(ml_lit("error:"), result.error);
+    };
+    h_line("m.ok.result", text);
+    let event_strs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.events) {
+        event_strs.push(h_event_s(&result.events[i]));
+        i = i + 1;
+    }
+    h_lines("m.ok.events", event_strs);
+    h_line("m.ok.last_request", ml_cat3(result.req_session_id,
+        ml_lit("|"), ml_cat3(result.req_agent, ml_lit("|"),
+        ml_cat3(result.req_provider, ml_lit("/"),
+        ml_cat3(result.req_model_id, ml_lit("|step="),
+        ml_cat3(ml_i64_s(result.step), ml_lit("|attempt="),
+        ml_cat3(ml_i64_s(result.attempt), ml_lit("|last="),
+        ml_cat3(h_bool(result.last_step), ml_lit("|system=["),
+        ml_cat3(ml_join(result.system, ml_lit(",")),
+            ml_lit("]|history="),
+            ml_i64_s(result.history_count))))))))));
+    let structured: Str = ml_lit("<none>");
+    if s.has_structured
+        && ml_eq(s.structured.message,
+            ml_lit("anything")) {
+        structured = s.structured.type_;
+    };
+    h_line("m.ok.structured", structured);
+    let system2: Vec<Str> = Vec::new();
+    system2.push(ml_lit("sys prompt"));
+    let result2: MlRunnerResult = ml_transport_of_runner(
+        &s, ml_lit("build"), system2, &request,
+        MlRunnerScript { events: Vec::new(), ok: false,
+            error: MlError { type_: ml_lit("auth"),
+                message: ml_lit("bad key"), has_status: true,
+                status: 401 } });
+    text = ml_lit("ok");
+    if !result2.ok {
+        text = ml_cat(ml_lit("error:"), result2.error);
+    };
+    h_line("m.error.result", text);
+    structured = ml_lit("<none>");
+    if s.has_structured
+        && ml_eq(s.structured.message,
+            ml_lit("bad key")) {
+        structured = ml_cat3(s.structured.type_,
+            ml_lit(":"), s.structured.message);
+    };
+    h_line("m.error.structured", structured);
+}
+
+fn main() -> i32 {
+    h_part_a();
+    h_part_b();
+    h_part_c();
+    h_part_d();
+    h_part_e();
+    h_part_f();
+    h_part_g();
+    h_part_h();
+    h_part_i();
+    h_part_j();
+    h_part_k();
+    h_part_l();
+    h_part_m();
+    return 0;
+}

@@ -1,0 +1,2895 @@
+// mini_live -- SLA port of lib/mini_live.ml (baseline f1f1dd2):
+// mini live turn wiring: submit -> queue decision -> streaming
+// Turn.event fold -> scrollback entries, permission/form blocker
+// footer, durable pending queue, synchronous run loop, async
+// engine seam, shell runner seam, transport_of_runner adapter.
+//
+// Ported in full (observable logic of mini_live itself):
+// structured-error slot, create/of_mini, footer three-way,
+// request_of_prompt, tool_entry_text/entries_of_content/
+// live_entries/live_message, begin_prompt, on_turn_event,
+// format_duration, turn_summary_entry, settle, promote_next
+// (durable pending first, local commands applied in place),
+// finish/fail/interrupt turn, submit_text (settings/editor
+// local actions, Ignore/Close/Admit/Enqueue), pending
+// steer/queue/cancel, close, permission/form request + lines,
+// form_view_lines over the form_present crate FpView, footer
+// lines/cursor, scrollback/render, tick, step_permission/
+// step_form/step_form_view/step_key (leader queue, empty-enter
+// steer, async interrupt signal), run loop,
+// transport_of_runner error mapping (scripted runner face).
+// GAP: async engine beyond create/snapshot/drain/wait_idle/
+// tick/interrupt/close (engine_submit/step_key/ask/
+// present_form/run_loop/maybe_start, waiter handshake,
+// shell settle, locals -> events) is not ported yet; the
+// MlEngine waiter/script/event fields and MlTransportStep
+// kind 2-4 payloads are dropped, drain_events returns empty.
+//
+// Host two-phase faces (heavy deps with no SLA crate yet; the
+// oracle stubs in tests/oracle_*.ml mirror these faces exactly,
+// and queue/permission/form + submit/display logic is copied
+// from the originals there and here):
+//   - Mini (lib/mini.ml): state/options/key/action model;
+//     create/submit/step/codepoints/sync_attachments/
+//     display_label/command predicates; rendering face is
+//     codepoint width, "> " prompt, notice-or-status
+//     statusline, entry lines split on newline.
+//   - Mini_service (lib/mini_service.ml): queue, permission
+//     footer and form footer state machines (copied logic).
+//   - Turn (lib/turn.ml): scripted event fold to content +
+//     terminal finish; complete error wording copied.
+//   - Message/Session/Permission/Tui_input: records; id/now
+//     counters injected in MlMini (deterministic), session
+//     message store in MlSession, error classify/normalize and
+//     fail_unsettled_tools copied.
+//   - Form_present: real crate (FpView/fp_step_view/...).
+//   - Transport/ask/shell/runner: scripted host scripts
+//     (MlTransportScript/MlShellScript/MlRunnerScript);
+//     permission/form asks apply scripted keys while the
+//     blocker is up, modelling the blocking waiter handshake
+//     synchronously (no threads/clock/process in SLA).
+//   - structured_error global ref is carried as a state field.
+// NOTE (AC3 differential): ml_clone_prompt takes &MlPrompt;
+// by-value field clone was a UseAfterMove under test_sla.
+// Direct host entry points that cannot run in SLA trap:
+// ml_run_shell_command_host (panic 9541).
+@import "../../str_util/src/str_util.sla"
+@import "../../form_present/src/form_present.sla"
+
+fn ml_lit(s: string) -> Str { return str_from_string(s); }
+fn ml_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn ml_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn ml_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn ml_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+
+fn ml_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len {
+        let b: i64 = str_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { lo = lo + 1; } else { break; };
+    }
+    let hi: u64 = s.len;
+    while hi > lo {
+        let b: i64 = str_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { hi = hi - 1; } else { break; };
+    }
+    return str_sub(s, lo, hi - lo);
+}
+fn ml_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn ml_contains(s: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > s.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= s.len {
+        if str_equal(str_sub(s, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+fn ml_starts(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+fn ml_find_from(s: Str, from: u64, needle: Str) -> i64 {
+    if needle.len == 0 { return from as i64; };
+    let i: u64 = from;
+    while i + needle.len <= s.len {
+        if str_equal(str_sub(s, i, needle.len), needle) { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+fn ml_split_lines(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 10 {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+fn ml_join(parts: Vec<Str>, sep: Str) -> Str {
+    let out: Str = ml_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// UTF-8 codepoints as byte substrings (invalid tails kept whole).
+fn ml_codepoints(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        let n: u64 = 1;
+        if b >= 240 { n = 4; } else if b >= 224 { n = 3; } else if b >= 192 { n = 2; };
+        if i + n > s.len { n = s.len - i; };
+        out.push(str_sub(s, i, n));
+        i = i + n;
+    }
+    return out;
+}
+fn ml_cp_count(s: Str) -> i64 { return len(ml_codepoints(s)); }
+
+// ---- types (tag orders follow the OCaml variants) ----
+// entry kind: 0 User 1 Assistant 2 Reasoning 3 Tool 4 System 5 Error_entry 6 Summary
+struct MlEntry { kind: i64, text: Str }
+struct MlChip { uri: Str, has_name: bool, name: Str, has_path: bool, path: Str, label: Str, start: i64, stop: i64 }
+struct MlOptions {
+    mono: bool, shell_output_show: bool, turn_summary_show: bool,
+    thinking_show: bool, tools_show: bool,
+    has_agent: bool, agent: Str, has_model: bool, model: Str,
+}
+// content kind: 0 Text 1 Reasoning 2 Tool 3 Compaction_part
+// tool_state: 0 Streaming 1 Running 2 Completed 3 Error
+struct MlToolContent { kind: i64, text: Str, uri: Str, has_name: bool, name: Str }
+struct MlContent {
+    kind: i64, text: Str, name: Str, tool_state: i64,
+    tool_content: Vec<MlToolContent>, error_message: Str,
+}
+struct MlError { type_: Str, message: Str, has_status: bool, status: i64 }
+struct MlMsg {
+    kind: i64, id: Str, text: Str, agent: Str, model_id: Str, provider: Str,
+    has_variant: bool, variant: Str, content: Vec<MlContent>,
+    has_error: bool, error: MlError, has_time_completed: bool, time_completed: i64,
+    time_created: i64,
+}
+struct MlSession { id: Str, directory: Str, messages: Vec<MlMsg> }
+struct MlMini {
+    session: MlSession, options: MlOptions, input: Str, cursor: i64,
+    mode: i64, phase: i64, first: bool, agent: Str, model: Str, provider: Str,
+    has_variant: bool, variant: Str, status: Str, notice: Str,
+    interrupt_armed: bool, exit_armed: bool, entries: Vec<MlEntry>,
+    history: Vec<Str>, attachments: Vec<MlChip>,
+    id_counter: i64, now_counter: i64, new_counter: i64,
+}
+// delivery: 0 Queue 1 Steer
+struct MlPrompt {
+    text: Str, shell: bool, has_file: bool, files: Vec<MlChip>,
+    has_delivery: bool, delivery: i64, skill_command: bool,
+    has_message_id: bool, message_id: Str, has_admitted_at: bool, admitted_at: i64,
+}
+struct MlQueue { has_active: bool, active: MlPrompt, queued: Vec<MlPrompt>, closed: bool }
+struct MlQueued { message_id: Str, text: Str, delivery: i64, admitted_at: i64, files: Vec<MlChip> }
+struct MlPermReq {
+    id: Str, session_id: Str, action: Str, resources: Vec<Str>,
+    has_save: bool, save: Vec<Str>, has_message: bool, message: Str, required: bool,
+}
+// stage: 0 Permission 1 Always 2 Reject_stage; option: 0 Once 1 Always_option 2 Reject_option 3 Confirm 4 Cancel
+struct MlPermState {
+    request_id: Str, session_id: Str, stage: i64, selected: i64,
+    message: Str, submitting: bool, can_always: bool,
+}
+struct MlPermReply { session_id: Str, request_id: Str, decision: i64, has_message: bool, message: Str }
+// form value kind: 0 Str 1 Num 2 Bool 3 Str_list
+struct MlFormValue { kind: i64, s: Str, n_bits: u64, b: bool, list: Vec<Str> }
+struct MlFormOption { value: Str, label: Str, has_description: bool, description: Str }
+// field_type: 0 F_string 1 F_number 2 F_integer 3 F_boolean 4 F_multiselect 5 F_external 6 F_unknown
+struct MlFormField {
+    key: Str, has_title: bool, title: Str, field_type: i64, unknown_name: Str,
+    required: bool, has_default: bool, default: MlFormValue,
+    has_options: bool, options: Vec<MlFormOption>, custom: bool,
+    has_placeholder: bool, placeholder: Str,
+    has_min: bool, min_length: i64, has_max: bool, max_length: i64,
+    has_pattern: bool, pattern: Str, has_url: bool, url: Str, conditional: bool,
+}
+struct MlForm { id: Str, session_id: Str, fields: Vec<MlFormField> }
+struct MlAnswer { key: Str, value: MlFormValue }
+struct MlCustomText { key: Str, text: Str }
+struct MlFormState {
+    form_id: Str, field: i64, answers: Vec<MlAnswer>,
+    custom_text: Vec<MlCustomText>, selected: i64, editing: bool,
+    external_ready: Vec<Str>, submitting: bool, error: Str,
+}
+struct MlFormReply { session_id: Str, form_id: Str, answer: Vec<MlAnswer> }
+// finish reason: 0 Stop 1 Length 2 Tool_calls 3 Content_filter 4 Error 5 Unknown
+struct MlTurn { content: Vec<MlContent>, has_finish: bool, finish_reason: i64, has_detail: bool, detail: Str }
+struct MlTurnEvent { kind: i64, text: Str, content: MlContent, finish_reason: i64, has_detail: bool, detail: Str }
+struct MlBlockers {
+    permission_req: MlPermReq, permission_state: MlPermState,
+    form: MlForm, form_state: MlFormState, form_view: FpView,
+}
+struct MlState {
+    mini: MlMini, queue: MlQueue, pending: Vec<MlQueued>,
+    has_turn: bool, turn: MlTurn,
+    has_permission: bool, has_form: bool, has_form_view: bool,
+    blockers: MlBlockers,
+    leader: bool, frame: i64, has_started_at: bool, started_at_bits: u64,
+    has_last_error: bool, last_error: Str, next_id: i64,
+    has_structured: bool, structured: MlError,
+}
+// action kind: 0 Continue 1 Exit 2 Submit 3 Shell_submit 4 New_session 5 Compact
+// 6 Settings 7 Editor 8 Interrupt 9 Clear_screen 10 Command_palette 11 Agent_cycle
+// 12 Variant_cycle 13 Status 14 Queued 15 Enqueued 16 Permission_reply 17 Form_reply
+// 18 Form_outcome 19 Form_cancelled
+struct MlAction {
+    kind: i64, text: Str, delivery: i64,
+    perm_reply: MlPermReply, form_reply: MlFormReply,
+    outcome_kind: i64, outcome_answers: Vec<JsonTField>,
+}
+// key kind follows Mini.key order (Char=0 .. Other=29)
+struct MlKey { kind: i64, text: Str }
+struct MlRequest {
+    session_id: Str, prompt: Str, files: Vec<MlChip>, shell: bool,
+    agent: Str, model_id: Str, provider: Str, has_variant: bool, variant: Str,
+    delivery: i64,
+}
+struct MlShellResult { output: Str, exit_code: i64 }
+
+fn ml_empty_prompt() -> MlPrompt {
+    return MlPrompt { text: ml_lit(""), shell: false, has_file: false, files: Vec::new(),
+        has_delivery: false, delivery: 1, skill_command: false,
+        has_message_id: false, message_id: ml_lit(""), has_admitted_at: false, admitted_at: 0 };
+}
+fn ml_empty_error() -> MlError {
+    return MlError { type_: ml_lit(""), message: ml_lit(""), has_status: false, status: 0 };
+}
+fn ml_empty_perm_req() -> MlPermReq {
+    return MlPermReq { id: ml_lit(""), session_id: ml_lit(""), action: ml_lit(""),
+        resources: Vec::new(), has_save: false, save: Vec::new(),
+        has_message: false, message: ml_lit(""), required: false };
+}
+fn ml_empty_perm_state() -> MlPermState {
+    return MlPermState { request_id: ml_lit(""), session_id: ml_lit(""), stage: 0,
+        selected: 0, message: ml_lit(""), submitting: false, can_always: false };
+}
+fn ml_empty_perm_reply() -> MlPermReply {
+    return MlPermReply { session_id: ml_lit(""), request_id: ml_lit(""), decision: 2,
+        has_message: false, message: ml_lit("") };
+}
+fn ml_empty_form_value() -> MlFormValue {
+    return MlFormValue { kind: 0, s: ml_lit(""), n_bits: 0, b: false, list: Vec::new() };
+}
+fn ml_empty_form() -> MlForm { return MlForm { id: ml_lit(""), session_id: ml_lit(""), fields: Vec::new() }; }
+fn ml_empty_form_state() -> MlFormState {
+    return MlFormState { form_id: ml_lit(""), field: 0, answers: Vec::new(),
+        custom_text: Vec::new(), selected: 0, editing: false,
+        external_ready: Vec::new(), submitting: false, error: ml_lit("") };
+}
+fn ml_empty_form_reply() -> MlFormReply {
+    return MlFormReply { session_id: ml_lit(""), form_id: ml_lit(""), answer: Vec::new() };
+}
+fn ml_empty_turn() -> MlTurn {
+    return MlTurn { content: Vec::new(), has_finish: false, finish_reason: 0,
+        has_detail: false, detail: ml_lit("") };
+}
+fn ml_empty_content() -> MlContent {
+    return MlContent { kind: 0, text: ml_lit(""), name: ml_lit(""), tool_state: 0,
+        tool_content: Vec::new(), error_message: ml_lit("") };
+}
+fn ml_action(kind: i64) -> MlAction {
+    return MlAction { kind: kind, text: ml_lit(""), delivery: 1,
+        perm_reply: ml_empty_perm_reply(), form_reply: ml_empty_form_reply(),
+        outcome_kind: 0, outcome_answers: Vec::new() };
+}
+fn ml_action_text(kind: i64, text: Str) -> MlAction {
+    let a: MlAction = ml_action(kind);
+    a.text = text;
+    return a;
+}
+fn ml_key(kind: i64) -> MlKey { return MlKey { kind: kind, text: ml_lit("") }; }
+fn ml_key_text(kind: i64, text: Str) -> MlKey { return MlKey { kind: kind, text: text }; }
+fn ml_default_options() -> MlOptions {
+    return MlOptions { mono: false, shell_output_show: false, turn_summary_show: true,
+        thinking_show: true, tools_show: false,
+        has_agent: false, agent: ml_lit(""), has_model: false, model: ml_lit("") };
+}
+fn ml_clone_strs(v: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+fn ml_strs_append(v: Vec<Str>, x: Str) -> Vec<Str> {
+    let out: Vec<Str> = ml_clone_strs(v);
+    out.push(x);
+    return out;
+}
+fn ml_entries_append(v: Vec<MlEntry>, x: MlEntry) -> Vec<MlEntry> {
+    let out: Vec<MlEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    out.push(x);
+    return out;
+}
+fn ml_entries_cat(a: Vec<MlEntry>, b: Vec<MlEntry>) -> Vec<MlEntry> {
+    let out: Vec<MlEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(b) { out.push(b[j]); j = j + 1; }
+    return out;
+}
+
+// ---- Message / Session host face ----
+fn ml_error_of_message(message: Str) -> MlError {
+    let t: Str = ml_lit("unknown");
+    if ml_contains(message, ml_lit("FreeUsageLimitError")) || ml_contains(message, ml_lit("Free usage limit reached")) {
+        t = ml_lit("provider.free-limit");
+    };
+    return MlError { type_: t, message: message, has_status: false, status: 0 };
+}
+fn ml_normalize_error(error: MlError) -> MlError {
+    if ml_starts(error.type_, ml_lit("provider.")) || ml_starts(error.type_, ml_lit("compaction."))
+        || ml_starts(error.type_, ml_lit("tool."))
+        || ml_eq(error.type_, ml_lit("unknown")) || ml_eq(error.type_, ml_lit("aborted"))
+        || ml_eq(error.type_, ml_lit("output-limit")) {
+        return error;
+    };
+    let t: Str = ml_cat(ml_lit("provider."), error.type_);
+    if ml_eq(error.type_, ml_lit("rate-limit")) { t = ml_lit("provider.rate-limit"); }
+    else if ml_eq(error.type_, ml_lit("quota")) { t = ml_lit("provider.quota"); }
+    else if ml_eq(error.type_, ml_lit("context-overflow")) || ml_eq(error.type_, ml_lit("payload-too-large"))
+        || ml_eq(error.type_, ml_lit("media-limit")) || ml_eq(error.type_, ml_lit("invalid-reasoning"))
+        || ml_eq(error.type_, ml_lit("invalid-request")) { t = ml_lit("provider.invalid-request"); }
+    else if ml_eq(error.type_, ml_lit("auth")) { t = ml_lit("provider.auth"); }
+    else if ml_eq(error.type_, ml_lit("content-policy")) || ml_eq(error.type_, ml_lit("content-filter")) { t = ml_lit("provider.content-filter"); }
+    else if ml_eq(error.type_, ml_lit("internal")) { t = ml_lit("provider.internal"); }
+    else if ml_eq(error.type_, ml_lit("unknown-provider")) { t = ml_lit("provider.unknown"); }
+    else if ml_eq(error.type_, ml_lit("invalid-output")) || ml_eq(error.type_, ml_lit("incomplete-stream")) { t = ml_lit("provider.invalid-output"); }
+    else if ml_eq(error.type_, ml_lit("timeout")) || ml_eq(error.type_, ml_lit("network")) { t = ml_lit("provider.transport"); }
+    else if ml_eq(error.type_, ml_lit("unsupported")) { t = ml_lit("provider.unsupported-operation"); }
+    else if ml_eq(error.type_, ml_lit("provider-configuration")) { t = ml_lit("unknown"); };
+    let out: MlError = error;
+    out.type_ = t;
+    return out;
+}
+// Counter/session helpers mutate through &MlMini: by-value
+// MlMini returns inlined deep copies (fn-size guard).
+fn ml_create_id(m: &MlMini) -> bool {
+    m.id_counter = m.id_counter + 1;
+    return true;
+}
+fn ml_last_created_id(mini: &MlMini) -> Str {
+    return ml_cat(ml_lit("msg_"), ml_i64_s(mini.id_counter));
+}
+fn ml_now_ms(m: &MlMini) -> bool {
+    m.now_counter = m.now_counter + 1;
+    return true;
+}
+fn ml_session_add(m: &MlMini, msg: MlMsg) -> bool {
+    let i: i64 = 0;
+    while i < len(m.session.messages) {
+        if ml_eq(m.session.messages[i].id, msg.id) {
+            return false;
+        };
+        i = i + 1;
+    }
+    m.session.messages.push(msg);
+    return true;
+}
+fn ml_fail_unsettled_tools(content: Vec<MlContent>,
+                           m: &MlMini) -> Vec<MlContent> {
+    let out: Vec<MlContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content) {
+        let c: MlContent = content[i];
+        if c.kind == 2 && (c.tool_state == 0 || c.tool_state == 1) {
+            c.tool_state = 3;
+            c.error_message = ml_lit("Tool execution interrupted");
+            c.tool_content = Vec::new();
+            ml_now_ms(m);
+        };
+        out.push(c);
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_permission_rejected_feedback() -> Str {
+    return ml_lit("This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.");
+}
+
+// ---- Mini host face ----
+fn ml_display_label(id: Str) -> Str {
+    if ml_eq(id, ml_lit("opencode")) { return ml_lit("OpenCode"); };
+    if ml_eq(id, ml_lit("big-pickle")) { return ml_lit("Big Pickle"); };
+    if ml_eq(id, ml_lit("openai")) { return ml_lit("OpenAI"); };
+    if ml_contains(id, ml_lit("-")) || ml_contains(id, ml_lit("_")) { return id; };
+    if id.len == 0 { return id; };
+    let b: i64 = str_byte(id, 0);
+    if b >= 97 && b <= 122 {
+        let out: Vec<u8> = Vec::new();
+        out.push((b - 32) as u8);
+        return str_cat(str_from_vec(out), str_sub(id, 1, id.len - 1));
+    };
+    return id;
+}
+fn ml_is_exit_command(input: Str) -> bool {
+    let t: Str = ml_lower(ml_trim(input));
+    return ml_eq(t, ml_lit(":q")) || ml_eq(t, ml_lit("/exit")) || ml_eq(t, ml_lit("/quit")) || ml_eq(t, ml_lit("/q"));
+}
+fn ml_is_new_command(input: Str) -> bool { return ml_eq(ml_lower(ml_trim(input)), ml_lit("/new")); }
+fn ml_is_compact_command(input: Str) -> bool { return ml_eq(ml_lower(ml_trim(input)), ml_lit("/compact")); }
+fn ml_is_settings_command(input: Str) -> bool { return ml_eq(ml_lower(ml_trim(input)), ml_lit("/settings")); }
+fn ml_is_editor_command(input: Str) -> bool { return ml_eq(ml_lower(ml_trim(input)), ml_lit("/editor")); }
+fn ml_is_goal_command(input: Str) -> bool {
+    let t: Str = ml_trim(input);
+    if ml_eq(t, ml_lit("/goal")) { return true; };
+    if t.len > 6 && ml_eq(str_sub(t, 0, 5), ml_lit("/goal")) {
+        let b: i64 = str_byte(t, 5);
+        return b == 32 || b == 9 || b == 10 || b == 13;
+    };
+    return false;
+}
+fn ml_take_last_entries(limit: i64, list: Vec<MlEntry>) -> Vec<MlEntry> {
+    let out: Vec<MlEntry> = Vec::new();
+    let n: i64 = len(list);
+    let i: i64 = 0;
+    while i < n {
+        if n <= limit || i >= n - limit { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_take_last_strs(limit: i64, list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = len(list);
+    let i: i64 = 0;
+    while i < n {
+        if n <= limit || i >= n - limit { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_text_width(s: Str) -> i64 { return ml_cp_count(s); }
+fn ml_truncate(width: i64, s: Str) -> Str {
+    if width <= 0 { return ml_lit(""); };
+    let cps: Vec<Str> = ml_codepoints(s);
+    if len(cps) <= width { return s; };
+    return ml_join(ml_take_last_strs(width, ml_first_strs(width, cps)), ml_lit(""));
+}
+fn ml_first_strs(n: i64, list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) && i < n { out.push(list[i]); i = i + 1; }
+    return out;
+}
+fn ml_pad(width: i64, s: Str) -> Str {
+    let w: i64 = ml_text_width(s);
+    let out: Str = s;
+    let i: i64 = w;
+    while i < width { out = str_cat(out, ml_lit(" ")); i = i + 1; }
+    return out;
+}
+fn ml_mini_create(options: MlOptions, session: MlSession) -> MlMini {
+    let model: Str = ml_lit("");
+    let provider: Str = ml_lit("");
+    if options.has_model {
+        let idx: i64 = ml_find_from(options.model, 0, ml_lit("/"));
+        if idx >= 0 {
+            provider = str_sub(options.model, 0, idx as u64);
+            model = str_sub(options.model, (idx + 1) as u64, options.model.len - (idx as u64) - 1);
+        } else { model = options.model; };
+    };
+    let agent: Str = ml_lit("build");
+    if options.has_agent { agent = options.agent; };
+    let first: bool = len(session.messages) == 0;
+    return MlMini { session: session, options: options, input: ml_lit(""), cursor: 0,
+        mode: 0, phase: 0, first: first, agent: agent,
+        model: model, provider: provider, has_variant: false, variant: ml_lit(""),
+        status: ml_lit(""), notice: ml_lit(""), interrupt_armed: false, exit_armed: false,
+        entries: Vec::new(), history: Vec::new(), attachments: Vec::new(),
+        id_counter: 0, now_counter: 999, new_counter: 0 };
+}
+fn ml_entry_lines(width: i64, entry: &MlEntry) -> Vec<Str> {
+    let lines: Vec<Str> = ml_split_lines(entry.text);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        out.push(ml_pad(width, ml_truncate(width, lines[i])));
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_scrollback_lines(width: i64, mini: &MlMini) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mini.entries) {
+        let lines: Vec<Str> = ml_entry_lines(width, &mini.entries[i]);
+        let j: i64 = 0;
+        while j < len(lines) { out.push(lines[j]); j = j + 1; }
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_statusline(width: i64, mini: &MlMini) -> Str {
+    let text: Str = mini.status;
+    if mini.notice.len > 0 { text = mini.notice; };
+    return ml_pad(width, ml_truncate(width, text));
+}
+fn ml_prompt_lines(width: i64, mini: &MlMini) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ml_pad(width, ml_truncate(width, ml_cat(ml_lit("> "), mini.input))));
+    return out;
+}
+fn ml_mini_footer_lines(width: i64, mini: &MlMini) -> Vec<Str> {
+    let out: Vec<Str> = ml_prompt_lines(width, mini);
+    out.push(ml_statusline(width, &mini));
+    return out;
+}
+struct MlCursor { row: i64, col: i64 }
+fn ml_prompt_cursor(mini: &MlMini) -> MlCursor {
+    return MlCursor { row: 0, col: 2 + mini.cursor };
+}
+fn ml_sync_attachments(input: Str, attachments: Vec<MlChip>) -> Vec<MlChip> {
+    let out: Vec<MlChip> = Vec::new();
+    let from: u64 = 0;
+    let i: i64 = 0;
+    while i < len(attachments) {
+        let chip: MlChip = attachments[i];
+        let at: i64 = ml_find_from(input, from, chip.label);
+        if at >= 0 {
+            let start: i64 = ml_cp_count(str_sub(input, 0, at as u64));
+            chip.start = start;
+            chip.stop = start + (chip.label.len as i64);
+            out.push(chip);
+            from = (at as u64) + chip.label.len;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_push_history(mini: MlMini, text: Str) -> MlMini {
+    let m: MlMini = mini;
+    if ml_trim(text).len == 0 { return m; };
+    if len(m.history) > 0 && ml_eq(m.history[len(m.history) - 1], text) { return m; };
+    m.history = ml_strs_append(m.history, text);
+    return m;
+}
+struct MlMiniAction { mini: MlMini, action: MlAction }
+fn ml_mini_submit_user(m: &MlMini, text: Str,
+                       has_message_id: bool, message_id: Str,
+                       has_admitted_at: bool, admitted_at: i64)
+    -> MlAction {
+    let action: MlAction = ml_action(2);
+    action.text = text;
+    // Message.base uses Option.value ~default:(create_id ())
+    // and ~default:(now_ms ()), which OCaml evaluates eagerly:
+    // both counters advance even when id/time are supplied.
+    m.id_counter = m.id_counter + 1;
+    let msg_id: Str = message_id;
+    if !has_message_id {
+        msg_id = ml_cat(ml_lit("msg_"), ml_i64_s(m.id_counter));
+    };
+    m.now_counter = m.now_counter + 1;
+    let created: i64 = admitted_at;
+    if !has_admitted_at {
+        created = m.now_counter;
+    };
+    let exists: bool = false;
+    let i: i64 = 0;
+    while i < len(m.session.messages) {
+        if ml_eq(m.session.messages[i].id, msg_id) {
+            exists = true;
+        };
+        i = i + 1;
+    }
+    if !exists {
+        m.session.messages.push(MlMsg { kind: 0, id: msg_id,
+            text: text, agent: ml_lit(""), model_id: ml_lit(""),
+            provider: ml_lit(""), has_variant: false,
+            variant: ml_lit(""), content: Vec::new(),
+            has_error: false, error: ml_empty_error(),
+            has_time_completed: false, time_completed: 0,
+            time_created: created });
+    };
+    m.input = ml_lit(""); m.cursor = 0; m.first = false;
+    m.notice = ml_lit("");
+    m.attachments = Vec::new();
+    m.entries.push(MlEntry { kind: 0, text: text });
+    if ml_trim(text).len > 0
+        && !(len(m.history) > 0
+            && ml_eq(m.history[len(m.history) - 1], text)) {
+        m.history.push(text);
+    };
+    return action;
+}
+fn ml_mini_submit_local(m: &MlMini, text: Str) -> MlAction {
+    let action: MlAction = ml_action(0);
+    let push_hist: bool = false;
+    if m.mode != 1 && ml_is_settings_command(text) {
+        m.input = ml_lit(""); m.cursor = 0; m.attachments = Vec::new();
+        action.kind = 6;
+    } else if m.mode != 1 && ml_is_editor_command(text) {
+        m.input = ml_lit(""); m.cursor = 0; m.attachments = Vec::new();
+        action.kind = 7;
+    } else if m.mode != 1 && ml_is_new_command(text) {
+        m.new_counter = m.new_counter + 1;
+        let directory: Str = m.session.directory;
+        m.session = MlSession { id: ml_cat(ml_lit("ses_new"), ml_i64_s(m.new_counter)),
+            directory: directory, messages: Vec::new() };
+        m.input = ml_lit(""); m.cursor = 0; m.first = true; m.entries = Vec::new();
+        m.history = Vec::new(); m.notice = ml_lit(""); m.attachments = Vec::new();
+        action.kind = 4;
+    } else if m.mode != 1 && ml_is_compact_command(text) {
+        m.input = ml_lit(""); m.cursor = 0; m.attachments = Vec::new();
+        push_hist = true;
+        action.kind = 5;
+    } else if m.mode != 1 && ml_is_goal_command(text) {
+        m.input = ml_lit(""); m.cursor = 0; m.first = false; m.notice = ml_lit("");
+        m.attachments = Vec::new();
+        push_hist = true;
+        action.kind = 2;
+        action.text = text;
+    } else {
+        // shell mode
+        m.input = ml_lit(""); m.cursor = 0; m.first = false; m.notice = ml_lit("");
+        m.mode = 0; m.attachments = Vec::new();
+        m.entries.push(MlEntry { kind: 4, text: ml_cat(ml_lit("$ "), text) });
+        push_hist = true;
+        action.kind = 3;
+        action.text = text;
+    };
+    if push_hist && ml_trim(text).len > 0
+        && !(len(m.history) > 0
+            && ml_eq(m.history[len(m.history) - 1], text)) {
+        m.history.push(text);
+    };
+    return action;
+}
+fn ml_mini_submit(mini: MlMini, has_message_id: bool, message_id: Str,
+                  has_admitted_at: bool, admitted_at: i64) -> MlMiniAction {
+    // Helpers mutate through &MlMini and return only the
+    // action; each by-value MlMini return inlined a full
+    // deep copy (26384 instructions originally, fn-size
+    // guard limit 5000).
+    let m: MlMini = mini;
+    let text: Str = m.input;
+    let action: MlAction = ml_action(0);
+    if ml_trim(text).len == 0 {
+        let message: Str = ml_lit("empty prompt ignored");
+        if m.phase == 1 { message = ml_lit("waiting for current response"); };
+        m.notice = message;
+        action.kind = 13;
+        action.text = message;
+    } else if m.mode != 1 && ml_is_exit_command(text) {
+        action.kind = 1;
+    } else if m.mode == 1 || ml_is_settings_command(text)
+        || ml_is_editor_command(text) || ml_is_new_command(text)
+        || ml_is_compact_command(text) || ml_is_goal_command(text) {
+        action = ml_mini_submit_local(&m, text);
+    } else {
+        action = ml_mini_submit_user(&m, text, has_message_id,
+            message_id, has_admitted_at, admitted_at);
+    };
+    return MlMiniAction { mini: m, action: action };
+}
+fn ml_insert_at_cursor(m: &MlMini, text: Str) -> bool {
+    let chars: Vec<Str> = ml_codepoints(m.input);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(chars) && i < m.cursor { parts.push(chars[i]); i = i + 1; }
+    parts.push(text);
+    let j: i64 = m.cursor;
+    while j < len(chars) { parts.push(chars[j]); j = j + 1; }
+    m.input = ml_join(parts, ml_lit(""));
+    m.cursor = m.cursor + ml_cp_count(text);
+    return true;
+}
+fn ml_delete_before(m: &MlMini) -> bool {
+    if m.cursor <= 0 { return false; };
+    let chars: Vec<Str> = ml_codepoints(m.input);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(chars) {
+        if i != m.cursor - 1 { parts.push(chars[i]); };
+        i = i + 1;
+    }
+    m.input = ml_join(parts, ml_lit(""));
+    m.cursor = m.cursor - 1;
+    return true;
+}
+fn ml_delete_at(m: &MlMini) -> bool {
+    let chars: Vec<Str> = ml_codepoints(m.input);
+    if m.cursor >= len(chars) { return false; };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(chars) {
+        if i != m.cursor { parts.push(chars[i]); };
+        i = i + 1;
+    }
+    m.input = ml_join(parts, ml_lit(""));
+    return true;
+}
+fn ml_delete_word_before(m: &MlMini) -> bool {
+    let chars: Vec<Str> = ml_codepoints(m.input);
+    let before: Vec<Str> = ml_first_strs(m.cursor, chars);
+    let n: i64 = len(before);
+    while n > 0 && ml_eq(before[n - 1], ml_lit(" ")) { n = n - 1; }
+    while n > 0 && !ml_eq(before[n - 1], ml_lit(" ")) { n = n - 1; }
+    let parts: Vec<Str> = ml_first_strs(n, before);
+    let j: i64 = m.cursor;
+    while j < len(chars) { parts.push(chars[j]); j = j + 1; }
+    m.input = ml_join(parts, ml_lit(""));
+    m.cursor = n;
+    return true;
+}
+fn ml_mini_step(m: &MlMini, key: MlKey) -> MlAction {
+    // Mutates through &MlMini, returns only the action:
+    // by-value MlMini returns inlined deep copies past
+    // the backend fn-size guard (54645 instructions).
+    let action: MlAction = ml_action(0);
+    if key.kind == 28 {
+        action.kind = 1;
+    } else if key.kind == 0 || key.kind == 1 {
+        ml_insert_at_cursor(m, key.text);
+    } else if key.kind == 2 || key.kind == 3 {
+        let mini_copy: MlMini = m;
+        let submitted: MlMiniAction = ml_mini_submit(mini_copy,
+            false, ml_lit(""), false, 0);
+        m = submitted.mini;
+        action = submitted.action;
+    } else if key.kind == 4 {
+        ml_delete_before(m);
+    } else if key.kind == 5 {
+        ml_delete_at(m);
+    } else if key.kind == 6 || key.kind == 24 {
+        m.cursor = 0;
+    } else if key.kind == 9 || key.kind == 25 {
+        m.cursor = ml_cp_count(m.input);
+    } else if key.kind == 10 {
+        let chars: Vec<Str> = ml_codepoints(m.input);
+        m.input = ml_join(ml_first_strs(m.cursor, chars), ml_lit(""));
+    } else if key.kind == 14 {
+        m.input = ml_lit("");
+        m.cursor = 0;
+    } else if key.kind == 15 {
+        ml_delete_word_before(m);
+    } else if key.kind == 11 {
+        action.kind = 9;
+    } else if key.kind == 12 {
+        action.kind = 10;
+    } else if key.kind == 13 {
+        action.kind = 12;
+    } else if key.kind == 26 {
+        action.kind = 11;
+    } else if key.kind == 27 {
+        action.kind = 12;
+    } else if key.kind == 8 {
+        if m.input.len == 0 {
+            action.kind = 1;
+        } else {
+            ml_delete_at(m);
+        };
+    } else if key.kind == 7 {
+        if m.phase == 1 {
+            action.kind = 8;
+        } else if m.input.len > 0 {
+            m.input = ml_lit("");
+            m.cursor = 0;
+            m.exit_armed = false;
+            m.attachments = Vec::new();
+        } else if m.exit_armed {
+            action.kind = 1;
+        } else {
+            m.exit_armed = true;
+            m.interrupt_armed = false;
+        };
+    } else if key.kind == 17 {
+        if m.phase == 1 { action.kind = 8; };
+    } else if key.kind == 20 {
+        if m.cursor > 0 { m.cursor = m.cursor - 1; };
+    } else if key.kind == 21 {
+        let n: i64 = ml_cp_count(m.input);
+        if m.cursor < n { m.cursor = m.cursor + 1; };
+    };
+    return action;
+}
+
+// ---- Mini_service host face: queue (lib/mini_service.ml) ----
+// delivery: 0 Queue 1 Steer; decision: 0 Ignore 1 Close 2 Admit 3 Enqueue
+fn ml_delivery_to_string(delivery: i64) -> Str {
+    if delivery == 0 { return ml_lit("queue"); };
+    return ml_lit("steer");
+}
+fn ml_prompt_make(text: Str, shell: bool, has_file_set: bool, has_file: bool,
+                  files: Vec<MlChip>, has_delivery: bool, delivery: i64,
+                  skill_command: bool, has_message_id: bool, message_id: Str,
+                  has_admitted_at: bool, admitted_at: i64) -> MlPrompt {
+    let hf: bool = has_file;
+    if !has_file_set { hf = len(files) > 0; };
+    return MlPrompt { text: text, shell: shell, has_file: hf, files: files,
+        has_delivery: has_delivery, delivery: delivery,
+        skill_command: skill_command, has_message_id: has_message_id,
+        message_id: message_id, has_admitted_at: has_admitted_at,
+        admitted_at: admitted_at };
+}
+fn ml_empty_queue() -> MlQueue {
+    return MlQueue { has_active: false, active: ml_empty_prompt(),
+        queued: Vec::new(), closed: false };
+}
+fn ml_is_local_command(text: Str) -> bool {
+    return ml_is_new_command(text) || ml_is_compact_command(text);
+}
+struct MlDecision { kind: i64, delivery: i64 }
+fn ml_submit_decision(queue: &MlQueue, prompt: &MlPrompt) -> MlDecision {
+    if queue.closed
+        || (ml_trim(prompt.text).len == 0 && (prompt.shell || !prompt.has_file)) {
+        return MlDecision { kind: 0, delivery: 1 };
+    };
+    if !prompt.shell && ml_is_exit_command(prompt.text) {
+        return MlDecision { kind: 1, delivery: 1 };
+    };
+    if queue.has_active && !queue.active.shell && !prompt.shell
+        && !prompt.skill_command && !ml_is_local_command(prompt.text) {
+        let blocked: bool = false;
+        let i: i64 = 0;
+        while i < len(queue.queued) {
+            if !queue.queued[i].shell && ml_is_local_command(queue.queued[i].text) {
+                blocked = true;
+            };
+            i = i + 1;
+        }
+        if !blocked {
+            let delivery: i64 = 1;
+            if prompt.has_delivery { delivery = prompt.delivery; };
+            return MlDecision { kind: 2, delivery: delivery };
+        };
+    };
+    return MlDecision { kind: 3, delivery: 1 };
+}
+struct MlQueueDecision { queue: MlQueue, decision: MlDecision }
+fn ml_queue_submit(queue: MlQueue, prompt: MlPrompt) -> MlQueueDecision {
+    let decision: MlDecision = ml_submit_decision(&queue, &prompt);
+    let q: MlQueue = queue;
+    if decision.kind == 3 {
+        let queued: Vec<MlPrompt> = Vec::new();
+        let i: i64 = 0;
+        while i < len(q.queued) { queued.push(q.queued[i]); i = i + 1; }
+        queued.push(prompt);
+        q.queued = queued;
+    };
+    return MlQueueDecision { queue: q, decision: decision };
+}
+fn ml_can_queue(prompt: &MlPrompt) -> bool {
+    return !prompt.shell && !ml_is_local_command(prompt.text)
+        && !ml_is_exit_command(prompt.text)
+        && !ml_is_settings_command(prompt.text);
+}
+fn ml_cannot_queue_status() -> Str { return ml_lit("this prompt cannot be queued"); }
+fn ml_drain_status(prompt: &MlPrompt) -> Str {
+    if !prompt.shell && ml_is_new_command(prompt.text) {
+        return ml_lit("starting new session");
+    };
+    if !prompt.shell && ml_is_compact_command(prompt.text) {
+        return ml_lit("compacting session");
+    };
+    return ml_lit("sending prompt");
+}
+fn ml_clone_chips(v: &Vec<MlChip>) -> Vec<MlChip> {
+    let out: Vec<MlChip> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+fn ml_clone_prompt(p: &MlPrompt) -> MlPrompt {
+    return MlPrompt { text: p.text, shell: p.shell, has_file: p.has_file,
+        files: ml_clone_chips(&p.files), has_delivery: p.has_delivery,
+        delivery: p.delivery, skill_command: p.skill_command,
+        has_message_id: p.has_message_id, message_id: p.message_id,
+        has_admitted_at: p.has_admitted_at, admitted_at: p.admitted_at };
+}
+struct MlDrain { queue: MlQueue, has: bool, prompt: MlPrompt, status: Str }
+fn ml_drain_next(queue: MlQueue) -> MlDrain {
+    let q: MlQueue = queue;
+    if q.closed || len(q.queued) == 0 {
+        return MlDrain { queue: q, has: false, prompt: ml_empty_prompt(),
+            status: ml_lit("") };
+    };
+    let next: MlPrompt = q.queued[0];
+    let rest: Vec<MlPrompt> = Vec::new();
+    let i: i64 = 1;
+    while i < len(q.queued) { rest.push(q.queued[i]); i = i + 1; }
+    q.queued = rest;
+    q.has_active = true;
+    let status: Str = ml_drain_status(&next);
+    let prompt_copy: MlPrompt = ml_clone_prompt(&next);
+    q.active = next;
+    return MlDrain { queue: q, has: true, prompt: prompt_copy,
+        status: status };
+}
+fn ml_finish_active(queue: MlQueue) -> MlQueue {
+    let q: MlQueue = queue;
+    q.has_active = false;
+    return q;
+}
+struct MlCloseQ { queue: MlQueue, abort_shell: bool }
+fn ml_close_queue(queue: MlQueue) -> MlCloseQ {
+    let q: MlQueue = queue;
+    let abort_shell: bool = q.has_active && q.active.shell;
+    q.queued = Vec::new();
+    q.closed = true;
+    return MlCloseQ { queue: q, abort_shell: abort_shell };
+}
+struct MlOptStr { has: bool, text: Str }
+fn ml_pending_label(pending: &Vec<MlQueued>) -> MlOptStr {
+    if len(pending) == 0 { return MlOptStr { has: false, text: ml_lit("") }; };
+    return MlOptStr { has: true,
+        text: ml_cat(ml_i64_s(len(pending)), ml_lit(" pending")) };
+}
+// queued action: 0 Steer_prompt 1 Queue_prompt 2 Cancel_prompt
+fn ml_queued_action(pending: Vec<MlQueued>, action: i64, message_id: Str) -> Vec<MlQueued> {
+    let out: Vec<MlQueued> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pending) {
+        let item: MlQueued = pending[i];
+        if action == 2 {
+            if !ml_eq(item.message_id, message_id) { out.push(item); };
+        } else {
+            if ml_eq(item.message_id, message_id) {
+                if action == 0 { item.delivery = 1; } else { item.delivery = 0; };
+            };
+            out.push(item);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_undo_queued_shell_status() -> Str {
+    return ml_lit("leave shell mode before undoing a queued prompt");
+}
+
+// ---- Mini_service host face: permission footer ----
+// stage: 0 Permission 1 Always 2 Reject_stage
+// option: 0 Once 1 Always_option 2 Reject_option 3 Confirm 4 Cancel
+// reply decision: 0 Once 1 Always 2 Reject (Permission.reply order)
+fn ml_permission_create(request: &MlPermReq) -> MlPermState {
+    return MlPermState { request_id: request.id, session_id: request.session_id,
+        stage: 0, selected: 0, message: ml_lit(""), submitting: false,
+        can_always: request.has_save && len(request.save) > 0 };
+}
+fn ml_permission_options(stage: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if stage == 0 { out.push(0); out.push(1); out.push(2); }
+    else if stage == 1 { out.push(3); out.push(4); };
+    return out;
+}
+fn ml_permission_options_of_state(state: MlPermState) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if state.stage == 0 {
+        out.push(0);
+        if state.can_always { out.push(1); };
+        out.push(2);
+    } else if state.stage == 1 { out.push(3); out.push(4); };
+    return out;
+}
+fn ml_permission_label(option: i64) -> Str {
+    if option == 0 { return ml_lit("Allow once"); };
+    if option == 1 { return ml_lit("Always allow"); };
+    if option == 2 { return ml_lit("Reject"); };
+    if option == 3 { return ml_lit("Confirm"); };
+    return ml_lit("Cancel");
+}
+fn ml_permission_always_lines(action: Str, save: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(save) == 1 && ml_eq(save[0], ml_lit("*")) {
+        out.push(ml_cat3(ml_lit("This will always allow "), action,
+            ml_lit(" for this project.")));
+        return out;
+    };
+    out.push(ml_lit("This will always allow the following patterns for this project."));
+    let i: i64 = 0;
+    while i < len(save) { out.push(ml_cat(ml_lit("- "), save[i])); i = i + 1; }
+    return out;
+}
+fn ml_permission_shift(state: MlPermState, dir: i64) -> MlPermState {
+    let options: Vec<i64> = ml_permission_options_of_state(state);
+    if len(options) == 0 { return state; };
+    let index: i64 = 0;
+    let i: i64 = 0;
+    while i < len(options) {
+        if options[i] == state.selected { index = i; i = len(options); }
+        else { i = i + 1; };
+    }
+    let n: i64 = len(options);
+    let next: i64 = ((index + dir) % n + n) % n;
+    let out: MlPermState = state;
+    out.selected = options[next];
+    return out;
+}
+fn ml_make_perm_reply(state: MlPermState, decision: i64,
+                      has_message: bool, message: Str) -> MlPermReply {
+    let trimmed: Str = ml_trim(message);
+    let has: bool = has_message && trimmed.len > 0;
+    return MlPermReply { session_id: state.session_id,
+        request_id: state.request_id, decision: decision,
+        has_message: has, message: trimmed };
+}
+struct MlPermRun { state: MlPermState, has_reply: bool, reply: MlPermReply }
+fn ml_permission_run(state: MlPermState, option: i64) -> MlPermRun {
+    let s: MlPermState = state;
+    if s.submitting {
+        return MlPermRun { state: s, has_reply: false, reply: ml_empty_perm_reply() };
+    };
+    if s.stage == 0 {
+        if option == 1 {
+            s.stage = 1; s.selected = 3;
+            return MlPermRun { state: s, has_reply: false, reply: ml_empty_perm_reply() };
+        };
+        if option == 2 {
+            s.stage = 2; s.selected = 2;
+            return MlPermRun { state: s, has_reply: false, reply: ml_empty_perm_reply() };
+        };
+        return MlPermRun { state: s, has_reply: true,
+            reply: ml_make_perm_reply(s, 0, false, ml_lit("")) };
+    };
+    if s.stage == 1 {
+        if option == 4 {
+            s.stage = 0; s.selected = 1;
+            return MlPermRun { state: s, has_reply: false, reply: ml_empty_perm_reply() };
+        };
+        return MlPermRun { state: s, has_reply: true,
+            reply: ml_make_perm_reply(s, 1, false, ml_lit("")) };
+    };
+    return MlPermRun { state: s, has_reply: false, reply: ml_empty_perm_reply() };
+}
+struct MlOptPermReply { has: bool, reply: MlPermReply }
+fn ml_permission_reject(state: MlPermState) -> MlOptPermReply {
+    if state.submitting {
+        return MlOptPermReply { has: false, reply: ml_empty_perm_reply() };
+    };
+    return MlOptPermReply { has: true,
+        reply: ml_make_perm_reply(state, 2, true, state.message) };
+}
+fn ml_permission_cancel(state: MlPermState) -> MlPermState {
+    let s: MlPermState = state;
+    s.stage = 0; s.selected = 2;
+    return s;
+}
+fn ml_permission_escape(state: MlPermState) -> MlPermState {
+    let s: MlPermState = state;
+    if s.stage == 1 { s.stage = 0; s.selected = 1; }
+    else { s.stage = 2; s.selected = 2; };
+    return s;
+}
+
+// ---- Mini_service host face: form footer ----
+// value kind: 0 Str 1 Num 2 Bool 3 Str_list
+// field_type: 0 F_string 1 F_number 2 F_integer 3 F_boolean
+//             4 F_multiselect 5 F_external 6 F_unknown
+fn ml_form_value_str(s: Str) -> MlFormValue {
+    return MlFormValue { kind: 0, s: s, n_bits: 0, b: false, list: Vec::new() };
+}
+fn ml_form_value_num_bits(bits: u64) -> MlFormValue {
+    return MlFormValue { kind: 1, s: ml_lit(""), n_bits: bits, b: false, list: Vec::new() };
+}
+fn ml_form_value_bool(b: bool) -> MlFormValue {
+    return MlFormValue { kind: 2, s: ml_lit(""), n_bits: 0, b: b, list: Vec::new() };
+}
+fn ml_form_value_list(list: Vec<Str>) -> MlFormValue {
+    return MlFormValue { kind: 3, s: ml_lit(""), n_bits: 0, b: false, list: list };
+}
+fn ml_clone_form_value(v: MlFormValue) -> MlFormValue {
+    return MlFormValue { kind: v.kind, s: v.s, n_bits: v.n_bits, b: v.b,
+        list: ml_clone_strs(v.list) };
+}
+fn ml_form_value_equal(a: MlFormValue, b: MlFormValue) -> bool {
+    if a.kind != b.kind { return false; };
+    if a.kind == 0 { return ml_eq(a.s, b.s); };
+    if a.kind == 1 { return a.n_bits == b.n_bits; };
+    if a.kind == 2 { return a.b == b.b; };
+    if len(a.list) != len(b.list) { return false; };
+    let i: i64 = 0;
+    while i < len(a.list) {
+        if !ml_eq(a.list[i], b.list[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+fn ml_form_label(field: &MlFormField) -> Str {
+    if field.has_title { return field.title; };
+    if field.field_type == 5 && field.has_url { return field.url; };
+    return field.key;
+}
+fn ml_form_textual(has_field: bool, field: &MlFormField) -> bool {
+    if !has_field { return false; };
+    if field.field_type == 1 || field.field_type == 2 { return true; };
+    if field.field_type == 0 { return !field.has_options; };
+    return false;
+}
+fn ml_form_custom(has_field: bool, field: &MlFormField) -> bool {
+    if !has_field { return false; };
+    if field.field_type == 0 && field.has_options { return field.custom; };
+    if field.field_type == 4 { return field.custom; };
+    return false;
+}
+struct MlFormRow { value: MlFormValue, label: Str, has_description: bool, description: Str }
+fn ml_form_rows(has_field: bool, field: &MlFormField) -> Vec<MlFormRow> {
+    let out: Vec<MlFormRow> = Vec::new();
+    if !has_field { return out; };
+    if field.field_type == 3 {
+        out.push(MlFormRow { value: ml_form_value_bool(true), label: ml_lit("Yes"),
+            has_description: false, description: ml_lit("") });
+        out.push(MlFormRow { value: ml_form_value_bool(false), label: ml_lit("No"),
+            has_description: false, description: ml_lit("") });
+        return out;
+    };
+    if (field.field_type == 0 || field.field_type == 4) && field.has_options {
+        let i: i64 = 0;
+        while i < len(field.options) {
+            out.push(MlFormRow { value: ml_form_value_str(field.options[i].value),
+                label: field.options[i].label,
+                has_description: field.options[i].has_description,
+                description: field.options[i].description });
+            i = i + 1;
+        }
+    };
+    return out;
+}
+fn ml_form_selected(has_field: bool, field: &MlFormField,
+                    has_value: bool, value: MlFormValue) -> i64 {
+    if !has_field || !has_value || value.kind == 3 { return 0; };
+    let rows: Vec<MlFormRow> = ml_form_rows(true, field);
+    let i: i64 = 0;
+    while i < len(rows) {
+        if ml_form_value_equal(rows[i].value, value) { return i; };
+        i = i + 1;
+    }
+    if value.kind == 0 && ml_form_custom(true, field) { return len(rows); };
+    return 0;
+}
+fn ml_assoc_set_answer(key: Str, value: MlFormValue, list: &Vec<MlAnswer>) -> Vec<MlAnswer> {
+    let out: Vec<MlAnswer> = Vec::new();
+    out.push(MlAnswer { key: key, value: value });
+    let i: i64 = 0;
+    while i < len(list) {
+        if !ml_eq(list[i].key, key) { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_assoc_set_text(key: Str, text: Str, list: &Vec<MlCustomText>) -> Vec<MlCustomText> {
+    let out: Vec<MlCustomText> = Vec::new();
+    out.push(MlCustomText { key: key, text: text });
+    let i: i64 = 0;
+    while i < len(list) {
+        if !ml_eq(list[i].key, key) { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+struct MlOptValue { has: bool, value: MlFormValue }
+fn ml_assoc_answer(key: Str, list: &Vec<MlAnswer>) -> MlOptValue {
+    let i: i64 = 0;
+    while i < len(list) {
+        if ml_eq(list[i].key, key) {
+            return MlOptValue { has: true, value: list[i].value };
+        };
+        i = i + 1;
+    }
+    return MlOptValue { has: false, value: ml_empty_form_value() };
+}
+fn ml_empty_form_field() -> MlFormField {
+    return MlFormField { key: ml_lit(""), has_title: false, title: ml_lit(""),
+        field_type: 0, unknown_name: ml_lit(""), required: false,
+        has_default: false, default: ml_empty_form_value(),
+        has_options: false, options: Vec::new(), custom: false,
+        has_placeholder: false, placeholder: ml_lit(""),
+        has_min: false, min_length: 0, has_max: false, max_length: 0,
+        has_pattern: false, pattern: ml_lit(""),
+        has_url: false, url: ml_lit(""), conditional: false };
+}
+struct MlOptField { has: bool, field: MlFormField }
+fn ml_form_current(form: &MlForm, state: &MlFormState) -> MlOptField {
+    if state.field < 0 || state.field >= len(form.fields) {
+        return MlOptField { has: false, field: ml_empty_form_field() };
+    };
+    return MlOptField { has: true, field: form.fields[state.field] };
+}
+fn ml_form_create(form: MlForm) -> MlFormState {
+    let answers: Vec<MlAnswer> = Vec::new();
+    let custom_text: Vec<MlCustomText> = Vec::new();
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MlFormField = form.fields[i];
+        if field.has_default {
+            let def_kind: i64 = field.default.kind;
+            let def_s: Str = field.default.s;
+            answers.push(MlAnswer { key: field.key,
+                value: ml_clone_form_value(field.default) });
+            if field.field_type == 0 && field.has_options && field.custom
+                && def_kind == 0 {
+                let known: bool = false;
+                let j: i64 = 0;
+                while j < len(field.options) {
+                    if ml_eq(field.options[j].value, def_s) { known = true; };
+                    j = j + 1;
+                }
+                if !known {
+                    custom_text.push(MlCustomText { key: field.key, text: def_s });
+                };
+            };
+        };
+        i = i + 1;
+    }
+    let has_first: bool = len(form.fields) > 0;
+    let first: MlFormField = ml_empty_form_field();
+    if has_first { first = form.fields[0]; };
+    let sel_value: MlOptValue = ml_assoc_answer(first.key, &answers);
+    let selected: i64 = 0;
+    if has_first {
+        selected = ml_form_selected(true, &first, sel_value.has, sel_value.value);
+    };
+    return MlFormState { form_id: form.id, field: 0, answers: answers,
+        custom_text: custom_text, selected: selected,
+        editing: ml_form_textual(has_first, &first),
+        external_ready: Vec::new(), submitting: false, error: ml_lit("") };
+}
+fn ml_form_sync(state: MlFormState, form: MlForm) -> MlFormState {
+    if ml_eq(state.form_id, form.id) { return state; };
+    return ml_form_create(form);
+}
+fn ml_form_unsupported(form: &MlForm) -> MlOptStr {
+    if len(form.fields) == 0 {
+        return MlOptStr { has: true, text: ml_lit("This form has no supported fields.") };
+    };
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MlFormField = form.fields[i];
+        if field.conditional {
+            return MlOptStr { has: true,
+                text: ml_lit("Conditional forms are not supported in Mini yet.") };
+        };
+        if field.field_type == 0 && field.has_pattern {
+            return MlOptStr { has: true,
+                text: ml_lit("Pattern-constrained forms are not supported in Mini yet.") };
+        };
+        if field.field_type == 6 {
+            return MlOptStr { has: true, text: ml_cat3(
+                ml_lit("Field type "), field.unknown_name,
+                ml_lit(" is not supported in Mini yet.")) };
+        };
+        i = i + 1;
+    }
+    return MlOptStr { has: false, text: ml_lit("") };
+}
+fn ml_form_confirm(form: &MlForm, state: &MlFormState) -> bool {
+    return state.field >= len(form.fields);
+}
+fn ml_form_single(form: &MlForm) -> bool {
+    if len(form.fields) != 1 { return false; };
+    let t: i64 = form.fields[0].field_type;
+    return t == 3 || t == 1 || t == 2 || t == 5 || t == 0;
+}
+fn ml_form_placeholder(has_field: bool, field: &MlFormField) -> Str {
+    if has_field && field.field_type == 0 {
+        if field.has_placeholder { return field.placeholder; };
+        return ml_lit("Type your answer");
+    };
+    return ml_lit("Enter a number");
+}
+fn ml_form_move(state: MlFormState, form: &MlForm, dir: i64) -> MlFormState {
+    let cur: MlOptField = ml_form_current(form, &state);
+    let total: i64 = len(ml_form_rows(cur.has, &cur.field));
+    if ml_form_custom(cur.has, &cur.field) { total = total + 1; };
+    if total == 0 { return state; };
+    let s: MlFormState = state;
+    s.selected = ((s.selected + dir) % total + total) % total;
+    s.error = ml_lit("");
+    return s;
+}
+fn ml_form_set_field(state: MlFormState, form: &MlForm, index: i64) -> MlFormState {
+    let bounded: i64 = index;
+    if bounded < 0 { bounded = 0; };
+    if bounded > len(form.fields) { bounded = len(form.fields); };
+    let s: MlFormState = state;
+    s.field = bounded;
+    let cur: MlOptField = ml_form_current(form, &s);
+    let value: MlOptValue = ml_assoc_answer(cur.field.key, &s.answers);
+    s.selected = ml_form_selected(cur.has, &cur.field, value.has, value.value);
+    s.editing = ml_form_textual(cur.has, &cur.field);
+    s.error = ml_lit("");
+    return s;
+}
+fn ml_toggle_multiselect(has_current: bool, current: MlFormValue, value: Str) -> Vec<Str> {
+    let values: Vec<Str> = Vec::new();
+    if has_current && current.kind == 3 { values = ml_clone_strs(current.list); };
+    let member: bool = false;
+    let i: i64 = 0;
+    while i < len(values) {
+        if ml_eq(values[i], value) { member = true; };
+        i = i + 1;
+    }
+    if member {
+        let out: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(values) {
+            if !ml_eq(values[j], value) { out.push(values[j]); };
+            j = j + 1;
+        }
+        return out;
+    };
+    values.push(value);
+    return values;
+}
+fn ml_form_pick(state: MlFormState, form: &MlForm) -> MlFormState {
+    let cur: MlOptField = ml_form_current(form, &state);
+    if !cur.has { return state; };
+    let field: MlFormField = cur.field;
+    if field.field_type == 5 || ml_form_textual(true, &field) { return state; };
+    let rows: Vec<MlFormRow> = ml_form_rows(true, &field);
+    let s: MlFormState = state;
+    if s.selected == len(rows) && ml_form_custom(true, &field) {
+        s.editing = true; s.error = ml_lit("");
+        return s;
+    };
+    if s.selected < 0 || s.selected >= len(rows) { return state; };
+    let row: MlFormRow = rows[s.selected];
+    if field.field_type == 4 {
+        let value: Str = ml_lit("");
+        if row.value.kind == 0 { value = row.value.s; };
+        let current: MlOptValue = ml_assoc_answer(field.key, &s.answers);
+        s.answers = ml_assoc_set_answer(field.key,
+            ml_form_value_list(ml_toggle_multiselect(current.has, current.value, value)),
+            &s.answers);
+        s.error = ml_lit("");
+        return s;
+    };
+    s.answers = ml_assoc_set_answer(field.key, row.value, &s.answers);
+    s.error = ml_lit("");
+    let next_index: i64 = s.field + 1;
+    if ml_form_single(form) { next_index = s.field; };
+    return ml_form_set_field(s, form, next_index);
+}
+fn ml_form_validate_value(field: &MlFormField, has_value: bool, value: MlFormValue) -> MlOptStr {
+    if !has_value {
+        if field.required {
+            return MlOptStr { has: true, text: ml_lit("Answer required") };
+        };
+        return MlOptStr { has: false, text: ml_lit("") };
+    };
+    if field.required
+        && ((value.kind == 0 && value.s.len == 0)
+            || (value.kind == 3 && len(value.list) == 0)) {
+        if field.field_type == 4 {
+            return MlOptStr { has: true, text: ml_lit("Select at least one option") };
+        };
+        return MlOptStr { has: true, text: ml_lit("Answer required") };
+    };
+    if field.field_type == 0 {
+        if value.kind != 0 {
+            return MlOptStr { has: true, text: ml_lit("Expected text") };
+        };
+        if field.has_min && (value.s.len as i64) < field.min_length {
+            return MlOptStr { has: true, text: ml_cat3(
+                ml_lit("Must be at least "), ml_i64_s(field.min_length),
+                ml_lit(" characters")) };
+        };
+        if field.has_max && (value.s.len as i64) > field.max_length {
+            return MlOptStr { has: true, text: ml_cat3(
+                ml_lit("Must be at most "), ml_i64_s(field.max_length),
+                ml_lit(" characters")) };
+        };
+        if field.has_options && !field.custom {
+            let known: bool = false;
+            let i: i64 = 0;
+            while i < len(field.options) {
+                if ml_eq(field.options[i].value, value.s) { known = true; };
+                i = i + 1;
+            }
+            if !known {
+                return MlOptStr { has: true, text: ml_lit("Select an available option") };
+            };
+        };
+        return MlOptStr { has: false, text: ml_lit("") };
+    };
+    if field.field_type == 1 || field.field_type == 2 {
+        if value.kind != 1 {
+            return MlOptStr { has: true, text: ml_lit("Expected a number") };
+        };
+        if field.field_type == 2 {
+            let n: f64 = f64_from_bits(value.n_bits);
+            let whole: f64 = (n as i64) as f64;
+            if n != whole {
+                return MlOptStr { has: true, text: ml_lit("Expected an integer") };
+            };
+        };
+        return MlOptStr { has: false, text: ml_lit("") };
+    };
+    return MlOptStr { has: false, text: ml_lit("") };
+}
+fn ml_form_validate(form: &MlForm, state: &MlFormState) -> MlOptStr {
+    let unsupported: MlOptStr = ml_form_unsupported(form);
+    if unsupported.has { return unsupported; };
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MlFormField = form.fields[i];
+        if field.field_type == 5 {
+            let value: MlOptValue = ml_assoc_answer(field.key, &state.answers);
+            if !(value.has && value.value.kind == 2 && value.value.b) {
+                return MlOptStr { has: true,
+                    text: ml_cat(ml_lit("Acknowledge "), ml_form_label(&field)) };
+            };
+        } else {
+            let value: MlOptValue = ml_assoc_answer(field.key, &state.answers);
+            let invalid: MlOptStr = ml_form_validate_value(&field, value.has, value.value);
+            if invalid.has {
+                return MlOptStr { has: true, text: ml_cat3(
+                    ml_form_label(&field), ml_lit(": "), invalid.text) };
+            };
+        };
+        i = i + 1;
+    }
+    return MlOptStr { has: false, text: ml_lit("") };
+}
+struct MlOptAnswers { has: bool, answers: Vec<MlAnswer> }
+fn ml_form_answer(form: &MlForm, state: &MlFormState) -> MlOptAnswers {
+    if ml_form_validate(form, state).has {
+        return MlOptAnswers { has: false, answers: Vec::new() };
+    };
+    let out: Vec<MlAnswer> = Vec::new();
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let value: MlOptValue = ml_assoc_answer(form.fields[i].key, &state.answers);
+        if value.has {
+            out.push(MlAnswer { key: form.fields[i].key, value: value.value });
+        };
+        i = i + 1;
+    }
+    return MlOptAnswers { has: true, answers: out };
+}
+struct MlOptFormReply { has: bool, reply: MlFormReply }
+fn ml_form_reply(form: &MlForm, state: &MlFormState) -> MlOptFormReply {
+    let answer: MlOptAnswers = ml_form_answer(form, state);
+    if !answer.has {
+        return MlOptFormReply { has: false, reply: ml_empty_form_reply() };
+    };
+    return MlOptFormReply { has: true, reply: MlFormReply {
+        session_id: form.session_id, form_id: form.id, answer: answer.answers } };
+}
+fn ml_form_commit_input(state: MlFormState, form: &MlForm, text: Str) -> MlFormState {
+    let cur: MlOptField = ml_form_current(form, &state);
+    if !cur.has { return state; };
+    let field: MlFormField = cur.field;
+    if field.field_type == 5 || field.field_type == 3 { return state; };
+    let input: Str = ml_trim(text);
+    let s: MlFormState = state;
+    if field.field_type == 4 {
+        let current: MlOptValue = ml_assoc_answer(field.key, &s.answers);
+        let values: Vec<Str> = Vec::new();
+        if input.len == 0 {
+            if current.has && current.value.kind == 3 {
+                values = ml_clone_strs(current.value.list);
+            };
+        } else {
+            values = ml_toggle_multiselect(current.has, current.value, input);
+        };
+        let invalid: MlOptStr = ml_form_validate_value(&field, true,
+            ml_form_value_list(values));
+        if invalid.has {
+            s.error = invalid.text; s.submitting = false;
+            return s;
+        };
+        s.answers = ml_assoc_set_answer(field.key, ml_form_value_list(values), &s.answers);
+        s.custom_text = ml_assoc_set_text(field.key, input, &s.custom_text);
+        s.editing = false; s.error = ml_lit("");
+        return s;
+    };
+    let has_value: bool = input.len > 0;
+    let value: MlFormValue = ml_form_value_str(input);
+    if field.field_type == 1 || field.field_type == 2 {
+        let bits: Option<u64> = fe_parse_f64_bits(input);
+        match bits {
+            Some(b) => { value = ml_form_value_num_bits(b); },
+            None => { has_value = false; },
+        };
+    };
+    let invalid: MlOptStr = ml_form_validate_value(&field, has_value, value);
+    if invalid.has {
+        s.error = invalid.text; s.submitting = false;
+        return s;
+    };
+    if has_value {
+        s.answers = ml_assoc_set_answer(field.key, value, &s.answers);
+    } else {
+        let kept: Vec<MlAnswer> = Vec::new();
+        let i: i64 = 0;
+        while i < len(s.answers) {
+            if !ml_eq(s.answers[i].key, field.key) { kept.push(s.answers[i]); };
+            i = i + 1;
+        }
+        s.answers = kept;
+    };
+    s.custom_text = ml_assoc_set_text(field.key, input, &s.custom_text);
+    s.editing = false; s.error = ml_lit("");
+    return s;
+}
+fn ml_form_acknowledge(state: MlFormState, form: &MlForm) -> MlFormState {
+    let cur: MlOptField = ml_form_current(form, &state);
+    if !cur.has || cur.field.field_type != 5 { return state; };
+    let ready: bool = false;
+    let i: i64 = 0;
+    while i < len(state.external_ready) {
+        if ml_eq(state.external_ready[i], cur.field.key) { ready = true; };
+        i = i + 1;
+    }
+    if !ready { return state; };
+    let s: MlFormState = state;
+    s.answers = ml_assoc_set_answer(cur.field.key, ml_form_value_bool(true), &s.answers);
+    s.error = ml_lit("");
+    let next_index: i64 = s.field + 1;
+    if ml_form_single(form) { next_index = s.field; };
+    return ml_form_set_field(s, form, next_index);
+}
+
+// ---- Turn host face (scripted event fold) ----
+// event kind: 0 Text 1 Reasoning 2 Content 3 Finish
+fn ml_turn_empty() -> MlTurn { return ml_empty_turn(); }
+fn ml_clone_content(c: &MlContent) -> MlContent {
+    let tc: Vec<MlToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c.tool_content) { tc.push(c.tool_content[i]); i = i + 1; }
+    return MlContent { kind: c.kind, text: c.text, name: c.name,
+        tool_state: c.tool_state, tool_content: tc,
+        error_message: c.error_message };
+}
+fn ml_clone_contents(v: &Vec<MlContent>) -> Vec<MlContent> {
+    let out: Vec<MlContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(ml_clone_content(&v[i])); i = i + 1; }
+    return out;
+}
+fn ml_turn_reduce(turn: MlTurn, event: MlTurnEvent) -> MlTurn {
+    let t: MlTurn = turn;
+    if event.kind == 0 || event.kind == 1 {
+        let c: MlContent = ml_empty_content();
+        c.kind = event.kind;
+        c.text = event.text;
+        t.content = ml_clone_contents(&t.content);
+        t.content.push(c);
+    } else if event.kind == 2 {
+        let content: Vec<MlContent> = ml_clone_contents(&t.content);
+        content.push(ml_clone_content(&event.content));
+        t.content = content;
+    } else if event.kind == 3 {
+        t.has_finish = true;
+        t.finish_reason = event.finish_reason;
+        t.has_detail = event.has_detail;
+        t.detail = event.detail;
+    };
+    return t;
+}
+struct MlTurnComplete {
+    ok: bool, error: Str, content: Vec<MlContent>,
+    finish_reason: i64, has_detail: bool, detail: Str,
+}
+fn ml_turn_complete(turn: &MlTurn) -> MlTurnComplete {
+    if !turn.has_finish {
+        return MlTurnComplete { ok: false,
+            error: ml_lit("The stream ended without a finish event."),
+            content: Vec::new(), finish_reason: 0,
+            has_detail: false, detail: ml_lit("") };
+    };
+    return MlTurnComplete { ok: true, error: ml_lit(""),
+        content: ml_clone_contents(&turn.content),
+        finish_reason: turn.finish_reason,
+        has_detail: turn.has_detail, detail: turn.detail };
+}
+
+// ---- mini_live core ----
+fn ml_empty_fp_view() -> FpView {
+    return FpView { title: ml_lit(""), fields: Vec::new(), tab: 0,
+        answers: Vec::new(), selected: 0, editing: false,
+        text: ml_lit(""), error: ml_lit("") };
+}
+fn ml_set_form_view(s: &MlState, view: FpView) -> bool {
+    s.blockers.form_view = view;
+    s.has_form_view = true;
+    return true;
+}
+fn ml_empty_blockers() -> MlBlockers {
+    return MlBlockers { permission_req: ml_empty_perm_req(),
+        permission_state: ml_empty_perm_state(),
+        form: ml_empty_form(),
+        form_state: ml_empty_form_state(),
+        form_view: ml_empty_fp_view() };
+}
+// &MlMini: by-value mini + return copy was 5201
+// instructions (fn-size guard 5000).
+fn ml_state_of_mini(mini: &MlMini) -> MlState {
+    let s: MlState = MlState { mini: mini,
+        queue: ml_empty_queue(), pending: Vec::new(),
+        has_turn: false, turn: ml_empty_turn(),
+        has_permission: false, has_form: false,
+        has_form_view: false, blockers: ml_empty_blockers(),
+        leader: false, frame: 0, has_started_at: false,
+        started_at_bits: 0, has_last_error: false,
+        last_error: ml_lit(""), next_id: 1,
+        has_structured: false, structured: ml_empty_error() };
+    return s;
+}
+fn ml_create_state(options: MlOptions, session: MlSession) -> MlState {
+    let mini: MlMini = ml_mini_create(options, session);
+    return ml_state_of_mini(&mini);
+}
+fn ml_is_running(state: &MlState) -> bool { return state.mini.phase == 1; }
+fn ml_pending_count(state: &MlState) -> i64 { return len(state.pending); }
+// blocker: 0 Prompt 1 Permission 2 Form (permission wins)
+fn ml_footer_view(state: &MlState) -> i64 {
+    if state.has_permission { return 1; };
+    if state.has_form || state.has_form_view { return 2; };
+    return 0;
+}
+fn ml_awaiting_blocker(state: &MlState) -> bool {
+    return ml_footer_view(state) != 0;
+}
+fn ml_request_of_prompt(state: &MlState, prompt: &MlPrompt) -> MlRequest {
+    let delivery: i64 = 1;
+    if prompt.has_delivery { delivery = prompt.delivery; };
+    return MlRequest { session_id: state.mini.session.id, prompt: prompt.text,
+        files: ml_clone_chips(&prompt.files), shell: prompt.shell,
+        agent: state.mini.agent, model_id: state.mini.model,
+        provider: state.mini.provider, has_variant: state.mini.has_variant,
+        variant: state.mini.variant, delivery: delivery };
+}
+fn ml_tool_entry_text(name: Str, content: &MlContent) -> Str {
+    if content.tool_state == 0 || content.tool_state == 1 { return name; };
+    if content.tool_state == 3 {
+        return ml_cat3(name, ml_lit(": "), content.error_message);
+    };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content.tool_content) {
+        let tc: MlToolContent = content.tool_content[i];
+        if tc.kind == 0 { parts.push(tc.text); }
+        else if tc.has_name { parts.push(tc.name); }
+        else { parts.push(tc.uri); };
+        i = i + 1;
+    }
+    let text: Str = ml_join(parts, ml_lit("\n"));
+    if ml_trim(text).len == 0 { return name; };
+    return ml_cat3(name, ml_lit("\n"), text);
+}
+fn ml_entries_of_content(options: &MlOptions, content: &Vec<MlContent>) -> Vec<MlEntry> {
+    let has_tools: bool = false;
+    let i: i64 = 0;
+    while i < len(content) {
+        if content[i].kind == 2 { has_tools = true; };
+        i = i + 1;
+    }
+    let out: Vec<MlEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(content) {
+        let c: MlContent = ml_clone_content(&content[j]);
+        if c.kind == 0 {
+            if c.text.len > 0 && !(has_tools && !options.tools_show) {
+                out.push(MlEntry { kind: 1, text: c.text });
+            };
+        } else if c.kind == 1 {
+            if ml_trim(c.text).len > 0 && options.thinking_show {
+                let text: Str = c.text;
+                if !(text.len >= 9
+                    && ml_eq(str_sub(text, 0, 9), ml_lit("Thinking:"))) {
+                    text = ml_cat(ml_lit("Thinking: "), text);
+                };
+                out.push(MlEntry { kind: 2, text: text });
+            };
+        } else if c.kind == 2 {
+            if options.tools_show {
+                out.push(MlEntry { kind: 3,
+                    text: ml_tool_entry_text(c.name, &c) });
+            };
+        };
+        j = j + 1;
+    }
+    return out;
+}
+fn ml_live_entries(state: &MlState) -> Vec<MlEntry> {
+    if !state.has_turn { return Vec::new(); };
+    return ml_entries_of_content(&state.mini.options, &state.turn.content);
+}
+struct MlLiveMsg { has: bool, msg: MlMsg }
+fn ml_empty_msg() -> MlMsg {
+    return MlMsg { kind: 1, id: ml_lit(""), text: ml_lit(""),
+        agent: ml_lit(""), model_id: ml_lit(""), provider: ml_lit(""),
+        has_variant: false, variant: ml_lit(""), content: Vec::new(),
+        has_error: false, error: ml_empty_error(),
+        has_time_completed: false, time_completed: 0, time_created: 0 };
+}
+// Mutates the mini id/now counters in place through &MlState
+// (by-value state+mini copies were 10837 instructions).
+fn ml_live_message(s: &MlState) -> MlLiveMsg {
+    if !s.has_turn {
+        return MlLiveMsg { has: false, msg: ml_empty_msg() };
+    };
+    ml_create_id(&s.mini);
+    let id: Str = ml_last_created_id(&s.mini);
+    ml_now_ms(&s.mini);
+    let completed: i64 = s.mini.now_counter;
+    let msg: MlMsg = MlMsg { kind: 1, id: id, text: ml_lit(""),
+        agent: s.mini.agent, model_id: s.mini.model,
+        provider: s.mini.provider,
+        has_variant: s.mini.has_variant, variant: s.mini.variant,
+        content: ml_clone_contents(&s.turn.content),
+        has_error: false, error: ml_empty_error(),
+        has_time_completed: true, time_completed: completed,
+        time_created: completed };
+    return MlLiveMsg { has: true, msg: msg };
+}
+// State functions mutate through &MlState and return only
+// the small result: by-value MlState copies inlined deep
+// copy glue past the backend fn-size guard.
+fn ml_begin_prompt(s: &MlState, prompt: MlPrompt,
+                   now_bits: u64) -> bool {
+    let mini: MlMini = s.mini;
+    mini.input = prompt.text;
+    mini.attachments = ml_clone_chips(&prompt.files);
+    mini.cursor = ml_cp_count(prompt.text);
+    if prompt.shell { mini.mode = 1; } else { mini.mode = 0; };
+    let submitted: MlMiniAction = ml_mini_submit(mini,
+        prompt.has_message_id, prompt.message_id,
+        prompt.has_admitted_at, prompt.admitted_at);
+    let m: MlMini = submitted.mini;
+    m.phase = 1;
+    m.status = ml_drain_status(&prompt);
+    m.notice = ml_lit("");
+    m.interrupt_armed = false;
+    s.mini = m;
+    s.queue.has_active = true;
+    s.queue.active = prompt;
+    s.has_turn = true;
+    s.turn = ml_turn_empty();
+    s.frame = 0;
+    s.has_started_at = true;
+    s.started_at_bits = now_bits;
+    s.has_last_error = false;
+    s.last_error = ml_lit("");
+    return true;
+}
+fn ml_on_turn_event(s: &MlState, event: MlTurnEvent) -> bool {
+    if s.has_turn { s.turn = ml_turn_reduce(s.turn, event); };
+    return true;
+}
+fn ml_format_duration(seconds_bits: u64) -> Str {
+    let seconds: f64 = f64_from_bits(seconds_bits);
+    if seconds < 1.0 {
+        let ms: i64 = (seconds * 1000.0) as i64;
+        return ml_cat(ml_i64_s(ms), ml_lit("ms"));
+    };
+    if seconds < 60.0 {
+        // OCaml Printf "%.1f": round half to even on the
+        // exact binary value (1.25 -> "1.2", not "1.3").
+        let scaled: f64 = seconds * 10.0;
+        let base: i64 = scaled as i64;
+        let frac: f64 = scaled - (base as f64);
+        let tenths: i64 = base;
+        if frac > 0.5 || (frac == 0.5 && base % 2 != 0) {
+            tenths = base + 1;
+        };
+        return ml_cat3(ml_i64_s(tenths / 10), ml_lit("."),
+            ml_cat(ml_i64_s(tenths % 10), ml_lit("s")));
+    };
+    let minutes: i64 = (seconds / 60.0) as i64;
+    let secs: i64 = (seconds as i64) % 60;
+    let secs_text: Str = ml_i64_s(secs);
+    if secs < 10 { secs_text = ml_cat(ml_lit("0"), secs_text); };
+    return ml_cat3(ml_i64_s(minutes), ml_lit("m"),
+        ml_cat(secs_text, ml_lit("s")));
+}
+fn ml_turn_summary_entry(state: &MlState, now_bits: u64) -> Vec<MlEntry> {
+    let out: Vec<MlEntry> = Vec::new();
+    let shell: bool = state.queue.has_active && state.queue.active.shell;
+    if shell || !state.mini.options.turn_summary_show { return out; };
+    let separator: Str = ml_lit(" · ");
+    if state.mini.options.mono { separator = ml_lit(" - "); };
+    let duration_bits: u64 = f64_to_bits(0.0);
+    if state.has_started_at {
+        let diff: f64 = f64_from_bits(now_bits)
+            - f64_from_bits(state.started_at_bits);
+        if diff > 0.0 { duration_bits = f64_to_bits(diff); };
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ml_display_label(state.mini.agent));
+    if state.mini.model.len > 0 {
+        parts.push(ml_display_label(state.mini.model));
+    };
+    parts.push(ml_format_duration(duration_bits));
+    out.push(MlEntry { kind: 6, text: ml_join(parts, separator) });
+    return out;
+}
+fn ml_settle(s: &MlState, now_bits: u64,
+             has_error: bool, error_text: Str) -> bool {
+    let has_structured: bool = false;
+    let structured: MlError = ml_empty_error();
+    if has_error {
+        if s.has_structured && ml_eq(s.structured.message, error_text) {
+            has_structured = true;
+            structured = s.structured;
+        };
+        s.has_structured = false;
+        s.structured = ml_empty_error();
+    };
+    let entries: Vec<MlEntry> = ml_live_entries(&s);
+    if len(entries) == 0 && has_error {
+        entries.push(MlEntry { kind: 5, text: error_text });
+    };
+    let summary: Vec<MlEntry> = ml_turn_summary_entry(&s, now_bits);
+    if s.has_turn {
+        let live: MlLiveMsg = ml_live_message(&s);
+        let msg: MlMsg = live.msg;
+        if has_error {
+            if has_structured { msg.error = structured; }
+            else { msg.error = ml_error_of_message(error_text); };
+            msg.has_error = true;
+            msg.content = ml_fail_unsettled_tools(msg.content,
+                &s.mini);
+        };
+        ml_session_add(&s.mini, msg);
+    };
+    s.mini.phase = 0;
+    s.mini.status = ml_lit("");
+    s.mini.interrupt_armed = false;
+    let all_entries: Vec<MlEntry> = ml_entries_cat(s.mini.entries, entries);
+    s.mini.entries = ml_entries_cat(all_entries, summary);
+    s.queue = ml_finish_active(s.queue);
+    s.has_turn = false;
+    s.turn = ml_empty_turn();
+    s.has_permission = false;
+    s.has_started_at = false;
+    s.started_at_bits = 0;
+    s.has_last_error = has_error;
+    s.last_error = error_text;
+    return true;
+}
+
+struct MlPromote {
+    has_next: bool, next: MlPrompt, locals: Vec<Str>,
+}
+fn ml_promote_next_locals(s: &MlState, now_bits: u64) -> MlPromote {
+    if len(s.pending) > 0 {
+        let next: MlQueued = s.pending[0];
+        let rest: Vec<MlQueued> = Vec::new();
+        let i: i64 = 1;
+        while i < len(s.pending) { rest.push(s.pending[i]); i = i + 1; }
+        s.pending = rest;
+        let prompt: MlPrompt = ml_prompt_make(next.text, false, false, false,
+            ml_clone_chips(&next.files), true, next.delivery, false,
+            true, next.message_id, true, next.admitted_at);
+        let prompt_copy: MlPrompt = ml_clone_prompt(&prompt);
+        ml_begin_prompt(s, prompt, now_bits);
+        return MlPromote { has_next: true, next: prompt_copy,
+            locals: Vec::new() };
+    };
+    let drained: MlDrain = ml_drain_next(s.queue);
+    s.queue = drained.queue;
+    if !drained.has {
+        return MlPromote { has_next: false,
+            next: ml_empty_prompt(), locals: Vec::new() };
+    };
+    let prompt: MlPrompt = drained.prompt;
+    if !prompt.shell && ml_is_local_command(prompt.text) {
+        let mini: MlMini = s.mini;
+        mini.input = prompt.text;
+        mini.cursor = 0;
+        let submitted: MlMiniAction = ml_mini_submit(mini, false, ml_lit(""),
+            false, 0);
+        s.mini = submitted.mini;
+        s.queue = ml_finish_active(s.queue);
+        let rest_result: MlPromote = ml_promote_next_locals(s, now_bits);
+        let locals: Vec<Str> = Vec::new();
+        locals.push(prompt.text);
+        let j: i64 = 0;
+        while j < len(rest_result.locals) {
+            locals.push(rest_result.locals[j]);
+            j = j + 1;
+        }
+        return MlPromote { has_next: rest_result.has_next,
+            next: rest_result.next, locals: locals };
+    };
+    let prompt_copy: MlPrompt = ml_clone_prompt(&prompt);
+    ml_begin_prompt(s, prompt, now_bits);
+    return MlPromote { has_next: true, next: prompt_copy,
+        locals: Vec::new() };
+}
+fn ml_promote_next(s: &MlState, now_bits: u64) -> MlPromote {
+    return ml_promote_next_locals(s, now_bits);
+}
+struct MlFinish {
+    has_next: bool, next: MlPrompt, has_error: bool, error: Str,
+}
+fn ml_finish_turn(s: &MlState, now_bits: u64) -> MlFinish {
+    if !s.has_turn {
+        return MlFinish { has_next: false, next: ml_empty_prompt(),
+            has_error: false, error: ml_lit("") };
+    };
+    let complete: MlTurnComplete = ml_turn_complete(&s.turn);
+    if !complete.ok {
+        ml_settle(s, now_bits, true, complete.error);
+        let promoted: MlPromote = ml_promote_next(s, now_bits);
+        return MlFinish { has_next: promoted.has_next,
+            next: promoted.next, has_error: true,
+            error: complete.error };
+    };
+    let has_error: bool = complete.finish_reason == 4;
+    let error: Str = ml_lit("The model returned an error.");
+    if complete.has_detail { error = complete.detail; };
+    ml_settle(s, now_bits, has_error, error);
+    let promoted: MlPromote = ml_promote_next(s, now_bits);
+    return MlFinish { has_next: promoted.has_next,
+        next: promoted.next, has_error: has_error, error: error };
+}
+fn ml_fail_turn(s: &MlState, now_bits: u64,
+                message: Str) -> MlFinish {
+    if !s.has_turn {
+        s.has_last_error = true;
+        s.last_error = message;
+        return MlFinish { has_next: false, next: ml_empty_prompt(),
+            has_error: true, error: message };
+    };
+    ml_settle(s, now_bits, true, message);
+    let promoted: MlPromote = ml_promote_next(s, now_bits);
+    return MlFinish { has_next: promoted.has_next,
+        next: promoted.next, has_error: true, error: message };
+}
+fn ml_interrupt_turn(s: &MlState, now_bits: u64) -> MlPromote {
+    if !s.has_turn {
+        return MlPromote { has_next: false,
+            next: ml_empty_prompt(), locals: Vec::new() };
+    };
+    ml_settle(s, now_bits, true, ml_lit("Step interrupted"));
+    return ml_promote_next(s, now_bits);
+}
+fn ml_submit_settings(s: &MlState, text: Str) -> MlAction {
+    let mini: MlMini = s.mini;
+    mini.input = text;
+    mini.cursor = 0;
+    mini.mode = 0;
+    let submitted: MlMiniAction = ml_mini_submit(mini, false,
+        ml_lit(""), false, 0);
+    s.mini = submitted.mini;
+    let kind: i64 = 7;
+    if ml_is_settings_command(text) { kind = 6; };
+    return ml_action(kind);
+}
+fn ml_submit_admit(s: &MlState, delivery: i64, text: Str,
+                   files: Vec<MlChip>) -> MlAction {
+    ml_create_id(&s.mini);
+    let message_id: Str = ml_last_created_id(&s.mini);
+    ml_now_ms(&s.mini);
+    let admitted_at: i64 = s.mini.now_counter;
+    let pending: Vec<MlQueued> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.pending) { pending.push(s.pending[i]); i = i + 1; }
+    pending.push(MlQueued { message_id: message_id, text: text,
+        delivery: delivery, admitted_at: admitted_at, files: files });
+    s.pending = pending;
+    s.next_id = s.next_id + 1;
+    let action: MlAction = ml_action(14);
+    action.delivery = delivery;
+    return action;
+}
+fn ml_submit_queue_path(s: &MlState, now_bits: u64,
+                        prompt: MlPrompt, text: Str) -> MlAction {
+    let submitted: MlQueueDecision = ml_queue_submit(s.queue, prompt);
+    s.queue = submitted.queue;
+    if ml_is_running(s) {
+        if !ml_can_queue(&prompt) {
+            s.mini.notice = ml_cannot_queue_status();
+        };
+        return ml_action(15);
+    };
+    let promoted: MlPromote = ml_promote_next(s, now_bits);
+    if promoted.has_next {
+        let kind: i64 = 2;
+        if promoted.next.shell { kind = 3; };
+        return ml_action_text(kind, promoted.next.text);
+    };
+    if ml_is_new_command(text) {
+        return ml_action(4);
+    };
+    if ml_is_compact_command(text) {
+        return ml_action(5);
+    };
+    return ml_action(0);
+}
+fn ml_submit_text(s: &MlState, now_bits: u64,
+                  has_delivery: bool, delivery: i64, shell: bool,
+                  has_files: bool, files_in: Vec<MlChip>,
+                  text: Str) -> MlAction {
+    let files: Vec<MlChip> = Vec::new();
+    if has_files { files = ml_clone_chips(&files_in); }
+    else if !shell {
+        files = ml_sync_attachments(text, s.mini.attachments);
+    };
+    s.mini.attachments = Vec::new();
+    if !shell && (ml_is_settings_command(text)
+        || ml_is_editor_command(text)) {
+        return ml_submit_settings(s, text);
+    };
+    let prompt: MlPrompt = ml_prompt_make(text, shell, false, false,
+        ml_clone_chips(&files), has_delivery, delivery, false,
+        false, ml_lit(""), false, 0);
+    let decision: MlDecision = ml_submit_decision(&s.queue, &prompt);
+    if decision.kind == 0 {
+        let message: Str = ml_lit("empty prompt ignored");
+        if s.queue.closed { message = ml_lit("session closed"); }
+        else if ml_is_running(s) {
+            message = ml_lit("waiting for current response");
+        };
+        s.mini.notice = message;
+        return ml_action_text(13, message);
+    };
+    if decision.kind == 1 {
+        ml_close_state(s);
+        return ml_action(1);
+    };
+    if decision.kind == 2 {
+        return ml_submit_admit(s, decision.delivery, text, files);
+    };
+    return ml_submit_queue_path(s, now_bits, prompt, text);
+}
+fn ml_steer_pending(s: &MlState, message_id: Str) -> bool {
+    s.pending = ml_queued_action(s.pending, 0, message_id);
+    return true;
+}
+fn ml_queue_pending(s: &MlState, message_id: Str) -> bool {
+    s.pending = ml_queued_action(s.pending, 1, message_id);
+    return true;
+}
+fn ml_cancel_pending(s: &MlState, message_id: Str) -> bool {
+    s.pending = ml_queued_action(s.pending, 2, message_id);
+    return true;
+}
+fn ml_close_state(s: &MlState) -> bool {
+    let closed: MlCloseQ = ml_close_queue(s.queue);
+    s.queue = closed.queue;
+    s.pending = Vec::new();
+    return closed.abort_shell;
+}
+fn ml_request_permission(s: &MlState,
+                         request: MlPermReq) -> bool {
+    s.blockers.permission_state = ml_permission_create(&request);
+    s.blockers.permission_req = request;
+    s.has_permission = true;
+    return true;
+}
+struct MlReqForm { has_message: bool, message: Str }
+fn ml_request_form(s: &MlState, form: MlForm) -> MlReqForm {
+    let unsupported: MlOptStr = ml_form_unsupported(&form);
+    if unsupported.has {
+        s.mini.notice = unsupported.text;
+        return MlReqForm { has_message: true,
+            message: unsupported.text };
+    };
+    s.blockers.form_state = ml_form_create(form);
+    s.blockers.form = form;
+    s.has_form = true;
+    return MlReqForm { has_message: false, message: ml_lit("") };
+}
+
+// ---- blocker / footer lines ----
+fn ml_pad_line(width: i64, line: Str) -> Str {
+    return ml_pad(width, ml_truncate(width, line));
+}
+fn ml_strs_cat(a: Vec<Str>, b: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = ml_clone_strs(a);
+    let i: i64 = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+fn ml_permission_lines(width: i64, state: &MlState) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if !state.has_permission { return out; };
+    let request: MlPermReq = state.blockers.permission_req;
+    let footer: MlPermState = state.blockers.permission_state;
+    out.push(ml_pad_line(width,
+        ml_cat(ml_lit("Permission required: "), request.action)));
+    let i: i64 = 0;
+    while i < len(request.resources) {
+        out.push(ml_pad_line(width, ml_cat(ml_lit("  "), request.resources[i])));
+        i = i + 1;
+    }
+    if request.has_message && ml_trim(request.message).len > 0 {
+        out.push(ml_pad_line(width, ml_cat(ml_lit("  "), request.message)));
+    };
+    if footer.stage == 1 {
+        let save: Vec<Str> = Vec::new();
+        if request.has_save { save = ml_clone_strs(request.save); }
+        else { save.push(ml_lit("*")); };
+        let lines: Vec<Str> = ml_permission_always_lines(request.action, save);
+        let j: i64 = 0;
+        while j < len(lines) {
+            out.push(ml_pad_line(width, ml_cat(ml_lit("  "), lines[j])));
+            j = j + 1;
+        }
+    } else if footer.stage == 2 {
+        out.push(ml_pad_line(width, ml_cat(ml_lit("  "), footer.message)));
+    };
+    let options: Vec<i64> = ml_permission_options_of_state(footer);
+    if len(options) > 0 {
+        let parts: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(options) {
+            let label: Str = ml_permission_label(options[k]);
+            if options[k] == footer.selected {
+                parts.push(ml_cat(ml_lit("› "), label));
+            } else {
+                parts.push(ml_cat(ml_lit("  "), label));
+            };
+            k = k + 1;
+        }
+        out.push(ml_pad_line(width,
+            ml_cat(ml_lit("  "), ml_join(parts, ml_lit("  ")))));
+    };
+    return out;
+}
+fn ml_form_lines(width: i64, state: &MlState) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if !state.has_form { return out; };
+    let cur: MlOptField = ml_form_current(&state.blockers.form, &state.blockers.form_state);
+    let title: Str = ml_lit("Confirm");
+    if cur.has { title = ml_form_label(&cur.field); };
+    out.push(ml_pad_line(width, title));
+    if cur.has {
+        let rows: Vec<MlFormRow> = ml_form_rows(true, &cur.field);
+        let i: i64 = 0;
+        while i < len(rows) {
+            let marker: Str = ml_lit("  ");
+            if i == state.blockers.form_state.selected { marker = ml_lit("› "); };
+            out.push(ml_pad_line(width, ml_cat(marker, rows[i].label)));
+            i = i + 1;
+        }
+    };
+    if state.blockers.form_state.editing && state.mini.input.len > 0 {
+        out.push(ml_pad_line(width, ml_cat(ml_lit("┃ "), state.mini.input)));
+    };
+    if state.blockers.form_state.error.len > 0 {
+        out.push(ml_pad_line(width, state.blockers.form_state.error));
+    };
+    return out;
+}
+fn ml_fp_checked(view: &FpView, field: &FpField, value: &JsonT) -> bool {
+    let ai: i64 = fp_answer_idx(view, field.key);
+    if ai < 0 { return false; };
+    match view.answers[ai].value {
+        JsonT::JArray(values) => {
+            let i: i64 = 0;
+            while i < len(values) {
+                if fp_json_eq(&values[i], value) { return true; };
+                i = i + 1;
+            }
+            return false;
+        },
+        _ => { return fp_json_eq(&view.answers[ai].value, value); },
+    };
+}
+fn ml_form_view_lines(width: i64, view: &FpView) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if view.title.len > 0 { out.push(ml_pad_line(width, view.title)); };
+    if !fp_single(view) {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(view.fields) {
+            let label: Str = fp_field_label(&view.fields[i]);
+            if i == view.tab { parts.push(ml_cat(ml_lit("› "), label)); }
+            else { parts.push(ml_cat(ml_lit("  "), label)); };
+            i = i + 1;
+        }
+        if len(view.fields) == view.tab {
+            parts.push(ml_lit("› Submit"));
+        } else {
+            parts.push(ml_lit("  Submit"));
+        };
+        out.push(ml_pad_line(width, ml_join(parts, ml_lit("  "))));
+    };
+    let ci: i64 = fp_current_idx(view);
+    if ci < 0 {
+        let i: i64 = 0;
+        while i < len(view.fields) {
+            out.push(ml_pad_line(width, ml_cat3(
+                fp_field_label(&view.fields[i]), ml_lit(": "),
+                fp_display_value(view, &view.fields[i]))));
+            i = i + 1;
+        }
+        out.push(ml_pad_line(width, ml_lit("› Submit")));
+    } else {
+        let field: FpField = view.fields[ci];
+        out.push(ml_pad_line(width, fp_field_label(&field)));
+        if field.has_description && field.description.len > 0 {
+            out.push(ml_pad_line(width,
+                ml_cat(ml_lit("  "), field.description)));
+        };
+        if fp_textual(&field) {
+            out.push(ml_pad_line(width, ml_cat(ml_lit("┃ "), view.text)));
+        } else {
+            let rows: Vec<FpRow> = fp_rows(&field);
+            let i: i64 = 0;
+            while i < len(rows) {
+                let marker: Str = ml_lit("  ");
+                if i == view.selected { marker = ml_lit("› "); };
+                let box: Str = ml_lit("");
+                if ml_eq(field.type_, ml_lit("multiselect")) {
+                    if ml_fp_checked(view, &field, &rows[i].value) {
+                        box = ml_lit("[x] ");
+                    } else {
+                        box = ml_lit("[ ] ");
+                    };
+                };
+                let line: Str = ml_cat3(marker, box, rows[i].label);
+                if rows[i].has_description && rows[i].description.len > 0 {
+                    line = ml_cat3(line, ml_lit(" - "), rows[i].description);
+                };
+                out.push(ml_pad_line(width, line));
+                i = i + 1;
+            }
+            if fp_has_custom(&field) {
+                if view.editing {
+                    out.push(ml_pad_line(width,
+                        ml_cat(ml_lit("┃ "), view.text)));
+                } else {
+                    let marker: Str = ml_lit("  ");
+                    if view.selected == len(rows) {
+                        marker = ml_lit("› ");
+                    };
+                    out.push(ml_pad_line(width,
+                        ml_cat(marker, ml_lit("Type your own answer"))));
+                };
+            };
+        };
+    };
+    if view.error.len > 0 { out.push(ml_pad_line(width, view.error)); };
+    return out;
+}
+fn ml_blocker_status(blocker: i64) -> Str {
+    if blocker == 1 { return ml_lit("awaiting permission"); };
+    if blocker == 2 { return ml_lit("awaiting form"); };
+    return ml_lit("");
+}
+fn ml_statusline_with(width: i64, state: &MlState, status: Str) -> Str {
+    let mini: MlMini = state.mini;
+    mini.notice = status;
+    mini.status = ml_lit("");
+    return ml_statusline(width, &mini);
+}
+fn ml_footer_lines(width: i64, height: i64, state: &MlState) -> Vec<Str> {
+    let blocker: i64 = ml_footer_view(state);
+    if blocker == 1 {
+        let out: Vec<Str> = ml_permission_lines(width, state);
+        out.push(ml_statusline_with(width, state, ml_blocker_status(1)));
+        return out;
+    };
+    if blocker == 2 {
+        let out: Vec<Str> = Vec::new();
+        if state.has_form_view {
+            out = ml_form_view_lines(width, &state.blockers.form_view);
+        } else {
+            out = ml_form_lines(width, state);
+        };
+        out.push(ml_statusline_with(width, state, ml_blocker_status(2)));
+        return out;
+    };
+    let label: MlOptStr = ml_pending_label(&state.pending);
+    if label.has {
+        let out: Vec<Str> = ml_prompt_lines(width, &state.mini);
+        out.push(ml_statusline_with(width, state, label.text));
+        return out;
+    };
+    return ml_mini_footer_lines(width, &state.mini);
+}
+struct MlOptCursor { has: bool, row: i64, col: i64 }
+fn ml_footer_cursor(width: i64, height: i64, state: &MlState) -> MlOptCursor {
+    let blocker: i64 = ml_footer_view(state);
+    if blocker == 0 {
+        let cursor: MlCursor = ml_prompt_cursor(&state.mini);
+        return MlOptCursor { has: true, row: cursor.row, col: cursor.col };
+    };
+    if blocker == 2 && state.has_form_view {
+        let view: FpView = state.blockers.form_view;
+        let ci: i64 = fp_current_idx(&view);
+        if ci >= 0 && (fp_textual(&view.fields[ci]) || view.editing) {
+            let lines: Vec<Str> = ml_form_view_lines(width, &view);
+            let i: i64 = 0;
+            while i < len(lines) {
+                if lines[i].len >= 4
+                    && ml_eq(str_sub(lines[i], 0, 4), ml_lit("┃ ")) {
+                    return MlOptCursor { has: true, row: i,
+                        col: 2 + ml_text_width(view.text) };
+                };
+                i = i + 1;
+            }
+        };
+    };
+    return MlOptCursor { has: false, row: 0, col: 0 };
+}
+fn ml_scrollback_lines_state(width: i64, state: &MlState) -> Vec<Str> {
+    let out: Vec<Str> = ml_scrollback_lines(width, &state.mini);
+    let live: Vec<MlEntry> = ml_live_entries(state);
+    let i: i64 = 0;
+    while i < len(live) {
+        let lines: Vec<Str> = ml_entry_lines(width, &live[i]);
+        let j: i64 = 0;
+        while j < len(lines) { out.push(lines[j]); j = j + 1; }
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_render_lines(width_in: i64, height_in: i64, state: &MlState) -> Vec<Str> {
+    let width: i64 = width_in;
+    if width < 1 { width = 1; };
+    let height: i64 = height_in;
+    if height < 1 { height = 1; };
+    let footer: Vec<Str> = ml_footer_lines(width, height, state);
+    let body_height: i64 = height - len(footer);
+    if body_height < 0 { body_height = 0; };
+    let body: Vec<Str> = ml_take_last_strs(body_height,
+        ml_scrollback_lines_state(width, state));
+    let out: Vec<Str> = Vec::new();
+    let blanks: i64 = body_height - len(body);
+    let i: i64 = 0;
+    while i < blanks { out.push(ml_pad(width, ml_lit(""))); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(body) { out.push(body[j]); j = j + 1; }
+    let k: i64 = 0;
+    while k < len(footer) { out.push(footer[k]); k = k + 1; }
+    return out;
+}
+fn ml_render(width: i64, height: i64, state: &MlState) -> Str {
+    return ml_join(ml_render_lines(width, height, state), ml_lit("\r\n"));
+}
+fn ml_tick(s: &MlState) -> bool {
+    if ml_is_running(s) { s.frame = s.frame + 1; };
+    return true;
+}
+
+// ---- key step ----
+// key kind: 0 Char 1 Paste 2 Enter 3 Newline 4 Backspace 5 Delete
+// 6 Ctrl_a 7 Ctrl_c 8 Ctrl_d 9 Ctrl_e 10 Ctrl_k 11 Ctrl_l 12 Ctrl_p
+// 13 Ctrl_t 14 Ctrl_u 15 Ctrl_w 16 Ctrl_x 17 Escape 18 Up 19 Down
+// 20 Left 21 Right 22 Word_left 23 Word_right 24 Home 25 End
+// 26 Tab 27 Shift_tab 28 Eof 29 Other
+fn ml_drop_last_cp(text: Str) -> Str {
+    let chars: Vec<Str> = ml_codepoints(text);
+    if len(chars) == 0 { return text; };
+    return ml_join(ml_first_strs(len(chars) - 1, chars), ml_lit(""));
+}
+fn ml_permission_reply_action(reply: MlPermReply) -> MlAction {
+    let action: MlAction = ml_action(16);
+    action.perm_reply = reply;
+    return action;
+}
+fn ml_step_permission_enter(s: &MlState,
+                            footer: MlPermState) -> MlAction {
+    if footer.stage == 2 {
+        let rejected: MlOptPermReply = ml_permission_reject(footer);
+        if rejected.has {
+            s.has_permission = false;
+            return ml_permission_reply_action(rejected.reply);
+        };
+        return ml_action(0);
+    };
+    let run: MlPermRun = ml_permission_run(footer, footer.selected);
+    if run.has_reply {
+        s.has_permission = false;
+        return ml_permission_reply_action(run.reply);
+    };
+    s.blockers.permission_state = run.state;
+    return ml_action(0);
+}
+fn ml_step_permission_nav(s: &MlState, footer: MlPermState,
+                          kind: i64) -> MlAction {
+    if kind == 17 {
+        s.blockers.permission_state = ml_permission_escape(footer);
+    } else if kind == 20 {
+        s.blockers.permission_state =
+            ml_permission_shift(footer, 0 - 1);
+    } else {
+        s.blockers.permission_state = ml_permission_shift(footer, 1);
+    };
+    return ml_action(0);
+}
+fn ml_step_permission(s: &MlState, key: MlKey) -> MlAction {
+    if !s.has_permission {
+        return ml_action(0);
+    };
+    let footer: MlPermState = s.blockers.permission_state;
+    if key.kind == 7 {
+        let rejected: MlOptPermReply = ml_permission_reject(footer);
+        if rejected.has {
+            s.has_permission = false;
+            return ml_permission_reply_action(rejected.reply);
+        };
+        return ml_action(0);
+    };
+    if key.kind == 17 || key.kind == 20 || key.kind == 21 {
+        return ml_step_permission_nav(s, footer, key.kind);
+    };
+    if key.kind == 2 {
+        return ml_step_permission_enter(s, footer);
+    };
+    if key.kind == 4 && footer.stage == 2 {
+        footer.message = ml_drop_last_cp(footer.message);
+        s.blockers.permission_state = footer;
+        return ml_action(0);
+    };
+    if key.kind == 0 && footer.stage == 2 {
+        footer.message = ml_cat(footer.message, key.text);
+        s.blockers.permission_state = footer;
+        return ml_action(0);
+    };
+    return ml_action(0);
+}
+fn ml_form_maybe_reply(s: &MlState) -> MlAction {
+    if s.has_form
+        && (ml_form_confirm(&s.blockers.form, &s.blockers.form_state)
+            || ml_form_single(&s.blockers.form)) {
+        let reply: MlOptFormReply = ml_form_reply(&s.blockers.form, &s.blockers.form_state);
+        if reply.has {
+            s.has_form = false;
+            let action: MlAction = ml_action(17);
+            action.form_reply = reply.reply;
+            return action;
+        };
+    };
+    return ml_action(0);
+}
+fn ml_step_form_enter(s: &MlState) -> MlAction {
+    let footer: MlFormState = s.blockers.form_state;
+    if footer.editing && s.mini.input.len > 0 {
+        footer = ml_form_commit_input(footer, &s.blockers.form,
+            s.mini.input);
+    } else {
+        footer = ml_form_pick(footer, &s.blockers.form);
+    };
+    s.blockers.form_state = footer;
+    s.mini.input = ml_lit("");
+    s.mini.cursor = 0;
+    return ml_form_maybe_reply(s);
+}
+fn ml_step_form(s: &MlState, key: MlKey) -> MlAction {
+    if !s.has_form {
+        return ml_action(0);
+    };
+    if key.kind == 17 {
+        s.has_form = false;
+        return ml_action(19);
+    };
+    if key.kind == 18 {
+        s.blockers.form_state = ml_form_move(s.blockers.form_state, &s.blockers.form, 0 - 1);
+        return ml_action(0);
+    };
+    if key.kind == 19 {
+        s.blockers.form_state = ml_form_move(s.blockers.form_state, &s.blockers.form, 1);
+        return ml_action(0);
+    };
+    if key.kind == 2 {
+        return ml_step_form_enter(s);
+    };
+    if key.kind == 0 && s.blockers.form_state.editing {
+        s.mini.input = ml_cat(s.mini.input, key.text);
+        s.mini.cursor = s.mini.cursor + 1;
+        return ml_action(0);
+    };
+    if key.kind == 4 && s.blockers.form_state.editing {
+        s.mini.input = ml_drop_last_cp(s.mini.input);
+        s.mini.cursor = s.mini.cursor - 1;
+        if s.mini.cursor < 0 { s.mini.cursor = 0; };
+        return ml_action(0);
+    };
+    return ml_action(0);
+}
+fn ml_step_form_view(s: &MlState, key: MlKey) -> MlAction {
+    if !s.has_form_view {
+        return ml_action(0);
+    };
+    let has_key: bool = true;
+    let fp_kind: i64 = 0;
+    let fp_text: Str = ml_lit("");
+    if key.kind == 26 { fp_kind = 0; }
+    else if key.kind == 27 { fp_kind = 1; }
+    else if key.kind == 18 { fp_kind = 2; }
+    else if key.kind == 19 { fp_kind = 3; }
+    else if key.kind == 2 { fp_kind = 4; }
+    else if key.kind == 17 || key.kind == 7 { fp_kind = 6; }
+    else if key.kind == 4 { fp_kind = 7; }
+    else if key.kind == 0 && ml_eq(key.text, ml_lit(" ")) { fp_kind = 5; }
+    else if key.kind == 0 || key.kind == 1 {
+        fp_kind = 8;
+        fp_text = key.text;
+    } else { has_key = false; };
+    if !has_key {
+        return ml_action(0);
+    };
+    let step: FpStep = fp_step_view(s.blockers.form_view,
+        FpKey { kind: fp_kind, text: fp_text });
+    if step.kind != 0 {
+        s.has_form_view = false;
+        s.blockers.form_view = ml_empty_fp_view();
+        let action: MlAction = ml_action(18);
+        action.outcome_kind = step.kind;
+        action.outcome_answers = step.answers;
+        return action;
+    };
+    s.blockers.form_view = step.view;
+    return ml_action(0);
+}
+fn ml_step_key(s: &MlState, now_bits: u64, is_async: bool,
+               key: MlKey) -> MlAction {
+    let blocker: i64 = ml_footer_view(s);
+    if blocker == 1 { return ml_step_permission(s, key); };
+    if blocker == 2 {
+        if s.has_form_view { return ml_step_form_view(s, key); };
+        return ml_step_form(s, key);
+    };
+    if key.kind == 16 {
+        s.leader = true;
+        s.mini.notice = ml_lit("leader: enter to queue");
+        return ml_action(0);
+    };
+    if key.kind == 2 && ml_trim(s.mini.input).len > 0 {
+        let delivery: i64 = 1;
+        if s.leader { delivery = 0; };
+        let text: Str = s.mini.input;
+        let shell: bool = s.mini.mode == 1;
+        s.leader = false;
+        s.mini.input = ml_lit("");
+        s.mini.cursor = 0;
+        s.mini.mode = 0;
+        s.mini.notice = ml_lit("");
+        return ml_submit_text(s, now_bits, true, delivery, shell,
+            false, Vec::new(), text);
+    };
+    if key.kind == 2 && s.mini.input.len == 0 && ml_is_running(s)
+        && len(s.pending) > 0 {
+        let first_id: Str = s.pending[0].message_id;
+        s.leader = false;
+        ml_steer_pending(s, first_id);
+        s.mini.notice = ml_lit("steering queued prompt");
+        let action: MlAction = ml_action(14);
+        action.delivery = 1;
+        return action;
+    };
+    s.leader = false;
+    let stepped_action: MlAction = ml_mini_step(&s.mini, key);
+    let kind: i64 = stepped_action.kind;
+    if kind == 1 {
+        ml_close_state(s);
+        return ml_action(1);
+    };
+    if kind == 8 {
+        if is_async {
+            return ml_action(8);
+        };
+        ml_interrupt_turn(s, now_bits);
+        return ml_action(8);
+    };
+    return stepped_action;
+}
+
+// ---- synchronous run loop (scripted transport host seam) ----
+// Transport step kind: 0 emit event 1 ask permission (scripted
+// keys applied while the blocker is up) 2 present form (scripted
+// keys, engine only) 3 interrupt signal (engine only)
+// 4 main-thread key step while the turn runs (engine only).
+// kind 2/3/4 (present form / interrupt / main-thread key) are
+// engine-only and unported, so their payload fields are not
+// modelled here.
+struct MlTransportStep {
+    kind: i64, event: MlTurnEvent, perm_req: MlPermReq,
+    ask_keys: Vec<MlKey>,
+}
+struct MlTransportScript {
+    steps: Vec<MlTransportStep>, ok: bool, error: Str,
+    has_raise: bool, raise_text: Str,
+}
+struct MlShellScript {
+    output: Str, exit_code: i64, ok: bool, error: Str,
+    has_raise: bool, raise_text: Str,
+}
+fn ml_empty_transport_step() -> MlTransportStep {
+    return MlTransportStep { kind: 0,
+        event: MlTurnEvent { kind: 0, text: ml_lit(""),
+            content: ml_empty_content(), finish_reason: 0,
+            has_detail: false, detail: ml_lit("") },
+        perm_req: ml_empty_perm_req(), ask_keys: Vec::new() };
+}
+struct MlAskReply { decision: i64, has_message: bool, message: Str }
+fn ml_default_ask() -> MlAskReply {
+    return MlAskReply { decision: 2, has_message: true,
+        message: ml_permission_rejected_feedback() };
+}
+struct MlRunResult {
+    action: MlAction, frame_count: i64,
+    settle_count: i64, ask_decisions: Vec<i64>, ask_messages: Vec<Str>,
+    scripts_left: i64, requests: Vec<MlRequest>,
+}
+// One transport call against a script: events fold into state,
+// asks put the blocker up, apply scripted keys, then clear it
+// (ask_with_footer), exactly as the synchronous loop does.
+struct MlTransportResult {
+    ok: bool, error: Str, frame_count: i64,
+    ask_decisions: Vec<i64>, ask_messages: Vec<Str>,
+}
+fn ml_run_transport_script(s: &MlState, now_bits: u64,
+                           script: MlTransportScript) -> MlTransportResult {
+    let frames: i64 = 0;
+    let decisions: Vec<i64> = Vec::new();
+    let messages: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(script.steps) {
+        let step: MlTransportStep = script.steps[i];
+        if step.kind == 0 {
+            ml_on_turn_event(s, step.event);
+            frames = frames + 1;
+        } else if step.kind == 1 {
+            ml_request_permission(s, step.perm_req);
+            frames = frames + 1;
+            let reply: MlAskReply = ml_default_ask();
+            let j: i64 = 0;
+            while j < len(step.ask_keys) {
+                let stepped_action: MlAction =
+                    ml_step_permission(s, step.ask_keys[j]);
+                if stepped_action.kind == 16 {
+                    reply.decision = stepped_action.perm_reply.decision;
+                    reply.has_message = stepped_action.perm_reply.has_message;
+                    reply.message = stepped_action.perm_reply.message;
+                    j = len(step.ask_keys);
+                } else {
+                    j = j + 1;
+                };
+            }
+            decisions.push(reply.decision);
+            if reply.has_message { messages.push(reply.message); }
+            else { messages.push(ml_lit("")); };
+            s.has_permission = false;
+            frames = frames + 1;
+        };
+        i = i + 1;
+    }
+    if script.has_raise {
+        return MlTransportResult { ok: false,
+            error: script.raise_text, frame_count: frames,
+            ask_decisions: decisions, ask_messages: messages };
+    };
+    return MlTransportResult { ok: script.ok,
+        error: script.error, frame_count: frames,
+        ask_decisions: decisions, ask_messages: messages };
+}
+fn ml_run_finish(s: &MlState, now_bits: u64, ok: bool,
+                 error: Str) -> MlFinish {
+    if ok {
+        return ml_finish_turn(s, now_bits);
+    };
+    return ml_fail_turn(s, now_bits, error);
+}
+fn ml_run_loop(s: &MlState, now_bits: u64,
+               scripts: Vec<MlTransportScript>,
+               text: Str) -> MlRunResult {
+    let submitted_action: MlAction = ml_submit_text(s, now_bits,
+        false, 1, false, false, Vec::new(), text);
+    let frames: i64 = 0;
+    let settles: i64 = 0;
+    let decisions: Vec<i64> = Vec::new();
+    let messages: Vec<Str> = Vec::new();
+    let requests: Vec<MlRequest> = Vec::new();
+    let script_index: i64 = 0;
+    while s.queue.has_active && ml_is_running(s) {
+        let prompt: MlPrompt = ml_clone_prompt(&s.queue.active);
+        let request: MlRequest = ml_request_of_prompt(s, &prompt);
+        requests.push(request);
+        frames = frames + 1;
+        let script: MlTransportScript = MlTransportScript {
+            steps: Vec::new(), ok: true, error: ml_lit(""),
+            has_raise: false, raise_text: ml_lit("") };
+        if script_index < len(scripts) {
+            script = scripts[script_index];
+            script_index = script_index + 1;
+        };
+        let result: MlTransportResult =
+            ml_run_transport_script(s, now_bits, script);
+        frames = frames + result.frame_count;
+        let a: i64 = 0;
+        while a < len(result.ask_decisions) {
+            decisions.push(result.ask_decisions[a]);
+            messages.push(result.ask_messages[a]);
+            a = a + 1;
+        }
+        let finished: MlFinish =
+            ml_run_finish(s, now_bits, result.ok, result.error);
+        frames = frames + 1;
+        settles = settles + 1;
+        if !finished.has_next { break; };
+    }
+    return MlRunResult { action: submitted_action,
+        frame_count: frames, settle_count: settles,
+        ask_decisions: decisions, ask_messages: messages,
+        scripts_left: len(scripts) - script_index,
+        requests: requests };
+}
+fn ml_run_shell_command_host(directory: Str, command: Str) -> MlShellResult {
+    panic(9541);
+    return MlShellResult { output: ml_lit(""), exit_code: 127 };
+}
+
+// ---- async engine, synchronous scripted model ----
+// Mutex/cond/thread are modelled by running the turn loop to
+// completion inside maybe_start; scripted transport steps of
+// kind 3/4 model the main thread (interrupt / key step) while
+// the turn runs, and ask/form steps apply scripted keys while
+// the blocker is up (the blocking waiter handshake).
+struct MlPermWaiter {
+    request: MlPermReq, has_reply: bool, decision: i64,
+    has_message: bool, message: Str,
+}
+struct MlFormWaiter {
+    view: FpView, has_outcome: bool, outcome_kind: i64,
+    answers: Vec<JsonTField>,
+}
+// Only the synchronous engine surface is ported (snapshot seq,
+// drain, wait_idle, tick, interrupt, close); the async waiter /
+// script / event-queue fields of the draft model are dropped
+// with the unported engine_submit/step_key/ask/present_form/
+// run_loop/maybe_start (see header GAP list).  drain_events
+// therefore always returns empty here: events are only produced
+// by the unported async loop.
+struct MlEngine {
+    state: MlState, seq: i64, thread_active: bool,
+    interrupt_requested: bool, has_shell_kill: bool,
+    closed: bool, frame_count: i64, settle_count: i64,
+    interrupt_count: i64, kill_count: i64, drain_count: i64,
+}
+fn ml_create_engine(state: &MlState) -> MlEngine {
+    let engine: MlEngine = MlEngine {
+        state: ml_state_of_mini(&state.mini), seq: 0,
+        thread_active: false, interrupt_requested: false,
+        has_shell_kill: false, closed: false, frame_count: 0,
+        settle_count: 0, interrupt_count: 0, kill_count: 0,
+        drain_count: 0 };
+    ml_engine_copy_rest(&engine, state);
+    return engine;
+}
+fn ml_engine_copy_queue(e: &MlEngine, state: &MlState) -> bool {
+    e.state.queue = state.queue;
+    e.state.pending = state.pending;
+    return true;
+}
+fn ml_engine_copy_blockers(e: &MlEngine, state: &MlState) -> bool {
+    e.state.blockers = state.blockers;
+    return true;
+}
+fn ml_engine_copy_rest(e: &MlEngine, state: &MlState) -> bool {
+    ml_engine_copy_queue(e, state);
+    ml_engine_copy_blockers(e, state);
+    e.state.frame = state.frame;
+    e.state.next_id = state.next_id;
+    e.state.leader = state.leader;
+    e.state.has_permission = state.has_permission;
+    e.state.has_form = state.has_form;
+    e.state.has_form_view = state.has_form_view;
+    e.state.has_structured = state.has_structured;
+    e.state.structured = state.structured;
+    e.state.has_turn = state.has_turn;
+    e.state.turn = state.turn;
+    e.state.has_started_at = state.has_started_at;
+    e.state.started_at_bits = state.started_at_bits;
+    e.state.has_last_error = state.has_last_error;
+    e.state.last_error = state.last_error;
+    return true;
+}
+fn ml_engine_snapshot_seq(engine: &MlEngine) -> i64 {
+    return engine.seq;
+}
+fn ml_engine_drain_events(e: &MlEngine) -> Vec<MlAction> {
+    e.drain_count = e.drain_count + 1;
+    return Vec::new();
+}
+fn ml_engine_wait_idle(engine: &MlEngine) -> bool {
+    return !engine.thread_active;
+}
+fn ml_engine_bump(e: &MlEngine) -> bool {
+    e.seq = e.seq + 1;
+    e.frame_count = e.frame_count + 1;
+    return true;
+}
+fn ml_cancel_waiters(e: &MlEngine) -> bool {
+    // No waiters exist in the synchronous model (async ask/form
+    // handshake is unported); interrupt/close still clear the
+    // blocker flags in the state, as the OCaml does.
+    return true;
+}
+fn ml_engine_interrupt(e: &MlEngine) -> bool {
+    let running: bool = ml_is_running(&e.state);
+    if running { e.interrupt_requested = true; };
+    let has_kill: bool = e.has_shell_kill;
+    ml_cancel_waiters(e);
+    e.state.has_permission = false;
+    e.state.has_form_view = false;
+    e.state.blockers.form_view = ml_empty_fp_view();
+    ml_engine_bump(e);
+    if running {
+        e.interrupt_count = e.interrupt_count + 1;
+        if has_kill { e.kill_count = e.kill_count + 1; };
+    };
+    return running;
+}
+fn ml_engine_close(e: &MlEngine) -> bool {
+    let already: bool = e.closed;
+    e.closed = true;
+    let has_kill: bool = e.has_shell_kill;
+    ml_cancel_waiters(e);
+    if !already && has_kill { e.kill_count = e.kill_count + 1; };
+    return true;
+}
+fn ml_engine_tick(e: &MlEngine) -> bool {
+    if ml_is_running(&e.state) {
+        ml_tick(&e.state);
+        ml_engine_bump(e);
+    };
+    return true;
+}
+
+// ---- transport_of_runner (scripted Runner_routing face) ----
+// History is read from the session at call time; emitted
+// events are collected in the result (the emit callback
+// seam), and a runner error installs the normalized
+// structured error in the state slot (set_structured_error).
+struct MlRunnerScript {
+    events: Vec<MlTurnEvent>, ok: bool, error: MlError,
+}
+struct MlRunnerResult {
+    ok: bool, error: Str,
+    events: Vec<MlTurnEvent>,
+    req_session_id: Str, req_agent: Str,
+    req_model_id: Str, req_provider: Str,
+    step: i64, attempt: i64, last_step: bool,
+    system: Vec<Str>, history_count: i64,
+}
+fn ml_transport_of_runner(s: &MlState, agent: Str,
+                          system: Vec<Str>, request: &MlRequest,
+                          script: MlRunnerScript) -> MlRunnerResult {
+    let history_count: i64 = len(s.mini.session.messages);
+    if script.ok {
+        return MlRunnerResult { ok: true, error: ml_lit(""),
+            events: script.events,
+            req_session_id: request.session_id, req_agent: agent,
+            req_model_id: request.model_id,
+            req_provider: request.provider,
+            step: 1, attempt: 1, last_step: false,
+            system: system, history_count: history_count };
+    };
+    s.has_structured = true;
+    s.structured = ml_normalize_error(script.error);
+    return MlRunnerResult { ok: false,
+        error: script.error.message, events: Vec::new(),
+        req_session_id: request.session_id, req_agent: agent,
+        req_model_id: request.model_id,
+        req_provider: request.provider,
+        step: 1, attempt: 1, last_step: false,
+        system: system, history_count: history_count };
+}
