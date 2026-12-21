@@ -5,7 +5,7 @@
 # oracle_src stubs, real threads/socketpairs/temp dirs/sqlite3/
 # openssl). WORK and TMPDIR live under the evidence dir.
 set -u
-REPO="${REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}"
+REPO="${REPO:-$(cd "$(dirname "$0")/../../../.." && pwd)}"
 CRATE="$REPO/sla/crates/machine_link"
 EV="${EVIDENCE:-$HOME/workspace/goals/goal/hidden_files/ococ-port-ah2-evidence/machine_link}"
 WORK="$EV/work/objdiff"
