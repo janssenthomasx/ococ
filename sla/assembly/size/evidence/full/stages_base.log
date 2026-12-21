@@ -1,0 +1,6 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/run/test_sla.off sa=/workspace/work/sla-size/ocaml-sci-orig/_build/default/bin/main.exe basm_env='SA_NO_INLINE=1' as_flags='--reduce-memory-overheads' linker=x86_64-linux-gnu-ld
+[10.0s] assemble_units 10.027917688s
+[217.2s] dump+build-asm phase 207.195159805s
+[440.1s] as+weaken phase 222.822530108s
+[444.6s] runtime 3.589426947s
+[466.1s] LINK FAILED

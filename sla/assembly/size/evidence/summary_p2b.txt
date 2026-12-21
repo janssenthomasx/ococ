@@ -1,0 +1,71 @@
+filename_util sa=59973 s=361878 text=71720 dump=0.04 12560 basm=0.02 15016 as=0.03 9428 run=0.01 10392 rc=0 lines=31
+DIFF0 filename_util 31 lines
+env_util sa=64522 s=393744 text=74249 dump=0.04 12432 basm=0.03 15016 as=0.03 9428 run=0.01 10396 rc=0 lines=8
+DIFF0 env_util 8 lines
+json sa=924099 s=3845518 text=693808 dump=0.06 18340 basm=0.14 34748 as=0.22 71124 run=0.02 10804 rc=0 lines=18
+DIFF0 json 18 lines
+p2b/fuzzy.s: Assembler messages:
+p2b/fuzzy.s:377: Warning: mnemonic suffix used with `mov'
+p2b/fuzzy.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+p2b/fuzzy.s:378: Warning: mnemonic suffix used with `mov'
+p2b/fuzzy.s:439: Warning: mnemonic suffix used with `mov'
+p2b/fuzzy.s:501: Warning: mnemonic suffix used with `mov'
+p2b/fuzzy.s:511: Warning: mnemonic suffix used with `mov'
+fuzzy sa=2541788 s=11530851 text=2107230 dump=0.14 25684 basm=0.44 81796 as=0.67 204728 run=7.53 737920 rc=0 lines=69211
+DIFF0 fuzzy 69211 lines
+qr sa=525592 s=2823904 text=519350 dump=0.07 15288 basm=0.11 28204 as=0.17 52564 run=1.81 936736 rc=0 lines=865
+DIFF0 qr 865 lines
+x25519 sa=248289 s=854780 text=176123 dump=0.08 14736 basm=0.05 19744 as=0.06 19540 run=0.15 10912 rc=0 lines=21
+DIFF0 x25519 21 lines
+mime sa=230370 s=1438676 text=301805 dump=0.06 14352 basm=0.08 21672 as=0.10 32980 run=0.04 11100 rc=0 lines=168
+DIFF0 mime 168 lines
+p2b/tui_input.s: Assembler messages:
+p2b/tui_input.s:377: Warning: mnemonic suffix used with `mov'
+p2b/tui_input.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+p2b/tui_input.s:378: Warning: mnemonic suffix used with `mov'
+p2b/tui_input.s:439: Warning: mnemonic suffix used with `mov'
+p2b/tui_input.s:501: Warning: mnemonic suffix used with `mov'
+p2b/tui_input.s:511: Warning: mnemonic suffix used with `mov'
+tui_input sa=6117719 s=27938495 text=5147453 dump=0.31 46560 basm=1.02 174360 as=1.56 510552 run=2.17 361740 rc=0 lines=8172
+DIFF0 tui_input 8172 lines
+config_load sa=5737773 s=40468454 text=7575940 dump=0.53 55996 basm=1.39 204276 as=2.39 759820 run=0.55 89500 rc=0 lines=350
+DIFF0 config_load 350 lines
+sqlite_store sa=6958291 s=33834791 text=6656385 dump=0.50 57136 basm=1.33 203024 as=1.99 683152 run=0.60 68724 rc=0 lines=772
+DIFF0 sqlite_store 772 lines
+tui_wiring sa=5422780 s=34505679 text=7153688 dump=0.44 66568 basm=1.47 201720 as=1.97 747376 run=0.46 42068 rc=0 lines=964
+DIFF0 tui_wiring 964 lines
+p2b/generate_ops.s: Assembler messages:
+p2b/generate_ops.s:389: Warning: mnemonic suffix used with `mov'
+p2b/generate_ops.s:389: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+p2b/generate_ops.s:390: Warning: mnemonic suffix used with `mov'
+p2b/generate_ops.s:451: Warning: mnemonic suffix used with `mov'
+p2b/generate_ops.s:513: Warning: mnemonic suffix used with `mov'
+generate_ops sa=13530220 s=83585417 text=16305405 dump=1.08 105216 basm=3.23 455124 as=4.65 1665844 run=1.08 111592 rc=0 lines=341
+DIFF0 generate_ops 341 lines
+runner_routing sa=6290455 s=55397687 text=10901212 dump=0.60 76012 basm=2.03 263096 as=3.08 1130672 run=1.94 451836 rc=0 lines=1862
+DIFF0 runner_routing 1862 lines
+mcp sa=6167898 s=33477788 text=6515654 dump=0.54 55168 basm=1.28 198904 as=1.90 666840 run=0.74 121960 rc=0 lines=561
+DIFF0 mcp 561 lines
+mini sa=5539709 s=25423978 text=4986486 dump=0.37 47240 basm=1.09 155756 as=1.51 507000 run=0.40 44756 rc=0 lines=565
+DIFF0 mini 565 lines
+tui_slash sa=496557 s=2628957 text=500333 dump=0.06 15504 basm=0.10 27032 as=0.16 51796 run=0.08 21076 rc=0 lines=306
+DIFF0 tui_slash 306 lines
+session_store sa=1733320 s=8754642 text=1793180 dump=0.14 24568 basm=0.39 64444 as=0.56 185556 run=0.23 31544 rc=0 lines=896
+DIFF0 session_store 896 lines
+provider_openai sa=9248593 s=67224085 text=13516395 dump=0.70 79728 basm=2.41 338372 as=3.86 1384932 run=25.16 1734604 rc=0 lines=1183
+DIFF0 provider_openai 1183 lines
+message_json sa=2090842 s=10272258 text=2050471 dump=0.18 30132 basm=0.41 72876 as=0.56 205372 run=1.30 851760 rc=0 lines=520
+DIFF0 message_json 520 lines
+tool_edit sa=2963046 s=18640717 text=4235024 dump=0.28 42244 basm=0.99 121876 as=1.10 430236 run=0.67 68028 rc=0 lines=3325
+DIFF0 tool_edit 3325 lines
+tool_patch sa=3655320 s=14004834 text=3112325 dump=0.29 37696 basm=0.74 104412 as=0.87 308208 run=2.87 545564 rc=0 lines=2208
+DIFF0 tool_patch 2208 lines
+server_handlers sa=7675943 s=51704295 text=10356986 dump=0.75 86116 basm=2.12 286416 as=2.98 1053540 run=1.13 187048 rc=0 lines=1260
+DIFF0 server_handlers 1260 lines
+jsonc_edit sa=1257467 s=5538539 text=1008122 dump=0.12 20608 basm=0.20 44424 as=0.32 102356 run=0.05 11512 rc=0 lines=140
+DIFF0 jsonc_edit 140 lines
+tui_dialogs sa=3185487 s=14722577 text=2844058 dump=0.15 31440 basm=0.56 99324 as=0.81 284256 run=3.00 530712 rc=0 lines=4861
+DIFF0 tui_dialogs 4861 lines
+session_runner sa=900225 s=4394563 text=896114 dump=0.10 18756 basm=0.20 37488 as=0.26 94036 run=0.09 14680 rc=0 lines=217
+DIFF0 session_runner 217 lines
+DONE

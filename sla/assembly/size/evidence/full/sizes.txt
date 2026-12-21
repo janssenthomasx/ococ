@@ -1,0 +1,8 @@
+685185528 full/base/opencode-sla
+196541088 full/p1/opencode-sla
+167752560 full/p2/opencode-sla
+166657920 full/p2b/opencode-sla
+base 680477096	    664	1065376176	1745853936	680f9df0	full/base/opencode-sla
+p1 191490059	    664	1065376176	1256866899	4aea4453	full/p1/opencode-sla
+p2 162879143	    664	1065376176	1228255983	4935b2ef	full/p2/opencode-sla
+p2b 161779199	    664	1065376176	1227156039	4924ea47	full/p2b/opencode-sla

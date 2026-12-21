@@ -1,0 +1,44 @@
+From ee40c1a4019231755f980c84ea265b26a54ca7fe Mon Sep 17 00:00:00 2001
+From: Janssen Thomas <janssenthomasx@gmail.com>
+Date: Mon, 21 Dec 2026 14:26:29 +0000
+Subject: [PATCH] build-asm: COMDAT + no-inline for SLA phase 2/2b helpers
+ (__sla_move_, __sla_release_, __sla_reldup_)
+
+---
+ lib/emit_asm.ml   | 3 ++-
+ lib/inline_asm.ml | 5 ++++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/lib/emit_asm.ml b/lib/emit_asm.ml
+index 0f69ab1..8f4bbc6 100644
+--- a/lib/emit_asm.ml
++++ b/lib/emit_asm.ml
+@@ -139049,7 +139049,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+                    && String.sub n 0 (String.length p) = p
+                  in
+                  pre "__sla_deepcopy_" || pre "__sla_vcopy_"
+-                 || pre "__sla_release_" || pre "__sla_reldup_")
++                 || pre "__sla_release_" || pre "__sla_reldup_"
++                 || pre "__sla_move_")
+            in
+            if comdat then begin
+              let l = fn_label fsig in
+diff --git a/lib/inline_asm.ml b/lib/inline_asm.ml
+index 3398566..fa69622 100644
+--- a/lib/inline_asm.ml
++++ b/lib/inline_asm.ml
+@@ -273,7 +273,10 @@ let is_sla_copy_helper =
+           String.length n > String.length p
+           && String.sub n 0 (String.length p) = p
+         in
+-        pre "__sla_deepcopy_" || pre "__sla_vcopy_")
++        pre "__sla_deepcopy_" || pre "__sla_vcopy_"
++        (* phase 2/2b: shared byte-move and release helpers *)
++        || pre "__sla_move_" || pre "__sla_release_"
++        || pre "__sla_reldup_")
+ 
+ let rec check_inlineable plan (s : func_sig) =
+   let reject r = (None, Some r) in
+-- 
+2.47.3
+
