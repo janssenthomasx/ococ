@@ -3348,12 +3348,30 @@ fn sq_blob_dir_of(host: &SqHost, store: &SqStore) -> Str {
 
 struct SqExternalizeRes {
     ok: bool,
-    stored: SqMessage,
+    stored: SqPackedMsg,
     blobs: Vec<SqBlob>,
     error: SqError,
 }
 
-fn sq_externalize_for_store(host: &SqHost, store: &SqStore, message: SqMessage) -> SqExternalizeRes {
+fn sq_ext_res_empty(ok: bool, stored: SqPackedMsg, error: SqError) -> SqExternalizeRes {
+    return SqExternalizeRes {
+        ok: ok,
+        stored: stored,
+        blobs: Vec::new(),
+        error: error,
+    };
+}
+
+fn sq_ext_res_blobs(stored: SqPackedMsg, blobs: Vec<SqBlob>) -> SqExternalizeRes {
+    return SqExternalizeRes {
+        ok: true,
+        stored: stored,
+        blobs: blobs,
+        error: SqError::SqSqlite(sq_s("")),
+    };
+}
+
+fn sq_externalize_for_store(host: &SqHost, store: &SqStore, message: &SqMessage) -> SqExternalizeRes {
     let dir: Str = sq_blob_dir_of(host, store);
     host.host_log.push(sq_cat3(
         sq_cat3(sq_s("externalize enabled="),
@@ -3362,39 +3380,23 @@ fn sq_externalize_for_store(host: &SqHost, store: &SqStore, message: SqMessage) 
         dir,
         sq_cat(sq_s(" id="), message.id)));
     if !store.media_blob {
-        return SqExternalizeRes {
-            ok: true,
-            stored: message,
-            blobs: Vec::new(),
-            error: SqError::SqSqlite(sq_s("")),
-        };
+        return sq_ext_res_empty(true, sq_pack_message(message),
+            SqError::SqSqlite(sq_s("")));
     };
     if host.ext_pos >= len(host.ext_script) {
-        return SqExternalizeRes {
-            ok: true,
-            stored: message,
-            blobs: Vec::new(),
-            error: SqError::SqSqlite(sq_s("")),
-        };
+        return sq_ext_res_empty(true, sq_pack_message(message),
+            SqError::SqSqlite(sq_s("")));
     };
     let script: SqExtScript = host.ext_script[host.ext_pos];
     host.ext_pos = host.ext_pos + 1;
     if script.kind == 1 {
-        return SqExternalizeRes {
-            ok: false,
-            stored: message,
-            blobs: Vec::new(),
-            error: SqError::SqSqlite(script.error),
-        };
+        return sq_ext_res_empty(false, sq_pack_message(message),
+            SqError::SqSqlite(script.error));
     };
-    let stored: SqMessage = message;
+    let blobs: Vec<SqBlob> = script.blobs;
+    let stored: SqPackedMsg = sq_pack_message(message);
     stored.refs = script.refs;
-    return SqExternalizeRes {
-        ok: true,
-        stored: stored,
-        blobs: script.blobs,
-        error: SqError::SqSqlite(sq_s("")),
-    };
+    return sq_ext_res_blobs(stored, blobs);
 }
 
 fn sq_is_hash(value: Str) -> bool {
@@ -3408,7 +3410,7 @@ fn sq_is_hash(value: Str) -> bool {
     return true;
 }
 
-fn sq_blob_refs_sql(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, stored: SqMessage, blobs: Vec<SqBlob>) -> Str {
+fn sq_blob_refs_sql(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, stored: &SqMessage, blobs: &Vec<SqBlob>) -> Str {
     let now: i64 = sq_now_ms(host);
     let statements: Vec<Str> = Vec::new();
     let r: i64 = 0;
@@ -4012,72 +4014,100 @@ fn sq_opt_int64_sql(value: Option<i64>) -> Str {
     };
 }
 
-fn sq_session_of_row(host: &SqHost, row: SqRow) -> SqSessionRes {
-    let fields: Vec<Option<Str>> = row.fields;
+fn sq_sor_head(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     if len(fields) != 37 {
-        return SqSessionRes::SqErrSession(
-            SqError::SqDecode(sq_s("bad session row")));
+        return Some(SqError::SqDecode(sq_s("bad session row")));
     };
-    let id: Str = match fields[0] {
-        Some(v) => { v },
-        None => {
-            return SqSessionRes::SqErrSession(
-                SqError::SqDecode(sq_s("bad session row")));
-        }
+    match fields[0] {
+        Some(v) => { session.id = v; },
+        None => { return Some(SqError::SqDecode(sq_s("bad session row"))); }
     };
-    let project_id: Str = match fields[1] {
-        Some(v) => { v },
-        None => {
-            return SqSessionRes::SqErrSession(
-                SqError::SqDecode(sq_s("bad session row")));
-        }
+    match fields[1] {
+        Some(v) => { session.project_id = v; },
+        None => { return Some(SqError::SqDecode(sq_s("bad session row"))); }
     };
-    let directory: Str = match fields[7] {
-        Some(v) => { v },
-        None => {
-            return SqSessionRes::SqErrSession(
-                SqError::SqDecode(sq_s("bad session row")));
-        }
+    match fields[7] {
+        Some(v) => { session.location.directory = v; },
+        None => { return Some(SqError::SqDecode(sq_s("bad session row"))); }
     };
+    return None;
+}
+
+fn sq_sor_model(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     let model_res: SqModelOptRes = sq_model_of_sql(fields[26]);
-    if !model_res.ok { return SqSessionRes::SqErrSession(model_res.error); };
+    if !model_res.ok { return Some(model_res.error); };
+    session.model = model_res.model;
+    return None;
+}
+
+fn sq_sor_metadata(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     let metadata_res: SqMetadataOptRes = sq_metadata_of_sql(fields[16]);
-    if !metadata_res.ok {
-        return SqSessionRes::SqErrSession(metadata_res.error);
-    };
+    if !metadata_res.ok { return Some(metadata_res.error); };
+    session.metadata = sq_metadata_text_of_res(&metadata_res);
+    return None;
+}
+
+fn sq_sor_revert(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     let revert_res: SqRevertOptRes = sq_revert_of_sql(fields[23]);
-    if !revert_res.ok { return SqSessionRes::SqErrSession(revert_res.error); };
+    if !revert_res.ok { return Some(revert_res.error); };
+    session.revert = sq_revert_text_of_res(&revert_res);
+    return None;
+}
+
+fn sq_sor_permissions(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     let permissions_res: SqJsonOptRes = sq_json_of_sql(fields[24]);
-    if !permissions_res.ok {
-        return SqSessionRes::SqErrSession(permissions_res.error);
-    };
+    if !permissions_res.ok { return Some(permissions_res.error); };
+    session.permissions = sq_json_text_of_res(&permissions_res);
+    return None;
+}
+
+fn sq_sor_times(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
     let created_res: SqIntRes = sq_int64_of_text(fields[27]);
-    let time_created: i64 = match created_res {
-        SqIntRes::SqOkInt(v) => { v },
-        SqIntRes::SqErrInt(error) => { return SqSessionRes::SqErrSession(error); }
+    match created_res {
+        SqIntRes::SqOkInt(v) => { session.time_created = v; },
+        SqIntRes::SqErrInt(error) => { return Some(error); }
     };
     let updated_res: SqIntRes = sq_int64_of_text(fields[28]);
-    let time_updated: i64 = match updated_res {
-        SqIntRes::SqOkInt(v) => { v },
-        SqIntRes::SqErrInt(error) => { return SqSessionRes::SqErrSession(error); }
+    match updated_res {
+        SqIntRes::SqOkInt(v) => { session.time_updated = v; },
+        SqIntRes::SqErrInt(error) => { return Some(error); }
     };
     let busy_res: SqOptI64Res = sq_opt_int64(fields[29]);
-    if !busy_res.ok { return SqSessionRes::SqErrSession(busy_res.error); };
+    if !busy_res.ok { return Some(busy_res.error); };
+    session.time_busy = busy_res.value;
     let idle_res: SqOptI64Res = sq_opt_int64(fields[30]);
-    if !idle_res.ok { return SqSessionRes::SqErrSession(idle_res.error); };
+    if !idle_res.ok { return Some(idle_res.error); };
+    session.time_idle = idle_res.value;
     let viewed_res: SqOptI64Res = sq_opt_int64(fields[31]);
-    if !viewed_res.ok { return SqSessionRes::SqErrSession(viewed_res.error); };
+    if !viewed_res.ok { return Some(viewed_res.error); };
+    session.time_viewed = viewed_res.value;
     let archived_res: SqOptI64Res = sq_opt_int64(fields[34]);
-    if !archived_res.ok {
-        return SqSessionRes::SqErrSession(archived_res.error);
+    if !archived_res.ok { return Some(archived_res.error); };
+    session.time_archived = archived_res.value;
+    session.cost_bits = sq_float_bits_or_0(fields[17]);
+    session.tokens = SqTokens {
+        input: sq_int_or_0(fields[18]),
+        output: sq_int_or_0(fields[19]),
+        reasoning: sq_int_or_0(fields[20]),
+        cache_read: sq_int_or_0(fields[21]),
+        cache_write: sq_int_or_0(fields[22]),
     };
-    let fork: Option<SqFork> = None;
+    return None;
+}
+
+fn sq_sor_rest(fields: &Vec<Option<Str>>, session: &SqSession) {
+    session.parent_id = fields[3];
+    session.agent = fields[25];
+    session.outcome = fields[32];
+    session.title = fields[9];
+    session.location.workspace_id = fields[2];
+    session.subpath = fields[8];
     let boundary: Option<SqForkBoundary> = sq_fork_boundary_of_sql(fields[5]);
     match fields[4] {
         Some(session_id) => {
             match boundary {
                 Some(boundary) => {
-                    fork = Some(SqFork {
+                    session.fork = Some(SqFork {
                         session_id: session_id,
                         boundary_type: boundary.boundary_type,
                         boundary_message_id: boundary.boundary_message_id,
@@ -4088,37 +4118,53 @@ fn sq_session_of_row(host: &SqHost, row: SqRow) -> SqSessionRes {
         },
         None => {}
     };
-    let session: SqSession = sq_session_create(host, id);
-    session.parent_id = fields[3];
-    session.fork = fork;
-    session.project_id = project_id;
-    session.agent = fields[25];
-    session.model = model_res.model;
-    session.cost_bits = sq_float_bits_or_0(fields[17]);
-    session.tokens = SqTokens {
-        input: sq_int_or_0(fields[18]),
-        output: sq_int_or_0(fields[19]),
-        reasoning: sq_int_or_0(fields[20]),
-        cache_read: sq_int_or_0(fields[21]),
-        cache_write: sq_int_or_0(fields[22]),
+}
+
+fn sq_sor_build(fields: &Vec<Option<Str>>, session: &SqSession) -> Option<SqError> {
+    match sq_sor_head(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
     };
-    session.outcome = fields[32];
-    session.title = fields[9];
-    session.location = SqLocation {
-        directory: directory,
-        workspace_id: fields[2],
+    match sq_sor_model(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
     };
-    session.subpath = fields[8];
-    session.metadata = sq_metadata_text_of_res(&metadata_res);
-    session.permissions = sq_json_text_of_res(&permissions_res);
-    session.revert = sq_revert_text_of_res(&revert_res);
-    session.time_created = time_created;
-    session.time_updated = time_updated;
-    session.time_busy = busy_res.value;
-    session.time_idle = idle_res.value;
-    session.time_viewed = viewed_res.value;
-    session.time_archived = archived_res.value;
+    match sq_sor_metadata(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    match sq_sor_revert(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    match sq_sor_permissions(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    match sq_sor_times(fields, session) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    sq_sor_rest(fields, session);
+    return None;
+}
+
+fn sq_session_of_row(host: &SqHost, row: &SqRow) -> SqSessionRes {
+    let session: SqSession = sq_empty_session();
+    match sq_sor_build(&row.fields, &session) {
+        Some(error) => { return SqSessionRes::SqErrSession(error); },
+        None => {}
+    };
     return SqSessionRes::SqOkSession(session);
+}
+
+fn sq_session_opt_of_row(host: &SqHost, row: &SqRow) -> SqSessionOptRes {
+    let session: SqSession = sq_empty_session();
+    match sq_sor_build(&row.fields, &session) {
+        Some(error) => { return SqSessionOptRes::SqErrSessionOpt(error); },
+        None => {}
+    };
+    return sq_session_opt_ok(&session);
 }
 
 fn sq_int_or_0(value: Option<Str>) -> i64 {
@@ -4184,7 +4230,11 @@ fn sq_set(name: string, value: Str) -> SqSet {
     return SqSet { name: sq_s(name), value: value };
 }
 
-fn sq_session_sets(location: Option<SqSessionLocation>, session: SqSession) -> Vec<SqSet> {
+fn sq_sets_push(sets: &Vec<SqSet>, name: string, value: Str) {
+    sets.push(sq_set(name, value));
+}
+
+fn sq_session_sets(location: &Option<SqSessionLocation>, session: &SqSession) -> Vec<SqSet> {
     let project_id: Str = session.project_id;
     let directory: Str = session.location.directory;
     let workspace_id: Option<Str> = session.location.workspace_id;
@@ -4207,37 +4257,124 @@ fn sq_session_sets(location: Option<SqSessionLocation>, session: SqSession) -> V
         Some(_) => {}
     };
     if !skip_location {
-        sets.push(sq_set("project_id", sq_sql_text(project_id)));
-        sets.push(sq_set("workspace_id", sq_sql_text_opt(workspace_id)));
-        sets.push(sq_set("directory", sq_sql_text(directory)));
-        sets.push(sq_set("path", sq_sql_text_opt(path)));
+        sq_sets_push(&sets, "project_id", sq_sql_text(project_id));
+        sq_sets_push(&sets, "workspace_id", sq_sql_text_opt(workspace_id));
+        sq_sets_push(&sets, "directory", sq_sql_text(directory));
+        sq_sets_push(&sets, "path", sq_sql_text_opt(path));
     };
-    sets.push(sq_set("parent_id", sq_sql_text_opt(session.parent_id)));
+    sq_sets_push(&sets, "parent_id", sq_sql_text_opt(session.parent_id));
     let fork_session_id: Option<Str> = match session.fork {
         Some(fork) => { Some(fork.session_id) },
         None => { None }
     };
-    sets.push(sq_set("fork_session_id", sq_sql_text_opt(fork_session_id)));
-    sets.push(sq_set("fork_boundary", sq_fork_boundary_to_sql(session.fork)));
-    sets.push(sq_set("title", sq_sql_text_opt(session.title)));
-    sets.push(sq_set("metadata", sq_metadata_to_sql(session.metadata)));
-    sets.push(sq_set("cost", sr_g6(f64_from_bits(session.cost_bits))));
-    sets.push(sq_set("tokens_input", sq_sql_int(session.tokens.input)));
-    sets.push(sq_set("tokens_output", sq_sql_int(session.tokens.output)));
-    sets.push(sq_set("tokens_reasoning", sq_sql_int(session.tokens.reasoning)));
-    sets.push(sq_set("tokens_cache_read", sq_sql_int(session.tokens.cache_read)));
-    sets.push(sq_set("tokens_cache_write", sq_sql_int(session.tokens.cache_write)));
-    sets.push(sq_set("revert", sq_revert_to_sql(session.revert)));
-    sets.push(sq_set("permission", sq_sql_text_opt(session.permissions)));
-    sets.push(sq_set("agent", sq_sql_text_opt(session.agent)));
-    sets.push(sq_set("model", sq_model_to_sql(session.model)));
-    sets.push(sq_set("time_updated", sq_sql_int64(session.time_updated)));
-    sets.push(sq_set("time_busy", sq_opt_int64_sql(session.time_busy)));
-    sets.push(sq_set("time_idle", sq_opt_int64_sql(session.time_idle)));
-    sets.push(sq_set("time_viewed", sq_opt_int64_sql(session.time_viewed)));
-    sets.push(sq_set("idle_outcome", sq_sql_text_opt(session.outcome)));
-    sets.push(sq_set("time_archived", sq_opt_int64_sql(session.time_archived)));
+    sq_sets_push(&sets, "fork_session_id", sq_sql_text_opt(fork_session_id));
+    sq_sets_push(&sets, "fork_boundary", sq_fork_boundary_to_sql(session.fork));
+    sq_sets_push(&sets, "title", sq_sql_text_opt(session.title));
+    sq_sets_push(&sets, "metadata", sq_metadata_to_sql(session.metadata));
+    sq_sets_push(&sets, "cost", sr_g6(f64_from_bits(session.cost_bits)));
+    sq_sets_push(&sets, "tokens_input", sq_sql_int(session.tokens.input));
+    sq_sets_push(&sets, "tokens_output", sq_sql_int(session.tokens.output));
+    sq_sets_push(&sets, "tokens_reasoning", sq_sql_int(session.tokens.reasoning));
+    sq_sets_push(&sets, "tokens_cache_read", sq_sql_int(session.tokens.cache_read));
+    sq_sets_push(&sets, "tokens_cache_write", sq_sql_int(session.tokens.cache_write));
+    sq_sets_push(&sets, "revert", sq_revert_to_sql(session.revert));
+    sq_sets_push(&sets, "permission", sq_sql_text_opt(session.permissions));
+    sq_sets_push(&sets, "agent", sq_sql_text_opt(session.agent));
+    sq_sets_push(&sets, "model", sq_model_to_sql(session.model));
+    sq_sets_push(&sets, "time_updated", sq_sql_int64(session.time_updated));
+    sq_sets_push(&sets, "time_busy", sq_opt_int64_sql(session.time_busy));
+    sq_sets_push(&sets, "time_idle", sq_opt_int64_sql(session.time_idle));
+    sq_sets_push(&sets, "time_viewed", sq_opt_int64_sql(session.time_viewed));
+    sq_sets_push(&sets, "idle_outcome", sq_sql_text_opt(session.outcome));
+    sq_sets_push(&sets, "time_archived", sq_opt_int64_sql(session.time_archived));
     return sets;
+}
+
+fn sq_session_clone(session: &SqSession) -> SqSession {
+    return session;
+}
+
+fn sq_session_ok_of(session: &SqSession) -> SqSessionRes {
+    return SqSessionRes::SqOkSession(sq_session_clone(session));
+}
+
+fn sq_sets_assignments(sets: &Vec<SqSet>) -> Vec<Str> {
+    let assignments: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sets) {
+        assignments.push(sq_cat3(sets[i].name, sq_s(" = "), sets[i].value));
+        i = i + 1;
+    }
+    return assignments;
+}
+
+fn sq_sets_names_values(sets: &Vec<SqSet>, names: &Vec<Str>, values: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(sets) {
+        names.push(sets[i].name);
+        values.push(sets[i].value);
+        i = i + 1;
+    }
+}
+
+fn sq_put_finish(result: &SqLinesRes, session: &SqSession) -> SqSessionRes {
+    return match result {
+        SqLinesRes::SqOkLines(_) => { sq_session_ok_of(session) },
+        SqLinesRes::SqErrLines(error) => { SqSessionRes::SqErrSession(error) }
+    };
+}
+
+fn sq_put_update(host: &SqHost, store: &SqStore, location: &Option<SqSessionLocation>, session: &SqSession) -> SqSessionRes {
+    let sets: Vec<SqSet> = sq_session_sets(location, session);
+    match location {
+        Some(loc) => {
+            sq_sets_push(&sets, "slug", sq_sql_text(loc.slug));
+            sq_sets_push(&sets, "version", sq_sql_text(loc.version));
+        },
+        None => {}
+    };
+    let script: Str = sq_cat3(sq_s("UPDATE session_v2 SET "),
+        sq_join(sq_sets_assignments(&sets), sq_s(", ")),
+        sq_cat3(sq_s(" WHERE id = "), sq_sql_text(session.id), sq_s(";")));
+    let result: SqLinesRes = sq_exec(host, store, script);
+    return sq_put_finish(&result, session);
+}
+
+fn sq_loc_some(loc: &SqSessionLocation) -> Option<SqSessionLocation> {
+    return Some(loc);
+}
+
+fn sq_put_insert(host: &SqHost, store: &SqStore, loc: &SqSessionLocation, session: &SqSession) -> SqSessionRes {
+    let loc_opt: Option<SqSessionLocation> = sq_loc_some(loc);
+    let sets: Vec<SqSet> = sq_session_sets(&loc_opt, session);
+    sq_sets_push(&sets, "id", sq_sql_text(session.id));
+    sq_sets_push(&sets, "slug", sq_sql_text(loc.slug));
+    sq_sets_push(&sets, "version", sq_sql_text(loc.version));
+    sq_sets_push(&sets, "time_created", sq_sql_int64(session.time_created));
+    let names: Vec<Str> = Vec::new();
+    let values: Vec<Str> = Vec::new();
+    sq_sets_names_values(&sets, &names, &values);
+    let script: Str = sq_cat3(
+        sq_cat3(sq_s("INSERT INTO session_v2 ("),
+            sq_join(names, sq_s(", ")),
+            sq_s(") VALUES (")),
+        sq_join(values, sq_s(", ")),
+        sq_s(");"));
+    let result: SqLinesRes = sq_exec(host, store, script);
+    return sq_put_finish(&result, session);
+}
+
+fn sq_put_dispatch(host: &SqHost, store: &SqStore, location: &Option<SqSessionLocation>, session: &SqSession, present: bool) -> SqSessionRes {
+    if present {
+        return sq_put_update(host, store, location, session);
+    };
+    return match location {
+        None => {
+            SqSessionRes::SqErrSession(SqError::SqInvalid(
+                sq_s("session_location is required to insert a new session row (project_id, directory, slug, version are NOT NULL)")))
+        },
+        Some(loc) => { sq_put_insert(host, store, &loc, session) }
+    };
 }
 
 fn sq_put_session(host: &SqHost, store: &SqStore, location: Option<SqSessionLocation>, session: SqSession) -> SqSessionRes {
@@ -4246,62 +4383,7 @@ fn sq_put_session(host: &SqHost, store: &SqStore, location: Option<SqSessionLoca
         SqBoolRes::SqOkBool(v) => { v },
         SqBoolRes::SqErrBool(error) => { return SqSessionRes::SqErrSession(error); }
     };
-    if present {
-        let sets: Vec<SqSet> = sq_session_sets(location, session);
-        match location {
-            Some(loc) => {
-                sets.push(sq_set("slug", sq_sql_text(loc.slug)));
-                sets.push(sq_set("version", sq_sql_text(loc.version)));
-            },
-            None => {}
-        };
-        let assignments: Vec<Str> = Vec::new();
-        let i: i64 = 0;
-        while i < len(sets) {
-            assignments.push(sq_cat3(sets[i].name, sq_s(" = "), sets[i].value));
-            i = i + 1;
-        }
-        let script: Str = sq_cat3(sq_s("UPDATE session_v2 SET "),
-            sq_join(assignments, sq_s(", ")),
-            sq_cat3(sq_s(" WHERE id = "), sq_sql_text(session.id), sq_s(";")));
-        let result: SqLinesRes = sq_exec(host, store, script);
-        return match result {
-            SqLinesRes::SqOkLines(_) => { SqSessionRes::SqOkSession(session) },
-            SqLinesRes::SqErrLines(error) => { SqSessionRes::SqErrSession(error) }
-        };
-    };
-    return match location {
-        None => {
-            SqSessionRes::SqErrSession(SqError::SqInvalid(
-                sq_s("session_location is required to insert a new session row (project_id, directory, slug, version are NOT NULL)")))
-        },
-        Some(loc) => {
-            let sets: Vec<SqSet> = sq_session_sets(Some(loc), session);
-            sets.push(sq_set("id", sq_sql_text(session.id)));
-            sets.push(sq_set("slug", sq_sql_text(loc.slug)));
-            sets.push(sq_set("version", sq_sql_text(loc.version)));
-            sets.push(sq_set("time_created", sq_sql_int64(session.time_created)));
-            let names: Vec<Str> = Vec::new();
-            let values: Vec<Str> = Vec::new();
-            let i: i64 = 0;
-            while i < len(sets) {
-                names.push(sets[i].name);
-                values.push(sets[i].value);
-                i = i + 1;
-            }
-            let script: Str = sq_cat3(
-                sq_cat3(sq_s("INSERT INTO session_v2 ("),
-                    sq_join(names, sq_s(", ")),
-                    sq_s(") VALUES (")),
-                sq_join(values, sq_s(", ")),
-                sq_s(");"));
-            let result: SqLinesRes = sq_exec(host, store, script);
-            match result {
-                SqLinesRes::SqOkLines(_) => { SqSessionRes::SqOkSession(session) },
-                SqLinesRes::SqErrLines(error) => { SqSessionRes::SqErrSession(error) }
-            }
-        }
-    };
+    return sq_put_dispatch(host, store, &location, &session, present);
 }
 
 // ---------- message SQL (lines 1419-1490) ----------
@@ -4311,38 +4393,45 @@ struct SqMessageData {
     parts: Vec<SqPart>,
 }
 
-fn sq_message_data_sql(message: SqMessage) -> SqMessageData {
-    let json: SqMsgJson = sq_message_to_json(message);
-    let fields: Vec<SqMsgField> = match json {
-        SqMsgJson::SqJObject(fields) => { fields },
-        _ => { Vec::new() }
-    };
-    let kept: Vec<SqMsgField> = Vec::new();
+fn sq_mds_kept(fields: &Vec<SqMsgField>, kept: &Vec<SqMsgField>) {
     let i: i64 = 0;
     while i < len(fields) {
         if !sq_eq(fields[i].key, sq_s("id"))
             && !sq_eq(fields[i].key, sq_s("type")) {
-            kept.push(fields[i]);
+            sq_msgfield_push_at(kept, fields, i);
         };
         i = i + 1;
     }
+}
+
+fn sq_mds_blank_content(kept: &Vec<SqMsgField>) {
+    let j: i64 = 0;
+    while j < len(kept) {
+        if sq_eq(kept[j].key, sq_s("content")) {
+            kept[j] = SqMsgField {
+                key: kept[j].key,
+                value: SqMsgJson::SqJArray(Vec::new()),
+            };
+        };
+        j = j + 1;
+    }
+}
+
+fn sq_mds_parts(message: &SqMessage, parts: &Vec<SqPart>) {
+    let k: i64 = 0;
+    while k < len(message.content) {
+        sq_part_push_at(parts, &message.content, k);
+        k = k + 1;
+    }
+}
+
+fn sq_mds_build(fields: &Vec<SqMsgField>, message: &SqMessage) -> SqMessageData {
+    let kept: Vec<SqMsgField> = Vec::new();
+    sq_mds_kept(fields, &kept);
     let parts: Vec<SqPart> = Vec::new();
     if message.kind == 1 && len(message.content) > 0 {
-        let j: i64 = 0;
-        while j < len(kept) {
-            if sq_eq(kept[j].key, sq_s("content")) {
-                kept[j] = SqMsgField {
-                    key: kept[j].key,
-                    value: SqMsgJson::SqJArray(Vec::new()),
-                };
-            };
-            j = j + 1;
-        }
-        let k: i64 = 0;
-        while k < len(message.content) {
-            parts.push(message.content[k]);
-            k = k + 1;
-        }
+        sq_mds_blank_content(&kept);
+        sq_mds_parts(message, &parts);
     };
     return SqMessageData {
         data: sq_msg_json_to_string(SqMsgJson::SqJObject(kept)),
@@ -4350,7 +4439,18 @@ fn sq_message_data_sql(message: SqMessage) -> SqMessageData {
     };
 }
 
-fn sq_part_insert_sql(session_id: Str, message_id: Str, ordinal: i64, part: SqPart, time_created: i64, time_updated: i64) -> Str {
+fn sq_message_data_sql(message: &SqMessage) -> SqMessageData {
+    let json: SqMsgJson = sq_message_to_json(message);
+    return match json {
+        SqMsgJson::SqJObject(fields) => { sq_mds_build(&fields, message) },
+        _ => {
+            let empty: Vec<SqMsgField> = Vec::new();
+            sq_mds_build(&empty, message)
+        }
+    };
+}
+
+fn sq_part_insert_sql(session_id: Str, message_id: Str, ordinal: i64, part: &SqPart, time_created: i64, time_updated: i64) -> Str {
     let call_id: Option<Str> = None;
     if part.kind == 3 { call_id = Some(part.tool_id); };
     let values: Vec<Str> = Vec::new();
@@ -4368,7 +4468,7 @@ fn sq_part_insert_sql(session_id: Str, message_id: Str, ordinal: i64, part: SqPa
         sq_s(");"));
 }
 
-fn sq_message_insert_sql(session_id: Str, seq: i64, message: SqMessage) -> Str {
+fn sq_message_insert_sql(session_id: Str, seq: i64, message: &SqMessage) -> Str {
     let data_parts: SqMessageData = sq_message_data_sql(message);
     let values: Vec<Str> = Vec::new();
     values.push(sq_sql_text(message.id));
@@ -4386,7 +4486,7 @@ fn sq_message_insert_sql(session_id: Str, seq: i64, message: SqMessage) -> Str {
     let i: i64 = 0;
     while i < len(data_parts.parts) {
         part_sqls.push(sq_part_insert_sql(session_id, message.id, i,
-            data_parts.parts[i], message.time_created, message.time_created));
+            &data_parts.parts[i], message.time_created, message.time_created));
         i = i + 1;
     }
     return sq_cat(head, sq_join(part_sqls, sq_s("\n")));
@@ -4494,7 +4594,7 @@ fn sq_asset_columns() -> Vec<Str> {
     return columns;
 }
 
-fn sq_extract_drafts(host: &SqHost, message: SqMessage, directory: Str) -> Vec<SqDraft> {
+fn sq_extract_drafts(host: &SqHost, message: &SqMessage, directory: Str) -> Vec<SqDraft> {
     let home_text: Str = match host.home {
         Some(home) => { home },
         None => { sq_s("<none>") }
@@ -4561,7 +4661,7 @@ fn sq_blob_column(session_id: Str, column: Str, hash: Str) -> Str {
             sq_s(" ORDER BY b.time_created ASC LIMIT 1)")));
 }
 
-fn sq_asset_rows_sql(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, message: SqMessage) -> Str {
+fn sq_asset_rows_sql(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, message: &SqMessage) -> Str {
     let dir_info: SqSessionDir = sq_session_dir(host, store, session_id);
     let environment_id: Str = match dir_info.workspace_id {
         Some(id) => { id },
@@ -4863,7 +4963,7 @@ fn sq_filter_asset_rows(rows: Vec<SqRow>) -> Vec<SqAssetRow> {
     return out;
 }
 
-fn sq_saved_replace(store: &SqStore, session_id: Str, message: SqMessage, seq: i64) {
+fn sq_saved_replace(store: &SqStore, session_id: Str, message: &SqMessage, seq: i64) {
     let i: i64 = 0;
     let found: bool = false;
     while i < len(store.saved) {
@@ -4910,20 +5010,12 @@ fn sq_saved_mark_session(store: &SqStore, session_id: Str) {
     };
 }
 
-fn sq_append_message(host: &SqHost, store: &SqStore, session_id: Str, message: SqMessage) -> SqIntRes {
-    let present_res: SqBoolRes = sq_exists(host, store, sq_s("session_v2"), session_id);
-    let present: bool = match present_res {
-        SqBoolRes::SqOkBool(v) => { v },
-        SqBoolRes::SqErrBool(error) => { return SqIntRes::SqErrInt(error); }
-    };
-    if !present {
-        return SqIntRes::SqErrInt(SqError::SqNotFound(session_id));
-    };
+fn sq_append_seq(host: &SqHost, store: &SqStore, session_id: Str) -> SqIntRes {
     let row_res: SqRowOptRes = sq_query_one(host, store,
         sq_columns1("COALESCE(MAX(seq), -1) + 1"),
         sq_cat(sq_s("FROM session_message WHERE session_id = "),
             sq_sql_text(session_id)));
-    let seq_res: SqIntRes = match row_res {
+    return match row_res {
         SqRowOptRes::SqErrRowOpt(error) => { SqIntRes::SqErrInt(error) },
         SqRowOptRes::SqOkRowOpt(row) => {
             match row {
@@ -4941,26 +5033,25 @@ fn sq_append_message(host: &SqHost, store: &SqStore, session_id: Str, message: S
             }
         }
     };
-    let seq: i64 = match seq_res {
-        SqIntRes::SqOkInt(v) => { v },
-        SqIntRes::SqErrInt(error) => { return SqIntRes::SqErrInt(error); }
-    };
-    let externalized: SqExternalizeRes =
-        sq_externalize_for_store(host, store, message);
-    if !externalized.ok { return SqIntRes::SqErrInt(externalized.error); };
-    let stored: SqMessage = externalized.stored;
+}
+
+fn sq_append_script(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, ext: &SqExternalizeRes) -> Str {
+    let stored: SqMessage = sq_unpack_message(&ext.stored);
     let script: Str = sq_cat(sq_s("BEGIN IMMEDIATE;\n"),
-        sq_message_insert_sql(session_id, seq, stored));
+        sq_message_insert_sql(session_id, seq, &stored));
     script = sq_cat3(script, sq_s("\n"),
-        sq_blob_refs_sql(host, store, session_id, seq, stored,
-            externalized.blobs));
+        sq_blob_refs_sql(host, store, session_id, seq, &stored,
+            &ext.blobs));
     script = sq_cat3(script, sq_s("\n"),
-        sq_asset_rows_sql(host, store, session_id, seq, stored));
+        sq_asset_rows_sql(host, store, session_id, seq, &stored));
     script = sq_cat3(script, sq_s("\nUPDATE session_v2 SET time_updated = "),
         sq_sql_int64(sq_now_ms(host)));
     script = sq_cat3(script, sq_s(" WHERE id = "), sq_sql_text(session_id));
     script = sq_cat(script, sq_s(";\nCOMMIT;"));
-    let result: SqLinesRes = sq_exec(host, store, script);
+    return script;
+}
+
+fn sq_append_finish(host: &SqHost, store: &SqStore, session_id: Str, seq: i64, message: &SqMessage, result: &SqLinesRes) -> SqIntRes {
     return match result {
         SqLinesRes::SqErrLines(error) => { SqIntRes::SqErrInt(error) },
         SqLinesRes::SqOkLines(_) => {
@@ -4972,149 +5063,274 @@ fn sq_append_message(host: &SqHost, store: &SqStore, session_id: Str, message: S
     };
 }
 
-fn sq_decode_message_row(host: &SqHost, store: &SqStore, row: SqRow) -> SqMessageRes {
-    let f: Vec<Option<Str>> = row.fields;
-    if len(f) != 5 {
-        return SqMessageRes::SqErrMessage(
-            SqError::SqDecode(sq_s("bad session_message row")));
+fn sq_append_message(host: &SqHost, store: &SqStore, session_id: Str, message: SqMessage) -> SqIntRes {
+    let present_res: SqBoolRes = sq_exists(host, store, sq_s("session_v2"), session_id);
+    let present: bool = match present_res {
+        SqBoolRes::SqOkBool(v) => { v },
+        SqBoolRes::SqErrBool(error) => { return SqIntRes::SqErrInt(error); }
     };
-    let id: Str = match f[0] {
-        Some(v) => { v },
+    if !present {
+        return SqIntRes::SqErrInt(SqError::SqNotFound(session_id));
+    };
+    let seq: i64 = match sq_append_seq(host, store, session_id) {
+        SqIntRes::SqOkInt(v) => { v },
+        SqIntRes::SqErrInt(error) => { return SqIntRes::SqErrInt(error); }
+    };
+    let externalized: SqExternalizeRes =
+        sq_externalize_for_store(host, store, &message);
+    if !externalized.ok { return SqIntRes::SqErrInt(externalized.error); };
+    let script: Str =
+        sq_append_script(host, store, session_id, seq, &externalized);
+    let result: SqLinesRes = sq_exec(host, store, script);
+    return sq_append_finish(host, store, session_id, seq, &message, &result);
+}
+
+struct SqDmrHead {
+    id: Str,
+    type_name: Str,
+    data: Str,
+}
+
+fn sq_dmr_head(f: &Vec<Option<Str>>, head: &SqDmrHead) -> Option<SqError> {
+    if len(f) != 5 {
+        return Some(SqError::SqDecode(sq_s("bad session_message row")));
+    };
+    match f[0] {
+        Some(v) => { head.id = v; },
         None => {
-            return SqMessageRes::SqErrMessage(
-                SqError::SqDecode(sq_s("bad session_message row")));
+            return Some(SqError::SqDecode(sq_s("bad session_message row")));
         }
     };
     match f[1] {
         Some(_) => {},
         None => {
-            return SqMessageRes::SqErrMessage(
-                SqError::SqDecode(sq_s("bad session_message row")));
+            return Some(SqError::SqDecode(sq_s("bad session_message row")));
         }
     };
-    let type_name: Str = match f[2] {
-        Some(v) => { v },
+    match f[2] {
+        Some(v) => { head.type_name = v; },
         None => {
-            return SqMessageRes::SqErrMessage(
-                SqError::SqDecode(sq_s("bad session_message row")));
+            return Some(SqError::SqDecode(sq_s("bad session_message row")));
         }
     };
-    let data: Str = match f[4] {
-        Some(v) => { v },
+    match f[4] {
+        Some(v) => { head.data = v; },
         None => {
-            return SqMessageRes::SqErrMessage(
-                SqError::SqDecode(sq_s("bad session_message row")));
+            return Some(SqError::SqDecode(sq_s("bad session_message row")));
         }
     };
+    return None;
+}
+
+fn sq_dmr_part_one(part_rows: &Vec<SqRow>, i: i64, parts: &Vec<SqPart>) -> Option<SqError> {
+    let fields: &Vec<Option<Str>> = &part_rows[i].fields;
+    let part_data: Str = sq_s("");
+    let bad: bool = false;
+    if len(fields) == 1 {
+        let field0: Option<Str> = fields[0];
+        match field0 {
+            Some(v) => { part_data = v; },
+            None => { bad = true; }
+        };
+    } else {
+        bad = true;
+    };
+    if bad {
+        return Some(SqError::SqDecode(sq_s("bad session_part row")));
+    };
+    let parsed: SqMsgJsonRes = sq_msg_json_of_string(part_data);
+    if !parsed.ok { return Some(SqError::SqDecode(parsed.error)); };
+    let part_res: SqPartRes = sq_part_of_json(parsed.value);
+    if !part_res.ok { return Some(SqError::SqDecode(part_res.error)); };
+    sq_part_push(parts, &part_res.part);
+    return None;
+}
+
+struct SqPartsRes {
+    ok: bool,
+    parts: Vec<SqPart>,
+    error: SqError,
+}
+
+fn sq_parts_err(error: SqError) -> SqPartsRes {
+    return SqPartsRes { ok: false, parts: Vec::new(), error: error };
+}
+
+fn sq_parts_ok(parts: Vec<SqPart>) -> SqPartsRes {
+    return SqPartsRes {
+        ok: true,
+        parts: parts,
+        error: SqError::SqDecode(sq_s("")),
+    };
+}
+
+fn sq_dmr_parts(host: &SqHost, store: &SqStore, id: Str) -> SqPartsRes {
     let parts_res: SqRowsRes = sq_query(host, store, sq_columns1("data"),
         sq_cat3(sq_s("FROM session_part WHERE message_id = "),
             sq_sql_text(id), sq_s(" ORDER BY ordinal ASC")));
     let part_rows: Vec<SqRow> = match parts_res {
         SqRowsRes::SqOkRows(rows) => { rows },
-        SqRowsRes::SqErrRows(error) => { return SqMessageRes::SqErrMessage(error); }
+        SqRowsRes::SqErrRows(error) => { return sq_parts_err(error); }
     };
-    // fold_right: last row decoded first, errors surface in
-    // that order; parts keep row order.
     let parts: Vec<SqPart> = Vec::new();
     let i: i64 = len(part_rows) - 1;
     while i >= 0 {
-        let fields: Vec<Option<Str>> = part_rows[i].fields;
-        let part_data: Str = sq_s("");
-        let bad: bool = false;
-        if len(fields) == 1 {
-            match fields[0] {
-                Some(v) => { part_data = v; },
-                None => { bad = true; }
-            };
-        } else {
-            bad = true;
+        match sq_dmr_part_one(&part_rows, i, &parts) {
+            Some(error) => { return sq_parts_err(error); },
+            None => {}
         };
-        if bad {
-            return SqMessageRes::SqErrMessage(
-                SqError::SqDecode(sq_s("bad session_part row")));
-        };
-        let parsed: SqMsgJsonRes = sq_msg_json_of_string(part_data);
-        if !parsed.ok {
-            return SqMessageRes::SqErrMessage(SqError::SqDecode(parsed.error));
-        };
-        let part_res: SqPartRes = sq_part_of_json(parsed.value);
-        if !part_res.ok {
-            return SqMessageRes::SqErrMessage(SqError::SqDecode(part_res.error));
-        };
-        parts.push(part_res.part);
         i = i - 1;
     }
-    // reverse parts back to row order
     let ordered_parts: Vec<SqPart> = Vec::new();
     let j: i64 = len(parts) - 1;
     while j >= 0 {
-        ordered_parts.push(parts[j]);
+        sq_part_push_at(&ordered_parts, &parts, j);
         j = j - 1;
     }
+    return sq_parts_ok(ordered_parts);
+}
+
+fn sq_dmr_inline(fields: &Vec<SqMsgField>, inline_items: &Vec<SqMsgJson>) {
+    let idx: i64 = sq_msg_find_index(fields, sq_s("content"));
+    if idx >= 0 {
+        match fields[idx].value {
+            SqMsgJson::SqJArray(items) => {
+                let k: i64 = 0;
+                while k < len(items) {
+                    sq_msgjson_push(inline_items, &items[k]);
+                    k = k + 1;
+                }
+            },
+            _ => {}
+        };
+    };
+}
+
+fn sq_dmr_content(ordered_parts: &Vec<SqPart>, inline_items: &Vec<SqMsgJson>, content: &Vec<SqMsgJson>) {
+    let k: i64 = 0;
+    while k < len(ordered_parts) {
+        content.push(sq_part_to_json(ordered_parts[k]));
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < len(inline_items) {
+        sq_msgjson_push(content, &inline_items[m]);
+        m = m + 1;
+    }
+}
+
+fn sq_msgfield_push_value(out: &Vec<SqMsgField>, key: string, value: SqMsgJson) {
+    out.push(sq_msg_field(key, value));
+}
+
+fn sq_dmr_merged(fields: &Vec<SqMsgField>, ordered_parts: &Vec<SqPart>, merged: &Vec<SqMsgField>) {
+    if len(ordered_parts) == 0 {
+        let k: i64 = 0;
+        while k < len(fields) {
+            sq_msgfield_push_at(merged, fields, k);
+            k = k + 1;
+        }
+        return;
+    };
+    let inline_items: Vec<SqMsgJson> = Vec::new();
+    sq_dmr_inline(fields, &inline_items);
+    let content: Vec<SqMsgJson> = Vec::new();
+    sq_dmr_content(ordered_parts, &inline_items, &content);
+    sq_msgfield_push_value(merged, "content", SqMsgJson::SqJArray(content));
+    let n: i64 = 0;
+    while n < len(fields) {
+        if !sq_eq(fields[n].key, sq_s("content")) {
+            sq_msgfield_push_at(merged, fields, n);
+        };
+        n = n + 1;
+    }
+}
+
+fn sq_dmr_wrap(res: &SqMessageOfJsonRes) -> SqMessageRes {
+    if !res.ok {
+        return SqMessageRes::SqErrMessage(SqError::SqDecode(res.error));
+    };
+    return SqMessageRes::SqOkMessage(sq_msg_clone(&res.message));
+}
+
+fn sq_dmr_finish(merged: Vec<SqMsgField>, id: Str, type_name: Str) -> SqMessageRes {
+    sq_msgfield_push_str(&merged, "id", id);
+    sq_msgfield_push_str(&merged, "type", type_name);
+    let message_res: SqMessageOfJsonRes =
+        sq_message_of_json(SqMsgJson::SqJObject(merged));
+    return sq_dmr_wrap(&message_res);
+}
+
+fn sq_dmr_from_fields(fields: &Vec<SqMsgField>, ordered_parts: &Vec<SqPart>, id: Str, type_name: Str) -> SqMessageRes {
+    let merged: Vec<SqMsgField> = Vec::new();
+    sq_dmr_merged(fields, ordered_parts, &merged);
+    return sq_dmr_finish(merged, id, type_name);
+}
+
+fn sq_message_err_of(error: &SqError) -> SqMessageRes {
+    return SqMessageRes::SqErrMessage(error);
+}
+
+fn sq_dmr_not_object() -> SqMessageRes {
+    return SqMessageRes::SqErrMessage(SqError::SqDecode(
+        sq_s("session_message.data is not an object")));
+}
+
+fn sq_msgjson_is_object(value: &SqMsgJson) -> bool {
+    return match value {
+        SqMsgJson::SqJObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn sq_dmr_of_object(parsed: &SqMsgJsonRes, ordered_parts: &Vec<SqPart>, id: Str, type_name: Str) -> SqMessageRes {
+    match parsed.value {
+        SqMsgJson::SqJObject(fields) => {
+            return sq_dmr_from_fields(&fields, ordered_parts, id, type_name);
+        },
+        _ => {}
+    };
+    return sq_dmr_not_object();
+}
+
+fn sq_dmr_of_parsed(parsed: &SqMsgJsonRes, ordered_parts: &Vec<SqPart>, id: Str, type_name: Str) -> SqMessageRes {
+    if sq_msgjson_is_object(&parsed.value) {
+        return sq_dmr_of_object(parsed, ordered_parts, id, type_name);
+    };
+    return sq_dmr_not_object();
+}
+
+fn sq_dmr_from_data(data: Str, ordered_parts: &Vec<SqPart>, id: Str, type_name: Str) -> SqMessageRes {
     let parsed: SqMsgJsonRes = sq_msg_json_of_string(data);
     if !parsed.ok {
         return SqMessageRes::SqErrMessage(SqError::SqDecode(parsed.error));
     };
-    let fields: Vec<SqMsgField> = match parsed.value {
-        SqMsgJson::SqJObject(fields) => { fields },
-        _ => {
-            return SqMessageRes::SqErrMessage(SqError::SqDecode(
-                sq_s("session_message.data is not an object")));
-        }
+    return sq_dmr_of_parsed(&parsed, ordered_parts, id, type_name);
+}
+
+fn sq_dmr_head_new() -> SqDmrHead {
+    return SqDmrHead {
+        id: sq_s(""),
+        type_name: sq_s(""),
+        data: sq_s(""),
     };
-    let merged: Vec<SqMsgField> = Vec::new();
-    if len(ordered_parts) == 0 {
-        let k: i64 = 0;
-        while k < len(fields) {
-            merged.push(fields[k]);
-            k = k + 1;
-        }
-    } else {
-        let inline_items: Vec<SqMsgJson> = Vec::new();
-        let content_found: Option<SqMsgJson> = sq_msg_find(fields, sq_s("content"));
-        match content_found {
-            Some(content_json) => {
-                match content_json {
-                    SqMsgJson::SqJArray(items) => {
-                let k: i64 = 0;
-                while k < len(items) {
-                    inline_items.push(items[k]);
-                    k = k + 1;
-                }
-                    },
-                    _ => {}
-                };
-            },
-            None => {}
-        };
-        let content: Vec<SqMsgJson> = Vec::new();
-        let k: i64 = 0;
-        while k < len(ordered_parts) {
-            content.push(sq_part_to_json(ordered_parts[k]));
-            k = k + 1;
-        }
-        let m: i64 = 0;
-        while m < len(inline_items) {
-            content.push(inline_items[m]);
-            m = m + 1;
-        }
-        merged.push(sq_msg_field("content", SqMsgJson::SqJArray(content)));
-        let n: i64 = 0;
-        while n < len(fields) {
-            if !sq_eq(fields[n].key, sq_s("content")) {
-                merged.push(fields[n]);
-            };
-            n = n + 1;
-        }
+}
+
+fn sq_dmr_with_parts(host: &SqHost, store: &SqStore, head: &SqDmrHead) -> SqMessageRes {
+    let parts_res: SqPartsRes = sq_dmr_parts(host, store, head.id);
+    if !parts_res.ok { return sq_message_err_of(&parts_res.error); };
+    return sq_dmr_from_data(head.data, &parts_res.parts, head.id,
+        head.type_name);
+}
+
+fn sq_decode_message_row(host: &SqHost, store: &SqStore, row: &SqRow) -> SqMessageRes {
+    let head: SqDmrHead = sq_dmr_head_new();
+    let head_error: Option<SqError> = sq_dmr_head(&row.fields, &head);
+    match head_error {
+        Some(error) => { return SqMessageRes::SqErrMessage(error); },
+        None => {}
     };
-    merged.push(sq_msg_field("id", SqMsgJson::SqJString(id)));
-    merged.push(sq_msg_field("type", SqMsgJson::SqJString(type_name)));
-    let message_res: SqMessageOfJsonRes =
-        sq_message_of_json(SqMsgJson::SqJObject(merged));
-    if !message_res.ok {
-        return SqMessageRes::SqErrMessage(SqError::SqDecode(message_res.error));
-    };
-    return SqMessageRes::SqOkMessage(message_res.message);
+    return sq_dmr_with_parts(host, store, &head);
 }
 
 // ---------- asset catch-up (lines 1892-2131) ----------
@@ -5255,12 +5471,12 @@ fn sq_session_unchecked_message_ids(host: &SqHost, store: &SqStore, session_id: 
                     match row.fields[0] {
                         Some(id) => {
                             let decoded: SqMessageRes =
-                                sq_decode_message_row(host, store, row);
+                                sq_decode_message_row(host, store, &row);
                             match decoded {
                                 SqMessageRes::SqErrMessage(_) => {},
                                 SqMessageRes::SqOkMessage(message) => {
                                     let drafts: Vec<SqDraft> =
-                                        sq_extract_drafts(host, message,
+                                        sq_extract_drafts(host, &message,
                                             dir_info.directory);
                                     let pending_home: bool =
                                         sq_eq(message.type_name, sq_s("assistant"))
@@ -5382,7 +5598,7 @@ fn sq_catch_up_session_assets(host: &SqHost, store: &SqStore, session_id: Str) -
     let undecodable: bool = false;
     let i: i64 = 0;
     while i < len(rows2) && !undecodable {
-        let decoded: SqMessageRes = sq_decode_message_row(host, store, rows2[i]);
+        let decoded: SqMessageRes = sq_decode_message_row(host, store, &rows2[i]);
         match decoded {
             SqMessageRes::SqOkMessage(_) => {},
             SqMessageRes::SqErrMessage(_) => { undecodable = true; }
@@ -5417,11 +5633,11 @@ fn sq_catch_up_session_assets(host: &SqHost, store: &SqStore, session_id: Str) -
                     match sq_int_of_string_opt(seq_text) {
                         Some(seq) => {
                             let decoded: SqMessageRes =
-                                sq_decode_message_row(host, store, row);
+                                sq_decode_message_row(host, store, &row);
                             match decoded {
                                 SqMessageRes::SqOkMessage(message) => {
                                     inserts.push(sq_asset_rows_sql(host, store,
-                                        session_id, seq, message));
+                                        session_id, seq, &message));
                                 },
                                 SqMessageRes::SqErrMessage(_) => {}
                             };
@@ -5535,17 +5751,47 @@ fn sq_find_asset_row(rows: Vec<SqAssetRow>, id: Str) -> Option<SqAssetRow> {
 // ---------- messages CRUD (lines 2132-2247) ----------
 
 // order: 0 asc, 1 desc.
-fn sq_messages(host: &SqHost, store: &SqStore, session_id: Str, order: i64, limit: Option<i64>, type_name: Option<Str>) -> SqMessageListRes {
-    let present_res: SqBoolRes = sq_exists(host, store, sq_s("session_v2"), session_id);
-    let present: bool = match present_res {
-        SqBoolRes::SqOkBool(v) => { v },
-        SqBoolRes::SqErrBool(error) => {
-            return SqMessageListRes::SqErrMessages(error);
-        }
+fn sq_messages_ok(messages: Vec<SqMessage>) -> SqMessageListRes {
+    return SqMessageListRes::SqOkMessages(messages);
+}
+
+fn sq_messages_reversed(messages: &Vec<SqMessage>) -> Vec<SqMessage> {
+    let ordered: Vec<SqMessage> = Vec::new();
+    let j: i64 = len(messages) - 1;
+    while j >= 0 {
+        sq_msg_push_at(&ordered, messages, j);
+        j = j - 1;
+    }
+    return ordered;
+}
+
+fn sq_messages_push_of_decoded(decoded: &SqMessageRes, messages: &Vec<SqMessage>) -> Option<SqError> {
+    return match decoded {
+        SqMessageRes::SqOkMessage(message) => {
+            sq_msg_push(messages, &message);
+            None
+        },
+        SqMessageRes::SqErrMessage(error) => { Some(error) }
     };
-    if !present {
-        return SqMessageListRes::SqErrMessages(SqError::SqNotFound(session_id));
-    };
+}
+
+fn sq_messages_build(host: &SqHost, store: &SqStore, rows: &Vec<SqRow>) -> SqMessageListRes {
+    let messages: Vec<SqMessage> = Vec::new();
+    let i: i64 = len(rows) - 1;
+    while i >= 0 {
+        let decoded: SqMessageRes = sq_decode_message_row(host, store, &rows[i]);
+        let push_error: Option<SqError> =
+            sq_messages_push_of_decoded(&decoded, &messages);
+        match push_error {
+            Some(error) => { return SqMessageListRes::SqErrMessages(error); },
+            None => {}
+        };
+        i = i - 1;
+    }
+    return sq_messages_ok(sq_messages_reversed(&messages));
+}
+
+fn sq_messages_query(host: &SqHost, store: &SqStore, session_id: Str, order: i64, limit: &Option<i64>, type_name: &Option<Str>) -> SqRowsRes {
     let direction: Str = sq_s("DESC");
     if order == 0 { direction = sq_s("ASC"); };
     let type_filter: Str = match type_name {
@@ -5556,75 +5802,225 @@ fn sq_messages(host: &SqHost, store: &SqStore, session_id: Str, order: i64, limi
         None => { sq_s("") },
         Some(n) => { sq_cat(sq_s(" LIMIT "), sq_sql_int(n)) }
     };
-    let result: SqRowsRes = sq_query(host, store, sq_message_columns(),
+    return sq_query(host, store, sq_message_columns(),
         sq_cat3(sq_s("FROM session_message WHERE session_id = "),
             sq_sql_text(session_id),
             sq_cat3(type_filter, sq_s(" ORDER BY seq "),
                 sq_cat(direction, limit_sql))));
-    let rows: Vec<SqRow> = match result {
-        SqRowsRes::SqOkRows(rows) => { rows },
-        SqRowsRes::SqErrRows(error) => {
-            return SqMessageListRes::SqErrMessages(error);
-        }
+}
+
+fn sq_messages_err(error: &SqError) -> SqMessageListRes {
+    return SqMessageListRes::SqErrMessages(error);
+}
+
+fn sq_rows_is_err(res: &SqRowsRes) -> bool {
+    return match res {
+        SqRowsRes::SqErrRows(_) => { true },
+        SqRowsRes::SqOkRows(_) => { false }
     };
-    let messages: Vec<SqMessage> = Vec::new();
-    let i: i64 = len(rows) - 1;
-    while i >= 0 {
-        let decoded: SqMessageRes = sq_decode_message_row(host, store, rows[i]);
-        match decoded {
-            SqMessageRes::SqOkMessage(message) => { messages.push(message); },
-            SqMessageRes::SqErrMessage(error) => {
-                return SqMessageListRes::SqErrMessages(error);
-            }
+}
+
+fn sq_messages_err_result(result: &SqRowsRes) -> SqMessageListRes {
+    match result {
+        SqRowsRes::SqErrRows(error) => {
+            return sq_messages_err(&error);
+        },
+        SqRowsRes::SqOkRows(_) => {}
+    };
+    return sq_messages_ok(Vec::new());
+}
+
+fn sq_messages_ok_result(host: &SqHost, store: &SqStore, result: &SqRowsRes) -> SqMessageListRes {
+    match result {
+        SqRowsRes::SqOkRows(rows) => {
+            return sq_messages_build(host, store, &rows);
+        },
+        SqRowsRes::SqErrRows(_) => {}
+    };
+    return sq_messages_ok(Vec::new());
+}
+
+fn sq_messages_of_result(host: &SqHost, store: &SqStore, result: &SqRowsRes) -> SqMessageListRes {
+    if sq_rows_is_err(result) {
+        return sq_messages_err_result(result);
+    };
+    return sq_messages_ok_result(host, store, result);
+}
+
+fn sq_messages_present(host: &SqHost, store: &SqStore, session_id: Str) -> SqBoolRes {
+    return sq_exists(host, store, sq_s("session_v2"), session_id);
+}
+
+fn sq_messages_check(host: &SqHost, store: &SqStore, session_id: Str) -> Option<SqError> {
+    return match sq_messages_present(host, store, session_id) {
+        SqBoolRes::SqOkBool(v) => {
+            if v { None } else { Some(SqError::SqNotFound(session_id)) }
+        },
+        SqBoolRes::SqErrBool(error) => { Some(error) }
+    };
+}
+
+fn sq_messages(host: &SqHost, store: &SqStore, session_id: Str, order: i64, limit: Option<i64>, type_name: Option<Str>) -> SqMessageListRes {
+    let check: Option<SqError> = sq_messages_check(host, store, session_id);
+    match check {
+        Some(error) => { return SqMessageListRes::SqErrMessages(error); },
+        None => {}
+    };
+    let result: SqRowsRes =
+        sq_messages_query(host, store, session_id, order, &limit, &type_name);
+    return sq_messages_of_result(host, store, &result);
+}
+
+fn sq_gm_sm_shell() -> SqSessionMessage {
+    return SqSessionMessage {
+        session_id: sq_s(""),
+        message: sq_empty_message(),
+    };
+}
+
+fn sq_gm_shell() -> SqGetMessageRes {
+    return SqGetMessageRes::SqOkGetMessage(Some(sq_gm_sm_shell()));
+}
+
+fn sq_gm_none() -> SqGetMessageRes {
+    return SqGetMessageRes::SqOkGetMessage(None);
+}
+
+fn sq_gm_fill(result: &SqGetMessageRes, session_id: Str, message: &SqMessage) {
+    match result {
+        SqGetMessageRes::SqOkGetMessage(found) => {
+            match found {
+                Some(sm) => {
+                    sm.session_id = session_id;
+                    sq_msg_clone_into(&sm.message, message);
+                },
+                None => {}
+            };
+        },
+        SqGetMessageRes::SqErrGetMessage(_) => {}
+    };
+}
+
+fn sq_gm_ok(session_id: Str, message: &SqMessage) -> SqGetMessageRes {
+    let result: SqGetMessageRes = sq_gm_shell();
+    sq_gm_fill(&result, session_id, message);
+    return result;
+}
+
+fn sq_message_res_is_ok(res: &SqMessageRes) -> bool {
+    return match res {
+        SqMessageRes::SqOkMessage(_) => { true },
+        SqMessageRes::SqErrMessage(_) => { false }
+    };
+}
+
+fn sq_gm_ok_decoded(decoded: &SqMessageRes, session_id: Str) -> SqGetMessageRes {
+    match decoded {
+        SqMessageRes::SqOkMessage(message) => {
+            return sq_gm_ok(session_id, &message);
+        },
+        SqMessageRes::SqErrMessage(_) => {}
+    };
+    return sq_gm_none();
+}
+
+fn sq_gm_err_decoded(decoded: &SqMessageRes) -> SqGetMessageRes {
+    match decoded {
+        SqMessageRes::SqErrMessage(error) => {
+            return sq_gm_err(&error);
+        },
+        SqMessageRes::SqOkMessage(_) => {}
+    };
+    return sq_gm_none();
+}
+
+fn sq_gm_of_decoded(decoded: &SqMessageRes, session_id: Str) -> SqGetMessageRes {
+    if sq_message_res_is_ok(decoded) {
+        return sq_gm_ok_decoded(decoded, session_id);
+    };
+    return sq_gm_err_decoded(decoded);
+}
+
+fn sq_gm_decode(host: &SqHost, store: &SqStore, row: &SqRow, session_id: Str) -> SqGetMessageRes {
+    let decoded: SqMessageRes = sq_decode_message_row(host, store, row);
+    return sq_gm_of_decoded(&decoded, session_id);
+}
+
+fn sq_gm_of_row(host: &SqHost, store: &SqStore, row: &SqRow) -> SqGetMessageRes {
+    if len(row.fields) == 5 {
+        match row.fields[1] {
+            Some(session_id) => {
+                return sq_gm_decode(host, store, row, session_id);
+            },
+            None => {}
         };
-        i = i - 1;
-    }
-    let ordered: Vec<SqMessage> = Vec::new();
-    let j: i64 = len(messages) - 1;
-    while j >= 0 {
-        ordered.push(messages[j]);
-        j = j - 1;
-    }
-    return SqMessageListRes::SqOkMessages(ordered);
+    };
+    return SqGetMessageRes::SqErrGetMessage(SqError::SqDecode(
+        sq_s("bad session_message row")));
+}
+
+fn sq_gm_err(error: &SqError) -> SqGetMessageRes {
+    return SqGetMessageRes::SqErrGetMessage(error);
+}
+
+fn sq_row_opt_is_none(row: &Option<SqRow>) -> bool {
+    return match row {
+        None => { true },
+        Some(_) => { false }
+    };
+}
+
+fn sq_gm_of_row_some(host: &SqHost, store: &SqStore, row: &Option<SqRow>) -> SqGetMessageRes {
+    match row {
+        Some(row) => { return sq_gm_of_row(host, store, &row); },
+        None => {}
+    };
+    return sq_gm_none();
+}
+
+fn sq_gm_of_row_opt(host: &SqHost, store: &SqStore, row: &Option<SqRow>) -> SqGetMessageRes {
+    if sq_row_opt_is_none(row) { return sq_gm_none(); };
+    return sq_gm_of_row_some(host, store, row);
+}
+
+fn sq_row_opt_is_err(res: &SqRowOptRes) -> bool {
+    return match res {
+        SqRowOptRes::SqErrRowOpt(_) => { true },
+        SqRowOptRes::SqOkRowOpt(_) => { false }
+    };
+}
+
+fn sq_gm_err_result(result: &SqRowOptRes) -> SqGetMessageRes {
+    match result {
+        SqRowOptRes::SqErrRowOpt(error) => {
+            return sq_gm_err(&error);
+        },
+        SqRowOptRes::SqOkRowOpt(_) => {}
+    };
+    return sq_gm_none();
+}
+
+fn sq_gm_ok_result(host: &SqHost, store: &SqStore, result: &SqRowOptRes) -> SqGetMessageRes {
+    match result {
+        SqRowOptRes::SqOkRowOpt(row) => {
+            return sq_gm_of_row_opt(host, store, &row);
+        },
+        SqRowOptRes::SqErrRowOpt(_) => {}
+    };
+    return sq_gm_none();
+}
+
+fn sq_gm_of_result(host: &SqHost, store: &SqStore, result: &SqRowOptRes) -> SqGetMessageRes {
+    if sq_row_opt_is_err(result) {
+        return sq_gm_err_result(result);
+    };
+    return sq_gm_ok_result(host, store, result);
 }
 
 fn sq_get_message(host: &SqHost, store: &SqStore, message_id: Str) -> SqGetMessageRes {
     let result: SqRowOptRes = sq_query_one(host, store, sq_message_columns(),
         sq_cat(sq_s("FROM session_message WHERE id = "), sq_sql_text(message_id)));
-    return match result {
-        SqRowOptRes::SqErrRowOpt(error) => { SqGetMessageRes::SqErrGetMessage(error) },
-        SqRowOptRes::SqOkRowOpt(row) => {
-            match row {
-                None => { SqGetMessageRes::SqOkGetMessage(None) },
-                Some(row) => {
-                    let session_id: Option<Str> = None;
-                    if len(row.fields) == 5 { session_id = row.fields[1]; };
-                    match session_id {
-                        Some(session_id) => {
-                            let decoded: SqMessageRes =
-                                sq_decode_message_row(host, store, row);
-                            match decoded {
-                                SqMessageRes::SqOkMessage(message) => {
-                                    SqGetMessageRes::SqOkGetMessage(Some(
-                                        SqSessionMessage {
-                                            session_id: session_id,
-                                            message: message,
-                                        }))
-                                },
-                                SqMessageRes::SqErrMessage(error) => {
-                                    SqGetMessageRes::SqErrGetMessage(error)
-                                }
-                            }
-                        },
-                        None => {
-                            SqGetMessageRes::SqErrGetMessage(SqError::SqDecode(
-                                sq_s("bad session_message row")))
-                        }
-                    }
-                }
-            }
-        }
-    };
+    return sq_gm_of_result(host, store, &result);
 }
 
 fn sq_update_message(host: &SqHost, store: &SqStore, session_id: Str, message: SqMessage) -> SqBoolRes {
@@ -5636,9 +6032,9 @@ fn sq_update_message(host: &SqHost, store: &SqStore, session_id: Str, message: S
     };
     if !present { return SqBoolRes::SqOkBool(false); };
     let externalized: SqExternalizeRes =
-        sq_externalize_for_store(host, store, message);
+        sq_externalize_for_store(host, store, &message);
     if !externalized.ok { return SqBoolRes::SqErrBool(externalized.error); };
-    let stored: SqMessage = externalized.stored;
+    let stored: SqMessage = sq_unpack_message(&externalized.stored);
     let seq: i64 = 0;
     let seq_res: SqRowOptRes = sq_query_one(host, store, sq_columns1("seq"),
         sq_cat(sq_s("FROM session_message WHERE id = "), sq_sql_text(message.id)));
@@ -5660,13 +6056,13 @@ fn sq_update_message(host: &SqHost, store: &SqStore, session_id: Str, message: S
     };
     let old_hashes: Vec<Str> = sq_referenced_hashes(host, store,
         sq_cat(sq_s("r.message_id = "), sq_sql_text(message.id)));
-    let data_parts: SqMessageData = sq_message_data_sql(stored);
+    let data_parts: SqMessageData = sq_message_data_sql(&stored);
     let now: i64 = sq_now_ms(host);
     let part_sqls: Vec<Str> = Vec::new();
     let i: i64 = 0;
     while i < len(data_parts.parts) {
         part_sqls.push(sq_part_insert_sql(session_id, message.id, i,
-            data_parts.parts[i], message.time_created, now));
+            &data_parts.parts[i], message.time_created, now));
         i = i + 1;
     }
     let script: Str = sq_s("BEGIN IMMEDIATE;\nUPDATE session_message SET type = ");
@@ -5686,10 +6082,10 @@ fn sq_update_message(host: &SqHost, store: &SqStore, session_id: Str, message: S
         sq_release_refs_sql(sq_cat(sq_s("message_id = "),
             sq_sql_text(message.id))));
     script = sq_cat3(script, sq_s("\n"),
-        sq_blob_refs_sql(host, store, session_id, seq, stored,
-            externalized.blobs));
+        sq_blob_refs_sql(host, store, session_id, seq, &stored,
+            &externalized.blobs));
     script = sq_cat3(script, sq_s("\n"),
-        sq_asset_rows_sql(host, store, session_id, seq, stored));
+        sq_asset_rows_sql(host, store, session_id, seq, &stored));
     script = sq_cat(script, sq_s("\nCOMMIT;"));
     let result: SqLinesRes = sq_exec(host, store, script);
     return match result {
@@ -5736,7 +6132,7 @@ struct SqIndexedMessage {
 
 struct SqStoredChanged {
     seq: i64,
-    stored: SqMessage,
+    stored: SqPackedMsg,
     blobs: Vec<SqBlob>,
 }
 
@@ -5752,89 +6148,216 @@ fn sq_saved_find(store: &SqStore, session_id: Str, message_id: Str) -> Option<Sq
     return None;
 }
 
-fn sq_save_session(host: &SqHost, store: &SqStore, location: Option<SqSessionLocation>, session: SqSession) -> SqSessionRes {
-    let put_res: SqSessionRes = sq_put_session(host, store, location, session);
-    match put_res {
-        SqSessionRes::SqOkSession(_) => {},
-        SqSessionRes::SqErrSession(error) => {
-            return SqSessionRes::SqErrSession(error);
-        }
+fn sq_msg_push(out: &Vec<SqMessage>, message: &SqMessage) {
+    out.push(sq_msg_clone(message));
+}
+
+fn sq_msg_push_at(out: &Vec<SqMessage>, src: &Vec<SqMessage>, i: i64) {
+    sq_msg_push(out, &src[i]);
+}
+
+fn sq_part_clone(part: &SqPart) -> SqPart {
+    let dst: SqPart = sq_empty_part();
+    dst.kind = part.kind;
+    dst.text = part.text;
+    dst.native = part.native;
+    dst.time_created = part.time_created;
+    dst.time_completed = part.time_completed;
+    dst.provider = part.provider;
+    dst.part_id = part.part_id;
+    dst.encrypted = part.encrypted;
+    dst.part_text = part.part_text;
+    dst.tool_id = part.tool_id;
+    dst.tool_name = part.tool_name;
+    return dst;
+}
+
+fn sq_part_push(out: &Vec<SqPart>, part: &SqPart) {
+    out.push(sq_part_clone(part));
+}
+
+fn sq_part_push_at(out: &Vec<SqPart>, src: &Vec<SqPart>, i: i64) {
+    sq_part_push(out, &src[i]);
+}
+
+fn sq_msgfield_clone(field: &SqMsgField) -> SqMsgField {
+    return SqMsgField { key: field.key, value: field.value };
+}
+
+fn sq_msgfield_push(out: &Vec<SqMsgField>, field: &SqMsgField) {
+    out.push(sq_msgfield_clone(field));
+}
+
+fn sq_msgfield_push_at(out: &Vec<SqMsgField>, src: &Vec<SqMsgField>, i: i64) {
+    sq_msgfield_push(out, &src[i]);
+}
+
+fn sq_msgfield_push_str(out: &Vec<SqMsgField>, key: string, value: Str) {
+    out.push(sq_msg_field(key, SqMsgJson::SqJString(value)));
+}
+
+fn sq_msgjson_clone(value: &SqMsgJson) -> SqMsgJson {
+    return value;
+}
+
+fn sq_msgjson_push(out: &Vec<SqMsgJson>, value: &SqMsgJson) {
+    out.push(sq_msgjson_clone(value));
+}
+
+fn sq_msg_find_index(fields: &Vec<SqMsgField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if sq_eq(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sq_indexed_clone(entry: &SqIndexedMessage) -> SqIndexedMessage {
+    return SqIndexedMessage {
+        seq: entry.seq,
+        message: sq_msg_clone(&entry.message),
     };
-    let session_id: Str = session.id;
-    sq_saved_mark_session(store, session_id);
+}
+
+fn sq_indexed_push_entry(out: &Vec<SqIndexedMessage>, entry: &SqIndexedMessage) {
+    sq_indexed_push_new(out, entry.seq, &entry.message);
+}
+
+fn sq_indexed_shell() -> SqIndexedMessage {
+    return SqIndexedMessage { seq: 0, message: sq_empty_message() };
+}
+
+fn sq_indexed_fill(entry: &SqIndexedMessage, seq: i64, message: &SqMessage) {
+    entry.seq = seq;
+    sq_msg_clone_into(&entry.message, message);
+}
+
+fn sq_indexed_push_new(out: &Vec<SqIndexedMessage>, seq: i64, message: &SqMessage) {
+    out.push(sq_indexed_shell());
+    sq_indexed_fill(&out[len(out) - 1], seq, message);
+}
+
+fn sq_save_indexed(session: &SqSession) -> Vec<SqIndexedMessage> {
     let history: Vec<SqMessage> = sq_session_history(session);
     let indexed: Vec<SqIndexedMessage> = Vec::new();
     let i: i64 = 0;
     while i < len(history) {
-        indexed.push(SqIndexedMessage { seq: i, message: history[i] });
+        sq_indexed_push_new(&indexed, i, &history[i]);
         i = i + 1;
     }
-    // deleted: cache ids not in history. Hashtbl.fold order in
-    // the original is unspecified; cache insertion order is
-    // used here (see GAPS).
+    return indexed;
+}
+
+fn sq_indexed_has_id(indexed: &Vec<SqIndexedMessage>, message_id: Str) -> bool {
+    let j: i64 = 0;
+    while j < len(indexed) {
+        if sq_eq(indexed[j].message.id, message_id) { return true; };
+        j = j + 1;
+    }
+    return false;
+}
+
+fn sq_save_deleted(store: &SqStore, session_id: Str, indexed: &Vec<SqIndexedMessage>) -> Vec<Str> {
     let deleted: Vec<Str> = Vec::new();
     let s: i64 = 0;
     while s < len(store.saved) {
-        if sq_eq(store.saved[s].session_id, session_id) {
-            let present: bool = false;
-            let j: i64 = 0;
-            while j < len(indexed) {
-                if sq_eq(indexed[j].message.id, store.saved[s].message_id) {
-                    present = true;
-                };
-                j = j + 1;
-            }
-            if !present { deleted.push(store.saved[s].message_id); };
+        if sq_eq(store.saved[s].session_id, session_id)
+            && !sq_indexed_has_id(indexed, store.saved[s].message_id) {
+            deleted.push(store.saved[s].message_id);
         };
         s = s + 1;
     }
-    let changed: Vec<SqIndexedMessage> = Vec::new();
-    let seq_only: Vec<SqIndexedMessage> = Vec::new();
+    return deleted;
+}
+
+fn sq_save_classify_one(store: &SqStore, session_id: Str, entry: &SqIndexedMessage, changed: &Vec<SqIndexedMessage>, seq_only: &Vec<SqIndexedMessage>) {
+    let saved: Option<SqSaved> =
+        sq_saved_find(store, session_id, entry.message.id);
+    match saved {
+        Some(saved) => {
+            if saved.uid == entry.message.uid {
+                if saved.seq != entry.seq {
+                    sq_indexed_push_entry(seq_only, entry);
+                };
+                return;
+            };
+        },
+        None => {}
+    };
+    sq_indexed_push_entry(changed, entry);
+}
+
+fn sq_save_classify(store: &SqStore, session_id: Str, indexed: &Vec<SqIndexedMessage>, changed: &Vec<SqIndexedMessage>, seq_only: &Vec<SqIndexedMessage>) {
     let k: i64 = 0;
     while k < len(indexed) {
-        let entry: SqIndexedMessage = indexed[k];
-        let saved: Option<SqSaved> =
-            sq_saved_find(store, session_id, entry.message.id);
-        let unchanged: bool = false;
-        match saved {
-            Some(saved) => {
-                if saved.uid == entry.message.uid {
-                    unchanged = true;
-                    if saved.seq != entry.seq {
-                        seq_only.push(entry);
-                    };
-                };
-            },
-            None => {}
-        };
-        if !unchanged { changed.push(entry); };
+        sq_save_classify_one(store, session_id, &indexed[k], changed, seq_only);
         k = k + 1;
     }
-    // seq_only was built by fold_left cons: reverse order.
-    let seq_only_rev: Vec<SqIndexedMessage> = Vec::new();
-    let r: i64 = len(seq_only) - 1;
+}
+
+fn sq_indexed_reversed(src: &Vec<SqIndexedMessage>) -> Vec<SqIndexedMessage> {
+    let out: Vec<SqIndexedMessage> = Vec::new();
+    let r: i64 = len(src) - 1;
     while r >= 0 {
-        seq_only_rev.push(seq_only[r]);
+        sq_indexed_push_entry(&out, &src[r]);
         r = r - 1;
     }
-    if len(changed) == 0 && len(seq_only_rev) == 0 && len(deleted) == 0 {
-        return SqSessionRes::SqOkSession(session);
+    return out;
+}
+
+fn sq_stored_clone(seq: i64, ext: &SqExternalizeRes) -> SqStoredChanged {
+    return SqStoredChanged {
+        seq: seq,
+        stored: ext.stored,
+        blobs: ext.blobs,
     };
-    let stored_changed: Vec<SqStoredChanged> = Vec::new();
+}
+
+fn sq_empty_packed() -> SqPackedMsg {
+    return SqPackedMsg {
+        json: SqMsgJson::SqJNull,
+        uid: 0,
+        refs: Vec::new(),
+    };
+}
+
+fn sq_stored_shell() -> SqStoredChanged {
+    return SqStoredChanged {
+        seq: 0,
+        stored: sq_empty_packed(),
+        blobs: Vec::new(),
+    };
+}
+
+fn sq_stored_fill(entry: &SqStoredChanged, seq: i64, ext: &SqExternalizeRes) {
+    entry.seq = seq;
+    entry.stored = ext.stored;
+    entry.blobs = ext.blobs;
+}
+
+fn sq_stored_push_shell(out: &Vec<SqStoredChanged>) {
+    out.push(sq_stored_shell());
+}
+
+fn sq_stored_push(out: &Vec<SqStoredChanged>, seq: i64, ext: &SqExternalizeRes) {
+    sq_stored_push_shell(out);
+    sq_stored_fill(&out[len(out) - 1], seq, ext);
+}
+
+fn sq_save_externalize(host: &SqHost, store: &SqStore, changed: &Vec<SqIndexedMessage>, stored_changed: &Vec<SqStoredChanged>) -> Option<SqError> {
     let c: i64 = 0;
     while c < len(changed) {
         let externalized: SqExternalizeRes =
-            sq_externalize_for_store(host, store, changed[c].message);
-        if !externalized.ok {
-            return SqSessionRes::SqErrSession(externalized.error);
-        };
-        stored_changed.push(SqStoredChanged {
-            seq: changed[c].seq,
-            stored: externalized.stored,
-            blobs: externalized.blobs,
-        });
+            sq_externalize_for_store(host, store, &changed[c].message);
+        if !externalized.ok { return Some(externalized.error); };
+        sq_stored_push(stored_changed, changed[c].seq, &externalized);
         c = c + 1;
     }
+    return None;
+}
+
+fn sq_save_touched(deleted: &Vec<Str>, changed: &Vec<SqIndexedMessage>) -> Vec<Str> {
     let touched_ids: Vec<Str> = Vec::new();
     let t: i64 = 0;
     while t < len(deleted) {
@@ -5846,86 +6369,167 @@ fn sq_save_session(host: &SqHost, store: &SqStore, location: Option<SqSessionLoc
         touched_ids.push(changed[u].message.id);
         u = u + 1;
     }
-    let old_hashes: Vec<Str> = Vec::new();
-    if len(touched_ids) > 0 {
-        let id_sqls: Vec<Str> = Vec::new();
-        let v: i64 = 0;
-        while v < len(touched_ids) {
-            id_sqls.push(sq_sql_text(touched_ids[v]));
-            v = v + 1;
-        }
-        old_hashes = sq_referenced_hashes(host, store, sq_cat3(
-            sq_cat(sq_s("r.session_id = "), sq_sql_text(session_id)),
-            sq_s(" AND r.message_id IN ("),
-            sq_cat(sq_join(id_sqls, sq_s(", ")), sq_s(")"))));
-    };
+    return touched_ids;
+}
+
+fn sq_save_old_hashes(host: &SqHost, store: &SqStore, session_id: Str, touched_ids: &Vec<Str>) -> Vec<Str> {
+    if len(touched_ids) == 0 { return Vec::new(); };
+    let id_sqls: Vec<Str> = Vec::new();
+    let v: i64 = 0;
+    while v < len(touched_ids) {
+        id_sqls.push(sq_sql_text(touched_ids[v]));
+        v = v + 1;
+    }
+    return sq_referenced_hashes(host, store, sq_cat3(
+        sq_cat(sq_s("r.session_id = "), sq_sql_text(session_id)),
+        sq_s(" AND r.message_id IN ("),
+        sq_cat(sq_join(id_sqls, sq_s(", ")), sq_s(")"))));
+}
+
+fn sq_save_delete_sqls(session_id: Str, touched_ids: &Vec<Str>) -> Vec<Str> {
     let delete_sqls: Vec<Str> = Vec::new();
     let w: i64 = 0;
     while w < len(touched_ids) {
         delete_sqls.push(sq_delete_message_sql(session_id, touched_ids[w]));
         w = w + 1;
     }
+    return delete_sqls;
+}
+
+fn sq_save_insert_sql_one(host: &SqHost, store: &SqStore, session_id: Str, entry: &SqStoredChanged) -> Str {
+    let stored: SqMessage = sq_unpack_message(&entry.stored);
+    return sq_cat3(
+        sq_message_insert_sql(session_id, entry.seq, &stored),
+        sq_s("\n"),
+        sq_cat3(
+            sq_blob_refs_sql(host, store, session_id, entry.seq,
+                &stored, &entry.blobs),
+            sq_s("\n"),
+            sq_asset_rows_sql(host, store, session_id, entry.seq,
+                &stored)));
+}
+
+fn sq_save_insert_sqls(host: &SqHost, store: &SqStore, session_id: Str, stored_changed: &Vec<SqStoredChanged>) -> Vec<Str> {
     let insert_sqls: Vec<Str> = Vec::new();
     let x: i64 = 0;
     while x < len(stored_changed) {
-        insert_sqls.push(sq_cat3(
-            sq_message_insert_sql(session_id, stored_changed[x].seq,
-                stored_changed[x].stored),
-            sq_s("\n"),
-            sq_cat3(
-                sq_blob_refs_sql(host, store, session_id, stored_changed[x].seq,
-                    stored_changed[x].stored, stored_changed[x].blobs),
-                sq_s("\n"),
-                sq_asset_rows_sql(host, store, session_id, stored_changed[x].seq,
-                    stored_changed[x].stored))));
+        insert_sqls.push(sq_save_insert_sql_one(host, store, session_id,
+            &stored_changed[x]));
         x = x + 1;
     }
+    return insert_sqls;
+}
+
+fn sq_save_seq_sql_one(session_id: Str, entry: &SqIndexedMessage) -> Str {
+    let id_sql: Str = sq_sql_text(entry.message.id);
+    return sq_cat3(
+        sq_cat3(sq_s("UPDATE session_message SET seq = "),
+            sq_sql_int(entry.seq),
+            sq_cat3(sq_s(" WHERE session_id = "), sq_sql_text(session_id),
+                sq_cat3(sq_s(" AND id = "), id_sql,
+                    sq_s(";\nUPDATE session_asset SET seq = ")))),
+        sq_sql_int(entry.seq),
+        sq_cat3(sq_s(" WHERE session_id = "), sq_sql_text(session_id),
+            sq_cat3(sq_s(" AND message_id = "), id_sql,
+                sq_cat3(sq_s(";\nUPDATE blob_ref_v2 SET seq = "),
+                    sq_sql_int(entry.seq),
+                    sq_cat3(sq_s(" WHERE session_id = "),
+                        sq_sql_text(session_id),
+                        sq_cat3(sq_s(" AND message_id = "), id_sql,
+                            sq_s(";")))))));
+}
+
+fn sq_save_seq_sqls(session_id: Str, seq_only_rev: &Vec<SqIndexedMessage>) -> Vec<Str> {
     let seq_sqls: Vec<Str> = Vec::new();
     let y: i64 = 0;
     while y < len(seq_only_rev) {
-        let entry: SqIndexedMessage = seq_only_rev[y];
-        let id_sql: Str = sq_sql_text(entry.message.id);
-        seq_sqls.push(sq_cat3(
-            sq_cat3(sq_s("UPDATE session_message SET seq = "),
-                sq_sql_int(entry.seq),
-                sq_cat3(sq_s(" WHERE session_id = "), sq_sql_text(session_id),
-                    sq_cat3(sq_s(" AND id = "), id_sql,
-                        sq_s(";\nUPDATE session_asset SET seq = ")))) ,
-            sq_sql_int(entry.seq),
-            sq_cat3(sq_s(" WHERE session_id = "), sq_sql_text(session_id),
-                sq_cat3(sq_s(" AND message_id = "), id_sql,
-                    sq_cat3(sq_s(";\nUPDATE blob_ref_v2 SET seq = "),
-                        sq_sql_int(entry.seq),
-                        sq_cat3(sq_s(" WHERE session_id = "),
-                            sq_sql_text(session_id),
-                            sq_cat3(sq_s(" AND message_id = "), id_sql,
-                                sq_s(";"))))))));
+        seq_sqls.push(sq_save_seq_sql_one(session_id, &seq_only_rev[y]));
         y = y + 1;
     }
-    let script: Str = sq_cat3(sq_s("BEGIN IMMEDIATE;\n"),
-        sq_join(delete_sqls, sq_s("\n")),
-        sq_cat3(sq_s("\n"), sq_join(insert_sqls, sq_s("\n")),
-            sq_cat3(sq_s("\n"), sq_join(seq_sqls, sq_s("\n")),
-                sq_s("\nCOMMIT;"))));
+    return seq_sqls;
+}
+
+fn sq_save_apply_saved(store: &SqStore, session_id: Str, deleted: &Vec<Str>, indexed: &Vec<SqIndexedMessage>) {
+    let z: i64 = 0;
+    while z < len(deleted) {
+        sq_saved_remove(store, session_id, deleted[z]);
+        z = z + 1;
+    }
+    let m: i64 = 0;
+    while m < len(indexed) {
+        sq_saved_replace(store, session_id, &indexed[m].message,
+            indexed[m].seq);
+        m = m + 1;
+    }
+}
+
+fn sq_save_commit(host: &SqHost, store: &SqStore, session_id: Str, session: &SqSession, deleted: &Vec<Str>, indexed: &Vec<SqIndexedMessage>, old_hashes: &Vec<Str>, script: Str) -> SqSessionRes {
     let result: SqLinesRes = sq_exec(host, store, script);
     return match result {
         SqLinesRes::SqErrLines(error) => { SqSessionRes::SqErrSession(error) },
         SqLinesRes::SqOkLines(_) => {
-            let z: i64 = 0;
-            while z < len(deleted) {
-                sq_saved_remove(store, session_id, deleted[z]);
-                z = z + 1;
-            }
-            let m: i64 = 0;
-            while m < len(indexed) {
-                sq_saved_replace(store, session_id, indexed[m].message,
-                    indexed[m].seq);
-                m = m + 1;
-            }
+            sq_save_apply_saved(store, session_id, deleted, indexed);
             sq_release_blob_files(host, store, old_hashes);
-            SqSessionRes::SqOkSession(session)
+            sq_session_ok_of(session)
         }
     };
+}
+
+fn sq_save_put_error(put_res: &SqSessionRes) -> Option<SqError> {
+    return match put_res {
+        SqSessionRes::SqOkSession(_) => { None },
+        SqSessionRes::SqErrSession(error) => { Some(error) }
+    };
+}
+
+fn sq_save_script(host: &SqHost, store: &SqStore, session_id: Str, touched_ids: &Vec<Str>, stored_changed: &Vec<SqStoredChanged>, seq_only_rev: &Vec<SqIndexedMessage>) -> Str {
+    return sq_cat3(sq_s("BEGIN IMMEDIATE;\n"),
+        sq_join(sq_save_delete_sqls(session_id, touched_ids), sq_s("\n")),
+        sq_cat3(sq_s("\n"),
+            sq_join(sq_save_insert_sqls(host, store, session_id,
+                stored_changed), sq_s("\n")),
+            sq_cat3(sq_s("\n"),
+                sq_join(sq_save_seq_sqls(session_id, seq_only_rev),
+                    sq_s("\n")),
+                sq_s("\nCOMMIT;"))));
+}
+
+fn sq_save_run(host: &SqHost, store: &SqStore, session_id: Str, session: &SqSession) -> SqSessionRes {
+    let indexed: Vec<SqIndexedMessage> = sq_save_indexed(session);
+    let deleted: Vec<Str> = sq_save_deleted(store, session_id, &indexed);
+    let changed: Vec<SqIndexedMessage> = Vec::new();
+    let seq_only: Vec<SqIndexedMessage> = Vec::new();
+    sq_save_classify(store, session_id, &indexed, &changed, &seq_only);
+    let seq_only_rev: Vec<SqIndexedMessage> = sq_indexed_reversed(&seq_only);
+    if len(changed) == 0 && len(seq_only_rev) == 0 && len(deleted) == 0 {
+        return sq_session_ok_of(session);
+    };
+    let stored_changed: Vec<SqStoredChanged> = Vec::new();
+    let ext_error: Option<SqError> =
+        sq_save_externalize(host, store, &changed, &stored_changed);
+    match ext_error {
+        Some(error) => { return SqSessionRes::SqErrSession(error); },
+        None => {}
+    };
+    let touched_ids: Vec<Str> = sq_save_touched(&deleted, &changed);
+    let old_hashes: Vec<Str> =
+        sq_save_old_hashes(host, store, session_id, &touched_ids);
+    let script: Str = sq_save_script(host, store, session_id, &touched_ids,
+        &stored_changed, &seq_only_rev);
+    return sq_save_commit(host, store, session_id, session, &deleted,
+        &indexed, &old_hashes, script);
+}
+
+fn sq_save_session(host: &SqHost, store: &SqStore, location: Option<SqSessionLocation>, session: SqSession) -> SqSessionRes {
+    let put_res: SqSessionRes = sq_put_session(host, store, location, session);
+    let put_error: Option<SqError> = sq_save_put_error(&put_res);
+    match put_error {
+        Some(error) => { return SqSessionRes::SqErrSession(error); },
+        None => {}
+    };
+    let session_id: Str = session.id;
+    sq_saved_mark_session(store, session_id);
+    return sq_save_run(host, store, session_id, &session);
 }
 
 fn sq_delete_message_sql(session_id: Str, id: Str) -> Str {
@@ -5978,46 +6582,64 @@ fn sq_saved_clear_session(store: &SqStore, session_id: Str) {
     store.saved_sessions = kept_sessions;
 }
 
+fn sq_gs_history(host: &SqHost, store: &SqStore, session_id: Str, session: &SqSession) -> Option<SqError> {
+    let history_res: SqMessageListRes = sq_messages(
+        host, store, session_id, 0, None, None);
+    match history_res {
+        SqMessageListRes::SqErrMessages(error) => { return Some(error); },
+        SqMessageListRes::SqOkMessages(history) => {
+            session.messages_rev = sq_pack_history(&history);
+            sq_saved_clear_session(store, session_id);
+            sq_saved_mark_session(store, session_id);
+            let j: i64 = 0;
+            while j < len(history) {
+                sq_saved_replace(store, session_id, &history[j], j);
+                j = j + 1;
+            }
+        }
+    };
+    return None;
+}
+
+fn sq_session_opt_ok(session: &SqSession) -> SqSessionOptRes {
+    return SqSessionOptRes::SqOkSessionOpt(Some(sq_session_clone(session)));
+}
+
+fn sq_gs_of_row(host: &SqHost, store: &SqStore, session_id: Str, row: &SqRow) -> SqSessionOptRes {
+    let session: SqSession = sq_empty_session();
+    match sq_sor_build(&row.fields, &session) {
+        Some(error) => { return SqSessionOptRes::SqErrSessionOpt(error); },
+        None => {}
+    };
+    match sq_gs_history(host, store, session_id, &session) {
+        Some(error) => { return SqSessionOptRes::SqErrSessionOpt(error); },
+        None => {}
+    };
+    return sq_session_opt_ok(&session);
+}
+
+fn sq_gs_of_row_opt(host: &SqHost, store: &SqStore, session_id: Str, row: &Option<SqRow>) -> SqSessionOptRes {
+    return match row {
+        None => { SqSessionOptRes::SqOkSessionOpt(None) },
+        Some(row) => { sq_gs_of_row(host, store, session_id, row) }
+    };
+}
+
 fn sq_get_session(host: &SqHost, store: &SqStore, session_id: Str) -> SqSessionOptRes {
     let result: SqRowOptRes = sq_query_one(host, store, sq_session_columns(),
         sq_cat(sq_s("FROM session_v2 WHERE id = "), sq_sql_text(session_id)));
     return match result {
         SqRowOptRes::SqErrRowOpt(error) => { SqSessionOptRes::SqErrSessionOpt(error) },
         SqRowOptRes::SqOkRowOpt(row) => {
-            match row {
-                None => { SqSessionOptRes::SqOkSessionOpt(None) },
-                Some(row) => {
-                    let session_res: SqSessionRes = sq_session_of_row(host, row);
-                    match session_res {
-                        SqSessionRes::SqErrSession(error) => {
-                            SqSessionOptRes::SqErrSessionOpt(error)
-                        },
-                        SqSessionRes::SqOkSession(session) => {
-                            let history_res: SqMessageListRes = sq_messages(
-                                host, store, session_id, 0, None, None);
-                            match history_res {
-                                SqMessageListRes::SqErrMessages(error) => {
-                                    SqSessionOptRes::SqErrSessionOpt(error)
-                                },
-                                SqMessageListRes::SqOkMessages(history) => {
-                                    session.messages_rev =
-                                        sq_pack_history(&history);
-                                    sq_saved_clear_session(store, session_id);
-                                    sq_saved_mark_session(store, session_id);
-                                    let j: i64 = 0;
-                                    while j < len(history) {
-                                        sq_saved_replace(store, session_id,
-                                            history[j], j);
-                                        j = j + 1;
-                                    }
-                                    SqSessionOptRes::SqOkSessionOpt(Some(session))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            sq_gs_of_row_opt(host, store, session_id, &row)
         }
+    };
+}
+
+fn sq_gsm_of_row_opt(host: &SqHost, row: &Option<SqRow>) -> SqSessionOptRes {
+    return match row {
+        None => { SqSessionOptRes::SqOkSessionOpt(None) },
+        Some(row) => { sq_session_opt_of_row(host, row) }
     };
 }
 
@@ -6026,22 +6648,7 @@ fn sq_get_session_metadata(host: &SqHost, store: &SqStore, session_id: Str) -> S
         sq_cat(sq_s("FROM session_v2 WHERE id = "), sq_sql_text(session_id)));
     return match result {
         SqRowOptRes::SqErrRowOpt(error) => { SqSessionOptRes::SqErrSessionOpt(error) },
-        SqRowOptRes::SqOkRowOpt(row) => {
-            match row {
-                None => { SqSessionOptRes::SqOkSessionOpt(None) },
-                Some(row) => {
-                    let session_res: SqSessionRes = sq_session_of_row(host, row);
-                    match session_res {
-                        SqSessionRes::SqOkSession(session) => {
-                            SqSessionOptRes::SqOkSessionOpt(Some(session))
-                        },
-                        SqSessionRes::SqErrSession(error) => {
-                            SqSessionOptRes::SqErrSessionOpt(error)
-                        }
-                    }
-                }
-            }
-        }
+        SqRowOptRes::SqOkRowOpt(row) => { sq_gsm_of_row_opt(host, &row) }
     };
 }
 
@@ -6212,7 +6819,7 @@ fn sq_title_pattern(search: Str) -> Str {
 }
 
 // parent: 0 all, 1 root, 2 parent (parent_id set).
-fn sq_list_sessions(host: &SqHost, store: &SqStore, order: i64, parent: i64, parent_id: Str, search: Option<Str>, directory: Option<Str>, project_id: Option<Str>, archived: Option<bool>, limit: i64) -> SqSessionListRes {
+fn sq_list_conditions(parent: i64, parent_id: Str, search: &Option<Str>, directory: &Option<Str>, project_id: &Option<Str>, archived: &Option<bool>) -> Vec<Str> {
     let conditions: Vec<Str> = Vec::new();
     if parent == 1 {
         conditions.push(sq_s("parent_id IS NULL"));
@@ -6250,6 +6857,56 @@ fn sq_list_sessions(host: &SqHost, store: &SqStore, order: i64, parent: i64, par
         },
         None => {}
     };
+    return conditions;
+}
+
+fn sq_sessions_push(out: &Vec<SqSession>, session: &SqSession) {
+    out.push(sq_session_clone(session));
+}
+
+fn sq_sessions_push_at(out: &Vec<SqSession>, src: &Vec<SqSession>, i: i64) {
+    sq_sessions_push(out, &src[i]);
+}
+
+fn sq_sessions_ok(sessions: Vec<SqSession>) -> SqSessionListRes {
+    return SqSessionListRes::SqOkSessions(sessions);
+}
+
+fn sq_list_push_of_res(res: &SqSessionRes, sessions: &Vec<SqSession>) -> Option<SqError> {
+    return match res {
+        SqSessionRes::SqOkSession(sess) => {
+            sq_sessions_push(sessions, &sess);
+            None
+        },
+        SqSessionRes::SqErrSession(error) => { Some(error) }
+    };
+}
+
+fn sq_list_build(host: &SqHost, rows: &Vec<SqRow>) -> SqSessionListRes {
+    let sessions: Vec<SqSession> = Vec::new();
+    let i: i64 = len(rows) - 1;
+    while i >= 0 {
+        let session_res: SqSessionRes = sq_session_of_row(host, &rows[i]);
+        match sq_list_push_of_res(&session_res, &sessions) {
+            Some(error) => {
+                return SqSessionListRes::SqErrSessions(error);
+            },
+            None => {}
+        };
+        i = i - 1;
+    }
+    let ordered: Vec<SqSession> = Vec::new();
+    let j: i64 = len(sessions) - 1;
+    while j >= 0 {
+        sq_sessions_push_at(&ordered, &sessions, j);
+        j = j - 1;
+    }
+    return sq_sessions_ok(ordered);
+}
+
+fn sq_list_sessions(host: &SqHost, store: &SqStore, order: i64, parent: i64, parent_id: Str, search: Option<Str>, directory: Option<Str>, project_id: Option<Str>, archived: Option<bool>, limit: i64) -> SqSessionListRes {
+    let conditions: Vec<Str> = sq_list_conditions(parent, parent_id,
+        &search, &directory, &project_id, &archived);
     let where_clause: Str = sq_s("");
     if len(conditions) > 0 {
         where_clause = sq_cat(sq_s(" WHERE "), sq_join(conditions, sq_s(" AND ")));
@@ -6261,36 +6918,72 @@ fn sq_list_sessions(host: &SqHost, store: &SqStore, order: i64, parent: i64, par
             sq_cat3(sq_s(" ORDER BY time_updated "), direction,
                 sq_cat3(sq_s(", id "), direction,
                     sq_cat(sq_s(" LIMIT "), sq_sql_int(limit))))));
-    let rows: Vec<SqRow> = match result {
-        SqRowsRes::SqOkRows(rows) => { rows },
+    return match result {
+        SqRowsRes::SqOkRows(rows) => { sq_list_build(host, &rows) },
         SqRowsRes::SqErrRows(error) => {
-            return SqSessionListRes::SqErrSessions(error);
+            SqSessionListRes::SqErrSessions(error)
         }
     };
-    let sessions: Vec<SqSession> = Vec::new();
-    let i: i64 = len(rows) - 1;
-    while i >= 0 {
-        let session_res: SqSessionRes = sq_session_of_row(host, rows[i]);
-        match session_res {
-            SqSessionRes::SqOkSession(session) => { sessions.push(session); },
-            SqSessionRes::SqErrSession(error) => {
-                return SqSessionListRes::SqErrSessions(error);
-            }
-        };
-        i = i - 1;
-    }
-    let ordered: Vec<SqSession> = Vec::new();
-    let j: i64 = len(sessions) - 1;
-    while j >= 0 {
-        ordered.push(sessions[j]);
-        j = j - 1;
-    }
-    return SqSessionListRes::SqOkSessions(ordered);
 }
 
 fn sq_children(host: &SqHost, store: &SqStore, session_id: Str) -> SqSessionListRes {
     return sq_list_sessions(host, store, 1, 2, session_id, None, None, None,
         None, 4611686018427387903);
+}
+
+fn sq_create_parent_ok(host: &SqHost, store: &SqStore, parent_id: &Option<Str>) -> SqBoolRes {
+    return match parent_id {
+        None => { SqBoolRes::SqOkBool(true) },
+        Some(parent) => {
+            sq_exists(host, store, sq_s("session_v2"), parent)
+        }
+    };
+}
+
+fn sq_create_new(host: &SqHost, store: &SqStore, session_id: Str, parent_id: &Option<Str>, agent: &Option<Str>, model: &Option<SqModelRef>, title: &Option<Str>, location: &SqSessionLocation) -> SqSessionRes {
+    let parent_ok: bool = match sq_create_parent_ok(host, store, parent_id) {
+        SqBoolRes::SqOkBool(v) => { v },
+        SqBoolRes::SqErrBool(error) => {
+            return SqSessionRes::SqErrSession(error);
+        }
+    };
+    if !parent_ok {
+        return SqSessionRes::SqErrSession(SqError::SqNotFound(
+            match parent_id {
+                Some(parent) => { parent },
+                None => { sq_s("") }
+            }));
+    };
+    let session: SqSession = sq_session_create(host, session_id);
+    session.parent_id = parent_id;
+    session.agent = agent;
+    session.model = model;
+    session.title = title;
+    return sq_put_session(host, store, sq_loc_some(location), session);
+}
+
+fn sq_session_err_of(error: &SqError) -> SqSessionRes {
+    return SqSessionRes::SqErrSession(error);
+}
+
+fn sq_create_of_opt(host: &SqHost, store: &SqStore, session_id: Str, parent_id: &Option<Str>, agent: &Option<Str>, model: &Option<SqModelRef>, title: &Option<Str>, location: &SqSessionLocation, existing: &Option<SqSession>) -> SqSessionRes {
+    return match existing {
+        Some(recorded) => { sq_session_ok_of(&recorded) },
+        None => {
+            sq_create_new(host, store, session_id, parent_id,
+                agent, model, title, location)
+        }
+    };
+}
+
+fn sq_create_of_existing(host: &SqHost, store: &SqStore, session_id: Str, parent_id: &Option<Str>, agent: &Option<Str>, model: &Option<SqModelRef>, title: &Option<Str>, location: &SqSessionLocation, existing_res: &SqSessionOptRes) -> SqSessionRes {
+    return match existing_res {
+        SqSessionOptRes::SqErrSessionOpt(error) => { sq_session_err_of(&error) },
+        SqSessionOptRes::SqOkSessionOpt(existing) => {
+            sq_create_of_opt(host, store, session_id, parent_id, agent,
+                model, title, location, &existing)
+        }
+    };
 }
 
 fn sq_create_session(host: &SqHost, store: &SqStore, id: Option<Str>, parent_id: Option<Str>, agent: Option<Str>, model: Option<SqModelRef>, title: Option<Str>, location: SqSessionLocation) -> SqSessionRes {
@@ -6299,45 +6992,8 @@ fn sq_create_session(host: &SqHost, store: &SqStore, id: Option<Str>, parent_id:
         None => { sq_cat(sq_s("ses_"), sq_descending(host)) }
     };
     let existing_res: SqSessionOptRes = sq_get_session(host, store, session_id);
-    let existing: Option<SqSession> = match existing_res {
-        SqSessionOptRes::SqOkSessionOpt(session) => { session },
-        SqSessionOptRes::SqErrSessionOpt(error) => {
-            return SqSessionRes::SqErrSession(error);
-        }
-    };
-    return match existing {
-        Some(recorded) => { SqSessionRes::SqOkSession(recorded) },
-        None => {
-            let parent_ok: bool = true;
-            match parent_id {
-                None => {},
-                Some(parent) => {
-                    let exists_res: SqBoolRes =
-                        sq_exists(host, store, sq_s("session_v2"), parent);
-                    match exists_res {
-                        SqBoolRes::SqOkBool(v) => { parent_ok = v; },
-                        SqBoolRes::SqErrBool(error) => {
-                            return SqSessionRes::SqErrSession(error);
-                        }
-                    };
-                }
-            };
-            if !parent_ok {
-                SqSessionRes::SqErrSession(SqError::SqNotFound(
-                    match parent_id {
-                        Some(parent) => { parent },
-                        None => { sq_s("") }
-                    }))
-            } else {
-                let session: SqSession = sq_session_create(host, session_id);
-                session.parent_id = parent_id;
-                session.agent = agent;
-                session.model = model;
-                session.title = title;
-                sq_put_session(host, store, Some(location), session)
-            }
-        }
-    };
+    return sq_create_of_existing(host, store, session_id, &parent_id,
+        &agent, &model, &title, &location, &existing_res);
 }
 
 fn sq_remove_session(host: &SqHost, store: &SqStore, session_id: Str) -> SqUnitRes {
