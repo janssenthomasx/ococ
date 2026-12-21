@@ -1,0 +1,12 @@
+@import "../src/machine_link.sla";
+
+fn main() {
+    let w: MlWorld = ml_world_new();
+    let net: MlNet = ml_net_new();
+    let sess: MlSessions = ml_sessions_new();
+    let regs: MlRegs = ml_regs_new();
+    let misc: MlRegMisc = ml_misc_new();
+    let r: MlRStr = ml_uuid(&w, &net, &sess, &regs, &misc);
+    str_println(r.value);
+    str_println(ml_s("smoke ok"));
+}

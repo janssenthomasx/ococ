@@ -1,0 +1,3686 @@
+// Differential harness for the machine_link SLA crate: mirrors
+// tests/machine_link_oracle.ml case by case, printing identical
+// CASE/fact lines.
+@import "../src/machine_link.sla";
+
+fn h_case(name: Str) {
+    str_println(ml_cat(ml_s("CASE "), name));
+}
+
+fn h_fact(k: Str, v: Str) {
+    str_println(ml_cat3(k, ml_s("="), v));
+}
+
+fn h_facti(k: Str, v: i64) {
+    h_fact(k, ml_i64_str(v));
+}
+
+fn h_factb(k: Str, v: bool) {
+    h_fact(k, if v { ml_s("true") } else { ml_s("false") });
+}
+
+fn h_opt_hex(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { ml_cat(ml_s("some:"), ml_hex_of_raw(s)) },
+        None => { ml_s("none") },
+    };
+}
+
+fn h_opt_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { ml_cat(ml_s("some:"), s) },
+        None => { ml_s("none") },
+    };
+}
+
+fn h_failure(f: i64) -> Str {
+    if f == 0 { return ml_s("wrong_step"); };
+    if f == 1 { return ml_s("bad_message"); };
+    if f == 2 { return ml_s("too_long"); };
+    if f == 3 { return ml_s("bad_key"); };
+    return ml_s("bad_nonce");
+}
+
+fn h_noise(r: &MlNoiseResult) -> Str {
+    if r.ok {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(r.value));
+    };
+    return ml_cat(ml_s("err:"), h_failure(r.failure));
+}
+
+fn h_err(e: &MlErr) -> Str {
+    return match e {
+        MlErr::NoErr => { ml_s("ok") },
+        MlErr::Refused => { ml_s("refused") },
+        MlErr::Closed => { ml_s("closed") },
+        MlErr::WouldBlock => { ml_s("would_block") },
+        MlErr::ChanErr(c) => {
+            ml_cat4(ml_s("chan:"), ml_i64_str(c.code), ml_s(":"), c.message)
+        },
+        MlErr::OtherExn(m) => { ml_cat(ml_s("other:"), m) },
+    };
+}
+
+fn h_attempt_err(e: &MlErr) -> Str {
+    return match e {
+        MlErr::NoErr => { ml_s("ok:") },
+        _ => { h_err(e) },
+    };
+}
+
+fn h_attempt_rstr(r: &MlRStr) -> Str {
+    if ml_is_no_err(&r.err) {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(r.value));
+    };
+    return h_err(&r.err);
+}
+
+fn h_bytes_range(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_pair(byte: i64) -> MlKeyPair {
+    let p: Option<MlKeyPair> = ml_x25519_key_pair(ml_repeat_byte(byte, 32));
+    return match p {
+        Some(pair) => { pair },
+        None => {
+            MlKeyPair { public_key: str_empty(), private_key: str_empty() }
+        },
+    };
+}
+
+fn h_world() -> MlWorld {
+    return ml_world_new();
+}
+
+fn h_tables(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    return;
+}
+
+// ---- Group A ----
+
+fn h_case_b64url() {
+    h_case(ml_s("b64url"));
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(str_empty());
+    inputs.push(ml_s("f"));
+    inputs.push(ml_s("fo"));
+    inputs.push(ml_s("foo"));
+    inputs.push(ml_s("foob"));
+    inputs.push(ml_s("fooba"));
+    inputs.push(ml_s("foobar"));
+    inputs.push(h_bytes_range(256));
+    let i: i64 = 0;
+    while i < len(inputs) {
+        let enc: Str = ml_b64url_encode(inputs[i]);
+        h_facti(ml_cat3(ml_s("enc"), ml_i64_str(i), ml_s(".len")), ml_len(enc));
+        h_fact(ml_cat(ml_s("enc"), ml_i64_str(i)), enc);
+        i = i + 1;
+    }
+    let decs: Vec<Str> = Vec::new();
+    decs.push(str_empty());
+    decs.push(ml_s("Zg"));
+    decs.push(ml_s("Zm8"));
+    decs.push(ml_s("Zm9v"));
+    decs.push(ml_s("Zm9vYg"));
+    decs.push(ml_s("Zm9vYmE"));
+    decs.push(ml_s("Zm9vYmFy"));
+    decs.push(ml_s("Zh"));
+    decs.push(ml_s("Zg=="));
+    decs.push(ml_s("Z g"));
+    decs.push(ml_s("Z*g"));
+    decs.push(ml_s("+/"));
+    decs.push(ml_s("-_"));
+    decs.push(ml_s("A"));
+    decs.push(ml_s("AB"));
+    decs.push(ml_s("ABC"));
+    decs.push(ml_s("ABCD"));
+    decs.push(ml_s("AB CD"));
+    i = 0;
+    while i < len(decs) {
+        h_fact(ml_cat(ml_s("dec"), ml_i64_str(i)), h_opt_hex(ml_b64url_decode(decs[i])));
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_case_b64() {
+    h_case(ml_s("b64"));
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(str_empty());
+    inputs.push(ml_s("f"));
+    inputs.push(ml_s("fo"));
+    inputs.push(ml_s("foo"));
+    inputs.push(ml_s("foob"));
+    inputs.push(ml_s("fooba"));
+    inputs.push(ml_s("foobar"));
+    inputs.push(h_bytes_range(256));
+    let i: i64 = 0;
+    while i < len(inputs) {
+        h_fact(ml_cat(ml_s("enc"), ml_i64_str(i)), ml_base64_encode(inputs[i]));
+        i = i + 1;
+    }
+    let decs: Vec<Str> = Vec::new();
+    decs.push(str_empty());
+    decs.push(ml_s("Zg=="));
+    decs.push(ml_s("Zg"));
+    decs.push(ml_s("Zm8="));
+    decs.push(ml_s("Zm9v"));
+    decs.push(ml_cat3(ml_s("Z g"), ml_repeat_byte(10, 1), str_empty()));
+    decs.push(ml_cat4(ml_s("Zm9v"), ml_repeat_byte(13, 1), ml_repeat_byte(10, 1), str_empty()));
+    decs.push(ml_s("===="));
+    decs.push(ml_s("Z"));
+    decs.push(ml_s("Zm9"));
+    decs.push(ml_s("Zm9vYg=="));
+    decs.push(ml_s("*"));
+    decs.push(ml_s("Zm9v Yg=="));
+    decs.push(ml_s("Zh"));
+    i = 0;
+    while i < len(decs) {
+        h_fact(ml_cat(ml_s("dec"), ml_i64_str(i)), h_opt_hex(ml_base64_decode(decs[i])));
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_case_sha() {
+    h_case(ml_s("sha"));
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(str_empty());
+    inputs.push(ml_s("abc"));
+    inputs.push(ml_repeat_byte(97, 55));
+    inputs.push(ml_repeat_byte(97, 56));
+    inputs.push(ml_repeat_byte(97, 64));
+    inputs.push(ml_repeat_byte(97, 119));
+    inputs.push(ml_repeat_byte(97, 120));
+    inputs.push(ml_repeat_byte(97, 1000));
+    inputs.push(h_bytes_range(256));
+    let i: i64 = 0;
+    while i < len(inputs) {
+        h_fact(ml_cat(ml_s("sha256."), ml_i64_str(i)), ml_hex_of_raw(ml_sha256(inputs[i])));
+        i = i + 1;
+    }
+    h_fact(ml_s("hmac1"), ml_hex_of_raw(ml_hmac_sha256(ml_s("key"), ml_s("The quick brown fox jumps over the lazy dog"))));
+    h_fact(ml_s("hmac2"), ml_hex_of_raw(ml_hmac_sha256(ml_repeat_byte(107, 65), ml_s("msg"))));
+    h_fact(ml_s("hmac3"), ml_hex_of_raw(ml_hmac_sha256(ml_repeat_byte(0, 32), str_empty())));
+    h_fact(ml_s("hmac4"), ml_hex_of_raw(ml_hmac_sha256(str_empty(), str_empty())));
+    let sha1s: Vec<Str> = Vec::new();
+    sha1s.push(str_empty());
+    sha1s.push(ml_s("abc"));
+    sha1s.push(ml_repeat_byte(97, 1000));
+    sha1s.push(h_bytes_range(256));
+    i = 0;
+    while i < len(sha1s) {
+        h_fact(ml_cat(ml_s("sha1."), ml_i64_str(i)), ml_hex_of_raw(ml_sha1(sha1s[i])));
+        i = i + 1;
+    }
+    h_fact(ml_s("wsaccept"), ml_ws_accept_key(ml_s("dGhlIHNhbXBsZSBub25jZQ==")));
+    h_factb(ml_s("cte1"), ml_constant_time_equal(ml_s("abc"), ml_s("abc")));
+    h_factb(ml_s("cte2"), ml_constant_time_equal(ml_s("abc"), ml_s("abd")));
+    h_factb(ml_s("cte3"), ml_constant_time_equal(ml_s("abc"), ml_s("abcd")));
+    h_factb(ml_s("cte4"), ml_constant_time_equal(str_empty(), str_empty()));
+    h_fact(ml_s("hexbytes1"), ml_hex_of_raw(ml_hex_bytes(ml_s("00ff10ab"))));
+    h_fact(ml_s("hexbytes2"), ml_hex_of_raw(ml_hex_bytes(str_empty())));
+    h_fact(ml_s("hexbytes3"), ml_hex_of_raw(ml_hex_bytes(ml_s("0"))));
+    h_fact(ml_s("hexbytes4"), ml_hex_of_raw(ml_hex_bytes(ml_s("abc"))));
+    return;
+}
+
+fn h_flip(s: Str, i: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < ml_len(s) {
+        let b: i64 = ml_byte(s, j);
+        if j == i {
+            v.push((b ^ 1) as u8);
+        } else {
+            v.push(b as u8);
+        };
+        j = j + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_case_aesgcm() {
+    h_case(ml_s("aesgcm"));
+    let k0: Str = ml_repeat_byte(0, 32);
+    let n0: Str = ml_repeat_byte(0, 12);
+    h_fact(ml_s("enc.empty"), ml_hex_of_raw(ml_aes_gcm_encrypt(k0, n0, str_empty(), str_empty())));
+    h_fact(ml_s("enc.zeros16"), ml_hex_of_raw(ml_aes_gcm_encrypt(k0, n0, str_empty(), ml_repeat_byte(0, 16))));
+    let key: Str = ml_hex_bytes(ml_s("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"));
+    let nonce: Str = ml_hex_bytes(ml_s("cafebabefacedbaddecaf888"));
+    let ad: Str = ml_hex_bytes(ml_s("feedfacedeadbeeffeedfacedeadbeefabaddad2"));
+    let pt: Str = ml_hex_bytes(ml_s("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"));
+    let ct: Str = ml_aes_gcm_encrypt(key, nonce, ad, pt);
+    h_fact(ml_s("enc.nist"), ml_hex_of_raw(ct));
+    h_fact(ml_s("dec.nist"), h_opt_hex(ml_aes_gcm_decrypt(key, nonce, ad, ct)));
+    h_fact(ml_s("dec.tamper_tag"), h_opt_hex(ml_aes_gcm_decrypt(key, nonce, ad, h_flip(ct, ml_len(ct) - 1))));
+    h_fact(ml_s("dec.tamper_ct"), h_opt_hex(ml_aes_gcm_decrypt(key, nonce, ad, h_flip(ct, 0))));
+    h_fact(ml_s("dec.tamper_ad"), h_opt_hex(ml_aes_gcm_decrypt(key, nonce, h_flip(ad, 0), ct)));
+    h_fact(ml_s("dec.short"), h_opt_hex(ml_aes_gcm_decrypt(key, nonce, ad, ml_s("123456789012345"))));
+    h_fact(ml_s("dec.wrongkey"), h_opt_hex(ml_aes_gcm_decrypt(ml_repeat_byte(1, 32), nonce, ad, ct)));
+    let ect: Str = ml_aes_gcm_encrypt(k0, n0, str_empty(), str_empty());
+    h_fact(ml_s("dec.emptyct"), h_opt_hex(ml_aes_gcm_decrypt(k0, n0, str_empty(), ect)));
+    return;
+}
+
+fn h_case_ed25519(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("ed25519"));
+    let seed: Str = ml_hex_bytes(ml_s("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"));
+    let id: Option<MlIdentity> = ml_identity_of_seed(&w, net, sess, regs, misc, seed);
+    match id {
+        None => { h_fact(ml_s("id"), ml_s("none")); },
+        Some(ident) => {
+            h_fact(ml_s("pub"), ml_hex_of_raw(ident.public_key));
+            let sig1: Option<Str> = ml_identity_sign(&w, net, sess, regs, misc, &ident, str_empty());
+            match sig1 {
+                None => { h_fact(ml_s("sig"), ml_s("none")); },
+                Some(sg) => {
+                    h_fact(ml_s("sig"), ml_hex_of_raw(sg));
+                    h_factb(ml_s("verify.ok"), ml_identity_verify(&w, net, sess, regs, misc, ident.public_key, str_empty(), sg));
+                    h_factb(ml_s("verify.badmsg"), ml_identity_verify(&w, net, sess, regs, misc, ident.public_key, ml_s("x"), sg));
+                    h_factb(ml_s("verify.badsig"), ml_identity_verify(&w, net, sess, regs, misc, ident.public_key, str_empty(), h_flip(sg, 0)));
+                },
+            };
+            let sig2: Option<Str> = ml_identity_sign(&w, net, sess, regs, misc, &ident, ml_s("hello world"));
+            match sig2 {
+                None => { h_fact(ml_s("sig2"), ml_s("none")); },
+                Some(sg2) => {
+                    h_fact(ml_s("sig2"), ml_hex_of_raw(sg2));
+                    h_factb(ml_s("verify2.ok"), ml_identity_verify(&w, net, sess, regs, misc, ident.public_key, ml_s("hello world"), sg2));
+                },
+            };
+        },
+    };
+    let id3: Option<MlIdentity> = ml_identity_of_seed(&w, net, sess, regs, misc, seed);
+    match id3 {
+        Some(ident3) => {
+            let empty_sig: Str = ml_hex_bytes(ml_s("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"));
+            h_factb(ml_s("verify.emptyvalid"), ml_identity_verify(&w, net, sess, regs, misc, ident3.public_key, str_empty(), empty_sig));
+        },
+        None => { h_fact(ml_s("verify.emptyvalid"), ml_s("skip")); },
+    };
+    let bad: Option<MlIdentity> = ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(97, 31));
+    h_fact(ml_s("id.badlen"), match bad { Some(_) => { ml_s("some") }, None => { ml_s("none") } });
+    h_factb(ml_s("verify.badpublen"), ml_identity_verify(&w, net, sess, regs, misc, ml_s("short"), str_empty(), ml_repeat_byte(115, 64)));
+    h_factb(ml_s("verify.badsiglen"), ml_identity_verify(&w, net, sess, regs, misc, ml_repeat_byte(112, 32), str_empty(), ml_s("short")));
+    w.host.ed_available = false;
+    let noid: Option<MlIdentity> = ml_identity_of_seed(&w, net, sess, regs, misc, seed);
+    h_fact(ml_s("id.noopenssl"), match noid { Some(_) => { ml_s("some") }, None => { ml_s("none") } });
+    let id2: MlIdentity = MlIdentity { seed: seed, public_key: ml_repeat_byte(112, 32) };
+    h_fact(ml_s("sign.noopenssl"), h_opt_hex(ml_identity_sign(&w, net, sess, regs, misc, &id2, ml_s("m"))));
+    h_factb(ml_s("verify.noopenssl"), ml_identity_verify(&w, net, sess, regs, misc, ml_repeat_byte(112, 32), ml_s("m"), ml_repeat_byte(115, 64)));
+    w.host.ed_available = true;
+    return;
+}
+
+fn h_case_x25519() {
+    h_case(ml_s("x25519"));
+    let priv: Str = ml_hex_bytes(ml_s("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"));
+    let pubk: Str = ml_hex_bytes(ml_s("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"));
+    h_fact(ml_s("shared"), h_opt_hex(ml_x25519_shared(priv, pubk)));
+    let pair: Option<MlKeyPair> = ml_x25519_key_pair(priv);
+    match pair {
+        None => { h_fact(ml_s("pair"), ml_s("none")); },
+        Some(p) => { h_fact(ml_s("pair.pub"), ml_hex_of_raw(p.public_key)); },
+    };
+    let badpair: Option<MlKeyPair> = ml_x25519_key_pair(ml_s("short"));
+    h_fact(ml_s("pair.badlen"), match badpair { Some(_) => { ml_s("some") }, None => { ml_s("none") } });
+    h_fact(ml_s("shared.zero"), h_opt_hex(ml_x25519_shared(priv, ml_repeat_byte(0, 32))));
+    h_fact(ml_s("shared.one"), h_opt_hex(ml_x25519_shared(priv, ml_cat(ml_repeat_byte(1, 1), ml_repeat_byte(0, 31)))));
+    h_fact(ml_s("shared.badlen"), h_opt_hex(ml_x25519_shared(ml_s("x"), pubk)));
+    h_fact(ml_s("shared.badlen2"), h_opt_hex(ml_x25519_shared(priv, ml_s("x"))));
+    let a: MlKeyPair = h_pair(7);
+    let b: MlKeyPair = h_pair(9);
+    h_fact(ml_s("dh.ab"), h_opt_hex(ml_x25519_shared(a.private_key, b.public_key)));
+    h_fact(ml_s("dh.ba"), h_opt_hex(ml_x25519_shared(b.private_key, a.public_key)));
+    return;
+}
+
+fn h_join_show(name: Str, text: Str) {
+    let d: Option<MlJoinValue> = ml_join_decode(text);
+    h_fact(name, match d { Some(_) => { ml_s("some") }, None => { ml_s("none") } });
+    return;
+}
+
+fn h_join_wire(v: Str, home: Str, secret: Str, expires: Str, reach: JsonT) -> Str {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(ml_jt_field(ml_s("v"), v));
+    fields.push(ml_jt_fstr(ml_s("home"), home));
+    fields.push(ml_jt_fstr(ml_s("secret"), secret));
+    fields.push(ml_jt_field(ml_s("expires"), expires));
+    fields.push(ml_jt_field(ml_s("reach"), ml_json_to_string(reach)));
+    return ml_cat(ml_s("ocjoin_"), ml_b64url_encode(ml_jt_obj(&fields)));
+}
+
+fn h_join_reach() -> Vec<JsonT> {
+    let reach: Vec<JsonT> = Vec::new();
+    reach.push(ml_parse_or_null(ml_s("{\"type\":\"url\",\"url\":\"https://x.example\"}")));
+    reach.push(ml_parse_or_null(ml_s("{\"type\":\"iroh\",\"id\":\"abc\"}")));
+    reach.push(ml_parse_or_null(ml_s("{\"type\":\"bogus\"}")));
+    reach.push(ml_parse_or_null(ml_s("{\"type\":\"url\"}")));
+    return reach;
+}
+
+fn h_case_join() {
+    h_case(ml_s("join"));
+    let home: Str = ml_repeat_byte(1, 32);
+    let secret: Str = ml_repeat_byte(2, 32);
+    let value: MlJoinValue = MlJoinValue { home: home, secret: secret, expires: 123456, reach: h_join_reach() };
+    let encoded: Str = ml_join_encode(&value);
+    h_fact(ml_s("encoded"), encoded);
+    h_facti(ml_s("encoded_length"), ml_join_encoded_length(h_join_reach(), 123456));
+    let rt: Option<MlJoinValue> = ml_join_decode(encoded);
+    match rt {
+        None => { h_fact(ml_s("roundtrip"), ml_s("none")); },
+        Some(v) => {
+            h_fact(ml_s("rt.home"), ml_hex_of_raw(v.home));
+            h_fact(ml_s("rt.secret"), ml_hex_of_raw(v.secret));
+            h_facti(ml_s("rt.expires"), v.expires);
+            h_facti(ml_s("rt.reach.len"), len(v.reach));
+            h_fact(ml_s("rt.reach"), ml_json_to_string(JsonT::JArray(v.reach)));
+        },
+    };
+    h_case_join_bads(home, secret, encoded);
+    return;
+}
+
+fn h_case_join_bads(home: Str, secret: Str, encoded: Str) {
+    h_join_show(ml_s("bad.prefix"), ml_s("xxjoin_abc"));
+    h_join_show(ml_s("bad.short"), ml_s("ocjoin"));
+    h_join_show(ml_s("bad.long"), ml_cat(ml_s("ocjoin_"), ml_repeat_byte(65, 5000)));
+    h_join_show(ml_s("bad.b64"), ml_s("ocjoin_*"));
+    h_join_show(ml_s("bad.json"), ml_cat(ml_s("ocjoin_"), ml_b64url_encode(ml_s("not json"))));
+    let h32: Str = ml_b64url_encode(home);
+    let s32: Str = ml_b64url_encode(secret);
+    h_join_show(ml_s("bad.v2"), h_join_wire(ml_s("2"), h32, s32, ml_s("10"), JsonT::JArray(Vec::new())));
+    h_join_show(ml_s("bad.home31"), h_join_wire(ml_s("1"), ml_b64url_encode(ml_repeat_byte(1, 31)), s32, ml_s("10"), JsonT::JArray(Vec::new())));
+    h_join_show(ml_s("bad.expneg"), h_join_wire(ml_s("1"), h32, s32, ml_s("-1"), JsonT::JArray(Vec::new())));
+    h_join_show(ml_s("bad.expbig"), h_join_wire(ml_s("1"), h32, s32, ml_s("9007199254740993"), JsonT::JArray(Vec::new())));
+    h_join_show(ml_s("bad.reach"), h_join_wire(ml_s("1"), h32, s32, ml_s("10"), ml_json_obj(Vec::new())));
+    let hn_fields: Vec<Str> = Vec::new();
+    hn_fields.push(ml_jt_field(ml_s("v"), ml_s("1")));
+    hn_fields.push(ml_jt_field(ml_s("home"), ml_s("5")));
+    hn_fields.push(ml_jt_fstr(ml_s("secret"), s32));
+    hn_fields.push(ml_jt_field(ml_s("expires"), ml_s("10")));
+    hn_fields.push(ml_jt_field(ml_s("reach"), ml_s("[]")));
+    h_join_show(ml_s("bad.homenonstr"), ml_cat(ml_s("ocjoin_"), ml_b64url_encode(ml_jt_obj(&hn_fields))));
+    h_case_join_noncanon(encoded);
+    return;
+}
+
+fn h_case_join_noncanon(encoded: Str) {
+    let body: Str = ml_sub(encoded, 7, ml_len(encoded) - 7);
+    let dec: Option<Str> = ml_b64url_decode(body);
+    match dec {
+        None => { h_fact(ml_s("noncanon"), ml_s("skip")); },
+        Some(bytes) => {
+            let enc: Str = ml_b64url_encode(bytes);
+            let last: i64 = ml_byte(enc, ml_len(enc) - 1);
+            let alpha: Str = ml_b64url_alphabet();
+            let idx: i64 = 0;
+            let found: i64 = 0 - 1;
+            while idx < ml_len(alpha) {
+                if ml_byte(alpha, idx) == last { found = idx; };
+                idx = idx + 1;
+            }
+            let flipped: Str = ml_cat(ml_sub(enc, 0, ml_len(enc) - 1), ml_sub(alpha, found ^ 1, 1));
+            let dec2: Option<Str> = ml_b64url_decode(flipped);
+            let same: bool = match dec2 {
+                Some(b2) => { ml_eq(b2, bytes) },
+                None => { false },
+            };
+            if same {
+                h_join_show(ml_s("noncanon"), ml_cat(ml_s("ocjoin_"), flipped));
+            } else {
+                h_fact(ml_s("noncanon"), ml_s("skip"));
+            };
+        },
+    };
+    return;
+}
+
+fn h_case_uuid_int(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("uuid_int"));
+    let r: MlRStr = ml_uuid(&w, net, sess, regs, misc);
+    let u: Str = r.value;
+    h_facti(ml_s("uuid.len"), ml_len(u));
+    h_factb(ml_s("uuid.dashes"), ml_byte(u, 8) == 45 && ml_byte(u, 13) == 45 && ml_byte(u, 18) == 45 && ml_byte(u, 23) == 45);
+    h_fact(ml_s("uuid.version"), ml_sub(u, 14, 1));
+    let vb: i64 = ml_byte(u, 19);
+    h_factb(ml_s("uuid.variant"), vb == 56 || vb == 57 || vb == 97 || vb == 98);
+    let ints: Vec<Str> = Vec::new();
+    ints.push(ml_s("42"));
+    ints.push(ml_s("-0"));
+    ints.push(ml_s("0"));
+    ints.push(ml_s("9007199254740991"));
+    ints.push(ml_s("9007199254740992"));
+    ints.push(ml_s("9007199254740993"));
+    ints.push(ml_s("1e3"));
+    ints.push(ml_s("3.5"));
+    ints.push(ml_s("-7"));
+    ints.push(ml_s("1E2"));
+    ints.push(ml_s("0.5e1"));
+    ints.push(ml_s("123456789012345678"));
+    let i: i64 = 0;
+    while i < len(ints) {
+        let a: Option<i64> = ml_json_as_int(JsonT::JNumber(ints[i]));
+        h_fact(ml_cat(ml_s("asint"), ml_i64_str(i)), match a { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+        i = i + 1;
+    }
+    let a2: Option<i64> = ml_json_as_int(ml_jstr(ml_s("42")));
+    h_fact(ml_s("asint.str"), match a2 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let j: JsonT = ml_parse_or_null(ml_s("{\"n\":5,\"s\":\"x\"}"));
+    let f1: Option<i64> = ml_int_field(&j, ml_s("n"));
+    h_fact(ml_s("intfield.n"), match f1 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let f2: Option<i64> = ml_int_field(&j, ml_s("s"));
+    h_fact(ml_s("intfield.s"), match f2 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let f3: Option<i64> = ml_int_field(&j, ml_s("zz"));
+    h_fact(ml_s("intfield.missing"), match f3 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let num: JsonT = JsonT::JNumber(ml_s("5"));
+    let r1: Option<i64> = ml_int_in_range(&num, ml_s("x"), 0, 10);
+    h_fact(ml_s("range.in"), match r1 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let jo: JsonT = ml_parse_or_null(ml_s("{\"x\":50}"));
+    let r2: Option<i64> = ml_int_in_range(&jo, ml_s("x"), 0, 10);
+    h_fact(ml_s("range.out"), match r2 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    let jo2: JsonT = ml_parse_or_null(ml_s("{\"x\":5}"));
+    let r3: Option<i64> = ml_int_in_range(&jo2, ml_s("x"), 0, 10);
+    h_fact(ml_s("range.obj"), match r3 { Some(n) => { ml_i64_str(n) }, None => { ml_s("none") } });
+    return;
+}
+
+fn h_case_noise_cipher() {
+    h_case(ml_s("noise_cipher"));
+    let key: Str = ml_repeat_byte(11, 32);
+    let st: MlCipherState = ml_cipher_state_new(true, key);
+    let o1: MlCipherOut = ml_noise_cipher_encrypt(st, ml_s("ad"), ml_s("hello"));
+    h_fact(ml_s("enc1"), h_noise(&o1.result));
+    h_facti(ml_s("nonce1"), o1.state.nonce as i64);
+    let o2: MlCipherOut = ml_noise_cipher_encrypt(o1.state, ml_s("ad"), ml_s("hello"));
+    h_fact(ml_s("enc2"), h_noise(&o2.result));
+    h_factb(ml_s("enc.diff"), !ml_eq(o1.result.value, o2.result.value));
+    let dst: MlCipherState = ml_cipher_state_new(true, key);
+    if o1.result.ok {
+        let ct: Str = o1.result.value;
+        let d1: MlCipherOut = ml_noise_cipher_decrypt(dst, ml_s("ad"), ct);
+        h_fact(ml_s("dec1"), h_noise(&d1.result));
+        let d2: MlCipherOut = ml_noise_cipher_decrypt(d1.state, ml_s("zz"), ct);
+        h_fact(ml_s("dec.wrongad"), h_noise(&d2.result));
+        h_factb(ml_s("failed.latch"), d2.state.failed);
+        h_facti(ml_s("nonce.afterfail"), d2.state.nonce as i64);
+        let d3: MlCipherOut = ml_noise_cipher_decrypt(d2.state, ml_s("ad"), ct);
+        h_fact(ml_s("dec.afterfail"), h_noise(&d3.result));
+        let d4: MlCipherOut = ml_noise_cipher_encrypt(d3.state, ml_s("ad"), ml_s("x"));
+        h_fact(ml_s("enc.afterfail"), h_noise(&d4.result));
+    } else {
+        h_fact(ml_s("dec1"), ml_s("skip"));
+    };
+    let st2: MlCipherState = ml_cipher_state_new(true, key);
+    let t1: MlCipherOut = ml_noise_cipher_encrypt(st2, str_empty(), ml_repeat_byte(97, 65520));
+    h_fact(ml_s("toolong.enc"), h_noise(&t1.result));
+    h_facti(ml_s("toolong.nonce"), t1.state.nonce as i64);
+    h_factb(ml_s("toolong.failed"), t1.state.failed);
+    let t2: MlCipherOut = ml_noise_cipher_encrypt(t1.state, str_empty(), ml_s("x"));
+    h_fact(ml_s("toolong.next"), h_noise(&t2.result));
+    let st3: MlCipherState = ml_cipher_state_new(true, key);
+    let t3: MlCipherOut = ml_noise_cipher_decrypt(st3, str_empty(), ml_repeat_byte(97, 65536));
+    h_fact(ml_s("toolong.dec"), h_noise(&t3.result));
+    h_facti(ml_s("toolong.dec.nonce"), t3.state.nonce as i64);
+    let st4: MlCipherState = ml_cipher_state_new(true, key);
+    let t4: MlCipherOut = ml_noise_cipher_encrypt(st4, str_empty(), ml_repeat_byte(97, 65519));
+    if t4.result.ok {
+        h_facti(ml_s("boundary.len"), ml_len(t4.result.value));
+    } else {
+        h_fact(ml_s("boundary.len"), ml_cat(ml_s("err:"), h_failure(t4.result.failure)));
+    };
+    let st5: MlCipherState = ml_cipher_state_new(false, str_empty());
+    let t5: MlCipherOut = ml_noise_cipher_encrypt(st5, ml_s("ad"), ml_s("plain"));
+    h_fact(ml_s("nokey.enc"), h_noise(&t5.result));
+    let t6: MlCipherOut = ml_noise_cipher_decrypt(t5.state, ml_s("ad"), ml_s("plain"));
+    h_fact(ml_s("nokey.dec"), h_noise(&t6.result));
+    h_facti(ml_s("nokey.nonce"), t6.state.nonce as i64);
+    let st6: MlCipherState = MlCipherState { has_key: true, key: key, nonce: ((1 as u64) << 63), failed: false };
+    let t7: MlCipherOut = ml_noise_cipher_encrypt(st6, str_empty(), ml_s("x"));
+    h_fact(ml_s("minnonce.enc"), h_noise(&t7.result));
+    let t8: MlCipherOut = ml_noise_cipher_decrypt(t7.state, str_empty(), ml_s("x"));
+    h_fact(ml_s("minnonce.dec"), h_noise(&t8.result));
+    let st7: MlCipherState = ml_cipher_state_new(true, key);
+    let rk: MlCipherState = ml_noise_cipher_rekey(st7);
+    if rk.has_key {
+        h_fact(ml_s("rekey.key"), ml_hex_of_raw(rk.key));
+    } else {
+        h_fact(ml_s("rekey.key"), ml_s("none"));
+    };
+    let st8: MlCipherState = ml_cipher_state_new(false, str_empty());
+    let rk2: MlCipherState = ml_noise_cipher_rekey(st8);
+    h_fact(ml_s("rekey.nokey"), if rk2.has_key { ml_s("some") } else { ml_s("none") });
+    return;
+}
+
+fn h_case_noise_snapshot() {
+    h_case(ml_s("noise_snapshot"));
+    let t: MlNoiseTransport = MlNoiseTransport {
+        send_state: ml_cipher_state_new(true, ml_repeat_byte(1, 32)),
+        recv_state: ml_cipher_state_new(true, ml_repeat_byte(2, 32)),
+    };
+    let o: MlTransportOut = ml_transport_encrypt(t, ml_s("ping"));
+    h_fact(ml_s("enc"), h_noise(&o.result));
+    let snap: MlSnapshotOut = ml_transport_snapshot(&o.transport);
+    if !snap.ok {
+        h_fact(ml_s("snap"), ml_cat(ml_s("err:"), h_failure(snap.failure)));
+    } else {
+        h_fact(ml_s("snap.sendkey"), ml_hex_of_raw(snap.snapshot.send_key));
+        h_facti(ml_s("snap.sendnonce"), snap.snapshot.send_nonce as i64);
+        h_fact(ml_s("snap.recvkey"), ml_hex_of_raw(snap.snapshot.receive_key));
+        h_facti(ml_s("snap.recvnonce"), snap.snapshot.receive_nonce as i64);
+        let rst: MlRestoreOut = ml_restore_transport(&snap.snapshot);
+        if !rst.ok {
+            h_fact(ml_s("restore"), ml_cat(ml_s("err:"), h_failure(rst.failure)));
+        } else {
+            let o2: MlTransportOut = ml_transport_encrypt(rst.transport, ml_s("pong"));
+            h_fact(ml_s("restore.enc"), h_noise(&o2.result));
+            if o.result.ok {
+                let t3: MlNoiseTransport = MlNoiseTransport {
+                    send_state: ml_cipher_state_new(true, ml_repeat_byte(2, 32)),
+                    recv_state: ml_cipher_state_new(true, ml_repeat_byte(1, 32)),
+                };
+                let o3: MlTransportOut = ml_transport_decrypt(t3, o.result.value);
+                h_fact(ml_s("cross.dec"), h_noise(&o3.result));
+            } else {
+                h_fact(ml_s("cross.dec"), ml_s("skip"));
+            };
+        };
+    };
+    let t4: MlNoiseTransport = MlNoiseTransport {
+        send_state: ml_cipher_state_new(true, ml_repeat_byte(1, 32)),
+        recv_state: ml_cipher_state_new(true, ml_repeat_byte(2, 32)),
+    };
+    let o4: MlTransportOut = ml_transport_decrypt(t4, ml_s("garbagegarbagegarbage"));
+    let snap4: MlSnapshotOut = ml_transport_snapshot(&o4.transport);
+    h_fact(ml_s("snap.failed"), if snap4.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(snap4.failure)) });
+    let t5: MlNoiseTransport = MlNoiseTransport {
+        send_state: ml_cipher_state_new(false, str_empty()),
+        recv_state: ml_cipher_state_new(true, ml_repeat_byte(2, 32)),
+    };
+    let snap5: MlSnapshotOut = ml_transport_snapshot(&t5);
+    h_fact(ml_s("snap.nokey"), if snap5.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(snap5.failure)) });
+    let t6: MlNoiseTransport = MlNoiseTransport {
+        send_state: MlCipherState { has_key: true, key: ml_repeat_byte(1, 32), nonce: ((0 as u64) - 1), failed: false },
+        recv_state: ml_cipher_state_new(true, ml_repeat_byte(2, 32)),
+    };
+    let snap6: MlSnapshotOut = ml_transport_snapshot(&t6);
+    h_fact(ml_s("snap.negnonce"), if snap6.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(snap6.failure)) });
+    let bad_key: MlSnapshot = MlSnapshot { send_key: ml_s("short"), send_nonce: 0, receive_key: ml_repeat_byte(2, 32), receive_nonce: 0 };
+    let rbk: MlRestoreOut = ml_restore_transport(&bad_key);
+    h_fact(ml_s("restore.badkey"), if rbk.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(rbk.failure)) });
+    let bad_nonce: MlSnapshot = MlSnapshot { send_key: ml_repeat_byte(1, 32), send_nonce: ((0 as u64) - 5), receive_key: ml_repeat_byte(2, 32), receive_nonce: 0 };
+    let rbn: MlRestoreOut = ml_restore_transport(&bad_nonce);
+    h_fact(ml_s("restore.badnonce"), if rbn.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(rbn.failure)) });
+    return;
+}
+
+fn h_mk_hs(initiator: bool, static_pair: MlKeyPair, ephemeral: MlKeyPair, hs: &MlHandshake) -> MlCreateOut {
+    return ml_handshake_create(initiator, ml_prologue(), static_pair, ephemeral, hs);
+}
+
+fn h_case_noise_handshake() {
+    h_case(ml_s("noise_handshake"));
+    let si: MlKeyPair = h_pair(11);
+    let ei: MlKeyPair = h_pair(12);
+    let sr: MlKeyPair = h_pair(13);
+    let er: MlKeyPair = h_pair(14);
+    let hi: MlHandshake = ml_empty_handshake();
+    let hr: MlHandshake = ml_empty_handshake();
+    let ci: MlCreateOut = h_mk_hs(true, si, ei, &hi);
+    let cr: MlCreateOut = h_mk_hs(false, sr, er, &hr);
+    if ci.ok && cr.ok {
+        let m1: MlNoiseResult = ml_hs_write(&hi, ml_s("payload1"));
+        h_fact(ml_s("m1"), h_noise(&m1));
+        if m1.ok {
+            let r1: MlNoiseResult = ml_hs_read(&hr, m1.value);
+            h_fact(ml_s("r1"), h_noise(&r1));
+            let m2: MlNoiseResult = ml_hs_write(&hr, ml_s("payload2"));
+            h_fact(ml_s("m2"), h_noise(&m2));
+            if m2.ok {
+                let r2: MlNoiseResult = ml_hs_read(&hi, m2.value);
+                h_fact(ml_s("r2"), h_noise(&r2));
+                let m3: MlNoiseResult = ml_hs_write(&hi, ml_s("payload3"));
+                h_fact(ml_s("m3"), h_noise(&m3));
+                if m3.ok {
+                    let r3: MlNoiseResult = ml_hs_read(&hr, m3.value);
+                    h_fact(ml_s("r3"), h_noise(&r3));
+                    h_fact(ml_s("remote_i"), h_opt_hex(ml_hs_remote_static(&hi)));
+                    h_fact(ml_s("remote_r"), h_opt_hex(ml_hs_remote_static(&hr)));
+                    h_fact(ml_s("hash_i"), h_opt_hex(ml_hs_hash(&hi)));
+                    h_fact(ml_s("hash_r"), h_opt_hex(ml_hs_hash(&hr)));
+                    let hi_hash: Option<Str> = ml_hs_hash(&hi);
+                    let hr_hash: Option<Str> = ml_hs_hash(&hr);
+                    let eq: bool = match hi_hash {
+                        Some(a) => {
+                            match hr_hash {
+                                Some(b) => { ml_eq(a, b) },
+                                None => { false },
+                            }
+                        },
+                        None => { false },
+                    };
+                    h_factb(ml_s("hash.eq"), eq);
+                    let spi: MlSplitOut = ml_hs_split(&hi);
+                    let spr: MlSplitOut = ml_hs_split(&hr);
+                    if spi.ok && spr.ok {
+                        let o1: MlTransportOut = ml_transport_encrypt(spi.transport, ml_s("ping"));
+                        h_fact(ml_s("t.enc"), h_noise(&o1.result));
+                        if o1.result.ok {
+                            let o2: MlTransportOut = ml_transport_decrypt(spr.transport, o1.result.value);
+                            h_fact(ml_s("t.dec"), h_noise(&o2.result));
+                            let o3: MlTransportOut = ml_transport_encrypt(o2.transport, ml_s("pong"));
+                            h_fact(ml_s("t.enc2"), h_noise(&o3.result));
+                            if o3.result.ok {
+                                let o4: MlTransportOut = ml_transport_decrypt(o1.transport, o3.result.value);
+                                h_fact(ml_s("t.dec2"), h_noise(&o4.result));
+                            } else {
+                                h_fact(ml_s("t.dec2"), ml_s("skip"));
+                            };
+                        } else {
+                            h_fact(ml_s("t.dec"), ml_s("skip"));
+                        };
+                        let sp2: MlSplitOut = ml_hs_split(&hi);
+                        h_fact(ml_s("split.twice"), if sp2.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(sp2.failure)) });
+                    } else {
+                        h_fact(ml_s("split"), ml_s("err"));
+                    };
+                } else {
+                    h_fact(ml_s("r3"), ml_s("skip"));
+                };
+            } else {
+                h_fact(ml_s("r2"), ml_s("skip"));
+            };
+        } else {
+            h_fact(ml_s("r1"), ml_s("skip"));
+        };
+    } else {
+        h_fact(ml_s("create"), ml_s("err"));
+    };
+    // failure matrix
+    let hf: MlHandshake = ml_empty_handshake();
+    let cf: MlCreateOut = h_mk_hs(true, si, ei, &hf);
+    if cf.ok {
+        let w0: MlNoiseResult = ml_hs_write(&hf, ml_s("x"));
+        let w1: MlNoiseResult = ml_hs_write(&hf, ml_s("y"));
+        h_fact(ml_s("fail.write_twice"), h_noise(&w1));
+        let rd: MlNoiseResult = ml_hs_read(&hf, ml_repeat_byte(0, 32));
+        h_fact(ml_s("fail.after"), h_noise(&rd));
+        h_fact(ml_s("fail.remote"), h_opt_hex(ml_hs_remote_static(&hf)));
+        h_fact(ml_s("fail.hash"), h_opt_hex(ml_hs_hash(&hf)));
+        let spf: MlSplitOut = ml_hs_split(&hf);
+        h_fact(ml_s("fail.split"), if spf.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(spf.failure)) });
+    } else {
+        h_fact(ml_s("fail.write_twice"), ml_s("skip"));
+    };
+    let hf2: MlHandshake = ml_empty_handshake();
+    let cf2: MlCreateOut = h_mk_hs(false, sr, er, &hf2);
+    if cf2.ok {
+        let rd1: MlNoiseResult = ml_hs_read(&hf2, ml_repeat_byte(0, 10));
+        h_fact(ml_s("fail.read_short"), h_noise(&rd1));
+        let rd2: MlNoiseResult = ml_hs_read(&hf2, ml_repeat_byte(0, 32));
+        h_fact(ml_s("fail.read_after"), h_noise(&rd2));
+    } else {
+        h_fact(ml_s("fail.read_short"), ml_s("skip"));
+    };
+    let hf3: MlHandshake = ml_empty_handshake();
+    let cf3: MlCreateOut = h_mk_hs(false, sr, er, &hf3);
+    if cf3.ok {
+        let rd3: MlNoiseResult = ml_hs_read(&hf3, ml_repeat_byte(0, 32));
+        h_fact(ml_s("fail.read_zeros32"), h_noise(&rd3));
+        let w3: MlNoiseResult = ml_hs_write(&hf3, ml_s("p"));
+        h_fact(ml_s("fail.write_after_zeros"), h_noise(&w3));
+    } else {
+        h_fact(ml_s("fail.read_zeros32"), ml_s("skip"));
+    };
+    let hf4: MlHandshake = ml_empty_handshake();
+    let cf4: MlCreateOut = h_mk_hs(false, sr, er, &hf4);
+    if cf4.ok {
+        let rd4: MlNoiseResult = ml_hs_read(&hf4, ml_repeat_byte(97, 65536));
+        h_fact(ml_s("fail.read_oversize"), h_noise(&rd4));
+    } else {
+        h_fact(ml_s("fail.read_oversize"), ml_s("skip"));
+    };
+    let hf5: MlHandshake = ml_empty_handshake();
+    let cf5: MlCreateOut = h_mk_hs(true, si, ei, &hf5);
+    if cf5.ok {
+        let sp5: MlSplitOut = ml_hs_split(&hf5);
+        h_fact(ml_s("fail.split_early"), if sp5.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(sp5.failure)) });
+        let rd5: MlNoiseResult = ml_hs_read(&hf5, ml_repeat_byte(0, 32));
+        h_fact(ml_s("fail.read_first"), h_noise(&rd5));
+    } else {
+        h_fact(ml_s("fail.split_early"), ml_s("skip"));
+    };
+    let bad_static: MlKeyPair = MlKeyPair { public_key: ml_s("short"), private_key: ml_repeat_byte(1, 32) };
+    let hb: MlHandshake = ml_empty_handshake();
+    let cb: MlCreateOut = ml_handshake_create(true, ml_prologue(), bad_static, ei, &hb);
+    h_fact(ml_s("create.badstatic"), if cb.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(cb.failure)) });
+    let bad_eph: MlKeyPair = MlKeyPair { public_key: ml_repeat_byte(1, 32), private_key: ml_s("x") };
+    let hb2: MlHandshake = ml_empty_handshake();
+    let cb2: MlCreateOut = ml_handshake_create(true, ml_prologue(), si, bad_eph, &hb2);
+    h_fact(ml_s("create.badeph"), if cb2.ok { ml_s("ok") } else { ml_cat(ml_s("err:"), h_failure(cb2.failure)) });
+    let hi2: MlHandshake = ml_empty_handshake();
+    let hr2: MlHandshake = ml_empty_handshake();
+    let ci2: MlCreateOut = h_mk_hs(true, si, ei, &hi2);
+    let cr2: MlCreateOut = h_mk_hs(false, sr, er, &hr2);
+    if ci2.ok && cr2.ok {
+        let mm1: MlNoiseResult = ml_hs_write(&hi2, str_empty());
+        if mm1.ok {
+            let rr1: MlNoiseResult = ml_hs_read(&hr2, mm1.value);
+            let mm2: MlNoiseResult = ml_hs_write(&hr2, str_empty());
+            if mm2.ok {
+                let rr2: MlNoiseResult = ml_hs_read(&hi2, mm2.value);
+                let mm3: MlNoiseResult = ml_hs_write(&hi2, ml_repeat_byte(97, 65500));
+                h_fact(ml_s("fail.write_toolong"), h_noise(&mm3));
+            } else {
+                h_fact(ml_s("fail.write_toolong"), ml_s("skip"));
+            };
+        } else {
+            h_fact(ml_s("fail.write_toolong"), ml_s("skip"));
+        };
+    } else {
+        h_fact(ml_s("fail.write_toolong"), ml_s("skip"));
+    };
+    return;
+}
+
+fn h_carrier_new(peer: i64) -> MlCarrier {
+    return MlCarrier {
+        inbox: Vec::new(), head: 0, sent: Vec::new(), peer: peer,
+        has_describe: false, describe_text: str_empty(), ws_idx: 0 - 1,
+        send_fail_kind: 0, send_fail_msg: str_empty(), eof: false,
+    };
+}
+
+fn h_carrier_pair(net: &MlNet) -> i64 {
+    let a: i64 = len(net.carriers);
+    net.carriers.push(h_carrier_new(a + 1));
+    net.carriers.push(h_carrier_new(a));
+    return a;
+}
+
+fn h_transport_pair() -> MlNoiseTransport {
+    let si: MlKeyPair = h_pair(21);
+    let ei: MlKeyPair = h_pair(22);
+    let sr: MlKeyPair = h_pair(23);
+    let er: MlKeyPair = h_pair(24);
+    let hi: MlHandshake = ml_empty_handshake();
+    let hr: MlHandshake = ml_empty_handshake();
+    let ci: MlCreateOut = h_mk_hs(true, si, ei, &hi);
+    let cr: MlCreateOut = h_mk_hs(false, sr, er, &hr);
+    let m1: MlNoiseResult = ml_hs_write(&hi, str_empty());
+    let r1: MlNoiseResult = ml_hs_read(&hr, m1.value);
+    let m2: MlNoiseResult = ml_hs_write(&hr, str_empty());
+    let r2: MlNoiseResult = ml_hs_read(&hi, m2.value);
+    let m3: MlNoiseResult = ml_hs_write(&hi, str_empty());
+    let r3: MlNoiseResult = ml_hs_read(&hr, m3.value);
+    let spi: MlSplitOut = ml_hs_split(&hi);
+    return spi.transport;
+}
+
+fn h_transport_pair_r() -> MlNoiseTransport {
+    let si: MlKeyPair = h_pair(21);
+    let ei: MlKeyPair = h_pair(22);
+    let sr: MlKeyPair = h_pair(23);
+    let er: MlKeyPair = h_pair(24);
+    let hi: MlHandshake = ml_empty_handshake();
+    let hr: MlHandshake = ml_empty_handshake();
+    let ci: MlCreateOut = h_mk_hs(true, si, ei, &hi);
+    let cr: MlCreateOut = h_mk_hs(false, sr, er, &hr);
+    let m1: MlNoiseResult = ml_hs_write(&hi, str_empty());
+    let r1: MlNoiseResult = ml_hs_read(&hr, m1.value);
+    let m2: MlNoiseResult = ml_hs_write(&hr, str_empty());
+    let r2: MlNoiseResult = ml_hs_read(&hi, m2.value);
+    let m3: MlNoiseResult = ml_hs_write(&hi, str_empty());
+    let r3: MlNoiseResult = ml_hs_read(&hr, m3.value);
+    let spr: MlSplitOut = ml_hs_split(&hr);
+    return spr.transport;
+}
+
+fn h_read_attempt(r: &MlRRead) -> Str {
+    if r.done {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(r.value));
+    };
+    return h_err(&r.err);
+}
+
+fn h_case_frames(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("frames"));
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let cia_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), 3, 0, 0);
+    let cib_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), 3, 0, 0);
+    let cia: i64 = cia_r.value;
+    let cib: i64 = cib_r.value;
+    let reader: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let e1: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca, cia, ml_s("hello"));
+    h_fact(ml_s("write.hello"), h_attempt_err(&e1));
+    h_facti(ml_s("sent.count"), len(net.carriers[cb].inbox) - net.carriers[cb].head);
+    let r1: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb, cib, &reader);
+    h_fact(ml_s("read.hello"), h_read_attempt(&r1));
+    let e2: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca, cia, str_empty());
+    h_fact(ml_s("write.empty"), h_attempt_err(&e2));
+    let r2: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb, cib, &reader);
+    h_fact(ml_s("read.empty"), h_read_attempt(&r2));
+    let big: Str = h_big_pattern(131100);
+    let e3: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca, cia, big);
+    h_fact(ml_s("write.big"), h_attempt_err(&e3));
+    h_facti(ml_s("big.frames"), len(net.carriers[cb].inbox) - net.carriers[cb].head);
+    let r3: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb, cib, &reader);
+    if r3.done {
+        h_facti(ml_s("big.len"), ml_len(r3.value));
+        h_fact(ml_s("big.sha"), ml_hex_of_raw(ml_sha256(r3.value)));
+        h_factb(ml_s("big.eq"), ml_eq(r3.value, big));
+    } else {
+        h_fact(ml_s("big.len"), ml_s("err"));
+    };
+    net.carriers[cb].eof = true;
+    let r4: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb, cib, &reader);
+    h_fact(ml_s("read.eof"), h_read_attempt(&r4));
+    // EOF mid-message
+    let ca2: i64 = h_carrier_pair(net);
+    let cb2: i64 = ca2 + 1;
+    let cia2_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), ml_rekey_interval(), 0, 0);
+    let cib2_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), ml_rekey_interval(), 0, 0);
+    let reader2: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let e5: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca2, cia2_r.value, ml_repeat_byte(120, 70000));
+    let keep: Vec<Str> = Vec::new();
+    keep.push(net.carriers[cb2].inbox[0]);
+    net.carriers[cb2].inbox = keep;
+    net.carriers[cb2].head = 0;
+    net.carriers[cb2].eof = true;
+    let r5: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb2, cib2_r.value, &reader2);
+    h_fact(ml_s("read.eof_mid"), h_read_attempt(&r5));
+    // corrupted frame
+    let ca3: i64 = h_carrier_pair(net);
+    let cb3: i64 = ca3 + 1;
+    let cia3_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), ml_rekey_interval(), 0, 0);
+    let cib3_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), ml_rekey_interval(), 0, 0);
+    let reader3: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let e6: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca3, cia3_r.value, ml_s("hello"));
+    net.carriers[cb3].inbox[0] = h_flip(net.carriers[cb3].inbox[0], 0);
+    let r6: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb3, cib3_r.value, &reader3);
+    h_fact(ml_s("read.corrupt"), h_read_attempt(&r6));
+    // bad tag
+    let ca4: i64 = h_carrier_pair(net);
+    let cb4: i64 = ca4 + 1;
+    let cia4_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), ml_rekey_interval(), 0, 0);
+    let cib4_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), ml_rekey_interval(), 0, 0);
+    let reader4: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let enc4: MlRStr = ml_cipher_encrypt(&w, net, sess, regs, misc, cia4_r.value, ml_cat(ml_repeat_byte(7, 1), ml_s("abc")));
+    if ml_is_no_err(&enc4.err) {
+        net.carriers[cb4].inbox.push(enc4.value);
+    };
+    let r7: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb4, cib4_r.value, &reader4);
+    h_fact(ml_s("read.badtag"), h_read_attempt(&r7));
+    // bad continuation length
+    let ca5: i64 = h_carrier_pair(net);
+    let cb5: i64 = ca5 + 1;
+    let cia5_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), ml_rekey_interval(), 0, 0);
+    let cib5_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), ml_rekey_interval(), 0, 0);
+    let reader5: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let enc5: MlRStr = ml_cipher_encrypt(&w, net, sess, regs, misc, cia5_r.value, ml_cat(ml_repeat_byte(1, 1), ml_s("short")));
+    if ml_is_no_err(&enc5.err) {
+        net.carriers[cb5].inbox.push(enc5.value);
+    };
+    let r8: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb5, cib5_r.value, &reader5);
+    h_fact(ml_s("read.badcont"), h_read_attempt(&r8));
+    // empty frame
+    let ca6: i64 = h_carrier_pair(net);
+    let cb6: i64 = ca6 + 1;
+    let cia6_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), ml_rekey_interval(), 0, 0);
+    let cib6_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), ml_rekey_interval(), 0, 0);
+    let reader6: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let enc6: MlRStr = ml_cipher_encrypt(&w, net, sess, regs, misc, cia6_r.value, str_empty());
+    if ml_is_no_err(&enc6.err) {
+        net.carriers[cb6].inbox.push(enc6.value);
+    };
+    let r9: MlRRead = ml_read_frames_blocking(&w, net, sess, regs, misc, cb6, cib6_r.value, &reader6);
+    h_fact(ml_s("read.emptyframe"), h_read_attempt(&r9));
+    h_factb(ml_s("continues.1"), ml_frame_continues(ml_cat(ml_repeat_byte(1, 1), ml_s("x"))));
+    h_factb(ml_s("continues.0"), ml_frame_continues(ml_cat(ml_repeat_byte(0, 1), ml_s("x"))));
+    h_factb(ml_s("continues.empty"), ml_frame_continues(str_empty()));
+    let bigmsg: Str = h_big_repeat(ml_max_message() + 1);
+    let e7: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca, cia, bigmsg);
+    h_fact(ml_s("write.oversize"), h_attempt_err(&e7));
+    let ca7: i64 = h_carrier_pair(net);
+    let cb7: i64 = ca7 + 1;
+    let se1: MlErr = ml_carrier_send(&w, net, sess, regs, misc, ca7, ml_s("abcd"));
+    let rx1: MlRRecv = ml_receive_exact(&w, net, sess, regs, misc, cb7, 4);
+    h_fact(ml_s("recv_exact.ok"), h_recv_attempt(&rx1));
+    let se2: MlErr = ml_carrier_send(&w, net, sess, regs, misc, ca7, ml_s("abc"));
+    let rx2: MlRRecv = ml_receive_exact(&w, net, sess, regs, misc, cb7, 4);
+    h_fact(ml_s("recv_exact.short"), h_recv_attempt(&rx2));
+    net.carriers[cb7].eof = true;
+    let rx3: MlRRecv = ml_receive_exact(&w, net, sess, regs, misc, cb7, 4);
+    h_fact(ml_s("recv_exact.none"), h_recv_attempt(&rx3));
+    return;
+}
+
+fn h_big_pattern(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push((i % 251) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_recv_attempt(r: &MlRRecv) -> Str {
+    if r.kind == 0 {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(r.value));
+    };
+    return ml_s("refused");
+}
+
+fn h_big_repeat(n: i64) -> Str {
+    let chunk: Str = ml_repeat_byte(97, 1024);
+    let parts: Vec<Str> = Vec::new();
+    let full: i64 = n / 1024;
+    let i: i64 = 0;
+    while i < full {
+        parts.push(chunk);
+        i = i + 1;
+    }
+    if n % 1024 > 0 {
+        parts.push(ml_sub(chunk, 0, n % 1024));
+    };
+    return ml_concat_parts(&parts);
+}
+
+fn h_rekey_interval() -> i64 {
+    return 1048576;
+}
+
+fn h_poke_entry(regs: &MlRegs, ri: i64, name: Str, has_key: bool, key: Str, has_inv: bool, inv_hash: Str, inv_expires: i64, inv_replace: bool) {
+    regs.registries[ri].machines.push(MlMachineEntry {
+        name: name, has_key: has_key, key: key,
+        has_invitation: has_inv, inv_hash: inv_hash, inv_expires: inv_expires,
+        inv_replace: inv_replace, conn_idx: 0 - 1, has_refused: false,
+        refused: MlRefusal { kind: 1, worker: 0, server: 0 },
+    });
+    return;
+}
+
+struct HLinkOut {
+    dial_err: MlErr,
+    dial_done: bool,
+    welcome: Str,
+    dial_ciphers: i64,
+    accept_err: MlErr,
+    accept_done: bool,
+    machine: Str,
+    key: Str,
+    accept_ciphers: i64,
+}
+
+fn h_link_terminal(e: &MlErr, done: bool) -> bool {
+    if done { return true; };
+    return match e {
+        MlErr::NoErr => { false },
+        MlErr::WouldBlock => { false },
+        _ => { true },
+    };
+}
+
+fn h_link_pair(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, ri: i64, home_id: MlIdentity, worker_id: MlIdentity, home_pub: Str, has_secret: bool, secret: Str) -> HLinkOut {
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let astate: MlAcceptState = ml_accept_state_new(h_rekey_interval());
+    let dstate: MlDialState = ml_dial_state_new(h_rekey_interval());
+    let ab: MlRErrDone = ml_accept_begin(&w, net, sess, regs, misc, home_id, true, h_pair(33), true, h_pair(34), &astate);
+    let db: MlRErrDone = ml_dial_begin(&w, net, sess, regs, misc, home_pub, has_secret, secret, true, h_pair(35), true, h_pair(36), &dstate);
+    let a_err: MlErr = ab.err;
+    let d_err: MlErr = db.err;
+    let a_done: bool = ab.done;
+    let d_done: bool = db.done;
+    let round: i64 = 0;
+    while round < 40 {
+        if !h_link_terminal(&a_err, a_done) {
+            let ar: MlRErrDone = ml_accept_step(&w, net, sess, regs, misc, ca, home_id, ri, &astate);
+            a_err = ar.err;
+            a_done = ar.done;
+            if h_link_terminal(&a_err, a_done) && !a_done {
+                net.carriers[cb].eof = true;
+            };
+        };
+        if !h_link_terminal(&d_err, d_done) {
+            let dr: MlRErrDone = ml_dial_step(&w, net, sess, regs, misc, cb, home_pub, worker_id, has_secret, secret, &dstate);
+            d_err = dr.err;
+            d_done = dr.done;
+            if h_link_terminal(&d_err, d_done) && !d_done {
+                net.carriers[ca].eof = true;
+            };
+        };
+        if h_link_terminal(&a_err, a_done) && h_link_terminal(&d_err, d_done) {
+            round = 40;
+        } else {
+            round = round + 1;
+        };
+    }
+    return HLinkOut {
+        dial_err: d_err, dial_done: d_done, welcome: dstate.welcome,
+        dial_ciphers: dstate.ciphers_idx,
+        accept_err: a_err, accept_done: a_done, machine: astate.machine,
+        key: astate.key, accept_ciphers: astate.ciphers_idx,
+    };
+}
+
+fn h_case_link(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("link"));
+    let home_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let worker_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(32, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    // pair 1: known worker, no secret
+    let reg1: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    h_poke_entry(regs, reg1.value, ml_s("worker-one"), true, worker_id.public_key, false, str_empty(), 0, false);
+    let out1: HLinkOut = h_link_pair(&w, net, sess, regs, misc, reg1.value, home_id, worker_id, home_id.public_key, false, str_empty());
+    if out1.dial_done && ml_is_no_err(&out1.dial_err) {
+        h_fact(ml_s("dial.welcome"), out1.welcome);
+        if out1.accept_done && ml_is_no_err(&out1.accept_err) {
+            h_fact(ml_s("accept.machine"), out1.machine);
+            h_fact(ml_s("accept.key"), ml_hex_of_raw(out1.key));
+            h_factb(ml_s("accept.keyeq"), ml_eq(out1.key, worker_id.public_key));
+            let enc1: MlRStr = ml_cipher_encrypt(&w, net, sess, regs, misc, out1.dial_ciphers, ml_s("from-worker"));
+            if ml_is_no_err(&enc1.err) {
+                let dec1: MlRStr = ml_cipher_decrypt(&w, net, sess, regs, misc, out1.accept_ciphers, enc1.value);
+                h_fact(ml_s("traffic.w2h"), if ml_is_no_err(&dec1.err) { dec1.value } else { ml_cat(ml_s("err:"), h_err(&dec1.err)) });
+            } else {
+                h_fact(ml_s("traffic.w2h"), ml_cat(ml_s("err:"), h_err(&enc1.err)));
+            };
+            let enc2: MlRStr = ml_cipher_encrypt(&w, net, sess, regs, misc, out1.accept_ciphers, ml_s("from-home"));
+            if ml_is_no_err(&enc2.err) {
+                let dec2: MlRStr = ml_cipher_decrypt(&w, net, sess, regs, misc, out1.dial_ciphers, enc2.value);
+                h_fact(ml_s("traffic.h2w"), if ml_is_no_err(&dec2.err) { dec2.value } else { ml_cat(ml_s("err:"), h_err(&dec2.err)) });
+            } else {
+                h_fact(ml_s("traffic.h2w"), ml_cat(ml_s("err:"), h_err(&enc2.err)));
+            };
+        } else {
+            h_fact(ml_s("accept.machine"), ml_s("err"));
+        };
+    } else {
+        h_fact(ml_s("dial.welcome"), h_err(&out1.dial_err));
+    };
+    // pair 2: join via secret
+    let secret: Str = ml_repeat_byte(7, 32);
+    let reg2: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    h_poke_entry(regs, reg2.value, ml_s("worker-two"), false, str_empty(), true, ml_secret_digest(secret), 300000, false);
+    let out2: HLinkOut = h_link_pair(&w, net, sess, regs, misc, reg2.value, home_id, worker_id, home_id.public_key, true, secret);
+    h_fact(ml_s("secret.seen"), ml_hex_of_raw(secret));
+    h_fact(ml_s("secret.dial"), if out2.dial_done && ml_is_no_err(&out2.dial_err) { out2.welcome } else { h_err(&out2.dial_err) });
+    h_fact(ml_s("secret.accept"), if out2.accept_done && ml_is_no_err(&out2.accept_err) { out2.machine } else { h_err(&out2.accept_err) });
+    // pair 3: deny (empty registry)
+    let reg3: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    let out3: HLinkOut = h_link_pair(&w, net, sess, regs, misc, reg3.value, home_id, worker_id, home_id.public_key, false, str_empty());
+    h_fact(ml_s("deny.dial"), if out3.dial_done && ml_is_no_err(&out3.dial_err) { ml_s("ok") } else { h_err(&out3.dial_err) });
+    h_fact(ml_s("deny.accept"), if out3.accept_done && ml_is_no_err(&out3.accept_err) { ml_s("ok") } else { h_err(&out3.accept_err) });
+    // pair 4: wrong home key
+    let reg4: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    h_poke_entry(regs, reg4.value, ml_s("worker-one"), true, worker_id.public_key, false, str_empty(), 0, false);
+    let out4: HLinkOut = h_link_pair(&w, net, sess, regs, misc, reg4.value, home_id, worker_id, worker_id.public_key, false, str_empty());
+    h_fact(ml_s("wronghome.dial"), if out4.dial_done && ml_is_no_err(&out4.dial_err) { ml_s("ok") } else { h_err(&out4.dial_err) });
+    h_fact(ml_s("wronghome.accept"), if out4.accept_done && ml_is_no_err(&out4.accept_err) { ml_s("ok") } else { h_err(&out4.accept_err) });
+    // pair 5: slug welcome
+    let reg5: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    h_poke_entry(regs, reg5.value, ml_s("My Machine!"), true, worker_id.public_key, false, str_empty(), 0, false);
+    let out5: HLinkOut = h_link_pair(&w, net, sess, regs, misc, reg5.value, home_id, worker_id, home_id.public_key, false, str_empty());
+    h_fact(ml_s("slug.welcome"), if out5.dial_done && ml_is_no_err(&out5.dial_err) { out5.welcome } else { h_err(&out5.dial_err) });
+    // name matrix
+    let names: Vec<Str> = Vec::new();
+    names.push(ml_s("ab"));
+    names.push(ml_s("a"));
+    names.push(ml_s("local"));
+    names.push(ml_s("a-b"));
+    names.push(ml_s("-ab"));
+    names.push(ml_s("Ab"));
+    names.push(ml_s("a_b"));
+    names.push(str_empty());
+    names.push(ml_repeat_byte(97, 63));
+    names.push(ml_repeat_byte(97, 64));
+    names.push(ml_s("9lives"));
+    names.push(ml_s("a9"));
+    let i: i64 = 0;
+    while i < len(names) {
+        h_factb(ml_cat(ml_s("vmn"), ml_i64_str(i)), ml_valid_machine_name(names[i]));
+        h_fact(ml_cat(ml_s("welcome"), ml_i64_str(i)), ml_welcome_name(names[i]));
+        i = i + 1;
+    }
+    let welcomes: Vec<Str> = Vec::new();
+    welcomes.push(ml_s("My Machine!"));
+    welcomes.push(ml_s("9lives"));
+    welcomes.push(ml_s("!!!"));
+    welcomes.push(ml_s("a"));
+    welcomes.push(ml_s("UPPER_case"));
+    welcomes.push(ml_repeat_byte(120, 100));
+    i = 0;
+    while i < len(welcomes) {
+        h_fact(ml_cat(ml_s("slug"), ml_i64_str(i)), ml_welcome_name(welcomes[i]));
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_hello_show(name: Str, bytes: Str) {
+    let out: MlHelloOut = ml_parse_hello(bytes);
+    if out.ok {
+        h_fact(ml_cat(name, ml_s(".ok")), ml_s("ok"));
+        h_facti(ml_cat(name, ml_s(".protocol")), out.hello.protocol);
+        h_fact(ml_cat(name, ml_s(".os")), out.hello.os);
+        h_fact(ml_cat(name, ml_s(".arch")), out.hello.arch);
+        h_fact(ml_cat(name, ml_s(".home")), out.hello.home);
+        h_fact(ml_cat(name, ml_s(".shell")), if out.hello.has_shell { ml_cat(ml_s("some:"), out.hello.shell) } else { ml_s("none") });
+        h_fact(ml_cat(name, ml_s(".instance")), out.hello.instance);
+        h_fact(ml_cat(name, ml_s(".version")), if out.hello.has_version { ml_cat(ml_s("some:"), out.hello.version) } else { ml_s("none") });
+        let caps: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(out.hello.capabilities) {
+            if i > 0 { caps = ml_cat(caps, ml_s(",")); };
+            caps = ml_cat(caps, out.hello.capabilities[i]);
+            i = i + 1;
+        }
+        h_fact(ml_cat(name, ml_s(".caps")), caps);
+        h_fact(ml_cat(name, ml_s(".raw")), out.hello.raw_text);
+    } else {
+        if out.refusal.kind == 0 {
+            h_fact(ml_cat(name, ml_s(".ok")), ml_cat4(ml_s("mismatch:"), ml_i64_str(out.refusal.worker), ml_s(":"), ml_i64_str(out.refusal.server)));
+        } else {
+            h_fact(ml_cat(name, ml_s(".ok")), ml_s("protocol_error"));
+        };
+    };
+    return;
+}
+
+fn h_case_hello() {
+    h_case(ml_s("hello"));
+    h_hello_show(ml_s("full"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"linux\",\"arch\":\"x64\",\"home\":\"/home/u\",\"shell\":\"/bin/sh\",\"instance\":\"inst1\",\"version\":\"1.2.3\",\"capabilities\":[\"a\",\"b\",5],\"processes\":[]}"));
+    h_hello_show(ml_s("v3"), ml_s("{\"type\":\"hello\",\"protocol\":3,\"os\":\"win\",\"arch\":\"arm\",\"home\":\"C:\\\\Users\\\\u\",\"instance\":\"i\",\"processes\":[1]}"));
+    h_hello_show(ml_s("unc"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"win\",\"arch\":\"arm\",\"home\":\"\\\\\\\\server\\\\share\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("v2"), ml_s("{\"type\":\"hello\",\"protocol\":2,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("v5"), ml_s("{\"type\":\"hello\",\"protocol\":5,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("badjson"), ml_s("not json"));
+    h_hello_show(ml_s("wrongtype"), ml_s("{\"type\":\"bye\",\"protocol\":4}"));
+    h_hello_show(ml_s("noproto"), ml_s("{\"type\":\"hello\"}"));
+    h_hello_show(ml_s("protobig"), ml_s("{\"type\":\"hello\",\"protocol\":9007199254740993,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("protofloat"), ml_s("{\"type\":\"hello\",\"protocol\":3.5,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("protoexp"), ml_s("{\"type\":\"hello\",\"protocol\":4e0,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("noos"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("badhome"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"relative\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("emptyhome"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"\",\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("noprocesses"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\"}"));
+    h_hello_show(ml_s("processesobj"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"processes\":{}}"));
+    h_hello_show(ml_s("shellnum"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"shell\":5,\"instance\":\"i\",\"processes\":[]}"));
+    h_hello_show(ml_s("capsobj"), ml_s("{\"type\":\"hello\",\"protocol\":4,\"os\":\"l\",\"arch\":\"x\",\"home\":\"/h\",\"instance\":\"i\",\"capabilities\":{},\"processes\":[]}"));
+    h_hello_show(ml_s("array"), ml_s("[]"));
+    let caps: Vec<Str> = Vec::new();
+    caps.push(ml_s("a"));
+    caps.push(ml_s("b"));
+    let hj: JsonT = ml_hello_json(4, ml_s("linux"), ml_s("x64"), ml_s("/home/u"), true, ml_s("/bin/sh"), ml_s("inst1"), true, ml_s("1.2.3"), caps);
+    h_fact(ml_s("hello_json.full"), ml_json_to_string(hj));
+    let hj2: JsonT = ml_hello_json(3, ml_s("win"), ml_s("arm"), ml_s("C:\\"), false, str_empty(), ml_s("i"), false, str_empty(), Vec::new());
+    h_fact(ml_s("hello_json.min"), ml_json_to_string(hj2));
+    let rm: MlRefusal = MlRefusal { kind: 0, worker: 2, server: 4 };
+    h_fact(ml_s("refusal.mismatch"), ml_json_to_string(ml_refusal_json(&rm)));
+    let re: MlRefusal = MlRefusal { kind: 1, worker: 0, server: 0 };
+    h_fact(ml_s("refusal.error"), ml_json_to_string(ml_refusal_json(&re)));
+    h_fact(ml_s("describe.error"), ml_describe_refusal(&re));
+    h_fact(ml_s("describe.old"), ml_describe_refusal(&rm));
+    let rn: MlRefusal = MlRefusal { kind: 0, worker: 9, server: 4 };
+    h_fact(ml_s("describe.new"), ml_describe_refusal(&rn));
+    let rq: MlRefusal = MlRefusal { kind: 0, worker: 4, server: 4 };
+    h_fact(ml_s("describe.eq"), ml_describe_refusal(&rq));
+    return;
+}
+
+
+// ---- Group C: Mux codec + sessions ----
+
+fn h_frame_error_name(f: i64) -> Str {
+    if f == 0 { return ml_s("bad_frame"); };
+    if f == 1 { return ml_s("too_long"); };
+    return ml_s("flow_control");
+}
+
+fn h_pack_show(p: &MlMuxPack) -> Str {
+    if p.ok {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(p.value));
+    };
+    return ml_cat(ml_s("err:"), h_frame_error_name(p.failure));
+}
+
+fn h_frame_show(f: &MlMuxFrame) -> Str {
+    return match f {
+        MlMuxFrame::Settings(s) => {
+            let mb: Str = if s.has_max_bulk { ml_i64_str(s.max_bulk_payload) } else { ml_s("none") };
+            let chans: Str = str_empty();
+            let i: i64 = 0;
+            while i < len(s.channels) {
+                if i > 0 { chans = ml_cat(chans, ml_s(",")); };
+                chans = ml_cat(chans, s.channels[i]);
+                i = i + 1;
+            }
+            ml_cat4(ml_s("settings:"), ml_i64_str(s.control_credit), ml_s(":"), ml_cat3(mb, ml_s(":"), chans))
+        },
+        MlMuxFrame::Open(o) => {
+            if o.payload.kind == 0 {
+                let range: Str = if o.payload.has_range {
+                    ml_cat3(ml_i64_str(o.payload.range_off), ml_s("+"), ml_i64_str(o.payload.range_len))
+                } else { ml_s("none") };
+                ml_cat4(ml_s("open_read:"), ml_i64_str(o.channel), ml_s(":"), ml_cat4(o.payload.path, ml_s(":"), range, ml_cat(ml_s(":"), ml_i64_str(o.payload.initial_credit))))
+            } else {
+                ml_cat4(ml_s("open_write:"), ml_i64_str(o.channel), ml_s(":"), ml_cat4(o.payload.path, ml_s(":"), o.payload.mode, ml_cat(ml_s(":"), ml_i64_str(o.payload.initial_credit))))
+            }
+        },
+        MlMuxFrame::OpenAck(a) => {
+            if a.ack.ok {
+                ml_cat4(ml_s("ack_ok:"), ml_i64_str(a.channel), ml_s(":"), ml_cat3(ml_i64_str(a.ack.initial_credit), ml_s(":"), if a.ack.has_info { a.ack.info_text } else { ml_s("none") }))
+            } else {
+                ml_cat4(ml_s("ack_err:"), ml_i64_str(a.channel), ml_s(":"), ml_cat4(ml_i64_str(a.ack.code), ml_s(":"), a.ack.message, ml_cat(ml_s(":"), if a.ack.has_fs { a.ack.fs_text } else { ml_s("none") })))
+            }
+        },
+        MlMuxFrame::Data(d) => {
+            ml_cat4(ml_s("data:"), ml_i64_str(d.channel), ml_s(":"), ml_cat4(if d.fin { ml_s("true") } else { ml_s("false") }, ml_s(":"), if d.msg_end { ml_s("true") } else { ml_s("false") }, ml_cat(ml_s(":"), ml_hex_of_raw(d.payload))))
+        },
+        MlMuxFrame::WindowUpdate(wu) => {
+            ml_cat4(ml_s("window:"), ml_i64_str(wu.channel), ml_s(":"), ml_i64_str(wu.increment))
+        },
+        MlMuxFrame::Reset(r) => {
+            ml_cat4(ml_s("reset:"), ml_i64_str(r.channel), ml_s(":"), ml_cat3(ml_i64_str(r.code), ml_s(":"), if r.has_reason { ml_hex_of_raw(r.reason) } else { ml_s("none") }))
+        },
+        MlMuxFrame::GoAway(g) => {
+            ml_cat4(ml_s("goaway:"), ml_i64_str(g.last), ml_s(":"), ml_cat3(ml_i64_str(g.code), ml_s(":"), if g.has_reason { ml_hex_of_raw(g.reason) } else { ml_s("none") }))
+        },
+    };
+}
+
+fn h_decode_show(o: &MlFrameOut) -> Str {
+    if o.ok {
+        return ml_cat(ml_s("ok:"), h_frame_show(&o.frame));
+    };
+    return ml_cat(ml_s("err:"), h_frame_error_name(o.failure));
+}
+
+fn h_settings(credit: i64, has_mb: bool, mb: i64) -> MlMuxSettings {
+    let chans: Vec<Str> = Vec::new();
+    chans.push(ml_s("bulk-read"));
+    chans.push(ml_s("bulk-write"));
+    return MlMuxSettings { control_credit: credit, has_max_bulk: has_mb, max_bulk_payload: mb, channels: chans };
+}
+
+fn h_open_read(path: Str, has_range: bool, off: i64, len_: i64, credit: i64) -> MlOpenPayload {
+    return MlOpenPayload { kind: 0, path: path, has_range: has_range, range_off: off, range_len: len_, mode: str_empty(), initial_credit: credit };
+}
+
+fn h_open_write(path: Str, mode: Str, credit: i64) -> MlOpenPayload {
+    return MlOpenPayload { kind: 1, path: path, has_range: false, range_off: 0, range_len: 0, mode: mode, initial_credit: credit };
+}
+
+fn h_ack_ok(credit: i64, has_info: bool, info_text: Str) -> MlOpenAck {
+    return MlOpenAck { ok: true, initial_credit: credit, has_info: has_info, info_text: info_text, code: 0, message: str_empty(), has_fs: false, fs_text: str_empty() };
+}
+
+fn h_ack_err(code: i64, message: Str, has_fs: bool, fs_text: Str) -> MlOpenAck {
+    return MlOpenAck { ok: false, initial_credit: 0, has_info: false, info_text: str_empty(), code: code, message: message, has_fs: has_fs, fs_text: fs_text };
+}
+
+fn h_enc(name: Str, frame: MlMuxFrame) {
+    let p: MlMuxPack = ml_mux_encode_frame(&frame);
+    h_fact(name, h_pack_show(&p));
+    return;
+}
+
+fn h_rt(name: Str, frame: MlMuxFrame) {
+    let p: MlMuxPack = ml_mux_encode_frame(&frame);
+    if p.ok {
+        let o: MlFrameOut = ml_mux_decode_frame(p.value);
+        h_fact(name, h_decode_show(&o));
+    } else {
+        h_fact(name, ml_cat(ml_s("encerr:"), h_frame_error_name(p.failure)));
+    };
+    return;
+}
+
+fn h_dec(name: Str, bytes: Str) {
+    let o: MlFrameOut = ml_mux_decode_frame(bytes);
+    h_fact(name, h_decode_show(&o));
+    return;
+}
+
+fn h_decp(name: Str, kind: i64, channel: i64, payload: Str) {
+    let p: MlMuxPack = ml_mux_pack(kind, 0, channel, payload);
+    if p.ok {
+        let o: MlFrameOut = ml_mux_decode_frame(p.value);
+        h_fact(name, h_decode_show(&o));
+    } else {
+        h_fact(name, ml_cat(ml_s("packerr:"), h_frame_error_name(p.failure)));
+    };
+    return;
+}
+
+fn h_hdr(b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, rest: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b0 as u8);
+    v.push(b1 as u8);
+    v.push(b2 as u8);
+    v.push(b3 as u8);
+    v.push(b4 as u8);
+    return ml_cat(str_from_vec(v), rest);
+}
+
+fn h_case_mux_codec() {
+    h_case(ml_s("mux_codec"));
+    let settings: MlMuxSettings = h_settings(524288, true, 65514);
+    h_enc(ml_s("enc.settings"), MlMuxFrame::Settings(settings));
+    let settings2: MlMuxSettings = MlMuxSettings { control_credit: 262144, has_max_bulk: false, max_bulk_payload: 0, channels: Vec::new() };
+    h_enc(ml_s("enc.settings2"), MlMuxFrame::Settings(settings2));
+    h_enc(ml_s("enc.open_read"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 3, payload: h_open_read(ml_s("/a/b"), true, 10, 20, 1000) }));
+    h_enc(ml_s("enc.open_read_norange"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 5, payload: h_open_read(ml_s("/x"), false, 0, 0, 0) }));
+    h_enc(ml_s("enc.open_write"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 4, payload: h_open_write(ml_s("/w"), ml_s("append"), 42) }));
+    h_enc(ml_s("enc.ack_ok"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 3, ack: h_ack_ok(777, true, ml_s("{\"size\":12}")) }));
+    h_enc(ml_s("enc.ack_ok_noinfo"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 3, ack: h_ack_ok(1, false, str_empty()) }));
+    h_enc(ml_s("enc.ack_err"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 4, ack: h_ack_err(5, ml_s("denied"), true, ml_s("{\"kind\":\"EACCES\"}")) }));
+    h_enc(ml_s("enc.data"), MlMuxFrame::Data(MlMuxData { channel: 3, fin: true, msg_end: true, payload: ml_s("abc") }));
+    h_enc(ml_s("enc.data_control"), MlMuxFrame::Data(MlMuxData { channel: 1, fin: false, msg_end: false, payload: ml_s("{}") }));
+    h_enc(ml_s("enc.window"), MlMuxFrame::WindowUpdate(MlMuxWin { channel: 3, increment: 1000 }));
+    h_enc(ml_s("enc.reset"), MlMuxFrame::Reset(MlMuxReset { channel: 3, code: 0, has_reason: true, reason: ml_s("bye") }));
+    h_enc(ml_s("enc.reset_none"), MlMuxFrame::Reset(MlMuxReset { channel: 3, code: 6, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("enc.reset_empty"), MlMuxFrame::Reset(MlMuxReset { channel: 3, code: 6, has_reason: true, reason: str_empty() }));
+    h_enc(ml_s("enc.goaway"), MlMuxFrame::GoAway(MlMuxGoAway { last: 7, code: 6, has_reason: true, reason: ml_s("draining") }));
+    h_enc(ml_s("enc.goaway_none"), MlMuxFrame::GoAway(MlMuxGoAway { last: 0, code: 0, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("encerr.open_ch1"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 1, payload: h_open_read(ml_s("/x"), false, 0, 0, 0) }));
+    h_enc(ml_s("encerr.ack_ch0"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 0, ack: h_ack_ok(0, false, str_empty()) }));
+    h_enc(ml_s("encerr.data_ch0"), MlMuxFrame::Data(MlMuxData { channel: 0, fin: false, msg_end: false, payload: ml_s("x") }));
+    h_enc(ml_s("encerr.data_ctrl_fin"), MlMuxFrame::Data(MlMuxData { channel: 1, fin: true, msg_end: false, payload: ml_s("x") }));
+    h_enc(ml_s("encerr.win_zero"), MlMuxFrame::WindowUpdate(MlMuxWin { channel: 3, increment: 0 }));
+    h_enc(ml_s("encerr.win_ch0"), MlMuxFrame::WindowUpdate(MlMuxWin { channel: 0, increment: 5 }));
+    h_enc(ml_s("encerr.win_big"), MlMuxFrame::WindowUpdate(MlMuxWin { channel: 3, increment: 4294967296 }));
+    h_enc(ml_s("encerr.reset_code7"), MlMuxFrame::Reset(MlMuxReset { channel: 3, code: 7, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("encerr.reset_ch1"), MlMuxFrame::Reset(MlMuxReset { channel: 1, code: 0, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("encerr.reset_long"), MlMuxFrame::Reset(MlMuxReset { channel: 3, code: 0, has_reason: true, reason: ml_repeat_byte(114, 513) }));
+    h_enc(ml_s("encerr.goaway_code7"), MlMuxFrame::GoAway(MlMuxGoAway { last: 0, code: 7, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("encerr.goaway_big"), MlMuxFrame::GoAway(MlMuxGoAway { last: 4294967296, code: 0, has_reason: false, reason: str_empty() }));
+    h_enc(ml_s("encerr.data_toolong"), MlMuxFrame::Data(MlMuxData { channel: 3, fin: false, msg_end: false, payload: ml_repeat_byte(112, 65515) }));
+    h_rt(ml_s("rt.settings"), MlMuxFrame::Settings(h_settings(524288, true, 65514)));
+    h_rt(ml_s("rt.open_read"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 3, payload: h_open_read(ml_s("/a/b"), true, 10, 20, 1000) }));
+    h_rt(ml_s("rt.open_write"), MlMuxFrame::Open(MlMuxOpenFrame { channel: 4, payload: h_open_write(ml_s("/w"), ml_s("write"), 42) }));
+    h_rt(ml_s("rt.ack_ok"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 3, ack: h_ack_ok(777, true, ml_s("{\"size\":12}")) }));
+    h_rt(ml_s("rt.ack_err"), MlMuxFrame::OpenAck(MlMuxAckFrame { channel: 4, ack: h_ack_err(5, ml_s("denied"), false, str_empty()) }));
+    h_rt(ml_s("rt.data"), MlMuxFrame::Data(MlMuxData { channel: 9, fin: false, msg_end: true, payload: h_bytes_range(3) }));
+    h_rt(ml_s("rt.window"), MlMuxFrame::WindowUpdate(MlMuxWin { channel: 9, increment: 4294967295 }));
+    h_rt(ml_s("rt.reset"), MlMuxFrame::Reset(MlMuxReset { channel: 9, code: 4, has_reason: true, reason: ml_s("io fail") }));
+    h_rt(ml_s("rt.goaway"), MlMuxFrame::GoAway(MlMuxGoAway { last: 4294967295, code: 6, has_reason: true, reason: ml_s("bye") }));
+    h_dec(ml_s("dec.short"), h_hdr(16, 0, 0, 0, 0, str_empty()));
+    h_dec(ml_s("dec.kind0"), h_hdr(0, 0, 0, 0, 0, str_empty()));
+    h_dec(ml_s("dec.kind8"), h_hdr(128, 0, 0, 0, 0, str_empty()));
+    h_dec(ml_s("dec.settings_flags"), h_hdr(17, 0, 0, 0, 0, ml_s("{}")));
+    h_dec(ml_s("dec.settings_ch"), h_hdr(16, 0, 0, 0, 1, ml_s("{}")));
+    h_dec(ml_s("dec.settings_badjson"), h_hdr(16, 0, 0, 0, 0, ml_s("xx")));
+    h_dec(ml_s("dec.data_flags4"), h_hdr(68, 0, 0, 0, 3, ml_s("x")));
+    h_dec(ml_s("dec.data_ctrl_fin"), h_hdr(65, 0, 0, 0, 1, ml_s("x")));
+    h_dec(ml_s("dec.data_ch0"), h_hdr(64, 0, 0, 0, 0, ml_s("x")));
+    h_dec(ml_s("dec.win_3bytes"), h_hdr(80, 0, 0, 0, 3, h_bytes_range(3)));
+    h_dec(ml_s("dec.win_zero"), h_hdr(80, 0, 0, 0, 3, ml_repeat_byte(0, 4)));
+    h_dec(ml_s("dec.reset_empty"), h_hdr(96, 0, 0, 0, 3, str_empty()));
+    h_dec(ml_s("dec.reset_code7"), h_hdr(96, 0, 0, 0, 3, ml_repeat_byte(7, 1)));
+    h_dec(ml_s("dec.reset_long"), h_hdr(96, 0, 0, 0, 3, ml_cat(ml_repeat_byte(0, 1), ml_repeat_byte(114, 513))));
+    h_dec(ml_s("dec.goaway_short"), h_hdr(112, 0, 0, 0, 0, ml_cat(ml_repeat_byte(0, 3), ml_repeat_byte(1, 1))));
+    h_dec(ml_s("dec.goaway_ch"), h_hdr(112, 0, 0, 0, 1, ml_cat(ml_repeat_byte(0, 3), ml_cat(ml_repeat_byte(1, 1), ml_repeat_byte(0, 1)))));
+    h_dec(ml_s("dec.open_ch1"), h_hdr(32, 0, 0, 0, 1, ml_s("{}")));
+    h_decp(ml_s("set.v2"), 1, 0, ml_s("{\"version\":2,\"controlCredit\":524288,\"channels\":[]}"));
+    h_decp(ml_s("set.credit_low"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262143,\"channels\":[]}"));
+    h_decp(ml_s("set.credit_min"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"channels\":[]}"));
+    h_decp(ml_s("set.credit_max"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":4294967295,\"channels\":[]}"));
+    h_decp(ml_s("set.credit_over"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":4294967296,\"channels\":[]}"));
+    h_decp(ml_s("set.chan_nonstring"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"channels\":[\"a\",5]}"));
+    h_decp(ml_s("set.maxbulk_low"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"maxBulkPayload\":1023,\"channels\":[]}"));
+    h_decp(ml_s("set.maxbulk_min"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"maxBulkPayload\":1024,\"channels\":[]}"));
+    h_decp(ml_s("set.maxbulk_max"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"maxBulkPayload\":65514,\"channels\":[]}"));
+    h_decp(ml_s("set.maxbulk_over"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"maxBulkPayload\":65515,\"channels\":[]}"));
+    h_decp(ml_s("set.maxbulk_str"), 1, 0, ml_s("{\"version\":1,\"controlCredit\":262144,\"maxBulkPayload\":\"x\",\"channels\":[]}"));
+    h_decp(ml_s("open.range_neg"), 2, 3, ml_s("{\"kind\":\"bulk-read\",\"path\":\"/x\",\"range\":{\"offset\":-1,\"length\":5},\"initialCredit\":10}"));
+    h_decp(ml_s("open.range_ok"), 2, 3, ml_s("{\"kind\":\"bulk-read\",\"path\":\"/x\",\"range\":{\"offset\":0,\"length\":0},\"initialCredit\":10}"));
+    h_decp(ml_s("open.mode_bad"), 2, 3, ml_s("{\"kind\":\"bulk-write\",\"path\":\"/x\",\"mode\":\"truncate\",\"initialCredit\":10}"));
+    h_decp(ml_s("open.credit_over"), 2, 3, ml_s("{\"kind\":\"bulk-read\",\"path\":\"/x\",\"initialCredit\":4294967296}"));
+    h_decp(ml_s("open.nopath"), 2, 3, ml_s("{\"kind\":\"bulk-read\",\"initialCredit\":10}"));
+    h_decp(ml_s("open.kind_bad"), 2, 3, ml_s("{\"kind\":\"pty\",\"path\":\"/x\",\"initialCredit\":10}"));
+    h_decp(ml_s("ack.credit_over"), 3, 3, ml_s("{\"ok\":true,\"initialCredit\":4294967296}"));
+    h_decp(ml_s("ack.code7"), 3, 3, ml_s("{\"ok\":false,\"code\":7,\"message\":\"x\"}"));
+    h_decp(ml_s("ack.nomsg"), 3, 3, ml_s("{\"ok\":false,\"code\":1}"));
+    h_decp(ml_s("ack.okstr"), 3, 3, ml_s("{\"ok\":\"yes\",\"initialCredit\":5}"));
+    h_tr(ml_s("tr.none"), false, str_empty());
+    h_tr(ml_s("tr.empty"), true, str_empty());
+    h_tr(ml_s("tr.short"), true, ml_s("hello"));
+    h_tr(ml_s("tr.exact512"), true, ml_repeat_byte(97, 512));
+    h_tr(ml_s("tr.513"), true, ml_repeat_byte(97, 513));
+    h_tr(ml_s("tr.utf8_2byte"), true, ml_cat4(ml_repeat_byte(97, 511), ml_repeat_byte(195, 1), ml_repeat_byte(169, 1), ml_s("zz")));
+    h_tr(ml_s("tr.utf8_3byte"), true, ml_cat4(ml_repeat_byte(97, 510), ml_repeat_byte(226, 1), ml_repeat_byte(130, 1), ml_cat(ml_repeat_byte(172, 1), ml_s("zz"))));
+    h_tr(ml_s("tr.utf8_exact"), true, ml_cat3(ml_repeat_byte(97, 510), ml_repeat_byte(195, 1), ml_repeat_byte(169, 1)));
+    h_tr(ml_s("tr.cont_only"), true, ml_repeat_byte(128, 600));
+    h_fact(ml_s("outcome.ok"), ml_mux_encode_bulk_write_outcome(true, ml_jnull()));
+    h_fact(ml_s("outcome.err"), ml_mux_encode_bulk_write_outcome(false, ml_parse_or_null(ml_s("{\"kind\":\"EIO\",\"message\":\"boom\"}"))));
+    h_od(ml_s("outcome.dec_ok"), ml_s("{\"ok\":true}"));
+    h_od(ml_s("outcome.dec_err"), ml_s("{\"ok\":false,\"error\":{\"kind\":\"EIO\"}}"));
+    h_od(ml_s("outcome.dec_noerr"), ml_s("{\"ok\":false}"));
+    h_od(ml_s("outcome.dec_bad"), ml_s("nope"));
+    h_od(ml_s("outcome.dec_okstr"), ml_s("{\"ok\":\"true\"}"));
+    h_factb(ml_s("ismux.settings"), ml_mux_is_mux_frame(h_hdr(16, 0, 0, 0, 0, ml_s("{}"))));
+    h_factb(ml_s("ismux.short"), ml_mux_is_mux_frame(ml_cat(ml_chr(16), ml_chr(0))));
+    h_factb(ml_s("ismux.kind0"), ml_mux_is_mux_frame(h_hdr(0, 0, 0, 0, 0, str_empty())));
+    h_factb(ml_s("ismux.kind8"), ml_mux_is_mux_frame(h_hdr(128, 0, 0, 0, 0, str_empty())));
+    h_factb(ml_s("cont.short"), ml_mux_continues(ml_cat(ml_chr(64), ml_chr(0))));
+    h_factb(ml_s("cont.ctrl_open"), ml_mux_continues(h_hdr(64, 0, 0, 0, 1, ml_s("x"))));
+    h_factb(ml_s("cont.ctrl_end"), ml_mux_continues(h_hdr(66, 0, 0, 0, 1, ml_s("x"))));
+    h_factb(ml_s("cont.data_ch3"), ml_mux_continues(h_hdr(64, 0, 0, 0, 3, ml_s("x"))));
+    h_factb(ml_s("cont.settings"), ml_mux_continues(h_hdr(16, 0, 0, 0, 0, ml_s("{}"))));
+    let pk1: MlMuxPack = ml_mux_pack(4, 0, 4294967296, ml_s("x"));
+    h_fact(ml_s("pack.ch_big"), h_pack_show(&pk1));
+    let pk2: MlMuxPack = ml_mux_pack(4, 0, 3, ml_repeat_byte(112, 65515));
+    h_fact(ml_s("pack.payload_big"), h_pack_show(&pk2));
+    return;
+}
+
+fn h_tr(name: Str, has: bool, reason: Str) {
+    let r: MlOptStr = ml_mux_truncate_reason(has, reason);
+    h_fact(name, if r.has { ml_hex_of_raw(r.value) } else { ml_s("none") });
+    return;
+}
+
+fn h_od(name: Str, text: Str) {
+    let o: MlBulkOutcome = ml_mux_decode_bulk_write_outcome(text);
+    if o.kind == 0 {
+        h_fact(name, ml_s("none"));
+    } else {
+        if o.kind == 1 {
+            h_fact(name, ml_s("ok"));
+        } else {
+            h_fact(name, ml_cat(ml_s("err:"), ml_json_to_string(o.error)));
+        };
+    };
+    return;
+}
+
+
+fn h_budgets_default() -> MlBudgets {
+    return MlBudgets { control: 524288, pty: 524288, mcp: 2097152, bulk: 4194304 };
+}
+
+fn h_budgets_workerd() -> MlBudgets {
+    return MlBudgets { control: 262144, pty: 262144, mcp: 1048576, bulk: 2097152 };
+}
+
+fn h_session_opts(role: i64, budgets: MlBudgets, on_open_kind: i64) -> MlSessionOpts {
+    let supported: Vec<Str> = Vec::new();
+    supported.push(ml_s("bulk-read"));
+    supported.push(ml_s("bulk-write"));
+    return MlSessionOpts {
+        role: role, budgets: budgets, relayed: false, send_settings: true,
+        supported: supported, has_initial: false,
+        initial: MlResumableState { cs: 0, cr: 0, cc: 0, cw: 0, nc: 0, lr: 0, mb: 0, ps: false },
+        on_control_kind: 0, on_control_conn: 0 - 1, on_control_reg: 0 - 1,
+        on_control_worker: 0 - 1, on_open_kind: on_open_kind, on_close_kind: 0,
+        on_state_change_kind: 0, reg_idx: 0 - 1, conn_idx: 0 - 1, worker_idx: 0 - 1,
+    };
+}
+
+struct HMuxPair {
+    home: i64,
+    worker: i64,
+}
+
+fn h_mux_pair(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, home_budgets: MlBudgets, worker_budgets: MlBudgets) -> HMuxPair {
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let cia_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), h_rekey_interval(), 0, 0);
+    let cib_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), h_rekey_interval(), 0, 0);
+    let home_opts: MlSessionOpts = h_session_opts(0, home_budgets, 0);
+    let home_r: MlRInt = ml_mux_open_session(&w, net, sess, regs, misc, ca, cia_r.value, &home_opts);
+    let worker_opts: MlSessionOpts = h_session_opts(1, worker_budgets, 2);
+    let worker_r: MlRInt = ml_mux_open_session(&w, net, sess, regs, misc, cb, cib_r.value, &worker_opts);
+    let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+    return HMuxPair { home: home_r.value, worker: worker_r.value };
+}
+
+fn h_set_script(net: &MlNet, si: i64, script: MlOpenScript) {
+    net.scripts[si] = script;
+    return;
+}
+
+fn h_script_read() -> MlOpenScript {
+    return MlOpenScript {
+        behavior: 0, credit: 100000, has_info: true, info_text: ml_s("{\"size\":5}"),
+        data: ml_s("hello world"), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    };
+}
+
+fn h_chan_err_show(e: &MlErr) -> Str {
+    return match e {
+        MlErr::ChanErr(c) => {
+            let fs: Str = if c.has_fs {
+                let fields: Vec<Str> = Vec::new();
+                fields.push(ml_jt_fstr(ml_s("kind"), c.fs_kind));
+                fields.push(ml_jt_fstr(ml_s("message"), c.fs_message));
+                if c.has_fs_actual {
+                    fields.push(ml_jt_fstr(ml_s("actual"), c.fs_actual));
+                };
+                ml_jt_obj(&fields)
+            } else { ml_s("none") };
+            ml_cat4(ml_s("chan:"), ml_i64_str(c.code), ml_s(":"), ml_cat3(c.message, ml_s(":"), fs))
+        },
+        MlErr::Refused => { ml_s("refused") },
+        MlErr::Closed => { ml_s("closed") },
+        MlErr::WouldBlock => { ml_s("would_block") },
+        MlErr::NoErr => { ml_s("ok") },
+        MlErr::OtherExn(m) => { ml_cat(ml_s("other:"), m) },
+    };
+}
+
+fn h_attempt_chan_rstr(r: &MlRStr) -> Str {
+    if ml_is_no_err(&r.err) {
+        return ml_cat(ml_s("ok:"), r.value);
+    };
+    return h_chan_err_show(&r.err);
+}
+
+fn h_case_mux_session(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("mux_session"));
+    let pair: HMuxPair = h_mux_pair(&w, net, sess, regs, misc, h_budgets_default(), h_budgets_default());
+    h_set_script(net, pair.worker, h_script_read());
+    h_factb(ml_s("settings.home"), sess.sessions[pair.home].peer_settings_received);
+    h_factb(ml_s("settings.worker"), sess.sessions[pair.worker].peer_settings_received);
+    h_facti(ml_s("credit.home_send"), sess.sessions[pair.home].control_send_credit);
+    h_facti(ml_s("credit.worker_send"), sess.sessions[pair.worker].control_send_credit);
+    h_facti(ml_s("credit.home_recv"), sess.sessions[pair.home].control_recv_credit);
+    h_facti(ml_s("credit.worker_recv"), sess.sessions[pair.worker].control_recv_credit);
+    h_facti(ml_s("maxbulk.home"), sess.sessions[pair.home].peer_max_bulk_payload);
+    let se1: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair.home, ml_s("{\"type\":\"ping\"}"));
+    let p1: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("control.got"), len(sess.sessions[pair.worker].control_log) > 0);
+    h_fact(ml_s("control.msg"), if len(sess.sessions[pair.worker].control_log) > 0 { sess.sessions[pair.worker].control_log[len(sess.sessions[pair.worker].control_log) - 1] } else { ml_s("none") });
+    let se2: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair.worker, ml_s("{\"type\":\"pong\"}"));
+    let p2: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("control.got2"), len(sess.sessions[pair.home].control_log) > 0);
+    h_fact(ml_s("control.msg2"), if len(sess.sessions[pair.home].control_log) > 0 { sess.sessions[pair.home].control_log[len(sess.sessions[pair.home].control_log) - 1] } else { ml_s("none") });
+    let big: Str = h_big_pattern(600000);
+    let se3: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair.home, big);
+    let p3: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("control.big.got"), len(sess.sessions[pair.worker].control_log) >= 2);
+    if len(sess.sessions[pair.worker].control_log) >= 2 {
+        let m: Str = sess.sessions[pair.worker].control_log[len(sess.sessions[pair.worker].control_log) - 1];
+        h_facti(ml_s("control.big.len"), ml_len(m));
+        h_fact(ml_s("control.big.sha"), ml_hex_of_raw(ml_sha256(m)));
+    } else {
+        h_fact(ml_s("control.big.len"), ml_s("none"));
+    };
+    let p4: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("control.big.credit_restored"), sess.sessions[pair.home].control_send_credit == 524288);
+    h_factb(ml_s("credit.equal_after"), sess.sessions[pair.home].control_send_credit == sess.sessions[pair.worker].control_recv_credit);
+    h_factb(ml_s("credit.grown_after"), sess.sessions[pair.home].control_send_credit > 524288);
+    // bulk read: script behavior 0 sends "hello world" in one send; oracle
+    // sends "hello" + " world" as two sends -> collect concatenates both
+    let chr: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/file"), false, 0, 0, 200000));
+    h_facti(ml_s("read.channel_id"), chr.channel.id);
+    h_fact(ml_s("read.ack"), h_ack_show(&chr));
+    let coll: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &chr.channel);
+    h_fact(ml_s("read.data"), h_attempt_chan_rstr(&coll));
+    h_facti(ml_s("read.home_channels"), ml_mux_open_channels(&w, net, sess, regs, misc, pair.home));
+    h_facti(ml_s("read.worker_channels"), ml_mux_open_channels(&w, net, sess, regs, misc, pair.worker));
+    // bulk write: script behavior 1 collects and replies outcome
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 1, credit: 50000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: ml_s("{\"ok\":true}"),
+    });
+    let chw: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_write(ml_s("/w"), ml_s("write"), 100000));
+    h_facti(ml_s("write.channel_id"), chw.channel.id);
+    let ws1: MlErr = ml_mux_channel_send(&w, net, sess, regs, misc, &chw.channel, false, ml_s("payload-"));
+    let ws2: MlErr = ml_mux_channel_send(&w, net, sess, regs, misc, &chw.channel, false, ml_s("data"));
+    let wf: MlErr = ml_mux_channel_finish(&w, net, sess, regs, misc, &chw.channel);
+    let wcoll: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &chw.channel);
+    h_fact(ml_s("write.outcome"), h_attempt_chan_rstr(&wcoll));
+    // rejected open
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 2, credit: 0, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 5, message: ml_s("denied"), has_fs: true,
+        fs_text: ml_s("{\"kind\":\"EACCES\",\"message\":\"no\"}"), outcome_text: str_empty(),
+    });
+    let chrej: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/denied"), false, 0, 0, 1000));
+    h_fact(ml_s("reject"), if chrej.has { ml_s("ok:opened") } else { h_chan_err_show(&chrej.err) });
+    // reset from home
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 6, credit: 1000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    let chr2: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/hold"), false, 0, 0, 1000));
+    ml_mux_channel_reset(&w, net, sess, regs, misc, &chr2.channel, 0, true, ml_s("enough"));
+    let rr: MlRChanRecv = ml_mux_channel_receive(&w, net, sess, regs, misc, &chr2.channel);
+    h_fact(ml_s("reset.recv"), h_chan_recv_show(&rr));
+    let p5: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("reset.tombstone"), ml_mux_open_channels(&w, net, sess, regs, misc, pair.worker) == 0);
+    // go_away
+    ml_mux_go_away(&w, net, sess, regs, misc, pair.home, 6, true, ml_s("draining"));
+    let p6: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("goaway.seen"), sess.sessions[pair.worker].has_peer_go_away);
+    let chg1: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.worker, false, 0, h_open_read(ml_s("/x"), false, 0, 0, 10));
+    h_fact(ml_s("goaway.open"), if chg1.has { ml_s("ok:opened") } else { h_chan_err_show(&chg1.err) });
+    let chg2: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/x"), false, 0, 0, 10));
+    h_fact(ml_s("goaway.open_home"), if chg2.has { ml_s("ok:opened") } else { h_chan_err_show(&chg2.err) });
+    let se4: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair.home, h_big_repeat(16777217));
+    h_fact(ml_s("control.oversize"), h_attempt_err(&se4));
+    return;
+}
+
+fn h_ack_show(r: &MlRChannel) -> Str {
+    if !r.has {
+        return h_chan_err_show(&r.err);
+    };
+    if r.channel.ack.ok {
+        return ml_cat4(ml_s("ok:"), ml_i64_str(r.channel.ack.initial_credit), ml_s(":"), if r.channel.ack.has_info { r.channel.ack.info_text } else { ml_s("none") });
+    };
+    return ml_cat4(ml_s("err:"), ml_i64_str(r.channel.ack.code), ml_s(":"), r.channel.ack.message);
+}
+
+fn h_chan_recv_show(r: &MlRChanRecv) -> Str {
+    if r.kind == 0 {
+        return ml_cat(ml_s("ok:"), r.value);
+    };
+    return h_chan_err_show(&r.err);
+}
+
+
+fn h_case_mux_budget(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("mux_budget"));
+    let budgets: MlBudgets = MlBudgets { control: 524288, pty: 1000, mcp: 1000, bulk: 100000 };
+    let pair: HMuxPair = h_mux_pair(&w, net, sess, regs, misc, budgets, budgets);
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 6, credit: 80000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    h_facti(ml_s("budget.initial"), ml_mux_available_budget(&w, net, sess, regs, misc, pair.home, 3));
+    let ch1: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/a"), false, 0, 0, 80000));
+    h_fact(ml_s("ch1.ack_credit"), if ch1.has && ch1.channel.ack.ok { ml_i64_str(ch1.channel.ack.initial_credit) } else { ml_s("err") });
+    h_facti(ml_s("budget.after1"), ml_mux_available_budget(&w, net, sess, regs, misc, pair.home, 3));
+    let ch2a: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/b"), false, 0, 0, 80000));
+    h_factb(ml_s("ch2.blocked"), !ch2a.has);
+    let wch1: MlChannel = MlChannel { session_idx: pair.worker, id: ch1.channel.id, ack: h_ack_ok(80000, false, str_empty()) };
+    let wf: MlErr = ml_mux_channel_finish(&w, net, sess, regs, misc, &wch1);
+    let coll1: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &ch1.channel);
+    h_fact(ml_s("ch1.collect"), h_attempt_chan_rstr(&coll1));
+    let ch2: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/b"), false, 0, 0, 80000));
+    h_fact(ml_s("ch2.opened"), if ch2.has && ch2.channel.ack.ok { ml_i64_str(ch2.channel.ack.initial_credit) } else { h_chan_err_show(&ch2.err) });
+    h_facti(ml_s("budget.after2"), ml_mux_available_budget(&w, net, sess, regs, misc, pair.home, 3));
+    h_facti(ml_s("budget.worker_after"), ml_mux_available_budget(&w, net, sess, regs, misc, pair.worker, 3));
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 6, credit: 100, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    let ch3: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/c"), false, 0, 0, 100));
+    h_fact(ml_s("ch3.ack_credit"), if ch3.has && ch3.channel.ack.ok { ml_i64_str(ch3.channel.ack.initial_credit) } else { ml_s("err") });
+    h_facti(ml_s("budget.after3"), ml_mux_available_budget(&w, net, sess, regs, misc, pair.home, 3));
+    return;
+}
+
+fn h_snap_show(name: Str, out: &MlSnapOut) {
+    if !out.has {
+        h_fact(name, ml_s("none"));
+        return;
+    };
+    let st: MlResumableState = out.state;
+    h_fact(name, ml_cat4(ml_s("cs="), ml_i64_str(st.cs), ml_s(" cr="), ml_cat4(ml_i64_str(st.cr), ml_s(" cc="), ml_i64_str(st.cc), ml_cat4(ml_s(" cw="), ml_i64_str(st.cw), ml_s(" nc="), ml_cat4(ml_i64_str(st.nc), ml_s(" lr="), ml_i64_str(st.lr), ml_cat4(ml_s(" mb="), ml_i64_str(st.mb), ml_s(" ps="), if st.ps { ml_s("true") } else { ml_s("false") }))))));
+    return;
+}
+
+fn h_session_opts_initial(role: i64, budgets: MlBudgets, on_open_kind: i64, initial: MlResumableState) -> MlSessionOpts {
+    let opts: MlSessionOpts = h_session_opts(role, budgets, on_open_kind);
+    opts.has_initial = true;
+    opts.initial = initial;
+    return opts;
+}
+
+fn h_case_mux_snapshot(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("mux_snapshot"));
+    let pair: HMuxPair = h_mux_pair(&w, net, sess, regs, misc, h_budgets_default(), h_budgets_workerd());
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 0, credit: 1000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    let se: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair.home, ml_s("hello-control"));
+    let p0: bool = ml_pump_world(&w, net, sess, regs, misc);
+    let ch: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/f"), false, 0, 0, 1000));
+    let coll: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &ch.channel);
+    let p1: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("snap.quiet"), ml_mux_open_channels(&w, net, sess, regs, misc, pair.home) == 0 && ml_mux_open_channels(&w, net, sess, regs, misc, pair.worker) == 0);
+    let snap_h: MlSnapOut = ml_mux_snapshot(&w, net, sess, regs, misc, pair.home);
+    h_snap_show(ml_s("snap.home"), &snap_h);
+    let snap_w: MlSnapOut = ml_mux_snapshot(&w, net, sess, regs, misc, pair.worker);
+    h_snap_show(ml_s("snap.worker"), &snap_w);
+    if snap_h.has && snap_w.has {
+        let ca: i64 = h_carrier_pair(net);
+        let cb: i64 = ca + 1;
+        let cia_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair(), h_rekey_interval(), 0, 0);
+        let cib_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, h_transport_pair_r(), h_rekey_interval(), 0, 0);
+        let home2_opts: MlSessionOpts = h_session_opts_initial(0, h_budgets_default(), 0, snap_h.state);
+        let home2_r: MlRInt = ml_mux_open_session(&w, net, sess, regs, misc, ca, cia_r.value, &home2_opts);
+        let worker2_opts: MlSessionOpts = h_session_opts_initial(1, h_budgets_workerd(), 2, snap_w.state);
+        let worker2_r: MlRInt = ml_mux_open_session(&w, net, sess, regs, misc, cb, cib_r.value, &worker2_opts);
+        let home2: i64 = home2_r.value;
+        let worker2: i64 = worker2_r.value;
+        h_set_script(net, worker2, MlOpenScript {
+            behavior: 0, credit: 1000, has_info: false, info_text: str_empty(),
+            data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+            fs_text: str_empty(), outcome_text: str_empty(),
+        });
+        let p2: bool = ml_pump_world(&w, net, sess, regs, misc);
+        h_facti(ml_s("resume.home_next"), sess.sessions[home2].next_channel_id);
+        h_facti(ml_s("resume.worker_next"), sess.sessions[worker2].next_channel_id);
+        h_facti(ml_s("resume.home_credit"), sess.sessions[home2].control_send_credit);
+        let se2: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, home2, ml_s("after-resume"));
+        let p3: bool = ml_pump_world(&w, net, sess, regs, misc);
+        h_factb(ml_s("resume.control"), len(sess.sessions[worker2].control_log) > 0);
+        let ch2: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, home2, false, 0, h_open_read(ml_s("/f"), false, 0, 0, 1000));
+        h_facti(ml_s("resume.channel_id"), ch2.channel.id);
+        let coll2: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &ch2.channel);
+        let p4: bool = ml_pump_world(&w, net, sess, regs, misc);
+        let snap_h2: MlSnapOut = ml_mux_snapshot(&w, net, sess, regs, misc, home2);
+        h_snap_show(ml_s("snap.home2"), &snap_h2);
+    } else {
+        h_fact(ml_s("resume"), ml_s("skip"));
+    };
+    h_set_script(net, pair.worker, MlOpenScript {
+        behavior: 6, credit: 1000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    let chx: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair.home, false, 0, h_open_read(ml_s("/hold"), false, 0, 0, 1000));
+    let snap_b: MlSnapOut = ml_mux_snapshot(&w, net, sess, regs, misc, pair.home);
+    h_snap_show(ml_s("snap.busy"), &snap_b);
+    // overflow
+    let pair3: HMuxPair = h_mux_pair(&w, net, sess, regs, misc, h_budgets_default(), h_budgets_default());
+    sess.sessions[pair3.worker].control_pending_in.push(h_big_repeat(16777216));
+    sess.sessions[pair3.worker].control_pending_bytes = 16777216;
+    sess.sessions[pair3.worker].control_recv_credit = 100000;
+    let se3: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, pair3.home, ml_s("z"));
+    let p5: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("overflow.closed"), ml_mux_is_closed(&w, net, sess, regs, misc, pair3.worker));
+    h_factb(ml_s("overflow.home_closed"), ml_mux_is_closed(&w, net, sess, regs, misc, pair3.home));
+    // tombstone cap
+    let pair4: HMuxPair = h_mux_pair(&w, net, sess, regs, misc, h_budgets_default(), h_budgets_default());
+    h_set_script(net, pair4.worker, MlOpenScript {
+        behavior: 0, credit: 1000, has_info: false, info_text: str_empty(),
+        data: str_empty(), code: 0, message: str_empty(), has_fs: false,
+        fs_text: str_empty(), outcome_text: str_empty(),
+    });
+    let i: i64 = 2;
+    while i <= 514 {
+        ml_mux_record_tombstone(&sess.sessions[pair4.home], i);
+        i = i + 1;
+    }
+    h_factb(ml_s("tomb.2"), ml_mux_is_closed_channel(&sess.sessions[pair4.home], 2));
+    h_factb(ml_s("tomb.3"), ml_mux_is_closed_channel(&sess.sessions[pair4.home], 3));
+    h_factb(ml_s("tomb.514"), ml_mux_is_closed_channel(&sess.sessions[pair4.home], 514));
+    h_facti(ml_s("tomb.count"), len(sess.sessions[pair4.home].tombstone_order));
+    // busy listener: channel 3 is tombstoned above, and an ack for a
+    // tombstoned channel is ignored, so open past the tombstones
+    sess.sessions[pair4.home].next_channel_id = 515;
+    let log_idx: i64 = len(misc.hook_logs);
+    misc.hook_logs.push(MlHookLog { entries: Vec::new() });
+    ml_mux_on_channels_change(&w, net, sess, regs, misc, pair4.home, log_idx);
+    let ch5: MlRChannel = ml_mux_open_channel(&w, net, sess, regs, misc, pair4.home, false, 0, h_open_read(ml_s("/f"), false, 0, 0, 1000));
+    let coll5: MlRStr = ml_mux_channel_collect(&w, net, sess, regs, misc, &ch5.channel);
+    let p6: bool = ml_pump_world(&w, net, sess, regs, misc);
+    let counts: Str = str_empty();
+    let j: i64 = 0;
+    while j < len(misc.hook_logs[log_idx].entries) {
+        if j > 0 { counts = ml_cat(counts, ml_s(",")); };
+        counts = ml_cat(counts, ml_sub(misc.hook_logs[log_idx].entries[j], 5, ml_len(misc.hook_logs[log_idx].entries[j]) - 5));
+        j = j + 1;
+    }
+    h_fact(ml_s("busy.counts"), counts);
+    return;
+}
+
+// ---- Group D: registry + sqlite ----
+
+fn h_ropt_str(r: &MlROptStr) -> Str {
+    if r.has { return ml_cat(ml_s("some:"), r.value); };
+    return ml_s("none");
+}
+
+fn h_auth_show(r: &MlRStr) -> Str {
+    if ml_is_no_err(&r.err) { return ml_cat(ml_s("some:"), r.value); };
+    return ml_s("none");
+}
+
+fn h_invite_kind(o: &MlInviteOut) -> Str {
+    if o.kind == 1 { return ml_s("invalid"); };
+    if o.kind == 2 { return ml_s("paired"); };
+    if o.kind == 3 { return ml_s("too_long"); };
+    return ml_s("ok");
+}
+
+fn h_reach_url(url: Str) -> Vec<JsonT> {
+    let reach: Vec<JsonT> = Vec::new();
+    let fields: Vec<Str> = Vec::new();
+    fields.push(ml_jt_fstr(ml_s("type"), ml_s("url")));
+    fields.push(ml_jt_fstr(ml_s("url"), url));
+    reach.push(ml_parse_or_null(ml_jt_obj(&fields)));
+    return reach;
+}
+
+fn h_invite_secret(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, ri: i64, name: Str, reach: Vec<JsonT>, replace: bool) -> Str {
+    let o: MlInviteOut = ml_invite(&w, net, sess, regs, misc, ri, name, reach, replace);
+    if o.kind != 0 { return str_empty(); };
+    let d: Option<MlJoinValue> = ml_join_decode(o.join);
+    return match d {
+        Some(v) => { v.secret },
+        None => { str_empty() },
+    };
+}
+
+fn h_case_registry(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("registry"));
+    w.host.now_ms_val = 100000;
+    let identity: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, identity);
+    let ri: i64 = reg_r.value;
+    let reach: Vec<JsonT> = h_reach_url(ml_s("https://x.example"));
+    let k1: Str = ml_repeat_byte(1, 32);
+    let k2: Str = ml_repeat_byte(2, 32);
+    let k3: Str = ml_repeat_byte(3, 32);
+    let k5: Str = ml_repeat_byte(5, 32);
+    let bad: MlInviteOut = ml_invite(&w, net, sess, regs, misc, ri, ml_s("Bad!"), reach, false);
+    h_fact(ml_s("invite.badname"), h_invite_kind(&bad));
+    let reach2: Vec<JsonT> = h_reach_url(ml_s("https://x.example"));
+    let inv1: MlInviteOut = ml_invite(&w, net, sess, regs, misc, ri, ml_s("m-one"), reach2, false);
+    let secret1: Str = str_empty();
+    if inv1.kind != 0 {
+        h_fact(ml_s("invite.ok"), h_invite_kind(&inv1));
+    } else {
+        h_factb(ml_s("invite.ttl"), inv1.expires - 100000 >= 290000 && inv1.expires - 100000 <= 300000);
+        let d: Option<MlJoinValue> = ml_join_decode(inv1.join);
+        match d {
+            None => { h_fact(ml_s("invite.decode"), ml_s("none")); },
+            Some(v) => {
+                h_factb(ml_s("invite.home"), ml_eq(v.home, identity.public_key));
+                h_facti(ml_s("invite.secret_len"), ml_len(v.secret));
+                let arr: Vec<JsonT> = v.reach;
+                h_fact(ml_s("invite.reach"), ml_json_to_string(JsonT::JArray(arr)));
+                secret1 = v.secret;
+            },
+        };
+    };
+    let jw: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, ml_repeat_byte(9, 32), k1);
+    h_fact(ml_s("join.wrong"), h_ropt_str(&jw));
+    let jo: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret1, k1);
+    h_fact(ml_s("join.ok"), h_ropt_str(&jo));
+    let ja: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret1, k1);
+    h_fact(ml_s("join.again"), h_ropt_str(&ja));
+    h_fact(ml_s("identify.k1"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k1)));
+    h_fact(ml_s("identify.k2"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k2)));
+    h_fact(ml_s("identify.short"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, ml_repeat_byte(1, 31))));
+    let ak: MlRStr = ml_authenticate(&w, net, sess, regs, misc, ri, k1, false, str_empty());
+    h_fact(ml_s("auth.key"), h_auth_show(&ak));
+    let au: MlRStr = ml_authenticate(&w, net, sess, regs, misc, ri, k2, false, str_empty());
+    h_fact(ml_s("auth.unknown"), h_auth_show(&au));
+    let secret2: Str = h_invite_secret(&w, net, sess, regs, misc, ri, ml_s("m-two"), h_reach_url(ml_s("https://x.example")), false);
+    let aj: MlRStr = ml_authenticate(&w, net, sess, regs, misc, ri, k2, true, secret2);
+    h_fact(ml_s("auth.join"), h_auth_show(&aj));
+    let ip: MlInviteOut = ml_invite(&w, net, sess, regs, misc, ri, ml_s("m-one"), h_reach_url(ml_s("https://x.example")), false);
+    h_fact(ml_s("invite.paired"), h_invite_kind(&ip));
+    let secret3: Str = h_invite_secret(&w, net, sess, regs, misc, ri, ml_s("m-one"), h_reach_url(ml_s("https://x.example")), true);
+    let jr: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret3, k3);
+    h_fact(ml_s("join.replace"), h_ropt_str(&jr));
+    h_fact(ml_s("identify.old"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k1)));
+    h_fact(ml_s("identify.new"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k3)));
+    let secret4: Str = h_invite_secret(&w, net, sess, regs, misc, ri, ml_s("m-three"), h_reach_url(ml_s("https://x.example")), false);
+    let jd: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret4, k3);
+    h_fact(ml_s("join.duplicate"), h_ropt_str(&jd));
+    let js: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret4, k5);
+    h_fact(ml_s("join.spent"), h_ropt_str(&js));
+    h_factb(ml_s("mthree.paired"), ml_is_paired(&w, net, sess, regs, misc, ri, ml_s("m-three")));
+    h_factb(ml_s("mthree.known"), ml_known(&w, net, sess, regs, misc, ri, ml_s("m-three")));
+    let secret5: Str = h_invite_secret(&w, net, sess, regs, misc, ri, ml_s("m-four"), h_reach_url(ml_s("https://x.example")), false);
+    let ei4: i64 = ml_entry_idx(&regs.registries[ri], ml_s("m-four"));
+    if ei4 >= 0 {
+        regs.registries[ri].machines[ei4].inv_expires = 99000;
+    };
+    let je: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, secret5, k5);
+    h_fact(ml_s("join.expired"), h_ropt_str(&je));
+    let cleared: bool = ei4 >= 0 && !regs.registries[ri].machines[ei4].has_invitation;
+    h_factb(ml_s("mfour.inv_cleared"), cleared);
+    let big_url: Str = ml_repeat_byte(97, 4000);
+    let big_reach: Vec<JsonT> = h_reach_url(big_url);
+    let it: MlInviteOut = ml_invite(&w, net, sess, regs, misc, ri, ml_s("m-five"), big_reach, false);
+    h_fact(ml_s("invite.toolong"), h_invite_kind(&it));
+    let big_reach2: Vec<JsonT> = h_reach_url(ml_repeat_byte(97, 4000));
+    h_facti(ml_s("toolong.len"), ml_join_encoded_length(big_reach2, 1234567890123));
+    h_factb(ml_s("mfive.known"), ml_known(&w, net, sess, regs, misc, ri, ml_s("m-five")));
+    let rm1: MlRBool = ml_remove(&w, net, sess, regs, misc, ri, ml_s("m-two"));
+    h_factb(ml_s("remove.two"), rm1.value);
+    let rm2: MlRBool = ml_remove(&w, net, sess, regs, misc, ri, ml_s("m-two"));
+    h_factb(ml_s("remove.again"), rm2.value);
+    h_factb(ml_s("mtwo.known"), ml_known(&w, net, sess, regs, misc, ri, ml_s("m-two")));
+    h_fact(ml_s("identify.k2_after"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k2)));
+    let ei3: i64 = ml_entry_idx(&regs.registries[ri], ml_s("m-three"));
+    if ei3 >= 0 {
+        regs.registries[ri].machines[ei3].has_refused = true;
+        regs.registries[ri].machines[ei3].refused = MlRefusal { kind: 0, worker: 2, server: 4 };
+    };
+    h_fact(ml_s("list"), ml_json_to_string(ml_list_json(&w, net, sess, regs, misc, ri)));
+    h_factb(ml_s("mone.online"), ml_is_online(&w, net, sess, regs, misc, ri, ml_s("m-one")));
+    h_factb(ml_s("mone.paired"), ml_is_paired(&w, net, sess, regs, misc, ri, ml_s("m-one")));
+    return;
+}
+
+fn h_inv_json(hash: Str, expires: i64, replace: bool) -> Str {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(ml_jt_fstr(ml_s("hash"), hash));
+    fields.push(ml_jt_fint(ml_s("expires"), expires));
+    fields.push(ml_jt_fbool(ml_s("replace"), replace));
+    return ml_jt_obj(&fields);
+}
+
+fn h_kv_keys(misc: &MlRegMisc, db_idx: i64) -> Str {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(misc.dbs[db_idx].kv) {
+        keys.push(misc.dbs[db_idx].kv[i].key);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(keys) {
+        let j: i64 = i;
+        while j > 0 && ml_str_compare(keys[j - 1], keys[j]) > 0 {
+            let tmp: Str = keys[j - 1];
+            keys[j - 1] = keys[j];
+            keys[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let out: Str = str_empty();
+    i = 0;
+    while i < len(keys) {
+        if i > 0 { out = ml_cat(out, ml_s(",")); };
+        out = ml_cat(out, keys[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case_attach_db(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("attach_db"));
+    w.host.now_ms_val = 100000;
+    let identity: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let k1: Str = ml_repeat_byte(1, 32);
+    let k2: Str = ml_repeat_byte(2, 32);
+    let k9: Str = ml_repeat_byte(9, 32);
+    let s1: Str = ml_repeat_byte(81, 32);
+    let machines: Vec<MlDbMachine> = Vec::new();
+    machines.push(MlDbMachine { id: ml_s("b-machine"), has_key: true, key_text: ml_b64url_encode(k2) });
+    machines.push(MlDbMachine { id: ml_s("a-machine"), has_key: false, key_text: str_empty() });
+    machines.push(MlDbMachine { id: ml_s("c-machine"), has_key: true, key_text: ml_s("!!!notb64") });
+    machines.push(MlDbMachine { id: ml_s("d-machine"), has_key: true, key_text: ml_b64url_encode(ml_repeat_byte(4, 16)) });
+    let kv: Vec<MlDbKv> = Vec::new();
+    kv.push(MlDbKv { key: ml_s("machine.invite:a-machine"), value: h_inv_json(ml_secret_digest(s1), 160000, false) });
+    kv.push(MlDbKv { key: ml_s("machine.invite:e-machine"), value: h_inv_json(ml_secret_digest(s1), 99000, false) });
+    kv.push(MlDbKv { key: ml_s("machine.invite:ghost"), value: h_inv_json(ml_secret_digest(s1), 160000, false) });
+    kv.push(MlDbKv { key: ml_s("machine.invite:b-machine"), value: ml_s("{oops") });
+    kv.push(MlDbKv { key: ml_s("machine.invite:c-machine"), value: ml_s("{\"hash\":123,\"expires\":160000,\"replace\":false}") });
+    misc.dbs.push(MlDb { machines: machines, kv: kv });
+    let db_idx: i64 = len(misc.dbs) - 1;
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, identity);
+    let ri: i64 = reg_r.value;
+    h_poke_entry(regs, ri, ml_s("b-machine"), true, k1, false, str_empty(), 0, false);
+    h_poke_entry(regs, ri, ml_s("e-machine"), false, str_empty(), false, str_empty(), 0, false);
+    ml_attach_db(&w, net, sess, regs, misc, ri, db_idx);
+    h_fact(ml_s("list"), ml_json_to_string(ml_list_json(&w, net, sess, regs, misc, ri)));
+    h_fact(ml_s("identify.k1"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k1)));
+    h_fact(ml_s("identify.k2"), h_opt_str(ml_identify(&w, net, sess, regs, misc, ri, k2)));
+    let j1: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, s1, k9);
+    h_fact(ml_s("join.s1"), h_ropt_str(&j1));
+    h_fact(ml_s("kv.keys"), h_kv_keys(misc, db_idx));
+    let a_key: Str = ml_s("?");
+    let i: i64 = 0;
+    while i < len(misc.dbs[db_idx].machines) {
+        if ml_eq(misc.dbs[db_idx].machines[i].id, ml_s("a-machine")) && misc.dbs[db_idx].machines[i].has_key {
+            a_key = misc.dbs[db_idx].machines[i].key_text;
+        };
+        i = i + 1;
+    }
+    h_factb(ml_s("a.key_persisted"), ml_eq(a_key, ml_b64url_encode(k9)));
+    ml_attach_db(&w, net, sess, regs, misc, ri, db_idx);
+    h_fact(ml_s("list2"), ml_json_to_string(ml_list_json(&w, net, sess, regs, misc, ri)));
+    let j2: MlROptStr = ml_join_registry(&w, net, sess, regs, misc, ri, s1, k9);
+    h_fact(ml_s("join.s1_again"), h_ropt_str(&j2));
+    return;
+}
+
+// ---- Group E: connection / rpc / driver / fs ----
+
+struct HServePair {
+    ri: i64,
+    conn: i64,
+    wi: i64,
+    ca: i64,
+    cb: i64,
+    home_id: MlIdentity,
+    worker_id: MlIdentity,
+    ok: bool,
+}
+
+fn h_hello_json(protocol: i64, instance: Str, capabilities: Vec<Str>, processes_text: Str) -> JsonT {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(ml_jt_fstr(ml_s("type"), ml_s("hello")));
+    fields.push(ml_jt_fint(ml_s("protocol"), protocol));
+    fields.push(ml_jt_fstr(ml_s("os"), ml_s("linux")));
+    fields.push(ml_jt_fstr(ml_s("arch"), ml_s("x64")));
+    fields.push(ml_jt_fstr(ml_s("home"), ml_s("/home")));
+    fields.push(ml_jt_fstr(ml_s("instance"), instance));
+    fields.push(ml_jt_field(ml_s("processes"), processes_text));
+    if len(capabilities) > 0 {
+        fields.push(ml_jt_field(ml_s("capabilities"), ml_jt_arr_strs(&capabilities)));
+    };
+    return ml_parse_or_null(ml_jt_obj(&fields));
+}
+
+fn h_serve_on(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, ri: i64, home_id: MlIdentity, worker_id: MlIdentity, protocol: i64, capabilities: Vec<Str>, instance: Str, processes_text: Str, handler_kind: i64, handler_log: i64, persist_idx: i64) -> HServePair {
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let wi_r: MlRInt = ml_make_worker(&w, net, sess, regs, misc, ml_s("w-one"));
+    let wi: i64 = wi_r.value;
+    let hello: JsonT = h_hello_json(protocol, instance, capabilities, processes_text);
+    let sstate: MlServeState = ml_serve_new(persist_idx, ml_mux_default_budgets(), handler_kind, handler_log, 0 - 1);
+    let wstate: MlWorkerConnState = ml_worker_conn_new();
+    let conn: i64 = 0 - 1;
+    let ok: bool = false;
+    let round: i64 = 0;
+    let s_done: bool = false;
+    let w_done: bool = false;
+    let s_ok: bool = false;
+    let w_ok: bool = false;
+    while round < 200 && !(s_done && w_done) {
+        if !s_done {
+            let sr: MlRServe = ml_serve_step(&w, net, sess, regs, misc, ri, ca, &sstate);
+            if sr.done {
+                s_done = true;
+                conn = sr.conn_idx;
+                s_ok = ml_is_no_err(&sr.err);
+            };
+        };
+        if !w_done {
+            let wr: MlRErrDone = ml_worker_connect_step(&w, net, sess, regs, misc, wi, cb, home_id.public_key, worker_id, false, str_empty(), hello, protocol == 4, &wstate);
+            if wr.done {
+                w_done = true;
+                w_ok = ml_is_no_err(&wr.err);
+            };
+        };
+        let si: i64 = 0;
+        while si < len(sess.sessions) {
+            let spump: bool = ml_mux_pump_session(&w, net, sess, regs, misc, si);
+            si = si + 1;
+        }
+        if (s_done && !s_ok) || (w_done && !w_ok) {
+            round = 200;
+        } else {
+            round = round + 1;
+        };
+    }
+    ok = s_done && w_done && s_ok && w_ok;
+    if ok {
+        let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+    };
+    return HServePair {
+        ri: ri, conn: conn, wi: wi, ca: ca, cb: cb,
+        home_id: home_id, worker_id: worker_id, ok: ok,
+    };
+}
+
+fn h_serve_pair(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, protocol: i64, capabilities: Vec<Str>, instance: Str, processes_text: Str, handler_kind: i64, handler_log: i64, persist_idx: i64) -> HServePair {
+    let home_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let worker_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(32, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    let ri: i64 = reg_r.value;
+    h_poke_entry(regs, ri, ml_s("w-one"), true, worker_id.public_key, false, str_empty(), 0, false);
+    return h_serve_on(&w, net, sess, regs, misc, ri, home_id, worker_id, protocol, capabilities, instance, processes_text, handler_kind, handler_log, persist_idx);
+}
+
+fn h_disconnect(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, sp: &HServePair) {
+    net.carriers[sp.ca].eof = true;
+    net.carriers[sp.cb].eof = true;
+    let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+    let p2: bool = ml_pump_world(&w, net, sess, regs, misc);
+    return;
+}
+
+fn h_fs_clear_t(w: &MlWorld) {
+    let out: Vec<MlFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.host.fs) {
+        let p: Str = w.host.fs[i].path;
+        let under_t: bool = ml_eq(p, ml_s("/t")) || (ml_len(p) >= 3 && ml_eq(ml_sub(p, 0, 3), ml_s("/t/")));
+        if !under_t { out.push(w.host.fs[i]); };
+        i = i + 1;
+    }
+    w.host.fs = out;
+    return;
+}
+
+fn h_fs_dir(w: &MlWorld, path: Str) {
+    w.host.fs.push(MlFsEntry { path: path, kind: 1, content: str_empty(), mtime_bits: 0, has_target: false, link_target: str_empty() });
+    return;
+}
+
+fn h_fs_file(w: &MlWorld, path: Str, content: Str) {
+    w.host.fs.push(MlFsEntry { path: path, kind: 0, content: content, mtime_bits: 0, has_target: false, link_target: str_empty() });
+    return;
+}
+
+fn h_fs_link(w: &MlWorld, path: Str, target: Str) {
+    w.host.fs.push(MlFsEntry { path: path, kind: 2, content: str_empty(), mtime_bits: 0, has_target: true, link_target: target });
+    return;
+}
+
+fn h_norm(msg: Str) -> Str {
+    let n: i64 = ml_len(msg);
+    let i: i64 = 0;
+    while i + 1 < n {
+        if ml_byte(msg, i) == 47 && ml_byte(msg, i + 1) == 116 {
+            let after_ok: bool = i + 2 >= n || ml_byte(msg, i + 2) == 47;
+            if after_ok {
+                return ml_cat3(ml_sub(msg, 0, i), ml_s("<dir>"), ml_sub(msg, i + 2, n - i - 2));
+            };
+        };
+        i = i + 1;
+    }
+    return msg;
+}
+
+fn h_fs_err_show(r: &MlRFs) -> Str {
+    if r.ok { return ml_s("ok"); };
+    return ml_cat3(r.error.kind, ml_s(":"), h_norm(r.error.message));
+}
+
+fn h_stat_show(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, ri: i64, conn: i64, path: Str) -> Str {
+    let r: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, ri, conn, path);
+    if !r.ok {
+        return ml_cat3(r.error.kind, ml_s(":"), h_norm(r.error.message));
+    };
+    let t: Option<Str> = ml_string_field(&r.result, ml_s("type"));
+    let tv: Str = match t { Some(v) => { v }, None => { ml_s("?") } };
+    let sz: Option<i64> = ml_int_field(&r.result, ml_s("size"));
+    let sv: i64 = match sz { Some(v) => { v }, None => { 0 - 1 } };
+    return ml_cat3(tv, ml_s(":"), ml_i64_str(sv));
+}
+
+fn h_case_conn_rpc(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("conn_rpc"));
+    h_fs_dir(&w, ml_s("/t"));
+    h_fs_file(&w, ml_s("/t/f.txt"), ml_s("hello fs"));
+    misc.hook_logs.push(MlHookLog { entries: Vec::new() });
+    let hlog: i64 = len(misc.hook_logs) - 1;
+    let caps: Vec<Str> = Vec::new();
+    let sp: HServePair = h_serve_pair(&w, net, sess, regs, misc, 4, caps, ml_s("inst-1"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let ri: i64 = sp.ri;
+    let conn: i64 = sp.conn;
+    h_factb(ml_s("conn.alive"), sp.ok && net.connections[conn].alive);
+    h_fact(ml_s("fs.stat"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/f.txt")));
+    let build: MlRpcBuild = ml_fs_call_build(h_fields2(ml_s("call"), ml_s("bogus"), ml_s("path"), ml_s("/t/f.txt")));
+    let rpc_r: MlRRpc = ml_rpc(&w, net, sess, regs, misc, ri, conn, &build);
+    if rpc_r.has {
+        let e: Option<JsonT> = ml_json_find(ml_s("error"), &rpc_r.reply);
+        match e {
+            Some(ev) => {
+                let k: Option<Str> = ml_string_field(&ev, ml_s("kind"));
+                let m: Option<Str> = ml_string_field(&ev, ml_s("message"));
+                h_fact(ml_s("rpc.bogus"), ml_cat3(
+                    match k { Some(v) => { v }, None => { ml_s("?") } },
+                    ml_s(":"),
+                    match m { Some(v) => { v }, None => { ml_s("?") } }));
+            },
+            None => { h_fact(ml_s("rpc.bogus"), ml_s("noerror")); },
+        };
+    } else {
+        h_fact(ml_s("rpc.bogus"), ml_s("none"));
+    };
+    let note: JsonT = ml_parse_or_null(ml_s("{\"type\":\"note\",\"x\":1}"));
+    let ws1: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp.wi, note);
+    let p1: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("inbox.got"), len(net.connections[conn].inbox) > net.connections[conn].inbox_head);
+    if len(net.connections[conn].inbox) > net.connections[conn].inbox_head {
+        h_fact(ml_s("inbox.first"), ml_json_to_string(net.connections[conn].inbox[net.connections[conn].inbox_head]));
+    } else {
+        h_fact(ml_s("inbox.first"), ml_s("none"));
+    };
+    net.connections[conn].handler_kind = 2;
+    net.connections[conn].handler_log = hlog;
+    let note2: JsonT = ml_parse_or_null(ml_s("{\"type\":\"note2\"}"));
+    let ws2: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp.wi, note2);
+    let p2: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("handler.got"), len(misc.hook_logs[hlog].entries) > 0);
+    if len(misc.hook_logs[hlog].entries) > 0 {
+        h_fact(ml_s("handler.first"), ml_sub(misc.hook_logs[hlog].entries[0], 4, ml_len(misc.hook_logs[hlog].entries[0]) - 4));
+    } else {
+        h_fact(ml_s("handler.first"), ml_s("none"));
+    };
+    h_facti(ml_s("inbox.len_after_handler"), len(net.connections[conn].inbox) - net.connections[conn].inbox_head);
+    net.connections[conn].handler_kind = 0;
+    let wrong: JsonT = ml_parse_or_null(ml_s("{\"type\":\"fs\",\"req\":999,\"ok\":true}"));
+    let ws3: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp.wi, wrong);
+    let p3: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("inbox.wrongreq"), len(net.connections[conn].inbox) - net.connections[conn].inbox_head >= 2);
+    if len(net.connections[conn].inbox) - net.connections[conn].inbox_head >= 2 {
+        h_fact(ml_s("inbox.second"), ml_json_to_string(net.connections[conn].inbox[net.connections[conn].inbox_head + 1]));
+    } else {
+        h_fact(ml_s("inbox.second"), ml_s("none"));
+    };
+    let caps2: Vec<Str> = Vec::new();
+    let hello2: JsonT = h_hello_json(4, ml_s("inst-1"), caps2, ml_s("[]"));
+    let ws4: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp.wi, hello2);
+    let p4: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("second_hello.alive"), net.connections[conn].alive);
+    let st2: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, ri, conn, ml_s("/t/f.txt"));
+    h_fact(ml_s("second_hello.fs"), h_fs_err_show(&st2));
+    let wsi: i64 = misc.workers[sp.wi].mux_idx;
+    let sc: MlErr = ml_mux_send_control(&w, net, sess, regs, misc, wsi, ml_s("not json"));
+    let p5: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("badjson.alive"), net.connections[conn].alive);
+    let st3: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, ri, conn, ml_s("/t/f.txt"));
+    h_fact(ml_s("badjson.fs"), h_fs_err_show(&st3));
+    h_disconnect(&w, net, sess, regs, misc, &sp);
+    h_factb(ml_s("dead.alive"), !net.connections[conn].alive);
+    let build2: MlRpcBuild = MlRpcBuild {
+        kind: 1, fields: h_fields1(ml_s("type"), ml_s("x")),
+        id: str_empty(), has_data: false, data: str_empty(),
+        version: str_empty(), has_mode: false, mode: str_empty(),
+    };
+    let rpc2: MlRRpc = ml_rpc(&w, net, sess, regs, misc, ri, conn, &build2);
+    h_fact(ml_s("dead.rpc"), if rpc2.has { ml_s("some") } else { ml_s("none") });
+    let st4: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, ri, conn, ml_s("/t/f.txt"));
+    h_fact(ml_s("dead.fs"), h_fs_err_show(&st4));
+    let caps3: Vec<Str> = Vec::new();
+    let sp3: HServePair = h_serve_pair(&w, net, sess, regs, misc, 3, caps3, ml_s("inst-3"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let st5: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/f.txt"));
+    h_fact(ml_s("nm.fs"), h_fs_err_show(&st5));
+    let caps4: Vec<Str> = Vec::new();
+    let hello3: JsonT = h_hello_json(3, ml_s("inst-3"), caps4, ml_s("[]"));
+    let ws5: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp3.wi, hello3);
+    let p6: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("nm.second_hello.dead"), !net.connections[sp3.conn].alive);
+    let st6: MlRFs = ml_fs_stat(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/f.txt"));
+    h_fact(ml_s("nm.dead.fs"), h_fs_err_show(&st6));
+    h_disconnect(&w, net, sess, regs, misc, &sp3);
+    return;
+}
+
+fn h_fields1(k1: Str, v1: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(ml_field(k1, ml_jstr(v1)));
+    return f;
+}
+
+fn h_fields2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(ml_field(k1, ml_jstr(v1)));
+    f.push(ml_field(k2, ml_jstr(v2)));
+    return f;
+}
+
+fn h_proc_script(w: &MlWorld, argv0: Str, kind: i64, pid: i64, chunks: Vec<MlProcChunk>, exit_code: i64) {
+    w.host.procs.push(MlProcScript {
+        argv0: argv0, kind: kind, pid: pid, chunks: chunks,
+        exit_kind: 0, exit_code: exit_code,
+        start_fail_kind: 0, start_fail_errno: 0, start_fail_msg: str_empty(),
+        stdin_fail_after: 0 - 1, stdin_errno: 0,
+    });
+    return;
+}
+
+fn h_exit_show(r: &MlROptJson) -> Str {
+    if !r.has { return ml_s("none"); };
+    let code: Str = ml_s("?");
+    let cj: Option<JsonT> = ml_json_find(ml_s("code"), &r.value);
+    match cj {
+        Some(cv) => {
+            match cv {
+                JsonT::JNumber(n) => { code = n; },
+                JsonT::JNull => { code = ml_s("null"); },
+                _ => { },
+            }
+        },
+        None => { },
+    };
+    let sig: Option<Str> = ml_string_field(&r.value, ml_s("signal"));
+    let sigv: Str = match sig { Some(v) => { v }, None => { ml_s("-") } };
+    let byt: Option<i64> = ml_int_field(&r.value, ml_s("bytes"));
+    let bv: i64 = match byt { Some(v) => { v }, None => { 0 - 1 } };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ml_s("code="));
+    parts.push(code);
+    parts.push(ml_s(" signal="));
+    parts.push(sigv);
+    parts.push(ml_s(" bytes="));
+    parts.push(ml_i64_str(bv));
+    return ml_concat_parts(&parts);
+}
+
+fn h_out_concat(misc: &MlRegMisc, log_idx: i64, id: Str, stream: Str) -> Str {
+    let prefix: Str = ml_cat4(ml_s("output:"), id, ml_s(":"), stream);
+    let prefix2: Str = ml_cat(prefix, ml_s(":"));
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(misc.hook_logs[log_idx].entries) {
+        let e: Str = misc.hook_logs[log_idx].entries[i];
+        if ml_len(e) > ml_len(prefix2) && ml_eq(ml_sub(e, 0, ml_len(prefix2)), prefix2) {
+            out = ml_cat(out, ml_sub(e, ml_len(prefix2), ml_len(e) - ml_len(prefix2)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_lost_last(misc: &MlRegMisc, log_idx: i64) -> Str {
+    if len(misc.hook_logs[log_idx].entries) == 0 { return ml_s("none"); };
+    let e: Str = misc.hook_logs[log_idx].entries[len(misc.hook_logs[log_idx].entries) - 1];
+    let rest: Str = ml_sub(e, 5, ml_len(e) - 5);
+    let i: i64 = 0;
+    while i < ml_len(rest) {
+        if ml_byte(rest, i) == 58 {
+            return ml_sub(rest, i + 1, ml_len(rest) - i - 1);
+        };
+        i = i + 1;
+    }
+    return rest;
+}
+
+fn h_start_show(r: &MlRDriverStart) -> Str {
+    if r.ok { return ml_s("ok"); };
+    return r.error;
+}
+
+fn h_argv1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_argv2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_case_driver_worker(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("driver_worker"));
+    h_fs_dir(&w, ml_s("/t"));
+    h_fs_file(&w, ml_s("/t/noexec.sh"), ml_s("echo hi\n"));
+    let empty_chunks: Vec<MlProcChunk> = Vec::new();
+    h_proc_script(&w, ml_s("/bin/echo"), 4, 4101, empty_chunks, 0);
+    h_proc_script(&w, ml_s("/bin/cat"), 1, 4102, empty_chunks, 0);
+    h_proc_script(&w, ml_s("/bin/sleep"), 2, 4103, empty_chunks, 0);
+    h_proc_script(&w, ml_s("/usr/bin/printenv"), 5, 4104, empty_chunks, 0);
+    w.host.procs.push(MlProcScript {
+        argv0: ml_s("/t/noexec.sh"), kind: 0, pid: 4105, chunks: Vec::new(),
+        exit_kind: 0, exit_code: 0,
+        start_fail_kind: 1, start_fail_errno: 13, start_fail_msg: str_empty(),
+        stdin_fail_after: 0 - 1, stdin_errno: 0,
+    });
+    let caps0: Vec<Str> = Vec::new();
+    let sp0: HServePair = h_serve_pair(&w, net, sess, regs, misc, 4, caps0, ml_s("inst-0"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let drv0_r: MlRInt = ml_driver_create(&w, net, sess, regs, misc, sp0.ri, ml_s("w-one"));
+    let noenv: Vec<MlEnvPair> = Vec::new();
+    let s0: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, sp0.ri, drv0_r.value, h_argv2(ml_s("/bin/echo"), ml_s("x")), ml_s("/"), noenv, false, true, ml_s("/t/o.txt"));
+    h_fact(ml_s("start.nocap"), h_start_show(&s0));
+    h_disconnect(&w, net, sess, regs, misc, &sp0);
+    let caps: Vec<Str> = Vec::new();
+    caps.push(ml_s("output-file"));
+    let sp: HServePair = h_serve_pair(&w, net, sess, regs, misc, 4, caps, ml_s("inst-1"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let ri: i64 = sp.ri;
+    let drv_r: MlRInt = ml_driver_create(&w, net, sess, regs, misc, ri, ml_s("w-one"));
+    let di: i64 = drv_r.value;
+    misc.hook_logs.push(MlHookLog { entries: Vec::new() });
+    let olog: i64 = len(misc.hook_logs) - 1;
+    misc.hook_logs.push(MlHookLog { entries: Vec::new() });
+    let llog: i64 = len(misc.hook_logs) - 1;
+    regs.registries[ri].drivers[di].on_output_log = olog;
+    regs.registries[ri].drivers[di].on_lost_log = llog;
+    let noenv2: Vec<MlEnvPair> = Vec::new();
+    let s1: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/echo"), ml_s("hi there")), ml_s("/"), noenv2, false, false, str_empty());
+    let id1: Str = s1.id;
+    h_factb(ml_s("echo.pid_pos"), s1.ok && s1.pid > 0);
+    let e1: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id1);
+    h_fact(ml_s("echo.exit"), h_exit_show(&e1));
+    h_fact(ml_s("echo.output"), ml_hex_of_raw(ml_driver_output(&w, net, sess, regs, misc, ri, di, id1)));
+    h_fact(ml_s("echo.events"), h_out_concat(misc, olog, id1, ml_s("stdout")));
+    let ev_before: i64 = len(misc.hook_logs[olog].entries);
+    let at1: MlRBool = ml_driver_attach(&w, net, sess, regs, misc, ri, di, id1);
+    h_factb(ml_s("attach.ret"), at1.value);
+    let pa: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_facti(ml_s("attach.new_events"), len(misc.hook_logs[olog].entries) - ev_before);
+    h_fact(ml_s("attach.output"), ml_hex_of_raw(ml_driver_output(&w, net, sess, regs, misc, ri, di, id1)));
+    let s2: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv1(ml_s("/bin/cat")), ml_s("/"), noenv2, true, false, str_empty());
+    let id2: Str = s2.id;
+    let si1: MlRResultStr = ml_driver_stdin(&w, net, sess, regs, misc, ri, di, id2, true, ml_s("abc\n"));
+    h_fact(ml_s("cat.stdin"), h_result_show(&si1));
+    let pb: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_factb(ml_s("cat.output_seen"), ml_eq(ml_driver_output(&w, net, sess, regs, misc, ri, di, id2), ml_s("abc\n")));
+    let si2: MlRResultStr = ml_driver_stdin(&w, net, sess, regs, misc, ri, di, id2, false, str_empty());
+    h_fact(ml_s("cat.stdin_close"), h_result_show(&si2));
+    let e2: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id2);
+    h_fact(ml_s("cat.exit"), h_exit_show(&e2));
+    let s3: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv1(ml_s("/bin/cat")), ml_s("/"), noenv2, true, false, str_empty());
+    let id3: Str = s3.id;
+    let si3: MlRResultStr = ml_driver_stdin(&w, net, sess, regs, misc, ri, di, id3, true, ml_repeat_byte(97, 65537));
+    h_fact(ml_s("stdin.big"), h_result_show(&si3));
+    let si4: MlRResultStr = ml_driver_stdin(&w, net, sess, regs, misc, ri, di, ml_s("nope-id"), true, ml_s("x"));
+    h_fact(ml_s("stdin.unknown"), h_result_show(&si4));
+    let k1: MlRBool = ml_driver_kill(&w, net, sess, regs, misc, ri, di, id3, ml_s("SIGTERM"));
+    h_factb(ml_s("kill.term"), k1.value);
+    let e3: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id3);
+    h_fact(ml_s("cat3.exit"), h_exit_show(&e3));
+    let s4: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv1(ml_s("/nonexistent-prog")), ml_s("/"), noenv2, false, false, str_empty());
+    h_fact(ml_s("start.missing"), h_start_show(&s4));
+    let empty_argv: Vec<Str> = Vec::new();
+    let s5: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, empty_argv, ml_s("/"), noenv2, false, false, str_empty());
+    h_fact(ml_s("start.empty"), h_start_show(&s5));
+    let s6: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/echo"), ml_s("x")), ml_s("/nonexistent-dir"), noenv2, false, false, str_empty());
+    h_fact(ml_s("start.badcwd"), h_start_show(&s6));
+    let s7: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv1(ml_s("/t/noexec.sh")), ml_s("/"), noenv2, false, false, str_empty());
+    h_fact(ml_s("start.noexec"), h_start_show(&s7));
+    let s8: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/sleep"), ml_s("30")), ml_s("/"), noenv2, false, false, str_empty());
+    let id4: Str = s8.id;
+    let k2: MlRBool = ml_driver_kill(&w, net, sess, regs, misc, ri, di, id4, ml_s("SIGHUP"));
+    h_factb(ml_s("kill.badsignal"), k2.value);
+    let k3: MlRBool = ml_driver_kill(&w, net, sess, regs, misc, ri, di, id4, ml_s("SIGKILL"));
+    h_factb(ml_s("kill.kill"), k3.value);
+    let e4: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id4);
+    h_fact(ml_s("sleep.exit"), h_exit_show(&e4));
+    let k4: MlRBool = ml_driver_kill(&w, net, sess, regs, misc, ri, di, ml_s("nope-id"), ml_s("SIGTERM"));
+    h_factb(ml_s("kill.unknown"), k4.value);
+    let pc: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_facti(ml_s("lost.count_after_unknown_kill"), len(misc.hook_logs[llog].entries));
+    let env5: Vec<MlEnvPair> = Vec::new();
+    env5.push(MlEnvPair { key: ml_s("ML_TEST_VAR"), value: ml_s("v123") });
+    let s9: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/usr/bin/printenv"), ml_s("ML_TEST_VAR")), ml_s("/"), env5, false, false, str_empty());
+    let id5: Str = s9.id;
+    let e5: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id5);
+    h_fact(ml_s("env.exit"), h_exit_show(&e5));
+    h_fact(ml_s("env.output"), ml_hex_of_raw(ml_driver_output(&w, net, sess, regs, misc, ri, di, id5)));
+    let s10: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/echo"), ml_s("file-out")), ml_s("/"), noenv2, false, true, ml_s("/t/out.txt"));
+    let id6: Str = s10.id;
+    let e6: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id6);
+    let ofc: Str = ml_s("?");
+    let oi: i64 = 0;
+    while oi < len(w.host.fs) {
+        if ml_eq(w.host.fs[oi].path, ml_s("/t/out.txt")) {
+            ofc = w.host.fs[oi].content;
+        };
+        oi = oi + 1;
+    }
+    h_fact(ml_s("output_file.content"), ml_hex_of_raw(ofc));
+    ml_driver_release(&w, net, sess, regs, misc, ri, di, id1);
+    let e1b: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id1);
+    h_fact(ml_s("release.wait_exit"), if e1b.has { ml_s("some") } else { ml_s("none") });
+    h_driver_lost(&w, net, sess, regs, misc, &sp, di, olog, llog);
+    return;
+}
+
+fn h_driver_lost(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, sp: &HServePair, di: i64, olog: i64, llog: i64) {
+    let ri: i64 = sp.ri;
+    let noenv2: Vec<MlEnvPair> = Vec::new();
+    let s11: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/sleep"), ml_s("30")), ml_s("/"), noenv2, false, false, str_empty());
+    let id7: Str = s11.id;
+    let pid7: i64 = s11.pid;
+    let lost_before: i64 = len(misc.hook_logs[llog].entries);
+    h_disconnect(&w, net, sess, regs, misc, &sp);
+    h_factb(ml_s("resume.conn_dead"), !net.connections[sp.conn].alive);
+    let listed7: Str = ml_cat4(ml_s("[{\"id\":\""), id7, ml_s("\",\"pid\":"), ml_i64_str(pid7));
+    let listed7b: Str = ml_cat(listed7, ml_s(",\"state\":\"running\"}]"));
+    let caps2: Vec<Str> = Vec::new();
+    caps2.push(ml_s("output-file"));
+    let sp2: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, sp.home_id, sp.worker_id, 4, caps2, ml_s("inst-1"), listed7b, 0, 0 - 1, 0 - 1);
+    let pd: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_facti(ml_s("resume.lost_delta"), len(misc.hook_logs[llog].entries) - lost_before);
+    let k5: MlRBool = ml_driver_kill(&w, net, sess, regs, misc, ri, di, id7, ml_s("SIGTERM"));
+    h_factb(ml_s("resume.kill"), k5.value);
+    let exit_round: i64 = 0;
+    let exit_seen: bool = false;
+    while exit_round < 60 && !exit_seen {
+        let pi7: i64 = 0;
+        while pi7 < len(misc.worker_processes) {
+            if ml_eq(misc.worker_processes[pi7].id, id7) && misc.worker_processes[pi7].has_exit {
+                exit_seen = true;
+            };
+            pi7 = pi7 + 1;
+        }
+        if !exit_seen {
+            let pp: bool = ml_pump_world(&w, net, sess, regs, misc);
+            exit_round = exit_round + 1;
+        };
+    }
+    h_factb(ml_s("resume.exit_wait"), exit_seen);
+    let at7: MlRBool = ml_driver_attach(&w, net, sess, regs, misc, ri, di, id7);
+    h_factb(ml_s("resume.attach"), at7.value);
+    let e7: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id7);
+    h_fact(ml_s("resume.exit"), h_exit_show(&e7));
+    let s12: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/sleep"), ml_s("30")), ml_s("/"), noenv2, false, false, str_empty());
+    let id8: Str = s12.id;
+    h_disconnect(&w, net, sess, regs, misc, &sp2);
+    h_factb(ml_s("missing.conn_dead"), !net.connections[sp2.conn].alive);
+    let caps3: Vec<Str> = Vec::new();
+    caps3.push(ml_s("output-file"));
+    let sp3: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, sp.home_id, sp.worker_id, 4, caps3, ml_s("inst-1"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    h_factb(ml_s("missing.lost_got"), len(misc.hook_logs[llog].entries) > lost_before);
+    h_fact(ml_s("missing.lost"), h_lost_last(misc, llog));
+    let e8: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, id8);
+    h_fact(ml_s("missing.exit"), h_exit_show(&e8));
+    let s13: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/sleep"), ml_s("30")), ml_s("/"), noenv2, false, false, str_empty());
+    let id9: Str = s13.id;
+    let pid9: i64 = s13.pid;
+    h_disconnect(&w, net, sess, regs, misc, &sp3);
+    h_factb(ml_s("restarted.conn_dead"), !net.connections[sp3.conn].alive);
+    let listed9: Str = ml_cat4(ml_s("[{\"id\":\""), id9, ml_s("\",\"pid\":"), ml_i64_str(pid9));
+    let listed9b: Str = ml_cat(listed9, ml_s(",\"state\":\"running\"}]"));
+    let caps4: Vec<Str> = Vec::new();
+    caps4.push(ml_s("output-file"));
+    let sp4: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, sp.home_id, sp.worker_id, 4, caps4, ml_s("inst-2"), listed9b, 0, 0 - 1, 0 - 1);
+    h_factb(ml_s("restarted.lost_got"), len(misc.hook_logs[llog].entries) > lost_before + 1);
+    h_fact(ml_s("restarted.lost"), h_lost_last(misc, llog));
+    regs.registries[ri].drivers[di].processes.push(MlDriverProcess {
+        id: ml_s("fake-id"), has_pid: false, pid: 0,
+        has_started_error: false, started_error: str_empty(),
+        has_exit: false, exit_json: JsonT::JNull,
+        delivered: 0, output: str_empty(), removed: false,
+    });
+    h_disconnect(&w, net, sess, regs, misc, &sp4);
+    h_factb(ml_s("notsent.conn_dead"), !net.connections[sp4.conn].alive);
+    let caps5: Vec<Str> = Vec::new();
+    caps5.push(ml_s("output-file"));
+    let sp5: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, sp.home_id, sp.worker_id, 4, caps5, ml_s("inst-2"), ml_s("[{\"id\":\"ghost-id\",\"pid\":4242,\"state\":\"running\"}]"), 0, 0 - 1, 0 - 1);
+    h_factb(ml_s("notsent.lost_got"), len(misc.hook_logs[llog].entries) > lost_before + 2);
+    h_fact(ml_s("notsent.lost"), h_lost_last(misc, llog));
+    let ef: MlROptJson = ml_driver_wait_exit(&w, net, sess, regs, misc, ri, di, ml_s("fake-id"));
+    h_fact(ml_s("notsent.exit"), h_exit_show(&ef));
+    let pe: bool = ml_pump_world(&w, net, sess, regs, misc);
+    h_facti(ml_s("ghost.lost_delta"), len(misc.hook_logs[llog].entries) - (lost_before + 3));
+    h_disconnect(&w, net, sess, regs, misc, &sp5);
+    h_factb(ml_s("offline.conn_dead"), !net.connections[sp5.conn].alive);
+    let s14: MlRDriverStart = ml_driver_start(&w, net, sess, regs, misc, ri, di, h_argv2(ml_s("/bin/echo"), ml_s("x")), ml_s("/"), noenv2, false, false, str_empty());
+    h_fact(ml_s("start.offline"), h_start_show(&s14));
+    return;
+}
+
+fn h_result_show(r: &MlRResultStr) -> Str {
+    if r.ok { return ml_s("ok"); };
+    return ml_cat(ml_s("err:"), r.error);
+}
+
+fn h_bytes_err_show(r: &MlRBytes) -> Str {
+    if r.ok { return ml_s("ok"); };
+    return ml_cat3(r.error.kind, ml_s(":"), h_norm(r.error.message));
+}
+
+fn h_bulk_err_show(r: &MlRBulkRead) -> Str {
+    if r.ok { return ml_s("ok"); };
+    return ml_cat3(r.error.kind, ml_s(":"), h_norm(r.error.message));
+}
+
+fn h_case_fs_remote(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("fs_remote"));
+    h_fs_clear_t(&w);
+    h_fs_dir(&w, ml_s("/t"));
+    h_fs_dir(&w, ml_s("/t/sub"));
+    h_fs_file(&w, ml_s("/t/sub/file.txt"), ml_s("content-123"));
+    h_fs_file(&w, ml_s("/t/a.txt"), ml_s("A"));
+    h_fs_link(&w, ml_s("/t/link"), ml_s("/t/a.txt"));
+    let big: Str = h_big_pattern(70000);
+    h_fs_file(&w, ml_s("/t/big.bin"), big);
+    h_fs_file(&w, ml_s("/t/exact.bin"), h_big_pattern(65536));
+    let caps: Vec<Str> = Vec::new();
+    let sp: HServePair = h_serve_pair(&w, net, sess, regs, misc, 4, caps, ml_s("inst-1"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let ri: i64 = sp.ri;
+    let conn: i64 = sp.conn;
+    h_fact(ml_s("stat.file"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/sub/file.txt")));
+    h_fact(ml_s("stat.dir"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/sub")));
+    h_fact(ml_s("stat.link"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/link")));
+    h_fact(ml_s("stat.missing"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/nope.txt")));
+    let lr: MlRList = ml_remote_list(&w, net, sess, regs, misc, ri, conn, ml_s("/t"));
+    if lr.ok {
+        let out: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(lr.names) {
+            if i > 0 { out = ml_cat(out, ml_s(",")); };
+            out = ml_cat4(out, lr.names[i], ml_s(":"), lr.kinds[i]);
+            i = i + 1;
+        }
+        h_fact(ml_s("list"), out);
+    } else {
+        h_fact(ml_s("list"), ml_cat3(lr.error.kind, ml_s(":"), h_norm(lr.error.message)));
+    };
+    let lr2: MlRList = ml_remote_list(&w, net, sess, regs, misc, ri, conn, ml_s("/t/nope"));
+    if lr2.ok {
+        h_fact(ml_s("list.missing"), ml_s("ok"));
+    } else {
+        h_fact(ml_s("list.missing"), ml_cat3(lr2.error.kind, ml_s(":"), h_norm(lr2.error.message)));
+    };
+    let rr: MlRBytes = ml_fs_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/sub/file.txt"), true, 2, 4);
+    if rr.ok {
+        h_fact(ml_s("read.range"), ml_hex_of_raw(rr.data));
+    } else {
+        h_fact(ml_s("read.range"), h_bytes_err_show(&rr));
+    };
+    let rb: MlRBytes = ml_fs_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/sub/file.txt"), true, 100, 4);
+    if rb.ok {
+        h_fact(ml_s("read.beyond"), ml_cat(ml_s("ok:"), ml_i64_str(ml_len(rb.data))));
+    } else {
+        h_fact(ml_s("read.beyond"), h_bytes_err_show(&rb));
+    };
+    let rd: MlRBytes = ml_fs_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/sub"), false, 0, 0);
+    h_fact(ml_s("read.dir"), h_bytes_err_show(&rd));
+    let w1: MlRFs = ml_remote_write(&w, net, sess, regs, misc, ri, conn, ml_s("/t/w.txt"), ml_s("write"), ml_s("data-1"));
+    h_fact(ml_s("write.small"), h_fs_err_show(&w1));
+    let w2: MlRFs = ml_remote_write(&w, net, sess, regs, misc, ri, conn, ml_s("/t/w.txt"), ml_s("append"), ml_s("+2"));
+    h_fact(ml_s("write.append"), h_fs_err_show(&w2));
+    let rw: MlRBytes = ml_fs_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/w.txt"), false, 0, 0);
+    if rw.ok {
+        h_fact(ml_s("read.written"), ml_hex_of_raw(rw.data));
+    } else {
+        h_fact(ml_s("read.written"), h_bytes_err_show(&rw));
+    };
+    h_fs_remote_b(&w, net, sess, regs, misc, &sp, big);
+    return;
+}
+
+fn h_fs_remote_b(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, sp: &HServePair, big: Str) {
+    let ri: i64 = sp.ri;
+    let conn: i64 = sp.conn;
+    let w3: MlRFs = ml_remote_write(&w, net, sess, regs, misc, ri, conn, ml_s("/t/big2.bin"), ml_s("write"), big);
+    h_fact(ml_s("write.big"), h_fs_err_show(&w3));
+    let rbig: MlRBytes = ml_remote_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/big2.bin"));
+    if rbig.ok {
+        h_fact(ml_s("read.big_sha"), ml_hex_of_raw(ml_sha256(rbig.data)));
+    } else {
+        h_fact(ml_s("read.big_sha"), h_bytes_err_show(&rbig));
+    };
+    let rex: MlRBytes = ml_remote_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/exact.bin"));
+    if rex.ok {
+        h_fact(ml_s("read.exact_sha"), ml_hex_of_raw(ml_sha256(rex.data)));
+    } else {
+        h_fact(ml_s("read.exact_sha"), h_bytes_err_show(&rex));
+    };
+    let br: MlRBulkRead = ml_bulk_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/big.bin"), true, 100, 50);
+    if br.ok {
+        h_fact(ml_s("bulk.range"), ml_hex_of_raw(ml_sha256(br.data)));
+    } else {
+        h_fact(ml_s("bulk.range"), h_bulk_err_show(&br));
+    };
+    let bm: MlRBulkRead = ml_bulk_read(&w, net, sess, regs, misc, ri, conn, ml_s("/t/nope.bin"), false, 0, 0);
+    if bm.ok {
+        h_fact(ml_s("bulk.missing"), ml_s("ok"));
+    } else {
+        h_fact(ml_s("bulk.missing"), h_bulk_err_show(&bm));
+    };
+    let bw: MlRBulkWrite = ml_bulk_write(&w, net, sess, regs, misc, ri, conn, ml_s("/t/no-dir/x.bin"), ml_s("write"), ml_s("zz"));
+    if bw.ok {
+        h_fact(ml_s("bulkwrite.badpath"), ml_s("ok"));
+    } else {
+        h_fact(ml_s("bulkwrite.badpath"), ml_cat3(bw.error.kind, ml_s(":"), h_norm(bw.error.message)));
+    };
+    h_fs_remote_c(&w, net, sess, regs, misc, &sp, big);
+    return;
+}
+
+fn h_fs_call_fact(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, name: Str, ri: i64, conn: i64, fields: Vec<JsonTField>) {
+    let r: MlRFs = ml_fs_call(&w, net, sess, regs, misc, ri, conn, fields);
+    h_fact(name, h_fs_err_show(&r));
+    return;
+}
+
+fn h_move_fields(from: Str, to: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(ml_field(ml_s("call"), ml_jstr(ml_s("move"))));
+    f.push(ml_field(ml_s("from"), ml_jstr(from)));
+    f.push(ml_field(ml_s("to"), ml_jstr(to)));
+    return f;
+}
+
+fn h_fs_remote_c(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, sp: &HServePair, big: Str) {
+    let ri: i64 = sp.ri;
+    let conn: i64 = sp.conn;
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("mkdir.new"), ri, conn, h_fields2(ml_s("call"), ml_s("mkdir"), ml_s("path"), ml_s("/t/newdir")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("mkdir.exist"), ri, conn, h_fields2(ml_s("call"), ml_s("mkdir"), ml_s("path"), ml_s("/t/newdir")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("move.ok"), ri, conn, h_move_fields(ml_s("/t/w.txt"), ml_s("/t/moved.txt")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("move.missing"), ri, conn, h_move_fields(ml_s("/t/ghost.txt"), ml_s("/t/moved2.txt")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("remove.file"), ri, conn, h_fields2(ml_s("call"), ml_s("remove"), ml_s("path"), ml_s("/t/moved.txt")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("remove.nonempty"), ri, conn, h_fields2(ml_s("call"), ml_s("remove"), ml_s("path"), ml_s("/t/sub")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("remove.missing"), ri, conn, h_fields2(ml_s("call"), ml_s("remove"), ml_s("path"), ml_s("/t/ghost.txt")));
+    h_fs_call_fact(&w, net, sess, regs, misc, ml_s("remove.emptydir"), ri, conn, h_fields2(ml_s("call"), ml_s("remove"), ml_s("path"), ml_s("/t/newdir")));
+    h_fs_remote_d(&w, net, sess, regs, misc, sp, big);
+    return;
+}
+
+fn h_fs_remote_d(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, sp: &HServePair, big: Str) {
+    let ri: i64 = sp.ri;
+    let conn: i64 = sp.conn;
+    let upd: MlROptJson = ml_remote_update(&w, net, sess, regs, misc, ri, conn, ml_s("9.9"), true, ml_s("check"));
+    if upd.has {
+        h_fact(ml_s("update"), ml_json_to_string(upd.value));
+    } else {
+        h_fact(ml_s("update"), ml_s("none"));
+    };
+    h_disconnect(&w, net, sess, regs, misc, &sp);
+    let caps3: Vec<Str> = Vec::new();
+    let sp3: HServePair = h_serve_pair(&w, net, sess, regs, misc, 3, caps3, ml_s("inst-3"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let nb: MlRBulkRead = ml_bulk_read(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/a.txt"), false, 0, 0);
+    if nb.ok {
+        h_fact(ml_s("nm.bulk"), ml_s("ok"));
+    } else {
+        h_fact(ml_s("nm.bulk"), h_bulk_err_show(&nb));
+    };
+    let nr: MlRBytes = ml_remote_read(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/big.bin"));
+    if nr.ok {
+        h_fact(ml_s("nm.remote_read"), ml_hex_of_raw(ml_sha256(nr.data)));
+    } else {
+        h_fact(ml_s("nm.remote_read"), h_bytes_err_show(&nr));
+    };
+    let nw: MlRFs = ml_remote_write(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/big3.bin"), ml_s("write"), big);
+    h_fact(ml_s("nm.remote_write_big"), h_fs_err_show(&nw));
+    let nr3: MlRBytes = ml_remote_read(&w, net, sess, regs, misc, sp3.ri, sp3.conn, ml_s("/t/big3.bin"));
+    if nr3.ok {
+        h_fact(ml_s("nm.read_big3"), ml_hex_of_raw(ml_sha256(nr3.data)));
+    } else {
+        h_fact(ml_s("nm.read_big3"), h_bytes_err_show(&nr3));
+    };
+    h_disconnect(&w, net, sess, regs, misc, &sp3);
+    return;
+}
+
+// ---- Group F: resumable / peer / ws ----
+
+fn h_find_sub(s: Str, needle: Str) -> i64 {
+    let n: i64 = ml_len(s);
+    let m: i64 = ml_len(needle);
+    let i: i64 = 0;
+    while i + m <= n {
+        if ml_eq(ml_sub(s, i, m), needle) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn h_replace_sub(s: Str, from: Str, to: Str) -> Str {
+    let i: i64 = h_find_sub(s, from);
+    if i < 0 { return s; };
+    return ml_cat3(ml_sub(s, 0, i), to, ml_sub(s, i + ml_len(from), ml_len(s) - i - ml_len(from)));
+}
+
+fn h_mux_show_state(m: &MlResumableState) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ml_i64_str(m.cs));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.cr));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.cc));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.cw));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.nc));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.lr));
+    parts.push(ml_s(","));
+    parts.push(ml_i64_str(m.mb));
+    parts.push(ml_s(","));
+    parts.push(if m.ps { ml_s("true") } else { ml_s("false") });
+    return ml_concat_parts(&parts);
+}
+
+fn h_resumable_show(out: &MlResumableOut) -> Str {
+    if !out.ok { return ml_s("none"); };
+    let key_len: Str = if out.state.has_key { ml_i64_str(ml_len(out.state.key)) } else { ml_s("none") };
+    let mux_s: Str = if out.state.has_mux { h_mux_show_state(&out.state.mux) } else { ml_s("nomux") };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(out.state.machine);
+    parts.push(ml_s(":"));
+    parts.push(ml_i64_str(out.state.hello.protocol));
+    parts.push(ml_s(":"));
+    parts.push(key_len);
+    parts.push(ml_s(":"));
+    parts.push(ml_int64_str(out.state.transport.send_nonce));
+    parts.push(ml_s(":"));
+    parts.push(ml_int64_str(out.state.transport.receive_nonce));
+    parts.push(ml_s(":"));
+    parts.push(mux_s);
+    return ml_concat_parts(&parts);
+}
+
+fn h_cipher_text(key_b64: Str, nonce: Str) -> Str {
+    let f: Vec<Str> = Vec::new();
+    f.push(ml_jt_fstr(ml_s("key"), key_b64));
+    f.push(ml_jt_fstr(ml_s("nonce"), nonce));
+    return ml_jt_obj(&f);
+}
+
+fn h_res_base_text(send_key_b64: Str, send_nonce: Str, cw: i64, mb: i64, nc: i64, ps_text: Str, protocol: i64, has_transport: bool, has_mux: bool) -> Str {
+    let caps: Vec<Str> = Vec::new();
+    let hello_text: Str = ml_json_to_string(h_hello_json(protocol, ml_s("inst-r"), caps, ml_s("[]")));
+    let f: Vec<Str> = Vec::new();
+    f.push(ml_jt_fstr(ml_s("machine"), ml_s("w-one")));
+    f.push(ml_jt_field(ml_s("hello"), hello_text));
+    f.push(ml_jt_fstr(ml_s("key"), ml_repeat_byte(107, 32)));
+    if has_transport {
+        let tf: Vec<Str> = Vec::new();
+        tf.push(ml_jt_field(ml_s("send"), h_cipher_text(send_key_b64, send_nonce)));
+        tf.push(ml_jt_field(ml_s("receive"), h_cipher_text(ml_b64url_encode(ml_repeat_byte(34, 32)), ml_s("7"))));
+        f.push(ml_jt_field(ml_s("transport"), ml_jt_obj(&tf)));
+    };
+    if has_mux {
+        let mf: Vec<Str> = Vec::new();
+        mf.push(ml_jt_fint(ml_s("cs"), 262144));
+        mf.push(ml_jt_fint(ml_s("cr"), 524288));
+        mf.push(ml_jt_fint(ml_s("cc"), 0));
+        mf.push(ml_jt_fint(ml_s("cw"), cw));
+        mf.push(ml_jt_fint(ml_s("nc"), nc));
+        mf.push(ml_jt_fint(ml_s("lr"), 0));
+        mf.push(ml_jt_fint(ml_s("mb"), mb));
+        mf.push(ml_jt_field(ml_s("ps"), ps_text));
+        f.push(ml_jt_field(ml_s("mux"), ml_jt_obj(&mf)));
+    };
+    return ml_jt_obj(&f);
+}
+
+fn h_res_parse(text: Str) -> MlResumableOut {
+    let j: JsonT = ml_parse_or_null(text);
+    return ml_parse_resumable(&j);
+}
+
+fn h_res_show_text(text: Str) -> Str {
+    let out: MlResumableOut = h_res_parse(text);
+    return h_resumable_show(&out);
+}
+
+fn h_res_show_out(out: MlResumableOut) -> Str {
+    return h_resumable_show(&out);
+}
+
+fn h_peer_show_r(r: MlRLink) -> Str {
+    return h_peer_show(&r);
+}
+
+fn h_ws_show_r(r: MlRRecv) -> Str {
+    return h_ws_recv_show(&r);
+}
+
+fn h_upgrade_req(req: MlHttpRequest) -> bool {
+    return ml_is_websocket_upgrade(&req);
+}
+
+fn h_res_default_key() -> Str {
+    return ml_b64url_encode(ml_repeat_byte(17, 32));
+}
+
+fn h_case_resumable_parse(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    let dk: Str = h_res_default_key();
+    let base: Str = h_res_base_text(dk, ml_s("5"), 524288, 65514, 2, ml_s("true"), 4, true, true);
+    h_fact(ml_s("parse.valid"), h_res_show_text(base));
+    h_fact(ml_s("parse.notransport"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 65514, 2, ml_s("true"), 4, false, true)));
+    h_fact(ml_s("parse.badnonce"), h_res_show_text(h_res_base_text(dk, ml_s("abc"), 524288, 65514, 2, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.negnonce"), h_res_show_text(h_res_base_text(dk, ml_s("-5"), 524288, 65514, 2, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.shortkey"), h_res_show_text(h_res_base_text(ml_b64url_encode(ml_repeat_byte(115, 16)), ml_s("5"), 524288, 65514, 2, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.cw100"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 100, 65514, 2, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.mb512"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 512, 2, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.nc1"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 65514, 1, ml_s("true"), 4, true, true)));
+    h_fact(ml_s("parse.psstr"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 65514, 2, ml_s("\"yes\""), 4, true, true)));
+    h_fact(ml_s("parse.hello9"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 65514, 2, ml_s("true"), 9, true, true)));
+    h_fact(ml_s("parse.nomux"), h_res_show_text(h_res_base_text(dk, ml_s("5"), 524288, 65514, 2, ml_s("true"), 4, true, false)));
+    let parsed: MlResumableOut = h_res_parse(base);
+    let aj: JsonT = ml_attachment_json(&parsed.state);
+    h_fact(ml_s("attach.roundtrip"), h_res_show_out(ml_parse_attachment(&aj)));
+    let aj_text: Str = h_replace_sub(ml_json_to_string(aj), ml_s("\"v\":1"), ml_s("\"v\":2"));
+    let aj2: JsonT = ml_parse_or_null(aj_text);
+    h_fact(ml_s("attach.v2"), h_res_show_out(ml_parse_attachment(&aj2)));
+    let rj: JsonT = ml_resumable_json(&parsed.state);
+    h_fact(ml_s("attach.nov"), h_res_show_out(ml_parse_attachment(&rj)));
+    h_fact(ml_s("json.roundtrip"), h_res_show_out(ml_parse_resumable(&rj)));
+    let c1: MlRBool = ml_claim_socket(&w, net, sess, regs, misc, ml_s("st-f"), ml_s("s1"));
+    h_factb(ml_s("claim.first"), c1.value);
+    let c2: MlRBool = ml_claim_socket(&w, net, sess, regs, misc, ml_s("st-f"), ml_s("s1"));
+    h_factb(ml_s("claim.again"), c2.value);
+    let c3: MlRBool = ml_claim_socket(&w, net, sess, regs, misc, ml_s("st-f"), ml_s("s2"));
+    h_factb(ml_s("claim.other_sock"), c3.value);
+    ml_release_socket(&w, net, sess, regs, misc, ml_s("st-f"), ml_s("s1"));
+    let c4: MlRBool = ml_claim_socket(&w, net, sess, regs, misc, ml_s("st-f"), ml_s("s1"));
+    h_factb(ml_s("claim.after_release"), c4.value);
+    let c5: MlRBool = ml_claim_socket(&w, net, sess, regs, misc, ml_s("st-g"), ml_s("s1"));
+    h_factb(ml_s("claim.other_state"), c5.value);
+    return;
+}
+
+fn h_pump_n(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc, n: i64) {
+    let i: i64 = 0;
+    while i < n {
+        let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_case_resumable_live(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    misc.persist_logs.push(MlPersistLog { entries: Vec::new() });
+    let pidx: i64 = len(misc.persist_logs) - 1;
+    let caps: Vec<Str> = Vec::new();
+    let sp: HServePair = h_serve_pair(&w, net, sess, regs, misc, 4, caps, ml_s("inst-r"), ml_s("[]"), 0, 0 - 1, pidx);
+    let ping: JsonT = ml_parse_or_null(ml_s("{\"type\":\"ping\"}"));
+    let sent: MlErr = ml_send_message(&w, net, sess, regs, misc, sp.conn, ping);
+    h_pump_n(&w, net, sess, regs, misc, 3);
+    let pong: JsonT = ml_parse_or_null(ml_s("{\"type\":\"pong\"}"));
+    let sent2: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp.wi, pong);
+    let round: i64 = 0;
+    while round < 60 && len(net.connections[sp.conn].inbox) == 0 {
+        let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+        round = round + 1;
+    }
+    h_factb(ml_s("live.pong"), len(net.connections[sp.conn].inbox) > 0);
+    h_pump_n(&w, net, sess, regs, misc, 3);
+    let last_text: Str = str_empty();
+    let i: i64 = len(misc.persist_logs[pidx].entries) - 1;
+    while i >= 0 {
+        if !ml_eq(misc.persist_logs[pidx].entries[i], ml_s("none")) {
+            last_text = misc.persist_logs[pidx].entries[i];
+            i = 0 - 1;
+        } else {
+            i = i - 1;
+        };
+    }
+    let parsed: MlResumableOut = h_res_parse(last_text);
+    if !parsed.ok {
+        h_fact(ml_s("live.state"), ml_s("none"));
+    } else {
+        h_fact(ml_s("live.machine"), parsed.state.machine);
+        h_factb(ml_s("live.key_eq"), parsed.state.has_key && ml_eq(parsed.state.key, sp.worker_id.public_key));
+        h_fact(ml_s("live.nonces"), ml_cat3(ml_int64_str(parsed.state.transport.send_nonce), ml_s(","), ml_int64_str(parsed.state.transport.receive_nonce)));
+        h_fact(ml_s("live.mux"), h_mux_show_state(&parsed.state.mux));
+        let rj: JsonT = ml_resumable_json(&parsed.state);
+        h_fact(ml_s("live.parse"), h_res_show_out(ml_parse_resumable(&rj)));
+    };
+    h_disconnect(&w, net, sess, regs, misc, &sp);
+    return;
+}
+
+fn h_resumable_state(worker_pub: Str, snap: MlSnapshot, has_mux: bool) -> MlResumable {
+    let caps: Vec<Str> = Vec::new();
+    let hello_out: MlHelloOut = ml_parse_hello(ml_json_to_string(h_hello_json(4, ml_s("inst-resume"), caps, ml_s("[]"))));
+    return MlResumable {
+        machine: ml_s("w-one"),
+        hello: hello_out.hello,
+        has_key: true, key: worker_pub,
+        transport: snap,
+        has_mux: has_mux,
+        mux: MlResumableState { cs: 524288, cr: 524288, cc: 0, cw: 524288, nc: 3, lr: 0, mb: 65514, ps: true },
+    };
+}
+
+fn h_case_resumable_resume(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    let home_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let worker_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(32, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    let ri: i64 = reg_r.value;
+    h_poke_entry(regs, ri, ml_s("w-one"), true, worker_id.public_key, false, str_empty(), 0, false);
+    let ti: MlNoiseTransport = h_transport_pair();
+    let tr: MlNoiseTransport = h_transport_pair_r();
+    let snap_out: MlSnapshotOut = ml_transport_snapshot(&tr);
+    let snap: MlSnapshot = snap_out.snapshot;
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let wi_r: MlRInt = ml_make_worker(&w, net, sess, regs, misc, ml_s("w-one"));
+    let wi: i64 = wi_r.value;
+    let ciphers_r: MlRInt = ml_make_ciphers(&w, net, sess, regs, misc, ti, h_rekey_interval(), 0, 0);
+    misc.workers[wi].carrier_idx = cb;
+    misc.workers[wi].ciphers_idx = ciphers_r.value;
+    let supported: Vec<Str> = Vec::new();
+    supported.push(ml_s("bulk-read"));
+    supported.push(ml_s("bulk-write"));
+    let sopts: MlSessionOpts = MlSessionOpts {
+        role: 1, budgets: ml_mux_default_budgets(), relayed: false,
+        send_settings: true, supported: supported,
+        has_initial: true,
+        initial: MlResumableState { cs: 524288, cr: 524288, cc: 0, cw: 524288, nc: 2, lr: 0, mb: 65514, ps: true },
+        on_control_kind: 2, on_control_conn: 0 - 1, on_control_reg: 0 - 1,
+        on_control_worker: wi,
+        on_open_kind: 1, on_close_kind: 0, on_state_change_kind: 0,
+        reg_idx: 0 - 1, conn_idx: 0 - 1, worker_idx: wi,
+    };
+    let open_r: MlRInt = ml_mux_open_session(&w, net, sess, regs, misc, cb, ciphers_r.value, &sopts);
+    misc.workers[wi].mux_idx = open_r.value;
+    let state: MlResumable = h_resumable_state(worker_id.public_key, snap, true);
+    let r: MlRInt = ml_resume(&w, net, sess, regs, misc, ri, ca, state, h_rekey_interval(), 0 - 1, ml_mux_default_budgets(), 0, 0 - 1);
+    let conn: i64 = r.value;
+    h_factb(ml_s("resume.alive"), ml_is_no_err(&r.err) && conn >= 0 && net.connections[conn].alive);
+    let ping: JsonT = ml_parse_or_null(ml_s("{\"type\":\"ping\"}"));
+    let sent: MlErr = ml_send_message(&w, net, sess, regs, misc, conn, ping);
+    h_pump_n(&w, net, sess, regs, misc, 3);
+    let ping_seen: bool = false;
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        if h_find_sub(misc.peer_hook_log[i], ml_s("\"type\":\"ping\"")) >= 0 { ping_seen = true; };
+        i = i + 1;
+    }
+    h_factb(ml_s("resume.ping"), ping_seen);
+    let pong: JsonT = ml_parse_or_null(ml_s("{\"type\":\"pong\"}"));
+    let sent2: MlErr = ml_worker_send(&w, net, sess, regs, misc, wi, pong);
+    let round: i64 = 0;
+    while round < 60 && len(net.connections[conn].inbox) == 0 {
+        let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+        round = round + 1;
+    }
+    h_factb(ml_s("resume.pong"), len(net.connections[conn].inbox) > 0);
+    h_fs_clear_t(&w);
+    h_fs_dir(&w, ml_s("/t"));
+    h_fs_file(&w, ml_s("/t/resume.txt"), ml_s("hello"));
+    h_fact(ml_s("resume.fs"), h_stat_show(&w, net, sess, regs, misc, ri, conn, ml_s("/t/resume.txt")));
+    let ca3: i64 = h_carrier_pair(net);
+    let state2: MlResumable = h_resumable_state(worker_id.public_key, snap, false);
+    let r2: MlRInt = ml_resume(&w, net, sess, regs, misc, ri, ca3, state2, h_rekey_interval(), 0 - 1, ml_mux_default_budgets(), 0, 0 - 1);
+    h_fact(ml_s("resume.nomux"), h_attempt_err(&r2.err));
+    let ca4: i64 = h_carrier_pair(net);
+    let snap_bad: MlSnapshot = MlSnapshot {
+        send_key: ml_repeat_byte(120, 16), send_nonce: snap.send_nonce,
+        receive_key: snap.receive_key, receive_nonce: snap.receive_nonce,
+    };
+    let state3: MlResumable = h_resumable_state(worker_id.public_key, snap_bad, true);
+    let r3: MlRInt = ml_resume(&w, net, sess, regs, misc, ri, ca4, state3, h_rekey_interval(), 0 - 1, ml_mux_default_budgets(), 0, 0 - 1);
+    h_fact(ml_s("resume.badkey"), h_attempt_err(&r3.err));
+    net.carriers[ca].eof = true;
+    net.carriers[cb].eof = true;
+    h_pump_n(&w, net, sess, regs, misc, 2);
+    return;
+}
+
+fn h_case_resumable(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("resumable"));
+    h_case_resumable_parse(&w, net, sess, regs, misc);
+    h_case_resumable_live(&w, net, sess, regs, misc);
+    h_case_resumable_resume(&w, net, sess, regs, misc);
+    return;
+}
+
+fn h_peer_show(r: &MlRLink) -> Str {
+    if r.ok {
+        return ml_cat(ml_s("ok:"), ml_i64_str(ml_len(r.link)));
+    };
+    let kind: Str = ml_s("unknown");
+    if r.error.kind == 0 { kind = ml_s("failed"); };
+    if r.error.kind == 1 { kind = ml_s("not_sent"); };
+    return ml_cat3(kind, ml_s(":"), r.error.message);
+}
+
+fn h_peer_entry(misc: &MlRegMisc, i: i64) -> Option<JsonT> {
+    let entry: Str = misc.peer_hook_log[i];
+    if ml_len(entry) < 5 { return None; };
+    if !ml_eq(ml_sub(entry, 0, 5), ml_s("peer:")) { return None; };
+    return ml_json_parse(ml_sub(entry, 5, ml_len(entry) - 5));
+}
+
+fn h_peer_count(misc: &MlRegMisc, type_v: Str) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        let j: Option<JsonT> = h_peer_entry(misc, i);
+        match j {
+            Some(json) => {
+                let t: Option<Str> = ml_string_field(&json, ml_s("type"));
+                match t {
+                    Some(tv) => { if ml_eq(tv, type_v) { count = count + 1; }; },
+                    None => { },
+                };
+            },
+            None => { },
+        };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn h_peer_has_key(misc: &MlRegMisc, type_v: Str, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        let j: Option<JsonT> = h_peer_entry(misc, i);
+        match j {
+            Some(json) => {
+                let t: Option<Str> = ml_string_field(&json, ml_s("type"));
+                let k: Option<Str> = ml_string_field(&json, ml_s("key"));
+                match t {
+                    Some(tv) => {
+                        match k {
+                            Some(kv) => {
+                                if ml_eq(tv, type_v) && ml_eq(kv, key) { return true; };
+                            },
+                            None => { },
+                        };
+                    },
+                    None => { },
+                };
+            },
+            None => { },
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn h_peer_has_port(misc: &MlRegMisc, type_v: Str, port: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        let j: Option<JsonT> = h_peer_entry(misc, i);
+        match j {
+            Some(json) => {
+                let t: Option<Str> = ml_string_field(&json, ml_s("type"));
+                let p: Option<i64> = ml_int_field(&json, ml_s("port"));
+                match t {
+                    Some(tv) => {
+                        match p {
+                            Some(pv) => {
+                                if ml_eq(tv, type_v) && pv == port { return true; };
+                            },
+                            None => { },
+                        };
+                    },
+                    None => { },
+                };
+            },
+            None => { },
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn h_peer_has_token(misc: &MlRegMisc, token: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        let j: Option<JsonT> = h_peer_entry(misc, i);
+        match j {
+            Some(json) => {
+                let t: Option<Str> = ml_string_field(&json, ml_s("type"));
+                let tok: Option<Str> = ml_string_field(&json, ml_s("token"));
+                match t {
+                    Some(tv) => {
+                        match tok {
+                            Some(tokv) => {
+                                if ml_eq(tv, ml_s("peer-revoke")) && ml_eq(tokv, token) { return true; };
+                            },
+                            None => { },
+                        };
+                    },
+                    None => { },
+                };
+            },
+            None => { },
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn h_peer_close_other(misc: &MlRegMisc, link1: Str) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(misc.peer_hook_log) {
+        let j: Option<JsonT> = h_peer_entry(misc, i);
+        match j {
+            Some(json) => {
+                let t: Option<Str> = ml_string_field(&json, ml_s("type"));
+                let l: Option<Str> = ml_string_field(&json, ml_s("link"));
+                match t {
+                    Some(tv) => {
+                        match l {
+                            Some(lv) => {
+                                if ml_eq(tv, ml_s("peer-close")) && !ml_eq(lv, link1) { count = count + 1; };
+                            },
+                            None => { },
+                        };
+                    },
+                    None => { },
+                };
+            },
+            None => { },
+        };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn h_conn_has_link(net: &MlNet, conn: i64, link: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(net.connections[conn].links) {
+        if ml_eq(net.connections[conn].links[i], link) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn h_case_peer(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("peer"));
+    let home_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let a_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(32, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let b_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(33, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    let ri: i64 = reg_r.value;
+    h_poke_entry(regs, ri, ml_s("a-one"), true, a_id.public_key, false, str_empty(), 0, false);
+    h_poke_entry(regs, ri, ml_s("b-one"), true, b_id.public_key, false, str_empty(), 0, false);
+    h_poke_entry(regs, ri, ml_s("c-one"), false, str_empty(), false, str_empty(), 0, false);
+    misc.peer_hook_kind = 1;
+    misc.peer_hook_reply = ml_s("{\"type\":\"peer\",\"ok\":true}");
+    let caps: Vec<Str> = Vec::new();
+    let sp_a: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, home_id, a_id, 4, caps, ml_s("inst-a"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let sp_b: HServePair = h_serve_on(&w, net, sess, regs, misc, ri, home_id, b_id, 4, caps, ml_s("inst-b"), ml_s("[]"), 0, 0 - 1, 0 - 1);
+    let r1: MlRLink = ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("b-one"));
+    h_fact(ml_s("link.ok"), h_peer_show(&r1));
+    let link1: Str = r1.link;
+    let r1b: MlRLink = ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("b-one"));
+    h_factb(ml_s("link.again_eq"), r1b.ok && ml_eq(r1b.link, link1));
+    h_factb(ml_s("link.accept_key"), h_peer_has_key(misc, ml_s("peer-accept"), a_id.public_key));
+    h_factb(ml_s("link.connect_key"), h_peer_has_key(misc, ml_s("peer-connect"), b_id.public_key));
+    let rf: MlRLink = ml_forward(&w, net, sess, regs, misc, ri, ml_s("a-one"), 8080, ml_s("b-one"), 9090);
+    h_fact(ml_s("fwd.ok"), h_peer_show(&rf));
+    let fid: Str = rf.link;
+    h_facti(ml_s("fwd.active"), ml_active_forwards(&w, net, sess, regs, misc, ri));
+    h_factb(ml_s("fwd.allow_port"), h_peer_has_port(misc, ml_s("peer-allow"), 9090));
+    h_factb(ml_s("fwd.forward_port"), h_peer_has_port(misc, ml_s("peer-forward"), 8080));
+    let uf: MlRBool = ml_unforward(&w, net, sess, regs, misc, ri, fid);
+    h_factb(ml_s("unfwd.ret"), uf.value);
+    h_facti(ml_s("unfwd.active"), ml_active_forwards(&w, net, sess, regs, misc, ri));
+    let uf2: MlRBool = ml_unforward(&w, net, sess, regs, misc, ri, fid);
+    h_factb(ml_s("unfwd.again"), uf2.value);
+    h_factb(ml_s("unfwd.revokes_wait"), h_peer_count(misc, ml_s("peer-revoke")) >= 2);
+    h_facti(ml_s("unfwd.revokes"), h_peer_count(misc, ml_s("peer-revoke")));
+    h_fact(ml_s("link.same"), h_peer_show_r(ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("a-one"))));
+    h_fact(ml_s("link.unknown"), h_peer_show_r(ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("ghost"))));
+    h_fact(ml_s("link.unpaired"), h_peer_show_r(ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("c-one"))));
+    let closed_fields: Vec<JsonTField> = Vec::new();
+    closed_fields.push(ml_field(ml_s("type"), ml_jstr(ml_s("peer-closed"))));
+    closed_fields.push(ml_field(ml_s("link"), ml_jstr(link1)));
+    let sent_closed: MlErr = ml_worker_send(&w, net, sess, regs, misc, sp_b.wi, ml_json_obj(closed_fields));
+    h_pump_n(&w, net, sess, regs, misc, 3);
+    h_factb(ml_s("link.closed_removed"), !h_conn_has_link(net, sp_b.conn, link1));
+    misc.peer_hook_reply = ml_s("{\"type\":\"peer\",\"ok\":false,\"message\":\"no iroh\"}");
+    h_fact(ml_s("link.fail"), h_peer_show_r(ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("b-one"))));
+    h_facti(ml_s("link.fail_closes"), h_peer_close_other(misc, link1));
+    misc.peer_hook_reply = ml_s("{\"type\":\"peer\",\"ok\":true}");
+    let r3: MlRLink = ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("b-one"));
+    h_fact(ml_s("link.reopen"), h_peer_show(&r3));
+    h_factb(ml_s("link.reopen_new"), r3.ok && !ml_eq(r3.link, link1));
+    h_disconnect(&w, net, sess, regs, misc, &sp_b);
+    let round: i64 = 0;
+    while round < 20 && ml_connection_of(&w, net, sess, regs, misc, ri, ml_s("b-one")) >= 0 {
+        let p: bool = ml_pump_world(&w, net, sess, regs, misc);
+        round = round + 1;
+    }
+    h_factb(ml_s("link.offline_wait"), ml_connection_of(&w, net, sess, regs, misc, ri, ml_s("b-one")) < 0);
+    h_fact(ml_s("link.offline"), h_peer_show_r(ml_peer_link(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("b-one"))));
+    ml_peer_revoke(&w, net, sess, regs, misc, ri, ml_s("a-one"), ml_s("tok-9"));
+    h_pump_n(&w, net, sess, regs, misc, 2);
+    h_factb(ml_s("revoke.direct"), h_peer_has_token(misc, ml_s("tok-9")));
+    misc.peer_hook_kind = 0;
+    h_disconnect(&w, net, sess, regs, misc, &sp_a);
+    return;
+}
+
+fn h_ws_frame(fin: bool, opcode: i64, payload: Str, mask: Str) -> Str {
+    let len_v: i64 = ml_len(payload);
+    let first: i64 = opcode;
+    if fin { first = first + 128; };
+    let out: Str = ml_chr(first);
+    let mask_bit: i64 = 0;
+    if ml_len(mask) == 4 { mask_bit = 128; };
+    if len_v < 126 {
+        out = ml_cat(out, ml_chr(mask_bit + len_v));
+    } else if len_v <= 65535 {
+        out = ml_cat(out, ml_chr(mask_bit + 126));
+        out = ml_cat(out, ml_chr((len_v >> 8) & 255));
+        out = ml_cat(out, ml_chr(len_v & 255));
+    } else {
+        out = ml_cat(out, ml_chr(mask_bit + 127));
+        out = ml_cat(out, ml_bytes_of_u64_be((len_v as u64)));
+    };
+    if ml_len(mask) == 4 {
+        out = ml_cat(out, mask);
+        let i: i64 = 0;
+        while i < len_v {
+            out = ml_cat(out, ml_chr(ml_byte(payload, i) ^ ml_byte(mask, i % 4)));
+            i = i + 1;
+        }
+    } else {
+        out = ml_cat(out, payload);
+    };
+    return out;
+}
+
+fn h_ws_recv_show(r: &MlRRecv) -> Str {
+    if r.kind == 0 {
+        return ml_cat(ml_s("ok:"), ml_hex_of_raw(r.value));
+    };
+    if r.kind == 2 {
+        return ml_s("wouldblock");
+    };
+    return ml_s("none");
+}
+
+fn h_ws_close_show(net: &MlNet, idx: i64) -> Str {
+    let closed_s: Str = if net.ws_states[idx].closed { ml_s("true") } else { ml_s("false") };
+    let frame_hex: Str = str_empty();
+    if len(net.ws_states[idx].out_log) > 0 {
+        frame_hex = ml_hex_of_raw(net.ws_states[idx].out_log[len(net.ws_states[idx].out_log) - 1]);
+    };
+    return ml_cat3(closed_s, ml_s(":"), frame_hex);
+}
+
+fn h_hdr(name: Str, value: Str) -> MlHttpHeader {
+    return MlHttpHeader { name: name, value: value };
+}
+
+fn h_req(method: Str, headers: Vec<MlHttpHeader>) -> MlHttpRequest {
+    return MlHttpRequest { method: method, headers: headers };
+}
+
+fn h_ws_ok_headers() -> Vec<MlHttpHeader> {
+    let h: Vec<MlHttpHeader> = Vec::new();
+    h.push(h_hdr(ml_s("upgrade"), ml_s("websocket")));
+    h.push(h_hdr(ml_s("connection"), ml_s("Upgrade")));
+    h.push(h_hdr(ml_s("sec-websocket-key"), ml_s("dGhlIHNhbXBsZSBub25jZQ==")));
+    return h;
+}
+
+fn h_ws_case_codec(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_fact(ml_s("accept"), ml_ws_accept_key(ml_s("dGhlIHNhbXBsZSBub25jZQ==")));
+    h_factb(ml_s("upgrade.ok"), h_upgrade_req(h_req(ml_s("GET"), h_ws_ok_headers())));
+    h_factb(ml_s("upgrade.post"), h_upgrade_req(h_req(ml_s("POST"), h_ws_ok_headers())));
+    let h_nokey: Vec<MlHttpHeader> = Vec::new();
+    h_nokey.push(h_hdr(ml_s("upgrade"), ml_s("websocket")));
+    h_nokey.push(h_hdr(ml_s("connection"), ml_s("Upgrade")));
+    h_factb(ml_s("upgrade.nokey"), h_upgrade_req(h_req(ml_s("GET"), h_nokey)));
+    let h_badup: Vec<MlHttpHeader> = Vec::new();
+    h_badup.push(h_hdr(ml_s("upgrade"), ml_s("h2c")));
+    h_badup.push(h_hdr(ml_s("connection"), ml_s("Upgrade")));
+    h_badup.push(h_hdr(ml_s("sec-websocket-key"), ml_s("x")));
+    h_factb(ml_s("upgrade.badupgrade"), h_upgrade_req(h_req(ml_s("GET"), h_badup)));
+    let h_badconn: Vec<MlHttpHeader> = Vec::new();
+    h_badconn.push(h_hdr(ml_s("upgrade"), ml_s("websocket")));
+    h_badconn.push(h_hdr(ml_s("connection"), ml_s("keep-alive")));
+    h_badconn.push(h_hdr(ml_s("sec-websocket-key"), ml_s("x")));
+    h_factb(ml_s("upgrade.badconn"), h_upgrade_req(h_req(ml_s("GET"), h_badconn)));
+    let h_ci: Vec<MlHttpHeader> = Vec::new();
+    h_ci.push(h_hdr(ml_s("upgrade"), ml_s("WebSocket")));
+    h_ci.push(h_hdr(ml_s("connection"), ml_s("keep-alive, Upgrade")));
+    h_ci.push(h_hdr(ml_s("sec-websocket-key"), ml_s("x")));
+    h_factb(ml_s("upgrade.ci"), h_upgrade_req(h_req(ml_s("GET"), h_ci)));
+    h_fact(ml_s("consts"), ml_cat3(ml_i64_str(ml_close_code()), ml_s(","), ml_cat3(ml_i64_str(ml_min_frame()), ml_s(","), ml_i64_str(ml_max_frame()))));
+    let payload20: Str = ml_s("0123456789abcdefghij");
+    let i1: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i1].chunks.push(h_ws_frame(true, 2, payload20, str_empty()));
+    h_fact(ml_s("bin20.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i1)));
+    let i2: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i2].chunks.push(h_ws_frame(true, 2, ml_s("0123456789abcde"), str_empty()));
+    h_fact(ml_s("short.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i2)));
+    h_fact(ml_s("short.close"), h_ws_close_show(net, i2));
+    let i3: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i3].chunks.push(h_ws_frame(true, 1, payload20, str_empty()));
+    h_fact(ml_s("text.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i3)));
+    h_fact(ml_s("text.close"), h_ws_close_show(net, i3));
+    let i4: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i4].chunks.push(h_ws_frame(true, 9, ml_s("ping"), str_empty()));
+    net.ws_states[i4].chunks.push(h_ws_frame(true, 2, payload20, str_empty()));
+    h_fact(ml_s("ping.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i4)));
+    h_fact(ml_s("ping.pong"), if len(net.ws_states[i4].out_log) > 0 { ml_hex_of_raw(net.ws_states[i4].out_log[0]) } else { str_empty() });
+    let i5: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i5].chunks.push(h_ws_frame(true, 10, ml_s("zz"), str_empty()));
+    net.ws_states[i5].chunks.push(h_ws_frame(true, 2, payload20, str_empty()));
+    h_fact(ml_s("pongskip.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i5)));
+    let i6: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i6].chunks.push(h_ws_frame(false, 2, payload20, str_empty()));
+    net.ws_states[i6].chunks.push(h_ws_frame(true, 0, payload20, str_empty()));
+    h_fact(ml_s("frag.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i6)));
+    h_fact(ml_s("frag.close"), h_ws_close_show(net, i6));
+    let i7: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    let big_frame: Str = h_ws_frame(true, 2, ml_repeat_byte(120, 65536), str_empty());
+    net.ws_states[i7].chunks.push(ml_sub(big_frame, 0, 10));
+    h_fact(ml_s("oversize.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i7)));
+    h_fact(ml_s("oversize.close"), h_ws_close_show(net, i7));
+    let i8: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    let mask: Str = ml_sub(h_bytes_range(5), 1, 4);
+    net.ws_states[i8].chunks.push(h_ws_frame(true, 2, payload20, mask));
+    h_fact(ml_s("masked.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i8)));
+    let i9: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i9].chunks.push(h_ws_frame(true, 2, h_big_pattern(300), str_empty()));
+    let r300: MlRRecv = ml_ws_receive(&w, net, sess, regs, misc, i9);
+    if r300.kind == 0 {
+        h_fact(ml_s("len300.recv"), ml_cat3(ml_i64_str(ml_len(r300.value)), ml_s(":"), ml_hex_of_raw(ml_sha256(r300.value))));
+    } else {
+        h_fact(ml_s("len300.recv"), ml_s("none"));
+    };
+    let i10: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i10].chunks.push(ml_chr(130));
+    h_fact(ml_s("eofmid.recv"), h_ws_show_r(ml_ws_receive(&w, net, sess, regs, misc, i10)));
+    h_factb(ml_s("eofmid.closed"), net.ws_states[i10].closed);
+    let i11: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    let carrier_r: MlRInt = ml_ws_carrier_new(&w, net, sess, regs, misc, i11);
+    let sent: MlErr = ml_carrier_send(&w, net, sess, regs, misc, carrier_r.value, payload20);
+    h_fact(ml_s("carrier.frame"), if len(net.ws_states[i11].out_log) > 0 { ml_hex_of_raw(net.ws_states[i11].out_log[0]) } else { str_empty() });
+    let sent_big: MlErr = ml_carrier_send(&w, net, sess, regs, misc, carrier_r.value, ml_repeat_byte(120, 65536));
+    h_fact(ml_s("carrier.oversize"), h_attempt_err(&sent_big));
+    return;
+}
+
+fn h_ws_case_server_client(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    let payload20: Str = ml_s("0123456789abcdefghij");
+    let i1: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    let sr: MlRInt = ml_ws_server_carrier(&w, net, sess, regs, misc, i1, h_req(ml_s("GET"), h_ws_ok_headers()));
+    h_fact(ml_s("server.ok"), if sr.value >= 0 { ml_s("some") } else { ml_s("none") });
+    h_fact(ml_s("server.response"), if len(net.ws_states[i1].out_log) > 0 { ml_hex_of_raw(net.ws_states[i1].out_log[0]) } else { str_empty() });
+    let i2: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    let h_nokey: Vec<MlHttpHeader> = Vec::new();
+    h_nokey.push(h_hdr(ml_s("upgrade"), ml_s("websocket")));
+    h_nokey.push(h_hdr(ml_s("connection"), ml_s("Upgrade")));
+    let sr2: MlRInt = ml_ws_server_carrier(&w, net, sess, regs, misc, i2, h_req(ml_s("GET"), h_nokey));
+    h_fact(ml_s("server.missing"), if sr2.value >= 0 { ml_s("some") } else { ml_s("none") });
+    let i3: i64 = ml_ws_new_state(&w, net, sess, regs, misc, false, 0 - 1).value;
+    net.ws_states[i3].write_fail = true;
+    let sr3: MlRInt = ml_ws_server_carrier(&w, net, sess, regs, misc, i3, h_req(ml_s("GET"), h_ws_ok_headers()));
+    h_fact(ml_s("server.writefail"), h_attempt_err(&sr3.err));
+    let response101: Str = ml_cat(ml_s("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n"), h_ws_frame(true, 2, payload20, str_empty()));
+    w.host.tcp_scripts.push(MlTcpScript { host: ml_s("127.0.0.1"), port: 4321, response: response101, connect_errno: 0, write_fail: false });
+    let cr: MlRInt = ml_ws_client_carrier(&w, net, sess, regs, misc, ml_s("127.0.0.1"), 4321, ml_s("/link"), 0 - 1);
+    let carrier: i64 = cr.value;
+    let ws_idx: i64 = net.carriers[carrier].ws_idx;
+    h_fact(ml_s("client.recv"), h_ws_show_r(ml_carrier_receive(&w, net, sess, regs, misc, carrier)));
+    let sent: MlErr = ml_carrier_send(&w, net, sess, regs, misc, carrier, ml_s("ABCDEFGHIJKLMNOPQRST"));
+    h_factb(ml_s("client.sent_wait"), len(net.ws_states[ws_idx].out_log) >= 2);
+    let request: Str = net.ws_states[ws_idx].out_log[0];
+    let cr_idx: i64 = h_find_sub(request, ml_s("\r"));
+    h_fact(ml_s("client.reqline"), if cr_idx >= 0 { ml_sub(request, 0, cr_idx) } else { request });
+    let kidx: i64 = h_find_sub(request, ml_s("Sec-WebSocket-Key: "));
+    let keylen: i64 = 0 - 1;
+    if kidx >= 0 {
+        let start: i64 = kidx + 19;
+        let rest: Str = ml_sub(request, start, ml_len(request) - start);
+        let j: i64 = h_find_sub(rest, ml_s("\r"));
+        let key: Str = ml_sub(request, start, j);
+        let dec: Option<Str> = ml_base64_decode(key);
+        match dec {
+            Some(d) => { keylen = ml_len(d); },
+            None => { keylen = 0 - 2; },
+        };
+    };
+    h_facti(ml_s("client.keylen"), keylen);
+    let sent_frame: Str = net.ws_states[ws_idx].out_log[len(net.ws_states[ws_idx].out_log) - 1];
+    h_factb(ml_s("client.sent_masked"), ml_len(sent_frame) == 26 && (ml_byte(sent_frame, 1) & 128) != 0);
+    if ml_len(sent_frame) == 26 {
+        let mask: Str = ml_sub(sent_frame, 2, 4);
+        let masked: Str = ml_sub(sent_frame, 6, 20);
+        let plain: Str = str_empty();
+        let i: i64 = 0;
+        while i < 20 {
+            plain = ml_cat(plain, ml_chr(ml_byte(masked, i) ^ ml_byte(mask, i % 4)));
+            i = i + 1;
+        }
+        h_fact(ml_s("client.sent_payload"), ml_hex_of_raw(plain));
+    } else {
+        h_fact(ml_s("client.sent_payload"), ml_s("none"));
+    };
+    w.host.tcp_scripts.push(MlTcpScript { host: ml_s("127.0.0.1"), port: 4322, response: ml_s("HTTP/1.1 403 Forbidden\r\n\r\n"), connect_errno: 0, write_fail: false });
+    let cr2: MlRInt = ml_ws_client_carrier(&w, net, sess, regs, misc, ml_s("127.0.0.1"), 4322, ml_s("/link"), 0 - 1);
+    h_fact(ml_s("client.403"), h_attempt_err(&cr2.err));
+    let cr3: MlRInt = ml_ws_client_carrier(&w, net, sess, regs, misc, ml_s("127.0.0.1"), 4323, ml_s("/link"), 0 - 1);
+    let refused_s: Str = h_attempt_err(&cr3.err);
+    match cr3.err {
+        MlErr::OtherExn(m) => {
+            if h_find_sub(m, ml_s("ECONNREFUSED")) >= 0 { refused_s = ml_s("econnrefused"); };
+        },
+        _ => { },
+    };
+    h_fact(ml_s("client.refused"), refused_s);
+    return;
+}
+
+fn h_ws_case_mux_first(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    let home_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(31, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let worker_id: MlIdentity = match ml_identity_of_seed(&w, net, sess, regs, misc, ml_repeat_byte(32, 32)) {
+        Some(i) => { i },
+        None => { MlIdentity { seed: str_empty(), public_key: str_empty() } },
+    };
+    let reg_r: MlRInt = ml_make_registry(&w, net, sess, regs, misc, home_id);
+    let ri: i64 = reg_r.value;
+    h_poke_entry(regs, ri, ml_s("w-one"), true, worker_id.public_key, false, str_empty(), 0, false);
+    let ca: i64 = h_carrier_pair(net);
+    let cb: i64 = ca + 1;
+    let astate: MlAcceptState = ml_accept_state_new(h_rekey_interval());
+    let ab: MlRErrDone = ml_accept_begin(&w, net, sess, regs, misc, home_id, true, h_pair(33), true, h_pair(34), &astate);
+    let wi_r: MlRInt = ml_make_worker(&w, net, sess, regs, misc, ml_s("w-one"));
+    let wi: i64 = wi_r.value;
+    let wstate: MlWorkerConnState = ml_worker_conn_new();
+    let caps: Vec<Str> = Vec::new();
+    let hello: JsonT = h_hello_json(4, ml_s("inst-ws"), caps, ml_s("[]"));
+    let reader: MlFrameReader = MlFrameReader { pieces: Vec::new(), size: 0 };
+    let a_done: bool = false;
+    let w_done: bool = false;
+    let w_err: MlErr = ml_no_err();
+    let hello_done: bool = false;
+    let round: i64 = 0;
+    while round < 100 {
+        if !a_done {
+            let ar: MlRErrDone = ml_accept_step(&w, net, sess, regs, misc, ca, home_id, ri, &astate);
+            a_done = ar.done;
+        };
+        if a_done && !hello_done {
+            let rr: MlRRead = ml_read_frames_step(&w, net, sess, regs, misc, ca, astate.ciphers_idx, &reader);
+            if rr.done {
+                let sent: MlErr = ml_write_frames(&w, net, sess, regs, misc, ca, astate.ciphers_idx, ml_s("{\"type\":\"ping\"}"));
+                hello_done = true;
+            };
+        };
+        if !w_done {
+            let wr: MlRErrDone = ml_worker_connect_step(&w, net, sess, regs, misc, wi, cb, home_id.public_key, worker_id, false, str_empty(), hello, true, &wstate);
+            w_err = wr.err;
+            w_done = wr.done;
+        };
+        if w_done {
+            round = 100;
+        } else {
+            round = round + 1;
+        };
+    }
+    h_fact(ml_s("mux.first"), h_attempt_err(&w_err));
+    return;
+}
+
+fn h_case_ws(w: &MlWorld, net: &MlNet, sess: &MlSessions, regs: &MlRegs, misc: &MlRegMisc) {
+    h_case(ml_s("ws"));
+    h_ws_case_codec(&w, net, sess, regs, misc);
+    h_ws_case_server_client(&w, net, sess, regs, misc);
+    h_ws_case_mux_first(&w, net, sess, regs, misc);
+    return;
+}
+
+fn main() {
+    let w: MlWorld = ml_world_new();
+    let net: MlNet = ml_net_new();
+    let sess: MlSessions = ml_sessions_new();
+    let regs: MlRegs = ml_regs_new();
+    let misc: MlRegMisc = ml_misc_new();
+    h_case_b64url();
+    h_case_b64();
+    h_case_sha();
+    h_case_aesgcm();
+    h_case_ed25519(&w, &net, &sess, &regs, &misc);
+    h_case_x25519();
+    h_case_join();
+    h_case_uuid_int(&w, &net, &sess, &regs, &misc);
+    h_case_noise_cipher();
+    h_case_noise_snapshot();
+    h_case_noise_handshake();
+    h_case_frames(&w, &net, &sess, &regs, &misc);
+    h_case_link(&w, &net, &sess, &regs, &misc);
+    h_case_hello();
+    h_case_mux_codec();
+    h_case_mux_session(&w, &net, &sess, &regs, &misc);
+    h_case_mux_budget(&w, &net, &sess, &regs, &misc);
+    h_case_mux_snapshot(&w, &net, &sess, &regs, &misc);
+    h_case_registry(&w, &net, &sess, &regs, &misc);
+    h_case_attach_db(&w, &net, &sess, &regs, &misc);
+    h_case_conn_rpc(&w, &net, &sess, &regs, &misc);
+    h_case_driver_worker(&w, &net, &sess, &regs, &misc);
+    h_case_fs_remote(&w, &net, &sess, &regs, &misc);
+    h_case_resumable(&w, &net, &sess, &regs, &misc);
+    h_case_peer(&w, &net, &sess, &regs, &misc);
+    h_case_ws(&w, &net, &sess, &regs, &misc);
+    str_println(ml_s("END"));
+}
