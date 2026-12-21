@@ -63,10 +63,26 @@ def main():
     # symbol -> defining files (precomputed once; was O(n^2) per file)
     def_count = {}
     unique_owner = {}
+    definers = {}
     for q in order:
         for s in defs[q]:
             def_count[s] = def_count.get(s, 0) + 1
             unique_owner[s] = q
+            definers.setdefault(s, []).append(q)
+    # transitive import closure per file (for multi-definer resolution)
+    reach = {}
+    def compute_reach(p):
+        if p in reach: return reach[p]
+        reach[p] = set()  # cycle guard
+        acc = set()
+        for imp in imports_of(p, texts[p]):
+            if imp in defs:
+                acc.add(imp)
+                acc |= compute_reach(imp)
+        reach[p] = acc
+        return acc
+    for p in order:
+        compute_reach(p)
     for p in order:
         text = re.sub(r'@import\s+"(?!(?:sa_std)/)[^"]+"\s*;?\n?', '', texts[p])
         mapping = {}
@@ -81,8 +97,18 @@ def main():
         for s, q in unique_owner.items():
             if q != p and def_count[s] == 1:
                 mapping.setdefault(s, prefix(q) + s)
-        # restrict to words actually present in this file (big speedup)
+        # multi-definer symbols: resolve to the definer reachable from
+        # this file's transitive imports (crate-local semantics); if
+        # several are reachable, leave bare and report.
         words = set(re.findall(r'[A-Za-z_]\w*', text))
+        for s in words:
+            if s in mapping or s not in definers: continue
+            cands = [q for q in definers[s] if q == p or q in reach[p]]
+            if len(cands) == 1:
+                mapping[s] = prefix(cands[0]) + s
+            elif len(cands) > 1:
+                print(f'WARN ambiguous {s} in {os.path.relpath(p, ROOT)}: '
+                      f'{[os.path.relpath(c, ROOT) for c in cands]}', file=sys.stderr)
         mapping = {s: n for s, n in mapping.items() if s in words}
         chunks.append('// ---- ' + os.path.relpath(p, ROOT) + ' ----\n' +
                       rename_outside_strings(text, mapping))
