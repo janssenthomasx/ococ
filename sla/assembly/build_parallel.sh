@@ -1,0 +1,91 @@
+#!/bin/bash
+# Parallel whole-program build (<=99s target) + incremental rebuilds.
+# Usage: build_parallel.sh <repo> <workdir> [K]
+# Env: TEST_SLA, SA, SA_STD_PATH (defaults: 25027 layout under <repo>)
+set -u
+REPO=${1:?repo}; WORK=${2:?workdir}; K=${3:-8}
+TEST_SLA=${TEST_SLA:-$REPO/test_sla.exe}
+SA=${SA:-$REPO/sa_main.exe}
+export SA_STD_PATH=${SA_STD_PATH:-/media/vdb/xiaomao/sci-local}
+export SA_HEAP_BYTES=2147483648 SA_MAX_SOURCE_BYTES=536870912
+ulimit -s unlimited
+mkdir -p "$WORK/units" "$WORK/obj"
+T0=$(date +%s.%N)
+tlog() { python3 -c "print(f'[{float(\"$(date +%s.%N)\")-float(\"$T0\"):.1f}s] $1')"; }
+
+# 1. assemble units (hash-skip: assemble is cheap, always run)
+CRATES=$(ls "$REPO/sla/crates" | tr '\n' ' ')
+t0=$(date +%s.%N)
+python3 "$REPO/sla/assembly/assemble_units.py" "$WORK/units" "$K" $CRATES \
+  --main "$REPO/sla/assembly/full_main.sla" --main-crate cli > "$WORK/assemble_units.log" 2>&1 \
+  || { echo ASSEMBLE FAILED; tail -5 "$WORK/assemble_units.log"; exit 1; }
+tlog "assemble_units done"
+
+# 2. per-unit dump-sa + strip stubs + build-asm --object + as (parallel, incremental)
+build_unit() {
+  local i=$1
+  local sla="$WORK/units/unit$i.sla" sa="$WORK/obj/unit$i.sa" sax="$WORK/obj/unit$i.x.sa"
+  local s="$WORK/obj/unit$i.s" o="$WORK/obj/unit$i.o" h="$WORK/obj/unit$i.hash"
+  local stubs
+  stubs=$(python3 -c "import json;print(' '.join(json.load(open('$WORK/units/units.json'))['units'][$i]['stubs']))")
+  local nh
+  nh=$(sha256sum "$sla" | cut -d' ' -f1)
+  if [ -f "$o" ] && [ -f "$h" ] && [ "$(cat "$h")" = "$nh" ]; then
+    echo "unit$i cached" > "$WORK/obj/unit$i.log"; return 0
+  fi
+  local t0=$(date +%s.%N)
+  "$TEST_SLA" --dump-sa "$sla" > "$sa" 2> "$WORK/obj/unit$i.dump.err" \
+    || { echo "unit$i DUMP FAILED" > "$WORK/obj/unit$i.log"; tail -3 "$WORK/obj/unit$i.dump.err" >> "$WORK/obj/unit$i.log"; return 1; }
+  local t1=$(date +%s.%N)
+  python3 "$REPO/sla/assembly/strip_stubs.py" "$sa" "$sax" $stubs >> "$WORK/obj/unit$i.log" 2>&1
+  SA_NO_INLINE=1 "$SA" build-asm "$sax" --object -o "$s" > "$WORK/obj/unit$i.build.err" 2>&1 \
+    || { echo "unit$i BUILD FAILED" >> "$WORK/obj/unit$i.log"; tail -5 "$WORK/obj/unit$i.build.err" >> "$WORK/obj/unit$i.log"; return 1; }
+  local t2=$(date +%s.%N)
+  as -o "$o" "$s" || { echo "unit$i AS FAILED" >> "$WORK/obj/unit$i.log"; return 1; }
+  # weaken generated helpers (deepcopy etc.) so cross-unit duplicates link
+  local syms
+  syms=$(nm "$o" | awk '$2=="T" && $3 ~ /^sa_f___sla_/ {print $3}')
+  if [ -n "$syms" ]; then
+    local args=""; for sym in $syms; do args="$args --weaken-symbol=$sym"; done
+    objcopy $args "$o" || return 1
+  fi
+  local t3=$(date +%s.%N)
+  echo "$nh" > "$h"
+  python3 -c "print(f'unit$i dump={float(\"$t1\")-float(\"$t0\"):.1f}s build={float(\"$t2\")-float(\"$t1\"):.1f}s as+weaken={float(\"$t3\")-float(\"$t2\"):.1f}s')" >> "$WORK/obj/unit$i.log"
+}
+export -f build_unit 2>/dev/null || true
+export WORK REPO TEST_SLA SA
+seq 0 $((K-1)) | xargs -P "$K" -I{} bash -c 'build_unit {}' 
+FAIL=0
+for i in $(seq 0 $((K-1))); do grep -q "FAILED" "$WORK/obj/unit$i.log" && FAIL=1; cat "$WORK/obj/unit$i.log"; done
+[ $FAIL = 1 ] && { echo UNITS FAILED; exit 1; }
+tlog "units done"
+
+# 3. runtime.o (cached by extern-set hash)
+cat "$WORK"/obj/unit*.x.sa > "$WORK/all.sa"
+python3 - "$WORK/all.sa" "$WORK/runtime.sa" <<'PY'
+import re, sys
+src = open(sys.argv[1]).read()
+externs, seen = [], set()
+for line in src.splitlines():
+    if line.startswith("@extern "):
+        name = line.split("(")[0].split()[-1]
+        if name not in seen: seen.add(name); externs.append(line)
+m = re.search(r"@main\(\)\s*->\s*(\w+)", src)
+sig = m.group(1) if m else "void"
+open(sys.argv[2], "w").write("\n".join([f"@extern main() -> {sig}"] + externs) + "\n")
+PY
+rkey=$(sha256sum "$WORK/runtime.sa" | cut -c1-16)
+if [ ! -f "$WORK/obj/runtime_$rkey.o" ]; then
+  "$SA" build-asm "$WORK/runtime.sa" --runtime -o "$WORK/runtime.s" 2> "$WORK/runtime.err" \
+    && sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 2000000000/' "$WORK/runtime.s" \
+    && as -o "$WORK/obj/runtime_$rkey.o" "$WORK/runtime.s" \
+    || { echo RUNTIME FAILED; tail -5 "$WORK/runtime.err"; exit 1; }
+fi
+tlog "runtime done"
+
+# 4. link
+ld -o "$WORK/opencode-sla" "$WORK"/obj/unit*.o "$WORK/obj/runtime_$rkey.o" 2> "$WORK/ld.err" \
+  || { echo LINK FAILED; head -20 "$WORK/ld.err"; exit 1; }
+tlog "link done"
+ls -la "$WORK/opencode-sla"

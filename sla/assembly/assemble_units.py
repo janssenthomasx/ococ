@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Parallel multi-unit assembly (build-time <=99s path).
+
+Splits the prefixed whole program into K compilation units so that
+dump-sa and build-asm --object run in parallel across cores.
+
+Per unit SLA contains:
+  - deduped @import "sa_std/..." lines from its own files
+  - ALL struct/enum declarations (prefixed) from every file
+  - panic-stub declarations for external fns it references
+    (signature copied verbatim; frontend lowers them identically)
+  - its own files' renamed text with type declarations stripped
+  - deduped extern "C" decls (sa_std @extern conflicts dropped)
+The main unit additionally carries the assembly main file.
+
+Post-dump step (strip_stubs.py logic inline in build script):
+stub fn definitions in the unit .sa are replaced by @extern lines
+with the exact SA signature, then build-asm --object per unit.
+
+Usage: assemble_units.py <outdir> <K> <crate>... --main <main.sla> [--main-crate cli]
+Writes <outdir>/unit<i>.sla and <outdir>/units.json (unit -> crates,
+stub names per unit).
+"""
+import os, re, sys, json, importlib.util
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('assemble', os.path.join(HERE, 'assemble.py'))
+A = importlib.util.module_from_spec(spec); spec.loader.exec_module(A)
+ROOT = A.ROOT
+
+def extract_type_blocks(text):
+    """Return (blocks, rest): struct/enum declaration blocks removed from text."""
+    blocks = []
+    out = []
+    i = 0
+    pat = re.compile(r'^(?:pub\s+)?(?:struct|enum)\s+([A-Za-z_]\w*)', re.M)
+    while True:
+        m = pat.search(text, i)
+        if not m:
+            out.append(text[i:]); break
+        out.append(text[i:m.start()])
+        # find opening brace
+        j = text.index('{', m.start())
+        depth = 0; k = j
+        while k < len(text):
+            if text[k] == '{': depth += 1
+            elif text[k] == '}':
+                depth -= 1
+                if depth == 0: break
+            k += 1
+        blocks.append(text[m.start():k + 1])
+        i = k + 1
+        if i < len(text) and text[i] == ';': i += 1
+    return blocks, ''.join(out)
+
+def fn_signatures(text):
+    """Map prefixed fn name -> list of signature strings 'fn name(params) -> Ret'."""
+    sigs = {}
+    for m in re.finditer(r'^(?:pub\s+)?fn\s+([A-Za-z_]\w*)\s*\(', text, re.M):
+        name = m.group(1)
+        # balance parens from m.end()-1
+        j = m.end() - 1; depth = 0; k = j
+        while k < len(text):
+            if text[k] == '(': depth += 1
+            elif text[k] == ')':
+                depth -= 1
+                if depth == 0: break
+            k += 1
+        params = text[j + 1:k]
+        rest = text[k + 1:k + 200]
+        rm = re.match(r'\s*->\s*([A-Za-z_][\w<>,\s&]*)', rest)
+        ret = rm.group(1).strip() if rm else None
+        sig = f'fn {name}({params})' + (f' -> {ret}' if ret else '')
+        sigs.setdefault(name, []).append(sig)
+    return sigs
+
+def main():
+    outdir = sys.argv[1]; K = int(sys.argv[2])
+    args = sys.argv[3:]
+    main_path = None; main_crate = 'cli'
+    if '--main' in args:
+        i = args.index('--main'); main_path = args[i + 1]; args = args[:i]
+    if '--main-crate' in args:
+        i = args.index('--main-crate'); main_crate = args[i + 1]
+        args = args[:i] + args[i + 2:]
+    crates = args
+    # closure (same as assemble.py)
+    order, seen = [], set()
+    def visit(p):
+        if p in seen: return
+        seen.add(p)
+        text = open(p).read()
+        for imp in A.imports_of(p, text):
+            visit(imp)
+        order.append(p)
+    for c in crates:
+        visit(A.crate_entry(c))
+    texts = {p: open(p).read() for p in order}
+    defs = {p: A.defined_symbols(texts[p]) for p in order}
+    def prefix(p):
+        return os.path.splitext(os.path.basename(p))[0] + '__'
+    def_count = {}; unique_owner = {}; definers = {}
+    for q in order:
+        for s in defs[q]:
+            def_count[s] = def_count.get(s, 0) + 1
+            unique_owner[s] = q
+            definers.setdefault(s, []).append(q)
+    reach = {}
+    def compute_reach(p):
+        if p in reach: return reach[p]
+        reach[p] = set()
+        acc = set()
+        for imp in A.imports_of(p, texts[p]):
+            if imp in defs:
+                acc.add(imp); acc |= compute_reach(imp)
+        reach[p] = acc
+        return acc
+    for p in order: compute_reach(p)
+    # renamed texts
+    renamed = {}
+    for p in order:
+        text = re.sub(r'@import\s+"(?!(?:sa_std)/)[^"]+"\s*;?\n?', '', texts[p])
+        mapping = {}
+        for s in defs[p]:
+            mapping[s] = prefix(p) + s
+        for imp in A.imports_of(p, texts[p]):
+            for s in defs.get(imp, ()):
+                mapping.setdefault(s, prefix(imp) + s)
+        for s, q in unique_owner.items():
+            if q != p and def_count[s] == 1:
+                mapping.setdefault(s, prefix(q) + s)
+        words = set(re.findall(r'[A-Za-z_]\w*', text))
+        for s in words:
+            if s in mapping or s not in definers: continue
+            cands = [q for q in definers[s] if q == p or q in reach[p]]
+            if len(cands) == 1:
+                mapping[s] = prefix(cands[0]) + s
+        mapping = {s: n for s, n in mapping.items() if s in words}
+        renamed[p] = A.rename_outside_strings(text, mapping)
+    # type blocks + stripped texts + signatures
+    all_types = []
+    stripped = {}
+    sigs_by_file = {}
+    for p in order:
+        blocks, rest = extract_type_blocks(renamed[p])
+        all_types.extend(blocks)
+        stripped[p] = rest
+        sigs_by_file[p] = fn_signatures(renamed[p])
+    types_text = '\n'.join(all_types)
+    # file -> crate (first path component under ROOT)
+    def crate_of(p):
+        return os.path.relpath(p, ROOT).split(os.sep)[0]
+    # partition crates into K units by bytes (greedy)
+    crate_bytes = {}
+    for p in order:
+        crate_bytes[crate_of(p)] = crate_bytes.get(crate_of(p), 0) + len(texts[p])
+    units = [[] for _ in range(K)]
+    unit_bytes = [0] * K
+    for c, b in sorted(crate_bytes.items(), key=lambda kv: -kv[1]):
+        i = min(range(K), key=lambda i: unit_bytes[i])
+        units[i].append(c); unit_bytes[i] += b
+    main_unit = next(i for i, u in enumerate(units) if main_crate in u)
+    # sa_std extern names (for extern "C" conflict drop)
+    sa_std_root = os.environ.get('SA_STD_PATH', '')
+    std_extern_names = set()
+    if sa_std_root:
+        imported = set()
+        for p in order:
+            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"', texts[p]):
+                imported.add(m.group(1)[len('sa_std/'):])
+        queue = list(imported); seen_files = set()
+        while queue:
+            rel = queue.pop()
+            if rel in seen_files: continue
+            seen_files.add(rel)
+            path = os.path.join(sa_std_root, 'sa_std', rel)
+            if not os.path.exists(path): continue
+            txt = open(path).read()
+            for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
+                std_extern_names.add(m.group(1))
+            for m in re.finditer(r'@import\s+"([^"]+)"', txt):
+                queue.append(os.path.normpath(os.path.join(os.path.dirname(rel), m.group(1))))
+    os.makedirs(outdir, exist_ok=True)
+    meta = {'units': []}
+    for ui, ucrates in enumerate(units):
+        files = [p for p in order if crate_of(p) in ucrates]
+        own_fns = set()
+        for p in files:
+            own_fns |= set(sigs_by_file[p].keys())
+        # referenced external fn names
+        ref_words = set()
+        for p in files:
+            ref_words |= set(re.findall(r'[A-Za-z_]\w*', stripped[p]))
+        stubs = []
+        stub_names = []
+        for p in order:
+            if p in files: continue
+            for name, siglist in sigs_by_file[p].items():
+                if name in ref_words and name not in own_fns:
+                    for sig in siglist:
+                        stubs.append(sig + ' { panic(777); }')
+                    stub_names.append(name)
+        # sa_std imports: union over the whole closure (transitive
+        # imports through stripped crate files must not be lost)
+        imports = []
+        seen_imp = set()
+        for p in order:
+            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"\s*;?', texts[p]):
+                if m.group(1) not in seen_imp:
+                    seen_imp.add(m.group(1)); imports.append(f'@import "{m.group(1)}"')
+        body = '\n'.join(stripped[p] for p in files)
+        # dedupe extern decls + drop sa_std conflicts
+        seen_extern = set(); lines = []
+        for line in body.split('\n'):
+            s = line.strip()
+            if s.startswith('extern "C" fn ') or s.startswith('@extern '):
+                if s in seen_extern: continue
+                seen_extern.add(s)
+                m = re.match(r'extern "C" fn ([A-Za-z_]\w*)', s)
+                if m and m.group(1) in std_extern_names: continue
+            lines.append(line)
+        body = '\n'.join(lines)
+        chunks = ['\n'.join(imports), types_text, '\n'.join(stubs), body]
+        if ui == main_unit and main_path:
+            chunks.append(open(main_path).read())
+        open(os.path.join(outdir, f'unit{ui}.sla'), 'w').write('\n'.join(chunks))
+        meta['units'].append({'unit': ui, 'crates': sorted(ucrates),
+                              'bytes': unit_bytes[ui], 'stubs': sorted(set(stub_names))})
+        print(f'unit{ui}: {len(ucrates)} crates, {unit_bytes[ui]} bytes, {len(stubs)} stubs')
+    json.dump(meta, open(os.path.join(outdir, 'units.json'), 'w'), indent=1)
+
+if __name__ == '__main__':
+    main()
