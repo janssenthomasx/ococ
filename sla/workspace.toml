@@ -259,4 +259,6 @@ members = [
   "v1_migration",
   "tool_namespace_wire",
   "machine_link",
+  "config_load",
+  "mini",
 ]
