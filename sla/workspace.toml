@@ -261,4 +261,5 @@ members = [
   "machine_link",
   "config_load",
   "mini",
+  "catalog_snapshot",
 ]
