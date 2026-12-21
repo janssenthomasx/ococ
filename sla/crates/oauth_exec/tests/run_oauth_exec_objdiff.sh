@@ -1,151 +1,80 @@
 #!/usr/bin/env bash
+# Native differential for the oauth_exec crate: SLA harness vs
+# OCaml oracle, one process per scenario (bounds the SA heap and
+# isolates module-level state such as the GitLab refresh cache).
+# Route: dump-sa -> build-asm --object --emit-obj + runtime object
+# (whole-program `as` OOMs on this crate's ~110MB assembly in the
+# 6GB cell; see GAPS.md G394 note). Oracle runs under the home
+# ocamlrun with a fake curl pinned via OPENCODE_TRANSPORT=curl.
 set -u
-REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
-CRATE="$REPO_ROOT/sla/crates/oauth_exec"
-EVIDENCE="${EVIDENCE:-$HOME/workspace/ococ-evidence/oauth_exec}"
-OCAMLC="${OCAMLC:-ocamlc}"
-OCAMLRUN="${OCAMLRUN:-ocamlrun}"
-TEST_SLA="${TEST_SLA:-$HOME/workspace/sla-frontend-tc/_build/default/test/test_sla.exe}"
-SA="${SA:-$HOME/workspace/bear-asm-tc/_build/default/bin/main.exe}"
-export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/sci-latest}"
-mkdir -p "$EVIDENCE"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-t0=$(date +%s)
-step() { echo "[$(date +%T)] $1 (elapsed $(( $(date +%s) - t0 ))s)"; }
-step "build oracle"
-cp "$REPO_ROOT/lib/json.ml" "$WORK/json.ml"
-cp "$CRATE/tests/message_stub.ml" "$WORK/message.ml"
-cp "$CRATE/tests/model_ref_stub.ml" "$WORK/model_ref.ml"
-cp "$CRATE/tests/ai_freeform_stub.ml" "$WORK/ai_freeform.ml"
-cp "$CRATE/tests/provider_error_stub.ml" "$WORK/provider_error.ml"
-cp "$CRATE/tests/turn_stub.ml" "$WORK/turn.ml"
-cp "$CRATE/tests/agent_stub.ml" "$WORK/agent.ml"
-cp "$CRATE/tests/credential_stub.ml" "$WORK/credential.ml"
-cp "$CRATE/tests/session_runner_stub.ml" "$WORK/session_runner.ml"
-cp "$CRATE/tests/provider_openai_stub.ml" "$WORK/provider_openai.ml"
-cp "$CRATE/tests/provider_anthropic_stub.ml" "$WORK/provider_anthropic.ml"
-cp "$CRATE/tests/provider_mistral_stub.ml" "$WORK/provider_mistral.ml"
-cp "$CRATE/tests/provider_cohere_stub.ml" "$WORK/provider_cohere.ml"
-cp "$CRATE/tests/provider_alibaba_stub.ml" "$WORK/provider_alibaba.ml"
-cp "$CRATE/tests/provider_meta_stub.ml" "$WORK/provider_meta.ml"
-cp "$CRATE/tests/models_catalog_stub.ml" "$WORK/models_catalog.ml"
-cp "$CRATE/tests/provider_env_stub.ml" "$WORK/provider_env.ml"
-cp "$CRATE/tests/provider_plugins_stub.ml" "$WORK/provider_plugins.ml"
-cp "$CRATE/tests/provider_transport_stub.ml" "$WORK/provider_transport.ml"
-cp "$CRATE/tests/provider3_wire_stub.ml" "$WORK/provider3_wire.ml"
-cp "$CRATE/tests/tool_loop_stub.ml" "$WORK/tool_loop.ml"
-cp "$CRATE/tests/tool_namespace_stub.ml" "$WORK/tool_namespace.ml"
-cp "$CRATE/tests/instructions_stub.ml" "$WORK/instructions.ml"
-cp "$CRATE/tests/codemode_stub.ml" "$WORK/codemode.ml"
-cp "$CRATE/tests/tool_wire_stub.ml" "$WORK/tool_wire.ml"
-cp "$CRATE/tests/tool_bash_stub.ml" "$WORK/tool_bash.ml"
-cp "$CRATE/tests/shell_select_stub.ml" "$WORK/shell_select.ml"
-cp "$CRATE/tests/tool_task_stub.ml" "$WORK/tool_task.ml"
-cp "$CRATE/tests/tool_web_stub.ml" "$WORK/tool_web.ml"
-cp "$CRATE/tests/tool_hooks_stub.ml" "$WORK/tool_hooks.ml"
-cp "$CRATE/tests/tool_media_stub.ml" "$WORK/tool_media.ml"
-cp "$CRATE/tests/tool_cd_classify_stub.ml" "$WORK/tool_cd_classify.ml"
-cp "$CRATE/tests/compaction_stub.ml" "$WORK/compaction.ml"
-cp "$CRATE/tests/system_prompt_stub.ml" "$WORK/system_prompt.ml"
-cp "$CRATE/tests/media_lowering_stub.ml" "$WORK/media_lowering.ml"
-cp "$CRATE/tests/media_limit_wire_stub.ml" "$WORK/media_limit_wire.ml"
-cp "$CRATE/tests/identity_stub.ml" "$WORK/identity.ml"
-cp "$CRATE/tests/identity_wire_stub.ml" "$WORK/identity_wire.ml"
-cp "$CRATE/tests/oauth_refresh_stub.ml" "$WORK/oauth_refresh.ml"
-cp "$CRATE/tests/schema_contracts_stub.ml" "$WORK/schema_contracts.ml"
-cp "$CRATE/tests/subscription_models_stub.ml" "$WORK/subscription_models.ml"
-cp "$CRATE/tests/server_seed_stub.ml" "$WORK/server_seed.ml"
-cp "$CRATE/tests/global_paths_stub.ml" "$WORK/global_paths.ml"
-cp "$CRATE/tests/ai_async_tools_stub.ml" "$WORK/ai_async_tools.ml"
-cp "$CRATE/tests/effort_updates_stub.ml" "$WORK/effort_updates.ml"
-cp "$CRATE/tests/provider_responses_stub.ml" "$WORK/provider_responses.ml"
-cp "$CRATE/tests/provider_gemini_stub.ml" "$WORK/provider_gemini.ml"
-cp "$CRATE/tests/provider_bedrock_stub.ml" "$WORK/provider_bedrock.ml"
-cp "$CRATE/tests/provider_google_inter_stub.ml" "$WORK/provider_google_inter.ml"
-cp "$CRATE/tests/provider_zai_venice_stub.ml" "$WORK/provider_zai_venice.ml"
-cp "$CRATE/tests/stream_stub.ml" "$WORK/stream.ml"
-cp "$CRATE/tests/credential_chain_stub.ml" "$WORK/credential_chain.ml"
-cp "$CRATE/tests/responses_ws_stub.ml" "$WORK/responses_ws.ml"
-cp "$CRATE/tests/provider_compact_stub.ml" "$WORK/provider_compact.ml"
-cp "$CRATE/tests/verbosity_stub.ml" "$WORK/verbosity.ml"
-cp "$CRATE/tests/mime_stub.ml" "$WORK/mime.ml"
-cp "$CRATE/tests/which_util_stub.ml" "$WORK/which_util.ml"
-cp "$CRATE/tests/config_stub.ml" "$WORK/config.ml"
-cp "$CRATE/tests/config_discovery_stub.ml" "$WORK/config_discovery.ml"
-cp "$CRATE/tests/project_id_stub.ml" "$WORK/project_id.ml"
-cp "$REPO_ROOT/lib/ai_core.ml" "$WORK/"
-for stub in connect mcp_remote auth_login oauth_page tui tui_theme push_sender snapshot session_view session_environment shell_result managed_policy goal_wire codemode_agents_wire session session_store session_deep server_gap session_cmd form model location live_overlay prompt_input inbox skill project provider worktree_wire protocol session_execution message_json prompt background_jobs pty http_server tui_util file_mutation codemode_ocaml codemode_fetch sqlite_store http_engine handoff_signal shell_registry tool_edit codemode_path catalog_fetch tool_read permission; do cp "$CRATE/tests/${stub}_stub.ml" "$WORK/${stub}.ml"; done
-cp "$REPO_ROOT/lib/config_load.ml" "$WORK/"
-cp "$REPO_ROOT/lib/codemode_exec.ml" "$WORK/"
-cp "$REPO_ROOT/lib/server_handlers.ml" "$WORK/"
-cp "$REPO_ROOT/lib/tui_sidebar.ml" "$WORK/"
-cp "$REPO_ROOT/lib/codemode_schema.ml" "$WORK/"
-cp "$CRATE/tests/oauth_page_stub.ml" "$WORK/oauth_page.ml"
-cp "$REPO_ROOT/lib/oauth_exec.ml" "$WORK/"
-cp "$CRATE/tests/oauth_exec_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
-  "$WORK/json.ml" \
-  "$WORK/oauth_page.ml" \
-  "$WORK/auth_login.ml" \
-  "$WORK/mcp_remote.ml" \
-  "$WORK/connect.ml" \
-  "$WORK/message.ml" \
-  "$WORK/model_ref.ml" \
-  "$WORK/ai_freeform.ml" \
-  "$WORK/provider_error.ml" \
-  "$WORK/turn.ml" \
-  "$WORK/agent.ml" \
-  "$WORK/credential.ml" \
-  "$WORK/session_runner.ml" \
-  "$WORK/mime.ml" "$WORK/which_util.ml" "$WORK/global_paths.ml" \
-  "$WORK/ai_core.ml" \
-  "$WORK/provider_openai.ml" "$WORK/provider_responses.ml" "$WORK/provider_gemini.ml" \
-  "$WORK/provider_anthropic.ml" \
-  "$WORK/provider_mistral.ml" \
-  "$WORK/provider_cohere.ml" \
-  "$WORK/provider_alibaba.ml" \
-  "$WORK/provider_meta.ml" \
-  "$WORK/models_catalog.ml" \
-  "$WORK/provider_env.ml" \
-  "$WORK/provider_plugins.ml" \
-  "$WORK/provider_transport.ml" \
-  "$WORK/provider3_wire.ml" \
-  "$WORK/tool_loop.ml" \
-  "$WORK/tool_namespace.ml" \
-  "$WORK/instructions.ml" \
-  "$WORK/codemode.ml" \
-  "$WORK/tool_wire.ml" \
-  "$WORK/tool_bash.ml" \
-  "$WORK/shell_select.ml" \
-  "$WORK/tool_task.ml" \
-  "$WORK/tool_web.ml" \
-  "$WORK/tool_hooks.ml" \
-  "$WORK/tool_media.ml" \
-  "$WORK/tool_cd_classify.ml" \
-  "$WORK/compaction.ml" \
-  "$WORK/system_prompt.ml" \
-  "$WORK/media_lowering.ml" \
-  "$WORK/media_limit_wire.ml" \
-  "$WORK/identity.ml" \
-  "$WORK/identity_wire.ml" \
-  "$WORK/oauth_refresh.ml" \
-  "$WORK/schema_contracts.ml" \
-  "$WORK/subscription_models.ml" \
-  "$WORK/server_seed.ml" \
-  "$WORK/ai_async_tools.ml" \
-  "$WORK/effort_updates.ml" \
-  "$WORK/provider_bedrock.ml" "$WORK/provider_google_inter.ml" "$WORK/provider_zai_venice.ml" "$WORK/stream.ml" "$WORK/credential_chain.ml" "$WORK/responses_ws.ml" "$WORK/provider_compact.ml" "$WORK/verbosity.ml" "$WORK/config.ml" "$WORK/config_discovery.ml" "$WORK/project_id.ml" "$WORK/form.ml" "$WORK/model.ml" "$WORK/location.ml" "$WORK/live_overlay.ml" "$WORK/prompt_input.ml" "$WORK/inbox.ml" "$WORK/skill.ml" "$WORK/project.ml" "$WORK/provider.ml" "$WORK/worktree_wire.ml" "$WORK/protocol.ml" "$WORK/session_execution.ml" "$WORK/message_json.ml" "$WORK/prompt.ml" "$WORK/background_jobs.ml" "$WORK/pty.ml" "$WORK/http_server.ml" "$WORK/tui_util.ml" "$WORK/file_mutation.ml" "$WORK/codemode_ocaml.ml" "$WORK/codemode_fetch.ml" "$WORK/sqlite_store.ml" "$WORK/http_engine.ml" "$WORK/handoff_signal.ml" "$WORK/shell_registry.ml" "$WORK/tui.ml" "$WORK/tui_theme.ml" "$WORK/push_sender.ml" "$WORK/snapshot.ml" "$WORK/session_view.ml" "$WORK/session_environment.ml" "$WORK/shell_result.ml" "$WORK/managed_policy.ml" "$WORK/goal_wire.ml" "$WORK/codemode_agents_wire.ml" "$WORK/session.ml" "$WORK/session_store.ml" "$WORK/session_deep.ml" "$WORK/server_gap.ml" "$WORK/session_cmd.ml" "$WORK/tool_edit.ml" "$WORK/codemode_path.ml" "$WORK/catalog_fetch.ml" "$WORK/tool_read.ml" "$WORK/permission.ml" "$WORK/codemode_schema.ml" "$WORK/config_load.ml" "$WORK/codemode_exec.ml" "$WORK/server_handlers.ml" "$WORK/tui_sidebar.ml" "$WORK/oauth_exec.ml" \
-  "$WORK/oauth_exec_oracle.ml" \
-  > "$EVIDENCE/oauth_exec_oracle_build.log" 2>&1 \
-  || { echo "ORACLE BUILD FAILED"; tail -30 "$EVIDENCE/oauth_exec_oracle_build.log"; exit 1; }
-timeout 120 "$OCAMLRUN" "$WORK/oracle" > "$EVIDENCE/oauth_exec_ocaml.txt" 2> "$EVIDENCE/oauth_exec_oracle_err.log" \
-  || { echo "ORACLE RUN FAILED"; tail -5 "$EVIDENCE/oauth_exec_oracle_err.log"; exit 1; }
-step "oracle lines: $(wc -l < "$EVIDENCE/oauth_exec_ocaml.txt")"
+REPO="$(cd "$(dirname "$0")/../../../.." && pwd)"
+CRATE="$REPO/sla/crates/oauth_exec"
+EV="${OE_EV:-$CRATE/tests/.evidence}"
+WORK="$EV/work"
+HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
+OCAMLC="$HOME_TC/bin/ocamlc.opt"; OCAMLRUN="$HOME_TC/bin/ocamlrun"
+TEST_SLA="$HOME/workspace/goals/goal/hidden_files/sla-frontend-03c8688/_build/default/test/test_sla.exe"
+SA="$HOME/workspace/goals/goal/hidden_files/bear-bin-bce7ff5/_build/default/bin/main.exe"
+export SA_STD_PATH="$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local"
+export TMPDIR="$WORK"
+mkdir -p "$WORK/fix" "$WORK/fakebin"
+t0=$(date +%s); step() { echo "[$(date +%T)] oauth_exec $1 (elapsed $(( $(date +%s) - t0 ))s)"; }
+cd "$REPO"
+
+# fake curl: logs argv (one per line, \x1e between invocations),
+# drains stdin, prints the canned raw response, exits canned code.
+cat > "$WORK/fakebin/curl" <<'CURL'
+#!/bin/sh
+printf '%s\n' "$@" >> "$OE_CURL_LOG.argv"
+printf '\036' >> "$OE_CURL_LOG.argv"
+cat > "$OE_CURL_LOG.stdin"
+cat "$OE_CURL_LOG.raw"
+exit "$(cat "$OE_CURL_LOG.exit")"
+CURL
+chmod +x "$WORK/fakebin/curl"
+
+# --- oracle build ---
+step "oracle build"
+# Dependency closure of oauth_exec.ml (ocamldep -modules at base
+# 077f5e3); ocamldep -sort gives the compile order.
+CLOSURE="ai_core.ml ai_freeform.ml ai_tool_stream.ml aisdk_native.ml auth_login.ml auth_models.ml config.ml connect.ml credential.ml debug_log.ml effort_updates.ml fuzzy.ml fuzzy_accents.ml global_paths.ml http_engine.ml http_server.ml json.ml jsonc_edit.ml mcp.ml mcp_remote.ml message.ml mime.ml model_ref.ml models_catalog.ml oauth_exec.ml oauth_page.ml oauth_refresh.ml openapi.ml openapi_snapshot.ml protocol.ml provider_anthropic.ml provider_bedrock.ml provider_env.ml provider_error.ml provider_mistral.ml provider_openai.ml provider_packages.ml provider_plugins.ml server9.ml server_auth.ml service.ml session.ml sqrequest.ml stream.ml tui.ml tui_dialog.ml tui_keybind.ml tui_theme.ml tui_util.ml turn.ml variant.ml web_bundle.ml web_shell_snapshot.ml which_util.ml"
+for f in $CLOSURE; do
+  cp "lib/$f" "$WORK/$f" || { echo "MISSING lib/$f"; exit 1; }
+done
+cp "$CRATE/tests/oauth_exec_oracle.ml" "$WORK/oauth_exec_oracle.ml"
+# Notty is not in the home toolchain; the closure only needs
+# Notty_unix.winsize (tui.ml terminal_size fallback path).
+cat > "$WORK/notty_unix.ml" <<'STUB'
+let winsize _fd = None
+STUB
+cd "$WORK"
+SORTED=$("$HOME_TC/bin/ocamldep" -sort $CLOSURE notty_unix.ml oauth_exec_oracle.ml 2> "$EV/oracle_dep.log") \
+  || { echo "OCAMLDEP FAILED"; tail -5 "$EV/oracle_dep.log"; exit 1; }
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" \
+  unix.cma threads.cma $SORTED > "$EV/oracle_build.log" 2>&1 \
+  || { echo "ORACLE BUILD FAILED"; tail -20 "$EV/oracle_build.log"; exit 1; }
+cd "$REPO"
+
+step "oracle run"
+: > "$EV/oracle.txt"
+for i in $(seq 1 60); do
+  rm -rf "$WORK/fix"; mkdir -p "$WORK/fix"
+  FIXDIR="$WORK/fix" TMPDIR="$WORK/fix" OE_RSA_PEM="$CRATE/tests/test_rsa.pem" \
+  OE_CURL_LOG="$WORK/fix/curl" OPENCODE_TRANSPORT=curl \
+  PATH="$WORK/fakebin:$PATH" CAML_LD_LIBRARY_PATH="$HOME_TC/lib/ocaml/stublibs" \
+  timeout 60 "$OCAMLRUN" "$WORK/oracle" "$i" > "$WORK/oracle_$i.txt" 2> "$WORK/oracle_$i.err" \
+    || { echo "ORACLE SCENARIO $i FAILED"; tail -5 "$WORK/oracle_$i.err"; exit 1; }
+  grep -v "^DONE$" "$WORK/oracle_$i.txt" >> "$EV/oracle.txt"
+done
+echo DONE >> "$EV/oracle.txt"
+step "oracle lines: $(wc -l < "$EV/oracle.txt")"
+
+# --- SLA native build ---
 step "dump-sa"
-timeout 120 "$TEST_SLA" --dump-sa "$CRATE/tests/oauth_exec_harness.sla" > "$WORK/unit.sa" 2> "$EVIDENCE/oauth_exec_dump.err" \
-  || { echo "DUMP FAILED"; tail -5 "$EVIDENCE/oauth_exec_dump.err"; exit 1; }
-python3 - "$WORK/unit.sa" "$WORK/runtime.sa" <<'PYEOF'
+timeout 120 "$TEST_SLA" --dump-sa "$CRATE/tests/oauth_exec_harness.sla" \
+  > "$WORK/unit.sa" 2> "$EV/dump.err" \
+  || { echo "DUMP FAILED"; tail -5 "$EV/dump.err"; exit 1; }
+python3 - "$WORK/unit.sa" "$WORK/runtime.sa" <<'PY'
 import re, sys
 src = open(sys.argv[1]).read()
 externs, seen = [], set()
@@ -155,31 +84,38 @@ for line in src.splitlines():
         if name not in seen: seen.add(name); externs.append(line)
 m = re.search(r"@main\(\)\s*->\s*(\w+)", src)
 sig = m.group(1) if m else "void"
-out = ["// generated: runtime externs + main real signature", f"@extern main() -> {sig}"] + externs
+out = ["// generated: runtime externs + main real signature",
+       f"@extern main() -> {sig}"] + externs
 open(sys.argv[2], "w").write("\n".join(out) + "\n")
-PYEOF
+PY
 rkey=$(sha256sum "$WORK/runtime.sa" | cut -c1-16)
-if [ ! -f "$EVIDENCE/runtime_${rkey}.o" ]; then
-  step "build runtime $rkey"
-  timeout 120 "$SA" build-asm "$WORK/runtime.sa" --runtime -o "$WORK/runtime.s" 2> "$EVIDENCE/runtime_${rkey}.err" \
+if [ ! -f "$WORK/runtime_${rkey}.o" ]; then
+  timeout 120 "$SA" build-asm "$WORK/runtime.sa" --runtime -o "$WORK/runtime.s" 2> "$EV/runtime.err" \
     && sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 2000000000/' "$WORK/runtime.s" \
-    && as -o "$EVIDENCE/runtime_${rkey}.o" "$WORK/runtime.s" \
-    || { echo "RUNTIME BUILD FAILED"; tail -5 "$EVIDENCE/runtime_${rkey}.err"; exit 1; }
+    && timeout 120 as -o "$WORK/runtime_${rkey}.o" "$WORK/runtime.s" \
+    || { echo "RUNTIME FAILED"; tail -5 "$EV/runtime.err"; exit 1; }
 fi
-step "build-asm --object"
-timeout 120 "$SA" build-asm "$WORK/unit.sa" --object -o "$WORK/unit.s" 2> "$EVIDENCE/oauth_exec_build.err" \
-  || { echo "BUILD FAILED"; tail -8 "$EVIDENCE/oauth_exec_build.err"; exit 1; }
-as -o "$WORK/unit.o" "$WORK/unit.s" && ld -o "$WORK/unit.bin" "$WORK/unit.o" "$EVIDENCE/runtime_${rkey}.o" \
+step "build-asm --object --emit-obj"
+timeout 120 "$SA" build-asm "$WORK/unit.sa" --object --emit-obj -o "$WORK/unit.o" 2> "$EV/build.err" \
+  || { echo "BUILD FAILED"; grep -m3 FnSizeLimitExceeded "$EV/build.err"; tail -3 "$EV/build.err"; exit 1; }
+timeout 60 ld -o "$WORK/unit.bin" "$WORK/unit.o" "$WORK/runtime_${rkey}.o" \
   || { echo "LINK FAILED"; exit 1; }
+
 step "native run"
-(ulimit -s unlimited; timeout 120 "$WORK/unit.bin" > "$EVIDENCE/oauth_exec_sla.txt" 2> "$EVIDENCE/oauth_exec_run.err") \
-  || { echo "RUN FAILED"; tail -5 "$EVIDENCE/oauth_exec_run.err"; exit 1; }
-step "sla lines: $(wc -l < "$EVIDENCE/oauth_exec_sla.txt")"
-if diff -u "$EVIDENCE/oauth_exec_ocaml.txt" "$EVIDENCE/oauth_exec_sla.txt" > "$EVIDENCE/oauth_exec_diff.txt"; then
-  echo "PASS oauth_exec object-mode differential: $(wc -l < "$EVIDENCE/oauth_exec_ocaml.txt") lines, 0 diff" | tee "$EVIDENCE/oauth_exec_verdict.txt"
+: > "$EV/sla.txt"
+for i in $(seq 1 60); do
+  (ulimit -s unlimited; OE_SCENARIO=$i timeout 60 "$WORK/unit.bin" > "$WORK/sla_$i.txt" 2> "$WORK/sla_$i.err") \
+    || { echo "SLA SCENARIO $i FAILED"; tail -5 "$WORK/sla_$i.err"; exit 1; }
+  grep -v "^DONE$" "$WORK/sla_$i.txt" >> "$EV/sla.txt"
+done
+echo DONE >> "$EV/sla.txt"
+step "sla lines: $(wc -l < "$EV/sla.txt")"
+
+if diff -u "$EV/oracle.txt" "$EV/sla.txt" > "$EV/diff.txt"; then
+  echo "PASS oauth_exec native differential: $(wc -l < "$EV/oracle.txt") lines, 0 diff" | tee "$EV/verdict.txt"
 else
-  echo "FAIL oauth_exec object-mode differential" | tee "$EVIDENCE/oauth_exec_verdict.txt"
-  head -60 "$EVIDENCE/oauth_exec_diff.txt"
+  echo "FAIL oauth_exec differential" | tee "$EV/verdict.txt"
+  head -60 "$EV/diff.txt"
   exit 1
 fi
 step "done"

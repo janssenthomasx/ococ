@@ -5803,3 +5803,147 @@ objdiff has NOT run locally (no bear SA build here;
 script native leg written with the 7000 raise, 8-chunk
 object build) and is pending xiaomao's bear SA rerun.
 WIP, not PASS.
+## G394. oauth_exec transport scripting and differential route (AH2 oauth_exec)
+
+Oauth_exec.env's transport is a scripted step queue on the
+SLA side (status/headers/body template, transport Error,
+RS256/plain JWT minting from step claims, JWKS synthesis)
+against a mock transport on the oracle side with the same
+step order and template expansion ({state} {nonce}
+{verifier} {challenge} {host_id} {jwt} {jwt_plain} {jwks}
+{client_id}). Request order, headers and bodies are pinned
+by the differential; real HTTP is not modeled. The native
+differential runs object+runtime mode per scenario process:
+whole-program `as` on this crate's ~110MB assembly OOMs in
+the 6GB cell, and a single-process run exhausts the 2GB SA
+heap arena across scenarios (str_cat/bignum churn); per-
+scenario processes bound both. The oracle compiles the
+54-module dependency closure with ocamlc and a one-function
+Notty_unix stub (winsize -> None), since Notty is absent
+from the home toolchain; only tui.ml's terminal_size
+fallback consumes it.
+
+## G395. oauth_exec virtual clock (AH2 oauth_exec)
+
+now_ms/sleep_ms are a virtual clock: sleep advances the
+clock and is logged; scenarios may also advance the clock
+directly and a transport step may advance it mid-request
+(refresh timeout). The oracle mirrors this with a ref clock
+and recorded sleeps. Real elapsed time (loopback read
+deadlines, child process scheduling) is not modeled; the
+oracle's command scenarios use real sleeps only to make
+child output deterministic.
+
+## G396. oauth_exec loopback scripting (AH2 oauth_exec)
+
+The loopback listener is a scripted raw-HTTP byte queue:
+listen outcomes (bound port / in-use) are scripted, injected
+callback bytes are parsed with the same request-line/header/
+content-length rules as poll_loopback, and respond builds
+the same HTTP/1.1 response bytes into a response log. The
+oracle drives real sockets with the same raw bytes and
+parses the real responses (status, Content-Type, body).
+Port-in-use is forced by pre-binding on the oracle side.
+One connection is accepted per poll on both sides; partial
+reads, pipelining and connection resets are not modeled.
+
+## G397. oauth_exec entropy and SHA-256 (AH2 oauth_exec)
+
+Randomness (PKCE verifier, state, nonce, host-id UUID,
+identifier suffix, DPoP key seed, ECDSA nonce) comes from a
+scripted cyclic entropy byte queue; SHA-256 is a local
+implementation. Generated values are masked in the
+differential and PKCE challenge/verifier consistency is
+recomputed, so entropy quality and the exact byte stream
+are not pinned; identifier time prefixes are computed from
+the virtual clock with the same counter rule.
+
+## G398. oauth_exec openssl substitution (AH2 oauth_exec)
+
+The openssl subprocesses (ecparam key generation, dgst
+sign/verify for DPoP ES256 and RS256) are replaced by
+in-SLA P-256 ECDSA (Montgomery bignum, Jacobian scalar
+multiplication) and RSA PKCS#1 v1.5 verification. DPoP key
+generation reduces scripted entropy into [1, n-1] instead
+of parsing openssl PEM output; signatures are verified
+cross-implementation in the differential (SLA verifies
+oracle proofs and vice versa via show_proof). The openssl
+failure surfaces collapse to the same error strings
+("Couldn't create a device key", "Couldn't sign the
+device proof"); distinct openssl stderr text is not
+modeled. dpop_generate's PEM-parse failure path is not
+differentially covered.
+
+## G399. oauth_exec command subprocess scripting (AH2 oauth_exec)
+
+Command methods run against a scripted step queue (stdout
+chunk, stderr chunk, exit kind/code per poll) instead of
+fork/exec and pipe draining. Spawn failure surfaces as
+exit 127 through the same outcome path. The oracle runs
+real /bin/sh commands; the pending message is the raw
+stderr buffer on both sides. Signal deaths map to
+128+signal; pipe-buffer backpressure and partial-line
+timing are not modeled.
+
+## G400. oauth_exec GitLab refresh cache placement (AH2 oauth_exec)
+
+GitLab's 60-second single-flight refresh cache is a
+module-level Hashtbl in OCaml; the SLA mirror keeps it in
+the injected env. Observable behavior (cache hit within
+60s, expiry, per-instance+token key) is pinned; cross-env
+sharing within one process is not modeled (the
+differential isolates scenarios per process on both sides).
+
+## G401. oauth_exec credential store and refresh mirror (AH2 oauth_exec)
+
+Credential store get/create/update/remove and
+Oauth_refresh.resolve are mirrored locally (rows with seq
+and active replacement, pending registry, lock-file log,
+30s timeout, changed-meanwhile discard, lock filename
+sanitization). The oracle uses the real Credential store
+and file locks under a scratch directory; the SLA lock is
+a log entry plus a lock_dir_exists flag. Cross-process
+lock contention and on-disk store persistence are not
+modeled. A transport step may mutate the stored tokens
+mid-refresh to drive the discard path on both sides.
+
+## G402. oauth_exec curl transport scripting (AH2 oauth_exec)
+
+curl_transport's Http_engine.request is a scripted
+collected result (raw stdout bytes + exit status); curl
+argv construction and the raw response parsing (including
+the CONNECT/1xx block skipping) are ported exactly. The
+oracle pins the real engine to curl
+(OPENCODE_TRANSPORT=curl) with a fake curl on PATH that
+logs argv and replays canned raw output. sqrequest
+selection and real network behavior are not modeled.
+
+## G403. oauth_exec exceptions as raised fields (AH2 oauth_exec)
+
+OCaml exceptions on host surfaces (Unix_error from lock
+open, inet_addr_of_string failure, bind errors) surface as
+a raised flag plus the Unix.error_message text on SLA
+result records instead of an actual raise. The oracle
+catches the real exceptions and prints the same shape.
+Exception backtraces and non-Unix exceptions are not
+modeled.
+## G400. Turn.event detail/metadata not carried by PrEvent (AH2 provider_google_inter)
+
+provider_google_inter emits Turn events through
+provider_responses' PrEvent mirror, which carries neither
+Finish.detail nor Tool_result.metadata. Both producers in this
+composition always set them to None (Provider_responses Finish
+constructions set detail = None and Tool_result metadata =
+None; Provider_google_inter's own Finish sets detail = None
+and its hosted Tool_result sets metadata = None), so the
+omission is unobservable here; the differential renders both
+fields from the real Turn events and would flag any future
+non-None producer.
+
+## G401. Stream.Json.parse_opt / parse_all via provider_openai mirror (AH2 provider_google_inter)
+
+Stream.Json.parse_opt and Stream.parse_all (default terminal
+predicate, include_done = false) are provider_openai's
+po_st_json_parse_opt / po_st_parse_all_default_into mirrors
+(cf. G357: the stream crate cannot be co-imported with
+ai_freeform). Framing size caps (64MiB) are pinned by the

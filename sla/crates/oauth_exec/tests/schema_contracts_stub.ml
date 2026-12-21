@@ -1,3 +1,0 @@
-type go_refusal = { reason : string option; source : string option; workspace : string option; resumes_at : string option; limit_name : string option; product : string option; action : string option; secondary : string option }
-let field body name = match body with None->None|Some text->(match Json.parse text with Ok (Json.Object f)->(match List.assoc_opt name f with Some (Json.String s)->Some s|_->None)|_->None)
-let go_refusal_decode body = match field body "reason" with None -> None | Some _ -> Some { reason=field body "reason"; source=field body "source"; workspace=field body "workspace"; resumes_at=field body "resumesAt"; limit_name=field body "limitName"; product=field body "product"; action=field body "action"; secondary=field body "secondary" }
