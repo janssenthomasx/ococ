@@ -1,0 +1,11 @@
+none rc=0 7.82 s 492264 KB text=161779199 file=168848960 icf_lines=0
+safe rc=0 1.94 s 492416 KB text=161779199 file=168848960 icf_lines=0
+all rc=0 2.26 s 492024 KB text=161491533 file=168561288 icf_lines=325
+== lld none
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+== lld all
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)

@@ -1,0 +1,2 @@
+full/base: fns(unique) 44662 total_insts 32867991 p50 236 p90 2401 p99 3968 max 6336 >1000:11652 >2000:5847 >4500:17 __sla_helpers:106
+full/p2: fns(unique) 46486 total_insts 7059038 p50 72 p90 321 p99 1445 max 5571 >1000:898 >2000:256 >4500:1 __sla_helpers:1930

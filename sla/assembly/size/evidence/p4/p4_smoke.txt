@@ -1,0 +1,8 @@
+== tiny
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+== inl
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)

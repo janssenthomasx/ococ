@@ -1,0 +1,10 @@
+full/fin/opencode-sla --version median_us=45423 min_us=44998 max_us=59231 maxrss_kb=16296
+full/fin/opencode-sla --help median_us=45820 min_us=45175 max_us=46069 maxrss_kb=16428
+full/tiny/opencode-sla --version median_us=44981 min_us=44495 max_us=45110 maxrss_kb=16844
+full/tiny/opencode-sla --help median_us=45712 min_us=45402 max_us=46238 maxrss_kb=16972
+full/inl/opencode-sla --version median_us=59635 min_us=59243 max_us=64692 maxrss_kb=17592
+full/inl/opencode-sla --help median_us=61167 min_us=61050 max_us=61331 maxrss_kb=17716
+full/base/opencode-sla --version median_us=48505 min_us=47814 max_us=54074 maxrss_kb=17024
+full/base/opencode-sla --help median_us=49183 min_us=48236 max_us=49787 maxrss_kb=17152
+full/p1/opencode-sla --version median_us=48392 min_us=47785 max_us=53646 maxrss_kb=17444
+full/p1/opencode-sla --help median_us=49538 min_us=48524 max_us=49921 maxrss_kb=17572

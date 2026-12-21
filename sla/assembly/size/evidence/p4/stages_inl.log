@@ -1,0 +1,16 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/run/test_sla.p2b sa=/workspace/work/sla-size/run/sa.final basm_env='SA_P4_DEFAULT=1' as_flags='--reduce-memory-overheads' linker=x86_64-linux-gnu-ld
+[11.3s] assemble_units 11.304784029s
+[110.5s] dump+build-asm phase 99.154003881s
+[205.9s] as+weaken phase 95.376620940s
+[210.7s] runtime 4.029349673s
+[221.7s] link 10.987363479s (10.96 51412)
+-rwxr-xr-x 1 sandbox sandbox 266174336 Dec 21 14:46 full/inl/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+261292344	    664	1065376176	1326669184	4f135d80	full/inl/opencode-sla
+sum dump: 28.5 cpu-s(wall per unit summed), peak RSS 133 MB
+sum basm: 61.6 cpu-s(wall per unit summed), peak RSS 415 MB
+sum as: 87.2 cpu-s(wall per unit summed), peak RSS 1250 MB
+sum weaken: 7.0s
+total SA bytes: 315505131
+total .s bytes: 1498960772
+[225.9s] done
