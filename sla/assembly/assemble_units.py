@@ -213,7 +213,7 @@ def main():
         seen_extern = set(); lines = []
         for line in body.split('\n'):
             s = line.strip()
-            m = re.match(r'extern (?: "C" )?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
+            m = re.match(r'extern\s+(?:"C"\s+)?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
             if m:
                 if m.group(1) in seen_extern: continue
                 seen_extern.add(m.group(1))

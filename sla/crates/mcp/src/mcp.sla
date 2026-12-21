@@ -3718,17 +3718,26 @@ struct McHost {
     kill_log: Vec<Str>,
     next_pid: i64,
 }
-fn mc_host_new() -> McHost {
+fn mc_host_zero() -> McHost {
     return McHost {
-        clock_ms: 0, env: Vec::new(), cwd: mc_s("/"),
+        clock_ms: 0, env: Vec::new(), cwd: mc_s(""),
         regular_files: Vec::new(), random_floats: Vec::new(),
         random_pos: 0, handlers: Vec::new(),
         authorize_errors: Vec::new(), authorize_pos: 0,
         authorize_log: Vec::new(), spawn_scripts: Vec::new(),
         spawn_pos: 0, attach_script: mc_spawn_script_new(),
         log: Vec::new(), spawn_log: Vec::new(),
-        kill_log: Vec::new(), next_pid: 900001,
+        kill_log: Vec::new(), next_pid: 0,
     };
+}
+fn mc_host_fill_a(host: &McHost) {
+    host.cwd = mc_s("/");
+    host.next_pid = 900001;
+}
+fn mc_host_new() -> McHost {
+    let host: McHost = mc_host_zero();
+    mc_host_fill_a(&host);
+    return host;
 }
 fn mc_host_log(host: &McHost, entry: Str) { host.log.push(entry); }
 fn mc_getenv(host: &McHost, name: Str) -> Option<Str> {

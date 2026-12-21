@@ -42,16 +42,7 @@
 
 
 
-fn ce_clone_completed_impl(c: &CeCompleted) -> CeCompleted {
-    return CeCompleted {
-        model: c.model,
-        credential_id: c.credential_id,
-        native_idx: c.native_idx,
-        summary: c.summary,
-        cost: c.cost,
-        tokens: c.tokens,
-    };
-}
+
 
 
 

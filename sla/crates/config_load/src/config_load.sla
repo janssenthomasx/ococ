@@ -1758,6 +1758,37 @@ fn cl_capabilities_filter(diags: &Vec<CfgDiagnostic>,
     return cl_leaf_filter(diags, path, spec, fields);
 }
 
+fn cl_nested_agent_filter(diags: &Vec<CfgDiagnostic>, inner_path: &Vec<Str>,
+                          inner: Vec<JsonTField>) -> Vec<JsonTField> {
+    // agent request: headers/body only
+    let kept: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(inner) {
+        if cl_mem_lit(inner[i].key, "headers|body") {
+            kept.push(inner[i]);
+        };
+        i = i + 1;
+    }
+    let spec: Vec<ClSpec> = Vec::new();
+    spec.push(cl_spec("headers", 5));
+    spec.push(cl_spec("body", 6));
+    return cl_leaf_filter(diags, inner_path, spec, kept);
+}
+
+fn cl_nested_dispatch(diags: &Vec<CfgDiagnostic>, inner_path: &Vec<Str>,
+                      code: i64, inner: Vec<JsonTField>) -> Vec<JsonTField> {
+    if code == 1 {
+        return cl_settings_filter(diags, inner_path, true, inner);
+    } else if code == 2 {
+        return cl_settings_filter(diags, inner_path, false, inner);
+    } else if code == 3 {
+        return cl_compatibility_filter(diags, inner_path, inner);
+    } else if code == 4 {
+        return cl_capabilities_filter(diags, inner_path, inner);
+    };
+    return cl_nested_agent_filter(diags, inner_path, inner);
+}
+
 fn cl_nested_filter(diags: &Vec<CfgDiagnostic>, path: &Vec<Str>,
                     key: string, code: i64,
                     fields: Vec<JsonTField>) -> Vec<JsonTField> {
@@ -1773,35 +1804,12 @@ fn cl_nested_filter(diags: &Vec<CfgDiagnostic>, path: &Vec<Str>,
             None => { Vec::new() }
         };
             let inner_path: Vec<Str> = cl_path_push(path, k);
-            let filtered: Vec<JsonTField> = Vec::new();
-            if code == 1 {
-                filtered = cl_settings_filter(
-                    diags, &inner_path, true, inner);
-            } else if code == 2 {
-                filtered = cl_settings_filter(
-                    diags, &inner_path, false, inner);
-            } else if code == 3 {
-                filtered = cl_compatibility_filter(
-                    diags, &inner_path, inner);
-            } else if code == 4 {
-                filtered = cl_capabilities_filter(
-                    diags, &inner_path, inner);
-            } else {
-                // agent request: headers/body only
-                let kept: Vec<JsonTField> = Vec::new();
-                let i: i64 = 0;
-                while i < len(inner) {
-                    if cl_mem_lit(inner[i].key, "headers|body") {
-                        kept.push(inner[i]);
-                    };
-                    i = i + 1;
-                }
-                let spec: Vec<ClSpec> = Vec::new();
-                spec.push(cl_spec("headers", 5));
-                spec.push(cl_spec("body", 6));
-                filtered = cl_leaf_filter(
-                    diags, &inner_path, spec, kept);
-            };
+            let filtered: Vec<JsonTField> = cl_nested_dispatch(
+                diags, &inner_path, code, inner);
+        return cl_prepend_field(
+            cl_jf_str(k, JsonT::JObject(filtered)),
+            cl_remove_assoc(&fields, k));
+    };
         return cl_prepend_field(
             cl_jf_str(k, JsonT::JObject(filtered)),
             cl_remove_assoc(&fields, k));
