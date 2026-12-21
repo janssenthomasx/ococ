@@ -55,7 +55,7 @@ build_unit() {
 }
 export -f build_unit 2>/dev/null || true
 export WORK REPO TEST_SLA SA
-seq 0 $((K-1)) | xargs -P "$K" -I{} bash -c 'build_unit {}' 
+seq 0 $((K-1)) | xargs -P "${PAR:-$K}" -I{} bash -c 'build_unit {}' 
 FAIL=0
 for i in $(seq 0 $((K-1))); do grep -q "FAILED" "$WORK/obj/unit$i.log" && FAIL=1; cat "$WORK/obj/unit$i.log"; done
 [ $FAIL = 1 ] && { echo UNITS FAILED; exit 1; }
