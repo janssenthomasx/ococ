@@ -888,7 +888,7 @@ struct CnDiv {
     sticky: bool,
 }
 
-fn u64_bitlen(v: u64) -> i64 {
+fn conn_u64_bitlen(v: u64) -> i64 {
     let bits: i64 = 0;
     let t: u64 = v;
     while t > 0 {
@@ -1117,7 +1117,7 @@ fn cn_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
     let div: CnDiv = cnbn_div_q(&n2, &d2);
     let q: u64 = div.q;
     let e2: i64 = exp2 - k;
-    let qbits: i64 = u64_bitlen(q);
+    let qbits: i64 = conn_u64_bitlen(q);
     let shift: i64 = qbits - 53;
     let e: i64 = e2 + shift + 52;
     if e < -1022 {

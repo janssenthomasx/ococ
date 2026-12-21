@@ -2,7 +2,7 @@
 # AJ2 tui_app differential: real lib oracle (ocamlc file chain) vs
 # SLA whole-native. WORK lives in the evidence dir (never /tmp).
 set -u
-REPO="$HOME/workspace/goals/goal/hidden_files/ococ-port-f"
+REPO="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO/sla/crates/tui_app"
 EV="$HOME/workspace/goals/goal/hidden_files/ococ-port-aj2-evidence"
 WORK="$EV/work"
