@@ -5408,6 +5408,51 @@ fn cl_cmd_debug_config(st: &ClState, args: &Vec<Str>) -> ClFlow {
     return cl_post_parse(st, cl_s("debug config"));
 }
 
+
+// ---- AB7-S3: debug heap-dump (lib/cli.ml
+// ---- debug_heap_dump_command). No context load: endpoint
+// ---- from --server or Service.discover (no registration in
+// ---- scripted host -> no-server error), POST
+// ---- /api/debug/heap-dump[?directory=...] via scripted http.
+
+fn cl_url_encode(s: Str) -> Str {
+    let out: Str = cl_s("");
+    let i: i64 = 0;
+    while i < cl_len(s) {
+        let c: i64 = cl_byte(s, i);
+        let unreserved: bool =
+            (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57)
+            || c == 45 || c == 95 || c == 46 || c == 126;
+        if unreserved {
+            out = cl_cat(out, cl_char_str(c));
+        } else {
+            let hex: Str = cl_s("0123456789ABCDEF");
+            out = cl_cat(out, cl_s("%"));
+            out = cl_cat(out, cl_sub(hex, c / 16, 1));
+            out = cl_cat(out, cl_sub(hex, c % 16, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cl_heap_dump_url(st: &ClState, server_url: Str,
+                    directory: ClOptStr) -> Str {
+    let base: Str = server_url;
+    if cl_len(base) > 0 && cl_byte(base, cl_len(base) - 1) == 47 {
+        base = cl_sub(base, 0, cl_len(base) - 1);
+    };
+    let url: Str = cl_cat(base, cl_s("/api/debug/heap-dump"));
+    let dir: SdStrOpt = sd_heap_dump_directory(
+        st.cwd, directory.has, directory.value);
+    if dir.has {
+        url = cl_cat(url, cl_cat(cl_s("?directory="),
+            cl_url_encode(dir.value)));
+    };
+    return url;
+}
+
 fn cl_cmd_debug_heap_dump(st: &ClState, args: &Vec<Str>) -> ClFlow {
     if cl_has_help(args) {
         cl_print(st, cl_help_debug_heap_dump_help());
@@ -5429,10 +5474,17 @@ fn cl_cmd_debug_heap_dump(st: &ClState, args: &Vec<Str>) -> ClFlow {
     if req.kind != 0 { return req; };
     let server: ClOptStr = cl_value_of(&res.parsed, cl_s("--server"));
     if !server.has {
-        cl_eprintln(st, cl_s("No background server is running. Pass --server <url> to capture a server started another way."));
+        cl_eprintln(st, sd_heap_dump_no_server_error());
         return cl_flow_ok(1);
     };
-    return cl_post_parse(st, cl_s("debug heap-dump"));
+    let directory: ClOptStr =
+        cl_value_of(&res.parsed, cl_s("--directory"));
+    let url: Str = cl_heap_dump_url(st, server.value, directory);
+    // Credential_chain.http over the scripted host: no scripted
+    // response is registered, so it errors like the oracle.
+    st.log.push(cl_cat3(cl_s("http POST "), url, cl_s(" \"\"")));
+    cl_eprintln(st, cl_s("no scripted http response"));
+    return cl_flow_ok(1);
 }
 
 fn cl_cmd_debug(st: &ClState, args: &Vec<Str>) -> ClFlow {

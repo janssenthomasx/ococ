@@ -613,6 +613,8 @@ let setups : (string * setup) list = [
   ("ab7-debug-config-file", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = [("cwd/opencode.json", "{\"model\": \"anthropic/claude-sonnet-4-5\"}")]; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-debug-agents-empty", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-debug-agents-config", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = [("cwd/opencode.json", "{\"agents\": {\"reviewer\": {\"description\": \"Reviews code\", \"mode\": \"subagent\", \"model\": \"anthropic/claude-sonnet-4-5\", \"system\": \"Review carefully.\"}}")]; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-heap-dump-server", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-heap-dump-server-dir", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
 ]
 
 let bodies : (string * (unit -> int)) list = [
@@ -3325,5 +3327,11 @@ let bodies : (string * (unit -> int)) list = [
   );
   ("ab7-debug-agents-config", fun () ->
     Cli.run (Array.of_list ("opencode" :: ["debug"; "agents"]))
+  );
+  ("ab7-heap-dump-server", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["debug"; "heap-dump"; "--server"; "http://127.0.0.1:9"]))
+  );
+  ("ab7-heap-dump-server-dir", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["debug"; "heap-dump"; "--server"; "http://127.0.0.1:9/"; "--directory"; "snap"]))
   );
 ]

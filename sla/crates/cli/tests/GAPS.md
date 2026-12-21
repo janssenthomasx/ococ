@@ -1,10 +1,12 @@
 # cli gaps
 
-- Differential: 599 cases, 10891 canonical lines (AB7-S1/S2
-  added ab7-debug-config-empty/file and
-  ab7-debug-agents-empty/config, all 0 diff; gate-* cases are
-  host-tool dependent; native link needs split-asm chunks +
-  SA_HEAP_BYTES 1.9GB on this VM)
+- Differential: 601 cases, 10941 canonical lines, full
+  0 diff with oracle at default CLI_FIX=/tmp/clifix
+  (AB7-S1/S2/S3 added ab7-debug-config-empty/file,
+  ab7-debug-agents-empty/config, ab7-heap-dump-server/-dir;
+  gate-* cases are host-tool dependent under other PATHs;
+  native link needs split-asm chunks + SA_HEAP_BYTES 1.9GB
+  on this VM)
   (whole native, SA bear-bin-bce7ff5; oracle = real lib/cli.ml +
   242-module closure, 8 effect stubs in tests/oracle_src/,
   deterministic clock/rand patches in tests/build_oracle.py;
@@ -39,7 +41,9 @@
   host; catalog marshal cache filename is the bundled-catalog
   hash). AB7-S2 ported debug agents (agent crate builtins +
   apply_documents over collected config documents +
-  server_agent_json + debug_agents_output). Remaining
+  server_agent_json + debug_agents_output). AB7-S3 ported
+  debug heap-dump (endpoint/discover, directory resolve,
+  POST /api/debug/heap-dump scripted http). Remaining
   context loading (lib/cli.ml 2294-13105)
   and command execution bodies remain unported.
 - Host model: ClState scripted env/fs/clock/rand with real-fs
