@@ -153,10 +153,26 @@ def main():
     with mp.Pool(min(8, len(order))) as pool:
         for p, rn, blocks, rest, sigs, wds in pool.imap_unordered(_work, order):
             renamed[p] = rn; stripped[p] = rest; sigs_by_file[p] = sigs; words_by_file[p] = wds
+    type_block_by_name = {}
     for p in order:
         blocks, _ = extract_type_blocks(renamed[p])
         all_types.extend(blocks)
+        for b in blocks:
+            m = re.search(r'(?:struct|enum)\s+([A-Za-z_]\w*)', b)
+            if m: type_block_by_name[m.group(1)] = b
     types_text = '\n'.join(all_types)
+    type_refs = {}
+    for name, b in type_block_by_name.items():
+        type_refs[name] = set(re.findall(r'[A-Za-z_]\w*', b)) & set(type_block_by_name.keys())
+    def unit_types_text(seed_words):
+        keep = set()
+        stack = [w for w in seed_words if w in type_block_by_name]
+        while stack:
+            n = stack.pop()
+            if n in keep: continue
+            keep.add(n)
+            stack.extend(type_refs.get(n, ()))
+        return '\n'.join(type_block_by_name[n] for n in sorted(keep))
     # file -> crate (first path component under ROOT)
     def crate_of(p):
         return os.path.relpath(p, ROOT).split(os.sep)[0]
@@ -250,7 +266,10 @@ def main():
             lines.append(line)
         body = '\n'.join(lines)
         extern_decls = all_extern_decls
-        chunks = ['\n'.join(imports), types_text, extern_decls, '\n'.join(stubs), body]
+        seed = set(ref_words)
+        for s in stubs:
+            seed |= set(re.findall(r'[A-Za-z_]\w*', s))
+        chunks = ['\n'.join(imports), unit_types_text(seed), extern_decls, '\n'.join(stubs), body]
         if ui == main_unit and main_path:
             chunks.append(open(main_path).read())
         open(os.path.join(outdir, f'unit{ui}.sla'), 'w').write('\n'.join(chunks))
