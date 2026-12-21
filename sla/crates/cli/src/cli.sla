@@ -27,6 +27,8 @@
 @import "../../stats_debug/src/stats_debug.sla";
 @import "../../machine/src/machine.sla";
 @import "../../agent/src/agent.sla";
+@import "../../auth_models/src/auth_models.sla";
+@import "../../provider_env/src/provider_env.sla";
 
 fn cl_s(s: string) -> Str {
     return str_from_string(s);
@@ -3844,6 +3846,178 @@ fn cl_cmd_mini(st: &ClState, args: &Vec<Str>) -> ClFlow {
     return cl_post_parse(st, cl_s("mini"));
 }
 
+
+// ---- AB7-S4: auth list (lib/cli.ml auth_list_command +
+// ---- integrations). Known provider ids + configured
+// ---- providers from config documents; connections from
+// ---- present env vars (credential store is empty in the
+// ---- scripted host); output via auth_models crate.
+
+fn cl_known_provider_ids() -> Vec<Str> {
+    let ids: Vec<Str> = Vec::new();
+    ids.push(cl_s("opencode"));
+    ids.push(cl_s("anthropic"));
+    ids.push(cl_s("openai"));
+    ids.push(cl_s("google"));
+    ids.push(cl_s("google-vertex"));
+    ids.push(cl_s("github-copilot"));
+    ids.push(cl_s("azure"));
+    ids.push(cl_s("amazon-bedrock"));
+    ids.push(cl_s("openrouter"));
+    ids.push(cl_s("groq"));
+    ids.push(cl_s("mistral"));
+    ids.push(cl_s("xai"));
+    ids.push(cl_s("deepseek"));
+    ids.push(cl_s("bifrost"));
+    ids.push(cl_s("kong"));
+    ids.push(cl_s("litellm"));
+    ids.push(cl_s("portkey"));
+    ids.push(cl_s("databricks"));
+    ids.push(cl_s("neon"));
+    ids.push(cl_s("cloudflare-workers-ai"));
+    ids.push(cl_s("snowflake-cortex"));
+    return ids;
+}
+
+fn cl_provider_display_name(id: Str) -> Str {
+    if cl_eq(id, cl_s("opencode")) { return cl_s("OpenCode"); };
+    if cl_eq(id, cl_s("anthropic")) { return cl_s("Anthropic"); };
+    if cl_eq(id, cl_s("openai")) { return cl_s("OpenAI"); };
+    if cl_eq(id, cl_s("google")) { return cl_s("Google"); };
+    if cl_eq(id, cl_s("google-vertex")) {
+        return cl_s("Google Vertex AI");
+    };
+    if cl_eq(id, cl_s("github-copilot")) {
+        return cl_s("Muse");
+    };
+    if cl_eq(id, cl_s("azure")) { return cl_s("Azure"); };
+    if cl_eq(id, cl_s("amazon-bedrock")) {
+        return cl_s("Amazon Bedrock");
+    };
+    if cl_eq(id, cl_s("openrouter")) { return cl_s("OpenRouter"); };
+    if cl_eq(id, cl_s("groq")) { return cl_s("Groq"); };
+    if cl_eq(id, cl_s("mistral")) { return cl_s("Mistral"); };
+    if cl_eq(id, cl_s("xai")) { return cl_s("xAI"); };
+    if cl_eq(id, cl_s("deepseek")) { return cl_s("DeepSeek"); };
+    if cl_eq(id, cl_s("bifrost")) { return cl_s("Bifrost"); };
+    if cl_eq(id, cl_s("kong")) { return cl_s("Kong"); };
+    if cl_eq(id, cl_s("litellm")) { return cl_s("LiteLLM"); };
+    if cl_eq(id, cl_s("portkey")) { return cl_s("Portkey"); };
+    if cl_eq(id, cl_s("databricks")) { return cl_s("Databricks"); };
+    if cl_eq(id, cl_s("neon")) { return cl_s("Neon"); };
+    if cl_eq(id, cl_s("cloudflare-workers-ai")) {
+        return cl_s("Cloudflare Workers AI");
+    };
+    if cl_eq(id, cl_s("snowflake-cortex")) {
+        return cl_s("Snowflake Cortex");
+    };
+    return id;
+}
+
+fn cl_configured_provider(docs: &Vec<CfgInfo>, id: Str)
+    -> Option<CfgProvider> {
+    let found: Option<CfgProvider> = None;
+    let di: i64 = 0;
+    while di < docs.len() as i64 {
+        if docs[di].has_providers {
+            let pi: i64 = 0;
+            while pi < docs[di].providers.len() as i64 {
+                if cl_eq(docs[di].providers[pi].name, id) {
+                    found = Some(docs[di].providers[pi].provider);
+                };
+                pi = pi + 1;
+            }
+        };
+        di = di + 1;
+    }
+    return found;
+}
+
+fn cl_integration_ids(docs: &Vec<CfgInfo>) -> Vec<Str> {
+    let ids: Vec<Str> = cl_known_provider_ids();
+    let di: i64 = 0;
+    while di < docs.len() as i64 {
+        if docs[di].has_providers {
+            let pi: i64 = 0;
+            while pi < docs[di].providers.len() as i64 {
+                let name: Str = docs[di].providers[pi].name;
+                let seen: bool = false;
+                let ii: i64 = 0;
+                while ii < ids.len() as i64 {
+                    if cl_eq(ids[ii], name) { seen = true; };
+                    ii = ii + 1;
+                }
+                if !seen { ids.push(name); };
+                pi = pi + 1;
+            }
+        };
+        di = di + 1;
+    }
+    // List.sort_uniq String.compare
+    let i: i64 = 1;
+    while i < ids.len() as i64 {
+        let v: Str = ids[i];
+        let j: i64 = i - 1;
+        let shifting: bool = true;
+        while j >= 0 && shifting {
+            if cl_str_cmp(ids[j], v) > 0 {
+                ids[j + 1] = ids[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        ids[j + 1] = v;
+        i = i + 1;
+    }
+    return ids;
+}
+
+fn cl_one_integration(st: &ClState, docs: &Vec<CfgInfo>, id: Str)
+    -> AuthIntegration {
+    let configured: Option<CfgProvider> =
+        cl_configured_provider(docs, id);
+    let name: Str = cl_provider_display_name(id);
+    let env_override: Option<Vec<Str>> = None;
+    match configured {
+        Some(provider) => {
+            match provider.name {
+                Some(configured_name) => { name = configured_name; },
+                None => {}
+            };
+            env_override = provider.env;
+        },
+        None => {}
+    };
+    let env_names: Vec<Str> =
+        provider_env_env_names(env_override, id);
+    let own: Vec<CredEntry> = Vec::new();
+    let shared: Vec<AuthSharedGroup> = Vec::new();
+    return auth_integration_of_store(
+        id, name, own, shared, env_names, st.env);
+}
+
+fn cl_auth_list_output(st: &ClState, format: ClOptStr) -> Str {
+    let paths: GlobalPaths = cl_global_paths(st);
+    let docs: Vec<CfgInfo> = cl_agent_documents(st, &paths);
+    let ids: Vec<Str> = cl_integration_ids(&docs);
+    let integrations: Vec<AuthIntegration> = Vec::new();
+    let i: i64 = 0;
+    while i < ids.len() as i64 {
+        integrations.push(cl_one_integration(st, &docs, ids[i]));
+        i = i + 1;
+    }
+    let fmt: AuthFormat = if format.has
+        && cl_eq(format.value, cl_s("json")) {
+        AuthFormat::Json
+    } else {
+        AuthFormat::Default
+    };
+    let output: Str = auth_list_output(fmt, integrations);
+    cl_ctx_side_effects(st, &paths);
+    return output;
+}
+
 fn cl_cmd_auth_list(st: &ClState, args: &Vec<Str>) -> ClFlow {
     if cl_has_help(args) {
         cl_print(st, cl_help_auth_list_help());
@@ -3874,7 +4048,8 @@ fn cl_cmd_auth_list(st: &ClState, args: &Vec<Str>) -> ClFlow {
         cl_eprintln(st, explicit.value);
         return cl_flow_ok(1);
     };
-    return cl_post_parse(st, cl_s("auth list"));
+    cl_print(st, cl_auth_list_output(st, format));
+    return cl_flow_ok(0);
 }
 
 fn cl_cmd_auth_login(st: &ClState, help: Str, command: Str, args: &Vec<Str>) -> ClFlow {

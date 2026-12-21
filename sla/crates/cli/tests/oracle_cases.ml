@@ -615,6 +615,9 @@ let setups : (string * setup) list = [
   ("ab7-debug-agents-config", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = [("cwd/opencode.json", "{\"agents\": {\"reviewer\": {\"description\": \"Reviews code\", \"mode\": \"subagent\", \"model\": \"anthropic/claude-sonnet-4-5\", \"system\": \"Review carefully.\"}}")]; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-heap-dump-server", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-heap-dump-server-dir", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-list", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-list-json", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-list-env", { env = [("OPENAI_API_KEY", "sk-test")]; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
 ]
 
 let bodies : (string * (unit -> int)) list = [
@@ -3333,5 +3336,14 @@ let bodies : (string * (unit -> int)) list = [
   );
   ("ab7-heap-dump-server-dir", fun () ->
     Cli.run (Array.of_list ("opencode" :: ["debug"; "heap-dump"; "--server"; "http://127.0.0.1:9/"; "--directory"; "snap"]))
+  );
+  ("ab7-auth-list", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "list"]))
+  );
+  ("ab7-auth-list-json", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "list"; "--format"; "json"]))
+  );
+  ("ab7-auth-list-env", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "list"]))
   );
 ]
