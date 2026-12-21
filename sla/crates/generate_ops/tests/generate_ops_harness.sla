@@ -1,0 +1,2309 @@
+@import "../src/generate_ops.sla"
+
+fn h_case(name: string) {
+    str_println(go_cat(go_s("case."), go_s(name)));
+}
+
+fn h_drain(env: &Vec<GoEnv>) {
+    let i: i64 = 0;
+    while i < len(env[0].log) {
+        str_println(go_cat(go_s("log."), env[0].log[i]));
+        i = i + 1;
+    }
+    env[0].log = Vec::new();
+}
+
+fn h_opt(value: GoOptStr) -> Str {
+    if value.has { return value.value; };
+    return go_s("-");
+}
+
+fn h_opt_i(has: bool, value: i64) -> Str {
+    if has { return go_i64(value); };
+    return go_s("-");
+}
+
+fn h_error(error: &GoGenError) -> Str {
+    if error.kind == 0 {
+        return go_cat4(
+            go_s("err model_not_found provider="), error.provider,
+            go_s(" model="),
+            go_cat3(error.model, go_s(" message="), error.message));
+    };
+    if error.kind == 1 {
+        return go_cat4(
+            go_cat3(go_s("err unsupported provider="), error.provider,
+                    go_s(" model=")),
+            error.model,
+            go_cat3(go_s(" capability="), error.capability,
+                    go_s(" message=")),
+            error.message);
+    };
+    if error.kind == 2 {
+        return go_cat3(
+            go_s("err invalid message="), error.message,
+            go_cat(go_s(" field="),
+                   h_opt(GoOptStr {
+                       has: error.has_field, value: error.field,
+                   })));
+    };
+    if error.kind == 3 {
+        return go_cat4(
+            go_cat3(go_s("err provider provider="), error.provider,
+                    go_s(" reason=")),
+            error.reason,
+            go_cat3(go_s(" message="), error.message, go_s(" status=")),
+            go_cat3(h_opt_i(error.has_status, error.status),
+                    go_s(" retry="),
+                    h_opt_i(error.has_retry, error.retry_after_ms)));
+    };
+    if error.kind == 4 {
+        return go_cat3(
+            go_s("err unavailable message="), error.message,
+            go_cat(go_s(" service="),
+                   h_opt(GoOptStr {
+                       has: error.has_service, value: error.service,
+                   })));
+    };
+    return go_cat3(go_s("err video_not_found id="), error.id,
+                   go_cat(go_s(" message="), error.message));
+}
+
+fn h_show_json(result: GoJsonResult) {
+    if result.ok {
+        str_println(go_cat(go_s("result.ok "),
+                           go_jto_string(&result.json)));
+    } else {
+        str_println(go_cat(go_s("result."), h_error(&result.error)));
+    };
+}
+
+fn h_show_speech(result: GoSpeechResult) {
+    if result.ok {
+        str_println(go_cat3(go_s("result.ok mime="), result.mime,
+                            go_cat(go_s(" bytes="),
+                                   go_escape(result.bytes))));
+    } else {
+        str_println(go_cat(go_s("result."), h_error(&result.error)));
+    };
+}
+
+fn h_show_text(result: GoTextResult) {
+    if result.ok {
+        str_println(go_cat(go_s("result.ok "), go_escape(result.text)));
+    } else {
+        str_println(go_cat(go_s("result."), h_error(&result.error)));
+    };
+}
+
+fn h_show_download(result: GoDownloadResult) {
+    if result.ok {
+        str_println(go_cat4(
+            go_s("result.ok status="), go_i64(result.status),
+            go_s(" headers=["),
+            go_cat3(go_pairs_render(&result.headers), go_s("] body="),
+                    go_escape(result.body))));
+    } else {
+        str_println(go_cat(go_s("result."), h_error(&result.error)));
+    };
+}
+
+fn h_json(text: string) -> JsonT {
+    let parsed: GoOptJson = go_jparse(go_s(text));
+    return parsed.value;
+}
+
+fn h_model(provider: string, type_: string, id: string) -> GoModel {
+    let model: GoModel = go_model_blank();
+    model.id = go_s(format("{}", id));
+    model.model_id = go_s(format("{}", id));
+    model.provider_id = go_s(provider);
+    model.type_ = go_s(type_);
+    model.name = go_cat(go_s(id), go_s(" name"));
+    model.status = go_s("active");
+    model.enabled = true;
+    return model;
+}
+
+fn h_snapshot(provider: string, models: Vec<GoModel>) -> GoSnapshot {
+    let info: GoProvider = go_provider_blank();
+    info.id = go_s(format("{}", provider));
+    info.package = go_cat(go_s("@ai-sdk/"), go_s(provider));
+    return GoSnapshot {
+        provider: info, models: models, environment: Vec::new(),
+    };
+}
+
+fn h_catalog() -> Vec<GoSnapshot> {
+    let catalog: Vec<GoSnapshot> = Vec::new();
+    let openai: Vec<GoModel> = Vec::new();
+    openai.push(h_model("openai", "chat", "gpt-x"));
+    let img1: GoModel = h_model("openai", "image", "img1");
+    img1.variants.push(go_s("fast"));
+    openai.push(img1);
+    openai.push(h_model("openai", "speech", "tts-1"));
+    openai.push(h_model("openai", "speech", "tts-plain"));
+    openai.push(h_model("openai", "speech", "gpt-4o-mini-tts"));
+    openai.push(h_model("openai", "transcription", "whisper-1"));
+    openai.push(h_model("openai", "decision", "dec1"));
+    openai.push(h_model("openai", "embedding", "emb1"));
+    let rt1: GoModel = h_model("openai", "realtime", "rt1");
+    rt1.has_package = true; rt1.package = go_s("realtime");
+    rt1.cap_tools = true; rt1.cap_output.push(go_s("audio"));
+    rt1.released_bits = f64_to_bits(10.0);
+    openai.push(rt1);
+    let live1: GoModel = h_model("openai", "realtime", "live1");
+    live1.has_package = true; live1.package = go_s("live");
+    live1.cap_tools = true; live1.cap_output.push(go_s("audio"));
+    live1.released_bits = f64_to_bits(9.0);
+    openai.push(live1);
+    catalog.push(h_snapshot("openai", openai));
+    let google: Vec<GoModel> = Vec::new();
+    let gimg: GoModel = h_model("google", "image", "gimg");
+    gimg.has_package = true; gimg.package = go_s("interactions-images");
+    google.push(gimg);
+    google.push(h_model("google", "image", "gimg2"));
+    google.push(h_model("google", "speech", "gsp"));
+    let gtr: GoModel = h_model("google", "transcription", "gtr");
+    gtr.model_id = go_s("gemini-transcribe");
+    google.push(gtr);
+    google.push(h_model("google", "embedding", "gemb"));
+    google.push(h_model("google", "video", "gvid"));
+    google.push(h_model("google", "chat", "gchat"));
+    let gemini_rt: GoModel = h_model("google", "realtime", "gemini-rt");
+    gemini_rt.has_package = true;
+    gemini_rt.package = go_s("bidi-generate-content");
+    gemini_rt.cap_tools = true; gemini_rt.cap_output.push(go_s("audio"));
+    gemini_rt.released_bits = f64_to_bits(8.0);
+    google.push(gemini_rt);
+    catalog.push(h_snapshot("google", google));
+    let xai: Vec<GoModel> = Vec::new();
+    xai.push(h_model("xai", "speech", "xsp"));
+    xai.push(h_model("xai", "video", "xvid"));
+    let xrt: GoModel = h_model("xai", "realtime", "xrt");
+    xrt.has_package = true; xrt.package = go_s("realtime");
+    xrt.cap_tools = true; xrt.cap_output.push(go_s("audio"));
+    xrt.released_bits = f64_to_bits(7.0);
+    xai.push(xrt);
+    catalog.push(h_snapshot("xai", xai));
+    let cartesia: Vec<GoModel> = Vec::new();
+    cartesia.push(h_model("cartesia", "speech", "csp"));
+    catalog.push(h_snapshot("cartesia", cartesia));
+    let elevenlabs: Vec<GoModel> = Vec::new();
+    elevenlabs.push(h_model("elevenlabs", "speech", "esp"));
+    elevenlabs.push(h_model("elevenlabs", "transcription", "etr"));
+    catalog.push(h_snapshot("elevenlabs", elevenlabs));
+    let deepgram: Vec<GoModel> = Vec::new();
+    deepgram.push(h_model("deepgram", "transcription", "dtr"));
+    deepgram.push(h_model("deepgram", "speech", "dsp"));
+    catalog.push(h_snapshot("deepgram", deepgram));
+    let assemblyai: Vec<GoModel> = Vec::new();
+    assemblyai.push(h_model("assemblyai", "transcription", "atr"));
+    catalog.push(h_snapshot("assemblyai", assemblyai));
+    let typesafe: Vec<GoModel> = Vec::new();
+    typesafe.push(h_model("typesafe-ai", "decision", "tdec"));
+    catalog.push(h_snapshot("typesafe-ai", typesafe));
+    let cohere: Vec<GoModel> = Vec::new();
+    cohere.push(h_model("cohere", "embedding", "cemb"));
+    catalog.push(h_snapshot("cohere", cohere));
+    let azure: Vec<GoModel> = Vec::new();
+    let aemb: GoModel = h_model("azure", "embedding", "aemb");
+    aemb.has_settings = true;
+    aemb.settings = h_json("{\"resourceName\":\"res1\"}");
+    azure.push(aemb);
+    let aimg: GoModel = h_model("azure", "image", "aimg");
+    aimg.has_settings = true;
+    aimg.settings =
+        h_json("{\"baseURL\":\"https://res1.openai.azure.com\"}");
+    azure.push(aimg);
+    catalog.push(h_snapshot("azure", azure));
+    let vertex: Vec<GoModel> = Vec::new();
+    let vemb: GoModel = h_model("google-vertex", "embedding", "vemb");
+    vemb.has_settings = true;
+    vemb.settings = h_json("{\"project\":\"proj1\",\"location\":\"us\"}");
+    vertex.push(vemb);
+    let vemb2: GoModel = h_model("google-vertex", "embedding", "vemb2");
+    vemb2.has_settings = true;
+    vemb2.settings =
+        h_json("{\"accessToken\":\"vtok\",\"project\":\"proj1\"}");
+    vertex.push(vemb2);
+    catalog.push(h_snapshot("google-vertex", vertex));
+    let cloudflare: Vec<GoModel> = Vec::new();
+    let cfimg: GoModel =
+        h_model("cloudflare-workers-ai", "image", "cfimg");
+    cfimg.model_id = go_s("@cf/black-forest-labs/flux-2-dev");
+    cfimg.has_settings = true;
+    cfimg.settings = h_json("{\"accountId\":\"acct1\"}");
+    cloudflare.push(cfimg);
+    catalog.push(h_snapshot("cloudflare-workers-ai", cloudflare));
+    let minimax: Vec<GoModel> = Vec::new();
+    minimax.push(h_model("minimax", "video", "mvid"));
+    catalog.push(h_snapshot("minimax", minimax));
+    let openrouter: Vec<GoModel> = Vec::new();
+    openrouter.push(h_model("openrouter", "video", "ovid"));
+    openrouter.push(h_model("openrouter", "image", "oimg"));
+    catalog.push(h_snapshot("openrouter", openrouter));
+    let opencode: Vec<GoModel> = Vec::new();
+    let occhat: GoModel = h_model("opencode", "chat", "occhat");
+    occhat.has_settings = true;
+    occhat.settings =
+        h_json("{\"baseURL\":\"https://oc.example/v1\"}");
+    opencode.push(occhat);
+    let oc_live_voice: GoModel = h_model("opencode", "realtime", "live1");
+    oc_live_voice.has_package = true;
+    oc_live_voice.package = go_s("live");
+    oc_live_voice.cap_tools = true;
+    oc_live_voice.cap_output.push(go_s("audio"));
+    oc_live_voice.released_bits = f64_to_bits(6.0);
+    opencode.push(oc_live_voice);
+    let oc_live: GoModel = h_model("opencode", "realtime", "oc-live");
+    oc_live.model_id = go_s("live1");
+    oc_live.has_package = true; oc_live.package = go_s("other");
+    oc_live.cap_tools = true; oc_live.cap_output.push(go_s("audio"));
+    opencode.push(oc_live);
+    catalog.push(h_snapshot("opencode", opencode));
+    let acme: Vec<GoModel> = Vec::new();
+    let acme_img: GoModel = h_model("acme", "image", "acme-img");
+    acme_img.has_package = true;
+    acme_img.package = go_s("@ai-sdk/openai-compatible");
+    acme_img.has_settings = true;
+    acme_img.settings =
+        h_json("{\"baseURL\":\"https://acme.example/v1\"}");
+    acme.push(acme_img);
+    let acme_emb: GoModel = h_model("acme", "embedding", "acme-emb");
+    acme_emb.has_package = true;
+    acme_emb.package = go_s("@ai-sdk/openai-compatible");
+    acme.push(acme_emb);
+    let acme_rt: GoModel = h_model("acme", "realtime", "acme-rt");
+    acme_rt.has_package = true; acme_rt.package = go_s("custom");
+    acme_rt.cap_tools = true; acme_rt.cap_output.push(go_s("audio"));
+    acme_rt.has_settings = true;
+    acme_rt.settings = h_json(
+        "{\"baseURL\":\"https://acme.example/v1\",\"apiKey\":\"acme-key\"}");
+    acme_rt.has_body = true;
+    acme_rt.body = h_json(
+        "{\"realtime\":{\"protocol\":\"openai-realtime\",\"auth\":\"direct\",\"transports\":[\"websocket\"]}}");
+    acme.push(acme_rt);
+    catalog.push(h_snapshot("acme", acme));
+    let local: Vec<GoModel> = Vec::new();
+    let limg: GoModel = h_model("local", "image", "limg");
+    limg.has_package = true; limg.package = go_s("openai-images");
+    limg.has_settings = true;
+    limg.settings =
+        h_json("{\"apiKey\":false,\"baseURL\":\"http://localhost:9/v1\"}");
+    local.push(limg);
+    catalog.push(h_snapshot("local", local));
+    return catalog;
+}
+
+fn h_key(env: &Vec<GoEnv>, id: string, integration: string,
+         secret: string) {
+    env[0].credentials.push(GoCredEntry {
+        id: go_s(format("{}", id)), integration_id: go_s(integration),
+        label: go_s(id), active: true, seq: 1, kind: 0,
+        secret: go_s(secret), has_metadata: false,
+        metadata: JsonT::JNull,
+    });
+}
+
+fn h_env() -> Vec<GoEnv> {
+    let env: Vec<GoEnv> = go_env_new();
+    env[0].catalog = h_catalog();
+    h_key(&env, "k-openai", "openai", "sk-openai");
+    h_key(&env, "k-google", "google", "g-key");
+    h_key(&env, "k-cartesia", "cartesia", "c-key");
+    h_key(&env, "k-elevenlabs", "elevenlabs", "e-key");
+    h_key(&env, "k-deepgram", "deepgram", "d-key");
+    h_key(&env, "k-assemblyai", "assemblyai", "a-key");
+    h_key(&env, "k-typesafe", "typesafe-ai", "t-key");
+    h_key(&env, "k-cohere", "cohere", "co-key");
+    h_key(&env, "k-azure", "azure", "az-key");
+    h_key(&env, "k-vertex", "google-vertex", "v-key");
+    h_key(&env, "k-cloudflare", "cloudflare-workers-ai", "cf-key");
+    h_key(&env, "k-minimax", "minimax", "mm-key");
+    h_key(&env, "k-openrouter", "openrouter", "or-key");
+    h_key(&env, "k-acme", "acme", "acme-cred");
+    env[0].credentials.push(GoCredEntry {
+        id: go_s("k-opencode"), integration_id: go_s("opencode"),
+        label: go_s("k-opencode"), active: true, seq: 1, kind: 1,
+        secret: go_s("oc-access"), has_metadata: true,
+        metadata: h_json("{\"orgId\":\"org-1\"}"),
+    });
+    env[0].env_vars.push(go_pair(go_s("XAI_API_KEY"), go_s("x-env")));
+    return env;
+}
+
+fn h_ok(env: &Vec<GoEnv>, body: string) {
+    env[0].http_queue.push(go_http_ok(200, go_s(body)));
+}
+
+fn h_ok_headers(env: &Vec<GoEnv>, status: i64, headers: Vec<GoPair>,
+                body: string) {
+    env[0].http_queue.push(GoHttpOutcome {
+        ok: true, status: status, headers: headers, body: go_s(body),
+        error: go_terr_blank(),
+    });
+}
+
+fn h_err(env: &Vec<GoEnv>, problem: string, status: i64,
+         message: string) {
+    let error: GoTransportError = go_terr_blank();
+    error.message = go_s(message);
+    error.problem = go_s(problem);
+    error.has_status = true;
+    error.status = status;
+    env[0].http_queue.push(go_http_err(error));
+}
+
+fn h_ref(provider: string, id: string) -> GoModelRef {
+    return GoModelRef {
+        provider: go_s(provider), id: go_s(id), has_variant: false,
+        variant: go_s(""),
+    };
+}
+
+fn h_record(remote: string, provider: string, id: string) -> GoVgRecord {
+    let record: GoVgRecord = go_vg_record_blank();
+    record.kind = 0;
+    record.remote = go_s(remote);
+    let fields: Vec<JsonTField> = Vec::new();
+    go_jfield_str(&fields, "providerID", go_s(provider));
+    go_jfield_str(&fields, "id", go_s(id));
+    record.model = JsonT::JObject(fields);
+    let location: Vec<JsonTField> = Vec::new();
+    go_jfield_str(&location, "directory", go_s(""));
+    record.location = JsonT::JObject(location);
+    record.created = 1;
+    return record;
+}
+
+fn h_image(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_generate_image(env, &payload);
+}
+fn h_decisions(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_generate_decisions(env, &payload);
+}
+fn h_embedding(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_generate_embedding(env, &payload);
+}
+fn h_transcription(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_generate_transcription(env, &payload);
+}
+fn h_speech(env: &Vec<GoEnv>, payload: JsonT) -> GoSpeechResult {
+    return go_generate_speech(env, &payload);
+}
+fn h_video_create(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_video_create(env, &payload);
+}
+fn h_image_job_start(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_image_job_start(env, &payload);
+}
+fn h_speech_job(env: &Vec<GoEnv>, payload: JsonT) -> GoJsonResult {
+    return go_speech_job(env, &payload, go_s("start"));
+}
+fn h_questions(payload: JsonT) -> Vec<PmdQuestion> {
+    return go_questions_of(&payload);
+}
+fn h_parts(payload: JsonT) -> Vec<PmdDecisionPart> {
+    return go_decision_parts(&payload);
+}
+fn h_progress(payload: JsonT) -> GoProgress {
+    return go_video_progress_fields(&payload);
+}
+fn h_voice_connect(env: &Vec<GoEnv>, model: string,
+                   session: GoOptJson, transport: JsonT) -> GoJsonResult {
+    return go_voice_connect(env, go_s(model), session, &transport);
+}
+
+fn h_run_text_no_model() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("text_no_model");
+    env[0].text_queue.push(GoTextResult {
+        ok: true, text: go_s("hello"), error: go_err_blank(),
+    });
+    h_show_text(go_text_generate(&env, go_s("hi"), false,
+                                 h_ref("", "")));
+    h_drain(&env);
+}
+
+fn h_run_text_with_model() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("text_with_model");
+    env[0].text_queue.push(GoTextResult {
+        ok: true, text: go_s("world"), error: go_err_blank(),
+    });
+    h_show_text(go_text_generate(&env, go_s("hi"), true,
+                                 h_ref("openai", "gpt-x")));
+    h_drain(&env);
+}
+
+fn h_run_text_missing_model() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("text_missing_model");
+    h_show_text(go_text_generate(&env, go_s("hi"), true,
+                                 h_ref("openai", "nope")));
+    h_drain(&env);
+}
+
+fn h_run_text_wrong_type() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("text_wrong_type");
+    h_show_text(go_text_generate(&env, go_s("hi"), true,
+                                 h_ref("openai", "img1")));
+    h_drain(&env);
+}
+
+fn h_run_image_openai_ok() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_openai_ok");
+    env[0].asc_queue.push(go_s("a1"));
+    h_ok(&env, "{\"data\":[{\"b64_json\":\"aGk=\",\"revised_prompt\":\"r\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"total_tokens\":7}}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\"},\"prompt\":\"cat\",\"sessionID\":\"s1\",\"path\":\"/tmp/x.png\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_edits_multipart() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_edits_multipart");
+    env[0].random_queue.push(42);
+    h_ok(&env, "{\"data\":[{\"b64_json\":\"aGk=\"}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\"},\"prompt\":\"edit\",\"images\":[{\"data\":\"aGk=\",\"mime\":\"image/png\"}]}")));
+    h_drain(&env);
+}
+
+fn h_run_image_sse() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_sse");
+    h_ok(&env, "data: {\"type\":\"image_generation.partial_image\",\"partial_image_b64\":\"cA==\"}\n\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\"}\n\n");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\"},\"prompt\":\"cat\",\"native\":{\"stream\":true}}")));
+    h_drain(&env);
+}
+
+fn h_run_image_retry_rate_limit() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_retry_rate_limit");
+    env[0].jitter_queue.push(f64_to_bits(1.0));
+    h_err(&env, "rate-limit", 429, "slow down");
+    h_ok(&env, "{\"data\":[{\"b64_json\":\"aGk=\"}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_missing() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_missing");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"nope\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_wrong_type() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_wrong_type");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-x\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_variant_missing() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_variant_missing");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\",\"variant\":\"slow\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_keyless_local() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_keyless_local");
+    h_ok(&env, "{\"data\":[{\"b64_json\":\"aGk=\"}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"local\",\"id\":\"limg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_cloudflare_flux() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_cloudflare_flux");
+    env[0].random_queue.push(7);
+    h_ok(&env, "rawpng");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"cloudflare-workers-ai\",\"id\":\"cfimg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_interactions_poll() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_interactions_poll");
+    h_ok(&env, "{\"id\":\"int1\",\"status\":\"in_progress\"}");
+    h_ok(&env, "{\"id\":\"int1\",\"status\":\"in_progress\"}");
+    h_ok(&env, "{\"id\":\"int1\",\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"aGk=\",\"mime_type\":\"image/png\"}]}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gimg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_interactions_failed() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_interactions_failed");
+    h_ok(&env, "{\"id\":\"int1\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gimg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_google_decode() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_google_decode");
+    h_ok(&env, "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"aGk=\"}}]},\"finishReason\":\"STOP\"}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gimg2\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_url_download() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_url_download");
+    h_ok(&env, "{\"data\":[{\"url\":\"https://cdn.example/x.png\"}]}");
+    h_ok(&env, "pngbytes");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"openrouter\",\"id\":\"oimg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_image_azure() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_azure");
+    h_ok(&env, "{\"data\":[{\"b64_json\":\"aGk=\"}]}");
+    h_show_json(h_image(&env, h_json(
+        "{\"model\":{\"providerID\":\"azure\",\"id\":\"aimg\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_decisions_ok() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("decisions_ok");
+    calls = Vec::new();
+    calls.push(GoDecisionCall {
+        url: go_s("https://api.typesafe.ai/v1/systemone"),
+        body: h_json("{\"q\":1}"),
+    });
+    answers = Vec::new();
+    answers.push(h_json(
+        "{\"type\":\"predicate\",\"name\":\"p\",\"probability\":0.5}"));
+    env[0].decision_queue.push(GoDecisionScript {
+        calls: calls, ok: true, answers: answers, has_usage: true,
+        usage: h_json("{\"input_tokens\":2}"), has_native: false,
+        native: JsonT::JNull, err_tag: go_s(""), err_message: go_s(""),
+    });
+    h_ok(&env, "{\"answers\":[]}");
+    h_show_json(h_decisions(&env, h_json(
+        "{\"model\":{\"providerID\":\"typesafe-ai\",\"id\":\"tdec\"},\"input\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"file\",\"data\":\"aGk=\",\"mime\":\"image/png\",\"filename\":\"x.png\"},{\"type\":\"json\",\"v\":1}],\"questions\":[{\"type\":\"predicate\",\"name\":\"p\",\"instructions\":\"?\"}]}")));
+    h_drain(&env);
+}
+
+fn h_run_decisions_send_error() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("decisions_send_error");
+    calls = Vec::new();
+    calls.push(GoDecisionCall {
+        url: go_s("https://api.typesafe.ai/v1/systemone"),
+        body: h_json("{\"q\":1}"),
+    });
+    env[0].decision_queue.push(GoDecisionScript {
+        calls: calls, ok: false, answers: Vec::new(), has_usage: false,
+        usage: JsonT::JNull, has_native: false, native: JsonT::JNull,
+        err_tag: go_s("InvalidRequest"), err_message: go_s("nope"),
+    });
+    h_err(&env, "internal", 500, "provider down");
+    h_show_json(h_decisions(&env, h_json(
+        "{\"model\":{\"providerID\":\"typesafe-ai\",\"id\":\"tdec\"},\"input\":[],\"questions\":[]}")));
+    h_drain(&env);
+}
+
+fn h_run_decisions_send_invalid_json() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("decisions_send_invalid_json");
+    calls = Vec::new();
+    calls.push(GoDecisionCall {
+        url: go_s("https://api.typesafe.ai/v1/systemone"),
+        body: h_json("{\"q\":1}"),
+    });
+    env[0].decision_queue.push(GoDecisionScript {
+        calls: calls, ok: false, answers: Vec::new(), has_usage: false,
+        usage: JsonT::JNull, has_native: false, native: JsonT::JNull,
+        err_tag: go_s("InvalidOutput"), err_message: go_s("bad"),
+    });
+    h_ok(&env, "not json");
+    h_show_json(h_decisions(&env, h_json(
+        "{\"model\":{\"providerID\":\"typesafe-ai\",\"id\":\"tdec\"},\"input\":[],\"questions\":[]}")));
+    h_drain(&env);
+}
+
+fn h_run_decisions_no_route() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("decisions_no_route");
+    h_show_json(h_decisions(&env, h_json(
+        "{\"model\":{\"providerID\":\"acme\",\"id\":\"acme-img\"},\"input\":[],\"questions\":[]}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_openai() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_openai");
+    ecalls = Vec::new();
+    ecalls.push(GoEmbeddingCall {
+        url: go_s("https://api.openai.com/v1/embeddings"),
+        headers: Vec::new(), body: h_json("{\"input\":[\"a\"]}"),
+    });
+    embeddings = Vec::new();
+    vector = Vec::new();
+    vector.push(f64_to_bits(0.5));
+    vector.push(f64_to_bits(0.25));
+    embeddings.push(vector);
+    env[0].embedding_queue.push(GoEmbeddingScript {
+        calls: ecalls, ok: true, embeddings: embeddings, has_usage: true,
+        has_input_tokens: true, input_tokens_bits: f64_to_bits(3.0),
+        has_total_tokens: true, total_tokens_bits: f64_to_bits(3.0),
+        has_native: false, native: JsonT::JNull, err_message: go_s(""),
+    });
+    h_ok(&env, "{\"data\":[]}");
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"emb1\"},\"values\":[\"a\",\"b\"],\"dimensions\":2}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_google() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_google");
+    embeddings = Vec::new();
+    vector = Vec::new();
+    vector.push(f64_to_bits(1.0));
+    embeddings.push(vector);
+    env[0].embedding_queue.push(GoEmbeddingScript {
+        calls: Vec::new(), ok: true, embeddings: embeddings,
+        has_usage: false, has_input_tokens: false, input_tokens_bits: 0,
+        has_total_tokens: false, total_tokens_bits: 0,
+        has_native: true, native: h_json("{\"x\":1}"),
+        err_message: go_s(""),
+    });
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gemb\"},\"input\":\"hello\"}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_vertex_token() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_vertex_token");
+    env[0].embedding_queue.push(GoEmbeddingScript {
+        calls: Vec::new(), ok: true, embeddings: Vec::new(),
+        has_usage: false, has_input_tokens: false, input_tokens_bits: 0,
+        has_total_tokens: false, total_tokens_bits: 0,
+        has_native: false, native: JsonT::JNull, err_message: go_s(""),
+    });
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"google-vertex\",\"id\":\"vemb2\"},\"values\":[\"a\"]}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_vertex_error() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_vertex_error");
+    env[0].vertex_queue.push(GoTextResult {
+        ok: false, text: go_s(""),
+        error: go_err_invalid(go_s("vertex not configured")),
+    });
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"google-vertex\",\"id\":\"vemb\"},\"values\":[\"a\"]}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_cohere() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_cohere");
+    embeddings = Vec::new();
+    vector = Vec::new();
+    vector.push(f64_to_bits(2.0));
+    embeddings.push(vector);
+    env[0].embedding_queue.push(GoEmbeddingScript {
+        calls: Vec::new(), ok: true, embeddings: embeddings,
+        has_usage: false, has_input_tokens: false, input_tokens_bits: 0,
+        has_total_tokens: false, total_tokens_bits: 0,
+        has_native: false, native: JsonT::JNull, err_message: go_s(""),
+    });
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"cohere\",\"id\":\"cemb\"},\"values\":[\"a\"],\"inputType\":\"search_query\"}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_azure() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_azure");
+    env[0].embedding_queue.push(GoEmbeddingScript {
+        calls: Vec::new(), ok: true, embeddings: Vec::new(),
+        has_usage: false, has_input_tokens: false, input_tokens_bits: 0,
+        has_total_tokens: false, total_tokens_bits: 0,
+        has_native: false, native: JsonT::JNull, err_message: go_s(""),
+    });
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"azure\",\"id\":\"aemb\"},\"values\":[\"a\"]}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_compatible_no_base() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_compatible_no_base");
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"acme\",\"id\":\"acme-emb\"},\"values\":[\"a\"]}")));
+    h_drain(&env);
+}
+
+fn h_run_embedding_unsupported() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("embedding_unsupported");
+    h_show_json(h_embedding(&env, h_json(
+        "{\"model\":{\"providerID\":\"minimax\",\"id\":\"mvid\"},\"values\":[\"a\"]}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_openai() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_openai");
+    env[0].random_queue.push(11);
+    h_ok(&env, "{\"text\":\"hello\",\"language\":\"en\",\"duration\":1.5,\"usage\":{\"input_tokens\":2}}");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"whisper-1\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"},\"language\":\"en\"}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_google() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_google");
+    h_ok(&env, "{\"text\":\"hola\",\"language\":\"es\"}");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gtr\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"}}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_deepgram() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_deepgram");
+    h_ok(&env, "{\"text\":\"hey\",\"duration\":2.0}");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"deepgram\",\"id\":\"dtr\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"},\"language\":\"en\"}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_assemblyai_poll() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_assemblyai_poll");
+    h_ok(&env, "{\"upload_url\":\"https://up.example/a\"}");
+    h_ok(&env, "{\"id\":\"job1\",\"status\":\"queued\"}");
+    h_ok(&env, "{\"id\":\"job1\",\"status\":\"processing\"}");
+    h_ok(&env, "{\"id\":\"job1\",\"status\":\"completed\",\"text\":\"done\",\"language_code\":\"EN\",\"audio_duration\":3}");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"assemblyai\",\"id\":\"atr\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"}}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_elevenlabs() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_elevenlabs");
+    env[0].random_queue.push(12);
+    h_ok(&env, "{\"text\":\"eleven\",\"language_code\":\"en\"}");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"elevenlabs\",\"id\":\"etr\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/mpeg\"}}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_validation() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_validation");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"whisper-1\"},\"audio\":{\"data\":\"aGk=\"},\"speakers\":0}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_sse() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_sse");
+    env[0].random_queue.push(13);
+    h_ok(&env, "data: {\"type\":\"transcript.text.delta\",\"delta\":\"he\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"hello\"}\n\n");
+    h_show_json(h_transcription(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"whisper-1\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"}}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_openai_raw() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_openai_raw");
+    h_ok(&env, "mp3bytes");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"tts-1\"},\"text\":\"hi\",\"voice\":\"alloy\",\"format\":\"mp3\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_openai_sse() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_openai_sse");
+    h_ok(&env, "data: {\"type\":\"speech.audio.delta\",\"audio\":\"aGk=\"}\n\ndata: {\"type\":\"speech.audio.done\"}\n\n");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-4o-mini-tts\"},\"text\":\"hi\",\"voice\":\"alloy\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_openai_sse_no_done() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_openai_sse_no_done");
+    h_ok(&env, "data: {\"type\":\"speech.audio.delta\",\"audio\":\"aGk=\"}\n\n");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-4o-mini-tts\"},\"text\":\"hi\",\"voice\":\"alloy\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_cartesia() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_cartesia");
+    h_ok(&env, "data: {\"type\":\"chunk\",\"data\":\"aGk=\"}\n\ndata: {\"type\":\"done\"}\n\n");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"cartesia\",\"id\":\"csp\"},\"text\":\"hi\",\"voice\":\"v1\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_google() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_google");
+    h_ok(&env, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"data\":\"aGk=\"}}]},\"finishReason\":\"STOP\"}]}\n\n");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gsp\"},\"text\":\"hi\",\"voice\":\"Kore\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_elevenlabs_timestamps() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_elevenlabs_timestamps");
+    h_ok(&env, "{\"audio_base64\":\"aGk=\",\"alignment\":null}\n");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"elevenlabs\",\"id\":\"esp\"},\"text\":\"hi\",\"voice\":\"v1\",\"timestamps\":true}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_xai_timestamps() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_xai_timestamps");
+    h_ok(&env, "{\"audio\":\"aGk=\",\"timestamps\":[]}");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xsp\"},\"text\":\"hi\",\"voice\":\"eve\",\"timestamps\":true}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_speed_invalid() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_speed_invalid");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"tts-1\"},\"text\":\"hi\",\"speed\":0}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_deepgram() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_deepgram");
+    h_ok(&env, "wavbytes");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"deepgram\",\"id\":\"dsp\"},\"text\":\"hi\",\"voice\":\"aura\",\"format\":\"wav\"}")));
+    h_drain(&env);
+}
+
+fn h_run_speech_empty() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_empty");
+    h_ok(&env, "");
+    h_show_speech(h_speech(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"tts-plain\"},\"text\":\"hi\",\"voice\":\"alloy\"}")));
+    h_drain(&env);
+}
+
+fn h_run_video_create_get_completed() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_create_get_completed");
+    env[0].desc_queue.push(go_s("d1"));
+    h_ok(&env, "{\"request_id\":\"req1\",\"status\":\"pending\"}");
+    h_ok(&env, "{\"status\":\"done\",\"video\":{\"url\":\"https://cdn.example/v.mp4\",\"duration\":5}}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xvid\"},\"prompt\":\"waves\",\"sessionID\":\"s1\"}")));
+    h_show_json(go_video_get(&env, go_s("video_d1")));
+    h_drain(&env);
+}
+
+fn h_run_video_get_running_failed() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_get_running_failed");
+    env[0].desc_queue.push(go_s("d2"));
+    h_ok(&env, "{\"request_id\":\"req2\",\"status\":\"pending\"}");
+    h_ok(&env, "{\"status\":\"pending\"}");
+    h_ok(&env, "{\"status\":\"failed\",\"error\":{\"message\":\"nope\"}}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xvid\"},\"prompt\":\"waves\"}")));
+    h_show_json(go_video_get(&env, go_s("video_d2")));
+    h_show_json(go_video_get(&env, go_s("video_d2")));
+    h_drain(&env);
+}
+
+fn h_run_video_create_minimax_failed() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_create_minimax_failed");
+    h_ok(&env, "{\"task_id\":\"t1\",\"task\":{\"status\":\"failed\",\"error\":\"bad\"}}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"minimax\",\"id\":\"mvid\"},\"prompt\":\"waves\"}")));
+    h_drain(&env);
+}
+
+fn h_run_video_create_no_id() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_create_no_id");
+    h_ok(&env, "{\"status\":\"pending\"}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xvid\"},\"prompt\":\"waves\"}")));
+    h_drain(&env);
+}
+
+fn h_run_video_get_unknown() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_get_unknown");
+    h_show_json(go_video_get(&env, go_s("video_nope")));
+    h_drain(&env);
+}
+
+fn h_run_video_cancel_google() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_cancel_google");
+    env[0].desc_queue.push(go_s("d3"));
+    h_ok(&env, "{\"id\":\"g1\",\"status\":\"in_progress\"}");
+    h_ok(&env, "{}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gvid\"},\"prompt\":\"waves\"}")));
+    h_show_json(go_video_cancel(&env, go_s("video_d3")));
+    h_drain(&env);
+}
+
+fn h_run_video_cancel_openrouter_unsupported() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_cancel_openrouter_unsupported");
+    env[0].desc_queue.push(go_s("d4"));
+    h_ok(&env, "{\"id\":\"o1\",\"status\":\"pending\"}");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"openrouter\",\"id\":\"ovid\"},\"prompt\":\"waves\"}")));
+    h_show_json(go_video_cancel(&env, go_s("video_d4")));
+    h_drain(&env);
+}
+
+fn h_run_video_download_redirect() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_download_redirect");
+    env[0].desc_queue.push(go_s("d5"));
+    h_ok(&env, "{\"request_id\":\"req5\",\"status\":\"pending\"}");
+    redirect_headers = Vec::new();
+    redirect_headers.push(go_pair(
+        go_s("location"), go_s("https://cdn.example/v.mp4")));
+    h_ok_headers(&env, 302, redirect_headers, "");
+    h_ok(&env, "videobytes");
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xvid\"},\"prompt\":\"waves\"}")));
+    h_show_download(go_video_download_url(
+        &env, go_s("video_d5"),
+        go_s("https://api.x.ai/v1/videos/req5/content")));
+    h_drain(&env);
+}
+
+fn h_run_video_service_create_get() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_service_create_get");
+    env[0].has_db = true;
+    env[0].desc_queue.push(go_s("d6"));
+    h_ok(&env, "{\"request_id\":\"req6\",\"status\":\"pending\"}");
+    env[0].vg_public_queue.push(GoOptJson {
+        has: true,
+        value: h_json("{\"id\":\"video_d6\",\"status\":\"completed\",\"blobs\":[{\"id\":\"b1\"}]}"),
+    });
+    h_show_json(h_video_create(&env, h_json(
+        "{\"model\":{\"providerID\":\"xai\",\"id\":\"xvid\"},\"prompt\":\"waves\",\"sessionID\":\"s1\",\"name\":\"clip\"}")));
+    h_show_json(go_video_get(&env, go_s("video_d6")));
+    h_drain(&env);
+}
+
+fn h_run_video_service_tick_status() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_service_tick_status");
+    env[0].has_db = true;
+    actions = Vec::new();
+    actions.push(GoVgTickAction {
+        kind: 0, id: go_s("video_d7"),
+        record: h_record("req7", "xai", "xvid"),
+    });
+    env[0].vg_tick_queue.push(actions);
+    h_ok(&env, "{\"status\":\"pending\",\"progress\":0.5,\"phase\":\"render\"}");
+    go_video_tick(&env);
+    str_println(go_s("result.ok"));
+    h_drain(&env);
+}
+
+fn h_run_video_service_tick_download() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_service_tick_download");
+    env[0].has_db = true;
+    actions = Vec::new();
+    actions.push(GoVgTickAction {
+        kind: 1, id: go_s("video_d8"),
+        record: h_record("req8", "xai", "xvid"),
+    });
+    env[0].vg_tick_queue.push(actions);
+    h_ok(&env, "{\"status\":\"done\",\"video\":{\"url\":\"data:video/mp4;base64,aGk=\",\"duration\":2}}");
+    go_video_tick(&env);
+    str_println(go_s("result.ok"));
+    h_drain(&env);
+}
+
+fn h_run_video_service_tick_cancel() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_service_tick_cancel");
+    env[0].has_db = true;
+    actions = Vec::new();
+    actions.push(GoVgTickAction {
+        kind: 2, id: go_s("video_d9"),
+        record: h_record("req9", "google", "gvid"),
+    });
+    env[0].vg_tick_queue.push(actions);
+    h_ok(&env, "{}");
+    go_video_tick(&env);
+    str_println(go_s("result.ok"));
+    h_drain(&env);
+}
+
+fn h_run_video_wait() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_wait");
+    env[0].has_db = true;
+    env[0].vg_public_queue.push(GoOptJson {
+        has: true,
+        value: h_json("{\"id\":\"video_d10\",\"status\":\"running\"}"),
+    });
+    env[0].vg_public_queue.push(GoOptJson {
+        has: true,
+        value: h_json("{\"id\":\"video_d10\",\"status\":\"completed\"}"),
+    });
+    let waited: GoOptJsonResult = go_video_wait(&env, go_s("video_d10"));
+    if waited.has {
+        str_println(go_cat(go_s("result.ok "),
+                           go_jto_string(&waited.value)));
+    } else {
+        str_println(go_s("result.none"));
+    };
+    h_drain(&env);
+}
+
+fn h_run_video_blob_download() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_blob_download");
+    env[0].has_db = true;
+    env[0].vg_public_queue.push(GoOptJson {
+        has: true,
+        value: h_json("{\"id\":\"video_d11\",\"status\":\"completed\",\"blobs\":[{\"id\":\"b1\"}]}"),
+    });
+    env[0].vg_blob_queue.push(go_opt_str_some(go_s("blobbytes")));
+    h_show_download(go_video_download(&env, go_s("video_d11")));
+    h_drain(&env);
+}
+
+fn h_run_video_service_cancel() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("video_service_cancel");
+    env[0].has_db = true;
+    env[0].vg_cancel_queue.push(true);
+    h_show_json(go_video_cancel(&env, go_s("video_d12")));
+    h_drain(&env);
+}
+
+fn h_run_image_job_lifecycle() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_job_lifecycle");
+    h_ok(&env, "{\"id\":\"int9\",\"status\":\"in_progress\"}");
+    h_ok(&env, "{\"id\":\"int9\",\"status\":\"in_progress\"}");
+    h_ok(&env, "{\"id\":\"int9\",\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"aGk=\",\"mime_type\":\"image/png\"}]}]}");
+    h_ok(&env, "{}");
+    job_payload = h_json(
+        "{\"model\":{\"providerID\":\"google\",\"id\":\"gimg\"},\"prompt\":\"cat\",\"id\":\"int9\"}");
+    h_show_json(go_image_job_start(&env, &job_payload));
+    h_show_json(go_image_job_status(&env, &job_payload));
+    h_show_json(go_image_job_result(&env, &job_payload));
+    h_show_json(go_image_job_cancel(&env, &job_payload));
+    h_drain(&env);
+}
+
+fn h_run_image_job_inline_unsupported() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("image_job_inline_unsupported");
+    h_show_json(h_image_job_start(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"img1\"},\"prompt\":\"cat\"}")));
+    h_drain(&env);
+}
+
+fn h_run_transcription_job_lifecycle() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("transcription_job_lifecycle");
+    h_ok(&env, "{\"upload_url\":\"https://up.example/a\"}");
+    h_ok(&env, "{\"id\":\"job9\",\"status\":\"queued\"}");
+    h_ok(&env, "{\"id\":\"job9\",\"status\":\"processing\"}");
+    h_ok(&env, "{\"id\":\"job9\",\"status\":\"completed\",\"text\":\"done\",\"language_code\":\"EN\",\"audio_duration\":3}");
+    job_payload = h_json(
+        "{\"model\":{\"providerID\":\"assemblyai\",\"id\":\"atr\"},\"audio\":{\"data\":\"aGk=\",\"mime\":\"audio/wav\"},\"id\":\"job9\"}");
+    h_show_json(go_transcription_job_start(&env, &job_payload));
+    h_show_json(go_transcription_job_status(&env, &job_payload));
+    h_show_json(go_transcription_job_result(&env, &job_payload));
+    h_show_json(go_transcription_job_cancel(&env, &job_payload));
+    h_drain(&env);
+}
+
+fn h_run_speech_job_unsupported() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("speech_job_unsupported");
+    h_show_json(h_speech_job(&env, h_json(
+        "{\"model\":{\"providerID\":\"openai\",\"id\":\"tts-1\"},\"text\":\"hi\"}")));
+    h_drain(&env);
+}
+
+fn h_run_files_openai() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("files_openai");
+    env[0].random_queue.push(21);
+    h_ok(&env, "{\"id\":\"file1\"}");
+    h_ok(&env, "filebytes");
+    h_ok(&env, "{\"deleted\":true}");
+    file_ref = h_ref("openai", "gpt-x");
+    h_show_json(go_files_upload(&env, &file_ref, go_s("a.txt"),
+                                go_s("text/plain"), go_s("assistants"),
+                                go_s("hello")));
+    h_show_download(go_files_download(&env, &file_ref, go_s("file1")));
+    h_show_json(go_files_delete(&env, &file_ref, go_s("file1")));
+    h_drain(&env);
+}
+
+fn h_run_files_google() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("files_google");
+    upload_headers = Vec::new();
+    upload_headers.push(go_pair(go_s("x-goog-upload-url"),
+                                go_s("https://upload.example/s1")));
+    h_ok_headers(&env, 200, upload_headers, "");
+    h_ok(&env, "{\"file\":{\"name\":\"files/f1\"}}");
+    h_ok(&env, "gfilebytes");
+    h_ok(&env, "{\"deleted\":true}");
+    file_ref = h_ref("google", "gchat");
+    h_show_json(go_files_upload(&env, &file_ref, go_s("a.txt"),
+                                go_s("text/plain"), go_s("assistants"),
+                                go_s("hello")));
+    h_show_download(go_files_download(&env, &file_ref, go_s("f1")));
+    h_show_json(go_files_delete(&env, &file_ref, go_s("f1")));
+    h_drain(&env);
+}
+
+fn h_run_voice_models() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_models");
+    let models: Vec<GoVoiceModel> = go_voice_models(&env);
+    let i: i64 = 0;
+    while i < len(models) {
+        let available: Str = go_s("false");
+        if models[i].available { available = go_s("true"); };
+        str_println(go_cat4(
+            go_cat3(go_s("result.model "), models[i].model, go_s("|")),
+            go_cat3(models[i].name, go_s("|"),
+                    models[i].engine.engine_id),
+            go_cat3(go_s("|"), models[i].provider, go_s("|")),
+            go_cat3(go_join(&models[i].transports, go_s(",")),
+                    go_s("|"), available)));
+        i = i + 1;
+    }
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_realtime_ephemeral() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_realtime_ephemeral");
+    h_ok(&env, "{\"value\":\"ek_1\",\"expires_at\":1700000060}");
+    h_show_json(h_voice_connect(
+        &env, "rt1",
+        go_opt_json_some(h_json("{\"voice\":\"alloy\"}")),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_realtime_webrtc() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_realtime_webrtc");
+    env[0].random_queue.push(31);
+    h_ok(&env, "answer-sdp");
+    h_show_json(h_voice_connect(
+        &env, "rt1", go_opt_json_none(),
+        h_json("{\"type\":\"webrtc\",\"sdp\":\"offer-sdp\",\"dcid\":3}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_live() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_live");
+    h_ok(&env, "{\"transport\":{\"sdp\":\"live-sdp\"}}");
+    h_show_json(h_voice_connect(
+        &env, "live1", go_opt_json_none(),
+        h_json("{\"type\":\"webrtc\",\"sdp\":\"offer\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_xai_ephemeral() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_xai_ephemeral");
+    h_ok(&env, "{\"value\":\"xek_1\",\"expires_at\":1700000060}");
+    h_show_json(h_voice_connect(
+        &env, "xrt", go_opt_json_none(),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_gemini_ephemeral() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_gemini_ephemeral");
+    h_ok(&env, "{\"name\":\"auth_tokens/t1\"}");
+    h_show_json(h_voice_connect(
+        &env, "gemini-rt",
+        go_opt_json_some(h_json("{\"voice\":\"Kore\"}")),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_custom_direct() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_custom_direct");
+    h_show_json(h_voice_connect(
+        &env, "acme/acme-rt", go_opt_json_none(),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_unsupported_model() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_unsupported_model");
+    h_show_json(h_voice_connect(
+        &env, "nope", go_opt_json_none(),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_voice_connect_missing_key() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("voice_connect_missing_key");
+    env = go_env_new();
+    env[0].catalog = h_catalog();
+    h_show_json(h_voice_connect(
+        &env, "rt1", go_opt_json_none(),
+        h_json("{\"type\":\"websocket\"}")));
+    h_drain(&env);
+}
+
+fn h_run_configure() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("configure");
+    go_configure(&env);
+    str_println(go_s("result.ok"));
+    h_drain(&env);
+}
+
+fn h_run_helpers() {
+    let env: Vec<GoEnv> = h_env();
+    let calls: Vec<GoDecisionCall> = Vec::new();
+    let ecalls: Vec<GoEmbeddingCall> = Vec::new();
+    let answers: Vec<JsonT> = Vec::new();
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let vector: Vec<u64> = Vec::new();
+    let actions: Vec<GoVgTickAction> = Vec::new();
+    let job_payload: JsonT = JsonT::JNull;
+    let file_ref: GoModelRef = h_ref("", "");
+    let redirect_headers: Vec<GoPair> = Vec::new();
+    let upload_headers: Vec<GoPair> = Vec::new();
+    h_case("helpers");
+    str_println(go_cat(go_s("result.origin "),
+                       go_origin_of(go_s(
+                           "HTTPS://User@Example.COM:443/a?b#c"))));
+    str_println(go_cat(go_s("result.origin_ipv6 "),
+                       go_origin_of(go_s("http://[::1]:8080/a"))));
+    str_println(go_cat(go_s("result.resolve_rel "), h_opt(
+        go_resolve_location(go_s("https://a.example/x/y/z"),
+                            go_s("../w?q=1")))));
+    str_println(go_cat(go_s("result.resolve_root "), h_opt(
+        go_resolve_location(go_s("https://a.example/x"),
+                            go_s("/root")))));
+    str_println(go_cat(go_s("result.resolve_scheme_rel "), h_opt(
+        go_resolve_location(go_s("https://a.example/x"),
+                            go_s("//b.example/y")))));
+    str_println(go_cat(go_s("result.iso "),
+                       go_iso8601_of_ms(1700000000123)));
+    str_println(go_cat(go_s("result.ws "),
+                       go_ws_url(go_s("https://api.example/v1/"))));
+    str_println(go_cat(go_s("result.strip "),
+                       go_strip_version_suffix(go_s(
+                           "wss://api.example/v1beta"))));
+    let query_fields: Vec<GoQueryField> = Vec::new();
+    let ab_values: Vec<Str> = Vec::new();
+    ab_values.push(go_s("1"));
+    ab_values.push(go_s("2"));
+    query_fields.push(GoQueryField {
+        name: go_s("a b"), values: ab_values,
+    });
+    let c_values: Vec<Str> = Vec::new();
+    c_values.push(go_s("x/y"));
+    query_fields.push(GoQueryField {
+        name: go_s("c"), values: c_values,
+    });
+    str_println(go_cat(go_s("result.query "),
+                       go_query_string(&query_fields)));
+    let base_fields: Vec<GoQueryField> = Vec::new();
+    let one: Vec<Str> = Vec::new();
+    one.push(go_s("1"));
+    base_fields.push(GoQueryField { name: go_s("a"), values: one });
+    let two: Vec<Str> = Vec::new();
+    two.push(go_s("2"));
+    base_fields.push(GoQueryField { name: go_s("b"), values: two });
+    let overlay_fields: Vec<GoQueryField> = Vec::new();
+    let three: Vec<Str> = Vec::new();
+    three.push(go_s("3"));
+    overlay_fields.push(GoQueryField {
+        name: go_s("a"), values: three,
+    });
+    let applied: Vec<GoQueryField> =
+        go_apply_query_fields(&base_fields, &overlay_fields);
+    str_println(go_cat(go_s("result.apply_query "),
+                       go_query_string(&applied)));
+    let append_fields: Vec<GoQueryField> = Vec::new();
+    let one2: Vec<Str> = Vec::new();
+    one2.push(go_s("1"));
+    append_fields.push(GoQueryField { name: go_s("a"), values: one2 });
+    str_println(go_cat(go_s("result.append_query "),
+                       go_append_query(go_s("/x?y=1"), &append_fields)));
+    let questions: Vec<PmdQuestion> = h_questions(h_json(
+        "{\"questions\":[{\"type\":\"predicate\",\"name\":\"p\",\"instructions\":\"?\",\"criteria\":{\"true\":\"yes\",\"false\":\"no\"}},{\"type\":\"choice\",\"name\":\"c\",\"instructions\":\"pick\",\"choices\":[\"a\",{\"value\":\"b\",\"description\":\"bee\"}]},{\"type\":\"score\",\"name\":\"s\",\"instructions\":\"rate\",\"labels\":[\"low\",\"high\"]}]}"));
+    str_println(go_cat(go_s("result.questions "),
+                       go_i64(len(questions))));
+    let parts: Vec<PmdDecisionPart> = h_parts(h_json(
+        "{\"input\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"file\",\"data\":\"aGk=\",\"mime\":\"image/png\"},{\"type\":\"other\",\"v\":1}]}"));
+    str_println(go_cat(go_s("result.parts "), go_i64(len(parts))));
+    let pred: PmdAnswer = pmd_answer_blank();
+    pred.kind = 0;
+    pred.name = go_s("p");
+    pred.probability_bits = f64_to_bits(0.5);
+    let pred_json: JsonT = go_answer_json(&pred);
+    str_println(go_cat(go_s("result.answer_pred "),
+                       go_jto_string(&pred_json)));
+    let choice: PmdAnswer = pmd_answer_blank();
+    choice.kind = 1;
+    choice.name = go_s("c");
+    choice.choice = go_s("a");
+    choice.probabilities.push(PmdProb {
+        value: go_s("a"), bits: f64_to_bits(0.75),
+    });
+    choice.probabilities.push(PmdProb {
+        value: go_s("b"), bits: f64_to_bits(0.25),
+    });
+    choice.confidence_bits = f64_to_bits(0.75);
+    let choice_json: JsonT = go_answer_json(&choice);
+    str_println(go_cat(go_s("result.answer_choice "),
+                       go_jto_string(&choice_json)));
+    let score: PmdAnswer = pmd_answer_blank();
+    score.kind = 2;
+    score.name = go_s("s");
+    score.score_bits = f64_to_bits(1.5);
+    score.score_probabilities.push(PmdScoreProb {
+        value: 0, label: go_s("low"), bits: f64_to_bits(0.25),
+    });
+    score.score_probabilities.push(PmdScoreProb {
+        value: 1, label: go_s("high"), bits: f64_to_bits(0.75),
+    });
+    score.confidence_bits = f64_to_bits(0.75);
+    let score_json: JsonT = go_answer_json(&score);
+    str_println(go_cat(go_s("result.answer_score "),
+                       go_jto_string(&score_json)));
+    let progress: GoProgress = h_progress(h_json(
+        "{\"queue_position\":2,\"phase\":\"render\",\"progress\":0.5,\"eta\":9,\"previewUrls\":[\"u1\",\"u2\"]}"));
+    str_println(go_cat(go_s("result.progress "),
+                       go_progress_render(&progress)));
+    let unavailable: GoGenError =
+        go_err_unavailable(go_s("down"), true, go_s("x"));
+    let pair: GoReasonMessage =
+        go_gen_error_reason_message(&unavailable);
+    str_println(go_cat3(go_s("result.reason "), pair.reason,
+                        go_cat(go_s(" "), pair.message)));
+    h_drain(&env);
+}
+
+fn main() {
+    h_run_text_no_model();
+    h_run_text_with_model();
+    h_run_text_missing_model();
+    h_run_text_wrong_type();
+    h_run_image_openai_ok();
+    h_run_image_edits_multipart();
+    h_run_image_sse();
+    h_run_image_retry_rate_limit();
+    h_run_image_missing();
+    h_run_image_wrong_type();
+    h_run_image_variant_missing();
+    h_run_image_keyless_local();
+    h_run_image_cloudflare_flux();
+    h_run_image_interactions_poll();
+    h_run_image_interactions_failed();
+    h_run_image_google_decode();
+    h_run_image_url_download();
+    h_run_image_azure();
+    h_run_decisions_ok();
+    h_run_decisions_send_error();
+    h_run_decisions_send_invalid_json();
+    h_run_decisions_no_route();
+    h_run_embedding_openai();
+    h_run_embedding_google();
+    h_run_embedding_vertex_token();
+    h_run_embedding_vertex_error();
+    h_run_embedding_cohere();
+    h_run_embedding_azure();
+    h_run_embedding_compatible_no_base();
+    h_run_embedding_unsupported();
+    h_run_transcription_openai();
+    h_run_transcription_google();
+    h_run_transcription_deepgram();
+    h_run_transcription_assemblyai_poll();
+    h_run_transcription_elevenlabs();
+    h_run_transcription_validation();
+    h_run_transcription_sse();
+    h_run_speech_openai_raw();
+    h_run_speech_openai_sse();
+    h_run_speech_openai_sse_no_done();
+    h_run_speech_cartesia();
+    h_run_speech_google();
+    h_run_speech_elevenlabs_timestamps();
+    h_run_speech_xai_timestamps();
+    h_run_speech_speed_invalid();
+    h_run_speech_deepgram();
+    h_run_speech_empty();
+    h_run_video_create_get_completed();
+    h_run_video_get_running_failed();
+    h_run_video_create_minimax_failed();
+    h_run_video_create_no_id();
+    h_run_video_get_unknown();
+    h_run_video_cancel_google();
+    h_run_video_cancel_openrouter_unsupported();
+    h_run_video_download_redirect();
+    h_run_video_service_create_get();
+    h_run_video_service_tick_status();
+    h_run_video_service_tick_download();
+    h_run_video_service_tick_cancel();
+    h_run_video_wait();
+    h_run_video_blob_download();
+    h_run_video_service_cancel();
+    h_run_image_job_lifecycle();
+    h_run_image_job_inline_unsupported();
+    h_run_transcription_job_lifecycle();
+    h_run_speech_job_unsupported();
+    h_run_files_openai();
+    h_run_files_google();
+    h_run_voice_models();
+    h_run_voice_connect_realtime_ephemeral();
+    h_run_voice_connect_realtime_webrtc();
+    h_run_voice_connect_live();
+    h_run_voice_connect_xai_ephemeral();
+    h_run_voice_connect_gemini_ephemeral();
+    h_run_voice_connect_custom_direct();
+    h_run_voice_connect_unsupported_model();
+    h_run_voice_connect_missing_key();
+    h_run_configure();
+    h_run_helpers();
+}
