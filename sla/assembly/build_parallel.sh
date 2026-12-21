@@ -38,7 +38,7 @@ build_unit() {
     || { echo "unit$i DUMP FAILED" > "$WORK/obj/unit$i.log"; tail -3 "$WORK/obj/unit$i.dump.err" >> "$WORK/obj/unit$i.log"; return 1; }
   local t1=$(date +%s.%N)
   python3 "$REPO/sla/assembly/strip_stubs.py" "$sa" "$sax" $stubs >> "$WORK/obj/unit$i.log" 2>&1
-  SA_NO_INLINE=1 "$SA" build-asm "$sax" --object -o "$s" > "$WORK/obj/unit$i.build.err" 2>&1 \
+  SA_NO_INLINE=1 "$SA" build-asm "$sax" --object --fn-size-error "${FN_SIZE_ERROR:-5000}" -o "$s" > "$WORK/obj/unit$i.build.err" 2>&1 \
     || { echo "unit$i BUILD FAILED" >> "$WORK/obj/unit$i.log"; tail -5 "$WORK/obj/unit$i.build.err" >> "$WORK/obj/unit$i.log"; return 1; }
   local t2=$(date +%s.%N)
   as -o "$o" "$s" || { echo "unit$i AS FAILED" >> "$WORK/obj/unit$i.log"; return 1; }
