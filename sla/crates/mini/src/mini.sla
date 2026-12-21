@@ -1862,13 +1862,12 @@ fn mn_render(host: &MnHost, width: i64, height: i64, state: &MnState) -> Str {
     return mn_join(lines, mn_s("\r\n"));
 }
 
-fn mn_replay_on_resize(state: MnState) -> MnState {
-    if !state.options.replay { return state; };
+fn mn_replay_on_resize(state: &MnState) {
+    if !state.options.replay { return; };
     let limit: i64 = mn_default_replay_limit();
     match state.options.replay_limit { Some(v) => { limit = v; }, None => { } };
-    let out: MnState = state;
-    out.entries = mn_take_last_entries(limit, &state.entries);
-    return out;
+        state.entries = mn_take_last_entries(limit, &state.entries);
+    return;
 }
 
 // ---------- key handling ----------
@@ -1938,7 +1937,7 @@ fn mn_codepoints(s: Str) -> Vec<Str> {
 
 fn mn_cp_len(s: Str) -> i64 { return len(tu_codepoints(s)); }
 
-fn mn_insert_at_cursor(state: MnState, text: Str) -> MnState {
+fn mn_insert_at_cursor(state: &MnState, text: Str) {
     let chars: Vec<Str> = mn_codepoints(state.input);
     let before: Str = mn_s("");
     let after: Str = mn_s("");
@@ -1948,12 +1947,11 @@ fn mn_insert_at_cursor(state: MnState, text: Str) -> MnState {
         else { after = mn_cat(after, chars[i]); };
         i = i + 1;
     }
-    let out: MnState = state;
-    out.input = mn_cat3(before, text, after);
-    out.cursor = state.cursor + mn_cp_len(text);
-    out.exit_armed = false;
-    out.interrupt_armed = false;
-    return out;
+        state.input = mn_cat3(before, text, after);
+    state.cursor = state.cursor + mn_cp_len(text);
+    state.exit_armed = false;
+    state.interrupt_armed = false;
+    return;
 }
 
 fn mn_history_appended(state: &MnState, text: Str) -> Vec<Str> {
@@ -1963,17 +1961,17 @@ fn mn_history_appended(state: &MnState, text: Str) -> Vec<Str> {
     history.push(text);
     return mn_take_last_strs(mn_history_limit(), &history);
 }
-fn mn_push_history(state: MnState, text: Str) -> MnState {
-    if mn_len(mn_trim(text)) == 0 { return state; };
+fn mn_push_history(state: &MnState, text: Str) {
+    if mn_len(mn_trim(text)) == 0 { return; };
     if len(state.history) > 0 && mn_eq(state.history[len(state.history) - 1], text) {
         state.history_index = None;
         state.history_draft = mn_s("");
-        return state;
+        return;
     };
     state.history = mn_history_appended(&state, text);
     state.history_index = None;
     state.history_draft = mn_s("");
-    return state;
+    return;
 }
 
 fn mn_attachment_label(state: &MnState, uri: Str, name: Option<Str>) -> Option<Str> {
@@ -1988,7 +1986,7 @@ fn mn_attachment_label(state: &MnState, uri: Str, name: Option<Str>) -> Option<S
     return pa_label_for(&state.attachments, uri);
 }
 
-fn mn_attach_file(state: MnState, uri: Str, name: Option<Str>, path: Option<Str>) -> MnState {
+fn mn_attach_file(state: &MnState, uri: Str, name: Option<Str>, path: Option<Str>) {
     let label_opt: Option<Str> = mn_attachment_label(&state, uri, name);
     let label: Str = mn_s("");
     let has: bool = false;
@@ -1996,12 +1994,12 @@ fn mn_attach_file(state: MnState, uri: Str, name: Option<Str>, path: Option<Str>
         Some(l) => { label = l; has = true; },
         None => { }
     };
-    if !has { return state; };
+    if !has { return; };
     let start: i64 = state.cursor;
-    let out: MnState = mn_insert_at_cursor(state, mn_cat(label, mn_s(" ")));
+    mn_insert_at_cursor(state, mn_cat(label, mn_s(" ")));
     let attachments: Vec<PaFileChip> = Vec::new();
     let i: i64 = 0;
-    while i < len(out.attachments) { attachments.push(out.attachments[i]); i = i + 1; }
+    while i < len(state.attachments) { attachments.push(state.attachments[i]); i = i + 1; }
     attachments.push(PaFileChip {
         uri: uri,
         name: name,
@@ -2010,8 +2008,8 @@ fn mn_attach_file(state: MnState, uri: Str, name: Option<Str>, path: Option<Str>
         start: start,
         stop: start + mn_len(label),
     });
-    out.attachments = attachments;
-    return out;
+    state.attachments = attachments;
+    return;
 }
 
 fn mn_sync_attachments(input: Str, attachments: &Vec<PaFileChip>) -> Vec<PaFileChip> {
@@ -2045,12 +2043,12 @@ fn mn_sync_attachments(input: Str, attachments: &Vec<PaFileChip>) -> Vec<PaFileC
     return kept;
 }
 
-fn mn_paste_text(host: &MnHost, state: MnState, text_in: Str) -> MnState {
+fn mn_paste_text(host: &MnHost, state: &MnState, text_in: Str) {
     let text: Str = mn_clean_text(text_in);
-    if mn_len(text) == 0 { return state; };
+    if mn_len(text) == 0 { return; };
     let shell: bool = false;
     match state.mode { MnMode::MnShell => { shell = true; }, MnMode::MnNormal => { } };
-    if shell { return mn_insert_at_cursor(state, text); };
+    if shell { mn_insert_at_cursor(state, text); return; };
     let resolved: Option<Vec<PaAttachment>> = pa_resolve_pasted(&host.pa, false, text);
     let attachments: Vec<PaAttachment> = Vec::new();
     let has: bool = false;
@@ -2058,27 +2056,25 @@ fn mn_paste_text(host: &MnHost, state: MnState, text_in: Str) -> MnState {
         Some(a) => { attachments = a; has = true; },
         None => { }
     };
-    if !has { return mn_insert_at_cursor(state, text); };
-    let out: MnState = state;
-    let i: i64 = 0;
+    if !has { mn_insert_at_cursor(state, text); return; };
+        let i: i64 = 0;
     while i < len(attachments) {
         match attachments[i] {
             PaAttachment::PaSvgText(content, _filename) => {
-                out = mn_insert_at_cursor(out, content);
+                mn_insert_at_cursor(state, content);
             },
             PaAttachment::PaFileData(uri, filename, path) => {
-                out = mn_attach_file(out, uri, Some(filename), Some(path));
+                mn_attach_file(state, uri, Some(filename), Some(path));
             }
         };
         i = i + 1;
     }
-    return out;
+    return;
 }
 
-fn mn_paste_clipboard(host: &MnHost, state: MnState) -> MnState {
+fn mn_paste_clipboard(host: &MnHost, state: &MnState) {
     let clip: Option<PaClipboard> = pa_read_clipboard(&host.pa);
-    let out: MnState = state;
-    match clip {
+        match clip {
         Some(c) => {
             match c {
                 PaClipboard::PaImage(mime, data) => {
@@ -2088,21 +2084,21 @@ fn mn_paste_clipboard(host: &MnHost, state: MnState) -> MnState {
                         MnMode::MnNormal => { }
                     };
                     if shell {
-                        out.notice = mn_s("image attachments are unavailable in shell mode");
+                        state.notice = mn_s("image attachments are unavailable in shell mode");
                     } else {
-                        out = mn_attach_file(state,
+                        mn_attach_file(state,
                             mn_cat3(mn_s("data:"), mn_cat(mime, mn_s(";base64,")), data),
                             Some(mn_s("clipboard")), None);
                     };
                 },
                 PaClipboard::PaText(text) => {
-                    out = mn_paste_text(host, state, text);
+                    mn_paste_text(host, state, text);
                 }
             };
         },
         None => { }
     };
-    return out;
+    return;
 }
 
 fn mn_mint_msg_id(template: Str, seq: i64) -> Str {
@@ -2117,8 +2113,8 @@ fn mn_mint_msg_id(template: Str, seq: i64) -> Str {
     return mn_cat(mn_sub(template, 0, mn_len(template) - mn_len(tail)), tail);
 }
 
-fn mn_submit(host: &MnHost, state: MnState,
-             message_id: Option<Str>, admitted_at: Option<i64>) -> MnStepResult {
+fn mn_submit(host: &MnHost, state: &MnState,
+             message_id: Option<Str>, admitted_at: Option<i64>) -> MnAction {
     let text: Str = state.input;
     if mn_len(mn_trim(text)) == 0 {
         let message: Str = mn_s("empty prompt ignored");
@@ -2126,28 +2122,25 @@ fn mn_submit(host: &MnHost, state: MnState,
             MnPhase::MnRunning => { message = mn_s("waiting for current response"); },
             MnPhase::MnIdle => { }
         };
-        let out: MnState = state;
-        out.notice = message;
-        return MnStepResult { state: out, action: MnAction::MnStatus(message) };
+                state.notice = message;
+        return MnAction::MnStatus(message) ;
     };
     let shell: bool = false;
     match state.mode { MnMode::MnShell => { shell = true; }, MnMode::MnNormal => { } };
     if !shell && mn_is_exit_command(text) {
-        return MnStepResult { state: state, action: MnAction::MnExit };
+        return MnAction::MnExit ;
     };
     if !shell && mn_is_settings_command(text) {
-        let out: MnState = state;
-        out.input = mn_s("");
-        out.cursor = 0;
-        out.attachments = Vec::new();
-        return MnStepResult { state: out, action: MnAction::MnSettings };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.attachments = Vec::new();
+        return MnAction::MnSettings ;
     };
     if !shell && mn_is_editor_command(text) {
-        let out: MnState = state;
-        out.input = mn_s("");
-        out.cursor = 0;
-        out.attachments = Vec::new();
-        return MnStepResult { state: out, action: MnAction::MnEditor };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.attachments = Vec::new();
+        return MnAction::MnEditor ;
     };
     if !shell && mn_is_new_command(text) {
         let fresh: MnSession = MnSession {
@@ -2160,40 +2153,33 @@ fn mn_submit(host: &MnHost, state: MnState,
             model: state.session.model,
             messages: Vec::new(),
         };
-        let out: MnState = state;
-        out.session = fresh;
-        out.input = mn_s("");
-        out.cursor = 0;
-        out.first = true;
-        out.entries = Vec::new();
-        out.history = Vec::new();
-        out.history_index = None;
-        out.history_draft = mn_s("");
-        out.notice = mn_s("");
-        out.attachments = Vec::new();
-        return MnStepResult { state: out, action: MnAction::MnNewSession };
+                state.session = fresh;
+        state.input = mn_s("");
+        state.cursor = 0;
+        state.first = true;
+        state.entries = Vec::new();
+        state.history = Vec::new();
+        state.history_index = None;
+        state.history_draft = mn_s("");
+        state.notice = mn_s("");
+        state.attachments = Vec::new();
+        return MnAction::MnNewSession ;
     };
     if !shell && mn_is_compact_command(text) {
-        let cleared: MnState = state;
-        cleared.input = mn_s("");
-        cleared.cursor = 0;
-        cleared.attachments = Vec::new();
-        return MnStepResult {
-            state: mn_push_history(cleared, text),
-            action: MnAction::MnCompact,
-        };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.attachments = Vec::new();
+        mn_push_history(state, text);
+            return MnAction::MnCompact;
     };
     if !shell && mn_is_goal_command(text) {
-        let cleared: MnState = state;
-        cleared.input = mn_s("");
-        cleared.cursor = 0;
-        cleared.first = false;
-        cleared.notice = mn_s("");
-        cleared.attachments = Vec::new();
-        return MnStepResult {
-            state: mn_push_history(cleared, text),
-            action: MnAction::MnSubmit(text),
-        };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.first = false;
+        state.notice = mn_s("");
+        state.attachments = Vec::new();
+        mn_push_history(state, text);
+            return MnAction::MnSubmit(text);
     };
     if shell {
         let entries: Vec<MnEntry> = Vec::new();
@@ -2203,18 +2189,15 @@ fn mn_submit(host: &MnHost, state: MnState,
             kind: MnEntryKind::MnSystem,
             text: mn_cat(mn_s("$ "), text),
         });
-        let cleared: MnState = state;
-        cleared.input = mn_s("");
-        cleared.cursor = 0;
-        cleared.first = false;
-        cleared.notice = mn_s("");
-        cleared.mode = MnMode::MnNormal;
-        cleared.attachments = Vec::new();
-        cleared.entries = entries;
-        return MnStepResult {
-            state: mn_push_history(cleared, text),
-            action: MnAction::MnShellSubmit(text),
-        };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.first = false;
+        state.notice = mn_s("");
+        state.mode = MnMode::MnNormal;
+        state.attachments = Vec::new();
+        state.entries = entries;
+        mn_push_history(state, text);
+            return MnAction::MnShellSubmit(text);
     };
     let files: Vec<PaFileChip> = mn_sync_attachments(text, &state.attachments);
     let files_json: Option<Vec<Json>> = pa_files_json(&host.pa, &files);
@@ -2232,8 +2215,7 @@ fn mn_submit(host: &MnHost, state: MnState,
         Some(t) => { msg.time_created = t; },
         None => { msg.time_created = host.now_ms; }
     };
-    let out: MnState = state;
-    mn_session_add_message(&out.session, msg);
+        mn_session_add_message(&state.session, msg);
     let entries: Vec<MnEntry> = Vec::new();
     let i: i64 = 0;
     while i < len(state.entries) { entries.push(state.entries[i]); i = i + 1; }
@@ -2241,37 +2223,33 @@ fn mn_submit(host: &MnHost, state: MnState,
     let imgs: Vec<MnEntry> = mn_user_image_entries(files_json);
     let j: i64 = 0;
     while j < len(imgs) { entries.push(imgs[j]); j = j + 1; }
-    out.input = mn_s("");
-    out.cursor = 0;
-    out.first = false;
-    out.notice = mn_s("");
-    out.attachments = Vec::new();
-    out.entries = entries;
-    return MnStepResult {
-        state: mn_push_history(out, text),
-        action: MnAction::MnSubmit(text),
-    };
+    state.input = mn_s("");
+    state.cursor = 0;
+    state.first = false;
+    state.notice = mn_s("");
+    state.attachments = Vec::new();
+    state.entries = entries;
+    mn_push_history(state, text);
+            return MnAction::MnSubmit(text);
 }
 
-fn mn_request_exit(state: MnState) -> MnStepResult {
+fn mn_request_exit(state: &MnState) -> MnAction {
     if mn_len(state.input) != 0 {
-        let out: MnState = state;
-        out.input = mn_s("");
-        out.cursor = 0;
-        out.exit_armed = false;
-        out.attachments = Vec::new();
-        return MnStepResult { state: out, action: MnAction::MnContinue };
+                state.input = mn_s("");
+        state.cursor = 0;
+        state.exit_armed = false;
+        state.attachments = Vec::new();
+        return MnAction::MnContinue ;
     };
     if state.exit_armed {
-        return MnStepResult { state: state, action: MnAction::MnExit };
+        return MnAction::MnExit ;
     };
-    let out: MnState = state;
-    out.exit_armed = true;
-    out.interrupt_armed = false;
-    return MnStepResult { state: out, action: MnAction::MnContinue };
+        state.exit_armed = true;
+    state.interrupt_armed = false;
+    return MnAction::MnContinue ;
 }
 
-fn mn_delete_word_before(state: MnState) -> MnState {
+fn mn_delete_word_before(state: &MnState) {
     let chars: Vec<Str> = mn_codepoints(state.input);
     // kept = rev(drop_word(drop_spaces(rev before)))
     let idx: i64 = state.cursor;
@@ -2284,44 +2262,37 @@ fn mn_delete_word_before(state: MnState) -> MnState {
     let after: Str = mn_s("");
     let j: i64 = state.cursor;
     while j < len(chars) { after = mn_cat(after, chars[j]); j = j + 1; }
-    let out: MnState = state;
-    out.input = mn_cat(kept, after);
-    out.cursor = idx;
-    return out;
+        state.input = mn_cat(kept, after);
+    state.cursor = idx;
+    return;
 }
 
-fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
+fn mn_step(host: &MnHost, state: &MnState, key: MnKey) -> MnAction {
     match key {
         MnKey::MnEof => {
-            return MnStepResult { state: state, action: MnAction::MnExit };
+            return MnAction::MnExit ;
         },
         MnKey::MnPaste(text) => {
             if mn_len(text) == 0 {
-                return MnStepResult {
-                    state: mn_paste_clipboard(host, state),
-                    action: MnAction::MnContinue,
-                };
+                mn_paste_clipboard(host, state);
+            return MnAction::MnContinue;
             };
-            return MnStepResult {
-                state: mn_paste_text(host, state, text),
-                action: MnAction::MnContinue,
-            };
+            mn_paste_text(host, state, text);
+            return MnAction::MnContinue;
         },
         MnKey::MnTab => {
-            return MnStepResult { state: state, action: MnAction::MnContinue };
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlX => {
-            return MnStepResult { state: state, action: MnAction::MnContinue };
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlA => {
-            let out: MnState = state;
-            out.cursor = 0;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = 0;
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlE => {
-            let out: MnState = state;
-            out.cursor = mn_cp_len(state.input);
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = mn_cp_len(state.input);
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlK => {
             let chars: Vec<Str> = mn_codepoints(state.input);
@@ -2331,9 +2302,8 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 if i < state.cursor { kept = mn_cat(kept, chars[i]); };
                 i = i + 1;
             }
-            let out: MnState = state;
-            out.input = kept;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.input = kept;
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlU => {
             let chars: Vec<Str> = mn_codepoints(state.input);
@@ -2343,34 +2313,29 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 if i >= state.cursor { kept = mn_cat(kept, chars[i]); };
                 i = i + 1;
             }
-            let out: MnState = state;
-            out.input = kept;
-            out.cursor = 0;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.input = kept;
+            state.cursor = 0;
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlW => {
-            return MnStepResult {
-                state: mn_delete_word_before(state),
-                action: MnAction::MnContinue,
-            };
+            mn_delete_word_before(state);
+            return MnAction::MnContinue;
         },
         MnKey::MnWordLeft => {
             let chars: Vec<Str> = mn_codepoints(state.input);
             let idx: i64 = state.cursor;
             while idx > 0 && mn_eq(chars[idx - 1], mn_s(" ")) { idx = idx - 1; }
             while idx > 0 && !mn_eq(chars[idx - 1], mn_s(" ")) { idx = idx - 1; }
-            let out: MnState = state;
-            out.cursor = idx;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = idx;
+            return MnAction::MnContinue ;
         },
         MnKey::MnWordRight => {
             let chars: Vec<Str> = mn_codepoints(state.input);
             let idx: i64 = state.cursor;
             while idx < len(chars) && mn_eq(chars[idx], mn_s(" ")) { idx = idx + 1; }
             while idx < len(chars) && !mn_eq(chars[idx], mn_s(" ")) { idx = idx + 1; }
-            let out: MnState = state;
-            out.cursor = idx;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = idx;
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlC => {
             return mn_request_exit(state);
@@ -2384,23 +2349,22 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                     if i != state.cursor { kept = mn_cat(kept, chars[i]); };
                     i = i + 1;
                 }
-                let out: MnState = state;
-                out.input = kept;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                                state.input = kept;
+                return MnAction::MnContinue ;
             };
-            return MnStepResult { state: state, action: MnAction::MnContinue };
+            return MnAction::MnContinue ;
         },
         MnKey::MnCtrlL => {
-            return MnStepResult { state: state, action: MnAction::MnClearScreen };
+            return MnAction::MnClearScreen ;
         },
         MnKey::MnCtrlP => {
-            return MnStepResult { state: state, action: MnAction::MnCommandPalette };
+            return MnAction::MnCommandPalette ;
         },
         MnKey::MnCtrlT => {
-            return MnStepResult { state: state, action: MnAction::MnVariantCycle };
+            return MnAction::MnVariantCycle ;
         },
         MnKey::MnShiftTab => {
-            return MnStepResult { state: state, action: MnAction::MnAgentCycle };
+            return MnAction::MnAgentCycle ;
         },
         MnKey::MnEscape => {
             let shell: bool = false;
@@ -2408,11 +2372,10 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 MnMode::MnShell => { shell = true; },
                 MnMode::MnNormal => { }
             };
-            let out: MnState = state;
-            if shell {
-                out.mode = MnMode::MnNormal;
-                out.exit_armed = false;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                        if shell {
+                state.mode = MnMode::MnNormal;
+                state.exit_armed = false;
+                return MnAction::MnContinue ;
             };
             let running: bool = false;
             match state.phase {
@@ -2421,25 +2384,23 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
             };
             if running {
                 if state.interrupt_armed {
-                    out.interrupt_armed = false;
-                    out.notice = mn_s("interrupting");
-                    return MnStepResult { state: out, action: MnAction::MnInterrupt };
+                    state.interrupt_armed = false;
+                    state.notice = mn_s("interrupting");
+                    return MnAction::MnInterrupt ;
                 };
-                out.interrupt_armed = true;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                state.interrupt_armed = true;
+                return MnAction::MnContinue ;
             };
-            out.interrupt_armed = false;
-            out.exit_armed = false;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+            state.interrupt_armed = false;
+            state.exit_armed = false;
+            return MnAction::MnContinue ;
         },
         MnKey::MnEnter => {
             return mn_submit(host, state, None, None);
         },
         MnKey::MnNewline => {
-            return MnStepResult {
-                state: mn_insert_at_cursor(state, mn_s("\n")),
-                action: MnAction::MnContinue,
-            };
+            mn_insert_at_cursor(state, mn_s("\n"));
+            return MnAction::MnContinue;
         },
         MnKey::MnBackspace => {
             let shell: bool = false;
@@ -2448,12 +2409,11 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 MnMode::MnNormal => { }
             };
             if shell && state.cursor == 0 {
-                let out: MnState = state;
-                out.mode = MnMode::MnNormal;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                                state.mode = MnMode::MnNormal;
+                return MnAction::MnContinue ;
             };
             if state.cursor == 0 {
-                return MnStepResult { state: state, action: MnAction::MnContinue };
+                return MnAction::MnContinue ;
             };
             let chars: Vec<Str> = mn_codepoints(state.input);
             let kept: Str = mn_s("");
@@ -2462,15 +2422,14 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 if i != state.cursor - 1 { kept = mn_cat(kept, chars[i]); };
                 i = i + 1;
             }
-            let out: MnState = state;
-            out.input = kept;
-            out.cursor = state.cursor - 1;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.input = kept;
+            state.cursor = state.cursor - 1;
+            return MnAction::MnContinue ;
         },
         MnKey::MnDelete => {
             let chars: Vec<Str> = mn_codepoints(state.input);
             if state.cursor >= len(chars) {
-                return MnStepResult { state: state, action: MnAction::MnContinue };
+                return MnAction::MnContinue ;
             };
             let kept: Str = mn_s("");
             let i: i64 = 0;
@@ -2478,38 +2437,32 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 if i != state.cursor { kept = mn_cat(kept, chars[i]); };
                 i = i + 1;
             }
-            let out: MnState = state;
-            out.input = kept;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.input = kept;
+            return MnAction::MnContinue ;
         },
         MnKey::MnLeft => {
-            let out: MnState = state;
-            out.cursor = state.cursor - 1;
-            if out.cursor < 0 { out.cursor = 0; };
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = state.cursor - 1;
+            if state.cursor < 0 { state.cursor = 0; };
+            return MnAction::MnContinue ;
         },
         MnKey::MnRight => {
-            let out: MnState = state;
-            let limit: i64 = mn_cp_len(state.input);
-            out.cursor = state.cursor + 1;
-            if out.cursor > limit { out.cursor = limit; };
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        let limit: i64 = mn_cp_len(state.input);
+            state.cursor = state.cursor + 1;
+            if state.cursor > limit { state.cursor = limit; };
+            return MnAction::MnContinue ;
         },
         MnKey::MnHome => {
-            let out: MnState = state;
-            out.cursor = 0;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = 0;
+            return MnAction::MnContinue ;
         },
         MnKey::MnEnd => {
-            let out: MnState = state;
-            out.cursor = mn_cp_len(state.input);
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.cursor = mn_cp_len(state.input);
+            return MnAction::MnContinue ;
         },
         MnKey::MnUp => {
             if state.cursor != 0 || len(state.history) == 0 {
-                let out: MnState = state;
-                out.cursor = 0;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                                state.cursor = 0;
+                return MnAction::MnContinue ;
             };
             let index: i64 = len(state.history) - 1;
             let draft: Str = state.input;
@@ -2521,38 +2474,35 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 },
                 None => { }
             };
-            let out: MnState = state;
-            out.input = state.history[index];
-            out.attachments = Vec::new();
-            out.cursor = 0;
-            out.history_index = Some(index);
-            out.history_draft = draft;
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+                        state.input = state.history[index];
+            state.attachments = Vec::new();
+            state.cursor = 0;
+            state.history_index = Some(index);
+            state.history_draft = draft;
+            return MnAction::MnContinue ;
         },
         MnKey::MnDown => {
             let limit: i64 = mn_cp_len(state.input);
             if state.cursor != limit {
-                let out: MnState = state;
-                out.cursor = limit;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                                state.cursor = limit;
+                return MnAction::MnContinue ;
             };
-            let out: MnState = state;
-            match state.history_index {
+                        match state.history_index {
                 None => { },
                 Some(i) => {
                     if i + 1 >= len(state.history) {
-                        out.input = state.history_draft;
-                        out.cursor = mn_cp_len(state.history_draft);
-                        out.history_index = None;
+                        state.input = state.history_draft;
+                        state.cursor = mn_cp_len(state.history_draft);
+                        state.history_index = None;
                     } else {
                         let text: Str = state.history[i + 1];
-                        out.input = text;
-                        out.cursor = mn_cp_len(text);
-                        out.history_index = Some(i + 1);
+                        state.input = text;
+                        state.cursor = mn_cp_len(text);
+                        state.history_index = Some(i + 1);
                     };
                 }
             };
-            return MnStepResult { state: out, action: MnAction::MnContinue };
+            return MnAction::MnContinue ;
         },
         MnKey::MnChar(text) => {
             let shell: bool = false;
@@ -2561,17 +2511,14 @@ fn mn_step(host: &MnHost, state: MnState, key: MnKey) -> MnStepResult {
                 MnMode::MnNormal => { }
             };
             if mn_eq(text, mn_s("!")) && !shell && state.cursor == 0 {
-                let out: MnState = state;
-                out.mode = MnMode::MnShell;
-                return MnStepResult { state: out, action: MnAction::MnContinue };
+                                state.mode = MnMode::MnShell;
+                return MnAction::MnContinue ;
             };
-            return MnStepResult {
-                state: mn_insert_at_cursor(state, text),
-                action: MnAction::MnContinue,
-            };
+            mn_insert_at_cursor(state, text);
+            return MnAction::MnContinue;
         },
         MnKey::MnOther => {
-            return MnStepResult { state: state, action: MnAction::MnContinue };
+            return MnAction::MnContinue ;
         }
     };
 }
@@ -2950,26 +2897,32 @@ struct MnRunResult {
     state: MnState,
 }
 
-fn mn_run(host: &MnHost, options_in: MnOptions, session: MnSession) -> MnRunResult {
+fn mn_run_fail_result(message: Str, session: MnSession) -> MnRunResult {
+    let f: MnFail = mn_fail(message);
     let blank: MnState = mn_create(mn_default_options(), session);
-    match mn_validate_options(&options_in) {
-        Some(message) => {
-            let f: MnFail = mn_fail(message);
-            return MnRunResult { tag: 0, code: f.code, stderr: f.stderr, state: blank };
-        },
+    return MnRunResult { tag: 0, code: f.code, stderr: f.stderr, state: blank };
+}
+fn mn_run_precheck(host: &MnHost, options_in: &MnOptions) -> Option<Str> {
+    match mn_validate_options(options_in) {
+        Some(message) => { return Some(message); },
         None => { }
     };
     if !host.stdout_tty {
-        let f: MnFail = mn_fail(mn_s("opencode mini requires a TTY stdout"));
-        return MnRunResult { tag: 0, code: f.code, stderr: f.stderr, state: blank };
+        return Some(mn_s("opencode mini requires a TTY stdout"));
+    };
+    if !host.stdin_tty && !host.tty_input_available {
+        return Some(mn_s("opencode mini requires a controlling terminal for input"));
+    };
+    return None;
+}
+fn mn_run(host: &MnHost, options_in: MnOptions, session: MnSession) -> MnRunResult {
+    match mn_run_precheck(host, &options_in) {
+        Some(message) => { return mn_run_fail_result(message, session); },
+        None => { }
     };
     let piped: Option<Str> = None;
     if !host.stdin_tty { piped = Some(mn_read_all_stdin(host)); };
     let initial: Option<Str> = mn_merge_input(piped, options_in.prompt);
-    if !host.stdin_tty && !host.tty_input_available {
-        let f: MnFail = mn_fail(mn_s("opencode mini requires a controlling terminal for input"));
-        return MnRunResult { tag: 0, code: f.code, stderr: f.stderr, state: blank };
-    };
     let options: MnOptions = options_in;
     if mn_len(options.directory) == 0 { options.directory = host.cwd; };
     let state: MnState = mn_create(options, session);
@@ -2978,8 +2931,7 @@ fn mn_run(host: &MnHost, options_in: MnOptions, session: MnSession) -> MnRunResu
             if mn_len(mn_trim(text)) != 0 {
                 state.input = text;
                 state.cursor = 0;
-                let stepped: MnStepResult = mn_submit(host, state, None, None);
-                state = stepped.state;
+                mn_submit(host, &state, None, None);
             };
         },
         None => { }

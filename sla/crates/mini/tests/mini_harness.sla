@@ -332,10 +332,9 @@ fn h_state(st: &MnState) -> Str {
     return mn_join(v, h_s("|"));
 }
 
-fn h_step(host: &MnHost, name: Str, st: MnState, key: MnKey) -> MnState {
-    let result: MnStepResult = mn_step(host, st, key);
-    h_out_raw(name, mn_cat3(h_action(result.action), h_s(" "), h_state(&result.state)));
-    return result.state;
+fn h_step(host: &MnHost, name: Str, st: &MnState, key: MnKey) {
+    let action: MnAction = mn_step(host, st, key);
+    h_out_raw(name, mn_cat3(h_action(action), h_s(" "), h_state(st)));
 }
 
 // ----- constructors mirroring the oracle fixtures -----
@@ -794,12 +793,12 @@ fn h_message_cases() {
     h_out_raw(h_s("create_bad_model"), h_state(&created3));
     let resized_state: MnState = created;
     resized_state.options.replay_limit = Some(2);
-    let resized: MnState = mn_replay_on_resize(resized_state);
-    h_out_raw(h_s("replay_on_resize"), h_entries(resized.entries));
+    mn_replay_on_resize(&resized_state);
+    h_out_raw(h_s("replay_on_resize"), h_entries(resized_state.entries));
     let resized_off_state: MnState = created;
     resized_off_state.options.replay = false;
-    let resized_off: MnState = mn_replay_on_resize(resized_off_state);
-    h_out_raw(h_s("replay_on_resize_off"), h_entries(resized_off.entries));
+    mn_replay_on_resize(&resized_off_state);
+    h_out_raw(h_s("replay_on_resize_off"), h_entries(resized_off_state.entries));
 }
 
 fn h_join_esc(items: Vec<Str>) -> Str {
@@ -1015,40 +1014,40 @@ fn h_fresh(id: Str) -> MnState {
 
 fn h_step_cases(host: &MnHost) {
     let st: MnState = h_fresh(h_s("ses_step"));
-    st = h_step(host, h_s("step_type_h"), st, MnKey::MnChar(h_s("h")));
-    st = h_step(host, h_s("step_type_i"), st, MnKey::MnChar(h_s("i")));
-    st = h_step(host, h_s("step_bang_mid"), st, MnKey::MnChar(h_s("!")));
-    st = h_step(host, h_s("step_left"), st, MnKey::MnLeft);
-    st = h_step(host, h_s("step_insert_x"), st, MnKey::MnChar(h_s("x")));
-    st = h_step(host, h_s("step_backspace"), st, MnKey::MnBackspace);
-    st = h_step(host, h_s("step_delete"), st, MnKey::MnDelete);
-    st = h_step(host, h_s("step_home"), st, MnKey::MnHome);
-    st = h_step(host, h_s("step_ctrl_e"), st, MnKey::MnCtrlE);
-    st = h_step(host, h_s("step_ctrl_a"), st, MnKey::MnCtrlA);
-    st = h_step(host, h_s("step_ctrl_k"), st, MnKey::MnCtrlK);
-    st = h_step(host, h_s("step_type_words"), st, MnKey::MnPaste(h_s("hello brave new world")));
-    st = h_step(host, h_s("step_word_left"), st, MnKey::MnWordLeft);
-    st = h_step(host, h_s("step_word_left2"), st, MnKey::MnWordLeft);
-    st = h_step(host, h_s("step_word_right"), st, MnKey::MnWordRight);
-    st = h_step(host, h_s("step_ctrl_w"), st, MnKey::MnCtrlW);
-    st = h_step(host, h_s("step_ctrl_u"), st, MnKey::MnCtrlU);
-    st = h_step(host, h_s("step_newline"), st, MnKey::MnNewline);
-    st = h_step(host, h_s("step_tab"), st, MnKey::MnTab);
-    st = h_step(host, h_s("step_ctrl_x"), st, MnKey::MnCtrlX);
-    st = h_step(host, h_s("step_ctrl_l"), st, MnKey::MnCtrlL);
-    st = h_step(host, h_s("step_ctrl_p"), st, MnKey::MnCtrlP);
-    st = h_step(host, h_s("step_ctrl_t"), st, MnKey::MnCtrlT);
-    st = h_step(host, h_s("step_shift_tab"), st, MnKey::MnShiftTab);
-    st = h_step(host, h_s("step_other"), st, MnKey::MnOther);
-    st = h_step(host, h_s("step_ctrl_d_empty"), st, MnKey::MnCtrlD);
+    h_step(host, h_s("step_type_h"), &st, MnKey::MnChar(h_s("h")));
+    h_step(host, h_s("step_type_i"), &st, MnKey::MnChar(h_s("i")));
+    h_step(host, h_s("step_bang_mid"), &st, MnKey::MnChar(h_s("!")));
+    h_step(host, h_s("step_left"), &st, MnKey::MnLeft);
+    h_step(host, h_s("step_insert_x"), &st, MnKey::MnChar(h_s("x")));
+    h_step(host, h_s("step_backspace"), &st, MnKey::MnBackspace);
+    h_step(host, h_s("step_delete"), &st, MnKey::MnDelete);
+    h_step(host, h_s("step_home"), &st, MnKey::MnHome);
+    h_step(host, h_s("step_ctrl_e"), &st, MnKey::MnCtrlE);
+    h_step(host, h_s("step_ctrl_a"), &st, MnKey::MnCtrlA);
+    h_step(host, h_s("step_ctrl_k"), &st, MnKey::MnCtrlK);
+    h_step(host, h_s("step_type_words"), &st, MnKey::MnPaste(h_s("hello brave new world")));
+    h_step(host, h_s("step_word_left"), &st, MnKey::MnWordLeft);
+    h_step(host, h_s("step_word_left2"), &st, MnKey::MnWordLeft);
+    h_step(host, h_s("step_word_right"), &st, MnKey::MnWordRight);
+    h_step(host, h_s("step_ctrl_w"), &st, MnKey::MnCtrlW);
+    h_step(host, h_s("step_ctrl_u"), &st, MnKey::MnCtrlU);
+    h_step(host, h_s("step_newline"), &st, MnKey::MnNewline);
+    h_step(host, h_s("step_tab"), &st, MnKey::MnTab);
+    h_step(host, h_s("step_ctrl_x"), &st, MnKey::MnCtrlX);
+    h_step(host, h_s("step_ctrl_l"), &st, MnKey::MnCtrlL);
+    h_step(host, h_s("step_ctrl_p"), &st, MnKey::MnCtrlP);
+    h_step(host, h_s("step_ctrl_t"), &st, MnKey::MnCtrlT);
+    h_step(host, h_s("step_shift_tab"), &st, MnKey::MnShiftTab);
+    h_step(host, h_s("step_other"), &st, MnKey::MnOther);
+    h_step(host, h_s("step_ctrl_d_empty"), &st, MnKey::MnCtrlD);
     let sh: MnState = h_fresh(h_s("ses_step"));
-    sh = h_step(host, h_s("shell_bang"), sh, MnKey::MnChar(h_s("!")));
-    sh = h_step(host, h_s("shell_type"), sh, MnKey::MnPaste(h_s("ls -la")));
-    sh = h_step(host, h_s("shell_submit"), sh, MnKey::MnEnter);
-    sh = h_step(host, h_s("shell_bang2"), sh, MnKey::MnChar(h_s("!")));
-    sh = h_step(host, h_s("shell_backspace_exit"), sh, MnKey::MnBackspace);
-    sh = h_step(host, h_s("shell_bang3"), sh, MnKey::MnChar(h_s("!")));
-    sh = h_step(host, h_s("shell_escape"), sh, MnKey::MnEscape);
+    h_step(host, h_s("shell_bang"), &sh, MnKey::MnChar(h_s("!")));
+    h_step(host, h_s("shell_type"), &sh, MnKey::MnPaste(h_s("ls -la")));
+    h_step(host, h_s("shell_submit"), &sh, MnKey::MnEnter);
+    h_step(host, h_s("shell_bang2"), &sh, MnKey::MnChar(h_s("!")));
+    h_step(host, h_s("shell_backspace_exit"), &sh, MnKey::MnBackspace);
+    h_step(host, h_s("shell_bang3"), &sh, MnKey::MnChar(h_s("!")));
+    h_step(host, h_s("shell_escape"), &sh, MnKey::MnEscape);
     h_submit_case(host, h_s("submit_empty"), h_s(""));
     h_submit_case(host, h_s("submit_blank"), h_s("   "));
     h_submit_case(host, h_s("submit_exit"), h_s("/exit"));
@@ -1061,43 +1060,44 @@ fn h_step_cases(host: &MnHost) {
     h_submit_case(host, h_s("submit_normal"), h_s("hello model"));
     let running: MnState = h_fresh(h_s("ses_step"));
     running.phase = MnPhase::MnRunning;
-    h_step(host, h_s("submit_empty_running"), running, MnKey::MnEnter);
+    h_step(host, h_s("submit_empty_running"), &running, MnKey::MnEnter);
     let direct: MnState = h_fresh(h_s("ses_step"));
     direct.input = h_s("direct prompt");
     direct.cursor = 13;
-    let result: MnStepResult = mn_submit(host, direct,
+    let action: MnAction = mn_submit(host, &direct,
         Some(h_s("msg_direct")), Some(4242));
     h_out_raw(h_s("submit_direct"),
-        mn_cat3(h_action(result.action), h_s(" "), h_state(&result.state)));
+        mn_cat3(h_action(action), h_s(" "), h_state(&direct)));
     let cc: MnState = h_fresh(h_s("ses_step"));
     cc.input = h_s("draft");
     cc.cursor = 5;
-    cc = h_step(host, h_s("ctrlc_clears"), cc, MnKey::MnCtrlC);
-    cc = h_step(host, h_s("ctrlc_arm"), cc, MnKey::MnCtrlC);
-    cc = h_step(host, h_s("ctrlc_exit"), cc, MnKey::MnCtrlC);
+    h_step(host, h_s("ctrlc_clears"), &cc, MnKey::MnCtrlC);
+    h_step(host, h_s("ctrlc_arm"), &cc, MnKey::MnCtrlC);
+    h_step(host, h_s("ctrlc_exit"), &cc, MnKey::MnCtrlC);
     let esc: MnState = h_fresh(h_s("ses_step"));
     esc.phase = MnPhase::MnRunning;
-    esc = h_step(host, h_s("esc_arm"), esc, MnKey::MnEscape);
-    esc = h_step(host, h_s("esc_interrupt"), esc, MnKey::MnEscape);
+    h_step(host, h_s("esc_arm"), &esc, MnKey::MnEscape);
+    h_step(host, h_s("esc_interrupt"), &esc, MnKey::MnEscape);
     let idle_armed: MnState = h_fresh(h_s("ses_step"));
     idle_armed.exit_armed = true;
-    h_step(host, h_s("esc_idle"), idle_armed, MnKey::MnEscape);
-    h_step(host, h_s("eof"), h_fresh(h_s("ses_step")), MnKey::MnEof);
+    h_step(host, h_s("esc_idle"), &idle_armed, MnKey::MnEscape);
+    let eof_st: MnState = h_fresh(h_s("ses_step"));
+    h_step(host, h_s("eof"), &eof_st, MnKey::MnEof);
     let hist_messages: Vec<MnMessage> = Vec::new();
     hist_messages.push(h_user(h_s("hn1"), h_s("first prompt"), None));
     hist_messages.push(h_user(h_s("hn2"), h_s("second prompt"), None));
     hist_messages.push(h_user(h_s("hn3"), h_s("third"), None));
     let hs: MnState = mn_create(mn_default_options(),
         h_session(h_s("ses_histnav"), hist_messages));
-    hs = h_step(host, h_s("hist_up1"), hs, MnKey::MnUp);
-    hs = h_step(host, h_s("hist_up2"), hs, MnKey::MnUp);
-    hs = h_step(host, h_s("hist_up3"), hs, MnKey::MnUp);
-    hs = h_step(host, h_s("hist_up4"), hs, MnKey::MnUp);
-    hs = h_step(host, h_s("hist_down_end"), hs, MnKey::MnEnd);
-    hs = h_step(host, h_s("hist_down1"), hs, MnKey::MnDown);
-    hs = h_step(host, h_s("hist_down2"), hs, MnKey::MnDown);
-    hs = h_step(host, h_s("hist_down3"), hs, MnKey::MnDown);
-    hs = h_step(host, h_s("hist_down4"), hs, MnKey::MnDown);
+    h_step(host, h_s("hist_up1"), &hs, MnKey::MnUp);
+    h_step(host, h_s("hist_up2"), &hs, MnKey::MnUp);
+    h_step(host, h_s("hist_up3"), &hs, MnKey::MnUp);
+    h_step(host, h_s("hist_up4"), &hs, MnKey::MnUp);
+    h_step(host, h_s("hist_down_end"), &hs, MnKey::MnEnd);
+    h_step(host, h_s("hist_down1"), &hs, MnKey::MnDown);
+    h_step(host, h_s("hist_down2"), &hs, MnKey::MnDown);
+    h_step(host, h_s("hist_down3"), &hs, MnKey::MnDown);
+    h_step(host, h_s("hist_down4"), &hs, MnKey::MnDown);
     let draft_messages: Vec<MnMessage> = Vec::new();
     draft_messages.push(h_user(h_s("hn1"), h_s("first prompt"), None));
     draft_messages.push(h_user(h_s("hn2"), h_s("second prompt"), None));
@@ -1106,9 +1106,9 @@ fn h_step_cases(host: &MnHost) {
         h_session(h_s("ses_histnav"), draft_messages));
     ds.input = h_s("draft text");
     ds.cursor = 0;
-    ds = h_step(host, h_s("hist_draft_up"), ds, MnKey::MnUp);
-    ds = h_step(host, h_s("hist_draft_end"), ds, MnKey::MnEnd);
-    ds = h_step(host, h_s("hist_draft_down"), ds, MnKey::MnDown);
+    h_step(host, h_s("hist_draft_up"), &ds, MnKey::MnUp);
+    h_step(host, h_s("hist_draft_end"), &ds, MnKey::MnEnd);
+    h_step(host, h_s("hist_draft_down"), &ds, MnKey::MnDown);
     let dd: MnState = h_fresh(h_s("ses_step"));
     let seq: Vec<i64> = Vec::new();
     seq.push(0); seq.push(1); seq.push(2); seq.push(2); seq.push(1); seq.push(0);
@@ -1117,8 +1117,7 @@ fn h_step_cases(host: &MnHost) {
         let input: Str = mn_cat(h_s("prompt "), mn_i64_str(seq[di] % 3));
         dd.input = input;
         dd.cursor = mn_len(input);
-        let stepped: MnStepResult = mn_submit(host, dd, None, None);
-        dd = stepped.state;
+        mn_submit(host, &dd, None, None);
         di = di + 1;
     }
     h_out_raw(h_s("history_dedupe"), h_state(&dd));
@@ -1128,7 +1127,7 @@ fn h_submit_case(host: &MnHost, name: Str, input: Str) {
     let st: MnState = h_fresh(h_s("ses_step"));
     st.input = input;
     st.cursor = mn_len(input);
-    h_step(host, name, st, MnKey::MnEnter);
+    h_step(host, name, &st, MnKey::MnEnter);
 }
 
 fn h_clip_host(kind: i64) -> MnHost {
@@ -1164,19 +1163,21 @@ fn h_clip_host(kind: i64) -> MnHost {
 
 fn h_attach_cases(host: &MnHost) {
     let st: MnState = h_fresh(h_s("ses_attach"));
-    st = mn_attach_file(st, h_s("data:image/png;base64,UE5HREFUQQ=="),
+    mn_attach_file(&st, h_s("data:image/png;base64,UE5HREFUQQ=="),
         Some(h_s("a.png")), Some(h_s("/work/img/a.png")));
     h_out_raw(h_s("attach_image"), h_state(&st));
-    st = mn_attach_file(st, h_s("data:image/png;base64,UE5HREFUQQ=="),
+    mn_attach_file(&st, h_s("data:image/png;base64,UE5HREFUQQ=="),
         Some(h_s("a.png")), Some(h_s("/work/img/a.png")));
     h_out_raw(h_s("attach_image_again"), h_state(&st));
-    st = mn_attach_file(st, h_s("data:application/pdf;base64,UERG"),
+    mn_attach_file(&st, h_s("data:application/pdf;base64,UERG"),
         Some(h_s("doc.pdf")), Some(h_s("/work/doc.pdf")));
     h_out_raw(h_s("attach_pdf"), h_state(&st));
-    let st2: MnState = mn_attach_file(h_fresh(h_s("ses_attach")),
+    let st2: MnState = h_fresh(h_s("ses_attach"));
+    mn_attach_file( &st2,
         h_s("https://example.com/x.png"), Some(h_s("x.png")), None);
     h_out_raw(h_s("attach_unsupported"), h_state(&st2));
-    let st3: MnState = mn_attach_file(h_fresh(h_s("ses_attach")),
+    let st3: MnState = h_fresh(h_s("ses_attach"));
+    mn_attach_file( &st3,
         h_s("file:///work/clip.mp4"), Some(h_s("clip.mp4")),
         Some(h_s("/work/clip.mp4")));
     h_out_raw(h_s("attach_video"), h_state(&st3));
@@ -1190,48 +1191,59 @@ fn h_attach_cases(host: &MnHost) {
         h_chips(mn_sync_attachments(mn_cat(h_s("xx "), st.input), &st.attachments)));
     st.input = mn_cat(st.input, h_s("look at this"));
     st.cursor = 0;
-    let result: MnStepResult = mn_submit(host, st,
+    let action: MnAction = mn_submit(host, &st,
         Some(h_s("msg_attach")), Some(99));
     h_out_raw(h_s("submit_attach"),
-        mn_cat3(h_action(result.action), h_s(" "), h_state(&result.state)));
-    let p1: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")),
+        mn_cat3(h_action(action), h_s(" "), h_state(&st)));
+    let p1: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p1,
         h_s("/work/img/a.png"));
     h_out_raw(h_s("paste_file"), h_state(&p1));
-    let p2: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")),
+    let p2: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p2,
         h_s("/work/img/b.svg"));
     h_out_raw(h_s("paste_svg"), h_state(&p2));
-    let p3: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")),
+    let p3: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p3,
         h_s("/work/img/a.png /work/img/b.svg"));
     h_out_raw(h_s("paste_multi"), h_state(&p3));
-    let p4: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")),
+    let p4: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p4,
         h_s("just some words"));
     h_out_raw(h_s("paste_text_plain"), h_state(&p4));
-    let p5: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")),
+    let p5: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p5,
         h_s("line1\r\nline2"));
     h_out_raw(h_s("paste_crlf"), h_state(&p5));
-    let p6: MnState = mn_paste_text(host, h_fresh(h_s("ses_attach")), h_s(""));
+    let p6: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_text(host, &p6, h_s(""));
     h_out_raw(h_s("paste_empty"), h_state(&p6));
     let shell_st: MnState = h_fresh(h_s("ses_attach"));
     shell_st.mode = MnMode::MnShell;
-    let p7: MnState = mn_paste_text(host, shell_st, h_s("/work/img/a.png"));
-    h_out_raw(h_s("paste_shell"), h_state(&p7));
+    mn_paste_text(host, &shell_st, h_s("/work/img/a.png"));
+    h_out_raw(h_s("paste_shell"), h_state(&shell_st));
     let clip_img: MnHost = h_clip_host(1);
-    let c1: MnState = mn_paste_clipboard(&clip_img, h_fresh(h_s("ses_attach")));
+    let c1: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_clipboard(&clip_img, &c1);
     h_out_raw(h_s("clipboard_image"), h_state(&c1));
     let shell2: MnState = h_fresh(h_s("ses_attach"));
     shell2.mode = MnMode::MnShell;
-    let c2: MnState = mn_paste_clipboard(&clip_img, shell2);
-    h_out_raw(h_s("clipboard_image_shell"), h_state(&c2));
+    mn_paste_clipboard(&clip_img, &shell2);
+    h_out_raw(h_s("clipboard_image_shell"), h_state(&shell2));
     let clip_text: MnHost = h_clip_host(2);
-    let c3: MnState = mn_paste_clipboard(&clip_text, h_fresh(h_s("ses_attach")));
+    let c3: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_clipboard(&clip_text, &c3);
     h_out_raw(h_s("clipboard_text"), h_state(&c3));
     let clip_none: MnHost = h_clip_host(0);
-    let c4: MnState = mn_paste_clipboard(&clip_none, h_fresh(h_s("ses_attach")));
+    let c4: MnState = h_fresh(h_s("ses_attach"));
+    mn_paste_clipboard(&clip_none, &c4);
     h_out_raw(h_s("clipboard_none"), h_state(&c4));
+    let step_st1: MnState = h_fresh(h_s("ses_attach"));
     h_step(&clip_img, h_s("step_empty_paste_clip"),
-        h_fresh(h_s("ses_attach")), MnKey::MnPaste(h_s("")));
+        &step_st1, MnKey::MnPaste(h_s("")));
+    let step_st2: MnState = h_fresh(h_s("ses_attach"));
     h_step(&clip_none, h_s("step_paste_text"),
-        h_fresh(h_s("ses_attach")), MnKey::MnPaste(h_s("pasted words")));
+        &step_st2, MnKey::MnPaste(h_s("pasted words")));
 }
 
 fn h_chips(chips: Vec<PaFileChip>) -> Str {
