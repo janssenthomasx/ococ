@@ -1,0 +1,2 @@
+name = "catalog_snapshot"
+entry = "src/catalog_snapshot.sla"
