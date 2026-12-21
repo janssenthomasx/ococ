@@ -270,5 +270,4 @@ members = [
   "sqlite_store",
   "tui_input",
   "ai_loop",
-  "migrations",
 ]
