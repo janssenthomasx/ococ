@@ -450,11 +450,14 @@ fn ac_clone_fields(v: &Vec<JsonTField>) -> Vec<JsonTField> {
 }
 fn ac_opt_field(name: string, value: Option<JsonT>, fields: &Vec<JsonTField>) -> Vec<JsonTField> {
     let out: Vec<JsonTField> = ac_clone_fields(&fields);
+    ac_opt_field_into(&out, name, value);
+    return out;
+}
+fn ac_opt_field_into(fields: &Vec<JsonTField>, name: string, value: Option<JsonT>) {
     match value {
-        Some(v) => { out.push(ac_field(name, v)); },
+        Some(v) => { ac_pf_json(fields, name, v); },
         None => {}
     };
-    return out;
 }
 fn ac_json_field(name: string, json: &JsonT) -> Option<JsonT> {
     return json_find(ac_s(name), json);
@@ -572,8 +575,9 @@ fn ac_model_not_found(provider_id: Option<Str>, model_id: Str) -> AcRpcError {
     let pv: Option<JsonT> = match provider_id {
         Some(p) => { Some(ac_jstr(p)) }, None => { None }
     };
+    ac_opt_field_into(&fields, "providerId", pv);
     return ac_invalid_params(
-        ac_obj(ac_opt_field("providerId", pv, &fields)),
+        ac_obj(fields),
         ac_cat(ac_s("model not found: "), model_id));
 }
 fn ac_effort_not_found(effort: Str) -> AcRpcError {
@@ -606,17 +610,24 @@ fn ac_invalid_request(field: Option<Str>, message: Str) -> AcRpcError {
         Some(f) => { Some(ac_jstr(f)) }, None => { None }
     };
     let acp_tmp_4: Vec<JsonTField> = Vec::new();
+    ac_opt_field_into(&acp_tmp_4, "field", fv);
     return ac_invalid_params(
-        ac_obj(ac_opt_field("field", fv, &acp_tmp_4)), message);
+        ac_obj(acp_tmp_4), message);
+}
+fn ac_service_failure_a(fields: &Vec<JsonTField>, service: Option<Str>, error_name: Option<Str>) {
+    ac_opt_field_into(fields, "service", match service { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+    ac_opt_field_into(fields, "errorName", match error_name { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+}
+fn ac_service_failure_b(fields: &Vec<JsonTField>, status: Option<i64>, retry_after_ms: Option<i64>) {
+    ac_opt_field_into(fields, "status", match status { Some(v) => { Some(ac_jint(v)) }, None => { None } });
+    ac_opt_field_into(fields, "retryAfterMs", match retry_after_ms { Some(v) => { Some(ac_jint(v)) }, None => { None } });
 }
 fn ac_service_failure(service: Option<Str>, error_name: Option<Str>,
                       status: Option<i64>, retry_after_ms: Option<i64>,
                       message: Str) -> AcRpcError {
     let fields: Vec<JsonTField> = Vec::new();
-    fields = ac_opt_field("service", match service { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    fields = ac_opt_field("errorName", match error_name { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    fields = ac_opt_field("status", match status { Some(v) => { Some(ac_jint(v)) }, None => { None } }, &fields);
-    fields = ac_opt_field("retryAfterMs", match retry_after_ms { Some(v) => { Some(ac_jint(v)) }, None => { None } }, &fields);
+    ac_service_failure_a(&fields, service, error_name);
+    ac_service_failure_b(&fields, status, retry_after_ms);
     return ac_internal_error(ac_obj(fields), message);
 }
 fn ac_service_failure0(message: Str) -> AcRpcError {
@@ -639,6 +650,18 @@ fn ac_clone_rpc_error(error: &AcRpcError) -> AcRpcError {
         code: error.code, message: error.message,
         data: json_t_clone(&error.data),
     };
+}
+fn ac_result_err(e: &AcRpcError) -> AcResult {
+    return AcResult::Err(ac_clone_rpc_error(e));
+}
+fn ac_result_ok(j: &JsonT) -> AcResult {
+    return AcResult::Ok(json_t_clone(j));
+}
+fn ac_existing_err(e: &AcRpcError) -> AcExistingResult {
+    return AcExistingResult::Err(ac_clone_rpc_error(e));
+}
+fn ac_catalog_err(e: &AcRpcError) -> AcCatalogResult {
+    return AcCatalogResult::Err(ac_clone_rpc_error(e));
 }
 fn ac_is_catalog_not_ready(error: &AcRpcError) -> bool {
     if error.code != -32603 { return false; };
@@ -720,33 +743,41 @@ fn ac_present(v: Option<JsonT>) -> bool {
         None => { false }
     };
 }
-fn ac_parse_capabilities(client: Option<JsonT>) -> AcCapabilities {
-    return match client {
-        None => { ac_no_capabilities() },
+fn ac_cap_child(client: &JsonT) -> bool {
+    let meta: Option<JsonT> = ac_json_field("_meta", client);
+    let child_v: Option<JsonT> = match meta {
+        Some(m) => {
+            ac_json_field("opencode/child-session-updates", &m)
+        },
+        None => { None }
+    };
+    return match ac_opt_jbool(child_v) {
+        Some(b) => { b }, None => { false }
+    };
+}
+fn ac_cap_form(client: &JsonT) -> bool {
+    let elicitation: Option<JsonT> = ac_json_field("elicitation", client);
+    let form_v: Option<JsonT> = match elicitation {
+        Some(e) => { ac_json_field("form", &e) }, None => { None }
+    };
+    return ac_present(form_v);
+}
+fn ac_cap_compaction(client: &JsonT) -> bool {
+    let session: Option<JsonT> = ac_json_field("session", client);
+    let comp_v: Option<JsonT> = match session {
+        Some(s) => { ac_json_field("compaction", &s) }, None => { None }
+    };
+    return ac_present(comp_v);
+}
+fn ac_parse_capabilities(client: &Option<JsonT>) -> AcCapabilities {
+    match client {
+        None => { return ac_no_capabilities(); },
         Some(client) => {
-            let meta: Option<JsonT> = ac_json_field("_meta", &client);
-            let child_v: Option<JsonT> = match meta {
-                Some(m) => {
-                    ac_json_field("opencode/child-session-updates", &m)
-                },
-                None => { None }
+            return AcCapabilities {
+                child_session_updates: ac_cap_child(client),
+                form_elicitation: ac_cap_form(client),
+                compaction: ac_cap_compaction(client),
             };
-            let child: bool = match ac_opt_jbool(child_v) {
-                Some(b) => { b }, None => { false }
-            };
-            let elicitation: Option<JsonT> = ac_json_field("elicitation", &client);
-            let form_v: Option<JsonT> = match elicitation {
-                Some(e) => { ac_json_field("form", &e) }, None => { None }
-            };
-            let session: Option<JsonT> = ac_json_field("session", &client);
-            let comp_v: Option<JsonT> = match session {
-                Some(s) => { ac_json_field("compaction", &s) }, None => { None }
-            };
-            AcCapabilities {
-                child_session_updates: child,
-                form_elicitation: ac_present(form_v),
-                compaction: ac_present(comp_v),
-            }
         }
     };
 }
@@ -878,17 +909,18 @@ fn ac_initialize_result(version: Str, params: &JsonT) -> JsonT {
 }
 fn ac_authenticate(params: &JsonT) -> AcResult {
     let id: Option<Str> = ac_string_field("methodId", params);
-    return match id {
+    match id {
         Some(id) => {
             if ac_eq(id, ac_auth_method_id()) {
-                AcResult::Ok(ac_obj(Vec::new()))
-            } else {
-                AcResult::Err(ac_unknown_auth_method(id))
-            }
+                return AcResult::Ok(ac_obj(Vec::new()));
+            };
+            let err: AcRpcError = ac_unknown_auth_method(id);
+            return ac_result_err(&err);
         },
         None => {
-            AcResult::Err(ac_invalid_request(Some(ac_s("methodId")),
-                                             ac_s("methodId is required")))
+            let err: AcRpcError = ac_invalid_request(
+                Some(ac_s("methodId")), ac_s("methodId is required"));
+            return ac_result_err(&err);
         }
     };
 }
@@ -955,51 +987,62 @@ fn ac_parse_directories(cwd: Str, additional: &Vec<Str>) -> AcStrsResult {
     return AcStrsResult::Ok(dedup);
 }
 enum AcJsonsResult { Ok(Vec<JsonT>), Err(AcRpcError) }
+fn ac_mcp_err() -> AcJsonsResult {
+    let err: AcRpcError = ac_invalid_request(
+        Some(ac_s("mcpServers")),
+        ac_s("Only stdio and HTTP MCP servers are supported"));
+    return AcJsonsResult::Err(ac_clone_rpc_error(&err));
+}
+fn ac_mcp_one_supported(server: &JsonT) -> bool {
+    match server {
+        JsonT::JObject(_) => {
+            let t: Option<JsonT> = ac_json_field("type", server);
+            match t {
+                None => { return true; },
+                Some(_) => {
+                    match ac_opt_jstring(t) {
+                        Some(s) => { return ac_eq(s, ac_s("http")); },
+                        None => { return false; }
+                    };
+                }
+            };
+        },
+        _ => { return false; }
+    };
+}
+fn ac_mcp_all_supported(servers: &Vec<JsonT>) -> bool {
+    let i: i64 = 0;
+    while i < len(servers) {
+        if !ac_mcp_one_supported(&servers[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+fn ac_clone_jsons(v: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(json_t_clone(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn ac_mcp_check(j: &JsonT) -> AcJsonsResult {
+    match j {
+        JsonT::JArray(servers) => {
+            if ac_mcp_all_supported(&servers) {
+                return AcJsonsResult::Ok(ac_clone_jsons(&servers));
+            };
+            return ac_mcp_err();
+        },
+        _ => { return ac_mcp_err(); }
+    };
+}
 fn ac_supported_mcp_servers(params: &JsonT) -> AcJsonsResult {
     let v: Option<JsonT> = ac_json_field("mcpServers", params);
-    return match ac_opt_jarray(v) {
-        None => {
-            match v {
-                None => { AcJsonsResult::Ok(Vec::new()) },
-                Some(_) => {
-                    AcJsonsResult::Err(ac_invalid_request(
-                        Some(ac_s("mcpServers")),
-                        ac_s("Only stdio and HTTP MCP servers are supported")))
-                }
-            }
-        },
-        Some(servers) => {
-            let ok: bool = true;
-            let i: i64 = 0;
-            while i < len(servers) && ok {
-                let supported: bool = match servers[i] {
-                    JsonT::JObject(_) => {
-                        let t: Option<JsonT> =
-                            ac_json_field("type", &servers[i]);
-                        match t {
-                            None => { true },
-                            Some(_) => {
-                                match ac_opt_jstring(t) {
-                                    Some(s) => {
-                                        ac_eq(s, ac_s("http"))
-                                    },
-                                    None => { false }
-                                }
-                            }
-                        }
-                    },
-                    _ => { false }
-                };
-                if !supported { ok = false; };
-                i = i + 1;
-            }
-            if ok { AcJsonsResult::Ok(servers) }
-            else {
-                AcJsonsResult::Err(ac_invalid_request(
-                    Some(ac_s("mcpServers")),
-                    ac_s("Only stdio and HTTP MCP servers are supported")))
-            }
-        }
+    match v {
+        None => { return AcJsonsResult::Ok(Vec::new()); },
+        Some(j) => { return ac_mcp_check(&j); }
     };
 }
 
@@ -1123,7 +1166,7 @@ struct AcPromptAcc {
     files: Vec<AcPromptFile>,
     synthetic: Vec<Str>,
 }
-fn ac_resource_link(host: &AcHost, acc: &AcPromptAcc, uri: Str, name: Option<Str>) -> AcPromptAcc {
+fn ac_resource_link(host: &AcHost, acc: &AcPromptAcc, uri: Str, name: Option<Str>) {
     if ac_starts(uri, ac_s("file:")) {
         let normalized: Str = uri;
         if !ac_starts(uri, ac_s("file://")) {
@@ -1151,7 +1194,7 @@ fn ac_resource_link(host: &AcHost, acc: &AcPromptAcc, uri: Str, name: Option<Str
         } else {
             acc.texts.push(ac_link_reference(name, uri));
         };
-        return acc;
+        return;
     };
     if ac_starts(uri, ac_s("zed:")) {
         let query: Str = ac_s("");
@@ -1196,10 +1239,9 @@ fn ac_resource_link(host: &AcHost, acc: &AcPromptAcc, uri: Str, name: Option<Str
             },
             None => { acc.texts.push(ac_link_reference(name, uri)); }
         };
-        return acc;
+        return;
     };
     acc.texts.push(ac_link_reference(name, uri));
-    return acc;
 }
 fn ac_nonempty(v: Option<Str>) -> Option<Str> {
     return match v {
@@ -1210,7 +1252,7 @@ fn ac_nonempty(v: Option<Str>) -> Option<Str> {
     };
 }
 enum AcPromptResult { Ok(AcPromptContent), Err(AcRpcError) }
-fn ac_prepare_prompt(host: &AcHost, blocks: &Vec<JsonT>) -> AcPromptResult {
+fn ac_prepare_validate(blocks: &Vec<JsonT>) -> Option<AcRpcError> {
     let i: i64 = 0;
     while i < len(blocks) {
         let block: JsonT = json_t_clone(&blocks[i]);
@@ -1223,168 +1265,176 @@ fn ac_prepare_prompt(host: &AcHost, blocks: &Vec<JsonT>) -> AcPromptResult {
         let uri_v: Option<Str> =
             ac_nonempty(ac_string_field("uri", &block));
         if is_image && ac_none_str(&data_v) && ac_none_str(&uri_v) {
-            return AcPromptResult::Err(ac_invalid_request(
+            return Some(ac_invalid_request(
                 Some(ac_s("prompt")),
                 ac_s("image content has no data or uri")));
         };
         i = i + 1;
     }
-    let acc: AcPromptAcc = AcPromptAcc {
-        texts: Vec::new(), files: Vec::new(), synthetic: Vec::new(),
+    return None;
+}
+fn ac_prepare_audience(block: &JsonT) -> i64 {
+    let annotations: Option<JsonT> = ac_json_field("annotations", block);
+    let audience: Option<Vec<JsonT>> = match annotations {
+        Some(a) => { ac_array_field("audience", &a) },
+        None => { None }
     };
-    i = 0;
-    while i < len(blocks) {
-        let block: JsonT = json_t_clone(&blocks[i]);
-        let t: Option<Str> = ac_string_field("type", &block);
-        let kind: Str = match t { Some(t) => { t }, None => { ac_s("") } };
-        if ac_eq(kind, ac_s("text")) {
-            match ac_string_field("text", &block) {
-                None => {},
-                Some(text) => {
-                    let annotations: Option<JsonT> =
-                        ac_json_field("annotations", &block);
-                    let audience: Option<Vec<JsonT>> = match annotations {
-                        Some(a) => { ac_array_field("audience", &a) },
-                        None => { None }
-                    };
-                    let aud_kind: i64 = 0;
-                    match audience {
-                        Some(items) => {
-                            if len(items) == 1 {
-                                match items[0] {
-                                    JsonT::JString(s) => {
-                                        if ac_eq(s, ac_s("assistant")) {
-                                            aud_kind = 1;
-                                        } else if ac_eq(s, ac_s("user")) {
-                                            aud_kind = 2;
-                                        };
-                                    },
-                                    _ => {}
-                                };
-                            };
-                        },
-                        None => {}
-                    };
-                    if aud_kind == 1 { acc.synthetic.push(text); }
-                    else if aud_kind == 2 {}
-                    else { acc.texts.push(text); };
-                }
+    match audience {
+        Some(items) => {
+            if len(items) == 1 {
+                match items[0] {
+                    JsonT::JString(s) => {
+                        if ac_eq(s, ac_s("assistant")) { return 1; };
+                        if ac_eq(s, ac_s("user")) { return 2; };
+                    },
+                    _ => {}
+                };
             };
-        } else if ac_eq(kind, ac_s("image")) {
-            let mime: Str = match ac_string_field("mimeType", &block) {
-                Some(m) => { m }, None => { ac_s("image/png") }
-            };
-            match ac_nonempty(ac_string_field("data", &block)) {
-                Some(data) => {
-                    let fname: Str =
-                        match ac_filename_from_uri(
-                            ac_string_field("uri", &block)) {
-                            Some(f) => { f }, None => { ac_s("image") }
-                        };
-                    acc.files.push(AcPromptFile {
-                        uri: ac_cat3(ac_s("data:"), mime,
-                                     ac_cat(ac_s(";base64,"), data)),
-                        name: Some(fname),
-                    });
-                },
-                None => {
-                    match ac_nonempty(ac_string_field("uri", &block)) {
-                        Some(uri) => {
-                            let fname: Str =
-                                match ac_filename_from_uri(Some(uri)) {
-                                    Some(f) => { f },
-                                    None => { ac_s("image") }
-                                };
-                            acc = ac_resource_link(host, &acc, uri, Some(fname));
-                        },
-                        None => {}
-                    };
-                }
-            };
-        } else if ac_eq(kind, ac_s("resource_link")) {
-            match ac_string_field("uri", &block) {
+        },
+        None => {}
+    };
+    return 0;
+}
+fn ac_prepare_text(acc: &AcPromptAcc, block: &JsonT) {
+    match ac_string_field("text", block) {
+        None => {},
+        Some(text) => {
+            let aud_kind: i64 = ac_prepare_audience(block);
+            if aud_kind == 1 { acc.synthetic.push(text); }
+            else if aud_kind == 2 {}
+            else { acc.texts.push(text); };
+        }
+    };
+}
+fn ac_prepare_image(host: &AcHost, acc: &AcPromptAcc, block: &JsonT) {
+    let mime: Str = match ac_string_field("mimeType", block) {
+        Some(m) => { m }, None => { ac_s("image/png") }
+    };
+    match ac_nonempty(ac_string_field("data", block)) {
+        Some(data) => {
+            let fname: Str =
+                match ac_filename_from_uri(
+                    ac_string_field("uri", block)) {
+                    Some(f) => { f }, None => { ac_s("image") }
+                };
+            acc.files.push(AcPromptFile {
+                uri: ac_cat3(ac_s("data:"), mime,
+                             ac_cat(ac_s(";base64,"), data)),
+                name: Some(fname),
+            });
+        },
+        None => {
+            match ac_nonempty(ac_string_field("uri", block)) {
                 Some(uri) => {
-                    acc = ac_resource_link(host, &acc, uri, ac_string_field("name", &block));
+                    let fname: Str =
+                        match ac_filename_from_uri(Some(uri)) {
+                            Some(f) => { f },
+                            None => { ac_s("image") }
+                        };
+                    ac_resource_link(host, acc, uri, Some(fname));
                 },
                 None => {}
             };
-        } else if ac_eq(kind, ac_s("resource")) {
-            match ac_json_field("resource", &block) {
-                None => {},
-                Some(resource) => {
-                    let uri: Str = match ac_string_field("uri", &resource) {
-                        Some(u) => { u }, None => { ac_s("") }
-                    };
-                    match ac_string_field("text", &resource) {
-                        Some(text) => {
-                            let label: Str = uri;
-                            if ac_starts(uri, ac_s("file://")) {
-                                let rest: Str =
-                                    ac_sub(uri, 7, ac_len(uri) - 7);
-                                let h: i64 = ac_index(rest, 35);
-                                if h >= 0 {
-                                    let frag: Str = ac_sub(
-                                        rest, h + 1, ac_len(rest) - h - 1);
-                                    let line: Option<Str> = None;
-                                    if ac_len(frag) >= 2
-                                        && ac_byte(frag, 0) == 76 {
-                                        let j: i64 = 1;
-                                        while j < ac_len(frag)
-                                            && ac_byte(frag, j) >= 48
-                                            && ac_byte(frag, j) <= 57 {
-                                            j = j + 1;
-                                        }
-                                        if j > 1 {
-                                            line = Some(ac_sub(frag, 1, j - 1));
-                                        };
-                                    };
-                                    label = ac_sub(rest, 0, h);
-                                    match line {
-                                        Some(line) => {
-                                            label = ac_cat3(label, ac_s(":"),
-                                                            line);
-                                        },
-                                        None => {}
-                                    };
-                                } else {
-                                    label = rest;
-                                };
-                            };
-                            acc.texts.push(ac_cat3(
-                                ac_cat(ac_s("["), label), ac_s("]\n"), text));
-                        },
-                        None => {
-                            match ac_string_field("blob", &resource) {
-                                Some(blob) => {
-                                    let filename: Str =
-                                        match ac_filename_from_uri(Some(uri)) {
-                                            Some(f) => { f },
-                                            None => { ac_s("file") }
-                                        };
-                                    let mime: Str =
-                                        match ac_nonempty(ac_string_field(
-                                            "mimeType", &resource)) {
-                                            Some(m) => { m },
-                                            None => {
-                                                ac_s("application/octet-stream")
-                                            }
-                                        };
-                                    let url: Str = uri;
-                                    if !ac_starts(uri, ac_s("data:")) {
-                                        url = ac_cat3(ac_s("data:"), mime,
-                                            ac_cat(ac_s(";base64,"), blob));
-                                    };
-                                    acc.files.push(AcPromptFile {
-                                        uri: url, name: Some(filename),
-                                    });
-                                },
-                                None => {}
-                            };
-                        }
-                    };
-                }
-            };
+        }
+    };
+}
+fn ac_resource_label(uri: Str) -> Str {
+    if !ac_starts(uri, ac_s("file://")) { return uri; };
+    let rest: Str = ac_sub(uri, 7, ac_len(uri) - 7);
+    let h: i64 = ac_index(rest, 35);
+    if h < 0 { return rest; };
+    let frag: Str = ac_sub(rest, h + 1, ac_len(rest) - h - 1);
+    let line: Option<Str> = None;
+    if ac_len(frag) >= 2 && ac_byte(frag, 0) == 76 {
+        let j: i64 = 1;
+        while j < ac_len(frag)
+            && ac_byte(frag, j) >= 48
+            && ac_byte(frag, j) <= 57 {
+            j = j + 1;
+        }
+        if j > 1 {
+            line = Some(ac_sub(frag, 1, j - 1));
         };
+    };
+    let label: Str = ac_sub(rest, 0, h);
+    match line {
+        Some(line) => { return ac_cat3(label, ac_s(":"), line); },
+        None => { return label; }
+    };
+}
+fn ac_prepare_resource_blob(acc: &AcPromptAcc, resource: &JsonT, uri: Str) {
+    match ac_string_field("blob", resource) {
+        Some(blob) => {
+            let filename: Str =
+                match ac_filename_from_uri(Some(uri)) {
+                    Some(f) => { f },
+                    None => { ac_s("file") }
+                };
+            let mime: Str =
+                match ac_nonempty(ac_string_field("mimeType", resource)) {
+                    Some(m) => { m },
+                    None => { ac_s("application/octet-stream") }
+                };
+            let url: Str = uri;
+            if !ac_starts(uri, ac_s("data:")) {
+                url = ac_cat3(ac_s("data:"), mime,
+                    ac_cat(ac_s(";base64,"), blob));
+            };
+            acc.files.push(AcPromptFile {
+                uri: url, name: Some(filename),
+            });
+        },
+        None => {}
+    };
+}
+fn ac_prepare_resource(acc: &AcPromptAcc, block: &JsonT) {
+    match ac_json_field("resource", block) {
+        None => {},
+        Some(resource) => {
+            let uri: Str = match ac_string_field("uri", &resource) {
+                Some(u) => { u }, None => { ac_s("") }
+            };
+            match ac_string_field("text", &resource) {
+                Some(text) => {
+                    acc.texts.push(ac_cat3(
+                        ac_cat(ac_s("["), ac_resource_label(uri)),
+                        ac_s("]\n"), text));
+                },
+                None => { ac_prepare_resource_blob(acc, &resource, uri); }
+            };
+        }
+    };
+}
+fn ac_prepare_block(host: &AcHost, acc: &AcPromptAcc, block: &JsonT) {
+    let t: Option<Str> = ac_string_field("type", block);
+    let kind: Str = match t { Some(t) => { t }, None => { ac_s("") } };
+    if ac_eq(kind, ac_s("text")) {
+        ac_prepare_text(acc, block);
+    } else if ac_eq(kind, ac_s("image")) {
+        ac_prepare_image(host, acc, block);
+    } else if ac_eq(kind, ac_s("resource_link")) {
+        match ac_string_field("uri", block) {
+            Some(uri) => {
+                ac_resource_link(host, acc, uri, ac_string_field("name", block));
+            },
+            None => {}
+        };
+    } else if ac_eq(kind, ac_s("resource")) {
+        ac_prepare_resource(acc, block);
+    };
+}
+fn ac_prepare_prompt(host: &AcHost, blocks: &Vec<JsonT>) -> AcPromptResult {
+    match ac_prepare_validate(blocks) {
+        Some(e) => { return AcPromptResult::Err(e); },
+        None => {}
+    };
+    let acc: AcPromptAcc = AcPromptAcc {
+        texts: Vec::new(), files: Vec::new(), synthetic: Vec::new(),
+    };
+    let i: i64 = 0;
+    while i < len(blocks) {
+        let block: JsonT = json_t_clone(&blocks[i]);
+        ac_prepare_block(host, &acc, &block);
         i = i + 1;
     }
     let text: Str = ac_join(ac_s("\n"), &acc.texts);
@@ -1438,9 +1488,10 @@ fn ac_tool_call(tool_call_id: Str, title: Str, kind: Option<Str>,
     ac_pf_lit(&fields, "sessionUpdate", "tool_call");
     ac_pf_str(&fields, "toolCallId", tool_call_id);
     ac_pf_str(&fields, "title", title);
-    fields = ac_opt_field("kind", match kind { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    fields = ac_opt_field("status", match status { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    return ac_obj(ac_opt_field("rawInput", raw_input, &fields));
+    ac_opt_field_into(&fields, "kind", match kind { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+    ac_opt_field_into(&fields, "status", match status { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+    ac_opt_field_into(&fields, "rawInput", raw_input);
+    return ac_obj(fields);
 }
 fn ac_tool_call_update(tool_call_id: Str, status: Option<Str>,
                        content: Option<JsonT>,
@@ -1448,15 +1499,17 @@ fn ac_tool_call_update(tool_call_id: Str, status: Option<Str>,
     let fields: Vec<JsonTField> = Vec::new();
     ac_pf_lit(&fields, "sessionUpdate", "tool_call_update");
     ac_pf_str(&fields, "toolCallId", tool_call_id);
-    fields = ac_opt_field("status", match status { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    fields = ac_opt_field("content", content, &fields);
-    return ac_obj(ac_opt_field("rawOutput", raw_output, &fields));
+    ac_opt_field_into(&fields, "status", match status { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+    ac_opt_field_into(&fields, "content", content);
+    ac_opt_field_into(&fields, "rawOutput", raw_output);
+    return ac_obj(fields);
 }
 fn ac_session_info_update(title: Option<Str>, meta: Option<JsonT>) -> JsonT {
     let fields: Vec<JsonTField> = ac_fields1(
         ac_field("sessionUpdate", ac_jstr(ac_s("session_info_update"))));
-    fields = ac_opt_field("title", match title { Some(v) => { Some(ac_jstr(v)) }, None => { None } }, &fields);
-    return ac_obj(ac_opt_field("_meta", meta, &fields));
+    ac_opt_field_into(&fields, "title", match title { Some(v) => { Some(ac_jstr(v)) }, None => { None } });
+    ac_opt_field_into(&fields, "_meta", meta);
+    return ac_obj(fields);
 }
 fn ac_usage_update(used: i64, size: i64, cost_bits: u64) -> JsonT {
     let cost: Vec<JsonTField> = Vec::new();
@@ -1521,9 +1574,9 @@ fn ac_prompt_response(terminal: i64, finish: Option<Str>,
                       error: Option<Str>, usage: Option<AcUsage>) -> JsonT {
     let fields: Vec<JsonTField> = ac_fields1(ac_field("stopReason",
         ac_jstr(ac_stop_reason(terminal, finish, error))));
-    fields = ac_opt_field("usage", match usage {
+    ac_opt_field_into(&fields, "usage", match usage {
             Some(u) => { Some(ac_usage_json(&u)) }, None => { None }
-        }, &fields);
+        });
     ac_pf_obj(&fields, "_meta", Vec::new());
     return ac_obj(fields);
 }
@@ -1771,11 +1824,14 @@ fn ac_message_clone(m: &AcMessage) -> AcMessage {
         time_completed: m.time_completed,
     };
 }
+fn ac_push_message_to(out: &Vec<AcMessage>, m: &AcMessage) {
+    out.push(ac_message_clone(m));
+}
 fn ac_clone_messages(v: &Vec<AcMessage>) -> Vec<AcMessage> {
     let out: Vec<AcMessage> = Vec::new();
     let i: i64 = 0;
     while i < len(v) {
-        out.push(ac_message_clone(&v[i]));
+        ac_push_message_to(&out, &v[i]);
         i = i + 1;
     }
     return out;
@@ -2962,125 +3018,137 @@ fn ac_tp_copy_strs(v: &Vec<Str>) -> Vec<Str> {
     while i < len(v) { out.push(v[i]); i = i + 1; }
     return out;
 }
-fn ac_tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64,
-                      path: Str, hunk_index: i64) -> AcTpUpdateResult {
-    let chunks: Vec<AcTpChunkMut> = Vec::new();
-    let index: i64 = start;
-    let after_eof: bool = false;
-    let finished: bool = false;
-    while index < end_ && !finished {
-        let line: Str = lines[index];
-        let update_line: Str = ac_tp_trim_end(line);
-        if after_eof && ac_len(update_line) == 0 {
-            index = index + 1;
-        } else if after_eof && !ac_eq(update_line, ac_s("@@"))
-            && !ac_starts(update_line, ac_s("@@ "))
-            && !ac_tp_is_boundary(update_line) {
-            return AcTpUpdateResult {
-                ok: false, chunks: Vec::new(), next: index,
-                error: ac_tp_invalid_hunk(Some(ac_cat3(
-                    ac_s("Expected update hunk to start with a @@ context marker, got: '"),
-                    line, ac_s("'"))), line, index + 1),
-            };
-        } else if ac_eq(update_line, ac_s("*** End of File")) {
-            if len(chunks) > 0 {
-                let last: AcTpChunkMut = chunks[0];
-                if len(last.old_rev) == 0 && len(last.new_rev) == 0 {
-                    return AcTpUpdateResult {
-                        ok: false, chunks: Vec::new(), next: index,
-                        error: ac_tp_invalid_hunk(
-                            Some(ac_s("Update hunk does not contain any lines")),
-                            update_line, index + 1),
-                    };
-                };
-                last.eof = true;
-                chunks[0] = last;
-                after_eof = true;
-            };
-            index = index + 1;
-        } else if ac_tp_is_boundary(update_line) {
-            finished = true;
-        } else if ac_eq(update_line, ac_s("@@"))
-            || ac_starts(update_line, ac_s("@@ ")) {
-            if len(chunks) > 0 {
-                let last: AcTpChunkMut = chunks[0];
-                if len(last.old_rev) == 0 && len(last.new_rev) == 0 {
-                    return AcTpUpdateResult {
-                        ok: false, chunks: Vec::new(), next: index,
-                        error: ac_tp_invalid_hunk(Some(ac_cat3(
-                            ac_s("Unexpected line found in update hunk: '"),
-                            line,
-                            ac_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"))),
-                            line, index + 1),
-                    };
-                };
-            };
-            let context: Option<Str> = None;
-            if !ac_eq(update_line, ac_s("@@")) {
-                context = Some(ac_sub(update_line, 3,
-                                      ac_len(update_line) - 3));
-            };
-            let next_chunks: Vec<AcTpChunkMut> = Vec::new();
-            next_chunks.push(AcTpChunkMut {
-                old_rev: Vec::new(), new_rev: Vec::new(),
-                context: context, eof: false,
-            });
-            let j: i64 = 0;
-            while j < len(chunks) { next_chunks.push(chunks[j]); j = j + 1; }
-            chunks = next_chunks;
-            after_eof = false;
-            index = index + 1;
-        } else {
-            if len(chunks) == 0 {
-                chunks.push(AcTpChunkMut {
-                    old_rev: Vec::new(), new_rev: Vec::new(),
-                    context: None, eof: false,
-                });
-            };
-            let chunk: AcTpChunkMut = chunks[0];
-            if ac_len(line) == 0 {
-                chunk.old_rev.push(ac_s(""));
-                chunk.new_rev.push(ac_s(""));
-                chunks[0] = chunk;
-                after_eof = false;
-                index = index + 1;
-            } else if ac_starts(line, ac_s(" ")) {
-                let rest: Str = ac_sub(line, 1, ac_len(line) - 1);
-                chunk.old_rev.push(rest);
-                chunk.new_rev.push(rest);
-                chunks[0] = chunk;
-                after_eof = false;
-                index = index + 1;
-            } else if ac_starts(line, ac_s("-")) {
-                chunk.old_rev.push(ac_sub(line, 1, ac_len(line) - 1));
-                chunks[0] = chunk;
-                after_eof = false;
-                index = index + 1;
-            } else if ac_starts(line, ac_s("+")) {
-                chunk.new_rev.push(ac_sub(line, 1, ac_len(line) - 1));
-                chunks[0] = chunk;
-                after_eof = false;
-                index = index + 1;
-            } else {
-                let populated: bool =
-                    len(chunk.old_rev) > 0 || len(chunk.new_rev) > 0;
-                let reason: Str = ac_s("");
-                if populated {
-                    reason = ac_cat3(
-                        ac_s("Expected update hunk to start with a @@ context marker, got: '"),
-                        line, ac_s("'"));
-                } else {
-                    reason = ac_cat3(
-                        ac_s("Unexpected line found in update hunk: '"), line,
-                        ac_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"));
-                };
-                return AcTpUpdateResult {
-                    ok: false, chunks: Vec::new(), next: index,
-                    error: ac_tp_invalid_hunk(Some(reason), line, index + 1),
-                };
-            };
+fn ac_tp_update_err(reason: Option<Str>, line: Str, index: i64) -> AcTpUpdateResult {
+    return AcTpUpdateResult {
+        ok: false, chunks: Vec::new(), next: index,
+        error: ac_tp_invalid_hunk(reason, line, index + 1),
+    };
+}
+fn ac_tp_chunk_empty(chunks: &Vec<AcTpChunkMut>) -> bool {
+    return len(chunks[0].old_rev) == 0 && len(chunks[0].new_rev) == 0;
+}
+fn ac_tp_update_eof(chunks: &Vec<AcTpChunkMut>, update_line: Str, index: i64) -> Option<AcTpUpdateResult> {
+    if len(chunks) > 0 {
+        if ac_tp_chunk_empty(chunks) {
+            return Some(ac_tp_update_err(
+                Some(ac_s("Update hunk does not contain any lines")),
+                update_line, index));
         };
-    }
+        chunks[0].eof = true;
+    };
+    return None;
+}
+fn ac_tp_update_context(chunks: &Vec<AcTpChunkMut>, line: Str, update_line: Str, index: i64) -> Option<AcTpUpdateResult> {
+    if len(chunks) > 0 && ac_tp_chunk_empty(chunks) {
+        return Some(ac_tp_update_err(Some(ac_cat3(
+            ac_s("Unexpected line found in update hunk: '"),
+            line,
+            ac_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"))),
+            line, index));
+    };
+    let context: Option<Str> = None;
+    if !ac_eq(update_line, ac_s("@@")) {
+        context = Some(ac_sub(update_line, 3, ac_len(update_line) - 3));
+    };
+    let next_chunks: Vec<AcTpChunkMut> = Vec::new();
+    next_chunks.push(AcTpChunkMut {
+        old_rev: Vec::new(), new_rev: Vec::new(),
+        context: context, eof: false,
+    });
+    let j: i64 = 0;
+    while j < len(chunks) { next_chunks.push(chunks[j]); j = j + 1; }
+    chunks = next_chunks;
+    return None;
+}
+fn ac_tp_update_content(chunks: &Vec<AcTpChunkMut>, line: Str, index: i64) -> Option<AcTpUpdateResult> {
+    if len(chunks) == 0 {
+        chunks.push(AcTpChunkMut {
+            old_rev: Vec::new(), new_rev: Vec::new(),
+            context: None, eof: false,
+        });
+    };
+    if ac_len(line) == 0 {
+        chunks[0].old_rev.push(ac_s(""));
+        chunks[0].new_rev.push(ac_s(""));
+        return None;
+    };
+    if ac_starts(line, ac_s(" ")) {
+        let rest: Str = ac_sub(line, 1, ac_len(line) - 1);
+        chunks[0].old_rev.push(rest);
+        chunks[0].new_rev.push(rest);
+        return None;
+    };
+    if ac_starts(line, ac_s("-")) {
+        chunks[0].old_rev.push(ac_sub(line, 1, ac_len(line) - 1));
+        return None;
+    };
+    if ac_starts(line, ac_s("+")) {
+        chunks[0].new_rev.push(ac_sub(line, 1, ac_len(line) - 1));
+        return None;
+    };
+    let populated: bool =
+        len(chunks[0].old_rev) > 0 || len(chunks[0].new_rev) > 0;
+    let reason: Str = ac_s("");
+    if populated {
+        reason = ac_cat3(
+            ac_s("Expected update hunk to start with a @@ context marker, got: '"),
+            line, ac_s("'"));
+    } else {
+        reason = ac_cat3(
+            ac_s("Unexpected line found in update hunk: '"), line,
+            ac_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"));
+    };
+    return Some(ac_tp_update_err(Some(reason), line, index));
+}
+struct AcTpStep { code: i64, after_eof: bool, result: AcTpUpdateResult }
+fn ac_tp_update_step(chunks: &Vec<AcTpChunkMut>, line: Str, update_line: Str, after_eof: bool, index: i64) -> AcTpStep {
+    if after_eof && ac_len(update_line) == 0 {
+        return AcTpStep { code: 0, after_eof: true,
+            result: ac_tp_update_err(None, line, index) };
+    };
+    if after_eof && !ac_eq(update_line, ac_s("@@"))
+        && !ac_starts(update_line, ac_s("@@ "))
+        && !ac_tp_is_boundary(update_line) {
+        return AcTpStep { code: 2, after_eof: after_eof,
+            result: ac_tp_update_err(Some(ac_cat3(
+                ac_s("Expected update hunk to start with a @@ context marker, got: '"),
+                line, ac_s("'"))), line, index) };
+    };
+    if ac_eq(update_line, ac_s("*** End of File")) {
+        match ac_tp_update_eof(chunks, update_line, index) {
+            Some(r) => {
+                return AcTpStep { code: 2, after_eof: after_eof, result: r };
+            },
+            None => {}
+        };
+        return AcTpStep { code: 0, after_eof: true,
+            result: ac_tp_update_err(None, line, index) };
+    };
+    if ac_tp_is_boundary(update_line) {
+        return AcTpStep { code: 1, after_eof: after_eof,
+            result: ac_tp_update_err(None, line, index) };
+    };
+    if ac_eq(update_line, ac_s("@@"))
+        || ac_starts(update_line, ac_s("@@ ")) {
+        match ac_tp_update_context(chunks, line, update_line, index) {
+            Some(r) => {
+                return AcTpStep { code: 2, after_eof: after_eof, result: r };
+            },
+            None => {}
+        };
+        return AcTpStep { code: 0, after_eof: false,
+            result: ac_tp_update_err(None, line, index) };
+    };
+    match ac_tp_update_content(chunks, line, index) {
+        Some(r) => {
+            return AcTpStep { code: 2, after_eof: after_eof, result: r };
+        },
+        None => {}
+    };
+    return AcTpStep { code: 0, after_eof: false,
+        result: ac_tp_update_err(None, line, index) };
+}
+fn ac_tp_update_finish(chunks: &Vec<AcTpChunkMut>, lines: &Vec<Str>, path: Str, hunk_index: i64, index: i64) -> AcTpUpdateResult {
     if len(chunks) == 0 {
         return AcTpUpdateResult {
             ok: false, chunks: Vec::new(), next: index,
@@ -3090,8 +3158,7 @@ fn ac_tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64,
                 ac_tp_trim(lines[hunk_index]), hunk_index + 1),
         };
     };
-    let last: AcTpChunkMut = chunks[0];
-    if len(last.old_rev) == 0 && len(last.new_rev) == 0 {
+    if ac_tp_chunk_empty(chunks) {
         let line: Str = ac_tp_trim(lines[index]);
         let reason: Str = ac_s("");
         if ac_eq(line, ac_s("*** End Patch")) {
@@ -3101,10 +3168,7 @@ fn ac_tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64,
                 ac_s("Unexpected line found in update hunk: '"), line,
                 ac_s("'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"));
         };
-        return AcTpUpdateResult {
-            ok: false, chunks: Vec::new(), next: index,
-            error: ac_tp_invalid_hunk(Some(reason), line, index + 1),
-        };
+        return ac_tp_update_err(Some(reason), line, index);
     };
     let out: Vec<AcTpChunk> = Vec::new();
     let i: i64 = len(chunks) - 1;
@@ -3121,7 +3185,25 @@ fn ac_tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64,
         ok: true, chunks: out, next: index, error: ac_s(""),
     };
 }
-fn ac_tp_parse(patch_text: Str) -> AcTpParseResult {
+fn ac_tp_parse_update(lines: &Vec<Str>, start: i64, end_: i64,
+                      path: Str, hunk_index: i64) -> AcTpUpdateResult {
+    let chunks: Vec<AcTpChunkMut> = Vec::new();
+    let index: i64 = start;
+    let after_eof: bool = false;
+    let finished: bool = false;
+    while index < end_ && !finished {
+        let line: Str = lines[index];
+        let update_line: Str = ac_tp_trim_end(line);
+        let step: AcTpStep =
+            ac_tp_update_step(&chunks, line, update_line, after_eof, index);
+        if step.code == 2 { return step.result; };
+        if step.code == 1 { finished = true; };
+        after_eof = step.after_eof;
+        if !finished { index = index + 1; };
+    }
+    return ac_tp_update_finish(&chunks, lines, path, hunk_index, index);
+}
+fn ac_tp_lines(patch_text: Str) -> Vec<Str> {
     let raw_lines: Vec<Str> =
         ac_split(10, ac_tp_strip_heredoc(ac_tp_trim(patch_text)));
     let lines: Vec<Str> = Vec::new();
@@ -3134,6 +3216,115 @@ fn ac_tp_parse(patch_text: Str) -> AcTpParseResult {
         lines.push(line);
         i = i + 1;
     }
+    return lines;
+}
+struct AcTpHunkStep { ok: bool, next: i64, error: Str }
+fn ac_tp_hunk_add(lines: &Vec<Str>, index: i64, end_: i64, header: Str, hunks: &Vec<AcTpHunk>) -> AcTpHunkStep {
+    let path: Str = ac_tp_trim(ac_sub(header, 14, ac_len(header) - 14));
+    let r: AcTpAddResult = ac_tp_parse_add(lines, index + 1, end_, path);
+    if !r.ok {
+        return AcTpHunkStep { ok: false, next: index, error: r.error };
+    };
+    hunks.push(AcTpHunk {
+        kind: 0, path: path, contents: r.contents,
+        move_path: None, chunks: Vec::new(),
+    });
+    return AcTpHunkStep { ok: true, next: r.next, error: ac_s("") };
+}
+fn ac_tp_hunk_delete(lines: &Vec<Str>, index: i64, end_: i64, count: i64, header: Str, hunks: &Vec<AcTpHunk>) -> AcTpHunkStep {
+    let path: Str = ac_tp_trim(ac_sub(header, 17, ac_len(header) - 17));
+    let has_next: bool = index + 1 < count;
+    if has_next && index + 1 < end_ {
+        let next: Str = ac_tp_trim(lines[index + 1]);
+        if !ac_tp_is_boundary(next) {
+            if ac_starts(next, ac_s("*** ")) {
+                return AcTpHunkStep { ok: false, next: index,
+                    error: ac_tp_invalid_hunk(None, next, index + 2) };
+            };
+            return AcTpHunkStep { ok: false, next: index,
+                error: ac_tp_invalid_hunk(
+                    Some(ac_cat3(
+                        ac_s("Unexpected line after Delete File '"),
+                        path,
+                        ac_cat3(ac_s("': '"), next,
+                            ac_s("'. Delete hunks do not contain body lines")))),
+                    next, index + 2) };
+        };
+    };
+    hunks.push(AcTpHunk {
+        kind: 1, path: path, contents: ac_s(""),
+        move_path: None, chunks: Vec::new(),
+    });
+    return AcTpHunkStep { ok: true, next: index + 1, error: ac_s("") };
+}
+fn ac_tp_hunk_move(lines: &Vec<Str>, index: i64, count: i64, path: Str, out: &AcTpMoveOut) -> AcTpHunkStep {
+    let next: i64 = index + 1;
+    while next < count
+        && ac_eq(ac_tp_trim_end(lines[next]), ac_s("*** End of File")) {
+        next = next + 1;
+    }
+    out.next = next;
+    if next < count {
+        let move: Str = ac_tp_trim_end(lines[next]);
+        if ac_eq(move, ac_s("*** Move to:"))
+            || ac_starts(move, ac_s("*** Move to: ")) {
+            let mp: Str = ac_s("");
+            if ac_len(move) > 13 {
+                mp = ac_tp_trim(ac_sub(move, 13, ac_len(move) - 13));
+            };
+            if ac_len(mp) == 0 {
+                return AcTpHunkStep { ok: false, next: index,
+                    error: ac_tp_invalid_hunk(
+                        Some(ac_cat3(
+                            ac_s("Move destination for '"), path,
+                            ac_s("' must not be empty"))),
+                        ac_tp_trim(lines[next]), next + 1) };
+            };
+            out.move_path = Some(mp);
+            out.next = next + 1;
+        };
+    };
+    return AcTpHunkStep { ok: true, next: index, error: ac_s("") };
+}
+struct AcTpMoveOut { next: i64, move_path: Option<Str> }
+fn ac_tp_hunk_update(lines: &Vec<Str>, index: i64, end_: i64, count: i64, header: Str, hunks: &Vec<AcTpHunk>) -> AcTpHunkStep {
+    let path: Str = ac_tp_trim(ac_sub(header, 17, ac_len(header) - 17));
+    let move_out: AcTpMoveOut = AcTpMoveOut { next: index + 1, move_path: None };
+    let step: AcTpHunkStep = ac_tp_hunk_move(lines, index, count, path, &move_out);
+    if !step.ok { return step; };
+    let r: AcTpUpdateResult =
+        ac_tp_parse_update(lines, move_out.next, end_, path, index);
+    if !r.ok {
+        return AcTpHunkStep { ok: false, next: index, error: r.error };
+    };
+    hunks.push(AcTpHunk {
+        kind: 2, path: path, contents: ac_s(""),
+        move_path: move_out.move_path, chunks: r.chunks,
+    });
+    return AcTpHunkStep { ok: true, next: r.next, error: ac_s("") };
+}
+fn ac_tp_hunk_step(lines: &Vec<Str>, index: i64, end_: i64, count: i64, begin_: i64, hunks: &Vec<AcTpHunk>) -> AcTpHunkStep {
+    let header: Str = ac_tp_trim(lines[index]);
+    if index == begin_ + 1
+        && ac_starts(header, ac_s("*** Environment ID:"))
+        && ac_len(ac_tp_trim(ac_sub(header, 19,
+                                    ac_len(header) - 19))) > 0 {
+        return AcTpHunkStep { ok: true, next: index + 1, error: ac_s("") };
+    };
+    if ac_starts(header, ac_s("*** Add File: ")) {
+        return ac_tp_hunk_add(lines, index, end_, header, hunks);
+    };
+    if ac_starts(header, ac_s("*** Delete File: ")) {
+        return ac_tp_hunk_delete(lines, index, end_, count, header, hunks);
+    };
+    if ac_starts(header, ac_s("*** Update File: ")) {
+        return ac_tp_hunk_update(lines, index, end_, count, header, hunks);
+    };
+    return AcTpHunkStep { ok: false, next: index,
+        error: ac_tp_invalid_hunk(None, header, index + 1) };
+}
+fn ac_tp_parse(patch_text: Str) -> AcTpParseResult {
+    let lines: Vec<Str> = ac_tp_lines(patch_text);
     let count: i64 = len(lines);
     let begin_: i64 = -1;
     if count > 0 && ac_eq(ac_tp_trim(lines[0]), ac_s("*** Begin Patch")) {
@@ -3153,89 +3344,10 @@ fn ac_tp_parse(patch_text: Str) -> AcTpParseResult {
     let hunks: Vec<AcTpHunk> = Vec::new();
     let index: i64 = begin_ + 1;
     while index < end_ {
-        let header: Str = ac_tp_trim(lines[index]);
-        if index == begin_ + 1
-            && ac_starts(header, ac_s("*** Environment ID:"))
-            && ac_len(ac_tp_trim(ac_sub(header, 19,
-                                        ac_len(header) - 19))) > 0 {
-            index = index + 1;
-        } else if ac_starts(header, ac_s("*** Add File: ")) {
-            let path: Str = ac_tp_trim(ac_sub(header, 14,
-                                              ac_len(header) - 14));
-            let r: AcTpAddResult =
-                ac_tp_parse_add(&lines, index + 1, end_, path);
-            if !r.ok { return AcTpParseResult::Err(r.error); };
-            hunks.push(AcTpHunk {
-                kind: 0, path: path, contents: r.contents,
-                move_path: None, chunks: Vec::new(),
-            });
-            index = r.next;
-        } else if ac_starts(header, ac_s("*** Delete File: ")) {
-            let path: Str = ac_tp_trim(ac_sub(header, 17,
-                                              ac_len(header) - 17));
-            let has_next: bool = index + 1 < count;
-            if has_next && index + 1 < end_ {
-                let next: Str = ac_tp_trim(lines[index + 1]);
-                if !ac_tp_is_boundary(next) {
-                    if ac_starts(next, ac_s("*** ")) {
-                        return AcTpParseResult::Err(
-                            ac_tp_invalid_hunk(None, next, index + 2));
-                    };
-                    return AcTpParseResult::Err(ac_tp_invalid_hunk(
-                        Some(ac_cat3(
-                            ac_s("Unexpected line after Delete File '"),
-                            path,
-                            ac_cat3(ac_s("': '"), next,
-                                ac_s("'. Delete hunks do not contain body lines")))),
-                        next, index + 2));
-                };
-            };
-            hunks.push(AcTpHunk {
-                kind: 1, path: path, contents: ac_s(""),
-                move_path: None, chunks: Vec::new(),
-            });
-            index = index + 1;
-        } else if ac_starts(header, ac_s("*** Update File: ")) {
-            let path: Str = ac_tp_trim(ac_sub(header, 17,
-                                              ac_len(header) - 17));
-            let next: i64 = index + 1;
-            while next < count
-                && ac_eq(ac_tp_trim_end(lines[next]),
-                         ac_s("*** End of File")) {
-                next = next + 1;
-            }
-            let move_path: Option<Str> = None;
-            if next < count {
-                let move: Str = ac_tp_trim_end(lines[next]);
-                if ac_eq(move, ac_s("*** Move to:"))
-                    || ac_starts(move, ac_s("*** Move to: ")) {
-                    let mp: Str = ac_s("");
-                    if ac_len(move) > 13 {
-                        mp = ac_tp_trim(ac_sub(move, 13, ac_len(move) - 13));
-                    };
-                    if ac_len(mp) == 0 {
-                        return AcTpParseResult::Err(ac_tp_invalid_hunk(
-                            Some(ac_cat3(
-                                ac_s("Move destination for '"), path,
-                                ac_s("' must not be empty"))),
-                            ac_tp_trim(lines[next]), next + 1));
-                    };
-                    move_path = Some(mp);
-                    next = next + 1;
-                };
-            };
-            let r: AcTpUpdateResult =
-                ac_tp_parse_update(&lines, next, end_, path, index);
-            if !r.ok { return AcTpParseResult::Err(r.error); };
-            hunks.push(AcTpHunk {
-                kind: 2, path: path, contents: ac_s(""),
-                move_path: move_path, chunks: r.chunks,
-            });
-            index = r.next;
-        } else {
-            return AcTpParseResult::Err(
-                ac_tp_invalid_hunk(None, header, index + 1));
-        };
+        let step: AcTpHunkStep =
+            ac_tp_hunk_step(&lines, index, end_, count, begin_, &hunks);
+        if !step.ok { return AcTpParseResult::Err(step.error); };
+        index = step.next;
     }
     return AcTpParseResult::Ok(hunks);
 }
@@ -3754,9 +3866,9 @@ fn ac_child_meta(child: &AcChildSession) -> JsonT {
     ac_pf_str(&fields, "id", child.child_id);
     ac_pf_str(&fields, "parentID", child.parent_id);
     ac_pf_int(&fields, "depth", child.depth);
-    fields = ac_opt_field("title", match child.child_title {
+    ac_opt_field_into(&fields, "title", match child.child_title {
             Some(t) => { Some(ac_jstr(t)) }, None => { None }
-        }, &fields);
+        });
     return ac_obj(ac_fields1(JsonTField {
         key: ac_child_meta_key(), value: ac_obj(fields),
     }));
@@ -3778,11 +3890,7 @@ fn ac_child_prefix_title(child: Option<AcChildSession>, value: Str) -> Str {
         None => { value }
     };
 }
-fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
-    let fields: Vec<JsonTField> = match update {
-        JsonT::JObject(fields) => { fields },
-        _ => { return update; }
-    };
+fn ac_child_meta_merged(child: &AcChildSession, fields: &Vec<JsonTField>) -> JsonT {
     let meta: JsonT = ac_child_meta(child);
     let i: i64 = 0;
     while i < len(fields) {
@@ -3791,16 +3899,7 @@ fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
                 JsonT::JObject(existing) => {
                     let merged: Vec<JsonTField> =
                         ac_clone_fields(&existing);
-                    match ac_child_meta(child) {
-                        JsonT::JObject(extra) => {
-                            let j: i64 = 0;
-                            while j < len(extra) {
-                                merged.push(extra[j]);
-                                j = j + 1;
-                            }
-                        },
-                        _ => {}
-                    };
+                    ac_child_meta_extend(child, &merged);
                     meta = ac_obj(merged);
                 },
                 _ => {}
@@ -3808,15 +3907,29 @@ fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
         };
         i = i + 1;
     }
-    let is_tool: bool = false;
-    i = 0;
+    return meta;
+}
+fn ac_child_meta_extend(child: &AcChildSession, merged: &Vec<JsonTField>) {
+    match ac_child_meta(child) {
+        JsonT::JObject(extra) => {
+            let j: i64 = 0;
+            while j < len(extra) {
+                merged.push(extra[j]);
+                j = j + 1;
+            }
+        },
+        _ => {}
+    };
+}
+fn ac_child_is_tool(fields: &Vec<JsonTField>) -> bool {
+    let i: i64 = 0;
     while i < len(fields) {
         if ac_eq(fields[i].key, ac_s("sessionUpdate")) {
             match fields[i].value {
                 JsonT::JString(s) => {
                     if ac_eq(s, ac_s("tool_call"))
                         || ac_eq(s, ac_s("tool_call_update")) {
-                        is_tool = true;
+                        return true;
                     };
                 },
                 _ => {}
@@ -3824,39 +3937,62 @@ fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
         };
         i = i + 1;
     }
+    return false;
+}
+fn ac_child_field_tool_id(out: &Vec<JsonTField>, child: &AcChildSession, field: &JsonTField) {
+    match field.value {
+        JsonT::JString(id) => {
+            out.push(JsonTField {
+                key: field.key,
+                value: ac_jstr(ac_child_tool_call_id(Some(child), id)),
+            });
+        },
+        _ => { out.push(field); }
+    };
+}
+fn ac_child_field_title(out: &Vec<JsonTField>, child: &AcChildSession, field: &JsonTField) {
+    match field.value {
+        JsonT::JString(title) => {
+            out.push(JsonTField {
+                key: field.key,
+                value: ac_jstr(ac_child_prefix_title(Some(child), title)),
+            });
+        },
+        _ => { out.push(field); }
+    };
+}
+fn ac_child_project_field(out: &Vec<JsonTField>, child: &AcChildSession, is_tool: bool, field: &JsonTField, meta: &JsonT) -> bool {
+    let key: Str = field.key;
+    if ac_eq(key, ac_s("_meta")) {
+        out.push(JsonTField { key: key, value: json_t_clone(meta) });
+        return true;
+    };
+    if is_tool && ac_eq(key, ac_s("toolCallId")) {
+        ac_child_field_tool_id(out, child, field);
+        return false;
+    };
+    if is_tool && ac_eq(key, ac_s("title")) {
+        ac_child_field_title(out, child, field);
+        return false;
+    };
+    out.push(JsonTField {
+        key: key, value: json_t_clone(&field.value),
+    });
+    return false;
+}
+fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = match update {
+        JsonT::JObject(fields) => { fields },
+        _ => { return update; }
+    };
+    let meta: JsonT = ac_child_meta_merged(child, &fields);
+    let is_tool: bool = ac_child_is_tool(&fields);
     let out: Vec<JsonTField> = Vec::new();
     let has_meta: bool = false;
-    i = 0;
+    let i: i64 = 0;
     while i < len(fields) {
-        let key: Str = fields[i].key;
-        if ac_eq(key, ac_s("_meta")) {
+        if ac_child_project_field(&out, child, is_tool, &fields[i], &meta) {
             has_meta = true;
-            out.push(JsonTField { key: key, value: json_t_clone(&meta) });
-        } else if is_tool && ac_eq(key, ac_s("toolCallId")) {
-            match fields[i].value {
-                JsonT::JString(id) => {
-                    out.push(JsonTField {
-                        key: key,
-                        value: ac_jstr(ac_child_tool_call_id(Some(child), id)),
-                    });
-                },
-                _ => { out.push(fields[i]); }
-            };
-        } else if is_tool && ac_eq(key, ac_s("title")) {
-            match fields[i].value {
-                JsonT::JString(title) => {
-                    out.push(JsonTField {
-                        key: key,
-                        value: ac_jstr(ac_child_prefix_title(Some(child),
-                                                             title)),
-                    });
-                },
-                _ => { out.push(fields[i]); }
-            };
-        } else {
-            out.push(JsonTField {
-                key: key, value: json_t_clone(&fields[i].value),
-            });
         };
         i = i + 1;
     }
@@ -3865,7 +4001,7 @@ fn ac_child_project(child: &AcChildSession, update: &JsonT) -> JsonT {
     };
     return ac_obj(out);
 }
-fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str, request: &AcPermRequest) -> JsonT {
+fn ac_perm_options(request: &AcPermRequest) -> Vec<JsonT> {
     let options: Vec<JsonT> = Vec::new();
     let opt = ac_perm_option(ac_s("once"), ac_s("allow_once"),
                              ac_s("Allow once"));
@@ -3881,50 +4017,37 @@ fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str,
     };
     options.push(ac_perm_option(ac_s("reject"), ac_s("reject_once"),
                                 ac_s("Reject")));
-    let base_id: Str = match request.source {
-        Some(source) => { source.id }, None => { request.id }
-    };
-    let tool_call_id: Str = ac_child_tool_call_id(child, base_id);
-    let tool_name: Str = match request.tool_name {
-        Some(name) => { name }, None => { request.action }
-    };
-    let input: Option<AcMsgJson> = request.tool_input;
-    let previews: Vec<AcPreview> = ac_permission_previews(
-        host, cwd, tool_name, input, ac_clone_opt_msg(&request.files));
+    return options;
+}
+fn ac_perm_title_of(tool_name: Str, input: &Option<AcMsgJson>, previews: &Vec<AcPreview>) -> Option<Str> {
     let title: Option<Str> = None;
     if ac_eq(ac_canonical_name(tool_name), ac_s("shell")) {
-        title = ac_input_string(&input, "command");
+        title = ac_input_string(input, "command");
         if ac_none_str(&title) {
-            title = ac_input_string(&input, "cmd");
+            title = ac_input_string(input, "cmd");
         };
         if ac_none_str(&title) {
             title = Some(tool_name);
         };
     } else {
-        title = ac_permission_title(tool_name, input, &previews);
+        title = ac_permission_title(tool_name, input, previews);
         if ac_none_str(&title) {
             title = Some(tool_name);
         };
     };
-    let raw_input: Option<JsonT> = ac_raw_input_option(cwd, tool_name, input);
-    let tool_fields: Vec<JsonTField> = Vec::new();
-    ac_pf_str(&tool_fields, "toolCallId", tool_call_id);
-    match request.tool_name {
-        Some(name) => {
-            ac_pf_str(&tool_fields, "name", name);
-        },
-        None => {}
-    };
+    return title;
+}
+fn ac_perm_tool_title(fields: &Vec<JsonTField>, child: &Option<AcChildSession>, title: &Option<Str>) {
     match title {
         Some(title) => {
-            ac_pf_str(&tool_fields, "title", ac_child_prefix_title(child, title));
+            ac_pf_str(fields, "title", ac_child_prefix_title(child, title));
         },
         None => {
             match child {
                 Some(child) => {
                     match child.child_title {
                         Some(title) => {
-                            ac_pf_str(&tool_fields, "title", title);
+                            ac_pf_str(fields, "title", title);
                         },
                         None => {}
                     };
@@ -3933,9 +4056,20 @@ fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str,
             };
         }
     };
+}
+fn ac_perm_tool_fields(child: &Option<AcChildSession>, cwd: Str, request: &AcPermRequest, tool_call_id: Str, tool_name: Str, input: &Option<AcMsgJson>, previews: &Vec<AcPreview>, title: &Option<Str>, raw_input: &Option<JsonT>) -> Vec<JsonTField> {
+    let tool_fields: Vec<JsonTField> = Vec::new();
+    ac_pf_str(&tool_fields, "toolCallId", tool_call_id);
+    match request.tool_name {
+        Some(name) => {
+            ac_pf_str(&tool_fields, "name", name);
+        },
+        None => {}
+    };
+    ac_perm_tool_title(&tool_fields, child, title);
     ac_pf_str(&tool_fields, "kind", ac_permission_kind(tool_name));
     ac_pf_lit(&tool_fields, "status", "pending");
-    ac_pf_arr(&tool_fields, "locations", ac_permission_locations(cwd, tool_name, &input, request));
+    ac_pf_arr(&tool_fields, "locations", ac_permission_locations(cwd, tool_name, input, request));
     if len(previews) > 0 {
         let content: Vec<JsonT> = Vec::new();
         let i: i64 = 0;
@@ -3947,12 +4081,8 @@ fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str,
     };
     match request.tool_name {
         Some(_) => {
-            match raw_input {
-                Some(raw) => {
-                    ac_pf_json(&tool_fields, "rawInput", raw);
-                },
-                None => {}
-            };
+            ac_opt_field_into(&tool_fields, "rawInput",
+                              ac_clone_opt_json(raw_input));
         },
         None => {}
     };
@@ -3962,6 +4092,25 @@ fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str,
         },
         None => {}
     };
+    return tool_fields;
+}
+fn ac_permission_params(host: &AcHost, child: &Option<AcChildSession>, cwd: Str, request: &AcPermRequest) -> JsonT {
+    let options: Vec<JsonT> = ac_perm_options(request);
+    let base_id: Str = match request.source {
+        Some(source) => { source.id }, None => { request.id }
+    };
+    let tool_call_id: Str = ac_child_tool_call_id(child, base_id);
+    let tool_name: Str = match request.tool_name {
+        Some(name) => { name }, None => { request.action }
+    };
+    let input: Option<AcMsgJson> = request.tool_input;
+    let previews: Vec<AcPreview> = ac_permission_previews(
+        host, cwd, tool_name, input, ac_clone_opt_msg(&request.files));
+    let title: Option<Str> = ac_perm_title_of(tool_name, &input, &previews);
+    let raw_input: Option<JsonT> = ac_raw_input_option(cwd, tool_name, &input);
+    let tool_fields: Vec<JsonTField> = ac_perm_tool_fields(
+        child, cwd, request, tool_call_id, tool_name, &input, &previews,
+        &title, &raw_input);
     let fields: Vec<JsonTField> = Vec::new();
     ac_pf_str(&fields, "sessionId", request.session_id);
     ac_pf_obj(&fields, "toolCall", tool_fields);
@@ -3975,34 +4124,31 @@ fn ac_perm_option(option_id: Str, kind: Str, name: Str) -> JsonT {
     ac_pf_str(&fields, "name", name);
     return ac_obj(fields);
 }
-fn ac_raw_input_option(cwd: Str, tool_name: Str,
-                       input: Option<AcMsgJson>) -> Option<JsonT> {
-    let original: Option<AcMsgJson> = match input {
-        Some(m) => { Some(ac_msg_clone(&m)) }, None => { None }
+fn ac_raw_input_fields(cwd: Str, tool_name: Str, fields: &Vec<AcMsgField>) -> Option<JsonT> {
+    let cwd_v: Option<AcMsgJson> = ac_msg_assoc(fields, "cwd");
+    let workdir_v: Option<AcMsgJson> = ac_msg_assoc(fields, "workdir");
+    if ac_eq(ac_canonical_name(tool_name), ac_s("shell"))
+        && ac_none_msg(&cwd_v) && ac_none_msg(&workdir_v) {
+        let extended: Vec<AcMsgField> = ac_msg_clone_fields(fields);
+        extended.push(AcMsgField {
+            key: ac_s("cwd"), value: AcMsgJson::MString(cwd),
+        });
+        return Some(ac_json_of_fields(&extended));
     };
-    return match ac_opt_mobject(input) {
-        None => {
-            match original {
-                Some(other) => { Some(ac_json_of_message(&other)) },
-                None => { None }
-            }
+    return Some(ac_json_of_fields(fields));
+}
+fn ac_raw_input_option(cwd: Str, tool_name: Str,
+                       input: &Option<AcMsgJson>) -> Option<JsonT> {
+    match input {
+        Some(m) => {
+            match m {
+                AcMsgJson::MObject(fields) => {
+                    return ac_raw_input_fields(cwd, tool_name, &fields);
+                },
+                _ => { return Some(ac_json_of_message(&m)); }
+            };
         },
-        Some(fields) => {
-            let cwd_v: Option<AcMsgJson> = ac_msg_assoc(&fields, "cwd");
-            let workdir_v: Option<AcMsgJson> =
-                ac_msg_assoc(&fields, "workdir");
-            if ac_eq(ac_canonical_name(tool_name), ac_s("shell"))
-                && ac_none_msg(&cwd_v) && ac_none_msg(&workdir_v) {
-                let extended: Vec<AcMsgField> =
-                    ac_msg_clone_fields(&fields);
-                extended.push(AcMsgField {
-                    key: ac_s("cwd"), value: AcMsgJson::MString(cwd),
-                });
-                Some(ac_json_of_fields(&extended))
-            } else {
-                Some(ac_json_of_fields(&fields))
-            }
-        }
+        None => { return None; }
     };
 }
 
@@ -4175,50 +4321,53 @@ fn ac_metadata_json(metadata: Option<Vec<AcMsgField>>) -> Option<JsonT> {
         None => { None }
     };
 }
-fn ac_completed_tool_update(cwd: Str, tool_call_id: Str, tool_name: Str, input: &Option<AcMsgJson>, metadata: &Option<Vec<AcMsgField>>, content: &Vec<AcMsgJson>) -> JsonT {
-    let normalized: Vec<JsonT> = ac_tool_content_json(content);
-    let first_text: Option<Str> = None;
+fn ac_first_text(content: &Vec<AcMsgJson>) -> Option<Str> {
     let i: i64 = 0;
     while i < len(content) {
         match content[i] {
-            AcMsgJson::MString(text) => {
-                if ac_none_str(&first_text) {
-                    first_text = Some(text);
-                };
-            },
+            AcMsgJson::MString(text) => { return Some(text); },
             _ => {}
         };
         i = i + 1;
     }
-    let read: Option<Str> = None;
-    if ac_eq(ac_canonical_name(tool_name), ac_s("read")) {
-        match first_text {
-            Some(text) => { read = ac_read_display_text(text); },
-            None => {}
-        };
+    return None;
+}
+fn ac_completed_read(tool_name: Str, content: &Vec<AcMsgJson>) -> Option<Str> {
+    if !ac_eq(ac_canonical_name(tool_name), ac_s("read")) {
+        return None;
     };
-    let images: Vec<JsonT> = Vec::new();
-    let non_images: Vec<JsonT> = Vec::new();
-    i = 0;
+    match ac_first_text(content) {
+        Some(text) => { return ac_read_display_text(text); },
+        None => { return None; }
+    };
+}
+fn ac_is_image_content(item: &JsonT) -> bool {
+    match ac_json_field("content", item) {
+        Some(inner) => {
+            match ac_opt_jstring(ac_json_field("type", &inner)) {
+                Some(t) => { return ac_eq(t, ac_s("image")); },
+                None => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+}
+fn ac_completed_partition(normalized: &Vec<JsonT>, images: &Vec<JsonT>, non_images: &Vec<JsonT>) {
+    let i: i64 = 0;
     while i < len(normalized) {
-        let is_image: bool = false;
-        match ac_json_field("content", &normalized[i]) {
-            Some(inner) => {
-                match ac_opt_jstring(ac_json_field("type", &inner)) {
-                    Some(t) => {
-                        if ac_eq(t, ac_s("image")) { is_image = true; };
-                    },
-                    None => {}
-                };
-            },
-            None => {}
+        if ac_is_image_content(&normalized[i]) {
+            images.push(json_t_clone(&normalized[i]));
+        } else {
+            non_images.push(json_t_clone(&normalized[i]));
         };
-        if is_image { images.push(json_t_clone(&normalized[i])); }
-        else { non_images.push(json_t_clone(&normalized[i])); };
         i = i + 1;
     }
+}
+fn ac_completed_primary(tool_name: Str, content: &Vec<AcMsgJson>, normalized: &Vec<JsonT>, images: &Vec<JsonT>) -> Vec<JsonT> {
+    let non_images: Vec<JsonT> = Vec::new();
+    ac_completed_partition(normalized, images, &non_images);
     let primary: Vec<JsonT> = non_images;
-    match read {
+    match ac_completed_read(tool_name, content) {
         Some(text) => {
             primary = Vec::new();
             let fields: Vec<JsonTField> = Vec::new();
@@ -4228,8 +4377,11 @@ fn ac_completed_tool_update(cwd: Str, tool_call_id: Str, tool_name: Str, input: 
         },
         None => {}
     };
+    return primary;
+}
+fn ac_completed_all_content(primary: &Vec<JsonT>, images: &Vec<JsonT>) -> Vec<JsonT> {
     let all_content: Vec<JsonT> = Vec::new();
-    i = 0;
+    let i: i64 = 0;
     while i < len(primary) {
         all_content.push(json_t_clone(&primary[i]));
         i = i + 1;
@@ -4239,6 +4391,14 @@ fn ac_completed_tool_update(cwd: Str, tool_call_id: Str, tool_name: Str, input: 
         all_content.push(json_t_clone(&images[i]));
         i = i + 1;
     }
+    return all_content;
+}
+fn ac_completed_tool_update(cwd: Str, tool_call_id: Str, tool_name: Str, input: &Option<AcMsgJson>, metadata: &Option<Vec<AcMsgField>>, content: &Vec<AcMsgJson>) -> JsonT {
+    let normalized: Vec<JsonT> = ac_tool_content_json(content);
+    let images: Vec<JsonT> = Vec::new();
+    let primary: Vec<JsonT> =
+        ac_completed_primary(tool_name, content, &normalized, &images);
+    let all_content: Vec<JsonT> = ac_completed_all_content(&primary, &images);
     let raw_output: Vec<JsonTField> = Vec::new();
     match ac_metadata_json(metadata) {
         Some(m) => { ac_pf_json(&raw_output, "metadata", m); },
@@ -4286,6 +4446,112 @@ struct AcDiffSource {
     tool_name: Str, input: Option<AcMsgJson>,
     metadata: Option<Vec<AcMsgField>>,
 }
+fn ac_completed_hunks(source: &AcDiffSource) -> Vec<AcTpHunk> {
+    let hunks: Vec<AcTpHunk> = Vec::new();
+    if ac_eq(ac_canonical_name(source.tool_name), ac_s("patch")) {
+        match ac_input_string(&source.input, "patchText") {
+            Some(patch_text) => {
+                match ac_tp_parse(patch_text) {
+                    AcTpParseResult::Ok(h) => { hunks = h; },
+                    AcTpParseResult::Err(_) => {}
+                };
+            },
+            None => {}
+        };
+    };
+    return hunks;
+}
+fn ac_completed_diff_one(host: &AcHost, cwd: Str, hunks: &Vec<AcTpHunk>, diff: &AcFileDiff, diffs: &Vec<AcPreview>) {
+    let path: Str = ac_absolute_path(cwd, diff.file);
+    let new_text_opt: Option<Str> = None;
+    if ac_eq(diff.status, ac_s("deleted")) {
+        new_text_opt = Some(ac_s(""));
+    } else {
+        new_text_opt = ac_read_file_opt(host, path);
+    };
+    match new_text_opt {
+        None => {},
+        Some(new_text) => {
+            if ac_eq(diff.status, ac_s("added")) {
+                diffs.push(AcPreview {
+                    path: path, old_text: None, new_text: new_text,
+                });
+            } else {
+                ac_completed_diff_apply(cwd, hunks, path, new_text, diff, diffs);
+            };
+        }
+    };
+}
+fn ac_completed_diff_apply(cwd: Str, hunks: &Vec<AcTpHunk>, path: Str, new_text: Str, diff: &AcFileDiff, diffs: &Vec<AcPreview>) {
+    match ac_parse_patch(diff.patch) {
+        None => {},
+        Some(recorded) => {
+            let reversed: Vec<AcPatchHunk> = ac_reverse_patch(&recorded);
+            match ac_apply_patch(new_text, &reversed) {
+                Some(old_text) => {
+                    diffs.push(AcPreview {
+                        path: path, old_text: Some(old_text),
+                        new_text: new_text,
+                    });
+                },
+                None => {
+                    ac_completed_diff_rebuild(cwd, hunks, path, new_text, &recorded, diffs);
+                }
+            };
+        }
+    };
+}
+fn ac_completed_merge_field(out: &Vec<JsonTField>, field: &JsonTField, existing: &Vec<JsonT>, diff_jsons: &Vec<JsonT>) -> bool {
+    if ac_eq(field.key, ac_s("content")) {
+        let merged: Vec<JsonT> = Vec::new();
+        let j: i64 = 0;
+        while j < len(existing) {
+            merged.push(json_t_clone(&existing[j]));
+            j = j + 1;
+        }
+        j = 0;
+        while j < len(diff_jsons) {
+            merged.push(json_t_clone(&diff_jsons[j]));
+            j = j + 1;
+        }
+        out.push(JsonTField { key: field.key, value: ac_jarr(merged) });
+        return true;
+    };
+    out.push(JsonTField {
+        key: field.key, value: json_t_clone(&field.value),
+    });
+    return false;
+}
+fn ac_completed_merge(update: &JsonT, diffs: &Vec<AcPreview>) -> JsonT {
+    let existing: Vec<JsonT> =
+        match ac_opt_jarray(ac_json_field("content", update)) {
+            Some(items) => { items },
+            None => { Vec::new() }
+        };
+    let fields: Vec<JsonTField> = match update {
+        JsonT::JObject(fields) => { fields },
+        _ => { return update; }
+    };
+    let diff_jsons: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(diffs) {
+        diff_jsons.push(ac_diff_json(diffs[i]));
+        i = i + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    let has_content: bool = false;
+    i = 0;
+    while i < len(fields) {
+        if ac_completed_merge_field(&out, &fields[i], &existing, &diff_jsons) {
+            has_content = true;
+        };
+        i = i + 1;
+    }
+    if !has_content {
+        ac_pf_arr(&out, "content", diff_jsons);
+    };
+    return ac_obj(out);
+}
 fn ac_with_completed_diffs(host: &AcHost, cwd: Str, source: &AcDiffSource, update: &JsonT) -> JsonT {
     let is_update: bool =
         match ac_opt_jstring(ac_json_field("sessionUpdate", &update)) {
@@ -4301,109 +4567,15 @@ fn ac_with_completed_diffs(host: &AcHost, cwd: Str, source: &AcDiffSource, updat
         None => { None }
     };
     let files: Vec<AcFileDiff> = ac_decode_file_diffs(&files_value);
-    let hunks: Vec<AcTpHunk> = Vec::new();
-    if ac_eq(ac_canonical_name(source.tool_name), ac_s("patch")) {
-        match ac_input_string(&source.input, "patchText") {
-            Some(patch_text) => {
-                match ac_tp_parse(patch_text) {
-                    AcTpParseResult::Ok(h) => { hunks = h; },
-                    AcTpParseResult::Err(_) => {}
-                };
-            },
-            None => {}
-        };
-    };
+    let hunks: Vec<AcTpHunk> = ac_completed_hunks(source);
     let diffs: Vec<AcPreview> = Vec::new();
     let i: i64 = 0;
     while i < len(files) {
-        let diff: AcFileDiff = files[i];
-        let path: Str = ac_absolute_path(cwd, diff.file);
-        let new_text_opt: Option<Str> = None;
-        if ac_eq(diff.status, ac_s("deleted")) {
-            new_text_opt = Some(ac_s(""));
-        } else {
-            new_text_opt = ac_read_file_opt(host, path);
-        };
-        match new_text_opt {
-            None => {},
-            Some(new_text) => {
-                if ac_eq(diff.status, ac_s("added")) {
-                    diffs.push(AcPreview {
-                        path: path, old_text: None, new_text: new_text,
-                    });
-                } else {
-                    match ac_parse_patch(diff.patch) {
-                        None => {},
-                        Some(recorded) => {
-                            let reversed: Vec<AcPatchHunk> =
-                                ac_reverse_patch(&recorded);
-                            match ac_apply_patch(new_text, &reversed) {
-                                Some(old_text) => {
-                                    diffs.push(AcPreview {
-                                        path: path,
-                                        old_text: Some(old_text),
-                                        new_text: new_text,
-                                    });
-                                },
-                                None => {
-                                    ac_completed_diff_rebuild(cwd, &hunks, path, new_text, &recorded, &diffs);
-                                }
-                            };
-                        }
-                    };
-                };
-            }
-        };
+        ac_completed_diff_one(host, cwd, &hunks, &files[i], &diffs);
         i = i + 1;
     }
     if len(diffs) == 0 { return update; };
-    let existing: Vec<JsonT> =
-        match ac_opt_jarray(ac_json_field("content", &update)) {
-            Some(items) => { items },
-            None => { Vec::new() }
-        };
-    let fields: Vec<JsonTField> = match update {
-        JsonT::JObject(fields) => { fields },
-        _ => { return update; }
-    };
-    let diff_jsons: Vec<JsonT> = Vec::new();
-    i = 0;
-    while i < len(diffs) {
-        diff_jsons.push(ac_diff_json(diffs[i]));
-        i = i + 1;
-    }
-    let out: Vec<JsonTField> = Vec::new();
-    let has_content: bool = false;
-    i = 0;
-    while i < len(fields) {
-        if ac_eq(fields[i].key, ac_s("content")) {
-            has_content = true;
-            let merged: Vec<JsonT> = Vec::new();
-            let j: i64 = 0;
-            while j < len(existing) {
-                merged.push(json_t_clone(&existing[j]));
-                j = j + 1;
-            }
-            j = 0;
-            while j < len(diff_jsons) {
-                merged.push(json_t_clone(&diff_jsons[j]));
-                j = j + 1;
-            }
-            out.push(JsonTField {
-                key: fields[i].key, value: ac_jarr(merged),
-            });
-        } else {
-            out.push(JsonTField {
-                key: fields[i].key,
-                value: json_t_clone(&fields[i].value),
-            });
-        };
-        i = i + 1;
-    }
-    if !has_content {
-        ac_pf_arr(&out, "content", diff_jsons);
-    };
-    return ac_obj(out);
+    return ac_completed_merge(update, &diffs);
 }
 fn ac_completed_diff_rebuild(cwd: Str, hunks: &Vec<AcTpHunk>, path: Str, new_text: Str, recorded: &Vec<AcPatchHunk>, diffs: &Vec<AcPreview>) {
     let found: i64 = -1;
@@ -4559,9 +4731,9 @@ fn ac_child_update_params(root_session_id: Str, child: &AcChildSession, event: &
     ac_pf_str(&fields, "childSessionId", child.child_id);
     ac_pf_str(&fields, "parentSessionId", child.parent_id);
     ac_pf_int(&fields, "depth", child.depth);
-    fields = ac_opt_field("title", match child.child_title {
+    ac_opt_field_into(&fields, "title", match child.child_title {
             Some(t) => { Some(ac_jstr(t)) }, None => { None }
-        }, &fields);
+        });
     if event.kind == 0 {
         ac_pf_lit(&fields, "type", "update");
         ac_pf_json(&fields, "update", event.update);
@@ -4589,18 +4761,8 @@ fn ac_child_update_notification(root_session_id: Str, child: &AcChildSession, ev
     ac_pf_json(&fields, "params", ac_child_update_params(root_session_id, child, event));
     return ac_obj(fields);
 }
-fn ac_replay_file_chunk(host: &AcHost, message_id: Str, file: &AcMsgJson) -> Option<JsonT> {
-    let fields: Vec<AcMsgField> = match file {
-        AcMsgJson::MObject(fields) => { fields },
-        _ => { Vec::new() }
-    };
-    let get = ac_msg_string(&fields, "mime");
-    let mime: Str = match get {
-        Some(m) => { m }, None => { ac_s("application/octet-stream") }
-    };
-    let filename: Option<Str> = ac_msg_string(&fields, "name");
-    let source_uri: Option<Str> = None;
-    match ac_opt_mobject(ac_msg_assoc(&fields, "source")) {
+fn ac_replay_source_uri(fields: &Vec<AcMsgField>) -> Option<Str> {
+    match ac_opt_mobject(ac_msg_assoc(fields, "source")) {
         Some(source) => {
             let type_ok: bool =
                 match ac_opt_mstring(ac_msg_assoc(&source, "type")) {
@@ -4608,12 +4770,77 @@ fn ac_replay_file_chunk(host: &AcHost, message_id: Str, file: &AcMsgJson) -> Opt
                     None => { false }
                 };
             if type_ok {
-                source_uri = ac_msg_string(&source, "uri");
+                return ac_msg_string(&source, "uri");
             };
+            return None;
         },
-        None => {}
+        None => { return None; }
     };
-    let url: Str = match source_uri {
+}
+fn ac_replay_file_link(message_id: Str, url: Str, mime: Str, filename: &Option<Str>) -> Option<JsonT> {
+    let content: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&content, "type", "resource_link");
+    ac_pf_str(&content, "uri", url);
+    ac_pf_str(&content, "name", match filename {
+        Some(f) => { f }, None => { ac_s("file") }
+    });
+    ac_pf_str(&content, "mimeType", mime);
+    return Some(ac_replay_chunk(message_id, ac_obj(content)));
+}
+fn ac_replay_file_image(host: &AcHost, message_id: Str, data_mime: Str, data: Str, filename: &Option<Str>) -> Option<JsonT> {
+    let content: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&content, "type", "image");
+    ac_pf_str(&content, "mimeType", data_mime);
+    ac_pf_str(&content, "data", data);
+    ac_pf_str(&content, "uri", ac_file_uri(host,
+        match filename {
+            Some(f) => { f }, None => { ac_s("image") }
+        }));
+    return Some(ac_replay_chunk(message_id, ac_obj(content)));
+}
+fn ac_replay_file_resource(host: &AcHost, message_id: Str, data_mime: Str, data: Str, filename: &Option<Str>) -> Option<JsonT> {
+    let resource: Vec<JsonTField> = Vec::new();
+    ac_pf_str(&resource, "uri", ac_file_uri(host,
+        match filename {
+            Some(f) => { f }, None => { ac_s("file") }
+        }));
+    ac_pf_str(&resource, "mimeType", data_mime);
+    if ac_starts(data_mime, ac_s("text/"))
+        || ac_eq(data_mime, ac_s("application/json")) {
+        ac_pf_str(&resource, "text", match ac_base64_decode(data) {
+                Some(t) => { t }, None => { ac_s("") }
+            });
+    } else {
+        ac_pf_str(&resource, "blob", data);
+    };
+    let content: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&content, "type", "resource");
+    ac_pf_obj(&content, "resource", resource);
+    return Some(ac_replay_chunk(message_id, ac_obj(content)));
+}
+fn ac_replay_file_data(host: &AcHost, message_id: Str, url: Str, mime: Str, filename: &Option<Str>) -> Option<JsonT> {
+    let comma: i64 = ac_index(url, 44);
+    if comma < 0 { return None; };
+    let header: Str = ac_sub(url, 5, comma - 5);
+    let data: Str = ac_sub(url, comma + 1, ac_len(url) - comma - 1);
+    let header_parts: Vec<Str> = ac_split(59, header);
+    let data_mime: Str = mime;
+    if len(header_parts) > 0 { data_mime = header_parts[0]; };
+    if ac_starts(data_mime, ac_s("image/")) {
+        return ac_replay_file_image(host, message_id, data_mime, data, filename);
+    };
+    return ac_replay_file_resource(host, message_id, data_mime, data, filename);
+}
+fn ac_replay_file_chunk(host: &AcHost, message_id: Str, file: &AcMsgJson) -> Option<JsonT> {
+    let fields: Vec<AcMsgField> = match file {
+        AcMsgJson::MObject(fields) => { fields },
+        _ => { Vec::new() }
+    };
+    let mime: Str = match ac_msg_string(&fields, "mime") {
+        Some(m) => { m }, None => { ac_s("application/octet-stream") }
+    };
+    let filename: Option<Str> = ac_msg_string(&fields, "name");
+    let url: Str = match ac_replay_source_uri(&fields) {
         Some(uri) => { uri },
         None => {
             ac_cat3(ac_s("data:"), mime,
@@ -4624,52 +4851,10 @@ fn ac_replay_file_chunk(host: &AcHost, message_id: Str, file: &AcMsgJson) -> Opt
         }
     };
     if ac_starts(url, ac_s("file://")) {
-        let content: Vec<JsonTField> = Vec::new();
-        ac_pf_lit(&content, "type", "resource_link");
-        ac_pf_str(&content, "uri", url);
-        ac_pf_str(&content, "name", match filename {
-            Some(f) => { f }, None => { ac_s("file") }
-        });
-        ac_pf_str(&content, "mimeType", mime);
-        return Some(ac_replay_chunk(message_id, ac_obj(content)));
+        return ac_replay_file_link(message_id, url, mime, &filename);
     };
     if ac_starts(url, ac_s("data:")) {
-        let comma: i64 = ac_index(url, 44);
-        if comma < 0 { return None; };
-        let header: Str = ac_sub(url, 5, comma - 5);
-        let data: Str = ac_sub(url, comma + 1, ac_len(url) - comma - 1);
-        let header_parts: Vec<Str> = ac_split(59, header);
-        let data_mime: Str = mime;
-        if len(header_parts) > 0 { data_mime = header_parts[0]; };
-        if ac_starts(data_mime, ac_s("image/")) {
-            let content: Vec<JsonTField> = Vec::new();
-            ac_pf_lit(&content, "type", "image");
-            ac_pf_str(&content, "mimeType", data_mime);
-            ac_pf_str(&content, "data", data);
-            ac_pf_str(&content, "uri", ac_file_uri(host,
-                match filename {
-                    Some(f) => { f }, None => { ac_s("image") }
-                }));
-            return Some(ac_replay_chunk(message_id, ac_obj(content)));
-        };
-        let resource: Vec<JsonTField> = Vec::new();
-        ac_pf_str(&resource, "uri", ac_file_uri(host,
-            match filename {
-                Some(f) => { f }, None => { ac_s("file") }
-            }));
-        ac_pf_str(&resource, "mimeType", data_mime);
-        if ac_starts(data_mime, ac_s("text/"))
-            || ac_eq(data_mime, ac_s("application/json")) {
-            ac_pf_str(&resource, "text", match ac_base64_decode(data) {
-                    Some(t) => { t }, None => { ac_s("") }
-                });
-        } else {
-            ac_pf_str(&resource, "blob", data);
-        };
-        let content: Vec<JsonTField> = Vec::new();
-        ac_pf_lit(&content, "type", "resource");
-        ac_pf_obj(&content, "resource", resource);
-        return Some(ac_replay_chunk(message_id, ac_obj(content)));
+        return ac_replay_file_data(host, message_id, url, mime, &filename);
     };
     return None;
 }
@@ -4690,6 +4875,55 @@ fn ac_replay_chunk(message_id: Str, content: JsonT) -> JsonT {
     ac_pf_json(&fields, "content", content);
     return ac_obj(fields);
 }
+fn ac_replay_compaction_completed(message_id: Str, summary: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
+    ac_pf_str(&fields, "compactionId", message_id);
+    ac_pf_lit(&fields, "status", "completed");
+    if ac_len(summary) == 0 {
+        ac_pf_json(&fields, "summary", JsonT::JNull);
+    } else {
+        let items: Vec<JsonT> = Vec::new();
+        items.push(ac_text_content(summary));
+        ac_pf_arr(&fields, "summary", items);
+    };
+    return ac_obj(fields);
+}
+fn ac_replay_compaction_cancelled(message_id: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
+    ac_pf_str(&fields, "compactionId", message_id);
+    ac_pf_lit(&fields, "status", "cancelled");
+    ac_pf_json(&fields, "summary", JsonT::JNull);
+    return ac_obj(fields);
+}
+fn ac_replay_compaction_failed(message_id: Str, error: &AcMsgError) -> JsonT {
+    if ac_eq(error.type_, ac_s("aborted"))
+        || ac_eq(error.type_, ac_s("compaction.interrupted")) {
+        return ac_replay_compaction_cancelled(message_id);
+    };
+    let display: Str = error.message;
+    if ac_len(error.message) == 0
+        || (ac_eq(error.type_, ac_s("compaction.failed"))
+            && ac_contains(error.message, 10)) {
+        display = ac_s("Compaction failed");
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
+    ac_pf_str(&fields, "compactionId", message_id);
+    ac_pf_lit(&fields, "status", "failed");
+    ac_pf_json(&fields, "summary", JsonT::JNull);
+    ac_pf_str(&fields, "error", display);
+    return ac_obj(fields);
+}
+fn ac_replay_compaction_failed_out(out: &Vec<JsonT>, standard: bool, message_id: Str, reason: Str, error: &AcMsgError) {
+    if !standard {
+        out.push(ac_compaction_marker(message_id, reason,
+            ac_s("failed"), Some(error)));
+        return;
+    };
+    out.push(ac_replay_compaction_failed(message_id, error));
+}
 fn ac_replay_compaction(standard: bool, message_id: Str, reason: Str, status: &AcCompactionStatus) -> Vec<JsonT> {
     let out: Vec<JsonT> = Vec::new();
     match status {
@@ -4700,49 +4934,12 @@ fn ac_replay_compaction(standard: bool, message_id: Str, reason: Str, status: &A
                     ac_s("completed"), None));
                 return out;
             };
-            let fields: Vec<JsonTField> = Vec::new();
-            ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
-            ac_pf_str(&fields, "compactionId", message_id);
-            ac_pf_lit(&fields, "status", "completed");
-            if ac_len(summary) == 0 {
-                ac_pf_json(&fields, "summary", JsonT::JNull);
-            } else {
-                let items: Vec<JsonT> = Vec::new();
-                items.push(ac_text_content(summary));
-                ac_pf_arr(&fields, "summary", items);
-            };
-            out.push(ac_obj(fields));
+            out.push(ac_replay_compaction_completed(message_id, summary));
             return out;
         },
         AcCompactionStatus::Failed(error) => {
-            if !standard {
-                out.push(ac_compaction_marker(message_id, reason,
-                    ac_s("failed"), Some(error)));
-                return out;
-            };
-            if ac_eq(error.type_, ac_s("aborted"))
-                || ac_eq(error.type_, ac_s("compaction.interrupted")) {
-                let fields: Vec<JsonTField> = Vec::new();
-                ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
-                ac_pf_str(&fields, "compactionId", message_id);
-                ac_pf_lit(&fields, "status", "cancelled");
-                ac_pf_json(&fields, "summary", JsonT::JNull);
-                out.push(ac_obj(fields));
-                return out;
-            };
-            let display: Str = error.message;
-            if ac_len(error.message) == 0
-                || (ac_eq(error.type_, ac_s("compaction.failed"))
-                    && ac_contains(error.message, 10)) {
-                display = ac_s("Compaction failed");
-            };
-            let fields: Vec<JsonTField> = Vec::new();
-            ac_pf_lit(&fields, "sessionUpdate", "compaction_update");
-            ac_pf_str(&fields, "compactionId", message_id);
-            ac_pf_lit(&fields, "status", "failed");
-            ac_pf_json(&fields, "summary", JsonT::JNull);
-            ac_pf_str(&fields, "error", display);
-            out.push(ac_obj(fields));
+            ac_replay_compaction_failed_out(&out, standard, message_id,
+                                            reason, &error);
             return out;
         }
     };
@@ -4766,23 +4963,42 @@ fn ac_compaction_marker(message_id: Str, reason: Str, status_name: Str,
     ac_pf_obj(&meta, "opencode/compaction", inner);
     return ac_session_info_update(None, Some(ac_obj(meta)));
 }
+fn ac_replay_user(host: &AcHost, message: &AcMessage, out: &Vec<JsonT>) {
+    out.push(ac_user_message_chunk(message.base_id, message.text));
+    match message.files {
+        Some(files) => {
+            let i: i64 = 0;
+            while i < len(files) {
+                match ac_replay_file_chunk(host, message.base_id, &files[i]) {
+                    Some(chunk) => { out.push(chunk); },
+                    None => {}
+                };
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+}
+fn ac_replay_assistant_at(host: &AcHost, cwd: Str, message: &AcMessage, idx: i64, ordinal: i64, out: &Vec<JsonT>) -> i64 {
+    if message.content[idx].kind == 0 {
+        out.push(ac_agent_message_chunk(message.base_id,
+                                        message.content[idx].text));
+        return ordinal;
+    };
+    if message.content[idx].kind == 1 {
+        out.push(ac_agent_thought_chunk(message.base_id, ordinal + 1,
+                                        message.content[idx].text));
+        return ordinal + 1;
+    };
+    if message.content[idx].kind == 3 {
+        ac_replay_tool_at(host, cwd, message, idx, out);
+    };
+    return ordinal;
+}
 fn ac_replay_updates(host: &AcHost, compaction: bool, cwd: Str, message: &AcMessage) -> Vec<JsonT> {
     let out: Vec<JsonT> = Vec::new();
     if message.kind == 0 {
-        out.push(ac_user_message_chunk(message.base_id, message.text));
-        match message.files {
-            Some(files) => {
-                let i: i64 = 0;
-                while i < len(files) {
-                    match ac_replay_file_chunk(host, message.base_id, &files[i]) {
-                        Some(chunk) => { out.push(chunk); },
-                        None => {}
-                    };
-                    i = i + 1;
-                }
-            },
-            None => {}
-        };
+        ac_replay_user(host, message, &out);
         return out;
     };
     if message.kind == 7 {
@@ -4792,16 +5008,7 @@ fn ac_replay_updates(host: &AcHost, compaction: bool, cwd: Str, message: &AcMess
         let ordinal: i64 = -1;
         let i: i64 = 0;
         while i < len(message.content) {
-            if message.content[i].kind == 0 {
-                out.push(ac_agent_message_chunk(message.base_id,
-                                                message.content[i].text));
-            } else if message.content[i].kind == 1 {
-                ordinal = ordinal + 1;
-                out.push(ac_agent_thought_chunk(message.base_id, ordinal,
-                                                message.content[i].text));
-            } else if message.content[i].kind == 3 {
-                ac_replay_tool_at(host, cwd, message, i, &out);
-            };
+            ordinal = ac_replay_assistant_at(host, cwd, message, i, ordinal, &out);
             i = i + 1;
         }
         return out;
@@ -4898,7 +5105,7 @@ fn ac_clone_catalog(c: &AcCatalog) -> AcCatalog {
         commands: c.commands, skills: c.skills,
     };
 }
-enum AcCatalogResult { Ok(AcCatalog), Err(AcRpcError) }
+enum AcCatalogResult { Ok(i64), Err(AcRpcError) }
 struct AcSession {
     id: Str, parent_id: Option<Str>, project_id: Str,
     agent: Option<Str>, model: Option<AcModelRef>,
@@ -5155,17 +5362,14 @@ fn ac_next_id(server: &AcServer, prefix: string) -> Str {
     return ac_cat3(ac_s(prefix), ac_s("gen"),
                    ac_i64_str(server.host.id_counter));
 }
-fn ac_catalog_ready(catalog: AcCatalog) -> AcCatalogResult {
-    if len(catalog.models) == 0 {
+fn ac_catalog_ready(server: &AcServer, idx: i64) -> AcCatalogResult {
+    if len(server.catalog_store[idx].models) == 0 {
         return AcCatalogResult::Err(ac_catalog_not_ready(0));
     };
-    if len(catalog.modes) == 0 {
+    if len(server.catalog_store[idx].modes) == 0 {
         return AcCatalogResult::Err(ac_catalog_not_ready(1));
     };
-    return AcCatalogResult::Ok(catalog);
-}
-fn ac_server_catalog(server: &AcServer) -> AcCatalog {
-    return ac_clone_catalog(&server.catalog_store[server.catalog_idx]);
+    return AcCatalogResult::Ok(idx);
 }
 fn ac_store_catalog(server: &AcServer, catalog: &AcCatalog) -> i64 {
     server.catalog_store.push(ac_clone_catalog(catalog));
@@ -5178,109 +5382,115 @@ fn ac_catalog_for_call(server: &AcServer, cwd: Str) -> AcCatalogResult {
         server.catalog_script_idx = server.catalog_script_idx + 1;
         match server.catalog_script[idx] {
             AcCatalogScriptItem::Ok(store_idx) => {
-                return AcCatalogResult::Ok(ac_clone_catalog(
-                    &server.catalog_store[store_idx]));
+                return AcCatalogResult::Ok(store_idx);
             },
             AcCatalogScriptItem::Err(e) => {
                 return AcCatalogResult::Err(ac_rpc_error_of_json(&e));
             }
         };
     };
-    return AcCatalogResult::Ok(ac_server_catalog(server));
+    return AcCatalogResult::Ok(server.catalog_idx);
+}
+fn ac_load_catalog_step(server: &AcServer, cwd: Str, deadline: f64, out: &AcCatalogResult) -> bool {
+    let result: AcCatalogResult = match ac_catalog_for_call(server, cwd) {
+        AcCatalogResult::Ok(cidx) => {
+            ac_catalog_ready(server, cidx)
+        },
+        AcCatalogResult::Err(e) => { ac_catalog_err(&e) }
+    };
+    match result {
+        AcCatalogResult::Err(err2) => {
+            if ac_is_catalog_not_ready(&err2)
+                && (server.host.clock_ms as f64) / 1000.0 < deadline {
+                server.host.clock_ms = server.host.clock_ms
+                    + (f64_from_bits(server.poll_spacing_bits)
+                       * 1000.0) as i64;
+                if (f64_from_bits(server.poll_spacing_bits)
+                    * 1000.0) as i64 == 0 {
+                    server.host.clock_ms = server.host.clock_ms + 1;
+                };
+                return false;
+            };
+            out = ac_catalog_err(&err2);
+            return true;
+        },
+        AcCatalogResult::Ok(cidx) => {
+            out = AcCatalogResult::Ok(cidx);
+            return true;
+        }
+    };
 }
 fn ac_load_catalog(server: &AcServer, cwd: Str) -> AcCatalogResult {
     if !server.catalog_for {
-        return AcCatalogResult::Ok(ac_server_catalog(server));
+        return AcCatalogResult::Ok(server.catalog_idx);
     };
     let deadline: f64 = (server.host.clock_ms as f64) / 1000.0
         + f64_from_bits(server.poll_budget_bits);
+    let out: AcCatalogResult = AcCatalogResult::Ok(0);
     let attempts: i64 = 0;
     while attempts < 10000 {
         attempts = attempts + 1;
-        let result: AcCatalogResult = match ac_catalog_for_call(server, cwd) {
-            AcCatalogResult::Ok(catalog) => { ac_catalog_ready(catalog) },
-            AcCatalogResult::Err(e) => { AcCatalogResult::Err(e) }
-        };
-        match result {
-            AcCatalogResult::Err(err2) => {
-                if ac_is_catalog_not_ready(&err2)
-                    && (server.host.clock_ms as f64) / 1000.0 < deadline {
-                    server.host.clock_ms = server.host.clock_ms
-                        + (f64_from_bits(server.poll_spacing_bits)
-                           * 1000.0) as i64;
-                    if (f64_from_bits(server.poll_spacing_bits)
-                        * 1000.0) as i64 == 0 {
-                        server.host.clock_ms = server.host.clock_ms + 1;
-                    };
-                } else {
-                    return AcCatalogResult::Err(ac_clone_rpc_error(&err2));
-                };
-            },
-            AcCatalogResult::Ok(catalog) => {
-                return AcCatalogResult::Ok(catalog);
-            }
+        if ac_load_catalog_step(server, cwd, deadline, &out) {
+            return out;
         };
     }
-    return AcCatalogResult::Err(ac_from_unknown());
+    let err: AcRpcError = ac_from_unknown();
+    return ac_catalog_err(&err);
 }
 fn ac_get_catalog(server: &AcServer, cwd: Str) -> AcCatalogResult {
     if !server.catalog_for {
-        return AcCatalogResult::Ok(ac_server_catalog(server));
+        return AcCatalogResult::Ok(server.catalog_idx);
     };
     let key: Str = ac_resolve_directory(cwd);
     let i: i64 = 0;
     while i < len(server.catalog_entries) {
         if ac_eq(server.catalog_entries[i].key, key) {
-            return AcCatalogResult::Ok(ac_clone_catalog(
-                &server.catalog_store[server.catalog_entries[i].catalog_idx]));
+            return AcCatalogResult::Ok(
+                server.catalog_entries[i].catalog_idx);
         };
         i = i + 1;
     }
     match ac_load_catalog(server, cwd) {
-        AcCatalogResult::Ok(catalog) => {
-            let store_idx: i64 = ac_store_catalog(server, &catalog);
+        AcCatalogResult::Ok(cidx) => {
             server.catalog_entries.push(AcCatalogEntry {
-                key: key, catalog_idx: store_idx,
+                key: key, catalog_idx: cidx,
             });
-            return AcCatalogResult::Ok(catalog);
+            return AcCatalogResult::Ok(cidx);
         },
         AcCatalogResult::Err(e) => { return AcCatalogResult::Err(e); }
     };
 }
 fn ac_reload_catalog(server: &AcServer, cwd: Str) -> AcCatalogResult {
     if !server.catalog_for {
-        return AcCatalogResult::Ok(ac_server_catalog(server));
+        return AcCatalogResult::Ok(server.catalog_idx);
     };
     let key: Str = ac_resolve_directory(cwd);
     match ac_load_catalog(server, cwd) {
-        AcCatalogResult::Ok(catalog) => {
+        AcCatalogResult::Ok(cidx) => {
             let i: i64 = 0;
             let replaced: bool = false;
             while i < len(server.catalog_entries) {
                 if ac_eq(server.catalog_entries[i].key, key) {
-                    let store_idx: i64 = ac_store_catalog(server, &catalog);
                     server.catalog_entries[i] = AcCatalogEntry {
-                        key: key, catalog_idx: store_idx,
+                        key: key, catalog_idx: cidx,
                     };
                     replaced = true;
                 };
                 i = i + 1;
             }
             if !replaced {
-                let store_idx: i64 = ac_store_catalog(server, &catalog);
                 server.catalog_entries.push(AcCatalogEntry {
-                    key: key, catalog_idx: store_idx,
+                    key: key, catalog_idx: cidx,
                 });
             };
-            return AcCatalogResult::Ok(catalog);
+            return AcCatalogResult::Ok(cidx);
         },
         AcCatalogResult::Err(e) => {
             let i: i64 = 0;
             while i < len(server.catalog_entries) {
                 if ac_eq(server.catalog_entries[i].key, key) {
-                    return AcCatalogResult::Ok(ac_clone_catalog(
-                        &server.catalog_store[
-                            server.catalog_entries[i].catalog_idx]));
+                    return AcCatalogResult::Ok(
+                        server.catalog_entries[i].catalog_idx);
                 };
                 i = i + 1;
             }
@@ -5380,8 +5590,10 @@ fn ac_request_permission(server: &AcServer, child: &Option<AcChildSession>, cwd:
         return AcReplyResult::Err(ac_internal_error0(
             ac_s("no ACP client channel")));
     };
+    let perm_params: JsonT =
+        ac_permission_params(&server.host, child, cwd, request);
     match ac_request_client(server, ac_s("session/request_permission"),
-        ac_permission_params(&server.host, child, cwd, request)) {
+        &perm_params) {
         AcResult::Ok(response) => {
             return AcReplyResult::Ok(
                 ac_permission_reply_of_response(&response));
@@ -5748,6 +5960,74 @@ fn ac_session_record_into(rec: &AcSession, server: &AcServer, id: Str, directory
     rec.time_updated = server.host.clock_ms;
 }
 enum AcStoreCreateResult { Ok(i64), Err(Str) }
+fn ac_final_project(server: &AcServer, parent_idx: i64, project_id: Option<Str>) -> Str {
+    match project_id {
+        Some(p) => { return p; },
+        None => {
+            if parent_idx >= 0 {
+                return server.sessions[parent_idx].project_id;
+            };
+            return ac_s("global");
+        }
+    };
+}
+fn ac_final_directory(server: &AcServer, parent_idx: i64, directory: Option<Str>) -> Str {
+    match directory {
+        Some(d) => { return d; },
+        None => {
+            if parent_idx >= 0 {
+                return server.sessions[parent_idx].directory;
+            };
+            return server.host.cwd;
+        }
+    };
+}
+fn ac_final_subpath(server: &AcServer, parent_idx: i64, subpath: Option<Str>) -> Option<Str> {
+    match subpath {
+        Some(s) => { return Some(s); },
+        None => {
+            if parent_idx >= 0 {
+                return server.sessions[parent_idx].subpath;
+            };
+            return None;
+        }
+    };
+}
+fn ac_final_metadata(server: &AcServer, parent_idx: i64, metadata: Option<JsonT>) -> Option<JsonT> {
+    match metadata {
+        Some(m) => { return Some(m); },
+        None => {
+            if parent_idx >= 0 {
+                return server.sessions[parent_idx].metadata;
+            };
+            return None;
+        }
+    };
+}
+fn ac_final_permissions(server: &AcServer, parent_idx: i64, permissions: Option<JsonT>) -> Option<JsonT> {
+    match permissions {
+        Some(p) => { return Some(p); },
+        None => {
+            if parent_idx >= 0 {
+                return server.sessions[parent_idx].permissions;
+            };
+            return None;
+        }
+    };
+}
+fn ac_store_insert(server: &AcServer, session_id: Str, parent_idx: i64, parent_id: Option<Str>, project_id: Option<Str>, agent: Option<Str>, model: Option<AcModelRef>, title: Option<Str>, directory: Option<Str>, subpath: Option<Str>, metadata: Option<JsonT>, permissions: Option<JsonT>) -> AcStoreCreateResult {
+    let final_project: Str = ac_final_project(server, parent_idx, project_id);
+    let final_directory: Str = ac_final_directory(server, parent_idx, directory);
+    let final_subpath: Option<Str> = ac_final_subpath(server, parent_idx, subpath);
+    let final_metadata: Option<JsonT> = ac_final_metadata(server, parent_idx, metadata);
+    let final_permissions: Option<JsonT> = ac_final_permissions(server, parent_idx, permissions);
+    let no_msgs: Vec<AcMessage> = Vec::new();
+    let rec: AcSession = ac_new_session_record(server, session_id,
+        final_directory, parent_id, agent, model, title, final_project,
+        final_subpath, final_metadata, final_permissions);
+    ac_push_session(server, &rec, &no_msgs);
+    return AcStoreCreateResult::Ok(len(server.sessions) - 1);
+}
 fn ac_store_create(server: &AcServer, id: Option<Str>, parent_id: Option<Str>, project_id: Option<Str>, agent: Option<Str>, model: Option<AcModelRef>, title: Option<Str>, directory: Option<Str>, subpath: Option<Str>, metadata: Option<JsonT>, permissions: Option<JsonT>) -> AcStoreCreateResult {
     let session_id: Str = match id {
         Some(id) => { id }, None => { ac_next_id(server, "ses_") }
@@ -5764,47 +6044,9 @@ fn ac_store_create(server: &AcServer, id: Option<Str>, parent_id: Option<Str>, p
         },
         None => {}
     };
-    let final_project: Str = match project_id {
-        Some(p) => { p },
-        None => {
-            if parent_idx >= 0 { server.sessions[parent_idx].project_id }
-            else { ac_s("global") }
-        }
-    };
-    let final_directory: Str = match directory {
-        Some(d) => { d },
-        None => {
-            if parent_idx >= 0 { server.sessions[parent_idx].directory }
-            else { server.host.cwd }
-        }
-    };
-    let final_subpath: Option<Str> = match subpath {
-        Some(s) => { Some(s) },
-        None => {
-            if parent_idx >= 0 { server.sessions[parent_idx].subpath }
-            else { None }
-        }
-    };
-    let final_metadata: Option<JsonT> = match metadata {
-        Some(m) => { Some(m) },
-        None => {
-            if parent_idx >= 0 { server.sessions[parent_idx].metadata }
-            else { None }
-        }
-    };
-    let final_permissions: Option<JsonT> = match permissions {
-        Some(p) => { Some(p) },
-        None => {
-            if parent_idx >= 0 { server.sessions[parent_idx].permissions }
-            else { None }
-        }
-    };
-    let no_msgs: Vec<AcMessage> = Vec::new();
-    let rec: AcSession = ac_new_session_record(server, session_id,
-        final_directory, parent_id, agent, model, title, final_project,
-        final_subpath, final_metadata, final_permissions);
-    ac_push_session(server, &rec, &no_msgs);
-    return AcStoreCreateResult::Ok(len(server.sessions) - 1);
+    return ac_store_insert(server, session_id, parent_idx, parent_id,
+        project_id, agent, model, title, directory, subpath, metadata,
+        permissions);
 }
 fn ac_new_session(server: &AcServer, params: &JsonT) -> AcResult {
     let cwd: Str = match ac_string_field("cwd", params) {
@@ -5814,16 +6056,22 @@ fn ac_new_session(server: &AcServer, params: &JsonT) -> AcResult {
     let additional: Vec<Str> = match ac_parse_directories(
         cwd, &additional_list) {
         AcStrsResult::Ok(dirs) => { dirs },
-        AcStrsResult::Err(e) => { return AcResult::Err(e); }
+        AcStrsResult::Err(e) => { return ac_result_err(&e); }
     };
+    return ac_new_session_catalog(server, params, cwd, additional);
+}
+fn ac_new_session_catalog(server: &AcServer, params: &JsonT, cwd: Str, additional: Vec<Str>) -> AcResult {
     match ac_supported_mcp_servers(params) {
         AcJsonsResult::Ok(_) => {},
-        AcJsonsResult::Err(e) => { return AcResult::Err(e); }
+        AcJsonsResult::Err(e) => { return ac_result_err(&e); }
     };
-    let catalog: AcCatalog = match ac_get_catalog(server, cwd) {
+    let cidx: i64 = match ac_get_catalog(server, cwd) {
         AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
     };
+    return ac_new_session_create(server, cwd, additional, cidx);
+}
+fn ac_new_session_create(server: &AcServer, cwd: Str, additional: Vec<Str>, cidx: i64) -> AcResult {
     let sidx: i64 = match ac_store_create(server, None, None, None, None,
         None, None, Some(cwd), None, None, None) {
         AcStoreCreateResult::Ok(idx) => { idx },
@@ -5839,15 +6087,15 @@ fn ac_new_session(server: &AcServer, params: &JsonT) -> AcResult {
     let session_id: Str = server.sessions[sidx].id;
     let aidx: i64 = ac_attach(server, session_id, cwd, additional);
     ac_log_push(server, 2, session_id);
-    ac_queue_attach_updates(server, aidx, &catalog);
+    ac_queue_attach_updates(server, aidx, &server.catalog_store[cidx]);
     let fields: Vec<JsonTField> = Vec::new();
     ac_pf_str(&fields, "sessionId", session_id);
-    ac_pf_arr(&fields, "configOptions", ac_config_options_of(&server, aidx, &catalog));
+    ac_pf_arr(&fields, "configOptions", ac_config_options_of(&server, aidx, &server.catalog_store[cidx]));
     return AcResult::Ok(ac_obj(fields));
 }
 struct AcExisting {
     session_idx: i64, additional: Vec<Str>,
-    catalog: Option<AcCatalog>,
+    catalog: Option<i64>,
 }
 enum AcExistingResult { Ok(AcExisting), Err(AcRpcError) }
 fn ac_get_existing(server: &AcServer, params: &JsonT, attach_catalog: bool) -> AcExistingResult {
@@ -5861,52 +6109,67 @@ fn ac_get_existing(server: &AcServer, params: &JsonT, attach_catalog: bool) -> A
     let additional: Vec<Str> = match ac_parse_directories(
         cwd, &additional_list) {
         AcStrsResult::Ok(dirs) => { dirs },
-        AcStrsResult::Err(e) => { return AcExistingResult::Err(e); }
+        AcStrsResult::Err(e) => { return ac_existing_err(&e); }
     };
     match ac_supported_mcp_servers(params) {
         AcJsonsResult::Ok(_) => {},
-        AcJsonsResult::Err(e) => { return AcExistingResult::Err(e); }
+        AcJsonsResult::Err(e) => { return ac_existing_err(&e); }
     };
     if ac_len(session_id) < 3
         || !ac_eq(ac_sub(session_id, 0, 3), ac_s("ses")) {
-        return AcExistingResult::Err(ac_invalid_request(
-            Some(ac_s("sessionID")), ac_s("Invalid session ID")));
+        let err: AcRpcError = ac_invalid_request(
+            Some(ac_s("sessionID")), ac_s("Invalid session ID"));
+        return ac_existing_err(&err);
     };
+    return ac_existing_check(server, session_id, cwd, additional,
+                             attach_catalog);
+}
+fn ac_existing_check(server: &AcServer, session_id: Str, cwd: Str, additional: Vec<Str>, attach_catalog: bool) -> AcExistingResult {
     let sidx: i64 = ac_session_index(&server, session_id);
     if sidx < 0 {
-        return AcExistingResult::Err(ac_session_not_found(session_id));
+        let err: AcRpcError = ac_session_not_found(session_id);
+        return ac_existing_err(&err);
     };
     let known_cwd: Str = server.sessions[sidx].directory;
     let aidx: i64 = ac_attached_index(&server, session_id);
     if aidx >= 0 { known_cwd = server.attached[aidx].cwd; };
     if !ac_eq(ac_resolve_directory(known_cwd),
               ac_resolve_directory(cwd)) {
-        return AcExistingResult::Err(ac_session_directory_mismatch(
-            session_id, cwd, server.sessions[sidx].directory));
+        let err: AcRpcError = ac_session_directory_mismatch(
+            session_id, cwd, server.sessions[sidx].directory);
+        return ac_existing_err(&err);
     };
     if !attach_catalog {
         return AcExistingResult::Ok(AcExisting {
             session_idx: sidx, additional: additional, catalog: None,
         });
     };
+    return ac_existing_catalog(server, sidx, additional);
+}
+fn ac_existing_catalog(server: &AcServer, sidx: i64, additional: Vec<Str>) -> AcExistingResult {
     match ac_get_catalog(server, server.sessions[sidx].directory) {
-        AcCatalogResult::Ok(catalog) => {
+        AcCatalogResult::Ok(cidx) => {
             return AcExistingResult::Ok(AcExisting {
                 session_idx: sidx, additional: additional,
-                catalog: Some(catalog),
+                catalog: Some(cidx),
             });
         },
-        AcCatalogResult::Err(e) => { return AcExistingResult::Err(e); }
+        AcCatalogResult::Err(e) => { return ac_existing_err(&e); }
     };
+    let err: AcRpcError = ac_from_unknown();
+    return ac_existing_err(&err);
 }
 fn ac_load_session(server: &AcServer, params: &JsonT) -> AcResult {
     let existing: AcExisting = match ac_get_existing(server, params, true) {
         AcExistingResult::Ok(e) => { e },
-        AcExistingResult::Err(e) => { return AcResult::Err(e); }
+        AcExistingResult::Err(e) => { return ac_result_err(&e); }
     };
-    let catalog: AcCatalog = match existing.catalog {
+    let cidx: i64 = match existing.catalog {
         Some(c) => { c },
-        None => { return AcResult::Err(ac_from_unknown()); }
+        None => {
+            let err: AcRpcError = ac_from_unknown();
+            return ac_result_err(&err);
+        }
     };
     let aidx: i64 = ac_attach(server,
         server.sessions[existing.session_idx].id,
@@ -5925,9 +6188,9 @@ fn ac_load_session(server: &AcServer, params: &JsonT) -> AcResult {
         }
         i = i + 1;
     }
-    ac_queue_attach_updates(server, aidx, &catalog);
+    ac_queue_attach_updates(server, aidx, &server.catalog_store[cidx]);
     let fields: Vec<JsonTField> = ac_fields1(ac_field("configOptions",
-        ac_jarr(ac_config_options_of(&server, aidx, &catalog))));
+        ac_jarr(ac_config_options_of(&server, aidx, &server.catalog_store[cidx]))));
     return AcResult::Ok(ac_obj(fields));
 }
 fn ac_sink_update(server: &AcServer, update: JsonT) {
@@ -5945,18 +6208,22 @@ fn ac_sink_update(server: &AcServer, update: JsonT) {
 fn ac_resume_session(server: &AcServer, params: &JsonT) -> AcResult {
     let existing: AcExisting = match ac_get_existing(server, params, true) {
         AcExistingResult::Ok(e) => { e },
-        AcExistingResult::Err(e) => { return AcResult::Err(e); }
+        AcExistingResult::Err(e) => { return ac_result_err(&e); }
     };
-    let catalog: AcCatalog = match existing.catalog {
+    let cidx: i64 = match existing.catalog {
         Some(c) => { c },
-        None => { return AcResult::Err(ac_from_unknown()); }
+        None => {
+            let err: AcRpcError = ac_from_unknown();
+            return ac_result_err(&err);
+        }
     };
-    let session: AcSession = server.sessions[existing.session_idx];
-    let aidx: i64 = ac_attach(server, session.id, session.directory,
-                              existing.additional);
-    ac_queue_attach_updates(server, aidx, &catalog);
+    let aidx: i64 = ac_attach(server,
+        server.sessions[existing.session_idx].id,
+        server.sessions[existing.session_idx].directory,
+        existing.additional);
+    ac_queue_attach_updates(server, aidx, &server.catalog_store[cidx]);
     let fields: Vec<JsonTField> = ac_fields1(ac_field("configOptions",
-        ac_jarr(ac_config_options_of(&server, aidx, &catalog))));
+        ac_jarr(ac_config_options_of(&server, aidx, &server.catalog_store[cidx]))));
     return AcResult::Ok(ac_obj(fields));
 }
 fn ac_fork_title(title: Option<Str>) -> Option<Str> {
@@ -6018,30 +6285,21 @@ fn ac_clone_opt_json(v: &Option<JsonT>) -> Option<JsonT> {
         None => { return None; }
     };
 }
-fn ac_fork_session(server: &AcServer, params: &JsonT) -> AcResult {
-    let existing: AcExisting = match ac_get_existing(server, params, false) {
-        AcExistingResult::Ok(e) => { e },
-        AcExistingResult::Err(e) => { return AcResult::Err(e); }
-    };
-    let pidx: i64 = existing.session_idx;
-    let parent_id: Str = server.sessions[pidx].id;
+fn ac_fork_create(server: &AcServer, pidx: i64) -> AcStoreCreateResult {
     let parent_title: Option<Str> = server.sessions[pidx].title;
     let parent_meta: Option<JsonT> =
         ac_clone_opt_json(&server.sessions[pidx].metadata);
     let parent_perms: Option<JsonT> =
         ac_clone_opt_json(&server.sessions[pidx].permissions);
-    let fidx: i64 = match ac_store_create(server, None, None,
+    return ac_store_create(server, None, None,
         Some(server.sessions[pidx].project_id),
         server.sessions[pidx].agent, server.sessions[pidx].model,
         ac_fork_title(parent_title),
         Some(server.sessions[pidx].directory),
-        server.sessions[pidx].subpath, parent_meta, parent_perms) {
-        AcStoreCreateResult::Ok(idx) => { idx },
-        AcStoreCreateResult::Err(_) => {
-            return AcResult::Err(ac_from_unknown());
-        }
-    };
-    let event_id: Str = ac_next_id(server, "msg_");
+        server.sessions[pidx].subpath, parent_meta, parent_perms);
+}
+struct AcForkCopy { seq: i64, last_base: Option<Str> }
+fn ac_fork_copy_messages(server: &AcServer, pidx: i64, fidx: i64, event_id: Str) -> AcForkCopy {
     let seq: i64 = 0;
     let last_base: Option<Str> = None;
     let i: i64 = 0;
@@ -6056,10 +6314,61 @@ fn ac_fork_session(server: &AcServer, params: &JsonT) -> AcResult {
         };
         i = i + 1;
     }
-    if seq > 0 {
+    return AcForkCopy { seq: seq, last_base: last_base };
+}
+fn ac_fork_repl_log(server: &AcServer, parent_id: Str, forked_id: Str, seq: i64, last_base: &Option<Str>) {
+    match last_base {
+        Some(last_id) => {
+            let copied_seq: i64 = seq - 1;
+            let j: i64 = 0;
+            while j < len(server.db_seqs) {
+                if ac_eq(server.db_seqs[j].session_id, parent_id)
+                    && ac_eq(server.db_seqs[j].message_id, last_id) {
+                    copied_seq = server.db_seqs[j].seq;
+                };
+                j = j + 1;
+            }
+            ac_log_push(server, 5, ac_cat3(ac_s("repl_fork "), parent_id,
+                ac_cat3(ac_s(" "), forked_id,
+                        ac_cat(ac_s(" "), ac_i64_str(copied_seq)))));
+        },
+        None => {}
+    };
+}
+fn ac_fork_finish(server: &AcServer, fidx: i64, forked_id: Str, additional: Vec<Str>) -> AcResult {
+    let cidx: i64 = match ac_get_catalog(
+        server, server.sessions[fidx].directory) {
+        AcCatalogResult::Ok(c) => { c },
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
+    };
+    let aidx: i64 = ac_attach(server, forked_id,
+        server.sessions[fidx].directory, additional);
+    ac_queue_attach_updates(server, aidx, &server.catalog_store[cidx]);
+    let fields: Vec<JsonTField> = Vec::new();
+    ac_pf_str(&fields, "sessionId", forked_id);
+    ac_pf_arr(&fields, "configOptions", ac_config_options_of(&server, aidx, &server.catalog_store[cidx]));
+    return AcResult::Ok(ac_obj(fields));
+}
+fn ac_fork_session(server: &AcServer, params: &JsonT) -> AcResult {
+    let existing: AcExisting = match ac_get_existing(server, params, false) {
+        AcExistingResult::Ok(e) => { e },
+        AcExistingResult::Err(e) => { return ac_result_err(&e); }
+    };
+    let pidx: i64 = existing.session_idx;
+    let parent_id: Str = server.sessions[pidx].id;
+    let fidx: i64 = match ac_fork_create(server, pidx) {
+        AcStoreCreateResult::Ok(idx) => { idx },
+        AcStoreCreateResult::Err(_) => {
+            let err: AcRpcError = ac_from_unknown();
+            return ac_result_err(&err);
+        }
+    };
+    let event_id: Str = ac_next_id(server, "msg_");
+    let copied: AcForkCopy = ac_fork_copy_messages(server, pidx, fidx, event_id);
+    if copied.seq > 0 {
         server.sessions[fidx].fork_session_id = Some(parent_id);
         server.sessions[fidx].fork_boundary_type = ac_s("through");
-        match last_base {
+        match copied.last_base {
             Some(b) => {
                 server.sessions[fidx].fork_boundary_message_id = b;
             },
@@ -6069,37 +6378,11 @@ fn ac_fork_session(server: &AcServer, params: &JsonT) -> AcResult {
     server.sessions[fidx].time_updated = server.host.clock_ms;
     let forked_id: Str = server.sessions[fidx].id;
     ac_log_push(server, 2, forked_id);
-    if server.db && seq > 0 {
-        match last_base {
-            Some(last_id) => {
-                let copied_seq: i64 = seq - 1;
-                let j: i64 = 0;
-                while j < len(server.db_seqs) {
-                    if ac_eq(server.db_seqs[j].session_id, parent_id)
-                        && ac_eq(server.db_seqs[j].message_id, last_id) {
-                        copied_seq = server.db_seqs[j].seq;
-                    };
-                    j = j + 1;
-                }
-                ac_log_push(server, 5, ac_cat3(ac_s("repl_fork "), parent_id,
-                    ac_cat3(ac_s(" "), forked_id,
-                            ac_cat(ac_s(" "), ac_i64_str(copied_seq)))));
-            },
-            None => {}
-        };
+    if server.db && copied.seq > 0 {
+        ac_fork_repl_log(server, parent_id, forked_id, copied.seq,
+                         &copied.last_base);
     };
-    let catalog: AcCatalog = match ac_get_catalog(
-        server, server.sessions[fidx].directory) {
-        AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
-    };
-    let aidx: i64 = ac_attach(server, forked_id,
-        server.sessions[fidx].directory, existing.additional);
-    ac_queue_attach_updates(server, aidx, &catalog);
-    let fields: Vec<JsonTField> = Vec::new();
-    ac_pf_str(&fields, "sessionId", forked_id);
-    ac_pf_arr(&fields, "configOptions", ac_config_options_of(&server, aidx, &catalog));
-    return AcResult::Ok(ac_obj(fields));
+    return ac_fork_finish(server, fidx, forked_id, existing.additional);
 }
 fn ac_session_add_message(server: &AcServer, sidx: i64, message: AcMessage) {
     let i: i64 = 0;
@@ -6191,13 +6474,65 @@ fn ac_store_list(server: &AcServer, limit: i64) -> Vec<i64> {
     }
     return out;
 }
+fn ac_list_entry_addl(server: &AcServer, aidx: i64) -> Option<JsonT> {
+    if aidx < 0
+        || len(server.attached[aidx].additional_directories) == 0 {
+        return None;
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(server.attached[aidx].additional_directories) {
+        items.push(ac_jstr(server.attached[aidx].additional_directories[j]));
+        j = j + 1;
+    }
+    return Some(ac_jarr(items));
+}
+fn ac_list_entry_meta(server: &AcServer, sidx: i64) -> Option<JsonT> {
+    match server.sessions[sidx].parent_id {
+        None => { return None; },
+        Some(parent_id) => {
+            let inner: Vec<JsonTField> = Vec::new();
+            ac_pf_str(&inner, "id", server.sessions[sidx].id);
+            ac_pf_str(&inner, "parentID", parent_id);
+            ac_opt_field_into(&inner, "title", match server.sessions[sidx].title {
+                    Some(t) => { Some(ac_jstr(t)) },
+                    None => { None }
+                });
+            return Some(ac_obj(ac_fields1(JsonTField {
+                key: ac_child_meta_key(), value: ac_obj(inner),
+            })));
+        }
+    };
+}
+fn ac_list_session_entry(server: &AcServer, sidx: i64) -> JsonT {
+    let aidx: i64 = ac_attached_index(&server, server.sessions[sidx].id);
+    let cwd: Str = server.sessions[sidx].directory;
+    if aidx >= 0 { cwd = server.attached[aidx].cwd; };
+    let fields: Vec<JsonTField> = Vec::new();
+    ac_pf_str(&fields, "sessionId", server.sessions[sidx].id);
+    ac_pf_str(&fields, "cwd", cwd);
+    ac_opt_field_into(&fields, "additionalDirectories",
+                      ac_list_entry_addl(server, aidx));
+    let title: Str = match server.sessions[sidx].title {
+        Some(title) => {
+            if ac_len(title) > 0 { title }
+            else { ac_title_fallback(&server.sessions[sidx]) }
+        },
+        None => { ac_title_fallback(&server.sessions[sidx]) }
+    };
+    ac_pf_str(&fields, "title", title);
+    ac_pf_str(&fields, "updatedAt",
+              ac_iso_of_ms(server.sessions[sidx].time_updated));
+    ac_opt_field_into(&fields, "_meta", ac_list_entry_meta(server, sidx));
+    return ac_obj(fields);
+}
 fn ac_list_sessions(server: &AcServer, params: &JsonT) -> AcResult {
     let cwd_filter: Option<Str> = ac_string_field("cwd", params);
     match cwd_filter {
         Some(cwd) => {
             match ac_parse_cwd(cwd) {
                 AcStrResult::Ok(_) => {},
-                AcStrResult::Err(e) => { return AcResult::Err(e); }
+                AcStrResult::Err(e) => { return ac_result_err(&e); }
             };
         },
         None => {}
@@ -6212,50 +6547,7 @@ fn ac_list_sessions(server: &AcServer, params: &JsonT) -> AcResult {
             Some(cwd) => { ac_eq(server.sessions[sidx].directory, cwd) }
         };
         if include {
-            let aidx: i64 = ac_attached_index(&server,
-                                              server.sessions[sidx].id);
-            let cwd: Str = server.sessions[sidx].directory;
-            if aidx >= 0 { cwd = server.attached[aidx].cwd; };
-            let fields: Vec<JsonTField> = Vec::new();
-            ac_pf_str(&fields, "sessionId", server.sessions[sidx].id);
-            ac_pf_str(&fields, "cwd", cwd);
-            let addl_value: Option<JsonT> = None;
-            if aidx >= 0 && len(server.attached[aidx].additional_directories) > 0 {
-                let items: Vec<JsonT> = Vec::new();
-                let j: i64 = 0;
-                while j < len(server.attached[aidx].additional_directories) {
-                    items.push(ac_jstr(
-                        server.attached[aidx].additional_directories[j]));
-                    j = j + 1;
-                }
-                addl_value = Some(ac_jarr(items));
-            };
-            fields = ac_opt_field("additionalDirectories", addl_value, &fields);
-            let title: Str = match server.sessions[sidx].title {
-                Some(title) => {
-                    if ac_len(title) > 0 { title }
-                    else { ac_title_fallback(&server.sessions[sidx]) }
-                },
-                None => { ac_title_fallback(&server.sessions[sidx]) }
-            };
-            ac_pf_str(&fields, "title", title);
-            ac_pf_str(&fields, "updatedAt", ac_iso_of_ms(server.sessions[sidx].time_updated));
-            let meta: Option<JsonT> = match server.sessions[sidx].parent_id {
-                None => { None },
-                Some(parent_id) => {
-                    let inner: Vec<JsonTField> = Vec::new();
-                    ac_pf_str(&inner, "id", server.sessions[sidx].id);
-                    ac_pf_str(&inner, "parentID", parent_id);
-                    inner = ac_opt_field("title", match server.sessions[sidx].title {
-                            Some(t) => { Some(ac_jstr(t)) },
-                            None => { None }
-                        }, &inner);
-                    Some(ac_obj(ac_fields1(JsonTField {
-                        key: ac_child_meta_key(), value: ac_obj(inner),
-                    })))
-                }
-            };
-            sessions.push(ac_obj(ac_opt_field("_meta", meta, &fields)));
+            sessions.push(ac_list_session_entry(server, sidx));
         };
         i = i + 1;
     }
@@ -6270,19 +6562,64 @@ fn ac_title_fallback(session: &AcSession) -> Str {
     };
     return ac_cat(prefix, ac_iso_of_ms(session.time_created));
 }
+fn ac_push_messages_clone(keep: &Vec<Vec<AcMessage>>, msgs: &Vec<AcMessage>) {
+    keep.push(ac_clone_messages(msgs));
+}
+fn ac_assign_session_messages(server: &AcServer, keep: &Vec<Vec<AcMessage>>) {
+    server.session_messages = ac_clone_all_messages(keep);
+}
+fn ac_clone_all_messages(v: &Vec<Vec<AcMessage>>) -> Vec<Vec<AcMessage>> {
+    let out: Vec<Vec<AcMessage>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        ac_push_messages_clone(&out, &v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn ac_store_filter_messages(server: &AcServer, ids: &Vec<Str>) {
+    let keep: Vec<Vec<AcMessage>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(server.sessions) {
+        if !ac_strs_contains(ids, server.sessions[i].id) {
+            ac_push_messages_clone(&keep, &server.session_messages[i]);
+        };
+        i = i + 1;
+    }
+    ac_assign_session_messages(server, &keep);
+}
+fn ac_push_session_clone(keep: &Vec<AcSession>, rec: &AcSession) {
+    keep.push(ac_clone_session(rec));
+}
+fn ac_assign_sessions(server: &AcServer, keep: &Vec<AcSession>) {
+    server.sessions = ac_clone_sessions(keep);
+}
+fn ac_clone_sessions(v: &Vec<AcSession>) -> Vec<AcSession> {
+    let out: Vec<AcSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        ac_push_session_clone(&out, &v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn ac_store_filter_sessions(server: &AcServer, ids: &Vec<Str>) {
+    let keep: Vec<AcSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(server.sessions) {
+        if !ac_strs_contains(ids, server.sessions[i].id) {
+            ac_push_session_clone(&keep, &server.sessions[i]);
+        };
+        i = i + 1;
+    }
+    ac_assign_sessions(server, &keep);
+}
 fn ac_store_remove(server: &AcServer, session_id: Str) {
     if ac_session_index(&server, session_id) < 0 { return; };
     let ids: Vec<Str> = Vec::new();
     ac_collect_descendants(&server, session_id, &ids);
-    let keep: Vec<AcSession> = Vec::new();
-    let i: i64 = 0;
-    while i < len(server.sessions) {
-        if !ac_strs_contains(&ids, server.sessions[i].id) {
-            keep.push(server.sessions[i]);
-        };
-        i = i + 1;
-    }
-    server.sessions = keep;
+    ac_store_filter_messages(server, &ids);
+    ac_store_filter_sessions(server, &ids);
 }
 fn ac_collect_descendants(server: &AcServer, id: Str, ids: &Vec<Str>) {
     if ac_strs_contains(&ids, id) { return; };
@@ -6343,7 +6680,7 @@ fn ac_set_mode(server: &AcServer, params: &JsonT) -> AcResult {
     };
     let aidx: i64 = match ac_require_attached(&server, session_id) {
         AcAttachedResult::Ok(idx) => { idx },
-        AcAttachedResult::Err(e) => { return AcResult::Err(e); }
+        AcAttachedResult::Err(e) => { return ac_result_err(&e); }
     };
     let mode: Str = match ac_string_field("modeId", params) {
         Some(m) => { m },
@@ -6352,21 +6689,35 @@ fn ac_set_mode(server: &AcServer, params: &JsonT) -> AcResult {
                 Some(ac_s("modeId")), ac_s("modeId is required")));
         }
     };
-    let catalog: AcCatalog = match ac_get_catalog(
+    return ac_set_mode_run(server, aidx, mode);
+}
+fn ac_set_mode_try(server: &AcServer, aidx: i64, mode: Str, cidx: i64, out: &AcResult) -> bool {
+    let attempt: AcResult =
+        ac_set_mode_attempt(server, aidx, mode, &server.catalog_store[cidx]);
+    match attempt {
+        AcResult::Ok(_) => { out = attempt; return true; },
+        AcResult::Err(_) => { return false; }
+    };
+}
+fn ac_set_mode_run(server: &AcServer, aidx: i64, mode: Str) -> AcResult {
+    let result: AcResult = AcResult::Ok(JsonT::JNull);
+    let cidx: i64 = match ac_get_catalog(
         server, server.attached[aidx].cwd) {
         AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
     };
-    match ac_set_mode_attempt(server, aidx, mode, &catalog) {
-        AcResult::Ok(v) => { return AcResult::Ok(v); },
-        AcResult::Err(_) => {}
+    if ac_set_mode_try(server, aidx, mode, cidx, &result) {
+        return result;
     };
-    catalog = match ac_reload_catalog(
+    return ac_set_mode_retry(server, aidx, mode);
+}
+fn ac_set_mode_retry(server: &AcServer, aidx: i64, mode: Str) -> AcResult {
+    let cidx: i64 = match ac_reload_catalog(
         server, server.attached[aidx].cwd) {
         AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
     };
-    return ac_set_mode_attempt(server, aidx, mode, &catalog);
+    return ac_set_mode_attempt(server, aidx, mode, &server.catalog_store[cidx]);
 }
 fn ac_set_mode_attempt(server: &AcServer, aidx: i64, mode: Str, catalog: &AcCatalog) -> AcResult {
     if len(catalog.modes) > 0 {
@@ -6420,14 +6771,8 @@ fn ac_split_first(value: Str) -> AcPair {
     };
     return AcPair { first: value, second: ac_s("") };
 }
-fn ac_set_config_attempt(server: &AcServer, aidx: i64, config_id: Str, value: Str, catalog: &AcCatalog) -> AcConfigAttempt {
-    if !server.catalog_for && len(catalog.models) == 0
-        && len(catalog.modes) == 0 {
-        return ac_config_ok();
-    };
-    let sidx: i64 = ac_session_index(
-        &server, server.attached[aidx].session_id);
-    if ac_eq(config_id, ac_s("model")) {
+fn ac_set_config_model(server: &AcServer, sidx: i64, value: Str, catalog: &AcCatalog) -> AcConfigAttempt {
+
         let pair: AcPair = ac_split_first(value);
         let exact: i64 = ac_find_model(&catalog, pair.first, pair.second);
         let base: i64 = exact;
@@ -6482,8 +6827,9 @@ fn ac_set_config_attempt(server: &AcServer, aidx: i64, config_id: Str, value: St
             variant: final_variant,
         });
         return ac_config_ok();
-    };
-    if ac_eq(config_id, ac_s("effort")) {
+    }
+fn ac_set_config_effort(server: &AcServer, sidx: i64, value: Str, catalog: &AcCatalog) -> AcConfigAttempt {
+
         let current: Option<AcPair> = match server.sessions[sidx].model {
             Some(model) => {
                 Some(AcPair {
@@ -6510,6 +6856,19 @@ fn ac_set_config_attempt(server: &AcServer, aidx: i64, config_id: Str, value: St
             None => {}
         };
         return ac_config_err(true, ac_invalid_effort(value));
+    }
+fn ac_set_config_attempt(server: &AcServer, aidx: i64, config_id: Str, value: Str, catalog: &AcCatalog) -> AcConfigAttempt {
+    if !server.catalog_for && len(catalog.models) == 0
+        && len(catalog.modes) == 0 {
+        return ac_config_ok();
+    };
+    let sidx: i64 = ac_session_index(
+        &server, server.attached[aidx].session_id);
+    if ac_eq(config_id, ac_s("model")) {
+        return ac_set_config_model(server, sidx, value, catalog);
+    };
+    if ac_eq(config_id, ac_s("effort")) {
+        return ac_set_config_effort(server, sidx, value, catalog);
     };
     if ac_eq(config_id, ac_s("mode")) {
         let found: bool = false;
@@ -6526,13 +6885,53 @@ fn ac_set_config_attempt(server: &AcServer, aidx: i64, config_id: Str, value: St
     };
     return ac_config_err(false, ac_unknown_config_option(config_id));
 }
+fn ac_set_config_try(server: &AcServer, aidx: i64, config_id: Str, value: Str, cidx: i64, out: &AcResult) -> bool {
+    let attempt: AcConfigAttempt =
+        ac_set_config_attempt(server, aidx, config_id, value,
+                              &server.catalog_store[cidx]);
+    if attempt.ok {
+        out = ac_config_reply(server, aidx, &server.catalog_store[cidx]);
+        return true;
+    };
+    if !attempt.retryable {
+        out = ac_result_err(&attempt.error);
+        return true;
+    };
+    return false;
+}
+fn ac_set_config_run(server: &AcServer, aidx: i64, config_id: Str, value: Str) -> AcResult {
+    let result: AcResult = AcResult::Ok(JsonT::JNull);
+    let cidx: i64 = match ac_get_catalog(
+        server, server.attached[aidx].cwd) {
+        AcCatalogResult::Ok(c) => { c },
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
+    };
+    if ac_set_config_try(server, aidx, config_id, value, cidx, &result) {
+        return result;
+    };
+    return ac_set_config_retry(server, aidx, config_id, value);
+}
+fn ac_set_config_retry(server: &AcServer, aidx: i64, config_id: Str, value: Str) -> AcResult {
+    let cidx: i64 = match ac_reload_catalog(
+        server, server.attached[aidx].cwd) {
+        AcCatalogResult::Ok(c) => { c },
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
+    };
+    let attempt: AcConfigAttempt =
+        ac_set_config_attempt(server, aidx, config_id, value,
+                              &server.catalog_store[cidx]);
+    if attempt.ok {
+        return ac_config_reply(server, aidx, &server.catalog_store[cidx]);
+    };
+    return ac_result_err(&attempt.error);
+}
 fn ac_set_config_option(server: &AcServer, params: &JsonT) -> AcResult {
     let session_id: Str = match ac_string_field("sessionId", params) {
         Some(s) => { s }, None => { ac_s("") }
     };
     let aidx: i64 = match ac_require_attached(&server, session_id) {
         AcAttachedResult::Ok(idx) => { idx },
-        AcAttachedResult::Err(e) => { return AcResult::Err(e); }
+        AcAttachedResult::Err(e) => { return ac_result_err(&e); }
     };
     let config_id: Str = match ac_string_field("configId", params) {
         Some(c) => { c }, None => { ac_s("") }
@@ -6541,33 +6940,11 @@ fn ac_set_config_option(server: &AcServer, params: &JsonT) -> AcResult {
         match ac_opt_jstring(ac_json_field("value", params)) {
             Some(v) => { v },
             None => {
-                return AcResult::Err(ac_unknown_config_option(config_id));
+                let err: AcRpcError = ac_unknown_config_option(config_id);
+                return ac_result_err(&err);
             }
         };
-    let catalog: AcCatalog = match ac_get_catalog(
-        server, server.attached[aidx].cwd) {
-        AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
-    };
-    let attempt: AcConfigAttempt =
-        ac_set_config_attempt(server, aidx, config_id, value, &catalog);
-    if attempt.ok {
-        return ac_config_reply(server, aidx, &catalog);
-    };
-    if !attempt.retryable {
-        return AcResult::Err(attempt.error);
-    };
-    catalog = match ac_reload_catalog(
-        server, server.attached[aidx].cwd) {
-        AcCatalogResult::Ok(c) => { c },
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
-    };
-    attempt =
-        ac_set_config_attempt(server, aidx, config_id, value, &catalog);
-    if attempt.ok {
-        return ac_config_reply(server, aidx, &catalog);
-    };
-    return AcResult::Err(attempt.error);
+    return ac_set_config_run(server, aidx, config_id, value);
 }
 fn ac_config_reply(server: &AcServer, aidx: i64, catalog: &AcCatalog) -> AcResult {
     ac_log_push(server, 2, server.attached[aidx].session_id);
@@ -6581,16 +6958,20 @@ fn ac_prompt(server: &AcServer, params: &JsonT) -> AcResult {
     };
     let aidx: i64 = match ac_require_attached(&server, session_id) {
         AcAttachedResult::Ok(idx) => { idx },
-        AcAttachedResult::Err(e) => { return AcResult::Err(e); }
+        AcAttachedResult::Err(e) => { return ac_result_err(&e); }
     };
+    return ac_prompt_run(server, aidx, session_id, params);
+}
+fn ac_prompt_run(server: &AcServer, aidx: i64, session_id: Str, params: &JsonT) -> AcResult {
     let blocks: Vec<JsonT> = match ac_array_field("prompt", params) {
         Some(items) => { items }, None => { Vec::new() }
     };
     if ac_log_contains(server, 7, session_id) {
-        return AcResult::Err(ac_service_failure(
+        let err: AcRpcError = ac_service_failure(
             Some(ac_s("session")), None, None, None,
             ac_cat(ac_s("Session already has an active ACP prompt: "),
-                   session_id)));
+                   session_id));
+        return ac_result_err(&err);
     };
     ac_log_push(server, 7, session_id);
     server.attached[aidx].prompted = true;
@@ -6598,45 +6979,56 @@ fn ac_prompt(server: &AcServer, params: &JsonT) -> AcResult {
     let result: AcResult = ac_prompt_inner(server, aidx, session_id, &blocks);
     ac_log_remove(server, 7, session_id);
     ac_log_push(server, 2, session_id);
+    return ac_prompt_finish(server, aidx, &result);
+}
+fn ac_prompt_finish(server: &AcServer, aidx: i64, result: &AcResult) -> AcResult {
     match result {
         AcResult::Ok(response) => {
             if server.attached[aidx].cancelled {
-                let fields: Vec<JsonTField> = match response {
-                    JsonT::JObject(fields) => { fields },
-                    _ => { Vec::new() }
-                };
-                let out: Vec<JsonTField> = Vec::new();
-                let i: i64 = 0;
-                while i < len(fields) {
-                    if ac_eq(fields[i].key, ac_s("stopReason")) {
-                        out.push(JsonTField {
-                            key: fields[i].key,
-                            value: ac_jstr(ac_s("cancelled")),
-                        });
-                    } else {
-                        out.push(JsonTField {
-                            key: fields[i].key,
-                            value: json_t_clone(&fields[i].value),
-                        });
-                    };
-                    i = i + 1;
-                }
-                return AcResult::Ok(ac_obj(out));
+                let cancelled: JsonT = ac_prompt_cancelled(&response);
+                return ac_result_ok(&cancelled);
             };
-            return AcResult::Ok(response);
+            return ac_result_ok(&response);
         },
-        AcResult::Err(e) => { return AcResult::Err(e); }
+        AcResult::Err(e) => { return ac_result_err(&e); }
+    };
+}
+fn ac_prompt_cancelled(response: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = match response {
+        JsonT::JObject(fields) => { fields },
+        _ => { Vec::new() }
+    };
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        ac_prompt_cancelled_field(&out, &fields[i]);
+        i = i + 1;
+    }
+    return ac_obj(out);
+}
+fn ac_prompt_cancelled_field(out: &Vec<JsonTField>, field: &JsonTField) {
+    if ac_eq(field.key, ac_s("stopReason")) {
+        out.push(JsonTField {
+            key: field.key, value: ac_jstr(ac_s("cancelled")),
+        });
+    } else {
+        out.push(JsonTField {
+            key: field.key, value: json_t_clone(&field.value),
+        });
     };
 }
 fn ac_prompt_inner(server: &AcServer, aidx: i64, session_id: Str, blocks: &Vec<JsonT>) -> AcResult {
     match ac_get_catalog(server, server.attached[aidx].cwd) {
         AcCatalogResult::Ok(_) => {},
-        AcCatalogResult::Err(e) => { return AcResult::Err(e); }
+        AcCatalogResult::Err(e) => { return ac_result_err(&e); }
     };
+    return ac_prompt_dispatch(server, session_id, blocks);
+}
+fn ac_prompt_dispatch(server: &AcServer, session_id: Str, blocks: &Vec<JsonT>) -> AcResult {
     let prepared: AcPromptContent = match ac_prepare_prompt(
         &server.host, blocks) {
         AcPromptResult::Ok(p) => { p },
-        AcPromptResult::Err(e) => { return AcResult::Err(e); }
+        AcPromptResult::Err(e) => { return ac_result_err(&e); }
     };
     return ac_turn_dispatch(server, session_id, &prepared);
 }
@@ -6680,7 +7072,7 @@ fn ac_turn_elicit(server: &AcServer) -> AcResult {
             ac_pf_json(&fields, "reply", reply);
             return AcResult::Ok(ac_obj(fields));
         },
-        AcResult::Err(e) => { return AcResult::Err(e); }
+        AcResult::Err(e) => { return ac_result_err(&e); }
     };
 }
 fn ac_turn_perm_request() -> AcPermRequest {
@@ -6708,7 +7100,7 @@ fn ac_turn_perm(server: &AcServer) -> AcResult {
             ac_pf_str(&fields, "reply", name);
             return AcResult::Ok(ac_obj(fields));
         },
-        AcReplyResult::Err(e) => { return AcResult::Err(e); }
+        AcReplyResult::Err(e) => { return ac_result_err(&e); }
     };
 }
 fn ac_turn_child(server: &AcServer, session_id: Str) -> AcResult {
@@ -6787,32 +7179,14 @@ fn ac_cancel(server: &AcServer, params: &JsonT) {
     };
     ac_log_push(server, 3, session_id);
 }
-fn ac_steer(server: &AcServer, params: &JsonT) -> AcResult {
-    let session_id: Option<Str> = ac_string_field("sessionId", params);
-    let blocks: Option<Vec<JsonT>> = ac_array_field("prompt", params);
-    let sid: Str = match session_id {
-        Some(s) => { s },
-        None => {
-            return AcResult::Err(ac_invalid_params(
-                ac_data1("details",
-                    ac_jstr(ac_s("sessionId and prompt are required"))),
-                ac_s("Invalid steering request")));
-        }
-    };
-    let prompt_blocks: Vec<JsonT> = match blocks {
-        Some(b) => { b },
-        None => {
-            return AcResult::Err(ac_invalid_params(
-                ac_data1("details",
-                    ac_jstr(ac_s("sessionId and prompt are required"))),
-                ac_s("Invalid steering request")));
-        }
-    };
-    let prepared: AcPromptContent = match ac_prepare_prompt(
-        &server.host, &prompt_blocks) {
-        AcPromptResult::Ok(p) => { p },
-        AcPromptResult::Err(e) => { return AcResult::Err(e); }
-    };
+fn ac_steer_invalid() -> AcResult {
+    let err: AcRpcError = ac_invalid_params(
+        ac_data1("details",
+            ac_jstr(ac_s("sessionId and prompt are required"))),
+        ac_s("Invalid steering request"));
+    return ac_result_err(&err);
+}
+fn ac_steer_outcome(server: &AcServer, sid: Str, prepared: &AcPromptContent) -> AcResult {
     ac_log_push(server, 1, ac_cat3(sid, ac_s("|"), prepared.text));
     let accepted: bool = match server.steer_accept_text {
         Some(text) => { ac_eq(prepared.text, text) },
@@ -6827,6 +7201,27 @@ fn ac_steer(server: &AcServer, params: &JsonT) -> AcResult {
     ac_pf_lit(&fields, "outcome", "promptRequired");
     ac_pf_lit(&fields, "reason", "noRunningTurn");
     return AcResult::Ok(ac_obj(fields));
+}
+fn ac_steer(server: &AcServer, params: &JsonT) -> AcResult {
+    let session_id: Option<Str> = ac_string_field("sessionId", params);
+    let blocks: Option<Vec<JsonT>> = ac_array_field("prompt", params);
+    let sid: Str = match session_id {
+        Some(s) => { s },
+        None => { return ac_steer_invalid(); }
+    };
+    let prompt_blocks: Vec<JsonT> = match blocks {
+        Some(b) => { b },
+        None => { return ac_steer_invalid(); }
+    };
+    return ac_steer_run(server, sid, &prompt_blocks);
+}
+fn ac_steer_run(server: &AcServer, sid: Str, prompt_blocks: &Vec<JsonT>) -> AcResult {
+    let prepared: AcPromptContent = match ac_prepare_prompt(
+        &server.host, prompt_blocks) {
+        AcPromptResult::Ok(p) => { p },
+        AcPromptResult::Err(e) => { return ac_result_err(&e); }
+    };
+    return ac_steer_outcome(server, sid, &prepared);
 }
 
 // ---------- JSON-RPC framing / handle ----------
@@ -6912,8 +7307,9 @@ fn ac_dispatch_b(server: &AcServer, name: Str, params: &JsonT) -> Option<AcResul
     return ac_dispatch_c(server, name, params);
 }
 fn ac_dispatch_init(server: &AcServer, params: &JsonT) -> AcResult {
-    server.capabilities = ac_parse_capabilities(
-        ac_json_field("clientCapabilities", params));
+    let client_caps: Option<JsonT> =
+        ac_json_field("clientCapabilities", params);
+    server.capabilities = ac_parse_capabilities(&client_caps);
     return AcResult::Ok(ac_initialize_result(server.version, params));
 }
 fn ac_dispatch_auth(server: &AcServer, name: Str, params: &JsonT) -> Option<AcResult> {
@@ -7020,56 +7416,69 @@ fn ac_handle_line(server: &AcServer, line: Str) -> Vec<JsonT> {
         }
     };
 }
-fn ac_request_client(server: &AcServer, method: Str, params: JsonT) -> AcResult {
-    ac_log_push(server, 4, method);
-    if server.request_client_mode == 1 {
-        if server.client_script_idx < len(server.client_script_sel) {
-            let sel: i64 = server.client_script_sel[server.client_script_idx];
-            server.client_script_idx = server.client_script_idx + 1;
-            if sel >= 0 {
-                return AcResult::Ok(ac_jq_nth(server, 7, sel));
-            };
-            let err_json: JsonT = ac_jq_nth(server, 8, 0 - sel - 1);
-            return AcResult::Err(ac_rpc_error_of_json(&err_json));
+fn ac_request_client_script(server: &AcServer) -> AcResult {
+    if server.client_script_idx < len(server.client_script_sel) {
+        let sel: i64 = server.client_script_sel[server.client_script_idx];
+        server.client_script_idx = server.client_script_idx + 1;
+        if sel >= 0 {
+            return AcResult::Ok(ac_jq_nth(server, 7, sel));
         };
-        return AcResult::Err(ac_internal_error0(
-            ac_s("ACP client closed the connection")));
+        let err_json: JsonT = ac_jq_nth(server, 8, 0 - sel - 1);
+        let err: AcRpcError = ac_rpc_error_of_json(&err_json);
+        return ac_result_err(&err);
     };
-    // stdio mode: write request, scan remaining input for the
-    // matching response, queue interleaved messages.
+    let err: AcRpcError = ac_internal_error0(
+        ac_s("ACP client closed the connection"));
+    return ac_result_err(&err);
+}
+fn ac_request_client_line(server: &AcServer, line: Str, id: i64, out: &AcResult) -> bool {
+    match jsonm_parse(ac_trim(line)) {
+        Some(message) => {
+            let routed: Option<AcResult> = ac_route_response(&message, id);
+            match routed {
+                Some(result) => { out = result; return true; },
+                None => {
+                    ac_jq_push(server, 6, message);
+                    server.stdio_inbox_err.push(false);
+                }
+            };
+        },
+        None => {
+            if ac_len(ac_trim(line)) > 0 {
+                ac_jq_push(server, 6, JsonT::JNull);
+                server.stdio_inbox_err.push(true);
+            };
+        }
+    };
+    return false;
+}
+fn ac_request_client_stdio(server: &AcServer, method: Str, params: &JsonT) -> AcResult {
     let id: i64 = server.next_request_id;
     server.next_request_id = id + 1;
     let fields: Vec<JsonTField> = Vec::new();
     ac_pf_lit(&fields, "jsonrpc", "2.0");
     ac_pf_int(&fields, "id", id);
     ac_pf_str(&fields, "method", method);
-    ac_pf_json(&fields, "params", params);
+    ac_pf_json(&fields, "params", json_t_clone(params));
     ac_jq_push(server, 0, ac_obj(fields));
+    let result: AcResult = AcResult::Ok(JsonT::JNull);
     while server.stdio_input_idx < ac_log_count(server, 6) {
         let line: Str = ac_log_nth(server, 6, server.stdio_input_idx);
         server.stdio_input_idx = server.stdio_input_idx + 1;
-        match jsonm_parse(ac_trim(line)) {
-            Some(message) => {
-                let routed: Option<AcResult> =
-                    ac_route_response(&message, id);
-                match routed {
-                    Some(result) => { return result; },
-                    None => {
-                        ac_jq_push(server, 6, message);
-                        server.stdio_inbox_err.push(false);
-                    }
-                };
-            },
-            None => {
-                if ac_len(ac_trim(line)) > 0 {
-                    ac_jq_push(server, 6, JsonT::JNull);
-                    server.stdio_inbox_err.push(true);
-                };
-            }
+        if ac_request_client_line(server, line, id, &result) {
+            return result;
         };
     }
-    return AcResult::Err(ac_internal_error0(
-        ac_s("ACP client closed the connection")));
+    let err: AcRpcError = ac_internal_error0(
+        ac_s("ACP client closed the connection"));
+    return ac_result_err(&err);
+}
+fn ac_request_client(server: &AcServer, method: Str, params: &JsonT) -> AcResult {
+    ac_log_push(server, 4, method);
+    if server.request_client_mode == 1 {
+        return ac_request_client_script(server);
+    };
+    return ac_request_client_stdio(server, method, params);
 }
 fn ac_route_id(message: &JsonT) -> Option<i64> {
     let id_value: Option<JsonT> = ac_json_field("id", message);
