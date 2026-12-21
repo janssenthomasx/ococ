@@ -271,4 +271,5 @@ members = [
   "tui_input",
   "ai_loop",
   "tui_message",
+  "migrations",
 ]
