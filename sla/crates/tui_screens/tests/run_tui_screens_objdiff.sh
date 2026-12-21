@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export TZ=UTC
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/tui_screens"
