@@ -112,6 +112,21 @@ def main():
         mapping = {s: n for s, n in mapping.items() if s in words}
         chunks.append('// ---- ' + os.path.relpath(p, ROOT) + ' ----\n' +
                       rename_outside_strings(text, mapping))
+    # dedupe identical extern declarations across files (keep first):
+    # several crates declare the same extern "C" fn / @extern contract.
+    seen_extern = set()
+    deduped = []
+    for chunk in chunks:
+        lines = []
+        for line in chunk.split('\n'):
+            s = line.strip()
+            if s.startswith('extern "C" fn ') or s.startswith('@extern '):
+                if s in seen_extern:
+                    continue
+                seen_extern.add(s)
+            lines.append(line)
+        deduped.append('\n'.join(lines))
+    chunks = deduped
     if main_path:
         chunks.append(open(main_path).read())
     open(out_path, 'w').write('\n'.join(chunks))
