@@ -265,4 +265,5 @@ members = [
   "mini_live",
   "run_cmd",
   "generate_ops",
+  "runner_routing",
 ]
