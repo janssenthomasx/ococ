@@ -1,0 +1,1486 @@
+// SLA harness mirroring oracle_runner_routing.ml case for case.
+@import "../src/runner_routing.sla";
+
+fn h_print(line: Str) { str_println(line); }
+fn h_out(line: Str) { h_print(rr_cat(rr_s("result."), line)); }
+
+fn h_j(text: string) -> RrVal {
+    return rr_json_parse_opt(rr_s(text));
+}
+fn h_jo(text: string) -> RrVal { return h_j(text); }
+
+// Fixture spec holder: one RrVal object, reset per case.
+fn h_spec_new() -> Vec<RrVal> {
+    let holder: Vec<RrVal> = Vec::new();
+    holder.push(RrVal::VObj(Vec::new()));
+    return holder;
+}
+fn h_set(spec: &Vec<RrVal>, key: string, value: RrVal) {
+    spec[0] = rr_set(spec[0], key, value);
+}
+fn h_get(spec: &Vec<RrVal>, key: string) -> RrVal {
+    return rr_get(spec[0], key);
+}
+fn h_get_str(spec: &Vec<RrVal>, key: string) -> Str {
+    return rr_get_str(spec[0], key);
+}
+fn h_str_list(items: Vec<Str>) -> RrVal { return rr_str_list(&items); }
+fn h_one_str(a: string) -> RrVal {
+    let items: Vec<Str> = Vec::new();
+    items.push(rr_s(a));
+    return rr_str_list(&items);
+}
+fn h_pairs(pairs: Vec<Str>) -> RrVal {
+    // pairs encoded "k=v" strings
+    let keys: Vec<Str> = Vec::new();
+    let values: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let idx: i64 = rr_index_of(pairs[i], 61);
+        if idx >= 0 {
+            keys.push(rr_sub(pairs[i], 0, idx));
+            values.push(rr_sub(pairs[i], idx + 1,
+                rr_len(pairs[i]) - idx - 1));
+        };
+        i = i + 1;
+    }
+    return rr_pairs_val(&keys, &values);
+}
+fn h_reset(spec: &Vec<RrVal>, w: &Vec<RrWorld>) {
+    let world: RrWorld = w[0];
+    world.log = Vec::new();
+    world.queues = Vec::new();
+    world.env = Vec::new();
+    world.fs = Vec::new();
+    world.clock = rr_s("20261221072839");
+    w[0] = world;
+    spec[0] = RrVal::VObj(Vec::new());
+    h_set(spec, "provider_id", rr_str_lit("openai"));
+    h_set(spec, "model_id", rr_str_lit("gpt-x"));
+    h_set(spec, "request_model_id", rr_str_lit(""));
+    h_set(spec, "request_provider_id", rr_str_lit(""));
+    h_set(spec, "model_package", RrVal::VNull);
+    h_set(spec, "provider_package",
+        rr_str_lit("@opencode-ai/ai/providers/openai"));
+    h_set(spec, "family", RrVal::VNull);
+    h_set(spec, "integration_id", RrVal::VNull);
+    h_set(spec, "activation", rr_str_lit("auto"));
+    h_set(spec, "identity", RrVal::VNull);
+    h_set(spec, "environment", RrVal::VArr(Vec::new()));
+    h_set(spec, "provider_settings", RrVal::VNull);
+    h_set(spec, "provider_headers", RrVal::VNull);
+    h_set(spec, "provider_body", RrVal::VNull);
+    h_set(spec, "model_settings", RrVal::VNull);
+    h_set(spec, "model_headers", RrVal::VNull);
+    h_set(spec, "model_body", RrVal::VNull);
+    h_set(spec, "variant", RrVal::VNull);
+    h_set(spec, "cap_tools", RrVal::VBool(true));
+    h_set(spec, "cap_input", h_one_str("text"));
+    h_set(spec, "cap_temperature", RrVal::VNull);
+    h_set(spec, "cap_reasoning_updates", RrVal::VNull);
+    h_set(spec, "cap_block_binding", RrVal::VNull);
+    h_set(spec, "cap_tools_async", RrVal::VNull);
+    h_set(spec, "cap_freeform", RrVal::VNull);
+    h_set(spec, "cap_tools_updates", RrVal::VArr(Vec::new()));
+    h_set(spec, "cap_system_updates", RrVal::VNull);
+    h_set(spec, "extra_models", RrVal::VArr(Vec::new()));
+    h_set(spec, "extra_snapshots", RrVal::VArr(Vec::new()));
+    h_set(spec, "agent_id", rr_str_lit("agent-1"));
+    h_set(spec, "agent_settings", RrVal::VObj(Vec::new()));
+    h_set(spec, "agent_headers", RrVal::VArr(Vec::new()));
+    h_set(spec, "agent_body", RrVal::VObj(Vec::new()));
+    h_set(spec, "session_id", rr_str_lit("ses_1"));
+    h_set(spec, "step", RrVal::VInt(1));
+    h_set(spec, "system", h_one_str("You are helpful."));
+    let history: Vec<RrVal> = Vec::new();
+    history.push(h_user(rr_s("hello")));
+    h_set(spec, "history", RrVal::VArr(history));
+    h_set(spec, "tools", RrVal::VArr(Vec::new()));
+    h_set(spec, "credentials", RrVal::VArr(Vec::new()));
+    h_set(spec, "request_kind", rr_str_lit("chat"));
+    h_set(spec, "output_cap", RrVal::VNull);
+    h_set(spec, "config_timeouts", RrVal::VNull);
+    h_set(spec, "curl_path", rr_str_lit("curl"));
+    h_set(spec, "parent_session_id", RrVal::VNull);
+    h_set(spec, "fork_session_id", RrVal::VNull);
+    h_set(spec, "identity_service", RrVal::VNull);
+    h_set(spec, "request_variant", RrVal::VNull);
+}
+fn h_queue(w: &Vec<RrWorld>, name: string, items: Vec<Str>) {
+    rr_queue_set(w, name, items);
+}
+fn h_items(list: Vec<Str>) -> Vec<Str> { return list; }
+fn h_env(w: &Vec<RrWorld>, name: string, value: string) {
+    rr_env_set(w, rr_s(name), rr_s(value));
+}
+fn h_fs(w: &Vec<RrWorld>, path: string, content: Str) {
+    rr_fs_set(w, rr_s(path), content);
+}
+
+// ---- history builders ----
+fn h_msg(tag: string, text: Str) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit(tag)));
+    fields.push(rr_field("text", RrVal::VStr(text)));
+    return RrVal::VObj(fields);
+}
+fn h_user(text: Str) -> RrVal { return h_msg("User", text); }
+fn h_synthetic(text: Str) -> RrVal { return h_msg("Synthetic", text); }
+fn h_system_msg(text: Str) -> RrVal { return h_msg("System", text); }
+fn h_native(text: string) -> RrVal {
+    return rr_message_of_json(h_j(text));
+}
+fn h_text_c(text: Str, native: RrVal) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Text")));
+    fields.push(rr_field("text", RrVal::VStr(text)));
+    fields.push(rr_field("native", native));
+    return RrVal::VObj(fields);
+}
+fn h_reasoning_c(text: Str, native: RrVal) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Reasoning")));
+    fields.push(rr_field("text", RrVal::VStr(text)));
+    fields.push(rr_field("native", native));
+    return RrVal::VObj(fields);
+}
+fn h_tool_c(id: string, name: string, status: string,
+        input: RrVal) -> RrVal {
+    let state_fields: Vec<RrField> = Vec::new();
+    state_fields.push(rr_field("status", rr_str_lit(status)));
+    state_fields.push(rr_field("input", input));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Tool")));
+    fields.push(rr_field("id", rr_str_lit(id)));
+    fields.push(rr_field("name", rr_str_lit(name)));
+    fields.push(rr_field("executed", RrVal::VNull));
+    fields.push(rr_field("native", RrVal::VNull));
+    fields.push(rr_field("state", RrVal::VObj(state_fields)));
+    return RrVal::VObj(fields);
+}
+fn h_compaction_c(provider: string, id: string, encrypted: string,
+        text: string) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Compaction_part")));
+    fields.push(rr_field("provider", rr_str_lit(provider)));
+    fields.push(rr_field("id", rr_str_lit(id)));
+    fields.push(rr_field("encrypted", rr_str_lit(encrypted)));
+    fields.push(rr_field("text", rr_str_lit(text)));
+    return RrVal::VObj(fields);
+}
+fn h_assistant(spec: &Vec<RrVal>, content: Vec<RrVal>) -> RrVal {
+    let model_fields: Vec<RrField> = Vec::new();
+    model_fields.push(rr_field("id", h_get(spec, "model_id")));
+    model_fields.push(rr_field("providerID", h_get(spec, "provider_id")));
+    model_fields.push(rr_field("variant", RrVal::VNull));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Assistant")));
+    fields.push(rr_field("agent", rr_str_lit("agent-1")));
+    fields.push(rr_field("model", RrVal::VObj(model_fields)));
+    fields.push(rr_field("content", RrVal::VArr(content)));
+    return RrVal::VObj(fields);
+}
+fn h_location(directory: string, workspace: RrVal) -> RrVal {
+    let loc_fields: Vec<RrField> = Vec::new();
+    loc_fields.push(rr_field("directory", rr_str_lit(directory)));
+    loc_fields.push(rr_field("workspaceID", workspace));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("LocationSwitched")));
+    fields.push(rr_field("location", RrVal::VObj(loc_fields)));
+    return RrVal::VObj(fields);
+}
+fn h_skill(name: string, text: string) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Skill")));
+    fields.push(rr_field("skill", rr_str_lit(format("{}", name))));
+    fields.push(rr_field("name", rr_str_lit(name)));
+    fields.push(rr_field("text", rr_str_lit(text)));
+    return RrVal::VObj(fields);
+}
+fn h_shell(command: string, output: RrVal, background: bool) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("tag", rr_str_lit("Shell")));
+    fields.push(rr_field("command", rr_str_lit(command)));
+    fields.push(rr_field("output", output));
+    fields.push(rr_field("background", RrVal::VBool(background)));
+    return RrVal::VObj(fields);
+}
+fn h_tool(name: string) -> RrVal {
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("name", rr_str_lit(name)));
+    fields.push(rr_field("description", rr_str_lit("does things")));
+    fields.push(rr_field("input_schema",
+        rr_message_of_json(h_j("{\"type\":\"object\"}"))));
+    fields.push(rr_field("native", RrVal::VNull));
+    fields.push(rr_field("async_", RrVal::VNull));
+    return RrVal::VObj(fields);
+}
+fn h_cred_key(id: string, integration: string, key: string,
+        metadata: RrVal) -> RrVal {
+    let value_fields: Vec<RrField> = Vec::new();
+    value_fields.push(rr_field("tag", rr_str_lit("Key")));
+    value_fields.push(rr_field("key", rr_str_lit(key)));
+    value_fields.push(rr_field("metadata", metadata));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("id", rr_str_lit(id)));
+    fields.push(rr_field("integration_id", rr_str_lit(integration)));
+    fields.push(rr_field("active", RrVal::VBool(true)));
+    fields.push(rr_field("value", RrVal::VObj(value_fields)));
+    return RrVal::VObj(fields);
+}
+fn h_cred_oauth(id: string, integration: string,
+        access: string) -> RrVal {
+    let value_fields: Vec<RrField> = Vec::new();
+    value_fields.push(rr_field("tag", rr_str_lit("OAuth")));
+    value_fields.push(rr_field("access", rr_str_lit(access)));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("id", rr_str_lit(id)));
+    fields.push(rr_field("integration_id", rr_str_lit(integration)));
+    fields.push(rr_field("active", RrVal::VBool(true)));
+    fields.push(rr_field("value", RrVal::VObj(value_fields)));
+    return RrVal::VObj(fields);
+}
+fn h_cred_external(id: string, integration: string,
+        value: string) -> RrVal {
+    let value_fields: Vec<RrField> = Vec::new();
+    value_fields.push(rr_field("tag", rr_str_lit("External")));
+    value_fields.push(rr_field("value", rr_str_lit(value)));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("id", rr_str_lit(id)));
+    fields.push(rr_field("integration_id", rr_str_lit(integration)));
+    fields.push(rr_field("active", RrVal::VBool(true)));
+    fields.push(rr_field("value", RrVal::VObj(value_fields)));
+    return RrVal::VObj(fields);
+}
+fn h_make_model(spec: &Vec<RrVal>) -> RrVal {
+    let cap_fields: Vec<RrField> = Vec::new();
+    cap_fields.push(rr_field("tools", h_get(spec, "cap_tools")));
+    cap_fields.push(rr_field("input", h_get(spec, "cap_input")));
+    cap_fields.push(rr_field("temperature",
+        h_get(spec, "cap_temperature")));
+    cap_fields.push(rr_field("reasoning_updates",
+        h_get(spec, "cap_reasoning_updates")));
+    cap_fields.push(rr_field("reasoning_block_binding",
+        h_get(spec, "cap_block_binding")));
+    cap_fields.push(rr_field("tools_async",
+        h_get(spec, "cap_tools_async")));
+    cap_fields.push(rr_field("tools_freeform",
+        h_get(spec, "cap_freeform")));
+    cap_fields.push(rr_field("tools_updates",
+        h_get(spec, "cap_tools_updates")));
+    cap_fields.push(rr_field("system_updates",
+        h_get(spec, "cap_system_updates")));
+    let variants: Vec<RrVal> = Vec::new();
+    let variant: RrVal = h_get(spec, "variant");
+    if !rr_is_null(variant) { variants.push(variant); };
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("id", h_get(spec, "model_id")));
+    fields.push(rr_field("model_id", h_get(spec, "model_id")));
+    fields.push(rr_field("provider_id", h_get(spec, "provider_id")));
+    fields.push(rr_field("family", h_get(spec, "family")));
+    fields.push(rr_field("package", h_get(spec, "model_package")));
+    fields.push(rr_field("settings", h_get(spec, "model_settings")));
+    fields.push(rr_field("headers", h_get(spec, "model_headers")));
+    fields.push(rr_field("body", h_get(spec, "model_body")));
+    fields.push(rr_field("capabilities", RrVal::VObj(cap_fields)));
+    fields.push(rr_field("variants", RrVal::VArr(variants)));
+    return RrVal::VObj(fields);
+}
+fn h_make_snapshot(spec: &Vec<RrVal>) -> RrVal {
+    let provider_fields: Vec<RrField> = Vec::new();
+    provider_fields.push(rr_field("id", h_get(spec, "provider_id")));
+    provider_fields.push(rr_field("integration_id",
+        h_get(spec, "integration_id")));
+    provider_fields.push(rr_field("activation",
+        h_get(spec, "activation")));
+    provider_fields.push(rr_field("package",
+        h_get(spec, "provider_package")));
+    provider_fields.push(rr_field("settings",
+        h_get(spec, "provider_settings")));
+    provider_fields.push(rr_field("headers",
+        h_get(spec, "provider_headers")));
+    provider_fields.push(rr_field("body", h_get(spec, "provider_body")));
+    provider_fields.push(rr_field("identity", h_get(spec, "identity")));
+    let models: Vec<RrVal> = Vec::new();
+    models.push(h_make_model(spec));
+    let extra: Vec<RrVal> = rr_as_arr(h_get(spec, "extra_models"));
+    let i: i64 = 0;
+    while i < len(extra) { models.push(extra[i]); i = i + 1; }
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("provider", RrVal::VObj(provider_fields)));
+    fields.push(rr_field("models", RrVal::VArr(models)));
+    fields.push(rr_field("environment", h_get(spec, "environment")));
+    return RrVal::VObj(fields);
+}
+fn h_make_config(spec: &Vec<RrVal>) -> RrVal {
+    let catalog: Vec<RrVal> = Vec::new();
+    catalog.push(h_make_snapshot(spec));
+    let extra: Vec<RrVal> = rr_as_arr(h_get(spec, "extra_snapshots"));
+    let i: i64 = 0;
+    while i < len(extra) { catalog.push(extra[i]); i = i + 1; }
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("catalog", RrVal::VArr(catalog)));
+    fields.push(rr_field("credentials", h_get(spec, "credentials")));
+    fields.push(rr_field("tools", h_get(spec, "tools")));
+    fields.push(rr_field("request_kind", h_get(spec, "request_kind")));
+    fields.push(rr_field("output_cap", h_get(spec, "output_cap")));
+    fields.push(rr_field("timeouts", h_get(spec, "config_timeouts")));
+    fields.push(rr_field("curl_path", h_get(spec, "curl_path")));
+    fields.push(rr_field("parent_session_id",
+        h_get(spec, "parent_session_id")));
+    fields.push(rr_field("fork_session_id",
+        h_get(spec, "fork_session_id")));
+    fields.push(rr_field("identity_service",
+        h_get(spec, "identity_service")));
+    return RrVal::VObj(fields);
+}
+fn h_make_request(spec: &Vec<RrVal>) -> RrVal {
+    let agent_req_fields: Vec<RrField> = Vec::new();
+    agent_req_fields.push(rr_field("settings",
+        h_get(spec, "agent_settings")));
+    agent_req_fields.push(rr_field("headers",
+        h_get(spec, "agent_headers")));
+    agent_req_fields.push(rr_field("body", h_get(spec, "agent_body")));
+    let agent_fields: Vec<RrField> = Vec::new();
+    agent_fields.push(rr_field("id", h_get(spec, "agent_id")));
+    agent_fields.push(rr_field("request", RrVal::VObj(agent_req_fields)));
+    let model_id: Str = h_get_str(spec, "request_model_id");
+    if rr_len(model_id) == 0 { model_id = h_get_str(spec, "model_id"); };
+    let provider_id: Str = h_get_str(spec, "request_provider_id");
+    if rr_len(provider_id) == 0 {
+        provider_id = h_get_str(spec, "provider_id");
+    };
+    let model_fields: Vec<RrField> = Vec::new();
+    model_fields.push(rr_field("id", RrVal::VStr(model_id)));
+    model_fields.push(rr_field("providerID", RrVal::VStr(provider_id)));
+    model_fields.push(rr_field("variant",
+        h_get(spec, "request_variant")));
+    let fields: Vec<RrField> = Vec::new();
+    fields.push(rr_field("session_id", h_get(spec, "session_id")));
+    fields.push(rr_field("agent", RrVal::VObj(agent_fields)));
+    fields.push(rr_field("model", RrVal::VObj(model_fields)));
+    fields.push(rr_field("step", h_get(spec, "step")));
+    fields.push(rr_field("system", h_get(spec, "system")));
+    fields.push(rr_field("history", h_get(spec, "history")));
+    return RrVal::VObj(fields);
+}
+fn h_show_resolved(r: RrVal) -> Str {
+    let bedrock: RrVal = rr_get(r, "bedrock_auth");
+    let bedrock_s: Str = rr_s("-");
+    if !rr_is_null(bedrock) {
+        bedrock_s = rr_show_bedrock_auth_plan(bedrock);
+    };
+    let vertex: RrVal = rr_get(r, "vertex_auth");
+    let vertex_s: Str = rr_s("-");
+    if !rr_is_null(vertex) { vertex_s = rr_show_vertex_auth_plan(vertex); };
+    let variant: RrVal = rr_get(r, "variant");
+    let variant_s: Str = rr_s("-");
+    if !rr_is_null(variant) { variant_s = rr_esc(rr_get_str(variant, "id")); };
+    let model: RrVal = rr_get(r, "model");
+    let out: Str = rr_cat(rr_s("route="),
+        rr_route_to_string(rr_get_str(r, "route")));
+    out = rr_cat(out, rr_cat(rr_s(" wire="),
+        rr_esc(rr_get_str(r, "wire_model_id"))));
+    out = rr_cat(out, rr_cat(rr_s(" base_url="),
+        rr_esc(rr_get_str(r, "base_url"))));
+    out = rr_cat(out, rr_cat(rr_s(" url="), rr_esc(rr_get_str(r, "url"))));
+    out = rr_cat(out, rr_cat(rr_s(" auth="),
+        rr_show_auth(rr_get(r, "auth"))));
+    out = rr_cat(out, rr_cat(rr_s(" auth_source="),
+        rr_show_auth_source(rr_get(r, "auth_source"))));
+    out = rr_cat(out, rr_cat(rr_s(" credential_id="),
+        rr_opt_s(rr_get_opt_str(r, "credential_id"))));
+    out = rr_cat(out, rr_cat(rr_s(" settings="),
+        rr_j_opt_s(rr_get(r, "settings"))));
+    out = rr_cat(out, rr_cat3(rr_s(" headers=["),
+        rr_pairs_s(rr_get(r, "headers")), rr_s("]")));
+    out = rr_cat(out, rr_cat3(rr_s(" route_headers=["),
+        rr_pairs_s(rr_get(r, "route_headers")), rr_s("]")));
+    out = rr_cat(out, rr_cat(rr_s(" require="),
+        rr_bool_s(rr_get_bool(r, "require_assistant_content"))));
+    out = rr_cat(out, rr_cat(rr_s(" body_overlay="),
+        rr_j_opt_s(rr_get(r, "body_overlay"))));
+    out = rr_cat(out, rr_cat(rr_s(" timeouts="),
+        rr_show_timeouts(rr_get(r, "timeouts"))));
+    out = rr_cat(out, rr_cat(rr_s(" bedrock="), bedrock_s));
+    out = rr_cat(out, rr_cat(rr_s(" vertex="), vertex_s));
+    out = rr_cat(out, rr_cat(rr_s(" package="),
+        rr_esc(rr_get_str(r, "package"))));
+    out = rr_cat(out, rr_cat(rr_s(" variant="), variant_s));
+    out = rr_cat(out, rr_cat3(rr_s(" model="),
+        rr_esc(rr_get_str(model, "provider_id")),
+        rr_cat(rr_s("/"), rr_esc(rr_get_str(model, "model_id")))));
+    return out;
+}
+fn h_run_resolve(spec: &Vec<RrVal>, w: &Vec<RrWorld>) {
+    let result: RrOut = rr_resolve(w, h_make_config(spec),
+        h_make_request(spec));
+    if result.ok {
+        h_out(rr_cat3(rr_s("ok resolved={"), h_show_resolved(result.value),
+            rr_s("}")));
+    } else {
+        h_out(rr_cat3(rr_s("err error={"),
+            rr_show_provider_error(result.error), rr_s("}")));
+    };
+}
+fn h_run_credential_id(spec: &Vec<RrVal>, w: &Vec<RrWorld>) {
+    h_out(rr_cat(rr_s("credential_id="),
+        rr_opt_s(rr_credential_id_of(w, h_make_config(spec),
+            h_make_request(spec)))));
+}
+fn h_run_prepare(spec: &Vec<RrVal>, w: &Vec<RrWorld>) {
+    let result: RrOut = rr_prepare(w, h_make_config(spec),
+        h_make_request(spec));
+    if result.ok {
+        let value: RrVal = result.value;
+        if rr_eq(rr_get_str(value, "tag"), rr_s("Legacy")) {
+            h_out(rr_cat(rr_s("ok legacy resolved={"),
+                rr_cat3(rr_show_legacy_resolved(rr_get(value, "resolved")),
+                    rr_s("} transport={"),
+                    rr_cat(rr_show_transport_request(
+                        rr_get(value, "transport")), rr_s("}")))));
+        } else {
+            h_out(rr_cat(rr_s("ok extended resolved={"),
+                rr_cat3(h_show_resolved(rr_get(value, "resolved")),
+                    rr_s("} transport={"),
+                    rr_cat(rr_show_transport_request(
+                        rr_get(value, "transport")), rr_s("}")))));
+        };
+    } else {
+        h_out(rr_cat3(rr_s("err error={"),
+            rr_show_provider_error(result.error), rr_s("}")));
+    };
+}
+fn h_run_stream(spec: &Vec<RrVal>, w: &Vec<RrWorld>, include_raw: bool,
+        callback: bool) {
+    let result: RrOut = rr_stream(w, callback, include_raw,
+        h_make_config(spec), h_make_request(spec));
+    if result.ok {
+        let events: Vec<RrVal> = rr_as_arr(result.value);
+        let out: Str = rr_s("");
+        let i: i64 = 0;
+        while i < len(events) {
+            if i > 0 { out = rr_cat(out, rr_s(",")); };
+            out = rr_cat(out, rr_event_show(events[i]));
+            i = i + 1;
+        }
+        h_out(rr_cat3(rr_s("ok events=["), out, rr_s("]")));
+    } else {
+        h_out(rr_cat3(rr_s("err error={"),
+            rr_show_provider_error(result.error), rr_s("}")));
+    };
+}
+fn h_run_compact(spec: &Vec<RrVal>, w: &Vec<RrWorld>, retained: RrVal) {
+    let result: RrOut = rr_compact_native(w, h_make_config(spec),
+        h_make_request(spec), retained);
+    if result.ok {
+        let value: RrVal = result.value;
+        let usage: RrVal = rr_get(value, "usage");
+        let usage_s: Str = rr_s("-");
+        if !rr_is_null(usage) {
+            usage_s = rr_cat3(rr_i64_s(rr_get_int(usage, "input")),
+                rr_s("/"), rr_i64_s(rr_get_int(usage, "output")));
+        };
+        h_out(rr_cat(rr_s("ok window="),
+            rr_cat3(rr_json_s(rr_get(value, "window")), rr_s(" usage="),
+                usage_s)));
+    } else {
+        h_out(rr_cat3(rr_s("err error={"),
+            rr_show_provider_error(result.error), rr_s("}")));
+    };
+}
+fn h_run_route(package: string, model: string) {
+    match rr_route_of_package_model(rr_s(package), rr_s(model)) {
+        Some(route) => {
+            h_out(rr_cat(rr_s("route="), rr_route_to_string(route)));
+        },
+        None => { h_out(rr_s("route=-")); }
+    };
+}
+fn h_run_body(spec: &Vec<RrVal>, w: &Vec<RrWorld>) {
+    let config: RrVal = h_make_config(spec);
+    let request: RrVal = h_make_request(spec);
+    let resolved_result: RrOut = rr_resolve(w, config, request);
+    if !resolved_result.ok {
+        h_out(rr_cat3(rr_s("err error={"),
+            rr_show_provider_error(resolved_result.error), rr_s("}")));
+        return;
+    };
+    let body_result: RrOut = rr_body_of(w, config, request,
+        resolved_result.value);
+    if body_result.raised {
+        h_out(rr_cat(rr_s("raised "), rr_esc(body_result.message)));
+    } else {
+        h_out(rr_cat(rr_s("ok body="), rr_json_s(body_result.value)));
+    };
+}
+fn h_case_start(spec: &Vec<RrVal>, w: &Vec<RrWorld>, name: string) {
+    h_reset(spec, w);
+    h_print(rr_cat(rr_s("case."), rr_s(name)));
+}
+fn h_case_end(w: &Vec<RrWorld>) {
+    let world: RrWorld = w[0];
+    let i: i64 = 0;
+    while i < len(world.log) {
+        h_print(rr_cat(rr_s("log."), world.log[i]));
+        i = i + 1;
+    }
+    // queue_left sorted by name (insertion sort)
+    let names: Vec<Str> = Vec::new();
+    let q: i64 = 0;
+    while q < len(world.queues) {
+        names.push(world.queues[q].name);
+        q = q + 1;
+    }
+    let a: i64 = 1;
+    while a < len(names) {
+        let key: Str = names[a];
+        let b: i64 = a - 1;
+        while b >= 0 && rr_str_gt(names[b], key) {
+            names[b + 1] = names[b];
+            b = b - 1;
+        }
+        names[b + 1] = key;
+        a = a + 1;
+    }
+    let n: i64 = 0;
+    while n < len(names) {
+        let queue: RrQueue = world.queues[0];
+        let found: bool = false;
+        let m: i64 = 0;
+        while m < len(world.queues) {
+            if rr_eq(world.queues[m].name, names[n]) {
+                queue = world.queues[m];
+                found = true;
+            };
+            m = m + 1;
+        }
+        let remaining: Str = rr_s("");
+        if found {
+            let p: i64 = queue.pos;
+            let first: bool = true;
+            while p < len(queue.items) {
+                if !first { remaining = rr_cat(remaining, rr_s(",")); };
+                first = false;
+                remaining = rr_cat(remaining, rr_esc(queue.items[p]));
+                p = p + 1;
+            }
+        };
+        h_print(rr_cat(rr_s("queue_left."),
+            rr_cat3(names[n], rr_s("=["), rr_cat(remaining, rr_s("]")))));
+        n = n + 1;
+    }
+}
+fn rr_str_gt(a: Str, b: Str) -> bool {
+    let i: i64 = 0;
+    while i < rr_len(a) && i < rr_len(b) {
+        if rr_byte(a, i) != rr_byte(b, i) {
+            return rr_byte(a, i) > rr_byte(b, i);
+        };
+        i = i + 1;
+    }
+    return rr_len(a) > rr_len(b);
+}
+fn h_q1(w: &Vec<RrWorld>, name: string, a: string) {
+    let items: Vec<Str> = Vec::new();
+    items.push(rr_s(a));
+    h_queue(w, name, items);
+}
+fn h_q2(w: &Vec<RrWorld>, name: string, a: string, b: string) {
+    let items: Vec<Str> = Vec::new();
+    items.push(rr_s(a)); items.push(rr_s(b));
+    h_queue(w, name, items);
+}
+fn h_q3(w: &Vec<RrWorld>, name: string, a: string, b: string,
+        c: string) {
+    let items: Vec<Str> = Vec::new();
+    items.push(rr_s(a)); items.push(rr_s(b)); items.push(rr_s(c));
+    h_queue(w, name, items);
+}
+fn h_q4(w: &Vec<RrWorld>, name: string, a: string, b: string,
+        c: string, d: string) {
+    let items: Vec<Str> = Vec::new();
+    items.push(rr_s(a)); items.push(rr_s(b)); items.push(rr_s(c));
+    items.push(rr_s(d));
+    h_queue(w, name, items);
+}
+fn h_provider(spec: &Vec<RrVal>, provider: string, model: string,
+        package: string) {
+    h_set(spec, "provider_id", rr_str_lit(provider));
+    h_set(spec, "model_id", rr_str_lit(model));
+    h_set(spec, "provider_package", rr_str_lit(package));
+}
+fn h_rich_history(spec: &Vec<RrVal>) {
+    let content: Vec<RrVal> = Vec::new();
+    content.push(h_reasoning_c(rr_s("thinking"),
+        h_native("{\"openai\":{\"signature\":\"sig-1\"}}")));
+    content.push(h_text_c(rr_s("answer"), RrVal::VNull));
+    let input_fields: Vec<RrField> = Vec::new();
+    input_fields.push(rr_field("q", rr_str_lit("x")));
+    content.push(h_tool_c("call-1", "search", "completed",
+        RrVal::VObj(input_fields)));
+    content.push(h_tool_c("call-2", "fetch", "pending",
+        RrVal::VObj(Vec::new())));
+    let history: Vec<RrVal> = Vec::new();
+    history.push(h_system_msg(rr_s("sys note")));
+    history.push(h_user(rr_s("hello there")));
+    history.push(h_synthetic(rr_s("synthetic note")));
+    history.push(h_assistant(spec, content));
+    history.push(h_location("/tmp/work", rr_str_lit("ws-1")));
+    history.push(h_skill("review", "review this"));
+    let output_fields: Vec<RrField> = Vec::new();
+    output_fields.push(rr_field("output", rr_str_lit("file.txt")));
+    history.push(h_shell("ls", RrVal::VObj(output_fields), false));
+    history.push(h_user(rr_s("follow up")));
+    h_set(spec, "history", RrVal::VArr(history));
+}
+fn h_tools2(spec: &Vec<RrVal>) {
+    let tools: Vec<RrVal> = Vec::new();
+    tools.push(h_tool("search"));
+    tools.push(h_tool("fetch"));
+    h_set(spec, "tools", RrVal::VArr(tools));
+}
+fn h_tools1(spec: &Vec<RrVal>) {
+    let tools: Vec<RrVal> = Vec::new();
+    tools.push(h_tool("search"));
+    h_set(spec, "tools", RrVal::VArr(tools));
+}
+fn main() {
+    let spec: Vec<RrVal> = h_spec_new();
+    let w: Vec<RrWorld> = rr_world_new();
+    h_case_start(&spec, &w, "route_packages");
+    h_run_route("@opencode-ai/ai/providers/openai", "gpt-x");
+    h_run_route("@opencode/ai/providers/openai", "gpt-x");
+    h_run_route("@opencode-ai/ai/providers/openai-compatible-responses", "gpt-x");
+    h_run_route("@opencode-ai/ai/providers/azure/responses", "gpt-x");
+    h_run_route("@opencode-ai/ai/providers/xai/responses", "grok");
+    h_run_route("@opencode-ai/ai/providers/google", "gemini-x");
+    h_run_route("@opencode-ai/ai/providers/amazon-bedrock", "claude");
+    h_run_route("@opencode-ai/ai/providers/amazon-bedrock-mantle", "anthropic.claude");
+    h_run_route("@opencode-ai/ai/providers/amazon-bedrock-mantle", "openai.gpt-oss-120b");
+    h_run_route("@opencode-ai/ai/providers/amazon-bedrock-mantle", "gpt-x");
+    h_run_route("@opencode-ai/ai/providers/alibaba/responses", "qwen");
+    h_run_route("@opencode-ai/ai/providers/meta", "llama");
+    h_run_route("@opencode-ai/ai/providers/google/interactions", "gemini-x");
+    h_run_route("@opencode-ai/ai/providers/venice", "llama");
+    h_run_route("@opencode-ai/ai/providers/cloudflare-workers-ai", "@cf/meta/llama");
+    h_run_route("@opencode-ai/ai/providers/cloudflare-ai-gateway", "openai/gpt-x");
+    h_run_route("@opencode-ai/ai/providers/cloudflare-ai-gateway", "anthropic/claude");
+    h_run_route("@opencode-ai/ai/providers/cloudflare-ai-gateway", "workers-ai/@cf/x");
+    h_run_route("@opencode-ai/ai/providers/google-vertex", "gemini-x");
+    h_run_route("@opencode-ai/ai/providers/google-vertex/messages", "claude");
+    h_run_route("@opencode-ai/ai/providers/google-vertex/mistral", "mistral");
+    h_run_route("@opencode-ai/ai/providers/google-vertex/responses", "gpt-x");
+    h_run_route("@opencode-ai/ai/providers/google-vertex/interactions", "gemini-x");
+    h_run_route("unknown-package", "gpt-x");
+    h_run_route("", "gpt-x");
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_openai_env");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_openai_no_key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_openai_settings_key");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"sk-settings\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_openai_base_required");
+    h_provider(&spec, "custom", "gpt-x",
+        "@opencode-ai/ai/providers/openai-compatible-responses");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_openai_custom_base");
+    h_provider(&spec, "custom", "gpt-x",
+        "@opencode-ai/ai/providers/openai-compatible-responses");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"baseURL\":\"https://example.com/v1/\",\"apiKey\":\"k\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_substitute_missing");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"baseURL\":\"https://${MY_HOST}/v1\",\"apiKey\":\"k\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_substitute_env");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"baseURL\":\"https://${MY_HOST}/v1\",\"apiKey\":\"k\"}"));
+    h_env(&w, "MY_HOST", "api.example.com");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_variant");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    let variant_fields: Vec<RrField> = Vec::new();
+    variant_fields.push(rr_field("id", rr_str_lit("high")));
+    variant_fields.push(rr_field("settings",
+        h_jo("{\"reasoningEffort\":\"high\"}")));
+    let variant_headers: Vec<Str> = Vec::new();
+    variant_headers.push(rr_s("x-variant=1"));
+    variant_fields.push(rr_field("headers", h_pairs(variant_headers)));
+    variant_fields.push(rr_field("body", h_jo("{\"temperature\":0.5}")));
+    h_set(&spec, "variant", RrVal::VObj(variant_fields));
+    h_set(&spec, "request_variant", rr_str_lit("high"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_variant_unknown");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "request_variant", rr_str_lit("nope"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_variant_default");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "request_variant", rr_str_lit("default"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_unsupported_package");
+    h_set(&spec, "provider_package", rr_str_lit("mystery-pkg"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_no_package");
+    h_set(&spec, "provider_package", rr_str_lit(""));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_stored_key");
+    let creds1: Vec<RrVal> = Vec::new();
+    creds1.push(h_cred_key("cred-1", "openai", "sk-stored", RrVal::VNull));
+    h_set(&spec, "credentials", RrVal::VArr(creds1));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_stored_oauth");
+    let creds2: Vec<RrVal> = Vec::new();
+    creds2.push(h_cred_oauth("cred-1", "openai", "oauth-token"));
+    h_set(&spec, "credentials", RrVal::VArr(creds2));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_stored_external");
+    let creds3: Vec<RrVal> = Vec::new();
+    creds3.push(h_cred_external("cred-1", "openai", "ext"));
+    h_set(&spec, "credentials", RrVal::VArr(creds3));
+    h_q1(&w, "cred_value", "external");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cred_value_error");
+    let creds4: Vec<RrVal> = Vec::new();
+    creds4.push(h_cred_key("cred-1", "openai", "sk-stored", RrVal::VNull));
+    h_set(&spec, "credentials", RrVal::VArr(creds4));
+    h_q1(&w, "cred_value", "err:provider.auth|nope");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_keyless_explicit");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":false}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_keyless_enabled");
+    h_set(&spec, "activation", rr_str_lit("enabled"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_identity_override");
+    h_set(&spec, "identity", rr_str_lit("idp"));
+    h_set(&spec, "identity_service", rr_str_lit("svc"));
+    h_q1(&w, "identity", "override:tok-1");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_identity_headers");
+    h_set(&spec, "identity", rr_str_lit("idp"));
+    h_q1(&w, "identity", "headers:x-id=abc");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_identity_error");
+    h_set(&spec, "identity", rr_str_lit("idp"));
+    h_q1(&w, "identity", "err:identity failed");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_gemini");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_gemini_bearer");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"authToken\":\"bearer-tok\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_alibaba");
+    h_provider(&spec, "alibaba", "qwen-x",
+        "@opencode-ai/ai/providers/alibaba/responses");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"region\":\"ap-southeast-1\"}"));
+    h_env(&w, "DASHSCOPE_API_KEY", "d-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_alibaba_no_region");
+    h_provider(&spec, "alibaba", "qwen-x",
+        "@opencode-ai/ai/providers/alibaba/responses");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_meta");
+    h_provider(&spec, "meta", "llama-x", "@opencode-ai/ai/providers/meta");
+    h_env(&w, "META_API_KEY", "m-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_google_interactions");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_google_ai_plan");
+    h_provider(&spec, "google-ai-plan", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"plan-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_venice_query");
+    h_provider(&spec, "venice", "llama-x",
+        "@opencode-ai/ai/providers/venice");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"queryParams\":{\"foo\":\"bar baz\",\"n\":3,\"skip\":true}}"));
+    h_env(&w, "VENICE_API_KEY", "v-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "credential_id_openai");
+    let creds5: Vec<RrVal> = Vec::new();
+    creds5.push(h_cred_key("cred-9", "openai", "sk-stored", RrVal::VNull));
+    h_set(&spec, "credentials", RrVal::VArr(creds5));
+    h_run_credential_id(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_bearer");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"bedrock-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_sigv4_env");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "AWS_ACCESS_KEY_ID", "AKID");
+    h_env(&w, "AWS_SECRET_ACCESS_KEY", "secret");
+    h_env(&w, "AWS_REGION", "eu-west-1");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_sigv4_apikey_error");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"auth\":\"sigv4\",\"apiKey\":\"k\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_bearer_no_token");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_set(&spec, "provider_settings", h_jo("{\"auth\":\"bearer\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_shared_credentials");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "AWS_SHARED_CREDENTIALS_FILE", "rr-shared-credentials.ini");
+    h_fs(&w, "rr-shared-credentials.ini",
+        rr_s("[default]\naws_access_key_id = AKFILE\naws_secret_access_key = filesecret\nregion = ap-south-1\n"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_bedrock_default_chain");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "HOME", "/home/tester");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_mantle_messages");
+    h_provider(&spec, "amazon-bedrock", "anthropic.claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock-mantle");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"mantle-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_mantle_chat");
+    h_provider(&spec, "amazon-bedrock", "openai.gpt-oss-120b",
+        "@opencode-ai/ai/providers/amazon-bedrock-mantle");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"mantle-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_workers");
+    h_provider(&spec, "cloudflare-workers-ai", "@cf/meta/llama",
+        "@opencode-ai/ai/providers/cloudflare-workers-ai");
+    h_set(&spec, "provider_settings", h_jo("{\"accountId\":\"acct-1\"}"));
+    h_env(&w, "CLOUDFLARE_API_KEY", "cf-key");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_workers_no_account");
+    h_provider(&spec, "cloudflare-workers-ai", "@cf/meta/llama",
+        "@opencode-ai/ai/providers/cloudflare-workers-ai");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_gateway_native_openai");
+    h_provider(&spec, "cloudflare-ai-gateway", "openai/gpt-x",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"accountId\":\"acct-1\",\"gatewayId\":\"gw-1\",\"gatewayApiKey\":\"gw-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_gateway_native_anthropic");
+    h_provider(&spec, "cloudflare-ai-gateway", "anthropic/claude.3.5",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    h_set(&spec, "provider_settings", h_jo("{\"accountId\":\"acct-1\"}"));
+    h_env(&w, "CLOUDFLARE_API_TOKEN", "cf-token");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_gateway_chat_headers");
+    h_provider(&spec, "cloudflare-ai-gateway", "workers-ai/@cf/meta/llama",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"accountId\":\"acct-1\",\"cacheTtl\":60,\"cacheKey\":\"ck\",\"skipCache\":true,\"metadata\":{\"team\":\"a\"}}"));
+    h_env(&w, "CF_AIG_TOKEN", "aig-token");
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_cloudflare_credential_metadata");
+    h_provider(&spec, "cloudflare-ai-gateway", "openai/gpt-x",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    let creds6: Vec<RrVal> = Vec::new();
+    creds6.push(h_cred_key("cred-1", "cloudflare-ai-gateway",
+        "stored-key",
+        h_j("{\"accountId\":\"acct-meta\",\"gatewayId\":\"gw-meta\"}")));
+    h_set(&spec, "credentials", RrVal::VArr(creds6));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_gemini_express");
+    h_provider(&spec, "google-vertex", "gemini-x",
+        "@opencode-ai/ai/providers/google-vertex");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"vertex-key\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_gemini_project");
+    h_provider(&spec, "google-vertex", "gemini-x",
+        "@opencode-ai/ai/providers/google-vertex");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"project\":\"proj-1\",\"location\":\"us-central1\",\"accessToken\":\"tok\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_messages_oauth_only");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"apiKey\":\"vertex-key\",\"project\":\"p\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_messages_adc");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings", h_jo("{\"project\":\"proj-1\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_responses");
+    h_provider(&spec, "google-vertex", "gpt-x",
+        "@opencode-ai/ai/providers/google-vertex/responses");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"project\":\"proj-1\",\"accessToken\":\"tok\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_interactions");
+    h_provider(&spec, "google-vertex", "gemini-x",
+        "@opencode-ai/ai/providers/google-vertex/interactions");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"apiKey\":\"vertex-key\",\"serviceTier\":\"priority\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_vertex_no_project");
+    h_provider(&spec, "google-vertex", "gemini-x",
+        "@opencode-ai/ai/providers/google-vertex");
+    h_set(&spec, "provider_settings", h_jo("{\"accessToken\":\"tok\"}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_timeouts");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"timeout\":120000,\"headerTimeout\":false,\"chunkTimeout\":0}"));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "resolve_headers_merge");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    let ph: Vec<Str> = Vec::new();
+    ph.push(rr_s("X-One=provider")); ph.push(rr_s("x-two=p2"));
+    h_set(&spec, "provider_headers", h_pairs(ph));
+    let mh: Vec<Str> = Vec::new();
+    mh.push(rr_s("x-one=model"));
+    h_set(&spec, "model_headers", h_pairs(mh));
+    let ah: Vec<Str> = Vec::new();
+    ah.push(rr_s("x-three=agent"));
+    h_set(&spec, "agent_headers", h_pairs(ah));
+    h_run_resolve(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_openai_responses");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_tools2(&spec);
+    h_rich_history(&spec);
+    h_set(&spec, "provider_settings",
+        h_jo("{\"temperature\":0.7,\"maxTokens\":1000,\"reasoningEffort\":\"high\",\"serviceTier\":\"flex\"}"));
+    h_set(&spec, "agent_body", h_j("{\"topP\":0.9,\"customField\":1}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_openai_hosted");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_tools1(&spec);
+    h_set(&spec, "agent_body",
+        h_j("{\"hostedTools\":[{\"type\":\"web_search\",\"id\":\"h1\"}],\"tools\":[{\"type\":\"function\",\"name\":\"f\"}]}"));
+    h_q1(&w, "hosted_items", "[{\"id\":\"h1\"}]");
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_gemini");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    h_tools1(&spec);
+    h_rich_history(&spec);
+    h_set(&spec, "provider_settings",
+        h_jo("{\"thinkingBudget\":512,\"topK\":40}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_bedrock");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"apiKey\":\"bedrock-key\",\"thinkingBudget\":1024,\"cache\":{\"ttl\":\"5m\"}}"));
+    h_tools1(&spec);
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_mantle_chat");
+    h_provider(&spec, "amazon-bedrock", "openai.gpt-oss-120b",
+        "@opencode-ai/ai/providers/amazon-bedrock-mantle");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"apiKey\":\"mantle-key\",\"seed\":7}"));
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_mantle_messages");
+    h_provider(&spec, "amazon-bedrock", "anthropic.claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock-mantle");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"mantle-key\"}"));
+    h_rich_history(&spec);
+    h_q1(&w, "effort_plan", "1|medium");
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_alibaba");
+    h_provider(&spec, "alibaba", "qwen-x",
+        "@opencode-ai/ai/providers/alibaba/responses");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"region\":\"cn-beijing\",\"enableThinking\":true}"));
+    h_env(&w, "DASHSCOPE_API_KEY", "d-key");
+    h_set(&spec, "agent_body",
+        h_j("{\"hostedTools\":[{\"type\":\"web_search\"}]}"));
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_meta_responses");
+    h_provider(&spec, "meta", "llama-x", "@opencode-ai/ai/providers/meta");
+    h_env(&w, "META_API_KEY", "m-key");
+    h_tools1(&spec);
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_meta_messages");
+    h_provider(&spec, "meta", "llama-x",
+        "@opencode-ai/ai/providers/meta/messages");
+    h_env(&w, "META_API_KEY", "m-key");
+    h_tools1(&spec);
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_vertex_mistral");
+    h_provider(&spec, "google-vertex", "mistral-x",
+        "@opencode-ai/ai/providers/google-vertex/mistral");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"project\":\"proj-1\",\"accessToken\":\"tok\",\"seed\":3}"));
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_vertex_messages");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"project\":\"proj-1\",\"accessToken\":\"tok\"}"));
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_google_interactions");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_tools1(&spec);
+    h_rich_history(&spec);
+    h_set(&spec, "provider_settings",
+        h_jo("{\"safetySettings\":{\"HARM\":\"BLOCK_NONE\"},\"thinkingLevel\":\"low\"}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_google_hosted_rejected");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_set(&spec, "agent_body",
+        h_j("{\"hostedTools\":[{\"type\":\"web_search\"}]}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_venice_chat");
+    h_provider(&spec, "venice", "llama-x",
+        "@opencode-ai/ai/providers/venice");
+    h_env(&w, "VENICE_API_KEY", "v-key");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"veniceParameters\":{\"enableWebSearch\":\"on\",\"characterSlug\":\"sage\"},\"reasoning\":{\"effort\":\"low\",\"enabled\":true}}"));
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_cloudflare_chat");
+    h_provider(&spec, "cloudflare-workers-ai", "@cf/meta/llama",
+        "@opencode-ai/ai/providers/cloudflare-workers-ai");
+    h_set(&spec, "provider_settings", h_jo("{\"accountId\":\"acct-1\"}"));
+    h_env(&w, "CLOUDFLARE_API_KEY", "cf-key");
+    let cf_content: Vec<RrVal> = Vec::new();
+    cf_content.push(h_reasoning_c(rr_s("thinking"),
+        h_native("{\"cloudflare-workers-ai\":{\"reasoningDetails\":[{\"x\":1}],\"reasoningField\":\"reasoning_content\",\"reasoningOpaque\":\"opaque\"}}")));
+    cf_content.push(h_text_c(rr_s("answer"), RrVal::VNull));
+    let cf_history: Vec<RrVal> = Vec::new();
+    cf_history.push(h_user(rr_s("hi")));
+    cf_history.push(h_assistant(&spec, cf_content));
+    cf_history.push(h_user(rr_s("again")));
+    h_set(&spec, "history", RrVal::VArr(cf_history));
+    h_q1(&w, "body.openai",
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null},{\"role\":\"user\",\"content\":\"again\"}]}");
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_cloudflare_gateway_messages");
+    h_provider(&spec, "cloudflare-ai-gateway", "anthropic/claude.3.5",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    h_set(&spec, "provider_settings", h_jo("{\"accountId\":\"acct-1\"}"));
+    h_env(&w, "CLOUDFLARE_API_TOKEN", "cf-token");
+    h_rich_history(&spec);
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_persistent_truncation");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"experimental\":{\"persistentReasoning\":{\"deadline\":\"2027-01-01\"}},\"truncation\":\"auto\"}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_validate_hosted_fail");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "agent_body",
+        h_j("{\"hostedTools\":[{\"type\":\"web_search\"}]}"));
+    h_q1(&w, "validate_hosted", "fail:hosted not allowed");
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_compaction_rejected_gemini");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    let comp_content: Vec<RrVal> = Vec::new();
+    comp_content.push(h_compaction_c("google", "c1", "enc", "sum"));
+    let comp_history: Vec<RrVal> = Vec::new();
+    comp_history.push(h_assistant(&spec, comp_content));
+    h_set(&spec, "history", RrVal::VArr(comp_history));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_title_kind");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "request_kind", rr_str_lit("title"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_output_cap");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "output_cap", RrVal::VInt(50));
+    h_set(&spec, "provider_settings", h_jo("{\"maxTokens\":1000}"));
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "body_async_enabled");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "cap_tools_async", RrVal::VBool(true));
+    h_q1(&w, "async", "1");
+    h_run_body(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_openai");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_tools1(&spec);
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_legacy");
+    h_set(&spec, "provider_package", rr_str_lit("legacy-pkg"));
+    h_q1(&w, "legacy_route", "openai_chat");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_legacy_error");
+    h_set(&spec, "provider_package", rr_str_lit("legacy-pkg"));
+    h_q1(&w, "legacy_route", "anthropic_messages");
+    h_q1(&w, "prepare", "err:provider.auth|legacy denied");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_bedrock_sigv4_sign");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "AWS_ACCESS_KEY_ID", "AKID");
+    h_env(&w, "AWS_SECRET_ACCESS_KEY", "secret");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_bedrock_sigv4_compress");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "AWS_ACCESS_KEY_ID", "AKID");
+    h_env(&w, "AWS_SECRET_ACCESS_KEY", "secret");
+    h_q1(&w, "encoding", "zstd");
+    h_q1(&w, "compress", "some:zstd:COMPRESSED");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_bedrock_chain_ok");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "HOME", "/home/tester");
+    h_q1(&w, "aws_chain", "AKCHAIN|chainsecret|-");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_bedrock_chain_fail");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_env(&w, "HOME", "/home/tester");
+    h_q1(&w, "aws_chain", "none");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_vertex_adc_ok");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings", h_jo("{\"project\":\"proj-1\"}"));
+    h_q1(&w, "google_adc", "adc-token");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_vertex_adc_fail");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings", h_jo("{\"project\":\"proj-1\"}"));
+    h_q1(&w, "google_adc", "none");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_cloudflare_strip_auth_headers");
+    h_provider(&spec, "cloudflare-ai-gateway", "openai/gpt-x",
+        "@opencode-ai/ai/providers/cloudflare-ai-gateway");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"accountId\":\"acct-1\",\"gatewayApiKey\":\"gw-key\"}"));
+    let cf_headers: Vec<Str> = Vec::new();
+    cf_headers.push(rr_s("Authorization=Bearer user"));
+    cf_headers.push(rr_s("x-api-key=user-key"));
+    cf_headers.push(rr_s("x-keep=yes"));
+    h_set(&spec, "provider_headers", h_pairs(cf_headers));
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_media_window");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    let media_history: Vec<RrVal> = Vec::new();
+    media_history.push(h_user(rr_s("one")));
+    media_history.push(h_user(rr_s("two")));
+    media_history.push(h_user(rr_s("three")));
+    h_set(&spec, "history", RrVal::VArr(media_history));
+    h_q1(&w, "unsupported", "drop:1");
+    h_q1(&w, "bound", "drop:1");
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "prepare_body_failure");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_set(&spec, "agent_body",
+        h_j("{\"hostedTools\":[{\"type\":\"web_search\"}]}"));
+    h_run_prepare(&spec, &w);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_sse");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings", h_jo("{\"transport\":\"http\"}"));
+    h_q2(&w, "send_sse",
+        "payload:{\"type\":\"response.output_text.delta\"}",
+        "payload:{\"type\":\"response.completed\"}");
+    h_q2(&w, "step.responses", "ok:delta-1", "fin:done-1");
+    h_run_stream(&spec, &w, false, true);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_incomplete");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings", h_jo("{\"transport\":\"http\"}"));
+    h_q1(&w, "send_sse", "payload:chunk-a");
+    h_q1(&w, "step.responses", "ok:delta-1");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_step_error");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings", h_jo("{\"transport\":\"http\"}"));
+    h_q2(&w, "send_sse", "info:500|x-req=abc", "payload:bad-payload");
+    h_q1(&w, "step.responses", "err:invalid-output|parse failed|500");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_transport_error");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings", h_jo("{\"transport\":\"http\"}"));
+    h_q1(&w, "send_sse", "err:network|connection reset|-");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_ws");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q2(&w, "ws", "payload:ws-chunk", "done");
+    h_q1(&w, "step.responses", "fin:ws-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_ws_fallback");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q1(&w, "ws", "fallback");
+    h_q1(&w, "send_sse", "payload:http-chunk");
+    h_q1(&w, "step.responses", "fin:http-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_openai_ws_failed");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q1(&w, "ws", "failed:network|ws down|-");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_gemini_continuation");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    h_q3(&w, "send_sse",
+        "payload:{\"candidates\":[{\"continuationToken\":\"tok-1\",\"finishReason\":\"CONTINUATION\"}]}",
+        "ok",
+        "payload:{\"candidates\":[{\"finishReason\":\"STOP\"}]}");
+    h_q2(&w, "step.gemini", "ok:g-1", "fin:g-2");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_gemini_no_token");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    h_q1(&w, "send_sse",
+        "payload:{\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}");
+    h_q1(&w, "step.gemini", "ok:g-1");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_bedrock_frames");
+    h_provider(&spec, "amazon-bedrock", "claude-x",
+        "@opencode-ai/ai/providers/amazon-bedrock");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"bedrock-key\"}"));
+    h_q2(&w, "send_stream", "chunk:frame-a", "chunk:frame-b");
+    h_q2(&w, "step.bedrock", "ok:b-1", "ok:b-2");
+    h_q1(&w, "finish.bedrock", "fin:b-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_vertex_messages");
+    h_provider(&spec, "google-vertex", "claude-x",
+        "@opencode-ai/ai/providers/google-vertex/messages");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"project\":\"proj-1\",\"accessToken\":\"tok\"}"));
+    h_q1(&w, "send_sse", "payload:{\"type\":\"message_start\"}");
+    h_q1(&w, "step.anthropic", "ok:v-1");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_google_continuation");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_q4(&w, "send_sse",
+        "payload:{\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int-1\"}}",
+        "payload:{\"event_type\":\"interaction.status_update\",\"status\":\"requires_continuation\",\"continuation_token\":\"tok-9\"}",
+        "ok",
+        "payload:{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int-1\",\"status\":\"completed\"}}");
+    h_q3(&w, "step.google", "ok:created", "ok:status", "fin:completed");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_google_invalid_event");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google/interactions");
+    h_env(&w, "GOOGLE_API_KEY", "g-key");
+    h_q1(&w, "send_sse", "payload:not-json");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_venice_chat");
+    h_provider(&spec, "venice", "llama-x",
+        "@opencode-ai/ai/providers/venice");
+    h_env(&w, "VENICE_API_KEY", "v-key");
+    h_q2(&w, "send_sse", "payload:venice-chunk", "payload:[DONE]");
+    h_q2(&w, "step.venice", "ok:ven-1", "ok:ven-2");
+    h_q1(&w, "finish.venice", "fin:ven-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_cloudflare_chat_decorate");
+    h_provider(&spec, "cloudflare-workers-ai", "@cf/meta/llama",
+        "@opencode-ai/ai/providers/cloudflare-workers-ai");
+    h_set(&spec, "provider_settings", h_jo("{\"accountId\":\"acct-1\"}"));
+    h_env(&w, "CLOUDFLARE_API_KEY", "cf-key");
+    h_q1(&w, "send_sse",
+        "payload:{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"x\":1}],\"reasoning_content\":\"opaque-text\"}}]}");
+    h_q1(&w, "step.openai", "ok:reasoning_end:r1:thinking");
+    h_q1(&w, "finish.openai", "fin:cf-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_mantle_chat_transport");
+    h_provider(&spec, "amazon-bedrock", "openai.gpt-oss-120b",
+        "@opencode-ai/ai/providers/amazon-bedrock-mantle");
+    h_set(&spec, "provider_settings", h_jo("{\"apiKey\":\"mantle-key\"}"));
+    h_q1(&w, "stream_openai", "ev:mantle-1,mantle-2");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_meta_messages");
+    h_provider(&spec, "meta", "llama-x",
+        "@opencode-ai/ai/providers/meta/messages");
+    h_env(&w, "META_API_KEY", "m-key");
+    h_q1(&w, "send_sse", "payload:meta-chunk");
+    h_q1(&w, "step.meta_messages", "fin:meta-done");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_media_recovery");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_set(&spec, "provider_settings", h_jo("{\"transport\":\"http\"}"));
+    h_q2(&w, "send_sse", "err:network|first fails|-",
+        "payload:retry-chunk");
+    h_q1(&w, "step.responses", "fin:recovered");
+    h_q1(&w, "record_failure", "1");
+    h_run_stream(&spec, &w, false, false);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "stream_legacy");
+    h_set(&spec, "provider_package", rr_str_lit("legacy-pkg"));
+    h_q1(&w, "legacy_route", "openai_chat");
+    h_q2(&w, "stream", "ev:legacy-1,legacy-2", "ok");
+    h_run_stream(&spec, &w, false, true);
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_trigger");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q1(&w, "can_compact", "1");
+    h_q1(&w, "compact", "trigger:chk-1|enc-1|100|20");
+    let retained_fields: Vec<RrField> = Vec::new();
+    retained_fields.push(rr_field("role", rr_str_lit("user")));
+    let retained: Vec<RrVal> = Vec::new();
+    retained.push(RrVal::VObj(retained_fields));
+    h_run_compact(&spec, &w, RrVal::VArr(retained));
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_endpoint");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q1(&w, "compact", "endpoint:summary one;summary two|90|10");
+    h_run_compact(&spec, &w, RrVal::VArr(Vec::new()));
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_error");
+    h_env(&w, "OPENAI_API_KEY", "sk-test");
+    h_q1(&w, "compact", "error:invalid-request|compact denied");
+    h_run_compact(&spec, &w, RrVal::VArr(Vec::new()));
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_unsupported_route");
+    h_provider(&spec, "google", "gemini-x",
+        "@opencode-ai/ai/providers/google");
+    h_env(&w, "GEMINI_API_KEY", "g-key");
+    h_run_compact(&spec, &w, RrVal::VArr(Vec::new()));
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_legacy_unsupported");
+    h_set(&spec, "provider_package", rr_str_lit("legacy-pkg"));
+    h_q1(&w, "legacy_route", "openai_chat");
+    h_run_compact(&spec, &w, RrVal::VArr(Vec::new()));
+    h_case_end(&w);
+    h_case_start(&spec, &w, "compact_azure");
+    h_provider(&spec, "azure", "gpt-x",
+        "@opencode-ai/ai/providers/azure/responses");
+    h_set(&spec, "provider_settings",
+        h_jo("{\"baseURL\":\"https://azure.example.com\",\"apiKey\":\"az-key\"}"));
+    h_q1(&w, "can_compact", "1");
+    h_run_compact(&spec, &w, RrVal::VArr(Vec::new()));
+    h_case_end(&w);
+}
