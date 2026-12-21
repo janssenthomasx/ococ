@@ -1,0 +1,23 @@
+mcp sa=7772169 s=32714595 text=6322412 dump=0.77 56696 basm=1.38 212604 as=1.76 649352 run=0.83 164164 rc=0 lines=561
+mini sa=7363348 s=27745315 text=5463003 dump=0.52 51092 basm=1.20 204680 as=1.55 561308 run=0.42 56056 rc=0 lines=565
+tui_slash sa=678115 s=3089506 text=589439 dump=0.04 14844 basm=0.12 30788 as=0.18 61396 run=0.09 29704 rc=0 lines=306
+session_store sa=2032453 s=9104584 text=1836697 dump=0.13 24860 basm=0.40 68132 as=0.52 190292 run=0.24 33648 rc=0 lines=896
+provider_openai sa=10807319 s=56605871 text=11195447 dump=0.96 85148 basm=2.42 337388 as=3.27 1148692 run=27.15 1914952 rc=0 lines=1183
+message_json sa=2431178 s=9591100 text=1879347 dump=0.19 29644 basm=0.41 78676 as=0.54 187344 run=1.67 1237096 rc=0 lines=520
+tool_edit sa=3246033 s=18021734 text=4164679 dump=0.21 41764 basm=0.99 129732 as=1.05 423968 run=0.66 70664 rc=0 lines=3325
+tool_patch sa=4102886 s=14639767 text=3219310 dump=0.51 36912 basm=0.79 112864 as=0.84 320176 run=2.83 579628 rc=0 lines=2208
+server_handlers sa=10065330 s=49855268 text=10014583 dump=0.88 97560 basm=2.25 286680 as=2.79 1025828 run=1.15 235624 rc=0 lines=1260
+jsonc_edit sa=1441551 s=6135450 text=1095122 dump=0.13 20076 basm=0.22 48380 as=0.34 110036 run=0.05 13864 rc=0 lines=140
+tui_dialogs sa=4214423 s=16592168 text=3217098 dump=0.17 32336 basm=0.69 120660 as=0.91 326748 run=2.97 708212 rc=0 lines=4861
+session_runner sa=1085844 s=4604454 text=945994 dump=0.07 19228 basm=0.21 42524 as=0.27 100436 run=0.10 14912 rc=0 lines=217
+xnew/cli.o: in function `sa_time_utc_now':
+(.text+0x1ebf): relocation truncated to fit: R_X86_64_PC32 against `.bss'
+xnew/cli.o: in function `sa_env_set_var':
+(.text+0x222f): relocation truncated to fit: R_X86_64_PC32 against `.bss'
+xnew/cli.o: in function `sa_env_remove_var':
+(.text+0x2361): relocation truncated to fit: R_X86_64_PC32 against `.bss'
+xnew/cli.o: in function `sa_env_vars_json':
+(.text+0x278e): relocation truncated to fit: R_X86_64_PC32 against `.bss'
+(.text+0x28d4): relocation truncated to fit: R_X86_64_PC32 against `.bss'
+cli LD FAIL
+DONE

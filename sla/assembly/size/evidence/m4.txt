@@ -1,0 +1,7 @@
+M4 new2/tui_wiring.sa: outlined copy sites 1195, source dead after 587 (49.1%); weighted by inline size 56.3%
+M4 new2/runner_routing.sa: outlined copy sites 3112, source dead after 1950 (62.7%); weighted by inline size 63.7%
+M4 new2/config_load.sa: outlined copy sites 1624, source dead after 740 (45.6%); weighted by inline size 44.7%
+M4 new2/sqlite_store.sa: outlined copy sites 1706, source dead after 1043 (61.1%); weighted by inline size 65.3%
+M4 new2/tui_input.sa: outlined copy sites 677, source dead after 340 (50.2%); weighted by inline size 65.6%
+M4 new2/generate_ops.sa: outlined copy sites 4428, source dead after 2551 (57.6%); weighted by inline size 58.9%
+M4 new2/json.sa: outlined copy sites 383, source dead after 202 (52.7%); weighted by inline size 52.7%

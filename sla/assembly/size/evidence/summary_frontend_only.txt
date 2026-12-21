@@ -1,0 +1,34 @@
+filename_util sa=61473 s=367593 text=72823 dump=0.03 12268 basm=0.03 15380 as=0.03 9556 run=0.01 10392 rc=0 lines=31
+env_util sa=70545 s=405245 text=76919 dump=0.01 12192 basm=0.02 15508 as=0.04 9684 run=0.01 10392 rc=0 lines=8
+json sa=1035597 s=4187465 text=737474 dump=0.11 18168 basm=0.15 38688 as=0.24 74964 run=0.02 10612 rc=0 lines=18
+new/fuzzy.s: Assembler messages:
+new/fuzzy.s:377: Warning: mnemonic suffix used with `mov'
+new/fuzzy.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+new/fuzzy.s:378: Warning: mnemonic suffix used with `mov'
+new/fuzzy.s:439: Warning: mnemonic suffix used with `mov'
+new/fuzzy.s:501: Warning: mnemonic suffix used with `mov'
+new/fuzzy.s:511: Warning: mnemonic suffix used with `mov'
+fuzzy sa=2913130 s=12814679 text=2357827 dump=0.10 26628 basm=0.45 91332 as=0.74 231108 run=7.53 872192 rc=0 lines=69211
+qr sa=544642 s=3143946 text=574199 dump=0.04 15904 basm=0.13 31216 as=0.20 58324 run=3.50 1784244 rc=0 lines=865
+x25519 sa=273148 s=925278 text=192163 dump=0.04 16288 basm=0.05 20788 as=0.06 21588 run=0.14 10932 rc=0 lines=21
+mime sa=264531 s=1478554 text=306688 dump=0.03 14368 basm=0.08 23912 as=0.23 33492 run=0.04 11100 rc=0 lines=168
+new/tui_input.s: Assembler messages:
+new/tui_input.s:377: Warning: mnemonic suffix used with `mov'
+new/tui_input.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+new/tui_input.s:378: Warning: mnemonic suffix used with `mov'
+new/tui_input.s:439: Warning: mnemonic suffix used with `mov'
+new/tui_input.s:501: Warning: mnemonic suffix used with `mov'
+new/tui_input.s:511: Warning: mnemonic suffix used with `mov'
+tui_input sa=7342527 s=31342232 text=5836011 dump=0.33 50060 basm=1.19 211860 as=1.66 589456 run=2.07 514660 rc=0 lines=8172
+config_load sa=6841251 s=38236640 text=7094888 dump=0.64 61120 basm=1.41 228156 as=2.08 713704 run=0.67 113232 rc=0 lines=350
+sqlite_store sa=9111649 s=38916549 text=7472746 dump=0.76 67468 basm=1.56 243728 as=2.22 772892 run=0.68 78532 rc=0 lines=772
+tui_wiring sa=8805995 s=40873607 text=8412571 dump=0.62 77352 basm=1.85 255132 as=2.26 892068 run=0.55 50924 rc=0 lines=964
+new/generate_ops.s: Assembler messages:
+new/generate_ops.s:389: Warning: mnemonic suffix used with `mov'
+new/generate_ops.s:389: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+new/generate_ops.s:390: Warning: mnemonic suffix used with `mov'
+new/generate_ops.s:451: Warning: mnemonic suffix used with `mov'
+new/generate_ops.s:513: Warning: mnemonic suffix used with `mov'
+generate_ops sa=16880544 s=90455708 text=17425124 dump=2.07 117140 basm=3.66 536600 as=4.98 1797424 run=1.28 147148 rc=0 lines=341
+runner_routing sa=6606712 s=47138251 text=9151737 dump=0.94 78544 basm=1.87 253172 as=2.65 938252 run=2.12 837452 rc=0 lines=1862
+DONE

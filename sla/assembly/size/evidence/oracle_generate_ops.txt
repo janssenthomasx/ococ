@@ -1,0 +1,341 @@
+case.text_no_model
+result.ok hello
+log.text_generate prompt=hi model=-
+case.text_with_model
+result.ok world
+log.text_generate prompt=hi model=openai/gpt-x
+case.text_missing_model
+result.err model_not_found provider=openai model=nope message=Model not found: openai/nope
+case.text_wrong_type
+result.err unsupported provider=openai model=img1 capability=chat message=openai/img1 is a image model, not a chat model
+case.image_openai_ok
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}],"tokens":{"input":3,"output":4}}
+log.bg register session=s1 kind=image id=img_a1 path=/tmp/x.png model=-
+log.http POST https://api.openai.com/v1/images/generations ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"img1","prompt":"cat"}
+log.bg settle id=img_a1 status=completed body=/tmp/x.png
+case.image_edits_multipart
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST https://api.openai.com/v1/images/edits ct=multipart/form-data; boundary=----opencode42 auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode42\r\nContent-Disposition: form-data; name="model"\r\n\r\nimg1\r\n------opencode42\r\nContent-Disposition: form-data; name="prompt"\r\n\r\nedit\r\n------opencode42\r\nContent-Disposition: form-data; name="image[]"; filename="image-0"\r\nContent-Type: image/png\r\n\r\nhi\r\n------opencode42--\r\n
+log.bg settle id=img_asc0 status=completed body=
+case.image_sse
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST https://api.openai.com/v1/images/generations ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"img1","prompt":"cat","stream":true}
+log.bg settle id=img_asc0 status=completed body=
+case.image_retry_rate_limit
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST https://api.openai.com/v1/images/generations ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"img1","prompt":"cat"}
+log.sleep ms=2000
+log.http POST https://api.openai.com/v1/images/generations ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"img1","prompt":"cat"}
+log.bg settle id=img_asc0 status=completed body=
+case.image_missing
+result.err model_not_found provider=openai model=nope message=Model not found: openai/nope
+log.bg settle id=img_asc0 status=error body=Image generation failed
+case.image_wrong_type
+result.err unsupported provider=openai model=gpt-x capability=image message=openai/gpt-x is a chat model, not a image model
+log.bg settle id=img_asc0 status=error body=Image generation failed
+case.image_variant_missing
+result.err invalid message=Variant not found: slow field=model.variant
+log.bg settle id=img_asc0 status=error body=Image generation failed
+case.image_keyless_local
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST http://localhost:9/v1/images/generations ct=application/json auth=none headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"limg","prompt":"cat"}
+log.bg settle id=img_asc0 status=completed body=
+case.image_cloudflare_flux
+result.ok {"images":[{"type":"image","data":"cmF3cG5n","mime":"image/png"}]}
+log.http POST https://api.cloudflare.com/client/v4/accounts/acct1/ai/run/@cf/black-forest-labs/flux-2-dev ct=multipart/form-data; boundary=----opencode7 auth=apikey:authorization:Bearer cf-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode7\r\nContent-Disposition: form-data; name="prompt"\r\n\r\ncat\r\n------opencode7--\r\n
+log.bg settle id=img_asc0 status=completed body=
+case.image_interactions_poll
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}],"native":{"google":{"interactionId":"int1","status":"completed"}}}
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gimg","input":[{"type":"text","text":"cat"}],"background":true,"store":true,"response_format":{"type":"image"}}
+log.sleep ms=2000
+log.http GET https://generativelanguage.googleapis.com/v1beta/interactions/int1 ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.sleep ms=2000
+log.http GET https://generativelanguage.googleapis.com/v1beta/interactions/int1 ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.bg settle id=img_asc0 status=completed body=
+case.image_interactions_failed
+result.err provider provider=google reason=provider message=Google Interactions Images generation failed status=200 retry=-
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gimg","input":[{"type":"text","text":"cat"}],"background":true,"store":true,"response_format":{"type":"image"}}
+log.bg settle id=img_asc0 status=error body=Image generation failed
+case.image_google_decode
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST https://generativelanguage.googleapis.com/v1beta/models/gimg2:generateContent ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"contents":[{"role":"user","parts":[{"text":"cat"}]}],"generationConfig":{"responseModalities":["IMAGE"]}}
+log.bg settle id=img_asc0 status=completed body=
+case.image_url_download
+result.ok {"images":[{"type":"image","data":"cG5nYnl0ZXM=","mime":"image/png"}]}
+log.http POST https://openrouter.ai/api/v1/images/generations ct=application/json auth=apikey:authorization:Bearer or-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"oimg","prompt":"cat"}
+log.http GET https://cdn.example/x.png ct=application/json auth=none headers=[] body=
+log.bg settle id=img_asc0 status=completed body=
+case.image_azure
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}]}
+log.http POST https://res1.openai.azure.com/v1/images/generations?api-version=v1 ct=application/json auth=apikey:api-key:az-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"aimg","prompt":"cat"}
+log.bg settle id=img_asc0 status=completed body=
+case.decisions_ok
+result.ok {"answers":[{"type":"predicate","name":"p","probability":0.5}],"usage":{"input_tokens":2}}
+log.decision generate provider=typesafe-ai api=system-one model=tdec base=https://api.typesafe.ai/v1 meta=typesafe media_input=- native=- http_body=- query=[] parts=[text:hi;media:file:image/png:b64=aGk=:url=-:file=x.png;json:{"type":"json","v":1}] questions=[{"type":"predicate","name":"p","instructions":"?"}]
+log.http POST https://api.typesafe.ai/v1/systemone ct=application/json auth=apikey:authorization:Bearer t-key headers=[User-Agent=opencode/latest/2.5.1/cli;TypeSafe-Danger-Zone-Images=true] body={"q":1}
+log.decision send ok {"answers":[]}
+case.decisions_send_error
+result.err provider provider=typesafe-ai reason=provider message=provider down status=500 retry=-
+log.decision generate provider=typesafe-ai api=system-one model=tdec base=https://api.typesafe.ai/v1 meta=typesafe media_input=- native=- http_body=- query=[] parts=[] questions=[]
+log.http POST https://api.typesafe.ai/v1/systemone ct=application/json auth=apikey:authorization:Bearer t-key headers=[User-Agent=opencode/latest/2.5.1/cli;TypeSafe-Danger-Zone-Images=true] body={"q":1}
+log.decision send err tag=Provider message=provider down
+case.decisions_send_invalid_json
+result.err provider provider=typesafe-ai reason=provider message=Provider returned an invalid response status=200 retry=-
+log.decision generate provider=typesafe-ai api=system-one model=tdec base=https://api.typesafe.ai/v1 meta=typesafe media_input=- native=- http_body=- query=[] parts=[] questions=[]
+log.http POST https://api.typesafe.ai/v1/systemone ct=application/json auth=apikey:authorization:Bearer t-key headers=[User-Agent=opencode/latest/2.5.1/cli;TypeSafe-Danger-Zone-Images=true] body={"q":1}
+log.decision send err tag=InvalidOutput message=Provider returned an invalid response
+case.decisions_no_route
+result.err unsupported provider=acme model=acme-img capability=decision message=acme/acme-img is a image model, not a decision model
+case.embedding_openai
+result.ok {"embeddings":[[0.5,0.25]],"usage":{"inputTokens":3,"totalTokens":3}}
+log.embedding openai_model provider=openai meta=openai model=emb1 api=openai-embeddings base=https://api.openai.com/v1 path=/embeddings auth=authorization=Bearer sk-openai headers=[] body_defaults=- max=-
+log.embedding generate model=[provider=openai meta=openai model=emb1 api=openai-embeddings base=https://api.openai.com/v1 path=/embeddings auth=authorization=Bearer sk-openai headers=[] body_defaults=- max=-] values=[text:a;text:b] dimensions=2 input_type=- native=- http_body=-
+log.http POST https://api.openai.com/v1/embeddings ct=application/json auth=none headers=[User-Agent=opencode/latest/2.5.1/cli] body={"input":["a"]}
+log.embedding send ok {"data":[]}
+case.embedding_google
+result.ok {"embeddings":[[1]],"native":{"x":1}}
+log.embedding google_model provider=google meta=google model=gemb api=google-embed-content base=https://generativelanguage.googleapis.com/v1beta path=/models/gemb:batchEmbedContents auth=x-goog-api-key=g-key headers=[] body_defaults=- max=100
+log.embedding generate model=[provider=google meta=google model=gemb api=google-embed-content base=https://generativelanguage.googleapis.com/v1beta path=/models/gemb:batchEmbedContents auth=x-goog-api-key=g-key headers=[] body_defaults=- max=100] values=[text:hello] dimensions=- input_type=- native=- http_body=-
+case.embedding_vertex_token
+result.ok {"embeddings":[]}
+log.embedding vertex_model model=vemb2 api_key=- access=vtok project=proj1 location=- base=-
+log.embedding generate model=[provider=google-vertex meta=google-vertex model=vemb2 api=google-vertex-predict-embeddings base=https://aiplatform.googleapis.com/v1 path=/publishers/google/models/vemb2:predict auth=authorization=Bearer vtok headers=[OpenAI-Project=proj1] body_defaults=- max=-] values=[text:a] dimensions=- input_type=- native=- http_body=-
+case.embedding_vertex_error
+result.err invalid message=vertex not configured field=-
+log.embedding vertex_model model=vemb api_key=v-key access=- project=proj1 location=us base=-
+case.embedding_cohere
+result.ok {"embeddings":[[2]]}
+log.embedding openai_model provider=cohere meta=cohere model=cemb api=openai-embeddings base=https://api.cohere.ai/compatibility/v1 path=/embeddings auth=authorization=Bearer co-key headers=[] body_defaults=- max=-
+log.embedding generate model=[provider=cohere meta=cohere model=cemb api=openai-embeddings base=https://api.cohere.ai/compatibility/v1 path=/embeddings auth=authorization=Bearer co-key headers=[] body_defaults=- max=-] values=[text:a] dimensions=- input_type=search_query native=- http_body=-
+case.embedding_azure
+result.ok {"embeddings":[]}
+log.embedding openai_model provider=azure meta=azure model=aemb api=openai-embeddings base=https://res1.openai.azure.com/openai/v1 path=/embeddings auth=authorization=Bearer az-key headers=[] body_defaults=- max=-
+log.embedding generate model=[provider=azure meta=azure model=aemb api=openai-embeddings base=https://res1.openai.azure.com/openai/v1 path=/embeddings?api-version=v1 auth=api-key=az-key headers=[] body_defaults=- max=-] values=[text:a] dimensions=- input_type=- native=- http_body=-
+case.embedding_compatible_no_base
+result.err invalid message=OpenAI-compatible providers require a baseURL field=-
+case.embedding_unsupported
+result.err unsupported provider=minimax model=mvid capability=embedding message=minimax/mvid is a video model, not a embedding model
+case.transcription_openai
+result.ok {"text":"hello","language":"en","duration":1.5,"tokens":{"input":2}}
+log.http POST https://api.openai.com/v1/audio/transcriptions ct=multipart/form-data; boundary=----opencode11 auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode11\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n------opencode11\r\nContent-Disposition: form-data; name="language"\r\n\r\nen\r\n------opencode11\r\nContent-Disposition: form-data; name="file"; filename="audio"\r\nContent-Type: audio/wav\r\n\r\nhi\r\n------opencode11--\r\n
+case.transcription_google
+result.err provider provider=google reason=provider message=Provider status=200 retry=-
+log.http POST https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe:generateContent ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"contents":[{"parts":[{"text":"Transcribe this audio."},{"fileData":{"fileUri":"data:audio/wav;base64,aGk="}}]}]}
+case.transcription_deepgram
+result.ok {"text":"hey","duration":2}
+log.http POST https://api.deepgram.com/v1/listen?model=dtr&language=en&smart_format=true ct=audio/wav auth=apikey:authorization:Token d-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=hi
+case.transcription_assemblyai_poll
+result.ok {"text":"done"}
+log.http POST https://api.assemblyai.com/v2/upload ct=application/octet-stream auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=hi
+log.http POST https://api.assemblyai.com/v2/transcript ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"audio_url":"https://up.example/a","speech_model":"atr"}
+log.http GET https://api.assemblyai.com/v2/transcript/job1 ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.sleep ms=1000
+log.http GET https://api.assemblyai.com/v2/transcript/job1 ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+case.transcription_elevenlabs
+result.ok {"text":"eleven"}
+log.http POST https://api.elevenlabs.io/v1/speech-to-text ct=multipart/form-data; boundary=----opencode12 auth=apikey:xi-api-key:e-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode12\r\nContent-Disposition: form-data; name="model_id"\r\n\r\netr\r\n------opencode12\r\nContent-Disposition: form-data; name="file"; filename="audio"\r\nContent-Type: audio/mpeg\r\n\r\nhi\r\n------opencode12--\r\n
+case.transcription_validation
+result.err invalid message=speakers must be a positive count field=-
+case.transcription_sse
+result.ok {"text":"hello"}
+log.http POST https://api.openai.com/v1/audio/transcriptions ct=multipart/form-data; boundary=----opencode13 auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode13\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n------opencode13\r\nContent-Disposition: form-data; name="file"; filename="audio"\r\nContent-Type: audio/wav\r\n\r\nhi\r\n------opencode13--\r\n
+case.speech_openai_raw
+result.ok mime=audio/mpeg bytes=mp3bytes
+log.http POST https://api.openai.com/v1/audio/speech ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"tts-1","input":"hi","voice":"alloy","response_format":"mp3"}
+case.speech_openai_sse
+result.ok mime=audio/mpeg bytes=hi
+log.http POST https://api.openai.com/v1/audio/speech ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gpt-4o-mini-tts","input":"hi","voice":"alloy","stream_format":"sse"}
+case.speech_openai_sse_no_done
+result.err provider provider=openai reason=provider message=The speech stream completed without a finish event status=200 retry=-
+log.http POST https://api.openai.com/v1/audio/speech ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gpt-4o-mini-tts","input":"hi","voice":"alloy","stream_format":"sse"}
+case.speech_cartesia
+result.ok mime=audio/mpeg bytes=hi
+log.http POST https://api.cartesia.ai/tts/sse ct=application/json auth=apikey:authorization:Bearer c-key headers=[User-Agent=opencode/latest/2.5.1/cli;Cartesia-Version=2026-08-14] body={"model_id":"csp","transcript":"hi","voice":{"mode":"id","id":"v1"},"output_format":{"container":"raw","encoding":"pcm_s16le","sample_rate":44100}}
+case.speech_google
+result.ok mime=audio/mpeg bytes=hi
+log.http POST https://generativelanguage.googleapis.com/v1beta/models/gsp:streamGenerateContent?alt=sse ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}}}}
+case.speech_elevenlabs_timestamps
+result.ok mime=audio/mpeg bytes=hi
+log.http POST https://api.elevenlabs.io/v1/text-to-speech/v1/stream/with-timestamps?output_format=mp3_44100_128 ct=application/json auth=apikey:xi-api-key:e-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"text":"hi","model_id":"esp"}
+case.speech_xai_timestamps
+result.ok mime=audio/mpeg bytes=hi
+log.http POST https://api.x.ai/v1/tts ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"text":"hi","voice_id":"eve","language":"auto","output_format":{"codec":"mp3","sample_rate":24000},"with_timestamps":true}
+case.speech_speed_invalid
+result.err invalid message=speech speed must be positive field=-
+case.speech_deepgram
+result.err unsupported provider=deepgram model=dsp capability=media.voice message=deepgram/deepgram-speech does not support voice
+case.speech_empty
+result.err provider provider=openai reason=provider message=The speech stream completed without a finish event status=200 retry=-
+log.http POST https://api.openai.com/v1/audio/speech ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"tts-plain","input":"hi","voice":"alloy","stream_format":"sse"}
+case.video_create_get_completed
+result.ok {"id":"video_d1","status":"running"}
+result.ok {"id":"video_d1","status":"completed","videos":[{"url":"https://cdn.example/v.mp4","mime":"video/mp4","durationSeconds":5}],"native":{"xai":{"requestId":"req1"}}}
+log.http POST https://api.x.ai/v1/videos/generations ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"xvid","prompt":"waves"}
+log.bg register session=s1 kind=video id=video_d1 path=- model=-
+log.http GET https://api.x.ai/v1/videos/req1 ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.bg settle id=video_d1 status=completed body=https://cdn.example/v.mp4
+case.video_get_running_failed
+result.ok {"id":"video_d2","status":"running"}
+result.ok {"id":"video_d2","status":"running"}
+result.ok {"id":"video_d2","status":"error","reason":"failed","error":"xAI Video generation failed"}
+log.http POST https://api.x.ai/v1/videos/generations ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"xvid","prompt":"waves"}
+log.http GET https://api.x.ai/v1/videos/req2 ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.http GET https://api.x.ai/v1/videos/req2 ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+case.video_create_minimax_failed
+result.err provider provider=minimax reason=provider message=MiniMax Video generation failed ():  status=200 retry=-
+log.http POST https://api.minimax.io/v2/video_generation ct=application/json auth=apikey:authorization:Bearer mm-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"mvid","content":[{"type":"text","text":"waves"}],"ratio":"16:9"}
+case.video_create_no_id
+result.err provider provider=xai reason=provider message=xai/xvid returned no video job status=200 retry=-
+log.http POST https://api.x.ai/v1/videos/generations ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"xvid","prompt":"waves"}
+case.video_get_unknown
+result.err video_not_found id=video_nope message=Video not found: video_nope
+case.video_cancel_google
+result.ok {"id":"video_d3","status":"running"}
+result.ok {"id":"video_d3","status":"cancelled"}
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gvid","input":[{"type":"text","text":"waves"}],"background":true}
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions/g1/cancel ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={}
+log.bg settle id=video_d3 status=cancelled body=
+case.video_cancel_openrouter_unsupported
+result.ok {"id":"video_d4","status":"running"}
+result.err invalid message=openrouter/openrouter-video has no way to cancel a video generation field=-
+log.http POST https://openrouter.ai/api/v1/videos ct=application/json auth=apikey:authorization:Bearer or-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"ovid","prompt":"waves"}
+case.video_download_redirect
+result.ok {"id":"video_d5","status":"running"}
+result.ok status=200 headers=[] body=videobytes
+log.http POST https://api.x.ai/v1/videos/generations ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"xvid","prompt":"waves"}
+log.http GET https://api.x.ai/v1/videos/req5/content ct=application/json auth=apikey:authorization:Bearer x-env headers=[] body=
+log.http GET https://cdn.example/v.mp4 ct=application/json auth=none headers=[] body=
+case.video_service_create_get
+result.ok {"id":"video_d6","status":"running"}
+result.ok {"id":"video_d6","status":"completed","blobs":[{"id":"b1"}]}
+log.http POST https://api.x.ai/v1/videos/generations ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"xvid","prompt":"waves"}
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg store id=video_d6 running remote=req6 session=s1 name=clip model={"providerID":"xai","id":"xvid"} location={"directory":""} created=1700000000000
+log.vg start_polling retry_delay=1
+log.vg wake
+log.bg register session=s1 kind=video id=video_d6 path=- model=-
+log.vg public_job id=video_d6 now=1700000000000
+log.bg settle id=video_d6 status=completed body=
+case.video_service_tick_status
+result.ok
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg tick retry_delay=1 now=1700000000000
+log.http GET https://api.x.ai/v1/videos/req7 ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.vg cb status running queue=- wait=- phase=render refine=-/- rendered=- window=-/- step=-/- progress=0.5 eta=- previews=[]
+case.video_service_tick_download
+result.ok
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg tick retry_delay=1 now=1700000000000
+log.http GET https://api.x.ai/v1/videos/req8 ct=application/json auth=apikey:authorization:Bearer x-env headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.vg cb download bytes=hi mime=video/mp4 duration=2000
+case.video_service_tick_cancel
+result.ok
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg tick retry_delay=1 now=1700000000000
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions/req9/cancel ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={}
+log.bg settle id=video_d9 status=cancelled body=
+log.vg cb cancel done id=video_d9
+case.video_wait
+result.ok {"id":"video_d10","status":"completed"}
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg public_job id=video_d10 now=1700000000000
+log.sleep ms=5000
+log.vg public_job id=video_d10 now=1700000000000
+case.video_blob_download
+result.ok status=200 headers=[] body=blobbytes
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg public_job id=video_d11 now=1700000000000
+log.bg settle id=video_d11 status=completed body=
+log.vg blob_bytes id=b1
+case.video_service_cancel
+result.ok {"id":"video_d12","status":"cancelled"}
+log.vg make_service blob_dir=/tmp/go-blobs
+log.vg cancel id=video_d12 now=1700000000000
+case.image_job_lifecycle
+result.ok {"id":"int9","status":"running"}
+result.ok {"id":"int9","status":"running"}
+result.ok {"images":[{"type":"image","data":"aGk=","mime":"image/png"}],"native":{"google":{"interactionId":"int9","status":"completed"}}}
+result.ok {"id":"int9","status":"cancelled"}
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"model":"gimg","input":[{"type":"text","text":"cat"}],"background":true,"store":true,"response_format":{"type":"image"}}
+log.http GET https://generativelanguage.googleapis.com/v1beta/interactions/int9 ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.http GET https://generativelanguage.googleapis.com/v1beta/interactions/int9 ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.http POST https://generativelanguage.googleapis.com/v1beta/interactions/int9/cancel ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={}
+case.image_job_inline_unsupported
+result.err unsupported provider=openai model=img1 capability=image message=OpenAI Images does not support image.start
+case.transcription_job_lifecycle
+result.ok {"id":"job9","status":"running"}
+result.ok {"id":"job9","status":"running"}
+result.ok {"text":"done","language":"en","duration":3}
+result.err unsupported provider=assemblyai model=atr capability=transcription message=assemblyai/assemblyai-transcription has no way to cancel a transcription generation
+log.http POST https://api.assemblyai.com/v2/upload ct=application/octet-stream auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=hi
+log.http POST https://api.assemblyai.com/v2/transcript ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body={"audio_url":"https://up.example/a","speech_model":"atr"}
+log.http GET https://api.assemblyai.com/v2/transcript/job9 ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+log.http GET https://api.assemblyai.com/v2/transcript/job9 ct=application/json auth=apikey:authorization:a-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+case.speech_job_unsupported
+result.err unsupported provider=openai model=tts-1 capability=speech message=openai/openai-speech is not a queued route; use generate or stream
+case.files_openai
+result.ok {"id":"file1"}
+result.ok status=200 headers=[] body=filebytes
+result.ok {"deleted":true}
+log.http POST https://api.openai.com/v1/files ct=multipart/form-data; boundary=----opencode21 auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body=------opencode21\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nassistants\r\n------opencode21\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nhello\r\n------opencode21--\r\n
+log.http GET https://api.openai.com/v1/files/file1/content ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[] body=
+log.http DELETE https://api.openai.com/v1/files/file1 ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+case.files_google
+result.ok {"name":"files/f1"}
+result.ok status=200 headers=[] body=gfilebytes
+result.ok {"deleted":true}
+log.http POST https://generativelanguage.googleapis.com/upload/v1beta/files ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli;X-Goog-Upload-Protocol=resumable;X-Goog-Upload-Command=start;X-Goog-Upload-Header-Content-Length=5;X-Goog-Upload-Header-Content-Type=text/plain] body={"file":{"display_name":"a.txt"}}
+log.http POST https://upload.example/s1 ct=text/plain auth=none headers=[Content-Length=5;X-Goog-Upload-Offset=0;X-Goog-Upload-Command=upload, finalize] body=hello
+log.http GET https://generativelanguage.googleapis.com/v1beta/files/f1:download?alt=media ct=application/json auth=apikey:x-goog-api-key:g-key headers=[] body=
+log.http DELETE https://generativelanguage.googleapis.com/v1beta/files/f1 ct=application/json auth=apikey:x-goog-api-key:g-key headers=[User-Agent=opencode/latest/2.5.1/cli] body=
+case.voice_models
+result.model acme/acme-rt|acme-rt name|openai-realtime|acme|websocket|true
+result.model live1|live1 name|openai-live|openai|webrtc|true
+result.model opencode/live1|live1 name|openai-live|opencode|webrtc|true
+result.model opencode/oc-live|oc-live name|openai-live|opencode|webrtc|true
+result.model rt1|rt1 name|openai-realtime|openai|webrtc,websocket|true
+result.model xrt|xrt name|xai-realtime|xai|websocket|true
+result.model gemini-rt|gemini-rt name|gemini-live|google|websocket|true
+case.voice_connect_realtime_ephemeral
+result.ok {"type":"websocket","url":"wss://api.openai.com/v1/realtime?model=rt1","token":"ek_1","expiresAt":1700000060}
+log.http POST https://api.openai.com/v1/realtime/client_secrets ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[] body={"expires_after":{"anchor":"created_at","seconds":60},"session":{"voice":"alloy","model":"rt1"}}
+case.voice_connect_realtime_webrtc
+result.ok {"type":"webrtc","sdp":"answer-sdp"}
+log.http POST https://api.openai.com/v1/realtime/calls?dcid=3 ct=multipart/form-data; boundary=----opencode31 auth=apikey:authorization:Bearer sk-openai headers=[] body=------opencode31\r\nContent-Disposition: form-data; name="sdp"\r\n\r\noffer-sdp\r\n------opencode31\r\nContent-Disposition: form-data; name="session"\r\n\r\n{"model":"rt1"}\r\n------opencode31--\r\n
+case.voice_connect_live
+result.ok {"type":"webrtc","sdp":"live-sdp"}
+log.http POST https://api.openai.com/v1/live/sessions ct=application/json auth=apikey:authorization:Bearer sk-openai headers=[] body={"session":{"model":"live1"},"transport":{"type":"webrtc","sdp":"offer"}}
+case.voice_connect_xai_ephemeral
+result.ok {"type":"websocket","url":"wss://api.x.ai/v1/realtime?model=xrt","token":"xek_1","expiresAt":1700000060}
+log.http POST https://api.x.ai/v1/realtime/client_secrets ct=application/json auth=apikey:authorization:Bearer x-env headers=[] body={"expires_after":{"seconds":60}}
+case.voice_connect_gemini_ephemeral
+result.ok {"type":"websocket","url":"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained","token":"auth_tokens/t1","expiresAt":1700000060}
+log.http POST https://generativelanguage.googleapis.com/v1beta/auth_tokens ct=application/json auth=apikey:x-goog-api-key:g-key headers=[] body={"uses":1,"expireTime":"2023-11-14T22:43:20.000Z","newSessionExpireTime":"2023-11-14T22:14:20.000Z","bidiGenerateContentSetup":{"voice":"Kore","model":"models/gemini-rt"}}
+case.voice_connect_custom_direct
+result.ok {"type":"websocket","url":"wss://acme.example/v1/realtime?model=acme-rt","token":"acme-cred","expiresAt":1700003600}
+case.voice_connect_unsupported_model
+result.err invalid message=Unsupported voice model: nope. This server lists acme/acme-rt, live1, opencode/live1, opencode/oc-live, rt1, xrt, gemini-rt. field=-
+case.voice_connect_missing_key
+result.err unavailable message=Voice needs an OpenAI API key on the server (a stored key or OPENAI_API_KEY). ChatGPT sign-in can't start voice sessions. service=openai
+case.configure
+result.ok
+log.configure generate=true voice=true
+case.helpers
+result.origin https://example.com
+result.origin_ipv6 http://[::1]:8080
+result.resolve_rel https://a.example/x/w?q=1
+result.resolve_root https://a.example/root
+result.resolve_scheme_rel https://b.example/y
+result.iso 2023-11-14T22:13:20.000Z
+result.ws wss://api.example/v1
+result.strip wss://api.example
+result.query a%20b=1&a%20b=2&c=x%2Fy
+result.apply_query b=2&a=3
+result.append_query /x?y=1&a=1
+result.questions 3
+result.parts 3
+result.answer_pred {"type":"predicate","name":"p","probability":0.5}
+result.answer_choice {"type":"choice","name":"c","choice":"a","probabilities":{"a":0.75,"b":0.25},"confidence":0.75}
+result.answer_score {"type":"score","name":"s","score":1.5,"probabilities":[{"index":0,"label":"low","probability":0.25},{"index":1,"label":"high","probability":0.75}],"confidence":0.75}
+result.progress queue=2 wait=- phase=render refine=-/- rendered=- window=-/- step=-/- progress=0.5 eta=9 previews=[u1,u2]
+result.reason provider down

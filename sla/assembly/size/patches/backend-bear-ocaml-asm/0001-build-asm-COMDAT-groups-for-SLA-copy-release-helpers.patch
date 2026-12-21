@@ -1,0 +1,105 @@
+From 8d682d92a494ccad70aaafcb3287f11e821a1a8a Mon Sep 17 00:00:00 2001
+From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
+Date: Mon, 21 Dec 2026 12:36:18 +0000
+Subject: [PATCH] build-asm: COMDAT groups for SLA copy/release helpers in
+ --object mode; no leaf-inlining of __sla_deepcopy_/__sla_vcopy_
+
+--object: __sla_deepcopy_<T>, __sla_vcopy_<elem>, __sla_release_<T>,
+__sla_reldup_<T> each go into .text.<sym> COMDAT group (axG), so ld keeps one
+copy across units (checked: duplicate helper object links and runs; with
+SA_NO_COMDAT_HELPERS=1 the same link fails 'multiple definition').
+Whole-program output unchanged.
+
+inline_asm: callees named __sla_deepcopy_/__sla_vcopy_ are not spliced back
+(the frontend outlines only >= 64-line copies). SA_INLINE_SLA_COPY=1 restores.
+tui_wiring text 8.41MB -> 7.61MB on top of the frontend change.
+---
+ lib/emit_asm.ml   | 27 ++++++++++++++++++++++++++-
+ lib/inline_asm.ml | 19 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/lib/emit_asm.ml b/lib/emit_asm.ml
+index 5f978e0..0f69ab1 100644
+--- a/lib/emit_asm.ml
++++ b/lib/emit_asm.ml
+@@ -139032,6 +139032,30 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+          if has_body fsig
+             && not (mode = Object && fsig.fkind = Test_func)
+          then begin
++           (* hark sla-size: SLA frontend copy/release helpers
++              (__sla_deepcopy_<T>, __sla_vcopy_<elem>,
++              __sla_release_<T>, __sla_reldup_<T>) are generated
++              per unit from the same type layout, so in --object
++              mode each goes into its own COMDAT group keyed by
++              its symbol: the linker keeps one copy across units
++              instead of relying on objcopy weaken.  Whole-program
++              output is unchanged. *)
++           let comdat =
++             mode = Object && fsig.fkind <> Test_func
++             && Sys.getenv_opt "SA_NO_COMDAT_HELPERS" = None
++             && (let n = fsig.fname in
++                 let pre p =
++                   String.length n > String.length p
++                   && String.sub n 0 (String.length p) = p
++                 in
++                 pre "__sla_deepcopy_" || pre "__sla_vcopy_"
++                 || pre "__sla_release_" || pre "__sla_reldup_")
++           in
++           if comdat then begin
++             let l = fn_label fsig in
++             e (Printf.sprintf
++                  "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l)
++           end;
+            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~pure_callees m fsig texts buf;
+            if mode = Object && fsig.fkind <> Test_func then begin
+              (* bare-name alias: extern call sites use the bare name,
+@@ -139041,7 +139065,8 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+              e (Printf.sprintf "    .globl %s" bare);
+              e (Printf.sprintf "    .type %s, @function" bare);
+              e (Printf.sprintf "    .set %s, %s" bare (fn_label fsig))
+-           end
++           end;
++           if comdat then e "    .popsection"
+          end)
+       m.sigs;
+   if prof then pt_funcs := Unix.gettimeofday ();
+diff --git a/lib/inline_asm.ml b/lib/inline_asm.ml
+index 26b3b59..3398566 100644
+--- a/lib/inline_asm.ml
++++ b/lib/inline_asm.ml
+@@ -257,6 +257,24 @@ let stack_bytes_of plan (s : func_sig) =
+   Hashtbl.replace plan.stack_bytes s.fname total;
+   total
+ 
++(* hark sla-size: the SLA frontend outlines deep copies of
++   large aggregates into shared helpers (__sla_deepcopy_<T>,
++   __sla_vcopy_<elem>) precisely to stop per-site expansion;
++   splicing them back at every call site undoes that (measured
++   on runner_routing: 3.74 MB text with no inlining vs 9.15 MB
++   with leaf inlining).  The frontend only outlines expansions
++   of >= 64 SA lines, so the call is cheap relative to the body.
++   SA_INLINE_SLA_COPY=1 restores the old behaviour. *)
++let is_sla_copy_helper =
++  let off = Sys.getenv_opt "SA_INLINE_SLA_COPY" <> None in
++  fun n ->
++    (not off)
++    && (let pre p =
++          String.length n > String.length p
++          && String.sub n 0 (String.length p) = p
++        in
++        pre "__sla_deepcopy_" || pre "__sla_vcopy_")
++
+ let rec check_inlineable plan (s : func_sig) =
+   let reject r = (None, Some r) in
+   if (match s.fkind with
+@@ -278,6 +296,7 @@ let rec check_inlineable plan (s : func_sig) =
+   else if List.exists (fun p -> p.pty = V128) s.params then
+     reject "v128_param"
+   else if List.length s.params > max_params then reject "params_gt"
++  else if is_sla_copy_helper s.fname then reject "sla_copy_helper"
+   else begin
+     let (lo, hi) = func_range plan.m s in
+     let count = ref 0 in
+-- 
+2.47.3
+

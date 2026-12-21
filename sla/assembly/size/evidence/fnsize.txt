@@ -1,0 +1,12 @@
+base/tui_wiring.sa: fns 877 total 516000 p50 135 p90 1714 p99 4228 max 30314 >2000:72 >4500:8 >5000:7 helpers:4
+new2/tui_wiring.sa: fns 950 total 203024 p50 94 p90 487 p99 2311 max 5606 >2000:12 >4500:1 >5000:1 helpers:77
+base/runner_routing.sa: fns 1375 total 948560 p50 330 p90 1584 p99 4515 max 24167 >2000:109 >4500:14 >5000:11 helpers:14
+new2/runner_routing.sa: fns 1390 total 143762 p50 55 p90 224 p99 915 max 3587 >2000:3 >4500:0 >5000:0 helpers:29
+base/config_load.sa: fns 1163 total 508921 p50 186 p90 1304 p99 3244 max 6778 >2000:50 >4500:1 >5000:1 helpers:12
+new2/config_load.sa: fns 1196 total 153089 p50 65 p90 281 p99 987 max 4622 >2000:1 >4500:1 >5000:0 helpers:45
+base/sqlite_store.sa: fns 964 total 815888 p50 377 p90 2429 p99 3824 max 37835 >2000:118 >4500:7 >5000:7 helpers:14
+new2/sqlite_store.sa: fns 1048 total 203479 p50 82 p90 426 p99 1899 max 7828 >2000:10 >4500:2 >5000:2 helpers:98
+base/tui_input.sa: fns 406 total 348008 p50 126 p90 3043 p99 4020 max 12041 >2000:75 >4500:3 >5000:3 helpers:0
+new2/tui_input.sa: fns 428 total 168687 p50 95 p90 1098 p99 3150 max 5840 >2000:33 >4500:1 >5000:1 helpers:22
+base/generate_ops.sa: fns 1947 total 2022940 p50 300 p90 2419 p99 4199 max 381746 >2000:276 >4500:15 >5000:15 helpers:14
+new2/generate_ops.sa: fns 2098 total 385223 p50 93 p90 438 p99 1206 max 12019 >2000:5 >4500:1 >5000:1 helpers:165

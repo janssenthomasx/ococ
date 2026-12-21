@@ -1,0 +1,7 @@
+-rw-r--r-- 1 sandbox sandbox 432743273 Dec 21 12:41 xbase/cli.s
+as rc=137 Command terminated by signal 9
+12.81 5307492
+x86_64-linux-gnu-ld: warning: cannot find entry symbol _start; not setting start address
+text=
+run rc=255
+DONE

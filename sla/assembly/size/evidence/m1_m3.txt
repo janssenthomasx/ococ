@@ -1,0 +1,20 @@
+M1 base/tui_input.o: text 8803591 B, 470 fn symbols; p50 3549 p90 59932 p99 100018 max 255080
+  by class: {'crate fn': '6584267 (74.8%)', 'harness h_*': '2205562 (25.1%)', 'runtime/__sla': '13762 (0.2%)'}
+  top10 14.5%  top50 52.1% ; fns >=64KiB: 38 carry 43.7%
+  top8: [('sa_f_h_candidates', 255080), ('sa_f_h_sec_step_keys', 169420), ('sa_f_h_sec_fuzzy', 134955), ('sa_f_h_sec_history', 118459), ('sa_f_ti_accent_chunk_9', 100018), ('sa_f_ti_accent_chunk_8', 100018), ('sa_f_ti_accent_chunk_7', 100018), ('sa_f_ti_accent_chunk_6', 100018)]
+M3: 469 bodies, 14 hash groups with >1 member; foldable bytes 344051 (3.91% of text)
+M1 base/tui_wiring.o: text 13762516 B, 938 fn symbols; p50 6381 p90 36821 p99 96459 max 677031
+  by class: {'crate fn': '10493057 (76.2%)', 'harness h_*': '3236974 (23.5%)', 'deepcopy-helper': '16060 (0.1%)', 'runtime/__sla': '14049 (0.1%)', 'release-helper': '2376 (0.0%)'}
+  top10 14.5%  top50 34.5% ; fns >=64KiB: 35 carry 28.1%
+  top8: [('sa_f_h_case_usage_todos', 677031), ('sa_f_h_store', 231794), ('sa_f_h_catalog', 206314), ('sa_f_h_case_data_of', 194014), ('sa_f_h_case_refresh', 142034), ('sa_f_h_case_create_state', 141990), ('sa_f_h_data_params', 111061), ('sa_f_h_case_env_fork', 100880)]
+M3: 937 bodies, 18 hash groups with >1 member; foldable bytes 97889 (0.71% of text)
+M1 new2/tui_wiring.o: text 7589368 B, 1011 fn symbols; p50 4085 p90 18185 p99 56951 max 129614
+  by class: {'crate fn': '5730884 (75.5%)', 'harness h_*': '1580089 (20.8%)', 'deepcopy-helper': '247948 (3.3%)', 'runtime/__sla': '28071 (0.4%)', 'release-helper': '2376 (0.0%)'}
+  top10 9.8%  top50 27.3% ; fns >=64KiB: 5 carry 5.8%
+  top8: [('sa_f_h_case_usage_todos', 129614), ('sa_f_h_case_data_of', 86993), ('sa_f_h_case_create_state', 81035), ('sa_f_h_finish', 73210), ('sa_f_h_case_refresh', 72176), ('sa_f_tw_patch_a', 64809), ('sa_f_h_case_env_fork', 59772), ('sa_f_h_case_candidates', 59750)]
+M3: 1010 bodies, 21 hash groups with >1 member; foldable bytes 74619 (0.98% of text)
+M1 new2/runner_routing.o: text 9087554 B, 1451 fn symbols; p50 2935 p90 18306 p99 33841 max 132791
+  by class: {'crate fn': '8412636 (92.6%)', 'harness h_*': '600998 (6.6%)', 'deepcopy-helper': '58136 (0.6%)', 'runtime/__sla': '15784 (0.2%)'}
+  top10 6.7%  top50 18.7% ; fns >=64KiB: 3 carry 3.2%
+  top8: [('sa_f_main', 132791), ('sa_f_rr_provider_env_names', 82795), ('sa_f_rr_route_of_package', 73859), ('sa_f_h_make_model', 51747), ('sa_f_rr_body_strip_keys', 48304), ('sa_f_json_t_escape_into', 44104), ('sa_f_h_reset', 43724), ('sa_f_rp_apply_body_overlay', 43567)]
+M3: 1450 bodies, 26 hash groups with >1 member; foldable bytes 59331 (0.65% of text)

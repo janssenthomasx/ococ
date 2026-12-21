@@ -1,0 +1,31 @@
+filename_util sa=61473 s=367593 text=72823 dump=0.02 12272 basm=0.02 15380 as=0.03 9556 run=0.01 10396 rc=0 lines=31
+env_util sa=70545 s=405245 text=76919 dump=0.02 12272 basm=0.02 15508 as=0.03 9684 run=0.01 10396 rc=0 lines=8
+json sa=5121469 s=15503586 text=2693318 dump=0.10 33668 basm=0.61 128948 as=0.83 274804 run=0.02 11112 rc=0 lines=18
+base/fuzzy.s: Assembler messages:
+base/fuzzy.s:377: Warning: mnemonic suffix used with `mov'
+base/fuzzy.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+base/fuzzy.s:378: Warning: mnemonic suffix used with `mov'
+base/fuzzy.s:439: Warning: mnemonic suffix used with `mov'
+base/fuzzy.s:501: Warning: mnemonic suffix used with `mov'
+base/fuzzy.s:511: Warning: mnemonic suffix used with `mov'
+fuzzy sa=3025689 s=12903937 text=2378926 dump=0.10 28120 basm=0.46 93788 as=0.70 232740 run=7.24 872164 rc=0 lines=69211
+qr sa=686854 s=3048324 text=556154 dump=0.04 15956 basm=0.12 31296 as=0.23 56532 run=6.21 1784356 rc=0 lines=865
+x25519 sa=279872 s=918026 text=190424 dump=0.05 16240 basm=0.05 20972 as=0.08 21332 run=0.16 10932 rc=0 lines=21
+mime sa=264531 s=1478554 text=306688 dump=0.03 14320 basm=0.08 23916 as=0.12 33492 run=0.05 11096 rc=0 lines=168
+base/tui_input.s: Assembler messages:
+base/tui_input.s:377: Warning: mnemonic suffix used with `mov'
+base/tui_input.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+base/tui_input.s:378: Warning: mnemonic suffix used with `mov'
+base/tui_input.s:439: Warning: mnemonic suffix used with `mov'
+base/tui_input.s:501: Warning: mnemonic suffix used with `mov'
+base/tui_input.s:511: Warning: mnemonic suffix used with `mov'
+tui_input sa=14852963 s=46883376 text=8819224 dump=0.33 67520 basm=1.93 359660 as=2.62 913984 run=2.24 522416 rc=0 lines=8172
+config_load sa=22451521 s=71618329 text=12805405 dump=0.63 119072 basm=2.81 545660 as=3.89 1307064 run=0.90 123068 rc=0 lines=350
+sqlite_store sa=36026441 s=102283447 text=18635979 dump=0.88 170680 basm=4.43 811940 as=9.36 1927376 run=1.12 95832 rc=0 lines=772
+tui_wiring sa=21917472 s=69135863 text=13780382 dump=0.63 123320 basm=3.10 565740 as=3.79 1464264 run=0.79 61808 rc=0 lines=964
+generate_ops BASM FAIL
+error[FnSizeLimitExceeded]: fn-size-guard: error: function 'h_catalog' has 455149 instructions (limit 200000; effective thresholds warn=2000/error=200000)
+  hint: split the function into smaller units, or replace mechanical repetition with a loop or a shared helper
+runner_routing sa=42745466 s=131967054 text=23416710 dump=1.01 210940 basm=5.63 946796 as=11.01 2401104 run=3.40 863820 rc=0 lines=1862
+DONE
+generate_ops sa=90209105 s=273700602 text=48797386 dump=2.37 380924 basm=12.42 1986292 as=15.54 5017664 run=2.05 188928 rc=0 lines=341

@@ -1,0 +1,52 @@
+== config_load: SA insts 508921, glue 426774 (83.9%), helper-def 2376 (0.47%)
+   by kind: {'COPY': (314934, '61.9%', 4706), 'VCOPY': (106651, '21.0%', 779), 'REL': (4999, '1.0%', 1199), 'RELDUP': (190, '0.0%', 16)}
+   sites 6700: p50 4 p90 197 p99 497 max 1653; sites>=64 insts: 1575 carry 374086 insts; sites<16: 4268 carry 22668
+   top types: [('COPY', 'JsonT', 89635), ('VCOPY', 'JsonTField', 59070), ('COPY', 'JsonTField', 55554), ('COPY', '__sla_opt_JsonT', 17395), ('VCOPY', 'JsonT', 14710), ('COPY', 'CfgInfo', 13760), ('COPY', 'JsonmValue', 12974), ('COPY', 'Str', 8560)]
+== env_util: SA insts 1704, glue 537 (31.5%), helper-def 0 (0.00%)
+   by kind: {'COPY': (414, '24.3%', 57), 'VCOPY': (107, '6.3%', 3), 'REL': (16, '0.9%', 12)}
+   sites 72: p50 4 p90 14 p99 39 max 39; sites>=64 insts: 0 carry 0 insts; sites<16: 69 carry 430
+   top types: [('COPY', 'EnvPair', 204), ('COPY', 'Str', 140), ('VCOPY', 'EnvPair', 78), ('COPY', '__sla_opt_Str', 70), ('VCOPY', 'u8', 29), ('REL', 'Str', 10), ('REL', 'Vec<u8>', 3), ('REL', 'Vec<EnvPair>', 3)]
+== filename_util: SA insts 1460, glue 298 (20.4%), helper-def 0 (0.00%)
+   by kind: {'COPY': (212, '14.5%', 53), 'VCOPY': (60, '4.1%', 2), 'REL': (26, '1.8%', 22)}
+   sites 77: p50 4 p90 4 p99 31 max 31; sites>=64 insts: 0 carry 0 insts; sites<16: 75 carry 238
+   top types: [('COPY', 'Str', 212), ('VCOPY', 'Str', 31), ('VCOPY', 'u8', 29), ('REL', 'Str', 20), ('REL', 'Vec<u8>', 3), ('REL', 'Vec<Str>', 3)]
+== fuzzy: SA insts 71044, glue 20460 (28.8%), helper-def 0 (0.00%)
+   by kind: {'COPY': (12081, '17.0%', 2010), 'VCOPY': (7056, '9.9%', 214), 'REL': (1143, '1.6%', 278), 'RELDUP': (180, '0.3%', 52)}
+   sites 2554: p50 4 p90 29 p99 80 max 117; sites>=64 insts: 42 carry 3442 insts; sites<16: 2274 carry 9371
+   top types: [('COPY', 'Str', 7392), ('VCOPY', 'i64', 2465), ('VCOPY', 'FzKeyOpt', 2146), ('COPY', 'FzHeap', 1558), ('VCOPY', 'Str', 1488), ('COPY', 'FzPrepared', 720), ('COPY', 'FzKeyOpt', 700), ('VCOPY', 'u64', 377)]
+== generate_ops: SA insts 2022940, glue 1856114 (91.8%), helper-def 2744 (0.14%)
+   by kind: {'COPY': (1544725, '76.4%', 11067), 'VCOPY': (229804, '11.4%', 1347), 'REL': (74387, '3.7%', 6929), 'RELDUP': (7198, '0.4%', 238)}
+   sites 19581: p50 5 p90 224 p99 1183 max 2343; sites>=64 insts: 4593 carry 1698560 insts; sites<16: 11798 carry 50609
+   top types: [('COPY', 'GoModel', 211757), ('COPY', 'GoSnapshot', 159804), ('COPY', 'JsonT', 143810), ('COPY', 'GoJsonResult', 140300), ('COPY', 'JsonTField', 102046), ('VCOPY', 'JsonTField', 71614), ('COPY', 'AmVideoResultRes', 51552), ('COPY', 'PmdJsonResult', 35630)]
+== json: SA insts 118977, glue 105191 (88.4%), helper-def 2376 (2.00%)
+   by kind: {'COPY': (78670, '66.1%', 639), 'VCOPY': (26273, '22.1%', 214), 'REL': (248, '0.2%', 88)}
+   sites 941: p50 29 p90 224 p99 499 max 509; sites>=64 insts: 395 carry 99734 insts; sites<16: 428 carry 2216
+   top types: [('COPY', 'JsonT', 14972), ('COPY', 'JsonmValue', 12974), ('COPY', 'JsonTField', 8471), ('VCOPY', 'JsonTField', 6654), ('COPY', '__sla_opt_JsonT', 4473), ('COPY', 'JVal', 3743), ('COPY', 'JsonE', 3743), ('VCOPY', 'JsonT', 3510)]
+== mime: SA insts 5888, glue 2173 (36.9%), helper-def 0 (0.00%)
+   by kind: {'COPY': (2078, '35.3%', 267), 'VCOPY': (29, '0.5%', 1), 'REL': (66, '1.1%', 54)}
+   sites 322: p50 4 p90 14 p99 14 max 29; sites>=64 insts: 0 carry 0 insts; sites<16: 321 carry 2144
+   top types: [('COPY', '__sla_opt_Str', 1414), ('COPY', 'Str', 664), ('REL', 'Str', 48), ('VCOPY', 'u8', 29), ('REL', 'Vec<u8>', 18)]
+== qr: SA insts 16780, glue 5733 (34.2%), helper-def 0 (0.00%)
+   by kind: {'COPY': (4301, '25.6%', 124), 'VCOPY': (1189, '7.1%', 41), 'REL': (243, '1.4%', 74)}
+   sites 239: p50 4 p90 84 p99 84 max 86; sites>=64 insts: 45 carry 3782 insts; sites<16: 146 carry 531
+   top types: [('COPY', 'QrGrid', 3696), ('VCOPY', 'i64', 551), ('VCOPY', 'u8', 435), ('COPY', 'Str', 288), ('VCOPY', 'i1', 203), ('COPY', 'QrResult', 159), ('COPY', 'QrBest', 86), ('COPY', 'QrTextResult', 72)]
+== runner_routing: SA insts 948560, glue 856304 (90.3%), helper-def 2772 (0.29%)
+   by kind: {'COPY': (717554, '75.6%', 6353), 'VCOPY': (133829, '14.1%', 749), 'REL': (4845, '0.5%', 1914), 'RELDUP': (76, '0.0%', 4)}
+   sites 9020: p50 4 p90 197 p99 994 max 1023; sites>=64 insts: 3126 carry 825587 insts; sites<16: 5672 carry 24075
+   top types: [('COPY', 'RrVal', 260828), ('COPY', 'RrOut', 200788), ('COPY', 'RrField', 140067), ('VCOPY', 'RrVal', 52118), ('VCOPY', 'RrField', 51230), ('COPY', 'JsonmValue', 12974), ('COPY', 'JsonT', 12214), ('COPY', 'Str', 12044)]
+== sqlite_store: SA insts 815888, glue 721698 (88.5%), helper-def 2744 (0.34%)
+   by kind: {'COPY': (608294, '74.6%', 6504), 'VCOPY': (106514, '13.1%', 833), 'REL': (6148, '0.8%', 1270), 'RELDUP': (742, '0.1%', 83)}
+   sites 8690: p50 8 p90 224 p99 1210 max 1283; sites>=64 insts: 1649 carry 633659 insts; sites<16: 5394 carry 29504
+   top types: [('COPY', 'SqMessage', 62504), ('COPY', 'SqGetMessageRes', 32916), ('COPY', 'SqSessionRes', 31280), ('COPY', 'JsonT', 27383), ('COPY', 'JsonTField', 21079), ('COPY', 'SqMessageRes', 19968), ('COPY', 'SqMessageOfJsonRes', 18240), ('COPY', 'SqMessageListRes', 17962)]
+== tui_input: SA insts 348008, glue 226467 (65.1%), helper-def 0 (0.00%)
+   by kind: {'COPY': (193733, '55.7%', 4459), 'VCOPY': (17773, '5.1%', 218), 'REL': (13589, '3.9%', 579), 'RELDUP': (1372, '0.4%', 109)}
+   sites 5365: p50 4 p90 97 p99 1402 max 1625; sites>=64 insts: 780 carry 198420 insts; sites<16: 4279 carry 18750
+   top types: [('COPY', 'TiState', 92532), ('COPY', 'Str', 14216), ('COPY', 'TiOption', 14065), ('COPY', 'TiStepOut', 12072), ('COPY', 'TiHistoryEntry', 11715), ('COPY', 'TiAction', 8343), ('COPY', 'TiSnapshot', 7242), ('REL', 'TiState', 6760)]
+== tui_wiring: SA insts 516000, glue 444351 (86.1%), helper-def 1028 (0.20%)
+   by kind: {'COPY': (284305, '55.1%', 4898), 'VCOPY': (98799, '19.1%', 649), 'REL': (51655, '10.0%', 1883), 'RELDUP': (9592, '1.9%', 212)}
+   sites 7642: p50 4 p90 187 p99 641 max 2399; sites>=64 insts: 1418 carry 384695 insts; sites<16: 5198 carry 24642
+   top types: [('VCOPY', 'TwSession', 42897), ('COPY', 'TwMsg', 22753), ('COPY', 'TwJson', 16235), ('COPY', 'TwPluginEventRes', 14497), ('COPY', 'TwSession', 12900), ('COPY', 'TwDriveExecRes', 12636), ('COPY', 'Str', 10804), ('REL', 'TwWorld', 10375)]
+== x25519: SA insts 7329, glue 2471 (33.7%), helper-def 0 (0.00%)
+   by kind: {'COPY': (1656, '22.6%', 113), 'VCOPY': (58, '0.8%', 2), 'REL': (757, '10.3%', 99)}
+   sites 214: p50 9 p90 20 p99 94 max 94; sites>=64 insts: 3 carry 282 insts; sites<16: 149 carry 885
+   top types: [('COPY', 'Fe', 1040), ('REL', 'Fe', 630), ('COPY', 'LadderState', 282), ('COPY', 'Str', 208), ('COPY', '__sla_res_Str__Str', 126), ('REL', 'LadderState', 80), ('VCOPY', 'u8', 29), ('VCOPY', 'i64', 29)]

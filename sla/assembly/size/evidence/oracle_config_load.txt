@@ -1,0 +1,350 @@
+== names
+action write -> edit / write
+action patch -> edit / patch
+action apply_patch -> edit / apply_patch
+action task -> subagent / task
+action bash -> shell / bash
+action experimental_image_generate -> generate_image / generate_image
+action experimental_video_generate -> generate_video / generate_video
+action read -> read / read
+provider azure-cognitive-services -> azure
+provider google-vertex-anthropic -> google-vertex
+provider openai -> openai
+== substitute
+subst env-only {"shell":"alpha","x":"","y":""} refs=[]
+subst env-escaped-needed {"shell":"a\\"b","file":"s3cr3t"} refs=[/tmp/ae7-cl/home/secret.txt]
+subst env-raw-ok {"shell":"alpha","file":"s3cr3t"} refs=[/tmp/ae7-cl/home/secret.txt]
+subst file-relative prefix inner-content suffix refs=[/tmp/ae7-cl/home/sub/inner.txt]
+subst file-home s3cr3t refs=[/tmp/ae7-cl/home/secret.txt]
+subst file-absolute s3cr3t refs=[/tmp/ae7-cl/home/secret.txt]
+subst file-missing  and alpha refs=[/tmp/ae7-cl/home/nope.txt]
+subst file-comment // {file:secret.txt}\n{"a":1} refs=[]
+subst file-comment-indent    // see {file:secret.txt} here\n{"a":2} refs=[]
+subst empty-tokens {env:} {file:} {env} {file} refs=[]
+subst unterminated {env:A and {file:secret.txt refs=[]
+subst env-backslash {"x":"x\\\\y","f":"s3cr3t"} refs=[/tmp/ae7-cl/home/secret.txt]
+subst env-newline {"x":"line1\\nline2","f":"s3cr3t"} refs=[/tmp/ae7-cl/home/secret.txt]
+subst file-dotdot s3cr3t refs=[/tmp/ae7-cl/home/secret.txt]
+subst plain no tokens here refs=[]
+== normalize
+norm empty {}
+norm nonobject-array {}
+d invalid:$:rejected configuration because its root is not an object
+norm nonobject-string {}
+d invalid:$:rejected configuration because its root is not an object
+norm unsupported-keys {"shell":"zsh"}
+d unsupported:logLevel:omitted unsupported legacy setting
+d unsupported:server:omitted unsupported legacy setting
+d unsupported:subagent_depth:omitted unsupported legacy setting
+d unsupported:layout:omitted unsupported legacy setting
+norm selection-diag {"agents":{"b":{"model":{"providerID":"p","model":"m"}},"a":{},"c":{"mode":"primary"}},"commands":{}}
+d unsupported:agent.a.name:omitted unsupported legacy setting
+d unsupported:agent.a.model:omitted unsupported legacy model reference
+d unsupported:agent.a.variant:omitted unsupported legacy model variant
+d unsupported:agent.b.variant:omitted unsupported legacy model variant
+d unsupported:command.d.model:omitted unsupported legacy model reference
+d invalid:commands.d:skipped malformed recognized value
+norm provider-diag {"providers":{"p1":{"models":{"m1":{},"m2":{"disabled":true}}}}}
+d unsupported:provider.p1.id:omitted unsupported legacy setting
+d unsupported:provider.p1.whitelist:omitted unsupported legacy setting
+d unsupported:provider.p1.blacklist:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.release_date:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.attachment:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.reasoning:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.temperature:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.experimental:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.status:omitted unsupported legacy setting
+d unsupported:provider.p1.models.m1.interleaved:omitted unsupported legacy setting
+norm native-atomic-invalid {"share":"auto","update":"disable","snapshots":true}
+d invalid:snapshots:skipped malformed recognized value
+d invalid:update:skipped malformed recognized value
+d invalid:share:skipped malformed recognized value
+d invalid:media:skipped malformed recognized value
+norm legacy-atomics {"media":{"image":{"auto_resize":true}},"update":"notify","snapshots":false}
+norm prefer-conflict {"media":{"image":{}},"snapshots":true,"update":"auto","share":"manual"}
+d conflict:snapshots:retained native value over legacy value
+d conflict:update:retained native value over legacy value
+d conflict:share:retained native value over legacy value
+d conflict:media:retained native value over legacy value
+norm merge-reference-command {"references":{"a":"y","b":"z"},"commands":{"c1":{"template":"native"},"c2":{"template":"t2"}}}
+d conflict:references.a:retained native value over legacy value
+d invalid:commands.bad:skipped malformed recognized value
+d conflict:commands.c1:retained native value over legacy value
+norm provider-migrate {"providers":{"openai":{"models":{"gpt":{"limit":{"context":1000,"input":500,"output":100},"variants":[{"settings":{"reasoningEffort":"low"},"id":"fast","body":{"custom":1}}],"capabilities":{"tools":true,"input":["text"],"output":["text"]},"settings":{"baseURL":"https://m.example.com","apiKey":"mk"},"modelID":"gpt-x","package":"aisdk:@ai-sdk/openai-compatible","body":{"extra":2},"cost":[{"input":1,"output":2,"cache":{"read":0.1,"write":0.2}},{"tier":{"type":"context","size":200000},"input":3,"output":4,"cache":{}}],"disabled":true}},"compatibility":{"supportsPromptCacheKey":true},"settings":{"apiKey":"k","temperature":0.5,"baseURL":"https://api.example.com"},"env":["OPENAI_KEY"],"package":"aisdk:@ai-sdk/openai","headers":{"X":"1"},"body":{"a":1}}}}
+norm provider-azure {"providers":{"azure":{"settings":{"apiKey":"k","baseURL":"https://${AZURE_COGNITIVE_SERVICES_RESOURCE_NAME}.cognitiveservices.azure.com/openai"},"env":["OTHER"],"package":"aisdk:@ai-sdk/openai-compatible"}}}
+norm provider-azure-api {"providers":{"azure":{"settings":{"baseURL":"https://custom.example.com"},"env":[],"package":"aisdk:@ai-sdk/openai-compatible"}}}
+norm provider-vertex {"providers":{"google-vertex":{"models":{"claude":{"name":"Claude","package":"aisdk:@ai-sdk/google-vertex/anthropic"},"other":{"package":"custom"}}}}}
+norm provider-alias-blocked {"providers":{"azure":{"name":"native"}}}
+norm provider-invalid {"providers":{"good":{"env":["A"]},"native-good":{"name":"N"}}}
+d invalid:provider.bad1.options.headers:skipped malformed recognized value
+d invalid:provider.bad2.options.body:skipped malformed recognized value
+d invalid:providers.native-bad:skipped malformed recognized value
+norm provider-package-prefix {"providers":{"p":{"package":"@opencode/ai/custom"}}}
+norm agents-merge {"agents":{"build":{"model":{"providerID":"openai","model":"gpt","variant":"fast"},"system":"be helpful"},"plan":{"mode":"primary","description":"p"},"title":{"model":{"providerID":"openai","model":"gpt-mini"},"description":"t"},"extra":{"description":"e"}}}
+d conflict:agents.build:retained native value over legacy value
+d conflict:agents.build:retained native value over legacy value
+norm agents-small-bad {"agents":{"a":{"description":"a"}}}
+d unsupported:small_model:omitted unsupported legacy model reference
+norm agents-small-nonstring {}
+d invalid:small_model:skipped malformed recognized value
+norm tools-permission {"permissions":[{"action":"1","resource":"*","effect":"allow"},{"action":"2","resource":"*","effect":"allow"},{"action":"10","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"allow"},{"action":"shell","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"allow"},{"action":"subagent","resource":"*","effect":"deny"},{"action":"subagent","resource":"a","effect":"ask"},{"action":"generate_image","resource":"*","effect":"allow"}]}
+d invalid:tools.bad:skipped malformed recognized value
+d invalid:permission.task.1:skipped malformed recognized value
+d invalid:permission.weird:skipped malformed recognized value
+norm permission-string {"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"generate_video","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"}]}
+norm permission-invalid {}
+d invalid:tools:skipped malformed recognized value
+d invalid:permission:skipped malformed recognized value
+norm plugins-skills {"plugins":["pkg-a",{"package":"pkg-b","options":{"opt":1}},{"package":"pkg-c"},"native"],"skills":["/a","/b","https://x"]}
+d invalid:plugin.3:skipped malformed recognized value
+d invalid:plugin.4:skipped malformed recognized value
+d invalid:skills.urls.1:skipped malformed recognized value
+d invalid:skills.paths.1:skipped malformed recognized value
+norm plugins-present-empty {"plugins":[]}
+norm model-selection {"model":{"providerID":"azure","model":"gpt","variant":"v1"}}
+norm model-selection-object {"model":{"providerID":"openai","model":"gpt","variant":"fast"}}
+norm model-selection-bad {}
+d invalid:model:skipped malformed recognized value
+norm model-selection-variant-bad {}
+d invalid:model:skipped malformed recognized value
+norm agent-entry-legacy {"agents":{"coder":{"permissions":[{"action":"edit","resource":"*","effect":"deny"},{"action":"shell","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"}],"request":{"body":{"custom_opt":1,"my_custom":"yes","permissions":[{"action":"x","resource":"*","effect":"allow"}],"temperature":0.7,"top_p":0.9,"existing":1},"headers":{"A":"b"}},"color":"#aaaaaa","steps":10,"disabled":true,"system":"sys","model":{"providerID":"openai","model":"gpt","variant":"fast"}}}}
+norm agent-entry-native {"agents":{"coder":{"permissions":[{"action":"generate_image","resource":"*","effect":"ask"}],"model":{"providerID":"openai","model":"gpt"},"system":"sys"}}}
+norm agent-entry-legacy-color-ok {"agents":{"a":{"color":"#a1B2c3","disabled":false,"steps":3}}}
+norm commands-variant {"commands":{"go":{"model":{"providerID":"openai","model":"gpt","variant":"fast"},"template":"run"},"bad":{"template":"x"},"native":{"model":{"providerID":"openai","model":"gpt"},"template":"n"}}}
+d unsupported:command.bad.model:omitted unsupported legacy model reference
+norm policies-generated {"policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"openai","effect":"allow"},{"action":"provider.use","resource":"azure","effect":"allow"},{"action":"provider.use","resource":"google","effect":"deny"},{"action":"mcp.use","resource":"server1","effect":"allow"},{"action":"skill.use","resource":"s1","effect":"deny"},{"action":"plugin.use","resource":"p1","effect":"allow"},{"action":"integration.use","resource":"other:x","effect":"allow"},{"action":"tool.use","resource":"bash","effect":"deny"}]}
+d invalid:enabled_providers.2:skipped malformed recognized value
+d invalid:experimental.policies.4:skipped malformed recognized value
+norm policies-empty-enabled {"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}
+norm policies-enabled-nonarray {}
+d invalid:enabled_providers:skipped malformed recognized value
+norm instructions-recovery {"permissions":[{"action":"read","resource":"*","effect":"allow"}],"skills":["s1"],"instructions":["a","b"]}
+d invalid:instructions.1:skipped malformed recognized value
+d invalid:skills.1:skipped malformed recognized value
+d invalid:permissions.1:skipped malformed recognized value
+d invalid:permissions.2:skipped malformed recognized value
+d invalid:permissions.3:skipped malformed recognized value
+norm collection-roots {}
+d invalid:references:skipped malformed recognized value
+d invalid:commands:skipped malformed recognized value
+d invalid:providers:skipped malformed recognized value
+d invalid:references:skipped malformed recognized value
+d invalid:commands:skipped malformed recognized value
+d invalid:agents:skipped malformed recognized value
+d invalid:providers:skipped malformed recognized value
+norm compaction-legacy {"compaction":{"keep":{"tokens":1000},"buffer":"50%"}}
+d unsupported:compaction.tail_turns:omitted unsupported legacy setting
+d unsupported:compaction.prune:omitted unsupported legacy setting
+d conflict:compaction.buffer:retained native value over legacy value
+norm compaction-conflict {"compaction":{"keep":{"tokens":2000},"buffer":300}}
+d conflict:compaction.keep.tokens:retained native value over legacy value
+d conflict:compaction.buffer:retained native value over legacy value
+norm compaction-buffer-bad {}
+d invalid:compaction.buffer:skipped malformed recognized value
+norm compaction-second {"compaction":{"auto":true,"keep":{"tokens":500},"buffer":"25.5%"}}
+d invalid:compaction.background:skipped malformed recognized value
+norm compaction-empty {}
+norm mcp-legacy {"mcp":{"timeout":{"startup":1000,"execution":2000},"servers":{"server1":{"timeout":{"startup":5000,"catalog":5000,"execution":5000},"oauth":{"client_id":"cid","client_secret":"sec","scope":"s","callback_port":8080,"redirect_uri":"https://r"},"disabled":true,"type":"local","command":["run"]}}}}
+d unsupported:mcp.server2:omitted enabled-only legacy MCP entry
+d invalid:mcp.timeout.catalog:skipped malformed recognized value
+norm mcp-native {"experimental":{"todo":true},"mcp":{"timeout":{"startup":3000,"catalog":3000,"execution":3000},"servers":{"remote1":{"timeout":{"startup":100},"type":"remote","url":"https://x"}}}}
+d conflict:mcp.timeout.catalog:retained native value over legacy value
+d conflict:mcp.timeout.execution:retained native value over legacy value
+norm mcp-reserved {"mcp":{"servers":{"timeout":{"type":"remote","url":"https://y"},"servers":{"type":"local","command":["x"]}}}}
+norm mcp-conflict {"mcp":{"servers":{"s1":{"type":"local","command":["b"]}}}}
+d conflict:mcp.servers.s1:retained native value over legacy value
+norm mcp-timeout-only {"mcp":{"timeout":{"catalog":4000,"execution":4000}}}
+norm mcp-timeout-invalid {"experimental":{"todo":false}}
+d invalid:experimental.mcp_timeout:skipped malformed recognized value
+norm mcp-server-invalid {}
+d invalid:mcp.servers.bad:skipped malformed recognized value
+d invalid:mcp.servers.badtimeout:skipped malformed recognized value
+norm mcp-oauth-snake {"mcp":{"servers":{"s":{"oauth":{"client_id":"camel"},"type":"remote","url":"https://x"}}}}
+norm formatter-lsp {"lsp":{"ts":{"command":["tsserver"],"extensions":[".ts"],"env":{"A":"b"},"initialization":{}},"off":{"disabled":true}},"formatter":{"prettier":{"disabled":false,"command":["prettier"],"extensions":[".js"],"environment":{"A":"b"}}}}
+d invalid:formatter.bad:skipped malformed recognized value
+d invalid:formatter.bad2:skipped malformed recognized value
+d invalid:lsp.bad:skipped malformed recognized value
+norm formatter-bool {"formatter":true,"lsp":false}
+norm formatter-all-bad {}
+d invalid:formatter.bad:skipped malformed recognized value
+d invalid:lsp.bad:skipped malformed recognized value
+norm experimental-watcher {"experimental":{"todo":true},"watcher":{"ignore":["node_modules","dist"]}}
+d unsupported:experimental.disable_paste_summary:omitted unsupported legacy setting
+d unsupported:experimental.batch_tool:omitted unsupported legacy setting
+d removed:experimental.automations:Use the top-level automations setting. Automations are enabled by default.
+d removed:experimental.schedules:Use the top-level automations setting. Automations are enabled by default.
+d invalid:watcher.ignore.1:skipped malformed recognized value
+d invalid:identities:skipped malformed recognized value
+d invalid:skills:skipped malformed recognized value
+d invalid:mcp:skipped malformed recognized value
+norm watcher-bad {"watcher":{}}
+d invalid:watcher.ignore:skipped malformed recognized value
+norm atomic-fields {"enterprise":{"url":"https://e.example.com"},"warming":{"prompt":"hi","interval":"300000 millis","duration":"5400000 millis"},"worktree":{"directory":"/tmp/wt"},"websearch":{"provider":"exa"},"media":{"image":{"auto_resize":true,"max_width":100}}}
+d invalid:tool_output:skipped malformed recognized value
+norm atomic-invalid {}
+d invalid:media:skipped malformed recognized value
+d invalid:tool_output:skipped malformed recognized value
+d invalid:websearch:skipped malformed recognized value
+d invalid:worktree:skipped malformed recognized value
+d invalid:warming:skipped malformed recognized value
+d invalid:enterprise:skipped malformed recognized value
+norm warming-auto {"warming":{"interval":"auto","duration":"30000 millis"}}
+norm websearch-false {"enterprise":{},"media":{},"websearch":false}
+norm entry-schemas {"references":{"repo":{"repository":"https://github.com/x/y","branch":"main","hidden":true},"local":{"path":"/tmp/ref","description":"d"},"plain":"https://example.com"},"identities":{"corp":{"type":"oidc","name":"Corp","issuer":"https://i","client_id":"cid","token":"access","callback_port":8080},"cmd":{"type":"command","name":"Cmd","command":["get-token"]}},"plugins":["pkg",{"package":"p2","options":{"a":1}}],"commands":{"go":{"model":{"providerID":"openai","model":"gpt"},"template":"run","description":"d","agent":"build","subagent":true}}}
+d invalid:commands.bad:skipped malformed recognized value
+d invalid:plugins.2:skipped malformed recognized value
+d invalid:plugins.3:skipped malformed recognized value
+d invalid:identities.bad:skipped malformed recognized value
+d invalid:references.bad:skipped malformed recognized value
+norm deep-experimental {"experimental":{"todo":true,"video_generate":{"model":"openai/sora","duration":10},"image_generate":true,"subagent_depth":2,"location_idle_timeout":"600000 millis"}}
+d invalid:experimental.all_flags:skipped malformed recognized value
+d invalid:experimental.machine_relays:skipped malformed recognized value
+norm deep-experimental-empty {}
+norm deep-experimental-unknown-only {}
+norm deep-agents {"agents":{"good":{"permissions":[{"action":"read","resource":"*","effect":"allow"}],"request":{"headers":{"A":"b"},"body":{}},"model":{"providerID":"openai","model":"gpt"},"system":"s","mode":"primary","color":"#abcdef","steps":5},"badcolor":{"system":"s"}}}
+d invalid:agents.badmode:skipped malformed recognized value
+d invalid:agents.badsteps:skipped malformed recognized value
+d invalid:agents.notobject:skipped malformed recognized value
+norm deep-providers {"providers":{"openai":{"models":{"gpt":{"limit":{"context":1000,"input":500},"variants":[{"settings":{"temperature":0.5},"id":"fast","headers":{"A":"b"}}],"capabilities":{"tools":true,"freeform":["text","regex"],"input":["text"],"reasoning":{"supported":true,"toggle":true,"effort":["low","high"],"budget":{"min":100,"max":1000}}},"modelID":"gpt-x","releaseDate":"2024-01-15","cost":[{"input":1,"output":2}],"realtime":{"protocol":"webrtc","transports":["webrtc"],"auth":"ephemeral"}}},"compatibility":{"requireReasoning":true,"maxTokensField":"max_tokens","cacheFormat":"anthropic","mediaInput":"assets"},"settings":{"timeout":1000,"headerTimeout":false,"transport":"websocket","tls":{"cert":"c","key":"k"},"compaction":{"type":"summary"},"cache":{"ttl":"5m","warming":true},"encoding":"gzip","custom":1},"name":"OpenAI","env":["OPENAI_KEY"],"package":"aisdk:@ai-sdk/openai","headers":{"X":"1"},"discovery":{"format":"openai","path":"/v1/models"}}}}
+norm deep-providers-invalid {"providers":{"good":{"name":"Good"}}}
+d invalid:providers.bad:skipped malformed recognized value
+d invalid:providers.badmodel:skipped malformed recognized value
+norm deep-model-variants-legacy {"providers":{"p":{"models":{"m":{"variants":[{"id":"fast","settings":{"temperature":0.5}},{"id":"slow","settings":{"temperature":0.1},"headers":{"A":"b"}}]}}}}}
+norm deep-model-cost-bad {"providers":{}}
+d invalid:providers.p:skipped malformed recognized value
+norm scalars {"$schema":"https://example.com/schema.json","shell":"zsh","default_agent":"build","username":"user","timezone":"UTC","automations":true}
+norm scalars-invalid {}
+d invalid:$schema:skipped malformed recognized value
+d invalid:shell:skipped malformed recognized value
+d invalid:default_agent:skipped malformed recognized value
+d invalid:username:skipped malformed recognized value
+d invalid:timezone:skipped malformed recognized value
+d invalid:automations:skipped malformed recognized value
+norm dup-keys {"shell":"second"}
+== parse
+parse valid info={"shell":"zsh","model":{"providerID":"openai","model":"gpt"}} refs=[]
+parse jsonc info={"shell":"bash"} refs=[]
+parse malformed info=- refs=[]
+sd src-malformed invalid:$:rejected malformed JSON or JSONC document
+parse nonobject info=- refs=[]
+sd src-nonobject invalid:$:rejected configuration because its root is not an object
+parse legacy info={"permissions":[{"action":"shell","resource":"*","effect":"deny"}],"snapshots":true} refs=[]
+parse env-file info={"shell":"alpha","username":"s3cr3t"} refs=[/tmp/ae7-cl/home/secret.txt]
+parse decode-diag info={} refs=[]
+sd src-decode-diag invalid:update:skipped malformed recognized value
+sd src-decode-diag invalid:shell:skipped malformed recognized value
+parse empty info=- refs=[]
+sd src-empty invalid:$:rejected malformed JSON or JSONC document
+== load_file
+load_file explicit refs=[/tmp/ae7-cl/explicit.json,/tmp/ae7-cl/home/secret.txt]
+entry doc path=/tmp/ae7-cl/explicit.json info={"username":"explicit-user","instructions":["s3cr3t"]}
+load_file missing refs=[]
+load_file directory raised /tmp/ae7-cl/global: Is a directory
+load_file under-file refs=[]
+== load_directory
+load_dir global refs=[/tmp/ae7-cl/global/opencode.json,/tmp/ae7-cl/global/opencode.jsonc]
+entry doc path=/tmp/ae7-cl/global/opencode.json info={"shell":"global-shell","experimental":{"project_overlay":true}}
+entry doc path=/tmp/ae7-cl/global/opencode.jsonc info={"default_agent":"global-agent"}
+entry dir path=/tmp/ae7-cl/global
+load_dir absent refs=[]
+entry dir path=/tmp/ae7-cl/absent
+== overlay
+overlay none false
+overlay env-on true
+overlay env-off false
+overlay env-all true
+overlay env-all-off-project-on true
+overlay env-last-wins false
+overlay env-spaces true
+overlay experimental true
+overlay experimental-last false
+overlay all-flags true
+overlay all-flags-then-off false
+overlay experimental-beats-all-flags false
+overlay directory-only false
+== load
+load full
+entry doc path=/tmp/ae7-cl/system/opencode.jsonc info={"policies":[{"action":"tool.use","resource":"bash","effect":"allow"}]}
+entry doc path=/tmp/ae7-cl/system/opencode.json info={"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}
+entry doc path=/tmp/ae7-cl/global/opencode.json info={"shell":"global-shell","experimental":{"project_overlay":true}}
+entry doc path=/tmp/ae7-cl/global/opencode.jsonc info={"default_agent":"global-agent"}
+entry dir path=/tmp/ae7-cl/global
+entry doc path=/tmp/ae7-cl/explicit.json info={"username":"explicit-user","instructions":["s3cr3t"]}
+entry doc path=/tmp/ae7-cl/direct1.json info={"timezone":"Europe/Berlin"}
+entry doc path=/tmp/ae7-cl/proj/.opencode/opencode.json info={"shell":"project-shell","model":{"providerID":"openai","model":"gpt"}}
+entry dir path=/tmp/ae7-cl/proj/.opencode
+entry doc path=/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5/opencode.json info={"default_agent":"overlay-agent"}
+entry dir path=/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5
+entry doc path=- info={"username":"content-user"}
+entry doc path=/tmp/ae7-cl/system/opencode.json info={"shell":"sys-shell"}
+entry doc path=/tmp/ae7-cl/system/opencode.jsonc info={"username":"sysuser"}
+entry dir path=/tmp/ae7-cl/system
+config {"shell":"sys-shell","model":{"providerID":"openai","model":"gpt"},"default_agent":"overlay-agent","username":"sysuser","timezone":"Europe/Berlin","policies":[{"action":"tool.use","resource":"bash","effect":"allow"},{"action":"provider.use","resource":"*","effect":"deny"}],"instructions":["s3cr3t"],"experimental":{"project_overlay":true}}
+refs [/tmp/ae7-cl/system/opencode.json,/tmp/ae7-cl/system/opencode.jsonc,/tmp/ae7-cl/global/opencode.json,/tmp/ae7-cl/global/opencode.jsonc,/tmp/ae7-cl/explicit.json,/tmp/ae7-cl/home/secret.txt,/tmp/ae7-cl/direct1.json,/tmp/ae7-cl/proj/.opencode/opencode.json,/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5/opencode.json]
+load overlay-off
+entry doc path=/tmp/ae7-cl/system/opencode.jsonc info={"policies":[{"action":"tool.use","resource":"bash","effect":"allow"}]}
+entry doc path=/tmp/ae7-cl/system/opencode.json info={"policies":[{"action":"provider.use","resource":"*","effect":"deny"}]}
+entry doc path=/tmp/ae7-cl/global/opencode.json info={"shell":"global-shell","experimental":{"project_overlay":true}}
+entry doc path=/tmp/ae7-cl/global/opencode.jsonc info={"default_agent":"global-agent"}
+entry dir path=/tmp/ae7-cl/global
+entry doc path=/tmp/ae7-cl/explicit.json info={"username":"explicit-user","instructions":["s3cr3t"]}
+entry doc path=/tmp/ae7-cl/direct1.json info={"timezone":"Europe/Berlin"}
+entry doc path=/tmp/ae7-cl/proj/.opencode/opencode.json info={"shell":"project-shell","model":{"providerID":"openai","model":"gpt"}}
+entry dir path=/tmp/ae7-cl/proj/.opencode
+entry doc path=/tmp/ae7-cl/system/opencode.json info={"shell":"sys-shell"}
+entry doc path=/tmp/ae7-cl/system/opencode.jsonc info={"username":"sysuser"}
+entry dir path=/tmp/ae7-cl/system
+config {"shell":"sys-shell","model":{"providerID":"openai","model":"gpt"},"default_agent":"global-agent","username":"sysuser","timezone":"Europe/Berlin","policies":[{"action":"tool.use","resource":"bash","effect":"allow"},{"action":"provider.use","resource":"*","effect":"deny"}],"instructions":["s3cr3t"],"experimental":{"project_overlay":true}}
+refs [/tmp/ae7-cl/system/opencode.json,/tmp/ae7-cl/system/opencode.jsonc,/tmp/ae7-cl/global/opencode.json,/tmp/ae7-cl/global/opencode.jsonc,/tmp/ae7-cl/explicit.json,/tmp/ae7-cl/home/secret.txt,/tmp/ae7-cl/direct1.json,/tmp/ae7-cl/proj/.opencode/opencode.json]
+load minimal
+config {}
+refs []
+load system-not-dir
+entry doc path=/tmp/ae7-cl/global/opencode.json info={"shell":"global-shell","experimental":{"project_overlay":true}}
+entry doc path=/tmp/ae7-cl/global/opencode.jsonc info={"default_agent":"global-agent"}
+entry dir path=/tmp/ae7-cl/global
+entry doc path=/tmp/ae7-cl/explicit.json info={"username":"explicit-user","instructions":["s3cr3t"]}
+entry doc path=/tmp/ae7-cl/direct1.json info={"timezone":"Europe/Berlin"}
+entry doc path=/tmp/ae7-cl/proj/.opencode/opencode.json info={"shell":"project-shell","model":{"providerID":"openai","model":"gpt"}}
+entry dir path=/tmp/ae7-cl/proj/.opencode
+entry doc path=/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5/opencode.json info={"default_agent":"overlay-agent"}
+entry dir path=/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5
+config {"shell":"project-shell","model":{"providerID":"openai","model":"gpt"},"default_agent":"overlay-agent","username":"explicit-user","timezone":"Europe/Berlin","instructions":["s3cr3t"],"experimental":{"project_overlay":true}}
+refs [/tmp/ae7-cl/global/opencode.json,/tmp/ae7-cl/global/opencode.jsonc,/tmp/ae7-cl/explicit.json,/tmp/ae7-cl/home/secret.txt,/tmp/ae7-cl/direct1.json,/tmp/ae7-cl/proj/.opencode/opencode.json,/tmp/ae7-cl/config/project/16745a30d76d98a6fae2991e4c48d483a13189e5/opencode.json]
+load raised /tmp/ae7-cl/global: Is a directory
+== sanitize
+san full {"providers":{"openai":{"settings":{"temperature":0.5},"models":{"gpt":{"settings":{"temperature":0.7},"variants":[{"id":"fast","settings":{"effort":"low"}}]}}}},"model":"openai/gpt","default_agent":"build","compaction":{"auto":true},"tool_output":{"max_lines":10},"media":{"image":{}},"warming":true,"agents":{"coder":{"model":"openai/gpt","system":"s","mode":"primary","hidden":false,"color":"#abcdef","steps":5,"disabled":false,"permissions":[{"action":"edit","resource":"*","effect":"deny"},{"action":"bash","resource":"*","effect":"ask"}]}},"mcp":{"servers":{"remote1":{"type":"remote","url":"https://x"}}},"policies":[{"action":"tool.use","resource":"bash","effect":"deny"}],"websearch":{"provider":"exa"}}
+remote full {"model":{"providerID":"openai","model":"gpt"},"default_agent":"build","policies":[{"action":"tool.use","resource":"bash","effect":"deny"}],"agents":{"coder":{"model":{"providerID":"openai","model":"gpt"},"system":"s","mode":"primary","hidden":false,"color":"#abcdef","steps":5,"disabled":false,"permissions":[{"action":"edit","resource":"*","effect":"deny"},{"action":"bash","resource":"*","effect":"ask"}]}},"media":{"image":{}},"tool_output":{"max_lines":10},"mcp":{"servers":{"remote1":{"type":"remote","url":"https://x"}}},"compaction":{"auto":true},"websearch":{"provider":"exa"},"warming":true,"providers":{"openai":{"settings":{"temperature":0.5},"models":{"gpt":{"settings":{"temperature":0.7},"variants":[{"id":"fast","settings":{"effort":"low"}}]}}}}}
+san strict-providers none
+remote strict-providers none
+san strict-model none
+remote strict-model none
+san strict-mcp-type none
+remote strict-mcp-type none
+san strict-mcp-nourl none
+remote strict-mcp-nourl none
+san strict-websearch none
+remote strict-websearch none
+san strict-policies none
+remote strict-policies none
+san nonobject none
+remote nonobject none
+san own-model-only {"providers":{"openai":{}},"agents":{"a":{"model":{"providerID":"openai","model":"gpt","variant":"fast"}}}}
+remote own-model-only {"agents":{"a":{"model":{"providerID":"openai","model":"gpt","variant":"fast"}}},"providers":{"openai":{}}}
+san lenient {"warming":{"prompt":"hi"}}
+remote lenient {"warming":{"prompt":"hi"}}
+san empty {}
+remote empty {}
+== entries
+suppliers [google=https://b.example.com,openai=https://b.example.com,anthropic=https://a.example.com]
+entry_info {"policies":[{"action":"tool.use","resource":"bash","effect":"deny"}],"providers":{"openai":{},"anthropic":{}}}
+entry_info {"providers":{"openai":{},"google":{}}}
+entry_info -
+entry_info {"providers":{"openai":{},"google":{}}}
+entry_info {"policies":[{"action":"tool.use","resource":"bash","effect":"deny"}],"providers":{"openai":{},"anthropic":{}}}
+entry wellknown id=https://a.example.com info={"policies":[{"action":"tool.use","resource":"bash","effect":"deny"}]}
+entry doc path=/x.json info={"providers":{"openai":{},"google":{}}}
+entry dir path=/x
+entry wellknown id=https://b.example.com info={}
+entry integration id=console org=org info={"policies":[{"action":"tool.use","resource":"bash","effect":"deny"}]}
+== done
