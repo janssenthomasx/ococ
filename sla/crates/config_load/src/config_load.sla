@@ -1952,7 +1952,7 @@ fn cl_norm_head(fields: &Vec<JsonTField>,
 fn cl_norm_maps(fields: &Vec<JsonTField>,
                 diags: &Vec<CfgDiagnostic>) -> void {
     let maps: Vec<Str> = cl_lit_list("agent|mode|command");
-    i = 0;
+    let i: i64 = 0;
     while i < len(maps) {
         let map_name: Str = maps[i];
         match cl_assoc(fields, map_name) {
@@ -2182,7 +2182,6 @@ fn cl_norm_tail(fields: &Vec<JsonTField>,
     }
     cl_fields_remove(fields, "attachment");
 }
-}
 
 fn cl_validate_native(fields: &Vec<JsonTField>,
                       diags: &Vec<CfgDiagnostic>,
@@ -2286,67 +2285,9 @@ fn cl_merge_map(fields: &Vec<JsonTField>, diags: &Vec<CfgDiagnostic>,
                 transform_code: i64, native_valid_code: i64) -> void {
     let legacy_n: Str = cfg_s(legacy_name);
     let native_n: Str = cfg_s(native_name);
-    let legacy: Vec<JsonTField> = Vec::new();
-    match cl_assoc(fields, legacy_n) {
-        Some(lv) => {
-            match lv {
-                JsonT::JObject(entries) => {
-                    if transform_code == 2 {
-                        legacy = cl_transform_providers(diags, entries);
-                    } else {
-                        legacy = entries;
-                    };
-                },
-                _ => {
-                    let path: Vec<Str> = Vec::new();
-                    path.push(legacy_n);
-                    cl_diag_invalid(diags, path);
-                }
-            }
-        },
-        None => { }
-    }
-    let native: Vec<JsonTField> = Vec::new();
-    match cl_assoc(fields, native_n) {
-        Some(nv) => {
-            match nv {
-                JsonT::JObject(entries) => {
-                    let i: i64 = 0;
-                    while i < len(entries) {
-                        if cl_native_valid(native_valid_code,
-                                           &entries[i].value) {
-                            native.push(entries[i]);
-                        } else {
-                            let path: Vec<Str> = Vec::new();
-                            path.push(native_n);
-                            path.push(entries[i].key);
-                            cl_diag_invalid(diags, path);
-                        };
-                        i = i + 1;
-                    }
-                },
-                _ => {
-                    let path: Vec<Str> = Vec::new();
-                    path.push(native_n);
-                    cl_diag_invalid(diags, path);
-                }
-            }
-        },
-        None => { }
-    }
-    let present: bool = false;
-    match cl_assoc(fields, legacy_n) {
-        Some(lv) => {
-            if cl_is_object(&lv) { present = true; };
-        },
-        None => { }
-    }
-    match cl_assoc(fields, native_n) {
-        Some(nv) => {
-            if cl_is_object(&nv) { present = true; };
-        },
-        None => { }
-    }
+    let legacy: Vec<JsonTField> = cl_merge_legacy(fields, diags, legacy_n, transform_code);
+    let native: Vec<JsonTField> = cl_merge_native(fields, diags, native_n, native_valid_code);
+    let present: bool = cl_merge_present(fields, legacy_n, native_n);
     if len(legacy) > 0 || len(native) > 0 || present {
         let merged: Vec<JsonTField> = cl_clone_fields(&legacy);
         let i: i64 = 0;
@@ -2385,6 +2326,81 @@ fn cl_merge_map(fields: &Vec<JsonTField>, diags: &Vec<CfgDiagnostic>,
         cl_fields_set_str(fields, native_n, JsonT::JObject(merged));
     };
     cl_fields_replace_all(fields, cl_remove_assoc(fields, legacy_n));
+}
+
+fn cl_merge_legacy(fields: &Vec<JsonTField>, diags: &Vec<CfgDiagnostic>,
+                   legacy_n: Str, transform_code: i64) -> Vec<JsonTField> {
+    let legacy: Vec<JsonTField> = Vec::new();
+    match cl_assoc(fields, legacy_n) {
+        Some(lv) => {
+            match lv {
+                JsonT::JObject(entries) => {
+                    if transform_code == 2 {
+                        legacy = cl_transform_providers(diags, entries);
+                    } else {
+                        legacy = entries;
+                    };
+                },
+                _ => {
+                    let path: Vec<Str> = Vec::new();
+                    path.push(legacy_n);
+                    cl_diag_invalid(diags, path);
+                }
+            }
+        },
+        None => { }
+    }
+    return legacy;
+}
+
+fn cl_merge_native(fields: &Vec<JsonTField>, diags: &Vec<CfgDiagnostic>,
+                   native_n: Str, native_valid_code: i64) -> Vec<JsonTField> {
+    let native: Vec<JsonTField> = Vec::new();
+    match cl_assoc(fields, native_n) {
+        Some(nv) => {
+            match nv {
+                JsonT::JObject(entries) => {
+                    let i: i64 = 0;
+                    while i < len(entries) {
+                        if cl_native_valid(native_valid_code,
+                                           &entries[i].value) {
+                            native.push(entries[i]);
+                        } else {
+                            let path: Vec<Str> = Vec::new();
+                            path.push(native_n);
+                            path.push(entries[i].key);
+                            cl_diag_invalid(diags, path);
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {
+                    let path: Vec<Str> = Vec::new();
+                    path.push(native_n);
+                    cl_diag_invalid(diags, path);
+                }
+            }
+        },
+        None => { }
+    }
+    return native;
+}
+
+fn cl_merge_present(fields: &Vec<JsonTField>, legacy_n: Str, native_n: Str) -> bool {
+    let present: bool = false;
+    match cl_assoc(fields, legacy_n) {
+        Some(lv) => {
+            if cl_is_object(&lv) { present = true; };
+        },
+        None => { }
+    }
+    match cl_assoc(fields, native_n) {
+        Some(nv) => {
+            if cl_is_object(&nv) { present = true; };
+        },
+        None => { }
+    }
+    return present;
 }
 
 fn cl_package_specifier(npm: Str) -> Str {
