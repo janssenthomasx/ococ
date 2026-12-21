@@ -1,0 +1,138 @@
+// AE11-S1 link-smoke main for group leaf-str-float-01.
+// Appended verbatim by assemble.py after the prefixed crate
+// sources, so every crate symbol is referenced as <module>__<name>.
+// Exercises one real surface per crate and prints one line each;
+// ae11_s1_link_smoke.py compares stdout against ae11_s1.toml.
+
+fn ae11_i64s(v: i64) -> str_util__Str {
+    if v == 0 { return str_util__str_from_string("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_util__str_from_vec(out);
+}
+
+fn ae11_bool(b: bool) -> str_util__Str {
+    if b { return str_util__str_from_string("1"); };
+    return str_util__str_from_string("0");
+}
+
+fn ae11_line(a: str_util__Str, b: str_util__Str, c: str_util__Str,
+             d: str_util__Str, e: str_util__Str) {
+    let parts: Vec<str_util__Str> = Vec::new();
+    parts.push(a); parts.push(b); parts.push(c); parts.push(d); parts.push(e);
+    let out: str_util__Str = str_util__str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].len > 0 {
+            if out.len > 0 { out = str_util__str_cat(out, str_util__str_from_string(" ")); };
+            out = str_util__str_cat(out, parts[i]);
+        };
+        i = i + 1;
+    }
+    str_util__str_println(out);
+}
+
+fn ae11_s(s: string) -> str_util__Str { return str_util__str_from_string(s); }
+
+fn main() -> i64 {
+    // str_util: cat + sub + equal
+    let hello: str_util__Str = str_util__str_cat(
+        str_util__str_from_string("hello"),
+        str_util__str_cat(str_util__str_from_string("-"),
+                          str_util__str_sub(str_util__str_from_string("world!"), 0, 5)));
+    ae11_line(
+        ae11_s("ae11"), ae11_s("str_util"), hello,
+        ae11_bool(str_util__str_equal(hello, ae11_s("hello-world"))), ae11_s(""));
+
+    // float_bits_util: exact bits of 1.5 and round-trip
+    let bits: u64 = float_bits_util__f64_to_bits(1.5);
+    let rt: u64 = float_bits_util__f64_to_bits(float_bits_util__f64_from_bits(bits));
+    ae11_line(
+        ae11_s("ae11"), ae11_s("float_bits_util"),
+        ae11_i64s(bits as i64), ae11_bool(rt == bits), ae11_s(""));
+
+    // filename_util: concat + dirname + split
+    let joined: str_util__Str = filename_util__filename_concat(
+        str_util__str_from_string("/tmp/x"), str_util__str_from_string("y.txt"));
+    let parts: Vec<str_util__Str> = filename_util__str_split_on_char(
+        47, str_util__str_from_string("a/b/c"));
+    ae11_line(
+        ae11_s("ae11"), ae11_s("filename_util"), joined,
+        filename_util__filename_dirname(joined), ae11_i64s(len(parts)));
+
+    // env_util: assoc list (first match) + process env (script sets
+    // AE11_SMOKE=ok) + unset name
+    let env: Vec<env_util__EnvPair> = Vec::new();
+    env.push(env_util__env_pair("K1", "v1"));
+    env.push(env_util__env_pair("K1", "v2"));
+    let assoc: str_util__Str = str_util__str_from_string("none");
+    match env_util__env_assoc_opt(env, str_util__str_from_string("K1")) {
+        Some(v) => { assoc = v; },
+        None => {}
+    }
+    let proc: str_util__Str = str_util__str_from_string("none");
+    match env_util__sys_getenv_opt(str_util__str_from_string("AE11_SMOKE")) {
+        Some(v) => { proc = v; },
+        None => {}
+    }
+    let unset: str_util__Str = str_util__str_from_string("some");
+    match env_util__sys_getenv_opt(str_util__str_from_string("AE11_SMOKE_UNSET_XYZ")) {
+        Some(v) => { unset = v; },
+        None => { unset = str_util__str_from_string("none"); }
+    }
+    ae11_line(
+        ae11_s("ae11"), ae11_s("env_util"), assoc, proc, unset);
+
+    // model_ref: parse + to_string round-trip + invalid rejected
+    let parsed: str_util__Str = str_util__str_from_string("err");
+    match model_ref__model_ref_parse(str_util__str_from_string("openai/gpt-x#fast")) {
+        Ok(r) => { parsed = model_ref__model_ref_to_string(r); },
+        Err(e) => { parsed = e; }
+    }
+    let rejected: bool = false;
+    match model_ref__model_ref_parse(str_util__str_from_string("noslash")) {
+        Ok(r) => { rejected = false; },
+        Err(e) => { rejected = true; }
+    }
+    ae11_line(
+        ae11_s("ae11"), ae11_s("model_ref"), parsed, ae11_bool(rejected), ae11_s(""));
+
+    // fuzzy_accents: table count + fold of U+00C0 (A-grave) + miss
+    let keys: Vec<i64> = fuzzy_accents_tables__fa_fold_keys();
+    let vals: Vec<i64> = fuzzy_accents_tables__fa_fold_vals();
+    let fold: str_util__Str = str_util__str_from_string("none");
+    match fuzzy_accents__fa_fold_of(&keys, &vals, 192) {
+        Some(v) => { fold = v; },
+        None => {}
+    }
+    let miss: str_util__Str = str_util__str_from_string("some");
+    match fuzzy_accents__fa_fold_of(&keys, &vals, 65) {
+        Some(v) => { miss = v; },
+        None => { miss = str_util__str_from_string("none"); }
+    }
+    ae11_line(
+        ae11_s("ae11"), ae11_s("fuzzy_accents"),
+        ae11_i64s(fuzzy_accents__fa_fold_count(&keys)), fold, miss);
+
+    // tui_theme: hex round-trip + mode name
+    ae11_line(
+        ae11_s("ae11"), ae11_s("tui_theme"),
+        tui_theme__tt_to_hex(tui_theme__tt_hex(ae11_s("#1a2b3c"))),
+        tui_theme__tt_mode_to_string(tui_theme__TtMode::Dark), ae11_s(""));
+
+    str_util__str_println(str_util__str_from_string("ae11 leaf-str-float-01 PASS"));
+    return 0;
+}

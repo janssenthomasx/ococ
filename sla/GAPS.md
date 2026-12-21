@@ -5950,3 +5950,15 @@ ai_freeform). Framing size caps (64MiB) are pinned by the
 
 
 
+
+## AE11-S1. Assembly link smoke covers leaf group only (leaf-str-float-01)
+
+ae11_s1.toml + ae11_s1_link_smoke.py assemble 7 leaf/pure-logic
+crates (str_util, float_bits_util, filename_util, env_util,
+model_ref, fuzzy_accents, tui_theme) into one program and link
+whole+object native, 8 expected lines 0 diff. This does not yet
+cover queued/large crates: merged fn-size limits (cf. cli +
+config_load cl_nested_filter 5535 > 5000 in assembly/README.md),
+duplicate-symbol collisions beyond this group, and host-surface
+crates remain for later AE11 sections. Local bear-sa is 6c6a162;
+bce7ff5 full-differential rerun is xiaomao's queue call.

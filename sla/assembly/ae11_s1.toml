@@ -1,0 +1,29 @@
+# AE11-S1 assembly manifest (plan B): whole-program link smoke,
+# first group leaf-str-float-01. Baseline cat-sla-overwrite
+# 21355a1f619a602f7dbe3f0f31695091f41407a4.
+# Crates are assembled in listed order by assemble.py (symbol
+# isolation via <module>__ prefixes); crate sources unmodified.
+group = "leaf-str-float-01"
+baseline = "21355a1f619a602f7dbe3f0f31695091f41407a4"
+main = "ae11_s1_main.sla"
+crates = [
+  "str_util",
+  "float_bits_util",
+  "filename_util",
+  "env_util",
+  "model_ref",
+  "fuzzy_accents",
+  "tui_theme",
+]
+# Exact native stdout of the smoke main (whole and object routes
+# must both match). AE11_SMOKE=ok is set by the smoke script.
+expected = [
+  "ae11 str_util hello-world 1",
+  "ae11 float_bits_util 4609434218613702656 1",
+  "ae11 filename_util /tmp/x/y.txt /tmp/x 3",
+  "ae11 env_util v1 ok none",
+  "ae11 model_ref openai/gpt-x#fast 1",
+  "ae11 fuzzy_accents 611 A none",
+  "ae11 tui_theme #1a2b3c dark",
+  "ae11 leaf-str-float-01 PASS",
+]
