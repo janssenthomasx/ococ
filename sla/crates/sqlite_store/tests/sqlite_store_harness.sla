@@ -407,7 +407,7 @@ fn h_credential_text(entry: SqCredential) -> Str {
             sq_cat3(entry.label, h_s("|active="),
                 sq_cat3(if entry.active { h_s("true") } else { h_s("false") },
                     h_s("|"),
-                    sq_cred_value_to_string(entry.value)))));
+                    sq_cred_value_to_string(&entry.value)))));
 }
 
 fn h_mode_str(mode: i64) -> Str {
@@ -2227,33 +2227,37 @@ fn h_credential_read(host: &SqHost, store: &SqStore) {
 
 fn h_credential_create(host: &SqHost, store: &SqStore) {
     h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    let v_exists: SqCredValue = h_key_value();
     h_res_cred("credential_create_exists",
         sq_credential_create(host, store, Some(h_s("cred1")), None, None,
-            h_s("int1"), h_key_value()));
+            h_s("int1"), &v_exists));
     h_drain(host);
     h_q_empty(host);
     h_q1(host, h_cred_row(h_some("cred0"), h_some("int1"), "default",
         "{\"type\":\"key\",\"key\":\"old\"}", h_some("1"), "90"));
     h_q_empty(host);
+    let v_oauth: SqCredValue = h_oauth_value();
     h_res_cred("credential_create",
         sq_credential_create(host, store, Some(h_s("credNew")),
-            Some(h_s("work")), None, h_s("int1"), h_oauth_value()));
+            Some(h_s("work")), None, h_s("int1"), &v_oauth));
     h_drain(host);
     h_q_empty(host);
     h_q1(host, h_cred_row(h_some("credLegacy"), h_some("int1"), "default",
         "{\"type\":\"key\",\"key\":\"old\"}", h_none(), "90"));
     h_q_empty(host);
+    let v_key2: SqCredValue = h_key_value();
     h_res_cred("credential_create_noactivate",
         sq_credential_create(host, store, Some(h_s("credNew2")), None,
-            Some(false), h_s("int1"), h_key_value()));
+            Some(false), h_s("int1"), &v_key2));
     h_drain(host);
     h_set_asc(host, h_one_str("gen9"));
     h_q_empty(host);
     h_q_empty(host);
     h_q_empty(host);
+    let v_key3: SqCredValue = h_key_value();
     h_res_cred("credential_create_first",
         sq_credential_create(host, store, None, None, Some(false),
-            h_s("int9"), h_key_value()));
+            h_s("int9"), &v_key3));
     h_drain(host);
 }
 

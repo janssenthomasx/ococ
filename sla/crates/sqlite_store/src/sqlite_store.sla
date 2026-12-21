@@ -2939,49 +2939,143 @@ fn sq_cred_metadata_field(metadata: Option<Vec<JsonTField>>) -> Vec<JsonTField> 
     return fields;
 }
 
-fn sq_cred_value_to_json(value: SqCredValue) -> JsonT {
-    let fields: Vec<JsonTField> = Vec::new();
-    if value.kind == 0 {
-        fields.push(JsonTField { key: sq_s("type"), value: JsonT::JString(sq_s("key")) });
-        fields.push(JsonTField { key: sq_s("key"), value: JsonT::JString(value.key) });
-    } else if value.kind == 1 {
-        fields.push(JsonTField { key: sq_s("type"), value: JsonT::JString(sq_s("oauth")) });
-        fields.push(JsonTField {
-            key: sq_s("methodID"),
-            value: JsonT::JString(value.method_id),
-        });
-        fields.push(JsonTField {
-            key: sq_s("refresh"),
-            value: JsonT::JString(value.refresh),
-        });
-        fields.push(JsonTField {
-            key: sq_s("access"),
-            value: JsonT::JString(value.access),
-        });
-        fields.push(JsonTField {
-            key: sq_s("expires"),
-            value: JsonT::JNumber(sq_i64_str(value.expires)),
-        });
-    } else {
-        fields.push(JsonTField {
-            key: sq_s("type"),
-            value: JsonT::JString(sq_s("external")),
-        });
-        fields.push(JsonTField {
-            key: sq_s("methodID"),
-            value: JsonT::JString(value.method_id),
-        });
+fn sq_jfield_push_str(out: &Vec<JsonTField>, key: string, value: Str) {
+    out.push(JsonTField {
+        key: sq_s(key),
+        value: JsonT::JString(value),
+    });
+}
+
+fn sq_jfield_push_number(out: &Vec<JsonTField>, key: string, text: Str) {
+    out.push(JsonTField {
+        key: sq_s(key),
+        value: JsonT::JNumber(text),
+    });
+}
+
+fn sq_jfield_push_at(out: &Vec<JsonTField>, src: &Vec<JsonTField>, i: i64) {
+    out.push(src[i]);
+}
+
+fn sq_json_find_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if sq_eq(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sq_json_fields_of(value: &JsonT, fields: &Vec<JsonTField>) -> bool {
+    match value {
+        JsonT::JObject(object_fields) => {
+            let i: i64 = 0;
+            while i < len(object_fields) {
+                sq_jfield_push_at(fields, &object_fields, i);
+                i = i + 1;
+            }
+            return true;
+        },
+        _ => { return false; }
     };
+}
+
+fn sq_cred_value_clone(value: &SqCredValue) -> SqCredValue {
+    return SqCredValue {
+        kind: value.kind,
+        key: value.key,
+        method_id: value.method_id,
+        refresh: value.refresh,
+        access: value.access,
+        expires: value.expires,
+        metadata: value.metadata,
+    };
+}
+
+fn sq_cred_res_ok(value: &SqCredValue) -> SqCredValueRes {
+    return SqCredValueRes {
+        ok: true,
+        value: sq_cred_value_clone(value),
+        error: sq_s(""),
+    };
+}
+
+fn sq_cred_res_err(value: &SqCredValue, error: Str) -> SqCredValueRes {
+    return SqCredValueRes {
+        ok: false,
+        value: sq_cred_value_clone(value),
+        error: error,
+    };
+}
+
+fn sq_cred_res_empty_err(error: Str) -> SqCredValueRes {
+    return SqCredValueRes {
+        ok: false,
+        value: sq_empty_cred_value(),
+        error: error,
+    };
+}
+
+fn sq_cred_req_str(fields: &Vec<JsonTField>, key: string, out: &Str) -> Option<Str> {
+    let key_str: Str = sq_s(key);
+    let idx: i64 = sq_json_find_index(fields, key_str);
+    if idx < 0 {
+        return Some(sq_cat(sq_s("missing "), key_str));
+    };
+    match fields[idx].value {
+        JsonT::JString(s) => {
+            out = s;
+            return None;
+        },
+        _ => {
+            return Some(sq_cat(key_str, sq_s(" must be a string")));
+        }
+    };
+}
+
+fn sq_cvtj_key(value: &SqCredValue, fields: &Vec<JsonTField>) {
+    sq_jfield_push_str(fields, "type", sq_s("key"));
+    sq_jfield_push_str(fields, "key", value.key);
+}
+
+fn sq_cvtj_oauth(value: &SqCredValue, fields: &Vec<JsonTField>) {
+    sq_jfield_push_str(fields, "type", sq_s("oauth"));
+    sq_jfield_push_str(fields, "methodID", value.method_id);
+    sq_jfield_push_str(fields, "refresh", value.refresh);
+    sq_jfield_push_str(fields, "access", value.access);
+    sq_jfield_push_number(fields, "expires", sq_i64_str(value.expires));
+}
+
+fn sq_cvtj_external(value: &SqCredValue, fields: &Vec<JsonTField>) {
+    sq_jfield_push_str(fields, "type", sq_s("external"));
+    sq_jfield_push_str(fields, "methodID", value.method_id);
+}
+
+fn sq_cvtj_metadata(value: &SqCredValue, fields: &Vec<JsonTField>) {
     let extra: Vec<JsonTField> = sq_cred_metadata_field(value.metadata);
     let i: i64 = 0;
     while i < len(extra) {
-        fields.push(extra[i]);
+        sq_jfield_push_at(fields, &extra, i);
         i = i + 1;
     }
+}
+
+fn sq_cred_value_to_json(value: &SqCredValue) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if value.kind == 0 {
+        sq_cvtj_key(value, &fields);
+    } else {
+        if value.kind == 1 {
+            sq_cvtj_oauth(value, &fields);
+        } else {
+            sq_cvtj_external(value, &fields);
+        };
+    };
+    sq_cvtj_metadata(value, &fields);
     return JsonT::JObject(fields);
 }
 
-fn sq_cred_value_to_string(value: SqCredValue) -> Str {
+fn sq_cred_value_to_string(value: &SqCredValue) -> Str {
     return sq_json_to_string(sq_cred_value_to_json(value));
 }
 
@@ -3053,180 +3147,151 @@ fn sq_cred_optional_metadata(fields: Vec<JsonTField>) -> SqMetadataRes {
     };
 }
 
-fn sq_cred_value_of_json(v: JsonT) -> SqCredValueRes {
-    let fields: Vec<JsonTField> = match v {
-        JsonT::JObject(fields) => { fields },
-        _ => {
-            return SqCredValueRes {
-                ok: false,
-                value: sq_empty_cred_value(),
-                error: sq_s("credential value must be an object"),
+fn sq_cvoj_merge_base(base: &Vec<JsonTField>, configuration: &Vec<JsonTField>, merged: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(base) {
+        if sq_json_find_index(configuration, base[i].key) < 0 {
+            sq_jfield_push_at(merged, base, i);
+        };
+        i = i + 1;
+    }
+}
+
+fn sq_cvoj_merge(configuration: &Vec<JsonTField>, value: &SqCredValue) {
+    let base: Vec<JsonTField> = Vec::new();
+    match value.metadata {
+        Some(existing) => {
+            let i: i64 = 0;
+            while i < len(existing) {
+                sq_jfield_push_at(&base, &existing, i);
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+    let merged: Vec<JsonTField> = Vec::new();
+    sq_cvoj_merge_base(&base, configuration, &merged);
+    let j: i64 = 0;
+    while j < len(configuration) {
+        sq_jfield_push_at(&merged, configuration, j);
+        j = j + 1;
+    }
+    value.metadata = Some(merged);
+}
+
+fn sq_cvoj_config_obj(configuration_json: &JsonT, value: &SqCredValue) -> Option<Str> {
+    match configuration_json {
+        JsonT::JObject(configuration) => {
+            sq_cvoj_merge(&configuration, value);
+            return None;
+        },
+        _ => { return Some(sq_s("configuration must be an object")); }
+    };
+}
+
+fn sq_cvoj_config(fields: &Vec<JsonTField>, value: &SqCredValue) -> Option<Str> {
+    let idx: i64 = sq_json_find_index(fields, sq_s("configuration"));
+    if idx < 0 { return None; };
+    return sq_cvoj_config_obj(&fields[idx].value, value);
+}
+
+fn sq_cvoj_key(fields: &Vec<JsonTField>, value: &SqCredValue) -> SqCredValueRes {
+    value.kind = 0;
+    match sq_cred_req_str(fields, "key", &value.key) {
+        Some(error) => { return sq_cred_res_err(value, error); },
+        None => {}
+    };
+    match sq_cvoj_config(fields, value) {
+        Some(error) => { return sq_cred_res_err(value, error); },
+        None => {}
+    };
+    return sq_cred_res_ok(value);
+}
+
+fn sq_cvoj_expires(fields: &Vec<JsonTField>, value: &SqCredValue) -> Option<Str> {
+    let idx: i64 = sq_json_find_index(fields, sq_s("expires"));
+    if idx < 0 { return Some(sq_s("missing expires")); };
+    match sq_json_as_int(fields[idx].value) {
+        Some(expires) => {
+            if expires < 0 {
+                return Some(sq_s("expires must be a non-negative integer"));
             };
+            value.expires = expires;
+            return None;
+        },
+        None => {
+            return Some(sq_s("expires must be a non-negative integer"));
         }
     };
-    let type_res: SqStrRes = sq_cred_required_string(fields, "type");
-    let type_name: Str = match type_res {
-        SqStrRes::SqOkStr(s) => { s },
-        SqStrRes::SqErrStr(error) => {
-            return SqCredValueRes {
-                ok: false,
-                value: sq_empty_cred_value(),
-                error: sq_error_to_string(error),
-            };
-        }
+}
+
+fn sq_cvoj_oauth_stages(fields: &Vec<JsonTField>, value: &SqCredValue) -> Option<Str> {
+    match sq_cred_req_str(fields, "methodID", &value.method_id) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    match sq_cred_req_str(fields, "refresh", &value.refresh) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    match sq_cred_req_str(fields, "access", &value.access) {
+        Some(error) => { return Some(error); },
+        None => {}
+    };
+    return sq_cvoj_expires(fields, value);
+}
+
+fn sq_cvoj_oauth(fields: &Vec<JsonTField>, value: &SqCredValue) -> SqCredValueRes {
+    value.kind = 1;
+    let error: Option<Str> = sq_cvoj_oauth_stages(fields, value);
+    match error {
+        Some(error) => { return sq_cred_res_err(value, error); },
+        None => {}
+    };
+    return sq_cred_res_ok(value);
+}
+
+fn sq_cvoj_external(fields: &Vec<JsonTField>, value: &SqCredValue) -> SqCredValueRes {
+    value.kind = 2;
+    match sq_cred_req_str(fields, "methodID", &value.method_id) {
+        Some(error) => { return sq_cred_res_err(value, error); },
+        None => {}
+    };
+    return sq_cred_res_ok(value);
+}
+
+fn sq_cvoj_dispatch(fields: &Vec<JsonTField>, value: &SqCredValue, type_name: Str) -> SqCredValueRes {
+    if sq_eq(type_name, sq_s("key")) {
+        return sq_cvoj_key(fields, value);
+    };
+    if sq_eq(type_name, sq_s("oauth")) {
+        return sq_cvoj_oauth(fields, value);
+    };
+    if sq_eq(type_name, sq_s("external")) {
+        return sq_cvoj_external(fields, value);
+    };
+    return sq_cred_res_err(value,
+        sq_cat(sq_s("unknown credential type: "), type_name));
+}
+
+fn sq_cred_value_of_json(v: &JsonT) -> SqCredValueRes {
+    let fields: Vec<JsonTField> = Vec::new();
+    if !sq_json_fields_of(v, &fields) {
+        return sq_cred_res_empty_err(
+            sq_s("credential value must be an object"));
+    };
+    let type_name: Str = sq_s("");
+    match sq_cred_req_str(&fields, "type", &type_name) {
+        Some(error) => { return sq_cred_res_empty_err(error); },
+        None => {}
     };
     let metadata_res: SqMetadataRes = sq_cred_optional_metadata(fields);
     if !metadata_res.ok {
-        return SqCredValueRes {
-            ok: false,
-            value: sq_empty_cred_value(),
-            error: metadata_res.error,
-        };
+        return sq_cred_res_empty_err(metadata_res.error);
     };
     let value: SqCredValue = sq_empty_cred_value();
     value.metadata = metadata_res.metadata;
-    if sq_eq(type_name, sq_s("key")) {
-        value.kind = 0;
-        let key_res: SqStrRes = sq_cred_required_string(fields, "key");
-        match key_res {
-            SqStrRes::SqOkStr(s) => { value.key = s; },
-            SqStrRes::SqErrStr(error) => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_error_to_string(error),
-                };
-            }
-        };
-        let config_found: Option<JsonT> = sq_json_find(fields, sq_s("configuration"));
-        match config_found {
-            None => {},
-            Some(configuration_json) => {
-                let configuration: Vec<JsonTField> = match configuration_json {
-                    JsonT::JObject(configuration_fields) => {
-                        configuration_fields
-                    },
-                    _ => {
-                        return SqCredValueRes {
-                            ok: false,
-                            value: value,
-                            error: sq_s("configuration must be an object"),
-                        };
-                    }
-                };
-                let base: Vec<JsonTField> = match value.metadata {
-                    Some(existing) => { existing },
-                    None => { Vec::new() }
-                };
-                let merged: Vec<JsonTField> = Vec::new();
-                let i: i64 = 0;
-                while i < len(base) {
-                    let present: Option<JsonT> =
-                        sq_json_find(configuration, base[i].key);
-                    match present {
-                        Some(_) => {},
-                        None => { merged.push(base[i]); }
-                    };
-                    i = i + 1;
-                }
-                let j: i64 = 0;
-                while j < len(configuration) {
-                    merged.push(configuration[j]);
-                    j = j + 1;
-                }
-                value.metadata = Some(merged);
-            }
-        };
-        return SqCredValueRes { ok: true, value: value, error: sq_s("") };
-    };
-    if sq_eq(type_name, sq_s("oauth")) {
-        value.kind = 1;
-        let method_res: SqStrRes = sq_cred_required_string(fields, "methodID");
-        match method_res {
-            SqStrRes::SqOkStr(s) => { value.method_id = s; },
-            SqStrRes::SqErrStr(error) => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_error_to_string(error),
-                };
-            }
-        };
-        let refresh_res: SqStrRes = sq_cred_required_string(fields, "refresh");
-        match refresh_res {
-            SqStrRes::SqOkStr(s) => { value.refresh = s; },
-            SqStrRes::SqErrStr(error) => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_error_to_string(error),
-                };
-            }
-        };
-        let access_res: SqStrRes = sq_cred_required_string(fields, "access");
-        match access_res {
-            SqStrRes::SqOkStr(s) => { value.access = s; },
-            SqStrRes::SqErrStr(error) => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_error_to_string(error),
-                };
-            }
-        };
-        let expires_found: Option<JsonT> = sq_json_find(fields, sq_s("expires"));
-        match expires_found {
-            None => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_s("missing expires"),
-                };
-            },
-            Some(expires_json) => {
-                match sq_json_as_int(expires_json) {
-                    Some(expires) => {
-                        if expires < 0 {
-                            return SqCredValueRes {
-                                ok: false,
-                                value: value,
-                                error: sq_s("expires must be a non-negative integer"),
-                            };
-                        };
-                        value.expires = expires;
-                    },
-                    None => {
-                        return SqCredValueRes {
-                            ok: false,
-                            value: value,
-                            error: sq_s("expires must be a non-negative integer"),
-                        };
-                    }
-                };
-            }
-        };
-        return SqCredValueRes { ok: true, value: value, error: sq_s("") };
-    };
-    if sq_eq(type_name, sq_s("external")) {
-        value.kind = 2;
-        let method_res: SqStrRes = sq_cred_required_string(fields, "methodID");
-        match method_res {
-            SqStrRes::SqOkStr(s) => { value.method_id = s; },
-            SqStrRes::SqErrStr(error) => {
-                return SqCredValueRes {
-                    ok: false,
-                    value: value,
-                    error: sq_error_to_string(error),
-                };
-            }
-        };
-        return SqCredValueRes { ok: true, value: value, error: sq_s("") };
-    };
-    return SqCredValueRes {
-        ok: false,
-        value: value,
-        error: sq_cat(sq_s("unknown credential type: "), type_name),
-    };
+    return sq_cvoj_dispatch(&fields, &value, type_name);
 }
 
 fn sq_cred_value_of_string(text: Str) -> SqCredValueRes {
@@ -3238,7 +3303,7 @@ fn sq_cred_value_of_string(text: Str) -> SqCredValueRes {
             error: parsed.error,
         };
     };
-    return sq_cred_value_of_json(parsed.value);
+    return sq_cred_value_of_json(&parsed.value);
 }
 
 // ---------- Session helpers ----------
@@ -7243,97 +7308,222 @@ fn sq_credential_columns() -> Vec<Str> {
     return columns;
 }
 
-fn sq_credential_of_row(row: SqRow) -> SqCredOptRes {
-    let f: Vec<Option<Str>> = row.fields;
-    if len(f) == 6 {
-        match f[1] {
-            None => { return SqCredOptRes::SqOkCredOpt(None); },
-            Some(_) => {}
-        };
+struct SqCredRowHead {
+    id: Str,
+    integration_id: Str,
+    label: Str,
+    value_text: Str,
+}
+
+fn sq_cred_opt_none() -> SqCredOptRes {
+    return SqCredOptRes::SqOkCredOpt(None);
+}
+
+fn sq_cred_opt_bad() -> SqCredOptRes {
+    return SqCredOptRes::SqErrCredOpt(
+        SqError::SqDecode(sq_s("bad credential row")));
+}
+
+fn sq_fields_at_is_none(fields: &Vec<Option<Str>>, i: i64) -> bool {
+    return match fields[i] {
+        None => { true },
+        Some(_) => { false }
     };
-    if len(f) != 6 {
-        return SqCredOptRes::SqErrCredOpt(
-            SqError::SqDecode(sq_s("bad credential row")));
+}
+
+fn sq_cred_field(fields: &Vec<Option<Str>>, i: i64, out: &Str) -> bool {
+    match fields[i] {
+        Some(v) => {
+            out = v;
+            return true;
+        },
+        None => { return false; }
     };
-    let id: Str = match f[0] {
-        Some(v) => { v },
-        None => {
-            return SqCredOptRes::SqErrCredOpt(
-                SqError::SqDecode(sq_s("bad credential row")));
-        }
-    };
-    let integration_id: Str = match f[1] {
-        Some(v) => { v },
-        None => {
-            return SqCredOptRes::SqErrCredOpt(
-                SqError::SqDecode(sq_s("bad credential row")));
-        }
-    };
-    let label: Str = match f[2] {
-        Some(v) => { v },
-        None => {
-            return SqCredOptRes::SqErrCredOpt(
-                SqError::SqDecode(sq_s("bad credential row")));
-        }
-    };
-    let value_text: Str = match f[3] {
-        Some(v) => { v },
-        None => {
-            return SqCredOptRes::SqErrCredOpt(
-                SqError::SqDecode(sq_s("bad credential row")));
-        }
-    };
-    let value_res: SqCredValueRes = sq_cred_value_of_string(value_text);
-    if !value_res.ok {
-        return SqCredOptRes::SqErrCredOpt(SqError::SqDecode(value_res.error));
-    };
-    let active: bool = match f[4] {
+}
+
+fn sq_cred_row_head(fields: &Vec<Option<Str>>, head: &SqCredRowHead) -> bool {
+    if !sq_cred_field(fields, 0, &head.id) { return false; };
+    if !sq_cred_field(fields, 1, &head.integration_id) { return false; };
+    if !sq_cred_field(fields, 2, &head.label) { return false; };
+    if !sq_cred_field(fields, 3, &head.value_text) { return false; };
+    return true;
+}
+
+fn sq_cred_row_active(fields: &Vec<Option<Str>>) -> bool {
+    return match fields[4] {
         Some(v) => { sq_eq(v, sq_s("1")) },
         None => { false }
     };
+}
+
+fn sq_cred_opt_ok(head: &SqCredRowHead, active: bool, value_res: &SqCredValueRes) -> SqCredOptRes {
     return SqCredOptRes::SqOkCredOpt(Some(SqCredential {
-        id: id,
-        integration_id: integration_id,
-        label: label,
+        id: head.id,
+        integration_id: head.integration_id,
+        label: head.label,
         active: active,
-        value: value_res.value,
+        value: sq_cred_value_clone(&value_res.value),
     }));
+}
+
+fn sq_cred_row_build(fields: &Vec<Option<Str>>) -> SqCredOptRes {
+    let head: SqCredRowHead = SqCredRowHead {
+        id: sq_s(""),
+        integration_id: sq_s(""),
+        label: sq_s(""),
+        value_text: sq_s(""),
+    };
+    if !sq_cred_row_head(fields, &head) {
+        return sq_cred_opt_bad();
+    };
+    let value_res: SqCredValueRes = sq_cred_value_of_string(head.value_text);
+    if !value_res.ok {
+        return SqCredOptRes::SqErrCredOpt(SqError::SqDecode(value_res.error));
+    };
+    return sq_cred_opt_ok(&head, sq_cred_row_active(fields), &value_res);
+}
+
+fn sq_credential_of_row(row: &SqRow) -> SqCredOptRes {
+    if len(row.fields) == 6 {
+        if sq_fields_at_is_none(&row.fields, 1) {
+            return sq_cred_opt_none();
+        };
+    };
+    if len(row.fields) != 6 {
+        return sq_cred_opt_bad();
+    };
+    return sq_cred_row_build(&row.fields);
+}
+
+fn sq_cred_push(out: &Vec<SqCredential>, entry: &SqCredential) {
+    out.push(SqCredential {
+        id: entry.id,
+        integration_id: entry.integration_id,
+        label: entry.label,
+        active: entry.active,
+        value: sq_cred_value_clone(&entry.value),
+    });
+}
+
+fn sq_cred_push_at(out: &Vec<SqCredential>, src: &Vec<SqCredential>, i: i64) {
+    sq_cred_push(out, &src[i]);
+}
+
+fn sq_cred_list_err(error: &SqError) -> SqCredListRes {
+    return SqCredListRes::SqErrCredList(error);
+}
+
+fn sq_cred_list_ok(entries: &Vec<SqCredential>) -> SqCredListRes {
+    let ordered: Vec<SqCredential> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        sq_cred_push_at(&ordered, entries, i);
+        i = i + 1;
+    }
+    return SqCredListRes::SqOkCredList(ordered);
+}
+
+fn sq_cred_opt_is_err(res: &SqCredOptRes) -> bool {
+    return match res {
+        SqCredOptRes::SqErrCredOpt(_) => { true },
+        SqCredOptRes::SqOkCredOpt(_) => { false }
+    };
+}
+
+fn sq_cred_opt_error(res: &SqCredOptRes, out: &SqError) {
+    match res {
+        SqCredOptRes::SqErrCredOpt(error) => { out = error; },
+        SqCredOptRes::SqOkCredOpt(_) => {}
+    };
+}
+
+fn sq_cred_opt_push_some(entry: &Option<SqCredential>, entries: &Vec<SqCredential>) {
+    match entry {
+        Some(entry) => { sq_cred_push(entries, &entry); },
+        None => {}
+    };
+}
+
+fn sq_cred_opt_push(res: &SqCredOptRes, entries: &Vec<SqCredential>) {
+    match res {
+        SqCredOptRes::SqOkCredOpt(entry) => {
+            sq_cred_opt_push_some(&entry, entries);
+        },
+        SqCredOptRes::SqErrCredOpt(_) => {}
+    };
+}
+
+fn sq_cred_rows_push(rows: &Vec<SqRow>, i: i64, entries: &Vec<SqCredential>, error: &SqError) -> bool {
+    let entry_res: SqCredOptRes = sq_credential_of_row(&rows[i]);
+    if sq_cred_opt_is_err(&entry_res) {
+        sq_cred_opt_error(&entry_res, error);
+        return true;
+    };
+    sq_cred_opt_push(&entry_res, entries);
+    return false;
+}
+
+fn sq_cred_rows_collect(rows: &Vec<SqRow>, entries: &Vec<SqCredential>) -> Option<SqError> {
+    let i: i64 = len(rows) - 1;
+    while i >= 0 {
+        let error: SqError = SqError::SqDecode(sq_s(""));
+        if sq_cred_rows_push(rows, i, entries, &error) {
+            return Some(error);
+        };
+        i = i - 1;
+    }
+    return None;
+}
+
+fn sq_cred_rows_build(rows: &Vec<SqRow>) -> SqCredListRes {
+    let entries: Vec<SqCredential> = Vec::new();
+    let collect_error: Option<SqError> = sq_cred_rows_collect(rows, &entries);
+    match collect_error {
+        Some(error) => { return sq_cred_list_err(&error); },
+        None => {}
+    };
+    let ordered: Vec<SqCredential> = Vec::new();
+    let j: i64 = len(entries) - 1;
+    while j >= 0 {
+        sq_cred_push_at(&ordered, &entries, j);
+        j = j - 1;
+    }
+    return sq_cred_list_ok(&ordered);
+}
+
+fn sq_cred_list_empty() -> SqCredListRes {
+    let empty: Vec<SqCredential> = Vec::new();
+    return sq_cred_list_ok(&empty);
+}
+
+fn sq_cred_rows_err_result(result: &SqRowsRes) -> SqCredListRes {
+    match result {
+        SqRowsRes::SqErrRows(error) => {
+            return sq_cred_list_err(&error);
+        },
+        SqRowsRes::SqOkRows(_) => {}
+    };
+    return sq_cred_list_empty();
+}
+
+fn sq_cred_rows_ok_result(result: &SqRowsRes) -> SqCredListRes {
+    match result {
+        SqRowsRes::SqOkRows(rows) => {
+            return sq_cred_rows_build(&rows);
+        },
+        SqRowsRes::SqErrRows(_) => {}
+    };
+    return sq_cred_list_empty();
 }
 
 fn sq_credential_rows(host: &SqHost, store: &SqStore, where_clause: Str) -> SqCredListRes {
     let result: SqRowsRes = sq_query(host, store, sq_credential_columns(),
         sq_cat3(sq_s("FROM credential"), where_clause,
             sq_s(" ORDER BY active ASC, time_created ASC, id ASC")));
-    let rows: Vec<SqRow> = match result {
-        SqRowsRes::SqOkRows(rows) => { rows },
-        SqRowsRes::SqErrRows(error) => {
-            return SqCredListRes::SqErrCredList(error);
-        }
+    if sq_rows_is_err(&result) {
+        return sq_cred_rows_err_result(&result);
     };
-    let entries: Vec<SqCredential> = Vec::new();
-    let i: i64 = len(rows) - 1;
-    while i >= 0 {
-        let entry_res: SqCredOptRes = sq_credential_of_row(rows[i]);
-        match entry_res {
-            SqCredOptRes::SqOkCredOpt(entry) => {
-                match entry {
-                    Some(entry) => { entries.push(entry); },
-                    None => {}
-                };
-            },
-            SqCredOptRes::SqErrCredOpt(error) => {
-                return SqCredListRes::SqErrCredList(error);
-            }
-        };
-        i = i - 1;
-    }
-    let ordered: Vec<SqCredential> = Vec::new();
-    let j: i64 = len(entries) - 1;
-    while j >= 0 {
-        ordered.push(entries[j]);
-        j = j - 1;
-    }
-    return SqCredListRes::SqOkCredList(ordered);
+    return sq_cred_rows_ok_result(&result);
 }
 
 fn sq_credential_all(host: &SqHost, store: &SqStore) -> SqCredListRes {
@@ -7353,7 +7543,7 @@ fn sq_credential_get(host: &SqHost, store: &SqStore, id: Str) -> SqCredOptRes {
         SqRowOptRes::SqOkRowOpt(row) => {
             match row {
                 None => { SqCredOptRes::SqOkCredOpt(None) },
-                Some(row) => { sq_credential_of_row(row) }
+                Some(row) => { sq_credential_of_row(&row) }
             }
         }
     };
@@ -7369,48 +7559,75 @@ fn sq_credential_active(host: &SqHost, store: &SqStore, integration_id: Str) -> 
         SqRowOptRes::SqOkRowOpt(row) => {
             match row {
                 None => { SqCredOptRes::SqOkCredOpt(None) },
-                Some(row) => { sq_credential_of_row(row) }
+                Some(row) => { sq_credential_of_row(&row) }
             }
         }
     };
 }
 
-fn sq_credential_create(host: &SqHost, store: &SqStore, id: Option<Str>, label: Option<Str>, activate: Option<bool>, integration_id: Str, value: SqCredValue) -> SqCredRes {
-    let cred_id: Str = match id {
+fn sq_cred_ok(entry: &SqCredential) -> SqCredRes {
+    return SqCredRes::SqOkCred(SqCredential {
+        id: entry.id,
+        integration_id: entry.integration_id,
+        label: entry.label,
+        active: entry.active,
+        value: sq_cred_value_clone(&entry.value),
+    });
+}
+
+fn sq_cred_err(error: &SqError) -> SqCredRes {
+    return SqCredRes::SqErrCred(error);
+}
+
+fn sq_cred_create_id(host: &SqHost, id: &Option<Str>) -> Str {
+    return match id {
         Some(id) => { id },
         None => { sq_cat(sq_s("cred_"), sq_ascending(host)) }
     };
+}
+
+fn sq_cred_create_check(host: &SqHost, store: &SqStore, cred_id: Str) -> Option<SqError> {
     let present_res: SqBoolRes = sq_exists(host, store, sq_s("credential"), cred_id);
-    let present: bool = match present_res {
-        SqBoolRes::SqOkBool(v) => { v },
-        SqBoolRes::SqErrBool(error) => { return SqCredRes::SqErrCred(error); }
+    match present_res {
+        SqBoolRes::SqOkBool(v) => {
+            if v {
+                return Some(SqError::SqInvalid(
+                    sq_cat(sq_s("credential already exists: "), cred_id)));
+            };
+            return None;
+        },
+        SqBoolRes::SqErrBool(error) => { return Some(error); }
     };
-    if present {
-        return SqCredRes::SqErrCred(SqError::SqInvalid(
-            sq_cat(sq_s("credential already exists: "), cred_id)));
-    };
+}
+
+fn sq_cred_create_current(host: &SqHost, store: &SqStore, integration_id: Str, current: &Option<SqCredential>) -> Option<SqError> {
     let current_res: SqCredOptRes = sq_credential_active(host, store, integration_id);
-    let current: Option<SqCredential> = match current_res {
-        SqCredOptRes::SqOkCredOpt(entry) => { entry },
-        SqCredOptRes::SqErrCredOpt(error) => {
-            return SqCredRes::SqErrCred(error);
-        }
+    match current_res {
+        SqCredOptRes::SqOkCredOpt(entry) => {
+            current = entry;
+            return None;
+        },
+        SqCredOptRes::SqErrCredOpt(error) => { return Some(error); }
     };
-    let activate_flag: bool = true;
+}
+
+fn sq_cred_activate_flag(activate: &Option<bool>, current: &Option<SqCredential>) -> bool {
     match activate {
         Some(activate_value) => {
             if !activate_value {
-                activate_flag = match current {
+                return match current {
                     Some(_) => { false },
                     None => { true }
                 };
             };
+            return true;
         },
-        None => {}
+        None => { return true; }
     };
-    let now: i64 = sq_now_ms(host);
-    let value_text: Str = sq_cred_value_to_string(value);
-    let entry: SqCredential = SqCredential {
+}
+
+fn sq_cred_create_entry(cred_id: Str, integration_id: Str, label: &Option<Str>, activate_flag: bool, value: &SqCredValue) -> SqCredential {
+    return SqCredential {
         id: cred_id,
         integration_id: integration_id,
         label: match label {
@@ -7418,43 +7635,82 @@ fn sq_credential_create(host: &SqHost, store: &SqStore, id: Option<Str>, label: 
             None => { sq_s("default") }
         },
         active: activate_flag,
-        value: value,
+        value: sq_cred_value_clone(value),
     };
-    let deactivate: Str = sq_s("");
+}
+
+fn sq_cred_deactivate_sql(integration_id: Str, activate_flag: bool, current: &Option<SqCredential>) -> Str {
     if activate_flag {
-        deactivate = sq_cat3(
+        return sq_cat3(
             sq_s("UPDATE credential SET active = 0 WHERE integration_id = "),
             sq_sql_text(integration_id), sq_s(";\n"));
-    } else {
-        match current {
-            Some(current) => {
-                if !current.active {
-                    deactivate = sq_cat3(
-                        sq_s("UPDATE credential SET active = 1 WHERE id = "),
-                        sq_sql_text(current.id), sq_s(";\n"));
-                };
-            },
-            None => {}
-        };
     };
-    let values: Vec<Str> = Vec::new();
+    match current {
+        Some(current) => {
+            if !current.active {
+                return sq_cat3(
+                    sq_s("UPDATE credential SET active = 1 WHERE id = "),
+                    sq_sql_text(current.id), sq_s(";\n"));
+            };
+            return sq_s("");
+        },
+        None => { return sq_s(""); }
+    };
+}
+
+fn sq_cred_insert_values(values: &Vec<Str>, cred_id: Str, integration_id: Str, label: Str, value_text: Str, activate_flag: bool, now: i64) {
     values.push(sq_sql_text(cred_id));
     values.push(sq_sql_text(integration_id));
-    values.push(sq_sql_text(entry.label));
+    values.push(sq_sql_text(label));
     values.push(sq_sql_text(value_text));
     values.push(sq_sql_bool(activate_flag));
     values.push(sq_sql_int64(now));
     values.push(sq_sql_int64(now));
-    let script: Str = sq_cat3(sq_s("BEGIN IMMEDIATE;\n"), deactivate,
+}
+
+fn sq_cred_create_script(deactivate: Str, values: &Vec<Str>) -> Str {
+    return sq_cat3(sq_s("BEGIN IMMEDIATE;\n"), deactivate,
         sq_cat3(
             sq_s("INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated) VALUES ("),
             sq_join(values, sq_s(", ")),
             sq_s(");\nCOMMIT;")));
+}
+
+fn sq_cred_create_exec(host: &SqHost, store: &SqStore, entry: &SqCredential, script: Str) -> SqCredRes {
     let result: SqLinesRes = sq_exec(host, store, script);
-    return match result {
-        SqLinesRes::SqOkLines(_) => { SqCredRes::SqOkCred(entry) },
-        SqLinesRes::SqErrLines(error) => { SqCredRes::SqErrCred(error) }
+    match result {
+        SqLinesRes::SqOkLines(_) => { return sq_cred_ok(entry); },
+        SqLinesRes::SqErrLines(error) => { return sq_cred_err(&error); }
     };
+    return sq_cred_ok(entry);
+}
+
+fn sq_credential_create(host: &SqHost, store: &SqStore, id: Option<Str>, label: Option<Str>, activate: Option<bool>, integration_id: Str, value: &SqCredValue) -> SqCredRes {
+    let cred_id: Str = sq_cred_create_id(host, &id);
+    let check_error: Option<SqError> = sq_cred_create_check(host, store, cred_id);
+    match check_error {
+        Some(error) => { return sq_cred_err(&error); },
+        None => {}
+    };
+    let current: Option<SqCredential> = None;
+    let current_error: Option<SqError> =
+        sq_cred_create_current(host, store, integration_id, &current);
+    match current_error {
+        Some(error) => { return sq_cred_err(&error); },
+        None => {}
+    };
+    let activate_flag: bool = sq_cred_activate_flag(&activate, &current);
+    let now: i64 = sq_now_ms(host);
+    let value_text: Str = sq_cred_value_to_string(value);
+    let entry: SqCredential =
+        sq_cred_create_entry(cred_id, integration_id, &label, activate_flag, value);
+    let deactivate: Str =
+        sq_cred_deactivate_sql(integration_id, activate_flag, &current);
+    let values: Vec<Str> = Vec::new();
+    sq_cred_insert_values(&values, cred_id, integration_id, entry.label,
+        value_text, activate_flag, now);
+    let script: Str = sq_cred_create_script(deactivate, &values);
+    return sq_cred_create_exec(host, store, &entry, script);
 }
 
 fn sq_credential_activate(host: &SqHost, store: &SqStore, id: Str) -> SqBoolRes {
@@ -7548,7 +7804,7 @@ fn sq_credential_update(host: &SqHost, store: &SqStore, id: Str, label: Option<S
                     match value {
                         Some(value) => {
                             sets.push(sq_cat(sq_s("value = "),
-                                sq_sql_text(sq_cred_value_to_string(value))));
+                                sq_sql_text(sq_cred_value_to_string(&value))));
                         },
                         None => {}
                     };
