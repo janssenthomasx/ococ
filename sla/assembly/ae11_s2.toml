@@ -1,0 +1,30 @@
+# AE11-S2 assembly manifest (plan B): whole-program link smoke,
+# second group leaf-qr-mime-02. Baseline cat-sla-overwrite
+# 21355a1f619a602f7dbe3f0f31695091f41407a4 (parent S1 00ae59ed).
+# Crates are assembled in listed order by assemble.py (symbol
+# isolation via <module>__ prefixes); crate sources unmodified.
+# S1 crates appear only as transitive imports in the closure.
+group = "leaf-qr-mime-02"
+baseline = "21355a1f619a602f7dbe3f0f31695091f41407a4"
+main = "ae11_s2_main.sla"
+crates = [
+  "qr",
+  "unicode_norm",
+  "keyed_mutex",
+  "debug_log",
+  "mime",
+  "which_util",
+  "bun_path",
+]
+# Exact native stdout of the smoke main (whole and object routes
+# must both match).
+expected = [
+  "ae11 qr 1 21 441",
+  "ae11 unicode_norm 2 650768 230",
+  "ae11 keyed_mutex 0 1 1",
+  "ae11 debug_log token=[redacted] 20261221-144405",
+  "ae11 mime image/png application/pdf none",
+  "ae11 which_util /usr/bin:/opt/bin /opt/bin /usr/bin",
+  "ae11 bun_path 3 /b /home/x/.bun/bin",
+  "ae11 leaf-qr-mime-02 PASS",
+]

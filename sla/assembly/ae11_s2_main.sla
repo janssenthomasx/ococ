@@ -1,0 +1,124 @@
+// AE11-S2 link-smoke main for group leaf-qr-mime-02.
+// Appended verbatim by assemble.py after the prefixed crate
+// sources, so every crate symbol is referenced as <module>__<name>.
+// Exercises one real surface per crate and prints one line each;
+// ae11_s2_link_smoke.py compares stdout against ae11_s2.toml.
+
+fn ae11_i64s(v: i64) -> str_util__Str {
+    if v == 0 { return str_util__str_from_string("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_util__str_from_vec(out);
+}
+
+fn ae11_bool(b: bool) -> str_util__Str {
+    if b { return str_util__str_from_string("1"); };
+    return str_util__str_from_string("0");
+}
+
+fn ae11_line(a: str_util__Str, b: str_util__Str, c: str_util__Str,
+             d: str_util__Str, e: str_util__Str) {
+    let parts: Vec<str_util__Str> = Vec::new();
+    parts.push(a); parts.push(b); parts.push(c); parts.push(d); parts.push(e);
+    let out: str_util__Str = str_util__str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].len > 0 {
+            if out.len > 0 { out = str_util__str_cat(out, str_util__str_from_string(" ")); };
+            out = str_util__str_cat(out, parts[i]);
+        };
+        i = i + 1;
+    }
+    str_util__str_println(out);
+}
+
+fn ae11_s(s: string) -> str_util__Str { return str_util__str_from_string(s); }
+
+fn ae11_opt(o: Option<str_util__Str>) -> str_util__Str {
+    return match o {
+        Some(v) => { v },
+        None => { ae11_s("none") }
+    };
+}
+
+fn main() -> i64 {
+    // qr: encode short text, version-1 grid geometry
+    let enc: qr__QrResult = qr__qr_encode(ae11_s("HELLO"));
+    ae11_line(
+        ae11_s("ae11"), ae11_s("qr"), ae11_bool(enc.ok),
+        ae11_i64s(enc.size), ae11_i64s(len(enc.modules)));
+
+    // unicode_norm: decompose U+00C0 -> A + combining grave,
+    // combining class of U+0300
+    let cps: Vec<i64> = Vec::new();
+    cps.push(192);
+    let dec: Vec<i64> = unicode_norm__unicode_norm_decompose(cps);
+    let d0: i64 = -1;
+    let d1: i64 = -1;
+    if len(dec) > 0 { d0 = dec[0]; };
+    if len(dec) > 1 { d1 = dec[1]; };
+    ae11_line(
+        ae11_s("ae11"), ae11_s("unicode_norm"), ae11_i64s(len(dec)),
+        ae11_i64s(d0 * 10000 + d1),
+        ae11_i64s(unicode_norm__unicode_norm_combining_class(768)));
+
+    // keyed_mutex: first acquire owns, second waiter queues
+    let km: keyed_mutex__KeyedMutex = keyed_mutex__keyed_mutex_make();
+    km = keyed_mutex__keyed_mutex_acquire_begin(km, ae11_s("k"), 1);
+    let step1: keyed_mutex__KmStep =
+        keyed_mutex__keyed_mutex_acquire_step(km, ae11_s("k"), 1);
+    km = keyed_mutex__keyed_mutex_acquire_begin(step1.t, ae11_s("k"), 2);
+    let step2: keyed_mutex__KmStep =
+        keyed_mutex__keyed_mutex_acquire_step(km, ae11_s("k"), 2);
+    ae11_line(
+        ae11_s("ae11"), ae11_s("keyed_mutex"), ae11_i64s(step1.outcome),
+        ae11_i64s(step2.outcome),
+        ae11_i64s(keyed_mutex__keyed_mutex_size(step2.t)));
+
+    // debug_log: secret redaction + timestamp formatting
+    ae11_line(
+        ae11_s("ae11"), ae11_s("debug_log"),
+        debug_log__dl_redact(ae11_s("token=abc123")),
+        debug_log__dl_timestamp(2026, 12, 21, 14, 44, 5), ae11_s(""));
+
+    // mime: extension lookup (case-insensitive) + essence strip
+    ae11_line(
+        ae11_s("ae11"), ae11_s("mime"),
+        ae11_opt(mime__mime_extension_media_type(ae11_s("photo.PNG"))),
+        mime__mime_essence(ae11_s("Application/PDF; name=a.pdf")),
+        ae11_opt(mime__mime_extension_media_type(ae11_s("photo.zzz"))));
+
+    // which_util: search string joins base and bin dir
+    ae11_line(
+        ae11_s("ae11"), ae11_s("which_util"),
+        which_util__which_search_string(ae11_s("/usr/bin"), Some(ae11_s("/opt/bin"))),
+        which_util__which_search_string(ae11_s(""), Some(ae11_s("/opt/bin"))),
+        which_util__which_search_string(ae11_s("/usr/bin"), None));
+
+    // bun_path: PATH split + home-relative dir
+    let dirs: Vec<str_util__Str> =
+        bun_path__bun_path_dirs(Some(ae11_s("/a:/b:/c")));
+    let under: Vec<str_util__Str> =
+        bun_path__bun_under(Some(ae11_s("/home/x")), ".bun/bin");
+    let under0: str_util__Str = ae11_s("none");
+    if len(under) > 0 { under0 = under[0]; };
+    ae11_line(
+        ae11_s("ae11"), ae11_s("bun_path"), ae11_i64s(len(dirs)),
+        dirs[1], under0);
+
+    str_util__str_println(str_util__str_from_string("ae11 leaf-qr-mime-02 PASS"));
+    return 0;
+}

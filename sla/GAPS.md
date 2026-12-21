@@ -5962,3 +5962,13 @@ config_load cl_nested_filter 5535 > 5000 in assembly/README.md),
 duplicate-symbol collisions beyond this group, and host-surface
 crates remain for later AE11 sections. Local bear-sa is 6c6a162;
 bce7ff5 full-differential rerun is xiaomao's queue call.
+
+## AE11-S2. Assembly link smoke covers second leaf group only (leaf-qr-mime-02)
+
+ae11_s2.toml + ae11_s2_link_smoke.py assemble 7 leaf/pure-logic
+crates (qr, unicode_norm, keyed_mutex, debug_log, mime,
+which_util, bun_path; 12 files with transitive imports) into one
+program and link whole+object native, 8 expected lines 0 diff.
+Queued/large/host-surface crates and merged fn-size limits remain
+for later AE11 sections. Local bear-sa is 6c6a162; bce7ff5
+full-differential rerun is xiaomao's queue call.
