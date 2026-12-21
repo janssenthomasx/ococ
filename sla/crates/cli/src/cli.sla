@@ -5730,7 +5730,8 @@ fn cl_cmd_debug_config(st: &ClState, args: &Vec<Str>) -> ClFlow {
     };
     let req: ClFlow = cl_require_positionals(st, cl_help_debug_config_help(), 0, &res.parsed);
     if req.kind != 0 { return req; };
-    return cl_post_parse(st, cl_s("debug config"));
+    cl_println(st, sd_debug_config_output(cl_debug_config_entries(st)));
+    return cl_flow_ok(0);
 }
 
 
