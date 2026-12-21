@@ -1810,10 +1810,6 @@ fn cl_nested_filter(diags: &Vec<CfgDiagnostic>, path: &Vec<Str>,
             cl_jf_str(k, JsonT::JObject(filtered)),
             cl_remove_assoc(&fields, k));
     };
-        return cl_prepend_field(
-            cl_jf_str(k, JsonT::JObject(filtered)),
-            cl_remove_assoc(&fields, k));
-    };
     match found {
         Some(_other) => {
             cl_diag_invalid(diags, cl_path_push(path, k));

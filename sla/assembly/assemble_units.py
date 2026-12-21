@@ -160,26 +160,17 @@ def main():
         i = min(range(K), key=lambda i: unit_bytes[i])
         units[i].append(c); unit_bytes[i] += b
     main_unit = next(i for i, u in enumerate(units) if main_crate in u)
-    # sa_std extern names (for extern "C" conflict drop)
+    # sa_std extern names: whole-tree scan (frontend import resolution
+    # pulls prelude files beyond the literal @import graph)
     sa_std_root = os.environ.get('SA_STD_PATH', '')
     std_extern_names = set()
     if sa_std_root:
-        imported = set()
-        for p in order:
-            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"', texts[p]):
-                imported.add(m.group(1)[len('sa_std/'):])
-        queue = list(imported); seen_files = set()
-        while queue:
-            rel = queue.pop()
-            if rel in seen_files: continue
-            seen_files.add(rel)
-            path = os.path.join(sa_std_root, 'sa_std', rel)
-            if not os.path.exists(path): continue
-            txt = open(path).read()
-            for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
-                std_extern_names.add(m.group(1))
-            for m in re.finditer(r'@import\s+"([^"]+)"', txt):
-                queue.append(os.path.normpath(os.path.join(os.path.dirname(rel), m.group(1))))
+        for dirpath, _dirs, fnames in os.walk(os.path.join(sa_std_root, 'sa_std')):
+            for fn in fnames:
+                if fn.endswith('.sai'):
+                    txt = open(os.path.join(dirpath, fn)).read()
+                    for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
+                        std_extern_names.add(m.group(1))
     os.makedirs(outdir, exist_ok=True)
     meta = {'units': []}
     for ui, ucrates in enumerate(units):
@@ -191,6 +182,8 @@ def main():
         ref_words = set()
         for p in files:
             ref_words |= set(re.findall(r'[A-Za-z_]\w*', stripped[p]))
+        if ui == main_unit and main_path:
+            ref_words |= set(re.findall(r'[A-Za-z_]\w*', open(main_path).read()))
         stubs = []
         stub_names = []
         for p in order:
