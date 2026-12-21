@@ -1,0 +1,1204 @@
+CASE spinner
+|\xe2\xa0\x8b
+|\xe2\xa0\x99
+|\xe2\xa0\xb9
+|\xe2\xa0\xb8
+|\xe2\xa0\x8f
+|\xe2\xa0\x8b
+|\xe2\xa0\x99
+|\xe2\xa0\xb4
+|\xe2\xa0\x8f
+|\xe2\xa0\xb8
+CASE knight_rider
+|0 0 true false 0 0 0 8
+|\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m
+|1 1 true false 0 0 1 8
+|\e[38;2;123;159;230m\xe2\x96\xa0\e[0m\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m\e[38;2;34;43;67m\xe2\xac\x9d\e[0m
+|7 7 true false 0 0 7 8
+|\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\x96\xa0\e[0m\e[38;2;38;48;76m\xe2\x96\xa0\e[0m\e[38;2;54;69;112m\xe2\x96\xa0\e[0m\e[38;2;80;102;168m\xe2\x96\xa0\e[0m\e[38;2;123;159;230m\xe2\x96\xa0\e[0m\e[38;2;118;153;254m\xe2\x96\xa0\e[0m
+|8 7 true true 0 9 0 0
+|\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\x96\xa0\e[0m\e[38;2;38;48;76m\xe2\x96\xa0\e[0m\e[38;2;54;69;112m\xe2\x96\xa0\e[0m\e[38;2;80;102;168m\xe2\x96\xa0\e[0m\e[38;2;123;159;230m\xe2\x96\xa0\e[0m\e[38;2;118;153;254m\xe2\x96\xa0\e[0m
+|16 7 true true 8 9 0 0
+|\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m\e[38;2;33;41;64m\xe2\xac\x9d\e[0m
+|17 6 false false 0 0 0 7
+|\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;123;159;230m\xe2\x96\xa0\e[0m
+|23 0 false false 0 0 6 7
+|\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;123;159;230m\xe2\x96\xa0\e[0m\e[38;2;80;102;168m\xe2\x96\xa0\e[0m\e[38;2;54;69;112m\xe2\x96\xa0\e[0m\e[38;2;38;48;76m\xe2\x96\xa0\e[0m\e[38;2;28;34;52m\xe2\x96\xa0\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m
+|24 0 false true 0 30 0 0
+|\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;123;159;230m\xe2\x96\xa0\e[0m\e[38;2;80;102;168m\xe2\x96\xa0\e[0m\e[38;2;54;69;112m\xe2\x96\xa0\e[0m\e[38;2;38;48;76m\xe2\x96\xa0\e[0m\e[38;2;28;34;52m\xe2\x96\xa0\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m\e[38;2;74;95;156m\xe2\xac\x9d\e[0m
+|30 0 false true 6 30 0 0
+|\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m\e[38;2;65;83;135m\xe2\xac\x9d\e[0m
+|53 0 false true 29 30 0 0
+|\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m\e[38;2;29;36;56m\xe2\xac\x9d\e[0m
+|54 0 true false 0 0 0 8
+|\e[38;2;118;153;254m\xe2\x96\xa0\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m\e[38;2;28;34;52m\xe2\xac\x9d\e[0m
+|100 0 false true 22 30 0 0
+|\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m\e[38;2;40;50;80m\xe2\xac\x9d\e[0m
+|-5 0 false true 25 30 0 0
+|\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m\e[38;2;36;44;70m\xe2\xac\x9d\e[0m
+|\xe2\xac\x9d\xe2\xac\x9d\xe2\xac\x9d\xe2\xac\x9d\xe2\x96\xa0\xe2\x96\xa0\xe2\x96\xa0\xe2\x96\xa0
+|\e[38;2;128;128;128m[\xe2\x8b\xaf]\e[0m
+CASE interrupt_hint
+|\e[38;2;245;167;66mesc\e[0m \e[38;2;245;167;66magain to interrupt\e[0m
+|\e[38;2;255;255;255mesc\e[0m \e[38;2;128;128;128minterrupt\e[0m
+|esc again to interrupt
+CASE duration_ms
+|0 0ms
+|1 1ms
+|999 999ms
+|1000 1.0s
+|1500 1.5s
+|59999 60.0s
+|60000 1m 0s
+|61000 1m 1s
+|3599999 59m 59s
+|3600000 1h 0m
+|3661000 1h 1m
+|86400000 1d 0h
+|90061000 1d 1h
+|-5 -5ms
+|123456789 1d 10h
+|45000 45.0s
+|250 250ms
+CASE verbosity
+|low low
+|medium medium
+|high high
+|x low
+| low
+CASE wrap
+n=4
+|hello
+|world this
+|is a wrap
+|test
+n=5
+|supercalif
+|ragilistic
+|expialidoc
+|ious and
+|more
+n=2
+|a  b   c  
+|d
+n=3
+|one
+|two three
+|four
+n=2
+|\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c
+|hello \xe4\xb8\x96\xe7\x95\x8c
+n=1
+|x
+n=1
+|
+n=1
+|lead trail
+n=2
+|hello world this is
+|a wrap test
+n=3
+|supercalifragilistic
+|expialidocious and
+|more
+n=1
+|a  b   c    d
+n=3
+|one
+|two three
+|four
+n=1
+|\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c hello \xe4\xb8\x96\xe7\x95\x8c
+n=1
+|x
+n=1
+|
+n=1
+|lead trail  
+n=1
+|hello world this is a wrap test
+n=2
+|supercalifragilisticexpialidocious and
+|more
+n=1
+|a  b   c    d
+n=3
+|one
+|two three
+|four
+n=1
+|\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c hello \xe4\xb8\x96\xe7\x95\x8c
+n=1
+|x
+n=1
+|
+n=1
+|lead trail  
+n=12
+|hel
+|lo
+|wor
+|ld
+|thi
+|s
+|is
+|a
+|wra
+|p
+|tes
+|t
+n=15
+|sup
+|erc
+|ali
+|fra
+|gil
+|ist
+|ice
+|xpi
+|ali
+|doc
+|iou
+|s
+|and
+|mor
+|e
+n=4
+|a 
+|b  
+|c  
+|d
+n=6
+|one
+|two
+|thr
+|ee
+|fou
+|r
+n=8
+|\xe4\xbd\xa0
+|\xe5\xa5\xbd
+|\xe4\xb8\x96
+|\xe7\x95\x8c
+|hel
+|lo
+|\xe4\xb8\x96
+|\xe7\x95\x8c
+n=1
+|x
+n=1
+|
+n=4
+|lea
+|d
+|tra
+|il 
+n=4
+|a
+|b
+|c
+|d
+n=1
+|x
+n=5
+|h
+|e
+|l
+|l
+|o
+CASE wrap_styled
+n=2
+|\e[31mred text
+|here\e[0m plain
+n=3
+|\e[1mbold\e[0m and
+|\e[38;5;196mcolor256\e[0m
+|end
+n=3
+|no styles
+|at all in
+|this one
+n=1
+|\e[38;2;10;20;30mrgb\e[0m x
+n=1
+|\e[31mred text here\e[0m plain
+n=2
+|\e[1mbold\e[0m and \e[38;5;196mcolor256\e[0m
+|end
+n=2
+|no styles at all in
+|this one
+n=1
+|\e[38;2;10;20;30mrgb\e[0m x
+n=4
+|\e[31mred
+|text
+|here\e[0m
+|plain
+n=5
+|\e[1mbold\e[0m
+|and \e[38;5;196mc\e[0m
+|\e[38;5;196molor2\e[0m
+|\e[38;5;196m56\e[0m
+|end
+n=7
+|no st
+|yles
+|at
+|all
+|in
+|this
+|one
+n=1
+|\e[38;2;10;20;30mrgb\e[0m x
+CASE inline
+|\e[38;2;238;238;238mplain text only\e[0m
+|\e[1;38;2;245;167;66mbold\e[0m\e[38;2;238;238;238m and \e[0m\e[3;38;2;229;192;123mitalic\e[0m\e[38;2;238;238;238m and \e[0m\e[1;3;38;2;245;167;66mboth\e[0m\e[38;2;238;238;238m end\e[0m
+|\e[38;2;127;216;143mcode span\e[0m\e[38;2;238;238;238m after\e[0m
+|\e[4;38;2;86;182;194m\e[38;2;238;238;238mlink text\e[0m\e[0m\e[38;2;238;238;238m (\e[0m\e[4;38;2;250;178;131mhttps://example.com/a\e[0m\e[38;2;238;238;238m)\e[0m
+|\e[4;38;2;86;182;194mimg alt\e[0m\e[38;2;238;238;238m after\e[0m
+|\e[38;2;238;238;238msee \e[0m\e[4;38;2;250;178;131mhttps://example.com/path?q=1\e[0m\e[38;2;238;238;238m now\e[0m
+|\e[38;2;238;238;238mmail me at \e[0m\e[4;38;2;250;178;131mbob@example.com\e[0m\e[38;2;238;238;238m please\e[0m
+|\e[38;2;127;216;143m&\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m<\e[0m\e[38;2;238;238;238mtag\e[0m\e[38;2;127;216;143m>\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m"\e[0m\e[38;2;238;238;238mq\e[0m\e[38;2;127;216;143m"\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m&\e[0m\e[38;2;238;238;238m#39;\e[0m
+|\e[4;38;2;250;178;131mhttps://auto.example/x\e[0m
+|\e[38;2;238;238;238m<b>\e[0m\e[38;2;238;238;238mhtml\e[0m\e[38;2;238;238;238m</b>\e[0m\e[38;2;238;238;238m text\e[0m
+|\e[38;2;238;238;238m*\e[0m\e[38;2;238;238;238mescaped\e[0m\e[38;2;238;238;238m*\e[0m\e[38;2;238;238;238m stars\e[0m
+|\e[4;38;2;86;182;194m\e[38;2;238;238;238mref link\e[0m\e[0m\e[38;2;238;238;238m and \e[0m\e[4;38;2;86;182;194m\e[38;2;238;238;238mshortcut\e[0m\e[0m
+|\e[38;2;128;128;128mstrike\e[0m\e[38;2;238;238;238m text\e[0m
+|\e[1;38;2;245;167;66munder\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;229;192;123mem\e[0m
+raised
+CASE syntax
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m42\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216min\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;128;128;128m(* comment *)\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m1\e[0m
+|let x = 42 in (* comment *) x + 1
+|\e[1;3;38;2;229;192;123mmodule\e[0m\e[38;2;238;238;238m \e[0m\e[1;38;2;229;192;123mM\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[1;3;38;2;229;192;123mstruct\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mf\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117ms\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m"hi\e[0m\e[38;2;157;124;216m\\n\e[0m\e[38;2;127;216;143m"\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216mend\e[0m
+|module M = struct let f s = "hi\\n" end
+|\e[38;2;250;178;131mdef\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;250;178;131mf\e[0m\e[38;2;238;238;238m(\e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;86;182;194m:\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216mreturn\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m*\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m \e[0m\e[1;3;38;2;245;167;66m# TODO fix\e[0m
+|def f(x): return x * 2  # TODO fix
+|\e[3;38;2;157;124;216mconst\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117ms\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m`tpl \e[0m\e[38;2;86;182;194m${\e[0m\e[38;2;224;108;117mname\e[0m\e[38;2;86;182;194m}\e[0m\e[38;2;127;216;143m end`\e[0m\e[38;2;86;182;194m;\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;128;128;128m// note\e[0m
+|const s = `tpl ${name} end`; // note
+|\e[1;3;38;2;229;192;123minterface\e[0m\e[38;2;238;238;238m \e[0m\e[1;38;2;229;192;123mA\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m{\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;86;182;194m:\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;239;108;108mnumber\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m}\e[0m
+|interface A { x: number }
+|\e[38;2;250;178;131mfn\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;250;178;131mmain\e[0m\e[38;2;238;238;238m(\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m{\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mv\e[0m\e[38;2;86;182;194m:\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;239;108;108mVec\e[0m\e[38;2;86;182;194m<\e[0m\e[38;2;239;108;108mi32\e[0m\e[38;2;86;182;194m>\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mvec\e[0m\e[38;2;86;182;194m!\e[0m\e[38;2;238;238;238m[\e[0m\e[38;2;245;167;66m1\e[0m\e[38;2;86;182;194m,\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2\e[0m\e[38;2;238;238;238m]\e[0m\e[38;2;86;182;194m;\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m}\e[0m
+|fn main() { let v: Vec<i32> = vec![1, 2]; }
+|\e[38;2;250;178;131mfunc\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;250;178;131mmain\e[0m\e[38;2;238;238;238m(\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m{\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mfmt\e[0m\e[38;2;86;182;194m.\e[0m\e[38;2;224;108;117mPrintln\e[0m\e[38;2;238;238;238m(\e[0m\e[38;2;127;216;143m"hi"\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m}\e[0m
+|func main() { fmt.Println("hi") }
+|\e[38;2;238;238;238m{\e[0m\e[38;2;224;108;117m"key"\e[0m\e[38;2;86;182;194m:\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m[\e[0m\e[38;2;245;167;66m1\e[0m\e[38;2;86;182;194m,\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2.5\e[0m\e[38;2;86;182;194m,\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66mtrue\e[0m\e[38;2;86;182;194m,\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66mnull\e[0m\e[38;2;238;238;238m]\e[0m\e[38;2;238;238;238m}\e[0m
+|{"key": [1, 2.5, true, null]}
+|\e[38;2;158;231;122m+added line\e[0m
+|+added line
+|\e[38;2;239;108;108m-removed line\e[0m
+|-removed line
+|\e[1;38;2;118;153;254m@@ -1,2 +3,4 @@\e[0m
+|@@ -1,2 +3,4 @@
+|\e[1;38;2;157;124;216m# Heading **bold**\e[0m
+|# Heading **bold**
+|\e[38;2;224;108;117mecho\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117m$HOME\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m|\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mgrep\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m-\e[0m\e[38;2;224;108;117mn\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mfoo\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;128;128;128m# comment\e[0m
+|echo $HOME | grep -n foo # comment
+|\e[38;2;239;108;108mint\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mmain\e[0m\e[38;2;238;238;238m(\e[0m\e[3;38;2;157;124;216mvoid\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m{\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;128;128;128m/* block */\e[0m\e[38;2;238;238;238m \e[0m\e[3;38;2;157;124;216mreturn\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m0\e[0m\e[38;2;86;182;194m;\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;238;238;238m}\e[0m
+|int main(void) { /* block */ return 0; }
+|\e[38;2;238;238;238mplain line with 123 and "str"\e[0m
+|plain line with 123 and "str"
+|\e[38;2;238;238;238mwhatever 42\e[0m
+|whatever 42
+|\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m'single'\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;127;216;143m"double"\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m0x1F\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m1e5\e[0m
+|x = 'single' + "double" + 0x1F + 1e5
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117ma\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m/\e[0m\e[38;2;224;108;117mregex\e[0m\e[38;2;86;182;194m/\e[0m\e[38;2;86;182;194m;\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mobj\e[0m\e[38;2;86;182;194m.\e[0m\e[38;2;224;108;117mmethod\e[0m\e[38;2;238;238;238m(\e[0m\e[38;2;245;167;66m@dec\e[0m\e[38;2;238;238;238m)\e[0m
+|let a = /regex/; obj.method(@dec)
+|\e[38;2;86;182;194m<\e[0m\e[38;2;239;108;108mdiv\e[0m\e[38;2;86;182;194m \e[0m\e[38;2;157;124;216mclass\e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;127;216;143m"a"\e[0m\e[38;2;86;182;194m>\e[0m\e[38;2;224;108;117mtext\e[0m\e[38;2;86;182;194m<\e[0m\e[38;2;86;182;194m/\e[0m\e[38;2;239;108;108mdiv\e[0m\e[38;2;86;182;194m>\e[0m
+|<div class="a">text</div>
+CASE markdown
+n=4
+|\e[1;4;38;2;157;124;216mTitle\e[0m
+|
+|\e[38;2;238;238;238mHello \e[0m\e[1;38;2;245;167;66mworld\e[0m\e[38;2;238;238;238m, this is a paragraph that should wrap nicely at some width.\e[0m
+|
+n=8
+|\e[1;38;2;157;124;216mSub heading\e[0m
+|
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem one\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem two with \e[0m\e[38;2;127;216;143mcode\e[0m
+|  \e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mnested item\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;128;128;128m[ ] \e[0m\e[38;2;238;238;238mtask open\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;158;231;122m[x] \e[0m\e[38;2;238;238;238mtask done\e[0m
+|
+n=5
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123mquoted line\e[0m
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123mmore quote\e[0m
+|
+|\e[38;2;238;238;238mplain after\e[0m
+|
+n=3
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m1\e[0m
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117my\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2\e[0m
+|
+n=3
+|\e[38;2;238;238;238mno lang fence\e[0m
+|\e[38;2;238;238;238mline2\e[0m
+|
+n=8
+|\e[38;2;72;72;72m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[1;38;2;157;124;216mName\e[0m                                  \e[38;2;72;72;72m\xe2\x94\x82\e[0m                                \e[1;38;2;157;124;216mValue\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238malpha\e[0m                                 \e[38;2;72;72;72m\xe2\x94\x82\e[0m                                    \e[38;2;238;238;238m1\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238mbeta\e[0m                                  \e[38;2;72;72;72m\xe2\x94\x82\e[0m                                   \e[38;2;238;238;238m22\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[0m
+|
+n=4
+|\e[1;4;38;2;157;124;216mSetext Title\e[0m
+|
+|\e[38;2;238;238;238mbody text\e[0m
+|
+n=6
+|\e[38;2;238;238;238mpara one continued line\e[0m
+|
+|\e[38;2;238;238;238m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|\e[38;2;238;238;238mpara two\e[0m
+|
+n=4
+|\e[38;2;250;178;131m1. \e[0m\e[38;2;238;238;238mfirst\e[0m
+|\e[38;2;250;178;131m2. \e[0m\e[38;2;238;238;238msecond\e[0m
+|\e[38;2;250;178;131m3. \e[0m\e[38;2;238;238;238mthird\e[0m
+|
+n=2
+|\e[38;2;238;238;238mtext with \e[0m\e[4;38;2;86;182;194m\e[38;2;238;238;238ma link\e[0m\e[0m\e[38;2;238;238;238m (\e[0m\e[4;38;2;250;178;131mhttps://example.com\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m and \e[0m\e[4;38;2;86;182;194mimg\e[0m\e[38;2;238;238;238m inline\e[0m
+|
+n=5
+|\e[38;2;238;238;238mindented code block\e[0m
+|\e[38;2;238;238;238m second line\e[0m
+|
+|\e[38;2;238;238;238mafter\e[0m
+|
+n=6
+|\e[38;2;238;238;238m<div>\e[0m
+|\e[38;2;238;238;238mraw html\e[0m
+|\e[38;2;238;238;238m</div>\e[0m
+|
+|\e[38;2;238;238;238mtext\e[0m
+|
+n=3
+|\e[38;2;238;238;238mline with trailing spaces\e[0m
+|\e[38;2;238;238;238mhard break next\e[0m
+|
+n=3
+|\e[38;2;238;238;238ma very long paragraph with many words to force wrapping across multiple lines
+|when the width is small enough to matter here\e[0m
+|
+n=1
+|
+n=5
+|\e[1;4;38;2;157;124;216mTitle\e[0m
+|
+|\e[38;2;238;238;238mHello \e[0m\e[1;38;2;245;167;66mworld\e[0m\e[38;2;238;238;238m, this is a paragraph that
+|should wrap nicely at some width.\e[0m
+|
+n=8
+|\e[1;38;2;157;124;216mSub heading\e[0m
+|
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem one\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem two with \e[0m\e[38;2;127;216;143mcode\e[0m
+|  \e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mnested item\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;128;128;128m[ ] \e[0m\e[38;2;238;238;238mtask open\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;158;231;122m[x] \e[0m\e[38;2;238;238;238mtask done\e[0m
+|
+n=5
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123mquoted line\e[0m
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123mmore quote\e[0m
+|
+|\e[38;2;238;238;238mplain after\e[0m
+|
+n=3
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m1\e[0m
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117my\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2\e[0m
+|
+n=3
+|\e[38;2;238;238;238mno lang fence\e[0m
+|\e[38;2;238;238;238mline2\e[0m
+|
+n=8
+|\e[38;2;72;72;72m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[1;38;2;157;124;216mName\e[0m              \e[38;2;72;72;72m\xe2\x94\x82\e[0m            \e[1;38;2;157;124;216mValue\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238malpha\e[0m             \e[38;2;72;72;72m\xe2\x94\x82\e[0m                \e[38;2;238;238;238m1\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238mbeta\e[0m              \e[38;2;72;72;72m\xe2\x94\x82\e[0m               \e[38;2;238;238;238m22\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[0m
+|
+n=4
+|\e[1;4;38;2;157;124;216mSetext Title\e[0m
+|
+|\e[38;2;238;238;238mbody text\e[0m
+|
+n=6
+|\e[38;2;238;238;238mpara one continued line\e[0m
+|
+|\e[38;2;238;238;238m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|\e[38;2;238;238;238mpara two\e[0m
+|
+n=4
+|\e[38;2;250;178;131m1. \e[0m\e[38;2;238;238;238mfirst\e[0m
+|\e[38;2;250;178;131m2. \e[0m\e[38;2;238;238;238msecond\e[0m
+|\e[38;2;250;178;131m3. \e[0m\e[38;2;238;238;238mthird\e[0m
+|
+n=3
+|\e[38;2;238;238;238mtext with \e[0m\e[4;38;2;86;182;194m\e[38;2;238;238;238ma link\e[0m\e[0m\e[38;2;238;238;238m (\e[0m\e[4;38;2;250;178;131mhttps://example.com\e[0m\e[38;2;238;238;238m)\e[0m\e[38;2;238;238;238m
+|and \e[0m\e[4;38;2;86;182;194mimg\e[0m\e[38;2;238;238;238m inline\e[0m
+|
+n=5
+|\e[38;2;238;238;238mindented code block\e[0m
+|\e[38;2;238;238;238m second line\e[0m
+|
+|\e[38;2;238;238;238mafter\e[0m
+|
+n=6
+|\e[38;2;238;238;238m<div>\e[0m
+|\e[38;2;238;238;238mraw html\e[0m
+|\e[38;2;238;238;238m</div>\e[0m
+|
+|\e[38;2;238;238;238mtext\e[0m
+|
+n=3
+|\e[38;2;238;238;238mline with trailing spaces\e[0m
+|\e[38;2;238;238;238mhard break next\e[0m
+|
+n=5
+|\e[38;2;238;238;238ma very long paragraph with many words to
+|force wrapping across multiple lines
+|when the width is small enough to matter
+|here\e[0m
+|
+n=1
+|
+n=5
+|Title
+|
+|Hello world, this is a paragraph that should wrap nicely at
+|some width.
+|
+n=5
+|\e[1;4;38;2;157;124;216m# Title\e[0m
+|
+|\e[38;2;238;238;238mHello \e[0m\e[1;38;2;245;167;66m**world**\e[0m\e[38;2;238;238;238m, this is a paragraph that should wrap nicely
+|at some width.\e[0m
+|
+n=5
+|\e[1;4;38;2;214;140;39mTitle\e[0m
+|
+|\e[38;2;26;26;26mHello \e[0m\e[1;38;2;214;140;39mworld\e[0m\e[38;2;26;26;26m, this is a paragraph that should wrap nicely at
+|some width.\e[0m
+|
+n=8
+|Sub heading
+|
+|- item one
+|- item two with code
+|  - nested item
+|- [ ] task open
+|- [x] task done
+|
+n=8
+|\e[1;38;2;157;124;216m## Sub heading\e[0m
+|
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem one\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mitem two with \e[0m\e[38;2;127;216;143m`code`\e[0m
+|  \e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mnested item\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;128;128;128m[ ] \e[0m\e[38;2;238;238;238mtask open\e[0m
+|\e[38;2;250;178;131m- \e[0m\e[38;2;158;231;122m[x] \e[0m\e[38;2;238;238;238mtask done\e[0m
+|
+n=8
+|\e[1;38;2;214;140;39mSub heading\e[0m
+|
+|\e[38;2;59;125;216m- \e[0m\e[38;2;26;26;26mitem one\e[0m
+|\e[38;2;59;125;216m- \e[0m\e[38;2;26;26;26mitem two with \e[0m\e[38;2;61;154;87mcode\e[0m
+|  \e[38;2;59;125;216m- \e[0m\e[38;2;26;26;26mnested item\e[0m
+|\e[38;2;59;125;216m- \e[0m\e[38;2;128;128;128m[ ] \e[0m\e[38;2;26;26;26mtask open\e[0m
+|\e[38;2;59;125;216m- \e[0m\e[38;2;98;236;98m[x] \e[0m\e[38;2;26;26;26mtask done\e[0m
+|
+n=5
+|\xe2\x94\x82 quoted line
+|\xe2\x94\x82 more quote
+|
+|plain after
+|
+n=5
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123m> quoted line\e[0m
+|\e[38;2;229;192;123m\xe2\x94\x82 \e[0m\e[3;38;2;229;192;123m> more quote\e[0m
+|
+|\e[38;2;238;238;238mplain after\e[0m
+|
+n=5
+|\e[38;2;176;133;31m\xe2\x94\x82 \e[0m\e[3;38;2;176;133;31mquoted line\e[0m
+|\e[38;2;176;133;31m\xe2\x94\x82 \e[0m\e[3;38;2;176;133;31mmore quote\e[0m
+|
+|\e[38;2;26;26;26mplain after\e[0m
+|
+n=3
+|let x = 1
+|let y = x + 2
+|
+n=5
+|\e[38;2;127;216;143m```ocaml\e[0m
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m1\e[0m
+|\e[3;38;2;157;124;216mlet\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117my\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m=\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;224;108;117mx\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;86;182;194m+\e[0m\e[38;2;238;238;238m \e[0m\e[38;2;245;167;66m2\e[0m
+|\e[38;2;127;216;143m```\e[0m
+|
+n=3
+|\e[3;38;2;214;140;39mlet\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;209;56;61mx\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;49;135;149m=\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;214;140;39m1\e[0m
+|\e[3;38;2;214;140;39mlet\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;209;56;61my\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;49;135;149m=\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;209;56;61mx\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;49;135;149m+\e[0m\e[38;2;26;26;26m \e[0m\e[38;2;214;140;39m2\e[0m
+|
+n=3
+|no lang fence
+|line2
+|
+n=5
+|\e[38;2;127;216;143m```\e[0m
+|\e[38;2;238;238;238mno lang fence\e[0m
+|\e[38;2;238;238;238mline2\e[0m
+|\e[38;2;127;216;143m```\e[0m
+|
+n=3
+|\e[38;2;26;26;26mno lang fence\e[0m
+|\e[38;2;26;26;26mline2\e[0m
+|
+n=8
+|\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90
+|\xe2\x94\x82 Name                        \xe2\x94\x82                      Value \xe2\x94\x82
+|\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4
+|\xe2\x94\x82 alpha                       \xe2\x94\x82                          1 \xe2\x94\x82
+|\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4
+|\xe2\x94\x82 beta                        \xe2\x94\x82                         22 \xe2\x94\x82
+|\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98
+|
+n=8
+|\e[38;2;72;72;72m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[1;38;2;157;124;216mName\e[0m                        \e[38;2;72;72;72m\xe2\x94\x82\e[0m                      \e[1;38;2;157;124;216mValue\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238malpha\e[0m                       \e[38;2;72;72;72m\xe2\x94\x82\e[0m                          \e[38;2;238;238;238m1\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x82\e[0m \e[38;2;238;238;238mbeta\e[0m                        \e[38;2;72;72;72m\xe2\x94\x82\e[0m                         \e[38;2;238;238;238m22\e[0m \e[38;2;72;72;72m\xe2\x94\x82\e[0m
+|\e[38;2;72;72;72m\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[0m
+|
+n=8
+|\e[38;2;184;184;184m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x82\e[0m \e[1;38;2;214;140;39mName\e[0m                        \e[38;2;184;184;184m\xe2\x94\x82\e[0m                      \e[1;38;2;214;140;39mValue\e[0m \e[38;2;184;184;184m\xe2\x94\x82\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x82\e[0m \e[38;2;26;26;26malpha\e[0m                       \e[38;2;184;184;184m\xe2\x94\x82\e[0m                          \e[38;2;26;26;26m1\e[0m \e[38;2;184;184;184m\xe2\x94\x82\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x82\e[0m \e[38;2;26;26;26mbeta\e[0m                        \e[38;2;184;184;184m\xe2\x94\x82\e[0m                         \e[38;2;26;26;26m22\e[0m \e[38;2;184;184;184m\xe2\x94\x82\e[0m
+|\e[38;2;184;184;184m\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\e[0m
+|
+n=4
+|Setext Title
+|
+|body text
+|
+n=4
+|\e[1;4;38;2;157;124;216m# Setext Title\e[0m
+|
+|\e[38;2;238;238;238mbody text\e[0m
+|
+n=4
+|\e[1;4;38;2;214;140;39mSetext Title\e[0m
+|
+|\e[38;2;26;26;26mbody text\e[0m
+|
+n=6
+|para one continued line
+|
+|\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80
+|
+|para two
+|
+n=7
+|\e[38;2;238;238;238mpara one\e[0m
+|\e[38;2;238;238;238mcontinued line\e[0m
+|
+|\e[38;2;238;238;238m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|\e[38;2;238;238;238mpara two\e[0m
+|
+n=6
+|\e[38;2;26;26;26mpara one continued line\e[0m
+|
+|\e[38;2;26;26;26m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|\e[38;2;26;26;26mpara two\e[0m
+|
+n=4
+|1. first
+|2. second
+|3. third
+|
+n=4
+|\e[38;2;250;178;131m1. \e[0m\e[38;2;238;238;238mfirst\e[0m
+|\e[38;2;250;178;131m2. \e[0m\e[38;2;238;238;238msecond\e[0m
+|\e[38;2;250;178;131m3. \e[0m\e[38;2;238;238;238mthird\e[0m
+|
+n=4
+|\e[38;2;59;125;216m1. \e[0m\e[38;2;26;26;26mfirst\e[0m
+|\e[38;2;59;125;216m2. \e[0m\e[38;2;26;26;26msecond\e[0m
+|\e[38;2;59;125;216m3. \e[0m\e[38;2;26;26;26mthird\e[0m
+|
+n=2
+|text with a link (https://example.com) and img inline
+|
+n=3
+|\e[38;2;238;238;238mtext with \e[0m\e[4;38;2;86;182;194m[a link]\e[0m\e[4;38;2;250;178;131m(https://example.com)\e[0m\e[38;2;238;238;238m and \e[0m\e[4;38;2;86;182;194m![img]\e[0m\e[4;38;2;250;178;131m(x.png)\e[0m\e[38;2;238;238;238m
+|inline\e[0m
+|
+n=2
+|\e[38;2;26;26;26mtext with \e[0m\e[4;38;2;49;135;149m\e[38;2;26;26;26ma link\e[0m\e[0m\e[38;2;26;26;26m (\e[0m\e[4;38;2;59;125;216mhttps://example.com\e[0m\e[38;2;26;26;26m)\e[0m\e[38;2;26;26;26m and \e[0m\e[4;38;2;49;135;149mimg\e[0m\e[38;2;26;26;26m inline\e[0m
+|
+n=5
+|indented code block
+|second line
+|
+|after
+|
+n=5
+|\e[38;2;238;238;238mindented code block\e[0m
+|\e[38;2;238;238;238m second line\e[0m
+|
+|\e[38;2;238;238;238mafter\e[0m
+|
+n=5
+|\e[38;2;26;26;26mindented code block\e[0m
+|\e[38;2;26;26;26m second line\e[0m
+|
+|\e[38;2;26;26;26mafter\e[0m
+|
+n=6
+|<div>
+|raw html
+|</div>
+|
+|text
+|
+n=6
+|\e[38;2;238;238;238m<div>\e[0m
+|\e[38;2;238;238;238mraw html\e[0m
+|\e[38;2;238;238;238m</div>\e[0m
+|
+|\e[38;2;238;238;238mtext\e[0m
+|
+n=6
+|\e[38;2;26;26;26m<div>\e[0m
+|\e[38;2;26;26;26mraw html\e[0m
+|\e[38;2;26;26;26m</div>\e[0m
+|
+|\e[38;2;26;26;26mtext\e[0m
+|
+n=3
+|line with trailing spaces
+|hard break next
+|
+n=3
+|\e[38;2;238;238;238mline with trailing spaces \e[0m
+|\e[38;2;238;238;238mhard break next\e[0m
+|
+n=3
+|\e[38;2;26;26;26mline with trailing spaces\e[0m
+|\e[38;2;26;26;26mhard break next\e[0m
+|
+n=4
+|a very long paragraph with many words to force wrapping
+|across multiple lines when the width is small enough to
+|matter here
+|
+n=4
+|\e[38;2;238;238;238ma very long paragraph with many words to force wrapping
+|across multiple lines when the width is small enough to
+|matter here\e[0m
+|
+n=4
+|\e[38;2;26;26;26ma very long paragraph with many words to force wrapping
+|across multiple lines when the width is small enough to
+|matter here\e[0m
+|
+n=1
+|
+n=1
+|
+n=1
+|
+|stats 146 36914 8388608
+CASE diff
+n=8
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                                                                    
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m                                                                   
+|\e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m                                                                   
+|\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m                                                                      
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m                                                              
+|\e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                                                                       
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m                                                                          
+|\e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m                                                                          
+n=6
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                            \e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                            
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m                           \e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m                           
+|\e[48;2;20;20;20m                                        \e[0m\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m                              
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m                                                              
+|\e[38;2;143;143;143;48;2;20;20;20m 10 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                               \e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                               
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m                                  \e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m                                  
+n=6
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                                                     \e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                                                     
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m                                                    \e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m                                                    
+|\e[48;2;20;20;20m                                                                 \e[0m\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m                                                       
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m                                                                                                                
+|\e[38;2;143;143;143;48;2;20;20;20m 10 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                                                        \e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                                                        
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m                                                           \e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m                                                           
+n=8
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                                                
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m                                               
+|\e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m                                               
+|\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m                                                  
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m                                          
+|\e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                                                   
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m                                                      
+|\e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m                                                      
+n=8
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m                  
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m                 
+|\e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m                 
+|\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m                    
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m            
+|\e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m                     
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m                        
+|\e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m                        
+n=6
+|\e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m        \e[38;2;143;143;143;48;2;20;20;20m  1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mcontext\e[0m        
+|\e[38;2;143;143;143;48;2;45;31;38m  2 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold line\e[0m       \e[38;2;143;143;143;48;2;27;43;52m  2 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew line\e[0m       
+|\e[48;2;20;20;20m                    \e[0m\e[38;2;143;143;143;48;2;27;43;52m  3 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59madded\e[0m          
+|\e[38;2;130;139;184;48;2;20;20;20m @@ -10,2 +11,2 @@\e[0m                      
+|\e[38;2;143;143;143;48;2;20;20;20m 10 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m           \e[38;2;143;143;143;48;2;20;20;20m 11 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mctx2\e[0m           
+|\e[38;2;143;143;143;48;2;45;31;38m 11 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mx\e[0m              \e[38;2;143;143;143;48;2;27;43;52m 12 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59my\e[0m              
+n=0
+n=2
+|\e[38;2;143;143;143;48;2;20;20;20m   \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mno hunks here\e[0m                                                               
+|\e[38;2;143;143;143;48;2;20;20;20m 1 \e[0m\e[38;2;130;139;184;48;2;20;20;20m \e[0m\e[38;2;130;139;184;48;2;20;20;20mjust text\e[0m                                                                   
+n=8
+|\e[38;2;143;143;143;48;2;45;31;38m 1 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44ma very long\e[0m     
+|\e[38;2;143;143;143;48;2;45;31;38m   \e[0m\e[38;2;226;106;117;48;2;55;34;44m \e[0m\e[38;2;197;59;83;48;2;55;34;44mremoved line\e[0m    
+|\e[38;2;143;143;143;48;2;45;31;38m   \e[0m\e[38;2;226;106;117;48;2;55;34;44m \e[0m\e[38;2;197;59;83;48;2;55;34;44mthat exceeds\e[0m    
+|\e[38;2;143;143;143;48;2;45;31;38m   \e[0m\e[38;2;226;106;117;48;2;55;34;44m \e[0m\e[38;2;197;59;83;48;2;55;34;44mwidth\e[0m           
+|\e[38;2;143;143;143;48;2;27;43;52m 1 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59ma very long\e[0m     
+|\e[38;2;143;143;143;48;2;27;43;52m   \e[0m\e[38;2;184;219;135;48;2;32;48;59m \e[0m\e[38;2;79;214;190;48;2;32;48;59madded line that\e[0m 
+|\e[38;2;143;143;143;48;2;27;43;52m   \e[0m\e[38;2;184;219;135;48;2;32;48;59m \e[0m\e[38;2;79;214;190;48;2;32;48;59mexceeds width\e[0m   
+|\e[38;2;143;143;143;48;2;27;43;52m   \e[0m\e[38;2;184;219;135;48;2;32;48;59m \e[0m\e[38;2;79;214;190;48;2;32;48;59mtoo\e[0m             
+CASE flat_user
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mhello there\e[0m                                                                  \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=3
+|\e[38;2;72;72;72m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;72;72;72m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mpending text\e[0m                                                                 \e[0m
+|\e[38;2;72;72;72m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=5
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                   \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20ma longer user\e[0m    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mmessage that\e[0m     \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mwraps\e[0m            \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                   \e[0m
+n=3
+|\xe2\x94\x83                                                                               
+|\xe2\x94\x83  no color                                                                     
+|\xe2\x94\x83                                                                               
+n=6
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mwith files\e[0m                                                                   \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[1;38;2;20;20;20;48;2;147;162;183m file \e[0m\e[38;2;128;128;128;48;2;32;32;32m file:///a.txt \e[0m                                                        \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[1;38;2;20;20;20;48;2;147;162;183m file \e[0m\e[38;2;128;128;128;48;2;32;32;32m attachment \e[0m                                                           \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[1;38;2;20;20;20;48;2;147;162;183m file \e[0m\e[38;2;128;128;128;48;2;32;32;32m attachment \e[0m                                                           \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+CASE flat_assistant_text
+n=1
+|   \e[38;2;238;238;238mHello \e[0m\e[1;38;2;245;167;66mworld\e[0m
+n=6
+|   \e[1;4;38;2;157;124;216mHead\e[0m
+|   
+|   \e[38;2;238;238;238mPara text here.\e[0m
+|   
+|   \e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mone\e[0m
+|   \e[38;2;250;178;131m- \e[0m\e[38;2;238;238;238mtwo\e[0m
+n=1
+|   \e[1;38;2;245;167;66m**raw**\e[0m\e[38;2;238;238;238m md\e[0m
+n=2
+|   \e[38;2;238;238;238mwrapping assistant text for
+|   width test\e[0m
+n=0
+n=0
+CASE flat_reasoning
+n=2
+|   \e[38;2;150;103;43m+ Thought: Plan \xc2\xb7 500ms\e[0m
+|   \e[38;2;238;238;238manswer\e[0m
+n=6
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;150;103;43mThought: 500ms\e[0m
+|
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[1;38;2;245;167;66mPlan\e[0m
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m 
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;128;128;128mstep one step two\e[0m
+|   \e[38;2;238;238;238manswer\e[0m
+n=6
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;150;103;43m- Thought: 500ms\e[0m
+|
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[1;38;2;245;167;66mPlan\e[0m
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[38;2;128;128;128mstep one step two\e[0m
+|   \e[38;2;238;238;238manswer\e[0m
+n=6
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;150;103;43m- Thought: 500ms\e[0m
+|
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[1;38;2;245;167;66mPlan\e[0m
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[38;2;128;128;128mstep one step two\e[0m
+|   \e[38;2;238;238;238manswer\e[0m
+n=2
+|   \e[38;2;255;255;255m\xe2\xa0\x8b Thinking\e[0m
+|   \e[38;2;238;238;238mpartial\e[0m
+n=2
+|   \e[38;2;255;255;255m\xe2\x8b\xaf Thinking\e[0m
+|   \e[38;2;238;238;238mpartial\e[0m
+n=2
+|   \e[38;2;150;103;43m+ Thought \xc2\xb7 2 steps \xc2\xb7 300ms\e[0m
+|   \e[38;2;238;238;238mdone\e[0m
+n=7
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;150;103;43m- Thought: 100ms\e[0m
+|
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[38;2;128;128;128mfirst\e[0m
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m \e[38;2;150;103;43m- Thought: 200ms\e[0m
+|
+|   \e[38;2;16;16;16m\xe2\x94\x83\e[0m   \e[38;2;128;128;128msecond\e[0m
+|   \e[38;2;238;238;238mdone\e[0m
+n=1
+|   \e[38;2;150;103;43m+ Thought \xc2\xb7 100ms\e[0m
+CASE flat_tools
+n=6
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m$ ls -la\e[0m                                                                     \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128mfile1\e[0m                                                                        \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128mfile2\e[0m                                                                        \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=3
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m\xe2\xa0\x8b sleep 9\e[0m                                                                      \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=4
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m$ bad\e[0m                                                                        \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;239;108;108mboom\e[0m                                                                         \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x86\x92\e[0m \e[38;2;128;128;128mRead /tmp/x.txt:5-\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x9c\xb1\e[0m \e[38;2;128;128;128mGlob "*.ml" \e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x9c\xb1\e[0m \e[38;2;128;128;128mGrep "foo" \e[0m
+n=1
+|   \e[38;2;128;128;128m%\e[0m \e[38;2;128;128;128mWebFetch https://example.com\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x97\x88\e[0m \e[38;2;128;128;128mWeb Search "ocaml"\e[0m
+n=5
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128;48;2;20;20;20m# Wrote /tmp/new.txt\e[0m                                                         \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128m  1 \e[0m\e[38;2;255;255;255mhi\e[0m                                                                       \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128m  2 \e[0m\e[38;2;255;255;255mthere\e[0m                                                                    \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=5
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128;48;2;20;20;20m\xe2\x86\x90 Edit x.txt\e[0m                                                                 \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;143;143;143;48;2;45;31;38m 1 \e[0m\e[38;2;226;106;117;48;2;55;34;44m-\e[0m\e[38;2;197;59;83;48;2;55;34;44mold\e[0m                                                                    \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;143;143;143;48;2;27;43;52m 1 \e[0m\e[38;2;184;219;135;48;2;32;48;59m+\e[0m\e[38;2;79;214;190;48;2;32;48;59mnew\e[0m                                                                    \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+raised
+CASE flat_footer
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xe2\xa7\x89\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;158;231;122m \xe2\x9c\x93\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 My Model\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 12.5 tok/s\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;236;176;129mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m
+n=3
+|   \e[38;2;238;238;238mfinal answer\e[0m
+|
+|   \e[38;2;163;131;226mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m
+n=3
+|   \e[38;2;26;26;26mfinal answer\e[0m
+|
+|   \e[38;2;108;143;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m
+n=5
+|   \e[38;2;238;238;238mpartial\e[0m
+|
+|   \e[38;2;239;108;108mError: something broke\e[0m
+|
+|   \e[38;2;128;128;128mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 1.0s\e[0m
+n=4
+|   \e[38;2;128;128;128mYou've used today's free messages. They reset at 1:00 AM.\e[0m
+|   \e[38;2;128;128;128mUpgrade to OpenCode Go \xe2\x86\x92 \e[0m\e[38;2;255;255;255m/connect\e[0m\e[38;2;128;128;128m \xc2\xb7 Switch model \xe2\x86\x92 \e[0m\e[38;2;255;255;255m/models\e[0m
+|
+|   \e[38;2;128;128;128mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 1.0s\e[0m
+n=5
+|   \e[38;2;238;238;238mtrying\e[0m
+|
+|   \e[38;2;245;167;66m\xe2\x9a\xa0 Retrying in 60s \xc2\xb7 attempt 2 \xc2\xb7 slow down\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m
+n=3
+|   \e[38;2;238;238;238mcut\e[0m
+|
+|   \e[38;2;128;128;128mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 1.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 interrupted\e[0m
+CASE flat_misc
+n=1
+|   \e[38;2;128;128;128mSwitched agent from Build to Plan\e[0m
+n=1
+|   \e[38;2;128;128;128mSwitched agent to Build\e[0m
+n=1
+|   \e[38;2;128;128;128mSwitched model to openai/gpt-y/high\e[0m
+n=1
+|   \e[38;2;128;128;128mSwitched model to openai/gpt-y\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x97\x88\e[0m \e[38;2;128;128;128mdesc\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x97\x88\e[0m \e[38;2;128;128;128minstructions\e[0m
+n=0
+n=1
+|   \e[38;2;239;108;108mError: idle err\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x86\xb3 Moved to \e[0m\e[38;2;118;153;254m/work\e[0m
+n=1
+|   \e[38;2;128;128;128m\xe2\x86\x92\e[0m \e[38;2;128;128;128mSkill PDF Tools\e[0m
+n=6
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m$ ls\e[0m                                                                         \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128ma\e[0m                                                                            \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128mb\e[0m                                                                            \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=3
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m\xe2\xa0\x8b sleep 5\e[0m                                                                      \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=6
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255m$ bad\e[0m                                                                        \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;128;128;128mpartial\e[0m                                                                      \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;239;108;108mCommand timed out\e[0m                                                            \e[0m
+|\e[38;2;8;8;8m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=3
+|\e[38;2;128;128;128m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 \xe2\x8b\xaf Compaction \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|   \e[38;2;238;238;238mworking...\e[0m
+n=3
+|\e[38;2;128;128;128m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 Compaction \xc2\xb7 1000 in \xc2\xb7 200 out \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+|
+|   \e[38;2;238;238;238msummary text\e[0m
+n=1
+|\e[38;2;128;128;128m\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 Compaction \xc2\xb7 cancelled \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\e[0m
+CASE turn_metrics
+|u1 tps none
+|a1 tps 17.1428571429
+|u2 tps none
+|a2 tps 33.3333333333
+|metric u1 absent
+|metric a1 5500 17.1428571429
+|metric u2 absent
+|metric a2 2000 33.3333333333
+|h u1 tps none
+|h a1 tps 566.666666667
+CASE group_keys
+|a1:0
+|a1:2
+|static a1 true
+|static u1 true
+|height 4
+|height 0
+CASE projection
+n=4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 thought, 1 read, 1 tool\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=5
+|   \e[38;2;150;103;43m+ Thought \xc2\xb7 500ms\e[0m
+|   \e[38;2;128;128;128m\xe2\x86\x92\e[0m \e[38;2;128;128;128mExplored: 1 read, 1 search\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=7
+|   \e[38;2;150;103;43m+ Thought \xc2\xb7 500ms\e[0m
+|   \e[38;2;128;128;128m\xe2\x86\x92\e[0m \e[38;2;128;128;128mExplored: 1 read, 1 search\e[0m
+|   \e[38;2;128;128;128m\xe2\x86\x92\e[0m \e[38;2;128;128;128mRead x.txt\e[0m
+|   \e[38;2;128;128;128m\xe2\x9c\xb1\e[0m \e[38;2;128;128;128mGrep "foo" \e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 thought, 1 read, 1 tool\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+n=4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 thought, 1 read, 1 tool\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 thought, 1 read, 1 tool\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+n=4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 thought, 1 read, 1 tool\e[0m
+|   \e[38;2;238;238;238mfinal \e[0m\e[1;38;2;245;167;66manswer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 4.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m\e[38;2;158;231;122m \xe2\x9c\x93\e[0m
+CASE chunks
+n=4
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 command, 1 thought\e[0m
+|   \e[38;2;238;238;238manswer text\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 5.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mfollow up\e[0m                                                                    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 3
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+|tagged 4
+|tag u1 3
+|tag a1 4
+|tag u2 3
+|tag a2 3
+n=4
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 command, 1 thought\e[0m
+|   \e[38;2;238;238;238manswer text\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 5.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mfollow up\e[0m                                                                    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 3
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+|msgstats 4 2195 50331648
+n=4
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 4
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 command, 1 thought\e[0m
+|   \e[38;2;238;238;238manswer text\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 5.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+chunk 3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mfollow up\e[0m                                                                    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+chunk 3
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+n=17
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 command, 1 thought\e[0m
+|   \e[38;2;238;238;238manswer text\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 5.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+|
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mfollow up\e[0m                                                                    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+|
+|footer a1 7
+|footer a2 15
+|group activity:a1:0 4
+|win 17 12
+n=5
+|
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+|
+|win 17 1
+n=3
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|
+|win 17 0
+n=17
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mquestion one\e[0m                                                                 \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|
+|   \e[38;2;128;128;128m+\e[0m \e[38;2;128;128;128m1 command, 1 thought\e[0m
+|   \e[38;2;238;238;238manswer text\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 5.5s\e[0m\e[38;2;128;128;128m \xc2\xb7 17.1 tok/s\e[0m
+|
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m  \e[38;2;255;255;255;48;2;20;20;20mfollow up\e[0m                                                                    \e[0m
+|\e[38;2;118;153;254m\xe2\x94\x83\e[0m\e[48;2;20;20;20m                                                                               \e[0m
+|
+|   \e[38;2;238;238;238msecond answer\e[0m
+|
+|   \e[38;2;118;153;254mBuild\e[0m\e[38;2;128;128;128m \xc2\xb7 openai/gpt-x\e[0m\e[38;2;128;128;128m \xc2\xb7 2.0s\e[0m\e[38;2;128;128;128m \xc2\xb7 33.3 tok/s\e[0m
+|

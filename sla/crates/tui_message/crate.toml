@@ -1,0 +1,4 @@
+name = "tui_message"
+deps = ["str_util", "float_bits_util", "message", "tui_theme"]
+entry = "src/tui_message.sla"
+oracle = "lib/tui_message.ml"

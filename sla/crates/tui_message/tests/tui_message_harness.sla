@@ -1,0 +1,1415 @@
+@import "../src/tui_message.sla";
+
+// Differential harness mirroring tui_message_oracle.ml.
+
+fn h_tz() -> i64 {
+    return 0;
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = tm_s("");
+    let i: i64 = 0;
+    while i < tm_len(s) {
+        let c: i64 = tm_byte(s, i);
+        if c == 92 {
+            out = str_cat(out, tm_s("\\\\"));
+        } else if c == 27 {
+            out = str_cat(out, tm_s("\\e"));
+        } else if c == 10 {
+            out = str_cat(out, tm_s("\\n"));
+        } else if c == 9 {
+            out = str_cat(out, tm_s("\\t"));
+        } else if c == 13 {
+            out = str_cat(out, tm_s("\\r"));
+        } else if c >= 32 && c < 127 {
+            out = str_cat(out, tm_byte_str(c));
+        } else {
+            out = str_cat(out, tm_cat(tm_s("\\x"), h_hex2(c)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_hex2(c: i64) -> Str {
+    let digits: Str = tm_s("0123456789abcdef");
+    let hi: Str = tm_sub(digits, c / 16, 1);
+    let lo: Str = tm_sub(digits, c % 16, 1);
+    return str_cat(hi, lo);
+}
+
+fn h_case(name: Str) {
+    str_println(tm_cat(tm_s("CASE "), name));
+}
+
+fn h_out(s: Str) {
+    str_println(tm_cat(tm_s("|"), h_esc(s)));
+}
+
+fn h_lines(lines: Vec<Str>) {
+    str_println(tm_cat(tm_s("n="), tm_i64_str(len(lines))));
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_out(lines[i]);
+        i = i + 1;
+    }
+}
+
+fn h_tm_lines(r: TmLines) {
+    if r.raised {
+        str_println(tm_s("raised"));
+    } else {
+        h_lines(r.lines);
+    };
+}
+
+fn h_chunks(chunks: &Vec<Vec<Str>>) {
+    str_println(tm_cat(tm_s("n="), tm_i64_str(len(chunks))));
+    let i: i64 = 0;
+    while i < len(chunks) {
+        str_println(tm_cat(tm_s("chunk "), tm_i64_str(len(chunks[i]))));
+        let j: i64 = 0;
+        while j < len(chunks[i]) {
+            h_out(chunks[i][j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_msg(msgs: &Vec<TmMsg>, auxes: &Vec<TmMsgAux>, kind: i64, id: Str, tc: i64) -> i64 {
+    tm_msg_push_new(msgs, auxes, kind, id, tc);
+    return len(msgs) - 1;
+}
+
+fn h_assistant(msgs: &Vec<TmMsg>, auxes: &Vec<TmMsgAux>, id: Str, tc: i64) -> i64 {
+    let mi: i64 = h_msg(msgs, auxes, 1, id, tc);
+    msgs[mi].s[0] = tm_s("build");
+    msgs[mi].s[1] = tm_s("gpt-x");
+    msgs[mi].s[2] = tm_s("openai");
+    return mi;
+}
+
+fn tm_part_push_slot(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, kind: i64) -> i64 {
+    pool.push(tm_part_build(datas, kind));
+    return len(pool) - 1;
+}
+
+fn tm_part_push_text(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, text: Str) -> i64 {
+    let idx: i64 = tm_part_push_slot(pool, datas, 0);
+    pool[idx].s[0] = text;
+    return idx;
+}
+
+fn tm_part_push_reasoning(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, text: Str, time_created: Option<i64>, time_completed: Option<i64>) -> i64 {
+    let idx: i64 = tm_part_push_slot(pool, datas, 1);
+    pool[idx].s[0] = text;
+    pool[idx].oi[0] = time_created;
+    pool[idx].oi[1] = time_completed;
+    return idx;
+}
+
+fn tm_part_push_tool(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, id: Str, name: Str, state: TmToolState, time_created: i64, time_completed: Option<i64>) -> i64 {
+    let idx: i64 = tm_part_push_slot(pool, datas, 3);
+    pool[idx].s[2] = id;
+    pool[idx].s[3] = name;
+    pool[idx].state = state;
+    pool[idx].n[1] = time_created;
+    pool[idx].oi[3] = time_completed;
+    return idx;
+}
+
+fn h_text(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, msgs: &Vec<TmMsg>, mi: i64, text: Str) {
+    msgs[mi].content.push(tm_part_push_text(pool, datas, text));
+}
+
+fn h_reasoning(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, msgs: &Vec<TmMsg>, mi: i64, text: Str, created: Option<i64>, completed: Option<i64>) {
+    msgs[mi].content.push(tm_part_push_reasoning(pool, datas, text, created, completed));
+}
+
+fn h_tool(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, msgs: &Vec<TmMsg>, mi: i64, id: Str, name: Str, state: TmToolState, created: i64, completed: Option<i64>) {
+    msgs[mi].content.push(tm_part_push_tool(pool, datas, id, name, state, created, completed));
+}
+
+
+struct HjParser {
+    s: Str,
+    i: i64,
+}
+
+fn hj_ws(p: &HjParser) {
+    while p.i < tm_len(p.s) {
+        let b: i64 = tm_byte(p.s, p.i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.i = p.i + 1;
+        } else {
+            return;
+        };
+    }
+}
+
+fn hj_hex(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return 0;
+}
+
+fn hj_string(p: &HjParser) -> Str {
+    p.i = p.i + 1;
+    let out: Str = tm_s("");
+    while p.i < tm_len(p.s) {
+        let b: i64 = tm_byte(p.s, p.i);
+        if b == 34 {
+            p.i = p.i + 1;
+            return out;
+        };
+        if b == 92 {
+            p.i = p.i + 1;
+            let e: i64 = tm_byte(p.s, p.i);
+            if e == 110 { out = str_cat(out, tm_s("\n")); }
+            else if e == 116 { out = str_cat(out, tm_s("\t")); }
+            else if e == 114 { out = str_cat(out, tm_s("\r")); }
+            else if e == 117 {
+                let cp: i64 = hj_hex(tm_byte(p.s, p.i + 1)) * 4096 + hj_hex(tm_byte(p.s, p.i + 2)) * 256 + hj_hex(tm_byte(p.s, p.i + 3)) * 16 + hj_hex(tm_byte(p.s, p.i + 4));
+                p.i = p.i + 4;
+                let buf: Vec<u8> = Vec::new();
+                if cp < 128 {
+                    buf.push(cp as u8);
+                } else if cp < 2048 {
+                    let b1: i64 = 192 + cp / 64;
+                    let b2: i64 = 128 + cp % 64;
+                    buf.push(b1 as u8);
+                    buf.push(b2 as u8);
+                } else {
+                    let b1: i64 = 224 + cp / 4096;
+                    let b2: i64 = 128 + (cp / 64) % 64;
+                    let b3: i64 = 128 + cp % 64;
+                    buf.push(b1 as u8);
+                    buf.push(b2 as u8);
+                    buf.push(b3 as u8);
+                };
+                out = str_cat(out, str_from_vec(buf));
+            } else {
+                out = str_cat(out, tm_byte_str(e));
+            };
+            p.i = p.i + 1;
+        } else {
+            out = str_cat(out, tm_byte_str(b));
+            p.i = p.i + 1;
+        };
+    }
+    return out;
+}
+
+fn hj_number(p: &HjParser) -> Json {
+    let start: i64 = p.i;
+    let is_float: bool = false;
+    while p.i < tm_len(p.s) {
+        let b: i64 = tm_byte(p.s, p.i);
+        if (b >= 48 && b <= 57) || b == 45 || b == 43 {
+            p.i = p.i + 1;
+        } else if b == 46 || b == 101 || b == 69 {
+            is_float = true;
+            p.i = p.i + 1;
+        } else {
+            break;
+        };
+    }
+    let raw: Str = tm_sub(p.s, start, p.i - start);
+    if !is_float {
+        let neg: bool = false;
+        let j: i64 = 0;
+        if tm_len(raw) > 0 && tm_byte(raw, 0) == 45 { neg = true; j = 1; };
+        let v: i64 = 0;
+        while j < tm_len(raw) {
+            v = v * 10 + (tm_byte(raw, j) - 48);
+            j = j + 1;
+        }
+        if neg { v = -v; };
+        return Json::Int(v);
+    };
+    let neg2: bool = false;
+    let k: i64 = 0;
+    if tm_len(raw) > 0 && tm_byte(raw, 0) == 45 { neg2 = true; k = 1; };
+    let val: f64 = 0.0;
+    while k < tm_len(raw) && tm_byte(raw, k) >= 48 && tm_byte(raw, k) <= 57 {
+        val = val * 10.0 + ((tm_byte(raw, k) - 48) as f64);
+        k = k + 1;
+    }
+    if k < tm_len(raw) && tm_byte(raw, k) == 46 {
+        k = k + 1;
+        let scale: f64 = 0.1;
+        while k < tm_len(raw) && tm_byte(raw, k) >= 48 && tm_byte(raw, k) <= 57 {
+            val = val + ((tm_byte(raw, k) - 48) as f64) * scale;
+            scale = scale * 0.1;
+            k = k + 1;
+        }
+    };
+    if k < tm_len(raw) && (tm_byte(raw, k) == 101 || tm_byte(raw, k) == 69) {
+        k = k + 1;
+        let eneg: bool = false;
+        if k < tm_len(raw) && tm_byte(raw, k) == 45 { eneg = true; k = k + 1; };
+        if k < tm_len(raw) && tm_byte(raw, k) == 43 { k = k + 1; };
+        let ev: i64 = 0;
+        while k < tm_len(raw) && tm_byte(raw, k) >= 48 && tm_byte(raw, k) <= 57 {
+            ev = ev * 10 + (tm_byte(raw, k) - 48);
+            k = k + 1;
+        }
+        let t: i64 = 0;
+        while t < ev {
+            if eneg { val = val / 10.0; } else { val = val * 10.0; };
+            t = t + 1;
+        }
+    };
+    if neg2 { val = -val; };
+    return Json::Float(f64_to_bits(val));
+}
+
+fn hj_obj(p: &HjParser) -> Json {
+    p.i = p.i + 1;
+    let fields: Vec<JsonField> = Vec::new();
+    hj_ws(p);
+    if tm_byte(p.s, p.i) == 125 { p.i = p.i + 1; return Json::Obj(fields); };
+    while true {
+        hj_ws(p);
+        let key: Str = hj_string(p);
+        hj_ws(p);
+        p.i = p.i + 1;
+        let v: Json = hj_value(p);
+        fields.push(JsonField { key: key, value: v });
+        hj_ws(p);
+        if tm_byte(p.s, p.i) == 44 { p.i = p.i + 1; } else { p.i = p.i + 1; break; };
+    }
+    return Json::Obj(fields);
+}
+
+fn hj_arr(p: &HjParser) -> Json {
+    p.i = p.i + 1;
+    let items: Vec<Json> = Vec::new();
+    hj_ws(p);
+    if tm_byte(p.s, p.i) == 93 { p.i = p.i + 1; return Json::Arr(items); };
+    while true {
+        items.push(hj_value(p));
+        hj_ws(p);
+        if tm_byte(p.s, p.i) == 44 { p.i = p.i + 1; } else { p.i = p.i + 1; break; };
+    }
+    return Json::Arr(items);
+}
+
+fn hj_value(p: &HjParser) -> Json {
+    hj_ws(p);
+    let b: i64 = tm_byte(p.s, p.i);
+    if b == 123 { return hj_obj(p); };
+    if b == 91 { return hj_arr(p); };
+    if b == 34 { return Json::Text(hj_string(p)); };
+    if b == 116 { p.i = p.i + 4; return Json::Bool(true); };
+    if b == 102 { p.i = p.i + 5; return Json::Bool(false); };
+    if b == 110 { p.i = p.i + 4; return Json::Null; };
+    return hj_number(p);
+}
+
+fn h_json(text: Str) -> Json {
+    let p: HjParser = HjParser { s: text, i: 0 };
+    return hj_value(&p);
+}
+
+fn h_obj(text: Str) -> Vec<JsonField> {
+    match h_json(text) {
+        Json::Obj(f) => { return f; },
+        _ => { return Vec::new(); },
+    };
+}
+
+fn h_arr(text: Str) -> Vec<Json> {
+    match h_json(text) {
+        Json::Arr(a) => { return a; },
+        _ => { return Vec::new(); },
+    };
+}
+
+fn h_f(key: Str, value: Json) -> JsonField {
+    return JsonField { key: key, value: value };
+}
+
+fn h_js(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+fn h_ji(v: i64) -> Json {
+    return Json::Int(v);
+}
+
+fn h_jf(x: f64) -> Json {
+    return Json::Float(f64_to_bits(x));
+}
+
+fn h_jb(b: bool) -> Json {
+    return Json::Bool(b);
+}
+
+fn h_tt(text: Str) -> TmToolContent {
+    return tm_tool_text(text);
+}
+
+fn h_flat(width: i64) -> TmFlatOpts {
+    return TmFlatOpts {
+        color: true,
+        thinking: TmThinking::Hide,
+        tps: true,
+        expanded_reasoning: false,
+        expanded_groups: Vec::new(),
+        markdown: TmMarkdownMode::Rendered,
+        animations: true,
+        frame: 0,
+        agent_index: 0,
+        model_name: None,
+        duration: None,
+        tps_bits: 0,
+        has_tps: false,
+        copy_icon: 0,
+        diff_view: None,
+        diff_wrap: None,
+        pending: false,
+        width: width,
+    };
+}
+
+fn h_chunks_opts(width: i64) -> TmChunksOpts {
+    return TmChunksOpts {
+        color: true,
+        thinking: TmThinking::Hide,
+        tps: true,
+        expanded_reasoning: false,
+        expanded_groups: Vec::new(),
+        markdown: TmMarkdownMode::Rendered,
+        animations: true,
+        frame: 0,
+        agent_index: 0,
+        model_name: None,
+        duration: None,
+        copy_icons: false,
+        copied_id: None,
+        diff_view: None,
+        diff_wrap: None,
+        verbosity: TmVerbosity::Low,
+        grouping: TmGrouping::GroupingAuto,
+        width: width,
+    };
+}
+
+fn h_msg_lines_opts(width: i64) -> TmMsgLinesOpts {
+    return TmMsgLinesOpts {
+        color: true,
+        thinking: TmThinking::Hide,
+        tps: true,
+        expanded_reasoning: false,
+        expanded_groups: Vec::new(),
+        markdown: TmMarkdownMode::Rendered,
+        animations: true,
+        frame: 0,
+        agent_index: 0,
+        model_name: None,
+        duration: None,
+        tps_bits: 0,
+        has_tps: false,
+        copy_icon: 0,
+        diff_view: None,
+        diff_wrap: None,
+        pending: false,
+        verbosity: TmVerbosity::Low,
+        grouping: TmGrouping::GroupingAuto,
+        width: width,
+    };
+}
+
+fn h_tokens(msgs: &Vec<TmMsg>, auxes: &Vec<TmMsgAux>, mi: i64, inp: f64, outp: f64, rea: f64, cr: f64, cw: f64) {
+    auxes[msgs[mi].aux].tokens = TmTokens {
+        input: f64_to_bits(inp),
+        output: f64_to_bits(outp),
+        reasoning: f64_to_bits(rea),
+        cache_read: f64_to_bits(cr),
+        cache_write: f64_to_bits(cw),
+    };
+    msgs[mi].b[1] = true;
+}
+
+fn h_error(type_: Str, message: Str) -> TmError {
+    return TmError { type_: type_, message: message, status: None, retry_after_ms: None };
+}
+
+fn h_case_spinner() {
+    h_case(tm_s("spinner"));
+    let frames: Vec<i64> = Vec::new();
+    frames.push(0); frames.push(1); frames.push(2); frames.push(3);
+    frames.push(9); frames.push(10); frames.push(11); frames.push(25);
+    frames.push(-1); frames.push(1000003);
+    let i: i64 = 0;
+    while i < len(frames) {
+        h_out(tm_spinner_frame(frames[i]));
+        i = i + 1;
+    }
+}
+
+fn h_bool_s(b: bool) -> Str {
+    if b { return tm_s("true"); };
+    return tm_s("false");
+}
+
+fn h_case_knight(theme: &TtTheme) {
+    h_case(tm_s("knight_rider"));
+    let frames: Vec<i64> = Vec::new();
+    frames.push(0); frames.push(1); frames.push(7); frames.push(8);
+    frames.push(16); frames.push(17); frames.push(23); frames.push(24);
+    frames.push(30); frames.push(53); frames.push(54); frames.push(100);
+    frames.push(-5);
+    let i: i64 = 0;
+    while i < len(frames) {
+        let st: TmKrState = tm_knight_rider_state(frames[i]);
+        str_println(tm_cat5(tm_s("|"), tm_i64_str(frames[i]), tm_s(" "), tm_i64_str(st.pos), tm_cat5(tm_s(" "), h_bool_s(st.forward), tm_s(" "), h_bool_s(st.holding), tm_cat5(tm_s(" "), tm_i64_str(st.hold_progress), tm_s(" "), tm_i64_str(st.hold_total), tm_cat3(tm_s(" "), tm_i64_str(st.move_progress), tm_cat(tm_s(" "), tm_i64_str(st.move_total)))))));
+        h_out(tm_knight_rider_line(true, theme, true, frames[i], None));
+        i = i + 1;
+    }
+    h_out(tm_knight_rider_line(false, theme, true, 10, None));
+    h_out(tm_knight_rider_line(true, theme, false, 10, None));
+}
+
+fn h_case_interrupt(theme: &TtTheme) {
+    h_case(tm_s("interrupt_hint"));
+    h_out(tm_interrupt_hint(true, theme, true));
+    h_out(tm_interrupt_hint(true, theme, false));
+    h_out(tm_interrupt_hint(false, theme, true));
+}
+
+fn h_case_duration() {
+    h_case(tm_s("duration_ms"));
+    let ds: Vec<i64> = Vec::new();
+    ds.push(0); ds.push(1); ds.push(999); ds.push(1000); ds.push(1500);
+    ds.push(59999); ds.push(60000); ds.push(61000); ds.push(3599999);
+    ds.push(3600000); ds.push(3661000); ds.push(86400000); ds.push(90061000);
+    ds.push(-5); ds.push(123456789); ds.push(45000); ds.push(250);
+    let i: i64 = 0;
+    while i < len(ds) {
+        str_println(tm_cat5(tm_s("|"), tm_i64_str(ds[i]), tm_s(" "), tm_duration_ms(ds[i]), tm_s("")));
+        i = i + 1;
+    }
+}
+
+fn h_case_verbosity() {
+    h_case(tm_s("verbosity"));
+    let ss: Vec<Str> = Vec::new();
+    ss.push(tm_s("low")); ss.push(tm_s("medium")); ss.push(tm_s("high"));
+    ss.push(tm_s("x")); ss.push(tm_s(""));
+    let i: i64 = 0;
+    while i < len(ss) {
+        str_println(tm_cat5(tm_s("|"), ss[i], tm_s(" "), tm_string_of_verbosity(tm_verbosity_of_string(ss[i])), tm_s("")));
+        i = i + 1;
+    }
+}
+
+fn h_case_wrap() {
+    h_case(tm_s("wrap"));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(tm_s("hello world this is a wrap test"));
+    texts.push(tm_s("supercalifragilisticexpialidocious and more"));
+    texts.push(tm_s("a  b   c    d"));
+    texts.push(tm_s("one\ntwo three\nfour"));
+    texts.push(tm_s("你好世界 hello 世界"));
+    texts.push(tm_s("x"));
+    texts.push(tm_s(""));
+    texts.push(tm_s("  lead trail  "));
+    let ws: Vec<i64> = Vec::new();
+    ws.push(10); ws.push(20); ws.push(40); ws.push(3);
+    let i: i64 = 0;
+    while i < len(ws) {
+        let j: i64 = 0;
+        while j < len(texts) {
+            h_lines(tm_wrap(ws[i], texts[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let small: Vec<Str> = Vec::new();
+    small.push(tm_s("ab cd")); small.push(tm_s("x")); small.push(tm_s("hello"));
+    i = 0;
+    while i < len(small) {
+        h_lines(tm_wrap(1, small[i]));
+        i = i + 1;
+    }
+}
+
+fn h_case_wrap_styled() {
+    h_case(tm_s("wrap_styled"));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(tm_cat3(h_esc_str(), tm_s("[31mred text here"), tm_cat(h_esc_str(), tm_s("[0m plain"))));
+    texts.push(tm_cat5(h_esc_str(), tm_s("[1mbold"), h_esc_str(), tm_s("[0m and "), tm_cat4(h_esc_str(), tm_s("[38;5;196mcolor256"), h_esc_str(), tm_s("[0m end"))));
+    texts.push(tm_s("no styles at all in this one"));
+    texts.push(tm_cat4(h_esc_str(), tm_s("[38;2;10;20;30mrgb"), h_esc_str(), tm_s("[0m x")));
+    let ws: Vec<i64> = Vec::new();
+    ws.push(10); ws.push(20); ws.push(5);
+    let i: i64 = 0;
+    while i < len(ws) {
+        let j: i64 = 0;
+        while j < len(texts) {
+            h_lines(tm_wrap_styled(ws[i], texts[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_esc_str() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(27);
+    return str_from_vec(out);
+}
+
+fn h_inline_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(tm_s("plain text only"));
+    texts.push(tm_s("**bold** and *italic* and ***both*** end"));
+    texts.push(tm_s("`code span` after"));
+    texts.push(tm_s("[link text](https://example.com/a)"));
+    texts.push(tm_s("![img alt](http://x/y.png) after"));
+    texts.push(tm_s("see https://example.com/path?q=1 now"));
+    texts.push(tm_s("mail me at bob@example.com please"));
+    texts.push(tm_s("&amp; &lt;tag&gt; &quot;q&quot; &#39;"));
+    texts.push(tm_s("<https://auto.example/x>"));
+    texts.push(tm_s("<b>html</b> text"));
+    texts.push(tm_s("\\*escaped\\* stars"));
+    texts.push(tm_s("[ref link][r1] and [shortcut]"));
+    texts.push(tm_s("~~strike~~ text"));
+    texts.push(tm_s("__under__ _em_"));
+    texts.push(tm_s("a***"));
+    texts.push(tm_s("***"));
+    texts.push(tm_s("**unclosed"));
+    texts.push(tm_s("`unclosed"));
+    texts.push(tm_s("[bad](no close"));
+    texts.push(tm_s("snake_case_name stays"));
+    texts.push(tm_s("5 * 3 * 2 math"));
+    texts.push(tm_s("a_b_c_d"));
+    texts.push(tm_s("<div class=\"x\">inner</div>"));
+    texts.push(tm_s("http://bare.example.com/a,b."));
+    return texts;
+}
+
+fn h_case_inline(theme: &TtTheme) {
+    h_case(tm_s("inline"));
+    let texts: Vec<Str> = h_inline_texts();
+    let modes: Vec<TmMarkdownMode> = Vec::new();
+    modes.push(TmMarkdownMode::Rendered);
+    modes.push(TmMarkdownMode::Source);
+    let i: i64 = 0;
+    while i < len(modes) {
+        let j: i64 = 0;
+        while j < len(texts) {
+            let r: TmStrR = tm_inline_markdown(theme, true, modes[i], theme.markdown.text, false, false, false, texts[j]);
+            if r.raised {
+                str_println(tm_s("raised"));
+                return;
+            } else {
+                h_out(r.value);
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(texts) {
+        let r: TmStrR = tm_inline_markdown(theme, false, TmMarkdownMode::Rendered, theme.markdown.text, false, false, false, texts[i]);
+        if r.raised {
+            str_println(tm_s("raised"));
+            return;
+        } else {
+            h_out(r.value);
+        };
+        i = i + 1;
+    }
+}
+
+fn h_case_syntax(theme: &TtTheme) {
+    h_case(tm_s("syntax"));
+    let langs: Vec<Option<Str>> = Vec::new();
+    let lines: Vec<Str> = Vec::new();
+    langs.push(Some(tm_s("ocaml"))); lines.push(tm_s("let x = 42 in (* comment *) x + 1"));
+    langs.push(Some(tm_s("ocaml"))); lines.push(tm_s("module M = struct let f s = \"hi\\n\" end"));
+    langs.push(Some(tm_s("python"))); lines.push(tm_s("def f(x): return x * 2  # TODO fix"));
+    langs.push(Some(tm_s("javascript"))); lines.push(tm_s("const s = `tpl ${name} end`; // note"));
+    langs.push(Some(tm_s("typescript"))); lines.push(tm_s("interface A { x: number }"));
+    langs.push(Some(tm_s("rust"))); lines.push(tm_s("fn main() { let v: Vec<i32> = vec![1, 2]; }"));
+    langs.push(Some(tm_s("go"))); lines.push(tm_s("func main() { fmt.Println(\"hi\") }"));
+    langs.push(Some(tm_s("json"))); lines.push(tm_s("{\"key\": [1, 2.5, true, null]}"));
+    langs.push(Some(tm_s("diff"))); lines.push(tm_s("+added line"));
+    langs.push(Some(tm_s("diff"))); lines.push(tm_s("-removed line"));
+    langs.push(Some(tm_s("diff"))); lines.push(tm_s("@@ -1,2 +3,4 @@"));
+    langs.push(Some(tm_s("markdown"))); lines.push(tm_s("# Heading **bold**"));
+    langs.push(Some(tm_s("bash"))); lines.push(tm_s("echo $HOME | grep -n foo # comment"));
+    langs.push(Some(tm_s("c"))); lines.push(tm_s("int main(void) { /* block */ return 0; }"));
+    let none_lang: Option<Str> = None;
+    langs.push(none_lang); lines.push(tm_s("plain line with 123 and \"str\""));
+    langs.push(Some(tm_s("unknownlang"))); lines.push(tm_s("whatever 42"));
+    langs.push(Some(tm_s("python"))); lines.push(tm_s("x = 'single' + \"double\" + 0x1F + 1e5"));
+    langs.push(Some(tm_s("javascript"))); lines.push(tm_s("let a = /regex/; obj.method(@dec)"));
+    langs.push(Some(tm_s("html"))); lines.push(tm_s("<div class=\"a\">text</div>"));
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_out(tm_syntax_line(theme, true, langs[i], lines[i]));
+        h_out(tm_syntax_line(theme, false, langs[i], lines[i]));
+        i = i + 1;
+    }
+}
+
+fn h_md_docs() -> Vec<Str> {
+    let docs: Vec<Str> = Vec::new();
+    docs.push(tm_s("# Title\n\nHello **world**, this is a paragraph that should wrap nicely at some width.\n"));
+    docs.push(tm_s("## Sub heading\n\n- item one\n- item two with `code`\n  - nested item\n- [ ] task open\n- [x] task done\n"));
+    docs.push(tm_s("> quoted line\n> more quote\n\nplain after\n"));
+    docs.push(tm_s("```ocaml\nlet x = 1\nlet y = x + 2\n```\n"));
+    docs.push(tm_s("```\nno lang fence\nline2\n```\n"));
+    docs.push(tm_s("| Name | Value |\n| --- | ---: |\n| alpha | 1 |\n| beta | 22 |\n"));
+    docs.push(tm_s("Setext Title\n============\n\nbody text\n"));
+    docs.push(tm_s("para one\ncontinued line\n\n---\n\npara two\n"));
+    docs.push(tm_s("1. first\n2. second\n3. third\n"));
+    docs.push(tm_s("text with [a link](https://example.com) and ![img](x.png) inline\n"));
+    docs.push(tm_s("    indented code block\n    second line\n\nafter\n"));
+    docs.push(tm_s("<div>\nraw html\n</div>\n\ntext\n"));
+    docs.push(tm_s("line with trailing spaces  \nhard break next\n"));
+    docs.push(tm_s("a very long paragraph with many words to force wrapping across multiple lines when the width is small enough to matter here\n"));
+    docs.push(tm_s(""));
+    return docs;
+}
+
+fn h_case_markdown(state: &TmState, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tm_s("markdown"));
+    let docs: Vec<Str> = h_md_docs();
+    let ws: Vec<i64> = Vec::new();
+    ws.push(80); ws.push(40);
+    let i: i64 = 0;
+    while i < len(ws) {
+        let j: i64 = 0;
+        while j < len(docs) {
+            h_tm_lines(tm_markdown_lines(state, theme, true, TmMarkdownMode::Rendered, None, ws[i], docs[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(docs) {
+        h_tm_lines(tm_markdown_lines(state, theme, false, TmMarkdownMode::Rendered, None, 60, docs[i]));
+        h_tm_lines(tm_markdown_lines(state, theme, true, TmMarkdownMode::Source, None, 60, docs[i]));
+        h_tm_lines(tm_markdown_lines(state, theme_light, true, TmMarkdownMode::Rendered, None, 60, docs[i]));
+        i = i + 1;
+    }
+    let st: TmCacheStats = tm_md_cache_stats(&state.md_cache);
+    str_println(tm_cat5(tm_s("|stats "), tm_i64_str(st.entries), tm_s(" "), tm_i64_str(st.bytes), tm_cat(tm_s(" "), tm_i64_str(st.byte_cap))));
+}
+
+fn h_case_diff(theme: &TtTheme) {
+    h_case(tm_s("diff"));
+    let patch: Str = tm_s("--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,4 @@\n context\n-old line\n+new line\n+added\n@@ -10,2 +11,2 @@\n ctx2\n-x\n+y\n");
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Unified, TmDiffWrap::WrapWord, 80, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Split, TmDiffWrap::WrapWord, 80, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Auto, TmDiffWrap::WrapWord, 130, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Auto, TmDiffWrap::WrapWord, 60, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Unified, TmDiffWrap::WrapNone, 30, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Split, TmDiffWrap::WrapNone, 40, patch));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Auto, TmDiffWrap::WrapWord, 80, tm_s("")));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Auto, TmDiffWrap::WrapWord, 80, tm_s("no hunks here\njust text\n")));
+    h_lines(tm_diff_lines(theme, true, TmDiffView::Auto, TmDiffWrap::WrapWord, 20, tm_s("@@ -1,1 +1,1 @@\n-a very long removed line that exceeds width\n+a very long added line that exceeds width too\n")));
+}
+
+fn h_run_flat(state: &TmState, pool: &Vec<TmPart>, datas: &Vec<TmPartData>, auxes: &Vec<TmMsgAux>, theme: &TtTheme, opts: &TmFlatOpts, msgs: &Vec<TmMsg>, mi: i64) {
+    h_tm_lines(tm_message_lines_flat(state, pool, datas, auxes, theme, opts, &msgs[mi]));
+}
+
+fn h_case_flat_user(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("flat_user"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let m1: i64 = h_msg(&msgs, &auxes, 0, tm_s("u1"), 1000);
+    msgs[m1].s[3] = tm_s("hello there");
+    let o: TmFlatOpts = h_flat(80);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.pending = true;
+    msgs[m1].s[3] = tm_s("pending text");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.pending = false;
+    o.width = 20;
+    msgs[m1].s[3] = tm_s("a longer user message that wraps");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.width = 80;
+    o.color = false;
+    msgs[m1].s[3] = tm_s("no color");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.color = true;
+    h_case_flat_user_files(state, theme, &pool, &datas, &auxes, &msgs, &o);
+}
+
+fn h_case_flat_user_files(state: &TmState, theme: &TtTheme, pool: &Vec<TmPart>, datas: &Vec<TmPartData>, auxes: &Vec<TmMsgAux>, msgs: &Vec<TmMsg>, o: &TmFlatOpts) {
+    let m2: i64 = h_msg(msgs, auxes, 0, tm_s("u2"), 1000);
+    msgs[m2].s[3] = tm_s("with files");
+    auxes[msgs[m2].aux].files = Some(h_arr(tm_s("[{\"type\":\"file\",\"filename\":\"a.txt\",\"source\":{\"uri\":\"file:///a.txt\"}},{\"type\":\"file\"},{\"type\":\"image\"}]")));
+    auxes[msgs[m2].aux].agents = Some(h_arr(tm_s("[{\"name\":\"build\"}]")));
+    auxes[msgs[m2].aux].skills = Some(h_arr(tm_s("[{\"id\":\"s1\"}]")));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+}
+
+fn h_case_flat_assistant_text(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("flat_assistant_text"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m1: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_text(&pool, &datas, &msgs, m1, tm_s("Hello **world**"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    let m2: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_text(&pool, &datas, &msgs, m2, tm_s("# Head\n\nPara text here.\n\n- one\n- two\n"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    o.markdown = TmMarkdownMode::Source;
+    let m3: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_text(&pool, &datas, &msgs, m3, tm_s("**raw** md"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    o.markdown = TmMarkdownMode::Rendered;
+    o.width = 30;
+    let m4: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_text(&pool, &datas, &msgs, m4, tm_s("wrapping assistant text for width test"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+    o.width = 80;
+    let m5: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5);
+    let m6: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_text(&pool, &datas, &msgs, m6, tm_s(""));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m6);
+}
+
+fn h_case_flat_reasoning(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("flat_reasoning"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m1: i64 = h_assistant(&msgs, &auxes, tm_s("a2"), 2000);
+    h_reasoning(&pool, &datas, &msgs, m1, tm_s("**Plan**\n\nstep one\nstep two"), Some(2100), Some(2600));
+    h_text(&pool, &datas, &msgs, m1, tm_s("answer"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.thinking = TmThinking::Show;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.thinking = TmThinking::Hide;
+    o.expanded_reasoning = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.expanded_reasoning = false;
+    o.expanded_groups.push(tm_s("a2:0"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    o.expanded_groups = Vec::new();
+    let m2: i64 = h_assistant(&msgs, &auxes, tm_s("a2"), 2000);
+    h_reasoning(&pool, &datas, &msgs, m2, tm_s("thinking..."), Some(2100), None);
+    h_text(&pool, &datas, &msgs, m2, tm_s("partial"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    o.animations = false;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    o.animations = true;
+    let m3: i64 = h_assistant(&msgs, &auxes, tm_s("a2"), 2000);
+    h_reasoning(&pool, &datas, &msgs, m3, tm_s("first"), Some(2100), Some(2200));
+    h_reasoning(&pool, &datas, &msgs, m3, tm_s("second"), Some(2300), Some(2500));
+    h_text(&pool, &datas, &msgs, m3, tm_s("done"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    o.expanded_groups.push(tm_s("a2:0"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    o.expanded_groups = Vec::new();
+    let m4: i64 = h_assistant(&msgs, &auxes, tm_s("a2"), 2000);
+    h_reasoning(&pool, &datas, &msgs, m4, tm_s("[REDACTED] secret"), Some(2100), Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+}
+
+fn h_fields1(k: Str, v: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(h_f(k, v));
+    return f;
+}
+
+fn h_content1(text: Str) -> Vec<TmToolContent> {
+    let c: Vec<TmToolContent> = Vec::new();
+    c.push(h_tt(text));
+    return c;
+}
+
+fn h_case_flat_tools_a(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("flat_tools"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let meta1: Vec<JsonField> = h_obj(tm_s("{\"exit\":0}"));
+    h_tool(&pool, &datas, &msgs, m, tm_s("t1"), tm_s("shell"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"command\":\"ls -la\"}")), h_content1(tm_s("file1\nfile2\n")), Some(meta1)), 2100, Some(2400));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    let m2: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m2, tm_s("t1"), tm_s("shell"),
+        tm_state_running(&datas, h_obj(tm_s("{\"command\":\"sleep 9\"}")), Vec::new(), None), 2100, None);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    let m3: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m3, tm_s("t1"), tm_s("shell"),
+        tm_state_error(&datas, h_obj(tm_s("{\"command\":\"bad\"}")), h_error(tm_s("unknown"), tm_s("boom")), None, None), 2100, Some(2300));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    let m4: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let read_in: Vec<JsonField> = h_obj(tm_s("{\"path\":\"/tmp/x.txt\",\"offset\":5}"));
+    h_tool(&pool, &datas, &msgs, m4, tm_s("t2"), tm_s("read"),
+        tm_state_completed(&datas, read_in, h_content1(tm_s("content here")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+    let m5: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m5, tm_s("t3"), tm_s("glob"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"pattern\":\"*.ml\"}")), h_content1(tm_s("a.ml\nb.ml\nc.ml")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5);
+    let m6: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m6, tm_s("t4"), tm_s("grep"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"pattern\":\"foo\"}")), h_content1(tm_s("x.ml:1: foo bar")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m6);
+    let m7: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m7, tm_s("t5"), tm_s("webfetch"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"url\":\"https://example.com\"}")), h_content1(tm_s("page body")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m7);
+    let m8: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m8, tm_s("t6"), tm_s("websearch"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"query\":\"ocaml\"}")), h_content1(tm_s("results")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m8);
+    let m9: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let write_in: Vec<JsonField> = h_obj(tm_s("{\"path\":\"/tmp/new.txt\",\"content\":\"hi\\nthere\"}"));
+    h_tool(&pool, &datas, &msgs, m9, tm_s("t7"), tm_s("write"),
+        tm_state_completed(&datas, write_in, h_content1(tm_s("ok")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m9);
+}
+
+fn h_case_flat_tools_b(state: &TmState, theme: &TtTheme) {
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let emeta: Vec<JsonField> = h_obj(tm_s("{\"files\":[{\"relativePath\":\"x.txt\",\"patch\":\"@@ -1,1 +1,1 @@\\n-old\\n+new\\n\"}]}"));
+    h_tool(&pool, &datas, &msgs, m, tm_s("t8"), tm_s("edit"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"path\":\"/tmp/x.txt\"}")), h_content1(tm_s("edited")), Some(emeta)), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.width = 4;
+    let r4: TmLines = tm_message_lines_flat(state, &pool, &datas, &auxes, theme, &o, &msgs[m]);
+    h_tm_lines(r4);
+    if r4.raised { return; };
+    o.width = 80;
+    let m2: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m2, tm_s("t9"), tm_s("patch"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"patchText\":\"*** Begin Patch\\n*** Update File: x\\n@@\\n-a\\n+b\\n*** End Patch\"}")), h_content1(tm_s("patched")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    let m3: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let sub_in: Vec<JsonField> = h_obj(tm_s("{\"description\":\"explore code\",\"agent\":\"general\"}"));
+    h_tool(&pool, &datas, &msgs, m3, tm_s("t10"), tm_s("subagent"),
+        tm_state_completed(&datas, sub_in, h_content1(tm_s("sub result")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    let m4: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let xmeta: Vec<JsonField> = h_obj(tm_s("{\"toolCalls\":[{\"tool\":\"read\",\"status\":\"completed\",\"input\":{\"path\":\"x\",\"n\":3,\"f\":1.5,\"b\":true}},{\"tool\":\"shell\",\"status\":\"error\",\"input\":{}}],\"files\":[{\"file\":\"x.txt\",\"status\":\"modified\",\"patch\":\"@@ -1,1 +1,1 @@\\n-a\\n+b\\n\",\"additions\":1,\"deletions\":1}]}"));
+    h_tool(&pool, &datas, &msgs, m4, tm_s("t11"), tm_s("execute"),
+        tm_state_completed(&datas, Vec::new(), h_content1(tm_s("done")), Some(xmeta)), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+    let m5: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let todo_in: Vec<JsonField> = h_obj(tm_s("{\"todos\":[{\"content\":\"first\",\"status\":\"completed\"},{\"content\":\"second\",\"status\":\"in_progress\"},{\"content\":\"third\",\"status\":\"pending\"}]}"));
+    h_tool(&pool, &datas, &msgs, m5, tm_s("t12"), tm_s("todowrite"),
+        tm_state_completed(&datas, todo_in, h_content1(tm_s("ok")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5);
+    let m6: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let q_in: Vec<JsonField> = h_obj(tm_s("{\"questions\":[{\"question\":\"Which one?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}"));
+    let qmeta: Vec<JsonField> = h_obj(tm_s("{\"answers\":[[\"A\"]]}"));
+    h_tool(&pool, &datas, &msgs, m6, tm_s("t13"), tm_s("question"),
+        tm_state_completed(&datas, q_in, h_content1(tm_s("answered")), Some(qmeta)), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m6);
+    let m7: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m7, tm_s("t14"), tm_s("skill"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"name\":\"pdf\"}")), h_content1(tm_s("loaded")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m7);
+    let m8: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    let gen_in: Vec<JsonField> = h_obj(tm_s("{\"alpha\":\"x\",\"beta\":42,\"gamma\":2.5,\"delta\":false}"));
+    h_tool(&pool, &datas, &msgs, m8, tm_s("t15"), tm_s("custom_tool"),
+        tm_state_completed(&datas, gen_in, h_content1(tm_s("generic out")), None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m8);
+    let m9: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m9, tm_s("t16"), tm_s("shell"),
+        tm_state_streaming(&datas, tm_s("ls")), 2100, None);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m9);
+    let m10: i64 = h_assistant(&msgs, &auxes, tm_s("a3"), 2000);
+    h_tool(&pool, &datas, &msgs, m10, tm_s("t17"), tm_s("shell"),
+        tm_state_error(&datas, h_obj(tm_s("{\"command\":\"rm -rf /\"}")), h_error(tm_s("tool.denied"), tm_s("denied by user")), None, None), 2100, Some(2200));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m10);
+}
+
+fn h_case_flat_footer(state: &TmState, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tm_s("flat_footer"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m: i64 = h_assistant(&msgs, &auxes, tm_s("a4"), 2000);
+    h_text(&pool, &datas, &msgs, m, tm_s("final answer"));
+    msgs[m].o[2] = Some(tm_s("stop"));
+    msgs[m].oi[2] = Some(6500);
+    h_tokens(&msgs, &auxes, m, 100.0, 50.0, 10.0, 0.0, 0.0);
+    msgs[m].oi[0] = Some(2500);
+    msgs[m].oi[1] = Some(6000);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.copy_icon = 1;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.copy_icon = 2;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.copy_icon = 0;
+    o.model_name = Some(tm_s("My Model"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.model_name = None;
+    o.has_tps = true;
+    o.tps_bits = f64_to_bits(12.5);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.has_tps = false;
+    o.agent_index = 3;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.agent_index = -1;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m);
+    o.agent_index = 0;
+    h_run_flat(state, &pool, &datas, &auxes, theme_light, &o, &msgs, m);
+    let m2: i64 = h_assistant(&msgs, &auxes, tm_s("a4"), 2000);
+    h_text(&pool, &datas, &msgs, m2, tm_s("partial"));
+    msgs[m2].o[2] = Some(tm_s("error"));
+    msgs[m2].oi[2] = Some(3000);
+    auxes[msgs[m2].aux].error = h_error(tm_s("unknown"), tm_s("something broke"));
+    msgs[m2].b[2] = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    let m3: i64 = h_assistant(&msgs, &auxes, tm_s("a4"), 2000);
+    msgs[m3].o[2] = Some(tm_s("error"));
+    msgs[m3].oi[2] = Some(3000);
+    auxes[msgs[m3].aux].error = TmError { type_: tm_s("provider.free-limit"), message: tm_s("Free usage limit reached"), status: Some(429), retry_after_ms: Some(3600000) };
+    msgs[m3].b[2] = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    let m4: i64 = h_assistant(&msgs, &auxes, tm_s("a4"), 2000);
+    h_text(&pool, &datas, &msgs, m4, tm_s("trying"));
+    msgs[m4].n[0] = 2;
+    msgs[m4].n[1] = 1700000060000;
+    auxes[msgs[m4].aux].retry_error = h_error(tm_s("provider.rate-limit"), tm_s("slow down"));
+    msgs[m4].b[3] = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+    let m5: i64 = h_assistant(&msgs, &auxes, tm_s("a4"), 2000);
+    h_text(&pool, &datas, &msgs, m5, tm_s("cut"));
+    msgs[m5].o[2] = Some(tm_s("error"));
+    msgs[m5].oi[2] = Some(3000);
+    auxes[msgs[m5].aux].error = h_error(tm_s("unknown"), tm_s("Step interrupted"));
+    msgs[m5].b[2] = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5);
+}
+
+fn h_case_flat_misc(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("flat_misc"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let o: TmFlatOpts = h_flat(80);
+    let m1: i64 = h_msg(&msgs, &auxes, 4, tm_s("m1"), 1000);
+    msgs[m1].s[0] = tm_s("plan");
+    msgs[m1].o[5] = Some(tm_s("build"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1);
+    let m1b: i64 = h_msg(&msgs, &auxes, 4, tm_s("m1"), 1000);
+    msgs[m1b].s[0] = tm_s("build");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m1b);
+    let m2: i64 = h_msg(&msgs, &auxes, 5, tm_s("m2"), 1000);
+    msgs[m2].s[1] = tm_s("gpt-y");
+    msgs[m2].s[2] = tm_s("openai");
+    msgs[m2].o[0] = Some(tm_s("high"));
+    msgs[m2].b[4] = true;
+    msgs[m2].s[15] = tm_s("gpt-x");
+    msgs[m2].s[16] = tm_s("openai");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2);
+    let m2b: i64 = h_msg(&msgs, &auxes, 5, tm_s("m2"), 1000);
+    msgs[m2b].s[1] = tm_s("gpt-y");
+    msgs[m2b].s[2] = tm_s("openai");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m2b);
+    let m3: i64 = h_msg(&msgs, &auxes, 2, tm_s("m3"), 1000);
+    msgs[m3].s[3] = tm_s("sys text");
+    msgs[m3].o[4] = Some(tm_s("desc"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m3);
+    let m4: i64 = h_msg(&msgs, &auxes, 3, tm_s("m4"), 1000);
+    msgs[m4].s[3] = tm_s("synthetic body");
+    msgs[m4].o[4] = Some(tm_s("instructions"));
+    let meta: Vec<JsonField> = h_obj(tm_s("{\"instruction\":{\"paths\":[\"/a/AGENTS.md\",\"/b/README.md\"]}}"));
+    auxes[msgs[m4].aux].metadata = Some(meta);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m4);
+    let m5: i64 = h_msg(&msgs, &auxes, 6, tm_s("m5"), 1000);
+    msgs[m5].s[10] = tm_s("completed");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5);
+    let m5b: i64 = h_msg(&msgs, &auxes, 6, tm_s("m5"), 1000);
+    msgs[m5b].s[10] = tm_s("error");
+    auxes[msgs[m5b].aux].error = h_error(tm_s("unknown"), tm_s("idle err"));
+    msgs[m5b].b[2] = true;
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m5b);
+    let m6: i64 = h_msg(&msgs, &auxes, 8, tm_s("m6"), 1000);
+    msgs[m6].s[13] = tm_s("/work");
+    msgs[m6].o[7] = Some(tm_s("ws1"));
+    msgs[m6].o[8] = Some(tm_s("p1"));
+    msgs[m6].o[9] = Some(tm_s("sub"));
+    msgs[m6].b[6] = true;
+    msgs[m6].s[14] = tm_s("/old");
+    msgs[m6].o[11] = Some(tm_s("p0"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m6);
+    let m7: i64 = h_msg(&msgs, &auxes, 9, tm_s("m7"), 1000);
+    msgs[m7].s[4] = tm_s("pdf");
+    msgs[m7].s[5] = tm_s("PDF Tools");
+    msgs[m7].s[3] = tm_s("skill body");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m7);
+    let m8: i64 = h_msg(&msgs, &auxes, 10, tm_s("m8"), 1000);
+    msgs[m8].s[6] = tm_s("sh1");
+    msgs[m8].s[7] = tm_s("ls");
+    msgs[m8].s[8] = tm_s("exited");
+    msgs[m8].u[1] = f64_to_bits(0.0);
+    msgs[m8].b[7] = true;
+    msgs[m8].s[9] = tm_s("a\nb\n");
+    msgs[m8].n[3] = 4;
+    msgs[m8].n[4] = 4;
+    msgs[m8].b[9] = true;
+    msgs[m8].oi[3] = Some(2000);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m8);
+    let m8b: i64 = h_msg(&msgs, &auxes, 10, tm_s("m8"), 1000);
+    msgs[m8b].s[6] = tm_s("sh1");
+    msgs[m8b].s[7] = tm_s("sleep 5");
+    msgs[m8b].s[8] = tm_s("running");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m8b);
+    let m8c: i64 = h_msg(&msgs, &auxes, 10, tm_s("m8"), 1000);
+    msgs[m8c].s[6] = tm_s("sh1");
+    msgs[m8c].s[7] = tm_s("bad");
+    msgs[m8c].s[8] = tm_s("timeout");
+    msgs[m8c].u[1] = f64_to_bits(124.0);
+    msgs[m8c].b[7] = true;
+    msgs[m8c].s[9] = tm_s("partial");
+    msgs[m8c].n[3] = 7;
+    msgs[m8c].n[4] = 7;
+    msgs[m8c].b[8] = true;
+    msgs[m8c].b[9] = true;
+    msgs[m8c].oi[3] = Some(2000);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m8c);
+    let m9: i64 = h_msg(&msgs, &auxes, 7, tm_s("m9"), 1000);
+    msgs[m9].s[11] = tm_s("auto");
+    msgs[m9].n[2] = 0;
+    msgs[m9].s[12] = tm_s("working...");
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m9);
+    let m9b: i64 = h_msg(&msgs, &auxes, 7, tm_s("m9"), 1000);
+    msgs[m9b].s[11] = tm_s("manual");
+    msgs[m9b].n[2] = 1;
+    msgs[m9b].s[12] = tm_s("summary text");
+    msgs[m9b].u[0] = f64_to_bits(0.5);
+    msgs[m9b].b[0] = true;
+    h_tokens(&msgs, &auxes, m9b, 1000.0, 200.0, 0.0, 0.0, 0.0);
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m9b);
+    let m9c: i64 = h_msg(&msgs, &auxes, 7, tm_s("m9"), 1000);
+    msgs[m9c].s[11] = tm_s("auto");
+    msgs[m9c].n[2] = 2;
+    auxes[msgs[m9c].aux].comp_error = h_error(tm_s("aborted"), tm_s("user aborted"));
+    h_run_flat(state, &pool, &datas, &auxes, theme, &o, &msgs, m9c);
+}
+
+fn h_tps_line(prefix: Str, id: Str, r: TmJsonNum) {
+    if r.found {
+        str_println(tm_cat5(prefix, id, tm_s(" tps "), tm_string_of_float(f64_from_bits(r.value_bits)), tm_s("")));
+    } else {
+        str_println(tm_cat5(prefix, id, tm_s(" tps none"), tm_s(""), tm_s("")));
+    };
+}
+
+fn h_case_turn_metrics() {
+    h_case(tm_s("turn_metrics"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let u1: i64 = h_msg(&msgs, &auxes, 0, tm_s("u1"), 1000);
+    msgs[u1].s[3] = tm_s("q");
+    let a1: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_reasoning(&pool, &datas, &msgs, a1, tm_s("think"), Some(2100), Some(2600));
+    h_text(&pool, &datas, &msgs, a1, tm_s("ans"));
+    msgs[a1].o[2] = Some(tm_s("stop"));
+    msgs[a1].oi[2] = Some(6500);
+    h_tokens(&msgs, &auxes, a1, 100.0, 50.0, 10.0, 0.0, 0.0);
+    msgs[a1].oi[0] = Some(2500);
+    msgs[a1].oi[1] = Some(6000);
+    let u2: i64 = h_msg(&msgs, &auxes, 0, tm_s("u2"), 7000);
+    msgs[u2].s[3] = tm_s("q2");
+    let a2: i64 = h_assistant(&msgs, &auxes, tm_s("a2"), 8000);
+    h_text(&pool, &datas, &msgs, a2, tm_s("ans2"));
+    msgs[a2].o[2] = Some(tm_s("stop"));
+    msgs[a2].oi[2] = Some(9000);
+    h_tokens(&msgs, &auxes, a2, 10.0, 20.0, 0.0, 0.0, 0.0);
+    msgs[a2].oi[0] = Some(8200);
+    msgs[a2].oi[1] = Some(8800);
+    let i: i64 = 0;
+    while i < len(msgs) {
+        h_tps_line(tm_s("|"), msgs[i].id, tm_turn_tokens_per_second(&pool, &auxes, &msgs, &msgs[i]));
+        i = i + 1;
+    }
+    let map: Vec<TmMetric> = tm_turn_metrics_map(&pool, &auxes, &msgs);
+    i = 0;
+    while i < len(msgs) {
+        let found: bool = false;
+        let j: i64 = 0;
+        while j < len(map) {
+            if tm_eq(map[j].id, msgs[i].id) {
+                found = true;
+                let dur_s: Str = tm_s("-");
+                match map[j].dur {
+                    Some(d) => { dur_s = tm_i64_str(d); },
+                    None => {},
+                };
+                let tps_s: Str = tm_s("-");
+                if map[j].has_tps { tps_s = tm_string_of_float(f64_from_bits(map[j].tps_bits)); };
+                str_println(tm_cat5(tm_s("|metric "), msgs[i].id, tm_s(" "), dur_s, tm_cat(tm_s(" "), tps_s)));
+            };
+            j = j + 1;
+        }
+        if !found {
+            str_println(tm_cat3(tm_s("|metric "), msgs[i].id, tm_s(" absent")));
+        };
+        i = i + 1;
+    }
+    let pool2: Vec<TmPart> = Vec::new();
+    let datas2: Vec<TmPartData> = Vec::new();
+    let auxes2: Vec<TmMsgAux> = Vec::new();
+    let msgs2: Vec<TmMsg> = Vec::new();
+    let hu: i64 = h_msg(&msgs2, &auxes2, 0, tm_s("u1"), 1000);
+    msgs2[hu].s[3] = tm_s("q");
+    let ha: i64 = h_assistant(&msgs2, &auxes2, tm_s("a1"), 2000);
+    h_text(&pool2, &datas2, &msgs2, ha, tm_s("x"));
+    msgs2[ha].o[2] = Some(tm_s("stop"));
+    msgs2[ha].oi[2] = Some(3000);
+    h_tokens(&msgs2, &auxes2, ha, 0.0, 10.0, 500.0, 0.0, 0.0);
+    msgs2[ha].oi[0] = Some(2100);
+    msgs2[ha].oi[1] = Some(2900);
+    i = 0;
+    while i < len(msgs2) {
+        h_tps_line(tm_s("|h "), msgs2[i].id, tm_turn_tokens_per_second(&pool2, &auxes2, &msgs2, &msgs2[i]));
+        i = i + 1;
+    }
+}
+
+fn h_case_group_keys() {
+    h_case(tm_s("group_keys"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    let a1: i64 = h_assistant(&msgs, &auxes, tm_s("a1"), 2000);
+    h_reasoning(&pool, &datas, &msgs, a1, tm_s("one"), Some(2100), Some(2200));
+    h_text(&pool, &datas, &msgs, a1, tm_s("mid"));
+    h_reasoning(&pool, &datas, &msgs, a1, tm_s("two"), Some(2300), Some(2400));
+    h_reasoning(&pool, &datas, &msgs, a1, tm_s("three"), Some(2500), Some(2600));
+    let u1: i64 = h_msg(&msgs, &auxes, 0, tm_s("u1"), 1000);
+    msgs[u1].s[3] = tm_s("q");
+    let keys: Vec<Str> = tm_reasoning_group_keys(&pool, &msgs);
+    let i: i64 = 0;
+    while i < len(keys) {
+        h_out(keys[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(msgs) {
+        str_println(tm_cat5(tm_s("|static "), msgs[i].id, tm_s(" "), h_bool_s(tm_message_static(&pool, &msgs[i])), tm_s("")));
+        i = i + 1;
+    }
+    let ch: Vec<Str> = Vec::new();
+    ch.push(tm_s("a")); ch.push(tm_s("")); ch.push(tm_s("b"));
+    str_println(tm_cat(tm_s("|height "), tm_i64_str(tm_chunk_height(&ch))));
+    let empty_ch: Vec<Str> = Vec::new();
+    str_println(tm_cat(tm_s("|height "), tm_i64_str(tm_chunk_height(&empty_ch))));
+}
+
+fn h_projection_msgs(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, auxes: &Vec<TmMsgAux>, msgs: &Vec<TmMsg>) {
+    let u1: i64 = h_msg(msgs, auxes, 0, tm_s("u1"), 1000);
+    msgs[u1].s[3] = tm_s("question one");
+    let a1: i64 = h_assistant(msgs, auxes, tm_s("a1"), 2000);
+    h_reasoning(pool, datas, msgs, a1, tm_s("**Plan** steps"), Some(2100), Some(2600));
+    h_tool(pool, datas, msgs, a1, tm_s("t1"), tm_s("read"),
+        tm_state_completed(&datas, h_fields1(tm_s("path"), h_js(tm_s("x.txt"))), h_content1(tm_s("body")), None), 2700, Some(2800));
+    h_tool(pool, datas, msgs, a1, tm_s("t2"), tm_s("grep"),
+        tm_state_completed(&datas, h_obj(tm_s("{\"pattern\":\"foo\"}")), h_content1(tm_s("hits")), None), 2900, Some(3000));
+    h_text(pool, datas, msgs, a1, tm_s("final **answer**"));
+    msgs[a1].o[2] = Some(tm_s("stop"));
+    msgs[a1].oi[2] = Some(6500);
+    h_tokens(msgs, auxes, a1, 100.0, 50.0, 10.0, 0.0, 0.0);
+    msgs[a1].oi[0] = Some(2500);
+    msgs[a1].oi[1] = Some(6000);
+}
+
+fn h_case_projection(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("projection"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    h_projection_msgs(&pool, &datas, &auxes, &msgs);
+    let verbs: Vec<TmVerbosity> = Vec::new();
+    verbs.push(TmVerbosity::Low);
+    verbs.push(TmVerbosity::Medium);
+    verbs.push(TmVerbosity::High);
+    verbs.push(TmVerbosity::Low);
+    let grps: Vec<TmGrouping> = Vec::new();
+    grps.push(TmGrouping::GroupingAuto);
+    grps.push(TmGrouping::GroupingAuto);
+    grps.push(TmGrouping::GroupingAuto);
+    grps.push(TmGrouping::GroupingNone);
+    let i: i64 = 0;
+    while i < len(verbs) {
+        let o: TmMsgLinesOpts = h_msg_lines_opts(80);
+        o.verbosity = verbs[i];
+        o.grouping = grps[i];
+        h_tm_lines(tm_message_lines(state, &pool, &datas, &auxes, theme, &o, &msgs[1]));
+        h_tm_lines(tm_message_lines(state, &pool, &datas, &auxes, theme, &o, &msgs[0]));
+        i = i + 1;
+    }
+    let o2: TmMsgLinesOpts = h_msg_lines_opts(80);
+    o2.expanded_groups.push(tm_s("a1:0"));
+    h_tm_lines(tm_message_lines(state, &pool, &datas, &auxes, theme, &o2, &msgs[1]));
+    let o3: TmMsgLinesOpts = h_msg_lines_opts(80);
+    o3.thinking = TmThinking::Show;
+    h_tm_lines(tm_message_lines(state, &pool, &datas, &auxes, theme, &o3, &msgs[1]));
+    let o4: TmMsgLinesOpts = h_msg_lines_opts(80);
+    o4.copy_icon = 2;
+    h_tm_lines(tm_message_lines(state, &pool, &datas, &auxes, theme, &o4, &msgs[1]));
+}
+
+fn h_chunks_msgs(pool: &Vec<TmPart>, datas: &Vec<TmPartData>, auxes: &Vec<TmMsgAux>, msgs: &Vec<TmMsg>) {
+    let u1: i64 = h_msg(msgs, auxes, 0, tm_s("u1"), 1000);
+    msgs[u1].s[3] = tm_s("question one");
+    let a1: i64 = h_assistant(msgs, auxes, tm_s("a1"), 2000);
+    h_reasoning(pool, datas, msgs, a1, tm_s("thinking"), Some(2100), Some(2600));
+    h_tool(pool, datas, msgs, a1, tm_s("t1"), tm_s("shell"),
+        tm_state_completed(&datas, h_fields1(tm_s("command"), h_js(tm_s("ls"))), h_content1(tm_s("out")), None), 2700, Some(2800));
+    h_text(pool, datas, msgs, a1, tm_s("answer text"));
+    msgs[a1].o[2] = Some(tm_s("stop"));
+    msgs[a1].oi[2] = Some(6500);
+    h_tokens(msgs, auxes, a1, 100.0, 50.0, 10.0, 0.0, 0.0);
+    msgs[a1].oi[0] = Some(2500);
+    msgs[a1].oi[1] = Some(6000);
+    let u2: i64 = h_msg(msgs, auxes, 0, tm_s("u2"), 7000);
+    msgs[u2].s[3] = tm_s("follow up");
+    let a2: i64 = h_assistant(msgs, auxes, tm_s("a2"), 8000);
+    h_text(pool, datas, msgs, a2, tm_s("second answer"));
+    msgs[a2].o[2] = Some(tm_s("stop"));
+    msgs[a2].oi[2] = Some(9000);
+    h_tokens(msgs, auxes, a2, 10.0, 20.0, 0.0, 0.0, 0.0);
+    msgs[a2].oi[0] = Some(8200);
+    msgs[a2].oi[1] = Some(8800);
+}
+
+fn h_case_chunks(state: &TmState, theme: &TtTheme) {
+    h_case(tm_s("chunks"));
+    let pool: Vec<TmPart> = Vec::new();
+    let datas: Vec<TmPartData> = Vec::new();
+    let auxes: Vec<TmMsgAux> = Vec::new();
+    let msgs: Vec<TmMsg> = Vec::new();
+    h_chunks_msgs(&pool, &datas, &auxes, &msgs);
+    let o: TmChunksOpts = h_chunks_opts(80);
+    let tagged: TmChunks = tm_message_chunks_tagged(state, &pool, &datas, &auxes, theme, &o, &msgs);
+    if tagged.raised {
+        str_println(tm_s("raised"));
+    } else {
+        h_chunks(&tagged.chunks);
+        str_println(tm_cat(tm_s("|tagged "), tm_i64_str(len(tagged.chunks))));
+        let i: i64 = 0;
+        while i < len(tagged.chunks) {
+            str_println(tm_cat5(tm_s("|tag "), msgs[i].id, tm_s(" "), tm_i64_str(len(tagged.chunks[i])), tm_s("")));
+            i = i + 1;
+        }
+    };
+    let tagged2: TmChunks = tm_message_chunks_tagged(state, &pool, &datas, &auxes, theme, &o, &msgs);
+    if tagged2.raised {
+        str_println(tm_s("raised"));
+    } else {
+        h_chunks(&tagged2.chunks);
+    };
+    let st: TmCacheStats = tm_msg_cache_stats(&state.msg_cache);
+    str_println(tm_cat5(tm_s("|msgstats "), tm_i64_str(st.entries), tm_s(" "), tm_i64_str(st.bytes), tm_cat(tm_s(" "), tm_i64_str(st.byte_cap))));
+    let chunks: TmChunks = tm_message_chunks(state, &pool, &datas, &auxes, theme, &o, &msgs);
+    if chunks.raised {
+        str_println(tm_s("raised"));
+    } else {
+        h_chunks(&chunks.chunks);
+    };
+    h_tm_lines(tm_render_messages(state, &pool, &datas, &auxes, theme, &o, &msgs));
+    let fr: TmFooterRows = tm_assistant_footer_rows(state, &pool, &datas, &auxes, theme, &o, &msgs);
+    if fr.raised {
+        str_println(tm_s("raised"));
+    } else {
+        let i: i64 = 0;
+        while i < len(fr.ids) {
+            str_println(tm_cat5(tm_s("|footer "), fr.ids[i], tm_s(" "), tm_i64_str(fr.rows[i]), tm_s("")));
+            i = i + 1;
+        }
+    };
+    let ctx: TmCtx = tm_make_ctx(o.color, o.thinking, o.tps, o.expanded_reasoning, tm_clone_strs(&o.expanded_groups), o.markdown, o.animations, o.frame, o.agent_index, o.model_name, o.duration, o.copy_icons, o.copied_id, o.diff_view, o.diff_wrap, false, o.verbosity, o.grouping, o.width, &pool, &auxes, &msgs);
+    let gr: TmGroupRows = tm_group_summary_rows(state, &pool, &datas, &auxes, theme, &ctx, &msgs);
+    if gr.raised {
+        str_println(tm_s("raised"));
+    } else {
+        let i: i64 = 0;
+        while i < len(gr.keys) {
+            str_println(tm_cat5(tm_s("|group "), gr.keys[i], tm_s(" "), tm_i64_str(gr.rows[i]), tm_s("")));
+            i = i + 1;
+        }
+    };
+    let w1: TmWindow = tm_render_messages_window(state, &pool, &datas, &auxes, theme, &o, 5, None, &msgs);
+    if w1.raised {
+        str_println(tm_s("raised"));
+    } else {
+        str_println(tm_cat5(tm_s("|win "), tm_i64_str(w1.total), tm_s(" "), tm_i64_str(w1.offset), tm_s("")));
+        h_lines(w1.lines);
+    };
+    let w2: TmWindow = tm_render_messages_window(state, &pool, &datas, &auxes, theme, &o, 3, Some(1), &msgs);
+    if w2.raised {
+        str_println(tm_s("raised"));
+    } else {
+        str_println(tm_cat5(tm_s("|win "), tm_i64_str(w2.total), tm_s(" "), tm_i64_str(w2.offset), tm_s("")));
+        h_lines(w2.lines);
+    };
+    let w3: TmWindow = tm_render_messages_window(state, &pool, &datas, &auxes, theme, &o, 100, Some(999), &msgs);
+    if w3.raised {
+        str_println(tm_s("raised"));
+    } else {
+        str_println(tm_cat5(tm_s("|win "), tm_i64_str(w3.total), tm_s(" "), tm_i64_str(w3.offset), tm_s("")));
+        h_lines(w3.lines);
+    };
+}
+
+fn main() {
+    let state: TmState = tm_state_new(1700000000000, h_tz());
+    let theme: TtTheme = tt_default();
+    let theme_light: TtTheme = tt_opencode(TtMode::Light);
+    h_case_spinner();
+    h_case_knight(&theme);
+    h_case_interrupt(&theme);
+    h_case_duration();
+    h_case_verbosity();
+    h_case_wrap();
+    h_case_wrap_styled();
+    h_case_inline(&theme);
+    h_case_syntax(&theme);
+    h_case_markdown(&state, &theme, &theme_light);
+    h_case_diff(&theme);
+    h_case_flat_user(&state, &theme);
+    h_case_flat_assistant_text(&state, &theme);
+    h_case_flat_reasoning(&state, &theme);
+    h_case_flat_tools_a(&state, &theme);
+    h_case_flat_tools_b(&state, &theme);
+    h_case_flat_footer(&state, &theme, &theme_light);
+    h_case_flat_misc(&state, &theme);
+    h_case_turn_metrics();
+    h_case_group_keys();
+    h_case_projection(&state, &theme);
+    h_case_chunks(&state, &theme);
+}
