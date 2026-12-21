@@ -1,0 +1,2994 @@
+// Differential harness for the sqlite_store crate. Mirrors
+// sqlite_store_oracle.ml scenario for scenario: the oracle
+// runs the real lib/sqlite_store.ml against a fake sqlite3
+// CLI (scripted response queue, byte-exact SQL log) and a
+// real directory tree; here the same queue/clock/id scripts/
+// virtual FS/stub scripts are injected into SqHost.
+@import "../src/sqlite_store.sla"
+
+fn h_s(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sq_len(s) {
+        let c: i64 = sq_byte(s, i);
+        if c == 34 { out.push(92 as u8); out.push(34 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c >= 32 && c <= 126 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(sq_byte(digits, c >> 4) as u8);
+            out.push(sq_byte(digits, c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_out(name: Str, value: Str) {
+    str_println(sq_cat3(name, h_s(" ["),
+        sq_cat3(h_esc(value), h_s("]"), h_s(""))));
+}
+
+fn h_out_raw(name: Str, value: Str) {
+    str_println(sq_cat3(name, h_s(" "), value));
+}
+
+fn h_out_int(name: Str, v: i64) { h_out_raw(name, sq_i64_str(v)); }
+
+fn h_out_bool(name: Str, v: bool) {
+    if v { h_out_raw(name, h_s("true")); } else { h_out_raw(name, h_s("false")); };
+}
+
+fn h_section(name: string) {
+    str_println(sq_cat(h_s("== "), h_s(name)));
+}
+
+fn h_name(prefix: string, i: i64) -> Str {
+    return sq_cat3(h_s(prefix), h_s("["),
+        sq_cat3(sq_i64_str(i), h_s("]"), h_s("")));
+}
+
+// --- queue / log ---
+
+fn h_enc_field(value: Option<Str>) -> Str {
+    return match value {
+        None => { h_s("N") },
+        Some(v) => { sq_cat(h_s("V"), sq_hex_encode(v)) }
+    };
+}
+
+fn h_enc_row(fields: Vec<Option<Str>>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(h_enc_field(fields[i]));
+        i = i + 1;
+    }
+    return sq_join(parts, h_s("|"));
+}
+
+fn h_q_rows(host: &SqHost, rows: Vec<SqRow>) {
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        lines.push(h_enc_row(rows[i].fields));
+        i = i + 1;
+    }
+    host.queue.push(SqResp { kind: 0, lines: lines });
+}
+
+fn h_q_ok(host: &SqHost, lines: Vec<Str>) {
+    host.queue.push(SqResp { kind: 0, lines: lines });
+}
+
+fn h_q_empty(host: &SqHost) {
+    host.queue.push(SqResp { kind: 0, lines: Vec::new() });
+}
+
+fn h_q_err(host: &SqHost, lines: Vec<Str>) {
+    host.queue.push(SqResp { kind: 1, lines: lines });
+}
+
+fn h_row(fields: Vec<Option<Str>>) -> SqRow {
+    return SqRow { fields: fields };
+}
+
+fn h_some(s: string) -> Option<Str> { return Some(h_s(s)); }
+fn h_none() -> Option<Str> { return None; }
+
+fn h_fields1(a: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a);
+    return fields;
+}
+
+fn h_strs(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn h_one_str(s: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(s));
+    return out;
+}
+
+fn h_two_strs(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    out.push(h_s(b));
+    return out;
+}
+
+fn h_drain(host: &SqHost) {
+    let i: i64 = 0;
+    while i < len(host.log) {
+        let entry: Str = host.log[i];
+        if sq_starts(entry, h_s("spawn:")) {
+            h_out(h_s("spawn"), sq_slice(entry, 6, sq_len(entry)));
+        } else {
+            h_out(h_s("sql"), sq_slice(entry, 4, sq_len(entry)));
+        };
+        i = i + 1;
+    }
+    host.log = Vec::new();
+    let j: i64 = 0;
+    while j < len(host.host_log) {
+        h_out(h_s("hostlog"), host.host_log[j]);
+        j = j + 1;
+    }
+    host.host_log = Vec::new();
+    h_out_int(h_s("queue_left"), len(host.queue) - host.qpos);
+}
+
+// --- result printers ---
+
+fn h_err_text(error: SqError) -> Str {
+    return match error {
+        SqError::SqSqlite(message) => { sq_cat(h_s("sqlite:"), message) },
+        SqError::SqNotFound(id) => { sq_cat(h_s("notfound:"), id) },
+        SqError::SqDecode(message) => { sq_cat(h_s("decode:"), message) },
+        SqError::SqInvalid(message) => { sq_cat(h_s("invalid:"), message) }
+    };
+}
+
+fn h_res_unit(name: string, result: SqUnitRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqUnitRes::SqOkUnit => { h_out(name_str, h_s("ok")); },
+        SqUnitRes::SqErrUnit(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_bool(name: string, result: SqBoolRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqBoolRes::SqOkBool(v) => {
+            h_out(name_str, sq_cat(h_s("ok:"),
+                if v { h_s("true") } else { h_s("false") }));
+        },
+        SqBoolRes::SqErrBool(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_int(name: string, result: SqIntRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqIntRes::SqOkInt(v) => {
+            h_out(name_str, sq_cat(h_s("ok:"), sq_i64_str(v)));
+        },
+        SqIntRes::SqErrInt(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_row_text(row: SqRow) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(row.fields) {
+        match row.fields[i] {
+            None => { parts.push(h_s("NULL")); },
+            Some(v) => { parts.push(h_esc(v)); }
+        };
+        i = i + 1;
+    }
+    return sq_cat3(h_s("["), sq_join(parts, h_s(",")), h_s("]"));
+}
+
+fn h_res_lines(name: string, result: SqLinesRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqLinesRes::SqOkLines(lines) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(lines) {
+                parts.push(h_esc(lines[i]));
+                i = i + 1;
+            }
+            h_out(name_str, sq_cat(h_s("ok:"), sq_join(parts, h_s(";"))));
+        },
+        SqLinesRes::SqErrLines(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_rows(name: string, result: SqRowsRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqRowsRes::SqOkRows(rows) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                parts.push(h_row_text(rows[i]));
+                i = i + 1;
+            }
+            h_out(name_str, sq_cat(h_s("ok:"), sq_join(parts, h_s(";"))));
+        },
+        SqRowsRes::SqErrRows(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_row_opt(name: string, result: SqRowOptRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqRowOptRes::SqOkRowOpt(row) => {
+            match row {
+                None => { h_out(name_str, h_s("ok:none")); },
+                Some(row) => {
+                    h_out(name_str, sq_cat(h_s("ok:"), h_row_text(row)));
+                }
+            };
+        },
+        SqRowOptRes::SqErrRowOpt(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_bits(bits: u64) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nibble: i64 = ((bits >> ((4 * i) as u64)) & 15) as i64;
+        out.push(sq_byte(digits, nibble) as u8);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_opt_text(value: Option<Str>) -> Str {
+    return match value {
+        Some(v) => { v },
+        None => { h_s("<none>") }
+    };
+}
+
+fn h_opt_i64_text(value: Option<i64>) -> Str {
+    return match value {
+        Some(v) => { sq_i64_str(v) },
+        None => { h_s("<none>") }
+    };
+}
+
+fn h_model_text(model: Option<SqModelRef>) -> Str {
+    return match model {
+        None => { h_s("none") },
+        Some(model) => {
+            sq_cat3(model.id, h_s("/"),
+                sq_cat3(model.provider_id, h_s("/"),
+                    h_opt_text(model.variant)))
+        }
+    };
+}
+
+fn h_message_text(message: SqMessage) -> Str {
+    let refs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(message.refs) {
+        refs.push(sq_cat3(message.refs[i].hash, h_s(":"),
+            sq_cat3(message.refs[i].mime, h_s(":"),
+                h_opt_text(message.refs[i].name))));
+        i = i + 1;
+    }
+    return sq_cat3(message.id, h_s("|"),
+        sq_cat3(message.type_name, h_s("|"),
+            sq_cat3(sq_i64_str(message.time_created), h_s("|uid="),
+                sq_cat3(sq_i64_str(message.uid), h_s("|refs="),
+                    sq_cat3(sq_join(refs, h_s(",")), h_s("|"),
+                        sq_msg_json_to_string(
+                            sq_message_to_json(message)))))));
+}
+
+fn h_session_text(session: SqSession) -> Str {
+    let fork_text: Str = match session.fork {
+        None => { h_s("<none>") },
+        Some(fork) => {
+            sq_cat3(fork.session_id, h_s(":"),
+                sq_cat3(fork.boundary_type, h_s(":"),
+                    fork.boundary_message_id))
+        }
+    };
+    let metadata_text: Str = match session.metadata {
+        None => { h_s("<none>") },
+        Some(fields) => { sq_json_to_string(JsonT::JObject(fields)) }
+    };
+    let permissions_text: Str = match session.permissions {
+        None => { h_s("<none>") },
+        Some(json) => { sq_json_to_string(json) }
+    };
+    let revert_text: Str = match session.revert {
+        None => { h_s("<none>") },
+        Some(revert) => { sq_json_to_string(sq_revert_json(revert)) }
+    };
+    let history: Vec<SqMessage> = sq_session_history(session);
+    let history_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        history_parts.push(sq_cat3(history[i].id, h_s(":"),
+            history[i].type_name));
+        i = i + 1;
+    }
+    let out: Str = session.id;
+    out = sq_cat3(out, h_s("|parent="), h_opt_text(session.parent_id));
+    out = sq_cat3(out, h_s("|fork="), fork_text);
+    out = sq_cat3(out, h_s("|project="), session.project_id);
+    out = sq_cat3(out, h_s("|agent="), h_opt_text(session.agent));
+    out = sq_cat3(out, h_s("|model="), h_model_text(session.model));
+    out = sq_cat3(out, h_s("|cost="), h_bits(session.cost_bits));
+    out = sq_cat3(out, h_s("|tokens="), sq_i64_str(session.tokens.input));
+    out = sq_cat3(out, h_s(","), sq_i64_str(session.tokens.output));
+    out = sq_cat3(out, h_s(","), sq_i64_str(session.tokens.reasoning));
+    out = sq_cat3(out, h_s(","), sq_i64_str(session.tokens.cache_read));
+    out = sq_cat3(out, h_s(","), sq_i64_str(session.tokens.cache_write));
+    out = sq_cat3(out, h_s("|outcome="), h_opt_text(session.outcome));
+    out = sq_cat3(out, h_s("|title="), h_opt_text(session.title));
+    out = sq_cat3(out, h_s("|dir="), session.location.directory);
+    out = sq_cat3(out, h_s("|ws="), h_opt_text(session.location.workspace_id));
+    out = sq_cat3(out, h_s("|subpath="), h_opt_text(session.subpath));
+    out = sq_cat3(out, h_s("|metadata="), metadata_text);
+    out = sq_cat3(out, h_s("|permissions="), permissions_text);
+    out = sq_cat3(out, h_s("|revert="), revert_text);
+    out = sq_cat3(out, h_s("|created="), sq_i64_str(session.time_created));
+    out = sq_cat3(out, h_s("|updated="), sq_i64_str(session.time_updated));
+    out = sq_cat3(out, h_s("|busy="), h_opt_i64_text(session.time_busy));
+    out = sq_cat3(out, h_s("|idle="), h_opt_i64_text(session.time_idle));
+    out = sq_cat3(out, h_s("|viewed="), h_opt_i64_text(session.time_viewed));
+    out = sq_cat3(out, h_s("|archived="), h_opt_i64_text(session.time_archived));
+    out = sq_cat3(out, h_s("|history="), sq_join(history_parts, h_s(",")));
+    return out;
+}
+
+fn h_res_session(name: string, result: SqSessionRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqSessionRes::SqOkSession(session) => {
+            h_out(name_str, sq_cat(h_s("ok:"), h_session_text(session)));
+        },
+        SqSessionRes::SqErrSession(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_session_opt(name: string, result: SqSessionOptRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqSessionOptRes::SqOkSessionOpt(session) => {
+            match session {
+                None => { h_out(name_str, h_s("ok:none")); },
+                Some(session) => {
+                    h_out(name_str,
+                        sq_cat(h_s("ok:"), h_session_text(session)));
+                }
+            };
+        },
+        SqSessionOptRes::SqErrSessionOpt(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_credential_text(entry: SqCredential) -> Str {
+    return sq_cat3(entry.id, h_s("|"),
+        sq_cat3(entry.integration_id, h_s("|"),
+            sq_cat3(entry.label, h_s("|active="),
+                sq_cat3(if entry.active { h_s("true") } else { h_s("false") },
+                    h_s("|"),
+                    sq_cred_value_to_string(entry.value)))));
+}
+
+fn h_mode_str(mode: i64) -> Str {
+    let digits: Vec<u8> = Vec::new();
+    digits.push((48 + (mode >> 6 & 7)) as u8);
+    digits.push((48 + (mode >> 3 & 7)) as u8);
+    digits.push((48 + (mode & 7)) as u8);
+    return str_from_vec(digits);
+}
+
+fn h_fs_state(host: &SqHost, name: string, path: Str) {
+    let name_str: Str = h_s(name);
+    let index: i64 = sq_fs_index(host, path);
+    if index < 0 {
+        h_out(name_str, sq_cat(path, h_s(" missing")));
+        return;
+    };
+    let entry: SqFsEntry = host.files[index];
+    let kind: Str = h_s("other");
+    let size: i64 = sq_len(entry.content);
+    if entry.kind == 0 { kind = h_s("reg"); };
+    if entry.kind == 1 {
+        kind = h_s("dir");
+        // overlayfs directory size model: 40 + 20 per child.
+        let children: i64 = 0;
+        let i: i64 = 0;
+        while i < len(host.files) {
+            if host.files[i].kind >= 0
+                && sq_eq(sq_dirname(host.files[i].path), path) {
+                children = children + 1;
+            };
+            i = i + 1;
+        }
+        size = 40 + 20 * children;
+    };
+    h_out(name_str, sq_cat3(path, h_s(" exists kind="),
+        sq_cat3(kind, h_s(" mode="),
+            sq_cat3(h_mode_str(entry.mode), h_s(" size="),
+                sq_i64_str(size)))));
+}
+
+fn h_seed_file(host: &SqHost, path: Str, content: Str, mode: i64) {
+    host.files.push(SqFsEntry {
+        path: path,
+        kind: 0,
+        content: content,
+        mode: mode,
+    });
+}
+
+fn h_seed_dir(host: &SqHost, path: Str) {
+    host.files.push(SqFsEntry {
+        path: path,
+        kind: 1,
+        content: h_s(""),
+        mode: 488,
+    });
+}
+
+// --- constructors ---
+
+fn h_user_msg(uid: i64, id: string, time_created: i64, text: string) -> SqMessage {
+    let message: SqMessage = sq_empty_message();
+    message.kind = 0;
+    message.id = h_s(id);
+    message.type_name = h_s("user");
+    message.time_created = time_created;
+    message.uid = uid;
+    message.text = h_s(text);
+    return message;
+}
+
+fn h_assistant_msg(uid: i64, id: string, time_created: i64, content: Vec<SqPart>) -> SqMessage {
+    let message: SqMessage = sq_empty_message();
+    message.kind = 1;
+    message.id = h_s(id);
+    message.type_name = h_s("assistant");
+    message.time_created = time_created;
+    message.uid = uid;
+    message.agent = h_s("build");
+    message.model = SqModelRef {
+        id: h_s("m1"),
+        provider_id: h_s("prov"),
+        variant: None,
+    };
+    message.content = content;
+    return message;
+}
+
+fn h_text_part(text: string) -> SqPart {
+    let part: SqPart = sq_empty_part();
+    part.kind = 0;
+    part.text = h_s(text);
+    return part;
+}
+
+fn h_tool_part(id: string, name: string) -> SqPart {
+    let part: SqPart = sq_empty_part();
+    part.kind = 3;
+    part.tool_id = h_s(id);
+    part.tool_name = h_s(name);
+    return part;
+}
+
+fn h_reasoning_part(text: string) -> SqPart {
+    let part: SqPart = sq_empty_part();
+    part.kind = 1;
+    part.text = h_s(text);
+    return part;
+}
+
+fn h_hash(c: string) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < 64 {
+        out = sq_cat(out, h_s(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_location() -> SqSessionLocation {
+    return SqSessionLocation {
+        project_id: h_s("proj1"),
+        directory: h_s("/work"),
+        slug: h_s("slug1"),
+        version: h_s("1.0"),
+        workspace_id: Some(h_s("ws1")),
+        path: Some(h_s("sub")),
+    };
+}
+
+fn h_session_row(id: string) -> SqRow {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(h_some(id));
+    fields.push(h_some("proj1"));
+    fields.push(h_some("ws1"));
+    fields.push(h_some("parent1"));
+    fields.push(h_some("fork1"));
+    fields.push(h_some("{\"type\":\"through\",\"messageID\":\"msg9\"}"));
+    fields.push(h_some("slug1"));
+    fields.push(h_some("/work"));
+    fields.push(h_some("sub"));
+    fields.push(h_some("Title"));
+    fields.push(h_some("1.0"));
+    fields.push(h_none());
+    fields.push(h_some("3"));
+    fields.push(h_none());
+    fields.push(h_none());
+    fields.push(h_none());
+    fields.push(h_some("{\"k\":1}"));
+    fields.push(h_some("1.5"));
+    fields.push(h_some("10"));
+    fields.push(h_some("20"));
+    fields.push(h_some("30"));
+    fields.push(h_some("40"));
+    fields.push(h_some("50"));
+    fields.push(h_some("{\"messageID\":\"msg8\",\"partID\":\"p1\",\"snapshot\":\"snap\",\"files\":[{\"path\":\"f.txt\",\"x\":1},{\"other\":2}]}"));
+    fields.push(h_some("[{\"permission\":\"edit\"}]"));
+    fields.push(h_some("build"));
+    fields.push(h_some("{\"id\":\"m1\",\"providerID\":\"prov\"}"));
+    fields.push(h_some("1000"));
+    fields.push(h_some("2000"));
+    fields.push(h_some("2100"));
+    fields.push(h_none());
+    fields.push(h_some("2200"));
+    fields.push(h_some("done"));
+    fields.push(h_none());
+    fields.push(h_some("2300"));
+    fields.push(h_none());
+    fields.push(h_none());
+    return SqRow { fields: fields };
+}
+
+fn h_rows1(row: SqRow) -> Vec<SqRow> {
+    let rows: Vec<SqRow> = Vec::new();
+    rows.push(row);
+    return rows;
+}
+
+fn h_open_ok(name: string, result: SqStoreRes) -> SqStore {
+    let name_str: Str = h_s(name);
+    return match result {
+        SqStoreRes::SqOkStore(store) => {
+            h_out(name_str, h_s("ok"));
+            store
+        },
+        SqStoreRes::SqErrStore(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+            SqStore {
+                path: h_s(""),
+                sqlite3: h_s(""),
+                schema: false,
+                alive: false,
+                counter: 0,
+                media_blob: false,
+                blob_dir: None,
+                in_transaction: false,
+                bootstrapped: false,
+                saved: Vec::new(),
+                saved_sessions: Vec::new(),
+            }
+        }
+    };
+}
+
+
+fn h_bytes(bytes: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bytes) {
+        out.push(bytes[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_ints2(a: i64, b: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_ints3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_ints4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    return out;
+}
+
+fn h_pure(host: &SqHost) {
+    h_section("pure");
+    let paths: Vec<Str> = Vec::new();
+    paths.push(h_s(":memory:"));
+    paths.push(h_s(""));
+    paths.push(h_s("-db"));
+    paths.push(h_s("--x"));
+    paths.push(h_s("rel.db"));
+    paths.push(h_s("/abs.db"));
+    paths.push(h_s("-"));
+    paths.push(h_s("a-b"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        h_out(sq_cat(h_s("cli_path "), h_esc(paths[i])),
+            sq_cli_path(paths[i]));
+        i = i + 1;
+    }
+    let raw: Vec<u8> = Vec::new();
+    raw.push(65 as u8);
+    raw.push(0 as u8);
+    raw.push(255 as u8);
+    raw.push(126 as u8);
+    h_out(h_s("hex_encode"), sq_hex_encode(str_from_vec(raw)));
+    h_out(h_s("hex_decode"), sq_hex_decode(h_s("4100ff7e")).value);
+    h_out(h_s("hex_decode_upper"), sq_hex_decode(h_s("ABcd")).value);
+    let odd: SqHexRes = sq_hex_decode(h_s("abc"));
+    if odd.ok {
+        h_out(h_s("hex_decode_odd"), odd.value);
+    } else {
+        h_out(h_s("hex_decode_odd"), sq_cat(h_s("exn:"), odd.error));
+    };
+    let bad: SqHexRes = sq_hex_decode(h_s("zz"));
+    if bad.ok {
+        h_out(h_s("hex_decode_bad"), bad.value);
+    } else {
+        h_out(h_s("hex_decode_bad"), sq_cat(h_s("exn:"), bad.error));
+    };
+    h_out(h_s("sql_text"), sq_sql_text(h_s("a'b\n")));
+    h_out(h_s("sql_text_opt_none"), sq_sql_text_opt(None));
+    h_out(h_s("sql_text_opt_some"), sq_sql_text_opt(Some(h_s("x"))));
+    h_out(h_s("sql_int64"), sq_sql_int64(-42));
+    h_out(h_s("sql_int"), sq_sql_int(7));
+    h_out(h_s("sql_bool_t"), sq_sql_bool(true));
+    h_out(h_s("sql_bool_f"), sq_sql_bool(false));
+    h_out(h_s("encoded_column"), sq_encoded_column(h_s("id")));
+    h_out(h_s("select_encoded"),
+        sq_select_encoded(sq_columns2("id", "x"), h_s("FROM t WHERE y = 1")));
+    h_out(h_s("select_encoded_empty"),
+        sq_select_encoded(Vec::new(), h_s("FROM t")));
+    let decoded_row: SqDecodeRowRes = sq_decode_row(h_s("N|V6162|V"));
+    h_out(h_s("decode_row"), h_row_text(decoded_row.row));
+    let bad_row: SqDecodeRowRes = sq_decode_row(h_s("X1"));
+    if bad_row.ok {
+        h_out(h_s("decode_row_bad"), h_row_text(bad_row.row));
+    } else {
+        h_out(h_s("decode_row_bad"), sq_cat(h_s("exn:"), bad_row.error));
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(h_s(""));
+    lines.push(h_s("N"));
+    lines.push(h_s("V61"));
+    lines.push(h_s("V6"));
+    lines.push(h_s("Vzz"));
+    lines.push(h_s("N|V61"));
+    lines.push(h_s("V61|"));
+    lines.push(h_s("|V61"));
+    lines.push(h_s("n"));
+    lines.push(h_s("VAB"));
+    let j: i64 = 0;
+    while j < len(lines) {
+        h_out_bool(sq_cat(h_s("is_encoded_row "), h_esc(lines[j])),
+            sq_is_encoded_row(lines[j]));
+        j = j + 1;
+    }
+    h_out(h_s("error_to_string"),
+        sq_error_to_string(SqError::SqSqlite(h_s("boom"))));
+    h_out(h_s("error_to_string"),
+        sq_error_to_string(SqError::SqNotFound(h_s("id1"))));
+    h_out(h_s("error_to_string"),
+        sq_error_to_string(SqError::SqDecode(h_s("bad"))));
+    h_out(h_s("error_to_string"),
+        sq_error_to_string(SqError::SqInvalid(h_s("no"))));
+    h_out(h_s("full_tables"), sq_join(sq_full_tables(), h_s(",")));
+    h_out_int(h_s("schema_len"), sq_len(sq_schema_sql()));
+    h_out_int(h_s("bootstrap_len"), sq_len(sq_bootstrap_sql()));
+    h_out(h_s("schema_head"), sq_sub(sq_schema_sql(), 0, 60));
+    let searches: Vec<Str> = Vec::new();
+    searches.push(h_s(""));
+    searches.push(h_s("abc"));
+    searches.push(h_s("AbC%_"));
+    searches.push(h_s("*?["));
+    searches.push(h_bytes(h_ints2(195, 159)));
+    searches.push(h_bytes(h_ints2(196, 176)));
+    searches.push(h_bytes(h_ints4(206, 177, 207, 130)));
+    searches.push(h_bytes(h_ints3(239, 189, 129)));
+    let invalid: Vec<u8> = Vec::new();
+    invalid.push(255 as u8);
+    invalid.push(254 as u8);
+    searches.push(str_from_vec(invalid));
+    searches.push(h_s("a b"));
+    let k: i64 = 0;
+    while k < len(searches) {
+        h_out(sq_cat(h_s("title_pattern "), h_esc(searches[k])),
+            sq_title_pattern(searches[k]));
+        k = k + 1;
+    }
+    let wt_paths: Vec<Str> = Vec::new();
+    wt_paths.push(h_s("/abs"));
+    wt_paths.push(h_s("C:/win"));
+    wt_paths.push(h_s("c:/win"));
+    wt_paths.push(h_s("rel"));
+    wt_paths.push(h_s(""));
+    wt_paths.push(h_s("C:win"));
+    wt_paths.push(h_s("1:/x"));
+    wt_paths.push(h_s("/"));
+    wt_paths.push(h_s("ab:/x"));
+    let m: i64 = 0;
+    while m < len(wt_paths) {
+        let name: Str = sq_cat(h_s("worktree_absolute "), h_esc(wt_paths[m]));
+        match sq_worktree_absolute(wt_paths[m]) {
+            SqStrRes::SqOkStr(v) => { h_out(name, sq_cat(h_s("ok:"), v)); },
+            SqStrRes::SqErrStr(error) => {
+                h_out(name, sq_cat(h_s("err:"), h_err_text(error)));
+            }
+        };
+        m = m + 1;
+    }
+    let base_paths: Vec<Str> = Vec::new();
+    base_paths.push(h_s("/a/b/c.png"));
+    base_paths.push(h_s("c.png"));
+    base_paths.push(h_s("a\\b\\c.png"));
+    base_paths.push(h_s("/a/b/"));
+    base_paths.push(h_s(""));
+    base_paths.push(h_s("\\"));
+    let n: i64 = 0;
+    while n < len(base_paths) {
+        h_out(sq_cat(h_s("asset_basename "), h_esc(base_paths[n])),
+            sq_asset_basename(base_paths[n]));
+        n = n + 1;
+    }
+    h_res_int("int64_of_text", sq_int64_of_text(Some(h_s("-123"))));
+    h_res_int("int64_of_text_bad", sq_int64_of_text(Some(h_s("12x"))));
+    h_res_int("int64_of_text_none", sq_int64_of_text(None));
+    h_res_int("int64_of_text_hex", sq_int64_of_text(Some(h_s("0x10"))));
+    h_res_int("int_of_text", sq_int_of_text(Some(h_s("42"))));
+    h_out(h_s("release_refs_sql"), sq_release_refs_sql(h_s("session_id = X")));
+    let hash_map: SqHashMapRes =
+        sq_hash_map_of_json_text(h_s("{\"a\":\"h1\",\"b\":\"h2\"}"));
+    if hash_map.ok {
+        let parts: Vec<Str> = Vec::new();
+        let p: i64 = 0;
+        while p < len(hash_map.values) {
+            parts.push(sq_cat3(hash_map.values[p].key, h_s("="),
+                hash_map.values[p].value));
+            p = p + 1;
+        }
+        h_out(h_s("hash_map_of_json_text"), sq_join(parts, h_s(",")));
+    } else {
+        h_out(h_s("hash_map_of_json_text"), h_s("none"));
+    };
+    let hash_map_bad: SqHashMapRes =
+        sq_hash_map_of_json_text(h_s("{\"a\":1}"));
+    if hash_map_bad.ok {
+        h_out(h_s("hash_map_of_json_text_bad"), h_s("some"));
+    } else {
+        h_out(h_s("hash_map_of_json_text_bad"), h_s("none"));
+    };
+    let pairs: Vec<SqPair> = Vec::new();
+    pairs.push(SqPair { key: h_s("a"), value: h_s("h1") });
+    pairs.push(SqPair { key: h_s("b"), value: h_s("h2") });
+    h_out(h_s("hash_map_to_json_text"), sq_hash_map_to_json_text(pairs));
+    let delta_fields: Vec<JsonTField> = Vec::new();
+    delta_fields.push(JsonTField {
+        key: h_s("a"),
+        value: JsonT::JString(h_s("removed")),
+    });
+    delta_fields.push(JsonTField {
+        key: h_s("b"),
+        value: JsonT::JString(h_s("h2")),
+    });
+    let delta_res: SqDeltaRes =
+        sq_instruction_delta_of_json(JsonT::JObject(delta_fields));
+    if delta_res.ok {
+        let parts: Vec<Str> = Vec::new();
+        let p: i64 = 0;
+        while p < len(delta_res.delta) {
+            let entry: SqDeltaEntry = delta_res.delta[p];
+            parts.push(sq_cat3(entry.key, h_s("="),
+                if entry.removed { h_s("removed") } else { entry.hash }));
+            p = p + 1;
+        }
+        h_out(h_s("instruction_delta_of_json"), sq_join(parts, h_s(",")));
+    } else {
+        h_out(h_s("instruction_delta_of_json"), h_s("none"));
+    };
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_s("s1"));
+    ids.push(h_s("s2"));
+    h_out(h_s("stats_scope"), sq_stats_scope(ids, 100, 200));
+    let number_row: SqRow = SqRow { fields: h_fields1(h_some("1.5")) };
+    let number_fields: Vec<Option<Str>> = Vec::new();
+    number_fields.push(h_some("1.5"));
+    number_fields.push(h_none());
+    h_out(h_s("stats_number"),
+        h_bits(sq_stats_number(SqRow { fields: number_fields }, 0)));
+    h_out(h_s("stats_number_none"), h_bits(sq_stats_number(number_row, 5)));
+    h_out(h_s("stats_number_bad"),
+        h_bits(sq_stats_number(SqRow { fields: h_fields1(h_some("x")) }, 0)));
+    h_drain(host);
+}
+
+fn h_lifecycle(host: &SqHost) {
+    h_section("lifecycle");
+    h_q_empty(host);
+    let store: SqStore = h_open_ok("open_memory",
+        sq_open_store(host, h_s("fake"), true, h_s(":memory:")));
+    h_drain(host);
+    let raw_lines: Vec<Str> = Vec::new();
+    raw_lines.push(h_s("raw line"));
+    raw_lines.push(h_s(""));
+    h_q_ok(host, raw_lines);
+    h_res_lines("exec_raw", sq_exec(host, &store, h_s("SELECT 1;")));
+    h_drain(host);
+    let rows: Vec<SqRow> = Vec::new();
+    let fields1: Vec<Option<Str>> = Vec::new();
+    fields1.push(h_some("a"));
+    fields1.push(h_none());
+    rows.push(SqRow { fields: fields1 });
+    let fields2: Vec<Option<Str>> = Vec::new();
+    fields2.push(h_some("b"));
+    fields2.push(h_some("2"));
+    rows.push(SqRow { fields: fields2 });
+    h_q_rows(host, rows);
+    h_res_rows("query_rows",
+        sq_query(host, &store, sq_columns2("id", "x"), h_s("FROM t WHERE y = 1")));
+    h_drain(host);
+    let filtered: Vec<Str> = Vec::new();
+    filtered.push(h_s("not encoded"));
+    filtered.push(h_enc_row(h_fields1(h_some("z"))));
+    filtered.push(h_s("Vzz"));
+    h_q_ok(host, filtered);
+    h_res_rows("query_filtered",
+        sq_query(host, &store, sq_columns1("id"), h_s("FROM t")));
+    h_drain(host);
+    h_q_rows(host, h_rows1(SqRow { fields: h_fields1(h_some("one")) }));
+    h_res_row_opt("query_one",
+        sq_query_one(host, &store, sq_columns1("id"), h_s("FROM t")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_row_opt("query_one_none",
+        sq_query_one(host, &store, sq_columns1("id"), h_s("FROM t")));
+    h_drain(host);
+    h_q_rows(host, h_rows1(SqRow { fields: h_fields1(h_some("1")) }));
+    h_res_bool("exists_true", sq_exists(host, &store, h_s("session_v2"), h_s("ses1")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_bool("exists_false", sq_exists(host, &store, h_s("session_v2"), h_s("ses2")));
+    h_drain(host);
+    h_q_err(host, h_two_strs("Error: near \"x\": syntax error", "second line"));
+    h_res_lines("exec_error", sq_exec(host, &store, h_s("BAD;")));
+    h_drain(host);
+    h_res_lines("exec_after_death_memory", sq_exec(host, &store, h_s("SELECT 1;")));
+    h_drain(host);
+    sq_close(host, &store);
+    h_out(h_s("close_dead"), h_s("done"));
+    h_drain(host);
+    let db_path: Str = h_s("/tmp/sq_oracle_root/nested/dir/app.db");
+    h_q_empty(host);
+    let fstore: SqStore = h_open_ok("open_file",
+        sq_open_store(host, h_s("fake"), false, db_path));
+    h_drain(host);
+    h_fs_state(host, "fs_db", db_path);
+    h_fs_state(host, "fs_dir", h_s("/tmp/sq_oracle_root/nested/dir"));
+    h_fs_state(host, "fs_wal", sq_cat(db_path, h_s("-wal")));
+    h_q_err(host, Vec::new());
+    h_res_lines("exec_error_empty_output", sq_exec(host, &fstore, h_s("BAD;")));
+    h_drain(host);
+    h_q_empty(host);
+    h_q_rows(host, h_rows1(SqRow { fields: h_fields1(h_some("1")) }));
+    h_res_bool("exists_after_respawn", sq_exists(host, &fstore, h_s("t"), h_s("id1")));
+    h_drain(host);
+    sq_close(host, &fstore);
+    h_out(h_s("close_file"), h_s("done"));
+    h_drain(host);
+    h_q_empty(host);
+    let fstore2: SqStore = h_open_ok("open_file_schema",
+        sq_open_store(host, h_s("fake"), true, db_path));
+    h_drain(host);
+    sq_close(host, &fstore2);
+    h_drain(host);
+    host.exe_missing = true;
+    let bad_result: SqStoreRes = sq_open_store(host, h_s("/nonexistent/sqlite3-xyz"),
+        true, h_s(":memory:"));
+    match bad_result {
+        SqStoreRes::SqOkStore(_) => {
+            h_out(h_s("open_bad_exe"), h_s("ok"));
+            h_out_bool(h_s("open_bad_exe_none"), false);
+        },
+        SqStoreRes::SqErrStore(error) => {
+            h_out(h_s("open_bad_exe"), sq_cat(h_s("err:"), h_err_text(error)));
+            h_out_bool(h_s("open_bad_exe_none"), true);
+        }
+    };
+    host.exe_missing = false;
+    h_drain(host);
+    host.global_db = h_s("/tmp/sq_oracle_root/default.db");
+    h_q_empty(host);
+    let dstore: SqStore = h_open_ok("open_default",
+        sq_open_default(host, h_s("fake")));
+    h_drain(host);
+    h_fs_state(host, "fs_default", h_s("/tmp/sq_oracle_root/default.db"));
+    sq_close(host, &dstore);
+    h_drain(host);
+    let loose: Str = h_s("/tmp/sq_oracle_root/loose.db");
+    h_seed_file(host, loose, h_s("data"), 420);
+    h_seed_file(host, sq_cat(loose, h_s("-wal")), h_s("wal"), 420);
+    sq_restrict_to_owner(host, loose);
+    h_fs_state(host, "fs_loose", loose);
+    h_fs_state(host, "fs_loose_wal", sq_cat(loose, h_s("-wal")));
+    h_fs_state(host, "fs_loose_shm", sq_cat(loose, h_s("-shm")));
+    sq_restrict_to_owner(host, h_s(":memory:"));
+    h_out(h_s("restrict_memory"), h_s("done"));
+    sq_mkdir_p(host, h_s("/tmp/sq_oracle_root/a/b/c"));
+    sq_mkdir_p(host, h_s(""));
+    sq_mkdir_p(host, h_s("."));
+    h_fs_state(host, "fs_mkdir", h_s("/tmp/sq_oracle_root/a/b/c"));
+    h_drain(host);
+}
+
+
+// --- shared builders / printers for the remaining sections ---
+
+fn h_f2(a: Option<Str>, b: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a); fields.push(b);
+    return fields;
+}
+
+fn h_f3(a: Option<Str>, b: Option<Str>, c: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a); fields.push(b); fields.push(c);
+    return fields;
+}
+
+fn h_f4(a: Option<Str>, b: Option<Str>, c: Option<Str>, d: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a); fields.push(b); fields.push(c); fields.push(d);
+    return fields;
+}
+
+fn h_f5(a: Option<Str>, b: Option<Str>, c: Option<Str>, d: Option<Str>, e: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a); fields.push(b); fields.push(c); fields.push(d); fields.push(e);
+    return fields;
+}
+
+fn h_f6(a: Option<Str>, b: Option<Str>, c: Option<Str>, d: Option<Str>, e: Option<Str>, f: Option<Str>) -> Vec<Option<Str>> {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(a); fields.push(b); fields.push(c);
+    fields.push(d); fields.push(e); fields.push(f);
+    return fields;
+}
+
+fn h_rows2(a: SqRow, b: SqRow) -> Vec<SqRow> {
+    let rows: Vec<SqRow> = Vec::new();
+    rows.push(a); rows.push(b);
+    return rows;
+}
+
+fn h_rows3(a: SqRow, b: SqRow, c: SqRow) -> Vec<SqRow> {
+    let rows: Vec<SqRow> = Vec::new();
+    rows.push(a); rows.push(b); rows.push(c);
+    return rows;
+}
+
+fn h_q1(host: &SqHost, row: SqRow) { h_q_rows(host, h_rows1(row)); }
+
+fn h_msg_row(id: string, session_id: string, type_name: string, seq: string, data: string) -> SqRow {
+    return SqRow { fields: h_f5(h_some(id), h_some(session_id),
+        h_some(type_name), h_some(seq), h_some(data)) };
+}
+
+fn h_set_asc(host: &SqHost, values: Vec<Str>) {
+    host.asc_script = values;
+    host.asc_pos = 0;
+}
+
+fn h_set_desc(host: &SqHost, values: Vec<Str>) {
+    host.desc_script = values;
+    host.desc_pos = 0;
+}
+
+fn h_draft(slot: string, position: i64, source: string) -> SqDraft {
+    return SqDraft {
+        slot: h_s(slot),
+        position: position,
+        source: h_s(source),
+        type_name: h_s("file"),
+        mime: h_s("image/png"),
+        name: None,
+        call_id: None,
+        hash: None,
+        bytes: None,
+        candidates: None,
+        text: None,
+    };
+}
+
+fn h_set_drafts(host: &SqHost, lists: Vec<SqDraftList>) {
+    host.draft_script = lists;
+    host.draft_pos = 0;
+}
+
+fn h_set_drafts1(host: &SqHost, drafts: Vec<SqDraft>) {
+    let lists: Vec<SqDraftList> = Vec::new();
+    lists.push(SqDraftList { drafts: drafts });
+    h_set_drafts(host, lists);
+}
+
+fn h_set_drafts2(host: &SqHost, a: Vec<SqDraft>, b: Vec<SqDraft>) {
+    let lists: Vec<SqDraftList> = Vec::new();
+    lists.push(SqDraftList { drafts: a });
+    lists.push(SqDraftList { drafts: b });
+    h_set_drafts(host, lists);
+}
+
+fn h_no_drafts() -> Vec<SqDraft> { return Vec::new(); }
+
+fn h_set_ext_ok(host: &SqHost, refs: Vec<SqRef>, blobs: Vec<SqBlob>) {
+    let script: Vec<SqExtScript> = Vec::new();
+    script.push(SqExtScript {
+        kind: 0, refs: refs, blobs: blobs, error: h_s(""),
+    });
+    host.ext_script = script;
+    host.ext_pos = 0;
+}
+
+fn h_set_ext_err(host: &SqHost, message: string) {
+    let script: Vec<SqExtScript> = Vec::new();
+    script.push(SqExtScript {
+        kind: 1, refs: Vec::new(), blobs: Vec::new(), error: h_s(message),
+    });
+    host.ext_script = script;
+    host.ext_pos = 0;
+}
+
+fn h_check(kind: i64, path: string, size: i64, delay_ms: i64) -> SqCheck {
+    return SqCheck {
+        kind: kind, path: h_s(path), size: size, delay_ms: delay_ms,
+    };
+}
+
+fn h_set_checks(host: &SqHost, checks: Vec<SqCheck>) {
+    host.check_script = checks;
+    host.check_pos = 0;
+}
+
+fn h_flush_repl(host: &SqHost) {
+    let i: i64 = 0;
+    while i < len(host.repl_log) {
+        h_out(h_s("repl_release"), host.repl_log[i]);
+        i = i + 1;
+    }
+    host.repl_log = Vec::new();
+}
+
+fn h_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: h_s(key), value: value };
+}
+
+fn h_jobj1(key: string, value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_jfield(key, value));
+    return JsonT::JObject(fields);
+}
+
+fn h_jnum(text: string) -> JsonT { return JsonT::JNumber(h_s(text)); }
+
+fn h_out_opt_int(name: string, value: Option<i64>) {
+    let name_str: Str = h_s(name);
+    match value {
+        Some(v) => { h_out(name_str, sq_i64_str(v)); },
+        None => { h_out(name_str, h_s("none")); }
+    };
+}
+
+fn h_res_sessions_len(name: string, result: SqSessionListRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqSessionListRes::SqOkSessions(sessions) => {
+            h_out_int(name_str, len(sessions));
+        },
+        SqSessionListRes::SqErrSessions(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_messages_len(name: string, result: SqMessageListRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqMessageListRes::SqOkMessages(messages) => {
+            h_out_int(name_str, len(messages));
+        },
+        SqMessageListRes::SqErrMessages(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_messages_ok(name: string, result: SqMessageListRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqMessageListRes::SqOkMessages(_) => { h_out(name_str, h_s("ok")); },
+        SqMessageListRes::SqErrMessages(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_cred(name: string, result: SqCredRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqCredRes::SqOkCred(entry) => {
+            h_out(name_str, h_credential_text(entry));
+        },
+        SqCredRes::SqErrCred(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_cred_opt(name: string, result: SqCredOptRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqCredOptRes::SqOkCredOpt(entry) => {
+            match entry {
+                Some(entry) => { h_out(name_str, h_credential_text(entry)); },
+                None => { h_out(name_str, h_s("none")); }
+            };
+        },
+        SqCredOptRes::SqErrCredOpt(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_res_cred_opt_ok(name: string, result: SqCredOptRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqCredOptRes::SqOkCredOpt(_) => { h_out(name_str, h_s("ok")); },
+        SqCredOptRes::SqErrCredOpt(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_cred_row(id: Option<Str>, integration_id: Option<Str>, label: string, value: string, active: Option<Str>, created: string) -> SqRow {
+    return SqRow { fields: h_f6(id, integration_id, h_some(label),
+        h_some(value), active, h_some(created)) };
+}
+
+fn h_key_value() -> SqCredValue {
+    let value: SqCredValue = sq_empty_cred_value();
+    value.kind = 0;
+    value.key = h_s("sk-1");
+    return value;
+}
+
+fn h_oauth_value() -> SqCredValue {
+    let value: SqCredValue = sq_empty_cred_value();
+    value.kind = 1;
+    value.method_id = h_s("m");
+    value.refresh = h_s("r");
+    value.access = h_s("a");
+    value.expires = 123;
+    let metadata: Vec<JsonTField> = Vec::new();
+    metadata.push(h_jfield("x", h_jnum("1")));
+    value.metadata = Some(metadata);
+    return value;
+}
+
+fn h_mk_session() -> SqSession {
+    let metadata: Vec<JsonTField> = Vec::new();
+    metadata.push(h_jfield("k", h_jnum("1")));
+    let perm_fields: Vec<JsonTField> = Vec::new();
+    perm_fields.push(h_jfield("permission", JsonT::JString(h_s("edit"))));
+    let permissions: Vec<JsonT> = Vec::new();
+    permissions.push(JsonT::JObject(perm_fields));
+    let revert_file_fields: Vec<JsonTField> = Vec::new();
+    revert_file_fields.push(h_jfield("file", JsonT::JString(h_s("f.txt"))));
+    let revert_files: Vec<JsonT> = Vec::new();
+    revert_files.push(JsonT::JObject(revert_file_fields));
+    return SqSession {
+        id: h_s("ses1"),
+        parent_id: Some(h_s("parent1")),
+        fork: Some(SqFork {
+            session_id: h_s("fork1"),
+            boundary_type: h_s("through"),
+            boundary_message_id: h_s("msg9"),
+        }),
+        project_id: h_s("proj1"),
+        agent: Some(h_s("build")),
+        model: Some(SqModelRef {
+            id: h_s("m1"), provider_id: h_s("prov"),
+            variant: Some(h_s("high")),
+        }),
+        cost_bits: 4609434218613702656,
+        tokens: SqTokens {
+            input: 10, output: 20, reasoning: 30,
+            cache_read: 40, cache_write: 50,
+        },
+        outcome: Some(h_s("done")),
+        title: Some(h_s("Title")),
+        location: SqLocation {
+            directory: h_s("/work"), workspace_id: Some(h_s("ws1")),
+        },
+        subpath: Some(h_s("sub")),
+        metadata: Some(metadata),
+        permissions: Some(JsonT::JArray(permissions)),
+        revert: Some(SqRevert {
+            message_id: h_s("msg8"),
+            part_id: Some(h_s("p1")),
+            snapshot: Some(h_s("snap")),
+            files: Some(revert_files),
+        }),
+        time_created: 1000,
+        time_updated: 2000,
+        time_busy: Some(2100),
+        time_idle: None,
+        time_viewed: Some(2200),
+        time_archived: Some(2300),
+        messages_rev: Vec::new(),
+    };
+}
+
+fn h_session_row_variant(index: i64, value: Option<Str>) -> SqRow {
+    let row: SqRow = h_session_row("ses1");
+    row.fields[index] = value;
+    return row;
+}
+
+fn h_minimal_row() -> SqRow {
+    let row: SqRow = h_session_row("ses1");
+    let i: i64 = 0;
+    while i < len(row.fields) {
+        row.fields[i] = h_none();
+        i = i + 1;
+    }
+    row.fields[0] = h_some("sesMin");
+    row.fields[1] = h_some("global");
+    row.fields[7] = h_some("/cwd");
+    row.fields[27] = h_some("100");
+    row.fields[28] = h_some("200");
+    return row;
+}
+
+fn h_instruction_project(host: &SqHost, store: &SqStore) {
+    h_section("instruction_project");
+    let rows: Vec<SqRow> = Vec::new();
+    rows.push(SqRow { fields: h_f3(h_some("core"), h_some("{\"a\":1}"), h_some("0")) });
+    rows.push(SqRow { fields: h_f3(h_some("gone"), h_some("{\"b\":2}"), h_some("1")) });
+    rows.push(SqRow { fields: h_f3(h_some("empty"), h_some(""), h_some("0")) });
+    rows.push(SqRow { fields: h_f3(h_some("bad"), h_some("{oops"), h_some("0")) });
+    rows.push(SqRow { fields: h_f3(h_none(), h_some("{}"), h_some("0")) });
+    rows.push(SqRow { fields: h_f3(h_some("arr"), h_some("[1,2]"), h_some("0")) });
+    h_q_rows(host, rows);
+    match sq_instruction_entries(host, store, h_s("ses1")) {
+        SqJsonPairListRes::SqOkJsonPairs(entries) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries) {
+                parts.push(sq_cat3(entries[i].key, h_s("="),
+                    sq_json_to_string(entries[i].value)));
+                i = i + 1;
+            }
+            h_out(h_s("instruction_entries"), sq_join(parts, h_s(",")));
+        },
+        SqJsonPairListRes::SqErrJsonPairs(error) => {
+            h_out(h_s("instruction_entries"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    h_res_unit("instruction_entry_put_some",
+        sq_instruction_entry_put(host, store, h_s("ses1"), h_s("core"),
+            Some(h_jobj1("a", h_jnum("1")))));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_unit("instruction_entry_put_none",
+        sq_instruction_entry_put(host, store, h_s("ses1"), h_s("core"), None));
+    h_drain(host);
+    h_q_err(host, h_one_str("db locked"));
+    h_res_unit("instruction_entry_put_err",
+        sq_instruction_entry_put(host, store, h_s("ses1"), h_s("k"), None));
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_unit("upsert_project",
+        sq_upsert_project(host, store, h_s("proj1"), h_s("/work"),
+            Some(h_s("git")), Some(h_s("Proj"))));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_unit("upsert_project_min",
+        sq_upsert_project(host, store, h_s("proj2"), h_s("/w2"), None, None));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("proj1"), h_some("/work"),
+        h_some("git"), h_none()) });
+    match sq_get_project(host, store, h_s("proj1")) {
+        SqProjectOptRes::SqOkProjectOpt(project) => {
+            match project {
+                Some(p) => {
+                    h_out(h_s("get_project"), sq_cat3(p.project_id, h_s("|"),
+                        sq_cat3(p.worktree, h_s("|"),
+                            sq_cat3(h_opt_text(p.vcs), h_s("|"),
+                                h_opt_text(p.name)))));
+                },
+                None => { h_out(h_s("get_project"), h_s("none")); }
+            };
+        },
+        SqProjectOptRes::SqErrProjectOpt(error) => {
+            h_out(h_s("get_project"), sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    match sq_get_project(host, store, h_s("nope")) {
+        SqProjectOptRes::SqOkProjectOpt(project) => {
+            match project {
+                Some(_) => { h_out(h_s("get_project_none"), h_s("some")); },
+                None => { h_out(h_s("get_project_none"), h_s("none")); }
+            };
+        },
+        SqProjectOptRes::SqErrProjectOpt(error) => {
+            h_out(h_s("get_project_none"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("proj1"), h_none(),
+        h_none(), h_none()) });
+    match sq_get_project(host, store, h_s("proj1")) {
+        SqProjectOptRes::SqOkProjectOpt(_) => {
+            h_out(h_s("get_project_bad"), h_s("ok"));
+        },
+        SqProjectOptRes::SqErrProjectOpt(error) => {
+            h_out(h_s("get_project_bad"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+}
+
+fn h_session_crud(host: &SqHost, store: &SqStore) {
+    h_section("session_crud");
+    let session: SqSession = h_mk_session();
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_session("put_session_insert",
+        sq_put_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("put_session_update_loc",
+        sq_put_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("put_session_update",
+        sq_put_session(host, store, None, session));
+    h_drain(host);
+    let global_session: SqSession = sq_session_create(host, h_s("sesG"));
+    global_session.title = Some(h_s("G"));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("put_session_global",
+        sq_put_session(host, store, None, global_session));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_session("put_session_no_location",
+        sq_put_session(host, store, None,
+            sq_session_create(host, h_s("sesNew"))));
+    h_drain(host);
+    h_q1(host, h_session_row("ses1"));
+    h_res_session_opt("get_session_metadata",
+        sq_get_session_metadata(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_session_opt("get_session_metadata_none",
+        sq_get_session_metadata(host, store, h_s("nope")));
+    h_drain(host);
+    h_q1(host, h_session_row_variant(26, h_some("{bad")));
+    h_res_session_opt("get_session_bad_model",
+        sq_get_session_metadata(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, h_session_row_variant(16, h_some("{bad")));
+    h_res_session_opt("get_session_bad_metadata",
+        sq_get_session_metadata(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, h_session_row_variant(27, h_some("soon")));
+    h_res_session_opt("get_session_bad_time",
+        sq_get_session_metadata(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("only")) });
+    h_res_session_opt("get_session_bad_shape",
+        sq_get_session_metadata(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, h_minimal_row());
+    h_res_session_opt("get_session_minimal",
+        sq_get_session_metadata(host, store, h_s("sesMin")));
+    h_drain(host);
+    h_q_rows(host, h_rows2(h_session_row("ses1"), h_minimal_row()));
+    match sq_list_sessions(host, store, 1, 0, h_s(""), None, None, None,
+        None, 50) {
+        SqSessionListRes::SqOkSessions(sessions) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(sessions) {
+                parts.push(h_session_text(sessions[i]));
+                i = i + 1;
+            }
+            h_out(h_s("list_sessions"), sq_join(parts, h_s(";")));
+        },
+        SqSessionListRes::SqErrSessions(error) => {
+            h_out(h_s("list_sessions"), sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, h_session_row("ses1"));
+    h_res_sessions_len("list_sessions_filtered",
+        sq_list_sessions(host, store, 0, 1, h_s(""), Some(h_s("Ti%tle_")),
+            Some(h_s("/work")), Some(h_s("proj1")), Some(true), 5));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_sessions_len("list_sessions_parent",
+        sq_list_sessions(host, store, 1, 2, h_s("parent1"), Some(h_s("")),
+            None, None, Some(false), 50));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_sessions_len("children",
+        sq_children(host, store, h_s("parent1")));
+    h_drain(host);
+    h_q1(host, h_session_row("ses1"));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("create_session_existing",
+        sq_create_session(host, store, Some(h_s("ses1")), None, None, None,
+            None, h_location()));
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_session("create_session_parent_missing",
+        sq_create_session(host, store, Some(h_s("ses2")),
+            Some(h_s("ghost")), None, None, None, h_location()));
+    h_drain(host);
+    h_set_desc(host, h_one_str("gen1"));
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_session("create_session_new",
+        sq_create_session(host, store, None, Some(h_s("parent1")),
+            Some(h_s("build")), None, Some(h_s("New")), h_location()));
+    h_drain(host);
+}
+
+fn h_message_crud_append(host: &SqHost, store: &SqStore, user: SqMessage, assistant: SqMessage) {
+    h_q_empty(host);
+    h_res_int("append_missing",
+        sq_append_message(host, store, h_s("ghost"), user));
+    h_drain(host);
+    h_set_drafts1(host, h_no_drafts());
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("0")) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_res_int("append_user",
+        sq_append_message(host, store, h_s("ses1"), user));
+    h_drain(host);
+    let asset_file: Str = h_s("/tmp/sq_oracle_root/pic.png");
+    h_seed_file(host, asset_file, h_s("PNGDATA"), 432);
+    let draft1: SqDraft = h_draft("slot1", 1, "tool");
+    draft1.name = Some(h_s("/x/y/pic.png"));
+    draft1.call_id = Some(h_s("call1"));
+    draft1.hash = Some(h_hash("a"));
+    draft1.bytes = Some(7);
+    draft1.text = Some(h_s("cap"));
+    let draft2: SqDraft = h_draft("slot2", 2, "user");
+    draft2.candidates = Some(h_two_strs("/tmp/sq_oracle_root/missing.png",
+        "/tmp/sq_oracle_root/pic.png"));
+    let draft3: SqDraft = h_draft("slot3", 3, "user");
+    draft3.hash = Some(h_hash("a"));
+    let drafts: Vec<SqDraft> = Vec::new();
+    drafts.push(draft1); drafts.push(draft2); drafts.push(draft3);
+    h_set_drafts1(host, drafts);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_res_int("append_assistant",
+        sq_append_message(host, store, h_s("ses1"), assistant));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_int("append_bad_seq",
+        sq_append_message(host, store, h_s("ses1"), user));
+    h_drain(host);
+}
+
+fn h_message_crud_read(host: &SqHost, store: &SqStore) {
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_rows(host, h_rows2(
+        h_msg_row("msg2", "ses1", "assistant", "1",
+            "{\"time\":{\"created\":2000},\"agent\":\"build\",\"model\":{\"id\":\"m1\",\"providerID\":\"prov\"},\"content\":[{\"type\":\"text\",\"text\":\"inline\"}]}"),
+        h_msg_row("msg1", "ses1", "user", "0",
+            "{\"time\":{\"created\":1000},\"text\":\"hello\"}")));
+    h_q_rows(host, h_rows2(
+        SqRow { fields: h_fields1(h_some("{\"type\":\"text\",\"text\":\"hi\"}")) },
+        SqRow { fields: h_fields1(h_some("{\"type\":\"tool\",\"id\":\"call1\",\"name\":\"bash\"}")) }));
+    h_q_empty(host);
+    match sq_messages(host, store, h_s("ses1"), 1, None, None) {
+        SqMessageListRes::SqOkMessages(messages) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(messages) {
+                parts.push(h_message_text(messages[i]));
+                i = i + 1;
+            }
+            h_out(h_s("messages"), sq_join(parts, h_s(";")));
+        },
+        SqMessageListRes::SqErrMessages(error) => {
+            h_out(h_s("messages"), sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_messages_len("messages_filtered",
+        sq_messages(host, store, h_s("ses1"), 0, Some(5), Some(h_s("user"))));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_messages_ok("messages_missing",
+        sq_messages(host, store, h_s("ghost"), 1, None, None));
+    h_drain(host);
+    h_q1(host, h_msg_row("msg1", "ses1", "user", "0",
+        "{\"time\":{\"created\":1000},\"text\":\"hello\"}"));
+    h_q_empty(host);
+    match sq_get_message(host, store, h_s("msg1")) {
+        SqGetMessageRes::SqOkGetMessage(found) => {
+            match found {
+                Some(found) => {
+                    h_out(h_s("get_message"), sq_cat3(found.session_id,
+                        h_s("|"), h_message_text(found.message)));
+                },
+                None => { h_out(h_s("get_message"), h_s("none")); }
+            };
+        },
+        SqGetMessageRes::SqErrGetMessage(error) => {
+            h_out(h_s("get_message"), sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    match sq_get_message(host, store, h_s("nope")) {
+        SqGetMessageRes::SqOkGetMessage(found) => {
+            match found {
+                Some(_) => { h_out(h_s("get_message_none"), h_s("some")); },
+                None => { h_out(h_s("get_message_none"), h_s("none")); }
+            };
+        },
+        SqGetMessageRes::SqErrGetMessage(error) => {
+            h_out(h_s("get_message_none"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f5(h_some("msg1"), h_none(),
+        h_some("user"), h_some("0"), h_some("{}")) });
+    match sq_get_message(host, store, h_s("msg1")) {
+        SqGetMessageRes::SqOkGetMessage(_) => {
+            h_out(h_s("get_message_bad"), h_s("ok"));
+        },
+        SqGetMessageRes::SqErrGetMessage(error) => {
+            h_out(h_s("get_message_bad"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, h_msg_row("msgX", "ses1", "user", "0", "{bad"));
+    h_q_empty(host);
+    h_res_messages_ok("messages_bad_data",
+        sq_messages(host, store, h_s("ses1"), 1, None, None));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, h_msg_row("msgX", "ses1", "user", "0", "[1]"));
+    h_q_empty(host);
+    h_res_messages_ok("messages_non_object",
+        sq_messages(host, store, h_s("ses1"), 1, None, None));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, h_msg_row("msgX", "ses1", "assistant", "0",
+        "{\"time\":{\"created\":5},\"agent\":\"b\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_q1(host, SqRow { fields: h_fields1(h_none()) });
+    h_res_messages_ok("messages_bad_part",
+        sq_messages(host, store, h_s("ses1"), 1, None, None));
+    h_drain(host);
+}
+
+fn h_message_crud_update(host: &SqHost, store: &SqStore, user: SqMessage, assistant: SqMessage) {
+    h_q_empty(host);
+    h_res_bool("update_message_absent",
+        sq_update_message(host, store, h_s("ses1"), user));
+    h_drain(host);
+    h_set_drafts1(host, h_no_drafts());
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("3")) });
+    h_q1(host, SqRow { fields: h_fields1(Some(h_hash("b"))) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_bool("update_message",
+        sq_update_message(host, store, h_s("ses1"), assistant));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_bool("delete_message_absent",
+        sq_delete_message(host, store, h_s("nope")));
+    h_drain(host);
+    let blob_file: Str = sq_cat(h_s("/tmp/sq_oracle_root/blobs/"), h_hash("b"));
+    sq_mkdir_p(host, h_s("/tmp/sq_oracle_root/blobs"));
+    h_seed_file(host, blob_file, h_s("blobbytes"), 432);
+    sq_set_media_blob(store, false, Some(h_s("/tmp/sq_oracle_root/blobs")));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(Some(h_hash("b"))) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_bool("delete_message",
+        sq_delete_message(host, store, h_s("msg2")));
+    h_drain(host);
+    h_fs_state(host, "fs_blob_released", blob_file);
+    h_out(h_s("blob_dir_of_custom"), sq_blob_dir_of(host, store));
+    sq_set_media_blob(store, false, None);
+    h_out(h_s("blob_dir_of_default"), sq_blob_dir_of(host, store));
+    h_drain(host);
+}
+
+fn h_message_crud(host: &SqHost, store: &SqStore) {
+    h_section("message_crud");
+    let user: SqMessage = h_user_msg(1, "msg1", 1000, "hello");
+    let content: Vec<SqPart> = Vec::new();
+    content.push(h_text_part("hi"));
+    content.push(h_tool_part("call1", "bash"));
+    content.push(h_reasoning_part("think"));
+    let assistant: SqMessage = h_assistant_msg(2, "msg2", 2000, content);
+    h_message_crud_append(host, store, user, assistant);
+    h_message_crud_read(host, store);
+    h_message_crud_update(host, store, user, assistant);
+}
+
+fn h_media_blob(host: &SqHost, store: &SqStore) {
+    h_section("media_blob");
+    sq_set_media_blob(store, true, Some(h_s("/tmp/sq_oracle_root/blobs")));
+    let user: SqMessage = h_user_msg(3, "msgM", 3000, "with media");
+    let file_fields: Vec<SqMsgField> = Vec::new();
+    file_fields.push(SqMsgField {
+        key: h_s("uri"),
+        value: SqMsgJson::SqJString(sq_cat(h_s("media:"), h_hash("a"))),
+    });
+    let files: Vec<SqMsgJson> = Vec::new();
+    files.push(SqMsgJson::SqJObject(file_fields));
+    user.files = Some(files);
+    let refs: Vec<SqRef> = Vec::new();
+    refs.push(SqRef {
+        hash: h_hash("a"), mime: h_s("image/png"),
+        name: Some(h_s("pic.png")),
+    });
+    refs.push(SqRef {
+        hash: h_hash("c"), mime: h_s("image/jpeg"), name: None,
+    });
+    let blobs: Vec<SqBlob> = Vec::new();
+    blobs.push(SqBlob {
+        hash: h_hash("a"), bytes: h_s("PNGDATA"),
+        mime: h_s("image/png"), name: Some(h_s("pic.png")),
+    });
+    h_set_ext_ok(host, refs, blobs);
+    h_set_desc(host, h_two_strs("blobid1", "blobid2"));
+    h_set_drafts1(host, h_no_drafts());
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("5")) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_res_int("append_media",
+        sq_append_message(host, store, h_s("ses1"), user));
+    h_drain(host);
+    h_set_ext_err(host, "stage failed");
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("6")) });
+    h_res_int("append_media_error",
+        sq_append_message(host, store, h_s("ses1"), user));
+    h_drain(host);
+    sq_set_media_blob(store, false, None);
+    let keep_file: Str = sq_cat(h_s("/tmp/sq_oracle_root/blobs/"), h_hash("a"));
+    h_seed_file(host, keep_file, h_s("keep"), 432);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    let release1: Vec<Str> = Vec::new();
+    release1.push(h_s("not-a-hash"));
+    release1.push(h_hash("a"));
+    sq_release_blob_files(host, store, release1);
+    h_out(h_s("release_kept"), h_s("done"));
+    h_drain(host);
+    h_fs_state(host, "fs_blob_kept", keep_file);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    let release2: Vec<Str> = Vec::new();
+    release2.push(h_hash("a"));
+    sq_release_blob_files(host, store, release2);
+    h_out(h_s("release_removed"), h_s("done"));
+    h_drain(host);
+    h_fs_state(host, "fs_blob_removed", keep_file);
+    h_q_err(host, h_one_str("boom"));
+    h_out(h_s("referenced_hashes_err"),
+        sq_join(sq_referenced_hashes(host, store, h_s("r.session_id = X")),
+            h_s(",")));
+    h_drain(host);
+}
+
+fn h_asset_row(id: string, seq: i64, position: i64) -> SqRow {
+    let fields: Vec<Option<Str>> = Vec::new();
+    fields.push(h_some(id));
+    fields.push(h_some("ses1"));
+    fields.push(h_some("msg2"));
+    fields.push(Some(sq_i64_str(seq)));
+    fields.push(Some(sq_i64_str(position)));
+    fields.push(h_some("call1"));
+    fields.push(h_some("tool"));
+    fields.push(h_some("file"));
+    fields.push(h_some("image/png"));
+    fields.push(h_some("pic.png"));
+    fields.push(Some(sq_cat(h_s("sha256:"), h_hash("a"))));
+    fields.push(h_some("blob1"));
+    fields.push(h_none());
+    fields.push(h_none());
+    fields.push(h_some("7"));
+    fields.push(h_some("10"));
+    fields.push(h_some("20"));
+    fields.push(h_none());
+    fields.push(h_some("cap"));
+    fields.push(h_some("2000"));
+    fields.push(h_some("2000"));
+    return SqRow { fields: fields };
+}
+
+fn h_asset_text(r: SqAssetRow) -> Str {
+    let out: Str = r.asset_id;
+    out = sq_cat3(out, h_s("|"), r.asset_session_id);
+    out = sq_cat3(out, h_s("|"), r.asset_message_id);
+    out = sq_cat3(out, h_s("|seq="), sq_i64_str(r.asset_seq));
+    out = sq_cat3(out, h_s("|pos="), sq_i64_str(r.asset_position));
+    out = sq_cat3(out, h_s("|call="), h_opt_text(r.asset_call_id));
+    out = sq_cat3(out, h_s("|"), r.asset_source);
+    out = sq_cat3(out, h_s("|"), r.asset_type);
+    out = sq_cat3(out, h_s("|"), r.asset_mime);
+    out = sq_cat3(out, h_s("|name="), h_opt_text(r.asset_name));
+    out = sq_cat3(out, h_s("|key="), r.asset_key);
+    out = sq_cat3(out, h_s("|blob="), h_opt_text(r.asset_blob_id));
+    out = sq_cat3(out, h_s("|path="), h_opt_text(r.asset_path));
+    out = sq_cat3(out, h_s("|env="), h_opt_text(r.asset_environment_id));
+    out = sq_cat3(out, h_s("|bytes="), h_opt_i64_text(r.asset_bytes));
+    out = sq_cat3(out, h_s("|w="), h_opt_i64_text(r.asset_width));
+    out = sq_cat3(out, h_s("|h="), h_opt_i64_text(r.asset_height));
+    out = sq_cat3(out, h_s("|dur="), h_opt_i64_text(r.asset_duration_ms));
+    out = sq_cat3(out, h_s("|text="), h_opt_text(r.asset_text));
+    out = sq_cat3(out, h_s("|"), sq_i64_str(r.asset_time_created));
+    out = sq_cat3(out, h_s("|"), sq_i64_str(r.asset_time_updated));
+    return out;
+}
+
+fn h_asset_ids(rows: Vec<SqAssetRow>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        parts.push(rows[i].asset_id);
+        i = i + 1;
+    }
+    return sq_join(parts, h_s(","));
+}
+
+fn h_res_diff_counts(name: string, result: SqAssetDiffRes) {
+    let name_str: Str = h_s(name);
+    match result {
+        SqAssetDiffRes::SqOkAssetDiff(diff) => {
+            h_out(name_str, sq_cat3(h_s("added="),
+                sq_i64_str(len(diff.added)),
+                sq_cat3(h_s(" updated="), sq_i64_str(len(diff.updated)),
+                    sq_cat3(h_s(" removed="),
+                        sq_i64_str(len(diff.removed)), h_s("")))));
+        },
+        SqAssetDiffRes::SqErrAssetDiff(error) => {
+            h_out(name_str, sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+}
+
+fn h_assets_list(host: &SqHost, store: &SqStore) {
+    h_q_empty(host);
+    h_q_rows(host, h_rows3(
+        h_asset_row("msg2:slot1", 1, 1),
+        SqRow { fields: h_fields1(h_some("bad")) },
+        h_asset_row("msg2:slot2", 1, 2)));
+    match sq_list_session_assets(host, store, h_s("ses1")) {
+        SqAssetListRes::SqOkAssetList(rows) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                parts.push(h_asset_text(rows[i]));
+                i = i + 1;
+            }
+            h_out(h_s("list_session_assets"), sq_join(parts, h_s(";")));
+        },
+        SqAssetListRes::SqErrAssetList(error) => {
+            h_out(h_s("list_session_assets"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    let row_a: Option<SqAssetRow> =
+        sq_asset_row_of_columns(h_asset_row("a", 1, 1));
+    let row_b: Option<SqAssetRow> =
+        sq_asset_row_of_columns(h_asset_row("a", 1, 1));
+    let equal: bool = match row_a {
+        Some(a) => {
+            match row_b {
+                Some(b) => { sq_asset_row_equal(a, b) },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+    h_out_bool(h_s("asset_row_equal"), equal);
+    h_q1(host, SqRow { fields: h_fields1(h_none()) });
+    h_out_bool(h_s("env_ready_local"),
+        sq_session_environment_ready(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("ws1")) });
+    h_out_bool(h_s("env_ready_workspace"),
+        sq_session_environment_ready(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q_empty(host);
+    h_out_bool(h_s("env_ready_missing"),
+        sq_session_environment_ready(host, store, h_s("x")));
+    h_drain(host);
+}
+
+fn h_assets_catch_up(host: &SqHost, store: &SqStore) {
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("0")) });
+    h_q1(host, SqRow { fields: h_fields1(h_none()) });
+    h_q1(host, SqRow { fields: h_fields1(h_none()) });
+    h_q_empty(host);
+    h_res_diff_counts("catch_up_empty",
+        sq_catch_up_session_assets(host, store, h_s("ses1")));
+    h_drain(host);
+    let draft: SqDraft = h_draft("slot1", 1, "tool");
+    draft.hash = Some(h_hash("a"));
+    draft.bytes = Some(7);
+    let drafts: Vec<SqDraft> = Vec::new();
+    drafts.push(draft);
+    h_set_drafts1(host, drafts);
+    h_q1(host, h_asset_row("old:slot", 0, 1));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("0")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, h_msg_row("msg2", "ses1", "assistant", "1",
+        "{\"time\":{\"created\":2000},\"agent\":\"build\",\"model\":{\"id\":\"m1\",\"providerID\":\"prov\"},\"content\":[]}"));
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_q1(host, h_asset_row("msg2:slot1", 1, 1));
+    match sq_catch_up_session_assets(host, store, h_s("ses1")) {
+        SqAssetDiffRes::SqOkAssetDiff(diff) => {
+            h_out(h_s("catch_up_full"), sq_cat3(h_s("added=["),
+                h_asset_ids(diff.added),
+                sq_cat3(h_s("] updated=["), h_asset_ids(diff.updated),
+                    sq_cat3(h_s("] removed=["), h_asset_ids(diff.removed),
+                        h_s("]")))));
+        },
+        SqAssetDiffRes::SqErrAssetDiff(error) => {
+            h_out(h_s("catch_up_full"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, h_asset_row("msg2:slot1", 1, 1));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_res_diff_counts("catch_up_follow_idle",
+        sq_catch_up_session_assets(host, store, h_s("ses1")));
+    h_drain(host);
+    let draft_w: SqDraft = h_draft("slotW", 0, "tool");
+    draft_w.candidates = Some(h_one_str("/nope.png"));
+    let drafts_w: Vec<SqDraft> = Vec::new();
+    drafts_w.push(draft_w);
+    h_set_drafts2(host, drafts_w, h_no_drafts());
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_some("ws1")) });
+    h_q_rows(host, h_rows2(
+        h_msg_row("msgW", "ses1", "user", "0",
+            "{\"time\":{\"created\":1000},\"text\":\"hi\"}"),
+        h_msg_row("msgBad", "ses1", "user", "1", "{bad")));
+    h_q_empty(host);
+    h_q_empty(host);
+    h_out(h_s("unchecked_ids"),
+        sq_join(sq_session_unchecked_message_ids(host, store, h_s("ses1")),
+            h_s(",")));
+    h_drain(host);
+}
+
+fn h_find_text(found: SqAssetFind) -> Str {
+    if found.kind == 0 {
+        return sq_cat3(found.path, h_s(":"), sq_i64_str(found.size));
+    };
+    if found.kind == 1 { return h_s("absent"); };
+    return h_s("unchecked");
+}
+
+fn h_assets_find(host: &SqHost) {
+    let checks1: Vec<SqCheck> = Vec::new();
+    checks1.push(h_check(1, "/a.png", 0, 0));
+    checks1.push(h_check(0, "/found.png", 42, 0));
+    h_set_checks(host, checks1);
+    h_out(h_s("find_asset_found"),
+        h_find_text(sq_find_asset_file_with(host, 1000,
+            h_two_strs("/a.png", "/b.png"))));
+    let checks2: Vec<SqCheck> = Vec::new();
+    checks2.push(h_check(1, "/a.png", 0, 0));
+    h_set_checks(host, checks2);
+    h_out(h_s("find_asset_absent"),
+        h_find_text(sq_find_asset_file_with(host, 1000,
+            h_one_str("/a.png"))));
+    let checks3: Vec<SqCheck> = Vec::new();
+    checks3.push(h_check(2, "/a.png", 0, 0));
+    h_set_checks(host, checks3);
+    h_out(h_s("find_asset_failed"),
+        h_find_text(sq_find_asset_file_with(host, 1000,
+            h_one_str("/a.png"))));
+    let checks4: Vec<SqCheck> = Vec::new();
+    checks4.push(h_check(3, "/a.png", 0, 0));
+    h_set_checks(host, checks4);
+    h_out(h_s("find_asset_exn"),
+        h_find_text(sq_find_asset_file_with(host, 1000,
+            h_one_str("/a.png"))));
+    let checks5: Vec<SqCheck> = Vec::new();
+    checks5.push(h_check(0, "/slow.png", 1, 200));
+    h_set_checks(host, checks5);
+    h_out(h_s("find_asset_timeout"),
+        h_find_text(sq_find_asset_file_with(host, 10,
+            h_one_str("/slow.png"))));
+    let reg: SqAssetCheck =
+        sq_asset_file_check(host, h_s("/tmp/sq_oracle_root/pic.png"));
+    if reg.kind == 0 {
+        h_out(h_s("asset_file_check_reg"),
+            sq_cat3(reg.path, h_s(":"), sq_i64_str(reg.size)));
+    } else if reg.kind == 1 {
+        h_out(h_s("asset_file_check_reg"), h_s("absent"));
+    } else {
+        h_out(h_s("asset_file_check_reg"), h_s("failed"));
+    };
+    let dir_check: SqAssetCheck =
+        sq_asset_file_check(host, h_s("/tmp/sq_oracle_root"));
+    if dir_check.kind == 0 {
+        h_out(h_s("asset_file_check_dir"), h_s("found"));
+    } else if dir_check.kind == 1 {
+        h_out(h_s("asset_file_check_dir"), h_s("absent"));
+    } else {
+        h_out(h_s("asset_file_check_dir"), h_s("failed"));
+    };
+    let missing: SqAssetCheck =
+        sq_asset_file_check(host, h_s("/tmp/sq_oracle_root/nope.png"));
+    if missing.kind == 0 {
+        h_out(h_s("asset_file_check_missing"), h_s("found"));
+    } else if missing.kind == 1 {
+        h_out(h_s("asset_file_check_missing"), h_s("absent"));
+    } else {
+        h_out(h_s("asset_file_check_missing"), h_s("failed"));
+    };
+    h_out_int(h_s("asset_check_timeout_ms"), 10000);
+    h_drain(host);
+}
+
+fn h_assets(host: &SqHost, store: &SqStore) {
+    h_section("assets");
+    h_assets_list(host, store);
+    h_assets_catch_up(host, store);
+    h_assets_find(host);
+}
+
+fn h_save_remove(host: &SqHost, store: &SqStore) {
+    h_section("save_remove");
+    let session: SqSession = h_mk_session();
+    let m1: SqMessage = h_user_msg(4, "msg1", 1000, "hello");
+    let content2: Vec<SqPart> = Vec::new();
+    content2.push(h_text_part("hi"));
+    let m2: SqMessage = h_assistant_msg(5, "msg2", 2000, content2);
+    let rev1: Vec<SqMessage> = Vec::new();
+    rev1.push(m2); rev1.push(m1);
+    session.messages_rev = rev1;
+    h_set_drafts2(host, h_no_drafts(), h_no_drafts());
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(Some(h_hash("b"))) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("save_session_first",
+        sq_save_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_session("save_session_unchanged",
+        sq_save_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    let rev2: Vec<SqMessage> = Vec::new();
+    rev2.push(m1); rev2.push(m2);
+    session.messages_rev = rev2;
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_session("save_session_reorder",
+        sq_save_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    let content2b: Vec<SqPart> = Vec::new();
+    content2b.push(h_text_part("hi2"));
+    let m2b: SqMessage = h_assistant_msg(6, "msg2", 2000, content2b);
+    let m3: SqMessage = h_user_msg(7, "msg3", 3000, "third");
+    let rev3: Vec<SqMessage> = Vec::new();
+    rev3.push(m3); rev3.push(m2b);
+    session.messages_rev = rev3;
+    h_set_drafts2(host, h_no_drafts(), h_no_drafts());
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q1(host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q_empty(host);
+    h_res_session("save_session_changed",
+        sq_save_session(host, store, Some(h_location()), session));
+    h_drain(host);
+    h_q1(host, h_session_row("ses1"));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q1(host, h_msg_row("msg1", "ses1", "user", "0",
+        "{\"time\":{\"created\":1000},\"text\":\"hello\"}"));
+    h_q_empty(host);
+    match sq_get_session(host, store, h_s("ses1")) {
+        SqSessionOptRes::SqOkSessionOpt(loaded) => {
+            match loaded {
+                Some(loaded) => {
+                    h_out(h_s("get_session"), h_session_text(loaded));
+                    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+                    h_q_empty(host);
+                    h_res_session("save_session_loaded_unchanged",
+                        sq_save_session(host, store, Some(h_location()),
+                            loaded));
+                },
+                None => { h_out(h_s("get_session"), h_s("none")); }
+            };
+        },
+        SqSessionOptRes::SqErrSessionOpt(error) => {
+            h_out(h_s("get_session"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_rows(host, h_rows3(
+        SqRow { fields: h_fields1(h_some("child1")) },
+        SqRow { fields: h_fields1(h_some("child2")) },
+        SqRow { fields: h_fields1(h_none()) }));
+    h_q1(host, SqRow { fields: h_fields1(Some(h_hash("b"))) });
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(Some(h_hash("c"))) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    let remove_result: SqUnitRes =
+        sq_remove_session(host, store, h_s("ses1"));
+    h_flush_repl(host);
+    h_res_unit("remove_session", remove_result);
+    h_drain(host);
+    h_q_empty(host);
+    h_res_unit("remove_session_missing",
+        sq_remove_session(host, store, h_s("ghost")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_unit("delete_session_alias",
+        sq_delete_session(host, store, h_s("ghost")));
+    h_drain(host);
+}
+
+fn h_credential_read(host: &SqHost, store: &SqStore) {
+    h_q_rows(host, h_rows3(
+        h_cred_row(h_some("cred1"), h_some("int1"), "default",
+            "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"),
+        h_cred_row(h_some("legacy"), h_none(), "default", "{}",
+            h_none(), "90"),
+        h_cred_row(h_some("cred2"), h_some("int2"), "work",
+            "{\"type\":\"oauth\",\"methodID\":\"m\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":123,\"metadata\":{\"x\":1}}",
+            h_some("0"), "110")));
+    match sq_credential_all(host, store) {
+        SqCredListRes::SqOkCredList(entries) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries) {
+                parts.push(h_credential_text(entries[i]));
+                i = i + 1;
+            }
+            h_out(h_s("credential_all"), sq_join(parts, h_s(";")));
+        },
+        SqCredListRes::SqErrCredList(error) => {
+            h_out(h_s("credential_all"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    match sq_credential_list(host, store, h_s("int1")) {
+        SqCredListRes::SqOkCredList(entries) => {
+            h_out_int(h_s("credential_list"), len(entries));
+        },
+        SqCredListRes::SqErrCredList(error) => {
+            h_out(h_s("credential_list"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\",\"configuration\":{\"y\":2}}",
+        h_none(), "100"));
+    h_res_cred_opt("credential_get",
+        sq_credential_get(host, store, h_s("cred1")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("credX"), h_some("int1"), "default",
+        "{\"type\":\"bogus\"}", h_some("1"), "100"));
+    h_res_cred_opt_ok("credential_get_bad_value",
+        sq_credential_get(host, store, h_s("credX")));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("credX"), h_some("int1")) });
+    h_res_cred_opt_ok("credential_get_bad_row",
+        sq_credential_get(host, store, h_s("credX")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"external\",\"methodID\":\"ext\"}", h_none(), "100"));
+    h_res_cred_opt("credential_active",
+        sq_credential_active(host, store, h_s("int1")));
+    h_drain(host);
+}
+
+fn h_credential_create(host: &SqHost, store: &SqStore) {
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_res_cred("credential_create_exists",
+        sq_credential_create(host, store, Some(h_s("cred1")), None, None,
+            h_s("int1"), h_key_value()));
+    h_drain(host);
+    h_q_empty(host);
+    h_q1(host, h_cred_row(h_some("cred0"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"old\"}", h_some("1"), "90"));
+    h_q_empty(host);
+    h_res_cred("credential_create",
+        sq_credential_create(host, store, Some(h_s("credNew")),
+            Some(h_s("work")), None, h_s("int1"), h_oauth_value()));
+    h_drain(host);
+    h_q_empty(host);
+    h_q1(host, h_cred_row(h_some("credLegacy"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"old\"}", h_none(), "90"));
+    h_q_empty(host);
+    h_res_cred("credential_create_noactivate",
+        sq_credential_create(host, store, Some(h_s("credNew2")), None,
+            Some(false), h_s("int1"), h_key_value()));
+    h_drain(host);
+    h_set_asc(host, h_one_str("gen9"));
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_cred("credential_create_first",
+        sq_credential_create(host, store, None, None, Some(false),
+            h_s("int9"), h_key_value()));
+    h_drain(host);
+}
+
+fn h_credential_mutate(host: &SqHost, store: &SqStore) {
+    h_q_empty(host);
+    h_res_bool("credential_activate_missing",
+        sq_credential_activate(host, store, h_s("nope")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_res_bool("credential_activate_already",
+        sq_credential_activate(host, store, h_s("cred1")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred2"), h_some("int1"), "work",
+        "{\"type\":\"key\",\"key\":\"sk-2\"}", h_some("0"), "110"));
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q_empty(host);
+    h_res_bool("credential_activate_switch",
+        sq_credential_activate(host, store, h_s("cred2")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_bool("credential_update_missing",
+        sq_credential_update(host, store, h_s("nope"), Some(h_s("x")), None));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_res_bool("credential_update_noop",
+        sq_credential_update(host, store, h_s("cred1"), None, None));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_res_bool("credential_update_same_label",
+        sq_credential_update(host, store, h_s("cred1"),
+            Some(h_s("default")), None));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q_empty(host);
+    h_res_bool("credential_update_change",
+        sq_credential_update(host, store, h_s("cred1"),
+            Some(h_s("renamed")), Some(h_oauth_value())));
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_res_bool("credential_remove_missing",
+        sq_credential_remove(host, store, h_s("nope")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("legacy"), h_none(), "default", "{}",
+        h_none(), "90"));
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_empty(host);
+    h_res_bool("credential_remove_legacy",
+        sq_credential_remove(host, store, h_s("legacy")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred2"), h_some("int1"), "work",
+        "{\"type\":\"key\",\"key\":\"sk-2\"}", h_some("0"), "110"));
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q_empty(host);
+    h_res_bool("credential_remove_inactive",
+        sq_credential_remove(host, store, h_s("cred2")));
+    h_drain(host);
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q1(host, h_cred_row(h_some("cred1"), h_some("int1"), "default",
+        "{\"type\":\"key\",\"key\":\"sk-1\"}", h_some("1"), "100"));
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("cred2")) });
+    h_q_empty(host);
+    h_res_bool("credential_remove_active",
+        sq_credential_remove(host, store, h_s("cred1")));
+    h_drain(host);
+}
+
+fn h_transaction(host: &SqHost, store: &SqStore) {
+    h_section("transaction");
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    let begin1: SqTxnBegin = sq_transaction_begin(host, store);
+    match begin1.error {
+        Some(error) => {
+            h_out(h_s("transaction_ok"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        },
+        None => {
+            let ignored: SqLinesRes =
+                sq_exec(host, store, h_s("INSERT INTO t VALUES (1);"));
+            match sq_transaction_commit(host, store) {
+                SqUnitRes::SqOkUnit => {
+                    h_out_int(h_s("transaction_ok"), 42);
+                },
+                SqUnitRes::SqErrUnit(error) => {
+                    h_out(h_s("transaction_ok"),
+                        sq_cat(h_s("err:"), h_err_text(error)));
+                }
+            };
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    let begin2: SqTxnBegin = sq_transaction_begin(host, store);
+    match begin2.error {
+        Some(error) => {
+            h_out(h_s("transaction_nested"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        },
+        None => {
+            let inner_begin: SqTxnBegin = sq_transaction_begin(host, store);
+            let inner_value: Str = match inner_begin.error {
+                Some(error) => { sq_cat(h_s("err:"), h_err_text(error)) },
+                None => { h_s("inner") }
+            };
+            match sq_transaction_commit(host, store) {
+                SqUnitRes::SqOkUnit => {
+                    h_out(h_s("transaction_nested"), inner_value);
+                },
+                SqUnitRes::SqErrUnit(error) => {
+                    h_out(h_s("transaction_nested"),
+                        sq_cat(h_s("err:"), h_err_text(error)));
+                }
+            };
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    let begin3: SqTxnBegin = sq_transaction_begin(host, store);
+    match begin3.error {
+        Some(error) => {
+            h_out(h_s("transaction_exn"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        },
+        None => {
+            sq_transaction_rollback(host, store);
+            h_out(h_s("transaction_exn"), h_s("exn:kaboom"));
+        }
+    };
+    h_drain(host);
+    h_q_err(host, h_one_str("cannot start"));
+    let begin4: SqTxnBegin = sq_transaction_begin(host, store);
+    match begin4.error {
+        Some(error) => {
+            h_out(h_s("transaction_begin_err"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        },
+        None => {
+            match sq_transaction_commit(host, store) {
+                SqUnitRes::SqOkUnit => {
+                    h_out_int(h_s("transaction_begin_err"), 1);
+                },
+                SqUnitRes::SqErrUnit(error) => {
+                    h_out(h_s("transaction_begin_err"),
+                        sq_cat(h_s("err:"), h_err_text(error)));
+                }
+            };
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    h_q_err(host, h_one_str("commit failed"));
+    let begin5: SqTxnBegin = sq_transaction_begin(host, store);
+    match begin5.error {
+        Some(error) => {
+            h_out(h_s("transaction_commit_err"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        },
+        None => {
+            match sq_transaction_commit(host, store) {
+                SqUnitRes::SqOkUnit => {
+                    h_out_int(h_s("transaction_commit_err"), 7);
+                },
+                SqUnitRes::SqErrUnit(error) => {
+                    h_out(h_s("transaction_commit_err"),
+                        sq_cat(h_s("err:"), h_err_text(error)));
+                }
+            };
+        }
+    };
+    h_drain(host);
+}
+
+fn h_credential_txn(host: &SqHost, store: &SqStore) {
+    h_section("credential");
+    h_credential_read(host, store);
+    h_credential_create(host, store);
+    h_credential_mutate(host, store);
+    h_transaction(host, store);
+}
+
+fn h_worktree(host: &SqHost, store: &SqStore) {
+    h_section("worktree");
+    h_q_empty(host);
+    h_q_rows(host, h_rows3(
+        SqRow { fields: h_f2(h_some("/work/a"), h_some("git")) },
+        SqRow { fields: h_f2(h_some("C:/win"), h_none()) },
+        SqRow { fields: h_f2(h_some("/work/b"), h_none()) }));
+    match sq_worktree_list(host, store, h_s("proj1")) {
+        SqWorktreeListRes::SqOkWorktreeList(entries) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(entries) {
+                parts.push(sq_cat3(entries[i].directory, h_s(":"),
+                    h_opt_text(entries[i].strategy)));
+                i = i + 1;
+            }
+            h_out(h_s("worktree_list"), sq_join(parts, h_s(";")));
+        },
+        SqWorktreeListRes::SqErrWorktreeList(error) => {
+            h_out(h_s("worktree_list"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("relative"), h_none()) });
+    match sq_worktree_list(host, store, h_s("proj1")) {
+        SqWorktreeListRes::SqOkWorktreeList(_) => {
+            h_out(h_s("worktree_list_bad"), h_s("ok"));
+        },
+        SqWorktreeListRes::SqErrWorktreeList(error) => {
+            h_out(h_s("worktree_list_bad"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f2(h_some("/work/a"), h_some("git")) });
+    match sq_worktree_find(host, store, h_s("proj1"), h_s("/work/a")) {
+        SqWorktreeOptRes::SqOkWorktreeOpt(entry) => {
+            match entry {
+                Some(entry) => { h_out(h_s("worktree_find"), entry.directory); },
+                None => { h_out(h_s("worktree_find"), h_s("none")); }
+            };
+        },
+        SqWorktreeOptRes::SqErrWorktreeOpt(error) => {
+            h_out(h_s("worktree_find"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    match sq_worktree_find(host, store, h_s("proj1"), h_s("rel")) {
+        SqWorktreeOptRes::SqOkWorktreeOpt(_) => {
+            h_out(h_s("worktree_find_relative"), h_s("ok"));
+        },
+        SqWorktreeOptRes::SqErrWorktreeOpt(error) => {
+            h_out(h_s("worktree_find_relative"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    let enc1: Vec<Str> = Vec::new();
+    enc1.push(h_enc_row(h_fields1(h_some("/work/a"))));
+    h_q_ok(host, enc1);
+    h_res_bool("worktree_create_strategy",
+        sq_worktree_create(host, store, h_s("proj1"), h_s("/work/a"),
+            Some(h_s("git")), false));
+    h_drain(host);
+    h_q_ok(host, h_one_str("noise"));
+    h_res_bool("worktree_create_no_strategy",
+        sq_worktree_create(host, store, h_s("proj1"), h_s("/work/b"),
+            None, false));
+    h_drain(host);
+    let enc2: Vec<Str> = Vec::new();
+    enc2.push(h_enc_row(h_fields1(h_some("/work/a"))));
+    h_q_ok(host, enc2);
+    h_res_bool("worktree_create_replace",
+        sq_worktree_create(host, store, h_s("proj1"), h_s("/work/a"),
+            Some(h_s("hg")), true));
+    h_drain(host);
+    let enc3: Vec<Str> = Vec::new();
+    enc3.push(h_enc_row(h_fields1(h_some("/work/a"))));
+    h_q_ok(host, enc3);
+    h_res_bool("worktree_remove",
+        sq_worktree_remove(host, store, h_s("proj1"), h_s("/work/a")));
+    h_drain(host);
+    h_q_empty(host);
+    h_res_bool("worktree_remove_missing",
+        sq_worktree_remove(host, store, h_s("proj1"), h_s("/work/zzz")));
+    h_drain(host);
+}
+
+fn h_event(host: &SqHost, store: &SqStore) {
+    h_section("event");
+    h_q1(host, SqRow { fields: h_fields1(h_some("4")) });
+    h_out_opt_int("event_latest_seq",
+        sq_event_latest_seq(host, store, h_s("agg1")));
+    h_drain(host);
+    h_q_empty(host);
+    h_out_opt_int("event_latest_none",
+        sq_event_latest_seq(host, store, h_s("aggX")));
+    h_drain(host);
+    h_set_asc(host, h_one_str("evtgen1"));
+    h_q1(host, SqRow { fields: h_fields1(h_some("4")) });
+    h_q_empty(host);
+    match sq_event_append(host, store, h_s("agg1"), h_s("created"),
+        h_jobj1("x", h_jnum("1"))) {
+        SqEventRes::SqOkEvent(event) => {
+            h_out(h_s("event_append"), sq_cat3(event.event_id, h_s("|"),
+                sq_cat3(event.aggregate_id, h_s("|seq="),
+                    sq_cat3(sq_i64_str(event.seq), h_s("|"),
+                        sq_cat3(sq_i64_str(event.created), h_s("|"),
+                            sq_cat3(event.type_name, h_s("|"),
+                                sq_json_to_string(event.data)))))));
+        },
+        SqEventRes::SqErrEvent(error) => {
+            h_out(h_s("event_append"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_set_asc(host, h_one_str("evtgen2"));
+    h_q_empty(host);
+    h_q_err(host, h_one_str("insert failed"));
+    match sq_event_append(host, store, h_s("agg2"), h_s("created"),
+        JsonT::JNull) {
+        SqEventRes::SqOkEvent(_) => {
+            h_out(h_s("event_append_err"), h_s("ok"));
+        },
+        SqEventRes::SqErrEvent(error) => {
+            h_out(h_s("event_append_err"),
+                sq_cat(h_s("err:"), h_err_text(error)));
+        }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    let log_rows: Vec<SqRow> = Vec::new();
+    log_rows.push(SqRow { fields: h_f5(h_some("evt_1"), h_some("0"),
+        h_some("1000"), h_some("created"), h_some("{\"x\":1}")) });
+    log_rows.push(SqRow { fields: h_f5(h_some("evt_2"), h_some("bad"),
+        h_some("1001"), h_some("created"), h_some("{}")) });
+    log_rows.push(SqRow { fields: h_f5(h_some("evt_3"), h_some("2"),
+        h_some("bad"), h_some("created"), h_some("{bad")) });
+    log_rows.push(SqRow { fields: h_f5(h_some("evt_4"), h_some("3"),
+        h_none(), h_some("created"), h_some("{}")) });
+    h_q_rows(host, log_rows);
+    let events: Vec<SqDurableEvent> =
+        sq_event_log_read(host, store, h_s("agg1"), -1, 512);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(events) {
+        parts.push(sq_cat3(events[i].event_id, h_s("|seq="),
+            sq_cat3(sq_i64_str(events[i].seq), h_s("|"),
+                sq_cat3(sq_i64_str(events[i].created), h_s("|"),
+                    sq_cat3(events[i].type_name, h_s("|"),
+                        sq_json_to_string(events[i].data))))));
+        i = i + 1;
+    }
+    h_out(h_s("event_log_read"), sq_join(parts, h_s(";")));
+    h_drain(host);
+    h_q_rows(host, h_rows2(
+        SqRow { fields: h_f5(h_some("evt_1"), h_some("agg1"), h_some("0"),
+            h_some("1000"), h_some("{\"x\":1}")) },
+        SqRow { fields: h_f5(h_some("evt_9"), h_some("agg2"), h_some("0"),
+            h_some("1000"), h_some("null")) }));
+    let scanned: Vec<SqDurableEvent> =
+        sq_event_scan_type(host, store, h_s("created"));
+    let scan_parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(scanned) {
+        scan_parts.push(sq_cat3(scanned[j].event_id, h_s("|"),
+            scanned[j].aggregate_id));
+        j = j + 1;
+    }
+    h_out(h_s("event_scan_type"), sq_join(scan_parts, h_s(";")));
+    h_drain(host);
+    h_q_err(host, h_one_str("boom"));
+    h_out_int(h_s("event_scan_err"),
+        len(sq_event_scan_type(host, store, h_s("created"))));
+    h_drain(host);
+}
+
+fn h_worktree_event(host: &SqHost, store: &SqStore) {
+    h_worktree(host, store);
+    h_event(host, store);
+}
+
+fn h_instruction_at_out(name: string, at: Option<SqInstructionAt>, full: bool) {
+    let name_str: Str = h_s(name);
+    match at {
+        None => { h_out(name_str, h_s("none")); },
+        Some(at) => {
+            if full {
+                h_out(name_str, sq_cat3(sq_i64_str(at.at_epoch_start),
+                    h_s("|"),
+                    sq_cat3(sq_i64_str(at.at_through_seq), h_s("|"),
+                        sq_cat3(at.at_initial, h_s("|"), at.at_current))));
+            } else {
+                h_out(name_str, h_s("some"));
+            };
+        }
+    };
+}
+
+fn h_instruction_state(host: &SqHost, store: &SqStore) {
+    h_section("instruction_state");
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(
+        h_some("{\"core\":\"h1\",\"gone\":\"h2\",\"bad\":3}")) });
+    h_q1(host, SqRow { fields: h_fields1(h_some("{\"a\":1}")) });
+    h_q_empty(host);
+    let values: Vec<SqJsonPair> =
+        sq_instruction_values_load(host, store, h_s("ses1"));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        parts.push(sq_cat3(values[i].key, h_s("="),
+            sq_json_to_string(values[i].value)));
+        i = i + 1;
+    }
+    h_out(h_s("instruction_values_load"), sq_join(parts, h_s(",")));
+    h_drain(host);
+    h_q_empty(host);
+    h_out_int(h_s("instruction_values_load_none"),
+        len(sq_instruction_values_load(host, store, h_s("nope"))));
+    h_drain(host);
+    h_q_empty(host);
+    let save_fields: Vec<JsonTField> = Vec::new();
+    save_fields.push(h_jfield("b", h_jnum("2")));
+    save_fields.push(h_jfield("a", h_jnum("1")));
+    let arr_items: Vec<JsonT> = Vec::new();
+    arr_items.push(h_jnum("1"));
+    let save_values: Vec<SqJsonPair> = Vec::new();
+    save_values.push(SqJsonPair {
+        key: h_s("core"), value: JsonT::JObject(save_fields),
+    });
+    save_values.push(SqJsonPair {
+        key: h_s("arr"), value: JsonT::JArray(arr_items),
+    });
+    sq_instruction_values_save(host, store, h_s("ses1"), save_values);
+    h_out(h_s("instruction_values_save"), h_s("done"));
+    h_drain(host);
+    h_q_empty(host);
+    sq_instruction_advance_epoch(host, store, h_s("ses1"), 7);
+    h_out(h_s("instruction_advance_epoch"), h_s("done"));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("5"), h_some("10"),
+        h_some("{\"core\":\"h1\",\"old\":\"h0\"}"),
+        h_some("{\"core\":\"h9\"}")) });
+    h_instruction_at_out("instruction_at_before",
+        sq_instruction_at(host, store, h_s("ses1"), 3), false);
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("5"), h_some("10"),
+        h_some("{\"core\":\"h1\"}"), h_some("{\"core\":\"h9\"}")) });
+    h_instruction_at_out("instruction_at_through",
+        sq_instruction_at(host, store, h_s("ses1"), 10), true);
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("5"), h_some("10"),
+        h_some("{\"core\":\"h1\",\"old\":\"h0\"}"),
+        h_some("{\"core\":\"h9\"}")) });
+    h_q_rows(host, h_rows2(
+        SqRow { fields: h_f2(h_some("6"),
+            h_some("{\"metadata\":{\"notice\":\"instructions\",\"instructionDelta\":{\"core\":\"h2\",\"old\":\"removed\"}}}")) },
+        SqRow { fields: h_f2(h_some("8"),
+            h_some("{\"metadata\":{\"notice\":\"instructions\",\"instructionDelta\":{\"new\":\"h3\"}}}")) }));
+    h_instruction_at_out("instruction_at_delta",
+        sq_instruction_at(host, store, h_s("ses1"), 8), true);
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_f4(h_some("5"), h_some("10"),
+        h_some("{\"core\":\"h1\"}"), h_some("{}")) });
+    h_q1(host, SqRow { fields: h_f2(h_some("6"),
+        h_some("{\"metadata\":{}}")) });
+    h_instruction_at_out("instruction_at_bad_notice",
+        sq_instruction_at(host, store, h_s("ses1"), 8), false);
+    h_drain(host);
+    h_q_empty(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("{\"core\":\"h9\"}")) });
+    h_q1(host, SqRow { fields: h_f4(h_some("5"), h_some("10"),
+        h_some("{\"core\":\"h1\"}"), h_some("{\"core\":\"h9\"}")) });
+    h_q_empty(host);
+    sq_instruction_fork_seed(host, store, h_s("ses1"), h_s("ses2"), 10);
+    h_out(h_s("instruction_fork_seed"), h_s("done"));
+    h_drain(host);
+    h_q_empty(host);
+    h_q_empty(host);
+    sq_instruction_fork_seed(host, store, h_s("ghost"), h_s("ses3"), -1);
+    h_out(h_s("instruction_fork_seed_none"), h_s("done"));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("12")) });
+    h_out_opt_int("message_seq",
+        sq_message_seq(host, store, h_s("ses1"), h_s("msg1")));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("5")) });
+    h_out_opt_int("instruction_epoch_start",
+        sq_instruction_epoch_start(host, store, h_s("ses1")));
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("9")) });
+    h_q_empty(host);
+    h_out_int(h_s("instruction_advance_epoch_current"),
+        sq_instruction_advance_epoch_current(host, store, h_s("ses1")));
+    h_drain(host);
+}
+
+fn h_bits_list(values: Vec<u64>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        parts.push(h_bits(values[i]));
+        i = i + 1;
+    }
+    return sq_join(parts, h_s(","));
+}
+
+fn h_stats(host: &SqHost, store: &SqStore) {
+    h_section("stats");
+    match sq_stats_compaction_usage(host, store, Vec::new(), 0, 100) {
+        Some(_) => { h_out(h_s("stats_compaction_empty"), h_s("some")); },
+        None => { h_out(h_s("stats_compaction_empty"), h_s("none")); }
+    };
+    h_q1(host, SqRow { fields: h_f6(h_some("10"), h_some("20.5"),
+        h_none(), h_some("bad"), h_some("5"), h_some("1.25")) });
+    match sq_stats_compaction_usage(host, store,
+        h_two_strs("ses1", "ses2"), 100, 200) {
+        Some(u) => {
+            let values: Vec<u64> = Vec::new();
+            values.push(u.usage_input);
+            values.push(u.usage_output);
+            values.push(u.usage_reasoning);
+            values.push(u.usage_cache_read);
+            values.push(u.usage_cache_write);
+            values.push(u.usage_cost);
+            h_out(h_s("stats_compaction"), h_bits_list(values));
+        },
+        None => { h_out(h_s("stats_compaction"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q_empty(host);
+    match sq_stats_compaction_usage(host, store, h_one_str("ses1"), 0, 100) {
+        Some(_) => { h_out(h_s("stats_compaction_no_row"), h_s("some")); },
+        None => { h_out(h_s("stats_compaction_no_row"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("2")) });
+    let main_fields: Vec<Option<Str>> = Vec::new();
+    main_fields.push(h_some("1"));
+    main_fields.push(h_some("1"));
+    main_fields.push(h_some("3"));
+    main_fields.push(h_some("4"));
+    main_fields.push(h_some("10"));
+    main_fields.push(h_some("20"));
+    main_fields.push(h_some("0"));
+    main_fields.push(h_some("5"));
+    main_fields.push(h_some("6"));
+    main_fields.push(h_some("2.5"));
+    h_q1(host, SqRow { fields: main_fields });
+    match sq_stats_main_usage(host, store, h_two_strs("ses1", "ses2"),
+        0, 1000) {
+        Some(m) => {
+            let values: Vec<u64> = Vec::new();
+            values.push(m.main_input);
+            values.push(m.main_output);
+            values.push(m.main_reasoning);
+            values.push(m.main_cache_read);
+            values.push(m.main_cache_write);
+            values.push(m.main_cost);
+            h_out(h_s("stats_main"), sq_cat3(sq_i64_str(m.main_sessions),
+                h_s(","),
+                sq_cat3(sq_i64_str(m.main_subagents), h_s(","),
+                    sq_cat3(sq_i64_str(m.main_prompts), h_s(","),
+                        sq_cat3(sq_i64_str(m.main_steps), h_s(","),
+                            h_bits_list(values))))));
+        },
+        None => { h_out(h_s("stats_main"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    match sq_stats_main_usage(host, store, h_two_strs("ses1", "ses2"),
+        0, 1000) {
+        Some(_) => { h_out(h_s("stats_main_absent"), h_s("some")); },
+        None => { h_out(h_s("stats_main_absent"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("2")) });
+    h_q_rows(host, h_rows3(
+        SqRow { fields: h_f2(h_some("2026-12-20"), h_some("3")) },
+        SqRow { fields: h_f2(h_some("2026-12-21"), h_some("bad")) },
+        SqRow { fields: h_f2(h_none(), h_some("1")) }));
+    match sq_stats_activity(host, store, h_two_strs("ses1", "ses2"),
+        0, 1000, h_s("date(m.time_created/1000,'unixepoch')")) {
+        Some(rows) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                parts.push(sq_cat3(rows[i].day, h_s("="),
+                    sq_i64_str(rows[i].steps)));
+                i = i + 1;
+            }
+            h_out(h_s("stats_activity"), sq_join(parts, h_s(",")));
+        },
+        None => { h_out(h_s("stats_activity"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    let model_rows: Vec<SqRow> = Vec::new();
+    let model_fields1: Vec<Option<Str>> = Vec::new();
+    model_fields1.push(h_some("prov"));
+    model_fields1.push(h_some("m1"));
+    model_fields1.push(h_some("high"));
+    model_fields1.push(h_some("4"));
+    model_fields1.push(h_some("10"));
+    model_fields1.push(h_some("20"));
+    model_fields1.push(h_some("0"));
+    model_fields1.push(h_some("5"));
+    model_fields1.push(h_some("6"));
+    model_fields1.push(h_some("2.5"));
+    model_rows.push(SqRow { fields: model_fields1 });
+    let model_fields2: Vec<Option<Str>> = Vec::new();
+    model_fields2.push(h_some("prov"));
+    model_fields2.push(h_some("m2"));
+    model_fields2.push(h_none());
+    model_fields2.push(h_some("1"));
+    model_fields2.push(h_some("1"));
+    model_fields2.push(h_some("2"));
+    model_fields2.push(h_some("0"));
+    model_fields2.push(h_some("0"));
+    model_fields2.push(h_some("0"));
+    model_fields2.push(h_some("0.5"));
+    model_rows.push(SqRow { fields: model_fields2 });
+    let model_fields3: Vec<Option<Str>> = Vec::new();
+    model_fields3.push(h_none());
+    model_fields3.push(h_some("mx"));
+    model_fields3.push(h_none());
+    model_fields3.push(h_some("1"));
+    model_fields3.push(h_none());
+    model_fields3.push(h_none());
+    model_fields3.push(h_none());
+    model_fields3.push(h_none());
+    model_fields3.push(h_none());
+    model_fields3.push(h_none());
+    model_rows.push(SqRow { fields: model_fields3 });
+    h_q_rows(host, model_rows);
+    match sq_stats_models(host, store, h_one_str("ses1"), 0, 1000) {
+        Some(models) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(models) {
+                parts.push(sq_cat3(models[i].model_provider, h_s("/"),
+                    sq_cat3(models[i].model_id, h_s("/"),
+                        sq_cat3(h_opt_text(models[i].model_variant),
+                            h_s(" steps="),
+                            sq_cat3(sq_i64_str(models[i].model_steps),
+                                h_s(" in="),
+                                sq_cat3(h_bits(models[i].model_input),
+                                    h_s(" cost="),
+                                    h_bits(models[i].model_cost)))))));
+                i = i + 1;
+            }
+            h_out(h_s("stats_models"), sq_join(parts, h_s(";")));
+        },
+        None => { h_out(h_s("stats_models"), h_s("none")); }
+    };
+    h_drain(host);
+    h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
+    h_q_rows(host, h_rows3(
+        SqRow { fields: h_f6(h_some("bash"), h_some("5"), h_some("3"),
+            h_some("1"), h_some("1"), h_some("100,200.5,bad,300")) },
+        SqRow { fields: h_f6(h_some(""), h_some("2"), h_some("2"),
+            h_some("0"), h_some("0"), h_none()) },
+        SqRow { fields: h_f6(h_none(), h_some("1"), h_some("0"),
+            h_some("0"), h_some("1"), h_some("")) }));
+    match sq_stats_tools(host, store, h_one_str("ses1"), 0, 1000) {
+        Some(tools) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(tools) {
+                parts.push(sq_cat3(h_opt_text(tools[i].tool_name),
+                    h_s(" calls="),
+                    sq_cat3(sq_i64_str(tools[i].tool_calls), h_s(" ok="),
+                        sq_cat3(sq_i64_str(tools[i].tool_succeeded),
+                            h_s(" err="),
+                            sq_cat3(sq_i64_str(tools[i].tool_failed),
+                                h_s(" un="),
+                                sq_cat3(sq_i64_str(tools[i].tool_unfinished),
+                                    h_s(" dur="),
+                                    h_bits_list(tools[i].tool_durations)))))));
+                i = i + 1;
+            }
+            h_out(h_s("stats_tools"), sq_join(parts, h_s(";")));
+        },
+        None => { h_out(h_s("stats_tools"), h_s("none")); }
+    };
+    h_drain(host);
+    h_out_bool(h_s("stats_sessions_present_empty"),
+        sq_stats_sessions_present(host, store, Vec::new()));
+    h_drain(host);
+}
+
+fn main() {
+    let host: SqHost = sq_host_new();
+    host.cwd = h_s("/home/hatch/workspace/ococ-ad4-mcp-split");
+    host.home = Some(h_s("/home/hatch"));
+    host.temp_dir = h_s("/tmp");
+    host.now_ms = 1700000000000;
+    h_seed_dir(&host, h_s("/tmp/sq_oracle_root"));
+    h_pure(&host);
+    h_lifecycle(&host);
+    h_q_empty(&host);
+    let mem_store: SqStore = h_open_ok("open_mem",
+        sq_open_store(&host, h_s("fake"), true, h_s(":memory:")));
+    h_drain(&host);
+    h_out(h_s("blob_dir_of_memory"), sq_blob_dir_of(&host, &mem_store));
+    sq_close(&host, &mem_store);
+    h_drain(&host);
+    h_q_empty(&host);
+    let store: SqStore = h_open_ok("open_main",
+        sq_open_store(&host, h_s("fake"), false,
+            h_s("/tmp/sq_oracle_root/main.db")));
+    h_drain(&host);
+    h_out(h_s("blob_dir_of_file"), sq_blob_dir_of(&host, &store));
+    h_section("home_unset");
+    h_set_drafts1(&host, h_no_drafts());
+    h_q1(&host, SqRow { fields: h_f2(h_some("/work"), h_none()) });
+    h_q1(&host, h_msg_row("msgA", "ses1", "assistant", "0",
+        "{\"time\":{\"created\":1000},\"agent\":\"build\",\"model\":{\"id\":\"m1\",\"providerID\":\"prov\"},\"content\":[]}"));
+    h_q_empty(&host);
+    h_out(h_s("unchecked_no_home"),
+        sq_join(sq_session_unchecked_message_ids(&host, &store, h_s("ses1")),
+            h_s(",")));
+    h_drain(&host);
+    host.home = Some(h_s("/home/sq"));
+    h_instruction_project(&host, &store);
+    h_session_crud(&host, &store);
+    h_message_crud(&host, &store);
+    h_media_blob(&host, &store);
+    h_assets(&host, &store);
+    h_save_remove(&host, &store);
+    h_credential_txn(&host, &store);
+    h_worktree_event(&host, &store);
+    h_instruction_state(&host, &store);
+    h_stats(&host, &store);
+    sq_close(&host, &store);
+    h_out(h_s("close_main"), h_s("done"));
+    h_drain(&host);
+    h_section("done");
+}

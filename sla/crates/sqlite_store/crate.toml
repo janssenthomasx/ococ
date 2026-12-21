@@ -1,0 +1,4 @@
+name = "sqlite_store"
+deps = ["str_util", "json", "shell_result", "shared_cache"]
+entry = "src/sqlite_store.sla"
+oracle = "tests/sqlite_store_oracle.ml (real lib/sqlite_store.ml + real lib/json.ml over message/session/session_store/fuzzy/message_json/credential/session_blob/session_asset/instructions/global_paths/sha256 stub faces; fake_sqlite3.py CLI logging every script byte-exact with scripted encoded-row/EOF responses)"
