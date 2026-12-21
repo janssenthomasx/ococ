@@ -160,17 +160,31 @@ def main():
         i = min(range(K), key=lambda i: unit_bytes[i])
         units[i].append(c); unit_bytes[i] += b
     main_unit = next(i for i, u in enumerate(units) if main_crate in u)
-    # sa_std extern names: whole-tree scan (frontend import resolution
-    # pulls prelude files beyond the literal @import graph)
+    # sa_std extern names visible through the unit @import union
+    # (frontend expands those .sai files; crate extern "C" decls of
+    # the same name would redeclare). Whole-tree names NOT reachable
+    # from the import union must keep their crate decl.
     sa_std_root = os.environ.get('SA_STD_PATH', '')
     std_extern_names = set()
     if sa_std_root:
-        for dirpath, _dirs, fnames in os.walk(os.path.join(sa_std_root, 'sa_std')):
-            for fn in fnames:
-                if fn.endswith('.sai'):
-                    txt = open(os.path.join(dirpath, fn)).read()
-                    for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
-                        std_extern_names.add(m.group(1))
+        imported = set()
+        for p in order:
+            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"', texts[p]):
+                imported.add(m.group(1)[len('sa_std/'):])
+        queue = list(imported); seen_files = set()
+        while queue:
+            rel = queue.pop()
+            if rel in seen_files: continue
+            seen_files.add(rel)
+            path = os.path.join(sa_std_root, 'sa_std', rel)
+            if not os.path.exists(path): continue
+            txt = open(path).read()
+            for m in re.finditer(r'@extern\s+([A-Za-z_]\w*)', txt):
+                std_extern_names.add(m.group(1))
+            for m in re.finditer(r'@import\s+"([^"]+)"', txt):
+                imp = m.group(1)
+                queue.append(os.path.normpath(os.path.join(os.path.dirname(rel), imp)))
+                queue.append(os.path.normpath(imp))
     os.makedirs(outdir, exist_ok=True)
     meta = {'units': []}
     for ui, ucrates in enumerate(units):
