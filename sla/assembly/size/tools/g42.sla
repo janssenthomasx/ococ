@@ -1,0 +1,64 @@
+@import "/workspace/work/sla-size/ococ/sla/crates/config_watch/src/config_watch.sla"
+// G42: rebuild-and-reassign insertion sort
+fn g_sort_rebuild(list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let x: Str = list[i];
+        let next: Vec<Str> = Vec::new();
+        let placed: bool = false;
+        let k: i64 = 0;
+        while k < len(out) {
+            if !placed && cw_str_compare(x, out[k]) < 0 { next.push(x); placed = true; };
+            next.push(out[k]);
+            k = k + 1;
+        }
+        if !placed { next.push(x); };
+        out = next;
+        i = i + 1;
+    }
+    return out;
+}
+// G38(b): Vec<Str> rebuilt by reassignment with str_cat(x, "") elements, 17 elements
+fn g_rebuild17(v: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let r: i64 = 0;
+    while r < 3 {
+        let next: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(v) { next.push(str_cat(v[i], str_from_string(""))); i = i + 1; }
+        out = next;
+        r = r + 1;
+    }
+    return out;
+}
+// G38(a): Vec<u8>-like builder through by-value round trips
+fn g_push_bytes(out: Vec<i64>, n: i64) -> Vec<i64> {
+    let i: i64 = 0;
+    while i < n { out.push(i); i = i + 1; }
+    return out;
+}
+fn g_show(label: Str, list: Vec<Str>) -> void {
+    let s: Str = str_cat(label, str_from_string("=["));
+    let i: i64 = 0;
+    while i < len(list) { if i > 0 { s = str_cat(s, str_from_string(";")); }; s = str_cat(s, list[i]); i = i + 1; }
+    s = str_cat(s, str_from_string("]"));
+    str_print(s);
+    println("");
+}
+fn main() -> i64 {
+    let l: Vec<Str> = Vec::new();
+    l.push(str_from_string(".opencode")); l.push(str_from_string("opencode.json"));
+    l.push(str_from_string(".agents")); l.push(str_from_string(".claude"));
+    g_show(str_from_string("g42"), g_sort_rebuild(l));
+    let v: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < 17 { v.push(str_cat(str_from_string("e"), str_from_string("x"))); i = i + 1; }
+    let w: Vec<Str> = g_rebuild17(v);
+    g_show(str_from_string("g38b"), w);
+    let b: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < 20000 { b = g_push_bytes(b, 50); k = k + 1; }
+    if len(b) == 1000000 { println("g38a ok"); } else { println("g38a bad"); };
+    return 0;
+}

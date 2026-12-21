@@ -1,0 +1,16 @@
+== off object
+g42=[.agents;.claude;.opencode;opencode.json]
+g38b=[ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex]
+fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed
+== p1 object
+g42=[.agents;.claude;.opencode;opencode.json]
+g38b=[ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex]
+fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed
+== p2moveoff object
+g42=[.agents;.claude;.opencode;opencode.json]
+g38b=[ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex]
+fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed
+== p2b object
+g42=[.agents;.claude;.opencode;opencode.json]
+g38b=[ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex;ex]
+fatal: out of memory: SA heap arena exhausted (256 MiB, SA_HEAP_BYTES); allocation failed
