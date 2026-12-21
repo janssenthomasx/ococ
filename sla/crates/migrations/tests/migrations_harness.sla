@@ -1,0 +1,2000 @@
+// Migrations differential harness: mirrors
+// migrations_oracle.ml case for case.
+
+@import "../src/migrations.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let hexd: Str = h_lit("0123456789abcdef");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if b == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if b == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if b == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if b < 32 || b > 126 {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(str_byte(hexd, (b >> 4) as u64) as u8);
+            out.push(str_byte(hexd, (b & 15) as u64) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_line(s: Str) { str_println(s); }
+
+fn h_case(id: string) { h_line(str_cat(h_lit("case "), h_lit(id))); }
+
+fn h_i64(n: i64) -> Str { return mig_i64_s(n); }
+
+fn h_hex16(v: u64) -> Str {
+    let hexd: Str = h_lit("0123456789abcdef");
+    let out: Str = str_empty();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (v >> ((i * 4) as u64)) & 15;
+        out = str_cat(out, str_sub(hexd, nib, 1));
+        i = i - 1;
+    }
+    return out;
+}
+
+fn h_res(r: &MigRes) {
+    if r.kind == 0 { h_line(h_lit("res ok")); }
+    else if r.kind == 1 { h_line(str_cat(h_lit("res err "), h_esc(r.err))); }
+    else { h_line(str_cat(h_lit("res exc "), h_esc(r.err))); };
+}
+
+fn h_res_strs(r: &MigStrsRes) {
+    if r.kind == 0 {
+        h_line(h_lit("res ok"));
+        h_line(str_cat(h_lit("applied "), h_i64(len(r.items))));
+        let i: i64 = 0;
+        while i < len(r.items) {
+            h_line(str_cat(h_lit("applied_id "), h_esc(r.items[i])));
+            i = i + 1;
+        }
+    } else if r.kind == 1 {
+        h_line(str_cat(h_lit("res err "), h_esc(r.err)));
+    } else {
+        h_line(str_cat(h_lit("res exc "), h_esc(r.err)));
+    };
+}
+
+fn h_logs(h: &MigHost) {
+    let i: i64 = 0;
+    while i < len(h.exec_log) {
+        h_line(str_cat(h_lit("exec "), h_esc(h.exec_log[i])));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(h.query_log) {
+        h_line(str_cat(h_lit("query "), h_esc(h.query_log[j])));
+        j = j + 1;
+    }
+}
+
+fn h_fs(h: &MigHost) {
+    let i: i64 = 0;
+    while i < len(h.fs) {
+        let e: MigFsEntry = h.fs[i];
+        let ro: i64 = 0;
+        if e.readonly { ro = 1; };
+        let un: i64 = 0;
+        if e.unreadable { un = 1; };
+        let s: Str = str_cat(h_lit("fs "), h_esc(e.path));
+        s = str_cat(s, str_cat(h_lit(" k="), h_i64(e.kind)));
+        s = str_cat(s, str_cat(h_lit(" size="), h_i64(mig_len(e.content))));
+        s = str_cat(s, str_cat(h_lit(" mt="), h_hex16(e.mtime_bits)));
+        s = str_cat(s, str_cat(h_lit(" ro="), h_i64(ro)));
+        s = str_cat(s, str_cat(h_lit(" un="), h_i64(un)));
+        s = str_cat(s, str_cat(h_lit(" c="), h_esc(e.content)));
+        h_line(s);
+        i = i + 1;
+    }
+}
+
+fn h_meta(h: &MigHost) {
+    h_line(str_cat(str_cat(h_lit("meta clock="), h_i64(h.clock_idx)), str_cat(h_lit(" cred="), h_i64(h.cred_counter))));
+}
+
+fn h_finish(h: &MigHost) {
+    h_logs(h);
+    h_fs(h);
+    h_meta(h);
+}
+
+fn h_ctx() -> MigCtx { return MigCtx { data_dir: h_lit("/data") }; }
+
+// ---- script builders ----
+
+fn h_some(s: string) -> Option<Str> { return Some(h_lit(s)); }
+fn h_none() -> Option<Str> { let n: Option<Str> = None; return n; }
+
+fn h_row(cells: Vec<Option<Str>>) -> MigRow { return MigRow { cells: cells }; }
+
+fn h_row_s(s: string) -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_some(s));
+    return h_row(cells);
+}
+
+fn h_row_n() -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_none());
+    return h_row(cells);
+}
+
+fn h_row_ss(a: string, b: string) -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_some(a));
+    cells.push(h_some(b));
+    return h_row(cells);
+}
+
+fn h_row_sn(a: string) -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_some(a));
+    cells.push(h_none());
+    return h_row(cells);
+}
+
+fn h_row_ns(b: string) -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_none());
+    cells.push(h_some(b));
+    return h_row(cells);
+}
+
+fn h_row_sss(a: string, b: string, c: string) -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    cells.push(h_some(a));
+    cells.push(h_some(b));
+    cells.push(h_some(c));
+    return h_row(cells);
+}
+
+fn h_row_empty() -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    return h_row(cells);
+}
+
+fn h_resp(rows: Vec<MigRow>) -> MigResp {
+    return MigResp { has_err: false, err: h_lit(""), rows: rows };
+}
+
+fn h_resp_err(err: string) -> MigResp {
+    return MigResp { has_err: true, err: h_lit(err), rows: mig_empty_rows() };
+}
+
+fn h_q(h: MigHost, cols: &Vec<Str>, rest: Str, rows: Vec<MigRow>) -> MigHost {
+    let resps: Vec<MigResp> = Vec::new();
+    resps.push(h_resp(rows));
+    h.queries.push(MigQScript { cols: mig_cols_key(cols), rest: rest, resps: resps, calls: 0 });
+    return h;
+}
+
+fn h_q_err(h: MigHost, cols: &Vec<Str>, rest: Str, err: string) -> MigHost {
+    let resps: Vec<MigResp> = Vec::new();
+    resps.push(h_resp_err(err));
+    h.queries.push(MigQScript { cols: mig_cols_key(cols), rest: rest, resps: resps, calls: 0 });
+    return h;
+}
+
+fn h_q_seq(h: MigHost, cols: &Vec<Str>, rest: Str, resps: Vec<MigResp>) -> MigHost {
+    h.queries.push(MigQScript { cols: mig_cols_key(cols), rest: rest, resps: resps, calls: 0 });
+    return h;
+}
+
+fn h_pragma(h: MigHost, table: string, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("name");
+    let rest: Str = mig_cat3(h_lit("FROM pragma_table_info("), mig_sql_text(h_lit(table)), h_lit(")"));
+    return h_q(h, &cols, rest, rows);
+}
+
+fn h_pragma_err(h: MigHost, table: string, err: string) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("name");
+    let rest: Str = mig_cat3(h_lit("FROM pragma_table_info("), mig_sql_text(h_lit(table)), h_lit(")"));
+    return h_q_err(h, &cols, rest, err);
+}
+
+fn h_fail_exact(h: MigHost, script: string, err: string) -> MigHost {
+    h.exec_fails.push(MigExecFail { prefix: false, key: h_lit(script), err: h_lit(err) });
+    return h;
+}
+
+fn h_fail_prefix(h: MigHost, script: string, err: string) -> MigHost {
+    h.exec_fails.push(MigExecFail { prefix: true, key: h_lit(script), err: h_lit(err) });
+    return h;
+}
+
+fn h_dir(h: MigHost, path: string) -> MigHost {
+    return mig_fs_put(h, mig_fs_entry(h_lit(path), 1, h_lit("")));
+}
+
+fn h_file(h: MigHost, path: string, content: Str) -> MigHost {
+    return mig_fs_put(h, mig_fs_entry(h_lit(path), 0, content));
+}
+
+fn h_file_mt(h: MigHost, path: string, content: Str, mtime: f64) -> MigHost {
+    let e: MigFsEntry = mig_fs_entry(h_lit(path), 0, content);
+    e.mtime_bits = f64_to_bits(mtime);
+    return mig_fs_put(h, e);
+}
+
+fn h_chr(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn h_byte_str(bs: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(bs) {
+        out = str_cat(out, h_chr(bs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bs1(a: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return h_byte_str(&v);
+}
+
+fn h_bs3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return h_byte_str(&v);
+}
+
+fn h_bs4(a: i64, b: i64, c: i64, d: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return h_byte_str(&v);
+}
+
+fn h_bs8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, hh: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); v.push(f); v.push(g); v.push(hh);
+    return h_byte_str(&v);
+}
+
+fn h_apply_scripts(h: MigHost) -> MigHost {
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("id"));
+    rows.push(h_row_s("name"));
+    h = h_pragma(h, "workspace", rows);
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("id"));
+    rows2.push(h_row_s("metadata"));
+    h = h_pragma(h, "session", rows2);
+    let cols: Vec<Str> = mig_cols1("id");
+    let rest: Str = mig_cat(h_lit("FROM migration WHERE id = "), mig_sql_text(h_lit("20260730195856_optional_session_title")));
+    h = h_q(h, &cols, rest, mig_empty_rows());
+    return h_apply_scripts_b(h);
+}
+
+fn h_apply_scripts_b(h: MigHost) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("id");
+    let cols1: Vec<Str> = mig_cols1("1");
+    h = h_q(h, &cols1, h_lit("FROM session_message LIMIT 1"), mig_empty_rows());
+    h = h_q(h, &cols, h_lit("FROM blob_v2"), mig_empty_rows());
+    h = h_q(h, &cols, h_lit("FROM migration WHERE id IN ('20261210185440_session_asset', '20261211110435_session_asset')"), mig_empty_rows());
+    return h;
+}
+
+fn h_completed_seq(h: MigHost, seq: Vec<Vec<MigRow>>) -> MigHost {
+    let resps: Vec<MigResp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(seq) {
+        resps.push(h_resp(seq[i]));
+        i = i + 1;
+    }
+    let cols: Vec<Str> = mig_cols1("id");
+    return h_q_seq(h, &cols, h_lit("FROM \"migration\""), resps);
+}
+
+fn h_has_drizzle(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("name");
+    return h_q(h, &cols, h_lit("FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'"), rows);
+}
+
+fn h_exists_cred(h: MigHost, id: Str, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("id");
+    let rest: Str = mig_cat(h_lit("FROM credential WHERE integration_id = "), mig_sql_text(id));
+    return h_q(h, &cols, rest, rows);
+}
+
+fn h_kv_q(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("value");
+    let rest: Str = mig_cat(h_lit("FROM kv WHERE key = "), mig_sql_text(h_lit("wellknown:sources")));
+    return h_q(h, &cols, rest, rows);
+}
+
+fn h_blob_v2_q(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("id");
+    return h_q(h, &cols, h_lit("FROM blob_v2"), rows);
+}
+
+fn h_marker_q(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("id");
+    let rest: Str = mig_cat(h_lit("FROM migration WHERE id = "), mig_sql_text(h_lit("20260730195856_optional_session_title")));
+    return h_q(h, &cols, rest, rows);
+}
+
+fn h_draft_q(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("id");
+    return h_q(h, &cols, h_lit("FROM migration WHERE id IN ('20261210185440_session_asset', '20261211110435_session_asset')"), rows);
+}
+
+fn h_unit(id: string, r: MigRes) {
+    h_case(id);
+    h_res(&r);
+    h_finish(&r.host);
+}
+
+// ---- cases ----
+
+fn case_registry() {
+    h_case("registry");
+    let all: Vec<Mig> = mig_all();
+    let i: i64 = 0;
+    while i < len(all) {
+        let m: Mig = all[i];
+        let kind: Str = h_lit("I");
+        if m.body == 0 { kind = h_lit("S"); };
+        let fk: i64 = 0;
+        if m.fk { fk = 1; };
+        let n: i64 = 0;
+        if m.body == 0 { n = len(m.stmts); };
+        let s: Str = str_cat(h_lit("mig "), h_esc(m.id));
+        s = str_cat(s, str_cat(h_lit(" fk="), h_i64(fk)));
+        s = str_cat(s, str_cat(h_lit(" body="), kind));
+        s = str_cat(s, str_cat(h_lit(" n="), h_i64(n)));
+        h_line(s);
+        if m.body == 0 {
+            let j: i64 = 0;
+            while j < len(m.stmts) {
+                h_line(str_cat(h_lit("stmt "), h_esc(m.stmts[j])));
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    let ids: Vec<Str> = mig_ids();
+    h_line(str_cat(h_lit("ids "), h_i64(len(ids))));
+    let k: i64 = 0;
+    while k < len(ids) {
+        h_line(str_cat(h_lit("id "), h_esc(ids[k])));
+        k = k + 1;
+    }
+}
+
+fn case_exec_transform() {
+    h_case("exec_transform");
+    let h: MigHost = mig_host_new();
+    let ctx: MigCtx = h_ctx();
+    let scripts: Vec<Str> = Vec::new();
+    scripts.push(h_lit("CREATE TABLE `x` (a text)"));
+    scripts.push(h_lit("CREATE INDEX `i` ON `x` (a);"));
+    scripts.push(h_lit("CREATE UNIQUE INDEX `u` ON `x` (a)"));
+    scripts.push(h_lit(""));
+    scripts.push(h_lit("  \n\t "));
+    scripts.push(h_lit("SELECT 1"));
+    scripts.push(h_lit("SELECT 1;  "));
+    scripts.push(h_lit("CREATE TABLE `a`; CREATE TABLE `b` (c text)"));
+    scripts.push(h_lit("CREATE TABLEX `a`"));
+    scripts.push(h_lit("xCREATE TABLE `a`"));
+    scripts.push(h_lit("CREATE TABLE ``"));
+    scripts.push(h_lit("CREATE TABLE `CREATE TABLE `x`"));
+    scripts.push(h_lit("  CREATE TABLE `x`  "));
+    scripts.push(h_lit("CREATE INDEX `i`;CREATE UNIQUE INDEX `u`"));
+    let i: i64 = 0;
+    while i < len(scripts) {
+        let r: MigRes = mig_exec(h, &ctx, scripts[i]);
+        h_res(&r);
+        h = r.host;
+        h_line(str_cat(h_lit("after "), h_esc(scripts[i])));
+        i = i + 1;
+    }
+    h_finish(&h);
+}
+
+fn case_exec_fail() {
+    let h: MigHost = mig_host_new();
+    h = h_fail_exact(h, "SELECT 1;", "boom");
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(h_lit("SELECT 1"));
+    stmts.push(h_lit("SELECT 2"));
+    let ctx: MigCtx = h_ctx();
+    let r: MigRes = mig_run_statements(h, &ctx, &stmts);
+    h_unit("exec_fail", r);
+}
+
+fn case_workspace_name() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("id"));
+    rows.push(h_row_s("name"));
+    rows.push(h_row_n());
+    rows.push(h_row_ss("x", "y"));
+    rows.push(h_row_empty());
+    h = h_pragma(h, "workspace", rows);
+    let r: MigRes = mig_workspace_name(h, &ctx);
+    h_unit("workspace_name_name", r);
+}
+
+fn case_workspace_name_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("id"));
+    rows2.push(h_row_s("type"));
+    h2 = h_pragma(h2, "workspace", rows2);
+    let r2: MigRes = mig_workspace_name(h2, &ctx);
+    h_unit("workspace_name_noname", r2);
+}
+
+fn case_workspace_name_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_pragma_err(h3, "workspace", "pragma boom");
+    let r3: MigRes = mig_workspace_name(h3, &ctx);
+    h_unit("workspace_name_qerr", r3);
+}
+
+fn case_session_metadata() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("id"));
+    rows.push(h_row_s("metadata"));
+    h = h_pragma(h, "session", rows);
+    let r: MigRes = mig_session_metadata(h, &ctx);
+    h_unit("session_metadata_has", r);
+}
+
+fn case_session_metadata_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("id"));
+    h2 = h_pragma(h2, "session", rows2);
+    let r2: MigRes = mig_session_metadata(h2, &ctx);
+    h_unit("session_metadata_add", r2);
+}
+
+fn h_v1_q(h: MigHost, rows: Vec<MigRow>) -> MigHost {
+    let cols: Vec<Str> = mig_cols1("1");
+    return h_q(h, &cols, h_lit("FROM message WHERE NOT EXISTS (SELECT 1 FROM session_message WHERE session_message.session_id = message.session_id) LIMIT 1"), rows);
+}
+
+fn case_loose() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("20260730195856_optional_session_title"));
+    h = h_marker_q(h, rows);
+    h = h_v1_q(h, mig_empty_rows());
+    let r: MigRes = mig_loose_psylocke(h, &ctx);
+    h_unit("loose_v2_clean", r);
+}
+
+fn case_loose_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("x"));
+    h2 = h_marker_q(h2, rows2);
+    let rows2b: Vec<MigRow> = Vec::new();
+    rows2b.push(h_row_s("1"));
+    h2 = h_v1_q(h2, rows2b);
+    let r2: MigRes = mig_loose_psylocke(h2, &ctx);
+    h_unit("loose_v2_dirty", r2);
+}
+
+fn case_loose_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_marker_q(h3, mig_empty_rows());
+    let cols1: Vec<Str> = mig_cols1("1");
+    let rows3: Vec<MigRow> = Vec::new();
+    rows3.push(h_row_s("1"));
+    h3 = h_q(h3, &cols1, h_lit("FROM session_message LIMIT 1"), rows3);
+    let r3: MigRes = mig_loose_psylocke(h3, &ctx);
+    h_unit("loose_v1_msg", r3);
+}
+
+fn case_loose_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let cols1: Vec<Str> = mig_cols1("1");
+    let h4: MigHost = mig_host_new();
+    h4 = h_marker_q(h4, mig_empty_rows());
+    h4 = h_q(h4, &cols1, h_lit("FROM session_message LIMIT 1"), mig_empty_rows());
+    let r4: MigRes = mig_loose_psylocke(h4, &ctx);
+    h_unit("loose_v1_nomsg", r4);
+}
+
+fn case_loose_3() {
+    let ctx: MigCtx = h_ctx();
+    let cols1: Vec<Str> = mig_cols1("1");
+    let h5: MigHost = mig_host_new();
+    let colsi: Vec<Str> = mig_cols1("id");
+    let rest5: Str = mig_cat(h_lit("FROM migration WHERE id = "), mig_sql_text(h_lit("20260730195856_optional_session_title")));
+    h5 = h_q_err(h5, &colsi, rest5, "marker boom");
+    let r5: MigRes = mig_loose_psylocke(h5, &ctx);
+    h_unit("loose_marker_err", r5);
+}
+
+fn case_loose_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let cols1: Vec<Str> = mig_cols1("1");
+    let h6: MigHost = mig_host_new();
+    let rows6: Vec<MigRow> = Vec::new();
+    rows6.push(h_row_s("x"));
+    h6 = h_marker_q(h6, rows6);
+    h6 = h_q_err(h6, &cols1, h_lit("FROM message WHERE NOT EXISTS (SELECT 1 FROM session_message WHERE session_message.session_id = message.session_id) LIMIT 1"), "v1 boom");
+    let r6: MigRes = mig_loose_psylocke(h6, &ctx);
+    h_unit("loose_v1q_err", r6);
+}
+
+fn case_loose_4() {
+    let ctx: MigCtx = h_ctx();
+    let h7: MigHost = mig_host_new();
+    h7 = h_marker_q(h7, mig_empty_rows());
+    h7 = h_fail_prefix(h7, "\n        CREATE TABLE IF NOT EXISTS `instruction_blob`", "blob boom");
+    let r7: MigRes = mig_loose_psylocke(h7, &ctx);
+    h_unit("loose_first_exec_err", r7);
+}
+
+fn h_import_auth() -> Str {
+    let s: Str = h_lit("{\n \"openai\": {\"type\":\"oauth\",\"refresh\":\"r1\",\"access\":\"a1\",\"expires\":1900000000000,\"accountId\":\"acc1\",\"enterpriseUrl\":\"https://ent\"},\n \"github-copilot\": {\"type\":\"oauth\",\"refresh\":\"r2\",\"access\":\"a2\",\"expires\":0},\n \"xai\": {\"type\":\"oauth\",\"refresh\":\"r3\",\"access\":\"a3\",\"expires\":1e3},\n \"opencode\": {\"type\":\"oauth\",\"refresh\":\"r4\",\"access\":\"a4\",\"expires\":9007199254740991},\n \"toobig\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":9007199254740992},\n \"neg\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":-5},\n \"frac\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":1.5},\n \"str\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":\"123\"},\n \"badacc\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":5,\"accountId\":7},\n \"nullacc\": {\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":5,\"accountId\":null},\n \"entonly\": {\"type\":\"oauth\",\"refresh\":\"r5\",\"access\":\"a5\",\"expires\":42,\"enterpriseUrl\":\"https://e2\"},\n \"acconly\": {\"type\":\"oauth\",\"refresh\":\"r6\",\"access\":\"a6\",\"expires\":43,\"accountId\":\"acc2\"},\n \"apikey\": {\"type\":\"api\",\"key\":\"k1\",\"metadata\":{\"a\":\"1\",\"b\":\"2\"}},\n \"apinometa\": {\"type\":\"api\",\"key\":\"k2\"},\n \"apibadmeta\": {\"type\":\"api\",\"key\":\"k3\",\"metadata\":{\"a\":1}},\n \"apimetaarr\": {\"type\":\"api\",\"key\":\"k4\",\"metadata\":[]},\n \"https://wk.example///\": {\"type\":\"wellknown\",\"key\":\"wk1\",\"token\":\"tok1\"},\n \"wk2\": {\"type\":\"wellknown\",\"key\":\"wk2\"},\n \"wkexisting\": {\"type\":\"wellknown\",\"key\":\"wk3\",\"token\":\"tok3\"},\n \"existing\": {\"type\":\"api\",\"key\":\"k9\"},\n \"///\": {\"type\":\"wellknown\",\"key\":\"wk4\",\"token\":\"tok4\"},\n \"unknown\": {\"type\":\"other\",\"key\":\"k\"},\n \"notype\": {\"key\":\"k\"},\n \"scalar\": 42,\n \"dup\": {\"type\":\"api\",\"key\":\"first\",\"key\":\"second\"}\n}");
+    return s;
+}
+
+fn h_fs_auth(h: MigHost, content: Str) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_file(h, "/data/auth.json", content);
+    return h;
+}
+
+fn case_import() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    h = h_dir(h, "/data");
+    let r: MigRes = mig_import_legacy_credentials_migration(h, &ctx);
+    h_unit("import_missing", r);
+}
+
+fn case_import_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    h2 = h_fs_auth(h2, h_lit("{not json"));
+    let r2: MigRes = mig_import_legacy_credentials_migration(h2, &ctx);
+    h_unit("import_badjson", r2);
+}
+
+fn case_import_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_fs_auth(h3, h_lit("[1,2]"));
+    let r3: MigRes = mig_import_legacy_credentials_migration(h3, &ctx);
+    h_unit("import_notobject", r3);
+}
+
+fn case_import_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    h4 = h_dir(h4, "/data");
+    h4 = h_dir(h4, "/data/auth.json");
+    let r4: MigRes = mig_import_legacy_credentials_migration(h4, &ctx);
+    h_unit("import_dir", r4);
+}
+
+fn h_import_mix_scripts(h: MigHost) -> MigHost {
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_lit("openai")); ids.push(h_lit("github-copilot")); ids.push(h_lit("xai")); ids.push(h_lit("opencode")); ids.push(h_lit("entonly")); ids.push(h_lit("acconly")); ids.push(h_lit("apikey")); ids.push(h_lit("apinometa")); ids.push(h_lit("https://wk.example")); ids.push(h_lit("dup"));
+    let i: i64 = 0;
+    while i < len(ids) {
+        h = h_exists_cred(h, ids[i], mig_empty_rows());
+        i = i + 1;
+    }
+    return h_import_mix_scripts_b(h);
+}
+
+fn h_import_mix_scripts_b(h: MigHost) -> MigHost {
+    let exrows: Vec<MigRow> = Vec::new();
+    exrows.push(h_row_s("id"));
+    h = h_exists_cred(h, h_lit("wkexisting"), exrows);
+    let exrows2: Vec<MigRow> = Vec::new();
+    exrows2.push(h_row_s("id"));
+    h = h_exists_cred(h, h_lit("existing"), exrows2);
+    let kvrows: Vec<MigRow> = Vec::new();
+    kvrows.push(h_row_s("[\"https://wk.example\", \"pre\", 7, \"pre\"]"));
+    h = h_kv_q(h, kvrows);
+    return h;
+}
+
+fn case_import_3() {
+    let ctx: MigCtx = h_ctx();
+    let h5: MigHost = mig_host_new();
+    h5 = h_fs_auth(h5, h_import_auth());
+    h5 = h_import_mix_scripts(h5);
+    let r5: MigRes = mig_import_legacy_credentials_migration(h5, &ctx);
+    h_unit("import_mix", r5);
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+}
+
+fn case_import_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h6: MigHost = mig_host_new();
+    h6 = h_fs_auth(h6, wk);
+    h6 = h_exists_cred(h6, h_lit("wk"), mig_empty_rows());
+    h6 = h_kv_q(h6, mig_empty_rows());
+    let r6: MigRes = mig_import_legacy_credentials_migration(h6, &ctx);
+    h_unit("import_kv_missing", r6);
+}
+
+fn case_import_4() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h7: MigHost = mig_host_new();
+    h7 = h_fs_auth(h7, wk);
+    h7 = h_exists_cred(h7, h_lit("wk"), mig_empty_rows());
+    let kv7: Vec<MigRow> = Vec::new();
+    kv7.push(h_row_s("not json"));
+    h7 = h_kv_q(h7, kv7);
+    let r7: MigRes = mig_import_legacy_credentials_migration(h7, &ctx);
+    h_unit("import_kv_badvalue", r7);
+}
+
+fn case_import_4_s2() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h8: MigHost = mig_host_new();
+    h8 = h_fs_auth(h8, wk);
+    h8 = h_exists_cred(h8, h_lit("wk"), mig_empty_rows());
+    let kv8: Vec<MigRow> = Vec::new();
+    kv8.push(h_row_n());
+    h8 = h_kv_q(h8, kv8);
+    let r8: MigRes = mig_import_legacy_credentials_migration(h8, &ctx);
+    h_unit("import_kv_nullcell", r8);
+}
+
+fn case_import_5() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h9: MigHost = mig_host_new();
+    h9 = h_fs_auth(h9, wk);
+    h9 = h_exists_cred(h9, h_lit("wk"), mig_empty_rows());
+    let kv9: Vec<MigRow> = Vec::new();
+    kv9.push(h_row_ss("[\"a\"]", "x"));
+    h9 = h_kv_q(h9, kv9);
+    let r9: MigRes = mig_import_legacy_credentials_migration(h9, &ctx);
+    h_unit("import_kv_multirow", r9);
+}
+
+fn case_import_5b() {
+    let ctx: MigCtx = h_ctx();
+    let h10: MigHost = mig_host_new();
+    h10 = h_fs_auth(h10, h_lit("{\"a1\": {\"type\":\"api\",\"key\":\"k1\"}, \"a2\": {\"type\":\"api\",\"key\":\"k2\"}}"));
+    h10 = h_exists_cred(h10, h_lit("a1"), mig_empty_rows());
+    h10 = h_exists_cred(h10, h_lit("a2"), mig_empty_rows());
+    h10 = h_fail_prefix(h10, "INSERT INTO credential", "cred boom");
+    let r10: MigRes = mig_import_legacy_credentials_migration(h10, &ctx);
+    h_unit("import_exec_err", r10);
+}
+
+fn case_import_6() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h11: MigHost = mig_host_new();
+    h11 = h_fs_auth(h11, h_lit("{\"a1\": {\"type\":\"api\",\"key\":\"k1\"}}"));
+    let cols11: Vec<Str> = mig_cols1("id");
+    let rest11: Str = mig_cat(h_lit("FROM credential WHERE integration_id = "), mig_sql_text(h_lit("a1")));
+    h11 = h_q_err(h11, &cols11, rest11, "exists boom");
+    let r11: MigRes = mig_import_legacy_credentials_migration(h11, &ctx);
+    h_unit("import_exists_err", r11);
+}
+
+fn case_import_6_s2() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h12: MigHost = mig_host_new();
+    h12 = h_fs_auth(h12, wk);
+    h12 = h_exists_cred(h12, h_lit("wk"), mig_empty_rows());
+    h12 = h_kv_q(h12, mig_empty_rows());
+    h12 = h_fail_prefix(h12, "INSERT INTO kv", "kv boom");
+    let r12: MigRes = mig_import_legacy_credentials_migration(h12, &ctx);
+    h_unit("import_kv_exec_err", r12);
+}
+
+fn case_import_7() {
+    let ctx: MigCtx = h_ctx();
+    let wk: Str = h_lit("{\"wk\": {\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"t\"}}");
+    let h13: MigHost = mig_host_new();
+    h13 = h_fs_auth(h13, wk);
+    h13 = h_exists_cred(h13, h_lit("wk"), mig_empty_rows());
+    let cols13: Vec<Str> = mig_cols1("value");
+    let rest13: Str = mig_cat(h_lit("FROM kv WHERE key = "), mig_sql_text(h_lit("wellknown:sources")));
+    h13 = h_q_err(h13, &cols13, rest13, "kv q boom");
+    let r13: MigRes = mig_import_legacy_credentials_migration(h13, &ctx);
+    h_unit("import_kv_qerr", r13);
+}
+
+fn case_blob_id() {
+    h_case("is_blob_id");
+    let h: MigHost = mig_host_new();
+    let names: Vec<Str> = Vec::new();
+    names.push(h_lit("blob_0123456789abABCDEFGHIJKLMN"));
+    names.push(h_lit("blob_0123456789ABABCDEFGHIJKLMN"));
+    names.push(h_lit("blob_0123456789ababcdefghijklmn"));
+    names.push(h_lit("blob_0123456789abABCDEFGHIJKLM"));
+    names.push(h_lit("blob_0123456789abABCDEFGHIJKLMNO"));
+    names.push(h_lit("blob_0123456789abABCDEFGHIJKLM-"));
+    names.push(h_lit("blob_0123456789agABCDEFGHIJKLMN"));
+    names.push(h_lit("Blob_0123456789abABCDEFGHIJKLMN"));
+    names.push(h_lit("blob_0123456789abABCDEFGHIJKLMN "));
+    names.push(h_lit(""));
+    names.push(h_lit("blob_"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let v: Str = h_lit("false");
+        if mig_is_blob_id(names[i]) { v = h_lit("true"); };
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(names[i])), str_cat(h_lit("="), v)));
+        i = i + 1;
+    }
+    h_finish(&h);
+}
+
+fn h_png_head() -> Str {
+    return str_cat(h_bs8(137, 80, 78, 71, 13, 10, 26, 10), h_lit("...."));
+}
+
+fn h_blob_catalog_mix_fs(h: MigHost) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_dir(h, "/data/blobs");
+    h = h_file_mt(h, "/data/blobs/blob_0123456789abABCDEFGHIJKLMN", h_png_head(), 1700000000.25);
+    let e2: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/blob_ffffffffffffZZZZZZZZZZZZZZ"), 0, str_cat(h_bs3(255, 216, 255), str_cat(h_bs1(224), h_lit("...."))));
+    e2.mtime_bits = f64_to_bits(1700000000.5);
+    e2.size_override = 999;
+    h = mig_fs_put(h, e2);
+    h = h_file_mt(h, "/data/blobs/blob_000000000000aaaaaaaaaaaaaa", h_lit("hello"), 0.0);
+    return h_blob_catalog_mix_fs_c(h);
+}
+
+fn h_blob_catalog_mix_fs_c(h: MigHost) -> MigHost {
+    let e4: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/blob_111111111111bbbbbbbbbbbbbb"), 0, h_lit("x"));
+    e4.stat_err = h_lit("EACCES");
+    h = mig_fs_put(h, e4);
+    let e5: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/blob_222222222222cccccccccccccc"), 0, h_lit("x"));
+    e5.unreadable = true;
+    h = mig_fs_put(h, e5);
+    return h_blob_catalog_mix_fs_b(h);
+}
+
+fn h_blob_catalog_mix_fs_b(h: MigHost) -> MigHost {
+    h = h_dir(h, "/data/blobs/blob_333333333333dddddddddddddd");
+    h = h_file(h, "/data/blobs/notablob", h_lit("x"));
+    h = h_file(h, "/data/blobs/blob_short", h_lit("x"));
+    h = h_dir(h, "/data/blobs/sub");
+    h = h_file(h, "/data/blobs/sub/blob_444444444444eeeeeeeeeeeeee", h_lit("x"));
+    return h;
+}
+
+fn case_blob_catalog_mix_run() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    h = h_blob_catalog_mix_fs(h);
+    let r: MigRes = mig_blob_catalog(h, &ctx);
+    h_unit("blob_catalog_mix", r);
+}
+
+fn case_blob_catalog_mix_run_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    h2 = h_dir(h2, "/data");
+    let r2: MigRes = mig_blob_catalog(h2, &ctx);
+    h_unit("blob_catalog_nodir", r2);
+}
+
+fn case_blob_catalog_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_dir(h3, "/data");
+    h3 = h_dir(h3, "/data/blobs");
+    h3 = h_file_mt(h3, "/data/blobs/blob_0123456789abABCDEFGHIJKLMN", h_lit("hello"), 1.5);
+    h3 = h_fail_prefix(h3, "INSERT OR IGNORE INTO blob_v2", "ins boom");
+    let r3: MigRes = mig_blob_catalog(h3, &ctx);
+    h_unit("blob_catalog_exec_err", r3);
+}
+
+fn h_blob_heads() -> Vec<Str> {
+    let heads: Vec<Str> = Vec::new();
+    heads.push(h_lit("GIF89a...."));
+    heads.push(str_cat(h_lit("RIFF"), str_cat(h_bs4(36, 0, 0, 0), h_lit("WEBP...."))));
+    heads.push(str_cat(h_lit("RIFF"), str_cat(h_bs4(36, 0, 0, 0), h_lit("WAVE...."))));
+    heads.push(str_cat(h_lit("RIFF"), str_cat(h_bs4(36, 0, 0, 0), h_lit("AVI ...."))));
+    heads.push(str_cat(h_lit("RIFF"), str_cat(h_bs4(36, 0, 0, 0), h_lit("XXXX...."))));
+    heads.push(h_lit("%PDF-1.7...."));
+    heads.push(str_cat(h_bs4(0, 0, 0, 24), str_cat(h_lit("ftypavif"), str_cat(h_bs4(0, 0, 0, 0), h_lit("....")))));
+    heads.push(str_cat(h_bs4(0, 0, 0, 24), str_cat(h_lit("ftypmp42"), str_cat(h_bs4(0, 0, 0, 0), h_lit("....")))));
+    heads.push(h_lit(""));
+    heads.push(h_bs3(137, 80, 78));
+    let pad: Str = str_empty();
+    let pi: i64 = 0;
+    while pi < 92 { pad = str_cat(pad, h_lit("p")); pi = pi + 1; }
+    heads.push(str_cat(h_bs8(137, 80, 78, 71, 13, 10, 26, 10), pad));
+    return heads;
+}
+
+fn case_blob_catalog_2b() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    h4 = h_dir(h4, "/data");
+    h4 = h_dir(h4, "/data/blobs");
+    let heads: Vec<Str> = h_blob_heads();
+    let hexd: Str = h_lit("0123456789abcdef");
+    let i: i64 = 0;
+    while i < len(heads) {
+        let suffix: Str = str_empty();
+        let d: i64 = 11;
+        while d >= 0 {
+            let nib: i64 = (i >> (d * 4)) & 15;
+            suffix = str_cat(suffix, str_sub(hexd, nib as u64, 1));
+            d = d - 1;
+        }
+        let path: Str = str_cat(h_lit("/data/blobs/blob_"), str_cat(suffix, h_lit("ABCDEFGHIJKLMN")));
+        let e: MigFsEntry = mig_fs_entry(path, 0, heads[i]);
+        e.mtime_bits = f64_to_bits(i as f64);
+        h4 = mig_fs_put(h4, e);
+        i = i + 1;
+    }
+    let r4: MigRes = mig_blob_catalog(h4, &ctx);
+    h_unit("blob_catalog_heads", r4);
+}
+
+fn h_blob_file(h: MigHost, name: string, content: Str) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_dir(h, "/data/blobs");
+    h = h_file(h, name, content);
+    return h;
+}
+
+fn h_blob_hash_basic_rows() -> Vec<MigRow> {
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("id1"));
+    rows.push(h_row_n());
+    rows.push(h_row_s("missing"));
+    rows.push(h_row_s("id3"));
+    rows.push(h_row_ss("zz", "yy"));
+    return rows;
+}
+
+fn case_blob_hash() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    h = h_dir(h, "/data");
+    h = h_dir(h, "/data/blobs");
+    h = h_file(h, "/data/blobs/id1", h_lit("abc"));
+    h = h_file(h, "/data/blobs/id3", h_lit(""));
+    h = h_blob_v2_q(h, h_blob_hash_basic_rows());
+    let r: MigRes = mig_blob_hash(h, &ctx);
+    h_unit("blob_hash_basic", r);
+}
+
+fn case_blob_hash_1b() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let big: Str = str_empty();
+    let bi: i64 = 0;
+    while bi < 4375 { big = str_cat(big, h_lit("0123456789abcdef")); bi = bi + 1; }
+    h2 = h_blob_file(h2, "/data/blobs/big", big);
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("big"));
+    h2 = h_blob_v2_q(h2, rows2);
+    let r2: MigRes = mig_blob_hash(h2, &ctx);
+    h_unit("blob_hash_big", r2);
+}
+
+fn case_blob_hash_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_blob_file(h3, "/data/blobs/id1", h_lit("abc"));
+    h3 = h_file(h3, "/data/blobs/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", h_lit("old"));
+    let rows3: Vec<MigRow> = Vec::new();
+    rows3.push(h_row_s("id1"));
+    h3 = h_blob_v2_q(h3, rows3);
+    let r3: MigRes = mig_blob_hash(h3, &ctx);
+    h_unit("blob_hash_link_exist", r3);
+}
+
+fn case_blob_hash_2b() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    h4 = h_dir(h4, "/data");
+    h4 = h_dir(h4, "/data/blobs");
+    let e4: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/id1"), 0, h_lit("abc"));
+    e4.link_err = h_lit("EACCES");
+    h4 = mig_fs_put(h4, e4);
+    let rows4: Vec<MigRow> = Vec::new();
+    rows4.push(h_row_s("id1"));
+    h4 = h_blob_v2_q(h4, rows4);
+    let r4: MigRes = mig_blob_hash(h4, &ctx);
+    h_unit("blob_hash_link_fallback", r4);
+}
+
+fn case_blob_hash_3() {
+    let ctx: MigCtx = h_ctx();
+    let h5: MigHost = mig_host_new();
+    h5 = h_dir(h5, "/data");
+    let d5: MigFsEntry = mig_fs_entry(h_lit("/data/blobs"), 1, h_lit(""));
+    d5.readonly = true;
+    h5 = mig_fs_put(h5, d5);
+    let e5: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/id1"), 0, h_lit("abc"));
+    e5.link_err = h_lit("EACCES");
+    h5 = mig_fs_put(h5, e5);
+    let rows5: Vec<MigRow> = Vec::new();
+    rows5.push(h_row_s("id1"));
+    h5 = h_blob_v2_q(h5, rows5);
+    let r5: MigRes = mig_blob_hash(h5, &ctx);
+    h_unit("blob_hash_link_fallback_ro", r5);
+}
+
+fn case_blob_hash_3b() {
+    let ctx: MigCtx = h_ctx();
+    let h6: MigHost = mig_host_new();
+    h6 = h_dir(h6, "/data");
+    h6 = h_dir(h6, "/data/blobs");
+    let e6: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/id1"), 0, h_lit("abc"));
+    e6.link_err = h_lit("EACCES");
+    h6 = mig_fs_put(h6, e6);
+    h6.rename_fails.push(MigRenameFail { from_path: h_lit("/data/blobs/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.id1.part"), to_path: h_lit("/data/blobs/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), err: h_lit("EACCES") });
+    let rows6: Vec<MigRow> = Vec::new();
+    rows6.push(h_row_s("id1"));
+    h6 = h_blob_v2_q(h6, rows6);
+    let r6: MigRes = mig_blob_hash(h6, &ctx);
+    h_unit("blob_hash_rename_err", r6);
+}
+
+fn case_blob_hash_4() {
+    let ctx: MigCtx = h_ctx();
+    let h7: MigHost = mig_host_new();
+    h7 = h_fail_prefix(h7, "\n        CREATE TABLE IF NOT EXISTS `__new_blob_v2`", "create boom");
+    let r7: MigRes = mig_blob_hash(h7, &ctx);
+    h_unit("blob_hash_create_err", r7);
+}
+
+fn case_blob_hash_4_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h8: MigHost = mig_host_new();
+    h8 = h_blob_file(h8, "/data/blobs/id1", h_lit("abc"));
+    let rows8: Vec<MigRow> = Vec::new();
+    rows8.push(h_row_s("id1"));
+    h8 = h_blob_v2_q(h8, rows8);
+    h8 = h_fail_prefix(h8, "INSERT INTO __new_blob_v2", "ins boom");
+    let r8: MigRes = mig_blob_hash(h8, &ctx);
+    h_unit("blob_hash_insert_err", r8);
+}
+
+fn case_blob_hash_5() {
+    let ctx: MigCtx = h_ctx();
+    let h9: MigHost = mig_host_new();
+    let cols9: Vec<Str> = mig_cols1("id");
+    h9 = h_q_err(h9, &cols9, h_lit("FROM blob_v2"), "q boom");
+    let r9: MigRes = mig_blob_hash(h9, &ctx);
+    h_unit("blob_hash_qerr", r9);
+}
+
+fn case_blob_hash_5_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h10: MigHost = mig_host_new();
+    h10 = h_blob_file(h10, "/data/blobs/id1", h_lit("abc"));
+    let rows10: Vec<MigRow> = Vec::new();
+    rows10.push(h_row_s("id1"));
+    h10 = h_blob_v2_q(h10, rows10);
+    h10 = h_fail_exact(h10, "DROP TABLE `blob_v2`;", "drop boom");
+    let r10: MigRes = mig_blob_hash(h10, &ctx);
+    h_unit("blob_hash_drop_err", r10);
+}
+
+fn case_cleanup() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    h = h_dir(h, "/data");
+    h = h_dir(h, "/data/blobs");
+    h = h_file(h, "/data/blobs/a", h_lit("1"));
+    h = h_file(h, "/data/blobs/c", h_lit("3"));
+    let rows: Vec<MigRow> = Vec::new();
+    rows.push(h_row_s("a"));
+    rows.push(h_row_s("b"));
+    rows.push(h_row_s("c"));
+    h = h_blob_v2_q(h, rows);
+    let r: MigRes = mig_blob_hash_cleanup(h, &ctx);
+    h_unit("cleanup_basic", r);
+}
+
+fn case_cleanup_1b() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    h2 = h_dir(h2, "/data");
+    h2 = h_dir(h2, "/data/blobs");
+    let e2: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/a"), 0, h_lit("1"));
+    e2.unlink_err = h_lit("EACCES");
+    h2 = mig_fs_put(h2, e2);
+    h2 = h_file(h2, "/data/blobs/b", h_lit("2"));
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("a"));
+    rows2.push(h_row_s("b"));
+    h2 = h_blob_v2_q(h2, rows2);
+    let r2: MigRes = mig_blob_hash_cleanup(h2, &ctx);
+    h_unit("cleanup_err", r2);
+}
+
+fn case_cleanup_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    h3 = h_dir(h3, "/data");
+    h3 = h_dir(h3, "/data/blobs");
+    h3 = h_dir(h3, "/data/blobs/d");
+    let rows3: Vec<MigRow> = Vec::new();
+    rows3.push(h_row_s("d"));
+    h3 = h_blob_v2_q(h3, rows3);
+    let r3: MigRes = mig_blob_hash_cleanup(h3, &ctx);
+    h_unit("cleanup_dir", r3);
+}
+
+fn case_cleanup_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    let cols4: Vec<Str> = mig_cols1("id");
+    h4 = h_q_err(h4, &cols4, h_lit("FROM blob_v2"), "q boom");
+    let r4: MigRes = mig_blob_hash_cleanup(h4, &ctx);
+    h_unit("cleanup_qerr", r4);
+}
+
+fn case_session_asset() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    h = h_draft_q(h, mig_empty_rows());
+    let r: MigRes = mig_session_asset(h, &ctx);
+    h_unit("session_asset_nodraft", r);
+}
+
+fn case_session_asset_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("x"));
+    h2 = h_draft_q(h2, rows2);
+    let cols2: Vec<MigRow> = Vec::new();
+    cols2.push(h_row_s("id"));
+    h2 = h_pragma(h2, "automation", cols2);
+    let r2: MigRes = mig_session_asset(h2, &ctx);
+    h_unit("session_asset_draft_notimeout", r2);
+}
+
+fn case_session_asset_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    let rows3: Vec<MigRow> = Vec::new();
+    rows3.push(h_row_s("x"));
+    h3 = h_draft_q(h3, rows3);
+    let cols3: Vec<MigRow> = Vec::new();
+    cols3.push(h_row_s("timeout"));
+    h3 = h_pragma(h3, "automation", cols3);
+    let r3: MigRes = mig_session_asset(h3, &ctx);
+    h_unit("session_asset_draft_timeout", r3);
+}
+
+fn case_session_asset_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    let rows4: Vec<MigRow> = Vec::new();
+    rows4.push(h_row_s("x"));
+    h4 = h_draft_q(h4, rows4);
+    h4 = h_fail_exact(h4, "DROP TABLE IF EXISTS session_asset;", "drop boom");
+    let r4: MigRes = mig_session_asset(h4, &ctx);
+    h_unit("session_asset_drop_err", r4);
+}
+
+fn case_session_asset_3() {
+    let ctx: MigCtx = h_ctx();
+    let h5: MigHost = mig_host_new();
+    let rows5: Vec<MigRow> = Vec::new();
+    rows5.push(h_row_s("x"));
+    h5 = h_draft_q(h5, rows5);
+    h5 = h_pragma_err(h5, "automation", "cols boom");
+    let r5: MigRes = mig_session_asset(h5, &ctx);
+    h_unit("session_asset_cols_err", r5);
+}
+
+fn case_session_asset_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h6: MigHost = mig_host_new();
+    let cols6: Vec<Str> = mig_cols1("id");
+    h6 = h_q_err(h6, &cols6, h_lit("FROM migration WHERE id IN ('20261210185440_session_asset', '20261211110435_session_asset')"), "draft boom");
+    let r6: MigRes = mig_session_asset(h6, &ctx);
+    h_unit("session_asset_draft_err", r6);
+}
+
+fn h_mig_at(i: i64) -> Mig {
+    let all: Vec<Mig> = mig_all();
+    return all[i];
+}
+
+fn case_execute_apply_one() {
+    let ctx: MigCtx = h_ctx();
+    let h: MigHost = mig_host_new();
+    let m1: Mig = h_mig_at(1);
+    let r: MigRes = mig_execute(h, &ctx, &m1);
+    h_unit("execute_stmt", r);
+}
+
+fn case_execute_apply_one_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("name"));
+    h2 = h_pragma(h2, "workspace", rows2);
+    let m10: Mig = h_mig_at(10);
+    let r2: MigRes = mig_execute(h2, &ctx, &m10);
+    h_unit("execute_imp", r2);
+}
+
+fn case_execute_apply_one_2() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h3: MigHost = mig_host_new();
+    let r3: MigRes = mig_apply_one(h3, &ctx, &m4);
+    h_unit("apply_one_fk", r3);
+}
+
+fn case_execute_apply_one_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let m10: Mig = h_mig_at(10);
+    let h4: MigHost = mig_host_new();
+    let rows4: Vec<MigRow> = Vec::new();
+    rows4.push(h_row_s("name"));
+    h4 = h_pragma(h4, "workspace", rows4);
+    let r4: MigRes = mig_apply_one(h4, &ctx, &m10);
+    h_unit("apply_one_fkoff", r4);
+}
+
+fn case_execute_apply_one_3() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h5: MigHost = mig_host_new();
+    h5 = h_fail_exact(h5, "CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`);", "stmt boom");
+    let r5: MigRes = mig_apply_one(h5, &ctx, &m4);
+    h_unit("apply_one_stmt_err", r5);
+}
+
+fn case_execute_apply_one_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let h6: MigHost = mig_host_new();
+    h6 = h_fail_exact(h6, "BEGIN IMMEDIATE;", "begin boom");
+    let r6: MigRes = mig_apply_one(h6, &ctx, &m4);
+    h_unit("apply_one_begin_err", r6);
+}
+
+fn case_execute_apply_one_4() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h7: MigHost = mig_host_new();
+    h7 = h_fail_exact(h7, "COMMIT;", "commit boom");
+    let r7: MigRes = mig_apply_one(h7, &ctx, &m4);
+    h_unit("apply_one_commit_err", r7);
+}
+
+fn case_execute_apply_one_4_s2() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let h8: MigHost = mig_host_new();
+    h8 = h_fail_prefix(h8, "INSERT INTO \"migration\"", "journal boom");
+    let r8: MigRes = mig_apply_one(h8, &ctx, &m4);
+    h_unit("apply_one_journal_err", r8);
+}
+
+fn case_execute_apply_one_5() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h9: MigHost = mig_host_new();
+    h9 = h_fail_exact(h9, "CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`);", "stmt boom");
+    h9 = h_fail_exact(h9, "ROLLBACK;", "rb boom");
+    let r9: MigRes = mig_apply_one(h9, &ctx, &m4);
+    h_unit("apply_one_rollback_err", r9);
+}
+
+fn case_execute_apply_one_5_s2() {
+    let ctx: MigCtx = h_ctx();
+    let m10: Mig = h_mig_at(10);
+    let h10: MigHost = mig_host_new();
+    let rows10: Vec<MigRow> = Vec::new();
+    rows10.push(h_row_s("name"));
+    h10 = h_pragma(h10, "workspace", rows10);
+    h10 = h_fail_exact(h10, "PRAGMA foreign_keys = ON;", "on boom");
+    let r10: MigRes = mig_apply_one(h10, &ctx, &m10);
+    h_unit("apply_one_fkoff_on_err", r10);
+}
+
+fn case_execute_apply_one_6() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h11: MigHost = mig_host_new();
+    h11 = h_fail_exact(h11, "PRAGMA foreign_keys = OFF;", "off boom");
+    let r11: MigRes = mig_apply_one(h11, &ctx, &m10);
+    h_unit("apply_one_fkoff_off_err", r11);
+}
+
+fn case_execute_apply_one_6_s2() {
+    let ctx: MigCtx = h_ctx();
+    let m10: Mig = h_mig_at(10);
+    let h12: MigHost = mig_host_new();
+    h12 = h_pragma(h12, "workspace", mig_empty_rows());
+    h12 = h_fail_exact(h12, "DROP TABLE `workspace`;", "stmt boom");
+    h12 = h_fail_exact(h12, "PRAGMA foreign_keys = ON;", "on boom");
+    let r12: MigRes = mig_apply_one(h12, &ctx, &m10);
+    h_unit("apply_one_fkoff_stmt_err_on_err", r12);
+}
+
+fn case_execute_apply_one_7() {
+    let ctx: MigCtx = h_ctx();
+    let m4: Mig = h_mig_at(4);
+    let m10: Mig = h_mig_at(10);
+    let h13: MigHost = mig_host_new();
+    h13 = h_dir(h13, "/data");
+    let d13: MigFsEntry = mig_fs_entry(h_lit("/data/blobs"), 1, h_lit(""));
+    d13.readonly = true;
+    h13 = mig_fs_put(h13, d13);
+    let e13: MigFsEntry = mig_fs_entry(h_lit("/data/blobs/id1"), 0, h_lit("abc"));
+    e13.link_err = h_lit("EACCES");
+    h13 = mig_fs_put(h13, e13);
+    let rows13: Vec<MigRow> = Vec::new();
+    rows13.push(h_row_s("id1"));
+    h13 = h_blob_v2_q(h13, rows13);
+    let m69: Mig = h_mig_at(69);
+    let r13: MigRes = mig_apply_one(h13, &ctx, &m69);
+    h_unit("apply_one_exc", r13);
+}
+
+fn h_apply_unit(id: string, r: MigStrsRes) {
+    h_case(id);
+    h_res_strs(&r);
+    h_finish(&r.host);
+}
+
+fn h_seq2(a: Vec<MigRow>, b: Vec<MigRow>) -> Vec<Vec<MigRow>> {
+    let seq: Vec<Vec<MigRow>> = Vec::new();
+    seq.push(a);
+    seq.push(b);
+    return seq;
+}
+
+fn h_seq1(a: Vec<MigRow>) -> Vec<Vec<MigRow>> {
+    let seq: Vec<Vec<MigRow>> = Vec::new();
+    seq.push(a);
+    return seq;
+}
+
+fn case_apply() {
+    let h: MigHost = mig_host_new();
+    h = h_completed_seq(h, h_seq2(mig_empty_rows(), mig_empty_rows()));
+    h = h_has_drizzle(h, mig_empty_rows());
+    h = h_apply_scripts(h);
+    h = h_dir(h, "/data");
+    let r: MigStrsRes = mig_apply(h, false, h_lit(""));
+    h_apply_unit("apply_fresh", r);
+}
+
+fn case_apply_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let rows2: Vec<MigRow> = Vec::new();
+    rows2.push(h_row_s("20260127222353_familiar_lady_ursula"));
+    rows2.push(h_row_s("20260211171708_add_project_commands"));
+    rows2.push(h_row_s("20260213144116_wakeful_the_professor"));
+    rows2.push(h_row_s("unknown_id"));
+    rows2.push(h_row_n());
+    rows2.push(h_row_ss("a", "b"));
+    h2 = h_completed_seq(h2, h_seq1(rows2));
+    h2 = h_apply_scripts(h2);
+    h2 = h_dir(h2, "/data");
+    let r2: MigStrsRes = mig_apply(h2, false, h_lit(""));
+    h_apply_unit("apply_partial", r2);
+}
+
+fn h_dc3_rows() -> Vec<MigRow> {
+    let dc3: Vec<MigRow> = Vec::new();
+    dc3.push(h_row_s("id"));
+    dc3.push(h_row_s("name"));
+    dc3.push(h_row_s("created_at"));
+    return dc3;
+}
+
+fn case_apply_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    let done3: Vec<MigRow> = Vec::new();
+    done3.push(h_row_s("20260127222353_familiar_lady_ursula"));
+    done3.push(h_row_s("20260211171708_add_project_commands"));
+    h3 = h_completed_seq(h3, h_seq2(mig_empty_rows(), done3));
+    let hd3: Vec<MigRow> = Vec::new();
+    hd3.push(h_row_s("__drizzle_migrations"));
+    h3 = h_has_drizzle(h3, hd3);
+    h3 = h_pragma(h3, "__drizzle_migrations", h_dc3_rows());
+    h3 = h_apply_scripts(h3);
+    h3 = h_dir(h3, "/data");
+    let r3: MigStrsRes = mig_apply(h3, false, h_lit(""));
+    h_apply_unit("apply_seed_named", r3);
+}
+
+fn h_erows4() -> Vec<MigRow> {
+    let erows4: Vec<MigRow> = Vec::new();
+    erows4.push(h_row_ss("1700000000000", "20260127222353"));
+    erows4.push(h_row_ns("2026"));
+    erows4.push(h_row_sn("1700000001000"));
+    erows4.push(h_row_s("1700000002000"));
+    erows4.push(h_row_sss("1700000003000", "20260211171708", "extra"));
+    erows4.push(h_row_ss("1700000004000", "20260410174513"));
+    return erows4;
+}
+
+fn h_done4_rows() -> Vec<MigRow> {
+    let done4: Vec<MigRow> = Vec::new();
+    done4.push(h_row_s("20260127222353_familiar_lady_ursula"));
+    done4.push(h_row_s("20260410174513_workspace-name"));
+    return done4;
+}
+
+fn h_seed_ts_scripts(h: MigHost) -> MigHost {
+    h = h_completed_seq(h, h_seq2(mig_empty_rows(), h_done4_rows()));
+    let hd4: Vec<MigRow> = Vec::new();
+    hd4.push(h_row_s("x"));
+    h = h_has_drizzle(h, hd4);
+    let dc4: Vec<MigRow> = Vec::new();
+    dc4.push(h_row_s("id"));
+    dc4.push(h_row_s("created_at"));
+    h = h_pragma(h, "__drizzle_migrations", dc4);
+    return h;
+}
+
+fn case_apply_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    h4 = h_seed_ts_scripts(h4);
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    h4 = h_q(h4, &cols4, h_lit("FROM \"__drizzle_migrations\" WHERE created_at IS NOT NULL"), h_erows4());
+    h4 = h_apply_scripts(h4);
+    h4 = h_dir(h4, "/data");
+    let r4: MigStrsRes = mig_apply(h4, false, h_lit(""));
+    h_apply_unit("apply_seed_ts", r4);
+}
+
+fn case_apply_3() {
+    let ctx: MigCtx = h_ctx();
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let h5: MigHost = mig_host_new();
+    h5 = h_completed_seq(h5, h_seq1(mig_empty_rows()));
+    let hd5: Vec<MigRow> = Vec::new();
+    hd5.push(h_row_s("x"));
+    h5 = h_has_drizzle(h5, hd5);
+    let dc5: Vec<MigRow> = Vec::new();
+    dc5.push(h_row_s("id"));
+    h5 = h_pragma(h5, "__drizzle_migrations", dc5);
+    let erows5: Vec<MigRow> = Vec::new();
+    erows5.push(h_row_ss("1700000000000", "19990101000000"));
+    h5 = h_q(h5, &cols4, h_lit("FROM \"__drizzle_migrations\" WHERE created_at IS NOT NULL"), erows5);
+    let r5: MigStrsRes = mig_apply(h5, false, h_lit(""));
+    h_apply_unit("apply_seed_ts_nomatch", r5);
+}
+
+fn case_apply_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let h6: MigHost = mig_host_new();
+    h6 = h_completed_seq(h6, h_seq1(mig_empty_rows()));
+    let hd6: Vec<MigRow> = Vec::new();
+    hd6.push(h_row_s("x"));
+    h6 = h_has_drizzle(h6, hd6);
+    let dc6: Vec<MigRow> = Vec::new();
+    dc6.push(h_row_s("id"));
+    h6 = h_pragma(h6, "__drizzle_migrations", dc6);
+    let erows6: Vec<MigRow> = Vec::new();
+    erows6.push(h_row_ss("1700000000000", "20260127222353_familiar_lady_ursula"));
+    h6 = h_q(h6, &cols4, h_lit("FROM \"__drizzle_migrations\" WHERE created_at IS NOT NULL"), erows6);
+    let r6: MigStrsRes = mig_apply(h6, false, h_lit(""));
+    h_apply_unit("apply_seed_ts_fullid", r6);
+}
+
+fn case_apply_4() {
+    let ctx: MigCtx = h_ctx();
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let h7: MigHost = mig_host_new();
+    h7 = h_completed_seq(h7, h_seq1(mig_empty_rows()));
+    let hd7: Vec<MigRow> = Vec::new();
+    hd7.push(h_row_s("x"));
+    h7 = h_has_drizzle(h7, hd7);
+    let dc7: Vec<MigRow> = Vec::new();
+    dc7.push(h_row_s("name"));
+    h7 = h_pragma(h7, "__drizzle_migrations", dc7);
+    h7 = h_fail_prefix(h7, "INSERT OR IGNORE INTO \"migration\" (id, time_completed) SELECT", "seed boom");
+    let r7: MigStrsRes = mig_apply(h7, false, h_lit(""));
+    h_apply_unit("apply_seed_named_err", r7);
+}
+
+fn case_apply_4_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h8: MigHost = mig_host_new();
+    h8 = h_fail_exact(h8, "CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);", "journal boom");
+    let r8: MigStrsRes = mig_apply(h8, false, h_lit(""));
+    h_apply_unit("apply_journal_create_err", r8);
+}
+
+fn case_apply_5() {
+    let ctx: MigCtx = h_ctx();
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let h9: MigHost = mig_host_new();
+    let cols9: Vec<Str> = mig_cols1("id");
+    h9 = h_q_err(h9, &cols9, h_lit("FROM \"migration\""), "completed boom");
+    let r9: MigStrsRes = mig_apply(h9, false, h_lit(""));
+    h_apply_unit("apply_completed_err", r9);
+}
+
+fn case_apply_5_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h10: MigHost = mig_host_new();
+    h10 = h_completed_seq(h10, h_seq1(mig_empty_rows()));
+    let cols10: Vec<Str> = mig_cols1("name");
+    h10 = h_q_err(h10, &cols10, h_lit("FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'"), "seed q boom");
+    let r10: MigStrsRes = mig_apply(h10, false, h_lit(""));
+    h_apply_unit("apply_seed_qerr", r10);
+}
+
+fn case_apply_6() {
+    let ctx: MigCtx = h_ctx();
+    let cols4: Vec<Str> = Vec::new();
+    cols4.push(h_lit("created_at"));
+    cols4.push(h_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let h11: MigHost = mig_host_new();
+    h11 = h_completed_seq(h11, h_seq2(mig_empty_rows(), mig_empty_rows()));
+    h11 = h_has_drizzle(h11, mig_empty_rows());
+    h11 = h_apply_scripts(h11);
+    h11 = h_dir(h11, "/data");
+    h11 = h_fail_exact(h11, "ALTER TABLE `workspace` DROP COLUMN `config`;", "mid boom");
+    let r11: MigStrsRes = mig_apply(h11, false, h_lit(""));
+    h_apply_unit("apply_mid_fail", r11);
+}
+
+fn h_completed_except(skip: Str) -> Vec<MigRow> {
+    let ids: Vec<Str> = mig_ids();
+    let rows: Vec<MigRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        if !mig_eq(ids[i], skip) {
+            let cells: Vec<Option<Str>> = Vec::new();
+            cells.push(Some(ids[i]));
+            rows.push(h_row(cells));
+        };
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn case_apply_dirs() {
+    let h: MigHost = mig_host_new();
+    h = h_completed_seq(h, h_seq1(h_completed_except(h_lit("20260805200742_import_legacy_credentials"))));
+    h = h_fs_auth(h, h_lit("{\"a1\": {\"type\":\"api\",\"key\":\"k1\"}}"));
+    h = h_exists_cred(h, h_lit("a1"), mig_empty_rows());
+    let r: MigStrsRes = mig_apply(h, false, h_lit(""));
+    h_apply_unit("apply_default_dir", r);
+}
+
+fn case_apply_dirs_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    h2 = h_completed_seq(h2, h_seq1(h_completed_except(h_lit("20260805200742_import_legacy_credentials"))));
+    h2 = h_dir(h2, "/other");
+    h2 = h_file(h2, "/other/auth.json", h_lit("{\"a1\": {\"type\":\"api\",\"key\":\"k1\"}}"));
+    h2 = h_exists_cred(h2, h_lit("a1"), mig_empty_rows());
+    let r2: MigStrsRes = mig_apply(h2, true, h_lit("/other"));
+    h_apply_unit("apply_explicit_dir", r2);
+}
+
+fn case_units() {
+    let ctx: MigCtx = h_ctx();
+    h_case("concat_cases");
+    let h: MigHost = mig_host_new();
+    let pairs_a: Vec<Str> = Vec::new();
+    let pairs_b: Vec<Str> = Vec::new();
+    pairs_a.push(h_lit("")); pairs_b.push(h_lit("x"));
+    pairs_a.push(h_lit(".")); pairs_b.push(h_lit("x"));
+    pairs_a.push(h_lit("a/")); pairs_b.push(h_lit("x"));
+    pairs_a.push(h_lit("a")); pairs_b.push(h_lit("/x"));
+    pairs_a.push(h_lit("a")); pairs_b.push(h_lit(""));
+    pairs_a.push(h_lit("/")); pairs_b.push(h_lit("x"));
+    pairs_a.push(h_lit("a//")); pairs_b.push(h_lit("x"));
+    pairs_a.push(h_lit("")); pairs_b.push(h_lit("/x"));
+    pairs_a.push(h_lit("data")); pairs_b.push(h_lit("auth.json"));
+    pairs_a.push(h_lit("data/")); pairs_b.push(h_lit("blobs"));
+    let i: i64 = 0;
+    while i < len(pairs_a) {
+        h_line(str_cat(str_cat(str_cat(h_lit("val "), h_esc(pairs_a[i])), str_cat(h_lit("|"), h_esc(pairs_b[i]))), str_cat(h_lit("="), h_esc(mig_concat(pairs_a[i], pairs_b[i])))));
+        i = i + 1;
+    }
+    h_finish(&h);
+    h_case("basename_cases");
+}
+
+fn case_units_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h2: MigHost = mig_host_new();
+    let paths: Vec<Str> = Vec::new();
+    paths.push(h_lit(""));
+    paths.push(h_lit("/"));
+    paths.push(h_lit("a"));
+    paths.push(h_lit("a/b"));
+    paths.push(h_lit("a/b/"));
+    paths.push(h_lit("/a/b"));
+    paths.push(h_lit("a//b"));
+    paths.push(h_lit("//"));
+    paths.push(h_lit("a/b//"));
+    paths.push(h_lit("."));
+    paths.push(h_lit(".."));
+    paths.push(h_lit("a/."));
+    let j: i64 = 0;
+    while j < len(paths) {
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(paths[j])), str_cat(h_lit("="), h_esc(mig_basename(paths[j])))));
+        j = j + 1;
+    }
+    h_finish(&h2);
+    h_case("legacy_method_cases");
+}
+
+fn case_units_2() {
+    let ctx: MigCtx = h_ctx();
+    let h3: MigHost = mig_host_new();
+    let mids: Vec<Str> = Vec::new();
+    mids.push(h_lit("openai"));
+    mids.push(h_lit("github-copilot"));
+    mids.push(h_lit("opencode"));
+    mids.push(h_lit("xai"));
+    mids.push(h_lit("OpenAI"));
+    mids.push(h_lit("openai2"));
+    mids.push(h_lit(""));
+    let k: i64 = 0;
+    while k < len(mids) {
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(mids[k])), str_cat(h_lit("="), h_esc(mig_legacy_method_id(mids[k])))));
+        k = k + 1;
+    }
+    h_finish(&h3);
+    h_case("strip_slashes_cases");
+}
+
+fn case_units_2_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h4: MigHost = mig_host_new();
+    let vals: Vec<Str> = Vec::new();
+    vals.push(h_lit("a/b/"));
+    vals.push(h_lit("/"));
+    vals.push(h_lit("a"));
+    vals.push(h_lit("///"));
+    vals.push(h_lit("a///b///"));
+    vals.push(h_lit(""));
+    let m: i64 = 0;
+    while m < len(vals) {
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(vals[m])), str_cat(h_lit("="), h_esc(mig_strip_trailing_slashes(vals[m])))));
+        m = m + 1;
+    }
+    h_finish(&h4);
+    h_case("sql_text_cases");
+}
+
+fn case_units_3() {
+    let ctx: MigCtx = h_ctx();
+    let h5: MigHost = mig_host_new();
+    let svals: Vec<Str> = Vec::new();
+    svals.push(h_lit(""));
+    svals.push(h_lit("a"));
+    svals.push(h_lit("a'b"));
+    svals.push(h_bs3(0, 255, 65));
+    svals.push(h_lit("2026"));
+    let s5: Str = svals[3];
+    svals[3] = mig_sub(s5, 0, 2);
+    let q: i64 = 0;
+    while q < len(svals) {
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(svals[q])), str_cat(h_lit("="), h_esc(mig_sql_text(svals[q])))));
+        q = q + 1;
+    }
+    h_finish(&h5);
+    h_case("completed_ids_filter");
+}
+
+fn case_units_3_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h6: MigHost = mig_host_new();
+    let rows6: Vec<MigRow> = Vec::new();
+    rows6.push(h_row_s("a"));
+    rows6.push(h_row_n());
+    rows6.push(h_row_ss("b", "c"));
+    rows6.push(h_row_empty());
+    rows6.push(h_row_s(""));
+    let cols6: Vec<Str> = mig_cols1("id");
+    h6 = h_q(h6, &cols6, h_lit("FROM \"migration\""), rows6);
+    let r6: MigStrsRes = mig_completed_ids(h6, &ctx);
+    let r6_kind: i64 = r6.kind;
+    let r6_items: Vec<Str> = r6.items;
+    let r6_err: Str = r6.err;
+    h6 = r6.host;
+    if r6_kind == 0 {
+        let t: i64 = 0;
+        while t < len(r6_items) {
+            h_line(str_cat(h_lit("val "), h_esc(r6_items[t])));
+            t = t + 1;
+        }
+    } else {
+        h_line(str_cat(h_lit("res err "), h_esc(r6_err)));
+    };
+    h_finish(&h6);
+    h_case("table_columns_filter");
+}
+
+fn case_units_4() {
+    let ctx: MigCtx = h_ctx();
+    let h7: MigHost = mig_host_new();
+    let rows7: Vec<MigRow> = Vec::new();
+    rows7.push(h_row_s("a"));
+    rows7.push(h_row_n());
+    rows7.push(h_row_ss("b", "c"));
+    rows7.push(h_row_empty());
+    rows7.push(h_row_s(""));
+    h7 = h_pragma(h7, "t", rows7);
+    let r7: MigStrsRes = mig_table_columns(h7, &ctx, h_lit("t"));
+    let r7_kind: i64 = r7.kind;
+    let r7_items: Vec<Str> = r7.items;
+    let r7_err: Str = r7.err;
+    h7 = r7.host;
+    if r7_kind == 0 {
+        let t2: i64 = 0;
+        while t2 < len(r7_items) {
+            h_line(str_cat(h_lit("val "), h_esc(r7_items[t2])));
+            t2 = t2 + 1;
+        }
+    } else {
+        h_line(str_cat(h_lit("res err "), h_esc(r7_err)));
+    };
+    h_finish(&h7);
+    h_case("exists_row_err");
+}
+
+fn case_units_4_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h8: MigHost = mig_host_new();
+    let cols8: Vec<Str> = mig_cols1("1");
+    h8 = h_q_err(h8, &cols8, h_lit("FROM x"), "exists boom");
+    let r8: MigBoolRes = mig_exists_row(h8, &ctx, &cols8, h_lit("FROM x"));
+    let r8_kind: i64 = r8.kind;
+    let r8_value: bool = r8.value;
+    let r8_err: Str = r8.err;
+    h8 = r8.host;
+    if r8_kind == 0 {
+        let v8: Str = h_lit("false");
+        if r8_value { v8 = h_lit("true"); };
+        h_line(str_cat(h_lit("val "), v8));
+    } else {
+        h_line(str_cat(h_lit("res err "), h_esc(r8_err)));
+    };
+    h_finish(&h8);
+}
+
+fn case_units_5() {
+    let ctx: MigCtx = h_ctx();
+    let h9: MigHost = mig_host_new();
+    let empty_stmts: Vec<Str> = Vec::new();
+    let r9: MigRes = mig_run_statements(h9, &ctx, &empty_stmts);
+    h_unit("run_statements_empty", r9);
+    h_case("hash_file_direct");
+}
+
+fn case_units_5_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h10: MigHost = mig_host_new();
+    h10 = h_dir(h10, "/data");
+    h10 = h_file(h10, "/data/f1", h_lit("abc"));
+    h10 = h_dir(h10, "/data/d1");
+    let hpaths: Vec<Str> = Vec::new();
+    hpaths.push(h_lit("/data/f1"));
+    hpaths.push(h_lit("/data/missing"));
+    hpaths.push(h_lit("/data/d1"));
+    let u: i64 = 0;
+    while u < len(hpaths) {
+        let hr: MigHashRes = mig_hash_file(h10, hpaths[u]);
+        let hr_ok: bool = hr.ok;
+        let hr_hash: Str = hr.hash;
+        h10 = hr.host;
+        let tag: Str = h_lit("");
+        if hr_ok {
+            tag = str_cat(h_lit("ok:"), hr_hash);
+        } else {
+            tag = h_lit("sys_error");
+        };
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(hpaths[u])), str_cat(h_lit("="), h_esc(tag))));
+        u = u + 1;
+    }
+    h_finish(&h10);
+    h_case("copy_file_direct");
+}
+
+fn h_units6_fs(h: MigHost) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_file(h, "/data/f1", h_lit("abc"));
+    h = h_dir(h, "/data/d1");
+    let ro11: MigFsEntry = mig_fs_entry(h_lit("/data/ro"), 1, h_lit(""));
+    ro11.readonly = true;
+    h = mig_fs_put(h, ro11);
+    return h;
+}
+
+fn case_units_6() {
+    let ctx: MigCtx = h_ctx();
+    let h11: MigHost = mig_host_new();
+    h11 = h_units6_fs(h11);
+    h11 = h_copy_attempt(h11, "/data/f1", "/data/f2");
+    h11 = h_copy_attempt(h11, "/data/missing", "/data/f3");
+    h11 = h_copy_attempt(h11, "/data/f1", "/data/ro/f4");
+    h11 = h_copy_attempt(h11, "/data/d1", "/data/f5");
+    h_finish(&h11);
+    h_case("link_once_direct");
+}
+
+fn h_units6b_fs(h: MigHost) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_file(h, "/data/f1", h_lit("abc"));
+    h = h_file(h, "/data/f2", h_lit("old"));
+    let e12a: MigFsEntry = mig_fs_entry(h_lit("/data/f3"), 0, h_lit("xyz"));
+    e12a.link_err = h_lit("EACCES");
+    h = mig_fs_put(h, e12a);
+    let e12b: MigFsEntry = mig_fs_entry(h_lit("/data/f5"), 0, h_lit("xyz"));
+    e12b.link_err = h_lit("EACCES");
+    h = mig_fs_put(h, e12b);
+    h.rename_fails.push(MigRenameFail { from_path: h_lit("/data/f6.f5.part"), to_path: h_lit("/data/f6"), err: h_lit("EPERM") });
+    return h;
+}
+
+fn case_units_6_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h12: MigHost = mig_host_new();
+    h12 = h_units6b_fs(h12);
+    h12 = h_link_attempt(h12, "/data/f1", "/data/f2");
+    h12 = h_link_attempt(h12, "/data/f1", "/data/f4");
+    h12 = h_link_attempt(h12, "/data/f3", "/data/f4b");
+    h12 = h_link_attempt(h12, "/data/f5", "/data/f6");
+    h_finish(&h12);
+    h_case("read_file_opt_direct");
+}
+
+fn case_units_7() {
+    let ctx: MigCtx = h_ctx();
+    let h13: MigHost = mig_host_new();
+    h13 = h_dir(h13, "/data");
+    h13 = h_file(h13, "/data/f1", h_lit("hello"));
+    h13 = h_dir(h13, "/data/d1");
+    let e13: MigFsEntry = mig_fs_entry(h_lit("/data/u1"), 0, h_lit("x"));
+    e13.unreadable = true;
+    h13 = mig_fs_put(h13, e13);
+    let rpaths: Vec<Str> = Vec::new();
+    rpaths.push(h_lit("/data/f1"));
+    rpaths.push(h_lit("/data/missing"));
+    rpaths.push(h_lit("/data/d1"));
+    rpaths.push(h_lit("/data/u1"));
+    let w: i64 = 0;
+    while w < len(rpaths) {
+        let rr: MigOptStrRes = mig_read_file_opt(h13, rpaths[w]);
+        let rr_has: bool = rr.has;
+        let rr_value: Str = rr.value;
+        h13 = rr.host;
+        let v13: Str = h_lit("-");
+        if rr_has { v13 = str_cat(h_lit("+"), h_esc(rr_value)); };
+        h_line(str_cat(str_cat(h_lit("val "), h_esc(rpaths[w])), str_cat(h_lit("="), v13)));
+        w = w + 1;
+    }
+    h_finish(&h13);
+    h_case("readdir_direct");
+}
+
+fn h_units7_fs(h: MigHost) -> MigHost {
+    h = h_dir(h, "/data");
+    h = h_dir(h, "/data/blobs");
+    h = h_file(h, "/data/blobs/a", h_lit("1"));
+    h = h_dir(h, "/data/blobs/sub");
+    h = h_file(h, "/data/blobs/sub/b", h_lit("2"));
+    return h;
+}
+
+fn case_units_7_s2() {
+    let ctx: MigCtx = h_ctx();
+    let h14: MigHost = mig_host_new();
+    h14 = h_units7_fs(h14);
+    h14 = h_readdir_attempt(h14, "/data/blobs");
+    h14 = h_readdir_attempt(h14, "/data/missing");
+    h14 = h_readdir_attempt(h14, "/data/blobs/a");
+    h_finish(&h14);
+}
+
+fn h_copy_attempt(h: MigHost, from_path: string, to_path: string) -> MigHost {
+    let fp: Str = h_lit(from_path);
+    let tp: Str = h_lit(to_path);
+    let r: MigRes = mig_copy_file(h, fp, tp);
+    let r_kind: i64 = r.kind;
+    h = r.host;
+    h = mig_fs_sync_copy(h, tp);
+    let tag: Str = h_lit("ok");
+    if r_kind == 2 { tag = h_lit("sys_error"); };
+    h_line(str_cat(str_cat(str_cat(h_lit("val "), h_esc(fp)), str_cat(h_lit(">"), h_esc(tp))), str_cat(h_lit("="), tag)));
+    return h;
+}
+
+fn h_link_attempt(h: MigHost, from_path: string, to_path: string) -> MigHost {
+    let fp: Str = h_lit(from_path);
+    let tp: Str = h_lit(to_path);
+    let r: MigRes = mig_link_once(h, fp, tp);
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    h = r.host;
+    let tag: Str = h_lit("ok");
+    if r_kind == 2 {
+        if mig_starts_with(r_err, h_lit("unix_error:")) {
+            tag = str_cat(h_lit("unix:"), mig_sub(r_err, 11, mig_len(r_err) - 11));
+        } else {
+            tag = h_lit("sys_error");
+        };
+    };
+    h_line(str_cat(str_cat(str_cat(h_lit("val "), h_esc(fp)), str_cat(h_lit(">"), h_esc(tp))), str_cat(h_lit("="), tag)));
+    return h;
+}
+
+fn h_readdir_attempt(h: MigHost, path: string) -> MigHost {
+    let pp: Str = h_lit(path);
+    let r: MigStrsRes = mig_readdir(h, pp);
+    let r_kind: i64 = r.kind;
+    let r_items: Vec<Str> = r.items;
+    h = r.host;
+    let tag: Str = h_lit("");
+    if r_kind == 0 {
+        tag = h_lit("ok:");
+        let i: i64 = 0;
+        while i < len(r_items) {
+            if i > 0 { tag = str_cat(tag, h_lit(",")); };
+            tag = str_cat(tag, h_esc(r_items[i]));
+            i = i + 1;
+        }
+    } else {
+        tag = h_lit("sys_error");
+    };
+    h_line(str_cat(str_cat(h_lit("val "), h_esc(pp)), str_cat(h_lit("="), tag)));
+    return h;
+}
+
+fn main() {
+    case_registry();
+    case_exec_transform();
+    case_exec_fail();
+    case_workspace_name();
+    case_workspace_name_s2();
+    case_workspace_name_2();
+    case_session_metadata();
+    case_session_metadata_s2();
+    case_loose();
+    case_loose_s2();
+    case_loose_2();
+    case_loose_2_s2();
+    case_loose_3();
+    case_loose_3_s2();
+    case_loose_4();
+    case_import();
+    case_import_s2();
+    case_import_2();
+    case_import_2_s2();
+    case_import_3();
+    case_import_3_s2();
+    case_import_4();
+    case_import_4_s2();
+    case_import_5();
+    case_import_5b();
+    case_import_6();
+    case_import_6_s2();
+    case_import_7();
+    case_blob_id();
+    case_blob_catalog_mix_run();
+    case_blob_catalog_mix_run_s2();
+    case_blob_catalog_2();
+    case_blob_catalog_2b();
+    case_blob_hash();
+    case_blob_hash_1b();
+    case_blob_hash_2();
+    case_blob_hash_2b();
+    case_blob_hash_3();
+    case_blob_hash_3b();
+    case_blob_hash_4();
+    case_blob_hash_4_s2();
+    case_blob_hash_5();
+    case_blob_hash_5_s2();
+    case_cleanup();
+    case_cleanup_1b();
+    case_cleanup_2();
+    case_cleanup_2_s2();
+    case_session_asset();
+    case_session_asset_s2();
+    case_session_asset_2();
+    case_session_asset_2_s2();
+    case_session_asset_3();
+    case_session_asset_3_s2();
+    case_execute_apply_one();
+    case_execute_apply_one_s2();
+    case_execute_apply_one_2();
+    case_execute_apply_one_2_s2();
+    case_execute_apply_one_3();
+    case_execute_apply_one_3_s2();
+    case_execute_apply_one_4();
+    case_execute_apply_one_4_s2();
+    case_execute_apply_one_5();
+    case_execute_apply_one_5_s2();
+    case_execute_apply_one_6();
+    case_execute_apply_one_6_s2();
+    case_execute_apply_one_7();
+    case_apply();
+    case_apply_s2();
+    case_apply_2();
+    case_apply_2_s2();
+    case_apply_3();
+    case_apply_3_s2();
+    case_apply_4();
+    case_apply_4_s2();
+    case_apply_5();
+    case_apply_5_s2();
+    case_apply_6();
+    case_apply_dirs();
+    case_apply_dirs_s2();
+    case_units();
+    case_units_s2();
+    case_units_2();
+    case_units_2_s2();
+    case_units_3();
+    case_units_3_s2();
+    case_units_4();
+    case_units_4_s2();
+    case_units_5();
+    case_units_5_s2();
+    case_units_6();
+    case_units_6_s2();
+    case_units_7();
+    case_units_7_s2();
+}

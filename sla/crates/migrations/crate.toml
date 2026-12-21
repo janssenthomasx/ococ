@@ -1,0 +1,4 @@
+name = "migrations"
+deps = ["str_util", "json", "credential", "mime", "provider_bedrock"]
+entry = "src/migrations.sla"
+oracle = "lib/migrations.ml"

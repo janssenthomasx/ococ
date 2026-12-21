@@ -1,0 +1,2886 @@
+// Migrations -- SLA port of lib/migrations.ml: the database
+// migration registry (78 migrations in migration.gen order),
+// the imperative bodies (workspace-name, session-metadata,
+// loose_psylocke, import_legacy_credentials, blob_catalog,
+// blob_hash, blob_hash_cleanup, session_asset) and the
+// applyOnly runner (journal creation, legacy Drizzle seeding,
+// per-migration transactions with foreign_keys toggling).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - Sqlite_store (not yet ported) -> the scripted host face
+//     in MigHost: exec appends to exec_log and fails per
+//     exec_fails (exact or prefix script match); query /
+//     query_one answer from the queries script table keyed by
+//     (columns, rest) with per-key response consumption;
+//     sql_text is the real CAST(x'<hex>' AS TEXT) encoding
+//     (TODO(G410)).
+//   - The filesystem (open_in_bin / Sys.readdir / Unix.stat /
+//     link / rename / unlink) -> the scripted FS fact table
+//     in MigHost.fs (kind, content, mtime bits, size override,
+//     per-op error tags, readonly / unreadable flags); the
+//     oracle drives the same table through face modules
+//     (TODO(G411)).
+//   - Message.now_ms -> the host clock (base + step * idx);
+//     Credential.create_id -> cr_create_id over the host
+//     credential counter (TODO(G412)).
+//   - Global_paths.current().data -> host.default_data_dir
+//     (TODO(G413)).
+//   - Sqlite_store.error -> MigRes.kind 1 with the message;
+//     OCaml exceptions escaping the port (Sys_error from
+//     copy_file, Unix_error from rename in link_once) ->
+//     MigRes.kind 2 with a canonical tag (TODO(G414)).
+//   - body Imperative closures -> body tags 1..8 dispatched
+//     by mig_execute; the session_asset forward ref -> a
+//     direct call (TODO(G415)).
+//   - Json.t -> JsonT (json crate): Json.parse ->
+//     jsonm_parse, Json.find -> json_find, Json.as_int ->
+//     fe_as_int, Json.to_string -> json_t_to_string.
+//   - Credential.value -> CrValue (credential crate);
+//     value_to_string -> cr_value_to_string.
+//   - Mime.detect_media_type -> mime_detect_media_type;
+//     Provider_bedrock.sha256_hex -> pb_sha256_hex.
+//   - Filename.concat / basename -> mig_concat /
+//     mig_basename (OCaml 4.14 semantics, TODO(G416)).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../credential/src/credential.sla"
+@import "../../mime/src/mime.sla"
+@import "../../provider_bedrock/src/provider_bedrock.sla"
+
+// ---------- small helpers ----------
+
+fn mig_lit(s: string) -> Str { return str_from_string(s); }
+fn mig_len(s: Str) -> i64 { return s.len as i64; }
+fn mig_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn mig_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn mig_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn mig_sub(s: Str, start: i64, count: i64) -> Str { return str_sub(s, start as u64, count as u64); }
+fn mig_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn mig_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn mig_starts_with(s: Str, prefix: Str) -> bool {
+    let n: i64 = mig_len(prefix);
+    if mig_len(s) < n { return false; };
+    return str_equal(str_sub(s, 0, n as u64), prefix);
+}
+
+fn mig_mem_str(x: Str, xs: &Vec<Str>) -> bool {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(xs) && !found {
+        if str_equal(xs[i], x) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mig_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn mig_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn mig_trim(s: Str) -> Str {
+    let n: i64 = mig_len(s);
+    let lo: i64 = 0;
+    while lo < n && mig_is_trim_byte(mig_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = n;
+    while hi > lo && mig_is_trim_byte(mig_byte(s, hi - 1)) { hi = hi - 1; }
+    return mig_sub(s, lo, hi - lo);
+}
+
+// The naive replace_all of lib/migrations.ml exec.
+fn mig_replace_all(needle: Str, replacement: Str, text: Str) -> Str {
+    let n: i64 = mig_len(needle);
+    let tlen: i64 = mig_len(text);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let run: i64 = 0;
+    while i < tlen {
+        if i + n <= tlen && str_equal(mig_sub(text, i, n), needle) {
+            if i > run { out = str_cat(out, mig_sub(text, run, i - run)); };
+            out = str_cat(out, replacement);
+            i = i + n;
+            run = i;
+        } else {
+            i = i + 1;
+        };
+    }
+    if tlen > run { out = str_cat(out, mig_sub(text, run, tlen - run)); };
+    return out;
+}
+
+// OCaml 4.14 Filename.concat (Unix): "" dir yields the file;
+// a dir ending in '/' concatenates directly; otherwise a '/'
+// is inserted (an absolute file does not win).
+fn mig_concat(dir: Str, file: Str) -> Str {
+    if mig_len(dir) == 0 { return file; };
+    if mig_byte(dir, mig_len(dir) - 1) == 47 { return str_cat(dir, file); };
+    return mig_cat3(dir, mig_lit("/"), file);
+}
+
+// OCaml 4.14 Filename.basename (Unix).
+fn mig_basename(name: Str) -> Str {
+    let n: i64 = mig_len(name);
+    if n == 0 { return mig_lit("."); };
+    let hi: i64 = n;
+    while hi > 0 && mig_byte(name, hi - 1) == 47 { hi = hi - 1; }
+    if hi == 0 { return mig_lit("/"); };
+    let lo: i64 = hi - 1;
+    while lo >= 0 && mig_byte(name, lo) != 47 { lo = lo - 1; }
+    return mig_sub(name, lo + 1, hi - lo - 1);
+}
+
+// Float.round (C round: halfway away from zero) then
+// Int64.of_float, for the mtime millisecond conversion.
+fn mig_floor_i64(f: f64) -> i64 {
+    let i: i64 = f as i64;
+    if f < 0.0 && (i as f64) != f { return i - 1; };
+    return i;
+}
+
+fn mig_round_i64(f: f64) -> i64 {
+    if f >= 0.0 {
+        let i: i64 = mig_floor_i64(f);
+        let frac: f64 = f - (i as f64);
+        if frac >= 0.5 { return i + 1; };
+        return i;
+    };
+    let neg: i64 = mig_round_i64(0.0 - f);
+    return 0 - neg;
+}
+
+// Unix.error_message for the scripted error tags.
+fn mig_error_message(tag: Str) -> Str {
+    if mig_eq(tag, mig_lit("EACCES")) { return mig_lit("Permission denied"); };
+    if mig_eq(tag, mig_lit("EPERM")) { return mig_lit("Operation not permitted"); };
+    if mig_eq(tag, mig_lit("EISDIR")) { return mig_lit("Is a directory"); };
+    if mig_eq(tag, mig_lit("ENOTDIR")) { return mig_lit("Not a directory"); };
+    if mig_eq(tag, mig_lit("EINVAL")) { return mig_lit("Invalid argument"); };
+    if mig_eq(tag, mig_lit("ENOENT")) { return mig_lit("No such file or directory"); };
+    if mig_eq(tag, mig_lit("EEXIST")) { return mig_lit("File exists"); };
+    if mig_eq(tag, mig_lit("EBUSY")) { return mig_lit("Device or resource busy"); };
+    if mig_eq(tag, mig_lit("EAGAIN")) { return mig_lit("Resource temporarily unavailable"); };
+    if mig_eq(tag, mig_lit("EMFILE")) { return mig_lit("Too many open files"); };
+    if mig_eq(tag, mig_lit("ENFILE")) { return mig_lit("Too many open files in system"); };
+    if mig_eq(tag, mig_lit("ENOSPC")) { return mig_lit("No space left on device"); };
+    if mig_eq(tag, mig_lit("EROFS")) { return mig_lit("Read-only file system"); };
+    if mig_eq(tag, mig_lit("ELOOP")) { return mig_lit("Too many levels of symbolic links"); };
+    if mig_eq(tag, mig_lit("ENAMETOOLONG")) { return mig_lit("File name too long"); };
+    return mig_lit("Unknown error");
+}
+
+fn mig_is_transient(tag: Str) -> bool {
+    return mig_eq(tag, mig_lit("EBUSY")) || mig_eq(tag, mig_lit("EAGAIN"))
+        || mig_eq(tag, mig_lit("EMFILE")) || mig_eq(tag, mig_lit("ENFILE"));
+}
+
+// ---------- host face ----------
+
+struct MigRow {
+    cells: Vec<Option<Str>>,
+}
+
+struct MigResp {
+    has_err: bool,
+    err: Str,
+    rows: Vec<MigRow>,
+}
+
+struct MigQScript {
+    cols: Str,
+    rest: Str,
+    resps: Vec<MigResp>,
+    calls: i64,
+}
+
+struct MigExecFail {
+    prefix: bool,
+    key: Str,
+    err: Str,
+}
+
+struct MigFsEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    mtime_bits: u64,
+    size_override: i64,
+    stat_err: Str,
+    link_err: Str,
+    unlink_err: Str,
+    rename_err: Str,
+    readonly: bool,
+    unreadable: bool,
+}
+
+struct MigRenameFail {
+    from_path: Str,
+    to_path: Str,
+    err: Str,
+}
+
+struct MigHost {
+    exec_log: Vec<Str>,
+    query_log: Vec<Str>,
+    exec_fails: Vec<MigExecFail>,
+    queries: Vec<MigQScript>,
+    fs: Vec<MigFsEntry>,
+    pending: Vec<MigFsEntry>,
+    rename_fails: Vec<MigRenameFail>,
+    clock_base: i64,
+    clock_step: i64,
+    clock_idx: i64,
+    cred_counter: i64,
+    default_data_dir: Str,
+}
+
+struct MigCtx {
+    data_dir: Str,
+}
+
+// kind: 0 ok, 1 sqlite error (err = message), 2 escaped
+// exception (err = canonical tag).
+struct MigRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+}
+
+struct MigRowsRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    rows: Vec<MigRow>,
+}
+
+struct MigRowRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    has: bool,
+    row: MigRow,
+}
+
+struct MigBoolRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    value: bool,
+}
+
+struct MigStrsRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    items: Vec<Str>,
+}
+
+struct MigStrRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    value: Str,
+}
+
+struct MigOptStrRes {
+    host: MigHost,
+    has: bool,
+    value: Str,
+}
+
+fn mig_host_new() -> MigHost {
+    let exec_log: Vec<Str> = Vec::new();
+    let query_log: Vec<Str> = Vec::new();
+    let exec_fails: Vec<MigExecFail> = Vec::new();
+    let queries: Vec<MigQScript> = Vec::new();
+    let fs: Vec<MigFsEntry> = Vec::new();
+    let pending: Vec<MigFsEntry> = Vec::new();
+    let rename_fails: Vec<MigRenameFail> = Vec::new();
+    return MigHost {
+        exec_log: exec_log,
+        query_log: query_log,
+        exec_fails: exec_fails,
+        queries: queries,
+        fs: fs,
+        pending: pending,
+        rename_fails: rename_fails,
+        clock_base: 1700000000000,
+        clock_step: 7,
+        clock_idx: 0,
+        cred_counter: 0,
+        default_data_dir: mig_lit("/data"),
+    };
+}
+
+fn mig_res(h: MigHost, kind: i64, err: Str) -> MigRes {
+    return MigRes { host: h, kind: kind, err: err };
+}
+
+fn mig_ok(h: MigHost) -> MigRes {
+    return mig_res(h, 0, mig_lit(""));
+}
+
+fn mig_err(h: MigHost, msg: Str) -> MigRes {
+    return mig_res(h, 1, msg);
+}
+
+fn mig_exc(h: MigHost, tag: Str) -> MigRes {
+    return mig_res(h, 2, tag);
+}
+
+
+fn mig_empty_row() -> MigRow {
+    let cells: Vec<Option<Str>> = Vec::new();
+    return MigRow { cells: cells };
+}
+
+fn mig_empty_rows() -> Vec<MigRow> {
+    let rows: Vec<MigRow> = Vec::new();
+    return rows;
+}
+
+fn mig_empty_strs() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+// Sqlite_store.sql_text: CAST(x'<lowercase hex>' AS TEXT).
+fn mig_hex_encode(s: Str) -> Str {
+    let hexd: Str = mig_lit("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < mig_len(s) {
+        let b: i64 = mig_byte(s, i);
+        out.push(mig_byte(hexd, b >> 4) as u8);
+        out.push(mig_byte(hexd, b & 15) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn mig_sql_text(s: Str) -> Str {
+    return mig_cat3(mig_lit("CAST(x'"), mig_hex_encode(s), mig_lit("' AS TEXT)"));
+}
+
+// Message.now_ms face: base + step * idx, idx increments.
+fn mig_now_ms(h: MigHost) -> MigStrRes {
+    let v: i64 = h.clock_base + h.clock_step * h.clock_idx;
+    h.clock_idx = h.clock_idx + 1;
+    return MigStrRes { host: h, kind: 0, err: mig_lit(""), value: mig_i64_s(v) };
+}
+
+// Credential.create_id face over the host counter.
+fn mig_create_id(h: MigHost) -> MigStrRes {
+    let id: Str = cr_create_id(h.cred_counter);
+    h.cred_counter = h.cred_counter + 1;
+    return MigStrRes { host: h, kind: 0, err: mig_lit(""), value: id };
+}
+
+// Sqlite_store.exec face: log the script, then consult the
+// failure script (first matching entry wins).
+fn mig_db_exec(h: MigHost, script: Str) -> MigRes {
+    h.exec_log.push(script);
+    let nf: i64 = len(h.exec_fails);
+    let i: i64 = 0;
+    while i < nf {
+        let f: MigExecFail = h.exec_fails[i];
+        let hit: bool = false;
+        if f.prefix {
+            hit = mig_starts_with(script, f.key);
+        } else {
+            hit = mig_eq(script, f.key);
+        };
+        if hit { return mig_err(h, f.err); };
+        i = i + 1;
+    }
+    return mig_ok(h);
+}
+
+fn mig_chr(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn mig_cols_key(cols: &Vec<Str>) -> Str {
+    return mig_join(cols, mig_chr(1));
+}
+
+// Sqlite_store.query face: scripted by (columns, rest); each
+// script entry serves its responses in call order, the last
+// response repeats. An unscripted query is a scripted error
+// on both sides.
+fn mig_q_find(h: &MigHost, key: Str, rest: Str) -> i64 {
+    let idx: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(h.queries) && idx < 0 {
+        if mig_eq(h.queries[i].cols, key) && mig_eq(h.queries[i].rest, rest) {
+            idx = i;
+        };
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn mig_q_serve(h: MigHost, idx: i64, calls: i64, logline: Str) -> MigRowsRes {
+    let nresp: i64 = len(h.queries[idx].resps);
+    let ridx: i64 = calls;
+    if ridx >= nresp { ridx = nresp - 1; };
+    let resp: MigResp = h.queries[idx].resps[ridx];
+    let has_err: bool = resp.has_err;
+    let err: Str = resp.err;
+    let rows: Vec<MigRow> = resp.rows;
+    if has_err {
+        h.query_log.push(mig_cat3(logline, mig_lit("|err:"), err));
+        return MigRowsRes { host: h, kind: 1, err: err, rows: mig_empty_rows() };
+    };
+    h.query_log.push(mig_cat3(logline, mig_lit("|rows:"), mig_i64_s(len(rows))));
+    return MigRowsRes { host: h, kind: 0, err: mig_lit(""), rows: rows };
+}
+
+fn mig_db_query(h: MigHost, cols: &Vec<Str>, rest: Str) -> MigRowsRes {
+    let key: Str = mig_cols_key(cols);
+    let idx: i64 = mig_q_find(&h, key, rest);
+    let logline: Str = mig_cat3(mig_lit("q|"), key, mig_lit("|"));
+    logline = str_cat(logline, rest);
+    if idx < 0 {
+        h.query_log.push(mig_cat3(logline, mig_lit("|miss"), mig_lit("")));
+        return MigRowsRes { host: h, kind: 1, err: mig_lit("unscripted query"), rows: mig_empty_rows() };
+    };
+    let calls: i64 = h.queries[idx].calls;
+    h.queries[idx].calls = calls + 1;
+    return mig_q_serve(h, idx, calls, logline);
+}
+
+struct MigPick {
+    has: bool,
+    row: MigRow,
+}
+
+fn mig_pick_first(rows: &Vec<MigRow>) -> MigPick {
+    if len(rows) == 0 {
+        return MigPick { has: false, row: mig_empty_row() };
+    };
+    return MigPick { has: true, row: rows[0] };
+}
+
+fn mig_rowres(h: MigHost, kind: i64, err: Str, pick: MigPick) -> MigRowRes {
+    return MigRowRes { host: h, kind: kind, err: err, has: pick.has, row: pick.row };
+}
+
+fn mig_db_query_one(h: MigHost, cols: &Vec<Str>, rest: Str) -> MigRowRes {
+    let r: MigRowsRes = mig_db_query(h, cols, rest);
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let pick: MigPick = mig_pick_first(&r.rows);
+    h = r.host;
+    if r_kind != 0 {
+        return mig_rowres(h, r_kind, r_err, MigPick { has: false, row: mig_empty_row() });
+    };
+    return mig_rowres(h, 0, mig_lit(""), pick);
+}
+
+// ---------- filesystem face ----------
+
+fn mig_fs_find(h: &MigHost, path: Str) -> i64 {
+    let idx: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(h.fs) && idx < 0 {
+        if mig_eq(h.fs[i].path, path) { idx = i; };
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn mig_fs_entry(path: Str, kind: i64, content: Str) -> MigFsEntry {
+    return MigFsEntry {
+        path: path,
+        kind: kind,
+        content: content,
+        mtime_bits: 0,
+        size_override: 0 - 1,
+        stat_err: mig_lit(""),
+        link_err: mig_lit(""),
+        unlink_err: mig_lit(""),
+        rename_err: mig_lit(""),
+        readonly: false,
+        unreadable: false,
+    };
+}
+
+// Parent directory of a path ("" when there is no slash).
+fn mig_parent_dir(path: Str) -> Str {
+    let n: i64 = mig_len(path);
+    let i: i64 = n - 1;
+    let found: i64 = 0 - 1;
+    while i >= 0 && found < 0 {
+        if mig_byte(path, i) == 47 { found = i; };
+        i = i - 1;
+    }
+    if found < 0 { return mig_lit(""); };
+    if found == 0 { return mig_lit("/"); };
+    return mig_sub(path, 0, found);
+}
+
+// open_out_bin success model: the parent must be an existing
+// writable directory and the target must not be a directory.
+fn mig_can_create(h: &MigHost, path: Str) -> bool {
+    let ti: i64 = mig_fs_find(h, path);
+    if ti >= 0 && h.fs[ti].kind == 1 { return false; };
+    let parent: Str = mig_parent_dir(path);
+    if mig_len(parent) == 0 { return true; };
+    let pi: i64 = mig_fs_find(h, parent);
+    if pi < 0 { return false; };
+    if h.fs[pi].kind != 1 { return false; };
+    if h.fs[pi].readonly { return false; };
+    return true;
+}
+
+fn mig_fs_put(h: MigHost, entry: MigFsEntry) -> MigHost {
+    let idx: i64 = mig_fs_find(&h, entry.path);
+    if idx >= 0 {
+        h.fs[idx] = entry;
+    } else {
+        h.fs.push(entry);
+    };
+    return h;
+}
+
+fn mig_fs_remove(h: MigHost, path: Str) -> MigHost {
+    let out: Vec<MigFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(h.fs) {
+        if !mig_eq(h.fs[i].path, path) { out.push(h.fs[i]); };
+        i = i + 1;
+    }
+    h.fs = out;
+    return h;
+}
+
+// Pending entries model files created by the real copy_file
+// path on the oracle side: they exist on the materialized
+// disk but enter the fact table only when a rename (or the
+// harness copy sync) picks them up.
+fn mig_pending_find(h: &MigHost, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(h.pending) {
+        if mig_eq(h.pending[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn mig_pending_put(h: MigHost, entry: MigFsEntry) -> MigHost {
+    let idx: i64 = mig_pending_find(&h, entry.path);
+    if idx >= 0 {
+        h.pending[idx] = entry;
+    } else {
+        h.pending.push(entry);
+    };
+    return h;
+}
+
+fn mig_pending_remove(h: MigHost, path: Str) -> MigHost {
+    let out: Vec<MigFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(h.pending) {
+        if !mig_eq(h.pending[i].path, path) { out.push(h.pending[i]); };
+        i = i + 1;
+    }
+    h.pending = out;
+    return h;
+}
+
+// Harness copy sync (mirrors the oracle harness): a copied
+// file joins the fact table after a direct copy attempt.
+fn mig_fs_sync_copy(h: MigHost, path: Str) -> MigHost {
+    if mig_fs_find(&h, path) >= 0 { return h; };
+    let pi: i64 = mig_pending_find(&h, path);
+    if pi < 0 { return h; };
+    let e: MigFsEntry = h.pending[pi];
+    h = mig_pending_remove(h, path);
+    h = mig_fs_put(h, e);
+    return h;
+}
+
+// read_file_opt: open_in_bin + really_input_string of the
+// whole file; Sys_error / End_of_file -> None. A directory
+// opens but the read fails, so it is None too.
+fn mig_read_file_opt(h: MigHost, path: Str) -> MigOptStrRes {
+    let idx: i64 = mig_fs_find(&h, path);
+    if idx >= 0 {
+        let e: MigFsEntry = h.fs[idx];
+        if e.kind != 0 {
+            // Directory: open_in_bin succeeds but
+            // in_channel_length raises Sys_error on
+            // tmpfs/ext4/APFS (lseek SEEK_END on a
+            // directory is invalid there), so the
+            // original returns None. (overlayfs returns
+            // length 0 instead; the oracle fsroot is
+            // pinned to tmpfs so both sides agree, G419.)
+            return mig_optstr(h, false, mig_lit(""));
+        };
+        if e.unreadable {
+            return mig_optstr(h, false, mig_lit(""));
+        };
+        return mig_optstr(h, true, e.content);
+    };
+    let pi: i64 = mig_pending_find(&h, path);
+    if pi < 0 {
+        return mig_optstr(h, false, mig_lit(""));
+    };
+    let pe: MigFsEntry = h.pending[pi];
+    return mig_optstr(h, true, pe.content);
+}
+
+// Sys.readdir face: direct children of the directory entry,
+// in fact-table order; a missing or non-directory path is a
+// Sys_error (ok = false).
+fn mig_readdir(h: MigHost, dir: Str) -> MigStrsRes {
+    let di: i64 = mig_fs_find(&h, dir);
+    if di < 0 || h.fs[di].kind != 1 {
+        return mig_strsres(h, 1, mig_lit("sys_error"), mig_empty_strs());
+    };
+    let prefix: Str = mig_concat(dir, mig_lit(""));
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(h.fs) {
+        let p: Str = h.fs[i].path;
+        if mig_starts_with(p, prefix) && mig_len(p) > mig_len(prefix) {
+            let rest: Str = mig_sub(p, mig_len(prefix), mig_len(p) - mig_len(prefix));
+            let slash: bool = false;
+            let j: i64 = 0;
+            while j < mig_len(rest) {
+                if mig_byte(rest, j) == 47 { slash = true; };
+                j = j + 1;
+            }
+            if !slash { names.push(rest); };
+        };
+        i = i + 1;
+    }
+    return mig_strsres(h, 0, mig_lit(""), names);
+}
+
+struct MigStatRes {
+    host: MigHost,
+    ok: bool,
+    err_tag: Str,
+    size: i64,
+    mtime_bits: u64,
+}
+
+fn mig_stat(h: MigHost, path: Str) -> MigStatRes {
+    let idx: i64 = mig_fs_find(&h, path);
+    if idx < 0 {
+        return mig_statres(h, false, mig_lit("ENOENT"), 0, 0);
+    };
+    let e: MigFsEntry = h.fs[idx];
+    if mig_len(e.stat_err) > 0 {
+        return mig_statres(h, false, e.stat_err, 0, 0);
+    };
+    let size: i64 = mig_len(e.content);
+    if e.size_override >= 0 { size = e.size_override; };
+    return mig_statres(h, true, mig_lit(""), size, e.mtime_bits);
+}
+
+// Read up to n head bytes (blob_catalog): a directory or an
+// unreadable / missing file fails the read.
+fn mig_read_head(h: MigHost, path: Str, n: i64) -> MigOptStrRes {
+    let idx: i64 = mig_fs_find(&h, path);
+    if idx < 0 {
+        return mig_optstr(h, false, mig_lit(""));
+    };
+    let e: MigFsEntry = h.fs[idx];
+    if e.kind != 0 || e.unreadable {
+        return mig_optstr(h, false, mig_lit(""));
+    };
+    let take: i64 = n;
+    if take > mig_len(e.content) { take = mig_len(e.content); };
+    return mig_optstr(h, true, mig_sub(e.content, 0, take));
+}
+
+struct MigHashRes {
+    host: MigHost,
+    ok: bool,
+    hash: Str,
+    err_tag: Str,
+}
+
+// hash_file: open_in_bin then chunked reads into a buffer;
+// Sys_error maps to ENOENT in the caller, Unix_error carries
+// its tag (unreachable through stdlib file IO, kept for
+// fidelity).
+fn mig_hash_file(h: MigHost, path: Str) -> MigHashRes {
+    let idx: i64 = mig_fs_find(&h, path);
+    if idx >= 0 {
+        let e: MigFsEntry = h.fs[idx];
+        if e.kind != 0 || e.unreadable {
+            return mig_hashres(h, false, mig_lit(""), mig_lit("ENOENT"));
+        };
+        return mig_hashres(h, true, pb_sha256_hex(e.content), mig_lit(""));
+    };
+    let pi: i64 = mig_pending_find(&h, path);
+    if pi < 0 {
+        return mig_hashres(h, false, mig_lit(""), mig_lit("ENOENT"));
+    };
+    let pe: MigFsEntry = h.pending[pi];
+    return mig_hashres(h, true, pb_sha256_hex(pe.content), mig_lit(""));
+}
+
+// copy_file: open_in_bin, open_out_bin, chunked copy. A
+// missing source fails before the target is touched; a
+// directory source opens, creates/truncates the target, then
+// fails on read. Failures escape as Sys_error (kind 2).
+fn mig_copy_file(h: MigHost, from_path: Str, to_path: Str) -> MigRes {
+    let fi: i64 = mig_fs_find(&h, from_path);
+    let from_entry: MigFsEntry = mig_fs_entry(from_path, 0, mig_lit(""));
+    let found: bool = false;
+    if fi >= 0 {
+        from_entry = h.fs[fi];
+        found = true;
+    } else {
+        let pi: i64 = mig_pending_find(&h, from_path);
+        if pi >= 0 {
+            from_entry = h.pending[pi];
+            found = true;
+        };
+    };
+    if !found || from_entry.unreadable {
+        return mig_exc(h, mig_lit("sys_error"));
+    };
+    if !mig_can_create(&h, to_path) {
+        return mig_exc(h, mig_lit("sys_error"));
+    };
+    let created: MigFsEntry = mig_fs_entry(to_path, 0, mig_lit(""));
+    h = mig_pending_put(h, created);
+    if from_entry.kind != 0 {
+        return mig_exc(h, mig_lit("sys_error"));
+    };
+    let done: MigFsEntry = mig_fs_entry(to_path, 0, from_entry.content);
+    h = mig_pending_put(h, done);
+    return mig_ok(h);
+}
+
+struct MigFsOpRes {
+    host: MigHost,
+    ok: bool,
+    err_tag: Str,
+}
+
+fn mig_fsop(h: MigHost, ok: bool, err_tag: Str) -> MigFsOpRes {
+    return MigFsOpRes { host: h, ok: ok, err_tag: err_tag };
+}
+
+fn mig_optstr(h: MigHost, has: bool, value: Str) -> MigOptStrRes {
+    return MigOptStrRes { host: h, has: has, value: value };
+}
+
+fn mig_hashres(h: MigHost, ok: bool, hash: Str, err_tag: Str) -> MigHashRes {
+    return MigHashRes { host: h, ok: ok, hash: hash, err_tag: err_tag };
+}
+
+fn mig_statres(h: MigHost, ok: bool, err_tag: Str, size: i64, mtime_bits: u64) -> MigStatRes {
+    return MigStatRes { host: h, ok: ok, err_tag: err_tag, size: size, mtime_bits: mtime_bits };
+}
+
+fn mig_strsres(h: MigHost, kind: i64, err: Str, items: Vec<Str>) -> MigStrsRes {
+    return MigStrsRes { host: h, kind: kind, err: err, items: items };
+}
+
+fn mig_foldres(h: MigHost, kind: i64, err: Str, origins: Vec<Str>) -> MigImportFold {
+    return MigImportFold { host: h, kind: kind, err: err, origins: origins };
+}
+
+fn mig_hashedres(h: MigHost, kind: i64, err: Str, hashed: Vec<MigIdHash>) -> MigHashedRes {
+    return MigHashedRes { host: h, kind: kind, err: err, hashed: hashed };
+}
+
+
+fn mig_link(h: MigHost, from_path: Str, to_path: Str) -> MigFsOpRes {
+    let fi: i64 = mig_fs_find(&h, from_path);
+    if fi < 0 {
+        return mig_fsop(h, false, mig_lit("ENOENT"));
+    };
+    let e: MigFsEntry = h.fs[fi];
+    if mig_len(e.link_err) > 0 {
+        return mig_fsop(h, false, e.link_err);
+    };
+    if e.kind != 0 {
+        return mig_fsop(h, false, mig_lit("EPERM"));
+    };
+    if mig_fs_find(&h, to_path) >= 0 {
+        return mig_fsop(h, false, mig_lit("EEXIST"));
+    };
+    let linked: MigFsEntry = mig_fs_entry(to_path, 0, e.content);
+    linked.mtime_bits = e.mtime_bits;
+    h = mig_fs_put(h, linked);
+    return mig_fsop(h, true, mig_lit(""));
+}
+
+fn mig_rename_fail_tag(h: &MigHost, from_path: Str, to_path: Str) -> Str {
+    let ri: i64 = 0;
+    while ri < len(h.rename_fails) {
+        if mig_eq(h.rename_fails[ri].from_path, from_path) && mig_eq(h.rename_fails[ri].to_path, to_path) {
+            return h.rename_fails[ri].err;
+        };
+        ri = ri + 1;
+    }
+    return mig_lit("");
+}
+
+fn mig_rename(h: MigHost, from_path: Str, to_path: Str) -> MigFsOpRes {
+    let fail_tag: Str = mig_rename_fail_tag(&h, from_path, to_path);
+    if mig_len(fail_tag) > 0 {
+        return mig_fsop(h, false, fail_tag);
+    };
+    let fi: i64 = mig_fs_find(&h, from_path);
+    let e: MigFsEntry = mig_fs_entry(from_path, 0, mig_lit(""));
+    let found: bool = false;
+    if fi >= 0 {
+        e = h.fs[fi];
+        found = true;
+    } else {
+        let pi: i64 = mig_pending_find(&h, from_path);
+        if pi >= 0 {
+            e = h.pending[pi];
+            found = true;
+        };
+    };
+    if !found {
+        return mig_fsop(h, false, mig_lit("ENOENT"));
+    };
+    if mig_len(e.rename_err) > 0 {
+        return mig_fsop(h, false, e.rename_err);
+    };
+    return mig_rename_move(h, from_path, to_path, e.kind, e.content, e.mtime_bits);
+}
+
+fn mig_rename_move(h: MigHost, from_path: Str, to_path: Str, kind: i64, content: Str, mtime_bits: u64) -> MigFsOpRes {
+    h = mig_fs_remove(h, from_path);
+    h = mig_pending_remove(h, from_path);
+    let moved: MigFsEntry = mig_fs_entry(to_path, kind, content);
+    moved.mtime_bits = mtime_bits;
+    h = mig_fs_put(h, moved);
+    return mig_fsop(h, true, mig_lit(""));
+}
+
+fn mig_unlink(h: MigHost, path: Str) -> MigFsOpRes {
+    let idx: i64 = mig_fs_find(&h, path);
+    if idx < 0 {
+        return mig_fsop(h, false, mig_lit("ENOENT"));
+    };
+    let e: MigFsEntry = h.fs[idx];
+    if mig_len(e.unlink_err) > 0 {
+        return mig_fsop(h, false, e.unlink_err);
+    };
+    if e.kind != 0 {
+        return mig_fsop(h, false, mig_lit("EISDIR"));
+    };
+    h = mig_fs_remove(h, path);
+    return mig_fsop(h, true, mig_lit(""));
+}
+
+// link_once: Unix.link; EEXIST is success; any other error
+// falls back to a copy renamed into place.
+fn mig_link_once_fallback(h: MigHost, from_path: Str, to_path: Str) -> MigRes {
+    let part: Str = mig_cat3(to_path, mig_lit("."), mig_cat(mig_basename(from_path), mig_lit(".part")));
+    let cr: MigRes = mig_copy_file(h, from_path, part);
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    h = cr.host;
+    if cr_kind != 0 { return mig_res(h, cr_kind, cr_err); };
+    let rr: MigFsOpRes = mig_rename(h, part, to_path);
+    let rr_ok: bool = rr.ok;
+    let rr_err_tag: Str = rr.err_tag;
+    h = rr.host;
+    if !rr_ok {
+        return mig_exc(h, mig_cat(mig_lit("unix_error:"), rr_err_tag));
+    };
+    return mig_ok(h);
+}
+
+fn mig_link_once(h: MigHost, from_path: Str, to_path: Str) -> MigRes {
+    let r: MigFsOpRes = mig_link(h, from_path, to_path);
+    let r_ok: bool = r.ok;
+    let r_err_tag: Str = r.err_tag;
+    h = r.host;
+    if r_ok { return mig_ok(h); };
+    if mig_eq(r_err_tag, mig_lit("EEXIST")) { return mig_ok(h); };
+    return mig_link_once_fallback(h, from_path, to_path);
+}
+
+// ---------- core runners (exec / query / statements) ----------
+
+fn mig_exec(h: MigHost, ctx: &MigCtx, script: Str) -> MigRes {
+    let s: Str = mig_replace_all(mig_lit("CREATE TABLE `"), mig_lit("CREATE TABLE IF NOT EXISTS `"), script);
+    s = mig_replace_all(mig_lit("CREATE INDEX `"), mig_lit("CREATE INDEX IF NOT EXISTS `"), s);
+    s = mig_replace_all(mig_lit("CREATE UNIQUE INDEX `"), mig_lit("CREATE UNIQUE INDEX IF NOT EXISTS `"), s);
+    let trimmed: Str = mig_trim(s);
+    let need_semi: bool = true;
+    if mig_len(trimmed) == 0 { need_semi = false; };
+    if mig_len(trimmed) > 0 && mig_byte(trimmed, mig_len(trimmed) - 1) == 59 { need_semi = false; };
+    if need_semi { s = str_cat(s, mig_lit(";")); };
+    return mig_db_exec(h, s);
+}
+
+fn mig_query(h: MigHost, ctx: &MigCtx, cols: &Vec<Str>, rest: Str) -> MigRowsRes {
+    return mig_db_query(h, cols, rest);
+}
+
+fn mig_query_one(h: MigHost, ctx: &MigCtx, cols: &Vec<Str>, rest: Str) -> MigRowRes {
+    return mig_db_query_one(h, cols, rest);
+}
+
+fn mig_exists_row(h: MigHost, ctx: &MigCtx, cols: &Vec<Str>, rest: Str) -> MigBoolRes {
+    let r: MigRowRes = mig_query_one(h, ctx, cols, rest);
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let r_has: bool = r.has;
+    return MigBoolRes { host: r.host, kind: r_kind, err: r_err, value: r_has };
+}
+
+fn mig_run_statements(h: MigHost, ctx: &MigCtx, statements: &Vec<Str>) -> MigRes {
+    let i: i64 = 0;
+    while i < len(statements) {
+        let r: MigRes = mig_exec(h, ctx, statements[i]);
+        let r_kind: i64 = r.kind;
+        let r_err: Str = r.err;
+        h = r.host;
+        if r_kind != 0 { return mig_res(h, r_kind, r_err); };
+        i = i + 1;
+    }
+    return mig_ok(h);
+}
+
+fn mig_cols1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit(a));
+    return v;
+}
+
+fn mig_table_columns(h: MigHost, ctx: &MigCtx, table: Str) -> MigStrsRes {
+    let cols: Vec<Str> = mig_cols1("name");
+    let rest: Str = mig_cat3(mig_lit("FROM pragma_table_info("), mig_sql_text(table), mig_lit(")"));
+    let r: MigRowsRes = mig_query(h, ctx, &cols, rest);
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let r_rows: Vec<MigRow> = r.rows;
+    h = r.host;
+    if r_kind != 0 {
+        return mig_strsres(h, r_kind, r_err, mig_empty_strs());
+    };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r_rows) {
+        let row: MigRow = r_rows[i];
+        if len(row.cells) == 1 {
+            match row.cells[0] {
+                Some(name) => { out.push(name); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return mig_strsres(h, 0, mig_lit(""), out);
+}
+
+// ---------- 20260410174513_workspace-name ----------
+
+fn mig_workspace_name(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cr: MigStrsRes = mig_table_columns(h, ctx, mig_lit("workspace"));
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    let cr_items: Vec<Str> = cr.items;
+    h = cr.host;
+    if cr_kind != 0 { return mig_res(h, cr_kind, cr_err); };
+    let name: Str = mig_lit("''");
+    if mig_mem_str(mig_lit("name"), &cr_items) { name = mig_lit("`name`"); };
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("\n        CREATE TABLE `__new_workspace` (\n          `id` text PRIMARY KEY,\n          `type` text NOT NULL,\n          `name` text DEFAULT '' NOT NULL,\n          `branch` text,\n          `directory` text,\n          `extra` text,\n          `project_id` text NOT NULL,\n          CONSTRAINT `fk_workspace_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    stmts.push(mig_cat3(mig_lit("INSERT INTO `__new_workspace`(`id`, `type`, `branch`, `name`, `directory`, `extra`, `project_id`) SELECT `id`, `type`, `branch`, "), name, mig_lit(", `directory`, `extra`, `project_id` FROM `workspace`;")));
+    stmts.push(mig_lit("DROP TABLE `workspace`;"));
+    stmts.push(mig_lit("ALTER TABLE `__new_workspace` RENAME TO `workspace`;"));
+    return mig_run_statements(h, ctx, &stmts);
+}
+
+// ---------- 20260511173437_session-metadata ----------
+
+fn mig_session_metadata(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cr: MigStrsRes = mig_table_columns(h, ctx, mig_lit("session"));
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    let cr_items: Vec<Str> = cr.items;
+    h = cr.host;
+    if cr_kind != 0 { return mig_res(h, cr_kind, cr_err); };
+    if mig_mem_str(mig_lit("metadata"), &cr_items) { return mig_ok(h); };
+    return mig_exec(h, ctx, mig_lit("ALTER TABLE `session` ADD `metadata` text;"));
+}
+
+// ---------- 20260804233008_loose_psylocke ----------
+
+fn mig_loose_psylocke_v2(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cols: Vec<Str> = mig_cols1("1");
+    let vr: MigBoolRes = mig_exists_row(h, ctx, &cols, mig_lit("FROM message WHERE NOT EXISTS (SELECT 1 FROM session_message WHERE session_message.session_id = message.session_id) LIMIT 1"));
+    let vr_kind: i64 = vr.kind;
+    let vr_err: Str = vr.err;
+    let vr_value: bool = vr.value;
+    h = vr.host;
+    if vr_kind != 0 { return mig_res(h, vr_kind, vr_err); };
+    if vr_value {
+        return mig_err(h, mig_lit("Previous V2 database contains V1-only session history"));
+    };
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("DROP INDEX IF EXISTS `session_project_idx`;"));
+    stmts.push(mig_lit("DROP INDEX IF EXISTS `session_workspace_idx`;"));
+    stmts.push(mig_lit("DROP INDEX IF EXISTS `session_parent_idx`;"));
+    stmts.push(mig_lit("DROP INDEX IF EXISTS `session_time_suspended_idx`;"));
+    stmts.push(mig_lit("ALTER TABLE `session` RENAME TO `session_v2`;"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_project_idx` ON `session_v2` (`project_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_parent_idx` ON `session_v2` (`parent_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE \"session_v2\".\"time_suspended\" is not null;"));
+    stmts.push(mig_lit("DROP TABLE IF EXISTS `data_migration`;"));
+    stmts.push(mig_lit("DROP TABLE IF EXISTS `session_context_epoch`;"));
+    stmts.push(mig_lit("DROP TABLE IF EXISTS `session_input`;"));
+    return mig_run_statements(h, ctx, &stmts);
+}
+
+fn mig_loose_psylocke_first(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `kv` (\n          `key` text PRIMARY KEY,\n          `value` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `instruction_blob` (\n          `hash` text PRIMARY KEY,\n          `value` text\n        );\n      "));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `instruction_entry` (\n          `session_id` text NOT NULL,\n          `key` text NOT NULL,\n          `value` text,\n          `removed` integer DEFAULT false NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `instruction_entry_pk` PRIMARY KEY(`session_id`, `key`),\n          CONSTRAINT `fk_instruction_entry_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `instruction_state` (\n          `session_id` text PRIMARY KEY,\n          `epoch_start` integer NOT NULL,\n          `through_seq` integer NOT NULL,\n          `initial_values` text NOT NULL,\n          `current_values` text NOT NULL,\n          CONSTRAINT `fk_instruction_state_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `session_pending` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          `delivery` text,\n          `admitted_seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_pending_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `session_v2` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `workspace_id` text,\n          `parent_id` text,\n          `fork_session_id` text,\n          `fork_boundary` text,\n          `slug` text NOT NULL,\n          `directory` text NOT NULL,\n          `path` text,\n          `title` text,\n          `version` text NOT NULL,\n          `share_url` text,\n          `summary_additions` integer,\n          `summary_deletions` integer,\n          `summary_files` integer,\n          `summary_diffs` text,\n          `metadata` text,\n          `cost` real DEFAULT 0 NOT NULL,\n          `tokens_input` integer DEFAULT 0 NOT NULL,\n          `tokens_output` integer DEFAULT 0 NOT NULL,\n          `tokens_reasoning` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_read` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_write` integer DEFAULT 0 NOT NULL,\n          `revert` text,\n          `permission` text,\n          `agent` text,\n          `model` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_compacting` integer,\n          `time_archived` integer,\n          `time_suspended` integer,\n          CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    stmts.push(mig_lit("ALTER TABLE `event` ADD `created` integer DEFAULT 0 NOT NULL;"));
+    stmts.push(mig_lit("\n        CREATE TABLE IF NOT EXISTS `__new_session_message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_message_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    return mig_run_statements(h, ctx, &stmts);
+}
+
+fn mig_loose_psylocke_last(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("DROP TABLE `session_message`;"));
+    stmts.push(mig_lit("ALTER TABLE `__new_session_message` RENAME TO `session_message`;"));
+    stmts.push(mig_lit("CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_pending_session_delivery_seq_idx` ON `session_pending` (`session_id`,`delivery`,`admitted_seq`);"));
+    stmts.push(mig_lit("CREATE UNIQUE INDEX `session_pending_session_compaction_idx` ON `session_pending` (`session_id`) WHERE \"session_pending\".\"type\" = 'compaction';"));
+    stmts.push(mig_lit("CREATE UNIQUE INDEX `session_pending_session_admitted_seq_idx` ON `session_pending` (`session_id`,`admitted_seq`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_project_idx` ON `session_v2` (`project_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_parent_idx` ON `session_v2` (`parent_id`);"));
+    stmts.push(mig_lit("CREATE INDEX `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE \"session_v2\".\"time_suspended\" is not null;"));
+    stmts.push(mig_lit("DROP TABLE `data_migration`;"));
+    stmts.push(mig_lit("DROP TABLE `session_context_epoch`;"));
+    stmts.push(mig_lit("DROP TABLE `session_input`;"));
+    return mig_run_statements(h, ctx, &stmts);
+}
+
+fn mig_loose_psylocke(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let marker_id: Str = mig_lit("20260730195856_optional_session_title");
+    let cols: Vec<Str> = mig_cols1("id");
+    let rest: Str = mig_cat(mig_lit("FROM migration WHERE id = "), mig_sql_text(marker_id));
+    let mr: MigBoolRes = mig_exists_row(h, ctx, &cols, rest);
+    let mr_kind: i64 = mr.kind;
+    let mr_err: Str = mr.err;
+    let mr_value: bool = mr.value;
+    h = mr.host;
+    if mr_kind != 0 { return mig_res(h, mr_kind, mr_err); };
+    if mr_value { return mig_loose_psylocke_v2(h, ctx); };
+    return mig_loose_psylocke_v1(h, ctx);
+}
+
+fn mig_loose_psylocke_v1(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let r1: MigRes = mig_loose_psylocke_first(h, ctx);
+    let r1_kind: i64 = r1.kind;
+    let r1_err: Str = r1.err;
+    h = r1.host;
+    if r1_kind != 0 { return mig_res(h, r1_kind, r1_err); };
+    return mig_loose_psylocke_v1_mid(h, ctx);
+}
+
+fn mig_loose_psylocke_v1_mid(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cols1: Vec<Str> = mig_cols1("1");
+    let hr: MigBoolRes = mig_exists_row(h, ctx, &cols1, mig_lit("FROM session_message LIMIT 1"));
+    let hr_kind: i64 = hr.kind;
+    let hr_err: Str = hr.err;
+    let hr_value: bool = hr.value;
+    h = hr.host;
+    if hr_kind != 0 { return mig_res(h, hr_kind, hr_err); };
+    if hr_value {
+        let stmts: Vec<Str> = Vec::new();
+        stmts.push(mig_lit("CREATE TABLE migration_v1_api_message AS SELECT id, session_id, type, seq, time_created, time_updated, data FROM session_message AS m WHERE NOT EXISTS (SELECT 1 FROM message WHERE session_id = m.session_id)"));
+        stmts.push(mig_lit("CREATE INDEX migration_v1_api_message_idx ON migration_v1_api_message(session_id, seq)"));
+        let r2: MigRes = mig_run_statements(h, ctx, &stmts);
+        let r2_kind: i64 = r2.kind;
+        let r2_err: Str = r2.err;
+        h = r2.host;
+        if r2_kind != 0 { return mig_res(h, r2_kind, r2_err); };
+    };
+    return mig_loose_psylocke_last(h, ctx);
+}
+
+// ---------- 20260805200742_import_legacy_credentials ----------
+
+struct MigPair {
+    name: Str,
+    value: Str,
+}
+
+// kind: 0 none, 1 oauth, 2 key, 3 wellknown.
+struct MigLegacy {
+    kind: i64,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    has_account: bool,
+    account: Str,
+    has_enterprise: bool,
+    enterprise: Str,
+    key: Str,
+    token: Str,
+    has_metadata: bool,
+    metadata: Vec<MigPair>,
+}
+
+fn mig_legacy_none() -> MigLegacy {
+    let metadata: Vec<MigPair> = Vec::new();
+    return MigLegacy {
+        kind: 0,
+        refresh: mig_lit(""),
+        access: mig_lit(""),
+        expires: 0,
+        has_account: false,
+        account: mig_lit(""),
+        has_enterprise: false,
+        enterprise: mig_lit(""),
+        key: mig_lit(""),
+        token: mig_lit(""),
+        has_metadata: false,
+        metadata: metadata,
+    };
+}
+
+// Json.find + String projection (string_field).
+fn mig_json_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    return match found {
+        Some(v) => { json_as_string(&v) },
+        None => { let n: Option<Str> = None; n }
+    };
+}
+
+struct MigOptOptStr {
+    ok: bool,
+    has: bool,
+    value: Str,
+}
+
+// optional_string_field: absent -> Some None; a string ->
+// Some (Some s); anything else -> None.
+fn mig_json_optional_string_field(fields: &Vec<JsonTField>, name: Str) -> MigOptOptStr {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    return match found {
+        None => { MigOptOptStr { ok: true, has: false, value: mig_lit("") } },
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { MigOptOptStr { ok: true, has: true, value: s } },
+                _ => { MigOptOptStr { ok: false, has: false, value: mig_lit("") } }
+            }
+        }
+    };
+}
+
+fn mig_legacy_oauth(fields: &Vec<JsonTField>) -> MigLegacy {
+    let refresh: Option<Str> = mig_json_string_field(fields, mig_lit("refresh"));
+    let access: Option<Str> = mig_json_string_field(fields, mig_lit("access"));
+    let expires_json: Option<JsonT> = json_find_in_fields(mig_lit("expires"), fields);
+    let account: MigOptOptStr = mig_json_optional_string_field(fields, mig_lit("accountId"));
+    let enterprise: MigOptOptStr = mig_json_optional_string_field(fields, mig_lit("enterpriseUrl"));
+    let out: MigLegacy = mig_legacy_none();
+    let ok: bool = true;
+    match refresh {
+        Some(v) => { out.refresh = v; },
+        None => { ok = false; }
+    };
+    match access {
+        Some(v) => { out.access = v; },
+        None => { ok = false; }
+    };
+    if !account.ok || !enterprise.ok { ok = false; };
+    let expires: i64 = 0;
+    match expires_json {
+        Some(v) => {
+            let ai: Option<i64> = fe_as_int(&v);
+            match ai {
+                Some(e) => {
+                    if e >= 0 { expires = e; } else { ok = false; };
+                },
+                None => { ok = false; }
+            };
+        },
+        None => { ok = false; }
+    };
+    if !ok { return mig_legacy_none(); };
+    out.kind = 1;
+    out.expires = expires;
+    out.has_account = account.has;
+    out.account = account.value;
+    out.has_enterprise = enterprise.has;
+    out.enterprise = enterprise.value;
+    return out;
+}
+
+fn mig_legacy_api(fields: &Vec<JsonTField>) -> MigLegacy {
+    let key: Option<Str> = mig_json_string_field(fields, mig_lit("key"));
+    let meta_found: Option<JsonT> = json_find_in_fields(mig_lit("metadata"), fields);
+    let out: MigLegacy = mig_legacy_none();
+    let ok: bool = true;
+    match key {
+        Some(v) => { out.key = v; },
+        None => { ok = false; }
+    };
+    match meta_found {
+        None => {},
+        Some(v) => {
+            match v {
+                JsonT::JObject(entries) => {
+                    let pairs: Vec<MigPair> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(entries) && ok {
+                        let entry: JsonTField = entries[i];
+                        match entry.value {
+                            JsonT::JString(s) => { pairs.push(MigPair { name: entry.key, value: s }); },
+                            _ => { ok = false; }
+                        };
+                        i = i + 1;
+                    }
+                    if ok {
+                        out.has_metadata = true;
+                        out.metadata = pairs;
+                    };
+                },
+                _ => { ok = false; }
+            }
+        }
+    };
+    if !ok { return mig_legacy_none(); };
+    out.kind = 2;
+    return out;
+}
+
+fn mig_legacy_wellknown(fields: &Vec<JsonTField>) -> MigLegacy {
+    let key: Option<Str> = mig_json_string_field(fields, mig_lit("key"));
+    let token: Option<Str> = mig_json_string_field(fields, mig_lit("token"));
+    let out: MigLegacy = mig_legacy_none();
+    let ok: bool = true;
+    match key {
+        Some(v) => { out.key = v; },
+        None => { ok = false; }
+    };
+    match token {
+        Some(v) => { out.token = v; },
+        None => { ok = false; }
+    };
+    if !ok { return mig_legacy_none(); };
+    out.kind = 3;
+    return out;
+}
+
+fn mig_legacy_value_of_json(v: &JsonT) -> MigLegacy {
+    return match v {
+        JsonT::JObject(fields) => {
+            let type_name: Option<Str> = mig_json_string_field(&fields, mig_lit("type"));
+            match type_name {
+                Some(t) => {
+                    if mig_eq(t, mig_lit("oauth")) {
+                        mig_legacy_oauth(&fields)
+                    } else if mig_eq(t, mig_lit("api")) {
+                        mig_legacy_api(&fields)
+                    } else if mig_eq(t, mig_lit("wellknown")) {
+                        mig_legacy_wellknown(&fields)
+                    } else {
+                        mig_legacy_none()
+                    }
+                },
+                None => { mig_legacy_none() }
+            }
+        },
+        _ => { mig_legacy_none() }
+    };
+}
+
+fn mig_legacy_method_id(integration_id: Str) -> Str {
+    if mig_eq(integration_id, mig_lit("openai")) { return mig_lit("chatgpt-browser"); };
+    if mig_eq(integration_id, mig_lit("github-copilot")) { return mig_lit("device"); };
+    if mig_eq(integration_id, mig_lit("opencode")) { return mig_lit("device"); };
+    if mig_eq(integration_id, mig_lit("xai")) { return mig_lit("device"); };
+    return mig_lit("oauth");
+}
+
+fn mig_strip_trailing_slashes(s: Str) -> Str {
+    let i: i64 = mig_len(s);
+    while i > 0 && mig_byte(s, i - 1) == 47 { i = i - 1; }
+    return mig_sub(s, 0, i);
+}
+
+fn mig_blank_crvalue() -> CrValue {
+    let metadata: Vec<JsonTField> = Vec::new();
+    return CrValue {
+        kind: 0,
+        key: mig_lit(""),
+        method_id: mig_lit(""),
+        refresh: mig_lit(""),
+        access: mig_lit(""),
+        expires: 0,
+        has_metadata: false,
+        metadata: metadata,
+    };
+}
+
+fn mig_credential_key(value: &MigLegacy) -> CrValue {
+    let out: CrValue = mig_blank_crvalue();
+    out.kind = 0;
+    out.key = value.key;
+    if value.has_metadata {
+        let fields: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(value.metadata) {
+            fields.push(JsonTField { key: value.metadata[i].name, value: JsonT::JString(value.metadata[i].value) });
+            i = i + 1;
+        }
+        out.has_metadata = true;
+        out.metadata = fields;
+    };
+    return out;
+}
+
+fn mig_credential_oauth(integration_id: Str, value: &MigLegacy) -> CrValue {
+    let out: CrValue = mig_blank_crvalue();
+    out.kind = 1;
+    out.method_id = mig_legacy_method_id(integration_id);
+    out.refresh = value.refresh;
+    out.access = value.access;
+    out.expires = value.expires;
+    if value.has_account || value.has_enterprise {
+        let fields: Vec<JsonTField> = Vec::new();
+        if value.has_account {
+            fields.push(JsonTField { key: mig_lit("accountID"), value: JsonT::JString(value.account) });
+        };
+        if value.has_enterprise {
+            fields.push(JsonTField { key: mig_lit("enterpriseUrl"), value: JsonT::JString(value.enterprise) });
+        };
+        out.has_metadata = true;
+        out.metadata = fields;
+    };
+    return out;
+}
+
+fn mig_credential_of_legacy(integration_id: Str, value: &MigLegacy) -> CrValue {
+    if value.kind == 2 { return mig_credential_key(value); };
+    if value.kind == 3 {
+        let out: CrValue = mig_blank_crvalue();
+        out.kind = 0;
+        out.key = value.token;
+        return out;
+    };
+    return mig_credential_oauth(integration_id, value);
+}
+
+struct MigImportFold {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    origins: Vec<Str>,
+}
+
+fn mig_import_one(h: MigHost, ctx: &MigCtx, id: Str, raw: &JsonT, origins: Vec<Str>) -> MigImportFold {
+    let value: MigLegacy = mig_legacy_value_of_json(raw);
+    if value.kind == 0 {
+        return mig_foldres(h, 0, mig_lit(""), origins);
+    };
+    let integration_id: Str = mig_strip_trailing_slashes(id);
+    if mig_len(integration_id) == 0 {
+        return mig_foldres(h, 0, mig_lit(""), origins);
+    };
+    if value.kind == 3 { origins.push(integration_id); };
+    return mig_import_one_checked(h, ctx, integration_id, &value, origins);
+}
+
+fn mig_import_one_checked(h: MigHost, ctx: &MigCtx, integration_id: Str, value: &MigLegacy, origins: Vec<Str>) -> MigImportFold {
+    let cols: Vec<Str> = mig_cols1("id");
+    let rest: Str = mig_cat(mig_lit("FROM credential WHERE integration_id = "), mig_sql_text(integration_id));
+    let er: MigBoolRes = mig_exists_row(h, ctx, &cols, rest);
+    let er_kind: i64 = er.kind;
+    let er_err: Str = er.err;
+    let er_value: bool = er.value;
+    h = er.host;
+    if er_kind != 0 {
+        return mig_foldres(h, er_kind, er_err, origins);
+    };
+    if er_value {
+        return mig_foldres(h, 0, mig_lit(""), origins);
+    };
+    let credential: CrValue = mig_credential_of_legacy(integration_id, &value);
+    return mig_import_insert(h, ctx, integration_id, &credential, origins);
+}
+
+fn mig_import_insert(h: MigHost, ctx: &MigCtx, integration_id: Str, credential: &CrValue, origins: Vec<Str>) -> MigImportFold {
+    let label: Str = mig_lit("API key");
+    if credential.kind == 1 { label = mig_lit("OAuth"); };
+    let nowr: MigStrRes = mig_now_ms(h);
+    let nowr_value: Str = nowr.value;
+    h = nowr.host;
+    let idr: MigStrRes = mig_create_id(h);
+    let idr_value: Str = idr.value;
+    h = idr.host;
+    let parts: Vec<Str> = Vec::new();
+    parts.push(mig_sql_text(idr_value));
+    parts.push(mig_sql_text(integration_id));
+    parts.push(mig_sql_text(label));
+    parts.push(mig_sql_text(cr_value_to_string(credential)));
+    parts.push(nowr_value);
+    parts.push(nowr_value);
+    let script: Str = mig_cat3(mig_lit("INSERT INTO credential (id, integration_id, label, value, time_created, time_updated) VALUES ("), mig_join(&parts, mig_lit(", ")), mig_lit(");"));
+    let r: MigRes = mig_exec(h, ctx, script);
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    return MigImportFold { host: r.host, kind: r_kind, err: r_err, origins: origins };
+}
+
+fn mig_import_kv(h: MigHost, ctx: &MigCtx, origins: &Vec<Str>) -> MigRes {
+    let cols: Vec<Str> = mig_cols1("value");
+    let rest: Str = mig_cat(mig_lit("FROM kv WHERE key = "), mig_sql_text(mig_lit("wellknown:sources")));
+    let sr: MigRowRes = mig_query_one(h, ctx, &cols, rest);
+    let sr_kind: i64 = sr.kind;
+    let sr_err: Str = sr.err;
+    let sr_has: bool = sr.has;
+    let sr_row: MigRow = sr.row;
+    h = sr.host;
+    if sr_kind != 0 { return mig_res(h, sr_kind, sr_err); };
+    let current: Vec<Str> = mig_kv_current(sr_has, &sr_row);
+    let merged: Vec<Str> = mig_kv_merge(&current, origins);
+    return mig_kv_insert(h, ctx, &merged);
+}
+
+fn mig_kv_current(has: bool, row: &MigRow) -> Vec<Str> {
+    let current: Vec<Str> = Vec::new();
+    if has && len(row.cells) == 1 {
+        match row.cells[0] {
+            Some(value) => {
+                let parsed: Option<JsonT> = jsonm_parse(value);
+                match parsed {
+                    Some(pv) => {
+                        match pv {
+                            JsonT::JArray(items) => {
+                                let i: i64 = 0;
+                                while i < len(items) {
+                                    match items[i] {
+                                        JsonT::JString(s) => { current.push(s); },
+                                        _ => {}
+                                    };
+                                    i = i + 1;
+                                }
+                            },
+                            _ => {}
+                        }
+                    },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+    };
+    return current;
+}
+
+fn mig_kv_merge(current: &Vec<Str>, origins: &Vec<Str>) -> Vec<Str> {
+    let merged: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(current) {
+        if !mig_mem_str(current[i], &merged) { merged.push(current[i]); };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(origins) {
+        if !mig_mem_str(origins[j], &merged) { merged.push(origins[j]); };
+        j = j + 1;
+    }
+    return merged;
+}
+
+fn mig_kv_insert(h: MigHost, ctx: &MigCtx, merged: &Vec<Str>) -> MigRes {
+    let items: Vec<JsonT> = Vec::new();
+    let k: i64 = 0;
+    while k < len(merged) {
+        items.push(JsonT::JString(merged[k]));
+        k = k + 1;
+    }
+    let nowr: MigStrRes = mig_now_ms(h);
+    let nowr_value: Str = nowr.value;
+    h = nowr.host;
+    let parts: Vec<Str> = Vec::new();
+    parts.push(mig_sql_text(mig_lit("wellknown:sources")));
+    parts.push(mig_sql_text(json_t_to_string(JsonT::JArray(items))));
+    parts.push(nowr_value);
+    parts.push(nowr_value);
+    let script: Str = mig_cat3(mig_lit("INSERT INTO kv (key, value, time_created, time_updated) VALUES ("), mig_join(&parts, mig_lit(", ")), mig_lit(") ON CONFLICT (key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated;"));
+    return mig_exec(h, ctx, script);
+}
+
+fn mig_import_entries(h: MigHost, ctx: &MigCtx, entries: &Vec<JsonTField>) -> MigRes {
+    let origins: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let entry: JsonTField = entries[i];
+        let r: MigImportFold = mig_import_one(h, ctx, entry.key, &entry.value, origins);
+        let r_origins: Vec<Str> = r.origins;
+        let r_kind: i64 = r.kind;
+        let r_err: Str = r.err;
+        h = r.host;
+        origins = r_origins;
+        if r_kind != 0 { return mig_res(h, r_kind, r_err); };
+        i = i + 1;
+    }
+    if len(origins) == 0 { return mig_ok(h); };
+    return mig_import_kv(h, ctx, &origins);
+}
+
+fn mig_import_legacy_credentials(h: MigHost, ctx: &MigCtx, filepath: Str) -> MigRes {
+    let fr: MigOptStrRes = mig_read_file_opt(h, filepath);
+    let fr_has: bool = fr.has;
+    let fr_value: Str = fr.value;
+    h = fr.host;
+    if !fr_has { return mig_ok(h); };
+    let parsed: Option<JsonT> = jsonm_parse(fr_value);
+    return mig_import_parsed(h, ctx, parsed);
+}
+
+fn mig_import_parsed(h: MigHost, ctx: &MigCtx, parsed: Option<JsonT>) -> MigRes {
+    return match parsed {
+        Some(v) => { mig_import_some(h, ctx, &v) },
+        None => { mig_ok(h) }
+    };
+}
+
+fn mig_import_some(h: MigHost, ctx: &MigCtx, v: &JsonT) -> MigRes {
+    return match v {
+        JsonT::JObject(entries) => { mig_import_entries(h, ctx, &entries) },
+        _ => { mig_ok(h) }
+    };
+}
+
+fn mig_import_legacy_credentials_migration(h: MigHost, ctx: &MigCtx) -> MigRes {
+    return mig_import_legacy_credentials(h, ctx, mig_concat(ctx.data_dir, mig_lit("auth.json")));
+}
+
+// ---------- media type sniffing / blob ids ----------
+
+fn mig_detect_media_type(bytes: Str) -> Option<Str> {
+    return mime_detect_media_type(bytes);
+}
+
+fn mig_is_blob_id(name: Str) -> bool {
+    if mig_len(name) != 31 { return false; };
+    if !mig_eq(mig_sub(name, 0, 5), mig_lit("blob_")) { return false; };
+    let i: i64 = 0;
+    while i < 12 {
+        let c: i64 = mig_byte(name, 5 + i);
+        let hex: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !hex { return false; };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 14 {
+        let c: i64 = mig_byte(name, 17 + j);
+        let alnum: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        if !alnum { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+// ---------- 20261130201611_blob_catalog ----------
+
+fn mig_blob_catalog_one(h: MigHost, ctx: &MigCtx, directory: Str, id: Str) -> MigRes {
+    if !mig_is_blob_id(id) { return mig_ok(h); };
+    let path: Str = mig_concat(directory, id);
+    let sr: MigStatRes = mig_stat(h, path);
+    let sr_ok: bool = sr.ok;
+    let sr_mtime_bits: u64 = sr.mtime_bits;
+    let sr_size: i64 = sr.size;
+    h = sr.host;
+    if !sr_ok { return mig_ok(h); };
+    return mig_blob_catalog_head(h, ctx, id, path, sr_size, sr_mtime_bits);
+}
+
+fn mig_blob_catalog_head(h: MigHost, ctx: &MigCtx, id: Str, path: Str, sr_size: i64, sr_mtime_bits: u64) -> MigRes {
+    let hr: MigOptStrRes = mig_read_head(h, path, 64);
+    let hr_has: bool = hr.has;
+    let hr_value: Str = hr.value;
+    h = hr.host;
+    if !hr_has { return mig_ok(h); };
+    let mime: Str = mig_lit("application/octet-stream");
+    let detected: Option<Str> = mig_detect_media_type(hr_value);
+    match detected {
+        Some(m) => { mime = m; },
+        None => {}
+    };
+    let time: i64 = mig_round_i64(f64_from_bits(sr_mtime_bits) * 1000.0);
+    return mig_blob_catalog_insert(h, ctx, id, mime, sr_size, time);
+}
+
+fn mig_blob_catalog_insert(h: MigHost, ctx: &MigCtx, id: Str, mime: Str, size: i64, time: i64) -> MigRes {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(mig_sql_text(id));
+    parts.push(mig_sql_text(mime));
+    parts.push(mig_i64_s(size));
+    parts.push(mig_i64_s(time));
+    parts.push(mig_i64_s(time));
+    let script: Str = mig_cat3(mig_lit("INSERT OR IGNORE INTO blob_v2 (id, mime, bytes, time_created, time_updated) VALUES ("), mig_join(&parts, mig_lit(", ")), mig_lit(");"));
+    return mig_exec(h, ctx, script);
+}
+
+fn mig_blob_catalog(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("\n        CREATE TABLE `blob_v2` (\n          `id` text PRIMARY KEY,\n          `session_id` text,\n          `mime` text NOT NULL,\n          `bytes` integer NOT NULL,\n          `name` text,\n          `width` integer,\n          `height` integer,\n          `duration_ms` integer,\n          `metadata` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    stmts.push(mig_lit("CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE \"blob_v2\".\"session_id\" is not null;"));
+    let r0: MigRes = mig_run_statements(h, ctx, &stmts);
+    let r0_kind: i64 = r0.kind;
+    let r0_err: Str = r0.err;
+    h = r0.host;
+    if r0_kind != 0 { return mig_res(h, r0_kind, r0_err); };
+    let directory: Str = mig_concat(ctx.data_dir, mig_lit("blobs"));
+    let rr: MigStrsRes = mig_readdir(h, directory);
+    let rr_kind: i64 = rr.kind;
+    let rr_err: Str = rr.err;
+    let rr_items: Vec<Str> = rr.items;
+    h = rr.host;
+    let names: Vec<Str> = mig_empty_strs();
+    if rr_kind == 0 { names = rr_items; };
+    return mig_blob_catalog_loop(h, ctx, directory, &names);
+}
+
+fn mig_blob_catalog_loop(h: MigHost, ctx: &MigCtx, directory: Str, names: &Vec<Str>) -> MigRes {
+    let i: i64 = 0;
+    while i < len(names) {
+        let r: MigRes = mig_blob_catalog_one(h, ctx, directory, names[i]);
+        let r_kind: i64 = r.kind;
+        let r_err: Str = r.err;
+        h = r.host;
+        if r_kind != 0 { return mig_res(h, r_kind, r_err); };
+        i = i + 1;
+    }
+    return mig_ok(h);
+}
+
+// ---------- 20261202041631_blob_hash ----------
+
+struct MigIdHash {
+    id: Str,
+    hash: Str,
+}
+
+struct MigHashedRes {
+    host: MigHost,
+    kind: i64,
+    err: Str,
+    hashed: Vec<MigIdHash>,
+}
+
+fn mig_blob_ids(h: MigHost, ctx: &MigCtx) -> MigStrsRes {
+    let cols: Vec<Str> = mig_cols1("id");
+    let r: MigRowsRes = mig_query(h, ctx, &cols, mig_lit("FROM blob_v2"));
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let r_rows: Vec<MigRow> = r.rows;
+    h = r.host;
+    if r_kind != 0 {
+        return mig_strsres(h, r_kind, r_err, mig_empty_strs());
+    };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r_rows) {
+        let row: MigRow = r_rows[i];
+        if len(row.cells) == 1 {
+            match row.cells[0] {
+                Some(id) => { out.push(id); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return mig_strsres(h, 0, mig_lit(""), out);
+}
+
+fn mig_blob_hash_collect(h: MigHost, directory: Str, ids: &Vec<Str>) -> MigHashedRes {
+    let hashed: Vec<MigIdHash> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let id: Str = ids[i];
+        let hr: MigHashRes = mig_hash_file(h, mig_concat(directory, id));
+        let hr_ok: bool = hr.ok;
+        let hr_hash: Str = hr.hash;
+        let hr_err_tag: Str = hr.err_tag;
+        h = hr.host;
+        if hr_ok {
+            hashed.push(MigIdHash { id: id, hash: hr_hash });
+        } else if mig_is_transient(hr_err_tag) {
+            return MigHashedRes { host: h, kind: 1, err: mig_cat(mig_lit("blob hash: "), mig_error_message(hr_err_tag)), hashed: hashed };
+        };
+        i = i + 1;
+    }
+    return mig_hashedres(h, 0, mig_lit(""), hashed);
+}
+
+fn mig_blob_hash(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let directory: Str = mig_concat(ctx.data_dir, mig_lit("blobs"));
+    let r0: MigRes = mig_exec(h, ctx, mig_lit("\n        CREATE TABLE `__new_blob_v2` (\n          `id` text PRIMARY KEY,\n          `session_id` text,\n          `hash` text NOT NULL,\n          `mime` text NOT NULL,\n          `bytes` integer NOT NULL,\n          `name` text,\n          `width` integer,\n          `height` integer,\n          `duration_ms` integer,\n          `metadata` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    let r0_kind: i64 = r0.kind;
+    let r0_err: Str = r0.err;
+    h = r0.host;
+    if r0_kind != 0 { return mig_res(h, r0_kind, r0_err); };
+    return mig_blob_hash_ids(h, ctx, directory);
+}
+
+fn mig_blob_hash_ids(h: MigHost, ctx: &MigCtx, directory: Str) -> MigRes {
+    let ir: MigStrsRes = mig_blob_ids(h, ctx);
+    let ir_kind: i64 = ir.kind;
+    let ir_err: Str = ir.err;
+    let ir_items: Vec<Str> = ir.items;
+    h = ir.host;
+    if ir_kind != 0 { return mig_res(h, ir_kind, ir_err); };
+    let hr: MigHashedRes = mig_blob_hash_collect(h, directory, &ir_items);
+    let hr_kind: i64 = hr.kind;
+    let hr_err: Str = hr.err;
+    let hr_hashed: Vec<MigIdHash> = hr.hashed;
+    h = hr.host;
+    if hr_kind != 0 { return mig_res(h, hr_kind, hr_err); };
+    return mig_blob_hash_write(h, ctx, directory, &hr_hashed);
+}
+
+fn mig_blob_hash_write(h: MigHost, ctx: &MigCtx, directory: Str, hr_hashed: &Vec<MigIdHash>) -> MigRes {
+    let i: i64 = 0;
+    while i < len(hr_hashed) {
+        let pair: MigIdHash = hr_hashed[i];
+        let script: Str = mig_cat3(mig_lit("INSERT INTO __new_blob_v2 (id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated) SELECT id, session_id, "), mig_sql_text(pair.hash), mig_cat3(mig_lit(", mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated FROM blob_v2 WHERE id = "), mig_sql_text(pair.id), mig_lit(";")));
+        let r: MigRes = mig_exec(h, ctx, script);
+        let r_kind: i64 = r.kind;
+        let r_err: Str = r.err;
+        h = r.host;
+        if r_kind != 0 { return mig_res(h, r_kind, r_err); };
+        i = i + 1;
+    }
+    let stmts: Vec<Str> = Vec::new();
+    stmts.push(mig_lit("DROP TABLE `blob_v2`;"));
+    stmts.push(mig_lit("ALTER TABLE `__new_blob_v2` RENAME TO `blob_v2`;"));
+    stmts.push(mig_lit("CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`);"));
+    stmts.push(mig_lit("CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE \"blob_v2\".\"session_id\" is not null;"));
+    let r2: MigRes = mig_run_statements(h, ctx, &stmts);
+    let r2_kind: i64 = r2.kind;
+    let r2_err: Str = r2.err;
+    h = r2.host;
+    if r2_kind != 0 { return mig_res(h, r2_kind, r2_err); };
+    return mig_blob_hash_link(h, directory, hr_hashed);
+}
+
+fn mig_blob_hash_link(h: MigHost, directory: Str, hr_hashed: &Vec<MigIdHash>) -> MigRes {
+    let j: i64 = 0;
+    while j < len(hr_hashed) {
+        let pair: MigIdHash = hr_hashed[j];
+        let lr: MigRes = mig_link_once(h, mig_concat(directory, pair.id), mig_concat(directory, pair.hash));
+        let lr_kind: i64 = lr.kind;
+        let lr_err: Str = lr.err;
+        h = lr.host;
+        if lr_kind != 0 { return mig_res(h, lr_kind, lr_err); };
+        j = j + 1;
+    }
+    return mig_ok(h);
+}
+
+// ---------- 20261202051500_blob_hash_cleanup ----------
+
+fn mig_blob_hash_cleanup(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let directory: Str = mig_concat(ctx.data_dir, mig_lit("blobs"));
+    return mig_blob_cleanup_ids(h, ctx, directory);
+}
+
+fn mig_blob_cleanup_ids(h: MigHost, ctx: &MigCtx, directory: Str) -> MigRes {
+    let ir: MigStrsRes = mig_blob_ids(h, ctx);
+    let ir_kind: i64 = ir.kind;
+    let ir_err: Str = ir.err;
+    let ir_items: Vec<Str> = ir.items;
+    h = ir.host;
+    if ir_kind != 0 { return mig_res(h, ir_kind, ir_err); };
+    let i: i64 = 0;
+    while i < len(ir_items) {
+        let ur: MigFsOpRes = mig_unlink(h, mig_concat(directory, ir_items[i]));
+        let ur_ok: bool = ur.ok;
+        let ur_err_tag: Str = ur.err_tag;
+        h = ur.host;
+        if !ur_ok && !mig_eq(ur_err_tag, mig_lit("ENOENT")) {
+            return mig_err(h, mig_error_message(ur_err_tag));
+        };
+        i = i + 1;
+    }
+    return mig_ok(h);
+}
+
+// ---------- 20261211112203_session_asset ----------
+
+fn mig_session_asset(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cols: Vec<Str> = mig_cols1("id");
+    let dr: MigBoolRes = mig_exists_row(h, ctx, &cols, mig_lit("FROM migration WHERE id IN ('20261210185440_session_asset', '20261211110435_session_asset')"));
+    let dr_kind: i64 = dr.kind;
+    let dr_err: Str = dr.err;
+    let dr_value: bool = dr.value;
+    h = dr.host;
+    if dr_kind != 0 { return mig_res(h, dr_kind, dr_err); };
+    if dr_value {
+        let dres: MigRes = mig_session_asset_draft(h, ctx);
+        let dres_kind: i64 = dres.kind;
+        let dres_err: Str = dres.err;
+        h = dres.host;
+        if dres_kind != 0 { return mig_res(h, dres_kind, dres_err); };
+    };
+    let stmts: Vec<Str> = mig_session_asset_statements();
+    return mig_run_statements(h, ctx, &stmts);
+}
+
+fn mig_session_asset_draft(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let r0: MigRes = mig_exec(h, ctx, mig_lit("DROP TABLE IF EXISTS session_asset;"));
+    let r0_kind: i64 = r0.kind;
+    let r0_err: Str = r0.err;
+    h = r0.host;
+    if r0_kind != 0 { return mig_res(h, r0_kind, r0_err); };
+    return mig_session_asset_draft_cols(h, ctx);
+}
+
+fn mig_session_asset_draft_cols(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cr: MigStrsRes = mig_table_columns(h, ctx, mig_lit("automation"));
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    let cr_items: Vec<Str> = cr.items;
+    h = cr.host;
+    if cr_kind != 0 { return mig_res(h, cr_kind, cr_err); };
+    if !mig_mem_str(mig_lit("timeout"), &cr_items) {
+        return mig_exec(h, ctx, mig_lit("ALTER TABLE automation ADD timeout text;"));
+    };
+    return mig_ok(h);
+}
+
+fn mig_session_asset_forward(h: MigHost, ctx: &MigCtx) -> MigRes {
+    return mig_session_asset(h, ctx);
+}
+
+// ---------- registry dispatch / apply ----------
+
+struct Mig {
+    id: Str,
+    fk: bool,
+    body: i64,
+    stmts: Vec<Str>,
+}
+
+fn mig_empty_stmts() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn mig_execute_imp_a(h: MigHost, ctx: &MigCtx, body: i64) -> MigRes {
+    if body == 1 { return mig_workspace_name(h, ctx); };
+    if body == 2 { return mig_session_metadata(h, ctx); };
+    if body == 3 { return mig_loose_psylocke(h, ctx); };
+    return mig_import_legacy_credentials_migration(h, ctx);
+}
+
+fn mig_execute_imp_b(h: MigHost, ctx: &MigCtx, body: i64) -> MigRes {
+    if body == 5 { return mig_blob_catalog(h, ctx); };
+    if body == 6 { return mig_blob_hash(h, ctx); };
+    if body == 7 { return mig_blob_hash_cleanup(h, ctx); };
+    return mig_session_asset_forward(h, ctx);
+}
+
+fn mig_execute(h: MigHost, ctx: &MigCtx, m: &Mig) -> MigRes {
+    if m.body == 0 { return mig_run_statements(h, ctx, &m.stmts); };
+    if m.body <= 4 { return mig_execute_imp_a(h, ctx, m.body); };
+    return mig_execute_imp_b(h, ctx, m.body);
+}
+
+fn mig_apply_one_run(h: MigHost, ctx: &MigCtx, m: &Mig) -> MigRes {
+    let br: MigRes = mig_exec(h, ctx, mig_lit("BEGIN IMMEDIATE;"));
+    let br_kind: i64 = br.kind;
+    let br_err: Str = br.err;
+    h = br.host;
+    if br_kind != 0 { return mig_res(h, br_kind, br_err); };
+    let result: MigRes = mig_execute(h, ctx, m);
+    let result_kind: i64 = result.kind;
+    let result_err: Str = result.err;
+    h = result.host;
+    if result_kind == 0 {
+        let jr: MigRes = mig_apply_journal(h, ctx, m);
+        result_kind = jr.kind;
+        result_err = jr.err;
+        h = jr.host;
+    };
+    return mig_apply_finish(h, ctx, result_kind, result_err);
+}
+
+fn mig_apply_journal(h: MigHost, ctx: &MigCtx, m: &Mig) -> MigRes {
+    let nowr: MigStrRes = mig_now_ms(h);
+    let nowr_value: Str = nowr.value;
+    h = nowr.host;
+    let script: Str = mig_cat3(mig_lit("INSERT INTO \"migration\" (id, time_completed) VALUES ("), mig_sql_text(m.id), mig_cat3(mig_lit(", "), nowr_value, mig_lit(");")));
+    return mig_exec(h, ctx, script);
+}
+
+fn mig_apply_finish(h: MigHost, ctx: &MigCtx, result_kind: i64, result_err: Str) -> MigRes {
+    if result_kind == 2 { return mig_res(h, result_kind, result_err); };
+    if result_kind == 0 {
+        return mig_exec(h, ctx, mig_lit("COMMIT;"));
+    };
+    let rr: MigRes = mig_exec(h, ctx, mig_lit("ROLLBACK;"));
+    h = rr.host;
+    return mig_res(h, result_kind, result_err);
+}
+
+fn mig_apply_one(h: MigHost, ctx: &MigCtx, m: &Mig) -> MigRes {
+    if m.fk { return mig_apply_one_run(h, ctx, m); };
+    let offr: MigRes = mig_exec(h, ctx, mig_lit("PRAGMA foreign_keys = OFF;"));
+    let offr_kind: i64 = offr.kind;
+    let offr_err: Str = offr.err;
+    h = offr.host;
+    if offr_kind != 0 { return mig_res(h, offr_kind, offr_err); };
+    let result: MigRes = mig_apply_one_run(h, ctx, m);
+    let result_kind: i64 = result.kind;
+    let result_err: Str = result.err;
+    h = result.host;
+    return mig_apply_one_on(h, ctx, result_kind, result_err);
+}
+
+fn mig_apply_one_on(h: MigHost, ctx: &MigCtx, result_kind: i64, result_err: Str) -> MigRes {
+    if result_kind == 2 { return mig_res(h, result_kind, result_err); };
+    let onr: MigRes = mig_exec(h, ctx, mig_lit("PRAGMA foreign_keys = ON;"));
+    let onr_kind: i64 = onr.kind;
+    let onr_err: Str = onr.err;
+    h = onr.host;
+    if onr_kind != 0 { return mig_res(h, onr_kind, onr_err); };
+    return mig_res(h, result_kind, result_err);
+}
+
+fn mig_completed_ids(h: MigHost, ctx: &MigCtx) -> MigStrsRes {
+    let cols: Vec<Str> = mig_cols1("id");
+    let r: MigRowsRes = mig_query(h, ctx, &cols, mig_lit("FROM \"migration\""));
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let r_rows: Vec<MigRow> = r.rows;
+    h = r.host;
+    if r_kind != 0 {
+        return mig_strsres(h, r_kind, r_err, mig_empty_strs());
+    };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r_rows) {
+        let row: MigRow = r_rows[i];
+        if len(row.cells) == 1 {
+            match row.cells[0] {
+                Some(id) => { out.push(id); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return mig_strsres(h, 0, mig_lit(""), out);
+}
+
+fn mig_seed_timestamp(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cols: Vec<Str> = Vec::new();
+    cols.push(mig_lit("created_at"));
+    cols.push(mig_lit("strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')"));
+    let r: MigRowsRes = mig_query(h, ctx, &cols, mig_lit("FROM \"__drizzle_migrations\" WHERE created_at IS NOT NULL"));
+    let r_kind: i64 = r.kind;
+    let r_err: Str = r.err;
+    let r_rows: Vec<MigRow> = r.rows;
+    h = r.host;
+    if r_kind != 0 { return mig_res(h, r_kind, r_err); };
+    let all: Vec<Mig> = mig_all();
+    let i: i64 = 0;
+    while i < len(r_rows) {
+        let rr: MigRes = mig_seed_row(h, ctx, &all, &r_rows[i]);
+        let rr_kind: i64 = rr.kind;
+        let rr_err: Str = rr.err;
+        h = rr.host;
+        if rr_kind != 0 { return mig_res(h, rr_kind, rr_err); };
+        i = i + 1;
+    }
+    return mig_ok(h);
+}
+
+fn mig_seed_find(all: &Vec<Mig>, pfx: Str) -> i64 {
+    let found: i64 = 0 - 1;
+    let j: i64 = 0;
+    while j < len(all) && found < 0 {
+        let mid: Str = all[j].id;
+        if mig_len(mid) > mig_len(pfx) && mig_eq(mig_sub(mid, 0, mig_len(pfx) + 1), mig_cat(pfx, mig_lit("_"))) {
+            found = j;
+        };
+        j = j + 1;
+    }
+    return found;
+}
+
+fn mig_seed_row(h: MigHost, ctx: &MigCtx, all: &Vec<Mig>, row: &MigRow) -> MigRes {
+    if len(row.cells) != 2 { return mig_ok(h); };
+    let created: Option<Str> = row.cells[0];
+    let prefix: Option<Str> = row.cells[1];
+    return match created {
+        Some(created_at) => {
+            match prefix {
+                Some(pfx) => { mig_seed_row_found(h, ctx, all, created_at, pfx) },
+                None => { mig_ok(h) }
+            }
+        },
+        None => { mig_ok(h) }
+    };
+}
+
+fn mig_seed_row_found(h: MigHost, ctx: &MigCtx, all: &Vec<Mig>, created_at: Str, pfx: Str) -> MigRes {
+    let found: i64 = mig_seed_find(all, pfx);
+    if found < 0 {
+        return mig_err(h, mig_cat3(mig_lit("Legacy migration timestamp "), created_at, mig_lit(" does not match any known migration")));
+    };
+    let nowr: MigStrRes = mig_now_ms(h);
+    let nowr_value: Str = nowr.value;
+    h = nowr.host;
+    let script: Str = mig_cat3(mig_lit("INSERT OR IGNORE INTO \"migration\" (id, time_completed) VALUES ("), mig_sql_text(all[found].id), mig_cat3(mig_lit(", "), nowr_value, mig_lit(");")));
+    return mig_exec(h, ctx, script);
+}
+
+fn mig_seed_from_drizzle(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cols: Vec<Str> = mig_cols1("name");
+    let hr: MigBoolRes = mig_exists_row(h, ctx, &cols, mig_lit("FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'"));
+    let hr_kind: i64 = hr.kind;
+    let hr_err: Str = hr.err;
+    let hr_value: bool = hr.value;
+    h = hr.host;
+    if hr_kind != 0 { return mig_res(h, hr_kind, hr_err); };
+    if !hr_value { return mig_ok(h); };
+    return mig_seed_columns(h, ctx);
+}
+
+fn mig_seed_columns(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let cr: MigStrsRes = mig_table_columns(h, ctx, mig_lit("__drizzle_migrations"));
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    let cr_items: Vec<Str> = cr.items;
+    h = cr.host;
+    if cr_kind != 0 { return mig_res(h, cr_kind, cr_err); };
+    if mig_mem_str(mig_lit("name"), &cr_items) {
+        return mig_seed_named(h, ctx);
+    };
+    return mig_seed_timestamp(h, ctx);
+}
+
+fn mig_seed_named(h: MigHost, ctx: &MigCtx) -> MigRes {
+    let nowr: MigStrRes = mig_now_ms(h);
+    let nowr_value: Str = nowr.value;
+    h = nowr.host;
+    let script: Str = mig_cat3(mig_lit("INSERT OR IGNORE INTO \"migration\" (id, time_completed) SELECT name, "), nowr_value, mig_lit(" FROM \"__drizzle_migrations\" WHERE name IS NOT NULL;"));
+    return mig_exec(h, ctx, script);
+}
+
+fn mig_apply(h: MigHost, has_data_dir: bool, data_dir: Str) -> MigStrsRes {
+    let dir: Str = h.default_data_dir;
+    if has_data_dir { dir = data_dir; };
+    let ctx: MigCtx = MigCtx { data_dir: dir };
+    let r0: MigRes = mig_exec(h, &ctx, mig_lit("CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);"));
+    let r0_kind: i64 = r0.kind;
+    let r0_err: Str = r0.err;
+    h = r0.host;
+    if r0_kind != 0 { return mig_strsres(h, r0_kind, r0_err, mig_empty_strs()); };
+    return mig_apply_completed(h, &ctx);
+}
+
+fn mig_apply_completed(h: MigHost, ctx: &MigCtx) -> MigStrsRes {
+    let cr: MigStrsRes = mig_completed_ids(h, ctx);
+    let cr_kind: i64 = cr.kind;
+    let cr_err: Str = cr.err;
+    let cr_items: Vec<Str> = cr.items;
+    h = cr.host;
+    if cr_kind != 0 { return mig_strsres(h, cr_kind, cr_err, mig_empty_strs()); };
+    let completed: Vec<Str> = cr_items;
+    if len(completed) == 0 {
+        return mig_apply_seeded(h, ctx);
+    };
+    return mig_apply_run(h, ctx, &completed);
+}
+
+fn mig_apply_seeded(h: MigHost, ctx: &MigCtx) -> MigStrsRes {
+    let sr: MigRes = mig_seed_from_drizzle(h, ctx);
+    let sr_kind: i64 = sr.kind;
+    let sr_err: Str = sr.err;
+    h = sr.host;
+    if sr_kind != 0 { return mig_strsres(h, sr_kind, sr_err, mig_empty_strs()); };
+    let cr2: MigStrsRes = mig_completed_ids(h, ctx);
+    let cr2_kind: i64 = cr2.kind;
+    let cr2_err: Str = cr2.err;
+    let cr2_items: Vec<Str> = cr2.items;
+    h = cr2.host;
+    if cr2_kind != 0 { return mig_strsres(h, cr2_kind, cr2_err, mig_empty_strs()); };
+    return mig_apply_run(h, ctx, &cr2_items);
+}
+
+fn mig_apply_run(h: MigHost, ctx: &MigCtx, completed: &Vec<Str>) -> MigStrsRes {
+    let all: Vec<Mig> = mig_all();
+    let applied: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        let m: Mig = all[i];
+        if !mig_mem_str(m.id, &completed) {
+            let r: MigRes = mig_apply_one(h, &ctx, &m);
+            let r_kind: i64 = r.kind;
+            let r_err: Str = r.err;
+            h = r.host;
+            if r_kind != 0 { return mig_strsres(h, r_kind, r_err, applied); };
+            applied.push(m.id);
+        };
+        i = i + 1;
+    }
+    return mig_strsres(h, 0, mig_lit(""), applied);
+}
+
+fn mig_ids() -> Vec<Str> {
+    let all: Vec<Mig> = mig_all();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        out.push(all[i].id);
+        i = i + 1;
+    }
+    return out;
+}
+fn mig_stmts0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `project` (\n          `id` text PRIMARY KEY,\n          `worktree` text NOT NULL,\n          `vcs` text,\n          `name` text,\n          `icon_url` text,\n          `icon_color` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_initialized` integer,\n          `sandboxes` text NOT NULL\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `part` (\n          `id` text PRIMARY KEY,\n          `message_id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_part_message_id_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `message`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `permission` (\n          `project_id` text PRIMARY KEY,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `session` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `parent_id` text,\n          `slug` text NOT NULL,\n          `directory` text NOT NULL,\n          `title` text NOT NULL,\n          `version` text NOT NULL,\n          `share_url` text,\n          `summary_additions` integer,\n          `summary_deletions` integer,\n          `summary_files` integer,\n          `summary_diffs` text,\n          `revert` text,\n          `permission` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_compacting` integer,\n          `time_archived` integer,\n          CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `todo` (\n          `session_id` text NOT NULL,\n          `content` text NOT NULL,\n          `status` text NOT NULL,\n          `priority` text NOT NULL,\n          `position` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `todo_pk` PRIMARY KEY(`session_id`, `position`),\n          CONSTRAINT `fk_todo_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `session_share` (\n          `session_id` text PRIMARY KEY,\n          `id` text NOT NULL,\n          `secret` text NOT NULL,\n          `url` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_session_share_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `message_session_idx` ON `message` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `part_message_idx` ON `part` (`message_id`);"));
+    v.push(mig_lit("CREATE INDEX `part_session_idx` ON `part` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `session_project_idx` ON `session` (`project_id`);"));
+    v.push(mig_lit("CREATE INDEX `session_parent_idx` ON `session` (`parent_id`);"));
+    v.push(mig_lit("CREATE INDEX `todo_session_idx` ON `todo` (`session_id`);"));
+    return v;
+}
+
+fn mig_stmts1() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `project` ADD `commands` text;"));
+    return v;
+}
+
+fn mig_stmts2() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `control_account` (\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `active` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts3() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY,\n          `branch` text,\n          `project_id` text NOT NULL,\n          `config` text NOT NULL,\n          CONSTRAINT `fk_workspace_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts4() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session` ADD `workspace_id` text;"));
+    v.push(mig_lit("CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`);"));
+    return v;
+}
+
+fn mig_stmts5() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `account` (\n          `id` text PRIMARY KEY,\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `selected_org_id` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `account_state` (\n          `id` integer PRIMARY KEY NOT NULL,\n          `active_account_id` text,\n          FOREIGN KEY (`active_account_id`) REFERENCES `account`(`id`) ON UPDATE no action ON DELETE set null\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts6() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `workspace` ADD `type` text NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `workspace` ADD `name` text;"));
+    v.push(mig_lit("ALTER TABLE `workspace` ADD `directory` text;"));
+    v.push(mig_lit("ALTER TABLE `workspace` ADD `extra` text;"));
+    v.push(mig_lit("ALTER TABLE `workspace` DROP COLUMN `config`;"));
+    return v;
+}
+
+fn mig_stmts7() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `account_state` ADD `active_org_id` text;"));
+    v.push(mig_lit("UPDATE `account_state` SET `active_org_id` = (SELECT `selected_org_id` FROM `account` WHERE `account`.`id` = `account_state`.`active_account_id`);"));
+    v.push(mig_lit("ALTER TABLE `account` DROP COLUMN `selected_org_id`;"));
+    return v;
+}
+
+fn mig_reg_part0(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260127222353_familiar_lady_ursula"), fk: true, body: 0, stmts: mig_stmts0() });
+    out.push(Mig { id: mig_lit("20260211171708_add_project_commands"), fk: true, body: 0, stmts: mig_stmts1() });
+    out.push(Mig { id: mig_lit("20260213144116_wakeful_the_professor"), fk: true, body: 0, stmts: mig_stmts2() });
+    out.push(Mig { id: mig_lit("20260225215848_workspace"), fk: true, body: 0, stmts: mig_stmts3() });
+    out.push(Mig { id: mig_lit("20260227213759_add_session_workspace_id"), fk: true, body: 0, stmts: mig_stmts4() });
+    out.push(Mig { id: mig_lit("20260228203230_blue_harpoon"), fk: true, body: 0, stmts: mig_stmts5() });
+    out.push(Mig { id: mig_lit("20260303231226_add_workspace_fields"), fk: true, body: 0, stmts: mig_stmts6() });
+    out.push(Mig { id: mig_lit("20260309230000_move_org_to_state"), fk: true, body: 0, stmts: mig_stmts7() });
+    return out;
+}
+
+fn mig_stmts9() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `message_session_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `part_message_idx`;"));
+    v.push(mig_lit("CREATE INDEX `message_session_time_created_id_idx` ON `message` (`session_id`,`time_created`,`id`);"));
+    v.push(mig_lit("CREATE INDEX `part_message_id_id_idx` ON `part` (`message_id`,`id`);"));
+    return v;
+}
+
+fn mig_stmts10() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `event_sequence` (\n          `aggregate_id` text PRIMARY KEY,\n          `seq` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `event` (\n          `id` text PRIMARY KEY,\n          `aggregate_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts11() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_entry` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_entry_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `session_entry_session_idx` ON `session_entry` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `session_entry_session_type_idx` ON `session_entry` (`session_id`,`type`);"));
+    v.push(mig_lit("CREATE INDEX `session_entry_time_created_idx` ON `session_entry` (`time_created`);"));
+    return v;
+}
+
+fn mig_stmts12() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        ALTER TABLE `project` ADD `icon_url_override` text;\n        UPDATE `project` SET `icon_url_override` = `icon_url` WHERE `icon_url` IS NOT NULL;\n      "));
+    return v;
+}
+
+fn mig_stmts13() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_entry_session_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_entry_session_type_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_entry_time_created_idx`;"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_idx` ON `session_message` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_type_idx` ON `session_message` (`session_id`,`type`);"));
+    v.push(mig_lit("CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`);"));
+    v.push(mig_lit("DROP TABLE `session_entry`;"));
+    return v;
+}
+
+fn mig_stmts14() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session` ADD `path` text;"));
+    return v;
+}
+
+fn mig_stmts15() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session` ADD `agent` text;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `model` text;"));
+    return v;
+}
+
+fn mig_reg_part1(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260312043431_session_message_cursor"), fk: true, body: 0, stmts: mig_stmts9() });
+    out.push(Mig { id: mig_lit("20260323234822_events"), fk: true, body: 0, stmts: mig_stmts10() });
+    out.push(Mig { id: mig_lit("20260410174513_workspace-name"), fk: false, body: 1, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20260413175956_chief_energizer"), fk: true, body: 0, stmts: mig_stmts11() });
+    out.push(Mig { id: mig_lit("20260423070820_add_icon_url_override"), fk: true, body: 0, stmts: mig_stmts12() });
+    out.push(Mig { id: mig_lit("20260427172553_slow_nightmare"), fk: true, body: 0, stmts: mig_stmts13() });
+    out.push(Mig { id: mig_lit("20260428004200_add_session_path"), fk: true, body: 0, stmts: mig_stmts14() });
+    out.push(Mig { id: mig_lit("20260501142318_next_venus"), fk: true, body: 0, stmts: mig_stmts15() });
+    return out;
+}
+
+fn mig_stmts17() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `event_sequence` ADD `owner_id` text;"));
+    return v;
+}
+
+fn mig_stmts18() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `workspace` ADD `time_used` integer NOT NULL DEFAULT 0;"));
+    return v;
+}
+
+fn mig_stmts19() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session` ADD `cost` real DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `tokens_input` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `tokens_output` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `tokens_reasoning` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `tokens_cache_read` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `session` ADD `tokens_cache_write` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("\n        UPDATE session\n        SET\n          cost = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.cost'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0),\n          tokens_input = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.tokens.input'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0),\n          tokens_output = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.tokens.output'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0),\n          tokens_reasoning = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.tokens.reasoning'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0),\n          tokens_cache_read = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.tokens.cache.read'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0),\n          tokens_cache_write = coalesce((\n            SELECT sum(coalesce(json_extract(message.data, '$.tokens.cache.write'), 0))\n            FROM message\n            WHERE message.session_id = session.id\n              AND json_extract(message.data, '$.role') = 'assistant'\n          ), 0)\n      "));
+    return v;
+}
+
+fn mig_stmts20() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `data_migration` (\n          `name` text PRIMARY KEY,\n          `time_completed` integer NOT NULL\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts21() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("UPDATE project SET worktree = REPLACE(worktree, char(92), '/') WHERE worktree GLOB '[A-Za-z]:' || char(92) || '*' OR worktree LIKE char(92) || char(92) || '%';"));
+    v.push(mig_lit("UPDATE project SET sandboxes = REPLACE(sandboxes, char(92) || char(92), '/') WHERE instr(sandboxes, char(92)) > 0 AND (worktree GLOB '[A-Za-z]:*' OR worktree LIKE '//%');"));
+    v.push(mig_lit("UPDATE session SET directory = REPLACE(directory, char(92), '/') WHERE directory GLOB '[A-Za-z]:' || char(92) || '*' OR directory LIKE char(92) || char(92) || '%';"));
+    v.push(mig_lit("UPDATE session SET path = REPLACE(path, char(92), '/') WHERE path IS NOT NULL AND instr(path, char(92)) > 0 AND (directory GLOB '[A-Za-z]:*' OR directory LIKE '//%');"));
+    return v;
+}
+
+fn mig_stmts22() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP TABLE `permission`;"));
+    return v;
+}
+
+fn mig_stmts23() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `permission` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `action` text NOT NULL,\n          `resource` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE UNIQUE INDEX `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`);"));
+    return v;
+}
+
+fn mig_reg_part2(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260504145000_add_sync_owner"), fk: true, body: 0, stmts: mig_stmts17() });
+    out.push(Mig { id: mig_lit("20260507164347_add_workspace_time"), fk: true, body: 0, stmts: mig_stmts18() });
+    out.push(Mig { id: mig_lit("20260510033149_session_usage"), fk: true, body: 0, stmts: mig_stmts19() });
+    out.push(Mig { id: mig_lit("20260511000411_data_migration_state"), fk: true, body: 0, stmts: mig_stmts20() });
+    out.push(Mig { id: mig_lit("20260511173437_session-metadata"), fk: true, body: 2, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20260601010001_normalize_storage_paths"), fk: true, body: 0, stmts: mig_stmts21() });
+    out.push(Mig { id: mig_lit("20260601202201_amazing_prowler"), fk: true, body: 0, stmts: mig_stmts22() });
+    out.push(Mig { id: mig_lit("20260602002951_lowly_union_jack"), fk: true, body: 0, stmts: mig_stmts23() });
+    return out;
+}
+
+fn mig_stmts25() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `project_directory` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `type` text NOT NULL,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts26() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_message_session_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_message_session_type_idx`;"));
+    v.push(mig_lit("CREATE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`);"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`);"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_type_time_created_id_idx` ON `session_message` (`session_id`,`type`,`time_created`,`id`);"));
+    return v;
+}
+
+fn mig_stmts27() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DELETE FROM `session_message`;"));
+    v.push(mig_lit("ALTER TABLE `session_message` ADD COLUMN `seq` integer NOT NULL;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_message_session_type_time_created_id_idx`;"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);"));
+    v.push(mig_lit("CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`);"));
+    return v;
+}
+
+fn mig_stmts28() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_input` (\n          `seq` integer PRIMARY KEY AUTOINCREMENT,\n          `id` text NOT NULL UNIQUE,\n          `session_id` text NOT NULL,\n          `prompt` text NOT NULL,\n          `delivery` text NOT NULL,\n          `promoted_seq` integer,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_input_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `session_input_session_pending_seq_idx` ON `session_input` (`session_id`,`promoted_seq`,`seq`);"));
+    return v;
+}
+
+fn mig_stmts29() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_input_session_pending_seq_idx`;"));
+    v.push(mig_lit("CREATE INDEX IF NOT EXISTS `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`);"));
+    v.push(mig_lit("CREATE INDEX IF NOT EXISTS `session_input_session_pending_delivery_seq_idx` ON `session_input` (`session_id`,`promoted_seq`,`delivery`,`seq`);"));
+    v.push(mig_lit("CREATE INDEX IF NOT EXISTS `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`);"));
+    return v;
+}
+
+fn mig_stmts30() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DELETE FROM `session_input`;"));
+    v.push(mig_lit("DELETE FROM `session_message`;"));
+    v.push(mig_lit("DELETE FROM `event`;"));
+    v.push(mig_lit("DELETE FROM `event_sequence`;"));
+    v.push(mig_lit("UPDATE `session` SET `workspace_id` = NULL;"));
+    v.push(mig_lit("DELETE FROM `workspace`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `event_aggregate_seq_idx`;"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`);"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_message_session_seq_idx`;"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);"));
+    v.push(mig_lit("\n        CREATE TABLE `__new_session_input` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `prompt` text NOT NULL,\n          `delivery` text NOT NULL,\n          `admitted_seq` integer NOT NULL,\n          `promoted_seq` integer,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_input_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("DROP TABLE `session_input`;"));
+    v.push(mig_lit("ALTER TABLE `__new_session_input` RENAME TO `session_input`;"));
+    v.push(mig_lit("CREATE INDEX `session_input_session_pending_delivery_seq_idx` ON `session_input` (`session_id`,`promoted_seq`,`delivery`,`admitted_seq`);"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `session_input_session_admitted_seq_idx` ON `session_input` (`session_id`,`admitted_seq`);"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `session_input_session_promoted_seq_idx` ON `session_input` (`session_id`,`promoted_seq`);"));
+    return v;
+}
+
+fn mig_stmts31() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_context_epoch` (\n          `session_id` text PRIMARY KEY,\n          `baseline` text NOT NULL,\n          `snapshot` text NOT NULL,\n          `baseline_seq` integer NOT NULL,\n          `replacement_seq` integer,\n          `revision` integer DEFAULT 0 NOT NULL,\n          CONSTRAINT `fk_session_context_epoch_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts32() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_context_epoch` ADD `agent` text DEFAULT 'build' NOT NULL;"));
+    return v;
+}
+
+fn mig_reg_part3(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260602182828_add_project_directories"), fk: true, body: 0, stmts: mig_stmts25() });
+    out.push(Mig { id: mig_lit("20260603001617_session_message_projection_indexes"), fk: true, body: 0, stmts: mig_stmts26() });
+    out.push(Mig { id: mig_lit("20260603040000_session_message_projection_order"), fk: true, body: 0, stmts: mig_stmts27() });
+    out.push(Mig { id: mig_lit("20260603141458_session_input_inbox"), fk: true, body: 0, stmts: mig_stmts28() });
+    out.push(Mig { id: mig_lit("20260603160727_jittery_ezekiel_stane"), fk: true, body: 0, stmts: mig_stmts29() });
+    out.push(Mig { id: mig_lit("20260604172448_event_sourced_session_input"), fk: false, body: 0, stmts: mig_stmts30() });
+    out.push(Mig { id: mig_lit("20260605003541_add_session_context_snapshot"), fk: true, body: 0, stmts: mig_stmts31() });
+    out.push(Mig { id: mig_lit("20260605042240_add_context_epoch_agent"), fk: true, body: 0, stmts: mig_stmts32() });
+    return out;
+}
+
+fn mig_stmts34() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `credential` (\n          `id` text PRIMARY KEY,\n          `connector_id` text NOT NULL,\n          `method_id` text NOT NULL,\n          `label` text NOT NULL,\n          `value` text NOT NULL,\n          `active` integer DEFAULT false NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("CREATE UNIQUE INDEX `credential_connector_active_idx` ON `credential` (`connector_id`) WHERE \"credential\".\"active\" = 1;"));
+    return v;
+}
+
+fn mig_stmts35() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `credential_connector_active_idx`;"));
+    v.push(mig_lit("DROP TABLE `credential`;"));
+    v.push(mig_lit("\n        CREATE TABLE `credential` (\n          `id` text PRIMARY KEY,\n          `integration_id` text,\n          `label` text NOT NULL,\n          `value` text NOT NULL,\n          `connector_id` text,\n          `method_id` text,\n          `active` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts36() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `project_directory` ADD `strategy` text;"));
+    v.push(mig_lit("\n        CREATE TABLE `__new_project_directory` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `type` text,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("INSERT INTO `__new_project_directory`(`project_id`, `directory`, `type`, `time_created`) SELECT `project_id`, `directory`, `type`, `time_created` FROM `project_directory`;"));
+    v.push(mig_lit("DROP TABLE `project_directory`;"));
+    v.push(mig_lit("ALTER TABLE `__new_project_directory` RENAME TO `project_directory`;"));
+    return v;
+}
+
+fn mig_stmts37() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_context_epoch` DROP COLUMN `agent`;"));
+    v.push(mig_lit("ALTER TABLE `session_context_epoch` DROP COLUMN `replacement_seq`;"));
+    v.push(mig_lit("ALTER TABLE `session_context_epoch` DROP COLUMN `revision`;"));
+    return v;
+}
+
+fn mig_stmts38() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DELETE FROM `session_context_epoch`;"));
+    v.push(mig_lit("DELETE FROM `session_input`;"));
+    v.push(mig_lit("DELETE FROM `session_message`;"));
+    v.push(mig_lit("DELETE FROM `event`;"));
+    v.push(mig_lit("DELETE FROM `event_sequence`;"));
+    return v;
+}
+
+fn mig_stmts39() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DELETE FROM `session_context_epoch`;"));
+    v.push(mig_lit("DELETE FROM `session_input`;"));
+    v.push(mig_lit("DELETE FROM `session_message`;"));
+    v.push(mig_lit("DELETE FROM `event`;"));
+    v.push(mig_lit("DELETE FROM `event_sequence`;"));
+    v.push(mig_lit("UPDATE `session` SET `workspace_id` = NULL WHERE `workspace_id` IS NOT NULL;"));
+    v.push(mig_lit("DELETE FROM `workspace`;"));
+    return v;
+}
+
+fn mig_reg_part4(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260611035744_credential"), fk: true, body: 0, stmts: mig_stmts34() });
+    out.push(Mig { id: mig_lit("20260611192811_lush_chimera"), fk: true, body: 0, stmts: mig_stmts35() });
+    out.push(Mig { id: mig_lit("20260612174303_project_dir_strategy"), fk: false, body: 0, stmts: mig_stmts36() });
+    out.push(Mig { id: mig_lit("20260622142730_simplify_session_context_epoch"), fk: true, body: 0, stmts: mig_stmts37() });
+    out.push(Mig { id: mig_lit("20260622170816_reset_v2_session_state"), fk: true, body: 0, stmts: mig_stmts38() });
+    out.push(Mig { id: mig_lit("20260622202450_simplify_session_input"), fk: true, body: 0, stmts: mig_stmts39() });
+    out.push(Mig { id: mig_lit("20260804233008_loose_psylocke"), fk: true, body: 3, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20260805200742_import_legacy_credentials"), fk: true, body: 4, stmts: mig_empty_stmts() });
+    return out;
+}
+
+fn mig_stmts41() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP TABLE `workspace`;"));
+    v.push(mig_lit("\n        CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY,\n          `provider` text NOT NULL,\n          `binding` text NOT NULL,\n          `created_at` integer NOT NULL,\n          `last_used_at` integer NOT NULL\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts42() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `resume_attempts` integer DEFAULT 0 NOT NULL;"));
+    return v;
+}
+
+fn mig_stmts43() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_inbox` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `payload` text NOT NULL,\n          `delivery` text NOT NULL,\n          `enqueued_seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_inbox_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `session_inbox_session_delivery_seq_idx` ON `session_inbox` (`session_id`,`delivery`,`enqueued_seq`);"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `session_inbox_session_enqueued_seq_idx` ON `session_inbox` (`session_id`,`enqueued_seq`);"));
+    return v;
+}
+
+fn mig_stmts44() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `worktree` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `worktree_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_worktree_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        INSERT INTO `worktree` (`project_id`, `directory`, `strategy`, `time_created`)\n        SELECT\n          `project_id`,\n          `directory`,\n          CASE\n            WHEN `strategy` = 'git_worktree' THEN 'git'\n            WHEN `strategy` IS NOT NULL THEN `strategy`\n            WHEN `type` = 'git_worktree' THEN 'git'\n          END,\n          `time_created`\n        FROM `project_directory`;\n      "));
+    return v;
+}
+
+fn mig_stmts45() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `time_idle` integer;"));
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `time_viewed` integer;"));
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `idle_outcome` text;"));
+    return v;
+}
+
+fn mig_stmts46() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `__new_workspace` (\n          `id` text PRIMARY KEY,\n          `provider` text NOT NULL,\n          `binding` text,\n          `created_at` integer NOT NULL,\n          `last_used_at` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("INSERT INTO `__new_workspace`(`id`, `provider`, `binding`, `created_at`, `last_used_at`) SELECT `id`, `provider`, `binding`, `created_at`, `last_used_at` FROM `workspace`;"));
+    v.push(mig_lit("DROP TABLE `workspace`;"));
+    v.push(mig_lit("ALTER TABLE `__new_workspace` RENAME TO `workspace`;"));
+    return v;
+}
+
+fn mig_stmts47() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("UPDATE `session_v2` SET `permission` = NULL;"));
+    return v;
+}
+
+fn mig_stmts48() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `project` ADD `time_active` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("UPDATE `project` SET `time_active` = `time_updated`;"));
+    return v;
+}
+
+fn mig_reg_part5(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20260808023530_workspace_domain"), fk: true, body: 0, stmts: mig_stmts41() });
+    out.push(Mig { id: mig_lit("20260811161259_execution_claim_attempts"), fk: true, body: 0, stmts: mig_stmts42() });
+    out.push(Mig { id: mig_lit("20260812181746_session_inbox"), fk: true, body: 0, stmts: mig_stmts43() });
+    out.push(Mig { id: mig_lit("20260812213948_worktree"), fk: true, body: 0, stmts: mig_stmts44() });
+    out.push(Mig { id: mig_lit("20260819222447_session_viewed_state"), fk: true, body: 0, stmts: mig_stmts45() });
+    out.push(Mig { id: mig_lit("20260823191254_nullable_workspace_binding"), fk: false, body: 0, stmts: mig_stmts46() });
+    out.push(Mig { id: mig_lit("20260910120000_clear_v1_session_permission"), fk: true, body: 0, stmts: mig_stmts47() });
+    out.push(Mig { id: mig_lit("20260923013825_project_time_active"), fk: true, body: 0, stmts: mig_stmts48() });
+    return out;
+}
+
+fn mig_stmts50() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        UPDATE `credential`\n        SET `value` = json_remove(json_set(`value`, '$.type', 'external'), '$.access', '$.refresh', '$.expires')\n        WHERE `integration_id` = 'azure'\n          AND json_extract(`value`, '$.type') = 'oauth'\n          AND json_extract(`value`, '$.methodID') = 'azure-cli'\n      "));
+    return v;
+}
+
+fn mig_stmts51() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `project` ADD `time_archived` integer;"));
+    return v;
+}
+
+fn mig_stmts52() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `allowance` real DEFAULT 0 NOT NULL;"));
+    return v;
+}
+
+fn mig_stmts53() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_v2` DROP COLUMN `allowance`;"));
+    return v;
+}
+
+fn mig_stmts54() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `blob_ref` (\n          `session_id` text NOT NULL,\n          `message_id` text NOT NULL,\n          `hash` text NOT NULL,\n          `seq` integer NOT NULL,\n          CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`),\n          CONSTRAINT `fk_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_blob_ref_hash_blob_hash_fk` FOREIGN KEY (`hash`) REFERENCES `blob`(`hash`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `blob` (\n          `hash` text PRIMARY KEY,\n          `mime` text NOT NULL,\n          `bytes` integer NOT NULL,\n          `width` integer,\n          `height` integer,\n          `data` blob NOT NULL,\n          `time_created` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `blob_ref_hash_idx` ON `blob_ref` (`hash`);"));
+    v.push(mig_lit("CREATE INDEX `blob_ref_session_seq_idx` ON `blob_ref` (`session_id`,`seq`);"));
+    return v;
+}
+
+fn mig_stmts55() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_pending_session_delivery_seq_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_pending_session_compaction_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_pending_session_admitted_seq_idx`;"));
+    v.push(mig_lit("DROP TABLE IF EXISTS `session_pending`;"));
+    return v;
+}
+
+fn mig_stmts56() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `schedule` (\n          `id` text PRIMARY KEY,\n          `session_id` text,\n          `name` text,\n          `action` text NOT NULL,\n          `when` text NOT NULL,\n          `tz` text NOT NULL,\n          `status` text DEFAULT 'active' NOT NULL,\n          `next_due_at` integer,\n          `ends_at` integer,\n          `remaining_runs` integer,\n          `run_count` integer DEFAULT 0 NOT NULL,\n          `last_fired_at` integer,\n          `last_message_id` text,\n          `last_outcome` text,\n          `retry_at` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_schedule_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `schedule_session_idx` ON `schedule` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `schedule_due_idx` ON `schedule` (`next_due_at`) WHERE \"schedule\".\"status\" = 'active' and \"schedule\".\"next_due_at\" is not null;"));
+    return v;
+}
+
+fn mig_stmts57() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_part` (\n          `message_id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `ordinal` integer NOT NULL,\n          `type` text NOT NULL,\n          `call_id` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`),\n          CONSTRAINT `fk_session_part_message_id_session_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `session_message`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_session_part_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `session_part_session_message_idx` ON `session_part` (`session_id`,`message_id`,`ordinal`);"));
+    return v;
+}
+
+fn mig_reg_part6(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20261007190000_azure_cli_external_credential"), fk: true, body: 0, stmts: mig_stmts50() });
+    out.push(Mig { id: mig_lit("20261010180456_project_time_archived"), fk: true, body: 0, stmts: mig_stmts51() });
+    out.push(Mig { id: mig_lit("20261024002554_session_allowance"), fk: true, body: 0, stmts: mig_stmts52() });
+    out.push(Mig { id: mig_lit("20261024175301_drop_session_allowance"), fk: true, body: 0, stmts: mig_stmts53() });
+    out.push(Mig { id: mig_lit("20261025123711_blob"), fk: true, body: 0, stmts: mig_stmts54() });
+    out.push(Mig { id: mig_lit("20261025154125_drop_session_pending"), fk: true, body: 0, stmts: mig_stmts55() });
+    out.push(Mig { id: mig_lit("20261026223005_schedule"), fk: true, body: 0, stmts: mig_stmts56() });
+    out.push(Mig { id: mig_lit("20261029002625_session_part"), fk: true, body: 0, stmts: mig_stmts57() });
+    return out;
+}
+
+fn mig_stmts59() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_v2` ADD `time_busy` integer;"));
+    return v;
+}
+
+fn mig_stmts60() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `schedule` ADD `check` text;"));
+    v.push(mig_lit("ALTER TABLE `schedule` ADD `checks` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `schedule` ADD `failures` integer DEFAULT 0 NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `schedule` ADD `state` text;"));
+    return v;
+}
+
+fn mig_stmts61() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `job` (\n          `notification_id` text PRIMARY KEY,\n          `id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `child_session_id` text,\n          `kind` text NOT NULL,\n          `title` text,\n          `status` text NOT NULL,\n          `output` text,\n          `error` text,\n          `recovery` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `job_session_idx` ON `job` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `job_child_session_idx` ON `job` (`child_session_id`);"));
+    v.push(mig_lit("CREATE INDEX `job_id_idx` ON `job` (`id`);"));
+    v.push(mig_lit("\n        INSERT OR IGNORE INTO `job` (\n          `notification_id`, `id`, `session_id`, `child_session_id`, `kind`, `title`,\n          `status`, `output`, `error`, `recovery`, `time_created`, `time_updated`\n        )\n        SELECT\n          json_extract(`value`, '$.notificationID'),\n          json_extract(`value`, '$.id'),\n          COALESCE(json_extract(`value`, '$.recovery.sessionID'), json_extract(`value`, '$.recovery.parentSessionID')),\n          json_extract(`value`, '$.recovery.childSessionID'),\n          json_extract(`value`, '$.recovery.kind'),\n          COALESCE(\n            json_extract(`value`, '$.recovery.command'),\n            json_extract(`value`, '$.recovery.description'),\n            json_extract(`value`, '$.recovery.path')\n          ),\n          json_extract(`value`, '$.status'),\n          json_extract(`value`, '$.output'),\n          json_extract(`value`, '$.error'),\n          json_extract(`value`, '$.recovery'),\n          `time_created`,\n          `time_updated`\n        FROM `kv`\n        WHERE `key` LIKE 'job.background/%'\n          AND json_extract(`value`, '$.notificationID') IS NOT NULL\n          AND json_extract(`value`, '$.id') IS NOT NULL\n          AND COALESCE(json_extract(`value`, '$.recovery.sessionID'), json_extract(`value`, '$.recovery.parentSessionID')) IS NOT NULL;\n      "));
+    v.push(mig_lit("DELETE FROM `kv` WHERE `key` LIKE 'job.background/%';"));
+    return v;
+}
+
+fn mig_stmts62() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `automation` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `session_id` text,\n          `directory` text NOT NULL,\n          `name` text NOT NULL,\n          `trigger` text NOT NULL,\n          `tz` text NOT NULL,\n          `action` text NOT NULL,\n          `status` text DEFAULT 'active' NOT NULL,\n          `next_due_at` integer,\n          `expires_at` integer,\n          `run_count` integer DEFAULT 0 NOT NULL,\n          `failures` integer DEFAULT 0 NOT NULL,\n          `last_run_at` integer,\n          `last_message_id` text,\n          `last_outcome` text,\n          `last_output` text,\n          `retry_at` integer,\n          `state` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("DROP INDEX IF EXISTS `schedule_session_idx`;"));
+    v.push(mig_lit("DROP INDEX IF EXISTS `schedule_due_idx`;"));
+    v.push(mig_lit("CREATE INDEX `automation_project_idx` ON `automation` (`project_id`);"));
+    v.push(mig_lit("CREATE INDEX `automation_session_idx` ON `automation` (`session_id`);"));
+    v.push(mig_lit("CREATE INDEX `automation_due_idx` ON `automation` (`next_due_at`) WHERE \"automation\".\"status\" = 'active' and \"automation\".\"next_due_at\" is not null;"));
+    v.push(mig_lit("\n        INSERT INTO `automation` (\n          `id`, `project_id`, `session_id`, `directory`, `name`, `trigger`, `tz`, `action`, `status`,\n          `next_due_at`, `expires_at`, `run_count`, `last_run_at`, `last_message_id`, `last_outcome`,\n          `retry_at`, `time_created`, `time_updated`\n        )\n        SELECT\n          'aut_' || substr(s.`id`, 5),\n          v.`project_id`,\n          s.`session_id`,\n          v.`directory`,\n          coalesce(s.`name`, substr(json_extract(s.`action`, '$.prompt'), 1, 60)),\n          CASE json_extract(s.`when`, '$.type')\n            WHEN 'in' THEN json_object('type', 'at', 'at', strftime('%Y-%m-%dT%H:%M:%fZ', s.`next_due_at` / 1000.0, 'unixepoch'))\n            ELSE s.`when`\n          END,\n          s.`tz`,\n          json_object('type', 'prompt', 'prompt', json_extract(s.`action`, '$.prompt'), 'to', json_object('session', s.`session_id`)),\n          s.`status`,\n          s.`next_due_at`,\n          s.`ends_at`,\n          s.`run_count`,\n          s.`last_fired_at`,\n          s.`last_message_id`,\n          s.`last_outcome`,\n          s.`retry_at`,\n          s.`time_created`,\n          s.`time_updated`\n        FROM `schedule` s\n        JOIN `session_v2` v ON v.`id` = s.`session_id`\n        WHERE s.`status` IN ('active', 'paused')\n          AND s.`check` IS NULL\n          AND s.`remaining_runs` IS NULL\n          AND s.`next_due_at` IS NOT NULL;\n      "));
+    v.push(mig_lit("DROP TABLE `schedule`;"));
+    return v;
+}
+
+fn mig_stmts63() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `automation` ADD `event_position` text;"));
+    return v;
+}
+
+fn mig_stmts64() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `automation_due_idx`;"));
+    v.push(mig_lit("CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE \"automation\".\"status\" = 'active';"));
+    return v;
+}
+
+fn mig_stmts65() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `machine` (\n          `id` text PRIMARY KEY,\n          `time_created` integer NOT NULL\n        );\n      "));
+    return v;
+}
+
+fn mig_stmts66() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `machine` ADD `key` text;"));
+    v.push(mig_lit("CREATE UNIQUE INDEX `machine_key_idx` ON `machine` (`key`);"));
+    return v;
+}
+
+fn mig_reg_part7(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20261029073502_session_time_busy"), fk: true, body: 0, stmts: mig_stmts59() });
+    out.push(Mig { id: mig_lit("20261029165540_schedule_checks"), fk: true, body: 0, stmts: mig_stmts60() });
+    out.push(Mig { id: mig_lit("20261030054400_job"), fk: true, body: 0, stmts: mig_stmts61() });
+    out.push(Mig { id: mig_lit("20261116043204_automation"), fk: true, body: 0, stmts: mig_stmts62() });
+    out.push(Mig { id: mig_lit("20261116181958_automation_event_position"), fk: true, body: 0, stmts: mig_stmts63() });
+    out.push(Mig { id: mig_lit("20261116213417_automation_active_index"), fk: true, body: 0, stmts: mig_stmts64() });
+    out.push(Mig { id: mig_lit("20261119211416_machine"), fk: true, body: 0, stmts: mig_stmts65() });
+    out.push(Mig { id: mig_lit("20261120004954_machine-key"), fk: true, body: 0, stmts: mig_stmts66() });
+    return out;
+}
+
+fn mig_stmts68() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `space` (\n          `space` text NOT NULL,\n          `key` text NOT NULL,\n          `value` text,\n          `revision` integer NOT NULL,\n          CONSTRAINT `space_pk` PRIMARY KEY(`space`, `key`)\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `space_revision_idx` ON `space` (`space`,`revision`);"));
+    v.push(mig_lit("CREATE INDEX `space_live_idx` ON `space` (`space`,`revision`) WHERE \"space\".\"value\" is not null;"));
+    v.push(mig_lit("CREATE INDEX `space_tombstone_idx` ON `space` (`space`,`revision`,`value`) WHERE \"space\".\"value\" is null;"));
+    return v;
+}
+
+fn mig_stmts69() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `artifact` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `session_id` text,\n          `directory` text NOT NULL,\n          `provider` text NOT NULL,\n          `title` text NOT NULL,\n          `entry` text NOT NULL,\n          `url` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `artifact_project_idx` ON `artifact` (`project_id`,`time_updated`);"));
+    v.push(mig_lit("CREATE INDEX `artifact_session_idx` ON `artifact` (`session_id`);"));
+    v.push(mig_lit("\n        INSERT INTO `artifact` (\n          `id`, `project_id`, `session_id`, `directory`, `provider`, `title`, `entry`, `url`, `time_created`, `time_updated`\n        )\n        SELECT\n          json_extract(`value`, '$.info.id'),\n          json_extract(`value`, '$.projectID'),\n          json_extract(`value`, '$.info.sessionID'),\n          json_extract(`value`, '$.directory'),\n          json_extract(`value`, '$.info.provider'),\n          json_extract(`value`, '$.info.title'),\n          json_extract(`value`, '$.info.entry'),\n          json_extract(`value`, '$.info.url'),\n          json_extract(`value`, '$.info.time.created'),\n          json_extract(`value`, '$.info.time.updated')\n        FROM `kv`\n        WHERE `key` >= 'artifact:item:' AND `key` < 'artifact:item;'\n      "));
+    v.push(mig_lit("DELETE FROM `kv` WHERE `key` >= 'artifact:item:' AND `key` < 'artifact:item;'"));
+    return v;
+}
+
+fn mig_stmts70() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `artifact` ADD `visibility` text;"));
+    v.push(mig_lit("ALTER TABLE `artifact` ADD `destination` text;"));
+    v.push(mig_lit("ALTER TABLE `artifact` ADD `manifest` text DEFAULT '{\"spa\":false,\"bindings\":[],\"crons\":[]}' NOT NULL;"));
+    v.push(mig_lit("ALTER TABLE `artifact` ADD `receipt` text;"));
+    v.push(mig_lit("UPDATE `artifact` SET `visibility` = 'private' WHERE `provider` = 'console';"));
+    v.push(mig_lit("UPDATE `artifact` SET `visibility` = 'local', `destination` = 'local' WHERE `provider` = 'local';"));
+    return v;
+}
+
+fn mig_stmts71() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `session_inbox` ADD `wake_on_restart` integer DEFAULT false NOT NULL;"));
+    return v;
+}
+
+fn mig_stmts72() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("DROP INDEX IF EXISTS `session_v2_parent_idx`;"));
+    v.push(mig_lit("CREATE INDEX `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`);"));
+    return v;
+}
+
+fn mig_reg_part8(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20261123115523_space"), fk: true, body: 0, stmts: mig_stmts68() });
+    out.push(Mig { id: mig_lit("20261125001949_artifact"), fk: true, body: 0, stmts: mig_stmts69() });
+    out.push(Mig { id: mig_lit("20261125002931_artifact-provider"), fk: true, body: 0, stmts: mig_stmts70() });
+    out.push(Mig { id: mig_lit("20261130201611_blob_catalog"), fk: true, body: 5, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20261201211559_inbox_wake_on_restart"), fk: true, body: 0, stmts: mig_stmts71() });
+    out.push(Mig { id: mig_lit("20261202041631_blob_hash"), fk: true, body: 6, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20261202051500_blob_hash_cleanup"), fk: true, body: 7, stmts: mig_empty_stmts() });
+    out.push(Mig { id: mig_lit("20261203211648_session_parent_time_updated"), fk: true, body: 0, stmts: mig_stmts72() });
+    return out;
+}
+
+fn mig_stmts74() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `codemode_repl_blob_ref` (\n          `session_id` text NOT NULL,\n          `hash` text NOT NULL,\n          CONSTRAINT `codemode_repl_blob_ref_pk` PRIMARY KEY(`session_id`, `hash`),\n          CONSTRAINT `fk_codemode_repl_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `codemode_repl_blob` (\n          `hash` text PRIMARY KEY,\n          `bytes` integer NOT NULL,\n          `data` blob NOT NULL\n        );\n      "));
+    v.push(mig_lit("\n        CREATE TABLE `codemode_repl_session` (\n          `session_id` text PRIMARY KEY,\n          `mode_key` text NOT NULL,\n          `visible_seq` integer NOT NULL,\n          `root_blob` blob NOT NULL,\n          `bytes` integer NOT NULL,\n          `binding_names` text NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_codemode_repl_session_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`);"));
+    return v;
+}
+
+fn mig_stmts75() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `codemode_repl_session` ADD `metadata` text;"));
+    v.push(mig_lit("ALTER TABLE `codemode_repl_session` DROP COLUMN `mode_key`;"));
+    v.push(mig_lit("ALTER TABLE `codemode_repl_session` DROP COLUMN `binding_names`;"));
+    return v;
+}
+
+fn mig_stmts76() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `env_secret` (\n          `id` text PRIMARY KEY,\n          `name` text NOT NULL,\n          `scope` text NOT NULL,\n          `scope_key` text NOT NULL,\n          `project_id` text,\n          `value` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_env_secret_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE UNIQUE INDEX `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`);"));
+    return v;
+}
+
+fn mig_stmts77() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `blob_ref_v2` (\n          `session_id` text NOT NULL,\n          `message_id` text NOT NULL,\n          `blob_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          CONSTRAINT `blob_ref_v2_pk` PRIMARY KEY(`session_id`, `message_id`, `blob_id`),\n          CONSTRAINT `fk_blob_ref_v2_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_blob_ref_v2_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE CASCADE\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `blob_v2_session_hash_idx` ON `blob_v2` (`session_id`,`hash`);"));
+    v.push(mig_lit("CREATE INDEX `blob_ref_v2_blob_idx` ON `blob_ref_v2` (`blob_id`);"));
+    v.push(mig_lit("CREATE INDEX `blob_ref_v2_session_seq_idx` ON `blob_ref_v2` (`session_id`,`seq`);"));
+    return v;
+}
+
+fn mig_stmts78() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("ALTER TABLE `automation` ADD `timeout` text;"));
+    return v;
+}
+
+fn mig_reg_part9(out: Vec<Mig>) -> Vec<Mig> {
+    out.push(Mig { id: mig_lit("20261206024613_codemode_repl"), fk: true, body: 0, stmts: mig_stmts74() });
+    out.push(Mig { id: mig_lit("20261206082423_codemode_repl_metadata"), fk: true, body: 0, stmts: mig_stmts75() });
+    out.push(Mig { id: mig_lit("20261209143635_add_env_secret"), fk: true, body: 0, stmts: mig_stmts76() });
+    out.push(Mig { id: mig_lit("20261209191917_session_media_blobs"), fk: true, body: 0, stmts: mig_stmts77() });
+    out.push(Mig { id: mig_lit("20261210063519_automation_timeout"), fk: true, body: 0, stmts: mig_stmts78() });
+    out.push(Mig { id: mig_lit("20261211112203_session_asset"), fk: true, body: 8, stmts: mig_empty_stmts() });
+    return out;
+}
+
+fn mig_all() -> Vec<Mig> {
+    let out: Vec<Mig> = Vec::new();
+    out = mig_reg_part0(out);
+    out = mig_reg_part1(out);
+    out = mig_reg_part2(out);
+    out = mig_reg_part3(out);
+    out = mig_reg_part4(out);
+    out = mig_reg_part5(out);
+    out = mig_reg_part6(out);
+    out = mig_reg_part7(out);
+    out = mig_reg_part8(out);
+    out = mig_reg_part9(out);
+    return out;
+}
+
+fn mig_session_asset_statements() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(mig_lit("\n        CREATE TABLE `session_asset` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `message_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `position` integer NOT NULL,\n          `call_id` text,\n          `source` text NOT NULL,\n          `type` text NOT NULL,\n          `mime` text NOT NULL,\n          `name` text,\n          `key` text NOT NULL,\n          `blob_id` text,\n          `path` text,\n          `environment_id` text,\n          `bytes` integer,\n          `width` integer,\n          `height` integer,\n          `duration_ms` integer,\n          `text` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_session_asset_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,\n          CONSTRAINT `fk_session_asset_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE SET NULL\n        );\n      "));
+    v.push(mig_lit("CREATE INDEX `session_asset_session_seq_idx` ON `session_asset` (`session_id`,`seq`,`position`);"));
+    v.push(mig_lit("CREATE INDEX `session_asset_session_key_idx` ON `session_asset` (`session_id`,`key`);"));
+    v.push(mig_lit("CREATE INDEX `session_asset_blob_idx` ON `session_asset` (`blob_id`);"));
+    return v;
+}
