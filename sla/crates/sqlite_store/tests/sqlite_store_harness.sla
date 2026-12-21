@@ -1269,12 +1269,7 @@ fn h_mk_session() -> SqSession {
         subpath: Some(h_s("sub")),
         metadata: Some(sq_json_to_string(JsonT::JObject(metadata))),
         permissions: Some(sq_json_to_string(JsonT::JArray(permissions))),
-        revert: Some(sq_json_to_string(sq_revert_json(SqRevert {
-            message_id: h_s("msg8"),
-            part_id: Some(h_s("p1")),
-            snapshot: Some(h_s("snap")),
-            files: Some(revert_files),
-        }))),
+        revert: Some(h_revert_text(revert_files)),
         time_created: 1000,
         time_updated: 2000,
         time_busy: Some(2100),
@@ -1283,6 +1278,16 @@ fn h_mk_session() -> SqSession {
         time_archived: Some(2300),
         messages_rev: Vec::new(),
     };
+}
+
+fn h_revert_text(revert_files: Vec<JsonT>) -> Str {
+    let revert: SqRevert = SqRevert {
+        message_id: h_s("msg8"),
+        part_id: Some(h_s("p1")),
+        snapshot: Some(h_s("snap")),
+        files: Some(revert_files),
+    };
+    return sq_json_to_string(sq_revert_json(&revert));
 }
 
 fn h_session_row_variant(index: i64, value: Option<Str>) -> SqRow {
