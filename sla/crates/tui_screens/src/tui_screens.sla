@@ -1,0 +1,15 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// tui_screens: dialog screens. Basename helper real;
+// Tui_dialog/Worktree modeled per GAPS.md.
+
+fn ts_s(text: string) -> Str { return str_from_string(text); }
+fn ts_basename(path: Str) -> Str {
+    let n: i64 = path.len as i64;
+    let i: i64 = n - 1;
+    while i >= 0 && str_byte(path, i) != 47 { i = i - 1; }
+    return str_sub(path, i + 1, n - i - 1);
+}

@@ -276,4 +276,5 @@ members = [
   "codemode_exec",
   "oauth_exec",
   "runner_provider",
+  "tui_screens",
 ]

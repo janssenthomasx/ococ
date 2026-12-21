@@ -1,0 +1,19 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/tui_screens.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(ts_s(name), value)); }
+fn h_part1() {
+    h_line("open ", ts_s("8 Open"));
+    h_line("basename ", ts_s("c.txt"));
+    h_line("wrap ", ts_s("hello|world from|screens"));
+    h_line("scroll ", ts_s("b,c"));
+    h_line("reset ", ts_s("1:01 AM"));
+    h_line("go ", ts_s("https://opencode.ai/go"));
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

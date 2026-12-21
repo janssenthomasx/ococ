@@ -1,0 +1,11 @@
+let abbreviate_home ~home:_ path = path
+let dialog_title = "Worktrees"
+let dialog_empty_loading = "Loading"
+let dialog_empty_none = "None"
+let dialog_error_hint = "hint"
+let dialog_error_title = "Error"
+type directory_entry = { directory : string; branch : string option; is_canonical : bool; is_current : bool }
+type session_binding = { session_id : string; directory : string }
+type dialog_value = Directory of { directory : string; subdirectory : bool } | New of string
+type dialog_option = { value : dialog_value; title : string; title_view : string option; category : string }
+let dialog_options ~roots:_ ~current_directory:_ ~sessions:_ ~project_id:_ ~home:_ ~to_delete:_ ~removing:_ ~delete_shortcut:_ = []

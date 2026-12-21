@@ -1,0 +1,9 @@
+type key = Up | Down | Char of string | Page_up | Page_down | Home | End
+type kind = Commands
+type size = Large | Xlarge
+type item = { value : string }
+type t = { title : string }
+let make_item ~value ?title:_ ?description:_ ?footer:_ ?category:_ ?search_text:_ ?current:_ ?disabled:_ () = { value }
+let create ?theme:_ ?color_enabled:_ ~kind:_ ~size:_ ?flat:_ ~title ?title_placeholder:_ ?footer_actions:_ ?footer_secondary:_ ?empty_view:_ ?no_match_view:_ ?loading:_ ?on_select:_ ?render_filter:_ _items = { title }
+let dialog_width _size = 80
+let dialog_inset = 2

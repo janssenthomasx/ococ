@@ -1,0 +1,4 @@
+name = "tui_screens"
+version = "0.1.0"
+entry = "src/tui_screens.sla"
+deps = ["str_util", "json", "generation", "float_bits_util", "message"]
