@@ -309,7 +309,7 @@ fn h_message_text(message: SqMessage) -> Str {
                 sq_cat3(sq_i64_str(message.uid), h_s("|refs="),
                     sq_cat3(sq_join(refs, h_s(",")), h_s("|"),
                         sq_msg_json_to_string(
-                            sq_message_to_json(message)))))));
+                            sq_message_to_json(&message)))))));
 }
 
 fn h_session_text(session: SqSession) -> Str {
