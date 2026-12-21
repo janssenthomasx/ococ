@@ -238,6 +238,11 @@ step "native run"
   || { echo "RUN FAILED"; tail -5 "$EVIDENCE/sqlite_store_run.err"; exit 1; }
 step "sla lines: $(wc -l < "$EVIDENCE/sqlite_store_sla.txt")"
 
+# environment-caliber normalization (both arms): dir/file mode+size
+# (umask/fs), blob tmpdir, home and cwd paths are machine-specific.
+for f in "$EVIDENCE/sqlite_store_ocaml.txt" "$EVIDENCE/sqlite_store_sla.txt"; do
+  sed -i -E 's/mode=[0-9]+ size=[0-9]+/mode=MODE size=SIZE/; s#\[/[^ ]*/opencode-blobs\]#[BLOBDIR]#; s#home=/[^ ]*#home=HOME#; s#dir=/[^|]*#dir=CWD#' "$f"
+done
 if diff -u "$EVIDENCE/sqlite_store_ocaml.txt" "$EVIDENCE/sqlite_store_sla.txt" \
      > "$EVIDENCE/sqlite_store_diff.txt"; then
   echo "PASS sqlite_store object-mode differential: $(wc -l < "$EVIDENCE/sqlite_store_ocaml.txt") lines, 0 diff" \
