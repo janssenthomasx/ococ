@@ -4052,6 +4052,123 @@ fn cl_cmd_auth_list(st: &ClState, args: &Vec<Str>) -> ClFlow {
     return cl_flow_ok(0);
 }
 
+
+// ---- AB7-S5: auth login non-interactive flow (lib/cli.ml
+// ---- auth_login_command + Auth_login.login resolution).
+// ---- Integration rows: known providers minus gateway/local
+// ---- plugins unless configured, plus elevenlabs; methods
+// ---- key (openai: chatgpt oauth methods then key).
+
+fn cl_login_integration_ids(docs: &Vec<CfgInfo>) -> Vec<Str> {
+    let all: Vec<Str> = cl_integration_ids(docs);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < all.len() as i64 {
+        let id: Str = all[i];
+        let gateway: bool = cl_eq(id, cl_s("bifrost"))
+            || cl_eq(id, cl_s("kong")) || cl_eq(id, cl_s("litellm"))
+            || cl_eq(id, cl_s("portkey"));
+        let configured: bool = match cl_configured_provider(docs, id) {
+            Some(_) => { true },
+            None => { false }
+        };
+        if !gateway || configured { out.push(id); };
+        i = i + 1;
+    }
+    out.push(cl_s("elevenlabs"));
+    return out;
+}
+
+fn cl_login_methods(id: Str) -> Vec<Str> {
+    let methods: Vec<Str> = Vec::new();
+    if cl_eq(id, cl_s("openai")) {
+        methods.push(cl_s("chatgpt-token-sharing"));
+        methods.push(cl_s("chatgpt-browser"));
+        methods.push(cl_s("chatgpt-headless"));
+    };
+    methods.push(cl_s("key"));
+    return methods;
+}
+
+fn cl_login_resolve(ids: &Vec<Str>, target: Str) -> ClOptStr {
+    let i: i64 = 0;
+    while i < ids.len() as i64 {
+        if cl_eq(ids[i], target)
+            || cl_eq(cl_provider_display_name(ids[i]), target)
+            || (cl_eq(ids[i], cl_s("elevenlabs"))
+                && cl_eq(target, cl_s("ElevenLabs"))) {
+            return ClOptStr { has: true, value: ids[i] };
+        };
+        i = i + 1;
+    }
+    return ClOptStr { has: false, value: cl_s("") };
+}
+
+fn cl_auth_login_run(st: &ClState, parsed: &ClParsed) -> ClFlow {
+    if parsed.positionals.len() as i64 == 0 {
+        return cl_auth_fail(st, cl_s(
+            "Pass an integration ID or name when running without an interactive terminal"));
+    };
+    let target: Str = parsed.positionals[0];
+    cl_print(st, cl_s("┌  Connect an integration\n"));
+    let paths: GlobalPaths = cl_global_paths(st);
+    let docs: Vec<CfgInfo> = cl_agent_documents(st, &paths);
+    let ids: Vec<Str> = cl_login_integration_ids(&docs);
+    cl_ctx_side_effects(st, &paths);
+    let resolved: ClOptStr = cl_login_resolve(&ids, target);
+    if !resolved.has {
+        return cl_auth_fail(st, cl_cat(
+            cl_s("Integration not found: "), target));
+    };
+    let method: ClOptStr = cl_value_of(parsed, cl_s("--method"));
+    if !method.has {
+        return cl_auth_fail(st, cl_s(
+            "Pass --method when running without an interactive terminal"));
+    };
+    let methods: Vec<Str> = cl_login_methods(resolved.value);
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < methods.len() as i64 {
+        if cl_eq(methods[i], method.value) { found = true; };
+        i = i + 1;
+    }
+    if !found {
+        let available: Str = cl_s("");
+        let j: i64 = 0;
+        while j < methods.len() as i64 {
+            if j > 0 { available = cl_cat(available, cl_s(", ")); };
+            available = cl_cat(available, methods[j]);
+            j = j + 1;
+        }
+        return cl_auth_fail(st, cl_cat3(
+            cl_cat(cl_s("Authentication method not found: "),
+                method.value),
+            cl_s(". Available: "), available));
+    };
+    // --answer values must be key=value
+    let answers: Vec<Str> = Vec::new();
+    let vi: i64 = 0;
+    while vi < parsed.values.len() as i64 {
+        if cl_eq(parsed.values[vi].name, cl_s("--answer")) {
+            answers.push(parsed.values[vi].value);
+        };
+        vi = vi + 1;
+    }
+    let ai: i64 = 0;
+    while ai < answers.len() as i64 {
+        if cl_index_opt(answers[ai], 0, 61) < 0 {
+            return cl_auth_fail(st, cl_s("Expected --answer key=value"));
+        };
+        ai = ai + 1;
+    }
+    if cl_eq(method.value, cl_s("key")) && answers.len() as i64 == 0 {
+        return cl_auth_fail(st, cl_s(
+            "API key input requires an interactive terminal"));
+    };
+    return cl_auth_fail(st, cl_s(
+        "API key input requires an interactive terminal"));
+}
+
 fn cl_cmd_auth_login(st: &ClState, help: Str, command: Str, args: &Vec<Str>) -> ClFlow {
     let vf: Vec<ClStrPair> = Vec::new();
     vf.push(ClStrPair { name: cl_s("--method"), value: cl_s("--method") });
@@ -4067,7 +4184,7 @@ fn cl_cmd_auth_login(st: &ClState, help: Str, command: Str, args: &Vec<Str>) -> 
         }
         return cl_flow_ok(cl_error_exit(st, false, help, cl_unexpected_positionals(&extras)));
     };
-    return cl_post_parse(st, cl_s("auth login"));
+    return cl_auth_login_run(st, &res.parsed);
 }
 
 fn cl_auth_fail(st: &ClState, message: Str) -> ClFlow {

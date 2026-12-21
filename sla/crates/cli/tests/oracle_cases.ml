@@ -618,6 +618,12 @@ let setups : (string * setup) list = [
   ("ab7-auth-list", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-auth-list-json", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
   ("ab7-auth-list-env", { env = [("OPENAI_API_KEY", "sk-test")]; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-none", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-openai", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-bogus", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-answer", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-key", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
+  ("ab7-auth-login-key-answer", { env = []; dirs = ["cwd"; "home"; "tmp"]; files = []; links = []; stdin = ""; cwd_sub = "cwd" });
 ]
 
 let bodies : (string * (unit -> int)) list = [
@@ -3345,5 +3351,23 @@ let bodies : (string * (unit -> int)) list = [
   );
   ("ab7-auth-list-env", fun () ->
     Cli.run (Array.of_list ("opencode" :: ["auth"; "list"]))
+  );
+  ("ab7-auth-login-none", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"]))
+  );
+  ("ab7-auth-login-openai", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "openai"]))
+  );
+  ("ab7-auth-login-bogus", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "bogus-xyz"]))
+  );
+  ("ab7-auth-login-answer", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "openai"; "--method"; "api"; "--answer"; "sk-test"]))
+  );
+  ("ab7-auth-login-key", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "anthropic"; "--method"; "key"]))
+  );
+  ("ab7-auth-login-key-answer", fun () ->
+    Cli.run (Array.of_list ("opencode" :: ["auth"; "login"; "anthropic"; "--method"; "key"; "--answer"; "sk-ant-test"]))
   );
 ]
