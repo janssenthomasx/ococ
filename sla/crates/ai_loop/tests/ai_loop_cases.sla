@@ -1,0 +1,1339 @@
+// Differential harness for ai_loop: same case table and
+// canonical printing as ai_loop_oracle.ml.
+
+fn h_case(label: Str, canon: Str) {
+    str_println(al_cat3(label, al_s(" "), canon));
+}
+
+fn h_fcanon(bits: u64) -> Str {
+    let exp: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp == 2047 && frac != 0 { return al_s("nan"); };
+    return al_hex16(bits);
+}
+
+fn h_optf(f: AlOptF) -> Str {
+    if !f.has { return al_s("-"); };
+    return h_fcanon(f.bits);
+}
+
+fn h_optbool(has: bool, v: bool) -> Str {
+    if !has { return al_s("-"); };
+    if v { return al_s("t"); };
+    return al_s("f");
+}
+
+fn h_optstr(has: bool, s: Str) -> Str {
+    if !has { return al_s("-"); };
+    return jsong_esc(s);
+}
+
+fn h_optjson(has: bool, j: JsonT) -> Str {
+    if !has { return al_s("-"); };
+    return al_json_canon(&j);
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return al_s("t"); };
+    return al_s("f");
+}
+
+fn h_entry_canon(e: &ToolEntry) -> Str {
+    if e.is_ns {
+        let s: Str = al_cat3(al_s("ns("), jsong_esc(e.name), al_s(",["));
+        let i: i64 = 0;
+        while i < len(e.tools) {
+            if i > 0 { s = al_cat(s, al_s(",")); };
+            s = al_cat(s, h_entry_canon(&e.tools[i]));
+            i = i + 1;
+        }
+        return al_cat(s, al_s("])"));
+    };
+    let s: Str = al_cat3(al_s("def("), jsong_esc(e.name), al_s("|"));
+    s = al_cat(s, jsong_esc(e.description));
+    s = al_cat(s, al_s("|"));
+    let input: JsonG = al_entry_input_g(e);
+    s = al_cat(s, jsong_canon(input));
+    s = al_cat(s, al_s("|"));
+    if al_entry_has_output(e) {
+        let output: JsonG = al_entry_output_g(e);
+        s = al_cat(s, jsong_canon(output));
+    } else {
+        s = al_cat(s, al_s("-"));
+    };
+    return al_cat(s, al_s(")"));
+}
+
+fn h_entries_canon(es: &Vec<ToolEntry>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_entry_canon(&es[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_call_canon(c: &AlToolCall) -> Str {
+    let s: Str = al_cat3(al_s("call("), jsong_esc(c.id), al_s("|"));
+    s = al_cat(s, jsong_esc(c.name));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optstr(c.namespace_has, c.namespace));
+    s = al_cat(s, al_s("|"));
+    let input: JsonT = al_call_input(c);
+    s = al_cat(s, al_json_canon(&input));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optbool(c.provider_executed_has, c.provider_executed));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optjson(al_call_native_has(c), al_call_native(c)));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_calls_canon(cs: &Vec<AlToolCall>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(cs) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_call_canon(&cs[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_part_canon(p: &AlPart) -> Str {
+    if p.kind == 1 { return al_cat3(al_s("tc("), h_call_canon(&p.call), al_s(")")); };
+    if p.kind == 2 {
+        let j: JsonT = al_part_other_json(p);
+        return al_cat3(al_s("other("), al_json_canon(&j), al_s(")"));
+    };
+    return al_cat3(al_s("text("), jsong_esc(p.text), al_s(")"));
+}
+
+fn h_parts_canon(ps: &Vec<AlPart>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(ps) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_part_canon(&ps[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_strlist_canon(ss: &Vec<Str>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(ss) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, jsong_esc(ss[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_optstrlist_canon(has: bool, ss: &Vec<Str>) -> Str {
+    if !has { return al_s("-"); };
+    return h_strlist_canon(ss);
+}
+
+fn h_changes_canon(c: &AlToolChanges) -> Str {
+    let add: Vec<ToolEntry> = al_changes_add(c);
+    let s: Str = al_cat(al_s("chg(add="), h_entries_canon(&add));
+    s = al_cat(s, al_s(",rm="));
+    s = al_cat(s, h_strlist_canon(&c.remove));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_optchanges_canon(has: bool, c: &AlToolChanges) -> Str {
+    if !has { return al_s("-"); };
+    return h_changes_canon(c);
+}
+
+fn h_msg_canon_head(m: &AlMessage) -> Str {
+    let s: Str = al_cat3(al_s("msg("), jsong_esc(m.role), al_s("|"));
+    let parts: Vec<AlPart> = al_msg_parts(m);
+    s = al_cat(s, h_parts_canon(&parts));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optchanges_canon(m.tools_has, &m.tools));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optstr(m.tool_id_has, m.tool_id));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optstr(m.tool_name_has, m.tool_name));
+    return s;
+}
+
+fn h_msg_canon(m: &AlMessage) -> Str {
+    let s: Str = h_msg_canon_head(m);
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optstr(m.tool_namespace_has, m.tool_namespace));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optjson(m.tool_result_has, al_msg_tool_result(m)));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optjson(m.tool_native_has, al_msg_tool_native(m)));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_msgs_canon(ms: &Vec<AlMessage>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(ms) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_msg_canon(&ms[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_meter_canon(m: &AlMeter) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(m.entries) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, jsong_esc(m.entries[i].key));
+        s = al_cat(s, al_s("="));
+        s = al_cat(s, h_optf(m.entries[i].val));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_meteropt_canon(m: AlMeter) -> Str {
+    if !m.has { return al_s("-"); };
+    return h_meter_canon(&m);
+}
+
+fn h_flowopt_canon(f: AlFlow) -> Str {
+    if !f.has { return al_s("-"); };
+    return al_cat4(al_s("flow("), h_meteropt_canon(f.input), al_s("|"), al_cat(h_meteropt_canon(f.output), al_s(")")));
+}
+
+fn h_usage_canon_head(u: &AlUsage) -> Str {
+    let s: Str = al_cat(al_s("usage(ctx="), h_optf(u.context_tokens));
+    s = al_cat(s, al_s(",in="));
+    s = al_cat(s, h_optf(u.input_tokens));
+    s = al_cat(s, al_s(",out="));
+    s = al_cat(s, h_optf(u.output_tokens));
+    s = al_cat(s, al_s(",nci="));
+    s = al_cat(s, h_optf(u.non_cached_input_tokens));
+    s = al_cat(s, al_s(",cri="));
+    s = al_cat(s, h_optf(u.cache_read_input_tokens));
+    s = al_cat(s, al_s(",cwi="));
+    s = al_cat(s, h_optf(u.cache_write_input_tokens));
+    s = al_cat(s, al_s(",rsn="));
+    s = al_cat(s, h_optf(u.reasoning_tokens));
+    s = al_cat(s, al_s(",tot="));
+    s = al_cat(s, h_optf(u.total_tokens));
+    s = al_cat(s, al_s(",web="));
+    s = al_cat(s, h_optf(u.web_searches));
+    return s;
+}
+
+fn h_usage_canon(u: &AlUsage) -> Str {
+    let s: Str = h_usage_canon_head(u);
+    s = al_cat(s, al_s(",img="));
+    s = al_cat(s, h_flowopt_canon(al_usage_image(u)));
+    s = al_cat(s, al_s(",aud="));
+    s = al_cat(s, h_flowopt_canon(al_usage_audio(u)));
+    s = al_cat(s, al_s(",vid="));
+    s = al_cat(s, h_flowopt_canon(al_usage_video(u)));
+    s = al_cat(s, al_s(",exp="));
+    s = al_cat(s, h_meteropt_canon(al_usage_experimental(u)));
+    s = al_cat(s, al_s(",cost="));
+    if u.cost_has {
+        s = al_cat(s, h_fcanon(u.cost_bits));
+        s = al_cat(s, al_s("@"));
+        s = al_cat(s, jsong_esc(u.cost_source));
+    } else {
+        s = al_cat(s, al_s("-"));
+    };
+    s = al_cat(s, al_s(",nat="));
+    s = al_cat(s, h_optjson(u.native_has, al_usage_native(u)));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_usageopt_canon(u: &AlUsage) -> Str {
+    if !u.has { return al_s("-"); };
+    return h_usage_canon(u);
+}
+
+fn h_resp_canon(r: &AlResponse) -> Str {
+    let s: Str = al_cat(al_s("resp("), h_msg_canon(&r.message));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, jsong_esc(r.finish_reason));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_usageopt_canon(&r.usage));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_resps_canon(rs: &Vec<AlResponse>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(rs) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_resp_canon(&rs[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_pending_canon(p: &AlPendingCall) -> Str {
+    return al_cat4(al_s("pend("), h_call_canon(&p.call), al_s("|"), al_cat(h_optstr(p.error_has, p.error), al_s(")")));
+}
+
+fn h_pendings_canon(ps: &Vec<AlPendingCall>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(ps) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_pending_canon(&ps[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_choiceopt_canon(r: &AlRequest) -> Str {
+    if !r.tool_choice_has { return al_s("-"); };
+    return al_cat4(al_s("tc("), jsong_esc(r.tool_choice.kind), al_s("|"), al_cat(h_optbool(r.tool_choice.disable_has, r.tool_choice.disable), al_s(")")));
+}
+
+fn h_decl_canon(d: &AlDeclarable) -> Str {
+    return al_cat4(al_s("decl("), al_i64_s(d.kind), al_s(":["), al_cat(h_strlist_inner(&d.names), al_s("])")));
+}
+
+fn h_strlist_inner(ss: &Vec<Str>) -> Str {
+    let s: Str = al_s("");
+    let i: i64 = 0;
+    while i < len(ss) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, jsong_esc(ss[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn h_plc_canon(p: &AlPlaceable) -> Str {
+    let s: Str = al_cat3(al_s("plc("), al_i64_s(p.kind), al_s(":["));
+    let i: i64 = 0;
+    while i < len(p.indexes) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, al_i64_s(p.indexes[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("])"));
+}
+
+fn h_req_canon_head(r: &AlRequest) -> Str {
+    let s: Str = al_cat3(al_s("req("), jsong_esc(r.model_id), al_s("|"));
+    s = al_cat(s, jsong_esc(r.provider));
+    s = al_cat(s, al_s("|tools="));
+    let tools: Vec<ToolEntry> = al_req_tools(r);
+    s = al_cat(s, h_entries_canon(&tools));
+    s = al_cat(s, al_s("|msgs="));
+    s = al_cat(s, h_msgs_canon(&r.messages));
+    return s;
+}
+
+fn h_req_canon(r: &AlRequest) -> Str {
+    let s: Str = h_req_canon_head(r);
+    s = al_cat(s, al_s("|choice="));
+    s = al_cat(s, h_choiceopt_canon(r));
+    s = al_cat(s, al_s("|upd="));
+    s = al_cat(s, h_optstrlist_canon(r.tool_updates_has, &r.tool_updates));
+    s = al_cat(s, al_s("|enc="));
+    s = al_cat(s, h_optstrlist_canon(r.encoding_kinds_has, &r.encoding_kinds));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_decl_canon(&r.declarable));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_plc_canon(&r.placeable));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_reqs_canon(rs: &Vec<AlRequest>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(rs) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_req_canon(&rs[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_tie_canon(t: &AlToolInputError) -> Str {
+    let s: Str = al_cat3(al_s("tie("), jsong_esc(t.id), al_s("|"));
+    s = al_cat(s, jsong_esc(t.name));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, h_optstr(t.namespace_has, t.namespace));
+    s = al_cat(s, al_s("|"));
+    s = al_cat(s, jsong_esc(t.raw));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_event_canon(e: &AlEvent) -> Str {
+    if e.kind == 0 { return al_s("ev(start)"); };
+    if e.kind == 1 { return al_cat3(al_s("ev(text:"), jsong_esc(e.text), al_s(")")); };
+    if e.kind == 2 {
+        let c: AlToolCall = al_s2call(e.call);
+        return al_cat3(al_s("ev(call:"), h_call_canon(&c), al_s(")"));
+    };
+    if e.kind == 3 { return al_cat3(al_s("ev(tie:"), h_tie_canon(&e.tie), al_s(")")); };
+    if e.kind == 4 {
+        let s: Str = al_cat3(al_s("ev(tr:"), jsong_esc(e.tr_id), al_s("|"));
+        s = al_cat(s, jsong_esc(e.tr_name));
+        s = al_cat(s, al_s("|"));
+        s = al_cat(s, h_optstr(e.tr_namespace_has, e.tr_namespace));
+        s = al_cat(s, al_s("|"));
+        let res_j: JsonT = al_ev_result(e);
+        s = al_cat(s, al_json_canon(&res_j));
+        s = al_cat(s, al_s("|"));
+        s = al_cat(s, h_optjson(e.tr_native_has, al_ev_native(e)));
+        return al_cat(s, al_s(")"));
+    };
+    if e.kind == 5 {
+        return al_cat4(al_s("ev(sfin:"), jsong_esc(e.reason), al_s("|"), al_cat(h_usageopt_canon(&e.usage), al_s(")")));
+    };
+    if e.kind == 6 {
+        return al_cat4(al_s("ev(fin:"), jsong_esc(e.reason), al_s("|"), al_cat(h_usageopt_canon(&e.usage), al_s(")")));
+    };
+    return al_s("ev(other)");
+}
+
+fn h_events_canon(es: &Vec<AlEvent>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, h_event_canon(&es[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn h_collected_canon(c: &AlCollected) -> Str {
+    let s: Str = al_cat(al_s("coll(msg="), h_msg_canon(&c.message));
+    s = al_cat(s, al_s("|steps="));
+    s = al_cat(s, h_resps_canon(&c.steps));
+    s = al_cat(s, al_s("|msgs="));
+    s = al_cat(s, h_msgs_canon(&c.messages));
+    s = al_cat(s, al_s("|usage="));
+    s = al_cat(s, h_usageopt_canon(&c.usage));
+    s = al_cat(s, al_s("|fin="));
+    s = al_cat(s, jsong_esc(c.finish_reason));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_collect_canon(r: &AlCollectResult) -> Str {
+    if r.kind == 0 { return al_cat3(al_s("ok("), h_collected_canon(&r.value), al_s(")")); };
+    if r.kind == 2 { return al_cat3(al_s("exc("), jsong_esc(r.error), al_s(")")); };
+    return al_cat3(al_s("err("), jsong_esc(r.error), al_s(")"));
+}
+
+fn h_outcome_canon(o: &AlLoopOutcome) -> Str {
+    let s: Str = al_cat(al_s("out(events="), h_events_canon(&o.events_out));
+    s = al_cat(s, al_s("|reqs="));
+    s = al_cat(s, h_reqs_canon(&o.requests));
+    s = al_cat(s, al_s("|fin="));
+    s = al_cat(s, jsong_esc(o.finish_reason));
+    s = al_cat(s, al_s("|usage="));
+    s = al_cat(s, h_usageopt_canon(&o.total_usage));
+    s = al_cat(s, al_s("|steps="));
+    s = al_cat(s, h_resps_canon(&o.steps_done));
+    return al_cat(s, al_s(")"));
+}
+
+fn h_unit_canon(r: &AlUnitResult) -> Str {
+    if r.ok { return al_s("ok"); };
+    return al_cat3(al_s("err("), jsong_esc(r.error), al_s(")"));
+}
+
+fn h_msg_canon_v(m: AlMessage) -> Str { return h_msg_canon(&m); }
+fn h_call_canon_v(c: AlToolCall) -> Str { return h_call_canon(&c); }
+fn h_pendings_canon_v(ps: Vec<AlPendingCall>) -> Str { return h_pendings_canon(&ps); }
+fn h_step_messages_canon_v(r: AlMessagesResult) -> Str { return h_step_messages_canon(&r); }
+fn h_usageopt_canon_v(u: AlUsage) -> Str { return h_usageopt_canon(&u); }
+fn h_optchanges_of_v(m: AlMessage) -> Str { return h_optchanges_of(&m); }
+fn h_strlist_canon_v(ss: Vec<Str>) -> Str { return h_strlist_canon(&ss); }
+fn h_req_canon_v(r: AlRequest) -> Str { return h_req_canon(&r); }
+fn h_unit_canon_v(r: AlUnitResult) -> Str { return h_unit_canon(&r); }
+fn h_text_canon_v(r: AlTextResult) -> Str { return h_text_canon(&r); }
+fn h_jtext_v(j: JsonT) -> Str { return al_jtext(&j); }
+fn h_tmsg(add: Vec<ToolEntry>, remove: Vec<Str>) -> AlMessage { return al_tools_message(&add, remove); }
+fn h_asst(parts: Vec<AlPart>) -> AlMessage { return al_assistant(&parts); }
+
+fn h_text_canon(r: &AlTextResult) -> Str {
+    if r.ok { return al_cat3(al_s("ok("), jsong_esc(r.value), al_s(")")); };
+    return al_cat4(al_s("err("), jsong_esc(r.err_kind), al_s("|"), al_cat(jsong_esc(r.err_msg), al_s(")")));
+}
+
+// ---------- builders ----------
+
+fn h_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+fn h_jnum(n: Str) -> JsonT { return JsonT::JNumber(n); }
+fn h_jbool(b: bool) -> JsonT { return JsonT::JBool(b); }
+
+fn h_push_field(v: Vec<JsonTField>, k: Str, val: JsonT) -> Vec<JsonTField> {
+    v.push(JsonTField { key: k, value: val });
+    return v;
+}
+
+fn h_obj1(k: Str, v: JsonT) -> JsonT {
+    return JsonT::JObject(h_push_field(Vec::new(), k, v));
+}
+
+fn h_obj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = h_push_field(Vec::new(), k1, v1);
+    return JsonT::JObject(h_push_field(fs, k2, v2));
+}
+
+fn h_arr1(a: JsonT) -> JsonT {
+    return JsonT::JArray(al_push_json(Vec::new(), a));
+}
+
+fn h_arr2(a: JsonT, b: JsonT) -> JsonT {
+    let xs: Vec<JsonT> = al_push_json(Vec::new(), a);
+    return JsonT::JArray(al_push_json(xs, b));
+}
+
+fn h_nasty() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(0);
+    v.push(1);
+    v.push(31);
+    v.push(34);
+    v.push(92);
+    v.push(127);
+    v.push(128);
+    v.push(255);
+    v.push(195);
+    v.push(169);
+    v.push(226);
+    v.push(134);
+    v.push(146);
+    return str_from_vec(v);
+}
+
+fn h_call1() -> AlToolCall {
+    return al_call_make(al_s("c1"), al_s("read"), false, al_s(""), h_obj1(al_s("path"), h_jstr(al_s("a.txt"))), false, false, false, JsonT::JNull);
+}
+
+fn h_call2() -> AlToolCall {
+    return al_call_make(al_s("c2"), al_s("write"), true, al_s("fs"), h_obj2(al_s("data"), h_jstr(h_nasty()), al_s("n"), h_jnum(al_s("3.50"))), true, true, true, h_obj1(al_s("n"), h_jnum(al_s("1"))));
+}
+
+fn h_call3() -> AlToolCall {
+    return al_call_make(al_s("c3"), al_s("grep"), false, al_s(""), h_arr1(h_jnum(al_s("1"))), true, false, false, JsonT::JNull);
+}
+
+fn h_gobj1(k: Str, v: JsonG) -> JsonG {
+    let fs: Vec<JsonGField> = Vec::new();
+    fs.push(JsonGField { key: k, value: v });
+    return JsonG::Obj(fs);
+}
+
+fn h_def(name: Str, desc: Str) -> ToolEntry {
+    return tool_define(name, desc, h_gobj1(al_s("type"), JsonG::Text(al_s("object"))), None);
+}
+
+fn h_defo(name: Str, desc: Str, out: JsonG) -> ToolEntry {
+    let fs: Vec<JsonGField> = Vec::new();
+    fs.push(JsonGField { key: al_s("type"), value: JsonG::Text(al_s("object")) });
+    fs.push(JsonGField { key: al_s("name"), value: JsonG::Text(name) });
+    return tool_define(name, desc, JsonG::Obj(fs), Some(out));
+}
+
+fn h_ns(name: Str, tools: Vec<ToolEntry>) -> ToolEntry {
+    return tool_namespace(name, tools);
+}
+
+fn h_entries1(a: ToolEntry) -> Vec<ToolEntry> {
+    return tool_push_entry(Vec::new(), a);
+}
+
+fn h_entries2(a: ToolEntry, b: ToolEntry) -> Vec<ToolEntry> {
+    return tool_push_entry(h_entries1(a), b);
+}
+
+fn h_strs1(a: Str) -> Vec<Str> { return al_push_str(Vec::new(), a); }
+fn h_strs2(a: Str, b: Str) -> Vec<Str> { return al_push_str(h_strs1(a), b); }
+fn h_strs3(a: Str, b: Str, c: Str) -> Vec<Str> { return al_push_str(h_strs2(a, b), c); }
+
+fn h_parts1(a: AlPart) -> Vec<AlPart> { return al_push_part(Vec::new(), a); }
+fn h_parts2(a: AlPart, b: AlPart) -> Vec<AlPart> { return al_push_part(h_parts1(a), b); }
+fn h_parts3(a: AlPart, b: AlPart, c: AlPart) -> Vec<AlPart> { return al_push_part(h_parts2(a, b), c); }
+fn h_parts4(a: AlPart, b: AlPart, c: AlPart, d: AlPart) -> Vec<AlPart> { return al_push_part(h_parts3(a, b, c), d); }
+
+fn h_msgs1(a: AlMessage) -> Vec<AlMessage> { return al_push_msg(Vec::new(), a); }
+fn h_msgs2(a: AlMessage, b: AlMessage) -> Vec<AlMessage> { return al_push_msg(h_msgs1(a), b); }
+fn h_msgs3(a: AlMessage, b: AlMessage, c: AlMessage) -> Vec<AlMessage> { return al_push_msg(h_msgs2(a, b), c); }
+fn h_msgs4(a: AlMessage, b: AlMessage, c: AlMessage, d: AlMessage) -> Vec<AlMessage> { return al_push_msg(h_msgs3(a, b, c), d); }
+
+fn h_meter1() -> AlMeter {
+    let es: Vec<AlMeterEntry> = Vec::new();
+    es = al_push_meter_entry(es, AlMeterEntry { key: al_s("a"), val: al_optf_some(1.0) });
+    es = al_push_meter_entry(es, AlMeterEntry { key: al_s("b"), val: al_optf_none() });
+    es = al_push_meter_entry(es, AlMeterEntry { key: al_s("a"), val: al_optf_some(9.0) });
+    return AlMeter { has: true, entries: es };
+}
+
+fn h_meter2() -> AlMeter {
+    let es: Vec<AlMeterEntry> = Vec::new();
+    es = al_push_meter_entry(es, AlMeterEntry { key: al_s("b"), val: al_optf_some(2.0) });
+    es = al_push_meter_entry(es, AlMeterEntry { key: al_s("c"), val: al_optf_some(3.0) });
+    return AlMeter { has: true, entries: es };
+}
+
+fn h_flow1() -> AlFlow {
+    return AlFlow { has: true, input: h_meter1(), output: al_meter_none() };
+}
+
+fn h_flow2() -> AlFlow {
+    return AlFlow { has: true, input: h_meter2(), output: h_meter1() };
+}
+
+fn h_usage1() -> AlUsage {
+    let u: AlUsage = al_empty_usage();
+    u.context_tokens = al_optf_some(100.5);
+    u.input_tokens = al_optf_some(0.1);
+    u.output_tokens = al_optf_some(20.0);
+    u.total_tokens = al_optf_some(120.5);
+    u.cost_has = true;
+    u.cost_bits = f64_to_bits(1.25);
+    u.cost_source = al_s("provider");
+    u.native_has = true;
+    u.native = h_jtext_v(h_obj1(al_s("raw"), h_jnum(al_s("7"))));
+    return u;
+}
+
+fn h_usage2() -> AlUsage {
+    let u: AlUsage = al_empty_usage();
+    u.input_tokens = al_optf_some(0.2);
+    u.output_tokens = al_optf_some(5.0);
+    u.reasoning_tokens = al_optf_some(3.0);
+    u.cost_has = true;
+    u.cost_bits = f64_to_bits(0.5);
+    u.cost_source = al_s("estimate");
+    return u;
+}
+
+fn h_usage3() -> AlUsage {
+    let u: AlUsage = al_empty_usage();
+    u.context_tokens = al_optf_some(42.0);
+    u.cost_has = true;
+    u.cost_bits = f64_to_bits(2.0);
+    u.cost_source = al_s("provider");
+    return al_usage_set_flows(u, h_flow1(), al_flow_none(), al_flow_none(), h_meter1());
+}
+
+fn h_usage4() -> AlUsage {
+    let u: AlUsage = al_empty_usage();
+    u.web_searches = al_optf_some(1e308);
+    return al_usage_set_flows(u, h_flow2(), h_flow1(), al_flow_none(), h_meter2());
+}
+
+fn h_resp(content: Vec<AlPart>, reason: Str, usage: AlUsage) -> AlResponse {
+    return AlResponse { message: al_assistant(&content), finish_reason: reason, usage: usage };
+}
+
+fn h_tie1() -> AlToolInputError {
+    return AlToolInputError { id: al_s("c9"), name: al_s("bad"), namespace_has: false, namespace: al_s(""), raw: al_s("{oops") };
+}
+
+fn h_tie2() -> AlToolInputError {
+    return AlToolInputError { id: al_s("c10"), name: al_s("worse"), namespace_has: true, namespace: al_s("fs"), raw: al_s("") };
+}
+
+fn h_req(messages: Vec<AlMessage>) -> AlRequest {
+    return al_request_plain(al_s("m1"), al_s("p1"), messages);
+}
+
+fn h_req_tools(tools: Vec<ToolEntry>, messages: Vec<AlMessage>) -> AlRequest {
+    let r: AlRequest = h_req(messages);
+    r.tools = al_entries2s(&tools);
+    return r;
+}
+
+fn h_ev_tr(id: Str, name: Str, result: JsonT) -> AlEvent {
+    return al_ev_tool_result(id, name, false, al_s(""), result, false, JsonT::JNull);
+}
+
+fn h_events1(a: AlEvent) -> Vec<AlEvent> { return al_push_event(Vec::new(), a); }
+fn h_events2(a: AlEvent, b: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events1(a), b); }
+fn h_events3(a: AlEvent, b: AlEvent, c: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events2(a, b), c); }
+fn h_events4(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events3(a, b, c), d); }
+fn h_events5(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent, e: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events4(a, b, c, d), e); }
+fn h_events6(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent, e: AlEvent, f: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events5(a, b, c, d, e), f); }
+fn h_events7(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent, e: AlEvent, f: AlEvent, g: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events6(a, b, c, d, e, f), g); }
+fn h_events8(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent, e: AlEvent, f: AlEvent, g: AlEvent, h: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events7(a, b, c, d, e, f, g), h); }
+fn h_events9(a: AlEvent, b: AlEvent, c: AlEvent, d: AlEvent, e: AlEvent, f: AlEvent, g: AlEvent, h: AlEvent, i: AlEvent) -> Vec<AlEvent> { return al_push_event(h_events8(a, b, c, d, e, f, g, h), i); }
+
+fn h_collect_case(label: Str, events: Vec<AlEvent>) {
+    let r: AlCollectResult = al_collect(&events);
+    h_case(label, h_collect_canon(&r));
+}
+
+// ---------- cases: constructors / pending ----------
+
+fn run_ctor_cases() {
+    h_case(al_s("ctor-user"), h_msg_canon_v(al_user(al_s("hello"))));
+    h_case(al_s("ctor-system"), h_msg_canon_v(al_system(al_s("sys"))));
+    let parts: Vec<AlPart> = h_parts3(al_part_text(al_s("hi")), al_part_call(h_call1()), al_part_other(h_obj1(al_s("x"), h_jbool(true))));
+    h_case(al_s("ctor-assistant"), h_msg_canon_v(al_assistant(&parts)));
+    h_case(al_s("ctor-tools-empty"), h_msg_canon_v(h_tmsg(Vec::new(), Vec::new())));
+    h_case(al_s("ctor-tools"), h_msg_canon_v(h_tmsg(h_entries1(h_def(al_s("read"), al_s("Read"))), h_strs1(al_s("old")))));
+    h_case(al_s("ctor-tool-msg"), h_msg_canon_v(al_tool_message(al_s("c1"), al_s("read"), false, al_s(""), false, JsonT::JNull, h_jstr(al_s("ok")))));
+    h_case(al_s("ctor-tool-msg-ns"), h_msg_canon_v(al_tool_message(al_s("c2"), al_s("write"), true, al_s("fs"), true, h_jnum(al_s("9")), h_obj1(al_s("v"), h_jnum(al_s("2"))))));
+    let m: AlMessage = h_asst(h_parts4(al_part_text(al_s("a")), al_part_call(h_call1()), al_part_other(JsonT::JNull), al_part_call(h_call2())));
+    let cs: Vec<AlToolCall> = al_tool_calls_of(&m);
+    h_case(al_s("tool-calls-of"), h_calls_canon(&cs));
+    let ux: AlMessage = al_user(al_s("x"));
+    let cs2: Vec<AlToolCall> = al_tool_calls_of(&ux);
+    h_case(al_s("tool-calls-of-none"), h_calls_canon(&cs2));
+    let tie_ns: AlToolInputError = AlToolInputError { id: al_s("c9"), name: al_s("bad"), namespace_has: true, namespace: al_s("ns"), raw: al_s("{oops") };
+    h_case(al_s("invalid-call"), h_call_canon_v(al_invalid_call(&tie_ns)));
+}
+
+fn run_pending_cases() {
+    let r: AlResponse = h_resp(h_parts3(al_part_call(h_call1()), al_part_call(h_call2()), al_part_call(h_call3())), al_s("tool-calls"), al_usage_none());
+    let no_tie: Vec<AlToolInputError> = Vec::new();
+    h_case(al_s("pending-basic"), h_pendings_canon_v(al_pending_calls(&r, &no_tie)));
+    let ties: Vec<AlToolInputError> = al_push_tie(al_push_tie(Vec::new(), h_tie1()), h_tie2());
+    h_case(al_s("pending-invalid"), h_pendings_canon_v(al_pending_calls(&r, &ties)));
+    let ties_s: Vec<AlToolInputError> = h_ties1();
+    let ties2_s: Vec<AlToolInputError> = h_ties2();
+    let rl: AlResponse = h_resp(h_parts1(al_part_call(h_call1())), al_s("length"), al_usage_none());
+    h_case(al_s("pending-length"), h_pendings_canon_v(al_pending_calls(&rl, &ties_s)));
+    let no_parts: Vec<AlPart> = Vec::new();
+    let re: AlResponse = h_resp(no_parts, al_s("stop"), al_usage_none());
+    h_case(al_s("pending-empty"), h_pendings_canon_v(al_pending_calls(&re, &no_tie)));
+    h_case(al_s("pending-only-invalid"), h_pendings_canon_v(al_pending_calls(&re, &ties2_s)));
+}
+
+fn h_ties1() -> Vec<AlToolInputError> { return al_push_tie(Vec::new(), h_tie1()); }
+fn h_ties2() -> Vec<AlToolInputError> { return al_push_tie(Vec::new(), h_tie2()); }
+
+// ---------- cases: step / next ----------
+
+fn h_results3() -> Vec<AlDispatchResult> {
+    let out: Vec<AlDispatchResult> = Vec::new();
+    let no_ev: Vec<JsonT> = Vec::new();
+    out = al_push_dispatch(out, al_dispatch_make(h_jstr(al_s("file-contents")), &no_ev));
+    let ev1: Vec<JsonT> = al_push_json(Vec::new(), h_jnum(al_s("1")));
+    out = al_push_dispatch(out, al_dispatch_make(h_obj2(al_s("type"), h_jstr(al_s("error")), al_s("value"), h_jstr(al_s("boom"))), &ev1));
+    out = al_push_dispatch(out, al_dispatch_make(JsonT::JNull, &no_ev));
+    return out;
+}
+
+fn h_step_messages_canon(r: &AlMessagesResult) -> Str {
+    if !r.ok { return al_cat3(al_s("exc("), jsong_esc(r.error), al_s(")")); };
+    return al_cat3(al_s("ok("), h_msgs_canon(&r.messages), al_s(")"));
+}
+
+fn h_next_canon(r: &AlRequestResult) -> Str {
+    if !r.ok { return al_cat3(al_s("exc("), jsong_esc(r.error), al_s(")")); };
+    return al_cat3(al_s("ok("), h_req_canon(&r.request), al_s(")"));
+}
+
+fn h_next_case(label: Str, choice_has: bool, kind: Str, dis_has: bool, dis: bool, r: &AlResponse, calls: &Vec<AlPendingCall>, results: &Vec<AlDispatchResult>) {
+    let req: AlRequest = h_req(h_msgs1(al_user(al_s("go"))));
+    req.tool_choice_has = choice_has;
+    req.tool_choice = AlToolChoice { kind: kind, disable_has: dis_has, disable: dis };
+    let next: AlRequestResult = al_next_request(&req, r, calls, results);
+    h_case(label, h_next_canon(&next));
+}
+
+fn run_step_cases() {
+    let r: AlResponse = h_resp(h_parts3(al_part_text(al_s("working")), al_part_call(h_call1()), al_part_call(h_call2())), al_s("tool-calls"), h_usage1());
+    let ties_s: Vec<AlToolInputError> = h_ties1();
+    let calls: Vec<AlPendingCall> = al_pending_calls(&r, &ties_s);
+    h_case(al_s("step-assistant"), h_msg_canon_v(al_step_assistant(&r, &calls)));
+    let results: Vec<AlDispatchResult> = h_results3();
+    h_case(al_s("step-messages"), h_step_messages_canon_v(al_step_messages(&r, &calls, &results)));
+    let no_ev: Vec<JsonT> = Vec::new();
+    let short: Vec<AlDispatchResult> = al_push_dispatch(Vec::new(), al_dispatch_make(h_jstr(al_s("x")), &no_ev));
+    h_case(al_s("step-messages-short"), h_step_messages_canon_v(al_step_messages(&r, &calls, &short)));
+    h_next_case(al_s("next-required"), true, al_s("required"), true, true, &r, &calls, &results);
+    h_next_case(al_s("next-tool"), true, al_s("tool"), false, false, &r, &calls, &results);
+    h_next_case(al_s("next-auto"), true, al_s("auto"), true, false, &r, &calls, &results);
+    h_next_case(al_s("next-none-kind"), true, al_s("none"), false, false, &r, &calls, &results);
+    h_next_case(al_s("next-no-choice"), false, al_s(""), false, false, &r, &calls, &results);
+    let no_calls: Vec<AlToolCall> = Vec::new();
+    let ax: AlMessage = h_asst(h_parts1(al_part_text(al_s("x"))));
+    h_case(al_s("with-invalid-empty"), h_msg_canon_v(al_with_invalid_calls(&ax, &no_calls)));
+    let two: Vec<AlToolCall> = al_push_call(al_push_call(Vec::new(), h_call1()), h_call3());
+    h_case(al_s("with-invalid-two"), h_msg_canon_v(al_with_invalid_calls(&ax, &two)));
+}
+
+// ---------- cases: usage ----------
+
+fn h_cost_canon(has: bool, bits: u64, src: Str) -> Str {
+    if !has { return al_s("-"); };
+    return al_cat3(h_fcanon(bits), al_s("@"), jsong_esc(src));
+}
+
+fn h_add_cost_canon(l_has: bool, l_bits: u64, l_src: Str, r_has: bool, r_bits: u64, r_src: Str) -> Str {
+    let total: AlUsage = al_empty_usage();
+    total.cost_has = l_has;
+    total.cost_bits = l_bits;
+    total.cost_source = l_src;
+    let step: AlUsage = al_empty_usage();
+    step.cost_has = r_has;
+    step.cost_bits = r_bits;
+    step.cost_source = r_src;
+    let out: AlUsage = al_add_usage(total, step);
+    return h_cost_canon(out.cost_has, out.cost_bits, out.cost_source);
+}
+
+fn run_usage_cases() {
+    h_case(al_s("add-count-none-none"), h_optf(al_add_count(al_optf_none(), al_optf_none())));
+    h_case(al_s("add-count-none-some"), h_optf(al_add_count(al_optf_none(), al_optf_some(1.5))));
+    h_case(al_s("add-count-some-none"), h_optf(al_add_count(al_optf_some(2.5), al_optf_none())));
+    h_case(al_s("add-count-float"), h_optf(al_add_count(al_optf_some(0.1), al_optf_some(0.2))));
+    h_case(al_s("add-count-negzero"), h_optf(al_add_count(al_optf_bits(9223372036854775808), al_optf_some(0.0))));
+    h_case(al_s("add-count-inf"), h_optf(al_add_count(al_optf_some(1.0 / 0.0), al_optf_some(1.0))));
+    h_case(al_s("add-count-nan"), h_optf(al_add_count(al_optf_some(0.0 / 0.0), al_optf_some(1.0))));
+    h_case(al_s("add-count-tiny"), h_optf(al_add_count(al_optf_some(5e-324), al_optf_some(5e-324))));
+    h_case(al_s("add-counts-none-left"), h_meteropt_canon(al_add_counts(al_meter_none(), h_meter1())));
+    h_case(al_s("add-counts-none-right"), h_meteropt_canon(al_add_counts(h_meter1(), al_meter_none())));
+    h_case(al_s("add-counts-both-none"), h_meteropt_canon(al_add_counts(al_meter_none(), al_meter_none())));
+    h_case(al_s("add-counts-dup"), h_meteropt_canon(al_add_counts(h_meter1(), h_meter2())));
+    h_case(al_s("add-counts-self"), h_meteropt_canon(al_add_counts(h_meter2(), h_meter2())));
+    h_case(al_s("add-flow-none"), h_flowopt_canon(al_add_flow(al_flow_none(), h_flow1())));
+    h_case(al_s("add-flow-both"), h_flowopt_canon(al_add_flow(h_flow1(), h_flow2())));
+    h_case(al_s("add-cost-none"), h_add_cost_canon(false, 0, al_s(""), true, f64_to_bits(1.0), al_s("provider")));
+    h_case(al_s("add-cost-pp"), h_add_cost_canon(true, f64_to_bits(1.0), al_s("provider"), true, f64_to_bits(2.0), al_s("provider")));
+    h_case(al_s("add-cost-pe"), h_add_cost_canon(true, f64_to_bits(1.0), al_s("provider"), true, f64_to_bits(2.0), al_s("estimate")));
+    h_case(al_s("add-cost-ee"), h_add_cost_canon(true, f64_to_bits(1.0), al_s("x"), true, f64_to_bits(2.0), al_s("y")));
+    h_case(al_s("add-usage-none-none"), h_usageopt_canon_v(al_add_usage(al_usage_none(), al_usage_none())));
+    h_case(al_s("add-usage-none-step"), h_usageopt_canon_v(al_add_usage(al_usage_none(), h_usage1())));
+    h_case(al_s("add-usage-total-none"), h_usageopt_canon_v(al_add_usage(h_usage1(), al_usage_none())));
+    h_case(al_s("add-usage-basic"), h_usageopt_canon_v(al_add_usage(h_usage1(), h_usage2())));
+    h_case(al_s("add-usage-flows"), h_usageopt_canon_v(al_add_usage(h_usage3(), h_usage4())));
+    let step_u: AlUsage = al_empty_usage();
+    step_u.input_tokens = al_optf_some(1.0);
+    h_case(al_s("add-usage-ctx-step-none"), h_usageopt_canon_v(al_add_usage(h_usage1(), step_u)));
+    h_case(al_s("add-usage-empty"), h_usageopt_canon_v(al_add_usage(al_empty_usage(), al_empty_usage())));
+}
+
+// ---------- cases: collect ----------
+
+fn run_collect_cases() {
+    let no_ev: Vec<AlEvent> = Vec::new();
+    h_collect_case(al_s("collect-empty"), no_ev);
+    h_collect_case(al_s("collect-simple"), h_events2(al_ev_text(al_s("hi")), al_ev_finish(al_s("stop"), h_usage1())));
+    h_collect_case(al_s("collect-no-finish"), h_events2(al_ev_text(al_s("hi")), al_ev_step_finish(al_s("stop"), al_usage_none())));
+    h_collect_case(al_s("collect-tool-flow"), h_events7(
+        al_ev_text(al_s("let me check")),
+        al_ev_call(h_call1()),
+        al_ev_step_finish(al_s("tool-calls"), h_usage1()),
+        h_ev_tr(al_s("c1"), al_s("read"), h_jstr(al_s("contents"))),
+        al_ev_step_start(),
+        al_ev_text(al_s("done")),
+        al_ev_finish(al_s("stop"), h_usage2())
+    ));
+    h_collect_case(al_s("collect-invalid-patch"), h_events6(
+        al_ev_call(h_call1()),
+        al_ev_tie(h_tie1()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        h_ev_tr(al_s("c9"), al_s("bad"), h_obj1(al_s("type"), h_jstr(al_s("error")))),
+        h_ev_tr(al_s("c1"), al_s("read"), h_jstr(al_s("ok"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-invalid-nomatch"), h_events4(
+        al_ev_tie(h_tie1()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        h_ev_tr(al_s("zz"), al_s("bad"), h_jstr(al_s("x"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-result-early"), h_events3(
+        h_ev_tr(al_s("c1"), al_s("read"), h_jstr(al_s("early"))),
+        al_ev_text(al_s("hi")),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-finish-between"), h_events4(
+        al_ev_text(al_s("one")),
+        al_ev_step_finish(al_s("tool-calls"), h_usage1()),
+        al_ev_text(al_s("dropped")),
+        al_ev_finish(al_s("stop"), h_usage2())
+    ));
+    h_collect_case(al_s("collect-second-step"), h_events6(
+        al_ev_text(al_s("one")),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        al_ev_step_start(),
+        al_ev_text(al_s("two")),
+        al_ev_call(h_call3()),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-other"), h_events4(
+        al_ev_other(),
+        al_ev_text(al_s("x")),
+        al_ev_other(),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-dup-result"), h_events5(
+        al_ev_tie(h_tie1()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        h_ev_tr(al_s("c9"), al_s("bad"), h_jstr(al_s("r1"))),
+        h_ev_tr(al_s("c9"), al_s("bad"), h_jstr(al_s("r2"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-two-invalid"), h_events6(
+        al_ev_tie(h_tie1()),
+        al_ev_tie(h_tie2()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        h_ev_tr(al_s("c10"), al_s("worse"), h_jstr(al_s("r"))),
+        h_ev_tr(al_s("c9"), al_s("bad"), h_jstr(al_s("r"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-invalid-replaced"), h_events8(
+        al_ev_tie(h_tie1()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        al_ev_step_start(),
+        al_ev_tie(h_tie2()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        h_ev_tr(al_s("c9"), al_s("bad"), h_jstr(al_s("stale"))),
+        h_ev_tr(al_s("c10"), al_s("worse"), h_jstr(al_s("fresh"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-finish-usage-wins"), h_events3(
+        al_ev_text(al_s("x")),
+        al_ev_step_finish(al_s("stop"), h_usage1()),
+        al_ev_finish(al_s("stop"), h_usage2())
+    ));
+    h_collect_case(al_s("collect-double-finish"), h_events3(
+        al_ev_text(al_s("x")),
+        al_ev_finish(al_s("stop"), h_usage1()),
+        al_ev_finish(al_s("length"), h_usage2())
+    ));
+    h_collect_case(al_s("collect-result-native"), h_events4(
+        al_ev_call(h_call2()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        al_ev_tool_result(al_s("c2"), al_s("write"), true, al_s("fs"), h_jstr(al_s("done")), true, h_jnum(al_s("5"))),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-empty-step"), h_events2(
+        al_ev_step_finish(al_s("stop"), al_usage_none()),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+    h_collect_case(al_s("collect-text-after-finish"), h_events3(
+        al_ev_finish(al_s("stop"), al_usage_none()),
+        al_ev_text(al_s("late")),
+        al_ev_finish(al_s("stop"), h_usage1())
+    ));
+}
+
+// ---------- cases: tools_update / kinds ----------
+
+fn h_optchanges_of(m: &AlMessage) -> Str {
+    let u: AlToolChangesOpt = al_tools_update(m);
+    return h_optchanges_canon(u.has, &u.changes);
+}
+
+fn run_kinds_cases() {
+    h_case(al_s("tools-update-system"), h_optchanges_of_v(h_tmsg(h_entries1(h_def(al_s("a"), al_s("A"))), Vec::new())));
+    h_case(al_s("tools-update-user"), h_optchanges_of_v(al_user(al_s("x"))));
+    h_case(al_s("tools-update-system-none"), h_optchanges_of_v(al_system(al_s("s"))));
+    let uwt: AlMessage = al_user(al_s("x"));
+    uwt.tools_has = true;
+    let uwt_add: Vec<ToolEntry> = h_entries1(h_def(al_s("a"), al_s("A")));
+    uwt.tools = al_changes_make(&uwt_add, Vec::new());
+    h_case(al_s("tools-update-user-with-tools"), h_optchanges_of(&uwt));
+    let at1: AlRequest = h_req(h_msgs2(h_tmsg(h_entries1(h_def(al_s("a"), al_s("A"))), Vec::new()), al_user(al_s("x"))));
+    h_case(al_s("adds-tools-yes"), h_bool(al_adds_tools(&at1)));
+    let at2: AlRequest = h_req(h_msgs2(h_tmsg(Vec::new(), h_strs1(al_s("a"))), al_user(al_s("x"))));
+    h_case(al_s("adds-tools-no"), h_bool(al_adds_tools(&at2)));
+    let no_msgs: Vec<AlMessage> = Vec::new();
+    let at3: AlRequest = h_req(no_msgs);
+    h_case(al_s("adds-tools-empty"), h_bool(al_adds_tools(&at3)));
+    let r1: AlRequest = h_req(Vec::new());
+    r1.tool_updates_has = true;
+    r1.tool_updates = h_strs3(al_s("add"), al_s("remove"), al_s("replace"));
+    r1.encoding_kinds_has = true;
+    r1.encoding_kinds = h_strs2(al_s("remove"), al_s("add"));
+    h_case(al_s("kinds-basic"), h_strlist_canon_v(al_tool_update_kinds(&r1)));
+    let r2: AlRequest = h_req(Vec::new());
+    r2.tool_updates_has = true;
+    r2.tool_updates = h_strs3(al_s("add"), al_s("add"), al_s("bogus"));
+    r2.encoding_kinds_has = true;
+    r2.encoding_kinds = h_strs1(al_s("add"));
+    h_case(al_s("kinds-dup"), h_strlist_canon_v(al_tool_update_kinds(&r2)));
+    let r3: AlRequest = h_req(Vec::new());
+    r3.encoding_kinds_has = true;
+    r3.encoding_kinds = h_strs1(al_s("add"));
+    h_case(al_s("kinds-no-updates"), h_strlist_canon_v(al_tool_update_kinds(&r3)));
+    let r4: AlRequest = h_req(Vec::new());
+    r4.tool_updates_has = true;
+    r4.tool_updates = h_strs1(al_s("add"));
+    h_case(al_s("kinds-no-encoding"), h_strlist_canon_v(al_tool_update_kinds(&r4)));
+    let r5: AlRequest = h_req(Vec::new());
+    r5.tool_updates_has = true;
+    r5.encoding_kinds_has = true;
+    h_case(al_s("kinds-empty"), h_strlist_canon_v(al_tool_update_kinds(&r5)));
+}
+
+// ---------- cases: plan ----------
+
+fn h_plan_case(label: Str, req: AlRequest, supported: Vec<Str>) {
+    let out: AlRequest = al_plan(&req, &supported);
+    h_case(label, h_req_canon(&out));
+}
+
+fn h_supported3() -> Vec<Str> { return h_strs3(al_s("add"), al_s("remove"), al_s("replace")); }
+
+fn run_plan_cases_a() {
+    h_plan_case(al_s("plan-no-markers"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs1(al_user(al_s("x")))), h_strs1(al_s("add")));
+    h_plan_case(al_s("plan-empty"), h_req(Vec::new()), h_supported3());
+    h_plan_case(al_s("plan-fold-early"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new()), al_user(al_s("x")))), h_supported3());
+    h_plan_case(al_s("plan-native-add"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs3(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new()), h_asst(h_parts1(al_part_text(al_s("y")))))), h_supported3());
+    h_plan_case(al_s("plan-unsupported"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new()))), h_strs1(al_s("remove")));
+    h_plan_case(al_s("plan-replace"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("read"), al_s("R2"))), Vec::new()))), h_strs1(al_s("replace")));
+    h_plan_case(al_s("plan-replace-unsupported"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("read"), al_s("R2"))), Vec::new()))), h_strs1(al_s("add")));
+    h_plan_case(al_s("plan-remove"), h_req_tools(h_entries2(h_def(al_s("read"), al_s("R")), h_def(al_s("grep"), al_s("G"))), h_msgs2(al_user(al_s("x")), h_tmsg(Vec::new(), h_strs1(al_s("grep"))))), h_strs1(al_s("remove")));
+    h_plan_case(al_s("plan-remove-ghost"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(Vec::new(), h_strs1(al_s("ghost"))))), Vec::new());
+    h_plan_case(al_s("plan-remove-readd"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs3(al_user(al_s("x")), h_tmsg(Vec::new(), h_strs1(al_s("read"))), h_tmsg(h_entries1(h_def(al_s("read"), al_s("R2"))), Vec::new()))), h_strs2(al_s("remove"), al_s("replace")));
+    h_plan_case(al_s("plan-add-remove-same"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("read"), al_s("R2"))), h_strs1(al_s("read"))))), h_strs1(al_s("replace")));
+}
+
+fn h_fs_tools() -> Vec<ToolEntry> {
+    return h_entries1(h_ns(al_s("fs"), h_entries2(h_def(al_s("read"), al_s("R")), h_def(al_s("write"), al_s("W")))));
+}
+
+fn run_plan_cases_b() {
+    
+    h_plan_case(al_s("plan-ns-withdraw"), h_req_tools(h_fs_tools(), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_ns(al_s("fs"), h_entries1(h_def(al_s("read"), al_s("R"))))), Vec::new()))), h_strs1(al_s("replace")));
+    h_plan_case(al_s("plan-ns-withdraw-remove"), h_req_tools(h_fs_tools(), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_ns(al_s("fs"), h_entries1(h_def(al_s("read"), al_s("R"))))), Vec::new()))), h_strs2(al_s("replace"), al_s("remove")));
+    h_plan_case(al_s("plan-cut"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs4(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new()), h_tmsg(Vec::new(), h_strs1(al_s("read"))), h_asst(h_parts1(al_part_text(al_s("y")))))), h_strs1(al_s("add")));
+    let marker: AlMessage = h_tmsg(Vec::new(), h_strs1(al_s("ghost")));
+    let note_parts: Vec<AlPart> = h_parts1(al_part_text(al_s("note")));
+    marker.parts = al_parts2s(&note_parts);
+    marker.tool_id_has = true;
+    marker.tool_id = al_s("tid");
+    marker.tool_name_has = true;
+    marker.tool_name = al_s("tn");
+    h_plan_case(al_s("plan-marker-content"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), marker)), h_supported3());
+    h_plan_case(al_s("plan-all-system"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_system(al_s("s")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new()))), h_supported3());
+    let r_deny: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    r_deny.declarable = AlDeclarable { kind: 1, names: h_strs1(al_s("grep")) };
+    h_plan_case(al_s("plan-declarable-deny"), r_deny, h_strs1(al_s("add")));
+    let r_allow: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    r_allow.declarable = AlDeclarable { kind: 2, names: h_strs1(al_s("grep")) };
+    h_plan_case(al_s("plan-declarable-allow"), r_allow, h_strs1(al_s("add")));
+    let r_drem: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(Vec::new(), h_strs1(al_s("read")))));
+    r_drem.declarable = AlDeclarable { kind: 1, names: h_strs1(al_s("read")) };
+    h_plan_case(al_s("plan-declarable-removed"), r_drem, h_strs1(al_s("remove")));
+}
+
+fn run_plan_cases_c() {
+    let r_pno: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    r_pno.placeable = AlPlaceable { kind: 1, indexes: al_push_i64(Vec::new(), 5) };
+    h_plan_case(al_s("plan-placeable-no"), r_pno, h_strs1(al_s("add")));
+    let r_pyes: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    r_pyes.placeable = AlPlaceable { kind: 1, indexes: al_push_i64(Vec::new(), 1) };
+    h_plan_case(al_s("plan-placeable-yes"), r_pyes, h_strs1(al_s("add")));
+    let r_pnot: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    r_pnot.placeable = AlPlaceable { kind: 2, indexes: al_push_i64(Vec::new(), 1) };
+    h_plan_case(al_s("plan-placeable-not"), r_pnot, h_strs1(al_s("add")));
+    h_plan_case(al_s("plan-two-markers"), h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs3(h_tmsg(h_entries1(h_def(al_s("a"), al_s("A"))), Vec::new()), al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("b"), al_s("B"))), Vec::new()))), h_strs1(al_s("add")));
+    h_plan_case(al_s("plan-dup-add"), h_req_tools(Vec::new(), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries2(h_def(al_s("a"), al_s("A1")), h_def(al_s("a"), al_s("A2"))), Vec::new()))), h_strs1(al_s("add")));
+    let rk: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    rk.tool_updates_has = true;
+    rk.tool_updates = h_strs1(al_s("add"));
+    rk.encoding_kinds_has = true;
+    rk.encoding_kinds = h_strs2(al_s("add"), al_s("remove"));
+    h_case(al_s("plan-tool-updates"), h_req_canon_v(al_plan_tool_updates(&rk)));
+    h_case(al_s("fold-tool-updates"), h_req_canon_v(al_fold_tool_updates(&rk)));
+    let rk2: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs2(al_user(al_s("x")), h_tmsg(h_entries1(h_def(al_s("grep"), al_s("G"))), Vec::new())));
+    rk2.tool_updates_has = true;
+    rk2.tool_updates = h_strs1(al_s("add"));
+    rk2.encoding_kinds_has = true;
+    rk2.encoding_kinds = h_strs1(al_s("remove"));
+    h_case(al_s("plan-tool-updates-filtered"), h_req_canon_v(al_plan_tool_updates(&rk2)));
+}
+
+// ---------- cases: map / validate ----------
+
+fn run_map_cases() {
+    let req: AlRequest = h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs4(
+        al_user(al_s("x")),
+        h_tmsg(h_entries2(h_def(al_s("a"), al_s("A")), h_def(al_s("b"), al_s("B"))), h_strs1(al_s("read"))),
+        al_system(al_s("plain")),
+        h_tmsg(h_entries1(h_def(al_s("c"), al_s("C"))), Vec::new())
+    ));
+    let z_entries: Vec<ToolEntry> = h_entries1(h_def(al_s("z"), al_s("Z")));
+    let z: Str = al_entries2s(&z_entries);
+    let mf0: AlMapF = AlMapF { kind: 0, entry: z };
+    h_case(al_s("map-identity"), h_req_canon_v(al_map_tool_updates(&req, &mf0)));
+    let mf1: AlMapF = AlMapF { kind: 1, entry: z };
+    h_case(al_s("map-reverse"), h_req_canon_v(al_map_tool_updates(&req, &mf1)));
+    let mf2: AlMapF = AlMapF { kind: 2, entry: z };
+    h_case(al_s("map-empty"), h_req_canon_v(al_map_tool_updates(&req, &mf2)));
+    let mf3: AlMapF = AlMapF { kind: 3, entry: z };
+    h_case(al_s("map-append"), h_req_canon_v(al_map_tool_updates(&req, &mf3)));
+    let req_nm: AlRequest = h_req(h_msgs1(al_user(al_s("x"))));
+    h_case(al_s("map-no-markers"), h_req_canon_v(al_map_tool_updates(&req_nm, &mf1)));
+}
+
+fn h_validate_case(label: Str, tools: Vec<ToolEntry>) {
+    h_case(label, h_unit_canon_v(al_validate_tools(&tools)));
+}
+
+fn run_validate_cases() {
+    h_validate_case(al_s("validate-ok"), h_entries2(h_def(al_s("a"), al_s("A")), h_def(al_s("b"), al_s("B"))));
+    h_validate_case(al_s("validate-empty"), Vec::new());
+    h_validate_case(al_s("validate-dup"), h_entries2(h_def(al_s("a"), al_s("A")), h_def(al_s("a"), al_s("A2"))));
+    h_validate_case(al_s("validate-ns-dup"), h_entries1(h_ns(al_s("fs"), h_entries2(h_def(al_s("a"), al_s("A")), h_def(al_s("a"), al_s("A2"))))));
+    h_validate_case(al_s("validate-ns-ok"), h_entries2(h_def(al_s("a"), al_s("A")), h_ns(al_s("fs"), h_entries1(h_def(al_s("a"), al_s("A"))))));
+    h_validate_case(al_s("validate-two-ns-same"), h_entries2(h_ns(al_s("fs"), h_entries1(h_def(al_s("a"), al_s("A")))), h_ns(al_s("fs"), h_entries1(h_def(al_s("a"), al_s("A"))))));
+    h_validate_case(al_s("validate-def-vs-ns-name"), h_entries2(h_def(al_s("fs"), al_s("F")), h_ns(al_s("fs"), h_entries1(h_def(al_s("a"), al_s("A"))))));
+    h_validate_case(al_s("validate-nested-ns"), h_entries1(h_ns(al_s("a"), h_entries1(h_ns(al_s("b"), h_entries2(h_def(al_s("x"), al_s("X")), h_def(al_s("x"), al_s("X2"))))))));
+    h_validate_case(al_s("validate-nested-prefix"), h_entries2(h_ns(al_s("a"), h_entries1(h_def(al_s("b.x"), al_s("BX")))), h_ns(al_s("a.b"), h_entries1(h_def(al_s("x"), al_s("X"))))));
+    h_case(al_s("prompt-some-none"), h_unit_canon_v(al_validate_prompt_messages(true, false)));
+    h_case(al_s("prompt-none-some"), h_unit_canon_v(al_validate_prompt_messages(false, true)));
+    h_case(al_s("prompt-both"), h_unit_canon_v(al_validate_prompt_messages(true, true)));
+    h_case(al_s("prompt-neither"), h_unit_canon_v(al_validate_prompt_messages(false, false)));
+}
+
+// ---------- cases: run_loop ----------
+
+fn h_exec(kind: i64, value: JsonT, msg: Str, rows: Vec<AlExecRow>) -> AlExec {
+    return AlExec { kind: kind, value: al_jtext(&value), message: msg, rows: rows };
+}
+
+fn h_exec_echo() -> AlExec { return h_exec(0, JsonT::JNull, al_s(""), Vec::new()); }
+
+fn h_tool(name: Str, exec: AlExec) -> AlLoopTool {
+    return AlLoopTool { tool_name: name, namespace_has: false, namespace: al_s(""), exec: exec, tmo: AlTmo { kind: 0, value: al_s("null") }, valid: AlValid { kind: 0 } };
+}
+
+fn h_tool_ns(ns: Str, name: Str, exec: AlExec) -> AlLoopTool {
+    let t: AlLoopTool = h_tool(name, exec);
+    t.namespace_has = true;
+    t.namespace = ns;
+    return t;
+}
+
+fn h_tool_tmo(name: Str, exec: AlExec, tmo_kind: i64, tmo_value: JsonT) -> AlLoopTool {
+    let t: AlLoopTool = h_tool(name, exec);
+    t.tmo = AlTmo { kind: tmo_kind, value: al_jtext(&tmo_value) };
+    return t;
+}
+
+fn h_tool_valid(name: Str, exec: AlExec, valid_kind: i64) -> AlLoopTool {
+    let t: AlLoopTool = h_tool(name, exec);
+    t.valid = AlValid { kind: valid_kind };
+    return t;
+}
+
+fn h_tools1(a: AlLoopTool) -> Vec<AlLoopTool> { return al_push_loop_tool(Vec::new(), a); }
+fn h_tools2(a: AlLoopTool, b: AlLoopTool) -> Vec<AlLoopTool> { return al_push_loop_tool(h_tools1(a), b); }
+
+fn h_step(events: Vec<AlEvent>, reason: Str) -> AlStepInput {
+    return AlStepInput { events: events, finish_reason: reason, usage: al_usage_none(), invalid: Vec::new(), stream_error_has: false, stream_error: al_s("") };
+}
+
+fn h_step_u(events: Vec<AlEvent>, reason: Str, usage: AlUsage) -> AlStepInput {
+    let s: AlStepInput = h_step(events, reason);
+    s.usage = usage;
+    return s;
+}
+
+fn h_step_inv(events: Vec<AlEvent>, reason: Str, invalid: Vec<AlToolInputError>) -> AlStepInput {
+    let s: AlStepInput = h_step(events, reason);
+    s.invalid = invalid;
+    return s;
+}
+
+fn h_step_err(events: Vec<AlEvent>, reason: Str, err: Str) -> AlStepInput {
+    let s: AlStepInput = h_step(events, reason);
+    s.stream_error_has = true;
+    s.stream_error = err;
+    return s;
+}
+
+fn h_steps1(a: AlStepInput) -> Vec<AlStepInput> { return al_push_step_input(Vec::new(), a); }
+fn h_steps2(a: AlStepInput, b: AlStepInput) -> Vec<AlStepInput> { return al_push_step_input(h_steps1(a), b); }
+fn h_steps3(a: AlStepInput, b: AlStepInput, c: AlStepInput) -> Vec<AlStepInput> { return al_push_step_input(h_steps2(a, b), c); }
+
+fn h_until_none() -> AlUntil { return AlUntil { kind: 0, n: 0, reason: al_s("") }; }
+
+fn h_loop_case(label: Str, initial: AlRequest, tools: Vec<AlLoopTool>, steps: Vec<AlStepInput>, until: AlUntil) {
+    let r: AlLoopResult = al_run_loop(initial, &tools, &steps, &until);
+    if r.ok {
+        h_case(label, al_cat3(al_s("ok("), h_outcome_canon(&r.value), al_s(")")));
+    } else {
+        h_case(label, al_cat3(al_s("err("), jsong_esc(r.error), al_s(")")));
+    };
+}
+
+fn h_init() -> AlRequest {
+    return h_req_tools(h_entries1(h_def(al_s("read"), al_s("R"))), h_msgs1(al_user(al_s("go"))));
+}
+
+fn h_read_echo() -> AlLoopTool { return h_tool(al_s("read"), h_exec_echo()); }
+
+fn run_loop_cases_a() {
+    h_loop_case(al_s("loop-simple-stop"), h_init(), h_tools1(h_read_echo()), h_steps1(h_step(h_events1(al_ev_text(al_s("answer"))), al_s("stop"))), h_until_none());
+    h_loop_case(al_s("loop-empty-steps"), h_init(), h_tools1(h_read_echo()), Vec::new(), h_until_none());
+    h_loop_case(al_s("loop-stream-error"), h_init(), h_tools1(h_read_echo()), h_steps1(h_step_err(h_events1(al_ev_text(al_s("x"))), al_s("stop"), al_s("net down"))), h_until_none());
+    h_loop_case(al_s("loop-tool-echo"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step_u(h_events1(al_ev_call(h_call1())), al_s("tool-calls"), h_usage1()),
+        h_step_u(h_events1(al_ev_text(al_s("final"))), al_s("stop"), h_usage2())
+    ), h_until_none());
+    h_loop_case(al_s("loop-tool-fixed-string"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(1, h_jstr(al_s("plain text")), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tool-fixed-object"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(1, h_obj1(al_s("k"), h_jnum(al_s("1"))), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tool-tagged-passthrough"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(1, h_obj2(al_s("type"), h_jstr(al_s("text")), al_s("value"), h_jstr(al_s("already"))), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+}
+
+fn h_content_valid_value() -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, h_obj2(al_s("type"), h_jstr(al_s("text")), al_s("text"), h_jstr(al_s("hi"))));
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = h_push_field(fs, al_s("type"), h_jstr(al_s("file")));
+    fs = h_push_field(fs, al_s("uri"), h_jstr(al_s("u")));
+    fs = h_push_field(fs, al_s("mime"), h_jstr(al_s("m")));
+    items = al_push_json(items, JsonT::JObject(fs));
+    return h_obj2(al_s("type"), h_jstr(al_s("content")), al_s("value"), JsonT::JArray(items));
+}
+
+fn run_loop_cases_b() {
+    h_loop_case(al_s("loop-tool-content-valid"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(1, h_content_valid_value(), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tool-content-invalid"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(1, h_obj2(al_s("type"), h_jstr(al_s("content")), al_s("value"), h_arr1(h_obj1(al_s("type"), h_jstr(al_s("text"))))), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tool-error"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(2, JsonT::JNull, al_s("disk gone"), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("recovered"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-unknown-tool"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(al_call_make(al_s("c7"), al_s("nope"), false, al_s(""), JsonT::JNull, false, false, false, JsonT::JNull))), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-unknown-tool-ns"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(al_call_make(al_s("c7"), al_s("nope"), true, al_s("fs"), JsonT::JNull, false, false, false, JsonT::JNull))), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-invalid-input"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step_inv(h_events1(al_ev_text(al_s("trying"))), al_s("tool-calls"), h_ties1()),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-length-stop"), h_init(), h_tools1(h_read_echo()), h_steps1(h_step(h_events1(al_ev_call(h_call1())), al_s("length"))), h_until_none());
+    h_loop_case(al_s("loop-provider-executed"), h_init(), h_tools1(h_read_echo()), h_steps1(h_step(h_events1(al_ev_call(h_call2())), al_s("tool-calls"))), h_until_none());
+    h_loop_case(al_s("loop-output-invalid"), h_init(), h_tools1(h_tool_valid(al_s("read"), h_exec_echo(), 2)), h_steps1(h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls"))), h_until_none());
+    h_loop_case(al_s("loop-output-valid-obj"), h_init(), h_tools1(h_tool_valid(al_s("read"), h_exec(1, h_jstr(al_s("notobj")), al_s(""), Vec::new()), 3)), h_steps1(h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls"))), h_until_none());
+}
+
+fn run_loop_cases_c() {
+    h_loop_case(al_s("loop-tmo-wrap"), h_init(), h_tools1(h_tool_tmo(al_s("read"), h_exec(1, h_jnum(al_s("42")), al_s(""), Vec::new()), 2, JsonT::JNull)), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tmo-fixed-tagged"), h_init(), h_tools1(h_tool_tmo(al_s("read"), h_exec_echo(), 1, h_obj2(al_s("type"), h_jstr(al_s("error")), al_s("value"), h_jstr(al_s("projected"))))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-tmo-array"), h_init(), h_tools1(h_tool_tmo(al_s("read"), h_exec(1, h_jstr(al_s("x")), al_s(""), Vec::new()), 3, JsonT::JNull)), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    let rows: Vec<AlExecRow> = Vec::new();
+    let c1_call: AlToolCall = h_call1();
+    let c1_input: JsonT = al_call_input(&c1_call);
+    rows.push(AlExecRow { input_canon: al_json_canon(&c1_input), ok: true, value: h_jtext_v(h_jstr(al_s("hit"))), message: al_s("") });
+    let b_input: JsonT = h_obj1(al_s("path"), h_jstr(al_s("b")));
+    rows.push(AlExecRow { input_canon: al_json_canon(&b_input), ok: false, value: al_s("null"), message: al_s("miss-err") });
+    h_loop_case(al_s("loop-exec-table"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(3, JsonT::JNull, al_s("unscripted"), rows))), h_steps2(
+        h_step(h_events2(al_ev_call(h_call1()), al_ev_call(al_call_make(al_s("c8"), al_s("read"), false, al_s(""), h_obj1(al_s("path"), h_jstr(al_s("b"))), false, false, false, JsonT::JNull))), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-exec-table-fallback"), h_init(), h_tools1(h_tool(al_s("read"), h_exec(3, JsonT::JNull, al_s("unscripted"), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-ns-tool"), h_init(), h_tools1(h_tool_ns(al_s("fs"), al_s("write"), h_exec(1, h_jstr(al_s("written")), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call2())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-ns-tool-dotted-name"), h_init(), h_tools1(h_tool(al_s("fs.write"), h_exec(1, h_jstr(al_s("written")), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events1(al_ev_call(h_call2())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+}
+
+fn run_loop_cases_d() {
+    h_loop_case(al_s("loop-until-len"), h_init(), h_tools1(h_read_echo()), h_steps3(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("never"))), al_s("stop"))
+    ), AlUntil { kind: 1, n: 1, reason: al_s("") });
+    h_loop_case(al_s("loop-until-reason"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("never"))), al_s("stop"))
+    ), AlUntil { kind: 2, n: 0, reason: al_s("tool-calls") });
+    h_loop_case(al_s("loop-until-true"), h_init(), h_tools1(h_read_echo()), h_steps1(h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls"))), AlUntil { kind: 3, n: 0, reason: al_s("") });
+    h_loop_case(al_s("loop-until-false"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), AlUntil { kind: 4, n: 0, reason: al_s("") });
+    h_loop_case(al_s("loop-multi-step-usage"), h_init(), h_tools1(h_read_echo()), h_steps3(
+        h_step_u(h_events1(al_ev_call(h_call1())), al_s("tool-calls"), h_usage1()),
+        h_step_u(h_events1(al_ev_call(h_call1())), al_s("tool-calls"), h_usage2()),
+        h_step_u(h_events1(al_ev_text(al_s("final"))), al_s("stop"), h_usage3())
+    ), h_until_none());
+    h_loop_case(al_s("loop-second-stream-error"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step_err(h_events1(al_ev_text(al_s("x"))), al_s("stop"), al_s("mid fail"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-failure-stops-execution"), h_init(), h_tools2(h_tool_valid(al_s("read"), h_exec_echo(), 2), h_tool(al_s("grep"), h_exec(1, h_jstr(al_s("g")), al_s(""), Vec::new()))), h_steps2(
+        h_step(h_events2(al_ev_call(h_call1()), al_ev_call(h_call3())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("never"))), al_s("stop"))
+    ), h_until_none());
+    h_loop_case(al_s("loop-other-events-filtered"), h_init(), h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events4(al_ev_other(), al_ev_text(al_s("a")), al_ev_tie(h_tie1()), al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+    let init_forced: AlRequest = h_init();
+    init_forced.tool_choice_has = true;
+    init_forced.tool_choice = AlToolChoice { kind: al_s("required"), disable_has: true, disable: true };
+    h_loop_case(al_s("loop-forced-choice"), init_forced, h_tools1(h_read_echo()), h_steps2(
+        h_step(h_events1(al_ev_call(h_call1())), al_s("tool-calls")),
+        h_step(h_events1(al_ev_text(al_s("done"))), al_s("stop"))
+    ), h_until_none());
+}
+
+// ---------- cases: text ----------
+
+fn run_text_cases() {
+    h_case(al_s("text-stop"), h_text_canon_v(al_text_answer(false, false, false, false, al_s("stop"), false, al_s(""), al_s("hello"))));
+    h_case(al_s("text-stop-empty"), h_text_canon_v(al_text_answer(false, false, false, false, al_s("stop"), false, al_s(""), al_s(""))));
+    h_case(al_s("text-length"), h_text_canon_v(al_text_answer(false, false, false, false, al_s("length"), false, al_s(""), al_s("part"))));
+    h_case(al_s("text-refusal"), h_text_canon_v(al_text_answer(false, false, false, false, al_s("content-filter"), true, al_s("refusal"), al_s(""))));
+    h_case(al_s("text-raw-other"), h_text_canon_v(al_text_answer(false, false, false, false, al_s("length"), true, al_s("other"), al_s("x"))));
+    h_case(al_s("text-built"), h_text_canon_v(al_text_answer(true, false, false, false, al_s("stop"), false, al_s(""), al_s("x"))));
+    h_case(al_s("text-has-tools"), h_text_canon_v(al_text_answer(false, true, false, false, al_s("stop"), false, al_s(""), al_s("x"))));
+    h_case(al_s("text-has-choice"), h_text_canon_v(al_text_answer(false, false, true, false, al_s("stop"), false, al_s(""), al_s("x"))));
+    h_case(al_s("text-has-tool-msgs"), h_text_canon_v(al_text_answer(false, false, false, true, al_s("length"), false, al_s(""), al_s("x"))));
+    h_case(al_s("text-refusal-but-built"), h_text_canon_v(al_text_answer(true, false, false, false, al_s("stop"), true, al_s("refusal"), al_s("x"))));
+}
+
+fn run_nasty_cases() {
+    h_collect_case(al_s("collect-nasty-text"), h_events2(al_ev_text(h_nasty()), al_ev_finish(al_s("stop"), al_usage_none())));
+    h_collect_case(al_s("collect-nasty-call"), h_events3(
+        al_ev_call(h_call2()),
+        al_ev_step_finish(al_s("tool-calls"), al_usage_none()),
+        al_ev_finish(al_s("stop"), al_usage_none())
+    ));
+}
+

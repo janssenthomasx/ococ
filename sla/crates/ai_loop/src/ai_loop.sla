@@ -1,0 +1,3653 @@
+// Ai_loop -- SLA port of lib/ai_loop.ml (tool-call loop:
+// message/request/usage model, collect, tool-update planning,
+// run_loop, ai.text answer).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - Json.t -> JsonT (json crate); Tool_updates.entry ->
+//     ToolEntry (tool_updates crate, JsonG schemas).
+//   - float options -> AlOptF { has, bits } (f64 bits).
+//   - Recursive payloads (parts, tools, usage flows, events,
+//     requests, loop state) are carried as encoded Str to stay
+//     under the per-function instruction limit (G400).
+//   - OCaml closures (declarable/placeable/map/execute/
+//     to_model_output/output_valid/until) are scripted
+//     descriptors shared with the oracle (G394).
+//   - OCaml exceptions (Failure "nth" from List.nth) become
+//     kind-tagged results (G396).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tool_updates/src/tool_updates.sla"
+
+fn al_s(s: string) -> Str { return str_from_string(s); }
+fn al_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn al_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn al_cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return str_cat(str_cat(a, b), str_cat(c, d)); }
+fn al_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn al_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn al_hex16(v: u64) -> Str {
+    let digits: Str = al_s("0123456789abcdef");
+    let out: Str = al_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (v >> (shift as u64)) & 15;
+        out = str_cat(out, str_sub(digits, d, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn al_hex_digit(b: i64) -> u64 {
+    if b >= 48 && b <= 57 { return (b - 48) as u64; };
+    if b >= 97 && b <= 102 { return (b - 87) as u64; };
+    if b >= 65 && b <= 70 { return (b - 55) as u64; };
+    return 0;
+}
+
+fn al_unhex(s: Str) -> u64 {
+    let v: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        v = (v << 4) | al_hex_digit(str_byte(s, i));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn al_str_mem(name: Str, names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if str_equal(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+fn al_push_i64(v: Vec<i64>, item: i64) -> Vec<i64> {
+    v.push(item);
+    return v;
+}
+
+fn al_i64_mem(n: i64, ns: &Vec<i64>) -> bool {
+    let i: i64 = 0;
+    while i < len(ns) {
+        if ns[i] == n { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_strs_copy(ss: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ss) {
+        out.push(ss[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- float option ----------
+
+// float option as (has, f64 bits) (TODO(G395)).
+struct AlOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn al_optf_none() -> AlOptF {
+    return AlOptF { has: false, bits: 0 };
+}
+
+fn al_optf_some(x: f64) -> AlOptF {
+    return AlOptF { has: true, bits: f64_to_bits(x) };
+}
+
+fn al_optf_bits(bits: u64) -> AlOptF {
+    return AlOptF { has: true, bits: bits };
+}
+
+fn al_fadd(a: AlOptF, b: AlOptF) -> u64 {
+    let x: f64 = 0.0;
+    if a.has { x = f64_from_bits(a.bits); };
+    let y: f64 = 0.0;
+    if b.has { y = f64_from_bits(b.bits); };
+    return f64_to_bits(x + y);
+}
+
+// add_count: (None, None) -> None, else Some (l +. r) with
+// missing sides defaulting to 0.
+fn al_add_count(left: AlOptF, right: AlOptF) -> AlOptF {
+    if !left.has && !right.has { return al_optf_none(); };
+    return al_optf_bits(al_fadd(left, right));
+}
+
+// ---------- JsonT text encoding (TODO(G400)) ----------
+
+// Local Str-accumulating JSON writer, byte-identical to
+// jsonm_to_string (TODO(G402)). jsonm's Vec<u8> byte-push writer copies
+// its buffer per byte through by-value calls, which is
+// quadratic in arena allocation and exhausts the SA heap
+// on multi-kilobyte state strings; Str run-append keeps
+// allocation linear in segment count.
+fn al_jesc_seq(c: i64) -> Str {
+    if c == 34 { return al_s("\\\""); };
+    if c == 92 { return al_s("\\\\"); };
+    if c == 10 { return al_s("\\n"); };
+    if c == 13 { return al_s("\\r"); };
+    if c == 9 { return al_s("\\t"); };
+    if c == 8 { return al_s("\\b"); };
+    if c == 12 { return al_s("\\f"); };
+    let digits: Str = al_s("0123456789abcdef");
+    let hi: Str = str_sub(digits, (c >> 4) as u64, 1);
+    let lo: Str = str_sub(digits, (c & 15) as u64, 1);
+    return al_cat3(al_s("\\u00"), hi, lo);
+}
+
+fn al_jescape(s: Str) -> Str {
+    let out: Str = al_s("\"");
+    let i: u64 = 0;
+    let run: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 || c == 92 || c == 10 || c == 13 || c == 9 || c == 8 || c == 12 || c < 32 {
+            if i > run { out = str_cat(out, str_sub(s, run, i - run)); };
+            out = str_cat(out, al_jesc_seq(c));
+            i = i + 1;
+            run = i;
+        } else {
+            i = i + 1;
+        };
+    }
+    if s.len > run { out = str_cat(out, str_sub(s, run, s.len - run)); };
+    return str_cat(out, al_s("\""));
+}
+
+fn al_jwrite_array(items: &Vec<JsonT>) -> Str {
+    let out: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, al_s(",")); };
+        out = str_cat(out, al_jwrite(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, al_s("]"));
+}
+
+fn al_jwrite_object(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = al_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, al_s(",")); };
+        out = str_cat(out, al_jescape(fields[i].key));
+        out = str_cat(out, al_s(":"));
+        out = str_cat(out, al_jwrite(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, al_s("}"));
+}
+
+fn al_jwrite(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { al_s("null") },
+        JsonT::JBool(b) => {
+            if b { al_s("true") } else { al_s("false") }
+        },
+        JsonT::JNumber(raw) => { raw },
+        JsonT::JString(s) => { al_jescape(s) },
+        JsonT::JArray(items) => { al_jwrite_array(&items) },
+        JsonT::JObject(fields) => { al_jwrite_object(&fields) }
+    };
+}
+
+fn al_jtext(j: &JsonT) -> Str { return al_jwrite(j); }
+
+// Local Str-based JSON parser mirroring jsonm_parse
+// semantics exactly (TODO(G402)): BOM/whitespace/comment skip, escape
+// and surrogate handling with U+FFFD replacement, strict
+// number lexemes, trailing commas, duplicate-key replace,
+// depth cap 512, exact tail). jsonm_parse rebuilds its
+// string buffer byte-by-byte per segment, which is
+// quadratic in arena allocation on multi-kilobyte state
+// strings; run-append Str accumulation keeps it linear.
+struct AlP {
+    input: Str,
+    pos: u64,
+    failed: bool,
+}
+
+struct AlPVal {
+    p: AlP,
+    value: JsonT,
+}
+
+struct AlPStr {
+    p: AlP,
+    value: Str,
+}
+
+struct AlPHex {
+    p: AlP,
+    value: i64,
+}
+
+struct AlPSep {
+    p: AlP,
+    done: bool,
+}
+
+fn al_p_byte(p: AlP, at: u64) -> i64 {
+    if at >= p.input.len { return 0 - 1; };
+    return str_byte(p.input, at);
+}
+
+fn al_p_peek(p: AlP, byte: i64) -> bool { return al_p_byte(p, p.pos) == byte; }
+
+fn al_p_skip_block(p: AlP) -> AlP {
+    p.pos = p.pos + 2;
+    let closed: bool = false;
+    while closed == false {
+        if p.pos + 1 >= p.input.len {
+            p.failed = true;
+            closed = true;
+        } else if str_byte(p.input, p.pos) == 42 && str_byte(p.input, p.pos + 1) == 47 {
+            p.pos = p.pos + 2;
+            closed = true;
+        } else {
+            p.pos = p.pos + 1;
+        };
+    }
+    return p;
+}
+
+fn al_p_skip(p: AlP) -> AlP {
+    let again: bool = true;
+    while again && p.failed == false {
+        again = false;
+        if p.pos == 0 && p.input.len >= 3
+            && str_byte(p.input, 0) == 239 && str_byte(p.input, 1) == 187
+            && str_byte(p.input, 2) == 191 {
+            p.pos = 3;
+            again = true;
+        } else if al_p_peek(p, 32) || al_p_peek(p, 9)
+            || al_p_peek(p, 10) || al_p_peek(p, 13) {
+            p.pos = p.pos + 1;
+            again = true;
+        } else if al_p_peek(p, 47) && p.pos + 1 < p.input.len
+            && str_byte(p.input, p.pos + 1) == 47 {
+            while p.pos < p.input.len && str_byte(p.input, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+            again = true;
+        } else if al_p_peek(p, 47) && p.pos + 1 < p.input.len
+            && str_byte(p.input, p.pos + 1) == 42 {
+            p = al_p_skip_block(p);
+            again = true;
+        };
+    }
+    return p;
+}
+
+fn al_p_utf8(code: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+    return str_from_vec(out);
+}
+
+fn al_p_hex4(p: AlP) -> AlPHex {
+    if p.pos + 4 > p.input.len {
+        p.failed = true;
+        return AlPHex { p: p, value: 0 };
+    };
+    let value: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let c: i64 = str_byte(p.input, p.pos + i);
+        let digit: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { digit = c - 48; };
+        if c >= 97 && c <= 102 { digit = c - 97 + 10; };
+        if c >= 65 && c <= 70 { digit = c - 65 + 10; };
+        if digit < 0 {
+            p.failed = true;
+            return AlPHex { p: p, value: 0 };
+        };
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return AlPHex { p: p, value: value };
+}
+
+fn al_p_unicode(p: AlP, out: Str) -> AlPStr {
+    let h: AlPHex = al_p_hex4(p);
+    p = h.p;
+    if p.failed { return AlPStr { p: p, value: out }; };
+    let code: i64 = h.value;
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 1 < p.input.len && str_byte(p.input, p.pos) == 92
+            && str_byte(p.input, p.pos + 1) == 117 {
+            p.pos = p.pos + 2;
+            let h2: AlPHex = al_p_hex4(p);
+            p = h2.p;
+            if p.failed { return AlPStr { p: p, value: out }; };
+            if h2.value >= 56320 && h2.value <= 57343 {
+                out = str_cat(out, al_p_utf8(65536 + ((code - 55296) << 10) + (h2.value - 56320)));
+            } else {
+                out = str_cat(out, al_p_utf8(65533));
+            };
+        } else {
+            out = str_cat(out, al_p_utf8(65533));
+        };
+    } else if code >= 56320 && code <= 57343 {
+        out = str_cat(out, al_p_utf8(65533));
+    } else {
+        out = str_cat(out, al_p_utf8(code));
+    };
+    return AlPStr { p: p, value: out };
+}
+
+fn al_p_escape(p: AlP, out: Str) -> AlPStr {
+    if p.pos >= p.input.len {
+        p.failed = true;
+        return AlPStr { p: p, value: out };
+    };
+    let esc: i64 = str_byte(p.input, p.pos);
+    p.pos = p.pos + 1;
+    if esc == 34 { out = str_cat(out, al_s("\"")); }
+    else if esc == 92 { out = str_cat(out, al_s("\\")); }
+    else if esc == 47 { out = str_cat(out, al_s("/")); }
+    else if esc == 98 { out = str_cat(out, al_p_utf8(8)); }
+    else if esc == 102 { out = str_cat(out, al_p_utf8(12)); }
+    else if esc == 110 { out = str_cat(out, al_p_utf8(10)); }
+    else if esc == 114 { out = str_cat(out, al_p_utf8(13)); }
+    else if esc == 116 { out = str_cat(out, al_p_utf8(9)); }
+    else if esc == 117 { return al_p_unicode(p, out); }
+    else { p.failed = true; };
+    return AlPStr { p: p, value: out };
+}
+
+fn al_p_string(p: AlP) -> AlPStr {
+    if al_p_peek(p, 34) == false {
+        p.failed = true;
+        return AlPStr { p: p, value: al_s("") };
+    };
+    p.pos = p.pos + 1;
+    let out: Str = al_s("");
+    let done: bool = false;
+    while done == false && p.failed == false {
+        let start: u64 = p.pos;
+        let scanning: bool = true;
+        while scanning {
+            if p.pos >= p.input.len {
+                scanning = false;
+            } else {
+                let c: i64 = str_byte(p.input, p.pos);
+                if c == 34 || c == 92 || c < 32 {
+                    scanning = false;
+                } else {
+                    p.pos = p.pos + 1;
+                };
+            };
+        }
+        if p.pos > start { out = str_cat(out, str_sub(p.input, start, p.pos - start)); };
+        if p.pos >= p.input.len {
+            p.failed = true;
+        } else if str_byte(p.input, p.pos) == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if str_byte(p.input, p.pos) == 92 {
+            p.pos = p.pos + 1;
+            let r2: AlPStr = al_p_escape(p, out);
+            p = r2.p;
+            out = r2.value;
+        } else {
+            p.failed = true;
+        };
+    }
+    return AlPStr { p: p, value: out };
+}
+
+fn al_p_digit(p: AlP, at: u64) -> bool {
+    let c: i64 = al_p_byte(p, at);
+    return c >= 48 && c <= 57;
+}
+
+fn al_p_digits(p: AlP) -> AlP {
+    while al_p_digit(p, p.pos) { p.pos = p.pos + 1; }
+    return p;
+}
+
+fn al_p_number_tail(p: AlP) -> AlP {
+    if al_p_peek(p, 46) {
+        p.pos = p.pos + 1;
+        if al_p_digit(p, p.pos) == false {
+            p.failed = true;
+            return p;
+        };
+        p = al_p_digits(p);
+    };
+    let e: i64 = al_p_byte(p, p.pos);
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1;
+        if al_p_peek(p, 43) || al_p_peek(p, 45) {
+            p.pos = p.pos + 1;
+        };
+        if al_p_digit(p, p.pos) == false {
+            p.failed = true;
+            return p;
+        };
+        p = al_p_digits(p);
+    };
+    return p;
+}
+
+fn al_p_number(p: AlP) -> AlPVal {
+    let start: u64 = p.pos;
+    if al_p_peek(p, 45) { p.pos = p.pos + 1; };
+    let b: i64 = al_p_byte(p, p.pos);
+    if b == 48 {
+        p.pos = p.pos + 1;
+    } else if b >= 49 && b <= 57 {
+        p = al_p_digits(p);
+    } else {
+        p.failed = true;
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    p = al_p_number_tail(p);
+    if p.failed {
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    return AlPVal { p: p, value: JsonT::JNumber(str_sub(p.input, start, p.pos - start)) };
+}
+
+fn al_p_literal(p: AlP, word: Str, value: JsonT) -> AlPVal {
+    let ok: bool = true;
+    let i: u64 = 0;
+    while i < word.len {
+        if al_p_byte(p, p.pos + i) != str_byte(word, i) {
+            ok = false;
+        };
+        i = i + 1;
+    }
+    if ok {
+        p.pos = p.pos + word.len;
+        return AlPVal { p: p, value: value };
+    };
+    p.failed = true;
+    return AlPVal { p: p, value: JsonT::JNull };
+}
+
+fn al_p_word(p: AlP, b: i64) -> AlPVal {
+    let word: Str = al_s("null");
+    let value: JsonT = JsonT::JNull;
+    if b == 116 { word = al_s("true"); value = JsonT::JBool(true); };
+    if b == 102 { word = al_s("false"); value = JsonT::JBool(false); };
+    return al_p_literal(p, word, value);
+}
+
+fn al_p_scalar(p: AlP, b: i64) -> AlPVal {
+    if b == 34 {
+        let r: AlPStr = al_p_string(p);
+        return AlPVal { p: r.p, value: JsonT::JString(r.value) };
+    };
+    if b == 116 || b == 102 || b == 110 { return al_p_word(p, b); };
+    if b == 45 || (b >= 48 && b <= 57) { return al_p_number(p); };
+    p.failed = true;
+    return AlPVal { p: p, value: JsonT::JNull };
+}
+
+fn al_p_sep(p: AlP, close_b: i64) -> AlPSep {
+    p = al_p_skip(p);
+    let b: i64 = al_p_byte(p, p.pos);
+    if b == 44 {
+        p.pos = p.pos + 1;
+        p = al_p_skip(p);
+        if al_p_peek(p, close_b) {
+            p.pos = p.pos + 1;
+            return AlPSep { p: p, done: true };
+        };
+        return AlPSep { p: p, done: false };
+    };
+    if b == close_b {
+        p.pos = p.pos + 1;
+        return AlPSep { p: p, done: true };
+    };
+    p.failed = true;
+    return AlPSep { p: p, done: false };
+}
+
+fn al_p_array(p: AlP, depth: i64) -> AlPVal {
+    p.pos = p.pos + 1;
+    p = al_p_skip(p);
+    let items: Vec<JsonT> = Vec::new();
+    if al_p_peek(p, 93) {
+        p.pos = p.pos + 1;
+        return AlPVal { p: p, value: JsonT::JArray(items) };
+    };
+    let done: bool = false;
+    while done == false && p.failed == false {
+        let r: AlPVal = al_p_value(p, depth + 1);
+        p = r.p;
+        if p.failed {
+            done = true;
+        } else {
+            items.push(r.value);
+            let sep: AlPSep = al_p_sep(p, 93);
+            p = sep.p;
+            done = sep.done;
+        };
+    }
+    if p.failed {
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    return AlPVal { p: p, value: JsonT::JArray(items) };
+}
+
+fn al_p_field_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let found: i64 = 0 - 1;
+    let j: i64 = 0;
+    while j < len(fields) {
+        if str_equal(fields[j].key, key) { found = j; };
+        j = j + 1;
+    }
+    return found;
+}
+
+fn al_p_dedup(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let found: i64 = al_p_field_index(&out, fields[i].key);
+        if found >= 0 {
+            out[found] = JsonTField { key: out[found].key, value: fields[i].value };
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_p_object_key(p: AlP) -> AlPStr {
+    p = al_p_skip(p);
+    if al_p_peek(p, 34) == false {
+        p.failed = true;
+        return AlPStr { p: p, value: al_s("") };
+    };
+    let kr: AlPStr = al_p_string(p);
+    p = kr.p;
+    if p.failed {
+        return AlPStr { p: p, value: al_s("") };
+    };
+    p = al_p_skip(p);
+    if al_p_peek(p, 58) == false {
+        p.failed = true;
+        return AlPStr { p: p, value: al_s("") };
+    };
+    p.pos = p.pos + 1;
+    return AlPStr { p: p, value: kr.value };
+}
+
+fn al_p_object(p: AlP, depth: i64) -> AlPVal {
+    p.pos = p.pos + 1;
+    p = al_p_skip(p);
+    let fields: Vec<JsonTField> = Vec::new();
+    if al_p_peek(p, 125) {
+        p.pos = p.pos + 1;
+        return AlPVal { p: p, value: JsonT::JObject(fields) };
+    };
+    let done: bool = false;
+    let failed: bool = false;
+    while done == false && failed == false {
+        let kr: AlPStr = al_p_object_key(p);
+        p = kr.p;
+        if p.failed {
+            failed = true;
+            done = true;
+        } else {
+            let vr: AlPVal = al_p_value(p, depth + 1);
+            p = vr.p;
+            if p.failed {
+                failed = true;
+                done = true;
+            } else {
+                fields.push(JsonTField { key: kr.value, value: vr.value });
+                let sep: AlPSep = al_p_sep(p, 125);
+                p = sep.p;
+                done = sep.done;
+            };
+        };
+    }
+    if failed {
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    return AlPVal { p: p, value: JsonT::JObject(al_p_dedup(fields)) };
+}
+
+fn al_p_value(p: AlP, depth: i64) -> AlPVal {
+    if depth > 512 {
+        p.failed = true;
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    p = al_p_skip(p);
+    if p.failed { return AlPVal { p: p, value: JsonT::JNull }; };
+    let b: i64 = al_p_byte(p, p.pos);
+    if b < 0 {
+        p.failed = true;
+        return AlPVal { p: p, value: JsonT::JNull };
+    };
+    if b == 123 { return al_p_object(p, depth); };
+    if b == 91 { return al_p_array(p, depth); };
+    return al_p_scalar(p, b);
+}
+
+fn al_parse(input: Str) -> Option<JsonT> {
+    let p: AlP = AlP { input: input, pos: 0, failed: false };
+    let r: AlPVal = al_p_value(p, 0);
+    p = r.p;
+    if p.failed { return None; };
+    p = al_p_skip(p);
+    if p.failed { return None; };
+    if p.pos == input.len { return Some(r.value); };
+    return None;
+}
+
+fn al_jparse(s: Str) -> JsonT {
+    return match al_parse(s) {
+        Some(j) => { j },
+        None => { JsonT::JNull }
+    };
+}
+
+fn al_jarr_items(j: JsonT) -> Vec<JsonT> {
+    return match j {
+        JsonT::JArray(items) => { items },
+        _ => { Vec::new() }
+    };
+}
+
+fn al_jstr(j: JsonT) -> Str {
+    return match j {
+        JsonT::JString(s) => { s },
+        _ => { al_s("") }
+    };
+}
+
+fn al_jbool(j: JsonT) -> bool {
+    return match j {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn al_jat(items: &Vec<JsonT>, i: i64) -> JsonT {
+    if i >= 0 && i < len(items) { return json_t_clone(&items[i]); };
+    return JsonT::JNull;
+}
+
+fn al_push_json(v: Vec<JsonT>, item: JsonT) -> Vec<JsonT> {
+    v.push(item);
+    return v;
+}
+
+fn al_jsons2s(js: &Vec<JsonT>) -> Str {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        items = al_push_json(items, json_t_clone(&js[i]));
+        i = i + 1;
+    }
+    let arr: JsonT = JsonT::JArray(items);
+    return al_jtext(&arr);
+}
+
+fn al_s2jsons(s: Str) -> Vec<JsonT> {
+    let j: JsonT = al_jparse(s);
+    return al_jarr_items(j);
+}
+
+// JsonG <-> JsonT conversion (tool schemas).
+fn al_g2t(g: &JsonG) -> JsonT {
+    return match g {
+        JsonG::Null => { JsonT::JNull },
+        JsonG::Bool(b) => { JsonT::JBool(b) },
+        JsonG::Number(n) => { JsonT::JNumber(n) },
+        JsonG::Text(s) => { JsonT::JString(s) },
+        JsonG::Arr(items) => { JsonT::JArray(al_g2t_items(&items)) },
+        JsonG::Obj(fields) => { JsonT::JObject(al_g2t_fields(&fields)) }
+    };
+}
+
+fn al_g2t_items(items: &Vec<JsonG>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out = al_push_json(out, al_g2t(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_g2t_fields(fields: &Vec<JsonGField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: al_g2t(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_t2g(j: &JsonT) -> JsonG {
+    return match j {
+        JsonT::JNull => { JsonG::Null },
+        JsonT::JBool(b) => { JsonG::Bool(b) },
+        JsonT::JNumber(n) => { JsonG::Number(n) },
+        JsonT::JString(s) => { JsonG::Text(s) },
+        JsonT::JArray(items) => { JsonG::Arr(al_t2g_items(&items)) },
+        JsonT::JObject(fields) => { JsonG::Obj(al_t2g_fields(&fields)) }
+    };
+}
+
+fn al_t2g_items(items: &Vec<JsonT>) -> Vec<JsonG> {
+    let out: Vec<JsonG> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(al_t2g(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_t2g_fields(fields: &Vec<JsonTField>) -> Vec<JsonGField> {
+    let out: Vec<JsonGField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonGField { key: fields[i].key, value: al_t2g(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_entry_schema_items(e: &ToolEntry) -> Vec<JsonG> {
+    return match e.schema {
+        JsonG::Arr(items) => { items },
+        _ => { Vec::new() }
+    };
+}
+
+fn al_entry_input_g(e: &ToolEntry) -> JsonG {
+    let items: Vec<JsonG> = al_entry_schema_items(e);
+    if len(items) > 0 { return items[0]; };
+    return JsonG::Null;
+}
+
+fn al_entry_has_output(e: &ToolEntry) -> bool {
+    let items: Vec<JsonG> = al_entry_schema_items(e);
+    return len(items) > 1;
+}
+
+fn al_entry_output_g(e: &ToolEntry) -> JsonG {
+    let items: Vec<JsonG> = al_entry_schema_items(e);
+    if len(items) > 1 { return items[1]; };
+    return JsonG::Null;
+}
+
+// ToolEntry <-> JsonT: def -> ["def", name, desc, input,
+// has_output, output]; ns -> ["ns", name, [children]].
+fn al_entry2j(e: &ToolEntry) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    if e.is_ns {
+        items = al_push_json(items, JsonT::JString(al_s("ns")));
+        items = al_push_json(items, JsonT::JString(e.name));
+        items = al_push_json(items, JsonT::JArray(al_entries2js(&e.tools)));
+        return JsonT::JArray(items);
+    };
+    items = al_push_json(items, JsonT::JString(al_s("def")));
+    items = al_push_json(items, JsonT::JString(e.name));
+    items = al_push_json(items, JsonT::JString(e.description));
+    let input: JsonG = al_entry_input_g(e);
+    items = al_push_json(items, al_g2t(&input));
+    if al_entry_has_output(e) {
+        items = al_push_json(items, JsonT::JBool(true));
+        let output: JsonG = al_entry_output_g(e);
+        items = al_push_json(items, al_g2t(&output));
+    } else {
+        items = al_push_json(items, JsonT::JBool(false));
+        items = al_push_json(items, JsonT::JNull);
+    };
+    return JsonT::JArray(items);
+}
+
+fn al_entries2js(es: &Vec<ToolEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(es) {
+        out = al_push_json(out, al_entry2j(&es[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_j2entry(j: &JsonT) -> ToolEntry {
+    let items: Vec<JsonT> = al_jarr_items(json_t_clone(j));
+    let tag: Str = al_jstr(al_jat(&items, 0));
+    if al_eq(tag, al_s("ns")) {
+        let name: Str = al_jstr(al_jat(&items, 1));
+        let kids: Vec<JsonT> = al_jarr_items(al_jat(&items, 2));
+        return tool_namespace(name, al_js2entries(&kids));
+    };
+    let name: Str = al_jstr(al_jat(&items, 1));
+    let desc: Str = al_jstr(al_jat(&items, 2));
+    let input_j: JsonT = al_jat(&items, 3);
+    let input: JsonG = al_t2g(&input_j);
+    let has_out: bool = al_jbool(al_jat(&items, 4));
+    let output: Option<JsonG> = None;
+    if has_out { let output_j: JsonT = al_jat(&items, 5); output = Some(al_t2g(&output_j)); };
+    return tool_define(name, desc, input, output);
+}
+
+fn al_js2entries(js: &Vec<JsonT>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = tool_push_entry(out, al_j2entry(&js[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_entries2s(es: &Vec<ToolEntry>) -> Str {
+    let js: Vec<JsonT> = al_entries2js(es);
+    return al_jsons2s(&js);
+}
+
+fn al_s2entries(s: Str) -> Vec<ToolEntry> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    return al_js2entries(&js);
+}
+
+// ---------- core types ----------
+
+// The (input, native option) pair is stored in the single
+// jsons slot as JArray([input]) or JArray([input, native]):
+// two JsonT fields in the recursive part type exceed the
+// frontend's per-function instruction limit through inlined
+// deep copies (G9 pattern, TODO(G400)).
+struct AlToolCall {
+    id: Str,
+    name: Str,
+    namespace_has: bool,
+    namespace: Str,
+    jsons: JsonT,
+    provider_executed_has: bool,
+    provider_executed: bool,
+}
+
+fn al_call_jsons(input: JsonT, native_has: bool, native: JsonT) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, input);
+    if native_has { items = al_push_json(items, native); };
+    return JsonT::JArray(items);
+}
+
+fn al_call_make(id: Str, name: Str, namespace_has: bool, namespace: Str, input: JsonT, provider_executed_has: bool, provider_executed: bool, native_has: bool, native: JsonT) -> AlToolCall {
+    return AlToolCall {
+        id: id,
+        name: name,
+        namespace_has: namespace_has,
+        namespace: namespace,
+        jsons: al_call_jsons(input, native_has, native),
+        provider_executed_has: provider_executed_has,
+        provider_executed: provider_executed,
+    };
+}
+
+fn al_empty_call() -> AlToolCall {
+    return al_call_make(al_s(""), al_s(""), false, al_s(""), JsonT::JNull, false, false, false, JsonT::JNull);
+}
+
+fn al_call_items(c: &AlToolCall) -> Vec<JsonT> {
+    return match c.jsons {
+        JsonT::JArray(items) => { items },
+        _ => { Vec::new() }
+    };
+}
+
+fn al_call_input(c: &AlToolCall) -> JsonT {
+    let items: Vec<JsonT> = al_call_items(c);
+    if len(items) > 0 { return json_t_clone(&items[0]); };
+    return JsonT::JNull;
+}
+
+fn al_call_native_has(c: &AlToolCall) -> bool {
+    let items: Vec<JsonT> = al_call_items(c);
+    return len(items) > 1;
+}
+
+fn al_call_native(c: &AlToolCall) -> JsonT {
+    let items: Vec<JsonT> = al_call_items(c);
+    if len(items) > 1 { return json_t_clone(&items[1]); };
+    return JsonT::JNull;
+}
+
+fn al_call2j(c: &AlToolCall) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(c.id));
+    items = al_push_json(items, JsonT::JString(c.name));
+    items = al_push_json(items, JsonT::JBool(c.namespace_has));
+    items = al_push_json(items, JsonT::JString(c.namespace));
+    items = al_push_json(items, al_call_input(c));
+    items = al_push_json(items, JsonT::JBool(c.provider_executed_has));
+    items = al_push_json(items, JsonT::JBool(c.provider_executed));
+    items = al_push_json(items, JsonT::JBool(al_call_native_has(c)));
+    items = al_push_json(items, al_call_native(c));
+    return JsonT::JArray(items);
+}
+
+fn al_j2call(j: &JsonT) -> AlToolCall {
+    let items: Vec<JsonT> = al_jarr_items(json_t_clone(j));
+    return al_call_make(
+        al_jstr(al_jat(&items, 0)),
+        al_jstr(al_jat(&items, 1)),
+        al_jbool(al_jat(&items, 2)),
+        al_jstr(al_jat(&items, 3)),
+        al_jat(&items, 4),
+        al_jbool(al_jat(&items, 5)),
+        al_jbool(al_jat(&items, 6)),
+        al_jbool(al_jat(&items, 7)),
+        al_jat(&items, 8)
+    );
+}
+
+// part: kind 0 = Text, 1 = Tool_call, 2 = Other. An Other
+// payload rides in call.jsons as JArray([payload])
+// (TODO(G400)).
+struct AlPart {
+    kind: i64,
+    text: Str,
+    call: AlToolCall,
+}
+
+fn al_part_text(t: Str) -> AlPart {
+    return AlPart { kind: 0, text: t, call: al_empty_call() };
+}
+
+fn al_part_call(c: AlToolCall) -> AlPart {
+    return AlPart { kind: 1, text: al_s(""), call: c };
+}
+
+fn al_part_other(j: JsonT) -> AlPart {
+    let c: AlToolCall = al_call_make(al_s(""), al_s(""), false, al_s(""), j, false, false, false, JsonT::JNull);
+    return AlPart { kind: 2, text: al_s(""), call: c };
+}
+
+fn al_part_other_json(p: &AlPart) -> JsonT {
+    return al_call_input(&p.call);
+}
+
+fn al_push_part(v: Vec<AlPart>, item: AlPart) -> Vec<AlPart> {
+    v.push(item);
+    return v;
+}
+
+fn al_push_call(v: Vec<AlToolCall>, item: AlToolCall) -> Vec<AlToolCall> {
+    v.push(item);
+    return v;
+}
+
+// parts <-> Str: ["text", t] / ["call", call] / ["other", j].
+fn al_part2j(p: &AlPart) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    if p.kind == 1 {
+        items = al_push_json(items, JsonT::JString(al_s("call")));
+        items = al_push_json(items, al_call2j(&p.call));
+    } else if p.kind == 2 {
+        items = al_push_json(items, JsonT::JString(al_s("other")));
+        items = al_push_json(items, al_part_other_json(p));
+    } else {
+        items = al_push_json(items, JsonT::JString(al_s("text")));
+        items = al_push_json(items, JsonT::JString(p.text));
+    };
+    return JsonT::JArray(items);
+}
+
+fn al_j2part(j: &JsonT) -> AlPart {
+    let items: Vec<JsonT> = al_jarr_items(json_t_clone(j));
+    let tag: Str = al_jstr(al_jat(&items, 0));
+    if al_eq(tag, al_s("call")) { let cj: JsonT = al_jat(&items, 1); return al_part_call(al_j2call(&cj)); };
+    if al_eq(tag, al_s("other")) { return al_part_other(al_jat(&items, 1)); };
+    return al_part_text(al_jstr(al_jat(&items, 1)));
+}
+
+fn al_parts2s(ps: &Vec<AlPart>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ps) {
+        js = al_push_json(js, al_part2j(&ps[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2parts(s: Str) -> Vec<AlPart> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_part(out, al_j2part(&js[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// tool_changes with add carried as encoded Str (TODO(G400)).
+struct AlToolChanges {
+    add: Str,
+    remove: Vec<Str>,
+}
+
+fn al_changes_make(add: &Vec<ToolEntry>, remove: Vec<Str>) -> AlToolChanges {
+    return AlToolChanges { add: al_entries2s(add), remove: remove };
+}
+
+fn al_empty_changes() -> AlToolChanges {
+    let empty: Vec<ToolEntry> = Vec::new();
+    return AlToolChanges { add: al_entries2s(&empty), remove: Vec::new() };
+}
+
+fn al_changes_add(c: &AlToolChanges) -> Vec<ToolEntry> {
+    return al_s2entries(c.add);
+}
+
+fn al_changes_add_len(c: &AlToolChanges) -> i64 {
+    let add: Vec<ToolEntry> = al_changes_add(c);
+    return len(add);
+}
+
+// message with parts / tool result / tool native carried as
+// encoded Str (TODO(G400)).
+struct AlMessage {
+    role: Str,
+    parts: Str,
+    tools_has: bool,
+    tools: AlToolChanges,
+    tool_id_has: bool,
+    tool_id: Str,
+    tool_name_has: bool,
+    tool_name: Str,
+    tool_namespace_has: bool,
+    tool_namespace: Str,
+    tool_result_has: bool,
+    tool_result: Str,
+    tool_native_has: bool,
+    tool_native: Str,
+}
+
+fn al_push_msg(v: Vec<AlMessage>, item: AlMessage) -> Vec<AlMessage> {
+    v.push(item);
+    return v;
+}
+
+fn al_msg_parts(m: &AlMessage) -> Vec<AlPart> {
+    return al_s2parts(m.parts);
+}
+
+fn al_msg_parts_len(m: &AlMessage) -> i64 {
+    let ps: Vec<AlPart> = al_msg_parts(m);
+    return len(ps);
+}
+
+fn al_msg_tool_result(m: &AlMessage) -> JsonT {
+    return al_jparse(m.tool_result);
+}
+
+fn al_msg_tool_native(m: &AlMessage) -> JsonT {
+    return al_jparse(m.tool_native);
+}
+
+fn al_msg_copy(m: &AlMessage) -> AlMessage {
+    let remove: Vec<Str> = al_strs_copy(&m.tools.remove);
+    return AlMessage {
+        role: m.role,
+        parts: m.parts,
+        tools_has: m.tools_has,
+        tools: AlToolChanges { add: m.tools.add, remove: remove },
+        tool_id_has: m.tool_id_has,
+        tool_id: m.tool_id,
+        tool_name_has: m.tool_name_has,
+        tool_name: m.tool_name,
+        tool_namespace_has: m.tool_namespace_has,
+        tool_namespace: m.tool_namespace,
+        tool_result_has: m.tool_result_has,
+        tool_result: m.tool_result,
+        tool_native_has: m.tool_native_has,
+        tool_native: m.tool_native,
+    };
+}
+
+fn al_message_plain(role: Str, content: &Vec<AlPart>) -> AlMessage {
+    return AlMessage {
+        role: role,
+        parts: al_parts2s(content),
+        tools_has: false,
+        tools: al_empty_changes(),
+        tool_id_has: false,
+        tool_id: al_s(""),
+        tool_name_has: false,
+        tool_name: al_s(""),
+        tool_namespace_has: false,
+        tool_namespace: al_s(""),
+        tool_result_has: false,
+        tool_result: al_s("null"),
+        tool_native_has: false,
+        tool_native: al_s("null"),
+    };
+}
+
+fn al_user(text: Str) -> AlMessage {
+    let content: Vec<AlPart> = al_push_part(Vec::new(), al_part_text(text));
+    return al_message_plain(al_s("user"), &content);
+}
+
+fn al_system(text: Str) -> AlMessage {
+    let content: Vec<AlPart> = al_push_part(Vec::new(), al_part_text(text));
+    return al_message_plain(al_s("system"), &content);
+}
+
+fn al_assistant(content: &Vec<AlPart>) -> AlMessage {
+    return al_message_plain(al_s("assistant"), content);
+}
+
+fn al_tools_message(add: &Vec<ToolEntry>, remove: Vec<Str>) -> AlMessage {
+    let empty: Vec<AlPart> = Vec::new();
+    let msg: AlMessage = al_message_plain(al_s("system"), &empty);
+    msg.tools_has = true;
+    msg.tools = al_changes_make(add, remove);
+    return msg;
+}
+
+fn al_tool_message(id: Str, name: Str, namespace_has: bool, namespace: Str, native_has: bool, native: JsonT, result: JsonT) -> AlMessage {
+    let empty: Vec<AlPart> = Vec::new();
+    let msg: AlMessage = al_message_plain(al_s("tool"), &empty);
+    msg.tool_id_has = true;
+    msg.tool_id = id;
+    msg.tool_name_has = true;
+    msg.tool_name = name;
+    msg.tool_namespace_has = namespace_has;
+    msg.tool_namespace = namespace;
+    msg.tool_result_has = true;
+    msg.tool_result = al_jtext(&result);
+    msg.tool_native_has = native_has;
+    msg.tool_native = al_jtext(&native);
+    return msg;
+}
+
+fn al_tool_calls_of(msg: &AlMessage) -> Vec<AlToolCall> {
+    let parts: Vec<AlPart> = al_msg_parts(msg);
+    let out: Vec<AlToolCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].kind == 1 { out = al_push_call(out, parts[i].call); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- tool choice / request ----------
+
+struct AlToolChoice {
+    kind: Str,
+    disable_has: bool,
+    disable: bool,
+}
+
+// declarable script (TODO(G394)): kind 0 = None (always true),
+// 1 = deny listed names, 2 = allow only listed names.
+struct AlDeclarable {
+    kind: i64,
+    names: Vec<Str>,
+}
+
+fn al_declarable_none() -> AlDeclarable {
+    return AlDeclarable { kind: 0, names: Vec::new() };
+}
+
+fn al_declarable_eval(d: &AlDeclarable, entry: &ToolEntry) -> bool {
+    if d.kind == 1 { return !al_str_mem(entry.name, &d.names); };
+    if d.kind == 2 { return al_str_mem(entry.name, &d.names); };
+    return true;
+}
+
+// placeable script (TODO(G394)): kind 0 = None (always true),
+// 1 = only listed indexes, 2 = all but listed indexes.
+struct AlPlaceable {
+    kind: i64,
+    indexes: Vec<i64>,
+}
+
+fn al_placeable_none() -> AlPlaceable {
+    return AlPlaceable { kind: 0, indexes: Vec::new() };
+}
+
+fn al_placeable_eval(p: &AlPlaceable, index: i64) -> bool {
+    if p.kind == 1 { return al_i64_mem(index, &p.indexes); };
+    if p.kind == 2 { return !al_i64_mem(index, &p.indexes); };
+    return true;
+}
+
+// request with tools carried as encoded Str (TODO(G400)).
+struct AlRequest {
+    model_id: Str,
+    provider: Str,
+    tools: Str,
+    messages: Vec<AlMessage>,
+    tool_choice_has: bool,
+    tool_choice: AlToolChoice,
+    tool_updates_has: bool,
+    tool_updates: Vec<Str>,
+    encoding_kinds_has: bool,
+    encoding_kinds: Vec<Str>,
+    declarable: AlDeclarable,
+    placeable: AlPlaceable,
+}
+
+fn al_req_tools(r: &AlRequest) -> Vec<ToolEntry> {
+    return al_s2entries(r.tools);
+}
+
+fn al_request_plain(model_id: Str, provider: Str, messages: Vec<AlMessage>) -> AlRequest {
+    let empty: Vec<ToolEntry> = Vec::new();
+    return AlRequest {
+        model_id: model_id,
+        provider: provider,
+        tools: al_entries2s(&empty),
+        messages: messages,
+        tool_choice_has: false,
+        tool_choice: AlToolChoice { kind: al_s(""), disable_has: false, disable: false },
+        tool_updates_has: false,
+        tool_updates: Vec::new(),
+        encoding_kinds_has: false,
+        encoding_kinds: Vec::new(),
+        declarable: al_declarable_none(),
+        placeable: al_placeable_none(),
+    };
+}
+
+fn al_request_copy(r: &AlRequest) -> AlRequest {
+    let messages: Vec<AlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.messages) {
+        messages = al_push_msg(messages, al_msg_copy(&r.messages[i]));
+        i = i + 1;
+    }
+    let decl_names: Vec<Str> = al_strs_copy(&r.declarable.names);
+    let plc_indexes: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(r.placeable.indexes) {
+        plc_indexes.push(r.placeable.indexes[j]);
+        j = j + 1;
+    }
+    return AlRequest {
+        model_id: r.model_id,
+        provider: r.provider,
+        tools: r.tools,
+        messages: messages,
+        tool_choice_has: r.tool_choice_has,
+        tool_choice: AlToolChoice { kind: r.tool_choice.kind, disable_has: r.tool_choice.disable_has, disable: r.tool_choice.disable },
+        tool_updates_has: r.tool_updates_has,
+        tool_updates: al_strs_copy(&r.tool_updates),
+        encoding_kinds_has: r.encoding_kinds_has,
+        encoding_kinds: al_strs_copy(&r.encoding_kinds),
+        declarable: AlDeclarable { kind: r.declarable.kind, names: decl_names },
+        placeable: AlPlaceable { kind: r.placeable.kind, indexes: plc_indexes },
+    };
+}
+
+// ---------- usage ----------
+
+struct AlMeterEntry {
+    key: Str,
+    val: AlOptF,
+}
+
+// meter option: has=false is None.
+struct AlMeter {
+    has: bool,
+    entries: Vec<AlMeterEntry>,
+}
+
+fn al_meter_none() -> AlMeter {
+    return AlMeter { has: false, entries: Vec::new() };
+}
+
+fn al_push_meter_entry(v: Vec<AlMeterEntry>, item: AlMeterEntry) -> Vec<AlMeterEntry> {
+    v.push(item);
+    return v;
+}
+
+// flow option: has=false is None.
+struct AlFlow {
+    has: bool,
+    input: AlMeter,
+    output: AlMeter,
+}
+
+fn al_flow_none() -> AlFlow {
+    return AlFlow { has: false, input: al_meter_none(), output: al_meter_none() };
+}
+
+// usage option: has=false is None; native and the
+// image/audio/video/experimental flows carried as encoded
+// Str (TODO(G400)).
+struct AlUsage {
+    has: bool,
+    context_tokens: AlOptF,
+    input_tokens: AlOptF,
+    output_tokens: AlOptF,
+    non_cached_input_tokens: AlOptF,
+    cache_read_input_tokens: AlOptF,
+    cache_write_input_tokens: AlOptF,
+    reasoning_tokens: AlOptF,
+    total_tokens: AlOptF,
+    web_searches: AlOptF,
+    flows: Str,
+    cost_has: bool,
+    cost_bits: u64,
+    cost_source: Str,
+    native_has: bool,
+    native: Str,
+}
+
+// meter -> [has, [[key, has, hexbits], ...]]; flow ->
+// [has, meter, meter]; flows -> [image, audio, video, exp].
+fn al_meter2j(m: &AlMeter) -> JsonT {
+    let entries: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(m.entries) {
+        let e: Vec<JsonT> = Vec::new();
+        e = al_push_json(e, JsonT::JString(m.entries[i].key));
+        e = al_push_json(e, JsonT::JBool(m.entries[i].val.has));
+        e = al_push_json(e, JsonT::JString(al_hex16(m.entries[i].val.bits)));
+        entries = al_push_json(entries, JsonT::JArray(e));
+        i = i + 1;
+    }
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JBool(m.has));
+    items = al_push_json(items, JsonT::JArray(entries));
+    return JsonT::JArray(items);
+}
+
+fn al_j2meter(j: JsonT) -> AlMeter {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    let has: bool = al_jbool(al_jat(&items, 0));
+    let raw: Vec<JsonT> = al_jarr_items(al_jat(&items, 1));
+    let entries: Vec<AlMeterEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let e: Vec<JsonT> = al_jarr_items(json_t_clone(&raw[i]));
+        let val: AlOptF = AlOptF { has: al_jbool(al_jat(&e, 1)), bits: al_unhex(al_jstr(al_jat(&e, 2))) };
+        entries = al_push_meter_entry(entries, AlMeterEntry { key: al_jstr(al_jat(&e, 0)), val: val });
+        i = i + 1;
+    }
+    return AlMeter { has: has, entries: entries };
+}
+
+fn al_flow2j(f: &AlFlow) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JBool(f.has));
+    items = al_push_json(items, al_meter2j(&f.input));
+    items = al_push_json(items, al_meter2j(&f.output));
+    return JsonT::JArray(items);
+}
+
+fn al_j2flow(j: JsonT) -> AlFlow {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlFlow {
+        has: al_jbool(al_jat(&items, 0)),
+        input: al_j2meter(al_jat(&items, 1)),
+        output: al_j2meter(al_jat(&items, 2)),
+    };
+}
+
+fn al_flows_encode(image: &AlFlow, audio: &AlFlow, video: &AlFlow, experimental: &AlMeter) -> Str {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, al_flow2j(image));
+    items = al_push_json(items, al_flow2j(audio));
+    items = al_push_json(items, al_flow2j(video));
+    items = al_push_json(items, al_meter2j(experimental));
+    let arr: JsonT = JsonT::JArray(items);
+    return al_jtext(&arr);
+}
+
+fn al_flows_items(u: &AlUsage) -> Vec<JsonT> {
+    return al_s2jsons(u.flows);
+}
+
+fn al_usage_image(u: &AlUsage) -> AlFlow {
+    let items: Vec<JsonT> = al_flows_items(u);
+    return al_j2flow(al_jat(&items, 0));
+}
+
+fn al_usage_audio(u: &AlUsage) -> AlFlow {
+    let items: Vec<JsonT> = al_flows_items(u);
+    return al_j2flow(al_jat(&items, 1));
+}
+
+fn al_usage_video(u: &AlUsage) -> AlFlow {
+    let items: Vec<JsonT> = al_flows_items(u);
+    return al_j2flow(al_jat(&items, 2));
+}
+
+fn al_usage_experimental(u: &AlUsage) -> AlMeter {
+    let items: Vec<JsonT> = al_flows_items(u);
+    return al_j2meter(al_jat(&items, 3));
+}
+
+fn al_usage_set_flows(u: AlUsage, image: AlFlow, audio: AlFlow, video: AlFlow, experimental: AlMeter) -> AlUsage {
+    let out: AlUsage = u;
+    out.flows = al_flows_encode(&image, &audio, &video, &experimental);
+    return out;
+}
+
+fn al_usage_none() -> AlUsage {
+    let nul: JsonT = JsonT::JNull;
+    let nf: AlFlow = al_flow_none();
+    let nm: AlMeter = al_meter_none();
+    return AlUsage {
+        has: false,
+        context_tokens: al_optf_none(),
+        input_tokens: al_optf_none(),
+        output_tokens: al_optf_none(),
+        non_cached_input_tokens: al_optf_none(),
+        cache_read_input_tokens: al_optf_none(),
+        cache_write_input_tokens: al_optf_none(),
+        reasoning_tokens: al_optf_none(),
+        total_tokens: al_optf_none(),
+        web_searches: al_optf_none(),
+        flows: al_flows_encode(&nf, &nf, &nf, &nm),
+        cost_has: false,
+        cost_bits: 0,
+        cost_source: al_s(""),
+        native_has: false,
+        native: al_jtext(&nul),
+    };
+}
+
+fn al_empty_usage() -> AlUsage {
+    let u: AlUsage = al_usage_none();
+    u.has = true;
+    return u;
+}
+
+fn al_usage_native(u: &AlUsage) -> JsonT {
+    return al_jparse(u.native);
+}
+
+fn al_meter_copy(m: &AlMeter) -> AlMeter {
+    let entries: Vec<AlMeterEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(m.entries) {
+        entries = al_push_meter_entry(entries, AlMeterEntry { key: m.entries[i].key, val: m.entries[i].val });
+        i = i + 1;
+    }
+    return AlMeter { has: m.has, entries: entries };
+}
+
+fn al_flow_copy(f: &AlFlow) -> AlFlow {
+    return AlFlow { has: f.has, input: al_meter_copy(&f.input), output: al_meter_copy(&f.output) };
+}
+
+fn al_usage_copy(u: &AlUsage) -> AlUsage {
+    return AlUsage {
+        has: u.has,
+        context_tokens: u.context_tokens,
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        non_cached_input_tokens: u.non_cached_input_tokens,
+        cache_read_input_tokens: u.cache_read_input_tokens,
+        cache_write_input_tokens: u.cache_write_input_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+        total_tokens: u.total_tokens,
+        web_searches: u.web_searches,
+        flows: u.flows,
+        cost_has: u.cost_has,
+        cost_bits: u.cost_bits,
+        cost_source: u.cost_source,
+        native_has: u.native_has,
+        native: u.native,
+    };
+}
+
+struct AlResponse {
+    message: AlMessage,
+    finish_reason: Str,
+    usage: AlUsage,
+}
+
+fn al_push_resp(v: Vec<AlResponse>, item: AlResponse) -> Vec<AlResponse> {
+    v.push(item);
+    return v;
+}
+
+fn al_response_copy(r: &AlResponse) -> AlResponse {
+    return AlResponse {
+        message: al_msg_copy(&r.message),
+        finish_reason: r.finish_reason,
+        usage: al_usage_copy(&r.usage),
+    };
+}
+
+struct AlPendingCall {
+    call: AlToolCall,
+    error_has: bool,
+    error: Str,
+}
+
+fn al_push_pending(v: Vec<AlPendingCall>, item: AlPendingCall) -> Vec<AlPendingCall> {
+    v.push(item);
+    return v;
+}
+
+struct AlToolInputError {
+    id: Str,
+    name: Str,
+    namespace_has: bool,
+    namespace: Str,
+    raw: Str,
+}
+
+fn al_push_tie(v: Vec<AlToolInputError>, item: AlToolInputError) -> Vec<AlToolInputError> {
+    v.push(item);
+    return v;
+}
+
+fn al_invalid_call(event: &AlToolInputError) -> AlToolCall {
+    return al_call_make(event.id, event.name, event.namespace_has, event.namespace, JsonT::JObject(Vec::new()), false, false, false, JsonT::JNull);
+}
+
+// dispatch_result with result/events as encoded Str
+// (TODO(G400)).
+struct AlDispatchResult {
+    result: Str,
+    events: Str,
+}
+
+fn al_dispatch_make(result: JsonT, events: &Vec<JsonT>) -> AlDispatchResult {
+    return AlDispatchResult { result: al_jtext(&result), events: al_jsons2s(events) };
+}
+
+fn al_dispatch_result(d: &AlDispatchResult) -> JsonT {
+    return al_jparse(d.result);
+}
+
+fn al_dispatch_events(d: &AlDispatchResult) -> Vec<JsonT> {
+    return al_s2jsons(d.events);
+}
+
+fn al_push_dispatch(v: Vec<AlDispatchResult>, item: AlDispatchResult) -> Vec<AlDispatchResult> {
+    v.push(item);
+    return v;
+}
+
+// ---------- pending / step / next ----------
+
+fn al_pending_calls(response: &AlResponse, invalid: &Vec<AlToolInputError>) -> Vec<AlPendingCall> {
+    let out: Vec<AlPendingCall> = Vec::new();
+    if al_eq(response.finish_reason, al_s("length")) { return out; };
+    let calls: Vec<AlToolCall> = al_tool_calls_of(&response.message);
+    let i: i64 = 0;
+    while i < len(calls) {
+        let pe_true: bool = calls[i].provider_executed_has && calls[i].provider_executed;
+        if !pe_true {
+            out = al_push_pending(out, AlPendingCall { call: calls[i], error_has: false, error: al_s("") });
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(invalid) {
+        let msg: Str = al_cat(al_s("Invalid tool arguments: the input is not valid JSON. Received: "), invalid[j].raw);
+        out = al_push_pending(out, AlPendingCall { call: al_invalid_call(&invalid[j]), error_has: true, error: msg });
+        j = j + 1;
+    }
+    return out;
+}
+
+fn al_with_invalid_calls(msg: &AlMessage, calls: &Vec<AlToolCall>) -> AlMessage {
+    let out: AlMessage = al_msg_copy(msg);
+    if len(calls) == 0 { return out; };
+    let parts: Vec<AlPart> = al_msg_parts(msg);
+    let i: i64 = 0;
+    while i < len(calls) {
+        parts = al_push_part(parts, al_part_call(calls[i]));
+        i = i + 1;
+    }
+    out.parts = al_parts2s(&parts);
+    return out;
+}
+
+fn al_step_assistant(response: &AlResponse, calls: &Vec<AlPendingCall>) -> AlMessage {
+    let bad: Vec<AlToolCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(calls) {
+        if calls[i].error_has { bad = al_push_call(bad, calls[i].call); };
+        i = i + 1;
+    }
+    return al_with_invalid_calls(&response.message, &bad);
+}
+
+// step_messages / next_request raise Failure "nth" (List.nth)
+// when results is shorter than calls (TODO(G396)).
+struct AlMessagesResult {
+    ok: bool,
+    messages: Vec<AlMessage>,
+    error: Str,
+}
+
+fn al_step_messages(response: &AlResponse, calls: &Vec<AlPendingCall>, results: &Vec<AlDispatchResult>) -> AlMessagesResult {
+    let out: Vec<AlMessage> = Vec::new();
+    out = al_push_msg(out, al_step_assistant(response, calls));
+    let i: i64 = 0;
+    while i < len(calls) {
+        if i >= len(results) {
+            return AlMessagesResult { ok: false, messages: Vec::new(), error: al_s("nth") };
+        };
+        let r: JsonT = al_dispatch_result(&results[i]);
+        out = al_push_msg(out, al_tool_message(calls[i].call.id, calls[i].call.name, calls[i].call.namespace_has, calls[i].call.namespace, al_call_native_has(&calls[i].call), al_call_native(&calls[i].call), r));
+        i = i + 1;
+    }
+    return AlMessagesResult { ok: true, messages: out, error: al_s("") };
+}
+
+struct AlRequestResult {
+    ok: bool,
+    request: AlRequest,
+    error: Str,
+}
+
+fn al_next_request(req: &AlRequest, response: &AlResponse, calls: &Vec<AlPendingCall>, results: &Vec<AlDispatchResult>) -> AlRequestResult {
+    let step: AlMessagesResult = al_step_messages(response, calls, results);
+    if !step.ok {
+        return AlRequestResult { ok: false, request: al_request_plain(al_s(""), al_s(""), Vec::new()), error: step.error };
+    };
+    let out: AlRequest = al_request_copy(req);
+    if req.tool_choice_has {
+        if al_eq(req.tool_choice.kind, al_s("required")) || al_eq(req.tool_choice.kind, al_s("tool")) {
+            out.tool_choice = AlToolChoice { kind: al_s("auto"), disable_has: req.tool_choice.disable_has, disable: req.tool_choice.disable };
+        };
+    };
+    let msgs: Vec<AlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        msgs = al_push_msg(msgs, al_msg_copy(&req.messages[i]));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(step.messages) {
+        msgs = al_push_msg(msgs, al_msg_copy(&step.messages[j]));
+        j = j + 1;
+    }
+    out.messages = msgs;
+    return AlRequestResult { ok: true, request: out, error: al_s("") };
+}
+
+// ---------- usage arithmetic ----------
+
+// List.assoc_opt + Option.join over a meter: first entry with
+// the key wins; its value (possibly None) is the result.
+fn al_meter_lookup(entries: &Vec<AlMeterEntry>, key: Str) -> AlOptF {
+    let i: i64 = 0;
+    while i < len(entries) {
+        if al_eq(entries[i].key, key) { return entries[i].val; };
+        i = i + 1;
+    }
+    return al_optf_none();
+}
+
+fn al_add_counts(left: AlMeter, right: AlMeter) -> AlMeter {
+    if !left.has { return right; };
+    if !right.has { return left; };
+    // keys = fold over right starting from (map fst left),
+    // appending keys not already present (duplicates in left
+    // are kept, exactly like the original).
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(left.entries) {
+        keys.push(left.entries[i].key);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(right.entries) {
+        if !al_str_mem(right.entries[j].key, &keys) {
+            keys.push(right.entries[j].key);
+        };
+        j = j + 1;
+    }
+    let out: Vec<AlMeterEntry> = Vec::new();
+    let k: i64 = 0;
+    while k < len(keys) {
+        let v: AlOptF = al_add_count(al_meter_lookup(&left.entries, keys[k]), al_meter_lookup(&right.entries, keys[k]));
+        out = al_push_meter_entry(out, AlMeterEntry { key: keys[k], val: v });
+        k = k + 1;
+    }
+    return AlMeter { has: true, entries: out };
+}
+
+fn al_add_flow(left: AlFlow, right: AlFlow) -> AlFlow {
+    if !left.has { return right; };
+    if !right.has { return left; };
+    return AlFlow {
+        has: true,
+        input: al_add_counts(left.input, right.input),
+        output: al_add_counts(left.output, right.output),
+    };
+}
+
+fn al_add_usage(total: AlUsage, step: AlUsage) -> AlUsage {
+    if !total.has { return step; };
+    if !step.has { return total; };
+    let out: AlUsage = al_empty_usage();
+    if step.context_tokens.has { out.context_tokens = step.context_tokens; } else { out.context_tokens = total.context_tokens; };
+    out.input_tokens = al_add_count(total.input_tokens, step.input_tokens);
+    out.output_tokens = al_add_count(total.output_tokens, step.output_tokens);
+    out.non_cached_input_tokens = al_add_count(total.non_cached_input_tokens, step.non_cached_input_tokens);
+    out.cache_read_input_tokens = al_add_count(total.cache_read_input_tokens, step.cache_read_input_tokens);
+    out.cache_write_input_tokens = al_add_count(total.cache_write_input_tokens, step.cache_write_input_tokens);
+    out.reasoning_tokens = al_add_count(total.reasoning_tokens, step.reasoning_tokens);
+    out.total_tokens = al_add_count(total.total_tokens, step.total_tokens);
+    out.web_searches = al_add_count(total.web_searches, step.web_searches);
+    out = al_usage_set_flows(out,
+        al_add_flow(al_usage_image(&total), al_usage_image(&step)),
+        al_add_flow(al_usage_audio(&total), al_usage_audio(&step)),
+        al_add_flow(al_usage_video(&total), al_usage_video(&step)),
+        al_add_counts(al_usage_experimental(&total), al_usage_experimental(&step)));
+    if total.cost_has && step.cost_has {
+        out.cost_has = true;
+        out.cost_bits = al_fadd(al_optf_bits(total.cost_bits), al_optf_bits(step.cost_bits));
+        if al_eq(total.cost_source, al_s("provider")) && al_eq(step.cost_source, al_s("provider")) {
+            out.cost_source = al_s("provider");
+        } else {
+            out.cost_source = al_s("estimate");
+        };
+    } else if total.cost_has {
+        out.cost_has = true;
+        out.cost_bits = total.cost_bits;
+        out.cost_source = total.cost_source;
+    } else if step.cost_has {
+        out.cost_has = true;
+        out.cost_bits = step.cost_bits;
+        out.cost_source = step.cost_source;
+    };
+    out.native_has = false;
+    return out;
+}
+
+// ---------- collect ----------
+
+// event kinds: 0 Step_start, 1 Text_delta, 2 Tool_call_event,
+// 3 Tool_input_error_event, 4 Tool_result_event, 5 Step_finish,
+// 6 Finish, 7 Other_event. A Tool_result_event's (result,
+// native) pair rides in call.jsons as JArray([result]) or
+// JArray([result, native]) (TODO(G400)).
+struct AlEvent {
+    kind: i64,
+    text: Str,
+    call: Str,
+    tie: AlToolInputError,
+    tr_id: Str,
+    tr_name: Str,
+    tr_namespace_has: bool,
+    tr_namespace: Str,
+    tr_native_has: bool,
+    reason: Str,
+    usage: AlUsage,
+}
+
+fn al_call2s(c: &AlToolCall) -> Str {
+    let j: JsonT = al_call2j(c);
+    return al_jtext(&j);
+}
+
+fn al_s2call(s: Str) -> AlToolCall {
+    let j: JsonT = al_jparse(s);
+    return al_j2call(&j);
+}
+
+fn al_event_base(kind: i64) -> AlEvent {
+    let empty_call: AlToolCall = al_empty_call();
+    return AlEvent {
+        kind: kind,
+        text: al_s(""),
+        call: al_call2s(&empty_call),
+        tie: AlToolInputError { id: al_s(""), name: al_s(""), namespace_has: false, namespace: al_s(""), raw: al_s("") },
+        tr_id: al_s(""),
+        tr_name: al_s(""),
+        tr_namespace_has: false,
+        tr_namespace: al_s(""),
+        tr_native_has: false,
+        reason: al_s(""),
+        usage: al_usage_none(),
+    };
+}
+
+fn al_ev_step_start() -> AlEvent { return al_event_base(0); }
+
+fn al_ev_text(t: Str) -> AlEvent {
+    let e: AlEvent = al_event_base(1);
+    e.text = t;
+    return e;
+}
+
+fn al_ev_call(c: AlToolCall) -> AlEvent {
+    let e: AlEvent = al_event_base(2);
+    e.call = al_call2s(&c);
+    return e;
+}
+
+fn al_ev_tie(t: AlToolInputError) -> AlEvent {
+    let e: AlEvent = al_event_base(3);
+    e.tie = t;
+    return e;
+}
+
+fn al_ev_tool_result(id: Str, name: Str, namespace_has: bool, namespace: Str, result: JsonT, native_has: bool, native: JsonT) -> AlEvent {
+    let e: AlEvent = al_event_base(4);
+    e.tr_id = id;
+    e.tr_name = name;
+    e.tr_namespace_has = namespace_has;
+    e.tr_namespace = namespace;
+    e.tr_native_has = native_has;
+    let payload: AlToolCall = al_call_make(al_s(""), al_s(""), false, al_s(""), result, false, false, native_has, native);
+    e.call = al_call2s(&payload);
+    return e;
+}
+
+fn al_ev_call_value(e: &AlEvent) -> AlToolCall {
+    return al_s2call(e.call);
+}
+
+fn al_ev_result(e: &AlEvent) -> JsonT {
+    let c: AlToolCall = al_s2call(e.call);
+    return al_call_input(&c);
+}
+
+fn al_ev_native(e: &AlEvent) -> JsonT {
+    let c: AlToolCall = al_s2call(e.call);
+    return al_call_native(&c);
+}
+
+fn al_ev_step_finish(reason: Str, usage: AlUsage) -> AlEvent {
+    let e: AlEvent = al_event_base(5);
+    e.reason = reason;
+    e.usage = usage;
+    return e;
+}
+
+fn al_ev_finish(reason: Str, usage: AlUsage) -> AlEvent {
+    let e: AlEvent = al_event_base(6);
+    e.reason = reason;
+    e.usage = usage;
+    return e;
+}
+
+fn al_ev_other() -> AlEvent { return al_event_base(7); }
+
+fn al_push_event(v: Vec<AlEvent>, item: AlEvent) -> Vec<AlEvent> {
+    v.push(item);
+    return v;
+}
+
+struct AlCollected {
+    message: AlMessage,
+    steps: Vec<AlResponse>,
+    messages: Vec<AlMessage>,
+    usage: AlUsage,
+    finish_reason: Str,
+}
+
+// kind: 0 Ok, 1 Error, 2 raised Failure "nth" (TODO(G396)).
+struct AlCollectResult {
+    kind: i64,
+    value: AlCollected,
+    error: Str,
+}
+
+// ---------- aggregate Str encodings (TODO(G400)) ----------
+
+fn al_parse_i64(s: Str) -> i64 {
+    let v: i64 = 0;
+    let neg: bool = false;
+    let i: u64 = 0;
+    if s.len > 0 && str_byte(s, 0) == 45 { neg = true; i = 1; };
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); };
+        i = i + 1;
+    }
+    if neg { return 0 - v; };
+    return v;
+}
+
+fn al_strs2j(ss: &Vec<Str>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ss) {
+        items = al_push_json(items, JsonT::JString(ss[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn al_j2strs(j: JsonT) -> Vec<Str> {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(al_jstr(json_t_clone(&items[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_optf2j(f: AlOptF) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JBool(f.has));
+    items = al_push_json(items, JsonT::JString(al_hex16(f.bits)));
+    return JsonT::JArray(items);
+}
+
+fn al_j2optf(j: JsonT) -> AlOptF {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlOptF { has: al_jbool(al_jat(&items, 0)), bits: al_unhex(al_jstr(al_jat(&items, 1))) };
+}
+
+fn al_usage2j_head(u: &AlUsage) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JBool(u.has));
+    items = al_push_json(items, al_optf2j(u.context_tokens));
+    items = al_push_json(items, al_optf2j(u.input_tokens));
+    items = al_push_json(items, al_optf2j(u.output_tokens));
+    items = al_push_json(items, al_optf2j(u.non_cached_input_tokens));
+    items = al_push_json(items, al_optf2j(u.cache_read_input_tokens));
+    items = al_push_json(items, al_optf2j(u.cache_write_input_tokens));
+    items = al_push_json(items, al_optf2j(u.reasoning_tokens));
+    items = al_push_json(items, al_optf2j(u.total_tokens));
+    items = al_push_json(items, al_optf2j(u.web_searches));
+    return items;
+}
+
+fn al_usage2j_tail(items: Vec<JsonT>, u: &AlUsage) -> JsonT {
+    let out: Vec<JsonT> = items;
+    out = al_push_json(out, JsonT::JString(u.flows));
+    out = al_push_json(out, JsonT::JBool(u.cost_has));
+    out = al_push_json(out, JsonT::JString(al_hex16(u.cost_bits)));
+    out = al_push_json(out, JsonT::JString(u.cost_source));
+    out = al_push_json(out, JsonT::JBool(u.native_has));
+    out = al_push_json(out, JsonT::JString(u.native));
+    return JsonT::JArray(out);
+}
+
+fn al_usage2j(u: &AlUsage) -> JsonT {
+    return al_usage2j_tail(al_usage2j_head(u), u);
+}
+
+fn al_j2usage(j: JsonT) -> AlUsage {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlUsage {
+        has: al_jbool(al_jat(&items, 0)),
+        context_tokens: al_j2optf(al_jat(&items, 1)),
+        input_tokens: al_j2optf(al_jat(&items, 2)),
+        output_tokens: al_j2optf(al_jat(&items, 3)),
+        non_cached_input_tokens: al_j2optf(al_jat(&items, 4)),
+        cache_read_input_tokens: al_j2optf(al_jat(&items, 5)),
+        cache_write_input_tokens: al_j2optf(al_jat(&items, 6)),
+        reasoning_tokens: al_j2optf(al_jat(&items, 7)),
+        total_tokens: al_j2optf(al_jat(&items, 8)),
+        web_searches: al_j2optf(al_jat(&items, 9)),
+        flows: al_jstr(al_jat(&items, 10)),
+        cost_has: al_jbool(al_jat(&items, 11)),
+        cost_bits: al_unhex(al_jstr(al_jat(&items, 12))),
+        cost_source: al_jstr(al_jat(&items, 13)),
+        native_has: al_jbool(al_jat(&items, 14)),
+        native: al_jstr(al_jat(&items, 15)),
+    };
+}
+
+fn al_changes2j(c: &AlToolChanges) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(c.add));
+    items = al_push_json(items, al_strs2j(&c.remove));
+    return JsonT::JArray(items);
+}
+
+fn al_j2changes(j: JsonT) -> AlToolChanges {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlToolChanges { add: al_jstr(al_jat(&items, 0)), remove: al_j2strs(al_jat(&items, 1)) };
+}
+
+fn al_msg2j_head(m: &AlMessage) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(m.role));
+    items = al_push_json(items, JsonT::JString(m.parts));
+    items = al_push_json(items, JsonT::JBool(m.tools_has));
+    items = al_push_json(items, al_changes2j(&m.tools));
+    items = al_push_json(items, JsonT::JBool(m.tool_id_has));
+    items = al_push_json(items, JsonT::JString(m.tool_id));
+    items = al_push_json(items, JsonT::JBool(m.tool_name_has));
+    items = al_push_json(items, JsonT::JString(m.tool_name));
+    return items;
+}
+
+fn al_msg2j_tail(items: Vec<JsonT>, m: &AlMessage) -> JsonT {
+    let out: Vec<JsonT> = items;
+    out = al_push_json(out, JsonT::JBool(m.tool_namespace_has));
+    out = al_push_json(out, JsonT::JString(m.tool_namespace));
+    out = al_push_json(out, JsonT::JBool(m.tool_result_has));
+    out = al_push_json(out, JsonT::JString(m.tool_result));
+    out = al_push_json(out, JsonT::JBool(m.tool_native_has));
+    out = al_push_json(out, JsonT::JString(m.tool_native));
+    return JsonT::JArray(out);
+}
+
+fn al_msg2j(m: &AlMessage) -> JsonT {
+    return al_msg2j_tail(al_msg2j_head(m), m);
+}
+
+fn al_j2msg_head(items: &Vec<JsonT>) -> AlMessage {
+    return AlMessage {
+        role: al_jstr(al_jat(items, 0)),
+        parts: al_jstr(al_jat(items, 1)),
+        tools_has: al_jbool(al_jat(items, 2)),
+        tools: al_j2changes(al_jat(items, 3)),
+        tool_id_has: al_jbool(al_jat(items, 4)),
+        tool_id: al_jstr(al_jat(items, 5)),
+        tool_name_has: al_jbool(al_jat(items, 6)),
+        tool_name: al_jstr(al_jat(items, 7)),
+        tool_namespace_has: false,
+        tool_namespace: al_s(""),
+        tool_result_has: false,
+        tool_result: al_s("null"),
+        tool_native_has: false,
+        tool_native: al_s("null"),
+    };
+}
+
+fn al_j2msg_tail(msg: AlMessage, items: &Vec<JsonT>) -> AlMessage {
+    let out: AlMessage = msg;
+    out.tool_namespace_has = al_jbool(al_jat(items, 8));
+    out.tool_namespace = al_jstr(al_jat(items, 9));
+    out.tool_result_has = al_jbool(al_jat(items, 10));
+    out.tool_result = al_jstr(al_jat(items, 11));
+    out.tool_native_has = al_jbool(al_jat(items, 12));
+    out.tool_native = al_jstr(al_jat(items, 13));
+    return out;
+}
+
+fn al_j2msg(j: JsonT) -> AlMessage {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return al_j2msg_tail(al_j2msg_head(&items), &items);
+}
+
+fn al_msgs2s(ms: &Vec<AlMessage>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ms) {
+        js = al_push_json(js, al_msg2j(&ms[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2msgs(s: Str) -> Vec<AlMessage> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_msg(out, al_j2msg(json_t_clone(&js[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_resp2j(r: &AlResponse) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, al_msg2j(&r.message));
+    items = al_push_json(items, JsonT::JString(r.finish_reason));
+    items = al_push_json(items, al_usage2j(&r.usage));
+    return JsonT::JArray(items);
+}
+
+fn al_j2resp(j: JsonT) -> AlResponse {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlResponse {
+        message: al_j2msg(al_jat(&items, 0)),
+        finish_reason: al_jstr(al_jat(&items, 1)),
+        usage: al_j2usage(al_jat(&items, 2)),
+    };
+}
+
+fn al_resps2s(rs: &Vec<AlResponse>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rs) {
+        js = al_push_json(js, al_resp2j(&rs[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2resps(s: Str) -> Vec<AlResponse> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlResponse> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_resp(out, al_j2resp(json_t_clone(&js[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_resps_len(s: Str) -> i64 {
+    let rs: Vec<AlResponse> = al_s2resps(s);
+    return len(rs);
+}
+
+fn al_resps_push(s: Str, r: &AlResponse) -> Str {
+    let rs: Vec<AlResponse> = al_s2resps(s);
+    rs = al_push_resp(rs, al_response_copy(r));
+    return al_resps2s(&rs);
+}
+
+fn al_msgs_push(s: Str, m: AlMessage) -> Str {
+    let ms: Vec<AlMessage> = al_s2msgs(s);
+    ms = al_push_msg(ms, m);
+    return al_msgs2s(&ms);
+}
+
+fn al_tie2j(t: &AlToolInputError) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(t.id));
+    items = al_push_json(items, JsonT::JString(t.name));
+    items = al_push_json(items, JsonT::JBool(t.namespace_has));
+    items = al_push_json(items, JsonT::JString(t.namespace));
+    items = al_push_json(items, JsonT::JString(t.raw));
+    return JsonT::JArray(items);
+}
+
+fn al_j2tie(j: JsonT) -> AlToolInputError {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlToolInputError {
+        id: al_jstr(al_jat(&items, 0)),
+        name: al_jstr(al_jat(&items, 1)),
+        namespace_has: al_jbool(al_jat(&items, 2)),
+        namespace: al_jstr(al_jat(&items, 3)),
+        raw: al_jstr(al_jat(&items, 4)),
+    };
+}
+
+fn al_event2j_head(e: &AlEvent) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(al_i64_s(e.kind)));
+    items = al_push_json(items, JsonT::JString(e.text));
+    items = al_push_json(items, JsonT::JString(e.call));
+    items = al_push_json(items, al_tie2j(&e.tie));
+    items = al_push_json(items, JsonT::JString(e.tr_id));
+    items = al_push_json(items, JsonT::JString(e.tr_name));
+    return items;
+}
+
+fn al_event2j_tail(items: Vec<JsonT>, e: &AlEvent) -> JsonT {
+    let out: Vec<JsonT> = items;
+    out = al_push_json(out, JsonT::JBool(e.tr_namespace_has));
+    out = al_push_json(out, JsonT::JString(e.tr_namespace));
+    out = al_push_json(out, JsonT::JBool(e.tr_native_has));
+    out = al_push_json(out, JsonT::JString(e.reason));
+    out = al_push_json(out, al_usage2j(&e.usage));
+    return JsonT::JArray(out);
+}
+
+fn al_event2j(e: &AlEvent) -> JsonT {
+    return al_event2j_tail(al_event2j_head(e), e);
+}
+
+fn al_j2event(j: JsonT) -> AlEvent {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return AlEvent {
+        kind: al_parse_i64(al_jstr(al_jat(&items, 0))),
+        text: al_jstr(al_jat(&items, 1)),
+        call: al_jstr(al_jat(&items, 2)),
+        tie: al_j2tie(al_jat(&items, 3)),
+        tr_id: al_jstr(al_jat(&items, 4)),
+        tr_name: al_jstr(al_jat(&items, 5)),
+        tr_namespace_has: al_jbool(al_jat(&items, 6)),
+        tr_namespace: al_jstr(al_jat(&items, 7)),
+        tr_native_has: al_jbool(al_jat(&items, 8)),
+        reason: al_jstr(al_jat(&items, 9)),
+        usage: al_j2usage(al_jat(&items, 10)),
+    };
+}
+
+fn al_events2s(es: &Vec<AlEvent>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(es) {
+        js = al_push_json(js, al_event2j(&es[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2events(s: Str) -> Vec<AlEvent> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_event(out, al_j2event(json_t_clone(&js[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_event_copy(e: &AlEvent) -> AlEvent {
+    return AlEvent {
+        kind: e.kind,
+        text: e.text,
+        call: e.call,
+        tie: AlToolInputError { id: e.tie.id, name: e.tie.name, namespace_has: e.tie.namespace_has, namespace: e.tie.namespace, raw: e.tie.raw },
+        tr_id: e.tr_id,
+        tr_name: e.tr_name,
+        tr_namespace_has: e.tr_namespace_has,
+        tr_namespace: e.tr_namespace,
+        tr_native_has: e.tr_native_has,
+        reason: e.reason,
+        usage: al_usage_copy(&e.usage),
+    };
+}
+
+fn al_events_push(s: Str, e: AlEvent) -> Str {
+    let es: Vec<AlEvent> = al_s2events(s);
+    es = al_push_event(es, e);
+    return al_events2s(&es);
+}
+
+fn al_events_extend(s: Str, evs: &Vec<AlEvent>) -> Str {
+    let es: Vec<AlEvent> = al_s2events(s);
+    let i: i64 = 0;
+    while i < len(evs) {
+        es = al_push_event(es, al_event_copy(&evs[i]));
+        i = i + 1;
+    }
+    return al_events2s(&es);
+}
+
+fn al_pending2j(p: &AlPendingCall) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, al_call2j(&p.call));
+    items = al_push_json(items, JsonT::JBool(p.error_has));
+    items = al_push_json(items, JsonT::JString(p.error));
+    return JsonT::JArray(items);
+}
+
+fn al_j2pending(j: JsonT) -> AlPendingCall {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    let cj: JsonT = al_jat(&items, 0);
+    return AlPendingCall {
+        call: al_j2call(&cj),
+        error_has: al_jbool(al_jat(&items, 1)),
+        error: al_jstr(al_jat(&items, 2)),
+    };
+}
+
+fn al_pending2s(ps: &Vec<AlPendingCall>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ps) {
+        js = al_push_json(js, al_pending2j(&ps[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2pending(s: Str) -> Vec<AlPendingCall> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlPendingCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_pending(out, al_j2pending(json_t_clone(&js[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_pending_len(s: Str) -> i64 {
+    let ps: Vec<AlPendingCall> = al_s2pending(s);
+    return len(ps);
+}
+
+fn al_pending_at(s: Str, i: i64) -> AlPendingCall {
+    let ps: Vec<AlPendingCall> = al_s2pending(s);
+    return ps[i];
+}
+
+fn al_request2j_head(r: &AlRequest) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(r.model_id));
+    items = al_push_json(items, JsonT::JString(r.provider));
+    items = al_push_json(items, JsonT::JString(r.tools));
+    let msgs: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.messages) {
+        msgs = al_push_json(msgs, al_msg2j(&r.messages[i]));
+        i = i + 1;
+    }
+    items = al_push_json(items, JsonT::JArray(msgs));
+    items = al_push_json(items, JsonT::JBool(r.tool_choice_has));
+    items = al_push_json(items, JsonT::JString(r.tool_choice.kind));
+    items = al_push_json(items, JsonT::JBool(r.tool_choice.disable_has));
+    items = al_push_json(items, JsonT::JBool(r.tool_choice.disable));
+    return items;
+}
+
+fn al_request2j_tail(items: Vec<JsonT>, r: &AlRequest) -> JsonT {
+    let out: Vec<JsonT> = items;
+    out = al_push_json(out, JsonT::JBool(r.tool_updates_has));
+    out = al_push_json(out, al_strs2j(&r.tool_updates));
+    out = al_push_json(out, JsonT::JBool(r.encoding_kinds_has));
+    out = al_push_json(out, al_strs2j(&r.encoding_kinds));
+    out = al_push_json(out, JsonT::JString(al_i64_s(r.declarable.kind)));
+    out = al_push_json(out, al_strs2j(&r.declarable.names));
+    out = al_push_json(out, JsonT::JString(al_i64_s(r.placeable.kind)));
+    let idxs: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(r.placeable.indexes) {
+        idxs.push(al_i64_s(r.placeable.indexes[j]));
+        j = j + 1;
+    }
+    out = al_push_json(out, al_strs2j(&idxs));
+    return JsonT::JArray(out);
+}
+
+fn al_request2j(r: &AlRequest) -> JsonT {
+    return al_request2j_tail(al_request2j_head(r), r);
+}
+
+fn al_j2request_msgs(items: &Vec<JsonT>) -> Vec<AlMessage> {
+    let msg_js: Vec<JsonT> = al_jarr_items(al_jat(items, 3));
+    let messages: Vec<AlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(msg_js) {
+        messages = al_push_msg(messages, al_j2msg(json_t_clone(&msg_js[i])));
+        i = i + 1;
+    }
+    return messages;
+}
+
+fn al_j2request_head(items: &Vec<JsonT>) -> AlRequest {
+    return AlRequest {
+        model_id: al_jstr(al_jat(items, 0)),
+        provider: al_jstr(al_jat(items, 1)),
+        tools: al_jstr(al_jat(items, 2)),
+        messages: al_j2request_msgs(items),
+        tool_choice_has: al_jbool(al_jat(items, 4)),
+        tool_choice: AlToolChoice { kind: al_jstr(al_jat(items, 5)), disable_has: al_jbool(al_jat(items, 6)), disable: al_jbool(al_jat(items, 7)) },
+        tool_updates_has: false,
+        tool_updates: Vec::new(),
+        encoding_kinds_has: false,
+        encoding_kinds: Vec::new(),
+        declarable: al_declarable_none(),
+        placeable: al_placeable_none(),
+    };
+}
+
+fn al_j2request_tail(req: AlRequest, items: &Vec<JsonT>) -> AlRequest {
+    let out: AlRequest = req;
+    out.tool_updates_has = al_jbool(al_jat(items, 8));
+    out.tool_updates = al_j2strs(al_jat(items, 9));
+    out.encoding_kinds_has = al_jbool(al_jat(items, 10));
+    out.encoding_kinds = al_j2strs(al_jat(items, 11));
+    let idx_strs: Vec<Str> = al_j2strs(al_jat(items, 15));
+    let idxs: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx_strs) {
+        idxs.push(al_parse_i64(idx_strs[k]));
+        k = k + 1;
+    }
+    out.declarable = AlDeclarable { kind: al_parse_i64(al_jstr(al_jat(items, 12))), names: al_j2strs(al_jat(items, 13)) };
+    out.placeable = AlPlaceable { kind: al_parse_i64(al_jstr(al_jat(items, 14))), indexes: idxs };
+    return out;
+}
+
+fn al_j2request(j: JsonT) -> AlRequest {
+    let items: Vec<JsonT> = al_jarr_items(j);
+    return al_j2request_tail(al_j2request_head(&items), &items);
+}
+
+fn al_request2s(r: &AlRequest) -> Str {
+    let j: JsonT = al_request2j(r);
+    return al_jtext(&j);
+}
+
+fn al_s2request(s: Str) -> AlRequest {
+    let j: JsonT = al_jparse(s);
+    return al_j2request(j);
+}
+
+fn al_requests2s(rs: &Vec<AlRequest>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rs) {
+        js = al_push_json(js, al_request2j(&rs[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2requests(s: Str) -> Vec<AlRequest> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlRequest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_request(out, al_j2request(json_t_clone(&js[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_requests_push(s: Str, r: &AlRequest) -> Str {
+    let rs: Vec<AlRequest> = al_s2requests(s);
+    rs = al_push_request(rs, al_request_copy(r));
+    return al_requests2s(&rs);
+}
+
+// ---------- collect ----------
+
+fn al_content_push_text(content: Str, t: Str) -> Str {
+    let parts: Vec<AlPart> = al_s2parts(content);
+    parts = al_push_part(parts, al_part_text(t));
+    return al_parts2s(&parts);
+}
+
+fn al_content_push_call(content: Str, call: Str) -> Str {
+    let parts: Vec<AlPart> = al_s2parts(content);
+    parts = al_push_part(parts, al_part_call(al_s2call(call)));
+    return al_parts2s(&parts);
+}
+
+fn al_assistant_str(parts: Str) -> AlMessage {
+    let empty: Vec<AlPart> = Vec::new();
+    let msg: AlMessage = al_message_plain(al_s("assistant"), &empty);
+    msg.parts = parts;
+    return msg;
+}
+
+struct AlCloseOut {
+    steps: Str,
+    messages: Str,
+    invalid_calls: Str,
+    assistant_index: i64,
+}
+
+fn al_invalid_calls_str(invalid: &Vec<AlToolInputError>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(invalid) {
+        let ic: AlToolCall = al_invalid_call(&invalid[i]);
+        js = al_push_json(js, al_call2j(&ic));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_collect_close(steps: Str, messages: Str, content: Str, invalid: &Vec<AlToolInputError>, reason: Str, usage: AlUsage) -> AlCloseOut {
+    let msg: AlMessage = al_assistant_str(content);
+    let resp_msg: AlMessage = al_msg_copy(&msg);
+    let resp: AlResponse = AlResponse { message: resp_msg, finish_reason: reason, usage: usage };
+    let steps2: Str = al_resps_push(steps, &resp);
+    let messages2: Str = al_msgs_push(messages, msg);
+    let ms: Vec<AlMessage> = al_s2msgs(messages2);
+    let idx: i64 = len(ms) - 1;
+    return AlCloseOut {
+        steps: steps2,
+        messages: messages2,
+        invalid_calls: al_invalid_calls_str(invalid),
+        assistant_index: idx,
+    };
+}
+
+fn al_calls2s(cs: &Vec<AlToolCall>) -> Str {
+    let js: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cs) {
+        js = al_push_json(js, al_call2j(&cs[i]));
+        i = i + 1;
+    }
+    return al_jsons2s(&js);
+}
+
+fn al_s2calls(s: Str) -> Vec<AlToolCall> {
+    let js: Vec<JsonT> = al_s2jsons(s);
+    let out: Vec<AlToolCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(js) {
+        out = al_push_call(out, al_j2call(&js[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct AlFoundCall {
+    has: bool,
+    call: Str,
+}
+
+fn al_find_call(calls: Str, id: Str) -> AlFoundCall {
+    let cs: Vec<AlToolCall> = al_s2calls(calls);
+    let i: i64 = 0;
+    while i < len(cs) {
+        if al_eq(cs[i].id, id) { return AlFoundCall { has: true, call: al_call2s(&cs[i]) }; };
+        i = i + 1;
+    }
+    return AlFoundCall { has: false, call: al_s("") };
+}
+
+fn al_patch_msg(msg: &AlMessage, call: Str) -> AlMessage {
+    let one: Vec<AlToolCall> = al_push_call(Vec::new(), al_s2call(call));
+    return al_with_invalid_calls(msg, &one);
+}
+
+fn al_collect_patch(messages: Str, invalid_calls: Str, assistant_index: i64, id: Str) -> Str {
+    let found: AlFoundCall = al_find_call(invalid_calls, id);
+    if !found.has { return messages; };
+    let ms: Vec<AlMessage> = al_s2msgs(messages);
+    let msgs: Vec<AlMessage> = Vec::new();
+    let j: i64 = 0;
+    while j < len(ms) {
+        if j == assistant_index && al_eq(ms[j].role, al_s("assistant")) {
+            msgs = al_push_msg(msgs, al_patch_msg(&ms[j], found.call));
+        } else {
+            msgs = al_push_msg(msgs, al_msg_copy(&ms[j]));
+        };
+        j = j + 1;
+    }
+    return al_msgs2s(&msgs);
+}
+
+fn al_collected_empty() -> AlCollected {
+    let empty: Vec<AlPart> = Vec::new();
+    return AlCollected {
+        message: al_message_plain(al_s(""), &empty),
+        steps: Vec::new(),
+        messages: Vec::new(),
+        usage: al_usage_none(),
+        finish_reason: al_s(""),
+    };
+}
+
+fn al_collect_finish(steps: Str, messages: Str, finish_reason: Str, finish_usage: AlUsage) -> AlCollectResult {
+    let rs: Vec<AlResponse> = al_s2resps(steps);
+    let last: AlResponse = al_response_copy(&rs[len(rs) - 1]);
+    return AlCollectResult {
+        kind: 0,
+        value: AlCollected {
+            message: last.message,
+            steps: rs,
+            messages: al_s2msgs(messages),
+            usage: finish_usage,
+            finish_reason: finish_reason,
+        },
+        error: al_s(""),
+    };
+}
+
+fn al_collect(events: &Vec<AlEvent>) -> AlCollectResult {
+    let no_parts: Vec<AlPart> = Vec::new();
+    let no_calls: Vec<AlToolCall> = Vec::new();
+    let no_resps: Vec<AlResponse> = Vec::new();
+    let no_msgs: Vec<AlMessage> = Vec::new();
+    let steps: Str = al_resps2s(&no_resps);
+    let messages: Str = al_msgs2s(&no_msgs);
+    let content: Str = al_parts2s(&no_parts);
+    let invalid: Vec<AlToolInputError> = Vec::new();
+    let invalid_calls: Str = al_calls2s(&no_calls);
+    let assistant_index: i64 = 0 - 1;
+    let between_steps: bool = false;
+    let finish_has: bool = false;
+    let finish_reason: Str = al_s("");
+    let finish_usage: AlUsage = al_usage_none();
+    let i: i64 = 0;
+    while i < len(events) {
+        if events[i].kind == 6 {
+            if !between_steps {
+                let co: AlCloseOut = al_collect_close(steps, messages, content, &invalid, events[i].reason, al_usage_copy(&events[i].usage));
+                steps = co.steps;
+                messages = co.messages;
+                assistant_index = co.assistant_index;
+                invalid_calls = co.invalid_calls;
+                invalid = Vec::new();
+                content = al_parts2s(&no_parts);
+            };
+            finish_has = true;
+            finish_reason = events[i].reason;
+            finish_usage = al_usage_copy(&events[i].usage);
+        } else if events[i].kind == 4 && between_steps {
+            messages = al_collect_patch(messages, invalid_calls, assistant_index, events[i].tr_id);
+            messages = al_msgs_push(messages, al_tool_message(events[i].tr_id, events[i].tr_name, events[i].tr_namespace_has, events[i].tr_namespace, events[i].tr_native_has, al_ev_native(&events[i]), al_ev_result(&events[i])));
+        } else if events[i].kind == 0 {
+            between_steps = false;
+        } else if events[i].kind == 1 {
+            content = al_content_push_text(content, events[i].text);
+        } else if events[i].kind == 2 {
+            content = al_content_push_call(content, events[i].call);
+        } else if events[i].kind == 3 {
+            invalid = al_push_tie(invalid, events[i].tie);
+        } else if events[i].kind == 5 {
+            let co: AlCloseOut = al_collect_close(steps, messages, content, &invalid, events[i].reason, al_usage_copy(&events[i].usage));
+            steps = co.steps;
+            messages = co.messages;
+            assistant_index = co.assistant_index;
+            invalid_calls = co.invalid_calls;
+            invalid = Vec::new();
+            content = al_parts2s(&no_parts);
+            between_steps = true;
+        } else {
+            // Tool_result_event outside between_steps, Other_event
+        };
+        i = i + 1;
+    }
+    if !finish_has {
+        return AlCollectResult { kind: 1, value: al_collected_empty(), error: al_s("The stream ended without a finish event.") };
+    };
+    if al_resps_len(steps) == 0 {
+        return AlCollectResult { kind: 2, value: al_collected_empty(), error: al_s("nth") };
+    };
+    return al_collect_finish(steps, messages, finish_reason, finish_usage);
+}
+
+// ---------- tool update planning ----------
+
+struct AlToolChangesOpt {
+    has: bool,
+    changes: AlToolChanges,
+}
+
+fn al_tools_update(msg: &AlMessage) -> AlToolChangesOpt {
+    if al_eq(msg.role, al_s("system")) && msg.tools_has {
+        let remove: Vec<Str> = al_strs_copy(&msg.tools.remove);
+        return AlToolChangesOpt { has: true, changes: AlToolChanges { add: msg.tools.add, remove: remove } };
+    };
+    return AlToolChangesOpt { has: false, changes: al_empty_changes() };
+}
+
+fn al_adds_tools(req: &AlRequest) -> bool {
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        let u: AlToolChangesOpt = al_tools_update(&req.messages[i]);
+        if u.has && al_changes_add_len(&u.changes) > 0 { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn al_tool_update_kinds(req: &AlRequest) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if !req.tool_updates_has || !req.encoding_kinds_has { return out; };
+    let i: i64 = 0;
+    while i < len(req.tool_updates) {
+        if al_str_mem(req.tool_updates[i], &req.encoding_kinds) {
+            out.push(req.tool_updates[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct AlPlanStep {
+    index: i64,
+    native: bool,
+    tools: Str,
+    changes: AlToolChanges,
+}
+
+fn al_push_plan_step(v: Vec<AlPlanStep>, item: AlPlanStep) -> Vec<AlPlanStep> {
+    v.push(item);
+    return v;
+}
+
+struct AlPlanChange {
+    index: i64,
+    changes: AlToolChanges,
+}
+
+fn al_push_plan_change(v: Vec<AlPlanChange>, item: AlPlanChange) -> Vec<AlPlanChange> {
+    v.push(item);
+    return v;
+}
+
+fn al_first_turn(req: &AlRequest) -> i64 {
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        if !al_eq(req.messages[i].role, al_s("system")) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn al_plan_removed(tools: &Vec<ToolEntry>, change: &AlToolChanges, added: &Vec<Str>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        let name: Str = tools[i].name;
+        if al_str_mem(name, &change.remove) && !al_str_mem(name, added) {
+            out = tool_push_entry(out, tools[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_plan_kinds(tools: &Vec<ToolEntry>, next_tools: &Vec<ToolEntry>, removed: &Vec<ToolEntry>, added: &Vec<Str>, declared: &Vec<Str>) -> Vec<Str> {
+    let kinds: Vec<Str> = Vec::new();
+    if len(removed) > 0 {
+        kinds.push(al_s("remove"));
+    } else {
+        let before: Vec<ToolEntry> = al_entries_copy2(tools);
+        let after: Vec<ToolEntry> = al_entries_copy2(next_tools);
+        let w: Vec<Str> = tool_withdrawn_tools(before, after);
+        if len(w) > 0 { kinds.push(al_s("remove")); };
+    };
+    let i: i64 = 0;
+    while i < len(added) {
+        if al_str_mem(added[i], declared) {
+            kinds.push(al_s("replace"));
+        } else {
+            kinds.push(al_s("add"));
+        };
+        i = i + 1;
+    }
+    return kinds;
+}
+
+fn al_entries_copy2(es: &Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(es) {
+        out = tool_push_entry(out, es[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn al_plan_native(req: &AlRequest, index: i64, first_turn: i64, kinds: &Vec<Str>, supported: &Vec<Str>, add: &Vec<ToolEntry>, removed: &Vec<ToolEntry>) -> bool {
+    if first_turn == 0 - 1 || index <= first_turn { return false; };
+    let i: i64 = 0;
+    while i < len(kinds) {
+        if !al_str_mem(kinds[i], supported) { return false; };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(add) {
+        if !al_declarable_eval(&req.declarable, &add[j]) { return false; };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(removed) {
+        if !al_declarable_eval(&req.declarable, &removed[k]) { return false; };
+        k = k + 1;
+    }
+    return al_placeable_eval(&req.placeable, index);
+}
+
+fn al_plan_step_compute(req: &AlRequest, tools: &Vec<ToolEntry>, declared: &Vec<Str>, pc: &AlPlanChange, first_turn: i64, supported: &Vec<Str>) -> AlPlanStep {
+    let add: Vec<ToolEntry> = al_changes_add(&pc.changes);
+    let added: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(add) {
+        added.push(add[i].name);
+        i = i + 1;
+    }
+    let removed: Vec<ToolEntry> = al_plan_removed(tools, &pc.changes, &added);
+    let tools_v: Vec<ToolEntry> = al_entries_copy2(tools);
+    let add_v: Vec<ToolEntry> = al_entries_copy2(&add);
+    let rem_v: Vec<Str> = al_strs_copy(&pc.changes.remove);
+    let next_tools: Vec<ToolEntry> = tool_fold_tools(tools_v, add_v, rem_v);
+    let kinds: Vec<Str> = al_plan_kinds(tools, &next_tools, &removed, &added, declared);
+    let native: bool = al_plan_native(req, pc.index, first_turn, &kinds, supported, &add, &removed);
+    let rem_names: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(removed) {
+        rem_names.push(removed[j].name);
+        j = j + 1;
+    }
+    return AlPlanStep {
+        index: pc.index,
+        native: native,
+        tools: al_entries2s(&next_tools),
+        changes: al_changes_make(&add, rem_names),
+    };
+}
+
+fn al_msg_with_changes(msg: &AlMessage, changes: AlToolChanges) -> AlMessage {
+    let out: AlMessage = al_msg_copy(msg);
+    out.tools_has = true;
+    out.tools = changes;
+    return out;
+}
+
+fn al_msg_clear_tools(msg: &AlMessage) -> AlMessage {
+    let out: AlMessage = al_msg_copy(msg);
+    out.tools_has = false;
+    out.tools = al_empty_changes();
+    out.tool_id_has = false;
+    out.tool_id = al_s("");
+    return out;
+}
+
+fn al_kept_changes(steps: &Vec<AlPlanStep>, cut: i64, index: i64) -> AlToolChangesOpt {
+    let i: i64 = 0;
+    while i < len(steps) {
+        if i > cut && steps[i].index == index {
+            let remove: Vec<Str> = al_strs_copy(&steps[i].changes.remove);
+            return AlToolChangesOpt { has: true, changes: AlToolChanges { add: steps[i].changes.add, remove: remove } };
+        };
+        i = i + 1;
+    }
+    return AlToolChangesOpt { has: false, changes: al_empty_changes() };
+}
+
+fn al_plan_messages(req: &AlRequest, steps: &Vec<AlPlanStep>, cut: i64) -> Vec<AlMessage> {
+    let out: Vec<AlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        let msg: AlMessage = al_msg_copy(&req.messages[i]);
+        if !al_eq(msg.role, al_s("system")) || !msg.tools_has {
+            out = al_push_msg(out, msg);
+        } else {
+            let kept: AlToolChangesOpt = al_kept_changes(steps, cut, i);
+            if kept.has && (al_changes_add_len(&kept.changes) > 0 || len(kept.changes.remove) > 0) {
+                out = al_push_msg(out, al_msg_with_changes(&msg, kept.changes));
+            } else if al_msg_parts_len(&msg) > 0 {
+                out = al_push_msg(out, al_msg_clear_tools(&msg));
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// plan returns an equal copy where the original returns
+// the request physically unchanged (TODO(G397)).
+fn al_plan(req: &AlRequest, supported: &Vec<Str>) -> AlRequest {
+    let changes: Vec<AlPlanChange> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        if al_eq(req.messages[i].role, al_s("system")) && req.messages[i].tools_has {
+            let remove: Vec<Str> = al_strs_copy(&req.messages[i].tools.remove);
+            let ch: AlToolChanges = AlToolChanges { add: req.messages[i].tools.add, remove: remove };
+            changes = al_push_plan_change(changes, AlPlanChange { index: i, changes: ch });
+        };
+        i = i + 1;
+    }
+    if len(changes) == 0 { return al_request_copy(req); };
+    let first_turn: i64 = al_first_turn(req);
+    let tools: Vec<ToolEntry> = al_req_tools(req);
+    let declared: Vec<Str> = Vec::new();
+    let d: i64 = 0;
+    while d < len(tools) {
+        declared.push(tools[d].name);
+        d = d + 1;
+    }
+    let steps: Vec<AlPlanStep> = Vec::new();
+    let c: i64 = 0;
+    while c < len(changes) {
+        let step: AlPlanStep = al_plan_step_compute(req, &tools, &declared, &changes[c], first_turn, supported);
+        tools = al_s2entries(step.tools);
+        let add: Vec<ToolEntry> = al_changes_add(&changes[c].changes);
+        let a: i64 = 0;
+        while a < len(add) {
+            declared.push(add[a].name);
+            a = a + 1;
+        }
+        steps = al_push_plan_step(steps, step);
+        c = c + 1;
+    }
+    let cut: i64 = 0 - 1;
+    let s: i64 = 0;
+    while s < len(steps) {
+        if !steps[s].native { cut = s; };
+        s = s + 1;
+    }
+    let out: AlRequest = al_request_copy(req);
+    if cut >= 0 { out.tools = steps[cut].tools; };
+    out.messages = al_plan_messages(req, &steps, cut);
+    return out;
+}
+
+fn al_plan_tool_updates(req: &AlRequest) -> AlRequest {
+    let kinds: Vec<Str> = al_tool_update_kinds(req);
+    return al_plan(req, &kinds);
+}
+
+fn al_fold_tool_updates(req: &AlRequest) -> AlRequest {
+    let none: Vec<Str> = Vec::new();
+    return al_plan(req, &none);
+}
+
+// map_tool_updates f script (TODO(G394)): kind 0 identity,
+// 1 reverse, 2 empty, 3 append entry (entry encoded Str).
+struct AlMapF {
+    kind: i64,
+    entry: Str,
+}
+
+fn al_map_f_apply(f: &AlMapF, add: &Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    if f.kind == 2 { return out; };
+    if f.kind == 1 {
+        let i: i64 = len(add) - 1;
+        while i >= 0 {
+            out = tool_push_entry(out, add[i]);
+            i = i - 1;
+        }
+        return out;
+    };
+    let j: i64 = 0;
+    while j < len(add) {
+        out = tool_push_entry(out, add[j]);
+        j = j + 1;
+    }
+    if f.kind == 3 {
+        let extra: Vec<ToolEntry> = al_s2entries(f.entry);
+        let k: i64 = 0;
+        while k < len(extra) {
+            out = tool_push_entry(out, extra[k]);
+            k = k + 1;
+        }
+    };
+    return out;
+}
+
+fn al_map_tool_updates(req: &AlRequest, f: &AlMapF) -> AlRequest {
+    let any: bool = false;
+    let i: i64 = 0;
+    while i < len(req.messages) && !any {
+        if al_tools_update(&req.messages[i]).has { any = true; };
+        i = i + 1;
+    }
+    let out: AlRequest = al_request_copy(req);
+    if !any { return out; };
+    let msgs: Vec<AlMessage> = Vec::new();
+    let j: i64 = 0;
+    while j < len(req.messages) {
+        let msg: AlMessage = al_msg_copy(&req.messages[j]);
+        if al_eq(msg.role, al_s("system")) && msg.tools_has {
+            let add: Vec<ToolEntry> = al_changes_add(&msg.tools);
+            let new_add: Vec<ToolEntry> = al_map_f_apply(f, &add);
+            let remove: Vec<Str> = al_strs_copy(&msg.tools.remove);
+            msgs = al_push_msg(msgs, al_msg_with_changes(&msg, al_changes_make(&new_add, remove)));
+        } else {
+            msgs = al_push_msg(msgs, msg);
+        };
+        j = j + 1;
+    }
+    out.messages = msgs;
+    return out;
+}
+
+// ---------- validation ----------
+
+struct AlUnitResult {
+    ok: bool,
+    error: Str,
+}
+
+fn al_check_names(prefix: Str, seen: Vec<Str>, tools: &Vec<ToolEntry>, from: i64) -> AlUnitResult {
+    let i: i64 = from;
+    let cur_seen: Vec<Str> = seen;
+    while i < len(tools) {
+        if tools[i].is_ns {
+            let sub: AlUnitResult = al_check_names(al_cat3(prefix, tools[i].name, al_s(".")), Vec::new(), &tools[i].tools, 0);
+            if !sub.ok { return sub; };
+        } else {
+            let name: Str = al_cat(prefix, tools[i].name);
+            if al_str_mem(name, &cur_seen) {
+                return AlUnitResult { ok: false, error: al_cat(al_s("Duplicate tool name: "), name) };
+            };
+            cur_seen.push(name);
+        };
+        i = i + 1;
+    }
+    return AlUnitResult { ok: true, error: al_s("") };
+}
+
+fn al_validate_tools(tools: &Vec<ToolEntry>) -> AlUnitResult {
+    return al_check_names(al_s(""), Vec::new(), tools, 0);
+}
+
+// The original inspects only the presence of prompt/messages
+// (TODO(G398)).
+fn al_validate_prompt_messages(has_prompt: bool, has_messages: bool) -> AlUnitResult {
+    if has_prompt != has_messages { return AlUnitResult { ok: true, error: al_s("") }; };
+    return AlUnitResult { ok: false, error: al_s("Pass exactly one of `prompt` or `messages`, not both or neither") };
+}
+
+// ---------- tool result values (Ai_http_runtime mirror, TODO(G401)) ----------
+
+fn al_assoc_str(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    let v: Option<JsonT> = json_find_in_fields(key, fields);
+    return match v {
+        Some(j) => { json_as_string(&j) },
+        None => { None }
+    };
+}
+
+fn al_is_content(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match al_assoc_str(&fs, al_s("type")) {
+                Some(t) => {
+                    if al_eq(t, al_s("text")) {
+                        match al_assoc_str(&fs, al_s("text")) {
+                            Some(x) => { true },
+                            None => { false }
+                        }
+                    } else if al_eq(t, al_s("file")) {
+                        let uri_ok: bool = false;
+                        match al_assoc_str(&fs, al_s("uri")) { Some(x) => { uri_ok = true; }, None => { } }
+                        let mime_ok: bool = false;
+                        match al_assoc_str(&fs, al_s("mime")) { Some(x) => { mime_ok = true; }, None => { } }
+                        uri_ok && mime_ok
+                    } else { false }
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn al_is_tool_result_value(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let value: Option<JsonT> = json_find_in_fields(al_s("value"), &fs);
+            let has_value: bool = false;
+            match value { Some(v) => { has_value = true; }, None => { } }
+            match al_assoc_str(&fs, al_s("type")) {
+                Some(t) => {
+                    if al_eq(t, al_s("json")) || al_eq(t, al_s("text")) || al_eq(t, al_s("error")) {
+                        has_value
+                    } else if al_eq(t, al_s("content")) {
+                        match value {
+                            Some(v) => {
+                                match v {
+                                    JsonT::JArray(items) => {
+                                        let ok: bool = true;
+                                        let i: i64 = 0;
+                                        while i < len(items) {
+                                            if !al_is_content(&items[i]) { ok = false; };
+                                            i = i + 1;
+                                        }
+                                        ok
+                                    },
+                                    _ => { false }
+                                }
+                            },
+                            None => { false }
+                        }
+                    } else { false }
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn al_tagged(kind: Str, value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: al_s("type"), value: JsonT::JString(kind) });
+    fields.push(JsonTField { key: al_s("value"), value: value });
+    return JsonT::JObject(fields);
+}
+
+fn al_default_tool_result_value(value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JString(s) => { al_tagged(al_s("text"), JsonT::JString(s)) },
+        _ => { al_tagged(al_s("json"), value) }
+    };
+}
+
+fn al_error_result(message: Str) -> AlDispatchResult {
+    let empty: Vec<JsonT> = Vec::new();
+    return al_dispatch_make(al_tagged(al_s("error"), JsonT::JString(message)), &empty);
+}
+
+// ---------- loop runner ----------
+
+// execute script (TODO(G394)): kind 0 echo input, 1 fixed Ok
+// value, 2 Error message, 3 table keyed by canonical input
+// (fallback Error message). Values carried as encoded Str.
+struct AlExecRow {
+    input_canon: Str,
+    ok: bool,
+    value: Str,
+    message: Str,
+}
+
+struct AlExec {
+    kind: i64,
+    value: Str,
+    message: Str,
+    rows: Vec<AlExecRow>,
+}
+
+struct AlExecResult {
+    ok: bool,
+    value: JsonT,
+    error: Str,
+}
+
+fn al_exec_apply(e: &AlExec, input: &JsonT) -> AlExecResult {
+    if e.kind == 0 { return AlExecResult { ok: true, value: json_t_clone(input), error: al_s("") }; };
+    if e.kind == 1 { return AlExecResult { ok: true, value: al_jparse(e.value), error: al_s("") }; };
+    if e.kind == 3 {
+        let key: Str = al_json_canon(input);
+        let i: i64 = 0;
+        while i < len(e.rows) {
+            if al_eq(e.rows[i].input_canon, key) {
+                return AlExecResult { ok: e.rows[i].ok, value: al_jparse(e.rows[i].value), error: e.rows[i].message };
+            };
+            i = i + 1;
+        }
+        return AlExecResult { ok: false, value: JsonT::JNull, error: e.message };
+    };
+    return AlExecResult { ok: false, value: JsonT::JNull, error: e.message };
+}
+
+// to_model_output script (TODO(G394)): kind 0 None, 1 fixed
+// value, 2 wrap {"wrapped": v}, 3 Array [v].
+struct AlTmo {
+    kind: i64,
+    value: Str,
+}
+
+fn al_tmo_apply(t: &AlTmo, value: JsonT) -> JsonT {
+    if t.kind == 1 { return al_jparse(t.value); };
+    if t.kind == 2 {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(JsonTField { key: al_s("wrapped"), value: value });
+        return JsonT::JObject(fields);
+    };
+    if t.kind == 3 {
+        let items: Vec<JsonT> = Vec::new();
+        items = al_push_json(items, value);
+        return JsonT::JArray(items);
+    };
+    return value;
+}
+
+// output_valid script (TODO(G394)): kind 0 None, 1 always
+// true, 2 always false, 3 is-object, 4 is-string.
+struct AlValid {
+    kind: i64,
+}
+
+fn al_valid_eval(v: &AlValid, value: &JsonT) -> bool {
+    if v.kind == 1 { return true; };
+    if v.kind == 2 { return false; };
+    if v.kind == 3 {
+        return match value { JsonT::JObject(fields) => { true }, _ => { false } };
+    };
+    if v.kind == 4 {
+        return match value { JsonT::JString(s) => { true }, _ => { false } };
+    };
+    return true;
+}
+
+struct AlLoopTool {
+    tool_name: Str,
+    namespace_has: bool,
+    namespace: Str,
+    exec: AlExec,
+    tmo: AlTmo,
+    valid: AlValid,
+}
+
+fn al_push_loop_tool(v: Vec<AlLoopTool>, item: AlLoopTool) -> Vec<AlLoopTool> {
+    v.push(item);
+    return v;
+}
+
+fn al_qualified(has_ns: bool, ns: Str, name: Str) -> Str {
+    if has_ns { return al_cat3(ns, al_s("."), name); };
+    return name;
+}
+
+fn al_find_tool(tools: &Vec<AlLoopTool>, call: &AlToolCall) -> i64 {
+    let call_q: Str = al_qualified(call.namespace_has, call.namespace, call.name);
+    let i: i64 = 0;
+    while i < len(tools) {
+        let q: Str = al_qualified(tools[i].namespace_has, tools[i].namespace, tools[i].tool_name);
+        if al_eq(q, call_q) || al_eq(tools[i].tool_name, call_q) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+struct AlExecOut {
+    results: Vec<AlDispatchResult>,
+    failure_has: bool,
+    failure: Str,
+}
+
+fn al_execute_calls(calls: &Vec<AlPendingCall>, tools: &Vec<AlLoopTool>) -> AlExecOut {
+    let results: Vec<AlDispatchResult> = Vec::new();
+    let failure_has: bool = false;
+    let failure: Str = al_s("");
+    let i: i64 = 0;
+    while i < len(calls) {
+        if !failure_has {
+            let item: AlPendingCall = calls[i];
+            if item.error_has {
+                results = al_push_dispatch(results, al_error_result(item.error));
+            } else {
+                let ti: i64 = al_find_tool(tools, &item.call);
+                if ti < 0 {
+                    let q: Str = al_qualified(item.call.namespace_has, item.call.namespace, item.call.name);
+                    let msg: Str = al_cat3(al_s("No tool named \""), q, al_s("\" is currently available. Please use a tool from the available tool list."));
+                    results = al_push_dispatch(results, al_error_result(msg));
+                } else {
+                    let input_j: JsonT = al_call_input(&item.call);
+                    let r: AlExecResult = al_exec_apply(&tools[ti].exec, &input_j);
+                    if !r.ok {
+                        results = al_push_dispatch(results, al_error_result(r.error));
+                    } else if tools[ti].valid.kind != 0 && !al_valid_eval(&tools[ti].valid, &r.value) {
+                        failure_has = true;
+                        failure = al_cat3(al_s("Tool "), tools[ti].tool_name, al_s(" returned a value that doesn't match its output schema"));
+                    } else {
+                        let projected: JsonT = al_tmo_apply(&tools[ti].tmo, r.value);
+                        let result: JsonT = projected;
+                        if !al_is_tool_result_value(&projected) {
+                            result = al_default_tool_result_value(projected);
+                        };
+                        let empty: Vec<JsonT> = Vec::new();
+                        results = al_push_dispatch(results, al_dispatch_make(result, &empty));
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return AlExecOut { results: results, failure_has: failure_has, failure: failure };
+}
+
+struct AlStepInput {
+    events: Vec<AlEvent>,
+    finish_reason: Str,
+    usage: AlUsage,
+    invalid: Vec<AlToolInputError>,
+    stream_error_has: bool,
+    stream_error: Str,
+}
+
+fn al_push_step_input(v: Vec<AlStepInput>, item: AlStepInput) -> Vec<AlStepInput> {
+    v.push(item);
+    return v;
+}
+
+struct AlLoopOutcome {
+    events_out: Vec<AlEvent>,
+    requests: Vec<AlRequest>,
+    finish_reason: Str,
+    total_usage: AlUsage,
+    steps_done: Vec<AlResponse>,
+}
+
+struct AlLoopResult {
+    ok: bool,
+    value: AlLoopOutcome,
+    error: Str,
+}
+
+fn al_loop_outcome_empty() -> AlLoopOutcome {
+    return AlLoopOutcome {
+        events_out: Vec::new(),
+        requests: Vec::new(),
+        finish_reason: al_s(""),
+        total_usage: al_usage_none(),
+        steps_done: Vec::new(),
+    };
+}
+
+fn al_push_request(v: Vec<AlRequest>, item: AlRequest) -> Vec<AlRequest> {
+    v.push(item);
+    return v;
+}
+
+// until script (TODO(G394)): kind 0 None, 1 steps_done length
+// >= n, 2 last step finish_reason == reason, 3 always true,
+// 4 always false.
+struct AlUntil {
+    kind: i64,
+    n: i64,
+    reason: Str,
+}
+
+fn al_until_eval(u: &AlUntil, steps_done: &Vec<AlResponse>) -> bool {
+    if u.kind == 1 { return len(steps_done) >= u.n; };
+    if u.kind == 2 {
+        if len(steps_done) == 0 { return false; };
+        return al_eq(steps_done[len(steps_done) - 1].finish_reason, u.reason);
+    };
+    if u.kind == 3 { return true; };
+    return false;
+}
+
+fn al_pending_str(response: &AlResponse, invalid: &Vec<AlToolInputError>) -> Str {
+    let cs: Vec<AlPendingCall> = al_pending_calls(response, invalid);
+    return al_pending2s(&cs);
+}
+
+fn al_execute_calls_str(calls: Str, tools: &Vec<AlLoopTool>) -> AlExecOut {
+    let cs: Vec<AlPendingCall> = al_s2pending(calls);
+    return al_execute_calls(&cs, tools);
+}
+
+fn al_until_eval_str(u: &AlUntil, steps: Str) -> bool {
+    let rs: Vec<AlResponse> = al_s2resps(steps);
+    return al_until_eval(u, &rs);
+}
+
+fn al_events_push_tool_result(events: Str, call: &AlToolCall, result: JsonT) -> Str {
+    return al_events_push(events, al_ev_tool_result(call.id, call.name, call.namespace_has, call.namespace, result, false, JsonT::JNull));
+}
+
+fn al_append_result_events(events: Str, calls: Str, results: &Vec<AlDispatchResult>) -> Str {
+    let n: i64 = al_pending_len(calls);
+    let out: Str = events;
+    let c: i64 = 0;
+    while c < n {
+        let p: AlPendingCall = al_pending_at(calls, c);
+        out = al_events_push_tool_result(out, &p.call, al_dispatch_result(&results[c]));
+        c = c + 1;
+    }
+    return out;
+}
+
+struct AlRequestStrResult {
+    ok: bool,
+    request: Str,
+    error: Str,
+}
+
+fn al_next_req_calls(req: &AlRequest, response: &AlResponse, calls: Str, results: &Vec<AlDispatchResult>) -> AlRequestResult {
+    let cs: Vec<AlPendingCall> = al_s2pending(calls);
+    return al_next_request(req, response, &cs, results);
+}
+
+fn al_next_request_str(req_s: Str, response: &AlResponse, calls: Str, results: &Vec<AlDispatchResult>) -> AlRequestStrResult {
+    let req: AlRequest = al_s2request(req_s);
+    let next: AlRequestResult = al_next_req_calls(&req, response, calls, results);
+    if !next.ok { return AlRequestStrResult { ok: false, request: al_s(""), error: next.error }; };
+    return AlRequestStrResult { ok: true, request: al_request2s(&next.request), error: al_s("") };
+}
+
+fn al_loop_error(message: Str) -> AlLoopResult {
+    return AlLoopResult { ok: false, value: al_loop_outcome_empty(), error: message };
+}
+
+fn al_loop_finish(events: Str, requests: Str, steps: Str, finish_reason: Str, total_usage: AlUsage) -> AlLoopResult {
+    return AlLoopResult {
+        ok: true,
+        value: AlLoopOutcome {
+            events_out: al_s2events(events),
+            requests: al_s2requests(requests),
+            finish_reason: finish_reason,
+            total_usage: total_usage,
+            steps_done: al_s2resps(steps),
+        },
+        error: al_s(""),
+    };
+}
+
+fn al_empty_events_s() -> Str {
+    let v: Vec<AlEvent> = Vec::new();
+    return al_events2s(&v);
+}
+
+fn al_empty_requests_s() -> Str {
+    let v: Vec<AlRequest> = Vec::new();
+    return al_requests2s(&v);
+}
+
+fn al_empty_resps_s() -> Str {
+    let v: Vec<AlResponse> = Vec::new();
+    return al_resps2s(&v);
+}
+
+fn al_request2s_take(r: AlRequest) -> Str {
+    return al_request2s(&r);
+}
+
+// Loop state packed as one Str: [req, events, requests,
+// steps, usage] (fn-size limit).
+struct AlLoopState {
+    req: Str,
+    events: Str,
+    requests: Str,
+    steps: Str,
+    total_usage: AlUsage,
+}
+
+fn al_state_encode(st: &AlLoopState) -> Str {
+    let items: Vec<JsonT> = Vec::new();
+    items = al_push_json(items, JsonT::JString(st.req));
+    items = al_push_json(items, JsonT::JString(st.events));
+    items = al_push_json(items, JsonT::JString(st.requests));
+    items = al_push_json(items, JsonT::JString(st.steps));
+    items = al_push_json(items, al_usage2j(&st.total_usage));
+    let arr: JsonT = JsonT::JArray(items);
+    return al_jtext(&arr);
+}
+
+fn al_state_decode(s: Str) -> AlLoopState {
+    let items: Vec<JsonT> = al_s2jsons(s);
+    return AlLoopState {
+        req: al_jstr(al_jat(&items, 0)),
+        events: al_jstr(al_jat(&items, 1)),
+        requests: al_jstr(al_jat(&items, 2)),
+        steps: al_jstr(al_jat(&items, 3)),
+        total_usage: al_j2usage(al_jat(&items, 4)),
+    };
+}
+
+fn al_loop_finish_state(state: Str, finish_reason: Str) -> AlLoopResult {
+    let st: AlLoopState = al_state_decode(state);
+    return al_loop_finish(st.events, st.requests, st.steps, finish_reason, st.total_usage);
+}
+
+// action: 0 continue, 1 done, 2 error.
+struct AlRunStepOut {
+    action: i64,
+    error: Str,
+    state: Str,
+    finish_reason: Str,
+}
+
+fn al_run_step_out(action: i64, error: Str, st: &AlLoopState, finish_reason: Str) -> AlRunStepOut {
+    return AlRunStepOut {
+        action: action,
+        error: error,
+        state: al_state_encode(st),
+        finish_reason: finish_reason,
+    };
+}
+
+fn al_run_step(state_s: Str, tools: &Vec<AlLoopTool>, step: &AlStepInput, until: &AlUntil) -> AlRunStepOut {
+    let st: AlLoopState = al_state_decode(state_s);
+    let no_parts: Vec<AlPart> = Vec::new();
+    let content: Str = al_parts2s(&no_parts);
+    let e: i64 = 0;
+    while e < len(step.events) {
+        if step.events[e].kind == 1 {
+            content = al_content_push_text(content, step.events[e].text);
+        } else if step.events[e].kind == 2 {
+            content = al_content_push_call(content, step.events[e].call);
+        };
+        e = e + 1;
+    }
+    let response: AlResponse = AlResponse { message: al_assistant_str(content), finish_reason: step.finish_reason, usage: al_usage_copy(&step.usage) };
+    st.total_usage = al_add_usage(st.total_usage, al_usage_copy(&step.usage));
+    let steps_v: Vec<AlResponse> = al_s2resps(st.steps);
+    steps_v = al_push_resp(steps_v, al_response_copy(&response));
+    st.steps = al_resps2s(&steps_v);
+    let evs: Vec<AlEvent> = al_s2events(st.events);
+    evs = al_push_event(evs, al_ev_step_start());
+    let ei: i64 = 0;
+    while ei < len(step.events) {
+        evs = al_push_event(evs, al_event_copy(&step.events[ei]));
+        ei = ei + 1;
+    }
+    evs = al_push_event(evs, al_ev_step_finish(step.finish_reason, al_usage_copy(&step.usage)));
+    let req: AlRequest = al_s2request(st.req);
+    let reqs: Vec<AlRequest> = al_s2requests(st.requests);
+    reqs = al_push_request(reqs, al_request_copy(&req));
+    st.requests = al_requests2s(&reqs);
+    let calls: Str = al_pending_str(&response, &step.invalid);
+    let stop: bool = al_eq(step.finish_reason, al_s("length")) || al_pending_len(calls) == 0;
+    if !stop && until.kind != 0 { stop = al_until_eval_str(until, st.steps); };
+    if stop {
+        evs = al_push_event(evs, al_ev_finish(step.finish_reason, al_usage_copy(&st.total_usage)));
+        st.events = al_events2s(&evs);
+        return al_run_step_out(1, al_s(""), &st, step.finish_reason);
+    };
+    let exec_out: AlExecOut = al_execute_calls_str(calls, tools);
+    if exec_out.failure_has {
+        st.events = al_events2s(&evs);
+        return al_run_step_out(2, exec_out.failure, &st, step.finish_reason);
+    };
+    let cs: Vec<AlPendingCall> = al_s2pending(calls);
+    let ci: i64 = 0;
+    while ci < len(cs) {
+        evs = al_push_event(evs, al_ev_tool_result(cs[ci].call.id, cs[ci].call.name, cs[ci].call.namespace_has, cs[ci].call.namespace, al_dispatch_result(&exec_out.results[ci]), false, JsonT::JNull));
+        ci = ci + 1;
+    }
+    st.events = al_events2s(&evs);
+    let next: AlRequestStrResult = al_next_request_str(st.req, &response, calls, &exec_out.results);
+    if !next.ok {
+        return al_run_step_out(2, next.error, &st, step.finish_reason);
+    };
+    st.req = next.request;
+    return al_run_step_out(0, al_s(""), &st, step.finish_reason);
+}
+
+fn al_initial_state(initial: AlRequest) -> Str {
+    let st0: AlLoopState = AlLoopState {
+        req: al_request2s_take(initial),
+        events: al_empty_events_s(),
+        requests: al_empty_requests_s(),
+        steps: al_empty_resps_s(),
+        total_usage: al_usage_none(),
+    };
+    return al_state_encode(&st0);
+}
+
+fn al_run_loop_rec(state_s: Str, tools: &Vec<AlLoopTool>, steps: &Vec<AlStepInput>, until: &AlUntil, idx: i64) -> AlLoopResult {
+    if idx >= len(steps) {
+        return al_loop_error(al_s("The stream ended without a finish event."));
+    };
+    if steps[idx].stream_error_has {
+        return al_loop_error(steps[idx].stream_error);
+    };
+    let out: AlRunStepOut = al_run_step(state_s, tools, &steps[idx], until);
+    return al_run_loop_dispatch(out, tools, steps, until, idx);
+}
+
+fn al_run_loop_dispatch(out: AlRunStepOut, tools: &Vec<AlLoopTool>, steps: &Vec<AlStepInput>, until: &AlUntil, idx: i64) -> AlLoopResult {
+    if out.action == 2 { return al_loop_error(out.error); };
+    if out.action == 1 { return al_loop_finish_state(out.state, out.finish_reason); };
+    return al_run_loop_rec(out.state, tools, steps, until, idx + 1);
+}
+
+fn al_run_loop(initial: AlRequest, tools: &Vec<AlLoopTool>, steps: &Vec<AlStepInput>, until: &AlUntil) -> AlLoopResult {
+    return al_run_loop_rec(al_initial_state(initial), tools, steps, until, 0);
+}
+
+// ---------- ai.text ----------
+
+struct AlTextResult {
+    ok: bool,
+    value: Str,
+    err_kind: Str,
+    err_msg: Str,
+}
+
+fn al_text_answer(built: bool, has_tools: bool, has_tool_choice: bool, has_tool_messages: bool, finish_reason: Str, raw_has: bool, raw: Str, partial: Str) -> AlTextResult {
+    if built || has_tools || has_tool_choice || has_tool_messages {
+        return AlTextResult { ok: false, value: al_s(""), err_kind: al_s("InvalidRequest"), err_msg: al_s("ai.text does not accept tools; use ai.generate instead") };
+    };
+    if al_eq(finish_reason, al_s("stop")) {
+        return AlTextResult { ok: true, value: partial, err_kind: al_s(""), err_msg: al_s("") };
+    };
+    let message: Str = al_cat(al_s("Incomplete response: "), finish_reason);
+    if raw_has && al_eq(raw, al_s("refusal")) { message = al_s("The model refused"); };
+    return AlTextResult { ok: false, value: al_s(""), err_kind: al_s("Incomplete"), err_msg: message };
+}
+
+// ---------- canonical JSON (shared with the harness) ----------
+
+fn al_json_canon_arr(items: &Vec<JsonT>) -> Str {
+    let s: Str = al_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, al_json_canon(&items[i]));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("]"));
+}
+
+fn al_json_canon_obj(fields: &Vec<JsonTField>) -> Str {
+    let s: Str = al_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { s = al_cat(s, al_s(",")); };
+        s = al_cat(s, jsong_esc(fields[i].key));
+        s = al_cat(s, al_s(":"));
+        s = al_cat(s, al_json_canon(&fields[i].value));
+        i = i + 1;
+    }
+    return al_cat(s, al_s("}"));
+}
+
+fn al_json_canon(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { al_s("null") },
+        JsonT::JBool(b) => { if b { al_s("true") } else { al_s("false") } },
+        JsonT::JNumber(n) => { al_cat(al_s("num:"), n) },
+        JsonT::JString(s) => { al_cat3(al_s("str:\""), jsong_esc(s), al_s("\"")) },
+        JsonT::JArray(items) => { al_json_canon_arr(&items) },
+        JsonT::JObject(fields) => { al_json_canon_obj(&fields) }
+    };
+}

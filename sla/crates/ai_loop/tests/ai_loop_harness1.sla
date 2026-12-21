@@ -1,0 +1,12 @@
+// Differential harness part 1 for ai_loop (see ai_loop_cases.sla).
+@import "../src/ai_loop.sla"
+@import "ai_loop_cases.sla"
+
+fn main() -> i32 {
+    run_ctor_cases();
+    run_pending_cases();
+    run_step_cases();
+    run_usage_cases();
+    run_collect_cases();
+    return 0;
+}

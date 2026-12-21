@@ -1,0 +1,4 @@
+name = "ai_loop"
+deps = ["str_util", "float_bits_util", "json", "tool_updates"]
+entry = "src/ai_loop.sla"
+oracle = "lib/ai_loop.ml"
