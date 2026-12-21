@@ -209,15 +209,15 @@ def main():
                 if m.group(1) not in seen_imp:
                     seen_imp.add(m.group(1)); imports.append(f'@import "{m.group(1)}"')
         body = '\n'.join(stripped[p] for p in files)
-        # dedupe extern decls + drop sa_std conflicts
+        # dedupe extern decls by name + drop sa_std conflicts
         seen_extern = set(); lines = []
         for line in body.split('\n'):
             s = line.strip()
-            if s.startswith('extern "C" fn ') or s.startswith('@extern '):
-                if s in seen_extern: continue
-                seen_extern.add(s)
-                m = re.match(r'extern "C" fn ([A-Za-z_]\w*)', s)
-                if m and m.group(1) in std_extern_names: continue
+            m = re.match(r'extern (?: "C" )?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
+            if m:
+                if m.group(1) in seen_extern: continue
+                seen_extern.add(m.group(1))
+                if m.group(1) in std_extern_names: continue
             lines.append(line)
         body = '\n'.join(lines)
         chunks = ['\n'.join(imports), types_text, '\n'.join(stubs), body]

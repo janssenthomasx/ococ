@@ -120,10 +120,11 @@ def main():
         lines = []
         for line in chunk.split('\n'):
             s = line.strip()
-            if s.startswith('extern "C" fn ') or s.startswith('@extern '):
-                if s in seen_extern:
+            m = re.match(r'extern (?: "C" )?fn ([A-Za-z_]\w*)', s) or re.match(r'@extern ([A-Za-z_]\w*)', s)
+            if m:
+                if m.group(1) in seen_extern:
                     continue
-                seen_extern.add(s)
+                seen_extern.add(m.group(1))
             lines.append(line)
         deduped.append('\n'.join(lines))
     chunks = deduped

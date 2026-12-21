@@ -4,70 +4,6 @@
 
 
 
-fn ce_store_push_shell(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, id: Str) -> i64 {
-    return ce_store_push_shell2(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, id);
-}
-
-
-fn ce_msg_new_impl(id: Str, kind: CeMsgKind, time_created: i64) -> CeMessage {
-    return CeMessage {
-        base: CeBase { id: id, metadata: None, time_created: time_created },
-        kind: kind,
-        text: str_empty(),
-        agent: str_empty(),
-        model: ce_empty_model(),
-        tokens: None,
-        error: None,
-        cost: None,
-        reason: str_empty(),
-        status: ce_default_status(),
-        dir: str_empty(),
-        skill_name: str_empty(),
-        command: str_empty(),
-        shell_output: str_empty(),
-        has_shell_output: false,
-    };
-}
-
-fn ce_session_new_impl(id: Str) -> CeSession {
-    return CeSession {
-        id: id,
-        parent_id: None,
-        agent: None,
-        model: None,
-        title: None,
-        loc_dir: ce_s("/work"),
-        loc_ws: None,
-        metadata: None,
-        revert_msg: None,
-        time_updated: 0,
-        time_busy: None,
-        time_idle: None,
-        time_archived: None,
-        msgs_idx: -1,
-        gen: 0,
-    };
-}
-
-fn ce_call_ok_impl(text: Str) -> CeCallResult {
-    let deltas: Vec<Str> = Vec::new();
-    let native_messages: Vec<Json> = Vec::new();
-    return CeCallResult {
-        kind: 0,
-        text: text,
-        usage: None,
-        error: sr_provider_error(
-            sr_message_error(str_empty(), str_empty(), None, None),
-            None, None, false, None, None, None),
-        raise_msg: str_empty(),
-        deltas: deltas,
-        native_messages: native_messages,
-        reenter: 0,
-        swap: 0,
-        swap_idx: -1,
-        bg_set: -1,
-    };
-}
 
 
 
@@ -82,65 +18,29 @@ fn ce_call_ok_impl(text: Str) -> CeCallResult {
 
 
 
-fn ce_msgs_push_shell_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, idx: i64, id: Str) -> i64 {
-    let mi: i64 = ce_session_msgs_ensure(d9, &a1.sessions[idx]);
-    d9.session_msgs[mi].push(ce_msg_new(id, CeMsgKind::User, b.now));
-    return len(d9.session_msgs[mi]) - 1;
-}
 
-fn ce_clone_message_impl(m: &CeMessage) -> CeMessage {
-    return CeMessage {
-        base: CeBase {
-            id: m.base.id,
-            metadata: ce_clone_opt_fields(m.base.metadata),
-            time_created: m.base.time_created,
-        },
-        kind: m.kind,
-        text: m.text,
-        agent: m.agent,
-        model: m.model,
-        tokens: m.tokens,
-        error: m.error,
-        cost: m.cost,
-        reason: m.reason,
-        status: ce_clone_status(&m.status),
-        dir: m.dir,
-        skill_name: m.skill_name,
-        command: m.command,
-        shell_output: m.shell_output,
-        has_shell_output: m.has_shell_output,
-    };
-}
 
-fn ce_entry_wrap_impl(is_comp: bool, m: &CeMessage) -> CeEntry {
-    return CeEntry { is_comp: is_comp, msg: ce_clone_message_impl(m) };
-}
 
-fn ce_entries_of_history_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, msgs: &Vec<CeMessage>) -> Vec<CeEntry> {
-    let out: Vec<CeEntry> = Vec::new();
-    let i: i64 = 0;
-    while i < len(msgs) {
-        ce_entry_of_message_into(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, &out, &msgs[i]);
-        i = i + 1;
-    }
-    return out;
-}
 
-fn ce_clone_entry_impl(e: &CeEntry) -> CeEntry {
-    return CeEntry { is_comp: e.is_comp, msg: ce_clone_message_impl(&e.msg) };
-}
 
-fn ce_entries_push_impl(out: &Vec<CeEntry>, e: &CeEntry) {
-    out.push(e);
-}
 
-fn ce_msgs_push_impl(out: &Vec<CeMessage>, m: &CeMessage) {
-    out.push(m);
-}
 
-fn ce_fields_push_impl(out: &Vec<JsonField>, f: &JsonField) {
-    out.push(JsonField { key: f.key, value: ce_clone_json(&f.value) });
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 fn ce_clone_completed_impl(c: &CeCompleted) -> CeCompleted {
     return CeCompleted {
@@ -153,321 +53,75 @@ fn ce_clone_completed_impl(c: &CeCompleted) -> CeCompleted {
     };
 }
 
-fn ce_clone_status_impl(status: &CeCompStatus) -> CeCompStatus {
-    return match status {
-        CeCompStatus::Running(summary) => { CeCompStatus::Running(summary) },
-        CeCompStatus::Completed(c) => {
-            CeCompStatus::Completed(ce_clone_completed_impl(&c))
-        },
-        CeCompStatus::Failed(f) => {
-            CeCompStatus::Failed(CeFailed {
-                error: f.error,
-                cost: f.cost,
-                tokens: f.tokens,
-            })
-        }
-    };
-}
-
-fn ce_summary_ctx_shell_impl(session_id: Str, agent: Str, lead: Str, prompt: Str, budget: i64, limit: CeLimit, model: SrModelRef, overhead: i64, system: Vec<Str>, tools: Vec<Str>, measured: Option<CeEstimate>, trigger: CeTrigger) -> CeSummaryCtx {
-    return CeSummaryCtx {
-        session_id: session_id,
-        agent: agent,
-        without_tail_is_window: true,
-        lead: lead,
-        prompt: prompt,
-        budget: budget,
-        limit: limit,
-        model: model,
-        overhead: overhead,
-        system: system,
-        tools: tools,
-        measured: measured,
-        trigger: trigger,
-    };
-}
-
-fn ce_ctx_assign_entries_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, src: &Vec<CeEntry>) {
-    d4.ctx_entries = ce_clone_entries(src);
-}
-
-fn ce_ctx_assign_window_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, src: &Vec<CeMessage>) {
-    d5.ctx_window = ce_clone_msgs(src);
-}
-
-fn ce_ctx_assign_without_tail_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, src: &Vec<CeMessage>) {
-    d6.ctx_without_tail = ce_clone_msgs(src);
-}
-
-fn ce_ctx_assign_tail_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, src: &Vec<CeEntry>) {
-    d7.ctx_tail_entries = ce_clone_entries(src);
-}
 
 
 
-fn ce_select_shell_impl() -> CeSelectResult {
-    return CeSelectResult { has: false, which: 2, request: Vec::new() };
-}
 
-fn ce_select_fill_impl(sel: &CeSelectResult, has: bool, which: i64, src: &Vec<CeMessage>) {
-    sel.has = has;
-    sel.which = which;
-    if has {
-        sel.request = ce_clone_msgs(src);
-    } else {
-        sel.request = Vec::new();
-    };
-}
 
-fn ce_native_result_shell_impl() -> CeNativeResult {
-    return CeNativeResult {
-        ok: false,
-        acquired: CeAcquired { text: str_empty(), native_messages: None, metadata: Vec::new() },
-        error: ce_cannot_reduce(),
-    };
-}
 
-fn ce_native_result_fill_impl(res: &CeNativeResult, ok: bool, error: SrMessageError) {
-    res.ok = ok;
-    res.acquired = CeAcquired { text: str_empty(), native_messages: None, metadata: Vec::new() };
-    res.error = error;
-}
 
-fn ce_native_result_ok_impl(res: &CeNativeResult, outcome: &CeCallOutcome) {
-    res.ok = true;
-    res.acquired = CeAcquired {
-        text: str_empty(),
-        native_messages: Some(ce_clone_json_vec(&outcome.native_messages)),
-        metadata: Vec::new(),
-    };
-    res.error = outcome.error.error;
-}
 
-fn ce_native_set_text_impl(st: &CeNativeState, a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, text: Str) {
-    let m: CeMessage = ce_user_msg(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, text);
-    st.messages = Vec::new();
-    ce_msgs_push(&st.messages, &m);
-}
 
-fn ce_json_push_impl(out: &Vec<Json>, j: &Json) {
-    out.push(j);
-}
 
-fn ce_held_clone_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, held_idx: i64) -> CeHeld {
-    return b.held_arena[held_idx];
-}
 
-fn ce_held_acquire_shell_impl() -> CeHeldAcquire {
-    return CeHeldAcquire {
-        has: false,
-        acquired: CeAcquired { text: str_empty(), native_messages: None, metadata: Vec::new() },
-    };
-}
 
-fn ce_held_acquire_fill_impl(res: &CeHeldAcquire, has: bool, text: Str, metadata: &Vec<JsonField>) {
-    res.has = has;
-    let meta: Vec<JsonField> = Vec::new();
-    let i: i64 = 0;
-    while i < len(metadata) {
-        ce_fields_push(&meta, &metadata[i]);
-        i = i + 1;
-    }
-    res.acquired = CeAcquired {
-        text: text,
-        native_messages: None,
-        metadata: meta,
-    };
-}
 
-fn ce_acquire_shell_impl() -> CeAcquireState {
-    return CeAcquireState {
-        has: false,
-        failed: false,
-        error: ce_nothing_to_compact(),
-        acquired: CeAcquired { text: str_empty(), native_messages: None, metadata: Vec::new() },
-    };
-}
 
-fn ce_acquire_from_held_impl(acq: &CeAcquireState, from_held: &CeHeldAcquire) {
-    acq.has = true;
-    acq.acquired = CeAcquired {
-        text: from_held.acquired.text,
-        native_messages: None,
-        metadata: ce_clone_fields(&from_held.acquired.metadata),
-    };
-}
 
-fn ce_acquire_from_native_impl(acq: &CeAcquireState, result: &CeNativeResult) {
-    acq.has = true;
-    acq.acquired = CeAcquired {
-        text: result.acquired.text,
-        native_messages: ce_clone_opt_json_vec(&result.acquired.native_messages),
-        metadata: ce_clone_fields(&result.acquired.metadata),
-    };
-}
 
-fn ce_acquire_from_summary_impl(acq: &CeAcquireState, summary: Str, keep_id: Option<Str>) {
-    let metadata: Vec<JsonField> = Vec::new();
-    let has_keep: bool = match keep_id { Some(s) => { true }, None => { false } };
-    if has_keep {
-        metadata.push(JsonField { key: ce_s("keepID"), value: Json::Text(ce_unwrap_str(keep_id)) });
-    };
-    acq.has = true;
-    acq.acquired = CeAcquired { text: summary, native_messages: None, metadata: metadata };
-}
 
-fn ce_completed_status_impl(d8: &CeD8, d9: &CeD9, acq: &CeAcquireState, model: Option<SrModelRef>, credential_id: Option<Str>, spent: &CeSpent) -> CeCompStatus {
-    let native_idx: i64 = -1;
-    let has_native: bool = match acq.acquired.native_messages { Some(v) => { true }, None => { false } };
-    if has_native {
-        native_idx = ce_native_payload_push(d8, d9, ce_clone_opt_json_vec(&acq.acquired.native_messages));
-    };
-    return CeCompStatus::Completed(CeCompleted {
-        model: model,
-        credential_id: credential_id,
-        native_idx: native_idx,
-        summary: acq.acquired.text,
-        cost: ce_spent_cost(spent),
-        tokens: ce_spent_tokens(spent),
-    });
-}
 
-fn ce_native_payload_push_impl(d8: &CeD8, d9: &CeD9, native_messages: Option<Vec<Json>>) -> i64 {
-    d8.native_payloads.push(CeNativePayload {
-        native_messages: native_messages,
-        native_extra: Vec::new(),
-    });
-    return len(d8.native_payloads) - 1;
-}
 
-fn ce_native_payload_clear_extra_impl(d8: &CeD8, d9: &CeD9, idx: i64) -> i64 {
-    let payload: CeNativePayload = CeNativePayload {
-        native_messages: ce_clone_opt_json_vec(&d8.native_payloads[idx].native_messages),
-        native_extra: Vec::new(),
-    };
-    d8.native_payloads.push(payload);
-    return len(d8.native_payloads) - 1;
-}
 
-fn ce_spent_new_impl() -> CeSpent {
-    return CeSpent {
-        has: false,
-        total: Recorded { tokens: MsgTokens { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 }, cost: 0 },
-        calls: Vec::new(),
-    };
-}
 
-fn ce_json_obj_push_impl(out: &Vec<Json>, fields: &Vec<JsonField>) {
-    out.push(Json::Obj(ce_clone_fields(fields)));
-}
 
-fn ce_fields_push_text_impl(out: &Vec<JsonField>, key: Str, text: Str) {
-    out.push(JsonField { key: key, value: Json::Text(text) });
-}
 
-fn ce_held_new_push_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, window: Option<CeIdleWindow>, first_id: Option<Str>, keep_id: Str, fingerprint: Str, tail_limit: i64, failures: i64) -> i64 {
-    b.held_arena.push(CeHeld {
-        idle: window,
-        first_id: first_id,
-        keep_id: keep_id,
-        fingerprint: fingerprint,
-        tail_limit: tail_limit,
-        failures: failures,
-        usage: Vec::new(),
-        result: CeHeldResult {
-            state: 0,
-            summary: str_empty(),
-            metadata: Vec::new(),
-            error: sr_message_error(str_empty(), str_empty(), None, None),
-        },
-        cancelled: false,
-        thread_done: false,
-    });
-    return len(b.held_arena) - 1;
-}
 
-fn ce_held_set_result_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, held_idx: i64, result: &CeHeldResult) {
-    b.held_arena[held_idx].result = CeHeldResult {
-        state: result.state,
-        summary: result.summary,
-        metadata: ce_clone_fields(&result.metadata),
-        error: result.error,
-    };
-}
 
-fn ce_held_set_error_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, held_idx: i64, error: SrMessageError) {
-    b.held_arena[held_idx].result = CeHeldResult {
-        state: 2,
-        summary: str_empty(),
-        metadata: Vec::new(),
-        error: error,
-    };
-}
 
-fn ce_held_set_usage_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, held_idx: i64, usage: &Vec<Recorded>) {
-    let out: Vec<Recorded> = Vec::new();
-    let i: i64 = 0;
-    while i < len(usage) {
-        out.push(usage[i]);
-        i = i + 1;
-    }
-    b.held_arena[held_idx].usage = out;
-}
 
-fn ce_bg_outcome_shell_impl() -> CeBgOutcome {
-    return CeBgOutcome {
-        result: CeHeldResult {
-            state: 0,
-            summary: str_empty(),
-            metadata: Vec::new(),
-            error: sr_message_error(str_empty(), str_empty(), None, None),
-        },
-        usage: Vec::new(),
-    };
-}
 
-fn ce_bg_outcome_fill_impl(out: &CeBgOutcome, state: i64, summary: Str, metadata: &Vec<JsonField>, error: SrMessageError, usage: &Vec<Recorded>) {
-    out.result = CeHeldResult {
-        state: state,
-        summary: summary,
-        metadata: ce_clone_fields(metadata),
-        error: error,
-    };
-    let usage_out: Vec<Recorded> = Vec::new();
-    let i: i64 = 0;
-    while i < len(usage) {
-        usage_out.push(usage[i]);
-        i = i + 1;
-    }
-    out.usage = usage_out;
-}
 
-fn ce_session_shell_rec(depth: i64, id: Str) -> CeSession {
-    if depth > 0 {
-        return ce_session_shell_rec(depth - 1, id);
-    }
-    let s: CeSession = ce_session_new(id);
-    // The byte loop keeps this constructor above the backend
-    // inlining threshold; gen is overwritten by the caller.
-    let i: i64 = 0;
-    let acc: i64 = 0;
-    while i < id.len {
-        acc = acc + str_byte(id, i);
-        acc = acc * 31 + i;
-        i = i + 1;
-    }
-    s.gen = acc;
-    s.msgs_idx = -1;
-    s.time_updated = 0;
-    s.time_busy = None;
-    s.time_idle = None;
-    s.time_archived = None;
-    return s;
-}
 
-fn ce_sessions_push_impl(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, s: &CeSession) {
-    a1.sessions.push(s);
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
