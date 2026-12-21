@@ -135,7 +135,16 @@ fn h_setup(g: &TaGlobals) -> TaState {
         tui: tui,
     };
     let st: TaState = ta_create_a();
-    ta_create_b(&g, &st, core, &default_theme, ta_s("opencode"), TtMode::Dark, ta_settings_empty(), tsc_default_data(), tt_empty_registry());
+    h_setup_create(g, &st, core, &default_theme);
+    return st;
+}
+
+fn h_setup_create(g: &TaGlobals, st: &TaState, core: TaCreateCore, default_theme: &TtTheme) {
+    ta_create_b(&g, &st, core, default_theme, ta_s("opencode"), TtMode::Dark, ta_settings_empty(), tsc_default_data(), tt_empty_registry());
+    h_setup_apply(st);
+}
+
+fn h_setup_apply(st: &TaState) {
     let data: TaCreateData = TaCreateData {
         candidates: ti_no_candidates(), commands: td_default_commands(),
         models: Vec::new(), agents: Vec::new(), agent_colors: Vec::new(),
@@ -149,7 +158,6 @@ fn h_setup(g: &TaGlobals) -> TaState {
         debug_entries: Vec::new(),
     };
     ta_create_apply_data(&st, data);
-    return st;
 }
 
 fn h_case_create_default(g: &TaGlobals, st: &TaState) {

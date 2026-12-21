@@ -1508,7 +1508,6 @@ struct TaBLists {
     agent_colors: Vec<TaStrOptPair>,
     sessions: Vec<TdSessionEntry>,
     session_pinned: Vec<Str>,
-    catalog: CnCatalog,
 }
 
 struct TaCLists {
@@ -1578,6 +1577,7 @@ struct TaState {
     scalars: RefCell<TaScalars>,
     lists_a: RefCell<TaALists>,
     lists_b: RefCell<TaBLists>,
+    catalog: RefCell<CnCatalog>,
     lists_c: RefCell<TaCLists>,
     lists_d: RefCell<TaDLists>,
     lists_e: RefCell<TaELists>,
@@ -3155,7 +3155,7 @@ fn ta_lists_b_blank() -> TaBLists {
         candidates: ti_no_candidates(), commands: Vec::new(),
         models: Vec::new(), agents: Vec::new(),
         agent_colors: Vec::new(), sessions: Vec::new(),
-        session_pinned: Vec::new(), catalog: cn_cat_new(),
+        session_pinned: Vec::new(),
     };
 }
 
@@ -3280,7 +3280,8 @@ fn ta_create_apply_composer(st: &TaState, has_composer: bool, composer: TsbCompo
 }
 
 fn ta_create_apply_data(st: &TaState, data: TaCreateData) {
-    ta_create_data(st, data.candidates, data.commands, data.models, data.agents, data.agent_colors, data.sessions, data.session_pinned, data.catalog);
+    ta_create_data(st, data.candidates, data.commands, data.models, data.agents, data.agent_colors, data.sessions, data.session_pinned);
+    ta_set_catalog(st, data.catalog);
     ta_create_data_b(st, data.variants, data.model_variants, data.mcp_servers, data.skills, data.has_usage_view, data.usage_view, data.usage_lines, data.debug_entries);
     (*st.scalars).plugin_failed = data.plugin_failed;
     (*st.scalars).session_all_projects = data.session_all_projects;
@@ -3299,6 +3300,7 @@ fn ta_create_shell() -> TaState {
     let c_scalars: TaCell_scalars = ta_cell_scalars();
     let c_lists_a: TaCell_lists_a = ta_cell_lists_a();
     let c_lists_b: TaCell_lists_b = ta_cell_lists_b();
+    let c_catalog: TaCell_catalog = ta_cell_catalog();
     let c_lists_c: TaCell_lists_c = ta_cell_lists_c();
     let c_lists_d: TaCell_lists_d = ta_cell_lists_d();
     let c_lists_e: TaCell_lists_e = ta_cell_lists_e();
@@ -3324,7 +3326,7 @@ fn ta_create_shell() -> TaState {
         wf: c_wf.cell,
         scalars: c_scalars.cell,
         lists_a: c_lists_a.cell,
-        lists_b: c_lists_b.cell,
+        lists_b: c_lists_b.cell, catalog: c_catalog.cell,
         lists_c: c_lists_c.cell,
         lists_d: c_lists_d.cell,
         lists_e: c_lists_e.cell,
@@ -3365,6 +3367,9 @@ fn ta_cell_scalars() -> TaCell_scalars { return TaCell_scalars { cell: RefCell::
 
 struct TaCell_lists_a { cell: RefCell<TaALists> }
 fn ta_cell_lists_a() -> TaCell_lists_a { return TaCell_lists_a { cell: RefCell::new(ta_lists_a_blank()) }; }
+
+struct TaCell_catalog { cell: RefCell<CnCatalog> }
+fn ta_cell_catalog() -> TaCell_catalog { return TaCell_catalog { cell: RefCell::new(cn_cat_new()) }; }
 
 struct TaCell_lists_b { cell: RefCell<TaBLists> }
 fn ta_cell_lists_b() -> TaCell_lists_b { return TaCell_lists_b { cell: RefCell::new(ta_lists_b_blank()) }; }
@@ -3491,7 +3496,7 @@ fn ta_create_input(g: &TaGlobals, st: &TaState, width: i64) {
     (*st.input) = ti_create(ta_max(1, width - 3), false, history);
 }
 
-fn ta_create_data(st: &TaState, candidates: TiCandidates, commands: Vec<TdCommand>, models: Vec<TdModelEntry>, agents: Vec<TaStrOptPair>, agent_colors: Vec<TaStrOptPair>, sessions: Vec<TdSessionEntry>, session_pinned: Vec<Str>, catalog: CnCatalog) {
+fn ta_create_data(st: &TaState, candidates: TiCandidates, commands: Vec<TdCommand>, models: Vec<TdModelEntry>, agents: Vec<TaStrOptPair>, agent_colors: Vec<TaStrOptPair>, sessions: Vec<TdSessionEntry>, session_pinned: Vec<Str>) {
     (*st.lists_b).candidates = candidates;
     (*st.lists_b).commands = commands;
     (*st.lists_b).models = models;
@@ -3499,7 +3504,6 @@ fn ta_create_data(st: &TaState, candidates: TiCandidates, commands: Vec<TdComman
     (*st.lists_b).agent_colors = agent_colors;
     (*st.lists_b).sessions = sessions;
     (*st.lists_b).session_pinned = session_pinned;
-    (*st.lists_b).catalog = catalog;
 }
 
 fn ta_create_data_b(st: &TaState, variants: Vec<Str>, model_variants: Vec<TaStrListPair>, mcp_servers: Vec<TgMcpServer>, skills: TgSkillLoad, has_usage_view: bool, usage_view: TgUsageView, usage_lines: Vec<Str>, debug_entries: Vec<TgDebugEntry>) {
@@ -3742,7 +3746,7 @@ fn ta_set_session_prefs(st: &TaState, pinned: Vec<Str>, tabs_enabled: bool) {
 }
 
 fn ta_set_catalog(st: &TaState, catalog: CnCatalog) {
-    (*st.lists_b).catalog = catalog;
+    (*st.catalog) = catalog;
 }
 
 fn ta_set_variants(st: &TaState, variants: Vec<Str>, variant_current: Option<Str>) {
