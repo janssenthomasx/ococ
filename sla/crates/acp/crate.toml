@@ -1,4 +1,10 @@
 name = "acp"
-version = "0.1.0"
+deps = ["str_util", "json", "filename_util", "unicode_norm"]
 entry = "src/acp.sla"
-deps = ["str_util", "json", "generation", "float_bits_util", "message"]
+oracle = "tests/acp_oracle.ml (real lib/acp.ml + real lib/json.ml, lib/message.ml, lib/session.ml, lib/unicode_norm.ml over permission/session_store/session_deep/sqlite_store/tool_patch/tool_edit/catalog_fetch stub faces)"
+# Crate-level fn-size raise per xiaomao ruling relay 74991
+# (sla/GAPS.md AD4-acp-4): 103 unit functions over the default
+# 5000-instruction guard, max h_history_messages 119210.
+# Native leg, self-check legs and bear-SA rerun all use these.
+fn_size_error = 150000
+sa_max_source_bytes = 536870912
