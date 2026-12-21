@@ -1,0 +1,1868 @@
+// server_gap differential harness: mirrors server_gap_oracle.ml
+// case for case (S1 segment).
+
+@import "../src/server_gap.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(id: Str) { str_println(str_cat(h_lit("case "), id)); }
+fn h_line(s: Str) { str_println(s); }
+fn h_bool(b: bool) -> Str { if b { return h_lit("true"); }; return h_lit("false"); }
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(h_lit("+"), h_esc(s)) },
+        None => { h_lit("-") }
+    };
+}
+fn h_i64(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn h_find_sub(s: Str, needle: Str) -> i64 {
+    let i: i64 = 0;
+    while i + sg_len(needle) <= sg_len(s) {
+        if sg_starts_with(sg_sub(s, i, sg_len(s) - i), needle) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn h_mask_ref(body: Str) -> Str {
+    let marker: Str = sg_lit("\"ref\":\"err_");
+    let idx: i64 = h_find_sub(body, marker);
+    if idx < 0 { return body; };
+    let start: i64 = idx + sg_len(marker);
+    if start + 8 > sg_len(body) { return body; };
+    return sg_cat3(sg_sub(body, 0, start), sg_lit("XXXXXXXX"), sg_sub(body, start + 8, sg_len(body) - start - 8));
+}
+
+fn h_is_alnum(byte: i64) -> bool {
+    if byte >= 48 && byte <= 57 { return true; };
+    if byte >= 65 && byte <= 90 { return true; };
+    if byte >= 97 && byte <= 122 { return true; };
+    return false;
+}
+
+fn h_mask_cred(text: Str) -> Str {
+    let marker: Str = sg_lit("cred_");
+    let out: Str = sg_lit("");
+    let i: i64 = 0;
+    while i < sg_len(text) {
+        if sg_starts_with(sg_sub(text, i, sg_len(text) - i), marker) {
+            let j: i64 = i + 5;
+            while j < sg_len(text) && h_is_alnum(sg_byte(text, j)) { j = j + 1; };
+            out = sg_cat(out, sg_lit("cred(len="));
+            out = sg_cat(out, sg_i64_s(j - i - 5));
+            out = sg_cat(out, sg_lit(")"));
+            i = j;
+        } else {
+            out = sg_cat(out, sg_sub(text, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn h_resp(r: SgResponse) -> Str {
+    let headers: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(r.headers) {
+        if i > 0 { headers = str_cat(headers, h_lit(";")); };
+        let hvalue: Str = r.headers[i].value;
+        if sg_eq(r.headers[i].key, h_lit("location")) && sg_len(hvalue) > 7 && sg_eq(sg_sub(hvalue, 0, 7), h_lit("/#pair=")) {
+            hvalue = str_cat(h_lit("/#pair="), h_code_shape(sg_sub(hvalue, 7, sg_len(hvalue) - 7)));
+        };
+        headers = str_cat(headers, str_cat(str_cat(r.headers[i].key, h_lit("=")), h_esc(hvalue)));
+        i = i + 1;
+    }
+    return str_cat(str_cat(str_cat(str_cat(h_lit("status="), h_i64(r.status)), h_lit(" headers=[")), str_cat(headers, h_lit("] body="))), h_esc(h_mask_ref(r.body)));
+}
+
+fn h_req(method_: Str, path: Str, query: Vec<SgPair>, headers: Vec<SgPair>, body: Str) -> SgRequest {
+    return SgRequest { method_: method_, path: path, query: query, headers: headers, body: body };
+}
+
+fn h_simple_req() -> SgRequest {
+    return h_req(h_lit("GET"), h_lit("/"), Vec::new(), Vec::new(), h_lit(""));
+}
+
+fn h_token_shape(token: Str) -> Str {
+    let parts: Vec<Str> = sg_split_char(token, 46);
+    if len(parts) != 2 { return h_lit("token(bad)"); };
+    let stamp: Str = parts[0];
+    let digits: bool = sg_len(stamp) > 0;
+    let i: i64 = 0;
+    while i < sg_len(stamp) {
+        let c: i64 = sg_byte(stamp, i);
+        if c < 48 || c > 57 { digits = false; };
+        i = i + 1;
+    }
+    return str_cat(str_cat(str_cat(h_lit("token(digits="), h_bool(digits)), h_lit(",maclen=")), str_cat(h_i64(sg_len(parts[1])), h_lit(")")));
+}
+
+fn h_code_shape(code: Str) -> Str {
+    let ok: bool = true;
+    let i: i64 = 0;
+    while i < sg_len(code) {
+        let c: i64 = sg_byte(code, i);
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { ok = false; };
+        i = i + 1;
+    }
+    return str_cat(str_cat(str_cat(h_lit("code(len="), h_i64(sg_len(code))), h_lit(",charset=")), str_cat(h_bool(ok), h_lit(")")));
+}
+
+fn h_last_colon(s: Str) -> i64 {
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < sg_len(s) {
+        if sg_byte(s, i) == 58 { idx = i; };
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn h_first_colon(s: Str) -> i64 {
+    let i: i64 = 0;
+    while i < sg_len(s) {
+        if sg_byte(s, i) == 58 { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn h_join_shape(join: Str) -> Str {
+    let prefix: Str = h_lit("machine.invite:");
+    if sg_len(join) <= sg_len(prefix) || !sg_eq(sg_sub(join, 0, sg_len(prefix)), prefix) {
+        return str_cat(h_lit("join(bad):"), h_esc(join));
+    };
+    let rest: Str = sg_sub(join, sg_len(prefix), sg_len(join) - sg_len(prefix));
+    let ci: i64 = h_first_colon(rest);
+    if ci < 0 { return str_cat(h_lit("join(bad):"), h_esc(join)); };
+    let name: Str = sg_sub(rest, 0, ci);
+    let after: Str = sg_sub(rest, ci + 1, sg_len(rest) - ci - 1);
+    let li: i64 = h_last_colon(after);
+    if li < 0 { return str_cat(h_lit("join(bad):"), h_esc(join)); };
+    let reach: Str = sg_sub(after, 0, li);
+    let pub_len: i64 = sg_len(after) - li - 1;
+    return str_cat(str_cat(str_cat(str_cat(h_lit("join(name="), name), h_lit(",reach=")), str_cat(h_esc(reach), h_lit(",publen="))), str_cat(h_i64(pub_len), h_lit(")")));
+}
+
+fn h_state(password: Option<Str>, machines_enabled: bool, pair_denied: Option<Str>) -> SgState {
+    return sg_make_state(password, machines_enabled, pair_denied, h_lit("/work"), h_lit("proj1"), 1700000000000);
+}
+
+fn h_register_connection(state: SgState, files: Vec<SgConnFile>, dirs: Vec<SgConnDir>, has_reply: bool, reply: Str) -> SgState {
+    let st: SgState = sg_registry_of(state);
+    let connection: SgConnection = SgConnection { machine: h_lit("alpha"), key: h_lit("key_1"), home: h_lit("/home/tester"), alive: true, files: files, dirs: dirs, has_update_reply: has_reply, reply_text: reply };
+    st.fat_b.registry = sg_registry_register_connection(st.fat_b.registry, connection);
+    return st;
+}
+
+fn h_info_text(m: &SgMachine) -> Str {
+    let info: JsonT = sg_machine_info(m);
+    return sg_jtext(&info);
+}
+fn h_null() -> JsonT { return JsonT::JNull; }
+fn h_j(s: string) -> JsonT {
+    return match jsonm_parse(h_lit(s)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_body_code(body: Str) -> Str {
+    return match jsonm_parse(body) {
+        Some(v) => {
+            match sg_string_field(&v, h_lit("code")) {
+                Some(c) => { c },
+                None => { h_lit("") }
+            }
+        },
+        None => { h_lit("") }
+    };
+}
+
+fn case_envelopes() {
+    h_case(h_lit("s1_envelopes"));
+    let state: SgState = h_state(None, false, None);
+    let f1: Vec<JsonTField> = Vec::new();
+    f1.push(sg_jfield(h_lit("a"), JsonT::JNumber(h_lit("1"))));
+    h_line(h_resp(sg_json_resp(200, sg_jobj(f1))));
+    h_line(h_resp(sg_json_resp(201, sg_jstr(h_lit("x")))));
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(sg_jbool(true));
+    h_line(h_resp(sg_data_resp(200, sg_jarr(arr))));
+    h_line(h_resp(sg_data_resp(202, JsonT::JNull)));
+    h_line(h_resp(sg_location_data(&state, sg_jstr(h_lit("v")))));
+    let q1: Vec<SgPair> = Vec::new();
+    q1.push(sg_pair(h_lit("location[directory]"), h_lit("/loc1")));
+    let r1: SgRequest = h_req(h_lit("GET"), h_lit("/"), q1, Vec::new(), h_lit(""));
+    h_line(h_resp(sg_location_data_for(&state, &r1, JsonT::JNumber(h_lit("2")))));
+    let hd2: Vec<SgPair> = Vec::new();
+    hd2.push(sg_pair(h_lit("x-opencode-directory"), h_lit("/loc%202")));
+    let r2: SgRequest = h_req(h_lit("GET"), h_lit("/"), Vec::new(), hd2, h_lit(""));
+    h_line(h_resp(sg_location_data_for(&state, &r2, JsonT::JNull)));
+    let q3: Vec<SgPair> = Vec::new();
+    q3.push(sg_pair(h_lit("location[directory]"), h_lit("")));
+    let hd3: Vec<SgPair> = Vec::new();
+    hd3.push(sg_pair(h_lit("x-opencode-directory"), h_lit("/h")));
+    let r3: SgRequest = h_req(h_lit("GET"), h_lit("/"), q3, hd3, h_lit(""));
+    h_line(sg_requested_directory(&state, &r3));
+    let r0: SgRequest = h_simple_req();
+    h_line(sg_requested_directory(&state, &r0));
+    h_line(h_resp(sg_no_content()));
+}
+
+fn case_errors() {
+    h_case(h_lit("s1_errors"));
+    let f1: Vec<JsonTField> = Vec::new();
+    f1.push(sg_jfield(h_lit("field"), sg_jstr(h_lit("f"))));
+    h_line(h_resp(sg_error(h_lit("InvalidRequestError"), f1, h_lit("bad"))));
+    let f2: Vec<JsonTField> = Vec::new();
+    f2.push(sg_jfield(h_lit("resource"), sg_jstr(h_lit("r"))));
+    h_line(h_resp(sg_error(h_lit("ConflictError"), f2, h_lit("clash"))));
+    let f3: Vec<JsonTField> = Vec::new();
+    f3.push(sg_jfield(h_lit("type"), sg_jstr(h_lit("t"))));
+    f3.push(sg_jfield(h_lit("data"), JsonT::JNumber(h_lit("1"))));
+    h_line(h_resp(sg_error(h_lit("RpcError"), f3, h_lit("rpcfail"))));
+    h_line(h_resp(sg_error(h_lit("RpcInternalError"), Vec::new(), h_lit("boom"))));
+    case_errors_mid();
+}
+
+fn case_errors_mid() {
+    let f5: Vec<JsonTField> = Vec::new();
+    f5.push(sg_jfield(h_lit("machine"), sg_jstr(h_lit("m"))));
+    h_line(h_resp(sg_error(h_lit("MachineNotFoundError"), f5, h_lit("gone"))));
+    h_line(h_resp(sg_error(h_lit("NopeError"), Vec::new(), h_lit("mystery"))));
+    case_errors_b();
+}
+
+fn case_errors_b() {
+    h_line(h_resp(sg_invalid(None, None, h_lit("plain"))));
+    h_line(h_resp(sg_invalid(Some(h_lit("name")), None, h_lit("need name"))));
+    h_line(h_resp(sg_invalid(None, Some(h_lit("k1")), h_lit("kinded"))));
+    h_line(h_resp(sg_invalid(Some(h_lit("f")), Some(h_lit("k")), h_lit("both"))));
+    h_line(h_resp(sg_forbidden(h_lit("no entry"))));
+    h_line(h_resp(sg_unauthorized(h_lit("who"))));
+    h_line(h_resp(sg_unavailable(h_lit("svc"), h_lit("down"))));
+    h_line(h_resp(sg_payload_error(h_lit("bad payload"))));
+}
+
+fn h_show_body(label: Str, body: Str) {
+    let request: SgRequest = h_req(h_lit("POST"), h_lit("/"), Vec::new(), Vec::new(), body);
+    let out: SgBodyOut = sg_parse_body(&request);
+    if out.ok {
+        h_line(str_cat(str_cat(label, h_lit(" ok ")), sg_jtext(&out.value)));
+    } else {
+        h_line(str_cat(str_cat(label, h_lit(" err ")), h_resp(out.error)));
+    };
+}
+
+fn case_parse_body() {
+    h_case(h_lit("s1_parse_body"));
+    h_show_body(h_lit("empty"), h_lit(""));
+    h_show_body(h_lit("spaces"), h_lit("  \t "));
+    h_show_body(h_lit("object"), h_lit("{\"a\":1,\"b\":\"x\"}"));
+    h_show_body(h_lit("array"), h_lit("[1,2]"));
+    h_show_body(h_lit("string"), h_lit("\"hi\""));
+    h_show_body(h_lit("invalid"), h_lit("{bad"));
+    h_show_body(h_lit("number"), h_lit("42"));
+    let payload: JsonT = h_j("{\"s\":\"v\",\"n\":3}");
+    h_line(h_opt_str(sg_string_field(&payload, h_lit("s"))));
+    h_line(h_opt_str(sg_string_field(&payload, h_lit("n"))));
+    h_line(h_opt_str(sg_string_field(&payload, h_lit("missing"))));
+    let null_v: JsonT = JsonT::JNull;
+    h_line(h_opt_str(sg_string_field(&null_v, h_lit("s"))));
+}
+
+fn h_print_events(events: &Vec<SgEvent>) {
+    let i: i64 = 0;
+    while i < len(events) {
+        let ev: SgEvent = events[i];
+        let id_text: Str = if ev.has_id { str_cat(h_lit("+"), h_esc(ev.id)) } else { h_lit("-") };
+        h_line(str_cat(str_cat(str_cat(str_cat(h_lit("ev "), ev.type_), h_lit(" ")), str_cat(ev.data_text, h_lit(" "))), id_text));
+        i = i + 1;
+    }
+}
+
+fn case_events_records_a(state: SgState) -> SgState {
+    state = sg_record_event(state, h_lit("a.b"), JsonT::JNumber(h_lit("1")));
+    return sg_record_event_id(state, h_lit("evt_9"), h_lit("c.d"), sg_jstr(h_lit("x")));
+}
+
+fn case_events_records(state: SgState) -> SgState {
+    state = case_events_records_a(state);
+    return sg_record_event(state, h_lit("e.f"), JsonT::JNull);
+}
+
+fn case_events_drain(state: SgState) -> SgState {
+    let drained: SgDrainOut = sg_drain_events_with_id(state);
+    h_print_events(&drained.events);
+    return drained.state;
+}
+
+fn case_events() {
+    h_case(h_lit("s1_events"));
+    let state: SgState = h_state(None, false, None);
+    state = case_events_records(state);
+    state = case_events_drain(state);
+    case_events_b(state);
+}
+
+fn case_events_b(state: SgState) {
+    let drained2: SgDrainOut = sg_drain_events_with_id(state);
+    state = drained2.state;
+    h_line(str_cat(h_lit("again "), h_i64(len(drained2.events))));
+    state = sg_record_event(state, h_lit("g.h"), sg_jbool(false));
+    let drained3: SgDrainOut = sg_drain_events_with_id(state);
+    let j: i64 = 0;
+    while j < len(drained3.events) {
+        let ev: SgEvent = drained3.events[j];
+        h_line(str_cat(str_cat(str_cat(h_lit("ev2 "), ev.type_), h_lit(" ")), ev.data_text));
+        j = j + 1;
+    }
+}
+
+fn h_basic_req(user: Str, pass: Str) -> SgRequest {
+    let raw: Str = str_cat(str_cat(user, h_lit(":")), pass);
+    let encoded: Str = h_b64_encode(raw);
+    let headers: Vec<SgPair> = Vec::new();
+    headers.push(sg_pair(h_lit("authorization"), str_cat(h_lit("Basic "), encoded)));
+    return h_req(h_lit("GET"), h_lit("/"), Vec::new(), headers, h_lit(""));
+}
+
+fn h_b64_encode(s: Str) -> Str {
+    let alphabet: Str = h_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sg_len(s) {
+        let a: i64 = sg_byte(s, i);
+        let b: i64 = if i + 1 < sg_len(s) { sg_byte(s, i + 1) } else { 0 };
+        let c: i64 = if i + 2 < sg_len(s) { sg_byte(s, i + 2) } else { 0 };
+        out.push(sg_byte(alphabet, a >> 2) as u8);
+        out.push(sg_byte(alphabet, ((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < sg_len(s) { out.push(sg_byte(alphabet, ((b & 15) << 2) | (c >> 6)) as u8); } else { out.push(61 as u8); };
+        if i + 2 < sg_len(s) { out.push(sg_byte(alphabet, c & 63) as u8); } else { out.push(61 as u8); };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn case_auth() {
+    h_case(h_lit("s1_auth"));
+    let state: SgState = h_state(Some(h_lit("secret")), false, None);
+    h_line(h_bool(sg_http_authorized(Some(h_lit("secret")), h_basic_req(h_lit("opencode"), h_lit("secret")))));
+    h_line(h_bool(sg_http_authorized(Some(h_lit("secret")), h_basic_req(h_lit("opencode"), h_lit("wrong")))));
+    h_line(h_bool(sg_http_authorized(Some(h_lit("secret")), h_basic_req(h_lit("other"), h_lit("secret")))));
+    let r0: SgRequest = h_simple_req();
+    h_line(h_bool(sg_http_authorized(None, r0)));
+    h_line(h_bool(sg_http_authorized(Some(h_lit("")), r0)));
+    let q: Vec<SgPair> = Vec::new();
+    q.push(sg_pair(h_lit("auth_token"), h_lit("b3BlbmNvZGU6c2VjcmV0")));
+    let rt: SgRequest = h_req(h_lit("GET"), h_lit("/"), q, Vec::new(), h_lit(""));
+    h_line(h_bool(sg_http_authorized(Some(h_lit("secret")), rt)));
+    h_line(h_resp(sg_http_unauthorized(r0)));
+    let hd: Vec<SgPair> = Vec::new();
+    hd.push(sg_pair(h_lit("sec-fetch-mode"), h_lit("cors")));
+    let rc: SgRequest = h_req(h_lit("GET"), h_lit("/"), Vec::new(), hd, h_lit(""));
+    h_line(h_resp(sg_http_unauthorized(rc)));
+    case_auth_tokens(&state);
+}
+
+fn case_auth_tokens(state: &SgState) {
+    let now: i64 = state.now_ms;
+    match sg_auth_issue_session(&state.auth, now) {
+        Some(token) => {
+            h_line(h_token_shape(token));
+            h_line(h_bool(sg_auth_verify_session(token, &state.auth)));
+            h_line(h_bool(sg_auth_verify_session(str_cat(token, h_lit("x")), &state.auth)));
+        },
+        None => { h_line(h_lit("no-token")); }
+    };
+    match sg_auth_issue_file_ticket(&state.auth, h_lit("alpha:/x"), now) {
+        Some(out) => {
+            h_line(str_cat(str_cat(str_cat(h_lit("ticket("), h_token_shape(out.ticket)), h_lit(",expires>now=")), str_cat(h_bool(out.expires > now), h_lit(")"))));
+            h_line(h_bool(sg_auth_verify_file_ticket(out.ticket, h_lit("alpha:/x"), &state.auth, now)));
+            h_line(h_bool(sg_auth_verify_file_ticket(out.ticket, h_lit("alpha:/y"), &state.auth, now)));
+            h_line(h_bool(sg_auth_verify_file_ticket(out.ticket, h_lit("alpha:/x"), &state.auth, out.expires + 1000)));
+        },
+        None => { h_line(h_lit("no-ticket")); }
+    };
+}
+
+fn h_show_policy(state: &SgState, action: Str, resource: Str) {
+    let stmt: SgPolicyOut = sg_policy_statement(state, action, resource);
+    if stmt.found {
+        h_line(str_cat(str_cat(str_cat(str_cat(action, h_lit(" ")), resource), h_lit(" -> ")), str_cat(str_cat(stmt.effect, h_lit("/")), stmt.message)));
+    } else {
+        h_line(str_cat(str_cat(str_cat(action, h_lit(" ")), resource), h_lit(" -> none")));
+    };
+}
+
+fn case_policy() {
+    h_case(h_lit("s1_policy"));
+    let state: SgState = h_state(None, false, None);
+    let policies: Vec<Str> = Vec::new();
+    policies.push(h_lit("{\"action\":\"experimental.server.pair\",\"resource\":\"*\",\"effect\":\"deny\",\"message\":\"pairing off\"}"));
+    policies.push(h_lit("{\"action\":\"read\",\"resource\":\"/work/*\",\"effect\":\"allow\"}"));
+    policies.push(h_lit("{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"deny\",\"message\":\"no reads\"}"));
+    state.fat_a.policies = policies;
+    h_show_policy(&state, h_lit("read"), h_lit("/work/file.txt"));
+    h_show_policy(&state, h_lit("read"), h_lit("/etc/passwd"));
+    h_show_policy(&state, h_lit("write"), h_lit("/work/file.txt"));
+    h_show_policy(&state, h_lit("experimental.server.pair"), h_lit("*"));
+    let stmt: SgPolicyOut = sg_policy_statement(&state, h_lit("read"), h_lit("/work/x"));
+    if stmt.found { h_line(str_cat(h_lit("+"), h_esc(stmt.effect))); } else { h_line(h_lit("-")); };
+    h_line(h_opt_str(sg_pair_denied_message(&state)));
+    let state2: SgState = h_state(None, false, Some(h_lit("maintenance")));
+    h_line(h_opt_str(sg_pair_denied_message(&state2)));
+    let state3: SgState = h_state(None, false, None);
+    h_line(h_opt_str(sg_pair_denied_message(&state3)));
+}
+
+fn case_pair() {
+    h_case(h_lit("s1_pair"));
+    let state: SgState = h_state(Some(h_lit("secret")), false, None);
+    let issued: SgOut = sg_pair_issue(state);
+    state = issued.state;
+    let code: Str = h_body_code(issued.response.body);
+    h_line(str_cat(str_cat(str_cat(h_lit("issue status="), h_i64(issued.response.status)), h_lit(" ")), h_code_shape(code)));
+    match jsonm_parse(issued.response.body) {
+        Some(v) => {
+            match sg_jfind(&v, h_lit("expires_in")) {
+                Some(e) => { h_line(str_cat(h_lit("expires_in "), sg_jtext(&e))); },
+                None => { h_line(h_lit("expires_in null")); }
+            };
+        },
+        None => { h_line(h_lit("bad-body")); }
+    };
+    let hd: Vec<SgPair> = Vec::new();
+    hd.push(sg_pair(h_lit("accept"), h_lit("text/html,application/xhtml+xml")));
+    let html_req: SgRequest = h_req(h_lit("GET"), h_lit("/"), Vec::new(), hd, h_lit(""));
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("code"), code));
+    let redirected: SgOut = sg_pair_connect(state, html_req, &params);
+    state = redirected.state;
+    h_line(h_resp(redirected.response));
+    case_pair_mid(state, &params);
+}
+
+fn case_pair_mid(state: SgState, params: &Vec<SgPair>) {
+    let r0: SgRequest = h_simple_req();
+    let connected: SgOut = sg_pair_connect(state, r0, &params);
+    state = connected.state;
+    match jsonm_parse(connected.response.body) {
+        Some(v) => {
+            match sg_string_field(&v, h_lit("token")) {
+                Some(token) => { h_line(str_cat(str_cat(str_cat(h_lit("connect status="), h_i64(connected.response.status)), h_lit(" ")), h_token_shape(token))); },
+                None => { h_line(str_cat(h_lit("connect "), h_resp(connected.response))); }
+            };
+        },
+        None => { h_line(str_cat(h_lit("connect "), h_resp(connected.response))); }
+    };
+    let reused: SgOut = sg_pair_connect(state, r0, &params);
+    state = reused.state;
+    h_line(h_resp(reused.response));
+    case_pair_b(state);
+}
+
+fn case_pair_b(state: SgState) {
+    let r0: SgRequest = h_simple_req();
+    let params2: Vec<SgPair> = Vec::new();
+    params2.push(sg_pair(h_lit("code"), h_lit("nope")));
+    let unknown: SgOut = sg_pair_connect(state, r0, &params2);
+    state = unknown.state;
+    h_line(h_resp(unknown.response));
+    state.pair_codes.push(SgPairCode { code: h_lit("expired-code"), expires_ms: state.now_ms - 10000 });
+    let params3: Vec<SgPair> = Vec::new();
+    params3.push(sg_pair(h_lit("code"), h_lit("expired-code")));
+    let expired: SgOut = sg_pair_connect(state, r0, &params3);
+    state = expired.state;
+    h_line(h_resp(expired.response));
+    case_pair_c();
+}
+
+fn case_pair_c() {
+    let r0: SgRequest = h_simple_req();
+    let state2: SgState = h_state(None, false, None);
+    let issued2: SgOut = sg_pair_issue(state2);
+    state2 = issued2.state;
+    let code2: Str = h_body_code(issued2.response.body);
+    let params4: Vec<SgPair> = Vec::new();
+    params4.push(sg_pair(h_lit("code"), code2));
+    let connected2: SgOut = sg_pair_connect(state2, r0, &params4);
+    h_line(h_resp(connected2.response));
+    let state3: SgState = h_state(None, false, Some(h_lit("off for maintenance")));
+    let denied1: SgOut = sg_pair_issue(state3);
+    h_line(h_resp(denied1.response));
+    let params5: Vec<SgPair> = Vec::new();
+    params5.push(sg_pair(h_lit("code"), h_lit("x")));
+    let denied2: SgOut = sg_pair_connect(denied1.state, r0, &params5);
+    h_line(h_resp(denied2.response));
+}
+
+fn case_machine_names() {
+    h_case(h_lit("s1_machine_names"));
+    let names: Vec<Str> = Vec::new();
+    names.push(h_lit("ab")); names.push(h_lit("a")); names.push(h_lit("alpha-1")); names.push(h_lit("Alpha"));
+    names.push(h_lit("local")); names.push(h_lit("a_b")); names.push(h_lit("-ab")); names.push(h_lit("a-"));
+    names.push(h_lit("wrk_x")); names.push(h_lit("")); names.push(h_lit("9lives"));
+    let a63: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 63 { a63.push(97 as u8); i = i + 1; }
+    names.push(str_from_vec(a63));
+    let a64: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < 64 { a64.push(97 as u8); j = j + 1; }
+    names.push(str_from_vec(a64));
+    let k: i64 = 0;
+    while k < len(names) {
+        h_line(str_cat(str_cat(names[k], h_lit(" ")), h_bool(sg_valid_machine_name(names[k]))));
+        k = k + 1;
+    }
+    case_versions();
+    case_paths();
+}
+
+fn case_versions() {
+    let versions: Vec<Str> = Vec::new();
+    versions.push(h_lit("1.2.3")); versions.push(h_lit("0.0.0")); versions.push(h_lit("01.2.3"));
+    versions.push(h_lit("1.2")); versions.push(h_lit("1.2.3.4")); versions.push(h_lit("v1.2.3"));
+    versions.push(h_lit("1..3")); versions.push(h_lit("10.20.30")); versions.push(h_lit(""));
+    let m: i64 = 0;
+    while m < len(versions) {
+        h_line(str_cat(str_cat(versions[m], h_lit(" ")), h_bool(sg_valid_version(versions[m]))));
+        m = m + 1;
+    }
+}
+
+fn case_paths() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_lit("alpha:/etc/hosts")); texts.push(h_lit("alpha:~/docs")); texts.push(h_lit("alpha:~"));
+    texts.push(h_lit("alpha:relative")); texts.push(h_lit("alpha:")); texts.push(h_lit(": /x"));
+    texts.push(h_lit("wrk_abc:/x")); texts.push(h_lit("ALPHA:/x"));
+    let nul_text: Vec<u8> = Vec::new();
+    let base: Str = h_lit("alpha:/x");
+    let t: i64 = 0;
+    while t < sg_len(base) { nul_text.push(sg_byte(base, t) as u8); t = t + 1; }
+    nul_text.push(0 as u8);
+    nul_text.push(121 as u8);
+    texts.push(str_from_vec(nul_text));
+    texts.push(h_lit("nocolon"));
+    let n: i64 = 0;
+    while n < len(texts) {
+        let parsed: SgMachinePath = sg_parse_machine_path(texts[n]);
+        if parsed.found {
+            h_line(str_cat(str_cat(str_cat(h_esc(texts[n]), h_lit(" -> ")), parsed.machine), str_cat(h_lit("|"), h_esc(parsed.rest))));
+        } else {
+            h_line(str_cat(h_esc(texts[n]), h_lit(" -> none")));
+        };
+        n = n + 1;
+    }
+}
+
+fn h_body_req(body: Str) -> SgRequest {
+    return h_req(h_lit("POST"), h_lit("/"), Vec::new(), Vec::new(), body);
+}
+
+fn case_machine_crud_off_a(state: SgState) -> SgState {
+    let o1: SgOut = sg_machine_list(state);
+    h_line(h_resp(o1.response));
+    let o2: SgOut = sg_machine_add(o1.state, h_body_req(h_lit("{\"name\":\"alpha\"}")));
+    h_line(h_resp(o2.response));
+    return o2.state;
+}
+
+fn case_machine_crud_off() {
+    let off: SgState = h_state(None, false, None);
+    let state: SgState = case_machine_crud_off_a(off);
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    let o3: SgOut = sg_machine_remove(state, &params);
+    h_line(h_resp(o3.response));
+}
+
+fn case_machine_crud_on_a(state: SgState) -> SgState {
+    let l1: SgOut = sg_machine_list(state);
+    h_line(h_resp(l1.response));
+    let a1: SgOut = sg_machine_add(l1.state, h_body_req(h_lit("{\"name\":\"BAD\"}")));
+    h_line(h_resp(a1.response));
+    return a1.state;
+}
+
+fn case_machine_crud_on(state: SgState) {
+    state = case_machine_crud_on_a(state);
+    let a2: SgOut = sg_machine_add(state, h_body_req(h_lit("{}")));
+    h_line(h_resp(a2.response));
+    case_machine_crud_b(a2.state);
+}
+
+fn case_machine_crud() {
+    h_case(h_lit("s1_machine_crud"));
+    case_machine_crud_off();
+    let state: SgState = h_state(None, true, None);
+    case_machine_crud_on(state);
+}
+
+fn h_print_add_data(data: &JsonT) {
+    let fields: Vec<JsonTField> = Vec::new();
+    match sg_jfind(data, h_lit("name")) { Some(nv) => { fields.push(sg_jfield(h_lit("name"), nv)); }, None => { fields.push(sg_jfield(h_lit("name"), JsonT::JNull)); } };
+    match sg_jfind(data, h_lit("reach")) { Some(rv) => { fields.push(sg_jfield(h_lit("reach"), rv)); }, None => { fields.push(sg_jfield(h_lit("reach"), JsonT::JNull)); } };
+    let obj: JsonT = sg_jobj(fields);
+    h_line(str_cat(h_lit("add-data "), sg_jtext(&obj)));
+}
+
+fn h_print_add(added: &SgOut) {
+    match jsonm_parse(added.response.body) {
+        Some(v) => {
+            match sg_jfind(&v, h_lit("data")) {
+                Some(data) => {
+                    let join: Str = match sg_string_field(&data, h_lit("join")) { Some(j) => { j }, None => { h_lit("") } };
+                    let expires_num: bool = match sg_jfind(&data, h_lit("expires")) {
+                        Some(e) => { match e { JsonT::JNumber(_) => { true }, _ => { false } } },
+                        None => { false }
+                    };
+                    h_line(str_cat(str_cat(str_cat(str_cat(h_lit("add status="), h_i64(added.response.status)), h_lit(" ")), h_join_shape(join)), str_cat(h_lit(" expires-num="), h_bool(expires_num))));
+                    h_print_add_data(&data);
+                },
+                None => { h_line(str_cat(h_lit("add "), h_resp(added.response))); }
+            };
+        },
+        None => { h_line(str_cat(h_lit("add "), h_resp(added.response))); }
+    };
+}
+
+fn case_machine_crud_b(state: SgState) {
+    let added: SgOut = sg_machine_add(state, h_body_req(h_lit("{\"name\":\"alpha\",\"reach\":[\"https://relay.example\"]}")));
+    h_print_add(&added);
+    state = added.state;
+    let l2: SgOut = sg_machine_list(state);
+    state = l2.state;
+    h_line(h_resp(l2.response));
+    case_machine_crud_c(state);
+}
+
+fn case_machine_crud_c(state: SgState) {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    let a3: SgOut = sg_machine_add(state, h_body_req(h_lit("{\"name\":\"alpha\"}")));
+    state = a3.state;
+    h_line(h_resp(a3.response));
+    let replaced: SgOut = sg_machine_add(state, h_body_req(h_lit("{\"name\":\"alpha\",\"replace\":true}")));
+    state = replaced.state;
+    h_line(str_cat(h_lit("replace status="), h_i64(replaced.response.status)));
+    case_machine_crud_d(state);
+}
+
+fn case_machine_crud_d(state: SgState) {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    let r1: SgOut = sg_machine_remove(state, &params);
+    state = r1.state;
+    h_line(h_resp(r1.response));
+    let r2: SgOut = sg_machine_remove(state, &params);
+    state = r2.state;
+    h_line(h_resp(r2.response));
+    let l3: SgOut = sg_machine_list(state);
+    h_line(h_resp(l3.response));
+    case_machine_infos();
+}
+
+fn case_machine_infos() {
+    let m1: SgMachine = SgMachine { name: h_lit("beta"), paired: true, online: false };
+    h_line(h_info_text(&m1));
+    let m2: SgMachine = SgMachine { name: h_lit("beta"), paired: true, online: true };
+    h_line(h_info_text(&m2));
+    let m3: SgMachine = SgMachine { name: h_lit("beta"), paired: false, online: false };
+    h_line(h_info_text(&m3));
+}
+
+fn case_machine_update_a(state: SgState) -> SgState {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    let u1: SgOut = sg_machine_update(state, h_body_req(h_lit("{\"version\":\"01.2\"}")), &params);
+    h_line(h_resp(u1.response));
+    let params_g: Vec<SgPair> = Vec::new();
+    params_g.push(sg_pair(h_lit("name"), h_lit("ghost")));
+    let u2: SgOut = sg_machine_update(u1.state, h_body_req(h_lit("{}")), &params_g);
+    h_line(h_resp(u2.response));
+    return u2.state;
+}
+
+fn case_machine_update() {
+    h_case(h_lit("s1_machine_update"));
+    let state: SgState = h_state(None, true, None);
+    state = case_machine_update_a(state);
+    let added: SgOut = sg_machine_add(state, h_body_req(h_lit("{\"name\":\"alpha\"}")));
+    case_machine_update_mid(added.state);
+}
+
+fn case_machine_update_mid(state: SgState) {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    let u3: SgOut = sg_machine_update(state, h_body_req(h_lit("{}")), &params);
+    state = u3.state;
+    h_line(h_resp(u3.response));
+    case_machine_update_b(state);
+}
+
+fn h_alpha_params() -> Vec<SgPair> {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(h_lit("name"), h_lit("alpha")));
+    return params;
+}
+
+fn case_machine_update_b1(state: SgState) -> SgState {
+    let params: Vec<SgPair> = h_alpha_params();
+    state = h_register_connection(state, Vec::new(), Vec::new(), false, h_lit(""));
+    let u4: SgOut = sg_machine_update(state, h_body_req(h_lit("{\"version\":\"1.2.3\"}")), &params);
+    h_line(h_resp(u4.response));
+    return u4.state;
+}
+
+fn case_machine_update_b2(state: SgState) -> SgState {
+    let params: Vec<SgPair> = h_alpha_params();
+    state = h_register_connection(state, Vec::new(), Vec::new(), true, h_lit("{\"ok\":true,\"state\":\"installing\",\"runningProcesses\":2}"));
+    let u5: SgOut = sg_machine_update(state, h_body_req(h_lit("{}")), &params);
+    h_line(h_resp(u5.response));
+    return u5.state;
+}
+
+fn case_machine_update_b(state: SgState) {
+    state = case_machine_update_b1(state);
+    state = case_machine_update_b2(state);
+    case_machine_update_c(state);
+}
+
+fn case_machine_update_c1(state: SgState) -> SgState {
+    let params: Vec<SgPair> = h_alpha_params();
+    state = h_register_connection(state, Vec::new(), Vec::new(), true, h_lit("{\"ok\":false,\"message\":\"refused\"}"));
+    let u6: SgOut = sg_machine_update(state, h_body_req(h_lit("{\"mode\":\"force\"}")), &params);
+    h_line(h_resp(u6.response));
+    return u6.state;
+}
+
+fn case_machine_update_c(state: SgState) {
+    state = case_machine_update_c1(state);
+    let params: Vec<SgPair> = h_alpha_params();
+    state = h_register_connection(state, Vec::new(), Vec::new(), true, h_lit("{\"ok\":true}"));
+    let u7: SgOut = sg_machine_update(state, h_body_req(h_lit("{\"version\":\"2.0.0\"}")), &params);
+    h_line(h_resp(u7.response));
+}
+
+fn h_path_req(path: Str) -> SgRequest {
+    let q: Vec<SgPair> = Vec::new();
+    q.push(sg_pair(h_lit("path"), path));
+    return h_req(h_lit("GET"), h_lit("/"), q, Vec::new(), h_lit(""));
+}
+
+fn h_print_ticket_data(status: i64, data: &JsonT) {
+    let url: Str = match sg_string_field(data, h_lit("url")) { Some(u) => { u }, None => { h_lit("") } };
+    let has_ticket: bool = sg_index_of(url, 38) >= 0;
+    let prefix_len: i64 = if sg_len(url) < 60 { sg_len(url) } else { 60 };
+    h_line(str_cat(str_cat(str_cat(str_cat(h_lit("ticket status="), h_i64(status)), h_lit(" has-ticket=")), h_bool(has_ticket)), str_cat(h_lit(" url-prefix="), h_esc(sg_sub(url, 0, prefix_len)))));
+}
+
+fn h_print_ticket(ticket_resp: &SgOut) {
+    match jsonm_parse(ticket_resp.response.body) {
+        Some(v) => {
+            match sg_jfind(&v, h_lit("data")) {
+                Some(data) => { h_print_ticket_data(ticket_resp.response.status, &data); },
+                None => { h_line(str_cat(h_lit("ticket "), h_resp(ticket_resp.response))); }
+            };
+        },
+        None => { h_line(str_cat(h_lit("ticket "), h_resp(ticket_resp.response))); }
+    };
+}
+
+fn case_machine_file_tickets(state: SgState) -> SgState {
+    let t1: SgOut = sg_machine_file_ticket(state, h_path_req(h_lit("bad path")));
+    h_line(h_resp(t1.response));
+    let ticket_resp: SgOut = sg_machine_file_ticket(t1.state, h_path_req(h_lit("alpha:~/my file.txt")));
+    h_print_ticket(&ticket_resp);
+    return ticket_resp.state;
+}
+
+fn case_machine_file() {
+    h_case(h_lit("s1_machine_file"));
+    let state: SgState = h_state(Some(h_lit("secret")), true, None);
+    state = case_machine_file_tickets(state);
+    let state2: SgState = h_state(None, true, None);
+    let t2: SgOut = sg_machine_file_ticket(state2, h_path_req(h_lit("alpha:/x y")));
+    h_line(h_resp(t2.response));
+    case_machine_file_b(state);
+}
+
+fn h_test_files() -> Vec<SgConnFile> {
+    let files: Vec<SgConnFile> = Vec::new();
+    files.push(SgConnFile { path: h_lit("/home/tester/docs/readme.txt"), contents: h_lit("hello machine") });
+    return files;
+}
+
+fn h_test_entries() -> Vec<SgConnDirEntry> {
+    let entries: Vec<SgConnDirEntry> = Vec::new();
+    entries.push(SgConnDirEntry { name: h_lit("readme.txt"), kind: h_lit("file") });
+    entries.push(SgConnDirEntry { name: h_lit("sub"), kind: h_lit("directory") });
+    entries.push(SgConnDirEntry { name: h_lit("link"), kind: h_lit("symlink") });
+    entries.push(SgConnDirEntry { name: h_lit("aaa.txt"), kind: h_lit("file") });
+    return entries;
+}
+
+fn h_test_dirs() -> Vec<SgConnDir> {
+    let dirs: Vec<SgConnDir> = Vec::new();
+    dirs.push(SgConnDir { path: h_lit("/home/tester/docs"), entries: h_test_entries() });
+    return dirs;
+}
+
+fn case_machine_file_b(state: SgState) {
+    let files: Vec<SgConnFile> = h_test_files();
+    let dirs: Vec<SgConnDir> = h_test_dirs();
+    state = h_register_connection(state, files, dirs, false, h_lit(""));
+    let f1: SgOut = sg_machine_file(state, h_path_req(h_lit("alpha:~/docs")), true);
+    state = f1.state;
+    h_line(h_resp(f1.response));
+    case_machine_file_mid(state);
+}
+
+fn case_machine_file_mid(state: SgState) {
+    let f2: SgOut = sg_machine_file(state, h_path_req(h_lit("alpha:~/docs/readme.txt")), false);
+    state = f2.state;
+    h_line(h_resp(f2.response));
+    let f3: SgOut = sg_machine_file(state, h_path_req(h_lit("alpha:/nope")), false);
+    state = f3.state;
+    h_line(h_resp(f3.response));
+    case_machine_file_c(state);
+}
+
+fn case_machine_file_c(state: SgState) {
+    let f4: SgOut = sg_machine_file(state, h_path_req(h_lit("ghost:/x")), true);
+    state = f4.state;
+    h_line(h_resp(f4.response));
+    let f5: SgOut = sg_machine_file(state, h_path_req(h_lit("nonsense")), true);
+    state = f5.state;
+    h_line(h_resp(f5.response));
+    let f6: SgOut = sg_machine_file(state, h_bad_ticket_req(), false);
+    h_line(h_resp(f6.response));
+    case_machine_file_errors();
+}
+
+fn h_show_fs_error(kind: Str, message: Str, label: Str) {
+    let e: SgFsError = SgFsError { kind: kind, message: message, has_actual: false, actual: h_lit("") };
+    h_line(h_resp(sg_machine_file_error(h_lit("alpha"), h_lit("alpha:/x"), label, &e)));
+}
+
+fn h_bad_ticket_req() -> SgRequest {
+    let q: Vec<SgPair> = Vec::new();
+    q.push(sg_pair(h_lit("path"), h_lit("ghost:/x")));
+    q.push(sg_pair(h_lit("ticket"), h_lit("bad")));
+    return h_req(h_lit("GET"), h_lit("/"), q, Vec::new(), h_lit(""));
+}
+
+fn case_machine_file_errors() {
+    h_show_fs_error(h_lit("wrong_kind"), h_lit("is a directory"), h_lit("File"));
+    h_show_fs_error(h_lit("failed"), h_lit("EACCES: denied"), h_lit("File"));
+    h_show_fs_error(h_lit("failed"), h_lit("io error"), h_lit("Directory"));
+}
+
+fn case_shapes() {
+    h_case(h_lit("s1_shapes"));
+    let state: SgState = h_state(None, false, None);
+    let drawn: SgBytesOut = sg_unknown_error_ref(state);
+    h_line(str_cat(str_cat(str_cat(h_lit("ref(len="), h_i64(sg_len(drawn.bytes))), h_lit(",prefix=")), str_cat(sg_sub(drawn.bytes, 0, 4), h_lit(")"))));
+    let uuid_out: SgBytesOut = sg_random_uuid(drawn.state);
+    let uuid: Str = uuid_out.bytes;
+    let v_char: Str = sg_sub(uuid, 14, 1);
+    let var_byte: i64 = sg_byte(uuid, 19);
+    let var_ok: bool = var_byte == 56 || var_byte == 57 || var_byte == 97 || var_byte == 98;
+    h_line(str_cat(str_cat(str_cat(str_cat(h_lit("uuid(len="), h_i64(sg_len(uuid))), h_lit(",v=")), v_char), str_cat(str_cat(h_lit(",var-ok="), h_bool(var_ok)), h_lit(")"))));
+}
+
+fn main() {
+    case_envelopes();
+    case_errors();
+    case_parse_body();
+    case_events();
+    case_auth();
+    case_policy();
+    case_pair();
+    case_machine_names();
+    case_machine_crud();
+    case_machine_update();
+    case_machine_file();
+    case_shapes();
+    h_case_collections();
+    h_case_crud();
+    h_case_sql();
+    h_case_persist_artifact();
+    h_case_persist_automation();
+    h_case_secret();
+    h_case_credential();
+    h_case_push();
+}
+
+// ---------- S2 ----------
+
+fn h_parse(text: Str) -> JsonT {
+    return match jsonm_parse(text) { Some(v) => { v }, None => { JsonT::JNull } };
+}
+
+fn h_print_collection(state: &SgState, name: Str) {
+    let items: Vec<JsonT> = sg_collection_items(state, name);
+    let text: Str = sg_cat3(sg_lit("collection "), name, sg_lit(" "));
+    let arr: JsonT = sg_jarr(items);
+    text = sg_cat(text, h_mask_cred(sg_jtext(&arr)));
+    h_line(text);
+    return;
+}
+
+fn h_seed(state: SgState, name: Str, texts: Vec<Str>) -> SgState {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(texts) {
+        items.push(h_parse(texts[i]));
+        i = i + 1;
+    }
+    return sg_seed(state, name, items);
+}
+
+fn h_opt_i64(value: SgOptI64) -> Str {
+    if value.has { return sg_i64_s(value.value); };
+    return sg_lit("-");
+}
+
+fn h_show_find(state: &SgState, name: Str, id: Str) {
+    let found: SgFindOut = sg_find_item(state, name, id);
+    if found.found {
+        h_line(sg_cat(sg_lit("+"), sg_jtext(&found.item)));
+    } else {
+        h_line(sg_lit("-"));
+    };
+    return;
+}
+
+fn h_show_int(payload: Str, name: Str) {
+    let value: JsonT = h_parse(payload);
+    h_line(h_opt_i64(sg_int_field(&value, name)));
+    return;
+}
+
+fn h_case_collections_a1(state: SgState) -> SgState {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sg_lit("{\"id\":\"s1\",\"name\":\"One\"}"));
+    texts.push(sg_lit("{\"name\":\"NoId\"}"));
+    state = h_seed(state, sg_lit("skill"), texts);
+    h_print_collection(&state, sg_lit("skill"));
+    h_show_find(&state, sg_lit("skill"), sg_lit("s1"));
+    h_show_find(&state, sg_lit("skill"), sg_lit("nope"));
+    let drawn1: SgNextIdOut = sg_next_id(state, sg_lit("artifact"));
+    h_line(drawn1.id);
+    let drawn2: SgNextIdOut = sg_next_id(drawn1.state, sg_lit("artifact"));
+    h_line(drawn2.id);
+    return drawn2.state;
+}
+
+fn h_case_collections_a(state: SgState) -> SgState {
+    state = h_case_collections_a1(state);
+    let w1: JsonT = sg_with_id(h_parse(sg_lit("{\"a\":1,\"id\":\"old\"}")), sg_lit("new"));
+    h_line(sg_jtext(&w1));
+    let w2: JsonT = sg_with_id(h_parse(sg_lit("[1]")), sg_lit("new"));
+    h_line(sg_jtext(&w2));
+    let m1: JsonT = sg_merge(h_parse(sg_lit("{\"b\":2,\"c\":3}")), h_parse(sg_lit("{\"a\":1,\"b\":9}")));
+    h_line(sg_jtext(&m1));
+    let m2: JsonT = sg_merge(h_parse(sg_lit("[1]")), h_parse(sg_lit("{\"a\":1}")));
+    h_line(sg_jtext(&m2));
+    let m3: JsonT = sg_merge(h_parse(sg_lit("{\"a\":1}")), h_parse(sg_lit("[1]")));
+    h_line(sg_jtext(&m3));
+    h_show_int(sg_lit("{\"n\":3}"), sg_lit("n"));
+    h_show_int(sg_lit("{\"n\":3.5}"), sg_lit("n"));
+    h_show_int(sg_lit("{\"n\":\"3\"}"), sg_lit("n"));
+    h_show_int(sg_lit("{\"n\":1e2}"), sg_lit("n"));
+    h_show_int(sg_lit("{\"n\":-7}"), sg_lit("n"));
+    h_show_int(sg_lit("{}"), sg_lit("n"));
+    let tf: JsonT = h_parse(sg_lit("{\"time\":{\"created\":42}}"));
+    h_line(h_opt_i64(sg_time_field(&tf, sg_lit("created"))));
+    return state;
+}
+
+fn h_show_safe(id: Str) {
+    let text: Str = sg_cat(h_esc(id), sg_lit(" "));
+    if sg_safe_id(id) { text = sg_cat(text, sg_lit("true")); } else { text = sg_cat(text, sg_lit("false")); };
+    h_line(text);
+    return;
+}
+
+fn h_case_collections_b(state: SgState) -> SgState {
+    h_show_safe(sg_lit(""));
+    h_show_safe(sg_lit("."));
+    h_show_safe(sg_lit(".."));
+    h_show_safe(sg_lit("a/b"));
+    h_show_safe(sg_lit("ok"));
+    let nul_id: Str = sg_cat(sg_lit("a"), sg_byte_str(0));
+    h_show_safe(sg_cat(nul_id, sg_lit("b")));
+    h_show_safe(sg_lit("a.b"));
+    h_line(sg_secret_scope_key(sg_lit("global"), Some(sg_lit("p1"))));
+    h_line(sg_secret_scope_key(sg_lit("project"), Some(sg_lit("p1"))));
+    h_line(sg_secret_scope_key(sg_lit("project"), None));
+    h_line(sg_strip_experimental(sg_lit("experimental.artifact.get")));
+    h_line(sg_strip_experimental(sg_lit("artifact.get")));
+    h_line(sg_strip_experimental(sg_lit("experimental.")));
+    h_line(sg_collection_name(sg_lit("permission.saved.list")));
+    h_line(sg_collection_name(sg_lit("permission.request.get")));
+    h_line(sg_collection_name(sg_lit("artifact.get")));
+    h_line(sg_collection_name(sg_lit("nodot")));
+    h_line(sg_collection_name(sg_lit("experimental.artifact.get")));
+    let p1: Vec<SgPair> = Vec::new();
+    p1.push(sg_pair(sg_lit("name"), sg_lit("n")));
+    p1.push(sg_pair(sg_lit("id"), sg_lit("i")));
+    h_line(h_opt_str(sg_id_param(&p1)));
+    let p2: Vec<SgPair> = Vec::new();
+    p2.push(sg_pair(sg_lit("artifactID"), sg_lit("a")));
+    p2.push(sg_pair(sg_lit("id"), sg_lit("i")));
+    h_line(h_opt_str(sg_id_param(&p2)));
+    let p3: Vec<SgPair> = Vec::new();
+    p3.push(sg_pair(sg_lit("x"), sg_lit("1")));
+    h_line(h_opt_str(sg_id_param(&p3)));
+    return state;
+}
+
+fn h_show_not_found(state: SgState, operation: Str) -> SgState {
+    let out: SgOut = sg_not_found(state, operation, sg_lit("x1"));
+    h_line(h_resp(out.response));
+    return out.state;
+}
+
+fn h_not_found_ops() -> Vec<Str> {
+    let ops: Vec<Str> = Vec::new();
+    ops.push(sg_lit("artifact.get"));
+    ops.push(sg_lit("automation.get"));
+    ops.push(sg_lit("blob.get"));
+    ops.push(sg_lit("project.get"));
+    ops.push(sg_lit("shell.get"));
+    ops.push(sg_lit("pty.get"));
+    ops.push(sg_lit("persistentPty.get"));
+    ops.push(sg_lit("push.get"));
+    ops.push(sg_lit("skill.get"));
+    ops.push(sg_lit("plugin.get"));
+    ops.push(sg_lit("mcp.get"));
+    ops.push(sg_lit("integration.get"));
+    ops.push(sg_lit("permission.get"));
+    ops.push(sg_lit("form.get"));
+    ops.push(sg_lit("weird.get"));
+    ops.push(sg_lit("experimental.blob.get"));
+    return ops;
+}
+
+fn h_case_collections_c(state: SgState) -> SgState {
+    let ops: Vec<Str> = h_not_found_ops();
+    let i: i64 = 0;
+    while i < len(ops) {
+        state = h_show_not_found(state, ops[i]);
+        i = i + 1;
+    }
+    return h_case_collections_d(state);
+}
+
+fn h_show_policy_effects(state: &SgState) {
+    h_line(h_opt_str(sg_policy_effect(state, sg_lit("read"), sg_lit("/work/x"))));
+    h_line(h_opt_str(sg_policy_effect(state, sg_lit("read"), sg_lit("/etc/x"))));
+}
+
+fn h_read_policies() -> Vec<JsonT> {
+    let policies: Vec<JsonT> = Vec::new();
+    policies.push(h_parse(sg_lit("{\"action\":\"read\",\"resource\":\"/work/*\",\"effect\":\"allow\"}")));
+    return policies;
+}
+
+fn h_case_collections_d(state: SgState) -> SgState {
+    state = sg_set_policies(state, h_read_policies());
+    h_show_policy_effects(&state);
+    return state;
+}
+
+fn h_case_collections() {
+    h_case(sg_lit("s2_collections"));
+    let state: SgState = h_state(None, true, None);
+    state = h_case_collections_a(state);
+    state = h_case_collections_b(state);
+    state = h_case_collections_c(state);
+    return;
+}
+
+fn h_crud(state: SgState, operation: Str, params: Vec<SgPair>, body: Str, wrap_kind: i64) -> SgState {
+    let request: SgRequest = h_req(sg_lit("POST"), sg_lit("/x"), Vec::new(), Vec::new(), body);
+    let out: SgCrudOut = sg_crud(state, &request, operation, &params, wrap_kind);
+    if out.has {
+        h_line(h_resp(out.response));
+    } else {
+        h_line(sg_lit("none"));
+    };
+    return out.state;
+}
+
+fn h_crud_loc(state: SgState, operation: Str, directory: Str) -> SgState {
+    let query: Vec<SgPair> = Vec::new();
+    query.push(sg_pair(sg_lit("location[directory]"), directory));
+    let request: SgRequest = h_req(sg_lit("POST"), sg_lit("/x"), query, Vec::new(), sg_lit(""));
+    let params: Vec<SgPair> = Vec::new();
+    let out: SgCrudOut = sg_crud(state, &request, operation, &params, 0);
+    if out.has {
+        h_line(h_resp(out.response));
+    } else {
+        h_line(sg_lit("none"));
+    };
+    return out.state;
+}
+
+fn h_params1(k: Str, v: Str) -> Vec<SgPair> {
+    let params: Vec<SgPair> = Vec::new();
+    params.push(sg_pair(k, v));
+    return params;
+}
+
+struct HCrudCase { op: Str, has_param: bool, pk: Str, pv: Str, body: Str, wrap: i64 }
+
+fn h_crud_case(op: Str, body: Str) -> HCrudCase {
+    return HCrudCase { op: op, has_param: false, pk: sg_lit(""), pv: sg_lit(""), body: body, wrap: 0 };
+}
+
+fn h_crud_case_p(op: Str, pk: Str, pv: Str, body: Str) -> HCrudCase {
+    return HCrudCase { op: op, has_param: true, pk: pk, pv: pv, body: body, wrap: 0 };
+}
+
+fn h_crud_case_w(op: Str, wrap: i64) -> HCrudCase {
+    return HCrudCase { op: op, has_param: false, pk: sg_lit(""), pv: sg_lit(""), body: sg_lit(""), wrap: wrap };
+}
+
+fn h_run_crud_cases(state: SgState, cases: &Vec<HCrudCase>) -> SgState {
+    let i: i64 = 0;
+    while i < len(cases) {
+        let params: Vec<SgPair> = Vec::new();
+        if cases[i].has_param { params.push(sg_pair(cases[i].pk, cases[i].pv)); };
+        state = h_crud(state, cases[i].op, params, cases[i].body, cases[i].wrap);
+        i = i + 1;
+    }
+    return state;
+}
+
+fn h_crud_cases_a() -> Vec<HCrudCase> {
+    let cases: Vec<HCrudCase> = Vec::new();
+    cases.push(h_crud_case(sg_lit("artifact.create"), sg_lit("{\"id\":\"a1\",\"title\":\"One\"}")));
+    cases.push(h_crud_case(sg_lit("artifact.create"), sg_lit("{\"title\":\"Two\"}")));
+    cases.push(h_crud_case(sg_lit("artifact.create"), sg_lit("{\"title\":\"Three\"}")));
+    cases.push(h_crud_case(sg_lit("artifact.list"), sg_lit("")));
+    return cases;
+}
+
+fn h_crud_cases_b() -> Vec<HCrudCase> {
+    let cases: Vec<HCrudCase> = Vec::new();
+    cases.push(h_crud_case_p(sg_lit("artifact.get"), sg_lit("artifactID"), sg_lit("a1"), sg_lit("")));
+    cases.push(h_crud_case_p(sg_lit("artifact.get"), sg_lit("artifactID"), sg_lit("ghost"), sg_lit("")));
+    cases.push(h_crud_case(sg_lit("artifact.get"), sg_lit("")));
+    cases.push(h_crud_case_p(sg_lit("artifact.update"), sg_lit("artifactID"), sg_lit("a1"), sg_lit("{\"title\":\"One v2\",\"extra\":true}")));
+    return cases;
+}
+
+fn h_crud_cases_c() -> Vec<HCrudCase> {
+    let cases: Vec<HCrudCase> = Vec::new();
+    cases.push(h_crud_case_p(sg_lit("artifact.update"), sg_lit("artifactID"), sg_lit("ghost"), sg_lit("{}")));
+    cases.push(h_crud_case(sg_lit("artifact.update"), sg_lit("{bad")));
+    cases.push(h_crud_case(sg_lit("artifact.update"), sg_lit("{}")));
+    cases.push(h_crud_case_p(sg_lit("artifact.remove"), sg_lit("artifactID"), sg_lit("a1"), sg_lit("")));
+    return cases;
+}
+
+fn h_crud_cases_d() -> Vec<HCrudCase> {
+    let cases: Vec<HCrudCase> = Vec::new();
+    cases.push(h_crud_case_p(sg_lit("artifact.remove"), sg_lit("artifactID"), sg_lit("a1"), sg_lit("")));
+    cases.push(h_crud_case_w(sg_lit("artifact.list"), 1));
+    cases.push(h_crud_case(sg_lit("artifact.providers"), sg_lit("")));
+    cases.push(h_crud_case(sg_lit("artifact.frobnicate"), sg_lit("")));
+    cases.push(h_crud_case(sg_lit("artifact.create"), sg_lit("{bad")));
+    return cases;
+}
+
+fn h_case_crud_a1(state: SgState) -> SgState {
+    let cases_a: Vec<HCrudCase> = h_crud_cases_a();
+    state = h_run_crud_cases(state, &cases_a);
+    let cases_b: Vec<HCrudCase> = h_crud_cases_b();
+    return h_run_crud_cases(state, &cases_b);
+}
+
+fn h_case_crud_a2(state: SgState) -> SgState {
+    let cases_c: Vec<HCrudCase> = h_crud_cases_c();
+    state = h_run_crud_cases(state, &cases_c);
+    let cases_d: Vec<HCrudCase> = h_crud_cases_d();
+    return h_run_crud_cases(state, &cases_d);
+}
+
+fn h_case_crud_a(state: SgState) -> SgState {
+    state = h_case_crud_a1(state);
+    return h_case_crud_a2(state);
+}
+
+fn h_skill_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sg_lit("{\"id\":\"keep\",\"name\":\"Keep\"}"));
+    texts.push(sg_lit("{\"id\":\"drop\",\"name\":\"Drop\"}"));
+    texts.push(sg_lit("{\"name\":\"NoId\"}"));
+    return texts;
+}
+
+fn h_deny_policies() -> Vec<JsonT> {
+    let policies: Vec<JsonT> = Vec::new();
+    policies.push(h_parse(sg_lit("{\"action\":\"skill.use\",\"resource\":\"drop\",\"effect\":\"deny\"}")));
+    policies.push(h_parse(sg_lit("{\"action\":\"integration.connect\",\"resource\":\"hide\",\"effect\":\"deny\"}")));
+    return policies;
+}
+
+fn h_seed_skill_policies(state: SgState) -> SgState {
+    state = h_seed(state, sg_lit("skill"), h_skill_texts());
+    return sg_set_policies(state, h_deny_policies());
+}
+
+fn h_case_crud_b1(state: SgState) -> SgState {
+    state = h_seed_skill_policies(state);
+    return h_crud(state, sg_lit("skill.list"), Vec::new(), sg_lit(""), 0);
+}
+
+fn h_int_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sg_lit("{\"id\":\"show\",\"name\":\"Show\"}"));
+    texts.push(sg_lit("{\"id\":\"hide\",\"name\":\"Hide\"}"));
+    texts.push(sg_lit("{\"id\":\"hide\",\"name\":\"McpHide\",\"metadata\":{\"source\":\"mcp\"}}"));
+    texts.push(sg_lit("{\"name\":\"NoId\"}"));
+    return texts;
+}
+
+fn h_case_crud_b2(state: SgState) -> SgState {
+    state = h_seed(state, sg_lit("integration"), h_int_texts());
+    return h_crud(state, sg_lit("integration.list"), Vec::new(), sg_lit(""), 0);
+}
+
+fn h_case_crud_b3(state: SgState) -> SgState {
+    state.has_skill_provider = true;
+    let fed: Vec<Str> = Vec::new();
+    fed.push(sg_lit("{\"id\":\"fed\",\"name\":\"Fed\"}"));
+    state.fat_b.skill_rows_script = fed;
+    return h_crud_loc(state, sg_lit("skill.list"), sg_lit("/other"));
+}
+
+fn h_case_crud_b23(state: SgState) -> SgState {
+    state = h_case_crud_b2(state);
+    return h_case_crud_b3(state);
+}
+
+fn h_case_crud_b(state: SgState) -> SgState {
+    state = h_case_crud_b1(state);
+    return h_case_crud_b23(state);
+}
+
+fn h_case_crud() {
+    h_case(sg_lit("s2_crud"));
+    let state: SgState = h_state(None, true, None);
+    state = h_case_crud_a(state);
+    state = h_case_crud_b(state);
+    return;
+}
+
+fn h_exec(state: SgState, script: Str) -> SgState {
+    let out: SgExecOut = sg_store_exec(state, script);
+    if out.ok {
+        h_line(sg_lit("ok"));
+    } else {
+        h_line(sg_cat(sg_lit("error "), out.error));
+    };
+    return out.state;
+}
+
+fn h_show_rows(state: &SgState, columns: Vec<Str>, rest: Str) {
+    let q: SgQueryOut = sg_store_query(&state.fat_c.store, &columns, rest);
+    if !q.ok {
+        h_line(sg_cat(sg_lit("error "), q.error));
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(q.rows) {
+        let text: Str = sg_lit("");
+        let j: i64 = 0;
+        while j < len(q.rows[i].cols) {
+            if j > 0 { text = sg_cat(text, sg_lit("|")); };
+            if q.rows[i].cols[j].has {
+                text = sg_cat(text, h_esc(q.rows[i].cols[j].value));
+            } else {
+                text = sg_cat(text, sg_lit("NULL"));
+            };
+            j = j + 1;
+        }
+        h_line(text);
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_cols(names: Vec<Str>) -> Vec<Str> { return names; }
+
+fn h_sql_scripts_a() -> Vec<Str> {
+    let scripts: Vec<Str> = Vec::new();
+    scripts.push(sg_lit("INSERT INTO t (id, name, n) VALUES (CAST(x'61' AS TEXT), CAST(x'6262' AS TEXT), 5);"));
+    scripts.push(sg_lit("INSERT OR REPLACE INTO t (id, name, n) VALUES (CAST(x'61' AS TEXT), CAST(x'6363' AS TEXT), 9);"));
+    scripts.push(sg_lit("INSERT INTO t (id, name, n) VALUES (CAST(x'62' AS TEXT), NULL, 3);"));
+    scripts.push(sg_lit("INSERT INTO t (id, name, n) VALUES (CAST(x'63' AS TEXT), CAST(x'6464' AS TEXT), 12);"));
+    return scripts;
+}
+
+fn h_run_scripts(state: SgState, scripts: &Vec<Str>) -> SgState {
+    let i: i64 = 0;
+    while i < len(scripts) {
+        state = h_exec(state, scripts[i]);
+        i = i + 1;
+    }
+    return state;
+}
+
+fn h_cols3() -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c.push(sg_lit("id")); c.push(sg_lit("name")); c.push(sg_lit("n"));
+    return c;
+}
+
+fn h_cols2() -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c.push(sg_lit("id")); c.push(sg_lit("n"));
+    return c;
+}
+
+fn h_cols1(name: Str) -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c.push(name);
+    return c;
+}
+
+fn h_case_sql_shows(state: &SgState) {
+    h_show_rows(state, h_cols3(), sg_lit("FROM t ORDER BY n DESC, id ASC"));
+    h_show_rows(state, h_cols2(), sg_lit("FROM t WHERE n >= 5 AND name IS NOT NULL ORDER BY id ASC"));
+    h_show_rows(state, h_cols1(sg_lit("count(*)")), sg_lit("FROM t"));
+    h_show_rows(state, h_cols1(sg_lit("1")), sg_lit("FROM t WHERE id = CAST(x'62' AS TEXT) LIMIT 1"));
+}
+
+fn h_case_sql_a(state: SgState) -> SgState {
+    let scripts: Vec<Str> = h_sql_scripts_a();
+    state = h_run_scripts(state, &scripts);
+    h_case_sql_shows(&state);
+    return h_case_sql_a3(state);
+}
+
+fn h_case_sql_a4(state: SgState) -> SgState {
+    state = h_exec(state, sg_lit("DELETE FROM t WHERE n < 8;"));
+    h_show_rows(&state, h_cols1(sg_lit("id")), sg_lit("FROM t ORDER BY id ASC"));
+    return state;
+}
+
+fn h_case_sql_a3(state: SgState) -> SgState {
+    state = h_exec(state, sg_lit("UPDATE t SET n = 7 WHERE id = CAST(x'62' AS TEXT);"));
+    h_show_rows(&state, h_cols2(), sg_lit("FROM t WHERE id = CAST(x'62' AS TEXT)"));
+    return h_case_sql_a4(state);
+}
+
+fn h_sql_scripts_b() -> Vec<Str> {
+    let scripts: Vec<Str> = Vec::new();
+    scripts.push(sg_lit("INSERT INTO env_secret (id, name, scope, scope_key, project_id, value, time_created, time_updated) VALUES (CAST(x'7331' AS TEXT), CAST(x'6e' AS TEXT), CAST(x'67' AS TEXT), CAST(x'67' AS TEXT), NULL, CAST(x'76' AS TEXT), 1, 1) ON CONFLICT(scope_key, name) DO UPDATE SET id = excluded.id, value = excluded.value;"));
+    scripts.push(sg_lit("INSERT INTO env_secret (id, name, scope, scope_key, project_id, value, time_created, time_updated) VALUES (CAST(x'7332' AS TEXT), CAST(x'6e' AS TEXT), CAST(x'67' AS TEXT), CAST(x'67' AS TEXT), NULL, CAST(x'77' AS TEXT), 2, 2) ON CONFLICT(scope_key, name) DO UPDATE SET id = excluded.id, value = excluded.value;"));
+    return scripts;
+}
+
+fn h_cols_id_value() -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c.push(sg_lit("id")); c.push(sg_lit("value"));
+    return c;
+}
+
+fn h_case_sql_b2(state: SgState) -> SgState {
+    state = h_exec(state, sg_lit("INSERT INTO env_secret (id, name, scope, scope_key, project_id, value, time_created, time_updated) VALUES (CAST(x'7331' AS TEXT), CAST(x'6e' AS TEXT), CAST(x'67' AS TEXT), CAST(x'67' AS TEXT), NULL, CAST(x'7a' AS TEXT), 3, 3) ON CONFLICT(scope_key, name) DO UPDATE SET id = excluded.id, value = excluded.value;"));
+    h_show_rows(&state, h_cols_id_value(), sg_lit("FROM env_secret ORDER BY id ASC"));
+    return state;
+}
+
+fn h_case_sql_b(state: SgState) -> SgState {
+    let scripts: Vec<Str> = h_sql_scripts_b();
+    state = h_run_scripts(state, &scripts);
+    h_show_rows(&state, h_cols1(sg_lit("count(*)")), sg_lit("FROM env_secret"));
+    return h_case_sql_b2(state);
+}
+
+fn h_case_sql() {
+    h_case(sg_lit("s2_sql"));
+    let state: SgState = h_state(None, true, None);
+    state.fat_c.has_db = true;
+    state.fat_c.db_path = sg_lit("test.db");
+    state = h_case_sql_a(state);
+    state = h_case_sql_b(state);
+    return;
+}
+
+fn h_db_state() -> SgState {
+    return sg_attach_db(h_state(None, true, None), sg_lit("test.db"));
+}
+
+fn h_restart(state: SgState) -> SgState {
+    let store: SgStore = state.fat_c.store;
+    let fs: Vec<SgFsFile> = state.fat_c.fs;
+    let fresh: SgState = sg_state_with_store(h_state(None, true, None), store, fs);
+    return sg_attach_db(fresh, sg_lit("test.db"));
+}
+
+fn h_artifact_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sg_lit("{\"info\":{\"id\":\"art1\",\"sessionID\":\"ses1\",\"provider\":\"cloud\",\"title\":\"T1\",\"entry\":\"index.html\",\"url\":\"https://x\",\"visibility\":\"public\",\"time\":{\"created\":100,\"updated\":200}},\"files\":{\"a.txt\":\"hello\",\"sub/b.txt\":\"deep\",\"../evil\":\"no\",\"x//y\":\"no\",\"num\":5},\"destination\":\"dest1\",\"receipt\":{\"ok\":true}}"));
+    texts.push(sg_lit("{\"id\":\"art2\",\"title\":\"T2\",\"projectID\":\"p9\",\"directory\":\"/other\",\"time\":{\"created\":50,\"updated\":300}}"));
+    texts.push(sg_lit("{\"title\":\"noid\"}"));
+    return texts;
+}
+
+fn h_persist_artifacts(state: SgState, texts: &Vec<Str>) -> SgState {
+    let i: i64 = 0;
+    while i < len(texts) {
+        state = sg_persist_artifact(state, h_parse(texts[i]));
+        i = i + 1;
+    }
+    return state;
+}
+
+fn h_restart_print(state: SgState, name: Str) -> SgState {
+    state = h_restart(state);
+    h_print_collection(&state, name);
+    return state;
+}
+
+fn h_case_persist_artifact_a2(state: SgState) -> SgState {
+    state = sg_delete_artifact(state, sg_lit("art2"));
+    return h_restart_print(state, sg_lit("artifact"));
+}
+
+fn h_case_persist_artifact_a1(state: SgState) -> SgState {
+    let texts: Vec<Str> = h_artifact_texts();
+    state = h_persist_artifacts(state, &texts);
+    return h_restart_print(state, sg_lit("artifact"));
+}
+
+fn h_case_persist_artifact_a(state: SgState) -> SgState {
+    state = h_case_persist_artifact_a1(state);
+    return h_case_persist_artifact_a2(state);
+}
+
+fn h_case_persist_artifact_b1() {
+    let nodb: SgState = h_state(None, true, None);
+    let nodb2: SgState = sg_persist_artifact(nodb, h_parse(sg_lit("{\"id\":\"x\"}")));
+    h_print_collection(&nodb2, sg_lit("artifact"));
+}
+
+fn h_show_art3_time(state: &SgState) {
+    let found: SgFindOut = sg_find_item(state, sg_lit("artifact"), sg_lit("art3"));
+    if !found.found {
+        h_line(sg_lit("art3 missing"));
+        return;
+    };
+    let item_keep: JsonT = json_t_clone(&found.item);
+    let info: JsonT = sg_jfind_or(&found.item, sg_lit("info"), item_keep);
+    let created: SgOptI64 = sg_time_field(&info, sg_lit("created"));
+    if created.has {
+        let c: i64 = created.value;
+        let updated: SgOptI64 = sg_time_field(&info, sg_lit("updated"));
+        let eq: bool = updated.has && updated.value == c;
+        let text: Str = sg_lit("art3 created>0=");
+        if c > 0 { text = sg_cat(text, sg_lit("true")); } else { text = sg_cat(text, sg_lit("false")); };
+        text = sg_cat(text, sg_lit(" created=updated="));
+        if eq { text = sg_cat(text, sg_lit("true")); } else { text = sg_cat(text, sg_lit("false")); };
+        h_line(text);
+    } else {
+        h_line(sg_lit("art3 no-time"));
+    };
+}
+
+fn h_restart_show_art3(state: SgState) -> SgState {
+    state = h_restart(state);
+    h_show_art3_time(&state);
+    return state;
+}
+
+fn h_case_persist_artifact_b2(state: SgState) -> SgState {
+    state = sg_persist_artifact(state, h_parse(sg_lit("{\"id\":\"art3\",\"title\":\"T3\"}")));
+    return h_restart_show_art3(state);
+}
+
+fn h_case_persist_artifact_b(state: SgState) -> SgState {
+    h_case_persist_artifact_b1();
+    return h_case_persist_artifact_b2(state);
+}
+
+fn h_case_persist_artifact() {
+    h_case(sg_lit("s2_persist_artifact"));
+    let state: SgState = h_db_state();
+    state = h_case_persist_artifact_a(state);
+    state = h_case_persist_artifact_b(state);
+    return;
+}
+
+fn h_automation_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sg_lit("{\"id\":\"auto1\",\"name\":\"Nightly\",\"sessionID\":\"ses1\",\"trigger\":{\"kind\":\"cron\",\"expr\":\"0 0 * * *\"},\"tz\":\"Asia/Shanghai\",\"action\":{\"kind\":\"prompt\",\"text\":\"hi\"},\"status\":\"paused\",\"nextDueAt\":1000,\"expiresAt\":2000,\"runCount\":5,\"failures\":3,\"lastRunAt\":900,\"lastMessageID\":\"m1\",\"lastOutcome\":\"ok\",\"lastOutput\":\"done\",\"timeout\":\"5m\",\"retryAt\":1100,\"state\":{\"step\":1},\"eventPosition\":{\"seq\":7},\"time\":{\"created\":100,\"updated\":200}}"));
+    texts.push(sg_lit("{\"id\":\"auto2\",\"name\":\"Min\",\"time\":{\"created\":50,\"updated\":60}}"));
+    return texts;
+}
+
+fn h_persist_automations(state: SgState, texts: &Vec<Str>) -> SgState {
+    let i: i64 = 0;
+    while i < len(texts) {
+        state = sg_persist_automation(state, h_parse(texts[i]));
+        i = i + 1;
+    }
+    return state;
+}
+
+fn h_case_persist_automation_b(state: SgState) -> SgState {
+    state = sg_delete_automation(state, sg_lit("auto1"));
+    return h_restart_print(state, sg_lit("automation"));
+}
+
+fn h_case_persist_automation_a(state: SgState) -> SgState {
+    let texts: Vec<Str> = h_automation_texts();
+    state = h_persist_automations(state, &texts);
+    return h_restart_print(state, sg_lit("automation"));
+}
+
+fn h_case_persist_automation() {
+    h_case(sg_lit("s2_persist_automation"));
+    let state: SgState = h_db_state();
+    let state2: SgState = h_case_persist_automation_a(state);
+    let state3: SgState = h_case_persist_automation_b(state2);
+}
+
+fn h_show_result(label: Str, ok: bool, error: Str) {
+    if ok {
+        h_line(sg_cat3(label, sg_lit(" "), sg_lit("ok")));
+    } else {
+        h_line(sg_cat3(label, sg_lit(" error "), error));
+    };
+}
+
+struct HSecretCase { label: Str, text: Str }
+
+fn h_secret_case(label: Str, text: Str) -> HSecretCase {
+    return HSecretCase { label: label, text: text };
+}
+
+fn h_secret_cases_a() -> Vec<HSecretCase> {
+    let cases: Vec<HSecretCase> = Vec::new();
+    cases.push(h_secret_case(sg_lit("persist-global"), sg_lit("{\"id\":\"sec1\",\"name\":\"API_KEY\",\"scope\":\"global\",\"value\":\"v1\",\"timeCreated\":10,\"timeUpdated\":20}")));
+    cases.push(h_secret_case(sg_lit("persist-project"), sg_lit("{\"id\":\"sec2\",\"name\":\"TOKEN\",\"scope\":\"project\",\"projectID\":\"p1\",\"value\":\"v2\",\"timeCreated\":11,\"timeUpdated\":21}")));
+    return cases;
+}
+
+fn h_secret_cases_b() -> Vec<HSecretCase> {
+    let cases: Vec<HSecretCase> = Vec::new();
+    cases.push(h_secret_case(sg_lit("persist-upsert"), sg_lit("{\"id\":\"sec1\",\"name\":\"API_KEY\",\"scope\":\"global\",\"value\":\"v1b\",\"timeCreated\":10,\"timeUpdated\":30}")));
+    cases.push(h_secret_case(sg_lit("persist-same-name"), sg_lit("{\"id\":\"sec9\",\"name\":\"API_KEY\",\"scope\":\"global\",\"value\":\"v9\",\"timeCreated\":12,\"timeUpdated\":22}")));
+    cases.push(h_secret_case(sg_lit("persist-incomplete"), sg_lit("{\"id\":\"x\",\"name\":\"N\"}")));
+    return cases;
+}
+
+fn h_run_secret_cases(state: SgState, cases: &Vec<HSecretCase>) -> SgState {
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: SgExecOut = sg_persist_secret(state, h_parse(cases[i].text));
+        state = r.state;
+        h_show_result(cases[i].label, r.ok, r.error);
+        i = i + 1;
+    }
+    return state;
+}
+
+fn h_case_secret_a2(state: SgState) -> SgState {
+    h_show_rows(&state, h_cols1(sg_lit("count(*)")), sg_lit("FROM project"));
+    let cases: Vec<HSecretCase> = h_secret_cases_b();
+    return h_run_secret_cases(state, &cases);
+}
+
+fn h_case_secret_a(state: SgState) -> SgState {
+    let cases: Vec<HSecretCase> = h_secret_cases_a();
+    state = h_run_secret_cases(state, &cases);
+    return h_case_secret_a2(state);
+}
+
+fn h_delete_secret_project(state: SgState) -> SgState {
+    let r: SgExecOut = sg_delete_secret(state, Some(sg_lit("TOKEN")), Some(sg_lit("project")), Some(sg_lit("p1")));
+    h_show_result(sg_lit("delete-project"), r.ok, r.error);
+    return r.state;
+}
+
+fn h_delete_secret_none(state: SgState) -> SgState {
+    let r: SgExecOut = sg_delete_secret(state, None, Some(sg_lit("global")), None);
+    h_show_result(sg_lit("delete-none"), r.ok, r.error);
+    return r.state;
+}
+
+fn h_case_secret_b2(state: SgState) -> SgState {
+    state = h_delete_secret_none(state);
+    return h_restart_print(state, sg_lit("secret"));
+}
+
+fn h_case_secret_b1(state: SgState) -> SgState {
+    state = h_restart_print(state, sg_lit("secret"));
+    return h_delete_secret_project(state);
+}
+
+fn h_case_secret_b(state: SgState) -> SgState {
+    state = h_case_secret_b1(state);
+    return h_case_secret_b2(state);
+}
+
+fn h_case_secret() {
+    h_case(sg_lit("s2_secret"));
+    let state: SgState = h_db_state();
+    state = h_case_secret_a(state);
+    state = h_case_secret_b(state);
+    return;
+}
+
+fn h_cred_key(key: Str, meta: Vec<JsonTField>, has_meta: bool) -> SgCredValue {
+    let value: SgCredValue = sg_cred_blank_value();
+    value.kind = 0;
+    value.key = key;
+    value.has_metadata = has_meta;
+    if has_meta {
+        let obj: JsonT = sg_jobj(meta);
+        value.metadata_text = sg_jtext(&obj);
+    };
+    return value;
+}
+
+fn h_connect_show(state: SgState, label: Str, integration: Str, cred_label: Option<Str>, value: SgCredValue) -> SgState {
+    let r: SgExecOut = sg_store_connect_credential(state, integration, cred_label, value);
+    h_show_result(label, r.ok, r.error);
+    return r.state;
+}
+
+fn h_cred_key_plain(key: Str) -> SgCredValue {
+    let no_meta: Vec<JsonTField> = Vec::new();
+    return h_cred_key(key, no_meta, false);
+}
+
+fn h_cred_key_eu() -> SgCredValue {
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(sg_jfield(sg_lit("region"), sg_jstr(sg_lit("eu"))));
+    return h_cred_key(sg_lit("sk-2"), meta, true);
+}
+
+fn h_cred_ext() -> SgCredValue {
+    let ext: SgCredValue = sg_cred_blank_value();
+    ext.kind = 2;
+    ext.method_id = sg_lit("gh-cli");
+    return ext;
+}
+
+fn h_cred_oauth() -> SgCredValue {
+    let oauth: SgCredValue = sg_cred_blank_value();
+    oauth.kind = 1;
+    oauth.method_id = sg_lit("oauth-1");
+    oauth.refresh = sg_lit("r1");
+    oauth.access = sg_lit("a1");
+    oauth.expires = 9999;
+    return oauth;
+}
+
+fn h_case_credential_a3(state: SgState) -> SgState {
+    state = h_connect_show(state, sg_lit("local-ext"), sg_lit("github"), None, h_cred_ext());
+    h_print_collection(&state, sg_lit("credential"));
+    return state;
+}
+
+fn h_case_credential_a2(state: SgState) -> SgState {
+    state = h_connect_show(state, sg_lit("local-key2"), sg_lit("openai"), None, h_cred_key_eu());
+    return h_case_credential_a3(state);
+}
+
+fn h_case_credential_a(state: SgState) -> SgState {
+    state = h_connect_show(state, sg_lit("local-key"), sg_lit("openai"), Some(sg_lit("main")), h_cred_key_plain(sg_lit("sk-1")));
+    return h_case_credential_a2(state);
+}
+
+fn h_insert_bad_cred(state: SgState) -> SgState {
+    let bad: SgExecOut = sg_store_exec(state, sg_lit("INSERT INTO credential (id, integration_id, label, active, value) VALUES (CAST(x'626164' AS TEXT), CAST(x'78' AS TEXT), CAST(x'62' AS TEXT), 0, CAST(x'7b7d' AS TEXT));"));
+    return bad.state;
+}
+
+fn h_case_credential_b2(state: SgState) -> SgState {
+    state = h_insert_bad_cred(state);
+    return h_restart_print(state, sg_lit("credential"));
+}
+
+fn h_case_credential_b1(state: SgState) -> SgState {
+    state = h_connect_show(state, sg_lit("db-key"), sg_lit("anthropic"), None, h_cred_key_plain(sg_lit("sk-a")));
+    h_print_collection(&state, sg_lit("credential"));
+    return h_case_credential_b2(state);
+}
+
+fn h_case_credential_b(state: SgState) -> SgState {
+    state = h_connect_show(state, sg_lit("db-oauth"), sg_lit("anthropic"), Some(sg_lit("work")), h_cred_oauth());
+    return h_case_credential_b1(state);
+}
+
+fn h_case_credential() {
+    h_case(sg_lit("s2_credential"));
+    let state: SgState = h_state(None, true, None);
+    state = h_case_credential_a(state);
+    let state2: SgState = h_db_state();
+    state2 = h_case_credential_b(state2);
+    return;
+}
+
+fn h_device(id: Str, name: Str) -> SgPushDevice {
+    let sessions: Vec<SgPair> = Vec::new();
+    sessions.push(sg_pair(sg_lit("s1"), sg_lit("{\"level\":\"all\"}")));
+    return SgPushDevice { id: id, name: name, platform: sg_lit("ios"), callback_url: sg_cat(sg_lit("https://cb/"), id), phone_key: sg_cat(sg_lit("pk-"), id), server_key: sg_cat(sg_lit("sk-"), id), secret: sg_cat(sg_lit("sec-"), id), expires_at: 5000, default_level: sg_lit("all"), paused: false, sessions: sessions, created: 100, updated: 200 };
+}
+
+fn h_print_push(state: &SgState) {
+    let settings: JsonT = h_parse(state.fat_c.push_settings_text);
+    h_line(sg_cat(sg_lit("settings "), sg_jtext(&settings)));
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.fat_c.push_devices) {
+        ids.push(state.fat_c.push_devices[i].id);
+        i = i + 1;
+    }
+    ids = h_sort_strs(ids);
+    i = 0;
+    while i < len(ids) {
+        let idx: i64 = sg_push_device_index(state, ids[i]);
+        let device: SgPushDevice = state.fat_c.push_devices[idx];
+        let device_json: JsonT = sg_push_device_json(&device);
+        h_line(sg_cat(sg_lit("device "), sg_jtext(&device_json)));
+        i = i + 1;
+    }
+    let keys: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(state.fat_c.push_bells) {
+        keys.push(state.fat_c.push_bells[i].key);
+        i = i + 1;
+    }
+    keys = h_sort_strs(keys);
+    i = 0;
+    while i < len(keys) {
+        let idx: i64 = sg_bell_index(state, keys[i]);
+        let bell: JsonT = h_parse(state.fat_c.push_bells[idx].value);
+        h_line(sg_cat3(sg_lit("bell "), keys[i], sg_cat(sg_lit(" "), sg_jtext(&bell))));
+        i = i + 1;
+    }
+    return;
+}
+
+fn h_sort_strs(values: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 1;
+    while i < len(values) {
+        let j: i64 = i;
+        while j > 0 && sg_str_cmp(values[j - 1], values[j]) > 0 {
+            let tmp: Str = values[j - 1];
+            values[j - 1] = values[j];
+            values[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return values;
+}
+
+fn h_push_setup_a2(state: SgState) -> SgState {
+    state = sg_push_set_device(state, h_device(sg_lit("d1"), sg_lit("Phone")));
+    return sg_push_set_device(state, h_device(sg_lit("d2"), sg_lit("Tablet")));
+}
+
+fn h_push_setup_a(state: SgState) -> SgState {
+    state = sg_push_set_settings(state, h_parse(sg_lit("{\"paused\":true,\"level\":\"x\"}")));
+    return h_push_setup_a2(state);
+}
+
+fn h_push_setup_b2(state: SgState) -> SgState {
+    state = sg_push_set_bell(state, sg_lit("s2"), h_parse(sg_lit("{\"level\":\"none\"}")));
+    return sg_persist_push(state);
+}
+
+fn h_push_setup_b(state: SgState) -> SgState {
+    state = sg_push_set_bell(state, sg_lit("s1"), h_parse(sg_lit("{\"level\":\"all\"}")));
+    return h_push_setup_b2(state);
+}
+
+fn h_restart_print_push(state: SgState) -> SgState {
+    state = h_restart(state);
+    h_print_push(&state);
+    return state;
+}
+
+fn h_push_setup(state: SgState) -> SgState {
+    state = h_push_setup_a(state);
+    return h_push_setup_b(state);
+}
+
+fn h_case_push_a(state: SgState) -> SgState {
+    state = h_push_setup(state);
+    return h_restart_print_push(state);
+}
+
+fn h_drop_bell_s2(state: SgState) -> SgState {
+    let kept: Vec<SgPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.fat_c.push_bells) {
+        if !sg_eq(state.fat_c.push_bells[i].key, sg_lit("s2")) { kept.push(state.fat_c.push_bells[i]); };
+        i = i + 1;
+    }
+    state.fat_c.push_bells = kept;
+    return state;
+}
+
+fn h_case_push_b2(state: SgState) -> SgState {
+    state = sg_kv_set(state, sg_lit("push:device:bad"), h_parse(sg_lit("{\"id\":\"bad\",\"name\":\"Bad\"}")));
+    return h_restart_print_push(state);
+}
+
+fn h_case_push_b1(state: SgState) -> SgState {
+    state = h_drop_bell_s2(state);
+    return sg_persist_push(state);
+}
+
+fn h_case_push_b0(state: SgState) -> SgState {
+    state = sg_push_remove_device(state, sg_lit("d2"));
+    return h_case_push_b1(state);
+}
+
+fn h_case_push_b(state: SgState) -> SgState {
+    state = h_case_push_b0(state);
+    return h_case_push_b2(state);
+}
+
+fn h_case_push() {
+    h_case(sg_lit("s2_push"));
+    let state: SgState = h_db_state();
+    state = h_case_push_a(state);
+    state = h_case_push_b(state);
+    return;
+}

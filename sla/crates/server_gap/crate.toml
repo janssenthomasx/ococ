@@ -1,0 +1,4 @@
+name = "server_gap"
+deps = ["str_util", "float_bits_util", "json"]
+entry = "src/server_gap.sla"
+oracle = "lib/server_gap.ml (server gap handlers: pair/connect, machine, collections+CRUD, pty/shell, fs, vcs, jobs, integration/mcp/plugin/push, artifact, automation, blob/secret/credential/permission, pv validation, handler dispatch; dependency faces scripted in tests/oracle_src)"
