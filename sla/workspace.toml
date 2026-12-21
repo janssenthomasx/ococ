@@ -262,4 +262,6 @@ members = [
   "config_load",
   "mini",
   "catalog_snapshot",
+  "mini_live",
+  "run_cmd",
 ]
