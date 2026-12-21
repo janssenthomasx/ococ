@@ -82,7 +82,7 @@ cp "$REPO_ROOT/lib/codemode_exec.ml" "$WORK/"
 cp "$REPO_ROOT/lib/server_handlers.ml" "$WORK/"
 cp "$REPO_ROOT/lib/tui_sidebar.ml" "$WORK/"
 cp "$CRATE/tests/tui_sidebar_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" \
   "$WORK/message.ml" \
   "$WORK/model_ref.ml" \

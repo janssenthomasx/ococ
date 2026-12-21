@@ -99,7 +99,7 @@ cp "$REPO_ROOT/lib/config_watch.ml" "$WORK/"
 cp "$REPO_ROOT/lib/machine.ml" "$WORK/"
 cp "$REPO_ROOT/lib/completions.ml" "$WORK/"
 cp "$CRATE/tests/cli_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" "$WORK/mini_service.ml" \
   "$WORK/oauth_page.ml" \
   "$WORK/auth_login.ml" \

@@ -64,7 +64,7 @@ cp "$CRATE/tests/ai_async_tools_stub.ml" "$WORK/ai_async_tools.ml"
 cp "$CRATE/tests/effort_updates_stub.ml" "$WORK/effort_updates.ml"
 cp "$REPO_ROOT/lib/runner_provider.ml" "$WORK/"
 cp "$CRATE/tests/runner_provider_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" \
   "$WORK/message.ml" \
   "$WORK/model_ref.ml" \

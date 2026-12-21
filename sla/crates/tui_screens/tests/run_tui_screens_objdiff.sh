@@ -88,7 +88,7 @@ cp "$REPO_ROOT/lib/migrations.ml" "$WORK/"
 cp "$REPO_ROOT/lib/tui_message.ml" "$WORK/"
 cp "$REPO_ROOT/lib/tui_screens.ml" "$WORK/"
 cp "$CRATE/tests/tui_screens_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" \
   "$WORK/oauth_page.ml" \
   "$WORK/auth_login.ml" \

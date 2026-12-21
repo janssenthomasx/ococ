@@ -92,7 +92,7 @@ cp "$REPO_ROOT/lib/fuzzy.ml" "$WORK/"
 cp "$REPO_ROOT/lib/tui_input.ml" "$WORK/"
 cp "$REPO_ROOT/lib/acp.ml" "$WORK/"
 cp "$CRATE/tests/acp_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" \
   "$WORK/oauth_page.ml" \
   "$WORK/auth_login.ml" \

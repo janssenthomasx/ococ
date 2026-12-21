@@ -80,7 +80,7 @@ for stub in background_jobs pty http_server tui_util file_mutation codemode_ocam
 cp "$REPO_ROOT/lib/config_load.ml" "$WORK/"
 cp "$REPO_ROOT/lib/codemode_exec.ml" "$WORK/"
 cp "$CRATE/tests/codemode_exec_oracle.ml" "$WORK/"
-timeout 120 "$OCAMLC" -keywords 4.14 -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" \
   "$WORK/message.ml" \
   "$WORK/model_ref.ml" \
