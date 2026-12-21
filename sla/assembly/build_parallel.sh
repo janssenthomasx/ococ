@@ -54,7 +54,7 @@ assemble_unit() {
   local t2=$(date +%s.%N)
   as -o "$o" "$s" || { echo "unit$i AS FAILED" >> "$WORK/obj/unit$i.log"; return 1; }
   local syms
-  syms=$(nm "$o" | awk '$2=="T" && $3 ~ /^sa_f___sla_/ {print $3}')
+  syms=$(nm "$o" | awk '$2=="T" && $3 ~ /^(__sla_|sa_f___sla_)/ {print $3}')
   if [ -n "$syms" ]; then
     local args=""; for sym in $syms; do args="$args --weaken-symbol=$sym"; done
     objcopy $args "$o" || return 1
