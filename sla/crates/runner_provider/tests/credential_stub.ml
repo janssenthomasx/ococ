@@ -1,0 +1,9 @@
+type metadata = (string * Json.t) list
+type value = Key of { key : string; metadata : metadata option } | OAuth of { method_id : string; refresh : string; access : string; expires : int; metadata : metadata option } | External of { method_id : string; metadata : metadata option }
+type entry = { id : string; integration_id : string; label : string; active : bool; value : value }
+type store = { rows : entry list }
+let list store integration_id = List.filter (fun e -> e.integration_id = integration_id) store.rows
+let active_entry store integration_id =
+  let rows = list store integration_id in
+  match List.find_opt (fun e -> e.active) rows with Some _ as e -> e | None -> (match rows with e :: _ -> Some e | [] -> None)
+let get store id = List.find_opt (fun e -> e.id = id) store.rows

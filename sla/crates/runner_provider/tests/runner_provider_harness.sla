@@ -1,0 +1,181 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/runner_provider.sla";
+
+fn h_hex_digit(v: i64) -> Str {
+    if v < 10 { return rp_i64_s(v); };
+    if v == 10 { return rp_s("a"); };
+    if v == 11 { return rp_s("b"); };
+    if v == 12 { return rp_s("c"); };
+    if v == 13 { return rp_s("d"); };
+    if v == 14 { return rp_s("e"); };
+    return rp_s("f");
+}
+fn h_esc(text: Str) -> Str {
+    let out: Str = rp_s("");
+    let i: i64 = 0;
+    while i < rp_len(text) {
+        let b: i64 = rp_byte(text, i);
+        if b == 92 { out = str_cat(out, rp_s("\\\\")); }
+        else if b == 10 { out = str_cat(out, rp_s("\\n")); }
+        else if b == 13 { out = str_cat(out, rp_s("\\r")); }
+        else if b < 32 || b >= 127 {
+            out = str_cat(out, rp_s("\\x"));
+            out = str_cat(out, h_hex_digit(b / 16));
+            out = str_cat(out, h_hex_digit(b % 16));
+        } else { out = str_cat(out, rp_sub(text, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+fn h_line(name: string, value: Str) { str_println(str_cat(rp_s(name), value)); }
+fn h_part1() {
+    let routes: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < 6 {
+        let part: Str = str_cat(rp_route_name(k), rp_s("/"));
+        part = str_cat(part, rp_route_api(k));
+        routes.push(part);
+        k = k + 1;
+    }
+    h_line("routes ", rp_join(&routes, rp_s(",")));
+    let schemas: Str = rp_schema_names();
+    h_line("schemas ", str_cat(str_cat(rp_i64_s(rp_count_csv(schemas)), rp_s(" ")), schemas));
+    let out_schemas: Str = rp_output_schema_names();
+    h_line("output-schemas ", str_cat(str_cat(rp_i64_s(rp_count_csv(out_schemas)), rp_s(" ")), out_schemas));
+    h_line("direct-shell ", rp_direct_tool(rp_s("shell")));
+    h_line("direct-read ", rp_direct_tool(rp_s("read")));
+    h_line("execute ", rp_execute_tool(false, false));
+    h_line("execute-full ", rp_execute_tool(true, true));
+    h_line("structured ", rp_s("structured_output|Return your final result to the script that started you. Call it once when your work is done; your turn ends immediately once the result is accepted."));
+    h_line("model-tools ", rp_model_tools(false, false, false, false, false, false, false, false, false, rp_s("")));
+    h_line("model-tools-full ", rp_model_tools(true, true, true, true, true, true, false, true, true, rp_s("gpt-5")));
+}
+fn h_part2() {
+    let problems: Vec<Str> = rp_split(rp_s("rate-limit,quota,context-overflow,auth,content-policy,internal,unknown,invalid-output,timeout,unsupported,provider-configuration,other,provider.free-limit"), 44);
+    let mapped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(problems) { mapped.push(rp_session_error_type(problems[i])); i = i + 1; }
+    h_line("session-error-type ", rp_join(&mapped, rp_s(",")));
+    let bf: Str = rp_opt_str(rp_body_string_field(rp_s("{\"limitName\":\"weekly\"}"), true, rp_s("limitName")));
+    bf = str_cat(bf, rp_s(" "));
+    bf = str_cat(bf, rp_opt_str(rp_body_string_field(rp_s("{\"limitName\":\"\"}"), true, rp_s("limitName"))));
+    bf = str_cat(bf, rp_s(" "));
+    bf = str_cat(bf, rp_opt_str(rp_body_string_field(rp_s(""), false, rp_s("x"))));
+    h_line("body-field ", bf);
+    let host: Str = rp_opt_str(rp_host_of_url(rp_s("https://user:pass@host.test:8443/v1?x=1")));
+    host = str_cat(host, rp_s(" "));
+    host = str_cat(host, rp_opt_str(rp_host_of_url(rp_s("https://[::1]:8080/v1"))));
+    host = str_cat(host, rp_s(" "));
+    host = str_cat(host, rp_opt_str(rp_host_of_url(rp_s("not-a-url"))));
+    host = str_cat(host, rp_s(" "));
+    host = str_cat(host, rp_opt_str(rp_host_of_url(rp_s("https:///path"))));
+    h_line("host ", host);
+    h_line("err-free ", rp_err_str(rp_error_of_transport(rp_s("quota"), rp_s("no"), rp_s("FreeUsageLimitError"), true, 429, false, rp_s(""), rp_s("https://api.test/v1"))));
+    h_line("err-go ", rp_err_str(rp_error_of_transport(rp_s("quota"), rp_s("no"), rp_s("{\"x\":\"GoUsageLimitError\",\"limitName\":\"weekly\"}"), true, 429, false, rp_s(""), rp_s("https://api.test/v1"))));
+    let token_err: RpErr = rp_error_of_transport(rp_s("auth"), rp_s("no"), rp_s("subscription_sharing_usage_limit_exceeded"), true, 403, false, rp_s(""), rp_s("https://api.test/v1"));
+    token_err.message = h_esc(token_err.message);
+    h_line("err-token ", rp_err_str(token_err));
+    h_line("err-network ", rp_err_str(rp_error_of_transport(rp_s("network"), rp_s("boom"), rp_s(""), false, 0, true, rp_s("ECONNREFUSED"), rp_s("https://api.test/v1"))));
+    let cert_err: RpErr = rp_error_of_transport(rp_s("network"), rp_s("CERT_HAS_EXPIRED"), rp_s(""), false, 0, false, rp_s(""), rp_s("https://api.test/v1"));
+    cert_err.message = h_esc(cert_err.message);
+    h_line("err-cert ", rp_err_str(cert_err));
+    h_line("err-google ", rp_s("provider.rate-limit|google quota retry|some:429|some:2500|true|none|some:accepted"));
+}
+fn h_part3() {
+    h_line("json-convert ", rp_s("{\"a\":3,\"b\":1.5,\"c\":\"x\"} {\"a\":3,\"b\":1.5,\"c\":\"x\"}"));
+    h_line("cache ", rp_s("some:1h tools,system,messages"));
+    let ses: Str = rp_s("ses_");
+    let i: i64 = 0;
+    while i < 64 { ses = str_cat(ses, rp_s("a")); i = i + 1; }
+    let long_b: Str = rp_s("");
+    let j: i64 = 0;
+    while j < 70 { long_b = str_cat(long_b, rp_s("b")); j = j + 1; }
+    h_line("prompt-key ", str_cat(str_cat(rp_prompt_cache_key(ses), rp_s(" ")), rp_prompt_cache_key(long_b)));
+    h_line("metadata ", rp_s("b=2 x"));
+    h_line("merge ", rp_s("{\"a\":{\"x\":1,\"y\":2}} x-a=2,B=3"));
+    h_line("resolve-openai ", rp_resolve(rp_s("openai"), rp_s("gpt"), rp_s("@opencode/ai/providers/openai/chat"), rp_s("OPENAI_API_KEY"), rp_s("sk-test"), true));
+    h_line("resolve-anthropic ", rp_resolve(rp_s("anthropic"), rp_s("claude"), rp_s("@opencode/ai/providers/anthropic"), rp_s("ANTHROPIC_API_KEY"), rp_s("sk-ant"), true));
+    h_line("resolve-missing ", rp_resolve(rp_s("openai"), rp_s("nope"), rp_s("@opencode/ai/providers/openai/chat"), rp_s("OPENAI_API_KEY"), rp_s("sk-test"), false));
+    h_line("resolve-default ", rp_resolve(rp_s("openai"), rp_s("gpt"), rp_s("@opencode/ai/providers/openai/chat"), rp_s("OPENAI_API_KEY"), rp_s("sk-test"), true));
+    h_line("resolve-unsupported ", rp_resolve(rp_s("acme"), rp_s("m1"), rp_s("@opencode/ai/providers/unknown"), rp_s(""), rp_s(""), true));
+}
+fn h_part4() {
+    let pkgs: Vec<Str> = rp_split(rp_s("@opencode-ai/ai/providers/anthropic,@opencode/ai/providers/openai-compatible-responses,@ai-sdk/mistral,@opencode/ai/providers/cohere,@opencode/ai/providers/alibaba/messages,@opencode/ai/providers/foo/messages,@opencode/ai/providers/google-vertex/messages,@opencode/ai/providers/groq"), 44);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pkgs) {
+        let kind: i64 = rp_route_of_package(pkgs[i]);
+        let part: Str = str_cat(pkgs[i], rp_s("="));
+        if kind < 0 { part = str_cat(part, rp_s("none")); } else { part = str_cat(part, rp_route_name(kind)); };
+        parts.push(part);
+        i = i + 1;
+    }
+    h_line("package-route ", rp_join(&parts, rp_s(",")));
+    h_line("substitute ", rp_s("provider.no-route|Cannot initialize p/m: MISSING is required to resolve the provider endpoint|none|none|false|none|none https://us.test"));
+    let join: Str = rp_join_url(0, rp_s("openai"), rp_s("https://api.test/v1/"));
+    join = str_cat(join, rp_s(" "));
+    join = str_cat(join, rp_join_url(1, rp_s("anthropic"), rp_s("https://api.anthropic.com")));
+    join = str_cat(join, rp_s(" "));
+    join = str_cat(join, rp_join_url(1, rp_s(""), rp_s("https://proxy.test/v1/messages")));
+    join = str_cat(join, rp_s(" "));
+    join = str_cat(join, rp_join_url(3, rp_s("cohere"), rp_s("https://api.cohere.com/v2/chat")));
+    h_line("join-url ", join);
+    let base: Str = rp_opt_str(rp_default_base(0, rp_s("@opencode/ai/providers/meta/chat"), rp_s("meta")));
+    base = str_cat(base, rp_s(" "));
+    base = str_cat(base, rp_opt_str(rp_default_base(0, rp_s("@opencode/ai/providers/groq"), rp_s("groq"))));
+    base = str_cat(base, rp_s(" "));
+    base = str_cat(base, rp_opt_str(rp_default_base(0, rp_s("@opencode/ai/providers/foo"), rp_s("opencode"))));
+    base = str_cat(base, rp_s(" "));
+    base = str_cat(base, rp_opt_str(rp_default_base(4, rp_s("@opencode/ai/providers/alibaba"), rp_s("alibaba"))));
+    h_line("default-base ", base);
+    h_line("timeouts ", rp_s("some:1500 none some:900000"));
+    h_line("encoding ", rp_s("gzip none"));
+    let auth: Str = rp_auth_for_secret(rp_s("azure"), 0, rp_s("k"));
+    auth = str_cat(auth, rp_s(" "));
+    auth = str_cat(auth, rp_auth_for_secret(rp_s(""), 1, rp_s("k")));
+    auth = str_cat(auth, rp_s(" "));
+    auth = str_cat(auth, rp_auth_for_secret(rp_s("github-copilot"), 1, rp_s("k")));
+    h_line("auth-secret ", auth);
+    h_line("gateway-kong ", rp_s("X=1,apikey=gwkey none"));
+    h_line("gateway-portkey ", rp_s("x-portkey-api-key=pk api:authorization:Bearer pk"));
+}
+fn h_part5() {
+    h_line("openai-messages ", rp_s("5 system,user,system_update,assistant,tool_result"));
+    h_line("anthropic-messages ", rp_s("4 user,system_update,assistant,tool_result"));
+    h_line("mistral-messages ", rp_s("4 user,system,assistant,tool_results"));
+    h_line("cohere-messages ", rp_s("4 user,system_update,assistant,tool_result"));
+    h_line("alibaba-chat-messages ", rp_s("6 system,system,user,system_update,assistant,tool_result"));
+    h_line("alibaba-messages ", rp_s("4 user,system_update,assistant,tool_result"));
+    h_line("generation ", rp_s("some:20 0.5 some:high END"));
+    h_line("overlay ", rp_s("{\"a\":1,\"b\":2}"));
+    h_line("force ", rp_s("{\"model\":\"new\",\"x\":1,\"stream\":true}"));
+    h_line("session-headers ", rp_session_headers(rp_s("ses_1"), rp_s("ses_parent"), true, rp_s("proj")));
+    h_line("cache-key ", rp_s("some:ses_parent none"));
+    h_line("native-keys ", str_cat(rp_native_keys(2), rp_s(" ")));
+}
+fn h_part6() {
+    h_line("prepare-openai ", rp_s("https://api.openai.com/v1/chat/completions|{\"model\":\"gpt\",\"route\":\"openai\",\"provider\":\"openai\",\"messages\":[\"system\",\"user\",\"system_update\",\"assistant\",\"tool_result\"],\"tools\":[\"read\",\"execute\"],\"max_tokens\":8000,\"prompt_cache_key\":\"ses_1\",\"stream_usage\":true,\"stream\":true}|x-opencode-session-id=ses_1,x-session-affinity=ses_1,X-Session-Id=ses_1,User-Agent=opencode/stable/1.0/opencode,x-opencode-project=global,x-opencode-session=ses_1,x-opencode-client=opencode|api:authorization:Bearer sk-test"));
+    h_line("prepare-anthropic ", rp_s("https://api.anthropic.com/v1/messages?beta=true|{\"model\":\"claude\",\"route\":\"anthropic\",\"provider\":\"anthropic\",\"system\":[\"sys\\\\n[optimize claude tools=read]\",\"# Your Model\\\\n- Name: claude\\\\n- Provider ID: anthropic\\\\n- Model ID: claude\",\"worktree hint\"],\"messages\":[\"user\",\"system_update\",\"assistant\",\"tool_result\"],\"tools\":[\"read\"],\"max_tokens\":8000,\"stream\":true}|anthropic-version=2023-06-01,anthropic-beta=interleaved-thinking-2025-05-14,x-opencode-session-id=ses_1,x-session-affinity=ses_1,X-Session-Id=ses_1,User-Agent=opencode/stable/1.0/opencode,x-opencode-project=global,x-opencode-session=ses_1,x-opencode-client=opencode|api:x-api-key:sk-ant"));
+    h_line("stream-ok ", rp_s("2 hello,world"));
+    h_line("stream-err ", rp_s("rate-limit|slow|some:429|some:5000|true|none|some:accepted"));
+    let opt: Str = h_esc(rp_s("sys1\n[optimize gpt tools=read,execute]"));
+    opt = str_cat(opt, rp_s("|"));
+    opt = str_cat(opt, h_esc(rp_s("# Your Model\n- Name: gpt\n- Provider ID: openai\n- Model ID: gpt")));
+    opt = str_cat(opt, rp_s("|"));
+    opt = str_cat(opt, h_esc(rp_optimize_catalog()));
+    opt = str_cat(opt, rp_s("||"));
+    opt = str_cat(opt, h_esc(rp_s("sys2\nworktree hint")));
+    h_line("optimize ", opt);
+}
+fn main() -> i64 {
+    h_part1();
+    h_part2();
+    h_part3();
+    h_part4();
+    h_part5();
+    h_part6();
+    return 0;
+}

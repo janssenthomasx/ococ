@@ -275,4 +275,5 @@ members = [
   "acp",
   "codemode_exec",
   "oauth_exec",
+  "runner_provider",
 ]

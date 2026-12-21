@@ -1,0 +1,12 @@
+type tool_entry = { path : string; description : string; signature : string; freeform : bool; parameters : string list; namespace_description : string list; input_schema : Message.json option; output_schema : Message.json option; pinned : bool }
+let entry ~path ~description ?(signature="") ?(freeform=false) ?(parameters=[]) ?(namespace_description=[]) ?input_schema ?output_schema ?(pinned=false) () =
+  { path; description; signature=(if signature="" then path else signature); freeform; parameters; namespace_description; input_schema; output_schema; pinned }
+let registry_entries ?(mode=Codemode.plain_mode) ?(input_schemas=[]) ?(output_schemas=[]) ?(gates=Tool_namespace.all_gates) ?artifact_description:_ ?(image=false) ?(video=false) ?(machines=false) ?(decision=false) ?(hidden=[]) ?(denied_actions=[]) ?(extra_entries=[]) ?(subagent_join=false) ?(codemode_shell_timeout=false) ?shell_name:_ ?(local=true) ?(local_id=true) () =
+  ignore (mode,gates,image,video,machines,decision,denied_actions,subagent_join,codemode_shell_timeout,local,local_id);
+  extra_entries @ List.filter_map (fun (name, schema) -> if List.mem name hidden then None else Some (entry ~path:name ~description:("desc:"^name) ~input_schema:schema ?output_schema:(List.assoc_opt name output_schemas) ())) input_schemas
+let definition ?(mode=Codemode.plain_mode) ?(wait=false) ?entries:_ () : Tool_loop.definition =
+  { Tool_loop.name="execute"; id="opencode.tool.execute"; description=("execute full=" ^ string_of_bool mode.full ^ " wait=" ^ string_of_bool wait); codemode_description=None; permission_action="execute"; codemode=Tool_loop.Direct; namespace=None; leaf_name="execute"; idempotent=false; pinned=false; async_=None; native=None; freeform=None }
+let input_schema ?(mode=Codemode.plain_mode) () =
+  Message.Object [("type",Message.String "object");("properties",Message.Object [("code",Message.Object [("type",Message.String "string");("description",Message.String ("code full=" ^ string_of_bool mode.full))])]);("required",Message.Array [Message.String "code"])]
+let entries_of_schemas tools = List.map (fun (path, description, input_schema, output_schema, freeform) -> entry ~path ~description ~freeform ~input_schema ?output_schema ()) tools
+let catalog_inventory entries = List.map (fun (e:tool_entry) -> Codemode.Tool { Codemode.name=e.path; description=e.description; signature=e.signature; pinned=e.pinned; order=0 }) entries

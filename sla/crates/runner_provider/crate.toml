@@ -1,0 +1,4 @@
+name = "runner_provider"
+version = "0.1.0"
+entry = "src/runner_provider.sla"
+deps = ["str_util", "json", "generation", "float_bits_util", "message"]

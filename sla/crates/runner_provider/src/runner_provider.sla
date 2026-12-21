@@ -1,0 +1,532 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// runner_provider: session runner provider wiring. Pure logic is real;
+// provider bodies/transport/catalog/tool registry host surface is modeled
+// per tests/GAPS.md (oracle stubs mirror the same semantics).
+
+fn rp_s(text: string) -> Str { return str_from_string(text); }
+fn rp_len(text: Str) -> i64 { return text.len as i64; }
+fn rp_i64_s(value: i64) -> Str { return str_from_string(format("{}", value)); }
+fn rp_byte(text: Str, index: i64) -> i64 { return str_byte(text, index); }
+fn rp_sub(text: Str, start: i64, count: i64) -> Str { return str_sub(text, start, count); }
+fn rp_bool(value: bool) -> Str { if value { return rp_s("true"); }; return rp_s("false"); }
+fn rp_trim(text: Str) -> Str {
+    let start: i64 = 0;
+    while start < rp_len(text) {
+        let b: i64 = rp_byte(text, start);
+        if b == 32 || b == 9 || b == 10 || b == 13 { start = start + 1; } else { break; };
+    }
+    let end: i64 = rp_len(text);
+    while end > start {
+        let b: i64 = rp_byte(text, end - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 { end = end - 1; } else { break; };
+    }
+    return rp_sub(text, start, end - start);
+}
+fn rp_lower_byte(b: i64) -> i64 { if b >= 65 && b <= 90 { return b + 32; }; return b; }
+fn rp_from_bytes(bytes: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bytes) {
+        let b: i64 = bytes[i] % 256;
+        if b < 0 { b = b + 256; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn rp_lower(text: Str) -> Str {
+    let bytes: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < rp_len(text) { bytes.push(rp_lower_byte(rp_byte(text, i))); i = i + 1; }
+    return rp_from_bytes(&bytes);
+}
+fn rp_starts(text: Str, prefix: Str) -> bool {
+    if rp_len(text) < rp_len(prefix) { return false; };
+    return str_equal(rp_sub(text, 0, rp_len(prefix)), prefix);
+}
+fn rp_ends(text: Str, suffix: Str) -> bool {
+    if rp_len(text) < rp_len(suffix) { return false; };
+    return str_equal(rp_sub(text, rp_len(text) - rp_len(suffix), rp_len(suffix)), suffix);
+}
+fn rp_contains(text: Str, needle: Str) -> bool {
+    if rp_len(needle) == 0 { return true; };
+    let i: i64 = 0;
+    while i + rp_len(needle) <= rp_len(text) {
+        if str_equal(rp_sub(text, i, rp_len(needle)), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+fn rp_contains_ci(text: Str, needle: Str) -> bool { return rp_contains(rp_lower(text), rp_lower(needle)); }
+fn rp_join(parts: &Vec<Str>, separator: Str) -> Str {
+    let out: Str = rp_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, separator); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn rp_split(text: Str, separator: i64) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < rp_len(text) {
+        if rp_byte(text, i) == separator { parts.push(rp_sub(text, start, i - start)); start = i + 1; };
+        i = i + 1;
+    }
+    parts.push(rp_sub(text, start, rp_len(text) - start));
+    return parts;
+}
+fn rp_index(text: Str, needle: Str) -> i64 {
+    let i: i64 = 0;
+    while i + rp_len(needle) <= rp_len(text) {
+        if str_equal(rp_sub(text, i, rp_len(needle)), needle) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+struct RpOpt { found: bool, value: Str }
+fn rp_none() -> RpOpt { return RpOpt { found: false, value: rp_s("") }; }
+fn rp_some(value: Str) -> RpOpt { return RpOpt { found: true, value: value }; }
+fn rp_opt_str(value: RpOpt) -> Str {
+    if value.found { return str_cat(rp_s("some:"), value.value); };
+    return rp_s("none");
+}
+fn rp_route_name(kind: i64) -> Str {
+    if kind == 0 { return rp_s("openai-chat"); };
+    if kind == 1 { return rp_s("anthropic-messages"); };
+    if kind == 2 { return rp_s("mistral-chat"); };
+    if kind == 3 { return rp_s("cohere-chat"); };
+    if kind == 4 { return rp_s("alibaba-chat"); };
+    return rp_s("alibaba-messages");
+}
+fn rp_route_api(kind: i64) -> Str {
+    if kind == 1 || kind == 5 { return rp_s("messages"); };
+    return rp_s("chat-completions");
+}
+fn rp_schema_names() -> Str {
+    return rp_s("read,glob,grep,edit,write,patch,shell,question,subagent,todowrite,webfetch,websearch,opencode_session_rename,opencode_session_move,opencode_worktree_create,opencode_worktree_list,opencode_worktree_remove,opencode_models,opencode_session_create,opencode_session_prompt,opencode_session_search,opencode_session_read,opencode_session_interrupt,opencode_artifact_create,opencode_artifact_read,opencode_artifact_update,opencode_artifact_delete,opencode_list_mcp_resources,opencode_read_mcp_resource,opencode_list_mcp_events,machine_list,machine_copy,machine_move,machine_forward,machine_unforward,automation_create,automation_update,automation_list,automation_pause,automation_resume,automation_delete,skill,wait,cancel,request_secret,generate_image,generate_video,cd,classify");
+}
+fn rp_output_schema_names() -> Str {
+    return rp_s("read,glob,grep,edit,write,patch,shell,websearch,webfetch,question,subagent,todowrite,skill,wait,cancel,request_secret,cd,classify,generate_image,generate_video,opencode_session_rename,opencode_session_move,opencode_worktree_create,opencode_worktree_list,opencode_worktree_remove,opencode_models,opencode_session_create,opencode_session_prompt,opencode_session_search,opencode_session_read,opencode_session_interrupt,opencode_artifact_create,opencode_artifact_update,opencode_artifact_read,opencode_artifact_delete,opencode_list_mcp_resources,opencode_read_mcp_resource,opencode_list_mcp_events,machine_list,machine_copy,machine_move,machine_forward,machine_unforward,automation_create,automation_update,automation_pause,automation_resume,automation_list,automation_delete");
+}
+fn rp_count_csv(text: Str) -> i64 {
+    if rp_len(text) == 0 { return 0; };
+    let parts: Vec<Str> = rp_split(text, 44);
+    return len(parts);
+}
+fn rp_shell_schema() -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(rp_s("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command string to execute\"},\"workdir\":{\"type\":\"string\",\"description\":\"Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.\"},\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional timeout in milliseconds. The foreground wait defaults to 120000 and is capped at 600000 (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command.\"},\"background\":{\"type\":\"boolean\",\"description\":\"background wait=false\"}},\"required\":[\"command\"],\"additionalProperties\":false}"));
+    return rp_join(&parts, rp_s(""));
+}
+fn rp_direct_tool(name: Str) -> Str {
+    if str_equal(name, rp_s("shell")) {
+        let out: Str = rp_s("shell|Shell bash persistent=false|");
+        return str_cat(out, rp_shell_schema());
+    };
+    if str_equal(name, rp_s("read")) { return rp_s("read|Read override|{\"type\":\"object\"}"); };
+    let out: Str = str_cat(name, rp_s("|desc:"));
+    out = str_cat(out, name);
+    return str_cat(out, rp_s("|{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}"));
+}
+fn rp_execute_tool(full: bool, wait: bool) -> Str {
+    if !full && !wait { return rp_s("execute|Execute code|{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}"); };
+    let out: Str = rp_s("execute|execute full=");
+    out = str_cat(out, rp_bool(full));
+    out = str_cat(out, rp_s(" wait="));
+    out = str_cat(out, rp_bool(wait));
+    out = str_cat(out, rp_s("|{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"code full="));
+    out = str_cat(out, rp_bool(full));
+    return str_cat(out, rp_s("\"}},\"required\":[\"code\"]}"));
+}
+fn rp_uses_patch(model_id: Str) -> bool {
+    return rp_contains_ci(model_id, rp_s("gpt-")) && !rp_contains_ci(model_id, rp_s("oss")) && !rp_contains_ci(model_id, rp_s("gpt-4"));
+}
+fn rp_in_csv(csv: Str, name: Str) -> bool {
+    let parts: Vec<Str> = rp_split(csv, 44);
+    let i: i64 = 0;
+    while i < len(parts) { if str_equal(parts[i], name) { return true; }; i = i + 1; }
+    return false;
+}
+fn rp_model_tools(full: bool, websearch: bool, todo: bool, wait: bool, env_secrets: bool, image: bool, video: bool, machines: bool, decision: bool, model_id: Str) -> Str {
+    let names: Vec<Str> = rp_split(rp_s("read,glob,grep,edit,write,patch,shell,question,subagent,todowrite,webfetch,websearch,skill,wait,cancel,request_secret,cd,classify,generate_image,generate_video"), 44);
+    let full_names: Str = rp_s("read,edit,write,patch,shell");
+    let hidden: Vec<Str> = Vec::new();
+    if !websearch { hidden.push(rp_s("websearch")); };
+    if full { hidden.push(rp_s("glob")); hidden.push(rp_s("grep")); hidden.push(rp_s("webfetch")); };
+    if rp_len(model_id) > 0 {
+        if rp_uses_patch(model_id) { hidden.push(rp_s("edit")); hidden.push(rp_s("write")); }
+        else { hidden.push(rp_s("patch")); };
+    };
+    if !todo { hidden.push(rp_s("todowrite")); };
+    if !wait { hidden.push(rp_s("wait")); };
+    if !full { hidden.push(rp_s("cancel")); };
+    if !env_secrets { hidden.push(rp_s("request_secret")); };
+    if !image { hidden.push(rp_s("generate_image")); };
+    if !video { hidden.push(rp_s("generate_video")); };
+    if !machines { hidden.push(rp_s("cd")); };
+    if !decision { hidden.push(rp_s("classify")); };
+    let direct: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        let name: Str = names[i];
+        let is_hidden: bool = false;
+        let j: i64 = 0;
+        while j < len(hidden) { if str_equal(hidden[j], name) { is_hidden = true; }; j = j + 1; }
+        let is_full: bool = rp_in_csv(full_names, name);
+        if !is_hidden && (!is_full || !full) { direct.push(name); };
+        i = i + 1;
+    }
+    // sort direct (bubble, small)
+    let a: i64 = 0;
+    while a < len(direct) {
+        let b: i64 = 0;
+        while b + 1 < len(direct) - a {
+            if rp_str_gt(direct[b], direct[b + 1]) {
+                let tmp: Str = direct[b];
+                direct[b] = direct[b + 1];
+                direct[b + 1] = tmp;
+            };
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    direct.push(rp_s("execute"));
+    return rp_join(&direct, rp_s(","));
+}
+fn rp_str_gt(a: Str, b: Str) -> bool {
+    let n: i64 = rp_len(a);
+    if rp_len(b) < n { n = rp_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        if rp_byte(a, i) != rp_byte(b, i) { return rp_byte(a, i) > rp_byte(b, i); };
+        i = i + 1;
+    }
+    return rp_len(a) > rp_len(b);
+}
+fn rp_session_error_type(problem: Str) -> Str {
+    if str_equal(problem, rp_s("provider.free-limit")) { return rp_s("provider.free-limit"); };
+    if str_equal(problem, rp_s("rate-limit")) { return rp_s("provider.rate-limit"); };
+    if str_equal(problem, rp_s("quota")) { return rp_s("provider.quota"); };
+    if str_equal(problem, rp_s("context-overflow")) || str_equal(problem, rp_s("payload-too-large")) || str_equal(problem, rp_s("media-limit")) || str_equal(problem, rp_s("invalid-reasoning")) || str_equal(problem, rp_s("invalid-request")) { return rp_s("provider.invalid-request"); };
+    if str_equal(problem, rp_s("auth")) { return rp_s("provider.auth"); };
+    if str_equal(problem, rp_s("content-policy")) || str_equal(problem, rp_s("content-filter")) { return rp_s("provider.content-filter"); };
+    if str_equal(problem, rp_s("internal")) { return rp_s("provider.internal"); };
+    if str_equal(problem, rp_s("unknown")) { return rp_s("provider.unknown"); };
+    if str_equal(problem, rp_s("invalid-output")) || str_equal(problem, rp_s("incomplete-stream")) { return rp_s("provider.invalid-output"); };
+    if str_equal(problem, rp_s("timeout")) || str_equal(problem, rp_s("network")) { return rp_s("provider.transport"); };
+    if str_equal(problem, rp_s("unsupported")) { return rp_s("provider.unsupported-operation"); };
+    if str_equal(problem, rp_s("provider-configuration")) { return rp_s("unknown"); };
+    return str_cat(rp_s("provider."), problem);
+}
+fn rp_body_string_field(body: Str, has_body: bool, name: Str) -> RpOpt {
+    if !has_body { return rp_none(); };
+    let needle: Str = str_cat(rp_s("\""), name);
+    needle = str_cat(needle, rp_s("\""));
+    let idx: i64 = rp_index(body, needle);
+    if idx < 0 { return rp_none(); };
+    let i: i64 = idx + rp_len(needle);
+    while i < rp_len(body) && (rp_byte(body, i) == 32 || rp_byte(body, i) == 9 || rp_byte(body, i) == 10 || rp_byte(body, i) == 13) { i = i + 1; }
+    if i >= rp_len(body) || rp_byte(body, i) != 58 { return rp_none(); };
+    i = i + 1;
+    while i < rp_len(body) && (rp_byte(body, i) == 32 || rp_byte(body, i) == 9 || rp_byte(body, i) == 10 || rp_byte(body, i) == 13) { i = i + 1; }
+    if i >= rp_len(body) || rp_byte(body, i) != 34 { return rp_none(); };
+    let start: i64 = i + 1;
+    let j: i64 = start;
+    while j < rp_len(body) && rp_byte(body, j) != 34 { j = j + 1; }
+    if j >= rp_len(body) || j == start { return rp_none(); };
+    return rp_some(rp_sub(body, start, j - start));
+}
+fn rp_host_of_url(url: Str) -> RpOpt {
+    let idx: i64 = rp_index(url, rp_s("://"));
+    if idx < 0 { return rp_none(); };
+    let rest: Str = rp_sub(url, idx + 3, rp_len(url) - idx - 3);
+    let stop: i64 = rp_len(rest);
+    let i: i64 = 0;
+    while i < rp_len(rest) {
+        let b: i64 = rp_byte(rest, i);
+        if b == 47 || b == 63 || b == 35 { stop = i; break; };
+        i = i + 1;
+    }
+    let authority: Str = rp_sub(rest, 0, stop);
+    if rp_len(authority) == 0 { return rp_none(); };
+    let auth: Str = authority;
+    let at: i64 = -1;
+    let k: i64 = 0;
+    while k < rp_len(auth) { if rp_byte(auth, k) == 64 { at = k; }; k = k + 1; }
+    if at >= 0 { auth = rp_sub(auth, at + 1, rp_len(auth) - at - 1); };
+    if rp_len(auth) == 0 { return rp_none(); };
+    if rp_byte(auth, 0) == 91 {
+        let close: i64 = rp_index(auth, rp_s("]"));
+        if close >= 0 { return rp_some(rp_sub(auth, 0, close + 1)); };
+        return rp_some(auth);
+    };
+    let colon: i64 = rp_index(auth, rp_s(":"));
+    if colon >= 0 { return rp_some(rp_sub(auth, 0, colon)); };
+    return rp_some(auth);
+}
+fn rp_token_sharing(body: Str, code: Str) -> RpOpt {
+    // returns message for first matching marker (modeled table, order as source)
+    if rp_contains(body, rp_s("subscription_sharing_user_not_eligible")) || str_equal(code, rp_s("subscription_sharing_user_not_eligible")) { return rp_some(rp_s("ChatGPT token sharing isn't available for this account. Connect with an API key or choose another provider.")); };
+    if rp_contains(body, rp_s("subscription_sharing_usage_limit_exceeded")) || str_equal(code, rp_s("subscription_sharing_usage_limit_exceeded")) {
+        let arrow_bytes: Vec<i64> = Vec::new();
+        arrow_bytes.push(226); arrow_bytes.push(134); arrow_bytes.push(146);
+        let msg: Str = str_cat(rp_s("ChatGPT usage limit reached. Check ChatGPT Settings "), rp_from_bytes(&arrow_bytes));
+        return rp_some(str_cat(msg, rp_s(" Usage for details.")));
+    };
+    if rp_contains(body, rp_s("subscription_sharing_workplace_individual_usage_limit_exceeded")) || str_equal(code, rp_s("subscription_sharing_workplace_individual_usage_limit_exceeded")) { return rp_some(rp_s("You've reached the usage limit your ChatGPT workspace admin set for you. Ask them to raise it in the OpenAI Admin Console.")); };
+    if rp_contains(body, rp_s("subscription_sharing_usage_unavailable")) { return rp_some(rp_s("ChatGPT usage can't be checked right now. Try again later.")); };
+    if rp_contains(body, rp_s("subscription_sharing_unsupported_capability")) { return rp_some(rp_s("This request uses a feature ChatGPT token sharing doesn't support. Remove the unsupported feature and try again.")); };
+    if rp_contains(body, rp_s("subscription_sharing_route_not_supported")) { return rp_some(rp_s("ChatGPT token sharing doesn't support this API route. Check the configured endpoint and HTTP method.")); };
+    if rp_contains(body, rp_s("subscription_sharing_invalid_user")) { return rp_some(rp_s("This ChatGPT connection is no longer valid. Reconnect to ChatGPT.")); };
+    if rp_contains(body, rp_s("subscription_sharing_user_unavailable")) { return rp_some(rp_s("Your ChatGPT account is temporarily unavailable. Try again later.")); };
+    return rp_none();
+}
+fn rp_is_unreachable(code: Str) -> bool {
+    return str_equal(code, rp_s("ECONNREFUSED")) || str_equal(code, rp_s("ENOTFOUND")) || str_equal(code, rp_s("EAI_AGAIN")) || str_equal(code, rp_s("ETIMEDOUT")) || str_equal(code, rp_s("ECONNRESET"));
+}
+fn rp_is_cert(message: Str, code: Str) -> bool {
+    let text: Str = str_cat(code, rp_s(" "));
+    text = str_cat(text, message);
+    return rp_contains_ci(text, rp_s("err_cert_")) || rp_contains_ci(text, rp_s("err_tls_cert_")) || rp_contains_ci(text, rp_s("self_signed_cert")) || rp_contains_ci(text, rp_s("cert_has_expired")) || rp_contains_ci(text, rp_s("certificate verify failed")) || rp_contains_ci(text, rp_s("unable_to_verify_leaf_signature"));
+}
+struct RpErr { type_: Str, message: Str, has_status: bool, status: i64, has_retry: bool, retry: i64, retryable: bool, has_code: bool, code: Str, has_delivery: bool, delivery: Str }
+fn rp_err_str(e: RpErr) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(e.type_);
+    parts.push(e.message);
+    if e.has_status { parts.push(str_cat(rp_s("some:"), rp_i64_s(e.status))); } else { parts.push(rp_s("none")); };
+    if e.has_retry { parts.push(str_cat(rp_s("some:"), rp_i64_s(e.retry))); } else { parts.push(rp_s("none")); };
+    parts.push(rp_bool(e.retryable));
+    if e.has_code { parts.push(str_cat(rp_s("some:"), e.code)); } else { parts.push(rp_s("none")); };
+    if e.has_delivery { parts.push(str_cat(rp_s("some:"), e.delivery)); } else { parts.push(rp_s("none")); };
+    return rp_join(&parts, rp_s("|"));
+}
+fn rp_error_of_transport(problem: Str, message: Str, body: Str, has_status: bool, status: i64, has_code: bool, code: Str, http_url: Str) -> RpErr {
+    let has_retry: bool = str_equal(problem, rp_s("quota")) || str_equal(problem, rp_s("rate-limit")) || str_equal(problem, rp_s("internal"));
+    let sharing: RpOpt = rp_token_sharing(body, code);
+    let type_: Str = problem;
+    let msg: Str = message;
+    let hint: Str = rp_s("\n\nIf this certificate is trusted elsewhere, the OpenCode background service may have started before it changed. Set the CA with `opencode service set env NODE_EXTRA_CA_CERTS <pem>`, then run `opencode service restart`.");
+    if rp_contains(body, rp_s("subscription_sharing_usage_limit_exceeded")) || str_equal(code, rp_s("subscription_sharing_usage_limit_exceeded")) {
+        type_ = rp_s("provider.chatgpt-limit");
+        if sharing.found { msg = sharing.value; };
+    } else if rp_contains(body, rp_s("subscription_sharing_workplace_individual_usage_limit_exceeded")) {
+        type_ = rp_s("provider.chatgpt-workspace-limit");
+        if sharing.found { msg = sharing.value; };
+    } else if str_equal(problem, rp_s("quota")) && rp_contains(body, rp_s("FreeLimitGoActiveError")) {
+        type_ = rp_s("provider.go-active");
+        msg = rp_s("OpenCode Go is active. Switch to an OpenCode Go model to keep going.");
+    } else if str_equal(problem, rp_s("quota")) && rp_contains(body, rp_s("FreeUsageLimitError")) {
+        type_ = rp_s("provider.free-limit");
+        msg = rp_s("Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.");
+    } else if str_equal(problem, rp_s("quota")) && rp_contains(body, rp_s("BudgetLimitError")) {
+        let coverage: RpOpt = rp_body_string_field(body, true, rp_s("coverage"));
+        if coverage.found && str_equal(coverage.value, rp_s("models")) {
+            type_ = rp_s("provider.model-budget-limit");
+            msg = rp_s("You've reached the spend limit for this model. Switch models to keep going.");
+        } else {
+            type_ = rp_s("provider.budget-limit");
+            msg = rp_s("Workspace usage limit reached. Model use is paused until the limit resets.");
+        };
+    } else if str_equal(problem, rp_s("quota")) && rp_contains(body, rp_s("GoUsageLimitError")) {
+        let name: RpOpt = rp_body_string_field(body, true, rp_s("limitName"));
+        type_ = rp_s("provider.go-limit");
+        msg = rp_s("OpenCode Go ");
+        if name.found { msg = str_cat(msg, name.value); msg = str_cat(msg, rp_s(" ")); };
+        msg = str_cat(msg, rp_s("usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going."));
+    } else if str_equal(problem, rp_s("network")) && has_code && rp_is_unreachable(code) {
+        let host: RpOpt = rp_host_of_url(http_url);
+        type_ = rp_s("provider.transport");
+        msg = rp_s("Can't reach ");
+        if host.found { msg = str_cat(msg, host.value); } else { msg = str_cat(msg, rp_s("the provider")); };
+        msg = str_cat(msg, rp_s(". Check the network connection. ("));
+        msg = str_cat(msg, message);
+        msg = str_cat(msg, rp_s(")"));
+    } else {
+        if sharing.found { msg = sharing.value; };
+        if str_equal(problem, rp_s("network")) && rp_is_cert(message, code) { msg = str_cat(msg, hint); };
+    };
+    let retryable: bool = true;
+    if str_equal(type_, rp_s("provider.free-limit")) || str_equal(type_, rp_s("provider.go-active")) { retryable = false; };
+    return RpErr { type_: type_, message: msg, has_status: has_status, status: status, has_retry: has_retry, retry: 5000, retryable: retryable, has_code: has_code, code: code, has_delivery: true, delivery: rp_s("accepted") };
+}
+fn rp_prompt_cache_key(affinity: Str) -> Str {
+    let text: Str = affinity;
+    if rp_len(text) == 68 && rp_starts(text, rp_s("ses_")) {
+        let all_hex: bool = true;
+        let i: i64 = 4;
+        while i < 68 {
+            let b: i64 = rp_byte(text, i);
+            if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { all_hex = false; };
+            i = i + 1;
+        }
+        if all_hex { text = rp_sub(text, 4, 64); };
+    };
+    // clamp to 64 chars (unicode-aware simplified: count non-continuation)
+    let index: i64 = 0;
+    let count: i64 = 0;
+    while index < rp_len(text) && count < 64 {
+        let b: i64 = rp_byte(text, index);
+        if (b & 192) != 128 { count = count + 1; };
+        index = index + 1;
+    }
+    while index < rp_len(text) && (rp_byte(text, index) & 192) == 128 { index = index + 1; }
+    return rp_sub(text, 0, index);
+}
+fn rp_normalize_package(package: Str) -> Str {
+    let pkg: Str = rp_trim(package);
+    if rp_starts(pkg, rp_s("@opencode-ai/ai/")) {
+        return str_cat(rp_s("@opencode/ai/"), rp_sub(pkg, 16, rp_len(pkg) - 16));
+    };
+    if str_equal(pkg, rp_s("@opencode/ai/providers/openai-compatible-responses")) { return rp_s("@opencode/ai/providers/openai-compatible/responses"); };
+    return pkg;
+}
+fn rp_route_of_package(package: Str) -> i64 {
+    let pkg: Str = rp_normalize_package(package);
+    if str_equal(pkg, rp_s("@opencode/ai/providers/mistral")) || str_equal(pkg, rp_s("aisdk:@ai-sdk/mistral")) || str_equal(pkg, rp_s("@ai-sdk/mistral")) { return 2; };
+    if str_equal(pkg, rp_s("@opencode/ai/providers/cohere")) || str_equal(pkg, rp_s("aisdk:@ai-sdk/cohere")) || str_equal(pkg, rp_s("@ai-sdk/cohere")) { return 3; };
+    if str_equal(pkg, rp_s("@opencode/ai/providers/alibaba")) || str_equal(pkg, rp_s("@opencode/ai/providers/alibaba/chat")) { return 4; };
+    if str_equal(pkg, rp_s("@opencode/ai/providers/alibaba/messages")) { return 5; };
+    if str_equal(pkg, rp_s("@opencode/ai/providers/anthropic")) || str_equal(pkg, rp_s("@opencode/ai/providers/anthropic-compatible")) || str_equal(pkg, rp_s("aisdk:@ai-sdk/anthropic")) || str_equal(pkg, rp_s("@ai-sdk/anthropic")) { return 1; };
+    if rp_ends(pkg, rp_s("/messages")) && rp_starts(pkg, rp_s("@opencode/ai/providers/")) && !rp_contains_ci(pkg, rp_s("google-vertex")) && !rp_contains_ci(pkg, rp_s("amazon-bedrock")) { return 1; };
+    let chat_pkgs: Str = rp_s("@opencode/ai/providers/openai/chat,@opencode/ai/providers/openai-compatible,@opencode/ai/providers/opencode,@opencode/ai/providers/baseten,@opencode/ai/providers/cerebras,@opencode/ai/providers/deepinfra,@opencode/ai/providers/deepseek,@opencode/ai/providers/fireworks,@opencode/ai/providers/groq,@opencode/ai/providers/openrouter,@opencode/ai/providers/togetherai,@opencode/ai/providers/xai,@opencode/ai/providers/azure/chat,@opencode/ai/providers/cohere/chat,@opencode/ai/providers/digitalocean/chat,@opencode/ai/providers/meta/chat,@opencode/ai/providers/minimax/chat,@opencode/ai/providers/moonshot/chat,aisdk:@ai-sdk/openai-compatible,@ai-sdk/openai-compatible");
+    if rp_in_csv(chat_pkgs, pkg) { return 0; };
+    return -1;
+}
+fn rp_trim_slashes(value: Str) -> Str {
+    let end: i64 = rp_len(value);
+    while end > 0 && rp_byte(value, end - 1) == 47 { end = end - 1; }
+    return rp_sub(value, 0, end);
+}
+fn rp_join_url(kind: i64, provider_id: Str, base_url: Str) -> Str {
+    let base: Str = rp_trim_slashes(rp_trim(base_url));
+    if kind == 0 || kind == 4 {
+        if rp_ends(base, rp_s("/chat/completions")) { return base; };
+        return str_cat(base, rp_s("/chat/completions"));
+    };
+    if kind == 2 {
+        if rp_ends(base, rp_s("/chat/completions")) { return base; };
+        return str_cat(base, rp_s("/chat/completions"));
+    };
+    if kind == 3 {
+        if rp_ends(base, rp_s("/chat")) { return base; };
+        return str_cat(base, rp_s("/chat"));
+    };
+    if kind == 1 {
+        let beta: bool = str_equal(provider_id, rp_s("anthropic"));
+        if rp_ends(base, rp_s("/messages")) {
+            if beta { return str_cat(base, rp_s("?beta=true")); };
+            return base;
+        };
+        let path: Str = rp_s("/messages");
+        if beta { path = rp_s("/messages?beta=true"); };
+        if str_equal(base, rp_s("https://api.anthropic.com")) { return str_cat(str_cat(base, rp_s("/v1")), path); };
+        return str_cat(base, path);
+    };
+    if rp_ends(base, rp_s("/messages")) { return base; };
+    return str_cat(base, rp_s("/messages"));
+}
+fn rp_default_base(kind: i64, package: Str, provider_id: Str) -> RpOpt {
+    if kind == 1 { return rp_some(rp_s("https://api.anthropic.com/v1")); };
+    if kind == 2 { return rp_some(rp_s("https://api.mistral.ai/v1")); };
+    if kind == 3 { return rp_some(rp_s("https://api.cohere.com/v2")); };
+    if kind == 4 || kind == 5 { return rp_none(); };
+    if str_equal(package, rp_s("@opencode/ai/providers/cohere/chat")) { return rp_some(rp_s("https://api.cohere.ai/compatibility/v1")); };
+    if str_equal(package, rp_s("@opencode/ai/providers/meta/chat")) { return rp_some(rp_s("https://api.meta.ai/v1")); };
+    if str_equal(package, rp_s("@opencode/ai/providers/openai/chat")) || str_equal(provider_id, rp_s("openai")) { return rp_some(rp_s("https://api.openai.com/v1")); };
+    if str_equal(package, rp_s("@opencode/ai/providers/groq")) || str_equal(provider_id, rp_s("groq")) { return rp_some(rp_s("https://api.groq.com/openai/v1")); };
+    if str_equal(provider_id, rp_s("opencode")) { return rp_some(rp_s("https://opencode.ai/zen/v1")); };
+    return rp_none();
+}
+fn rp_auth_for_secret(provider_id: Str, kind: i64, secret: Str) -> Str {
+    if str_equal(provider_id, rp_s("azure")) && kind == 0 { return str_cat(rp_s("api:api-key:"), secret); };
+    if str_equal(provider_id, rp_s("github-copilot")) { return str_cat(rp_s("api:authorization:Bearer "), secret); };
+    if kind == 1 { return str_cat(rp_s("api:x-api-key:"), secret); };
+    return str_cat(rp_s("api:authorization:Bearer "), secret);
+}
+fn rp_resolve(provider_id: Str, model_id: Str, package: Str, env_name: Str, env_value: Str, known: bool) -> Str {
+    if !known {
+        let out: Str = rp_s("error:provider.no-route|Model unavailable: ");
+        out = str_cat(out, provider_id);
+        out = str_cat(out, rp_s("/"));
+        out = str_cat(out, model_id);
+        return str_cat(out, rp_s("|none|none|false|none|none"));
+    };
+    let kind: i64 = rp_route_of_package(package);
+    if kind < 0 {
+        let out: Str = rp_s("error:provider.no-route|Unsupported package for ");
+        out = str_cat(out, provider_id);
+        out = str_cat(out, rp_s("/"));
+        out = str_cat(out, model_id);
+        out = str_cat(out, rp_s(": "));
+        out = str_cat(out, rp_normalize_package(package));
+        return str_cat(out, rp_s("|none|none|false|none|none"));
+    };
+    let base_opt: RpOpt = rp_default_base(kind, rp_normalize_package(package), provider_id);
+    let base: Str = base_opt.value;
+    let url: Str = rp_join_url(kind, provider_id, base);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(rp_route_name(kind));
+    parts.push(rp_normalize_package(package));
+    parts.push(base);
+    parts.push(url);
+    parts.push(rp_auth_for_secret(provider_id, kind, env_value));
+    parts.push(str_cat(rp_s("env:"), env_name));
+    parts.push(rp_s("none"));
+    parts.push(rp_s(""));
+    parts.push(rp_s("{}"));
+    parts.push(rp_s("{}"));
+    parts.push(rp_s("none"));
+    parts.push(rp_s("some:300000"));
+    parts.push(rp_s("some:900000"));
+    parts.push(model_id);
+    return rp_join(&parts, rp_s("|"));
+}
+fn rp_session_headers(session_id: Str, parent: Str, has_parent: bool, project: Str) -> Str {
+    let affinity: Str = session_id;
+    if has_parent { affinity = parent; };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(str_cat(rp_s("x-opencode-session-id="), session_id));
+    if has_parent { parts.push(str_cat(rp_s("x-opencode-parent-session-id="), parent)); };
+    parts.push(str_cat(rp_s("x-session-affinity="), affinity));
+    parts.push(str_cat(rp_s("X-Session-Id="), affinity));
+    if has_parent { parts.push(str_cat(rp_s("x-parent-session-id="), parent)); };
+    parts.push(rp_s("User-Agent=opencode/stable/1.0/opencode"));
+    parts.push(str_cat(rp_s("x-opencode-project="), project));
+    parts.push(str_cat(rp_s("x-opencode-session="), affinity));
+    parts.push(rp_s("x-opencode-client=opencode"));
+    return rp_join(&parts, rp_s(","));
+}
+fn rp_native_keys(kind: i64) -> Str {
+    if kind == 2 { return rp_s("safePrompt,documentImageLimit,documentPageLimit,parallelToolCalls,reasoningEffort,promptMode,promptCacheKey"); };
+    if kind == 3 { return rp_s("thinking"); };
+    if kind == 4 { return rp_s("reasoningEffort,enableThinking,thinkingBudget,preserveThinking,clearThinking,thinking,toolStream,parallelToolCalls,repetitionPenalty,responseFormat,enableSearch,searchOptions,region,workspaceID"); };
+    if kind == 5 { return rp_s("effort,thinking,region,workspaceID"); };
+    if kind == 1 { return rp_s("thinking,contextManagement,context_management,metadata,serviceTier,service_tier,speed,container,inferenceGeo,inference_geo,cacheControl,cache_control,outputConfig,output_config"); };
+    return rp_s("");
+}
+fn rp_optimize_catalog() -> Str {
+    let names: Vec<Str> = rp_split(rp_schema_names(), 44);
+    let out: Str = rp_s("# Code Mode\nclassify \n");
+    let first: bool = true;
+    let i: i64 = 0;
+    while i < len(names) {
+        if !rp_in_csv(rp_s("todowrite,websearch,wait,cancel,request_secret,generate_image,generate_video,cd,classify"), names[i]) {
+            if !first { out = str_cat(out, rp_s("\n")); };
+            first = false;
+            out = str_cat(out, names[i]);
+            out = str_cat(out, rp_s(" "));
+            out = str_cat(out, names[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
