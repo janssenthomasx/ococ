@@ -1,0 +1,4 @@
+name = "mcp"
+deps = ["str_util", "json", "filename_util", "jsonc_edit", "mcp_skill"]
+entry = "src/mcp.sla"
+oracle = "tests/mcp_oracle.ml (real lib/mcp.ml + real lib/json.ml + real lib/jsonc_edit.ml over config/auth_login/provider_bedrock stub faces; scripted fake MCP server subprocess tests/fake_server.py for the stdio client, attach_socket over its socketpair script; exec-fail exit-status race normalized in scrub, see sla/GAPS.md AD4-mcp-1)"

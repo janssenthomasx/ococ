@@ -1,0 +1,2834 @@
+// Differential harness for the mcp crate. Mirrors
+// mcp_oracle.ml scenario for scenario: the oracle runs the
+// real lib/mcp.ml against a scripted fake MCP server
+// subprocess (fake_server.py) and attach_socket's socketpair;
+// here the same scripts are injected into McHost (spawn rule
+// tables, handler registry, authorize script, env/cwd/file
+// set, scripted clock). Output is byte-identical to the
+// oracle's 561 lines, including the normalized exec-fail
+// form (see sla/GAPS.md AD4-mcp-*). Timing races in the
+// oracle (late response, frame cap, cancellation logging
+// after kill) are modeled by withholding the chunk /
+// failing the unlogged send, as noted per scenario.
+@import "../src/mcp.sla"
+
+fn h_s(s: string) -> Str { return str_from_string(s); }
+fn h_esc(s: Str) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < mc_len(s) {
+        let c: i64 = mc_byte(s, i);
+        if c == 34 { out.push(92 as u8); out.push(34 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c >= 32 && c <= 126 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(mc_byte(digits, c >> 4) as u8);
+            out.push(mc_byte(digits, c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn h_out(name: Str, value: Str) {
+    str_println(mc_cat3(name, h_s(" ["),
+        mc_cat3(h_esc(value), h_s("]"), h_s(""))));
+}
+fn h_out_raw(name: Str, value: Str) {
+    str_println(mc_cat3(name, h_s(" "), value));
+}
+fn h_out_int(name: string, v: i64) {
+    h_out_raw(h_s(name), mc_i64_str(v));
+}
+fn h_out_bool(name: Str, v: bool) {
+    if v { h_out_raw(name, h_s("true")); }
+    else { h_out_raw(name, h_s("false")); };
+}
+fn h_opt_text(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { mc_cat(h_s("some:"), s) },
+        None => { h_s("none") }
+    };
+}
+fn h_out_opt(name: string, v: Option<Str>) {
+    h_out(h_s(name), h_opt_text(v));
+}
+fn h_opt_int_text(v: Option<i64>) -> Str {
+    return match v {
+        Some(n) => { mc_cat(h_s("some:"), mc_i64_str(n)) },
+        None => { h_s("none") }
+    };
+}
+fn h_opt_bool_text(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => {
+            if b { h_s("some:true") } else { h_s("some:false") }
+        },
+        None => { h_s("none") }
+    };
+}
+fn h_json_text(v: JsonT) -> Str { return mc_json_to_string(v); }
+fn h_opt_json_text(v: &JsonT, has: bool) -> Str {
+    if has {
+        return mc_cat(h_s("some:"),
+            h_json_text(mc_clone_json(v)));
+    };
+    return h_s("none");
+}
+fn h_opt_json_box_text(v: &Vec<JsonT>, has: bool) -> Str {
+    if has {
+        return mc_cat(h_s("some:"),
+            h_json_text(mc_clone_json(&v[0])));
+    };
+    return h_s("none");
+}
+fn h_out_json(name: string, v: JsonT) {
+    h_out(h_s(name), h_json_text(v));
+}
+fn h_parse(text: string) -> JsonT {
+    return match mc_json_parse(h_s(text)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+fn h_parse_str(text: Str) -> JsonT {
+    return match mc_json_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+fn h_pairs_text(pairs: &Vec<McPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        parts.push(mc_cat3(pairs[i].key, h_s("="), pairs[i].value));
+        i = i + 1;
+    }
+    return mc_join(h_s(","), &parts);
+}
+fn h_strs_text(items: &Vec<Str>) -> Str {
+    return mc_join(h_s("|"), items);
+}
+fn h_timeout_text(t: &McTimeout) -> Str {
+    let f0: Str = h_s("-");
+    match t.startup {
+        Some(n) => { f0 = mc_i64_str(n); },
+        None => {}
+    };
+    let f1: Str = h_s("-");
+    match t.catalog {
+        Some(n) => { f1 = mc_i64_str(n); },
+        None => {}
+    };
+    let f2: Str = h_s("-");
+    match t.execution {
+        Some(n) => { f2 = mc_i64_str(n); },
+        None => {}
+    };
+    return mc_cat3(mc_cat3(f0, h_s("/"), f1), h_s("/"), f2);
+}
+fn h_opt_timeout_text(v: Option<McTimeout>) -> Str {
+    return match v {
+        Some(t) => { mc_cat(h_s("some:"), h_timeout_text(&t)) },
+        None => { h_s("none") }
+    };
+}
+fn h_server_text(server: &McServerConfig) -> Str {
+    return h_json_text(mc_server_to_json(server));
+}
+fn h_config_text(config: &McConfig) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(config.servers) {
+        parts.push(mc_cat3(config.servers[i].name, h_s("="),
+            h_server_text(&config.servers[i].server)));
+        i = i + 1;
+    }
+    return mc_cat3(h_opt_timeout_text(config.timeout), h_s(" ["),
+        mc_cat3(mc_join(h_s("; "), &parts), h_s("]"), h_s("")));
+}
+fn h_bool_text(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+fn h_hex64(v: u64) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let shift: u64 = (i * 4) as u64;
+        let nibble: i64 = ((v >> shift) & 15) as i64;
+        out.push(mc_byte(digits, nibble) as u8);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+fn h_opt_float_text(v: Option<u64>) -> Str {
+    return match v {
+        Some(bits) => { mc_cat(h_s("some:"), h_hex64(bits)) },
+        None => { h_s("none") }
+    };
+}
+fn h_form_field_text(f: &McFormField) -> Str {
+    let whens: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(f.when_) {
+        whens.push(mc_cat3(mc_cat(f.when_[i].key, f.when_[i].op),
+            h_s(""),
+            h_json_text(mc_clone_json(&f.when_[i].value[0]))));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(f.key);
+    parts.push(f.field_type);
+    parts.push(h_opt_text(f.title));
+    parts.push(h_opt_text(f.description));
+    parts.push(h_bool_text(f.required));
+    parts.push(h_bool_text(f.hidden));
+    parts.push(mc_join(h_s(","), &whens));
+    parts.push(h_opt_text(f.format));
+    parts.push(h_opt_int_text(f.min_length));
+    parts.push(h_opt_int_text(f.max_length));
+    parts.push(h_opt_text(f.pattern));
+    parts.push(h_opt_float_text(f.minimum));
+    parts.push(h_opt_float_text(f.maximum));
+    parts.push(h_opt_int_text(f.min_items));
+    parts.push(h_opt_int_text(f.max_items));
+    parts.push(h_pairs_text(&f.options));
+    parts.push(h_pairs_text(&f.option_descriptions));
+    parts.push(h_opt_text(f.placeholder));
+    parts.push(h_bool_text(f.custom));
+    parts.push(h_opt_json_box_text(&f.default, f.has_default));
+    parts.push(h_opt_text(f.url));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_form_request_text(r: &McFormRequest) -> Str {
+    let fields: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.fields) {
+        fields.push(h_form_field_text(&r.fields[i]));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_opt_text(r.id));
+    parts.push(r.session_id);
+    parts.push(r.title);
+    parts.push(h_json_text(mc_clone_json(&r.metadata[0])));
+    parts.push(mc_join(h_s(";"), &fields));
+    return mc_join(h_s("|"), &parts);
+}
+// Oracle print_log: transforms listen-reopen-delay and
+// cb:close exited entries. The SLA model additionally logs
+// listen-reopen-delay:<ms> and cb:events-relist, which have
+// no oracle callback; both are filtered here (GAPS).
+fn h_print_log(host: &McHost) {
+    let i: i64 = 0;
+    while i < len(host.log) {
+        let entry: Str = host.log[i];
+        if mc_starts(entry, h_s("listen-reopen-delay:")) {
+        } else if mc_eq(entry, h_s("cb:events-relist")) {
+        } else if mc_len(entry) >= 34
+            && mc_eq(mc_sub(entry, 0, 34),
+                h_s("cb:close:MCP server process exited")) {
+            h_out(h_s("log"),
+                h_s("cb:close:MCP server process exited*"));
+        } else {
+            h_out(h_s("log"), entry);
+        };
+        i = i + 1;
+    }
+    host.log = Vec::new();
+}
+fn h_print_handler(host: &McHost, index: i64) {
+    let i: i64 = 0;
+    while i < len(host.handlers[index].requests) {
+        h_out(h_s("ask"),
+            h_form_request_text(&host.handlers[index].requests[i]));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(host.handlers[index].complete_log) {
+        h_out(h_s("complete"), host.handlers[index].complete_log[j]);
+        j = j + 1;
+    }
+}
+fn h_tool_text(t: &McTool) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(t.server);
+    parts.push(t.name);
+    parts.push(h_opt_text(t.title));
+    parts.push(h_opt_text(t.description));
+    parts.push(h_json_text(mc_clone_json(&t.input_schema[0])));
+    parts.push(h_opt_json_box_text(&t.output_schema, t.has_output_schema));
+    parts.push(h_opt_json_box_text(&t.annotations, t.has_annotations));
+    parts.push(h_opt_json_box_text(&t.meta, t.has_meta));
+    parts.push(h_bool_text(t.codemode));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_content_text(c: &McContent) -> Str {
+    if c.kind == 0 { return mc_cat(h_s("text:"), c.text); };
+    return mc_cat3(mc_cat3(h_s("media:"), c.data, h_s("|")),
+        c.mime_type, mc_cat(h_s("|"), h_opt_text(c.uri)));
+}
+fn h_call_result_text(r: &McCallResult) -> Str {
+    let contents: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.content) {
+        contents.push(h_content_text(&r.content[i]));
+        i = i + 1;
+    }
+    let blocks: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(r.blocks) {
+        blocks.push(h_json_text(mc_clone_json(&r.blocks[j])));
+        j = j + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_bool_text(r.is_error));
+    parts.push(mc_join(h_s(";"), &contents));
+    parts.push(mc_join(h_s(";"), &blocks));
+    parts.push(h_opt_json_box_text(&r.structured, r.has_structured));
+    parts.push(h_opt_json_box_text(&r.meta, r.has_meta));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_prompt_text(p: &McPrompt) -> Str {
+    let args: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(p.arguments) {
+        let a: McPromptArgument = p.arguments[i];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(a.name);
+        parts.push(h_opt_text(a.title));
+        parts.push(h_opt_text(a.description));
+        parts.push(h_opt_bool_text(a.required));
+        args.push(mc_join(h_s(","), &parts));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(p.server);
+    parts.push(p.name);
+    parts.push(h_opt_text(p.title));
+    parts.push(h_opt_text(p.description));
+    parts.push(mc_join(h_s(";"), &args));
+    parts.push(h_json_text(mc_clone_json(&p.raw[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_resource_text(r: &McResource) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(r.server);
+    parts.push(r.name);
+    parts.push(r.uri);
+    parts.push(h_opt_text(r.title));
+    parts.push(h_opt_text(r.description));
+    parts.push(h_opt_text(r.mime_type));
+    parts.push(h_json_text(mc_clone_json(&r.raw[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_template_text(r: &McResourceTemplate) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(r.server);
+    parts.push(r.name);
+    parts.push(r.uri_template);
+    parts.push(h_opt_text(r.title));
+    parts.push(h_opt_text(r.description));
+    parts.push(h_opt_text(r.mime_type));
+    parts.push(h_json_text(mc_clone_json(&r.raw[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_event_type_text(e: &McEventType) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(e.name);
+    parts.push(h_opt_text(e.description));
+    parts.push(h_strs_text(&e.delivery));
+    parts.push(h_json_text(mc_clone_json(&e.input_schema[0])));
+    parts.push(h_json_text(mc_clone_json(&e.payload_schema[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_event_error_text(e: &McEventError) -> Str {
+    let data: Str = h_opt_json_box_text(&e.data, e.has_data);
+    return mc_cat3(mc_cat3(mc_i64_str(e.code), h_s("|"), e.message),
+        h_s("|"), data);
+}
+fn h_event_message_text(m: &McEventMessage) -> Str {
+    if m.kind == 0 {
+        return mc_cat3(h_s("active cursor="), h_opt_text(m.cursor),
+            mc_cat(h_s(" truncated="), h_bool_text(m.truncated)));
+    };
+    if m.kind == 1 {
+        return mc_cat3(mc_cat3(h_s("event "), m.event_id,
+            mc_cat(h_s(" "), m.name)),
+            mc_cat3(h_s(" "), m.timestamp,
+                mc_cat(h_s(" data="),
+                    h_json_text(mc_clone_json(&m.data[0])))),
+            mc_cat(h_s(" cursor="), h_opt_text(m.cursor)));
+    };
+    if m.kind == 2 {
+        return mc_cat(h_s("heartbeat cursor="), h_opt_text(m.cursor));
+    };
+    return mc_cat(h_s("error "), h_event_error_text(&m.error));
+}
+fn h_skill_text(s: &McSkill) -> Str {
+    let resources: Str = h_s("dynamic");
+    if s.resources_kind == 1 {
+        let files: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(s.files) {
+            files.push(mc_cat3(mc_cat3(s.files[i].uri, h_s(","),
+                s.files[i].digest), h_s(","),
+                mc_i64_str(s.files[i].size)));
+            i = i + 1;
+        }
+        resources = mc_cat(h_s("files:"), mc_join(h_s(";"), &files));
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(s.uri);
+    parts.push(h_json_text(mc_clone_json(&s.frontmatter[0])));
+    parts.push(resources);
+    parts.push(h_json_text(mc_clone_json(&s.raw[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_client_state_text(client: &McClient) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(client.name);
+    parts.push(h_opt_text(client.protocol_version));
+    parts.push(h_bool_text(client.modern));
+    parts.push(h_opt_text(client.instructions));
+    parts.push(h_opt_json_box_text(&client.server_info, client.has_server_info));
+    parts.push(h_opt_json_box_text(&client.capabilities, client.has_capabilities));
+    parts.push(h_json_text(mc_clone_json(&client.client_capabilities[0])));
+    parts.push(h_bool_text(client.closed));
+    parts.push(mc_i64_str(client.next_id));
+    parts.push(mc_i64_str(client.progress_counter));
+    parts.push(h_strs_text(&client.listen_kinds));
+    parts.push(h_opt_int_text(client.listen_id));
+    let tools: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(client.listed_tools) {
+        tools.push(h_tool_text(&client.listed_tools[i]));
+        i = i + 1;
+    }
+    parts.push(mc_join(h_s(";"), &tools));
+    return mc_join(h_s("|"), &parts);
+}
+
+// ---------- host / script builders ----------
+
+// Fixed oracle run environment (run_mcp_objdiff.sh):
+// env -i PATH=/usr/bin:/bin HOME=/home/test, cwd $TMP/work
+// (scrubbed to /work in oracle output).
+fn h_host() -> McHost {
+    let host: McHost = mc_host_new();
+    host.env.push(mc_pair(h_s("PATH"), h_s("/usr/bin:/bin")));
+    host.env.push(mc_pair(h_s("HOME"), h_s("/home/test")));
+    host.cwd = h_s("/work");
+    return host;
+}
+fn h_handler_fill(handler: &McHandler, answers: Vec<McFormState>,
+    ids: Vec<Str>, raise_msg: string) {
+    handler.answers = answers;
+    handler.ids = ids;
+    handler.ask_raise = h_s(raise_msg);
+}
+fn h_push_handler(host: &McHost, handler: &McHandler) -> i64 {
+    host.handlers.push(handler);
+    return len(host.handlers) - 1;
+}
+fn h_add_handler(host: &McHost, answers: Vec<McFormState>,
+    ids: Vec<Str>, raise_msg: string) -> i64 {
+    let handler: McHandler = mc_handler_new();
+    h_handler_fill(&handler, answers, ids, raise_msg);
+    return h_push_handler(host, &handler);
+}
+fn h_answers0() -> Vec<McFormState> { return Vec::new(); }
+fn h_answers1(a: McFormState) -> Vec<McFormState> {
+    let v: Vec<McFormState> = Vec::new();
+    v.push(a);
+    return v;
+}
+fn h_answered1(key: string, value: JsonT) -> McFormState {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(mc_jfield(h_s(key), value));
+    return mc_answered(fields);
+}
+fn h_answered2(k1: string, v1: JsonT, k2: string, v2: JsonT)
+    -> McFormState {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(mc_jfield(h_s(k1), v1));
+    fields.push(mc_jfield(h_s(k2), v2));
+    return mc_answered(fields);
+}
+fn h_ids0() -> Vec<Str> { return Vec::new(); }
+fn h_ids1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    return v;
+}
+fn h_chunks0() -> Vec<Str> { return Vec::new(); }
+fn h_chunks1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+fn h_chunks2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a); v.push(b);
+    return v;
+}
+fn h_chunks3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return v;
+}
+fn h_resp(result: string) -> Str {
+    return mc_cat3(h_s("{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":"),
+        h_s(result), h_s("}\n"));
+}
+fn h_resp_str(result: Str) -> Str {
+    return mc_cat3(h_s("{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":"),
+        result, h_s("}\n"));
+}
+fn h_resp_error(code: i64, message: string) -> Str {
+    return mc_cat3(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":$ID,\"error\":{\"code\":"),
+        mc_i64_str(code), h_s(",\"message\":\"")),
+        h_s(message), h_s("\"}}\n"));
+}
+fn h_notif(method: string, params: string) -> Str {
+    return mc_cat3(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"method\":\""), h_s(method),
+        h_s("\",\"params\":")), h_s(params), h_s("}\n"));
+}
+fn h_server_request(id: string, method: string, params: string)
+    -> Str {
+    return mc_cat3(mc_cat3(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":"), h_s(id),
+        h_s(",\"method\":\"")), h_s(method), h_s("\",\"params\":")),
+        h_s(params), h_s("}\n"));
+}
+fn h_rule(script: &McSpawnScript, method: string, occ: i64,
+    chunks: Vec<Str>) {
+    let rule: McRule = mc_rule(h_s(method), occ);
+    rule.chunks = chunks;
+    script.rules.push(rule);
+}
+fn h_rule_eof(script: &McSpawnScript, method: string, occ: i64,
+    chunks: Vec<Str>, exit_code: i64) {
+    let rule: McRule = mc_rule(h_s(method), occ);
+    rule.chunks = chunks;
+    rule.eof = true;
+    rule.exit_kind = 1;
+    rule.exit_code = exit_code;
+    script.rules.push(rule);
+}
+fn h_fake_local() -> McLocal {
+    let local: McLocal = mc_empty_local();
+    let command: Vec<Str> = Vec::new();
+    command.push(h_s("python3"));
+    command.push(h_s("$SCRIPT"));
+    command.push(h_s("$SPEC"));
+    command.push(h_s("$LOG"));
+    command.push(h_s("extra"));
+    local.command = command;
+    return local;
+}
+fn h_connect_opts(name: string) -> McConnectOpts {
+    let opts: McConnectOpts = mc_connect_opts(h_s("/work"),
+        h_s(name));
+    opts.on_tools_changed = true;
+    opts.on_prompts_changed = true;
+    opts.on_resources_changed = true;
+    return opts;
+}
+fn h_connect_result_text(result: &McClientOutcome,
+    client: &McClient) -> Str {
+    if result.ok {
+        return mc_cat(h_s("ok:"),
+            h_client_state_text(client));
+    };
+    let refusal: Str = h_s("none");
+    match result.refusal {
+        Some(code) => {
+            if code == 0 { refusal = h_s("answered"); }
+            else if code == 1 { refusal = h_s("missing"); }
+            else if code == 2 { refusal = h_s("repeats"); };
+        },
+        None => {}
+    };
+    return mc_cat3(h_s("error:"), result.message,
+        mc_cat(h_s(" refusal="), refusal));
+}
+fn h_print_sent(client: &McClient) {
+    let i: i64 = 0;
+    while i < len(client.sent) {
+        h_out(h_s("sent"), client.sent[i]);
+        i = i + 1;
+    }
+}
+fn h_print_spawn_info(host: &McHost, local: &McLocal) {
+    // argv[0] is the script path (sys.argv), scrubbed forms.
+    let argv: Vec<Str> = Vec::new();
+    let i: i64 = 1;
+    while i < len(local.command) {
+        argv.push(mc_cat3(h_s("\""), local.command[i], h_s("\"")));
+        i = i + 1;
+    }
+    h_out(h_s("argv"), mc_cat3(h_s("argv:["),
+        mc_join(h_s(", "), &argv), h_s("]")));
+    h_out(h_s("cwd"), mc_cat(h_s("cwd:"),
+        mc_resolve_cwd(host, h_s("/work"), local.cwd)));
+    let environment: Vec<Str> = mc_spawn_environment(host, local);
+    let j: i64 = 0;
+    while j < len(environment) {
+        let entry: Str = environment[j];
+        let key: Str = entry;
+        let eq: i64 = mc_index_byte(entry, 61);
+        if eq >= 0 { key = mc_sub(entry, 0, eq); };
+        if mc_eq(key, h_s("PATH")) || mc_eq(key, h_s("HOME"))
+            || mc_eq(key, h_s("MCP_TEST")) || mc_eq(key, h_s("B"))
+            || mc_eq(key, h_s("NEW")) {
+            h_out(h_s("env"), entry);
+        };
+        j = j + 1;
+    }
+}
+fn h_legacy_initialize_result() -> string {
+    return "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":true},\"prompts\":{},\"resources\":{},\"extensions\":{\"io.modelcontextprotocol/events\":{},\"io.modelcontextprotocol/skills\":{}}},\"serverInfo\":{\"name\":\"fake\",\"title\":\"  My Server \"},\"instructions\":\"  do things \"}";
+}
+fn h_modern_discover_result() -> string {
+    return "{\"supportedVersions\":[\"2025-11-25\",\"2026-07-28\"],\"capabilities\":{\"tools\":{\"listChanged\":true},\"prompts\":{\"listChanged\":false},\"resources\":{\"listChanged\":true},\"extensions\":{\"io.modelcontextprotocol/events\":{\"listChanged\":true},\"io.modelcontextprotocol/skills\":{}}},\"instructions\":\" modern instructions \",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fake\",\"title\":\"Modern Server\"}}}";
+}
+fn h_simple_legacy_script() -> McSpawnScript {
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1,
+        h_chunks1(h_resp(h_legacy_initialize_result())));
+    return script;
+}
+fn h_call_opts(timeout_ms: i64, name: string,
+    arguments: Option<JsonT>) -> McCallOpts {
+    let opts: McCallOpts = McCallOpts {
+        elicitation: -1, session_id: None,
+        timeout_ms: timeout_ms, name: h_s(name),
+        arguments: Vec::new(), has_arguments: false,
+    };
+    mc_set_opt_json_box(&opts.arguments, &opts.has_arguments,
+        arguments);
+    return opts;
+}
+fn h_call_text(wrap: McCallWrap) -> Str {
+    if wrap.ok {
+        return mc_cat(h_s("ok:"), h_call_result_text(&wrap.result));
+    };
+    return mc_cat(h_s("error:"), wrap.message);
+}
+fn h_tools_call_echo(host: &McHost, client: &McClient,
+    timeout_ms: i64) -> McCallWrap {
+    let opts: McCallOpts = h_call_opts(timeout_ms, "echo", None);
+    return mc_tools_call(host, client, &opts);
+}
+fn h_connect_named(host: &McHost, name: string, local: McLocal,
+    client: &McClient) -> McClientOutcome {
+    let opts: McConnectOpts = h_connect_opts(name);
+    return mc_connect_local_ex(host, &opts, &local, client);
+}
+fn h_connect_plain_named(host: &McHost, name: string,
+    local: McLocal, client: &McClient) -> McClientOutcome {
+    let opts: McConnectOpts = h_connect_opts(name);
+    return mc_connect_local(host, &opts, &local, client);
+}
+fn h_connect_with_opts(host: &McHost, opts: McConnectOpts,
+    local: McLocal, client: &McClient) -> McClientOutcome {
+    return mc_connect_local_ex(host, &opts, &local, client);
+}
+
+// ---------- section config ----------
+
+fn h_section_config_a(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("config"));
+    let protocols: Vec<i64> = Vec::new();
+    protocols.push(0); protocols.push(1); protocols.push(2);
+    let i: i64 = 0;
+    while i < len(protocols) {
+        let text: Str = mc_protocol_to_string(protocols[i]);
+        h_out(h_s("protocol"), text);
+        let back: Option<Str> = None;
+        match mc_protocol_of_string(text) {
+            Some(p) => { back = Some(mc_protocol_to_string(p)); },
+            None => {}
+        };
+        h_out_opt("protocol-of", back);
+        i = i + 1;
+    }
+    let bad: Option<Str> = None;
+    match mc_protocol_of_string(h_s("x")) {
+        Some(p) => { bad = Some(mc_protocol_to_string(p)); },
+        None => {}
+    };
+    h_out_opt("protocol-of-bad", bad);
+    h_out_int("default-startup", mc_default_startup_timeout());
+    h_out_int("default-catalog", mc_default_catalog_timeout());
+    h_out_int("default-execution", mc_default_execution_timeout());
+    let no_timeout: McTimeout = mc_no_timeout();
+    h_out(h_s("no-timeout"), h_timeout_text(&no_timeout));
+    let empty_config: McConfig = mc_empty_config();
+    h_out(h_s("empty-config"), h_config_text(&empty_config));
+    h_out(h_s("global-elicitation"),
+        mc_global_elicitation_session_id());
+    h_out(h_s("url-field-key"), mc_url_elicitation_field_key());
+    h_out(h_s("events-ext"), mc_events_extension());
+    h_out(h_s("skills-ext"), mc_skills_extension());
+    h_out(h_s("app-ext"), mc_app_extension());
+    h_out(h_s("app-mime"), mc_app_mime());
+    h_out(h_s("subscription-key"), mc_subscription_id_key());
+    h_out_int("header-mismatch", mc_header_mismatch_code());
+    h_out(h_s("modern-version"), mc_modern_protocol_version());
+    h_out(h_s("legacy-version"), mc_legacy_protocol_version());
+    h_out_int("probe-timeout", mc_probe_timeout_ms());
+    h_out_int("max-frame", mc_max_frame_bytes());
+    h_out_int("stderr-tail", mc_stderr_tail_bytes());
+    let configs: Vec<Str> = Vec::new();
+    configs.push(h_s("{}"));
+    configs.push(h_s("{\"timeout\":5000,\"servers\":{\"a\":{\"type\":\"local\",\"command\":[\"run\",\"--x\"],\"cwd\":\"/d\",\"environment\":{\"K\":\"V\"},\"disabled\":true,\"codemode\":false,\"timeout\":{\"startup\":100,\"catalog\":0,\"execution\":-5},\"protocol\":\"legacy\",\"pool\":true}}}"));
+    configs.push(h_s("{\"timeout\":{\"startup\":1},\"servers\":{\"r\":{\"type\":\"remote\",\"url\":\"https://h/mcp\",\"headers\":{\"A\":\"b\"},\"oauth\":{\"clientId\":\"cid\",\"client_secret\":\"snake\",\"clientSecret\":\"camel\",\"scope\":\"s\",\"callbackPort\":8080,\"redirectUri\":\"https://cb\",\"auth_server_metadata_url\":\"https://meta\"},\"identity\":\"id1\",\"enabled\":false,\"protocol\":\"2026-07-28\"}}}"));
+    configs.push(h_s("{\"servers\":{\"r\":{\"type\":\"remote\",\"url\":\"https://h\",\"oauth\":false},\"r2\":{\"type\":\"remote\",\"url\":\"https://h2\",\"oauth\":true},\"r3\":{\"type\":\"remote\",\"url\":\"https://h3\",\"oauth\":{\"callback_port\":70000}}}}"));
+    configs.push(h_s("{\"legacy1\":{\"type\":\"local\",\"command\":[\"x\"]},\"timeout\":{\"type\":\"local\",\"command\":[\"t\"]},\"servers\":{\"type\":\"remote\",\"url\":\"https://s\"}}"));
+    configs.push(h_s("{\"a\":{\"type\":\"local\",\"command\":[\"x\"]},\"servers\":{\"a\":{\"type\":\"remote\",\"url\":\"https://native\"}}}"));
+    configs.push(h_s("{\"enabledOnly\":{\"enabled\":true},\"typed\":{\"type\":\"local\",\"command\":[\"y\"],\"enabled\":false},\"plain\":{\"foo\":1}}"));
+    configs.push(h_s("{\"servers\":{\"bad1\":{\"type\":\"local\",\"command\":[\"x\",2]},\"bad2\":{\"type\":\"local\"},\"bad3\":{\"type\":\"remote\"},\"bad4\":{\"type\":\"other\"},\"bad5\":42,\"ok\":{\"type\":\"local\",\"command\":[],\"environment\":{\"K\":1},\"protocol\":\"bogus\"}}}"));
+    configs.push(h_s("{\"timeout\":\"nope\",\"servers\":[]}"));
+    configs.push(h_s("{\"timeout\":0}"));
+    configs.push(h_s("{\"timeout\":-3}"));
+    configs.push(h_s("{\"timeout\":2.5}"));
+    configs.push(h_s("[]"));
+    configs.push(h_s("42"));
+    configs.push(h_s("{\"servers\":{\"r\":{\"type\":\"remote\",\"url\":\"https://h\",\"headers\":{\"A\":1}}}}"));
+    let ci: i64 = 0;
+    while ci < len(configs) {
+        let parsed: JsonT = h_parse_str(configs[ci]);
+        let config: McConfig = mc_decode_config(&parsed);
+        h_out(mc_cat(h_s("config"), mc_i64_str(ci)),
+            h_config_text(&config));
+        ci = ci + 1;
+    }
+    let extra: Vec<JsonTField> = Vec::new();
+    extra.push(mc_jfield(h_s("mcp"),
+        h_parse("{\"servers\":{\"a\":{\"type\":\"local\",\"command\":[\"x\"]}}}")));
+    let of_config: McConfig = mc_of_config(&extra);
+    h_out(h_s("of-config"), h_config_text(&of_config));
+    let no_extra: Vec<JsonTField> = Vec::new();
+    let of_none: McConfig = mc_of_config(&no_extra);
+    h_out(h_s("of-config-none"), h_config_text(&of_none));
+    let servers_parsed: JsonT = h_parse("{\"servers\":{\"exec-local\":{\"type\":\"local\",\"command\":[\"executor\",\"mcp\",\"serve\"]},\"exec-local-set\":{\"type\":\"local\",\"command\":[\"executor\",\"mcp\"],\"codemode\":true},\"exec-remote\":{\"type\":\"remote\",\"url\":\"https://executor.sh/abc/mcp/\"},\"exec-remote-root\":{\"type\":\"remote\",\"url\":\"https://executor.sh/mcp\"},\"exec-http\":{\"type\":\"remote\",\"url\":\"http://executor.sh/abc/mcp\"},\"ph\":{\"type\":\"remote\",\"url\":\"https://mcp.posthog.com/mcp\"},\"ph-mode\":{\"type\":\"remote\",\"url\":\"https://mcp-eu.posthog.com/mcp?mode=tools\"},\"ph-header\":{\"type\":\"remote\",\"url\":\"https://mcp.us.posthog.com:8443/x\",\"headers\":{\"X-PostHog-MCP-Mode\":\"tools\"}},\"ph-set\":{\"type\":\"remote\",\"url\":\"https://mcp.eu.posthog.com/x\",\"codemode\":true},\"plain\":{\"type\":\"remote\",\"url\":\"not a url\"},\"plain2\":{\"type\":\"local\",\"command\":[\"other\"],\"disabled\":true}}}");
+    let servers_config: McConfig = mc_decode_config(&servers_parsed);
+    let si: i64 = 0;
+    while si < len(servers_config.servers) {
+        let named: McNamedServer = servers_config.servers[si];
+        h_out(mc_cat(h_s("disabled-"), named.name),
+            h_bool_text(mc_server_disabled(&named.server)));
+        h_out(mc_cat(h_s("codemode-"), named.name),
+            h_bool_text(mc_server_codemode(&named.server)));
+        si = si + 1;
+    }
+    let defaults: Vec<McNamedServer> =
+        mc_apply_codemode_defaults(&servers_config.servers);
+    let di: i64 = 0;
+    while di < len(defaults) {
+        h_out(mc_cat(h_s("defaults-"), defaults[di].name),
+            h_server_text(&defaults[di].server));
+        di = di + 1;
+    }
+    h_section_config_b(host);
+}
+fn h_section_config_b(host: &McHost) {
+    let t1: McTimeout = McTimeout {
+        startup: Some(1), catalog: None, execution: Some(3),
+    };
+    let t2: McTimeout = McTimeout {
+        startup: Some(1), catalog: Some(2), execution: Some(3),
+    };
+    let t3: McTimeout = McTimeout {
+        startup: None, catalog: Some(20), execution: None,
+    };
+    let t_empty: McTimeout = mc_no_timeout();
+    let r_none: McTimeout = mc_resolve_timeout(None, None);
+    h_out(h_s("resolve-none-none"), h_timeout_text(&r_none));
+    let r_global: McTimeout = mc_resolve_timeout(Some(t1), None);
+    h_out(h_s("resolve-global"), h_timeout_text(&r_global));
+    let r_server: McTimeout =
+        mc_resolve_timeout(Some(t2), Some(t3));
+    h_out(h_s("resolve-server"), h_timeout_text(&r_server));
+    let r_empty: McTimeout =
+        mc_resolve_timeout(Some(t_empty), Some(t_empty));
+    h_out(h_s("resolve-empty"), h_timeout_text(&r_empty));
+    h_out_json("timeout-json", mc_timeout_to_json(&t1));
+    h_out_json("timeout-json-empty", mc_timeout_to_json(&t_empty));
+    let map_pairs: Vec<McPair> = Vec::new();
+    map_pairs.push(mc_pair(h_s("a"), h_s("b")));
+    map_pairs.push(mc_pair(h_s("c"), h_s("d")));
+    h_out_json("string-map-json", mc_string_map_to_json(&map_pairs));
+    let oauth: McOauth = McOauth {
+        client_id: Some(h_s("cid")), client_secret: None,
+        scope: Some(h_s("s")), callback_port: Some(9000),
+        redirect_uri: None,
+        auth_server_metadata_url: Some(h_s("https://meta")),
+    };
+    h_out_json("oauth-json", mc_oauth_to_json(&oauth));
+    let statuses: Vec<McStatus> = Vec::new();
+    statuses.push(mc_status(0));
+    statuses.push(mc_status(1));
+    statuses.push(mc_status(2));
+    statuses.push(mc_status_msg(3, h_s("x")));
+    statuses.push(mc_status_msg(4, h_s("y")));
+    let sti: i64 = 0;
+    while sti < len(statuses) {
+        h_out(h_s("status"), mc_status_to_string(&statuses[sti]));
+        sti = sti + 1;
+    }
+    let no_servers: Vec<McServerStatus> = Vec::new();
+    h_out(h_s("render-empty"), mc_render_list(&no_servers));
+    let render: Vec<McServerStatus> = Vec::new();
+    render.push(McServerStatus {
+        name: h_s("beta"), status: mc_status_msg(3, h_s("boom")),
+        title: None,
+    });
+    render.push(McServerStatus {
+        name: h_s("a"), status: mc_status(0),
+        title: Some(h_s("A")),
+    });
+    render.push(McServerStatus {
+        name: h_s("gamma"),
+        status: mc_status_msg(4, h_s("login")), title: None,
+    });
+    render.push(McServerStatus {
+        name: h_s("delta"), status: mc_status(1), title: None,
+    });
+    render.push(McServerStatus {
+        name: h_s("eps"), status: mc_status(2), title: None,
+    });
+    h_out(h_s("render-list"), mc_render_list(&render));
+    h_add_case("both", h_ids1("x"), Some(h_s("https://h")),
+        None, None);
+    h_add_case("neither", h_ids0(), None, None, None);
+    h_add_case("empty-url", h_ids0(), Some(h_s("")), None, None);
+    h_add_case("bad-url", h_ids0(), Some(h_s("not a url")),
+        None, None);
+    h_add_case("bad-url2", h_ids0(), Some(h_s("1http://h")),
+        None, None);
+    let kv: Vec<McPair> = Vec::new();
+    kv.push(mc_pair(h_s("K"), h_s("V")));
+    h_add_case("env-remote", h_ids0(), Some(h_s("https://h")),
+        None, Some(kv));
+    h_add_case("header-local", h_ids1("x"), None, Some(kv), None);
+    h_add_case("remote", h_ids0(), Some(h_s("https://h/mcp")),
+        Some(kv), None);
+    let run_arg: Vec<Str> = Vec::new();
+    run_arg.push(h_s("run")); run_arg.push(h_s("arg"));
+    h_add_case("local", run_arg, None, None, Some(kv));
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("https://h")); urls.push(h_s("a:b"));
+    urls.push(h_s("a:")); urls.push(h_s(":x"));
+    urls.push(h_s("a+b-c.d:x")); urls.push(h_s("a_b:x"));
+    urls.push(h_s(""));
+    h_section_config_c(host, &urls);
+}
+fn h_section_config_c(host: &McHost, urls: &Vec<Str>) {
+    let ui: i64 = 0;
+    while ui < len(urls) {
+        h_out_bool(mc_cat(h_s("url-parse-"), urls[ui]),
+            mc_url_can_parse(urls[ui]));
+        ui = ui + 1;
+    }
+    let candidates: Vec<Str> = mc_config_candidates(h_s("/cfg"));
+    h_out(h_s("candidates"), h_strs_text(&candidates));
+    let candidates_root: Vec<Str> = mc_config_candidates(h_s("/"));
+    h_out(h_s("candidates-root"), h_strs_text(&candidates_root));
+    h_out(h_s("resolve-none"),
+        mc_resolve_config_path(host, h_s("/cfgdir")));
+    host.regular_files.push(h_s("/cfgdir/opencode.jsonc"));
+    h_out(h_s("resolve-jsonc"),
+        mc_resolve_config_path(host, h_s("/cfgdir")));
+    host.regular_files.push(h_s("/cfgdir/.opencode/opencode.json"));
+    h_out(h_s("resolve-jsonc-first"),
+        mc_resolve_config_path(host, h_s("/cfgdir")));
+    host.regular_files.push(h_s("/cfgdir/opencode.json"));
+    h_out(h_s("resolve-json-first"),
+        mc_resolve_config_path(host, h_s("/cfgdir")));
+    let set1: Vec<JsonTField> = Vec::new();
+    set1.push(mc_jfield(h_s("a"), JsonT::JNumber(h_s("1"))));
+    h_out_json("set-field-new", mc_jobj(mc_set_field(&set1, h_s("b"),
+        JsonT::JNumber(h_s("2")))));
+    let set2: Vec<JsonTField> = Vec::new();
+    set2.push(mc_jfield(h_s("a"), JsonT::JNumber(h_s("1"))));
+    set2.push(mc_jfield(h_s("b"), JsonT::JNumber(h_s("2"))));
+    h_out_json("set-field-replace",
+        mc_jobj(mc_set_field(&set2, h_s("a"),
+            JsonT::JNumber(h_s("9")))));
+    let added_input: McAddInput = McAddInput {
+        name: h_s("new"), command: h_ids1("run"), url: None,
+        headers: None, environment: None, global: true,
+    };
+    let added: McServerResult = mc_add_server(&added_input);
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s("{}"));
+    texts.push(h_s("{\n  // comment\n  \"mcp\": {\"servers\": {\"old\": {\"type\": \"local\", \"command\": [\"x\"]}}}\n}\n"));
+    texts.push(h_s("{\"other\": 1}"));
+    texts.push(h_s("not json"));
+    texts.push(h_s("[1,2]"));
+    texts.push(h_s("{\"mcp\": {\"timeout\": 5000}}"));
+    texts.push(h_s(""));
+    let ti: i64 = 0;
+    while ti < len(texts) {
+        h_out(mc_cat(h_s("add-text"), mc_i64_str(ti)),
+            mc_add_to_config_text(texts[ti], h_s("new"),
+                &added.server));
+        ti = ti + 1;
+    }
+    h_out(h_s("added-message"),
+        mc_added_message(h_s("srv"), h_s("/cfg/opencode.json")));
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("abc-DEF_123"));
+    names.push(h_s("a.b/c d"));
+    names.push(h_s(""));
+    names.push(h_s("héllo"));
+    let ni: i64 = 0;
+    while ni < len(names) {
+        h_out(mc_cat(h_s("normalized-"), names[ni]),
+            mc_normalized_name(names[ni]));
+        ni = ni + 1;
+    }
+    h_out(h_s("namespace"), mc_namespace(h_s("my.server name")));
+    h_out(h_s("tool-name"),
+        mc_tool_name(h_s("my.server"), h_s("do it.now")));
+    let permission_input: JsonT = h_parse("{\"x\":1}");
+    let permission: McPermissionRequest = mc_permission_request(
+        h_s("srv.er"), h_s("do it"), &permission_input);
+    h_out(h_s("permission"), h_permission_text(&permission));
+    h_out(h_s("resolve-cwd-none"),
+        mc_resolve_cwd(host, h_s("/work"), None));
+    h_out(h_s("resolve-cwd-rel"),
+        mc_resolve_cwd(host, h_s("/work"), Some(h_s("sub"))));
+    h_out(h_s("resolve-cwd-abs"),
+        mc_resolve_cwd(host, h_s("/work"), Some(h_s("/abs"))));
+    h_out(h_s("resolve-cwd-tilde"),
+        mc_resolve_cwd(host, h_s("/work"), Some(h_s("~"))));
+    h_out(h_s("resolve-cwd-tilde-sub"),
+        mc_resolve_cwd(host, h_s("/work"), Some(h_s("~/sub"))));
+    h_out(h_s("resolve-cwd-tilde-short"),
+        mc_resolve_cwd(host, h_s("/work"), Some(h_s("~/"))));
+    h_out(h_s("file-uri-abs"), mc_file_uri(host, h_s("/work/dir")));
+    h_out(h_s("contains-exited"), h_bool_text(mc_contains_exited(
+        h_s("xx MCP server process exited yy"))));
+    h_out_bool(h_s("contains-exited-no"),
+        mc_contains_exited(h_s("exited")));
+    h_out_opt("trimmed", mc_trimmed(Some(h_s("  hi  "))));
+    h_out_opt("trimmed-empty", mc_trimmed(Some(h_s("   "))));
+    h_out_opt("trimmed-none", mc_trimmed(None));
+}
+fn h_section_config(host: &McHost) {
+    h_section_config_a(host);
+}
+fn h_permission_text(p: &McPermissionRequest) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(p.action);
+    parts.push(h_strs_text(&p.resources));
+    parts.push(h_strs_text(&p.save));
+    parts.push(h_json_text(mc_clone_json(&p.metadata_input[0])));
+    return mc_join(h_s("|"), &parts);
+}
+fn h_add_case(name: string, command: Vec<Str>, url: Option<Str>,
+    headers: Option<Vec<McPair>>,
+    environment: Option<Vec<McPair>>) {
+    let name_str: Str = h_s(name);
+    let input: McAddInput = McAddInput {
+        name: name_str, command: command, url: url,
+        headers: headers, environment: environment, global: false,
+    };
+    let result: McServerResult = mc_add_server(&input);
+    let text: Str = h_s("");
+    if result.ok {
+        text = mc_cat(h_s("ok:"), h_server_text(&result.server));
+    } else {
+        text = mc_cat(h_s("error:"), result.error);
+    };
+    h_out(mc_cat(h_s("add-"), name_str), text);
+}
+
+// ---------- section elicitation ----------
+
+fn h_elicit_case(host: &McHost, name: string,
+    answers: Vec<McFormState>, ids: Vec<Str>, params: string) {
+    let index: i64 = h_add_handler(host, answers, ids, "");
+    let parsed: JsonT = h_parse(params);
+    let result: McElicitResult =
+        mc_handle_elicitation(host, h_s("srv"), index, &parsed);
+    h_out(mc_cat(h_s("elicit-"), h_s(name)),
+        h_json_text(result.value));
+    h_print_handler(host, index);
+}
+fn h_section_elicitation(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("elicitation"));
+    h_out(h_s("file-uri-rel"), mc_file_uri(host, h_s("rel/path")));
+    let titles: Vec<Str> = Vec::new();
+    titles.push(h_s("boolean")); titles.push(h_s("String"));
+    titles.push(h_s("number with units"));
+    titles.push(h_s("integer in range"));
+    titles.push(h_s("array")); titles.push(h_s("object"));
+    titles.push(h_s("Your name")); titles.push(h_s("string theory"));
+    titles.push(h_s(" boolean ")); titles.push(h_s("numbers"));
+    titles.push(h_s("string with"));
+    let i: i64 = 0;
+    while i < len(titles) {
+        h_out_bool(mc_cat(h_s("machine-"), titles[i]),
+            mc_machine_title(titles[i]));
+        i = i + 1;
+    }
+    h_field_case("flag",
+        "{\"type\":\"boolean\",\"title\":\"Enable?\",\"default\":true}",
+        true);
+    h_field_case("count",
+        "{\"type\":\"integer\",\"minimum\":1,\"maximum\":10.5,\"default\":3,\"description\":\"How many\"}",
+        false);
+    h_field_case("ratio",
+        "{\"type\":\"number\",\"title\":\"number\",\"description\":\"Ratio desc\"}",
+        true);
+    h_field_case("tags",
+        "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"const\":\"a\",\"title\":\"Alpha\"},{\"const\":\"b\"}]},\"minItems\":1,\"maxItems\":3,\"default\":[\"a\"]}",
+        false);
+    h_field_case("tags2",
+        "{\"type\":\"array\",\"items\":{\"enum\":[\"x\",\"y\"]}}", true);
+    h_field_case("choice",
+        "{\"type\":\"string\",\"oneOf\":[{\"const\":\"a\",\"title\":\"Alpha\"},{\"const\":\"b\",\"title\":\"Beta\"}]}",
+        true);
+    h_field_case("choice2",
+        "{\"enum\":[\"a\",\"b\",\"c\"],\"enumNames\":[\"Alpha\",2]}",
+        false);
+    h_field_case("email",
+        "{\"type\":\"string\",\"format\":\"email\",\"minLength\":3,\"maxLength\":9,\"title\":\"string with format\",\"description\":\"Email\"}",
+        true);
+    h_field_case("plain", "{}", false);
+    h_field_case("weird",
+        "{\"type\":\"weird\",\"title\":\"Custom\",\"description\":\"Custom\"}",
+        false);
+    h_field_case("notobject", "42", true);
+    let empty_answer: Vec<JsonTField> = Vec::new();
+    h_elicit_case(host, "url-accept",
+        h_answers1(mc_answered(empty_answer)), h_ids1("form-1"),
+        "{\"mode\":\"url\",\"url\":\"https://auth\",\"elicitationId\":\"e1\",\"message\":\"login\"}");
+    h_elicit_case(host, "url-cancel",
+        h_answers1(mc_not_answered()), h_ids1("form-2"),
+        "{\"mode\":\"url\",\"message\":\"login\"}");
+    h_elicit_case(host, "form-empty", h_answers0(), h_ids0(),
+        "{\"message\":\"hi\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}");
+    h_elicit_case(host, "form-no-schema", h_answers0(), h_ids0(),
+        "{\"message\":\"hi\"}");
+    h_elicit_case(host, "form-answered",
+        h_answers1(h_answered2("name", mc_jstr(h_s("bob")),
+            "age", JsonT::JNumber(h_s("3")))),
+        h_ids0(),
+        "{\"message\":\"who\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\"]}}");
+    h_elicit_case(host, "form-cancel",
+        h_answers1(mc_not_answered()), h_ids0(),
+        "{\"requestedSchema\":{\"properties\":{\"x\":{\"type\":\"boolean\"}}}}");
+    h_elicit_case(host, "nonobject", h_answers0(), h_ids0(), "42");
+}
+fn h_field_case(key: string, text: string, required: bool) {
+    let key_str: Str = h_s(key);
+    let parsed: JsonT = h_parse(text);
+    let field: McFormField =
+        mc_to_elicitation_field(key_str, &parsed, required);
+    h_out(mc_cat(h_s("field-"), key_str),
+        h_form_field_text(&field));
+}
+
+// ---------- section header-matcher ----------
+
+fn h_section_header_matcher() {
+    h_out_raw(h_s("section"), h_s("header-matcher"));
+    let enc: Vec<Str> = Vec::new();
+    enc.push(h_s("")); enc.push(h_s("f")); enc.push(h_s("fo"));
+    enc.push(h_s("foo")); enc.push(h_s("foob"));
+    enc.push(h_s("hello world"));
+    let raw_bytes: Vec<u8> = Vec::new();
+    raw_bytes.push(0 as u8); raw_bytes.push(255 as u8);
+    raw_bytes.push(254 as u8);
+    enc.push(str_from_vec(raw_bytes));
+    let i: i64 = 0;
+    while i < len(enc) {
+        h_out(mc_cat(h_s("b64enc-"), enc[i]),
+            mc_base64_encode(enc[i]));
+        i = i + 1;
+    }
+    let dec: Vec<Str> = Vec::new();
+    dec.push(h_s("")); dec.push(h_s("Zg==")); dec.push(h_s("Zm8="));
+    dec.push(h_s("Zm9v")); dec.push(h_s("Zm9vYg=="));
+    dec.push(h_s("Zg")); dec.push(h_s("Z*==")); dec.push(h_s("===="));
+    dec.push(h_s("Zm9vYg"));
+    let j: i64 = 0;
+    while j < len(dec) {
+        h_out(mc_cat(h_s("b64dec-"), dec[j]),
+            h_opt_text(mc_base64_decode(dec[j])));
+        j = j + 1;
+    }
+    let tokens: Vec<Str> = Vec::new();
+    tokens.push(h_s("abc")); tokens.push(h_s("a-b_c.d"));
+    tokens.push(h_s("")); tokens.push(h_s("a b"));
+    tokens.push(h_s("a/b")); tokens.push(h_s("!#$%&'*+-.^_`|~"));
+    let k: i64 = 0;
+    while k < len(tokens) {
+        h_out_bool(mc_cat(h_s("token-"), tokens[k]),
+            mc_header_token(tokens[k]));
+        k = k + 1;
+    }
+    let schemas: Vec<Str> = Vec::new();
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\"},\"b\":{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"integer\",\"x-mcp-header\":\"C\"}}}}}"));
+    schemas.push(h_s("{\"type\":\"string\",\"x-mcp-header\":\"Root\"}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"x-mcp-header\":\"A\"}}}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"bad name\"}}}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"X\"},\"b\":{\"type\":\"boolean\",\"x-mcp-header\":\"x\"}}}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"I\"}}}}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"string\"}}},\"c\":{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"d\":{\"type\":\"string\",\"x-mcp-header\":\"D\"}}}]}}}"));
+    schemas.push(h_s("{\"$defs\":{\"x\":{\"type\":\"object\",\"properties\":{\"y\":{\"type\":\"string\",\"x-mcp-header\":\"Y\"}}}}}"));
+    schemas.push(h_s("{\"patternProperties\":{\"^a\":{\"type\":\"object\",\"properties\":{\"y\":{\"type\":\"string\",\"x-mcp-header\":\"Y\"}}}}}"));
+    schemas.push(h_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":42}}}"));
+    schemas.push(h_s("42"));
+    let si: i64 = 0;
+    while si < len(schemas) {
+        let parsed: JsonT = h_parse_str(schemas[si]);
+        let result: McHeaderParamsResult = mc_header_params(&parsed);
+        let text: Str = h_s("");
+        if result.ok {
+            let parts: Vec<Str> = Vec::new();
+            let pi: i64 = 0;
+            while pi < len(result.params) {
+                parts.push(mc_cat3(
+                    mc_join(h_s("."), &result.params[pi].path),
+                    h_s("="), result.params[pi].header));
+                pi = pi + 1;
+            }
+            text = mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+        } else {
+            text = mc_cat(h_s("error:"), result.error);
+        };
+        h_out(mc_cat(h_s("header-params"), mc_i64_str(si)), text);
+        si = si + 1;
+    }
+    let params: Vec<McHeaderParam> = Vec::new();
+    h_push_param(&params, "a", "", "A");
+    h_push_param(&params, "b", "c", "C");
+    h_push_param(&params, "n", "", "N");
+    h_push_param(&params, "f", "", "F");
+    h_push_param(&params, "big", "", "Big");
+    h_push_param(&params, "huge", "", "Huge");
+    h_push_param(&params, "inf", "", "Inf");
+    h_push_param(&params, "empty", "", "Empty");
+    h_push_param(&params, "space", "", "Space");
+    h_push_param(&params, "uni", "", "Uni");
+    h_push_param(&params, "marker", "", "Marker");
+    h_push_param(&params, "missing", "", "Missing");
+    h_push_param(&params, "obj", "", "Obj");
+    h_push_param(&params, "negzero", "", "NegZero");
+    let arguments: JsonT = h_parse("{\"a\":\"plain\",\"b\":{\"c\":42},\"n\":true,\"f\":1.50,\"big\":9007199254740991,\"huge\":9007199254740993,\"inf\":1e999,\"empty\":\"\",\"space\":\" x \",\"uni\":\"héllo\",\"marker\":\"=?base64?Zm9v?=\",\"obj\":{},\"negzero\":-0}");
+    let headers: Vec<McPair> = mc_param_headers(&params, &arguments);
+    h_out(h_s("param-headers"), h_pairs_text(&headers));
+    h_matcher_case(0,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}",
+        "{\"a\":\"x\"}");
+    h_matcher_case(1,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}",
+        "{\"a\":\"x\",\"b\":1}");
+    h_matcher_case(2,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"additionalProperties\":true}",
+        "{\"a\":\"x\",\"b\":1}");
+    h_matcher_case(3,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"additionalProperties\":{\"type\":\"integer\"}}",
+        "{\"a\":\"x\",\"b\":1.5}");
+    h_matcher_case(4, "{\"type\":\"object\"}", "{\"anything\":1}");
+    h_matcher_case(5, "{\"type\":[\"string\",\"integer\"]}", "3.0");
+    h_matcher_case(6, "{\"type\":[\"string\",\"integer\"]}", "3.5");
+    h_matcher_case(7, "{\"enum\":[1,\"a\",{\"x\":1}]}", "1.0");
+    h_matcher_case(8, "{\"enum\":[1,\"a\"]}", "1");
+    h_matcher_case(9, "{\"const\":{\"a\":1,\"b\":2}}",
+        "{\"b\":2,\"a\":1}");
+    h_matcher_case(10,
+        "{\"allOf\":[{\"type\":\"integer\"}],\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}],\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}],\"not\":{\"const\":3}}",
+        "3");
+    h_matcher_case(11,
+        "{\"type\":\"array\",\"items\":{\"type\":\"boolean\"}}",
+        "[true,false]");
+    h_matcher_case(12,
+        "{\"type\":\"array\",\"items\":{\"type\":\"boolean\"}}",
+        "[true,1]");
+    h_matcher_case(13, "true", "{\"x\":1}");
+    h_matcher_case(14, "false", "{\"x\":1}");
+    h_matcher_case(15, "{\"type\":\"null\"}", "null");
+    h_matcher_case(16, "{\"type\":\"bogus\"}", "1");
+    h_matcher_case(17, "42", "1");
+    h_matcher_case(18, "{\"$ref\":\"#/defs/x\"}", "1");
+    h_matcher_case(19,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"x\"}}}",
+        "{\"a\":1}");
+}
+fn h_push_param(params: &Vec<McHeaderParam>, first: string,
+    second: string, header: string) {
+    let path: Vec<Str> = Vec::new();
+    path.push(h_s(first));
+    let second_str: Str = h_s(second);
+    if mc_len(second_str) > 0 { path.push(second_str); };
+    params.push(McHeaderParam { path: path, header: h_s(header) });
+}
+fn h_matcher_case(index: i64, schema: string, value: string) {
+    let parsed_schema: JsonT = h_parse(schema);
+    let parsed_value: JsonT = h_parse(value);
+    let text: Str = h_s("none");
+    match mc_matcher(&parsed_schema) {
+        Some(check_schema) => {
+            text = h_bool_text(mc_matcher_check(&check_schema,
+                &parsed_value));
+        },
+        None => {}
+    };
+    h_out(mc_cat(h_s("matcher"), mc_i64_str(index)), text);
+}
+
+// ---------- section events-skill ----------
+
+fn h_replace_all(text: Str, needle: string, replacement: Str)
+    -> Str {
+    let needle_str: Str = h_s(needle);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < mc_len(text) {
+        if i + mc_len(needle_str) <= mc_len(text)
+            && mc_eq(mc_slice(text, i, i + mc_len(needle_str)),
+                needle_str) {
+            out = mc_cat(out, replacement);
+            i = i + mc_len(needle_str);
+        } else {
+            out = mc_cat(out, mc_byte_str(mc_byte(text, i)));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+fn h_skill_md() -> Str {
+    return h_s("---\nname: demo\ndescription: Demo skill\n---\nbody\n");
+}
+fn h_demo_skill() -> McSkill {
+    let digest: Str = mc_cat(h_s("sha256:"),
+        ms_sha256_hex(h_skill_md()));
+    let text: Str = h_replace_all(h_replace_all(h_s(
+        "{\"uri\":\"skill://srv/demo/SKILL.md\",\"frontmatter\":{\"name\":\"demo\",\"description\":\"Demo skill\"},\"resources\":[{\"uri\":\"skill://srv/demo/SKILL.md\",\"digest\":\"DIGEST\",\"size\":SIZE},{\"uri\":\"skill://srv/demo/ref.md\",\"digest\":\"sha256:00\",\"size\":3}]}"),
+        "DIGEST", digest), "SIZE", mc_i64_str(mc_len(h_skill_md())));
+    let parsed: JsonT = h_parse_str(text);
+    let skill: McSkill = mc_skill_blank();
+    if mc_decode_skill(&parsed, &skill) { return skill; };
+    return mc_empty_skill();
+}
+fn h_section_events_skill_a() {
+    h_out_raw(h_s("section"), h_s("events-skill"));
+    let event_types: Vec<Str> = Vec::new();
+    event_types.push(h_s("{\"name\":\"tick\",\"description\":\"d\",\"delivery\":[\"push\",\"poll\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"}}},\"payloadSchema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"string\"}}}}"));
+    event_types.push(h_s("{\"name\":\"bad\",\"delivery\":[],\"inputSchema\":{},\"payloadSchema\":{}}"));
+    event_types.push(h_s("{\"name\":\"bad2\",\"delivery\":[\"push\",1],\"inputSchema\":{},\"payloadSchema\":{}}"));
+    event_types.push(h_s("{\"name\":\"bad3\",\"delivery\":[\"push\"],\"inputSchema\":[],\"payloadSchema\":{}}"));
+    event_types.push(h_s("{\"delivery\":[\"push\"],\"inputSchema\":{},\"payloadSchema\":{}}"));
+    event_types.push(h_s("42"));
+    let i: i64 = 0;
+    while i < len(event_types) {
+        let parsed: JsonT = h_parse_str(event_types[i]);
+        let text: Str = h_s("none");
+        let event_type: McEventType = mc_event_type_blank();
+        if mc_decode_event_type(&parsed, &event_type) {
+                let known_text: Str = h_s("none");
+                let known: McKnownEvent = mc_known_event_blank();
+                if mc_known_event_of(&event_type, &known) {
+                        let parts: Vec<Str> = Vec::new();
+                        let pi: i64 = 0;
+                        while pi < len(known.headers) {
+                            parts.push(mc_cat3(mc_join(h_s("."),
+                                &known.headers[pi].path), h_s("="),
+                                known.headers[pi].header));
+                            pi = pi + 1;
+                        }
+                        let arg_value: JsonT = h_parse("{\"n\":1}");
+                        let data_value: JsonT =
+                            h_parse("{\"v\":\"x\",\"extra\":1}");
+                        known_text = mc_cat3(
+                            mc_join(h_s(";"), &parts),
+                            h_s(" argmatch="),
+                            mc_cat3(h_bool_text(mc_matcher_check(
+                                &known.arguments_schema[0], &arg_value)),
+                                h_s(" datamatch="),
+                                h_bool_text(mc_matcher_check(
+                                    &known.data_schema[0],
+                                    &data_value))));
+                };
+                text = mc_cat3(h_event_type_text(&event_type),
+                    h_s(" known="), known_text);
+        };
+        h_out(mc_cat(h_s("event-type"), mc_i64_str(i)), text);
+        i = i + 1;
+    }
+    h_known_case("known-bad-header",
+        "{\"name\":\"x\",\"delivery\":[\"push\"],\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"x-mcp-header\":\"A\"}}},\"payloadSchema\":{}}");
+    h_known_case("known-ref",
+        "{\"name\":\"x\",\"delivery\":[\"push\"],\"inputSchema\":{\"$ref\":\"y\"},\"payloadSchema\":{}}");
+    let cursors: Vec<Str> = Vec::new();
+    cursors.push(h_s("{}"));
+    cursors.push(h_s("{\"cursor\":null}"));
+    h_section_events_skill_b(&cursors);
+}
+fn h_section_events_skill_b(cursors: &Vec<Str>) {
+    cursors.push(h_s("{\"cursor\":\"c1\"}"));
+    cursors.push(h_s("{\"cursor\":5}"));
+    let ci: i64 = 0;
+    while ci < len(cursors) {
+        let parsed: JsonT = h_parse_str(cursors[ci]);
+        let fields: Vec<JsonTField> = mc_fields_of(&parsed);
+        let cursor: McCursorOpt = mc_cursor_of(&fields);
+        let text: Str = h_s("malformed");
+        if cursor.ok { text = h_opt_text(cursor.cursor); };
+        h_out(mc_cat(h_s("cursor-"), cursors[ci]), text);
+        ci = ci + 1;
+    }
+    let subscriptions: Vec<Str> = Vec::new();
+    subscriptions.push(h_s("{}"));
+    subscriptions.push(h_s("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"s1\"}}"));
+    subscriptions.push(h_s("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":42}}"));
+    subscriptions.push(h_s("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":4.5}}"));
+    subscriptions.push(h_s("{\"_meta\":[]}"));
+    let subi: i64 = 0;
+    while subi < len(subscriptions) {
+        let parsed: JsonT = h_parse_str(subscriptions[subi]);
+        let fields: Vec<JsonTField> = mc_fields_of(&parsed);
+        h_out(mc_cat(h_s("subscription-"), subscriptions[subi]),
+            h_opt_text(mc_subscription_of(&fields)));
+        subi = subi + 1;
+    }
+    let isos: Vec<Str> = Vec::new();
+    isos.push(h_s("2026-07-28T12:34:56Z"));
+    isos.push(h_s("2026-13-01T00:00:00Z"));
+    isos.push(h_s("2026-01-32T00:00:00Z"));
+    isos.push(h_s("2026-01-01T24:00:00Z"));
+    isos.push(h_s("2026/01/01T00:00:00"));
+    isos.push(h_s("short"));
+    isos.push(h_s("2026-01-01 00:00:00"));
+    let ii: i64 = 0;
+    while ii < len(isos) {
+        h_out_bool(mc_cat(h_s("iso-"), isos[ii]),
+            mc_iso8601(isos[ii]));
+        ii = ii + 1;
+    }
+    h_notification_case(0, "notifications/events/active",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"cursor\":\"c1\",\"heartbeatMs\":1000,\"truncated\":true}");
+    h_notification_case(1, "notifications/events/active",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"heartbeatMs\":0}");
+    h_notification_case(2, "notifications/events/event",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"7\"},\"eventId\":\"e1\",\"name\":\"tick\",\"timestamp\":\"2026-07-28T12:00:00Z\",\"data\":{\"v\":\"x\"},\"cursor\":null}");
+    h_notification_case(3, "notifications/events/event",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"eventId\":\"e1\",\"name\":\"tick\",\"timestamp\":\"bad\",\"data\":{}}");
+    h_notification_case(4, "notifications/events/heartbeat",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}");
+    h_notification_case(5, "notifications/events/error",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"error\":{\"code\":-1,\"message\":\"bad\",\"data\":{\"x\":1}}}");
+    h_section_events_skill_c();
+}
+fn h_section_events_skill_c() {
+    h_notification_case(6, "notifications/events/terminated",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"error\":{\"code\":-2,\"message\":\"done\"}}");
+    h_notification_case(7, "notifications/events/error",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"error\":{\"code\":\"x\",\"message\":\"bad\"}}");
+    h_notification_case(8, "notifications/events/unknown",
+        "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}");
+    h_notification_case(9, "notifications/events/active",
+        "{\"heartbeatMs\":100}");
+    let rejected: McEventStreamError = mc_event_rejected(1,
+        h_s("rej"));
+    h_out(h_s("event-stream-error"),
+        mc_event_stream_error_to_string(&rejected));
+    let terminated: McEventStreamError = mc_event_terminated(
+        McEventError { code: 2, message: h_s("term"),
+            data: Vec::new(), has_data: false });
+    h_out(h_s("event-stream-error2"),
+        mc_event_stream_error_to_string(&terminated));
+    let failed: McEventStreamError = mc_event_failed(h_s("fail"));
+    h_out(h_s("event-stream-error3"),
+        mc_event_stream_error_to_string(&failed));
+    h_app_view_case(0, None);
+    h_app_view_case(1, Some(h_parse(
+        "{\"ui\":{\"resourceUri\":\"ui://app\",\"visibility\":[\"app\"]}}")));
+    h_app_view_case(2, Some(h_parse(
+        "{\"ui/resourceUri\":\"ui://legacy\"}")));
+    h_app_view_case(3, Some(h_parse(
+        "{\"ui\":{\"resourceUri\":\"https://x\",\"visibility\":\"no\"}}")));
+    h_app_view_case(4, Some(h_parse(
+        "{\"ui\":{\"visibility\":[1,\"model\"]}}")));
+    let skill: McSkill = h_demo_skill();
+    h_out(h_s("skill"), h_skill_text(&skill));
+    h_out_opt("skill-name", mc_skill_name(&skill));
+    h_out(h_s("skill-uri-default"), mc_skill_file_uri(&skill, None));
+    h_out(h_s("skill-uri-ref"),
+        mc_skill_file_uri(&skill, Some(h_s("ref.md"))));
+    let noslash: McSkill = McSkill {
+        uri: h_s("SKILL.md"),
+        frontmatter: mc_clone_json_box(&skill.frontmatter),
+        resources_kind: skill.resources_kind, files: Vec::new(),
+        raw: mc_clone_json_box(&skill.raw),
+    };
+    h_out(h_s("skill-uri-noslash"),
+        mc_skill_file_uri(&noslash, Some(h_s("x.md"))));
+    h_decode_skill_case(0,
+        "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":\"dynamic\"}");
+    h_decode_skill_case(1,
+        "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\"},\"resources\":\"dynamic\"}");
+    h_decode_skill_case(2,
+        "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":[{\"uri\":\"u\"}]}");
+    h_decode_skill_case(3,
+        "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":\"other\"}");
+    h_section_events_skill_d(&skill);
+}
+fn h_section_events_skill_d(skill: &McSkill) {
+    h_decode_skill_case(4, "42");
+    let digest: Str = mc_cat(h_s("sha256:"),
+        ms_sha256_hex(h_skill_md()));
+    let skill_text: Str = h_replace_all(h_replace_all(h_s(
+        "{\"uri\":\"skill://srv/demo/SKILL.md\",\"frontmatter\":{\"name\":\"demo\",\"description\":\"Demo skill\"},\"resources\":[{\"uri\":\"skill://srv/demo/SKILL.md\",\"digest\":\"DIGEST\",\"size\":SIZE},{\"uri\":\"skill://srv/demo/ref.md\",\"digest\":\"sha256:00\",\"size\":3}]}"),
+        "DIGEST", digest), "SIZE", mc_i64_str(mc_len(h_skill_md())));
+    let entries: Vec<JsonT> = Vec::new();
+    entries.push(h_parse_str(skill_text));
+    entries.push(JsonT::JNumber(h_s("1")));
+    entries.push(h_parse_str(skill_text));
+    h_out_int("decode-skills", len(mc_decode_skills(&entries)));
+    h_verify_case(&skill, "ok", skill.uri, McSkillFile {
+        uri: skill.uri, text: Some(h_skill_md()), blob: None,
+    });
+    h_verify_case(&skill, "unlisted",
+        h_s("skill://srv/demo/other.md"), McSkillFile {
+            uri: h_s("x"), text: Some(h_s("abc")), blob: None,
+        });
+    h_verify_case(&skill, "size", skill.uri, McSkillFile {
+        uri: skill.uri, text: Some(h_s("short")), blob: None,
+    });
+    h_verify_case(&skill, "digest",
+        h_s("skill://srv/demo/ref.md"), McSkillFile {
+            uri: h_s("x"), text: Some(h_s("abc")), blob: None,
+        });
+    h_verify_case(&skill, "blob",
+        h_s("skill://srv/demo/ref.md"), McSkillFile {
+            uri: h_s("x"), text: None,
+            blob: Some(mc_base64_encode(h_s("abc"))),
+        });
+    h_verify_case(&skill, "blob-bad",
+        h_s("skill://srv/demo/ref.md"), McSkillFile {
+            uri: h_s("x"), text: None, blob: Some(h_s("!!!")),
+        });
+    h_verify_case(&skill, "empty",
+        h_s("skill://srv/demo/ref.md"), McSkillFile {
+            uri: h_s("x"), text: None, blob: None,
+        });
+    let bad_md: Str =
+        h_s("---\nname: other\ndescription: Demo skill\n---\nbody\n");
+    let bad_files: Vec<McSkillFileEntry> = Vec::new();
+    bad_files.push(McSkillFileEntry {
+        uri: skill.uri,
+        digest: mc_cat(h_s("sha256:"), ms_sha256_hex(bad_md)),
+        size: mc_len(bad_md),
+    });
+    let bad_skill: McSkill = McSkill {
+        uri: skill.uri,
+        frontmatter: mc_clone_json_box(&skill.frontmatter),
+        resources_kind: 1, files: bad_files,
+        raw: mc_clone_json_box(&skill.raw),
+    };
+    h_section_events_skill_e(&bad_md, &bad_skill, skill);
+}
+fn h_section_events_skill_e(bad_md: &Str, bad_skill: &McSkill, skill: &McSkill) {
+    let frontmatter_content: McSkillFile = McSkillFile {
+        uri: skill.uri, text: Some(bad_md), blob: None,
+    };
+    let frontmatter_result: McVerifyResult =
+        mc_verify_skill_file(&bad_skill, skill.uri,
+            &frontmatter_content);
+    if frontmatter_result.ok {
+        h_out(h_s("verify-frontmatter"), h_s("ok"));
+    } else {
+        h_out(h_s("verify-frontmatter"),
+            mc_cat(h_s("error:"), frontmatter_result.mismatch.message));
+    };
+    let dynamic_skill: McSkill = McSkill {
+        uri: skill.uri,
+        frontmatter: mc_clone_json_box(&skill.frontmatter),
+        resources_kind: 0, files: Vec::new(),
+        raw: mc_clone_json_box(&skill.raw),
+    };
+    let dynamic_content: McSkillFile = McSkillFile {
+        uri: h_s("anything"), text: Some(h_s("x")), blob: None,
+    };
+    let dynamic_result: McVerifyResult =
+        mc_verify_skill_file(&dynamic_skill, h_s("anything"),
+            &dynamic_content);
+    if dynamic_result.ok {
+        h_out(h_s("verify-dynamic"),
+            mc_cat(h_s("ok:"), dynamic_result.file.uri));
+    } else {
+        h_out(h_s("verify-dynamic"),
+            mc_cat(h_s("error:"), dynamic_result.mismatch.message));
+    };
+    let tool_parsed: JsonT = h_parse(
+        "{\"name\":\"t\",\"title\":\"T\",\"description\":\"D\",\"inputSchema\":{\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\",1],\"extra\":1},\"outputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnly\":true},\"_meta\":{\"ui\":{}}}");
+    let decoded_tool: McTool = mc_tool_blank();
+    let decoded_ok: bool = mc_decode_tool(h_s("srv"), false,
+        &tool_parsed, &decoded_tool);
+    h_out(h_s("decode-tool"),
+        h_opt_tool_text(decoded_ok, &decoded_tool));
+    h_decode_tool_bad(0, "{\"name\":\"\",\"inputSchema\":{}}");
+    h_decode_tool_bad(1, "{\"name\":\"t\"}");
+    h_decode_tool_bad(2,
+        "{\"name\":\"t\",\"inputSchema\":{\"type\":\"array\"}}");
+    h_decode_tool_bad(3,
+        "{\"name\":\"t\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"]}}");
+    h_decode_tool_bad(4, "42");
+    let content_parsed: JsonT = h_parse(
+        "[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"data\":\"AA\",\"mimeType\":\"image/png\"},{\"type\":\"audio\",\"data\":\"BB\",\"mimeType\":\"audio/wav\"},{\"type\":\"resource_link\",\"uri\":\"file://x\"},{\"type\":\"resource\",\"resource\":{\"text\":\"inner\"}},{\"type\":\"resource\",\"resource\":{\"blob\":\"CC\",\"mimeType\":\"application/pdf\",\"uri\":\"file://y\"}},{\"type\":\"resource\",\"resource\":{\"uri\":\"file://z\"}},{\"type\":\"resource\",\"resource\":{}},{\"type\":\"unknown\"},{\"type\":\"text\"},42]");
+    let blocks: Vec<JsonT> = Vec::new();
+    match content_parsed {
+        JsonT::JArray(items) => { blocks = items; },
+        _ => {}
+    };
+    h_section_events_skill_f(&blocks);
+}
+fn h_section_events_skill_f(blocks: &Vec<JsonT>) {
+    let contents: Vec<McContent> = mc_decode_content(&blocks);
+    let content_parts: Vec<Str> = Vec::new();
+    let cci: i64 = 0;
+    while cci < len(contents) {
+        content_parts.push(h_content_text(&contents[cci]));
+        cci = cci + 1;
+    }
+    h_out(h_s("decode-content"), mc_join(h_s(";"), &content_parts));
+    let prompt_parsed: JsonT = h_parse(
+        "{\"name\":\"p\",\"title\":\"P\",\"arguments\":[{\"name\":\"a\",\"required\":true},{\"title\":\"no-name\"},42]}");
+    let prompt_text: Str = h_s("none");
+    let prompt: McPrompt = mc_prompt_blank();
+    if mc_decode_prompt(h_s("srv"), &prompt_parsed, &prompt) {
+        prompt_text = h_prompt_text(&prompt);
+    };
+    h_out(h_s("decode-prompt"), prompt_text);
+    let resource_parsed: JsonT = h_parse(
+        "{\"name\":\"r\",\"uri\":\"file://r\",\"mimeType\":\"text/plain\"}");
+    let resource_text: Str = h_s("none");
+    let resource: McResource = mc_resource_blank();
+    if mc_decode_resource(h_s("srv"), &resource_parsed, &resource) {
+        resource_text = h_resource_text(&resource);
+    };
+    h_out(h_s("decode-resource"), resource_text);
+    let template_parsed: JsonT = h_parse(
+        "{\"name\":\"t\",\"uriTemplate\":\"file://{x}\"}");
+    let template_text: Str = h_s("none");
+    let template: McResourceTemplate = mc_template_blank();
+    if mc_decode_resource_template(h_s("srv"), &template_parsed,
+        &template) {
+        template_text = h_template_text(&template);
+    };
+    h_out(h_s("decode-template"), template_text);
+    h_decode_part_case(0,
+        "{\"uri\":\"u\",\"text\":\"t\",\"mimeType\":\"text/plain\",\"_meta\":{\"a\":1}}");
+    h_decode_part_case(1, "{\"uri\":\"u\",\"blob\":\"AA\"}");
+    h_decode_part_case(2, "{\"text\":\"t\"}");
+    h_decode_part_case(3, "{\"uri\":\"u\"}");
+    h_prompt_message_case(0, "{\"type\":\"text\",\"text\":\"hi\"}");
+    h_prompt_message_case(1, "{\"type\":\"text\"}");
+    h_prompt_message_case(2,
+        "{\"type\":\"resource\",\"resource\":{\"text\":\"inner\"}}");
+    h_prompt_message_case(3,
+        "{\"type\":\"resource\",\"resource\":{\"blob\":\"AA\"}}");
+    h_prompt_message_case(4, "{\"type\":\"image\",\"data\":\"AA\"}");
+    h_prompt_message_case(5, "42");
+    h_capabilities_case(0, true, true, false, true, true);
+    h_capabilities_case(1, false, false, false, false, false);
+    h_capabilities_case(2, false, false, true, false, true);
+    h_capabilities_case(3, true, false, false, false, false);
+}
+fn h_section_events_skill() {
+    h_section_events_skill_a();
+}
+fn h_known_case(name: string, text: string) {
+    let parsed: JsonT = h_parse(text);
+    let out_text: Str = h_s("decode-none");
+    let event_type: McEventType = mc_event_type_blank();
+    if mc_decode_event_type(&parsed, &event_type) {
+        let known: McKnownEvent = mc_known_event_blank();
+        if mc_known_event_of(&event_type, &known) {
+            out_text = h_s("some");
+        } else {
+            out_text = h_s("none");
+        };
+    };
+    h_out(h_s(name), out_text);
+}
+fn h_notification_case(index: i64, method: string, params: string) {
+    let parsed: JsonT = h_parse(params);
+    let decoded: McEventNotification =
+        mc_decode_event_notification(h_s(method), &parsed);
+    let text: Str = h_s("none");
+    if decoded.kind == 1 {
+        text = mc_cat3(mc_cat3(decoded.subscription,
+            h_s(" message "), h_event_message_text(&decoded.message)),
+            h_s(" heartbeat="), h_opt_int_text(decoded.heartbeat));
+    } else if decoded.kind == 2 {
+        text = mc_cat3(decoded.subscription, h_s(" terminated "),
+            h_event_error_text(&decoded.error));
+    };
+    h_out(mc_cat(h_s("notification"), mc_i64_str(index)), text);
+}
+fn h_app_view_case(index: i64, meta: Option<JsonT>) {
+    let tool: McTool = mc_tool_blank();
+    tool.server = h_s("s");
+    tool.name = h_s("t");
+    mc_set_json_box(&tool.input_schema, mc_jobj(Vec::new()));
+    mc_set_opt_json_box(&tool.meta, &tool.has_meta, meta);
+    tool.codemode = true;
+    let view: McAppView = mc_app_view(&tool);
+    h_out(mc_cat(h_s("app-view"), mc_i64_str(index)),
+        mc_cat3(h_opt_text(view.resource_uri), h_s("|"),
+            h_strs_text(&view.visibility)));
+}
+fn h_decode_skill_case(index: i64, text: string) {
+    let parsed: JsonT = h_parse(text);
+    let out_text: Str = h_s("none");
+    let skill: McSkill = mc_skill_blank();
+    if mc_decode_skill(&parsed, &skill) {
+        out_text = h_skill_text(&skill);
+    };
+    h_out(mc_cat(h_s("decode-skill"), mc_i64_str(index)), out_text);
+}
+fn h_verify_case(skill: &McSkill, name: string, uri: Str,
+    content: McSkillFile) {
+    let result: McVerifyResult =
+        mc_verify_skill_file(skill, uri, &content);
+    let text: Str = h_s("");
+    if result.ok {
+        text = mc_cat3(mc_cat3(h_s("ok:"), result.file.uri, h_s("|")),
+            h_opt_text(result.file.text),
+            mc_cat(h_s("|"), h_opt_text(result.file.blob)));
+    } else {
+        let check: Str = h_s("unlisted");
+        if result.mismatch.check == 1 { check = h_s("size"); }
+        else if result.mismatch.check == 2 { check = h_s("digest"); }
+        else if result.mismatch.check == 3 {
+            check = h_s("frontmatter");
+        };
+        text = mc_cat3(mc_cat3(h_s("error:"), check, h_s("|")),
+            result.mismatch.uri,
+            mc_cat(h_s("|"), result.mismatch.message));
+    };
+    h_out(mc_cat(h_s("verify-"), h_s(name)), text);
+}
+fn h_opt_tool_text(ok: bool, tool: &McTool) -> Str {
+    if ok { return h_tool_text(tool); };
+    return h_s("none");
+}
+fn h_decode_tool_bad(index: i64, text: string) {
+    let parsed: JsonT = h_parse(text);
+    let tool: McTool = mc_tool_blank();
+    let ok: bool = mc_decode_tool(h_s("srv"), true, &parsed, &tool);
+    h_out(mc_cat(h_s("decode-tool-bad"), mc_i64_str(index)),
+        h_opt_tool_text(ok, &tool));
+}
+fn h_part_text(part: &McResourcePart) -> Str {
+    let meta: Str = h_s("none");
+    if part.has_meta {
+        meta = h_json_text(mc_clone_json(&part.meta[0]));
+    };
+    if part.kind == 0 {
+        return mc_cat3(mc_cat3(h_s("text|"), part.uri, h_s("|")),
+            part.text, mc_cat3(h_s("|"),
+                h_opt_text(part.mime_type), mc_cat(h_s("|"), meta)));
+    };
+    return mc_cat3(mc_cat3(h_s("blob|"), part.uri, h_s("|")),
+        part.blob, mc_cat3(h_s("|"), h_opt_text(part.mime_type),
+            mc_cat(h_s("|"), meta)));
+}
+fn h_decode_part_case(index: i64, text: string) {
+    let parsed: JsonT = h_parse(text);
+    let out_text: Str = h_s("none");
+    let part: McResourcePart = mc_resource_part_blank();
+    if mc_decode_resource_part(&parsed, &part) {
+        out_text = h_part_text(&part);
+    };
+    h_out(mc_cat(h_s("decode-part"), mc_i64_str(index)), out_text);
+}
+fn h_prompt_message_case(index: i64, text: string) {
+    let parsed: JsonT = h_parse(text);
+    h_out(mc_cat(h_s("prompt-message-text"), mc_i64_str(index)),
+        mc_prompt_message_text(&parsed));
+}
+fn h_capabilities_case(index: i64, events: bool, skills: bool,
+    apps: bool, elicitation: bool, roots: bool) {
+    let opts: McCapabilitiesOpts = McCapabilitiesOpts {
+        events: events, skills: skills, apps: apps,
+        elicitation: elicitation, roots: roots,
+    };
+    h_out(mc_cat(h_s("capabilities"), mc_i64_str(index)),
+        h_json_text(mc_client_capabilities(&opts)));
+}
+
+// ---------- section legacy ----------
+
+fn h_section_legacy(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("legacy"));
+    let handler: i64 = h_add_handler(host,
+        h_answers1(h_answered1("name", mc_jstr(h_s("bob")))),
+        h_ids1("form-9"), "");
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1,
+        h_chunks1(h_resp(h_legacy_initialize_result())));
+    h_rule(&script, "tools/list", 1, h_chunks1(h_resp(
+        "{\"tools\":[{\"name\":\"echo\",\"title\":\"Echo\",\"description\":\"Echoes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"\",\"inputSchema\":{}},{\"name\":\"bad\"}],\"nextCursor\":\"c2\"}")));
+    h_rule(&script, "tools/list", 2, h_chunks1(h_resp(
+        "{\"tools\":[{\"name\":\"second\",\"inputSchema\":{}}]}")));
+    let call_chunks: Vec<Str> = Vec::new();
+    call_chunks.push(h_server_request("\"r1\"", "roots/list", "{}"));
+    call_chunks.push(h_server_request("99", "ping", "{}"));
+    call_chunks.push(h_server_request("\"u1\"",
+        "sampling/create", "{}"));
+    call_chunks.push(h_server_request("\"e1\"",
+        "elicitation/create",
+        "{\"message\":\"who\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}"));
+    call_chunks.push(h_notif("notifications/tools/list_changed",
+        "{}"));
+    call_chunks.push(h_notif("notifications/elicitation/complete",
+        "{\"elicitationId\":\"e1\"}"));
+    call_chunks.push(h_resp(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"data\":\"AA\",\"mimeType\":\"image/png\"}],\"structuredContent\":{\"ok\":true},\"_meta\":{\"trace\":1}}"));
+    h_rule(&script, "tools/call", 1, call_chunks);
+    h_rule(&script, "tools/call", 2, h_chunks1(h_resp(
+        "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\" first \"},{\"type\":\"text\",\"text\":\"second\"}]}")));
+    h_rule(&script, "tools/call", 3, h_chunks1(h_resp(
+        "{\"isError\":true,\"content\":[],\"structuredContent\":{\"code\":7}}")));
+    h_rule(&script, "tools/call", 4, h_chunks1(h_resp(
+        "{\"isError\":true}")));
+    h_rule(&script, "tools/call", 5,
+        h_chunks1(h_resp_error(-1, "call failed")));
+    h_rule(&script, "tools/call", 6, h_chunks1(h_resp("42")));
+    h_rule(&script, "tools/call", 7, h_chunks1(h_resp(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"executed\"}]}")));
+    h_rule(&script, "prompts/list", 1, h_chunks1(h_resp(
+        "{\"prompts\":[{\"name\":\"greet\",\"arguments\":[{\"name\":\"who\",\"required\":true}]}],\"nextCursor\":\"p2\"}")));
+    h_rule(&script, "prompts/list", 2, h_chunks1(h_resp(
+        "{\"prompts\":[{\"name\":\"bye\"}]}")));
+    h_rule(&script, "resources/list", 1, h_chunks1(h_resp(
+        "{\"resources\":[{\"name\":\"readme\",\"uri\":\"file:///readme\",\"mimeType\":\"text/plain\"}]}")));
+    h_rule(&script, "resources/templates/list", 1,
+        h_chunks1(h_resp(
+            "{\"resourceTemplates\":[{\"name\":\"file\",\"uriTemplate\":\"file://{path}\"}]}")));
+    h_rule(&script, "prompts/get", 1, h_chunks1(h_resp(
+        "{\"description\":\"Greeting\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}},{\"role\":\"assistant\",\"content\":{\"type\":\"resource\",\"resource\":{\"text\":\"inner\"}}},{\"content\":{}}]}")));
+    h_rule(&script, "resources/read", 1, h_chunks1(h_resp(
+        "{\"contents\":[{\"uri\":\"file:///readme\",\"text\":\"contents\",\"mimeType\":\"text/plain\",\"_meta\":{\"a\":1}},{\"uri\":\"file:///bin\",\"blob\":\"AA==\"}]}")));
+    host.spawn_scripts.push(script);
+    let local: McLocal = h_fake_local();
+    local.cwd = Some(h_s("sub"));
+    let environment: Vec<McPair> = Vec::new();
+    environment.push(mc_pair(h_s("MCP_TEST"), h_s("new")));
+    environment.push(mc_pair(h_s("NEW"), h_s("1")));
+    local.environment = Some(environment);
+    local.protocol = Some(0);
+    let opts: McConnectOpts = h_connect_opts("srv");
+    opts.version = h_s("9.9");
+    opts.elicitation = handler;
+    opts.apps = true;
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = mc_connect_local_ex(host, &opts, &local, &client);
+    h_out(h_s("connect"), h_connect_result_text(&result, &client));
+    if !result.ok { return; };
+    h_out_opt("server-title", mc_server_title(&client));
+    h_out_opt("instructions", mc_instructions(&client));
+    h_out_bool(h_s("advertised-tools"),
+        mc_advertised(&client, h_s("tools")));
+    h_out_bool(h_s("advertised-logging"),
+        mc_advertised(&client, h_s("logging")));
+    h_out_bool(h_s("events-offered"), mc_events_offered(&client));
+    h_out_bool(h_s("skills-offered"), mc_skills_offered(&client));
+    let tools: McToolsResult =
+        mc_tools_list(host, &client, true, 5000);
+    h_out(h_s("tools-list"), h_tools_text(&tools));
+    let call_opts: McCallOpts = h_call_opts(5000, "echo",
+        Some(h_parse("{\"text\":\"hi\"}")));
+    call_opts.session_id = Some(h_s("sess1"));
+    call_opts.elicitation = handler;
+    h_out(h_s("tools-call"),
+        h_call_text(mc_tools_call(host, &client, &call_opts)));
+    h_print_handler(host, handler);
+    // authorize script: denied, then Ok for the rest.
+    host.authorize_errors.push(Some(h_s("denied")));
+    let execute_opts: McExecuteOpts = McExecuteOpts {
+        session_id: None, timeout_ms: 5000, tool: h_s("echo"),
+        input: mc_json_box(h_parse("{\"text\":\"x\"}")),
+        has_input: true,
+    };
+    h_out(h_s("execute-error-result"),
+        h_call_text(mc_execute_tool(host, &client, &execute_opts)));
+    mc_set_opt_json_box(&execute_opts.input,
+        &execute_opts.has_input, None);
+    h_out(h_s("execute-iserror-text"),
+        h_call_text(mc_execute_tool(host, &client, &execute_opts)));
+    h_out(h_s("execute-iserror-structured"),
+        h_call_text(mc_execute_tool(host, &client, &execute_opts)));
+    h_out(h_s("execute-iserror-empty"),
+        h_call_text(mc_execute_tool(host, &client, &execute_opts)));
+    h_out(h_s("tools-call-error"), h_call_text(h_tools_call_echo(host, &client, 5000)));
+    h_out(h_s("tools-call-nonobject"),
+        h_call_text(h_tools_call_echo(host, &client, 5000)));
+    let authorize_before: i64 = len(host.authorize_log);
+    execute_opts.session_id = Some(h_s("sess2"));
+    mc_set_opt_json_box(&execute_opts.input,
+        &execute_opts.has_input,
+        Some(h_parse("{\"text\":\"yo\"}")));
+    h_out(h_s("execute-ok"),
+        h_call_text(mc_execute_tool(host, &client, &execute_opts)));
+    let ai: i64 = authorize_before;
+    while ai < len(host.authorize_log) {
+        h_out(h_s("authorize"),
+            h_permission_text(&host.authorize_log[ai]));
+        ai = ai + 1;
+    }
+    let prompts: McPromptsResult =
+        mc_prompts_list(host, &client, 5000);
+    h_out(h_s("prompts-list"), h_prompts_text(&prompts));
+    let resources: McResourcesResult =
+        mc_resources_list(host, &client, 5000);
+    h_out(h_s("resources-list"), h_resources_text(&resources));
+    let templates: McTemplatesResult =
+        mc_resource_templates_list(host, &client, 5000);
+    h_out(h_s("templates-list"), h_templates_text(&templates));
+    let args: Vec<McPair> = Vec::new();
+    args.push(mc_pair(h_s("who"), h_s("bob")));
+    let prompt_get: McPromptGetResult = mc_prompt_get(host, &client,
+        -1, 5000, h_s("greet"), &args);
+    h_out(h_s("prompt-get"), h_prompt_get_text(&prompt_get));
+    let read: McReadResourceResult = mc_read_resource(host, &client,
+        -1, 5000, h_s("file:///readme"));
+    h_out(h_s("read-resource"), h_read_text(&read));
+    h_out(h_s("state"), h_client_state_text(&client));
+    mc_close(host, &client);
+    mc_close(host, &client);
+    h_out_bool(h_s("closed"), client.closed);
+    let after: McRequestResult = mc_request(host, &client, 100,
+        h_s("tools/list"), mc_jobj(Vec::new()));
+    h_out(h_s("request-after-close"), h_request_text(&after));
+    let notify_after: McUnitResult = mc_notify(host, &client,
+        h_s("notifications/x"), mc_jobj(Vec::new()));
+    h_out(h_s("notify-after-close"), h_unit_text(&notify_after));
+    h_print_spawn_info(host, &local);
+    h_print_sent(&client);
+    h_print_log(host);
+}
+fn h_tools_text(result: &McToolsResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.tools) {
+        parts.push(h_tool_text(&result.tools[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_prompts_text(result: &McPromptsResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.prompts) {
+        parts.push(h_prompt_text(&result.prompts[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_resources_text(result: &McResourcesResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.resources) {
+        parts.push(h_resource_text(&result.resources[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_templates_text(result: &McTemplatesResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.templates) {
+        parts.push(h_template_text(&result.templates[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_prompt_get_text(result: &McPromptGetResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let messages: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.result.messages) {
+        let message: McPromptMessage = result.result.messages[i];
+        messages.push(mc_cat3(mc_cat3(message.role, h_s(":"),
+            h_json_text(mc_clone_json(&message.content[0]))), h_s(":"),
+            mc_prompt_message_text(&message.content[0])));
+        i = i + 1;
+    }
+    return mc_cat3(mc_cat(h_s("ok:"),
+        h_opt_text(result.result.description)),
+        h_s("|"), mc_cat3(mc_join(h_s(";"), &messages), h_s("|"),
+            h_json_text(mc_clone_json(&result.result.raw[0]))));
+}
+fn h_read_text(result: &McReadResourceResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    if !result.has_content { return h_s("ok:none"); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.content.contents) {
+        parts.push(h_part_text(&result.content.contents[i]));
+        i = i + 1;
+    }
+    return mc_cat3(mc_cat3(h_s("ok:"), result.content.server,
+        h_s("|")), result.content.uri,
+        mc_cat(h_s("|"), mc_join(h_s(";"), &parts)));
+}
+fn h_request_text(result: &McRequestResult) -> Str {
+    if result.ok {
+        return mc_cat(h_s("ok:"),
+            h_json_text(mc_clone_json(&result.value)));
+    };
+    return mc_cat(h_s("error:"), result.message);
+}
+fn h_unit_text(result: &McUnitResult) -> Str {
+    if result.ok { return h_s("ok:unit"); };
+    return mc_cat(h_s("error:"), result.error);
+}
+
+// ---------- section legacy-edge ----------
+
+fn h_legacy_local() -> McLocal {
+    let local: McLocal = h_fake_local();
+    local.protocol = Some(0);
+    return local;
+}
+fn h_section_legacy_edge_a(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("legacy-edge"));
+    // unadvertised catalogs
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1, h_chunks1(h_resp(
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}")));
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "plain", h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("unadvertised-connect"), result.message);
+    } else {
+        let tools: McToolsResult =
+            mc_tools_list(host, &client, true, 1000);
+        h_out(h_s("unadvertised-tools"), h_count_text_tools(&tools));
+        let prompts: McPromptsResult =
+            mc_prompts_list(host, &client, 1000);
+        h_out(h_s("unadvertised-prompts"),
+            h_count_text_prompts(&prompts));
+        let resources: McResourcesResult =
+            mc_resources_list(host, &client, 1000);
+        h_out(h_s("unadvertised-resources"),
+            h_count_text_resources(&resources));
+        let read: McReadResourceResult = mc_read_resource(host,
+            &client, -1, 1000, h_s("file://x"));
+        h_out(h_s("unadvertised-read"), h_read_some_text(&read));
+        let events: McEventsListResult =
+            mc_events_list(host, &client, 1000);
+        h_out(h_s("events-not-offered"),
+            h_events_list_text(&events));
+        let skills: McSkillsListResult =
+            mc_skills_list(host, &client, 1000);
+        h_out(h_s("skills-not-offered"),
+            h_skills_list_text(&skills));
+        let skill_get: McSkillsGetResult =
+            mc_skills_get(host, &client, 1000, h_s("skill://x"));
+        h_out(h_s("skills-get-not-offered"),
+            h_skill_get_text(&skill_get));
+        mc_close(host, &client);
+        h_print_sent(&client);
+    };
+    h_section_legacy_edge_b(host);
+}
+fn h_section_legacy_edge_b(host: &McHost) {
+    // initialize error
+    let script2: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script2, "initialize", 1,
+        h_chunks1(h_resp_error(-32000, "no init")));
+    host.spawn_scripts.push(script2);
+    let client2: McClient = mc_client_blank();
+    let result2: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client2);
+    h_out(h_s("init-error"), h_connect_result_text(&result2, &client2));
+    h_print_sent(&client2);
+    // initialize timeout: the cancellation write is not logged
+    // by the oracle (server killed before reading it), modeled
+    // as a send failure after the initialize request.
+    let script3: McSpawnScript = mc_spawn_script_new();
+    script3.send_error = h_s("Broken pipe");
+    script3.send_error_after = 1;
+    host.spawn_scripts.push(script3);
+    let timeout_local: McLocal = h_legacy_local();
+    timeout_local.timeout = Some(McTimeout {
+        startup: Some(1000), catalog: None, execution: None,
+    });
+    let client3: McClient = mc_client_blank();
+    let result3: McClientOutcome = h_connect_named(host, "srv", timeout_local, &client3);
+    h_out(h_s("init-timeout"), h_connect_result_text(&result3, &client3));
+    h_print_sent(&client3);
+    // spawn failures
+    let empty_local: McLocal = mc_empty_local();
+    empty_local.protocol = Some(0);
+    let client4: McClient = mc_client_blank();
+    let result4: McClientOutcome = h_connect_named(host, "srv", empty_local, &client4);
+    h_out(h_s("spawn-empty"), h_connect_result_text(&result4, &client4));
+    let spawn_opts: McSpawnOpts = mc_spawn_opts();
+    let client_direct: McClient = mc_client_blank();
+    let direct: McClientOutcome = mc_spawn(host, &spawn_opts,
+        h_s("/work"), h_s("srv"), &empty_local, &client_direct);
+    h_out(h_s("spawn-empty-direct"), h_client_unit_text(&direct));
+    h_section_legacy_edge_c(host);
+}
+fn h_section_legacy_edge_c(host: &McHost) {
+    // exec failure: normalized form (AD4-mcp-1). The child
+    // exits 127 before EOF is observed; exit status not yet
+    // reaped in the normalized outcome, so no exit_kind.
+    let script5: McSpawnScript = mc_spawn_script_new();
+    // EOF lands after the initialize request is pending.
+    let rule5: McRule = mc_rule(h_s("initialize"), 1);
+    rule5.eof = true;
+    script5.rules.push(rule5);
+    host.spawn_scripts.push(script5);
+    let bad_local: McLocal = mc_empty_local();
+    bad_local.command = h_ids1("/nonexistent/mcp-server-xyz");
+    bad_local.protocol = Some(0);
+    let client5: McClient = mc_client_blank();
+    let result5: McClientOutcome = h_connect_named(host, "srv", bad_local, &client5);
+    h_out(h_s("exec-fail"), h_connect_result_text(&result5, &client5));
+    // stderr + exit 3
+    let script6: McSpawnScript = mc_spawn_script_new();
+    script6.initial_stderr = h_s("fatal: bad config\nsecond line\n");
+    h_rule_eof(&script6, "initialize", 1, h_chunks0(), 3);
+    host.spawn_scripts.push(script6);
+    let client6: McClient = mc_client_blank();
+    let result6: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client6);
+    h_out(h_s("stderr-exit"), h_connect_result_text(&result6, &client6));
+    // disabled (no spawn, no script consumed)
+    let disabled_local: McLocal = h_legacy_local();
+    disabled_local.disabled = Some(true);
+    let client7: McClient = mc_client_blank();
+    let result7: McClientOutcome = h_connect_named(host, "srv", disabled_local, &client7);
+    h_out(h_s("disabled-connect"), h_connect_result_text(&result7, &client7));
+    let client8: McClient = mc_client_blank();
+    let result8: McClientOutcome = h_connect_plain_named(host, "srv", disabled_local, &client8);
+    h_out(h_s("disabled-connect-plain"),
+        h_client_unit_text(&result8));
+    h_legacy_edge_malformed(host);
+    h_legacy_edge_roots_false(host);
+    h_legacy_edge_raise(host);
+    h_legacy_edge_late(host);
+    h_legacy_edge_broken(host);
+    h_legacy_edge_frame(host);
+}
+fn h_section_legacy_edge(host: &McHost) {
+    h_section_legacy_edge_a(host);
+}
+fn h_count_text_tools(result: &McToolsResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"), mc_i64_str(len(result.tools)));
+}
+fn h_count_text_prompts(result: &McPromptsResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"), mc_i64_str(len(result.prompts)));
+}
+fn h_count_text_resources(result: &McResourcesResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"), mc_i64_str(len(result.resources)));
+}
+fn h_read_some_text(result: &McReadResourceResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    if result.has_content { return h_s("ok:some"); };
+    return h_s("ok:none");
+}
+fn h_events_list_text(result: &McEventsListResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"), mc_i64_str(len(result.event_types)));
+}
+fn h_skills_list_text(result: &McSkillsListResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.skills) {
+        parts.push(h_skill_text(&result.skills[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_skill_get_text(result: &McSkillsGetResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"), h_skill_text(&result.skill));
+}
+fn h_client_unit_text(result: &McClientOutcome) -> Str {
+    if result.ok { return h_s("ok:client"); };
+    return mc_cat(h_s("error:"), result.message);
+}
+fn h_legacy_edge_malformed(host: &McHost) {
+    let script: McSpawnScript = mc_spawn_script_new();
+    script.initial_chunks.push(h_s("not json\n"));
+    script.initial_chunks.push(h_s("\n"));
+    script.initial_chunks.push(h_s("{\"id\":999,\"result\":{}}\n"));
+    script.initial_chunks.push(h_s("[1,2]\n"));
+    h_rule(&script, "initialize", 1, h_chunks1(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":"),
+        h_s(h_legacy_initialize_result()), h_s("}\r\n"))));
+    h_rule(&script, "tools/list", 1, h_chunks1(h_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":$ID,\"error\":{\"code\":5}}\n")));
+    h_rule(&script, "prompts/list", 1, h_chunks1(h_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":$ID}\n")));
+    h_rule(&script, "custom/method", 1,
+        h_chunks1(h_resp("{\"answer\":42}")));
+    h_rule(&script, "custom/error", 1,
+        h_chunks1(h_resp_error(-32601, "nope")));
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("malformed-connect"), result.message);
+        return;
+    };
+    let tools: McToolsResult =
+        mc_tools_list(host, &client, true, 1000);
+    h_out(h_s("error-no-message"), h_count_text_tools(&tools));
+    let prompts: McPromptsResult =
+        mc_prompts_list(host, &client, 1000);
+    h_out(h_s("missing-result"), h_count_text_prompts(&prompts));
+    let params: Vec<JsonTField> = Vec::new();
+    params.push(mc_jfield(h_s("x"), JsonT::JNumber(h_s("1"))));
+    let direct: McRequestResult = mc_request(host, &client, 1000,
+        h_s("custom/method"), mc_jobj(params));
+    h_out(h_s("direct-request"), h_request_text(&direct));
+    let direct_ex: McRpcResult = mc_request_ex(host, &client, 1000,
+        h_s("custom/error"), mc_jobj(Vec::new()));
+    let ex_text: Str = h_s("");
+    if direct_ex.ok {
+        ex_text = mc_cat(h_s("ok:"),
+            h_json_text(mc_clone_json(&direct_ex.value)));
+    } else {
+        ex_text = mc_cat3(h_s("error:"),
+            h_opt_int_text_bare(direct_ex.code),
+            mc_cat(h_s("|"), direct_ex.message));
+    };
+    h_out(h_s("direct-request-ex"), ex_text);
+    let notify: McUnitResult = mc_notify(host, &client,
+        h_s("notifications/custom"), mc_jobj(Vec::new()));
+    h_out(h_s("direct-notify"), h_unit_text(&notify));
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+fn h_opt_int_text_bare(v: Option<i64>) -> Str {
+    return match v {
+        Some(n) => { mc_i64_str(n) },
+        None => { h_s("none") }
+    };
+}
+fn h_legacy_edge_roots_false(host: &McHost) {
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1, h_chunks2(
+        h_server_request("\"r1\"", "roots/list", "{}"),
+        h_resp(h_legacy_initialize_result())));
+    host.spawn_scripts.push(script);
+    let opts: McConnectOpts = h_connect_opts("srv");
+    opts.roots = false;
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_with_opts(host, opts, h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("roots-false-connect"), result.message);
+        return;
+    };
+    h_out(h_s("roots-false-state"), h_client_state_text(&client));
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+fn h_legacy_edge_raise(host: &McHost) {
+    let handler: i64 = h_add_handler(host, h_answers0(),
+        h_ids0(), "boom");
+    let script: McSpawnScript = h_simple_legacy_script();
+    h_rule(&script, "tools/call", 1, h_chunks2(
+        h_server_request("\"e1\"", "elicitation/create",
+            "{\"message\":\"who\",\"requestedSchema\":{\"properties\":{\"name\":{\"type\":\"string\"}}}}"),
+        h_resp("{\"content\":[{\"type\":\"text\",\"text\":\"after\"}]}")));
+    host.spawn_scripts.push(script);
+    let opts: McConnectOpts = h_connect_opts("srv");
+    opts.elicitation = handler;
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_with_opts(host, opts, h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("raise-connect"), result.message);
+        return;
+    };
+    let call_opts: McCallOpts = h_call_opts(5000, "echo", None);
+    call_opts.elicitation = handler;
+    h_out(h_s("raise-call"),
+        h_call_text(mc_tools_call(host, &client, &call_opts)));
+    h_print_handler(host, handler);
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+fn h_legacy_edge_late(host: &McHost) {
+    // First response arrives after the 50ms deadline in the
+    // oracle; modeled by withholding its chunk. The
+    // cancellation is logged (server alive).
+    let script: McSpawnScript = h_simple_legacy_script();
+    h_rule(&script, "tools/call", 1, h_chunks0());
+    h_rule(&script, "tools/call", 2, h_chunks1(h_resp(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"ontime\"}]}")));
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("late-connect"), result.message);
+        return;
+    };
+    h_out(h_s("late-timeout"), h_call_text(h_tools_call_echo(host, &client, 50)));
+    h_out(h_s("late-next"), h_call_text(h_tools_call_echo(host, &client, 5000)));
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+fn h_legacy_edge_broken(host: &McHost) {
+    // Server exits after notifications/initialized; EOF is
+    // observed after on_close is installed, then notify hits
+    // the broken pipe.
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1,
+        h_chunks1(h_resp(h_legacy_initialize_result())));
+    script.send_error = h_s("Broken pipe");
+    script.send_error_after = 2;
+    host.spawn_scripts.push(script);
+    let opts: McConnectOpts = mc_connect_opts(h_s("/work"),
+        h_s("srv"));
+    opts.on_tools_changed = true;
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_with_opts(host, opts, h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("broken-connect"), result.message);
+        return;
+    };
+    client.on_close = true;
+    client.eof_pending = true;
+    mc_pump(host, &client);
+    let notify: McUnitResult = mc_notify(host, &client,
+        h_s("notifications/x"), mc_jobj(Vec::new()));
+    h_out(h_s("broken-notify"), h_unit_text(&notify));
+    h_print_log(host);
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+fn h_legacy_edge_frame(host: &McHost) {
+    // 17 MiB without a boundary: in the oracle the reader's
+    // quadratic buffer growth loses to the 10s request
+    // deadline (both recorded runs), and the cancellation is
+    // never logged (server blocked writing). Modeled by
+    // withholding the frame chunk and failing the
+    // cancellation send. See GAPS AD4-mcp-2.
+    let script: McSpawnScript = h_simple_legacy_script();
+    h_rule(&script, "tools/call", 1, h_chunks0());
+    script.send_error = h_s("Broken pipe");
+    script.send_error_after = 3;
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client);
+    if !result.ok {
+        h_out(h_s("frame-connect"), result.message);
+        return;
+    };
+    h_out(h_s("frame-cap"), h_call_text(h_tools_call_echo(host, &client, 10000)));
+    mc_close(host, &client);
+    h_print_sent(&client);
+}
+
+// ---------- section modern ----------
+
+fn h_modern_script() -> McSpawnScript {
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "server/discover", 1,
+        h_chunks1(h_resp(h_modern_discover_result())));
+    h_rule(&script, "subscriptions/listen", 1,
+        h_chunks1(h_notif(
+            "notifications/subscriptions/acknowledged", "{}")));
+    return script;
+}
+fn h_section_modern_a(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("modern"));
+    let handler: i64 = h_add_handler(host,
+        h_answers1(h_answered1("name", mc_jstr(h_s("bob")))),
+        h_ids0(), "");
+    let script: McSpawnScript = h_modern_script();
+    h_rule(&script, "subscriptions/listen", 2,
+        h_chunks1(h_notif(
+            "notifications/subscriptions/acknowledged", "{}")));
+    h_rule(&script, "tools/list", 1, h_chunks2(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"),
+        h_resp("{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}")));
+    h_rule(&script, "tools/list", 2, h_chunks2(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"listen refused\"}}\n"),
+        h_resp("{\"tools\":[]}")));
+    h_rule(&script, "tools/call", 1, h_chunks1(h_resp(
+        "{\"resultType\":\"input_required\",\"inputRequests\":{\"e1\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"who\",\"requestedSchema\":{\"properties\":{\"name\":{\"type\":\"string\"}}}}},\"r1\":{\"method\":\"roots/list\",\"params\":{}}},\"requestState\":\"state1\"}")));
+    h_rule(&script, "tools/call", 2, h_chunks1(h_resp(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"modern ok\"}]}")));
+    h_rule(&script, "tools/call", 3, h_chunks1(h_resp(
+        "{\"resultType\":\"input_required\",\"inputRequests\":{\"x\":{\"method\":\"sampling/create\",\"params\":{}}}}")));
+    h_rule(&script, "prompts/get", 1, h_chunks1(h_resp(
+        "{\"resultType\":\"input_required\",\"inputRequests\":{\"e1\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"url\":\"https://auth\",\"elicitationId\":\"e9\",\"message\":\"login\"}}}}")));
+    h_rule(&script, "prompts/get", 2, h_chunks1(h_resp(
+        "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}]}")));
+    host.spawn_scripts.push(script);
+    let local: McLocal = h_fake_local();
+    let opts: McConnectOpts = h_connect_opts("srv");
+    opts.version = h_s("9.9");
+    opts.elicitation = handler;
+    opts.apps = true;
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = mc_connect_local_ex(host, &opts, &local, &client);
+    h_section_modern_b(host, &client, &handler, &result);
+}
+fn h_section_modern_b(host: &McHost, client: &McClient, handler: &i64, result: &McClientOutcome) {
+    if !result.ok {
+        h_out(h_s("modern-connect"), result.message);
+    } else {
+        h_out(h_s("modern-state"), h_client_state_text(&client));
+        h_out_opt("modern-title", mc_server_title(&client));
+        h_out_bool(h_s("modern-events-offered"),
+            mc_events_offered(&client));
+        h_out_bool(h_s("modern-skills-offered"),
+            mc_skills_offered(&client));
+        let tools: McToolsResult =
+            mc_tools_list(host, &client, true, 5000);
+        h_out(h_s("modern-tools"), h_tools_text(&tools));
+        h_out(h_s("modern-state-reopen"),
+            h_client_state_text(&client));
+        let tools2: McToolsResult =
+            mc_tools_list(host, &client, true, 5000);
+        h_out(h_s("modern-tools2"), h_count_text_tools(&tools2));
+        h_out(h_s("modern-state-refused"),
+            h_client_state_text(&client));
+        let call_opts: McCallOpts = h_call_opts(5000, "echo",
+            Some(h_parse("{\"text\":\"hi\"}")));
+        call_opts.elicitation = handler;
+        h_out(h_s("modern-call-input"),
+            h_call_text(mc_tools_call(host, &client, &call_opts)));
+        h_print_handler(host, handler);
+        let call_opts2: McCallOpts = h_call_opts(5000, "echo", None);
+        call_opts2.elicitation = handler;
+        h_out(h_s("modern-call-unknown-input"),
+            h_call_text(mc_tools_call(host, &client, &call_opts2)));
+        let empty_answer: Vec<JsonTField> = Vec::new();
+        let handler2: i64 = h_add_handler(host,
+            h_answers1(mc_answered(empty_answer)),
+            h_ids1("form-7"), "");
+        let no_args: Vec<McPair> = Vec::new();
+        let prompt_get: McPromptGetResult = mc_prompt_get(host,
+            &client, handler2, 5000, h_s("greet"), &no_args);
+        h_out(h_s("modern-prompt-input"),
+            h_prompt_count_text(&prompt_get));
+        h_print_handler(host, handler2);
+        mc_close(host, &client);
+        h_print_sent(&client);
+        h_print_log(host);
+    };
+    // header mismatch relist retry
+    let script2: McSpawnScript = h_modern_script();
+    h_rule(&script2, "tools/call", 1,
+        h_chunks1(h_resp_error(-32020, "header mismatch")));
+    h_rule(&script2, "tools/list", 1, h_chunks1(h_resp(
+        "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{}}]}")));
+    h_rule(&script2, "tools/call", 2, h_chunks1(h_resp(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"retried\"}]}")));
+    h_section_modern_c(host, &script2);
+}
+fn h_section_modern_c(host: &McHost, script2: &McSpawnScript) {
+    host.spawn_scripts.push(script2);
+    let client2: McClient = mc_client_blank();
+    let result2: McClientOutcome = h_connect_named(host, "srv", h_fake_local(), &client2);
+    if !result2.ok {
+        h_out(h_s("mismatch-connect"), result2.message);
+    } else {
+        h_out(h_s("mismatch-call"), h_call_text(h_tools_call_echo(host, &client2, 5000)));
+        mc_close(host, &client2);
+        h_print_sent(&client2);
+    };
+    // no elicitation handler for input_required
+    let script3: McSpawnScript = h_modern_script();
+    h_rule(&script3, "tools/call", 1, h_chunks1(h_resp(
+        "{\"resultType\":\"input_required\",\"inputRequests\":{\"e1\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"who\",\"requestedSchema\":{\"properties\":{\"name\":{\"type\":\"string\"}}}}}}}")));
+    host.spawn_scripts.push(script3);
+    let client3: McClient = mc_client_blank();
+    let result3: McClientOutcome = h_connect_named(host, "srv", h_fake_local(), &client3);
+    if !result3.ok {
+        h_out(h_s("nohandler-connect"), result3.message);
+    } else {
+        h_out(h_s("nohandler-call"), h_call_text(h_tools_call_echo(host, &client3, 5000)));
+        mc_close(host, &client3);
+        h_print_sent(&client3);
+    };
+    // discover unsupported / invalid / refused, pinned
+    h_discover_case(host, "discover-unsupported",
+        h_chunks1(h_resp(
+            "{\"supportedVersions\":[\"2025-11-25\"],\"capabilities\":{}}")));
+    h_discover_case(host, "discover-invalid",
+        h_chunks1(h_resp("[]")));
+    h_discover_case(host, "discover-refused",
+        h_chunks1(h_resp_error(-32000, "no modern")));
+    // auto fallback: refused probe
+    let script4: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script4, "server/discover", 1,
+        h_chunks1(h_resp_error(-32601, "unknown method")));
+    h_rule(&script4, "initialize", 1,
+        h_chunks1(h_resp(h_legacy_initialize_result())));
+    host.spawn_scripts.push(script4);
+    let client4: McClient = mc_client_blank();
+    let result4: McClientOutcome = h_connect_named(host, "srv", h_fake_local(), &client4);
+    h_section_modern_d(host, &client4, &result4);
+}
+fn h_section_modern_d(host: &McHost, client4: &McClient, result4: &McClientOutcome) {
+    if !result4.ok {
+        h_out(h_s("auto-refused"), result4.message);
+    } else {
+        h_out(h_s("auto-refused-state"),
+            h_client_state_text(&client4));
+        mc_close(host, &client4);
+        h_print_sent(&client4);
+    };
+    // auto fallback: probe timeout
+    let script5: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script5, "initialize", 1,
+        h_chunks1(h_resp(h_legacy_initialize_result())));
+    host.spawn_scripts.push(script5);
+    let timeout_local: McLocal = h_fake_local();
+    timeout_local.timeout = Some(McTimeout {
+        startup: Some(150), catalog: None, execution: None,
+    });
+    let client5: McClient = mc_client_blank();
+    let result5: McClientOutcome = h_connect_named(host, "srv", timeout_local, &client5);
+    if !result5.ok {
+        h_out(h_s("auto-timeout"), result5.message);
+    } else {
+        h_out(h_s("auto-timeout-state"),
+            h_client_state_text(&client5));
+        mc_close(host, &client5);
+        h_print_sent(&client5);
+    };
+    // auto fallback: probe exit respawn. First spawn exits
+    // immediately with stderr; second serves legacy.
+    let script6: McSpawnScript = mc_spawn_script_new();
+    script6.initial_stderr = h_s("modern unsupported\n");
+    h_rule_eof(&script6, "server/discover", 1, h_chunks0(), 1);
+    host.spawn_scripts.push(script6);
+    host.spawn_scripts.push(h_simple_legacy_script());
+    let client6: McClient = mc_client_blank();
+    let result6: McClientOutcome = h_connect_named(host, "srv", h_fake_local(), &client6);
+    if !result6.ok {
+        h_out(h_s("auto-exit"), result6.message);
+    } else {
+        h_out(h_s("auto-exit-state"), h_client_state_text(&client6));
+        mc_close(host, &client6);
+        h_print_sent(&client6);
+    };
+}
+fn h_section_modern(host: &McHost) {
+    h_section_modern_a(host);
+}
+fn h_prompt_count_text(result: &McPromptGetResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    return mc_cat(h_s("ok:"),
+        mc_i64_str(len(result.result.messages)));
+}
+fn h_discover_case(host: &McHost, name: string, chunks: Vec<Str>) {
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "server/discover", 1, chunks);
+    host.spawn_scripts.push(script);
+    let local: McLocal = h_fake_local();
+    local.protocol = Some(2);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", local, &client);
+    h_out(h_s(name), h_connect_result_text(&result, &client));
+    h_print_sent(&client);
+}
+
+// ---------- section events-skills ----------
+
+fn h_event_entry(name: string, delivery: string) -> Str {
+    return mc_cat3(mc_cat3(h_s("{\"name\":\""), h_s(name),
+        h_s("\",\"delivery\":")), h_s(delivery),
+        h_s(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"}},\"required\":[\"n\"]},\"payloadSchema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"string\"}},\"required\":[\"v\"]}}"));
+}
+fn h_section_events_skills(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("events-skills"));
+    let digest: Str = mc_cat(h_s("sha256:"),
+        ms_sha256_hex(h_skill_md()));
+    let abc_digest: Str = mc_cat(h_s("sha256:"),
+        ms_sha256_hex(h_s("abc")));
+    let skill_entry: Str = mc_cat3(mc_cat3(mc_cat3(
+        h_s("{\"uri\":\"skill://srv/demo/SKILL.md\",\"frontmatter\":{\"name\":\"demo\",\"description\":\"Demo skill\"},\"resources\":[{\"uri\":\"skill://srv/demo/SKILL.md\",\"digest\":\""),
+        digest, h_s("\",\"size\":")),
+        mc_i64_str(mc_len(h_skill_md())),
+        h_s("},{\"uri\":\"skill://srv/demo/ref.md\",\"digest\":\"")),
+        abc_digest, h_s("\",\"size\":3}]}"));
+    let script: McSpawnScript = h_modern_script();
+    h_rule(&script, "events/list", 1, h_chunks1(h_resp_str(
+        mc_cat3(mc_cat3(h_s("{\"events\":["),
+            h_event_entry("tick", "[\"push\"]"), h_s(",")),
+            h_event_entry("poll-only", "[\"poll\"]"),
+            h_s(",{\"name\":\"bad\"}],\"nextCursor\":\"e2\"}")))));
+    h_rule(&script, "events/list", 2, h_chunks1(h_resp_str(
+        mc_cat3(h_s("{\"events\":["),
+            h_event_entry("tock", "[\"push\"]"), h_s("]}")))));
+    h_rule(&script, "events/list", 3, h_chunks1(h_resp_str(
+        mc_cat3(h_s("{\"events\":["),
+            h_event_entry("tick", "[\"push\"]"), h_s("]}")))));
+    h_rule(&script, "events/list", 4, h_chunks1(h_resp_str(
+        mc_cat3(h_s("{\"events\":["),
+            h_event_entry("tick", "[\"push\"]"), h_s("]}")))));
+    let stream_chunks: Vec<Str> = Vec::new();
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"cursor\":\"c0\",\"heartbeatMs\":1000,\"truncated\":false}}\n"),
+        h_s("")));
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"eventId\":\"e1\",\"name\":\"tick\",\"timestamp\":\"2026-07-28T12:00:00Z\",\"data\":{\"v\":\"x\"},\"cursor\":\"c1\"}}\n"),
+        h_s("")));
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"eventId\":\"e2\",\"name\":\"other\",\"timestamp\":\"2026-07-28T12:00:01Z\",\"data\":{\"v\":\"y\"}}}\n"),
+        h_s("")));
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"eventId\":\"e3\",\"name\":\"tick\",\"timestamp\":\"2026-07-28T12:00:02Z\",\"data\":{\"v\":1}}}\n"),
+        h_s("")));
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/heartbeat\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"cursor\":\"c2\"}}\n"),
+        h_s("")));
+    stream_chunks.push(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/error\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"error\":{\"code\":-1,\"message\":\"stream warn\"}}}\n"),
+        h_s("")));
+    stream_chunks.push(h_resp("{}"));
+    h_rule(&script, "events/stream", 1, stream_chunks);
+    h_rule(&script, "events/stream", 2, h_chunks1(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/terminated\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"error\":{\"code\":-2,\"message\":\"stream done\",\"data\":{\"why\":1}}}}\n"),
+        h_s(""))));
+    h_rule(&script, "events/stream", 3,
+        h_chunks1(h_resp_error(-32024, "rejected stream")));
+    h_rule(&script, "events/stream", 4,
+        h_chunks1(h_resp_error(-1, "failed stream")));
+    h_rule(&script, "events/stream", 5, h_chunks1(mc_cat(h_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$ID},\"heartbeatMs\":10}}\n"),
+        h_s(""))));
+    h_rule(&script, "events/stream", 6,
+        h_chunks1(h_resp_error(-32020, "header mismatch")));
+    h_rule(&script, "events/stream", 7, h_chunks1(h_resp("{}")));
+    h_rule(&script, "skills/list", 1, h_chunks1(h_resp_str(
+        mc_cat3(h_s("{\"skills\":["), skill_entry,
+            h_s(",{\"bad\":1}]}")))));
+    h_rule(&script, "skills/get", 1, h_chunks1(h_resp_str(
+        mc_cat3(h_s("{\"skill\":"), skill_entry, h_s("}")))));
+    h_rule(&script, "skills/get", 2,
+        h_chunks1(h_resp_str(skill_entry)));
+    h_rule(&script, "skills/get", 3,
+        h_chunks1(h_resp("{\"skill\":{\"bad\":1}}")));
+    h_rule(&script, "resources/read", 1, h_chunks1(h_resp_str(
+        mc_cat3(h_s(
+            "{\"contents\":[{\"uri\":\"skill://srv/demo/SKILL.md\",\"text\":"),
+            h_json_text(mc_jstr(h_skill_md())), h_s("}]}")))));
+    h_rule(&script, "resources/read", 2, h_chunks1(h_resp_str(
+        mc_cat3(h_s(
+            "{\"contents\":[{\"uri\":\"skill://srv/demo/ref.md\",\"blob\":\""),
+            mc_base64_encode(h_s("abc")), h_s("\"}]}")))));
+    h_rule(&script, "resources/read", 3, h_chunks1(h_resp(
+        "{\"contents\":[{\"uri\":\"skill://srv/demo/ref.md\",\"text\":\"xyz\"}]}")));
+    h_rule(&script, "resources/read", 4,
+        h_chunks1(h_resp("{\"contents\":[]}")));
+    h_rule(&script, "tools/list", 1, h_chunks2(
+        h_notif("notifications/events/list_changed", "{}"),
+        h_resp("{\"tools\":[]}")));
+    // The events/list_changed relist (occ 6, unscripted) times
+    // out in the model; its cancellation is not logged by the
+    // oracle (close kills the server first). 19 sends precede
+    // it; fail sends from there.
+    script.send_error = h_s("Broken pipe");
+    script.send_error_after = 19;
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", h_fake_local(), &client);
+    if !result.ok {
+        h_out(h_s("events-connect"), result.message);
+        return;
+    };
+    let events: McEventsListResult =
+        mc_events_list(host, &client, 5000);
+    h_out(h_s("events-list"), h_event_types_text(&events));
+    h_events_check_case(host, &client, "tick",
+        Some(h_parse("{\"n\":1}")));
+    h_events_check_case(host, &client, "tick-bad",
+        Some(h_parse("{\"n\":\"x\"}")));
+    h_events_check_case(host, &client, "poll-only", None);
+    h_events_check_case(host, &client, "unknown", None);
+    h_events_stream_case(host, &client,
+        Some(h_parse("{\"n\":1}")), 2, "c0", None);
+    h_events_stream_case(host, &client, None, 1, "", Some(5000));
+    h_events_stream_case(host, &client, None, 0, "", None);
+    h_events_stream_case(host, &client, None, 0, "", None);
+    h_events_stream_case(host, &client, None, 0, "", None);
+    h_events_stream_case(host, &client, None, 0, "", None);
+    let skills: McSkillsListResult =
+        mc_skills_list(host, &client, 5000);
+    h_out(h_s("skills-list"), h_skills_list_text(&skills));
+    let skill_get: McSkillsGetResult = mc_skills_get(host, &client,
+        5000, h_s("skill://srv/demo/SKILL.md"));
+    if !skill_get.ok {
+        h_out(h_s("skills-get"),
+            mc_cat(h_s("error:"), skill_get.message));
+        return;
+    };
+    h_out(h_s("skills-get"), h_skill_text(&skill_get.skill));
+    let skill: McSkill = skill_get.skill;
+    let direct: McSkillsGetResult = mc_skills_get(host, &client,
+        5000, h_s("skill://srv/demo/SKILL.md"));
+    h_out(h_s("skills-get-direct"), h_skill_get_text(&direct));
+    let invalid: McSkillsGetResult =
+        mc_skills_get(host, &client, 5000, h_s("skill://x"));
+    h_out(h_s("skills-get-invalid"), h_skill_get_text(&invalid));
+    h_skills_read_case(host, &client, &skill, "ok", None);
+    h_skills_read_case(host, &client, &skill, "ref",
+        Some(h_s("ref.md")));
+    h_skills_read_case(host, &client, &skill, "digest",
+        Some(h_s("ref.md")));
+    h_skills_read_case(host, &client, &skill, "not-served",
+        Some(h_s("ref.md")));
+    let tools: McToolsResult =
+        mc_tools_list(host, &client, true, 5000);
+    h_out(h_s("events-relist-tools"), h_count_text_tools(&tools));
+    mc_close(host, &client);
+    h_print_sent(&client);
+    h_print_log(host);
+}
+fn h_event_types_text(result: &McEventsListResult) -> Str {
+    if !result.ok { return mc_cat(h_s("error:"), result.message); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(result.event_types) {
+        parts.push(h_event_type_text(&result.event_types[i]));
+        i = i + 1;
+    }
+    return mc_cat(h_s("ok:"), mc_join(h_s(";"), &parts));
+}
+fn h_events_check_case(host: &McHost, client: &McClient,
+    name: string, arguments: Option<JsonT>) {
+    let name_str: Str = h_s(name);
+    let result: McEventsCheckResult = mc_events_check(host, client,
+        5000, name_str, arguments);
+    let text: Str = h_s("ok");
+    if !result.ok {
+        let code: Str = h_s("-");
+        if result.error.kind == 0 {
+            code = mc_i64_str(result.error.code);
+        };
+        text = mc_cat3(
+            mc_event_stream_error_to_string(&result.error),
+            h_s("|"), code);
+    };
+    h_out(mc_cat(h_s("events-check-"), name_str), text);
+}
+fn h_events_stream_case(host: &McHost, client: &McClient,
+    arguments: Option<JsonT>, cursor_kind: i64, cursor: string,
+    max_age_ms: Option<i64>) {
+    let opts: McEventsStreamOpts = McEventsStreamOpts {
+        timeout_ms: 5000, name: h_s("tick"),
+        arguments: Vec::new(), has_arguments: false,
+        cursor_kind: cursor_kind,
+        cursor: h_s(cursor), max_age_ms: max_age_ms,
+    };
+    mc_set_opt_json_box(&opts.arguments, &opts.has_arguments,
+        arguments);
+    let result: McEventsStreamResult =
+        mc_events_stream(host, client, &opts);
+    let text: Str = h_s("ok");
+    if !result.ok {
+        if result.error.kind == 0 {
+            text = mc_cat3(h_s("rejected:"),
+                mc_i64_str(result.error.code),
+                mc_cat(h_s("|"), result.error.message));
+        } else if result.error.kind == 1 {
+            text = mc_cat(h_s("terminated:"),
+                h_event_error_text(&result.error.error));
+        } else {
+            text = mc_cat(h_s("failed:"), result.error.message);
+        };
+    };
+    h_out(h_s("events-stream-tick"), text);
+}
+fn h_skills_read_case(host: &McHost, client: &McClient,
+    skill: &McSkill, name: string, ref_: Option<Str>) {
+    let result: McSkillsReadResult =
+        mc_skills_read(host, client, 5000, skill, ref_);
+    let text: Str = h_s("");
+    if result.ok {
+        text = mc_cat3(mc_cat3(h_s("ok:"), result.file.uri, h_s("|")),
+            h_opt_text(result.file.text),
+            mc_cat(h_s("|"), h_opt_text(result.file.blob)));
+    } else if result.error_kind == 0 {
+        text = mc_cat(h_s("failed:"), result.message);
+    } else {
+        text = mc_cat(h_s("mismatch:"), result.mismatch.message);
+    };
+    h_out(mc_cat(h_s("skills-read-"), h_s(name)), text);
+}
+
+// ---------- section attach ----------
+
+fn h_section_attach(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("attach"));
+    let handler: i64 = h_add_handler(host, h_answers0(),
+        h_ids0(), "");
+    let script: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script, "initialize", 1, h_chunks1(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":"),
+        h_s(h_legacy_initialize_result()), h_s("}\n"))));
+    h_rule(&script, "tools/list", 1, h_chunks1(h_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{}}]}}\n")));
+    h_rule(&script, "tools/call", 1, h_chunks2(
+        h_notif("notifications/tools/list_changed", "{}"),
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"attached\"}]}}\n")));
+    host.attach_script = script;
+    let opts: McAttachOpts = mc_attach_opts(h_s("/work"),
+        h_s("attached"), 5000);
+    opts.version = h_s("2.5.1");
+    opts.elicitation = handler;
+    opts.on_tools_changed = true;
+    opts.on_close = true;
+    opts.on_transport = true;
+    let client: McClient = mc_client_blank();
+    let result: McAttachOutcome =
+        mc_attach_socket(host, &opts, &client);
+    if !result.ok {
+        h_out(h_s("attach"), mc_cat(h_s("error:"), result.message));
+    } else {
+        h_out(h_s("attach-state"), h_client_state_text(&client));
+        h_out(h_s("attach-call"), h_call_text(h_tools_call_echo(host, &client, 5000)));
+        mc_attach_deliver(host, &client, h_s("not json"));
+        mc_attach_deliver(host, &client, h_s(""));
+        mc_attach_ended(host, &client);
+        mc_attach_ended(host, &client);
+        mc_attach_deliver(host, &client, h_s(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}"));
+        h_out_bool(h_s("attach-closed"), client.closed);
+        h_out(h_s("attach-call-after-ended"),
+            h_call_text(h_tools_call_echo(host, &client, 100)));
+    };
+    h_print_log(host);
+    // handshake error
+    let script2: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script2, "initialize", 1, h_chunks1(h_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-1,\"message\":\"no attach\"}}\n")));
+    host.attach_script = script2;
+    let opts2: McAttachOpts = mc_attach_opts(h_s("/work"),
+        h_s("attached"), 5000);
+    opts2.on_close = true;
+    opts2.on_transport = true;
+    let client2: McClient = mc_client_blank();
+    let result2: McAttachOutcome =
+        mc_attach_socket(host, &opts2, &client2);
+    h_out(h_s("attach-handshake-error"),
+        h_attach_unit_text(&result2));
+    h_print_log(host);
+    // tools/list error
+    let script3: McSpawnScript = mc_spawn_script_new();
+    h_rule(&script3, "initialize", 1, h_chunks1(mc_cat3(
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":"),
+        h_s(h_legacy_initialize_result()), h_s("}\n"))));
+    h_rule(&script3, "tools/list", 1, h_chunks1(h_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-2,\"message\":\"no tools\"}}\n")));
+    host.attach_script = script3;
+    let opts3: McAttachOpts = mc_attach_opts(h_s("/work"),
+        h_s("attached"), 5000);
+    opts3.on_close = true;
+    opts3.on_transport = true;
+    let client3: McClient = mc_client_blank();
+    let result3: McAttachOutcome =
+        mc_attach_socket(host, &opts3, &client3);
+    h_out(h_s("attach-tools-error"), h_attach_unit_text(&result3));
+    h_print_log(host);
+}
+fn h_attach_unit_text(result: &McAttachOutcome) -> Str {
+    if result.ok { return h_s("ok:attach"); };
+    return mc_cat(h_s("error:"), result.message);
+}
+
+// ---------- section close ----------
+
+fn h_close_case(host: &McHost, name: string, term_exits: bool) {
+    let name_str: Str = h_s(name);
+    let script: McSpawnScript = h_simple_legacy_script();
+    // close(): 101 running waitpid steps exhaust the first
+    // 2s deadline, then SIGTERM; term_exits adds an exited
+    // step, otherwise another 101 running steps exhaust the
+    // second deadline and SIGKILL follows.
+    let i: i64 = 0;
+    while i < 101 {
+        script.wait_steps.push(McWaitStep { kind: 0, code: 0 });
+        i = i + 1;
+    }
+    if term_exits {
+        script.wait_steps.push(McWaitStep { kind: 1, code: 0 });
+    } else {
+        let j: i64 = 0;
+        while j < 101 {
+            script.wait_steps.push(McWaitStep { kind: 0, code: 0 });
+            j = j + 1;
+        }
+    };
+    host.spawn_scripts.push(script);
+    let client: McClient = mc_client_blank();
+    let result: McClientOutcome = h_connect_named(host, "srv", h_legacy_local(), &client);
+    if !result.ok {
+        h_out(mc_cat(name_str, h_s("-connect")), result.message);
+        return;
+    };
+    host.kill_log = Vec::new();
+    mc_close(host, &client);
+    let signals: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(host.kill_log) {
+        let entry: Str = host.kill_log[k];
+        let colon: i64 = mc_index_byte(entry, 58);
+        signals.push(mc_cat(h_s("signal:"),
+            mc_slice(entry, colon + 1, mc_len(entry))));
+        k = k + 1;
+    }
+    h_out(name_str, mc_join(h_s(","), &signals));
+    h_print_sent(&client);
+}
+fn h_section_close(host: &McHost) {
+    h_out_raw(h_s("section"), h_s("close"));
+    h_close_case(host, "close-term-kill", true);
+    h_close_case(host, "close-kill-kill", false);
+}
+
+fn main() {
+    let host: McHost = h_host();
+    h_section_config(&host);
+    h_section_elicitation(&host);
+    h_section_header_matcher();
+    h_section_events_skill();
+    h_section_legacy(&host);
+    h_section_legacy_edge(&host);
+    h_section_modern(&host);
+    h_section_events_skills(&host);
+    h_section_attach(&host);
+    h_section_close(&host);
+    str_println(h_s("done"));
+}
