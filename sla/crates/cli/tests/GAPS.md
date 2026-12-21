@@ -1,6 +1,10 @@
 # cli gaps
 
-- Differential: 595 cases, 10781 canonical lines, 0 diff
+- Differential: 599 cases, 10891 canonical lines (AB7-S1/S2
+  added ab7-debug-config-empty/file and
+  ab7-debug-agents-empty/config, all 0 diff; gate-* cases are
+  host-tool dependent; native link needs split-asm chunks +
+  SA_HEAP_BYTES 1.9GB on this VM)
   (whole native, SA bear-bin-bce7ff5; oracle = real lib/cli.ml +
   242-module closure, 8 effect stubs in tests/oracle_src/,
   deterministic clock/rand patches in tests/build_oracle.py;
@@ -27,7 +31,16 @@
   server or interactive terminal, serve/upgrade execution,
   machine API calls after a successful health probe) print a
   `POSTPARSE <name>` marker and return 0 in the SLA model; the
-  case set excludes them. Context loading (lib/cli.ml 2294-13105)
+  case set excludes them. AB7-S1 ported the debug config
+  context-load config-entries path (discover_sources +
+  global/explicit/direct/project/content entry collection +
+  config_entry_json + debug_config_output, with db/catalog
+  cache/discovery-probe side effects modeled in the scripted
+  host; catalog marshal cache filename is the bundled-catalog
+  hash). AB7-S2 ported debug agents (agent crate builtins +
+  apply_documents over collected config documents +
+  server_agent_json + debug_agents_output). Remaining
+  context loading (lib/cli.ml 2294-13105)
   and command execution bodies remain unported.
 - Host model: ClState scripted env/fs/clock/rand with real-fs
   mirroring under the case FIX root; NO_PROXY merge and

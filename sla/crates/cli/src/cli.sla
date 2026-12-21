@@ -26,6 +26,7 @@
 @import "../../service/src/service.sla";
 @import "../../stats_debug/src/stats_debug.sla";
 @import "../../machine/src/machine.sla";
+@import "../../agent/src/agent.sla";
 
 fn cl_s(s: string) -> Str {
     return str_from_string(s);
@@ -5055,6 +5056,317 @@ fn cl_cmd_debug_paths(st: &ClState, args: &Vec<Str>) -> ClFlow {
     return cl_flow_ok(0);
 }
 
+
+fn cl_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = cl_len(a);
+    if cl_len(b) < n { n = cl_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = cl_byte(a, i) - cl_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return cl_len(a) - cl_len(b);
+}
+
+// ---- AB7-S2: debug agents (lib/cli.ml debug_agents_command
+// ---- + server_agent_json). Agent registry from the agent
+// ---- crate builtins + apply_documents over the config
+// ---- documents collected like AB7-S1 entries.
+
+fn cl_agent_model_field(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    match agent.model {
+        Some(ref_) => {
+            let mf: Vec<JsonTField> = Vec::new();
+            mf.push(cl_jfield("id", JsonT::JString(ref_.model_id)));
+            mf.push(cl_jfield("providerID",
+                JsonT::JString(ref_.provider_id)));
+            match ref_.variant {
+                Some(variant) => {
+                    mf.push(cl_jfield("variant", JsonT::JString(variant)));
+                },
+                None => {}
+            };
+            fields.push(cl_jfield("model", JsonT::JObject(mf)));
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_settings_field(agent: &AgInfo, rf: &Vec<JsonTField>) {
+    rf.push(cl_jfield("settings",
+        json_t_clone(&agent.request.settings)));
+}
+
+fn cl_agent_body_field(agent: &AgInfo, rf: &Vec<JsonTField>) {
+    rf.push(cl_jfield("body", json_t_clone(&agent.request.body)));
+}
+
+fn cl_agent_request_field(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    let headers: Vec<JsonTField> = Vec::new();
+    let hi: i64 = 0;
+    while hi < agent.request.headers.len() as i64 {
+        headers.push(JsonTField {
+            key: agent.request.headers[hi].key,
+            value: JsonT::JString(agent.request.headers[hi].value),
+        });
+        hi = hi + 1;
+    }
+    let rf: Vec<JsonTField> = Vec::new();
+    cl_agent_settings_field(agent, &rf);
+    rf.push(cl_jfield("headers", JsonT::JObject(headers)));
+    cl_agent_body_field(agent, &rf);
+    fields.push(cl_jfield("request", JsonT::JObject(rf)));
+}
+
+fn cl_agent_system_field(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    match agent.system {
+        Some(value) => {
+            fields.push(cl_jfield("system", JsonT::JString(value)));
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_instructions_field(agent: &AgInfo,
+                               fields: &Vec<JsonTField>) {
+    match agent.instructions {
+        Some(instr) => {
+            if instr.kind == 0 {
+                fields.push(cl_jfield("instructions",
+                    JsonT::JString(instr.text)));
+            } else {
+                let inf: Vec<JsonTField> = Vec::new();
+                inf.push(cl_jfield("selected",
+                    JsonT::JString(instr.selected)));
+                inf.push(cl_jfield("unselected",
+                    JsonT::JString(instr.unselected)));
+                fields.push(cl_jfield("instructions",
+                    JsonT::JObject(inf)));
+            };
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_description_field(agent: &AgInfo,
+                              fields: &Vec<JsonTField>) {
+    match agent.description {
+        Some(value) => {
+            fields.push(cl_jfield("description", JsonT::JString(value)));
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_text_fields(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    cl_agent_system_field(agent, fields);
+    cl_agent_instructions_field(agent, fields);
+    cl_agent_description_field(agent, fields);
+}
+
+fn cl_agent_mode_fields(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    fields.push(cl_jfield("mode",
+        JsonT::JString(ag_mode_to_string(agent.mode))));
+    fields.push(cl_jfield("hidden", JsonT::JBool(agent.hidden)));
+}
+
+fn cl_agent_color_field(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    match agent.color {
+        Some(value) => {
+            fields.push(cl_jfield("color", JsonT::JString(value)));
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_steps_field(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    match agent.steps {
+        Some(value) => {
+            fields.push(cl_jfield("steps",
+                JsonT::JNumber(cl_i64_s(value))));
+        },
+        None => {}
+    };
+}
+
+fn cl_permission_rule_json(rule: &PermRule) -> JsonT {
+    let pf: Vec<JsonTField> = Vec::new();
+    pf.push(cl_jfield("action", JsonT::JString(rule.action)));
+    pf.push(cl_jfield("resource", JsonT::JString(rule.resource)));
+    pf.push(cl_jfield("effect",
+        JsonT::JString(perm_effect_to_string(rule.effect))));
+    return JsonT::JObject(pf);
+}
+
+fn cl_agent_permissions_field(agent: &AgInfo,
+                              fields: &Vec<JsonTField>) {
+    let perms: Vec<JsonT> = Vec::new();
+    let pi: i64 = 0;
+    while pi < agent.permissions.len() as i64 {
+        perms.push(cl_permission_rule_json(&agent.permissions[pi]));
+        pi = pi + 1;
+    }
+    fields.push(cl_jfield("permissions", JsonT::JArray(perms)));
+}
+
+fn cl_agent_tail_fields(agent: &AgInfo, fields: &Vec<JsonTField>) {
+    cl_agent_mode_fields(agent, fields);
+    cl_agent_color_field(agent, fields);
+    cl_agent_steps_field(agent, fields);
+    cl_agent_permissions_field(agent, fields);
+}
+
+fn cl_server_agent_json(agent: &AgInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cl_jfield("id", JsonT::JString(agent.id)));
+    fields.push(cl_jfield("name", JsonT::JString(agent.name)));
+    cl_agent_model_field(agent, &fields);
+    cl_agent_request_field(agent, &fields);
+    cl_agent_text_fields(agent, &fields);
+    cl_agent_tail_fields(agent, &fields);
+    return JsonT::JObject(fields);
+}
+
+fn cl_agent_doc_push(text: Str, docs: &Vec<CfgInfo>) {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(value) => {
+            let renamed: JsonT = match value {
+                JsonT::JObject(fields) => {
+                    let has_agents: bool = false;
+                    let i: i64 = 0;
+                    while i < fields.len() as i64 {
+                        if cl_eq(fields[i].key, cl_s("agents")) {
+                            has_agents = true;
+                        };
+                        i = i + 1;
+                    }
+                    let out: Vec<JsonTField> = Vec::new();
+                    let j: i64 = 0;
+                    while j < fields.len() as i64 {
+                        let f: JsonTField = fields[j];
+                        if !has_agents && cl_eq(f.key, cl_s("agent")) {
+                            out.push(JsonTField {
+                                key: cl_s("agents"), value: f.value });
+                        } else {
+                            out.push(f);
+                        };
+                        j = j + 1;
+                    }
+                    JsonT::JObject(out)
+                },
+                _ => { json_t_clone(&value) }
+            };
+            let decoded: CfgDecodeResult = cfg_decode(&renamed);
+            cfg_info_push_empty(docs);
+            let idx: i64 = docs.len() as i64 - 1;
+            cfg_clone_info_into(docs, idx, &decoded.info);
+        },
+        None => {}
+    };
+}
+
+fn cl_agent_doc_file(st: &ClState, path: Str, docs: &Vec<CfgInfo>) {
+    let content: Option<Str> = cl_fs_read(st, path);
+    match content {
+        Some(text) => { cl_agent_doc_push(text, docs); },
+        None => {}
+    };
+}
+
+fn cl_agent_documents(st: &ClState, paths: &GlobalPaths)
+    -> Vec<CfgInfo> {
+    let docs: Vec<CfgInfo> = Vec::new();
+    cl_agent_doc_file(st, cl_cat(paths.config, cl_s("/opencode.json")), &docs);
+    cl_agent_doc_file(st, cl_cat(paths.config, cl_s("/opencode.jsonc")), &docs);
+    let explicit: Option<Str> = cl_env_nonempty(st, cl_s("OPENCODE_CONFIG"));
+    match explicit {
+        Some(path) => { cl_agent_doc_file(st, path, &docs); },
+        None => {}
+    };
+    let dirs: Vec<Str> = Vec::new();
+    let dir: Str = st.cwd;
+    let done: bool = false;
+    while !done {
+        dirs.push(dir);
+        if cl_eq(dir, cl_s("/")) {
+            done = true;
+        } else {
+            dir = cl_fs_dirname(dir);
+        };
+    }
+    let i: i64 = dirs.len() as i64 - 1;
+    while i >= 0 {
+        let d: Str = dirs[i];
+        let prefix: Str = if cl_eq(d, cl_s("/")) { cl_s("") } else { d };
+        cl_agent_doc_file(st, cl_cat(prefix, cl_s("/opencode.json")), &docs);
+        cl_agent_doc_file(st, cl_cat(prefix, cl_s("/opencode.jsonc")), &docs);
+        i = i - 1;
+    }
+    let k: i64 = dirs.len() as i64 - 1;
+    while k >= 0 {
+        let d: Str = dirs[k];
+        let prefix: Str = if cl_eq(d, cl_s("/")) { cl_s("") } else { d };
+        let proj: Str = cl_cat(prefix, cl_s("/.opencode"));
+        if cl_fs_is_dir(st, proj) {
+            cl_agent_doc_file(st, cl_cat(proj, cl_s("/opencode.json")), &docs);
+            cl_agent_doc_file(st, cl_cat(proj, cl_s("/opencode.jsonc")), &docs);
+        };
+        k = k - 1;
+    }
+    let content_env: Option<Str> =
+        cl_env_get(st, cl_s("OPENCODE_CONFIG_CONTENT"));
+    match content_env {
+        Some(text) => { cl_agent_doc_push(text, &docs); },
+        None => {}
+    };
+    return docs;
+}
+
+fn cl_sort_agents_by_id(sorted: &Vec<AgInfo>) {
+    let i: i64 = 1;
+    while i < sorted.len() as i64 {
+        let v: AgInfo = sorted[i];
+        let j: i64 = i - 1;
+        let shifting: bool = true;
+        while j >= 0 && shifting {
+            if cl_str_cmp(sorted[j].id, v.id) > 0 {
+                sorted[j + 1] = sorted[j];
+                j = j - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        sorted[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+fn cl_render_agents(sorted: &Vec<AgInfo>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let m: i64 = 0;
+    while m < sorted.len() as i64 {
+        out.push(cl_server_agent_json(&sorted[m]));
+        m = m + 1;
+    }
+    return out;
+}
+
+fn cl_debug_agents(st: &ClState) -> Vec<JsonT> {
+    let paths: GlobalPaths = cl_global_paths(st);
+    let docs: Vec<CfgInfo> = cl_agent_documents(st, &paths);
+    let base: AgRegistry =
+        ag_registry_of(ag_builtins(paths.home, false));
+    let registry: AgRegistry = ag_apply_documents(
+        paths.home, &base, &docs);
+    let sorted: Vec<AgInfo> = ag_list(&registry);
+    cl_sort_agents_by_id(&sorted);
+    let out: Vec<JsonT> = cl_render_agents(&sorted);
+    cl_ctx_side_effects(st, &paths);
+    return out;
+}
+
 fn cl_cmd_debug_agents(st: &ClState, args: &Vec<Str>) -> ClFlow {
     if cl_has_help(args) {
         cl_print(st, cl_help_debug_agents_help());
@@ -5072,7 +5384,8 @@ fn cl_cmd_debug_agents(st: &ClState, args: &Vec<Str>) -> ClFlow {
     };
     let req: ClFlow = cl_require_positionals(st, cl_help_debug_agents_help(), 0, &res.parsed);
     if req.kind != 0 { return req; };
-    return cl_post_parse(st, cl_s("debug agents"));
+    cl_println(st, sd_debug_agents_output(cl_debug_agents(st)));
+    return cl_flow_ok(0);
 }
 
 fn cl_cmd_debug_config(st: &ClState, args: &Vec<Str>) -> ClFlow {
