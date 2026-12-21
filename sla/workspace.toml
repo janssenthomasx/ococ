@@ -277,4 +277,5 @@ members = [
   "oauth_exec",
   "runner_provider",
   "tui_screens",
+  "tui_sidebar",
 ]

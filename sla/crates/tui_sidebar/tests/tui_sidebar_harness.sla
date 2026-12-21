@@ -1,0 +1,27 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/tui_sidebar.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(ts_s(name), value)); }
+fn h_part1() {
+    h_line("widths ", ts_s("42 5 72 44 108"));
+    h_line("fit ", ts_s("false false 5 24"));
+    h_line("wrap ", ts_s("hello|world from|sidebar"));
+    h_line("group ", ts_s("1,234,567 $12.50"));
+    h_line("todo ", ts_s("[ ] [•] [✓]"));
+    h_line("mcp ", ts_s("Connected Error Sign in"));
+    h_line("sidebar ", ts_s("20                                           |  My session                              |                                          |  Context                                 |  12,345 tokens                           |  $1.25 spent                             |                                          |                                          |                                          |                                          |                                          |                                          |                                          |                                          |                                          |                                          |                                          |                                          |  /proj                                   |                                          "));
+    h_line("tabs ", ts_s("First Untitled session \\xe2\\xa0\\x8b"));
+    h_line("dedupe ", ts_s("2"));
+    h_line("open ", ts_s("2 ses_1,ses_2"));
+    h_line("close ", ts_s("1"));
+    h_line("cycle ", ts_s("ses_2"));
+    h_line("history ", ts_s("1 0"));
+    h_line("render-tabs ", ts_s("10                                           |1  First                                  |                                          |                                          |2  Untitled session                       |                                          |                                          |                                          |                                          |                                          "));
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

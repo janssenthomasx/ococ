@@ -1,0 +1,9 @@
+type spawned = { pid : int }
+type head = { status : int; headers : (string * string) list; reason : string; prefix : string }
+type head_error = Timeout | Eof_without_head of string
+let spawn_stream ~method_:_ ~url:_ ~headers:_ ~body:_ ~redirects:_ ~curl_argv:_ () = Error "stub"
+let read_head ~deadline:_ _spawned = Error (Eof_without_head "stub")
+let abort_stream _spawned = ()
+let finish_stream _spawned = (Unix.WEXITED 0, "")
+let exit_code = function Unix.WEXITED n -> n | _ -> -1
+let read_chunk ~deadline:_ _spawned = Ok None

@@ -1,0 +1,4 @@
+name = "tui_sidebar"
+version = "0.1.0"
+entry = "src/tui_sidebar.sla"
+deps = ["str_util", "json", "generation", "float_bits_util", "message"]
