@@ -1,0 +1,1497 @@
+// Differential harness for run_cmd. Mirrors
+// run_cmd_oracle.ml line for line: same scenarios against
+// the SLA port with injected clock/ids, scripted transport
+// and file table. Canonical rendering matches the oracle.
+@import "../src/run_cmd.sla"
+
+struct H {
+    out_p: Vec<i64>,
+    err_p: Vec<i64>,
+}
+
+fn h_make() -> H {
+    let h: H = H { out_p: Vec::new(), err_p: Vec::new() };
+    h.out_p.push(0);
+    h.err_p.push(0);
+    return h;
+}
+
+fn h_reset_printed(h: &H) {
+    h.out_p[0] = 0;
+    h.err_p[0] = 0;
+}
+
+fn h_lab(label: string, value: Str) {
+    str_println(str_cat(rc_lit(label), value));
+}
+
+fn h_lab_str(label: Str, value: Str) {
+    str_println(str_cat(label, value));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return rc_lit("true"); };
+    return rc_lit("false");
+}
+
+fn h_opt_q(has: bool, value: Str) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_quote_s(value);
+}
+
+fn h_opt_i64(has: bool, value: i64) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_i64_s(value);
+}
+
+fn h_opt_hex(has: bool, bits: u64) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_hex64(bits);
+}
+
+fn h_args(items: &Vec<Str>) -> Vec<Str> { return rc_clone_strs(items); }
+
+fn h_vec0() -> Vec<Str> { let v: Vec<Str> = Vec::new(); return v; }
+fn h_vec1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(rc_lit(a));
+    return v;
+}
+fn h_vec2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = h_vec1(a);
+    v.push(rc_lit(b));
+    return v;
+}
+fn h_vec3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = h_vec2(a, b);
+    v.push(rc_lit(c));
+    return v;
+}
+fn h_vec4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let v: Vec<Str> = h_vec3(a, b, c);
+    v.push(rc_lit(d));
+    return v;
+}
+fn h_vec5(a: string, b: string, c: string, d: string, e: string) -> Vec<Str> {
+    let v: Vec<Str> = h_vec4(a, b, c, d);
+    v.push(rc_lit(e));
+    return v;
+}
+fn h_vec6(a: string, b: string, c: string, d: string, e: string,
+          f: string) -> Vec<Str> {
+    let v: Vec<Str> = h_vec5(a, b, c, d, e);
+    v.push(rc_lit(f));
+    return v;
+}
+
+fn h_push_str(items: &Vec<Str>, value: string) {
+    items.push(rc_lit(value));
+}
+
+fn h_bytes(values: &Vec<i64>) -> Str { return rc_bytes_str(values); }
+
+fn h_byte_vec() -> Vec<i64> { let v: Vec<i64> = Vec::new(); return v; }
+
+fn h_add_file(state: &RcState, path: string, kind: i64, size: i64,
+              bytes: Str) {
+    state.core.files.push(RcFile {
+        path: rc_lit(path), kind: kind, size: size, bytes: bytes,
+    });
+}
+
+fn h_add_fixture(state: &RcState) {
+    h_add_file(state, "/tmp/rc-work/note.txt", 0, 11, rc_lit("hello\nworld"));
+    h_add_file(state, "/tmp/rc-work/data.json", 0, 7, rc_lit("{\"a\":1}"));
+    let png: Vec<i64> = h_byte_vec();
+    png.push(137); png.push(80); png.push(78); png.push(71);
+    png.push(13); png.push(10); png.push(26); png.push(10);
+    png.push(0); png.push(1); png.push(2);
+    h_add_file(state, "/tmp/rc-work/img.png", 0, 11, h_bytes(&png));
+    h_add_file(state, "/tmp/rc-work/upper.PNG", 0, 11, h_bytes(&png));
+    let pdf: Vec<i64> = h_byte_vec();
+    let pdf_head: Str = rc_lit("%PDF-1.4\nbinary");
+    let i: u64 = 0;
+    while i < pdf_head.len {
+        pdf.push(str_byte(pdf_head, i));
+        i = i + 1;
+    }
+    pdf.push(0); pdf.push(1);
+    h_add_file(state, "/tmp/rc-work/doc.pdf", 0, 18, h_bytes(&pdf));
+    let blob: Vec<i64> = h_byte_vec();
+    blob.push(0); blob.push(1); blob.push(2);
+    blob.push(3); blob.push(4); blob.push(5);
+    h_add_file(state, "/tmp/rc-work/blob.bin", 0, 6, h_bytes(&blob));
+    let bad: Vec<i64> = h_byte_vec();
+    let bad_head: Str = rc_lit("bad ");
+    let j: u64 = 0;
+    while j < bad_head.len {
+        bad.push(str_byte(bad_head, j));
+        j = j + 1;
+    }
+    bad.push(255); bad.push(254);
+    let bad_tail: Str = rc_lit(" text");
+    let k: u64 = 0;
+    while k < bad_tail.len {
+        bad.push(str_byte(bad_tail, k));
+        k = k + 1;
+    }
+    h_add_file(state, "/tmp/rc-work/badutf8.txt", 0, 11, h_bytes(&bad));
+    h_add_file(state, "/tmp/rc-work/empty.txt", 0, 0, rc_lit(""));
+    h_add_file(state, "/tmp/rc-work/noext", 0, 10, rc_lit("plain text"));
+    h_add_file(state, "/tmp/rc-work/sub/inner.md", 0, 7, rc_lit("# inner"));
+    h_add_file(state, "/tmp/rc-work/dir1", 1, 0, rc_lit(""));
+    h_add_file(state, "/tmp/rc-work/big.bin", 0, 10485761, rc_lit(""));
+}
+
+fn h_new_state(h: &H) -> RcState {
+    h_reset_printed(h);
+    let state: RcState = rc_make_state();
+    h_add_fixture(&state);
+    return state;
+}
+
+fn h_render_worktree(kind: i64, name: Str) -> Str {
+    if kind == 0 { return rc_lit("none"); };
+    if kind == 1 { return rc_lit("unnamed"); };
+    return str_cat(rc_lit("named:"), rc_quote_s(name));
+}
+
+fn h_render_options(o: &RcOptions) -> Str {
+    let msg_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(o.message) {
+        msg_parts.push(rc_quote_s(o.message[i]));
+        i = i + 1;
+    }
+    let file_parts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(o.files) {
+        file_parts.push(rc_quote_s(o.files[j]));
+        j = j + 1;
+    }
+    let fmt: Str = rc_lit("default");
+    if o.format == 1 { fmt = rc_lit("json"); };
+    return rc_cat5(
+        rc_cat4(rc_lit("msg=["), rc_join_strs(&msg_parts, rc_lit(";")),
+                rc_lit("] cont="), h_bool(o.continue_)),
+        rc_cat4(rc_lit(" sess="), h_opt_q(o.has_session, o.session),
+                rc_lit(" fork="), h_bool(o.fork)),
+        rc_cat4(rc_lit(" wt="),
+                h_render_worktree(o.worktree_kind, o.worktree_name),
+                rc_lit(" model="), h_opt_q(o.has_model, o.model)),
+        rc_cat5(rc_lit(" agent="), h_opt_q(o.has_agent, o.agent),
+                rc_lit(" fmt="), fmt, rc_lit(" files=[")),
+        rc_cat5(rc_join_strs(&file_parts, rc_lit(";")),
+                rc_cat3(rc_lit("] title="), h_opt_q(o.has_title, o.title),
+                        rc_lit(" arch=")),
+                h_bool(o.archived),
+                rc_cat3(rc_lit(" think="), h_bool(o.thinking),
+                        rc_lit(" auto=")),
+                rc_cat5(h_bool(o.auto), rc_lit(" standalone="),
+                        h_bool(o.standalone), rc_lit(" server="),
+                        h_opt_q(o.has_server, o.server))));
+}
+
+fn h_render_outcome(o: &RcOutcome) -> Str {
+    return rc_cat5(
+        rc_cat3(rc_lit("exit="), rc_i64_s(o.exit_code), rc_lit(" sess=")),
+        h_opt_q(o.has_session_id, o.session_id),
+        rc_cat3(rc_lit(" resume="), h_bool(o.resume), rc_lit(" forked=")),
+        h_opt_q(o.has_forked_from, o.forked_from),
+        rc_cat5(rc_lit(" title="), h_opt_q(o.has_title, o.title),
+                rc_lit(" arch="), h_bool(o.archived),
+                rc_cat3(rc_lit(" wt="),
+                        h_render_worktree(o.worktree_kind, o.worktree_name),
+                        rc_lit(""))));
+}
+
+fn h_canon_model(model: &RcModel) -> Str { return rc_canon_model(model); }
+
+fn h_opt_model(has: bool, model: &RcModel) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_canon_model(model);
+}
+
+fn h_canon_tokens(tokens: &RcTokensF) -> Str {
+    return rc_cat5(
+        rc_cat3(rc_lit("("), rc_hex64(tokens.input_bits), rc_lit(",")),
+        rc_hex64(tokens.output_bits),
+        rc_cat3(rc_lit(","), rc_hex64(tokens.reasoning_bits), rc_lit(",")),
+        rc_hex64(tokens.cache_read_bits),
+        rc_cat3(rc_lit(","), rc_hex64(tokens.cache_write_bits),
+                rc_lit(")")));
+}
+
+fn h_render_message(message: &RcMessage) -> Str {
+    let kind_name: Str = rc_lit("user");
+    if message.kind == 1 { kind_name = rc_lit("assistant"); }
+    else if message.kind == 2 { kind_name = rc_lit("system"); }
+    else if message.kind == 3 { kind_name = rc_lit("synthetic"); }
+    else if message.kind == 4 { kind_name = rc_lit("agent-switched"); }
+    else if message.kind == 5 { kind_name = rc_lit("model-switched"); }
+    else if message.kind == 6 { kind_name = rc_lit("idle"); }
+    else if message.kind == 7 { kind_name = rc_lit("compaction"); }
+    else if message.kind == 8 { kind_name = rc_lit("location-switched"); }
+    else if message.kind == 9 { kind_name = rc_lit("skill"); }
+    else if message.kind == 10 { kind_name = rc_lit("shell"); };
+    let meta: Str = rc_lit("-");
+    if message.has_metadata { meta = message.metadata_text; };
+    let tokens_text: Str = rc_lit("-");
+    if message.has_tokens { tokens_text = h_canon_tokens(&message.tokens); };
+    let error_text: Str = rc_lit("-");
+    if message.has_error { error_text = rc_canon_error(&message.error); };
+    let outcome_text: Str = rc_lit("-");
+    if message.kind == 6 { outcome_text = rc_quote_s(message.outcome); };
+    return rc_cat5(
+        rc_cat4(rc_lit("MSG "), kind_name, rc_lit(" id="), message.id),
+        rc_cat4(rc_lit(" created="), rc_i64_s(message.time_created),
+                rc_lit(" meta="), meta),
+        rc_cat4(rc_lit(" text="), rc_quote_s(message.text),
+                rc_lit(" agent="), rc_quote_s(message.agent)),
+        rc_cat5(rc_lit(" prev_agent="),
+                h_opt_q(message.has_previous_agent, message.previous_agent),
+                rc_lit(" model="), h_canon_model(&message.model),
+                rc_lit(" prev_model=")),
+        rc_cat5(h_opt_model(message.has_previous_model,
+                            &message.previous_model),
+                rc_cat3(rc_lit(" finish="),
+                        h_opt_q(message.has_finish, message.finish),
+                        rc_lit(" cost=")),
+                h_opt_hex(message.has_cost, message.cost_bits),
+                rc_cat3(rc_lit(" tokens="), tokens_text, rc_lit(" error=")),
+                rc_cat5(error_text, rc_lit(" outcome="), outcome_text,
+                        rc_cat3(rc_lit(" tcomp="),
+                                h_opt_i64(message.has_time_completed,
+                                          message.time_completed),
+                                rc_lit(" payload=")),
+                        rc_quote_s(message.payload_text))));
+}
+
+fn h_dump_store(state: &RcState) {
+    let i: i64 = 0;
+    while i < len(state.core.sessions) {
+        h_render_session_full(&state.core.sessions[i]);
+        let j: i64 = 0;
+        while j < len(state.core.sessions[i].messages) {
+            h_lab("", h_render_message(
+                &state.core.sessions[i].messages[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_render_session_full(session: &RcSession) {
+    let fork_text: Str = rc_lit("-");
+    if session.has_fork {
+        fork_text = rc_cat5(
+            rc_lit("("), rc_quote_s(session.fork_session_id), rc_lit(","),
+            rc_quote_s(session.fork_boundary_type),
+            rc_cat3(rc_lit(","),
+                    rc_quote_s(session.fork_boundary_message_id),
+                    rc_lit(")")));
+    };
+    let meta: Str = rc_lit("-");
+    if session.has_metadata { meta = rc_quote_s(session.metadata_text); };
+    let perm: Str = rc_lit("-");
+    if session.has_permissions {
+        perm = rc_quote_s(session.permissions_text);
+    };
+    let revert: Str = rc_lit("-");
+    if session.has_revert { revert = rc_quote_s(session.revert_text); };
+    let head: Str = rc_cat5(
+        rc_cat4(rc_lit("id="), session.id, rc_lit(" parent="),
+                h_opt_q(session.has_parent, session.parent_id)),
+        rc_cat4(rc_lit(" fork="), fork_text, rc_lit(" project="),
+                rc_quote_s(session.project_id)),
+        rc_cat4(rc_lit(" agent="), h_opt_q(session.has_agent, session.agent),
+                rc_lit(" model="),
+                h_opt_model(session.has_model, &session.model)),
+        rc_cat4(rc_lit(" cost="), rc_hex64(session.cost_bits),
+                rc_lit(" tokens="),
+                rc_cat3(rc_i64_s(session.tokens_input), rc_lit(","),
+                        rc_i64_s(session.tokens_output))),
+        rc_cat4(rc_lit(","), rc_i64_s(session.tokens_reasoning),
+                rc_lit(","), rc_i64_s(session.tokens_cache_read)));
+    let mid: Str = rc_cat5(
+        rc_lit(","), rc_i64_s(session.tokens_cache_write),
+        rc_lit(" outcome="), h_opt_q(session.has_outcome, session.outcome),
+        rc_lit(" title="));
+    let mid2: Str = rc_cat5(
+        h_opt_q(session.has_title, session.title),
+        rc_lit(" dir="), rc_quote_s(session.directory),
+        rc_lit(" ws="), h_opt_q(session.has_workspace,
+                                session.workspace_id));
+    let mid3: Str = rc_cat5(
+        rc_lit(" subpath="), h_opt_q(session.has_subpath, session.subpath),
+        rc_lit(" meta="), meta, rc_lit(" perm="));
+    let tail: Str = rc_cat5(
+        perm, rc_lit(" revert="), revert,
+        rc_lit(" created="), rc_i64_s(session.time_created));
+    let tail2: Str = rc_cat5(
+        rc_lit(" updated="), rc_i64_s(session.time_updated),
+        rc_lit(" busy="), h_opt_i64(session.has_busy, session.time_busy),
+        rc_lit(" idle="));
+    let tail3: Str = rc_cat5(
+        h_opt_i64(session.has_idle, session.time_idle),
+        rc_lit(" viewed="),
+        h_opt_i64(session.has_viewed, session.time_viewed),
+        rc_lit(" archived="),
+        h_opt_i64(session.has_archived, session.time_archived));
+    h_lab("SESS ", rc_cat5(
+        head, mid, mid2, mid3,
+        rc_cat5(tail, tail2, tail3, rc_lit(" msgs="),
+                rc_i64_s(len(session.messages)))));
+}
+
+fn h_dump_clock(state: &RcState) {
+    h_lab("CLOCK ", rc_cat5(
+        rc_lit("next="), rc_i64_s(state.core.clock[0]),
+        rc_lit(" msg_seq="), rc_i64_s(state.core.msg_seq[0]),
+        rc_cat3(rc_lit(" ses_seq="), rc_i64_s(state.core.ses_seq[0]),
+                rc_lit(""))));
+}
+
+fn h_drain_sink(h: &H, state: &RcState) {
+    let i: i64 = h.out_p[0];
+    while i < len(state.core.stdout_chunks) {
+        h_lab("OUT ", rc_quote_s(state.core.stdout_chunks[i]));
+        i = i + 1;
+    }
+    h.out_p[0] = len(state.core.stdout_chunks);
+    let j: i64 = h.err_p[0];
+    while j < len(state.core.stderr_chunks) {
+        h_lab("ERR ", rc_quote_s(state.core.stderr_chunks[j]));
+        j = j + 1;
+    }
+    h.err_p[0] = len(state.core.stderr_chunks);
+}
+
+fn h_dump_calls(transport: &RcTransportState) {
+    let i: i64 = 0;
+    while i < len(transport.queue.call_log.calls) {
+        let request: RcRequest = transport.queue.call_log.calls[i];
+        let file_parts: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(request.files) {
+            file_parts.push(rc_cat5(
+                rc_lit("("), rc_quote_s(request.files[j].a), rc_lit(","),
+                rc_quote_s(request.files[j].b), rc_lit(")")));
+            j = j + 1;
+        }
+        let fmt: Str = rc_lit("default");
+        if request.format == 1 { fmt = rc_lit("json"); };
+        h_lab("REQ ", rc_cat5(
+            rc_cat4(rc_lit("sess="), rc_quote_s(request.session_id),
+                    rc_lit(" msg="), rc_quote_s(request.message)),
+            rc_cat4(rc_lit(" files=["), rc_join_strs(&file_parts, rc_lit(";")),
+                    rc_lit("] agent="), rc_quote_s(request.agent)),
+            rc_cat4(rc_lit(" model="),
+                    h_opt_model(request.has_model, &request.model),
+                    rc_lit(" auto="), h_bool(request.auto)),
+            rc_cat3(rc_lit(" think="), h_bool(request.thinking),
+                    rc_lit(" fmt=")),
+            fmt));
+        i = i + 1;
+    }
+}
+
+fn h_opts() -> RcOptions {
+    let options: RcOptions = rc_default_options();
+    options.message = h_vec1("hello");
+    return options;
+}
+
+fn h_run_execute(h: &H, label: string, state: &RcState,
+                 transport: &RcTransportState, options: &RcOptions,
+                 has_piped: bool, piped: Str, is_tty: bool) {
+    let outcome: RcOutcome = rc_execute(
+        state, transport, options, has_piped, piped,
+        rc_lit("/tmp/rc-work"), is_tty);
+    h_lab(label, h_render_outcome(&outcome));
+    h_drain_sink(h, state);
+    h_dump_calls(transport);
+    let empty_calls: Vec<RcRequest> = Vec::new();
+    transport.queue.call_log.calls = empty_calls;
+    h_dump_store(state);
+    h_dump_clock(state);
+}
+
+fn h_parse_case(label: string, args: Vec<Str>) {
+    let parsed: RcParse = rc_parse(&args);
+    if parsed.ok {
+        h_lab(label, str_cat(rc_lit("ok "), h_render_options(&parsed.options)));
+    } else {
+        h_lab(label, str_cat(rc_lit("err "), rc_quote_s(parsed.error)));
+    }
+}
+
+fn h_section_a() {
+    h_parse_case("parse_empty ", h_vec0());
+    h_parse_case("parse_msg ", h_vec2("hello", "world"));
+    let av_parse_flags: Vec<Str> = h_vec6("--continue", "--session", "ses_1", "--fork", "--model", "p/m#v");
+    h_push_str(&av_parse_flags, "--agent");
+    h_push_str(&av_parse_flags, "plan");
+    h_push_str(&av_parse_flags, "--format");
+    h_push_str(&av_parse_flags, "json");
+    h_push_str(&av_parse_flags, "--file");
+    h_push_str(&av_parse_flags, "a.txt");
+    h_push_str(&av_parse_flags, "-f");
+    h_push_str(&av_parse_flags, "b.png");
+    h_push_str(&av_parse_flags, "--title");
+    h_push_str(&av_parse_flags, "T");
+    h_push_str(&av_parse_flags, "--archived");
+    h_push_str(&av_parse_flags, "--thinking");
+    h_push_str(&av_parse_flags, "--auto");
+    h_push_str(&av_parse_flags, "hi");
+    h_parse_case("parse_flags ", av_parse_flags);
+    h_parse_case("parse_eq ", h_vec6("--session=ses_2", "--model=p/m", "--format=default", "--title=", "--file=x", "hi"));
+    let av_parse_short: Vec<Str> = h_vec6("-c", "-s", "ses_3", "-m", "p/m", "-f");
+    h_push_str(&av_parse_short, "a");
+    h_push_str(&av_parse_short, "hi");
+    h_parse_case("parse_short ", av_parse_short);
+    h_parse_case("parse_cluster ", h_vec3("-cf", "a.txt", "hi"));
+    h_parse_case("parse_cluster2 ", h_vec3("-cs", "ses_4", "hi"));
+    h_parse_case("parse_cluster_missing ", h_vec2("-sm", "hi"));
+    h_parse_case("parse_cluster_unknown ", h_vec2("-cz", "hi"));
+    h_parse_case("parse_hv ", h_vec3("-hv", "--help", "hi"));
+    h_parse_case("parse_worktree ", h_vec2("--worktree", "hi"));
+    h_parse_case("parse_worktree_named ", h_vec2("--worktree=feat", "hi"));
+    h_parse_case("parse_worktree_empty ", h_vec2("--worktree=", "hi"));
+    h_parse_case("parse_w_short ", h_vec2("-w", "hi"));
+    h_parse_case("parse_w_cluster ", h_vec2("-cw", "hi"));
+    h_parse_case("parse_bool_space ", h_vec2("--thinking", "true"));
+    h_parse_case("parse_bool_space_false ", h_vec3("--thinking", "false", "hi"));
+    h_parse_case("parse_bool_eq ", h_vec3("--fork=yes", "--archived=0", "hi"));
+    h_parse_case("parse_bool_bad ", h_vec2("--thinking=maybe", "hi"));
+    h_parse_case("parse_bool_empty ", h_vec2("--thinking=", "hi"));
+    h_parse_case("parse_no ", h_vec3("--no-thinking", "--no-continue", "hi"));
+    h_parse_case("parse_no_value ", h_vec2("--no-thinking=true", "hi"));
+    h_parse_case("parse_no_space ", h_vec3("--no-thinking", "true", "hi"));
+    h_parse_case("parse_no_c ", h_vec2("--no-c", "hi"));
+    let av_parse_aliases: Vec<Str> = h_vec6("--c", "--s", "ses_5", "--m", "p/m", "--f");
+    h_push_str(&av_parse_aliases, "a");
+    h_push_str(&av_parse_aliases, "--w");
+    h_push_str(&av_parse_aliases, "hi");
+    h_parse_case("parse_aliases ", av_parse_aliases);
+    h_parse_case("parse_auto_alias ", h_vec3("--yolo", "--dangerously-skip-permissions=false", "hi"));
+    h_parse_case("parse_auto_alias2 ", h_vec3("--auto=false", "--yolo", "hi"));
+    h_parse_case("parse_global_bool ", h_vec4("--standalone", "--print-logs", "--wizard=false", "hi"));
+    h_parse_case("parse_dup ", h_vec5("--model", "a/b", "--model", "c/d", "hi"));
+    let av_parse_dup3: Vec<Str> = h_vec6("--model", "a/b", "--model", "c/d", "--model", "e/f");
+    h_push_str(&av_parse_dup3, "hi");
+    h_parse_case("parse_dup3 ", av_parse_dup3);
+    h_parse_case("parse_dup_bool ", h_vec3("-c", "--continue", "hi"));
+    h_parse_case("parse_dup_file ", h_vec5("-f", "a", "-f", "b", "hi"));
+    h_parse_case("parse_missing ", h_vec1("--model"));
+    h_parse_case("parse_missing_flaglike ", h_vec3("--model", "--fork", "hi"));
+    h_parse_case("parse_missing_dashdash ", h_vec3("--model", "--", "hi"));
+    h_parse_case("parse_value_dash ", h_vec3("--model", "-", "hi"));
+    h_parse_case("parse_value_negative ", h_vec3("--title", "-5", "hi"));
+    h_parse_case("parse_format_bad ", h_vec3("--format", "yaml", "hi"));
+    h_parse_case("parse_format_empty ", h_vec2("--format=", "hi"));
+    h_parse_case("parse_log_level ", h_vec3("--log-level", "debug", "hi"));
+    h_parse_case("parse_log_level_bad ", h_vec3("--log-level", "loud", "hi"));
+    h_parse_case("parse_log_level_empty ", h_vec2("--log-level=", "hi"));
+    h_parse_case("parse_completions ", h_vec3("--completions", "zsh", "hi"));
+    h_parse_case("parse_completions_bad ", h_vec3("--completions", "tcsh", "hi"));
+    h_parse_case("parse_server_ok ", h_vec3("--server", "https://example.com:8443/path", "hi"));
+    h_parse_case("parse_server_host ", h_vec3("--server", "example.com", "hi"));
+    h_parse_case("parse_server_ipv6 ", h_vec3("--server", "[::1]:8080", "hi"));
+    h_parse_case("parse_server_bad_scheme ", h_vec3("--server", "ftp://x.com", "hi"));
+    h_parse_case("parse_server_bad_cred ", h_vec3("--server", "https://user@example.com", "hi"));
+    h_parse_case("parse_server_bad_port ", h_vec3("--server", "example.com:abc", "hi"));
+    h_parse_case("parse_server_bad_space ", h_vec3("--server", "exa mple.com", "hi"));
+    h_parse_case("parse_server_empty ", h_vec2("--server=", "hi"));
+    h_parse_case("parse_server_underscore ", h_vec3("--server", "my_host.local", "hi"));
+    h_parse_case("parse_unknown ", h_vec2("--bogus", "hi"));
+    h_parse_case("parse_unknown_near ", h_vec3("--modl", "p/m", "hi"));
+    h_parse_case("parse_unknown_near2 ", h_vec2("--contine", "hi"));
+    h_parse_case("parse_unknown_short ", h_vec2("-z", "hi"));
+    h_parse_case("parse_unknown_multi ", h_vec3("--bogus", "--alsono", "hi"));
+    h_parse_case("parse_terminator ", h_vec3("--", "--fork", "-c"));
+    h_parse_case("parse_negative ", h_vec5("-5", "-3.14", "-.5", "-1e10", "-2.5e-3"));
+    h_parse_case("parse_negative_bad ", h_vec2("-5x", "hi"));
+    h_parse_case("parse_dash ", h_vec2("-", "hi"));
+    h_parse_case("parse_empty_arg ", h_vec2("", "hi"));
+    h_parse_case("parse_eq_message ", h_vec3("a=b", "--=x", "hi"));
+    h_parse_case("parse_bool_then_msg ", h_vec3("--thinking", "yes", "more"));
+    let many: Vec<Str> = h_vec0();
+    let i: i64 = 0;
+    while i < 101 {
+        many.push(rc_lit("-f"));
+        many.push(str_cat(rc_lit("f"), rc_i64_s(i)));
+        i = i + 1;
+    }
+    many.push(rc_lit("hi"));
+    h_parse_case("parse_file_101 ", many);
+    h_parse_case("parse_errors_and_validation ", h_vec4("--format", "yaml", "--bogus", "hi"));
+    h_parse_case("parse_validation_first ", h_vec5("--format", "yaml", "--log-level", "loud", "hi"));
+}
+
+fn h_validate_case(label: string, options: &RcOptions) {
+    let result: RcUnitResult = rc_validate(options);
+    if result.ok {
+        h_lab(label, rc_lit("ok"));
+    } else {
+        h_lab(label, str_cat(rc_lit("err "), rc_quote_s(result.error)));
+    }
+}
+
+fn h_merge_case(label: string, has_message: bool, message: string,
+                has_piped: bool, piped: string) {
+    let result: RcOptStr = rc_merge_input(
+        has_message, rc_lit(message), has_piped, rc_lit(piped));
+    h_lab(label, h_opt_q(result.has, result.value));
+}
+
+fn h_prepare_case(label: string, options: &RcOptions,
+                  has_piped: bool, piped: string) {
+    let result: RcStrResult = rc_prepare_message(
+        options, has_piped, rc_lit(piped));
+    if result.ok {
+        h_lab(label, str_cat(rc_lit("ok "), rc_quote_s(result.value)));
+    } else {
+        h_lab(label, str_cat(rc_lit("err "), rc_quote_s(result.error)));
+    }
+}
+
+fn h_title_case(label: string, options: &RcOptions, resume: bool,
+                message: Str) {
+    let result: RcOptStr = rc_title_update(options, resume, message);
+    h_lab(label, h_opt_q(result.has, result.value));
+}
+
+fn h_opt_error(result: &RcOptError) -> Str {
+    if !result.has { return rc_lit("-"); };
+    return rc_canon_error(&result.error);
+}
+
+fn h_make_error(type_: string, message: string,
+                has_status: bool, status: i64,
+                has_retry: bool, retry: i64) -> RcError {
+    return RcError {
+        type_: rc_lit(type_), message: rc_lit(message),
+        has_status: has_status, status: status,
+        has_retry: has_retry, retry_after_ms: retry,
+    };
+}
+
+fn h_file_case(state: &RcState, label: string, input: string) {
+    let part: RcFilePart = rc_prepare_file(
+        state, rc_lit("/tmp/rc-work"), rc_lit(input));
+    if part.status != 0 {
+        h_lab(label, str_cat(rc_lit("err "), rc_quote_s(part.error)));
+    } else if part.part_kind == 0 {
+        h_lab(label, str_cat(rc_lit("text "), rc_quote_s(part.text)));
+    } else {
+        h_lab(label, rc_cat4(rc_lit("attach uri="), rc_quote_s(part.uri),
+                             rc_lit(" name="), rc_quote_s(part.name)));
+    }
+}
+
+fn h_section_b(h: &H) {
+    let o1: RcOptions = h_opts();
+    h_validate_case("validate_ok ", &o1);
+    let o2: RcOptions = h_opts();
+    o2.has_server = true; o2.server = rc_lit("example.com");
+    o2.standalone = true;
+    h_validate_case("validate_server_standalone ", &o2);
+    let o3: RcOptions = h_opts(); o3.fork = true;
+    h_validate_case("validate_fork_alone ", &o3);
+    let o4: RcOptions = h_opts();
+    o4.fork = true; o4.has_session = true; o4.session = rc_lit("");
+    h_validate_case("validate_fork_empty_session ", &o4);
+    let o5: RcOptions = h_opts(); o5.fork = true; o5.continue_ = true;
+    h_validate_case("validate_fork_continue ", &o5);
+    let o6: RcOptions = h_opts();
+    o6.worktree_kind = 1; o6.continue_ = true;
+    h_validate_case("validate_worktree_continue ", &o6);
+    let o7: RcOptions = h_opts();
+    o7.worktree_kind = 2; o7.worktree_name = rc_lit("x");
+    o7.has_session = true; o7.session = rc_lit("ses_1");
+    h_validate_case("validate_worktree_session ", &o7);
+    let o8: RcOptions = h_opts();
+    o8.worktree_kind = 1; o8.has_session = true; o8.session = rc_lit("");
+    h_validate_case("validate_worktree_empty_session ", &o8);
+    h_merge_case("merge_none_none ", false, "", false, "");
+    h_merge_case("merge_none_empty ", false, "", true, "");
+    h_merge_case("merge_none_piped ", false, "", true, "piped");
+    h_merge_case("merge_msg_none ", true, "msg", false, "");
+    h_merge_case("merge_both ", true, "msg", true, "piped");
+    h_merge_case("merge_both_empty_piped ", true, "msg", true, "");
+    let p1: RcOptions = h_opts(); p1.message = h_vec2("a", "b");
+    h_prepare_case("prepare_msg ", &p1, false, "");
+    let p2: RcOptions = h_opts(); p2.message = h_vec0();
+    h_prepare_case("prepare_piped_only ", &p2, true, "piped");
+    let p3: RcOptions = h_opts(); p3.message = h_vec1("a");
+    h_prepare_case("prepare_both ", &p3, true, "piped");
+    let p4: RcOptions = h_opts(); p4.message = h_vec1("  ");
+    h_prepare_case("prepare_blank ", &p4, true, "\n");
+    let p5: RcOptions = h_opts(); p5.message = h_vec0();
+    h_prepare_case("prepare_none ", &p5, false, "");
+    let p6: RcOptions = h_opts(); p6.message = h_vec1("  hi  ");
+    h_prepare_case("prepare_trim_kept ", &p6, false, "");
+    let t0: RcOptions = h_opts();
+    h_title_case("title_none ", &t0, false, rc_lit("hello"));
+    let t1: RcOptions = h_opts();
+    t1.has_title = true; t1.title = rc_lit("T");
+    h_title_case("title_given ", &t1, false, rc_lit("hello"));
+    h_title_case("title_resume ", &t1, true, rc_lit("hello"));
+    let t2: RcOptions = h_opts();
+    t2.has_title = true; t2.title = rc_lit("");
+    h_title_case("title_empty_short ", &t2, false, rc_lit("hello"));
+    let long60: Vec<i64> = h_byte_vec();
+    let li: i64 = 0;
+    while li < 60 { long60.push(120); li = li + 1; }
+    h_title_case("title_empty_long ", &t2, false, h_bytes(&long60));
+    let long50: Vec<i64> = h_byte_vec();
+    let lj: i64 = 0;
+    while lj < 50 { long50.push(121); lj = lj + 1; }
+    h_title_case("title_empty_exact ", &t2, false, h_bytes(&long50));
+    let a1: RcOptions = h_opts(); a1.archived = true;
+    h_lab("archived_fresh ", h_bool(rc_archived_update(&a1, false)));
+    h_lab("archived_resume ", h_bool(rc_archived_update(&a1, true)));
+    let a2: RcOptions = h_opts(); a2.archived = true; a2.fork = true;
+    h_lab("archived_fork ", h_bool(rc_archived_update(&a2, true)));
+    let a3: RcOptions = h_opts();
+    h_lab("archived_off ", h_bool(rc_archived_update(&a3, false)));
+    h_lab("base64_empty ", rc_quote_s(rc_base64_encode(rc_lit(""))));
+    h_lab("base64_f ", rc_quote_s(rc_base64_encode(rc_lit("f"))));
+    h_lab("base64_fo ", rc_quote_s(rc_base64_encode(rc_lit("fo"))));
+    h_lab("base64_foo ", rc_quote_s(rc_base64_encode(rc_lit("foo"))));
+    let bbin: Vec<i64> = h_byte_vec();
+    bbin.push(0); bbin.push(255); bbin.push(254); bbin.push(1);
+    h_lab("base64_binary ", rc_quote_s(rc_base64_encode(h_bytes(&bbin))));
+    let mimes: Vec<Str> = h_vec6("a.png", "a.JPG", "a.pdf", "a.txt",
+                                 "a.md", "a.csv");
+    h_push_str(&mimes, "a.mp4"); h_push_str(&mimes, "a.unknown");
+    h_push_str(&mimes, "noext"); h_push_str(&mimes, "png");
+    h_push_str(&mimes, ".hidden"); h_push_str(&mimes, "a.tar.gz");
+    h_push_str(&mimes, "a.");
+    let mi: i64 = 0;
+    while mi < len(mimes) {
+        h_lab_str(str_cat(rc_lit("mime_"),
+                      str_cat(mimes[mi], rc_lit(" "))),
+              rc_quote_s(rc_mime_of_name(mimes[mi])));
+        mi = mi + 1;
+    }
+    h_lab("binary_empty ", h_bool(rc_is_binary_content(rc_lit(""))));
+    h_lab("binary_text ",
+          h_bool(rc_is_binary_content(rc_lit("hello\nworld\t"))));
+    let bnul: Vec<i64> = h_byte_vec();
+    bnul.push(97); bnul.push(0); bnul.push(98);
+    h_lab("binary_nul ", h_bool(rc_is_binary_content(h_bytes(&bnul))));
+    let bctl: Vec<i64> = h_byte_vec();
+    bctl.push(1); bctl.push(2); bctl.push(3); bctl.push(4);
+    bctl.push(97); bctl.push(98); bctl.push(99); bctl.push(100);
+    h_lab("binary_controls ", h_bool(rc_is_binary_content(h_bytes(&bctl))));
+    let bfew: Vec<i64> = h_byte_vec();
+    bfew.push(1);
+    let bfew_tail: Str = rc_lit("abcdefghij");
+    let bi: u64 = 0;
+    while bi < bfew_tail.len {
+        bfew.push(str_byte(bfew_tail, bi));
+        bi = bi + 1;
+    }
+    h_lab("binary_few_controls ",
+          h_bool(rc_is_binary_content(h_bytes(&bfew))));
+    h_lab("utf8_ascii ", h_bool(rc_valid_utf8(rc_lit("hello"))));
+    let u2: Vec<i64> = h_byte_vec();
+    let u2_head: Str = rc_lit("caf");
+    let ui: u64 = 0;
+    while ui < u2_head.len { u2.push(str_byte(u2_head, ui)); ui = ui + 1; }
+    u2.push(195); u2.push(169);
+    h_lab("utf8_2byte ", h_bool(rc_valid_utf8(h_bytes(&u2))));
+    let u3: Vec<i64> = h_byte_vec();
+    u3.push(226); u3.push(156); u3.push(151);
+    h_lab("utf8_3byte ", h_bool(rc_valid_utf8(h_bytes(&u3))));
+    let u4: Vec<i64> = h_byte_vec();
+    u4.push(240); u4.push(159); u4.push(152); u4.push(128);
+    h_lab("utf8_4byte ", h_bool(rc_valid_utf8(h_bytes(&u4))));
+    let ub1: Vec<i64> = h_byte_vec();
+    ub1.push(195); ub1.push(40);
+    h_lab("utf8_bad_cont ", h_bool(rc_valid_utf8(h_bytes(&ub1))));
+    let ub2: Vec<i64> = h_byte_vec();
+    ub2.push(226); ub2.push(156);
+    h_lab("utf8_truncated ", h_bool(rc_valid_utf8(h_bytes(&ub2))));
+    let ub3: Vec<i64> = h_byte_vec();
+    ub3.push(192); ub3.push(128);
+    h_lab("utf8_overlong_lead ", h_bool(rc_valid_utf8(h_bytes(&ub3))));
+    let ub4: Vec<i64> = h_byte_vec();
+    ub4.push(255);
+    h_lab("utf8_ff ", h_bool(rc_valid_utf8(h_bytes(&ub4))));
+    h_section_b_json(h);
+}
+
+fn h_json_case(label: string, value: &Json) {
+    let converted: JsonT = rc_json_of_message(value);
+    h_lab(label, rc_quote_s(json_t_to_string(converted)));
+}
+
+fn h_section_b_json(h: &H) {
+    let j_null: Json = Json::Null;
+    h_json_case("json_null ", &j_null);
+    let j_bool: Json = Json::Bool(true);
+    h_json_case("json_bool ", &j_bool);
+    let j_int: Json = Json::Int(0 - 42);
+    h_json_case("json_int ", &j_int);
+    let j_f1: Json = Json::Float(f64_to_bits(3.0));
+    h_json_case("json_float_int ", &j_f1);
+    let j_f2: Json = Json::Float(f64_to_bits(0.1));
+    h_json_case("json_float_frac ", &j_f2);
+    let j_f3: Json = Json::Float(f64_to_bits(1000000000000000000000.0));
+    h_json_case("json_float_big ", &j_f3);
+    h_section_b_json2(h);
+}
+
+fn h_section_b_json2(h: &H) {
+    let j_f4: Json = Json::Float(f64_to_bits(0.00000015));
+    h_json_case("json_float_small ", &j_f4);
+    let j_f5: Json = Json::Float(0x8000000000000000);
+    h_json_case("json_float_neg_zero ", &j_f5);
+    let j_f6: Json = Json::Float(0x7ff0000000000000);
+    h_json_case("json_float_inf ", &j_f6);
+    let j_f7: Json = Json::Float(0x7ff8000000000000);
+    h_json_case("json_float_nan ", &j_f7);
+    h_section_b_json3(h);
+}
+
+fn h_section_b_json3(h: &H) {
+    let jstr_bytes: Vec<i64> = h_byte_vec();
+    let jstr_head: Str = rc_lit("a\"b\\c\nd");
+    let ji: u64 = 0;
+    while ji < jstr_head.len {
+        jstr_bytes.push(str_byte(jstr_head, ji));
+        ji = ji + 1;
+    }
+    jstr_bytes.push(1); jstr_bytes.push(226);
+    jstr_bytes.push(156); jstr_bytes.push(151);
+    let j_str: Json = Json::Text(h_bytes(&jstr_bytes));
+    h_json_case("json_string ", &j_str);
+    h_section_b_json4(h);
+}
+
+fn h_section_b_json4(h: &H) {
+    let inner_arr: Vec<Json> = Vec::new();
+    inner_arr.push(Json::Int(1));
+    inner_arr.push(Json::Float(f64_to_bits(2.5)));
+    let inner_obj: Json = h_json_obj1("c", Json::Text(rc_lit("x")));
+    let j_nested: Json = h_json_obj2(
+        "a", Json::Arr(inner_arr), "b", inner_obj);
+    h_json_case("json_nested ", &j_nested);
+    h_section_b_report(h);
+}
+
+fn h_section_b_report(h: &H) {
+    // report_error / structured / cancelled
+    let state: RcState = h_new_state(h);
+    let no_error: RcError = h_make_error("", "", false, 0, false, 0);
+    rc_report_error(&state, 0, false, rc_lit(""), false, no_error,
+                    rc_lit("plain failure"));
+    rc_report_error(&state, 0, false, rc_lit(""), false, no_error,
+                    rc_lit("Error: prefixed"));
+    rc_report_error(&state, 1, false, rc_lit(""), false, no_error,
+                    rc_lit("json failure"));
+    rc_report_error(&state, 1, true, rc_lit("ses_9"), false, no_error,
+                    rc_lit("with session"));
+    let structured: RcError = h_make_error(
+        "provider.rate-limit", "slow down", true, 429, true, 1500);
+    rc_report_error(&state, 1, true, rc_lit("ses_9"), true, structured,
+                    rc_lit("slow down"));
+    h_drain_sink(h, &state);
+    h_dump_clock(&state);
+    rc_set_structured_error(
+        &state, true,
+        h_make_error("provider.auth", "nope", true, 401, false, 0));
+    let taken1: RcOptError = rc_take_structured_error(
+        &state, rc_lit("nope"));
+    h_lab("structured_take_match ", h_opt_error(&taken1));
+    rc_set_structured_error(
+        &state, true,
+        h_make_error("provider.auth", "nope", false, 0, false, 0));
+    let taken2: RcOptError = rc_take_structured_error(
+        &state, rc_lit("other"));
+    h_lab("structured_take_mismatch ", h_opt_error(&taken2));
+    let taken3: RcOptError = rc_take_structured_error(
+        &state, rc_lit("nope"));
+    h_lab("structured_take_empty ", h_opt_error(&taken3));
+    h_lab("cancelled_default ", h_bool(rc_is_cancelled(&state)));
+    rc_set_cancelled(&state, true);
+    h_lab("cancelled_set ", h_bool(rc_is_cancelled(&state)));
+    rc_set_cancelled(&state, false);
+    h_file_case(&state, "file_text ", "note.txt");
+    h_file_case(&state, "file_json_text ", "data.json");
+    h_file_case(&state, "file_png ", "img.png");
+    h_file_case(&state, "file_pdf ", "doc.pdf");
+    h_file_case(&state, "file_binary ", "blob.bin");
+    h_file_case(&state, "file_badutf8 ", "badutf8.txt");
+    h_file_case(&state, "file_empty ", "empty.txt");
+    h_file_case(&state, "file_upper_png ", "upper.PNG");
+    h_file_case(&state, "file_noext ", "noext");
+    h_file_case(&state, "file_missing ", "missing.txt");
+    h_file_case(&state, "file_dir ", "dir1");
+    h_file_case(&state, "file_big ", "big.bin");
+    h_file_case(&state, "file_absolute ", "/tmp/rc-work/note.txt");
+    h_file_case(&state, "file_subdir ", "sub/inner.md");
+    let multi_files: Vec<Str> = h_vec3("note.txt", "img.png", "missing.txt");
+    let multi: RcFileParts = rc_prepare_files(
+        &state, rc_lit("/tmp/rc-work"), &multi_files);
+    if multi.ok {
+        h_lab("files_multi ", rc_lit("ok"));
+    } else {
+        h_lab("files_multi ", str_cat(rc_lit("err "),
+                                      rc_quote_s(multi.error)));
+    }
+    let ok_files: Vec<Str> = h_vec2("note.txt", "img.png");
+    let ok_parts: RcFileParts = rc_prepare_files(
+        &state, rc_lit("/tmp/rc-work"), &ok_files);
+    if ok_parts.ok {
+        h_lab("files_ok ",
+              rc_cat3(rc_i64_s(len(ok_parts.parts)), rc_lit(" parts"),
+                      rc_lit("")));
+    } else {
+        h_lab("files_ok ", str_cat(rc_lit("err "),
+                                   rc_quote_s(ok_parts.error)));
+    }
+}
+
+fn h_model_a() -> RcModel {
+    return RcModel { id: rc_lit("m1"), provider_id: rc_lit("prov"),
+                     has_variant: false, variant: rc_lit("") };
+}
+
+fn h_model_b() -> RcModel {
+    return RcModel { id: rc_lit("m2"), provider_id: rc_lit("prov"),
+                     has_variant: true, variant: rc_lit("fast") };
+}
+
+fn h_seed_params(id: string) -> RcCreateParams {
+    let params: RcCreateParams = rc_blank_create_params();
+    let id_str: Str = rc_lit(id);
+    if id_str.len > 0 {
+        params.has_id = true;
+        params.id = id_str;
+    };
+    return params;
+}
+
+fn h_seed(state: &RcState, params: RcCreateParams) -> i64 {
+    let created: RcStoreCreate = rc_store_create(state, params);
+    return created.idx;
+}
+
+fn h_seed_assistant(state: &RcState, idx: i64, text: string,
+                    has_finish: bool, finish: string,
+                    has_tcomp: bool, tcomp: i64) {
+    let msg: RcMessage = rc_blank_message();
+    msg.kind = 1;
+    msg.id = rc_create_id(state);
+    msg.time_created = rc_now_ms(state);
+    msg.agent = rc_lit("build");
+    msg.model = h_model_a();
+    msg.has_finish = has_finish;
+    msg.finish = rc_lit(finish);
+    msg.has_time_completed = has_tcomp;
+    msg.time_completed = tcomp;
+    msg.payload_text = rc_cat3(
+        rc_lit("credential=- snapshot=- rawFinish=- native=- retry=- content=[text("),
+        rc_quote_s(rc_lit(text)), rc_lit(",-)]"));
+    rc_add_message(state, idx, msg);
+}
+
+fn h_seed_history(state: &RcState, idx: i64) {
+    rc_add_message(state, idx, rc_msg_user(state, rc_lit("first question")));
+    h_seed_assistant(state, idx, "first answer", true, "stop",
+                     true, 1700000005000);
+    h_seed_assistant(state, idx, "unsettled", false, "", false, 0);
+    rc_add_message(state, idx, rc_msg_system(state, rc_lit("sys note")));
+    let no_error: RcError = h_make_error("", "", false, 0, false, 0);
+    rc_add_message(state, idx,
+                   rc_msg_idle(state, false, no_error, rc_lit("succeeded")));
+}
+
+fn h_resolve_case(state: &RcState, label: string, options: &RcOptions,
+                  has_explicit: bool, explicit: RcModel) {
+    let target: RcTarget = rc_resolve_target(
+        state, options, rc_lit("/tmp/rc-work"), has_explicit, explicit);
+    if target.ok {
+        h_lab(label, rc_cat5(
+            rc_cat3(rc_lit("ok sess="),
+                    state.core.sessions[target.session_idx].id,
+                    rc_lit(" resume=")),
+            h_bool(target.resume),
+            rc_cat3(rc_lit(" forked="),
+                    h_opt_q(target.has_forked_from, target.forked_from),
+                    rc_lit(" agent=")),
+            rc_quote_s(target.agent),
+            rc_cat3(rc_lit(" model="),
+                    h_opt_model(target.has_model, &target.model),
+                    rc_lit(""))));
+    } else {
+        h_lab(label, str_cat(rc_lit("err "), rc_quote_s(target.error)));
+    }
+}
+
+fn h_section_c(h: &H) {
+    let state: RcState = h_new_state(h);
+    let params: RcCreateParams = h_seed_params("ses_src");
+    params.has_agent = true; params.agent = rc_lit("plan");
+    params.has_model = true; params.model = h_model_a();
+    params.has_title = true; params.title = rc_lit("My Title");
+    params.has_location = true; params.directory = rc_lit("/tmp/rc-work");
+    params.has_project = true; params.project_id = rc_lit("proj1");
+    params.has_subpath = true; params.subpath = rc_lit("sub");
+    let source: i64 = h_seed(&state, params);
+    h_seed_history(&state, source);
+    let forked: i64 = rc_fork_session(&state, source, false);
+    h_lab("fork_id ", state.core.sessions[forked].id);
+    h_dump_store(&state);
+    h_dump_clock(&state);
+    let p2: RcCreateParams = h_seed_params("ses_titled");
+    p2.has_title = true; p2.title = rc_lit("Topic (fork #2)");
+    p2.has_location = true; p2.directory = rc_lit("/tmp/rc-work");
+    let titled: i64 = h_seed(&state, p2);
+    let forked2: i64 = rc_fork_session(&state, titled, false);
+    h_lab("fork_title_inc ",
+          h_opt_q(state.core.sessions[forked2].has_title,
+                  state.core.sessions[forked2].title));
+    let p3: RcCreateParams = h_seed_params("ses_weird");
+    p3.has_title = true; p3.title = rc_lit("Topic (fork #x)");
+    p3.has_location = true; p3.directory = rc_lit("/tmp/rc-work");
+    let weird: i64 = h_seed(&state, p3);
+    let forked3: i64 = rc_fork_session(&state, weird, false);
+    h_lab("fork_title_weird ",
+          h_opt_q(state.core.sessions[forked3].has_title,
+                  state.core.sessions[forked3].title));
+    let p4: RcCreateParams = h_seed_params("ses_untitled");
+    p4.has_location = true; p4.directory = rc_lit("/tmp/rc-work");
+    let untitled: i64 = h_seed(&state, p4);
+    let forked4: i64 = rc_fork_session(&state, untitled, false);
+    h_lab("fork_title_none ",
+          h_opt_q(state.core.sessions[forked4].has_title,
+                  state.core.sessions[forked4].title));
+    state.host.sqlite_seq.push(RcSqliteSeq {
+        session_id: rc_lit("ses_src"), message_id: rc_lit("msg_000005"),
+        seq: 41,
+    });
+    let forked_db: i64 = rc_fork_session(&state, source, true);
+    h_lab("fork_db_id ", state.core.sessions[forked_db].id);
+    let di: i64 = 0;
+    while di < len(state.host.db_fork_log) {
+        h_lab("DBLOG ", rc_quote_s(state.host.db_fork_log[di]));
+        di = di + 1;
+    }
+    h_dump_clock(&state);
+    let no_model: RcModel = rc_empty_model();
+    let r1: RcOptions = h_opts();
+    h_resolve_case(&state, "resolve_fresh ", &r1, false, no_model);
+    let r2: RcOptions = h_opts();
+    r2.has_agent = true; r2.agent = rc_lit("plan");
+    h_resolve_case(&state, "resolve_fresh_model_agent ", &r2,
+                   true, h_model_b());
+    let r3: RcOptions = h_opts();
+    r3.has_session = true; r3.session = rc_lit("ses_src");
+    h_resolve_case(&state, "resolve_session ", &r3, false, no_model);
+    let r4: RcOptions = h_opts();
+    r4.has_session = true; r4.session = rc_lit("ses_src"); r4.fork = true;
+    h_resolve_case(&state, "resolve_session_fork ", &r4, false, no_model);
+    let r5: RcOptions = h_opts();
+    r5.has_session = true; r5.session = rc_lit("ses_ghost"); r5.fork = true;
+    h_resolve_case(&state, "resolve_session_missing_fork ", &r5,
+                   false, no_model);
+    let r6: RcOptions = h_opts();
+    r6.has_session = true; r6.session = rc_lit("ses_new1");
+    h_resolve_case(&state, "resolve_session_missing_create ", &r6,
+                   false, no_model);
+    let r7: RcOptions = h_opts();
+    let variant_only: RcModel = RcModel {
+        id: rc_lit(""), provider_id: rc_lit(""),
+        has_variant: true, variant: rc_lit("fast"),
+    };
+    h_resolve_case(&state, "resolve_variant_only ", &r7, true, variant_only);
+    h_dump_store(&state);
+    h_dump_clock(&state);
+    h_section_c2(h);
+}
+
+fn h_section_c2(h: &H) {
+    let state: RcState = h_new_state(h);
+    let p1: RcCreateParams = h_seed_params("ses_older");
+    p1.has_location = true; p1.directory = rc_lit("/tmp/rc-work");
+    let older: i64 = h_seed(&state, p1);
+    state.core.sessions[older].time_updated = 1700000010000;
+    let p2: RcCreateParams = h_seed_params("ses_newer");
+    p2.has_location = true; p2.directory = rc_lit("/tmp/rc-work");
+    p2.has_agent = true; p2.agent = rc_lit("plan");
+    p2.has_model = true; p2.model = h_model_a();
+    let newer: i64 = h_seed(&state, p2);
+    state.core.sessions[newer].time_updated = 1700000020000;
+    let p3: RcCreateParams = h_seed_params("ses_arch");
+    p3.has_location = true; p3.directory = rc_lit("/tmp/rc-work");
+    let archived: i64 = h_seed(&state, p3);
+    state.core.sessions[archived].time_updated = 1700000030000;
+    state.core.sessions[archived].has_archived = true;
+    state.core.sessions[archived].time_archived = 1700000030000;
+    let p4: RcCreateParams = h_seed_params("ses_child");
+    p4.has_parent = true; p4.parent_id = rc_lit("ses_newer");
+    p4.has_location = true; p4.directory = rc_lit("/tmp/rc-work");
+    let child: i64 = h_seed(&state, p4);
+    state.core.sessions[child].time_updated = 1700000040000;
+    let p5: RcCreateParams = h_seed_params("ses_else");
+    p5.has_location = true; p5.directory = rc_lit("/elsewhere");
+    let elsewhere: i64 = h_seed(&state, p5);
+    state.core.sessions[elsewhere].time_updated = 1700000050000;
+    let no_model: RcModel = rc_empty_model();
+    let r1: RcOptions = h_opts(); r1.continue_ = true;
+    h_resolve_case(&state, "resolve_continue ", &r1, false, no_model);
+    let r2: RcOptions = h_opts(); r2.continue_ = true; r2.fork = true;
+    h_resolve_case(&state, "resolve_continue_fork ", &r2, false, no_model);
+    h_dump_store(&state);
+    h_dump_clock(&state);
+    let state3: RcState = h_new_state(h);
+    let r3: RcOptions = h_opts(); r3.continue_ = true;
+    let target: RcTarget = rc_resolve_target(
+        &state3, &r3, rc_lit("/tmp/rc-work"), false, no_model);
+    if target.ok {
+        h_lab("resolve_continue_empty ", rc_cat4(
+            rc_lit("ok sess="),
+            state3.core.sessions[target.session_idx].id,
+            rc_lit(" resume="), h_bool(target.resume)));
+    } else {
+        h_lab("resolve_continue_empty ",
+              str_cat(rc_lit("err "), rc_quote_s(target.error)));
+    }
+    h_dump_store(&state3);
+    h_dump_clock(&state3);
+}
+
+fn h_usage_full() -> RcUsage {
+    let usage: RcUsage = rc_empty_usage();
+    usage.has_context = true; usage.context_bits = f64_to_bits(100.0);
+    usage.has_input = true; usage.input_bits = f64_to_bits(80.0);
+    usage.has_output = true; usage.output_bits = f64_to_bits(30.0);
+    usage.has_non_cached = true;
+    usage.non_cached_bits = f64_to_bits(70.0);
+    usage.has_cache_read = true;
+    usage.cache_read_bits = f64_to_bits(10.0);
+    usage.has_cache_write = true;
+    usage.cache_write_bits = f64_to_bits(5.0);
+    usage.has_reasoning = true;
+    usage.reasoning_bits = f64_to_bits(12.0);
+    usage.has_total = true; usage.total_bits = f64_to_bits(110.0);
+    usage.has_cost = true; usage.cost_bits = f64_to_bits(0.0125);
+    usage.has_cost_source = true; usage.cost_source = rc_lit("provider");
+    return usage;
+}
+
+fn h_ev_step_start(index: i64) -> RcEvent {
+    let event: RcEvent = rc_blank_event();
+    event.kind = 0; event.index = index;
+    return event;
+}
+
+fn h_ev_text(kind: i64, id: string, has_text: bool,
+             text: string) -> RcEvent {
+    let event: RcEvent = rc_blank_event();
+    event.kind = kind; event.id = rc_lit(id);
+    event.has_text = has_text; event.text = rc_lit(text);
+    return event;
+}
+
+fn h_ev_finish(kind: i64, index: i64, reason: i64,
+               has_detail: bool, detail: string,
+               has_usage: bool, usage: RcUsage) -> RcEvent {
+    let event: RcEvent = rc_blank_event();
+    event.kind = kind; event.index = index;
+    event.finish_reason = reason;
+    event.has_finish_detail = has_detail;
+    event.finish_detail = rc_lit(detail);
+    event.has_usage = has_usage;
+    event.usage = usage;
+    return event;
+}
+
+fn h_push_event(transport: &RcTransportState, event: RcEvent) {
+    transport.queue.event_queue.events.push(event);
+}
+
+fn h_simple_events(transport: &RcTransportState) {
+    h_push_event(transport, h_ev_step_start(0));
+    h_push_event(transport, h_ev_text(1, "t1", false, ""));
+    h_push_event(transport, h_ev_text(2, "t1", true, "Hello "));
+    h_push_event(transport, h_ev_text(2, "t1", true, "world"));
+    h_push_event(transport, h_ev_text(3, "t1", false, ""));
+    h_push_event(transport, h_ev_finish(
+        14, 0, 0, false, "", true, h_usage_full()));
+    h_push_event(transport, h_ev_finish(
+        15, 0, 0, false, "", true, h_usage_full()));
+}
+
+fn h_json_obj1(key: string, value: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: rc_lit(key), value: value });
+    return Json::Obj(fields);
+}
+
+fn h_json_obj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: rc_lit(k1), value: v1 });
+    fields.push(JsonField { key: rc_lit(k2), value: v2 });
+    return Json::Obj(fields);
+}
+
+fn h_ev_tool(kind: i64, id: string, name: string,
+             payload: Json) -> RcEvent {
+    let event: RcEvent = rc_blank_event();
+    event.kind = kind; event.id = rc_lit(id); event.name = rc_lit(name);
+    event.payload = payload;
+    return event;
+}
+
+fn h_section_d(h: &H) {
+    // default format
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr1);
+    let o1: RcOptions = h_opts();
+    o1.has_model = true; o1.model = rc_lit("prov/m1");
+    h_run_execute(h, "exec_default ", &s1, &tr1, &o1, false, rc_lit(""),
+                  false);
+    // json format
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr2);
+    let o2: RcOptions = h_opts();
+    o2.has_model = true; o2.model = rc_lit("prov/m1"); o2.format = 1;
+    h_run_execute(h, "exec_json ", &s2, &tr2, &o2, false, rc_lit(""), false);
+    // tty + thinking
+    let s3: RcState = h_new_state(h);
+    let tr3: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr3, h_ev_step_start(0));
+    h_push_event(&tr3, h_ev_text(4, "r1", false, ""));
+    h_push_event(&tr3, h_ev_text(5, "r1", true, "thinking hard"));
+    let reasoning_end: RcEvent = h_ev_text(6, "r1", false, "");
+    reasoning_end.has_fields = true;
+    reasoning_end.fields.push(JsonField {
+        key: rc_lit("sig"), value: Json::Text(rc_lit("abc")) });
+    h_push_event(&tr3, reasoning_end);
+    h_push_event(&tr3, h_ev_text(3, "t1", true, "answer"));
+    h_push_event(&tr3, h_ev_finish(
+        15, 0, 0, false, "", false, rc_empty_usage()));
+    let o3: RcOptions = h_opts(); o3.thinking = true;
+    h_run_execute(h, "exec_tty_thinking ", &s3, &tr3, &o3, false,
+                  rc_lit(""), true);
+    // reasoning hidden, json
+    let s4: RcState = h_new_state(h);
+    let tr4: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr4, h_ev_text(6, "r1", true, "secret"));
+    h_push_event(&tr4, h_ev_text(3, "t1", true, "shown"));
+    h_push_event(&tr4, h_ev_finish(
+        15, 0, 0, false, "", false, rc_empty_usage()));
+    let o4: RcOptions = h_opts(); o4.format = 1;
+    h_run_execute(h, "exec_json_reasoning_hidden ", &s4, &tr4, &o4,
+                  false, rc_lit(""), false);
+    // text dedup
+    let s5: RcState = h_new_state(h);
+    let tr5: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr5, h_ev_text(3, "t1", true, "same"));
+    h_push_event(&tr5, h_ev_text(3, "t2", true, "same"));
+    h_push_event(&tr5, h_ev_text(3, "t3", true, "different"));
+    h_push_event(&tr5, h_ev_finish(
+        15, 0, 0, false, "", false, rc_empty_usage()));
+    let o5: RcOptions = h_opts();
+    h_run_execute(h, "exec_text_dedup ", &s5, &tr5, &o5, false,
+                  rc_lit(""), false);
+    h_section_d_tools(h);
+}
+
+fn h_section_d_tools(h: &H) {
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr1, h_ev_step_start(0));
+    h_push_event(&tr1, h_ev_tool(7, "c1", "bash", Json::Null));
+    h_push_event(&tr1, h_ev_tool(
+        11, "c1", "bash",
+        h_json_obj1("command", Json::Text(rc_lit("ls -la")))));
+    h_push_event(&tr1, h_ev_tool(
+        12, "c1", "bash", Json::Text(rc_lit("file1\nfile2"))));
+    h_push_event(&tr1, h_ev_tool(
+        11, "c2", "read",
+        h_json_obj1("path", Json::Text(rc_lit("x.txt")))));
+    let progress: RcEvent = h_ev_tool(13, "c2", "", Json::Null);
+    progress.has_fields = true;
+    progress.fields.push(JsonField { key: rc_lit("lines"),
+                                     value: Json::Int(3) });
+    h_push_event(&tr1, progress);
+    h_push_event(&tr1, h_ev_tool(
+        12, "c2", "read",
+        h_json_obj2("type", Json::Text(rc_lit("error")),
+                    "value", Json::Text(rc_lit("not found")))));
+    let calc: RcEvent = h_ev_tool(
+        12, "c3", "calc",
+        h_json_obj2("type", Json::Text(rc_lit("json")),
+                    "value", h_json_obj1("sum", Json::Int(42))));
+    calc.has_fields = true;
+    calc.fields.push(JsonField { key: rc_lit("ms"), value: Json::Int(7) });
+    h_push_event(&tr1, calc);
+    h_push_event(&tr1, h_ev_tool(
+        12, "c3", "calc", Json::Text(rc_lit("again"))));
+    h_push_event(&tr1, h_ev_finish(
+        15, 0, 0, false, "", false, rc_empty_usage()));
+    let o1: RcOptions = h_opts();
+    h_run_execute(h, "exec_tools_default ", &s1, &tr1, &o1, false,
+                  rc_lit(""), false);
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr2, h_ev_step_start(0));
+    h_push_event(&tr2, h_ev_tool(
+        11, "c1", "bash",
+        h_json_obj1("command", Json::Text(rc_lit("ls")))));
+    h_push_event(&tr2, h_ev_tool(
+        12, "c1", "bash", Json::Text(rc_lit("out"))));
+    h_push_event(&tr2, h_ev_tool(
+        12, "c2", "read",
+        h_json_obj2("type", Json::Text(rc_lit("error")),
+                    "value", Json::Text(rc_lit("boom")))));
+    h_push_event(&tr2, h_ev_finish(
+        14, 0, 2, false, "", true, h_usage_full()));
+    h_push_event(&tr2, h_ev_finish(
+        15, 0, 2, false, "", true, h_usage_full()));
+    let o2: RcOptions = h_opts(); o2.format = 1;
+    h_run_execute(h, "exec_tools_json ", &s2, &tr2, &o2, false,
+                  rc_lit(""), false);
+    h_section_d_failures(h);
+}
+
+fn h_transport_fail(transport: &RcTransportState, message: string) {
+    transport.ok[0] = 0;
+    transport.error[0] = rc_lit(message);
+}
+
+fn h_section_d_failures(h: &H) {
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr1, h_ev_step_start(0));
+    h_transport_fail(&tr1, "connection refused");
+    let o1: RcOptions = h_opts();
+    h_run_execute(h, "exec_transport_fail ", &s1, &tr1, &o1, false,
+                  rc_lit(""), false);
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    h_transport_fail(&tr2, "slow down");
+    tr2.set_structured[0] = 1;
+    tr2.structured[0] = h_make_error(
+        "provider.rate-limit", "slow down", true, 429, true, 2000);
+    let o2: RcOptions = h_opts(); o2.format = 1;
+    h_run_execute(h, "exec_transport_structured ", &s2, &tr2, &o2,
+                  false, rc_lit(""), false);
+    let s3: RcState = h_new_state(h);
+    let tr3: RcTransportState = rc_make_transport_state();
+    h_transport_fail(&tr3, "aborted by user");
+    tr3.set_cancelled[0] = 1;
+    tr3.cancelled[0] = 1;
+    let o3: RcOptions = h_opts();
+    h_run_execute(h, "exec_transport_cancelled ", &s3, &tr3, &o3,
+                  false, rc_lit(""), false);
+    let s4: RcState = h_new_state(h);
+    let tr4: RcTransportState = rc_make_transport_state();
+    h_transport_fail(&tr4, "FreeUsageLimitError: quota");
+    let o4: RcOptions = h_opts();
+    h_run_execute(h, "exec_free_limit ", &s4, &tr4, &o4, false,
+                  rc_lit(""), false);
+    let s5: RcState = h_new_state(h);
+    let tr5: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr5, h_ev_text(3, "t1", true, "partial"));
+    let o5: RcOptions = h_opts();
+    h_run_execute(h, "exec_no_finish ", &s5, &tr5, &o5, false,
+                  rc_lit(""), false);
+    let s6: RcState = h_new_state(h);
+    let tr6: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr6, h_ev_text(3, "t1", true, "partial"));
+    h_push_event(&tr6, h_ev_finish(
+        15, 0, 4, true, "provider exploded", false, rc_empty_usage()));
+    let o6: RcOptions = h_opts();
+    h_run_execute(h, "exec_finish_error ", &s6, &tr6, &o6, false,
+                  rc_lit(""), false);
+    let s7: RcState = h_new_state(h);
+    let tr7: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr7, h_ev_finish(
+        15, 0, 4, false, "", false, rc_empty_usage()));
+    let o7: RcOptions = h_opts(); o7.format = 1;
+    h_run_execute(h, "exec_finish_error_default ", &s7, &tr7, &o7,
+                  false, rc_lit(""), false);
+    h_section_d_validation(h);
+}
+
+fn h_section_d_validation(h: &H) {
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    let o1: RcOptions = h_opts(); o1.fork = true;
+    h_run_execute(h, "exec_validate_fail ", &s1, &tr1, &o1, false,
+                  rc_lit(""), false);
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    let o2: RcOptions = h_opts(); o2.message = h_vec0();
+    h_run_execute(h, "exec_no_message ", &s2, &tr2, &o2, false,
+                  rc_lit(""), false);
+    let s3: RcState = h_new_state(h);
+    let tr3: RcTransportState = rc_make_transport_state();
+    let o3: RcOptions = h_opts(); o3.files = h_vec1("missing.txt");
+    h_run_execute(h, "exec_file_missing ", &s3, &tr3, &o3, false,
+                  rc_lit(""), false);
+    let s4: RcState = h_new_state(h);
+    let tr4: RcTransportState = rc_make_transport_state();
+    let o4: RcOptions = h_opts();
+    o4.has_session = true; o4.session = rc_lit("xyz");
+    h_run_execute(h, "exec_bad_session_id ", &s4, &tr4, &o4, false,
+                  rc_lit(""), false);
+    let s5: RcState = h_new_state(h);
+    let tr5: RcTransportState = rc_make_transport_state();
+    let o5: RcOptions = h_opts();
+    o5.has_session = true; o5.session = rc_lit("");
+    h_run_execute(h, "exec_empty_session_id ", &s5, &tr5, &o5, false,
+                  rc_lit(""), false);
+    let s6: RcState = h_new_state(h);
+    let tr6: RcTransportState = rc_make_transport_state();
+    let o6: RcOptions = h_opts();
+    o6.has_model = true; o6.model = rc_lit("noslash");
+    h_run_execute(h, "exec_bad_model ", &s6, &tr6, &o6, false,
+                  rc_lit(""), false);
+    let s7: RcState = h_new_state(h);
+    s7.host.agent_rules.push(RcAgentRule {
+        agent: rc_lit("bogus"), error: rc_lit("Unknown agent: bogus") });
+    let tr7: RcTransportState = rc_make_transport_state();
+    let o7: RcOptions = h_opts();
+    o7.has_agent = true; o7.agent = rc_lit("bogus");
+    o7.has_model = true; o7.model = rc_lit("prov/m1");
+    h_run_execute(h, "exec_bad_agent ", &s7, &tr7, &o7, false,
+                  rc_lit(""), false);
+    h_section_d_more(h);
+}
+
+fn h_section_d_more(h: &H) {
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr1);
+    let o1: RcOptions = h_opts();
+    o1.files = h_vec2("note.txt", "img.png");
+    h_run_execute(h, "exec_files ", &s1, &tr1, &o1, false, rc_lit(""),
+                  false);
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr2);
+    let o2: RcOptions = h_opts();
+    h_run_execute(h, "exec_piped ", &s2, &tr2, &o2, true,
+                  rc_lit("piped text"), false);
+    let s3: RcState = h_new_state(h);
+    let tr3: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr3);
+    let o3: RcOptions = h_opts();
+    o3.has_title = true; o3.title = rc_lit(""); o3.archived = true;
+    h_run_execute(h, "exec_title_archived ", &s3, &tr3, &o3, false,
+                  rc_lit(""), false);
+    let s4: RcState = h_new_state(h);
+    let p4: RcCreateParams = h_seed_params("ses_exist");
+    p4.has_location = true; p4.directory = rc_lit("/tmp/rc-work");
+    p4.has_agent = true; p4.agent = rc_lit("plan");
+    p4.has_model = true; p4.model = h_model_a();
+    p4.has_title = true; p4.title = rc_lit("Old");
+    let existing: i64 = h_seed(&s4, p4);
+    h_seed_history(&s4, existing);
+    let tr4: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr4);
+    let o4: RcOptions = h_opts(); o4.continue_ = true;
+    h_run_execute(h, "exec_continue ", &s4, &tr4, &o4, false, rc_lit(""),
+                  false);
+    let s5: RcState = h_new_state(h);
+    let p5: RcCreateParams = h_seed_params("ses_forksrc");
+    p5.has_location = true; p5.directory = rc_lit("/tmp/rc-work");
+    p5.has_title = true; p5.title = rc_lit("Fork Me");
+    let source: i64 = h_seed(&s5, p5);
+    h_seed_history(&s5, source);
+    let tr5: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr5);
+    let o5: RcOptions = h_opts();
+    o5.has_session = true; o5.session = rc_lit("ses_forksrc");
+    o5.fork = true; o5.archived = true;
+    h_run_execute(h, "exec_fork ", &s5, &tr5, &o5, false, rc_lit(""),
+                  false);
+    let s6: RcState = h_new_state(h);
+    let tr6: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr6);
+    let o6: RcOptions = h_opts();
+    o6.has_session = true; o6.session = rc_lit("ses_chosen");
+    o6.worktree_kind = 2; o6.worktree_name = rc_lit("feat");
+    h_run_execute(h, "exec_explicit_session ", &s6, &tr6, &o6, false,
+                  rc_lit(""), false);
+    let s7: RcState = h_new_state(h);
+    let tr7: RcTransportState = rc_make_transport_state();
+    h_push_event(&tr7, h_ev_step_start(0));
+    h_push_event(&tr7, h_ev_text(3, "t1", true, "step one"));
+    h_push_event(&tr7, h_ev_finish(
+        14, 0, 0, false, "", false, rc_empty_usage()));
+    h_push_event(&tr7, h_ev_step_start(1));
+    h_push_event(&tr7, h_ev_text(3, "t2", true, "step two"));
+    h_push_event(&tr7, h_ev_finish(
+        14, 1, 0, false, "", false, rc_empty_usage()));
+    h_push_event(&tr7, h_ev_finish(
+        15, 0, 0, false, "", false, rc_empty_usage()));
+    let o7: RcOptions = h_opts(); o7.format = 1;
+    h_run_execute(h, "exec_multi_step ", &s7, &tr7, &o7, false,
+                  rc_lit(""), false);
+    h_section_d_run_args(h);
+}
+
+fn h_section_d_run_args(h: &H) {
+    let s1: RcState = h_new_state(h);
+    let tr1: RcTransportState = rc_make_transport_state();
+    let bogus_args: Vec<Str> = h_vec2("--bogus", "hi");
+    let outcome1: RcOutcome = rc_run_args(
+        &s1, &tr1, &bogus_args, false, rc_lit(""),
+        rc_lit("/tmp/rc-work"), false);
+    h_lab("run_args_parse_error ", h_render_outcome(&outcome1));
+    h_drain_sink(h, &s1);
+    h_dump_store(&s1);
+    h_dump_clock(&s1);
+    let s2: RcState = h_new_state(h);
+    let tr2: RcTransportState = rc_make_transport_state();
+    h_simple_events(&tr2);
+    let args: Vec<Str> = h_vec6("--format", "json", "--model", "prov/m1",
+                                "hello", "there");
+    let outcome2: RcOutcome = rc_run_args(
+        &s2, &tr2, &args, false, rc_lit(""), rc_lit("/tmp/rc-work"),
+        false);
+    h_lab("run_args_ok ", h_render_outcome(&outcome2));
+    h_drain_sink(h, &s2);
+    h_dump_calls(&tr2);
+    h_dump_store(&s2);
+    h_dump_clock(&s2);
+    let empty_usage: RcUsage = rc_empty_usage();
+    let none_tokens: RcTokensF = rc_tokens_of_usage(false, &empty_usage);
+    h_lab("tokens_none ", h_canon_tokens(&none_tokens));
+    let full_usage: RcUsage = h_usage_full();
+    let full_tokens: RcTokensF = rc_tokens_of_usage(true, &full_usage);
+    h_lab("tokens_full ", h_canon_tokens(&full_tokens));
+    let neg_usage: RcUsage = h_usage_full();
+    neg_usage.non_cached_bits = f64_to_bits(0.0 - 5.0);
+    neg_usage.output_bits = f64_to_bits(10.0);
+    neg_usage.reasoning_bits = f64_to_bits(25.0);
+    let neg_tokens: RcTokensF = rc_tokens_of_usage(true, &neg_usage);
+    h_lab("tokens_negative ", h_canon_tokens(&neg_tokens));
+    let nan_usage: RcUsage = h_usage_full();
+    nan_usage.output_bits = 0x7ff8000000000000;
+    nan_usage.has_reasoning = false;
+    let nan_tokens: RcTokensF = rc_tokens_of_usage(true, &nan_usage);
+    h_lab("tokens_nan ", h_canon_tokens(&nan_tokens));
+}
+
+fn main() -> i32 {
+    let h: H = h_make();
+    h_section_a();
+    h_section_b(&h);
+    h_section_c(&h);
+    h_section_d(&h);
+    h_lab("done ", rc_lit("run_cmd"));
+    return 0;
+}

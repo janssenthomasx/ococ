@@ -1,0 +1,7 @@
+name = "run_cmd"
+deps = ["str_util", "json", "message", "mime", "model_ref"]
+entry = "src/run_cmd.sla"
+oracle = "lib/run_cmd.ml (+ lib/json.ml, lib/mime.ml, lib/model_ref.ml, lib/session.ml, lib/session_view.ml, lib/turn.ml; Message/Session_store/Session_deep/Sqlite_store/Message_json/Stream via deterministic stubs in tests/oracle_*.ml)"
+# Session/Message/Turn carried as in-port models; transport,
+# file table, validate_agent, clock/ids are injected host
+# faces. Turn.decode/of_sse/raw_of_payload not ported.

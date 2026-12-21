@@ -1,0 +1,4990 @@
+// Run_cmd -- SLA port of lib/run_cmd.ml (1604 lines, wt-sla-ac
+// bear-sla-ac 83651c6): [opencode run] wiring core. Argument
+// parsing (commands.ts [run] spec incl. did-you-mean, boolean
+// space values, short clusters, --server shape validation),
+// validate, merge_input / prepare_message, file attachment
+// preparation (base64, mime-by-extension, binary/UTF-8 sniff),
+// session target resolution (continue/session/fork/title/
+// archived), and rendering one streaming turn in default or
+// json format (step/tool/text/reasoning lines, structured
+// error, cancellation), plus run_args.
+//
+// Representation mappings:
+//   - OCaml string -> Str (str_util); lists -> Vec, order
+//     preserved; Hashtbl -> Vec of entries scanned by key
+//     (printed/slots/tool tables; iteration order is never
+//     observed in the original). Floats -> u64 IEEE bits.
+//   - options/target/request/outcome -> RcOptions/RcTarget/
+//     RcRequest/RcOutcome with has_* presence flags (format
+//     0=default 1=json; worktree_kind 0=none 1=unnamed
+//     2=named). parse returns RcParse { ok, options, error }.
+//   - Message.json -> Json (message crate); Json.t -> JsonT
+//     (json crate, json_t_to_string printer). json_of_message
+//     keeps run_cmd's own Float rule (integer and |f| < 2^53
+//     prints as int, else Printf "%.15g", exact below).
+//   - Message.t -> RcMessage (kind tag in lib/message.ml
+//     variant order); variant payloads that run_cmd never
+//     reads back (content, native, attachments, snapshot,
+//     retry, compaction/location/skill/shell fields) are
+//     carried as canonical payload_text computed by the
+//     rc_msg_* constructors, the session_cmd JSON-text
+//     pattern. Fields run_cmd / fork / record_turn_failure
+//     read (id, time_created, kind, text, agent, model,
+//     finish, cost, tokens, error, outcome, time_completed)
+//     are typed fields. Session.t -> RcSession (messages in
+//     chronological order; the original messages_rev list is
+//     its reverse, history identical). Turn.event -> RcEvent
+//     (kind tag), Turn fold -> RcTurn transcribed from
+//     lib/turn.ml reduce/complete/tokens_of_usage (the fold
+//     is a dependency of execute, modelled here so execute
+//     is whole; Turn.decode/of_sse/raw_of_payload are not
+//     on the run_cmd path and are not ported).
+//
+// Host faces (two-phase, never fabricated), all in RcState:
+//   - Session_store: in-memory store model (get/create/list
+//     with parent inheritance, root/directory/archived
+//     filter, Desc updated/id order, limit) transcribed
+//     from lib/session_store.ml; backend persistence,
+//     eviction and search are host. Session_deep fork_title
+//     / is_settled / copy_message and Session_view
+//     apply_execution are transcribed; repl_fork is a log
+//     face: rc_fork_session(state, idx, has_db) appends the
+//     (source,target,through_seq) it would pass, with
+//     through_seq from the scripted sqlite_seq table
+//     (Sqlite_store.message_seq face; no SQL runs here).
+//   - Filesystem: prepare_file reads the scripted file
+//     table (path -> kind/size/bytes; kind 1 = directory or
+//     special, kind 2 = regular but unreadable, mirroring
+//     the Exit path prepare_files maps to "File not found").
+//     No real file is opened. Size is the stat size (a
+//     >10MiB entry needs no bytes); content is bytes.
+//   - Transport: scripted RcEvent queue + result; every
+//     request is appended to transport.queue.call_log.calls. The
+//     script may park a structured error / set cancelled
+//     before returning, as the cli transport does.
+//     validate_agent is a scripted rule table (default Ok).
+//   - Clock / ids injected: state.core.clock starts at
+//     1700000000000 and advances 1000 per now_ms call, ids
+//     are msg_000001.../ses_000001... (Message.create_id /
+//     create_session_id / now_ms faces; call order and count
+//     mirror the original, incl. Turn fold and Session
+//     touch/add_message). Sink stdout/stderr append chunks
+//     to state; is_tty is an execute parameter. Directory
+//     is an execute parameter (Sys.getcwd default is host).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../message/src/message.sla"
+@import "../../mime/src/mime.sla"
+@import "../../model_ref/src/model_ref.sla"
+
+// ---------- small helpers ----------
+
+fn rc_lit(s: string) -> Str { return str_from_string(s); }
+fn rc_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn rc_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn rc_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+fn rc_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(a, b), c), d), e);
+}
+
+fn rc_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rc_contains_sub(hay: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if hay.len < needle.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= hay.len {
+        if str_equal(str_sub(hay, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.trim: strips ' ', '\t', '\n', '\012', '\r'.
+fn rc_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len {
+        let b: i64 = str_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { lo = lo + 1; }
+        else { break; };
+    }
+    let hi: u64 = s.len;
+    while hi > lo {
+        let b: i64 = str_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { hi = hi - 1; }
+        else { break; };
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// OCaml Printf %S (see ai_job_outcomes ocaml_quote_s).
+fn rc_quote_s(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b < 32 || b >= 127 {
+            out.push(92);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn rc_join_strs(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = rc_lit("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_clone_strs(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    return out;
+}
+
+fn rc_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rc_lit(a));
+    return out;
+}
+
+fn rc_bytes_str(bytes: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bytes) { out.push(bytes[i] as u8); i = i + 1; }
+    return str_from_vec(out);
+}
+
+// ANSI / UI glyphs by byte (ESC [ 9 0 m etc; check mark
+// U+2717, gear U+2699, middle dot U+00B7).
+fn rc_text_dim() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(27); b.push(91); b.push(57); b.push(48); b.push(109);
+    return rc_bytes_str(&b);
+}
+fn rc_text_normal() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(27); b.push(91); b.push(48); b.push(109);
+    return rc_bytes_str(&b);
+}
+fn rc_text_warning_bold() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(27); b.push(91); b.push(57); b.push(51); b.push(109);
+    b.push(27); b.push(91); b.push(49); b.push(109);
+    return rc_bytes_str(&b);
+}
+fn rc_text_danger_bold() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(27); b.push(91); b.push(57); b.push(49); b.push(109);
+    b.push(27); b.push(91); b.push(49); b.push(109);
+    return rc_bytes_str(&b);
+}
+fn rc_esc_italic() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(27); b.push(91); b.push(51); b.push(109);
+    return rc_bytes_str(&b);
+}
+fn rc_glyph_check() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(226); b.push(156); b.push(151);
+    return rc_bytes_str(&b);
+}
+fn rc_glyph_gear() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(226); b.push(154); b.push(153);
+    return rc_bytes_str(&b);
+}
+fn rc_glyph_dot() -> Str {
+    let b: Vec<i64> = Vec::new();
+    b.push(194); b.push(183);
+    return rc_bytes_str(&b);
+}
+
+// ---------- float text (json_of_message Float rule) ----------
+
+// Float.is_integer: finite and integer-valued.
+fn rc_is_integer_bits(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    if exp == 2047 { return false; };
+    let f: f64 = f64_from_bits(bits);
+    let mag: f64 = if f < 0.0 { 0.0 - f } else { f };
+    if mag >= 4503599627370496.0 { return true; };
+    let n: i64 = f as i64;
+    return (n as f64) == f;
+}
+
+// OCaml int_of_float (63-bit wrap; NaN / |f| >= 2^63 -> 0).
+fn rc_int_of_float_bits(bits: u64) -> i64 {
+    let f: f64 = f64_from_bits(bits);
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    return (t << 1) >> 1;
+}
+
+fn rc_u64_s(n: u64) -> Str { return str_from_string(format("{}", n)); }
+
+// Exact decimal expansion via base-2^32 bignum (the
+// free_models %.15g pattern, rc_ prefixed): value =
+// digits * 10^(exp10 - len + 1).
+struct RcDecExp {
+    digits: Str,
+    exp10: i64,
+}
+
+fn rc_bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+struct RcDivMod {
+    q: Vec<u32>,
+    r: u32,
+}
+
+fn rc_bn_divmod_small(b: &Vec<u32>, d: u32) -> RcDivMod {
+    let q: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) { q.push(0); i = i + 1; };
+    let rem: u64 = 0;
+    let j: i64 = len(b) - 1;
+    while j >= 0 {
+        let cur: u64 = (rem << 32) | (b[j] as u64);
+        q[j] = (cur / (d as u64)) as u32;
+        rem = cur % (d as u64);
+        j = j - 1;
+    }
+    let top: i64 = len(q);
+    while top > 1 && q[top - 1] == 0 { top = top - 1; };
+    let out: Vec<u32> = Vec::new();
+    let k: i64 = 0;
+    while k < top { out.push(q[k]); k = k + 1; };
+    return RcDivMod { q: out, r: rem as u32 };
+}
+
+fn rc_bn_decimal_digits(b: &Vec<u32>) -> Str {
+    let work: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) { work.push(b[i]); i = i + 1; };
+    let chunks: Vec<u32> = Vec::new();
+    let done: bool = false;
+    while !done {
+        let dm: RcDivMod = rc_bn_divmod_small(&work, 1000000000);
+        chunks.push(dm.r);
+        work = dm.q;
+        let zero: bool = true;
+        let k: i64 = 0;
+        while k < len(work) {
+            if work[k] != 0 { zero = false; };
+            k = k + 1;
+        }
+        if zero { done = true; };
+    }
+    let out: Str = rc_lit("");
+    let j: i64 = len(chunks) - 1;
+    while j >= 0 {
+        if j == len(chunks) - 1 {
+            out = str_cat(out, rc_u64_s(chunks[j] as u64));
+        } else {
+            let part: Str = rc_u64_s(chunks[j] as u64);
+            let pad: u64 = 9 - part.len;
+            let z: u64 = 0;
+            while z < pad { out = str_cat(out, rc_lit("0")); z = z + 1; };
+            out = str_cat(out, part);
+        };
+        j = j - 1;
+    }
+    return out;
+}
+
+fn rc_exact_decimal(bits: u64) -> RcDecExp {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = frac;
+    let e2: i64 = 0;
+    if exp_field == 0 {
+        e2 = -1074;
+    } else {
+        m = frac + 4503599627370496;
+        e2 = (exp_field as i64) - 1075;
+    };
+    let bn: Vec<u32> = Vec::new();
+    bn.push((m & 4294967295) as u32);
+    bn.push((m >> 32) as u32);
+    if e2 >= 0 {
+        let i: i64 = 0;
+        while i < e2 { rc_bn_mul_small(&bn, 2); i = i + 1; };
+        let digits: Str = rc_bn_decimal_digits(&bn);
+        return RcDecExp { digits: digits, exp10: (digits.len as i64) - 1 };
+    };
+    let i: i64 = 0;
+    while i < 0 - e2 { rc_bn_mul_small(&bn, 5); i = i + 1; };
+    let digits: Str = rc_bn_decimal_digits(&bn);
+    return RcDecExp { digits: digits, exp10: (digits.len as i64) - 1 + e2 };
+}
+
+fn rc_round15(digits: Str, exp10: i64) -> RcDecExp {
+    if digits.len <= 15 {
+        let out: Str = digits;
+        while out.len < 15 { out = str_cat(out, rc_lit("0")); };
+        return RcDecExp { digits: out, exp10: exp10 };
+    };
+    let keep: Str = str_sub(digits, 0, 15);
+    let first_dropped: i64 = str_byte(digits, 15);
+    let up: bool = false;
+    if first_dropped > 53 { up = true; };
+    if first_dropped == 53 {
+        let rest_nonzero: bool = false;
+        let i: u64 = 16;
+        while i < digits.len {
+            if str_byte(digits, i) != 48 { rest_nonzero = true; };
+            i = i + 1;
+        }
+        if rest_nonzero { up = true; }
+        else if str_byte(keep, 14) % 2 == 1 { up = true; };
+    };
+    if !up { return RcDecExp { digits: keep, exp10: exp10 }; };
+    let buf: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < 15 { buf.push(str_byte(keep, i) as u8); i = i + 1; };
+    let pos: i64 = 14;
+    let carry: bool = true;
+    while pos >= 0 && carry {
+        if buf[pos] == 57 {
+            buf[pos] = 48;
+            pos = pos - 1;
+        } else {
+            buf[pos] = buf[pos] + 1;
+            carry = false;
+        };
+    }
+    if carry {
+        return RcDecExp { digits: rc_lit("100000000000000"), exp10: exp10 + 1 };
+    };
+    return RcDecExp { digits: str_from_vec(buf), exp10: exp10 };
+}
+
+fn rc_trim_frac_zeros(digits: Str) -> Str {
+    let stop: u64 = digits.len;
+    while stop > 1 && str_byte(digits, stop - 1) == 48 { stop = stop - 1; };
+    return str_sub(digits, 0, stop);
+}
+
+// Printf "%.15g" for a finite nonzero value given as bits.
+fn rc_format_g15(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let de: RcDecExp = rc_exact_decimal(bits);
+    let r: RcDecExp = rc_round15(de.digits, de.exp10);
+    let digits: Str = r.digits;
+    let x: i64 = r.exp10;
+    let out: Str = rc_lit("");
+    if neg { out = str_cat(out, rc_lit("-")); };
+    if x < -4 || x >= 15 {
+        out = str_cat(out, str_sub(digits, 0, 1));
+        let frac: Str = rc_trim_frac_zeros(str_sub(digits, 1, 14));
+        if frac.len > 0 && !(frac.len == 1 && str_byte(frac, 0) == 48) {
+            out = str_cat(out, rc_lit("."));
+            out = str_cat(out, frac);
+        };
+        out = str_cat(out, rc_lit("e"));
+        if x < 0 { out = str_cat(out, rc_lit("-")); }
+        else { out = str_cat(out, rc_lit("+")); };
+        let ax: u64 = 0;
+        if x < 0 { ax = (0 - x) as u64; } else { ax = x as u64; };
+        if ax < 10 { out = str_cat(out, rc_lit("0")); };
+        out = str_cat(out, rc_u64_s(ax));
+        return out;
+    };
+    if x >= 0 {
+        let int_len: u64 = (x + 1) as u64;
+        out = str_cat(out, str_sub(digits, 0, int_len));
+        let frac: Str = rc_trim_frac_zeros(
+            str_sub(digits, int_len, 15 - int_len));
+        if frac.len > 0 && !(frac.len == 1 && str_byte(frac, 0) == 48) {
+            out = str_cat(out, rc_lit("."));
+            out = str_cat(out, frac);
+        };
+        return out;
+    };
+    out = str_cat(out, rc_lit("0."));
+    let zeros: u64 = (0 - x - 1) as u64;
+    let i: u64 = 0;
+    while i < zeros { out = str_cat(out, rc_lit("0")); i = i + 1; };
+    out = str_cat(out, rc_trim_frac_zeros(digits));
+    return out;
+}
+
+// run_cmd json_of_message Float arm: integer-valued with
+// |f| < 9.007199254740992e15 prints as int, else "%.15g"
+// (glibc inf/nan spellings, signed nan).
+fn rc_float_number_text(bits: u64) -> Str {
+    let x: f64 = f64_from_bits(bits);
+    if x != x {
+        if (bits >> 63) == 1 { return rc_lit("-nan"); };
+        return rc_lit("nan");
+    };
+    if x > 1.7976931348623157e308 { return rc_lit("inf"); };
+    if x < -1.7976931348623157e308 { return rc_lit("-inf"); };
+    let ax: f64 = if x < 0.0 { 0.0 - x } else { x };
+    if rc_is_integer_bits(bits) && ax < 9007199254740992.0 {
+        return rc_i64_s(rc_int_of_float_bits(bits));
+    };
+    if ax == 0.0 { return rc_lit("0"); };
+    return rc_format_g15(bits);
+}
+
+// Printf "%g" (Turn.json_text Float arm), via exact %.6g
+// rounding of the exact decimal expansion.
+fn rc_format_g6(bits: u64) -> Str {
+    let x: f64 = f64_from_bits(bits);
+    if x != x {
+        if (bits >> 63) == 1 { return rc_lit("-nan"); };
+        return rc_lit("nan");
+    };
+    if x > 1.7976931348623157e308 { return rc_lit("inf"); };
+    if x < -1.7976931348623157e308 { return rc_lit("-inf"); };
+    if x == 0.0 {
+        if (bits >> 63) == 1 { return rc_lit("-0"); };
+        return rc_lit("0");
+    };
+    // Round exact digits to 6 significant digits, ties to even.
+    let de: RcDecExp = rc_exact_decimal(bits);
+    let digits_in: Str = de.digits;
+    let exp10: i64 = de.exp10;
+    let keep_len: u64 = 6;
+    let digits: Str = rc_lit("");
+    if digits_in.len <= keep_len {
+        digits = digits_in;
+        while digits.len < keep_len { digits = str_cat(digits, rc_lit("0")); };
+    } else {
+        let keep: Str = str_sub(digits_in, 0, keep_len);
+        let first: i64 = str_byte(digits_in, keep_len);
+        let up: bool = false;
+        if first > 53 { up = true; };
+        if first == 53 {
+            let rest: bool = false;
+            let i: u64 = keep_len + 1;
+            while i < digits_in.len {
+                if str_byte(digits_in, i) != 48 { rest = true; };
+                i = i + 1;
+            }
+            if rest { up = true; }
+            else if str_byte(keep, keep_len - 1) % 2 == 1 { up = true; };
+        };
+        if !up {
+            digits = keep;
+        } else {
+            let buf: Vec<u8> = Vec::new();
+            let i: u64 = 0;
+            while i < keep_len {
+                buf.push(str_byte(keep, i) as u8);
+                i = i + 1;
+            };
+            let pos: i64 = (keep_len as i64) - 1;
+            let carry: bool = true;
+            while pos >= 0 && carry {
+                if buf[pos] == 57 { buf[pos] = 48; pos = pos - 1; }
+                else { buf[pos] = buf[pos] + 1; carry = false; };
+            }
+            if carry {
+                digits = rc_lit("100000");
+                exp10 = exp10 + 1;
+            } else {
+                digits = str_from_vec(buf);
+            };
+        };
+    };
+    let neg: bool = (bits >> 63) == 1;
+    let out: Str = rc_lit("");
+    if neg { out = str_cat(out, rc_lit("-")); };
+    let x_exp: i64 = exp10;
+    if x_exp < -4 || x_exp >= 6 {
+        out = str_cat(out, str_sub(digits, 0, 1));
+        let frac: Str = rc_trim_frac_zeros(str_sub(digits, 1, 5));
+        if frac.len > 0 && !(frac.len == 1 && str_byte(frac, 0) == 48) {
+            out = str_cat(out, rc_lit("."));
+            out = str_cat(out, frac);
+        };
+        out = str_cat(out, rc_lit("e"));
+        if x_exp < 0 { out = str_cat(out, rc_lit("-")); }
+        else { out = str_cat(out, rc_lit("+")); };
+        let ax: u64 = 0;
+        if x_exp < 0 { ax = (0 - x_exp) as u64; } else { ax = x_exp as u64; };
+        if ax < 10 { out = str_cat(out, rc_lit("0")); };
+        out = str_cat(out, rc_u64_s(ax));
+        return out;
+    };
+    if x_exp >= 0 {
+        let int_len: u64 = (x_exp + 1) as u64;
+        out = str_cat(out, str_sub(digits, 0, int_len));
+        let frac: Str = rc_trim_frac_zeros(
+            str_sub(digits, int_len, keep_len - int_len));
+        if frac.len > 0 && !(frac.len == 1 && str_byte(frac, 0) == 48) {
+            out = str_cat(out, rc_lit("."));
+            out = str_cat(out, frac);
+        };
+        return out;
+    };
+    out = str_cat(out, rc_lit("0."));
+    let zeros: u64 = (0 - x_exp - 1) as u64;
+    let i: u64 = 0;
+    while i < zeros { out = str_cat(out, rc_lit("0")); i = i + 1; };
+    out = str_cat(out, rc_trim_frac_zeros(digits));
+    return out;
+}
+
+// ---------- options / argument parsing ----------
+
+struct RcOptions {
+    message: Vec<Str>,
+    continue_: bool,
+    has_session: bool,
+    session: Str,
+    fork: bool,
+    worktree_kind: i64,
+    worktree_name: Str,
+    has_model: bool,
+    model: Str,
+    has_agent: bool,
+    agent: Str,
+    format: i64,
+    files: Vec<Str>,
+    has_title: bool,
+    title: Str,
+    archived: bool,
+    thinking: bool,
+    auto: bool,
+    standalone: bool,
+    has_server: bool,
+    server: Str,
+}
+
+fn rc_default_options() -> RcOptions {
+    return RcOptions {
+        message: Vec::new(),
+        continue_: false,
+        has_session: false,
+        session: rc_lit(""),
+        fork: false,
+        worktree_kind: 0,
+        worktree_name: rc_lit(""),
+        has_model: false,
+        model: rc_lit(""),
+        has_agent: false,
+        agent: rc_lit(""),
+        format: 0,
+        files: Vec::new(),
+        has_title: false,
+        title: rc_lit(""),
+        archived: false,
+        thinking: false,
+        auto: false,
+        standalone: false,
+        has_server: false,
+        server: rc_lit(""),
+    };
+}
+
+fn rc_clone_options(o: &RcOptions) -> RcOptions {
+    return RcOptions {
+        message: rc_clone_strs(&o.message),
+        continue_: o.continue_,
+        has_session: o.has_session,
+        session: o.session,
+        fork: o.fork,
+        worktree_kind: o.worktree_kind,
+        worktree_name: o.worktree_name,
+        has_model: o.has_model,
+        model: o.model,
+        has_agent: o.has_agent,
+        agent: o.agent,
+        format: o.format,
+        files: rc_clone_strs(&o.files),
+        has_title: o.has_title,
+        title: o.title,
+        archived: o.archived,
+        thinking: o.thinking,
+        auto: o.auto,
+        standalone: o.standalone,
+        has_server: o.has_server,
+        server: o.server,
+    };
+}
+
+struct RcParse {
+    ok: bool,
+    options: RcOptions,
+    error: Str,
+}
+
+fn rc_split_eq(arg: Str) -> RcPairStr {
+    let idx: i64 = str_find_byte(arg, 0, 61);
+    if idx > 0 {
+        return RcPairStr {
+            a: str_sub(arg, 0, idx as u64),
+            b: str_sub(arg, (idx + 1) as u64, arg.len - (idx + 1) as u64),
+            has_b: true,
+        };
+    };
+    return RcPairStr { a: arg, b: rc_lit(""), has_b: false };
+}
+
+struct RcPairStr {
+    a: Str,
+    b: Str,
+    has_b: bool,
+}
+
+fn rc_bool_expected() -> Str {
+    return rc_lit(
+        "\"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \"0\" | \"n\"");
+}
+
+// -1 none, 0 false, 1 true.
+fn rc_bool_of_string_opt(s: Str) -> i64 {
+    if str_equal(s, rc_lit("true")) || str_equal(s, rc_lit("yes"))
+        || str_equal(s, rc_lit("on")) || str_equal(s, rc_lit("1"))
+        || str_equal(s, rc_lit("y")) { return 1; };
+    if str_equal(s, rc_lit("false")) || str_equal(s, rc_lit("no"))
+        || str_equal(s, rc_lit("off")) || str_equal(s, rc_lit("0"))
+        || str_equal(s, rc_lit("n")) { return 0; };
+    return -1;
+}
+
+fn rc_flag_like(token: Str) -> bool {
+    if token.len <= 1 { return false; };
+    if str_byte(token, 0) != 45 { return false; };
+    let c: i64 = str_byte(token, 1);
+    return c == 45 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
+
+fn rc_negative_numeric(token: Str) -> bool {
+    let n: u64 = token.len;
+    if n < 2 || str_byte(token, 0) != 45 { return false; };
+    let int_end: u64 = 1;
+    while int_end < n {
+        let c: i64 = str_byte(token, int_end);
+        if c >= 48 && c <= 57 { int_end = int_end + 1; } else { break; };
+    }
+    let mantissa_end: u64 = 0;
+    let ok: bool = false;
+    if int_end > 1 {
+        if int_end < n && str_byte(token, int_end) == 46 {
+            let e: u64 = int_end + 1;
+            while e < n {
+                let c: i64 = str_byte(token, e);
+                if c >= 48 && c <= 57 { e = e + 1; } else { break; };
+            }
+            mantissa_end = e;
+            ok = true;
+        } else {
+            mantissa_end = int_end;
+            ok = true;
+        };
+    } else if str_byte(token, 1) == 46 {
+        let e: u64 = 2;
+        while e < n {
+            let c: i64 = str_byte(token, e);
+            if c >= 48 && c <= 57 { e = e + 1; } else { break; };
+        }
+        mantissa_end = e;
+        ok = e > 2;
+    } else {
+        mantissa_end = 1;
+        ok = false;
+    };
+    if !ok { return false; };
+    if mantissa_end == n { return true; };
+    let c: i64 = str_byte(token, mantissa_end);
+    if c == 101 || c == 69 {
+        let j: u64 = mantissa_end + 1;
+        if j < n {
+            let s: i64 = str_byte(token, j);
+            if s == 43 || s == 45 { j = j + 1; };
+        };
+        let e: u64 = j;
+        while e < n {
+            let d: i64 = str_byte(token, e);
+            if d >= 48 && d <= 57 { e = e + 1; } else { break; };
+        }
+        return e > j && e == n;
+    };
+    return false;
+}
+
+fn rc_run_candidates() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rc_lit("--continue"));
+    out.push(rc_lit("-c"));
+    out.push(rc_lit("--session"));
+    out.push(rc_lit("-s"));
+    out.push(rc_lit("--fork"));
+    out.push(rc_lit("--worktree"));
+    out.push(rc_lit("-w"));
+    out.push(rc_lit("--model"));
+    out.push(rc_lit("-m"));
+    out.push(rc_lit("--agent"));
+    out.push(rc_lit("--format"));
+    out.push(rc_lit("--file"));
+    out.push(rc_lit("-f"));
+    out.push(rc_lit("--title"));
+    out.push(rc_lit("--archived"));
+    out.push(rc_lit("--thinking"));
+    out.push(rc_lit("--auto"));
+    return out;
+}
+
+fn rc_levenshtein(a: Str, b: Str) -> i64 {
+    let la: i64 = a.len as i64;
+    let lb: i64 = b.len as i64;
+    let prev: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j <= lb { prev.push(j); j = j + 1; };
+    let i: i64 = 1;
+    while i <= la {
+        let cur: Vec<i64> = Vec::new();
+        cur.push(i);
+        let k: i64 = 1;
+        while k <= lb {
+            let cost: i64 = 1;
+            if str_byte(a, (i - 1) as u64) == str_byte(b, (k - 1) as u64) {
+                cost = 0;
+            };
+            let best: i64 = prev[k] + 1;
+            if cur[k - 1] + 1 < best { best = cur[k - 1] + 1; };
+            if prev[k - 1] + cost < best { best = prev[k - 1] + cost; };
+            cur.push(best);
+            k = k + 1;
+        }
+        let m: i64 = 0;
+        while m <= lb { prev[m] = cur[m]; m = m + 1; };
+        i = i + 1;
+    }
+    return prev[lb];
+}
+
+fn rc_strip_dashes(name: Str) -> Str {
+    let i: u64 = 0;
+    while i < name.len && str_byte(name, i) == 45 { i = i + 1; };
+    return str_sub(name, i, name.len - i);
+}
+
+fn rc_unrecognized(name: Str) -> Str {
+    let target: Str = rc_strip_dashes(name);
+    let candidates: Vec<Str> = rc_run_candidates();
+    let best: i64 = 4611686018427387903;
+    let i: i64 = 0;
+    while i < len(candidates) {
+        let d: i64 = rc_levenshtein(
+            target, rc_strip_dashes(candidates[i]));
+        if d < best { best = d; };
+        i = i + 1;
+    }
+    let found: Vec<Str> = Vec::new();
+    if best <= 2 {
+        let k: i64 = 0;
+        while k < len(candidates) {
+            let d: i64 = rc_levenshtein(
+                target, rc_strip_dashes(candidates[k]));
+            if d == best { found.push(candidates[k]); };
+            k = k + 1;
+        }
+    };
+    let head: Str = rc_cat3(
+        rc_lit("Unrecognized flag: "), name,
+        rc_lit(" in command opencode run"));
+    if len(found) == 0 { return head; };
+    let lines: Vec<Str> = Vec::new();
+    let m: i64 = 0;
+    while m < len(found) {
+        lines.push(str_cat(rc_lit("    "), found[m]));
+        m = m + 1;
+    }
+    return rc_cat3(head, rc_lit("\n\n  Did you mean this?\n"),
+                   rc_join_strs(&lines, rc_lit("\n")));
+}
+
+fn rc_format_errors(errors: &Vec<Str>) -> Str {
+    if len(errors) == 1 {
+        return str_cat(rc_lit("\n  "), errors[0]);
+    };
+    return str_cat(rc_lit("S\n  "),
+                   rc_join_strs(errors, rc_lit("\n  ")));
+}
+
+struct RcCount {
+    name: Str,
+    n: i64,
+}
+
+struct RcParseCtx {
+    opts: Vec<RcOptions>,
+    message: Vec<Str>,
+    errors: Vec<Str>,
+    validation: Vec<Str>,
+    counts: Vec<RcCount>,
+}
+
+fn rc_parse_count(ctx: &RcParseCtx, canonical: Str) {
+    let n: i64 = 1;
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(ctx.counts) {
+        if str_equal(ctx.counts[i].name, canonical) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        n = ctx.counts[found].n + 1;
+        ctx.counts[found].n = n;
+    } else {
+        ctx.counts.push(RcCount { name: canonical, n: 1 });
+    };
+    if n == 2 && !str_equal(canonical, rc_lit("--file")) {
+        ctx.validation.push(rc_cat3(
+            rc_lit("Invalid value for flag "), canonical,
+            rc_lit(": \"2 occurrences\". Expected: at most 1 value")));
+    };
+}
+
+fn rc_expected_of(canonical: Str) -> Str {
+    if str_equal(canonical, rc_lit("--format")) {
+        return rc_lit("default | json");
+    };
+    if str_equal(canonical, rc_lit("--log-level")) {
+        return rc_lit(
+            "all | trace | debug | info | warn | warning | error | fatal | none");
+    };
+    if str_equal(canonical, rc_lit("--completions")) {
+        return rc_lit("bash | zsh | fish | powershell | sh | pwsh");
+    };
+    return rc_lit("string");
+}
+
+fn rc_parse_missing(ctx: &RcParseCtx, canonical: Str) {
+    ctx.errors.push(rc_cat4(
+        rc_lit("Missing value for flag "), canonical,
+        rc_lit(". Expected: "), rc_expected_of(canonical)));
+}
+
+fn rc_apply_bool(ctx: &RcParseCtx, canonical: Str, value: bool) {
+    if str_equal(canonical, rc_lit("--continue")) {
+        ctx.opts[0].continue_ = value;
+    } else if str_equal(canonical, rc_lit("--fork")) {
+        ctx.opts[0].fork = value;
+    } else if str_equal(canonical, rc_lit("--archived")) {
+        ctx.opts[0].archived = value;
+    } else if str_equal(canonical, rc_lit("--thinking")) {
+        ctx.opts[0].thinking = value;
+    } else if str_equal(canonical, rc_lit("--auto"))
+        || str_equal(canonical, rc_lit("--yolo"))
+        || str_equal(canonical, rc_lit("--dangerously-skip-permissions")) {
+        ctx.opts[0].auto = ctx.opts[0].auto || value;
+    } else if str_equal(canonical, rc_lit("--standalone")) {
+        ctx.opts[0].standalone = value;
+    };
+}
+
+fn rc_server_valid(value: Str) -> bool {
+    let has_authority: bool = true;
+    let authority: Str = rc_lit("");
+    let colon: i64 = str_find_byte(value, 0, 58);
+    let is_url: bool = false;
+    if colon >= 0 && (colon + 2) < (value.len as i64) {
+        if str_equal(str_sub(value, (colon + 1) as u64, 2), rc_lit("//")) {
+            is_url = true;
+        };
+    };
+    if is_url {
+        let scheme: Str = str_sub(value, 0, colon as u64);
+        if !str_equal(scheme, rc_lit("http"))
+            && !str_equal(scheme, rc_lit("https")) {
+            has_authority = false;
+        } else {
+            let rest: Str = str_sub(
+                value, (colon + 3) as u64,
+                value.len - (colon + 3) as u64);
+            let slash: i64 = str_find_byte(rest, 0, 47);
+            if slash >= 0 {
+                authority = str_sub(rest, 0, slash as u64);
+            } else {
+                authority = rest;
+            };
+        };
+    } else {
+        let slash: i64 = str_find_byte(value, 0, 47);
+        if slash >= 0 {
+            authority = str_sub(value, 0, slash as u64);
+        } else {
+            authority = value;
+        };
+    };
+    let bad_char: bool = false;
+    let i: u64 = 0;
+    while i < value.len {
+        let c: i64 = str_byte(value, i);
+        if c == 32 || c == 9 || c == 10 || c == 64 { bad_char = true; };
+        i = i + 1;
+    }
+    if bad_char { return false; };
+    if !has_authority { return false; };
+    let host: Str = authority;
+    let hostname: Str = rc_lit("");
+    let has_port: bool = false;
+    let port: Str = rc_lit("");
+    if host.len > 0 && str_byte(host, 0) == 91 {
+        let close: i64 = str_find_byte(host, 0, 93);
+        if close >= 0 {
+            hostname = str_sub(host, 0, (close + 1) as u64);
+            if (close + 1) < (host.len as i64)
+                && str_byte(host, (close + 1) as u64) == 58 {
+                has_port = true;
+                port = str_sub(host, (close + 2) as u64,
+                               host.len - (close + 2) as u64);
+            } else if (close + 1) == (host.len as i64) {
+                has_port = false;
+            } else {
+                has_port = true;
+                port = rc_lit("");
+            };
+        } else {
+            hostname = host;
+            has_port = true;
+            port = rc_lit("");
+        };
+    } else {
+        let last_colon: i64 = -1;
+        let k: u64 = 0;
+        while k < host.len {
+            if str_byte(host, k) == 58 { last_colon = k as i64; };
+            k = k + 1;
+        }
+        if last_colon >= 0 {
+            hostname = str_sub(host, 0, last_colon as u64);
+            has_port = true;
+            port = str_sub(host, (last_colon + 1) as u64,
+                           host.len - (last_colon + 1) as u64);
+        } else {
+            hostname = host;
+            has_port = false;
+        };
+    };
+    if hostname.len == 0 { return false; };
+    let m: u64 = 0;
+    while m < hostname.len {
+        let c: i64 = str_byte(hostname, m);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+            || c == 91 || c == 93 || c == 58;
+        if !ok { return false; };
+        m = m + 1;
+    }
+    if !has_port { return true; };
+    if port.len == 0 { return false; };
+    let p: u64 = 0;
+    while p < port.len {
+        let c: i64 = str_byte(port, p);
+        if c < 48 || c > 57 { return false; };
+        p = p + 1;
+    }
+    return true;
+}
+
+fn rc_apply_value(ctx: &RcParseCtx, canonical: Str, value: Str) {
+    if str_equal(canonical, rc_lit("--session")) {
+        ctx.opts[0].has_session = true;
+        ctx.opts[0].session = value;
+    } else if str_equal(canonical, rc_lit("--model")) {
+        ctx.opts[0].has_model = true;
+        ctx.opts[0].model = value;
+    } else if str_equal(canonical, rc_lit("--agent")) {
+        ctx.opts[0].has_agent = true;
+        ctx.opts[0].agent = value;
+    } else if str_equal(canonical, rc_lit("--title")) {
+        ctx.opts[0].has_title = true;
+        ctx.opts[0].title = value;
+    } else if str_equal(canonical, rc_lit("--server")) {
+        if rc_server_valid(value) {
+            ctx.opts[0].has_server = true;
+            ctx.opts[0].server = value;
+        } else {
+            ctx.validation.push(rc_cat3(
+                rc_lit("Invalid value for flag --server: "),
+                rc_quote_s(value),
+                rc_lit(". Expected an http(s) server URL or a host such as example.com")));
+        };
+    } else if str_equal(canonical, rc_lit("--format")) {
+        if str_equal(value, rc_lit("default")) {
+            ctx.opts[0].format = 0;
+        } else if str_equal(value, rc_lit("json")) {
+            ctx.opts[0].format = 1;
+        } else {
+            ctx.validation.push(rc_cat3(
+                rc_lit("Invalid value for flag --format: "),
+                rc_quote_s(value),
+                rc_lit(". Expected: \"default\" | \"json\"")));
+        };
+    } else if str_equal(canonical, rc_lit("--log-level")) {
+        let ok: bool = false;
+        let choices: Vec<Str> = Vec::new();
+        choices.push(rc_lit("all"));
+        choices.push(rc_lit("trace"));
+        choices.push(rc_lit("debug"));
+        choices.push(rc_lit("info"));
+        choices.push(rc_lit("warn"));
+        choices.push(rc_lit("warning"));
+        choices.push(rc_lit("error"));
+        choices.push(rc_lit("fatal"));
+        choices.push(rc_lit("none"));
+        let i: i64 = 0;
+        while i < len(choices) {
+            if str_equal(value, choices[i]) { ok = true; };
+            i = i + 1;
+        }
+        if !ok {
+            ctx.validation.push(rc_cat3(
+                rc_lit("Invalid value for flag --log-level: "),
+                rc_quote_s(value),
+                rc_lit(". Expected: \"all\" | \"trace\" | \"debug\" | \"info\" | \"warn\" | \"warning\" | \"error\" | \"fatal\" | \"none\"")));
+        };
+    } else if str_equal(canonical, rc_lit("--completions")) {
+        let ok: bool = false;
+        let choices: Vec<Str> = Vec::new();
+        choices.push(rc_lit("bash"));
+        choices.push(rc_lit("zsh"));
+        choices.push(rc_lit("fish"));
+        choices.push(rc_lit("powershell"));
+        choices.push(rc_lit("sh"));
+        choices.push(rc_lit("pwsh"));
+        let i: i64 = 0;
+        while i < len(choices) {
+            if str_equal(value, choices[i]) { ok = true; };
+            i = i + 1;
+        }
+        if !ok {
+            ctx.validation.push(rc_cat3(
+                rc_lit("Invalid value for flag --completions: "),
+                rc_quote_s(value),
+                rc_lit(". Expected: \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \"pwsh\"")));
+        };
+    } else if str_equal(canonical, rc_lit("--file")) {
+        if len(ctx.opts[0].files) >= 100 {
+            ctx.validation.push(
+                rc_lit("--file can be specified at most 100 times"));
+        } else {
+            ctx.opts[0].files.push(value);
+        };
+    };
+}
+
+// Returns the next arg index.
+fn rc_bool_flag(ctx: &RcParseCtx, canonical: Str, negated: bool,
+                has_inline: bool, inline_value: Str,
+                args: &Vec<Str>, next: i64) -> i64 {
+    rc_parse_count(ctx, canonical);
+    let has_value: bool = has_inline;
+    let value: Str = inline_value;
+    let space_form: bool = false;
+    let rest: i64 = next;
+    if !has_inline && rest < len(args) {
+        if rc_bool_of_string_opt(args[rest]) >= 0 {
+            has_value = true;
+            value = args[rest];
+            space_form = true;
+            rest = rest + 1;
+        };
+    };
+    if !has_value {
+        rc_apply_bool(ctx, canonical, !negated);
+    } else if negated {
+        let suffix: Str = rc_lit("");
+        if !space_form { suffix = str_cat(rc_lit("="), value); };
+        ctx.errors.push(rc_cat5(
+            rc_cat4(rc_lit("Invalid value for flag "), canonical,
+                    rc_lit(": "), rc_quote_s(value)),
+            rc_lit(". Expected: omit the value and use --no-"),
+            str_sub(canonical, 2, canonical.len - 2),
+            suffix,
+            rc_cat3(rc_lit(" by itself to set "), canonical,
+                    rc_lit(" to false"))));
+    } else if value.len == 0 {
+        ctx.errors.push(rc_cat4(
+            rc_lit("Missing value for flag "), canonical,
+            rc_lit(". Expected "), rc_bool_expected()));
+    } else {
+        let parsed: i64 = rc_bool_of_string_opt(value);
+        if parsed >= 0 {
+            rc_apply_bool(ctx, canonical, parsed == 1);
+        } else {
+            ctx.validation.push(rc_cat5(
+                rc_lit("Invalid value for flag "), canonical,
+                rc_lit(": "), rc_quote_s(value),
+                rc_cat3(rc_lit(". Expected "), rc_bool_expected(),
+                        rc_lit(""))));
+        };
+    };
+    return rest;
+}
+
+fn rc_value_flag(ctx: &RcParseCtx, canonical: Str,
+                 has_inline: bool, inline_value: Str,
+                 args: &Vec<Str>, next: i64) -> i64 {
+    rc_parse_count(ctx, canonical);
+    if has_inline && inline_value.len == 0
+        && (str_equal(canonical, rc_lit("--format"))
+            || str_equal(canonical, rc_lit("--log-level"))
+            || str_equal(canonical, rc_lit("--completions"))) {
+        let expected: Str = rc_expected_of(canonical);
+        let parts: Vec<Str> = Vec::new();
+        let start: u64 = 0;
+        let i: u64 = 0;
+        while i <= expected.len {
+            if i == expected.len || str_byte(expected, i) == 124 {
+                parts.push(rc_quote_s(rc_trim(
+                    str_sub(expected, start, i - start))));
+                start = i + 1;
+            };
+            i = i + 1;
+        }
+        ctx.errors.push(rc_cat4(
+            rc_lit("Missing value for flag "), canonical,
+            rc_lit(". Expected: "),
+            rc_join_strs(&parts, rc_lit(" | "))));
+        return next;
+    };
+    if has_inline && inline_value.len == 0
+        && str_equal(canonical, rc_lit("--server")) {
+        ctx.errors.push(rc_lit(
+            "Missing value for flag --server. Expected an http(s) server URL or a host such as example.com"));
+        return next;
+    };
+    if has_inline {
+        rc_apply_value(ctx, canonical, inline_value);
+        return next;
+    };
+    if next < len(args) && !rc_flag_like(args[next]) {
+        rc_apply_value(ctx, canonical, args[next]);
+        return next + 1;
+    };
+    rc_parse_missing(ctx, canonical);
+    return next;
+}
+
+fn rc_worktree_flag(ctx: &RcParseCtx, has_inline: bool, inline_value: Str) {
+    rc_parse_count(ctx, rc_lit("--worktree"));
+    if has_inline && inline_value.len > 0 {
+        ctx.opts[0].worktree_kind = 2;
+        ctx.opts[0].worktree_name = inline_value;
+    } else {
+        ctx.opts[0].worktree_kind = 1;
+        ctx.opts[0].worktree_name = rc_lit("");
+    };
+}
+
+// "" when not a boolean flag.
+fn rc_bool_canonical(name: Str) -> Str {
+    if str_equal(name, rc_lit("--continue")) || str_equal(name, rc_lit("-c"))
+        || str_equal(name, rc_lit("--c")) { return rc_lit("--continue"); };
+    if str_equal(name, rc_lit("--fork")) { return rc_lit("--fork"); };
+    if str_equal(name, rc_lit("--archived")) { return rc_lit("--archived"); };
+    if str_equal(name, rc_lit("--thinking")) { return rc_lit("--thinking"); };
+    if str_equal(name, rc_lit("--auto")) { return rc_lit("--auto"); };
+    if str_equal(name, rc_lit("--yolo")) { return rc_lit("--yolo"); };
+    if str_equal(name, rc_lit("--dangerously-skip-permissions")) {
+        return rc_lit("--dangerously-skip-permissions");
+    };
+    if str_equal(name, rc_lit("--standalone")) {
+        return rc_lit("--standalone");
+    };
+    if str_equal(name, rc_lit("--print-logs")) {
+        return rc_lit("--print-logs");
+    };
+    if str_equal(name, rc_lit("--wizard")) { return rc_lit("--wizard"); };
+    return rc_lit("");
+}
+
+fn rc_value_canonical(name: Str) -> Str {
+    if str_equal(name, rc_lit("--session")) || str_equal(name, rc_lit("-s"))
+        || str_equal(name, rc_lit("--s")) { return rc_lit("--session"); };
+    if str_equal(name, rc_lit("--model")) || str_equal(name, rc_lit("-m"))
+        || str_equal(name, rc_lit("--m")) { return rc_lit("--model"); };
+    if str_equal(name, rc_lit("--agent")) { return rc_lit("--agent"); };
+    if str_equal(name, rc_lit("--title")) { return rc_lit("--title"); };
+    if str_equal(name, rc_lit("--server")) { return rc_lit("--server"); };
+    if str_equal(name, rc_lit("--log-level")) {
+        return rc_lit("--log-level");
+    };
+    if str_equal(name, rc_lit("--completions")) {
+        return rc_lit("--completions");
+    };
+    if str_equal(name, rc_lit("--format")) { return rc_lit("--format"); };
+    if str_equal(name, rc_lit("--file")) || str_equal(name, rc_lit("-f"))
+        || str_equal(name, rc_lit("--f")) { return rc_lit("--file"); };
+    return rc_lit("");
+}
+
+fn rc_parse(args: &Vec<Str>) -> RcParse {
+    let ctx: RcParseCtx = RcParseCtx {
+        opts: Vec::new(),
+        message: Vec::new(),
+        errors: Vec::new(),
+        validation: Vec::new(),
+        counts: Vec::new(),
+    };
+    ctx.opts.push(rc_default_options());
+    let idx: i64 = 0;
+    let terminated: bool = false;
+    while idx < len(args) && !terminated {
+        let arg: Str = args[idx];
+        if str_equal(arg, rc_lit("--")) {
+            let k: i64 = idx + 1;
+            while k < len(args) {
+                ctx.message.push(args[k]);
+                k = k + 1;
+            }
+            terminated = true;
+            idx = len(args);
+        } else {
+            let split: RcPairStr = rc_split_eq(arg);
+            let name: Str = split.a;
+            let has_inline: bool = split.has_b;
+            let inline_value: Str = split.b;
+            if name.len >= 2 && str_byte(name, 0) == 45
+                && str_byte(name, 1) == 45 {
+                let bool_c: Str = rc_bool_canonical(name);
+                let value_c: Str = rc_value_canonical(name);
+                if bool_c.len > 0 {
+                    idx = rc_bool_flag(&ctx, bool_c, false, has_inline,
+                                       inline_value, args, idx + 1);
+                } else if value_c.len > 0 {
+                    idx = rc_value_flag(&ctx, value_c, has_inline, inline_value,
+                                        args, idx + 1);
+                } else if str_equal(name, rc_lit("--worktree"))
+                    || str_equal(name, rc_lit("--w")) {
+                    rc_worktree_flag(&ctx, has_inline, inline_value);
+                    idx = idx + 1;
+                } else if name.len > 5
+                    && str_equal(str_sub(name, 0, 5), rc_lit("--no-"))
+                    && rc_bool_canonical(str_cat(
+                           rc_lit("--"),
+                           str_sub(name, 5, name.len - 5))).len > 0 {
+                    let canonical: Str = rc_bool_canonical(str_cat(
+                        rc_lit("--"), str_sub(name, 5, name.len - 5)));
+                    idx = rc_bool_flag(&ctx, canonical, true, has_inline,
+                                       inline_value, args, idx + 1);
+                } else {
+                    ctx.errors.push(rc_unrecognized(name));
+                    idx = idx + 1;
+                };
+            } else if rc_negative_numeric(arg) {
+                ctx.message.push(arg);
+                idx = idx + 1;
+            } else if name.len > 1 && str_byte(name, 0) == 45 {
+                // Short cluster: chars of name[1..].
+                let ci: u64 = 1;
+                let next_idx: i64 = idx + 1;
+                let cluster_done: bool = false;
+                while ci < name.len && !cluster_done {
+                    let ch: i64 = str_byte(name, ci);
+                    let short: Str = str_cat(
+                        rc_lit("-"), str_sub(name, ci, 1));
+                    let is_last: bool = ci + 1 == name.len;
+                    if is_last {
+                        let bool_c: Str = rc_bool_canonical(short);
+                        let value_c: Str = rc_value_canonical(short);
+                        if bool_c.len > 0 {
+                            next_idx = rc_bool_flag(
+                                &ctx, bool_c, false, has_inline, inline_value,
+                                args, idx + 1);
+                        } else if value_c.len > 0 {
+                            next_idx = rc_value_flag(
+                                &ctx, value_c, has_inline, inline_value,
+                                args, idx + 1);
+                        } else if ch == 119 {
+                            rc_worktree_flag(&ctx, has_inline, inline_value);
+                        } else if ch == 104 || ch == 118 {
+                        } else {
+                            ctx.errors.push(rc_unrecognized(short));
+                        };
+                        cluster_done = true;
+                    } else {
+                        let bool_c: Str = rc_bool_canonical(short);
+                        let value_c: Str = rc_value_canonical(short);
+                        if bool_c.len > 0 {
+                            rc_parse_count(&ctx, bool_c);
+                            rc_apply_bool(&ctx, bool_c, true);
+                        } else if value_c.len > 0 {
+                            rc_parse_count(&ctx, value_c);
+                            rc_parse_missing(&ctx, value_c);
+                        } else if ch == 119 {
+                            rc_parse_count(&ctx, rc_lit("--worktree"));
+                            ctx.opts[0].worktree_kind = 1;
+                            ctx.opts[0].worktree_name = rc_lit("");
+                        } else if ch == 104 || ch == 118 {
+                        } else {
+                            ctx.errors.push(rc_unrecognized(short));
+                        };
+                        ci = ci + 1;
+                    };
+                }
+                idx = next_idx;
+            } else {
+                ctx.message.push(arg);
+                idx = idx + 1;
+            };
+        };
+    }
+    if len(ctx.errors) == 0 && len(ctx.validation) == 0 {
+        let options: RcOptions = rc_clone_options(&ctx.opts[0]);
+        options.message = rc_clone_strs(&ctx.message);
+        return RcParse { ok: true, options: options, error: rc_lit("") };
+    };
+    if len(ctx.errors) == 0 {
+        let one: Vec<Str> = Vec::new();
+        one.push(ctx.validation[0]);
+        return RcParse {
+            ok: false,
+            options: rc_default_options(),
+            error: rc_format_errors(&one),
+        };
+    };
+    return RcParse {
+        ok: false,
+        options: rc_default_options(),
+        error: rc_format_errors(&ctx.errors),
+    };
+}
+
+// ---------- validate / message preparation ----------
+
+struct RcUnitResult {
+    ok: bool,
+    error: Str,
+}
+
+fn rc_validate(options: &RcOptions) -> RcUnitResult {
+    if options.has_server && options.standalone {
+        return RcUnitResult {
+            ok: false,
+            error: rc_lit("--server and --standalone cannot be combined"),
+        };
+    };
+    if options.fork && !options.continue_
+        && (!options.has_session || options.session.len == 0) {
+        return RcUnitResult {
+            ok: false,
+            error: rc_lit("--fork requires --continue or --session"),
+        };
+    };
+    if options.worktree_kind != 0
+        && (options.continue_
+            || (options.has_session && options.session.len > 0)) {
+        return RcUnitResult {
+            ok: false,
+            error: rc_lit("--worktree starts a new session and cannot be combined with --continue or --session"),
+        };
+    };
+    return RcUnitResult { ok: true, error: rc_lit("") };
+}
+
+struct RcOptStr {
+    has: bool,
+    value: Str,
+}
+
+fn rc_merge_input(has_message: bool, message: Str,
+                  has_piped: bool, piped: Str) -> RcOptStr {
+    if !has_message {
+        if has_piped && piped.len == 0 {
+            return RcOptStr { has: false, value: rc_lit("") };
+        };
+        return RcOptStr { has: has_piped, value: piped };
+    };
+    if !has_piped {
+        return RcOptStr { has: true, value: message };
+    };
+    return RcOptStr {
+        has: true,
+        value: rc_cat3(message, rc_lit("\n"), piped),
+    };
+}
+
+struct RcStrResult {
+    ok: bool,
+    value: Str,
+    error: Str,
+}
+
+fn rc_prepare_message(options: &RcOptions,
+                      has_piped: bool, piped: Str) -> RcStrResult {
+    let joined: Str = rc_join_strs(&options.message, rc_lit(" "));
+    let merged: RcOptStr = rc_merge_input(
+        joined.len > 0, joined, has_piped, piped);
+    if merged.has && rc_trim(merged.value).len > 0 {
+        return RcStrResult { ok: true, value: merged.value, error: rc_lit("") };
+    };
+    return RcStrResult {
+        ok: false,
+        value: rc_lit(""),
+        error: rc_lit("You must provide a message"),
+    };
+}
+
+// ---------- host state, message/session model ----------
+
+struct RcModel {
+    id: Str,
+    provider_id: Str,
+    has_variant: bool,
+    variant: Str,
+}
+
+fn rc_empty_model() -> RcModel {
+    return RcModel {
+        id: rc_lit(""), provider_id: rc_lit(""),
+        has_variant: false, variant: rc_lit(""),
+    };
+}
+
+struct RcError {
+    type_: Str,
+    message: Str,
+    has_status: bool,
+    status: i64,
+    has_retry: bool,
+    retry_after_ms: i64,
+}
+
+fn rc_empty_error() -> RcError {
+    return RcError {
+        type_: rc_lit(""), message: rc_lit(""),
+        has_status: false, status: 0,
+        has_retry: false, retry_after_ms: 0,
+    };
+}
+
+// Message.error_of_message classification.
+fn rc_error_of_message(message: Str) -> RcError {
+    let type_: Str = rc_lit("unknown");
+    if rc_contains_sub(message, rc_lit("FreeUsageLimitError"))
+        || rc_contains_sub(message, rc_lit("Free usage limit reached")) {
+        type_ = rc_lit("provider.free-limit");
+    };
+    return RcError {
+        type_: type_, message: message,
+        has_status: false, status: 0,
+        has_retry: false, retry_after_ms: 0,
+    };
+}
+
+struct RcTokensF {
+    input_bits: u64,
+    output_bits: u64,
+    reasoning_bits: u64,
+    cache_read_bits: u64,
+    cache_write_bits: u64,
+}
+
+fn rc_zero_tokens_f() -> RcTokensF {
+    return RcTokensF {
+        input_bits: 0, output_bits: 0, reasoning_bits: 0,
+        cache_read_bits: 0, cache_write_bits: 0,
+    };
+}
+
+// kind: 0 user 1 assistant 2 system 3 synthetic
+// 4 agent-selected 5 model-selected 6 idle 7 compaction
+// 8 location-switched 9 skill 10 shell (message.ml order).
+struct RcMessage {
+    kind: i64,
+    id: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    time_created: i64,
+    text: Str,
+    agent: Str,
+    has_previous_agent: bool,
+    previous_agent: Str,
+    model: RcModel,
+    has_previous_model: bool,
+    previous_model: RcModel,
+    has_finish: bool,
+    finish: Str,
+    has_cost: bool,
+    cost_bits: u64,
+    has_tokens: bool,
+    tokens: RcTokensF,
+    has_error: bool,
+    error: RcError,
+    has_time_completed: bool,
+    time_completed: i64,
+    outcome: Str,
+    payload_text: Str,
+}
+
+fn rc_blank_message() -> RcMessage {
+    return RcMessage {
+        kind: 0, id: rc_lit(""), has_metadata: false,
+        metadata_text: rc_lit(""), time_created: 0,
+        text: rc_lit(""), agent: rc_lit(""),
+        has_previous_agent: false, previous_agent: rc_lit(""),
+        model: rc_empty_model(),
+        has_previous_model: false, previous_model: rc_empty_model(),
+        has_finish: false, finish: rc_lit(""),
+        has_cost: false, cost_bits: 0,
+        has_tokens: false, tokens: rc_zero_tokens_f(),
+        has_error: false, error: rc_empty_error(),
+        has_time_completed: false, time_completed: 0,
+        outcome: rc_lit(""), payload_text: rc_lit(""),
+    };
+}
+
+struct RcSession {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_fork: bool,
+    fork_session_id: Str,
+    fork_boundary_type: Str,
+    fork_boundary_message_id: Str,
+    project_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: RcModel,
+    cost_bits: u64,
+    tokens_input: i64,
+    tokens_output: i64,
+    tokens_reasoning: i64,
+    tokens_cache_read: i64,
+    tokens_cache_write: i64,
+    has_outcome: bool,
+    outcome: Str,
+    has_title: bool,
+    title: Str,
+    directory: Str,
+    has_workspace: bool,
+    workspace_id: Str,
+    has_subpath: bool,
+    subpath: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    has_permissions: bool,
+    permissions_text: Str,
+    has_revert: bool,
+    revert_text: Str,
+    time_created: i64,
+    time_updated: i64,
+    has_busy: bool,
+    time_busy: i64,
+    has_idle: bool,
+    time_idle: i64,
+    has_viewed: bool,
+    time_viewed: i64,
+    has_archived: bool,
+    time_archived: i64,
+    messages: Vec<RcMessage>,
+}
+
+struct RcFile {
+    path: Str,
+    kind: i64,
+    size: i64,
+    bytes: Str,
+}
+
+struct RcRequest {
+    session_id: Str,
+    message: Str,
+    files: Vec<RcPairStr>,
+    agent: Str,
+    has_model: bool,
+    model: RcModel,
+    auto: bool,
+    thinking: bool,
+    format: i64,
+}
+
+struct RcAgentRule {
+    agent: Str,
+    error: Str,
+}
+
+struct RcSqliteSeq {
+    session_id: Str,
+    message_id: Str,
+    seq: i64,
+}
+
+struct RcCoreState {
+    sessions: Vec<RcSession>,
+    files: Vec<RcFile>,
+    stdout_chunks: Vec<Str>,
+    stderr_chunks: Vec<Str>,
+    clock: Vec<i64>,
+    msg_seq: Vec<i64>,
+    ses_seq: Vec<i64>,
+    has_structured: Vec<i64>,
+    structured: Vec<RcError>,
+    cancelled: Vec<i64>,
+}
+
+struct RcEventQueue {
+    events: Vec<RcEvent>,
+}
+
+struct RcCallLog {
+    calls: Vec<RcRequest>,
+}
+
+struct RcTransportQueue {
+    event_queue: RcEventQueue,
+    call_log: RcCallLog,
+}
+
+struct RcTransportState {
+    queue: RcTransportQueue,
+    ok: Vec<i64>,
+    error: Vec<Str>,
+    set_structured: Vec<i64>,
+    structured: Vec<RcError>,
+    set_cancelled: Vec<i64>,
+    cancelled: Vec<i64>,
+}
+
+struct RcHostState {
+    agent_rules: Vec<RcAgentRule>,
+    db_fork_log: Vec<Str>,
+    sqlite_seq: Vec<RcSqliteSeq>,
+}
+
+// Transport state is a separate value (rc_make_transport_state)
+// passed to rc_execute/rc_run_args: returning one struct
+// holding core+transport+host exceeds the fn-size guard.
+struct RcState {
+    core: RcCoreState,
+    host: RcHostState,
+}
+
+fn rc_cell_i64(v: i64) -> Vec<i64> {
+    let cell: Vec<i64> = Vec::new();
+    cell.push(v);
+    return cell;
+}
+fn rc_empty_strs() -> Vec<Str> { let v: Vec<Str> = Vec::new(); return v; }
+fn rc_empty_sessions() -> Vec<RcSession> { let v: Vec<RcSession> = Vec::new(); return v; }
+fn rc_empty_files() -> Vec<RcFile> { let v: Vec<RcFile> = Vec::new(); return v; }
+fn rc_empty_errors() -> Vec<RcError> { let v: Vec<RcError> = Vec::new(); return v; }
+fn rc_empty_events() -> Vec<RcEvent> { let v: Vec<RcEvent> = Vec::new(); return v; }
+fn rc_empty_requests() -> Vec<RcRequest> { let v: Vec<RcRequest> = Vec::new(); return v; }
+fn rc_empty_agent_rules() -> Vec<RcAgentRule> { let v: Vec<RcAgentRule> = Vec::new(); return v; }
+fn rc_empty_sqlite_seq() -> Vec<RcSqliteSeq> { let v: Vec<RcSqliteSeq> = Vec::new(); return v; }
+fn rc_empty_messages() -> Vec<RcMessage> { let v: Vec<RcMessage> = Vec::new(); return v; }
+fn rc_empty_fields() -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); return v; }
+fn rc_empty_tool_contents() -> Vec<RcToolContent> { let v: Vec<RcToolContent> = Vec::new(); return v; }
+fn rc_empty_contents() -> Vec<RcContent> { let v: Vec<RcContent> = Vec::new(); return v; }
+fn rc_empty_pairs() -> Vec<RcPairStr> { let v: Vec<RcPairStr> = Vec::new(); return v; }
+fn rc_empty_counts() -> Vec<RcCount> { let v: Vec<RcCount> = Vec::new(); return v; }
+fn rc_empty_progress() -> Vec<RcProgress> { let v: Vec<RcProgress> = Vec::new(); return v; }
+fn rc_empty_tool_inputs() -> Vec<RcToolInput> { let v: Vec<RcToolInput> = Vec::new(); return v; }
+fn rc_empty_tool_started() -> Vec<RcToolStarted> { let v: Vec<RcToolStarted> = Vec::new(); return v; }
+fn rc_empty_turn_entries() -> Vec<RcTurnEntry> { let v: Vec<RcTurnEntry> = Vec::new(); return v; }
+fn rc_empty_invalid() -> Vec<RcInvalid> { let v: Vec<RcInvalid> = Vec::new(); return v; }
+fn rc_empty_usages() -> Vec<RcUsage> { let v: Vec<RcUsage> = Vec::new(); return v; }
+
+fn rc_make_core_state() -> RcCoreState {
+    let core: RcCoreState = RcCoreState {
+        sessions: rc_empty_sessions(),
+        files: rc_empty_files(),
+        stdout_chunks: rc_empty_strs(),
+        stderr_chunks: rc_empty_strs(),
+        clock: rc_cell_i64(1700000000000),
+        msg_seq: rc_cell_i64(0),
+        ses_seq: rc_cell_i64(0),
+        has_structured: rc_cell_i64(0),
+        structured: rc_empty_errors(),
+        cancelled: rc_cell_i64(0),
+    };
+    core.structured.push(rc_empty_error());
+    return core;
+}
+
+fn rc_make_event_queue() -> RcEventQueue {
+    return RcEventQueue { events: rc_empty_events() };
+}
+
+fn rc_make_call_log() -> RcCallLog {
+    return RcCallLog { calls: rc_empty_requests() };
+}
+
+fn rc_make_transport_queue() -> RcTransportQueue {
+    return RcTransportQueue {
+        event_queue: rc_make_event_queue(),
+        call_log: rc_make_call_log(),
+    };
+}
+
+fn rc_make_transport_state() -> RcTransportState {
+    let transport: RcTransportState = RcTransportState {
+        queue: rc_make_transport_queue(),
+        ok: rc_cell_i64(1),
+        error: rc_empty_strs(),
+        set_structured: rc_cell_i64(0),
+        structured: rc_empty_errors(),
+        set_cancelled: rc_cell_i64(0),
+        cancelled: rc_cell_i64(0),
+    };
+    transport.error.push(rc_lit(""));
+    transport.structured.push(rc_empty_error());
+    return transport;
+}
+
+fn rc_make_host_state() -> RcHostState {
+    return RcHostState {
+        agent_rules: rc_empty_agent_rules(),
+        db_fork_log: rc_empty_strs(),
+        sqlite_seq: rc_empty_sqlite_seq(),
+    };
+}
+
+fn rc_make_state() -> RcState {
+    return RcState {
+        core: rc_make_core_state(),
+        host: rc_make_host_state(),
+    };
+}
+
+fn rc_now_ms(state: &RcState) -> i64 {
+    let value: i64 = state.core.clock[0];
+    state.core.clock[0] = value + 1000;
+    return value;
+}
+
+fn rc_pad6(n: i64) -> Str {
+    let text: Str = rc_i64_s(n);
+    let out: Str = rc_lit("");
+    let i: u64 = text.len;
+    while i < 6 { out = str_cat(out, rc_lit("0")); i = i + 1; };
+    return str_cat(out, text);
+}
+
+fn rc_create_id(state: &RcState) -> Str {
+    state.core.msg_seq[0] = state.core.msg_seq[0] + 1;
+    return str_cat(rc_lit("msg_"), rc_pad6(state.core.msg_seq[0]));
+}
+
+fn rc_create_session_id(state: &RcState) -> Str {
+    state.core.ses_seq[0] = state.core.ses_seq[0] + 1;
+    return str_cat(rc_lit("ses_"), rc_pad6(state.core.ses_seq[0]));
+}
+
+fn rc_set_structured_error(state: &RcState, has: bool, error: RcError) {
+    if has {
+        state.core.has_structured[0] = 1;
+        state.core.structured[0] = error;
+    } else {
+        state.core.has_structured[0] = 0;
+    };
+}
+
+fn rc_set_cancelled(state: &RcState, value: bool) {
+    if value { state.core.cancelled[0] = 1; } else { state.core.cancelled[0] = 0; };
+}
+
+fn rc_is_cancelled(state: &RcState) -> bool {
+    return state.core.cancelled[0] != 0;
+}
+
+struct RcOptError {
+    has: bool,
+    error: RcError,
+}
+
+fn rc_take_structured_error(state: &RcState, message: Str) -> RcOptError {
+    let has: bool = state.core.has_structured[0] != 0;
+    let error: RcError = state.core.structured[0];
+    state.core.has_structured[0] = 0;
+    if has && str_equal(error.message, message) {
+        return RcOptError { has: true, error: error };
+    };
+    return RcOptError { has: false, error: rc_empty_error() };
+}
+
+// Message constructors (base id/time consumed here).
+fn rc_msg_user(state: &RcState, text: Str) -> RcMessage {
+    let msg: RcMessage = rc_blank_message();
+    msg.kind = 0;
+    msg.id = rc_create_id(state);
+    msg.time_created = rc_now_ms(state);
+    msg.text = text;
+    msg.payload_text = rc_lit("files=- agents=- skills=-");
+    return msg;
+}
+
+fn rc_msg_system(state: &RcState, text: Str) -> RcMessage {
+    let msg: RcMessage = rc_blank_message();
+    msg.kind = 2;
+    msg.id = rc_create_id(state);
+    msg.time_created = rc_now_ms(state);
+    msg.text = text;
+    msg.payload_text = rc_lit("description=-");
+    return msg;
+}
+
+fn rc_msg_idle(state: &RcState, has_error: bool, error: RcError,
+               outcome: Str) -> RcMessage {
+    let msg: RcMessage = rc_blank_message();
+    msg.kind = 6;
+    msg.id = rc_create_id(state);
+    msg.time_created = rc_now_ms(state);
+    msg.has_error = has_error;
+    msg.error = error;
+    msg.outcome = outcome;
+    return msg;
+}
+
+// Session.add_message: replace same id in place, else append
+// (chronological model); touch consumes now_ms.
+fn rc_session_touch(state: &RcState, idx: i64) {
+    state.core.sessions[idx].time_updated = rc_now_ms(state);
+}
+
+fn rc_add_message(state: &RcState, idx: i64, message: RcMessage) {
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(state.core.sessions[idx].messages) {
+        if str_equal(state.core.sessions[idx].messages[i].id, message.id) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    if found >= 0 {
+        state.core.sessions[idx].messages[found] = message;
+    } else {
+        state.core.sessions[idx].messages.push(message);
+    };
+    rc_session_touch(state, idx);
+}
+
+// Session.record_turn_failure.
+fn rc_record_turn_failure(state: &RcState, idx: i64,
+                          has_error: bool, error: RcError,
+                          message: Str) {
+    let agent: Str = rc_lit("build");
+    if state.core.sessions[idx].has_agent {
+        agent = state.core.sessions[idx].agent;
+    };
+    let model: RcModel = rc_empty_model();
+    if state.core.sessions[idx].has_model {
+        model = state.core.sessions[idx].model;
+    };
+    let failure: RcError = error;
+    if !has_error { failure = rc_error_of_message(message); };
+    // ~time_completed:(Message.now_ms ()) evaluates before the
+    // assistant base inside Message.assistant.
+    let time_completed: i64 = rc_now_ms(state);
+    let assistant: RcMessage = rc_blank_message();
+    assistant.kind = 1;
+    assistant.id = rc_create_id(state);
+    assistant.time_created = rc_now_ms(state);
+    assistant.agent = agent;
+    assistant.model = model;
+    assistant.has_finish = true;
+    assistant.finish = rc_lit("error");
+    assistant.has_error = true;
+    assistant.error = failure;
+    assistant.has_time_completed = true;
+    assistant.time_completed = time_completed;
+    assistant.payload_text = rc_lit("credential=- snapshot=- rawFinish=- native=- retry=- content=[]");
+    rc_add_message(state, idx, assistant);
+    let outcome: Str = rc_lit("failed");
+    if str_equal(failure.type_, rc_lit("aborted")) {
+        outcome = rc_lit("interrupted");
+    };
+    let idle: RcMessage = rc_msg_idle(state, true, failure, outcome);
+    rc_add_message(state, idx, idle);
+    let now: i64 = rc_now_ms(state);
+    let idle_stamp: i64 = now;
+    if state.core.sessions[idx].has_idle
+        && state.core.sessions[idx].time_idle >= now {
+        idle_stamp = state.core.sessions[idx].time_idle + 1;
+    };
+    state.core.sessions[idx].has_idle = true;
+    state.core.sessions[idx].time_idle = idle_stamp;
+    state.core.sessions[idx].has_outcome = true;
+    state.core.sessions[idx].outcome = outcome;
+}
+
+// Session_view.apply_execution.
+fn rc_apply_execution(state: &RcState, idx: i64, now: i64,
+                      outcome: Str, reason: Str) {
+    let next_outcome: Str = state.core.sessions[idx].outcome;
+    let has_next_outcome: bool = state.core.sessions[idx].has_outcome;
+    let has_next_idle: bool = state.core.sessions[idx].has_idle;
+    let next_idle: i64 = state.core.sessions[idx].time_idle;
+    if str_equal(outcome, rc_lit("succeeded")) {
+        has_next_idle = true;
+        next_idle = now;
+        has_next_outcome = true;
+        next_outcome = rc_lit("succeeded");
+    } else if str_equal(outcome, rc_lit("failed")) {
+        has_next_idle = true;
+        next_idle = now;
+        has_next_outcome = true;
+        next_outcome = rc_lit("failed");
+    } else if !str_equal(reason, rc_lit("shutdown")) {
+        has_next_idle = true;
+        next_idle = now;
+        has_next_outcome = true;
+        next_outcome = rc_lit("interrupted");
+    };
+    let interrupted_shutdown: bool =
+        str_equal(outcome, rc_lit("interrupted"))
+        && str_equal(reason, rc_lit("shutdown"));
+    // The original compares the computed idle against the
+    // previous stamp; interrupted(shutdown) keeps the old
+    // stamp (next.idle = previous, so no advance).
+    if has_next_idle && state.core.sessions[idx].has_idle
+        && next_idle <= state.core.sessions[idx].time_idle
+        && !interrupted_shutdown {
+        state.core.sessions[idx].has_idle = true;
+        state.core.sessions[idx].time_idle =
+            state.core.sessions[idx].time_idle + 1;
+    } else {
+        state.core.sessions[idx].has_idle = has_next_idle;
+        state.core.sessions[idx].time_idle = next_idle;
+    };
+    state.core.sessions[idx].has_outcome = has_next_outcome;
+    state.core.sessions[idx].outcome = next_outcome;
+}
+
+// ---------- session store model ----------
+
+fn rc_store_get_idx(state: &RcState, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.core.sessions) {
+        if str_equal(state.core.sessions[i].id, session_id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct RcCreateParams {
+    has_id: bool,
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_project: bool,
+    project_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: RcModel,
+    has_title: bool,
+    title: Str,
+    has_location: bool,
+    directory: Str,
+    has_workspace: bool,
+    workspace_id: Str,
+    has_subpath: bool,
+    subpath: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    has_permissions: bool,
+    permissions_text: Str,
+}
+
+fn rc_blank_create_params() -> RcCreateParams {
+    return RcCreateParams {
+        has_id: false, id: rc_lit(""),
+        has_parent: false, parent_id: rc_lit(""),
+        has_project: false, project_id: rc_lit(""),
+        has_agent: false, agent: rc_lit(""),
+        has_model: false, model: rc_empty_model(),
+        has_title: false, title: rc_lit(""),
+        has_location: false, directory: rc_lit(""),
+        has_workspace: false, workspace_id: rc_lit(""),
+        has_subpath: false, subpath: rc_lit(""),
+        has_metadata: false, metadata_text: rc_lit(""),
+        has_permissions: false, permissions_text: rc_lit(""),
+    };
+}
+
+struct RcStoreCreate {
+    ok: bool,
+    idx: i64,
+    not_found_id: Str,
+}
+
+// Session_store.create over the in-memory model (existing id
+// returns the recorded session; missing parent is the only
+// error; project/location/subpath/metadata/permissions
+// inherit from the parent when not given).
+fn rc_store_create(state: &RcState, params: RcCreateParams) -> RcStoreCreate {
+    let session_id: Str = params.id;
+    if !params.has_id { session_id = rc_create_session_id(state); };
+    let existing: i64 = rc_store_get_idx(state, session_id);
+    if existing >= 0 {
+        return RcStoreCreate { ok: true, idx: existing, not_found_id: rc_lit("") };
+    };
+    let parent_idx: i64 = -1;
+    if params.has_parent {
+        parent_idx = rc_store_get_idx(state, params.parent_id);
+        if parent_idx < 0 {
+            return RcStoreCreate {
+                ok: false, idx: -1, not_found_id: params.parent_id,
+            };
+        };
+    };
+    let now: i64 = rc_now_ms(state);
+    let session: RcSession = RcSession {
+        id: session_id,
+        has_parent: params.has_parent,
+        parent_id: params.parent_id,
+        has_fork: false,
+        fork_session_id: rc_lit(""),
+        fork_boundary_type: rc_lit(""),
+        fork_boundary_message_id: rc_lit(""),
+        project_id: rc_lit("global"),
+        has_agent: params.has_agent,
+        agent: params.agent,
+        has_model: params.has_model,
+        model: params.model,
+        cost_bits: 0,
+        tokens_input: 0,
+        tokens_output: 0,
+        tokens_reasoning: 0,
+        tokens_cache_read: 0,
+        tokens_cache_write: 0,
+        has_outcome: false,
+        outcome: rc_lit(""),
+        has_title: params.has_title,
+        title: params.title,
+        directory: rc_lit(""),
+        has_workspace: false,
+        workspace_id: rc_lit(""),
+        has_subpath: params.has_subpath,
+        subpath: params.subpath,
+        has_metadata: params.has_metadata,
+        metadata_text: params.metadata_text,
+        has_permissions: params.has_permissions,
+        permissions_text: params.permissions_text,
+        has_revert: false,
+        revert_text: rc_lit(""),
+        time_created: now,
+        time_updated: now,
+        has_busy: false,
+        time_busy: 0,
+        has_idle: false,
+        time_idle: 0,
+        has_viewed: false,
+        time_viewed: 0,
+        has_archived: false,
+        time_archived: 0,
+        messages: Vec::new(),
+    };
+    if params.has_project {
+        session.project_id = params.project_id;
+    } else if parent_idx >= 0 {
+        session.project_id = state.core.sessions[parent_idx].project_id;
+    };
+    if params.has_location {
+        session.directory = params.directory;
+        session.has_workspace = params.has_workspace;
+        session.workspace_id = params.workspace_id;
+    } else if parent_idx >= 0 {
+        session.directory = state.core.sessions[parent_idx].directory;
+        session.has_workspace = state.core.sessions[parent_idx].has_workspace;
+        session.workspace_id = state.core.sessions[parent_idx].workspace_id;
+    };
+    if !params.has_subpath && parent_idx >= 0 {
+        session.has_subpath = state.core.sessions[parent_idx].has_subpath;
+        session.subpath = state.core.sessions[parent_idx].subpath;
+    };
+    if !params.has_metadata && parent_idx >= 0 {
+        session.has_metadata = state.core.sessions[parent_idx].has_metadata;
+        session.metadata_text = state.core.sessions[parent_idx].metadata_text;
+    };
+    if !params.has_permissions && parent_idx >= 0 {
+        session.has_permissions =
+            state.core.sessions[parent_idx].has_permissions;
+        session.permissions_text =
+            state.core.sessions[parent_idx].permissions_text;
+    };
+    state.core.sessions.push(session);
+    return RcStoreCreate {
+        ok: true, idx: len(state.core.sessions) - 1, not_found_id: rc_lit(""),
+    };
+}
+
+// Session.create (no store): fresh session value appended to
+// the model so later reads see it (the original value is
+// unstored; run_cmd only reads it through the target).
+fn rc_session_create_bare(state: &RcState, id: Str) -> i64 {
+    let params: RcCreateParams = rc_blank_create_params();
+    params.has_id = true;
+    params.id = id;
+    let created: RcStoreCreate = rc_store_create(state, params);
+    return created.idx;
+}
+
+// Session_store.list, Desc order: parent_kind 0 all 1 root
+// 2 parent; archived_kind 0 any 1 archived 2 not archived;
+// directory "" with has_directory false = any.
+fn rc_store_list(state: &RcState, parent_kind: i64, parent_id: Str,
+                 has_directory: bool, directory: Str,
+                 archived_kind: i64, limit: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if limit <= 0 { return out; };
+    let i: i64 = 0;
+    while i < len(state.core.sessions) {
+        let keep: bool = true;
+        if parent_kind == 1 && state.core.sessions[i].has_parent {
+            keep = false;
+        };
+        if parent_kind == 2
+            && !(state.core.sessions[i].has_parent
+                 && str_equal(state.core.sessions[i].parent_id, parent_id)) {
+            keep = false;
+        };
+        if has_directory
+            && !str_equal(state.core.sessions[i].directory, directory) {
+            keep = false;
+        };
+        if archived_kind == 1 && !state.core.sessions[i].has_archived {
+            keep = false;
+        };
+        if archived_kind == 2 && state.core.sessions[i].has_archived {
+            keep = false;
+        };
+        if keep { out.push(i); };
+        i = i + 1;
+    }
+    // Insertion sort, Desc by (time_updated, id).
+    let a: i64 = 1;
+    while a < len(out) {
+        let key: i64 = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            let other: i64 = out[b];
+            let cmp: i64 = 0;
+            if state.core.sessions[key].time_updated
+                != state.core.sessions[other].time_updated {
+                if state.core.sessions[key].time_updated
+                    > state.core.sessions[other].time_updated {
+                    cmp = 1;
+                } else {
+                    cmp = -1;
+                };
+            } else {
+                cmp = rc_str_compare(
+                    state.core.sessions[key].id, state.core.sessions[other].id);
+            };
+            if cmp > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = key;
+        a = a + 1;
+    }
+    let trimmed: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < len(out) && k < limit {
+        trimmed.push(out[k]);
+        k = k + 1;
+    }
+    return trimmed;
+}
+
+fn rc_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y {
+            if x < y { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return -1; };
+    return 1;
+}
+
+// ---------- file attachments ----------
+
+fn rc_attach_file_max_bytes() -> i64 { return 10485760; }
+
+fn rc_base64_encode(bytes: Str) -> Str {
+    let alphabet: Str = rc_lit(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let len: u64 = bytes.len;
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < len {
+        let b0: i64 = str_byte(bytes, i);
+        let b1: i64 = 0;
+        if i + 1 < len { b1 = str_byte(bytes, i + 1); };
+        let b2: i64 = 0;
+        if i + 2 < len { b2 = str_byte(bytes, i + 2); };
+        out.push(str_byte(alphabet, (b0 >> 2) as u64) as u8);
+        out.push(str_byte(alphabet,
+            (((b0 & 3) << 4) | (b1 >> 4)) as u64) as u8);
+        if i + 1 < len {
+            out.push(str_byte(alphabet,
+                (((b1 & 15) << 2) | (b2 >> 6)) as u64) as u8);
+        } else {
+            out.push(61);
+        };
+        if i + 2 < len {
+            out.push(str_byte(alphabet, (b2 & 63) as u64) as u8);
+        } else {
+            out.push(61);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn rc_mime_of_name(name: Str) -> Str {
+    return match mime_extension_media_type(name) {
+        Some(mime) => { mime },
+        None => { rc_lit("application/octet-stream") }
+    };
+}
+
+fn rc_is_binary_content(bytes: Str) -> bool {
+    let len: u64 = bytes.len;
+    if len == 0 { return false; };
+    if str_contains_byte(bytes, 0) { return true; };
+    let controls: i64 = 0;
+    let i: u64 = 0;
+    while i < len {
+        let code: i64 = str_byte(bytes, i);
+        if code < 9 || (code > 13 && code < 32) {
+            controls = controls + 1;
+        };
+        i = i + 1;
+    }
+    let ratio: f64 = (controls as f64) / (len as f64);
+    return ratio > 0.3;
+}
+
+fn rc_valid_utf8(s: Str) -> bool {
+    let len: u64 = s.len;
+    let i: u64 = 0;
+    while i < len {
+        let c: i64 = str_byte(s, i);
+        let extra: i64 = -1;
+        if c < 128 { extra = 0; }
+        else if c >= 194 && c <= 223 { extra = 1; }
+        else if c >= 224 && c <= 239 { extra = 2; }
+        else if c >= 240 && c <= 244 { extra = 3; };
+        if extra < 0 { return false; };
+        if extra > 0 && i + (extra as u64) >= len { return false; };
+        let j: i64 = 1;
+        while j <= extra {
+            if (str_byte(s, i + (j as u64)) & 192) != 128 {
+                return false;
+            };
+            j = j + 1;
+        }
+        i = i + (extra as u64) + 1;
+    }
+    return true;
+}
+
+fn rc_filename_is_relative(path: Str) -> bool {
+    return !(path.len > 0 && str_byte(path, 0) == 47);
+}
+
+fn rc_filename_concat(directory: Str, file: Str) -> Str {
+    if directory.len == 0 { return file; };
+    if str_byte(directory, directory.len - 1) == 47 {
+        return str_cat(directory, file);
+    };
+    return rc_cat3(directory, rc_lit("/"), file);
+}
+
+fn rc_filename_basename(path: Str) -> Str {
+    if path.len == 0 { return rc_lit("."); };
+    let end: u64 = path.len;
+    while end > 1 && str_byte(path, end - 1) == 47 { end = end - 1; };
+    let start: u64 = end;
+    while start > 0 && str_byte(path, start - 1) != 47 {
+        start = start - 1;
+    }
+    if start == end { return str_sub(path, 0, end); };
+    return str_sub(path, start, end - start);
+}
+
+// status: 0 ok 1 error 2 exit (unreadable regular file;
+// prepare_files maps it to "File not found").
+// part_kind: 0 text file 1 attachment.
+struct RcFilePart {
+    status: i64,
+    part_kind: i64,
+    text: Str,
+    uri: Str,
+    name: Str,
+    error: Str,
+}
+
+fn rc_prepare_file(state: &RcState, directory: Str, input: Str) -> RcFilePart {
+    let path: Str = input;
+    if rc_filename_is_relative(input) {
+        path = rc_filename_concat(directory, input);
+    };
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(state.core.files) {
+        if str_equal(state.core.files[i].path, path) { found = i; };
+        i = i + 1;
+    }
+    if found < 0 {
+        return RcFilePart {
+            status: 1, part_kind: 0, text: rc_lit(""),
+            uri: rc_lit(""), name: rc_lit(""),
+            error: str_cat(rc_lit("File not found: "), input),
+        };
+    };
+    if state.core.files[found].kind == 1
+        || state.core.files[found].size > rc_attach_file_max_bytes() {
+        return RcFilePart {
+            status: 1, part_kind: 0, text: rc_lit(""),
+            uri: rc_lit(""), name: rc_lit(""),
+            error: str_cat(
+                rc_lit("Cannot attach a directory, special file, or file larger than 10 MiB: "),
+                input),
+        };
+    };
+    if state.core.files[found].kind == 2 {
+        return RcFilePart {
+            status: 2, part_kind: 0, text: rc_lit(""),
+            uri: rc_lit(""), name: rc_lit(""), error: rc_lit(""),
+        };
+    };
+    let bytes: Str = state.core.files[found].bytes;
+    let name: Str = rc_filename_basename(path);
+    let detected: Str = rc_mime_of_name(name);
+    let mime: Str = detected;
+    if rc_starts_with(detected, rc_lit("image/"))
+        || str_equal(detected, rc_lit("application/pdf")) {
+        mime = detected;
+    } else if !rc_is_binary_content(bytes) && rc_valid_utf8(bytes) {
+        mime = rc_lit("text/plain");
+    } else {
+        mime = detected;
+    };
+    if str_equal(mime, rc_lit("text/plain")) {
+        return RcFilePart {
+            status: 0, part_kind: 0,
+            text: rc_cat5(rc_lit("<file name=\""), name, rc_lit("\">\n"),
+                          bytes, rc_lit("\n</file>")),
+            uri: rc_lit(""), name: name, error: rc_lit(""),
+        };
+    };
+    return RcFilePart {
+        status: 0, part_kind: 1, text: rc_lit(""),
+        uri: rc_cat4(rc_lit("data:"), mime, rc_lit(";base64,"),
+                     rc_base64_encode(bytes)),
+        name: name, error: rc_lit(""),
+    };
+}
+
+struct RcFileParts {
+    ok: bool,
+    parts: Vec<RcFilePart>,
+    error: Str,
+}
+
+fn rc_prepare_files(state: &RcState, directory: Str,
+                    files: &Vec<Str>) -> RcFileParts {
+    let parts: Vec<RcFilePart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        let part: RcFilePart = rc_prepare_file(state, directory, files[i]);
+        if part.status == 2 {
+            return RcFileParts {
+                ok: false, parts: parts,
+                error: str_cat(rc_lit("File not found: "), files[i]),
+            };
+        };
+        if part.status != 0 {
+            return RcFileParts {
+                ok: false, parts: parts, error: part.error,
+            };
+        };
+        parts.push(part);
+        i = i + 1;
+    }
+    return RcFileParts { ok: true, parts: parts, error: rc_lit("") };
+}
+
+// ---------- canonical payload text (message content) ----------
+
+fn rc_hex64(bits: u64) -> Str {
+    let digits: Str = rc_lit("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: u64 = (bits >> (shift as u64)) & 15;
+        out.push(str_byte(digits, nibble) as u8);
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn rc_canon_json(value: &Json) -> Str {
+    return match value {
+        Json::Null => { rc_lit("null") },
+        Json::Bool(b) => {
+            if b { rc_lit("true") } else { rc_lit("false") }
+        },
+        Json::Int(n) => {
+            rc_cat3(rc_lit("int("), rc_i64_s(n), rc_lit(")"))
+        },
+        Json::Float(bits) => {
+            rc_cat3(rc_lit("float("), rc_hex64(bits), rc_lit(")"))
+        },
+        Json::Text(s) => {
+            rc_cat3(rc_lit("str("), rc_quote_s(s), rc_lit(")"))
+        },
+        Json::Arr(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(rc_canon_json(&items[i]));
+                i = i + 1;
+            }
+            rc_cat3(rc_lit("arr["), rc_join_strs(&parts, rc_lit(",")),
+                    rc_lit("]"))
+        },
+        Json::Obj(fields) => {
+            rc_cat3(rc_lit("obj"), rc_canon_fields(&fields), rc_lit(""))
+        }
+    };
+}
+
+fn rc_canon_fields(fields: &Vec<JsonField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(rc_cat3(rc_quote_s(fields[i].key), rc_lit("="),
+                           rc_canon_json(&fields[i].value)));
+        i = i + 1;
+    }
+    return rc_cat3(rc_lit("{"), rc_join_strs(&parts, rc_lit(",")),
+                   rc_lit("}"));
+}
+
+fn rc_canon_opt_fields(has: bool, fields: &Vec<JsonField>) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_canon_fields(fields);
+}
+
+fn rc_canon_opt_str(has: bool, value: Str) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_quote_s(value);
+}
+
+fn rc_canon_opt_i64(has: bool, value: i64) -> Str {
+    if !has { return rc_lit("-"); };
+    return rc_i64_s(value);
+}
+
+fn rc_canon_error(error: &RcError) -> Str {
+    return rc_cat5(
+        rc_cat3(rc_lit("error("), rc_quote_s(error.type_), rc_lit(",")),
+        rc_quote_s(error.message),
+        rc_cat3(rc_lit(","), rc_canon_opt_i64(error.has_status, error.status),
+                rc_lit(",")),
+        rc_canon_opt_i64(error.has_retry, error.retry_after_ms),
+        rc_lit(")"));
+}
+
+fn rc_canon_model(model: &RcModel) -> Str {
+    return rc_cat5(
+        rc_cat3(rc_lit("model("), rc_quote_s(model.id), rc_lit(",")),
+        rc_quote_s(model.provider_id),
+        rc_lit(","),
+        rc_canon_opt_str(model.has_variant, model.variant),
+        rc_lit(")"));
+}
+
+struct RcToolContent {
+    kind: i64,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    has_name: bool,
+    name: Str,
+}
+
+fn rc_canon_tool_content(item: &RcToolContent) -> Str {
+    if item.kind == 0 {
+        return rc_cat3(rc_lit("text("), rc_quote_s(item.text), rc_lit(")"));
+    };
+    return rc_cat5(
+        rc_cat3(rc_lit("file("), rc_quote_s(item.uri), rc_lit(",")),
+        rc_quote_s(item.mime),
+        rc_lit(","),
+        rc_canon_opt_str(item.has_name, item.name),
+        rc_lit(")"));
+}
+
+fn rc_canon_tool_contents(items: &Vec<RcToolContent>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(rc_canon_tool_content(&items[i]));
+        i = i + 1;
+    }
+    return rc_cat3(rc_lit("["), rc_join_strs(&parts, rc_lit(",")),
+                   rc_lit("]"));
+}
+
+// AssistantContent model (kind 0 text 1 reasoning
+// 2 compaction 3 tool; tool state_kind 0 streaming
+// 1 running 2 completed 3 error).
+struct RcContent {
+    kind: i64,
+    text: Str,
+    has_native: bool,
+    native: Vec<JsonField>,
+    has_time_created: bool,
+    time_created: i64,
+    has_time_completed: bool,
+    time_completed: i64,
+    provider: Str,
+    has_comp_id: bool,
+    comp_id: Str,
+    has_encrypted: bool,
+    encrypted: Str,
+    has_summary: bool,
+    summary: Str,
+    tool_id: Str,
+    tool_name: Str,
+    has_executed: bool,
+    executed: bool,
+    state_kind: i64,
+    stream_input: Str,
+    input: Vec<JsonField>,
+    has_meta: bool,
+    meta: Vec<JsonField>,
+    has_data: bool,
+    data_text: Str,
+    content_items_text: Str,
+    has_content_items: bool,
+    error_type: Str,
+    error_message: Str,
+    tool_time_created: i64,
+    has_time_ran: bool,
+    time_ran: i64,
+}
+
+fn rc_blank_content() -> RcContent {
+    return RcContent {
+        kind: 0, text: rc_lit(""),
+        has_native: false, native: rc_empty_fields(),
+        has_time_created: false, time_created: 0,
+        has_time_completed: false, time_completed: 0,
+        provider: rc_lit(""),
+        has_comp_id: false, comp_id: rc_lit(""),
+        has_encrypted: false, encrypted: rc_lit(""),
+        has_summary: false, summary: rc_lit(""),
+        tool_id: rc_lit(""), tool_name: rc_lit(""),
+        has_executed: false, executed: false,
+        state_kind: 0, stream_input: rc_lit(""),
+        input: rc_empty_fields(),
+        has_meta: false, meta: rc_empty_fields(),
+        has_data: false, data_text: rc_lit(""),
+        content_items_text: rc_lit(""), has_content_items: false,
+        error_type: rc_lit(""), error_message: rc_lit(""),
+        tool_time_created: 0, has_time_ran: false, time_ran: 0,
+    };
+}
+
+fn rc_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField {
+            key: fields[i].key,
+            value: rc_clone_msg_json(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_clone_msg_json(value: &Json) -> Json {
+    return match value {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(rc_clone_msg_json(&items[i]));
+                i = i + 1;
+            }
+            Json::Arr(out)
+        },
+        Json::Obj(fields) => { Json::Obj(rc_clone_fields(&fields)) }
+    };
+}
+
+fn rc_clone_tool_contents(items: &Vec<RcToolContent>) -> Vec<RcToolContent> {
+    let out: Vec<RcToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(RcToolContent {
+            kind: items[i].kind, text: items[i].text,
+            uri: items[i].uri, mime: items[i].mime,
+            has_name: items[i].has_name, name: items[i].name,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_clone_content(content: &RcContent) -> RcContent {
+    return RcContent {
+        kind: content.kind, text: content.text,
+        has_native: content.has_native,
+        native: rc_clone_fields(&content.native),
+        has_time_created: content.has_time_created,
+        time_created: content.time_created,
+        has_time_completed: content.has_time_completed,
+        time_completed: content.time_completed,
+        provider: content.provider,
+        has_comp_id: content.has_comp_id, comp_id: content.comp_id,
+        has_encrypted: content.has_encrypted,
+        encrypted: content.encrypted,
+        has_summary: content.has_summary, summary: content.summary,
+        tool_id: content.tool_id, tool_name: content.tool_name,
+        has_executed: content.has_executed, executed: content.executed,
+        state_kind: content.state_kind,
+        stream_input: content.stream_input,
+        input: rc_clone_fields(&content.input),
+        has_meta: content.has_meta,
+        meta: rc_clone_fields(&content.meta),
+        has_data: content.has_data,
+        data_text: content.data_text,
+        content_items_text: content.content_items_text,
+        has_content_items: content.has_content_items,
+        error_type: content.error_type,
+        error_message: content.error_message,
+        tool_time_created: content.tool_time_created,
+        has_time_ran: content.has_time_ran, time_ran: content.time_ran,
+    };
+}
+
+fn rc_canon_content(content: &RcContent) -> Str {
+    if content.kind == 0 {
+        return rc_cat4(
+            rc_lit("text("), rc_quote_s(content.text), rc_lit(","),
+            rc_cat3(rc_canon_opt_fields(content.has_native, &content.native),
+                    rc_lit(")"), rc_lit("")));
+    };
+    if content.kind == 1 {
+        return rc_cat5(
+            rc_cat3(rc_lit("reasoning("), rc_quote_s(content.text),
+                    rc_lit(",")),
+            rc_canon_opt_fields(content.has_native, &content.native),
+            rc_cat3(rc_lit(","),
+                    rc_canon_opt_i64(content.has_time_created,
+                                     content.time_created),
+                    rc_lit(",")),
+            rc_canon_opt_i64(content.has_time_completed,
+                             content.time_completed),
+            rc_lit(")"));
+    };
+    if content.kind == 2 {
+        return rc_cat5(
+            rc_cat3(rc_lit("compaction("), rc_quote_s(content.provider),
+                    rc_lit(",")),
+            rc_canon_opt_str(content.has_comp_id, content.comp_id),
+            rc_cat3(rc_lit(","),
+                    rc_canon_opt_str(content.has_encrypted,
+                                     content.encrypted),
+                    rc_lit(",")),
+            rc_canon_opt_str(content.has_summary, content.summary),
+            rc_lit(")"));
+    };
+    let state_text: Str = rc_lit("");
+    if content.state_kind == 0 {
+        state_text = rc_cat3(rc_lit("streaming("),
+                             rc_quote_s(content.stream_input), rc_lit(")"));
+    } else if content.state_kind == 1 {
+        let data_text: Str = rc_lit("-");
+        if content.has_data { data_text = content.data_text; };
+        state_text = rc_cat5(
+            rc_cat3(rc_lit("running("), rc_canon_fields(&content.input),
+                    rc_lit(",")),
+            rc_canon_fields(&content.meta),
+            rc_lit(","),
+            data_text,
+            rc_lit(")"));
+    } else if content.state_kind == 2 {
+        state_text = rc_cat5(
+            rc_cat3(rc_lit("completed("), rc_canon_fields(&content.input),
+                    rc_lit(",")),
+            content.content_items_text,
+            rc_lit(","),
+            rc_canon_opt_fields(content.has_meta, &content.meta),
+            rc_lit(")"));
+    } else {
+        let items_text: Str = rc_lit("-");
+        if content.has_content_items {
+            items_text = content.content_items_text;
+        };
+        state_text = rc_cat5(
+            rc_cat3(rc_lit("error("), rc_canon_fields(&content.input),
+                    rc_lit(",")),
+            rc_cat5(rc_cat3(rc_lit("error("), rc_quote_s(content.error_type), rc_lit(",")),
+            rc_quote_s(content.error_message), rc_lit(",-,-)"), rc_lit(""), rc_lit("")),
+            rc_cat3(rc_lit(","), items_text, rc_lit(",")),
+            rc_canon_opt_fields(content.has_meta, &content.meta),
+            rc_lit(")"));
+    };
+    let executed_text: Str = rc_lit("-");
+    if content.has_executed {
+        if content.executed { executed_text = rc_lit("true"); }
+        else { executed_text = rc_lit("false"); };
+    };
+    return rc_cat5(
+        rc_cat4(rc_lit("tool("), rc_quote_s(content.tool_id), rc_lit(","),
+                rc_quote_s(content.tool_name)),
+        rc_cat3(rc_lit(","), executed_text, rc_lit(",")),
+        rc_canon_opt_fields(content.has_native, &content.native),
+        rc_cat5(rc_lit(","), state_text, rc_lit(","),
+                rc_i64_s(content.tool_time_created), rc_lit(",")),
+        rc_cat3(rc_canon_opt_i64(content.has_time_ran, content.time_ran),
+                rc_lit(","),
+                rc_cat3(rc_canon_opt_i64(content.has_time_completed,
+                                         content.time_completed),
+                        rc_lit(")"), rc_lit(""))));
+}
+
+fn rc_canon_contents(items: &Vec<RcContent>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(rc_canon_content(&items[i]));
+        i = i + 1;
+    }
+    return rc_cat3(rc_lit("["), rc_join_strs(&parts, rc_lit(",")),
+                   rc_lit("]"));
+}
+
+// ---------- session target (fork / resolve / title) ----------
+
+// Session_deep.fork_title.
+fn rc_fork_title(has_title: bool, title: Str) -> RcOptStr {
+    if !has_title { return RcOptStr { has: false, value: rc_lit("") }; };
+    let suffix: Str = rc_lit(" (fork #");
+    let found: i64 = -1;
+    let i: u64 = 0;
+    while i + suffix.len <= title.len && found < 0 {
+        if str_equal(str_sub(title, i, suffix.len), suffix) {
+            found = i as i64;
+        } else {
+            i = i + 1;
+        };
+    }
+    if found >= 0
+        && title.len > (found as u64) + suffix.len
+        && str_byte(title, title.len - 1) == 41 {
+        let digits_start: u64 = (found as u64) + suffix.len;
+        let digits: Str = str_sub(
+            title, digits_start, title.len - digits_start - 1);
+        let all_digits: bool = digits.len > 0;
+        let k: u64 = 0;
+        while k < digits.len {
+            let c: i64 = str_byte(digits, k);
+            if c < 48 || c > 57 { all_digits = false; };
+            k = k + 1;
+        }
+        if all_digits {
+            let n: i64 = 0;
+            let m: u64 = 0;
+            while m < digits.len {
+                n = n * 10 + (str_byte(digits, m) - 48);
+                m = m + 1;
+            }
+            return RcOptStr {
+                has: true,
+                value: rc_cat4(
+                    str_sub(title, 0, found as u64),
+                    rc_lit(" (fork #"), rc_i64_s(n + 1), rc_lit(")")),
+            };
+        };
+        return RcOptStr {
+            has: true,
+            value: str_cat(title, rc_lit(" (fork #1)")),
+        };
+    };
+    return RcOptStr {
+        has: true,
+        value: str_cat(title, rc_lit(" (fork #1)")),
+    };
+}
+
+// Session_deep.is_settled.
+fn rc_is_settled(message: &RcMessage) -> bool {
+    if message.kind == 1 { return message.has_time_completed; };
+    return true;
+}
+
+// fork_session: has_db mirrors the ?db argument; the
+// repl_fork call is logged, through_seq from sqlite_seq.
+fn rc_fork_session(state: &RcState, source_idx: i64, has_db: bool) -> i64 {
+    let params: RcCreateParams = rc_blank_create_params();
+    params.has_agent = state.core.sessions[source_idx].has_agent;
+    params.agent = state.core.sessions[source_idx].agent;
+    params.has_model = state.core.sessions[source_idx].has_model;
+    params.model = state.core.sessions[source_idx].model;
+    let fork_title: RcOptStr = rc_fork_title(
+        state.core.sessions[source_idx].has_title,
+        state.core.sessions[source_idx].title);
+    params.has_title = fork_title.has;
+    params.title = fork_title.value;
+    params.has_project = true;
+    params.project_id = state.core.sessions[source_idx].project_id;
+    params.has_location = true;
+    params.directory = state.core.sessions[source_idx].directory;
+    params.has_workspace = state.core.sessions[source_idx].has_workspace;
+    params.workspace_id = state.core.sessions[source_idx].workspace_id;
+    params.has_subpath = state.core.sessions[source_idx].has_subpath;
+    params.subpath = state.core.sessions[source_idx].subpath;
+    params.has_metadata = state.core.sessions[source_idx].has_metadata;
+    params.metadata_text = state.core.sessions[source_idx].metadata_text;
+    params.has_permissions = state.core.sessions[source_idx].has_permissions;
+    params.permissions_text = state.core.sessions[source_idx].permissions_text;
+    let created: RcStoreCreate = rc_store_create(state, params);
+    if !created.ok { return source_idx; };
+    let target_idx: i64 = created.idx;
+    // Settled history, chronological.
+    let history: Vec<RcMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.core.sessions[source_idx].messages) {
+        if rc_is_settled(&state.core.sessions[source_idx].messages[i]) {
+            history.push(state.core.sessions[source_idx].messages[i]);
+        };
+        i = i + 1;
+    }
+    let event_id: Str = rc_create_id(state);
+    let seq: i64 = 0;
+    while seq < len(history) {
+        let copied: RcMessage = history[seq];
+        copied.id = rc_cat3(event_id, rc_lit("_"), rc_i64_s(seq));
+        rc_add_message(state, target_idx, copied);
+        seq = seq + 1;
+    }
+    if len(history) > 0 {
+        state.core.sessions[target_idx].has_fork = true;
+        state.core.sessions[target_idx].fork_session_id =
+            state.core.sessions[source_idx].id;
+        state.core.sessions[target_idx].fork_boundary_type = rc_lit("through");
+        state.core.sessions[target_idx].fork_boundary_message_id =
+            history[len(history) - 1].id;
+    };
+    rc_session_touch(state, target_idx);
+    if has_db && len(history) > 0 {
+        let last_id: Str = history[len(history) - 1].id;
+        let copied_seq: i64 = len(history) - 1;
+        let k: i64 = 0;
+        while k < len(state.host.sqlite_seq) {
+            if str_equal(state.host.sqlite_seq[k].session_id,
+                         state.core.sessions[source_idx].id)
+                && str_equal(state.host.sqlite_seq[k].message_id, last_id) {
+                copied_seq = state.host.sqlite_seq[k].seq;
+            };
+            k = k + 1;
+        }
+        state.host.db_fork_log.push(rc_cat5(
+            rc_cat3(rc_lit("repl_fork source="),
+                    state.core.sessions[source_idx].id, rc_lit(" target=")),
+            state.core.sessions[target_idx].id,
+            rc_lit(" through_seq="),
+            rc_i64_s(copied_seq),
+            rc_lit("")));
+    };
+    return target_idx;
+}
+
+struct RcTarget {
+    ok: bool,
+    error: Str,
+    session_idx: i64,
+    resume: bool,
+    has_forked_from: bool,
+    forked_from: Str,
+    agent: Str,
+    has_model: bool,
+    model: RcModel,
+}
+
+fn rc_resolve_target(state: &RcState, options: &RcOptions,
+                     directory: Str,
+                     has_explicit_model: bool,
+                     explicit_model: RcModel) -> RcTarget {
+    let selected: i64 = -1;
+    let has_forked_from: bool = false;
+    let forked_from: Str = rc_lit("");
+    if options.has_session {
+        let found: i64 = rc_store_get_idx(state, options.session);
+        if found >= 0 {
+            if options.fork {
+                selected = rc_fork_session(state, found, false);
+                has_forked_from = true;
+                forked_from = options.session;
+            } else {
+                selected = found;
+            };
+        };
+    } else if options.continue_ {
+        let listed: Vec<i64> = rc_store_list(
+            state, 1, rc_lit(""), true, directory, 2, 50);
+        if len(listed) > 0 {
+            let session_idx: i64 = listed[0];
+            let materialized: i64 = rc_store_get_idx(
+                state, state.core.sessions[session_idx].id);
+            if materialized >= 0 { session_idx = materialized; };
+            if options.fork {
+                forked_from = state.core.sessions[session_idx].id;
+                has_forked_from = true;
+                selected = rc_fork_session(state, session_idx, false);
+            } else {
+                selected = session_idx;
+            };
+        };
+    };
+    if options.has_session && selected < 0 && options.fork {
+        return RcTarget {
+            ok: false, error: rc_lit("Session not found"),
+            session_idx: -1, resume: false,
+            has_forked_from: false, forked_from: rc_lit(""),
+            agent: rc_lit(""), has_model: false, model: rc_empty_model(),
+        };
+    };
+    let has_selected_model: bool = has_explicit_model;
+    let selected_model: RcModel = explicit_model;
+    if !has_explicit_model && selected >= 0
+        && state.core.sessions[selected].has_model {
+        has_selected_model = true;
+        selected_model = state.core.sessions[selected].model;
+    };
+    if has_explicit_model && explicit_model.has_variant
+        && !has_selected_model {
+        return RcTarget {
+            ok: false,
+            error: rc_lit("Cannot select a variant before selecting a model"),
+            session_idx: -1, resume: false,
+            has_forked_from: false, forked_from: rc_lit(""),
+            agent: rc_lit(""), has_model: false, model: rc_empty_model(),
+        };
+    };
+    let has_agent: bool = options.has_agent;
+    let agent: Str = options.agent;
+    if !options.has_agent && selected >= 0
+        && state.core.sessions[selected].has_agent {
+        has_agent = true;
+        agent = state.core.sessions[selected].agent;
+    };
+    let session_idx: i64 = selected;
+    let resume: bool = selected >= 0;
+    if selected < 0 {
+        let params: RcCreateParams = rc_blank_create_params();
+        params.has_id = options.has_session;
+        params.id = options.session;
+        params.has_agent = has_agent;
+        params.agent = agent;
+        params.has_model = has_selected_model;
+        params.model = selected_model;
+        params.has_location = true;
+        params.directory = directory;
+        let created: RcStoreCreate = rc_store_create(state, params);
+        if created.ok {
+            session_idx = created.idx;
+        } else {
+            session_idx = rc_session_create_bare(
+                state, created.not_found_id);
+        };
+        resume = false;
+    };
+    if options.has_agent {
+        state.core.sessions[session_idx].has_agent = true;
+        state.core.sessions[session_idx].agent = options.agent;
+    };
+    if has_explicit_model {
+        state.core.sessions[session_idx].has_model = true;
+        state.core.sessions[session_idx].model = explicit_model;
+    };
+    let target_agent: Str = rc_lit("build");
+    if has_agent { target_agent = agent; };
+    return RcTarget {
+        ok: true, error: rc_lit(""),
+        session_idx: session_idx, resume: resume,
+        has_forked_from: has_forked_from, forked_from: forked_from,
+        agent: target_agent,
+        has_model: has_selected_model, model: selected_model,
+    };
+}
+
+fn rc_title_update(options: &RcOptions, resume: bool,
+                   message: Str) -> RcOptStr {
+    if resume { return RcOptStr { has: false, value: rc_lit("") }; };
+    if !options.has_title {
+        return RcOptStr { has: false, value: rc_lit("") };
+    };
+    if options.title.len == 0 {
+        let take: u64 = message.len;
+        if take > 50 { take = 50; };
+        let value: Str = str_sub(message, 0, take);
+        if message.len > 50 { value = str_cat(value, rc_lit("...")); };
+        return RcOptStr { has: true, value: value };
+    };
+    return RcOptStr { has: true, value: options.title };
+}
+
+fn rc_archived_update(options: &RcOptions, resume: bool) -> bool {
+    return options.archived && (!resume || options.fork);
+}
+
+// ---------- json rendering / report_error ----------
+
+fn rc_json_of_message_arr(items: &Vec<Json>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        rc_push_jsont(&out, rc_json_of_message(&items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn rc_json_of_message_obj(fields: &Vec<JsonField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        rc_push_jfield_value(&out, JsonTField {
+            key: fields[i].key,
+            value: rc_json_of_message(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn rc_json_of_message(value: &Json) -> JsonT {
+    return match value {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(n) => { JsonT::JNumber(rc_i64_s(n)) },
+        Json::Float(bits) => {
+            JsonT::JNumber(rc_float_number_text(bits))
+        },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => { rc_json_of_message_arr(&items) },
+        Json::Obj(fields) => { rc_json_of_message_obj(&fields) }
+    };
+}
+
+fn rc_json_line(fields: Vec<JsonTField>) -> Str {
+    return str_cat(json_t_to_string(JsonT::JObject(fields)), rc_lit("\n"));
+}
+
+
+// One-push helpers (Vec push glue inlines per site, G9).
+fn rc_push_jfield(fields: &Vec<JsonTField>, key: string, value: JsonT) {
+    fields.push(JsonTField { key: rc_lit(key), value: value });
+}
+fn rc_push_jfield_value(fields: &Vec<JsonTField>, field: JsonTField) {
+    fields.push(field);
+}
+fn rc_push_jsont(items: &Vec<JsonT>, value: JsonT) {
+    items.push(value);
+}
+fn rc_push_msg_field(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+fn rc_push_msg_json(items: &Vec<Json>, value: Json) {
+    items.push(value);
+}
+
+fn rc_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: rc_lit(key), value: value };
+}
+
+fn rc_report_error(state: &RcState, format: i64,
+                   has_session_id: bool, session_id: Str,
+                   has_error: bool, error: RcError, message: Str) {
+    if format == 1 {
+        let error_fields: Vec<JsonTField> = Vec::new();
+        if has_error {
+            rc_push_jfield(&error_fields, "type", JsonT::JString(error.type_));
+            rc_push_jfield(&error_fields, "message", JsonT::JString(error.message));
+            if error.has_status {
+                rc_push_jfield(&error_fields, 
+                    "status", JsonT::JNumber(rc_i64_s(error.status)));
+            };
+            if error.has_retry {
+                rc_push_jfield(&error_fields, 
+                    "retryAfterMs",
+                    JsonT::JNumber(rc_i64_s(error.retry_after_ms)));
+            };
+        } else {
+            rc_push_jfield(&error_fields, "type", JsonT::JString(rc_lit("unknown")));
+            rc_push_jfield(&error_fields, "message", JsonT::JString(message));
+        };
+        let sid: Str = rc_lit("");
+        if has_session_id { sid = session_id; };
+        let fields: Vec<JsonTField> = Vec::new();
+        rc_push_jfield(&fields, "type", JsonT::JString(rc_lit("error")));
+        rc_push_jfield(&fields, 
+            "timestamp", JsonT::JNumber(rc_i64_s(rc_now_ms(state))));
+        rc_push_jfield(&fields, "sessionID", JsonT::JString(sid));
+        rc_push_jfield(&fields, "error", JsonT::JObject(error_fields));
+        state.core.stdout_chunks.push(rc_json_line(fields));
+    } else {
+        let text: Str = message;
+        if rc_starts_with(text, rc_lit("Error: ")) {
+            text = str_sub(text, 7, text.len - 7);
+        };
+        state.core.stderr_chunks.push(rc_cat5(
+            rc_text_danger_bold(), rc_lit("Error: "), rc_text_normal(),
+            text, rc_lit("\n")));
+    };
+}
+
+// ---------- Turn fold model (lib/turn.ml) ----------
+
+// finish_reason: 0 stop 1 length 2 tool-calls
+// 3 content-filter 4 error 5 unknown.
+fn rc_finish_reason_to_string(reason: i64) -> Str {
+    if reason == 0 { return rc_lit("stop"); };
+    if reason == 1 { return rc_lit("length"); };
+    if reason == 2 { return rc_lit("tool-calls"); };
+    if reason == 3 { return rc_lit("content-filter"); };
+    if reason == 4 { return rc_lit("error"); };
+    return rc_lit("unknown");
+}
+
+struct RcUsage {
+    has_context: bool,
+    context_bits: u64,
+    has_input: bool,
+    input_bits: u64,
+    has_output: bool,
+    output_bits: u64,
+    has_non_cached: bool,
+    non_cached_bits: u64,
+    has_cache_read: bool,
+    cache_read_bits: u64,
+    has_cache_write: bool,
+    cache_write_bits: u64,
+    has_reasoning: bool,
+    reasoning_bits: u64,
+    has_total: bool,
+    total_bits: u64,
+    has_cost: bool,
+    cost_bits: u64,
+    has_cost_source: bool,
+    cost_source: Str,
+}
+
+fn rc_empty_usage() -> RcUsage {
+    return RcUsage {
+        has_context: false, context_bits: 0,
+        has_input: false, input_bits: 0,
+        has_output: false, output_bits: 0,
+        has_non_cached: false, non_cached_bits: 0,
+        has_cache_read: false, cache_read_bits: 0,
+        has_cache_write: false, cache_write_bits: 0,
+        has_reasoning: false, reasoning_bits: 0,
+        has_total: false, total_bits: 0,
+        has_cost: false, cost_bits: 0,
+        has_cost_source: false, cost_source: rc_lit(""),
+    };
+}
+
+// kind: 0 step_start 1 text_start 2 text_delta 3 text_end
+// 4 reasoning_start 5 reasoning_delta 6 reasoning_end
+// 7 tool_input_start 8 tool_input_delta 9 tool_input_end
+// 10 tool_input_error 11 tool_call 12 tool_result
+// 13 tool_progress 14 step_finish 15 finish 16 compaction
+// 17 raw.
+struct RcEvent {
+    kind: i64,
+    index: i64,
+    id: Str,
+    name: Str,
+    text: Str,
+    has_text: bool,
+    has_fields: bool,
+    fields: Vec<JsonField>,
+    payload: Json,
+    finish_reason: i64,
+    has_finish_detail: bool,
+    finish_detail: Str,
+    has_finish_raw: bool,
+    finish_raw: Str,
+    has_usage: bool,
+    usage: RcUsage,
+    provider: Str,
+    has_comp_id: bool,
+    comp_id: Str,
+    comp_kind: i64,
+    comp_text: Str,
+    has_comp_text: bool,
+    has_namespace: bool,
+    namespace: Str,
+    has_provider_executed: bool,
+    provider_executed: bool,
+}
+
+fn rc_blank_event() -> RcEvent {
+    return RcEvent {
+        kind: 17, index: 0, id: rc_lit(""), name: rc_lit(""),
+        text: rc_lit(""), has_text: false,
+        has_fields: false, fields: rc_empty_fields(),
+        payload: Json::Null,
+        finish_reason: 5,
+        has_finish_detail: false, finish_detail: rc_lit(""),
+        has_finish_raw: false, finish_raw: rc_lit(""),
+        has_usage: false, usage: rc_empty_usage(),
+        provider: rc_lit(""),
+        has_comp_id: false, comp_id: rc_lit(""),
+        comp_kind: 0, comp_text: rc_lit(""), has_comp_text: false,
+        has_namespace: false, namespace: rc_lit(""),
+        has_provider_executed: false, provider_executed: false,
+    };
+}
+
+// Slot native/time fields live in content (kind 0 blank
+// content) to keep the entry copy glue under the fn guard.
+struct RcTurnEntry {
+    kind: i64,
+    slot_kind: i64,
+    slot_id: Str,
+    chunks: Vec<Str>,
+    has_final: bool,
+    final_text: Str,
+    content: RcContent,
+}
+
+struct RcInvalid {
+    id: Str,
+    name: Str,
+    raw: Str,
+}
+
+struct RcFinish {
+    reason: i64,
+    has_detail: bool,
+    detail: Str,
+    has_raw: bool,
+    raw: Str,
+}
+
+struct RcTurnStamps {
+    has_first: bool,
+    first: i64,
+    has_streamed: bool,
+    streamed: i64,
+}
+
+struct RcTurn {
+    entries: Vec<RcTurnEntry>,
+    invalid: Vec<RcInvalid>,
+    output: Vec<i64>,
+    has_usage: Vec<i64>,
+    usage: Vec<RcUsage>,
+    has_terminal: Vec<i64>,
+    terminal: Vec<RcFinish>,
+    stamps: Vec<RcTurnStamps>,
+    tool_input_text: Vec<RcPairStr>,
+}
+
+fn rc_empty_finishes() -> Vec<RcFinish> {
+    let v: Vec<RcFinish> = Vec::new();
+    return v;
+}
+
+fn rc_empty_stamps() -> Vec<RcTurnStamps> {
+    let v: Vec<RcTurnStamps> = Vec::new();
+    return v;
+}
+
+fn rc_turn_empty() -> RcTurn {
+    let turn: RcTurn = RcTurn {
+        entries: rc_empty_turn_entries(),
+        invalid: rc_empty_invalid(),
+        output: rc_cell_i64(0),
+        has_usage: rc_cell_i64(0),
+        usage: rc_empty_usages(),
+        has_terminal: rc_cell_i64(0),
+        terminal: rc_empty_finishes(),
+        stamps: rc_empty_stamps(),
+        tool_input_text: rc_empty_pairs(),
+    };
+    turn.usage.push(rc_empty_usage());
+    turn.terminal.push(RcFinish {
+        reason: 5, has_detail: false, detail: rc_lit(""),
+        has_raw: false, raw: rc_lit(""),
+    });
+    turn.stamps.push(RcTurnStamps {
+        has_first: false, first: 0,
+        has_streamed: false, streamed: 0,
+    });
+    return turn;
+}
+
+
+fn rc_blank_turn_entry() -> RcTurnEntry {
+    return RcTurnEntry {
+        kind: 0, slot_kind: 0, slot_id: rc_lit(""),
+        chunks: rc_empty_strs(),
+        has_final: false, final_text: rc_lit(""),
+        content: rc_blank_content(),
+    };
+}
+
+fn rc_push_turn_entry(entries: &Vec<RcTurnEntry>, entry: RcTurnEntry) {
+    entries.push(entry);
+}
+
+fn rc_turn_slot_idx(turn: &RcTurn, slot_kind: i64, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(turn.entries) {
+        if turn.entries[i].kind == 0
+            && turn.entries[i].slot_kind == slot_kind
+            && str_equal(turn.entries[i].slot_id, id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn rc_turn_ensure_slot(state: &RcState, turn: &RcTurn,
+                       slot_kind: i64, id: Str,
+                       has_native: bool,
+                       native: &Vec<JsonField>) -> i64 {
+    let found: i64 = rc_turn_slot_idx(turn, slot_kind, id);
+    if found >= 0 { return found; };
+    let entry: RcTurnEntry = rc_blank_turn_entry();
+    entry.kind = 0;
+    entry.slot_kind = slot_kind;
+    entry.slot_id = id;
+    entry.has_final = true;
+    entry.content.has_native = has_native;
+    entry.content.native = rc_clone_fields(native);
+    entry.content.has_time_created = true;
+    entry.content.time_created = rc_now_ms(state);
+    rc_push_turn_entry(&turn.entries, entry);
+    return len(turn.entries) - 1;
+}
+
+fn rc_turn_reduce_delta(state: &RcState, turn: &RcTurn,
+                        slot_kind: i64, id: Str, text: Str,
+                        has_native: bool, native: &Vec<JsonField>) {
+    let idx: i64 = rc_turn_ensure_slot(
+        state, turn, slot_kind, id, has_native, native);
+    if text.len > 0 {
+        if turn.entries[idx].has_final
+            && turn.entries[idx].final_text.len > 0 {
+            turn.entries[idx].chunks.push(turn.entries[idx].final_text);
+            turn.entries[idx].has_final = false;
+        } else if turn.entries[idx].has_final {
+            turn.entries[idx].has_final = false;
+        };
+        turn.entries[idx].chunks.push(text);
+    };
+    if has_native {
+        turn.entries[idx].content.has_native = true;
+        turn.entries[idx].content.native = rc_clone_fields(native);
+    };
+}
+
+fn rc_turn_reduce_end(state: &RcState, turn: &RcTurn,
+                      slot_kind: i64, id: Str,
+                      has_text: bool, text: Str,
+                      has_native: bool, native: &Vec<JsonField>) {
+    let idx: i64 = -1;
+    if has_text {
+        idx = rc_turn_ensure_slot(state, turn, slot_kind, id,
+                                  has_native, native);
+    } else {
+        idx = rc_turn_slot_idx(turn, slot_kind, id);
+    };
+    if idx < 0 { return; };
+    if has_text {
+        let empty: Vec<Str> = Vec::new();
+        turn.entries[idx].chunks = empty;
+        turn.entries[idx].has_final = true;
+        turn.entries[idx].final_text = text;
+    };
+    if has_native {
+        turn.entries[idx].content.has_native = true;
+        turn.entries[idx].content.native = rc_clone_fields(native);
+    };
+    turn.entries[idx].content.has_time_completed = true;
+    turn.entries[idx].content.time_completed = rc_now_ms(state);
+}
+
+fn rc_turn_slot_text(entry: &RcTurnEntry) -> Str {
+    if entry.has_final { return entry.final_text; };
+    return rc_join_strs(&entry.chunks, rc_lit(""));
+}
+
+fn rc_input_record(input: &Json) -> Vec<JsonField> {
+    return match input {
+        Json::Obj(fields) => { rc_clone_fields(&fields) },
+        _ => { Vec::new() }
+    };
+}
+
+fn rc_turn_tool_idx(turn: &RcTurn, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(turn.entries) {
+        if turn.entries[i].kind == 1
+            && turn.entries[i].content.kind == 3
+            && str_equal(turn.entries[i].content.tool_id, id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn rc_turn_upsert_tool(turn: &RcTurn, content: RcContent) {
+    let found: i64 = rc_turn_tool_idx(turn, content.tool_id);
+    if found >= 0 {
+        turn.entries[found].content = content;
+        return;
+    };
+    let entry: RcTurnEntry = rc_blank_turn_entry();
+    entry.kind = 1;
+    entry.content = content;
+    rc_push_turn_entry(&turn.entries, entry);
+}
+
+fn rc_turn_tool_content(state: &RcState, id: Str, name: Str,
+                        has_executed: bool, executed: bool,
+                        has_native: bool, native: &Vec<JsonField>,
+                        state_kind: i64) -> RcContent {
+    let content: RcContent = rc_blank_content();
+    content.kind = 3;
+    content.tool_id = id;
+    content.tool_name = name;
+    content.has_executed = has_executed;
+    content.executed = executed;
+    content.has_native = has_native;
+    content.native = rc_clone_fields(native);
+    content.state_kind = state_kind;
+    content.tool_time_created = rc_now_ms(state);
+    return content;
+}
+
+// Turn.json_text: Message.json -> Json.t with "%g" floats.
+fn rc_turn_json_text(value: &Json) -> Str {
+    return json_t_to_string(rc_turn_json_convert(value));
+}
+
+fn rc_turn_json_convert_arr(items: &Vec<Json>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        rc_push_jsont(&out, rc_turn_json_convert(&items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn rc_turn_json_convert_obj(fields: &Vec<JsonField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        rc_push_jfield_value(&out, JsonTField {
+            key: fields[i].key,
+            value: rc_turn_json_convert(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn rc_turn_json_convert(value: &Json) -> JsonT {
+    return match value {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(n) => { JsonT::JNumber(rc_i64_s(n)) },
+        Json::Float(bits) => { JsonT::JNumber(rc_format_g6(bits)) },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => { rc_turn_json_convert_arr(&items) },
+        Json::Obj(fields) => { rc_turn_json_convert_obj(&fields) }
+    };
+}
+
+fn rc_turn_reset(turn: &RcTurn) {
+    let entries: Vec<RcTurnEntry> = Vec::new();
+    turn.entries = entries;
+    let invalid: Vec<RcInvalid> = Vec::new();
+    turn.invalid = invalid;
+    turn.output[0] = 0;
+    turn.has_usage[0] = 0;
+    turn.has_terminal[0] = 0;
+    turn.stamps[0].has_first = false;
+    turn.stamps[0].has_streamed = false;
+    let texts: Vec<RcPairStr> = Vec::new();
+    turn.tool_input_text = texts;
+}
+
+fn rc_assoc_msg_json(fields: &Vec<JsonField>, key: Str) -> RcOptJson {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return RcOptJson {
+                has: true,
+                value: rc_clone_msg_json(&fields[i].value),
+            };
+        };
+        i = i + 1;
+    }
+    return RcOptJson { has: false, value: Json::Null };
+}
+
+struct RcOptJson {
+    has: bool,
+    value: Json,
+}
+
+fn rc_json_as_text(value: &Json) -> RcOptStr {
+    return match value {
+        Json::Text(s) => { RcOptStr { has: true, value: s } },
+        _ => { RcOptStr { has: false, value: rc_lit("") } }
+    };
+}
+
+fn rc_turn_reduce(state: &RcState, turn: &RcTurn, event: &RcEvent) {
+    // Pre-pass: first-token / streamed stamps.
+    if (event.kind == 2 || event.kind == 5 || event.kind == 8)
+        && event.text.len > 0 && !turn.stamps[0].has_first {
+        turn.stamps[0].has_first = true;
+        turn.stamps[0].first = rc_now_ms(state);
+    };
+    if event.kind == 14 || event.kind == 15 {
+        turn.stamps[0].has_streamed = true;
+        turn.stamps[0].streamed = rc_now_ms(state);
+    };
+    if event.kind == 0 {
+        if turn.has_terminal[0] != 0 { rc_turn_reset(turn); };
+    } else if event.kind != 17 {
+        turn.output[0] = 1;
+    };
+    if event.kind == 17 || event.kind == 0 {
+        return;
+    };
+    if event.kind == 1 {
+        rc_turn_ensure_slot(state, turn, 0, event.id,
+                            event.has_fields, &event.fields);
+    } else if event.kind == 2 {
+        rc_turn_reduce_delta(state, turn, 0, event.id, event.text,
+                             event.has_fields, &event.fields);
+    } else if event.kind == 3 {
+        rc_turn_reduce_end(state, turn, 0, event.id,
+                           event.has_text, event.text,
+                           event.has_fields, &event.fields);
+    } else if event.kind == 4 {
+        rc_turn_ensure_slot(state, turn, 1, event.id,
+                            event.has_fields, &event.fields);
+    } else if event.kind == 5 {
+        rc_turn_reduce_delta(state, turn, 1, event.id, event.text,
+                             event.has_fields, &event.fields);
+    } else if event.kind == 6 {
+        rc_turn_reduce_end(state, turn, 1, event.id,
+                           event.has_text, event.text,
+                           event.has_fields, &event.fields);
+    } else if event.kind == 7 {
+        let found: i64 = -1;
+        let i: i64 = 0;
+        while i < len(turn.tool_input_text) {
+            if str_equal(turn.tool_input_text[i].a, event.id) {
+                found = i;
+            };
+            i = i + 1;
+        }
+        if found >= 0 {
+            turn.tool_input_text[found].b = rc_lit("");
+        } else {
+            turn.tool_input_text.push(RcPairStr {
+                a: event.id, b: rc_lit(""), has_b: true,
+            });
+        };
+        let content: RcContent = rc_turn_tool_content(
+            state, event.id, event.name,
+            event.has_provider_executed, event.provider_executed,
+            event.has_fields, &event.fields, 0);
+        content.stream_input = rc_lit("");
+        rc_turn_upsert_tool(turn, content);
+    } else if event.kind == 8 {
+        let found: i64 = -1;
+        let i: i64 = 0;
+        while i < len(turn.tool_input_text) {
+            if str_equal(turn.tool_input_text[i].a, event.id) {
+                found = i;
+            };
+            i = i + 1;
+        }
+        let buffer: Str = rc_lit("");
+        if found >= 0 {
+            buffer = str_cat(turn.tool_input_text[found].b, event.text);
+            turn.tool_input_text[found].b = buffer;
+        } else {
+            buffer = event.text;
+            turn.tool_input_text.push(RcPairStr {
+                a: event.id, b: buffer, has_b: true,
+            });
+        };
+        let no_native: Vec<JsonField> = Vec::new();
+        let content: RcContent = rc_turn_tool_content(
+            state, event.id, event.name, false, false,
+            false, &no_native, 0);
+        content.stream_input = buffer;
+        rc_turn_upsert_tool(turn, content);
+    } else if event.kind == 9 {
+        // Tool_input_end: no-op.
+    } else if event.kind == 10 {
+        turn.invalid.push(RcInvalid {
+            id: event.id, name: event.name, raw: event.text,
+        });
+    } else if event.kind == 11 {
+        let content: RcContent = rc_turn_tool_content(
+            state, event.id, event.name,
+            event.has_provider_executed, event.provider_executed,
+            event.has_fields, &event.fields, 1);
+        content.input = rc_input_record(&event.payload);
+        rc_turn_upsert_tool(turn, content);
+    } else if event.kind == 12 {
+        rc_turn_reduce_tool_result(state, turn, event);
+    } else if event.kind == 13 {
+        let idx: i64 = rc_turn_tool_idx(turn, event.id);
+        if idx >= 0 && turn.entries[idx].content.state_kind == 1 {
+            turn.entries[idx].content.meta =
+                rc_clone_fields(&event.fields);
+        };
+    } else if event.kind == 16 {
+        // Compaction: no-op in the fold.
+    } else if event.kind == 14 || event.kind == 15 {
+        if event.has_usage {
+            turn.has_usage[0] = 1;
+            turn.usage[0] = event.usage;
+        };
+        turn.has_terminal[0] = 1;
+        turn.terminal[0].reason = event.finish_reason;
+        turn.terminal[0].has_detail = false;
+        turn.terminal[0].has_detail = event.has_finish_detail;
+        turn.terminal[0].detail = event.finish_detail;
+        turn.terminal[0].has_raw = false;
+        turn.terminal[0].has_raw = event.has_finish_raw;
+        turn.terminal[0].raw = event.finish_raw;
+    };
+}
+
+
+struct RcToolResultWork {
+    state_kind: i64,
+    content_items: Vec<RcToolContent>,
+    has_content_items: bool,
+    error_type: Str,
+    error_message: Str,
+    has_native: bool,
+    native: Vec<JsonField>,
+}
+
+fn rc_tool_result_classify(event: &RcEvent,
+                           work: &Vec<RcToolResultWork>) {
+    
+    
+    
+    
+    
+    match event.payload {
+        Json::Obj(fields) => {
+            let type_value: RcOptJson = rc_assoc_msg_json(
+                &fields, rc_lit("type"));
+            let type_text: RcOptStr = rc_json_as_text(&type_value.value);
+            if type_value.has && type_text.has
+                && str_equal(type_text.value, rc_lit("error")) {
+                let value: RcOptJson = rc_assoc_msg_json(
+                    &fields, rc_lit("value"));
+                let message: Str = rc_lit("");
+                if value.has {
+                    let as_text: RcOptStr = rc_json_as_text(&value.value);
+                    if as_text.has {
+                        message = as_text.value;
+                    } else {
+                        message = rc_turn_json_text(&value.value);
+                    };
+                };
+                work[0].state_kind = 3;
+                work[0].has_content_items = false;
+                work[0].error_type = rc_lit("tool.execution");
+                work[0].error_message = message;
+                
+            } else if type_value.has && type_text.has
+                && str_equal(type_text.value, rc_lit("json")) {
+                let value: RcOptJson = rc_assoc_msg_json(
+                    &fields, rc_lit("value"));
+                let inner: Json = Json::Null;
+                if value.has { inner = value.value; };
+                let marked: Vec<JsonField> = Vec::new();
+                marked.push(JsonField {
+                    key: rc_lit("$opencodeJsonResult"),
+                    value: Json::Bool(true),
+                });
+                if work[0].has_native {
+                    let k: i64 = 0;
+                    while k < len(work[0].native) {
+                        marked.push(work[0].native[k]);
+                        k = k + 1;
+                    }
+                };
+                work[0].has_native = true;
+                work[0].native = marked;
+                work[0].content_items.push(RcToolContent {
+                    kind: 0, text: rc_turn_json_text(&inner),
+                    uri: rc_lit(""), mime: rc_lit(""),
+                    has_name: false, name: rc_lit(""),
+                });
+                
+            } else if type_value.has && type_text.has
+                && str_equal(type_text.value, rc_lit("content")) {
+                let value: RcOptJson = rc_assoc_msg_json(
+                    &fields, rc_lit("value"));
+                if value.has {
+                    match value.value {
+                        Json::Arr(items) => {
+                            let k: i64 = 0;
+                            while k < len(items) {
+                                match items[k] {
+                                    Json::Obj(item_fields) => {
+                                        let item_type: RcOptJson =
+                                            rc_assoc_msg_json(
+                                                &item_fields,
+                                                rc_lit("type"));
+                                        let item_type_text: RcOptStr =
+                                            rc_json_as_text(
+                                                &item_type.value);
+                                        if item_type.has
+                                            && item_type_text.has
+                                            && str_equal(
+                                                item_type_text.value,
+                                                rc_lit("text")) {
+                                            let text_value: RcOptJson =
+                                                rc_assoc_msg_json(
+                                                    &item_fields,
+                                                    rc_lit("text"));
+                                            let text_str: RcOptStr =
+                                                rc_json_as_text(
+                                                    &text_value.value);
+                                            if text_value.has
+                                                && text_str.has {
+                                                work[0].content_items.push(
+                                                    RcToolContent {
+                                                        kind: 0,
+                                                        text: text_str.value,
+                                                        uri: rc_lit(""),
+                                                        mime: rc_lit(""),
+                                                        has_name: false,
+                                                        name: rc_lit(""),
+                                                    });
+                                            };
+                                        } else if item_type.has
+                                            && item_type_text.has
+                                            && str_equal(
+                                                item_type_text.value,
+                                                rc_lit("file")) {
+                                            let uri_value: RcOptJson =
+                                                rc_assoc_msg_json(
+                                                    &item_fields,
+                                                    rc_lit("uri"));
+                                            let mime_value: RcOptJson =
+                                                rc_assoc_msg_json(
+                                                    &item_fields,
+                                                    rc_lit("mime"));
+                                            let uri_str: RcOptStr =
+                                                rc_json_as_text(
+                                                    &uri_value.value);
+                                            let mime_str: RcOptStr =
+                                                rc_json_as_text(
+                                                    &mime_value.value);
+                                            if uri_value.has && uri_str.has
+                                                && mime_value.has
+                                                && mime_str.has {
+                                                work[0].content_items.push(
+                                                    RcToolContent {
+                                                        kind: 1,
+                                                        text: rc_lit(""),
+                                                        uri: uri_str.value,
+                                                        mime: mime_str.value,
+                                                        has_name: false,
+                                                        name: rc_lit(""),
+                                                    });
+                                            };
+                                        };
+                                    },
+                                    _ => {}
+                                }
+                                k = k + 1;
+                            }
+                        },
+                        _ => {}
+                    }
+                };
+                
+            };
+        },
+        Json::Text(text) => {
+            work[0].content_items.push(RcToolContent {
+                kind: 0, text: text,
+                uri: rc_lit(""), mime: rc_lit(""),
+                has_name: false, name: rc_lit(""),
+            });
+            
+        },
+        _ => {}
+    }
+}
+
+fn rc_turn_reduce_tool_result(state: &RcState, turn: &RcTurn,
+                              event: &RcEvent) {
+    let prior_input: Vec<JsonField> = Vec::new();
+    let has_prior_native: bool = false;
+    let prior_native: Vec<JsonField> = Vec::new();
+    let idx: i64 = rc_turn_tool_idx(turn, event.id);
+    if idx >= 0 && turn.entries[idx].content.state_kind == 1 {
+        prior_input = rc_clone_fields(&turn.entries[idx].content.input);
+        has_prior_native = turn.entries[idx].content.has_native;
+        prior_native = rc_clone_fields(&turn.entries[idx].content.native);
+    };
+    let has_native: bool = event.has_fields;
+    let native: Vec<JsonField> = rc_clone_fields(&event.fields);
+    if !event.has_fields {
+        has_native = has_prior_native;
+        native = prior_native;
+    };
+    let work: Vec<RcToolResultWork> = Vec::new();
+    work.push(RcToolResultWork {
+        state_kind: 2,
+        content_items: rc_empty_tool_contents(),
+        has_content_items: true,
+        error_type: rc_lit(""),
+        error_message: rc_lit(""),
+        has_native: has_native,
+        native: native,
+    });
+    rc_tool_result_classify(event, &work);
+    let state_kind: i64 = work[0].state_kind;
+    let content_items: Vec<RcToolContent> = work[0].content_items;
+    let has_content_items: bool = work[0].has_content_items;
+    let error: RcError = RcError {
+        type_: work[0].error_type,
+        message: work[0].error_message,
+        has_status: false, status: 0,
+        has_retry: false, retry_after_ms: 0,
+    };
+    has_native = work[0].has_native;
+    native = work[0].native;
+    let content: RcContent = rc_turn_tool_content(
+        state, event.id, event.name,
+        event.has_provider_executed, event.provider_executed,
+        has_native, &native, state_kind);
+    content.input = prior_input;
+    content.content_items_text =
+        rc_canon_tool_contents(&content_items);
+    content.has_content_items = has_content_items;
+    content.error_type = error.type_;
+    content.error_message = error.message;
+    if state_kind == 2 {
+        content.has_meta = event.has_fields;
+        content.meta = rc_clone_fields(&event.fields);
+    } else {
+        content.has_meta = false;
+    };
+    rc_turn_upsert_tool(turn, content);
+}
+
+fn rc_push_content(items: &Vec<RcContent>, content: RcContent) {
+    items.push(content);
+}
+
+fn rc_slot_content(entry: &RcTurnEntry) -> RcContent {
+    let content: RcContent = rc_blank_content();
+    if entry.slot_kind == 0 {
+        content.kind = 0;
+    } else {
+        content.kind = 1;
+        content.has_time_created = entry.content.has_time_created;
+        content.time_created = entry.content.time_created;
+        content.has_time_completed = entry.content.has_time_completed;
+        content.time_completed = entry.content.time_completed;
+    };
+    content.text = rc_turn_slot_text(entry);
+    content.has_native = entry.content.has_native;
+    content.native = rc_clone_fields(&entry.content.native);
+    return content;
+}
+
+fn rc_turn_content(turn: &RcTurn) -> Vec<RcContent> {
+    let out: Vec<RcContent> = rc_empty_contents();
+    let i: i64 = 0;
+    while i < len(turn.entries) {
+        if turn.entries[i].kind == 0 {
+            rc_push_content(&out, rc_slot_content(&turn.entries[i]));
+        } else {
+            rc_push_content(
+                &out, rc_clone_content(&turn.entries[i].content));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rc_safe_token(has: bool, bits: u64) -> u64 {
+    if !has { return 0; };
+    let value: f64 = f64_from_bits(bits);
+    let finite: bool = value == value
+        && value <= 1.7976931348623157e308
+        && value >= -1.7976931348623157e308;
+    if !finite { return 0; };
+    if value > 0.0 { return bits; };
+    return 0;
+}
+
+// Turn.tokens_of_usage.
+fn rc_tokens_of_usage(has_usage: bool, usage: &RcUsage) -> RcTokensF {
+    let visible_output: f64 = 0.0;
+    if has_usage {
+        let output: f64 = 0.0;
+        if usage.has_output { output = f64_from_bits(usage.output_bits); };
+        let reasoning: f64 = 0.0;
+        if usage.has_reasoning {
+            reasoning = f64_from_bits(usage.reasoning_bits);
+        };
+        visible_output = output - reasoning;
+        if visible_output < 0.0 { visible_output = 0.0; };
+        // max 0. x in OCaml: if x is NaN, max returns NaN?
+        // Stdlib.max uses >= comparison: max 0. nan = nan
+        // when nan >= 0. is false it returns 0.? Actually
+        // max x y = if x >= y then x else y, so max 0. nan
+        // = nan. Mirror that.
+        if visible_output != visible_output {
+            visible_output = output - reasoning;
+        };
+    };
+    let tokens: RcTokensF = rc_zero_tokens_f();
+    if has_usage {
+        tokens.input_bits = rc_safe_token(
+            usage.has_non_cached, usage.non_cached_bits);
+        tokens.reasoning_bits = rc_safe_token(
+            usage.has_reasoning, usage.reasoning_bits);
+        tokens.cache_read_bits = rc_safe_token(
+            usage.has_cache_read, usage.cache_read_bits);
+        tokens.cache_write_bits = rc_safe_token(
+            usage.has_cache_write, usage.cache_write_bits);
+    };
+    tokens.output_bits = rc_safe_token(
+        true, f64_to_bits(visible_output));
+    return tokens;
+}
+
+struct RcTurnResult {
+    ok: bool,
+    error: Str,
+    content: Vec<RcContent>,
+    has_usage: bool,
+    usage: RcUsage,
+    tokens: RcTokensF,
+    finish_reason: i64,
+    has_finish_detail: bool,
+    finish_detail: Str,
+    has_finish_raw: bool,
+    finish_raw: Str,
+    invalid: Vec<RcInvalid>,
+    has_first: bool,
+    first: i64,
+    has_streamed: bool,
+    streamed: i64,
+}
+
+fn rc_turn_complete(state: &RcState, turn: &RcTurn) -> RcTurnResult {
+    if turn.has_terminal[0] == 0 {
+        return RcTurnResult {
+            ok: false,
+            error: rc_lit("The stream ended without a finish event."),
+            content: Vec::new(),
+            has_usage: false, usage: rc_empty_usage(),
+            tokens: rc_zero_tokens_f(),
+            finish_reason: 5,
+            has_finish_detail: false, finish_detail: rc_lit(""),
+            has_finish_raw: false, finish_raw: rc_lit(""),
+            invalid: Vec::new(),
+            has_first: false, first: 0,
+            has_streamed: false, streamed: 0,
+        };
+    };
+    let streamed: i64 = turn.stamps[0].streamed;
+    if !turn.stamps[0].has_streamed {
+        streamed = rc_now_ms(state);
+    };
+    let invalid: Vec<RcInvalid> = Vec::new();
+    let i: i64 = 0;
+    while i < len(turn.invalid) {
+        invalid.push(turn.invalid[i]);
+        i = i + 1;
+    }
+    return RcTurnResult {
+        ok: true, error: rc_lit(""),
+        content: rc_turn_content(turn),
+        has_usage: turn.has_usage[0] != 0,
+        usage: turn.usage[0],
+        tokens: rc_tokens_of_usage(
+            turn.has_usage[0] != 0, &turn.usage[0]),
+        finish_reason: turn.terminal[0].reason,
+        has_finish_detail: turn.terminal[0].has_detail,
+        finish_detail: turn.terminal[0].detail,
+        has_finish_raw: turn.terminal[0].has_raw,
+        finish_raw: turn.terminal[0].raw,
+        invalid: invalid,
+        has_first: turn.stamps[0].has_first,
+        first: turn.stamps[0].first,
+        has_streamed: true,
+        streamed: streamed,
+    };
+}
+
+// Message_json.tokens_to_json (transcribed shape).
+fn rc_tokens_to_json(tokens: &RcTokensF) -> Json {
+    let fields: Vec<JsonField> = rc_empty_fields();
+    rc_push_msg_field(&fields, rc_lit("input"),
+                      Json::Float(tokens.input_bits));
+    rc_push_msg_field(&fields, rc_lit("output"),
+                      Json::Float(tokens.output_bits));
+    rc_push_msg_field(&fields, rc_lit("reasoning"),
+                      Json::Float(tokens.reasoning_bits));
+    let cache: Vec<JsonField> = rc_empty_fields();
+    rc_push_msg_field(&cache, rc_lit("read"),
+                      Json::Float(tokens.cache_read_bits));
+    rc_push_msg_field(&cache, rc_lit("write"),
+                      Json::Float(tokens.cache_write_bits));
+    rc_push_msg_field(&fields, rc_lit("cache"), Json::Obj(cache));
+    return Json::Obj(fields);
+}
+
+// ---------- execute / run_args ----------
+
+struct RcOutcome {
+    exit_code: i64,
+    has_session_id: bool,
+    session_id: Str,
+    resume: bool,
+    has_forked_from: bool,
+    forked_from: Str,
+    has_title: bool,
+    title: Str,
+    archived: bool,
+    worktree_kind: i64,
+    worktree_name: Str,
+}
+
+fn rc_failed_outcome(options: &RcOptions) -> RcOutcome {
+    return RcOutcome {
+        exit_code: 1,
+        has_session_id: false, session_id: rc_lit(""),
+        resume: false,
+        has_forked_from: false, forked_from: rc_lit(""),
+        has_title: false, title: rc_lit(""),
+        archived: false,
+        worktree_kind: options.worktree_kind,
+        worktree_name: options.worktree_name,
+    };
+}
+
+struct RcExecCtx {
+    format: i64,
+    thinking: bool,
+    is_tty: bool,
+    session_id: Str,
+    assistant_id: Str,
+    agent: Str,
+    has_model: bool,
+    model: RcModel,
+    blank: Vec<i64>,
+    printed: Vec<RcPairStr>,
+    steps_started: Vec<i64>,
+    tool_progress: Vec<RcProgress>,
+    ordinals: Vec<RcCount>,
+    slots: Vec<RcPairStr>,
+    tool_inputs: Vec<RcToolInput>,
+    tool_names: Vec<RcPairStr>,
+    tool_started: Vec<RcToolStarted>,
+}
+
+struct RcProgress {
+    id: Str,
+    metadata: Vec<JsonField>,
+}
+
+struct RcToolInput {
+    id: Str,
+    input: Json,
+}
+
+struct RcToolStarted {
+    id: Str,
+    timestamp: i64,
+}
+
+fn rc_part_id(ctx: &RcExecCtx, suffix: Str) -> Str {
+    let base: Str = ctx.assistant_id;
+    if rc_starts_with(base, rc_lit("msg_")) {
+        base = str_sub(base, 4, base.len - 4);
+    };
+    return rc_cat3(rc_lit("prt_"), base, str_cat(rc_lit("_"), suffix));
+}
+
+fn rc_emit(state: &RcState, ctx: &RcExecCtx, type_: Str,
+           timestamp: i64, data: Vec<JsonTField>) -> bool {
+    if ctx.format == 0 { return false; };
+    let fields: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&fields, "type", JsonT::JString(type_));
+    rc_push_jfield(&fields, 
+        "timestamp", JsonT::JNumber(rc_i64_s(timestamp)));
+    rc_push_jfield(&fields, "sessionID", JsonT::JString(ctx.session_id));
+    let i: i64 = 0;
+    while i < len(data) {
+        fields.push(data[i]);
+        i = i + 1;
+    }
+    state.core.stdout_chunks.push(rc_json_line(fields));
+    return true;
+}
+
+fn rc_ui_line(state: &RcState, ctx: &RcExecCtx, line: Str) {
+    state.core.stderr_chunks.push(str_cat(line, rc_lit("\n")));
+    ctx.blank[0] = 0;
+}
+
+fn rc_ui_empty(state: &RcState, ctx: &RcExecCtx) {
+    if ctx.blank[0] == 0 {
+        state.core.stderr_chunks.push(
+            str_cat(rc_text_normal(), rc_lit("\n")));
+        ctx.blank[0] = 1;
+    };
+}
+
+fn rc_block(state: &RcState, ctx: &RcExecCtx, line: Str) {
+    rc_ui_empty(state, ctx);
+    rc_ui_line(state, ctx, line);
+    rc_ui_empty(state, ctx);
+}
+
+fn rc_printed_get(ctx: &RcExecCtx, key: Str) -> RcOptStr {
+    let i: i64 = 0;
+    while i < len(ctx.printed) {
+        if str_equal(ctx.printed[i].a, key) {
+            return RcOptStr { has: true, value: ctx.printed[i].b };
+        };
+        i = i + 1;
+    }
+    return RcOptStr { has: false, value: rc_lit("") };
+}
+
+fn rc_printed_set(ctx: &RcExecCtx, key: Str, value: Str) {
+    let i: i64 = 0;
+    while i < len(ctx.printed) {
+        if str_equal(ctx.printed[i].a, key) {
+            ctx.printed[i].b = value;
+            return;
+        };
+        i = i + 1;
+    }
+    ctx.printed.push(RcPairStr { a: key, b: value, has_b: true });
+}
+
+fn rc_render_text(state: &RcState, ctx: &RcExecCtx, kind: Str,
+                  ordinal: i64, text: Str,
+                  has_metadata: bool, metadata: &Vec<JsonField>,
+                  start: i64, finish: i64) {
+    if str_equal(kind, rc_lit("reasoning")) && !ctx.thinking {
+        return;
+    };
+    let key: Str = rc_cat3(kind, rc_lit("\0"), rc_i64_s(ordinal));
+    let previous_entry: RcOptStr = rc_printed_get(ctx, key);
+    let previous: Str = rc_lit("");
+    if previous_entry.has { previous = previous_entry.value; };
+    if previous_entry.has
+        && (str_equal(previous, text)
+            || !rc_starts_with(text, previous)) {
+        return;
+    };
+    rc_printed_set(ctx, key, text);
+    let value: Str = str_sub(
+        text, previous.len, text.len - previous.len);
+    let part_fields: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&part_fields, "id", JsonT::JString(rc_part_id(
+        ctx, rc_cat3(kind, rc_lit("-"), rc_i64_s(ordinal)))));
+    rc_push_jfield(&part_fields, "sessionID", JsonT::JString(ctx.session_id));
+    rc_push_jfield(&part_fields, "messageID", JsonT::JString(ctx.assistant_id));
+    rc_push_jfield(&part_fields, "type", JsonT::JString(kind));
+    rc_push_jfield(&part_fields, "text", JsonT::JString(value));
+    if str_equal(kind, rc_lit("reasoning")) {
+        if has_metadata {
+            let metadata_json: Json =
+                Json::Obj(rc_clone_fields(metadata));
+            rc_push_jfield(&part_fields, 
+                "metadata", rc_json_of_message(&metadata_json));
+        } else {
+            rc_push_jfield(&part_fields, "metadata", JsonT::JNull);
+        };
+    };
+    let time_fields: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&time_fields, "start", JsonT::JNumber(rc_i64_s(start)));
+    rc_push_jfield(&time_fields, "end", JsonT::JNumber(rc_i64_s(finish)));
+    rc_push_jfield(&part_fields, "time", JsonT::JObject(time_fields));
+    let data: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&data, "part", JsonT::JObject(part_fields));
+    if rc_emit(state, ctx, kind, finish, data) { return; };
+    let trimmed: Str = rc_trim(value);
+    if trimmed.len > 0 {
+        let line: Str = trimmed;
+        if !str_equal(kind, rc_lit("text")) {
+            line = str_cat(rc_lit("Thinking: "), trimmed);
+        };
+        if !ctx.is_tty {
+            state.core.stdout_chunks.push(str_cat(line, rc_lit("\n")));
+        } else if str_equal(kind, rc_lit("text")) {
+            rc_block(state, ctx, line);
+        } else {
+            rc_block(state, ctx, rc_cat5(
+                rc_text_dim(), rc_esc_italic(), line,
+                rc_text_normal(), rc_text_normal()));
+        };
+    };
+}
+
+fn rc_next_ordinal(ctx: &RcExecCtx, kind: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(ctx.ordinals) {
+        if str_equal(ctx.ordinals[i].name, kind) {
+            let n: i64 = ctx.ordinals[i].n;
+            ctx.ordinals[i].n = n + 1;
+            return n;
+        };
+        i = i + 1;
+    }
+    ctx.ordinals.push(RcCount { name: kind, n: 1 });
+    return 0;
+}
+
+fn rc_slot_get(ctx: &RcExecCtx, key: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(ctx.slots) {
+        if str_equal(ctx.slots[i].a, key) { return ctx.slots[i].b; };
+        i = i + 1;
+    }
+    return rc_lit("");
+}
+
+fn rc_slot_set(ctx: &RcExecCtx, key: Str, value: Str) {
+    let i: i64 = 0;
+    while i < len(ctx.slots) {
+        if str_equal(ctx.slots[i].a, key) {
+            ctx.slots[i].b = value;
+            return;
+        };
+        i = i + 1;
+    }
+    ctx.slots.push(RcPairStr { a: key, b: value, has_b: true });
+}
+
+fn rc_render_tool(state: &RcState, ctx: &RcExecCtx, id: Str,
+                  name: Str, input: &Json, result: &Json,
+                  metadata: JsonT, timestamp: i64) {
+    let printed_key: Str = str_cat(rc_lit("tool\0"), id);
+    if rc_printed_get(ctx, printed_key).has { return; };
+    rc_printed_set(ctx, printed_key, rc_lit(""));
+    let start: i64 = timestamp;
+    let i: i64 = 0;
+    while i < len(ctx.tool_started) {
+        if str_equal(ctx.tool_started[i].id, id) {
+            start = ctx.tool_started[i].timestamp;
+        };
+        i = i + 1;
+    }
+    let time_fields: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&time_fields, "start", JsonT::JNumber(rc_i64_s(start)));
+    rc_push_jfield(&time_fields, "end", JsonT::JNumber(rc_i64_s(timestamp)));
+    let time: JsonT = JsonT::JObject(time_fields);
+    let state_fields: Vec<JsonTField> = Vec::new();
+    let output_text: Str = rc_lit("");
+    let has_error_message: bool = false;
+    let error_message: Str = rc_lit("");
+    let is_error_result: bool = false;
+    match result {
+        Json::Obj(fields) => {
+            let type_value: RcOptJson = rc_assoc_msg_json(
+                &fields, rc_lit("type"));
+            let type_text: RcOptStr = rc_json_as_text(&type_value.value);
+            if type_value.has && type_text.has
+                && str_equal(type_text.value, rc_lit("error")) {
+                is_error_result = true;
+                let value: RcOptJson = rc_assoc_msg_json(
+                    &fields, rc_lit("value"));
+                let message: Str = rc_lit("");
+                if value.has {
+                    let as_text: RcOptStr =
+                        rc_json_as_text(&value.value);
+                    if as_text.has { message = as_text.value; };
+                };
+                rc_push_jfield(&state_fields, 
+                    "status", JsonT::JString(rc_lit("error")));
+                rc_push_jfield(&state_fields, 
+                    "input", rc_json_of_message(input));
+                rc_push_jfield(&state_fields, 
+                    "error", JsonT::JString(message));
+                rc_push_jfield(&state_fields, "metadata", metadata);
+                rc_push_jfield(&state_fields, "time", time);
+                output_text = rc_lit("");
+                has_error_message = true;
+                error_message = message;
+            };
+        },
+        _ => {}
+    }
+    if !is_error_result {
+        let text: Str = rc_lit("");
+        match result {
+            Json::Text(value) => { text = value; },
+            _ => { text = json_t_to_string(rc_json_of_message(result)); }
+        }
+        rc_push_jfield(&state_fields, 
+            "status", JsonT::JString(rc_lit("completed")));
+        rc_push_jfield(&state_fields, 
+            "input", rc_json_of_message(input));
+        rc_push_jfield(&state_fields, "output", JsonT::JString(text));
+        rc_push_jfield(&state_fields, "title", JsonT::JString(name));
+        rc_push_jfield(&state_fields, "metadata", metadata);
+        rc_push_jfield(&state_fields, "time", time);
+        output_text = text;
+    };
+    let part_fields: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&part_fields, "partID", JsonT::JString(rc_part_id(
+        ctx, str_cat(rc_lit("tool-"), id))));
+    rc_push_jfield(&part_fields, "sessionID", JsonT::JString(ctx.session_id));
+    rc_push_jfield(&part_fields, "messageID", JsonT::JString(ctx.assistant_id));
+    rc_push_jfield(&part_fields, "type", JsonT::JString(rc_lit("tool")));
+    rc_push_jfield(&part_fields, "id", JsonT::JString(id));
+    rc_push_jfield(&part_fields, "tool", JsonT::JString(name));
+    rc_push_jfield(&part_fields, "state", JsonT::JObject(state_fields));
+    let data: Vec<JsonTField> = Vec::new();
+    rc_push_jfield(&data, "part", JsonT::JObject(part_fields));
+    if rc_emit(state, ctx, rc_lit("tool_use"), timestamp, data) {
+        return;
+    };
+    let title: Str = rc_lit("");
+    let empty_object: bool = false;
+    match input {
+        Json::Obj(fields) => {
+            if len(fields) == 0 { empty_object = true; };
+        },
+        _ => {}
+    }
+    if empty_object {
+        title = rc_lit("Unknown");
+    } else {
+        title = json_t_to_string(rc_json_of_message(input));
+    };
+    if has_error_message {
+        rc_ui_line(state, ctx, rc_cat5(
+            rc_cat3(rc_text_normal(), rc_glyph_check(), rc_lit(" ")),
+            rc_text_normal(),
+            name,
+            rc_cat3(rc_lit(" "), title, rc_lit(" failed")),
+            rc_lit("")));
+        rc_report_error(state, 0, false, rc_lit(""),
+                        false, rc_empty_error(), error_message);
+    } else if str_equal(name, rc_lit("bash"))
+        || str_equal(name, rc_lit("shell")) {
+        let command: Str = rc_lit("");
+        match input {
+            Json::Obj(fields) => {
+                let value: RcOptJson = rc_assoc_msg_json(
+                    &fields, rc_lit("command"));
+                if value.has {
+                    let as_text: RcOptStr =
+                        rc_json_as_text(&value.value);
+                    if as_text.has { command = as_text.value; };
+                };
+            },
+            _ => {}
+        }
+        rc_ui_empty(state, ctx);
+        rc_ui_line(state, ctx, rc_cat4(
+            rc_text_normal(), rc_lit("$ "), rc_text_normal(), command));
+        if rc_trim(output_text).len > 0 {
+            rc_ui_line(state, ctx, output_text);
+        };
+        rc_ui_empty(state, ctx);
+    } else {
+        rc_ui_line(state, ctx, rc_cat5(
+            rc_cat3(rc_text_normal(), rc_glyph_gear(), rc_lit(" ")),
+            rc_text_normal(),
+            name,
+            rc_cat3(rc_lit(" "), title, rc_lit("")),
+            rc_lit("")));
+    };
+}
+
+fn rc_on_event(state: &RcState, ctx: &RcExecCtx, turn: &RcTurn,
+               event: &RcEvent) {
+    let timestamp: i64 = rc_now_ms(state);
+    rc_turn_reduce(state, turn, event);
+    if event.kind == 0 {
+        let seen: bool = false;
+        let i: i64 = 0;
+        while i < len(ctx.steps_started) {
+            if ctx.steps_started[i] == event.index { seen = true; };
+            i = i + 1;
+        }
+        if !seen {
+            ctx.steps_started.push(event.index);
+            let part_fields: Vec<JsonTField> = Vec::new();
+            rc_push_jfield(&part_fields, "id", JsonT::JString(rc_part_id(
+                ctx, rc_cat3(rc_lit("step-start-"),
+                             rc_i64_s(event.index), rc_lit("")))));
+            rc_push_jfield(&part_fields, "sessionID", JsonT::JString(ctx.session_id));
+            rc_push_jfield(&part_fields, "messageID", JsonT::JString(ctx.assistant_id));
+            rc_push_jfield(&part_fields, 
+                "type", JsonT::JString(rc_lit("step-start")));
+            let data: Vec<JsonTField> = Vec::new();
+            rc_push_jfield(&data, "part", JsonT::JObject(part_fields));
+            if !rc_emit(state, ctx, rc_lit("step_start"), timestamp, data) {
+                let model_id: Str = rc_lit("");
+                if ctx.has_model { model_id = ctx.model.id; };
+                rc_block(state, ctx, rc_cat5(
+                    rc_lit("> "), ctx.agent, rc_lit(" "),
+                    rc_glyph_dot(),
+                    str_cat(rc_lit(" "), model_id)));
+            };
+        };
+    } else if event.kind == 14 {
+        let tokens: RcTokensF = rc_tokens_of_usage(
+            event.has_usage, &event.usage);
+        let cost_bits: u64 = 0;
+        if event.has_usage && event.usage.has_cost {
+            cost_bits = event.usage.cost_bits;
+        };
+        let part_fields: Vec<JsonTField> = Vec::new();
+        rc_push_jfield(&part_fields, "id", JsonT::JString(rc_part_id(
+            ctx, rc_cat3(rc_lit("step-finish-"),
+                         rc_i64_s(event.index), rc_lit("")))));
+        rc_push_jfield(&part_fields, "sessionID", JsonT::JString(ctx.session_id));
+        rc_push_jfield(&part_fields, "messageID", JsonT::JString(ctx.assistant_id));
+        rc_push_jfield(&part_fields, 
+            "type", JsonT::JString(rc_lit("step-finish")));
+        rc_push_jfield(&part_fields, "reason", JsonT::JString(
+            rc_finish_reason_to_string(event.finish_reason)));
+        let cost_json: Json = Json::Float(cost_bits);
+        rc_push_jfield(&part_fields, 
+            "cost", rc_json_of_message(&cost_json));
+        let tokens_json: Json = rc_tokens_to_json(&tokens);
+        rc_push_jfield(&part_fields, 
+            "tokens", rc_json_of_message(&tokens_json));
+        let data: Vec<JsonTField> = Vec::new();
+        rc_push_jfield(&data, "part", JsonT::JObject(part_fields));
+        rc_emit(state, ctx, rc_lit("step_finish"), timestamp, data);
+    } else if event.kind == 1 {
+        rc_slot_set(ctx, str_cat(rc_lit("text\0"), event.id), rc_lit(""));
+    } else if event.kind == 4 {
+        rc_slot_set(ctx, str_cat(rc_lit("reasoning\0"), event.id),
+                    rc_lit(""));
+    } else if event.kind == 2 {
+        let key: Str = str_cat(rc_lit("text\0"), event.id);
+        rc_slot_set(ctx, key, str_cat(rc_slot_get(ctx, key), event.text));
+    } else if event.kind == 5 {
+        let key: Str = str_cat(rc_lit("reasoning\0"), event.id);
+        rc_slot_set(ctx, key, str_cat(rc_slot_get(ctx, key), event.text));
+    } else if event.kind == 3 {
+        let full: Str = event.text;
+        if !event.has_text {
+            full = rc_slot_get(ctx, str_cat(rc_lit("text\0"), event.id));
+        };
+        let no_metadata: Vec<JsonField> = Vec::new();
+        rc_render_text(state, ctx, rc_lit("text"),
+                       rc_next_ordinal(ctx, rc_lit("text")), full,
+                       false, &no_metadata, timestamp, timestamp);
+    } else if event.kind == 6 {
+        let full: Str = event.text;
+        if !event.has_text {
+            full = rc_slot_get(
+                ctx, str_cat(rc_lit("reasoning\0"), event.id));
+        };
+        rc_render_text(state, ctx, rc_lit("reasoning"),
+                       rc_next_ordinal(ctx, rc_lit("reasoning")), full,
+                       event.has_fields, &event.fields,
+                       timestamp, timestamp);
+    } else if event.kind == 7 {
+        rc_tool_name_set(ctx, event.id, event.name);
+        rc_tool_started_set(ctx, event.id, timestamp);
+    } else if event.kind == 11 {
+        rc_tool_name_set(ctx, event.id, event.name);
+        rc_tool_input_set(ctx, event.id, &event.payload);
+        if !rc_tool_started_has(ctx, event.id) {
+            rc_tool_started_set(ctx, event.id, timestamp);
+        };
+    } else if event.kind == 12 {
+        let metadata: JsonT = JsonT::JObject(Vec::new());
+        if event.has_fields {
+            let metadata_json: Json =
+                Json::Obj(rc_clone_fields(&event.fields));
+            metadata = rc_json_of_message(&metadata_json);
+        } else {
+            let i: i64 = 0;
+            while i < len(ctx.tool_progress) {
+                if str_equal(ctx.tool_progress[i].id, event.id) {
+                    let progress_json: Json = Json::Obj(
+                        rc_clone_fields(&ctx.tool_progress[i].metadata));
+                    metadata = rc_json_of_message(&progress_json);
+                };
+                i = i + 1;
+            }
+        };
+        let name: Str = event.name;
+        let k: i64 = 0;
+        while k < len(ctx.tool_names) {
+            if str_equal(ctx.tool_names[k].a, event.id) {
+                name = ctx.tool_names[k].b;
+            };
+            k = k + 1;
+        }
+        let input: Json = Json::Obj(Vec::new());
+        let m: i64 = 0;
+        while m < len(ctx.tool_inputs) {
+            if str_equal(ctx.tool_inputs[m].id, event.id) {
+                input = rc_clone_msg_json(&ctx.tool_inputs[m].input);
+            };
+            m = m + 1;
+        }
+        rc_render_tool(state, ctx, event.id, name, &input,
+                       &event.payload, metadata, timestamp);
+    } else if event.kind == 13 {
+        let found: i64 = -1;
+        let i: i64 = 0;
+        while i < len(ctx.tool_progress) {
+            if str_equal(ctx.tool_progress[i].id, event.id) {
+                found = i;
+            };
+            i = i + 1;
+        }
+        if found >= 0 {
+            ctx.tool_progress[found].metadata =
+                rc_clone_fields(&event.fields);
+        } else {
+            ctx.tool_progress.push(RcProgress {
+                id: event.id,
+                metadata: rc_clone_fields(&event.fields),
+            });
+        };
+    };
+    // Finish/Raw/Compaction/tool-input delta/end/error: no-op.
+}
+
+fn rc_tool_name_set(ctx: &RcExecCtx, id: Str, name: Str) {
+    let i: i64 = 0;
+    while i < len(ctx.tool_names) {
+        if str_equal(ctx.tool_names[i].a, id) {
+            ctx.tool_names[i].b = name;
+            return;
+        };
+        i = i + 1;
+    }
+    ctx.tool_names.push(RcPairStr { a: id, b: name, has_b: true });
+}
+
+fn rc_tool_input_set(ctx: &RcExecCtx, id: Str, input: &Json) {
+    let i: i64 = 0;
+    while i < len(ctx.tool_inputs) {
+        if str_equal(ctx.tool_inputs[i].id, id) {
+            ctx.tool_inputs[i].input = rc_clone_msg_json(input);
+            return;
+        };
+        i = i + 1;
+    }
+    ctx.tool_inputs.push(RcToolInput {
+        id: id, input: rc_clone_msg_json(input),
+    });
+}
+
+fn rc_tool_started_has(ctx: &RcExecCtx, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(ctx.tool_started) {
+        if str_equal(ctx.tool_started[i].id, id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn rc_tool_started_set(ctx: &RcExecCtx, id: Str, timestamp: i64) {
+    let i: i64 = 0;
+    while i < len(ctx.tool_started) {
+        if str_equal(ctx.tool_started[i].id, id) {
+            ctx.tool_started[i].timestamp = timestamp;
+            return;
+        };
+        i = i + 1;
+    }
+    ctx.tool_started.push(RcToolStarted { id: id, timestamp: timestamp });
+}
+
+fn rc_execute_fail(state: &RcState, options: &RcOptions,
+                   has_session_id: bool, session_id: Str,
+                   message: Str) -> RcOutcome {
+    rc_report_error(state, options.format, has_session_id, session_id,
+                    false, rc_empty_error(), message);
+    let outcome: RcOutcome = rc_failed_outcome(options);
+    outcome.has_session_id = has_session_id;
+    outcome.session_id = session_id;
+    return outcome;
+}
+
+
+fn rc_push_request(calls: &Vec<RcRequest>, request: RcRequest) {
+    calls.push(request);
+}
+
+fn rc_run_transport(state: &RcState, transport: &RcTransportState,
+                    ctx: &RcExecCtx, turn: &RcTurn,
+                    request: RcRequest) {
+    rc_push_request(&transport.queue.call_log.calls, request);
+    let ei: i64 = 0;
+    while ei < len(transport.queue.event_queue.events) {
+        rc_on_event(state, ctx, turn,
+                    &transport.queue.event_queue.events[ei]);
+        ei = ei + 1;
+    }
+    if transport.set_structured[0] != 0 {
+        rc_set_structured_error(
+            state, true, transport.structured[0]);
+    };
+    if transport.set_cancelled[0] != 0 {
+        rc_set_cancelled(state, transport.cancelled[0] != 0);
+    };
+}
+
+
+fn rc_base_outcome(options: &RcOptions, target: &RcTarget,
+                   title: &RcOptStr, archived: bool,
+                   session_id: Str) -> RcOutcome {
+    return RcOutcome {
+        exit_code: 0,
+        has_session_id: true, session_id: session_id,
+        resume: target.resume,
+        has_forked_from: target.has_forked_from,
+        forked_from: target.forked_from,
+        has_title: title.has, title: title.value,
+        archived: archived,
+        worktree_kind: options.worktree_kind,
+        worktree_name: options.worktree_name,
+    };
+}
+
+
+fn rc_make_exec_ctx(options: &RcOptions, target: &RcTarget,
+                    session_id: Str, assistant_id: Str,
+                    is_tty: bool) -> RcExecCtx {
+    return RcExecCtx {
+        format: options.format,
+        thinking: options.thinking,
+        is_tty: is_tty,
+        session_id: session_id,
+        assistant_id: assistant_id,
+        agent: target.agent,
+        has_model: target.has_model,
+        model: target.model,
+        blank: rc_cell_i64(0),
+        printed: rc_empty_pairs(),
+        steps_started: rc_empty_i64s(),
+        tool_progress: rc_empty_progress(),
+        ordinals: rc_empty_counts(),
+        slots: rc_empty_pairs(),
+        tool_inputs: rc_empty_tool_inputs(),
+        tool_names: rc_empty_pairs(),
+        tool_started: rc_empty_tool_started(),
+    };
+}
+
+fn rc_empty_i64s() -> Vec<i64> { let v: Vec<i64> = Vec::new(); return v; }
+
+fn rc_execute(state: &RcState, transport: &RcTransportState,
+              options: &RcOptions,
+              has_piped: bool, piped: Str, directory: Str,
+              is_tty: bool) -> RcOutcome {
+    let validation: RcUnitResult = rc_validate(options);
+    if !validation.ok {
+        return rc_execute_fail(state, options, false, rc_lit(""),
+                               validation.error);
+    };
+    let prepared: RcStrResult = rc_prepare_message(
+        options, has_piped, piped);
+    if !prepared.ok {
+        return rc_execute_fail(state, options, false, rc_lit(""),
+                               prepared.error);
+    };
+    let message: Str = prepared.value;
+    let file_parts: RcFileParts = rc_prepare_files(
+        state, directory, &options.files);
+    if !file_parts.ok {
+        return rc_execute_fail(state, options, false, rc_lit(""),
+                               file_parts.error);
+    };
+    if options.has_session
+        && (options.session.len < 3
+            || !str_equal(str_sub(options.session, 0, 3), rc_lit("ses"))) {
+        let field: Str = rc_lit("sessionID");
+        if options.session.len == 0 { field = rc_lit("id"); };
+        return rc_execute_fail(
+            state, options, false, rc_lit(""),
+            rc_cat3(rc_lit("Expected a string starting with \"ses\"\n  at [\""),
+                    field, rc_lit("\"]")));
+    };
+    let has_explicit_model: bool = false;
+    let explicit_model: RcModel = rc_empty_model();
+    if options.has_model && options.model.len > 0 {
+        let parsed: Result<ModelRef, Str> = model_ref_parse(options.model);
+        if !parsed.is_ok() {
+            let parse_error: Str = match parsed {
+                Err(message) => { message },
+                Ok(_) => { rc_lit("") }
+            };
+            return rc_execute_fail(state, options, false, rc_lit(""),
+                                   parse_error);
+        };
+        let ref_value: ModelRef = parsed.unwrap();
+        has_explicit_model = true;
+        explicit_model = RcModel {
+            id: ref_value.model_id,
+            provider_id: ref_value.provider_id,
+            has_variant: false, variant: rc_lit(""),
+        };
+        match ref_value.variant {
+            Some(variant) => {
+                explicit_model.has_variant = true;
+                explicit_model.variant = variant;
+            },
+            None => {}
+        }
+    };
+    if options.has_agent {
+        let i: i64 = 0;
+        while i < len(state.host.agent_rules) {
+            if str_equal(state.host.agent_rules[i].agent, options.agent) {
+                return rc_execute_fail(
+                    state, options, false, rc_lit(""),
+                    state.host.agent_rules[i].error);
+            };
+            i = i + 1;
+        }
+    };
+    let target: RcTarget = rc_resolve_target(
+        state, options, directory,
+        has_explicit_model, explicit_model);
+    if !target.ok {
+        return rc_execute_fail(state, options, false, rc_lit(""),
+                               target.error);
+    };
+    let session_idx: i64 = target.session_idx;
+    let session_id: Str = state.core.sessions[session_idx].id;
+    let title: RcOptStr = rc_title_update(options, target.resume, message);
+    let archived: bool = rc_archived_update(options, target.resume);
+    if title.has {
+        state.core.sessions[session_idx].has_title = true;
+        state.core.sessions[session_idx].title = title.value;
+    };
+    if archived {
+        state.core.sessions[session_idx].has_archived = true;
+        state.core.sessions[session_idx].time_archived = rc_now_ms(state);
+    };
+    let prompt_parts: Vec<Str> = Vec::new();
+    prompt_parts.push(message);
+    let attachments: Vec<RcPairStr> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(file_parts.parts) {
+        if file_parts.parts[fi].part_kind == 0 {
+            prompt_parts.push(file_parts.parts[fi].text);
+        } else {
+            attachments.push(RcPairStr {
+                a: file_parts.parts[fi].uri,
+                b: file_parts.parts[fi].name,
+                has_b: true,
+            });
+        };
+        fi = fi + 1;
+    }
+    let prompt_text: Str = rc_join_strs(&prompt_parts, rc_lit("\n\n"));
+    let user_message: RcMessage = rc_msg_user(state, prompt_text);
+    rc_add_message(state, session_idx, user_message);
+    let assistant_id: Str = rc_create_id(state);
+    let ctx: RcExecCtx = rc_make_exec_ctx(
+        options, &target, session_id, assistant_id, is_tty);
+    let turn: RcTurn = rc_turn_empty();
+    let request: RcRequest = RcRequest {
+        session_id: session_id,
+        message: prompt_text,
+        files: attachments,
+        agent: target.agent,
+        has_model: target.has_model,
+        model: target.model,
+        auto: options.auto,
+        thinking: options.thinking,
+        format: options.format,
+    };
+    rc_run_transport(state, transport, &ctx, &turn, request);
+    let base_outcome: RcOutcome = rc_base_outcome(
+        options, &target, &title, archived, session_id);
+    if transport.ok[0] == 0 {
+        let failure: Str = transport.error[0];
+        let structured: RcOptError =
+            rc_take_structured_error(state, failure);
+        rc_record_turn_failure(
+            state, session_idx, structured.has, structured.error,
+            failure);
+        if !rc_is_cancelled(state) {
+            rc_report_error(state, options.format, true, session_id,
+                            structured.has, structured.error, failure);
+        };
+        base_outcome.exit_code = 1;
+        return base_outcome;
+    };
+    let result: RcTurnResult = rc_turn_complete(state, &turn);
+    if !result.ok {
+        rc_report_error(state, options.format, true, session_id,
+                        false, rc_empty_error(), result.error);
+        base_outcome.exit_code = 1;
+        return base_outcome;
+    };
+    let model: RcModel = rc_empty_model();
+    if target.has_model { model = target.model; };
+    // ~time_completed:(Message.now_ms ()) before assistant base.
+    let time_completed: i64 = rc_now_ms(state);
+    let assistant: RcMessage = rc_blank_message();
+    assistant.kind = 1;
+    assistant.id = rc_create_id(state);
+    assistant.time_created = rc_now_ms(state);
+    assistant.agent = target.agent;
+    assistant.model = model;
+    assistant.has_finish = true;
+    assistant.finish = rc_finish_reason_to_string(result.finish_reason);
+    if result.has_usage && result.usage.has_cost {
+        assistant.has_cost = true;
+        assistant.cost_bits = result.usage.cost_bits;
+    };
+    assistant.has_tokens = true;
+    assistant.tokens = result.tokens;
+    assistant.has_time_completed = true;
+    assistant.time_completed = time_completed;
+    assistant.payload_text = str_cat(
+        rc_lit("credential=- snapshot=- rawFinish=- native=- retry=- content="),
+        rc_canon_contents(&result.content));
+    rc_add_message(state, session_idx, assistant);
+    if result.finish_reason == 4 {
+        let failure: Str = rc_lit("Session failed");
+        if result.has_finish_detail { failure = result.finish_detail; };
+        let idle: RcMessage = rc_msg_idle(
+            state, true, rc_error_of_message(failure), rc_lit("failed"));
+        let idle_created: i64 = idle.time_created;
+        rc_add_message(state, session_idx, idle);
+        rc_apply_execution(state, session_idx, idle_created,
+                           rc_lit("failed"), rc_lit("user"));
+        rc_report_error(state, options.format, true, session_id,
+                        false, rc_empty_error(), failure);
+        base_outcome.exit_code = 1;
+        return base_outcome;
+    };
+    let idle: RcMessage = rc_msg_idle(
+        state, false, rc_empty_error(), rc_lit("succeeded"));
+    let idle_created: i64 = idle.time_created;
+    rc_add_message(state, session_idx, idle);
+    rc_apply_execution(state, session_idx, idle_created,
+                       rc_lit("succeeded"), rc_lit("user"));
+    return base_outcome;
+}
+
+fn rc_run_args(state: &RcState, transport: &RcTransportState,
+               args: &Vec<Str>,
+               has_piped: bool, piped: Str, directory: Str,
+               is_tty: bool) -> RcOutcome {
+    let parsed: RcParse = rc_parse(args);
+    if !parsed.ok {
+        rc_report_error(state, 0, false, rc_lit(""),
+                        false, rc_empty_error(), parsed.error);
+        let defaults: RcOptions = rc_default_options();
+        let outcome: RcOutcome = rc_failed_outcome(&defaults);
+        outcome.exit_code = 1;
+        return outcome;
+    };
+    return rc_execute(state, transport, &parsed.options, has_piped, piped,
+                      directory, is_tty);
+}
