@@ -74,6 +74,33 @@ def fn_signatures(text):
         sigs.setdefault(name, []).append(sig)
     return sigs
 
+_CTX = None
+def _work(p):
+    texts, defs, imports_map, unique_owner, def_count, definers, reach = _CTX
+    def prefix(q):
+        return os.path.splitext(os.path.basename(q))[0] + '__'
+    text = re.sub(r'@import\s+"(?!(?:sa_std)/)[^"]+"\s*;?\n?', '', texts[p])
+    words = set(re.findall(r'[A-Za-z_]\w*', text))
+    mapping = {}
+    for s in defs[p]:
+        if s in words: mapping[s] = prefix(p) + s
+    for imp in imports_map[p]:
+        for s in defs.get(imp, ()):
+            if s in words: mapping.setdefault(s, prefix(imp) + s)
+    for s in words:
+        if s in mapping: continue
+        q = unique_owner.get(s)
+        if q is not None and q != p and def_count[s] == 1:
+            mapping[s] = prefix(q) + s
+            continue
+        if s not in definers: continue
+        cands = [qq for qq in definers[s] if qq == p or qq in reach[p]]
+        if len(cands) == 1:
+            mapping[s] = prefix(cands[0]) + s
+    rn = A.rename_outside_strings(text, mapping)
+    blocks, rest = extract_type_blocks(rn)
+    return p, rn, blocks, rest, fn_signatures(rn), set(re.findall(r'[A-Za-z_]\w*', rest))
+
 def main():
     outdir = sys.argv[1]; K = int(sys.argv[2])
     args = sys.argv[3:]
@@ -116,36 +143,19 @@ def main():
         reach[p] = acc
         return acc
     for p in order: compute_reach(p)
-    # renamed texts
-    renamed = {}
-    for p in order:
-        text = re.sub(r'@import\s+"(?!(?:sa_std)/)[^"]+"\s*;?\n?', '', texts[p])
-        mapping = {}
-        for s in defs[p]:
-            mapping[s] = prefix(p) + s
-        for imp in A.imports_of(p, texts[p]):
-            for s in defs.get(imp, ()):
-                mapping.setdefault(s, prefix(imp) + s)
-        for s, q in unique_owner.items():
-            if q != p and def_count[s] == 1:
-                mapping.setdefault(s, prefix(q) + s)
-        words = set(re.findall(r'[A-Za-z_]\w*', text))
-        for s in words:
-            if s in mapping or s not in definers: continue
-            cands = [q for q in definers[s] if q == p or q in reach[p]]
-            if len(cands) == 1:
-                mapping[s] = prefix(cands[0]) + s
-        mapping = {s: n for s, n in mapping.items() if s in words}
-        renamed[p] = A.rename_outside_strings(text, mapping)
-    # type blocks + stripped texts + signatures
+    # renamed texts (parallel; mapping restricted to words in text)
+    import multiprocessing as mp
+    imports_map = {p: A.imports_of(p, texts[p]) for p in order}
+    global _CTX
+    _CTX = (texts, defs, imports_map, unique_owner, def_count, definers, reach)
+    renamed = {}; stripped = {}; sigs_by_file = {}; words_by_file = {}
     all_types = []
-    stripped = {}
-    sigs_by_file = {}
+    with mp.Pool(min(8, len(order))) as pool:
+        for p, rn, blocks, rest, sigs, wds in pool.imap_unordered(_work, order):
+            renamed[p] = rn; stripped[p] = rest; sigs_by_file[p] = sigs; words_by_file[p] = wds
     for p in order:
-        blocks, rest = extract_type_blocks(renamed[p])
+        blocks, _ = extract_type_blocks(renamed[p])
         all_types.extend(blocks)
-        stripped[p] = rest
-        sigs_by_file[p] = fn_signatures(renamed[p])
     types_text = '\n'.join(all_types)
     # file -> crate (first path component under ROOT)
     def crate_of(p):
@@ -185,6 +195,12 @@ def main():
                 imp = m.group(1)
                 queue.append(os.path.normpath(os.path.join(os.path.dirname(rel), imp)))
                 queue.append(os.path.normpath(imp))
+    all_imports = []
+    seen_imp = set()
+    for p in order:
+        for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"\s*;?', texts[p]):
+            if m.group(1) not in seen_imp:
+                seen_imp.add(m.group(1)); all_imports.append(f'@import "{m.group(1)}"')
     os.makedirs(outdir, exist_ok=True)
     meta = {'units': []}
     for ui, ucrates in enumerate(units):
@@ -195,7 +211,7 @@ def main():
         # referenced external fn names
         ref_words = set()
         for p in files:
-            ref_words |= set(re.findall(r'[A-Za-z_]\w*', stripped[p]))
+            ref_words |= words_by_file[p]
         if ui == main_unit and main_path:
             ref_words |= set(re.findall(r'[A-Za-z_]\w*', open(main_path).read()))
         stubs = []
@@ -209,12 +225,7 @@ def main():
                     stub_names.append(name)
         # sa_std imports: union over the whole closure (transitive
         # imports through stripped crate files must not be lost)
-        imports = []
-        seen_imp = set()
-        for p in order:
-            for m in re.finditer(r'@import\s+"(sa_std/[^"]+)"\s*;?', texts[p]):
-                if m.group(1) not in seen_imp:
-                    seen_imp.add(m.group(1)); imports.append(f'@import "{m.group(1)}"')
+        imports = all_imports
         body = '\n'.join(stripped[p] for p in files)
         # dedupe extern decls by name + drop sa_std conflicts
         seen_extern = set(); lines = []
