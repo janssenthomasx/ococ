@@ -1,0 +1,41 @@
+From 68ba273a5e16ee002d16a577c49e4014957ab868 Mon Sep 17 00:00:00 2001
+From: Janssen Thomas <janssenthomasx@gmail.com>
+Date: Mon, 21 Dec 2026 14:54:55 +0000
+Subject: [PATCH 3/3] build-asm: __sla_relelems_ helpers join COMDAT +
+ no-inline lists (phase 2b consistency; helpers are per-type unique, full
+ binary text unchanged)
+
+---
+ lib/emit_asm.ml   | 2 +-
+ lib/inline_asm.ml | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lib/emit_asm.ml b/lib/emit_asm.ml
+index 1eee982..b076eb9 100644
+--- a/lib/emit_asm.ml
++++ b/lib/emit_asm.ml
+@@ -139082,7 +139082,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+                  in
+                  pre "__sla_deepcopy_" || pre "__sla_vcopy_"
+                  || pre "__sla_release_" || pre "__sla_reldup_"
+-                 || pre "__sla_move_")
++                 || pre "__sla_move_" || pre "__sla_relelems_")
+            in
+            if comdat then begin
+              let l = fn_label fsig in
+diff --git a/lib/inline_asm.ml b/lib/inline_asm.ml
+index fa69622..b9cc425 100644
+--- a/lib/inline_asm.ml
++++ b/lib/inline_asm.ml
+@@ -276,7 +276,7 @@ let is_sla_copy_helper =
+         pre "__sla_deepcopy_" || pre "__sla_vcopy_"
+         (* phase 2/2b: shared byte-move and release helpers *)
+         || pre "__sla_move_" || pre "__sla_release_"
+-        || pre "__sla_reldup_")
++        || pre "__sla_reldup_" || pre "__sla_relelems_")
+ 
+ let rec check_inlineable plan (s : func_sig) =
+   let reject r = (None, Some r) in
+-- 
+2.47.3
+
