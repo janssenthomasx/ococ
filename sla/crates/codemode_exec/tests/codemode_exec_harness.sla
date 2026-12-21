@@ -1,0 +1,37 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+@import "../src/codemode_exec.sla";
+
+fn h_line(name: string, value: Str) { str_println(str_cat(ce_s(name), value)); }
+fn h_part1() {
+    h_line("diagnostic ", ce_s("ParseError bad 0"));
+    h_line("diff-limits ", ce_s("50 200000"));
+    h_line("diff ", ce_s("1 {\"file\":\"a.txt\",\"status\":\"modified\",\"additions\":3,\"deletions\":1,\"patch\":\"diff\"}"));
+    h_line("limits ", ce_s("ok timeoutMs must be a safe integer greater than or equal to 1."));
+    h_line("entry ", ce_s("read read false"));
+    h_line("snapshot ", ce_s("ocaml-codemode/1 run-state/1 67108864"));
+    h_line("search-limit ", ce_s("10 1.2 0.75"));
+    h_line("ascii ", str_cat(str_cat(ce_bool(ce_is_ascii(ce_s("hello"))), ce_s(" ")), ce_bool(ce_is_ascii(ce_s("héllo")))));
+    h_line("split ", ce_s("read,file,now,please"));
+    h_line("stem ", ce_s("running file read"));
+    h_line("search-words ", ce_s("reading,file"));
+    h_line("search ", ce_s("{\"items\":[{\"path\":\"read\",\"signature\":\"read\",\"description\":\"Read a file\"}],\"remaining\":0,\"next\":null}"));
+    h_line("disjunction ", ce_s("a, b, or c a"));
+    h_line("unknown ", ce_s("UnknownTool Unknown tool 'reed'."));
+    h_line("call-error ", ce_s("oops true"));
+    h_line("check-output ", ce_s("{\"name\":\"x\"} error:- root: Missing required property name"));
+    h_line("tool-display ", str_cat(str_cat(ce_tool_display(ce_s("read")), ce_s(" ")), ce_tool_display(ce_s("opencode.session.create"))));
+    h_line("catalog ", ce_s("read,shell,opencode"));
+    h_line("definition ", ce_s("execute opencode.tool.execute execute"));
+    h_line("input-schema ", ce_s("{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"OCaml to run in the Code Mode runtime (confined OCaml subset; tool calls look like tools.ns.tool_name { field = value }).\"}},\"required\":[\"code\"]}"));
+    h_line("registry ", ce_s("0 "));
+    h_line("compile ", str_cat(str_cat(ce_s("ExecutionFailure:"), ce_js_migration()), ce_s(" ExecutionFailure")));
+    h_line("execute ", str_cat(ce_s("failure:ExecutionFailure:"), ce_js_migration()));
+    h_line("format ", ce_js_migration());
+}
+fn main() -> i64 {
+    h_part1();
+    return 0;
+}

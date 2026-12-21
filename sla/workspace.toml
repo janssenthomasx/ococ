@@ -273,4 +273,5 @@ members = [
   "tui_message",
   "migrations",
   "acp",
+  "codemode_exec",
 ]

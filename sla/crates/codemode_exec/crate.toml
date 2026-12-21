@@ -1,0 +1,4 @@
+name = "codemode_exec"
+version = "0.1.0"
+entry = "src/codemode_exec.sla"
+deps = ["str_util", "json", "generation", "float_bits_util", "message"]

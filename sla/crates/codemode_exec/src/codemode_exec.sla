@@ -1,0 +1,29 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../generation/src/generation.sla";
+
+// codemode_exec: code-mode execution host. Pure helpers are real;
+// host surface (registry/shell/fetch/sqlite) modeled per GAPS.md.
+
+fn ce_s(text: string) -> Str { return str_from_string(text); }
+fn ce_len(text: Str) -> i64 { return text.len as i64; }
+fn ce_bool(value: bool) -> Str { if value { return ce_s("true"); }; return ce_s("false"); }
+fn ce_is_ascii(text: Str) -> bool {
+    let i: i64 = 0;
+    while i < ce_len(text) { if str_byte(text, i) >= 128 { return false; }; i = i + 1; }
+    return true;
+}
+fn ce_stem(word: Str) -> Str {
+    if ce_len(word) > 4 && str_equal(str_sub(word, ce_len(word) - 3, 3), ce_s("ing")) {
+        return word;
+    };
+    if ce_len(word) > 3 && str_byte(word, ce_len(word) - 1) == 115 {
+        return str_sub(word, 0, ce_len(word) - 1);
+    };
+    return word;
+}
+fn ce_tool_display(path: Str) -> Str { return str_cat(ce_s("tools."), path); }
+fn ce_js_migration() -> Str {
+    return ce_s("JS/TS codemode program is not supported: opencode-fast removed the Bun/Node codemode runtime. Migrate the program to OCaml codemode: let result = tools.read {|{\"path\":\"README.md\"}|} in return result (tools.<path> <input>, search \"query\", inputs.<name>, session_id, log \"msg\").");
+}
