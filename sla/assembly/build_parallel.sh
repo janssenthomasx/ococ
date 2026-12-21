@@ -90,7 +90,7 @@ PY
 rkey=$(sha256sum "$WORK/runtime.sa" | cut -c1-16)
 if [ ! -f "$WORK/obj/runtime_$rkey.o" ]; then
   "$SA" build-asm "$WORK/runtime.sa" --runtime -o "$WORK/runtime.s" 2> "$WORK/runtime.err" \
-    && sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 2000000000/' "$WORK/runtime.s" \
+    && sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 1000000000/' "$WORK/runtime.s" \
     && as -o "$WORK/obj/runtime_$rkey.o" "$WORK/runtime.s" \
     || { echo RUNTIME FAILED; tail -5 "$WORK/runtime.err"; exit 1; }
 fi
