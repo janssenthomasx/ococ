@@ -6399,25 +6399,24 @@ fn sq_gm_none() -> SqGetMessageRes {
     return SqGetMessageRes::SqOkGetMessage(None);
 }
 
-fn sq_gm_fill(result: &SqGetMessageRes, session_id: Str, message: &SqMessage) {
-    match result {
-        SqGetMessageRes::SqOkGetMessage(found) => {
-            match found {
-                Some(sm) => {
-                    sm.session_id = session_id;
-                    sq_msg_clone_into(&sm.message, message);
-                },
-                None => {}
-            };
-        },
-        SqGetMessageRes::SqErrGetMessage(_) => {}
-    };
+
+
+fn sq_gm_ok_wrap(sm: &SqSessionMessage) -> SqGetMessageRes {
+    let wrapped: SqSessionMessage = sq_gm_sm_shell();
+    wrapped.session_id = sm.session_id;
+    sq_msg_clone_into(&wrapped.message, &sm.message);
+    return SqGetMessageRes::SqOkGetMessage(Some(wrapped));
+}
+
+fn sq_gm_ok_of(sm: &SqSessionMessage) -> SqGetMessageRes {
+    return sq_gm_ok_wrap(sm);
 }
 
 fn sq_gm_ok(session_id: Str, message: &SqMessage) -> SqGetMessageRes {
-    let result: SqGetMessageRes = sq_gm_shell();
-    sq_gm_fill(&result, session_id, message);
-    return result;
+    let sm: SqSessionMessage = sq_gm_sm_shell();
+    sm.session_id = session_id;
+    sq_msg_clone_into(&sm.message, message);
+    return sq_gm_ok_of(&sm);
 }
 
 fn sq_message_res_is_ok(res: &SqMessageRes) -> bool {
