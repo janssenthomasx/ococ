@@ -1,0 +1,5231 @@
+// tui_app: TUI component integration state machine (lib/tui_app.ml).
+// Composes Tui_live (turn lifecycle), Tui_input (prompt editing),
+// Tui_dialog (palette/select dialogs), Tui_sidebar (sidebar, tabs,
+// composer), Tui_themes (theme fan-out) and Tui_screens snapshots
+// into one state machine. Pure state/step/render; the caller owns
+// transport, session switching effects and the terminal loop.
+//
+// Port notes (AJ2):
+// - Ported dependency crates are @imported directly (tui_live,
+//   tui_dialog, tui_dialogs, connect, tui_themes, form_present,
+//   tui_feature, session, message, tui, tui_theme, tui_util,
+//   tui_keybind, auth_login, prompt_attach, tui_slot, tui_effects,
+//   tui_slash, model_preference, background_jobs, worktree,
+//   mini_service, json, str_util, tui_pixel, tui_notty,
+//   tui_plugin_js, fuzzy, global_paths, provider_transport,
+//   session_cmd, tool_hooks).
+// - Unported dependencies are mirrored locally for the slices
+//   tui_app touches: Tui_input (Ti*), Tui_sidebar (Tsb*),
+//   Tui_screens (Tsc*), Codemode_exec (Ce*), Tui_message (Tm*).
+//   Mirror functions reproduce the OCaml behavior 1:1 for the
+//   used slice; when those crates land, the mirrors should be
+//   replaced by @imports (TODO(G394)).
+// - OCaml module-level refs (console, fps overlay, hooks, goal
+//   mailbox/stash) live in TaGlobals, threaded by & through the
+//   functions that touch them. Hooks are host-scripted outcome
+//   tables (TaHost) following the established crate pattern.
+// - settings_stored (a function in OCaml) is modeled as data:
+//   TaSettings.values parallel to tg_settings() order.
+// - State uses RefCell sub-states (fn-size / G83 / G119).
+// - Float state fields are stored as u64 bits (G6).
+
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../json/src/json.sla";
+@import "../../tui_theme/src/tui_theme.sla";
+@import "tui_util_local.sla";
+@import "../../tui_live/src/tui_live.sla";
+@import "../../tui_dialog/src/tui_dialog.sla";
+@import "tui_dialogs_local.sla";
+@import "tui_themes_local.sla";
+@import "../../form_present/src/form_present.sla";
+@import "../../tui_feature/src/tui_feature.sla";
+@import "../../tui/src/tui.sla";
+@import "../../tui_keybind/src/tui_keybind.sla";
+@import "../../prompt_attach/src/prompt_attach.sla";
+@import "../../tui_effects/src/tui_effects.sla";
+@import "../../tui_slash/src/tui_slash.sla";
+@import "../../background_jobs/src/background_jobs.sla";
+@import "../../global_paths/src/global_paths.sla";
+@import "../../auth_models/src/auth_models.sla";
+@import "../../connect/src/connect.sla";
+@import "../../worktree/src/worktree.sla";
+
+extern "C" fn sa_math_exp(x: f64) -> f64;
+extern "C" fn sa_math_log(x: f64) -> f64;
+
+// ---- local mirrors of connect / mini_service / worktree /
+// auth_login data types used by the state scaffolding. The full
+// crates are re-imported when their segments land (S3-S5); the
+// mirrors keep the S1 closure small enough for build-asm.
+// TODO(G394) ----
+
+enum MsPermDecision {
+    Once,
+    Always,
+    Reject,
+}
+
+struct MsPermReply {
+    session_id: Str,
+    request_id: Str,
+    decision: MsPermDecision,
+    message: Option<Str>,
+}
+
+struct AlWhen {
+    key: Str,
+    op: Str,
+    value_text: Str,
+}
+
+struct AlPair {
+    key: Str,
+    value: Str,
+}
+
+struct AlFormField {
+    key: Str,
+    field_type: Str,
+    has_title: bool,
+    title: Str,
+    has_description: bool,
+    description: Str,
+    required: bool,
+    hidden: bool,
+    whens: Vec<AlWhen>,
+    has_format: bool,
+    format: Str,
+    has_min_length: bool,
+    min_length: i64,
+    has_max_length: bool,
+    max_length: i64,
+    has_pattern: bool,
+    pattern: Str,
+    has_minimum: bool,
+    minimum_bits: u64,
+    has_maximum: bool,
+    maximum_bits: u64,
+    has_min_items: bool,
+    min_items: i64,
+    has_max_items: bool,
+    max_items: i64,
+    options: Vec<AlPair>,
+    option_descriptions: Vec<AlPair>,
+    has_placeholder: bool,
+    placeholder: Str,
+    custom: bool,
+    has_default: bool,
+    default_text: Str,
+    has_url: bool,
+    url: Str,
+}
+
+// ---------- small helpers ----------
+
+fn ta_s(s: string) -> Str { return str_from_string(s); }
+fn ta_len(s: Str) -> i64 { return s.len as i64; }
+fn ta_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn ta_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start as u64, n as u64); }
+fn ta_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn ta_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn ta_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn ta_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(a, b), str_cat(c, d));
+}
+fn ta_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(str_cat(a, b), str_cat(str_cat(c, d), e));
+}
+fn ta_max(a: i64, b: i64) -> i64 { if a > b { return a; }; return b; }
+fn ta_min(a: i64, b: i64) -> i64 { if a < b { return a; }; return b; }
+fn ta_abs(a: i64) -> i64 { if a < 0 { return 0 - a; }; return a; }
+
+fn ta_str_copy(s: Str) -> Str {
+    let out: Str = ta_s("");
+    let i: i64 = 0;
+    while i < ta_len(s) {
+        out = str_cat(out, ta_sub(s, i, 1));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_opt_str_copy(o: &Option<Str>) -> Option<Str> {
+    return match o {
+        Some(s) => { Some(ta_str_copy(s)) },
+        None => { None }
+    };
+}
+
+fn ta_strs_copy(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ta_str_copy(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_int_to_str(v: i64) -> Str {
+    if v == 0 { return ta_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = ta_abs(v);
+    let digits: Str = ta_s("0123456789");
+    let out: Str = ta_s("");
+    while n > 0 {
+        out = str_cat(ta_sub(digits, n % 10, 1), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(ta_s("-"), out); };
+    return out;
+}
+
+fn ta_trim(s: Str) -> Str {
+    let n: i64 = ta_len(s);
+    let lo: i64 = 0;
+    while lo < n {
+        let c: i64 = ta_byte(s, lo);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { lo = lo + 1; }
+        else { break; };
+    }
+    let hi: i64 = n;
+    while hi > lo {
+        let c: i64 = ta_byte(s, hi - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { hi = hi - 1; }
+        else { break; };
+    }
+    return ta_sub(s, lo, hi - lo);
+}
+
+fn ta_split_char(s: Str, ch: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = ta_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if ta_byte(s, i) == ch {
+            out.push(ta_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(ta_sub(s, start, n - start));
+    return out;
+}
+
+fn ta_join(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ta_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_strs_contains(items: &Vec<Str>, v: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if ta_eq(items[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ta_strs_index(items: &Vec<Str>, v: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(items) {
+        if ta_eq(items[i], v) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ta_strs_remove(items: &Vec<Str>, v: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        if !ta_eq(items[i], v) { out.push(ta_str_copy(items[i])); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml int_of_float: truncates toward zero; overflow/nan -> 0
+// on this platform (probed in tui_dialogs).
+fn ta_int_of_float(v: f64) -> i64 {
+    if v != v || v >= 4611686018427387904.0 || v <= 0.0 - 4611686018427387904.0 {
+        return 0;
+    };
+    return v as i64;
+}
+
+fn ta_f64_max(a: f64, b: f64) -> f64 { if a > b { return a; }; return b; }
+fn ta_f64_min(a: f64, b: f64) -> f64 { if a < b { return a; }; return b; }
+
+// ---------- Tui_input mirror (TODO(G394)) ----------
+
+enum TiMode { TiNormal, TiShell }
+
+struct TiPasted {
+    text: Str,
+    label: Str,
+    start: i64,
+    stop: i64,
+}
+
+enum TiMentionKind { TiFile, TiAgent, TiSkill, TiReference }
+
+struct TiMention {
+    kind: TiMentionKind,
+    name: Str,
+    start: i64,
+    stop: i64,
+    text: Str,
+}
+
+struct TiFileChip {
+    uri: Str,
+    name: Option<Str>,
+    path: Option<Str>,
+    label: Str,
+    start: i64,
+    stop: i64,
+}
+
+struct TiHistoryEntry {
+    text: Str,
+    mode: TiMode,
+    pasted: Vec<TiPasted>,
+    mentions: Vec<TiMention>,
+    files: Vec<TiFileChip>,
+}
+
+enum TiOptionKind { TiOFile, TiOAgent, TiOSkill, TiOReference, TiOCommand }
+
+struct TiCompletionOption {
+    display: Str,
+    value: Str,
+    description: Option<Str>,
+    kind: TiOptionKind,
+    is_directory: bool,
+    aliases: Vec<Str>,
+    queueable: bool,
+    takes_arguments: bool,
+    command_id: Option<Str>,
+}
+
+enum TiAutocompleteMode { TiReference, TiCommand }
+
+struct TiAutocomplete {
+    mode: TiAutocompleteMode,
+    index: i64,
+    query: Str,
+    options: Vec<TiCompletionOption>,
+    selected: i64,
+}
+
+struct TiCandidates {
+    files: Vec<TiCompletionOption>,
+    agents: Vec<TiCompletionOption>,
+    skills: Vec<TiCompletionOption>,
+    references: Vec<TiCompletionOption>,
+    commands: Vec<TiCompletionOption>,
+}
+
+fn ti_no_candidates() -> TiCandidates {
+    return TiCandidates {
+        files: Vec::new(), agents: Vec::new(), skills: Vec::new(),
+        references: Vec::new(), commands: Vec::new(),
+    };
+}
+
+struct TiSnapshot {
+    snap_text: Str,
+    snap_cursor: i64,
+    snap_pasted: Vec<TiPasted>,
+    snap_mentions: Vec<TiMention>,
+    snap_files: Vec<TiFileChip>,
+}
+
+struct TiState {
+    text: Str,
+    cursor: i64,
+    anchor: Option<i64>,
+    mode: TiMode,
+    width: i64,
+    paste_full: bool,
+    pasted: Vec<TiPasted>,
+    mentions: Vec<TiMention>,
+    files: Vec<TiFileChip>,
+    history: Vec<TiHistoryEntry>,
+    history_index: i64,
+    draft: Option<TiHistoryEntry>,
+    undo: Vec<TiSnapshot>,
+    redo: Vec<TiSnapshot>,
+    autocomplete: Option<TiAutocomplete>,
+    dismissed: Option<Str>,
+    goal_col: Option<i64>,
+}
+
+fn ti_create(width: i64, paste_full: bool, history: Vec<TiHistoryEntry>) -> TiState {
+    return TiState {
+        text: ta_s(""), cursor: 0, anchor: None, mode: TiMode::TiNormal,
+        width: ta_max(1, width), paste_full: paste_full,
+        pasted: Vec::new(), mentions: Vec::new(), files: Vec::new(),
+        history: history, history_index: 0, draft: None,
+        undo: Vec::new(), redo: Vec::new(), autocomplete: None,
+        dismissed: None, goal_col: None,
+    };
+}
+
+// Tui_input.action (lib/tui_input.ml:1048)
+enum TiAction {
+    TiContinue,
+    TiSubmit(Str, TiMode, Vec<TiFileChip>),
+    TiRunCommand(Str),
+    TiOpenEditor(Str),
+    TiExit,
+}
+
+// Tui_input.key (lib/tui_input.ml:1355)
+enum TiKey {
+    TiChar(Str),
+    TiEnter,
+    TiNewline,
+    TiLeft,
+    TiRight,
+    TiUp,
+    TiDown,
+    TiSelectLeft,
+    TiSelectRight,
+    TiSelectUp,
+    TiSelectDown,
+    TiLineHome,
+    TiLineEnd,
+    TiSelectLineHome,
+    TiSelectLineEnd,
+    TiVisualLineHome,
+    TiVisualLineEnd,
+    TiSelectVisualLineHome,
+    TiSelectVisualLineEnd,
+    TiBufferHome,
+    TiBufferEnd,
+    TiSelectBufferHome,
+    TiSelectBufferEnd,
+    TiSelectAll,
+    TiWordForward,
+    TiWordBackward,
+    TiSelectWordForward,
+    TiSelectWordBackward,
+    TiBackspace,
+    TiDelete,
+    TiDeleteLine,
+    TiDeleteToLineEnd,
+    TiDeleteToLineStart,
+    TiDeleteWordForward,
+    TiDeleteWordBackward,
+    TiUndo,
+    TiRedo,
+    TiTab,
+    TiCtrlP,
+    TiCtrlN,
+    TiEscape,
+    TiCtrlC,
+    TiPaste(Str),
+    TiEditor,
+    TiOther,
+}
+
+// ---------- Tui_sidebar mirror (TODO(G394)) ----------
+
+enum TsbTodoStatus { TsbPending, TsbInProgress, TsbCompleted, TsbCancelled }
+
+struct TsbTodo {
+    content: Str,
+    status: TsbTodoStatus,
+}
+
+enum TsbMcpStatus { TsbConnected, TsbPendingMcp, TsbFailed, TsbDisabled, TsbNeedsAuth }
+
+struct TsbMcpServer {
+    name: Str,
+    status: TsbMcpStatus,
+}
+
+struct TsbSidebar {
+    visible: bool,
+    title: Str,
+    title_pending: bool,
+    tokens: Option<i64>,
+    percent: Option<i64>,
+    cost_bits: u64,
+    limit_left_bits: Option<u64>,
+    limit_danger: bool,
+    mcp: Vec<TsbMcpServer>,
+    mcp_open: bool,
+    todos: Vec<TsbTodo>,
+    todo_open: bool,
+    onboarding: bool,
+    scroll: i64,
+    directory: Option<Str>,
+    theme: TtTheme,
+    color_enabled: bool,
+}
+
+enum TsbUnread { TsbActivity, TsbErrorUnread }
+enum TsbAttention { TsbAttentionPermission, TsbAttentionQuestion }
+
+struct TsbTab {
+    session_id: Str,
+    title: Option<Str>,
+    detail: Str,
+    unread: Option<TsbUnread>,
+    busy: bool,
+    attention: Option<TsbAttention>,
+    draft: bool,
+}
+
+struct TsbClosedTab {
+    tab: TsbTab,
+    index: i64,
+}
+
+struct TsbTabHistory {
+    entries: Vec<Str>,
+    index: i64,
+}
+
+struct TsbTabsState {
+    tabs: Vec<TsbTab>,
+    active: Str,
+    closed: Vec<TsbClosedTab>,
+    history: TsbTabHistory,
+    theme: TtTheme,
+    color_enabled: bool,
+}
+
+struct TsbHorizontalLayout {
+    hl_start: i64,
+    hl_count: i64,
+    hl_cell_width: i64,
+    hl_before_width: i64,
+    hl_after: i64,
+    hl_markers: i64,
+}
+
+enum TsbComposerTabId { TsbSubagents, TsbShell, TsbScripts, TsbTerminals }
+
+struct TsbComposerEntries {
+    tab: TsbComposerTabId,
+    entries: Vec<Str>,
+}
+
+struct TsbComposer {
+    open_: bool,
+    registered: Vec<TsbComposerTabId>,
+    active_tab: TsbComposerTabId,
+    chosen: bool,
+    entries: Vec<TsbComposerEntries>,
+    entry_ids: Vec<TsbComposerEntries>,
+    selected: i64,
+    theme: TtTheme,
+    color_enabled: bool,
+}
+
+// Tui_sidebar.key (lib/tui_sidebar.ml:1150)
+enum TsbKey {
+    TsbLeaderB,
+    TsbLeaderW,
+    TsbLeaderDigit(i64),
+    TsbCtrlTab,
+    TsbCtrlShiftTab,
+    TsbAltDown,
+    TsbAltUp,
+    TsbAltShiftDown,
+    TsbAltShiftUp,
+    TsbCtrlShiftT,
+    TsbCtrlI,
+    TsbEscape,
+    TsbCtrlC,
+    TsbOtherKey,
+}
+
+// Tui_sidebar.tab_action (lib/tui_sidebar.ml:1080)
+enum TsbTabAction {
+    TsbActivate(Str),
+    TsbClosed(Str),
+    TsbReopened(Str),
+    TsbNoTabAction,
+}
+
+// Tui_sidebar.composer_action (lib/tui_sidebar.ml:1669)
+enum TsbComposerAction {
+    TsbComposerContinue,
+    TsbCloseComposer,
+    TsbSelectEntry(TsbComposerTabId, i64),
+    TsbInterruptEntry(TsbComposerTabId, i64),
+}
+
+// Tui_sidebar.composer_key (lib/tui_sidebar.ml:1658)
+enum TsbComposerKey {
+    TsbCLeft,
+    TsbCRight,
+    TsbCUp,
+    TsbCDown,
+    TsbCReturn,
+    TsbCCtrlD,
+    TsbCComposerEscape,
+    TsbCComposerCtrlC,
+    TsbCOtherComposerKey,
+}
+
+// Tui_sidebar.sidebar_hit (lib/tui_sidebar.ml:441)
+enum TsbSidebarHit {
+    TsbHitMcpHeader,
+    TsbHitTodoHeader,
+    TsbHitMcpRow(Str),
+    TsbHitNone,
+}
+
+// ---------- Tui_screens mirror (TODO(G394)) ----------
+
+struct TscOpenSession {
+    session_id: Str,
+    title: Str,
+    directory: Str,
+    project_name: Option<Str>,
+    project_canonical: Option<Str>,
+    updated_ms_bits: u64,
+    attention: bool,
+    running: bool,
+    in_tab: bool,
+    parent_id: Option<Str>,
+    archived: bool,
+}
+
+struct TscOpenProject {
+    project_id: Option<Str>,
+    canonical: Str,
+    name: Option<Str>,
+    vcs_git: bool,
+}
+
+enum TscOpenTarget {
+    TscOpenSession(Str),
+    TscOpenProject(Str, Option<Str>),
+}
+
+struct TscOpenWorktrees {
+    project_id: Str,
+    directories: Vec<Str>,
+}
+
+enum TscWorkspaceLoad {
+    TscWorkspacesLoading,
+    TscWorkspacesFailed(Str),
+    TscWorkspacesLoaded,
+}
+
+struct TscHighlight {
+    highlight_title: Str,
+    body: Str,
+}
+
+struct TscPairInfo {
+    links: Vec<Str>,
+    localhost: Option<Str>,
+    minutes: i64,
+    loopback: bool,
+}
+
+enum TscPairLoad {
+    TscPairLoading,
+    TscPairFailed(Str),
+    TscPairLoaded(TscPairInfo),
+}
+
+enum TscUpdateState {
+    TscUpdateChecking,
+    TscUpdateAvailable,
+    TscUpdateAvailableVersion(Str),
+    TscUpdateInstalling(Str),
+    TscUpdateInstalled,
+    TscUpdateInstalledVersion(Str),
+    TscUpdateCurrent,
+    TscUpdateUnavailable(Str),
+    TscUpdateFailed(Str),
+    TscUpdateCheckFailed(Str),
+}
+
+enum TscUpdateAction { TscUpdateSkip, TscUpdateInstall, TscUpdateRestart, TscUpdateNone }
+
+struct TscExperiment {
+    id: Str,
+    title: Str,
+    description: Str,
+    enabled: bool,
+}
+
+struct TscStashEntry {
+    stash_id: Str,
+    text: Str,
+    timestamp_ms_bits: u64,
+}
+
+struct TscImageItem {
+    uri: Str,
+    mention: Option<Str>,
+}
+
+enum TscMediaKind { TscMediaImage, TscMediaVideo, TscMediaOther }
+
+struct TscMediaItem {
+    media_id: Str,
+    kind: TscMediaKind,
+    mime: Str,
+    uri: Str,
+    name: Option<Str>,
+    path: Option<Str>,
+    source: Option<Str>,
+    mention: Option<Str>,
+}
+
+enum TscShellStatus {
+    TscShellRunning,
+    TscShellTimeout,
+    TscShellKilled,
+    TscShellExited(Option<i64>),
+}
+
+enum TscShellCopy { TscShellCopyCommand, TscShellCopyOutput }
+
+struct TscErrorDetails {
+    error_title: Str,
+    source: Option<Str>,
+    error: Str,
+    context: Option<Str>,
+    diagnostic_ref: Option<Str>,
+}
+
+struct TscGoUpsellAttempt {
+    go_url: Str,
+    go_instructions: Option<Str>,
+}
+
+struct TscWorkspaceFileChange {
+    change_file: Str,
+    change_status: Str,
+    change_additions: i64,
+    change_deletions: i64,
+}
+
+enum TscGoalStatus { TscGoalActive, TscGoalPaused, TscGoalComplete }
+
+struct TscGoalView {
+    goal_objective: Str,
+    goal_status: TscGoalStatus,
+    goal_reason: Option<Str>,
+}
+
+enum TscExecuteCopy { TscExecuteCopyCode, TscExecuteCopyOutput }
+
+struct TscExecuteView {
+    execute_code: Option<Str>,
+    execute_output: Option<Str>,
+    execute_status: Str,
+    execute_failed: bool,
+    execute_completed: bool,
+}
+
+enum TscExportFormat { TscExportMarkdown, TscExportJson }
+enum TscExportLocation { TscExportProject, TscExportTemp }
+
+struct TscExportOptions {
+    export_format: TscExportFormat,
+    export_location: TscExportLocation,
+    export_thinking: bool,
+    export_tools: bool,
+    export_sanitize: bool,
+    export_active: Str,
+}
+
+enum TscToastVariant { TscToastInfo, TscToastSuccess, TscToastWarning, TscToastError }
+
+struct TscToast {
+    toast_title: Option<Str>,
+    message: Str,
+    variant: TscToastVariant,
+    duration_ms: i64,
+    action_label: Option<Str>,
+}
+
+struct TscToastQueue {
+    current: Option<TscToast>,
+    queue: Vec<TscToast>,
+    paused: bool,
+    remaining_ms: i64,
+    started_at_ms_bits: u64,
+}
+
+fn tsc_toast_empty() -> TscToastQueue {
+    return TscToastQueue {
+        current: None, queue: Vec::new(), paused: false,
+        remaining_ms: 0, started_at_ms_bits: f64_to_bits(0.0),
+    };
+}
+
+struct TscShellView {
+    shell_command: Str,
+    shell_status: TscShellStatus,
+    shell_output: Option<Str>,
+    shell_omitted: bool,
+    shell_error: Option<Str>,
+}
+
+struct TscBoolPair {
+    key: Str,
+    value: bool,
+}
+
+struct TscSlotText {
+    placement: Str,
+    path: Str,
+    text: Str,
+}
+
+struct TscPanelTarget {
+    plugin: Str,
+    name: Str,
+    presentation: Str,
+}
+
+struct TscData {
+    home: Str,
+    open_sessions: Vec<TscOpenSession>,
+    open_projects: Vec<TscOpenProject>,
+    open_worktrees: Vec<TscOpenWorktrees>,
+    open_matched_id: Option<Str>,
+    workspace_roots: Vec<WtDirEntry>,
+    workspace_sessions: Vec<WtSessionBinding>,
+    workspace_project_id: Str,
+    workspace_current_directory: Option<Str>,
+    workspace_load: TscWorkspaceLoad,
+    highlights_version: Str,
+    highlights_items: Vec<TscHighlight>,
+    pair_load: TscPairLoad,
+    update_state: TscUpdateState,
+    experiments_config: Vec<TscBoolPair>,
+    session_scrollbar: bool,
+    mouse_enabled: bool,
+    session_thinking_show: bool,
+    session_grouping_auto: bool,
+    session_verbosity: Str,
+    session_markdown_source: bool,
+    session_tps: bool,
+    experiments_flag_enabled: Vec<TscBoolPair>,
+    experiments_flag_source_env: Vec<TscBoolPair>,
+    stash_entries: Vec<TscStashEntry>,
+    images: Vec<TscImageItem>,
+    shell_view: Option<TscShellView>,
+    error_details: Option<TscErrorDetails>,
+    diff_lines: Vec<Str>,
+    plugin_lines: Vec<Str>,
+    stats_lines: Vec<Str>,
+    terminal_lines: Vec<Str>,
+    diff_files: Vec<TfDiffFile>,
+    diff_source: Str,
+    diff_source_detail: Option<Str>,
+    diff_loading: bool,
+    plugin_entries: Vec<TfPluginEntry>,
+    stats_input: Option<TfStatsInput>,
+    update_remote: bool,
+    keybinds: Vec<KbBinding>,
+    leader_timeout_ms: i64,
+    cursor_style: Str,
+    cursor_blinking: bool,
+    diff_branches: Vec<Str>,
+    diff_branch_search: Vec<TscBranchSearch>,
+    plugin_slot_texts: Vec<TscSlotText>,
+    plugin_panel: Option<TscPanelTarget>,
+    diff_base: Option<Str>,
+}
+
+struct TscBranchSearch {
+    query: Str,
+    ok: bool,
+    branches: Vec<Str>,
+    error: Str,
+}
+
+// ---------- Codemode_exec mirror (TODO(G394)) ----------
+
+struct CeJobInfo {
+    id: Str,
+    session_id: Str,
+    started_at_bits: u64,
+    status: Str,
+}
+
+// ---------- Tui_message mirror (TODO(G394)) ----------
+
+enum TmDiffView { TmSplit, TmUnified, TmAuto }
+enum TmDiffWrap { TmWrapNone, TmWrapWord }
+
+// ---------- tui_app types ----------
+
+enum TaDialogKind {
+    TaPalette, TaModels, TaAgents, TaSessions, TaThemes, TaConnect,
+    TaVariants, TaMcps, TaSkills, TaSettings,
+    TaOpen, TaWorkspaces, TaExperiments, TaStash, TaUsageSelect,
+    TaTimeline, TaFork, TaMessageActions, TaDiffSource, TaDiffBase,
+    TaQueuedPrompts, TaPendingSteer, TaPluginDialog, TaPluginsList,
+}
+
+enum TaPanelKind {
+    TaHelp, TaStatus, TaDebug, TaUsage, TaRename, TaMcpDetail,
+    TaHighlights, TaPair, TaUpdate, TaImagePreview, TaShellOutput,
+    TaErrorDetails, TaUsageModel, TaSecret,
+    TaGoUpsell, TaGoUpsellConnect, TaBtw, TaBtwPrompt, TaWorktreeName,
+    TaGoalPanel, TaExecutePanel,
+    TaAlert, TaExportOptions, TaExportResult, TaWorkspaceChanges,
+    TaCompact, TaDiff, TaPlugins, TaStats, TaTerminal, TaOpenNewWorktree,
+}
+
+struct TaConnectPrompt {
+    cp_integration: Str,
+    cp_title: Str,
+    cp_error: Option<Str>,
+    cp_text: Str,
+    cp_cursor: i64,
+}
+
+struct TaAnswerPair {
+    key: Str,
+    value: JsonT,
+}
+
+struct TaConnectForm {
+    cf_integration: Str,
+    cf_method: Str,
+    cf_title: Str,
+    cf_fields: Vec<AlFormField>,
+    cf_answers: Vec<TaAnswerPair>,
+    cf_done: Vec<Str>,
+    cf_selected: i64,
+    cf_editing: bool,
+    cf_text: Str,
+    cf_cursor: i64,
+    cf_error: Option<Str>,
+    cf_opened: bool,
+    cf_opening: bool,
+    cf_multi: Vec<Str>,
+    cf_filter: Str,
+}
+
+// Tagged-struct form of connect_view (enum copy glue with two
+// TdState payloads exceeds fn-size; kind: 0 Accounts, 1 Methods,
+// 2 Key, 3 Oauth, 4 OauthCode, 5 OauthPaste, 6 Command,
+// 7 RenameAccount, 8 FormView).
+struct TaConnectView {
+    kind: i64,
+    integration: Str,
+    dialog: TdState,
+    deleting: Option<Str>,
+    prompt: TaConnectPrompt,
+    title: Str,
+    attempt: Option<CnAttempt>,
+    text_a: Str,
+    text_b: Str,
+    text_c: Str,
+    cursor: i64,
+    form: TaConnectForm,
+}
+
+enum TaDelivery { TaSteer, TaQueue }
+
+struct TaPendingPrompt {
+    pending_session_id: Str,
+    pending_id: Str,
+    pending_text: Str,
+    pending_files: Vec<TiFileChip>,
+    pending_mentions: Vec<TiMention>,
+    pending_delivery: TaDelivery,
+    pending_admitted_at: i64,
+}
+
+enum TaAction {
+    TaContinue,
+    TaExit,
+    TaSubmit(Str),
+    TaShellCommand(Str),
+    TaCommand(Str),
+    TaInterrupt,
+    TaBackground,
+    TaPermissionReply(MsPermReply),
+    TaActivateSession(Str),
+    TaPaletteSessionLookup(Str),
+    TaModelSelected(Str),
+    TaAgentSelected(Str),
+    TaThemeSelected(Str),
+    TaComposerSelect(TsbComposerTabId, i64),
+    TaComposerInterrupt(TsbComposerTabId, i64),
+    TaOpenEditor(Str),
+    TaConnectSelected(Str),
+    TaConnectPromptWarning,
+    TaConnectMethodSelected(Str, Str),
+    TaConnectKeySubmit(Str, Str),
+    TaConnectAccountActivate(Str),
+    TaConnectAccountRename(Str, Str),
+    TaConnectAccountDelete(Str),
+    TaConnectOauthOpen(Str),
+    TaConnectOauthCopy(Str),
+    TaConnectOauthComplete(Str, Str),
+    TaConnectFormAnswer(Str, Str, Vec<TaAnswerPair>),
+    TaVariantSelected(Option<Str>),
+    TaMcpSelected(Str),
+    TaSkillSelected(Str),
+    TaSettingChanged(Str, TgSettingValue),
+    TaSettingOpenPicker(Str),
+    TaMcpToggle(Str),
+    TaMcpSignIn(Str),
+    TaDebugCopy(Str),
+    TaRenameSubmit(Str, Str),
+    TaSessionDelete(Str),
+    TaSessionPinToggle(Str),
+    TaSessionAllProjects(bool),
+    TaSecretSubmit(Str, Str),
+    TaSecretRemove(Str),
+    TaOpenSelected(TscOpenTarget),
+    TaOpenNewWorktree(Str, Option<Str>),
+    TaWorkspaceSelected(WtSelection),
+    TaWorkspaceNew,
+    TaWorkspaceDelete(Str),
+    TaWorkspaceRefresh,
+    TaWorkspaceMove(Str),
+    TaExperimentChanged(Str, bool),
+    TaStashSelected(Str),
+    TaStashDelete(Str),
+    TaUpdateAction(TscUpdateAction),
+    TaShellCopy(TscShellCopy, Str),
+    TaErrorCopy(Str),
+    TaErrorInvestigate(Str),
+    TaErrorBack,
+    TaToastAction(Str),
+    TaOpenUrl(Str),
+    TaGoUpsellAction(Str),
+    TaGoConnectCopy(Str),
+    TaGoConnectOpen(Str),
+    TaGoConnectCancel,
+    TaBtwCopy(Str),
+    TaCopySelection(Str),
+    TaPasteClipboard,
+    TaGoalCommand(Str),
+    TaExecuteCopy(TscExecuteCopy, Str),
+    TaAlertConfirm,
+    TaExportConfirm(TscExportOptions, Str),
+    TaExportResultCopy(Str),
+    TaExportResultClose,
+    TaWorkspaceChangesChoice(Str),
+    TaWorkspaceChangesCancel,
+    TaTerminalInput(Str),
+    TaOnboardingDismiss,
+    TaSidebarMcpOpenChanged(bool),
+    TaSidebarTodoOpenChanged(bool),
+    TaPluginPanelClose,
+}
+
+struct TaLayout {
+    tabs_width: i64,
+    tabs_horizontal: bool,
+    sidebar_width: i64,
+    content_width: i64,
+}
+
+struct TaPromptVisual {
+    pv_rows: Vec<Str>,
+    pv_start: i64,
+    pv_shown: i64,
+    pv_cursor_row: i64,
+    pv_cursor_col: i64,
+}
+
+// cell selection ((ax, ay), (bx, by))
+struct TaSelection {
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+}
+
+struct TaCellSpan {
+    at: i64,
+    w: i64,
+    g: Str,
+}
+
+struct TaStrPair {
+    key: Str,
+    value: Str,
+}
+
+struct TaStrOptPair {
+    key: Str,
+    value: Option<Str>,
+}
+
+struct TaStrListPair {
+    key: Str,
+    value: Vec<Str>,
+}
+
+struct TaStrIntPair {
+    key: Str,
+    value: i64,
+}
+
+struct TaStrOptIntPair {
+    key: Str,
+    value: Option<i64>,
+}
+
+struct TaTabDraft {
+    key: Str,
+    input_idx: i64,
+}
+
+struct TaLiveBySession {
+    key: Str,
+    live: TlStateInner,
+}
+
+struct TaPaletteLookup {
+    id: Str,
+    tag: i64, // 0 Loading, 1 Found, 2 Missing
+    entry: TdSessionEntry,
+}
+
+struct TaScrollBurst {
+    last_bits: u64,
+    count: i64,
+}
+
+struct TaMediaOsd {
+    message: Str,
+    expiry_bits: u64,
+}
+
+struct TaShellJob {
+    id: Str,
+    poll_bits: u64,
+}
+
+struct TaDiffHunk {
+    file: i64,
+    hunk: i64,
+    line: i64,
+}
+
+struct TaDiffBaseDue {
+    due_bits: u64,
+    query: Str,
+    immediate: bool,
+}
+
+struct TaOpenSnapshot {
+    filter: Str,
+    selected: Option<Str>,
+}
+
+struct TaClickHistory {
+    time_bits: u64,
+    x: i64,
+    y: i64,
+    count: i64,
+}
+
+struct TaSelAutoscroll {
+    direction: i64,
+    x: i64,
+    at_bits: u64,
+}
+
+struct TaTabPreview {
+    id: Str,
+    index: i64,
+}
+
+struct TaCopyIconCopied {
+    id: Str,
+    expiry_bits: u64,
+}
+
+struct TaTabMenu {
+    x: i64,
+    y: i64,
+    session_id: Option<Str>,
+    title: Option<Str>,
+    index: Option<i64>,
+}
+
+struct TaCompactionQueued {
+    session_id: Str,
+    count: i64,
+}
+
+struct TaWorkspaceChangesConfirm {
+    first: Str,
+    second: Str,
+}
+
+struct TaPipMoved {
+    x: i64,
+    y: i64,
+}
+
+struct TaMousePress {
+    x: i64,
+    y: i64,
+}
+
+// ---------- settings model ----------
+
+struct TaOptSettingValue {
+    has: bool,
+    value: TgSettingValue,
+}
+
+struct TaSettings {
+    values: Vec<TaOptSettingValue>,
+}
+
+fn ta_settings_empty() -> TaSettings {
+    let values: Vec<TaOptSettingValue> = Vec::new();
+    let settings: Vec<TgSetting> = tg_settings();
+    let i: i64 = 0;
+    while i < len(settings) {
+        values.push(TaOptSettingValue {
+            has: false, value: TgSettingValue::TgSBool(false),
+        });
+        i = i + 1;
+    }
+    return TaSettings { values: values };
+}
+
+fn ta_settings_stored(settings: &TaSettings, setting: &TgSetting) -> Option<TgSettingValue> {
+    let all: Vec<TgSetting> = tg_settings();
+    let i: i64 = 0;
+    while i < len(all) {
+        if ta_strs_eq(&all[i].path, &setting.path) {
+            if i < len(settings.values) && settings.values[i].has {
+                return Some(settings.values[i].value);
+            };
+            return None;
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ta_strs_eq(a: &Vec<Str>, b: &Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !ta_eq(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ta_setting_by_path(path: &Vec<Str>) -> Option<TgSetting> {
+    let all: Vec<TgSetting> = tg_settings();
+    let i: i64 = 0;
+    while i < len(all) {
+        if ta_strs_eq(&all[i].path, path) { return Some(all[i]); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---------- host / globals ----------
+
+struct TaServerCmdOutcome {
+    session_id: Str,
+    name: Str,
+    args: Str,
+    kind: i64, // 0 = not a server command, 1 = Ok None, 2 = Ok Some, 3 = Error
+    text: Str,
+}
+
+struct TaGoalCmdOutcome {
+    session_id: Str,
+    text: Str,
+    ok: bool,
+    value: bool,
+    error: Str,
+}
+
+struct TaHost {
+    server_commands: Vec<TaServerCmdOutcome>,
+    goal_command_has: bool,
+    goal_commands: Vec<TaGoalCmdOutcome>,
+    admit_log: Vec<Str>,
+    update_log: Vec<Str>,
+    bg_jobs: BjRegistry,
+    ce_jobs: Vec<CeJobInfo>,
+    now_bits: u64,
+    debug_fps_env: bool,
+    pa_host: PaHost,
+    tz_offset_min: i64,
+    fs_dirs: Vec<Str>,
+}
+
+fn ta_host_empty() -> TaHost {
+    return TaHost {
+        server_commands: Vec::new(),
+        goal_command_has: false,
+        goal_commands: Vec::new(),
+        admit_log: Vec::new(),
+        update_log: Vec::new(),
+        bg_jobs: bj_create(),
+        ce_jobs: Vec::new(),
+        now_bits: f64_to_bits(0.0),
+        debug_fps_env: false,
+        pa_host: PaHost {
+            cwd: ta_s(""), files: Vec::new(), path_env: ta_s(""),
+            has_path_env: false, now: 0, pid: 0, rand: 0, clip: Vec::new(),
+        },
+        tz_offset_min: 0,
+        fs_dirs: Vec::new(),
+    };
+}
+
+struct TaGoalStash {
+    session_id: Str,
+    files: Vec<TiFileChip>,
+    mentions: Vec<TiMention>,
+    delivery: TaDelivery,
+}
+
+struct TaGoalMailboxEntry {
+    session_id: Str,
+    has_goal: bool,
+    goal: TscGoalView,
+}
+
+struct TaGlobals {
+    debug_fps_enabled: bool,
+    fps_bits: u64,
+    frame_ms_bits: u64,
+    console_open: bool,
+    console_lines: Vec<Str>,
+    goal_stash: Vec<TaGoalStash>,
+    goal_mailbox: Vec<TaGoalMailboxEntry>,
+    host: TaHost,
+}
+
+fn ta_globals_new(host: TaHost) -> TaGlobals {
+    return TaGlobals {
+        debug_fps_enabled: host.debug_fps_env,
+        fps_bits: f64_to_bits(0.0),
+        frame_ms_bits: f64_to_bits(0.0),
+        console_open: false,
+        console_lines: Vec::new(),
+        goal_stash: Vec::new(),
+        goal_mailbox: Vec::new(),
+        host: host,
+    };
+}
+
+// ---------- state ----------
+
+struct TaScalars {
+    live_idx: i64,
+    plugin_failed: i64,
+    session_all_projects: bool,
+    session_tabs_enabled: bool,
+    themes_return_settings: bool,
+    settings_current: Option<Str>,
+    form_owner: Option<Str>,
+    permission_owner: Option<Str>,
+    variant_current: Option<Str>,
+    theme_name: Str,
+    theme_mode: TtMode,
+    theme_error: Option<Str>,
+    paste_buffer: Str,
+    debug_copied: bool,
+    rename_text: Str,
+    rename_cursor: i64,
+    secret_name: Str,
+    footer_hover: Option<i64>,
+    toast_hovered: bool,
+    toast: Option<Str>,
+    screen_scroll: i64,
+    transcript_offset: Option<i64>,
+    update_active: i64,
+    image_index: i64,
+    image_failed: bool,
+    media_viewer: bool,
+    media_info: bool,
+    media_keys: bool,
+    media_keys_scroll: i64,
+    media_osd: Option<TaMediaOsd>,
+    media_playing: bool,
+    media_position_bits: u64,
+    media_duration_bits: u64,
+    media_muted: bool,
+    media_volume_bits: u64,
+    media_loop: bool,
+    media_zoom_bits: u64,
+    pip_item: Option<TscMediaItem>,
+    pip_playing: bool,
+    pip_position_bits: u64,
+    pip_duration_bits: u64,
+    pip_muted: bool,
+    pip_volume_bits: u64,
+    pip_loop: bool,
+    pip_moved: Option<TaPipMoved>,
+    media_tick_at_bits: u64,
+    shell_copied: Option<TscShellCopy>,
+    shell_job: Option<TaShellJob>,
+    error_copied: bool,
+    stash_to_delete: Option<Str>,
+    workspace_to_delete: Option<Str>,
+    workspace_removing: Option<Str>,
+    experiments_saving: bool,
+    model_integration: Option<Str>,
+    model_discover_until_bits: Option<u64>,
+    session_search_due_bits: Option<u64>,
+    palette_lookup: Option<TaPaletteLookup>,
+    palette_lookup_pending: bool,
+    scroll_remainder_bits: u64,
+    scroll_burst: Option<TaScrollBurst>,
+    go_selected: Str,
+    go_reset: Option<Str>,
+    go_attempt: Option<TscGoUpsellAttempt>,
+    go_connect_title: Str,
+    btw_question: Str,
+    btw_answer: Str,
+    btw_copied: bool,
+    goal_view: Option<TscGoalView>,
+    execute_view: Option<TscExecuteView>,
+    execute_copied: Option<TscExecuteCopy>,
+    alert_title: Str,
+    alert_message: Str,
+    export_row: Str,
+    export_path: Str,
+    export_copied: bool,
+    workspace_changes_active: Str,
+    workspace_changes_confirm: TaWorkspaceChangesConfirm,
+    message_target: Option<Str>,
+    fork_pending: bool,
+    diff_selected: Option<i64>,
+    diff_scroll: i64,
+    diff_tree: bool,
+    diff_single: bool,
+    diff_hunk: Option<TaDiffHunk>,
+    diff_view: Str,
+    diff_help: bool,
+    diff_g_pending: bool,
+    diff_base_status: i64, // 0 Idle, 1 Loading, 2 Error
+    diff_base_due: Option<TaDiffBaseDue>,
+    open_view_project: Option<Str>,
+    open_snapshot: Option<TaOpenSnapshot>,
+    plugin_selected: i64,
+    plugin_show_internal: bool,
+    plugin_detail: Option<TfPluginEntry>,
+    plugin_checking: bool,
+    terminal_active: bool,
+    terminal_title: Str,
+    terminal_failure: Option<Str>,
+    update_dismissed: bool,
+    update_hovered: bool,
+    workspace_changes_title: Option<Str>,
+    workspace_changes_message: Option<Str>,
+    mouse_press: Option<TaMousePress>,
+    text_selection: Option<TaSelection>,
+    text_selecting: bool,
+    click_history: Option<TaClickHistory>,
+    sel_behavior: i64, // 0 Cell, 1 Word, 2 Line
+    sel_anchor_span: Option<TaSelection>,
+    sel_clip: Option<TaMousePress>,
+    sel_autoscroll: Option<TaSelAutoscroll>,
+    scrollbar_drag: Option<i64>,
+    tab_hovered: Option<Str>,
+    tab_marquee_offset: i64,
+    tab_marquee_at_bits: u64,
+    tab_dragging: Option<Str>,
+    tab_preview: Option<TaTabPreview>,
+    tab_did_drag: bool,
+    plugin_panel_focused: bool,
+    copy_icon_copied: Option<TaCopyIconCopied>,
+    tab_menu: Option<TaTabMenu>,
+    pending_steer_target: Option<Str>,
+    compaction_queued: Option<TaCompactionQueued>,
+    location_unavailable: Option<Str>,
+    workspace_recovery: bool,
+    session_to_delete: Option<Str>,
+    rename_target: Option<Str>,
+    usage_model: Option<TgUsageModelDetail>,
+    leader_deadline_bits: Option<u64>,
+}
+
+struct TaModelRef {
+    provider_id: Str,
+    id: Str,
+    variant: Option<Str>,
+}
+
+// Session.t fields TlSession does not carry (title/agent/model),
+// kept parallel to wa.sessions.
+struct TaSessionExtra {
+    title: Option<Str>,
+    agent: Option<Str>,
+    model: Option<TaModelRef>,
+}
+
+fn ta_session_extra_blank() -> TaSessionExtra {
+    return TaSessionExtra { title: None, agent: None, model: None };
+}
+
+struct TaALists {
+    variants: Vec<Str>,
+    model_variants: Vec<TaStrListPair>,
+    mcp_servers: Vec<TgMcpServer>,
+    skills: TgSkillLoad,
+    usage_lines: Vec<Str>,
+    usage_view: TgUsageView,
+    debug_entries: Vec<TgDebugEntry>,
+}
+
+struct TaBLists {
+    candidates: TiCandidates,
+    commands: Vec<TdCommand>,
+    models: Vec<TdModelEntry>,
+    agents: Vec<TaStrOptPair>,
+    agent_colors: Vec<TaStrOptPair>,
+    sessions: Vec<TdSessionEntry>,
+    session_pinned: Vec<Str>,
+    catalog: CnCatalog,
+}
+
+struct TaCLists {
+    queued: Vec<TaPendingPrompt>,
+    mcp_loading: Vec<Str>,
+    media_items: Vec<TscMediaItem>,
+    workspace_changes: Vec<TscWorkspaceFileChange>,
+    diff_reviewed: Vec<Str>,
+    diff_expanded: Vec<i64>,
+    plugin_updating: Vec<Str>,
+    plugin_disabled: Vec<Str>,
+}
+
+struct TaDLists {
+    terminal_entries: Vec<TaStrPair>,
+    tab_drafts: Vec<TaTabDraft>,
+    draft_inputs: Vec<TiState>,
+    tab_scroll: Vec<TaStrOptIntPair>,
+}
+
+struct TaELists {
+    live_by_session: Vec<TaLiveBySession>,
+    export_options: TscExportOptions,
+    session_extras: Vec<TaSessionExtra>,
+    compaction_marks: Vec<TaCompactionMark>,
+}
+
+struct TaCompactionMark {
+    session_id: Str,
+    at: i64,
+}
+
+struct TaDialogOpt {
+    has: bool,
+    kind: TaDialogKind,
+    dialog: TdState,
+}
+
+struct TaPanelOpt {
+    has: bool,
+    kind: TaPanelKind,
+    panel: TgPanel,
+}
+
+struct TaConnectViewOpt {
+    has: bool,
+    view: TaConnectView,
+}
+
+struct TaFormOpt {
+    has: bool,
+    view: FpView,
+}
+
+struct TaTermOpt {
+    has: bool,
+    vt: TfVt,
+}
+
+struct TaState {
+    wa: RefCell<TlWorldA>,
+    wb: RefCell<TlWorldB>,
+    wc: RefCell<TlWorldC>,
+    wd: RefCell<TlWorldD>,
+    we: RefCell<TlWorldE>,
+    wf: RefCell<TlWorldF>,
+    scalars: RefCell<TaScalars>,
+    lists_a: RefCell<TaALists>,
+    lists_b: RefCell<TaBLists>,
+    lists_c: RefCell<TaCLists>,
+    lists_d: RefCell<TaDLists>,
+    lists_e: RefCell<TaELists>,
+    input: RefCell<TiState>,
+    sidebar: RefCell<TsbSidebar>,
+    tabs: RefCell<TsbTabsState>,
+    composer: RefCell<TsbComposer>,
+    dialog: RefCell<TaDialogOpt>,
+    panel: RefCell<TaPanelOpt>,
+    connect_view: RefCell<TaConnectViewOpt>,
+    form: RefCell<TaFormOpt>,
+    term: RefCell<TaTermOpt>,
+    screens: RefCell<TscData>,
+    toast_queue: RefCell<TscToastQueue>,
+    themes: RefCell<TtRegistry>,
+    settings: RefCell<TaSettings>,
+}
+
+// live state accessors (state.live in OCaml)
+fn ta_live_idx(st: &TaState) -> i64 { return (*st.scalars).live_idx; }
+
+fn ta_width(st: &TaState) -> i64 {
+    return (*st.wb).states[ta_live_idx(st)].app.width;
+}
+
+fn ta_height(st: &TaState) -> i64 {
+    return (*st.wb).states[ta_live_idx(st)].app.height;
+}
+
+fn ta_is_running(st: &TaState) -> bool {
+    return tl_is_running(&(*st.wa), &(*st.wb), &(*st.wc), &(*st.wd), &(*st.we), &(*st.wf), ta_live_idx(st));
+}
+
+fn ta_toast_active(st: &TaState) -> bool {
+    return match (*st.toast_queue).current {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn ta_dialog_open(st: &TaState) -> bool {
+    return (*st.dialog).has || (*st.panel).has || (*st.connect_view).has;
+}
+
+// ---------- Tui_sidebar layout mirrors (TODO(G394)) ----------
+
+fn tsb_sidebar_width() -> i64 { return 42; }
+fn tsb_tabs_compact_width() -> i64 { return 5; }
+fn tsb_panel_split_min_width() -> i64 { return 64 + 44; }
+
+fn tsb_tabs_fit_vertically(width: i64, total: i64) -> bool {
+    return total >= width + 64;
+}
+
+fn tsb_clamp_pane_width(width: i64, total: i64) -> i64 {
+    let half: i64 = ta_max(1, total / 2);
+    return ta_max(ta_min(24, half), ta_min(width, ta_max(half, total - 44)));
+}
+
+fn tsb_find_tab_index(tabs: &Vec<TsbTab>, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(tabs) {
+        if ta_eq(tabs[i].session_id, session_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tsb_horizontal_layout(width_in: i64, state: &TsbTabsState) -> TsbHorizontalLayout {
+    let width: i64 = ta_max(1, width_in);
+    let total_tabs: i64 = len(state.tabs);
+    let available: i64 = ta_max(8, width - 3);
+    let found: i64 = tsb_find_tab_index(&state.tabs, state.active);
+    let active_index: i64 = 0;
+    if found >= 0 { active_index = found; };
+    let count: i64 = 0;
+    let start: i64 = 0;
+    if total_tabs > 0 {
+        count = tsb_hl_fit(total_tabs, available);
+        let attempts: i64 = 3;
+        let done: bool = false;
+        while !done {
+            start = tsb_hl_start(total_tabs, count, active_index);
+            let markers: i64 = 0;
+            if start > 0 { markers = markers + tsb_hl_overflow_width(start); };
+            if start + count < total_tabs {
+                markers = markers + tsb_hl_overflow_width(total_tabs - start - count);
+            };
+            let next: i64 = tsb_hl_fit(total_tabs, available - markers);
+            if next == count || attempts == 0 { done = true; }
+            else { count = next; attempts = attempts - 1; };
+        }
+        start = tsb_hl_start(total_tabs, count, active_index);
+    };
+    let before: i64 = start;
+    let after: i64 = total_tabs - start - count;
+    let before_width: i64 = 0;
+    if before > 0 { before_width = tsb_hl_overflow_width(before); };
+    let markers: i64 = before_width;
+    if after > 0 { markers = markers + tsb_hl_overflow_width(after); };
+    let content: i64 = ta_max(1, available - markers);
+    let cell_width: i64 = 8;
+    if count > 0 { cell_width = ta_max(8, ta_min(32, content / count)); };
+    return TsbHorizontalLayout {
+        hl_start: start, hl_count: count, hl_cell_width: cell_width,
+        hl_before_width: before_width, hl_after: after, hl_markers: markers,
+    };
+}
+
+fn tsb_hl_overflow_width(n: i64) -> i64 {
+    return ta_len(ta_int_to_str(n)) + 2;
+}
+
+fn tsb_hl_fit(total_tabs: i64, avail: i64) -> i64 {
+    return ta_min(total_tabs, ta_max(1, 1 + (ta_max(0, avail) - 22) / 8));
+}
+
+fn tsb_hl_start(total_tabs: i64, count: i64, active_index: i64) -> i64 {
+    let inner: i64 = 0;
+    if active_index >= count { inner = active_index - count + 1; };
+    return ta_max(0, ta_min(total_tabs - count, inner));
+}
+
+fn tsb_hover_marquee_active(width: i64, state: &TsbTabsState, hovered: &Option<Str>) -> bool {
+    return match hovered {
+        Some(session_id) => {
+            let idx: i64 = tsb_find_tab_index(&state.tabs, session_id);
+            if idx < 0 { false }
+            else {
+                let layout: TsbHorizontalLayout = tsb_horizontal_layout(width, state);
+                let title_width: i64 = ta_max(1, layout.hl_cell_width - 3 - 2);
+                let title: Str = match state.tabs[idx].title {
+                    Some(t) => { t },
+                    None => { ta_s("New session") }
+                };
+                tui_text_width(title) > title_width
+            }
+        },
+        None => { false }
+    };
+}
+
+// ---------- console / fps overlay / hooks ----------
+
+fn ta_toggle_debug_fps(g: &TaGlobals) {
+    g.debug_fps_enabled = !g.debug_fps_enabled;
+}
+
+fn ta_debug_fps_is_enabled(g: &TaGlobals) -> bool { return g.debug_fps_enabled; }
+
+fn ta_set_frame_stats(g: &TaGlobals, fps: f64, frame_ms: f64) {
+    g.fps_bits = f64_to_bits(fps);
+    g.frame_ms_bits = f64_to_bits(frame_ms);
+}
+
+fn ta_toggle_console(g: &TaGlobals) {
+    g.console_open = !g.console_open;
+}
+
+fn ta_console_is_open(g: &TaGlobals) -> bool { return g.console_open; }
+
+fn ta_console_log(g: &TaGlobals, line: Str) {
+    let lines: Vec<Str> = ta_strs_copy(&g.console_lines);
+    lines.push(ta_str_copy(line));
+    let excess: i64 = len(lines) - 200;
+    if excess <= 0 {
+        g.console_lines = lines;
+    } else {
+        let kept: Vec<Str> = Vec::new();
+        let i: i64 = excess;
+        while i < len(lines) {
+            kept.push(lines[i]);
+            i = i + 1;
+        }
+        g.console_lines = kept;
+    };
+}
+
+fn ta_console_captured(g: &TaGlobals) -> Vec<Str> {
+    return ta_strs_copy(&g.console_lines);
+}
+
+fn ta_stash_goal_submit(g: &TaGlobals, session_id: Str, files: Vec<TiFileChip>, mentions: Vec<TiMention>, delivery: TaDelivery) {
+    let kept: Vec<TaGoalStash> = Vec::new();
+    kept.push(TaGoalStash {
+        session_id: ta_str_copy(session_id), files: files,
+        mentions: mentions, delivery: delivery,
+    });
+    let i: i64 = 0;
+    while i < len(g.goal_stash) {
+        if !ta_eq(g.goal_stash[i].session_id, session_id) {
+            kept.push(g.goal_stash[i]);
+        };
+        i = i + 1;
+    }
+    g.goal_stash = kept;
+}
+
+fn ta_take_goal_submit(g: &TaGlobals, session_id: Str) -> TaGoalStash {
+    let i: i64 = 0;
+    let found: i64 = 0 - 1;
+    while i < len(g.goal_stash) {
+        if ta_eq(g.goal_stash[i].session_id, session_id) { found = i; break; };
+        i = i + 1;
+    }
+    if found < 0 {
+        return TaGoalStash {
+            session_id: ta_str_copy(session_id), files: Vec::new(),
+            mentions: Vec::new(), delivery: TaDelivery::TaSteer,
+        };
+    };
+    let out: TaGoalStash = g.goal_stash[found];
+    let kept: Vec<TaGoalStash> = Vec::new();
+    i = 0;
+    while i < len(g.goal_stash) {
+        if !ta_eq(g.goal_stash[i].session_id, session_id) {
+            kept.push(g.goal_stash[i]);
+        };
+        i = i + 1;
+    }
+    g.goal_stash = kept;
+    return out;
+}
+
+fn ta_notify_goal_changed(g: &TaGlobals, session_id: Str, has_goal: bool, goal: TscGoalView) {
+    let kept: Vec<TaGoalMailboxEntry> = Vec::new();
+    kept.push(TaGoalMailboxEntry {
+        session_id: ta_str_copy(session_id), has_goal: has_goal, goal: goal,
+    });
+    let i: i64 = 0;
+    while i < len(g.goal_mailbox) {
+        if !ta_eq(g.goal_mailbox[i].session_id, session_id) {
+            kept.push(g.goal_mailbox[i]);
+        };
+        i = i + 1;
+    }
+    g.goal_mailbox = kept;
+}
+
+fn ta_take_goal_changed(g: &TaGlobals) -> Vec<TaGoalMailboxEntry> {
+    let pending: Vec<TaGoalMailboxEntry> = g.goal_mailbox;
+    g.goal_mailbox = Vec::new();
+    return pending;
+}
+
+// ---------- settings accessors ----------
+
+fn ta_diff_view_setting(st: &TaState) -> Str {
+    let path: Vec<Str> = Vec::new();
+    path.push(ta_s("diffs"));
+    path.push(ta_s("view"));
+    return match ta_setting_by_path(&path) {
+        Some(setting) => {
+            match ta_settings_stored(&(*st.settings), &setting) {
+                Some(v) => {
+                    match v {
+                        TgSettingValue::TgSString(value) => { value },
+                        _ => { ta_s("auto") }
+                    }
+                },
+                None => { ta_s("auto") }
+            }
+        },
+        None => { ta_s("auto") }
+    };
+}
+
+fn ta_diff_view_of_setting(st: &TaState) -> TmDiffView {
+    let v: Str = ta_diff_view_setting(st);
+    if ta_eq(v, ta_s("split")) { return TmDiffView::TmSplit; };
+    if ta_eq(v, ta_s("unified")) { return TmDiffView::TmUnified; };
+    return TmDiffView::TmAuto;
+}
+
+fn ta_diff_wrap_setting(st: &TaState) -> Str {
+    let path: Vec<Str> = Vec::new();
+    path.push(ta_s("diffs"));
+    path.push(ta_s("wrap"));
+    return match ta_setting_by_path(&path) {
+        Some(setting) => {
+            match ta_settings_stored(&(*st.settings), &setting) {
+                Some(v) => {
+                    match v {
+                        TgSettingValue::TgSString(value) => {
+                            if ta_eq(value, ta_s("none")) { ta_s("none") }
+                            else { ta_s("word") }
+                        },
+                        _ => { ta_s("word") }
+                    }
+                },
+                None => { ta_s("word") }
+            }
+        },
+        None => { ta_s("word") }
+    };
+}
+
+fn ta_diff_wrap_of_setting(st: &TaState) -> TmDiffWrap {
+    if ta_eq(ta_diff_wrap_setting(st), ta_s("none")) {
+        return TmDiffWrap::TmWrapNone;
+    };
+    return TmDiffWrap::TmWrapWord;
+}
+
+fn ta_scroll_setting(st: &TaState, path: &Vec<Str>) -> Option<TgSettingValue> {
+    return match ta_setting_by_path(path) {
+        Some(setting) => { ta_settings_stored(&(*st.settings), &setting) },
+        None => { None }
+    };
+}
+
+struct TaScrollResult {
+    delta: i64,
+}
+
+fn ta_scroll_step(st: &TaState, now: f64, down: bool) -> TaScrollResult {
+    let sign: f64 = 0.0 - 1.0;
+    if down { sign = 1.0; };
+    let accel_path: Vec<Str> = Vec::new();
+    accel_path.push(ta_s("scroll"));
+    accel_path.push(ta_s("acceleration"));
+    let acceleration: bool = match ta_scroll_setting(st, &accel_path) {
+        Some(v) => {
+            match v {
+                TgSettingValue::TgSBool(b) => { b },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    if acceleration {
+        let burst: i64 = 0;
+        match (*st.scalars).scroll_burst {
+            Some(b) => {
+                if now - f64_from_bits(b.last_bits) < 0.12 {
+                    burst = b.count + 1;
+                };
+            },
+            None => { }
+        };
+        let step: f64 = 1.0 + (ta_min(burst, 12) as f64) * 0.75;
+        let total: f64 = f64_from_bits((*st.scalars).scroll_remainder_bits) + sign * step;
+        let delta: i64 = ta_int_of_float(total);
+        (*st.scalars).scroll_remainder_bits = f64_to_bits(total - (delta as f64));
+        (*st.scalars).scroll_burst = Some(TaScrollBurst {
+            last_bits: f64_to_bits(now), count: burst,
+        });
+        return TaScrollResult { delta: delta };
+    };
+    let speed_path: Vec<Str> = Vec::new();
+    speed_path.push(ta_s("scroll"));
+    speed_path.push(ta_s("speed"));
+    let speed: f64 = 3.0;
+    match ta_scroll_setting(st, &speed_path) {
+        Some(v) => {
+            match v {
+                TgSettingValue::TgSNumber(bits) => {
+                    let value: f64 = f64_from_bits(bits);
+                    if value > 0.0 { speed = value; };
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    };
+    let total: f64 = f64_from_bits((*st.scalars).scroll_remainder_bits) + sign * speed;
+    let delta: i64 = ta_int_of_float(total);
+    (*st.scalars).scroll_remainder_bits = f64_to_bits(total - (delta as f64));
+    (*st.scalars).scroll_burst = None;
+    return TaScrollResult { delta: delta };
+}
+
+fn ta_live_label(count: i64, noun: Str) -> Option<Str> {
+    if count == 0 { return None; };
+    let suffix: Str = ta_s("s");
+    if count == 1 { suffix = ta_s(""); };
+    return Some(ta_cat4(ta_int_to_str(count), ta_s(" "), noun, suffix));
+}
+
+// ---------- leader ----------
+
+fn ta_leader_pending(st: &TaState) -> bool {
+    return (*st.wb).states[ta_live_idx(st)].app.leader != 0;
+}
+
+fn ta_leader_deadline(st: &TaState) -> Option<u64> {
+    return (*st.scalars).leader_deadline_bits;
+}
+
+fn ta_arm_leader(st: &TaState, now: f64) {
+    let deadline: f64 = now + (((*st.screens).leader_timeout_ms) as f64) / 1000.0;
+    (*st.wb).states[ta_live_idx(st)].app.leader = 1;
+    (*st.scalars).leader_deadline_bits = Some(f64_to_bits(deadline));
+}
+
+fn ta_clear_leader(st: &TaState) {
+    (*st.wb).states[ta_live_idx(st)].app.leader = 0;
+    (*st.scalars).leader_deadline_bits = None;
+}
+
+// ---------- misc accessors ----------
+
+fn ta_palette_shortcut(st: &TaState) -> Str {
+    let keys: Vec<Str> = kb_keys_for(&(*st.screens).keybinds, ta_s("command.palette.show"));
+    if len(keys) > 0 { return keys[0]; };
+    return ta_s("ctrl+p");
+}
+
+fn ta_new_designs(st: &TaState) -> bool {
+    let i: i64 = 0;
+    while i < len((*st.screens).experiments_config) {
+        if ta_eq((*st.screens).experiments_config[i].key, ta_s("new-designs")) {
+            return (*st.screens).experiments_config[i].value;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ta_tabs_vertical(st: &TaState) -> bool {
+    let path: Vec<Str> = Vec::new();
+    path.push(ta_s("tabs"));
+    path.push(ta_s("layout"));
+    return match ta_setting_by_path(&path) {
+        Some(setting) => {
+            match ta_settings_stored(&(*st.settings), &setting) {
+                Some(v) => {
+                    match v {
+                        TgSettingValue::TgSString(value) => {
+                            ta_eq(value, ta_s("vertical"))
+                        },
+                        _ => { false }
+                    }
+                },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn ta_copy_on_select_enabled(st: &TaState) -> bool {
+    let path: Vec<Str> = Vec::new();
+    path.push(ta_s("terminal"));
+    path.push(ta_s("copy"));
+    return match ta_setting_by_path(&path) {
+        Some(setting) => {
+            match ta_settings_stored(&(*st.settings), &setting) {
+                Some(v) => {
+                    match v {
+                        TgSettingValue::TgSString(value) => {
+                            !ta_eq(value, ta_s("manual"))
+                        },
+                        _ => { true }
+                    }
+                },
+                None => { true }
+            }
+        },
+        None => { true }
+    };
+}
+
+// ---------- selection helpers ----------
+
+fn ta_selection_bounds(sel: TaSelection) -> TaSelection {
+    if sel.ay < sel.by || (sel.ay == sel.by && sel.ax <= sel.bx) {
+        return sel;
+    };
+    return TaSelection { ax: sel.bx, ay: sel.by, bx: sel.ax, by: sel.ay };
+}
+
+fn ta_line_cells(line: Str, lo: i64, hi: i64) -> Str {
+    let out: Str = ta_s("");
+    let cell: i64 = 0;
+    let graphemes: Vec<Str> = tul_graphemes(line);
+    let i: i64 = 0;
+    while i < len(graphemes) {
+        let w: i64 = ta_max(1, tul_grapheme_width(graphemes[i]));
+        if cell + w > lo && cell < hi {
+            out = str_cat(out, graphemes[i]);
+        };
+        cell = cell + w;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_rtrim(s: Str) -> Str {
+    let n: i64 = ta_len(s);
+    while n > 0 && ta_byte(s, n - 1) == 32 { n = n - 1; }
+    return ta_sub(s, 0, n);
+}
+
+fn ta_selection_text(lines: &Vec<Str>, selection: TaSelection, clip_lo: i64, clip_hi: i64) -> Str {
+    let b: TaSelection = ta_selection_bounds(selection);
+    let parts: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < len(lines) {
+        if y >= b.ay && y <= b.by {
+            let lo: i64 = clip_lo;
+            if y == b.ay { lo = ta_max(clip_lo, b.ax); };
+            let hi: i64 = clip_hi;
+            if y == b.by { hi = ta_min(clip_hi, b.bx + 1); };
+            parts.push(ta_rtrim(ta_line_cells(lines[y], lo, hi)));
+        };
+        y = y + 1;
+    }
+    return ta_join(&parts, ta_s("\n"));
+}
+
+fn ta_highlight_selection_line(line: Str, lo: i64, hi: i64) -> Str {
+    let out: Str = ta_s("");
+    let cell: i64 = 0;
+    let on: bool = false;
+    let n: i64 = ta_len(line);
+    let i: i64 = 0;
+    while i < n {
+        if ta_byte(line, i) == 27 && i + 1 < n && ta_byte(line, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n {
+                let c: i64 = ta_byte(line, j);
+                if c >= 64 && c <= 126 { break; };
+                j = j + 1;
+            }
+            let stop: i64 = ta_min(n, j + 1);
+            out = str_cat(out, ta_sub(line, i, stop - i));
+            if on { out = str_cat(out, str_cat(tt_esc(), ta_s("[7m"))); };
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n {
+                if ta_byte(line, j) == 27 && j + 1 < n && ta_byte(line, j + 1) == 91 {
+                    break;
+                };
+                j = j + 1;
+            }
+            let segment: Str = ta_sub(line, i, j - i);
+            let graphemes: Vec<Str> = tul_graphemes(segment);
+            let k: i64 = 0;
+            while k < len(graphemes) {
+                let w: i64 = ta_max(1, tul_grapheme_width(graphemes[k]));
+                let sel: bool = cell + w > lo && cell < hi;
+                if sel && !on {
+                    out = str_cat(out, str_cat(tt_esc(), ta_s("[7m")));
+                    on = true;
+                };
+                if !sel && on {
+                    out = str_cat(out, str_cat(tt_esc(), ta_s("[27m")));
+                    on = false;
+                };
+                out = str_cat(out, graphemes[k]);
+                cell = cell + w;
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if on { out = str_cat(out, str_cat(tt_esc(), ta_s("[27m"))); };
+    return out;
+}
+
+fn ta_apply_selection_highlight(st: &TaState, lines: &Vec<Str>, clip_lo: i64, clip_hi: i64) -> Vec<Str> {
+    return match (*st.scalars).text_selection {
+        Some(selection) => {
+            let b: TaSelection = ta_selection_bounds(selection);
+            let out: Vec<Str> = Vec::new();
+            let y: i64 = 0;
+            while y < len(lines) {
+                if y < b.ay || y > b.by {
+                    out.push(ta_str_copy(lines[y]));
+                } else {
+                    let lo: i64 = clip_lo;
+                    if y == b.ay { lo = ta_max(clip_lo, b.ax); };
+                    let hi: i64 = clip_hi;
+                    if y == b.by { hi = ta_min(clip_hi, b.bx + 1); };
+                    out.push(ta_highlight_selection_line(lines[y], lo, hi));
+                };
+                y = y + 1;
+            }
+            out
+        },
+        None => { ta_strs_copy(lines) }
+    };
+}
+
+// cell class: 0 Space, 1 Word, 2 Punct
+fn ta_cell_class(g: Str) -> i64 {
+    if ta_eq(g, ta_s(" ")) || ta_eq(g, ta_s("\t")) { return 0; };
+    if ta_len(g) == 1 {
+        let c: i64 = ta_byte(g, 0);
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95 {
+            return 1;
+        };
+        return 2;
+    };
+    return 1;
+}
+
+fn ta_line_cell_spans(line: Str) -> Vec<TaCellSpan> {
+    let out: Vec<TaCellSpan> = Vec::new();
+    let cell: i64 = 0;
+    let graphemes: Vec<Str> = tul_graphemes(line);
+    let i: i64 = 0;
+    while i < len(graphemes) {
+        let w: i64 = ta_max(1, tul_grapheme_width(graphemes[i]));
+        out.push(TaCellSpan { at: cell, w: w, g: graphemes[i] });
+        cell = cell + w;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_word_span_at(lines: &Vec<Str>, x: i64, y: i64, clip_lo: i64, clip_hi: i64) -> Option<TaSelection> {
+    if y < 0 || y >= len(lines) { return None; };
+    let spans: Vec<TaCellSpan> = ta_line_cell_spans(lines[y]);
+    let hit: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(spans) {
+        if x >= spans[i].at && x < spans[i].at + spans[i].w { hit = i; break; };
+        i = i + 1;
+    }
+    if hit < 0 { return None; };
+    if ta_cell_class(spans[hit].g) == 0 { return None; };
+    let cls: i64 = ta_cell_class(spans[hit].g);
+    let at: i64 = spans[hit].at;
+    let lo: i64 = at;
+    i = hit - 1;
+    let scanning: bool = true;
+    while i >= 0 && scanning {
+        if spans[i].at >= clip_lo && spans[i].at < clip_hi
+            && ta_cell_class(spans[i].g) == cls {
+            lo = spans[i].at;
+            i = i - 1;
+        } else {
+            scanning = false;
+        };
+    }
+    let hi: i64 = at + spans[hit].w - 1;
+    i = hit + 1;
+    scanning = true;
+    while i < len(spans) && scanning {
+        if spans[i].at >= clip_lo && spans[i].at < clip_hi
+            && ta_cell_class(spans[i].g) == cls {
+            hi = spans[i].at + spans[i].w - 1;
+            i = i + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    if lo < clip_lo || lo >= clip_hi { return None; };
+    return Some(TaSelection {
+        ax: ta_max(clip_lo, lo), ay: y,
+        bx: ta_min(clip_hi - 1, hi), by: y,
+    });
+}
+
+fn ta_line_span_at(lines: &Vec<Str>, y: i64, clip_lo: i64, clip_hi: i64) -> Option<TaSelection> {
+    if y < 0 || y >= len(lines) { return None; };
+    let spans: Vec<TaCellSpan> = ta_line_cell_spans(lines[y]);
+    let first: i64 = 0 - 1;
+    let last: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(spans) {
+        if spans[i].at >= clip_lo && spans[i].at < clip_hi
+            && ta_cell_class(spans[i].g) != 0 {
+            if first < 0 { first = i; };
+            last = i;
+        };
+        i = i + 1;
+    }
+    if first < 0 { return None; };
+    return Some(TaSelection {
+        ax: spans[first].at, ay: y,
+        bx: ta_min(clip_hi - 1, spans[last].at + spans[last].w - 1), by: y,
+    });
+}
+
+fn ta_extend_span(lines: &Vec<Str>, behavior: i64, anchor: TaSelection, x: i64, y: i64, clip_lo: i64, clip_hi: i64) -> TaSelection {
+    let target: Option<TaSelection> = None;
+    if behavior == 1 {
+        target = ta_word_span_at(lines, x, y, clip_lo, clip_hi);
+    } else if behavior == 2 {
+        target = ta_line_span_at(lines, y, clip_lo, clip_hi);
+    };
+    return match target {
+        Some(t) => {
+            TaSelection {
+                ax: ta_earlier_x(anchor.ax, anchor.ay, t.ax, t.ay),
+                ay: ta_earlier_y(anchor.ax, anchor.ay, t.ax, t.ay),
+                bx: ta_later_x(anchor.bx, anchor.by, t.bx, t.by),
+                by: ta_later_y(anchor.bx, anchor.by, t.bx, t.by),
+            }
+        },
+        None => {
+            TaSelection {
+                ax: ta_earlier_x(anchor.ax, anchor.ay, x, y),
+                ay: ta_earlier_y(anchor.ax, anchor.ay, x, y),
+                bx: ta_later_x(anchor.bx, anchor.by, x, y),
+                by: ta_later_y(anchor.bx, anchor.by, x, y),
+            }
+        }
+    };
+}
+
+fn ta_earlier_x(x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+    if y1 < y2 || (y1 == y2 && x1 <= x2) { return x1; };
+    return x2;
+}
+fn ta_earlier_y(x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+    if y1 < y2 || (y1 == y2 && x1 <= x2) { return y1; };
+    return y2;
+}
+fn ta_later_x(x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+    if y1 > y2 || (y1 == y2 && x1 >= x2) { return x1; };
+    return x2;
+}
+fn ta_later_y(x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+    if y1 > y2 || (y1 == y2 && x1 >= x2) { return y1; };
+    return y2;
+}
+
+// ---------- layout ----------
+
+fn ta_is_home(st: &TaState) -> bool {
+    let session_idx: i64 = (*st.wb).states[ta_live_idx(st)].app.tui.session_idx;
+    if len((*st.wa).sessions[session_idx].messages_rev) > 0 { return false; };
+    if ta_is_running(st) { return false; };
+    let idx: i64 = tsb_find_tab_index(&(*st.tabs).tabs, (*st.tabs).active);
+    if idx < 0 { return true; };
+    if (*st.tabs).tabs[idx].draft { return true; };
+    return match (*st.tabs).tabs[idx].title {
+        Some(_) => { false },
+        None => { true }
+    };
+}
+
+fn ta_layout_of(st: &TaState, width_in: i64) -> TaLayout {
+    let width: i64 = ta_max(1, width_in);
+    let home: bool = ta_is_home(st);
+    let vertical: bool = ta_tabs_vertical(st);
+    let tabs_count: i64 = len((*st.tabs).tabs);
+    let tabs_width: i64 = 0;
+    if tabs_count == 0 || !vertical || (home && tabs_count <= 1) {
+        tabs_width = 0;
+    } else if tsb_tabs_fit_vertically(tsb_sidebar_width(), width) {
+        tabs_width = tsb_sidebar_width();
+    } else {
+        tabs_width = tsb_tabs_compact_width();
+    };
+    let sidebar_width: i64 = 0;
+    match (*st.screens).plugin_panel {
+        Some(panel) => {
+            if !home {
+                if ta_eq(panel.presentation, ta_s("fullscreen"))
+                    || width - tabs_width < tsb_panel_split_min_width() {
+                    sidebar_width = ta_max(0, width - tabs_width);
+                } else {
+                    sidebar_width = tsb_clamp_pane_width(
+                        ta_max(1, (width - tabs_width) / 2), width - tabs_width);
+                };
+            };
+        },
+        None => {
+            if (*st.sidebar).visible && !home && width - tabs_width > 120 {
+                sidebar_width = tsb_sidebar_width();
+            };
+        }
+    };
+    let tabs_horizontal: bool = tabs_count > 0 && !vertical
+        && (!home || tabs_count > 1);
+    return TaLayout {
+        tabs_width: tabs_width,
+        tabs_horizontal: tabs_horizontal,
+        sidebar_width: sidebar_width,
+        content_width: ta_max(1, width - tabs_width - sidebar_width),
+    };
+}
+
+fn ta_layout(st: &TaState) -> TaLayout {
+    return ta_layout_of(st, ta_width(st));
+}
+
+fn ta_tab_marquee_active(st: &TaState) -> bool {
+    if !ta_layout(st).tabs_horizontal { return false; };
+    return tsb_hover_marquee_active(ta_width(st), &(*st.tabs), &(*st.scalars).tab_hovered);
+}
+
+fn ta_animation_active(st: &TaState) -> bool {
+    let sel: bool = match (*st.scalars).sel_autoscroll {
+        Some(_) => { true },
+        None => { false }
+    };
+    if sel { return true; };
+    if ta_tab_marquee_active(st) { return true; };
+    let panel: bool = match (*st.screens).plugin_panel {
+        Some(_) => { true },
+        None => { false }
+    };
+    if panel { return true; };
+    if len((*st.screens).plugin_slot_texts) > 0 { return true; };
+    return ta_is_running(st);
+}
+
+fn ta_input_width_of(content_width: i64) -> i64 {
+    let padding: i64 = 2;
+    if content_width < 44 { padding = 1; };
+    return ta_max(1, content_width - 1 - padding);
+}
+
+fn ta_prompt_visual(st: &TaState, prompt_width: i64, height: i64) -> TaPromptVisual {
+    let inner: i64 = ta_input_width_of(prompt_width);
+    let text: Str = (*st.input).text;
+    let ranges: Vec<TulIntPair> = tul_wrap_rows(inner, text);
+    let cursor: TulIntPair = tul_wrap_cursor(inner, text, (*st.input).cursor);
+    let cursor_row: i64 = cursor.a;
+    let cursor_col: i64 = cursor.b;
+    if cursor_row >= len(ranges) {
+        ranges.push(TulIntPair { a: ta_len(text), b: ta_len(text) });
+    };
+    let total: i64 = len(ranges);
+    let max_lines: i64 = ta_max(6, height / 3);
+    let shown: i64 = ta_min(total, max_lines);
+    let start: i64 = ta_max(0, ta_min(total - shown, cursor_row - shown + 1));
+    let rows: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < total {
+        rows.push(ta_sub(text, ranges[i].a, ranges[i].b - ranges[i].a));
+        i = i + 1;
+    }
+    return TaPromptVisual {
+        pv_rows: rows, pv_start: start, pv_shown: shown,
+        pv_cursor_row: cursor_row, pv_cursor_col: cursor_col,
+    };
+}
+
+// ---------- theme conversion (packed TthTheme -> rich TtTheme) ----------
+
+fn ta_color_of_packed(p: i64) -> TtColor {
+    return TtColor {
+        r: (p >> 24) & 255, g: (p >> 16) & 255,
+        b: (p >> 8) & 255, a: p & 255,
+    };
+}
+
+fn ta_stateful_of(f: &Vec<i64>, base: i64) -> TtStateful {
+    return TtStateful {
+        base: ta_color_of_packed(f[base]),
+        hovered: ta_color_of_packed(f[base + 1]),
+        focused: ta_color_of_packed(f[base + 2]),
+        pressed: ta_color_of_packed(f[base + 3]),
+        selected: ta_color_of_packed(f[base + 4]),
+        disabled: ta_color_of_packed(f[base + 5]),
+    };
+}
+
+fn ta_feedback_of(f: &Vec<i64>, base: i64) -> TtFeedback {
+    return TtFeedback {
+        base: ta_color_of_packed(f[base]),
+        muted: ta_color_of_packed(f[base + 1]),
+    };
+}
+
+fn ta_scale_of(store: &Vec<i64>, lens: &Vec<i64>, idx: i64) -> TtScale {
+    let off: i64 = 0;
+    let i: i64 = 0;
+    while i < idx {
+        off = off + lens[i];
+        i = i + 1;
+    }
+    let entries: Vec<TtHueEntry> = Vec::new();
+    i = 0;
+    while i < lens[idx] {
+        entries.push(TtHueEntry {
+            step: (i + 1) * 100, color: ta_color_of_packed(store[off + i]),
+        });
+        i = i + 1;
+    }
+    return TtScale { entries: entries };
+}
+
+fn ta_theme_from_packed(t: &TthTheme) -> TtTheme {
+    let mode: TtMode = TtMode::Dark;
+    if t.mode == 0 { mode = TtMode::Light; };
+    let categorical: Vec<TtScale> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t.cat_lens) {
+        categorical.push(ta_scale_of(&t.categorical, &t.cat_lens, i));
+        i = i + 1;
+    }
+    let theme: TtTheme = tt_default();
+    theme.name = ta_str_copy(t.name);
+    theme.mode = mode;
+    theme.hue = TtHue {
+        gray: ta_scale_of(&t.hue, &t.hue_lens, 0),
+        blue: ta_scale_of(&t.hue, &t.hue_lens, 1),
+        orange: ta_scale_of(&t.hue, &t.hue_lens, 2),
+        purple: ta_scale_of(&t.hue, &t.hue_lens, 3),
+        red: ta_scale_of(&t.hue, &t.hue_lens, 4),
+        green: ta_scale_of(&t.hue, &t.hue_lens, 5),
+        accent: ta_scale_of(&t.hue, &t.hue_lens, 6),
+        interactive: ta_scale_of(&t.hue, &t.hue_lens, 7),
+        neutral: ta_scale_of(&t.hue, &t.hue_lens, 8),
+    };
+    theme.categorical = categorical;
+    ta_theme_fill_a(&theme, &t.fields);
+    ta_theme_fill_b(&theme, &t.fields);
+    return theme;
+}
+
+fn ta_theme_fill_a(theme: &TtTheme, f: &Vec<i64>) {
+    theme.text_base = ta_color_of_packed(f[0]);
+    theme.text_muted = ta_color_of_packed(f[1]);
+    theme.text_faint = ta_color_of_packed(f[2]);
+    theme.text_selection = ta_color_of_packed(f[3]);
+    theme.text_action_primary = ta_stateful_of(f, 4);
+    theme.text_action_secondary = ta_stateful_of(f, 10);
+    theme.text_action_destructive = ta_stateful_of(f, 16);
+    theme.text_formfield = ta_stateful_of(f, 22);
+    theme.text_feedback_error = ta_feedback_of(f, 28);
+    theme.text_feedback_warning = ta_feedback_of(f, 30);
+    theme.text_feedback_success = ta_feedback_of(f, 32);
+    theme.text_feedback_info = ta_feedback_of(f, 34);
+    theme.background_base = ta_color_of_packed(f[36]);
+    theme.background_selection = ta_color_of_packed(f[37]);
+    theme.background_raised_base = ta_color_of_packed(f[38]);
+    theme.background_raised_high = ta_color_of_packed(f[39]);
+    theme.background_raised_max = ta_color_of_packed(f[40]);
+}
+
+fn ta_theme_fill_b(theme: &TtTheme, f: &Vec<i64>) {
+    theme.background_action_primary = ta_stateful_of(f, 41);
+    theme.background_action_secondary = ta_stateful_of(f, 47);
+    theme.background_action_destructive = ta_stateful_of(f, 53);
+    theme.background_formfield = ta_stateful_of(f, 59);
+    theme.background_feedback_error = ta_color_of_packed(f[65]);
+    theme.background_feedback_warning = ta_color_of_packed(f[66]);
+    theme.background_feedback_success = ta_color_of_packed(f[67]);
+    theme.background_feedback_info = ta_color_of_packed(f[68]);
+    theme.border_base = ta_color_of_packed(f[69]);
+    theme.scrollbar_base = ta_color_of_packed(f[70]);
+    theme.find_text_current = ta_color_of_packed(f[83]);
+    theme.find_background_match = ta_color_of_packed(f[84]);
+    theme.find_background_current = ta_color_of_packed(f[85]);
+    theme.dialog_background_base = ta_color_of_packed(f[109]);
+    theme.dialog_background_raised_high = ta_color_of_packed(f[110]);
+    theme.dialog_action_hovered = ta_color_of_packed(f[111]);
+    theme.dialog_footer_text_muted = ta_color_of_packed(f[112]);
+}
+
+fn ta_mode_to_i64(mode: TtMode) -> i64 {
+    return match mode {
+        TtMode::Light => { 0 },
+        TtMode::Dark => { 1 }
+    };
+}
+
+// rich -> tui_dialogs TgTheme
+fn ta_tg_color(c: TtColor) -> TgColor {
+    return TgColor { r: c.r, g: c.g, b: c.b, a: c.a };
+}
+
+fn ta_tg_theme_of(t: &TtTheme) -> TgTheme {
+    return TgTheme {
+        text_base: ta_tg_color(t.text_base),
+        text_muted: ta_tg_color(t.text_muted),
+        dialog_background_base: ta_tg_color(t.dialog_background_base),
+        dialog_background_raised_high: ta_tg_color(t.dialog_background_raised_high),
+    };
+}
+
+// ---------- theme fan-out ----------
+
+fn ta_apply_theme_to_state(st: &TaState, theme: TtTheme) {
+    if (*st.term).has {
+        let palette: TtPalette = tt_terminal_palette(&theme);
+        let vt: TfVt = (*st.term).vt;
+        (*st.term).vt = tf_vt_apply_theme_palette(vt, &palette);
+    };
+    let idx: i64 = ta_live_idx(st);
+    let theme_idx: i64 = ta_theme_index(st, &theme);
+    (*st.wb).states[idx].app.tui.theme_idx = theme_idx;
+    let color_enabled: bool = (*st.wb).states[idx].app.tui.color_enabled;
+    ta_apply_theme_mirrors(st, &theme, color_enabled);
+    if (*st.dialog).has {
+        (*st.dialog).dialog.theme = td_theme_view_of(&theme);
+        (*st.dialog).dialog.color_enabled = color_enabled;
+    };
+    if (*st.panel).has {
+        (*st.panel).panel.theme = ta_tg_theme_of(&theme);
+        (*st.panel).panel.color_enabled = color_enabled;
+    };
+}
+
+fn ta_apply_theme_mirrors(st: &TaState, theme: &TtTheme, color_enabled: bool) {
+    (*st.sidebar).theme = ta_theme_copy(theme);
+    (*st.sidebar).color_enabled = color_enabled;
+    ta_apply_theme_mirrors_b(st, theme, color_enabled);
+}
+
+fn ta_apply_theme_mirrors_b(st: &TaState, theme: &TtTheme, color_enabled: bool) {
+    (*st.tabs).theme = ta_theme_copy(theme);
+    (*st.tabs).color_enabled = color_enabled;
+    (*st.composer).theme = ta_theme_copy(theme);
+    (*st.composer).color_enabled = color_enabled;
+}
+
+// themes live in wd (TlWorldD.themes); index by name
+fn ta_theme_index(st: &TaState, theme: &TtTheme) -> i64 {
+    let i: i64 = 0;
+    while i < len((*st.wd).themes) {
+        if ta_eq((*st.wd).themes[i].name, theme.name) {
+            (*st.wd).themes[i] = tl_face_from(theme);
+            return i;
+        };
+        i = i + 1;
+    }
+    (*st.wd).themes.push(tl_face_from(theme));
+    return len((*st.wd).themes) - 1;
+}
+
+struct TaThemeResult {
+    action: TaAction,
+}
+
+fn ta_set_theme(st: &TaState, name: Str) -> TaAction {
+    let r: TthThemeResult = tt_resolve(&(*st.themes), name, ta_mode_to_i64((*st.scalars).theme_mode));
+    if r.ok {
+        let theme: TtTheme = ta_theme_from_packed(&r.theme);
+        ta_apply_theme_to_state(st, theme);
+        (*st.scalars).theme_name = ta_str_copy(name);
+        (*st.scalars).theme_error = None;
+        return TaAction::TaThemeSelected(ta_str_copy(name));
+    };
+    (*st.scalars).theme_error = Some(r.error);
+    return TaAction::TaContinue;
+}
+
+fn ta_set_theme_mode(st: &TaState, mode: TtMode) -> TaAction {
+    (*st.scalars).theme_mode = mode;
+    let r: TthThemeResult = tt_resolve(&(*st.themes), (*st.scalars).theme_name, ta_mode_to_i64(mode));
+    if r.ok {
+        let theme: TtTheme = ta_theme_from_packed(&r.theme);
+        ta_apply_theme_to_state(st, theme);
+        (*st.scalars).theme_error = None;
+        return TaAction::TaContinue;
+    };
+    (*st.scalars).theme_error = Some(r.error);
+    return TaAction::TaContinue;
+}
+
+fn ta_toggle_theme_mode(st: &TaState) -> TaAction {
+    return match (*st.scalars).theme_mode {
+        TtMode::Dark => { ta_set_theme_mode(st, TtMode::Light) },
+        TtMode::Light => { ta_set_theme_mode(st, TtMode::Dark) }
+    };
+}
+
+fn ta_sync_input(st: &TaState) {
+    let idx: i64 = ta_live_idx(st);
+    (*st.wb).states[idx].app.tui.input = ta_str_copy((*st.input).text);
+    (*st.wb).states[idx].app.tui.mode = match (*st.input).mode {
+        TiMode::TiNormal => { 0 },
+        TiMode::TiShell => { 1 }
+    };
+}
+
+// ---------- Tui_sidebar constructors (TODO(G394)) ----------
+
+fn tsb_make_tab(title: Option<Str>, session_id: Str) -> TsbTab {
+    return TsbTab {
+        session_id: session_id, title: title, detail: ta_s(""),
+        unread: None, busy: false, attention: None, draft: false,
+    };
+}
+
+fn tsb_make_tab_full(title: Option<Str>, detail: Str, unread: Option<TsbUnread>, busy: bool, attention: Option<TsbAttention>, draft: bool, session_id: Str) -> TsbTab {
+    return TsbTab {
+        session_id: session_id, title: title, detail: detail,
+        unread: unread, busy: busy, attention: attention, draft: draft,
+    };
+}
+
+fn tsb_dedupe_tabs(tabs: &Vec<TsbTab>) -> Vec<TsbTab> {
+    let out: Vec<TsbTab> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tabs) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) {
+            if ta_eq(out[j].session_id, tabs[i].session_id) { seen = true; break; };
+            j = j + 1;
+        }
+        if !seen { out.push(tabs[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsb_record_history(history: &TsbTabHistory, session_id: Str) -> TsbTabHistory {
+    if history.index >= 0 && history.index < len(history.entries)
+        && ta_eq(history.entries[history.index], session_id) {
+        return TsbTabHistory {
+            entries: ta_strs_copy(&history.entries), index: history.index,
+        };
+    };
+    let entries: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history.entries) {
+        if i <= history.index { entries.push(ta_str_copy(history.entries[i])); };
+        i = i + 1;
+    }
+    entries.push(ta_str_copy(session_id));
+    let excess: i64 = len(entries) - 100;
+    let kept: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(entries) {
+        if excess <= 0 || i >= excess { kept.push(entries[i]); };
+        i = i + 1;
+    }
+    return TsbTabHistory { entries: kept, index: len(kept) - 1 };
+}
+
+fn tsb_pin_active(tabs: &Vec<TsbTab>, active: Str) -> Vec<TsbTab> {
+    let deduped: Vec<TsbTab> = tsb_dedupe_tabs(tabs);
+    let out: Vec<TsbTab> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deduped) {
+        if ta_eq(deduped[i].session_id, active) { out.push(deduped[i]); };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(deduped) {
+        if !ta_eq(deduped[i].session_id, active) { out.push(deduped[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsb_rotate_to_front(tabs: &Vec<TsbTab>, session_id: Str) -> Vec<TsbTab> {
+    let deduped: Vec<TsbTab> = tsb_dedupe_tabs(tabs);
+    let idx: i64 = tsb_find_tab_index(&deduped, session_id);
+    if idx < 0 { return deduped; };
+    let out: Vec<TsbTab> = Vec::new();
+    let i: i64 = idx;
+    while i < len(deduped) {
+        out.push(deduped[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < idx {
+        out.push(deduped[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsb_activate(state: &TsbTabsState, session_id: Str) -> TsbTabAction {
+    if tsb_find_tab_index(&state.tabs, session_id) < 0 {
+        return TsbTabAction::TsbNoTabAction;
+    };
+    state.tabs = tsb_pin_active(&state.tabs, session_id);
+    state.active = ta_str_copy(session_id);
+    state.history = tsb_record_history(&state.history, session_id);
+    return TsbTabAction::TsbActivate(ta_str_copy(session_id));
+}
+
+fn tsb_create_sidebar(title: Str, directory: Option<Str>, theme: &TtTheme, color_enabled: bool) -> TsbSidebar {
+    let sb: TsbSidebar = TsbSidebar {
+        visible: true, title: title, title_pending: false,
+        tokens: None, percent: None, cost_bits: f64_to_bits(0.0),
+        limit_left_bits: None, limit_danger: false,
+        mcp: Vec::new(), mcp_open: true, todos: Vec::new(), todo_open: true,
+        onboarding: false, scroll: 0, directory: directory,
+        theme: tt_default(), color_enabled: color_enabled,
+    };
+    tsb_sidebar_apply_theme(&sb, theme);
+    return sb;
+}
+
+fn tsb_sidebar_apply_theme(sb: &TsbSidebar, theme: &TtTheme) {
+    sb.theme = ta_theme_copy(theme);
+}
+
+fn tsb_create_tabs(theme: &TtTheme, color_enabled: bool, tabs: Vec<TsbTab>, active: Str) -> TsbTabsState {
+    let state: TsbTabsState = tsb_tabs_blank(color_enabled, active);
+    state.tabs = tsb_dedupe_tabs(&tabs);
+    tsb_tabs_apply_theme(&state, theme);
+    return state;
+}
+
+fn tsb_tabs_blank(color_enabled: bool, active: Str) -> TsbTabsState {
+    return TsbTabsState {
+        tabs: Vec::new(), active: active,
+        closed: Vec::new(),
+        history: TsbTabHistory { entries: Vec::new(), index: 0 - 1 },
+        theme: tt_default(), color_enabled: color_enabled,
+    };
+}
+
+fn tsb_tabs_apply_theme(state: &TsbTabsState, theme: &TtTheme) {
+    state.theme = ta_theme_copy(theme);
+}
+
+fn tsb_composer_tab_eq(a: TsbComposerTabId, b: TsbComposerTabId) -> bool {
+    return match a {
+        TsbComposerTabId::TsbSubagents => { match b { TsbComposerTabId::TsbSubagents => { true }, _ => { false } } },
+        TsbComposerTabId::TsbShell => { match b { TsbComposerTabId::TsbShell => { true }, _ => { false } } },
+        TsbComposerTabId::TsbScripts => { match b { TsbComposerTabId::TsbScripts => { true }, _ => { false } } },
+        TsbComposerTabId::TsbTerminals => { match b { TsbComposerTabId::TsbTerminals => { true }, _ => { false } } }
+    };
+}
+
+fn tsb_composer_tab_mem(list: &Vec<TsbComposerTabId>, id: TsbComposerTabId) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if tsb_composer_tab_eq(list[i], id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tsb_create_composer(theme: &TtTheme, color_enabled: bool) -> TsbComposer {
+    let composer: TsbComposer = tsb_composer_blank(color_enabled);
+    tsb_composer_apply_theme(&composer, theme);
+    return composer;
+}
+
+fn tsb_composer_blank(color_enabled: bool) -> TsbComposer {
+    let registered: Vec<TsbComposerTabId> = Vec::new();
+    registered.push(TsbComposerTabId::TsbSubagents);
+    registered.push(TsbComposerTabId::TsbShell);
+    return TsbComposer {
+        open_: false, registered: registered,
+        active_tab: TsbComposerTabId::TsbSubagents, chosen: false,
+        entries: Vec::new(), entry_ids: Vec::new(), selected: 0,
+        theme: tt_default(), color_enabled: color_enabled,
+    };
+}
+
+fn tsb_composer_apply_theme(composer: &TsbComposer, theme: &TtTheme) {
+    composer.theme = ta_theme_copy(theme);
+}
+
+// ---------- Tui_screens defaults / toast (TODO(G394)) ----------
+
+fn tsc_default_data() -> TscData {
+    let empty_obj: JsonT = JsonT::JObject(Vec::new());
+    return TscData {
+        home: ta_s(""),
+        open_sessions: Vec::new(),
+        open_projects: Vec::new(),
+        open_worktrees: Vec::new(),
+        open_matched_id: None,
+        workspace_roots: Vec::new(),
+        workspace_sessions: Vec::new(),
+        workspace_project_id: ta_s(""),
+        workspace_current_directory: None,
+        workspace_load: TscWorkspaceLoad::TscWorkspacesLoaded,
+        highlights_version: ta_s(""),
+        highlights_items: Vec::new(),
+        pair_load: TscPairLoad::TscPairLoading,
+        update_state: TscUpdateState::TscUpdateChecking,
+        experiments_config: Vec::new(),
+        session_scrollbar: false,
+        mouse_enabled: true,
+        session_thinking_show: false,
+        session_grouping_auto: true,
+        session_verbosity: ta_s("low"),
+        session_markdown_source: false,
+        session_tps: true,
+        experiments_flag_enabled: Vec::new(),
+        experiments_flag_source_env: Vec::new(),
+        stash_entries: Vec::new(),
+        images: Vec::new(),
+        shell_view: None,
+        error_details: None,
+        diff_lines: Vec::new(),
+        plugin_lines: Vec::new(),
+        stats_lines: Vec::new(),
+        terminal_lines: Vec::new(),
+        diff_files: Vec::new(),
+        diff_source: ta_s("branch"),
+        diff_source_detail: None,
+        diff_loading: false,
+        plugin_entries: Vec::new(),
+        stats_input: None,
+        update_remote: false,
+        keybinds: kb_resolve(&empty_obj),
+        leader_timeout_ms: 2000,
+        cursor_style: ta_s("block"),
+        cursor_blinking: true,
+        diff_branches: Vec::new(),
+        diff_branch_search: Vec::new(),
+        plugin_slot_texts: Vec::new(),
+        plugin_panel: None,
+        diff_base: None,
+    };
+}
+
+fn tsc_toast_make(title: Option<Str>, duration_ms: i64, action_label: Option<Str>, variant: TscToastVariant, message: Str) -> TscToast {
+    return TscToast {
+        toast_title: title, message: message, variant: variant,
+        duration_ms: duration_ms, action_label: action_label,
+    };
+}
+
+fn tsc_toast_same(a: &TscToast, b: &TscToast) -> bool {
+    if !ta_opt_str_eq(&a.toast_title, &b.toast_title) { return false; };
+    if !ta_eq(a.message, b.message) { return false; };
+    if !tsc_toast_variant_eq(a.variant, b.variant) { return false; };
+    return ta_opt_str_eq(&a.action_label, &b.action_label);
+}
+
+fn ta_opt_str_eq(a: &Option<Str>, b: &Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { ta_eq(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(_) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn tsc_toast_variant_eq(a: TscToastVariant, b: TscToastVariant) -> bool {
+    return match a {
+        TscToastVariant::TscToastInfo => { match b { TscToastVariant::TscToastInfo => { true }, _ => { false } } },
+        TscToastVariant::TscToastSuccess => { match b { TscToastVariant::TscToastSuccess => { true }, _ => { false } } },
+        TscToastVariant::TscToastWarning => { match b { TscToastVariant::TscToastWarning => { true }, _ => { false } } },
+        TscToastVariant::TscToastError => { match b { TscToastVariant::TscToastError => { true }, _ => { false } } }
+    };
+}
+
+fn tsc_toast_show(state: &TscToastQueue, now_ms: f64, toast: TscToast) {
+    let same_current: bool = match state.current {
+        Some(cur) => { tsc_toast_same(&cur, &toast) },
+        None => { false }
+    };
+    if same_current {
+        state.current = Some(toast);
+        let kept: Vec<TscToast> = Vec::new();
+        let i: i64 = 0;
+        while i < len(state.queue) {
+            if !tsc_toast_same(&state.queue[i], &toast) {
+                kept.push(state.queue[i]);
+            };
+            i = i + 1;
+        }
+        state.queue = kept;
+        state.remaining_ms = toast.duration_ms;
+        state.started_at_ms_bits = f64_to_bits(now_ms);
+        return;
+    };
+    let has_current: bool = match state.current {
+        Some(_) => { true },
+        None => { false }
+    };
+    if has_current {
+        let in_queue: bool = false;
+        let i: i64 = 0;
+        while i < len(state.queue) {
+            if tsc_toast_same(&state.queue[i], &toast) { in_queue = true; break; };
+            i = i + 1;
+        }
+        if in_queue { return; };
+        if state.paused || len(state.queue) > 0 {
+            state.queue.push(toast);
+            return;
+        };
+    };
+    state.current = Some(toast);
+    state.remaining_ms = toast.duration_ms;
+    state.started_at_ms_bits = f64_to_bits(now_ms);
+}
+
+fn tsc_toast_dismiss(state: &TscToastQueue, now_ms: f64) {
+    if len(state.queue) == 0 {
+        state.current = None;
+        state.paused = false;
+        state.remaining_ms = 0;
+        state.started_at_ms_bits = f64_to_bits(0.0);
+        return;
+    };
+    let next: TscToast = state.queue[0];
+    let rest: Vec<TscToast> = Vec::new();
+    let i: i64 = 1;
+    while i < len(state.queue) {
+        rest.push(state.queue[i]);
+        i = i + 1;
+    }
+    state.current = Some(next);
+    state.queue = rest;
+    state.remaining_ms = next.duration_ms;
+    state.started_at_ms_bits = f64_to_bits(now_ms);
+}
+
+// ---------- construction ----------
+
+struct TaCreateCore {
+    width: i64,
+    height: i64,
+    session: TlSession,
+    session_extra: TaSessionExtra,
+    tui: TlTui,
+}
+
+struct TaCreateData {
+    candidates: TiCandidates,
+    commands: Vec<TdCommand>,
+    models: Vec<TdModelEntry>,
+    agents: Vec<TaStrOptPair>,
+    agent_colors: Vec<TaStrOptPair>,
+    sessions: Vec<TdSessionEntry>,
+    session_all_projects: bool,
+    session_pinned: Vec<Str>,
+    session_tabs_enabled: bool,
+    catalog: CnCatalog,
+    variants: Vec<Str>,
+    variant_current: Option<Str>,
+    model_variants: Vec<TaStrListPair>,
+    mcp_servers: Vec<TgMcpServer>,
+    plugin_failed: i64,
+    skills: TgSkillLoad,
+    usage_lines: Vec<Str>,
+    has_usage_view: bool,
+    usage_view: TgUsageView,
+    debug_entries: Vec<TgDebugEntry>,
+}
+
+fn ta_pa_history_convert(entries: &Vec<PaHistoryEntry>) -> Vec<TiHistoryEntry> {
+    let out: Vec<TiHistoryEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let pasted: Vec<TiPasted> = Vec::new();
+        let j: i64 = 0;
+        while j < len(entries[i].pasted) {
+            pasted.push(TiPasted {
+                text: ta_str_copy(entries[i].pasted[j].text),
+                label: ta_str_copy(entries[i].pasted[j].label),
+                start: entries[i].pasted[j].start,
+                stop: entries[i].pasted[j].stop,
+            });
+            j = j + 1;
+        }
+        let mentions: Vec<TiMention> = Vec::new();
+        j = 0;
+        while j < len(entries[i].mentions) {
+            mentions.push(TiMention {
+                kind: ta_pa_mention_kind(entries[i].mentions[j].kind),
+                name: ta_str_copy(entries[i].mentions[j].name),
+                start: entries[i].mentions[j].start,
+                stop: entries[i].mentions[j].stop,
+                text: ta_str_copy(entries[i].mentions[j].text),
+            });
+            j = j + 1;
+        }
+        let files: Vec<TiFileChip> = Vec::new();
+        j = 0;
+        while j < len(entries[i].files) {
+            files.push(TiFileChip {
+                uri: ta_str_copy(entries[i].files[j].uri),
+                name: ta_opt_str_copy(&entries[i].files[j].name),
+                path: ta_opt_str_copy(&entries[i].files[j].path),
+                label: ta_str_copy(entries[i].files[j].label),
+                start: entries[i].files[j].start,
+                stop: entries[i].files[j].stop,
+            });
+            j = j + 1;
+        }
+        out.push(TiHistoryEntry {
+            text: ta_str_copy(entries[i].text),
+            mode: match entries[i].mode {
+                PaMode::PaNormal => { TiMode::TiNormal },
+                PaMode::PaShell => { TiMode::TiShell }
+            },
+            pasted: pasted, mentions: mentions, files: files,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_pa_mention_kind(k: PaMentionKind) -> TiMentionKind {
+    return match k {
+        PaMentionKind::PaMkFile => { TiMentionKind::TiFile },
+        PaMentionKind::PaMkAgent => { TiMentionKind::TiAgent },
+        PaMentionKind::PaMkSkill => { TiMentionKind::TiSkill },
+        PaMentionKind::PaMkReference => { TiMentionKind::TiReference }
+    };
+}
+
+fn ta_scalars_blank() -> TaScalars {
+    return TaScalars {
+        live_idx: 0, plugin_failed: 0, session_all_projects: false,
+        session_tabs_enabled: true, themes_return_settings: false,
+        settings_current: None, form_owner: None, permission_owner: None,
+        variant_current: None, theme_name: ta_s("opencode"),
+        theme_mode: TtMode::Dark, theme_error: None,
+        paste_buffer: ta_s(""), debug_copied: false,
+        rename_text: ta_s(""), rename_cursor: 0, secret_name: ta_s(""),
+        footer_hover: None, toast_hovered: false, toast: None,
+        screen_scroll: 0, transcript_offset: None, update_active: 0,
+        image_index: 0, image_failed: false,
+        media_viewer: false, media_info: false, media_keys: false,
+        media_keys_scroll: 0, media_osd: None, media_playing: false,
+        media_position_bits: f64_to_bits(0.0),
+        media_duration_bits: f64_to_bits(0.0), media_muted: false,
+        media_volume_bits: f64_to_bits(1.0), media_loop: false,
+        media_zoom_bits: f64_to_bits(1.0),
+        pip_item: None, pip_playing: false,
+        pip_position_bits: f64_to_bits(0.0),
+        pip_duration_bits: f64_to_bits(0.0), pip_muted: false,
+        pip_volume_bits: f64_to_bits(1.0), pip_loop: false,
+        pip_moved: None, media_tick_at_bits: f64_to_bits(0.0),
+        shell_copied: None, shell_job: None, error_copied: false,
+        stash_to_delete: None, workspace_to_delete: None,
+        workspace_removing: None, experiments_saving: false,
+        model_integration: None, model_discover_until_bits: None,
+        session_search_due_bits: None, palette_lookup: None,
+        palette_lookup_pending: false,
+        scroll_remainder_bits: f64_to_bits(0.0), scroll_burst: None,
+        go_selected: ta_s("subscribe"), go_reset: None, go_attempt: None,
+        go_connect_title: ta_s("Connect an integration"),
+        btw_question: ta_s(""), btw_answer: ta_s(""), btw_copied: false,
+        goal_view: None, execute_view: None, execute_copied: None,
+        alert_title: ta_s(""), alert_message: ta_s(""),
+        export_row: ta_s("format"), export_path: ta_s(""),
+        export_copied: false, workspace_changes_active: ta_s("yes"),
+        workspace_changes_confirm: TaWorkspaceChangesConfirm {
+            first: ta_s("confirm"), second: ta_s("enter"),
+        },
+        message_target: None, fork_pending: false,
+        diff_selected: None, diff_scroll: 0, diff_tree: true,
+        diff_single: false, diff_hunk: None, diff_view: ta_s("split"),
+        diff_help: false, diff_g_pending: false, diff_base_status: 0,
+        diff_base_due: None, open_view_project: None, open_snapshot: None,
+        plugin_selected: 0, plugin_show_internal: false,
+        plugin_detail: None, plugin_checking: false,
+        terminal_active: false, terminal_title: ta_s(""),
+        terminal_failure: None, update_dismissed: false,
+        update_hovered: false, workspace_changes_title: None,
+        workspace_changes_message: None, mouse_press: None,
+        text_selection: None, text_selecting: false, click_history: None,
+        sel_behavior: 0, sel_anchor_span: None, sel_clip: None,
+        sel_autoscroll: None, scrollbar_drag: None, tab_hovered: None,
+        tab_marquee_offset: 0, tab_marquee_at_bits: f64_to_bits(0.0),
+        tab_dragging: None, tab_preview: None, tab_did_drag: false,
+        plugin_panel_focused: false, copy_icon_copied: None,
+        tab_menu: None, pending_steer_target: None,
+        compaction_queued: None, location_unavailable: None,
+        workspace_recovery: false, session_to_delete: None,
+        rename_target: None, usage_model: None, leader_deadline_bits: None,
+    };
+}
+
+fn ta_lists_a_blank() -> TaALists {
+    return TaALists {
+        variants: Vec::new(), model_variants: Vec::new(),
+        mcp_servers: Vec::new(), skills: ta_skills_blank(),
+        usage_lines: Vec::new(), usage_view: ta_usage_view_blank(),
+        debug_entries: Vec::new(),
+    };
+}
+
+fn ta_lists_b_blank() -> TaBLists {
+    return TaBLists {
+        candidates: ti_no_candidates(), commands: Vec::new(),
+        models: Vec::new(), agents: Vec::new(),
+        agent_colors: Vec::new(), sessions: Vec::new(),
+        session_pinned: Vec::new(), catalog: cn_cat_new(),
+    };
+}
+
+fn ta_lists_c_blank() -> TaCLists {
+    return TaCLists {
+        queued: Vec::new(), mcp_loading: Vec::new(),
+        media_items: Vec::new(), workspace_changes: Vec::new(),
+        diff_reviewed: Vec::new(), diff_expanded: Vec::new(),
+        plugin_updating: Vec::new(), plugin_disabled: Vec::new(),
+    };
+}
+
+fn ta_lists_d_blank() -> TaDLists {
+    return TaDLists {
+        terminal_entries: Vec::new(), tab_drafts: Vec::new(),
+        draft_inputs: Vec::new(), tab_scroll: Vec::new(),
+    };
+}
+
+fn ta_lists_e_blank() -> TaELists {
+    return TaELists {
+        live_by_session: Vec::new(),
+        export_options: ta_export_options_blank(),
+        session_extras: Vec::new(), compaction_marks: Vec::new(),
+    };
+}
+
+fn ta_skills_blank() -> TgSkillLoad {
+    return TgSkillLoad::TgLoaded(Vec::new());
+}
+
+fn ta_usage_view_blank() -> TgUsageView {
+    return TgUsageView::TgUsageLinesView(Vec::new());
+}
+
+fn ta_export_options_blank() -> TscExportOptions {
+    return TscExportOptions {
+        export_format: TscExportFormat::TscExportMarkdown,
+        export_location: TscExportLocation::TscExportProject,
+        export_thinking: true, export_tools: true,
+        export_sanitize: false, export_active: ta_s("markdown"),
+    };
+}
+
+
+struct TaCreateLive {
+    session_idx: i64,
+    session_id: Str,
+    tui: TlTui,
+}
+
+fn ta_create_a() -> TaState {
+    return ta_create_shell();
+}
+
+fn ta_create_b(g: &TaGlobals, st: &TaState, core: TaCreateCore, theme: &TtTheme, theme_name: Str, theme_mode: TtMode, settings: TaSettings, screens: TscData, themes: TtRegistry) {
+    let clamped: TulIntPair = tul_clamp_terminal_size(core.width, core.height);
+    ta_create_live(st, core.session, core.session_extra, theme, core.tui, clamped.a, clamped.b);
+    ta_create_surfaces_default(st, theme);
+    ta_create_input(g, st, clamped.a);
+    ta_create_core_scalars(st, theme_name, theme_mode, settings, screens, themes);
+    ta_create_finish(st);
+}
+
+fn ta_create_core_scalars(st: &TaState, theme_name: Str, theme_mode: TtMode, settings: TaSettings, screens: TscData, themes: TtRegistry) {
+    (*st.scalars).theme_name = ta_str_copy(theme_name);
+    (*st.scalars).theme_mode = theme_mode;
+    (*st.settings) = settings;
+    ta_create_core_scalars_b(st, screens, themes);
+}
+
+fn ta_create_core_scalars_b(st: &TaState, screens: TscData, themes: TtRegistry) {
+    ta_create_set_screens(st, screens);
+    ta_create_set_themes(st, themes);
+    ta_create_diff_view(st);
+    ta_create_plugin_disabled(st);
+}
+
+fn ta_create_set_screens(st: &TaState, screens: TscData) {
+    (*st.screens) = screens;
+}
+
+fn ta_create_set_themes(st: &TaState, themes: TtRegistry) {
+    (*st.themes) = themes;
+}
+
+fn ta_create_surfaces_default(st: &TaState, theme: &TtTheme) {
+    let session_idx: i64 = ta_session_idx(st);
+    let title: Str = match (*st.lists_e).session_extras[session_idx].title {
+        Some(t) => { ta_str_copy(t) },
+        None => { ta_s("Untitled session") }
+    };
+    let idx: i64 = ta_live_idx(st);
+    let directory: Option<Str> = None;
+    if !ta_eq((*st.wb).states[idx].app.tui.directory, ta_s("")) {
+        directory = Some(ta_str_copy((*st.wb).states[idx].app.tui.directory));
+    };
+    let color_enabled: bool = (*st.wb).states[idx].app.tui.color_enabled;
+    (*st.sidebar) = tsb_create_sidebar(title, directory, theme, color_enabled);
+    ta_create_surfaces_default_b(st, theme, color_enabled);
+}
+
+fn ta_create_surfaces_default_b(st: &TaState, theme: &TtTheme, color_enabled: bool) {
+    let session_idx: i64 = ta_session_idx(st);
+    let session_id: Str = ta_session_id(st);
+    let tabs_vec: Vec<TsbTab> = Vec::new();
+    tabs_vec.push(tsb_make_tab(ta_opt_str_copy(&(*st.lists_e).session_extras[session_idx].title), ta_str_copy(session_id)));
+    (*st.tabs) = tsb_create_tabs(theme, color_enabled, tabs_vec, session_id);
+    (*st.composer) = tsb_create_composer(theme, color_enabled);
+}
+
+fn ta_create_apply_sidebar(st: &TaState, has_sidebar: bool, sidebar: TsbSidebar) {
+    if has_sidebar { (*st.sidebar) = sidebar; };
+}
+
+fn ta_create_apply_tabs(st: &TaState, has_tabs: bool, tabs: TsbTabsState) {
+    if has_tabs { (*st.tabs) = tabs; };
+}
+
+fn ta_create_apply_composer(st: &TaState, has_composer: bool, composer: TsbComposer) {
+    if has_composer { (*st.composer) = composer; };
+}
+
+fn ta_create_apply_data(st: &TaState, data: TaCreateData) {
+    ta_create_data(st, data.candidates, data.commands, data.models, data.agents, data.agent_colors, data.sessions, data.session_pinned, data.catalog);
+    ta_create_data_b(st, data.variants, data.model_variants, data.mcp_servers, data.skills, data.has_usage_view, data.usage_view, data.usage_lines, data.debug_entries);
+    (*st.scalars).plugin_failed = data.plugin_failed;
+    (*st.scalars).session_all_projects = data.session_all_projects;
+    (*st.scalars).session_tabs_enabled = data.session_tabs_enabled;
+    (*st.scalars).variant_current = data.variant_current;
+}
+
+fn ta_create_shell() -> TaState {
+    let default_theme: TtTheme = tt_default();
+    let c_wa: TaCell_wa = ta_cell_wa();
+    let c_wb: TaCell_wb = ta_cell_wb();
+    let c_wc: TaCell_wc = ta_cell_wc();
+    let c_wd: TaCell_wd = ta_cell_wd();
+    let c_we: TaCell_we = ta_cell_we();
+    let c_wf: TaCell_wf = ta_cell_wf();
+    let c_scalars: TaCell_scalars = ta_cell_scalars();
+    let c_lists_a: TaCell_lists_a = ta_cell_lists_a();
+    let c_lists_b: TaCell_lists_b = ta_cell_lists_b();
+    let c_lists_c: TaCell_lists_c = ta_cell_lists_c();
+    let c_lists_d: TaCell_lists_d = ta_cell_lists_d();
+    let c_lists_e: TaCell_lists_e = ta_cell_lists_e();
+    let c_input: TaCell_input = ta_cell_input();
+    let c_dialog: TaCell_dialog = ta_cell_dialog();
+    let c_panel: TaCell_panel = ta_cell_panel();
+    let c_connect_view: TaCell_connect_view = ta_cell_connect_view();
+    let c_form: TaCell_form = ta_cell_form();
+    let c_term: TaCell_term = ta_cell_term();
+    let c_screens: TaCell_screens = ta_cell_screens();
+    let c_toast_queue: TaCell_toast_queue = ta_cell_toast_queue();
+    let c_themes: TaCell_themes = ta_cell_themes();
+    let c_settings: TaCell_settings = ta_cell_settings();
+    let c_sidebar: TaCell_sidebar = ta_cell_sidebar(&default_theme);
+    let c_tabs: TaCell_tabs = ta_cell_tabs(&default_theme);
+    let c_composer: TaCell_composer = ta_cell_composer(&default_theme);
+    return TaState {
+        wa: c_wa.cell,
+        wb: c_wb.cell,
+        wc: c_wc.cell,
+        wd: c_wd.cell,
+        we: c_we.cell,
+        wf: c_wf.cell,
+        scalars: c_scalars.cell,
+        lists_a: c_lists_a.cell,
+        lists_b: c_lists_b.cell,
+        lists_c: c_lists_c.cell,
+        lists_d: c_lists_d.cell,
+        lists_e: c_lists_e.cell,
+        input: c_input.cell,
+        dialog: c_dialog.cell,
+        panel: c_panel.cell,
+        connect_view: c_connect_view.cell,
+        form: c_form.cell,
+        term: c_term.cell,
+        screens: c_screens.cell,
+        toast_queue: c_toast_queue.cell,
+        themes: c_themes.cell,
+        settings: c_settings.cell,
+        sidebar: c_sidebar.cell, tabs: c_tabs.cell, composer: c_composer.cell,
+    };
+}
+
+struct TaCell_wa { cell: RefCell<TlWorldA> }
+fn ta_cell_wa() -> TaCell_wa { return TaCell_wa { cell: RefCell::new(tl_world_a_new()) }; }
+
+struct TaCell_wb { cell: RefCell<TlWorldB> }
+fn ta_cell_wb() -> TaCell_wb { return TaCell_wb { cell: RefCell::new(tl_world_b_new()) }; }
+
+struct TaCell_wc { cell: RefCell<TlWorldC> }
+fn ta_cell_wc() -> TaCell_wc { return TaCell_wc { cell: RefCell::new(tl_world_c_new()) }; }
+
+struct TaCell_wd { cell: RefCell<TlWorldD> }
+fn ta_cell_wd() -> TaCell_wd { return TaCell_wd { cell: RefCell::new(tl_world_d_new()) }; }
+
+struct TaCell_we { cell: RefCell<TlWorldE> }
+fn ta_cell_we() -> TaCell_we { return TaCell_we { cell: RefCell::new(tl_world_e_new()) }; }
+
+struct TaCell_wf { cell: RefCell<TlWorldF> }
+fn ta_cell_wf() -> TaCell_wf { return TaCell_wf { cell: RefCell::new(tl_world_f_new()) }; }
+
+struct TaCell_scalars { cell: RefCell<TaScalars> }
+fn ta_cell_scalars() -> TaCell_scalars { return TaCell_scalars { cell: RefCell::new(ta_scalars_blank()) }; }
+
+struct TaCell_lists_a { cell: RefCell<TaALists> }
+fn ta_cell_lists_a() -> TaCell_lists_a { return TaCell_lists_a { cell: RefCell::new(ta_lists_a_blank()) }; }
+
+struct TaCell_lists_b { cell: RefCell<TaBLists> }
+fn ta_cell_lists_b() -> TaCell_lists_b { return TaCell_lists_b { cell: RefCell::new(ta_lists_b_blank()) }; }
+
+struct TaCell_lists_c { cell: RefCell<TaCLists> }
+fn ta_cell_lists_c() -> TaCell_lists_c { return TaCell_lists_c { cell: RefCell::new(ta_lists_c_blank()) }; }
+
+struct TaCell_lists_d { cell: RefCell<TaDLists> }
+fn ta_cell_lists_d() -> TaCell_lists_d { return TaCell_lists_d { cell: RefCell::new(ta_lists_d_blank()) }; }
+
+struct TaCell_lists_e { cell: RefCell<TaELists> }
+fn ta_cell_lists_e() -> TaCell_lists_e { return TaCell_lists_e { cell: RefCell::new(ta_lists_e_blank()) }; }
+
+struct TaCell_input { cell: RefCell<TiState> }
+fn ta_cell_input() -> TaCell_input { return TaCell_input { cell: RefCell::new(ti_create(80, false, Vec::new())) }; }
+
+struct TaCell_dialog { cell: RefCell<TaDialogOpt> }
+fn ta_cell_dialog() -> TaCell_dialog { return TaCell_dialog { cell: RefCell::new(ta_dialog_blank()) }; }
+
+struct TaCell_panel { cell: RefCell<TaPanelOpt> }
+fn ta_cell_panel() -> TaCell_panel { return TaCell_panel { cell: RefCell::new(ta_panel_blank()) }; }
+
+struct TaCell_connect_view { cell: RefCell<TaConnectViewOpt> }
+fn ta_cell_connect_view() -> TaCell_connect_view { return TaCell_connect_view { cell: RefCell::new(ta_connect_view_blank()) }; }
+
+struct TaCell_form { cell: RefCell<TaFormOpt> }
+fn ta_cell_form() -> TaCell_form { return TaCell_form { cell: RefCell::new(ta_form_blank()) }; }
+
+struct TaCell_term { cell: RefCell<TaTermOpt> }
+fn ta_cell_term() -> TaCell_term { return TaCell_term { cell: RefCell::new(TaTermOpt { has: false, vt: tf_vt_create(80, 24) }) }; }
+
+struct TaCell_screens { cell: RefCell<TscData> }
+fn ta_cell_screens() -> TaCell_screens { return TaCell_screens { cell: RefCell::new(tsc_default_data()) }; }
+
+struct TaCell_toast_queue { cell: RefCell<TscToastQueue> }
+fn ta_cell_toast_queue() -> TaCell_toast_queue { return TaCell_toast_queue { cell: RefCell::new(tsc_toast_empty()) }; }
+
+struct TaCell_themes { cell: RefCell<TtRegistry> }
+fn ta_cell_themes() -> TaCell_themes { return TaCell_themes { cell: RefCell::new(tt_empty_registry()) }; }
+
+struct TaCell_settings { cell: RefCell<TaSettings> }
+fn ta_cell_settings() -> TaCell_settings { return TaCell_settings { cell: RefCell::new(ta_settings_empty()) }; }
+
+struct TaCell_sidebar { cell: RefCell<TsbSidebar> }
+fn ta_cell_sidebar(theme: &TtTheme) -> TaCell_sidebar {
+    return TaCell_sidebar { cell: RefCell::new(tsb_create_sidebar(ta_s("Untitled session"), None, theme, true)) };
+}
+
+struct TaCell_tabs { cell: RefCell<TsbTabsState> }
+fn ta_cell_tabs(theme: &TtTheme) -> TaCell_tabs {
+    return TaCell_tabs { cell: RefCell::new(tsb_create_tabs(theme, true, Vec::new(), ta_s(""))) };
+}
+
+struct TaCell_composer { cell: RefCell<TsbComposer> }
+fn ta_cell_composer(theme: &TtTheme) -> TaCell_composer {
+    return TaCell_composer { cell: RefCell::new(tsb_create_composer(theme, true)) };
+}
+fn ta_dialog_blank() -> TaDialogOpt {
+    return TaDialogOpt { has: false, kind: TaDialogKind::TaPalette, dialog: td_state_blank() };
+}
+
+fn ta_panel_blank() -> TaPanelOpt {
+    return TaPanelOpt { has: false, kind: TaPanelKind::TaHelp, panel: tg_make_panel(ta_s(""), Vec::new()) };
+}
+
+fn ta_connect_view_blank() -> TaConnectViewOpt {
+    return TaConnectViewOpt { has: false, view: ta_connect_view_key_blank() };
+}
+
+fn ta_connect_prompt_blank() -> TaConnectPrompt {
+    return TaConnectPrompt {
+        cp_integration: ta_s(""), cp_title: ta_s(""), cp_error: None,
+        cp_text: ta_s(""), cp_cursor: 0,
+    };
+}
+
+fn ta_connect_dialog_blank() -> TdState {
+    return td_state_blank();
+}
+
+fn ta_connect_view_key_blank() -> TaConnectView {
+    return TaConnectView {
+        kind: 2, integration: ta_s(""), dialog: ta_connect_dialog_blank(),
+        deleting: None,
+        prompt: ta_connect_prompt_blank(),
+        title: ta_s(""), attempt: None,
+        text_a: ta_s(""), text_b: ta_s(""), text_c: ta_s(""), cursor: 0,
+        form: ta_connect_form_blank(),
+    };
+}
+
+fn ta_connect_form_blank() -> TaConnectForm {
+    return TaConnectForm {
+        cf_integration: ta_s(""), cf_method: ta_s(""), cf_title: ta_s(""),
+        cf_fields: Vec::new(), cf_answers: Vec::new(), cf_done: Vec::new(),
+        cf_selected: 0, cf_editing: false, cf_text: ta_s(""), cf_cursor: 0,
+        cf_error: None, cf_opened: false, cf_opening: false,
+        cf_multi: Vec::new(), cf_filter: ta_s(""),
+    };
+}
+
+fn ta_form_blank() -> TaFormOpt {
+    return TaFormOpt { has: false, view: FpView { title: ta_s(""), fields: Vec::new(), tab: 0, answers: Vec::new(), selected: 0, editing: false, text: ta_s(""), error: ta_s("") } };
+}
+
+fn ta_create_live(st: &TaState, session: TlSession, extra: TaSessionExtra, theme: &TtTheme, tui_in: TlTui, width: i64, height: i64) -> TaCreateLive {
+    let session_id: Str = ta_str_copy(session.id);
+    (*st.wa).sessions.push(session);
+    let session_idx: i64 = len((*st.wa).sessions) - 1;
+    (*st.lists_e).session_extras.push(extra);
+    let theme_idx: i64 = ta_theme_index(st, theme);
+    let tui: TlTui = tui_in;
+    tui.session_idx = session_idx;
+    tui.theme_idx = theme_idx;
+    let live_idx: i64 = tl_create(&(*st.wa), &(*st.wb), &(*st.wc), &(*st.wd), &(*st.we), &(*st.wf), width, height, tui);
+    (*st.scalars).live_idx = live_idx;
+    return TaCreateLive { session_idx: session_idx, session_id: session_id, tui: tui };
+}
+
+fn ta_create_input(g: &TaGlobals, st: &TaState, width: i64) {
+    let paths: GlobalPaths = gp_current();
+    let hist_result: PaEntriesResult = pa_load_history(&g.host.pa_host, paths.state);
+    let history: Vec<TiHistoryEntry> = ta_pa_history_convert(&hist_result.entries);
+    (*st.input) = ti_create(ta_max(1, width - 3), false, history);
+}
+
+fn ta_create_data(st: &TaState, candidates: TiCandidates, commands: Vec<TdCommand>, models: Vec<TdModelEntry>, agents: Vec<TaStrOptPair>, agent_colors: Vec<TaStrOptPair>, sessions: Vec<TdSessionEntry>, session_pinned: Vec<Str>, catalog: CnCatalog) {
+    (*st.lists_b).candidates = candidates;
+    (*st.lists_b).commands = commands;
+    (*st.lists_b).models = models;
+    (*st.lists_b).agents = agents;
+    (*st.lists_b).agent_colors = agent_colors;
+    (*st.lists_b).sessions = sessions;
+    (*st.lists_b).session_pinned = session_pinned;
+    (*st.lists_b).catalog = catalog;
+}
+
+fn ta_create_data_b(st: &TaState, variants: Vec<Str>, model_variants: Vec<TaStrListPair>, mcp_servers: Vec<TgMcpServer>, skills: TgSkillLoad, has_usage_view: bool, usage_view: TgUsageView, usage_lines: Vec<Str>, debug_entries: Vec<TgDebugEntry>) {
+    (*st.lists_a).variants = variants;
+    (*st.lists_a).model_variants = model_variants;
+    (*st.lists_a).mcp_servers = mcp_servers;
+    (*st.lists_a).skills = skills;
+    if has_usage_view {
+        (*st.lists_a).usage_view = usage_view;
+    } else {
+        (*st.lists_a).usage_view = TgUsageView::TgUsageLinesView(ta_strs_copy(&usage_lines));
+    };
+    (*st.lists_a).usage_lines = usage_lines;
+    (*st.lists_a).debug_entries = debug_entries;
+}
+
+fn ta_create_diff_view(st: &TaState) {
+    let dv_path: Vec<Str> = Vec::new();
+    dv_path.push(ta_s("diffs"));
+    dv_path.push(ta_s("view"));
+    match ta_setting_by_path(&dv_path) {
+        Some(setting) => {
+            match ta_settings_stored(&(*st.settings), &setting) {
+                Some(v) => {
+                    match v {
+                        TgSettingValue::TgSString(value) => {
+                            if ta_eq(value, ta_s("unified")) {
+                                (*st.scalars).diff_view = ta_s("unified");
+                            };
+                        },
+                        _ => { }
+                    }
+                },
+                None => { }
+            }
+        },
+        None => { }
+    };
+}
+
+fn ta_create_plugin_disabled(st: &TaState) {
+    let disabled: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.screens).plugin_entries) {
+        if (*st.screens).plugin_entries[i].is_tui
+            && ta_eq((*st.screens).plugin_entries[i].status, ta_s("inactive"))
+            && (*st.screens).plugin_entries[i].has_id {
+            disabled.push(ta_str_copy((*st.screens).plugin_entries[i].id));
+        };
+        i = i + 1;
+    }
+    (*st.lists_c).plugin_disabled = disabled;
+}
+
+fn ta_create_finish(st: &TaState) {
+    ta_set_theme(st, (*st.scalars).theme_name);
+    let layout: TaLayout = ta_layout(st);
+    let prompt_width: i64 = layout.content_width;
+    if ta_is_home(st) { prompt_width = ta_min(layout.content_width, 75); };
+    (*st.input).width = ta_input_width_of(prompt_width);
+}
+
+// ---------- session/history helpers ----------
+
+fn ta_session_idx(st: &TaState) -> i64 {
+    return (*st.wb).states[ta_live_idx(st)].app.tui.session_idx;
+}
+
+fn ta_session_id(st: &TaState) -> Str {
+    return (*st.wa).sessions[ta_session_idx(st)].id;
+}
+
+fn ta_history(st: &TaState) -> Vec<TlMessage> {
+    return ta_history_of(st, ta_session_idx(st));
+}
+
+fn ta_history_of(st: &TaState, session_idx: i64) -> Vec<TlMessage> {
+    let rev: Vec<TlMessage> = ta_session_messages_rev(st, session_idx);
+    let out: Vec<TlMessage> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn ta_session_messages_rev(st: &TaState, session_idx: i64) -> Vec<TlMessage> {
+    let out: Vec<TlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.wa).sessions[session_idx].messages_rev) {
+        out.push((*st.wa).sessions[session_idx].messages_rev[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_message_id(m: &TlMessage) -> Str {
+    return tl_message_id(m);
+}
+
+fn ta_message_type_name(m: &TlMessage) -> Str {
+    return match m {
+        TlMessage::User(_) => { ta_s("user") },
+        TlMessage::Assistant(_) => { ta_s("assistant") }
+    };
+}
+
+fn ta_message_time_created(m: &TlMessage) -> i64 {
+    return match m {
+        TlMessage::User(u) => { u.time_created },
+        TlMessage::Assistant(a) => { a.time_created }
+    };
+}
+
+fn ta_message_text_of(m: &TlMessage) -> Str {
+    return match m {
+        TlMessage::User(u) => { ta_str_copy(u.text) },
+        TlMessage::Assistant(a) => {
+            let out: Str = ta_s("");
+            let i: i64 = 0;
+            while i < len(a.content) {
+                match a.content[i] {
+                    TnContent::Text(t) => { out = str_cat(out, t.text); },
+                    _ => { }
+                };
+                i = i + 1;
+            }
+            out
+        }
+    };
+}
+
+fn ta_find_session_idx(st: &TaState, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len((*st.wa).sessions) {
+        if ta_eq((*st.wa).sessions[i].id, session_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---------- data setters ----------
+
+fn ta_set_candidates(st: &TaState, candidates: TiCandidates) {
+    (*st.lists_b).candidates = candidates;
+}
+
+fn ta_candidates_for(st: &TaState) -> TiCandidates {
+    if !ta_is_home(st) {
+        let c: TiCandidates = (*st.lists_b).candidates;
+        return c;
+    };
+    let out: TiCandidates = (*st.lists_b).candidates;
+    let kept: Vec<TiCompletionOption> = Vec::new();
+    let i: i64 = 0;
+    while i < len(out.commands) {
+        let o: TiCompletionOption = out.commands[i];
+        let has_cmd_id: bool = match o.command_id {
+            Some(_) => { true },
+            None => { false }
+        };
+        if o.queueable || has_cmd_id || !ts_is_session_command_name(o.value) {
+            kept.push(o);
+        };
+        i = i + 1;
+    }
+    out.commands = kept;
+    return out;
+}
+
+fn ta_set_commands(st: &TaState, commands: Vec<TdCommand>) {
+    (*st.lists_b).commands = commands;
+}
+
+fn ta_set_models(st: &TaState, models: Vec<TdModelEntry>) {
+    (*st.lists_b).models = models;
+}
+
+fn ta_set_model_labels(st: &TaState, provider: Str, model: Str, model_label: Str, provider_label: Str, context_limit: Option<i64>) {
+    let idx: i64 = ta_live_idx(st);
+    if ta_eq((*st.wb).states[idx].app.tui.model, ta_s("")) {
+        (*st.wb).states[idx].app.tui.model = ta_str_copy(model);
+    };
+    if ta_eq((*st.wb).states[idx].app.tui.provider, ta_s("")) {
+        (*st.wb).states[idx].app.tui.provider = ta_str_copy(provider);
+    };
+    let keep_model_label: bool = !ta_eq((*st.wb).states[idx].app.tui.model_label, ta_s(""))
+        && (ta_eq(model_label, ta_s("")) || ta_eq(model_label, (*st.wb).states[idx].app.tui.model))
+        && !ta_eq((*st.wb).states[idx].app.tui.model_label, model_label);
+    if !keep_model_label {
+        (*st.wb).states[idx].app.tui.model_label = ta_str_copy(model_label);
+    };
+    let keep_provider_label: bool = !ta_eq((*st.wb).states[idx].app.tui.provider_label, ta_s(""))
+        && (ta_eq(provider_label, ta_s("")) || ta_eq(provider_label, (*st.wb).states[idx].app.tui.provider))
+        && !ta_eq((*st.wb).states[idx].app.tui.provider_label, provider_label);
+    if !keep_provider_label {
+        (*st.wb).states[idx].app.tui.provider_label = ta_str_copy(provider_label);
+    };
+    match context_limit {
+        Some(_) => { (*st.wb).states[idx].app.tui.context_limit = context_limit; },
+        None => { }
+    };
+}
+
+fn ta_set_agents(st: &TaState, agents: Vec<TaStrOptPair>) {
+    (*st.lists_b).agents = agents;
+}
+
+fn ta_sync_agent_color(st: &TaState) {
+    let idx: i64 = ta_live_idx(st);
+    let agent: Str = (*st.wb).states[idx].app.tui.agent;
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len((*st.lists_b).agent_colors) {
+        if ta_eq((*st.lists_b).agent_colors[i].key, agent) { found = i; break; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        (*st.wb).states[idx].app.tui.agent_color_override = ta_opt_str_copy(&(*st.lists_b).agent_colors[found].value);
+        (*st.wb).states[idx].app.tui.agent_index = found;
+    } else {
+        (*st.wb).states[idx].app.tui.agent_color_override = None;
+        (*st.wb).states[idx].app.tui.agent_index = 0;
+    };
+}
+
+fn ta_set_agent_colors(st: &TaState, agent_colors: Vec<TaStrOptPair>) {
+    (*st.lists_b).agent_colors = agent_colors;
+    ta_sync_agent_color(st);
+}
+
+fn ta_set_sessions(st: &TaState, sessions: Vec<TdSessionEntry>) {
+    (*st.lists_b).sessions = sessions;
+}
+
+fn ta_set_session_prefs(st: &TaState, pinned: Vec<Str>, tabs_enabled: bool) {
+    (*st.lists_b).session_pinned = pinned;
+    (*st.scalars).session_tabs_enabled = tabs_enabled;
+}
+
+fn ta_set_catalog(st: &TaState, catalog: CnCatalog) {
+    (*st.lists_b).catalog = catalog;
+}
+
+fn ta_set_variants(st: &TaState, variants: Vec<Str>, variant_current: Option<Str>) {
+    (*st.lists_a).variants = variants;
+    (*st.scalars).variant_current = variant_current;
+}
+
+fn ta_set_mcp_servers(st: &TaState, mcp_servers: Vec<TgMcpServer>) {
+    (*st.lists_a).mcp_servers = mcp_servers;
+}
+
+fn ta_set_plugin_failed(st: &TaState, plugin_failed: i64) {
+    (*st.scalars).plugin_failed = plugin_failed;
+}
+
+fn ta_set_skills(st: &TaState, skills: TgSkillLoad) {
+    (*st.lists_a).skills = skills;
+}
+
+fn ta_set_settings_stored(st: &TaState, settings: TaSettings) {
+    (*st.settings) = settings;
+}
+
+fn ta_set_form_prompt(st: &TaState, has: bool, view: FpView) {
+    (*st.form).has = has;
+    if has {
+        (*st.form).view = view;
+        match (*st.scalars).form_owner {
+            Some(_) => { },
+            None => { (*st.scalars).form_owner = Some(ta_session_id(st)); }
+        };
+    } else {
+        (*st.scalars).form_owner = None;
+    };
+}
+
+fn ta_form_owner_of(st: &TaState) -> Option<Str> {
+    return ta_opt_str_copy(&(*st.scalars).form_owner);
+}
+
+fn ta_set_form_owner(st: &TaState, form_owner: Option<Str>) {
+    (*st.scalars).form_owner = form_owner;
+}
+
+fn ta_form_view_copy(st: &TaState) -> FpView {
+    let view: FpView = (*st.form).view;
+    return view;
+}
+
+fn ta_form_opt_of(has: bool, view: FpView) -> TaFormOpt {
+    return TaFormOpt { has: has, view: view };
+}
+
+fn ta_visible_form(st: &TaState) -> TaFormOpt {
+    let view: FpView = ta_form_view_copy(st);
+    return ta_form_opt_of(ta_form_visible(st), view);
+}
+
+fn ta_form_visible(st: &TaState) -> bool {
+    if !(*st.form).has { return false; };
+    return match (*st.scalars).form_owner {
+        Some(owner) => { ta_eq(owner, ta_session_id(st)) },
+        None => { true }
+    };
+}
+
+fn ta_is_descendant(st: &TaState, current: Str, id: Str) -> bool {
+    let cur: Str = ta_str_copy(id);
+    let guard: i64 = 0;
+    while guard < 10000 {
+        if ta_eq(cur, current) { return true; };
+        let found: i64 = 0 - 1;
+        let i: i64 = 0;
+        while i < len((*st.lists_b).sessions) {
+            if ta_eq((*st.lists_b).sessions[i].id, cur) { found = i; break; };
+            i = i + 1;
+        }
+        if found < 0 { return false; };
+        match (*st.lists_b).sessions[found].parent_id {
+            Some(parent) => { cur = ta_str_copy(parent); },
+            None => { return false; }
+        };
+        guard = guard + 1;
+    }
+    return false;
+}
+
+fn ta_visible_permission(st: &TaState) -> bool {
+    return match (*st.wb).states[ta_live_idx(st)].permission {
+        Some(pending) => {
+            let current: Str = ta_session_id(st);
+            if ta_eq(current, pending.request.session_id) { return true; };
+            match (*st.scalars).permission_owner {
+                Some(owner) => {
+                    if ta_eq(owner, current) { return true; };
+                },
+                None => { }
+            };
+            ta_is_descendant(st, current, pending.request.session_id)
+        },
+        None => { false }
+    };
+}
+
+fn ta_awaiting_visible_permission(st: &TaState) -> bool {
+    return ta_visible_permission(st);
+}
+
+fn ta_compute_location_unavailable(g: &TaGlobals, st: &TaState, session_idx: i64) -> Option<Str> {
+    let directory: Str = (*st.wa).sessions[session_idx].location_dir;
+    if ta_eq(directory, ta_s("")) { return None; };
+    match (*st.wa).sessions[session_idx].location_ws {
+        Some(_) => { return None; },
+        None => { }
+    };
+    if len((*st.wa).sessions[session_idx].messages_rev) == 0 { return None; };
+    if ta_strs_contains(&g.host.fs_dirs, directory) { return None; };
+    return Some(ta_str_copy(directory));
+}
+
+fn ta_location_unavailable(g: &TaGlobals, st: &TaState) -> Option<Str> {
+    match (*st.scalars).location_unavailable {
+        Some(directory) => {
+            if ta_eq(directory, (*st.wa).sessions[ta_session_idx(st)].location_dir) {
+                return Some(ta_str_copy(directory));
+            };
+        },
+        None => { }
+    };
+    return ta_compute_location_unavailable(g, st, ta_session_idx(st));
+}
+
+fn ta_compaction_queued_visible(st: &TaState) -> bool {
+    return match (*st.scalars).compaction_queued {
+        Some(cq) => {
+            if !ta_eq(cq.session_id, ta_session_id(st)) { return false; };
+            let i: i64 = 0;
+            let found: bool = false;
+            while i < len((*st.lists_e).compaction_marks) {
+                if ta_eq((*st.lists_e).compaction_marks[i].session_id, cq.session_id)
+                    && (*st.lists_e).compaction_marks[i].at >= cq.count {
+                    found = true;
+                    break;
+                };
+                i = i + 1;
+            }
+            !found
+        },
+        None => { false }
+    };
+}
+
+// ---------- tab menu ----------
+
+struct TaTabMenuAction {
+    menu_title: Str,
+    menu_run: bool,
+}
+
+fn ta_tab_menu_actions(st: &TaState) -> Vec<TaTabMenuAction> {
+    let out: Vec<TaTabMenuAction> = Vec::new();
+    return match (*st.scalars).tab_menu {
+        Some(menu) => {
+            match menu.session_id {
+                Some(_) => {
+                    out.push(TaTabMenuAction { menu_title: ta_s("New session"), menu_run: true });
+                    out.push(TaTabMenuAction { menu_title: ta_s("Rename"), menu_run: true });
+                    out.push(TaTabMenuAction { menu_title: ta_s("Copy session ID"), menu_run: true });
+                    out.push(TaTabMenuAction { menu_title: ta_s("Close"), menu_run: true });
+                    out
+                },
+                None => {
+                    let closed: Vec<TsbClosedTab> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len((*st.tabs).closed) {
+                        if tsb_find_tab_index(&(*st.tabs).tabs, (*st.tabs).closed[i].tab.session_id) < 0 {
+                            closed.push((*st.tabs).closed[i]);
+                        };
+                        i = i + 1;
+                    }
+                    // List.rev then take 10
+                    let recent: Vec<TsbClosedTab> = Vec::new();
+                    i = len(closed) - 1;
+                    while i >= 0 && len(recent) < 10 {
+                        recent.push(closed[i]);
+                        i = i - 1;
+                    }
+                    out.push(TaTabMenuAction { menu_title: ta_s("Recently closed tabs"), menu_run: false });
+                    if len(recent) == 0 {
+                        out.push(TaTabMenuAction { menu_title: ta_s("No recently closed tabs"), menu_run: false });
+                    } else {
+                        i = 0;
+                        while i < len(recent) {
+                            let title: Str = match recent[i].tab.title {
+                                Some(t) => { ta_str_copy(t) },
+                                None => { ta_s("Untitled session") }
+                            };
+                            out.push(TaTabMenuAction { menu_title: title, menu_run: true });
+                            i = i + 1;
+                        }
+                    };
+                    out
+                }
+            }
+        },
+        None => { out }
+    };
+}
+
+struct TaTabMenuGeometry {
+    has: bool,
+    left: i64,
+    top: i64,
+    menu_width: i64,
+    menu_height: i64,
+    actions: Vec<TaTabMenuAction>,
+    selected: Option<i64>,
+}
+
+fn ta_tab_menu_geometry(st: &TaState) -> TaTabMenuGeometry {
+    return match (*st.scalars).tab_menu {
+        Some(menu) => {
+            let actions: Vec<TaTabMenuAction> = ta_tab_menu_actions(st);
+            let w: i64 = ta_width(st);
+            let h: i64 = ta_height(st);
+            let acc: i64 = 20;
+            let i: i64 = 0;
+            while i < len(actions) {
+                acc = ta_max(acc, ta_min(50, tui_text_width(actions[i].menu_title) + 2));
+                i = i + 1;
+            }
+            let menu_width: i64 = ta_min(w, acc);
+            let menu_height: i64 = ta_min(len(actions), h);
+            let top: i64 = ta_max(0, ta_min(menu.y + 1, h - menu_height));
+            let left: i64 = ta_max(0, ta_min(menu.x, w - menu_width));
+            TaTabMenuGeometry {
+                has: true, left: left, top: top,
+                menu_width: menu_width, menu_height: menu_height,
+                actions: actions, selected: menu.index,
+            }
+        },
+        None => {
+            TaTabMenuGeometry {
+                has: false, left: 0, top: 0, menu_width: 0,
+                menu_height: 0, actions: Vec::new(), selected: None,
+            }
+        }
+    };
+}
+
+// ---------- more setters ----------
+
+fn ta_set_permission_owner(st: &TaState, permission_owner: Option<Str>) {
+    (*st.scalars).permission_owner = permission_owner;
+}
+
+fn ta_set_usage_lines(st: &TaState, usage_lines: Vec<Str>) {
+    (*st.lists_a).usage_view = TgUsageView::TgUsageLinesView(ta_strs_copy(&usage_lines));
+    (*st.lists_a).usage_lines = usage_lines;
+}
+
+fn ta_set_usage_view(st: &TaState, usage_view: TgUsageView) {
+    (*st.lists_a).usage_view = usage_view;
+}
+
+fn ta_set_usage_model(st: &TaState, usage_model: Option<TgUsageModelDetail>) {
+    (*st.scalars).usage_model = usage_model;
+}
+
+fn ta_set_screens(st: &TaState, screens: TscData) {
+    let idx: i64 = ta_live_idx(st);
+    (*st.wb).states[idx].app.tui.thinking_show = screens.session_thinking_show;
+    (*st.wb).states[idx].app.tui.session_grouping_auto = screens.session_grouping_auto;
+    (*st.wb).states[idx].app.tui.session_verbosity = ta_str_copy(screens.session_verbosity);
+    (*st.wb).states[idx].app.tui.session_markdown_source = screens.session_markdown_source;
+    (*st.screens) = screens;
+}
+
+fn ta_show_toast(g: &TaGlobals, st: &TaState, has_now: bool, now: f64, toast: TscToast) {
+    let now_ms: f64 = now;
+    if !has_now { now_ms = f64_from_bits(g.host.now_bits) * 1000.0; };
+    let message: Str = ta_str_copy(toast.message);
+    tsc_toast_show(&(*st.toast_queue), now_ms, toast);
+    (*st.scalars).toast = Some(message);
+}
+
+fn ta_set_toast(g: &TaGlobals, st: &TaState, toast: Option<Str>) {
+    match toast {
+        Some(message) => {
+            ta_show_toast(g, st, false, 0.0,
+                tsc_toast_make(None, 5000, None, TscToastVariant::TscToastInfo, ta_str_copy(message)));
+        },
+        None => {
+            (*st.scalars).toast = None;
+            tsc_toast_dismiss(&(*st.toast_queue), f64_from_bits(g.host.now_bits) * 1000.0);
+        }
+    };
+}
+
+fn ta_mcp_settled(st: &TaState, name: Str) {
+    (*st.lists_c).mcp_loading = te_mcp_settle(ta_strs_copy(&(*st.lists_c).mcp_loading), name);
+}
+
+fn ta_set_debug_entries(st: &TaState, debug_entries: Vec<TgDebugEntry>) {
+    (*st.lists_a).debug_entries = debug_entries;
+}
+
+fn ta_open_plugin_dialog(st: &TaState, dialog: TdState) {
+    (*st.dialog).has = true;
+    (*st.dialog).kind = TaDialogKind::TaPluginDialog;
+    (*st.dialog).dialog = dialog;
+    (*st.panel).has = false;
+}
+
+fn ta_close_plugin_dialog(st: &TaState) {
+    (*st.dialog).has = false;
+}
+
+fn ta_set_themes(st: &TaState, themes: TtRegistry) {
+    (*st.themes) = themes;
+}
+
+fn ta_set_composer(st: &TaState, composer: TsbComposer) {
+    (*st.composer) = composer;
+}
+
+fn ta_set_usage(st: &TaState, tokens: Option<i64>, percent: Option<i64>, cost_bits: Option<u64>) {
+    match tokens {
+        Some(_) => { (*st.sidebar).tokens = tokens; },
+        None => { }
+    };
+    match percent {
+        Some(_) => { (*st.sidebar).percent = percent; },
+        None => { }
+    };
+    match cost_bits {
+        Some(c) => { (*st.sidebar).cost_bits = c; },
+        None => { }
+    };
+}
+
+// ---------- switch_session ----------
+
+struct TaSwitchCtx {
+    idx: i64,
+    outgoing: Str,
+    new_id: Str,
+    new_idx: i64,
+    directory: Str,
+    transcript_offset: Option<i64>,
+}
+
+fn ta_switch_session(g: &TaGlobals, st: &TaState, session: TlSession, extra: TaSessionExtra) {
+    let ctx: TaSwitchCtx = ta_switch_begin(st, session, extra);
+    let tui: TlTui = ta_switch_tui(st, &ctx);
+    ta_switch_stash(st, &ctx);
+    ta_switch_live(st, &ctx, tui);
+    ta_switch_finish(g, st, &ctx);
+}
+
+fn ta_switch_begin_session(st: &TaState, session: TlSession, extra: TaSessionExtra, new_id: Str) -> i64 {
+    // find or push session
+    let found_idx: i64 = ta_find_session_idx(st, new_id);
+    let new_idx: i64 = found_idx;
+    if found_idx < 0 {
+        (*st.wa).sessions.push(session);
+        new_idx = len((*st.wa).sessions) - 1;
+        (*st.lists_e).session_extras.push(extra);
+    } else {
+        (*st.wa).sessions[new_idx] = session;
+        (*st.lists_e).session_extras[new_idx] = extra;
+    };
+    return new_idx;
+}
+
+fn ta_switch_begin_directory(st: &TaState, idx: i64, new_idx: i64) -> Str {
+    let directory: Str = (*st.wb).states[idx].app.tui.directory;
+    if !ta_eq((*st.wa).sessions[new_idx].location_dir, ta_s("")) {
+        directory = ta_str_copy((*st.wa).sessions[new_idx].location_dir);
+    };
+    return directory;
+}
+
+fn ta_switch_begin(st: &TaState, session: TlSession, extra: TaSessionExtra) -> TaSwitchCtx {
+    let idx: i64 = ta_live_idx(st);
+    let outgoing: Str = ta_session_id(st);
+    let new_id: Str = ta_str_copy(session.id);
+    let new_idx: i64 = ta_switch_begin_session(st, session, extra, ta_str_copy(new_id));
+    let directory: Str = ta_switch_begin_directory(st, idx, new_idx);
+    return TaSwitchCtx {
+        idx: idx, outgoing: outgoing, new_id: new_id, new_idx: new_idx,
+        directory: directory, transcript_offset: None,
+    };
+}
+
+fn ta_switch_tui(st: &TaState, ctx: &TaSwitchCtx) -> TlTui {
+    let idx: i64 = ctx.idx;
+    let new_idx: i64 = ctx.new_idx;
+    // build new tui
+    let tui: TlTui = (*st.wb).states[idx].app.tui;
+    tui.session_idx = new_idx;
+    tui.input = ta_s("");
+    tui.directory = ta_str_copy(ctx.directory);
+    match (*st.lists_e).session_extras[new_idx].agent {
+        Some(agent) => { tui.agent = ta_str_copy(agent); },
+        None => { }
+    };
+    match (*st.lists_e).session_extras[new_idx].model {
+        Some(model) => {
+            let entry_idx: i64 = 0 - 1;
+            let i: i64 = 0;
+            while i < len((*st.lists_b).models) {
+                if ta_eq((*st.lists_b).models[i].provider_id, model.provider_id)
+                    && ta_eq((*st.lists_b).models[i].model_id, model.id) {
+                    entry_idx = i;
+                    break;
+                };
+                i = i + 1;
+            }
+            let old_provider: Str = ta_str_copy(tui.provider);
+            let old_model: Str = ta_str_copy(tui.model);
+            tui.provider = ta_str_copy(model.provider_id);
+            tui.model = ta_str_copy(model.id);
+            tui.variant = ta_opt_str_copy(&model.variant);
+            if entry_idx >= 0 {
+                tui.model_label = ta_str_copy((*st.lists_b).models[entry_idx].name);
+                tui.provider_label = ta_str_copy((*st.lists_b).models[entry_idx].provider_name);
+            } else {
+                if !(ta_eq(old_provider, model.provider_id) && ta_eq(old_model, model.id)) {
+                    tui.model_label = ta_s("");
+                };
+                if !ta_eq(old_provider, model.provider_id) {
+                    tui.provider_label = ta_s("");
+                };
+            };
+        },
+        None => { }
+    };
+    return tui;
+}
+
+fn ta_switch_stash(st: &TaState, ctx: &TaSwitchCtx) {
+    ta_switch_stash_drafts(st, ctx);
+    ta_switch_stash_scroll(st, ctx);
+    ta_switch_restore_input(st, ctx);
+}
+
+fn ta_switch_stash_drafts(st: &TaState, ctx: &TaSwitchCtx) {
+    let outgoing: Str = ta_str_copy(ctx.outgoing);
+    let input_idx: i64 = ta_draft_push_input(st);
+    let tab_drafts: Vec<TaTabDraft> = Vec::new();
+    tab_drafts.push(TaTabDraft { key: ta_str_copy(outgoing), input_idx: input_idx });
+    let i: i64 = 0;
+    while i < len((*st.lists_d).tab_drafts) {
+        if !ta_eq((*st.lists_d).tab_drafts[i].key, outgoing) {
+            tab_drafts.push((*st.lists_d).tab_drafts[i]);
+        };
+        i = i + 1;
+    }
+    (*st.lists_d).tab_drafts = tab_drafts;
+}
+
+fn ta_draft_push_blank(st: &TaState) -> i64 {
+    let idx: i64 = len((*st.lists_d).draft_inputs);
+    (*st.lists_d).draft_inputs.push(ti_create((*st.input).width, (*st.input).paste_full, Vec::new()));
+    return idx;
+}
+
+fn ta_draft_fill_input(st: &TaState, idx: i64) {
+    ta_ti_copy_input_to_draft(st, idx);
+}
+
+fn ta_draft_push_input(st: &TaState) -> i64 {
+    let idx: i64 = ta_draft_push_blank(st);
+    ta_draft_fill_input(st, idx);
+    return idx;
+}
+
+fn ta_ti_copy_input_to_draft(st: &TaState, idx: i64) {
+    (*st.lists_d).draft_inputs[idx].text = ta_str_copy((*st.input).text);
+    (*st.lists_d).draft_inputs[idx].cursor = (*st.input).cursor;
+    (*st.lists_d).draft_inputs[idx].anchor = (*st.input).anchor;
+    (*st.lists_d).draft_inputs[idx].mode = (*st.input).mode;
+    (*st.lists_d).draft_inputs[idx].width = (*st.input).width;
+    (*st.lists_d).draft_inputs[idx].paste_full = (*st.input).paste_full;
+    (*st.lists_d).draft_inputs[idx].history_index = (*st.input).history_index;
+    (*st.lists_d).draft_inputs[idx].dismissed = ta_opt_str_copy(&(*st.input).dismissed);
+    (*st.lists_d).draft_inputs[idx].goal_col = (*st.input).goal_col;
+    ta_ti_copy_vecs_a_to_draft(st, idx);
+    ta_ti_copy_hist_to_draft(st, idx);
+    ta_ti_copy_vecs_b_to_draft(st, idx);
+}
+
+fn ta_ti_copy_vecs_a_to_draft(st: &TaState, idx: i64) {
+    let pasted: Vec<TiPasted> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.input).pasted) {
+        pasted.push((*st.input).pasted[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].pasted = pasted;
+    let mentions: Vec<TiMention> = Vec::new();
+    i = 0;
+    while i < len((*st.input).mentions) {
+        mentions.push((*st.input).mentions[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].mentions = mentions;
+    let files: Vec<TiFileChip> = Vec::new();
+    i = 0;
+    while i < len((*st.input).files) {
+        files.push((*st.input).files[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].files = files;
+}
+
+fn ta_ti_copy_hist_to_draft(st: &TaState, idx: i64) {
+    let history: Vec<TiHistoryEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.input).history) {
+        history.push((*st.input).history[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].history = history;
+    let draft_copy: Option<TiHistoryEntry> = (*st.input).draft;
+    (*st.lists_d).draft_inputs[idx].draft = draft_copy;
+}
+
+fn ta_ti_copy_vecs_b_to_draft(st: &TaState, idx: i64) {
+    let undo: Vec<TiSnapshot> = Vec::new();
+    let i: i64 = 0;
+    i = 0;
+    while i < len((*st.input).undo) {
+        undo.push((*st.input).undo[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].undo = undo;
+    let redo: Vec<TiSnapshot> = Vec::new();
+    i = 0;
+    while i < len((*st.input).redo) {
+        redo.push((*st.input).redo[i]);
+        i = i + 1;
+    }
+    (*st.lists_d).draft_inputs[idx].redo = redo;
+    let ac_copy: Option<TiAutocomplete> = (*st.input).autocomplete;
+    (*st.lists_d).draft_inputs[idx].autocomplete = ac_copy;
+}
+
+fn ta_ti_copy_draft_to_input(st: &TaState, idx: i64) {
+    (*st.input).text = ta_str_copy((*st.lists_d).draft_inputs[idx].text);
+    (*st.input).cursor = (*st.lists_d).draft_inputs[idx].cursor;
+    (*st.input).anchor = (*st.lists_d).draft_inputs[idx].anchor;
+    (*st.input).mode = (*st.lists_d).draft_inputs[idx].mode;
+    (*st.input).width = (*st.lists_d).draft_inputs[idx].width;
+    (*st.input).paste_full = (*st.lists_d).draft_inputs[idx].paste_full;
+    (*st.input).history_index = (*st.lists_d).draft_inputs[idx].history_index;
+    (*st.input).dismissed = ta_opt_str_copy(&(*st.lists_d).draft_inputs[idx].dismissed);
+    (*st.input).goal_col = (*st.lists_d).draft_inputs[idx].goal_col;
+    ta_ti_copy_vecs_a_to_input(st, idx);
+    ta_ti_copy_hist_to_input(st, idx);
+    ta_ti_copy_vecs_b_to_input(st, idx);
+}
+
+fn ta_ti_copy_vecs_a_to_input(st: &TaState, idx: i64) {
+    let pasted: Vec<TiPasted> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].pasted) {
+        pasted.push((*st.lists_d).draft_inputs[idx].pasted[i]);
+        i = i + 1;
+    }
+    (*st.input).pasted = pasted;
+    let mentions: Vec<TiMention> = Vec::new();
+    i = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].mentions) {
+        mentions.push((*st.lists_d).draft_inputs[idx].mentions[i]);
+        i = i + 1;
+    }
+    (*st.input).mentions = mentions;
+    let files: Vec<TiFileChip> = Vec::new();
+    i = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].files) {
+        files.push((*st.lists_d).draft_inputs[idx].files[i]);
+        i = i + 1;
+    }
+    (*st.input).files = files;
+}
+
+fn ta_ti_copy_hist_to_input(st: &TaState, idx: i64) {
+    let history: Vec<TiHistoryEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].history) {
+        history.push((*st.lists_d).draft_inputs[idx].history[i]);
+        i = i + 1;
+    }
+    (*st.input).history = history;
+    let draft_copy: Option<TiHistoryEntry> = (*st.lists_d).draft_inputs[idx].draft;
+    (*st.input).draft = draft_copy;
+}
+
+fn ta_ti_copy_vecs_b_to_input(st: &TaState, idx: i64) {
+    let undo: Vec<TiSnapshot> = Vec::new();
+    let i: i64 = 0;
+    i = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].undo) {
+        undo.push((*st.lists_d).draft_inputs[idx].undo[i]);
+        i = i + 1;
+    }
+    (*st.input).undo = undo;
+    let redo: Vec<TiSnapshot> = Vec::new();
+    i = 0;
+    while i < len((*st.lists_d).draft_inputs[idx].redo) {
+        redo.push((*st.lists_d).draft_inputs[idx].redo[i]);
+        i = i + 1;
+    }
+    (*st.input).redo = redo;
+    let ac_copy: Option<TiAutocomplete> = (*st.lists_d).draft_inputs[idx].autocomplete;
+    (*st.input).autocomplete = ac_copy;
+}
+
+fn ta_switch_stash_scroll(st: &TaState, ctx: &TaSwitchCtx) {
+    let outgoing: Str = ta_str_copy(ctx.outgoing);
+    let new_id: Str = ta_str_copy(ctx.new_id);
+    let tab_scroll: Vec<TaStrOptIntPair> = Vec::new();
+    tab_scroll.push(TaStrOptIntPair { key: ta_str_copy(outgoing), value: (*st.scalars).transcript_offset });
+    let i: i64 = 0;
+    while i < len((*st.lists_d).tab_scroll) {
+        if !ta_eq((*st.lists_d).tab_scroll[i].key, outgoing) {
+            tab_scroll.push((*st.lists_d).tab_scroll[i]);
+        };
+        i = i + 1;
+    }
+    (*st.lists_d).tab_scroll = tab_scroll;
+    let transcript_offset: Option<i64> = (*st.scalars).transcript_offset;
+    if !ta_eq(new_id, outgoing) {
+        transcript_offset = None;
+        i = 0;
+        while i < len(tab_scroll) {
+            if ta_eq(tab_scroll[i].key, new_id) {
+                transcript_offset = tab_scroll[i].value;
+                break;
+            };
+            i = i + 1;
+        }
+    };
+    ctx.transcript_offset = transcript_offset;
+}
+
+fn ta_switch_restore_input(st: &TaState, ctx: &TaSwitchCtx) {
+    let outgoing: Str = ta_str_copy(ctx.outgoing);
+    let new_id: Str = ta_str_copy(ctx.new_id);
+    let input_width: i64 = (*st.input).width;
+    let restored: bool = false;
+    if !ta_eq(new_id, outgoing) {
+        let i: i64 = 0;
+        while i < len((*st.lists_d).tab_drafts) {
+            if ta_eq((*st.lists_d).tab_drafts[i].key, new_id) {
+                ta_ti_copy_draft_to_input(st, (*st.lists_d).tab_drafts[i].input_idx);
+                (*st.input).width = input_width;
+                restored = true;
+                break;
+            };
+            i = i + 1;
+        }
+    };
+    if !restored {
+        let history: Vec<TiHistoryEntry> = (*st.input).history;
+        (*st.input) = ti_create(input_width, false, history);
+    };
+}
+
+fn ta_live_push_outgoing(st: &TaState, ctx: &TaSwitchCtx, live_by_session: &Vec<TaLiveBySession>) {
+    let outgoing_live: TlStateInner = (*st.wb).states[ctx.idx];
+    live_by_session.push(TaLiveBySession { key: ta_str_copy(ctx.outgoing), live: outgoing_live });
+}
+
+fn ta_live_push_existing(st: &TaState, ctx: &TaSwitchCtx, live_by_session: &Vec<TaLiveBySession>) {
+    let i: i64 = 0;
+    while i < len((*st.lists_e).live_by_session) {
+        if !ta_eq((*st.lists_e).live_by_session[i].key, ctx.outgoing) {
+            live_by_session.push((*st.lists_e).live_by_session[i]);
+        };
+        i = i + 1;
+    }
+}
+
+fn ta_switch_live_stash(st: &TaState, ctx: &TaSwitchCtx) {
+    // stash live
+    let live_by_session: Vec<TaLiveBySession> = Vec::new();
+    ta_live_push_outgoing(st, ctx, &live_by_session);
+    ta_live_push_existing(st, ctx, &live_by_session);
+    (*st.lists_e).live_by_session = live_by_session;
+}
+
+fn ta_live_find_stash(st: &TaState, new_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len((*st.lists_e).live_by_session) {
+        if ta_eq((*st.lists_e).live_by_session[i].key, new_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ta_live_apply_restore(restored_live: &TlStateInner, tui: TlTui, old_permission: Option<TlPermission>) {
+    restored_live.app.tui = tui;
+    restored_live.app.dialog = None;
+    restored_live.app.leader = 0;
+    restored_live.permission = old_permission;
+}
+
+fn ta_switch_live_restore(st: &TaState, ctx: &TaSwitchCtx, tui: TlTui, stash_idx: i64, old_permission: Option<TlPermission>) {
+    let restored_live: TlStateInner = (*st.lists_e).live_by_session[stash_idx].live;
+    ta_live_apply_restore(&restored_live, tui, old_permission);
+    (*st.wb).states[ctx.idx] = restored_live;
+}
+
+fn ta_live_app_of(st: &TaState, idx: i64, tui: TlTui) -> TlApp {
+    let app: TlApp = (*st.wb).states[idx].app;
+    app.tui = tui;
+    app.dialog = None;
+    app.leader = 0;
+    return app;
+}
+
+fn ta_switch_live_new(st: &TaState, ctx: &TaSwitchCtx, tui: TlTui, old_permission: Option<TlPermission>, old_last_error: Option<Str>) {
+    let app: TlApp = ta_live_app_of(st, ctx.idx, tui);
+    let new_live_idx: i64 = tl_of_app(&(*st.wa), &(*st.wb), &(*st.wc), &(*st.wd), &(*st.we), &(*st.wf), app);
+    (*st.wb).states[new_live_idx].last_error = old_last_error;
+    (*st.wb).states[new_live_idx].permission = old_permission;
+    (*st.scalars).live_idx = new_live_idx;
+}
+
+fn ta_switch_live_switch(st: &TaState, ctx: &TaSwitchCtx, tui: TlTui, old_permission: Option<TlPermission>, old_last_error: Option<Str>) {
+    let stash_idx: i64 = ta_live_find_stash(st, ta_str_copy(ctx.new_id));
+    if stash_idx >= 0 {
+        ta_switch_live_restore(st, ctx, tui, stash_idx, old_permission);
+    } else {
+        ta_switch_live_new(st, ctx, tui, old_permission, old_last_error);
+    };
+}
+
+fn ta_switch_live(st: &TaState, ctx: &TaSwitchCtx, tui: TlTui) {
+    ta_switch_live_stash(st, ctx);
+    let old_permission: Option<TlPermission> = (*st.wb).states[ctx.idx].permission;
+    let old_last_error: Option<Str> = (*st.wb).states[ctx.idx].last_error;
+    if !ta_eq(ctx.new_id, ctx.outgoing) {
+        ta_switch_live_switch(st, ctx, tui, old_permission, old_last_error);
+    } else {
+        (*st.wb).states[ctx.idx].app.tui = tui;
+    };
+}
+
+fn ta_switch_finish(g: &TaGlobals, st: &TaState, ctx: &TaSwitchCtx) {
+    let new_idx: i64 = ctx.new_idx;
+    let new_id: Str = ta_str_copy(ctx.new_id);
+    let directory: Str = ta_str_copy(ctx.directory);
+    let transcript_offset: Option<i64> = ctx.transcript_offset;
+    (*st.scalars).leader_deadline_bits = None;
+    // dialog stack: queued/sessions snapshots close
+    if (*st.dialog).has {
+        match (*st.dialog).kind {
+            TaDialogKind::TaQueuedPrompts => { (*st.dialog).has = false; },
+            TaDialogKind::TaSessions => { (*st.dialog).has = false; },
+            _ => { }
+        };
+    };
+    // selection / transient resets
+    (*st.scalars).text_selection = None;
+    (*st.scalars).text_selecting = false;
+    (*st.scalars).click_history = None;
+    (*st.scalars).sel_behavior = 0;
+    (*st.scalars).sel_anchor_span = None;
+    (*st.scalars).sel_autoscroll = None;
+    (*st.scalars).mouse_press = None;
+    (*st.scalars).scrollbar_drag = None;
+    (*st.scalars).tab_dragging = None;
+    (*st.scalars).tab_preview = None;
+    (*st.scalars).tab_did_drag = false;
+    (*st.scalars).transcript_offset = transcript_offset;
+    (*st.scalars).debug_copied = false;
+    (*st.scalars).rename_text = ta_s("");
+    (*st.scalars).rename_cursor = 0;
+    (*st.scalars).secret_name = ta_s("");
+    (*st.scalars).session_to_delete = None;
+    (*st.scalars).rename_target = None;
+    (*st.scalars).tab_menu = None;
+    (*st.scalars).location_unavailable = ta_compute_location_unavailable(g, st, new_idx);
+    (*st.scalars).workspace_recovery = false;
+    (*st.screens).workspace_project_id = ta_str_copy((*st.wa).sessions[new_idx].project_id);
+    (*st.screens).workspace_current_directory = Some(ta_str_copy(directory));
+    // sidebar retitle
+    (*st.sidebar).title = match (*st.lists_e).session_extras[new_idx].title {
+        Some(t) => { ta_str_copy(t) },
+        None => { ta_s("Untitled session") }
+    };
+    (*st.sidebar).title_pending = match (*st.lists_e).session_extras[new_idx].title {
+        Some(_) => { false },
+        None => { true }
+    };
+    // tabs
+    let tab_id: Str = ta_str_copy(new_id);
+    match (*st.wa).sessions[new_idx].parent_id {
+        Some(parent) => {
+            if tsb_find_tab_index(&(*st.tabs).tabs, parent) >= 0 {
+                tab_id = ta_str_copy(parent);
+            };
+        },
+        None => { }
+    };
+    if tsb_find_tab_index(&(*st.tabs).tabs, tab_id) >= 0 {
+        tsb_activate(&(*st.tabs), tab_id);
+    } else if len((*st.wa).sessions[new_idx].messages_rev) == 0 {
+        (*st.tabs).tabs.push(tsb_make_tab_full(Some(ta_s("New session")), ta_s(""), None, false, None, true, ta_str_copy(new_id)));
+        (*st.tabs).active = ta_str_copy(new_id);
+    } else {
+        (*st.tabs).tabs.push(tsb_make_tab(ta_opt_str_copy(&(*st.lists_e).session_extras[new_idx].title), ta_str_copy(new_id)));
+        (*st.tabs).active = ta_str_copy(new_id);
+    };
+    (*st.tabs).tabs = tsb_dedupe_tabs(&(*st.tabs).tabs);
+    ta_sync_agent_color(st);
+}
+
+// ---------- dialogs helpers (S1 tail) ----------
+
+fn ta_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    if a % b != 0 && ((a < 0) != (b < 0)) { return q - 1; };
+    return q;
+}
+
+struct TaLocalTime {
+    hour: i64,
+    minute: i64,
+}
+
+fn ta_localtime_hm(g: &TaGlobals, ms: i64) -> TaLocalTime {
+    let sec: i64 = ta_floor_div(ms, 1000);
+    let local: i64 = sec + g.host.tz_offset_min * 60;
+    let days: i64 = ta_floor_div(local, 86400);
+    let rem: i64 = local - days * 86400;
+    return TaLocalTime { hour: rem / 3600, minute: (rem % 3600) / 60 };
+}
+
+fn ta_pad2(v: i64) -> Str {
+    if v < 10 { return str_cat(ta_s("0"), ta_int_to_str(v)); };
+    return ta_int_to_str(v);
+}
+
+fn ta_user_message_options(g: &TaGlobals, st: &TaState) -> Vec<TdItem> {
+    let history: Vec<TlMessage> = ta_history(st);
+    let users: Vec<TlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        if ta_eq(ta_message_type_name(&history[i]), ta_s("user")) {
+            users.push(history[i]);
+        };
+        i = i + 1;
+    }
+    let out: Vec<TdItem> = Vec::new();
+    i = len(users) - 1;
+    while i >= 0 {
+        let tm: TaLocalTime = ta_localtime_hm(g, ta_message_time_created(&users[i]));
+        let h12: i64 = tm.hour % 12;
+        if h12 == 0 { h12 = 12; };
+        let ampm: Str = ta_s("PM");
+        if tm.hour < 12 { ampm = ta_s("AM"); };
+        let footer: Str = ta_cat4(ta_int_to_str(h12), ta_s(":"), ta_pad2(tm.minute), str_cat(ta_s(" "), ampm));
+        let title: Str = ta_str_copy(ta_message_text_of(&users[i]));
+        let j: i64 = 0;
+        let mapped: Str = ta_s("");
+        while j < ta_len(title) {
+            if ta_byte(title, j) == 10 {
+                mapped = str_cat(mapped, ta_s(" "));
+            } else {
+                mapped = str_cat(mapped, ta_sub(title, j, 1));
+            };
+            j = j + 1;
+        }
+        let item: TdItem = td_item_new(ta_message_id(&users[i]), mapped);
+        item.footer = Some(footer);
+        out.push(item);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn ta_strip_ref(value: Str) -> Str {
+    let out: Str = ta_str_copy(value);
+    let prefixes: Vec<Str> = Vec::new();
+    prefixes.push(ta_s("refs/heads/"));
+    prefixes.push(ta_s("refs/remotes/"));
+    let i: i64 = 0;
+    while i < len(prefixes) {
+        let p: Str = prefixes[i];
+        if ta_len(out) > ta_len(p) && ta_eq(ta_sub(out, 0, ta_len(p)), p) {
+            out = ta_sub(out, ta_len(p), ta_len(out) - ta_len(p));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_diff_base_current(st: &TaState, name: Str) -> bool {
+    match (*st.screens).diff_base {
+        Some(base) => {
+            if ta_eq(ta_strip_ref(base), name) { return true; };
+        },
+        None => { }
+    };
+    let no_base: bool = match (*st.screens).diff_base {
+        Some(_) => { false },
+        None => { true }
+    };
+    if !no_base { return false; };
+    return match (*st.screens).diff_source_detail {
+        Some(detail) => { ta_eq(detail, str_cat(ta_s("vs "), name)) },
+        None => { false }
+    };
+}
+
+fn ta_diff_base_items(st: &TaState, names: &Vec<Str>) -> Vec<TdItem> {
+    let out: Vec<TdItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        let item: TdItem = td_item_new(ta_str_copy(names[i]), ta_str_copy(names[i]));
+        item.current = ta_diff_base_current(st, names[i]);
+        out.push(item);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_current_theme(st: &TaState) -> TtTheme {
+    // apply_theme fans the rich theme into the sidebar mirror;
+    // it is the rich-theme source of truth.
+    let theme: TtTheme = (*st.sidebar).theme;
+    return theme;
+}
+
+fn ta_diff_base_dialog(st: &TaState, status: i64, names: &Vec<Str>) -> TdState {
+    let items: Vec<TdItem> = ta_diff_base_items(st, names);
+    let dialog: TdState = td_create(TdKind::Commands, ta_s("Base branch"), ta_s("Search local and remote branches"), items, None);
+    dialog.search_in_title = true;
+    dialog.flat = true;
+    dialog.skip_filter = true;
+    dialog.footer_text = Some(ta_s("Remembered until the TUI exits"));
+    let empty_view: Str = ta_s("No branches found");
+    if status == 1 { empty_view = ta_s("Loading branches…"); };
+    if status == 2 { empty_view = ta_s("Could not load branches. Reopen the picker to try again."); };
+    dialog.empty_view = Some(empty_view);
+    dialog.empty_error = status == 2;
+    let theme: TtTheme = (*st.sidebar).theme;
+    dialog.theme = td_theme_view_of(&theme);
+    dialog.color_enabled = (*st.wb).states[ta_live_idx(st)].app.tui.color_enabled;
+    return dialog;
+}
+
+fn ta_pending_in_session(st: &TaState, session_idx: i64, entry: &TaPendingPrompt) -> bool {
+    let history: Vec<TlMessage> = ta_history_of(st, session_idx);
+    let i: i64 = 0;
+    while i < len(history) {
+        if ta_eq(ta_message_id(&history[i]), entry.pending_id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ta_pending_in_history(st: &TaState, entry: &TaPendingPrompt) -> bool {
+    return ta_pending_in_session(st, ta_session_idx(st), entry);
+}
+
+struct TaIndexedPending {
+    index: i64,
+    entry: TaPendingPrompt,
+}
+
+fn ta_pending_for_current(st: &TaState) -> Vec<TaIndexedPending> {
+    let sid: Str = ta_session_id(st);
+    let out: Vec<TaIndexedPending> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.lists_c).queued) {
+        if ta_eq((*st.lists_c).queued[i].pending_session_id, sid)
+            && !ta_pending_in_history(st, &(*st.lists_c).queued[i]) {
+            out.push(TaIndexedPending { index: i, entry: (*st.lists_c).queued[i] });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_queued_for_current(st: &TaState) -> Vec<TaIndexedPending> {
+    let pending: Vec<TaIndexedPending> = ta_pending_for_current(st);
+    let out: Vec<TaIndexedPending> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pending) {
+        match pending[i].entry.pending_delivery {
+            TaDelivery::TaQueue => { out.push(pending[i]); },
+            TaDelivery::TaSteer => { }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_basename(path: Str) -> Str {
+    let n: i64 = ta_len(path);
+    if n == 0 { return ta_s("."); };
+    let end: i64 = n;
+    while end > 1 && ta_byte(path, end - 1) == 47 { end = end - 1; }
+    let start: i64 = end;
+    while start > 0 && ta_byte(path, start - 1) != 47 { start = start - 1; }
+    if start == end { return ta_sub(path, 0, end); };
+    return ta_sub(path, start, end - start);
+}
+
+fn ta_current_project_name(st: &TaState) -> Str {
+    let directory: Str = (*st.wb).states[ta_live_idx(st)].app.tui.directory;
+    let i: i64 = 0;
+    while i < len((*st.screens).open_projects) {
+        let matches: bool = match (*st.screens).open_projects[i].project_id {
+            Some(id) => { ta_eq(id, (*st.screens).workspace_project_id) },
+            None => { false }
+        };
+        if matches {
+            match (*st.screens).open_projects[i].name {
+                Some(name) => {
+                    if !ta_eq(name, ta_s("")) { return ta_str_copy(name); };
+                },
+                None => { }
+            };
+            if ta_eq((*st.screens).open_projects[i].canonical, ta_s("/")) {
+                return ta_basename(directory);
+            };
+            return ta_basename((*st.screens).open_projects[i].canonical);
+        };
+        i = i + 1;
+    }
+    return ta_basename(directory);
+}
+
+fn ta_palette_projects(st: &TaState) -> Vec<TdProject> {
+    let out: Vec<TdProject> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.screens).open_projects) {
+        match (*st.screens).open_projects[i].project_id {
+            Some(id) => {
+                out.push(TdProject {
+                    id: ta_str_copy(id),
+                    name: ta_opt_str_copy(&(*st.screens).open_projects[i].name),
+                    canonical: Some(ta_str_copy((*st.screens).open_projects[i].canonical)),
+                });
+            },
+            None => { }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// composer live jobs (lib/tui_app.ml:694-810)
+struct TaShellJobInfo {
+    id: Str,
+    command: Option<Str>,
+}
+
+fn ta_running_shell_jobs(g: &TaGlobals, st: &TaState) -> Vec<TaShellJobInfo> {
+    let sid: Str = ta_session_id(st);
+    let out: Vec<TaShellJobInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(g.host.bg_jobs.jobs) {
+        if ta_eq(g.host.bg_jobs.jobs[i].session_id, sid)
+            && g.host.bg_jobs.jobs[i].kind == 0
+            && g.host.bg_jobs.jobs[i].status == 0 {
+            let command: Option<Str> = None;
+            if i < len(g.host.bg_jobs.extras) {
+                command = ta_opt_str_copy(&g.host.bg_jobs.extras[i].command);
+            };
+            out.push(TaShellJobInfo {
+                id: ta_str_copy(g.host.bg_jobs.jobs[i].id), command: command,
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_running_script_jobs(g: &TaGlobals, st: &TaState) -> Vec<CeJobInfo> {
+    let out: Vec<CeJobInfo> = Vec::new();
+    match (*st.wa).sessions[ta_session_idx(st)].parent_id {
+        Some(_) => { return out; },
+        None => { }
+    };
+    let sid: Str = ta_session_id(st);
+    let i: i64 = 0;
+    while i < len(g.host.ce_jobs) {
+        if ta_eq(g.host.ce_jobs[i].session_id, sid)
+            && ta_eq(g.host.ce_jobs[i].status, ta_s("running")) {
+            out.push(g.host.ce_jobs[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_json_text_field(fields: &Vec<JsonField>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ta_eq(fields[i].key, name) {
+            return match fields[i].value {
+                Json::Text(v) => { Some(ta_str_copy(v)) },
+                _ => { None }
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ta_script_label(st: &TaState, job: &CeJobInfo) -> Str {
+    let history: Vec<TlMessage> = ta_history(st);
+    let code: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(history) {
+        match history[i] {
+            TlMessage::Assistant(a) => {
+                let j: i64 = 0;
+                while j < len(a.content) {
+                    match a.content[j] {
+                        TnContent::Tool(part) => {
+                            if ta_eq(part.name, ta_s("execute")) {
+                                match part.state {
+                                    TnToolState::Completed(comp) => {
+                                        if comp.metadata >= 0 && comp.metadata < len((*st.wc).jsons) {
+                                            match (*st.wc).jsons[comp.metadata] {
+                                                Json::Obj(mfields) => {
+                                                    match ta_json_text_field(&mfields, ta_s("jobID")) {
+                                                        Some(jid) => {
+                                                            if ta_eq(jid, job.id) {
+                                                                if comp.input >= 0 && comp.input < len((*st.wc).jsons) {
+                                                                    match (*st.wc).jsons[comp.input] {
+                                                                        Json::Obj(ifields) => {
+                                                                            match ta_json_text_field(&ifields, ta_s("code")) {
+                                                                                Some(c) => { code = Some(c); },
+                                                                                None => { }
+                                                                            }
+                                                                        },
+                                                                        _ => { }
+                                                                    }
+                                                                };
+                                                            };
+                                                        },
+                                                        None => { }
+                                                    }
+                                                },
+                                                _ => { }
+                                            }
+                                        };
+                                    },
+                                    _ => { }
+                                };
+                            };
+                        },
+                        _ => { }
+                    };
+                    j = j + 1;
+                }
+            },
+            TlMessage::User(_) => { }
+        };
+        i = i + 1;
+    }
+    return match code {
+        Some(c) => {
+            let lines: Vec<Str> = ta_split_char(c, 10);
+            let k: i64 = 0;
+            let found: Str = ta_s("Script");
+            while k < len(lines) {
+                let t: Str = ta_trim(lines[k]);
+                if !ta_eq(t, ta_s("")) { found = t; break; };
+                k = k + 1;
+            }
+            found
+        },
+        None => { ta_s("Script") }
+    };
+}
+
+fn ta_script_elapsed(g: &TaGlobals, job: &CeJobInfo) -> Str {
+    let now: f64 = f64_from_bits(g.host.now_bits);
+    let started: f64 = f64_from_bits(job.started_at_bits);
+    let ms: f64 = ta_f64_max(0.0, (now - started) * 1000.0);
+    if ms < 60000.0 {
+        return str_cat(ta_int_to_str(ta_int_of_float(ms / 1000.0)), ta_s("s"));
+    };
+    let seconds: i64 = ta_int_of_float(ms / 1000.0);
+    if seconds < 3600 {
+        return ta_cat4(ta_int_to_str(seconds / 60), ta_s("m "), ta_int_to_str(seconds % 60), ta_s("s"));
+    };
+    return ta_cat4(ta_int_to_str(seconds / 3600), ta_s("h "), ta_int_to_str((seconds % 3600) / 60), ta_s("m"));
+}
+
+fn ta_composer_with_live_jobs(g: &TaGlobals, st: &TaState) -> TsbComposer {
+    let composer: TsbComposer = ta_composer_copy(st);
+    if !composer.open_ { return composer; };
+    ta_composer_apply_live(g, st, &composer);
+    return composer;
+}
+
+fn ta_composer_copy(st: &TaState) -> TsbComposer {
+    let composer: TsbComposer = (*st.composer);
+    return composer;
+}
+
+fn ta_composer_apply_live(g: &TaGlobals, st: &TaState, composer: &TsbComposer) {
+    let shells: Vec<TaShellJobInfo> = ta_running_shell_jobs(g, st);
+    let scripts: Vec<CeJobInfo> = ta_running_script_jobs(g, st);
+    composer.entries = ta_composer_entries(g, st, composer, &shells, &scripts);
+    composer.entry_ids = ta_composer_entry_ids(composer, &shells, &scripts);
+    ta_composer_fix_tabs(composer, len(scripts) > 0);
+}
+
+fn ta_composer_entries(g: &TaGlobals, st: &TaState, composer: &TsbComposer, shells: &Vec<TaShellJobInfo>, scripts: &Vec<CeJobInfo>) -> Vec<TsbComposerEntries> {
+    let shell_entries: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(shells) {
+        let cmd: Str = match shells[i].command {
+            Some(c) => { ta_str_copy(c) },
+            None => { ta_s("") }
+        };
+        let parts: Vec<Str> = ta_split_char(cmd, 10);
+        shell_entries.push(parts[0]);
+        i = i + 1;
+    }
+    let script_entries: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(scripts) {
+        script_entries.push(ta_cat3(ta_script_label(st, &scripts[i]), ta_s("  "), ta_script_elapsed(g, &scripts[i])));
+        i = i + 1;
+    }
+    let entries: Vec<TsbComposerEntries> = Vec::new();
+    entries.push(TsbComposerEntries { tab: TsbComposerTabId::TsbShell, entries: shell_entries });
+    if len(scripts) > 0 {
+        entries.push(TsbComposerEntries { tab: TsbComposerTabId::TsbScripts, entries: script_entries });
+    };
+    i = 0;
+    while i < len(composer.entries) {
+        if !tsb_composer_tab_eq(composer.entries[i].tab, TsbComposerTabId::TsbShell)
+            && !tsb_composer_tab_eq(composer.entries[i].tab, TsbComposerTabId::TsbScripts) {
+            entries.push(composer.entries[i]);
+        };
+        i = i + 1;
+    }
+    return entries;
+}
+
+fn ta_composer_entry_ids(composer: &TsbComposer, shells: &Vec<TaShellJobInfo>, scripts: &Vec<CeJobInfo>) -> Vec<TsbComposerEntries> {
+    let shell_ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(shells) {
+        shell_ids.push(ta_str_copy(shells[i].id));
+        i = i + 1;
+    }
+    let entry_ids: Vec<TsbComposerEntries> = Vec::new();
+    entry_ids.push(TsbComposerEntries { tab: TsbComposerTabId::TsbShell, entries: shell_ids });
+    if len(scripts) > 0 {
+        let script_ids: Vec<Str> = Vec::new();
+        i = 0;
+        while i < len(scripts) {
+            script_ids.push(ta_str_copy(scripts[i].id));
+            i = i + 1;
+        }
+        entry_ids.push(TsbComposerEntries { tab: TsbComposerTabId::TsbScripts, entries: script_ids });
+    };
+    i = 0;
+    while i < len(composer.entry_ids) {
+        if !tsb_composer_tab_eq(composer.entry_ids[i].tab, TsbComposerTabId::TsbShell)
+            && !tsb_composer_tab_eq(composer.entry_ids[i].tab, TsbComposerTabId::TsbScripts) {
+            entry_ids.push(composer.entry_ids[i]);
+        };
+        i = i + 1;
+    }
+    return entry_ids;
+}
+
+fn ta_composer_fix_tabs(composer: &TsbComposer, has_scripts: bool) {
+    let registered: Vec<TsbComposerTabId> = Vec::new();
+    registered.push(TsbComposerTabId::TsbSubagents);
+    registered.push(TsbComposerTabId::TsbShell);
+    if has_scripts { registered.push(TsbComposerTabId::TsbScripts); };
+    if tsb_composer_tab_mem(&composer.registered, TsbComposerTabId::TsbTerminals) {
+        registered.push(TsbComposerTabId::TsbTerminals);
+    };
+    let active_tab: TsbComposerTabId = composer.active_tab;
+    if !tsb_composer_tab_mem(&registered, active_tab) {
+        active_tab = TsbComposerTabId::TsbSubagents;
+    };
+    composer.registered = registered;
+    composer.active_tab = active_tab;
+}
+
+fn ta_opt_color_copy(c: &Option<TtColor>) -> Option<TtColor> {
+    return match c {
+        Some(v) => { Some(ta_copy_TtColor(&v)) },
+        None => { None }
+    };
+}
+
+fn ta_ints_copy(t: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t) {
+        out.push(t[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_copy_TtColor(t: &TtColor) -> TtColor {
+    return TtColor {
+        r: t.r,
+        g: t.g,
+        b: t.b,
+        a: t.a,
+    };
+}
+
+fn ta_copy_TtDiff(t: &TtDiff) -> TtDiff {
+    return TtDiff {
+        text_added: ta_copy_TtColor(&t.text_added),
+        text_removed: ta_copy_TtColor(&t.text_removed),
+        text_context: ta_copy_TtColor(&t.text_context),
+        text_hunk_header: ta_copy_TtColor(&t.text_hunk_header),
+        background_added: ta_copy_TtColor(&t.background_added),
+        background_removed: ta_copy_TtColor(&t.background_removed),
+        background_context: ta_copy_TtColor(&t.background_context),
+        highlight_added: ta_copy_TtColor(&t.highlight_added),
+        highlight_removed: ta_copy_TtColor(&t.highlight_removed),
+        line_number_text: ta_copy_TtColor(&t.line_number_text),
+        line_number_background_added: ta_copy_TtColor(&t.line_number_background_added),
+        line_number_background_removed: ta_copy_TtColor(&t.line_number_background_removed),
+    };
+}
+
+fn ta_copy_TtFeedback(t: &TtFeedback) -> TtFeedback {
+    return TtFeedback {
+        base: ta_copy_TtColor(&t.base),
+        muted: ta_copy_TtColor(&t.muted),
+    };
+}
+
+fn ta_copy_TtHue(t: &TtHue) -> TtHue {
+    return TtHue {
+        gray: ta_copy_TtScale(&t.gray),
+        blue: ta_copy_TtScale(&t.blue),
+        orange: ta_copy_TtScale(&t.orange),
+        purple: ta_copy_TtScale(&t.purple),
+        red: ta_copy_TtScale(&t.red),
+        green: ta_copy_TtScale(&t.green),
+        accent: ta_copy_TtScale(&t.accent),
+        interactive: ta_copy_TtScale(&t.interactive),
+        neutral: ta_copy_TtScale(&t.neutral),
+    };
+}
+
+fn ta_copy_TtHueEntry(t: &TtHueEntry) -> TtHueEntry {
+    return TtHueEntry {
+        step: t.step,
+        color: ta_copy_TtColor(&t.color),
+    };
+}
+
+fn ta_copy_TtMarkdown(t: &TtMarkdown) -> TtMarkdown {
+    return TtMarkdown {
+        text: ta_copy_TtColor(&t.text),
+        heading: ta_copy_TtColor(&t.heading),
+        link: ta_copy_TtColor(&t.link),
+        link_text: ta_copy_TtColor(&t.link_text),
+        code: ta_copy_TtColor(&t.code),
+        block_quote: ta_copy_TtColor(&t.block_quote),
+        emphasis: ta_copy_TtColor(&t.emphasis),
+        strong: ta_copy_TtColor(&t.strong),
+        horizontal_rule: ta_copy_TtColor(&t.horizontal_rule),
+        list_item: ta_copy_TtColor(&t.list_item),
+        list_enumeration: ta_copy_TtColor(&t.list_enumeration),
+        image: ta_copy_TtColor(&t.image),
+        image_text: ta_copy_TtColor(&t.image_text),
+        code_block: ta_copy_TtColor(&t.code_block),
+    };
+}
+
+fn ta_copy_TtScale(t: &TtScale) -> TtScale {
+    return TtScale {
+        entries: ta_copy_vec_TtHueEntry(&t.entries),
+    };
+}
+
+fn ta_copy_TtStateful(t: &TtStateful) -> TtStateful {
+    return TtStateful {
+        base: ta_copy_TtColor(&t.base),
+        hovered: ta_copy_TtColor(&t.hovered),
+        focused: ta_copy_TtColor(&t.focused),
+        pressed: ta_copy_TtColor(&t.pressed),
+        selected: ta_copy_TtColor(&t.selected),
+        disabled: ta_copy_TtColor(&t.disabled),
+    };
+}
+
+fn ta_copy_TtSyntax(t: &TtSyntax) -> TtSyntax {
+    return TtSyntax {
+        comment: ta_copy_TtColor(&t.comment),
+        keyword: ta_copy_TtColor(&t.keyword),
+        function_: ta_copy_TtColor(&t.function_),
+        variable: ta_copy_TtColor(&t.variable),
+        string_: ta_copy_TtColor(&t.string_),
+        number: ta_copy_TtColor(&t.number),
+        type_: ta_copy_TtColor(&t.type_),
+        operator: ta_copy_TtColor(&t.operator),
+        punctuation: ta_copy_TtColor(&t.punctuation),
+    };
+}
+
+fn ta_copy_vec_TtHueEntry(t: &Vec<TtHueEntry>) -> Vec<TtHueEntry> {
+    let out: Vec<TtHueEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t) {
+        out.push(ta_copy_TtHueEntry(&t[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_copy_vec_TtScale(t: &Vec<TtScale>) -> Vec<TtScale> {
+    let out: Vec<TtScale> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t) {
+        out.push(ta_copy_TtScale(&t[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ta_theme_copy(t: &TtTheme) -> TtTheme {
+    return TtTheme {
+        name: ta_str_copy(t.name),
+        mode: t.mode,
+        hue: ta_copy_TtHue(&t.hue),
+        categorical: ta_copy_vec_TtScale(&t.categorical),
+        text_base: ta_copy_TtColor(&t.text_base),
+        text_muted: ta_copy_TtColor(&t.text_muted),
+        text_faint: ta_copy_TtColor(&t.text_faint),
+        text_selection: ta_copy_TtColor(&t.text_selection),
+        text_action_primary: ta_copy_TtStateful(&t.text_action_primary),
+        text_action_secondary: ta_copy_TtStateful(&t.text_action_secondary),
+        text_action_destructive: ta_copy_TtStateful(&t.text_action_destructive),
+        text_formfield: ta_copy_TtStateful(&t.text_formfield),
+        text_feedback_error: ta_copy_TtFeedback(&t.text_feedback_error),
+        text_feedback_warning: ta_copy_TtFeedback(&t.text_feedback_warning),
+        text_feedback_success: ta_copy_TtFeedback(&t.text_feedback_success),
+        text_feedback_info: ta_copy_TtFeedback(&t.text_feedback_info),
+        background_base: ta_copy_TtColor(&t.background_base),
+        background_selection: ta_copy_TtColor(&t.background_selection),
+        background_raised_base: ta_copy_TtColor(&t.background_raised_base),
+        background_raised_high: ta_copy_TtColor(&t.background_raised_high),
+        background_raised_max: ta_copy_TtColor(&t.background_raised_max),
+        background_action_primary: ta_copy_TtStateful(&t.background_action_primary),
+        background_action_secondary: ta_copy_TtStateful(&t.background_action_secondary),
+        background_action_destructive: ta_copy_TtStateful(&t.background_action_destructive),
+        background_formfield: ta_copy_TtStateful(&t.background_formfield),
+        background_feedback_error: ta_copy_TtColor(&t.background_feedback_error),
+        background_feedback_warning: ta_copy_TtColor(&t.background_feedback_warning),
+        background_feedback_success: ta_copy_TtColor(&t.background_feedback_success),
+        background_feedback_info: ta_copy_TtColor(&t.background_feedback_info),
+        border_base: ta_copy_TtColor(&t.border_base),
+        scrollbar_base: ta_copy_TtColor(&t.scrollbar_base),
+        diff: ta_copy_TtDiff(&t.diff),
+        find_text_current: ta_copy_TtColor(&t.find_text_current),
+        find_background_match: ta_copy_TtColor(&t.find_background_match),
+        find_background_current: ta_copy_TtColor(&t.find_background_current),
+        syntax: ta_copy_TtSyntax(&t.syntax),
+        markdown: ta_copy_TtMarkdown(&t.markdown),
+        dialog_background_base: ta_copy_TtColor(&t.dialog_background_base),
+        dialog_background_raised_high: ta_copy_TtColor(&t.dialog_background_raised_high),
+        dialog_action_hovered: ta_copy_TtColor(&t.dialog_action_hovered),
+        dialog_footer_text_muted: ta_copy_TtColor(&t.dialog_footer_text_muted),
+    };
+}

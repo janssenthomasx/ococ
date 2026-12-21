@@ -1,0 +1,2 @@
+name = "tui_app"
+entry = "src/tui_app.sla"

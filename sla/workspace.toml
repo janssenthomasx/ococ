@@ -280,4 +280,5 @@ members = [
   "tui_sidebar",
   "cli",
   "server_gap",
+  "tui_app",
 ]

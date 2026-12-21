@@ -1,0 +1,6106 @@
+// Connect -- SLA port of lib/connect.ml (the /connect
+// provider.connect TUI logic plus the OpenCode Console
+// protocol decisions). Behavior-equivalent: integration
+// listing order/filters, dialog rows, account management
+// decisions, method opening, oauth/command/external
+// attempt polling, form answers and validation wording,
+// connected-provider detection, console server/header/
+// device-flow/org decisions, and the built-in integration
+// registrations, all differentially verified against the
+// real OCaml module (tests/run_connect_objdiff.sh).
+//
+// Dependency mappings:
+//   - Auth_models (status/connection) -> the ported
+//     auth_models crate (AuthStatus/AuthConnection).
+//   - Json -> the json crate JsonT face; Json.equal and
+//     Json.as_float (float_of_string_opt) are mirrored
+//     locally over JsonT (exact bignum float parse and
+//     Printf %g, extracted from the generation crate's
+//     mirrors, renamed cn_).
+//   - Auth_login is not ported yet: the surface connect
+//     uses (form_field/method_/integration shapes,
+//     connect_methods, field_active, form_pattern_match,
+//     form_valid_url, form_valid_date_time, valid_email,
+//     valid_date) is mirrored locally below (G280). The
+//     oracle runs the real lib/auth_login.ml.
+//   - Tui_dialog is not ported yet: the item/state shapes,
+//     make_item/create defaults, group_order and the
+//     create-time visible_options semantics connect can
+//     reach are mirrored locally (G281). The oracle runs
+//     the real connect.ml against a stub carrying the
+//     same surface.
+//   - Tui.truncate -> Tui_util.string_width/take_width
+//     ported locally with the real range tables (G282).
+//   - Provider_plugins.all -> the registry data connect
+//     reads (integration_id + methods) mirrored locally
+//     (G283); the oracle runs the real provider_plugins.
+//   - Sys.getenv_opt (GITLAB_INSTANCE_URL in oauth_form)
+//     -> an injected Vec<EnvPair> environment (G284);
+//     builtin_integrations' connections_of callback ->
+//     an assoc table of per-integration connections.
+//   - List.hd on empty members (accounts_dialog) raises
+//     in OCaml; the port falls back to a blank
+//     integration title (G284).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../auth_models/src/auth_models.sla"
+@import "../../tui_theme/src/tui_theme.sla"
+
+// ---- small string helpers (OCaml String/List mirrors) ----
+
+fn cn_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { str_equal(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(y) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn cn_opt_str_is_some(a: Option<Str>) -> bool {
+    return match a {
+        Some(x) => { true },
+        None => { false }
+    };
+}
+
+// OCaml String.compare: lexicographic over unsigned bytes.
+fn cn_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y {
+            if x < y { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn cn_is_space_byte(c: i64) -> bool {
+    // OCaml String.trim whitespace: space, \t, \n, \r, \012.
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+// OCaml String.trim.
+fn cn_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    while start < s.len && cn_is_space_byte(str_byte(s, start)) {
+        start = start + 1;
+    }
+    let stop: u64 = s.len;
+    while stop > start && cn_is_space_byte(str_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(s, start, stop - start);
+}
+
+fn cn_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cn_sub_from(s: Str, start: i64) -> Str {
+    return str_sub(s, start as u64, s.len - (start as u64));
+}
+
+fn cn_sub_range(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn cn_byte_at(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn cn_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+// String.split_on_char: parts split at every separator byte.
+fn cn_split_on_char(sep: i64, s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+// String.concat sep parts.
+fn cn_concat(sep: Str, parts: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_str_vec_contains(v: &Vec<Str>, needle: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cn_i64_vec_contains(v: &Vec<i64>, needle: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if v[i] == needle { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cn_push_i64_unique(v: &Vec<i64>, x: i64) {
+    if !cn_i64_vec_contains(v, x) {
+        v.push(x);
+    };
+}
+
+struct CnPair {
+    first: Str,
+    second: Str,
+}
+
+fn cn_pair(first: Str, second: Str) -> CnPair {
+    return CnPair { first: first, second: second };
+}
+
+fn cn_pairs_of2(a: Str, b: Str) -> Vec<CnPair> {
+    let v: Vec<CnPair> = Vec::new();
+    v.push(cn_pair(a, b));
+    return v;
+}
+
+// ---- Json mirrors over JsonT (lib/json.ml) ----
+
+// Json.as_float: Number raw -> float_of_string_opt raw.
+fn cn_json_as_float_bits(v: &JsonT) -> Option<u64> {
+    return match v {
+        JsonT::JNumber(raw) => {
+            let p: CnParse = cn_float_of_string(raw);
+            if p.ok { Some(p.bits) } else { None }
+        },
+        _ => { None }
+    };
+}
+
+fn cn_json_equal_array(xs: &Vec<JsonT>, ys: &Vec<JsonT>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !cn_json_equal(&xs[i], &ys[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cn_json_equal_object(xs: &Vec<JsonTField>, ys: &Vec<JsonTField>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        let ok: bool = match json_find_in_fields(xs[i].key, ys) {
+            Some(other) => { cn_json_equal(&xs[i].value, &other) },
+            None => { false }
+        };
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Json.equal (Number compares parsed floats when both parse).
+fn cn_json_equal(a: &JsonT, b: &JsonT) -> bool {
+    return match a {
+        JsonT::JNull => {
+            match b {
+                JsonT::JNull => { true },
+                _ => { false }
+            }
+        },
+        JsonT::JBool(x) => {
+            match b {
+                JsonT::JBool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        JsonT::JNumber(x) => {
+            match b {
+                JsonT::JNumber(y) => {
+                    let px: CnParse = cn_float_of_string(x);
+                    let py: CnParse = cn_float_of_string(y);
+                    if px.ok && py.ok {
+                        f64_from_bits(px.bits) == f64_from_bits(py.bits)
+                    } else {
+                        str_equal(x, y)
+                    }
+                },
+                _ => { false }
+            }
+        },
+        JsonT::JString(x) => {
+            match b {
+                JsonT::JString(y) => { str_equal(x, y) },
+                _ => { false }
+            }
+        },
+        JsonT::JArray(xs) => {
+            match b {
+                JsonT::JArray(ys) => { cn_json_equal_array(&xs, &ys) },
+                _ => { false }
+            }
+        },
+        JsonT::JObject(xs) => {
+            match b {
+                JsonT::JObject(ys) => { cn_json_equal_object(&xs, &ys) },
+                _ => { false }
+            }
+        }
+    };
+}
+
+fn cn_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn cn_jfield(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+// ---- Auth_login mirror (G280) ----
+
+struct CnWhen {
+    key: Str,
+    op: Str,
+    value: JsonT,
+}
+
+struct CnFormField {
+    key: Str,
+    field_type: Str,
+    title: Option<Str>,
+    description: Option<Str>,
+    required: bool,
+    hidden: bool,
+    when_idx: Vec<i64>,
+    fmt: Option<Str>,
+    min_length: Option<i64>,
+    max_length: Option<i64>,
+    pattern: Option<Str>,
+    minimum: Option<u64>,
+    maximum: Option<u64>,
+    min_items: Option<i64>,
+    max_items: Option<i64>,
+    options_idx: Vec<i64>,
+    odesc_idx: Vec<i64>,
+    placeholder: Option<Str>,
+    custom: bool,
+    default_val: Option<JsonT>,
+    url: Option<Str>,
+}
+
+struct CnFieldSpec {
+    key: Str,
+    field_type: Str,
+    title: Option<Str>,
+    description: Option<Str>,
+    required: bool,
+    hidden: bool,
+    when_: Vec<CnWhen>,
+    fmt: Option<Str>,
+    min_length: Option<i64>,
+    max_length: Option<i64>,
+    pattern: Option<Str>,
+    minimum: Option<u64>,
+    maximum: Option<u64>,
+    min_items: Option<i64>,
+    max_items: Option<i64>,
+    options: Vec<CnPair>,
+    option_descriptions: Vec<CnPair>,
+    placeholder: Option<Str>,
+    custom: bool,
+    default_val: Option<JsonT>,
+    url: Option<Str>,
+}
+
+// Auth_login.form_field with all optional arguments at their
+// defaults; callers override spec fields before converting.
+fn cn_field_spec(key: Str, field_type: Str) -> CnFieldSpec {
+    return CnFieldSpec {
+        key: key,
+        field_type: field_type,
+        title: None,
+        description: None,
+        required: false,
+        hidden: false,
+        when_: Vec::new(),
+        fmt: None,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+        minimum: None,
+        maximum: None,
+        min_items: None,
+        max_items: None,
+        options: Vec::new(),
+        option_descriptions: Vec::new(),
+        placeholder: None,
+        custom: false,
+        default_val: None,
+        url: None,
+    };
+}
+
+fn cn_cat_add_whens(cat: &CnCatalog, whens: &Vec<CnWhen>) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(whens) {
+        idx.push(len(cat.whens));
+        cat.whens.push(CnWhen { key: whens[i].key, op: whens[i].op, value: json_t_clone(&whens[i].value) });
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn cn_cat_add_pairs(cat: &CnCatalog, pairs: &Vec<CnPair>) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        idx.push(len(cat.pairs));
+        cat.pairs.push(CnPair { first: pairs[i].first, second: pairs[i].second });
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn cn_al_form_field(cat: &CnCatalog, spec: &CnFieldSpec) -> CnFormField {
+    return CnFormField {
+        key: spec.key,
+        field_type: spec.field_type,
+        title: spec.title,
+        description: spec.description,
+        required: spec.required,
+        hidden: spec.hidden,
+        when_idx: cn_cat_add_whens(cat, &spec.when_),
+        fmt: spec.fmt,
+        min_length: spec.min_length,
+        max_length: spec.max_length,
+        pattern: spec.pattern,
+        minimum: spec.minimum,
+        maximum: spec.maximum,
+        min_items: spec.min_items,
+        max_items: spec.max_items,
+        options_idx: cn_cat_add_pairs(cat, &spec.options),
+        odesc_idx: cn_cat_add_pairs(cat, &spec.option_descriptions),
+        placeholder: spec.placeholder,
+        custom: spec.custom,
+        default_val: cn_clone_opt_json(&spec.default_val),
+        url: spec.url,
+    };
+}
+
+fn cn_cat_add_field(cat: &CnCatalog, spec: &CnFieldSpec) -> i64 {
+    let idx: i64 = len(cat.fields);
+    cat.fields.push(cn_al_form_field(cat, spec));
+    return idx;
+}
+
+fn cn_field_clone(f: &CnFormField) -> CnFormField {
+    return CnFormField {
+        key: f.key,
+        field_type: f.field_type,
+        title: f.title,
+        description: f.description,
+        required: f.required,
+        hidden: f.hidden,
+        when_idx: cn_clone_i64s(&f.when_idx),
+        fmt: f.fmt,
+        min_length: f.min_length,
+        max_length: f.max_length,
+        pattern: f.pattern,
+        minimum: f.minimum,
+        maximum: f.maximum,
+        min_items: f.min_items,
+        max_items: f.max_items,
+        options_idx: cn_clone_i64s(&f.options_idx),
+        odesc_idx: cn_clone_i64s(&f.odesc_idx),
+        placeholder: f.placeholder,
+        custom: f.custom,
+        default_val: cn_clone_opt_json(&f.default_val),
+        url: f.url,
+    };
+}
+
+struct CnKeyMethod {
+    label: Option<Str>,
+    form: Option<Vec<i64>>,
+}
+
+struct CnOAuthMethod {
+    id: Str,
+    label: Str,
+    form: Option<Vec<i64>>,
+}
+
+struct CnCommandMethod {
+    id: Str,
+    label: Str,
+    command: Vec<Str>,
+}
+
+struct CnExternalMethod {
+    id: Str,
+    label: Str,
+    form: Option<Vec<i64>>,
+}
+
+struct CnEnvMethod {
+    names: Vec<Str>,
+}
+
+enum CnMethod {
+    Key(CnKeyMethod),
+    OAuth(CnOAuthMethod),
+    Command(CnCommandMethod),
+    External(CnExternalMethod),
+    Env(CnEnvMethod),
+}
+
+fn cn_method_clone(m: &CnMethod) -> CnMethod {
+    return match m {
+        CnMethod::Key(k) => {
+            CnMethod::Key(CnKeyMethod { label: k.label, form: cn_clone_opt_i64s(&k.form) })
+        },
+        CnMethod::OAuth(o) => {
+            CnMethod::OAuth(CnOAuthMethod { id: o.id, label: o.label, form: cn_clone_opt_i64s(&o.form) })
+        },
+        CnMethod::Command(c) => {
+            CnMethod::Command(CnCommandMethod { id: c.id, label: c.label, command: cn_clone_strs(&c.command) })
+        },
+        CnMethod::External(e) => {
+            CnMethod::External(CnExternalMethod { id: e.id, label: e.label, form: cn_clone_opt_i64s(&e.form) })
+        },
+        CnMethod::Env(e) => {
+            CnMethod::Env(CnEnvMethod { names: cn_clone_strs(&e.names) })
+        }
+    };
+}
+
+fn cn_method_tag(m: &CnMethod) -> i64 {
+    return match m {
+        CnMethod::Key(_) => { 0 },
+        CnMethod::OAuth(_) => { 1 },
+        CnMethod::Command(_) => { 2 },
+        CnMethod::External(_) => { 3 },
+        CnMethod::Env(_) => { 4 }
+    };
+}
+
+fn cn_method_is_key(m: &CnMethod) -> bool {
+    return match m {
+        CnMethod::Key(k) => { true },
+        _ => { false }
+    };
+}
+
+fn cn_method_is_env(m: &CnMethod) -> bool {
+    return match m {
+        CnMethod::Env(e) => { true },
+        _ => { false }
+    };
+}
+
+fn cn_method_key_rank(m: &CnMethod) -> i64 {
+    if cn_method_is_key(m) { return 1; };
+    return 0;
+}
+
+// Stable insertion sort by key rank (List.stable_sort with
+// compare on the key-method rank).
+fn cn_sort_methods_key_last(methods: &Vec<CnMethod>) -> Vec<CnMethod> {
+    let idx: Vec<i64> = Vec::new();
+    let n: i64 = 0;
+    while n < len(methods) {
+        idx.push(n);
+        n = n + 1;
+    }
+    let i: i64 = 1;
+    while i < len(idx) {
+        let key: i64 = idx[i];
+        let kr: i64 = cn_method_key_rank(&methods[key]);
+        let j: i64 = i - 1;
+        while j >= 0 && cn_method_key_rank(&methods[idx[j]]) > kr {
+            idx[j + 1] = idx[j];
+            j = j - 1;
+        }
+        idx[j + 1] = key;
+        i = i + 1;
+    }
+    let out: Vec<CnMethod> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        out.push(cn_method_clone(&methods[idx[k]]));
+        k = k + 1;
+    }
+    return out;
+}
+
+fn cn_al_connect_methods(methods: &Vec<CnMethod>) -> Vec<CnMethod> {
+    let kept: Vec<CnMethod> = Vec::new();
+    let i: i64 = 0;
+    while i < len(methods) {
+        if !cn_method_is_env(&methods[i]) {
+            kept.push(cn_method_clone(&methods[i]));
+        };
+        i = i + 1;
+    }
+    return cn_sort_methods_key_last(&kept);
+}
+
+fn cn_al_item_matches_expected(item: &JsonT, expected: &JsonT) -> bool {
+    return match item {
+        JsonT::JString(text) => {
+            match expected {
+                JsonT::JString(want) => { str_equal(text, want) },
+                JsonT::JNumber(want) => { str_equal(text, want) },
+                JsonT::JBool(want) => {
+                    if want {
+                        str_equal(text, cn_s("true"))
+                    } else {
+                        str_equal(text, cn_s("false"))
+                    }
+                },
+                _ => { cn_json_equal(item, expected) }
+            }
+        },
+        _ => { cn_json_equal(item, expected) }
+    };
+}
+
+fn cn_al_when_matches(w: &CnWhen, answer: &Vec<JsonTField>) -> bool {
+    let found: Option<JsonT> = json_find_in_fields(w.key, answer);
+    return match found {
+        None => { false },
+        Some(value) => {
+            let matches: bool = match value {
+                JsonT::JArray(items) => {
+                    let any: bool = false;
+                    let i: i64 = 0;
+                    while i < len(items) && !any {
+                        if cn_al_item_matches_expected(&items[i], &w.value) {
+                            any = true;
+                        };
+                        i = i + 1;
+                    }
+                    any
+                },
+                _ => { cn_json_equal(&value, &w.value) }
+            };
+            if str_equal(w.op, cn_s("eq")) { matches } else { !matches }
+        }
+    };
+}
+
+fn cn_al_field_active(cat: &CnCatalog, field_idx: i64, answer: &Vec<JsonTField>) -> bool {
+    let field: &CnFormField = &cat.fields[field_idx];
+    if str_equal(field.field_type, cn_s("external")) || len(field.when_idx) == 0 {
+        return true;
+    };
+    let i: i64 = 0;
+    while i < len(field.when_idx) {
+        if !cn_al_when_matches(&cat.whens[field.when_idx[i]], answer) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cn_al_valid_email(text: Str) -> bool {
+    let parts: Vec<Str> = cn_split_on_char(64, text);
+    if len(parts) != 2 { return false; };
+    if parts[0].len == 0 { return false; };
+    let domain_parts: Vec<Str> = cn_split_on_char(46, parts[1]);
+    if len(domain_parts) < 2 { return false; };
+    return !str_contains_byte(text, 32);
+}
+
+// Auth_login.valid_date.
+fn cn_digits_value(text: Str, start: i64, count: i64) -> i64 {
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < count {
+        v = v * 10 + (cn_byte_at(text, start + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn cn_al_valid_date(text: Str) -> bool {
+    if text.len != 10 { return false; };
+    if cn_byte_at(text, 4) != 45 || cn_byte_at(text, 7) != 45 { return false; };
+    let idx: Vec<i64> = Vec::new();
+    idx.push(0); idx.push(1); idx.push(2); idx.push(3);
+    idx.push(5); idx.push(6); idx.push(8); idx.push(9);
+    let i: i64 = 0;
+    while i < len(idx) {
+        let c: i64 = cn_byte_at(text, idx[i]);
+        if c < 48 || c > 57 { return false; };
+        i = i + 1;
+    }
+    let year: i64 = cn_digits_value(text, 0, 4);
+    let month: i64 = cn_digits_value(text, 5, 2);
+    let day: i64 = cn_digits_value(text, 8, 2);
+    let leap: bool = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days: i64 = 0;
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        days = 31;
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        days = 30;
+    } else if month == 2 {
+        if leap { days = 29; } else { days = 28; };
+    };
+    return month >= 1 && month <= 12 && day >= 1 && day <= days;
+}
+
+// Auth_login.form_valid_url.
+fn cn_al_form_valid_url(value: Str) -> bool {
+    let len_v: i64 = cn_len(value);
+    let i: i64 = 0;
+    let scheme_end: i64 = -1;
+    let scanning: bool = true;
+    while scanning && i < len_v {
+        let c: i64 = cn_byte_at(value, i);
+        if c == 58 {
+            scheme_end = i;
+            scanning = false;
+        } else if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46)) {
+            i = i + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    if scheme_end <= 0 || scheme_end + 1 >= len_v { return false; };
+    let j: u64 = 0;
+    while j < value.len {
+        let c: i64 = str_byte(value, j);
+        if c == 32 || c == 9 || c == 10 { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+// Auth_login.form_valid_date_time.
+fn cn_al_form_valid_date_time(value: Str) -> bool {
+    if value.len < 10 { return false; };
+    if !cn_al_valid_date(cn_sub_range(value, 0, 10)) { return false; };
+    if value.len == 10 { return true; };
+    let c: i64 = cn_byte_at(value, 10);
+    return c == 84 || c == 32;
+}
+
+// ---- exact float parse / Printf %g mirrors (extracted
+// from the generation crate's mirrors, renamed cn_) ----
+
+fn cn_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn cn_i64_str(v: i64) -> Str {
+    if v == 0 { return cn_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn cnbn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn cnbn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn cnbn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn cnbn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn cnbn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn cnbn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cnbn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return cnbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn cnbn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = cnbn_bitlen(a);
+    let lb: i64 = cnbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn cnbn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct CnDiv {
+    q: u64,
+    sticky: bool,
+}
+
+fn cn_u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+fn cnbn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> CnDiv {
+    let rem: Vec<u32> = cnbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = cnbn_bitlen(num) - cnbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = cnbn_shl(den, i);
+        if cnbn_cmp(&rem, &d) >= 0 {
+            cnbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return CnDiv { q: q, sticky: !cnbn_is_zero(&rem) };
+}
+
+struct CnParts {
+    m: u64,
+    e: i64,
+}
+
+fn cn_f64_parts(f: f64) -> CnParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return CnParts { m: frac, e: -1074 };
+    };
+    return CnParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn cnbn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+fn cn_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = cnbn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = cnbn_pow5(k);
+        cnbn_mul_bn(&num, &p5);
+    } else {
+        den = cnbn_pow5(0 - k);
+    };
+    let bl: i64 = cnbn_bitlen(&num) - cnbn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = cnbn_copy(&num);
+    let d2: Vec<u32> = cnbn_copy(&den);
+    if kk >= 0 {
+        n2 = cnbn_shl(&num, kk);
+    } else {
+        d2 = cnbn_shl(&den, 0 - kk);
+    };
+    let div: CnDiv = cnbn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn cnbn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        cnbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn cn_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn cn_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+struct CnParse {
+    ok: bool,
+    bits: u64,
+}
+
+fn cn_parse_fail() -> CnParse {
+    return CnParse { ok: false, bits: 0 };
+}
+
+struct CnDigits {
+    bn: Vec<u32>,
+    count: i64,
+    next: u64,
+}
+
+fn cn_scan_decimal_digits(s: Str, start: u64) -> CnDigits {
+    let bn: Vec<u32> = cnbn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            cnbn_mul_small(&bn, 10);
+            cnbn_add_small(&bn, (c - 48) as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return CnDigits { bn: bn, count: count, next: i };
+}
+
+fn cn_scan_hex_digits(s: Str, start: u64) -> CnDigits {
+    let bn: Vec<u32> = cnbn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        let v: i64 = cn_hex_val(c);
+        if v >= 0 {
+            cnbn_mul_small(&bn, 16);
+            cnbn_add_small(&bn, v as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return CnDigits { bn: bn, count: count, next: i };
+}
+
+struct CnExp {
+    ok: bool,
+    value: i64,
+    next: u64,
+}
+
+fn cn_scan_exponent(s: Str, start: u64) -> CnExp {
+    let i: u64 = start;
+    let neg: bool = false;
+    if i < s.len && (str_byte(s, i) == 43 || str_byte(s, i) == 45) {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let value: i64 = 0;
+    let count: i64 = 0;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            if value < 1000000 {
+                value = value * 10 + (c - 48);
+            };
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    if count == 0 { return CnExp { ok: false, value: 0, next: i }; };
+    if neg { value = 0 - value; };
+    return CnExp { ok: true, value: value, next: i };
+}
+
+fn cn_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn cn_match_word(s: Str, start: u64, word: Str) -> bool {
+    if start + word.len != s.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < word.len && ok {
+        if cn_lower(str_byte(s, start + i)) != str_byte(word, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn cn_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if cnbn_is_zero(num) { return 0; };
+    let bl: i64 = cnbn_bitlen(num) - cnbn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = cnbn_copy(num);
+    let d2: Vec<u32> = cnbn_copy(den);
+    if k >= 0 {
+        n2 = cnbn_shl(num, k);
+    } else {
+        d2 = cnbn_shl(den, 0 - k);
+    };
+    let div: CnDiv = cnbn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = cn_u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+fn cn_float_bits_of_string(s: Str) -> CnParse {
+    let i: u64 = 0;
+    while i < s.len && cn_is_space(str_byte(s, i)) { i = i + 1; }
+    if i >= s.len { return cn_parse_fail(); };
+    let neg: bool = false;
+    if str_byte(s, i) == 43 || str_byte(s, i) == 45 {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let sicn_bits: u64 = 0;
+    if neg { sicn_bits = 9223372036854775808; };
+    if cn_match_word(s, i, cn_s("inf")) || cn_match_word(s, i, cn_s("infinity")) {
+        return CnParse { ok: true, bits: sicn_bits | 9218868437227405312 };
+    };
+    if cn_match_word(s, i, cn_s("nan")) {
+        return CnParse { ok: true, bits: sicn_bits | 9221120237041090560 };
+    };
+    if i + 1 < s.len && str_byte(s, i) == 48 && (str_byte(s, i + 1) == 120 || str_byte(s, i + 1) == 88) {
+        let int_part: CnDigits = cn_scan_hex_digits(s, i + 2);
+        let frac_part: CnDigits = CnDigits { bn: cnbn_zero(), count: 0, next: int_part.next };
+        let mant: Vec<u32> = int_part.bn;
+        let frac_digits: i64 = 0;
+        let next: u64 = int_part.next;
+        if next < s.len && str_byte(s, next) == 46 {
+            frac_part = cn_scan_hex_digits(s, next + 1);
+            let j: i64 = 0;
+            while j < frac_part.count {
+                cnbn_mul_small(&mant, 16);
+                j = j + 1;
+            }
+            cnbn_add_bn(&mant, &frac_part.bn);
+            frac_digits = frac_part.count;
+            next = frac_part.next;
+        };
+        if int_part.count + frac_digits == 0 { return cn_parse_fail(); };
+        let pexp: i64 = 0;
+        if next < s.len && (str_byte(s, next) == 112 || str_byte(s, next) == 80) {
+            let e: CnExp = cn_scan_exponent(s, next + 1);
+            if !e.ok { return cn_parse_fail(); };
+            pexp = e.value;
+            next = e.next;
+        };
+        if next != s.len { return cn_parse_fail(); };
+        if cnbn_is_zero(&mant) { return CnParse { ok: true, bits: sicn_bits }; };
+        let exp2: i64 = pexp - 4 * frac_digits;
+        if exp2 > 10000 { return CnParse { ok: true, bits: sicn_bits | 9218868437227405312 }; };
+        if exp2 < -10000 { return CnParse { ok: true, bits: sicn_bits }; };
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return CnParse { ok: true, bits: sicn_bits | cn_round_ratio(&mant, &one, exp2) };
+    };
+    let int_part: CnDigits = cn_scan_decimal_digits(s, i);
+    let digits: Vec<u32> = int_part.bn;
+    let frac_digits: i64 = 0;
+    let next: u64 = int_part.next;
+    if next < s.len && str_byte(s, next) == 46 {
+        let frac_part: CnDigits = cn_scan_decimal_digits(s, next + 1);
+        let j: i64 = 0;
+        while j < frac_part.count {
+            cnbn_mul_small(&digits, 10);
+            j = j + 1;
+        }
+        cnbn_add_bn(&digits, &frac_part.bn);
+        frac_digits = frac_part.count;
+        next = frac_part.next;
+    };
+    if int_part.count + frac_digits == 0 { return cn_parse_fail(); };
+    let exp10: i64 = 0 - frac_digits;
+    if next < s.len && (str_byte(s, next) == 101 || str_byte(s, next) == 69) {
+        let e: CnExp = cn_scan_exponent(s, next + 1);
+        if !e.ok { return cn_parse_fail(); };
+        exp10 = exp10 + e.value;
+        next = e.next;
+    };
+    if next != s.len { return cn_parse_fail(); };
+    if cnbn_is_zero(&digits) { return CnParse { ok: true, bits: sicn_bits }; };
+    let total_digits: i64 = int_part.count + frac_digits;
+    if exp10 >= 0 {
+        if exp10 > 400 { return CnParse { ok: true, bits: sicn_bits | 9218868437227405312 }; };
+        let num: Vec<u32> = cnbn_copy(&digits);
+        let p5: Vec<u32> = cnbn_pow5(exp10);
+        cnbn_mul_bn(&num, &p5);
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return CnParse { ok: true, bits: sicn_bits | cn_round_ratio(&num, &one, exp10) };
+    };
+    if total_digits + exp10 < -330 {
+        return CnParse { ok: true, bits: sicn_bits };
+    };
+    let den: Vec<u32> = cnbn_pow5(0 - exp10);
+    return CnParse { ok: true, bits: sicn_bits | cn_round_ratio(&digits, &den, exp10) };
+}
+
+fn cnbn_add_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn cnbn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+fn cn_float_of_string(s: Str) -> CnParse {
+    return cn_float_bits_of_string(s);
+}
+
+fn cn_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn cn_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+fn cn_format_g(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return cn_s("-nan"); };
+            return cn_s("nan");
+        };
+        if neg { return cn_s("-inf"); };
+        return cn_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return cn_s("-0"); };
+        return cn_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: CnParts = cn_f64_parts(a);
+    let m: i64 = cn_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = cn_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = cn_digits6(m);
+    let out: Str = str_empty();
+    if neg { out = cn_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = cn_trim_zeros(str_sub(digits, (e10 + 1) as u64, (5 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, cn_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, cn_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, cn_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, cn_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = cn_trim_zeros(str_sub(digits, 1, 5));
+    if frac.len > 0 {
+        out = str_cat(out, cn_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, cn_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, cn_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, cn_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, cn_s("0")); };
+    out = str_cat(out, cn_i64_str(e10));
+    return out;
+}
+// ---- Auth_login.form_pattern_match mirror (G280) ----
+//
+// The OCaml matcher parses the JS pattern subset into
+// alternatives of quantified atoms (char predicates,
+// anchors, groups) and backtracks. This mirror parses
+// into the same shape (seqs in an arena, groups holding
+// seq ids) and computes reachable end positions instead
+// of continuations: the OCaml search is a pure existence
+// check, so the reachable-set form decides identically,
+// including the group progress rule (a group step must
+// advance) and the anchor single-step rule.
+
+struct CnPatRanges {
+    negated: bool,
+    ranges: Vec<i64>,
+}
+
+enum CnPatAtom {
+    AnchorStart,
+    AnchorEnd,
+    CharLit(i64),
+    CharDot,
+    CharRanges(CnPatRanges),
+    CharDigit,
+    CharNotDigit,
+    CharWord,
+    CharNotWord,
+    CharSpace,
+    CharNotSpace,
+    Group(Vec<i64>),
+}
+
+struct CnPatElem {
+    atom: CnPatAtom,
+    lo: i64,
+    hi: i64,
+}
+
+struct CnPatParser {
+    pat: Str,
+    plen: i64,
+    pos: i64,
+    fail: bool,
+    seqs: Vec<Vec<CnPatElem>>,
+}
+
+struct CnPatQuant {
+    lo: i64,
+    hi: i64,
+}
+
+fn cn_pat_max() -> i64 {
+    return 4611686018427387903;
+}
+
+fn cn_pat_byte(p: &CnPatParser, i: i64) -> i64 {
+    return cn_byte_at(p.pat, i);
+}
+
+fn cn_pat_read_int(p: &CnPatParser) -> Option<i64> {
+    let n: Option<i64> = None;
+    while p.pos < p.plen {
+        let c: i64 = cn_pat_byte(p, p.pos);
+        if c >= 48 && c <= 57 {
+            let cur: i64 = match n {
+                Some(v) => { v },
+                None => { 0 }
+            };
+            n = Some(cur * 10 + (c - 48));
+            p.pos = p.pos + 1;
+        } else {
+            return n;
+        };
+    }
+    return n;
+}
+
+fn cn_pat_parse_quantifier(p: &CnPatParser) -> CnPatQuant {
+    if p.pos >= p.plen { return CnPatQuant { lo: 1, hi: 1 }; };
+    let c: i64 = cn_pat_byte(p, p.pos);
+    if c == 42 {
+        p.pos = p.pos + 1;
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 63 { p.pos = p.pos + 1; };
+        return CnPatQuant { lo: 0, hi: cn_pat_max() };
+    };
+    if c == 43 {
+        p.pos = p.pos + 1;
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 63 { p.pos = p.pos + 1; };
+        return CnPatQuant { lo: 1, hi: cn_pat_max() };
+    };
+    if c == 63 {
+        p.pos = p.pos + 1;
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 63 { p.pos = p.pos + 1; };
+        return CnPatQuant { lo: 0, hi: 1 };
+    };
+    if c == 123 {
+        let start: i64 = p.pos;
+        p.pos = p.pos + 1;
+        let lo_opt: Option<i64> = cn_pat_read_int(p);
+        let lo: i64 = match lo_opt {
+            Some(v) => { v },
+            None => { -1 }
+        };
+        if lo >= 0 && p.pos < p.plen && cn_pat_byte(p, p.pos) == 125 {
+            p.pos = p.pos + 1;
+            return CnPatQuant { lo: lo, hi: lo };
+        };
+        if lo >= 0 && p.pos < p.plen && cn_pat_byte(p, p.pos) == 44 {
+            p.pos = p.pos + 1;
+            let hi_opt: Option<i64> = cn_pat_read_int(p);
+            if p.pos < p.plen && cn_pat_byte(p, p.pos) == 125 {
+                p.pos = p.pos + 1;
+                let hi: i64 = match hi_opt {
+                    Some(v) => { v },
+                    None => { cn_pat_max() }
+                };
+                return CnPatQuant { lo: lo, hi: hi };
+            };
+            p.pos = start;
+            return CnPatQuant { lo: 1, hi: 1 };
+        };
+        p.pos = start;
+        return CnPatQuant { lo: 1, hi: 1 };
+    };
+    return CnPatQuant { lo: 1, hi: 1 };
+}
+
+fn cn_pat_class_char(p: &CnPatParser) -> i64 {
+    if p.pos >= p.plen {
+        p.fail = true;
+        return 0;
+    };
+    let c: i64 = cn_pat_byte(p, p.pos);
+    p.pos = p.pos + 1;
+    if c == 92 && p.pos < p.plen {
+        let e: i64 = cn_pat_byte(p, p.pos);
+        p.pos = p.pos + 1;
+        if e == 110 { return 10; };
+        if e == 114 { return 13; };
+        if e == 116 { return 9; };
+        return e;
+    };
+    return c;
+}
+
+fn cn_pat_parse_atom(p: &CnPatParser) -> CnPatAtom {
+    if p.pos >= p.plen {
+        p.fail = true;
+        return CnPatAtom::CharLit(-1);
+    };
+    let c: i64 = cn_pat_byte(p, p.pos);
+    if c == 94 {
+        p.pos = p.pos + 1;
+        return CnPatAtom::AnchorStart;
+    };
+    if c == 36 {
+        p.pos = p.pos + 1;
+        return CnPatAtom::AnchorEnd;
+    };
+    if c == 46 {
+        p.pos = p.pos + 1;
+        return CnPatAtom::CharDot;
+    };
+    if c == 40 {
+        p.pos = p.pos + 1;
+        if p.pos + 1 < p.plen && cn_pat_byte(p, p.pos) == 63 && cn_pat_byte(p, p.pos + 1) == 58 {
+            p.pos = p.pos + 2;
+        } else if p.pos < p.plen && cn_pat_byte(p, p.pos) == 63 {
+            p.fail = true;
+        };
+        let alts: Vec<i64> = cn_pat_parse_alt(p);
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 41 {
+            p.pos = p.pos + 1;
+        } else {
+            p.fail = true;
+        };
+        return CnPatAtom::Group(alts);
+    };
+    if c == 91 {
+        p.pos = p.pos + 1;
+        let negated: bool = false;
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 94 {
+            p.pos = p.pos + 1;
+            negated = true;
+        };
+        let ranges: Vec<i64> = Vec::new();
+        let first: bool = true;
+        while p.pos < p.plen && (cn_pat_byte(p, p.pos) != 93 || first) {
+            first = false;
+            let lo: i64 = cn_pat_class_char(p);
+            if p.pos + 1 < p.plen && cn_pat_byte(p, p.pos) == 45 && cn_pat_byte(p, p.pos + 1) != 93 {
+                p.pos = p.pos + 1;
+                let hi: i64 = cn_pat_class_char(p);
+                ranges.push(lo);
+                ranges.push(hi);
+            } else {
+                ranges.push(lo);
+                ranges.push(lo);
+            };
+        }
+        if p.pos < p.plen && cn_pat_byte(p, p.pos) == 93 {
+            p.pos = p.pos + 1;
+        } else {
+            p.fail = true;
+        };
+        return CnPatAtom::CharRanges(CnPatRanges { negated: negated, ranges: ranges });
+    };
+    if c == 92 {
+        p.pos = p.pos + 1;
+        if p.pos >= p.plen {
+            p.fail = true;
+            return CnPatAtom::CharLit(-1);
+        };
+        let e: i64 = cn_pat_byte(p, p.pos);
+        p.pos = p.pos + 1;
+        if e == 100 { return CnPatAtom::CharDigit; };
+        if e == 68 { return CnPatAtom::CharNotDigit; };
+        if e == 119 { return CnPatAtom::CharWord; };
+        if e == 87 { return CnPatAtom::CharNotWord; };
+        if e == 115 { return CnPatAtom::CharSpace; };
+        if e == 83 { return CnPatAtom::CharNotSpace; };
+        if e == 110 { return CnPatAtom::CharLit(10); };
+        if e == 114 { return CnPatAtom::CharLit(13); };
+        if e == 116 { return CnPatAtom::CharLit(9); };
+        return CnPatAtom::CharLit(e);
+    };
+    p.pos = p.pos + 1;
+    return CnPatAtom::CharLit(c);
+}
+
+fn cn_pat_parse_seq(p: &CnPatParser) -> i64 {
+    let elems: Vec<CnPatElem> = Vec::new();
+    let going: bool = true;
+    while going {
+        if p.pos >= p.plen {
+            going = false;
+        } else {
+            let c: i64 = cn_pat_byte(p, p.pos);
+            if c == 124 || c == 41 {
+                going = false;
+            } else {
+                let atom: CnPatAtom = cn_pat_parse_atom(p);
+                let q: CnPatQuant = cn_pat_parse_quantifier(p);
+                elems.push(CnPatElem { atom: atom, lo: q.lo, hi: q.hi });
+            };
+        };
+    }
+    p.seqs.push(elems);
+    return len(p.seqs) - 1;
+}
+
+fn cn_pat_parse_alt(p: &CnPatParser) -> Vec<i64> {
+    let first: i64 = cn_pat_parse_seq(p);
+    let out: Vec<i64> = Vec::new();
+    out.push(first);
+    if p.pos < p.plen && cn_pat_byte(p, p.pos) == 124 {
+        p.pos = p.pos + 1;
+        let rest: Vec<i64> = cn_pat_parse_alt(p);
+        let i: i64 = 0;
+        while i < len(rest) {
+            out.push(rest[i]);
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+fn cn_pat_char_test(atom: &CnPatAtom, c: i64) -> bool {
+    return match atom {
+        CnPatAtom::CharLit(lit) => { c == lit },
+        CnPatAtom::CharDot => { c != 10 },
+        CnPatAtom::CharRanges(r) => {
+            let inside: bool = false;
+            let i: i64 = 0;
+            while i + 1 < len(r.ranges) && !inside {
+                if c >= r.ranges[i] && c <= r.ranges[i + 1] {
+                    inside = true;
+                };
+                i = i + 2;
+            }
+            if r.negated { !inside } else { inside }
+        },
+        CnPatAtom::CharDigit => { c >= 48 && c <= 57 },
+        CnPatAtom::CharNotDigit => { !(c >= 48 && c <= 57) },
+        CnPatAtom::CharWord => {
+            (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+        },
+        CnPatAtom::CharNotWord => {
+            !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95)
+        },
+        CnPatAtom::CharSpace => { c == 32 || c == 9 || c == 10 || c == 13 || c == 12 },
+        CnPatAtom::CharNotSpace => { !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12) },
+        _ => { false }
+    };
+}
+
+fn cn_pat_atom_step(p: &CnPatParser, atom: &CnPatAtom, value: Str, vlen: i64, index: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    match atom {
+        CnPatAtom::AnchorStart => { out.push(index); },
+        CnPatAtom::AnchorEnd => { out.push(index); },
+        CnPatAtom::Group(alts) => {
+            let i: i64 = 0;
+            while i < len(alts) {
+                let ends: Vec<i64> = cn_pat_match_seq(p, alts[i], value, vlen, index);
+                let j: i64 = 0;
+                while j < len(ends) {
+                    if ends[j] > index {
+                        cn_push_i64_unique(&out, ends[j]);
+                    };
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        },
+        _ => { out.push(index + 1); }
+    }
+    return out;
+}
+
+fn cn_pat_can_more(atom: &CnPatAtom, value: Str, vlen: i64, index: i64, count: i64) -> bool {
+    return match atom {
+        CnPatAtom::AnchorStart => { index == 0 && count == 0 },
+        CnPatAtom::AnchorEnd => { index == vlen && count == 0 },
+        CnPatAtom::Group(alts) => { true },
+        _ => { index < vlen && cn_pat_char_test(atom, cn_byte_at(value, index)) }
+    };
+}
+
+fn cn_pat_repeat(p: &CnPatParser, elem: &CnPatElem, value: Str, vlen: i64, index: i64) -> Vec<i64> {
+    let results: Vec<i64> = Vec::new();
+    let cur: Vec<i64> = Vec::new();
+    cur.push(index);
+    let count: i64 = 0;
+    let going: bool = true;
+    while going {
+        if count >= elem.lo {
+            let i: i64 = 0;
+            while i < len(cur) {
+                cn_push_i64_unique(&results, cur[i]);
+                i = i + 1;
+            }
+        };
+        if count >= elem.hi {
+            going = false;
+        } else {
+            let next: Vec<i64> = Vec::new();
+            let i: i64 = 0;
+            while i < len(cur) {
+                if cn_pat_can_more(&elem.atom, value, vlen, cur[i], count) {
+                    let steps: Vec<i64> = cn_pat_atom_step(p, &elem.atom, value, vlen, cur[i]);
+                    let j: i64 = 0;
+                    while j < len(steps) {
+                        cn_push_i64_unique(&next, steps[j]);
+                        j = j + 1;
+                    }
+                };
+                i = i + 1;
+            }
+            if len(next) == 0 {
+                going = false;
+            } else {
+                cur = next;
+                count = count + 1;
+            };
+        };
+    }
+    return results;
+}
+
+fn cn_pat_match_seq(p: &CnPatParser, seq_id: i64, value: Str, vlen: i64, index: i64) -> Vec<i64> {
+    let positions: Vec<i64> = Vec::new();
+    positions.push(index);
+    let seq: Vec<CnPatElem> = p.seqs[seq_id];
+    let e: i64 = 0;
+    while e < len(seq) && len(positions) > 0 {
+        let next: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(positions) {
+            let ends: Vec<i64> = cn_pat_repeat(p, &seq[e], value, vlen, positions[i]);
+            let j: i64 = 0;
+            while j < len(ends) {
+                cn_push_i64_unique(&next, ends[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        positions = next;
+        e = e + 1;
+    }
+    return positions;
+}
+
+// Auth_login.form_pattern_match: None for a pattern
+// outside the subset, Some matched otherwise.
+fn cn_al_form_pattern_match(pattern: Str, value: Str) -> Option<bool> {
+    let p: CnPatParser = CnPatParser {
+        pat: pattern,
+        plen: cn_len(pattern),
+        pos: 0,
+        fail: false,
+        seqs: Vec::new(),
+    };
+    let alts: Vec<i64> = cn_pat_parse_alt(&p);
+    if p.fail || p.pos != p.plen { return None; };
+    let vlen: i64 = cn_len(value);
+    let start: i64 = 0;
+    while start <= vlen {
+        let i: i64 = 0;
+        while i < len(alts) {
+            let ends: Vec<i64> = cn_pat_match_seq(&p, alts[i], value, vlen, start);
+            if len(ends) > 0 { return Some(true); };
+            i = i + 1;
+        }
+        start = start + 1;
+    }
+    return Some(false);
+}
+
+// ---- Tui_util width tables (G282, generated from
+// lib/tui_util.ml range arrays, flat lo/hi pairs) ----
+
+fn cn_extend_ranges_c0(v: &Vec<i64>) {
+    v.push(768); v.push(879);
+    v.push(1155); v.push(1161);
+    v.push(1425); v.push(1469);
+    v.push(1471); v.push(1471);
+    v.push(1473); v.push(1474);
+    v.push(1476); v.push(1479);
+    v.push(1552); v.push(1562);
+    v.push(1611); v.push(1631);
+    v.push(1648); v.push(1648);
+    v.push(1750); v.push(1756);
+    v.push(1759); v.push(1764);
+    v.push(1767); v.push(1768);
+}
+
+fn cn_extend_ranges_c1(v: &Vec<i64>) {
+    v.push(1770); v.push(1773);
+    v.push(1809); v.push(1809);
+    v.push(1840); v.push(1866);
+    v.push(1958); v.push(1968);
+    v.push(2027); v.push(2035);
+    v.push(2070); v.push(2073);
+    v.push(2075); v.push(2083);
+    v.push(2085); v.push(2087);
+    v.push(2089); v.push(2093);
+    v.push(2137); v.push(2139);
+    v.push(2259); v.push(2306);
+    v.push(2362); v.push(2362);
+}
+
+fn cn_extend_ranges_c2(v: &Vec<i64>) {
+    v.push(2364); v.push(2364);
+    v.push(2369); v.push(2376);
+    v.push(2381); v.push(2381);
+    v.push(2385); v.push(2391);
+    v.push(2402); v.push(2403);
+    v.push(2433); v.push(2433);
+    v.push(2492); v.push(2492);
+    v.push(2497); v.push(2500);
+    v.push(2509); v.push(2509);
+    v.push(2530); v.push(2531);
+    v.push(2561); v.push(2562);
+    v.push(2620); v.push(2620);
+}
+
+fn cn_extend_ranges_c3(v: &Vec<i64>) {
+    v.push(2625); v.push(2626);
+    v.push(2631); v.push(2632);
+    v.push(2635); v.push(2637);
+    v.push(2641); v.push(2641);
+    v.push(2672); v.push(2673);
+    v.push(2677); v.push(2677);
+    v.push(2689); v.push(2690);
+    v.push(2748); v.push(2748);
+    v.push(2753); v.push(2757);
+    v.push(2759); v.push(2760);
+    v.push(2765); v.push(2765);
+    v.push(2786); v.push(2787);
+}
+
+fn cn_extend_ranges_c4(v: &Vec<i64>) {
+    v.push(2817); v.push(2817);
+    v.push(2876); v.push(2876);
+    v.push(2879); v.push(2879);
+    v.push(2881); v.push(2884);
+    v.push(2893); v.push(2893);
+    v.push(2902); v.push(2902);
+    v.push(2914); v.push(2915);
+    v.push(2946); v.push(2946);
+    v.push(3008); v.push(3008);
+    v.push(3021); v.push(3021);
+    v.push(3072); v.push(3072);
+    v.push(3134); v.push(3136);
+}
+
+fn cn_extend_ranges_c5(v: &Vec<i64>) {
+    v.push(3142); v.push(3144);
+    v.push(3146); v.push(3149);
+    v.push(3157); v.push(3158);
+    v.push(3170); v.push(3171);
+    v.push(3201); v.push(3201);
+    v.push(3260); v.push(3260);
+    v.push(3263); v.push(3263);
+    v.push(3270); v.push(3270);
+    v.push(3276); v.push(3277);
+    v.push(3298); v.push(3299);
+    v.push(3329); v.push(3329);
+    v.push(3393); v.push(3396);
+}
+
+fn cn_extend_ranges_c6(v: &Vec<i64>) {
+    v.push(3405); v.push(3405);
+    v.push(3426); v.push(3427);
+    v.push(3530); v.push(3530);
+    v.push(3538); v.push(3540);
+    v.push(3542); v.push(3542);
+    v.push(3633); v.push(3633);
+    v.push(3636); v.push(3642);
+    v.push(3655); v.push(3662);
+    v.push(3761); v.push(3761);
+    v.push(3764); v.push(3769);
+    v.push(3771); v.push(3772);
+    v.push(3784); v.push(3789);
+}
+
+fn cn_extend_ranges_c7(v: &Vec<i64>) {
+    v.push(3864); v.push(3865);
+    v.push(3893); v.push(3893);
+    v.push(3895); v.push(3895);
+    v.push(3897); v.push(3897);
+    v.push(3953); v.push(3966);
+    v.push(3968); v.push(3972);
+    v.push(3974); v.push(3975);
+    v.push(3981); v.push(3991);
+    v.push(3993); v.push(4028);
+    v.push(4038); v.push(4038);
+    v.push(4141); v.push(4144);
+    v.push(4146); v.push(4151);
+}
+
+fn cn_extend_ranges_c8(v: &Vec<i64>) {
+    v.push(4153); v.push(4154);
+    v.push(4157); v.push(4158);
+    v.push(4184); v.push(4185);
+    v.push(4190); v.push(4192);
+    v.push(4209); v.push(4212);
+    v.push(4226); v.push(4226);
+    v.push(4229); v.push(4230);
+    v.push(4237); v.push(4237);
+    v.push(4253); v.push(4253);
+    v.push(4448); v.push(4607);
+    v.push(4957); v.push(4959);
+    v.push(5906); v.push(5908);
+}
+
+fn cn_extend_ranges_c9(v: &Vec<i64>) {
+    v.push(5938); v.push(5940);
+    v.push(5970); v.push(5971);
+    v.push(6002); v.push(6003);
+    v.push(6068); v.push(6069);
+    v.push(6071); v.push(6077);
+    v.push(6086); v.push(6086);
+    v.push(6089); v.push(6099);
+    v.push(6109); v.push(6109);
+    v.push(6155); v.push(6158);
+    v.push(6313); v.push(6313);
+    v.push(6432); v.push(6434);
+    v.push(6439); v.push(6440);
+}
+
+fn cn_extend_ranges_c10(v: &Vec<i64>) {
+    v.push(6450); v.push(6450);
+    v.push(6457); v.push(6459);
+    v.push(6679); v.push(6680);
+    v.push(6683); v.push(6683);
+    v.push(6742); v.push(6742);
+    v.push(6744); v.push(6750);
+    v.push(6752); v.push(6752);
+    v.push(6754); v.push(6754);
+    v.push(6757); v.push(6764);
+    v.push(6771); v.push(6780);
+    v.push(6783); v.push(6783);
+    v.push(6832); v.push(6846);
+}
+
+fn cn_extend_ranges_c11(v: &Vec<i64>) {
+    v.push(6912); v.push(6915);
+    v.push(6964); v.push(6964);
+    v.push(6966); v.push(6970);
+    v.push(6972); v.push(6972);
+    v.push(6978); v.push(6978);
+    v.push(7019); v.push(7027);
+    v.push(7040); v.push(7041);
+    v.push(7074); v.push(7077);
+    v.push(7080); v.push(7081);
+    v.push(7083); v.push(7085);
+    v.push(7142); v.push(7142);
+    v.push(7144); v.push(7145);
+}
+
+fn cn_extend_ranges_c12(v: &Vec<i64>) {
+    v.push(7149); v.push(7149);
+    v.push(7151); v.push(7153);
+    v.push(7212); v.push(7219);
+    v.push(7222); v.push(7223);
+    v.push(7376); v.push(7378);
+    v.push(7380); v.push(7392);
+    v.push(7394); v.push(7400);
+    v.push(7405); v.push(7405);
+    v.push(7412); v.push(7412);
+    v.push(7416); v.push(7417);
+    v.push(7616); v.push(7669);
+    v.push(7676); v.push(7679);
+}
+
+fn cn_extend_ranges_c13(v: &Vec<i64>) {
+    v.push(8204); v.push(8204);
+    v.push(8400); v.push(8432);
+    v.push(11503); v.push(11505);
+    v.push(11647); v.push(11647);
+    v.push(11744); v.push(11775);
+    v.push(12330); v.push(12335);
+    v.push(12441); v.push(12442);
+    v.push(42607); v.push(42610);
+    v.push(42612); v.push(42621);
+    v.push(42654); v.push(42655);
+    v.push(42736); v.push(42737);
+    v.push(43010); v.push(43010);
+}
+
+fn cn_extend_ranges_c14(v: &Vec<i64>) {
+    v.push(43014); v.push(43014);
+    v.push(43019); v.push(43019);
+    v.push(43045); v.push(43046);
+    v.push(43204); v.push(43204);
+    v.push(43232); v.push(43249);
+    v.push(43302); v.push(43309);
+    v.push(43335); v.push(43345);
+    v.push(43392); v.push(43394);
+    v.push(43443); v.push(43443);
+    v.push(43446); v.push(43449);
+    v.push(43452); v.push(43452);
+    v.push(43493); v.push(43493);
+}
+
+fn cn_extend_ranges_c15(v: &Vec<i64>) {
+    v.push(43561); v.push(43566);
+    v.push(43569); v.push(43570);
+    v.push(43573); v.push(43574);
+    v.push(43587); v.push(43587);
+    v.push(43596); v.push(43596);
+    v.push(43644); v.push(43644);
+    v.push(43696); v.push(43696);
+    v.push(43698); v.push(43700);
+    v.push(43703); v.push(43704);
+    v.push(43710); v.push(43711);
+    v.push(43713); v.push(43713);
+    v.push(43756); v.push(43757);
+}
+
+fn cn_extend_ranges_c16(v: &Vec<i64>) {
+    v.push(43766); v.push(43766);
+    v.push(44005); v.push(44005);
+    v.push(44008); v.push(44008);
+    v.push(44013); v.push(44013);
+    v.push(64286); v.push(64286);
+    v.push(65024); v.push(65039);
+    v.push(65056); v.push(65071);
+    v.push(66045); v.push(66045);
+    v.push(66272); v.push(66272);
+    v.push(66422); v.push(66426);
+    v.push(68097); v.push(68099);
+    v.push(68101); v.push(68102);
+}
+
+fn cn_extend_ranges_c17(v: &Vec<i64>) {
+    v.push(68108); v.push(68111);
+    v.push(68152); v.push(68154);
+    v.push(68159); v.push(68159);
+    v.push(68325); v.push(68326);
+    v.push(69633); v.push(69633);
+    v.push(69688); v.push(69702);
+    v.push(69744); v.push(69744);
+    v.push(69747); v.push(69748);
+    v.push(69759); v.push(69761);
+    v.push(69811); v.push(69814);
+    v.push(69817); v.push(69818);
+    v.push(69888); v.push(69890);
+}
+
+fn cn_extend_ranges_c18(v: &Vec<i64>) {
+    v.push(69927); v.push(69931);
+    v.push(69933); v.push(69940);
+    v.push(70003); v.push(70003);
+    v.push(70016); v.push(70017);
+    v.push(70070); v.push(70078);
+    v.push(70090); v.push(70092);
+    v.push(70191); v.push(70193);
+    v.push(70196); v.push(70196);
+    v.push(70198); v.push(70199);
+    v.push(70367); v.push(70367);
+    v.push(70371); v.push(70378);
+    v.push(70400); v.push(70401);
+}
+
+fn cn_extend_ranges_c19(v: &Vec<i64>) {
+    v.push(70460); v.push(70460);
+    v.push(70464); v.push(70464);
+    v.push(70502); v.push(70508);
+    v.push(70512); v.push(70516);
+    v.push(70712); v.push(70719);
+    v.push(70722); v.push(70724);
+    v.push(70726); v.push(70726);
+    v.push(70835); v.push(70840);
+    v.push(70842); v.push(70842);
+    v.push(70847); v.push(70848);
+    v.push(70850); v.push(70851);
+    v.push(71090); v.push(71093);
+}
+
+fn cn_extend_ranges_c20(v: &Vec<i64>) {
+    v.push(71100); v.push(71101);
+    v.push(71103); v.push(71104);
+    v.push(71132); v.push(71133);
+    v.push(71219); v.push(71226);
+    v.push(71229); v.push(71229);
+    v.push(71231); v.push(71232);
+    v.push(71339); v.push(71339);
+    v.push(71341); v.push(71341);
+    v.push(71344); v.push(71349);
+    v.push(71351); v.push(71351);
+    v.push(71453); v.push(71455);
+    v.push(71458); v.push(71461);
+}
+
+fn cn_extend_ranges_c21(v: &Vec<i64>) {
+    v.push(71463); v.push(71467);
+    v.push(72193); v.push(72202);
+    v.push(72243); v.push(72248);
+    v.push(72251); v.push(72254);
+    v.push(72263); v.push(72263);
+    v.push(72273); v.push(72278);
+    v.push(72281); v.push(72283);
+    v.push(72330); v.push(72342);
+    v.push(72344); v.push(72345);
+    v.push(72752); v.push(72758);
+    v.push(72760); v.push(72765);
+    v.push(72767); v.push(72767);
+}
+
+fn cn_extend_ranges_c22(v: &Vec<i64>) {
+    v.push(72850); v.push(72871);
+    v.push(72874); v.push(72880);
+    v.push(72882); v.push(72883);
+    v.push(72885); v.push(72886);
+    v.push(92912); v.push(92916);
+    v.push(92976); v.push(92982);
+    v.push(94031); v.push(94031);
+    v.push(94095); v.push(94098);
+    v.push(94180); v.push(94180);
+    v.push(113821); v.push(113822);
+    v.push(119143); v.push(119145);
+    v.push(119163); v.push(119170);
+}
+
+fn cn_extend_ranges_c23(v: &Vec<i64>) {
+    v.push(119173); v.push(119179);
+    v.push(119210); v.push(119213);
+    v.push(119362); v.push(119364);
+    v.push(121344); v.push(121398);
+    v.push(121403); v.push(121452);
+    v.push(121461); v.push(121461);
+    v.push(121476); v.push(121476);
+    v.push(121499); v.push(121503);
+    v.push(121505); v.push(121519);
+    v.push(125136); v.push(125142);
+    v.push(917760); v.push(917999);
+}
+
+fn cn_extend_ranges() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    cn_extend_ranges_c0(&v);
+    cn_extend_ranges_c1(&v);
+    cn_extend_ranges_c2(&v);
+    cn_extend_ranges_c3(&v);
+    cn_extend_ranges_c4(&v);
+    cn_extend_ranges_c5(&v);
+    cn_extend_ranges_c6(&v);
+    cn_extend_ranges_c7(&v);
+    cn_extend_ranges_c8(&v);
+    cn_extend_ranges_c9(&v);
+    cn_extend_ranges_c10(&v);
+    cn_extend_ranges_c11(&v);
+    cn_extend_ranges_c12(&v);
+    cn_extend_ranges_c13(&v);
+    cn_extend_ranges_c14(&v);
+    cn_extend_ranges_c15(&v);
+    cn_extend_ranges_c16(&v);
+    cn_extend_ranges_c17(&v);
+    cn_extend_ranges_c18(&v);
+    cn_extend_ranges_c19(&v);
+    cn_extend_ranges_c20(&v);
+    cn_extend_ranges_c21(&v);
+    cn_extend_ranges_c22(&v);
+    cn_extend_ranges_c23(&v);
+    return v;
+}
+
+fn cn_spacing_ranges_c0(v: &Vec<i64>) {
+    v.push(2307); v.push(2307);
+    v.push(2363); v.push(2363);
+    v.push(2366); v.push(2368);
+    v.push(2377); v.push(2380);
+    v.push(2382); v.push(2383);
+    v.push(2434); v.push(2435);
+    v.push(2494); v.push(2496);
+    v.push(2503); v.push(2504);
+    v.push(2507); v.push(2508);
+    v.push(2519); v.push(2519);
+    v.push(2563); v.push(2563);
+    v.push(2622); v.push(2624);
+}
+
+fn cn_spacing_ranges_c1(v: &Vec<i64>) {
+    v.push(2691); v.push(2691);
+    v.push(2750); v.push(2752);
+    v.push(2761); v.push(2761);
+    v.push(2763); v.push(2764);
+    v.push(2818); v.push(2819);
+    v.push(2878); v.push(2878);
+    v.push(2880); v.push(2880);
+    v.push(2887); v.push(2888);
+    v.push(2891); v.push(2892);
+    v.push(2903); v.push(2903);
+    v.push(3006); v.push(3007);
+    v.push(3009); v.push(3010);
+}
+
+fn cn_spacing_ranges_c2(v: &Vec<i64>) {
+    v.push(3014); v.push(3016);
+    v.push(3018); v.push(3020);
+    v.push(3031); v.push(3031);
+    v.push(3073); v.push(3075);
+    v.push(3137); v.push(3140);
+    v.push(3202); v.push(3203);
+    v.push(3262); v.push(3262);
+    v.push(3264); v.push(3268);
+    v.push(3271); v.push(3272);
+    v.push(3274); v.push(3275);
+    v.push(3285); v.push(3286);
+    v.push(3330); v.push(3331);
+}
+
+fn cn_spacing_ranges_c3(v: &Vec<i64>) {
+    v.push(3390); v.push(3392);
+    v.push(3398); v.push(3400);
+    v.push(3402); v.push(3404);
+    v.push(3415); v.push(3415);
+    v.push(3458); v.push(3458);
+    v.push(3530); v.push(3530);
+    v.push(3535); v.push(3537);
+    v.push(3544); v.push(3551);
+    v.push(3570); v.push(3571);
+    v.push(3634); v.push(3635);
+    v.push(3653); v.push(3654);
+    v.push(3762); v.push(3763);
+}
+
+fn cn_spacing_ranges_c4(v: &Vec<i64>) {
+    v.push(3781); v.push(3782);
+    v.push(3902); v.push(3902);
+    v.push(3903); v.push(3903);
+    v.push(3967); v.push(3967);
+    v.push(4139); v.push(4140);
+    v.push(4145); v.push(4145);
+    v.push(4152); v.push(4152);
+    v.push(4155); v.push(4156);
+    v.push(4182); v.push(4183);
+    v.push(4194); v.push(4196);
+    v.push(4199); v.push(4205);
+    v.push(4227); v.push(4228);
+}
+
+fn cn_spacing_ranges_c5(v: &Vec<i64>) {
+    v.push(4231); v.push(4236);
+    v.push(4239); v.push(4239);
+    v.push(4250); v.push(4252);
+    v.push(6070); v.push(6070);
+    v.push(6078); v.push(6085);
+    v.push(6087); v.push(6088);
+    v.push(6435); v.push(6438);
+    v.push(6441); v.push(6443);
+    v.push(6448); v.push(6449);
+    v.push(6451); v.push(6456);
+    v.push(6576); v.push(6592);
+    v.push(6600); v.push(6601);
+}
+
+fn cn_spacing_ranges_c6(v: &Vec<i64>) {
+    v.push(6681); v.push(6682);
+    v.push(6741); v.push(6741);
+    v.push(6743); v.push(6743);
+    v.push(6753); v.push(6753);
+    v.push(6755); v.push(6756);
+    v.push(6765); v.push(6770);
+    v.push(6916); v.push(6916);
+    v.push(6965); v.push(6965);
+    v.push(6971); v.push(6971);
+    v.push(6973); v.push(6977);
+    v.push(6979); v.push(6980);
+    v.push(7042); v.push(7042);
+}
+
+fn cn_spacing_ranges_c7(v: &Vec<i64>) {
+    v.push(7073); v.push(7073);
+    v.push(7078); v.push(7079);
+    v.push(7082); v.push(7082);
+    v.push(7143); v.push(7143);
+    v.push(7146); v.push(7148);
+    v.push(7150); v.push(7150);
+    v.push(7154); v.push(7155);
+    v.push(7204); v.push(7211);
+    v.push(7220); v.push(7221);
+    v.push(7393); v.push(7393);
+    v.push(7415); v.push(7415);
+    v.push(12334); v.push(12335);
+}
+
+fn cn_spacing_ranges_c8(v: &Vec<i64>) {
+    v.push(42888); v.push(42888);
+    v.push(43043); v.push(43044);
+    v.push(43047); v.push(43047);
+    v.push(43136); v.push(43137);
+    v.push(43188); v.push(43203);
+    v.push(43346); v.push(43347);
+    v.push(43395); v.push(43395);
+    v.push(43444); v.push(43445);
+    v.push(43450); v.push(43451);
+    v.push(43454); v.push(43456);
+    v.push(43494); v.push(43494);
+    v.push(43567); v.push(43568);
+}
+
+fn cn_spacing_ranges_c9(v: &Vec<i64>) {
+    v.push(43571); v.push(43572);
+    v.push(43584); v.push(43586);
+    v.push(43643); v.push(43643);
+    v.push(43697); v.push(43697);
+    v.push(43701); v.push(43702);
+    v.push(43705); v.push(43709);
+    v.push(43712); v.push(43712);
+    v.push(43714); v.push(43714);
+    v.push(43739); v.push(43741);
+    v.push(44003); v.push(44004);
+    v.push(44006); v.push(44007);
+    v.push(44009); v.push(44010);
+}
+
+fn cn_spacing_ranges_c10(v: &Vec<i64>) {
+    v.push(44012); v.push(44012);
+    v.push(69635); v.push(69635);
+    v.push(69762); v.push(69762);
+    v.push(69808); v.push(69810);
+    v.push(69815); v.push(69816);
+    v.push(69891); v.push(69891);
+    v.push(70018); v.push(70018);
+    v.push(70067); v.push(70069);
+    v.push(70079); v.push(70080);
+    v.push(70082); v.push(70083);
+    v.push(70089); v.push(70089);
+    v.push(70094); v.push(70095);
+}
+
+fn cn_spacing_ranges_c11(v: &Vec<i64>) {
+    v.push(70188); v.push(70190);
+    v.push(70194); v.push(70195);
+    v.push(70197); v.push(70197);
+    v.push(70368); v.push(70370);
+    v.push(70402); v.push(70403);
+    v.push(70461); v.push(70462);
+    v.push(70463); v.push(70463);
+    v.push(70465); v.push(70472);
+    v.push(70475); v.push(70476);
+    v.push(70487); v.push(70487);
+    v.push(70493); v.push(70497);
+    v.push(70709); v.push(70711);
+}
+
+fn cn_spacing_ranges_c12(v: &Vec<i64>) {
+    v.push(70720); v.push(70721);
+    v.push(70725); v.push(70725);
+    v.push(70833); v.push(70834);
+    v.push(70841); v.push(70841);
+    v.push(70843); v.push(70846);
+    v.push(70849); v.push(70849);
+    v.push(71087); v.push(71089);
+    v.push(71096); v.push(71099);
+    v.push(71102); v.push(71102);
+    v.push(71105); v.push(71131);
+    v.push(71216); v.push(71218);
+    v.push(71227); v.push(71228);
+}
+
+fn cn_spacing_ranges_c13(v: &Vec<i64>) {
+    v.push(71230); v.push(71230);
+    v.push(71235); v.push(71235);
+    v.push(71245); v.push(71245);
+    v.push(71350); v.push(71350);
+    v.push(71424); v.push(71425);
+    v.push(71428); v.push(71428);
+    v.push(71456); v.push(71457);
+    v.push(71462); v.push(71462);
+    v.push(72203); v.push(72242);
+    v.push(72249); v.push(72250);
+    v.push(72255); v.push(72262);
+    v.push(72264); v.push(72266);
+}
+
+fn cn_spacing_ranges_c14(v: &Vec<i64>) {
+    v.push(72279); v.push(72280);
+    v.push(72284); v.push(72323);
+    v.push(72326); v.push(72329);
+    v.push(72343); v.push(72343);
+    v.push(72748); v.push(72751);
+    v.push(72766); v.push(72766);
+    v.push(72768); v.push(72773);
+    v.push(72784); v.push(72812);
+    v.push(72850); v.push(72850);
+    v.push(92981); v.push(92981);
+    v.push(94033); v.push(94078);
+    v.push(94099); v.push(94111);
+}
+
+fn cn_spacing_ranges_c15(v: &Vec<i64>) {
+    v.push(94179); v.push(94179);
+    v.push(113823); v.push(113823);
+    v.push(119141); v.push(119142);
+    v.push(119149); v.push(119154);
+}
+
+fn cn_spacing_ranges() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    cn_spacing_ranges_c0(&v);
+    cn_spacing_ranges_c1(&v);
+    cn_spacing_ranges_c2(&v);
+    cn_spacing_ranges_c3(&v);
+    cn_spacing_ranges_c4(&v);
+    cn_spacing_ranges_c5(&v);
+    cn_spacing_ranges_c6(&v);
+    cn_spacing_ranges_c7(&v);
+    cn_spacing_ranges_c8(&v);
+    cn_spacing_ranges_c9(&v);
+    cn_spacing_ranges_c10(&v);
+    cn_spacing_ranges_c11(&v);
+    cn_spacing_ranges_c12(&v);
+    cn_spacing_ranges_c13(&v);
+    cn_spacing_ranges_c14(&v);
+    cn_spacing_ranges_c15(&v);
+    return v;
+}
+
+fn cn_prepend_ranges_c0(v: &Vec<i64>) {
+    v.push(1536); v.push(1541);
+    v.push(1757); v.push(1757);
+    v.push(1807); v.push(1807);
+    v.push(2192); v.push(2193);
+    v.push(2274); v.push(2274);
+    v.push(3406); v.push(3406);
+    v.push(68102); v.push(68107);
+    v.push(68117); v.push(68117);
+    v.push(68152); v.push(68154);
+    v.push(68159); v.push(68159);
+    v.push(68325); v.push(68326);
+    v.push(69821); v.push(69821);
+}
+
+fn cn_prepend_ranges_c1(v: &Vec<i64>) {
+    v.push(69837); v.push(69837);
+    v.push(70080); v.push(70080);
+    v.push(70082); v.push(70085);
+    v.push(70089); v.push(70089);
+    v.push(70096); v.push(70096);
+    v.push(113824); v.push(113827);
+    v.push(119155); v.push(119162);
+}
+
+fn cn_prepend_ranges() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    cn_prepend_ranges_c0(&v);
+    cn_prepend_ranges_c1(&v);
+    return v;
+}
+
+fn cn_pict_ranges_c0(v: &Vec<i64>) {
+    v.push(169); v.push(169);
+    v.push(174); v.push(174);
+    v.push(8252); v.push(8252);
+    v.push(8265); v.push(8265);
+    v.push(8482); v.push(8482);
+    v.push(8505); v.push(8505);
+    v.push(8596); v.push(8601);
+    v.push(8617); v.push(8618);
+    v.push(8986); v.push(8987);
+    v.push(9000); v.push(9000);
+    v.push(9096); v.push(9096);
+    v.push(9167); v.push(9167);
+}
+
+fn cn_pict_ranges_c1(v: &Vec<i64>) {
+    v.push(9193); v.push(9203);
+    v.push(9208); v.push(9210);
+    v.push(9410); v.push(9410);
+    v.push(9642); v.push(9643);
+    v.push(9654); v.push(9654);
+    v.push(9664); v.push(9664);
+    v.push(9723); v.push(9726);
+    v.push(9728); v.push(10175);
+    v.push(10548); v.push(10549);
+    v.push(11013); v.push(11015);
+    v.push(11035); v.push(11036);
+    v.push(11088); v.push(11088);
+}
+
+fn cn_pict_ranges_c2(v: &Vec<i64>) {
+    v.push(11093); v.push(11093);
+    v.push(12336); v.push(12336);
+    v.push(12349); v.push(12349);
+    v.push(12951); v.push(12951);
+    v.push(12953); v.push(12953);
+    v.push(126976); v.push(129791);
+}
+
+fn cn_pict_ranges() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    cn_pict_ranges_c0(&v);
+    cn_pict_ranges_c1(&v);
+    cn_pict_ranges_c2(&v);
+    return v;
+}
+
+fn cn_wide_ranges_c0(v: &Vec<i64>) {
+    v.push(4352); v.push(4447);
+    v.push(8986); v.push(8987);
+    v.push(9001); v.push(9002);
+    v.push(9193); v.push(9196);
+    v.push(9200); v.push(9200);
+    v.push(9203); v.push(9203);
+    v.push(9725); v.push(9726);
+    v.push(9748); v.push(9749);
+    v.push(9800); v.push(9811);
+    v.push(9855); v.push(9855);
+    v.push(9875); v.push(9875);
+    v.push(9889); v.push(9889);
+}
+
+fn cn_wide_ranges_c1(v: &Vec<i64>) {
+    v.push(9898); v.push(9899);
+    v.push(9917); v.push(9918);
+    v.push(9924); v.push(9925);
+    v.push(9934); v.push(9934);
+    v.push(9940); v.push(9940);
+    v.push(9962); v.push(9962);
+    v.push(9970); v.push(9971);
+    v.push(9973); v.push(9973);
+    v.push(9978); v.push(9978);
+    v.push(9981); v.push(9981);
+    v.push(9989); v.push(9989);
+    v.push(9994); v.push(9995);
+}
+
+fn cn_wide_ranges_c2(v: &Vec<i64>) {
+    v.push(10024); v.push(10024);
+    v.push(10060); v.push(10060);
+    v.push(10062); v.push(10062);
+    v.push(10067); v.push(10069);
+    v.push(10071); v.push(10071);
+    v.push(10133); v.push(10135);
+    v.push(10160); v.push(10160);
+    v.push(10175); v.push(10175);
+    v.push(11035); v.push(11036);
+    v.push(11088); v.push(11088);
+    v.push(11093); v.push(11093);
+    v.push(11904); v.push(12350);
+}
+
+fn cn_wide_ranges_c3(v: &Vec<i64>) {
+    v.push(12353); v.push(13311);
+    v.push(13312); v.push(19903);
+    v.push(19968); v.push(40959);
+    v.push(40960); v.push(42191);
+    v.push(44032); v.push(55203);
+    v.push(63744); v.push(64255);
+    v.push(65040); v.push(65049);
+    v.push(65072); v.push(65106);
+    v.push(65108); v.push(65126);
+    v.push(65128); v.push(65131);
+    v.push(65280); v.push(65376);
+    v.push(65504); v.push(65510);
+}
+
+fn cn_wide_ranges_c4(v: &Vec<i64>) {
+    v.push(94176); v.push(94180);
+    v.push(94208); v.push(100343);
+    v.push(100352); v.push(101589);
+    v.push(101632); v.push(101640);
+    v.push(110576); v.push(110579);
+    v.push(110581); v.push(110587);
+    v.push(110589); v.push(110590);
+    v.push(110592); v.push(110930);
+    v.push(110948); v.push(110951);
+    v.push(110960); v.push(111355);
+    v.push(126980); v.push(126980);
+    v.push(127183); v.push(127183);
+}
+
+fn cn_wide_ranges_c5(v: &Vec<i64>) {
+    v.push(127374); v.push(127374);
+    v.push(127377); v.push(127386);
+    v.push(127488); v.push(127490);
+    v.push(127504); v.push(127547);
+    v.push(127552); v.push(127560);
+    v.push(127568); v.push(127569);
+    v.push(127584); v.push(127589);
+    v.push(127744); v.push(127776);
+    v.push(127789); v.push(127797);
+    v.push(127799); v.push(127868);
+    v.push(127870); v.push(127891);
+    v.push(127904); v.push(127946);
+}
+
+fn cn_wide_ranges_c6(v: &Vec<i64>) {
+    v.push(127951); v.push(127955);
+    v.push(127968); v.push(127984);
+    v.push(127988); v.push(127988);
+    v.push(127992); v.push(128062);
+    v.push(128064); v.push(128064);
+    v.push(128066); v.push(128252);
+    v.push(128255); v.push(128317);
+    v.push(128331); v.push(128334);
+    v.push(128336); v.push(128359);
+    v.push(128378); v.push(128378);
+    v.push(128405); v.push(128406);
+    v.push(128420); v.push(128420);
+}
+
+fn cn_wide_ranges_c7(v: &Vec<i64>) {
+    v.push(128507); v.push(128591);
+    v.push(128640); v.push(128709);
+    v.push(128716); v.push(128716);
+    v.push(128720); v.push(128722);
+    v.push(128725); v.push(128727);
+    v.push(128732); v.push(128735);
+    v.push(128747); v.push(128748);
+    v.push(128756); v.push(128764);
+    v.push(128992); v.push(129003);
+    v.push(129008); v.push(129008);
+    v.push(129292); v.push(129338);
+    v.push(129340); v.push(129349);
+}
+
+fn cn_wide_ranges_c8(v: &Vec<i64>) {
+    v.push(129351); v.push(129535);
+    v.push(129648); v.push(129652);
+    v.push(129656); v.push(129660);
+    v.push(129664); v.push(129670);
+    v.push(129680); v.push(129708);
+    v.push(129712); v.push(129722);
+    v.push(129728); v.push(129733);
+    v.push(129744); v.push(129753);
+    v.push(129760); v.push(129767);
+    v.push(129776); v.push(129782);
+    v.push(131072); v.push(196605);
+    v.push(196608); v.push(262141);
+}
+
+fn cn_wide_ranges() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    cn_wide_ranges_c0(&v);
+    cn_wide_ranges_c1(&v);
+    cn_wide_ranges_c2(&v);
+    cn_wide_ranges_c3(&v);
+    cn_wide_ranges_c4(&v);
+    cn_wide_ranges_c5(&v);
+    cn_wide_ranges_c6(&v);
+    cn_wide_ranges_c7(&v);
+    cn_wide_ranges_c8(&v);
+    return v;
+}
+
+// ---- Tui_util.string_width / take_width port (G282) ----
+
+struct CnDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn cn_decode_cont(s: Str, n: i64, j: i64) -> bool {
+    if j >= n { return false; };
+    let b: i64 = cn_byte_at(s, j);
+    return b >= 128 && b < 192;
+}
+
+// Tui_util.decode.
+fn cn_decode(s: Str, i: i64) -> CnDecode {
+    let n: i64 = cn_len(s);
+    let c: i64 = cn_byte_at(s, i);
+    if c < 128 { return CnDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && cn_decode_cont(s, n, i + 1) {
+        let cp: i64 = ((c & 31) << 6) | (cn_byte_at(s, i + 1) & 63);
+        return CnDecode { cp: cp, step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && cn_decode_cont(s, n, i + 1) && cn_decode_cont(s, n, i + 2) {
+        let b1: i64 = cn_byte_at(s, i + 1);
+        let ok: bool = true;
+        if c == 224 { ok = b1 >= 160; };
+        if c == 237 { ok = b1 < 160; };
+        if ok {
+            let cp: i64 = ((c & 15) << 12) | ((b1 & 63) << 6) | (cn_byte_at(s, i + 2) & 63);
+            return CnDecode { cp: cp, step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && cn_decode_cont(s, n, i + 1) && cn_decode_cont(s, n, i + 2) && cn_decode_cont(s, n, i + 3) {
+        let b1: i64 = cn_byte_at(s, i + 1);
+        let ok: bool = true;
+        if c == 240 { ok = b1 >= 144; };
+        if c == 244 { ok = b1 < 144; };
+        if ok {
+            let cp: i64 = ((c & 7) << 18) | ((b1 & 63) << 12) | ((cn_byte_at(s, i + 2) & 63) << 6) | (cn_byte_at(s, i + 3) & 63);
+            return CnDecode { cp: cp, step: 4 };
+        };
+    };
+    return CnDecode { cp: 65533, step: 1 };
+}
+
+struct CnCp {
+    cp: i64,
+    text: Str,
+}
+
+fn cn_replacement() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(191 as u8);
+    v.push(189 as u8);
+    return str_from_vec(v);
+}
+
+// Tui_util.codepoints.
+fn cn_codepoints(s: Str) -> Vec<CnCp> {
+    let out: Vec<CnCp> = Vec::new();
+    let n: i64 = cn_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let d: CnDecode = cn_decode(s, i);
+        let text: Str = cn_sub_range(s, i, d.step);
+        if d.cp == 65533 && d.step == 1 && cn_byte_at(s, i) >= 128 {
+            text = cn_replacement();
+        };
+        out.push(CnCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+// Tui_util.in_ranges (bisection over sorted pairs).
+fn cn_in_ranges(cp: i64, ranges: &Vec<i64>) -> bool {
+    let lo: i64 = 0;
+    let hi: i64 = len(ranges) / 2 - 1;
+    let found: bool = false;
+    while !found && lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let a: i64 = ranges[mid * 2];
+        let b: i64 = ranges[mid * 2 + 1];
+        if cp < a {
+            hi = mid - 1;
+        } else if cp > b {
+            lo = mid + 1;
+        } else {
+            found = true;
+        };
+    }
+    return found;
+}
+
+fn cn_is_extend(cp: i64) -> bool {
+    let r: Vec<i64> = cn_extend_ranges();
+    return cn_in_ranges(cp, &r);
+}
+
+fn cn_is_spacing_mark(cp: i64) -> bool {
+    let r: Vec<i64> = cn_spacing_ranges();
+    return cn_in_ranges(cp, &r);
+}
+
+fn cn_is_prepend(cp: i64) -> bool {
+    let r: Vec<i64> = cn_prepend_ranges();
+    return cn_in_ranges(cp, &r);
+}
+
+fn cn_is_pictographic(cp: i64) -> bool {
+    let r: Vec<i64> = cn_pict_ranges();
+    return cn_in_ranges(cp, &r);
+}
+
+fn cn_is_wide(cp: i64) -> bool {
+    let r: Vec<i64> = cn_wide_ranges();
+    return cn_in_ranges(cp, &r);
+}
+
+// Tui_util.is_control.
+fn cn_is_control(cp: i64) -> bool {
+    if cp < 32 && cp != 13 && cp != 10 { return true; };
+    if cp >= 127 && cp <= 159 { return true; };
+    if cp == 173 || cp == 1564 || cp == 6158 { return true; };
+    if cp == 8203 || (cp >= 8206 && cp <= 8207) { return true; };
+    if cp >= 8234 && cp <= 8238 { return true; };
+    if cp >= 8288 && cp <= 8292 { return true; };
+    if cp >= 8294 && cp <= 8303 { return true; };
+    if cp == 65279 || (cp >= 65520 && cp <= 65531) { return true; };
+    return false;
+}
+
+// Tui_util.is_virama.
+fn cn_is_virama(cp: i64) -> bool {
+    let v: Vec<i64> = Vec::new();
+    v.push(2381); v.push(2509); v.push(2637); v.push(2765); v.push(2881);
+    v.push(3021); v.push(3149); v.push(3277); v.push(3405); v.push(3530);
+    v.push(4153); v.push(6097); v.push(6099); v.push(6981); v.push(43339);
+    v.push(43456); v.push(43766); v.push(3769); v.push(3770); v.push(69817);
+    v.push(70003); v.push(70208); v.push(70273); v.push(71458); v.push(72263);
+    v.push(72927); v.push(92917);
+    return cn_i64_vec_contains(&v, cp);
+}
+
+// Tui_util.jamo_class: 0 Other, 1 L, 2 V, 3 T, 4 LV, 5 LVT.
+fn cn_jamo_class(cp: i64) -> i64 {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) { return 1; };
+    if (cp >= 4448 && cp <= 4607) || (cp >= 55216 && cp <= 55238) { return 2; };
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55291 && cp <= 55295) { return 3; };
+    if cp >= 44032 && cp <= 55203 {
+        if (cp - 44032) % 28 == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+
+fn cn_ri_run_before(cps: &Vec<CnCp>, i: i64) -> i64 {
+    let j: i64 = i - 1;
+    let count: i64 = 0;
+    let going: bool = true;
+    while going && j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            going = false;
+        };
+    }
+    return count;
+}
+
+fn cn_emoji_zwj_before(cps: &Vec<CnCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 8205 { return false; };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cn_is_extend(cp) {
+            j = j - 1;
+        } else {
+            return cn_is_pictographic(cp);
+        };
+    }
+    return false;
+}
+
+fn cn_break_before(cps: &Vec<CnCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 { return false; };
+    if prev == 13 || prev == 10 || cn_is_control(prev) { return true; };
+    if cp == 13 || cp == 10 || cn_is_control(cp) { return true; };
+    let jp: i64 = cn_jamo_class(prev);
+    let jc: i64 = cn_jamo_class(cp);
+    if jp == 1 && (jc == 1 || jc == 2 || jc == 4 || jc == 5) { return false; };
+    if (jp == 4 || jp == 2) && (jc == 2 || jc == 3) { return false; };
+    if (jp == 5 || jp == 3) && jc == 3 { return false; };
+    if cn_is_extend(cp) || cp == 8205 { return false; };
+    if cn_is_spacing_mark(cp) { return false; };
+    if cn_is_prepend(prev) { return false; };
+    if cn_is_virama(prev) || (cn_is_extend(prev) && i >= 2 && cn_is_virama(cps[i - 2].cp)) {
+        return false;
+    };
+    if cn_emoji_zwj_before(cps, i) && cn_is_pictographic(cp) { return false; };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 && cn_ri_run_before(cps, i) % 2 == 1 {
+        return false;
+    };
+    return true;
+}
+
+// Tui_util.graphemes.
+fn cn_graphemes(s: Str) -> Vec<Str> {
+    let cps: Vec<CnCp> = cn_codepoints(s);
+    let out: Vec<Str> = Vec::new();
+    let current: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(cps) {
+        if cn_break_before(&cps, i) && current.len > 0 {
+            out.push(current);
+            current = str_empty();
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if current.len > 0 {
+        out.push(current);
+    };
+    return out;
+}
+
+// Tui_util.cp_width.
+fn cn_cp_width(cp: i64) -> i64 {
+    if cp < 768 {
+        if cp == 0 || cn_is_control(cp) { return 0; };
+        return 1;
+    };
+    if cp >= 19968 && cp <= 40959 { return 2; };
+    if cp == 8205 || cp == 8204 || cn_is_control(cp) { return 0; };
+    if cn_is_extend(cp) { return 0; };
+    if cp >= 4448 && cp <= 4607 { return 0; };
+    if cn_is_wide(cp) { return 2; };
+    if cp == 10697 { return 2; };
+    return 1;
+}
+
+// Tui_util.grapheme_width.
+fn cn_grapheme_width(g: Str) -> i64 {
+    let cps: Vec<CnCp> = cn_codepoints(g);
+    let has_zwj: bool = false;
+    let has_keycap: bool = false;
+    let has_vs16: bool = false;
+    let has_ri: bool = false;
+    let has_pict: bool = false;
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if cp == 8205 { has_zwj = true; };
+        if cp == 8419 { has_keycap = true; };
+        if cp == 65039 { has_vs16 = true; };
+        if cp >= 127462 && cp <= 127487 { has_ri = true; };
+        if cn_is_pictographic(cp) { has_pict = true; };
+        sum = sum + cn_cp_width(cp);
+        i = i + 1;
+    }
+    if has_zwj { return 2; };
+    if has_keycap { return 2; };
+    if has_vs16 {
+        if has_pict { return 2; };
+        return sum;
+    };
+    if has_ri { return 2; };
+    return sum;
+}
+
+// Tui_util.strip_ansi.
+fn cn_strip_ansi(s: Str) -> Str {
+    let out: Str = str_empty();
+    let n: i64 = cn_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while !done && j < n {
+                let c: i64 = cn_byte_at(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while !done && j < n {
+                if cn_byte_at(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if cn_byte_at(s, j) == 27 && j + 1 < n && cn_byte_at(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else {
+            out = str_cat(out, cn_sub_range(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// Tui_util.string_width.
+fn cn_string_width(s: Str) -> i64 {
+    let n: i64 = cn_len(s);
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i < n {
+        if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while !done && j < n {
+                let c: i64 = cn_byte_at(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { return acc; };
+        } else if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while !done && j < n {
+                if cn_byte_at(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if cn_byte_at(s, j) == 27 && j + 1 < n && cn_byte_at(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { return acc; };
+        } else {
+            let d: CnDecode = cn_decode(s, i);
+            if d.cp == 8205 || d.cp == 8419 || d.cp == 65039 || (d.cp >= 127462 && d.cp <= 127487) {
+                let gs: Vec<Str> = cn_graphemes(cn_strip_ansi(s));
+                let total: i64 = 0;
+                let k: i64 = 0;
+                while k < len(gs) {
+                    total = total + cn_grapheme_width(gs[k]);
+                    k = k + 1;
+                }
+                return total;
+            };
+            acc = acc + cn_cp_width(d.cp);
+            i = i + d.step;
+        };
+    }
+    return acc;
+}
+
+// Tui_util.take_width.
+fn cn_take_width(s: Str, width: i64) -> Str {
+    if width <= 0 { return str_empty(); };
+    if cn_string_width(s) <= width { return s; };
+    let n: i64 = cn_len(s);
+    let out: Str = str_empty();
+    let used: i64 = 0;
+    let saw_escape: bool = false;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while !stopped && i < n {
+        if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n && !(cn_byte_at(s, j) >= 64 && cn_byte_at(s, j) <= 126) {
+                j = j + 1;
+            }
+            let stop: i64 = j + 1;
+            if stop > n { stop = n; };
+            out = str_cat(out, cn_sub_range(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else if cn_byte_at(s, i) == 27 && i + 1 < n && cn_byte_at(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            while j < n && cn_byte_at(s, j) != 7 && !(cn_byte_at(s, j) == 27 && j + 1 < n && cn_byte_at(s, j + 1) == 92) {
+                j = j + 1;
+            }
+            let stop: i64 = j + 1;
+            if j < n && cn_byte_at(s, j) == 27 { stop = j + 2; };
+            if stop > n { stop = n; };
+            out = str_cat(out, cn_sub_range(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n && cn_byte_at(s, j) != 27 {
+                j = j + 1;
+            }
+            let run: Str = cn_sub_range(s, i, j - i);
+            let gs: Vec<Str> = cn_graphemes(run);
+            let k: i64 = 0;
+            while k < len(gs) && !stopped {
+                let next: i64 = cn_string_width(gs[k]);
+                if used + next > width {
+                    stopped = true;
+                } else {
+                    out = str_cat(out, gs[k]);
+                    used = used + next;
+                };
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if saw_escape {
+        let esc: Vec<u8> = Vec::new();
+        esc.push(27 as u8);
+        esc.push(91 as u8);
+        esc.push(48 as u8);
+        esc.push(109 as u8);
+        out = str_cat(out, str_from_vec(esc));
+    };
+    return out;
+}
+
+// Tui.truncate.
+fn cn_truncate(width: i64, s: Str) -> Str {
+    if cn_string_width(s) <= width { return s; };
+    return cn_take_width(s, width);
+}
+
+// ---- Tui_dialog mirror (G281) ----
+//
+// The item/state shapes, make_item/create defaults,
+// group_order and the visible_options semantics reachable
+// from connect (create-time states: filter is always "",
+// so the fuzzy-filter branch is unreachable here) mirror
+// lib/tui_dialog.ml.
+
+enum CnDlgKind {
+    Commands,
+    Model,
+    Agent,
+    Sessions,
+}
+
+enum CnDlgSize {
+    Medium,
+    Large,
+    Xlarge,
+}
+
+struct CnDlgItem {
+    value: Str,
+    title: Str,
+    description: Option<Str>,
+    search_description: Option<Str>,
+    footer: Option<Str>,
+    search_footer: Option<Str>,
+    category: Option<Str>,
+    search_text: Str,
+    current: bool,
+    disabled: bool,
+    suggested: bool,
+    footer_danger: bool,
+    footer_selected_only: bool,
+    details: Vec<Str>,
+    detail: Option<Str>,
+    gutter: Option<Str>,
+    footer_warning: bool,
+    row_bg: Option<TtColor>,
+    row_fg: Option<TtColor>,
+}
+
+struct CnDialog {
+    kind: CnDlgKind,
+    title: Str,
+    title_placeholder: Str,
+    options: Vec<CnDlgItem>,
+    filter: Str,
+    selected: i64,
+    current: Option<Str>,
+    flat: bool,
+    filter_threshold_bits: u64,
+    size: CnDlgSize,
+    footer_actions: Vec<CnPair>,
+    footer_secondary: i64,
+    navigated: bool,
+    scroll_offset: i64,
+    scroll_reveal: bool,
+    description: Option<Str>,
+    search_in_title: bool,
+    render_filter: bool,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    empty_error: bool,
+    skip_filter: bool,
+    buttons: Vec<Str>,
+    footer_text: Option<Str>,
+    hide_list: bool,
+    centered: bool,
+    fit: bool,
+    new_designs: bool,
+    theme_bg: TtColor,
+    theme_fg: TtColor,
+    color_enabled: bool,
+}
+
+fn cn_dlg_item_clone(it: &CnDlgItem) -> CnDlgItem {
+    return CnDlgItem {
+        value: it.value,
+        title: it.title,
+        description: it.description,
+        search_description: it.search_description,
+        footer: it.footer,
+        search_footer: it.search_footer,
+        category: it.category,
+        search_text: it.search_text,
+        current: it.current,
+        disabled: it.disabled,
+        suggested: it.suggested,
+        footer_danger: it.footer_danger,
+        footer_selected_only: it.footer_selected_only,
+        details: cn_clone_strs(&it.details),
+        detail: it.detail,
+        gutter: it.gutter,
+        footer_warning: it.footer_warning,
+        row_bg: it.row_bg,
+        row_fg: it.row_fg,
+    };
+}
+
+// Tui_dialog.make_item with the arguments connect passes;
+// every other field takes the OCaml default.
+fn cn_dlg_make_item(
+    value: Str,
+    title: Str,
+    description: Option<Str>,
+    footer: Option<Str>,
+    category: Option<Str>,
+    search_text: Str,
+    current: bool,
+    disabled: bool,
+    footer_warning: bool,
+    gutter: Option<Str>,
+    row_bg: Option<TtColor>,
+    row_fg: Option<TtColor>
+) -> CnDlgItem {
+    return CnDlgItem {
+        value: value,
+        title: title,
+        description: description,
+        search_description: None,
+        footer: footer,
+        search_footer: None,
+        category: category,
+        search_text: search_text,
+        current: current,
+        disabled: disabled,
+        suggested: false,
+        footer_danger: false,
+        footer_selected_only: false,
+        details: Vec::new(),
+        detail: None,
+        gutter: gutter,
+        footer_warning: footer_warning,
+        row_bg: row_bg,
+        row_fg: row_fg,
+    };
+}
+
+fn cn_dlg_width(size: CnDlgSize) -> i64 {
+    return match size {
+        CnDlgSize::Medium => { 60 },
+        CnDlgSize::Large => { 88 },
+        CnDlgSize::Xlarge => { 116 }
+    };
+}
+
+fn cn_dlg_inset() -> i64 {
+    return 3;
+}
+
+// Tui_dialog.create with the arguments connect passes
+// (current is never passed, so selected starts at 0).
+fn cn_default_destructive(bg: &TtColor, fg: &TtColor) {
+    let d: TtTheme = tt_opencode_dark();
+    bg.r = d.background_action_destructive.focused.r;
+    bg.g = d.background_action_destructive.focused.g;
+    bg.b = d.background_action_destructive.focused.b;
+    bg.a = d.background_action_destructive.focused.a;
+    fg.r = d.text_action_destructive.focused.r;
+    fg.g = d.text_action_destructive.focused.g;
+    fg.b = d.text_action_destructive.focused.b;
+    fg.a = d.text_action_destructive.focused.a;
+}
+
+fn cn_dlg_create(
+    kind: CnDlgKind,
+    title: Str,
+    title_placeholder: Str,
+    options: &Vec<CnDlgItem>,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    footer_actions: &Vec<CnPair>,
+    render_filter: bool,
+    theme: &Option<TtTheme>,
+    color_enabled: Option<bool>
+) -> CnDialog {
+    // Only the destructive focused colors are observable
+    // through connect (account-item row colors and the
+    // dialog state); the full theme is rendering state
+    // (G281), so the dialog carries just those colors.
+    let theme_bg: TtColor = TtColor { r: 0, g: 0, b: 0, a: 0 };
+    let theme_fg: TtColor = TtColor { r: 0, g: 0, b: 0, a: 0 };
+    match theme {
+        Some(t) => {
+            theme_bg = t.background_action_destructive.focused;
+            theme_fg = t.text_action_destructive.focused;
+        },
+        None => {
+            cn_default_destructive(&theme_bg, &theme_fg);
+        }
+    }
+    let ce: bool = match color_enabled {
+        Some(v) => { v },
+        None => { true }
+    };
+    return CnDialog {
+        kind: kind,
+        title: title,
+        title_placeholder: title_placeholder,
+        options: cn_clone_items(options),
+        filter: str_empty(),
+        selected: 0,
+        current: None,
+        flat: false,
+        filter_threshold_bits: f64_to_bits(0.0),
+        size: CnDlgSize::Medium,
+        footer_actions: cn_clone_pairs(footer_actions),
+        footer_secondary: 0,
+        navigated: false,
+        scroll_offset: 0,
+        scroll_reveal: true,
+        description: None,
+        search_in_title: false,
+        render_filter: render_filter,
+        empty_view: empty_view,
+        no_match_view: no_match_view,
+        empty_error: false,
+        skip_filter: false,
+        buttons: Vec::new(),
+        footer_text: None,
+        hide_list: false,
+        centered: false,
+        fit: false,
+        new_designs: true,
+        theme_bg: theme_bg,
+        theme_fg: theme_fg,
+        color_enabled: ce,
+    };
+}
+
+fn cn_dlg_category_key(it: &CnDlgItem) -> Str {
+    return match it.category {
+        Some(c) => { c },
+        None => { str_empty() }
+    };
+}
+
+// Tui_dialog.group_order: categories in first-seen order,
+// items keep order within a category.
+fn cn_dlg_group_order(items: &Vec<CnDlgItem>) -> Vec<CnDlgItem> {
+    let order: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let cat: Str = cn_dlg_category_key(&items[i]);
+        if !cn_str_vec_contains(&order, cat) {
+            order.push(cat);
+        };
+        i = i + 1;
+    }
+    let out: Vec<CnDlgItem> = Vec::new();
+    let c: i64 = 0;
+    while c < len(order) {
+        let j: i64 = 0;
+        while j < len(items) {
+            if str_equal(cn_dlg_category_key(&items[j]), order[c]) {
+                out.push(cn_dlg_item_clone(&items[j]));
+            };
+            j = j + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+fn cn_dlg_is_setting_option(it: &CnDlgItem) -> bool {
+    return it.value.len > 8 && str_equal(cn_sub_range(it.value, 0, 8), cn_s("setting:"));
+}
+
+fn cn_dlg_suggested_rank(it: &CnDlgItem) -> i64 {
+    if str_equal(it.value, cn_s("session.list")) { return 0; };
+    if str_equal(it.value, cn_s("session.new")) { return 1; };
+    if str_equal(it.value, cn_s("model.list")) { return 2; };
+    if str_equal(it.value, cn_s("provider.connect")) { return 3; };
+    if str_equal(it.value, cn_s("opencode.settings")) { return 4; };
+    return 5;
+}
+
+fn cn_dlg_suggested_item(item: &CnDlgItem) -> CnDlgItem {
+    let it: CnDlgItem = cn_dlg_item_clone(item);
+    it.value = str_cat(cn_s("suggested:"), it.value);
+    it.category = Some(cn_s("Suggested"));
+    return it;
+}
+
+fn cn_dlg_commands_visible(enabled: &Vec<CnDlgItem>) -> Vec<CnDlgItem> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(enabled) {
+        if enabled[i].suggested {
+            idx.push(i);
+        };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let key: i64 = idx[a];
+        let kr: i64 = cn_dlg_suggested_rank(&enabled[key]);
+        let b: i64 = a - 1;
+        while b >= 0 && cn_dlg_suggested_rank(&enabled[idx[b]]) > kr {
+            idx[b + 1] = idx[b];
+            b = b - 1;
+        }
+        idx[b + 1] = key;
+        a = a + 1;
+    }
+    let out: Vec<CnDlgItem> = Vec::new();
+    let s: i64 = 0;
+    while s < len(idx) {
+        out.push(cn_dlg_suggested_item(&enabled[idx[s]]));
+        s = s + 1;
+    }
+    let j: i64 = 0;
+    while j < len(enabled) {
+        let it: CnDlgItem = cn_dlg_item_clone(&enabled[j]);
+        let session_row: bool = cn_opt_str_eq(it.category, Some(cn_s("Session")))
+            && it.value.len > 8
+            && str_equal(cn_sub_range(it.value, 0, 8), cn_s("session:"));
+        if !cn_dlg_is_setting_option(&it) && !session_row {
+            out.push(cn_dlg_item_clone(&it));
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+fn cn_dlg_visible_options(dialog: &CnDialog) -> Vec<CnDlgItem> {
+    let enabled: Vec<CnDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(dialog.options) {
+        if !dialog.options[i].disabled {
+            enabled.push(cn_dlg_item_clone(&dialog.options[i]));
+        };
+        i = i + 1;
+    }
+    if dialog.skip_filter || !dialog.render_filter {
+        return cn_dlg_group_order(&enabled);
+    };
+    if dialog.filter.len == 0 {
+        let base: Vec<CnDlgItem> = match dialog.kind {
+            CnDlgKind::Commands => { cn_dlg_commands_visible(&enabled) },
+            _ => { enabled }
+        };
+        return cn_dlg_group_order(&base);
+    };
+    return cn_dlg_group_order(&enabled);
+}
+
+fn cn_dlg_with_selected(dialog: &CnDialog, selected: i64) -> CnDialog {
+    let out: CnDialog = cn_dialog_clone(dialog);
+    out.selected = selected;
+    out.navigated = true;
+    return out;
+}
+
+// Integrations, methods, form fields and connections live
+// in catalog pools addressed by index. The SLA frontend
+// deep-copies aggregates inline at every transfer site, so
+// the nested OCaml record shape (integration -> methods ->
+// form fields) would blow the per-function instruction
+// budget; index pools keep every transfer small while the
+// observable behavior is unchanged.
+struct CnIntegration {
+    id: Str,
+    name: Str,
+    metadata_source: Option<Str>,
+    method_idx: Vec<i64>,
+    conn_idx: Vec<i64>,
+    experimental_status: Option<AuthStatus>,
+}
+
+struct CnCatalog {
+    integrations: Vec<CnIntegration>,
+    methods: Vec<CnMethod>,
+    fields: Vec<CnFormField>,
+    conns: Vec<AuthConnection>,
+    whens: Vec<CnWhen>,
+    pairs: Vec<CnPair>,
+}
+
+fn cn_integration_clone(item: &CnIntegration) -> CnIntegration {
+    return CnIntegration {
+        id: item.id,
+        name: item.name,
+        metadata_source: item.metadata_source,
+        method_idx: cn_clone_i64s(&item.method_idx),
+        conn_idx: cn_clone_i64s(&item.conn_idx),
+        experimental_status: cn_opt_status_clone(&item.experimental_status),
+    };
+}
+
+fn cn_clone_i64s(src: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_clone_opt_i64s(src: &Option<Vec<i64>>) -> Option<Vec<i64>> {
+    return match src {
+        Some(v) => { Some(cn_clone_i64s(&v)) },
+        None => { None }
+    };
+}
+
+fn cn_cat_new() -> CnCatalog {
+    return CnCatalog {
+        integrations: Vec::new(),
+        methods: Vec::new(),
+        fields: Vec::new(),
+        conns: Vec::new(),
+        whens: Vec::new(),
+        pairs: Vec::new(),
+    };
+}
+
+fn cn_cat_add_fields(cat: &CnCatalog, fields: &Vec<CnFormField>) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        idx.push(len(cat.fields));
+        cat.fields.push(cn_field_clone(&fields[i]));
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn cn_cat_add_methods(cat: &CnCatalog, methods: &Vec<CnMethod>) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(methods) {
+        idx.push(len(cat.methods));
+        cat.methods.push(cn_method_clone(&methods[i]));
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn cn_cat_add_conns(cat: &CnCatalog, conns: &Vec<AuthConnection>) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(conns) {
+        idx.push(len(cat.conns));
+        cat.conns.push(cn_conn_clone(&conns[i]));
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn cn_cat_add_integration(
+    cat: &CnCatalog,
+    id: Str,
+    name: Str,
+    metadata_source: Option<Str>,
+    experimental_status: Option<AuthStatus>,
+    method_idx: &Vec<i64>,
+    conn_idx: &Vec<i64>
+) -> i64 {
+    let idx: i64 = len(cat.integrations);
+    cat.integrations.push(CnIntegration {
+        id: id,
+        name: name,
+        metadata_source: metadata_source,
+        method_idx: cn_clone_i64s(method_idx),
+        conn_idx: cn_clone_i64s(conn_idx),
+        experimental_status: experimental_status,
+    });
+    return idx;
+}
+
+fn cn_methods_of(cat: &CnCatalog, item_idx: i64) -> Vec<CnMethod> {
+    let out: Vec<CnMethod> = Vec::new();
+    let item: &CnIntegration = &cat.integrations[item_idx];
+    let i: i64 = 0;
+    while i < len(item.method_idx) {
+        out.push(cn_method_clone(&cat.methods[item.method_idx[i]]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_conns_of(cat: &CnCatalog, item_idx: i64) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let item: &CnIntegration = &cat.integrations[item_idx];
+    let i: i64 = 0;
+    while i < len(item.conn_idx) {
+        out.push(cn_conn_clone(&cat.conns[item.conn_idx[i]]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_clone_strs(src: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_clone_pairs(src: &Vec<CnPair>) -> Vec<CnPair> {
+    let out: Vec<CnPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(CnPair { first: src[i].first, second: src[i].second });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_clone_whens(src: &Vec<CnWhen>) -> Vec<CnWhen> {
+    let out: Vec<CnWhen> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(CnWhen { key: src[i].key, op: src[i].op, value: json_t_clone(&src[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_clone_opt_json(src: &Option<JsonT>) -> Option<JsonT> {
+    return match src {
+        Some(v) => { Some(json_t_clone(&v)) },
+        None => { None }
+    };
+}
+
+fn cn_clone_items(src: &Vec<CnDlgItem>) -> Vec<CnDlgItem> {
+    let out: Vec<CnDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(cn_dlg_item_clone(&src[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_org_clone(o: &CnOrg) -> CnOrg {
+    return CnOrg { id: o.id, name: o.name };
+}
+
+fn cn_dialog_clone(d: &CnDialog) -> CnDialog {
+    return CnDialog {
+        kind: d.kind,
+        title: d.title,
+        title_placeholder: d.title_placeholder,
+        options: cn_clone_items(&d.options),
+        filter: d.filter,
+        selected: d.selected,
+        current: d.current,
+        flat: d.flat,
+        filter_threshold_bits: d.filter_threshold_bits,
+        size: d.size,
+        footer_actions: cn_clone_pairs(&d.footer_actions),
+        footer_secondary: d.footer_secondary,
+        navigated: d.navigated,
+        scroll_offset: d.scroll_offset,
+        scroll_reveal: d.scroll_reveal,
+        description: d.description,
+        search_in_title: d.search_in_title,
+        render_filter: d.render_filter,
+        empty_view: d.empty_view,
+        no_match_view: d.no_match_view,
+        empty_error: d.empty_error,
+        skip_filter: d.skip_filter,
+        buttons: cn_clone_strs(&d.buttons),
+        footer_text: d.footer_text,
+        hide_list: d.hide_list,
+        centered: d.centered,
+        fit: d.fit,
+        new_designs: d.new_designs,
+        theme_bg: d.theme_bg,
+        theme_fg: d.theme_fg,
+        color_enabled: d.color_enabled,
+    };
+}
+
+fn cn_of_auth_login(item: &CnIntegration) -> CnIntegration {
+    return cn_integration_clone(item);
+}
+
+fn cn_to_auth_login(item: &CnIntegration) -> CnIntegration {
+    return cn_integration_clone(item);
+}
+
+fn cn_priority_rank(id: Str) -> i64 {
+    if str_equal(id, cn_s("opencode")) { return 0; };
+    if str_equal(id, cn_s("opencode-go")) { return 1; };
+    if str_equal(id, cn_s("google-ai-plan")) { return 2; };
+    if str_equal(id, cn_s("openai")) { return 3; };
+    if str_equal(id, cn_s("anthropic")) { return 4; };
+    if str_equal(id, cn_s("claude-agent")) { return 5; };
+    if str_equal(id, cn_s("github-copilot")) { return 6; };
+    if str_equal(id, cn_s("google")) { return 7; };
+    return 99;
+}
+
+fn cn_in_priority(id: Str) -> bool {
+    return cn_priority_rank(id) != 99;
+}
+
+fn cn_listed_under(id: Str) -> Option<Str> {
+    if str_equal(id, cn_s("claude-agent")) { return Some(cn_s("anthropic")); };
+    return None;
+}
+
+fn cn_conn_is_credential(c: &AuthConnection) -> bool {
+    return match c {
+        AuthConnection::Credential(x) => { true },
+        AuthConnection::Env(x) => { false }
+    };
+}
+
+fn cn_conn_clone(c: &AuthConnection) -> AuthConnection {
+    return match c {
+        AuthConnection::Credential(x) => {
+            AuthConnection::Credential(AuthCredConn {
+                id: x.id,
+                label: x.label,
+                method_name: x.method_name,
+                status: cn_opt_status_clone(&x.status),
+                identity: x.identity,
+            })
+        },
+        AuthConnection::Env(x) => {
+            AuthConnection::Env(AuthEnvConn { name: x.name, status: x.status })
+        }
+    };
+}
+
+fn cn_credential_connections(cat: &CnCatalog, item_idx: i64) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let item: &CnIntegration = &cat.integrations[item_idx];
+    let i: i64 = 0;
+    while i < len(item.conn_idx) {
+        if cn_conn_is_credential(&cat.conns[item.conn_idx[i]]) {
+            out.push(cn_conn_clone(&cat.conns[item.conn_idx[i]]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_connection_summary(connections: &Vec<AuthConnection>) -> Str {
+    if len(connections) == 0 { return str_empty(); };
+    if len(connections) == 1 {
+        return match connections[0] {
+            AuthConnection::Credential(c) => { c.label },
+            AuthConnection::Env(e) => { str_cat(cn_s("$"), e.name) }
+        };
+    };
+    return str_cat(cn_i64_str(len(connections)), cn_s(" connections"));
+}
+
+fn cn_options_cmp(cat: &CnCatalog, a: i64, b: i64) -> i64 {
+    let ra: i64 = cn_priority_rank(cat.integrations[a].id);
+    let rb: i64 = cn_priority_rank(cat.integrations[b].id);
+    if ra != rb {
+        if ra < rb { return -1; };
+        return 1;
+    };
+    let by_name: i64 = cn_str_cmp(cat.integrations[a].name, cat.integrations[b].name);
+    if by_name != 0 { return by_name; };
+    return cn_str_cmp(cat.integrations[a].id, cat.integrations[b].id);
+}
+
+fn cn_sort_options(cat: &CnCatalog, idx: &Vec<i64>) -> Vec<i64> {
+    let sorted: Vec<i64> = cn_clone_i64s(idx);
+    let i: i64 = 1;
+    while i < len(sorted) {
+        let key: i64 = sorted[i];
+        let j: i64 = i - 1;
+        while j >= 0 && cn_options_cmp(cat, sorted[j], key) > 0 {
+            sorted[j + 1] = sorted[j];
+            j = j - 1;
+        }
+        sorted[j + 1] = key;
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn cn_options(cat: &CnCatalog) -> Vec<i64> {
+    let kept: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cat.integrations) {
+        let go_ok: bool = !str_equal(cat.integrations[i].id, cn_s("opencode-go"))
+            || len(cn_credential_connections(cat, i)) > 0;
+        if go_ok {
+            let hidden: bool = false;
+            let under: Option<Str> = cn_listed_under(cat.integrations[i].id);
+            let j: i64 = 0;
+            while j < len(cat.integrations) && !hidden {
+                if cn_opt_str_eq(under, Some(cat.integrations[j].id)) {
+                    hidden = true;
+                };
+                j = j + 1;
+            }
+            if !hidden {
+                kept.push(i);
+            };
+        };
+        i = i + 1;
+    }
+    return cn_sort_options(cat, &kept);
+}
+
+fn cn_visible(cat: &CnCatalog, integration_id: Option<Str>) -> Vec<i64> {
+    let opts: Vec<i64> = cn_options(cat);
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(opts) {
+        let keep: bool = match integration_id {
+            None => { !cn_opt_str_eq(cat.integrations[opts[i]].metadata_source, Some(cn_s("mcp"))) },
+            Some(id) => { str_equal(cat.integrations[opts[i]].id, id) }
+        };
+        if keep {
+            out.push(opts[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_members(cat: &CnCatalog, item_idx: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(item_idx);
+    let i: i64 = 0;
+    while i < len(cat.integrations) {
+        if cn_opt_str_eq(cn_listed_under(cat.integrations[i].id), Some(cat.integrations[item_idx].id)) {
+            out.push(i);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_connect_methods(cat: &CnCatalog, item_idx: i64) -> Vec<CnMethod> {
+    let methods: Vec<CnMethod> = cn_methods_of(cat, item_idx);
+    return cn_al_connect_methods(&methods);
+}
+
+struct CnChoice {
+    integration_id: Str,
+    meth: CnMethod,
+}
+
+fn cn_choice_clone(c: &CnChoice) -> CnChoice {
+    return CnChoice {
+        integration_id: c.integration_id,
+        meth: cn_method_clone(&c.meth),
+    };
+}
+
+fn cn_sort_choices(choices: &Vec<CnChoice>) -> Vec<CnChoice> {
+    let idx: Vec<i64> = Vec::new();
+    let n: i64 = 0;
+    while n < len(choices) {
+        idx.push(n);
+        n = n + 1;
+    }
+    let i: i64 = 1;
+    while i < len(idx) {
+        let key: i64 = idx[i];
+        let kr: i64 = cn_method_key_rank(&choices[key].meth);
+        let j: i64 = i - 1;
+        while j >= 0 && cn_method_key_rank(&choices[idx[j]].meth) > kr {
+            idx[j + 1] = idx[j];
+            j = j - 1;
+        }
+        idx[j + 1] = key;
+        i = i + 1;
+    }
+    let out: Vec<CnChoice> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        out.push(cn_choice_clone(&choices[idx[k]]));
+        k = k + 1;
+    }
+    return out;
+}
+
+fn cn_choices(cat: &CnCatalog, members: &Vec<i64>) -> Vec<CnChoice> {
+    let out: Vec<CnChoice> = Vec::new();
+    let i: i64 = 0;
+    while i < len(members) {
+        let methods: Vec<CnMethod> = cn_connect_methods(cat, members[i]);
+        let j: i64 = 0;
+        while j < len(methods) {
+            out.push(CnChoice {
+                integration_id: cat.integrations[members[i]].id,
+                meth: cn_method_clone(&methods[j]),
+            });
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return cn_sort_choices(&out);
+}
+
+fn cn_dialog_title() -> Str { return cn_s("Connect an integration"); }
+fn cn_empty_text() -> Str { return cn_s("No integrations available"); }
+fn cn_no_match_text() -> Str { return cn_s("No integrations found"); }
+fn cn_sign_in_required() -> Str { return cn_s("Sign in required →"); }
+fn cn_environment_only() -> Str { return cn_s("Environment only"); }
+
+enum CnRowAction {
+    Manage,
+    SelectMethod,
+}
+
+struct CnRow {
+    title: Str,
+    value: Str,
+    search_text: Str,
+    description: Option<Str>,
+    footer: Option<Str>,
+    footer_warning: bool,
+    category: Str,
+    disabled: bool,
+    gutter_check: bool,
+    action: CnRowAction,
+}
+
+fn cn_status_clone(s: &AuthStatus) -> AuthStatus {
+    return AuthStatus { message: s.message, url: s.url };
+}
+
+fn cn_opt_status_clone(s: &Option<AuthStatus>) -> Option<AuthStatus> {
+    return match s {
+        Some(v) => { Some(cn_status_clone(&v)) },
+        None => { None }
+    };
+}
+
+fn cn_conn_first_status(cat: &CnCatalog, item_idx: i64) -> Option<AuthStatus> {
+    let item: &CnIntegration = &cat.integrations[item_idx];
+    if len(item.conn_idx) == 0 {
+        return cn_opt_status_clone(&item.experimental_status);
+    };
+    let st: Option<AuthStatus> = match cat.conns[item.conn_idx[0]] {
+        AuthConnection::Credential(c) => { c.status },
+        AuthConnection::Env(e) => { e.status }
+    };
+    return match st {
+        Some(v) => { Some(cn_status_clone(&v)) },
+        None => { cn_opt_status_clone(&item.experimental_status) }
+    };
+}
+
+fn cn_row_status(cat: &CnCatalog, members: &Vec<i64>) -> Option<AuthStatus> {
+    let i: i64 = 0;
+    while i < len(members) {
+        let st: Option<AuthStatus> = cn_conn_first_status(cat, members[i]);
+        let some: bool = match st {
+            Some(v) => { true },
+            None => { false }
+        };
+        if some { return st; };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cn_row_of(cat: &CnCatalog, item_idx: i64) -> CnRow {
+    let item: &CnIntegration = &cat.integrations[item_idx];
+    let members: Vec<i64> = cn_members(cat, item_idx);
+    let choices: Vec<CnChoice> = cn_choices(cat, &members);
+    let credentials: Vec<AuthConnection> = Vec::new();
+    let connections: Vec<AuthConnection> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(members) {
+        let creds: Vec<AuthConnection> = cn_credential_connections(cat, members[mi]);
+        let ci: i64 = 0;
+        while ci < len(creds) {
+            credentials.push(cn_conn_clone(&creds[ci]));
+            ci = ci + 1;
+        }
+        let member_conns: Vec<AuthConnection> = cn_conns_of(cat, members[mi]);
+        let ai: i64 = 0;
+        while ai < len(member_conns) {
+            connections.push(cn_conn_clone(&member_conns[ai]));
+            ai = ai + 1;
+        }
+        mi = mi + 1;
+    }
+    let status: Option<AuthStatus> = cn_row_status(cat, &members);
+    let has_status: bool = match status {
+        Some(v) => { true },
+        None => { false }
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(item.id);
+    let ri: i64 = 1;
+    while ri < len(members) {
+        parts.push(cat.integrations[members[ri]].id);
+        parts.push(cat.integrations[members[ri]].name);
+        ri = ri + 1;
+    }
+    let footer: Option<Str> = None;
+    if has_status {
+        footer = Some(cn_sign_in_required());
+    } else {
+        let summary: Str = cn_connection_summary(&connections);
+        if summary.len != 0 {
+            footer = Some(summary);
+        };
+    };
+    let category: Str = cn_s("Services");
+    if cn_in_priority(item.id) { category = cn_s("Popular"); };
+    let action: CnRowAction = CnRowAction::SelectMethod;
+    if len(credentials) > 0 { action = CnRowAction::Manage; };
+    return CnRow {
+        title: item.name,
+        value: item.id,
+        search_text: cn_concat(cn_s(" "), parts),
+        description: if len(choices) == 0 { Some(cn_environment_only()) } else { None },
+        footer: footer,
+        footer_warning: has_status,
+        category: category,
+        disabled: len(choices) == 0 && len(credentials) == 0,
+        gutter_check: len(connections) > 0 && !has_status,
+        action: action,
+    };
+}
+
+fn cn_rows(cat: &CnCatalog, integration_id: Option<Str>) -> Vec<CnRow> {
+    let vis: Vec<i64> = cn_visible(cat, integration_id);
+    let out: Vec<CnRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(vis) {
+        out.push(cn_row_of(cat, vis[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_dialog_options(rows: &Vec<CnRow>) -> Vec<CnDlgItem> {
+    let options: Vec<CnDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        let gutter: Option<Str> = None;
+        if rows[i].gutter_check { gutter = Some(cn_s("✓")); };
+        options.push(cn_dlg_make_item(
+            rows[i].value,
+            rows[i].title,
+            rows[i].description,
+            rows[i].footer,
+            Some(rows[i].category),
+            rows[i].search_text,
+            false,
+            rows[i].disabled,
+            rows[i].footer_warning,
+            gutter,
+            None,
+            None
+        ));
+        i = i + 1;
+    }
+    return options;
+}
+
+fn cn_dialog(
+    cat: &CnCatalog,
+    integration_id: Option<Str>,
+    theme: Option<TtTheme>,
+    color_enabled: Option<bool>
+) -> CnDialog {
+    let rows: Vec<CnRow> = cn_rows(cat, integration_id);
+    let options: Vec<CnDlgItem> = cn_dialog_options(&rows);
+    let no_footer: Vec<CnPair> = Vec::new();
+    return cn_dlg_create(
+        CnDlgKind::Commands,
+        cn_dialog_title(),
+        cn_s("Search"),
+        &options,
+        Some(cn_empty_text()),
+        Some(cn_no_match_text()),
+        &no_footer,
+        true,
+        &theme,
+        color_enabled
+    );
+}
+
+fn cn_auto_connect_action(cat: &CnCatalog, item_idx: i64) -> CnRowAction {
+    let members: Vec<i64> = cn_members(cat, item_idx);
+    let i: i64 = 0;
+    while i < len(members) {
+        if len(cn_credential_connections(cat, members[i])) > 0 {
+            return CnRowAction::Manage;
+        };
+        i = i + 1;
+    }
+    return CnRowAction::SelectMethod;
+}
+
+fn cn_add_account_title() -> Str { return cn_s("Add account"); }
+fn cn_connected_accounts_category() -> Str { return cn_s("Connected accounts"); }
+fn cn_rename_title() -> Str { return cn_s("Rename account"); }
+fn cn_rename_placeholder() -> Str { return cn_s("Account name"); }
+fn cn_rename_key() -> Str { return cn_s("ctrl+r"); }
+fn cn_delete_key() -> Str { return cn_s("ctrl+d"); }
+fn cn_copy_key() -> Str { return cn_s("tab"); }
+fn cn_rename_action_title() -> Str { return cn_s("rename"); }
+
+fn cn_delete_action_title(new_designs: bool) -> Str {
+    if new_designs { return cn_s("remove account"); };
+    return cn_s("delete");
+}
+
+struct CnAccount {
+    member_id: Str,
+    credential_id: Str,
+    label: Str,
+    identity: Option<Str>,
+    status: Option<AuthStatus>,
+    active: bool,
+}
+
+fn cn_account_clone(a: &CnAccount) -> CnAccount {
+    return CnAccount {
+        member_id: a.member_id,
+        credential_id: a.credential_id,
+        label: a.label,
+        identity: a.identity,
+        status: cn_opt_status_clone(&a.status),
+        active: a.active,
+    };
+}
+
+// Connect.accounts.
+fn cn_accounts(cat: &CnCatalog, members: &Vec<i64>) -> Vec<CnAccount> {
+    let out: Vec<CnAccount> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(members) {
+        let creds: Vec<AuthConnection> = cn_credential_connections(cat, members[mi]);
+        let ci: i64 = 0;
+        while ci < len(creds) {
+            match creds[ci] {
+                AuthConnection::Credential(c) => {
+                    out.push(CnAccount {
+                        member_id: cat.integrations[members[mi]].id,
+                        credential_id: c.id,
+                        label: c.label,
+                        identity: c.identity,
+                        status: cn_opt_status_clone(&c.status),
+                        active: ci == 0,
+                    });
+                },
+                AuthConnection::Env(e) => {}
+            }
+            ci = ci + 1;
+        }
+        mi = mi + 1;
+    }
+    return out;
+}
+
+fn cn_adding_account(cat: &CnCatalog, members: &Vec<i64>, choices: &Vec<CnChoice>) -> bool {
+    if len(choices) == 0 { return false; };
+    let accounts: Vec<CnAccount> = cn_accounts(cat, members);
+    let i: i64 = 0;
+    while i < len(accounts) {
+        if cn_opt_str_is_some(accounts[i].identity) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cn_accounts_cmp(a: &CnAccount, b: &CnAccount) -> i64 {
+    let by_label: i64 = cn_str_cmp(a.label, b.label);
+    if by_label != 0 { return by_label; };
+    return cn_str_cmp(a.credential_id, b.credential_id);
+}
+
+// Connect.sorted_accounts.
+fn cn_sorted_accounts(cat: &CnCatalog, members: &Vec<i64>) -> Vec<CnAccount> {
+    let accounts: Vec<CnAccount> = cn_accounts(cat, members);
+    let idx: Vec<i64> = Vec::new();
+    let n: i64 = 0;
+    while n < len(accounts) {
+        idx.push(n);
+        n = n + 1;
+    }
+    let i: i64 = 1;
+    while i < len(idx) {
+        let key: i64 = idx[i];
+        let j: i64 = i - 1;
+        while j >= 0 && cn_accounts_cmp(&accounts[idx[j]], &accounts[key]) > 0 {
+            idx[j + 1] = idx[j];
+            j = j - 1;
+        }
+        idx[j + 1] = key;
+        i = i + 1;
+    }
+    let out: Vec<CnAccount> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        out.push(cn_account_clone(&accounts[idx[k]]));
+        k = k + 1;
+    }
+    return out;
+}
+
+fn cn_confirm_delete_title(delete_shortcut: Str, account: &CnAccount) -> Str {
+    return match account.identity {
+        Some(identity) => {
+            str_cat(str_cat(str_cat(cn_s("Press "), delete_shortcut), cn_s(" again to sign out of ")), identity)
+        },
+        None => {
+            str_cat(str_cat(cn_s("Press "), delete_shortcut), cn_s(" again to confirm"))
+        }
+    };
+}
+
+enum CnAccountAction {
+    OpenStatusUrl(Str),
+    Reconnect(Str),
+    Activate(Str),
+    AlreadyActive,
+}
+
+// Connect.account_select.
+fn cn_account_select(account: &CnAccount) -> CnAccountAction {
+    return match account.status {
+        Some(st) => {
+            match st.url {
+                Some(url) => { CnAccountAction::OpenStatusUrl(url) },
+                None => { CnAccountAction::Reconnect(account.member_id) }
+            }
+        },
+        None => {
+            if account.active {
+                CnAccountAction::AlreadyActive
+            } else {
+                CnAccountAction::Activate(account.credential_id)
+            }
+        }
+    };
+}
+
+fn cn_rename_hidden(selected: Str, identity: Option<Str>) -> bool {
+    return str_equal(selected, cn_s("add")) || cn_opt_str_is_some(identity);
+}
+
+fn cn_delete_hidden(selected: Str) -> bool {
+    return str_equal(selected, cn_s("add"));
+}
+
+// Connect.rename_label.
+fn cn_rename_label(value: Str) -> Option<Str> {
+    let label: Str = cn_trim(value);
+    if label.len == 0 { return None; };
+    return Some(label);
+}
+
+// Connect.disconnected_toast.
+fn cn_disconnected_toast(integration_name: Str, identity: Option<Str>) -> Str {
+    return match identity {
+        Some(id) => { str_cat(str_cat(cn_s("Signed out of "), id), cn_s(" everywhere")) },
+        None => { str_cat(cn_s("Disconnected "), integration_name) }
+    };
+}
+
+// ---- select / open method ----
+
+// Connect.method_title.
+fn cn_method_title(meth: &CnMethod) -> Str {
+    return match meth {
+        CnMethod::Key(k) => {
+            match k.label {
+                Some(label) => { label },
+                None => { cn_s("API key") }
+            }
+        },
+        CnMethod::OAuth(o) => { o.label },
+        CnMethod::Command(c) => { c.label },
+        CnMethod::External(e) => { e.label },
+        CnMethod::Env(e) => { cn_s("env") }
+    };
+}
+
+// Connect.method_value.
+fn cn_method_value(meth: &CnMethod) -> Str {
+    return match meth {
+        CnMethod::Key(k) => { cn_s("key") },
+        CnMethod::OAuth(o) => { o.id },
+        CnMethod::Command(c) => { c.id },
+        CnMethod::External(e) => { e.id },
+        CnMethod::Env(e) => { cn_s("env") }
+    };
+}
+
+fn cn_select_method_title(integration_name: Str) -> Str {
+    return str_cat(cn_s("Connect "), integration_name);
+}
+
+fn cn_accounts_default_selected(cat: &CnCatalog, members: &Vec<i64>, adding: bool) -> Str {
+    if adding { return cn_s("add"); };
+    let sorted: Vec<CnAccount> = cn_sorted_accounts(cat, members);
+    if len(sorted) > 0 { return sorted[0].credential_id; };
+    return cn_s("add");
+}
+
+fn cn_accounts_identity_of(cat: &CnCatalog, members: &Vec<i64>, selected: Str) -> Option<Str> {
+    let accounts: Vec<CnAccount> = cn_accounts(cat, members);
+    let i: i64 = 0;
+    while i < len(accounts) {
+        if str_equal(accounts[i].credential_id, selected) {
+            return accounts[i].identity;
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cn_account_item(
+    account: &CnAccount,
+    deleting: Option<Str>,
+    theme: &Option<TtTheme>
+) -> CnDlgItem {
+    let confirming: bool = cn_opt_str_eq(deleting, Some(account.credential_id));
+    let title: Str = account.label;
+    if confirming {
+        title = cn_confirm_delete_title(cn_delete_key(), account);
+    };
+    let row_bg: Option<TtColor> = None;
+    let row_fg: Option<TtColor> = None;
+    if confirming {
+        match theme {
+            Some(t) => {
+                row_bg = Some(t.background_action_destructive.focused);
+                row_fg = Some(t.text_action_destructive.focused);
+            },
+            None => {}
+        }
+    };
+    let has_status: bool = match account.status {
+        Some(v) => { true },
+        None => { false }
+    };
+    let footer: Option<Str> = None;
+    if has_status { footer = Some(cn_sign_in_required()); };
+    return cn_dlg_make_item(
+        account.credential_id,
+        title,
+        None,
+        footer,
+        Some(cn_connected_accounts_category()),
+        str_empty(),
+        account.active,
+        false,
+        has_status,
+        None,
+        row_bg,
+        row_fg
+    );
+}
+
+fn cn_push_add_item(options: &Vec<CnDlgItem>) {
+    options.push(cn_dlg_make_item(
+        cn_s("add"), cn_add_account_title(), None, None, None,
+        str_empty(), false, false, false, None, None, None
+    ));
+}
+
+fn cn_accounts_options(
+    sorted: &Vec<CnAccount>,
+    adding: bool,
+    deleting: Option<Str>,
+    theme: &Option<TtTheme>
+) -> Vec<CnDlgItem> {
+    let options: Vec<CnDlgItem> = Vec::new();
+    if adding {
+        cn_push_add_item(&options);
+    };
+    let i: i64 = 0;
+    while i < len(sorted) {
+        options.push(cn_account_item(&sorted[i], deleting, theme));
+        i = i + 1;
+    }
+    return options;
+}
+
+fn cn_accounts_dialog(
+    cat: &CnCatalog,
+    members: &Vec<i64>,
+    choices: &Vec<CnChoice>,
+    new_designs: bool,
+    deleting: Option<Str>,
+    selected: Option<Str>,
+    theme: Option<TtTheme>,
+    color_enabled: Option<bool>
+) -> CnDialog {
+    let title: Str = str_empty();
+    if len(members) > 0 {
+        title = cat.integrations[members[0]].name;
+    };
+    let adding: bool = cn_adding_account(cat, members, choices);
+    let sel: Str = match selected {
+        Some(s) => { s },
+        None => { cn_accounts_default_selected(cat, members, adding) }
+    };
+    let identity: Option<Str> = cn_accounts_identity_of(cat, members, sel);
+    let sorted: Vec<CnAccount> = cn_sorted_accounts(cat, members);
+    let options: Vec<CnDlgItem> = cn_accounts_options(&sorted, adding, deleting, &theme);
+    let footer_actions: Vec<CnPair> = Vec::new();
+    if !cn_rename_hidden(sel, identity) {
+        footer_actions.push(cn_pair(cn_rename_action_title(), cn_rename_key()));
+    };
+    if !cn_delete_hidden(sel) {
+        footer_actions.push(cn_pair(cn_delete_action_title(new_designs), cn_delete_key()));
+    };
+    let dialog: CnDialog = cn_dlg_create(
+        CnDlgKind::Commands,
+        title,
+        cn_s("Search"),
+        &options,
+        None,
+        None,
+        &footer_actions,
+        true,
+        &theme,
+        color_enabled
+    );
+    let visible: Vec<CnDlgItem> = cn_dlg_visible_options(&dialog);
+    let found: i64 = 0;
+    let vi: i64 = 0;
+    let searching: bool = true;
+    while searching && vi < len(visible) {
+        if str_equal(visible[vi].value, sel) {
+            found = vi;
+            searching = false;
+        } else {
+            vi = vi + 1;
+        };
+    }
+    return cn_dlg_with_selected(&dialog, found);
+}
+
+fn cn_method_options(choices: &Vec<CnChoice>) -> Vec<CnDlgItem> {
+    let options: Vec<CnDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(choices) {
+        let value: Str = str_cat(str_cat(choices[i].integration_id, cn_s("\n")), cn_method_value(&choices[i].meth));
+        options.push(cn_dlg_make_item(
+            value,
+            cn_method_title(&choices[i].meth),
+            None, None, None, str_empty(), false, false, false, None, None, None
+        ));
+        i = i + 1;
+    }
+    return options;
+}
+
+fn cn_method_dialog(
+    integration_name: Str,
+    choices: &Vec<CnChoice>,
+    new_designs: bool,
+    theme: Option<TtTheme>,
+    color_enabled: Option<bool>
+) -> CnDialog {
+    let options: Vec<CnDlgItem> = cn_method_options(choices);
+    let no_footer: Vec<CnPair> = Vec::new();
+    return cn_dlg_create(
+        CnDlgKind::Commands,
+        cn_select_method_title(integration_name),
+        cn_s("Search"),
+        &options,
+        None,
+        None,
+        &no_footer,
+        !new_designs,
+        &theme,
+        color_enabled
+    );
+}
+
+enum CnOpenAction {
+    OpenKey(CnChoice),
+    OpenOauth(CnChoice),
+    OpenCommand(CnChoice),
+    OpenExternal(CnChoice),
+}
+
+// Connect.open_action.
+fn cn_open_key(choice: &CnChoice) -> CnOpenAction {
+    return CnOpenAction::OpenKey(cn_choice_clone(choice));
+}
+
+fn cn_open_oauth(choice: &CnChoice) -> CnOpenAction {
+    return CnOpenAction::OpenOauth(cn_choice_clone(choice));
+}
+
+fn cn_open_command(choice: &CnChoice) -> CnOpenAction {
+    return CnOpenAction::OpenCommand(cn_choice_clone(choice));
+}
+
+fn cn_open_external(choice: &CnChoice) -> CnOpenAction {
+    return CnOpenAction::OpenExternal(cn_choice_clone(choice));
+}
+
+fn cn_open_action_a(choice: &CnChoice, tag: i64) -> CnOpenAction {
+    if tag == 1 {
+        return cn_open_oauth(choice);
+    };
+    return cn_open_key(choice);
+}
+
+fn cn_open_action_b(choice: &CnChoice, tag: i64) -> CnOpenAction {
+    if tag == 2 {
+        return cn_open_command(choice);
+    };
+    return cn_open_external(choice);
+}
+
+fn cn_open_action(choice: &CnChoice) -> CnOpenAction {
+    // Connect.open_action: Env methods open as key entry.
+    let tag: i64 = cn_method_tag(&choice.meth);
+    if tag == 2 || tag == 3 {
+        return cn_open_action_b(choice, tag);
+    };
+    return cn_open_action_a(choice, tag);
+}
+
+fn cn_key_placeholder() -> Str { return cn_s("API key"); }
+
+// Connect.key_title.
+fn cn_key_title(integration: &CnIntegration, meth: &CnMethod) -> Str {
+    return match meth {
+        CnMethod::Key(k) => {
+            match k.label {
+                Some(label) => { label },
+                None => { cn_select_method_title(integration.name) }
+            }
+        },
+        _ => { cn_select_method_title(integration.name) }
+    };
+}
+
+fn cn_key_submit(key: Str) -> Option<Str> {
+    if key.len == 0 { return None; };
+    return Some(key);
+}
+
+// ---- oauth / command / external attempts ----
+
+fn cn_starting_authorization() -> Str { return cn_s("Starting authorization…"); }
+fn cn_waiting_authorization() -> Str { return cn_s("Waiting for authorization…"); }
+fn cn_authorization_expired() -> Str { return cn_s("Authorization expired"); }
+fn cn_authentication_expired() -> Str { return cn_s("Authentication expired"); }
+fn cn_starting_command() -> Str { return cn_s("Starting command…"); }
+fn cn_waiting_command() -> Str { return cn_s("Waiting for command to finish…"); }
+fn cn_connecting_external() -> Str { return cn_s("Connecting…"); }
+fn cn_copied_to_clipboard() -> Str { return cn_s("Copied to clipboard"); }
+fn cn_could_not_open_browser() -> Str {
+    return cn_s("Could not open the browser. Copy the URL and continue manually.");
+}
+fn cn_poll_interval_ms() -> i64 { return 500; }
+
+enum CnAttemptMode {
+    Auto,
+    Code,
+}
+
+struct CnAttempt {
+    attempt_id: Str,
+    url: Str,
+    instructions: Str,
+    notice: Option<Str>,
+    mode: CnAttemptMode,
+    paste: bool,
+    expires_ms: i64,
+}
+
+enum CnAttemptStatus {
+    Pending(Option<Str>),
+    Complete,
+    Failed(Str),
+    Expired,
+}
+
+enum CnPollAction {
+    PollAgain,
+    PollConnected,
+    PollToastClose(Str),
+}
+
+// Connect.poll_step.
+fn cn_poll_step(oauth: bool, status: &CnAttemptStatus) -> CnPollAction {
+    return match status {
+        CnAttemptStatus::Pending(m) => { CnPollAction::PollAgain },
+        CnAttemptStatus::Complete => { CnPollAction::PollConnected },
+        CnAttemptStatus::Failed(message) => { CnPollAction::PollToastClose(message) },
+        CnAttemptStatus::Expired => {
+            if oauth {
+                CnPollAction::PollToastClose(cn_authorization_expired())
+            } else {
+                CnPollAction::PollToastClose(cn_authentication_expired())
+            }
+        }
+    };
+}
+
+// Connect.poll_error.
+fn cn_poll_error(now_ms: i64, expires_ms: i64, not_found: bool, message: Str) -> CnPollAction {
+    if not_found && now_ms < expires_ms { return CnPollAction::PollAgain; };
+    return CnPollAction::PollToastClose(message);
+}
+
+fn cn_is_code_char(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 48 && c <= 57);
+}
+
+// Connect.oauth_code.
+fn cn_oauth_code(instructions: Str) -> Option<Str> {
+    let len_v: i64 = cn_len(instructions);
+    let i: i64 = 0;
+    while i + 9 <= len_v {
+        if cn_is_code_char(cn_byte_at(instructions, i))
+            && cn_is_code_char(cn_byte_at(instructions, i + 1))
+            && cn_is_code_char(cn_byte_at(instructions, i + 2))
+            && cn_is_code_char(cn_byte_at(instructions, i + 3))
+            && cn_byte_at(instructions, i + 4) == 45
+            && cn_is_code_char(cn_byte_at(instructions, i + 5))
+            && cn_is_code_char(cn_byte_at(instructions, i + 6))
+            && cn_is_code_char(cn_byte_at(instructions, i + 7))
+            && cn_is_code_char(cn_byte_at(instructions, i + 8)) {
+            let tail: i64 = 9;
+            if i + 9 < len_v && cn_is_code_char(cn_byte_at(instructions, i + 9)) {
+                tail = 10;
+            };
+            return Some(cn_sub_range(instructions, i, tail));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cn_copy_value(attempt: &CnAttempt) -> Str {
+    return match cn_oauth_code(attempt.instructions) {
+        Some(code) => { code },
+        None => { attempt.url }
+    };
+}
+
+fn cn_copy_action_title(attempt: &CnAttempt) -> Str {
+    let has: bool = match cn_oauth_code(attempt.instructions) {
+        Some(code) => { true },
+        None => { false }
+    };
+    if has { return cn_s("copy code"); };
+    return cn_s("copy link");
+}
+
+fn cn_open_key(new_designs: bool) -> Str {
+    if new_designs { return cn_s("return"); };
+    return cn_s("o");
+}
+
+fn cn_copy_shortcut() -> Str { return cn_s("c"); }
+fn cn_code_placeholder() -> Str { return cn_s("Authorization code"); }
+fn cn_paste_placeholder() -> Str { return cn_s("Redirect URL"); }
+
+fn cn_paste_waiting_text() -> Str {
+    return cn_s("Waiting for authorization… Press enter to open the link. If the browser can't reach this machine, paste the URL it was redirected to.");
+}
+
+enum CnPasteSubmit {
+    Open,
+    Complete(Str),
+}
+
+// Connect.paste_submit.
+fn cn_paste_submit(value: Str) -> CnPasteSubmit {
+    let trimmed: Str = cn_trim(value);
+    if trimmed.len == 0 { return CnPasteSubmit::Open; };
+    return CnPasteSubmit::Complete(value);
+}
+
+fn cn_code_submit(code: Str) -> Option<Str> {
+    if code.len == 0 { return None; };
+    return Some(code);
+}
+
+fn cn_last_index_of(head: Str, width: i64, byte: i64) -> i64 {
+    let i: i64 = width - 1;
+    while i >= 0 {
+        if cn_byte_at(head, i) == byte { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+// Connect.link_rows.
+fn cn_link_rows(terminal_width: i64, url: Str) -> Vec<Str> {
+    let width: i64 = cn_dlg_width(CnDlgSize::Medium);
+    if terminal_width - 2 < width { width = terminal_width - 2; };
+    width = width - cn_dlg_inset() * 2;
+    if width < 1 { width = 1; };
+    let out: Vec<Str> = Vec::new();
+    if cn_len(url) <= width {
+        out.push(url);
+        return out;
+    };
+    let head: Str = cn_sub_range(url, 0, width);
+    let cut: i64 = cn_last_index_of(head, width, 47);
+    let cut_q: i64 = cn_last_index_of(head, width, 63);
+    if cut_q > cut { cut = cut_q; };
+    let cut_a: i64 = cn_last_index_of(head, width, 38);
+    if cut_a > cut { cut = cut_a; };
+    let at: i64 = width;
+    if cut > 0 && cut < width { at = cut + 1; };
+    out.push(cn_sub_range(url, 0, at));
+    out.push(cn_truncate(width, cn_sub_from(url, at)));
+    return out;
+}
+
+// ---- form answers ----
+
+enum CnFormPlanItem {
+    Default(i64),
+    Ask(i64),
+}
+
+// Connect.form_plan.
+fn cn_form_plan(cat: &CnCatalog, field_idx: &Vec<i64>, answer: &Vec<JsonTField>) -> Vec<CnFormPlanItem> {
+    let out: Vec<CnFormPlanItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(field_idx) {
+        if cn_al_field_active(cat, field_idx[i], answer) {
+            if !str_equal(cat.fields[field_idx[i]].field_type, cn_s("external")) && cat.fields[field_idx[i]].hidden {
+                out.push(CnFormPlanItem::Default(field_idx[i]));
+            } else {
+                out.push(CnFormPlanItem::Ask(field_idx[i]));
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct CnBoolOpt {
+    label: Str,
+    value: bool,
+}
+
+// Connect.boolean_options.
+fn cn_boolean_options(default_val: Option<JsonT>) -> Vec<CnBoolOpt> {
+    let out: Vec<CnBoolOpt> = Vec::new();
+    let is_false: bool = match default_val {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { !b },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    if is_false {
+        out.push(CnBoolOpt { label: cn_s("No"), value: false });
+        out.push(CnBoolOpt { label: cn_s("Yes"), value: true });
+    } else {
+        out.push(CnBoolOpt { label: cn_s("Yes"), value: true });
+        out.push(CnBoolOpt { label: cn_s("No"), value: false });
+    };
+    return out;
+}
+
+fn cn_opt_i64_is_some(v: Option<i64>) -> bool {
+    return match v {
+        Some(x) => { true },
+        None => { false }
+    };
+}
+
+fn cn_opt_i64_get(v: Option<i64>) -> i64 {
+    return match v {
+        Some(x) => { x },
+        None => { 0 }
+    };
+}
+
+fn cn_is_finite_bits(bits: u64) -> bool {
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+fn cn_is_integer_bits(bits: u64) -> bool {
+    if !cn_is_finite_bits(bits) { return false; };
+    let f: f64 = f64_from_bits(bits);
+    if f == 0.0 { return true; };
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 0 { return false; };
+    let e: i64 = (exp_field as i64) - 1023;
+    if e < 0 { return false; };
+    if e >= 52 { return true; };
+    let mantissa: u64 = (bits & 4503599627370495) | 4503599627370496;
+    let shift: u64 = (52 - e) as u64;
+    return (mantissa & ((1 << shift) - 1)) == 0;
+}
+
+fn cn_validate_string(cat: &CnCatalog, field: &CnFormField, value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JString(text) => {
+            if cn_opt_i64_is_some(field.min_length) && cn_len(text) < cn_opt_i64_get(field.min_length) {
+                return Some(str_cat(str_cat(cn_s("Must be at least "), cn_i64_str(cn_opt_i64_get(field.min_length))), cn_s(" characters")));
+            };
+            if cn_opt_i64_is_some(field.max_length) && cn_len(text) > cn_opt_i64_get(field.max_length) {
+                return Some(str_cat(str_cat(cn_s("Must be at most "), cn_i64_str(cn_opt_i64_get(field.max_length))), cn_s(" characters")));
+            };
+            let pat_bad: bool = match field.pattern {
+                Some(pattern) => {
+                    match cn_al_form_pattern_match(pattern, text) {
+                        Some(matched) => { !matched },
+                        None => { true }
+                    }
+                },
+                None => { false }
+            };
+            if pat_bad {
+                let pattern: Str = match field.pattern {
+                    Some(p) => { p },
+                    None => { str_empty() }
+                };
+                let invalid: bool = match cn_al_form_pattern_match(pattern, text) {
+                    None => { true },
+                    _ => { false }
+                };
+                if invalid {
+                    return Some(str_cat(cn_s("Invalid pattern: "), pattern));
+                };
+                return Some(str_cat(cn_s("Must match pattern: "), pattern));
+            };
+            if cn_opt_str_eq(field.fmt, Some(cn_s("email"))) && !cn_al_valid_email(text) {
+                return Some(cn_s("Expected an email address"));
+            };
+            if cn_opt_str_eq(field.fmt, Some(cn_s("uri"))) && !cn_al_form_valid_url(text) {
+                return Some(cn_s("Expected a URL"));
+            };
+            if cn_opt_str_eq(field.fmt, Some(cn_s("date"))) && !cn_al_valid_date(text) {
+                return Some(cn_s("Expected a date (YYYY-MM-DD)"));
+            };
+            if cn_opt_str_eq(field.fmt, Some(cn_s("date-time"))) && !cn_al_form_valid_date_time(text) {
+                return Some(cn_s("Expected a date and time"));
+            };
+            if len(field.options_idx) > 0 && !field.custom {
+                let found: bool = false;
+                let i: i64 = 0;
+                while i < len(field.options_idx) && !found {
+                    if str_equal(cat.pairs[field.options_idx[i]].first, text) { found = true; };
+                    i = i + 1;
+                }
+                if !found { return Some(cn_s("Select an available option")); };
+            };
+            None
+        },
+        _ => { Some(cn_s("Expected text")) }
+    };
+}
+
+fn cn_validate_number(field: &CnFormField, value: &JsonT) -> Option<Str> {
+    let bits_opt: Option<u64> = cn_json_as_float_bits(value);
+    return match bits_opt {
+        None => { Some(cn_s("Expected a number")) },
+        Some(bits) => {
+            if !cn_is_finite_bits(bits) { return Some(cn_s("Expected a number")); };
+            if str_equal(field.field_type, cn_s("integer")) && !cn_is_integer_bits(bits) {
+                return Some(cn_s("Expected an integer"));
+            };
+            let number: f64 = f64_from_bits(bits);
+            let below: bool = match field.minimum {
+                Some(min_bits) => { number < f64_from_bits(min_bits) },
+                None => { false }
+            };
+            if below {
+                let min_bits: u64 = match field.minimum {
+                    Some(b) => { b },
+                    None => { 0 }
+                };
+                return Some(str_cat(cn_s("Must be at least "), cn_format_g(f64_from_bits(min_bits))));
+            };
+            let above: bool = match field.maximum {
+                Some(max_bits) => { number > f64_from_bits(max_bits) },
+                None => { false }
+            };
+            if above {
+                let max_bits: u64 = match field.maximum {
+                    Some(b) => { b },
+                    None => { 0 }
+                };
+                return Some(str_cat(cn_s("Must be at most "), cn_format_g(f64_from_bits(max_bits))));
+            };
+            None
+        }
+    };
+}
+
+fn cn_validate_multiselect(cat: &CnCatalog, field: &CnFormField, value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JArray(items) => {
+            if cn_opt_i64_is_some(field.min_items) && len(items) < cn_opt_i64_get(field.min_items) {
+                return Some(str_cat(cn_s("Select at least "), cn_i64_str(cn_opt_i64_get(field.min_items))));
+            };
+            if cn_opt_i64_is_some(field.max_items) && len(items) > cn_opt_i64_get(field.max_items) {
+                return Some(str_cat(cn_s("Select at most "), cn_i64_str(cn_opt_i64_get(field.max_items))));
+            };
+            if !field.custom {
+                let bad: bool = false;
+                let i: i64 = 0;
+                while i < len(items) && !bad {
+                    let found: bool = false;
+                    let j: i64 = 0;
+                    while j < len(field.options_idx) && !found {
+                        let want: JsonT = cn_jstr(cat.pairs[field.options_idx[j]].first);
+                        if cn_json_equal(&want, &items[i]) {
+                            found = true;
+                        };
+                        j = j + 1;
+                    }
+                    if !found { bad = true; };
+                    i = i + 1;
+                }
+                if bad { return Some(cn_s("Select only available options")); };
+            };
+            None
+        },
+        _ => { Some(cn_s("Expected selections")) }
+    };
+}
+
+fn cn_value_is_empty_string_or_array(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JString(s) => { s.len == 0 },
+        JsonT::JArray(items) => { len(items) == 0 },
+        _ => { false }
+    };
+}
+
+// Connect.form_validate_value.
+fn cn_form_validate_value(cat: &CnCatalog, field_idx: i64, value: Option<JsonT>) -> Option<Str> {
+    let field: &CnFormField = &cat.fields[field_idx];
+    return match value {
+        None => {
+            if field.required { Some(cn_s("Answer required")) } else { None }
+        },
+        Some(v) => {
+            if field.required && cn_value_is_empty_string_or_array(&v) {
+                if str_equal(field.field_type, cn_s("multiselect")) {
+                    return Some(cn_s("Select at least one option"));
+                };
+                return Some(cn_s("Answer required"));
+            };
+            if str_equal(field.field_type, cn_s("string")) {
+                return cn_validate_string(cat, field, &v);
+            };
+            if str_equal(field.field_type, cn_s("number")) || str_equal(field.field_type, cn_s("integer")) {
+                return cn_validate_number(field, &v);
+            };
+            if str_equal(field.field_type, cn_s("boolean")) {
+                return match v {
+                    JsonT::JBool(b) => { None },
+                    _ => { Some(cn_s("Expected yes or no")) }
+                };
+            };
+            if str_equal(field.field_type, cn_s("multiselect")) {
+                return cn_validate_multiselect(cat, field, &v);
+            };
+            None
+        }
+    };
+}
+
+fn cn_form_text_initial(field: &CnFormField) -> Str {
+    return match field.default_val {
+        Some(v) => {
+            match v {
+                JsonT::JString(text) => { text },
+                JsonT::JNumber(text) => { text },
+                JsonT::JBool(b) => {
+                    if b { cn_s("true") } else { cn_s("false") }
+                },
+                _ => { str_empty() }
+            }
+        },
+        None => { str_empty() }
+    };
+}
+
+// Connect.form_custom_initial.
+fn cn_form_custom_initial(cat: &CnCatalog, field_idx: i64) -> Str {
+    let field: &CnFormField = &cat.fields[field_idx];
+    let dv: Option<JsonT> = cn_clone_opt_json(&field.default_val);
+    return match dv {
+        Some(v) => {
+            match v {
+                JsonT::JString(text) => {
+                    if str_equal(field.field_type, cn_s("string")) && len(field.options_idx) > 0 && field.custom {
+                        let found: bool = false;
+                        let i: i64 = 0;
+                        while i < len(field.options_idx) && !found {
+                            if str_equal(cat.pairs[field.options_idx[i]].first, text) { found = true; };
+                            i = i + 1;
+                        }
+                        if !found { return text; };
+                    };
+                    str_empty()
+                },
+                _ => { str_empty() }
+            }
+        },
+        None => { str_empty() }
+    };
+}
+
+fn cn_form_selected_initial(cat: &CnCatalog, field_idx: i64) -> i64 {
+    let field: &CnFormField = &cat.fields[field_idx];
+    let dv: Option<JsonT> = cn_clone_opt_json(&field.default_val);
+    if str_equal(field.field_type, cn_s("boolean")) {
+        return match dv {
+            Some(v) => {
+                match v {
+                    JsonT::JBool(want) => {
+                        let options: Vec<CnBoolOpt> = cn_boolean_options(Some(JsonT::JBool(want)));
+                        let i: i64 = 0;
+                        while i < len(options) {
+                            if options[i].value == want { return i; };
+                            i = i + 1;
+                        }
+                        0
+                    },
+                    _ => { 0 }
+                }
+            },
+            None => { 0 }
+        };
+    };
+    if str_equal(field.field_type, cn_s("string")) && len(field.options_idx) > 0 {
+        return match dv {
+            Some(v) => {
+                match v {
+                    JsonT::JString(text) => {
+                        let i: i64 = 0;
+                        while i < len(field.options_idx) {
+                            if str_equal(cat.pairs[field.options_idx[i]].first, text) { return i; };
+                            i = i + 1;
+                        }
+                        if field.custom { len(field.options_idx) } else { 0 }
+                    },
+                    _ => { 0 }
+                }
+            },
+            None => { 0 }
+        };
+    };
+    return 0;
+}
+
+fn cn_form_multi_initial(field: &CnFormField) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match field.default_val {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match items[i] {
+                            JsonT::JString(text) => { out.push(text); },
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn cn_skip_title() -> Str { return cn_s("Skip"); }
+fn cn_type_your_own_title() -> Str { return cn_s("Type your own answer"); }
+fn cn_continue_title() -> Str { return cn_s("Continue"); }
+
+fn cn_open_link_title(opened: bool) -> Str {
+    if opened { return cn_s("Open link again"); };
+    return cn_s("Open link");
+}
+
+fn cn_i_finished_title() -> Str { return cn_s("I finished"); }
+fn cn_opening_link() -> Str { return cn_s("Opening link…"); }
+
+fn cn_external_finished_enabled(opened: bool) -> bool {
+    return opened;
+}
+
+// ---- connected ----
+
+// Connect.connected_toast.
+fn cn_connected_toast(cat: &CnCatalog, integration_name: Str, before_ids: &Vec<Str>, updated: Option<i64>) -> Str {
+    let added_label: Option<Str> = None;
+    match updated {
+        Some(idx) => {
+            let creds: Vec<AuthConnection> = cn_credential_connections(cat, idx);
+            let i: i64 = 0;
+            let searching: bool = true;
+            while searching && i < len(creds) {
+                match creds[i] {
+                    AuthConnection::Credential(c) => {
+                        if !cn_str_vec_contains(before_ids, c.id) {
+                            added_label = Some(c.label);
+                            searching = false;
+                        };
+                    },
+                    AuthConnection::Env(e) => {}
+                }
+                i = i + 1;
+            }
+        },
+        None => {}
+    }
+    let who: Str = str_empty();
+    match added_label {
+        Some(label) => {
+            let prefixed: bool = label.len >= integration_name.len
+                && str_equal(cn_sub_range(label, 0, cn_len(integration_name)), integration_name);
+            if !prefixed {
+                who = str_cat(cn_s(" as "), label);
+            };
+        },
+        None => {}
+    }
+    return str_cat(str_cat(cn_s("Connected "), integration_name), who);
+}
+
+fn cn_connected_sync() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cn_s("integration"));
+    v.push(cn_s("model"));
+    v.push(cn_s("provider"));
+    return v;
+}
+
+struct CnModelRef {
+    provider_id: Str,
+    status: Str,
+}
+
+// Connect.has_connected_provider.
+fn cn_has_connected_provider(
+    cat: &CnCatalog,
+    provider_ids: &Vec<Str>,
+    models: &Vec<CnModelRef>
+) -> bool {
+    let i: i64 = 0;
+    while i < len(cat.integrations) {
+        if len(cat.integrations[i].conn_idx) > 0 { return true; };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(models) {
+        if !str_equal(models[j].provider_id, cn_s("opencode"))
+            && !str_equal(models[j].status, cn_s("deprecated"))
+            && cn_str_vec_contains(provider_ids, models[j].provider_id) {
+            return true;
+        };
+        j = j + 1;
+    }
+    return false;
+}
+
+fn cn_connect_suggested(
+    cat: &CnCatalog,
+    provider_ids: &Vec<Str>,
+    models: &Vec<CnModelRef>
+) -> bool {
+    return !cn_has_connected_provider(cat, provider_ids, models);
+}
+
+fn cn_console_default_server() -> Str { return cn_s("https://opencode.ai/console"); }
+fn cn_console_client_id() -> Str { return cn_s("opencode-cli"); }
+fn cn_console_method_id() -> Str { return cn_s("device"); }
+fn cn_console_method_label() -> Str { return cn_s("OpenCode account"); }
+fn cn_console_key_label() -> Str { return cn_s("API key (service account)"); }
+fn cn_console_integration_id() -> Str { return cn_s("opencode"); }
+fn cn_console_integration_name() -> Str { return cn_s("OpenCode"); }
+
+fn cn_console_env() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cn_s("OPENCODE_API_KEY"));
+    return v;
+}
+
+fn cn_console_config_path() -> Str { return cn_s("/api/v2/config"); }
+fn cn_console_poll_interval_ms() -> i64 { return 300000; }
+fn cn_console_poll_jitter_ms() -> i64 { return 60000; }
+fn cn_console_revoke_timeout_ms() -> i64 { return 5000; }
+fn cn_console_signed_out_message() -> Str { return cn_s("Reconnect OpenCode Console to continue"); }
+
+fn cn_console_sso_message(organization: Option<Str>) -> Str {
+    let org: Str = match organization {
+        Some(o) => { o },
+        None => { cn_s("your OpenCode Console organization") }
+    };
+    return str_cat(str_cat(cn_s("Sign in with SSO again to use "), org), str_empty());
+}
+
+fn cn_server_fail(message: Str) -> Result<Str, Str> {
+    return Err(str_cat(cn_s("Invalid OpenCode server URL: "), message));
+}
+
+// Connect.normalize_server.
+fn cn_normalize_server(input: Str) -> Result<Str, Str> {
+    let len_v: i64 = cn_len(input);
+    let scheme_end: i64 = -1;
+    let i: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        if i + 2 >= len_v {
+            scanning = false;
+        } else if str_equal(cn_sub_range(input, i, 3), cn_s("://")) {
+            scheme_end = i;
+            scanning = false;
+        } else {
+            i = i + 1;
+        };
+    }
+    if scheme_end < 0 { return cn_server_fail(cn_s("Invalid URL")); };
+    let scheme: Str = cn_sub_range(input, 0, scheme_end);
+    if !str_equal(scheme, cn_s("http")) && !str_equal(scheme, cn_s("https")) {
+        return cn_server_fail(cn_s("expected HTTP(S)"));
+    };
+    let rest: Str = cn_sub_from(input, scheme_end + 3);
+    let slash: i64 = str_find_byte(rest, 0, 47);
+    let authority: Str = rest;
+    let path: Str = str_empty();
+    if slash >= 0 {
+        authority = cn_sub_range(rest, 0, slash);
+        path = cn_sub_from(rest, slash);
+    };
+    if authority.len == 0 { return cn_server_fail(cn_s("Invalid URL")); };
+    let plen: i64 = cn_len(path);
+    while plen > 0 && cn_byte_at(path, plen - 1) == 47 {
+        plen = plen - 1;
+    }
+    path = cn_sub_range(path, 0, plen);
+    return Ok(str_cat(str_cat(str_cat(scheme, cn_s("://")), authority), path));
+}
+
+fn cn_meta_string(metadata: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    return match json_find_in_fields(key, metadata) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+// Connect.console_server.
+fn cn_console_server(metadata: &Vec<JsonTField>) -> Str {
+    let server: Str = match cn_meta_string(metadata, cn_s("server")) {
+        Some(v) => { v },
+        None => { cn_console_default_server() }
+    };
+    let legacy: Str = cn_s("https://console.opencode.ai");
+    if server.len >= legacy.len
+        && str_equal(cn_sub_range(server, 0, cn_len(legacy)), legacy)
+        && (server.len == legacy.len || cn_byte_at(server, cn_len(legacy)) == 47) {
+        return str_cat(cn_console_default_server(), cn_sub_from(server, cn_len(legacy)));
+    };
+    return server;
+}
+
+// Connect.console_headers.
+fn cn_console_headers(access: Str, metadata: &Vec<JsonTField>) -> Vec<CnPair> {
+    let out: Vec<CnPair> = Vec::new();
+    out.push(cn_pair(cn_s("authorization"), str_cat(cn_s("Bearer "), access)));
+    match cn_meta_string(metadata, cn_s("orgID")) {
+        Some(org_id) => { out.push(cn_pair(cn_s("x-org-id"), org_id)); },
+        None => {}
+    }
+    return out;
+}
+
+struct CnRequest {
+    url: Str,
+    body: JsonT,
+}
+
+// Connect.console_device_code_request.
+fn cn_console_device_code_request(server: Str) -> CnRequest {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cn_jfield(cn_s("client_id"), cn_jstr(cn_console_client_id())));
+    fields.push(cn_jfield(cn_s("supports_org_scope"), JsonT::JBool(true)));
+    return CnRequest {
+        url: str_cat(server, cn_s("/auth/device/code")),
+        body: JsonT::JObject(fields),
+    };
+}
+
+fn cn_console_instructions(user_code: Str) -> Str {
+    return str_cat(cn_s("Enter code: "), user_code);
+}
+
+// Connect.console_verification_url.
+fn cn_console_verification_url(server: Str, verification_uri_complete: Str) -> Result<Str, Str> {
+    let uri: Str = verification_uri_complete;
+    let absolute: Str = uri;
+    let is_absolute: bool = false;
+    if uri.len >= 7 && str_equal(cn_sub_range(uri, 0, 7), cn_s("http://")) {
+        is_absolute = true;
+    };
+    if uri.len >= 8 && str_equal(cn_sub_range(uri, 0, 8), cn_s("https://")) {
+        is_absolute = true;
+    };
+    if !is_absolute {
+        absolute = str_cat(str_cat(server, cn_s("/")), uri);
+    };
+    return match cn_normalize_server(absolute) {
+        Ok(v) => { Ok(absolute) },
+        Err(e) => { Err(cn_s("Invalid device verification URL: expected HTTP(S)")) }
+    };
+}
+
+enum CnDevicePollInput {
+    Token,
+    Error(Str),
+}
+
+enum CnDevicePoll {
+    DevicePending,
+    DeviceSlowDown,
+    DeviceFailed(Str),
+    DeviceToken,
+}
+
+// Connect.device_poll_step.
+fn cn_device_poll_step(input: &CnDevicePollInput) -> CnDevicePoll {
+    return match input {
+        CnDevicePollInput::Token => { CnDevicePoll::DeviceToken },
+        CnDevicePollInput::Error(error) => {
+            if str_equal(error, cn_s("authorization_pending")) {
+                CnDevicePoll::DevicePending
+            } else if str_equal(error, cn_s("slow_down")) {
+                CnDevicePoll::DeviceSlowDown
+            } else {
+                CnDevicePoll::DeviceFailed(str_cat(cn_s("Device authorization failed: "), error))
+            }
+        }
+    };
+}
+
+fn cn_device_next_interval_ms(interval_ms: i64, poll: &CnDevicePoll) -> i64 {
+    return match poll {
+        CnDevicePoll::DeviceSlowDown => { interval_ms + 5000 },
+        _ => { interval_ms }
+    };
+}
+
+// Connect.console_device_token_request.
+fn cn_console_device_token_request(server: Str, device_code: Str) -> CnRequest {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cn_jfield(cn_s("grant_type"), cn_jstr(cn_s("urn:ietf:params:oauth:grant-type:device_code"))));
+    fields.push(cn_jfield(cn_s("device_code"), cn_jstr(device_code)));
+    fields.push(cn_jfield(cn_s("client_id"), cn_jstr(cn_console_client_id())));
+    return CnRequest {
+        url: str_cat(server, cn_s("/auth/device/token")),
+        body: JsonT::JObject(fields),
+    };
+}
+
+// Connect.console_refresh_request.
+fn cn_console_refresh_request(server: Str, refresh: Str) -> CnRequest {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cn_jfield(cn_s("grant_type"), cn_jstr(cn_s("refresh_token"))));
+    fields.push(cn_jfield(cn_s("refresh_token"), cn_jstr(refresh)));
+    fields.push(cn_jfield(cn_s("client_id"), cn_jstr(cn_console_client_id())));
+    return CnRequest {
+        url: str_cat(server, cn_s("/auth/device/token")),
+        body: JsonT::JObject(fields),
+    };
+}
+
+struct CnRevokeRequest {
+    url: Str,
+    params: Vec<CnPair>,
+}
+
+// Connect.console_revoke_request.
+fn cn_console_revoke_request(server: Str, refresh: Str) -> CnRevokeRequest {
+    let params: Vec<CnPair> = Vec::new();
+    params.push(cn_pair(cn_s("token"), refresh));
+    params.push(cn_pair(cn_s("token_type_hint"), cn_s("refresh_token")));
+    params.push(cn_pair(cn_s("client_id"), cn_console_client_id()));
+    return CnRevokeRequest {
+        url: str_cat(server, cn_s("/auth/oauth/revoke")),
+        params: params,
+    };
+}
+
+struct CnOrg {
+    id: Str,
+    name: Str,
+}
+
+fn cn_orgs_cmp(a: &CnOrg, b: &CnOrg) -> i64 {
+    let by_name: i64 = cn_str_cmp(a.name, b.name);
+    if by_name != 0 { return by_name; };
+    return cn_str_cmp(a.id, b.id);
+}
+
+// Connect.console_choose_org.
+fn cn_console_choose_org(org_id: Option<Str>, orgs: &Vec<CnOrg>) -> Result<Option<CnOrg>, Str> {
+    return match org_id {
+        Some(id) => {
+            let i: i64 = 0;
+            while i < len(orgs) {
+                if str_equal(orgs[i].id, id) {
+                    return Ok(Some(cn_org_clone(&orgs[i])));
+                };
+                i = i + 1;
+            }
+            Err(str_cat(cn_s("OpenCode organization not found: "), id))
+        },
+        None => {
+            let idx: Vec<i64> = Vec::new();
+            let n: i64 = 0;
+            while n < len(orgs) {
+                idx.push(n);
+                n = n + 1;
+            }
+            let a: i64 = 1;
+            while a < len(idx) {
+                let key: i64 = idx[a];
+                let b: i64 = a - 1;
+                while b >= 0 && cn_orgs_cmp(&orgs[idx[b]], &orgs[key]) > 0 {
+                    idx[b + 1] = idx[b];
+                    b = b - 1;
+                }
+                idx[b + 1] = key;
+                a = a + 1;
+            }
+            if len(idx) == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(cn_org_clone(&orgs[idx[0]])))
+            }
+        }
+    };
+}
+
+fn cn_credmeta_push(fields: &Vec<JsonTField>, key: Str, value: Str) {
+    fields.push(cn_jfield(key, cn_jstr(value)));
+}
+
+fn cn_credmeta_org(fields: &Vec<JsonTField>, org: &Option<CnOrg>) {
+    match org {
+        Some(o) => {
+            cn_credmeta_push(fields, cn_s("orgID"), o.id);
+            cn_credmeta_push(fields, cn_s("orgName"), o.name);
+        },
+        None => {}
+    }
+}
+
+fn cn_console_credential_metadata(server: Str, account_id: Str, email: Str, org: Option<CnOrg>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    cn_credmeta_push(&fields, cn_s("server"), server);
+    cn_credmeta_push(&fields, cn_s("accountID"), account_id);
+    cn_credmeta_push(&fields, cn_s("email"), email);
+    cn_credmeta_org(&fields, &org);
+    return fields;
+}
+
+fn cn_console_label(metadata: &Vec<JsonTField>) -> Option<Str> {
+    return cn_meta_string(metadata, cn_s("orgName"));
+}
+
+// Connect.console_refresh_metadata.
+fn cn_console_refresh_metadata(metadata: &Vec<JsonTField>, org_id: Option<Str>) -> Vec<JsonTField> {
+    return match org_id {
+        None => { json_t_clone_fields(metadata) },
+        Some(oid) => {
+            let org_name: Str = oid;
+            let cur_id: Option<Str> = cn_meta_string(metadata, cn_s("orgID"));
+            let cur_name: Option<Str> = cn_meta_string(metadata, cn_s("orgName"));
+            match cur_id {
+                Some(current) => {
+                    if str_equal(current, oid) {
+                        match cur_name {
+                            Some(name) => { org_name = name; },
+                            None => {}
+                        }
+                    };
+                },
+                None => {}
+            }
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(metadata) {
+                if !str_equal(metadata[i].key, cn_s("orgID")) && !str_equal(metadata[i].key, cn_s("orgName")) {
+                    out.push(cn_jfield(metadata[i].key, metadata[i].value));
+                };
+                i = i + 1;
+            }
+            out.push(cn_jfield(cn_s("orgID"), cn_jstr(oid)));
+            out.push(cn_jfield(cn_s("orgName"), cn_jstr(org_name)));
+            out
+        }
+    };
+}
+
+fn cn_console_config_url(server: Str) -> Str {
+    return str_cat(server, cn_console_config_path());
+}
+
+fn cn_console_user_url(server: Str) -> Str {
+    return str_cat(server, cn_s("/api/user"));
+}
+
+fn cn_console_orgs_url(server: Str) -> Str {
+    return str_cat(server, cn_s("/api/orgs"));
+}
+
+fn cn_console_lists_header() -> Str { return cn_s("x-opencode-instructions-skills"); }
+
+// ---- third-party registrations ----
+
+fn cn_google_ai_plan_id() -> Str { return cn_s("google-ai-plan"); }
+fn cn_google_ai_plan_name() -> Str { return cn_s("Google AI Ultra plan"); }
+fn cn_google_ai_plan_method_id() -> Str { return cn_s("google"); }
+fn cn_google_ai_plan_label() -> Str { return cn_s("Sign in with Google (AI Ultra)"); }
+fn cn_google_integration_name() -> Str { return cn_s("Gemini API key"); }
+fn cn_google_key_label() -> Str { return cn_s("Gemini API key"); }
+fn cn_chatgpt_method_id() -> Str { return cn_s("chatgpt-token-sharing"); }
+fn cn_chatgpt_label() -> Str { return cn_s("Sign in with ChatGPT"); }
+fn cn_claude_agent_name() -> Str { return cn_s("Claude Agent"); }
+fn cn_claude_agent_method_id() -> Str { return cn_s("claude-login"); }
+fn cn_claude_agent_label() -> Str { return cn_s("Claude Agent"); }
+
+fn cn_oauth_form_github(cat: &CnCatalog) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let spec1: CnFieldSpec = cn_field_spec(cn_s("deploymentType"), cn_s("string"));
+    spec1.required = true;
+    spec1.title = Some(cn_s("Select GitHub deployment type"));
+    let opts: Vec<CnPair> = Vec::new();
+    opts.push(cn_pair(cn_s("github.com"), cn_s("GitHub.com")));
+    opts.push(cn_pair(cn_s("enterprise"), cn_s("GitHub Enterprise")));
+    spec1.options = opts;
+    let descs: Vec<CnPair> = Vec::new();
+    descs.push(cn_pair(cn_s("github.com"), cn_s("Public")));
+    descs.push(cn_pair(cn_s("enterprise"), cn_s("Data residency or self-hosted")));
+    spec1.option_descriptions = descs;
+    idx.push(cn_cat_add_field(cat, &spec1));
+    let spec2: CnFieldSpec = cn_field_spec(cn_s("enterpriseUrl"), cn_s("string"));
+    spec2.required = true;
+    spec2.title = Some(cn_s("Enter your GitHub Enterprise URL or domain"));
+    spec2.placeholder = Some(cn_s("company.ghe.com or https://company.ghe.com"));
+    let when_: Vec<CnWhen> = Vec::new();
+    when_.push(CnWhen { key: cn_s("deploymentType"), op: cn_s("eq"), value: cn_jstr(cn_s("enterprise")) });
+    spec2.when_ = when_;
+    idx.push(cn_cat_add_field(cat, &spec2));
+    return idx;
+}
+
+fn cn_env_clone(env: &Vec<EnvPair>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        out.push(EnvPair { key: env[i].key, value: env[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_oauth_form_gitlab(cat: &CnCatalog, env: &Vec<EnvPair>) -> Vec<i64> {
+    let default_url: Str = cn_s("https://gitlab.com");
+    match env_assoc_opt(cn_env_clone(env), cn_s("GITLAB_INSTANCE_URL")) {
+        Some(url) => {
+            let trimmed: Str = cn_trim(url);
+            if trimmed.len != 0 {
+                default_url = trimmed;
+            };
+        },
+        None => {}
+    }
+    let idx: Vec<i64> = Vec::new();
+    let spec: CnFieldSpec = cn_field_spec(cn_s("instanceUrl"), cn_s("string"));
+    spec.title = Some(cn_s("GitLab instance URL"));
+    spec.description = Some(cn_s("Leave the default to use gitlab.com, or enter your self-managed GitLab URL."));
+    spec.placeholder = Some(default_url);
+    spec.pattern = Some(cn_s("^https?://\\S+$"));
+    spec.default_val = Some(cn_jstr(default_url));
+    idx.push(cn_cat_add_field(cat, &spec));
+    return idx;
+}
+
+fn cn_oauth_form_snowflake_key(cat: &CnCatalog) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let spec: CnFieldSpec = cn_field_spec(cn_s("account"), cn_s("string"));
+    spec.required = true;
+    spec.title = Some(cn_s("Snowflake account"));
+    spec.placeholder = Some(cn_s("myorg-myaccount"));
+    idx.push(cn_cat_add_field(cat, &spec));
+    return idx;
+}
+
+fn cn_oauth_form_snowflake_browser(cat: &CnCatalog) -> Vec<i64> {
+    let idx: Vec<i64> = cn_oauth_form_snowflake_key(cat);
+    let spec: CnFieldSpec = cn_field_spec(cn_s("role"), cn_s("string"));
+    spec.title = Some(cn_s("Snowflake role (optional)"));
+    idx.push(cn_cat_add_field(cat, &spec));
+    return idx;
+}
+
+fn cn_oauth_form_litellm(cat: &CnCatalog) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let spec: CnFieldSpec = cn_field_spec(cn_s("baseURL"), cn_s("string"));
+    spec.required = true;
+    spec.title = Some(cn_s("LiteLLM proxy URL"));
+    spec.placeholder = Some(cn_s("e.g. http://localhost:4000"));
+    spec.pattern = Some(cn_s("^https?://\\S+$"));
+    idx.push(cn_cat_add_field(cat, &spec));
+    return idx;
+}
+
+fn cn_oauth_form(cat: &CnCatalog, env: &Vec<EnvPair>, integration_id: Str, method_id: Str) -> Option<Vec<i64>> {
+    if str_equal(integration_id, cn_s("github-copilot")) && str_equal(method_id, cn_s("device")) {
+        return Some(cn_oauth_form_github(cat));
+    };
+    if str_equal(integration_id, cn_s("gitlab")) && str_equal(method_id, cn_s("pkce")) {
+        return Some(cn_oauth_form_gitlab(cat, env));
+    };
+    if str_equal(integration_id, cn_s("snowflake-cortex")) && str_equal(method_id, cn_s("key")) {
+        return Some(cn_oauth_form_snowflake_key(cat));
+    };
+    if str_equal(integration_id, cn_s("snowflake-cortex")) && str_equal(method_id, cn_s("browser")) {
+        return Some(cn_oauth_form_snowflake_browser(cat));
+    };
+    if str_equal(integration_id, cn_s("litellm")) && str_equal(method_id, cn_s("browser")) {
+        return Some(cn_oauth_form_litellm(cat));
+    };
+    return None;
+}
+
+enum CnPpMethodKind {
+    Env,
+    Key,
+    Oauth,
+    External,
+}
+
+struct CnPpFormField {
+    key: Str,
+    title: Str,
+    placeholder: Option<Str>,
+    required: bool,
+}
+
+struct CnPpMethod {
+    kind: CnPpMethodKind,
+    method_id: Option<Str>,
+    label: Option<Str>,
+    env_names: Vec<Str>,
+    form: Vec<CnPpFormField>,
+}
+
+struct CnPpPlugin {
+    integration_id: Str,
+    methods: Vec<CnPpMethod>,
+}
+
+fn cn_pp_env(names: Vec<Str>) -> CnPpMethod {
+    return CnPpMethod {
+        kind: CnPpMethodKind::Env,
+        method_id: None,
+        label: None,
+        env_names: names,
+        form: Vec::new(),
+    };
+}
+
+fn cn_pp_key(label: Str, form: Vec<CnPpFormField>) -> CnPpMethod {
+    return CnPpMethod {
+        kind: CnPpMethodKind::Key,
+        method_id: None,
+        label: Some(label),
+        env_names: Vec::new(),
+        form: form,
+    };
+}
+
+fn cn_pp_oauth(method_id: Str, label: Str) -> CnPpMethod {
+    return CnPpMethod {
+        kind: CnPpMethodKind::Oauth,
+        method_id: Some(method_id),
+        label: Some(label),
+        env_names: Vec::new(),
+        form: Vec::new(),
+    };
+}
+
+fn cn_pp_external(method_id: Str, label: Str) -> CnPpMethod {
+    return CnPpMethod {
+        kind: CnPpMethodKind::External,
+        method_id: Some(method_id),
+        label: Some(label),
+        env_names: Vec::new(),
+        form: Vec::new(),
+    };
+}
+
+fn cn_pp_plugin(integration_id: Str, methods: Vec<CnPpMethod>) -> CnPpPlugin {
+    return CnPpPlugin { integration_id: integration_id, methods: methods };
+}
+
+fn cn_pp_names1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn cn_pp_names2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn cn_pp_names3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn cn_pp_methods1(a: CnPpMethod) -> Vec<CnPpMethod> {
+    let v: Vec<CnPpMethod> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn cn_pp_methods2(a: CnPpMethod, b: CnPpMethod) -> Vec<CnPpMethod> {
+    let v: Vec<CnPpMethod> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn cn_pp_methods3(a: CnPpMethod, b: CnPpMethod, c: CnPpMethod) -> Vec<CnPpMethod> {
+    let v: Vec<CnPpMethod> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn cn_pp_cloudflare_account_field() -> CnPpFormField {
+    return CnPpFormField {
+        key: cn_s("accountId"),
+        title: cn_s("Enter your Cloudflare Account ID"),
+        placeholder: Some(cn_s("e.g. 1234567890abcdef1234567890abcdef")),
+        required: true,
+    };
+}
+
+fn cn_pp_cloudflare_gateway_field() -> CnPpFormField {
+    return CnPpFormField {
+        key: cn_s("gatewayId"),
+        title: cn_s("Enter your Cloudflare AI Gateway ID"),
+        placeholder: Some(cn_s("e.g. my-gateway")),
+        required: true,
+    };
+}
+
+fn cn_pp_all_a(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("github-copilot"), cn_pp_methods2(
+        cn_pp_oauth(cn_s("device"), cn_s("Login with GitHub Copilot")),
+        cn_pp_env(cn_pp_names1(cn_s("COPILOT_GITHUB_TOKEN")))
+    )));
+    out.push(cn_pp_plugin(cn_s("azure"), cn_pp_methods3(
+        cn_pp_env(cn_pp_names2(cn_s("AZURE_API_KEY"), cn_s("AZURE_COGNITIVE_SERVICES_API_KEY"))),
+        cn_pp_key(cn_s("API key"), Vec::new()),
+        cn_pp_external(cn_s("azure-cli"), cn_s("Microsoft Entra ID (Azure CLI)"))
+    )));
+    let cf_form: Vec<CnPpFormField> = Vec::new();
+    cf_form.push(cn_pp_cloudflare_account_field());
+    cf_form.push(cn_pp_cloudflare_gateway_field());
+    out.push(cn_pp_plugin(cn_s("cloudflare-ai-gateway"), cn_pp_methods1(
+        cn_pp_key(cn_s("Gateway API token"), cf_form)
+    )));
+    let cf_form1: Vec<CnPpFormField> = Vec::new();
+    cf_form1.push(cn_pp_cloudflare_account_field());
+    out.push(cn_pp_plugin(cn_s("cloudflare-workers-ai"), cn_pp_methods2(
+        cn_pp_env(cn_pp_names3(cn_s("CLOUDFLARE_API_KEY"), cn_s("CLOUDFLARE_WORKERS_AI_TOKEN"), cn_s("CLOUDFLARE_API_TOKEN"))),
+        cn_pp_key(cn_s("API key"), cf_form1)
+    )));
+}
+
+fn cn_pp_all_a2(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("openrouter"), cn_pp_methods2(
+        cn_pp_env(cn_pp_names1(cn_s("OPENROUTER_API_KEY"))),
+        cn_pp_key(cn_s("API key"), Vec::new())
+    )));
+    out.push(cn_pp_plugin(cn_s("xai"), cn_pp_methods2(
+        cn_pp_oauth(cn_s("device"), cn_s("SuperGrok Subscription")),
+        cn_pp_key(cn_s("Manually enter API Key"), Vec::new())
+    )));
+    out.push(cn_pp_plugin(cn_s("openai"), cn_pp_methods3(
+        cn_pp_oauth(cn_s("chatgpt-token-sharing"), cn_s("Sign in with ChatGPT")),
+        cn_pp_oauth(cn_s("chatgpt-browser"), cn_s("Codex browser (legacy)")),
+        cn_pp_oauth(cn_s("chatgpt-headless"), cn_s("Codex device code (legacy)"))
+    )));
+    out.push(cn_pp_plugin(cn_s("digitalocean"), cn_pp_methods1(
+        cn_pp_oauth(cn_s("browser"), cn_s("Login with DigitalOcean"))
+    )));
+}
+
+fn cn_pp_all_b(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("claude-agent"), cn_pp_methods1(
+        cn_pp_external(cn_s("claude-login"), cn_s("Claude Agent"))
+    )));
+    out.push(cn_pp_plugin(cn_s("gitlab"), cn_pp_methods2(
+        cn_pp_oauth(cn_s("pkce"), cn_s("Login with GitLab (OAuth)")),
+        cn_pp_env(cn_pp_names1(cn_s("GITLAB_TOKEN")))
+    )));
+    out.push(cn_pp_plugin(cn_s("ollama"), cn_pp_methods1(
+        cn_pp_key(cn_s("API key"), Vec::new())
+    )));
+    out.push(cn_pp_plugin(cn_s("lmstudio"), cn_pp_methods1(
+        cn_pp_key(cn_s("API key"), Vec::new())
+    )));
+}
+
+fn cn_pp_all_b2(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("vllm"), cn_pp_methods1(
+        cn_pp_key(cn_s("API key"), Vec::new())
+    )));
+    out.push(cn_pp_plugin(cn_s("litellm"), cn_pp_methods3(
+        cn_pp_oauth(cn_s("browser"), cn_s("Sign in with LiteLLM")),
+        cn_pp_key(cn_s("LiteLLM API key"), Vec::new()),
+        cn_pp_env(cn_pp_names2(cn_s("LITELLM_API_KEY"), cn_s("LITELLM_PROXY_API_KEY")))
+    )));
+    out.push(cn_pp_plugin(cn_s("portkey"), cn_pp_methods2(
+        cn_pp_key(cn_s("Portkey API key"), Vec::new()),
+        cn_pp_env(cn_pp_names1(cn_s("PORTKEY_API_KEY")))
+    )));
+    out.push(cn_pp_plugin(cn_s("kong"), cn_pp_methods2(
+        cn_pp_key(cn_s("Kong API key"), Vec::new()),
+        cn_pp_env(cn_pp_names1(cn_s("KONG_API_KEY")))
+    )));
+}
+
+fn cn_pp_all_c(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("bifrost"), cn_pp_methods2(
+        cn_pp_key(cn_s("Bifrost virtual key"), Vec::new()),
+        cn_pp_env(cn_pp_names1(cn_s("BIFROST_API_KEY")))
+    )));
+    out.push(cn_pp_plugin(cn_s("databricks"), cn_pp_methods1(
+        cn_pp_env(cn_pp_names1(cn_s("DATABRICKS_TOKEN")))
+    )));
+    out.push(cn_pp_plugin(cn_s("neon"), cn_pp_methods1(
+        cn_pp_env(cn_pp_names1(cn_s("NEON_AI_GATEWAY_TOKEN")))
+    )));
+    out.push(cn_pp_plugin(cn_s("modal"), cn_pp_methods2(
+        cn_pp_env(cn_pp_names1(cn_s("MODAL_PROXY_TOKEN"))),
+        cn_pp_key(cn_s("API key"), Vec::new())
+    )));
+}
+
+fn cn_pp_all_c2(out: &Vec<CnPpPlugin>) {
+    out.push(cn_pp_plugin(cn_s("poe"), cn_pp_methods1(
+        cn_pp_oauth(cn_s("browser"), cn_s("Login with Poe (browser)"))
+    )));
+    out.push(cn_pp_plugin(cn_s("sap-ai-core"), cn_pp_methods1(
+        cn_pp_env(cn_pp_names1(cn_s("AICORE_SERVICE_KEY")))
+    )));
+    out.push(cn_pp_plugin(cn_s("snowflake-cortex"), cn_pp_methods3(
+        cn_pp_key(cn_s("Paste PAT or bearer token"), Vec::new()),
+        cn_pp_env(cn_pp_names2(cn_s("SNOWFLAKE_CORTEX_TOKEN"), cn_s("SNOWFLAKE_CORTEX_PAT"))),
+        cn_pp_oauth(cn_s("browser"), cn_s("Login with Snowflake (External Browser)"))
+    )));
+}
+
+// Provider_plugins.all (integration_id + methods surface).
+
+fn cn_pp_all() -> Vec<CnPpPlugin> {
+    let out: Vec<CnPpPlugin> = Vec::new();
+    cn_pp_all_a(&out);
+    cn_pp_all_a2(&out);
+    cn_pp_all_b(&out);
+    cn_pp_all_b2(&out);
+    cn_pp_all_c(&out);
+    cn_pp_all_c2(&out);
+    return out;
+}
+
+struct CnConnEntry {
+    integration_id: Str,
+    connections: Vec<AuthConnection>,
+}
+
+fn cn_connections_of(entries: &Vec<CnConnEntry>, integration_id: Str) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(entries[i].integration_id, integration_id) {
+            let j: i64 = 0;
+            while j < len(entries[i].connections) {
+                out.push(cn_conn_clone(&entries[i].connections[j]));
+                j = j + 1;
+            }
+            return out;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cn_pp_map_key_form(cat: &CnCatalog, env: &Vec<EnvPair>, plugin: &CnPpPlugin, meth: &CnPpMethod) -> Option<Vec<i64>> {
+    if len(meth.form) == 0 {
+        return cn_oauth_form(cat, env, plugin.integration_id, cn_s("key"));
+    };
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(meth.form) {
+        let spec: CnFieldSpec = cn_field_spec(meth.form[i].key, cn_s("string"));
+        spec.title = Some(meth.form[i].title);
+        spec.required = meth.form[i].required;
+        idx.push(cn_cat_add_field(cat, &spec));
+        i = i + 1;
+    }
+    return Some(idx);
+}
+
+fn cn_pp_map_method(cat: &CnCatalog, env: &Vec<EnvPair>, plugin: &CnPpPlugin, meth: &CnPpMethod) -> CnMethod {
+    return match meth.kind {
+        CnPpMethodKind::Env => {
+            CnMethod::Env(CnEnvMethod { names: cn_clone_strs(&meth.env_names) })
+        },
+        CnPpMethodKind::Key => {
+            let form: Option<Vec<i64>> = cn_pp_map_key_form(cat, env, plugin, meth);
+            CnMethod::Key(CnKeyMethod {
+                label: meth.label,
+                form: form,
+            })
+        },
+        CnPpMethodKind::Oauth => {
+            let mid: Str = match meth.method_id {
+                Some(v) => { v },
+                None => { cn_s("browser") }
+            };
+            let label: Str = match meth.label {
+                Some(v) => { v },
+                None => { str_empty() }
+            };
+            let form: Option<Vec<i64>> = cn_oauth_form(cat, env, plugin.integration_id, mid);
+            CnMethod::OAuth(CnOAuthMethod {
+                id: mid,
+                label: label,
+                form: form,
+            })
+        },
+        CnPpMethodKind::External => {
+            let mid: Str = match meth.method_id {
+                Some(v) => { v },
+                None => { str_empty() }
+            };
+            let label: Str = match meth.label {
+                Some(v) => { v },
+                None => { str_empty() }
+            };
+            CnMethod::External(CnExternalMethod { id: mid, label: label, form: None })
+        }
+    };
+}
+
+fn cn_console_form(cat: &CnCatalog) -> Vec<i64> {
+    let idx: Vec<i64> = Vec::new();
+    let spec: CnFieldSpec = cn_field_spec(cn_s("server"), cn_s("string"));
+    spec.hidden = true;
+    spec.default_val = Some(cn_jstr(cn_console_default_server()));
+    spec.fmt = Some(cn_s("uri"));
+    idx.push(cn_cat_add_field(cat, &spec));
+    return idx;
+}
+
+fn cn_cat_console(cat: &CnCatalog, entries: &Vec<CnConnEntry>) {
+    let form_idx: Vec<i64> = cn_console_form(cat);
+    let methods: Vec<CnMethod> = Vec::new();
+    methods.push(CnMethod::OAuth(CnOAuthMethod {
+        id: cn_console_method_id(),
+        label: cn_console_method_label(),
+        form: Some(form_idx),
+    }));
+    methods.push(CnMethod::Key(CnKeyMethod {
+        label: Some(cn_console_key_label()),
+        form: None,
+    }));
+    methods.push(CnMethod::Env(CnEnvMethod { names: cn_console_env() }));
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conns: Vec<AuthConnection> = cn_connections_of(entries, cn_console_integration_id());
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    cn_cat_add_integration(
+        cat,
+        cn_console_integration_id(),
+        cn_console_integration_name(),
+        None,
+        None,
+        &method_idx,
+        &conn_idx
+    );
+}
+
+fn cn_cat_google_ai_plan(cat: &CnCatalog, entries: &Vec<CnConnEntry>) {
+    let methods: Vec<CnMethod> = Vec::new();
+    methods.push(CnMethod::OAuth(CnOAuthMethod {
+        id: cn_google_ai_plan_method_id(),
+        label: cn_google_ai_plan_label(),
+        form: None,
+    }));
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conns: Vec<AuthConnection> = cn_connections_of(entries, cn_google_ai_plan_id());
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    cn_cat_add_integration(
+        cat,
+        cn_google_ai_plan_id(),
+        cn_google_ai_plan_name(),
+        None,
+        None,
+        &method_idx,
+        &conn_idx
+    );
+}
+
+fn cn_cat_plugin(cat: &CnCatalog, entries: &Vec<CnConnEntry>, env: &Vec<EnvPair>, plugin: &CnPpPlugin) {
+    let methods: Vec<CnMethod> = Vec::new();
+    let j: i64 = 0;
+    while j < len(plugin.methods) {
+        methods.push(cn_pp_map_method(cat, env, plugin, &plugin.methods[j]));
+        j = j + 1;
+    }
+    let method_idx: Vec<i64> = cn_cat_add_methods(cat, &methods);
+    let conns: Vec<AuthConnection> = cn_connections_of(entries, plugin.integration_id);
+    let conn_idx: Vec<i64> = cn_cat_add_conns(cat, &conns);
+    cn_cat_add_integration(
+        cat,
+        plugin.integration_id,
+        plugin.integration_id,
+        None,
+        None,
+        &method_idx,
+        &conn_idx
+    );
+}
+
+fn cn_builtin_integrations(entries: &Vec<CnConnEntry>, env: &Vec<EnvPair>) -> CnCatalog {
+    let cat: CnCatalog = cn_cat_new();
+    cn_cat_console(&cat, entries);
+    cn_cat_google_ai_plan(&cat, entries);
+    let plugins: Vec<CnPpPlugin> = cn_pp_all();
+    let i: i64 = 0;
+    while i < len(plugins) {
+        cn_cat_plugin(&cat, entries, env, &plugins[i]);
+        i = i + 1;
+    }
+    return cat;
+}
+

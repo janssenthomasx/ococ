@@ -1,0 +1,5116 @@
+// Tui_notty -- SLA port of lib/tui_notty.ml (notty adapter for
+// the opencode TUI: render lines -> notty images, SGR parsing
+// with nested-segment state stack, sanitize, hyperlinks, dim
+// backdrop, capability queries/replies, synchronized-output and
+// truecolor policy, SGR quantize/dedup, row/cell frame diff,
+// terminal restore/termios lifecycle, notty events -> Tui /
+// Tui_dialog keys, app step machine, Term run loop, kitty CSI-u
+// decoding, incremental input decoder with caps-reply and hover
+// interception, SIGWINCH input reader).
+//
+// Representation mappings (behavior identical, see GAPS.md
+// G374-G383):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>.
+//   - Notty.A.color -> packed i64 0xRRGGBB (-1 = none where an
+//     option is needed); Notty.A.attr -> TnyAttr {fg,bg,styles
+//     bitmask}; Notty.I.t -> TnyImage cell grid (text + attr +
+//     wide-continuation + void), hcat/vcat/render modeled
+//     exactly as the oracle Notty stub (one absolute SGR per
+//     attr run, trailing reset + ESC[K per row, dumb = plain
+//     text). Widths follow Tui_util.cp_width per code point.
+//   - Tui_util.utf8_sanitize / grapheme_width / string_width /
+//     graphemes / clamp_terminal_size are local mirrors of the
+//     real lib/tui_util.ml (range tables generated from it).
+//   - Tui_theme.color -> TnyColor {r,g,b,a}; Tui_themes
+//     .ansi_to_rgba mirrored from lib/tui_themes.ml.
+//   - Module-level refs (caps replies, caches, saved termios,
+//     term_active) live in TnyState; the host face (env, clock,
+//     stdin/stdout, termios, Notty_unix.Term, Tui / Tui_dialog /
+//     Session scripted surfaces, C term-restore externals) is
+//     TnyHost, scripted identically to the oracle stubs.
+//   - Exceptions become explicit outcomes: C-stub failures and
+//     Unix_error arms are scripted host flags consumed at the
+//     same try/with points; run's re-raise surfaces as
+//     TnyRunResult.raised.
+@import "../../str_util/src/str_util.sla";
+
+// ---- string helpers ----
+
+fn tny_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tny_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn tny_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn tny_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn tny_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn tny_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn tny_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(a, b), str_cat(c, d));
+}
+
+fn tny_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn tny_esc() -> Str {
+    return tny_byte_str(27);
+}
+
+fn tny_int_str(v: i64) -> Str {
+    if v == 0 { return tny_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Str = tny_s("");
+    while n > 0 {
+        out = str_cat(tny_byte_str(48 + (n % 10)), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(tny_s("-"), out); };
+    return out;
+}
+
+fn tny_concat(sep: Str, items: &Vec<Str>) -> Str {
+    let out: Str = tny_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tny_split_on_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = tny_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(s, i) == sep {
+            out.push(tny_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tny_sub(s, start, n - start));
+    return out;
+}
+
+fn tny_starts_with(s: Str, prefix: Str) -> bool {
+    let m: i64 = tny_len(prefix);
+    if tny_len(s) < m { return false; };
+    return str_equal(tny_sub(s, 0, m), prefix);
+}
+
+fn tny_contains_byte(s: Str, byte: i64) -> bool {
+    return str_contains_byte(s, byte);
+}
+
+fn tny_index_opt(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < tny_len(s) {
+        if tny_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tny_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tny_len(s) {
+        let c: i64 = tny_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml int_of_string_opt (63-bit): optional sign, 0x/0o/0b
+// prefixes, underscores between digits (OCaml also allows a
+// leading underscore after the prefix and trailing underscores
+// are rejected; mirror the stdlib grammar: underscores may
+// appear anywhere after the first digit/prefix and are
+// skipped, at least one digit required).
+fn tny_digit_value(c: i64, base: i64) -> i64 {
+    let d: i64 = 0 - 1;
+    if c >= 48 && c <= 57 { d = c - 48; };
+    if c >= 97 && c <= 102 { d = c - 97 + 10; };
+    if c >= 65 && c <= 70 { d = c - 65 + 10; };
+    if d >= base { return 0 - 1; };
+    return d;
+}
+
+fn tny_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = tny_len(s);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if tny_byte(s, 0) == 45 { neg = true; i = 1; };
+    if tny_byte(s, 0) == 43 { i = 1; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && tny_byte(s, i) == 48 {
+        let p: i64 = tny_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    let limit: i64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: i64 = 0;
+    let digits: i64 = 0;
+    let overflow: bool = false;
+    while i < n {
+        let c: i64 = tny_byte(s, i);
+        if c == 95 {
+            if digits == 0 { return None; };
+            i = i + 1;
+        } else {
+            let d: i64 = tny_digit_value(c, base);
+            if d < 0 { return None; };
+            if acc > (limit - d) / base { overflow = true; };
+            if overflow == false { acc = acc * base + d; };
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    if digits == 0 { return None; };
+    if overflow { return None; };
+    if neg { return Some(0 - acc); };
+    return Some(acc);
+}
+
+// ---- Tui_util mirrors (lib/tui_util.ml) ----
+
+fn tny_clamp_terminal_size(width: i64, height: i64) -> TnySize {
+    let w: i64 = width;
+    if w < 1 { w = 1; };
+    if w > 2000 { w = 2000; };
+    let h: i64 = height;
+    if h < 1 { h = 1; };
+    if h > 1000 { h = 1000; };
+    return TnySize { w: w, h: h };
+}
+
+struct TnySize {
+    w: i64,
+    h: i64,
+}
+
+struct TnyDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn tny_decode(s: Str, i: i64) -> TnyDecode {
+    let n: i64 = tny_len(s);
+    let c: i64 = tny_byte(s, i);
+    if c < 128 { return TnyDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && i + 1 < n {
+        let b1: i64 = tny_byte(s, i + 1);
+        if b1 >= 128 && b1 < 192 {
+            return TnyDecode { cp: ((c & 31) << 6) | (b1 & 63), step: 2 };
+        };
+    };
+    if c >= 224 && c < 240 && i + 2 < n {
+        let b1: i64 = tny_byte(s, i + 1);
+        let b2: i64 = tny_byte(s, i + 2);
+        let ok: bool = true;
+        if c == 224 && b1 < 160 { ok = false; };
+        if c == 237 && b1 >= 160 { ok = false; };
+        if ok && b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 {
+            return TnyDecode { cp: ((c & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n {
+        let b1: i64 = tny_byte(s, i + 1);
+        let b2: i64 = tny_byte(s, i + 2);
+        let b3: i64 = tny_byte(s, i + 3);
+        let ok: bool = true;
+        if c == 240 && b1 < 144 { ok = false; };
+        if c == 244 && b1 >= 144 { ok = false; };
+        if ok && b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 && b3 >= 128 && b3 < 192 {
+            return TnyDecode { cp: ((c & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), step: 4 };
+        };
+    };
+    return TnyDecode { cp: 65533, step: 1 };
+}
+
+fn tny_truncated_tail(s: Str, i: i64) -> bool {
+    let n: i64 = tny_len(s);
+    let c: i64 = tny_byte(s, i);
+    let need: i64 = 0;
+    if c >= 194 && c < 224 { need = 2; };
+    if c >= 224 && c < 240 { need = 3; };
+    if c >= 240 && c <= 244 { need = 4; };
+    if need == 0 { return false; };
+    if i + need <= n { return false; };
+    let j: i64 = i + 1;
+    while j < n {
+        let b: i64 = tny_byte(s, j);
+        if b < 128 || b >= 192 { return false; };
+        if j == i + 1 {
+            if c == 224 && b < 160 { return false; };
+            if c == 237 && b >= 160 { return false; };
+            if c == 240 && b < 144 { return false; };
+            if c == 244 && b >= 144 { return false; };
+        };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn tny_replacement() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(239);
+    out.push(191);
+    out.push(189);
+    return str_from_vec(out);
+}
+
+fn tny_utf8_sanitize(s: Str) -> Str {
+    let n: i64 = tny_len(s);
+    let out: Str = tny_s("");
+    let i: i64 = 0;
+    while i < n {
+        let d: TnyDecode = tny_decode(s, i);
+        if d.cp == 65533 && d.step == 1 && tny_byte(s, i) >= 128 {
+            if tny_truncated_tail(s, i) {
+                i = n;
+            } else {
+                out = str_cat(out, tny_replacement());
+                i = i + 1;
+            }
+        } else {
+            out = str_cat(out, tny_sub(s, i, d.step));
+            i = i + d.step;
+        }
+    }
+    return out;
+}
+
+struct TnyCp {
+    cp: i64,
+    text: Str,
+}
+
+fn tny_codepoints(s: Str) -> Vec<TnyCp> {
+    let out: Vec<TnyCp> = Vec::new();
+    let n: i64 = tny_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let d: TnyDecode = tny_decode(s, i);
+        let text: Str = tny_sub(s, i, d.step);
+        if d.cp == 65533 && d.step == 1 && tny_byte(s, i) >= 128 {
+            text = tny_replacement();
+        };
+        out.push(TnyCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn tny_jamo_class(cp: i64) -> i64 {
+    if cp >= 4352 && cp <= 4447 { return 1; };
+    if cp >= 43360 && cp <= 43388 { return 1; };
+    if cp >= 4448 && cp <= 4607 { return 2; };
+    if cp >= 55216 && cp <= 55238 { return 2; };
+    if cp >= 4520 && cp <= 4607 { return 3; };
+    if cp >= 55291 && cp <= 55295 { return 3; };
+    if cp >= 44032 && cp <= 55203 {
+        let r: i64 = cp - 44032 - ((cp - 44032) / 28) * 28;
+        if r == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+
+fn tny_is_virama(cp: i64) -> bool {
+    if cp == 2381 { return true; };
+    if cp == 2509 { return true; };
+    if cp == 2637 { return true; };
+    if cp == 2765 { return true; };
+    if cp == 2893 { return true; };
+    if cp == 3021 { return true; };
+    if cp == 3149 { return true; };
+    if cp == 3277 { return true; };
+    if cp == 3405 { return true; };
+    if cp == 3530 { return true; };
+    if cp == 4153 { return true; };
+    if cp == 6097 { return true; };
+    if cp == 6099 { return true; };
+    if cp == 6981 { return true; };
+    if cp == 43403 { return true; };
+    if cp == 43456 { return true; };
+    if cp == 43766 { return true; };
+    if cp == 3777 { return true; };
+    if cp == 3786 { return true; };
+    if cp == 69753 { return true; };
+    if cp == 69939 { return true; };
+    if cp == 70112 { return true; };
+    if cp == 70209 { return true; };
+    if cp == 71458 { return true; };
+    if cp == 72263 { return true; };
+    if cp == 72447 { return true; };
+    if cp == 92885 { return true; };
+    return false;
+}
+
+fn tny_is_control(cp: i64) -> bool {
+    if cp < 32 { return true; };
+    if cp >= 127 && cp < 160 { return true; };
+    return false;
+}
+
+// TODO(G382): Tui_util width mirrors with generated range tables (see sla/GAPS.md).
+fn tny_cp_width(cp: i64) -> i64 {
+    if cp < 768 {
+        if cp == 0 || tny_is_control(cp) { return 0; };
+        return 1;
+    };
+    if cp >= 19968 && cp <= 40959 { return 2; };
+    if cp == 8205 || cp == 8204 || tny_is_control(cp) { return 0; };
+    if tny_is_extend(cp) { return 0; };
+    if cp >= 4448 && cp <= 4607 { return 0; };
+    if tny_is_wide(cp) { return 2; };
+    if cp == 10697 { return 2; };
+    return 1;
+}
+
+fn tny_grapheme_width(g: Str) -> i64 {
+    let cps: Vec<TnyCp> = tny_codepoints(g);
+    let has_zwj: bool = false;
+    let has_keycap: bool = false;
+    let has_vs16: bool = false;
+    let has_ri: bool = false;
+    let has_picto: bool = false;
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if cp == 8205 { has_zwj = true; };
+        if cp == 8419 { has_keycap = true; };
+        if cp == 65039 { has_vs16 = true; };
+        if cp >= 127462 && cp <= 127487 { has_ri = true; };
+        if tny_is_extended_pictographic(cp) { has_picto = true; };
+        sum = sum + tny_cp_width(cp);
+        i = i + 1;
+    }
+    if has_zwj { return 2; };
+    if has_keycap { return 2; };
+    if has_vs16 {
+        if has_picto { return 2; };
+        return sum;
+    };
+    if has_ri { return 2; };
+    return sum;
+}
+
+fn tny_ri_run_before(cps: &Vec<TnyCp>, i: i64) -> i64 {
+    let count: i64 = 0;
+    let j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            j = 0 - 1;
+        }
+    }
+    return count;
+}
+
+fn tny_emoji_zwj_before(cps: &Vec<TnyCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 8205 { return false; };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if tny_is_extend(cp) {
+            j = j - 1;
+        } else {
+            return tny_is_extended_pictographic(cp);
+        }
+    }
+    return false;
+}
+
+fn tny_break_before(cps: &Vec<TnyCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 { return false; };
+    if prev == 13 || prev == 10 || tny_is_control(prev) { return true; };
+    if cp == 13 || cp == 10 || tny_is_control(cp) { return true; };
+    let jp: i64 = tny_jamo_class(prev);
+    let jc: i64 = tny_jamo_class(cp);
+    if jp == 0 && (jc == 0 || jc == 1 || jc == 3 || jc == 4) { return false; };
+    if (jp == 3 || jp == 1) && (jc == 1 || jc == 2) { return false; };
+    if (jp == 4 || jp == 2) && jc == 2 { return false; };
+    if tny_is_extend(cp) || cp == 8205 { return false; };
+    if tny_is_spacing_mark(cp) { return false; };
+    if tny_is_prepend(prev) { return false; };
+    if tny_is_virama(prev) { return false; };
+    if tny_is_extend(prev) && i >= 2 && tny_is_virama(cps[i - 2].cp) { return false; };
+    if tny_emoji_zwj_before(cps, i) && tny_is_extended_pictographic(cp) { return false; };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 {
+        if tny_ri_run_before(cps, i) % 2 == 1 { return false; };
+    };
+    return true;
+}
+
+fn tny_graphemes(s: Str) -> Vec<Str> {
+    let cps: Vec<TnyCp> = tny_codepoints(s);
+    let out: Vec<Str> = Vec::new();
+    let current: Str = tny_s("");
+    let i: i64 = 0;
+    while i < len(cps) {
+        if tny_break_before(&cps, i) && tny_len(current) > 0 {
+            out.push(current);
+            current = tny_s("");
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if tny_len(current) > 0 { out.push(current); };
+    return out;
+}
+
+fn tny_strip_ansi(s: Str) -> Str {
+    let out: Str = tny_s("");
+    let n: i64 = tny_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(s, i) == 27 && i + 1 < n && tny_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && done == false {
+                let c: i64 = tny_byte(s, j);
+                if c >= 64 && c <= 126 { done = true; } else { j = j + 1; }
+            }
+            if done { i = j + 1; } else { i = n; }
+        } else {
+            if tny_byte(s, i) == 27 && i + 1 < n && tny_byte(s, i + 1) == 93 {
+                let j: i64 = i + 2;
+                let done: bool = false;
+                while j < n && done == false {
+                    if tny_byte(s, j) == 7 {
+                        done = true;
+                        j = j + 1;
+                    } else {
+                        if tny_byte(s, j) == 27 && j + 1 < n && tny_byte(s, j + 1) == 92 {
+                            done = true;
+                            j = j + 2;
+                        } else {
+                            j = j + 1;
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                out = str_cat(out, tny_byte_str(tny_byte(s, i)));
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn tny_string_width(s: Str) -> i64 {
+    let n: i64 = tny_len(s);
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(s, i) == 27 && i + 1 < n && tny_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && done == false {
+                let c: i64 = tny_byte(s, j);
+                if c >= 64 && c <= 126 { done = true; } else { j = j + 1; }
+            }
+            if done { i = j + 1; } else { i = n; }
+        } else {
+            if tny_byte(s, i) == 27 && i + 1 < n && tny_byte(s, i + 1) == 93 {
+                let j: i64 = i + 2;
+                let done: bool = false;
+                while j < n && done == false {
+                    if tny_byte(s, j) == 7 {
+                        done = true;
+                        j = j + 1;
+                    } else {
+                        if tny_byte(s, j) == 27 && j + 1 < n && tny_byte(s, j + 1) == 92 {
+                            done = true;
+                            j = j + 2;
+                        } else {
+                            j = j + 1;
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                let d: TnyDecode = tny_decode(s, i);
+                if d.cp == 8205 || d.cp == 8419 || d.cp == 65039 || (d.cp >= 127462 && d.cp <= 127487) {
+                    let gs: Vec<Str> = tny_graphemes(tny_strip_ansi(s));
+                    let total: i64 = 0;
+                    let k: i64 = 0;
+                    while k < len(gs) {
+                        total = total + tny_grapheme_width(gs[k]);
+                        k = k + 1;
+                    }
+                    return total;
+                };
+                acc = acc + tny_cp_width(d.cp);
+                i = i + d.step;
+            }
+        }
+    }
+    return acc;
+}
+
+// ---- colors ----
+
+struct TnyColor {
+    r: i64,
+    g: i64,
+    b: i64,
+    a: i64,
+}
+
+fn tny_clamp_channel(v: i64) -> i64 {
+    let x: i64 = v;
+    if x < 0 { x = 0; };
+    if x > 255 { x = 255; };
+    return x;
+}
+
+fn tny_rgb_color(r: i64, g: i64, b: i64) -> TnyColor {
+    return TnyColor { r: tny_clamp_channel(r), g: tny_clamp_channel(g), b: tny_clamp_channel(b), a: 255 };
+}
+
+fn tny_pack_rgb(r: i64, g: i64, b: i64) -> i64 {
+    return (tny_clamp_channel(r) << 16) | (tny_clamp_channel(g) << 8) | tny_clamp_channel(b);
+}
+
+fn tny_ansi_to_rgba(code: i64) -> TnyColor {
+    if code < 16 {
+        let idx: i64 = code;
+        if idx < 0 { idx = 0; };
+        if idx == 0 { return tny_rgb_color(0, 0, 0); };
+        if idx == 1 { return tny_rgb_color(128, 0, 0); };
+        if idx == 2 { return tny_rgb_color(0, 128, 0); };
+        if idx == 3 { return tny_rgb_color(128, 128, 0); };
+        if idx == 4 { return tny_rgb_color(0, 0, 128); };
+        if idx == 5 { return tny_rgb_color(128, 0, 128); };
+        if idx == 6 { return tny_rgb_color(0, 128, 128); };
+        if idx == 7 { return tny_rgb_color(192, 192, 192); };
+        if idx == 8 { return tny_rgb_color(128, 128, 128); };
+        if idx == 9 { return tny_rgb_color(255, 0, 0); };
+        if idx == 10 { return tny_rgb_color(0, 255, 0); };
+        if idx == 11 { return tny_rgb_color(255, 255, 0); };
+        if idx == 12 { return tny_rgb_color(0, 0, 255); };
+        if idx == 13 { return tny_rgb_color(255, 0, 255); };
+        if idx == 14 { return tny_rgb_color(0, 255, 255); };
+        return tny_rgb_color(255, 255, 255);
+    };
+    if code < 232 {
+        let index: i64 = code - 16;
+        let pr: i64 = index / 36;
+        let pg: i64 = (index / 6) % 6;
+        let pb: i64 = index % 6;
+        let vr: i64 = 0;
+        if pr != 0 { vr = pr * 40 + 55; };
+        let vg: i64 = 0;
+        if pg != 0 { vg = pg * 40 + 55; };
+        let vb: i64 = 0;
+        if pb != 0 { vb = pb * 40 + 55; };
+        return tny_rgb_color(vr, vg, vb);
+    };
+    if code < 256 {
+        let gray: i64 = (code - 232) * 10 + 8;
+        return tny_rgb_color(gray, gray, gray);
+    };
+    return tny_rgb_color(0, 0, 0);
+}
+
+fn tny_notty_color(c: TnyColor) -> i64 {
+    return tny_pack_rgb(c.r, c.g, c.b);
+}
+
+// ---- SGR state ----
+
+struct TnySgr {
+    fg: i64,
+    bg: i64,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    blink: bool,
+    reverse: bool,
+}
+
+fn tny_sgr_empty() -> TnySgr {
+    return TnySgr { fg: 0 - 1, bg: 0 - 1, bold: false, italic: false, underline: false, blink: false, reverse: false };
+}
+
+fn tny_parse_sgr_params(raw: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let segments: Vec<Str> = tny_split_on_char(raw, 59);
+    let si: i64 = 0;
+    while si < len(segments) {
+        let segment: Str = segments[si];
+        if tny_contains_byte(segment, 58) {
+            let parts: Vec<Str> = tny_split_on_char(segment, 58);
+            let nums: Vec<i64> = Vec::new();
+            let pi: i64 = 0;
+            while pi < len(parts) {
+                nums.push(tny_sgr_num(parts[pi]));
+                pi = pi + 1;
+            }
+            let matched: bool = false;
+            if len(nums) == 6 && (nums[0] == 38 || nums[0] == 48) && nums[1] == 2 {
+                out.push(nums[0]); out.push(2); out.push(nums[3]); out.push(nums[4]); out.push(nums[5]);
+                matched = true;
+            };
+            if matched == false && len(nums) == 5 && (nums[0] == 38 || nums[0] == 48) && nums[1] == 2 {
+                out.push(nums[0]); out.push(2); out.push(nums[2]); out.push(nums[3]); out.push(nums[4]);
+                matched = true;
+            };
+            if matched == false && len(nums) == 3 && (nums[0] == 38 || nums[0] == 48) && nums[1] == 5 {
+                out.push(nums[0]); out.push(5); out.push(nums[2]);
+                matched = true;
+            };
+            if matched == false {
+                let k: i64 = 0;
+                while k < len(nums) {
+                    out.push(nums[k]);
+                    k = k + 1;
+                }
+            }
+        } else {
+            out.push(tny_sgr_num(segment));
+        }
+        si = si + 1;
+    }
+    return out;
+}
+
+fn tny_sgr_num(p: Str) -> i64 {
+    if tny_len(p) == 0 { return 0; };
+    let v: Option<i64> = tny_int_of_string_opt(p);
+    return match v {
+        Some(x) => { x },
+        None => { 0 - 1 }
+    };
+}
+
+fn tny_sgr_apply(current: TnySgr, params: &Vec<i64>) -> TnySgr {
+    let state: TnySgr = current;
+    let i: i64 = 0;
+    while i < len(params) {
+        let p: i64 = params[i];
+        let adv: i64 = 1;
+        if p == 0 { state = tny_sgr_empty(); };
+        if p == 1 { state.bold = true; };
+        if p == 3 { state.italic = true; };
+        if p == 4 { state.underline = true; };
+        if p == 5 { state.blink = true; };
+        if p == 7 { state.reverse = true; };
+        if p == 22 { state.bold = false; };
+        if p == 23 { state.italic = false; };
+        if p == 24 { state.underline = false; };
+        if p == 25 { state.blink = false; };
+        if p == 27 { state.reverse = false; };
+        if p == 39 { state.fg = 0 - 1; };
+        if p == 49 { state.bg = 0 - 1; };
+        if (p == 38 || p == 48) && i + 4 < len(params) && params[i + 1] == 2 {
+            let packed: i64 = tny_pack_rgb(params[i + 2], params[i + 3], params[i + 4]);
+            if p == 38 { state.fg = packed; } else { state.bg = packed; }
+            adv = 5;
+        };
+        if adv == 1 && (p == 38 || p == 48) && i + 2 < len(params) && params[i + 1] == 5 {
+            let c: TnyColor = tny_ansi_to_rgba(tny_clamp_channel(params[i + 2]));
+            let packed: i64 = tny_notty_color(c);
+            if p == 38 { state.fg = packed; } else { state.bg = packed; }
+            adv = 3;
+        };
+        if adv == 1 && p >= 30 && p <= 37 {
+            state.fg = tny_notty_color(tny_ansi_to_rgba(tny_clamp_channel(p - 30)));
+        };
+        if adv == 1 && p >= 40 && p <= 47 {
+            state.bg = tny_notty_color(tny_ansi_to_rgba(tny_clamp_channel(p - 40)));
+        };
+        if adv == 1 && p >= 90 && p <= 97 {
+            state.fg = tny_notty_color(tny_ansi_to_rgba(tny_clamp_channel(p - 90 + 8)));
+        };
+        if adv == 1 && p >= 100 && p <= 107 {
+            state.bg = tny_notty_color(tny_ansi_to_rgba(tny_clamp_channel(p - 100 + 8)));
+        };
+        i = i + adv;
+    }
+    return state;
+}
+
+// ---- image model ----
+
+struct TnyAttr {
+    fg: i64,
+    bg: i64,
+    styles: i64,
+}
+
+fn tny_attr_empty() -> TnyAttr {
+    return TnyAttr { fg: 0 - 1, bg: 0 - 1, styles: 0 };
+}
+
+fn tny_attr_of_sgr_state(state: TnySgr, has_default_bg: bool, default_bg: i64) -> TnyAttr {
+    let attr: TnyAttr = tny_attr_empty();
+    if state.fg >= 0 { attr.fg = state.fg; };
+    if state.bg >= 0 {
+        attr.bg = state.bg;
+    } else {
+        if has_default_bg { attr.bg = default_bg; };
+    }
+    if state.bold { attr.styles = attr.styles | 1; };
+    if state.italic { attr.styles = attr.styles | 2; };
+    if state.underline { attr.styles = attr.styles | 4; };
+    if state.blink { attr.styles = attr.styles | 8; };
+    if state.reverse { attr.styles = attr.styles | 16; };
+    return attr;
+}
+
+fn tny_sgr_of_attr(attr: TnyAttr) -> Str {
+    let out: Str = tny_cat(tny_esc(), tny_s("[0"));
+    if attr.styles & 1 != 0 { out = str_cat(out, tny_s(";1")); };
+    if attr.styles & 2 != 0 { out = str_cat(out, tny_s(";3")); };
+    if attr.styles & 4 != 0 { out = str_cat(out, tny_s(";4")); };
+    if attr.styles & 8 != 0 { out = str_cat(out, tny_s(";5")); };
+    if attr.styles & 16 != 0 { out = str_cat(out, tny_s(";7")); };
+    if attr.fg >= 0 {
+        out = str_cat(out, tny_s(";38;2;"));
+        out = str_cat(out, tny_int_str((attr.fg >> 16) & 255));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str((attr.fg >> 8) & 255));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str(attr.fg & 255));
+    };
+    if attr.bg >= 0 {
+        out = str_cat(out, tny_s(";48;2;"));
+        out = str_cat(out, tny_int_str((attr.bg >> 16) & 255));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str((attr.bg >> 8) & 255));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str(attr.bg & 255));
+    };
+    return str_cat(out, tny_s("m"));
+}
+
+struct TnyCell {
+    text: Str,
+    fg: i64,
+    bg: i64,
+    styles: i64,
+    cont: bool,
+    void: bool,
+}
+
+fn tny_void_cell() -> TnyCell {
+    return TnyCell { text: tny_s(" "), fg: 0 - 1, bg: 0 - 1, styles: 0, cont: false, void: true };
+}
+
+// TODO(G374): Notty image modeled as observable cell grid (see sla/GAPS.md).
+struct TnyImage {
+    w: i64,
+    h: i64,
+    cells: Vec<TnyCell>,
+}
+
+fn tny_img_empty() -> TnyImage {
+    return TnyImage { w: 0, h: 0, cells: Vec::new() };
+}
+
+fn tny_img_copy(img: &TnyImage) -> TnyImage {
+    let cells: Vec<TnyCell> = Vec::new();
+    let i: i64 = 0;
+    while i < len(img.cells) {
+        cells.push(img.cells[i]);
+        i = i + 1;
+    }
+    return TnyImage { w: img.w, h: img.h, cells: cells };
+}
+
+fn tny_img_cell_at(img: &TnyImage, x: i64, y: i64) -> TnyCell {
+    if x < 0 || y < 0 || x >= img.w || y >= img.h { return tny_void_cell(); };
+    return img.cells[y * img.w + x];
+}
+
+// TODO(G374): I.string cell construction mirrors the stub grid model.
+fn tny_img_string(attr: TnyAttr, s: Str) -> TnyImage {
+    let cells: Vec<TnyCell> = Vec::new();
+    let n: i64 = tny_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let d: TnyDecode = tny_decode(s, i);
+        let text: Str = tny_sub(s, i, d.step);
+        let w: i64 = tny_cp_width(d.cp);
+        if w == 0 {
+            if len(cells) > 0 && cells[len(cells) - 1].cont == false {
+                let last: TnyCell = cells[len(cells) - 1];
+                last.text = str_cat(last.text, text);
+                cells[len(cells) - 1] = last;
+            } else {
+                cells.push(TnyCell { text: text, fg: attr.fg, bg: attr.bg, styles: attr.styles, cont: false, void: false });
+            }
+        } else {
+            if w == 2 {
+                cells.push(TnyCell { text: text, fg: attr.fg, bg: attr.bg, styles: attr.styles, cont: false, void: false });
+                cells.push(TnyCell { text: tny_s(""), fg: attr.fg, bg: attr.bg, styles: attr.styles, cont: true, void: false });
+            } else {
+                cells.push(TnyCell { text: text, fg: attr.fg, bg: attr.bg, styles: attr.styles, cont: false, void: false });
+            }
+        }
+        i = i + d.step;
+    }
+    return TnyImage { w: len(cells), h: 1, cells: cells };
+}
+
+fn tny_img_char(attr: TnyAttr, c: i64, w: i64, h: i64) -> TnyImage {
+    if w <= 0 || h <= 0 { return tny_img_empty(); };
+    let cells: Vec<TnyCell> = Vec::new();
+    let total: i64 = w * h;
+    let i: i64 = 0;
+    while i < total {
+        cells.push(TnyCell { text: tny_byte_str(c), fg: attr.fg, bg: attr.bg, styles: attr.styles, cont: false, void: false });
+        i = i + 1;
+    }
+    return TnyImage { w: w, h: h, cells: cells };
+}
+
+fn tny_img_hcat(a: &TnyImage, b: &TnyImage) -> TnyImage {
+    let w: i64 = a.w + b.w;
+    let h: i64 = a.h;
+    if b.h > h { h = b.h; };
+    if w == 0 || h == 0 { return TnyImage { w: w, h: h, cells: Vec::new() }; };
+    let cells: Vec<TnyCell> = Vec::new();
+    let y: i64 = 0;
+    while y < h {
+        let x: i64 = 0;
+        while x < w {
+            if x < a.w {
+                cells.push(tny_img_cell_at(a, x, y));
+            } else {
+                cells.push(tny_img_cell_at(b, x - a.w, y));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return TnyImage { w: w, h: h, cells: cells };
+}
+
+fn tny_img_vcat(a: &TnyImage, b: &TnyImage) -> TnyImage {
+    let w: i64 = a.w;
+    if b.w > w { w = b.w; };
+    let h: i64 = a.h + b.h;
+    if w == 0 || h == 0 { return TnyImage { w: w, h: h, cells: Vec::new() }; };
+    let cells: Vec<TnyCell> = Vec::new();
+    let y: i64 = 0;
+    while y < h {
+        let x: i64 = 0;
+        while x < w {
+            if y < a.h {
+                cells.push(tny_img_cell_at(a, x, y));
+            } else {
+                cells.push(tny_img_cell_at(b, x, y - a.h));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return TnyImage { w: w, h: h, cells: cells };
+}
+
+fn tny_cat_balanced(images: &Vec<TnyImage>, vertical: bool) -> TnyImage {
+    if len(images) == 0 { return tny_img_empty(); };
+    let cur: Vec<TnyImage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(images) {
+        cur.push(images[i]);
+        i = i + 1;
+    }
+    while len(cur) > 1 {
+        let next: Vec<TnyImage> = Vec::new();
+        let j: i64 = 0;
+        while j < len(cur) {
+            if j + 1 < len(cur) {
+                if vertical {
+                    next.push(tny_img_vcat(&cur[j], &cur[j + 1]));
+                } else {
+                    next.push(tny_img_hcat(&cur[j], &cur[j + 1]));
+                }
+                j = j + 2;
+            } else {
+                next.push(cur[j]);
+                j = j + 1;
+            }
+        }
+        cur = next;
+    }
+    return cur[0];
+}
+
+fn tny_render(img: &TnyImage, cap: i64, x0: i64, y0: i64, w: i64, h: i64) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let ww: i64 = w;
+    if ww < 0 { ww = 0; };
+    let hh: i64 = h;
+    if hh < 0 { hh = 0; };
+    let row: i64 = 0;
+    while row < hh {
+        if row > 0 { parts.push(tny_byte_str(10)); };
+        let y: i64 = y0 + row;
+        if cap == 0 {
+            let x: i64 = 0;
+            while x < ww {
+                let c: TnyCell = tny_img_cell_at(img, x0 + x, y);
+                if c.cont == false { parts.push(c.text); };
+                x = x + 1;
+            }
+        } else {
+            let has_cur: bool = false;
+            let cur_fg: i64 = 0 - 1;
+            let cur_bg: i64 = 0 - 1;
+            let cur_st: i64 = 0;
+            let x: i64 = 0;
+            while x < ww {
+                let c: TnyCell = tny_img_cell_at(img, x0 + x, y);
+                if c.cont == false {
+                    if has_cur == false || c.fg != cur_fg || c.bg != cur_bg || c.styles != cur_st {
+                        parts.push(tny_sgr_of_attr(TnyAttr { fg: c.fg, bg: c.bg, styles: c.styles }));
+                        has_cur = true;
+                        cur_fg = c.fg;
+                        cur_bg = c.bg;
+                        cur_st = c.styles;
+                    };
+                    parts.push(c.text);
+                };
+                x = x + 1;
+            }
+            parts.push(tny_cat(tny_esc(), tny_s("[0m")));
+            parts.push(tny_cat(tny_esc(), tny_s("[K")));
+        }
+        row = row + 1;
+    }
+    return tny_join_strs(&parts);
+}
+
+fn tny_render_to_string(cap: i64, width: i64, height: i64, img: &TnyImage) -> Str {
+    return tny_render(img, cap, 0, 0, width, height);
+}
+
+// ---- sanitize ----
+
+struct TnySanitized {
+    text: Str,
+    col: i64,
+}
+
+fn tny_sanitize_segment(col0: i64, text0: Str) -> TnySanitized {
+    let text: Str = tny_utf8_sanitize(text0);
+    let out: Str = tny_s("");
+    let col: i64 = col0;
+    let i: i64 = 0;
+    let n: i64 = tny_len(text);
+    while i < n {
+        let c: i64 = tny_byte(text, i);
+        if c == 9 {
+            let spaces: i64 = 8 - (col % 8);
+            let k: i64 = 0;
+            while k < spaces {
+                out = str_cat(out, tny_s(" "));
+                k = k + 1;
+            }
+            col = col + spaces;
+            i = i + 1;
+        } else {
+            if c < 32 || c == 127 {
+                i = i + 1;
+            } else {
+                if c >= 194 && c < 224 && i + 1 < n && tny_byte(text, i + 1) >= 128 && tny_byte(text, i + 1) < 160 {
+                    i = i + 2;
+                } else {
+                    let step: i64 = 1;
+                    if c >= 128 && c < 224 { step = 2; };
+                    if c >= 224 && c < 240 { step = 3; };
+                    if c >= 240 { step = 4; };
+                    if step > n - i { step = n - i; };
+                    out = str_cat(out, tny_sub(text, i, step));
+                    col = col + 1;
+                    i = i + step;
+                }
+            }
+        }
+    }
+    return TnySanitized { text: out, col: col };
+}
+fn tny_in_extend_0(cp: i64) -> bool {
+    if cp >= 768 && cp <= 879 { return true; };
+    if cp >= 1155 && cp <= 1161 { return true; };
+    if cp >= 1425 && cp <= 1469 { return true; };
+    if cp >= 1471 && cp <= 1471 { return true; };
+    if cp >= 1473 && cp <= 1474 { return true; };
+    if cp >= 1476 && cp <= 1479 { return true; };
+    if cp >= 1552 && cp <= 1562 { return true; };
+    if cp >= 1611 && cp <= 1631 { return true; };
+    if cp >= 1648 && cp <= 1648 { return true; };
+    if cp >= 1750 && cp <= 1756 { return true; };
+    if cp >= 1759 && cp <= 1764 { return true; };
+    if cp >= 1767 && cp <= 1768 { return true; };
+    if cp >= 1770 && cp <= 1773 { return true; };
+    if cp >= 1809 && cp <= 1809 { return true; };
+    if cp >= 1840 && cp <= 1866 { return true; };
+    if cp >= 1958 && cp <= 1968 { return true; };
+    return false;
+}
+fn tny_in_extend_1(cp: i64) -> bool {
+    if cp >= 2027 && cp <= 2035 { return true; };
+    if cp >= 2070 && cp <= 2073 { return true; };
+    if cp >= 2075 && cp <= 2083 { return true; };
+    if cp >= 2085 && cp <= 2087 { return true; };
+    if cp >= 2089 && cp <= 2093 { return true; };
+    if cp >= 2137 && cp <= 2139 { return true; };
+    if cp >= 2259 && cp <= 2306 { return true; };
+    if cp >= 2362 && cp <= 2362 { return true; };
+    if cp >= 2364 && cp <= 2364 { return true; };
+    if cp >= 2369 && cp <= 2376 { return true; };
+    if cp >= 2381 && cp <= 2381 { return true; };
+    if cp >= 2385 && cp <= 2391 { return true; };
+    if cp >= 2402 && cp <= 2403 { return true; };
+    if cp >= 2433 && cp <= 2433 { return true; };
+    if cp >= 2492 && cp <= 2492 { return true; };
+    if cp >= 2497 && cp <= 2500 { return true; };
+    return false;
+}
+fn tny_in_extend_2(cp: i64) -> bool {
+    if cp >= 2509 && cp <= 2509 { return true; };
+    if cp >= 2530 && cp <= 2531 { return true; };
+    if cp >= 2561 && cp <= 2562 { return true; };
+    if cp >= 2620 && cp <= 2620 { return true; };
+    if cp >= 2625 && cp <= 2626 { return true; };
+    if cp >= 2631 && cp <= 2632 { return true; };
+    if cp >= 2635 && cp <= 2637 { return true; };
+    if cp >= 2641 && cp <= 2641 { return true; };
+    if cp >= 2672 && cp <= 2673 { return true; };
+    if cp >= 2677 && cp <= 2677 { return true; };
+    if cp >= 2689 && cp <= 2690 { return true; };
+    if cp >= 2748 && cp <= 2748 { return true; };
+    if cp >= 2753 && cp <= 2757 { return true; };
+    if cp >= 2759 && cp <= 2760 { return true; };
+    if cp >= 2765 && cp <= 2765 { return true; };
+    if cp >= 2786 && cp <= 2787 { return true; };
+    return false;
+}
+fn tny_in_extend_3(cp: i64) -> bool {
+    if cp >= 2817 && cp <= 2817 { return true; };
+    if cp >= 2876 && cp <= 2876 { return true; };
+    if cp >= 2879 && cp <= 2879 { return true; };
+    if cp >= 2881 && cp <= 2884 { return true; };
+    if cp >= 2893 && cp <= 2893 { return true; };
+    if cp >= 2902 && cp <= 2902 { return true; };
+    if cp >= 2914 && cp <= 2915 { return true; };
+    if cp >= 2946 && cp <= 2946 { return true; };
+    if cp >= 3008 && cp <= 3008 { return true; };
+    if cp >= 3021 && cp <= 3021 { return true; };
+    if cp >= 3072 && cp <= 3072 { return true; };
+    if cp >= 3134 && cp <= 3136 { return true; };
+    if cp >= 3142 && cp <= 3144 { return true; };
+    if cp >= 3146 && cp <= 3149 { return true; };
+    if cp >= 3157 && cp <= 3158 { return true; };
+    if cp >= 3170 && cp <= 3171 { return true; };
+    return false;
+}
+fn tny_in_extend_4(cp: i64) -> bool {
+    if cp >= 3201 && cp <= 3201 { return true; };
+    if cp >= 3260 && cp <= 3260 { return true; };
+    if cp >= 3263 && cp <= 3263 { return true; };
+    if cp >= 3270 && cp <= 3270 { return true; };
+    if cp >= 3276 && cp <= 3277 { return true; };
+    if cp >= 3298 && cp <= 3299 { return true; };
+    if cp >= 3329 && cp <= 3329 { return true; };
+    if cp >= 3393 && cp <= 3396 { return true; };
+    if cp >= 3405 && cp <= 3405 { return true; };
+    if cp >= 3426 && cp <= 3427 { return true; };
+    if cp >= 3530 && cp <= 3530 { return true; };
+    if cp >= 3538 && cp <= 3540 { return true; };
+    if cp >= 3542 && cp <= 3542 { return true; };
+    if cp >= 3633 && cp <= 3633 { return true; };
+    if cp >= 3636 && cp <= 3642 { return true; };
+    if cp >= 3655 && cp <= 3662 { return true; };
+    return false;
+}
+fn tny_in_extend_5(cp: i64) -> bool {
+    if cp >= 3761 && cp <= 3761 { return true; };
+    if cp >= 3764 && cp <= 3769 { return true; };
+    if cp >= 3771 && cp <= 3772 { return true; };
+    if cp >= 3784 && cp <= 3789 { return true; };
+    if cp >= 3864 && cp <= 3865 { return true; };
+    if cp >= 3893 && cp <= 3893 { return true; };
+    if cp >= 3895 && cp <= 3895 { return true; };
+    if cp >= 3897 && cp <= 3897 { return true; };
+    if cp >= 3953 && cp <= 3966 { return true; };
+    if cp >= 3968 && cp <= 3972 { return true; };
+    if cp >= 3974 && cp <= 3975 { return true; };
+    if cp >= 3981 && cp <= 3991 { return true; };
+    if cp >= 3993 && cp <= 4028 { return true; };
+    if cp >= 4038 && cp <= 4038 { return true; };
+    if cp >= 4141 && cp <= 4144 { return true; };
+    if cp >= 4146 && cp <= 4151 { return true; };
+    return false;
+}
+fn tny_in_extend_6(cp: i64) -> bool {
+    if cp >= 4153 && cp <= 4154 { return true; };
+    if cp >= 4157 && cp <= 4158 { return true; };
+    if cp >= 4184 && cp <= 4185 { return true; };
+    if cp >= 4190 && cp <= 4192 { return true; };
+    if cp >= 4209 && cp <= 4212 { return true; };
+    if cp >= 4226 && cp <= 4226 { return true; };
+    if cp >= 4229 && cp <= 4230 { return true; };
+    if cp >= 4237 && cp <= 4237 { return true; };
+    if cp >= 4253 && cp <= 4253 { return true; };
+    if cp >= 4448 && cp <= 4607 { return true; };
+    if cp >= 4957 && cp <= 4959 { return true; };
+    if cp >= 5906 && cp <= 5908 { return true; };
+    if cp >= 5938 && cp <= 5940 { return true; };
+    if cp >= 5970 && cp <= 5971 { return true; };
+    if cp >= 6002 && cp <= 6003 { return true; };
+    if cp >= 6068 && cp <= 6069 { return true; };
+    return false;
+}
+fn tny_in_extend_7(cp: i64) -> bool {
+    if cp >= 6071 && cp <= 6077 { return true; };
+    if cp >= 6086 && cp <= 6086 { return true; };
+    if cp >= 6089 && cp <= 6099 { return true; };
+    if cp >= 6109 && cp <= 6109 { return true; };
+    if cp >= 6155 && cp <= 6158 { return true; };
+    if cp >= 6313 && cp <= 6313 { return true; };
+    if cp >= 6432 && cp <= 6434 { return true; };
+    if cp >= 6439 && cp <= 6440 { return true; };
+    if cp >= 6450 && cp <= 6450 { return true; };
+    if cp >= 6457 && cp <= 6459 { return true; };
+    if cp >= 6679 && cp <= 6680 { return true; };
+    if cp >= 6683 && cp <= 6683 { return true; };
+    if cp >= 6742 && cp <= 6742 { return true; };
+    if cp >= 6744 && cp <= 6750 { return true; };
+    if cp >= 6752 && cp <= 6752 { return true; };
+    if cp >= 6754 && cp <= 6754 { return true; };
+    return false;
+}
+fn tny_in_extend_8(cp: i64) -> bool {
+    if cp >= 6757 && cp <= 6764 { return true; };
+    if cp >= 6771 && cp <= 6780 { return true; };
+    if cp >= 6783 && cp <= 6783 { return true; };
+    if cp >= 6832 && cp <= 6846 { return true; };
+    if cp >= 6912 && cp <= 6915 { return true; };
+    if cp >= 6964 && cp <= 6964 { return true; };
+    if cp >= 6966 && cp <= 6970 { return true; };
+    if cp >= 6972 && cp <= 6972 { return true; };
+    if cp >= 6978 && cp <= 6978 { return true; };
+    if cp >= 7019 && cp <= 7027 { return true; };
+    if cp >= 7040 && cp <= 7041 { return true; };
+    if cp >= 7074 && cp <= 7077 { return true; };
+    if cp >= 7080 && cp <= 7081 { return true; };
+    if cp >= 7083 && cp <= 7085 { return true; };
+    if cp >= 7142 && cp <= 7142 { return true; };
+    if cp >= 7144 && cp <= 7145 { return true; };
+    return false;
+}
+fn tny_in_extend_9(cp: i64) -> bool {
+    if cp >= 7149 && cp <= 7149 { return true; };
+    if cp >= 7151 && cp <= 7153 { return true; };
+    if cp >= 7212 && cp <= 7219 { return true; };
+    if cp >= 7222 && cp <= 7223 { return true; };
+    if cp >= 7376 && cp <= 7378 { return true; };
+    if cp >= 7380 && cp <= 7392 { return true; };
+    if cp >= 7394 && cp <= 7400 { return true; };
+    if cp >= 7405 && cp <= 7405 { return true; };
+    if cp >= 7412 && cp <= 7412 { return true; };
+    if cp >= 7416 && cp <= 7417 { return true; };
+    if cp >= 7616 && cp <= 7669 { return true; };
+    if cp >= 7676 && cp <= 7679 { return true; };
+    if cp >= 8204 && cp <= 8204 { return true; };
+    if cp >= 8400 && cp <= 8432 { return true; };
+    if cp >= 11503 && cp <= 11505 { return true; };
+    if cp >= 11647 && cp <= 11647 { return true; };
+    return false;
+}
+fn tny_in_extend_10(cp: i64) -> bool {
+    if cp >= 11744 && cp <= 11775 { return true; };
+    if cp >= 12330 && cp <= 12335 { return true; };
+    if cp >= 12441 && cp <= 12442 { return true; };
+    if cp >= 42607 && cp <= 42610 { return true; };
+    if cp >= 42612 && cp <= 42621 { return true; };
+    if cp >= 42654 && cp <= 42655 { return true; };
+    if cp >= 42736 && cp <= 42737 { return true; };
+    if cp >= 43010 && cp <= 43010 { return true; };
+    if cp >= 43014 && cp <= 43014 { return true; };
+    if cp >= 43019 && cp <= 43019 { return true; };
+    if cp >= 43045 && cp <= 43046 { return true; };
+    if cp >= 43204 && cp <= 43204 { return true; };
+    if cp >= 43232 && cp <= 43249 { return true; };
+    if cp >= 43302 && cp <= 43309 { return true; };
+    if cp >= 43335 && cp <= 43345 { return true; };
+    if cp >= 43392 && cp <= 43394 { return true; };
+    return false;
+}
+fn tny_in_extend_11(cp: i64) -> bool {
+    if cp >= 43443 && cp <= 43443 { return true; };
+    if cp >= 43446 && cp <= 43449 { return true; };
+    if cp >= 43452 && cp <= 43452 { return true; };
+    if cp >= 43493 && cp <= 43493 { return true; };
+    if cp >= 43561 && cp <= 43566 { return true; };
+    if cp >= 43569 && cp <= 43570 { return true; };
+    if cp >= 43573 && cp <= 43574 { return true; };
+    if cp >= 43587 && cp <= 43587 { return true; };
+    if cp >= 43596 && cp <= 43596 { return true; };
+    if cp >= 43644 && cp <= 43644 { return true; };
+    if cp >= 43696 && cp <= 43696 { return true; };
+    if cp >= 43698 && cp <= 43700 { return true; };
+    if cp >= 43703 && cp <= 43704 { return true; };
+    if cp >= 43710 && cp <= 43711 { return true; };
+    if cp >= 43713 && cp <= 43713 { return true; };
+    if cp >= 43756 && cp <= 43757 { return true; };
+    return false;
+}
+fn tny_in_extend_12(cp: i64) -> bool {
+    if cp >= 43766 && cp <= 43766 { return true; };
+    if cp >= 44005 && cp <= 44005 { return true; };
+    if cp >= 44008 && cp <= 44008 { return true; };
+    if cp >= 44013 && cp <= 44013 { return true; };
+    if cp >= 64286 && cp <= 64286 { return true; };
+    if cp >= 65024 && cp <= 65039 { return true; };
+    if cp >= 65056 && cp <= 65071 { return true; };
+    if cp >= 66045 && cp <= 66045 { return true; };
+    if cp >= 66272 && cp <= 66272 { return true; };
+    if cp >= 66422 && cp <= 66426 { return true; };
+    if cp >= 68097 && cp <= 68099 { return true; };
+    if cp >= 68101 && cp <= 68102 { return true; };
+    if cp >= 68108 && cp <= 68111 { return true; };
+    if cp >= 68152 && cp <= 68154 { return true; };
+    if cp >= 68159 && cp <= 68159 { return true; };
+    if cp >= 68325 && cp <= 68326 { return true; };
+    return false;
+}
+fn tny_in_extend_13(cp: i64) -> bool {
+    if cp >= 69633 && cp <= 69633 { return true; };
+    if cp >= 69688 && cp <= 69702 { return true; };
+    if cp >= 69744 && cp <= 69744 { return true; };
+    if cp >= 69747 && cp <= 69748 { return true; };
+    if cp >= 69759 && cp <= 69761 { return true; };
+    if cp >= 69811 && cp <= 69814 { return true; };
+    if cp >= 69817 && cp <= 69818 { return true; };
+    if cp >= 69888 && cp <= 69890 { return true; };
+    if cp >= 69927 && cp <= 69931 { return true; };
+    if cp >= 69933 && cp <= 69940 { return true; };
+    if cp >= 70003 && cp <= 70003 { return true; };
+    if cp >= 70016 && cp <= 70017 { return true; };
+    if cp >= 70070 && cp <= 70078 { return true; };
+    if cp >= 70090 && cp <= 70092 { return true; };
+    if cp >= 70191 && cp <= 70193 { return true; };
+    if cp >= 70196 && cp <= 70196 { return true; };
+    return false;
+}
+fn tny_in_extend_14(cp: i64) -> bool {
+    if cp >= 70198 && cp <= 70199 { return true; };
+    if cp >= 70367 && cp <= 70367 { return true; };
+    if cp >= 70371 && cp <= 70378 { return true; };
+    if cp >= 70400 && cp <= 70401 { return true; };
+    if cp >= 70460 && cp <= 70460 { return true; };
+    if cp >= 70464 && cp <= 70464 { return true; };
+    if cp >= 70502 && cp <= 70508 { return true; };
+    if cp >= 70512 && cp <= 70516 { return true; };
+    if cp >= 70712 && cp <= 70719 { return true; };
+    if cp >= 70722 && cp <= 70724 { return true; };
+    if cp >= 70726 && cp <= 70726 { return true; };
+    if cp >= 70835 && cp <= 70840 { return true; };
+    if cp >= 70842 && cp <= 70842 { return true; };
+    if cp >= 70847 && cp <= 70848 { return true; };
+    if cp >= 70850 && cp <= 70851 { return true; };
+    if cp >= 71090 && cp <= 71093 { return true; };
+    return false;
+}
+fn tny_in_extend_15(cp: i64) -> bool {
+    if cp >= 71100 && cp <= 71101 { return true; };
+    if cp >= 71103 && cp <= 71104 { return true; };
+    if cp >= 71132 && cp <= 71133 { return true; };
+    if cp >= 71219 && cp <= 71226 { return true; };
+    if cp >= 71229 && cp <= 71229 { return true; };
+    if cp >= 71231 && cp <= 71232 { return true; };
+    if cp >= 71339 && cp <= 71339 { return true; };
+    if cp >= 71341 && cp <= 71341 { return true; };
+    if cp >= 71344 && cp <= 71349 { return true; };
+    if cp >= 71351 && cp <= 71351 { return true; };
+    if cp >= 71453 && cp <= 71455 { return true; };
+    if cp >= 71458 && cp <= 71461 { return true; };
+    if cp >= 71463 && cp <= 71467 { return true; };
+    if cp >= 72193 && cp <= 72202 { return true; };
+    if cp >= 72243 && cp <= 72248 { return true; };
+    if cp >= 72251 && cp <= 72254 { return true; };
+    return false;
+}
+fn tny_in_extend_16(cp: i64) -> bool {
+    if cp >= 72263 && cp <= 72263 { return true; };
+    if cp >= 72273 && cp <= 72278 { return true; };
+    if cp >= 72281 && cp <= 72283 { return true; };
+    if cp >= 72330 && cp <= 72342 { return true; };
+    if cp >= 72344 && cp <= 72345 { return true; };
+    if cp >= 72752 && cp <= 72758 { return true; };
+    if cp >= 72760 && cp <= 72765 { return true; };
+    if cp >= 72767 && cp <= 72767 { return true; };
+    if cp >= 72850 && cp <= 72871 { return true; };
+    if cp >= 72874 && cp <= 72880 { return true; };
+    if cp >= 72882 && cp <= 72883 { return true; };
+    if cp >= 72885 && cp <= 72886 { return true; };
+    if cp >= 92912 && cp <= 92916 { return true; };
+    if cp >= 92976 && cp <= 92982 { return true; };
+    if cp >= 94031 && cp <= 94031 { return true; };
+    if cp >= 94095 && cp <= 94098 { return true; };
+    return false;
+}
+fn tny_in_extend_17(cp: i64) -> bool {
+    if cp >= 94180 && cp <= 94180 { return true; };
+    if cp >= 113821 && cp <= 113822 { return true; };
+    if cp >= 119143 && cp <= 119145 { return true; };
+    if cp >= 119163 && cp <= 119170 { return true; };
+    if cp >= 119173 && cp <= 119179 { return true; };
+    if cp >= 119210 && cp <= 119213 { return true; };
+    if cp >= 119362 && cp <= 119364 { return true; };
+    if cp >= 121344 && cp <= 121398 { return true; };
+    if cp >= 121403 && cp <= 121452 { return true; };
+    if cp >= 121461 && cp <= 121461 { return true; };
+    if cp >= 121476 && cp <= 121476 { return true; };
+    if cp >= 121499 && cp <= 121503 { return true; };
+    if cp >= 121505 && cp <= 121519 { return true; };
+    if cp >= 125136 && cp <= 125142 { return true; };
+    if cp >= 917760 && cp <= 917999 { return true; };
+    return false;
+}
+fn tny_is_extend(cp: i64) -> bool {
+    if tny_in_extend_0(cp) { return true; };
+    if tny_in_extend_1(cp) { return true; };
+    if tny_in_extend_2(cp) { return true; };
+    if tny_in_extend_3(cp) { return true; };
+    if tny_in_extend_4(cp) { return true; };
+    if tny_in_extend_5(cp) { return true; };
+    if tny_in_extend_6(cp) { return true; };
+    if tny_in_extend_7(cp) { return true; };
+    if tny_in_extend_8(cp) { return true; };
+    if tny_in_extend_9(cp) { return true; };
+    if tny_in_extend_10(cp) { return true; };
+    if tny_in_extend_11(cp) { return true; };
+    if tny_in_extend_12(cp) { return true; };
+    if tny_in_extend_13(cp) { return true; };
+    if tny_in_extend_14(cp) { return true; };
+    if tny_in_extend_15(cp) { return true; };
+    if tny_in_extend_16(cp) { return true; };
+    if tny_in_extend_17(cp) { return true; };
+    return false;
+}
+fn tny_in_spacing_0(cp: i64) -> bool {
+    if cp >= 2307 && cp <= 2307 { return true; };
+    if cp >= 2363 && cp <= 2363 { return true; };
+    if cp >= 2366 && cp <= 2368 { return true; };
+    if cp >= 2377 && cp <= 2380 { return true; };
+    if cp >= 2382 && cp <= 2383 { return true; };
+    if cp >= 2434 && cp <= 2435 { return true; };
+    if cp >= 2494 && cp <= 2496 { return true; };
+    if cp >= 2503 && cp <= 2504 { return true; };
+    if cp >= 2507 && cp <= 2508 { return true; };
+    if cp >= 2519 && cp <= 2519 { return true; };
+    if cp >= 2563 && cp <= 2563 { return true; };
+    if cp >= 2622 && cp <= 2624 { return true; };
+    if cp >= 2691 && cp <= 2691 { return true; };
+    if cp >= 2750 && cp <= 2752 { return true; };
+    if cp >= 2761 && cp <= 2761 { return true; };
+    if cp >= 2763 && cp <= 2764 { return true; };
+    return false;
+}
+fn tny_in_spacing_1(cp: i64) -> bool {
+    if cp >= 2818 && cp <= 2819 { return true; };
+    if cp >= 2878 && cp <= 2878 { return true; };
+    if cp >= 2880 && cp <= 2880 { return true; };
+    if cp >= 2887 && cp <= 2888 { return true; };
+    if cp >= 2891 && cp <= 2892 { return true; };
+    if cp >= 2903 && cp <= 2903 { return true; };
+    if cp >= 3006 && cp <= 3007 { return true; };
+    if cp >= 3009 && cp <= 3010 { return true; };
+    if cp >= 3014 && cp <= 3016 { return true; };
+    if cp >= 3018 && cp <= 3020 { return true; };
+    if cp >= 3031 && cp <= 3031 { return true; };
+    if cp >= 3073 && cp <= 3075 { return true; };
+    if cp >= 3137 && cp <= 3140 { return true; };
+    if cp >= 3202 && cp <= 3203 { return true; };
+    if cp >= 3262 && cp <= 3262 { return true; };
+    if cp >= 3264 && cp <= 3268 { return true; };
+    return false;
+}
+fn tny_in_spacing_2(cp: i64) -> bool {
+    if cp >= 3271 && cp <= 3272 { return true; };
+    if cp >= 3274 && cp <= 3275 { return true; };
+    if cp >= 3285 && cp <= 3286 { return true; };
+    if cp >= 3330 && cp <= 3331 { return true; };
+    if cp >= 3390 && cp <= 3392 { return true; };
+    if cp >= 3398 && cp <= 3400 { return true; };
+    if cp >= 3402 && cp <= 3404 { return true; };
+    if cp >= 3415 && cp <= 3415 { return true; };
+    if cp >= 3458 && cp <= 3458 { return true; };
+    if cp >= 3530 && cp <= 3530 { return true; };
+    if cp >= 3535 && cp <= 3537 { return true; };
+    if cp >= 3544 && cp <= 3551 { return true; };
+    if cp >= 3570 && cp <= 3571 { return true; };
+    if cp >= 3634 && cp <= 3635 { return true; };
+    if cp >= 3653 && cp <= 3654 { return true; };
+    if cp >= 3762 && cp <= 3763 { return true; };
+    return false;
+}
+fn tny_in_spacing_3(cp: i64) -> bool {
+    if cp >= 3781 && cp <= 3782 { return true; };
+    if cp >= 3902 && cp <= 3902 { return true; };
+    if cp >= 3903 && cp <= 3903 { return true; };
+    if cp >= 3967 && cp <= 3967 { return true; };
+    if cp >= 4139 && cp <= 4140 { return true; };
+    if cp >= 4145 && cp <= 4145 { return true; };
+    if cp >= 4152 && cp <= 4152 { return true; };
+    if cp >= 4155 && cp <= 4156 { return true; };
+    if cp >= 4182 && cp <= 4183 { return true; };
+    if cp >= 4194 && cp <= 4196 { return true; };
+    if cp >= 4199 && cp <= 4205 { return true; };
+    if cp >= 4227 && cp <= 4228 { return true; };
+    if cp >= 4231 && cp <= 4236 { return true; };
+    if cp >= 4239 && cp <= 4239 { return true; };
+    if cp >= 4250 && cp <= 4252 { return true; };
+    if cp >= 6070 && cp <= 6070 { return true; };
+    return false;
+}
+fn tny_in_spacing_4(cp: i64) -> bool {
+    if cp >= 6078 && cp <= 6085 { return true; };
+    if cp >= 6087 && cp <= 6088 { return true; };
+    if cp >= 6435 && cp <= 6438 { return true; };
+    if cp >= 6441 && cp <= 6443 { return true; };
+    if cp >= 6448 && cp <= 6449 { return true; };
+    if cp >= 6451 && cp <= 6456 { return true; };
+    if cp >= 6576 && cp <= 6592 { return true; };
+    if cp >= 6600 && cp <= 6601 { return true; };
+    if cp >= 6681 && cp <= 6682 { return true; };
+    if cp >= 6741 && cp <= 6741 { return true; };
+    if cp >= 6743 && cp <= 6743 { return true; };
+    if cp >= 6753 && cp <= 6753 { return true; };
+    if cp >= 6755 && cp <= 6756 { return true; };
+    if cp >= 6765 && cp <= 6770 { return true; };
+    if cp >= 6916 && cp <= 6916 { return true; };
+    if cp >= 6965 && cp <= 6965 { return true; };
+    return false;
+}
+fn tny_in_spacing_5(cp: i64) -> bool {
+    if cp >= 6971 && cp <= 6971 { return true; };
+    if cp >= 6973 && cp <= 6977 { return true; };
+    if cp >= 6979 && cp <= 6980 { return true; };
+    if cp >= 7042 && cp <= 7042 { return true; };
+    if cp >= 7073 && cp <= 7073 { return true; };
+    if cp >= 7078 && cp <= 7079 { return true; };
+    if cp >= 7082 && cp <= 7082 { return true; };
+    if cp >= 7143 && cp <= 7143 { return true; };
+    if cp >= 7146 && cp <= 7148 { return true; };
+    if cp >= 7150 && cp <= 7150 { return true; };
+    if cp >= 7154 && cp <= 7155 { return true; };
+    if cp >= 7204 && cp <= 7211 { return true; };
+    if cp >= 7220 && cp <= 7221 { return true; };
+    if cp >= 7393 && cp <= 7393 { return true; };
+    if cp >= 7415 && cp <= 7415 { return true; };
+    if cp >= 12334 && cp <= 12335 { return true; };
+    return false;
+}
+fn tny_in_spacing_6(cp: i64) -> bool {
+    if cp >= 42888 && cp <= 42888 { return true; };
+    if cp >= 43043 && cp <= 43044 { return true; };
+    if cp >= 43047 && cp <= 43047 { return true; };
+    if cp >= 43136 && cp <= 43137 { return true; };
+    if cp >= 43188 && cp <= 43203 { return true; };
+    if cp >= 43346 && cp <= 43347 { return true; };
+    if cp >= 43395 && cp <= 43395 { return true; };
+    if cp >= 43444 && cp <= 43445 { return true; };
+    if cp >= 43450 && cp <= 43451 { return true; };
+    if cp >= 43454 && cp <= 43456 { return true; };
+    if cp >= 43494 && cp <= 43494 { return true; };
+    if cp >= 43567 && cp <= 43568 { return true; };
+    if cp >= 43571 && cp <= 43572 { return true; };
+    if cp >= 43584 && cp <= 43586 { return true; };
+    if cp >= 43643 && cp <= 43643 { return true; };
+    if cp >= 43697 && cp <= 43697 { return true; };
+    return false;
+}
+fn tny_in_spacing_7(cp: i64) -> bool {
+    if cp >= 43701 && cp <= 43702 { return true; };
+    if cp >= 43705 && cp <= 43709 { return true; };
+    if cp >= 43712 && cp <= 43712 { return true; };
+    if cp >= 43714 && cp <= 43714 { return true; };
+    if cp >= 43739 && cp <= 43741 { return true; };
+    if cp >= 44003 && cp <= 44004 { return true; };
+    if cp >= 44006 && cp <= 44007 { return true; };
+    if cp >= 44009 && cp <= 44010 { return true; };
+    if cp >= 44012 && cp <= 44012 { return true; };
+    if cp >= 69635 && cp <= 69635 { return true; };
+    if cp >= 69762 && cp <= 69762 { return true; };
+    if cp >= 69808 && cp <= 69810 { return true; };
+    if cp >= 69815 && cp <= 69816 { return true; };
+    if cp >= 69891 && cp <= 69891 { return true; };
+    if cp >= 70018 && cp <= 70018 { return true; };
+    if cp >= 70067 && cp <= 70069 { return true; };
+    return false;
+}
+fn tny_in_spacing_8(cp: i64) -> bool {
+    if cp >= 70079 && cp <= 70080 { return true; };
+    if cp >= 70082 && cp <= 70083 { return true; };
+    if cp >= 70089 && cp <= 70089 { return true; };
+    if cp >= 70094 && cp <= 70095 { return true; };
+    if cp >= 70188 && cp <= 70190 { return true; };
+    if cp >= 70194 && cp <= 70195 { return true; };
+    if cp >= 70197 && cp <= 70197 { return true; };
+    if cp >= 70368 && cp <= 70370 { return true; };
+    if cp >= 70402 && cp <= 70403 { return true; };
+    if cp >= 70461 && cp <= 70462 { return true; };
+    if cp >= 70463 && cp <= 70463 { return true; };
+    if cp >= 70465 && cp <= 70472 { return true; };
+    if cp >= 70475 && cp <= 70476 { return true; };
+    if cp >= 70487 && cp <= 70487 { return true; };
+    if cp >= 70493 && cp <= 70497 { return true; };
+    if cp >= 70709 && cp <= 70711 { return true; };
+    return false;
+}
+fn tny_in_spacing_9(cp: i64) -> bool {
+    if cp >= 70720 && cp <= 70721 { return true; };
+    if cp >= 70725 && cp <= 70725 { return true; };
+    if cp >= 70833 && cp <= 70834 { return true; };
+    if cp >= 70841 && cp <= 70841 { return true; };
+    if cp >= 70843 && cp <= 70846 { return true; };
+    if cp >= 70849 && cp <= 70849 { return true; };
+    if cp >= 71087 && cp <= 71089 { return true; };
+    if cp >= 71096 && cp <= 71099 { return true; };
+    if cp >= 71102 && cp <= 71102 { return true; };
+    if cp >= 71105 && cp <= 71131 { return true; };
+    if cp >= 71216 && cp <= 71218 { return true; };
+    if cp >= 71227 && cp <= 71228 { return true; };
+    if cp >= 71230 && cp <= 71230 { return true; };
+    if cp >= 71235 && cp <= 71235 { return true; };
+    if cp >= 71245 && cp <= 71245 { return true; };
+    if cp >= 71350 && cp <= 71350 { return true; };
+    return false;
+}
+fn tny_in_spacing_10(cp: i64) -> bool {
+    if cp >= 71424 && cp <= 71425 { return true; };
+    if cp >= 71428 && cp <= 71428 { return true; };
+    if cp >= 71456 && cp <= 71457 { return true; };
+    if cp >= 71462 && cp <= 71462 { return true; };
+    if cp >= 72203 && cp <= 72242 { return true; };
+    if cp >= 72249 && cp <= 72250 { return true; };
+    if cp >= 72255 && cp <= 72262 { return true; };
+    if cp >= 72264 && cp <= 72266 { return true; };
+    if cp >= 72279 && cp <= 72280 { return true; };
+    if cp >= 72284 && cp <= 72323 { return true; };
+    if cp >= 72326 && cp <= 72329 { return true; };
+    if cp >= 72343 && cp <= 72343 { return true; };
+    if cp >= 72748 && cp <= 72751 { return true; };
+    if cp >= 72766 && cp <= 72766 { return true; };
+    if cp >= 72768 && cp <= 72773 { return true; };
+    if cp >= 72784 && cp <= 72812 { return true; };
+    return false;
+}
+fn tny_in_spacing_11(cp: i64) -> bool {
+    if cp >= 72850 && cp <= 72850 { return true; };
+    if cp >= 92981 && cp <= 92981 { return true; };
+    if cp >= 94033 && cp <= 94078 { return true; };
+    if cp >= 94099 && cp <= 94111 { return true; };
+    if cp >= 94179 && cp <= 94179 { return true; };
+    if cp >= 113823 && cp <= 113823 { return true; };
+    if cp >= 119141 && cp <= 119142 { return true; };
+    if cp >= 119149 && cp <= 119154 { return true; };
+    return false;
+}
+fn tny_is_spacing_mark(cp: i64) -> bool {
+    if tny_in_spacing_0(cp) { return true; };
+    if tny_in_spacing_1(cp) { return true; };
+    if tny_in_spacing_2(cp) { return true; };
+    if tny_in_spacing_3(cp) { return true; };
+    if tny_in_spacing_4(cp) { return true; };
+    if tny_in_spacing_5(cp) { return true; };
+    if tny_in_spacing_6(cp) { return true; };
+    if tny_in_spacing_7(cp) { return true; };
+    if tny_in_spacing_8(cp) { return true; };
+    if tny_in_spacing_9(cp) { return true; };
+    if tny_in_spacing_10(cp) { return true; };
+    if tny_in_spacing_11(cp) { return true; };
+    return false;
+}
+fn tny_in_prepend_0(cp: i64) -> bool {
+    if cp >= 1536 && cp <= 1541 { return true; };
+    if cp >= 1757 && cp <= 1757 { return true; };
+    if cp >= 1807 && cp <= 1807 { return true; };
+    if cp >= 2192 && cp <= 2193 { return true; };
+    if cp >= 2274 && cp <= 2274 { return true; };
+    if cp >= 3406 && cp <= 3406 { return true; };
+    if cp >= 68102 && cp <= 68107 { return true; };
+    if cp >= 68117 && cp <= 68117 { return true; };
+    if cp >= 68152 && cp <= 68154 { return true; };
+    if cp >= 68159 && cp <= 68159 { return true; };
+    if cp >= 68325 && cp <= 68326 { return true; };
+    if cp >= 69821 && cp <= 69821 { return true; };
+    if cp >= 69837 && cp <= 69837 { return true; };
+    if cp >= 70080 && cp <= 70080 { return true; };
+    if cp >= 70082 && cp <= 70085 { return true; };
+    if cp >= 70089 && cp <= 70089 { return true; };
+    return false;
+}
+fn tny_in_prepend_1(cp: i64) -> bool {
+    if cp >= 70096 && cp <= 70096 { return true; };
+    if cp >= 113824 && cp <= 113827 { return true; };
+    if cp >= 119155 && cp <= 119162 { return true; };
+    return false;
+}
+fn tny_is_prepend(cp: i64) -> bool {
+    if tny_in_prepend_0(cp) { return true; };
+    if tny_in_prepend_1(cp) { return true; };
+    return false;
+}
+fn tny_in_picto_0(cp: i64) -> bool {
+    if cp >= 169 && cp <= 169 { return true; };
+    if cp >= 174 && cp <= 174 { return true; };
+    if cp >= 8252 && cp <= 8252 { return true; };
+    if cp >= 8265 && cp <= 8265 { return true; };
+    if cp >= 8482 && cp <= 8482 { return true; };
+    if cp >= 8505 && cp <= 8505 { return true; };
+    if cp >= 8596 && cp <= 8601 { return true; };
+    if cp >= 8617 && cp <= 8618 { return true; };
+    if cp >= 8986 && cp <= 8987 { return true; };
+    if cp >= 9000 && cp <= 9000 { return true; };
+    if cp >= 9096 && cp <= 9096 { return true; };
+    if cp >= 9167 && cp <= 9167 { return true; };
+    if cp >= 9193 && cp <= 9203 { return true; };
+    if cp >= 9208 && cp <= 9210 { return true; };
+    if cp >= 9410 && cp <= 9410 { return true; };
+    if cp >= 9642 && cp <= 9643 { return true; };
+    return false;
+}
+fn tny_in_picto_1(cp: i64) -> bool {
+    if cp >= 9654 && cp <= 9654 { return true; };
+    if cp >= 9664 && cp <= 9664 { return true; };
+    if cp >= 9723 && cp <= 9726 { return true; };
+    if cp >= 9728 && cp <= 10175 { return true; };
+    if cp >= 10548 && cp <= 10549 { return true; };
+    if cp >= 11013 && cp <= 11015 { return true; };
+    if cp >= 11035 && cp <= 11036 { return true; };
+    if cp >= 11088 && cp <= 11088 { return true; };
+    if cp >= 11093 && cp <= 11093 { return true; };
+    if cp >= 12336 && cp <= 12336 { return true; };
+    if cp >= 12349 && cp <= 12349 { return true; };
+    if cp >= 12951 && cp <= 12951 { return true; };
+    if cp >= 12953 && cp <= 12953 { return true; };
+    if cp >= 126976 && cp <= 129791 { return true; };
+    return false;
+}
+fn tny_is_extended_pictographic(cp: i64) -> bool {
+    if tny_in_picto_0(cp) { return true; };
+    if tny_in_picto_1(cp) { return true; };
+    return false;
+}
+fn tny_in_wide_0(cp: i64) -> bool {
+    if cp >= 4352 && cp <= 4447 { return true; };
+    if cp >= 8986 && cp <= 8987 { return true; };
+    if cp >= 9001 && cp <= 9002 { return true; };
+    if cp >= 9193 && cp <= 9196 { return true; };
+    if cp >= 9200 && cp <= 9200 { return true; };
+    if cp >= 9203 && cp <= 9203 { return true; };
+    if cp >= 9725 && cp <= 9726 { return true; };
+    if cp >= 9748 && cp <= 9749 { return true; };
+    if cp >= 9800 && cp <= 9811 { return true; };
+    if cp >= 9855 && cp <= 9855 { return true; };
+    if cp >= 9875 && cp <= 9875 { return true; };
+    if cp >= 9889 && cp <= 9889 { return true; };
+    if cp >= 9898 && cp <= 9899 { return true; };
+    if cp >= 9917 && cp <= 9918 { return true; };
+    if cp >= 9924 && cp <= 9925 { return true; };
+    if cp >= 9934 && cp <= 9934 { return true; };
+    return false;
+}
+fn tny_in_wide_1(cp: i64) -> bool {
+    if cp >= 9940 && cp <= 9940 { return true; };
+    if cp >= 9962 && cp <= 9962 { return true; };
+    if cp >= 9970 && cp <= 9971 { return true; };
+    if cp >= 9973 && cp <= 9973 { return true; };
+    if cp >= 9978 && cp <= 9978 { return true; };
+    if cp >= 9981 && cp <= 9981 { return true; };
+    if cp >= 9989 && cp <= 9989 { return true; };
+    if cp >= 9994 && cp <= 9995 { return true; };
+    if cp >= 10024 && cp <= 10024 { return true; };
+    if cp >= 10060 && cp <= 10060 { return true; };
+    if cp >= 10062 && cp <= 10062 { return true; };
+    if cp >= 10067 && cp <= 10069 { return true; };
+    if cp >= 10071 && cp <= 10071 { return true; };
+    if cp >= 10133 && cp <= 10135 { return true; };
+    if cp >= 10160 && cp <= 10160 { return true; };
+    if cp >= 10175 && cp <= 10175 { return true; };
+    return false;
+}
+fn tny_in_wide_2(cp: i64) -> bool {
+    if cp >= 11035 && cp <= 11036 { return true; };
+    if cp >= 11088 && cp <= 11088 { return true; };
+    if cp >= 11093 && cp <= 11093 { return true; };
+    if cp >= 11904 && cp <= 12350 { return true; };
+    if cp >= 12353 && cp <= 13311 { return true; };
+    if cp >= 13312 && cp <= 19903 { return true; };
+    if cp >= 19968 && cp <= 40959 { return true; };
+    if cp >= 40960 && cp <= 42191 { return true; };
+    if cp >= 44032 && cp <= 55203 { return true; };
+    if cp >= 63744 && cp <= 64255 { return true; };
+    if cp >= 65040 && cp <= 65049 { return true; };
+    if cp >= 65072 && cp <= 65106 { return true; };
+    if cp >= 65108 && cp <= 65126 { return true; };
+    if cp >= 65128 && cp <= 65131 { return true; };
+    if cp >= 65280 && cp <= 65376 { return true; };
+    if cp >= 65504 && cp <= 65510 { return true; };
+    return false;
+}
+fn tny_in_wide_3(cp: i64) -> bool {
+    if cp >= 94176 && cp <= 94180 { return true; };
+    if cp >= 94208 && cp <= 100343 { return true; };
+    if cp >= 100352 && cp <= 101589 { return true; };
+    if cp >= 101632 && cp <= 101640 { return true; };
+    if cp >= 110576 && cp <= 110579 { return true; };
+    if cp >= 110581 && cp <= 110587 { return true; };
+    if cp >= 110589 && cp <= 110590 { return true; };
+    if cp >= 110592 && cp <= 110930 { return true; };
+    if cp >= 110948 && cp <= 110951 { return true; };
+    if cp >= 110960 && cp <= 111355 { return true; };
+    if cp >= 126980 && cp <= 126980 { return true; };
+    if cp >= 127183 && cp <= 127183 { return true; };
+    if cp >= 127374 && cp <= 127374 { return true; };
+    if cp >= 127377 && cp <= 127386 { return true; };
+    if cp >= 127488 && cp <= 127490 { return true; };
+    if cp >= 127504 && cp <= 127547 { return true; };
+    return false;
+}
+fn tny_in_wide_4(cp: i64) -> bool {
+    if cp >= 127552 && cp <= 127560 { return true; };
+    if cp >= 127568 && cp <= 127569 { return true; };
+    if cp >= 127584 && cp <= 127589 { return true; };
+    if cp >= 127744 && cp <= 127776 { return true; };
+    if cp >= 127789 && cp <= 127797 { return true; };
+    if cp >= 127799 && cp <= 127868 { return true; };
+    if cp >= 127870 && cp <= 127891 { return true; };
+    if cp >= 127904 && cp <= 127946 { return true; };
+    if cp >= 127951 && cp <= 127955 { return true; };
+    if cp >= 127968 && cp <= 127984 { return true; };
+    if cp >= 127988 && cp <= 127988 { return true; };
+    if cp >= 127992 && cp <= 128062 { return true; };
+    if cp >= 128064 && cp <= 128064 { return true; };
+    if cp >= 128066 && cp <= 128252 { return true; };
+    if cp >= 128255 && cp <= 128317 { return true; };
+    if cp >= 128331 && cp <= 128334 { return true; };
+    return false;
+}
+fn tny_in_wide_5(cp: i64) -> bool {
+    if cp >= 128336 && cp <= 128359 { return true; };
+    if cp >= 128378 && cp <= 128378 { return true; };
+    if cp >= 128405 && cp <= 128406 { return true; };
+    if cp >= 128420 && cp <= 128420 { return true; };
+    if cp >= 128507 && cp <= 128591 { return true; };
+    if cp >= 128640 && cp <= 128709 { return true; };
+    if cp >= 128716 && cp <= 128716 { return true; };
+    if cp >= 128720 && cp <= 128722 { return true; };
+    if cp >= 128725 && cp <= 128727 { return true; };
+    if cp >= 128732 && cp <= 128735 { return true; };
+    if cp >= 128747 && cp <= 128748 { return true; };
+    if cp >= 128756 && cp <= 128764 { return true; };
+    if cp >= 128992 && cp <= 129003 { return true; };
+    if cp >= 129008 && cp <= 129008 { return true; };
+    if cp >= 129292 && cp <= 129338 { return true; };
+    if cp >= 129340 && cp <= 129349 { return true; };
+    return false;
+}
+fn tny_in_wide_6(cp: i64) -> bool {
+    if cp >= 129351 && cp <= 129535 { return true; };
+    if cp >= 129648 && cp <= 129652 { return true; };
+    if cp >= 129656 && cp <= 129660 { return true; };
+    if cp >= 129664 && cp <= 129670 { return true; };
+    if cp >= 129680 && cp <= 129708 { return true; };
+    if cp >= 129712 && cp <= 129722 { return true; };
+    if cp >= 129728 && cp <= 129733 { return true; };
+    if cp >= 129744 && cp <= 129753 { return true; };
+    if cp >= 129760 && cp <= 129767 { return true; };
+    if cp >= 129776 && cp <= 129782 { return true; };
+    if cp >= 131072 && cp <= 196605 { return true; };
+    if cp >= 196608 && cp <= 262141 { return true; };
+    return false;
+}
+fn tny_is_wide(cp: i64) -> bool {
+    if tny_in_wide_0(cp) { return true; };
+    if tny_in_wide_1(cp) { return true; };
+    if tny_in_wide_2(cp) { return true; };
+    if tny_in_wide_3(cp) { return true; };
+    if tny_in_wide_4(cp) { return true; };
+    if tny_in_wide_5(cp) { return true; };
+    if tny_in_wide_6(cp) { return true; };
+    return false;
+}
+
+// ---- host + state ----
+
+struct TnyTuiKey {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyDialogKey {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyTuiAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyDialogAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyGlobalAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyLeader {
+    pending: bool,
+    at_ms: i64,
+}
+
+struct TnyTuiState {
+    bg: TnyColor,
+    color_enabled: bool,
+    input: Str,
+    id: i64,
+}
+
+struct TnyDialogState {
+    bg: TnyColor,
+    id: i64,
+}
+
+struct TnyEvent {
+    kind: i64,
+    key_kind: i64,
+    cp: i64,
+    mods: Vec<i64>,
+    mouse_kind: i64,
+    button: i64,
+    x: i64,
+    y: i64,
+    paste_start: bool,
+}
+
+fn tny_event_new() -> TnyEvent {
+    return TnyEvent { kind: 0, key_kind: 0, cp: 0, mods: Vec::new(), mouse_kind: 0, button: 0, x: 0, y: 0, paste_start: false };
+}
+
+fn tny_key_event(key_kind: i64, cp: i64, mods: Vec<i64>) -> TnyEvent {
+    let ev: TnyEvent = tny_event_new();
+    ev.kind = 0;
+    ev.key_kind = key_kind;
+    ev.cp = cp;
+    ev.mods = mods;
+    return ev;
+}
+
+fn tny_mods0() -> Vec<i64> { return Vec::new(); }
+
+fn tny_mods1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn tny_mods2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = tny_mods1(a);
+    v.push(b);
+    return v;
+}
+
+fn tny_mods3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = tny_mods2(a, b);
+    v.push(c);
+    return v;
+}
+
+fn tny_mods_copy(mods: &Vec<i64>) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mods) {
+        v.push(mods[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn tny_mods_mem(mods: &Vec<i64>, m: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(mods) {
+        if mods[i] == m { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tny_event_copy(ev: TnyEvent) -> TnyEvent {
+    let out: TnyEvent = tny_event_new();
+    out.kind = ev.kind;
+    out.key_kind = ev.key_kind;
+    out.cp = ev.cp;
+    out.mods = tny_mods_copy(&ev.mods);
+    out.mouse_kind = ev.mouse_kind;
+    out.button = ev.button;
+    out.x = ev.x;
+    out.y = ev.y;
+    out.paste_start = ev.paste_start;
+    return out;
+}
+
+struct TnyHost {
+    env_keys: Vec<Str>,
+    env_vals: Vec<Str>,
+    out: Str,
+    out_fail: bool,
+    write_chunk: i64,
+    isatty_stdin: bool,
+    stdin_lines: Vec<Str>,
+    stdin_idx: i64,
+    cwd: Str,
+    clock_ms: i64,
+    select_script: Vec<i64>,
+    select_idx: i64,
+    select_winch_w: Vec<i64>,
+    select_winch_h: Vec<i64>,
+    read_script: Vec<Str>,
+    read_idx: i64,
+    read_fail: bool,
+    stdin_readable: bool,
+    winsize_has: bool,
+    winsize_w: i64,
+    winsize_h: i64,
+    term_size_w: i64,
+    term_size_h: i64,
+    term_events: Vec<TnyEvent>,
+    term_raise: Vec<bool>,
+    term_raise_msg: Vec<Str>,
+    term_event_idx: i64,
+    term_next_id: i64,
+    term_live_id: i64,
+    winch_ids: Vec<i64>,
+    winch_next: i64,
+    winch_raise: bool,
+    tcget_fails: bool,
+    tcset_fails: bool,
+    tc_icrnl: bool,
+    tc_inlcr: bool,
+    tc_igncr: bool,
+    c_fail: i64,
+    clog: Vec<Str>,
+    log_term: Vec<Str>,
+    log_tui: Vec<Str>,
+    log_dialog: Vec<Str>,
+    log_session: Vec<Str>,
+    submit_log: Vec<Str>,
+    command_log: Vec<Str>,
+    command_script: Vec<bool>,
+    command_idx: i64,
+    tui_step_input: Vec<Str>,
+    tui_step_kind: Vec<i64>,
+    tui_step_text: Vec<Str>,
+    tui_step_idx: i64,
+    tui_render_lines: Vec<Str>,
+    tui_next_id: i64,
+    default_bg: TnyColor,
+    dialog_step_kind: Vec<i64>,
+    dialog_step_text: Vec<Str>,
+    dialog_step_idx: i64,
+    dialog_global_pending: Vec<bool>,
+    dialog_global_at: Vec<i64>,
+    dialog_global_kind: Vec<i64>,
+    dialog_global_text: Vec<Str>,
+    dialog_global_idx: i64,
+    dialog_render_lines: Vec<Str>,
+    dialog_next_id: i64,
+    session_id: i64,
+}
+
+fn tny_host_new() -> TnyHost {
+    return TnyHost {
+        env_keys: Vec::new(), env_vals: Vec::new(),
+        out: tny_s(""), out_fail: false, write_chunk: 0,
+        isatty_stdin: false, stdin_lines: Vec::new(), stdin_idx: 0,
+        cwd: tny_s("/tmp"), clock_ms: 0,
+        select_script: Vec::new(), select_idx: 0,
+        select_winch_w: Vec::new(), select_winch_h: Vec::new(),
+        read_script: Vec::new(), read_idx: 0, read_fail: false,
+        stdin_readable: false,
+        winsize_has: false, winsize_w: 0, winsize_h: 0,
+        term_size_w: 80, term_size_h: 24,
+        term_events: Vec::new(), term_raise: Vec::new(),
+        term_raise_msg: Vec::new(), term_event_idx: 0,
+        term_next_id: 0, term_live_id: 0,
+        winch_ids: Vec::new(), winch_next: 0, winch_raise: false,
+        tcget_fails: false, tcset_fails: false,
+        tc_icrnl: true, tc_inlcr: true, tc_igncr: true,
+        c_fail: 0, clog: Vec::new(),
+        log_term: Vec::new(), log_tui: Vec::new(),
+        log_dialog: Vec::new(), log_session: Vec::new(),
+        submit_log: Vec::new(), command_log: Vec::new(),
+        command_script: Vec::new(), command_idx: 0,
+        tui_step_input: Vec::new(), tui_step_kind: Vec::new(),
+        tui_step_text: Vec::new(), tui_step_idx: 0,
+        tui_render_lines: Vec::new(), tui_next_id: 0,
+        default_bg: tny_rgb_color(10, 20, 30),
+        dialog_step_kind: Vec::new(), dialog_step_text: Vec::new(),
+        dialog_step_idx: 0,
+        dialog_global_pending: Vec::new(), dialog_global_at: Vec::new(),
+        dialog_global_kind: Vec::new(), dialog_global_text: Vec::new(),
+        dialog_global_idx: 0,
+        dialog_render_lines: Vec::new(), dialog_next_id: 100,
+        session_id: 7
+    };
+}
+
+struct TnyState {
+    host: TnyHost,
+    sync_reported: i64,
+    caps_answered: bool,
+    caps_modes_keys: Vec<i64>,
+    caps_modes_vals: Vec<bool>,
+    truecolor_reported: bool,
+    terminal_version: Option<Str>,
+    kitty_flags: Option<i64>,
+    kitty_graphics: bool,
+    focused: bool,
+    focus_repaint: bool,
+    color_scheme: Option<i64>,
+    line_cache_keys: Vec<Str>,
+    line_cache_bg_has: Vec<bool>,
+    line_cache_bg: Vec<i64>,
+    line_cache_imgs: Vec<TnyImage>,
+    dim_cache_keys: Vec<Str>,
+    dim_cache_vals: Vec<Str>,
+    has_saved_tc: bool,
+    saved_icrnl: bool,
+    saved_inlcr: bool,
+    saved_igncr: bool,
+    term_active: bool,
+    restore_installed: bool,
+}
+
+fn tny_state_new() -> TnyState {
+    return TnyState {
+        host: tny_host_new(),
+        sync_reported: 0 - 1, caps_answered: false,
+        caps_modes_keys: Vec::new(), caps_modes_vals: Vec::new(),
+        truecolor_reported: false, terminal_version: None,
+        kitty_flags: None, kitty_graphics: false,
+        focused: true, focus_repaint: false, color_scheme: None,
+        line_cache_keys: Vec::new(), line_cache_bg_has: Vec::new(),
+        line_cache_bg: Vec::new(), line_cache_imgs: Vec::new(),
+        dim_cache_keys: Vec::new(), dim_cache_vals: Vec::new(),
+        has_saved_tc: false, saved_icrnl: false,
+        saved_inlcr: false, saved_igncr: false,
+        term_active: false, restore_installed: false
+    };
+}
+
+fn tny_esc(s: Str) -> Str {
+    let buf: Vec<u8> = Vec::new();
+    let hex: Str = tny_s("0123456789abcdef");
+    let i: i64 = 0;
+    while i < tny_len(s) {
+        let b: i64 = tny_byte(s, i);
+        if b == 92 {
+            buf.push(92); buf.push(92);
+        } else {
+            if b >= 32 && b <= 126 {
+                buf.push(b);
+            } else {
+                buf.push(92); buf.push(120);
+                buf.push(tny_byte(hex, b / 16));
+                buf.push(tny_byte(hex, b - (b / 16) * 16));
+            }
+        }
+        i = i + 1;
+    }
+    return str_from_vec(buf);
+}
+
+fn tny_join_strs(parts: &Vec<Str>) -> Str {
+    let cur: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        cur.push(parts[i]);
+        i = i + 1;
+    }
+    while len(cur) > 1 {
+        let next: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(cur) {
+            if j + 1 < len(cur) {
+                next.push(str_cat(cur[j], cur[j + 1]));
+            } else {
+                next.push(cur[j]);
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    if len(cur) == 0 { return tny_s(""); };
+    return cur[0];
+}
+
+// TODO(G377): env/clock/stdin/stdout/termios scripted host (see sla/GAPS.md).
+fn tny_env_get(host: &TnyHost, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(host.env_keys) {
+        if str_equal(host.env_keys[i], name) { return Some(host.env_vals[i]); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tny_env_set(host: &TnyHost, name: string, value: string) {
+    let key: Str = tny_s(name);
+    let i: i64 = 0;
+    while i < len(host.env_keys) {
+        if str_equal(host.env_keys[i], key) {
+            host.env_vals[i] = tny_s(value);
+            return;
+        };
+        i = i + 1;
+    }
+    host.env_keys.push(key);
+    host.env_vals.push(tny_s(value));
+}
+
+fn tny_env_is_set(host: &TnyHost, name: string) -> bool {
+    let v: Option<Str> = tny_env_get(host, tny_s(name));
+    return match v {
+        Some(x) => { tny_len(x) > 0 },
+        None => { false }
+    };
+}
+
+fn tny_term_name(host: &TnyHost) -> Str {
+    let v: Option<Str> = tny_env_get(host, tny_s("TERM"));
+    return match v {
+        Some(x) => { x },
+        None => { tny_s("") }
+    };
+}
+
+fn tny_term_has(host: &TnyHost, prefix: string) -> bool {
+    return tny_starts_with(tny_term_name(host), tny_s(prefix));
+}
+
+fn tny_remote_session(host: &TnyHost) -> bool {
+    if tny_env_is_set(host, "SSH_CONNECTION") { return true; };
+    if tny_env_is_set(host, "SSH_CLIENT") { return true; };
+    if tny_env_is_set(host, "SSH_TTY") { return true; };
+    return tny_env_is_set(host, "MOSH_CONNECTION");
+}
+
+fn tny_multiplexer_session(host: &TnyHost) -> bool {
+    if tny_env_is_set(host, "TMUX") { return true; };
+    if tny_env_is_set(host, "STY") { return true; };
+    if tny_env_is_set(host, "ZELLIJ") { return true; };
+    if tny_term_has(host, "tmux") { return true; };
+    if tny_term_has(host, "screen") { return true; };
+    return tny_term_has(host, "zellij");
+}
+
+// ---- line -> image ----
+
+fn tny_image_of_line_uncached(has_bg: bool, default_bg: i64, line: Str) -> TnyImage {
+    let n: i64 = tny_len(line);
+    let col: i64 = 0;
+    let segments: Vec<TnyImage> = Vec::new();
+    let state: TnySgr = tny_sgr_empty();
+    let stack: Vec<TnySgr> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(line, i) == 27 && i + 1 < n && tny_byte(line, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let found: i64 = 0 - 1;
+            while j < n && found < 0 {
+                if tny_byte(line, j) == 109 { found = j; } else { j = j + 1; }
+            }
+            if found >= 0 {
+                if i > start {
+                    let san: TnySanitized = tny_sanitize_segment(col, tny_sub(line, start, i - start));
+                    col = san.col;
+                    if tny_len(san.text) > 0 {
+                        segments.push(tny_img_string(tny_attr_of_sgr_state(state, has_bg, default_bg), san.text));
+                    };
+                };
+                let params: Vec<i64> = tny_parse_sgr_params(tny_sub(line, i + 2, found - i - 2));
+                let is_reset: bool = false;
+                if len(params) == 1 && params[0] == 0 { is_reset = true; };
+                if is_reset {
+                    if len(stack) > 0 {
+                        state = stack[len(stack) - 1];
+                        let kept: Vec<TnySgr> = Vec::new();
+                        let k: i64 = 0;
+                        while k < len(stack) - 1 {
+                            kept.push(stack[k]);
+                            k = k + 1;
+                        }
+                        stack = kept;
+                    } else {
+                        state = tny_sgr_empty();
+                    }
+                } else {
+                    let all_toggle: bool = len(params) > 0;
+                    let k: i64 = 0;
+                    while k < len(params) {
+                        let p: i64 = params[k];
+                        if p != 7 && p != 22 && p != 23 && p != 24 && p != 25 && p != 27 && p != 39 && p != 49 {
+                            all_toggle = false;
+                        };
+                        k = k + 1;
+                    }
+                    if all_toggle {
+                        state = tny_sgr_apply(state, &params);
+                        let k2: i64 = 0;
+                        while k2 < len(stack) {
+                            stack[k2] = tny_sgr_apply(stack[k2], &params);
+                            k2 = k2 + 1;
+                        }
+                    } else {
+                        stack.push(state);
+                        state = tny_sgr_apply(state, &params);
+                    }
+                }
+                start = found + 1;
+                i = found + 1;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if n > start {
+        let san: TnySanitized = tny_sanitize_segment(col, tny_sub(line, start, n - start));
+        col = san.col;
+        if tny_len(san.text) > 0 {
+            segments.push(tny_img_string(tny_attr_of_sgr_state(state, has_bg, default_bg), san.text));
+        };
+    };
+    if len(segments) == 0 { return tny_img_empty(); };
+    return tny_cat_balanced(&segments, false);
+}
+
+// TODO(G379): line/dim cache eviction order differs from Hashtbl (see sla/GAPS.md).
+fn tny_image_of_line(st: &TnyState, has_bg: bool, default_bg: i64, line: Str) -> TnyImage {
+    if tny_len(line) > 4096 {
+        return tny_image_of_line_uncached(has_bg, default_bg, line);
+    };
+    let i: i64 = 0;
+    while i < len(st.line_cache_keys) {
+        if str_equal(st.line_cache_keys[i], line) {
+            let bg_match: bool = false;
+            if st.line_cache_bg_has[i] == has_bg {
+                if has_bg == false { bg_match = true; };
+                if has_bg && st.line_cache_bg[i] == default_bg { bg_match = true; };
+            };
+            if bg_match { return tny_img_copy(&st.line_cache_imgs[i]); };
+        };
+        i = i + 1;
+    }
+    let img: TnyImage = tny_image_of_line_uncached(has_bg, default_bg, line);
+    if len(st.line_cache_keys) >= 4096 {
+        let keys: Vec<Str> = Vec::new();
+        let bhs: Vec<bool> = Vec::new();
+        let bgs: Vec<i64> = Vec::new();
+        let imgs: Vec<TnyImage> = Vec::new();
+        let k: i64 = 2048;
+        while k < len(st.line_cache_keys) {
+            keys.push(st.line_cache_keys[k]);
+            bhs.push(st.line_cache_bg_has[k]);
+            bgs.push(st.line_cache_bg[k]);
+            imgs.push(st.line_cache_imgs[k]);
+            k = k + 1;
+        }
+        st.line_cache_keys = keys;
+        st.line_cache_bg_has = bhs;
+        st.line_cache_bg = bgs;
+        st.line_cache_imgs = imgs;
+    };
+    let replaced: bool = false;
+    let j: i64 = 0;
+    while j < len(st.line_cache_keys) {
+        if str_equal(st.line_cache_keys[j], line) {
+            st.line_cache_bg_has[j] = has_bg;
+            st.line_cache_bg[j] = default_bg;
+            st.line_cache_imgs[j] = tny_img_copy(&img);
+            replaced = true;
+        };
+        j = j + 1;
+    }
+    if replaced == false {
+        st.line_cache_keys.push(line);
+        st.line_cache_bg_has.push(has_bg);
+        st.line_cache_bg.push(default_bg);
+        st.line_cache_imgs.push(tny_img_copy(&img));
+    };
+    return img;
+}
+
+struct TnyUrlRange {
+    start: i64,
+    stop: i64,
+    href: Str,
+}
+
+fn tny_url_ranges(text: Str) -> Vec<TnyUrlRange> {
+    let out: Vec<TnyUrlRange> = Vec::new();
+    let n: i64 = tny_len(text);
+    let i: i64 = 0;
+    while i < n {
+        let is_https: bool = tny_starts_with(tny_sub(text, i, n - i), tny_s("https://"));
+        let is_http: bool = tny_starts_with(tny_sub(text, i, n - i), tny_s("http://"));
+        if is_https || is_http {
+            let j: i64 = i;
+            let cont: bool = true;
+            while j < n && cont {
+                let c: i64 = tny_byte(text, j);
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 60 || c == 62 || c == 34 || c == 39 || c == 96 {
+                    cont = false;
+                } else {
+                    j = j + 1;
+                }
+            }
+            let raw_end: i64 = j;
+            let stop: i64 = raw_end;
+            let trimming: bool = true;
+            while stop > i && trimming {
+                let c: i64 = tny_byte(text, stop - 1);
+                if c == 41 || c == 44 || c == 46 || c == 59 || c == 58 || c == 33 || c == 63 || c == 93 {
+                    stop = stop - 1;
+                } else {
+                    trimming = false;
+                }
+            }
+            let host_start: i64 = i + 7;
+            if is_https { host_start = i + 8; };
+            if stop > host_start {
+                out.push(TnyUrlRange { start: i, stop: stop, href: tny_sub(text, i, stop - i) });
+            };
+            i = raw_end;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn tny_osc8(href: Str, text: Str) -> Str {
+    let out: Str = tny_cat(tny_esc(), tny_s("]8;;"));
+    out = str_cat(out, href);
+    out = str_cat(out, tny_esc());
+    out = str_cat(out, tny_byte_str(92));
+    out = str_cat(out, text);
+    out = str_cat(out, tny_esc());
+    out = str_cat(out, tny_s("]8;;"));
+    out = str_cat(out, tny_esc());
+    out = str_cat(out, tny_byte_str(92));
+    return out;
+}
+
+fn tny_link_at_lines(lines: &Vec<Str>, x: i64, y: i64) -> Option<Str> {
+    if y < 0 || y >= len(lines) { return None; };
+    let line: Str = lines[y];
+    let ranges: Vec<TnyUrlRange> = tny_url_ranges(line);
+    let i: i64 = 0;
+    while i < len(ranges) {
+        let r: TnyUrlRange = ranges[i];
+        let col_start: i64 = tny_string_width(tny_sub(line, 0, r.start));
+        let col_stop: i64 = col_start + tny_string_width(tny_sub(line, r.start, r.stop - r.start));
+        if x >= col_start && x < col_stop { return Some(r.href); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tny_image_of_lines(st: &TnyState, has_bg: bool, default_bg: i64, has_width: bool, width0: i64, has_height: bool, height0: i64, lines: &Vec<Str>) -> TnyImage {
+    let images: Vec<TnyImage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        images.push(tny_image_of_line(st, has_bg, default_bg, lines[i]));
+        i = i + 1;
+    }
+    let width: i64 = 0;
+    if has_width {
+        width = width0;
+        if width < 0 { width = 0; };
+    } else {
+        let k: i64 = 0;
+        while k < len(images) {
+            if images[k].w > width { width = images[k].w; };
+            k = k + 1;
+        }
+    }
+    let fill: TnyAttr = tny_attr_empty();
+    if has_bg { fill.bg = default_bg; };
+    let padded: Vec<TnyImage> = Vec::new();
+    let k2: i64 = 0;
+    while k2 < len(images) {
+        let missing: i64 = width - images[k2].w;
+        if missing <= 0 {
+            padded.push(images[k2]);
+        } else {
+            let fill_img: TnyImage = tny_img_char(fill, 32, missing, 1);
+            padded.push(tny_img_hcat(&images[k2], &fill_img));
+        }
+        k2 = k2 + 1;
+    }
+    let img: TnyImage = tny_cat_balanced(&padded, true);
+    if has_height && img.h < height0 {
+        let missing: i64 = height0 - img.h;
+        let fill_img: TnyImage = tny_img_char(fill, 32, width, missing);
+        return tny_img_vcat(&img, &fill_img);
+    };
+    return img;
+}
+
+// ---- dim ----
+
+fn tny_dim_channel(c: i64) -> i64 {
+    return tny_clamp_channel(c) * (255 - 150) / 255;
+}
+
+fn tny_dim_color(c: TnyColor) -> TnyColor {
+    return TnyColor { r: tny_dim_channel(c.r), g: tny_dim_channel(c.g), b: tny_dim_channel(c.b), a: c.a };
+}
+
+fn tny_dim_line(line: Str) -> Str {
+    let n: i64 = tny_len(line);
+    let out: Str = tny_s("");
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(line, i) == 27 && i + 1 < n && tny_byte(line, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let found: i64 = 0 - 1;
+            while j < n && found < 0 {
+                if tny_byte(line, j) == 109 { found = j; } else { j = j + 1; }
+            }
+            if found >= 0 {
+                let params: Vec<i64> = tny_parse_sgr_params(tny_sub(line, i + 2, found - i - 2));
+                let dimmed: Vec<i64> = Vec::new();
+                let k: i64 = 0;
+                while k < len(params) {
+                    if (params[k] == 38 || params[k] == 48) && k + 4 < len(params) && params[k + 1] == 2 {
+                        dimmed.push(params[k]);
+                        dimmed.push(2);
+                        dimmed.push(tny_dim_channel(params[k + 2]));
+                        dimmed.push(tny_dim_channel(params[k + 3]));
+                        dimmed.push(tny_dim_channel(params[k + 4]));
+                        k = k + 5;
+                    } else {
+                        dimmed.push(params[k]);
+                        k = k + 1;
+                    }
+                }
+                let parts: Vec<Str> = Vec::new();
+                let m: i64 = 0;
+                while m < len(dimmed) {
+                    parts.push(tny_int_str(dimmed[m]));
+                    m = m + 1;
+                }
+                out = str_cat(out, tny_cat(tny_esc(), tny_s("[")));
+                out = str_cat(out, tny_concat(tny_s(";"), &parts));
+                out = str_cat(out, tny_s("m"));
+                i = found + 1;
+            } else {
+                out = str_cat(out, tny_byte_str(tny_byte(line, i)));
+                i = i + 1;
+            }
+        } else {
+            out = str_cat(out, tny_byte_str(tny_byte(line, i)));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn tny_dim_line_cached(st: &TnyState, line: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(st.dim_cache_keys) {
+        if str_equal(st.dim_cache_keys[i], line) { return st.dim_cache_vals[i]; };
+        i = i + 1;
+    }
+    let dimmed: Str = tny_dim_line(line);
+    if tny_len(line) <= 4096 {
+        if len(st.dim_cache_keys) >= 1024 {
+            st.dim_cache_keys = Vec::new();
+            st.dim_cache_vals = Vec::new();
+        };
+        let replaced: bool = false;
+        let j: i64 = 0;
+        while j < len(st.dim_cache_keys) {
+            if str_equal(st.dim_cache_keys[j], line) {
+                st.dim_cache_vals[j] = dimmed;
+                replaced = true;
+            };
+            j = j + 1;
+        }
+        if replaced == false {
+            st.dim_cache_keys.push(line);
+            st.dim_cache_vals.push(dimmed);
+        };
+    };
+    return dimmed;
+}
+
+fn tny_dim_lines(st: &TnyState, lines: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        out.push(tny_dim_line_cached(st, lines[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tny_dim_image_of_lines(st: &TnyState, has_bg: bool, default_bg: TnyColor, has_width: bool, width: i64, has_height: bool, height: i64, lines: &Vec<Str>) -> TnyImage {
+    let dimmed: Vec<Str> = tny_dim_lines(st, lines);
+    let packed: i64 = 0 - 1;
+    if has_bg { packed = tny_notty_color(tny_dim_color(default_bg)); };
+    return tny_image_of_lines(st, has_bg, packed, has_width, width, has_height, height, &dimmed);
+}
+
+// ---- caps ----
+
+fn tny_caps_mode_supported(st: &TnyState, mode: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(st.caps_modes_keys) {
+        if st.caps_modes_keys[i] == mode { return st.caps_modes_vals[i]; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tny_take_focus_repaint(st: &TnyState) -> bool {
+    let pending: bool = st.focus_repaint;
+    st.focus_repaint = false;
+    return pending;
+}
+
+fn tny_note_caps_mode(st: &TnyState, mode: i64, ps: i64) {
+    let supported: bool = ps != 0;
+    let replaced: bool = false;
+    let i: i64 = 0;
+    while i < len(st.caps_modes_keys) {
+        if st.caps_modes_keys[i] == mode {
+            st.caps_modes_vals[i] = supported;
+            replaced = true;
+        };
+        i = i + 1;
+    }
+    if replaced == false {
+        st.caps_modes_keys.push(mode);
+        st.caps_modes_vals.push(supported);
+    };
+    st.caps_answered = true;
+    if mode == 2026 {
+        if supported { st.sync_reported = 1; } else { st.sync_reported = 0; }
+    };
+}
+
+fn tny_note_sync_reported(st: &TnyState, supported: bool) {
+    if supported { st.sync_reported = 1; } else { st.sync_reported = 0; }
+    st.caps_answered = true;
+}
+
+fn tny_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return 0 - 1;
+}
+
+fn tny_hex_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = tny_len(text);
+    let i: i64 = 0;
+    while i + 1 < n {
+        let hi: i64 = tny_hex_value(tny_byte(text, i));
+        let lo: i64 = tny_hex_value(tny_byte(text, i + 1));
+        if hi >= 0 && lo >= 0 { out.push((hi * 16 + lo) as u8); };
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn tny_note_xtgettcap(st: &TnyState, body: Str) {
+    st.caps_answered = true;
+    if tny_len(body) > 3 && str_equal(tny_sub(body, 0, 3), tny_s("1+r")) {
+        let rest: Str = tny_sub(body, 3, tny_len(body) - 3);
+        let entries: Vec<Str> = tny_split_on_char(rest, 59);
+        let i: i64 = 0;
+        while i < len(entries) {
+            let entry: Str = entries[i];
+            let eq: i64 = tny_index_opt(entry, 61);
+            let key: Str = entry;
+            if eq >= 0 { key = tny_sub(entry, 0, eq); };
+            let decoded: Str = tny_hex_decode(key);
+            if str_equal(decoded, tny_s("RGB")) || str_equal(decoded, tny_s("Tc")) {
+                st.truecolor_reported = true;
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn tny_contains_sub(haystack: Str, needle: Str) -> bool {
+    let n: i64 = tny_len(haystack);
+    let m: i64 = tny_len(needle);
+    let i: i64 = 0;
+    while i + m <= n {
+        if str_equal(tny_sub(haystack, i, m), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tny_note_xtversion(st: &TnyState, body: Str) {
+    st.caps_answered = true;
+    if tny_len(body) > 2 && str_equal(tny_sub(body, 0, 2), tny_s(">|")) {
+        let name: Str = tny_sub(body, 2, tny_len(body) - 2);
+        st.terminal_version = Some(name);
+        let lower: Str = tny_lowercase_ascii(name);
+        let names: Vec<Str> = Vec::new();
+        names.push(tny_s("kitty")); names.push(tny_s("ghostty"));
+        names.push(tny_s("wezterm")); names.push(tny_s("foot"));
+        names.push(tny_s("xterm")); names.push(tny_s("iterm"));
+        names.push(tny_s("tmux")); names.push(tny_s("contour"));
+        names.push(tny_s("rio")); names.push(tny_s("alacritty"));
+        names.push(tny_s("tabby"));
+        let i: i64 = 0;
+        while i < len(names) {
+            if tny_contains_sub(lower, names[i]) { st.truecolor_reported = true; };
+            i = i + 1;
+        }
+    };
+}
+
+fn tny_caps_query() -> Str {
+    let out: Str = tny_cat(tny_esc(), tny_s("[?1016$p"));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2027$p")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2031$p")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1004$p")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2004$p")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2026$p")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("P+q524742;5463")));
+    out = str_cat(out, tny_esc());
+    out = str_cat(out, tny_byte_str(92));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[>q")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?u")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA")));
+    out = str_cat(out, tny_esc());
+    out = str_cat(out, tny_byte_str(92));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[c")));
+    return out;
+}
+
+fn tny_synchronized_output(st: &TnyState) -> bool {
+    let v: Option<Str> = tny_env_get(&st.host, tny_s("OPENCODE_SYNC_OUTPUT"));
+    let decided: i64 = 0 - 1;
+    match v {
+        Some(x) => {
+            if str_equal(x, tny_s("1")) || str_equal(x, tny_s("true")) { decided = 1; };
+            if str_equal(x, tny_s("0")) || str_equal(x, tny_s("false")) { decided = 0; };
+        },
+        None => { }
+    };
+    if decided == 1 { return true; };
+    if decided == 0 { return false; };
+    if tny_multiplexer_session(&st.host) { return false; };
+    if st.sync_reported >= 0 { return st.sync_reported == 1; };
+    if st.caps_answered { return false; };
+    let terms: Vec<Str> = Vec::new();
+    terms.push(tny_s("xterm-kitty")); terms.push(tny_s("wezterm"));
+    terms.push(tny_s("xterm-ghostty")); terms.push(tny_s("foot"));
+    terms.push(tny_s("contour")); terms.push(tny_s("rio"));
+    terms.push(tny_s("tabby"));
+    let i: i64 = 0;
+    while i < len(terms) {
+        if tny_starts_with(tny_term_name(&st.host), terms[i]) { return true; };
+        i = i + 1;
+    }
+    if tny_env_is_set(&st.host, "KITTY_WINDOW_ID") { return true; };
+    if tny_env_is_set(&st.host, "WEZTERM_PANE") { return true; };
+    if tny_env_is_set(&st.host, "GHOSTTY_RESOURCES_DIR") { return true; };
+    if tny_env_is_set(&st.host, "WT_SESSION") { return true; };
+    let tp: Option<Str> = tny_env_get(&st.host, tny_s("TERM_PROGRAM"));
+    return match tp {
+        Some(x) => {
+            str_equal(x, tny_s("iTerm.app")) || str_equal(x, tny_s("WezTerm")) || str_equal(x, tny_s("ghostty")) || str_equal(x, tny_s("vscode"))
+        },
+        None => { false }
+    };
+}
+
+fn tny_truecolor_terminal(st: &TnyState) -> bool {
+    let force: Option<Str> = tny_env_get(&st.host, tny_s("OPENTUI_FORCE_TRUECOLOR"));
+    let forced: bool = false;
+    match force {
+        Some(x) => {
+            if str_equal(x, tny_s("1")) || str_equal(x, tny_s("true")) { forced = true; };
+        },
+        None => { }
+    };
+    if forced { return true; };
+    if (tny_env_is_set(&st.host, "STY") || tny_term_has(&st.host, "screen")) && tny_env_is_set(&st.host, "TMUX") == false {
+        return false;
+    };
+    if st.truecolor_reported { return true; };
+    let ct: Option<Str> = tny_env_get(&st.host, tny_s("COLORTERM"));
+    let ct_true: bool = false;
+    match ct {
+        Some(x) => {
+            if str_equal(x, tny_s("truecolor")) || str_equal(x, tny_s("24bit")) || str_equal(x, tny_s("yes")) { ct_true = true; };
+        },
+        None => { }
+    };
+    if ct_true { return true; };
+    if tny_remote_session(&st.host) { return false; };
+    let terms: Vec<Str> = Vec::new();
+    terms.push(tny_s("xterm-kitty")); terms.push(tny_s("xterm-ghostty"));
+    terms.push(tny_s("wezterm")); terms.push(tny_s("foot"));
+    terms.push(tny_s("alacritty")); terms.push(tny_s("contour"));
+    terms.push(tny_s("rio")); terms.push(tny_s("tabby"));
+    terms.push(tny_s("mintty"));
+    let i: i64 = 0;
+    while i < len(terms) {
+        if tny_starts_with(tny_term_name(&st.host), terms[i]) { return true; };
+        i = i + 1;
+    }
+    if tny_env_is_set(&st.host, "KITTY_WINDOW_ID") { return true; };
+    if tny_env_is_set(&st.host, "WEZTERM_PANE") { return true; };
+    if tny_env_is_set(&st.host, "GHOSTTY_RESOURCES_DIR") { return true; };
+    if tny_env_is_set(&st.host, "WT_SESSION") { return true; };
+    if tny_env_is_set(&st.host, "ALACRITTY_WINDOW_ID") { return true; };
+    if tny_env_is_set(&st.host, "ALACRITTY_SOCKET") { return true; };
+    let tp: Option<Str> = tny_env_get(&st.host, tny_s("TERM_PROGRAM"));
+    return match tp {
+        Some(x) => {
+            str_equal(x, tny_s("iTerm.app")) || str_equal(x, tny_s("WezTerm")) || str_equal(x, tny_s("ghostty")) || str_equal(x, tny_s("vscode")) || str_equal(x, tny_s("WarpTerminal")) || str_equal(x, tny_s("Tabby"))
+        },
+        None => { false }
+    };
+}
+
+fn tny_quantize_component(v: i64) -> i64 {
+    if v < 48 { return 0; };
+    if v < 115 { return 1; };
+    return (v - 35) / 40;
+}
+
+fn tny_quantize_rgb(r: i64, g: i64, b: i64) -> i64 {
+    if r == g && g == b && r > 8 && r < 248 {
+        return 232 + (r - 8) / 10;
+    };
+    return 16 + 36 * tny_quantize_component(r) + 6 * tny_quantize_component(g) + tny_quantize_component(b);
+}
+
+fn tny_quantize_sgr(st: &TnyState, seq: Str) -> Str {
+    if tny_truecolor_terminal(st) { return seq; };
+    let n: i64 = tny_len(seq);
+    if n < 3 { return seq; };
+    let body: Str = tny_sub(seq, 2, n - 3);
+    let parts: Vec<Str> = tny_split_on_char(body, 59);
+    let out_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let is_color: bool = false;
+        if str_equal(parts[i], tny_s("38")) || str_equal(parts[i], tny_s("48")) { is_color = true; };
+        if is_color && i + 4 < len(parts) && str_equal(parts[i + 1], tny_s("2")) {
+            let r: Option<i64> = tny_int_of_string_opt(parts[i + 2]);
+            let g: Option<i64> = tny_int_of_string_opt(parts[i + 3]);
+            let b: Option<i64> = tny_int_of_string_opt(parts[i + 4]);
+            let ok: bool = true;
+            let rv: i64 = 0;
+            let gv: i64 = 0;
+            let bv: i64 = 0;
+            match r { Some(x) => { rv = x; }, None => { ok = false; } };
+            match g { Some(x) => { gv = x; }, None => { ok = false; } };
+            match b { Some(x) => { bv = x; }, None => { ok = false; } };
+            if ok == false { return seq; };
+            out_parts.push(parts[i]);
+            out_parts.push(tny_s("5"));
+            out_parts.push(tny_int_str(tny_quantize_rgb(rv, gv, bv)));
+            i = i + 5;
+        } else {
+            out_parts.push(parts[i]);
+            i = i + 1;
+        }
+    }
+    let out: Str = tny_cat(tny_esc(), tny_s("["));
+    out = str_cat(out, tny_concat(tny_s(";"), &out_parts));
+    return str_cat(out, tny_s("m"));
+}
+
+fn tny_dedup_sgr(st: &TnyState, text: Str) -> Str {
+    let n: i64 = tny_len(text);
+    let out: Str = tny_s("");
+    let last: Str = tny_s("");
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(text, i) == 27 && i + 1 < n && tny_byte(text, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let stop: i64 = n;
+            let scanning: bool = true;
+            while j < n && scanning {
+                let c: i64 = tny_byte(text, j);
+                if c >= 64 && c <= 126 {
+                    stop = j + 1;
+                    scanning = false;
+                } else {
+                    j = j + 1;
+                }
+            }
+            let seq: Str = tny_sub(text, i, stop - i);
+            let is_m: bool = false;
+            if stop > i + 2 && tny_byte(text, stop - 1) == 109 { is_m = true; };
+            if is_m { seq = tny_quantize_sgr(st, seq); };
+            if is_m {
+                if str_equal(seq, last) == false {
+                    out = str_cat(out, seq);
+                    last = seq;
+                };
+            } else {
+                out = str_cat(out, seq);
+            }
+            i = stop;
+        } else {
+            out = str_cat(out, tny_byte_str(tny_byte(text, i)));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// ---- frame diff ----
+
+struct TnyFrameDiff {
+    prev_rows: Vec<Str>,
+    prev_w: i64,
+    prev_h: i64,
+    has_cursor: bool,
+    cursor_x: i64,
+    cursor_y: i64,
+    has_cursor_style: bool,
+    cursor_style: i64,
+    force_full: bool,
+}
+
+fn tny_create_frame_diff() -> TnyFrameDiff {
+    return TnyFrameDiff { prev_rows: Vec::new(), prev_w: 0, prev_h: 0, has_cursor: false, cursor_x: 0, cursor_y: 0, has_cursor_style: false, cursor_style: 0, force_full: true };
+}
+
+fn tny_invalidate_frame(diff: &TnyFrameDiff) {
+    diff.force_full = true;
+}
+
+fn tny_strip_erase(row: Str) -> Str {
+    let n: i64 = tny_len(row);
+    let out: Str = tny_s("");
+    let i: i64 = 0;
+    while i < n {
+        if i + 2 < n && tny_byte(row, i) == 27 && tny_byte(row, i + 1) == 91 && tny_byte(row, i + 2) == 75 {
+            i = i + 3;
+        } else {
+            out = str_cat(out, tny_byte_str(tny_byte(row, i)));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn tny_frame_rows(width: i64, height: i64, img: &TnyImage) -> Vec<Str> {
+    let rows: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        rows.push(tny_strip_erase(tny_render(img, 1, 0, y, width, 1)));
+        y = y + 1;
+    }
+    return rows;
+}
+
+struct TnyRowToken {
+    text: Str,
+    cells: i64,
+    escape: bool,
+}
+
+fn tny_row_tokens(row: Str) -> Vec<TnyRowToken> {
+    let out: Vec<TnyRowToken> = Vec::new();
+    let n: i64 = tny_len(row);
+    let i: i64 = 0;
+    while i < n {
+        if tny_byte(row, i) == 27 && i + 1 < n && tny_byte(row, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let stop: i64 = n;
+            let scanning: bool = true;
+            while j < n && scanning {
+                let c: i64 = tny_byte(row, j);
+                if c >= 64 && c <= 126 {
+                    stop = j + 1;
+                    scanning = false;
+                } else {
+                    j = j + 1;
+                }
+            }
+            out.push(TnyRowToken { text: tny_sub(row, i, stop - i), cells: 0, escape: true });
+            i = stop;
+        } else {
+            let lead: i64 = tny_byte(row, i);
+            let size: i64 = 1;
+            if lead >= 240 { size = 4; } else {
+                if lead >= 224 { size = 3; } else {
+                    if lead >= 192 { size = 2; };
+                }
+            }
+            if size > n - i { size = n - i; };
+            let text: Str = tny_sub(row, i, size);
+            out.push(TnyRowToken { text: text, cells: tny_grapheme_width(text), escape: false });
+            i = i + size;
+        }
+    }
+    return out;
+}
+
+struct TnyRowCell {
+    text: Str,
+    style: Str,
+    wide: bool,
+}
+
+struct TnyRowCells {
+    ok: bool,
+    cells: Vec<TnyRowCell>,
+}
+
+fn tny_row_cells(row: Str, width: i64) -> TnyRowCells {
+    let tokens: Vec<TnyRowToken> = tny_row_tokens(row);
+    let cells: Vec<TnyRowCell> = Vec::new();
+    let k: i64 = 0;
+    while k < width {
+        cells.push(TnyRowCell { text: tny_s(" "), style: tny_s(""), wide: false });
+        k = k + 1;
+    }
+    let style: Str = tny_s("");
+    let x: i64 = 0;
+    let ok: bool = true;
+    let i: i64 = 0;
+    while i < len(tokens) {
+        let token: TnyRowToken = tokens[i];
+        if token.escape {
+            style = token.text;
+        } else {
+            if token.cells == 0 {
+                if x > 0 {
+                    let prev: TnyRowCell = cells[x - 1];
+                    prev.text = str_cat(prev.text, token.text);
+                    cells[x - 1] = prev;
+                } else {
+                    ok = false;
+                }
+            } else {
+                if x + token.cells > width {
+                    ok = false;
+                } else {
+                    cells[x] = TnyRowCell { text: token.text, style: style, wide: token.cells > 1 };
+                    if token.cells > 1 {
+                        cells[x + 1] = TnyRowCell { text: tny_s(""), style: style, wide: true };
+                    };
+                    x = x + token.cells;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let good: bool = false;
+    if ok && x == width { good = true; };
+    return TnyRowCells { ok: good, cells: cells };
+}
+
+fn tny_cell_changed(prev: &Vec<TnyRowCell>, cells: &Vec<TnyRowCell>, x: i64) -> bool {
+    if str_equal(prev[x].text, cells[x].text) == false { return true; };
+    return str_equal(prev[x].style, cells[x].style) == false;
+}
+
+fn tny_row_span_output(width: i64, y: i64, prev: Str, row: Str) -> Str {
+    let full: Str = tny_cat(tny_esc(), tny_s("["));
+    full = str_cat(full, tny_int_str(y + 1));
+    full = str_cat(full, tny_s(";1H"));
+    full = str_cat(full, row);
+    let prev_cells: TnyRowCells = tny_row_cells(prev, width);
+    let cells: TnyRowCells = tny_row_cells(row, width);
+    if prev_cells.ok == false || cells.ok == false { return full; };
+    let run_starts: Vec<i64> = Vec::new();
+    let run_stops: Vec<i64> = Vec::new();
+    let x: i64 = 0;
+    while x < width {
+        if tny_cell_changed(&prev_cells.cells, &cells.cells, x) {
+            let start: i64 = x;
+            let stop: i64 = x + 1;
+            let gap: i64 = 0;
+            while stop < width && gap <= 4 {
+                if tny_cell_changed(&prev_cells.cells, &cells.cells, stop) {
+                    gap = 0;
+                } else {
+                    gap = gap + 1;
+                }
+                stop = stop + 1;
+            }
+            stop = stop - gap;
+            if start > 0 && tny_len(cells.cells[start].text) == 0 { start = start - 1; };
+            if stop < width && tny_len(cells.cells[stop].text) == 0 { stop = stop + 1; };
+            run_starts.push(start);
+            run_stops.push(stop);
+            x = stop;
+        } else {
+            x = x + 1;
+        }
+    }
+    if len(run_starts) == 0 { return tny_s(""); };
+    let out: Str = tny_s("");
+    let r: i64 = 0;
+    while r < len(run_starts) {
+        let start: i64 = run_starts[r];
+        let stop: i64 = run_stops[r];
+        out = str_cat(out, tny_cat(tny_esc(), tny_s("[")));
+        out = str_cat(out, tny_int_str(y + 1));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str(start + 1));
+        out = str_cat(out, tny_s("H"));
+        let style: Str = tny_s("");
+        let cx: i64 = start;
+        while cx < stop {
+            let cell: TnyRowCell = cells.cells[cx];
+            if tny_len(cell.text) > 0 {
+                if str_equal(cell.style, style) == false {
+                    out = str_cat(out, cell.style);
+                    style = cell.style;
+                };
+                out = str_cat(out, cell.text);
+            };
+            cx = cx + 1;
+        }
+        if stop < width && str_equal(cells.cells[stop].style, style) == false {
+            out = str_cat(out, cells.cells[stop].style);
+        };
+        r = r + 1;
+    }
+    if tny_len(out) < tny_len(row) { return out; };
+    return full;
+}
+
+fn tny_diff_frame_output(st: &TnyState, diff: &TnyFrameDiff, has_cursor_style: bool, cursor_style: i64, width: i64, height: i64, img: &TnyImage, has_cursor: bool, cursor_x: i64, cursor_y: i64) -> Str {
+    let rows: Vec<Str> = tny_frame_rows(width, height, img);
+    let full: bool = false;
+    if diff.force_full { full = true; };
+    if diff.prev_w != width || diff.prev_h != height { full = true; };
+    if len(diff.prev_rows) != height { full = true; };
+    let changed: Vec<i64> = Vec::new();
+    let y: i64 = 0;
+    while y < height {
+        if full {
+            changed.push(y);
+        } else {
+            if str_equal(diff.prev_rows[y], rows[y]) == false {
+                changed.push(y);
+            };
+        }
+        y = y + 1;
+    }
+    let cursor_same: bool = false;
+    if has_cursor == diff.has_cursor {
+        if has_cursor == false { cursor_same = true; };
+        if has_cursor && cursor_x == diff.cursor_x && cursor_y == diff.cursor_y { cursor_same = true; };
+    };
+    let style_same: bool = false;
+    if has_cursor_style == diff.has_cursor_style {
+        if has_cursor_style == false { style_same = true; };
+        if has_cursor_style && cursor_style == diff.cursor_style { style_same = true; };
+    };
+    if len(changed) == 0 && cursor_same && style_same && full == false {
+        return tny_s("");
+    };
+    let out: Str = tny_s("");
+    let sync: bool = tny_synchronized_output(st);
+    if sync { out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2026h"))); };
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?25l")));
+    let ci: i64 = 0;
+    while ci < len(changed) {
+        let cy: i64 = changed[ci];
+        if full {
+            out = str_cat(out, tny_cat(tny_esc(), tny_s("[")));
+            out = str_cat(out, tny_int_str(cy + 1));
+            out = str_cat(out, tny_s(";1H"));
+            out = str_cat(out, rows[cy]);
+        } else {
+            out = str_cat(out, tny_row_span_output(width, cy, diff.prev_rows[cy], rows[cy]));
+        }
+        ci = ci + 1;
+    }
+    if has_cursor {
+        if has_cursor_style {
+            out = str_cat(out, tny_cat(tny_esc(), tny_s("[")));
+            out = str_cat(out, tny_int_str(cursor_style));
+            out = str_cat(out, tny_s(" q"));
+        };
+        out = str_cat(out, tny_cat(tny_esc(), tny_s("[")));
+        out = str_cat(out, tny_int_str(cursor_y + 1));
+        out = str_cat(out, tny_s(";"));
+        out = str_cat(out, tny_int_str(cursor_x + 1));
+        out = str_cat(out, tny_s("H"));
+        out = str_cat(out, tny_cat(tny_esc(), tny_s("[?25h")));
+    } else {
+        out = str_cat(out, tny_cat(tny_esc(), tny_s("[?25l")));
+    }
+    if sync { out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2026l"))); };
+    diff.prev_rows = rows;
+    diff.prev_w = width;
+    diff.prev_h = height;
+    diff.has_cursor = has_cursor;
+    diff.cursor_x = cursor_x;
+    diff.cursor_y = cursor_y;
+    diff.has_cursor_style = has_cursor_style;
+    diff.cursor_style = cursor_style;
+    diff.force_full = false;
+    return tny_dedup_sgr(st, out);
+}
+
+// ---- host writes / termios / C restore ----
+
+fn tny_host_write(host: &TnyHost, text: Str, loop_all: bool) {
+    if tny_len(text) == 0 && loop_all { return; };
+    if host.out_fail { return; };
+    if loop_all == false {
+        let n: i64 = tny_len(text);
+        if host.write_chunk > 0 && host.write_chunk < n { n = host.write_chunk; };
+        host.out = str_cat(host.out, tny_sub(text, 0, n));
+        return;
+    };
+    let offset: i64 = 0;
+    let total: i64 = tny_len(text);
+    while offset < total {
+        let n: i64 = total - offset;
+        if host.write_chunk > 0 && host.write_chunk < n { n = host.write_chunk; };
+        if n <= 0 { return; };
+        host.out = str_cat(host.out, tny_sub(text, offset, n));
+        offset = offset + n;
+    }
+}
+
+fn tny_write_frame(st: &TnyState, text: Str) {
+    if tny_len(text) > 0 {
+        tny_host_write(&st.host, text, true);
+    };
+}
+
+fn tny_write_stdout_early(st: &TnyState, text: Str) {
+    tny_host_write(&st.host, text, false);
+}
+
+fn tny_write_stdout(st: &TnyState, text: Str) {
+    tny_host_write(&st.host, text, false);
+}
+
+fn tny_restore_sequence() -> Str {
+    let out: Str = tny_cat(tny_esc(), tny_s("[<u"));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1003l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1002l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1000l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1005l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1015l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1006l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2004l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1004l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?2026l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?1049l")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[0 q")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[?25h")));
+    out = str_cat(out, tny_cat(tny_esc(), tny_s("[0m")));
+    return out;
+}
+
+// TODO(G378): C term-restore externals + at_exit simulation (see sla/GAPS.md).
+fn tny_c_install(st: &TnyState, seq: Str) -> bool {
+    if st.host.c_fail == 1 { return false; };
+    st.host.clog.push(tny_cat(tny_s("install:"), tny_esc(seq)));
+    return true;
+}
+
+fn tny_c_set_active(st: &TnyState, active: bool) -> bool {
+    if st.host.c_fail == 2 { return false; };
+    if active {
+        st.host.clog.push(tny_s("active:1"));
+    } else {
+        st.host.clog.push(tny_s("active:0"));
+    }
+    return true;
+}
+
+fn tny_install_term_restore(st: &TnyState) {
+    if st.restore_installed == false {
+        st.restore_installed = true;
+        let ok: bool = tny_c_install(st, tny_restore_sequence());
+        if ok { };
+    };
+}
+
+fn tny_fire_at_exit(st: &TnyState) {
+    if st.restore_installed && st.term_active {
+        st.term_active = false;
+        tny_write_stdout_early(st, tny_restore_sequence());
+    };
+}
+
+fn tny_disable_cr_translation(st: &TnyState) {
+    if st.host.tcget_fails { return; };
+    if st.has_saved_tc == false {
+        st.has_saved_tc = true;
+        st.saved_icrnl = st.host.tc_icrnl;
+        st.saved_inlcr = st.host.tc_inlcr;
+        st.saved_igncr = st.host.tc_igncr;
+    };
+    if st.host.tcset_fails { return; };
+    st.host.tc_icrnl = false;
+    st.host.tc_inlcr = false;
+    st.host.tc_igncr = false;
+}
+
+fn tny_bool_str(v: bool) -> Str {
+    if v { return tny_s("true"); };
+    return tny_s("false");
+}
+
+fn tny_term_create(st: &TnyState, mouse: bool, bpaste: bool) -> i64 {
+    st.host.term_next_id = st.host.term_next_id + 1;
+    let id: i64 = st.host.term_next_id;
+    st.host.term_live_id = id;
+    let line: Str = tny_s("term.create id=");
+    line = str_cat(line, tny_int_str(id));
+    line = str_cat(line, tny_s(" mouse="));
+    line = str_cat(line, tny_bool_str(mouse));
+    line = str_cat(line, tny_s(" bpaste="));
+    line = str_cat(line, tny_bool_str(bpaste));
+    st.host.log_term.push(line);
+    return id;
+}
+
+fn tny_term_release(st: &TnyState, id: i64) {
+    let line: Str = tny_cat(tny_s("term.release id="), tny_int_str(id));
+    st.host.log_term.push(line);
+    if st.host.term_live_id == id { st.host.term_live_id = 0; };
+}
+
+fn tny_term_refresh(st: &TnyState, id: i64) {
+    let line: Str = tny_cat(tny_s("term.refresh id="), tny_int_str(id));
+    st.host.log_term.push(line);
+}
+
+fn tny_create_term(st: &TnyState, mouse: bool) -> i64 {
+    tny_install_term_restore(st);
+    tny_disable_cr_translation(st);
+    let term: i64 = tny_term_create(st, mouse, true);
+    if mouse {
+        tny_write_stdout_early(st, tny_cat(tny_esc(), tny_s("[?1003h")));
+    };
+    st.term_active = true;
+    let ok: bool = tny_c_set_active(st, true);
+    if ok { };
+    return term;
+}
+
+fn tny_release_term(st: &TnyState, term: i64) {
+    st.term_active = false;
+    let ok: bool = tny_c_set_active(st, false);
+    if ok { };
+    tny_write_stdout_early(st, tny_restore_sequence());
+    tny_term_release(st, term);
+    if st.has_saved_tc {
+        st.has_saved_tc = false;
+        if st.host.tcset_fails == false {
+            st.host.tc_icrnl = st.saved_icrnl;
+            st.host.tc_inlcr = st.saved_inlcr;
+            st.host.tc_igncr = st.saved_igncr;
+        };
+    };
+}
+
+fn tny_resume_term(st: &TnyState, term: i64) {
+    tny_disable_cr_translation(st);
+    tny_term_refresh(st, term);
+    tny_write_stdout_early(st, tny_cat(tny_esc(), tny_s("[?1003h")));
+    st.term_active = true;
+    let ok: bool = tny_c_set_active(st, true);
+    if ok { };
+}
+
+// ---- event -> keys ----
+
+fn tny_has_mod(mods: &Vec<i64>, m: i64) -> bool {
+    return tny_mods_mem(mods, m);
+}
+
+fn tny_utf8_of_uchar(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 128 {
+        out.push(cp as u8);
+    } else {
+        if cp < 2048 {
+            out.push((192 | (cp >> 6)) as u8);
+            out.push((128 | (cp & 63)) as u8);
+        } else {
+            if cp < 65536 {
+                out.push((224 | (cp >> 12)) as u8);
+                out.push((128 | ((cp >> 6) & 63)) as u8);
+                out.push((128 | (cp & 63)) as u8);
+            } else {
+                out.push((240 | (cp >> 18)) as u8);
+                out.push((128 | ((cp >> 12) & 63)) as u8);
+                out.push((128 | ((cp >> 6) & 63)) as u8);
+                out.push((128 | (cp & 63)) as u8);
+            }
+        }
+    }
+    return str_from_vec(out);
+}
+
+fn tny_is_return(ev: TnyEvent) -> bool {
+    if ev.kind != 0 { return false; };
+    if ev.key_kind != 0 { return false; };
+    if ev.cp != 77 && ev.cp != 109 { return false; };
+    if len(ev.mods) != 1 { return false; };
+    return ev.mods[0] == 2;
+}
+
+fn tny_is_newline(ev: TnyEvent) -> bool {
+    if ev.kind != 0 { return false; };
+    return ev.key_kind == 2;
+}
+
+fn tny_is_ctrl(ev: TnyEvent, letter: i64) -> bool {
+    if ev.kind != 0 { return false; };
+    if ev.key_kind != 0 { return false; };
+    if tny_has_mod(&ev.mods, 2) == false { return false; };
+    let c: i64 = ev.cp;
+    if c >= 65 && c <= 90 { c = c + 32; };
+    return c == letter;
+}
+
+fn tny_is_shift_tab(ev: TnyEvent) -> bool {
+    if ev.kind != 0 { return false; };
+    if ev.key_kind != 3 { return false; };
+    return tny_has_mod(&ev.mods, 0);
+}
+
+fn tny_text_of_event(ev: TnyEvent) -> Option<Str> {
+    if ev.kind != 0 { return None; };
+    if tny_has_mod(&ev.mods, 2) { return None; };
+    if tny_has_mod(&ev.mods, 1) { return None; };
+    if ev.key_kind == 0 { return Some(tny_byte_str(ev.cp)); };
+    if ev.key_kind == 1 { return Some(tny_utf8_of_uchar(ev.cp)); };
+    return None;
+}
+
+fn tny_tui_key(kind: i64, text: Str) -> TnyTuiKey {
+    return TnyTuiKey { kind: kind, text: text };
+}
+
+fn tny_tui_key_of_event(ev: TnyEvent) -> Option<TnyTuiKey> {
+    if ev.kind == 1 { return None; };
+    if ev.kind == 2 { return None; };
+    if ev.kind != 0 { return None; };
+    if tny_is_return(ev) { return Some(tny_tui_key(1, tny_s(""))); };
+    if tny_is_newline(ev) { return Some(tny_tui_key(0, tny_byte_str(10))); };
+    if tny_is_ctrl(ev, 99) { return Some(tny_tui_key(3, tny_s(""))); };
+    if tny_is_ctrl(ev, 100) { return Some(tny_tui_key(4, tny_s(""))); };
+    if tny_is_ctrl(ev, 108) { return Some(tny_tui_key(5, tny_s(""))); };
+    if ev.key_kind == 4 && len(ev.mods) == 0 { return Some(tny_tui_key(6, tny_s(""))); };
+    if ev.key_kind == 5 { return Some(tny_tui_key(2, tny_s(""))); };
+    let text: Option<Str> = tny_text_of_event(ev);
+    return match text {
+        Some(t) => { Some(tny_tui_key(0, t)) },
+        None => { Some(tny_tui_key(7, tny_s(""))) }
+    };
+}
+
+fn tny_dialog_key(kind: i64, text: Str) -> TnyDialogKey {
+    return TnyDialogKey { kind: kind, text: text };
+}
+
+fn tny_dialog_key_of_event(ev: TnyEvent) -> TnyDialogKey {
+    if tny_is_return(ev) { return tny_dialog_key(1, tny_s("")); };
+    if tny_is_ctrl(ev, 112) { return tny_dialog_key(7, tny_s("")); };
+    if tny_is_ctrl(ev, 110) { return tny_dialog_key(8, tny_s("")); };
+    if tny_is_ctrl(ev, 99) { return tny_dialog_key(14, tny_s("")); };
+    if tny_is_ctrl(ev, 114) { return tny_dialog_key(15, tny_s("")); };
+    if tny_is_ctrl(ev, 100) { return tny_dialog_key(16, tny_s("")); };
+    if ev.kind == 0 {
+        if ev.key_kind == 3 { return tny_dialog_key(17, tny_s("")); };
+        if ev.key_kind == 4 && len(ev.mods) == 0 { return tny_dialog_key(2, tny_s("")); };
+        if ev.key_kind == 10 && ev.cp == 0 { return tny_dialog_key(3, tny_s("")); };
+        if ev.key_kind == 10 && ev.cp == 1 { return tny_dialog_key(4, tny_s("")); };
+        if ev.key_kind == 10 && ev.cp == 2 { return tny_dialog_key(5, tny_s("")); };
+        if ev.key_kind == 10 && ev.cp == 3 { return tny_dialog_key(6, tny_s("")); };
+        if ev.key_kind == 11 && ev.cp == 0 { return tny_dialog_key(9, tny_s("")); };
+        if ev.key_kind == 11 && ev.cp == 1 { return tny_dialog_key(10, tny_s("")); };
+        if ev.key_kind == 8 { return tny_dialog_key(11, tny_s("")); };
+        if ev.key_kind == 9 { return tny_dialog_key(12, tny_s("")); };
+        if ev.key_kind == 5 { return tny_dialog_key(13, tny_s("")); };
+    };
+    let text: Option<Str> = tny_text_of_event(ev);
+    return match text {
+        Some(t) => { tny_dialog_key(0, t) },
+        None => { tny_dialog_key(18, tny_s("")) }
+    };
+}
+
+fn tny_global_key_of_event(ev: TnyEvent) -> TnyDialogKey {
+    if tny_is_ctrl(ev, 112) { return tny_dialog_key(7, tny_s("")); };
+    if tny_is_ctrl(ev, 120) { return tny_dialog_key(0, tny_byte_str(24)); };
+    return tny_dialog_key_of_event(ev);
+}
+
+// ---- Unescape mirror ----
+
+struct TnyUnescape {
+    pending: Str,
+    queue: Vec<TnyEvent>,
+    eof: bool,
+    paste: bool,
+}
+
+fn tny_unescape_new() -> TnyUnescape {
+    return TnyUnescape { pending: tny_s(""), queue: Vec::new(), eof: false, paste: false };
+}
+
+struct TnyParse {
+    need_more: bool,
+    consumed: i64,
+    has_event: bool,
+    event: TnyEvent,
+}
+
+fn tny_parse_none(consumed: i64) -> TnyParse {
+    return TnyParse { need_more: false, consumed: consumed, has_event: false, event: tny_event_new() };
+}
+
+fn tny_parse_event(consumed: i64, event: TnyEvent) -> TnyParse {
+    return TnyParse { need_more: false, consumed: consumed, has_event: true, event: event };
+}
+
+fn tny_parse_need_more() -> TnyParse {
+    return TnyParse { need_more: true, consumed: 0, has_event: false, event: tny_event_new() };
+}
+
+fn tny_mods_of_wire(wire: i64) -> Vec<i64> {
+    let bits: i64 = wire - 1;
+    if bits < 0 { bits = 0; };
+    let mods: Vec<i64> = Vec::new();
+    if bits & 1 != 0 { mods.push(0); };
+    if bits & 2 != 0 { mods.push(1); };
+    if bits & 4 != 0 { mods.push(2); };
+    return mods;
+}
+
+fn tny_mods_of_mouse_bits(b: i64) -> Vec<i64> {
+    let mods: Vec<i64> = Vec::new();
+    if b & 4 != 0 { mods.push(0); };
+    if b & 8 != 0 { mods.push(1); };
+    if b & 16 != 0 { mods.push(2); };
+    return mods;
+}
+
+fn tny_mods_with_meta(mods: Vec<i64>, meta: bool) -> Vec<i64> {
+    if meta == false { return mods; };
+    let out: Vec<i64> = tny_mods1(1);
+    let i: i64 = 0;
+    while i < len(mods) {
+        out.push(mods[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tny_mouse_event(mouse_kind: i64, button: i64, x: i64, y: i64, mods: Vec<i64>) -> TnyEvent {
+    let ev: TnyEvent = tny_event_new();
+    ev.kind = 1;
+    ev.mouse_kind = mouse_kind;
+    ev.button = button;
+    ev.x = x;
+    ev.y = y;
+    ev.mods = mods;
+    return ev;
+}
+
+fn tny_parse_single(s: Str, i: i64) -> TnyParse {
+    let n: i64 = tny_len(s);
+    let c: i64 = tny_byte(s, i);
+    if c == 13 { return tny_parse_event(1, tny_key_event(0, 77, tny_mods1(2))); };
+    if c == 10 { return tny_parse_event(1, tny_key_event(2, 0, tny_mods0())); };
+    if c == 9 { return tny_parse_event(1, tny_key_event(3, 0, tny_mods0())); };
+    if c == 8 || c == 127 { return tny_parse_event(1, tny_key_event(5, 0, tny_mods0())); };
+    if c == 0 { return tny_parse_event(1, tny_key_event(0, 0, tny_mods1(2))); };
+    if c >= 1 && c <= 26 { return tny_parse_event(1, tny_key_event(0, c + 64, tny_mods1(2))); };
+    if c >= 28 && c <= 31 { return tny_parse_event(1, tny_key_event(0, c + 64, tny_mods1(2))); };
+    if c >= 32 && c < 127 { return tny_parse_event(1, tny_key_event(0, c, tny_mods0())); };
+    if c >= 128 {
+        if tny_truncated_tail(s, i) {
+            let need: i64 = 4;
+            if c >= 194 && c < 224 { need = 2; };
+            if c >= 224 && c < 240 { need = 3; };
+            if i + need > n { return tny_parse_need_more(); };
+            return tny_parse_event(1, tny_key_event(1, 65533, tny_mods0()));
+        };
+        let d: TnyDecode = tny_decode(s, i);
+        return tny_parse_event(d.step, tny_key_event(1, d.cp, tny_mods0()));
+    };
+    return tny_parse_none(1);
+}
+
+fn tny_csi_field(fields: &Vec<i64>, k: i64) -> i64 {
+    if k < len(fields) { return fields[k]; };
+    return 0;
+}
+
+fn tny_parse_csi(f: &TnyUnescape, s: Str, i: i64, meta: bool) -> TnyParse {
+    let n: i64 = tny_len(s);
+    if i + 2 < n && tny_byte(s, i + 2) == 77 {
+        if i + 5 >= n { return tny_parse_need_more(); };
+        let b: i64 = tny_byte(s, i + 3) - 32;
+        let x: i64 = tny_byte(s, i + 4) - 33;
+        let y: i64 = tny_byte(s, i + 5) - 33;
+        let mods: Vec<i64> = tny_mods_with_meta(tny_mods_of_mouse_bits(b), meta);
+        if b & 64 != 0 {
+            let btn: i64 = 3;
+            if b & 1 != 0 { btn = 4; };
+            return tny_parse_event(6, tny_mouse_event(0, btn, x, y, mods));
+        };
+        if b & 3 == 3 { return tny_parse_event(6, tny_mouse_event(1, 0, x, y, mods)); };
+        if b & 32 != 0 { return tny_parse_event(6, tny_mouse_event(2, 0, x, y, mods)); };
+        let btn2: i64 = b & 3;
+        if btn2 > 2 { btn2 = 2; };
+        return tny_parse_event(6, tny_mouse_event(0, btn2, x, y, mods));
+    };
+    let j: i64 = i + 2;
+    let stop: i64 = 0 - 1;
+    while j < n && stop < 0 {
+        let c: i64 = tny_byte(s, j);
+        if c >= 64 && c <= 126 { stop = j; } else { j = j + 1; }
+    }
+    if stop < 0 { return tny_parse_need_more(); };
+    let final: i64 = tny_byte(s, stop);
+    let body: Str = tny_sub(s, i + 2, stop - i - 2);
+    let total: i64 = stop - i + 1;
+    let raw_fields: Vec<Str> = tny_split_on_char(body, 59);
+    let fields: Vec<i64> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(raw_fields) {
+        if tny_len(raw_fields[fi]) == 0 {
+            fields.push(0);
+        } else {
+            let v: Option<i64> = tny_int_of_string_opt(raw_fields[fi]);
+            match v {
+                Some(x) => { fields.push(x); },
+                None => { fields.push(0 - 1); }
+            };
+        }
+        fi = fi + 1;
+    }
+    let wire: i64 = tny_csi_field(&fields, 1);
+    if wire == 0 { wire = 1; };
+    let wire_mods: Vec<i64> = tny_mods_with_meta(tny_mods_of_wire(wire), meta);
+    if str_equal(body, tny_s("200")) && final == 126 {
+        f.paste = true;
+        let ev: TnyEvent = tny_event_new();
+        ev.kind = 2;
+        ev.paste_start = true;
+        return tny_parse_event(total, ev);
+    };
+    if str_equal(body, tny_s("201")) && final == 126 {
+        f.paste = false;
+        let ev: TnyEvent = tny_event_new();
+        ev.kind = 2;
+        ev.paste_start = false;
+        return tny_parse_event(total, ev);
+    };
+    if tny_len(body) > 0 && tny_byte(body, 0) == 60 && (final == 77 || final == 109) {
+        let parts: Vec<Str> = tny_split_on_char(tny_sub(body, 1, tny_len(body) - 1), 59);
+        let ok: bool = len(parts) == 3;
+        let b: i64 = 0;
+        let x: i64 = 0;
+        let y: i64 = 0;
+        if ok {
+            let vb: Option<i64> = tny_int_of_string_opt(parts[0]);
+            let vx: Option<i64> = tny_int_of_string_opt(parts[1]);
+            let vy: Option<i64> = tny_int_of_string_opt(parts[2]);
+            match vb { Some(v) => { b = v; }, None => { ok = false; } };
+            match vx { Some(v) => { x = v; }, None => { ok = false; } };
+            match vy { Some(v) => { y = v; }, None => { ok = false; } };
+        };
+        if ok == false { return tny_parse_none(total); };
+        let mods: Vec<i64> = tny_mods_with_meta(tny_mods_of_mouse_bits(b), meta);
+        if final == 109 { return tny_parse_event(total, tny_mouse_event(1, 0, x - 1, y - 1, mods)); };
+        if b & 64 != 0 {
+            let btn: i64 = 3;
+            if b & 1 != 0 { btn = 4; };
+            return tny_parse_event(total, tny_mouse_event(0, btn, x - 1, y - 1, mods));
+        };
+        if b & 32 != 0 && b & 3 != 3 {
+            return tny_parse_event(total, tny_mouse_event(2, 0, x - 1, y - 1, mods));
+        };
+        if b & 32 != 0 { return tny_parse_none(total); };
+        let btn2: i64 = b & 3;
+        if btn2 > 2 { btn2 = 0; };
+        return tny_parse_event(total, tny_mouse_event(0, btn2, x - 1, y - 1, mods));
+    };
+    if final == 126 {
+        let f0: i64 = tny_csi_field(&fields, 0);
+        let kk: i64 = 0 - 1;
+        let cp: i64 = 0;
+        if f0 == 1 || f0 == 7 { kk = 8; };
+        if f0 == 2 { kk = 6; };
+        if f0 == 3 { kk = 7; };
+        if f0 == 4 || f0 == 8 { kk = 9; };
+        if f0 == 5 { kk = 11; cp = 0; };
+        if f0 == 6 { kk = 11; cp = 1; };
+        if f0 == 11 { kk = 12; cp = 1; };
+        if f0 == 12 { kk = 12; cp = 2; };
+        if f0 == 13 { kk = 12; cp = 3; };
+        if f0 == 14 { kk = 12; cp = 4; };
+        if f0 == 15 { kk = 12; cp = 5; };
+        if f0 == 17 { kk = 12; cp = 6; };
+        if f0 == 18 { kk = 12; cp = 7; };
+        if f0 == 19 { kk = 12; cp = 8; };
+        if f0 == 20 { kk = 12; cp = 9; };
+        if f0 == 21 { kk = 12; cp = 10; };
+        if f0 == 23 { kk = 12; cp = 11; };
+        if f0 == 24 { kk = 12; cp = 12; };
+        if kk < 0 { return tny_parse_none(total); };
+        return tny_parse_event(total, tny_key_event(kk, cp, wire_mods));
+    };
+    let is_letter: bool = false;
+    if final == 65 || final == 66 || final == 67 || final == 68 || final == 70 || final == 72 || final == 80 || final == 81 || final == 82 || final == 83 || final == 90 { is_letter = true; };
+    if is_letter {
+        let kk: i64 = 3;
+        let cp: i64 = 0;
+        if final == 65 { kk = 10; cp = 0; };
+        if final == 66 { kk = 10; cp = 1; };
+        if final == 67 { kk = 10; cp = 3; };
+        if final == 68 { kk = 10; cp = 2; };
+        if final == 70 { kk = 9; };
+        if final == 72 { kk = 8; };
+        if final == 80 { kk = 12; cp = 1; };
+        if final == 81 { kk = 12; cp = 2; };
+        if final == 82 { kk = 12; cp = 3; };
+        if final == 83 { kk = 12; cp = 4; };
+        let mods: Vec<i64> = wire_mods;
+        if final == 90 && tny_mods_mem(&mods, 0) == false {
+            mods = tny_mods_with_meta(mods, false);
+            let with_shift: Vec<i64> = tny_mods1(0);
+            let mi: i64 = 0;
+            while mi < len(mods) {
+                with_shift.push(mods[mi]);
+                mi = mi + 1;
+            }
+            mods = with_shift;
+        };
+        return tny_parse_event(total, tny_key_event(kk, cp, mods));
+    };
+    return tny_parse_none(total);
+}
+
+fn tny_parse_ss3(s: Str, i: i64, meta: bool) -> TnyParse {
+    let n: i64 = tny_len(s);
+    let j: i64 = i + 2;
+    let stop: i64 = 0 - 1;
+    while j < n && stop < 0 {
+        let c: i64 = tny_byte(s, j);
+        if c >= 64 && c <= 126 { stop = j; } else { j = j + 1; }
+    }
+    if stop < 0 { return tny_parse_need_more(); };
+    let final: i64 = tny_byte(s, stop);
+    let body: Str = tny_sub(s, i + 2, stop - i - 2);
+    let total: i64 = stop - i + 1;
+    let raw_fields: Vec<Str> = tny_split_on_char(body, 59);
+    let fields: Vec<i64> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(raw_fields) {
+        if tny_len(raw_fields[fi]) == 0 {
+            fields.push(0);
+        } else {
+            let v: Option<i64> = tny_int_of_string_opt(raw_fields[fi]);
+            match v {
+                Some(x) => { fields.push(x); },
+                None => { fields.push(0 - 1); }
+            };
+        }
+        fi = fi + 1;
+    }
+    let wire: i64 = tny_csi_field(&fields, 1);
+    if wire == 0 { wire = 1; };
+    let mods: Vec<i64> = tny_mods_of_wire(wire);
+    if meta {
+        let with_meta: Vec<i64> = tny_mods1(1);
+        let mi: i64 = 0;
+        while mi < len(mods) {
+            with_meta.push(mods[mi]);
+            mi = mi + 1;
+        }
+        mods = with_meta;
+    };
+    let kk: i64 = 0 - 1;
+    let cp: i64 = 0;
+    if final == 65 { kk = 10; cp = 0; };
+    if final == 66 { kk = 10; cp = 1; };
+    if final == 67 { kk = 10; cp = 3; };
+    if final == 68 { kk = 10; cp = 2; };
+    if final == 70 { kk = 9; };
+    if final == 72 { kk = 8; };
+    if final == 80 { kk = 12; cp = 1; };
+    if final == 81 { kk = 12; cp = 2; };
+    if final == 82 { kk = 12; cp = 3; };
+    if final == 83 { kk = 12; cp = 4; };
+    if kk < 0 { return tny_parse_none(total); };
+    return tny_parse_event(total, tny_key_event(kk, cp, mods));
+}
+
+fn tny_parse_one(f: &TnyUnescape, s: Str, i: i64) -> TnyParse {
+    let n: i64 = tny_len(s);
+    if i >= n { return tny_parse_need_more(); };
+    if tny_byte(s, i) == 27 {
+        if i + 1 >= n {
+            return tny_parse_event(1, tny_key_event(4, 0, tny_mods0()));
+        };
+        if tny_byte(s, i + 1) == 91 { return tny_parse_csi(f, s, i, false); };
+        if tny_byte(s, i + 1) == 79 { return tny_parse_ss3(s, i, false); };
+        if tny_byte(s, i + 1) == 27 {
+            if i + 2 < n && tny_byte(s, i + 2) == 91 {
+                let inner: TnyParse = tny_parse_csi(f, s, i + 1, true);
+                if inner.need_more { return inner; };
+                inner.consumed = inner.consumed + 1;
+                return inner;
+            };
+            if i + 2 < n && tny_byte(s, i + 2) == 79 {
+                let inner2: TnyParse = tny_parse_ss3(s, i + 1, true);
+                if inner2.need_more { return inner2; };
+                inner2.consumed = inner2.consumed + 1;
+                return inner2;
+            };
+            return tny_parse_event(2, tny_key_event(4, 0, tny_mods1(1)));
+        };
+        let inner3: TnyParse = tny_parse_one(f, s, i + 1);
+        if inner3.need_more { return inner3; };
+        inner3.consumed = inner3.consumed + 1;
+        if inner3.has_event && inner3.event.kind == 0 {
+            inner3.event.mods = tny_mods_with_meta(inner3.event.mods, true);
+        };
+        return inner3;
+    };
+    return tny_parse_single(s, i);
+}
+
+fn tny_unescape_input(f: &TnyUnescape, bytes: Str) {
+    if tny_len(bytes) <= 0 {
+        f.eof = true;
+        return;
+    };
+    f.pending = str_cat(f.pending, bytes);
+    let s: Str = f.pending;
+    let i: i64 = 0;
+    let done: bool = false;
+    while done == false {
+        if i >= tny_len(s) {
+            f.pending = tny_s("");
+            done = true;
+        } else {
+            let p: TnyParse = tny_parse_one(f, s, i);
+            if p.need_more {
+                f.pending = tny_sub(s, i, tny_len(s) - i);
+                done = true;
+            } else {
+                if p.has_event { f.queue.push(p.event); };
+                i = i + p.consumed;
+            }
+        }
+    }
+}
+
+struct TnyNext {
+    kind: i64,
+    event: TnyEvent,
+}
+
+// TODO(G375): Unescape legacy decoder model (see sla/GAPS.md).
+fn tny_unescape_next(f: &TnyUnescape) -> TnyNext {
+    if len(f.queue) > 0 {
+        let ev: TnyEvent = f.queue[0];
+        let kept: Vec<TnyEvent> = Vec::new();
+        let i: i64 = 1;
+        while i < len(f.queue) {
+            kept.push(f.queue[i]);
+            i = i + 1;
+        }
+        f.queue = kept;
+        return TnyNext { kind: 2, event: ev };
+    };
+    if f.eof { return TnyNext { kind: 1, event: tny_event_new() }; };
+    return TnyNext { kind: 0, event: tny_event_new() };
+}
+
+fn tny_unescape_pending(f: &TnyUnescape) -> bool {
+    if len(f.queue) > 0 { return true; };
+    return tny_len(f.pending) > 0;
+}
+
+// ---- kitty ----
+
+fn tny_kitty_mods(wire: i64) -> Vec<i64> {
+    let bits: i64 = wire - 1;
+    if bits < 0 { bits = 0; };
+    let mods: Vec<i64> = Vec::new();
+    if bits & 1 != 0 { mods.push(0); };
+    if bits & 2 != 0 { mods.push(1); };
+    if bits & 4 != 0 { mods.push(2); };
+    if bits & 56 != 0 { mods.push(1); };
+    return mods;
+}
+
+fn tny_uchar_valid(cp: i64) -> bool {
+    if cp < 0 { return false; };
+    if cp > 1114111 { return false; };
+    if cp >= 55296 && cp <= 57343 { return false; };
+    return true;
+}
+
+fn tny_kitty_key_special(codepoint: i64, mods: Vec<i64>) -> Option<TnyEvent> {
+    if codepoint == 27 { return Some(tny_key_event(4, 0, mods)); };
+    if codepoint == 13 {
+        if len(mods) == 0 { return Some(tny_key_event(0, 77, tny_mods1(2))); };
+        return Some(tny_key_event(2, 0, mods));
+    };
+    if codepoint == 9 { return Some(tny_key_event(3, 0, mods)); };
+    if codepoint == 127 { return Some(tny_key_event(5, 0, mods)); };
+    if codepoint == 57399 { return Some(tny_key_event(0, 48, mods)); };
+    if codepoint >= 57400 && codepoint <= 57408 {
+        return Some(tny_key_event(0, 49 + codepoint - 57400, mods));
+    };
+    if codepoint == 57409 { return Some(tny_key_event(0, 46, mods)); };
+    if codepoint == 57410 { return Some(tny_key_event(0, 47, mods)); };
+    if codepoint == 57411 { return Some(tny_key_event(0, 42, mods)); };
+    if codepoint == 57412 { return Some(tny_key_event(0, 45, mods)); };
+    if codepoint == 57413 { return Some(tny_key_event(0, 43, mods)); };
+    if codepoint == 57414 {
+        if len(mods) == 0 { return Some(tny_key_event(0, 77, tny_mods1(2))); };
+        return Some(tny_key_event(2, 0, mods));
+    };
+    if codepoint == 57415 { return Some(tny_key_event(0, 61, mods)); };
+    if codepoint == 57416 { return Some(tny_key_event(0, 44, mods)); };
+    if codepoint == 57344 { return Some(tny_key_event(4, 0, mods)); };
+    if codepoint == 57345 { return Some(tny_key_event(2, 0, mods)); };
+    if codepoint == 57346 { return Some(tny_key_event(3, 0, mods)); };
+    if codepoint == 57347 { return Some(tny_key_event(5, 0, mods)); };
+    if codepoint == 57348 { return Some(tny_key_event(6, 0, mods)); };
+    if codepoint == 57349 { return Some(tny_key_event(7, 0, mods)); };
+    if codepoint == 57350 { return Some(tny_key_event(10, 2, mods)); };
+    if codepoint == 57351 { return Some(tny_key_event(10, 3, mods)); };
+    if codepoint == 57352 { return Some(tny_key_event(10, 0, mods)); };
+    if codepoint == 57353 { return Some(tny_key_event(10, 1, mods)); };
+    if codepoint == 57354 { return Some(tny_key_event(11, 0, mods)); };
+    if codepoint == 57355 { return Some(tny_key_event(11, 1, mods)); };
+    if codepoint == 57356 { return Some(tny_key_event(8, 0, mods)); };
+    if codepoint == 57357 { return Some(tny_key_event(9, 0, mods)); };
+    if codepoint >= 57364 && codepoint <= 57398 {
+        return Some(tny_key_event(12, codepoint - 57363, mods));
+    };
+    return None;
+}
+
+fn tny_kitty_key_event(codepoint: i64, wire: i64) -> Option<TnyEvent> {
+    let mods: Vec<i64> = tny_kitty_mods(wire);
+    let special: Option<TnyEvent> = tny_kitty_key_special(codepoint, tny_mods_copy(&mods));
+    match special {
+        Some(ev) => { return Some(ev); },
+        None => { }
+    };
+    if codepoint >= 32 && codepoint < 127 {
+        if tny_mods_mem(&mods, 2) {
+            let c: i64 = codepoint;
+            if c >= 97 && c <= 122 { c = c - 32; };
+            return Some(tny_key_event(0, c, mods));
+        };
+        let filtered: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(mods) {
+            if mods[i] != 0 { filtered.push(mods[i]); };
+            i = i + 1;
+        }
+        return Some(tny_key_event(0, codepoint, filtered));
+    };
+    if codepoint > 127 && tny_uchar_valid(codepoint) {
+        return Some(tny_key_event(1, codepoint, mods));
+    };
+    return None;
+}
+
+fn tny_kitty_field(fields: &Vec<Vec<i64>>, index: i64, sub: i64) -> i64 {
+    if index >= len(fields) { return 0; };
+    if sub >= len(fields[index]) { return 0; };
+    return fields[index][sub];
+}
+
+fn tny_parse_kitty_csi(body: Str, final: i64) -> Option<TnyEvent> {
+    let raw_fields: Vec<Str> = tny_split_on_char(body, 59);
+    let fields: Vec<Vec<i64>> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(raw_fields) {
+        let parts: Vec<Str> = tny_split_on_char(raw_fields[fi], 58);
+        let nums: Vec<i64> = Vec::new();
+        let pi: i64 = 0;
+        while pi < len(parts) {
+            if tny_len(parts[pi]) == 0 {
+                nums.push(0);
+            } else {
+                let v: Option<i64> = tny_int_of_string_opt(parts[pi]);
+                match v {
+                    Some(x) => { nums.push(x); },
+                    None => { nums.push(0 - 1); }
+                };
+            }
+            pi = pi + 1;
+        }
+        fields.push(nums);
+        fi = fi + 1;
+    }
+    let event_type: i64 = tny_kitty_field(&fields, 1, 1);
+    if event_type == 3 {
+        return Some(tny_key_event(0, 0, tny_mods0()));
+    };
+    if final == 117 {
+        let codepoint: i64 = tny_kitty_field(&fields, 0, 0);
+        let wire: i64 = tny_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let shifted: i64 = tny_kitty_field(&fields, 0, 1);
+        if shifted > 0 && codepoint >= 32 && codepoint < 127 { codepoint = shifted; };
+        return tny_kitty_key_event(codepoint, wire);
+    };
+    let is_letter: bool = false;
+    if final == 65 || final == 66 || final == 67 || final == 68 || final == 69 || final == 70 || final == 72 || final == 80 || final == 81 || final == 82 || final == 83 || final == 90 { is_letter = true; };
+    if is_letter && (tny_contains_byte(body, 58) || tny_kitty_field(&fields, 0, 0) == 1) {
+        let wire: i64 = tny_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let mods: Vec<i64> = tny_kitty_mods(wire);
+        let kk: i64 = 0 - 1;
+        let cp: i64 = 0;
+        if final == 65 { kk = 10; cp = 0; };
+        if final == 66 { kk = 10; cp = 1; };
+        if final == 67 { kk = 10; cp = 3; };
+        if final == 68 { kk = 10; cp = 2; };
+        if final == 70 { kk = 9; };
+        if final == 72 { kk = 8; };
+        if final == 80 { kk = 12; cp = 1; };
+        if final == 81 { kk = 12; cp = 2; };
+        if final == 82 { kk = 12; cp = 3; };
+        if final == 83 { kk = 12; cp = 4; };
+        if final == 90 { kk = 3; };
+        if kk < 0 { return None; };
+        if final == 90 && tny_mods_mem(&mods, 0) == false {
+            let with_shift: Vec<i64> = tny_mods1(0);
+            let mi: i64 = 0;
+            while mi < len(mods) {
+                with_shift.push(mods[mi]);
+                mi = mi + 1;
+            }
+            mods = with_shift;
+        };
+        return Some(tny_key_event(kk, cp, mods));
+    };
+    if final == 126 && tny_contains_byte(body, 58) {
+        let wire: i64 = tny_kitty_field(&fields, 1, 0);
+        if wire == 0 { wire = 1; };
+        let mods: Vec<i64> = tny_kitty_mods(wire);
+        let f0: i64 = tny_kitty_field(&fields, 0, 0);
+        let kk: i64 = 0 - 1;
+        let cp: i64 = 0;
+        if f0 == 2 { kk = 6; };
+        if f0 == 3 { kk = 7; };
+        if f0 == 5 { kk = 11; cp = 0; };
+        if f0 == 6 { kk = 11; cp = 1; };
+        if f0 == 7 { kk = 8; };
+        if f0 == 8 { kk = 9; };
+        if f0 == 11 { kk = 12; cp = 1; };
+        if f0 == 12 { kk = 12; cp = 2; };
+        if f0 == 13 { kk = 12; cp = 3; };
+        if f0 == 14 { kk = 12; cp = 4; };
+        if f0 == 15 { kk = 12; cp = 5; };
+        if f0 == 17 { kk = 12; cp = 6; };
+        if f0 == 18 { kk = 12; cp = 7; };
+        if f0 == 19 { kk = 12; cp = 8; };
+        if f0 == 20 { kk = 12; cp = 9; };
+        if f0 == 21 { kk = 12; cp = 10; };
+        if f0 == 23 { kk = 12; cp = 11; };
+        if f0 == 24 { kk = 12; cp = 12; };
+        if kk < 0 { return None; };
+        return Some(tny_key_event(kk, cp, mods));
+    };
+    return None;
+}
+
+fn tny_is_release_sentinel(ev: TnyEvent) -> bool {
+    if ev.kind != 0 { return false; };
+    if ev.key_kind != 0 { return false; };
+    if ev.cp != 0 { return false; };
+    return len(ev.mods) == 0;
+}
+
+// ---- input decoder ----
+
+struct TnyDecoder {
+    filter: TnyUnescape,
+    pending: Str,
+    queue: Vec<TnyEvent>,
+}
+
+fn tny_create_input_decoder() -> TnyDecoder {
+    return TnyDecoder { filter: tny_unescape_new(), pending: tny_s(""), queue: Vec::new() };
+}
+
+fn tny_decoder_enqueue(dec: &TnyDecoder, ev: TnyEvent) {
+    dec.queue.push(ev);
+}
+
+fn tny_decoder_enqueue_hover(dec: &TnyDecoder, x: i64, y: i64) {
+    let ev: TnyEvent = tny_event_new();
+    ev.kind = 5;
+    ev.x = x;
+    ev.y = y;
+    if len(dec.queue) > 0 && dec.queue[len(dec.queue) - 1].kind == 5 {
+        dec.queue[len(dec.queue) - 1] = ev;
+        return;
+    };
+    let kept: Vec<TnyEvent> = Vec::new();
+    let i: i64 = 0;
+    let replaced: bool = false;
+    while i < len(dec.queue) {
+        kept.push(dec.queue[i]);
+        i = i + 1;
+    }
+    if replaced { };
+    dec.queue.push(ev);
+}
+
+fn tny_decoder_flush_plain(dec: &TnyDecoder, text: Str, plain_start: i64, upto: i64) {
+    if upto > plain_start {
+        let chunk: Str = tny_sub(text, plain_start, upto - plain_start);
+        tny_unescape_input(&dec.filter, chunk);
+        let draining: bool = true;
+        while draining {
+            let nx: TnyNext = tny_unescape_next(&dec.filter);
+            if nx.kind == 0 {
+                draining = false;
+            } else {
+                if nx.kind == 1 {
+                    tny_decoder_enqueue(dec, tny_key_event(0, 4, tny_mods1(2)));
+                    draining = false;
+                } else {
+                    tny_decoder_enqueue(dec, nx.event);
+                }
+            }
+        }
+    };
+}
+
+fn tny_decoder_feed(st: &TnyState, dec: &TnyDecoder, bytes: Str) {
+    let text: Str = str_cat(dec.pending, bytes);
+    dec.pending = tny_s("");
+    let n: i64 = tny_len(text);
+    let i: i64 = 0;
+    let plain_start: i64 = 0;
+    while i < n {
+        let handled: bool = false;
+        if tny_byte(text, i) == 27 && i + 1 < n && (tny_byte(text, i + 1) == 80 || tny_byte(text, i + 1) == 95) {
+            handled = true;
+            let kind: i64 = tny_byte(text, i + 1);
+            let j: i64 = i + 2;
+            let stop: i64 = 0 - 1;
+            while j + 1 < n && stop < 0 {
+                if tny_byte(text, j) == 27 && tny_byte(text, j + 1) == 92 {
+                    stop = j;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if stop < 0 {
+                tny_decoder_flush_plain(dec, text, plain_start, i);
+                dec.pending = tny_sub(text, i, n - i);
+                plain_start = n;
+                i = n;
+            } else {
+                tny_decoder_flush_plain(dec, text, plain_start, i);
+                let body: Str = tny_sub(text, i + 2, stop - i - 2);
+                if kind == 80 {
+                    let is_getcap: bool = false;
+                    if tny_len(body) > 2 {
+                        if str_equal(tny_sub(body, 0, 3), tny_s("1+r")) { is_getcap = true; };
+                        if str_equal(tny_sub(body, 0, 3), tny_s("0+r")) { is_getcap = true; };
+                    };
+                    if is_getcap {
+                        tny_note_xtgettcap(st, body);
+                    } else {
+                        tny_note_xtversion(st, body);
+                    }
+                } else {
+                    if tny_len(body) > 0 && tny_byte(body, 0) == 71 {
+                        st.kitty_graphics = true;
+                        st.caps_answered = true;
+                    };
+                }
+                i = stop + 2;
+                plain_start = i;
+            }
+        };
+        if handled == false && tny_byte(text, i) == 27 && i + 1 < n && tny_byte(text, i + 1) == 91 {
+            handled = true;
+            let j: i64 = i + 2;
+            let stop: i64 = 0 - 1;
+            while j < n && stop < 0 {
+                let c: i64 = tny_byte(text, j);
+                if c >= 64 && c <= 126 { stop = j; } else { j = j + 1; }
+            }
+            if stop < 0 {
+                tny_decoder_flush_plain(dec, text, plain_start, i);
+                dec.pending = tny_sub(text, i, n - i);
+                plain_start = n;
+                i = n;
+            } else {
+                let body: Str = tny_sub(text, i + 2, stop - i - 2);
+                let final: i64 = tny_byte(text, stop);
+                let is_caps: bool = false;
+                let blen: i64 = tny_len(body);
+                if blen == 0 && (final == 73 || final == 79) {
+                    st.focused = final == 73;
+                    if final == 73 { st.focus_repaint = true; };
+                    is_caps = true;
+                } else {
+                    if blen > 0 && tny_byte(body, 0) == 63 {
+                        if final == 99 {
+                            st.caps_answered = true;
+                            is_caps = true;
+                        } else {
+                            if final == 117 {
+                                st.kitty_flags = tny_int_of_string_opt(tny_sub(body, 1, blen - 1));
+                                st.caps_answered = true;
+                                is_caps = true;
+                            } else {
+                                if final == 110 {
+                                    let parts: Vec<Str> = tny_split_on_char(tny_sub(body, 1, blen - 1), 59);
+                                    if len(parts) == 2 && str_equal(parts[0], tny_s("997")) {
+                                        st.color_scheme = tny_int_of_string_opt(parts[1]);
+                                    };
+                                    is_caps = true;
+                                } else {
+                                    if final == 121 && blen > 1 && tny_byte(body, blen - 1) == 36 {
+                                        let parts: Vec<Str> = tny_split_on_char(tny_sub(body, 1, blen - 2), 59);
+                                        if len(parts) == 2 {
+                                            let mv: Option<i64> = tny_int_of_string_opt(parts[0]);
+                                            let pv: Option<i64> = tny_int_of_string_opt(parts[1]);
+                                            let ok: bool = true;
+                                            let mode_v: i64 = 0;
+                                            let ps_v: i64 = 0;
+                                            match mv { Some(v) => { mode_v = v; }, None => { ok = false; } };
+                                            match pv { Some(v) => { ps_v = v; }, None => { ok = false; } };
+                                            if ok {
+                                                tny_note_caps_mode(st, mode_v, ps_v);
+                                            } else {
+                                                st.caps_answered = true;
+                                            }
+                                        } else {
+                                            st.caps_answered = true;
+                                        }
+                                        is_caps = true;
+                                    };
+                                }
+                            }
+                        }
+                    };
+                }
+                if is_caps {
+                    tny_decoder_flush_plain(dec, text, plain_start, i);
+                    i = stop + 1;
+                    plain_start = i;
+                } else {
+                    let is_sgr_mouse: bool = false;
+                    if blen > 0 && tny_byte(body, 0) == 60 && (final == 77 || final == 109) { is_sgr_mouse = true; };
+                    if is_sgr_mouse {
+                        let parts: Vec<Str> = tny_split_on_char(tny_sub(body, 1, blen - 1), 59);
+                        let is_hover: bool = false;
+                        let hx: i64 = 0;
+                        let hy: i64 = 0;
+                        if len(parts) == 3 {
+                            let vb: Option<i64> = tny_int_of_string_opt(parts[0]);
+                            let vx: Option<i64> = tny_int_of_string_opt(parts[1]);
+                            let vy: Option<i64> = tny_int_of_string_opt(parts[2]);
+                            let ok: bool = true;
+                            let bv: i64 = 0;
+                            match vb { Some(v) => { bv = v; }, None => { ok = false; } };
+                            match vx { Some(v) => { hx = v; }, None => { ok = false; } };
+                            match vy { Some(v) => { hy = v; }, None => { ok = false; } };
+                            if ok && bv & 32 != 0 && bv & 3 == 3 && bv & 64 == 0 { is_hover = true; };
+                        };
+                        if is_hover {
+                            tny_decoder_flush_plain(dec, text, plain_start, i);
+                            tny_decoder_enqueue_hover(dec, hx - 1, hy - 1);
+                            i = stop + 1;
+                            plain_start = i;
+                        } else {
+                            i = stop + 1;
+                        }
+                    } else {
+                        let kitty: Option<TnyEvent> = tny_parse_kitty_csi(body, final);
+                        match kitty {
+                            Some(ev) => {
+                                tny_decoder_flush_plain(dec, text, plain_start, i);
+                                if tny_is_release_sentinel(ev) == false {
+                                    tny_decoder_enqueue(dec, ev);
+                                };
+                                i = stop + 1;
+                                plain_start = i;
+                            },
+                            None => {
+                                i = stop + 1;
+                            }
+                        };
+                    }
+                }
+            }
+        };
+        if handled == false {
+            i = i + 1;
+        };
+    }
+    tny_decoder_flush_plain(dec, text, plain_start, n);
+}
+
+fn tny_decoder_next(dec: &TnyDecoder) -> Option<TnyEvent> {
+    if len(dec.queue) > 0 {
+        let ev: TnyEvent = dec.queue[0];
+        let kept: Vec<TnyEvent> = Vec::new();
+        let i: i64 = 1;
+        while i < len(dec.queue) {
+            kept.push(dec.queue[i]);
+            i = i + 1;
+        }
+        dec.queue = kept;
+        return Some(ev);
+    };
+    let nx: TnyNext = tny_unescape_next(&dec.filter);
+    if nx.kind == 0 { return None; };
+    if nx.kind == 1 { return Some(tny_key_event(0, 4, tny_mods1(2))); };
+    return Some(nx.event);
+}
+
+fn tny_decoder_pending(dec: &TnyDecoder) -> bool {
+    if len(dec.queue) > 0 { return true; };
+    return tny_unescape_pending(&dec.filter);
+}
+
+fn tny_kitty_push() -> Str {
+    return tny_cat(tny_esc(), tny_s("[>3u"));
+}
+
+fn tny_kitty_pop() -> Str {
+    return tny_cat(tny_esc(), tny_s("[<u"));
+}
+
+// ---- scripted Tui / Tui_dialog / Session host ----
+
+fn tny_show_tui_key(key: TnyTuiKey) -> Str {
+    if key.kind == 0 { return tny_cat(tny_s("char:"), tny_esc(key.text)); };
+    if key.kind == 1 { return tny_s("enter"); };
+    if key.kind == 2 { return tny_s("backspace"); };
+    if key.kind == 3 { return tny_s("ctrl_c"); };
+    if key.kind == 4 { return tny_s("ctrl_d"); };
+    if key.kind == 5 { return tny_s("ctrl_l"); };
+    if key.kind == 6 { return tny_s("escape"); };
+    return tny_s("other");
+}
+
+fn tny_show_dialog_key(key: TnyDialogKey) -> Str {
+    if key.kind == 0 { return tny_cat(tny_s("char:"), tny_esc(key.text)); };
+    if key.kind == 1 { return tny_s("enter"); };
+    if key.kind == 2 { return tny_s("escape"); };
+    if key.kind == 3 { return tny_s("up"); };
+    if key.kind == 4 { return tny_s("down"); };
+    if key.kind == 5 { return tny_s("left"); };
+    if key.kind == 6 { return tny_s("right"); };
+    if key.kind == 7 { return tny_s("ctrl_p"); };
+    if key.kind == 8 { return tny_s("ctrl_n"); };
+    if key.kind == 9 { return tny_s("page_up"); };
+    if key.kind == 10 { return tny_s("page_down"); };
+    if key.kind == 11 { return tny_s("home"); };
+    if key.kind == 12 { return tny_s("end"); };
+    if key.kind == 13 { return tny_s("backspace"); };
+    if key.kind == 14 { return tny_s("ctrl_c"); };
+    if key.kind == 15 { return tny_s("ctrl_r"); };
+    if key.kind == 16 { return tny_s("ctrl_d"); };
+    if key.kind == 17 { return tny_s("tab"); };
+    return tny_s("other");
+}
+
+fn tny_show_leader(leader: TnyLeader) -> Str {
+    if leader.pending == false { return tny_s("idle"); };
+    return tny_cat(tny_s("pending:"), tny_int_str(leader.at_ms));
+}
+
+fn tny_color_str(c: TnyColor) -> Str {
+    let out: Str = tny_int_str(c.r);
+    out = str_cat(out, tny_s(","));
+    out = str_cat(out, tny_int_str(c.g));
+    out = str_cat(out, tny_s(","));
+    out = str_cat(out, tny_int_str(c.b));
+    return out;
+}
+
+struct TnyTuiStepOut {
+    state: TnyTuiState,
+    action: TnyTuiAction,
+}
+
+// TODO(G376): Tui/Tui_dialog/Session scripted host surface (see sla/GAPS.md).
+fn tny_tui_step(st: &TnyState, state: TnyTuiState, key: TnyTuiKey) -> TnyTuiStepOut {
+    let line: Str = tny_s("tui.step id=");
+    line = str_cat(line, tny_int_str(state.id));
+    line = str_cat(line, tny_s(" key="));
+    line = str_cat(line, tny_show_tui_key(key));
+    line = str_cat(line, tny_s(" input="));
+    line = str_cat(line, tny_esc(state.input));
+    st.host.log_tui.push(line);
+    if st.host.tui_step_idx < len(st.host.tui_step_kind) {
+        let idx: i64 = st.host.tui_step_idx;
+        st.host.tui_step_idx = idx + 1;
+        let next: TnyTuiState = state;
+        next.input = st.host.tui_step_input[idx];
+        return TnyTuiStepOut { state: next, action: TnyTuiAction { kind: st.host.tui_step_kind[idx], text: st.host.tui_step_text[idx] } };
+    };
+    st.host.log_tui.push(tny_s("tui.step EXHAUSTED"));
+    return TnyTuiStepOut { state: state, action: TnyTuiAction { kind: 0, text: tny_s("") } };
+}
+
+fn tny_tui_render_lines(st: &TnyState, width: i64, height: i64, state: TnyTuiState) -> Vec<Str> {
+    let line: Str = tny_s("tui.render id=");
+    line = str_cat(line, tny_int_str(state.id));
+    line = str_cat(line, tny_s(" "));
+    line = str_cat(line, tny_int_str(width));
+    line = str_cat(line, tny_s("x"));
+    line = str_cat(line, tny_int_str(height));
+    st.host.log_tui.push(line);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(st.host.tui_render_lines) {
+        out.push(st.host.tui_render_lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TnyDialogStepOut {
+    state: TnyDialogState,
+    action: TnyDialogAction,
+}
+
+fn tny_dialog_step(st: &TnyState, state: TnyDialogState, key: TnyDialogKey) -> TnyDialogStepOut {
+    let line: Str = tny_s("dialog.step id=");
+    line = str_cat(line, tny_int_str(state.id));
+    line = str_cat(line, tny_s(" key="));
+    line = str_cat(line, tny_show_dialog_key(key));
+    st.host.log_dialog.push(line);
+    if st.host.dialog_step_idx < len(st.host.dialog_step_kind) {
+        let idx: i64 = st.host.dialog_step_idx;
+        st.host.dialog_step_idx = idx + 1;
+        return TnyDialogStepOut { state: state, action: TnyDialogAction { kind: st.host.dialog_step_kind[idx], text: st.host.dialog_step_text[idx] } };
+    };
+    st.host.log_dialog.push(tny_s("dialog.step EXHAUSTED"));
+    return TnyDialogStepOut { state: state, action: TnyDialogAction { kind: 0, text: tny_s("") } };
+}
+
+struct TnyGlobalOut {
+    leader: TnyLeader,
+    action: TnyGlobalAction,
+}
+
+// TODO(G380): leader float timestamp carried as integer ms (see sla/GAPS.md).
+fn tny_dialog_global_step(st: &TnyState, leader: TnyLeader, key: TnyDialogKey) -> TnyGlobalOut {
+    let line: Str = tny_s("dialog.global leader=");
+    line = str_cat(line, tny_show_leader(leader));
+    line = str_cat(line, tny_s(" key="));
+    line = str_cat(line, tny_show_dialog_key(key));
+    st.host.log_dialog.push(line);
+    if st.host.dialog_global_idx < len(st.host.dialog_global_kind) {
+        let idx: i64 = st.host.dialog_global_idx;
+        st.host.dialog_global_idx = idx + 1;
+        let next: TnyLeader = TnyLeader { pending: st.host.dialog_global_pending[idx], at_ms: st.host.dialog_global_at[idx] };
+        return TnyGlobalOut { leader: next, action: TnyGlobalAction { kind: st.host.dialog_global_kind[idx], text: st.host.dialog_global_text[idx] } };
+    };
+    st.host.log_dialog.push(tny_s("dialog.global EXHAUSTED"));
+    return TnyGlobalOut { leader: leader, action: TnyGlobalAction { kind: 3, text: tny_s("") } };
+}
+
+fn tny_dialog_command_palette(st: &TnyState, bg: TnyColor, color_enabled: bool) -> TnyDialogState {
+    st.host.dialog_next_id = st.host.dialog_next_id + 1;
+    let id: i64 = st.host.dialog_next_id;
+    let line: Str = tny_s("dialog.palette id=");
+    line = str_cat(line, tny_int_str(id));
+    line = str_cat(line, tny_s(" bg="));
+    line = str_cat(line, tny_color_str(bg));
+    line = str_cat(line, tny_s(" color="));
+    line = str_cat(line, tny_bool_str(color_enabled));
+    st.host.log_dialog.push(line);
+    return TnyDialogState { bg: bg, id: id };
+}
+
+fn tny_dialog_render_lines(st: &TnyState, width: i64, height: i64, state: TnyDialogState) -> Vec<Str> {
+    let line: Str = tny_s("dialog.render id=");
+    line = str_cat(line, tny_int_str(state.id));
+    line = str_cat(line, tny_s(" "));
+    line = str_cat(line, tny_int_str(width));
+    line = str_cat(line, tny_s("x"));
+    line = str_cat(line, tny_int_str(height));
+    st.host.log_dialog.push(line);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(st.host.dialog_render_lines) {
+        out.push(st.host.dialog_render_lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tny_image_of_state(st: &TnyState, width: i64, height: i64, state: TnyTuiState) -> TnyImage {
+    let lines: Vec<Str> = tny_tui_render_lines(st, width, height, state);
+    return tny_image_of_lines(st, true, tny_notty_color(state.bg), true, width, true, height, &lines);
+}
+
+fn tny_image_of_dialog(st: &TnyState, width: i64, height: i64, dialog: TnyDialogState) -> TnyImage {
+    let lines: Vec<Str> = tny_dialog_render_lines(st, width, height, dialog);
+    return tny_image_of_lines(st, true, tny_notty_color(dialog.bg), true, width, true, height, &lines);
+}
+
+// ---- app ----
+
+struct TnyApp {
+    tui: TnyTuiState,
+    has_dialog: bool,
+    dialog: TnyDialogState,
+    leader: TnyLeader,
+    width: i64,
+    height: i64,
+    pasting: bool,
+    has_mouse: bool,
+    mouse_x: i64,
+    mouse_y: i64,
+}
+
+struct TnyAppAction {
+    kind: i64,
+    text: Str,
+}
+
+struct TnyStepOut {
+    app: TnyApp,
+    action: TnyAppAction,
+}
+
+fn tny_create_app(width: i64, height: i64, tui: TnyTuiState) -> TnyApp {
+    let size: TnySize = tny_clamp_terminal_size(width, height);
+    return TnyApp { tui: tui, has_dialog: false, dialog: TnyDialogState { bg: tny_rgb_color(0, 0, 0), id: 0 }, leader: TnyLeader { pending: false, at_ms: 0 }, width: size.w, height: size.h, pasting: false, has_mouse: false, mouse_x: 0, mouse_y: 0 };
+}
+
+fn tny_image_of_app(st: &TnyState, app: TnyApp) -> TnyImage {
+    if app.has_dialog {
+        return tny_image_of_dialog(st, app.width, app.height, app.dialog);
+    };
+    return tny_image_of_state(st, app.width, app.height, app.tui);
+}
+
+fn tny_command_action(command: Str) -> TnyAppAction {
+    if str_equal(command, tny_s("app.exit")) {
+        return TnyAppAction { kind: 1, text: tny_s("") };
+    };
+    return TnyAppAction { kind: 3, text: command };
+}
+
+fn tny_step_app(st: &TnyState, app: TnyApp, ev: TnyEvent) -> TnyStepOut {
+    let cont: TnyAppAction = TnyAppAction { kind: 0, text: tny_s("") };
+    if ev.kind == 3 {
+        let next: TnyApp = app;
+        next.width = ev.x;
+        if next.width < 1 { next.width = 1; };
+        next.height = ev.y;
+        if next.height < 1 { next.height = 1; };
+        return TnyStepOut { app: next, action: cont };
+    };
+    if ev.kind == 4 {
+        return TnyStepOut { app: app, action: TnyAppAction { kind: 1, text: tny_s("") } };
+    };
+    if ev.kind == 1 {
+        let next: TnyApp = app;
+        next.has_mouse = true;
+        next.mouse_x = ev.x;
+        next.mouse_y = ev.y;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if ev.kind == 5 {
+        let next: TnyApp = app;
+        next.has_mouse = true;
+        next.mouse_x = ev.x;
+        next.mouse_y = ev.y;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if ev.kind == 2 {
+        let next: TnyApp = app;
+        next.pasting = ev.paste_start;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if ev.kind != 0 {
+        return TnyStepOut { app: app, action: cont };
+    };
+    if app.pasting {
+        let text: Option<Str> = tny_text_of_event(ev);
+        if tny_is_return(ev) || tny_is_newline(ev) {
+            text = Some(tny_byte_str(10));
+        };
+        match text {
+            Some(t) => {
+                if app.has_dialog {
+                    let out: TnyDialogStepOut = tny_dialog_step(st, app.dialog, tny_dialog_key(0, t));
+                    let next: TnyApp = app;
+                    next.dialog = out.state;
+                    return TnyStepOut { app: next, action: cont };
+                };
+                let out2: TnyTuiStepOut = tny_tui_step(st, app.tui, tny_tui_key(0, t));
+                let next2: TnyApp = app;
+                next2.tui = out2.state;
+                return TnyStepOut { app: next2, action: cont };
+            },
+            None => {
+                return TnyStepOut { app: app, action: cont };
+            }
+        };
+    };
+    if app.has_dialog {
+        let out: TnyDialogStepOut = tny_dialog_step(st, app.dialog, tny_dialog_key_of_event(ev));
+        if out.action.kind == 0 {
+            let next: TnyApp = app;
+            next.dialog = out.state;
+            return TnyStepOut { app: next, action: cont };
+        };
+        if out.action.kind == 1 {
+            let next: TnyApp = app;
+            next.has_dialog = false;
+            return TnyStepOut { app: next, action: cont };
+        };
+        let next: TnyApp = app;
+        next.has_dialog = false;
+        return TnyStepOut { app: next, action: tny_command_action(out.action.text) };
+    };
+    let gout: TnyGlobalOut = tny_dialog_global_step(st, app.leader, tny_global_key_of_event(ev));
+    if gout.action.kind == 0 {
+        let dialog: TnyDialogState = tny_dialog_command_palette(st, app.tui.bg, app.tui.color_enabled);
+        let next: TnyApp = app;
+        next.has_dialog = true;
+        next.dialog = dialog;
+        next.leader = gout.leader;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if gout.action.kind == 2 {
+        let next: TnyApp = app;
+        next.leader = gout.leader;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if gout.action.kind == 1 {
+        let next: TnyApp = app;
+        next.leader = gout.leader;
+        return TnyStepOut { app: next, action: tny_command_action(gout.action.text) };
+    };
+    if app.leader.pending {
+        let next: TnyApp = app;
+        next.leader = gout.leader;
+        return TnyStepOut { app: next, action: cont };
+    };
+    if tny_is_shift_tab(ev) {
+        return TnyStepOut { app: app, action: TnyAppAction { kind: 3, text: tny_s("agent.cycle") } };
+    };
+    let key: Option<TnyTuiKey> = tny_tui_key_of_event(ev);
+    match key {
+        Some(k) => {
+            let out: TnyTuiStepOut = tny_tui_step(st, app.tui, k);
+            let next: TnyApp = app;
+            next.tui = out.state;
+            let action: TnyAppAction = cont;
+            if out.action.kind == 1 { action = TnyAppAction { kind: 1, text: tny_s("") }; };
+            if out.action.kind == 2 { action = TnyAppAction { kind: 2, text: out.action.text }; };
+            return TnyStepOut { app: next, action: action };
+        },
+        None => {
+            return TnyStepOut { app: app, action: cont };
+        }
+    };
+}
+
+struct TnyCursor {
+    has: bool,
+    x: i64,
+    y: i64,
+}
+
+fn tny_cursor_of_app(app: TnyApp) -> TnyCursor {
+    if app.has_dialog { return TnyCursor { has: false, x: 0, y: 0 }; };
+    let padding: i64 = 2;
+    if app.width < 44 { padding = 1; };
+    let x: i64 = padding + 1;
+    if tny_len(app.tui.input) > 0 { x = x + tny_string_width(app.tui.input); };
+    let max_x: i64 = app.width - 1;
+    if max_x < 0 { max_x = 0; };
+    if x > max_x { x = max_x; };
+    let y: i64 = app.height - 5;
+    if y < 0 { y = 0; };
+    return TnyCursor { has: true, x: x, y: y };
+}
+
+// ---- run ----
+
+struct TnyRunParams {
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: Str,
+    has_provider: bool,
+    provider: Str,
+    has_variant: bool,
+    variant: Str,
+    has_directory: bool,
+    directory: Str,
+    has_theme: bool,
+    theme_bg: TnyColor,
+    has_color_enabled: bool,
+    color_enabled: bool,
+}
+
+fn tny_run_params_new() -> TnyRunParams {
+    return TnyRunParams { has_agent: false, agent: tny_s(""), has_model: false, model: tny_s(""), has_provider: false, provider: tny_s(""), has_variant: false, variant: tny_s(""), has_directory: false, directory: tny_s(""), has_theme: false, theme_bg: tny_rgb_color(0, 0, 0), has_color_enabled: false, color_enabled: true };
+}
+
+struct TnyRunResult {
+    code: i64,
+    raised: Str,
+}
+
+fn tny_trim(s: Str) -> Str {
+    let n: i64 = tny_len(s);
+    let lo: i64 = 0;
+    let hi: i64 = n;
+    let trimming: bool = true;
+    while lo < hi && trimming {
+        let c: i64 = tny_byte(s, lo);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            lo = lo + 1;
+        } else {
+            trimming = false;
+        }
+    }
+    let trimming2: bool = true;
+    while hi > lo && trimming2 {
+        let c: i64 = tny_byte(s, hi - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            hi = hi - 1;
+        } else {
+            trimming2 = false;
+        }
+    }
+    return tny_sub(s, lo, hi - lo);
+}
+
+fn tny_session_add_user(st: &TnyState, text: Str) {
+    let line: Str = tny_s("session.add_user id=");
+    line = str_cat(line, tny_int_str(st.host.session_id));
+    line = str_cat(line, tny_s(" "));
+    line = str_cat(line, tny_esc(text));
+    st.host.log_session.push(line);
+}
+
+fn tny_on_submit(st: &TnyState, text: Str) {
+    st.host.submit_log.push(text);
+}
+
+fn tny_on_command(st: &TnyState, command: Str) -> bool {
+    st.host.command_log.push(command);
+    if st.host.command_idx < len(st.host.command_script) {
+        let idx: i64 = st.host.command_idx;
+        st.host.command_idx = idx + 1;
+        return st.host.command_script[idx];
+    };
+    return true;
+}
+
+fn tny_tui_create(st: &TnyState, params: TnyRunParams, directory: Str) -> TnyTuiState {
+    st.host.tui_next_id = st.host.tui_next_id + 1;
+    let id: i64 = st.host.tui_next_id;
+    let agent: Str = tny_s("build");
+    if params.has_agent { agent = params.agent; };
+    let model: Str = tny_s("");
+    if params.has_model { model = params.model; };
+    let provider: Str = tny_s("");
+    if params.has_provider { provider = params.provider; };
+    let bg: TnyColor = st.host.default_bg;
+    if params.has_theme { bg = params.theme_bg; };
+    let color_enabled: bool = true;
+    if params.has_color_enabled { color_enabled = params.color_enabled; };
+    let line: Str = tny_s("tui.create id=");
+    line = str_cat(line, tny_int_str(id));
+    line = str_cat(line, tny_s(" agent="));
+    line = str_cat(line, tny_esc(agent));
+    line = str_cat(line, tny_s(" model="));
+    line = str_cat(line, tny_esc(model));
+    line = str_cat(line, tny_s(" provider="));
+    line = str_cat(line, tny_esc(provider));
+    line = str_cat(line, tny_s(" variant="));
+    if params.has_variant {
+        line = str_cat(line, tny_esc(params.variant));
+    } else {
+        line = str_cat(line, tny_s("-"));
+    }
+    line = str_cat(line, tny_s(" dir="));
+    line = str_cat(line, tny_esc(directory));
+    line = str_cat(line, tny_s(" bg="));
+    line = str_cat(line, tny_color_str(bg));
+    line = str_cat(line, tny_s(" color="));
+    line = str_cat(line, tny_bool_str(color_enabled));
+    line = str_cat(line, tny_s(" session="));
+    line = str_cat(line, tny_int_str(st.host.session_id));
+    st.host.log_tui.push(line);
+    return TnyTuiState { bg: bg, color_enabled: color_enabled, input: tny_s(""), id: id };
+}
+
+struct TnyTermEventOut {
+    raised: Str,
+    event: TnyEvent,
+}
+
+fn tny_term_event(st: &TnyState, term: i64) -> TnyTermEventOut {
+    if st.host.term_event_idx < len(st.host.term_events) {
+        let idx: i64 = st.host.term_event_idx;
+        st.host.term_event_idx = idx + 1;
+        if st.host.term_raise[idx] {
+            let line: Str = tny_s("term.event id=");
+            line = str_cat(line, tny_int_str(term));
+            line = str_cat(line, tny_s(" raise"));
+            st.host.log_term.push(line);
+            return TnyTermEventOut { raised: st.host.term_raise_msg[idx], event: tny_event_new() };
+        };
+        let line: Str = tny_cat(tny_s("term.event id="), tny_int_str(term));
+        st.host.log_term.push(line);
+        return TnyTermEventOut { raised: tny_s(""), event: st.host.term_events[idx] };
+    };
+    let line: Str = tny_s("term.event id=");
+    line = str_cat(line, tny_int_str(term));
+    line = str_cat(line, tny_s(" exhausted"));
+    st.host.log_term.push(line);
+    return TnyTermEventOut { raised: tny_s("script exhausted: term_event"), event: tny_event_new() };
+}
+
+fn tny_term_image(st: &TnyState, term: i64, img: &TnyImage) {
+    let rendered: Str = tny_render(img, 1, 0, 0, img.w, img.h);
+    let line: Str = tny_s("term.image id=");
+    line = str_cat(line, tny_int_str(term));
+    line = str_cat(line, tny_s(" "));
+    line = str_cat(line, tny_int_str(img.w));
+    line = str_cat(line, tny_s("x"));
+    line = str_cat(line, tny_int_str(img.h));
+    line = str_cat(line, tny_s(" "));
+    line = str_cat(line, tny_esc(rendered));
+    st.host.log_term.push(line);
+}
+
+fn tny_term_cursor(st: &TnyState, term: i64, cursor: TnyCursor) {
+    let line: Str = tny_s("term.cursor id=");
+    line = str_cat(line, tny_int_str(term));
+    if cursor.has {
+        line = str_cat(line, tny_s(" "));
+        line = str_cat(line, tny_int_str(cursor.x));
+        line = str_cat(line, tny_s(","));
+        line = str_cat(line, tny_int_str(cursor.y));
+    } else {
+        line = str_cat(line, tny_s(" none"));
+    }
+    st.host.log_term.push(line);
+}
+
+// TODO(G383): run re-raise surfaced as raised field (see sla/GAPS.md).
+fn tny_run(st: &TnyState, params: TnyRunParams) -> TnyRunResult {
+    let directory: Str = st.host.cwd;
+    if params.has_directory { directory = params.directory; };
+    if st.host.isatty_stdin == false {
+        let looping: bool = true;
+        while looping {
+            if st.host.stdin_idx >= len(st.host.stdin_lines) {
+                looping = false;
+            } else {
+                let line: Str = st.host.stdin_lines[st.host.stdin_idx];
+                st.host.stdin_idx = st.host.stdin_idx + 1;
+                let text: Str = tny_trim(line);
+                if tny_len(text) > 0 {
+                    tny_session_add_user(st, text);
+                    tny_on_submit(st, text);
+                };
+            }
+        }
+        return TnyRunResult { code: 0, raised: tny_s("") };
+    };
+    let tui: TnyTuiState = tny_tui_create(st, params, directory);
+    let term: i64 = tny_create_term(st, true);
+    let app: TnyApp = tny_create_app(st.host.term_size_w, st.host.term_size_h, tui);
+    let raised: Str = tny_s("");
+    let looping: bool = true;
+    while looping {
+        let frame_img: TnyImage = tny_image_of_app(st, app);
+        tny_term_image(st, term, &frame_img);
+        tny_term_cursor(st, term, tny_cursor_of_app(app));
+        let evout: TnyTermEventOut = tny_term_event(st, term);
+        if tny_len(evout.raised) > 0 {
+            raised = evout.raised;
+            looping = false;
+        } else {
+            let step: TnyStepOut = tny_step_app(st, app, evout.event);
+            app = step.app;
+            if step.action.kind == 1 {
+                looping = false;
+            };
+            if step.action.kind == 2 {
+                tny_on_submit(st, step.action.text);
+            };
+            if step.action.kind == 3 {
+                if tny_on_command(st, step.action.text) == false {
+                    looping = false;
+                };
+            }
+        }
+    }
+    tny_release_term(st, term);
+    return TnyRunResult { code: 0, raised: raised };
+}
+
+// ---- input reader ----
+
+struct TnyReader {
+    decoder: TnyDecoder,
+    resized: bool,
+    has_pending_size: bool,
+    pending_w: i64,
+    pending_h: i64,
+    last_w: i64,
+    last_h: i64,
+    has_unwinch: bool,
+    unwinch_id: i64,
+    term: i64,
+}
+
+fn tny_winch_add(st: &TnyState, reader: &TnyReader) -> bool {
+    if st.host.winch_raise { return false; };
+    st.host.winch_next = st.host.winch_next + 1;
+    let id: i64 = st.host.winch_next;
+    st.host.winch_ids.push(id);
+    st.host.log_term.push(tny_cat(tny_s("winch.add id="), tny_int_str(id)));
+    reader.has_unwinch = true;
+    reader.unwinch_id = id;
+    return true;
+}
+
+fn tny_fire_winch(st: &TnyState, reader: &TnyReader, w: i64, h: i64) {
+    st.host.term_size_w = w;
+    st.host.term_size_h = h;
+    let i: i64 = 0;
+    while i < len(st.host.winch_ids) {
+        reader.has_pending_size = true;
+        reader.pending_w = w;
+        reader.pending_h = h;
+        reader.resized = true;
+        i = i + 1;
+    }
+}
+
+fn tny_create_input_reader(st: &TnyState, term: i64) -> TnyReader {
+    let reader: TnyReader = TnyReader { decoder: tny_create_input_decoder(), resized: false, has_pending_size: false, pending_w: 0, pending_h: 0, last_w: st.host.term_size_w, last_h: st.host.term_size_h, has_unwinch: false, unwinch_id: 0, term: term };
+    let ok: bool = tny_winch_add(st, &reader);
+    if ok { };
+    tny_write_stdout(st, str_cat(tny_kitty_push(), tny_caps_query()));
+    return reader;
+}
+
+fn tny_release_input_reader(st: &TnyState, reader: &TnyReader) {
+    if reader.has_unwinch {
+        reader.has_unwinch = false;
+        let kept: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(st.host.winch_ids) {
+            if st.host.winch_ids[i] != reader.unwinch_id {
+                kept.push(st.host.winch_ids[i]);
+            };
+            i = i + 1;
+        }
+        st.host.winch_ids = kept;
+        st.host.log_term.push(tny_cat(tny_s("winch.revert id="), tny_int_str(reader.unwinch_id)));
+    };
+    tny_write_stdout(st, tny_kitty_pop());
+}
+
+fn tny_current_size(st: &TnyState, term: i64) -> TnySize {
+    if st.host.winsize_has {
+        return TnySize { w: st.host.winsize_w, h: st.host.winsize_h };
+    };
+    return TnySize { w: st.host.term_size_w, h: st.host.term_size_h };
+}
+
+fn tny_take_resize(st: &TnyState, reader: &TnyReader, term: i64) -> Option<TnyEvent> {
+    let size: TnySize = tny_current_size(st, term);
+    if reader.has_pending_size {
+        size = TnySize { w: reader.pending_w, h: reader.pending_h };
+    };
+    reader.resized = false;
+    reader.has_pending_size = false;
+    if size.w != reader.last_w || size.h != reader.last_h {
+        reader.last_w = size.w;
+        reader.last_h = size.h;
+        let ev: TnyEvent = tny_event_new();
+        ev.kind = 3;
+        ev.x = size.w;
+        ev.y = size.h;
+        return Some(ev);
+    };
+    return None;
+}
+
+fn tny_reader_pending(st: &TnyState, reader: &TnyReader) -> bool {
+    if tny_decoder_pending(&reader.decoder) { return true; };
+    if reader.resized { return true; };
+    if st.host.winsize_has {
+        if st.host.winsize_w != reader.last_w || st.host.winsize_h != reader.last_h { return true; };
+    };
+    return st.host.stdin_readable;
+}
+
+// TODO(G381): reader select/read/clock scripting (see sla/GAPS.md).
+fn tny_reader_event(st: &TnyState, reader: &TnyReader, term: i64, has_timeout: bool, timeout_ms: i64) -> Option<TnyEvent> {
+    let has_deadline: bool = has_timeout;
+    let deadline: i64 = st.host.clock_ms + timeout_ms;
+    let looping: bool = true;
+    while looping {
+        let next: Option<TnyEvent> = tny_decoder_next(&reader.decoder);
+        match next {
+            Some(ev) => { return Some(ev); },
+            None => { }
+        };
+        let resize: Option<TnyEvent> = tny_take_resize(st, reader, term);
+        match resize {
+            Some(ev) => { return Some(ev); },
+            None => { }
+        };
+        let wait: i64 = 0 - 1;
+        if has_deadline {
+            wait = deadline - st.host.clock_ms;
+            if wait < 0 { wait = 0; };
+        };
+        if wait == 0 && has_deadline { return None; };
+        let outcome: i64 = 0;
+        if st.host.select_idx < len(st.host.select_script) {
+            let idx: i64 = st.host.select_idx;
+            st.host.select_idx = idx + 1;
+            outcome = st.host.select_script[idx];
+            if outcome == 2 {
+                let ww: i64 = st.host.term_size_w;
+                let hh: i64 = st.host.term_size_h;
+                if idx < len(st.host.select_winch_w) { ww = st.host.select_winch_w[idx]; };
+                if idx < len(st.host.select_winch_h) { hh = st.host.select_winch_h[idx]; };
+                tny_fire_winch(st, reader, ww, hh);
+            };
+        } else {
+            if has_deadline {
+                st.host.clock_ms = deadline;
+            } else {
+                outcome = 1;
+            }
+        }
+        if outcome == 2 {
+            st.host.clock_ms = st.host.clock_ms + 1;
+        } else {
+            if outcome == 0 {
+                if has_deadline { st.host.clock_ms = deadline; };
+                let resize2: Option<TnyEvent> = tny_take_resize(st, reader, term);
+                match resize2 {
+                    Some(ev) => { return Some(ev); },
+                    None => { return None; }
+                };
+            } else {
+                let chunk: Str = tny_s("");
+                if st.host.read_fail == false && st.host.read_idx < len(st.host.read_script) {
+                    chunk = st.host.read_script[st.host.read_idx];
+                    st.host.read_idx = st.host.read_idx + 1;
+                };
+                if tny_len(chunk) == 0 {
+                    let ev: TnyEvent = tny_event_new();
+                    ev.kind = 4;
+                    return Some(ev);
+                };
+                tny_decoder_feed(st, &reader.decoder, chunk);
+            }
+        }
+    }
+    return None;
+}

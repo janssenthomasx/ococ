@@ -1,0 +1,3353 @@
+// Tui_dialogs -- SLA port of lib/tui_dialogs.ml (890 lines):
+// DialogHelp/Status/Debug/Variant/Skill/Mcp/Config(Settings)/
+// SessionRename/Usage plus info-panel rendering. Pure
+// state/step/render; effects return as actions.
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>;
+//     (string * string) list -> Vec<TgAction>.
+//   - SNumber float / float option fields -> f64 bits (u64),
+//     GAPS.md G6 pattern (TeSNumber precedent).
+//   - setting.format callback -> TgFormatKind: the registry
+//     uses exactly three format functions (%.2f, %g ms, %d%%
+//     of round(v*100)); modeled as kinds (GAPS AD2).
+//   - config_dialog's stored callback -> Vec<TgStored>
+//     association list keyed by setting_id (host injection,
+//     oracle stub mirrors it; GAPS AD3).
+//   - Unported dependencies mirrored locally (GAPS AD1):
+//     Tui_dialog create/make_item/group_order/visible_options
+//     (filter="" closure; fuzzy branch unreachable from this
+//     module, AD4)/footer_cells/dialog_width/dialog_inset/key;
+//     Tui_theme default+light four panel fields and style;
+//     Tui.text_width/truncate over Tui_util string_width/
+//     take_width with verbatim range tables generated from
+//     lib/tui_util.ml.
+//   - Printf %g -> tdf_format_g (generation crate); %.2f ->
+//     tg_format_2f over tdf_round_scaled_int (exact
+//     round-half-even); %d%% -> Float.round + int_of_float
+//     mirrored for in-range values (AD5).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// Float formatting helpers mirrored locally from the
+// generation crate (tdf_format_g / tdf_round_scaled_int and
+// bignum support, renamed tdf_/tdbn_): importing generation
+// pulls json and pushes build-asm past the 120s cap.
+// Printf %g is tdf_format_g verbatim (6 significant digits,
+// C99 %g selection, exact round-half-even).
+
+fn tdf_i64_str(v: i64) -> Str {
+    if v == 0 { return tg_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+
+fn tdbn_zero() -> Vec<u64> {
+    let b: Vec<u64> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn tdbn_is_zero(b: &Vec<u64>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn tdbn_bitlen(b: &Vec<u64>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u64 = b[i];
+    let bits: i64 = 0;
+    let t: u64 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn tdbn_mul_small(b: &Vec<u64>, m: u64) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295));
+        carry = carry >> 32;
+    }
+}
+
+fn tdbn_add_small(b: &Vec<u64>, a: u64) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn tdbn_copy(b: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tdbn_shl(b: &Vec<u64>, k: i64) -> Vec<u64> {
+    if k == 0 { return tdbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295));
+        carry = (cur >> 32);
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn tdbn_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = tdbn_bitlen(a);
+    let lb: i64 = tdbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u64 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn tdbn_sub(a: &Vec<u64>, b: &Vec<u64>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295);
+            borrow = 1;
+        } else {
+            a[i] = cur;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct TgFDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn tdbn_div_q(num: &Vec<u64>, den: &Vec<u64>) -> TgFDiv {
+    let rem: Vec<u64> = tdbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = tdbn_bitlen(num) - tdbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u64> = tdbn_shl(den, i);
+        if tdbn_cmp(&rem, &d) >= 0 {
+            tdbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return TgFDiv { q: q, sticky: !tdbn_is_zero(&rem) };
+}
+
+fn tdf_u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn tdf_round_ratio(num: &Vec<u64>, den: &Vec<u64>, exp2: i64) -> u64 {
+    if tdbn_is_zero(num) { return 0; };
+    let bl: i64 = tdbn_bitlen(num) - tdbn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u64> = tdbn_copy(num);
+    let d2: Vec<u64> = tdbn_copy(den);
+    if k >= 0 {
+        n2 = tdbn_shl(num, k);
+    } else {
+        d2 = tdbn_shl(den, 0 - k);
+    };
+    let div: TgFDiv = tdbn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = tdf_u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct TgFParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn tdf_f64_parts(f: f64) -> TgFParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return TgFParts { m: frac, e: -1074 };
+    };
+    return TgFParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn tdbn_from_u64(v: u64) -> Vec<u64> {
+    let b: Vec<u64> = Vec::new();
+    b.push((v & 4294967295));
+    b.push((v >> 32));
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn tdf_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u64> = tdbn_from_u64(m);
+    let den: Vec<u64> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u64> = tdbn_pow5(k);
+        tdbn_mul_bn(&num, &p5);
+    } else {
+        den = tdbn_pow5(0 - k);
+    };
+    let bl: i64 = tdbn_bitlen(&num) - tdbn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u64> = tdbn_copy(&num);
+    let d2: Vec<u64> = tdbn_copy(&den);
+    if kk >= 0 {
+        n2 = tdbn_shl(&num, kk);
+    } else {
+        d2 = tdbn_shl(&den, 0 - kk);
+    };
+    let div: TgFDiv = tdbn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn tdbn_pow5(e: i64) -> Vec<u64> {
+    let b: Vec<u64> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        tdbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn tdbn_add_bn(a: &Vec<u64>, b: &Vec<u64>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn tdbn_mul_bn(a: &Vec<u64>, b: &Vec<u64>) {
+    let out: Vec<u64> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295);
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295);
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+// float_of_string_opt equivalent: GnParse { ok, bits }
+
+fn tdf_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn tdf_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+fn tdf_format_g(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return tg_s("-nan"); };
+            return tg_s("nan");
+        };
+        if neg { return tg_s("-inf"); };
+        return tg_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return tg_s("-0"); };
+        return tg_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: TgFParts = tdf_f64_parts(a);
+    let m: i64 = tdf_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = tdf_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = tdf_digits6(m);
+    let out: Str = str_empty();
+    if neg { out = tg_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = tdf_trim_zeros(str_sub(digits, (e10 + 1) as u64, (5 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, tg_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, tg_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, tg_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, tdf_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = tdf_trim_zeros(str_sub(digits, 1, 5));
+    if frac.len > 0 {
+        out = str_cat(out, tg_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, tg_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, tg_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, tg_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, tg_s("0")); };
+    out = str_cat(out, tdf_i64_str(e10));
+    return out;
+}
+
+fn tg_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tg_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn tgd_i64_str(n: i64) -> Str {
+    return tdf_i64_str(n);
+}
+
+fn tg_str_list0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn tg_str_list1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tg_s(a));
+    return v;
+}
+
+fn tg_str_list2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tg_s(a));
+    v.push(tg_s(b));
+    return v;
+}
+
+fn tg_str_list3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tg_s(a));
+    v.push(tg_s(b));
+    v.push(tg_s(c));
+    return v;
+}
+
+fn tg_str_list4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tg_s(a));
+    v.push(tg_s(b));
+    v.push(tg_s(c));
+    v.push(tg_s(d));
+    return v;
+}
+
+fn tg_str_list5(a: string, b: string, c: string, d: string, e: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tg_s(a));
+    v.push(tg_s(b));
+    v.push(tg_s(c));
+    v.push(tg_s(d));
+    v.push(tg_s(e));
+    return v;
+}
+
+fn tg_repeat(ch: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(ch as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tg_spaces(n: i64) -> Str {
+    return tg_repeat(32, n);
+}
+
+fn tg_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 {
+            out = str_cat(out, sep);
+        };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_opt_value(v: Option<Str>, default: Str) -> Str {
+    return match v {
+        Option::None => { default },
+        Option::Some(s) => { s },
+    };
+}
+
+fn tg_clone_opt_str(v: Option<Str>) -> Option<Str> {
+    return match v {
+        Option::None => { Option::None },
+        Option::Some(s) => { Option::Some(s) },
+    };
+}
+
+fn tg_max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn tg_min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+struct TgAction {
+    title: Str,
+    key: Str,
+}
+
+fn tg_action(title: Str, key: Str) -> TgAction {
+    return TgAction { title: title, key: key };
+}
+
+// ---------- Tui_theme mirror (panel-reachable closure) ----------
+
+struct TgColor {
+    r: i64,
+    g: i64,
+    b: i64,
+    a: i64,
+}
+
+fn tg_rgb(r: i64, g: i64, b: i64) -> TgColor {
+    return TgColor { r: tg_clamp_channel(r), g: tg_clamp_channel(g), b: tg_clamp_channel(b), a: 255 };
+}
+
+fn tg_clamp_channel(v: i64) -> i64 {
+    return tg_max_i64(0, tg_min_i64(255, v));
+}
+
+struct TgTheme {
+    text_base: TgColor,
+    text_muted: TgColor,
+    dialog_background_base: TgColor,
+    dialog_background_raised_high: TgColor,
+}
+
+// opencode dark: neutral 100/300, raised_base neutral 700,
+// raised_high neutral 600 (lib/tui_theme.ml opencode Dark).
+fn tg_theme_default() -> TgTheme {
+    return TgTheme {
+        text_base: tg_rgb(255, 255, 255),
+        text_muted: tg_rgb(128, 128, 128),
+        dialog_background_base: tg_rgb(20, 20, 20),
+        dialog_background_raised_high: tg_rgb(32, 32, 32),
+    };
+}
+
+// opencode light: neutral 100/300, dialog bg neutral 800,
+// raised_high neutral 700.
+fn tg_theme_light() -> TgTheme {
+    return TgTheme {
+        text_base: tg_rgb(16, 16, 16),
+        text_muted: tg_rgb(128, 128, 128),
+        dialog_background_base: tg_rgb(250, 250, 250),
+        dialog_background_raised_high: tg_rgb(242, 242, 242),
+    };
+}
+
+fn tg_esc_char() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(27 as u8);
+    return str_from_vec(out);
+}
+
+// Tui_theme.style: one combined SGR sequence; disabled or
+// empty text passes through plain.
+fn tg_style(enabled: bool, fg: Option<TgColor>, bg: Option<TgColor>, bold: bool, text: Str) -> Str {
+    if !enabled || text.len == 0 {
+        return text;
+    };
+    let params: Vec<Str> = Vec::new();
+    if bold {
+        params.push(tg_s("1"));
+    };
+    match fg {
+        Option::Some(c) => {
+            if c.a != 0 {
+                params.push(tg_cat3(tg_s("38;2;"), tgd_i64_str(tg_clamp_channel(c.r)), tg_cat3(tg_s(";"), tgd_i64_str(tg_clamp_channel(c.g)), tg_cat3(tg_s(";"), tgd_i64_str(tg_clamp_channel(c.b)), tg_s("")))));
+            };
+        },
+        Option::None => {},
+    };
+    match bg {
+        Option::Some(c) => {
+            if c.a != 0 {
+                params.push(tg_cat3(tg_s("48;2;"), tgd_i64_str(tg_clamp_channel(c.r)), tg_cat3(tg_s(";"), tgd_i64_str(tg_clamp_channel(c.g)), tg_cat3(tg_s(";"), tgd_i64_str(tg_clamp_channel(c.b)), tg_s("")))));
+            };
+        },
+        Option::None => {},
+    };
+    if len(params) == 0 {
+        return text;
+    };
+    return tg_cat3(tg_cat3(tg_esc_char(), tg_s("["), tg_join(&params, tg_s(";"))), tg_cat3(tg_s("m"), text, tg_cat3(tg_esc_char(), tg_s("[0m"), tg_s(""))), tg_s(""));
+}
+
+// ---------- Tui_util width mirror ----------
+
+struct TgDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn tg_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+// Tui_util.decode verbatim.
+fn tg_decode(s: Str, i: i64) -> TgDecode {
+    let n: i64 = s.len as i64;
+    let c: i64 = tg_byte(s, i);
+    if c < 128 {
+        return TgDecode { cp: c, step: 1 };
+    };
+    if c >= 194 && c < 224 && tg_cont(s, i + 1) {
+        return TgDecode { cp: ((c & 31) << 6) | (tg_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && tg_cont(s, i + 1) && tg_cont(s, i + 2) {
+        let ok: bool = true;
+        if c == 224 && tg_byte(s, i + 1) < 160 {
+            ok = false;
+        };
+        if c == 237 && tg_byte(s, i + 1) >= 160 {
+            ok = false;
+        };
+        if ok {
+            return TgDecode { cp: ((c & 15) << 12) | ((tg_byte(s, i + 1) & 63) << 6) | (tg_byte(s, i + 2) & 63), step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && tg_cont(s, i + 1) && tg_cont(s, i + 2) && tg_cont(s, i + 3) {
+        let ok: bool = true;
+        if c == 240 && tg_byte(s, i + 1) < 144 {
+            ok = false;
+        };
+        if c == 244 && tg_byte(s, i + 1) >= 144 {
+            ok = false;
+        };
+        if ok {
+            return TgDecode { cp: ((c & 7) << 18) | ((tg_byte(s, i + 1) & 63) << 12) | ((tg_byte(s, i + 2) & 63) << 6) | (tg_byte(s, i + 3) & 63), step: 4 };
+        };
+    };
+    return TgDecode { cp: 65533, step: 1 };
+}
+
+fn tg_cont(s: Str, j: i64) -> bool {
+    if j >= (s.len as i64) {
+        return false;
+    };
+    let b: i64 = tg_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn tg_in_ranges(cp: i64, ranges: Vec<i64>) -> bool {
+    let lo: i64 = 0;
+    let hi: i64 = len(ranges) / 2 - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let a: i64 = ranges[mid * 2];
+        let b: i64 = ranges[mid * 2 + 1];
+        if cp < a {
+            hi = mid - 1;
+        } else if cp > b {
+            lo = mid + 1;
+        } else {
+            return true;
+        };
+    }
+    return false;
+}
+
+fn tg_is_control(cp: i64) -> bool {
+    return (cp < 32 && cp != 13 && cp != 10)
+        || (cp >= 127 && cp <= 159)
+        || cp == 173 || cp == 1564 || cp == 6158
+        || cp == 8203 || (cp >= 8206 && cp <= 8207)
+        || (cp >= 8234 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8292)
+        || (cp >= 8294 && cp <= 8303)
+        || cp == 65279 || (cp >= 65520 && cp <= 65531);
+}
+
+fn tg_is_virama(cp: i64) -> bool {
+    let v: Vec<i64> = Vec::new();
+    v.push(2381); v.push(2509); v.push(2637); v.push(2765); v.push(2881); v.push(3009); v.push(3149); v.push(3277); v.push(3381);
+    v.push(3405); v.push(4153); v.push(5953); v.push(5955); v.push(6981); v.push(43211); v.push(43395); v.push(43766); v.push(43777);
+    v.push(3769); v.push(3770); v.push(69817); v.push(70000); v.push(70003); v.push(70377); v.push(70512); v.push(70850); v.push(71103);
+    let i: i64 = 0;
+    while i < len(v) {
+        if v[i] == cp {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// jamo_class: 0=L 1=V 2=T 3=LV 4=LVT 5=Other (V checked
+// before T, as in lib/tui_util.ml).
+fn tg_jamo_class(cp: i64) -> i64 {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) {
+        return 0;
+    };
+    if (cp >= 4448 && cp <= 4607) || (cp >= 55216 && cp <= 55238) {
+        return 1;
+    };
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55243 && cp <= 55247) {
+        return 2;
+    };
+    if cp >= 44032 && cp <= 55203 {
+        if (cp - 44032) % 28 == 0 {
+            return 3;
+        };
+        return 4;
+    };
+    return 5;
+}
+
+fn tg_cp_width(cp: i64) -> i64 {
+    if cp < 768 {
+        if cp == 0 || tg_is_control(cp) {
+            return 0;
+        };
+        return 1;
+    };
+    if cp >= 19968 && cp <= 40959 {
+        return 2;
+    };
+    if cp == 8205 || cp == 8204 || tg_is_control(cp) {
+        return 0;
+    };
+    if tg_in_ranges(cp, tg_extend_ranges()) {
+        return 0;
+    };
+    if cp >= 4448 && cp <= 4607 {
+        return 0;
+    };
+    if tg_in_ranges(cp, tg_wide_ranges()) {
+        return 2;
+    };
+    if cp == 10697 {
+        return 2;
+    };
+    return 1;
+}
+
+struct TgCp {
+    cp: i64,
+    text: Str,
+}
+
+fn tg_codepoints(s: Str) -> Vec<TgCp> {
+    let out: Vec<TgCp> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let d: TgDecode = tg_decode(s, i);
+        let text: Str = str_sub(s, i as u64, d.step as u64);
+        if d.cp == 65533 && d.step == 1 && tg_byte(s, i) >= 128 {
+            let buf: Vec<u8> = Vec::new();
+            buf.push(239 as u8);
+            buf.push(191 as u8);
+            buf.push(189 as u8);
+            text = str_from_vec(buf);
+        };
+        out.push(TgCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn tg_grapheme_width(g: Str) -> i64 {
+    let cps: Vec<TgCp> = tg_codepoints(g);
+    let has_zwj: bool = false;
+    let has_keycap: bool = false;
+    let has_vs16: bool = false;
+    let has_ri: bool = false;
+    let has_picto: bool = false;
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if cp == 8205 {
+            has_zwj = true;
+        };
+        if cp == 8419 {
+            has_keycap = true;
+        };
+        if cp == 65039 {
+            has_vs16 = true;
+        };
+        if cp >= 127462 && cp <= 127487 {
+            has_ri = true;
+        };
+        if tg_in_ranges(cp, tg_pictographic_ranges()) {
+            has_picto = true;
+        };
+        sum = sum + tg_cp_width(cp);
+        i = i + 1;
+    }
+    if has_zwj {
+        return 2;
+    };
+    if has_keycap {
+        return 2;
+    };
+    if has_vs16 {
+        if has_picto {
+            return 2;
+        };
+        return sum;
+    };
+    if has_ri {
+        return 2;
+    };
+    return sum;
+}
+
+fn tg_strip_ansi(s: Str) -> Str {
+    let buf: Vec<u8> = Vec::new();
+    let n: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = tg_byte(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done {
+                i = n;
+            };
+        } else if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if tg_byte(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if tg_byte(s, j) == 27 && j + 1 < n && tg_byte(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done {
+                i = n;
+            };
+        } else {
+            buf.push(tg_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(buf);
+}
+
+fn tg_ri_run_before(cps: &Vec<TgCp>, i: i64) -> i64 {
+    let count: i64 = 0;
+    let j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            return count;
+        };
+    }
+    return count;
+}
+
+fn tg_emoji_zwj_before(cps: &Vec<TgCp>, i: i64) -> bool {
+    if i < 2 {
+        return false;
+    };
+    if cps[i - 1].cp != 8205 {
+        return false;
+    };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if tg_in_ranges(cp, tg_extend_ranges()) {
+            j = j - 1;
+        } else {
+            return tg_in_ranges(cp, tg_pictographic_ranges());
+        };
+    }
+    return false;
+}
+
+fn tg_break_before(cps: &Vec<TgCp>, i: i64) -> bool {
+    if i == 0 {
+        return true;
+    };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 {
+        return false;
+    };
+    if prev == 13 || prev == 10 || tg_is_control(prev) {
+        return true;
+    };
+    if cp == 13 || cp == 10 || tg_is_control(cp) {
+        return true;
+    };
+    let jp: i64 = tg_jamo_class(prev);
+    let jc: i64 = tg_jamo_class(cp);
+    if jp == 0 && (jc == 0 || jc == 1 || jc == 3 || jc == 4) {
+        return false;
+    };
+    if (jp == 3 || jp == 1) && (jc == 1 || jc == 2) {
+        return false;
+    };
+    if (jp == 4 || jp == 2) && jc == 2 {
+        return false;
+    };
+    if tg_in_ranges(cp, tg_extend_ranges()) || cp == 8205 {
+        return false;
+    };
+    if tg_in_ranges(cp, tg_spacing_ranges()) {
+        return false;
+    };
+    if tg_in_ranges(prev, tg_prepend_ranges()) {
+        return false;
+    };
+    if tg_is_virama(prev) || (tg_in_ranges(prev, tg_extend_ranges()) && i >= 2 && tg_is_virama(cps[i - 2].cp)) {
+        return false;
+    };
+    if tg_emoji_zwj_before(&cps, i) && tg_in_ranges(cp, tg_pictographic_ranges()) {
+        return false;
+    };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 && tg_ri_run_before(&cps, i) % 2 == 1 {
+        return false;
+    };
+    return true;
+}
+
+fn tg_graphemes(s: Str) -> Vec<Str> {
+    let cps: Vec<TgCp> = tg_codepoints(s);
+    let clusters: Vec<Str> = Vec::new();
+    let current: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(cps) {
+        if tg_break_before(&cps, i) && current.len > 0 {
+            clusters.push(current);
+            current = str_empty();
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if current.len > 0 {
+        clusters.push(current);
+    };
+    return clusters;
+}
+
+// Tui_util.string_width verbatim structure.
+fn tg_text_width(s: Str) -> i64 {
+    let n: i64 = s.len as i64;
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i < n {
+        if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = tg_byte(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done {
+                return acc;
+            };
+        } else if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if tg_byte(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if tg_byte(s, j) == 27 && j + 1 < n && tg_byte(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done {
+                return acc;
+            };
+        } else {
+            let d: TgDecode = tg_decode(s, i);
+            if d.cp == 8205 || d.cp == 8419 || d.cp == 65039 || (d.cp >= 127462 && d.cp <= 127487) {
+                let gs: Vec<Str> = tg_graphemes(tg_strip_ansi(s));
+                let total: i64 = 0;
+                let k: i64 = 0;
+                while k < len(gs) {
+                    total = total + tg_grapheme_width(gs[k]);
+                    k = k + 1;
+                }
+                return total;
+            };
+            i = i + d.step;
+            acc = acc + tg_cp_width(d.cp);
+        };
+    }
+    return acc;
+}
+
+// Tui_util.take_width verbatim structure.
+fn tg_take_width(s: Str, width: i64) -> Str {
+    if width <= 0 {
+        return str_empty();
+    };
+    if tg_text_width(s) <= width {
+        return s;
+    };
+    let n: i64 = s.len as i64;
+    let buf: Str = str_empty();
+    let used: i64 = 0;
+    let saw_escape: bool = false;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while !stopped && i < n {
+        if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n && !(tg_byte(s, j) >= 64 && tg_byte(s, j) <= 126) {
+                j = j + 1;
+            }
+            let stop: i64 = tg_min_i64(n, j + 1);
+            buf = str_cat(buf, str_sub(s, i as u64, (stop - i) as u64));
+            saw_escape = true;
+            i = stop;
+        } else if tg_byte(s, i) == 27 && i + 1 < n && tg_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            while j < n && tg_byte(s, j) != 7 && !(tg_byte(s, j) == 27 && j + 1 < n && tg_byte(s, j + 1) == 92) {
+                j = j + 1;
+            }
+            let stop: i64 = n;
+            if j < n && tg_byte(s, j) == 27 {
+                stop = tg_min_i64(n, j + 2);
+            } else {
+                stop = tg_min_i64(n, j + 1);
+            };
+            buf = str_cat(buf, str_sub(s, i as u64, (stop - i) as u64));
+            saw_escape = true;
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n && tg_byte(s, j) != 27 {
+                j = j + 1;
+            }
+            let run: Str = str_sub(s, i as u64, (j - i) as u64);
+            let gs: Vec<Str> = tg_graphemes(run);
+            let k: i64 = 0;
+            while k < len(gs) {
+                if !stopped {
+                    let next: i64 = tg_text_width(gs[k]);
+                    if used + next > width {
+                        stopped = true;
+                    } else {
+                        buf = str_cat(buf, gs[k]);
+                        used = used + next;
+                    };
+                };
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if saw_escape {
+        buf = str_cat(buf, tg_cat3(tg_esc_char(), tg_s("[0m"), tg_s("")));
+    };
+    return buf;
+}
+
+// Tui.truncate.
+fn tg_truncate(width: i64, s: Str) -> Str {
+    if tg_text_width(s) <= width {
+        return s;
+    };
+    return tg_take_width(s, width);
+}
+fn tg_parse_ranges(s: Str) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    let cur: i64 = 0;
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let c: i64 = tg_byte(s, i);
+        if c == 44 {
+            v.push(cur);
+            cur = 0;
+        } else {
+            cur = cur * 10 + (c - 48);
+        };
+        i = i + 1;
+    }
+    v.push(cur);
+    return v;
+}
+
+// extend_ranges verbatim from lib/tui_util.ml (287 ranges, flat lo/hi csv).
+fn tg_extend_ranges() -> Vec<i64> {
+    let s: Str = tg_s("768,879,1155,1161,1425,1469,1471,1471,1473,1474,1476,1479,1552,1562,1611,1631,1648,1648,1750,1756,1759,1764,1767,1768,1770,1773,1809,1809,1840,1866,1958,1968,2027,2035,2070,2073,2075,2083,2085,2087,2089,2093,2137,2139,2259,2306,2362,2362,2364,2364,2369,2376,2381,2381,2385,2391,2402,2403,2433,2433,2492,2492,2497,2500,2509,2509,2530,2531,2561,2562,2620,2620,2625,2626,2631,2632,2635,2637,2641,2641,26");
+    s = str_cat(s, tg_s("72,2673,2677,2677,2689,2690,2748,2748,2753,2757,2759,2760,2765,2765,2786,2787,2817,2817,2876,2876,2879,2879,2881,2884,2893,2893,2902,2902,2914,2915,2946,2946,3008,3008,3021,3021,3072,3072,3134,3136,3142,3144,3146,3149,3157,3158,3170,3171,3201,3201,3260,3260,3263,3263,3270,3270,3276,3277,3298,3299,3329,3329,3393,3396,3405,3405,3426,3427,3530,3530,3538,3540,3542,3542,3633,3633,3636,3642,3655,3662,37"));
+    s = str_cat(s, tg_s("61,3761,3764,3769,3771,3772,3784,3789,3864,3865,3893,3893,3895,3895,3897,3897,3953,3966,3968,3972,3974,3975,3981,3991,3993,4028,4038,4038,4141,4144,4146,4151,4153,4154,4157,4158,4184,4185,4190,4192,4209,4212,4226,4226,4229,4230,4237,4237,4253,4253,4448,4607,4957,4959,5906,5908,5938,5940,5970,5971,6002,6003,6068,6069,6071,6077,6086,6086,6089,6099,6109,6109,6155,6158,6313,6313,6432,6434,6439,6440,64"));
+    s = str_cat(s, tg_s("50,6450,6457,6459,6679,6680,6683,6683,6742,6742,6744,6750,6752,6752,6754,6754,6757,6764,6771,6780,6783,6783,6832,6846,6912,6915,6964,6964,6966,6970,6972,6972,6978,6978,7019,7027,7040,7041,7074,7077,7080,7081,7083,7085,7142,7142,7144,7145,7149,7149,7151,7153,7212,7219,7222,7223,7376,7378,7380,7392,7394,7400,7405,7405,7412,7412,7416,7417,7616,7669,7676,7679,8204,8204,8400,8432,11503,11505,11647,1164"));
+    s = str_cat(s, tg_s("7,11744,11775,12330,12335,12441,12442,42607,42610,42612,42621,42654,42655,42736,42737,43010,43010,43014,43014,43019,43019,43045,43046,43204,43204,43232,43249,43302,43309,43335,43345,43392,43394,43443,43443,43446,43449,43452,43452,43493,43493,43561,43566,43569,43570,43573,43574,43587,43587,43596,43596,43644,43644,43696,43696,43698,43700,43703,43704,43710,43711,43713,43713,43756,43757,43766,43766,44"));
+    s = str_cat(s, tg_s("005,44005,44008,44008,44013,44013,64286,64286,65024,65039,65056,65071,66045,66045,66272,66272,66422,66426,68097,68099,68101,68102,68108,68111,68152,68154,68159,68159,68325,68326,69633,69633,69688,69702,69744,69744,69747,69748,69759,69761,69811,69814,69817,69818,69888,69890,69927,69931,69933,69940,70003,70003,70016,70017,70070,70078,70090,70092,70191,70193,70196,70196,70198,70199,70367,70367,70371,"));
+    s = str_cat(s, tg_s("70378,70400,70401,70460,70460,70464,70464,70502,70508,70512,70516,70712,70719,70722,70724,70726,70726,70835,70840,70842,70842,70847,70848,70850,70851,71090,71093,71100,71101,71103,71104,71132,71133,71219,71226,71229,71229,71231,71232,71339,71339,71341,71341,71344,71349,71351,71351,71453,71455,71458,71461,71463,71467,72193,72202,72243,72248,72251,72254,72263,72263,72273,72278,72281,72283,72330,7234"));
+    s = str_cat(s, tg_s("2,72344,72345,72752,72758,72760,72765,72767,72767,72850,72871,72874,72880,72882,72883,72885,72886,92912,92916,92976,92982,94031,94031,94095,94098,94180,94180,113821,113822,119143,119145,119163,119170,119173,119179,119210,119213,119362,119364,121344,121398,121403,121452,121461,121461,121476,121476,121499,121503,121505,121519,125136,125142,917760,917999"));
+    return tg_parse_ranges(s);
+}
+
+// spacing_mark_ranges verbatim from lib/tui_util.ml (184 ranges, flat lo/hi csv).
+fn tg_spacing_ranges() -> Vec<i64> {
+    let s: Str = tg_s("2307,2307,2363,2363,2366,2368,2377,2380,2382,2383,2434,2435,2494,2496,2503,2504,2507,2508,2519,2519,2563,2563,2622,2624,2691,2691,2750,2752,2761,2761,2763,2764,2818,2819,2878,2878,2880,2880,2887,2888,2891,2892,2903,2903,3006,3007,3009,3010,3014,3016,3018,3020,3031,3031,3073,3075,3137,3140,3202,3203,3262,3262,3264,3268,3271,3272,3274,3275,3285,3286,3330,3331,3390,3392,3398,3400,3402,3404,3415,3415,");
+    s = str_cat(s, tg_s("3458,3458,3530,3530,3535,3537,3544,3551,3570,3571,3634,3635,3653,3654,3762,3763,3781,3782,3902,3902,3903,3903,3967,3967,4139,4140,4145,4145,4152,4152,4155,4156,4182,4183,4194,4196,4199,4205,4227,4228,4231,4236,4239,4239,4250,4252,6070,6070,6078,6085,6087,6088,6435,6438,6441,6443,6448,6449,6451,6456,6576,6592,6600,6601,6681,6682,6741,6741,6743,6743,6753,6753,6755,6756,6765,6770,6916,6916,6965,6965,"));
+    s = str_cat(s, tg_s("6971,6971,6973,6977,6979,6980,7042,7042,7073,7073,7078,7079,7082,7082,7143,7143,7146,7148,7150,7150,7154,7155,7204,7211,7220,7221,7393,7393,7415,7415,12334,12335,42888,42888,43043,43044,43047,43047,43136,43137,43188,43203,43346,43347,43395,43395,43444,43445,43450,43451,43454,43456,43494,43494,43567,43568,43571,43572,43584,43586,43643,43643,43697,43697,43701,43702,43705,43709,43712,43712,43714,4371"));
+    s = str_cat(s, tg_s("4,43739,43741,44003,44004,44006,44007,44009,44010,44012,44012,69635,69635,69762,69762,69808,69810,69815,69816,69891,69891,70018,70018,70067,70069,70079,70080,70082,70083,70089,70089,70094,70095,70188,70190,70194,70195,70197,70197,70368,70370,70402,70403,70461,70462,70463,70463,70465,70472,70475,70476,70487,70487,70493,70497,70709,70711,70720,70721,70725,70725,70833,70834,70841,70841,70843,70846,70"));
+    s = str_cat(s, tg_s("849,70849,71087,71089,71096,71099,71102,71102,71105,71131,71216,71218,71227,71228,71230,71230,71235,71235,71245,71245,71350,71350,71424,71425,71428,71428,71456,71457,71462,71462,72203,72242,72249,72250,72255,72262,72264,72266,72279,72280,72284,72323,72326,72329,72343,72343,72748,72751,72766,72766,72768,72773,72784,72812,72850,72850,92981,92981,94033,94078,94099,94111,94179,94179,113823,113823,1191"));
+    s = str_cat(s, tg_s("41,119142,119149,119154"));
+    return tg_parse_ranges(s);
+}
+
+// prepend_ranges verbatim from lib/tui_util.ml (19 ranges, flat lo/hi csv).
+fn tg_prepend_ranges() -> Vec<i64> {
+    return tg_parse_ranges(tg_s("1536,1541,1757,1757,1807,1807,2192,2193,2274,2274,3406,3406,68102,68107,68117,68117,68152,68154,68159,68159,68325,68326,69821,69821,69837,69837,70080,70080,70082,70085,70089,70089,70096,70096,113824,113827,119155,119162"));
+}
+
+// extended_pictographic_ranges verbatim from lib/tui_util.ml (30 ranges, flat lo/hi csv).
+fn tg_pictographic_ranges() -> Vec<i64> {
+    return tg_parse_ranges(tg_s("169,169,174,174,8252,8252,8265,8265,8482,8482,8505,8505,8596,8601,8617,8618,8986,8987,9000,9000,9096,9096,9167,9167,9193,9203,9208,9210,9410,9410,9642,9643,9654,9654,9664,9664,9723,9726,9728,10175,10548,10549,11013,11015,11035,11036,11088,11088,11093,11093,12336,12336,12349,12349,12951,12951,12953,12953,126976,129791"));
+}
+
+// wide_ranges verbatim from lib/tui_util.ml (108 ranges, flat lo/hi csv).
+fn tg_wide_ranges() -> Vec<i64> {
+    let s: Str = tg_s("4352,4447,8986,8987,9001,9002,9193,9196,9200,9200,9203,9203,9725,9726,9748,9749,9800,9811,9855,9855,9875,9875,9889,9889,9898,9899,9917,9918,9924,9925,9934,9934,9940,9940,9962,9962,9970,9971,9973,9973,9978,9978,9981,9981,9989,9989,9994,9995,10024,10024,10060,10060,10062,10062,10067,10069,10071,10071,10133,10135,10160,10160,10175,10175,11035,11036,11088,11088,11093,11093,11904,12350,12353,13311,1331");
+    s = str_cat(s, tg_s("2,19903,19968,40959,40960,42191,44032,55203,63744,64255,65040,65049,65072,65106,65108,65126,65128,65131,65280,65376,65504,65510,94176,94180,94208,100343,100352,101589,101632,101640,110576,110579,110581,110587,110589,110590,110592,110930,110948,110951,110960,111355,126980,126980,127183,127183,127374,127374,127377,127386,127488,127490,127504,127547,127552,127560,127568,127569,127584,127589,127744,12"));
+    s = str_cat(s, tg_s("7776,127789,127797,127799,127868,127870,127891,127904,127946,127951,127955,127968,127984,127988,127988,127992,128062,128064,128064,128066,128252,128255,128317,128331,128334,128336,128359,128378,128378,128405,128406,128420,128420,128507,128591,128640,128709,128716,128716,128720,128722,128725,128727,128732,128735,128747,128748,128756,128764,128992,129003,129008,129008,129292,129338,129340,129349,129"));
+    s = str_cat(s, tg_s("351,129535,129648,129652,129656,129660,129664,129670,129680,129708,129712,129722,129728,129733,129744,129753,129760,129767,129776,129782,131072,196605,196608,262141"));
+    return tg_parse_ranges(s);
+}
+
+// ---------- Tui_dialog mirror (reachable closure) ----------
+
+// kind: 0=Commands 1=Model 2=Agent 3=Sessions
+// size: 0=Medium 1=Large 2=Xlarge
+
+struct TgItem {
+    value: Str,
+    title: Str,
+    description: Option<Str>,
+    search_description: Option<Str>,
+    footer: Option<Str>,
+    search_footer: Option<Str>,
+    category: Option<Str>,
+    search_text: Str,
+    current: bool,
+    disabled: bool,
+    suggested: bool,
+    footer_danger: bool,
+    footer_selected_only: bool,
+    details: Vec<Str>,
+    detail: Option<Str>,
+    gutter: Option<Str>,
+    footer_warning: bool,
+    row_bg: Option<TgColor>,
+    row_fg: Option<TgColor>,
+}
+
+fn tg_make_item(value: Str, title: Str) -> TgItem {
+    return TgItem {
+        value: value,
+        title: title,
+        description: Option::None,
+        search_description: Option::None,
+        footer: Option::None,
+        search_footer: Option::None,
+        category: Option::None,
+        search_text: str_empty(),
+        current: false,
+        disabled: false,
+        suggested: false,
+        footer_danger: false,
+        footer_selected_only: false,
+        details: tg_str_list0(),
+        detail: Option::None,
+        gutter: Option::None,
+        footer_warning: false,
+        row_bg: Option::None,
+        row_fg: Option::None,
+    };
+}
+
+fn tg_dialog_width(size: i64) -> i64 {
+    if size == 1 {
+        return 88;
+    };
+    if size == 2 {
+        return 116;
+    };
+    return 60;
+}
+
+fn tg_dialog_inset() -> i64 {
+    return 3;
+}
+
+struct TgDialog {
+    kind: i64,
+    title: Str,
+    title_placeholder: Str,
+    options: Vec<TgItem>,
+    filter: Str,
+    selected: i64,
+    current: Option<Str>,
+    flat: bool,
+    filter_threshold_bits: u64,
+    size: i64,
+    footer_actions: Vec<TgAction>,
+    footer_secondary: i64,
+    navigated: bool,
+    scroll_offset: i64,
+    scroll_reveal: bool,
+    description: Option<Str>,
+    search_in_title: bool,
+    render_filter: bool,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    empty_error: bool,
+    skip_filter: bool,
+    buttons: Vec<Str>,
+    footer_text: Option<Str>,
+    hide_list: bool,
+    centered: bool,
+    fit: bool,
+    new_designs: bool,
+    theme: TgTheme,
+    color_enabled: bool,
+}
+
+struct TgCreateOpts {
+    flat: bool,
+    filter_threshold_bits: u64,
+    current: Option<Str>,
+    size: i64,
+    footer_actions: Vec<TgAction>,
+    footer_secondary: i64,
+    description: Option<Str>,
+    search_in_title: bool,
+    render_filter: bool,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    empty_error: bool,
+    skip_filter: bool,
+    buttons: Vec<Str>,
+    footer_text: Option<Str>,
+    hide_list: bool,
+    centered: bool,
+    fit: bool,
+    new_designs: bool,
+    theme: Option<TgTheme>,
+    color_enabled: Option<bool>,
+}
+
+fn tg_create_opts() -> TgCreateOpts {
+    let actions: Vec<TgAction> = Vec::new();
+    return TgCreateOpts {
+        flat: false,
+        filter_threshold_bits: f64_to_bits(0.0),
+        current: Option::None,
+        size: 0,
+        footer_actions: actions,
+        footer_secondary: 0,
+        description: Option::None,
+        search_in_title: false,
+        render_filter: true,
+        empty_view: Option::None,
+        no_match_view: Option::None,
+        empty_error: false,
+        skip_filter: false,
+        buttons: tg_str_list0(),
+        footer_text: Option::None,
+        hide_list: false,
+        centered: false,
+        fit: false,
+        new_designs: true,
+        theme: Option::None,
+        color_enabled: Option::None,
+    };
+}
+
+fn tg_group_order(items: &Vec<TgItem>) -> Vec<TgItem> {
+    let order: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let category: Str = tg_opt_value(items[i].category, str_empty());
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(order) {
+            if str_equal(order[j], category) {
+                seen = true;
+            };
+            j = j + 1;
+        }
+        if !seen {
+            order.push(category);
+        };
+        i = i + 1;
+    }
+    let out: Vec<TgItem> = Vec::new();
+    let c: i64 = 0;
+    while c < len(order) {
+        let k: i64 = 0;
+        while k < len(items) {
+            if str_equal(tg_opt_value(items[k].category, str_empty()), order[c]) {
+                out.push(items[k]);
+            };
+            k = k + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+fn tg_create(opts: TgCreateOpts, kind: i64, title: Str, title_placeholder: Str, options: Vec<TgItem>) -> TgDialog {
+    let selected: i64 = 0;
+    match opts.current {
+        Option::None => {},
+        Option::Some(value) => {
+            let enabled: Vec<TgItem> = Vec::new();
+            let i: i64 = 0;
+            while i < len(options) {
+                if !options[i].disabled {
+                    enabled.push(options[i]);
+                };
+                i = i + 1;
+            }
+            let grouped: Vec<TgItem> = tg_group_order(&enabled);
+            let found: bool = false;
+            let j: i64 = 0;
+            while j < len(grouped) && !found {
+                if str_equal(grouped[j].value, value) {
+                    selected = j;
+                    found = true;
+                };
+                j = j + 1;
+            }
+        },
+    };
+    let theme: TgTheme = tg_theme_default();
+    match opts.theme {
+        Option::Some(t) => {
+            theme = t;
+        },
+        Option::None => {},
+    };
+    let color_enabled: bool = true;
+    match opts.color_enabled {
+        Option::Some(v) => {
+            color_enabled = v;
+        },
+        Option::None => {},
+    };
+    return TgDialog {
+        kind: kind,
+        title: title,
+        title_placeholder: title_placeholder,
+        options: options,
+        filter: str_empty(),
+        selected: selected,
+        current: opts.current,
+        flat: opts.flat,
+        filter_threshold_bits: opts.filter_threshold_bits,
+        size: opts.size,
+        footer_actions: opts.footer_actions,
+        footer_secondary: opts.footer_secondary,
+        navigated: false,
+        scroll_offset: 0,
+        scroll_reveal: true,
+        description: opts.description,
+        search_in_title: opts.search_in_title,
+        render_filter: opts.render_filter,
+        empty_view: opts.empty_view,
+        no_match_view: opts.no_match_view,
+        empty_error: opts.empty_error,
+        skip_filter: opts.skip_filter,
+        buttons: opts.buttons,
+        footer_text: opts.footer_text,
+        hide_list: opts.hide_list,
+        centered: opts.centered,
+        fit: opts.fit,
+        new_designs: opts.new_designs,
+        theme: theme,
+        color_enabled: color_enabled,
+    };
+}
+
+fn tg_is_setting_option(item: &TgItem) -> bool {
+    if item.value.len <= 8 {
+        return false;
+    };
+    return str_equal(str_sub(item.value, 0, 8), tg_s("setting:"));
+}
+
+fn tg_command_rank(value: Str) -> i64 {
+    if str_equal(value, tg_s("session.list")) {
+        return 0;
+    };
+    if str_equal(value, tg_s("session.new")) {
+        return 1;
+    };
+    if str_equal(value, tg_s("model.list")) {
+        return 2;
+    };
+    if str_equal(value, tg_s("provider.connect")) {
+        return 3;
+    };
+    if str_equal(value, tg_s("opencode.settings")) {
+        return 4;
+    };
+    return 5;
+}
+
+// visible_options for the closure this module reaches:
+// filter is always "" on tui_dialogs-created states (no step
+// function here mutates it), so the fuzzy branches are
+// unreachable and not mirrored (GAPS AD4). For filter != ""
+// this returns the ordered enabled list.
+fn tg_enabled_options(state: &TgDialog) -> Vec<TgItem> {
+    let enabled: Vec<TgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.options) {
+        if !state.options[i].disabled {
+            enabled.push(state.options[i]);
+        };
+        i = i + 1;
+    }
+    return enabled;
+}
+
+fn tg_suggested_options(enabled: &Vec<TgItem>) -> Vec<TgItem> {
+    let suggested: Vec<TgItem> = Vec::new();
+    let j: i64 = 0;
+    while j < len(enabled) {
+        if enabled[j].suggested {
+            suggested.push(enabled[j]);
+        };
+        j = j + 1;
+    }
+    // stable insertion sort by rank
+    let a: i64 = 1;
+    while a < len(suggested) {
+        let cur: TgItem = suggested[a];
+        let b: i64 = a - 1;
+        while b >= 0 && tg_command_rank(suggested[b].value) > tg_command_rank(cur.value) {
+            suggested[b + 1] = suggested[b];
+            b = b - 1;
+        }
+        suggested[b + 1] = cur;
+        a = a + 1;
+    }
+    let out: Vec<TgItem> = Vec::new();
+    let s: i64 = 0;
+    while s < len(suggested) {
+        let item: TgItem = suggested[s];
+        item.value = str_cat(tg_s("suggested:"), item.value);
+        item.category = Option::Some(tg_s("Suggested"));
+        out.push(item);
+        s = s + 1;
+    }
+    return out;
+}
+
+fn tg_commands_visible(enabled: &Vec<TgItem>) -> Vec<TgItem> {
+    let combined: Vec<TgItem> = tg_suggested_options(enabled);
+    let k: i64 = 0;
+    while k < len(enabled) {
+        let item: TgItem = enabled[k];
+        let drop: bool = tg_is_setting_option(&item);
+        match item.category {
+            Option::Some(cat) => {
+                if str_equal(cat, tg_s("Session")) && item.value.len > 8 && str_equal(str_sub(item.value, 0, 8), tg_s("session:")) {
+                    drop = true;
+                };
+            },
+            Option::None => {},
+        };
+        if !drop {
+            combined.push(item);
+        };
+        k = k + 1;
+    }
+    return combined;
+}
+
+fn tg_visible_options(state: &TgDialog) -> Vec<TgItem> {
+    let enabled: Vec<TgItem> = tg_enabled_options(state);
+    if state.skip_filter || !state.render_filter {
+        if state.flat && state.filter.len > 0 {
+            return enabled;
+        };
+        return tg_group_order(&enabled);
+    };
+    if state.filter.len == 0 {
+        if state.kind != 0 {
+            return tg_group_order(&enabled);
+        };
+        let combined: Vec<TgItem> = tg_commands_visible(&enabled);
+        return tg_group_order(&combined);
+    };
+    return tg_group_order(&enabled);
+}
+
+struct TgFooterCell {
+    index: i64,
+    row: i64,
+    x: i64,
+    w: i64,
+}
+
+fn tg_footer_item_width(action: TgAction) -> i64 {
+    let w: i64 = tg_text_width(action.title);
+    if action.key.len > 0 {
+        w = w + 1 + tg_text_width(action.key);
+    };
+    return w;
+}
+
+// Tui_dialog.footer_cells verbatim.
+fn tg_footer_cells(new_designs: bool, inset: i64, box_width: i64, width: i64, secondary: i64, actions: &Vec<TgAction>) -> Vec<TgFooterCell> {
+    let pad: i64 = 0;
+    if new_designs {
+        pad = 1;
+    };
+    let left: i64 = tg_dialog_inset() + inset - pad;
+    let right: i64 = box_width - tg_dialog_inset() - inset + pad;
+    let narrow: bool = width < 60;
+    let primary_gap: i64 = 2;
+    if new_designs {
+        primary_gap = 1;
+    };
+    let split_at: i64 = tg_min_i64(tg_max_i64(secondary, 0), len(actions));
+    let primary_width: i64 = 0;
+    let i: i64 = split_at;
+    while i < len(actions) {
+        primary_width = primary_width + tg_footer_item_width(actions[i]) + 2 * pad;
+        i = i + 1;
+    }
+    let primary_count: i64 = len(actions) - split_at;
+    primary_width = primary_width + primary_gap * tg_max_i64(0, primary_count - 1);
+    let primary_cells: Vec<TgFooterCell> = Vec::new();
+    let x: i64 = right - primary_width;
+    let p: i64 = split_at;
+    while p < len(actions) {
+        let w: i64 = tg_footer_item_width(actions[p]) + 2 * pad;
+        primary_cells.push(TgFooterCell { index: p, row: 0, x: x, w: w });
+        x = x + w + primary_gap;
+        p = p + 1;
+    }
+    let secondary_cells: Vec<TgFooterCell> = Vec::new();
+    if narrow {
+        let r: i64 = 0;
+        while r < split_at {
+            secondary_cells.push(TgFooterCell { index: r, row: r, x: left, w: tg_footer_item_width(actions[r]) + 2 * pad });
+            r = r + 1;
+        }
+    } else {
+        let gap: i64 = 2;
+        if new_designs {
+            gap = 1;
+        };
+        let limit: i64 = right;
+        if new_designs && primary_count > 0 {
+            limit = right - primary_width - 2;
+        };
+        let cx: i64 = left;
+        let row: i64 = 0;
+        let q: i64 = 0;
+        while q < split_at {
+            let w: i64 = tg_footer_item_width(actions[q]) + 2 * pad;
+            if cx > left && cx + w > limit {
+                cx = left;
+                row = row + 1;
+            };
+            secondary_cells.push(TgFooterCell { index: q, row: row, x: cx, w: w });
+            cx = cx + w + gap;
+            q = q + 1;
+        }
+    };
+    let out: Vec<TgFooterCell> = Vec::new();
+    let m: i64 = 0;
+    while m < len(secondary_cells) {
+        out.push(secondary_cells[m]);
+        m = m + 1;
+    }
+    let n2: i64 = 0;
+    while n2 < len(primary_cells) {
+        out.push(primary_cells[n2]);
+        n2 = n2 + 1;
+    }
+    return out;
+}
+
+// Tui_dialog.key mirror.
+enum TgKey {
+    TgChar(Str),
+    TgEnter,
+    TgEscape,
+    TgUp,
+    TgDown,
+    TgLeft,
+    TgRight,
+    TgCtrlP,
+    TgCtrlN,
+    TgPageUp,
+    TgPageDown,
+    TgHome,
+    TgEnd,
+    TgBackspace,
+    TgCtrlC,
+    TgCtrlR,
+    TgCtrlD,
+    TgTab,
+    TgOther,
+}
+
+// ---------- DialogHelp / Status / Debug ----------
+
+struct TgMcpServer {
+    name: Str,
+    status: Str,
+    error: Option<Str>,
+    integration_id: Option<Str>,
+}
+
+fn tg_help_title() -> Str {
+    return tg_s("Help");
+}
+
+fn tg_help_close_label() -> Str {
+    return tg_s("esc/enter");
+}
+
+fn tg_help_text(palette_shortcut: Str) -> Str {
+    return tg_cat3(tg_s("Press "), palette_shortcut, tg_s(" to see all available actions and commands in any context."));
+}
+
+// `Close = 0, `Continue = 1
+fn tg_help_step(key: TgKey) -> i64 {
+    return match key {
+        TgKey::TgEnter => { 0 },
+        TgKey::TgEscape => { 0 },
+        TgKey::TgCtrlC => { 0 },
+        _ => { 1 },
+    };
+}
+
+fn tg_status_title() -> Str {
+    return tg_s("Status");
+}
+
+fn tg_status_lines(servers: &Vec<TgMcpServer>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(servers) == 0 {
+        out.push(tg_s("No MCP servers"));
+        return out;
+    };
+    let suffix: Str = tg_s("s");
+    if len(servers) == 1 {
+        suffix = str_empty();
+    };
+    out.push(tg_cat3(tgd_i64_str(len(servers)), tg_s(" MCP server"), suffix));
+    let i: i64 = 0;
+    while i < len(servers) {
+        let server: TgMcpServer = servers[i];
+        let detail: Str = server.status;
+        if str_equal(server.status, tg_s("connected")) {
+            detail = tg_s("Connected");
+        } else if str_equal(server.status, tg_s("failed")) {
+            detail = tg_opt_value(server.error, tg_s("failed"));
+        } else if str_equal(server.status, tg_s("disabled")) {
+            detail = tg_s("Disabled in configuration");
+        } else if str_equal(server.status, tg_s("needs_auth")) {
+            detail = str_cat(tg_s("Needs authentication: "), tg_opt_value(server.error, str_empty()));
+        };
+        out.push(tg_cat3(tg_cat3(tg_s("• "), server.name, tg_s(" ")), detail, tg_s("")));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_debug_title() -> Str {
+    return tg_s("Debug");
+}
+
+fn tg_debug_description() -> Str {
+    return tg_s("Share this when reporting an issue");
+}
+
+fn tg_debug_copied_toast() -> Str {
+    return tg_s("Debug info copied to clipboard");
+}
+
+struct TgDebugEntry {
+    label: Str,
+    value: Str,
+}
+
+fn tg_debug_entries(version: Str, channel: Str, date: Str, os: Str, terminal: Str, session_id: Option<Str>, model: Option<Str>) -> Vec<TgDebugEntry> {
+    let out: Vec<TgDebugEntry> = Vec::new();
+    out.push(TgDebugEntry { label: tg_s("Version"), value: tg_cat3(version, tg_s(" ("), str_cat(channel, tg_s(")"))) });
+    out.push(TgDebugEntry { label: tg_s("Date"), value: date });
+    out.push(TgDebugEntry { label: tg_s("OS"), value: os });
+    out.push(TgDebugEntry { label: tg_s("Terminal"), value: terminal });
+    out.push(TgDebugEntry { label: tg_s("Session ID"), value: tg_opt_value(session_id, tg_s("n/a")) });
+    out.push(TgDebugEntry { label: tg_s("Model"), value: tg_opt_value(model, tg_s("n/a")) });
+    return out;
+}
+
+fn tg_debug_copy_text(entries: &Vec<TgDebugEntry>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        parts.push(tg_cat3(entries[i].label, tg_s(": "), entries[i].value));
+        i = i + 1;
+    }
+    return tg_join(&parts, tg_s("\n"));
+}
+
+fn tg_debug_lines(entries: &Vec<TgDebugEntry>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let label: Str = str_cat(entries[i].label, tg_spaces(tg_max_i64(0, 10 - (entries[i].label.len as i64))));
+        out.push(tg_cat3(label, tg_s(" "), entries[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+// `Close = 0, `Copy b = 1 with copied_out, `Continue = 2
+struct TgDebugStep {
+    kind: i64,
+    copied: bool,
+}
+
+fn tg_debug_step(new_designs: bool, copied: bool, key: TgKey) -> TgDebugStep {
+    return match key {
+        TgKey::TgEscape => { TgDebugStep { kind: 0, copied: copied } },
+        TgKey::TgCtrlC => { TgDebugStep { kind: 0, copied: copied } },
+        TgKey::TgChar(text) => {
+            if new_designs && str_equal(text, tg_s("c")) {
+                TgDebugStep { kind: 1, copied: !copied }
+            } else {
+                TgDebugStep { kind: 2, copied: copied }
+            }
+        },
+        TgKey::TgEnter => {
+            if !new_designs {
+                TgDebugStep { kind: 1, copied: !copied }
+            } else {
+                TgDebugStep { kind: 2, copied: copied }
+            }
+        },
+        _ => { TgDebugStep { kind: 2, copied: copied } },
+    };
+}
+
+fn tg_debug_footer_action(new_designs: bool, copied: bool) -> TgAction {
+    let title: Str = tg_s("copy");
+    if copied {
+        title = tg_s("✓ copied");
+    };
+    let key: Str = tg_s("enter");
+    if new_designs {
+        key = tg_s("c");
+    };
+    return tg_action(title, key);
+}
+
+// ---------- DialogVariant ----------
+
+fn tg_variant_dialog(theme: Option<TgTheme>, color_enabled: Option<bool>, current: Option<Str>, variants: &Vec<Str>) -> TgDialog {
+    let options: Vec<TgItem> = Vec::new();
+    options.push(tg_make_item(tg_s("default"), tg_s("Default")));
+    let i: i64 = 0;
+    while i < len(variants) {
+        if !str_equal(variants[i], tg_s("default")) {
+            options.push(tg_make_item(variants[i], variants[i]));
+        };
+        i = i + 1;
+    }
+    let opts: TgCreateOpts = tg_create_opts();
+    opts.theme = theme;
+    opts.color_enabled = color_enabled;
+    opts.current = Option::Some(tg_opt_value(current, tg_s("default")));
+    opts.flat = true;
+    opts.render_filter = false;
+    return tg_create(opts, 0, tg_s("Select variant"), tg_s("Search variants"), options);
+}
+
+fn tg_variant_value(variant: Str) -> Option<Str> {
+    if str_equal(variant, tg_s("default")) {
+        return Option::None;
+    };
+    return Option::Some(variant);
+}
+
+// ---------- DialogSkill ----------
+
+struct TgSkill {
+    id: Str,
+    skill_name: Str,
+    description: Option<Str>,
+}
+
+enum TgSkillLoad {
+    TgLoading,
+    TgLoaded(Vec<TgSkill>),
+    TgFailed(Str),
+}
+
+fn tg_collapse_ws(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let pending_space: bool = false;
+    let i: i64 = 0;
+    while i < (text.len as i64) {
+        let c: i64 = tg_byte(text, i);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pending_space = len(out) > 0;
+        } else {
+            if pending_space {
+                out.push(32 as u8);
+            };
+            pending_space = false;
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tg_skill_dialog(theme: Option<TgTheme>, color_enabled: Option<bool>, load: TgSkillLoad) -> TgDialog {
+    let options: Vec<TgItem> = Vec::new();
+    let empty_view: Str = tg_s("No skills available");
+    let render_filter: bool = true;
+    match load {
+        TgSkillLoad::TgLoaded(skills) => {
+            let max_width: i64 = 0;
+            let i: i64 = 0;
+            while i < len(skills) {
+                max_width = tg_max_i64(max_width, skills[i].skill_name.len as i64);
+                i = i + 1;
+            }
+            let j: i64 = 0;
+            while j < len(skills) {
+                let skill: TgSkill = skills[j];
+                let title: Str = str_cat(skill.skill_name, tg_spaces(max_width - (skill.skill_name.len as i64)));
+                let description: Option<Str> = Option::None;
+                match skill.description {
+                    Option::Some(text) => {
+                        let collapsed: Str = tg_collapse_ws(text);
+                        if collapsed.len > 0 {
+                            description = Option::Some(collapsed);
+                        };
+                    },
+                    Option::None => {},
+                };
+                let item: TgItem = tg_make_item(skill.id, title);
+                item.description = tg_clone_opt_str(description);
+                item.detail = description;
+                options.push(item);
+                j = j + 1;
+            }
+        },
+        TgSkillLoad::TgLoading => {
+            empty_view = tg_s("Loading skills…");
+            render_filter = false;
+        },
+        TgSkillLoad::TgFailed(message) => {
+            empty_view = tg_cat3(tg_s("Could not load skills\n"), message, tg_s("\nClose and reopen Skills to try again."));
+            render_filter = false;
+        },
+    };
+    let opts: TgCreateOpts = tg_create_opts();
+    opts.theme = theme;
+    opts.color_enabled = color_enabled;
+    opts.size = 1;
+    opts.empty_view = Option::Some(empty_view);
+    opts.no_match_view = Option::Some(tg_s("No skills found"));
+    opts.render_filter = render_filter;
+    return tg_create(opts, 0, tg_s("Skills"), tg_s("Search"), options);
+}
+
+fn tg_skill_empty_lines(load: TgSkillLoad) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match load {
+        TgSkillLoad::TgLoading => {
+            out.push(tg_s("Loading skills…"));
+        },
+        TgSkillLoad::TgFailed(message) => {
+            out.push(tg_s("Could not load skills"));
+            out.push(message);
+            out.push(tg_s("Close and reopen Skills to try again."));
+        },
+        TgSkillLoad::TgLoaded(skills) => {
+            if len(skills) == 0 {
+                out.push(tg_s("No skills available"));
+            };
+        },
+    };
+    return out;
+}
+
+fn tg_skill_no_match() -> Str {
+    return tg_s("No skills found");
+}
+
+// ---------- DialogMcp ----------
+
+fn tg_mcp_status_label(loading: bool, server: &TgMcpServer) -> Str {
+    if loading || str_equal(server.status, tg_s("pending")) {
+        return tg_s("Connecting …");
+    };
+    if str_equal(server.status, tg_s("connected")) {
+        return tg_s("Connected ✓");
+    };
+    if str_equal(server.status, tg_s("failed")) {
+        return tg_s("Failed !");
+    };
+    if str_equal(server.status, tg_s("needs_auth")) {
+        return tg_s("Sign in required →");
+    };
+    return tg_s("Disabled ○");
+}
+
+fn tg_mcp_toggle_title(server: Option<TgMcpServer>) -> Str {
+    return match server {
+        Option::Some(s) => {
+            if str_equal(s.status, tg_s("connected")) {
+                tg_s("disconnect")
+            } else if str_equal(s.status, tg_s("failed")) {
+                tg_s("retry")
+            } else if str_equal(s.status, tg_s("needs_auth")) {
+                tg_s("sign in")
+            } else {
+                tg_s("connect")
+            }
+        },
+        Option::None => { tg_s("connect") },
+    };
+}
+
+fn tg_find_server(servers: &Vec<TgMcpServer>, name: Str) -> Option<TgMcpServer> {
+    let i: i64 = 0;
+    while i < len(servers) {
+        if str_equal(servers[i].name, name) {
+            return Option::Some(servers[i]);
+        };
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn tg_mcp_footer_actions(servers: &Vec<TgMcpServer>, focused: Option<Str>) -> Vec<TgAction> {
+    let server: Option<TgMcpServer> = Option::None;
+    match focused {
+        Option::Some(name) => {
+            server = tg_find_server(&servers, name);
+        },
+        Option::None => {
+            if len(servers) > 0 {
+                server = Option::Some(servers[0]);
+            };
+        },
+    };
+    let out: Vec<TgAction> = Vec::new();
+    out.push(tg_action(tg_mcp_toggle_title(server), tg_s("space")));
+    match server {
+        Option::Some(s) => {
+            match s.error {
+                Option::Some(_) => {
+                    out.push(tg_action(tg_s("view error"), tg_s("enter")));
+                },
+                Option::None => {},
+            }
+        },
+        Option::None => {},
+    };
+    return out;
+}
+
+// OCaml String compare: byte-wise lexicographic, shorter
+// prefix is smaller.
+fn tg_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = tg_min_i64(a.len as i64, b.len as i64);
+    let i: i64 = 0;
+    while i < n {
+        let x: i64 = tg_byte(a, i);
+        let y: i64 = tg_byte(b, i);
+        if x != y {
+            return x - y;
+        };
+        i = i + 1;
+    }
+    return (a.len as i64) - (b.len as i64);
+}
+
+fn tg_mcp_dialog(theme: Option<TgTheme>, color_enabled: Option<bool>, initial: Option<Str>, loading: &Vec<Str>, servers_in: &Vec<TgMcpServer>) -> TgDialog {
+    // List.stable_sort by name (stable insertion sort).
+    let servers: Vec<TgMcpServer> = Vec::new();
+    let i: i64 = 0;
+    while i < len(servers_in) {
+        servers.push(servers_in[i]);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(servers) {
+        let cur: TgMcpServer = servers[a];
+        let b: i64 = a - 1;
+        while b >= 0 && tg_str_compare(servers[b].name, cur.name) > 0 {
+            servers[b + 1] = servers[b];
+            b = b - 1;
+        }
+        servers[b + 1] = cur;
+        a = a + 1;
+    }
+    let options: Vec<TgItem> = Vec::new();
+    let j: i64 = 0;
+    while j < len(servers) {
+        let server: TgMcpServer = servers[j];
+        let is_loading: bool = false;
+        let k: i64 = 0;
+        while k < len(loading) {
+            if str_equal(loading[k], server.name) {
+                is_loading = true;
+            };
+            k = k + 1;
+        }
+        let item: TgItem = tg_make_item(server.name, server.name);
+        item.footer = Option::Some(tg_mcp_status_label(is_loading, &server));
+        options.push(item);
+        j = j + 1;
+    }
+    let opts: TgCreateOpts = tg_create_opts();
+    opts.theme = theme;
+    opts.color_enabled = color_enabled;
+    opts.current = initial;
+    opts.search_in_title = true;
+    opts.footer_actions = tg_mcp_footer_actions(&servers, initial);
+    return tg_create(opts, 0, tg_s("MCP servers"), tg_s("Search MCP servers"), options);
+}
+
+enum TgMcpSelect {
+    TgMcpSignIn(Str),
+    TgMcpDetail(TgMcpServer),
+    TgMcpNothing,
+}
+
+fn tg_mcp_select(servers: &Vec<TgMcpServer>, name: Str) -> TgMcpSelect {
+    return match tg_find_server(&servers, name) {
+        Option::None => { TgMcpSelect::TgMcpNothing },
+        Option::Some(server) => {
+            if str_equal(server.status, tg_s("needs_auth")) {
+                match server.integration_id {
+                    Option::Some(integration) => { TgMcpSelect::TgMcpSignIn(integration) },
+                    Option::None => {
+                        match server.error {
+                            Option::Some(_) => { TgMcpSelect::TgMcpDetail(server) },
+                            Option::None => { TgMcpSelect::TgMcpNothing },
+                        }
+                    },
+                }
+            } else if str_equal(server.status, tg_s("failed")) {
+                match server.error {
+                    Option::Some(_) => { TgMcpSelect::TgMcpDetail(server) },
+                    Option::None => { TgMcpSelect::TgMcpNothing },
+                }
+            } else {
+                TgMcpSelect::TgMcpNothing
+            }
+        },
+    };
+}
+
+// ---------- DialogConfig (Settings) ----------
+
+enum TgSettingValue {
+    TgSBool(bool),
+    TgSString(Str),
+    TgSNumber(u64),
+}
+
+fn tg_snumber(v: f64) -> TgSettingValue {
+    return TgSettingValue::TgSNumber(f64_to_bits(v));
+}
+
+enum TgFormatKind {
+    TgFmtNone,
+    TgFmt2f,
+    TgFmtGMs,
+    TgFmtPct,
+}
+
+struct TgSetting {
+    title: Str,
+    category: Str,
+    path: Vec<Str>,
+    description: Str,
+    default: TgSettingValue,
+    rich_media_default: Option<TgSettingValue>,
+    values: Option<Vec<TgSettingValue>>,
+    labels: Option<Vec<Str>>,
+    step_bits: Option<u64>,
+    min_bits: Option<u64>,
+    max_bits: Option<u64>,
+    format: TgFormatKind,
+    keywords: Vec<Str>,
+    opens_picker: bool,
+}
+
+fn tg_setting_full(title: Str, category: Str, path: Vec<Str>, description: Str, default: TgSettingValue, rich_media_default: Option<TgSettingValue>, values: Option<Vec<TgSettingValue>>, labels: Option<Vec<Str>>, step_bits: Option<u64>, min_bits: Option<u64>, max_bits: Option<u64>, format: TgFormatKind, keywords: Vec<Str>, opens_picker: bool) -> TgSetting {
+    return TgSetting {
+        title: title,
+        category: category,
+        path: path,
+        description: description,
+        default: default,
+        rich_media_default: rich_media_default,
+        values: values,
+        labels: labels,
+        step_bits: step_bits,
+        min_bits: min_bits,
+        max_bits: max_bits,
+        format: format,
+        keywords: keywords,
+        opens_picker: opens_picker,
+    };
+}
+
+// setting constructor with OCaml defaults (keywords [],
+// opens_picker false, optionals None).
+fn tg_setting(title: Str, category: Str, path: Vec<Str>, description: Str, default: TgSettingValue) -> TgSetting {
+    return tg_setting_full(title, category, path, description, default, Option::None, Option::None, Option::None, Option::None, Option::None, Option::None, TgFormatKind::TgFmtNone, tg_str_list0(), false);
+}
+
+fn tg_bool_values() -> Vec<TgSettingValue> {
+    let v: Vec<TgSettingValue> = Vec::new();
+    v.push(TgSettingValue::TgSBool(false));
+    v.push(TgSettingValue::TgSBool(true));
+    return v;
+}
+
+fn tg_bool_labels() -> Vec<Str> {
+    return tg_str_list2("off", "on");
+}
+
+fn tg_strings(values: Vec<Str>) -> Vec<TgSettingValue> {
+    let out: Vec<TgSettingValue> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(TgSettingValue::TgSString(values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Settings registry data: one record per setting, fields
+// separated by ~, records by ^, lists by ;, values tagged
+// b:/s:/n:(f64 bits). Generated verbatim from the registry
+// in lib/tui_dialogs.ml; the differential dump of every
+// field guards transcription. Data encoding keeps the
+// generated SA small enough for the 120s build cap.
+fn tg_settings_data() -> Str {
+    let s: Str = tg_s("Theme~Appearance~theme;name~Color theme used across the interface~s:opencode~-~-~-~-~-~-~0~color scheme;colors~1^Color mode~Appearance~theme;mode~Dark or light variant, or follow the system~s:system~-~s:system;s:dark;s:light~-~-~-~-~0~dark mode;light mode;system theme~0^Animations~Appearance~animations~Whether spinners and transitions animate~b:0~-~b:0;b:1~off;on~-~-~-~0~motion;effects~0^Sidebar~S");
+    s = str_cat(s, tg_s("ession~session;sidebar~Whether the sidebar shows when there is room~s:auto~-~s:hide;s:auto~-~-~-~-~0~side panel~0^Scrollbar~Session~session;scrollbar~Whether a scrollbar is shown next to the chat~b:0~-~b:0;b:1~off;on~-~-~-~0~scroll bar~0^Scroll on send~Session~session;submit_scroll~Whether sending a prompt jumps to the latest message~s:bottom~-~s:bottom;s:keep~jump to latest;keep position~-~-~-~0~"));
+    s = str_cat(s, tg_s("submit;scroll position;jump to latest;follow~0^Thinking~Session~session;thinking~Whether model thinking is shown in the chat~s:hide~-~s:hide;s:show~-~-~-~-~0~reasoning;chain of thought~0^Markdown~Session~session;markdown~Whether chat markdown is rendered or shown as source~s:rendered~-~s:source;s:rendered~-~-~-~-~0~syntax;concealment;rendering~0^Tool grouping~Session~session;grouping~Whether conse"));
+    s = str_cat(s, tg_s("cutive reads and searches are grouped~s:auto~-~s:none;s:auto~-~-~-~-~0~transcript;messages;reads;searches~0^Verbosity~Session~session;verbosity~How much tool activity is shown in the chat~s:low~-~s:low;s:medium;s:high~-~-~-~-~0~detail;activity;summary;transcript~0^Transcript images~Session~session;image_preview~Whether images are shown in the chat~b:0~b:1~b:0;b:1~off;on~-~-~-~0~attachments;images;"));
+    s = str_cat(s, tg_s("tool output~0^TPS~Session~session;tps~Whether tokens per second are shown for responses~b:1~-~b:0;b:1~off;on~-~-~-~0~tokens per second;throughput~0^New session location~Session~session;new_location~Directory new sessions start in~s:launch~-~s:launch;s:inherit~launch directory;active session~-~-~-~0~directory;cwd;inherit~0^Permissions~Session~session;permissions~Whether permission requests ask you "));
+    s = str_cat(s, tg_s("or auto accept~s:prompt~-~s:prompt;s:autoaccept~prompt;auto accept~-~-~-~0~approve;accept;permission requests~0^Mode~Tabs~tabs;mode~Whether sessions open in tabs~s:auto~-~s:off;s:on;s:auto~-~-~-~-~0~~0^Scope~Tabs~tabs;scope~Whether tabs are per directory or shared everywhere~s:cwd~-~s:cwd;s:global~current directory;global~-~-~-~0~~0^Layout~Tabs~tabs;layout~Whether tabs run along the top or down th"));
+    s = str_cat(s, tg_s("e side~s:horizontal~-~s:horizontal;s:vertical~-~-~-~-~0~sidebar;orientation;left~0^Indicators~Tabs~tabs;indicators~Whether tabs show status icons or always numbers~s:status~-~s:status;s:numbers~status icons;always show numbers~-~-~-~0~tab numbers;number mode;status icons~0^Layout~Diffs~diffs;view~Whether diffs are side by side or in one column~s:auto~-~s:auto;s:split;s:unified~-~-~-~-~0~diff layou"));
+    s = str_cat(s, tg_s("t;split diff;unified diff~0^Wrapping~Diffs~diffs;wrap~Whether long lines in diffs wrap~s:word~-~s:none;s:word~-~-~-~-~0~diff wrap;word wrap;line wrap~0^File tree~Diffs~diffs;tree~Whether a file tree is shown next to diffs~b:1~-~b:0;b:1~off;on~-~-~-~0~diff files~0^Single patch~Diffs~diffs;single~Whether diffs show one file at a time~b:0~-~b:0;b:1~off;on~-~-~-~0~one file;selected file~0^Scroll speed"));
+    s = str_cat(s, tg_s("~Input~scroll;speed~How far each scroll step moves~n:4613937818241073152~-~-~-~4598175219545276416~4598175219545276416~4621819117588971520~1~scrolling~0^Acceleration~Input~scroll;acceleration~Whether scrolling speeds up the faster you scroll~b:0~-~b:0;b:1~off;on~-~-~-~0~scroll acceleration~0^Mouse~Input~mouse~Whether the interface responds to the mouse~b:1~-~b:0;b:1~off;on~-~-~-~0~mouse capture~0^"));
+    s = str_cat(s, tg_s("Editor context~Input~prompt;editor~Whether your editor's selection is added to prompts~b:1~-~b:0;b:1~off;on~-~-~-~0~file context;prompt context;editor selection~0^Large pastes~Input~prompt;paste~Whether large pastes are summarized or shown in full~s:compact~-~s:compact;s:full~-~-~-~-~0~paste summary;clipboard;pasted content~0^Image previews~Input~prompt;image_preview~Whether attached images are pr"));
+    s = str_cat(s, tg_s("eviewed in the prompt~b:0~b:1~b:0;b:1~off;on~-~-~-~0~attachments;clipboard;images;prompt~0^Shortcut hints~Input~prompt;hints~Whether agent and command shortcuts are shown under the prompt~b:1~-~b:0;b:1~off;on~-~-~-~0~footer hints;keybind hints;tab agents;ctrl+p commands;prompt~0^Leader timeout~Input~leader;timeout~How long the leader key waits for the next key~n:4656510908468559872~-~-~-~464300010"));
+    s = str_cat(s, tg_s("9586448384~4643000109586448384~4666723172467343360~2~leader key;shortcut timeout~0^Notifications~Alerts~attention;notifications~Whether to notify when a session needs attention~b:0~-~b:0;b:1~off;on~-~-~-~0~system notifications;desktop notifications;alerts~0^Sounds~Alerts~attention;sound~Whether a sound plays when a session needs attention~b:0~-~b:0;b:1~off;on~-~-~-~0~audio;sound effects;alerts~0^V"));
+    s = str_cat(s, tg_s("olume~Alerts~attention;volume~Volume of alert sounds~n:4600877379321698714~-~-~-~4591870180066957722~0~4607182418800017408~3~sound volume;audio volume~0^Release highlights~Alerts~highlights~Whether release highlights are shown after an update~b:1~-~b:0;b:1~off;on~-~-~-~0~what's new;changelog;release notes~0^Window title~Terminal~terminal;title~Whether the window title shows the current session~b:1"));
+    s = str_cat(s, tg_s("~-~b:0;b:1~off;on~-~-~-~0~terminal title;tab title~0^Copy behavior~Terminal~terminal;copy~Whether selecting text copies it~s:select~-~s:manual;s:select~-~-~-~-~0~selection;clipboard~0^Developer tools~Debug~debug;devtools~Whether the developer tools bar is shown~b:0~-~b:0;b:1~off;on~-~-~-~0~debug bar;developer tools~0"));
+    return s;
+}
+fn tg_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= (s.len as i64) {
+        if i == (s.len as i64) || tg_byte(s, i) == sep {
+            out.push(str_sub(s, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_parse_u64(s: Str) -> u64 {
+    let v: u64 = 0;
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        v = v * 10 + ((tg_byte(s, i) - 48) as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn tg_parse_value(s: Str) -> TgSettingValue {
+    let tag: i64 = tg_byte(s, 0);
+    let rest: Str = str_sub(s, 2, s.len - 2);
+    if tag == 98 {
+        return TgSettingValue::TgSBool(str_equal(rest, tg_s("1")));
+    };
+    if tag == 110 {
+        return TgSettingValue::TgSNumber(tg_parse_u64(rest));
+    };
+    return TgSettingValue::TgSString(rest);
+}
+
+fn tg_parse_opt_value(s: Str) -> Option<TgSettingValue> {
+    if str_equal(s, tg_s("-")) {
+        return Option::None;
+    };
+    return Option::Some(tg_parse_value(s));
+}
+
+fn tg_parse_opt_bits(s: Str) -> Option<u64> {
+    if str_equal(s, tg_s("-")) {
+        return Option::None;
+    };
+    return Option::Some(tg_parse_u64(s));
+}
+
+fn tg_parse_values(s: Str) -> Option<Vec<TgSettingValue>> {
+    if str_equal(s, tg_s("-")) {
+        return Option::None;
+    };
+    let parts: Vec<Str> = tg_split(s, 59);
+    let out: Vec<TgSettingValue> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(tg_parse_value(parts[i]));
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+fn tg_parse_labels(s: Str) -> Option<Vec<Str>> {
+    if str_equal(s, tg_s("-")) {
+        return Option::None;
+    };
+    return Option::Some(tg_split(s, 59));
+}
+
+fn tg_parse_format(s: Str) -> TgFormatKind {
+    if str_equal(s, tg_s("1")) {
+        return TgFormatKind::TgFmt2f;
+    };
+    if str_equal(s, tg_s("2")) {
+        return TgFormatKind::TgFmtGMs;
+    };
+    if str_equal(s, tg_s("3")) {
+        return TgFormatKind::TgFmtPct;
+    };
+    return TgFormatKind::TgFmtNone;
+}
+
+fn tg_parse_setting(record: Str) -> TgSetting {
+    let f: Vec<Str> = tg_split(record, 126);
+    let keywords: Vec<Str> = tg_str_list0();
+    if f[12].len > 0 {
+        keywords = tg_split(f[12], 59);
+    };
+    return tg_setting_full(
+        f[0],
+        f[1],
+        tg_split(f[2], 59),
+        f[3],
+        tg_parse_value(f[4]),
+        tg_parse_opt_value(f[5]),
+        tg_parse_values(f[6]),
+        tg_parse_labels(f[7]),
+        tg_parse_opt_bits(f[8]),
+        tg_parse_opt_bits(f[9]),
+        tg_parse_opt_bits(f[10]),
+        tg_parse_format(f[11]),
+        keywords,
+        str_equal(f[13], tg_s("1")));
+}
+
+// dialog-config.tsx settings registry, verbatim order.
+fn tg_settings() -> Vec<TgSetting> {
+    let records: Vec<Str> = tg_split(tg_settings_data(), 94);
+    let out: Vec<TgSetting> = Vec::new();
+    let i: i64 = 0;
+    while i < len(records) {
+        out.push(tg_parse_setting(records[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_setting_id(setting: &TgSetting) -> Str {
+    return tg_join(&setting.path, tg_s("."));
+}
+
+fn tg_setting_value(rich_media: bool, stored: Option<TgSettingValue>, setting: &TgSetting) -> TgSettingValue {
+    return match stored {
+        Option::Some(value) => { value },
+        Option::None => {
+            if rich_media {
+                match setting.rich_media_default {
+                    Option::Some(value) => { value },
+                    Option::None => { setting.default },
+                }
+            } else {
+                setting.default
+            }
+        },
+    };
+}
+
+fn tg_value_equal(a: TgSettingValue, b: TgSettingValue) -> bool {
+    return match a {
+        TgSettingValue::TgSBool(x) => {
+            match b {
+                TgSettingValue::TgSBool(y) => { x == y },
+                _ => { false },
+            }
+        },
+        TgSettingValue::TgSString(x) => {
+            match b {
+                TgSettingValue::TgSString(y) => { str_equal(x, y) },
+                _ => { false },
+            }
+        },
+        TgSettingValue::TgSNumber(x) => {
+            match b {
+                TgSettingValue::TgSNumber(y) => {
+                    // OCaml float = : NaN != NaN, -0. = 0.
+                    let fx: f64 = f64_from_bits(x);
+                    let fy: f64 = f64_from_bits(y);
+                    fx == fy
+                },
+                _ => { false },
+            }
+        },
+    };
+}
+
+// Printf "%.2f": exact round-half-even via scaled integer
+// (tdf_round_scaled_int); inf/nan spelled as C printf.
+fn tdbn_divmod_small(b: &Vec<u64>, d: u64) -> u64 {
+    let rem: u64 = 0;
+    let i: i64 = len(b) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | b[i];
+        b[i] = cur / d;
+        rem = cur % d;
+        i = i - 1;
+    }
+    return rem;
+}
+
+fn tdbn_to_str(b: &Vec<u64>) -> Str {
+    if tdbn_is_zero(b) {
+        return tg_s("0");
+    };
+    let work: Vec<u64> = tdbn_copy(b);
+    let chunks: Vec<u64> = Vec::new();
+    while tdbn_is_zero(&work) == false {
+        chunks.push(tdbn_divmod_small(&work, 1000000000));
+    }
+    let out: Str = tgd_i64_str(chunks[len(chunks) - 1] as i64);
+    let i: i64 = len(chunks) - 2;
+    while i >= 0 {
+        let part: Str = tgd_i64_str(chunks[i] as i64);
+        while part.len < 9 {
+            part = str_cat(tg_s("0"), part);
+        }
+        out = str_cat(out, part);
+        i = i - 1;
+    }
+    return out;
+}
+
+// Double a non-negative decimal digit string.
+fn tg_double_digits(digits: Str) -> Str {
+    let out: Str = str_empty();
+    let carry: i64 = 0;
+    let i: i64 = (digits.len as i64) - 1;
+    while i >= 0 {
+        let v: i64 = (tg_byte(digits, i) - 48) * 2 + carry;
+        carry = v / 10;
+        out = str_cat(tgd_i64_str(v % 10), out);
+        i = i - 1;
+    }
+    if carry > 0 {
+        out = str_cat(tg_s("1"), out);
+    };
+    return out;
+}
+
+fn tg_format_2f(value: f64) -> Str {
+    let bits: u64 = f64_to_bits(value);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg {
+                return tg_s("-nan");
+            };
+            return tg_s("nan");
+        };
+        if neg {
+            return tg_s("-inf");
+        };
+        return tg_s("inf");
+    };
+    let a: f64 = value;
+    if neg {
+        a = 0.0 - value;
+    };
+    // Exact round-half-even of a*100 as a bignum decimal
+    // string (a = m * 2^e, so a*100 = m*25 * 2^(e+2)).
+    let parts: TgFParts = tdf_f64_parts(a);
+    let scaled: u64 = parts.m * 25;
+    let shift: i64 = parts.e + 2;
+    // Decimal-string scaling: native bignum shl dropped the
+    // carry limb and a >=64 shift was masked, so avoid both.
+    let digits: Str = tg_s("0");
+    if shift >= 0 {
+        digits = tgd_i64_str(scaled as i64);
+        let k: i64 = 0;
+        while k < shift {
+            digits = tg_double_digits(digits);
+            k = k + 1;
+        }
+    } else {
+        let sh: i64 = 0 - shift;
+        if sh < 64 {
+            let q: u64 = scaled >> (sh as u64);
+            let dropped: u64 = scaled & ((1 << (sh as u64)) - 1);
+            let halfway: u64 = 1 << ((sh - 1) as u64);
+            if dropped > halfway || (dropped == halfway && q % 2 == 1) {
+                q = q + 1;
+            };
+            digits = tgd_i64_str(q as i64);
+        };
+    };
+    while digits.len < 3 {
+        digits = str_cat(tg_s("0"), digits);
+    }
+    let out: Str = str_empty();
+    if neg {
+        out = tg_s("-");
+    };
+    out = str_cat(out, str_sub(digits, 0, digits.len - 2));
+    out = str_cat(out, tg_s("."));
+    out = str_cat(out, str_sub(digits, digits.len - 2, 2));
+    return out;
+}
+
+// Float.round: round half away from zero (to nearest,
+// ties away); int_of_float truncates toward zero.
+fn tg_round_int_of_float(v: f64) -> i64 {
+    // OCaml int_of_float overflow (huge/inf/nan) yields 0
+    // on this platform (probed via the volume setting).
+    if v != v || v >= 4611686018427387904.0 || v <= 0.0 - 4611686018427387904.0 {
+        return 0;
+    };
+    let r: f64 = v;
+    if v >= 0.0 {
+        let fl: f64 = (v as i64) as f64;
+        // v as i64 truncates; only exact for |v| < 2^63,
+        // which covers the volume setting domain (AD5).
+        if v - fl >= 0.5 {
+            r = fl + 1.0;
+        } else {
+            r = fl;
+        };
+    } else {
+        let ce: f64 = (v as i64) as f64;
+        if ce - v >= 0.5 {
+            r = ce - 1.0;
+        } else {
+            r = ce;
+        };
+    }
+    return r as i64;
+}
+
+fn tg_apply_format(format: TgFormatKind, value: TgSettingValue) -> Str {
+    return match format {
+        TgFormatKind::TgFmt2f => {
+            match value {
+                TgSettingValue::TgSNumber(bits) => { tg_format_2f(f64_from_bits(bits)) },
+                _ => { str_empty() },
+            }
+        },
+        TgFormatKind::TgFmtGMs => {
+            match value {
+                TgSettingValue::TgSNumber(bits) => { str_cat(tdf_format_g(f64_from_bits(bits)), tg_s(" ms")) },
+                _ => { str_empty() },
+            }
+        },
+        TgFormatKind::TgFmtPct => {
+            match value {
+                TgSettingValue::TgSNumber(bits) => {
+                    let v: f64 = f64_from_bits(bits);
+                    str_cat(tgd_i64_str(tg_round_int_of_float(v * 100.0)), tg_s("%"))
+                },
+                _ => { str_empty() },
+            }
+        },
+        TgFormatKind::TgFmtNone => { str_empty() },
+    };
+}
+
+fn tg_value_plain(value: TgSettingValue) -> Str {
+    return match value {
+        TgSettingValue::TgSBool(v) => {
+            if v {
+                tg_s("true")
+            } else {
+                tg_s("false")
+            }
+        },
+        TgSettingValue::TgSString(v) => { v },
+        TgSettingValue::TgSNumber(bits) => { tdf_format_g(f64_from_bits(bits)) },
+    };
+}
+
+fn tg_setting_display(stored: Option<TgSettingValue>, setting: &TgSetting) -> Str {
+    let current: TgSettingValue = tg_setting_value(false, stored, &setting);
+    let has_format: bool = match setting.format {
+        TgFormatKind::TgFmtNone => { false },
+        _ => { true },
+    };
+    if has_format {
+        return tg_apply_format(setting.format, current);
+    };
+    match setting.values {
+        Option::None => {
+            return tg_value_plain(current);
+        },
+        Option::Some(values) => {
+            let index: i64 = -1;
+            let i: i64 = 0;
+            while i < len(values) && index < 0 {
+                if tg_value_equal(values[i], current) {
+                    index = i;
+                };
+                i = i + 1;
+            }
+            if index < 0 {
+                return tg_value_plain(current);
+            };
+            match setting.labels {
+                Option::Some(labels) => {
+                    if index < len(labels) {
+                        return labels[index];
+                    };
+                    return tg_value_plain(current);
+                },
+                Option::None => {
+                    return tg_value_plain(current);
+                },
+            }
+        },
+    };
+}
+
+fn tgd_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let c: i64 = tg_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out.push((c + 32) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Float.min/max: NaN operand yields the other (OCaml
+// Float.min/max semantics).
+fn tg_float_min(a: f64, b: f64) -> f64 {
+    if a != a {
+        return a;
+    };
+    if b != b {
+        return b;
+    };
+    if a < b {
+        return a;
+    };
+    return b;
+}
+
+fn tg_float_max(a: f64, b: f64) -> f64 {
+    if a != a {
+        return a;
+    };
+    if b != b {
+        return b;
+    };
+    if a > b {
+        return a;
+    };
+    return b;
+}
+
+fn tg_setting_change(theme_names: Option<Vec<Str>>, stored: Option<TgSettingValue>, setting: &TgSetting, direction: i64) -> Option<TgSettingValue> {
+    let current: TgSettingValue = tg_setting_value(false, stored, &setting);
+    let choices: Option<Vec<TgSettingValue>> = setting.values;
+    if str_equal(tg_setting_id(&setting), tg_s("theme.name")) {
+        match theme_names {
+            Option::Some(names) => {
+                // List.sort by lowercase_ascii compare
+                // (not stable in OCaml; equal keys may
+                // reorder -- insertion sort here, AD6).
+                let sorted: Vec<Str> = Vec::new();
+                let i: i64 = 0;
+                while i < len(names) {
+                    sorted.push(names[i]);
+                    i = i + 1;
+                }
+                let a: i64 = 1;
+                while a < len(sorted) {
+                    let cur: Str = sorted[a];
+                    let b: i64 = a - 1;
+                    while b >= 0 && tg_str_compare(tgd_lowercase_ascii(sorted[b]), tgd_lowercase_ascii(cur)) > 0 {
+                        sorted[b + 1] = sorted[b];
+                        b = b - 1;
+                    }
+                    sorted[b + 1] = cur;
+                    a = a + 1;
+                }
+                choices = Option::Some(tg_strings(sorted));
+            },
+            Option::None => {
+                choices = Option::None;
+            },
+        }
+    };
+    match choices {
+        Option::Some(list) => {
+            let count: i64 = len(list);
+            if count == 0 {
+                return Option::None;
+            };
+            let index: i64 = -1;
+            let i: i64 = 0;
+            while i < count && index < 0 {
+                if tg_value_equal(list[i], current) {
+                    index = i;
+                };
+                i = i + 1;
+            }
+            // ((index + direction) mod count + count) mod count
+            let m: i64 = (index + direction) % count;
+            if m < 0 {
+                m = m + count;
+            };
+            let next: TgSettingValue = list[m];
+            if tg_value_equal(next, current) {
+                return Option::None;
+            };
+            return Option::Some(next);
+        },
+        Option::None => {
+            match current {
+                TgSettingValue::TgSNumber(bits) => {
+                    match setting.step_bits {
+                        Option::Some(step_bits) => {
+                            match setting.min_bits {
+                                Option::Some(min_bits) => {
+                                    match setting.max_bits {
+                                        Option::Some(max_bits) => {
+                                            // NaN value: OCaml
+                                            // value +. dir *. step
+                                            // quiets the NaN keeping
+                                            // sign+payload (nan is
+                                            // 7ff0..001, result
+                                            // 7ff8..001) and
+                                            // Float.min/max pass NaN
+                                            // through; next != value
+                                            // so it is always Some.
+                                            // SA f64 add canonicalizes
+                                            // the payload to 0, so
+                                            // mirror the bit result.
+                                            if ((bits >> 52) & 2047) == 2047
+                                                && (bits & 4503599627370495) != 0 {
+                                                return Option::Some(TgSettingValue::TgSNumber(bits | 2251799813685248));
+                                            };
+                                            let value: f64 = f64_from_bits(bits);
+                                            let step: f64 = f64_from_bits(step_bits);
+                                            let min_value: f64 = f64_from_bits(min_bits);
+                                            let max_value: f64 = f64_from_bits(max_bits);
+                                            let next: f64 = tg_float_min(max_value, tg_float_max(min_value, value + (direction as f64) * step));
+                                            if next == value {
+                                                return Option::None;
+                                            };
+                                            return Option::Some(tg_snumber(next));
+                                        },
+                                        Option::None => {
+                                            return Option::None;
+                                        },
+                                    }
+                                },
+                                Option::None => {
+                                    return Option::None;
+                                },
+                            }
+                        },
+                        Option::None => {
+                            return Option::None;
+                        },
+                    }
+                },
+                _ => {
+                    return Option::None;
+                },
+            }
+        },
+    };
+}
+
+struct TgStored {
+    id: Str,
+    value: Option<TgSettingValue>,
+}
+
+fn tg_stored_lookup(stored: &Vec<TgStored>, setting: &TgSetting) -> Option<TgSettingValue> {
+    let id: Str = tg_setting_id(&setting);
+    let i: i64 = 0;
+    while i < len(stored) {
+        if str_equal(stored[i].id, id) {
+            return stored[i].value;
+        };
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn tg_config_dialog(theme: Option<TgTheme>, color_enabled: Option<bool>, current: Option<Str>, selected_id_in: Option<Str>, new_designs: bool, stored: &Vec<TgStored>) -> TgDialog {
+    let selected_id: Option<Str> = selected_id_in;
+    match selected_id {
+        Option::Some(_) => {},
+        Option::None => {
+            selected_id = current;
+        },
+    };
+    let settings: Vec<TgSetting> = tg_settings();
+    let options: Vec<TgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(settings) {
+        let setting: TgSetting = settings[i];
+        let value: Str = tg_setting_display(tg_stored_lookup(&stored, &setting), &setting);
+        let footer: Str = value;
+        if new_designs {
+            let is_selected: bool = false;
+            match selected_id {
+                Option::Some(id) => {
+                    if str_equal(id, tg_setting_id(&setting)) {
+                        is_selected = true;
+                    };
+                },
+                Option::None => {},
+            };
+            if is_selected {
+                if str_equal(tg_setting_id(&setting), tg_s("theme.name")) {
+                    footer = str_cat(value, tg_s(" ↵"));
+                } else {
+                    footer = tg_cat3(tg_s("‹ "), value, tg_s(" ›"));
+                };
+            } else {
+                footer = tg_cat3(tg_s("  "), value, tg_s("  "));
+            };
+        };
+        let item: TgItem = tg_make_item(tgd_i64_str(i), setting.title);
+        item.category = Option::Some(setting.category);
+        item.search_text = tg_join(&setting.keywords, tg_s(" "));
+        item.footer = Option::Some(footer);
+        item.detail = Option::Some(setting.description);
+        options.push(item);
+        i = i + 1;
+    }
+    let current_index: Option<Str> = Option::None;
+    match current {
+        Option::Some(id) => {
+            let j: i64 = 0;
+            let found: bool = false;
+            while j < len(settings) && !found {
+                if str_equal(tg_setting_id(&settings[j]), id) {
+                    current_index = Option::Some(tgd_i64_str(j));
+                    found = true;
+                };
+                j = j + 1;
+            }
+        },
+        Option::None => {},
+    };
+    let opts: TgCreateOpts = tg_create_opts();
+    opts.theme = theme;
+    opts.color_enabled = color_enabled;
+    if !new_designs {
+        opts.current = current_index;
+    };
+    opts.filter_threshold_bits = f64_to_bits(0.7);
+    opts.search_in_title = true;
+    if !new_designs {
+        let actions: Vec<TgAction> = Vec::new();
+        actions.push(tg_action(tg_s("change"), tg_s("←/→")));
+        opts.footer_actions = actions;
+    };
+    let dialog: TgDialog = tg_create(opts, 0, tg_s("Settings"), tg_s("Search settings"), options);
+    // focusTarget=current in both designs
+    match current_index {
+        Option::None => {},
+        Option::Some(value) => {
+            let visible: Vec<TgItem> = tg_visible_options(&dialog);
+            let k: i64 = 0;
+            let found: bool = false;
+            while k < len(visible) && !found {
+                if str_equal(visible[k].value, value) {
+                    dialog.selected = k;
+                    dialog.navigated = true;
+                    found = true;
+                };
+                k = k + 1;
+            }
+        },
+    };
+    return dialog;
+}
+
+// ---------- DialogSessionRename ----------
+
+fn tg_rename_title() -> Str {
+    return tg_s("Rename session");
+}
+
+fn tg_rename_placeholder() -> Str {
+    return tg_s("Session title");
+}
+
+// String.trim: strips ' ', '\012', '\n', '\r', '\t'.
+fn tg_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    let stop: i64 = s.len as i64;
+    while start < stop && tg_is_trim_byte(tg_byte(s, start)) {
+        start = start + 1;
+    }
+    while stop > start && tg_is_trim_byte(tg_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(s, start as u64, (stop - start) as u64);
+}
+
+fn tg_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn tg_rename_confirm(value: Str) -> Option<Str> {
+    let title: Str = tg_trim(value);
+    if title.len == 0 {
+        return Option::None;
+    };
+    return Option::Some(title);
+}
+
+fn tg_rename_error(message: Str) -> Str {
+    return str_cat(tg_s("Failed to rename session: "), message);
+}
+
+// ---------- DialogUsage ----------
+
+fn tg_usage_title() -> Str {
+    return tg_s("Usage");
+}
+
+fn tg_usage_loading() -> Str {
+    return tg_s("Loading…");
+}
+
+fn tg_usage_no_limits(model_name: Str) -> Str {
+    return tg_cat3(tg_s("No limits apply to "), model_name, tg_s("."));
+}
+
+struct TgUsageRow {
+    usage_value: Str,
+    usage_title: Str,
+    usage_category: Option<Str>,
+    usage_description: Option<Str>,
+    usage_footer: Option<Str>,
+    usage_footer_danger: bool,
+    usage_footer_selected_only: bool,
+}
+
+fn tg_usage_row(value: Str, title: Str) -> TgUsageRow {
+    return TgUsageRow {
+        usage_value: value,
+        usage_title: title,
+        usage_category: Option::None,
+        usage_description: Option::None,
+        usage_footer: Option::None,
+        usage_footer_danger: false,
+        usage_footer_selected_only: false,
+    };
+}
+
+struct TgUsageLimits {
+    description: Str,
+    rows: Vec<TgUsageRow>,
+}
+
+enum TgUsageView {
+    TgUsageLoadingView,
+    TgUsageSignedOutView,
+    TgUsageLimitsView(TgUsageLimits),
+    TgUsageLinesView(Vec<Str>),
+}
+
+fn tg_usage_signed_out_text() -> Str {
+    return tg_s("Sign in to OpenCode Console with /connect to see your workspace's usage limits.");
+}
+
+fn tg_usage_empty_text() -> Str {
+    return tg_s("No limits apply to your models. Paid models stop only if the workspace runs out of credits.");
+}
+
+fn tg_usage_dialog(theme: Option<TgTheme>, color_enabled: Option<bool>, description: Str, rows: &Vec<TgUsageRow>) -> TgDialog {
+    let options: Vec<TgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        let row: TgUsageRow = rows[i];
+        let item: TgItem = tg_make_item(row.usage_value, row.usage_title);
+        item.category = row.usage_category;
+        item.description = row.usage_description;
+        item.footer = row.usage_footer;
+        item.footer_danger = row.usage_footer_danger;
+        item.footer_selected_only = row.usage_footer_selected_only;
+        options.push(item);
+        i = i + 1;
+    }
+    let opts: TgCreateOpts = tg_create_opts();
+    opts.theme = theme;
+    opts.color_enabled = color_enabled;
+    if description.len > 0 {
+        opts.description = Option::Some(description);
+    };
+    opts.empty_view = Option::Some(tg_usage_empty_text());
+    return tg_create(opts, 0, tg_usage_title(), tg_s("Search models"), options);
+}
+
+struct TgLimitTriple {
+    spent: Str,
+    budget: Str,
+    scope: Str,
+}
+
+struct TgUsageModelDetail {
+    model_name: Str,
+    left: Option<Str>,
+    resets: Option<Str>,
+    short: bool,
+    reached: bool,
+    limits: Vec<TgLimitTriple>,
+}
+
+// ---------- info panel rendering ----------
+
+struct TgPanel {
+    title: Str,
+    close_label: Str,
+    lines: Vec<Str>,
+    muted_lines: Vec<i64>,
+    footer_actions: Vec<TgAction>,
+    footer_secondary: i64,
+    size: i64,
+    new_designs: bool,
+    theme: TgTheme,
+    color_enabled: bool,
+}
+
+fn tg_make_panel(title: Str, lines: Vec<Str>) -> TgPanel {
+    let actions: Vec<TgAction> = Vec::new();
+    let muted: Vec<i64> = Vec::new();
+    return TgPanel {
+        title: title,
+        close_label: tg_s("esc"),
+        lines: lines,
+        muted_lines: muted,
+        footer_actions: actions,
+        footer_secondary: 0,
+        size: 0,
+        new_designs: true,
+        theme: tg_theme_default(),
+        color_enabled: true,
+    };
+}
+
+fn tg_help_panel(theme: Option<TgTheme>, color_enabled: Option<bool>, palette_shortcut: Str) -> TgPanel {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(tg_help_text(palette_shortcut));
+    let panel: TgPanel = tg_make_panel(tg_help_title(), lines);
+    panel.close_label = tg_help_close_label();
+    panel.footer_actions.push(tg_action(tg_s("ok"), tg_s("enter")));
+    tg_panel_apply_theme(&panel, theme, color_enabled);
+    return panel;
+}
+
+fn tg_panel_apply_theme(panel: &TgPanel, theme: Option<TgTheme>, color_enabled: Option<bool>) {
+    match theme {
+        Option::Some(t) => {
+            panel.theme = t;
+        },
+        Option::None => {},
+    };
+    match color_enabled {
+        Option::Some(v) => {
+            panel.color_enabled = v;
+        },
+        Option::None => {},
+    };
+}
+
+fn tg_status_panel(theme: Option<TgTheme>, color_enabled: Option<bool>, servers: &Vec<TgMcpServer>) -> TgPanel {
+    let panel: TgPanel = tg_make_panel(tg_status_title(), tg_status_lines(&servers));
+    tg_panel_apply_theme(&panel, theme, color_enabled);
+    return panel;
+}
+
+fn tg_debug_panel(theme: Option<TgTheme>, color_enabled: Option<bool>, new_designs: bool, copied: bool, entries: &Vec<TgDebugEntry>) -> TgPanel {
+    let panel: TgPanel = tg_make_panel(tg_debug_title(), tg_debug_lines(&entries));
+    panel.size = 1;
+    panel.footer_actions.push(tg_debug_footer_action(new_designs, copied));
+    tg_panel_apply_theme(&panel, theme, color_enabled);
+    return panel;
+}
+
+fn tg_usage_panel(theme: Option<TgTheme>, color_enabled: Option<bool>, lines: Vec<Str>) -> TgPanel {
+    let panel: TgPanel = tg_make_panel(tg_usage_title(), lines);
+    tg_panel_apply_theme(&panel, theme, color_enabled);
+    return panel;
+}
+
+struct TgSeg {
+    w: i64,
+    text: Str,
+}
+
+fn tg_dialog_line(panel: &TgPanel, width: i64, box_width: i64, left: i64, segments: Vec<TgSeg>) -> Str {
+    let rendered: Str = str_empty();
+    let visible: i64 = 0;
+    let i: i64 = 0;
+    while i < len(segments) {
+        rendered = str_cat(rendered, segments[i].text);
+        visible = visible + segments[i].w;
+        i = i + 1;
+    }
+    let bg: TgColor = panel.theme.dialog_background_base;
+    return tg_cat3(
+        tg_spaces(left),
+        rendered,
+        str_cat(
+            tg_style(panel.color_enabled, Option::None, Option::Some(bg), false, tg_spaces(tg_max_i64(0, box_width - visible))),
+            tg_spaces(tg_max_i64(0, width - left - box_width))));
+}
+
+fn tg_seg(w: i64, text: Str) -> TgSeg {
+    return TgSeg { w: w, text: text };
+}
+
+fn tg_render_panel_lines(width_in: i64, height_in: i64, panel: TgPanel) -> Vec<Str> {
+    let theme: TgTheme = panel.theme;
+    let width: i64 = tg_max_i64(1, width_in);
+    let height: i64 = tg_max_i64(1, height_in);
+    let box_width: i64 = tg_min_i64(tg_dialog_width(panel.size), tg_max_i64(1, width - 2));
+    let left: i64 = tg_max_i64(0, (width - box_width) / 2);
+    // ceil(height / 4)
+    let top: i64 = (height + 3) / 4;
+    let bg: TgColor = theme.dialog_background_base;
+    let blank: Str = tg_spaces(width);
+    let inset: i64 = tg_dialog_inset();
+    // header
+    let inner: i64 = box_width - inset * 2;
+    let shown: Str = tg_truncate(tg_max_i64(0, inner - (panel.close_label.len as i64) - 1), panel.title);
+    let gap: i64 = tg_max_i64(1, inner - tg_text_width(shown) - (panel.close_label.len as i64));
+    let header_segs: Vec<TgSeg> = Vec::new();
+    header_segs.push(tg_seg(inset, tg_style(panel.color_enabled, Option::None, Option::Some(bg), false, tg_spaces(inset))));
+    header_segs.push(tg_seg(tg_text_width(shown), tg_style(panel.color_enabled, Option::Some(theme.text_base), Option::Some(bg), !panel.new_designs, shown)));
+    header_segs.push(tg_seg(gap, tg_style(panel.color_enabled, Option::None, Option::Some(bg), false, tg_spaces(gap))));
+    header_segs.push(tg_seg(panel.close_label.len as i64, tg_style(panel.color_enabled, Option::Some(theme.text_muted), Option::Some(bg), false, panel.close_label)));
+    let header: Str = tg_dialog_line(&panel, width, box_width, left, header_segs);
+    // body
+    let body: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(panel.lines) {
+        let visible: Str = tg_truncate(box_width - inset * 2, panel.lines[i]);
+        let fg: TgColor = theme.text_base;
+        let m: i64 = 0;
+        while m < len(panel.muted_lines) {
+            if panel.muted_lines[m] == i {
+                fg = theme.text_muted;
+            };
+            m = m + 1;
+        }
+        let segs: Vec<TgSeg> = Vec::new();
+        segs.push(tg_seg(inset, tg_style(panel.color_enabled, Option::None, Option::Some(bg), false, tg_spaces(inset))));
+        segs.push(tg_seg(tg_text_width(visible), tg_style(panel.color_enabled, Option::Some(fg), Option::Some(bg), false, visible)));
+        body.push(tg_dialog_line(&panel, width, box_width, left, segs));
+        i = i + 1;
+    }
+    // footer
+    let footer: Vec<Str> = Vec::new();
+    if len(panel.footer_actions) > 0 {
+        let band_bg: TgColor = bg;
+        if panel.new_designs {
+            band_bg = theme.dialog_background_raised_high;
+        };
+        let cells: Vec<TgFooterCell> = tg_footer_cells(panel.new_designs, 0, box_width, width, panel.footer_secondary, &panel.footer_actions);
+        let rows: i64 = 1;
+        let c: i64 = 0;
+        while c < len(cells) {
+            rows = tg_max_i64(rows, cells[c].row + 1);
+            c = c + 1;
+        }
+        let pad: i64 = 0;
+        if panel.new_designs {
+            pad = 1;
+        };
+        let empty_segs: Vec<TgSeg> = Vec::new();
+        footer.push(tg_dialog_line(&panel, width, box_width, left, empty_segs));
+        let row: i64 = 0;
+        while row < rows {
+            // row cells sorted by x (stable insertion sort)
+            let row_cells: Vec<TgFooterCell> = Vec::new();
+            let k: i64 = 0;
+            while k < len(cells) {
+                if cells[k].row == row {
+                    row_cells.push(cells[k]);
+                };
+                k = k + 1;
+            }
+            let a: i64 = 1;
+            while a < len(row_cells) {
+                let cur: TgFooterCell = row_cells[a];
+                let b: i64 = a - 1;
+                while b >= 0 && row_cells[b].x > cur.x {
+                    row_cells[b + 1] = row_cells[b];
+                    b = b - 1;
+                }
+                row_cells[b + 1] = cur;
+                a = a + 1;
+            }
+            let segments: Vec<TgSeg> = Vec::new();
+            let cursor: i64 = 0;
+            let q: i64 = 0;
+            while q < len(row_cells) {
+                let cell: TgFooterCell = row_cells[q];
+                let action: TgAction = panel.footer_actions[cell.index];
+                let gap2: i64 = tg_max_i64(0, cell.x - cursor);
+                let label: Str = tg_style(panel.color_enabled, Option::None, Option::Some(band_bg), false, tg_spaces(pad));
+                label = str_cat(label, tg_style(panel.color_enabled, Option::Some(theme.text_base), Option::Some(band_bg), false, action.title));
+                if action.key.len > 0 {
+                    label = str_cat(label, tg_style(panel.color_enabled, Option::Some(theme.text_muted), Option::Some(band_bg), false, str_cat(tg_s(" "), action.key)));
+                };
+                label = str_cat(label, tg_style(panel.color_enabled, Option::None, Option::Some(band_bg), false, tg_spaces(pad)));
+                segments.push(tg_seg(gap2, tg_style(panel.color_enabled, Option::None, Option::Some(band_bg), false, tg_spaces(gap2))));
+                segments.push(tg_seg(cell.w, label));
+                cursor = cell.x + cell.w;
+                q = q + 1;
+            }
+            let rendered: Str = str_empty();
+            let visible: i64 = 0;
+            let s: i64 = 0;
+            while s < len(segments) {
+                rendered = str_cat(rendered, segments[s].text);
+                visible = visible + segments[s].w;
+                s = s + 1;
+            }
+            footer.push(tg_cat3(
+                tg_spaces(left),
+                rendered,
+                str_cat(
+                    tg_style(panel.color_enabled, Option::None, Option::Some(band_bg), false, tg_spaces(tg_max_i64(0, box_width - visible))),
+                    tg_spaces(tg_max_i64(0, width - left - box_width)))));
+            row = row + 1;
+        }
+    };
+    let dialog: Vec<Str> = Vec::new();
+    let empty_segs2: Vec<TgSeg> = Vec::new();
+    dialog.push(tg_dialog_line(&panel, width, box_width, left, empty_segs2));
+    dialog.push(header);
+    dialog.push(tg_dialog_line(&panel, width, box_width, left, empty_segs2));
+    let d: i64 = 0;
+    while d < len(body) {
+        dialog.push(body[d]);
+        d = d + 1;
+    }
+    let f: i64 = 0;
+    while f < len(footer) {
+        dialog.push(footer[f]);
+        f = f + 1;
+    }
+    dialog.push(tg_dialog_line(&panel, width, box_width, left, empty_segs2));
+    let out: Vec<Str> = Vec::new();
+    let t: i64 = 0;
+    while t < top {
+        out.push(blank);
+        t = t + 1;
+    }
+    let g: i64 = 0;
+    while g < len(dialog) {
+        out.push(dialog[g]);
+        g = g + 1;
+    }
+    if len(out) > height {
+        let trimmed: Vec<Str> = Vec::new();
+        let h: i64 = 0;
+        while h < height {
+            trimmed.push(out[h]);
+            h = h + 1;
+        }
+        return trimmed;
+    };
+    while len(out) < height {
+        out.push(blank);
+    }
+    return out;
+}

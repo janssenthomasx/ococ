@@ -1,0 +1,446 @@
+@import "../src/tui_app.sla";
+
+// AJ2 S1 harness: mirrors oracle_tui_app.ml dumps.
+
+fn h_p(s: Str) { str_println(s); }
+fn h_kv(k: Str, v: Str) { str_println(str_cat(str_cat(k, ta_s(" ")), v)); }
+fn h_kvi(k: Str, v: i64) { h_kv(k, ta_int_to_str(v)); }
+fn h_b01(b: bool) -> i64 { if b { return 1; }; return 0; }
+fn h_sopt(o: &Option<Str>) -> Str {
+    return match o {
+        Some(s) => { ta_str_copy(s) },
+        None => { ta_s("-") }
+    };
+}
+fn h_iopt(o: &Option<i64>) -> Str {
+    return match o {
+        Some(i) => { ta_int_to_str(i) },
+        None => { ta_s("-") }
+    };
+}
+fn h_mode(m: TtMode) -> Str {
+    return match m {
+        TtMode::Light => { ta_s("light") },
+        TtMode::Dark => { ta_s("dark") }
+    };
+}
+fn h_tab_name(t: TsbComposerTabId) -> Str {
+    return match t {
+        TsbComposerTabId::TsbSubagents => { ta_s("subagents") },
+        TsbComposerTabId::TsbShell => { ta_s("shell") },
+        TsbComposerTabId::TsbScripts => { ta_s("scripts") },
+        TsbComposerTabId::TsbTerminals => { ta_s("terminals") }
+    };
+}
+fn h_join(list: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ta_s("");
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_dump_layout(st: &TaState) {
+    let l: TaLayout = ta_layout(st);
+    h_kvi(ta_s("layout.content"), l.content_width);
+    h_kvi(ta_s("layout.sidebar"), l.sidebar_width);
+    h_kvi(ta_s("layout.tabs_width"), l.tabs_width);
+    h_kvi(ta_s("layout.tabs_horizontal"), h_b01(l.tabs_horizontal));
+}
+
+fn h_dump_common(st: &TaState) {
+    h_kvi(ta_s("width"), ta_width(st));
+    h_kvi(ta_s("height"), ta_height(st));
+    h_dump_layout(st);
+    h_kvi(ta_s("input.width"), (*st.input).width);
+    h_kv(ta_s("input.text"), (*st.input).text);
+    h_kv(ta_s("sidebar.title"), (*st.sidebar).title);
+    h_kvi(ta_s("sidebar.visible"), h_b01((*st.sidebar).visible));
+    h_kv(ta_s("tabs.active"), (*st.tabs).active);
+    h_kvi(ta_s("tabs.count"), len((*st.tabs).tabs));
+    h_kvi(ta_s("composer.open"), h_b01((*st.composer).open_));
+    let regs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len((*st.composer).registered) {
+        regs.push(h_tab_name((*st.composer).registered[i]));
+        i = i + 1;
+    }
+    h_kv(ta_s("composer.registered"), h_join(&regs, ta_s(",")));
+    h_kv(ta_s("composer.active"), h_tab_name((*st.composer).active_tab));
+    h_kv(ta_s("theme_name"), (*st.scalars).theme_name);
+    h_kv(ta_s("theme_mode"), h_mode((*st.scalars).theme_mode));
+    h_kv(ta_s("theme_error"), h_sopt(&(*st.scalars).theme_error));
+    h_kv(ta_s("diff_view"), (*st.scalars).diff_view);
+    h_kv(ta_s("plugin_disabled"), h_join(&(*st.lists_c).plugin_disabled, ta_s(",")));
+    let idx: i64 = ta_live_idx(st);
+    let t: TlTui = (*st.wb).states[idx].app.tui;
+    h_kv(ta_s("tui.agent"), t.agent);
+    h_kv(ta_s("tui.model"), t.model);
+    h_kv(ta_s("tui.provider"), t.provider);
+    h_kv(ta_s("tui.model_label"), t.model_label);
+    h_kv(ta_s("tui.provider_label"), t.provider_label);
+    h_kv(ta_s("tui.context_limit"), h_iopt(&t.context_limit));
+    h_kv(ta_s("tui.agent_color"), h_sopt(&t.agent_color_override));
+    h_kvi(ta_s("tui.agent_index"), t.agent_index);
+    h_kvi(ta_s("tui.thinking"), h_b01(t.thinking_show));
+    h_kv(ta_s("tui.verbosity"), t.session_verbosity);
+}
+
+fn h_mk_session(id: Str, title: Option<Str>, agent: Option<Str>, model: Option<TaModelRef>, msgs_rev: Vec<TlMessage>) -> TaSessionPair {
+    return TaSessionPair {
+        session: TlSession {
+            id: id, parent_id: None, project_id: ta_s("global"),
+            location_dir: ta_s("/work"), location_ws: None,
+            messages_rev: msgs_rev, time_updated: 0, time_created: 0,
+        },
+        extra: TaSessionExtra { title: title, agent: agent, model: model },
+    };
+}
+
+struct TaSessionPair {
+    session: TlSession,
+    extra: TaSessionExtra,
+}
+
+fn main() {
+    let g: TaGlobals = ta_globals_new(ta_host_empty());
+    let st: TaState = h_setup(&g);
+    h_case_create_default(&g, &st);
+    h_case_theme_ops(&g, &st);
+    h_case_model_labels(&g, &st);
+    h_case_agent_color(&g, &st);
+    h_case_candidates_home(&g, &st);
+    h_case_screens_sync(&g, &st);
+    h_case_toast(&g, &st);
+    h_case_switch_session(&g, &st);
+    h_case_user_options(&g, &st);
+    h_case_diff_base(&g, &st);
+    h_case_pending(&g, &st);
+    h_case_tab_menu(&g, &st);
+    h_case_composer_jobs(&g, &st);
+}
+
+fn h_setup(g: &TaGlobals) -> TaState {
+    let ses1: TaSessionPair = h_mk_session(ta_s("ses_aaa"), Some(ta_s("First")), Some(ta_s("build")), None, Vec::new());
+    let tui: TlTui = tl_tui_blank();
+    tui.agent = ta_s("build");
+    tui.directory = ta_s("/work");
+    let default_theme: TtTheme = tt_default();
+    let core: TaCreateCore = TaCreateCore {
+        width: 80, height: 24,
+        session: ses1.session, session_extra: ses1.extra,
+        tui: tui,
+    };
+    let st: TaState = ta_create_a();
+    ta_create_b(&g, &st, core, &default_theme, ta_s("opencode"), TtMode::Dark, ta_settings_empty(), tsc_default_data(), tt_empty_registry());
+    let data: TaCreateData = TaCreateData {
+        candidates: ti_no_candidates(), commands: td_default_commands(),
+        models: Vec::new(), agents: Vec::new(), agent_colors: Vec::new(),
+        sessions: Vec::new(), session_all_projects: false,
+        session_pinned: Vec::new(), session_tabs_enabled: true,
+        catalog: cn_cat_new(), variants: Vec::new(), variant_current: None,
+        model_variants: Vec::new(), mcp_servers: Vec::new(), plugin_failed: 0,
+        skills: TgSkillLoad::TgLoaded(Vec::new()),
+        usage_lines: Vec::new(), has_usage_view: false,
+        usage_view: TgUsageView::TgUsageLinesView(Vec::new()),
+        debug_entries: Vec::new(),
+    };
+    ta_create_apply_data(&st, data);
+    return st;
+}
+
+fn h_case_create_default(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case create_default"));
+    h_dump_common(&st);
+    let cands0: TiCandidates = ta_candidates_for(&st);
+    h_kvi(ta_s("candidates"), len(cands0.commands));
+    // theme ops
+}
+
+fn h_case_theme_ops(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case theme_ops"));
+    ta_set_theme(&st, ta_s("opencode"));
+    h_dump_common(&st);
+    ta_set_theme(&st, ta_s("nope-theme"));
+    h_kv(ta_s("theme_error"), h_sopt(&(*st.scalars).theme_error));
+    h_kv(ta_s("theme_name"), (*st.scalars).theme_name);
+    ta_set_theme_mode(&st, TtMode::Light);
+    h_kv(ta_s("theme_mode"), h_mode((*st.scalars).theme_mode));
+    h_kv(ta_s("theme_name"), (*st.scalars).theme_name);
+    ta_toggle_theme_mode(&st);
+    h_kv(ta_s("theme_mode"), h_mode((*st.scalars).theme_mode));
+    // model labels
+}
+
+fn h_case_model_labels(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case model_labels"));
+    ta_set_model_labels(&st, ta_s("prov"), ta_s("mod1"), ta_s("Model One"), ta_s("Provider"), Some(200000));
+    h_dump_common(&st);
+    ta_set_model_labels(&st, ta_s("prov"), ta_s("mod1"), ta_s("mod1"), ta_s(""), None);
+    h_dump_common(&st);
+    ta_set_model_labels(&st, ta_s("prov2"), ta_s("mod2"), ta_s(""), ta_s("prov2"), None);
+    h_dump_common(&st);
+    // agent colors
+}
+
+fn h_case_agent_color(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case agent_color"));
+    let colors: Vec<TaStrOptPair> = Vec::new();
+    colors.push(TaStrOptPair { key: ta_s("build"), value: Some(ta_s("#ff0000")) });
+    colors.push(TaStrOptPair { key: ta_s("plan"), value: None });
+    ta_set_agent_colors(&st, colors);
+    h_dump_common(&st);
+    // candidates home filter
+}
+
+fn h_case_candidates_home(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case candidates_home"));
+    let cmds: Vec<TiCompletionOption> = Vec::new();
+    cmds.push(h_cmd(ta_s("help"), false, None));
+    cmds.push(h_cmd(ta_s("sessions"), false, None));
+    cmds.push(h_cmd(ta_s("compact"), false, Some(ta_s("session.compact"))));
+    cmds.push(h_cmd(ta_s("share"), true, None));
+    let cands: TiCandidates = ti_no_candidates();
+    cands.commands = cmds;
+    ta_set_candidates(&st, cands);
+    h_kvi(ta_s("home"), h_b01(ta_is_home(&st)));
+    h_kv(ta_s("filtered"), h_filtered(&st));
+    // screens sync
+}
+
+fn h_case_screens_sync(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case screens_sync"));
+    let screens: TscData = tsc_default_data();
+    screens.session_thinking_show = true;
+    screens.session_verbosity = ta_s("high");
+    screens.session_markdown_source = true;
+    screens.session_grouping_auto = false;
+    ta_set_screens(&st, screens);
+    h_dump_common(&st);
+    // toast
+}
+
+fn h_case_toast(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case toast"));
+    let toast1: TscToast = tsc_toast_make(None, 4000, None, TscToastVariant::TscToastInfo, ta_s("hello"));
+    ta_show_toast(&g, &st, true, 1000.0, toast1);
+    h_dump_toast(&st);
+    h_kvi(ta_s("toast.started"), ta_int_of_float(f64_from_bits((*st.toast_queue).started_at_ms_bits)));
+    let toast2: TscToast = tsc_toast_make(None, 2000, None, TscToastVariant::TscToastError, ta_s("boom"));
+    ta_show_toast(&g, &st, true, 1500.0, toast2);
+    h_dump_toast(&st);
+    let toast1b: TscToast = tsc_toast_make(None, 4000, None, TscToastVariant::TscToastInfo, ta_s("hello"));
+    ta_show_toast(&g, &st, true, 2000.0, toast1b);
+    h_dump_toast(&st);
+    h_kvi(ta_s("toast.started"), ta_int_of_float(f64_from_bits((*st.toast_queue).started_at_ms_bits)));
+    ta_set_toast(&g, &st, None);
+    h_dump_toast(&st);
+    // switch session
+}
+
+fn h_case_switch_session(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case switch_session"));
+    h_switch_to_bbb(g, st);
+    h_switch_to_aaa(g, st);
+    h_switch_to_bbb2(g, st);
+}
+
+fn h_mk_msgs_rev() -> Vec<TlMessage> {
+    let msgs_rev: Vec<TlMessage> = Vec::new();
+    h_push_msg_user(&msgs_rev, ta_s("msg_2"), 1700003600000, ta_s("second prompt"));
+    h_push_msg_user(&msgs_rev, ta_s("msg_1"), 1700000000000, ta_s("hello\nworld"));
+    return msgs_rev;
+}
+
+fn h_push_msg_user(msgs: &Vec<TlMessage>, id: Str, time_created: i64, text: Str) {
+    msgs.push(TlMessage::User(TlUser { id: id, time_created: time_created, text: text }));
+}
+
+fn h_switch_to_bbb(g: &TaGlobals, st: &TaState) {
+    (*st.input).text = ta_s("draft1");
+    let ses2: TaSessionPair = h_mk_session(ta_s("ses_bbb"), Some(ta_s("Second")), Some(ta_s("plan")),
+        Some(TaModelRef { provider_id: ta_s("prov"), id: ta_s("mod1"), variant: Some(ta_s("high")) }), h_mk_msgs_rev());
+    ta_switch_session(&g, &st, ses2.session, ses2.extra);
+    h_dump_common(&st);
+    h_kvi(ta_s("home"), h_b01(ta_is_home(&st)));
+    h_kv(ta_s("filtered"), h_filtered(&st));
+}
+
+fn h_switch_to_aaa(g: &TaGlobals, st: &TaState) {
+    (*st.input).text = ta_s("draft2");
+    let ses1b: TaSessionPair = h_mk_session(ta_s("ses_aaa"), Some(ta_s("First")), Some(ta_s("build")), None, Vec::new());
+    ta_switch_session(&g, &st, ses1b.session, ses1b.extra);
+    h_kv(ta_s("input.text"), (*st.input).text);
+    h_kv(ta_s("tabs.active"), (*st.tabs).active);
+    h_kvi(ta_s("tabs.count"), len((*st.tabs).tabs));
+}
+
+fn h_switch_to_bbb2(g: &TaGlobals, st: &TaState) {
+    let ses2b: TaSessionPair = h_mk_session(ta_s("ses_bbb"), Some(ta_s("Second")), Some(ta_s("plan")),
+        Some(TaModelRef { provider_id: ta_s("prov"), id: ta_s("mod1"), variant: Some(ta_s("high")) }), h_mk_msgs_rev());
+    ta_switch_session(&g, &st, ses2b.session, ses2b.extra);
+    h_kv(ta_s("input.text"), (*st.input).text);
+    h_kv(ta_s("tabs.active"), (*st.tabs).active);
+}
+
+fn h_case_user_options(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case user_options"));
+    let options: Vec<TdItem> = ta_user_message_options(&g, &st);
+    let i: i64 = 0;
+    while i < len(options) {
+        h_kv(ta_s("item"), ta_cat5(options[i].value, ta_s("|"), options[i].title, ta_s("|"), h_sopt(&options[i].footer)));
+        i = i + 1;
+    }
+    // diff base
+}
+
+fn h_case_diff_base(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case diff_base"));
+    let names: Vec<Str> = Vec::new();
+    names.push(ta_s("main"));
+    names.push(ta_s("dev"));
+    names.push(ta_s("feature/x"));
+    let items: Vec<TdItem> = ta_diff_base_items(&st, &names);
+    let i: i64 = 0;
+    while i < len(items) {
+        h_kv(ta_s("item"), ta_cat3(items[i].value, ta_s(" current "), ta_int_to_str(h_b01(items[i].current))));
+        i = i + 1;
+    }
+    let names1: Vec<Str> = Vec::new();
+    names1.push(ta_s("main"));
+    let d: TdState = ta_diff_base_dialog(&st, 1, &names1);
+    h_kv(ta_s("dialog.title"), d.title);
+    h_kv(ta_s("dialog.empty"), h_sopt(&d.empty_view));
+    h_kv(ta_s("dialog.footer"), h_sopt(&d.footer_text));
+    h_kvi(ta_s("dialog.items"), len(d.options));
+    let names0: Vec<Str> = Vec::new();
+    let d2: TdState = ta_diff_base_dialog(&st, 2, &names0);
+    h_kv(ta_s("dialog.empty"), h_sopt(&d2.empty_view));
+    h_kvi(ta_s("dialog.empty_error"), h_b01(d2.empty_error));
+    // pending
+}
+
+fn h_case_pending(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case pending"));
+    (*st.lists_c).queued.push(h_pend(ta_s("msg_1"), TaDelivery::TaQueue));
+    (*st.lists_c).queued.push(h_pend(ta_s("p2"), TaDelivery::TaQueue));
+    (*st.lists_c).queued.push(h_pend(ta_s("p3"), TaDelivery::TaSteer));
+    h_kv(ta_s("pending"), h_pending_str(ta_pending_for_current(&st)));
+    h_kv(ta_s("queued"), h_pending_str(ta_queued_for_current(&st)));
+    // tab menu
+}
+
+fn h_case_tab_menu(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case tab_menu"));
+    (*st.scalars).tab_menu = Some(TaTabMenu { x: 10, y: 1, session_id: Some(ta_s("ses_aaa")), title: None, index: Some(1) });
+    h_dump_tab_menu(&st);
+    (*st.scalars).tab_menu = Some(TaTabMenu { x: 70, y: 1, session_id: None, title: None, index: None });
+    h_dump_tab_menu(&st);
+    // composer jobs
+}
+
+fn h_case_composer_jobs(g: &TaGlobals, st: &TaState) {
+    h_p(ta_s("case composer_jobs"));
+    g.host.bg_jobs.jobs.push(BjJob {
+        id: ta_s("job_1"), session_id: ta_s("ses_bbb"), kind: 0, status: 0,
+        body: ta_s(""), quiet_cancelled: false, claimed: false,
+        started_at_ms: 0, completed_at_ms: None, cancel_raises: false,
+        cancel_calls: 0, poll_cursor: 0, poll_calls: 0,
+    });
+    g.host.bg_jobs.extras.push(BjJobExtra {
+        command: Some(ta_s("sleep 10\necho hi")), path: None, model: None,
+        poll_script: Vec::new(), notice_metadata: Vec::new(),
+    });
+    (*st.composer).open_ = true;
+    let comp: TsbComposer = ta_composer_with_live_jobs(&g, &st);
+    let regs2: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(comp.registered) {
+        regs2.push(h_tab_name(comp.registered[i]));
+        i = i + 1;
+    }
+    h_kv(ta_s("registered"), h_join(&regs2, ta_s(",")));
+    h_kv(ta_s("active"), h_tab_name(comp.active_tab));
+    i = 0;
+    while i < len(comp.entries) {
+        h_kv(ta_s("entries"), ta_cat3(h_tab_name(comp.entries[i].tab), ta_s(" "), h_join(&comp.entries[i].entries, ta_s("|"))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(comp.entry_ids) {
+        h_kv(ta_s("ids"), ta_cat3(h_tab_name(comp.entry_ids[i].tab), ta_s(" "), h_join(&comp.entry_ids[i].entries, ta_s("|"))));
+        i = i + 1;
+    }
+}
+
+fn h_cmd(value: Str, queueable: bool, command_id: Option<Str>) -> TiCompletionOption {
+    return TiCompletionOption {
+        display: ta_str_copy(value), value: value, description: None,
+        kind: TiOptionKind::TiOCommand, is_directory: false, aliases: Vec::new(),
+        queueable: queueable, takes_arguments: false, command_id: command_id,
+    };
+}
+
+fn h_filtered(st: &TaState) -> Str {
+    let cands: TiCandidates = ta_candidates_for(st);
+    let vals: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cands.commands) {
+        vals.push(ta_str_copy(cands.commands[i].value));
+        i = i + 1;
+    }
+    return h_join(&vals, ta_s(","));
+}
+
+fn h_dump_toast(st: &TaState) {
+    let cur: Str = match (*st.toast_queue).current {
+        Some(t) => { ta_str_copy(t.message) },
+        None => { ta_s("-") }
+    };
+    h_kv(ta_s("toast.current"), cur);
+    h_kvi(ta_s("toast.remaining"), (*st.toast_queue).remaining_ms);
+    h_kvi(ta_s("toast.queue"), len((*st.toast_queue).queue));
+}
+
+fn h_pend(id: Str, delivery: TaDelivery) -> TaPendingPrompt {
+    return TaPendingPrompt {
+        pending_session_id: ta_s("ses_bbb"), pending_id: ta_str_copy(id),
+        pending_text: str_cat(ta_s("t-"), id),
+        pending_files: Vec::new(), pending_mentions: Vec::new(),
+        pending_delivery: delivery, pending_admitted_at: 0,
+    };
+}
+
+fn h_pending_str(list: Vec<TaIndexedPending>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        parts.push(ta_cat3(ta_int_to_str(list[i].index), ta_s(":"), list[i].entry.pending_id));
+        i = i + 1;
+    }
+    return h_join(&parts, ta_s(","));
+}
+
+fn h_dump_tab_menu(st: &TaState) {
+    let actions: Vec<TaTabMenuAction> = ta_tab_menu_actions(st);
+    let i: i64 = 0;
+    while i < len(actions) {
+        h_kv(ta_s("action"), ta_cat3(actions[i].menu_title, ta_s(" run "), ta_int_to_str(h_b01(actions[i].menu_run))));
+        i = i + 1;
+    }
+    let geo: TaTabMenuGeometry = ta_tab_menu_geometry(st);
+    if geo.has {
+        h_kv(ta_s("geometry"), ta_cat7(ta_int_to_str(geo.left), ta_s(" "), ta_int_to_str(geo.top), ta_s(" "), ta_int_to_str(geo.menu_width), ta_s(" "), ta_int_to_str(geo.menu_height)));
+    } else {
+        h_kv(ta_s("geometry"), ta_s("none"));
+    };
+}
+
+
+fn ta_cat7(a: Str, b: Str, c: Str, d: Str, e: Str, f: Str, g: Str) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(a, b), c), d), e), f), g);
+}
+
