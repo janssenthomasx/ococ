@@ -42,7 +42,7 @@ step "dump-sa"
 timeout 120 "$TEST_SLA" --dump-sa "$CRATE/tests/tui_app_harness.sla" > "$WORK/unit.sa" 2> "$EV/dump.err" \
   || { echo "DUMP FAILED"; tail -8 "$EV/dump.err"; exit 1; }
 step "build-asm whole"
-timeout 120 "$SA" build-asm "$WORK/unit.sa" -o "$WORK/unit.s" 2> "$EV/build.err" \
+SA_NO_INLINE=1 timeout 120 "$SA" build-asm "$WORK/unit.sa" -o "$WORK/unit.s" 2> "$EV/build.err" \
   || { echo "BUILD FAILED"; tail -8 "$EV/build.err"; exit 1; }
 # heap stays 256MB: 2GB .bss breaks PC32 relocations in chunked link
 # 217MB unit.s OOMs GNU as in this VM: split at function-label
