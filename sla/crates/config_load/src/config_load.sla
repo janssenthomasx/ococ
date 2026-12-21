@@ -1944,6 +1944,13 @@ fn cl_norm_head(fields: &Vec<JsonTField>,
         cl_fields_replace_all(fields, cl_remove_assoc(fields, key));
         i = i + 1;
     }
+    cl_norm_maps(fields, diags);
+    cl_norm_provider(fields, diags);
+    cl_norm_tail(fields, diags);
+}
+
+fn cl_norm_maps(fields: &Vec<JsonTField>,
+                diags: &Vec<CfgDiagnostic>) -> void {
     let maps: Vec<Str> = cl_lit_list("agent|mode|command");
     i = 0;
     while i < len(maps) {
@@ -1986,6 +1993,10 @@ fn cl_norm_head(fields: &Vec<JsonTField>,
         }
         i = i + 1;
     }
+}
+
+fn cl_norm_provider(fields: &Vec<JsonTField>,
+                    diags: &Vec<CfgDiagnostic>) -> void {
     match cl_get(fields, "provider") {
         Some(pv) => {
             match pv {
@@ -2090,6 +2101,10 @@ fn cl_norm_head(fields: &Vec<JsonTField>,
         },
         None => { }
     }
+}
+
+fn cl_norm_tail(fields: &Vec<JsonTField>,
+                diags: &Vec<CfgDiagnostic>) -> void {
     // validate_native snapshots/update/share/media
     cl_validate_native(fields, diags, "snapshots", 1);
     cl_validate_native(fields, diags, "update", 2);
@@ -2166,6 +2181,7 @@ fn cl_norm_head(fields: &Vec<JsonTField>,
         None => { }
     }
     cl_fields_remove(fields, "attachment");
+}
 }
 
 fn cl_validate_native(fields: &Vec<JsonTField>,

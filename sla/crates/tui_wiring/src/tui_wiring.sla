@@ -1174,10 +1174,12 @@ fn tw_world_defaults(world: &Vec<TwWorld>) {
     let fork_holder: Vec<TwSession> = Vec::new();
     world[0].fork_session.push(fork_holder);
 }
+fn tw_world_push_blank(w: &Vec<TwWorld>) {
+    w.push(tw_world_blank());
+}
 fn tw_world_holder() -> Vec<TwWorld> {
     let world: Vec<TwWorld> = Vec::new();
-    let blank: TwWorld = tw_world_blank();
-    world.push(blank);
+    tw_world_push_blank(&world);
     return world;
 }
 fn tw_world_new() -> Vec<TwWorld> {

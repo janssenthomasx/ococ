@@ -656,29 +656,47 @@ fn rr_val_equal(a: RrVal, b: RrVal) -> bool {
     return rr_eq(rr_json_s(a), rr_json_s(b));
 }
 // JsonT (json crate) -> RrVal (Json.t face).
+fn rr_of_jsont_arr(items: Vec<JsonT>) -> RrVal {
+    let out: Vec<RrVal> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(rr_of_jsont(items[i])); i = i + 1; }
+    return RrVal::VArr(out);
+}
+fn rr_of_jsont_obj(fields: Vec<JsonTField>) -> RrVal {
+    let out: Vec<RrField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(RrField { key: fields[i].key,
+            value: rr_of_jsont(fields[i].value) });
+        i = i + 1;
+    }
+    return RrVal::VObj(out);
+}
 fn rr_of_jsont(j: JsonT) -> RrVal {
     return match j {
         JsonT::JNull => { RrVal::VNull },
         JsonT::JBool(b) => { RrVal::VBool(b) },
         JsonT::JNumber(raw) => { RrVal::VNum(raw) },
         JsonT::JString(s) => { RrVal::VStr(s) },
-        JsonT::JArray(items) => {
-            let out: Vec<RrVal> = Vec::new();
-            let i: i64 = 0;
-            while i < len(items) { out.push(rr_of_jsont(items[i])); i = i + 1; }
-            RrVal::VArr(out)
-        },
-        JsonT::JObject(fields) => {
-            let out: Vec<RrField> = Vec::new();
-            let i: i64 = 0;
-            while i < len(fields) {
-                out.push(RrField { key: fields[i].key,
-                    value: rr_of_jsont(fields[i].value) });
-                i = i + 1;
-            }
-            RrVal::VObj(out)
-        }
+        JsonT::JArray(items) => { rr_of_jsont_arr(items) },
+        JsonT::JObject(fields) => { rr_of_jsont_obj(fields) }
     };
+}
+fn rr_to_jsont_arr(items: Vec<RrVal>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(rr_to_jsont(items[i])); i = i + 1; }
+    return JsonT::JArray(out);
+}
+fn rr_to_jsont_obj(fields: Vec<RrField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key,
+            value: rr_to_jsont(fields[i].value) });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
 }
 fn rr_to_jsont(v: RrVal) -> JsonT {
     return match v {
@@ -690,22 +708,8 @@ fn rr_to_jsont(v: RrVal) -> JsonT {
         },
         RrVal::VNum(raw) => { JsonT::JNumber(raw) },
         RrVal::VStr(s) => { JsonT::JString(s) },
-        RrVal::VArr(items) => {
-            let out: Vec<JsonT> = Vec::new();
-            let i: i64 = 0;
-            while i < len(items) { out.push(rr_to_jsont(items[i])); i = i + 1; }
-            JsonT::JArray(out)
-        },
-        RrVal::VObj(fields) => {
-            let out: Vec<JsonTField> = Vec::new();
-            let i: i64 = 0;
-            while i < len(fields) {
-                out.push(JsonTField { key: fields[i].key,
-                    value: rr_to_jsont(fields[i].value) });
-                i = i + 1;
-            }
-            JsonT::JObject(out)
-        }
+        RrVal::VArr(items) => { rr_to_jsont_arr(items) },
+        RrVal::VObj(fields) => { rr_to_jsont_obj(fields) }
     };
 }
 // Json.parse: Ok value or raised-flag result.

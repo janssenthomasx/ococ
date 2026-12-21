@@ -1956,22 +1956,24 @@ fn mn_insert_at_cursor(state: MnState, text: Str) -> MnState {
     return out;
 }
 
-fn mn_push_history(state: MnState, text: Str) -> MnState {
-    if mn_len(mn_trim(text)) == 0 { return state; };
-    let out: MnState = state;
-    if len(state.history) > 0 && mn_eq(state.history[len(state.history) - 1], text) {
-        out.history_index = None;
-        out.history_draft = mn_s("");
-        return out;
-    };
+fn mn_history_appended(state: &MnState, text: Str) -> Vec<Str> {
     let history: Vec<Str> = Vec::new();
     let i: i64 = 0;
     while i < len(state.history) { history.push(state.history[i]); i = i + 1; }
     history.push(text);
-    out.history = mn_take_last_strs(mn_history_limit(), &history);
-    out.history_index = None;
-    out.history_draft = mn_s("");
-    return out;
+    return mn_take_last_strs(mn_history_limit(), &history);
+}
+fn mn_push_history(state: MnState, text: Str) -> MnState {
+    if mn_len(mn_trim(text)) == 0 { return state; };
+    if len(state.history) > 0 && mn_eq(state.history[len(state.history) - 1], text) {
+        state.history_index = None;
+        state.history_draft = mn_s("");
+        return state;
+    };
+    state.history = mn_history_appended(&state, text);
+    state.history_index = None;
+    state.history_draft = mn_s("");
+    return state;
 }
 
 fn mn_attachment_label(state: &MnState, uri: Str, name: Option<Str>) -> Option<Str> {
