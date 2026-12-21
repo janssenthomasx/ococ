@@ -41,8 +41,18 @@ build_unit() {
   SA_NO_INLINE=1 "$SA" build-asm "$sax" --object --fn-size-error "${FN_SIZE_ERROR:-5000}" -o "$s" > "$WORK/obj/unit$i.build.err" 2>&1 \
     || { echo "unit$i BUILD FAILED" >> "$WORK/obj/unit$i.log"; tail -5 "$WORK/obj/unit$i.build.err" >> "$WORK/obj/unit$i.log"; return 1; }
   local t2=$(date +%s.%N)
+  echo "$nh" > "$WORK/obj/unit$i.shash"
+  python3 -c "print(f'unit$i dump={float(\"$t1\")-float(\"$t0\"):.1f}s build={float(\"$t2\")-float(\"$t1\"):.1f}s')" >> "$WORK/obj/unit$i.log"
+}
+assemble_unit() {
+  local i=$1
+  local s="$WORK/obj/unit$i.s" o="$WORK/obj/unit$i.o" h="$WORK/obj/unit$i.hash"
+  local nh
+  nh=$(cat "$WORK/obj/unit$i.shash" 2>/dev/null || echo none)
+  if [ -f "$o" ] && [ -f "$h" ] && [ "$(cat "$h")" = "$nh" ]; then return 0; fi
+  [ -f "$s" ] || return 1
+  local t2=$(date +%s.%N)
   as -o "$o" "$s" || { echo "unit$i AS FAILED" >> "$WORK/obj/unit$i.log"; return 1; }
-  # weaken generated helpers (deepcopy etc.) so cross-unit duplicates link
   local syms
   syms=$(nm "$o" | awk '$2=="T" && $3 ~ /^sa_f___sla_/ {print $3}')
   if [ -n "$syms" ]; then
@@ -51,11 +61,13 @@ build_unit() {
   fi
   local t3=$(date +%s.%N)
   echo "$nh" > "$h"
-  python3 -c "print(f'unit$i dump={float(\"$t1\")-float(\"$t0\"):.1f}s build={float(\"$t2\")-float(\"$t1\"):.1f}s as+weaken={float(\"$t3\")-float(\"$t2\"):.1f}s')" >> "$WORK/obj/unit$i.log"
+  python3 -c "print(f'unit$i as+weaken={float(\"$t3\")-float(\"$t2\"):.1f}s')" >> "$WORK/obj/unit$i.log"
 }
-export -f build_unit 2>/dev/null || true
+export -f build_unit assemble_unit 2>/dev/null || true
 export WORK REPO TEST_SLA SA
-seq 0 $((K-1)) | xargs -P "${PAR:-$K}" -I{} bash -c 'build_unit {}' 
+seq 0 $((K-1)) | xargs -P "${PAR_B:-4}" -I{} bash -c 'build_unit {}'
+tlog "build-asm phase done"
+seq 0 $((K-1)) | xargs -P "${PAR_A:-2}" -I{} bash -c 'assemble_unit {}'
 FAIL=0
 for i in $(seq 0 $((K-1))); do grep -q "FAILED" "$WORK/obj/unit$i.log" && FAIL=1; cat "$WORK/obj/unit$i.log"; done
 [ $FAIL = 1 ] && { echo UNITS FAILED; exit 1; }
