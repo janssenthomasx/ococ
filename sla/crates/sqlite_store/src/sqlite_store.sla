@@ -152,6 +152,19 @@ struct SqMessage {
     fields: Vec<SqMsgField>,
 }
 
+// Packed session-history message: the Message.json form
+// plus the identity fields the JSON form does not carry.
+// Pack/unpack is the identity on every reachable message
+// (parts built by sq_part_of_json or the harness always
+// have no part times, the only field the JSON round trip
+// drops). Packing keeps the SqSession copy program small
+// enough for the SA fn-size limit.
+struct SqPackedMsg {
+    json: SqMsgJson,
+    uid: i64,
+    refs: Vec<SqRef>,
+}
+
 struct SqFork {
     session_id: Str,
     boundary_type: Str,
@@ -191,16 +204,19 @@ struct SqSession {
     title: Option<Str>,
     location: SqLocation,
     subpath: Option<Str>,
-    metadata: Option<Vec<JsonTField>>,
-    permissions: Option<JsonT>,
-    revert: Option<SqRevert>,
+    // metadata/permissions/revert hold canonical JSON text
+    // (None = SQL NULL), keeping the SqSession copy program
+    // small for the fn-size limit.
+    metadata: Option<Str>,
+    permissions: Option<Str>,
+    revert: Option<Str>,
     time_created: i64,
     time_updated: i64,
     time_busy: Option<i64>,
     time_idle: Option<i64>,
     time_viewed: Option<i64>,
     time_archived: Option<i64>,
-    messages_rev: Vec<SqMessage>,
+    messages_rev: Vec<SqPackedMsg>,
 }
 
 enum SqSessionRes {
@@ -3075,26 +3091,25 @@ fn sq_zero_tokens() -> SqTokens {
     };
 }
 
-fn sq_session_create(host: &SqHost, id: Str) -> SqSession {
-    let now: i64 = sq_now_ms(host);
+fn sq_empty_session() -> SqSession {
     return SqSession {
-        id: id,
+        id: sq_s(""),
         parent_id: None,
         fork: None,
-        project_id: sq_s("global"),
+        project_id: sq_s(""),
         agent: None,
         model: None,
         cost_bits: 0,
         tokens: sq_zero_tokens(),
         outcome: None,
         title: None,
-        location: SqLocation { directory: host.cwd, workspace_id: None },
+        location: SqLocation { directory: sq_s(""), workspace_id: None },
         subpath: None,
         metadata: None,
         permissions: None,
         revert: None,
-        time_created: now,
-        time_updated: now,
+        time_created: 0,
+        time_updated: 0,
         time_busy: None,
         time_idle: None,
         time_viewed: None,
@@ -3103,12 +3118,105 @@ fn sq_session_create(host: &SqHost, id: Str) -> SqSession {
     };
 }
 
+fn sq_session_create(host: &SqHost, id: Str) -> SqSession {
+    let now: i64 = sq_now_ms(host);
+    let session: SqSession = sq_empty_session();
+    session.id = id;
+    session.project_id = sq_s("global");
+    session.location = SqLocation { directory: host.cwd, workspace_id: None };
+    session.time_created = now;
+    session.time_updated = now;
+    return session;
+}
+
+fn sq_msg_clone_a(dst: &SqMessage, src: &SqMessage) {
+    dst.kind = src.kind;
+    dst.id = src.id;
+    dst.type_name = src.type_name;
+    dst.time_created = src.time_created;
+    dst.uid = src.uid;
+    dst.text = src.text;
+    dst.agent = src.agent;
+}
+
+fn sq_msg_clone_b(dst: &SqMessage, src: &SqMessage) {
+    dst.metadata = src.metadata;
+    dst.refs = src.refs;
+}
+
+fn sq_msg_clone_c(dst: &SqMessage, src: &SqMessage) {
+    dst.files = src.files;
+    dst.model = src.model;
+}
+
+fn sq_msg_clone_d(dst: &SqMessage, src: &SqMessage) {
+    dst.content = src.content;
+    dst.fields = src.fields;
+}
+
+fn sq_msg_clone_into(dst: &SqMessage, src: &SqMessage) {
+    sq_msg_clone_a(dst, src);
+    sq_msg_clone_b(dst, src);
+    sq_msg_clone_c(dst, src);
+    sq_msg_clone_d(dst, src);
+}
+
+fn sq_msg_clone(src: &SqMessage) -> SqMessage {
+    let dst: SqMessage = sq_empty_message();
+    sq_msg_clone_into(&dst, src);
+    return dst;
+}
+
+fn sq_pack_message(message: &SqMessage) -> SqPackedMsg {
+    return SqPackedMsg {
+        json: sq_message_to_json(message),
+        uid: message.uid,
+        refs: message.refs,
+    };
+}
+
+fn sq_unpack_message(packed: &SqPackedMsg) -> SqMessage {
+    let res: SqMessageOfJsonRes = sq_message_of_json(packed.json);
+    let message: SqMessage = sq_empty_message();
+    sq_msg_clone_into(&message, &res.message);
+    message.uid = packed.uid;
+    message.refs = packed.refs;
+    return message;
+}
+
+fn sq_hist_push_packed(out: &Vec<SqMessage>, packed: &SqPackedMsg) {
+    out.push(sq_unpack_message(packed));
+}
+
 fn sq_session_history(session: SqSession) -> Vec<SqMessage> {
     let out: Vec<SqMessage> = Vec::new();
     let i: i64 = len(session.messages_rev) - 1;
     while i >= 0 {
-        out.push(session.messages_rev[i]);
+        sq_hist_push_packed(&out, &session.messages_rev[i]);
         i = i - 1;
+    }
+    return out;
+}
+
+// Pack an oldest-first history vec into newest-first
+// packed form.
+fn sq_pack_history(vec: &Vec<SqMessage>) -> Vec<SqPackedMsg> {
+    let out: Vec<SqPackedMsg> = Vec::new();
+    let i: i64 = len(vec) - 1;
+    while i >= 0 {
+        out.push(sq_pack_message(&vec[i]));
+        i = i - 1;
+    }
+    return out;
+}
+
+// Pack a newest-first vec into packed form (same order).
+fn sq_pack_rev(vec: &Vec<SqMessage>) -> Vec<SqPackedMsg> {
+    let out: Vec<SqPackedMsg> = Vec::new();
+    let i: i64 = 0;
+    while i < len(vec) {
+        out.push(sq_pack_message(&vec[i]));
+        i = i + 1;
     }
     return out;
 }
@@ -3668,12 +3776,28 @@ fn sq_metadata_of_sql(value: Option<Str>) -> SqMetadataOptRes {
     };
 }
 
-fn sq_metadata_to_sql(metadata: Option<Vec<JsonTField>>) -> Str {
-    return match metadata {
-        None => { sq_s("NULL") },
-        Some(fields) => {
-            sq_sql_text(sq_json_to_string(JsonT::JObject(fields)))
-        }
+fn sq_metadata_to_sql(metadata: Option<Str>) -> Str {
+    return sq_sql_text_opt(metadata);
+}
+
+fn sq_metadata_text_of_res(res: &SqMetadataOptRes) -> Option<Str> {
+    return match res.metadata {
+        None => { None },
+        Some(fields) => { Some(sq_json_to_string(JsonT::JObject(fields))) }
+    };
+}
+
+fn sq_json_text_of_res(res: &SqJsonOptRes) -> Option<Str> {
+    return match res.value {
+        None => { None },
+        Some(json) => { Some(sq_json_to_string(json)) }
+    };
+}
+
+fn sq_metadata_json_of_res(res: &SqMetadataOptRes) -> Option<JsonT> {
+    return match res.metadata {
+        None => { None },
+        Some(fields) => { Some(JsonT::JObject(fields)) }
     };
 }
 
@@ -3777,10 +3901,21 @@ fn sq_revert_of_sql(value: Option<Str>) -> SqRevertOptRes {
     };
 }
 
-fn sq_revert_to_sql(revert: Option<SqRevert>) -> Str {
-    return match revert {
-        None => { sq_s("NULL") },
-        Some(revert) => { sq_json_to_sql(Some(sq_revert_json(revert))) }
+fn sq_revert_to_sql(revert: Option<Str>) -> Str {
+    return sq_sql_text_opt(revert);
+}
+
+fn sq_revert_text_of_res(res: &SqRevertOptRes) -> Option<Str> {
+    return match res.revert {
+        None => { None },
+        Some(revert) => { Some(sq_json_to_string(sq_revert_json(revert))) }
+    };
+}
+
+fn sq_revert_json_of_res(res: &SqRevertOptRes) -> Option<JsonT> {
+    return match res.revert {
+        None => { None },
+        Some(revert) => { Some(sq_revert_json(revert)) }
     };
 }
 
@@ -3974,9 +4109,9 @@ fn sq_session_of_row(host: &SqHost, row: SqRow) -> SqSessionRes {
         workspace_id: fields[2],
     };
     session.subpath = fields[8];
-    session.metadata = metadata_res.metadata;
-    session.permissions = permissions_res.value;
-    session.revert = revert_res.revert;
+    session.metadata = sq_metadata_text_of_res(&metadata_res);
+    session.permissions = sq_json_text_of_res(&permissions_res);
+    session.revert = sq_revert_text_of_res(&revert_res);
     session.time_created = time_created;
     session.time_updated = time_updated;
     session.time_busy = busy_res.value;
@@ -4093,7 +4228,7 @@ fn sq_session_sets(location: Option<SqSessionLocation>, session: SqSession) -> V
     sets.push(sq_set("tokens_cache_read", sq_sql_int(session.tokens.cache_read)));
     sets.push(sq_set("tokens_cache_write", sq_sql_int(session.tokens.cache_write)));
     sets.push(sq_set("revert", sq_revert_to_sql(session.revert)));
-    sets.push(sq_set("permission", sq_json_to_sql(session.permissions)));
+    sets.push(sq_set("permission", sq_sql_text_opt(session.permissions)));
     sets.push(sq_set("agent", sq_sql_text_opt(session.agent)));
     sets.push(sq_set("model", sq_model_to_sql(session.model)));
     sets.push(sq_set("time_updated", sq_sql_int64(session.time_updated)));
@@ -5865,13 +6000,8 @@ fn sq_get_session(host: &SqHost, store: &SqStore, session_id: Str) -> SqSessionO
                                     SqSessionOptRes::SqErrSessionOpt(error)
                                 },
                                 SqMessageListRes::SqOkMessages(history) => {
-                                    let rev: Vec<SqMessage> = Vec::new();
-                                    let i: i64 = len(history) - 1;
-                                    while i >= 0 {
-                                        rev.push(history[i]);
-                                        i = i - 1;
-                                    }
-                                    session.messages_rev = rev;
+                                    session.messages_rev =
+                                        sq_pack_history(&history);
                                     sq_saved_clear_session(store, session_id);
                                     sq_saved_mark_session(store, session_id);
                                     let j: i64 = 0;

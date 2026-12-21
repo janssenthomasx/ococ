@@ -323,15 +323,15 @@ fn h_session_text(session: SqSession) -> Str {
     };
     let metadata_text: Str = match session.metadata {
         None => { h_s("<none>") },
-        Some(fields) => { sq_json_to_string(JsonT::JObject(fields)) }
+        Some(text) => { text }
     };
     let permissions_text: Str = match session.permissions {
         None => { h_s("<none>") },
-        Some(json) => { sq_json_to_string(json) }
+        Some(text) => { text }
     };
     let revert_text: Str = match session.revert {
         None => { h_s("<none>") },
-        Some(revert) => { sq_json_to_string(sq_revert_json(revert)) }
+        Some(text) => { text }
     };
     let history: Vec<SqMessage> = sq_session_history(session);
     let history_parts: Vec<Str> = Vec::new();
@@ -1267,14 +1267,14 @@ fn h_mk_session() -> SqSession {
             directory: h_s("/work"), workspace_id: Some(h_s("ws1")),
         },
         subpath: Some(h_s("sub")),
-        metadata: Some(metadata),
-        permissions: Some(JsonT::JArray(permissions)),
-        revert: Some(SqRevert {
+        metadata: Some(sq_json_to_string(JsonT::JObject(metadata))),
+        permissions: Some(sq_json_to_string(JsonT::JArray(permissions))),
+        revert: Some(sq_json_to_string(sq_revert_json(SqRevert {
             message_id: h_s("msg8"),
             part_id: Some(h_s("p1")),
             snapshot: Some(h_s("snap")),
             files: Some(revert_files),
-        }),
+        }))),
         time_created: 1000,
         time_updated: 2000,
         time_busy: Some(2100),
@@ -2066,7 +2066,7 @@ fn h_save_remove(host: &SqHost, store: &SqStore) {
     let m2: SqMessage = h_assistant_msg(5, "msg2", 2000, content2);
     let rev1: Vec<SqMessage> = Vec::new();
     rev1.push(m2); rev1.push(m1);
-    session.messages_rev = rev1;
+    session.messages_rev = sq_pack_rev(&rev1);
     h_set_drafts2(host, h_no_drafts(), h_no_drafts());
     h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
     h_q_empty(host);
@@ -2087,7 +2087,7 @@ fn h_save_remove(host: &SqHost, store: &SqStore) {
     h_drain(host);
     let rev2: Vec<SqMessage> = Vec::new();
     rev2.push(m1); rev2.push(m2);
-    session.messages_rev = rev2;
+    session.messages_rev = sq_pack_rev(&rev2);
     h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
     h_q_empty(host);
     h_q_empty(host);
@@ -2100,7 +2100,7 @@ fn h_save_remove(host: &SqHost, store: &SqStore) {
     let m3: SqMessage = h_user_msg(7, "msg3", 3000, "third");
     let rev3: Vec<SqMessage> = Vec::new();
     rev3.push(m3); rev3.push(m2b);
-    session.messages_rev = rev3;
+    session.messages_rev = sq_pack_rev(&rev3);
     h_set_drafts2(host, h_no_drafts(), h_no_drafts());
     h_q1(host, SqRow { fields: h_fields1(h_some("1")) });
     h_q_empty(host);
