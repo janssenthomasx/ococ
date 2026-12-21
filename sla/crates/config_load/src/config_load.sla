@@ -1925,262 +1925,325 @@ fn cl_diagnose_selection(diags: &Vec<CfgDiagnostic>,
     }
 }
 
-fn cl_norm_head(fields: &Vec<JsonTField>,
-                diags: &Vec<CfgDiagnostic>) -> void {
+// cl_norm_head stages, split for fn-size: each helper holds
+// at most one JsonT/JObject by-value copy site; presence
+// checks go through cl_assoc_index (first match, same as
+// cl_assoc/cl_get) and object entries are walked by index
+// through &entries[i].value. Diagnostic order and fields
+// replacement order are unchanged from the original
+// single-function version.
+
+fn cl_nh_diag_unsupported(diags: &Vec<CfgDiagnostic>,
+                          path: Vec<Str>) -> void {
+    cl_diag(diags, CfgDiagKind::Unsupported, path,
+            "omitted unsupported legacy setting");
+}
+
+fn cl_nh_unsupported(fields: &Vec<JsonTField>,
+                     diags: &Vec<CfgDiagnostic>) -> void {
     let unsupported: Vec<Str> =
         cl_lit_list("logLevel|server|subagent_depth|layout");
     let i: i64 = 0;
     while i < len(unsupported) {
         let key: Str = unsupported[i];
-        match cl_assoc(fields, key) {
-            Some(_v) => {
-                let path: Vec<Str> = Vec::new();
-                path.push(key);
-                cl_diag(diags, CfgDiagKind::Unsupported, path,
-                        "omitted unsupported legacy setting");
-            },
-            None => { }
-        }
+        if cl_assoc_index(fields, key) >= 0 {
+            let path: Vec<Str> = Vec::new();
+            path.push(key);
+            cl_nh_diag_unsupported(diags, path);
+        };
         cl_fields_replace_all(fields, cl_remove_assoc(fields, key));
         i = i + 1;
     }
-    cl_norm_maps(fields, diags);
-    cl_norm_provider(fields, diags);
-    cl_norm_tail(fields, diags);
 }
 
-fn cl_norm_maps(fields: &Vec<JsonTField>,
-                diags: &Vec<CfgDiagnostic>) -> void {
+fn cl_nh_map_entry(diags: &Vec<CfgDiagnostic>, map_name: Str,
+                   entry_key: Str,
+                   entry_fields: &Vec<JsonTField>) -> void {
+    if !cl_eq(map_name, "command")
+        && cl_mem_assoc_lit(entry_fields, "name") {
+        let path: Vec<Str> = Vec::new();
+        path.push(map_name);
+        path.push(entry_key);
+        path.push(cfg_s("name"));
+        cl_nh_diag_unsupported(diags, path);
+    };
+    let path2: Vec<Str> = Vec::new();
+    path2.push(map_name);
+    path2.push(entry_key);
+    cl_diagnose_selection(diags, &path2, entry_fields);
+}
+
+fn cl_nh_map_entry_value(diags: &Vec<CfgDiagnostic>,
+                         map_name: Str, entry_key: Str,
+                         value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(entry_fields) => {
+            cl_nh_map_entry(diags, map_name, entry_key,
+                            &entry_fields);
+        },
+        _ => { }
+    }
+}
+
+fn cl_nh_map_entries(diags: &Vec<CfgDiagnostic>, map_name: Str,
+                     entries: &Vec<JsonTField>) -> void {
+    let j: i64 = 0;
+    while j < len(entries) {
+        cl_nh_map_entry_value(diags, map_name, entries[j].key,
+                              &entries[j].value);
+        j = j + 1;
+    }
+}
+
+fn cl_nh_map_value(diags: &Vec<CfgDiagnostic>, map_name: Str,
+                   value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(entries) => {
+            cl_nh_map_entries(diags, map_name, &entries);
+        },
+        _ => { }
+    }
+}
+
+fn cl_nh_maps(fields: &Vec<JsonTField>,
+               diags: &Vec<CfgDiagnostic>) -> void {
     let maps: Vec<Str> = cl_lit_list("agent|mode|command");
     let i: i64 = 0;
     while i < len(maps) {
         let map_name: Str = maps[i];
-        match cl_assoc(fields, map_name) {
-            Some(mv) => {
-                match mv {
-                    JsonT::JObject(entries) => {
-                        let j: i64 = 0;
-                        while j < len(entries) {
-                            match entries[j].value {
-                                JsonT::JObject(entry_fields) => {
-                                    if !cl_eq(map_name, "command")
-                                        && cl_mem_assoc_lit(
-                                            &entry_fields, "name") {
-                                        let path: Vec<Str> = Vec::new();
-                                        path.push(map_name);
-                                        path.push(entries[j].key);
-                                        path.push(cfg_s("name"));
-                                        cl_diag(diags,
-                                            CfgDiagKind::Unsupported,
-                                            path,
-                                            "omitted unsupported legacy setting");
-                                    };
-                                    let path2: Vec<Str> = Vec::new();
-                                    path2.push(map_name);
-                                    path2.push(entries[j].key);
-                                    cl_diagnose_selection(
-                                        diags, &path2, &entry_fields);
-                                },
-                                _ => { }
-                            }
-                            j = j + 1;
-                        }
-                    },
-                    _ => { }
-                }
-            },
-            None => { }
-        }
+        let idx: i64 = cl_assoc_index(fields, map_name);
+        if idx >= 0 {
+            cl_nh_map_value(diags, map_name, &fields[idx].value);
+        };
         i = i + 1;
     }
 }
 
-fn cl_norm_provider(fields: &Vec<JsonTField>,
-                    diags: &Vec<CfgDiagnostic>) -> void {
-    match cl_get(fields, "provider") {
-        Some(pv) => {
-            match pv {
-                JsonT::JObject(entries) => {
-                    let j: i64 = 0;
-                    while j < len(entries) {
-                        let name: Str = entries[j].key;
-                        match entries[j].value {
-                            JsonT::JObject(entry_fields) => {
-                                let keys: Vec<Str> =
-                                    cl_lit_list("id|whitelist|blacklist");
-                                let k: i64 = 0;
-                                while k < len(keys) {
-                                    if cl_mem_assoc(
-                                        &entry_fields, keys[k]) {
-                                        let path: Vec<Str> = Vec::new();
-                                        path.push(cfg_s("provider"));
-                                        path.push(name);
-                                        path.push(keys[k]);
-                                        cl_diag(diags,
-                                            CfgDiagKind::Unsupported,
-                                            path,
-                                            "omitted unsupported legacy setting");
-                                    };
-                                    k = k + 1;
-                                }
-                                match cl_get(&entry_fields, "models") {
-                                    Some(models_value) => {
-                                        match models_value {
-                                            JsonT::JObject(models) => {
-                                                let m: i64 = 0;
-                                                while m < len(models) {
-                                                    let model_name: Str =
-                                                        models[m].key;
-                                                    match models[m].value {
-                                                        JsonT::JObject(model_fields) => {
-                                                            let mkeys: Vec<Str> = cl_lit_list("release_date|attachment|reasoning|temperature|experimental");
-                                                            let k2: i64 = 0;
-                                                            while k2 < len(mkeys) {
-                                                                if cl_mem_assoc(&model_fields, mkeys[k2]) {
-                                                                    let path: Vec<Str> = Vec::new();
-                                                                    path.push(cfg_s("provider"));
-                                                                    path.push(name);
-                                                                    path.push(cfg_s("models"));
-                                                                    path.push(model_name);
-                                                                    path.push(mkeys[k2]);
-                                                                    cl_diag(diags, CfgDiagKind::Unsupported, path, "omitted unsupported legacy setting");
-                                                                };
-                                                                k2 = k2 + 1;
-                                                            }
-                                                            match cl_get(&model_fields, "status") {
-                                                                Some(sv) => {
-                                                                    let status_ok: bool = match cl_as_string(&sv) {
-                                                                        Some(st) => { cl_eq(st, "deprecated") },
-                                                                        None => { false }
-                                                                    };
-                                                                    if !status_ok {
-                                                                        let path: Vec<Str> = Vec::new();
-                                                                        path.push(cfg_s("provider"));
-                                                                        path.push(name);
-                                                                        path.push(cfg_s("models"));
-                                                                        path.push(model_name);
-                                                                        path.push(cfg_s("status"));
-                                                                        cl_diag(diags, CfgDiagKind::Unsupported, path, "omitted unsupported legacy setting");
-                                                                    };
-                                                                },
-                                                                None => { }
-                                                            }
-                                                            match cl_get(&model_fields, "interleaved") {
-                                                                Some(iv) => {
-                                                                    if cl_is_bool(&iv) {
-                                                                        let path: Vec<Str> = Vec::new();
-                                                                        path.push(cfg_s("provider"));
-                                                                        path.push(name);
-                                                                        path.push(cfg_s("models"));
-                                                                        path.push(model_name);
-                                                                        path.push(cfg_s("interleaved"));
-                                                                        cl_diag(diags, CfgDiagKind::Unsupported, path, "omitted unsupported legacy setting");
-                                                                    };
-                                                                },
-                                                                None => { }
-                                                            }
-                                                        },
-                                                        _ => { }
-                                                    }
-                                                    m = m + 1;
-                                                }
-                                            },
-                                            _ => { }
-                                        }
-                                    },
-                                    None => { }
-                                }
-                            },
-                            _ => { }
-                        }
-                        j = j + 1;
-                    }
-                },
-                _ => { }
-            }
+fn cl_nh_model_entry(diags: &Vec<CfgDiagnostic>, name: Str,
+                     model_name: Str,
+                     model_fields: &Vec<JsonTField>) -> void {
+    let base: Vec<Str> = Vec::new();
+    base.push(cfg_s("provider"));
+    base.push(name);
+    base.push(cfg_s("models"));
+    base.push(model_name);
+    let mkeys: Vec<Str> =
+        cl_lit_list("release_date|attachment|reasoning|temperature|experimental");
+    let k2: i64 = 0;
+    while k2 < len(mkeys) {
+        if cl_mem_assoc(model_fields, mkeys[k2]) {
+            cl_nh_diag_unsupported(
+                diags, cl_path_push(&base, mkeys[k2]));
+        };
+        k2 = k2 + 1;
+    }
+    let sidx: i64 = cl_assoc_index(model_fields, cfg_s("status"));
+    if sidx >= 0 {
+        let status_ok: bool = match cl_as_string(
+            &model_fields[sidx].value) {
+            Some(st) => { cl_eq(st, "deprecated") },
+            None => { false }
+        };
+        if !status_ok {
+            cl_nh_diag_unsupported(
+                diags, cl_path_push_lit(&base, "status"));
+        };
+    };
+    let iidx: i64 =
+        cl_assoc_index(model_fields, cfg_s("interleaved"));
+    if iidx >= 0 && cl_is_bool(&model_fields[iidx].value) {
+        cl_nh_diag_unsupported(
+            diags, cl_path_push_lit(&base, "interleaved"));
+    };
+}
+
+fn cl_nh_model_value(diags: &Vec<CfgDiagnostic>, name: Str,
+                     model_name: Str, value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(model_fields) => {
+            cl_nh_model_entry(diags, name, model_name,
+                              &model_fields);
         },
-        None => { }
+        _ => { }
     }
 }
 
-fn cl_norm_tail(fields: &Vec<JsonTField>,
+fn cl_nh_models_entries(diags: &Vec<CfgDiagnostic>, name: Str,
+                        models: &Vec<JsonTField>) -> void {
+    let m: i64 = 0;
+    while m < len(models) {
+        cl_nh_model_value(diags, name, models[m].key,
+                          &models[m].value);
+        m = m + 1;
+    }
+}
+
+fn cl_nh_models_value(diags: &Vec<CfgDiagnostic>, name: Str,
+                      value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(models) => {
+            cl_nh_models_entries(diags, name, &models);
+        },
+        _ => { }
+    }
+}
+
+fn cl_nh_provider_entry(diags: &Vec<CfgDiagnostic>, name: Str,
+                        entry_fields: &Vec<JsonTField>) -> void {
+    let base: Vec<Str> = Vec::new();
+    base.push(cfg_s("provider"));
+    base.push(name);
+    let keys: Vec<Str> = cl_lit_list("id|whitelist|blacklist");
+    let k: i64 = 0;
+    while k < len(keys) {
+        if cl_mem_assoc(entry_fields, keys[k]) {
+            cl_nh_diag_unsupported(
+                diags, cl_path_push(&base, keys[k]));
+        };
+        k = k + 1;
+    }
+    let midx: i64 = cl_assoc_index(entry_fields, cfg_s("models"));
+    if midx >= 0 {
+        cl_nh_models_value(diags, name,
+                           &entry_fields[midx].value);
+    };
+}
+
+fn cl_nh_provider_entry_value(diags: &Vec<CfgDiagnostic>,
+                              name: Str, value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(entry_fields) => {
+            cl_nh_provider_entry(diags, name, &entry_fields);
+        },
+        _ => { }
+    }
+}
+
+fn cl_nh_provider_entries(diags: &Vec<CfgDiagnostic>,
+                          entries: &Vec<JsonTField>) -> void {
+    let j: i64 = 0;
+    while j < len(entries) {
+        cl_nh_provider_entry_value(diags, entries[j].key,
+                                   &entries[j].value);
+        j = j + 1;
+    }
+}
+
+fn cl_nh_provider_value(diags: &Vec<CfgDiagnostic>,
+                        value: &JsonT) -> void {
+    match value {
+        JsonT::JObject(entries) => {
+            cl_nh_provider_entries(diags, &entries);
+        },
+        _ => { }
+    }
+}
+
+fn cl_nh_provider(fields: &Vec<JsonTField>,
+                  diags: &Vec<CfgDiagnostic>) -> void {
+    let idx: i64 = cl_assoc_index(fields, cfg_s("provider"));
+    if idx >= 0 {
+        cl_nh_provider_value(diags, &fields[idx].value);
+    };
+}
+
+fn cl_nh_snapshot(fields: &Vec<JsonTField>,
+                  diags: &Vec<CfgDiagnostic>) -> void {
+    let idx: i64 = cl_assoc_index(fields, cfg_s("snapshot"));
+    if idx >= 0 {
+        if cl_is_bool(&fields[idx].value) {
+            cl_prefer(fields, diags, "snapshots",
+                      Some(fields[idx].value));
+        } else {
+            cl_diag_invalid(diags, cl_path_of("snapshot"));
+        };
+    };
+    cl_fields_remove(fields, "snapshot");
+}
+
+fn cl_nh_autoupdate(fields: &Vec<JsonTField>,
+                    diags: &Vec<CfgDiagnostic>) -> void {
+    let idx: i64 = cl_assoc_index(fields, cfg_s("autoupdate"));
+    if idx >= 0 {
+        match cl_as_bool(&fields[idx].value) {
+            Some(flag) => {
+                if flag {
+                    cl_prefer(fields, diags, "update",
+                              Some(cl_jlit("auto")));
+                } else {
+                    cl_prefer(fields, diags, "update",
+                              Some(cl_jlit("disable")));
+                };
+            },
+            None => {
+                match cl_as_string(&fields[idx].value) {
+                    Some(text) => {
+                        if cl_eq(text, "notify") {
+                            cl_prefer(fields, diags, "update",
+                                      Some(cl_jlit("notify")));
+                        } else {
+                            cl_diag_invalid(
+                                diags, cl_path_of("autoupdate"));
+                        };
+                    },
+                    None => {
+                        cl_diag_invalid(
+                            diags, cl_path_of("autoupdate"));
+                    }
+                }
+            }
+        }
+    };
+    cl_fields_remove(fields, "autoupdate");
+}
+
+fn cl_nh_autoshare(fields: &Vec<JsonTField>,
+                   diags: &Vec<CfgDiagnostic>) -> void {
+    let idx: i64 = cl_assoc_index(fields, cfg_s("autoshare"));
+    if idx >= 0 {
+        match cl_as_bool(&fields[idx].value) {
+            Some(flag) => {
+                if flag {
+                    cl_prefer(fields, diags, "share",
+                              Some(cl_jlit("auto")));
+                };
+            },
+            None => {
+                cl_diag_invalid(diags, cl_path_of("autoshare"));
+            }
+        }
+    };
+    cl_fields_remove(fields, "autoshare");
+}
+
+fn cl_nh_attachment(fields: &Vec<JsonTField>,
+                     diags: &Vec<CfgDiagnostic>) -> void {
+    let idx: i64 = cl_assoc_index(fields, cfg_s("attachment"));
+    if idx >= 0 {
+        let value: JsonT = fields[idx].value;
+        if cl_assoc_index(fields, cfg_s("media")) < 0 {
+            cl_fields_set(fields, "media", value);
+        } else {
+            cl_prefer(fields, diags, "media", Some(value));
+        };
+    };
+    cl_fields_remove(fields, "attachment");
+}
+
+fn cl_norm_head(fields: &Vec<JsonTField>,
                 diags: &Vec<CfgDiagnostic>) -> void {
+    cl_nh_unsupported(fields, diags);
+    cl_nh_maps(fields, diags);
+    cl_nh_provider(fields, diags);
     // validate_native snapshots/update/share/media
     cl_validate_native(fields, diags, "snapshots", 1);
     cl_validate_native(fields, diags, "update", 2);
     cl_validate_native(fields, diags, "share", 3);
     cl_validate_native(fields, diags, "media", 4);
-    match cl_get(fields, "snapshot") {
-        Some(v) => {
-            if cl_is_bool(&v) {
-                cl_prefer(fields, diags, "snapshots", Some(v));
-            } else {
-                cl_diag_invalid(diags, cl_path_of("snapshot"));
-            };
-        },
-        None => { }
-    }
-    cl_fields_remove(fields, "snapshot");
-    match cl_get(fields, "autoupdate") {
-        Some(au_value) => {
-            match au_value {
-                JsonT::JBool(flag) => {
-                    if flag {
-                        cl_prefer(fields, diags, "update",
-                                  Some(cl_jlit("auto")));
-                    } else {
-                        cl_prefer(fields, diags, "update",
-                                  Some(cl_jlit("disable")));
-                    };
-                },
-                JsonT::JString(text) => {
-                    if cl_eq(text, "notify") {
-                        cl_prefer(fields, diags, "update",
-                                  Some(cl_jlit("notify")));
-                    } else {
-                        cl_diag_invalid(diags,
-                                        cl_path_of("autoupdate"));
-                    };
-                },
-                _ => {
-                    cl_diag_invalid(diags, cl_path_of("autoupdate"));
-                }
-            }
-        },
-        None => { }
-    }
-    cl_fields_remove(fields, "autoupdate");
-    match cl_get(fields, "autoshare") {
-        Some(as_value) => {
-            match as_value {
-                JsonT::JBool(flag) => {
-                    if flag {
-                        cl_prefer(fields, diags, "share",
-                                  Some(cl_jlit("auto")));
-                    };
-                },
-                _ => {
-                    cl_diag_invalid(diags, cl_path_of("autoshare"));
-                }
-            }
-        },
-        None => { }
-    }
-    cl_fields_remove(fields, "autoshare");
-    match cl_get(fields, "attachment") {
-        Some(value) => {
-            match cl_get(fields, "media") {
-                None => {
-                    cl_fields_set(fields, "media", value);
-                },
-                Some(_m) => {
-                    cl_prefer(fields, diags, "media", Some(value));
-                }
-            }
-        },
-        None => { }
-    }
-    cl_fields_remove(fields, "attachment");
+    cl_nh_snapshot(fields, diags);
+    cl_nh_autoupdate(fields, diags);
+    cl_nh_autoshare(fields, diags);
+    cl_nh_attachment(fields, diags);
 }
 
 fn cl_validate_native(fields: &Vec<JsonTField>,
