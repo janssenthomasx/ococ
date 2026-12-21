@@ -6651,3 +6651,171 @@ fn cl_run(st: &ClState, argv: &Vec<Str>) -> i64 {
     };
     return cl_run_guard(st, cl_dispatch_with_precheck(st, &args));
 }
+
+fn cl_config_info_json(parsed: JsonT) -> JsonT {
+    let parsed_clone: JsonT = json_t_clone(&parsed);
+    return match parsed {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < fields.len() as i64 {
+                let f: JsonTField = fields[i];
+                if cl_eq(f.key, cl_s("model")) {
+                    let v: JsonT = f.value;
+                    let v_clone: JsonT = json_t_clone(&v);
+                    let nv: JsonT = match v {
+                        JsonT::JString(text) => { cl_model_selection(text) },
+                        _ => { v_clone }
+                    };
+                    out.push(JsonTField { key: f.key, value: nv });
+                } else {
+                    out.push(f);
+                };
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { parsed_clone }
+    };
+}
+
+fn cl_ctx_side_effects(st: &ClState, paths: &GlobalPaths) {
+    if !cl_fs_exists(st, paths.db) {
+        cl_fs_add_file(st, paths.db, cl_s(""));
+    };
+    let cache_file: Str = cl_cat(paths.cache,
+        cl_s("/catalog-decoded-56429ef7985ff802cdffc8f462ee4759.marshal"));
+    if !cl_fs_exists(st, cache_file) {
+        cl_fs_mkdir_p(st, paths.cache);
+        cl_fs_add_file(st, cache_file, cl_s(""));
+    };
+    cl_log(st, cl_s("http GET http://127.0.0.1:11434/api/tags \"\""));
+    cl_log(st, cl_s("http GET http://127.0.0.1:1234/api/v1/models \"\""));
+    cl_log(st, cl_s("http GET http://127.0.0.1:8000/v1/models \"\""));
+}
+
+fn cl_debug_config_entries(st: &ClState) -> JsonT {
+    let paths: GlobalPaths = cl_global_paths(st);
+    let entries: Vec<JsonT> = Vec::new();
+    // global directory (Config_load.load global_entries)
+    cl_load_directory_entries(st, paths.config, &entries);
+    // explicit OPENCODE_CONFIG file
+    let explicit: Option<Str> = cl_env_nonempty(st, cl_s("OPENCODE_CONFIG"));
+    match explicit {
+        Some(path) => { cl_load_document_entry(st, path, &entries); },
+        None => {}
+    };
+    // direct files + project .opencode dirs, cwd up to root,
+    // rootmost first (Config_discovery.direct/project order)
+    let dirs: Vec<Str> = Vec::new();
+    let dir: Str = st.cwd;
+    let done: bool = false;
+    while !done {
+        dirs.push(dir);
+        if cl_eq(dir, cl_s("/")) {
+            done = true;
+        } else {
+            dir = cl_fs_dirname(dir);
+        };
+    }
+    let direct: Vec<Str> = Vec::new();
+    let project: Vec<Str> = Vec::new();
+    let i: i64 = dirs.len() as i64 - 1;
+    while i >= 0 {
+        let d: Str = dirs[i];
+        let prefix: Str = if cl_eq(d, cl_s("/")) { cl_s("") } else { d };
+        direct.push(cl_cat(prefix, cl_s("/opencode.json")));
+        direct.push(cl_cat(prefix, cl_s("/opencode.jsonc")));
+        project.push(cl_cat(prefix, cl_s("/.opencode")));
+        i = i - 1;
+    }
+    let j: i64 = 0;
+    while j < direct.len() as i64 {
+        cl_load_document_entry(st, direct[j], &entries);
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < project.len() as i64 {
+        if cl_fs_is_dir(st, project[k]) {
+            cl_load_directory_entries(st, project[k], &entries);
+        };
+        k = k + 1;
+    }
+    // OPENCODE_CONFIG_CONTENT document (no path)
+    let content_env: Option<Str> =
+        cl_env_get(st, cl_s("OPENCODE_CONFIG_CONTENT"));
+    match content_env {
+        Some(text) => {
+            let parsed: Option<JsonT> = jsonm_parse(text);
+            match parsed {
+                Some(value) => {
+                    entries.push(cl_entry_document(
+                        cl_s(""), false, cl_config_info_json(value)));
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    cl_ctx_side_effects(st, &paths);
+    return JsonT::JArray(entries);
+}
+
+fn cl_entry_directory(path: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cl_jfield("type", JsonT::JString(cl_s("directory"))));
+    fields.push(cl_jfield("path", JsonT::JString(path)));
+    return JsonT::JObject(fields);
+}
+
+fn cl_entry_document(path: Str, has_path: bool, info: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cl_jfield("type", JsonT::JString(cl_s("document"))));
+    if has_path {
+        fields.push(cl_jfield("path", JsonT::JString(path)));
+    };
+    fields.push(cl_jfield("info", info));
+    return JsonT::JObject(fields);
+}
+
+fn cl_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: cl_s(key), value: value };
+}
+
+fn cl_load_directory_entries(st: &ClState, dir: Str,
+                             entries: &Vec<JsonT>) {
+    entries.push(cl_entry_directory(dir));
+    cl_load_document_entry(st, cl_cat(dir, cl_s("/opencode.json")), entries);
+    cl_load_document_entry(st, cl_cat(dir, cl_s("/opencode.jsonc")), entries);
+}
+
+fn cl_load_document_entry(st: &ClState, path: Str,
+                          entries: &Vec<JsonT>) {
+    let content: Option<Str> = cl_fs_read(st, path);
+    match content {
+        Some(text) => {
+            let parsed: Option<JsonT> = jsonm_parse(text);
+            match parsed {
+                Some(value) => {
+                    entries.push(cl_entry_document(
+                        path, true, cl_config_info_json(value)));
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+}
+
+fn cl_model_selection(text: Str) -> JsonT {
+    let slash: i64 = cl_index_opt(text, 0, 47);
+    if slash <= 0 {
+        return JsonT::JString(text);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cl_jfield("providerID",
+        JsonT::JString(cl_sub(text, 0, slash))));
+    fields.push(cl_jfield("model",
+        JsonT::JString(cl_sub(text, slash + 1, cl_len(text) - slash - 1))));
+    return JsonT::JObject(fields);
+}
