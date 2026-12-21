@@ -266,4 +266,7 @@ members = [
   "run_cmd",
   "generate_ops",
   "runner_routing",
+  "mcp",
+  "sqlite_store",
+  "tui_input",
 ]
