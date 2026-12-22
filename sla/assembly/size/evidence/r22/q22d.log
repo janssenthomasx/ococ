@@ -1,0 +1,28 @@
+== D start 04:00:01
+== D rc=0 04:02:13
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+gc rc=0
+-rwxr-xr-x 1 sandbox sandbox 3267568 Dec 22 04:02 opencode-sla.gc
+   text	   data	    bss	    dec	    hex	filename
+2713817	    664	1065739024	1068453505	3faf4e81	opencode-sla.gc
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+SMOKEDONE
+d_nr/out.1000000000 DIFF 10863
+d_nr/out.1300000000 == oracle
+d_nr/out.1900000000 == oracle
+run/q22d.sh: line 18: d_p3/out.*: No such file or directory
+d_p3/out.* DIFF 
+heap=1900000000 rc=0 lines=11290 run=5.62 1344152 as=8.90 2780824 err=
+heap=1300000000 rc=0 lines=11290 run=5.40 1344192 as=8.57 2780824 err=
+heap=1000000000 rc=235 lines=10863 run=4.86 1087884 as=9.38 2780800 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=25520358
+DONE
+DUMPFAIL
+/workspace/work/sla-size/run/p3/cli_harness_p3.sla:3:1: FileNotFound: import "../src/cli.sla" does not resolve to a file (searched from /workspace/work/sla-size/run/p3 upward)
+CLIDONE
+DIFF0 count: 25
+QDDONE

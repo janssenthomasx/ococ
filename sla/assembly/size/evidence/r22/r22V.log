@@ -1,0 +1,23 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/full/ts_V.exe sa=/workspace/work/sla-size/full/sa_D.exe basm_env='SA_NO_INLINE=1 SA_FUNCTION_SECTIONS=1 SA_NO_ALLOC_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_ALLOC_DIE=1 SA_MEMCPY_CALL=1' as_flags='--reduce-memory-overheads' linker=x86_64-linux-gnu-ld
+[11.2s] assemble_units 11.126966936s
+[72.9s] dump+build-asm phase 61.676314380s
+[103.3s] as+weaken phase 30.408830032s
+/workspace/work/sla-size/full/r22V/runtime.s: Assembler messages:
+/workspace/work/sla-size/full/r22V/runtime.s:396: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/full/r22V/runtime.s:396: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/full/r22V/runtime.s:397: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/full/r22V/runtime.s:458: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/full/r22V/runtime.s:521: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/full/r22V/runtime.s:540: Warning: mnemonic suffix used with `mov'
+[105.8s] runtime 1.629036567s
+[108.6s] link 2.785336988s (2.76 99588)
+-rwxr-xr-x 1 sandbox sandbox 72005688 Dec 22 04:09 /workspace/work/sla-size/full/r22V/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+67128167	    664	1065739024	1132867855	4386310f	/workspace/work/sla-size/full/r22V/opencode-sla
+sum dump: 24.8 cpu-s(wall per unit summed), peak RSS 113 MB
+sum basm: 30.2 cpu-s(wall per unit summed), peak RSS 162 MB
+sum as: 26.3 cpu-s(wall per unit summed), peak RSS 302 MB
+sum weaken: 3.1s
+total SA bytes: 234327925
+total .s bytes: 406576184
+[111.7s] done

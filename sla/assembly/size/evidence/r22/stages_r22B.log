@@ -1,0 +1,16 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/sla-front-up/_build/default/test/test_sla.exe sa=/workspace/work/sla-size/ocaml-sci-up/_build/default/bin/main.exe basm_env='SA_NO_INLINE=1' as_flags='--reduce-memory-overheads' linker=x86_64-linux-gnu-ld
+[15.2s] assemble_units 15.140167471s
+[81.0s] dump+build-asm phase 65.882102139s
+[146.6s] as+weaken phase 65.570900808s
+[149.7s] runtime 2.196543557s
+[155.3s] link 5.596666582s (5.58 52408)
+-rwxr-xr-x 1 sandbox sandbox 168568192 Dec 22 03:59 /workspace/work/sla-size/full/r22B/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+163145563	    664	1065739024	1228885251	493f4d03	/workspace/work/sla-size/full/r22B/opencode-sla
+sum dump: 19.6 cpu-s(wall per unit summed), peak RSS 131 MB
+sum basm: 39.6 cpu-s(wall per unit summed), peak RSS 368 MB
+sum as: 55.3 cpu-s(wall per unit summed), peak RSS 889 MB
+sum weaken: 9.0s
+total SA bytes: 307149356
+total .s bytes: 1024576331
+[159.5s] done

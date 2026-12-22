@@ -1,0 +1,23 @@
+== r22C start 03:45:50
+== r22C rc=0 03:48:23
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+gc link rc=0
+-rwxr-xr-x 1 sandbox sandbox 5802864 Dec 22 03:48 opencode-sla.gc
+   text	   data	    bss	    dec	    hex	filename
+5250452	    664	1065739024	1070990140	3fd6033c	opencode-sla.gc
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+== r22A start 03:48:25
+== r22A rc=0 03:56:46
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+== r22B start 03:56:47
+== r22B rc=0 03:59:26
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+QDONE

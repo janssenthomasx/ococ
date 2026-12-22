@@ -1,0 +1,71 @@
+filename_util sa=51961 s=288768 text=57043 dump=0.05 11800 basm=0.13 15008 as=0.04 8276 run=0.01 10392 rc=0 lines=31
+DIFF0 filename_util 31 lines
+env_util sa=55239 s=283283 text=52640 dump=0.06 11800 basm=0.03 14916 as=0.03 7508 run=0.01 10392 rc=0 lines=8
+DIFF0 env_util 8 lines
+json sa=814747 s=2091564 text=373260 dump=0.10 17332 basm=0.13 28720 as=0.15 42836 run=0.01 10540 rc=0 lines=18
+DIFF0 json 18 lines
+/workspace/work/sla-size/run/d22D/fuzzy.s: Assembler messages:
+/workspace/work/sla-size/run/d22D/fuzzy.s:377: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/fuzzy.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/run/d22D/fuzzy.s:378: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/fuzzy.s:439: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/fuzzy.s:501: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/fuzzy.s:511: Warning: mnemonic suffix used with `mov'
+fuzzy sa=1898267 s=5825176 text=1076824 dump=0.14 22700 basm=0.43 60636 as=0.37 111188 run=7.11 736896 rc=0 lines=69211
+DIFF0 fuzzy 69211 lines
+qr sa=412472 s=1543299 text=285178 dump=0.19 14616 basm=0.11 24260 as=0.10 31444 run=1.58 934352 rc=0 lines=865
+DIFF0 qr 865 lines
+x25519 sa=238475 s=695935 text=141579 dump=0.06 14104 basm=0.07 19780 as=0.07 16852 run=0.14 10920 rc=0 lines=21
+DIFF0 x25519 21 lines
+mime sa=224114 s=1322848 text=272810 dump=0.08 13720 basm=0.09 21844 as=0.10 31316 run=0.04 11068 rc=0 lines=168
+DIFF0 mime 168 lines
+/workspace/work/sla-size/run/d22D/tui_input.s: Assembler messages:
+/workspace/work/sla-size/run/d22D/tui_input.s:377: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/tui_input.s:377: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/run/d22D/tui_input.s:378: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/tui_input.s:439: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/tui_input.s:501: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/tui_input.s:511: Warning: mnemonic suffix used with `mov'
+tui_input sa=4613240 s=14964060 text=2831298 dump=0.31 41708 basm=1.02 123420 as=0.88 301372 run=2.37 357268 rc=0 lines=8172
+DIFF0 tui_input 8172 lines
+config_load sa=5383862 s=25364703 text=4886558 dump=0.56 54352 basm=1.60 168216 as=1.59 528836 run=0.52 82716 rc=0 lines=350
+DIFF0 config_load 350 lines
+sqlite_store sa=6265264 s=23206656 text=4650456 dump=0.49 54508 basm=1.63 176216 as=1.42 513072 run=0.56 64796 rc=0 lines=772
+DIFF0 sqlite_store 772 lines
+tui_wiring sa=5231852 s=25435801 text=5421872 dump=0.52 65604 basm=1.79 168864 as=1.54 603676 run=0.46 38640 rc=0 lines=964
+DIFF0 tui_wiring 964 lines
+/workspace/work/sla-size/run/d22D/generate_ops.s: Assembler messages:
+/workspace/work/sla-size/run/d22D/generate_ops.s:389: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/generate_ops.s:389: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/run/d22D/generate_ops.s:390: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/generate_ops.s:451: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/d22D/generate_ops.s:513: Warning: mnemonic suffix used with `mov'
+generate_ops sa=12827141 s=56380453 text=11453646 dump=1.24 102504 basm=3.81 375164 as=3.41 1257676 run=0.92 101260 rc=0 lines=341
+DIFF0 generate_ops 341 lines
+runner_routing sa=5815246 s=37838478 text=7820722 dump=0.67 74032 basm=2.46 225144 as=3.03 866104 run=2.36 444452 rc=0 lines=1862
+DIFF0 runner_routing 1862 lines
+mcp sa=5580244 s=21931604 text=4420063 dump=0.61 50728 basm=1.58 159480 as=1.42 488748 run=0.66 115396 rc=0 lines=561
+DIFF0 mcp 561 lines
+mini sa=4905388 s=17463905 text=3491466 dump=0.44 44760 basm=1.18 139944 as=1.14 381856 run=0.38 40596 rc=0 lines=565
+DIFF0 mini 565 lines
+tui_slash sa=426452 s=1518270 text=296890 dump=0.07 14616 basm=0.14 24212 as=0.18 34132 run=0.07 20940 rc=0 lines=306
+DIFF0 tui_slash 306 lines
+session_store sa=1484682 s=6027671 text=1268520 dump=0.16 23444 basm=0.43 56196 as=0.42 140884 run=0.24 29108 rc=0 lines=896
+DIFF0 session_store 896 lines
+provider_openai sa=8167412 s=44470303 text=9380153 dump=0.69 73772 basm=2.92 294536 as=3.10 1027260 run=28.32 1723620 rc=0 lines=1183
+DIFF0 provider_openai 1183 lines
+message_json sa=2031289 s=7678249 text=1544898 dump=0.23 29236 basm=0.51 65512 as=0.51 166868 run=1.42 849192 rc=0 lines=520
+DIFF0 message_json 520 lines
+tool_edit sa=2770582 s=15146497 text=3447223 dump=0.33 40952 basm=1.15 117652 as=0.94 361708 run=0.71 69508 rc=0 lines=3325
+DIFF0 tool_edit 3325 lines
+tool_patch sa=3587008 s=20473745 text=4441832 dump=0.48 36856 basm=1.74 146836 as=1.34 452256 run=3.26 553724 rc=0 lines=2208
+DIFF0 tool_patch 2208 lines
+server_handlers sa=7400354 s=36650223 text=7592536 dump=0.89 84744 basm=2.85 261660 as=2.79 826400 run=1.25 180880 rc=0 lines=1260
+DIFF0 server_handlers 1260 lines
+jsonc_edit sa=1102068 s=3088416 text=559855 dump=0.16 20212 basm=0.23 37660 as=0.30 62676 run=0.10 11416 rc=0 lines=140
+DIFF0 jsonc_edit 140 lines
+tui_dialogs sa=2569503 s=8760352 text=1734661 dump=0.24 28996 basm=0.66 81888 as=0.69 186504 run=3.85 529356 rc=0 lines=4861
+DIFF0 tui_dialogs 4861 lines
+session_runner sa=831918 s=3316961 text=684600 dump=0.12 17848 basm=0.28 35508 as=0.26 77268 run=0.09 14416 rc=0 lines=217
+DIFF0 session_runner 217 lines
+DONE

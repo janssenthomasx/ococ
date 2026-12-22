@@ -1,0 +1,155 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/full/ts_M.exe sa=/workspace/work/sla-size/full/sa_C.exe basm_env='SA_NO_INLINE=1 SA_FUNCTION_SECTIONS=1 SA_NO_ALLOC_INLINE=1' as_flags='--reduce-memory-overheads' linker=x86_64-linux-gnu-ld
+[10.1s] assemble_units 10.109774389s
+environment: line 12: /workspace/work/sla-size/full/r22M/obj/unit6.log: No such file or directory
+environment: line 13: /workspace/work/sla-size/full/r22M/obj/unit6.log: No such file or directory
+grep: /workspace/work/sla-size/full/r22M/obj/unit6.build.err: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit7.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit7.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit7.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit8.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit8.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit8.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit9.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit9.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit9.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit10.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit10.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit10.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit11.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit11.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit11.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit12.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit12.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit12.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit13.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit13.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit13.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit14.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit14.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit14.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit15.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit15.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit15.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit16.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit16.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit16.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit17.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit17.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit17.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit18.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit18.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit18.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit19.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit19.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit19.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit20.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit20.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit20.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit21.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit21.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit21.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit22.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit22.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit22.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit23.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit23.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit23.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit24.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit24.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit24.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit25.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit25.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit25.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit26.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit26.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit26.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit27.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit27.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit27.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit28.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit28.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit28.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit29.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit29.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit29.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit30.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit30.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit30.log: No such file or directory
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/workspace/work/sla-size/full/r22M/units/units.json'
+environment: line 4: /workspace/work/sla-size/full/r22M/obj/unit31.sa: No such file or directory
+environment: line 5: /workspace/work/sla-size/full/r22M/obj/unit31.log: No such file or directory
+environment: line 6: /workspace/work/sla-size/full/r22M/obj/unit31.log: No such file or directory

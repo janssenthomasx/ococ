@@ -1,0 +1,56 @@
+From fdfc8575d21bc7e8fb62c9c125ce795b42686a9f Mon Sep 17 00:00:00 2001
+From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
+Date: Tue, 22 Dec 2026 03:49:22 +0000
+Subject: [PATCH 5/6] build-asm: SA_FUNCTION_SECTIONS=1 puts each --object
+ function in .text.<label> for ld --gc-sections
+
+Default off (output unchanged).  Full opencode-sla (K=32, rebased on 681808e,
+frontend 562f2a5+ours): plain ld 165,080,960 B (text 160,201,877); same objects
+with ld --gc-sections 5,802,864 B (text 5,250,452); smoke --version/--help/
+run --help byte-equal to the OCaml reference for both.  full_main.sla only
+reaches the cli model, so 96.7% of text is unreferenced from _start.
+---
+ lib/emit_asm.ml | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/lib/emit_asm.ml b/lib/emit_asm.ml
+index 2119323..6114e6f 100644
+--- a/lib/emit_asm.ml
++++ b/lib/emit_asm.ml
+@@ -139443,11 +139443,23 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+                  || pre "__sla_release_" || pre "__sla_reldup_"
+                  || pre "__sla_move_" || pre "__sla_relelems_")
+            in
++           (* hark sla-size: SA_FUNCTION_SECTIONS=1 (--object) puts
++              every other function in its own .text.<label> section
++              so the final link can drop unreferenced functions with
++              ld --gc-sections (the linker keeps exactly what a
++              relocation reaches from the entry).  Default off:
++              output unchanged. *)
++           let fsec =
++             (not comdat) && mode = Object && fsig.fkind <> Test_func
++             && Sys.getenv_opt "SA_FUNCTION_SECTIONS" = Some "1"
++           in
+            if comdat then begin
+              let l = fn_label fsig in
+              e (Printf.sprintf
+                   "    .pushsection .text.%s,\"axG\",@progbits,%s,comdat" l l)
+-           end;
++           end else if fsec then
++             e (Printf.sprintf
++                  "    .pushsection .text.%s,\"ax\",@progbits" (fn_label fsig));
+            emit_function ~link ~mode ~inline_plan ~constprop ~alloc_inline ~flush_elide ~modify_inline ~pure_callees m fsig texts buf;
+            if mode = Object && fsig.fkind <> Test_func then begin
+              (* bare-name alias: extern call sites use the bare name,
+@@ -139458,7 +139470,7 @@ let emit_asm ?(link = Static) ?(mode = Whole) m =
+              e (Printf.sprintf "    .type %s, @function" bare);
+              e (Printf.sprintf "    .set %s, %s" bare (fn_label fsig))
+            end;
+-           if comdat then e "    .popsection"
++           if comdat || fsec then e "    .popsection"
+          end)
+       m.sigs;
+   if prof then pt_funcs := Unix.gettimeofday ();
+-- 
+2.47.3
+

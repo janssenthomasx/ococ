@@ -17,6 +17,9 @@ BASM_ENV=${BASM_ENV:-SA_NO_INLINE=1}
 AS_FLAGS=${AS_FLAGS:---reduce-memory-overheads}
 LINKER=${LINKER:-${CROSS}ld}
 WEAKEN=${WEAKEN:-1}
+# upstream 681808e+ (ef695e0): object units bake SA_HEAP_MB into the alloc-inline bound;
+# HEAP_MB sets it for units and runtime alike and makes HEAP match (must agree).
+if [ -n "${HEAP_MB:-}" ]; then export SA_HEAP_MB=$HEAP_MB; HEAP=$((HEAP_MB*1048576)); fi
 ulimit -s unlimited
 mkdir -p "$WORK/units" "$WORK/obj"
 now() { date +%s.%N; }

@@ -1,0 +1,49 @@
+json rc=0 DIFF0 text=217576 lines=18
+qr rc=0 DIFF0 text=110066 lines=865
+mime rc=0 DIFF0 text=73666 lines=168
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s: Assembler messages:
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:381: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:381: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:382: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:443: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:506: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/fuzzy.rt.s:516: Warning: mnemonic suffix used with `mov'
+fuzzy rc=0 DIFF0 text=515514 lines=69211
+/workspace/work/sla-size/run/o22D/tui_input.rt.s: Assembler messages:
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:381: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:381: Warning: NOTE: Such forms are deprecated and will be rejected by a future version of the assembler
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:382: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:443: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:506: Warning: mnemonic suffix used with `mov'
+/workspace/work/sla-size/run/o22D/tui_input.rt.s:516: Warning: mnemonic suffix used with `mov'
+tui_input rc=0 DIFF0 text=1276420 lines=8172
+tool_edit rc=0 DIFF0 text=1089681 lines=3325
+config_load rc=0 DIFF0 text=1478062 lines=350
+message_json rc=0 DIFF0 text=605729 lines=520
+OBJDONE
+d_p3/out.1900000000 == oracle
+d_p3/out.384000000 DIFF 10836
+d_p3/out.448000000 == oracle
+DUMPFAIL
+/workspace/work/sla-size/run/p3/cli_harness_p3.sla:3:1: FileNotFound: import "../src/cli.sla" does not resolve to a file (searched from /workspace/work/sla-size/run/p3 upward)
+heap=1900000000 rc=0 lines=11290 run=5.00 503144 as=9.75 2782864 err=
+heap=448000000 rc=0 lines=11290 run=5.02 501796 as=8.57 2782860 err=
+heap=384000000 rc=235 lines=10836 run=4.33 463164 as=8.06 2782864 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=25546106
+DONE
+P3DONE
+== V start 04:07:28
+== V rc=0 04:09:20
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+gc rc=0
+-rwxr-xr-x 1 sandbox sandbox 2874416 Dec 22 04:09 opencode-sla.gc
+   text	   data	    bss	    dec	    hex	filename
+2320953	    664	1065739024	1068060641	3fa94fe1	opencode-sla.gc
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+r22D free call sites: 3065
+r22V free call sites: 3065
+VDONE
