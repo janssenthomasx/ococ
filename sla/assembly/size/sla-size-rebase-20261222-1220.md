@@ -255,6 +255,13 @@ G strip 后 38.1 MB。可能的剩余手段：
 - upstream 有直接写 .o 的编码器（obj_encode.ml）。如果它只支持 emitter 原有的指令子集，就可能不认识 `xorps` / `movups xmm15`。本轮全部走 gas，直接编码路径**未测**。
 - lld `--icf=all` 只跑了 smoke。
 
-## 9. 远端校验
+## 9. 远端校验（`git ls-remote`，2026-12-22 13:05 CST）
 
-（待更新）
+```
+janssenthomasx/ocaml-sci  f517f9dbd099a04318452ca622aed8c5023c5e42  refs/heads/hark-sla-size-20261222
+janssenthomasx/ocaml-sci  32e6e1ba0509f3222889dbf98f817e200e80b57b  refs/heads/hark-sla-size-20261222-frontend
+janssenthomasx/ococ       67f814353f2c2f73de8a1dd2de1a636c3ccad9df  refs/heads/hark-sla-size-20261222   (本报告这一节之前的提交；这一节由下一个提交写入)
+```
+
+- 只推送到 janssenthomasx 的 fork。
+- 没有动 layola13，没有动 main/master，没有 force push。
