@@ -1,7 +1,7 @@
 From 829fe5fff5fe917e57e00f471d39262856e36f6e Mon Sep 17 00:00:00 2001
 From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
 Date: Mon, 21 Dec 2026 14:19:18 +0000
-Subject: [PATCH 2/5] sla_lower: phase 2 last-use copy->move (fresh
+Subject: [PATCH 2/6] sla_lower: phase 2 last-use copy->move (fresh
  temporaries, returned/tail owned bindings, push staging, Vec grow)
 
 A deep copy whose source is provably dead right after the copy becomes a byte

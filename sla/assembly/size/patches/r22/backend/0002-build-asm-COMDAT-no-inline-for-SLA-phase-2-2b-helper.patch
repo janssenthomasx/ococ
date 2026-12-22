@@ -1,7 +1,7 @@
 From 40921988898970fdb70b299307c16191fa0ae984 Mon Sep 17 00:00:00 2001
 From: Janssen Thomas <janssenthomasx@gmail.com>
 Date: Mon, 21 Dec 2026 14:26:29 +0000
-Subject: [PATCH 2/6] build-asm: COMDAT + no-inline for SLA phase 2/2b helpers
+Subject: [PATCH 2/9] build-asm: COMDAT + no-inline for SLA phase 2/2b helpers
  (__sla_move_, __sla_release_, __sla_reldup_)
 
 ---

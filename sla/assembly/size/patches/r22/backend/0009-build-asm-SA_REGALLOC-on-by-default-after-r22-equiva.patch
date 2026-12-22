@@ -1,0 +1,35 @@
+From f517f9dbd099a04318452ca622aed8c5023c5e42 Mon Sep 17 00:00:00 2001
+From: Janssen Thomas <janssenthomasx@gmail.com>
+Date: Tue, 22 Dec 2026 04:59:24 +0000
+Subject: [PATCH 9/9] build-asm: SA_REGALLOC on by default after r22
+ equivalence (25/25 crates, 8 obj harnesses, cli vs OCaml oracle, smoke);
+ SA_REGALLOC=0 turns it off
+
+---
+ lib/sa_regalloc.ml | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/lib/sa_regalloc.ml b/lib/sa_regalloc.ml
+index b7713e7..16931a9 100644
+--- a/lib/sa_regalloc.ml
++++ b/lib/sa_regalloc.ml
+@@ -28,12 +28,13 @@
+    candidate slots; their address is never taken.  Every instruction
+    the pass does not model kills all forwarding facts and reads every
+    register; unknown jump targets read every slot and register.
+-   Default off; SA_REGALLOC=1 turns it on. *)
++   Default on (after the r22 equivalence runs); SA_REGALLOC=0 turns
++   it off. *)
+ 
+ let enabled () =
+   match Sys.getenv_opt "SA_REGALLOC" with
+-  | Some "1" -> true
+-  | _ -> false
++  | Some "0" -> false
++  | _ -> true
+ 
+ (* stack_alloc areas of the function being emitted: (off, size) means
+    bytes [rbp-off, rbp-off+size).  Set by Emit_asm.emit_function. *)
+-- 
+2.47.3
+

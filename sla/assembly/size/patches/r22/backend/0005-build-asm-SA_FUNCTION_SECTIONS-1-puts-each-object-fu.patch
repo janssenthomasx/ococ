@@ -1,7 +1,7 @@
 From fdfc8575d21bc7e8fb62c9c125ce795b42686a9f Mon Sep 17 00:00:00 2001
 From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
 Date: Tue, 22 Dec 2026 03:49:22 +0000
-Subject: [PATCH 5/6] build-asm: SA_FUNCTION_SECTIONS=1 puts each --object
+Subject: [PATCH 5/9] build-asm: SA_FUNCTION_SECTIONS=1 puts each --object
  function in .text.<label> for ld --gc-sections
 
 Default off (output unchanged).  Full opencode-sla (K=32, rebased on 681808e,

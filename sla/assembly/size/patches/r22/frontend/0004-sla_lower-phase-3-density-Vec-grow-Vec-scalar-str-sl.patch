@@ -1,7 +1,7 @@
 From 233a8ba4605a65123e9af2d8422cae645e5c2ca0 Mon Sep 17 00:00:00 2001
 From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
 Date: Tue, 22 Dec 2026 04:00:17 +0000
-Subject: [PATCH 4/5] sla_lower: phase 3 density - Vec grow /
+Subject: [PATCH 4/6] sla_lower: phase 3 density - Vec grow /
  Vec<scalar|str|slice> copy as one SA memcpy (SLA_MEMCPY=0 restores 2b output)
 
 Word-copyable element buffers (scalars, string/slice ptr+len pairs, and the

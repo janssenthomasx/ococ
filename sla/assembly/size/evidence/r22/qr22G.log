@@ -1,0 +1,9 @@
+== r22G start 04:51:22 env=SA_NO_INLINE=1 SA_FUNCTION_SECTIONS=1 SA_NO_ALLOC_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_ALLOC_DIE=1 SA_MEMCPY_CALL=1 SA_REGALLOC=1
+== r22G rc=0 04:54:37
+-rwxr-xr-x 1 sandbox sandbox 43484576 Dec 22 04:54 /workspace/work/sla-size/full/r22G/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+38138804	    664	1065739024	1103878492	41cbd95c	/workspace/work/sla-size/full/r22G/opencode-sla
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+QDONE

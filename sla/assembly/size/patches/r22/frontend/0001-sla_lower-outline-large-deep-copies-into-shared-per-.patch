@@ -1,7 +1,7 @@
 From 9cc3f316a8e18a13ecae8a1da863a78596cf0ee9 Mon Sep 17 00:00:00 2001
 From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
 Date: Mon, 21 Dec 2026 12:36:09 +0000
-Subject: [PATCH 1/5] sla_lower: outline large deep copies into shared per-type
+Subject: [PATCH 1/6] sla_lower: outline large deep copies into shared per-type
  helpers (__sla_deepcopy_<T>, __sla_vcopy_<elem>)
 
 A copy site whose inline expansion reaches SLA_COPY_OUTLINE_MIN (default 64)

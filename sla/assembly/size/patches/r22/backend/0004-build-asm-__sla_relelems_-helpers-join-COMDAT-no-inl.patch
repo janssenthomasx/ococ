@@ -1,7 +1,7 @@
 From ccd0bcc0166a272a76c8284397c9619278b7715e Mon Sep 17 00:00:00 2001
 From: Janssen Thomas <janssenthomasx@gmail.com>
 Date: Mon, 21 Dec 2026 14:54:55 +0000
-Subject: [PATCH 4/6] build-asm: __sla_relelems_ helpers join COMDAT +
+Subject: [PATCH 4/9] build-asm: __sla_relelems_ helpers join COMDAT +
  no-inline lists (phase 2b consistency; helpers are per-type unique, full
  binary text unchanged)
 

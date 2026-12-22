@@ -1,7 +1,7 @@
 From f160ed7e5ffbdb74b0029f1f2d5b3a92c62d9bd8 Mon Sep 17 00:00:00 2001
 From: "Hark (for janssenthomasx)" <janssenthomasx@gmail.com>
 Date: Mon, 21 Dec 2026 12:36:18 +0000
-Subject: [PATCH 1/6] build-asm: COMDAT groups for SLA copy/release helpers in
+Subject: [PATCH 1/9] build-asm: COMDAT groups for SLA copy/release helpers in
  --object mode; no leaf-inlining of __sla_deepcopy_/__sla_vcopy_
 
 --object: __sla_deepcopy_<T>, __sla_vcopy_<elem>, __sla_release_<T>,
