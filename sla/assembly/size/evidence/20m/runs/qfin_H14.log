@@ -1,0 +1,30 @@
+== start 13:08:56 ts=/workspace/work/sla-size/full/ts_H12.exe
+H14_nr/out.1000000000 DIFF 10863
+H14_nr/out.1300000000 == oracle
+H14_nr/out.1900000000 == oracle
+heap=1900000000 rc=0 lines=11290 run=6.61 1300944 as=0.95 195296 err=
+heap=1300000000 rc=0 lines=11290 run=6.42 1300916 as=1.19 195296 err=
+heap=1000000000 rc=235 lines=10863 run=5.61 1045168 as=1.35 195308 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=2714471
+DONE
+H14_p3/out.1900000000 == oracle
+H14_p3/out.384000000 DIFF 10836
+H14_p3/out.448000000 == oracle
+heap=1900000000 rc=0 lines=11290 run=8.77 455916 as=1.07 195420 err=
+heap=448000000 rc=0 lines=11290 run=5.87 456436 as=1.17 195420 err=
+heap=384000000 rc=235 lines=10836 run=5.02 421816 as=1.20 195288 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=2724352
+DONE
+CLIDONE 13:10:31
+json rc=0 DIFF0 text=54116 lines=18
+qr rc=0 DIFF0 text=26461 lines=865
+mime rc=0 DIFF0 text=34764 lines=168
+fuzzy rc=0 DIFF0 text=105591 lines=69211
+tui_input rc=0 DIFF0 text=247658 lines=8172
+tool_edit rc=0 DIFF0 text=439010 lines=3325
+config_load rc=0 DIFF0 text=435409 lines=350
+message_json rc=0 DIFF0 text=197769 lines=520
+OBJDONE 13:11:00
+DIFF0 count: 25
+FINDONE 13:13:13
+CHAINDONE
