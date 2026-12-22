@@ -1,0 +1,29 @@
+== start 04:54:38 ts=/workspace/work/sla-size/full/ts_G.exe
+G_nr/out.1000000000 DIFF 10863
+G_nr/out.1300000000 == oracle
+G_nr/out.1900000000 == oracle
+heap=1900000000 rc=0 lines=11290 run=5.40 1306332 as=1.33 373912 err=
+heap=1300000000 rc=0 lines=11290 run=4.99 1306448 as=1.38 373912 err=
+heap=1000000000 rc=235 lines=10863 run=4.44 1048416 as=1.41 373900 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=4472831
+DONE
+G_p3/out.1900000000 == oracle
+G_p3/out.384000000 DIFF 10836
+G_p3/out.448000000 == oracle
+heap=1900000000 rc=0 lines=11290 run=4.59 461364 as=1.38 375004 err=
+heap=448000000 rc=0 lines=11290 run=4.85 461980 as=1.39 375004 err=
+heap=384000000 rc=235 lines=10836 run=4.07 424176 as=1.33 374932 err=fatal: out of memory: SA heap arena exhausted (SA_HEAP_MB build size); allocation failed 
+text=4489983
+DONE
+CLIDONE 04:55:51
+json rc=0 DIFF0 text=86911 lines=18
+qr rc=0 DIFF0 text=47978 lines=865
+mime rc=0 DIFF0 text=46951 lines=168
+fuzzy rc=0 DIFF0 text=207916 lines=69211
+tui_input rc=0 DIFF0 text=516548 lines=8172
+tool_edit rc=0 DIFF0 text=652428 lines=3325
+config_load rc=0 DIFF0 text=724418 lines=350
+message_json rc=0 DIFF0 text=320723 lines=520
+OBJDONE 04:56:22
+DIFF0 count: 25
+FINDONE 04:58:31

@@ -1,0 +1,46 @@
+== start 11:48:07 ts=/workspace/work/sla-size/full/ts_H6.exe
+H6_nr/out.1000000000 DIFF 2533
+H6_nr/out.1300000000 DIFF 2533
+H6_nr/out.1900000000 DIFF 2533
+heap=1900000000 rc=139 lines=2533 run=0.86 81236 as=1.28 244124 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+heap=1300000000 rc=139 lines=2533 run=0.50 81148 as=1.14 244136 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+heap=1000000000 rc=139 lines=2533 run=0.60 81148 as=1.17 244132 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+text=3281883
+DONE
+H6_p3/out.1900000000 DIFF 2533
+H6_p3/out.384000000 DIFF 2533
+H6_p3/out.448000000 DIFF 2533
+heap=1900000000 rc=139 lines=2533 run=0.92 20152 as=1.26 244264 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+heap=448000000 rc=139 lines=2533 run=0.73 20144 as=1.63 244264 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+heap=384000000 rc=139 lines=2533 run=0.85 19784 as=1.29 244268 err=qemu: uncaught target signal 11 (Segmentation fault) - core dumped 
+text=3291767
+DONE
+CLIDONE 11:49:11
+json rc=0 DIFF0 text=63604 lines=18
+qr rc=215 DIFFX ref=865 new=0 text=30707 lines=0
+mime rc=0 DIFF0 text=39872 lines=168
+fuzzy rc=0 DIFF0 text=121784 lines=69211
+tui_input rc=139 DIFFX ref=8172 new=554 text=304880 lines=554
+tool_edit rc=139 DIFFX ref=3325 new=158 text=534651 lines=158
+config_load rc=139 DIFFX ref=350 new=238 text=522817 lines=238
+message_json rc=0 DIFF0 text=227040 lines=520
+OBJDONE 11:49:41
+DIFF0 count: 9
+DIFFX qr ref=865 new=0
+DIFFX tui_input ref=8172 new=554
+DIFFX config_load ref=350 new=238
+DIFFX sqlite_store ref=772 new=286
+DIFFX tui_wiring ref=964 new=140
+DIFFX generate_ops ref=341 new=11
+DIFFX runner_routing ref=1862 new=1862
+DIFFX mcp ref=561 new=320
+DIFFX mini ref=565 new=214
+DIFFX tui_slash ref=306 new=288
+DIFFX session_store ref=896 new=334
+DIFFX provider_openai ref=1183 new=432
+DIFFX tool_edit ref=3325 new=158
+DIFFX tool_patch ref=2208 new=48
+DIFFX server_handlers ref=1260 new=711
+DIFFX tui_dialogs ref=4861 new=4407
+FINDONE 11:51:00
+CHAINDONE
