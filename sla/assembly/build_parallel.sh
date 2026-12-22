@@ -101,7 +101,11 @@ fi
 tlog "runtime done"
 
 # 4. link
-ld -o "$WORK/opencode-sla" "$WORK"/obj/unit*.o "$WORK/obj/runtime_$rkey.o" 2> "$WORK/ld.err" \
+# hark sla-size r20m: identical-code folding by default (ld.lld --icf=all);
+# SLA_ICF=0 or no ld.lld falls back to GNU ld.  Verified: 25/25 crates,
+# obj harnesses, cli vs OCaml oracle in --object + ICF links.
+if [ "${SLA_ICF:-1}" != 0 ] && command -v ld.lld >/dev/null; then SLA_LD="ld.lld --icf=all"; else SLA_LD=ld; fi
+$SLA_LD -o "$WORK/opencode-sla" "$WORK"/obj/unit*.o "$WORK/obj/runtime_$rkey.o" 2> "$WORK/ld.err" \
   || { echo LINK FAILED; head -20 "$WORK/ld.err"; exit 1; }
 tlog "link done"
 ls -la "$WORK/opencode-sla"

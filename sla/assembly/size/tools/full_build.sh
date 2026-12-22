@@ -15,7 +15,8 @@ export SA_STD_PATH=${SA_STD_PATH:-/workspace/work/sci}
 export SA_MAX_SOURCE_BYTES=536870912
 BASM_ENV=${BASM_ENV:-SA_NO_INLINE=1}
 AS_FLAGS=${AS_FLAGS:---reduce-memory-overheads}
-LINKER=${LINKER:-${CROSS}ld}
+# r20m: ICF link by default (SLA_ICF=0 -> GNU ld)
+if [ "${SLA_ICF:-1}" != 0 ]; then LINKER=${LINKER:-ld.lld}; LDFLAGS_EXTRA=${LDFLAGS_EXTRA---icf=all}; else LINKER=${LINKER:-${CROSS}ld}; fi
 WEAKEN=${WEAKEN:-1}
 # upstream 681808e+ (ef695e0): object units bake SA_HEAP_MB into the alloc-inline bound;
 # HEAP_MB sets it for units and runtime alike and makes HEAP match (must agree).
