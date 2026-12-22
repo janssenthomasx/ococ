@@ -1,0 +1,9 @@
+== r20H16 start 13:27:14 env=SA_NO_INLINE=1 SA_FUNCTION_SECTIONS=1 SA_NO_ALLOC_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_ALLOC_DIE=1 SA_MEMCPY_CALL=1 SA_REGALLOC=1 SA_XMM15_ZERO=1
+== r20H16 rc=0 13:31:02
+-rwxr-xr-x 1 sandbox sandbox 28258048 Dec 22 13:30 /workspace/work/sla-size/full/r20H16/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+20976520	    664	1065739024	1086716208	40c5f930	/workspace/work/sla-size/full/r20H16/opencode-sla
+SAME rc=0: --version (16 B)
+SAME rc=0: --help (2390 B)
+SAME rc=0: run --help (1999 B)
+QDONE

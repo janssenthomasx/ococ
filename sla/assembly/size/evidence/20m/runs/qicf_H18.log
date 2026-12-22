@@ -1,0 +1,32 @@
+== start 14:01:03
+filename_util rc=0 DIFF0 text=4644 lines=31
+env_util rc=0 DIFF0 text=4181 lines=8
+json rc=0 DIFF0 text=48531 lines=18
+fuzzy rc=0 DIFF0 text=98770 lines=69211
+qr rc=0 DIFF0 text=24406 lines=865
+x25519 rc=0 DIFF0 text=21827 lines=21
+mime rc=0 DIFF0 text=29293 lines=168
+tui_input rc=0 DIFF0 text=229429 lines=8172
+config_load rc=0 DIFF0 text=400608 lines=350
+sqlite_store rc=0 DIFF0 text=446591 lines=772
+tui_wiring rc=0 DIFF0 text=440285 lines=964
+generate_ops rc=0 DIFF0 text=1100146 lines=341
+runner_routing rc=0 DIFF0 text=596511 lines=1862
+mcp rc=0 DIFF0 text=419098 lines=561
+mini rc=0 DIFF0 text=342368 lines=565
+tui_slash rc=0 DIFF0 text=34624 lines=306
+session_store rc=0 DIFF0 text=115949 lines=896
+provider_openai rc=0 DIFF0 text=584978 lines=1183
+message_json rc=0 DIFF0 text=179535 lines=520
+tool_edit rc=0 DIFF0 text=410397 lines=3325
+tool_patch rc=0 DIFF0 text=410718 lines=2208
+server_handlers rc=0 DIFF0 text=919232 lines=1260
+jsonc_edit rc=0 DIFF0 text=69592 lines=140
+tui_dialogs rc=0 DIFF0 text=158298 lines=4861
+session_runner rc=0 DIFF0 text=79506 lines=217
+CRATES DIFF0: 25
+cli_harness rc=0 DIFFX ref= new=11290 text=2338262 lines=11290
+cli_harness ICF == oracle (11290 lines)
+cli_harness_p3 rc=0 DIFFX ref= new=11290 text=2347476 lines=11290
+cli_harness_p3 ICF == oracle (11290 lines)
+ICFDONE 14:04:39

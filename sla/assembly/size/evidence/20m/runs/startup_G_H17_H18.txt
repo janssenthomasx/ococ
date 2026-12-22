@@ -1,0 +1,14 @@
+# tools/startup.sh <bin> 5 (qemu-x86_64, microseconds), 2026-12-22 ~22:05 CST
+round1:
+full/r22G/opencode-sla --version median_us=42304 min_us=38431 max_us=46933 maxrss_kb=16788
+full/r22G/opencode-sla --help median_us=40370 min_us=39732 max_us=48341 maxrss_kb=16912
+full/r20H17/opencode-sla --version median_us=33154 min_us=29935 max_us=34913 maxrss_kb=19356
+full/r20H17/opencode-sla --help median_us=34561 min_us=33123 max_us=36310 maxrss_kb=19488
+full/r20H18/opencode-sla --version median_us=32693 min_us=31627 max_us=38943 maxrss_kb=19300
+full/r20H18/opencode-sla --help median_us=35392 min_us=33355 max_us=41424 maxrss_kb=19528
+round2:
+full/r22G/opencode-sla --version median_us=37584 min_us=36718 max_us=38085 maxrss_kb=16784
+full/r22G/opencode-sla --help median_us=38582 min_us=37555 max_us=43146 maxrss_kb=16912
+full/r20H18/opencode-sla --version median_us=31670 min_us=30110 max_us=37499 maxrss_kb=19388
+full/r20H18/opencode-sla --help median_us=30683 min_us=29919 max_us=36034 maxrss_kb=19520
+stripped: G 38,147,136  H16 20,978,048  H17 20,940,520  H18 19,870,872

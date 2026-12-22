@@ -1,0 +1,16 @@
+[0.0s] start K=32 test_sla=/workspace/work/sla-size/full/ts_H12.exe sa=/workspace/work/sla-size/full/sa_H16.exe basm_env='SA_NO_INLINE=1 SA_FUNCTION_SECTIONS=1 SA_NO_ALLOC_INLINE=1 SA_SLOT_SHARE=1 SA_IMM32_MOV=1 SA_ALLOC_DIE=1 SA_MEMCPY_CALL=1 SA_REGALLOC=1 SA_XMM15_ZERO=1' as_flags='--reduce-memory-overheads' linker=ld.lld
+[11.5s] assemble_units 11.429953341s
+[167.9s] dump+build-asm phase 156.450264614s
+[216.9s] as+weaken phase 48.874369733s
+[220.1s] runtime 1.573915854s
+[223.5s] link 3.353589563s (3.30 162128)
+-rwxr-xr-x 1 sandbox sandbox 28258048 Dec 22 13:30 /workspace/work/sla-size/full/r20H16/opencode-sla
+   text	   data	    bss	    dec	    hex	filename
+20976520	    664	1065739024	1086716208	40c5f930	/workspace/work/sla-size/full/r20H16/opencode-sla
+sum dump: 22.4 cpu-s(wall per unit summed), peak RSS 95 MB
+sum basm: 129.2 cpu-s(wall per unit summed), peak RSS 135 MB
+sum as: 19.9 cpu-s(wall per unit summed), peak RSS 103 MB
+sum weaken: 24.4s
+total SA bytes: 129032791
+total .s bytes: 189561759
+[228.2s] done
