@@ -1,0 +1,28 @@
+name: upload-h18-release-assets
+on:
+  push:
+    branches: [hark-release-staging-h18-20261223]
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: upload to release v2.5.1-sla-size-h18-20261223
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          gh release upload v2.5.1-sla-size-h18-20261223 \
+            cli-linux-x64-2.5.1-sla-size-h18-20261223.tgz \
+            opencode-sla-linux-x64.tar.gz \
+            opencode-sla-linux-x64-unstripped \
+            install.sh latest.txt sla-size-20m-20261222-2206.md SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY"
+          gh release view v2.5.1-sla-size-h18-20261223 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+      - name: smoke on x86_64 runner
+        run: |
+          mkdir t && tar xzf dist/opencode-sla-linux-x64.tar.gz -C t && cd t && sha256sum -c SHA256SUMS && file opencode-sla && (ldd ./opencode-sla || true) && ./opencode-sla --version && ./opencode-sla --help | head -5
